@@ -12,7 +12,7 @@ KONTRA is a plugin that plays Kontakt and UVI / Falcon sample libraries, aiming 
 </p>
 <!-- /derpcat-support -->
 
-[Website](https://derpcatmusic.github.io/KONTRA/) · [Progress](https://derpcatmusic.github.io/KONTRA/progress.html) · [Releases](https://github.com/DerpcatMusic/KONTRA/releases) · [Roadmap](ROADMAP.md)
+[Website](https://derpcatmusic.github.io/KONTRA/) · [Progress and roadmap](https://derpcatmusic.github.io/KONTRA/progress.html) · [Releases](https://github.com/DerpcatMusic/KONTRA/releases)
 
 ## Downloads
 
@@ -34,9 +34,9 @@ A new release most days · CLAP, VST3 and Standalone · [All releases and what c
 | Instrument panels and scripts | Each library's own interface is drawn and scripted; not every control works yet |
 | Effects | Many Kontakt effects are modelled; some are still passed through unprocessed |
 | UVI / Falcon libraries | Sample playback, scripts and interfaces work in part; sound is not yet measured |
-| Plugin & app | CLAP, VST3 and standalone app on Windows, macOS and Linux |
+| Plugin & app | CLAP and VST3 everywhere, Audio Unit on macOS, standalone app on Windows and Linux |
 
-Feature by feature: [compatibility table](https://derpcatmusic.github.io/KONTRA/features.html).
+Feature by feature: [progress](https://derpcatmusic.github.io/KONTRA/progress.html#features).
 
 ## Running standalone
 

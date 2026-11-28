@@ -5,14 +5,14 @@ Static HTML/CSS/JavaScript, published to GitHub Pages by `.github/workflows/page
 Build and preview from the checked-out revision (choose an output directory on the dev drive):
 
 ```sh
-python3 website/build_site.py /mnt/Windows11/DEV_WORKSPACE/RunScratch/kontra-site
-# Activate emsdk 6.0.12 and install the wasm32-unknown-emscripten Rust target first.
-python3 -m http.server 4173 --directory /mnt/Windows11/DEV_WORKSPACE/RunScratch/kontra-site
+python3 website/build_site.py /data/dev/workspace/RunScratch/kontra-site
+python3 -m http.server 4173 --directory /data/dev/workspace/RunScratch/kontra-site
+# open http://localhost:4173, Ctrl+C to stop
 ```
 
-The build copies public assets and renders `features.html` (Compatibility) from the parity board: `tools/parity-board.py` writes `docs/PARITY.html`, and its board fragment goes into the site's chrome. It shows headline numbers, collapsible categories per sampler, each feature's status, its change badges and proof, with search and sampler and status filters. The board is the one compatibility list; there is no other. The old `/tracker/` and `parity.html` URLs redirect to it.
+Three pages: Overview (`index.html`), Documentation (`docs.html`) and Progress (`progress.html`).
 
-`ROADMAP.md` and `roadmap.html` record the current sampler priorities: Kontakt and UVI/Falcon in parallel; Opus/EastWest, HALion, HISE and other sampler frontends next. Keep those two files synchronized. Historical architecture checkpoints do not override these priorities.
+Progress is the one roadmap and compatibility page, and every number on it is generated. `build_site.py` fills its markers from the parity board (`tools/parity-board.py`, never committed): a rack strip per sampler with segmented meters per feature area, the sound-against-Kontakt scores from `progress.json`, and the full feature board with search and filters. Samplers without a reader yet are the `NEXT` list in `build_site.py`, which `ROADMAP.md` mirrors. The old `features.html`, `roadmap.html`, `parity.html` and `/tracker/` addresses redirect to Progress.
 
 ## Validation
 
@@ -20,7 +20,7 @@ The build copies public assets and renders `features.html` (Compatibility) from 
 python3 website/check.py
 python3 website/test_build_site.py
 node website/test-releases.cjs
-python3 website/check.py /mnt/Windows11/DEV_WORKSPACE/RunScratch/kontra-site
+python3 website/check.py /data/dev/workspace/RunScratch/kontra-site
 ```
 
 Only public HTML, CSS, JavaScript, generated data and assets are deployed. Design context, checks and build scripts stay out of the artifact. Font and icon provenance/license files remain alongside assets.

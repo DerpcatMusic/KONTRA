@@ -37,7 +37,7 @@ for path in root.glob('*.html'):
     assert 'main' in page.ids
     pages[path] = page
 assert len(set(footers)) == 1, 'site pages must share the same footer'
-assert {'index.html', 'docs.html', 'features.html', 'roadmap.html'} <= {p.name for p in pages}
+assert {'index.html', 'docs.html', 'progress.html'} <= {p.name for p in pages}
 for path, page in pages.items():
     for link in page.links:
         parsed = urlsplit(link)

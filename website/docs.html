@@ -1,17 +1,423 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Documentation — KONTRA</title><meta name="description" content="Install KONTRA nightly alpha builds, understand the native workspace, check compatibility and report issues."><meta name="theme-color" content="#1b1b1b"><link rel="icon" href="assets/icon.svg" type="image/svg+xml"><link rel="stylesheet" href="styles.css?v=20261016-inspector"></head><body><a class="skip" href="#main">Skip to content</a><div class="wrap"><header class="header"><a class="brand" href="index.html" aria-label="KONTRA home"><svg viewBox="0 0 26 26" fill="none" aria-hidden="true"><path d="M3 4h20v18H3zM13 4v18" stroke="currentColor" stroke-width="2"/></svg>KONTRA</a><nav aria-label="Main navigation"><a href="index.html">Overview</a><a href="docs.html" aria-current="page">Documentation</a><a href="progress.html">Progress</a><a href="features.html">Compatibility</a><a href="roadmap.html">Roadmap</a></nav><nav class="community-actions header-actions" aria-label="Community and donations"><a class="community-donate" href="https://www.patreon.com/derpcatmusic" target="_blank" rel="noreferrer" aria-label="Donate on Patreon"><span class="icon icon--patreon" aria-hidden="true"></span><span>Donate</span></a><a class="community-discord" href="https://discord.gg/7hpCbGasQa" target="_blank" rel="noreferrer"><span class="icon icon--discord" aria-hidden="true"></span><span>Join Discord</span></a></nav></header></div><main id="main"><div class="wrap"><header class="page-intro"><h1>Documentation</h1></header><div class="reading-layout"><aside class="toc"><div><a href="#installation">Install</a><a href="#first-session">Libraries</a><a href="#troubleshooting">Troubleshooting</a></div></aside><article>
-<h2 id="installation">Install</h2>
-<p><a href="index.html#downloads">Download KONTRA</a> for your system. Alpha builds may change saved-state formats; keep project backups.</p>
-<details open><summary>Windows</summary><p>Extract the ZIP and run <code>install.ps1</code> as described in its README, then rescan plugins in your DAW.</p></details>
-<details><summary>macOS</summary><p>Run the signed universal PKG installer, then rescan plugins in your DAW.</p></details>
-<details><summary>Linux</summary><p>Extract the ZIP and run <code>bash ./install.sh</code>, then rescan plugins in your DAW. The plugins install to <code>~/.clap</code> and <code>~/.vst3</code>.</p></details>
-<h2 id="first-session">Libraries</h2><span id="workspace"></span>
-<p>Add library folders in Settings, then load an instrument from the browser. Report shows missing samples and unsupported features. KONTRA includes no sample libraries.</p>
-<p id="compatibility">Playback support varies by instrument. <a href="features.html">Check compatibility</a>.</p>
-<p>Interface scale: Settings, from 100% to 200%. <a href="https://github.com/DerpcatMusic/KONTRA/blob/main/docs/EDITOR_PREFERENCES.md">All editor preferences</a>.</p>
-<h2 id="troubleshooting">Troubleshooting</h2>
-<details><summary>An instrument sounds wrong</summary><p>Check Report, then the part’s MIDI channel, output, mute/solo and level. Include the instrument and a repeatable example when reporting a problem.</p></details>
-<details><summary>Missing samples or resources</summary><p>Check library paths and keep the original folder/archive structure. Include the exact error so missing files can be distinguished from decoding failures.</p></details>
-<details><summary>KONTRA does not appear in the DAW</summary><p>Confirm the platform and plugin format, check the host’s search path, then rescan. Keep the plugin bundle intact.</p></details>
-<p class="report-link"><a href="https://github.com/DerpcatMusic/KONTRA/issues/new">Report a bug</a> with the build, OS/DAW, instrument and steps to reproduce.</p>
-<details id="development" class="developer-links"><summary>Developer references</summary><ul><li><a href="https://github.com/DerpcatMusic/KONTRA/blob/main/CONTRIBUTING.md">Contributing and fixture rules</a></li><li><a href="https://github.com/DerpcatMusic/KONTRA/blob/main/docs/CI.md">Build and release checks</a></li><li><a href="https://github.com/DerpcatMusic/KONTRA/blob/main/docs/architecture-v2/README.md">Runtime architecture</a></li><li><a href="https://github.com/DerpcatMusic/KONTRA/blob/main/docs/architecture-v2/HANDOFF.md">Runtime handoff</a></li><li><a href="features.html">Compatibility</a></li><li><a href="https://github.com/DerpcatMusic/KONTRA/blob/main/THIRD_PARTY.md">Third-party notices</a></li></ul></details>
-</article></div></div></main><div class="wrap"><footer class="footer"><div class="footer-top"><a class="footer-brand" href="index.html">KONTRA</a><nav class="community-actions" aria-label="Community and donations"><a class="community-donate" href="https://www.patreon.com/derpcatmusic" target="_blank" rel="noreferrer" aria-label="Donate on Patreon"><span class="icon icon--patreon" aria-hidden="true"></span><span>Donate</span></a><a class="community-discord" href="https://discord.gg/7hpCbGasQa" target="_blank" rel="noreferrer"><span class="icon icon--discord" aria-hidden="true"></span><span>Join Discord</span></a></nav></div><div class="footer-bottom"><nav class="footer-links" aria-label="Project links"><a href="https://github.com/DerpcatMusic/KONTRA">Source</a><a href="https://github.com/DerpcatMusic/KONTRA/releases">Releases</a><a href="https://github.com/DerpcatMusic/KONTRA/issues">Issues</a><a href="https://github.com/DerpcatMusic/KONTRA/blob/main/CONTRIBUTING.md">Contribute</a><a href="https://github.com/DerpcatMusic/KONTRA/blob/main/LICENSE">Apache-2.0</a></nav><details class="footer-legal"><summary>Legal</summary><p>Independent of Native Instruments and UVI. Third-party names and artwork belong to their respective owners. Bring your own legally usable libraries. <a href="https://github.com/DerpcatMusic/KONTRA/blob/main/docs/LEGAL.md">Rights and provenance</a>.</p></details></div></footer></div></body></html>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Documentation — KONTRA</title><meta name="description" content="Install KONTRA, add your libraries, find your way around the browser and rack, and fix common problems."><meta name="theme-color" content="#1b1b1b"><link rel="icon" href="assets/icon.svg" type="image/svg+xml"><link rel="stylesheet" href="styles.css?v=20261129"></head><body><a class="skip" href="#main">Skip to content</a>
+<div class="wrap"><header class="header"><a class="brand" href="index.html" aria-label="KONTRA home"><svg viewBox="0 0 26 26" fill="none" aria-hidden="true"><path d="M3 4h20v18H3zM13 4v18" stroke="currentColor" stroke-width="2"/></svg>KONTRA</a><nav class="nav" aria-label="Main navigation"><a href="index.html">Overview</a><a href="docs.html" aria-current="page">Documentation</a><a href="progress.html">Progress</a></nav><a class="source" href="https://github.com/DerpcatMusic/KONTRA"><span class="icon icon--github" aria-hidden="true"></span>Source</a><nav class="community" aria-label="Support KONTRA"><a class="donate" href="https://www.patreon.com/derpcatmusic" target="_blank" rel="noreferrer"><span class="icon icon--patreon" aria-hidden="true"></span>Donate</a><a class="discord" href="https://discord.gg/7hpCbGasQa" target="_blank" rel="noreferrer"><span class="icon icon--discord" aria-hidden="true"></span>Join Discord</a></nav></header></div>
+<main id="main"><div class="wrap">
+<header class="intro"><h1>Documentation</h1><p>Installing KONTRA, adding your libraries and finding your way around. Stuck? Ask in the <a href="https://discord.gg/7hpCbGasQa">Discord</a>.</p></header>
+<div class="docs"><aside class="toc"><nav aria-label="On this page"><a href="#install">Install</a><a href="#first-launch">First launch</a><a href="#libraries">Libraries</a><a href="#browser">The browser</a><a href="#rack">The rack</a><a href="#settings">Settings</a><a href="#storage">Where KONTRA stores things</a><a href="#what-if">What happens if</a><a href="#compatibility">Compatibility and progress</a><a href="#troubleshooting">Troubleshooting</a><a href="#reporting">Reporting a problem</a><a href="#building">Building from source</a><a href="#faq">FAQ</a></nav></aside><article>
+<section id="install"><h2>Install</h2>
+<p>KONTRA is alpha software. Sound, controls and behaviour can change between releases. Keep backups of your projects and presets. Each release lists its changes on the <a href="https://github.com/DerpcatMusic/KONTRA/releases">releases page</a>.</p>
+
+<h3 id="install-download">Download</h3>
+<p>Get the file for your system from the <a href="index.html#downloads">downloads section</a>, or from the latest GitHub release.</p>
+<table>
+<thead>
+<tr><th>System</th><th>File</th><th>What it contains</th></tr>
+</thead>
+<tbody>
+<tr><td>Windows x64</td><td><code>KONTRA-windows-x86_64.zip</code></td><td>CLAP and VST3 plugins, the standalone app <code>KONTRA.exe</code>, <code>install.ps1</code> and <code>uninstall.ps1</code></td></tr>
+<tr><td>macOS, universal</td><td><code>KONTRA-macos-universal.pkg</code></td><td>CLAP, VST3 and Audio Unit plugins. No standalone app.</td></tr>
+<tr><td>Linux x64</td><td><code>KONTRA-linux-x86_64.zip</code></td><td>CLAP and VST3 plugins, the standalone app <code>KONTRA</code>, <code>install.sh</code> and <code>uninstall.sh</code></td></tr>
+</tbody>
+</table>
+
+<h3 id="install-windows">Windows</h3>
+<ol>
+<li>Close your DAW.</li>
+<li>Extract the whole ZIP to a folder.</li>
+<li>In that folder, run <code>powershell -ExecutionPolicy Bypass -File .\install.ps1</code>.</li>
+<li>Open your DAW and rescan plugins.</li>
+</ol>
+<p>The script copies the plugins to these per-user folders:</p>
+<ul>
+<li><code>%LOCALAPPDATA%\Programs\Common\CLAP\KONTRA.clap</code></li>
+<li><code>%LOCALAPPDATA%\Programs\Common\VST3\KONTRA.vst3</code></li>
+</ul>
+<p>If the install fails, the script restores the previous copies.</p>
+<p>If your DAW does not find the plugins, add these folders to the DAW's plugin scan paths.</p>
+
+<h3 id="install-macos">macOS</h3>
+<ol>
+<li>Close your DAW.</li>
+<li>Open <code>KONTRA-macos-universal.pkg</code> and follow the installer.</li>
+<li>Open your DAW and rescan plugins.</li>
+</ol>
+<p>The installer puts the plugins in these system folders:</p>
+<ul>
+<li><code>/Library/Audio/Plug-Ins/CLAP/KONTRA.clap</code></li>
+<li><code>/Library/Audio/Plug-Ins/VST3/KONTRA.vst3</code></li>
+<li><code>/Library/Audio/Plug-Ins/Components/KONTRA.component</code> (Audio Unit)</li>
+</ul>
+<aside class="note"><p>The macOS package has no standalone app. Use KONTRA inside a DAW.</p></aside>
+
+<h3 id="install-linux">Linux</h3>
+<ol>
+<li>Close your DAW.</li>
+<li>Extract the whole ZIP to a folder.</li>
+<li>In that folder, run <code>bash ./install.sh</code>.</li>
+<li>Open your DAW and rescan plugins.</li>
+</ol>
+<p>The script copies <code>KONTRA.clap</code> to <code>~/.clap/</code> and <code>KONTRA.vst3</code> to <code>~/.vst3/</code>. If the install fails, it restores the previous VST3 copy.</p>
+<aside class="note"><p>KONTRA needs a 64-bit Linux DAW and glibc 2.35 or later. On Debian and Ubuntu, install <code>libxkbcommon0</code> if your DAW reports a missing <code>libxkbcommon.so.0</code>.</p></aside>
+
+<h3 id="install-uninstall">Uninstall</h3>
+<p>On Windows and Linux, run <code>uninstall.ps1</code> or <code>uninstall.sh</code> from the extracted folder. It removes the per-user plugin copies. It keeps your libraries, settings and logs.</p>
+<p>On macOS, delete the three plugin bundles listed above.</p>
+</section>
+
+<section id="first-launch"><h2>First launch</h2>
+
+<h3 id="first-launch-plugin">In a DAW</h3>
+<ol>
+<li>If your DAW does not list KONTRA, rescan plugins.</li>
+<li>Create an instrument track. Choose KONTRA as its instrument. Use the CLAP or VST3 entry.</li>
+<li>Open the KONTRA window. The browser on the left is empty until you add a library folder or scan your computer. See <a href="#libraries">Libraries</a>.</li>
+<li>Choose a preset in the browser. It loads into the rack.</li>
+</ol>
+
+<h3 id="first-launch-standalone">Standalone app</h3>
+<p>The standalone app runs without a DAW. Start it from the extracted folder: <code>.\KONTRA.exe</code> on Windows, or <code>./KONTRA</code> on Linux.</p>
+<p>Run the app with <code>--help</code> to see all options. These are the most useful:</p>
+<ul>
+<li><code>--list-devices</code> lists the audio devices, then exits.</li>
+<li><code>--list-midi</code> lists the MIDI input devices, then exits.</li>
+<li><code>--output &lt;name&gt;</code> chooses the audio output device.</li>
+<li><code>--input &lt;name&gt;</code> chooses the audio input device.</li>
+<li><code>--midi-input &lt;name&gt;</code> chooses a MIDI input device. Repeat it for more devices.</li>
+<li><code>--buffer &lt;frames&gt;</code> sets the audio buffer size.</li>
+<li><code>--sample-rate &lt;hz&gt;</code> sets the sample rate, for example 48000.</li>
+<li><code>--midi-channel &lt;spec&gt;</code> limits the MIDI channel. The default is <code>omni</code>, which accepts all channels.</li>
+</ul>
+<p>Speaker output is on by default. Microphone input is off by default. Use <code>--output-enabled</code> and <code>--input-enabled</code> to change this.</p>
+</section>
+
+<section id="libraries"><h2>Libraries</h2>
+
+<h3 id="libraries-add">Add your library folders</h3>
+<p>KONTRA finds libraries in the folders you give it. KONTRA does not include samples or presets.</p>
+<ol>
+<li>In the browser, click the add button. The tooltip reads "Add a library folder". If the browser is empty, click <strong>Add folder…</strong>.</li>
+<li>Choose the folder that holds your libraries. KONTRA searches inside it at any depth.</li>
+<li>Wait for the scan to finish. Each library it finds appears in the browser.</li>
+</ol>
+<p>To search the whole computer, click <strong>Scan my machine</strong>. It checks every drive, so it takes longer than one folder.</p>
+<p>A folder is a library when it holds one of these:</p>
+<ul>
+<li>a <code>.nicnt</code> file, which registers the product;</li>
+<li>an <code>Instruments</code> or <code>Multis</code> folder;</li>
+<li>presets beside a <code>Samples</code> folder, or a single library file (<code>.nkx</code>, <code>.nkc</code> or <code>.nkr</code>);</li>
+<li>a UVI <code>.ufs</code> bank at the top level of the folder you added.</li>
+</ul>
+<p>The library name comes from the <code>.nicnt</code> product name. Without one, it comes from the folder name, with version numbers and brackets removed.</p>
+
+<h3 id="libraries-manage">Manage folders in Settings</h3>
+<p>Open <a href="#settings">Settings</a> and find the <strong>Library</strong> section. It lists every folder KONTRA scans. Click <strong>Rescan</strong> after you add or move files. Click <strong>Add folder…</strong> to add a folder. Use the remove or hide control on each folder row.</p>
+
+<h3 id="libraries-formats">File types</h3>
+<p>KONTRA reads these file types:</p>
+<ul>
+<li><strong>Kontakt:</strong> <code>.nki</code> instruments, <code>.nkm</code> multis, <code>.nkx</code>, <code>.nkc</code> and <code>.nkr</code> library files, <code>.ncw</code> audio, and <code>.nicnt</code> registration files.</li>
+<li><strong>UVI / Falcon:</strong> <code>.ufs</code> banks and <code>.uvip</code> programs.</li>
+</ul>
+<p>Presets you save in KONTRA are <code>.kontra</code> files. They go in KONTRA's own presets folder. They do not change your library files.</p>
+<p>KONTRA reads Kontakt snapshots from Kontakt's User Content folder. The default is <code>Documents/Native Instruments/User Content</code>. To use another folder, choose it under <strong>Settings &gt; Library &gt; Kontakt snapshots</strong>. KONTRA only reads this folder.</p>
+
+<h3 id="libraries-protected">Protected libraries</h3>
+<p>Some libraries use a licensing or copy protection system. KONTRA shows these with a lock. The lock tooltip names the system. KONTRA does not remove or bypass protection. Some protected UVI programs load.</p>
+<aside class="note"><p>Owning a library does not always give you the right to use it in other software. Use only libraries you are allowed to use. See the <a href="https://github.com/DerpcatMusic/KONTRA/blob/main/docs/LEGAL.md">legal notes</a>.</p></aside>
+</section>
+
+<section id="browser"><h2>The browser</h2>
+<ul>
+<li><strong>Search</strong> at the top finds libraries and presets by name. Inside a library, a second search finds its presets and folders.</li>
+<li><strong>All</strong>, <strong>Kontakt</strong> and <strong>Falcon / UVI</strong> chips filter libraries by format.</li>
+<li><strong>All libraries</strong>, <strong>Favorites</strong> and <strong>Recent</strong> switch the list. Star a library or preset to add it to Favorites.</li>
+<li><strong>Sort and filter libraries</strong> sorts by name, preset count or favourites, and can show <strong>Locked only</strong>.</li>
+<li>Click a library tile to open it. Click a preset to load it into the rack.</li>
+</ul>
+
+<h3 id="browser-offline">Missing libraries</h3>
+<p>If a library folder moved or was renamed, the browser marks the library as offline. Click <strong>Locate…</strong> and choose the new folder. KONTRA then updates your favourites and recent list to the new path.</p>
+</section>
+
+<section id="rack"><h2>The rack</h2>
+<p>The rack shows each loaded instrument as a strip. To add an instrument, click <strong>Add an instrument</strong> at the bottom of the rack. You can also choose a preset in the browser.</p>
+
+<h3 id="rack-strip">The instrument strip</h3>
+<p>Header controls, left to right:</p>
+<ol>
+<li><strong>Fold / Unfold</strong> collapses the strip to its header, or opens it.</li>
+<li><strong>Name</strong> shows the instrument name. The tooltip shows the full name and library.</li>
+<li><strong>Preset</strong> opens the list of presets in the library. It reads <strong>Select preset…</strong> until you choose one. A star after the name means you changed the preset after loading it.</li>
+<li><strong>Previous preset</strong> and <strong>Next preset</strong> step through the presets.</li>
+<li><strong>MIDI channel</strong> sets the channel the part listens on. The list starts with <strong>Omni</strong>, then <code>A1</code> to <code>D16</code>.</li>
+<li><strong>Output</strong> sets the stereo output pair. It starts with <strong>Auto</strong>, then <code>st.1</code> to <code>st.16</code>.</li>
+<li><strong>Pan</strong> is a slider with a readout above it.</li>
+<li><strong>Volume</strong> is a knob with a decibel readout.</li>
+<li><strong>Tune</strong> is a nudge control with a numeric readout.</li>
+<li><strong>S</strong> (Solo) and <strong>M</strong> (Mute) act on the part.</li>
+<li>A small dot shows <strong>Playing</strong> or <strong>Silent</strong>.</li>
+<li><strong>More</strong> opens a menu. For your own presets, it offers saving, saving as, renaming and deleting. It also offers <strong>Duplicate</strong> and <strong>Remove</strong>.</li>
+<li><strong>Remove</strong> (the close icon) removes the instrument from the rack.</li>
+</ol>
+
+<h3 id="rack-tabs">Part tabs</h3>
+<p>Tabs: <strong>Interface</strong>, <strong>Mapping</strong>, <strong>Sound</strong>, <strong>Info</strong> and <strong>Scripts</strong>. Instruments that define articulations also show an <strong>Articulations</strong> tab.</p>
+<ul>
+<li><strong>Interface</strong> shows the library's own panel, if it has one.</li>
+<li><strong>Mapping</strong> shows which keys and velocities play which zones.</li>
+<li><strong>Sound</strong> shows the sound settings of each group.</li>
+<li><strong>Info</strong> lists what KONTRA knows about the instrument.</li>
+<li><strong>Scripts</strong> lists the scripts the instrument runs.</li>
+</ul>
+
+<h3 id="rack-look">Original or KONTRA look</h3>
+<p>On the Interface tab of a part with a library panel, the <strong>Original | KONTRA</strong> dropdown chooses how the panel looks:</p>
+<ul>
+<li><strong>Original</strong> draws the library's own pictures.</li>
+<li><strong>KONTRA</strong> draws the controls in KONTRA's style, on the library's background.</li>
+</ul>
+<p>Each part can have its own choice. A part without a choice uses the default in <a href="#settings">Settings</a>.</p>
+
+<h3 id="rack-mixer">Mixer tab</h3>
+<p>The Mixer tab shows one strip for each part, with its level and routing. It has two settings:</p>
+<ul>
+<li><strong>Strip width</strong>: <strong>Narrow</strong> or <strong>Wide</strong>.</li>
+<li><strong>Routing</strong>: <strong>One per instrument</strong> or <strong>All to st.1</strong>. It shows <strong>Custom</strong> when you set the outputs one by one.</li>
+</ul>
+
+<h3 id="rack-report">Report tab</h3>
+<p>The Report tab lists anything that did not load as written. For example, a missing sample folder. Use the filter to search the list. The buttons are:</p>
+<ul>
+<li><strong>Copy diagnostics</strong> copies the report to the clipboard.</li>
+<li><strong>Export…</strong> saves the report to a file.</li>
+<li><strong>Log folder</strong> opens the folder where KONTRA writes its logs.</li>
+<li><strong>Refresh</strong> updates the report.</li>
+<li><strong>Developer</strong> shows extra details. Turn it on only when you need them.</li>
+</ul>
+<p>When KONTRA finds a missing sample folder, the report offers <strong>Use the found folder</strong>.</p>
+
+<h3 id="rack-keyboard">On-screen keyboard</h3>
+<p>A strip of keys runs along the foot of the window. Click <strong>Keyboard</strong> in the top bar to show or hide it. Use <strong>Octave down</strong> and <strong>Octave up</strong> to move the range. Use <strong>Hide the keyboard</strong> to fold it away. The keys play MIDI channel 1 or Omni. Clicking a part makes it the focus.</p>
+
+<h3 id="rack-topbar">Top bar</h3>
+<ul>
+<li><strong>Master</strong> is the master gain slider with a level meter.</li>
+<li><strong>CPU</strong> shows the share of time the audio thread spends rendering.</li>
+<li><strong>Voices</strong> shows how many voices play.</li>
+<li><strong>RAM</strong> shows memory use in megabytes.</li>
+<li><strong>MIDI Thru</strong> passes incoming MIDI through to the host.</li>
+<li><strong>Panic</strong> stops every note.</li>
+<li><strong>Menu</strong> opens Settings and About.</li>
+</ul>
+<p>When some files did not load as written, a warning button appears in the top bar. It opens the Report tab.</p>
+</section>
+
+<section id="settings"><h2>Settings</h2>
+<p>Open Settings from the <strong>Menu</strong> button in the top bar. Changes apply at once.</p>
+
+<h3 id="settings-library">Library</h3>
+<p>The folders KONTRA scans, with <strong>Rescan</strong> and <strong>Add folder…</strong>. Below them, <strong>Kontakt snapshots</strong> shows where KONTRA reads Kontakt snapshots. Use <strong>Choose…</strong> to pick another folder.</p>
+
+<h3 id="settings-interface">Interface</h3>
+<ul>
+<li><strong>Interface scale</strong> sets the size of text and controls: 50%, 67%, 75%, 100%, 125%, 150% or 200%.</li>
+<li><strong>Library view size</strong> sets how large a library's panel is drawn: <strong>Fit</strong>, 100%, 150% or 200%.</li>
+<li><strong>Library look</strong> sets the default, <strong>Original</strong> or <strong>KONTRA</strong>, for parts without a choice.</li>
+</ul>
+
+<h3 id="settings-midi">MIDI and output</h3>
+<ul>
+<li><strong>MIDI thru</strong> passes MIDI through to the host. It is also in the top bar.</li>
+<li><strong>New parts: next free channel</strong>, when on, gives each new part the lowest MIDI channel that no other part uses.</li>
+<li><strong>New parts: own output</strong>, when on, gives each new part its own stereo output pair.</li>
+</ul>
+
+<h3 id="settings-appearance">Appearance</h3>
+<p>Choose a theme preset, or set your own colours. <strong>Tint</strong> sets how far the greys lean toward the accent colour. Click a colour swatch to open a colour picker. <strong>Reset</strong> returns the theme to the default.</p>
+
+<h3 id="settings-about">About and diagnostics</h3>
+<p>Click <strong>About KONTRA…</strong> to see the version and build. Give this version when you report a problem.</p>
+</section>
+
+<section id="storage"><h2>Where KONTRA stores things</h2>
+<p>KONTRA never writes to your library folders. It keeps its own files here. <code>~</code> is your home folder.</p>
+<div class="table-scroll"><table>
+<thead><tr><th>What</th><th>Windows</th><th>macOS</th><th>Linux</th><th>Delete?</th></tr></thead>
+<tbody>
+<tr><td>Settings: folders, favourites, recent, colours</td><td><code>%APPDATA%\kontra-v3\</code></td><td><code>~/Library/Application Support/kontra-v3/</code></td><td><code>~/.config/kontra-v3/</code></td><td>Safe. You lose favourites, recent and colours.</td></tr>
+<tr><td>Library list (<code>library-index.json</code>)</td><td><code>%APPDATA%\kontra-v3\</code></td><td><code>~/Library/Application Support/kontra-v3/</code></td><td><code>~/.config/kontra-v3/</code></td><td>Safe. Scan again.</td></tr>
+<tr><td><strong>Your presets</strong> (<code>.kontra</code>)</td><td><code>%APPDATA%\kontra\presets\</code></td><td><code>~/Library/Application Support/kontra/presets/</code></td><td><code>~/.local/share/kontra/presets/</code></td><td><strong>No.</strong> Back these up.</td></tr>
+<tr><td><strong>Script data</strong> (<code>.nka</code>, MIDI)</td><td><code>%APPDATA%\kontra\arrays\</code></td><td><code>~/Library/Application Support/kontra/arrays/</code></td><td><code>~/.local/share/kontra/arrays/</code></td><td><strong>No.</strong> Instruments save state here.</td></tr>
+<tr><td>Logs</td><td><code>%LOCALAPPDATA%\kontra-v3\logs\</code></td><td><code>~/Library/Application Support/kontra-v3/logs/</code></td><td><code>~/.local/share/kontra-v3/logs/</code></td><td>Safe.</td></tr>
+<tr><td>Caches: scan results, panel artwork, UVI data</td><td><code>%LOCALAPPDATA%\kontra-v3\</code>, <code>%LOCALAPPDATA%\kontra\</code></td><td><code>~/Library/Caches/kontra-v3/</code>, <code>~/Library/Caches/kontra/</code></td><td><code>~/.cache/kontra-v3/</code>, <code>~/.cache/kontra/</code></td><td>Safe. KONTRA rebuilds them. The next load is slower.</td></tr>
+<tr><td>Plugins</td><td><code>%LOCALAPPDATA%\Programs\Common\CLAP</code>, <code>…\VST3</code></td><td><code>/Library/Audio/Plug-Ins/</code> (CLAP, VST3, Components)</td><td><code>~/.clap/</code>, <code>~/.vst3/</code></td><td>Use the uninstall script (Windows, Linux) or delete the bundles (macOS).</td></tr>
+</tbody></table></div>
+<p>On Linux, <code>XDG_CONFIG_HOME</code>, <code>XDG_DATA_HOME</code> and <code>XDG_CACHE_HOME</code> move these folders. KONTRA reads Kontakt snapshots from <code>Documents/Native Instruments/User Content</code> but never changes them. Close your DAW before you delete anything.</p>
+</section>
+
+<section id="what-if"><h2>What happens if</h2>
+
+<details>
+<summary>I move or rename a library folder?</summary>
+<p>The browser marks the library as offline. Click <strong>Locate…</strong> and choose the new folder. Your favourites and recent list follow the new path.</p>
+</details>
+
+<details>
+<summary>A sample file is missing?</summary>
+<p>The Report tab lists the file. The top bar shows a warning. If KONTRA finds the missing folder, use <strong>Use the found folder</strong>.</p>
+</details>
+
+<details>
+<summary>I delete the settings file (<code>prefs.json</code>)?</summary>
+<p>KONTRA starts with default settings. You lose favourites, the recent list, colours and added folders. Presets and libraries do not change. If the file is damaged, KONTRA does the same and keeps running.</p>
+</details>
+
+<details>
+<summary>I update KONTRA, or open an old DAW project?</summary>
+<p>Presets and saved projects carry a format version. Both are version 1 today. KONTRA skips a preset with another version. A project with another version opens with an empty rack. Keep backups while KONTRA is in alpha.</p>
+</details>
+
+<details>
+<summary>A library is protected?</summary>
+<p>KONTRA shows a lock on the library. The lock tooltip names the protection system. Use <strong>Locked only</strong> in the sort and filter menu to list only these libraries. KONTRA does not bypass protection.</p>
+</details>
+
+<details>
+<summary>I open an instrument KONTRA does not fully support?</summary>
+<p>The instrument loads as far as KONTRA can. The Report tab lists each part that did not load as written. The top bar shows a warning.</p>
+</details>
+</section>
+
+<section id="compatibility"><h2>Compatibility and progress</h2>
+<p>KONTRA does not yet match Kontakt or Falcon in every detail. The <a href="progress.html">Progress page</a> shows where it stands. It has a meter for each sampler, a sound score for each test library, and <a href="progress.html#features">every feature</a> with its status. The page is rebuilt from the source on every change.</p>
+
+<h3 id="compatibility-status">Status labels</h3>
+<p>Every feature has one of these labels:</p>
+<table>
+<thead>
+<tr><th>Status</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td>Tested</td><td>KONTRA does it. A test or a measurement against Kontakt or UVI confirms it.</td></tr>
+<tr><td>Done</td><td>KONTRA does it. Its rules verify the behaviour.</td></tr>
+<tr><td>Partial</td><td>KONTRA does part of it.</td></tr>
+<tr><td>Unseen</td><td>KONTRA can read it, but no library in the test set has shown it yet.</td></tr>
+<tr><td>Missing</td><td>KONTRA does not do it yet.</td></tr>
+</tbody>
+</table>
+<p>A feature is done when it is Tested or Done. Unseen does not count.</p>
+
+<p>The sound score plays the same 13 notes and phrases in Kontakt and in KONTRA and compares them. The <a href="progress.html">Progress page</a> explains how.</p>
+</section>
+
+<section id="troubleshooting"><h2>Troubleshooting</h2>
+
+<details>
+<summary>My DAW does not list KONTRA.</summary>
+<ol>
+<li>Rescan plugins in the DAW.</li>
+<li>Check that the plugin file is in its folder. See <a href="#install">Install</a>.</li>
+<li>Use a 64-bit DAW.</li>
+<li>On Windows, add the per-user folders to the DAW's scan paths if it does not look there.</li>
+<li>On Linux, check the glibc and <code>libxkbcommon0</code> requirements in <a href="#install-linux">Linux</a>.</li>
+</ol>
+</details>
+
+<details>
+<summary>The browser is empty, or a library is missing.</summary>
+<p>Add the folder that holds the library, or click <strong>Scan my machine</strong>. A library needs one of the layouts listed in <a href="#libraries-add">Add your library folders</a>. In <a href="#settings-library">Settings</a>, check that the folder is in the list. Click <strong>Rescan</strong> after you move files.</p>
+</details>
+
+<details>
+<summary>The sound is different from Kontakt or UVI.</summary>
+<p>KONTRA is alpha software, so sound differences are expected. Check the <a href="progress.html">Progress page</a> to see whether the library was measured. If the difference is new, report it. Give the library, the instrument, the notes you played, and what the original sampler does. See <a href="#reporting">Reporting a problem</a>.</p>
+</details>
+
+<details>
+<summary>KONTRA is slow, or uses a lot of CPU.</summary>
+<p>While sound plays, watch <strong>CPU</strong> and <strong>Voices</strong> in the top bar. Note the buffer size and sample rate in your DAW, and the instrument you loaded. Include these numbers in your report. Performance is not yet at the level the project aims for. See <a href="progress.html">Progress</a>.</p>
+</details>
+
+<details>
+<summary>KONTRA crashed.</summary>
+<p>Open the Report tab and click <strong>Log folder</strong> to find the logs. Include the relevant log lines and the steps that caused the crash. Logs can contain library names. Check them before you share them.</p>
+</details>
+
+<details>
+<summary>The text and controls are too small, or too large.</summary>
+<p>Open <a href="#settings-interface">Settings &gt; Interface</a> and change <strong>Interface scale</strong>.</p>
+</details>
+
+<details>
+<summary>The standalone app has no sound.</summary>
+<p>Run the app with <code>--list-devices</code> to see the output devices. Choose one with <code>--output</code>. Set <code>--sample-rate</code> and <code>--buffer</code> if needed. See <a href="#first-launch-standalone">Standalone app</a>.</p>
+</details>
+
+<details>
+<summary>The standalone app does not respond to my MIDI keyboard.</summary>
+<p>Run the app with <code>--list-midi</code> to see the MIDI inputs. Choose one with <code>--midi-input</code>. The default channel filter is <code>omni</code>, which accepts all channels.</p>
+</details>
+</section>
+
+<section id="reporting"><h2>Reporting a problem</h2>
+<p>Report one problem per issue. Use a title that says what you see. For example: "Una Corda: EQ knobs do nothing."</p>
+<ol>
+<li>Check the <a href="progress.html">Progress page</a> for known problems.</li>
+<li>Open a <a href="https://github.com/DerpcatMusic/KONTRA/issues/new/choose">new issue</a>. Blank issues are off, so choose the bug report form.</li>
+<li>Fill in the form:
+<ul>
+<li>the KONTRA version, from the About panel;</li>
+<li>the host and plugin format, for example "Bitwig 5.3, CLAP, Linux";</li>
+<li>the library and instrument;</li>
+<li>the area of the problem;</li>
+<li>the steps to reproduce it. Say whether it happens in live MIDI or DAW playback. For timing problems, give the buffer size and sample rate;</li>
+<li>what you expected, and what happened;</li>
+<li>any logs or crash text. Check them for private information first.</li>
+</ul>
+</li>
+</ol>
+<aside class="note"><p>Do not attach commercial presets, sample files, <code>.nicnt</code> files, extracted scripts or library artwork. Describe the problem in words. Ask questions and share ideas in <a href="https://github.com/DerpcatMusic/KONTRA/discussions">Discussions</a>.</p></aside>
+</section>
+
+<section id="building"><h2>Building from source</h2>
+<p>Read the contribution rules in <a href="https://github.com/DerpcatMusic/KONTRA/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a> before you open a pull request.</p>
+
+<h3 id="building-run">Run the standalone app</h3>
+<p>From the repository root, run:</p>
+<p><code>cargo run -p kontra-plugin --features standalone --bin kontra-standalone</code></p>
+<p>For faster local builds, use the <code>fast</code> profile: <code>cargo build --profile fast --lib</code>.</p>
+
+<h3 id="building-test">Run the tests</h3>
+<p>Before you merge, run the default test suite: <code>cargo test --locked --profile ci</code>. The <a href="https://github.com/DerpcatMusic/KONTRA/blob/main/docs/CI.md">CI notes</a> list the other required checks.</p>
+
+</section>
+
+<section id="faq"><h2>FAQ</h2>
+
+<details>
+<summary>Is KONTRA free?</summary>
+<p>Yes. KONTRA is free and open source under the <a href="https://github.com/DerpcatMusic/KONTRA/blob/main/LICENSE">Apache-2.0 license</a>. To support the work, donate on <a href="https://www.patreon.com/derpcatmusic">Patreon</a>.</p>
+</details>
+
+<details>
+<summary>Does KONTRA replace Kontakt or Falcon?</summary>
+<p>Not yet. KONTRA is alpha software. It plays many Kontakt and UVI libraries. Some play closely. Some do not play at all. Check the <a href="progress.html">Progress page</a> for the library you use.</p>
+</details>
+
+<details>
+<summary>Is KONTRA connected to Native Instruments or UVI?</summary>
+<p>No. KONTRA is independent of both companies. Product names belong to their owners. See the <a href="https://github.com/DerpcatMusic/KONTRA/blob/main/docs/LEGAL.md">legal notes</a>.</p>
+</details>
+
+<details>
+<summary>Does KONTRA get around copy protection?</summary>
+<p>No. KONTRA does not remove or bypass licensing protection. The project does not accept changes that do. Protected libraries are shown as protected. See <a href="#libraries-protected">Protected libraries</a>.</p>
+</details>
+
+<details>
+<summary>Where can I talk to other users?</summary>
+<p>Join the <a href="https://discord.gg/7hpCbGasQa">KONTRA Discord</a>. For questions and ideas, use <a href="https://github.com/DerpcatMusic/KONTRA/discussions">GitHub Discussions</a>.</p>
+</details>
+</section>
+</article></div>
+</div></main>
+<div class="wrap"><footer class="footer"><div class="footer-top"><p>KONTRA is free. Donations and the Discord keep it going.</p><nav class="community" aria-label="Support KONTRA (footer)"><a class="donate" href="https://www.patreon.com/derpcatmusic" target="_blank" rel="noreferrer"><span class="icon icon--patreon" aria-hidden="true"></span>Donate</a><a class="discord" href="https://discord.gg/7hpCbGasQa" target="_blank" rel="noreferrer"><span class="icon icon--discord" aria-hidden="true"></span>Join Discord</a></nav></div><div class="footer-bottom"><nav class="footer-links" aria-label="Project links"><a href="https://github.com/DerpcatMusic/KONTRA">Source</a><a href="https://github.com/DerpcatMusic/KONTRA/releases">Releases</a><a href="https://github.com/DerpcatMusic/KONTRA/issues">Issues</a><a href="https://github.com/DerpcatMusic/KONTRA/blob/main/CONTRIBUTING.md">Contribute</a><a href="https://github.com/DerpcatMusic/KONTRA/blob/main/LICENSE">Apache-2.0</a></nav><p class="legal">Independent of Native Instruments and UVI. Third-party names and artwork belong to their owners. Bring your own legally usable libraries. <a href="https://github.com/DerpcatMusic/KONTRA/blob/main/docs/LEGAL.md">Rights and provenance</a>.</p></div></footer></div></body></html>
