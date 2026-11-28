@@ -38,7 +38,7 @@ dependencies = [
 [[package]]
 name = "accesskit_macos"
 version = "0.26.3"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -51,7 +51,7 @@ dependencies = [
 [[package]]
 name = "accesskit_unix"
 version = "0.22.1"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "accesskit",
  "accesskit_atspi_common",
@@ -1284,7 +1284,7 @@ checksum = "e629b9b98ef3dd8afe6ca2bd0f89306cec16d43d907889945bc5d6687f2f13c7"
 [[package]]
 name = "glifo"
 version = "0.4.0"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "bytemuck",
  "foldhash",
@@ -2513,7 +2513,7 @@ dependencies = [
 [[package]]
 name = "moose-baseview"
 version = "0.4.1-moose.1"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "block2 0.6.2",
  "bytemuck",
@@ -2717,7 +2717,7 @@ dependencies = [
 [[package]]
 name = "mui"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "color",
  "mui-geometry",
@@ -2735,7 +2735,7 @@ dependencies = [
 [[package]]
 name = "mui-access"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "accesskit",
  "mui-geometry",
@@ -2746,7 +2746,7 @@ dependencies = [
 [[package]]
 name = "mui-baseview"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "accesskit_macos",
  "accesskit_unix",
@@ -2774,7 +2774,7 @@ dependencies = [
 [[package]]
 name = "mui-geometry"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "i_overlay",
  "kurbo",
@@ -2784,7 +2784,7 @@ dependencies = [
 [[package]]
 name = "mui-hal"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "ash",
  "bitflags 2.13.2",
@@ -2804,7 +2804,7 @@ dependencies = [
 [[package]]
 name = "mui-headless"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "mui",
  "png",
@@ -2814,7 +2814,7 @@ dependencies = [
 [[package]]
 name = "mui-input"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "mui-geometry",
  "mui-layout",
@@ -2824,7 +2824,7 @@ dependencies = [
 [[package]]
 name = "mui-layout"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "arrayvec",
  "rustc-hash 2.1.3",
@@ -2834,7 +2834,7 @@ dependencies = [
 [[package]]
 name = "mui-material"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "mui-scene",
 ]
@@ -2842,12 +2842,12 @@ dependencies = [
 [[package]]
 name = "mui-motion"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 
 [[package]]
 name = "mui-native-dialog"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "async-channel",
  "futures-lite",
@@ -2859,7 +2859,7 @@ dependencies = [
 [[package]]
 name = "mui-present"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "ash",
  "libc",
@@ -2881,7 +2881,7 @@ dependencies = [
 [[package]]
 name = "mui-scene"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "mui-geometry",
  "mui-layout",
@@ -2897,7 +2897,7 @@ dependencies = [
 [[package]]
 name = "mui-shaders"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "naga",
 ]
@@ -2905,7 +2905,7 @@ dependencies = [
 [[package]]
 name = "mui-style"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "color",
  "kurbo",
@@ -2918,12 +2918,12 @@ dependencies = [
 [[package]]
 name = "mui-symbols"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 
 [[package]]
 name = "mui-text"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "harfrust",
  "mui-geometry",
@@ -2937,7 +2937,7 @@ dependencies = [
 [[package]]
 name = "mui-vello"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "glifo",
  "mach-dxcompiler-rs",
@@ -2958,7 +2958,7 @@ dependencies = [
 [[package]]
 name = "mui-weld"
 version = "0.4.2"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "color",
  "kurbo",
@@ -4692,7 +4692,7 @@ dependencies = [
 [[package]]
 name = "vello_cpu"
 version = "0.3.0"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "bytemuck",
  "glifo",
@@ -5519,7 +5519,7 @@ checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
 [[package]]
 name = "xim-ctext"
 version = "0.3.0"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "encoding_rs",
 ]
@@ -5527,7 +5527,7 @@ dependencies = [
 [[package]]
 name = "xim-parser"
 version = "0.2.1"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "bitflags 2.13.2",
 ]
@@ -5708,7 +5708,7 @@ dependencies = [
 [[package]]
 name = "zed-xim"
 version = "0.4.0-zed"
-source = "git+https://github.com/Matari-Audio/MUI#ca2e9280492a8739d24e9cef6e32249106797bce"
+source = "git+https://github.com/Matari-Audio/MUI#32dafe53a9150934b65f5fc4ecfcc91d630e0388"
 dependencies = [
  "ahash",
  "hashbrown 0.14.5",
