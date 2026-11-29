@@ -227,6 +227,35 @@ fn voice_polyphony_suite() {
         );
     }
 
+    for (label, speed, step) in [
+        ("stretch_sustain (speed=0.5, step=1.0)", 0.5, 1.0),
+        ("stretch_sustain (speed=0.8, step=1.0)", 0.8, 1.0),
+        ("stretch_sustain (speed=0.5, step=1.12)", 0.5, 1.12),
+    ] {
+        bench_polyphony(
+            label,
+            &client,
+            64,
+            256,
+            400,
+            |_| VoiceStart {
+                region: region_loop.clone(),
+                loop_shift: [0.0; 2],
+                mix: None,
+                read: None,
+                oscillator: None,
+                granular: None,
+                step,
+                gain: [[0.5, 0.0], [0.0, 0.5]],
+                lag: [kontra_voice::Lag::NONE; kontra_voice::LAGS],
+                envelope: env_sustain,
+                fade: None,
+                speed,
+            },
+            |_, _| {},
+        );
+    }
+
     bench_polyphony(
         "unity_pitch_moving_env (step=1.0)",
         &client,
