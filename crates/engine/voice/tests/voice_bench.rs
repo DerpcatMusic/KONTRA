@@ -420,35 +420,40 @@ fn voice_polyphony_suite() {
         |_, _| {},
     );
 
-    bench_polyphony(
-        "granular_cloud (density=30)",
-        &client,
-        32,
-        256,
-        80,
-        |_| VoiceStart {
-            region: region_loop.clone(),
-            loop_shift: [0.0; 2],
-            mix: None,
-            read: None,
-            oscillator: None,
-            granular: Some(Granular::new(
-                GranularSpec {
-                    grain_ms: 40.0,
-                    density: 30.0,
-                    position: 0.25,
-                    pitch_semitones: 0.0,
-                    spread: 0.5,
-                },
-                RATE,
-            )),
-            step: 1.0,
-            gain: [[0.5, 0.0], [0.0, 0.5]],
-            lag: [kontra_voice::Lag::NONE; kontra_voice::LAGS],
-            envelope: env_sustain,
-            fade: None,
-            speed: 1.0,
-        },
-        |_, _| {},
-    );
+    for (label, pitch_semitones) in [
+        ("granular_cloud (density=30)", 0.0),
+        ("granular_cloud (density=30, +7 st)", 7.0),
+    ] {
+        bench_polyphony(
+            label,
+            &client,
+            32,
+            256,
+            80,
+            |_| VoiceStart {
+                region: region_loop.clone(),
+                loop_shift: [0.0; 2],
+                mix: None,
+                read: None,
+                oscillator: None,
+                granular: Some(Granular::new(
+                    GranularSpec {
+                        grain_ms: 40.0,
+                        density: 30.0,
+                        position: 0.25,
+                        pitch_semitones,
+                        spread: 0.5,
+                    },
+                    RATE,
+                )),
+                step: 1.0,
+                gain: [[0.5, 0.0], [0.0, 0.5]],
+                lag: [kontra_voice::Lag::NONE; kontra_voice::LAGS],
+                envelope: env_sustain,
+                fade: None,
+                speed: 1.0,
+            },
+            |_, _| {},
+        );
+    }
 }
