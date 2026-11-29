@@ -29,7 +29,8 @@ macro_rules! impl_dsp_core {
 
 /// Verifies that a DSP processor is block-size invariant across `[1, 7, 64, 256]`,
 /// produces only finite samples, and resets cleanly to its initial state.
-pub fn assert_block_invariant_and_finite<F, P>(make: F, frames: usize, tol: f32)
+/// `what` names the processor in a failure.
+pub fn assert_block_invariant_and_finite<F, P>(what: &str, make: F, frames: usize, tol: f32)
 where
     F: Fn() -> P,
     P: DspCore,
@@ -49,7 +50,7 @@ where
     unit.process(&mut whole);
     assert!(
         whole.iter().flatten().all(|v| v.is_finite()),
-        "non-finite output on whole-block render"
+        "{what}: non-finite output on whole-block render"
     );
 
     for chunk in [1usize, 7, 64, 256] {
@@ -65,7 +66,7 @@ where
             .fold(0.0_f32, f32::max);
         assert!(
             max_err <= tol,
-            "block-size invariance failed for chunk={chunk}: max_err={max_err:e} > tol={tol:e}"
+            "{what}: block-size invariance failed for chunk={chunk}: max_err={max_err:e} > tol={tol:e}"
         );
     }
 }
