@@ -4,6 +4,7 @@
 //! not in memory are silence and counted, and the cursor keeps moving, so a
 //! note is never late and never drifts (rule 4).
 
+mod align;
 mod envelope;
 mod fade;
 mod granular;
@@ -1023,13 +1024,7 @@ impl Voice {
             let fit = if synth {
                 SCRATCH
             } else {
-                let peak = self.ramp.peak(self.step) * self.loop_tune;
-                let margin = if peak > 1.0 {
-                    2 * (sinc_half_for(peak) + 1) + 2
-                } else {
-                    4
-                };
-                (((SCRATCH.saturating_sub(margin)) as f64 / peak).floor() as usize).max(1)
+                fit_frames(self.ramp.peak(self.step) * self.loop_tune)
             };
             let mut n = fit.min(out.len() - done);
             let stretched = self.speed != 1.0;
@@ -1447,10 +1442,11 @@ impl Voice {
 
     /// `n` frames of a stretching voice into `raw`: its two heads read at the
     /// pitch's rate, each faded in and out over its grain (triangles that sum
-    /// to one), so the cursor moves at `speed` while the pitch holds. Head 0
-    /// plays the note's start in full.
-    // ponytail: a plain two-head overlap at a fixed 2048-frame grain, no
-    // waveform alignment; Kontakt's stretch is smoother on sustained tones.
+    /// to one), so the cursor moves at `speed` while the pitch holds. A head
+    /// restarts near the cursor, where it meets the other head in phase
+    /// ([`Self::restart_at`]). Head 0 plays the note's start in full.
+    // ponytail: a fixed 2048-frame grain; Time Machine's grain length and
+    // smoothing are held for scripts, not played.
     fn read_stretched(
         &mut self,
         scratch: &mut Scratch,
@@ -1459,13 +1455,13 @@ impl Voice {
         n: usize,
     ) -> usize {
         let at = self.at(0);
+        let step = self.step();
         if self.grain % GRAIN == HALF_GRAIN {
-            self.heads[0] = at;
+            self.heads[0] = self.restart_at(scratch, client, region, (self.heads[1], at, step));
         }
         if self.grain.is_multiple_of(GRAIN) {
-            self.heads[1] = at;
+            self.heads[1] = self.restart_at(scratch, client, region, (self.heads[0], at, step));
         }
-        let step = self.step();
         let a = self.read_window(
             scratch,
             client,
@@ -1497,6 +1493,92 @@ impl Voice {
         }
         self.grain += n as u64;
         filled
+    }
+
+    /// Where a head restarting at the cursor `at` starts, the other head now
+    /// at `other`, both reading at `step`: moved by up to [`align::RADIUS`]
+    /// output frames to where its first frames best match the other head's
+    /// next ones ([`align`]). The search reads ahead of what plays, so the
+    /// frames it finds not in memory are not counted as missing.
+    fn restart_at(
+        &mut self,
+        scratch: &mut Scratch,
+        client: &StreamClient,
+        region: &Region,
+        (other, at, step): (f64, f64, f64),
+    ) -> f64 {
+        let radius = align::RADIUS.min(fit_frames(step).saturating_sub(align::SPAN + 4) / 2);
+        if radius < align::MIN_RADIUS {
+            return at;
+        }
+        let missing = self.missing;
+        let mut template = [0.0; align::SPAN];
+        let mut candidates = [0.0; align::CANDIDATES];
+        let shift = if self.read_mono(scratch, client, region, (other, step), &mut template)
+            && let Some(template) = align::Template::new(&template)
+            && let Some(candidates) = candidates.get_mut(..align::SPAN + 2 * radius)
+            && self.read_mono(
+                scratch,
+                client,
+                region,
+                (at - radius as f64 * step, step),
+                candidates,
+            ) {
+            align::best_shift(&template, candidates, radius)
+        } else {
+            0
+        };
+        self.missing = missing;
+        at + shift as f64 * step
+    }
+
+    /// The mono sums of `out.len()` frames of the region read from `base`
+    /// at `step`, linearly interpolated: plain, but enough to match
+    /// waveforms by. False when the read window cannot hold them all.
+    fn read_mono(
+        &mut self,
+        scratch: &mut Scratch,
+        client: &StreamClient,
+        region: &Region,
+        (base, step): (f64, f64),
+        out: &mut [f32],
+    ) -> bool {
+        let cursor = (base, 0, step);
+        let Some((buf, lo, span)) =
+            self.prepare_window(scratch, client, region, out.len(), cursor, Ramp::NONE)
+        else {
+            return false;
+        };
+        let window = match buf {
+            WindowBuf::Ahead(from) => self.ahead.get(from..from + span),
+            WindowBuf::Scratch => scratch.window.get(..span),
+        }
+        .unwrap_or_default();
+        // At the recorded rate from a whole frame: the frames themselves.
+        if step == 1.0
+            && base.fract() == 0.0
+            && let Some(frames) = usize::try_from(base as i64 - lo)
+                .ok()
+                .and_then(|from| window.get(from..from + out.len()))
+        {
+            for (v, f) in out.iter_mut().zip(frames) {
+                *v = 0.5 * (f[0] + f[1]);
+            }
+            return true;
+        }
+        for (i, v) in out.iter_mut().enumerate() {
+            let x = base + step * i as f64 - lo as f64;
+            let b = x.floor();
+            let Some(&[y0, y1]) = usize::try_from(b as i64)
+                .ok()
+                .and_then(|b| window.get(b..b + 2))
+            else {
+                return false;
+            };
+            let (y0, y1) = (y0[0] + y0[1], y1[0] + y1[1]);
+            *v = 0.5 * (y0 + (y1 - y0) * (x - b) as f32);
+        }
+        true
     }
 
     /// Ensures the decoded source window for `n` frames at `(base, frames, first_step)`
@@ -1841,6 +1923,17 @@ fn fill_window(
         window.get_mut(end..).unwrap_or_default().fill([0.0; 2]);
     }
     missing
+}
+
+/// Output frames one read window of [`SCRATCH`] source frames holds at up to
+/// `peak` source frames per output frame, the interpolator's margin left.
+fn fit_frames(peak: f64) -> usize {
+    let margin = if peak > 1.0 {
+        2 * (sinc_half_for(peak) + 1) + 2
+    } else {
+        4
+    };
+    (((SCRATCH.saturating_sub(margin)) as f64 / peak).floor() as usize).max(1)
 }
 
 /// The window [`Voice::read_window`] reads for `n` frames: its first source
