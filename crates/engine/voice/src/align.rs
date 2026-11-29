@@ -18,7 +18,8 @@ pub(crate) const RADIUS: usize = 192;
 pub(crate) const MIN_RADIUS: usize = 8;
 /// The candidate frames of the widest search.
 pub(crate) const CANDIDATES: usize = SPAN + 2 * RADIUS;
-/// The match reads every second frame of [`SPAN`].
+/// The search reads every second frame of [`SPAN`]; the shift it picks is
+/// then checked against the nominal restart at every frame.
 const STRIDE: usize = 2;
 const TAPS: usize = SPAN / STRIDE;
 /// The candidate frames of one parity.
@@ -32,25 +33,32 @@ const MARGIN: f32 = 1e-3;
 /// Template or candidate energy below this is silence: nothing to match.
 const SILENT: f32 = 1e-10;
 
-/// The other head's continuation as the match reads it.
+/// The other head's continuation as the match reads it: every second frame
+/// for the search, every frame for the check.
 pub(crate) struct Template {
     taps: [f32; TAPS],
     energy: f32,
+    frames: [f32; SPAN],
+    frames_energy: f32,
 }
 
 impl Template {
     /// The template of `sums`, the mono sums of the other head's next
     /// [`SPAN`] frames; `None` when there are fewer or they are silent.
     pub(crate) fn new(sums: &[f32]) -> Option<Self> {
-        if sums.len() < SPAN {
-            return None;
-        }
+        let frames: [f32; SPAN] = sums.get(..SPAN)?.try_into().ok()?;
         let mut taps = [0.0; TAPS];
-        for (tap, &x) in taps.iter_mut().zip(sums.iter().step_by(STRIDE)) {
+        for (tap, &x) in taps.iter_mut().zip(frames.iter().step_by(STRIDE)) {
             *tap = x;
         }
         let energy = dot(&taps, &taps);
-        (energy > SILENT).then_some(Self { taps, energy })
+        let frames_energy = dot(&frames, &frames);
+        (energy > SILENT).then_some(Self {
+            taps,
+            energy,
+            frames,
+            frames_energy,
+        })
     }
 }
 
@@ -103,7 +111,24 @@ pub(crate) fn best_shift(template: &Template, sums: &[f32], radius: usize) -> is
         consider(coarse + d, &mut best);
         consider(coarse - d, &mut best);
     }
-    best
+    if best == 0 {
+        return 0;
+    }
+    // Every second frame aliases content near a quarter of the rate, where
+    // the search can prefer a shift that meets the other head worse than the
+    // nominal restart does: keep the shift only if every frame agrees.
+    let full = |shift: isize| -> Option<f32> {
+        let start = usize::try_from(reach + shift).ok()?;
+        let window = sums.get(start..start + SPAN)?;
+        let energy = dot(window, window);
+        (energy > SILENT)
+            .then(|| dot(&template.frames, window) / (template.frames_energy * energy).sqrt())
+    };
+    let nominal = full(0).unwrap_or(f32::NEG_INFINITY);
+    match full(best) {
+        Some(s) if s > nominal + MARGIN => best,
+        _ => 0,
+    }
 }
 
 /// `Σ a·b` over the template's taps, in sixteen independent sums so the
@@ -170,6 +195,47 @@ mod tests {
         assert_eq!(best_shift(&template, &[0.0; SPAN + 64], 32), 0);
         // Too few candidate frames for any shift: none is taken.
         assert_eq!(best_shift(&template, &sine(SPAN / 2, 64.0, 9.0), 32), 0);
+    }
+
+    /// Normalised correlation of `a` and `b` at every frame.
+    fn correlation(a: &[f32], b: &[f32]) -> f32 {
+        let ab: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+        let aa: f32 = a.iter().map(|x| x * x).sum();
+        let bb: f32 = b.iter().map(|x| x * x).sum();
+        ab / (aa * bb).sqrt()
+    }
+
+    #[test]
+    fn a_shift_never_meets_the_other_head_worse_than_the_nominal_restart() {
+        // A tone near a quarter of the rate aliases in the search's every
+        // second frame. Read alone, the search took shifts that met the other
+        // head near antiphase (-0.76 where the nominal restart gave 0.99).
+        let radius = 96;
+        for (low, high, gain) in [(60.0, 4.0, 3.0), (100.0, 4.0, 3.0), (400.0, 4.0, 3.0)]
+            .into_iter()
+            .chain([(100.0, 3.8, 1.0), (180.0, 4.2, 1.0), (400.0, 4.4, 3.0)])
+        {
+            for step in 0..24 {
+                let offset = step as f32 * 0.37;
+                let tone = |n: usize, phase: f32| {
+                    let x = n as f32 + phase;
+                    (std::f32::consts::TAU * x / low).sin()
+                        + gain * (std::f32::consts::TAU * x / high).sin()
+                };
+                let other: Vec<f32> = (0..SPAN).map(|n| tone(n, 0.0)).collect();
+                let candidates: Vec<f32> = (0..SPAN + 2 * radius)
+                    .map(|n| tone(n, offset - radius as f32))
+                    .collect();
+                let shift = best_shift(&Template::new(&other).unwrap(), &candidates, radius);
+                let at = (radius as isize + shift) as usize;
+                let moved = correlation(&other, &candidates[at..at + SPAN]);
+                let nominal = correlation(&other, &candidates[radius..radius + SPAN]);
+                assert!(
+                    moved >= nominal,
+                    "{low}+{high} at {offset}: shift {shift} meets at {moved:.3}, the nominal at {nominal:.3}"
+                );
+            }
+        }
     }
 
     #[test]
