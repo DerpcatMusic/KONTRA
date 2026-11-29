@@ -38,7 +38,7 @@ kontra-ui = { path = "../crates/app/ui" }
 kontra-ui-model = { path = "../crates/model/ui-model" }
 dirs = "5"
 kontra-library = { path = "../crates/app/library" }
-moose = { workspace = true, features = ["mui"] }
+moose = { workspace = true, features = ["morf"] }
 moose-clap = { workspace = true, features = ["mpe-input"], optional = true }
 moose-vst3 = { workspace = true, optional = true }
 moose-au = { workspace = true, optional = true }
@@ -46,7 +46,7 @@ clap-sys = { version = "0.5", optional = true }
 moose-standalone = { workspace = true, features = ["gui"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-mui-native-dialog = { workspace = true, features = ["xdg-portal"] }
+morf-native-dialog = { workspace = true, features = ["xdg-portal"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rfd = { version = "0.17", default-features = false }

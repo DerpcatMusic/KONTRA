@@ -85,7 +85,7 @@ def inspect_environment(ram: Path, initialize: bool) -> dict[str, str]:
     env = os.environ.copy()
     env.update(KONTRA_SCAN_ACTIVE="1", KONTRA_DISABLE_NETWORK="1",
                KONTRA_INSPECT_PROGRESS="1",
-               MUI_REPORTING_DISABLED="1", XDG_CACHE_HOME=str(ram / "cache"),
+               MORF_REPORTING_DISABLED="1", XDG_CACHE_HOME=str(ram / "cache"),
                KONTRA_LOG_DIR=str(ram / "logs"),
                KONTRA_REPORT_DIR=str(ram / "reports"))
     if initialize:

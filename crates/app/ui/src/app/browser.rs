@@ -2,7 +2,7 @@
 //! unified/separated format view, grid/cards layout) and the selected
 //! library's presets below, drilled into one folder at a time.
 
-use mui::prelude::*;
+use morf::prelude::*;
 
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -1837,7 +1837,7 @@ pub(super) struct Carried {
     pub preset: usize,
 }
 
-/// mui's double-click window.
+/// morf's double-click window.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 /// A preset row's pointer: a click selects it, a double-click or Enter loads
@@ -1853,7 +1853,7 @@ fn pick(
     out: &mut Vec<Action>,
 ) {
     let r = ui.get(id);
-    // The second click on the selected row is the double-click: mui's own
+    // The second click on the selected row is the double-click: morf's own
     // flag lives for one input intake, which a real host's release clears
     // before the next build reads it.
     let again = r.clicked

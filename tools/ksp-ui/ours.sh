@@ -16,7 +16,7 @@ sleep 1
 for page in "$@"; do
   python3 "$here/state.py" "$out/$page.state" "$here/lib/Instruments/$page.nki"
   rm -f "$saves/$page.nka"
-  env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE DISPLAY=$d MUI_RENDERER=cpu nice -n 19 \
+  env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE DISPLAY=$d MORF_RENDERER=cpu nice -n 19 \
     "$bin" --state "$out/$page.state" --output Discard >"$out/o-$page.log" 2>&1 & ed=$!
   sleep "${WAIT:-20}"
   DISPLAY=$d xdotool mousemove 1900 1270; sleep 1

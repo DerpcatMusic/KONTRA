@@ -12,5 +12,5 @@ workspace = true
 [dependencies]
 kontra-plugin = { path = "../../plugin", default-features = false }
 kontra-host = { path = "../../crates/app/host" }
-moose = { workspace = true, features = ["mui"] }
+moose = { workspace = true, features = ["morf"] }
 moose-standalone = { workspace = true, features = ["gui"] }

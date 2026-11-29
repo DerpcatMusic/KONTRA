@@ -9,7 +9,7 @@
 //! at once with [`apply`]. A text edit takes typed text the same way.
 
 use kontra_ui_model::{self as model, Interface, Kind, Orientation, PageRef, Sweep, WidgetRef};
-use mui::prelude::*;
+use morf::prelude::*;
 
 use crate::kit;
 use crate::theme::TEXT;
@@ -95,7 +95,7 @@ type Span = (usize, usize);
 struct Entry {
     n: usize,
     of: Ident,
-    /// Keep MUI's focus, selection and text input tied to this popup as its
+    /// Keep MORF's focus, selection and text input tied to this popup as its
     /// anchor follows the control's current index.
     ui_id: String,
     text: String,
@@ -302,7 +302,7 @@ fn snap(range: model::Range, v: f64) -> f64 {
 }
 
 /// Reference scene-unit line height for mouse wheel normalization (independent
-/// of host `mui::host::NOTCH_LINES` scroller speed and widget drag travel).
+/// of host `morf::host::NOTCH_LINES` scroller speed and widget drag travel).
 const WHEEL_LINE_PX: f64 = 20.0;
 /// Full-range wheel sweep in unscaled scene units (10 reference lines = 100%).
 const WHEEL_SWEEP_PX: f64 = 200.0;
@@ -403,7 +403,7 @@ pub fn read(
     {
         edits.push(left(n));
     }
-    let down = ui.pointer().buttons.contains(mui::input::Button::Primary);
+    let down = ui.pointer().buttons.contains(morf::input::Button::Primary);
     g.follow(tree);
     let mut over = Vec::new();
     for (i, &n) in order.iter().enumerate() {
@@ -844,7 +844,7 @@ fn cells(
 fn pad(
     ui: &Ui,
     id: &str,
-    r: &mui::input::Response,
+    r: &morf::input::Response,
     (tree, n): (&Interface, model::WidgetRef),
     g: &mut Gesture,
     edit: &dyn Fn(Set) -> Edit,
@@ -993,7 +993,7 @@ fn menu(
 fn browse(
     ui: &mut Ui,
     id: &str,
-    r: &mui::input::Response,
+    r: &morf::input::Response,
     (w, n): (&model::Widget, usize),
     scale: f64,
     g: &mut Gesture,

@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use kontra_ui_model::{self as model, Interface, Kind, PageRef, Presentation, Role};
-use mui::prelude::*;
+use morf::prelude::*;
 
 use kontra_ui_pictures::Pictures;
 
@@ -1187,7 +1187,7 @@ fn words_el(
 /// picture pixel. A picture without fixed areas along an axis stretches
 /// whole along it.
 fn sliced(
-    img: &Arc<mui::prelude::Image>,
+    img: &Arc<morf::prelude::Image>,
     meta: &model::ImageMeta,
     (w, h): (f64, f64),
     scale: f64,
@@ -1238,7 +1238,7 @@ fn bitmap_words(
     stack(layers).w(width).h(height).radius(0.).clip()
 }
 
-fn image(img: &Arc<mui::prelude::Image>, w: f64, h: f64) -> El {
+fn image(img: &Arc<morf::prelude::Image>, w: f64, h: f64) -> El {
     block(w, h)
         .radius(0.)
         .fill(Fill::Image(img.clone(), Fit::Fill))
@@ -1261,7 +1261,7 @@ mod lifecycle_memo_tests {
     use super::*;
 
     /// AC4: Splicing widgets in the middle of a page (Conflux `native_ui`)
-    /// must not bust MUI memos for shifted tail widgets.
+    /// must not bust MORF memos for shifted tail widgets.
     #[test]
     fn lifecycle_stable_memo_keys_survive_widget_splice_without_busting_tail() {
         let mut tree = Interface::default();
@@ -1292,14 +1292,14 @@ mod lifecycle_memo_tests {
         }
         let mut ui = crate::ui();
         let mut pics = Pictures::new(Box::new(|_| None));
-        let size = Some(mui::prelude::Size::new(400., 300.));
+        let size = Some(morf::prelude::Size::new(400., 300.));
         let (el, first_built) = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (1., &[]));
         assert_eq!(first_built, 10);
-        ui.frame(el, size, mui::input::Input::default(), 1. / 60.)
+        ui.frame(el, size, morf::input::Input::default(), 1. / 60.)
             .unwrap();
         let (el, idle_built) = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (1., &[]));
         assert_eq!(idle_built, 0);
-        ui.frame(el, size, mui::input::Input::default(), 1. / 60.)
+        ui.frame(el, size, morf::input::Input::default(), 1. / 60.)
             .unwrap();
         // Insert 2 popover widgets at index 3 (shifting 3..10 -> 5..12).
         for j in 0..2 {
@@ -1317,7 +1317,7 @@ mod lifecycle_memo_tests {
             splice_built, 2,
             "splicing 2 widgets must not bust memos of shifted tail widgets"
         );
-        ui.frame(el, size, mui::input::Input::default(), 1. / 60.)
+        ui.frame(el, size, morf::input::Input::default(), 1. / 60.)
             .unwrap();
     }
 }

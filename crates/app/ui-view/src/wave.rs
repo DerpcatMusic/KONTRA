@@ -22,7 +22,7 @@
 use std::sync::Arc;
 
 use kontra_ui_model as model;
-use mui::prelude::*;
+use morf::prelude::*;
 
 /// The cursor when the script sets no `WAVE_CURSOR_COLOR`.
 const CURSOR: u32 = 0xDFA054;

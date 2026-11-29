@@ -14,9 +14,9 @@ use kontra_ui::app::{
 use kontra_ui_model::{
     self as model, Interface, Kind, MenuItem, Page, PageRef, Range, Rect, Size as ModelSize, Widget,
 };
-use mui::Clipboard;
-use mui::host::{Driver, Shared, View, Wheel};
-use mui::prelude::{Buttons, El, Input, Mods, Point, PointerInput, Size, Ui, Vec2};
+use morf::Clipboard;
+use morf::host::{Driver, Shared, View, Wheel};
+use morf::prelude::{Buttons, El, Input, Mods, Point, PointerInput, Size, Ui, Vec2};
 
 const WIN: Size = Size::new(1180., 780.);
 

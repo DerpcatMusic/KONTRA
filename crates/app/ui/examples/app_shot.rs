@@ -12,7 +12,7 @@ use kontra_ui::Pictures;
 use kontra_ui::app::{
     self, Action, App, Envelope, Filter, Format, Library, Part, PartTab, Pass, Sound, Stats, Zone,
 };
-use mui::prelude::{Buttons, Input, Point, PointerInput, Size, Ui};
+use morf::prelude::{Buttons, Input, Point, PointerInput, Size, Ui};
 
 /// This thread's CPU time where Linux reports it, else the wall clock: a
 /// frame's cost on a busy machine is what it ran, not what it waited.
@@ -127,7 +127,7 @@ impl Shot {
             let dy = if i < 30 { 40. } else { -40. };
             let input = Input {
                 pointer,
-                wheel: mui::prelude::Vec2::new(0., dy),
+                wheel: morf::prelude::Vec2::new(0., dy),
                 ..Default::default()
             };
             costs.push(self.frame(input)?.0);
@@ -484,9 +484,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 fn paint(ui: &Ui, w: u16, h: u16, zoom: f64) -> Result<Vec<u8>, Box<dyn Error>> {
     let scene = ui.scene().ok_or("no scene")?;
-    Ok(mui_headless::Raster::new(w, h).draw(scene, zoom)?)
+    Ok(morf_headless::Raster::new(w, h).draw(scene, zoom)?)
 }
 
 fn save(file: &Path, w: u16, h: u16, rgba: &[u8]) -> Result<(), Box<dyn Error>> {
-    Ok(mui_headless::write_png(file, w.into(), h.into(), rgba)?)
+    Ok(morf_headless::write_png(file, w.into(), h.into(), rgba)?)
 }

@@ -21,7 +21,7 @@ xvfb=$!
 sleep 1
 kill -0 $xvfb 2>/dev/null || { echo "FAIL Xvfb did not start"; exit 1; }
 "$bin" state "$instrument" "$out/click.state"
-DISPLAY=$display WAYLAND_DISPLAY='' MUI_RENDERER=cpu nice -n 19 \
+DISPLAY=$display WAYLAND_DISPLAY='' MORF_RENDERER=cpu nice -n 19 \
     "$bin" --state "$out/click.state" --output Discard >"$out/click.log" 2>&1 &
 editor=$!
 trap 'kill $editor $xvfb 2>/dev/null || true' EXIT

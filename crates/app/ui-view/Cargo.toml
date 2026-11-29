@@ -12,8 +12,8 @@ workspace = true
 kontra-library = { path = "../library" }
 kontra-ui-model = { path = "../../model/ui-model" }
 kontra-ui-pictures = { path = "../ui-pictures" }
-mui = { workspace = true }
+morf = { workspace = true }
 
 [dev-dependencies]
-mui-headless = { workspace = true }
+morf-headless = { workspace = true }
 png = "0.18"

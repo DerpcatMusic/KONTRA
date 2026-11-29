@@ -2,7 +2,7 @@
 //! thread, so no frame waits on it. [`crate::Tick`] takes what was picked
 //! and scans it.
 //!
-//! On Linux the picker uses the desktop portal through `mui-native-dialog`.
+//! On Linux the picker uses the desktop portal through `morf-native-dialog`.
 //! Closing the editor cancels its request. The dialog service joins its
 //! workers at plugin teardown.
 //!
@@ -52,7 +52,7 @@ impl Wanted {
 }
 
 #[cfg(target_os = "linux")]
-type Job = mui_native_dialog::DialogJob;
+type Job = morf_native_dialog::DialogJob;
 #[cfg(not(target_os = "linux"))]
 type Job = std::thread::JoinHandle<Option<PathBuf>>;
 
@@ -67,7 +67,7 @@ enum Picker {
 #[derive(Default)]
 pub struct Dialog {
     #[cfg(target_os = "linux")]
-    service: mui_native_dialog::DialogService,
+    service: morf_native_dialog::DialogService,
     picker: Mutex<Option<Picker>>,
     /// The host's Win32 window the editor opened in; 0 when none.
     owner: AtomicIsize,
@@ -117,7 +117,7 @@ impl Dialog {
         save_name: Option<&str>,
         from: Option<PathBuf>,
     ) -> Result<Job, String> {
-        use mui_native_dialog::{DialogKind, DialogRequest, Parent};
+        use morf_native_dialog::{DialogKind, DialogRequest, Parent};
         let xid = self.x11_parent.load(Ordering::Acquire);
         let kind = match save_name {
             Some(file_name) => DialogKind::SaveFile {
@@ -151,7 +151,7 @@ impl Dialog {
                     d = d.set_directory(from);
                 }
                 if cfg!(windows) && owner != 0 {
-                    d = d.set_parent(&moose::mui::ParentWindow::win32(owner));
+                    d = d.set_parent(&moose::morf::ParentWindow::win32(owner));
                 }
                 if let Some(file_name) = save_name {
                     d.set_file_name(file_name).save_file()
@@ -239,7 +239,7 @@ impl Dialog {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use mui_native_dialog::{DialogKind, DialogRequest, Parent};
+    use morf_native_dialog::{DialogKind, DialogRequest, Parent};
     use std::time::{Duration, Instant};
 
     #[test]

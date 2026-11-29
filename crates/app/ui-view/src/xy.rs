@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use kontra_ui_model as model;
-use mui::prelude::*;
+use morf::prelude::*;
 
 /// The frame's inset, in points: a stock cursor's centre travels from it
 /// to its far line (one in from the opposite inset).

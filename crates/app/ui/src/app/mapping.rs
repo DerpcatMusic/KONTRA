@@ -3,7 +3,7 @@
 //! cell last picked, and the picked zone's root, tune, volume and pan. A
 //! pick auditions; picking the same cell again cycles the zones under it.
 
-use mui::prelude::*;
+use morf::prelude::*;
 
 use super::rack::pan_text;
 use super::{Action, Part, View, Zone};

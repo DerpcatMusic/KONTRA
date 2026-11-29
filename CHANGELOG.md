@@ -38,10 +38,10 @@ The hand-written notes of the 0.3 series (the previous engine) are kept in
 
 ## 0.6.22 — 2026-11-23
 
-- mui,kontra: flat slider look for any plugin; quiet horizontal sliders stay horizontal (#131)
+- morf,kontra: flat slider look for any plugin; quiet horizontal sliders stay horizontal (#131)
 - fix(moose): harden AU and AAX host integration (#127)
 - Fix KONTRA plugin load checks and idle editor updates (#126)
-- moose,mui: Wave 1A + 1B — retire legacy GUI/truce/winit/wgpu 29, archive 4 plugins & sync lockfiles (#121)
+- moose,morf: Wave 1A + 1B — retire legacy GUI/truce/winit/wgpu 29, archive 4 plugins & sync lockfiles (#121)
 
 ## 0.6.21 — 2026-11-22
 
@@ -57,7 +57,7 @@ The hand-written notes of the 0.3 series (the previous engine) are kept in
 - feat(kontra): IR vNext Phase 1A — separate decay/release curves, equal-power & CC crossfades, lorand/hirand random start rules (#109)
 - fix(ci): drop Python 3.11 tomllib and unset CARGO_TARGET_DIR when installing cargo-moose (#108)
 - fix(ci): drop Python 3.11 tomllib and unset CARGO_TARGET_DIR when installing cargo-moose (#108)
-- feat(kontra,moose): complete new MUI + MOOSE cross-device migration (AU multi-out, Wayland resize, X11 dialog parenting, cancel/log hooks, mui::audit) (#107)
+- feat(kontra,moose): complete new MORF + MOOSE cross-device migration (AU multi-out, Wayland resize, X11 dialog parenting, cancel/log hooks, morf::audit) (#107)
 - feat(kontra): browse .sfz, .dspreset, and multi-preset .sf2 banks (Bank.sf2/BBB:PPP Name.sf2p) (#106)
 - fix(ci): run mirror-locks.sh from exported dest dir so monorepo .cargo/config.toml does not mask public Cargo.lock (#105)
 - moose: AU ABI v14, modernized AAX, wait-free audio entry, and 4-format plugin wiring (#104)
@@ -76,7 +76,7 @@ The hand-written notes of the 0.3 series (the previous engine) are kept in
 - Accept shipped UI font licenses in Nightly bundles ([#49](https://github.com/DerpcatMusic/KONTRA/pull/49) by @DerpcatMusic)
 - Fix cold explicit-target packaging for 0.3.306 ([#42](https://github.com/DerpcatMusic/KONTRA/pull/42) by @DerpcatMusic)
 - Ship only the universal macOS installer ([#36](https://github.com/DerpcatMusic/KONTRA/pull/36) by @DerpcatMusic)
-- Adopt current MUI native host, browser layout and portal dialogs ([#32](https://github.com/DerpcatMusic/KONTRA/pull/32) by @DerpcatMusic)
+- Adopt current MORF native host, browser layout and portal dialogs ([#32](https://github.com/DerpcatMusic/KONTRA/pull/32) by @DerpcatMusic)
 - docs: make README ultra concise ([#30](https://github.com/DerpcatMusic/KONTRA/pull/30) by @DerpcatMusic)
 - Expose safe macOS signing phase diagnostics ([#28](https://github.com/DerpcatMusic/KONTRA/pull/28) by @DerpcatMusic)
 - Ship reviewed 0.3.123 core fixes and native VST3 bridge completion ([#26](https://github.com/DerpcatMusic/KONTRA/pull/26) by @DerpcatMusic)
@@ -474,8 +474,8 @@ The hand-written notes of the 0.3 series (the previous engine) are kept in
 - Downloads now always give you the newest build, updated with every change. ([#1221](https://github.com/DerpcatMusic/KONTRA/pull/1221) by @DerpcatMusic)
 - feat(inspect): show instrument load stage timings ([#1396](https://github.com/DerpcatMusic/KONTRA/pull/1396) by @DerpcatMusic)
 - build: restore the Windows graphics dependency versions in the lockfile ([#1398](https://github.com/DerpcatMusic/KONTRA/pull/1398) by @DerpcatMusic)
-- ui: CPU snapshots render through mui-headless ([#1390](https://github.com/DerpcatMusic/KONTRA/pull/1390) by @DerpcatMusic)
-- deps: lock latest MUI and moose main ([#1388](https://github.com/DerpcatMusic/KONTRA/pull/1388) by @DerpcatMusic)
+- ui: CPU snapshots render through morf-headless ([#1390](https://github.com/DerpcatMusic/KONTRA/pull/1390) by @DerpcatMusic)
+- deps: lock latest MORF and moose main ([#1388](https://github.com/DerpcatMusic/KONTRA/pull/1388) by @DerpcatMusic)
 - docs: a Progress page with measured numbers, plain issue forms, README ([#1375](https://github.com/DerpcatMusic/KONTRA/pull/1375) by @DerpcatMusic)
 - chore(tools): count heap allocations inside the audio callback ([#1368](https://github.com/DerpcatMusic/KONTRA/pull/1368) by @DerpcatMusic)
 - ci: readable versions, a daily release with history, credited notes ([#1370](https://github.com/DerpcatMusic/KONTRA/pull/1370) by @DerpcatMusic)
@@ -488,8 +488,8 @@ The hand-written notes of the 0.3 series (the previous engine) are kept in
 - ci: no size-count conflicts between PRs; site build only for site changes ([#1350](https://github.com/DerpcatMusic/KONTRA/pull/1350) by @DerpcatMusic)
 - Scoreboard: key-up fits at the bound are unfitted; fast repeats scored against v3's own key-up jitter ([#1347](https://github.com/DerpcatMusic/KONTRA/pull/1347) by @DerpcatMusic)
 - ci: retire the framework source gate (red since #1316) ([#1341](https://github.com/DerpcatMusic/KONTRA/pull/1341) by @DerpcatMusic)
-- Track MUI and moose main instead of pinned revs ([#1316](https://github.com/DerpcatMusic/KONTRA/pull/1316) by @DerpcatMusic)
-- Migrate KONTRA to the shared MUI and Moose stack ([#1298](https://github.com/DerpcatMusic/KONTRA/pull/1298) by @DerpcatMusic)
+- Track MORF and moose main instead of pinned revs ([#1316](https://github.com/DerpcatMusic/KONTRA/pull/1316) by @DerpcatMusic)
+- Migrate KONTRA to the shared MORF and Moose stack ([#1298](https://github.com/DerpcatMusic/KONTRA/pull/1298) by @DerpcatMusic)
 - Laws: the 7 laws with no Kontakt8.exe address read as measured only ([#1265](https://github.com/DerpcatMusic/KONTRA/pull/1265) by @DerpcatMusic)
 - Laws: exact inverses replace hand-written unit conversions ([#1263](https://github.com/DerpcatMusic/KONTRA/pull/1263) by @DerpcatMusic)
 - Laws: finish the migration, one name per law, binary-verified addresses, kontra-inspect law ([#1258](https://github.com/DerpcatMusic/KONTRA/pull/1258) by @DerpcatMusic)

@@ -177,7 +177,7 @@ pub struct Shared {
     view: Mutex<editor::Snapshot>,
     dirty: AtomicBool,
     /// Coalesced wakeup handle for the currently open editor window.
-    waker: Mutex<Option<moose::mui::EditorWaker>>,
+    waker: Mutex<Option<moose::morf::EditorWaker>>,
     progress: Arc<kontra_protocol::LoadProgress>,
     /// Loads asked for and loads carried out: the editor shows one loading
     /// while the first is ahead.
@@ -249,7 +249,7 @@ impl Shared {
         self.wake_tick();
     }
 
-    pub fn set_waker(&self, waker: Option<moose::mui::EditorWaker>) {
+    pub fn set_waker(&self, waker: Option<moose::morf::EditorWaker>) {
         *lock(&self.waker) = waker;
     }
 

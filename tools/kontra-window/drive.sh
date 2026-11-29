@@ -46,7 +46,7 @@ sleep 1
 kill -0 $xvfb 2>/dev/null || { echo "FAIL Xvfb did not start: $(tail -3 "$out/xvfb.log")"; exit 1; }
 "$bin" state "$instrument" "$out/part.state"
 # The ALSA null device: an audio callback (the engine runs in it), no sound.
-DISPLAY=$display WAYLAND_DISPLAY='' MUI_RENDERER=cpu nice -n 19 \
+DISPLAY=$display WAYLAND_DISPLAY='' MORF_RENDERER=cpu nice -n 19 \
     "$bin" --state "$out/part.state" --output Discard >"$out/run.log" 2>&1 &
 editor=$!
 trap 'kill $editor $xvfb 2>/dev/null || true' EXIT

@@ -40,12 +40,12 @@ new symbol; root must bind it or use support export.
 
 | Row | Name | Caller/thread role | Scope |
 | --- | --- | --- | --- |
-| 0 | ui_build_frame | editor_ui | Entire app build closure returning El; excludes later MUI resolve, renderer and present |
+| 0 | ui_build_frame | editor_ui | Entire app build closure returning El; excludes later MORF resolve, renderer and present |
 | 1 | ui_snapshot_readback | editor_ui | Selection/view snapshot, ensure/resize and before-copy |
 | 2 | ui_control_readback | editor_ui | Display scalar/typed/meter/waveform capture in the shown face |
 | 3 | ui_control_capture | editor_ui | Save-multi UI control capture only, not arbitrary host state serialization |
 | 4 | ui_projection_sync | editor_ui | Face/model reconciliation, native patch materialization/readback/model update |
-| 5 | ui_authored_layout_submission | editor_ui | Authored-size/native draw-to-El, or IR/generated view-to-El; not later global MUI layout |
+| 5 | ui_authored_layout_submission | editor_ui | Authored-size/native draw-to-El, or IR/generated view-to-El; not later global MORF layout |
 | 6 | ui_native_script | editor_ui | Native module/VM initialization, graph render, event calls and deferred Canvas Lua calls |
 | 7 | ui_native_canvas_submission | editor_ui_deferred_canvas | Deferred Canvas callback through CPU command/path conversion into Draw items |
 | 8 | worker_script_effects | serialized_load_worker | Background Load::run apply_effects; includes lock waits and publication |
@@ -76,7 +76,7 @@ KONTRA_LOOP_CACHE="$OWNED_RUN/cache" \
 "$LIBTEST" --exact ui::loop_audit::loop_audit_conflux --ignored --nocapture --test-threads=1
 ```
 
-This benchmark measures the real IR view plus MUI headless frame resolve and CPU
+This benchmark measures the real IR view plus MORF headless frame resolve and CPU
 software paint. It does **not** invoke the full plugin editor or authored NativeUI
 session, so it cannot collect the live profiler phases or prove GPU-present lag.
 The old `build_ms` includes IR build **and** frame resolve; `paint_ms` is software

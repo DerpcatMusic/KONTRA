@@ -5,7 +5,7 @@
 //! names read over any of it, and fading from opaque at the left to
 //! nothing at the right.
 
-use mui::prelude::Image;
+use morf::prelude::Image;
 
 use crate::theme::{CONTROL, TEXT, TIGHT};
 

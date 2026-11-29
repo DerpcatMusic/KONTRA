@@ -16,5 +16,5 @@ kontra-lua = { path = "../../crates/script/lua" }
 kontra-stream = { path = "../../crates/engine/stream" }
 kontra-ui = { path = "../../crates/app/ui" }
 kontra-ui-model = { path = "../../crates/model/ui-model" }
-mui = { workspace = true }
-mui-headless = { workspace = true }
+morf = { workspace = true }
+morf-headless = { workspace = true }

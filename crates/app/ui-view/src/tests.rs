@@ -3,7 +3,7 @@ use std::time::Duration;
 use kontra_ui_model::{
     Asset, AssetKind, AssetRef, ImageMeta, ImageUse, Page, Range, Rect, Rgba, Role, Size, Widget,
 };
-use mui::prelude::{Input, Size as ViewSize};
+use morf::prelude::{Input, Size as ViewSize};
 
 use super::*;
 
@@ -31,7 +31,7 @@ fn paint(ui: &mut Ui, el: El, w: u16, h: u16) -> Vec<[u8; 4]> {
     );
     let rgba = ui
         .scene()
-        .map(|s| mui_headless::Raster::new(w, h).draw(s, 1.0));
+        .map(|s| morf_headless::Raster::new(w, h).draw(s, 1.0));
     assert!(matches!(rgba, Some(Ok(_))), "painted on the CPU");
     rgba.and_then(Result::ok)
         .unwrap_or_default()
@@ -754,9 +754,9 @@ fn hovering_a_control_shows_its_help() {
     }
     let mut pictures = pictures(wall, knob);
     let mut ui = crate::ui();
-    let hover = mui::prelude::PointerInput {
-        pos: Some(mui::prelude::Point::new(8., 8.)),
-        ..mui::prelude::PointerInput::default()
+    let hover = morf::prelude::PointerInput {
+        pos: Some(morf::prelude::Point::new(8., 8.)),
+        ..morf::prelude::PointerInput::default()
     };
     let mut tip = None;
     for dt in [0.016, 0.016, 1.0] {
@@ -837,7 +837,7 @@ fn the_wheel_over_a_scrolling_region_never_scrolls_the_rack() {
         let (el, _) = page(&mut ui, 0, &tree, PageRef(0), &mut pictures, (1., &[]));
         let rack = col![col![el, block(200., 600.)].scroll().h(200.).id("rack")];
         let input = Input {
-            pointer: mui::prelude::PointerInput {
+            pointer: morf::prelude::PointerInput {
                 pos: Some(Point::new(50., 50.)),
                 ..Default::default()
             },
@@ -1976,12 +1976,12 @@ fn a_snapshot_swap_decodes_nothing_and_builds_only_what_changed() {
     // The page leaves the frame (another tab) while input arrives, and
     // comes back.
     for buttons in [
-        mui::prelude::Buttons::PRIMARY,
-        mui::prelude::Buttons::default(),
+        morf::prelude::Buttons::PRIMARY,
+        morf::prelude::Buttons::default(),
     ] {
         let input = Input {
-            pointer: mui::prelude::PointerInput {
-                pos: Some(mui::prelude::Point::new(1., 1.)),
+            pointer: morf::prelude::PointerInput {
+                pos: Some(morf::prelude::Point::new(1., 1.)),
                 buttons,
                 ..Default::default()
             },

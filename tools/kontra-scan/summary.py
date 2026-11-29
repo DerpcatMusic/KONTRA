@@ -72,7 +72,7 @@ for version, rows in versions.items():
                 if v.get('passive_value_changes', 0):
                     mechanisms['passive render changes semantic control value'].add(path)
                 for render in v.get('renders',[]):
-                    if render.get('budget_hit'):mechanisms['Original paint: MUI tree budget'].add(path)
+                    if render.get('budget_hit'):mechanisms['Original paint: MORF tree budget'].add(path)
                     background=render.get('background',{})
                     if background.get('plain_background_fraction',0)>.9:mechanisms['page >90% plain background candidate'].add(path)
                 if v.get('custom_font_uses'):mechanisms['authored custom font'].add(path)

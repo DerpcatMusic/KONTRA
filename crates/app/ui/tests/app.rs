@@ -5,7 +5,7 @@
 use kontra_ui::app::{
     self, Action, App, Envelope, Face, Format, Library, Param, Part, PartTab, Sound,
 };
-use mui::prelude::{Buttons, Input, Key, KeyPress, Mods, Point, PointerInput, Size, Ui};
+use morf::prelude::{Buttons, Input, Key, KeyPress, Mods, Point, PointerInput, Size, Ui};
 
 mod common;
 use common::{about_app, click, clicks, frame, settle};
@@ -502,10 +502,10 @@ fn the_presets_walk_and_load_by_keys() {
     assert_eq!(app.view.preset_search, "");
 }
 
-/// MUI's built-in layout/accessibility/occlusion/idle-rebuild audit across
+/// MORF's built-in layout/accessibility/occlusion/idle-rebuild audit across
 /// KONTRA's design size and key tabs/sheets.
 #[test]
-fn mui_audit_passes_across_sizes_and_views() {
+fn morf_audit_passes_across_sizes_and_views() {
     let sizes = [Size::new(1180., 780.), Size::new(1475., 975.)];
 
     // 1. Default Rack view with a loaded library and part.
@@ -536,7 +536,7 @@ fn mui_audit_passes_across_sizes_and_views() {
         },
         ..App::default()
     };
-    let findings = mui::audit::audit(&mut ui, sizes, |ui| app::view(ui, &mut app).el);
+    let findings = morf::audit::audit(&mut ui, sizes, |ui| app::view(ui, &mut app).el);
     assert!(
         findings.is_empty(),
         "Rack view audit findings:\n{}",
@@ -549,7 +549,7 @@ fn mui_audit_passes_across_sizes_and_views() {
 
     // 2. Mixer tab.
     app.view.tab = app::Tab::Mixer;
-    let findings = mui::audit::audit(&mut ui, sizes, |ui| app::view(ui, &mut app).el);
+    let findings = morf::audit::audit(&mut ui, sizes, |ui| app::view(ui, &mut app).el);
     assert!(
         findings.is_empty(),
         "Mixer view audit findings:\n{}",
@@ -563,7 +563,7 @@ fn mui_audit_passes_across_sizes_and_views() {
     // 3. Report tab.
     app.view.tab = app::Tab::Report;
     app.report.push("Sample notice for audit".into());
-    let findings = mui::audit::audit(&mut ui, sizes, |ui| app::view(ui, &mut app).el);
+    let findings = morf::audit::audit(&mut ui, sizes, |ui| app::view(ui, &mut app).el);
     assert!(
         findings.is_empty(),
         "Report view audit findings:\n{}",
@@ -581,7 +581,7 @@ fn mui_audit_passes_across_sizes_and_views() {
         ("About", app::Sheet::About),
     ] {
         app.view.sheet = Some(sheet);
-        let findings = mui::audit::audit(
+        let findings = morf::audit::audit(
             &mut ui,
             [Size::new(900., 600.), Size::new(1180., 780.)],
             |ui| app::view(ui, &mut app).el,
@@ -609,7 +609,7 @@ fn mui_audit_passes_across_sizes_and_views() {
         if let Some(p) = app.parts.first_mut() {
             p.tab = tab;
         }
-        let findings = mui::audit::audit(
+        let findings = morf::audit::audit(
             &mut ui,
             [Size::new(900., 600.), Size::new(1180., 780.)],
             |ui| app::view(ui, &mut app).el,
@@ -710,10 +710,10 @@ fn protected_library_surfaces_lock_badge_name_banner_and_passes_audit() {
         "empty protected library should show protection notice instead of generic empty text"
     );
 
-    // Both Grid and Cards browser layouts pass MUI audit cleanly with protected libraries.
+    // Both Grid and Cards browser layouts pass MORF audit cleanly with protected libraries.
     for tiles in [app::Tiles::Grid, app::Tiles::Cards] {
         app.view.tiles = tiles;
-        let findings = mui::audit::audit(
+        let findings = morf::audit::audit(
             &mut ui,
             [Size::new(900., 600.), Size::new(1180., 780.)],
             |ui| app::view(ui, &mut app).el,
@@ -874,7 +874,7 @@ fn unified_and_separated_library_views_filter_and_sort_cleanly() {
     app.view.library_filter = app::LibraryFilter::All;
     for lv in [app::LibraryView::Unified, app::LibraryView::Separated] {
         app.view.library_view = lv;
-        let findings = mui::audit::audit(
+        let findings = morf::audit::audit(
             &mut ui,
             [Size::new(900., 600.), Size::new(1180., 780.)],
             |ui| app::view(ui, &mut app).el,
@@ -993,8 +993,8 @@ fn selected_and_hovered_library_pops_out_over_siblings_without_duplicate_banner(
         "hovered library should pop out: base={base_size:?}, hovered={hovered_size:?}"
     );
 
-    // Selected library state passes MUI audit cleanly with no occlusion or idle rebuilds.
-    let findings = mui::audit::audit(&mut ui, [Size::new(1180., 780.)], |ui| {
+    // Selected library state passes MORF audit cleanly with no occlusion or idle rebuilds.
+    let findings = morf::audit::audit(&mut ui, [Size::new(1180., 780.)], |ui| {
         app::view(ui, &mut app).el
     });
     assert!(
@@ -1092,14 +1092,14 @@ fn one_part() -> App {
     }
 }
 
-/// The classic controls are on screen, pass MUI's audit at both sizes, and
+/// The classic controls are on screen, pass MORF's audit at both sizes, and
 /// each drives what it drove: master gain, pan, pitch bend and CC 1.
 #[test]
 fn the_classic_controls_are_back_and_drive_their_params() {
     let sizes = [Size::new(1180., 780.), Size::new(1475., 975.)];
     let mut ui = kontra_ui::ui();
     let mut app = one_part();
-    let findings = mui::audit::audit(&mut ui, sizes, |ui| app::view(ui, &mut app).el);
+    let findings = morf::audit::audit(&mut ui, sizes, |ui| app::view(ui, &mut app).el);
     assert!(findings.is_empty(), "{findings:?}");
     settle(&mut ui, &mut app);
     let scene = ui.scene().unwrap();
@@ -1275,8 +1275,8 @@ fn report_hides_latent_diagnostics_until_developer_toggle_is_enabled() {
         "Latent diagnostic must appear when Developer toggle is enabled"
     );
 
-    // Passes MUI audit with Developer mode on.
-    let findings = mui::audit::audit(&mut ui, [Size::new(1180., 780.)], |ui| {
+    // Passes MORF audit with Developer mode on.
+    let findings = morf::audit::audit(&mut ui, [Size::new(1180., 780.)], |ui| {
         app::view(ui, &mut app).el
     });
     assert!(

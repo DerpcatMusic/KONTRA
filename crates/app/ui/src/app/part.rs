@@ -2,7 +2,7 @@
 //! articulations, what the instrument holds, its scripts.
 
 use kontra_ui_model::PageRef;
-use mui::prelude::*;
+use morf::prelude::*;
 
 use super::{Action, FACE_SCALES, Part, PartTab, View};
 use crate::keyboard::note_name;

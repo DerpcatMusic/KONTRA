@@ -1,5 +1,5 @@
-//! What each interaction costs the editor, through MUI's own frame
-//! scheduler (`mui::host::Driver`) on a 60 Hz clock, with the CPU
+//! What each interaction costs the editor, through MORF's own frame
+//! scheduler (`morf::host::Driver`) on a 60 Hz clock, with the CPU
 //! presenter's damage-limited render after every frame the driver builds.
 //! One JSON line per interaction: the frames built and the frames that drew
 //! pixels in the 2 s after the input, the tick the last one ran on, and per
@@ -16,12 +16,12 @@ use std::error::Error;
 use std::time::{Duration, Instant};
 
 use kontra_ui::app::{self, App, Format, Library};
-use mui::Clipboard;
-use mui::host::{Driver, Shared, View, Wheel};
-use mui::input::{Button, Buttons, Mods};
-use mui::prelude::{El, Input, Point, Ui};
-use mui::vello::kurbo::Affine;
-use mui::vello::software::Renderer;
+use morf::Clipboard;
+use morf::host::{Driver, Shared, View, Wheel};
+use morf::input::{Button, Buttons, Mods};
+use morf::prelude::{El, Input, Point, Ui};
+use morf::vello::kurbo::Affine;
+use morf::vello::software::Renderer;
 
 const SIZE: (u32, u32) = (1180, 900);
 const TICK: Duration = Duration::from_micros(16_667);
@@ -140,7 +140,7 @@ impl Probe {
         );
         if let Some(dir) = std::env::var_os("PROBE_SHOT") {
             let file = std::path::Path::new(&dir).join(format!("{name}.png"));
-            mui_headless::write_png(&file, SIZE.0, SIZE.1, &self.cpu.rgba8())?;
+            morf_headless::write_png(&file, SIZE.0, SIZE.1, &self.cpu.rgba8())?;
         }
         Ok(())
     }

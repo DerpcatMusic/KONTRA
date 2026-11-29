@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use kontra_host::state::{Saved, SavedPart};
 use kontra_ui_model::Kind;
-use moose::mui::mui::prelude::{Buttons, Input, Point, PointerInput, Size as ViewSize};
+use moose::morf::morf::prelude::{Buttons, Input, Point, PointerInput, Size as ViewSize};
 
 use super::*;
 use crate::Tick;
@@ -53,7 +53,7 @@ fn probe(name: &str, path: PathBuf, browser_hidden: bool) {
     let (mut app, mut shown, mut mine) = (App::default(), Shown::default(), Mine::default());
     let mut ui = kontra_ui::ui();
     let size = ViewSize::new(f64::from(SIZE.0), f64::from(SIZE.1));
-    let frame = |ui: &mut moose::mui::mui::Ui,
+    let frame = |ui: &mut moose::morf::morf::Ui,
                  app: &mut App,
                  shown: &mut Shown,
                  mine: &mut Mine,

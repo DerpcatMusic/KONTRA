@@ -1,7 +1,7 @@
 //! The mixer: a channel strip per part, as v2 drew it: its colour, name,
 //! pan, fader and meter, solo and mute, output.
 
-use mui::prelude::*;
+use morf::prelude::*;
 
 use super::rack::{output, pan, solo_mute};
 use super::{Action, App, db};

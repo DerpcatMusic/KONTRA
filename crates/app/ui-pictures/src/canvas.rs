@@ -1,7 +1,7 @@
 //! A page painter's paths ([`kontra_ui_model::Kind::Canvas`]) as draws.
 
 use kontra_ui_model::{Paint, Rgba, Seg};
-use mui::prelude::{Color, Draw, Fill, Path, Point};
+use morf::prelude::{Color, Draw, Fill, Path, Point};
 
 /// `paints`, in page points, as draws in view points `k` times larger:
 /// each path filled, then stroked.

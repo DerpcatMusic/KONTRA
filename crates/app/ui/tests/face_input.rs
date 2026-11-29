@@ -9,7 +9,7 @@ use kontra_ui::{Pictures, view};
 use kontra_ui_model::{
     self as model, Interface, Kind, MenuItem, Page, PageRef, Range, Rect, Size, Widget, WidgetRef,
 };
-use mui::prelude::{
+use morf::prelude::{
     Buttons, Input, Key, KeyPress, Mods, Point, PointerInput, Size as ViewSize, Ui, Vec2,
 };
 
@@ -132,7 +132,7 @@ impl Face {
             (1., &[]),
         );
         let el = match popup {
-            Some(menu) => mui::prelude::stack([page, menu]),
+            Some(menu) => morf::prelude::stack([page, menu]),
             None => page,
         };
         let frame = self

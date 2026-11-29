@@ -26,8 +26,8 @@ evidence_freshness_days: 180
 
 ## Primary-Source & Version Proof
 
-N/A — internal refactor: KONTRA's own chrome on MUI and moose-mui APIs that
-already exist (`MuiEditor::fixed_zoom`, `user_zoom`, `fits`).
+N/A — internal refactor: KONTRA's own chrome on MORF and moose-morf APIs that
+already exist (`MorfEditor::fixed_zoom`, `user_zoom`, `fits`).
 
 ## Ground rules (every PR)
 
@@ -38,7 +38,7 @@ already exist (`MuiEditor::fixed_zoom`, `user_zoom`, `fits`).
    type come from `kontra_ui::theme` (`HAIR`, `NOTCH`, `MARK`, `TIGHT`,
    `SPACE`, `INSET`, `TEXT`, `SMALL`, `CONTROL`); a token times a factor is
    fine, a bare pixel count at a call site is not.
-   `crates/app/ui/tests/tokens.rs` fails on one. MUI changes stay generic.
+   `crates/app/ui/tests/tokens.rs` fails on one. MORF changes stay generic.
 3. **Measure everything.** Shots at the minimum, default and ~1.8× window,
    before and after (`crates/app/ui/examples/app_shot.rs`; `KONTRA_SHOT_FIT=1`
    draws the retired fit-zoom model), linked from each PR. Numbers, not
@@ -51,7 +51,7 @@ already exist (`MuiEditor::fixed_zoom`, `user_zoom`, `fits`).
   aspect: fitted, centred, never stretched.
 - Saved views from earlier builds load (new `SavedView` fields default).
 - An idle editor draws no frames (`clicks_drive_the_editor_and_idle_costs_no_frames`,
-  `mui_audit_passes_across_sizes_and_views`).
+  `morf_audit_passes_across_sizes_and_views`).
 
 ### Non-Goals
 - Frame pacing, redraw cost and popup performance (the menu's frame rate):
@@ -169,9 +169,9 @@ Same windows (940×600 / 1180×780 / 2124×1404), before → after.
 | Check | Tier | Target / OS | Exact Command | Pass Criterion | Status / Observed Evidence |
 |---|---|---|---|---|---|
 | Spec proof gate | Doc | any | `python3 tools/check-spec-proof.py plugins/kontra/docs/specs/ui-lift.md` | Exit 0 | PASS (2026-11-25, linux-x86_64) |
-| UI reflow, audit, tokens | Compile/ABI | linux-x86_64 | `build-slot cargo nextest run -p kontra-ui --cargo-profile dsp-dev -E 'test(a_wider_window) \| test(mui_audit) \| test(the_chrome_takes)'` | Exit 0 | PASS (2026-11-25, linux-x86_64) |
+| UI reflow, audit, tokens | Compile/ABI | linux-x86_64 | `build-slot cargo nextest run -p kontra-ui --cargo-profile dsp-dev -E 'test(a_wider_window) \| test(morf_audit) \| test(the_chrome_takes)'` | Exit 0 | PASS (2026-11-25, linux-x86_64) |
 | Scan line, sheets | Compile/ABI | linux-x86_64 | `build-slot cargo nextest run -p kontra-ui --cargo-profile dsp-dev -E 'test(the_scan_line_sits) \| test(settings_folders_stay) \| test(hovering_a_library_tile)'` | Exit 0 | PASS (2026-11-25, linux-x86_64) |
-| Browser UX | Compile/ABI | linux-x86_64 | `build-slot cargo nextest run -p kontra-ui --cargo-profile dsp-dev -E 'test(a_library_drills_down) \| test(the_browser_runs_full_height) \| test(the_browser_split_drags) \| test(mui_audit)'` | Exit 0 | PASS (2026-11-25, linux-x86_64) |
+| Browser UX | Compile/ABI | linux-x86_64 | `build-slot cargo nextest run -p kontra-ui --cargo-profile dsp-dev -E 'test(a_library_drills_down) \| test(the_browser_runs_full_height) \| test(the_browser_split_drags) \| test(morf_audit)'` | Exit 0 | PASS (2026-11-25, linux-x86_64) |
 | Scale and saved view | Compile/ABI | linux-x86_64 | `build-slot cargo nextest run -p kontra-plugin --cargo-profile dsp-dev -E 'test(a_new_scale) \| test(look::)'` | Exit 0 | PASS (2026-11-25, linux-x86_64) |
 | Shots | Hardware/OS-CI | linux-x86_64 | `build-slot cargo run -p kontra-ui --example app_shot --profile dsp-dev -- <dir>` | PNGs at three sizes, read by eye and table above | PENDING_OS_CI (linux) |
 

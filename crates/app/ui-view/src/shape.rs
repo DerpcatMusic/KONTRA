@@ -2,7 +2,7 @@
 //! rectangle or a ring's arc, filled with the widget's background colour.
 
 use kontra_ui_model as model;
-use mui::prelude::*;
+use morf::prelude::*;
 
 /// The fill of `shape`, laid out `page_width` page points wide and drawn
 /// `w` by `h` view points; nothing without a colour.
@@ -47,7 +47,7 @@ fn outline(shape: model::Shape, w: f64, h: f64, k: f64) -> Path {
             let outer = w.min(h) / 2.;
             let inner = (outer - thickness * k).max(f64::EPSILON);
             let (a, sweep) = (start.to_radians(), sweep.clamp(-360., 360.).to_radians());
-            let arc = |radius: f64, from: f64, sweep: f64| mui::geometry::Arc {
+            let arc = |radius: f64, from: f64, sweep: f64| morf::geometry::Arc {
                 center,
                 radius,
                 start_angle: from,
@@ -57,9 +57,9 @@ fn outline(shape: model::Shape, w: f64, h: f64, k: f64) -> Path {
             let at = |r: f64, a: f64| center + Vec2::from_angle(a) * r;
             let mut p = Path::default().move_to(at(outer, a));
             p.commands
-                .push(mui::geometry::PathCommand::ArcTo(arc(outer, a, sweep)));
+                .push(morf::geometry::PathCommand::ArcTo(arc(outer, a, sweep)));
             p = p.line_to(at(inner, a + sweep));
-            p.commands.push(mui::geometry::PathCommand::ArcTo(arc(
+            p.commands.push(morf::geometry::PathCommand::ArcTo(arc(
                 inner,
                 a + sweep,
                 -sweep,

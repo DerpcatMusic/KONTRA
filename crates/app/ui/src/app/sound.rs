@@ -3,7 +3,7 @@
 //! handles that set them for every group or the shown one alone; under
 //! them the group's zones, what modulates it, and its effects.
 
-use mui::prelude::*;
+use morf::prelude::*;
 
 use super::{Action, Part, View};
 use crate::keyboard::note_name;

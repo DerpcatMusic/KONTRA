@@ -107,7 +107,7 @@ The palette stays achromatic through normal interaction; the single warm status 
 **Character:** A single plainspoken sans face keeps dense names, controls, and diagnostics easy to scan. Noto Sans is bundled with its OFL notice in `assets/OFL.txt`.
 
 ### Hierarchy
-- **Title** (24px theme role): reserved for MUI title-scale text.
+- **Title** (24px theme role): reserved for MORF title-scale text.
 - **Body** (13px): instrument names, messages, and everyday content.
 - **Label** (11px): counts, status metadata, and secondary prompts.
 - **Control** (12px): buttons and the inline compatibility error.

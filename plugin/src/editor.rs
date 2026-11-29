@@ -18,8 +18,8 @@ use kontra_ui::app::{self, Action, App, Face, Part};
 use kontra_ui::input::{self, Set};
 use kontra_ui::{Pictures, layout};
 use kontra_ui_model::Interface;
-use moose::mui::MuiEditor;
-use moose::mui::window::{WheelAcceleration, WheelPolicy};
+use moose::morf::MorfEditor;
+use moose::morf::window::{WheelAcceleration, WheelPolicy};
 use moose::prelude::*;
 
 use crate::readout::Readout;
@@ -1279,7 +1279,7 @@ fn rescale(
 
 pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
     let wheel = WheelPolicy::new(
-        moose::mui::mui::host::NOTCH_LINES as f32,
+        moose::morf::morf::host::NOTCH_LINES as f32,
         WheelAcceleration::Fling,
     )
     .unwrap_or_default();
@@ -1332,7 +1332,7 @@ pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
     let initial_size = (SIZE.0 * pct / 100, SIZE.1 * pct / 100);
     let zoom = Arc::new(AtomicU32::new(pct));
     let zoomed = Arc::clone(&zoom);
-    let editor = MuiEditor::new(params, kontra_ui::ui(), initial_size, move |ui, bridge| {
+    let editor = MorfEditor::new(params, kontra_ui::ui(), initial_size, move |ui, bridge| {
         let Kept {
             app, shown, mine, ..
         } = &mut kept;
@@ -1372,7 +1372,7 @@ pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
             // An older tick may still publish while the editor reopens.
             // Build no interactive rows until a tick for this opening finishes.
             if !p.shared.shown.load(Ordering::Acquire) || !view.ready() {
-                return moose::mui::mui::prelude::body("Refreshing rack…");
+                return moose::morf::morf::prelude::body("Refreshing rack…");
             }
             // A control pressed on a face keeps its move for as long as the
             // press lasts, keyed by each part's own rack slot (never Vec index).
@@ -1608,8 +1608,8 @@ pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
     .resizable(MIN)
     .wheel_policy(wheel)
     .on_key(move |_, k| {
-        use moose::mui::mui::host::NativeKey;
-        if k.down && k.key == NativeKey::Named(moose::mui::mui::input::Key::Escape) {
+        use moose::morf::morf::host::NativeKey;
+        if k.down && k.key == NativeKey::Named(moose::morf::morf::input::Key::Escape) {
             pressed.store(true, Ordering::Release);
         }
         false

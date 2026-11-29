@@ -2,7 +2,7 @@
 //! Headless editor drivers shared by the test binaries.
 
 use kontra_ui::app::{self, Action, App};
-use mui::prelude::{Buttons, Input, Point, PointerInput, Size, Ui};
+use morf::prelude::{Buttons, Input, Point, PointerInput, Size, Ui};
 
 pub fn frame(ui: &mut Ui, app: &mut App, input: Input) -> (Vec<Action>, bool) {
     let r = app::view(ui, app);

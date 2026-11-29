@@ -1,7 +1,7 @@
 //! The report: what did not load or play as the source meant. One line per
 //! entry, its summary; a click opens the whole of it.
 
-use mui::prelude::*;
+use morf::prelude::*;
 
 use super::{Action, App};
 use crate::kit::{self, Icon, button, field, glyph, interactive, strip};

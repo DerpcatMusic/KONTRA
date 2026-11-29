@@ -1,17 +1,17 @@
 //! Hover and popups snap: the frames that change pixels after a hover or a
-//! click (MUI's scheduler, the CPU presenter's damage) end within two ticks,
+//! click (MORF's scheduler, the CPU presenter's damage) end within two ticks,
 //! where tweens and slides kept the library grid and the menu redrawing for
 //! half a second (34 frames).
 
 use std::time::{Duration, Instant};
 
 use kontra_ui::app::{self, App, Library};
-use mui::Clipboard;
-use mui::host::{Driver, Shared, View};
-use mui::input::{Button, Mods};
-use mui::prelude::{El, Input, Point, Ui};
-use mui::vello::kurbo::Affine;
-use mui::vello::software::Renderer;
+use morf::Clipboard;
+use morf::host::{Driver, Shared, View};
+use morf::input::{Button, Mods};
+use morf::prelude::{El, Input, Point, Ui};
+use morf::vello::kurbo::Affine;
+use morf::vello::software::Renderer;
 
 struct NoClipboard;
 impl Clipboard for NoClipboard {

@@ -14,7 +14,7 @@ Branch `kontra-restore-classic-controls`.
 
 ## Primary-Source & Version Proof
 
-N/A — internal refactor: UI controls ported from KONTRA's own v0.6.20 code onto MUI; no external API, protocol or SDK assumption.
+N/A — internal refactor: UI controls ported from KONTRA's own v0.6.20 code onto MORF; no external API, protocol or SDK assumption.
 
 ## Why
 
@@ -23,11 +23,11 @@ Up to v0.6.20 (the monorepo import point, mirror tag `v0.6.20`, commit
 2 px rail, a lit fill from the origin (the middle for a bipolar range), a
 centre tick for pan and a 4×10 px block thumb. Pan, the pitch wheel, the mod
 wheel, the mixer fader and the master gain all used it. v0.6.21 (Matari #6)
-moved `kit::slider` onto MUI's shared slider, and #131 then approximated the
+moved `kit::slider` onto MORF's shared slider, and #131 then approximated the
 look with `Control::flat()`. The player wants the original controls back.
 
 Both versions eased the drawn value (`ui.tween` in v0.6.20, a 0.12 s spring
-in MUI's knob and slider). A control must follow the pointer or the host's
+in MORF's knob and slider). A control must follow the pointer or the host's
 value exactly, so that easing goes.
 
 ## Acceptance criteria
@@ -53,14 +53,14 @@ value exactly, so that easing goes.
    smoothing and stay.
 5. **Audio stays click-free:** the engine's parameter ramps (`Volume`'s
    `smooth = "exp(5)"`, the mix gain ramps) are unchanged.
-6. **Tests:** each control is found by id in a MUI audit across two sizes;
+6. **Tests:** each control is found by id in a MORF audit across two sizes;
    driving it by pointer emits the right action; the plugin test maps
    Pitch/Modulation to bend and CC 1. PNG shots of the restored controls are
    attached to the PR.
 
 ## Non-goals
 
-- Resurrecting any retired framework or the pre-MUI renderer.
+- Resurrecting any retired framework or the pre-MORF renderer.
 - Changing the engine's smoothing, the mixer's layout or the keyboard.
 - A mod/pitch "wheel" drawn as a 3D wheel: v0.6.20 drew them as sliders, and
   that is the look restored.

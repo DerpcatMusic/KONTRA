@@ -2,7 +2,7 @@
 //! line too wide for its box by squashing it across, down to 0.7 of its
 //! width (`drawFittedText`'s minimum horizontal scale), before anything else.
 
-use mui::prelude::{Color, Draw, Fill, Font, Path, Point};
+use morf::prelude::{Color, Draw, Fill, Font, Path, Point};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::metrics::{GlyphMetrics, Metrics};
 use skrifa::outline::{DrawSettings, OutlinePen};

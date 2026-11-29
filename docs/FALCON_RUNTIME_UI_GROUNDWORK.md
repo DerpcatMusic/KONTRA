@@ -40,7 +40,7 @@ UVI documents base/table/string/math, Lua-only `require`, `bit`, `class`, and he
 | P0 | Real-time Lua safety | KSP fuel limits and fixed event queues; UI Lua has limits | Separate callback scheduler, allocator/pool bounds and over-budget cleanup proofs. No GUI mutex/file I/O on audio. |
 | P0 | UVI object identity | Groups/zones and Kontakt addresses | Preserve Program/Layer/Keygroup/Oscillator identities, ordered processors and routing; do not flatten them into Kontakt groups. |
 | P1 | Sample-only playback/mapping | Sample decoding, streaming, key/velocity maps, loops and voice IDs | Verify UVI units, dimensions, round robin, purge/load completion and same-block start offsets. |
-| P1 | UI semantics | MUI controls, retained vector/bitmap preparation, editor edit queues | UVI widgets with float/bool/table state, parameter maps, changed callbacks, layout and reload behavior. |
+| P1 | UI semantics | MORF controls, retained vector/bitmap preparation, editor edit queues | UVI widgets with float/bool/table state, parameter maps, changed callbacks, layout and reload behavior. |
 | P1 | Persistence/automation | KSP snapshots and source epochs | Preserve UVI widget state, custom Lua data, IDs and restore order separately from KSP state. |
 | P2 | Wider Falcon DSP | Sample and Kontakt wavetable paths; envelopes and FX kernels | Module-specific behavior and audio reference checks; same effect name does not establish equal sound. |
 | P2 | VWinds behavior | General expressive playback primitives | Actual readable owner presets/scripts and controlled reference recordings; H.A.T. internals remain unknown. |
@@ -67,7 +67,7 @@ Persistent widgets are saved by default and invoke `changed` when reloaded. Knob
 
 SVG has its own UVI widget and placement behavior. Labels can load TrueType fonts and specify alignment, size and horizontal squeezing. [SVG](https://lua.uvi.net/class_s_v_g.html), [Label](https://lua.uvi.net/class_label.html)
 
-The audited native UI candidate at `627bb6c` supports only ZStack/Text/Rectangle, frame and tap gestures. Its `.nui` lowering and Kontakt host bindings must remain distinct. The uncommitted native asset candidate prepares SVG/WebP/PNG/JPEG off audio with path and byte limits. It rejects SVG text/images/masks/filters/patterns and other unsupported nodes. MUI's retained-vector candidate has device transforms, winding, gradients, clips and CPU/GPU paths. Reuse that painter and preparation machinery, with a UVI resource resolver and class-to-control mapping. It does not yet cover UVI font or SVG parity; its `Resources/native_ui` namespace is Kontakt-specific.
+The audited native UI candidate at `627bb6c` supports only ZStack/Text/Rectangle, frame and tap gestures. Its `.nui` lowering and Kontakt host bindings must remain distinct. The uncommitted native asset candidate prepares SVG/WebP/PNG/JPEG off audio with path and byte limits. It rejects SVG text/images/masks/filters/patterns and other unsupported nodes. MORF's retained-vector candidate has device transforms, winding, gradients, clips and CPU/GPU paths. Reuse that painter and preparation machinery, with a UVI resource resolver and class-to-control mapping. It does not yet cover UVI font or SVG parity; its `Resources/native_ui` namespace is Kontakt-specific.
 
 ## First implementation and verification gates
 

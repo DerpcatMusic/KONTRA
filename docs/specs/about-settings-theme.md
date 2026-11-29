@@ -22,7 +22,7 @@ standalone binary built from KONTRA's own crates and the in-tree moose
 
 - **Problem:** About said `Version 3.0.0-dev` while releases are `v0.6.x`;
   it had no build time or changelog. Settings mixed centred and left-aligned
-  headers, and its dropdown arrows were empty boxes (MUI's Material Symbols
+  headers, and its dropdown arrows were empty boxes (MORF's Material Symbols
   glyph, absent from the bundled Noto Sans). The colours were fixed, with a
   slight blue tint KONTRA ≤ v0.6.20 did not have. Latches and buttons still
   eased their set state. There was no standalone app. Old "Kontakto" naming
@@ -50,7 +50,7 @@ standalone binary built from KONTRA's own crates and the in-tree moose
 4. **Theme:** the colour tokens (background, accent, secondary text,
    warning) are one process-wide `Look`; Settings → Appearance offers presets
    (Graphite default, Midnight, Ember, Moss), a tint slider and per-token
-   editing with MUI's colour picker (hex field included). Edits apply on the
+   editing with MORF's colour picker (hex field included). Edits apply on the
    frame they happen, in every open editor, and are saved as `theme.json`
    (token → `#rrggbb`) beside `prefs.json`. The default (Graphite) has zero
    chroma: neutral grey, as ≤ v0.6.20. UI scale stays in Settings.
@@ -101,7 +101,7 @@ standalone binary built from KONTRA's own crates and the in-tree moose
 | Check | Tier | Target / OS | Exact Command | Pass Criterion | Status / Observed Evidence |
 |---|---|---|---|---|---|
 | Spec proof gate | Doc | any | `python3 tools/check-spec-proof.py plugins/kontra/docs/specs/about-settings-theme.md` | Exit 0, zero proof errors | PASS (2026-11-24, linux-x86_64, checked=1 passed=1 failed=0) |
-| Fast unit/lib tests | Compile/ABI | linux-x86_64 | `build-slot cargo nextest run -p kontra-ui-view -p kontra-ui -p kontra-host` + `kontra-plugin` fast suite | Exit 0, zero failures | PASS (2026-11-24, linux-x86_64, 371/371 ui-view/ui/host + plugin version/contract/diagnostics, mui::audit at 900x600 & 1180x780, zero .notdef) |
+| Fast unit/lib tests | Compile/ABI | linux-x86_64 | `build-slot cargo nextest run -p kontra-ui-view -p kontra-ui -p kontra-host` + `kontra-plugin` fast suite | Exit 0, zero failures | PASS (2026-11-24, linux-x86_64, 371/371 ui-view/ui/host + plugin version/contract/diagnostics, morf::audit at 900x600 & 1180x780, zero .notdef) |
 | Standalone build | Compile/ABI | linux-x86_64 | `python3 tools/matari.py build kontra --standalone --debug --stage-dir ...` | Exit 0, `kontra-standalone` built & `--help` prints usage | PASS (2026-11-24, linux-x86_64, kontra-standalone built, staged, and --help verified) |
 | Full PR verification gate | Validator/Runtime | linux-x86_64 | `matari check origin/main --project plugins/kontra` | fmt, dbg/todo guard, tests, clippy/ratchet green | PENDING (runs in CI `verify-heavy (plugins/kontra)`) |
 

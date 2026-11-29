@@ -11,8 +11,8 @@
 use std::collections::BTreeMap;
 use std::sync::{PoisonError, RwLock};
 
-use mui::prelude::*;
-use mui::scene::TypeScale;
+use morf::prelude::*;
+use morf::scene::TypeScale;
 
 /// Body text. Everything below derives from it.
 pub const TEXT: f64 = 12.;
@@ -39,7 +39,7 @@ pub const SIDEBAR: f64 = TEXT * 22.;
 pub const NOTO_SANS: &[u8] = include_bytes!("../../../../assets/NotoSans.ttf");
 
 /// The editable colours. Every grey derives from `ground` (its lightness,
-/// and the hue and chroma they all lean to); MUI's roles follow from these.
+/// and the hue and chroma they all lean to); MORF's roles follow from these.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
     pub ground: Color,
@@ -165,7 +165,7 @@ impl Look {
         look
     }
 
-    /// The MUI theme these colours make.
+    /// The MORF theme these colours make.
     #[must_use]
     pub fn theme(&self) -> Theme {
         let pigment = |c: Color| Pigment::new(c.hue(), c.chroma());

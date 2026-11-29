@@ -58,9 +58,9 @@ edition = "2024"
 
 # Versions match Cargo.lock today. Later v3 tasks depend on these with `workspace = true`.
 [workspace.dependencies]
-mui = { git = "https://github.com/Matari-Audio/MUI" }
-mui-headless = { git = "https://github.com/Matari-Audio/MUI" }
-mui-native-dialog = { git = "https://github.com/Matari-Audio/MUI" }
+morf = { git = "https://github.com/Matari-Audio/MORF" }
+morf-headless = { git = "https://github.com/Matari-Audio/MORF" }
+morf-native-dialog = { git = "https://github.com/Matari-Audio/MORF" }
 moose = { git = "https://github.com/Matari-Audio/moose", default-features = false }
 moose-clap = { git = "https://github.com/Matari-Audio/moose" }
 moose-vst3 = { git = "https://github.com/Matari-Audio/moose" }

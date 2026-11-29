@@ -49,7 +49,7 @@ N/A — internal refactor: all changes are internal to `plugins/kontra` DSP, IR,
 - **Write DSP Once:** Every shared audio-processing DSP primitive lives in `moose-dsp` or `kontra-dsp-core`; every effect algorithm lives in `crates/dsp/*`; zero dead standalone oracle DSP cores live in `crates/engine/*`.
 
 ### Non-Goals
-- Modifying `frameworks/moose`, `frameworks/mui`, or any other plugin in the monorepo.
+- Modifying `frameworks/moose`, `frameworks/morf`, or any other plugin in the monorepo.
 - Rewriting KSP/Lua VM execution or UI layout/rendering (`crates/app/ui`, `crates/script/*`).
 - Adding new binary reverse-engineering captures from proprietary binaries not already documented in existing test vectors.
 

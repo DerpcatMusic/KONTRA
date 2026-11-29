@@ -64,10 +64,10 @@ mixed=scanner.extra_columns({'ui':'error','programs':[{'views':[{'renders':[
  {'ok':False,'incomplete':True,'stage':'asset-preparation'},
  {'ok':False,'reason':'paint failed'}]}]}]})
 assert mixed['ui']=='error' and mixed['paint_ok']=='no' and mixed['paint_error']=='paint failed'
-# Phase failures, MUI budgets, slot partitions and fixed dictionaries share one exporter.
+# Phase failures, MORF budgets, slot partitions and fixed dictionaries share one exporter.
 r=scanner.extra_columns({'ui':'error','programs':[{'source':'kontakt','program':0,'pick':[62,64],
  'ksp':{'compile_ok':'yes','init_ok':'yes','slots':[{'compile_ok':True,'compile_clean':False,'disabled_block_errors':2,'init':{'completion':'completed'},'persistence_changed':{'completion':'failed','fault':{'category':'fuel-budget'}}}]},
- 'views':[{'renders':[{'ok':False,'budget_hit':True,'reason':'MUI tree budget'}],'kinds':{'ui_knob':2}}]}],
+ 'views':[{'renders':[{'ok':False,'budget_hit':True,'reason':'MORF tree budget'}],'kinds':{'ui_knob':2}}]}],
  'metadata':{'slots':[{'raw_category':'bypassed','compile_disposition':'bypassed','saved_sigils':{'!':1},'saved_histogram_complete':True}]}})
 assert r['ui']=='budget-hit' and r['paint_ok']=='no'
 assert r['clean_compiled_slots']==0 and r['init_callbacks_completed']==1 and r['persistence_changed_completed']==0

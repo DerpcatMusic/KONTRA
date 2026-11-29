@@ -6,8 +6,8 @@
 //! (filters, masks, clip paths, patterns, embedded images, blend modes)
 //! gives `None`, and the caller draws it as pixels instead.
 
-use mui::geometry::kurbo::{self, Affine, BezPath, Cap, Join, Stroke};
-use mui::scene::{Vector, VectorCommand};
+use morf::geometry::kurbo::{self, Affine, BezPath, Cap, Join, Stroke};
+use morf::scene::{Vector, VectorCommand};
 use peniko::color::{AlphaColor, Srgb};
 use peniko::{BlendMode, Brush, Extend, Fill, Gradient};
 use resvg::usvg::{self, Node, Paint, Transform};

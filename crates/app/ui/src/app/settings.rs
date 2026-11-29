@@ -1,7 +1,7 @@
 //! The sheets: Settings (library folders, interface, appearance, MIDI) and
 //! About (the build and the changelog).
 
-use mui::prelude::*;
+use morf::prelude::*;
 
 use super::{Action, App, Build, Presentation, SCALES, Sheet};
 use crate::kit::{self, Icon, button, icon_button, interactive, latch, rule, section};

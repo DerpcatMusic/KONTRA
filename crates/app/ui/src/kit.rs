@@ -1,11 +1,11 @@
 //! The components every view is built from, each written once. They take
 //! the [`Ui`], an id and the value they show, and return the element and
 //! whether the user acted on it this frame. Hover and press ease through
-//! mui's springs; a value never does: a control draws this frame's value.
+//! morf's springs; a value never does: a control draws this frame's value.
 
 use std::ops::RangeInclusive;
 
-use mui::prelude::*;
+use morf::prelude::*;
 
 pub use crate::icon::{Icon, glyph};
 pub(crate) use kontra_ui_view::rect_path;
@@ -155,7 +155,7 @@ pub fn latch(ui: &mut Ui, id: impl Into<Id>, label: &str, name: &str, on: bool) 
 
 /// A dial: a vertical drag sweeps `range`, a double click puts back
 /// `default`. It shows no words; `name` and `readout` are its tooltip, so a
-/// strip of them stays quiet until asked. MUI's K knob (shared with KURV), quiet.
+/// strip of them stays quiet until asked. MORF's K knob (shared with KURV), quiet.
 pub fn knob(
     ui: &mut Ui,
     id: impl Into<Id>,
@@ -165,12 +165,12 @@ pub fn knob(
     default: f64,
 ) -> Response {
     let domain = Domain::new(range).default(default).instant();
-    let r = mui::widgets::knob(ui, id, name, value, domain);
+    let r = morf::widgets::knob(ui, id, name, value, domain);
     Response {
         el: r
             .el
             .quiet()
-            .look(mui::widgets::Knob::k())
+            .look(morf::widgets::Knob::k())
             .value_text(readout)
             .px(CONTROL / 1.25)
             .el(),
@@ -197,7 +197,7 @@ pub fn slider(
     let before = *value;
     let vertical = h > w;
     ui.drag(id.clone(), value, range.clone(), w.max(h), vertical);
-    mui::widgets::stepped(ui, id.as_str(), value, &range);
+    morf::widgets::stepped(ui, id.as_str(), value, &range);
     if ui.double_click(id.clone()) {
         *value = default;
     }
@@ -329,7 +329,7 @@ pub fn wedge(
         t = (t - turn.y.signum() * WEDGE_STEP).clamp(0., 1.);
     }
     let keyed = t;
-    if mui::widgets::stepped(ui, id.as_str(), &mut t, &(0.0..=1.0)) {
+    if morf::widgets::stepped(ui, id.as_str(), &mut t, &(0.0..=1.0)) {
         let moved = t - keyed;
         // An arrow's step is finer than the grid: go to the next grid point
         // its way, even from off the grid. Home/End/Page land on the grid.
@@ -547,7 +547,7 @@ pub fn list_row(
     }
 }
 
-/// KONTRA's look on MUI's overlays: a lifted, hairlined float of flat rows,
+/// KONTRA's look on MORF's overlays: a lifted, hairlined float of flat rows,
 /// a grid of cells when `columns` is above one. The width fits the longest
 /// of `items`: a list within 16 to 32 em so a long preset name reads whole,
 /// a grid's cells each as wide as its longest pick.
@@ -658,7 +658,7 @@ pub fn dropdown(
     if !label.is_empty() {
         face.push(caption(label.to_owned()).fill(Role::Ink).lines(1));
     }
-    // Vector chevron: KONTRA bundles no icon font, so MUI's `chooser` symbol
+    // Vector chevron: KONTRA bundles no icon font, so MORF's `chooser` symbol
     // would shape as `.notdef` tofu boxes.
     let arrow = glyph(if shown { Icon::Up } else { Icon::Down }, SMALL * 0.9, tint);
     face.push(arrow);
@@ -815,7 +815,7 @@ pub fn popup(anchor: &str, content: El) -> El {
 /// Returns whether it was closed this frame.
 pub fn sheet(ui: &mut Ui, id: &str, title_text: &str, content: El) -> Response {
     let close = icon_button(ui, format!("{id}-close"), Icon::Close, "Close", false);
-    // MUI drops focus on Escape before it hands the keys out, so only the
+    // MORF drops focus on Escape before it hands the keys out, so only the
     // whole stream sees it: the sheet's own `keys` never would.
     let closed = close.changed || ui.shortcuts().iter().any(|k| k.key == Key::Escape);
     let el = col![
@@ -871,8 +871,8 @@ pub fn vrule() -> El {
 }
 
 /// Padding per side, in CSS order.
-pub fn edges(top: f64, right: f64, bottom: f64, left: f64) -> mui::layout::Insets {
-    mui::layout::Insets {
+pub fn edges(top: f64, right: f64, bottom: f64, left: f64) -> morf::layout::Insets {
+    morf::layout::Insets {
         left,
         right,
         top,

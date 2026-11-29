@@ -30,7 +30,7 @@ The shipping release profile itself is unchanged.
 
 Rust 1.99.0 matches the compiler in the successful baseline run linked below.
 Actions use immutable commit pins; Cargo commands use the committed lockfile.
-Editor validation uses the locally retained MUI workflow from revision
+Editor validation uses the locally retained MORF workflow from revision
 `dcf0796082feec053af1418e3a38a302ee61da0a`. Its display/graphics setup gets two
 three-minute attempts inside a seven-minute step deadline, with bounded network
 waits and package recovery before retrying.
@@ -83,7 +83,7 @@ The Linux dependency step keeps its exact downloaded `.deb` files in the plugin 
 Editor jobs verify the cache hashes and configure those packages offline, with five
 bounded attempts and exponential backoff. A complete preinstalled Xvfb/graphics/tool
 stack needs no installation. Vulkan/GL diagnostics, the screen recording, editor
-reopen and MUI first-frame checks remain required.
+reopen and MORF first-frame checks remain required.
 
 ## Why this setup / primary references
 

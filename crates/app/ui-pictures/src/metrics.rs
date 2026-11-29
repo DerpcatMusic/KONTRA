@@ -1,7 +1,7 @@
 //! How large a font's em is for a line height: UVI's `fontSize` is JUCE's
 //! font height (ascent + descent), not the em size the renderer takes.
 
-use mui::prelude::Font;
+use morf::prelude::Font;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::metrics::Metrics;
 

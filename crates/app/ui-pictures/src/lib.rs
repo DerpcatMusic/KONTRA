@@ -30,8 +30,8 @@ pub mod stock;
 mod vector;
 pub use canvas::canvas;
 pub use metrics::em_per_height;
-use mui::prelude::{Font, Image};
-pub use mui::scene::Vector;
+use morf::prelude::{Font, Image};
+pub use morf::scene::Vector;
 pub use squash::{MIN_SQUASH, line_width, squashed};
 
 /// Reads a library-relative path; `None` when there is no such file.

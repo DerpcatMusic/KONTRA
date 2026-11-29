@@ -1,7 +1,7 @@
 //! The keybed along the editor's foot: play it with the pointer (a drag is
 //! a glissando), see which keys each part plays and which are held.
 
-use mui::prelude::*;
+use morf::prelude::*;
 
 use crate::kit::edges;
 use crate::theme::{MARK, SMALL, TEXT, TIGHT, accent};

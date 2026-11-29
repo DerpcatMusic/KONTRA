@@ -1,17 +1,17 @@
 # Native visibility preservation and browser reveal
 
-This change builds on UI integration `1a1931d` and keeps the MUI lock at
+This change builds on UI integration `1a1931d` and keeps the MORF lock at
 `822b1922ad1872aaee15b371a31410b0f3580b88`.
 
 The newer framework integration had lost KONTRA's `c96ad3a` X11 visibility
 behavior. The vendored native baseview retains the child while discarding its
 former parent ancestry and refreshes cached visibility when reparented to root.
-The application's MUI source patch consumes this baseview through its existing
+The application's MORF source patch consumes this baseview through its existing
 local kontra-native-host. Its sibling xim-rs path dependencies are included with
 upstream licenses and provenance. The generated baseview library lock is ignored;
 the application Cargo.lock remains authoritative for the plugin.
 
-The browser's custom reveal path now follows MUI ListState's nearest-item rule:
+The browser's custom reveal path now follows MORF ListState's nearest-item rule:
 when a row exceeds the viewport height, show its header. Previously a 60-point
 row starting at 100 in a 24-point viewport scrolled to 136, hiding its header.
 The new offset is 100. Normal rows retain their existing minimal reveal behavior.
@@ -20,7 +20,7 @@ Wheel acceleration, scroll animation and product keyboard actions are unchanged.
 ## Focused verification
 
 The same original X11 tests ran under separate Xvfb servers against immutable
-MUI822 and the candidate. Baseline: late-parent mapping passed, root reparent
+MORF822 and the candidate. Baseline: late-parent mapping passed, root reparent
 failed. Candidate: both passed. They verify native frame callback delivery,
 not rendered pixels or actual DAW/editor lifecycle.
 
@@ -43,10 +43,10 @@ readback or real DAW/macOS/Windows runtime behavior.
 
 ## Shared accessibility and IME bridge
 
-The custom host is now named `kontra-native-host`; the upstream mui-baseview
-patch is removed. moose-mui keeps its stable dependency alias and `window`
+The custom host is now named `kontra-native-host`; the upstream morf-baseview
+patch is removed. moose-morf keeps its stable dependency alias and `window`
 re-export, while the custom host consumes upstream NativeAccessibility,
-AccessibilityUi and IME helpers at the existing pinned MUI revision.
+AccessibilityUi and IME helpers at the existing pinned MORF revision.
 Duplicated provider actions, semantic translation and X11 bounds code are
 removed. Apply/prepare run under the model lock; native bounds, focus and
 publication run outside it. The native-first pair is dropped on WillClose

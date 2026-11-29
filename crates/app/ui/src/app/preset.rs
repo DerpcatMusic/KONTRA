@@ -2,7 +2,7 @@
 //! and Delete, each a click the player makes; naming and
 //! deleting ask in a sheet first.
 
-use mui::prelude::*;
+use morf::prelude::*;
 
 use super::{Action, App, Sheet};
 use crate::kit::{self, button};

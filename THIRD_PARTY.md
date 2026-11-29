@@ -73,9 +73,9 @@ question, not a conclusion that matching format facts require GPL.
 | Component | Where | License | Notes |
 |---|---|---|---|
 | MOOSE (fork of truce) | git dependency `Matari-Audio/moose` rev `7254110` | Truce License 1.0 (`LicenseRef-TruceLicense-1.0`): MIT or Apache-2.0 plus a framework rider | See below. |
-| mui-baseview | MUI git dependency | MIT | Copyright Matari Audio. |
-| MUI | git dependency `Matari-Audio/MUI` | MIT | |
-| vello 0.11.0 | MUI git dependency | Apache-2.0 OR MIT | linebender/vello. |
+| morf-baseview | MORF git dependency | MIT | Copyright Matari Audio. |
+| MORF | git dependency `Matari-Audio/MORF` | MIT | |
+| vello 0.11.0 | MORF git dependency | Apache-2.0 OR MIT | linebender/vello. |
 | ncw 0.4.0 | `vendor/ncw` | MIT OR Apache-2.0 | monomadic/ncw `75af0c0`. Test data in `vendor/ncw/tests/data` is part of that crate. |
 | Noto Sans | `assets/NotoSans.ttf` | SIL Open Font License 1.1 | Full text in `assets/OFL.txt`. |
 | Retired v2 BUFFR support integration | `v2-final` tag | ISC | Adapted from owner-maintained BUFFR commit `fd2fdba92f3f71cee24c0c72a39aa190fc9ee414`; retained notice and integration scope in `licenses/BUFFR/LICENSE` and `licenses/BUFFR/SOURCE.md`. |
@@ -163,7 +163,7 @@ Regenerate this list with
 Keep LICENSE, NOTICE, this file and the applicable third-party copyright
 and license texts with redistributed material. Linux and Windows nightlies
 consolidate the complete root notices, legal review, dependency notices, MOOSE
-rider and NOTICE, MUI and BUFFR texts, and font licenses in `LICENSES.txt`.
+rider and NOTICE, MORF and BUFFR texts, and font licenses in `LICENSES.txt`.
 The original paths identify sections of this file rather than separate files.
 The release asset `KONTRA-covered-source.zip` supplies the MPL dependency
 source archives; `release-manifest.json` records their checksums. macOS retains

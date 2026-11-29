@@ -18,7 +18,7 @@ use kontra_host::ui::{Library, Live};
 use kontra_stream::{Store, StoreConfig};
 use kontra_ui::{Pictures, view};
 use kontra_ui_model::{Kind, PageRef, Presentation, WidgetRef};
-use mui::prelude::{Input, Size, Ui};
+use morf::prelude::{Input, Size, Ui};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -524,7 +524,7 @@ fn status(key: &str) -> u64 {
 
 fn paint(ui: &Ui, w: u16, h: u16) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let scene = ui.scene().ok_or("no scene")?;
-    Ok(mui_headless::Raster::new(w, h).draw(scene, 1.0)?)
+    Ok(morf_headless::Raster::new(w, h).draw(scene, 1.0)?)
 }
 
 fn save(
@@ -533,5 +533,5 @@ fn save(
     h: u16,
     rgba: &[u8],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    Ok(mui_headless::write_png(file, w.into(), h.into(), rgba)?)
+    Ok(morf_headless::write_png(file, w.into(), h.into(), rgba)?)
 }

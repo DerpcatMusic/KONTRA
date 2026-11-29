@@ -5,7 +5,7 @@
 //! no vendor artwork is distributed with KONTRA.
 
 use kontra_ui_model::{ImageMeta, Orientation};
-use mui::prelude::Image;
+use morf::prelude::Image;
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::Path;

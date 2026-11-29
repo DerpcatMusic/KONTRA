@@ -147,7 +147,7 @@ def main():
     lock = Path(f'/tmp/.X{display[1:]}-lock')
     if lock.exists():
         sys.exit(f'FAIL display {display} is taken; set XDISPLAY')
-    env = dict(os.environ, DISPLAY=display, WAYLAND_DISPLAY='', MUI_RENDERER='cpu')
+    env = dict(os.environ, DISPLAY=display, WAYLAND_DISPLAY='', MORF_RENDERER='cpu')
     os.environ['DISPLAY'] = display
     sh(binary, 'state', instrument, str(out / 'part.state'))
     xvfb = subprocess.Popen(['Xvfb', display, '-screen', '0', '1920x1280x24', '-nolisten', 'tcp'],

@@ -74,7 +74,7 @@ Spec: [docs/specs/ui-lift.md](docs/specs/ui-lift.md). Every UI PR keeps these:
    come from `kontra_ui::theme` (`HAIR`, `NOTCH`, `MARK`, `TIGHT`, `SPACE`,
    `INSET`, `TEXT`, `SMALL`, `CONTROL`). A token times a factor is fine; a bare
    pixel count at a call site fails `crates/app/ui/tests/tokens.rs`. Missing a
-   token? Add it to the theme. MUI changes stay generic.
+   token? Add it to the theme. MORF changes stay generic.
 3. **Measure everything.** Shots at the minimum window, the default and ~1.8×
    the default, before and after (`crates/app/ui/examples/app_shot.rs`), with
    the numbers that changed. Look at the PNGs before calling it done.

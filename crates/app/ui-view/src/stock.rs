@@ -5,7 +5,7 @@
 //! fader, a text field and the bars of a table (v1 `0cb7a8a0:src/ui/perf_view.rs`).
 
 use kontra_ui_model::{self as model, Interface, Kind, StockSkin, TextStyle, Widget};
-use mui::prelude::*;
+use morf::prelude::*;
 use std::sync::Arc;
 
 /// A stock knob's own size: the knob, its title and value boxes. Kontakt

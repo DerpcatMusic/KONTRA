@@ -142,7 +142,7 @@ to 1.
 | Shreddage 3.5 E-Upright 1.0.1 | 1502 | 5.5 (108) → **0.6 (30)** | 492 → 71 → **25** | 32 → **12** | 330 → **104** | **0** | 3 | 12.3 → **12.1** | 1082 → **770** |
 | Una Corda Library | 118 | 2.2 (6) → **0.2 (6)** | 13 → 8 → **6** | 18 → **2** | 16 → **12** | **0** | 0 | 1.3 → **1.5** | 546 → **265** |
 
-Idle frames still pay mui's resolve (step (b) skips them), v3 decodes at
+Idle frames still pay morf's resolve (step (b) skips them), v3 decodes at
 source size (Morphology above v2), and Conflux's stock-drawn controls are
 not drawn yet.
 
@@ -170,7 +170,7 @@ buttons and nothing that floats. So three things change and nothing else:
 latch, knob, slider, nudge, dropdown, field, list row, menu, popup, sheet,
 meter), `icon` and `keyboard`; the rack and the mixer share the pan, solo,
 mute and output controls. Hover, press, value and layout changes ease
-through mui springs; once they settle the editor asks for no frames
+through morf springs; once they settle the editor asks for no frames
 (`tests/app.rs`), so idle costs nothing.
 
 | area | as in v2 |

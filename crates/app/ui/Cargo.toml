@@ -13,8 +13,8 @@ kontra-protocol = { path = "../../model/protocol" }
 kontra-ui-model = { path = "../../model/ui-model" }
 kontra-ui-pictures = { path = "../ui-pictures" }
 kontra-ui-view = { path = "../ui-view" }
-mui = { workspace = true }
+morf = { workspace = true }
 
 [dev-dependencies]
-mui-headless = { workspace = true }
+morf-headless = { workspace = true }
 png = "0.18"

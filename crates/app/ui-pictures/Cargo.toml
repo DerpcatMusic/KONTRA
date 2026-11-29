@@ -12,7 +12,7 @@ workspace = true
 dirs = "5"
 kontra-library = { version = "0.0.0", path = "../library" }
 kontra-ui-model = { path = "../../model/ui-model" }
-mui = { workspace = true }
+morf = { workspace = true }
 image-webp = "0.2.4"
 png = "0.18"
 peniko = "0.6.1"

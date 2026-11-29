@@ -21,7 +21,7 @@ def render(data):
              "ni-file 0.0.1: NO EXPLICIT REDISTRIBUTION LICENSE FOUND.",
              "This bundle does not resolve that permission or the issues in docs/LEGAL.md.",
              "MOOSE: full custom license and notices in licenses/MOOSE/.",
-             "MUI: upstream copyright and license in licenses/MUI/LICENSE.",
+             "MORF: upstream copyright and license in licenses/MORF/LICENSE.",
              "BUFFR support adaptation: ISC notice and provenance in licenses/BUFFR/.",
              "Font: assets/OFL.txt. MPL covered source: licenses/sources/*.crate.", "", "Package inventory:"]
     for crate in data["crates"]:
@@ -75,7 +75,7 @@ def generate(output):
         data = json.loads(raw.read_text(encoding="utf-8"))
     notices = render(data)  # Validate before creating output.
     output.mkdir(parents=True, exist_ok=True)
-    for name in ("MOOSE", "MUI"):
+    for name in ("MOOSE", "MORF"):
         shutil.copytree(ROOT / "licenses" / name, output / name, dirs_exist_ok=True)
     support = output / "BUFFR"
     support.mkdir(exist_ok=True)
