@@ -4,6 +4,7 @@
 //! Uses a fixed-size inline grain pool ([`MAX_GRAINS`]) and reads directly from
 //! a [`Region`]'s resident/streamed [`kontra_stream::Sample`] pages via
 //! caller-provided scratch buffers, allocating nothing on the audio thread.
+//! Grains spawn no faster than the pool frees a slot, so none is cut short.
 
 use kontra_stream::{Decoded, Mix, StreamClient};
 
@@ -17,7 +18,8 @@ pub const MAX_GRAINS: usize = 16;
 pub struct GranularSpec {
     /// Grain duration in milliseconds (clamped to `>= 2.0`).
     pub grain_ms: f32,
-    /// Grain spawn density in grains per second (clamped to `0.1..=200.0`).
+    /// Grain spawn density in grains per second (clamped to `0.1..=200.0`,
+    /// and to [`MAX_GRAINS`] per grain length).
     pub density: f32,
     /// Normalized cloud center within `region.start..region.end` (`0.0..=1.0`).
     pub position: f32,
@@ -30,8 +32,6 @@ pub struct GranularSpec {
 #[derive(Clone, Copy, Debug)]
 struct Grain {
     active: bool,
-    /// Output-frame delay within the current block before this grain starts.
-    delay: u32,
     /// Current fractional source frame in `region.start..region.end`.
     pos: f64,
     /// Frames already emitted by this grain.
@@ -46,7 +46,6 @@ struct Grain {
 impl Grain {
     const EMPTY: Self = Self {
         active: false,
-        delay: 0,
         pos: 0.0,
         age: 0,
         len: 4,
@@ -143,22 +142,64 @@ impl Granular {
         }
 
         let grain_len = ((self.spec.grain_ms * 0.001 * self.output_rate).round() as u32).max(4);
-        let spawn_rate = self.spec.density / self.output_rate;
+        // ponytail: a cloud asking for more than MAX_GRAINS grains at once
+        // plays MAX_GRAINS, spawned no faster than the pool frees a slot.
+        let spawn_rate =
+            (self.spec.density / self.output_rate).min(MAX_GRAINS as f32 / (grain_len + 1) as f32);
         let pitch_mul = 2.0_f64.powf(f64::from(self.spec.pitch_semitones) / 12.0);
         let grain_step = (step * pitch_mul).clamp(0.01, 16.0);
 
-        // Schedule new grains across this block.
-        for i in 0..out.len() {
+        // Normalize by sqrt(expected concurrent grains) for consistent loudness across densities.
+        let expected_overlap = (spawn_rate * grain_len as f32).max(1.0);
+        let norm = 1.0 / expected_overlap.sqrt();
+
+        // Each grain spawns on its own frame, after the grains before it have
+        // played up to there, so one that ended earlier in the block has
+        // freed its slot whatever the block size.
+        let mut missing = 0u32;
+        let mut at = 0;
+        while at < out.len() {
             if self.spawn_accum >= 1.0 {
                 self.spawn_accum -= 1.0;
-                self.spawn_grain(i as u32, start_f, end_f, grain_len);
+                self.spawn_grain(start_f, end_f, grain_len);
             }
             self.spawn_accum += spawn_rate;
+            let mut next = at + 1;
+            while next < out.len() && self.spawn_accum < 1.0 {
+                self.spawn_accum += spawn_rate;
+                next += 1;
+            }
+            let span = out.get_mut(at..next).unwrap_or_default();
+            missing += self.render_grains(
+                region,
+                client,
+                mix,
+                decoded,
+                scratch_win,
+                (grain_step, norm),
+                span,
+            );
+            at = next;
         }
+        missing
+    }
 
-        // Normalize by sqrt(expected concurrent grains) for consistent loudness across densities.
-        let expected_overlap = (self.spec.density * self.spec.grain_ms * 0.001).max(1.0);
-        let norm = 1.0 / expected_overlap.sqrt();
+    /// Adds every active grain's next `out.len()` frames into `out`,
+    /// returning the missing source frames.
+    #[allow(clippy::too_many_arguments)]
+    fn render_grains(
+        &mut self,
+        region: &Region,
+        client: &StreamClient,
+        mix: Option<&Mix>,
+        decoded: &mut Decoded,
+        scratch_win: &mut [[f32; 2]],
+        (grain_step, norm): (f64, f32),
+        out: &mut [[f32; 2]],
+    ) -> u32 {
+        let start_f = region.start;
+        let end_f = region.end.min(region.sample.frames());
+        let region_len = end_f.saturating_sub(start_f);
         let max_pos = (end_f - 1) as f64;
         let min_pos = start_f as f64;
         let mut missing = 0u32;
@@ -167,8 +208,7 @@ impl Granular {
             if !grain.active {
                 continue;
             }
-            let mut block_pos = grain.delay as usize;
-            grain.delay = 0;
+            let mut block_pos = 0;
 
             while block_pos < out.len() && grain.age < grain.len {
                 let remain_out = out.len() - block_pos;
@@ -248,19 +288,12 @@ impl Granular {
         missing
     }
 
-    fn spawn_grain(&mut self, delay: u32, start_f: u64, end_f: u64, len: u32) {
-        // Choose a free slot, or steal the oldest grain if the pool is full.
-        let slot = self
-            .grains
-            .iter()
-            .position(|g| !g.active)
-            .unwrap_or_else(|| {
-                self.grains
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|(_, g)| g.age)
-                    .map_or(0, |(i, _)| i)
-            });
+    fn spawn_grain(&mut self, start_f: u64, end_f: u64, len: u32) {
+        // A full pool skips the grain: taking a slot would cut its grain
+        // short, a click. The spawn rate keeps this to rounding.
+        let Some(slot) = self.grains.iter().position(|g| !g.active) else {
+            return;
+        };
 
         let span = end_f.saturating_sub(start_f) as f64;
         let jitter = (self.next_unit_f32() * 2.0 - 1.0) * 0.05 * self.spec.spread;
@@ -281,7 +314,6 @@ impl Granular {
         if let Some(g) = self.grains.get_mut(slot) {
             *g = Grain {
                 active: true,
-                delay,
                 pos,
                 age: 0,
                 len,
