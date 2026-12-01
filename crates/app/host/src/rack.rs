@@ -1216,10 +1216,11 @@ impl Rack {
         });
     }
 
-    /// Replaces slot `slot` of `rack` with the plan's effect type `ty`
-    /// ([`kontra_protocol::mixer::SlotChoice::ty`]), or empties it (`None`).
+    /// Replaces slot `slot` of `rack` with neutral kind `ty` (an index into
+    /// [`crate::kinds::all`], as [`kontra_protocol::mixer::SlotChoice::ty`]
+    /// gives it), or empties it (`None`). The same kinds serve every format.
     /// The unit is built here, off the audio thread, and swapped in between
-    /// blocks; a typed swap is saved with the part like a script's.
+    /// blocks; the swap is saved with the part as a mixer edit.
     pub fn swap_slot(
         &mut self,
         part: usize,
@@ -1232,41 +1233,31 @@ impl Rack {
         else {
             return;
         };
+        let kind = match ty {
+            Some(ty) => match crate::kinds::all().get(usize::from(ty)) {
+                Some(k) => Some(k.name),
+                None => return,
+            },
+            None => None,
+        };
+        let effect = kind.and_then(|k| crate::kinds::unit(k, at));
         let rate = self.rate;
         let Some(Some(p)) = self.parts.get_mut(part) else {
             return;
         };
-        let plan = p.plan.clone();
-        let types = plan
-            .as_deref()
-            .map_or(&[][..], |plan| &plan.slot_shapes.types[..]);
-        let chosen = ty.and_then(|ty| types.get(usize::from(ty)));
-        if ty.is_some() && chosen.is_none() {
-            return;
-        }
-        let effect = chosen.and_then(|t| t.effect.clone()).map(|e| match at {
-            // A send slot carries only the wet signal, as a script's load does.
-            ir::RackAt::Sends => ir::Effect { dry: 0.0, ..e },
-            _ => e,
-        });
-        let name = effect
-            .as_ref()
-            .map(|e| crate::mixer::effect_name(&e.kind).to_owned());
-        p.mixer.swap_slot(rack, slot, name);
-        // What the slot held goes; a type replacing it is saved as one.
+        p.mixer.swap_slot(rack, slot, kind.map(str::to_owned));
+        // What a script loaded into the slot goes with what it held.
         p.slot_types.retain(|&(a, s, _)| (a, s) != (at, slot));
         p.slot_responses.retain(|&(a, s, _)| (a, s) != (at, slot));
-        if let Some(ty) = ty {
-            p.slot_types.push((at, slot, ty));
-        }
         if let ir::RackAt::Group(g) = at {
             self.rebuild_group(part, g, Some((slot, effect)));
             return;
         }
+        let plan = p.plan.clone();
         let request = EffectRequest {
             at,
             slot,
-            ty,
+            ty: None,
             effect,
             response: None,
             script: 0,
@@ -1279,6 +1270,38 @@ impl Rack {
             generation,
             unit: Box::new(Some(unit)),
         });
+    }
+
+    /// Plays IR bus `bus` on stem `output` (0 the main) while the part plays.
+    /// The graph its plan lowers to is built here, off the audio thread, and
+    /// swapped in with the plan; the engine fades the bus out and back in
+    /// around the swap. The route is saved with the part as a mixer edit. A
+    /// patch whose own graph routes its buses keeps it (no stems offered).
+    pub fn route_bus(&mut self, part: usize, bus: u16, output: u8) {
+        let Some(generation) = self.part_generation(part) else {
+            return;
+        };
+        let rate = self.rate;
+        let Some(Some(p)) = self.parts.get_mut(part) else {
+            return;
+        };
+        if output >= p.mixer.model().stems {
+            return;
+        }
+        let Some(mut plan) = p.plan.as_deref().cloned() else {
+            return;
+        };
+        let b = usize::from(bus);
+        if plan.buses.get(b).is_none_or(|x| x.output == output) {
+            return;
+        }
+        p.mixer.route(bus, output);
+        crate::mixer::put(&mut plan, p.mixer.edits());
+        let racks =
+            kontra_engine::PreparedRacks::build(&plan, rate, false, &[], &[]).route(&plan, rate, b);
+        let plan = Arc::new(plan);
+        p.plan = Some(Arc::clone(&plan));
+        self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
     }
 
     /// Group `g`'s chain is run by every voice of it, so it has no slot to

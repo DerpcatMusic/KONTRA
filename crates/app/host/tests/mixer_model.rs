@@ -563,34 +563,23 @@ fn settled_bus_peak(rack: &Rack, audio: &mut kontra_host::rack::RackAudio, bus: 
 
 /// A script-free instrument's insert slot takes the mixer's bypass, remove
 /// and replace live: the engine path needs no script, so UVI and SFZ racks
-/// get it too. Levels are read against the gain the slot applies.
+/// get it too. Levels are read against the gain the slot applies. Replace
+/// offers the neutral kinds, though the instrument names no effect types.
 #[test]
 fn a_mixer_bypasses_removes_and_replaces_a_slot_with_no_script() {
     use kontra_protocol::mixer::{MixerRack, SlotEdit};
     let cut = 0.25_f32;
     let mut bus = ir::Bus::new("Lead");
     bus.inserts = vec![Some(effect(ir::EffectKind::Gain(cut)))];
-    let half_gain = 0.5_f32;
-    let half = effect(ir::EffectKind::Gain(half_gain));
-    let ty = |effect: Option<ir::Effect>| ir::SlotType {
-        id: 0,
-        subtype: false,
-        reads: 0,
-        kind: 0,
-        effect,
-        laws: Vec::new().into(),
-        model: None,
-    };
-    let mut inst = ir::Instrument {
+    let inst = ir::Instrument {
         name: "NoScript".into(),
         buses: vec![ir::Bus::new("Main"), bus],
         groups: vec![sine_group("Lead", 1)],
         ..ir::Instrument::DEFAULT
     };
-    inst.slot_shapes.types = vec![ty(None), ty(Some(half.clone()))];
     assert!(
-        inst.scripts.is_empty(),
-        "the proof needs a script-free part"
+        inst.scripts.is_empty() && inst.slot_shapes.types.is_empty(),
+        "the proof needs a script-free part with no effect-type table"
     );
 
     let store = Store::new(StoreConfig::DEFAULT).unwrap();
@@ -603,11 +592,6 @@ fn a_mixer_bypasses_removes_and_replaces_a_slot_with_no_script() {
         .model()
         .kinds
         .clone();
-    let gain_ty = kinds
-        .iter()
-        .find(|k| !k.empty)
-        .expect("the gain type is offered")
-        .ty;
     let rack_of = MixerRack::Bus(1);
     audio.process(512, &[note_on(60)]);
     let cut_peak = settled_bus_peak(&rack, &mut audio, 1);
@@ -627,11 +611,20 @@ fn a_mixer_bypasses_removes_and_replaces_a_slot_with_no_script() {
         "un-bypass cuts again"
     );
 
-    rack.swap_slot(0, rack_of, 0, Some(gain_ty));
+    // A low-pass default: the sine it filters comes out at another level.
+    let other = kinds
+        .iter()
+        .find(|k| k.name == "Filter")
+        .expect("neutral kinds are offered");
+    rack.swap_slot(0, rack_of, 0, Some(other.ty));
+    let replaced = settled_bus_peak(&rack, &mut audio, 1);
     assert!(
-        near(settled_bus_peak(&rack, &mut audio, 1), open * half_gain),
-        "replace swaps in the chosen type's effect"
+        !near(replaced, cut_peak),
+        "replace swaps in {} ({cut_peak} -> {replaced})",
+        other.name
     );
+    let shown = &rack.parts()[0].as_ref().unwrap().mixer.model().strips[1].inserts[0];
+    assert_eq!(shown.name, other.name, "the model shows the replacement");
     rack.swap_slot(0, rack_of, 0, None);
     assert!(
         near(settled_bus_peak(&rack, &mut audio, 1), open),
@@ -1187,4 +1180,217 @@ fn every_listed_unit_takes_bypass_and_nulls_against_its_removal() {
         open > filtered * 1.5,
         "bypassing the SFZ filter ({at:?}) opens it: {filtered} -> {open}"
     );
+}
+
+/// Gap 3: every patch offers the same neutral kinds, one per IR effect kind
+/// the engine builds, whatever its format names. Swapping any listed unit
+/// of a UVI program, an SFZ program and a Kontakt-shaped instrument for each
+/// of a few kinds changes the render, the model shows the new kind, and a
+/// swapped part saves and restores to the same model and render.
+#[test]
+fn any_patch_replaces_any_unit_with_a_neutral_kind_and_keeps_it_on_reload() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kontra_mixer_neutral_kinds");
+    let _ = std::fs::remove_dir_all(&dir);
+    let uvip = aux_program(&dir);
+    let sfz = sfz_with_filter(&dir);
+    let fresh = || {
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let (rack, mut audio) = Rack::new(RATE, store, 512);
+        audio.set_render_mode(kontra_host::rack::RenderMode::Offline);
+        (rack, audio)
+    };
+    type Load<'a> = dyn Fn(&mut Rack) + 'a;
+    let patches: [(&str, Box<Load<'_>>); 3] = [
+        ("uvi", Box::new(|r: &mut Rack| r.load(0, &uvip).unwrap())),
+        ("sfz", Box::new(|r: &mut Rack| r.load(0, &sfz).unwrap())),
+        (
+            "kontakt-shaped",
+            Box::new(|r: &mut Rack| r.load_ir(0, every_rack([0.5; 5]), None).unwrap()),
+        ),
+    ];
+    let mut offered = None;
+    for (what, load) in &patches {
+        let (mut base, mut base_audio) = fresh();
+        load(&mut base);
+        let model = base.parts()[0].as_ref().unwrap().mixer.model().clone();
+        let names: Vec<String> = model.kinds.iter().map(|k| k.name.clone()).collect();
+        assert!(
+            names.len() > 10,
+            "{what}: the neutral kinds are offered: {names:?}"
+        );
+        match &offered {
+            None => offered = Some(names.clone()),
+            Some(o) => assert_eq!(o, &names, "{what}: every patch offers the same kinds"),
+        }
+        let unedited = render_note(&mut base, &mut base_audio, 16);
+        // A tone-shaping kind, a level kind and a time kind.
+        let picks: Vec<_> = ["Filter", "Lo-Fi", "Reverb"]
+            .iter()
+            .map(|n| {
+                model
+                    .kinds
+                    .iter()
+                    .find(|k| k.name == *n)
+                    .unwrap_or_else(|| panic!("{n} is offered: {names:?}"))
+                    .clone()
+            })
+            .collect();
+        for (at, slot) in listed_units(&model) {
+            for kind in &picks {
+                let (mut rack, mut audio) = fresh();
+                load(&mut rack);
+                let before = listed_units(rack.parts()[0].as_ref().unwrap().mixer.model());
+                rack.swap_slot(0, at, slot, Some(kind.ty));
+                let got = render_note(&mut rack, &mut audio, 16);
+                let moved = null_db(&got, &unedited);
+                // The unit it replaces may already be that kind.
+                let shown = rack.parts()[0].as_ref().unwrap().mixer.model().clone();
+                assert_eq!(
+                    listed_units(&shown),
+                    before,
+                    "{what}: the unit stays listed"
+                );
+                let row = (shown.strips.iter())
+                    .flat_map(|s| s.inserts.iter().map(move |i| (i.rack.or(s.rack), i)))
+                    .find(|(r, i)| *r == Some(at) && i.slot == slot)
+                    .unwrap()
+                    .1;
+                assert_eq!(row.name, kind.name, "{what}: {at:?} shows {}", kind.name);
+                assert!(
+                    moved > -60.0,
+                    "{what}: {at:?} slot {slot} as {} changes the render ({moved:.1} dB)",
+                    kind.name
+                );
+            }
+        }
+    }
+
+    // A swap is saved: the restored part shows and plays it.
+    let (mut rack, mut audio) = fresh();
+    rack.load(0, &uvip).unwrap();
+    let model = rack.parts()[0].as_ref().unwrap().mixer.model().clone();
+    let (at, slot) = listed_units(&model)[0];
+    let reverb = model.kinds.iter().find(|k| k.name == "Reverb").unwrap().ty;
+    rack.swap_slot(0, at, slot, Some(reverb));
+    let edited_model = rack.parts()[0].as_ref().unwrap().mixer.model().clone();
+    let edited = render_note(&mut rack, &mut audio, 24);
+    let saved = kontra_host::state::Saved::read(&rack.save().write());
+    let (mut restored, mut restored_audio) = fresh();
+    assert!(restored.restore(&saved).is_empty());
+    let shown = restored.parts()[0].as_ref().unwrap().mixer.model().clone();
+    assert_eq!(shown, edited_model, "the restored part shows the swap");
+    let again = render_note(&mut restored, &mut restored_audio, 24);
+    let null = null_db(&again, &edited);
+    assert!(
+        null < -90.0,
+        "the restored swap renders the same ({null:.1} dB)"
+    );
+}
+
+/// Gap 3: each offered kind is one the engine builds: swapped into a bus
+/// slot of a sine, it changes the render (none is a silent placeholder).
+#[test]
+fn every_offered_kind_builds_and_changes_the_render() {
+    // Panned hard left, so a unit that only moves or swaps the channels
+    // changes the render too.
+    let make = || {
+        let mut lead = ir::Bus::new("Lead");
+        lead.inserts = vec![None];
+        let mut group = sine_group("Lead", 1);
+        group.zones[0].pan = -1.0;
+        ir::Instrument {
+            name: "Kinds".into(),
+            buses: vec![ir::Bus::new("Main"), lead],
+            groups: vec![group],
+            ..ir::Instrument::DEFAULT
+        }
+    };
+    // A running transport, so a tempo-synced unit has beats to cut.
+    let play = |rack: &mut Rack, audio: &mut kontra_host::rack::RackAudio| {
+        audio.set_tempo(120.0);
+        rack.tick();
+        audio.set_transport(true, 0.0, (4, 4));
+        audio.process(512, &[note_on(69)]);
+        let quarter = 512.0 * 2.0 / f64::from(RATE);
+        let mut out = Vec::new();
+        for block in 1..=96_u32 {
+            rack.tick();
+            audio.set_transport(true, f64::from(block) * quarter, (4, 4));
+            audio.process(512, &[]);
+            out.extend_from_slice(audio.output(0, 512));
+        }
+        out
+    };
+    let fresh = || {
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let (mut rack, mut audio) = Rack::new(RATE, store, 512);
+        audio.set_render_mode(kontra_host::rack::RenderMode::Offline);
+        rack.load_ir(0, make(), None).unwrap();
+        (rack, audio)
+    };
+    let (mut plain, mut plain_audio) = fresh();
+    let dry = play(&mut plain, &mut plain_audio);
+    let kinds = plain.parts()[0]
+        .as_ref()
+        .unwrap()
+        .mixer
+        .model()
+        .kinds
+        .clone();
+    let mut silent = Vec::new();
+    let mut idle = Vec::new();
+    for kind in &kinds {
+        let unit = &kontra_host::kinds::named(&kind.name)
+            .expect("offered kinds are named")
+            .effect;
+        if engaged_off(&unit.kind) {
+            idle.push(kind.name.clone());
+        }
+        let (mut rack, mut audio) = fresh();
+        rack.swap_slot(0, MixerRack::Bus(1), 0, Some(kind.ty));
+        let model = rack.parts()[0].as_ref().unwrap().mixer.model().clone();
+        let lead = model
+            .strips
+            .iter()
+            .find(|s| s.rack == Some(MixerRack::Bus(1)))
+            .unwrap();
+        let shown = lead
+            .inserts
+            .iter()
+            .find(|i| i.rack.is_none() && i.slot == 0);
+        assert_eq!(
+            shown.map(|i| i.name.as_str()),
+            Some(kind.name.as_str()),
+            "the slot shows its new kind"
+        );
+        let wet = play(&mut rack, &mut audio);
+        if null_db(&wet, &dry) < -60.0 {
+            silent.push(kind.name.clone());
+        }
+    }
+    // A kind may start at rest only where its own settings say so (a masher
+    // not mashing, an EQ at 0 dB), and then it must start at rest.
+    assert_eq!(
+        silent,
+        idle,
+        "kinds that leave the render alone, of {}",
+        kinds.len()
+    );
+    assert!(
+        silent.len() < kinds.len() / 4,
+        "most kinds sound at once: {silent:?}"
+    );
+}
+
+/// Whether `kind`'s settings leave audio as it is: a switch not engaged,
+/// zero gain, a wet of 0 or the unity width.
+fn engaged_off(kind: &ir::EffectKind) -> bool {
+    match kind {
+        ir::EffectKind::BeatMasher(m) => !m.mash,
+        ir::EffectKind::BeatSlicer(s) => !s.slice,
+        ir::EffectKind::Cascade(c) => c.stages.iter().all(|s| s.wet == 0.0),
+        ir::EffectKind::Eq(bands) => bands.iter().all(|b| b.gain_db == 0.0),
+        ir::EffectKind::Stereo { width, pan } => *width == 0.5 && *pan == 0.0,
+        _ => false,
+    }
 }

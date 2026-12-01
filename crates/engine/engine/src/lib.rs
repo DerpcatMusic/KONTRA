@@ -97,7 +97,7 @@ pub use transport::Play;
 pub use zone_commands::detect_sample;
 pub use zone_edits::{Edit, Unpurge, ZoneEdit};
 
-use buses::BusState;
+use buses::{BusState, Reroute};
 use group_masks::GroupMasks;
 use kontra_behaviour::Behaviour;
 use ledger::{Ledger, Note, Origin, Releases};
@@ -399,6 +399,8 @@ pub struct Engine {
     graph: kontra_racks::graph::GraphRuntime,
     /// Validation/compilation error captured if `plan.graph` failed to compile (e.g. a cycle).
     graph_error: Option<String>,
+    /// A bus moving to another stem, or the graph the last move replaced.
+    reroute: Option<Box<Reroute>>,
     /// Per-group stereo sum buffers feeding [`Self::graph`]'s group inputs
     /// (empty when it has none).
     group_mix: Box<[Box<[[f32; 2]]>]>,
@@ -740,6 +742,7 @@ impl Engine {
             scratch: vec![[0.0; 2]; MAX_SPAN as usize].into(),
             graph,
             graph_error,
+            reroute: None,
             group_mix,
             group_mix_dirty_len,
             dirty_groups,
@@ -941,6 +944,7 @@ impl Engine {
             let from = (self.now.0 - start.0) as usize;
             let t_bus = timing.then(std::time::Instant::now);
             self.mix_out_multi(outputs, from, len);
+            Reroute::step(&mut self.reroute, len);
             if let Some(t) = t_bus {
                 self.stage_ns[5] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
             }
@@ -953,6 +957,7 @@ impl Engine {
             }
             self.now = until;
         }
+        Reroute::finish(&mut self.reroute, &mut self.graph, &mut self.buses);
         let t_end = timing.then(std::time::Instant::now);
         self.end_silent_notes();
         if let Some(t) = t_end {

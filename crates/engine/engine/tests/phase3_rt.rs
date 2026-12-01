@@ -460,3 +460,111 @@ fn granular_cloud_sidechain_ducking_and_param_addr_allocate_nothing_on_audio_thr
         "sidechain key must duck granular cloud: unducked={unducked_peak}, ducked={ducked_peak}"
     );
 }
+
+/// Gap 4: a bus moved to another stem while it plays. The graph is built
+/// off the audio thread; taking it, fading the bus and swapping it in
+/// allocate nothing, and the bus ends on the new stem only.
+#[test]
+fn a_bus_moved_to_another_stem_swaps_its_graph_without_allocating() {
+    const RATE: u32 = 48_000;
+    const TO: u8 = 2;
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let fmt = SampleFmt {
+        encoding: Encoding::F32,
+        channels: 1,
+    };
+    let sentinel = store
+        .load_many_now(vec![LoadRequest {
+            key: BlobKey {
+                file: "<osc-route>".into(),
+                offset: 0,
+                fmt,
+            },
+            source: Arc::new(MemSource::new(fmt, vec![0u8; 4])),
+            frames: 1,
+            pin: std::iter::once(0..1).collect(),
+        }])
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap();
+    let region = Region {
+        sample: sentinel,
+        start: 0,
+        end: 1,
+        loops: None,
+        mix: None,
+        table: None,
+        reverse: false,
+    };
+    let zone = Zone::new(region, 69, (440.0 * OSC_PERIOD) as u32);
+    let mut plan = Plan::new(vec![zone], 8);
+    plan.groups[0].oscillator = Some(Oscillator::new(OscWave::Sine, 0.0));
+    let lead = plan.buses[0].clone();
+    plan.buses.push(lead);
+    plan.groups[0].bus = 1;
+    let mut moved = plan.clone();
+    moved.buses[1].output = TO;
+    let mut racks =
+        kontra_engine::PreparedRacks::build(&moved, RATE, false, &[], &[]).route(&moved, RATE, 1);
+    let mut next = Arc::new(moved);
+
+    let mut engine = Engine::new(Arc::new(plan), store.client(), RATE);
+    let mut bufs = vec![vec![[0.0_f32; 2]; 256]; usize::from(TO) + 1];
+    let note_on = [Timed {
+        at: SampleTime(0),
+        body: Event::NoteOn {
+            note: HostNote {
+                port: 0,
+                channel: 0,
+                key: 69,
+                id: -1,
+                clap: true,
+            },
+            velocity: 1.0,
+            tune: 0.0,
+        },
+    }];
+    let mut run = |engine: &mut Engine, input: &[Timed<Event>]| {
+        let n = engine.output_count().min(bufs.len());
+        let mut outs: Vec<&mut [[f32; 2]]> = bufs.iter_mut().map(Vec::as_mut_slice).collect();
+        engine.process_multi(&mut outs[..n], input);
+    };
+    run(&mut engine, &note_on);
+    for _ in 0..8 {
+        run(&mut engine, &[]);
+    }
+    assert_eq!(engine.output_count(), 1, "the bus starts on the main stem");
+
+    // The `Vec` of output slices is the test's own: count only the engine.
+    let mut outs: Vec<&mut [[f32; 2]]> = bufs.iter_mut().map(Vec::as_mut_slice).collect();
+    COUNT.with(|n| n.set(Some(0)));
+    engine.swap_plan(&mut next, &[]);
+    engine.swap_racks(&mut racks);
+    for _ in 0..16 {
+        let n = engine.output_count().min(outs.len());
+        engine.process_multi(&mut outs[..n], &[]);
+    }
+    let allocated = COUNT.with(|n| n.replace(None));
+    drop(outs);
+    assert_eq!(
+        allocated,
+        Some(0),
+        "the route allocates on the audio thread"
+    );
+    assert_eq!(
+        engine.output_count(),
+        usize::from(TO) + 1,
+        "the new graph is in"
+    );
+    let peak = |b: &[[f32; 2]]| b.iter().map(|f| f[0].abs()).fold(0.0_f32, f32::max);
+    assert!(
+        peak(&bufs[0]) < 1e-6,
+        "the main stem is silent: {}",
+        peak(&bufs[0])
+    );
+    assert!(
+        peak(&bufs[usize::from(TO)]) > 0.05,
+        "the bus plays on stem {TO}"
+    );
+}

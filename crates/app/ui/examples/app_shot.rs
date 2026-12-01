@@ -414,6 +414,7 @@ fn parts() -> Vec<Part> {
                         empty: *name == "Empty",
                     })
                     .collect(),
+                stems: 16,
             },
             ..Part::default()
         },

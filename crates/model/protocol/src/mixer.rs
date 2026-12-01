@@ -111,15 +111,19 @@ pub struct MixerStrip {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MixerModel {
     pub strips: Vec<MixerStrip>,
-    /// What an insert slot can be replaced with: the instrument's own effect
-    /// types (`ir::SlotShapes::types`), empty when its format names none.
+    /// What an insert slot can be replaced with: one default unit per IR
+    /// effect kind, the same list for every patch.
     pub kinds: Vec<SlotChoice>,
+    /// Stems a bus's output menu offers (0 the main, then `+1`...): none
+    /// when the patch's own audio graph routes its buses.
+    #[serde(default)]
+    pub stems: u8,
 }
 
 /// One effect type an insert slot can become.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlotChoice {
-    /// Index into the plan's `slot_shapes.types`.
+    /// Index into [`MixerModel::kinds`]' source list.
     pub ty: u16,
     pub name: String,
     /// The type that empties the slot (remove).

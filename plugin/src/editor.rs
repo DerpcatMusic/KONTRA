@@ -1169,6 +1169,7 @@ pub fn apply(rack: &mut Rack, edit: Edit) {
                 seq,
             );
         }
+        Action::BusOutput { bus, output, .. } => return rack.route_bus(slot, bus, output),
         Action::SlotEdit {
             rack: at,
             slot: n,
@@ -1273,6 +1274,7 @@ fn part_of(action: &Action) -> Option<usize> {
         | Action::BusSolo { part: n, .. }
         | Action::BusMute { part: n, .. }
         | Action::BusSend { part: n, .. }
+        | Action::BusOutput { part: n, .. }
         | Action::SlotEdit { part: n, .. }
         | Action::SlotSwap { part: n, .. }
         | Action::Remove(n)

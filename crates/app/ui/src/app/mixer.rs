@@ -258,7 +258,7 @@ fn master_channel(
     let pct = format!("{:.0}%", (kit::wedge_at(app.master) * 200.).round());
     strip_frame(
         accent(),
-        "Master",
+        ("Master", "mix-master-title".to_owned()),
         None,
         col![
             caption("Out").text_size(TEXT * 0.72).fill(secondary()),
@@ -289,7 +289,7 @@ fn master_channel(
 #[allow(clippy::too_many_arguments)]
 fn strip_frame(
     color: Color,
-    name: &str,
+    (name, title_id): (&str, String),
     header_right: Option<El>,
     top_control: El,
     (fx, fx_h): (Option<El>, f64),
@@ -299,12 +299,15 @@ fn strip_frame(
     w: f64,
     surface: Role,
 ) -> El {
-    let title = caption(name.to_owned())
-        .text_weight(Weight::SEMIBOLD)
-        .lines(1)
-        .grow(1)
-        .min_w(0)
-        .tip(name.to_owned());
+    let title = tipped(
+        caption(name.to_owned())
+            .text_weight(Weight::SEMIBOLD)
+            .lines(1)
+            .grow(1)
+            .min_w(0),
+        title_id,
+        name.to_owned(),
+    );
     let header = match header_right {
         Some(right) => row![title, right]
             .gap(HAIR * 2.)
@@ -427,7 +430,7 @@ fn channel(
         .shrink(0);
     strip_frame(
         part_color(n),
-        &name,
+        (&name, id("title")),
         chevron,
         pan.el,
         (None, fx_h),
@@ -464,6 +467,8 @@ fn patch_tray(
         let fx = effects(ui, menu, (n, idx), strip, &mixer.kinds, out);
         inner.push(bus_channel(
             ui,
+            menu,
+            mixer.stems,
             n,
             idx,
             strip,
@@ -492,6 +497,8 @@ fn patch_tray(
 #[allow(clippy::too_many_arguments)]
 fn bus_channel(
     ui: &mut Ui,
+    menu: &mut Option<String>,
+    stems: u8,
     part: usize,
     idx: usize,
     strip: &mut MixerStrip,
@@ -553,12 +560,13 @@ fn bus_channel(
     }
 
     let sm = if let Some(reason) = &strip.read_only_reason {
-        row![
+        row![tipped(
             caption("Read-only")
                 .text_size(SMALL - HAIR)
-                .fill(secondary())
-                .tip(reason.clone()),
-        ]
+                .fill(secondary()),
+            id("read-only"),
+            reason.clone(),
+        ),]
         .center()
         .h(CONTROL * 0.8)
         .shrink(0)
@@ -597,33 +605,61 @@ fn bus_channel(
         StripKind::Main | StripKind::Bus | StripKind::Rack => part_accent,
     };
     // A bus on another stem plays on the part's output + n, past the
-    // instrument racks; routing is shown, not edited (spec non-goal).
-    let kind_label = match strip.output {
-        0 => caption(kind_label),
-        n => caption(format!("{kind_label} \u{b7} +{n}")).tip(format!(
-            "Plays on the part's output + {n}, past the instrument racks"
-        )),
+    // instrument racks. Its output menu moves it while it plays.
+    let stem = |n: u8| match n {
+        0 => "Main".to_owned(),
+        n => format!("+{n}"),
     };
-    let footer = col![
+    let where_ = match strip.output {
+        0 => "Plays on the part's output".to_owned(),
+        n => format!("Plays on the part's output + {n}, past the instrument racks"),
+    };
+    let out_id = id("output");
+    let routable = editable && stems > 1;
+    let text = match strip.output {
+        0 => kind_label.to_owned(),
+        n => format!("{kind_label} \u{b7} {}", stem(n)),
+    };
+    let face = caption(text)
+        .text_size(SMALL - HAIR)
+        .fill(secondary())
+        .lines(1)
+        .min_w(0);
+    let mut output_menu = None;
+    let kind_label = if routable && let Some(bus) = bus_id {
+        let r = ui.get(&out_id);
+        if kit::toggle(ui, menu, &out_id, r.clicked || r.activated()) {
+            let names: Vec<String> = (0..stems).map(stem).collect();
+            let items: Vec<&str> = names.iter().map(String::as_str).collect();
+            let m = kit::menu(ui, &out_id, &items, 1, Some(usize::from(strip.output)));
+            if let Some(output) = m.changed.and_then(|i| u8::try_from(i).ok()) {
+                strip.output = output;
+                out.push(Action::BusOutput { part, bus, output });
+                *menu = None;
+            }
+            output_menu = Some(m.el);
+        }
+        tipped(
+            kit::interactive(face.pad((TIGHT * 0.5, 0.)))
+                .focusable()
+                .a11y(A11y::Button)
+                .named(format!("Output of {}", strip.name)),
+            out_id,
+            format!("{where_}. Click to choose its output."),
+        )
+    } else {
+        tipped(face, out_id, where_)
+    };
+    let mut rows = vec![
         sm,
-        row![
-            kind_label
-                .text_size(SMALL - HAIR)
-                .fill(secondary())
-                .lines(1)
-                .min_w(0)
-        ]
-        .center()
-        .w(Len::Pct(100.))
-        .h(CONTROL * 0.9),
-    ]
-    .gap(TIGHT * 0.75)
-    .align(Align::Center)
-    .shrink(0);
+        row![kind_label].center().w(Len::Pct(100.)).h(CONTROL * 0.9),
+    ];
+    rows.extend(output_menu);
+    let footer = col(rows).gap(TIGHT * 0.75).align(Align::Center).shrink(0);
 
     strip_frame(
         strip_color,
-        &strip.name,
+        (&strip.name, id("title")),
         None,
         pan_resp.el,
         fx,
@@ -746,13 +782,16 @@ fn effects(
         }
         rows.push(
             row![
-                caption(send.name.clone())
-                    .text_size(SMALL - HAIR)
-                    .fill(secondary())
-                    .lines(1)
-                    .min_w(0)
-                    .grow(1)
-                    .tip(format!("Send to {}", send.name)),
+                tipped(
+                    caption(send.name.clone())
+                        .text_size(SMALL - HAIR)
+                        .fill(secondary())
+                        .lines(1)
+                        .min_w(0)
+                        .grow(1),
+                    format!("mix-{part}-bus-{idx}-send-{n}-name"),
+                    format!("Send to {}", send.name),
+                ),
                 knob.el,
             ]
             .gap(TIGHT * 0.5)
@@ -837,7 +876,7 @@ fn insert_row(
                 edit: SlotEdit::Bypass(insert.bypassed),
             })
         }
-        // The table's empty type when it has one, so the swap is saved.
+        // A neutral kind list has no empty type: `None` empties the slot.
         Some(1) => Some(Action::SlotSwap {
             part,
             rack,
@@ -858,6 +897,14 @@ fn insert_row(
     }
     els.push(m.el);
     els
+}
+
+/// `el` with a hover tip. A tip shows only on an element with an id: the
+/// pointer hovers the nearest element that has one, so an id-less tipped
+/// label is covered by its strip and never shows. Every tipped label here
+/// goes through this.
+fn tipped(el: El, id: String, tip: impl Into<String>) -> El {
+    el.tip(tip.into()).id(id)
 }
 
 /// The face of one insert row.

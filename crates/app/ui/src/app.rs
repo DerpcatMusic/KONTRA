@@ -420,6 +420,12 @@ pub enum Action {
         send: u8,
         level: f32,
     },
+    /// Bus `bus` plays on stem `output` (0 the part's main output).
+    BusOutput {
+        part: usize,
+        bus: u16,
+        output: u8,
+    },
     /// Bypass, or an instrument send level, on slot `slot` of `rack`.
     SlotEdit {
         part: usize,

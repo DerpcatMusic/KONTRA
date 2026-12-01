@@ -1790,6 +1790,7 @@ fn patch_mixer_chevron_expands_inline_bus_strips_and_emits_actions() {
             },
         ],
         kinds: Vec::new(),
+        stems: 16,
     };
     settle(&mut ui, &mut app);
 
@@ -1950,6 +1951,7 @@ fn patch_strip_inserts_and_sends_emit_slot_actions() {
             },
         ],
         kinds: kinds.clone(),
+        stems: 16,
     };
     settle(&mut ui, &mut app);
     click(&mut ui, &mut app, "mix-0-expand");
@@ -2035,5 +2037,134 @@ fn patch_strip_inserts_and_sends_emit_slot_actions() {
             level: 0.0,
         }),
         "{sent:?}"
+    );
+}
+
+/// The pointer resting over element `id` for a while: the tip that shows.
+fn tip_over(ui: &mut morf::Ui, app: &mut App, id: &str) -> Option<String> {
+    let f = ui.scene()?.surface(id)?.frame;
+    let rest = PointerInput {
+        pos: Some(Point::new(
+            f.x + f.size.width / 2.,
+            f.y + f.size.height / 2.,
+        )),
+        ..Default::default()
+    };
+    let mut tip = None;
+    for _ in 0..3 {
+        let r = app::view(ui, app);
+        let Ok(out) = ui.frame(
+            r.el,
+            Some(Size::new(900., 600.)),
+            Input {
+                pointer: rest,
+                ..Default::default()
+            },
+            0.5,
+        ) else {
+            return None;
+        };
+        tip = out.tip.map(|(t, _)| t);
+    }
+    tip
+}
+
+/// Gap 4: a strip's output menu re-routes its bus, and the labels that
+/// explain a strip (its stem, a read-only reason, its title, its sends) show
+/// their text on hover. A tip shows only on an element with an id; these had
+/// none.
+#[test]
+fn a_strip_output_menu_reroutes_its_bus_and_its_labels_tip_on_hover() {
+    use kontra_protocol::mixer::{MixerModel, MixerRack, MixerSend, MixerStrip, SendTarget};
+    let mut ui = kontra_ui::ui();
+    let mut app = one_part();
+    app.view.mixer_open = true;
+    let reason = "Past the meter cap: shown, not editable";
+    app.parts[0].mixer = MixerModel {
+        strips: vec![
+            MixerStrip {
+                name: "Main".into(),
+                bus: Some(0),
+                rack: Some(MixerRack::Bus(0)),
+                ..Default::default()
+            },
+            MixerStrip {
+                name: "Room".into(),
+                bus: Some(1),
+                rack: Some(MixerRack::Bus(1)),
+                output: 2,
+                sends: vec![MixerSend {
+                    name: "Hall".into(),
+                    level_db: -6.0,
+                    post_fader: true,
+                    target: SendTarget::BusSend {
+                        send: 0,
+                        dest_bus: 0,
+                    },
+                }],
+                ..Default::default()
+            },
+            MixerStrip {
+                name: "Far".into(),
+                bus: Some(40),
+                output: 1,
+                read_only_reason: Some(reason.into()),
+                ..Default::default()
+            },
+        ],
+        kinds: Vec::new(),
+        stems: 4,
+    };
+    settle(&mut ui, &mut app);
+    click(&mut ui, &mut app, "mix-0-expand");
+    settle(&mut ui, &mut app);
+
+    let stem = tip_over(&mut ui, &mut app, "mix-0-bus-1-output").unwrap_or_default();
+    assert!(
+        stem.contains("output + 2"),
+        "the stem label tips its route: {stem:?}"
+    );
+    let fixed_stem = tip_over(&mut ui, &mut app, "mix-0-bus-2-output").unwrap_or_default();
+    assert!(
+        fixed_stem.contains("output + 1"),
+        "a read-only strip's stem label tips its route too: {fixed_stem:?}"
+    );
+    let shut = tip_over(&mut ui, &mut app, "mix-0-bus-2-read-only");
+    assert_eq!(
+        shut.as_deref(),
+        Some(reason),
+        "a read-only strip tips its reason"
+    );
+    let title = tip_over(&mut ui, &mut app, "mix-0-bus-1-title");
+    assert_eq!(
+        title.as_deref(),
+        Some("Room"),
+        "a strip title tips its full name"
+    );
+    let send = tip_over(&mut ui, &mut app, "mix-0-bus-1-send-0-name");
+    assert_eq!(
+        send.as_deref(),
+        Some("Send to Hall"),
+        "a send name tips its destination"
+    );
+
+    // The menu offers every stem; picking one routes the bus.
+    click(&mut ui, &mut app, "mix-0-bus-1-output");
+    settle(&mut ui, &mut app);
+    let picked = click(&mut ui, &mut app, "mix-0-bus-1-output-popup/3");
+    assert!(
+        picked.contains(&Action::BusOutput {
+            part: 0,
+            bus: 1,
+            output: 3
+        }),
+        "{picked:?}"
+    );
+    assert_eq!(app.parts[0].mixer.strips[1].output, 3);
+    assert!(
+        ui.scene()
+            .and_then(|s| s.surface("mix-0-bus-2-output-popup"))
+            .is_none(),
+        "a read-only strip has no output menu"
     );
 }

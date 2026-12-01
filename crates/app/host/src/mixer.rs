@@ -29,9 +29,6 @@ pub struct Mixer {
     /// ([`MixerEdit`]): put into every plan built for it ([`put`]) and laid
     /// over every model derived again ([`show`]).
     edits: Vec<MixerEdit>,
-    /// Slots the player replaced by an effect type, by the name shown (the
-    /// type itself is saved as the part's slot types).
-    named: Vec<(MixerRack, u8, String)>,
 }
 
 /// The engine rack a mixer rack edits. IR bus `b` is `RackAt::Bus(b - 1)`
@@ -71,16 +68,12 @@ pub fn saved_rack(rack: MixerRack) -> Option<SavedRack> {
 /// edit) and returns those it took: a bus or slot the plan lacks drops its
 /// edits. Mute and solo are host state, sent after the engine starts.
 pub fn put(plan: &mut Plan, edits: &[MixerEdit]) -> Vec<MixerEdit> {
-    edits
-        .iter()
-        .copied()
-        .filter(|e| put_one(plan, *e))
-        .collect()
+    edits.iter().filter(|e| put_one(plan, e)).cloned().collect()
 }
 
-fn put_one(plan: &mut Plan, edit: MixerEdit) -> bool {
+fn put_one(plan: &mut Plan, edit: &MixerEdit) -> bool {
     use MixerEdit as E;
-    match edit {
+    match edit.clone() {
         E::Volume { bus: b, gain } => plan
             .buses
             .get_mut(usize::from(b))
@@ -104,6 +97,13 @@ fn put_one(plan: &mut Plan, edit: MixerEdit) -> bool {
         E::Mute { bus: b, .. } | E::Solo { bus: b, .. } => {
             plan.buses.get_mut(usize::from(b)).is_some()
         }
+        E::Output { bus: b, output } => match plan.buses.get_mut(usize::from(b)) {
+            Some(b) if output < Plan::STEMS => {
+                b.output = output;
+                true
+            }
+            _ => false,
+        },
         E::Bypass { rack, slot, on } => match plan.slot_mut(crate::state::live(rack), slot) {
             Some(Some(e)) => {
                 e.bypass = on;
@@ -130,17 +130,27 @@ fn put_one(plan: &mut Plan, edit: MixerEdit) -> bool {
             .slot_mut(crate::state::live(rack), slot)
             .map(|s| *s = None)
             .is_some(),
+        E::Kind { rack, slot, kind } => {
+            let at = crate::state::live(rack);
+            match (crate::kinds::unit(&kind, at), plan.slot_mut(at, slot)) {
+                (Some(unit), Some(s)) => {
+                    *s = Some(unit);
+                    true
+                }
+                _ => false,
+            }
+        }
     }
 }
 
 /// Shows `edit` in `model`.
-fn show(model: &mut MixerModel, edit: MixerEdit) {
+fn show(model: &mut MixerModel, edit: &MixerEdit) {
     use MixerEdit as E;
     fn strip(model: &mut MixerModel, b: u16) -> Option<&mut MixerStrip> {
         model.strips.iter_mut().find(|s| s.bus == Some(b))
     }
     let slot_at = |rack: SavedRack| mixer_rack(crate::state::live(rack));
-    match edit {
+    match edit.clone() {
         E::Volume { bus, gain } => {
             if let Some(s) = strip(model, bus) {
                 s.volume_db = linear_to_db(gain.max(0.0));
@@ -159,6 +169,11 @@ fn show(model: &mut MixerModel, edit: MixerEdit) {
                 .filter(|t| matches!(t.target, SendTarget::BusSend { send: i, .. } if i == send))
             {
                 t.level_db = linear_to_db(level.max(0.0));
+            }
+        }
+        E::Output { bus, output } => {
+            if let Some(s) = strip(model, bus) {
+                s.output = output;
             }
         }
         E::Mute { bus, on } => {
@@ -196,6 +211,11 @@ fn show(model: &mut MixerModel, edit: MixerEdit) {
                 apply_slot(model, rack, slot, &SlotNote::Kind(None));
             }
         }
+        E::Kind { rack, slot, kind } => {
+            if let Some(rack) = slot_at(rack) {
+                apply_slot(model, rack, slot, &SlotNote::Kind(Some(kind)));
+            }
+        }
     }
 }
 
@@ -215,7 +235,6 @@ impl Mixer {
             model: derive(plan),
             revision: 1,
             edits: Vec::new(),
-            named: Vec::new(),
         }
     }
 
@@ -225,7 +244,7 @@ impl Mixer {
     pub fn with_edits(plan: &Plan, edits: Vec<MixerEdit>) -> Self {
         let mut mixer = Self::from_plan(plan);
         for e in &edits {
-            show(&mut mixer.model, *e);
+            show(&mut mixer.model, e);
         }
         mixer.edits = edits;
         mixer
@@ -259,10 +278,7 @@ impl Mixer {
         let prev = &self.model.strips;
         let mut next = derive(plan);
         for e in &self.edits {
-            show(&mut next, *e);
-        }
-        for (rack, slot, name) in &self.named {
-            apply_slot(&mut next, *rack, *slot, &SlotNote::Kind(Some(name.clone())));
+            show(&mut next, e);
         }
         for strip in &mut next.strips {
             if let Some(bus) = strip.bus
@@ -383,20 +399,30 @@ impl Mixer {
     }
 
     /// Records that the player replaced slot `slot` of `rack` with the
-    /// effect type named `name`, or emptied it (`None`), and shows it.
-    /// Edits of the effect it held go with it.
-    pub fn swap_slot(&mut self, rack: MixerRack, slot: u8, name: Option<String>) {
+    /// neutral kind named `kind` ([`crate::kinds`]), or emptied it (`None`),
+    /// and shows it. Edits of the effect it held go with it.
+    /// Bus `bus` plays on stem `output` from now on.
+    pub fn route(&mut self, bus: u16, output: u8) {
+        self.record(MixerEdit::Output { bus, output });
+        if let Some(s) = self.model.strips.iter_mut().find(|s| s.bus == Some(bus)) {
+            s.output = output;
+        }
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    pub fn swap_slot(&mut self, rack: MixerRack, slot: u8, kind: Option<String>) {
         if let Some(saved) = saved_rack(rack) {
             self.edits.retain(|e| e.slot() != Some((saved, slot)));
-            if name.is_none() {
-                self.edits.push(MixerEdit::Empty { rack: saved, slot });
-            }
+            self.edits.push(match &kind {
+                Some(kind) => MixerEdit::Kind {
+                    rack: saved,
+                    slot,
+                    kind: kind.clone(),
+                },
+                None => MixerEdit::Empty { rack: saved, slot },
+            });
         }
-        self.named.retain(|n| (n.0, n.1) != (rack, slot));
-        if let Some(name) = &name {
-            self.named.push((rack, slot, name.clone()));
-        }
-        apply_slot(&mut self.model, rack, slot, &SlotNote::Kind(name));
+        apply_slot(&mut self.model, rack, slot, &SlotNote::Kind(kind));
         self.revision = self.revision.saturating_add(1);
     }
 
@@ -503,25 +529,18 @@ fn apply_slot(model: &mut MixerModel, rack: MixerRack, slot: u8, note: &SlotNote
     }
 }
 
-/// What an insert slot can become: the plan's effect types, one per name.
-fn kinds(plan: &Plan) -> Vec<SlotChoice> {
-    let mut out: Vec<SlotChoice> = Vec::new();
-    for (i, t) in plan.slot_shapes.types.iter().enumerate() {
-        let Ok(ty) = u16::try_from(i) else { break };
-        let (name, empty) = t
-            .effect
-            .as_ref()
-            .map_or(("Empty", true), |e| (effect_name(&e.kind), false));
-        if t.subtype || out.iter().any(|c| c.name == name) {
-            continue;
-        }
-        out.push(SlotChoice {
-            ty,
-            name: name.to_owned(),
-            empty,
-        });
-    }
-    out
+/// What any insert slot can become: the neutral kinds ([`crate::kinds`]),
+/// the same for every patch; `ty` indexes that list.
+fn kinds() -> Vec<SlotChoice> {
+    (crate::kinds::all().iter().enumerate())
+        .map_while(|(i, k)| {
+            Some(SlotChoice {
+                ty: u16::try_from(i).ok()?,
+                name: k.name.to_owned(),
+                empty: false,
+            })
+        })
+        .collect()
 }
 
 /// Derives a format-neutral [`MixerModel`] from `plan`'s IR buses and racks.
@@ -650,9 +669,15 @@ pub fn derive(plan: &Plan) -> MixerModel {
         strips.push(rack_strip("Main FX", MixerRack::Main, &plan.main, &[]));
     }
 
+    // A patch's own graph names its outputs; only lowered buses re-route.
+    let stems = match plan.graph {
+        Some(_) => 0,
+        None => Plan::STEMS.min(u8::try_from(crate::rack::OUTPUTS).unwrap_or(u8::MAX)),
+    };
     MixerModel {
         strips,
-        kinds: kinds(plan),
+        kinds: kinds(),
+        stems,
     }
 }
 

@@ -38,7 +38,7 @@ pub enum SavedRack {
 /// One edit the player made in a part's mixer, as a file names it: a bus's
 /// fader, pan, send, mute or solo, or an effect slot's bypass, send level or
 /// removal. Each holds the value it set, so putting it twice puts it once.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum MixerEdit {
     /// Linear gain of IR bus `bus`.
     Volume {
@@ -64,6 +64,11 @@ pub enum MixerEdit {
         bus: u16,
         on: bool,
     },
+    /// IR bus `bus` plays on stem `output` (0 the main).
+    Output {
+        bus: u16,
+        output: u8,
+    },
     Bypass {
         rack: SavedRack,
         slot: u8,
@@ -81,6 +86,13 @@ pub enum MixerEdit {
         rack: SavedRack,
         slot: u8,
     },
+    /// The slot holds the default unit of the effect kind named `kind` (the
+    /// mixer's neutral kind names, the same for every format).
+    Kind {
+        rack: SavedRack,
+        slot: u8,
+        kind: String,
+    },
 }
 
 impl MixerEdit {
@@ -90,7 +102,8 @@ impl MixerEdit {
         match *self {
             Self::Bypass { rack, slot, .. }
             | Self::SlotSend { rack, slot, .. }
-            | Self::Empty { rack, slot } => Some((rack, slot)),
+            | Self::Empty { rack, slot }
+            | Self::Kind { rack, slot, .. } => Some((rack, slot)),
             _ => None,
         }
     }
@@ -99,11 +112,12 @@ impl MixerEdit {
     #[must_use]
     pub fn same_place(&self, other: &Self) -> bool {
         use MixerEdit as E;
-        match (*self, *other) {
+        match (self, other) {
             (E::Volume { bus: a, .. }, E::Volume { bus: b, .. })
             | (E::Pan { bus: a, .. }, E::Pan { bus: b, .. })
             | (E::Mute { bus: a, .. }, E::Mute { bus: b, .. })
-            | (E::Solo { bus: a, .. }, E::Solo { bus: b, .. }) => a == b,
+            | (E::Solo { bus: a, .. }, E::Solo { bus: b, .. })
+            | (E::Output { bus: a, .. }, E::Output { bus: b, .. }) => a == b,
             (
                 E::BusSend {
                     bus: a, send: x, ..
@@ -115,7 +129,8 @@ impl MixerEdit {
             (E::SlotSend { send: x, .. }, E::SlotSend { send: y, .. }) => {
                 self.slot() == other.slot() && x == y
             }
-            (E::Bypass { .. }, E::Bypass { .. }) | (E::Empty { .. }, E::Empty { .. }) => {
+            (E::Bypass { .. }, E::Bypass { .. })
+            | (E::Empty { .. } | E::Kind { .. }, E::Empty { .. } | E::Kind { .. }) => {
                 self.slot() == other.slot()
             }
             _ => false,
