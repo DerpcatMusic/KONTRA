@@ -1789,6 +1789,7 @@ fn patch_mixer_chevron_expands_inline_bus_strips_and_emits_actions() {
                 ..Default::default()
             },
         ],
+        kinds: Vec::new(),
     };
     settle(&mut ui, &mut app);
 
@@ -1883,5 +1884,137 @@ fn patch_mixer_chevron_expands_inline_bus_strips_and_emits_actions() {
     assert!(
         ro_actions.is_empty(),
         "read-only strip must not emit bus edits: {ro_actions:?}"
+    );
+}
+
+/// A patch strip's insert slots open a menu that bypasses, removes (the
+/// table's empty type) or replaces them; an empty slot offers the types to
+/// add; a send knob writes its bus send; a rack the engine cannot address
+/// shows its inserts without a menu.
+#[test]
+fn patch_strip_inserts_and_sends_emit_slot_actions() {
+    use kontra_protocol::mixer::{
+        InsertSlot, MixerModel, MixerRack, MixerSend, MixerStrip, SendTarget, SlotChoice, SlotEdit,
+    };
+    let slot = |slot: u8, name: &str| InsertSlot {
+        slot,
+        name: name.into(),
+        empty: name.is_empty(),
+        bypassed: false,
+    };
+    let kinds: Vec<SlotChoice> = ["Empty", "Reverb", "Delay"]
+        .iter()
+        .zip(0..)
+        .map(|(name, ty)| SlotChoice {
+            ty,
+            name: (*name).into(),
+            empty: *name == "Empty",
+        })
+        .collect();
+    let mut ui = kontra_ui::ui();
+    let mut app = one_part();
+    app.view.mixer_open = true;
+    app.parts[0].mixer = MixerModel {
+        strips: vec![
+            MixerStrip {
+                name: "Main".into(),
+                bus: Some(0),
+                rack: Some(MixerRack::Bus(0)),
+                inserts: vec![slot(0, "EQ")],
+                inserts_locked: Some("no live address".into()),
+                ..Default::default()
+            },
+            MixerStrip {
+                name: "Dry".into(),
+                bus: Some(1),
+                rack: Some(MixerRack::Bus(1)),
+                inserts: vec![slot(0, "Reverb"), slot(1, "")],
+                sends: vec![MixerSend {
+                    target: SendTarget::BusSend {
+                        send: 0,
+                        dest_bus: 2,
+                    },
+                    name: "Plate".into(),
+                    level_db: -12.0,
+                    post_fader: true,
+                }],
+                ..Default::default()
+            },
+        ],
+        kinds: kinds.clone(),
+    };
+    settle(&mut ui, &mut app);
+    click(&mut ui, &mut app, "mix-0-expand");
+    // Effects above a patch fader keep every fader in the dock level.
+    let tops: Vec<f64> = [
+        "mix-0-volume",
+        "mix-0-bus-0-volume",
+        "mix-0-bus-1-volume",
+        "mix-master-volume",
+    ]
+    .iter()
+    .map(|id| surface(&ui, id).unwrap_or_else(|| panic!("{id} drawn")).1)
+    .collect();
+    assert!(
+        tops.iter().all(|y| (y - tops[0]).abs() < 0.5),
+        "faders line up: {tops:?}"
+    );
+    let fx = "mix-0-bus-1-fx-0";
+    let mut pick = |row: &str, item: usize| {
+        click(&mut ui, &mut app, row);
+        settle(&mut ui, &mut app);
+        click(&mut ui, &mut app, &format!("{row}-popup/{item}"))
+    };
+    let edit = |slot, edit| Action::SlotEdit {
+        part: 0,
+        rack: MixerRack::Bus(1),
+        slot,
+        edit,
+    };
+    let swap = |slot, ty| Action::SlotSwap {
+        part: 0,
+        rack: MixerRack::Bus(1),
+        slot,
+        ty,
+    };
+    let empty_ty = kinds.iter().find(|k| k.empty).map(|k| k.ty);
+    let other = |not: &str| {
+        kinds
+            .iter()
+            .find(|k| !k.empty && k.name != not)
+            .map(|k| k.ty)
+    };
+    assert!(
+        pick(fx, 0).contains(&edit(0, SlotEdit::Bypass(true))),
+        "bypass"
+    );
+    assert!(pick(fx, 1).contains(&swap(0, empty_ty)), "remove");
+    assert!(pick(fx, 2).contains(&swap(0, other("Reverb"))), "replace");
+    let first = kinds.iter().find(|k| !k.empty).map(|k| k.ty);
+    assert!(
+        pick("mix-0-bus-1-fx-add", 0).contains(&swap(1, first)),
+        "add"
+    );
+
+    let locked = click(&mut ui, &mut app, "mix-0-bus-0-fx-0");
+    settle(&mut ui, &mut app);
+    assert!(locked.is_empty());
+    assert!(
+        ui.scene()
+            .and_then(|s| s.surface("mix-0-bus-0-fx-0-popup"))
+            .is_none(),
+        "a locked rack opens no menu"
+    );
+
+    // The send knob's double-click resets it to its floor: the send is off.
+    let sent = clicks(&mut ui, &mut app, "mix-0-bus-1-send-0", 2);
+    assert!(
+        sent.contains(&Action::BusSend {
+            part: 0,
+            bus: 1,
+            send: 0,
+            level: 0.0,
+        }),
+        "{sent:?}"
     );
 }

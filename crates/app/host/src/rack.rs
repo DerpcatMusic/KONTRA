@@ -1168,6 +1168,96 @@ impl Rack {
         }
     }
 
+    /// A mixer's in-place edit of slot `slot` of `rack` (bypass, or an
+    /// instrument send level): no script, so every format's racks take it.
+    pub fn edit_slot(
+        &mut self,
+        part: usize,
+        rack: kontra_protocol::mixer::MixerRack,
+        slot: u8,
+        edit: kontra_protocol::mixer::SlotEdit,
+        ui_seq: u64,
+    ) {
+        let (Some(generation), Some(at)) =
+            (self.part_generation(part), crate::mixer::rack_at(rack))
+        else {
+            return;
+        };
+        if let Some(Some(p)) = self.parts.get_mut(part) {
+            p.mixer
+                .note_slot(rack, slot, crate::mixer::SlotNote::Edit(edit));
+        }
+        self.send(Command::SlotEdit {
+            part,
+            generation,
+            ui_seq,
+            at,
+            slot,
+            edit,
+        });
+    }
+
+    /// Replaces slot `slot` of `rack` with the plan's effect type `ty`
+    /// ([`kontra_protocol::mixer::SlotChoice::ty`]), or empties it (`None`).
+    /// The unit is built here, off the audio thread, and swapped in between
+    /// blocks; a typed swap is saved with the part like a script's.
+    pub fn swap_slot(
+        &mut self,
+        part: usize,
+        rack: kontra_protocol::mixer::MixerRack,
+        slot: u8,
+        ty: Option<u16>,
+    ) {
+        let (Some(generation), Some(at)) =
+            (self.part_generation(part), crate::mixer::rack_at(rack))
+        else {
+            return;
+        };
+        let rate = self.rate;
+        let Some(Some(p)) = self.parts.get_mut(part) else {
+            return;
+        };
+        let plan = p.plan.clone();
+        let types = plan
+            .as_deref()
+            .map_or(&[][..], |plan| &plan.slot_shapes.types[..]);
+        let chosen = ty.and_then(|ty| types.get(usize::from(ty)));
+        if ty.is_some() && chosen.is_none() {
+            return;
+        }
+        let effect = chosen.and_then(|t| t.effect.clone()).map(|e| match at {
+            // A send slot carries only the wet signal, as a script's load does.
+            ir::RackAt::Sends => ir::Effect { dry: 0.0, ..e },
+            _ => e,
+        });
+        let name = effect
+            .as_ref()
+            .map(|e| crate::mixer::effect_name(&e.kind).to_owned());
+        p.mixer
+            .note_slot(rack, slot, crate::mixer::SlotNote::Kind(name));
+        if let Some(ty) = ty {
+            p.slot_types.retain(|&(a, s, _)| (a, s) != (at, slot));
+            p.slot_types.push((at, slot, ty));
+            p.slot_responses.retain(|&(a, s, _)| (a, s) != (at, slot));
+        }
+        let request = EffectRequest {
+            at,
+            slot,
+            ty,
+            effect,
+            response: None,
+            script: 0,
+            id: 0,
+            epoch: 0,
+        };
+        let unit = Prepared::new(request, plan.as_deref(), rate);
+        self.send(Command::Effect {
+            part,
+            generation,
+            unit: Box::new(Some(unit)),
+        });
+    }
+
     pub fn set_master(&mut self, gain: f32) {
         self.send(Command::Master(gain));
     }

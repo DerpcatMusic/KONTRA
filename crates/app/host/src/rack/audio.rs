@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use kontra_engine::{Engine, Play, RenderMode, SampleTime, Timed};
+use kontra_engine::{Engine, Play, RenderMode, SampleTime, Timed, ir};
 use kontra_protocol::{
     MAX_PARTS, Meters, PERF_STAGES, PerfCollector, PerfStage, Ring, Slowest, Stats,
 };
@@ -919,6 +919,7 @@ impl RackAudio {
             | Command::Widget { part, .. }
             | Command::Sound { part, .. }
             | Command::SetParam { part, .. }
+            | Command::SlotEdit { part, .. }
             | Command::BusMute { part, .. } => Some(part),
             Command::Recall(ref r) => Some(r.part),
             Command::Multi(_)
@@ -959,6 +960,7 @@ impl RackAudio {
             | Command::ControlDrop { .. }
             | Command::Widget { .. }
             | Command::SetParam { .. }
+            | Command::SlotEdit { .. }
             | Command::BusMute { .. }
             | Command::Mix { .. }
             | Command::Hold { .. }
@@ -1318,6 +1320,16 @@ impl RackAudio {
             } => self.run_ui_cmd(part, generation, Some(ui_seq), false, |p| {
                 p.engine.set_bus_muted(bus, muted);
             }),
+            Command::SlotEdit {
+                part,
+                generation,
+                ui_seq,
+                at,
+                slot,
+                edit,
+            } => self.run_ui_cmd(part, generation, Some(ui_seq), false, |p| {
+                edit_slot(&mut p.engine, at, slot, edit);
+            }),
         }
     }
 
@@ -1427,5 +1439,31 @@ fn listens(channel: u8, e: &Event) -> bool {
         (0, _) | (_, None) => true,
         (_, Some(c)) if e.port().is_none() => (channel - 1) % 16 == c,
         _ => e.port_channel().is_some_and(|c| c + 1 == channel),
+    }
+}
+
+/// Applies a mixer's slot edit in place: bypass, or one send level of a
+/// send-levels slot. Allocates nothing; an empty or absent slot is left.
+fn edit_slot(
+    engine: &mut Engine,
+    at: ir::RackAt,
+    slot: u8,
+    edit: kontra_protocol::mixer::SlotEdit,
+) {
+    use kontra_protocol::mixer::SlotEdit;
+    let Some(Some(effect)) = engine
+        .rack_slot(at, slot)
+        .and_then(|(rack, n)| rack.slots.get_mut(n))
+    else {
+        return;
+    };
+    match (edit, &mut effect.kind) {
+        (SlotEdit::Bypass(on), _) => effect.bypass = on,
+        (SlotEdit::Send { send, level }, ir::EffectKind::Sends(levels)) => {
+            if let Some(l) = levels.get_mut(usize::from(send)) {
+                *l = level.max(0.0);
+            }
+        }
+        (SlotEdit::Send { .. }, _) => {}
     }
 }

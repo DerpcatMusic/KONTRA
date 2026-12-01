@@ -1157,6 +1157,29 @@ pub fn apply(rack: &mut Rack, edit: Edit) {
         Action::BusMute { bus, mute, .. } => {
             return rack.set_bus_mute_with_seq(slot, bus, mute, seq);
         }
+        Action::BusSend {
+            bus, send, level, ..
+        } => {
+            return rack.set_param_with_seq(
+                slot,
+                kontra_host::rack::ir::Scope::Bus(bus),
+                kontra_host::rack::ir::ParamAddr::BusSend { send },
+                level,
+                seq,
+            );
+        }
+        Action::SlotEdit {
+            rack: at,
+            slot: n,
+            edit,
+            ..
+        } => return rack.edit_slot(slot, at, n, edit, seq),
+        Action::SlotSwap {
+            rack: at,
+            slot: n,
+            ty,
+            ..
+        } => return rack.swap_slot(slot, at, n, ty),
         Action::Remove(_) => return rack.remove(slot),
         Action::Control {
             widget,
@@ -1248,6 +1271,9 @@ fn part_of(action: &Action) -> Option<usize> {
         | Action::BusPan { part: n, .. }
         | Action::BusSolo { part: n, .. }
         | Action::BusMute { part: n, .. }
+        | Action::BusSend { part: n, .. }
+        | Action::SlotEdit { part: n, .. }
+        | Action::SlotSwap { part: n, .. }
         | Action::Remove(n)
         | Action::Control { part: n, .. }
         | Action::ControlText { part: n, .. }

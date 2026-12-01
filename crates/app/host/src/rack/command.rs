@@ -119,6 +119,15 @@ pub enum Command {
         addr: ir::ParamAddr,
         value: f32,
     },
+    /// A mixer's in-place edit of slot `slot` of `at`: no script, no swap.
+    SlotEdit {
+        part: usize,
+        generation: u64,
+        ui_seq: u64,
+        at: ir::RackAt,
+        slot: u8,
+        edit: kontra_protocol::mixer::SlotEdit,
+    },
     /// Host-resolved effective mute for one IR bus (`muted || (any_solo && !solo)`).
     BusMute {
         part: usize,

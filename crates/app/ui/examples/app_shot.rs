@@ -352,6 +352,33 @@ fn parts() -> Vec<Part> {
                         meter_bus: Some(1),
                         volume_db: -2.0,
                         pan: -0.25,
+                        inserts: vec![
+                            kontra_protocol::mixer::InsertSlot {
+                                slot: 0,
+                                name: "Channel Strip".into(),
+                                ..Default::default()
+                            },
+                            kontra_protocol::mixer::InsertSlot {
+                                slot: 1,
+                                name: "Compressor".into(),
+                                bypassed: true,
+                                ..Default::default()
+                            },
+                            kontra_protocol::mixer::InsertSlot {
+                                slot: 2,
+                                empty: true,
+                                ..Default::default()
+                            },
+                        ],
+                        sends: vec![kontra_protocol::mixer::MixerSend {
+                            target: kontra_protocol::mixer::SendTarget::BusSend {
+                                send: 0,
+                                dest_bus: 2,
+                            },
+                            name: "Hall".into(),
+                            level_db: -12.0,
+                            post_fader: true,
+                        }],
                         ..Default::default()
                     },
                     kontra_protocol::mixer::MixerStrip {
@@ -361,9 +388,23 @@ fn parts() -> Vec<Part> {
                         rack: Some(kontra_protocol::mixer::MixerRack::Bus(2)),
                         meter_bus: Some(2),
                         volume_db: -6.0,
+                        inserts: vec![kontra_protocol::mixer::InsertSlot {
+                            slot: 0,
+                            name: "Reverb".into(),
+                            ..Default::default()
+                        }],
                         ..Default::default()
                     },
                 ],
+                kinds: ["Empty", "Reverb", "Delay", "Compressor"]
+                    .iter()
+                    .zip(0..)
+                    .map(|(name, ty)| kontra_protocol::mixer::SlotChoice {
+                        ty,
+                        name: (*name).into(),
+                        empty: *name == "Empty",
+                    })
+                    .collect(),
             },
             ..Part::default()
         },

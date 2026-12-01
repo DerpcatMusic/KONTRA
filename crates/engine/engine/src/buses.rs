@@ -5,8 +5,7 @@ use crate::{Engine, plan};
 pub(crate) use kontra_racks::bus::BusState;
 
 impl Engine {
-    /// `Scope::Bus(n)`'s output peaks since the last take (silence when it
-    /// has none), and starts again from silence.
+    /// `Scope::Bus(n)`'s output peaks since the last take (silence if none), then resets.
     pub fn take_bus_peak(&mut self, n: usize) -> [f32; 2] {
         self.buses
             .get_mut(n)

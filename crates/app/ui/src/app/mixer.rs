@@ -5,13 +5,17 @@
 //! when expanded, the part's format-neutral internal bus/rack strips built
 //! with the exact same strip widget.
 
-use kontra_protocol::mixer::{MixerStrip, StripKind};
+use kontra_protocol::mixer::{
+    InsertSlot, MixerRack, MixerStrip, SendTarget, SlotChoice, SlotEdit, StripKind,
+};
 use morf::prelude::*;
 
 use super::rack::{output, pan, solo_mute};
 use super::{Action, App, db};
 use crate::kit::{self, Icon, icon_button, latch, rule, section, vrule};
-use crate::theme::{CONTROL, HAIR, MARK, SMALL, SPACE, TEXT, TIGHT, accent, part_color, secondary};
+use crate::theme::{
+    CONTROL, HAIR, MARK, NOTCH, SMALL, SPACE, TEXT, TIGHT, accent, part_color, secondary,
+};
 
 /// Minimum combo fader/meter travel so a dragged dock never clips.
 const FADER_MIN: f64 = CONTROL * 2.;
@@ -19,6 +23,10 @@ const FADER_MIN: f64 = CONTROL * 2.;
 const FADER_DEFAULT: f64 = TEXT * 7.;
 /// Overhead above and below the fader (toolbar, rule, strip header/footer, padding).
 const CHROME_OVERHEAD: f64 = CONTROL * 6.5;
+/// One effect row on a patch strip (an insert slot, a send knob).
+const FX_ROW: f64 = CONTROL * 0.8;
+/// Between effect rows.
+const FX_GAP: f64 = HAIR * 2.;
 /// Minimum vertical room kept for the rack/report work area above the dock.
 const WORK_MIN: f64 = CONTROL * 7.;
 
@@ -27,14 +35,25 @@ pub(super) fn dock(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Option<
     if !app.view.mixer_open {
         return None;
     }
-    let (min_h, max_h) = bounds(ui);
+    // Every strip keeps room for the tallest open patch strip's effects, so
+    // the faders line up and a dragged dock still fits them.
+    let fx_h = fx_height(
+        app.parts
+            .iter()
+            .filter(|p| p.mixer_expanded)
+            .flat_map(|p| p.mixer.strips.iter().map(|s| fx_rows(s, &p.mixer.kinds)))
+            .max()
+            .unwrap_or(0),
+    );
+    let chrome = CHROME_OVERHEAD + fx_h;
+    let (min_h, max_h) = bounds(ui, chrome);
     let edge = edge(ui, app, min_h, max_h);
     let target = (app.view.mixer_height > 0.).then(|| app.view.mixer_height.clamp(min_h, max_h));
     let fader_h = match target {
-        Some(h) => (h - CHROME_OVERHEAD).max(FADER_MIN),
-        None => FADER_DEFAULT.min((max_h - CHROME_OVERHEAD).max(FADER_MIN)),
+        Some(h) => (h - chrome).max(FADER_MIN),
+        None => FADER_DEFAULT.min((max_h - chrome).max(FADER_MIN)),
     };
-    let panel = view(ui, app, fader_h, out)
+    let panel = view(ui, app, (fader_h, fx_h), out)
         .w(Len::Pct(100.))
         .when(target.is_some(), |e| e.min_h(target.unwrap_or(min_h)))
         .shrink(0)
@@ -44,8 +63,8 @@ pub(super) fn dock(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Option<
     Some((edge, panel))
 }
 
-fn bounds(ui: &Ui) -> (f64, f64) {
-    let min_h = CHROME_OVERHEAD + FADER_MIN;
+fn bounds(ui: &Ui, chrome: f64) -> (f64, f64) {
+    let min_h = chrome + FADER_MIN;
     let col_h = ui
         .scene()
         .and_then(|s| s.surface("work-column"))
@@ -57,7 +76,7 @@ fn bounds(ui: &Ui) -> (f64, f64) {
         .map_or(0., |s| s.frame.size.height);
     let max_h = match col_h {
         Some(h) => (h - kb_h - WORK_MIN).max(min_h),
-        None => CHROME_OVERHEAD + FADER_DEFAULT,
+        None => chrome + FADER_DEFAULT,
     };
     (min_h, max_h)
 }
@@ -98,7 +117,7 @@ fn edge(ui: &mut Ui, app: &mut App, min_h: f64, max_h: f64) -> El {
     .id(id)
 }
 
-fn view(ui: &mut Ui, app: &mut App, fader_h: f64, out: &mut Vec<Action>) -> El {
+fn view(ui: &mut Ui, app: &mut App, (fader_h, fx_h): (f64, f64), out: &mut Vec<Action>) -> El {
     let widths = ["Narrow", "Wide"];
     let width = kit::dropdown(
         ui,
@@ -173,8 +192,8 @@ fn view(ui: &mut Ui, app: &mut App, fader_h: f64, out: &mut Vec<Action>) -> El {
     };
     let mut strips: Vec<El> = Vec::with_capacity(app.parts.len());
     for n in 0..app.parts.len() {
-        strips.push(channel(ui, app, n, strip_w, meter_w, fader_h, out));
-        if let Some(tray) = patch_tray(ui, app, n, strip_w, meter_w, fader_h, out) {
+        strips.push(channel(ui, app, n, strip_w, meter_w, (fader_h, fx_h), out));
+        if let Some(tray) = patch_tray(ui, app, n, strip_w, meter_w, (fader_h, fx_h), out) {
             strips.push(tray);
         }
     }
@@ -194,10 +213,17 @@ fn view(ui: &mut Ui, app: &mut App, fader_h: f64, out: &mut Vec<Action>) -> El {
             .scroll()
             .id("mixer-strip-scroll")
     };
-    let master = row![master_channel(ui, app, strip_w, meter_w, fader_h, out)]
-        .pad((SPACE, TIGHT * 0.75))
-        .align(Align::Start)
-        .shrink(0);
+    let master = row![master_channel(
+        ui,
+        app,
+        strip_w,
+        meter_w,
+        (fader_h, fx_h),
+        out
+    )]
+    .pad((SPACE, TIGHT * 0.75))
+    .align(Align::Start)
+    .shrink(0);
     let body = row![left, vrule(), master]
         .align(Align::Stretch)
         .w(Len::Pct(100.));
@@ -209,7 +235,7 @@ fn master_channel(
     app: &mut App,
     w: f64,
     meter_w: f64,
-    fader_h: f64,
+    (fader_h, fx_h): (f64, f64),
     out: &mut Vec<Action>,
 ) -> El {
     let mut value = app.master;
@@ -240,6 +266,7 @@ fn master_channel(
         ]
         .align(Align::Center)
         .shrink(0),
+        (None, fx_h),
         fader.el,
         db(app.master),
         col![
@@ -265,6 +292,7 @@ fn strip_frame(
     name: &str,
     header_right: Option<El>,
     top_control: El,
+    (fx, fx_h): (Option<El>, f64),
     fader: El,
     db_text: String,
     footer: El,
@@ -290,22 +318,28 @@ fn strip_frame(
             .h(TEXT * 1.25)
             .shrink(0),
     };
-    col![
+    let mut items = vec![
         block(Len::Pct(100.), MARK).fill(Fill::from(color)),
         header,
         top_control,
+    ];
+    if fx_h > 0. {
+        items.push(fx.unwrap_or_else(|| block(Len::Pct(100.), 0.)).h(fx_h));
+    }
+    items.extend([
         fader,
         caption(db_text).text_size(SMALL - HAIR).reserve("-inf dB"),
         footer,
-    ]
-    .gap(TIGHT * 0.75)
-    .align(Align::Center)
-    .pad(TIGHT * 0.75)
-    .w(w)
-    .fill(surface)
-    .stroke(Role::Ink.alpha(0.14))
-    .stroke_width(HAIR)
-    .shrink(0)
+    ]);
+    col(items)
+        .gap(TIGHT * 0.75)
+        .align(Align::Center)
+        .pad(TIGHT * 0.75)
+        .w(w)
+        .fill(surface)
+        .stroke(Role::Ink.alpha(0.14))
+        .stroke_width(HAIR)
+        .shrink(0)
 }
 
 fn channel(
@@ -314,7 +348,7 @@ fn channel(
     n: usize,
     w: f64,
     meter_w: f64,
-    fader_h: f64,
+    (fader_h, fx_h): (f64, f64),
     out: &mut Vec<Action>,
 ) -> El {
     let id = |what: &str| format!("mix-{n}-{what}");
@@ -396,6 +430,7 @@ fn channel(
         &name,
         chevron,
         pan.el,
+        (None, fx_h),
         fader.el,
         db_text,
         footer,
@@ -412,20 +447,33 @@ fn patch_tray(
     n: usize,
     w: f64,
     meter_w: f64,
-    fader_h: f64,
+    (fader_h, fx_h): (f64, f64),
     out: &mut Vec<Action>,
 ) -> Option<El> {
+    let menu = &mut app.view.menu;
     let p = app.parts.get_mut(n)?;
     if !p.mixer_expanded || p.mixer.is_empty() {
         return None;
     }
     let color = part_color(n);
     let level = p.level.clone();
-    let mut inner: Vec<El> = Vec::with_capacity(p.mixer.strips.len() + 1);
+    let mixer = &mut p.mixer;
+    let mut inner: Vec<El> = Vec::with_capacity(mixer.strips.len() + 1);
     inner.push(block(MARK * 0.75, Len::Pct(100.)).fill(Fill::from(color)));
-    for (idx, strip) in p.mixer.strips.iter_mut().enumerate() {
+    for (idx, strip) in mixer.strips.iter_mut().enumerate() {
+        let fx = effects(ui, menu, (n, idx), strip, &mixer.kinds, out);
         inner.push(bus_channel(
-            ui, n, idx, strip, &level, color, w, meter_w, fader_h, out,
+            ui,
+            n,
+            idx,
+            strip,
+            (fx, fx_h),
+            &level,
+            color,
+            w,
+            meter_w,
+            fader_h,
+            out,
         ));
     }
     Some(
@@ -447,6 +495,7 @@ fn bus_channel(
     part: usize,
     idx: usize,
     strip: &mut MixerStrip,
+    fx: (Option<El>, f64),
     level: &[[f64; 2]],
     part_accent: Color,
     w: f64,
@@ -566,6 +615,7 @@ fn bus_channel(
         &strip.name,
         None,
         pan_resp.el,
+        fx,
         fader.el,
         db(f64::from(strip.volume_db)),
         footer,
@@ -573,4 +623,263 @@ fn bus_channel(
         Role::Surface,
     )
     .id(id("strip"))
+}
+
+/// Floor of a send knob: at or below it the send is off.
+const SEND_FLOOR_DB: f64 = -60.0;
+
+/// A strip's effects above its fader: each occupied insert slot (a click
+/// opens bypass, remove and replace), one row to fill an empty slot when the
+/// patch names effect types, and a knob per send. `None` when it has none.
+fn effects(
+    ui: &mut Ui,
+    menu: &mut Option<String>,
+    (part, idx): (usize, usize),
+    strip: &mut MixerStrip,
+    kinds: &[SlotChoice],
+    out: &mut Vec<Action>,
+) -> Option<El> {
+    let rack = strip.rack.filter(|_| strip.inserts_locked.is_none());
+    let mut rows = Vec::new();
+    let empty = can_add(strip, kinds)
+        .then(|| strip.inserts.iter().find(|i| i.empty).map(|i| i.slot))
+        .flatten();
+    for insert in strip.inserts.iter_mut().filter(|i| !i.empty) {
+        let id = format!("mix-{part}-bus-{idx}-fx-{}", insert.slot);
+        rows.extend(insert_row(ui, menu, &id, (part, rack), insert, kinds, out));
+    }
+    if let (Some(slot), Some(rack)) = (empty, rack) {
+        let id = format!("mix-{part}-bus-{idx}-fx-add");
+        let picks: Vec<&SlotChoice> = kinds.iter().filter(|k| !k.empty).collect();
+        let r = ui.get(&id);
+        let face = slot_face(&id, "+ Effect", "Add an effect", false, r.hovered);
+        rows.push(face);
+        if kit::toggle(ui, menu, &id, r.clicked || r.activated()) {
+            let names: Vec<&str> = picks.iter().map(|k| k.name.as_str()).collect();
+            let m = kit::menu(ui, &id, &names, 1, None);
+            if let Some(k) = m.changed.and_then(|i| picks.get(i)) {
+                out.push(Action::SlotSwap {
+                    part,
+                    rack,
+                    slot,
+                    ty: Some(k.ty),
+                });
+                *menu = None;
+            }
+            rows.push(m.el);
+        }
+    }
+    if let Some(reason) = &strip.inserts_locked {
+        rows.push(
+            row![
+                caption("Inserts fixed")
+                    .text_size(SMALL - HAIR)
+                    .fill(secondary())
+                    .lines(1)
+                    .min_w(0)
+                    .tip(reason.clone())
+            ]
+            .center()
+            .w(Len::Pct(100.))
+            .h(FX_ROW)
+            .shrink(0),
+        );
+    }
+    let (bus, sends_rack) = (strip.bus, rack);
+    for (n, send) in strip.sends.iter_mut().enumerate() {
+        let id = format!("mix-{part}-bus-{idx}-send-{n}");
+        let mut value = f64::from(send.level_db);
+        let readout = if value <= SEND_FLOOR_DB {
+            "Off".to_owned()
+        } else {
+            db(value)
+        };
+        let knob = kit::knob(
+            ui,
+            id,
+            (&send.name, &readout),
+            &mut value,
+            SEND_FLOOR_DB..=12.0,
+            SEND_FLOOR_DB,
+        );
+        let level = if value <= SEND_FLOOR_DB {
+            0.0
+        } else {
+            10f64.powf(value / 20.) as f32
+        };
+        let action = match send.target {
+            SendTarget::BusSend { send: n, .. } => bus.map(|bus| Action::BusSend {
+                part,
+                bus,
+                send: n,
+                level,
+            }),
+            SendTarget::InstrumentSend {
+                insert_slot,
+                send_slot,
+            } => sends_rack.map(|rack| Action::SlotEdit {
+                part,
+                rack,
+                slot: insert_slot,
+                edit: SlotEdit::Send {
+                    send: send_slot,
+                    level,
+                },
+            }),
+        };
+        if knob.changed
+            && let Some(action) = action
+        {
+            send.level_db = value as f32;
+            out.push(action);
+        }
+        rows.push(
+            row![
+                caption(send.name.clone())
+                    .text_size(SMALL - HAIR)
+                    .fill(secondary())
+                    .lines(1)
+                    .min_w(0)
+                    .grow(1)
+                    .tip(format!("Send to {}", send.name)),
+                knob.el,
+            ]
+            .gap(TIGHT * 0.5)
+            .align(Align::Center)
+            .w(Len::Pct(100.))
+            .h(FX_ROW)
+            .shrink(0),
+        );
+    }
+    (!rows.is_empty()).then(|| col(rows).gap(FX_GAP).w(Len::Pct(100.)).shrink(0))
+}
+
+/// Whether a strip shows a row to fill one of its empty slots.
+fn can_add(strip: &MixerStrip, kinds: &[SlotChoice]) -> bool {
+    strip.rack.is_some()
+        && strip.inserts_locked.is_none()
+        && strip.inserts.iter().any(|i| i.empty)
+        && kinds.iter().any(|k| !k.empty)
+}
+
+/// The effect rows [`effects`] draws for `strip`.
+fn fx_rows(strip: &MixerStrip, kinds: &[SlotChoice]) -> usize {
+    strip.inserts.iter().filter(|i| !i.empty).count()
+        + usize::from(can_add(strip, kinds))
+        + usize::from(strip.inserts_locked.is_some())
+        + strip.sends.len()
+}
+
+/// Height of `rows` effect rows.
+fn fx_height(rows: usize) -> f64 {
+    let n = rows as f64;
+    (n * FX_ROW + (n - 1.).max(0.) * FX_GAP).max(0.)
+}
+
+/// One occupied insert slot: its name (dim when bypassed) and, when its rack
+/// takes edits, a menu to bypass, remove or replace it.
+fn insert_row(
+    ui: &mut Ui,
+    menu: &mut Option<String>,
+    id: &str,
+    (part, rack): (usize, Option<MixerRack>),
+    insert: &mut InsertSlot,
+    kinds: &[SlotChoice],
+    out: &mut Vec<Action>,
+) -> Vec<El> {
+    let r = ui.get(id);
+    let state = if insert.bypassed { "bypassed" } else { "on" };
+    let tip = format!("{} ({state})", insert.name);
+    let mut els = vec![slot_face(
+        id,
+        &insert.name,
+        &tip,
+        insert.bypassed,
+        r.hovered,
+    )];
+    let Some(rack) = rack else {
+        return els;
+    };
+    if !kit::toggle(ui, menu, id, r.clicked || r.activated()) {
+        return els;
+    }
+    let toggle = if insert.bypassed { "Turn on" } else { "Bypass" };
+    let replace: Vec<&SlotChoice> = kinds
+        .iter()
+        .filter(|k| !k.empty && k.name != insert.name)
+        .collect();
+    let labels: Vec<String> = [toggle.to_owned(), "Remove".to_owned()]
+        .into_iter()
+        .chain(replace.iter().map(|k| format!("Replace: {}", k.name)))
+        .collect();
+    let items: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let m = kit::menu(ui, id, &items, 1, None);
+    let slot = insert.slot;
+    let picked = match m.changed {
+        Some(0) => {
+            insert.bypassed = !insert.bypassed;
+            Some(Action::SlotEdit {
+                part,
+                rack,
+                slot,
+                edit: SlotEdit::Bypass(insert.bypassed),
+            })
+        }
+        // The table's empty type when it has one, so the swap is saved.
+        Some(1) => Some(Action::SlotSwap {
+            part,
+            rack,
+            slot,
+            ty: kinds.iter().find(|k| k.empty).map(|k| k.ty),
+        }),
+        Some(i) => replace.get(i - 2).map(|k| Action::SlotSwap {
+            part,
+            rack,
+            slot,
+            ty: Some(k.ty),
+        }),
+        None => None,
+    };
+    if let Some(action) = picked {
+        out.push(action);
+        *menu = None;
+    }
+    els.push(m.el);
+    els
+}
+
+/// The face of one insert row.
+fn slot_face(id: &str, name: &str, tip: &str, dim: bool, hovered: bool) -> El {
+    let ink = if dim {
+        secondary()
+    } else {
+        Fill::from(Role::Ink)
+    };
+    let mark = if dim {
+        secondary()
+    } else {
+        Fill::from(accent())
+    };
+    kit::interactive(
+        row![
+            block(NOTCH, SMALL * 0.8).fill(mark).shrink(0),
+            caption(name.to_owned())
+                .text_size(SMALL - HAIR)
+                .fill(ink)
+                .lines(1)
+                .min_w(0)
+                .grow(1),
+        ]
+        .gap(TIGHT * 0.5)
+        .align(Align::Center)
+        .pad((TIGHT * 0.75, 0.))
+        .h(FX_ROW)
+        .w(Len::Pct(100.))
+        .fill(if hovered { Role::Raised } else { Role::Field })
+        .focusable()
+        .a11y(A11y::Button)
+        .named(name.to_owned())
+        .tip(tip.to_owned())
+        .id(id.to_owned()),
+    )
 }

@@ -10,7 +10,8 @@ use std::collections::HashSet;
 use kontra_engine::{Plan, ir};
 use kontra_protocol::BUSES;
 use kontra_protocol::mixer::{
-    InsertSlot, MixerModel, MixerRack, MixerSend, MixerStrip, SendTarget, StripKind,
+    InsertSlot, MixerModel, MixerRack, MixerSend, MixerStrip, SendTarget, SlotChoice, SlotEdit,
+    StripKind,
 };
 
 const FLOOR_DB: f32 = -60.0;
@@ -23,6 +24,47 @@ pub struct Mixer {
     model: MixerModel,
     /// Bumps whenever the model is rebuilt or edited.
     pub revision: u64,
+    /// The user's slot edits since load, laid again over a re-derived model
+    /// (the plan keeps the instrument's own slots).
+    slot_edits: Vec<(MixerRack, u8, SlotNote)>,
+}
+
+/// One user edit of an insert slot as the model shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SlotNote {
+    Edit(SlotEdit),
+    /// Replaced by the named effect type, or emptied (`None`).
+    Kind(Option<String>),
+}
+
+impl SlotNote {
+    /// Whether `other` overwrites this edit (same kind of change).
+    fn same_place(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Edit(SlotEdit::Send { send: a, .. }),
+                Self::Edit(SlotEdit::Send { send: b, .. }),
+            ) => a == b,
+            (Self::Edit(SlotEdit::Bypass(_)), Self::Edit(SlotEdit::Bypass(_)))
+            | (Self::Kind(_), Self::Kind(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+/// The engine rack a mixer rack edits. IR bus `b` is `RackAt::Bus(b - 1)`;
+/// IR bus 0 (Main) has no rack address.
+#[must_use]
+pub fn rack_at(rack: MixerRack) -> Option<ir::RackAt> {
+    match rack {
+        MixerRack::Inserts => Some(ir::RackAt::Inserts),
+        MixerRack::Sends => Some(ir::RackAt::Sends),
+        MixerRack::Main => Some(ir::RackAt::Main),
+        MixerRack::Bus(b) => b
+            .checked_sub(1)
+            .and_then(|b| u8::try_from(b).ok())
+            .map(ir::RackAt::Bus),
+    }
 }
 
 impl Mixer {
@@ -32,6 +74,7 @@ impl Mixer {
         Self {
             model: derive(plan),
             revision: 1,
+            slot_edits: Vec::new(),
         }
     }
 
@@ -40,6 +83,9 @@ impl Mixer {
     pub fn refresh(&mut self, plan: &Plan) {
         let prev = &self.model.strips;
         let mut next = derive(plan);
+        for (rack, slot, note) in &self.slot_edits {
+            apply_slot(&mut next, *rack, *slot, note);
+        }
         for strip in &mut next.strips {
             if let Some(bus) = strip.bus
                 && let Some(old) = prev.iter().find(|s| s.bus == Some(bus))
@@ -134,6 +180,15 @@ impl Mixer {
             .collect()
     }
 
+    /// Records a user edit of slot `slot` of `rack` and shows it.
+    pub fn note_slot(&mut self, rack: MixerRack, slot: u8, note: SlotNote) {
+        self.slot_edits
+            .retain(|(r, s, n)| !(*r == rack && *s == slot && n.same_place(&note)));
+        apply_slot(&mut self.model, rack, slot, &note);
+        self.slot_edits.push((rack, slot, note));
+        self.revision = self.revision.saturating_add(1);
+    }
+
     /// Mirrors a live `Scope::Bus(b)` parameter write into the published model
     /// so the UI reflects edits without waiting for a plan rebuild.
     pub fn note_param(&mut self, scope: ir::Scope, addr: ir::ParamAddr, value: f32) {
@@ -176,6 +231,69 @@ impl Mixer {
             self.revision = self.revision.saturating_add(1);
         }
     }
+}
+
+/// Shows one user slot edit in `model`.
+fn apply_slot(model: &mut MixerModel, rack: MixerRack, slot: u8, note: &SlotNote) {
+    for strip in model.strips.iter_mut().filter(|s| s.rack == Some(rack)) {
+        if let SlotNote::Edit(SlotEdit::Send { send, level }) = *note {
+            let tap = SendTarget::InstrumentSend {
+                insert_slot: slot,
+                send_slot: send,
+            };
+            for s in strip.sends.iter_mut().filter(|s| s.target == tap) {
+                s.level_db = linear_to_db(level);
+            }
+            continue;
+        }
+        let Some(insert) = strip.inserts.iter_mut().find(|i| i.slot == slot) else {
+            continue;
+        };
+        match note {
+            SlotNote::Edit(SlotEdit::Bypass(on)) => insert.bypassed = *on,
+            SlotNote::Kind(kind) => {
+                *insert = InsertSlot {
+                    slot,
+                    name: kind.clone().unwrap_or_default(),
+                    empty: kind.is_none(),
+                    bypassed: false,
+                };
+                // A tap names a send effect and the slot that feeds it.
+                strip.sends.retain(|s| {
+                    !matches!(s.target, SendTarget::InstrumentSend { insert_slot, .. } if insert_slot == slot)
+                });
+            }
+            SlotNote::Edit(SlotEdit::Send { .. }) => {}
+        }
+    }
+    if let (MixerRack::Sends, SlotNote::Kind(None)) = (rack, note) {
+        for strip in &mut model.strips {
+            strip.sends.retain(|s| {
+                !matches!(s.target, SendTarget::InstrumentSend { send_slot, .. } if send_slot == slot)
+            });
+        }
+    }
+}
+
+/// What an insert slot can become: the plan's effect types, one per name.
+fn kinds(plan: &Plan) -> Vec<SlotChoice> {
+    let mut out: Vec<SlotChoice> = Vec::new();
+    for (i, t) in plan.slot_shapes.types.iter().enumerate() {
+        let Ok(ty) = u16::try_from(i) else { break };
+        let (name, empty) = t
+            .effect
+            .as_ref()
+            .map_or(("Empty", true), |e| (effect_name(&e.kind), false));
+        if t.subtype || out.iter().any(|c| c.name == name) {
+            continue;
+        }
+        out.push(SlotChoice {
+            ty,
+            name: name.to_owned(),
+            empty,
+        });
+    }
+    out
 }
 
 /// Derives a format-neutral [`MixerModel`] from `plan`'s IR buses and racks.
@@ -234,6 +352,8 @@ pub fn derive(plan: &Plan) -> MixerModel {
         };
 
         let inserts = slots(rack_slots);
+        let inserts_locked = (!inserts.is_empty() && rack.and_then(rack_at).is_none())
+            .then(|| "the main bus's own rack has no live address".to_owned());
         let mut sends = Vec::new();
         for (idx, send) in bus.sends.iter().enumerate() {
             if send.bus <= b || send.bus >= plan.buses.len() {
@@ -273,6 +393,7 @@ pub fn derive(plan: &Plan) -> MixerModel {
             output: 0,
             inserts,
             sends,
+            inserts_locked,
             read_only_reason,
         });
     }
@@ -292,7 +413,10 @@ pub fn derive(plan: &Plan) -> MixerModel {
         strips.push(rack_strip("Main FX", MixerRack::Main, &plan.main, &[]));
     }
 
-    MixerModel { strips }
+    MixerModel {
+        strips,
+        kinds: kinds(plan),
+    }
 }
 
 fn rack_strip(
@@ -318,6 +442,7 @@ fn rack_strip(
         output: 0,
         inserts: slots(effects),
         sends,
+        inserts_locked: None,
         read_only_reason: Some("instrument effect rack (no bus fader)".to_owned()),
     }
 }

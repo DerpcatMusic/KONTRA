@@ -17,9 +17,10 @@ pub struct EffectRequest {
     pub ty: Option<u16>,
     pub effect: Option<ir::Effect>,
     pub response: Option<(u16, ir::Impulse)>,
-    script: u8,
-    id: i32,
-    epoch: u64,
+    pub script: u8,
+    /// 0 for a user's swap (a mixer's replace or remove): no script waits.
+    pub id: i32,
+    pub epoch: u64,
 }
 
 /// A request with its processor built.
@@ -212,7 +213,7 @@ impl Engine {
             dsp,
             mut response,
         } = prepared;
-        if r.epoch != self.recall_epoch {
+        if r.id != 0 && r.epoch != self.recall_epoch {
             return Prepared {
                 request: r,
                 dsp,
@@ -235,7 +236,7 @@ impl Engine {
         }
         let exit = Exit::from(swapped.is_ok());
         let (effect, dsp) = swapped.unwrap_or_else(|dsp| (r.effect, dsp));
-        self.queue_async(r.script, r.id, exit);
+        (r.id != 0).then(|| self.queue_async(r.script, r.id, exit));
         Prepared {
             request: EffectRequest { effect, ..r },
             dsp,
@@ -343,7 +344,7 @@ impl Engine {
         }
     }
 
-    fn rack_slot(&mut self, at: ir::RackAt, slot: u8) -> Option<(&mut Rack, usize)> {
+    pub fn rack_slot(&mut self, at: ir::RackAt, slot: u8) -> Option<(&mut Rack, usize)> {
         let n = usize::from(slot);
         match at {
             ir::RackAt::Group(_) => None,

@@ -531,3 +531,190 @@ fn bus_fader_move_changes_render_level_by_shown_db_null_test() {
         );
     }
 }
+
+fn reverb() -> ir::Effect {
+    effect(ir::EffectKind::Reverb(ir::Reverb {
+        seconds: 1.8,
+        size: 0.7,
+        network: None,
+        damping: 0.4,
+        diffusion: 0.7,
+        predelay_ms: 10.0,
+        high_cut_hz: 12_000.0,
+        low_shelf_db: 0.0,
+        stereo: 1.0,
+        modulation_ms: 0.0,
+        modulation_hz: 0.0,
+    }))
+}
+
+/// Peak of IR bus `bus` over a few blocks after the faders settle.
+fn settled_bus_peak(rack: &Rack, audio: &mut kontra_host::rack::RackAudio, bus: usize) -> f32 {
+    for _ in 0..8 {
+        audio.process(512, &[]);
+    }
+    let _ = rack.meters();
+    for _ in 0..4 {
+        audio.process(512, &[]);
+    }
+    let m = rack.meters();
+    m.buses[0][bus][0].max(m.buses[0][bus][1])
+}
+
+/// A script-free instrument's insert slot takes the mixer's bypass, remove
+/// and replace live: the engine path needs no script, so UVI and SFZ racks
+/// get it too. Levels are read against the gain the slot applies.
+#[test]
+fn a_mixer_bypasses_removes_and_replaces_a_slot_with_no_script() {
+    use kontra_protocol::mixer::{MixerRack, SlotEdit};
+    let cut = 0.25_f32;
+    let mut bus = ir::Bus::new("Lead");
+    bus.inserts = vec![Some(effect(ir::EffectKind::Gain(cut)))];
+    let half_gain = 0.5_f32;
+    let half = effect(ir::EffectKind::Gain(half_gain));
+    let ty = |effect: Option<ir::Effect>| ir::SlotType {
+        id: 0,
+        subtype: false,
+        reads: 0,
+        kind: 0,
+        effect,
+        laws: Vec::new().into(),
+        model: None,
+    };
+    let mut inst = ir::Instrument {
+        name: "NoScript".into(),
+        buses: vec![ir::Bus::new("Main"), bus],
+        groups: vec![sine_group("Lead", 1)],
+        ..ir::Instrument::DEFAULT
+    };
+    inst.slot_shapes.types = vec![ty(None), ty(Some(half.clone()))];
+    assert!(
+        inst.scripts.is_empty(),
+        "the proof needs a script-free part"
+    );
+
+    let store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let (mut rack, mut audio) = Rack::new(RATE, store, 512);
+    rack.load_ir(0, inst, None).unwrap();
+    let kinds = rack.parts()[0]
+        .as_ref()
+        .unwrap()
+        .mixer
+        .model()
+        .kinds
+        .clone();
+    let gain_ty = kinds
+        .iter()
+        .find(|k| !k.empty)
+        .expect("the gain type is offered")
+        .ty;
+    let rack_of = MixerRack::Bus(1);
+    audio.process(512, &[note_on(60)]);
+    let cut_peak = settled_bus_peak(&rack, &mut audio, 1);
+    let open = cut_peak / cut;
+    let near = |got: f32, want: f32| (got / want - 1.0).abs() < 0.02;
+
+    rack.edit_slot(0, rack_of, 0, SlotEdit::Bypass(true), 0);
+    assert!(
+        near(settled_bus_peak(&rack, &mut audio, 1), open),
+        "bypass opens the cut"
+    );
+    let shown = &rack.parts()[0].as_ref().unwrap().mixer.model().strips[1].inserts[0];
+    assert!(shown.bypassed && !shown.empty);
+    rack.edit_slot(0, rack_of, 0, SlotEdit::Bypass(false), 0);
+    assert!(
+        near(settled_bus_peak(&rack, &mut audio, 1), cut_peak),
+        "un-bypass cuts again"
+    );
+
+    rack.swap_slot(0, rack_of, 0, Some(gain_ty));
+    assert!(
+        near(settled_bus_peak(&rack, &mut audio, 1), open * half_gain),
+        "replace swaps in the chosen type's effect"
+    );
+    rack.swap_slot(0, rack_of, 0, None);
+    assert!(
+        near(settled_bus_peak(&rack, &mut audio, 1), open),
+        "remove empties the slot"
+    );
+    let shown = &rack.parts()[0].as_ref().unwrap().mixer.model().strips[1].inserts[0];
+    assert!(shown.empty, "the model shows the emptied slot");
+}
+
+/// Unit 4 proof: removing a reverb send nulls against a render of the same
+/// instrument built without that reverb, for both send kinds the IR has (an
+/// instrument send-levels slot feeding the send rack, and a bus send into an
+/// aux bus whose insert is the reverb). Keeping the reverb does not null.
+#[test]
+fn removing_a_reverb_send_nulls_against_the_instrument_without_it() {
+    use kontra_protocol::mixer::MixerRack;
+    let mut levels = [0.0_f32; 8];
+    levels[0] = 0.5;
+    // Instrument send: Inserts slot 0 sends to send-rack slot 0.
+    let instrument_send = move |with: bool| ir::Instrument {
+        name: "InstSend".into(),
+        buses: vec![ir::Bus::new("Main")],
+        groups: vec![sine_group("Dry", 0)],
+        inserts: vec![Some(effect(ir::EffectKind::Sends(levels)))],
+        sends: vec![with.then(reverb)],
+        ..ir::Instrument::DEFAULT
+    };
+    // Bus send: bus 1 sends to aux bus 2, whose insert is the reverb.
+    let bus_send = |with: bool| {
+        let mut dry = ir::Bus::new("Dry");
+        dry.sends = vec![ir::BusSend {
+            bus: 2,
+            level: 0.5,
+            post_fader: true,
+        }];
+        let mut aux = ir::Bus::new("Plate");
+        aux.inserts = vec![with.then(reverb)];
+        ir::Instrument {
+            name: "BusSend".into(),
+            buses: vec![ir::Bus::new("Main"), dry, aux],
+            groups: vec![sine_group("Dry", 1)],
+            ..ir::Instrument::DEFAULT
+        }
+    };
+    type Make = dyn Fn(bool) -> ir::Instrument;
+    let cases: [(&str, &Make, MixerRack); 2] = [
+        ("instrument send", &instrument_send, MixerRack::Sends),
+        ("bus send", &bus_send, MixerRack::Bus(2)),
+    ];
+    for (what, make, rack_of) in cases {
+        let render = |inst: ir::Instrument, remove: bool| {
+            let store = Store::new(StoreConfig::DEFAULT).unwrap();
+            let (mut rack, mut audio) = Rack::new(RATE, store, 512);
+            rack.load_ir(0, inst, None).unwrap();
+            if remove {
+                rack.swap_slot(0, rack_of, 0, None);
+            }
+            audio.process(512, &[note_on(69)]);
+            let mut out = Vec::new();
+            for _ in 0..24 {
+                audio.process(512, &[]);
+                out.extend_from_slice(audio.output(0, 512));
+            }
+            out
+        };
+        let without = render(make(false), false);
+        let null_db = |got: &[[f32; 2]]| {
+            let (mut sig, mut err) = (0.0_f64, 0.0_f64);
+            for (g, w) in got.iter().zip(&without) {
+                for ch in 0..2 {
+                    sig += f64::from(w[ch]).powi(2);
+                    err += (f64::from(g[ch]) - f64::from(w[ch])).powi(2);
+                }
+            }
+            assert!(sig > 1.0, "{what}: the reference is audible");
+            10.0 * (err.max(1e-30) / sig).log10()
+        };
+        let kept = null_db(&render(make(true), false));
+        let removed = null_db(&render(make(true), true));
+        assert!(
+            kept > -20.0,
+            "{what}: the reverb is audible when kept ({kept:.1} dB)"
+        );
+        assert!(removed < -90.0, "{what}: removal nulls ({removed:.1} dB)");
+    }
+}

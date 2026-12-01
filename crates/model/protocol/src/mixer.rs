@@ -93,6 +93,9 @@ pub struct MixerStrip {
     pub inserts: Vec<InsertSlot>,
     /// Outgoing sends from this strip.
     pub sends: Vec<MixerSend>,
+    /// Why this strip's insert slots cannot be edited live (shown, not
+    /// hidden); `None` when bypass, remove and replace reach the engine.
+    pub inserts_locked: Option<String>,
     /// Non-empty when the engine cannot address this strip (for example a bus
     /// past the `BUSES` meter cap, or an inserts-only rack strip): rendered
     /// read-only with this reason.
@@ -103,6 +106,30 @@ pub struct MixerStrip {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MixerModel {
     pub strips: Vec<MixerStrip>,
+    /// What an insert slot can be replaced with: the instrument's own effect
+    /// types (`ir::SlotShapes::types`), empty when its format names none.
+    pub kinds: Vec<SlotChoice>,
+}
+
+/// One effect type an insert slot can become.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotChoice {
+    /// Index into the plan's `slot_shapes.types`.
+    pub ty: u16,
+    pub name: String,
+    /// The type that empties the slot (remove).
+    pub empty: bool,
+}
+
+/// A live edit of one insert slot, as the mixer sends it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SlotEdit {
+    Bypass(bool),
+    /// Linear level of send `send` on a send-levels slot.
+    Send {
+        send: u8,
+        level: f32,
+    },
 }
 
 impl MixerModel {

@@ -412,6 +412,27 @@ pub enum Action {
         bus: u16,
         mute: bool,
     },
+    /// Bus `bus`'s send `send` (`ir::Bus::sends`), linear.
+    BusSend {
+        part: usize,
+        bus: u16,
+        send: u8,
+        level: f32,
+    },
+    /// Bypass, or an instrument send level, on slot `slot` of `rack`.
+    SlotEdit {
+        part: usize,
+        rack: kontra_protocol::mixer::MixerRack,
+        slot: u8,
+        edit: kontra_protocol::mixer::SlotEdit,
+    },
+    /// Slot `slot` of `rack` becomes effect type `ty`, or empties (`None`).
+    SlotSwap {
+        part: usize,
+        rack: kontra_protocol::mixer::MixerRack,
+        slot: u8,
+        ty: Option<u16>,
+    },
     Channel(usize, u8),
     Output(usize, u8),
     Velocity(usize, u8),
