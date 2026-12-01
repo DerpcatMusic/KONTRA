@@ -20,28 +20,58 @@ pub struct DualDelaySettings {
     pub width: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Glide<const N: usize> {
+    cur: [f32; N],
+    target: [f32; N],
+}
+
+impl<const N: usize> Glide<N> {
+    fn new(v: [f32; N]) -> Self {
+        Self { cur: v, target: v }
+    }
+
+    fn snap(&mut self) {
+        self.cur = self.target;
+    }
+
+    #[inline(always)]
+    fn step(&mut self, coeff: f32) {
+        for (c, &t) in self.cur.iter_mut().zip(&self.target) {
+            *c += coeff * (t - *c);
+        }
+    }
+
+    fn decay(&mut self, factor: f32) {
+        for (c, &t) in self.cur.iter_mut().zip(&self.target) {
+            *c = t + (*c - t) * factor;
+        }
+    }
+
+    fn max_all(&self) -> f32 {
+        self.cur
+            .iter()
+            .chain(&self.target)
+            .fold(0.0f32, |a, &b| a.max(b))
+    }
+}
+
 /// Dual independent stereo delay processor. Zero allocations in `set`/`process`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DualDelay {
     rate: f32,
     glide: f32,
+    gain_smooth: f32,
     max_frames: f32,
     pre_buf: [DelayLine; 2],
     main_buf: [DelayLine; 2],
     write: usize,
-    cur_pre: [f32; 2],
-    target_pre: [f32; 2],
-    cur_main: [f32; 2],
-    target_main: [f32; 2],
-    gain_smooth: f32,
-    cur_feedback: [f32; 2],
-    feedback: [f32; 2],
-    cur_cross: f32,
-    cross: f32,
-    cur_level: [f32; 2],
-    level: [f32; 2],
-    cur_width: f32,
-    width: f32,
+    pre: Glide<2>,
+    main: Glide<2>,
+    feedback: Glide<2>,
+    level: Glide<2>,
+    /// `[cross_feedback, width]`.
+    scalar: Glide<2>,
     written: f32,
 }
 
@@ -54,29 +84,20 @@ impl DualDelay {
         let mk = || DelayLine::new(max_frames);
         let pre_buf = [mk(), mk()];
         let cap = pre_buf[0].capacity();
-        // ~15 ms glide for delay times, ~5 ms glide for level/feedback/width.
-        let glide = 1.0 - (-1.0 / (0.015 * rate_f)).exp();
-        let gain_smooth = 1.0 - (-1.0 / (0.005 * rate_f)).exp();
+        let pole = |sec: f32| 1.0 - (-1.0 / (sec * rate_f)).exp();
         let mut d = Self {
             rate: rate_f,
-            glide,
+            glide: pole(0.015),
+            gain_smooth: pole(0.005),
             max_frames: (cap - 2) as f32,
             pre_buf,
             main_buf: [mk(), mk()],
             write: 0,
-            cur_pre: [0.0; 2],
-            target_pre: [0.0; 2],
-            cur_main: [1.0; 2],
-            target_main: [1.0; 2],
-            gain_smooth,
-            cur_feedback: [0.0; 2],
-            feedback: [0.0; 2],
-            cur_cross: 0.0,
-            cross: 0.0,
-            cur_level: [0.5; 2],
-            level: [0.5; 2],
-            cur_width: 1.0,
-            width: 1.0,
+            pre: Glide::new([0.0; 2]),
+            main: Glide::new([1.0; 2]),
+            feedback: Glide::new([0.0; 2]),
+            level: Glide::new([0.5; 2]),
+            scalar: Glide::new([0.0, 1.0]),
             written: 0.0,
         };
         d.set(s);
@@ -85,37 +106,40 @@ impl DualDelay {
     }
 
     fn snap(&mut self) {
-        self.cur_pre = self.target_pre;
-        self.cur_main = self.target_main;
-        self.cur_feedback = self.feedback;
-        self.cur_cross = self.cross;
-        self.cur_level = self.level;
-        self.cur_width = self.width;
+        for g in [
+            &mut self.pre,
+            &mut self.main,
+            &mut self.feedback,
+            &mut self.level,
+            &mut self.scalar,
+        ] {
+            g.snap();
+        }
     }
 
     /// Updates settings without allocating.
     pub fn set(&mut self, s: DualDelaySettings) {
-        let rate = self.rate;
-        let max_frames = self.max_frames;
-        self.target_pre = s
+        let (rate, max_frames) = (self.rate, self.max_frames);
+        self.pre.target = s
             .predelay_ms
             .map(|ms| (ms.max(0.0) * 0.001 * rate).clamp(0.0, max_frames));
-        self.target_main = s
+        self.main.target = s
             .time_ms
             .map(|ms| (ms.max(0.0) * 0.001 * rate).clamp(1.0, max_frames));
-        self.feedback = s.feedback.map(|f| f.clamp(0.0, 0.99));
-        self.level = s.level.map(|l| l.clamp(0.0, 2.0));
-        // Stability clamp: self-feedback + cross-feedback <= 1.0 on each side.
-        let headroom = (1.0 - self.feedback[0])
-            .min(1.0 - self.feedback[1])
+        self.feedback.target = s.feedback.map(|f| f.clamp(0.0, 0.99));
+        self.level.target = s.level.map(|l| l.clamp(0.0, 2.0));
+        let headroom = (1.0 - self.feedback.target[0])
+            .min(1.0 - self.feedback.target[1])
             .max(0.0);
-        self.cross = s.cross_feedback.clamp(0.0, headroom);
-        self.width = s.width.clamp(0.0, 1.0);
+        self.scalar.target = [
+            s.cross_feedback.clamp(0.0, headroom),
+            s.width.clamp(0.0, 1.0),
+        ];
     }
 
     /// Clears all delay buffers and snaps glides.
     pub fn reset(&mut self) {
-        for b in self.pre_buf.iter_mut().chain(self.main_buf.iter_mut()) {
+        for b in self.pre_buf.iter_mut().chain(&mut self.main_buf) {
             b.reset();
         }
         self.write = 0;
@@ -126,15 +150,7 @@ impl DualDelay {
     /// Maximum frames of delay memory currently held.
     #[must_use]
     pub fn memory(&self) -> usize {
-        let pre = self.cur_pre[0]
-            .max(self.cur_pre[1])
-            .max(self.target_pre[0])
-            .max(self.target_pre[1]);
-        let main = self.cur_main[0]
-            .max(self.cur_main[1])
-            .max(self.target_main[0])
-            .max(self.target_main[1]);
-        (pre + main).ceil() as usize + 2
+        (self.pre.max_all() + self.main.max_all()).ceil() as usize + 2
     }
 
     /// Peak magnitude written into any delay line during the last `process` call.
@@ -146,50 +162,35 @@ impl DualDelay {
     /// Advances delay-time glides over `frames` silent frames.
     pub fn idle(&mut self, frames: usize) {
         let decay = (1.0 - self.glide).powi(frames.min(i32::MAX as usize) as i32);
-        for (c, &t) in self.cur_pre.iter_mut().zip(&self.target_pre) {
-            *c = t + (*c - t) * decay;
-        }
-        for (c, &t) in self.cur_main.iter_mut().zip(&self.target_main) {
-            *c = t + (*c - t) * decay;
-        }
+        self.pre.decay(decay);
+        self.main.decay(decay);
         self.written = 0.0;
     }
 
     /// Processes stereo audio in place, replacing `io` with the wet output.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
-        let glide = self.glide;
-        let gs = self.gain_smooth;
+        let (glide, gs) = (self.glide, self.gain_smooth);
         let mut peak = 0.0f32;
-
         for frame in io {
             let [in_l, in_r] = *frame;
             let wi = self.write;
 
-            for (c, &t) in self.cur_pre.iter_mut().zip(&self.target_pre) {
-                *c += glide * (t - *c);
-            }
-            for (c, &t) in self.cur_main.iter_mut().zip(&self.target_main) {
-                *c += glide * (t - *c);
-            }
-            for (c, &t) in self.cur_feedback.iter_mut().zip(&self.feedback) {
-                *c += gs * (t - *c);
-            }
-            for (c, &t) in self.cur_level.iter_mut().zip(&self.level) {
-                *c += gs * (t - *c);
-            }
-            self.cur_cross += gs * (self.cross - self.cur_cross);
-            self.cur_width += gs * (self.width - self.cur_width);
+            self.pre.step(glide);
+            self.main.step(glide);
+            self.feedback.step(gs);
+            self.level.step(gs);
+            self.scalar.step(gs);
 
             self.pre_buf[0].write_at(wi, in_l);
             self.pre_buf[1].write_at(wi, in_r);
-            let pre_l = self.pre_buf[0].read_linear_at(wi, self.cur_pre[0]);
-            let pre_r = self.pre_buf[1].read_linear_at(wi, self.cur_pre[1]);
+            let pre_l = self.pre_buf[0].read_linear_at(wi, self.pre.cur[0]);
+            let pre_r = self.pre_buf[1].read_linear_at(wi, self.pre.cur[1]);
+            let main_l = self.main_buf[0].read_linear_at(wi, self.main.cur[0]);
+            let main_r = self.main_buf[1].read_linear_at(wi, self.main.cur[1]);
 
-            let main_l = self.main_buf[0].read_linear_at(wi, self.cur_main[0]);
-            let main_r = self.main_buf[1].read_linear_at(wi, self.cur_main[1]);
-
-            let next_l = flush(pre_l + self.cur_feedback[0] * main_l + self.cur_cross * main_r);
-            let next_r = flush(pre_r + self.cur_feedback[1] * main_r + self.cur_cross * main_l);
+            let [cross, w] = self.scalar.cur;
+            let next_l = flush(pre_l + self.feedback.cur[0] * main_l + cross * main_r);
+            let next_r = flush(pre_r + self.feedback.cur[1] * main_r + cross * main_l);
             self.main_buf[0].write_at(wi, next_l);
             self.main_buf[1].write_at(wi, next_r);
             peak = peak
@@ -198,12 +199,9 @@ impl DualDelay {
                 .max(next_l.abs())
                 .max(next_r.abs());
 
-            let ol = main_l * self.cur_level[0];
-            let or = main_r * self.cur_level[1];
-            let w = self.cur_width;
+            let (ol, or) = (main_l * self.level.cur[0], main_r * self.level.cur[1]);
             let inv_w = 1.0 - w;
             *frame = [w * ol + inv_w * or, inv_w * ol + w * or];
-
             self.write = wi.wrapping_add(1);
         }
         self.written = peak;

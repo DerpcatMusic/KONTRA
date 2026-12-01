@@ -5,18 +5,23 @@ use crate::{Engine, plan};
 pub(crate) use kontra_racks::bus::BusState;
 
 impl Engine {
-    /// Instrument bus `n`'s output peaks since the last take (silence when
-    /// it has none), and starts again from silence.
+    /// `Scope::Bus(n)`'s output peaks since the last take (silence if none), then resets.
     pub fn take_bus_peak(&mut self, n: usize) -> [f32; 2] {
-        // Plan bus 0 is the main bus; instrument bus n is plan bus n + 1.
-        n.checked_add(1)
-            .and_then(|n| self.buses.get_mut(n))
+        self.buses
+            .get_mut(n)
             .map_or([0.0; 2], |b| std::mem::take(&mut b.peak))
     }
 
     pub fn set_bus_gain(&mut self, bus: usize, gain: f32) {
         if let Some(b) = self.buses.get_mut(bus) {
             b.gain = gain;
+        }
+    }
+
+    /// Mixer mute: a gain multiplier, voices play on (the host resolves solo).
+    pub fn set_bus_muted(&mut self, bus: usize, muted: bool) {
+        if let Some(b) = self.buses.get_mut(bus) {
+            b.muted = muted;
         }
     }
 

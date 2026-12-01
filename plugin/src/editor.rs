@@ -51,6 +51,9 @@ struct PartView {
     /// Each group's sound, copied when an edit moves it
     /// ([`kontra_host::sound::Sounds::revision`]).
     sounds: (u64, Arc<Vec<app::Sound>>),
+    /// Format-neutral patch mixer derived from the loaded plan, copied only
+    /// when [`kontra_host::mixer::Mixer::revision`] advances.
+    mixer: (u64, Arc<kontra_protocol::mixer::MixerModel>),
     /// The keys its zones play, read again when its plan changes (a load,
     /// a zone edit, a sound swap).
     keys: PlayedKeys,
@@ -74,6 +77,8 @@ struct PartView {
     diag_visible: Arc<Vec<String>>,
     /// Developer-only (`Impact::Latent`) diagnostics hidden behind Developer toggle.
     diag_latent: Arc<Vec<String>>,
+    /// Live Editor Mode snapshot projected from `Rack::editor_snapshot`.
+    editor: Option<kontra_protocol::edit::EditorSnapshot>,
 }
 
 impl PartView {
@@ -391,6 +396,10 @@ impl Snapshot {
                     Some(v) if v.sounds.0 == p.sounds.revision => v.sounds.clone(),
                     _ => (p.sounds.revision, Arc::new(sounds(&p.sounds))),
                 };
+                let mixer = match same.as_ref() {
+                    Some(v) if v.mixer.0 == p.mixer.revision => v.mixer.clone(),
+                    _ => (p.mixer.revision, Arc::new(p.mixer.model().clone())),
+                };
                 let keys = match same.as_ref() {
                     Some(v) if same_plan(v.keys.0.as_ref(), p.plan.as_ref()) => v.keys.clone(),
                     _ => (
@@ -431,6 +440,7 @@ impl Snapshot {
                     revision,
                     applied_seq,
                     sounds,
+                    mixer,
                     keys,
                     name: p.name.clone(),
                     library,
@@ -444,6 +454,7 @@ impl Snapshot {
                     needs,
                     diag_visible,
                     diag_latent,
+                    editor: rack.editor_snapshot(slot),
                 })
             })
             .collect();
@@ -497,12 +508,14 @@ impl Snapshot {
                     p.generation,
                     p.revision,
                     p.applied_seq,
+                    p.mixer.0,
                     p.diag_count,
                     p.name.clone(),
                     p.library.clone(),
                     p.preset,
                     p.modified,
                     mix,
+                    p.editor.clone(),
                 )
             })
             .collect();
@@ -572,16 +585,17 @@ impl Snapshot {
             .collect();
         let prev_parts = std::mem::take(&mut shown.parts);
         let prev_sounds = std::mem::take(&mut shown.sounds);
+        let prev_mixers = std::mem::take(&mut shown.mixers);
         let parts = self.parts.iter().map(|p| {
             let mut old = old_by_slot.remove(&p.slot);
             let prev = prev_parts.get(&p.slot);
             let held = sent.get(&p.slot).is_some_and(|&s| s > self.applied)
                 && prev.is_some_and(|s| s.0 == p.generation)
                 && old.is_some();
-            let (open, tab, look) = old
+            let (open, tab, look, mixer_expanded) = old
                 .as_ref()
-                .map_or((true, Default::default(), None), |old| {
-                    (old.open, old.tab, old.look)
+                .map_or((true, Default::default(), None, false), |old| {
+                    (old.open, old.tab, old.look, old.mixer_expanded)
                 });
             let at = (p.generation, p.revision);
             let sound_now = (p.generation, p.sounds.0);
@@ -591,6 +605,13 @@ impl Snapshot {
                     std::mem::take(&mut old.sounds)
                 }
                 _ => p.sounds.1.as_ref().clone(),
+            };
+            let mixer_now = (p.generation, p.mixer.0);
+            let mixer = match old.as_mut() {
+                Some(old) if held || prev_mixers.get(&p.slot) == Some(&mixer_now) => {
+                    std::mem::take(&mut old.mixer)
+                }
+                _ => p.mixer.1.as_ref().clone(),
             };
             let face = match old.as_mut() {
                 Some(old) if prev.is_some_and(|s| (s.0, s.1) == at) => {
@@ -674,6 +695,9 @@ impl Snapshot {
                 tab,
                 look,
                 sounds,
+                mixer,
+                mixer_expanded,
+                editor: p.editor.clone(),
                 ..Part::default()
             }
         });
@@ -692,6 +716,11 @@ impl Snapshot {
             .parts
             .iter()
             .map(|p| (p.slot, (p.generation, p.sounds.0)))
+            .collect();
+        shown.mixers = self
+            .parts
+            .iter()
+            .map(|p| (p.slot, (p.generation, p.mixer.0)))
             .collect();
         app.level = f64::from(self.level);
         let r = &self.readout;
@@ -741,6 +770,8 @@ struct Shown {
     parts: HashMap<usize, (u64, u64, Option<PathBuf>)>,
     /// By rack slot: its load generation and sound revision.
     sounds: HashMap<usize, (u64, u64)>,
+    /// By rack slot: its load generation and mixer revision.
+    mixers: HashMap<usize, (u64, u64)>,
     browser: u64,
 }
 
@@ -808,6 +839,7 @@ pub(crate) fn libraries(browser: &Browser) -> Vec<app::Library> {
             format: match l.format {
                 kontra_library::Format::Kontakt => app::Format::Kontakt,
                 kontra_library::Format::Uvi => app::Format::Uvi,
+                kontra_library::Format::Toontrack => app::Format::Toontrack,
             },
             protection: match &l.protection {
                 kontra_library::ProtectionStatus::Open => app::Protection::Open,
@@ -1013,7 +1045,7 @@ pub fn browse(rack: &mut Rack, browser: &mut Browser, action: Action, report: &m
                 browser.relink(o.from, o.to);
                 rack.know(browser);
                 let scripts = rack.saved_scripts(o.part);
-                if let Err(e) = rack.load_saved(o.part, &o.path, &scripts, &[], &[]) {
+                if let Err(e) = rack.load_saved(o.part, &o.path, &scripts, &Default::default()) {
                     report.push(format!("{}: {e}", o.path.display()));
                 }
             }
@@ -1102,6 +1134,53 @@ pub fn apply(rack: &mut Rack, edit: Edit) {
         Action::Output(_, o) => m.output = o.saturating_sub(1),
         Action::Solo(_, on) => return rack.set_solo_mute(slot, on, mute),
         Action::Mute(_, on) => return rack.set_solo_mute(slot, solo, on),
+        Action::BusVolume { bus, db, .. } => {
+            return rack.set_param_with_seq(
+                slot,
+                kontra_host::rack::ir::Scope::Bus(bus),
+                kontra_host::rack::ir::ParamAddr::Volume,
+                db_to_linear(db as f32),
+                seq,
+            );
+        }
+        Action::BusPan { bus, pan, .. } => {
+            return rack.set_param_with_seq(
+                slot,
+                kontra_host::rack::ir::Scope::Bus(bus),
+                kontra_host::rack::ir::ParamAddr::Pan,
+                pan as f32,
+                seq,
+            );
+        }
+        Action::BusSolo { bus, solo, .. } => {
+            return rack.set_bus_solo_with_seq(slot, bus, solo, seq);
+        }
+        Action::BusMute { bus, mute, .. } => {
+            return rack.set_bus_mute_with_seq(slot, bus, mute, seq);
+        }
+        Action::BusSend {
+            bus, send, level, ..
+        } => {
+            return rack.set_param_with_seq(
+                slot,
+                kontra_host::rack::ir::Scope::Bus(bus),
+                kontra_host::rack::ir::ParamAddr::BusSend { send },
+                level,
+                seq,
+            );
+        }
+        Action::SlotEdit {
+            rack: at,
+            slot: n,
+            edit,
+            ..
+        } => return rack.edit_slot(slot, at, n, edit, seq),
+        Action::SlotSwap {
+            rack: at,
+            slot: n,
+            ty,
+            ..
+        } => return rack.swap_slot(slot, at, n, ty),
         Action::Remove(_) => return rack.remove(slot),
         Action::Control {
             widget,
@@ -1189,6 +1268,13 @@ fn part_of(action: &Action) -> Option<usize> {
         | Action::Output(n, _)
         | Action::Solo(n, _)
         | Action::Mute(n, _)
+        | Action::BusVolume { part: n, .. }
+        | Action::BusPan { part: n, .. }
+        | Action::BusSolo { part: n, .. }
+        | Action::BusMute { part: n, .. }
+        | Action::BusSend { part: n, .. }
+        | Action::SlotEdit { part: n, .. }
+        | Action::SlotSwap { part: n, .. }
         | Action::Remove(n)
         | Action::Control { part: n, .. }
         | Action::ControlText { part: n, .. }
@@ -1525,6 +1611,29 @@ pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
             }
             // The browser's part actions name the rack slot, not the row.
             let row = |n: usize| slots.get(n).copied();
+            if matches!(
+                action,
+                Action::Edit { .. }
+                    | Action::Undo(_)
+                    | Action::Redo(_)
+                    | Action::ToggleAB(_)
+                    | Action::SaveDelta(_)
+            ) {
+                let req = match action {
+                    Action::Edit { part, tx_id, op } => {
+                        row(part).map(|part| Request::Edit { part, tx_id, op })
+                    }
+                    Action::Undo(part) => row(part).map(Request::UndoEdit),
+                    Action::Redo(part) => row(part).map(Request::RedoEdit),
+                    Action::ToggleAB(part) => row(part).map(Request::ToggleAb),
+                    Action::SaveDelta(part) => row(part).map(Request::SaveDelta),
+                    _ => None,
+                };
+                if let Some(req) = req {
+                    p.shared.request(req);
+                }
+                continue;
+            }
             let slotted = match action {
                 Action::Switch { part, preset } => {
                     row(part).map(|part| Action::Switch { part, preset })
@@ -1971,6 +2080,7 @@ mod tests {
     #[test]
     fn a_drag_never_springs_back_to_an_older_copy() {
         let part = |gain: f32| PartView {
+            editor: None,
             slot: 0,
             generation: 1,
             path: None,
@@ -1980,6 +2090,7 @@ mod tests {
             revision: 0,
             applied_seq: 0,
             sounds: Default::default(),
+            mixer: Default::default(),
             keys: Default::default(),
             name: String::new(),
             library: String::new(),
@@ -2030,6 +2141,7 @@ mod tests {
     /// Rack slot 2 at load 7, its interface at `revision` and audio-acknowledged `applied_seq`.
     fn slot_two(revision: u64, applied_seq: u64) -> Vec<PartView> {
         vec![PartView {
+            editor: None,
             slot: 2,
             generation: 7,
             path: None,
@@ -2039,6 +2151,7 @@ mod tests {
             revision,
             applied_seq,
             sounds: Default::default(),
+            mixer: Default::default(),
             keys: Default::default(),
             name: String::new(),
             library: String::new(),
@@ -2288,6 +2401,7 @@ mod tests {
                 },
             ));
             PartView {
+                editor: None,
                 slot,
                 generation,
                 path: None,
@@ -2297,6 +2411,7 @@ mod tests {
                 revision: 0,
                 applied_seq: 0,
                 sounds: Default::default(),
+                mixer: Default::default(),
                 keys: Default::default(),
                 name: name.to_owned(),
                 library: String::new(),

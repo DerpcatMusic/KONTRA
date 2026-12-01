@@ -424,7 +424,8 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
             ..Part::default()
         })
         .collect();
-    app.view.tab = Tab::Mixer;
+    app.view.tab = Tab::Rack;
+    app.view.mixer_open = true;
     settle(&mut ui, &mut app);
     let pos = center(&ui, "mixer-strip-scroll");
     wheel_at(&mut ui, &mut app, pos, Vec2::new(0., 80.), Mods::default());
@@ -435,6 +436,7 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
     );
 
     // Mapping groups list
+    app.view.mixer_open = false;
     app.view.tab = Tab::Rack;
     app.parts[0].open = true;
     app.parts[0].tab = PartTab::Mapping;

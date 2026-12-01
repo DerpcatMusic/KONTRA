@@ -4,9 +4,7 @@
 
 use kontra_ir as ir;
 
-use crate::module::{
-    Cursor, MixMode, Module, RAW_LAW, UNIT_LAW, bool_f, eq_db, exp_range, ids, knob_row, unit,
-};
+use crate::module::{Cursor, MixMode, Module, bool_f, eq_db, exp_range, ids, unit};
 
 pub(crate) const fn base_amp(voicing: ir::AmpVoicing) -> ir::AmpStack {
     ir::AmpStack {
@@ -457,20 +455,31 @@ pub mod bass_pro {
 
     #[must_use]
     pub fn model(s: BassPro) -> ir::KnobModel {
-        let mut arr = [0.0f32; 22];
-        arr[..7].copy_from_slice(&[
-            s.gain, s.bass, s.mid, s.midfreq, s.treble, s.drive, s.master,
-        ]);
-        arr[7..16].copy_from_slice(&s.geq_bands);
-        arr[16] = s.geq_volume;
-        arr[17..22].copy_from_slice(&[
+        let [g0, g1, g2, g3, g4, g5, g6, g7, g8] = s.geq_bands;
+        MODULE.knob_model(&[
+            s.gain,
+            s.bass,
+            s.mid,
+            s.midfreq,
+            s.treble,
+            s.drive,
+            s.master,
+            g0,
+            g1,
+            g2,
+            g3,
+            g4,
+            g5,
+            g6,
+            g7,
+            g8,
+            s.geq_volume,
             bool_f(s.ultra_lo),
             bool_f(s.ultra_hi),
             bool_f(s.bright),
             bool_f(s.geq),
             bool_f(s.mono),
-        ]);
-        MODULE.knob_model(&arr)
+        ])
     }
 
     #[must_use]
@@ -480,37 +489,15 @@ pub mod bass_pro {
 
     #[must_use]
     pub fn rows() -> [(&'static str, ir::KnobTarget, ir::Law); 22] {
-        const NAMES: [&str; 22] = [
-            "$ENGINE_PAR_BASSPRO_GAIN",
-            "$ENGINE_PAR_BASSPRO_BASS",
-            "$ENGINE_PAR_BASSPRO_MID",
-            "$ENGINE_PAR_BASSPRO_MIDFREQ",
-            "$ENGINE_PAR_BASSPRO_TREBLE",
-            "$ENGINE_PAR_BASSPRO_DRIVE",
-            "$ENGINE_PAR_BASSPRO_MASTER",
-            "$ENGINE_PAR_BASSPRO_GEQ_40",
-            "$ENGINE_PAR_BASSPRO_GEQ_90",
-            "$ENGINE_PAR_BASSPRO_GEQ_180",
-            "$ENGINE_PAR_BASSPRO_GEQ_300",
-            "$ENGINE_PAR_BASSPRO_GEQ_500",
-            "$ENGINE_PAR_BASSPRO_GEQ_1K",
-            "$ENGINE_PAR_BASSPRO_GEQ_2K",
-            "$ENGINE_PAR_BASSPRO_GEQ_4K",
-            "$ENGINE_PAR_BASSPRO_GEQ_10K",
-            "$ENGINE_PAR_BASSPRO_GEQ_VOLUME",
-            "$ENGINE_PAR_BASSPRO_ULTRALO",
-            "$ENGINE_PAR_BASSPRO_ULTRAHI",
-            "$ENGINE_PAR_BASSPRO_BRIGHT",
-            "$ENGINE_PAR_BASSPRO_GEQ",
-            "$ENGINE_PAR_BASSPRO_MONO",
-        ];
-        std::array::from_fn(|i| {
-            knob_row(
-                NAMES.get(i).copied().unwrap_or(""),
-                i as u8,
-                if i < 17 { UNIT_LAW } else { RAW_LAW },
-            )
-        })
+        crate::knob_rows!(
+            "BASSPRO_";
+            0 => GAIN : unit,    1 => BASS : unit,     2 => MID : unit,       3 => MIDFREQ : unit,
+            4 => TREBLE : unit,  5 => DRIVE : unit,    6 => MASTER : unit,    7 => GEQ_40 : unit,
+            8 => GEQ_90 : unit,  9 => GEQ_180 : unit, 10 => GEQ_300 : unit,  11 => GEQ_500 : unit,
+            12 => GEQ_1K : unit, 13 => GEQ_2K : unit, 14 => GEQ_4K : unit,   15 => GEQ_10K : unit,
+            16 => GEQ_VOLUME : unit, 17 => ULTRALO : raw, 18 => ULTRAHI : raw,
+            19 => BRIGHT : raw,  20 => GEQ : raw,     21 => MONO : raw,
+        )
     }
 }
 

@@ -332,7 +332,81 @@ fn parts() -> Vec<Part> {
                 .collect(),
             open: true,
             tab: PartTab::Articulations,
-            level: vec![[0.3; 2]],
+            level: vec![[0.74, 0.60], [0.70, 0.56], [0.58, 0.52], [0.32, 0.36]],
+            mixer: kontra_protocol::mixer::MixerModel {
+                strips: vec![
+                    kontra_protocol::mixer::MixerStrip {
+                        name: "Main".into(),
+                        kind: kontra_protocol::mixer::StripKind::Main,
+                        bus: Some(0),
+                        rack: Some(kontra_protocol::mixer::MixerRack::Bus(0)),
+                        meter_bus: Some(0),
+                        volume_db: 0.0,
+                        ..Default::default()
+                    },
+                    kontra_protocol::mixer::MixerStrip {
+                        name: "Close".into(),
+                        kind: kontra_protocol::mixer::StripKind::Bus,
+                        bus: Some(1),
+                        rack: Some(kontra_protocol::mixer::MixerRack::Bus(1)),
+                        meter_bus: Some(1),
+                        volume_db: -2.0,
+                        pan: -0.25,
+                        inserts: vec![
+                            kontra_protocol::mixer::InsertSlot {
+                                slot: 0,
+                                name: "Channel Strip".into(),
+                                ..Default::default()
+                            },
+                            kontra_protocol::mixer::InsertSlot {
+                                slot: 1,
+                                name: "Compressor".into(),
+                                bypassed: true,
+                                ..Default::default()
+                            },
+                            kontra_protocol::mixer::InsertSlot {
+                                slot: 2,
+                                empty: true,
+                                ..Default::default()
+                            },
+                        ],
+                        sends: vec![kontra_protocol::mixer::MixerSend {
+                            target: kontra_protocol::mixer::SendTarget::BusSend {
+                                send: 0,
+                                dest_bus: 2,
+                            },
+                            name: "Hall".into(),
+                            level_db: -12.0,
+                            post_fader: true,
+                        }],
+                        ..Default::default()
+                    },
+                    kontra_protocol::mixer::MixerStrip {
+                        name: "Hall".into(),
+                        kind: kontra_protocol::mixer::StripKind::Aux,
+                        bus: Some(2),
+                        rack: Some(kontra_protocol::mixer::MixerRack::Bus(2)),
+                        meter_bus: Some(2),
+                        volume_db: -6.0,
+                        output: 2,
+                        inserts: vec![kontra_protocol::mixer::InsertSlot {
+                            slot: 0,
+                            name: "Reverb".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                kinds: ["Empty", "Reverb", "Delay", "Compressor"]
+                    .iter()
+                    .zip(0..)
+                    .map(|(name, ty)| kontra_protocol::mixer::SlotChoice {
+                        ty,
+                        name: (*name).into(),
+                        empty: *name == "Empty",
+                    })
+                    .collect(),
+            },
             ..Part::default()
         },
         Part {
@@ -343,6 +417,7 @@ fn parts() -> Vec<Part> {
             volume: -3.5,
             pan: -0.3,
             keys: vec![(55, 100)],
+            level: vec![[0.28, 0.34]],
             ..Part::default()
         },
         Part {
@@ -351,6 +426,7 @@ fn parts() -> Vec<Part> {
             output: 3,
             keys: vec![(21, 108)],
             solo: true,
+            level: vec![[0.98, 0.86]],
             ..Part::default()
         },
     ]
@@ -435,8 +511,32 @@ fn main() -> Result<(), Box<dyn Error>> {
         s.click("part-0-sound-Modulation")?;
         s.save("sound-modulation")?;
         s.click("part-0-tab-Articulations")?;
-        s.click("tab-Mixer")?;
+        s.click("mixer")?;
+        if let Some(scene) = s.ui.scene() {
+            let rect = |id: &str| {
+                scene.surface(id).map(|f| {
+                    (
+                        f.frame.x,
+                        f.frame.y,
+                        f.frame.size.width,
+                        f.frame.size.height,
+                    )
+                })
+            };
+            println!(
+                "{{\"state\":\"mixer-metrics\",\"width\":{},\"height\":{},\"rack\":{:?},\"mixer_dock\":{:?},\"keyboard\":{:?}}}",
+                size.0,
+                size.1,
+                rect("rack"),
+                rect("mixer-dock"),
+                rect("keyboard-bar"),
+            );
+        }
         s.save("mixer")?;
+        s.click("mix-0-expand")?;
+        s.save("mixer-patch")?;
+        s.click("mix-0-expand")?;
+        s.click("mixer")?;
         s.click("tab-Report")?;
         s.click("report-0")?;
         s.save("report")?;

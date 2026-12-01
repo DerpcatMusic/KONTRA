@@ -1,14 +1,14 @@
 name: Release
 
-# A release twice a day (06:00 and 18:00 UTC) when pull requests merged since
-# the last one, and on demand (Actions > Release > Run workflow). Each release gets the next version
-# (tools/version.py), notes written from its pull requests
-# (tools/release/notes.py), the whole history as CHANGELOG.md
-# (tools/release/changelog.py) and stays published. Downloads use stable
-# names, so releases/latest/download/<name> always works.
+# Publishes the version plugin/Cargo.toml names, once: when it has no `v` tag
+# yet. The monorepo's daily `kontra release` job raises that version and adds
+# its CHANGELOG.md section in one pull request (tools/version.py cut); the
+# release notes are that section, and CHANGELOG.md is attached. Downloads use
+# stable names, so releases/latest/download/<name> always works.
 on:
-  schedule:
-    - cron: '0 6,18 * * *'
+  push:
+    branches: [main]
+    paths: [plugin/Cargo.toml]
   workflow_dispatch:
 
 concurrency:
@@ -42,16 +42,13 @@ jobs:
             echo 'released=false' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > releases.json
-          git tag --points-at HEAD > head-tags.txt
-          # A scheduled run releases only when something merged since the last release.
-          pending=$(python3 tools/version.py pending)
-          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$pending" -lt 1 ]; then
-            echo "nothing merged since $(python3 tools/version.py previous)"
+          version=$(python3 tools/version.py current)
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "v$version is already released"
             echo 'released=true' >> "$GITHUB_OUTPUT"
-            exit 0
+          else
+            echo 'released=false' >> "$GITHUB_OUTPUT"
           fi
-          python3 tools/release/already_released.py
 
   verify:
     needs: check
@@ -107,9 +104,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # About shows the release's version.
-          KONTRA_VERSION=$(python3 tools/version.py next)
-          export KONTRA_VERSION
           if [ "$RUNNER_OS" = macOS ]; then
             cargo moose build --clap --vst3 --au2 -p kontra-plugin --target ${{ matrix.target }}
           else
@@ -224,7 +218,7 @@ jobs:
             [ -n "${!name:-}" ] || { echo "Missing required signing secret: $name" >&2; exit 1; }
           done
           for arch in arm64 x86_64; do ditto -x -k "dist/KONTRA-macos-$arch.zip" inputs; done
-          version=$(python3 tools/version.py next)
+          version=$(python3 tools/version.py current)
           python3 .github/scripts/package_macos.py --arm64 inputs/KONTRA-macos-arm64 \
             --x86-64 inputs/KONTRA-macos-x86_64 --stage universal-stage --revision "$GITHUB_SHA" --version "$version"
           mkdir -p "universal-stage/payload/Library/Application Support/KONTRA"
@@ -384,15 +378,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          for tag in $(git tag --points-at HEAD --list 'v0.*'); do
-            if gh release view "$tag" >/dev/null 2>&1; then
-              echo "Already released as $tag"
-              exit 0
-            fi
-          done
-          version=$(python3 tools/version.py next)
-          python3 tools/release/notes.py --version "$version" > notes.md
-          python3 tools/release/changelog.py > CHANGELOG.md
+          version=$(python3 tools/version.py current)
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "v$version is already released"
+            exit 0
+          fi
+          python3 tools/version.py notes "$version" > notes.md
           assets=(KONTRA-linux-x86_64.zip KONTRA-windows-x86_64.zip KONTRA-macos-arm64.zip
                   KONTRA-macos-universal.pkg KONTRA-macos-universal.notarization.json
                   KONTRA-covered-source.zip)

@@ -122,35 +122,30 @@ const HANDLED: [&str; 40] = [
     "items",
 ];
 
-/// What a widget's `unit` is: a `Unit` enumerator (0..=13, the order the
-/// reference lists them) as its name, which the display formats by (the
-/// value's scale and the switch between s/ms, Hz/kHz, ct/st are the
-/// display's); any other text as it is.
+const UNITS: [&str; 14] = [
+    "Generic",
+    "Percent",
+    "PercentNormalized",
+    "Seconds",
+    "MilliSeconds",
+    "Hertz",
+    "Decibels",
+    "LinearGain",
+    "UviFilter",
+    "Pan",
+    "Megabyte",
+    "SemiTones",
+    "Cents",
+    "MidiKey",
+];
+
+/// What a widget's `unit` is: a `Unit` enumerator (0..=13) as its name, or raw text.
 fn unit_symbol(unit: Option<String>) -> String {
     let Some(unit) = unit else {
         return String::new();
     };
-    match unit.parse::<u32>() {
-        Ok(n) => [
-            "Generic",
-            "Percent",
-            "PercentNormalized",
-            "Seconds",
-            "MilliSeconds",
-            "Hertz",
-            "Decibels",
-            "LinearGain",
-            "UviFilter",
-            "Pan",
-            "Megabyte",
-            "SemiTones",
-            "Cents",
-            "MidiKey",
-        ]
-        .get(n as usize)
-        .copied()
-        .unwrap_or_default()
-        .to_string(),
+    match unit.parse::<usize>() {
+        Ok(n) => UNITS.get(n).copied().unwrap_or_default().to_owned(),
         Err(_) => unit,
     }
 }
@@ -184,28 +179,18 @@ pub(crate) fn read(lua: &Lua) -> Ui {
         .raw_get::<Table>("widgets")
         .map(|t| t.sequence_values::<Table>().flatten().collect())
         .unwrap_or_default();
-    let index: HashMap<usize, usize> = (list.iter().enumerate())
+    let index: HashMap<usize, usize> = list
+        .iter()
+        .enumerate()
         .map(|(n, t)| (t.to_pointer() as usize, n))
         .collect();
     let widgets = list
         .iter()
         .map(|w| {
-            let kind = text(w, "kind").unwrap_or_default();
-            let name = text(w, "name").unwrap_or_default();
             let parent = match w.raw_get::<Value>("__parent") {
                 Ok(Value::Table(p)) => index.get(&(p.to_pointer() as usize)).copied(),
                 _ => None,
             };
-            let strip = text(w, "stripImage")
-                .map(|p| (p, num(w, "stripSteps").map_or(1, |n| n.max(1.) as u32)));
-            let items = w
-                .raw_get::<Table>("items")
-                .map(|t| t.sequence_values::<String>().flatten().collect())
-                .unwrap_or_default();
-            let caption = text(w, "text")
-                .filter(|t| !t.is_empty())
-                .or_else(|| text(w, "displayName"))
-                .unwrap_or_default();
             let mut props: Vec<(String, String)> = w
                 .pairs::<String, Value>()
                 .flatten()
@@ -229,8 +214,14 @@ pub(crate) fn read(lua: &Lua) -> Ui {
                 default: num(w, "default"),
                 integer: flag(w, "integer", false),
                 vertical: flag(w, "vertical", false),
-                items,
-                text: caption,
+                items: w
+                    .raw_get::<Table>("items")
+                    .map(|t| t.sequence_values::<String>().flatten().collect())
+                    .unwrap_or_default(),
+                text: text(w, "text")
+                    .filter(|t| !t.is_empty())
+                    .or_else(|| text(w, "displayName"))
+                    .unwrap_or_default(),
                 tooltip: text(w, "tooltip").unwrap_or_default(),
                 unit: unit_symbol(text(w, "unit")),
                 visible: flag(w, "visible", true),
@@ -244,7 +235,8 @@ pub(crate) fn read(lua: &Lua) -> Ui {
                 over_pressed: text(w, "overPressedImage"),
                 background: text(w, "backgroundImage"),
                 handle: text(w, "handleImage"),
-                strip,
+                strip: text(w, "stripImage")
+                    .map(|p| (p, num(w, "stripSteps").map_or(1, |n| n.max(1.) as u32))),
                 colours: ["backgroundColour", "textColour", "fillColour"].map(|k| text(w, k)),
                 cells: w
                     .raw_get::<Table>("values")
@@ -264,8 +256,8 @@ pub(crate) fn read(lua: &Lua) -> Ui {
                 font_size: num(w, "fontSize"),
                 font: text(w, "font"),
                 align: text(w, "align"),
-                kind,
-                name,
+                kind: text(w, "kind").unwrap_or_default(),
+                name: text(w, "name").unwrap_or_default(),
             }
         })
         .collect();
@@ -279,45 +271,55 @@ pub(crate) fn read(lua: &Lua) -> Ui {
     }
 }
 
-/// What a machine keeps to read its widgets without allocating: the list
-/// and the field names, made once.
-pub(crate) struct Reads {
-    widgets: Table,
-    value: LuaString,
-    visible: LuaString,
-    enabled: LuaString,
-    text: LuaString,
-    values: LuaString,
-    items: LuaString,
-    revision: LuaString,
-    alpha: LuaString,
-    display: LuaString,
-    image: LuaString,
+macro_rules! lua_keys {
+    ($($field:ident: $lit:literal),+ $(,)?) => {
+        /// What a machine keeps to read its widgets without allocating: the list
+        /// and the field names, made once.
+        pub(crate) struct Reads {
+            widgets: Table,
+            $($field: LuaString,)+
+        }
+
+        impl Reads {
+            pub(crate) fn new(lua: &Lua) -> Option<Self> {
+                let widgets = lua
+                    .globals()
+                    .raw_get::<Table>("__ui")
+                    .and_then(|ui| ui.raw_get::<Table>("widgets"))
+                    .ok()?;
+                Some(Self {
+                    widgets,
+                    $($field: lua.create_string($lit).ok()?,)+
+                })
+            }
+        }
+    };
+}
+
+lua_keys! {
+    value: "__value",
+    visible: "visible",
+    enabled: "enabled",
+    text: "text",
+    values: "values",
+    items: "items",
+    revision: "__items_revision",
+    alpha: "alpha",
+    display: "displayText",
+    image: "image",
+}
+
+fn write_text(s: LuaString, out: &mut Text, reject_cut: bool) -> bool {
+    let Ok(s) = s.to_str() else { return false };
+    let (text, cut) = Text::from_str_cut(&s);
+    if reject_cut && cut {
+        return false;
+    }
+    *out = text;
+    true
 }
 
 impl Reads {
-    pub(crate) fn new(lua: &Lua) -> Option<Self> {
-        let widgets = lua
-            .globals()
-            .raw_get::<Table>("__ui")
-            .and_then(|ui| ui.raw_get::<Table>("widgets"))
-            .ok()?;
-        let key = |k: &str| lua.create_string(k).ok();
-        Some(Self {
-            widgets,
-            value: key("__value")?,
-            visible: key("visible")?,
-            enabled: key("enabled")?,
-            text: key("text")?,
-            values: key("values")?,
-            items: key("items")?,
-            revision: key("__items_revision")?,
-            alpha: key("alpha")?,
-            display: key("displayText")?,
-            image: key("image")?,
-        })
-    }
-
     /// A menu's selected item, as its items now read.
     fn item(&self, w: &Table) -> Option<LuaString> {
         let items = w.raw_get::<Table>(&self.items).ok()?;
@@ -336,16 +338,13 @@ impl Reads {
     pub(crate) fn widget(&self, n: u32) -> Option<WidgetLook> {
         let w = self.table(n)?;
         let flag = |k: &LuaString| !matches!(w.raw_get::<Value>(k), Ok(Value::Boolean(false)));
+        let num = |k: &LuaString| w.raw_get::<Value>(k).ok().as_ref().and_then(number);
         Some(WidgetLook {
-            value: number(&w.raw_get::<Value>(&self.value).ok()?).unwrap_or(0.),
+            value: num(&self.value).unwrap_or(0.),
             visible: flag(&self.visible),
             enabled: flag(&self.enabled),
-            items: (w.raw_get::<Value>(&self.revision).ok().as_ref())
-                .and_then(number)
-                .map_or(0, |r| r as u32),
-            alpha: (w.raw_get::<Value>(&self.alpha).ok().as_ref())
-                .and_then(number)
-                .map_or(1., |a| a.clamp(0., 1.) as f32),
+            items: num(&self.revision).map_or(0, |r| r as u32),
+            alpha: num(&self.alpha).map_or(1., |a| a.clamp(0., 1.) as f32),
         })
     }
 
@@ -361,9 +360,7 @@ impl Reads {
             let Ok(v) = values.raw_get::<Value>(i as i64 + 1) else {
                 return false;
             };
-            let Some(v) = number(&v) else {
-                return false;
-            };
+            let Some(v) = number(&v) else { return false };
             *dst = v;
         }
         true
@@ -371,42 +368,30 @@ impl Reads {
 
     /// Menu `n`'s item `i` (from 0) into `out`; false past its last.
     pub(crate) fn item_text(&self, n: u32, i: u32, out: &mut Text) -> bool {
-        let Some(Ok(Value::String(s))) = (self.table(n))
+        let Some(Ok(Value::String(s))) = self
+            .table(n)
             .and_then(|w| w.raw_get::<Table>(&self.items).ok())
             .map(|items| items.raw_get::<Value>(i64::from(i) + 1))
         else {
             return false;
         };
-        let Ok(s) = s.to_str() else {
-            return false;
-        };
-        *out = Text::from_str_cut(&s).0;
-        true
+        write_text(s, out, false)
     }
 
-    /// Widget `n`'s text: what the script shows in place of its value
-    /// (`displayText`: Augmented Orchestra names its key ranges' notes),
-    /// its own, or a menu's selected item's (a script renames items,
-    /// VWinds' `Name*` for the loaded preset).
+    /// Widget `n`'s text: `displayText`, its own `text`, or a menu's selected item.
     pub(crate) fn text(&self, n: u32, out: &mut Text) -> bool {
-        let Some(w) = self.table(n) else {
-            return false;
-        };
+        let Some(w) = self.table(n) else { return false };
         let string = |k: &LuaString| match w.raw_get::<Value>(k) {
             Ok(Value::String(s)) => Some(s),
             _ => None,
         };
-        let text = (string(&self.display))
+        let Some(s) = string(&self.display)
             .or_else(|| string(&self.text))
-            .or_else(|| self.item(&w));
-        let Some(s) = text else {
+            .or_else(|| self.item(&w))
+        else {
             return false;
         };
-        let Ok(s) = s.to_str() else {
-            return false;
-        };
-        *out = Text::from_str_cut(&s).0;
-        true
+        write_text(s, out, false)
     }
 
     /// Widget `n`'s `image` path as it stands.
@@ -415,17 +400,8 @@ impl Reads {
         else {
             return false;
         };
-        let Ok(s) = s.to_str() else {
-            return false;
-        };
-        // A path longer than a `Text` is not published cut short: the
-        // picture shown stays (the build read the whole path).
-        let (text, cut) = Text::from_str_cut(&s);
-        if cut {
-            return false;
-        }
-        *out = text;
-        true
+        // A path longer than a `Text` is not published cut short.
+        write_text(s, out, true)
     }
 }
 

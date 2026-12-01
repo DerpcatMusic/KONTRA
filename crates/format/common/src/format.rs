@@ -1,9 +1,5 @@
 //! Unified sampler format contract, protection diagnostics, and format registry
 //! (`06-FORMATS.md`).
-//!
-//! Every format translator implements [`Format`] and registers with [`Registry`]
-//! so hosts, scanners, and CLI tools can sniff, inspect protection status, scan
-//! folders/containers, and load [`ir::Instrument`] values uniformly.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -16,12 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::Notes;
 
-/// Bytes read from the start of a file when sniffing by header magic.
 const SNIFF_HEAD_BYTES: usize = 64;
 
-/// The sniffed `head` as text, without a leading BOM: all of it when it is
-/// UTF-8, the valid prefix when the read cut the last character short, and
-/// empty when it is not text.
+/// The sniffed `head` as text, without a leading BOM.
 #[must_use]
 pub fn head_text(head: &[u8]) -> &str {
     let text = match std::str::from_utf8(head) {
@@ -41,18 +34,6 @@ pub const STANDARD_SKIP_DIRS: &[&str] =
 
 /// Walks `root` (a single file or directory tree) in deterministic sorted order,
 /// invoking `on_file` for each regular file encountered.
-///
-/// - Traversal errors on `root` itself propagate as `Err(FormatError::NotFound)`
-///   or `Err(FormatError::Io)`.
-/// - Unreadable child directories or entries are reported via `out.issue(...)`
-///   and traversal continues.
-/// - Symlink cycles (tracked by canonical directory path), aliases of one
-///   regular file (tracked by canonical file path), hidden dotfiles and
-///   dotdirs, and [`STANDARD_SKIP_DIRS`] are skipped.
-///
-/// # Errors
-/// Returns [`FormatError::NotFound`] when `root` does not exist, or
-/// [`FormatError::Io`] when `root` itself cannot be stat'd or read.
 pub fn scan_dir(
     root: &Path,
     out: &mut dyn ScanSink,
@@ -67,11 +48,8 @@ pub fn scan_dir(
         return Ok(());
     }
     let root_entries = std::fs::read_dir(root).map_err(|err| map_root_io_error(root, err))?;
-    let mut visited = BTreeSet::new();
-    visited.insert(root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
-
-    let mut stack = Vec::new();
-    let mut files = BTreeSet::new();
+    let mut visited = BTreeSet::from([root.canonicalize().unwrap_or_else(|_| root.to_path_buf())]);
+    let (mut stack, mut files) = (Vec::new(), BTreeSet::new());
     process_dir_entries(
         root,
         root_entries,
@@ -82,18 +60,15 @@ pub fn scan_dir(
     );
 
     while let Some(dir) = stack.pop() {
-        let key = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-        if !visited.insert(key) {
+        if !visited.insert(dir.canonicalize().unwrap_or_else(|_| dir.clone())) {
             continue;
         }
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(err) => {
-                out.issue(&dir, err.to_string(), ProtectionStatus::Open);
-                continue;
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                process_dir_entries(&dir, entries, out, &mut on_file, &mut stack, &mut files)
             }
-        };
-        process_dir_entries(&dir, entries, out, &mut on_file, &mut stack, &mut files);
+            Err(err) => out.issue(&dir, err.to_string(), ProtectionStatus::Open),
+        }
     }
     Ok(())
 }
@@ -144,9 +119,6 @@ fn process_dir_entries(
                 child_dirs.push(path);
             }
         } else if meta.is_file() {
-            // A symlink alias of a file already seen is the same preset. Keyed
-            // with the extension too: adapters accept by extension, so an
-            // `alias.txt` -> `patch.sfz` must not hide `patch.sfz`.
             let real = path.canonicalize().unwrap_or_else(|_| path.clone());
             let ext = path.extension().map(|e| e.to_ascii_lowercase());
             if files.insert((real, ext)) {
@@ -154,72 +126,61 @@ fn process_dir_entries(
             }
         }
     }
-    // Reverse-push onto the DFS stack so subdirectories visit in ascending sorted order.
     stack.extend(child_dirs.into_iter().rev());
 }
 
-/// Stable identifier for a sampler instrument format.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum FormatId {
-    Kontakt,
-    Uvi,
-    Sfz,
-    Sf2,
-    DecentSampler,
-    Native,
+macro_rules! define_formats {
+    ($($variant:ident => ($slug:literal, $label:literal)),+ $(,)?) => {
+        /// Stable identifier for a sampler instrument format.
+        #[non_exhaustive]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        pub enum FormatId {
+            $($variant,)+
+        }
+
+        impl FormatId {
+            /// Short lowercase identifier suitable for logs, CLI flags, and caches.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $slug,)+ }
+            }
+
+            /// Human-readable display label for browser tabs and diagnostics.
+            #[must_use]
+            pub const fn display_name(self) -> &'static str {
+                match self { $(Self::$variant => $label,)+ }
+            }
+        }
+
+        impl fmt::Display for FormatId {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.display_name())
+            }
+        }
+    };
 }
 
-impl FormatId {
-    /// Short lowercase identifier suitable for logs, CLI flags, and caches.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Kontakt => "kontakt",
-            Self::Uvi => "uvi",
-            Self::Sfz => "sfz",
-            Self::Sf2 => "sf2",
-            Self::DecentSampler => "decentsampler",
-            Self::Native => "native",
-        }
-    }
-
-    /// Human-readable display label for browser tabs and diagnostics.
-    #[must_use]
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Kontakt => "Kontakt",
-            Self::Uvi => "UVI",
-            Self::Sfz => "SFZ",
-            Self::Sf2 => "SoundFont 2",
-            Self::DecentSampler => "Decent Sampler",
-            Self::Native => "KONTRA Native",
-        }
-    }
-}
-
-impl fmt::Display for FormatId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.display_name())
-    }
+define_formats! {
+    Kontakt => ("kontakt", "Kontakt"),
+    Uvi => ("uvi", "UVI"),
+    Sfz => ("sfz", "SFZ"),
+    Sf2 => ("sf2", "SoundFont 2"),
+    DecentSampler => ("decentsampler", "Decent Sampler"),
+    Toontrack => ("toontrack", "Toontrack"),
+    Native => ("native", "KONTRA Native"),
 }
 
 /// How strongly a [`Format`] recognizes a given path and header prefix.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Confidence {
-    /// This format does not recognize the input.
     #[default]
     None,
-    /// Recognized by file extension alone.
     Extension,
-    /// Recognized by container magic or header bytes.
     Header,
-    /// Unambiguous match (matching header + extension or container member path).
     Exact,
 }
 
 impl Confidence {
-    /// Whether this confidence represents any positive match.
     #[must_use]
     pub const fn is_match(self) -> bool {
         !matches!(self, Self::None)
@@ -230,11 +191,8 @@ impl Confidence {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProtectionSystem {
-    /// PACE / iLok protected container (e.g., locked commercial UVI `.ufs` banks).
     PaceIlok,
-    /// Native Instruments encrypted preset or `.nkx`/`.nkr` archive requiring `.nicnt` access data.
     NativeAccess,
-    /// Another proprietary or unrecognized container protection scheme.
     Unknown(String),
 }
 
@@ -248,16 +206,11 @@ impl fmt::Display for ProtectionSystem {
     }
 }
 
-/// Whether an instrument, bank, or container can be read openly or is blocked
-/// by DRM/licensing protection.
-///
-/// Diagnostics carry only sanitized descriptions — never keys or secrets.
+/// Whether an instrument, bank, or container can be read openly or is DRM-blocked.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProtectionStatus {
-    /// Open, unencrypted, or legitimately self-contained.
     #[default]
     Open,
-    /// Guarded by a DRM or licensing layer that KONTRA does not circumvent.
     Protected {
         system: ProtectionSystem,
         detail: String,
@@ -265,7 +218,6 @@ pub enum ProtectionStatus {
 }
 
 impl ProtectionStatus {
-    /// Constructs a [`ProtectionStatus::Protected`] value.
     #[must_use]
     pub fn protected(system: ProtectionSystem, detail: impl Into<String>) -> Self {
         Self::Protected {
@@ -274,19 +226,16 @@ impl ProtectionStatus {
         }
     }
 
-    /// Returns `true` when the container/entry is readable without external DRM.
     #[must_use]
     pub const fn is_open(&self) -> bool {
         matches!(self, Self::Open)
     }
 
-    /// Returns `true` when the container/entry is DRM-protected.
     #[must_use]
     pub const fn is_protected(&self) -> bool {
         matches!(self, Self::Protected { .. })
     }
 
-    /// Returns the protection system if protected.
     #[must_use]
     pub const fn system(&self) -> Option<&ProtectionSystem> {
         match self {
@@ -295,7 +244,6 @@ impl ProtectionStatus {
         }
     }
 
-    /// Returns the human-readable detail if protected.
     #[must_use]
     pub fn detail(&self) -> Option<&str> {
         match self {
@@ -312,38 +260,29 @@ impl fmt::Display for ProtectionStatus {
             Self::Protected { system, detail } if detail.is_empty() => {
                 write!(f, "protected ({system})")
             }
-            Self::Protected { system, detail } => {
-                write!(f, "protected ({system}): {detail}")
-            }
+            Self::Protected { system, detail } => write!(f, "protected ({system}): {detail}"),
         }
     }
 }
 
-/// Structured error returned by [`Format`] operations so callers can reliably
-/// distinguish DRM protection from I/O, missing files, unsupported variants,
-/// and malformed payloads.
+/// Structured error returned by [`Format`] operations.
 #[derive(Debug, thiserror::Error)]
 pub enum FormatError {
-    /// The file or container is DRM-protected and cannot be read.
     #[error("{}: {status}", path.display())]
     Protected {
         path: PathBuf,
         status: ProtectionStatus,
     },
-    /// Filesystem I/O failure while reading the path or container.
     #[error("{}: {source}", path.display())]
     Io {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
-    /// Target file, container member, or referenced base instrument does not exist.
     #[error("{}: not found: {detail}", path.display())]
     NotFound { path: PathBuf, detail: String },
-    /// Valid container/format variant that this translator does not support.
     #[error("{}: unsupported: {detail}", path.display())]
     Unsupported { path: PathBuf, detail: String },
-    /// Corrupt, truncated, or structurally invalid container/preset payload.
     #[error("{}: {what}: {detail}", path.display())]
     Malformed {
         path: PathBuf,
@@ -353,7 +292,6 @@ pub enum FormatError {
 }
 
 impl FormatError {
-    /// Constructs a [`FormatError::Protected`] error.
     #[must_use]
     pub fn protected(path: impl Into<PathBuf>, status: ProtectionStatus) -> Self {
         Self::Protected {
@@ -362,7 +300,6 @@ impl FormatError {
         }
     }
 
-    /// Constructs a [`FormatError::Io`] error.
     #[must_use]
     pub fn io(path: impl Into<PathBuf>, source: io::Error) -> Self {
         Self::Io {
@@ -371,7 +308,6 @@ impl FormatError {
         }
     }
 
-    /// Constructs a [`FormatError::NotFound`] error.
     #[must_use]
     pub fn not_found(path: impl Into<PathBuf>, detail: impl Into<String>) -> Self {
         Self::NotFound {
@@ -380,7 +316,6 @@ impl FormatError {
         }
     }
 
-    /// Constructs a [`FormatError::Unsupported`] error.
     #[must_use]
     pub fn unsupported(path: impl Into<PathBuf>, detail: impl Into<String>) -> Self {
         Self::Unsupported {
@@ -389,7 +324,6 @@ impl FormatError {
         }
     }
 
-    /// Constructs a [`FormatError::Malformed`] error.
     #[must_use]
     pub fn malformed(
         path: impl Into<PathBuf>,
@@ -403,7 +337,6 @@ impl FormatError {
         }
     }
 
-    /// Returns the structured [`ProtectionStatus`] if this failure is caused by DRM protection.
     #[must_use]
     pub const fn protection(&self) -> Option<&ProtectionStatus> {
         match self {
@@ -412,7 +345,6 @@ impl FormatError {
         }
     }
 
-    /// Returns the path associated with this error.
     #[must_use]
     pub fn path(&self) -> &Path {
         match self {
@@ -428,14 +360,11 @@ impl FormatError {
 /// Addresses a loadable instrument file or a member inside a bank/container.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EntryRef {
-    /// Path to the file, or virtual container-member path (`bank.ufs/Folder/Patch.uvip`).
     pub path: PathBuf,
-    /// Optional explicit member path inside `path` when `path` is a bank/container.
     pub member: Option<String>,
 }
 
 impl EntryRef {
-    /// Creates an [`EntryRef`] for a direct file or virtual member path.
     #[must_use]
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
@@ -444,7 +373,6 @@ impl EntryRef {
         }
     }
 
-    /// Creates an [`EntryRef`] for an explicit member inside a container file.
     #[must_use]
     pub fn with_member(path: impl Into<PathBuf>, member: impl Into<String>) -> Self {
         Self {
@@ -453,7 +381,6 @@ impl EntryRef {
         }
     }
 
-    /// Resolves `self` to a combined path (`path/member` when `member` is set).
     #[must_use]
     pub fn full_path(&self) -> PathBuf {
         match &self.member {
@@ -486,10 +413,7 @@ pub struct ScanEntry {
 
 /// Sink receiving entries and scan issues produced by [`Format::scan`].
 pub trait ScanSink {
-    /// Records one discovered preset/instrument entry.
     fn entry(&mut self, entry: ScanEntry);
-
-    /// Records a file or container that could not be scanned (or is protected).
     fn issue(&mut self, path: &Path, reason: String, protection: ProtectionStatus);
 }
 
@@ -513,7 +437,6 @@ impl ScanSink for ScanCollector {
 /// Options supplied by callers when loading an instrument via [`Format::load`].
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
-    /// Known catalog instruments, used by snapshot formats to bind detached presets.
     pub known_instruments: Vec<PathBuf>,
 }
 
@@ -524,7 +447,6 @@ pub struct LoadCx<'a> {
 }
 
 impl<'a> LoadCx<'a> {
-    /// Creates a load context from a diagnostics accumulator and load options.
     #[must_use]
     pub fn new(diag: &'a mut Notes, options: &'a LoadOptions) -> Self {
         Self { diag, options }
@@ -533,31 +455,12 @@ impl<'a> LoadCx<'a> {
 
 /// Uniform contract implemented by each sampler format translator crate.
 pub trait Format: Send + Sync + 'static {
-    /// Stable identifier for this format.
     fn id(&self) -> FormatId;
-
-    /// Rates how confidently this format recognizes `path` and its leading bytes `head`.
     fn sniff(&self, path: &Path, head: &[u8]) -> Confidence;
-
-    /// Inspects whether `path` is open or DRM-protected without performing a full load.
-    ///
-    /// # Errors
-    /// Returns [`FormatError`] if `path` cannot be opened or has a malformed container header.
-    fn protection(&self, path: &Path) -> Result<ProtectionStatus, FormatError> {
-        let _ = path;
+    fn protection(&self, _path: &Path) -> Result<ProtectionStatus, FormatError> {
         Ok(ProtectionStatus::Open)
     }
-
-    /// Scans a directory or container `root`, emitting discovered entries and issues to `out`.
-    ///
-    /// # Errors
-    /// Returns [`FormatError`] if `root` itself cannot be traversed.
     fn scan(&self, root: &Path, out: &mut dyn ScanSink) -> Result<(), FormatError>;
-
-    /// Loads `entry` into an [`ir::Instrument`], recording non-fatal gaps in `cx.diag`.
-    ///
-    /// # Errors
-    /// Returns [`FormatError`] if the entry cannot be opened, is DRM-protected, or is malformed.
     fn load(&self, entry: &EntryRef, cx: &mut LoadCx<'_>) -> Result<ir::Instrument, FormatError>;
 }
 
@@ -575,27 +478,21 @@ impl fmt::Debug for Registry {
 }
 
 impl Registry {
-    /// Creates an empty format registry.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            formats: Vec::new(),
-        }
+        Self::default()
     }
 
-    /// Registers a format implementation.
     pub fn register<F: Format>(&mut self, format: F) -> &mut Self {
         self.formats.push(Box::new(format));
         self
     }
 
-    /// Returns all registered formats in registration order.
     #[must_use]
     pub fn formats(&self) -> &[Box<dyn Format>] {
         &self.formats
     }
 
-    /// Returns the registered format with identifier `id`, if present.
     #[must_use]
     pub fn by_id(&self, id: FormatId) -> Option<&dyn Format> {
         self.formats
@@ -617,11 +514,7 @@ impl Registry {
         best
     }
 
-    /// Reads up to 64 leading bytes from `path` (or its backing container if `path`
-    /// is a virtual member path) and sniffs the best matching format.
-    ///
-    /// # Errors
-    /// Returns an [`io::Error`] if an existing regular file cannot be opened or read.
+    /// Reads up to 64 leading bytes from `path` (or its backing container) and sniffs.
     pub fn sniff_file(&self, path: &Path) -> io::Result<Option<(&dyn Format, Confidence)>> {
         let mut buf = [0u8; SNIFF_HEAD_BYTES];
         let head = if path.is_file() {
@@ -634,25 +527,19 @@ impl Registry {
         Ok(self.sniff(path, head))
     }
 
-    /// Inspects the [`ProtectionStatus`] of `path` using the best matching format.
-    ///
-    /// # Errors
-    /// Returns [`FormatError::Unsupported`] if no registered format recognizes `path`,
-    /// or forwards the matched format's error.
-    pub fn probe_protection(&self, path: &Path) -> Result<ProtectionStatus, FormatError> {
-        let matched = self
-            .sniff_file(path)
+    fn resolve_format(&self, path: &Path) -> Result<&dyn Format, FormatError> {
+        self.sniff_file(path)
             .map_err(|e| FormatError::io(path, e))?
+            .map(|(fmt, _)| fmt)
             .ok_or_else(|| {
                 FormatError::unsupported(path, "no registered format recognizes this file")
-            })?;
-        matched.0.protection(path)
+            })
     }
 
-    /// Scans `root` across all registered formats.
-    ///
-    /// # Errors
-    /// Returns the first fatal scan error reported by a format.
+    pub fn probe_protection(&self, path: &Path) -> Result<ProtectionStatus, FormatError> {
+        self.resolve_format(path)?.protection(path)
+    }
+
     pub fn scan(&self, root: &Path, out: &mut dyn ScanSink) -> Result<(), FormatError> {
         for fmt in &self.formats {
             fmt.scan(root, out)?;
@@ -660,18 +547,8 @@ impl Registry {
         Ok(())
     }
 
-    /// Sniffs `path` and loads it via the highest-confidence matching format.
-    ///
-    /// # Errors
-    /// Returns [`FormatError`] if sniffing fails, no format matches, or loading fails.
     pub fn load(&self, path: &Path, cx: &mut LoadCx<'_>) -> Result<ir::Instrument, FormatError> {
-        let matched = self
-            .sniff_file(path)
-            .map_err(|e| FormatError::io(path, e))?
-            .ok_or_else(|| {
-                FormatError::unsupported(path, "no registered format recognizes this file")
-            })?;
-        matched.0.load(&EntryRef::new(path), cx)
+        self.resolve_format(path)?.load(&EntryRef::new(path), cx)
     }
 }
 

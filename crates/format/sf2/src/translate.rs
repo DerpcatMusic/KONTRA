@@ -14,10 +14,8 @@ use crate::gens::{self, Gens};
 use crate::laws;
 use crate::parser::{self, LEFT, OGG, RIGHT, ROM, SoundFont, ZoneRecords, malformed};
 
-/// Octaves a cutoff route's depth of 1 moves the filter: the generators'
-/// ±12000 cents.
+/// Octaves a cutoff route's depth of 1 moves the filter: the generators' ±12000 cents.
 const CUTOFF_OCTAVES: f32 = 10.0;
-
 /// One 16-bit bag table's worth of instrument zones, across all references.
 const MAX_EXPANDED_ZONES: usize = u16::MAX as usize;
 /// Count repeated generator/modulator visits as well as bag visits.
@@ -25,11 +23,7 @@ const MAX_EXPANDED_RECORDS: usize = 1 << 20;
 /// SoundFont 2.01 §7.10 gives 400 Hz as the lower practical sample rate.
 const MIN_PRACTICAL_RATE: u32 = 400;
 
-/// The SF2 default modulators the IR carries as routes or output controls
-/// (§8.4.1–8.4.10): velocity → attenuation (960 cB concave, which is
-/// `(v/127)²` in amplitude), velocity → cutoff (−2400 cents, from velocity
-/// 64 up), CC7/CC11 → attenuation, CC10 → pan, mod wheel and channel
-/// pressure → vibrato (50 cents each), pitch wheel → pitch (±2 semitones).
+/// SF2 default modulator spans (§8.4.1–8.4.10).
 const VELOCITY_CUTOFF_CENTS: f32 = -2_400.0;
 const WHEEL_VIBRATO_CENTS: f32 = 50.0;
 const BEND_SEMITONES: f32 = 2.0;
@@ -41,23 +35,30 @@ const OUTPUT_CONTROLLERS: ir::OutputControllers = ir::OutputControllers {
     expression: Some(11),
 };
 
+/// An exclusive class (§8.1.2 gen 57): a new note of the class ends the notes sounding in it.
+const EXCLUSIVE: ir::VoiceGroup = ir::VoiceGroup {
+    voices: 1,
+    per_note: true,
+    prefer_released: false,
+    ..ir::VoiceGroup::DEFAULT
+};
+
+/// Parameters describing one zone-walk level (preset or instrument).
+struct ZoneWalk<'a> {
+    level: &'static str,
+    record_unit: &'static str,
+    terminal: u16,
+    missing_feature: &'static str,
+    owner_name: &'a str,
+    warn_inst_only: bool,
+}
+
 /// The preset whose header is `index` (not the terminal one) of `sf`.
 pub(crate) fn preset(sf: &SoundFont, index: usize, path: &Path) -> Result<ir::Instrument, Error> {
     let (Some(head), Some(next)) = (sf.presets.get(index), sf.presets.get(index + 1)) else {
         return Err(malformed("phdr", format!("no preset {index}")));
     };
-    let mut build = Build {
-        sf,
-        path,
-        samples: Vec::new(),
-        sample_index: HashMap::new(),
-        groups: Vec::new(),
-        classes: Vec::new(),
-        notes: Notes::default(),
-        zone_id: 0,
-        zone_visits: 0,
-        record_visits: 0,
-    };
+    let mut build = Build::new(sf, path);
     if sf.sm24.is_some() {
         build.notes.add(
             ir::Impact::Cosmetic,
@@ -66,33 +67,18 @@ pub(crate) fn preset(sf: &SoundFont, index: usize, path: &Path) -> Result<ir::In
         );
     }
     let zones = parser::zones((head.bag, next.bag), &sf.pbag, &sf.pgen, &sf.pmod, "pbag")?;
-    let mut global = Gens::default();
-    for (i, zone) in zones.iter().enumerate() {
-        charge(
-            &mut build.record_visits,
-            zone.generators.len() + zone.modulators.len(),
-            MAX_EXPANDED_RECORDS,
-            "preset generator and modulator records",
-        )?;
-        build.modulators(zone, "preset");
-        let (gens, instrument) = Gens::read(zone.generators, gens::INSTRUMENT, &mut build.notes);
-        for g in gens.set().filter(|&g| gens::instrument_only(g)) {
-            build.notes.add(
-                ir::Impact::Cosmetic,
-                "instrument-only generator in a preset zone",
-                gens::name(g),
-            );
-        }
-        match instrument {
-            Some(inst) => build.instrument(inst, &global.over(&gens))?,
-            None if i == 0 => global = gens,
-            None => build.notes.add(
-                ir::Impact::Cosmetic,
-                "preset zone without an instrument",
-                &head.name,
-            ),
-        }
-    }
+    build.walk_zones(
+        &zones,
+        ZoneWalk {
+            level: "preset",
+            record_unit: "preset generator and modulator records",
+            terminal: gens::INSTRUMENT,
+            missing_feature: "preset zone without an instrument",
+            owner_name: &head.name,
+            warn_inst_only: true,
+        },
+        |b, inst, merged| b.instrument(inst, merged),
+    )?;
     Ok(build.finish(head.name.clone()))
 }
 
@@ -100,8 +86,7 @@ struct Build<'a> {
     sf: &'a SoundFont,
     path: &'a Path,
     samples: Vec<ir::Sample>,
-    /// Each sample header read so far: its index in `samples`, or `None`
-    /// when it cannot play.
+    /// Each sample header read so far: its index in `samples`, or `None` when unplayable.
     sample_index: HashMap<u16, Option<usize>>,
     /// Each group's settings (no zones) and its zones.
     groups: Vec<(ir::Group, Vec<ir::Zone>)>,
@@ -113,7 +98,60 @@ struct Build<'a> {
     record_visits: usize,
 }
 
-impl Build<'_> {
+impl<'a> Build<'a> {
+    fn new(sf: &'a SoundFont, path: &'a Path) -> Self {
+        Self {
+            sf,
+            path,
+            samples: Vec::new(),
+            sample_index: HashMap::new(),
+            groups: Vec::new(),
+            classes: Vec::new(),
+            notes: Notes::default(),
+            zone_id: 0,
+            zone_visits: 0,
+            record_visits: 0,
+        }
+    }
+
+    /// Walks preset or instrument zones: charges record budget, reports modulators,
+    /// tracks the optional index-0 global zone, and invokes `on_target` on each local zone.
+    fn walk_zones(
+        &mut self,
+        zones: &[ZoneRecords<'_>],
+        cfg: ZoneWalk<'_>,
+        mut on_target: impl FnMut(&mut Self, u16, &Gens) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut global = Gens::default();
+        for (i, zone) in zones.iter().enumerate() {
+            charge(
+                &mut self.record_visits,
+                zone.generators.len() + zone.modulators.len(),
+                MAX_EXPANDED_RECORDS,
+                cfg.record_unit,
+            )?;
+            self.modulators(zone, cfg.level);
+            let (gens, target) = Gens::read(zone.generators, cfg.terminal, &mut self.notes);
+            if cfg.warn_inst_only {
+                for g in gens.set().filter(|&g| gens::instrument_only(g)) {
+                    self.notes.add(
+                        ir::Impact::Cosmetic,
+                        "instrument-only generator in a preset zone",
+                        gens::name(g),
+                    );
+                }
+            }
+            match target {
+                Some(id) => on_target(self, id, &global.over(&gens))?,
+                None if i == 0 => global = gens,
+                None => self
+                    .notes
+                    .add(ir::Impact::Cosmetic, cfg.missing_feature, cfg.owner_name),
+            }
+        }
+        Ok(())
+    }
+
     /// The voices of instrument `inst` under the preset generators `preset`.
     fn instrument(&mut self, inst: u16, preset: &Gens) -> Result<(), Error> {
         let sf = self.sf;
@@ -132,27 +170,18 @@ impl Build<'_> {
             MAX_EXPANDED_ZONES,
             "instrument zones",
         )?;
-        let mut global = Gens::default();
-        for (j, zone) in zones.iter().enumerate() {
-            charge(
-                &mut self.record_visits,
-                zone.generators.len() + zone.modulators.len(),
-                MAX_EXPANDED_RECORDS,
-                "instrument generator and modulator records",
-            )?;
-            self.modulators(zone, "instrument");
-            let (gens, sample) = Gens::read(zone.generators, gens::SAMPLE_ID, &mut self.notes);
-            match sample {
-                Some(id) => self.voice(&head.name, &global.over(&gens), preset, id)?,
-                None if j == 0 => global = gens,
-                None => self.notes.add(
-                    ir::Impact::Cosmetic,
-                    "instrument zone without a sample",
-                    &head.name,
-                ),
-            }
-        }
-        Ok(())
+        self.walk_zones(
+            &zones,
+            ZoneWalk {
+                level: "instrument",
+                record_unit: "instrument generator and modulator records",
+                terminal: gens::SAMPLE_ID,
+                missing_feature: "instrument zone without a sample",
+                owner_name: &head.name,
+                warn_inst_only: false,
+            },
+            |b, sample_id, merged| b.voice(&head.name, merged, preset, sample_id),
+        )
     }
 
     /// One voice: instrument zone `inst` with the preset's offsets `preset`.
@@ -167,8 +196,7 @@ impl Build<'_> {
         let Some(sample) = self.sample(id)? else {
             return Ok(());
         };
-        let sf = self.sf;
-        let Some(head) = sf.samples.get(usize::from(id)) else {
+        let Some(head) = self.sf.samples.get(usize::from(id)) else {
             return Ok(());
         };
         for g in gens::UNSUPPORTED {
@@ -181,7 +209,6 @@ impl Build<'_> {
             }
         }
         if head.kind & (LEFT | RIGHT) != 0 && v(gens::PAN) == 0 {
-            // §7.10: a stereo half plays as a mono sample at its zone's pan.
             self.notes.add(
                 ir::Impact::Cosmetic,
                 "stereo half at centre pan",
@@ -208,14 +235,14 @@ impl Build<'_> {
             i64::from(head.loop_start) - i64::from(head.start)
                 + offset(gens::START_LOOP_OFFSET, gens::START_LOOP_COARSE_OFFSET),
             0,
-        );
+        )
+        .clamp(start, end);
         let loop_end = clamp(
             i64::from(head.loop_end) - i64::from(head.start)
                 + offset(gens::END_LOOP_OFFSET, gens::END_LOOP_COARSE_OFFSET),
             0,
-        );
-        let loop_start = loop_start.clamp(start, end);
-        let loop_end = loop_end.clamp(start, end);
+        )
+        .clamp(start, end);
         let loops = match v(gens::SAMPLE_MODES) & 3 {
             mode @ (1 | 3) if loop_end > loop_start => vec![ir::Loop {
                 start: loop_start,
@@ -267,16 +294,15 @@ impl Build<'_> {
     }
 
     /// The group-level settings of a voice: envelopes, oscillators, filter,
-    /// routes and exclusive class; and the dB the volume LFO's swing is
-    /// centred by.
+    /// routes and exclusive class; and the dB the volume LFO's swing is centred by.
     fn settings(&mut self, name: &str, v: &impl Fn(u16) -> i32) -> (ir::Group, f32) {
+        let vol_delay = laws::delay(v(gens::DELAY_VOL_ENV));
         let mut g = ir::Group {
             name: name.to_owned(),
             keytrack: f64::from(v(gens::SCALE_TUNING)) / 100.0,
             envelope: ir::Envelope {
-                attack: laws::delay(v(gens::DELAY_VOL_ENV))
-                    + laws::timecents(v(gens::ATTACK_VOL_ENV)),
-                lag: laws::delay(v(gens::DELAY_VOL_ENV)),
+                attack: vol_delay + laws::timecents(v(gens::ATTACK_VOL_ENV)),
+                lag: vol_delay,
                 hold: laws::delay(v(gens::HOLD_VOL_ENV)),
                 decay: laws::timecents(v(gens::DECAY_VOL_ENV)),
                 sustain: laws::sustain(v(gens::SUSTAIN_VOL_ENV)),
@@ -286,8 +312,7 @@ impl Build<'_> {
                 release_shape: laws::FALL_SHAPE,
                 floor: 0.0,
                 depth: 1.0,
-                // ponytail: the SF2 delay still rides attack + lag as before;
-                // move it to `delay` when a bank shows the difference.
+                // ponytail: the SF2 delay still rides attack + lag as before.
                 delay: 0.0,
                 one_shot: false,
             },
@@ -304,7 +329,6 @@ impl Build<'_> {
                 .span(BEND_SEMITONES),
         ));
 
-        // The modulation LFO, when anything reads it.
         let (lfo_pitch, lfo_cutoff, lfo_volume) = (
             v(gens::MOD_LFO_TO_PITCH),
             v(gens::MOD_LFO_TO_FILTER_FC),
@@ -318,8 +342,6 @@ impl Build<'_> {
                 g.mods.push(pitch("mod LFO pitch", lfo, lfo_pitch));
             }
             if lfo_volume != 0 {
-                // The signed dB curve adds -2A at source 0 and 0 at source 1.
-                // A signed baseline leaves the endpoints at -A and +A.
                 let a = laws::swing_db(lfo_volume);
                 swing_db = a;
                 g.mods.push(route(
@@ -404,8 +426,7 @@ impl Build<'_> {
                     g.mods.push(cutoff(label, source, cents as f32));
                 }
             }
-            // §8.4.2: velocity below 64 leaves the cutoff; from 64 it falls
-            // by 2400·(1 − v/127) cents.
+            // §8.4.2: velocity below 64 leaves cutoff; from 64 it falls by 2400·(1 − v/127) cents.
             g.shapers.push(ir::Transfer {
                 source: ir::Source::Velocity,
                 table: (0..128)
@@ -418,12 +439,15 @@ impl Build<'_> {
                 .push(cutoff("velocity cutoff", shaped, VELOCITY_CUTOFF_CENTS));
         }
 
-        let class = v(gens::EXCLUSIVE_CLASS);
-        if let Ok(class @ 1..) = u16::try_from(class) {
-            let at = (self.classes.iter().position(|&c| c == class)).unwrap_or_else(|| {
-                self.classes.push(class);
-                self.classes.len() - 1
-            });
+        if let Ok(class @ 1..) = u16::try_from(v(gens::EXCLUSIVE_CLASS)) {
+            let at = self
+                .classes
+                .iter()
+                .position(|&c| c == class)
+                .unwrap_or_else(|| {
+                    self.classes.push(class);
+                    self.classes.len() - 1
+                });
             g.voice_group = Some(at);
         }
         (g, swing_db)
@@ -436,8 +460,6 @@ impl Build<'_> {
             self.notes
                 .add(ir::Impact::Cosmetic, "LFO delay as a fade-in", delay);
         }
-        // ponytail: the IR's LFO has no delay, so it fades in over the
-        // delay; an `Lfo::delay_ms` when a bank shows the difference.
         g.lfos.push(ir::Lfo {
             wave: ir::Wave::Triangle,
             rate: ir::Rate::Hz(laws::lfo_hz(freq)),
@@ -455,7 +477,10 @@ impl Build<'_> {
             return Ok(known);
         }
         let real = self.sf.samples.len().saturating_sub(1);
-        let head = (self.sf.samples.get(usize::from(id)))
+        let head = self
+            .sf
+            .samples
+            .get(usize::from(id))
             .filter(|_| usize::from(id) < real)
             .ok_or_else(|| malformed("igen", format!("sample {id} of {real}")))?;
         let words = self.sf.smpl.map_or(0, |s| s.len / 2);
@@ -467,9 +492,11 @@ impl Build<'_> {
                 .add(ir::Impact::Broken, "SF3 compressed sample", &head.name);
             None
         } else if head.start >= head.end || u64::from(head.end) > words {
-            let detail = format!("{} {}..{} of {words}", head.name, head.start, head.end);
-            self.notes
-                .add(ir::Impact::Broken, "sample outside smpl", detail);
+            self.notes.add(
+                ir::Impact::Broken,
+                "sample outside smpl",
+                format!("{} {}..{} of {words}", head.name, head.start, head.end),
+            );
             None
         } else {
             let rate = if head.rate == 0 {
@@ -511,13 +538,16 @@ impl Build<'_> {
             );
         }
         for m in zone.modulators {
-            let detail = format!(
-                "{level}: source {:#06x} → {} by {}",
-                m.source,
-                gens::name(m.destination),
-                m.amount
+            self.notes.add(
+                ir::Impact::Audible,
+                "modulator",
+                format!(
+                    "{level}: source {:#06x} → {} by {}",
+                    m.source,
+                    gens::name(m.destination),
+                    m.amount
+                ),
             );
-            self.notes.add(ir::Impact::Audible, "modulator", detail);
         }
     }
 
@@ -526,10 +556,12 @@ impl Build<'_> {
             name,
             source_path: Some(self.path.to_path_buf()),
             samples: self.samples,
-            groups: (self.groups.into_iter())
+            groups: self
+                .groups
+                .into_iter()
                 .map(|(settings, zones)| ir::Group { zones, ..settings })
                 .collect(),
-            voice_groups: (self.classes.iter()).map(|_| EXCLUSIVE).collect(),
+            voice_groups: vec![EXCLUSIVE; self.classes.len()],
             output: ir::Output {
                 controllers: Some(OUTPUT_CONTROLLERS),
                 ..ir::Output::UNITY
@@ -537,20 +569,10 @@ impl Build<'_> {
             diagnostics: self.notes.finish(),
             ..ir::Instrument::DEFAULT
         };
-        let issues = ir::validate(&out);
-        out.diagnostics.extend(issues);
+        out.diagnostics.extend(ir::validate(&out));
         out
     }
 }
-
-/// An exclusive class (§8.1.2 gen 57): a new note of the class ends the
-/// notes sounding in it, all their voices.
-const EXCLUSIVE: ir::VoiceGroup = ir::VoiceGroup {
-    voices: 1,
-    per_note: true,
-    prefer_released: false,
-    ..ir::VoiceGroup::DEFAULT
-};
 
 pub(crate) fn charge(
     used: &mut usize,
@@ -565,8 +587,7 @@ pub(crate) fn charge(
     Ok(())
 }
 
-/// A key or velocity range: the instrument zone's within the preset zone's
-/// (§9.4); `None` when they do not meet.
+/// A key or velocity range: the instrument zone's within the preset zone's (§9.4).
 fn range(inst: &Gens, preset: &Gens, g: u16) -> Option<std::ops::RangeInclusive<u8>> {
     let (a, b) = inst.range(g).unwrap_or((0, 127));
     let (c, d) = preset.range(g).unwrap_or((0, 127));
@@ -574,16 +595,14 @@ fn range(inst: &Gens, preset: &Gens, g: u16) -> Option<std::ops::RangeInclusive<
     (lo <= hi).then_some(lo..=hi)
 }
 
-/// The modulation envelope (gens 25–30): delay, a linear attack, hold, a
-/// linear decay to the sustain level, and release, in the format's 0..=1.
+/// The modulation envelope (gens 25–30): delay, attack, hold, decay to sustain, release.
 fn mod_envelope(v: &impl Fn(u16) -> i32) -> ir::Breakpoints {
-    let ms = |s: f32| s * 1000.0;
-    let sustain = laws::mod_sustain(v(gens::SUSTAIN_MOD_ENV));
     let point = |s: f32, level| ir::Breakpoint {
-        ms: ms(s),
+        ms: s * 1000.0,
         level,
         curve: 0.0,
     };
+    let sustain = laws::mod_sustain(v(gens::SUSTAIN_MOD_ENV));
     let mut points = Vec::new();
     let delay = laws::delay(v(gens::DELAY_MOD_ENV));
     if delay > 0.0 {
@@ -595,8 +614,10 @@ fn mod_envelope(v: &impl Fn(u16) -> i32) -> ir::Breakpoints {
         points.push(point(hold, 1.0));
     }
     // Decay and release times are for a full 1 → 0 fall (§8.1.2).
-    let decay = laws::timecents(v(gens::DECAY_MOD_ENV)) * (1.0 - sustain);
-    points.push(point(decay, sustain));
+    points.push(point(
+        laws::timecents(v(gens::DECAY_MOD_ENV)) * (1.0 - sustain),
+        sustain,
+    ));
     let sustain_at = points.len() - 1;
     points.push(point(laws::timecents(v(gens::RELEASE_MOD_ENV)), 0.0));
     ir::Breakpoints {
@@ -608,13 +629,13 @@ fn mod_envelope(v: &impl Fn(u16) -> i32) -> ir::Breakpoints {
     }
 }
 
-fn route(name: &str, kind: ir::ModRoute) -> ir::Mod {
+fn route(name: &str, route: ir::ModRoute) -> ir::Mod {
     ir::Mod {
         name: name.to_owned(),
         slot: 0,
         target: 0,
         bypass: false,
-        route: kind,
+        route,
     }
 }
 
@@ -685,18 +706,8 @@ mod tests {
             slot: 0,
             envelopes: Vec::new(),
         };
-        let build = Build {
-            sf: &sf,
-            path: Path::new("t.sf2"),
-            samples: Vec::new(),
-            sample_index: HashMap::new(),
-            groups: vec![(ir::Group::DEFAULT, vec![zone])],
-            classes: Vec::new(),
-            notes: Notes::default(),
-            zone_id: 0,
-            zone_visits: 0,
-            record_visits: 0,
-        };
+        let mut build = Build::new(&sf, Path::new("t.sf2"));
+        build.groups.push((ir::Group::DEFAULT, vec![zone]));
         let out = build.finish("t".into());
         let features: Vec<_> = out.diagnostics.iter().map(|d| d.feature.as_str()).collect();
         assert!(

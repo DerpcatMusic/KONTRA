@@ -39,6 +39,8 @@ impl Levels {
                         *x = [x[0] * dry, x[1] * dry];
                     }
                 }
+            } else if dry == 1.0 {
+                crate::simd::mix_scaled_stereo(io, wet, level, level);
             } else {
                 for (x, w) in io.iter_mut().zip(wet) {
                     *x = [x[0] * dry + w[0] * level, x[1] * dry + w[1] * level];

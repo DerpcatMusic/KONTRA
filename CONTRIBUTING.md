@@ -135,22 +135,23 @@ titled with the pull request's title and number and credited to its authors.
 
 ### Versions and releases
 
-Versions are semver, `0.MINOR.PATCH` until 1.0. Nobody picks them by hand:
-`tools/version.py next` reads the titles merged since the last release. Every
+Versions are semver, `0.MINOR.PATCH` until 1.0. The version is
+`plugin/Cargo.toml`'s, and `CHANGELOG.md`'s newest section names the same one
+(the About test fails otherwise). Nobody edits either by hand: once a day the
+monorepo's `kontra release` job runs `tools/version.py cut`, which raises the
+version and writes its `CHANGELOG.md` section from the pull requests merged
+since the version last changed, and lands both in one pull request. Every
 release raises PATCH (0.6.1, 0.6.2, ...). Only a major feature raises MINOR:
 mark its title with `!` (`feat!: ...` or `feat(scope)!: ...`), and say so in
 the description.
 
-The Release workflow runs twice a day (06:00 and 18:00 UTC) when pull requests
-merged on `main` since the last release, and on demand (Actions > Release > Run workflow). It builds
-and tests every platform, signs and notarizes the macOS installer, tags the
-commit `vX.Y.Z` and publishes a release. Its notes are the merged pull
-requests' release notes, each linked to its pull request and author
-(`tools/release/notes.py`); `CHANGELOG.md` on every release lists every pull
-request and commit since the project began (`tools/release/changelog.py`).
-So the changelog writes itself from the pull request title and its
-`Release note:` line: write those for a musician. Never move a published tag
-or replace its downloads.
+When a new version reaches `main` here, the Release workflow builds and tests
+every platform, signs and notarizes the macOS installer, tags the commit
+`vX.Y.Z` and publishes a release whose notes are that version's
+`CHANGELOG.md` section (`tools/version.py notes`). Each pull request's
+`Release note:` line leads its section; work without one is listed by title.
+Write both for a musician. Never move a published tag or replace its
+downloads.
 
 Mac publication needs the `APPLE_*` signing secrets listed in
 `.github/workflows/release.yml`; without them the release fails and the

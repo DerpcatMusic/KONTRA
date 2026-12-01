@@ -1,7 +1,5 @@
-//! A part's sound, as v2 showed it: a group's amplitude envelope and its
-//! filter and EQ response, drawn from the values the engine plays, with
-//! handles that set them for every group or the shown one alone; under
-//! them the group's zones, what modulates it, and its effects.
+//! A part's sound: a group's amplitude envelope and filter/EQ response with
+//! draggable handles, plus its zones, modulation, and effects below.
 
 use morf::prelude::*;
 
@@ -13,13 +11,9 @@ use crate::theme::{CONTROL, HAIR, SPACE, TEXT, TIGHT, hairline, lift, part_color
 /// A group's sound as the engine plays it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sound {
-    /// The amplitude envelope; none: notes start and stop at once.
     pub envelope: Option<Envelope>,
-    /// Its filters and EQ bands, in series.
     pub filters: Vec<Filter>,
-    /// What modulates it: source, target and depth, as words.
     pub mods: Vec<(String, String, String)>,
-    /// Its effects, by slot.
     pub effects: Vec<String>,
 }
 
@@ -33,8 +27,7 @@ pub struct Envelope {
     pub release: f64,
 }
 
-/// A filter or an EQ band at `hz`: its Q (a filter's resonance), its gain
-/// in dB (a bell's or shelf's; a filter's output), and a filter's poles.
+/// A filter or EQ band at `hz`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Filter {
     pub pass: Pass,
@@ -56,7 +49,7 @@ pub enum Pass {
     HighShelf,
 }
 
-/// A value of a group's sound: an envelope stage, or filter `n`'s.
+/// A value of a group's sound: an envelope stage, or filter `n`'s parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Param {
     Attack,
@@ -124,14 +117,10 @@ impl Param {
 
 // Envelope ---------------------------------------------------------------
 
-/// The seconds the envelope graph spans: its stages and a sustain a
-/// fifth of the whole.
 fn span(e: &Envelope) -> f64 {
     ((e.attack + e.hold + e.decay + e.release) * 1.25).max(0.01)
 }
 
-/// Where the stages meet, in seconds and level: the attack's peak, the
-/// hold's end, the decay's end at the sustain, the key's release, silence.
 fn corners(e: &Envelope, span: f64) -> [[f64; 2]; 5] {
     let a = e.attack;
     let h = a + e.hold;
@@ -146,7 +135,6 @@ fn corners(e: &Envelope, span: f64) -> [[f64; 2]; 5] {
     ]
 }
 
-/// The handles: attack, hold, decay (and sustain), release.
 fn envelope_handles(e: &Envelope, span: f64) -> Vec<[f64; 2]> {
     let c = corners(e, span);
     [0, 1, 2, 4]
@@ -156,7 +144,6 @@ fn envelope_handles(e: &Envelope, span: f64) -> Vec<[f64; 2]> {
         .collect()
 }
 
-/// Handle `i` moved to `t` seconds and level `l`.
 fn envelope_edit(e: &Envelope, span: f64, i: usize, [t, l]: [f64; 2]) -> Vec<(Param, f64)> {
     let c = corners(e, span);
     let from = |k: usize| c.get(k).map_or(0., |p| p[0]);
@@ -171,12 +158,8 @@ fn envelope_edit(e: &Envelope, span: f64, i: usize, [t, l]: [f64; 2]) -> Vec<(Pa
     }
 }
 
-/// The envelope's line in unit coordinates: a linear attack, decay and
-/// release falling 60 dB.
-// ponytail: linear attack and exponential falls; the IR's stage shapes when the host passes them.
 fn envelope_line(e: &Envelope, span: f64) -> Vec<[f64; 2]> {
-    let c = corners(e, span);
-    let [a, h, d, off, end] = c.map(|p| p[0] / span);
+    let [a, h, d, off, end] = corners(e, span).map(|p| p[0] / span);
     let s = e.sustain;
     let mut line = vec![[0., 0.], [a, 1.], [h, 1.]];
     let fall = |from: f64, to: f64, x0: f64, x1: f64, line: &mut Vec<[f64; 2]>| {
@@ -193,7 +176,6 @@ fn envelope_line(e: &Envelope, span: f64) -> Vec<[f64; 2]> {
 
 // Response ---------------------------------------------------------------
 
-/// 20 Hz to 20 kHz across.
 fn freq_x(hz: f64) -> f64 {
     (hz.max(1.) / 20.).log10() / 3.
 }
@@ -202,7 +184,6 @@ fn x_freq(x: f64) -> f64 {
     20. * 10f64.powf(3. * x)
 }
 
-/// -36 dB to +18 dB up.
 fn db_y(db: f64) -> f64 {
     ((db + 36.) / 54.).clamp(0., 1.)
 }
@@ -211,11 +192,9 @@ fn y_db(y: f64) -> f64 {
     y * 54. - 36.
 }
 
-/// `f`'s linear gain at `hz`, from its analog prototype.
 fn gain(f: &Filter, hz: f64) -> f64 {
     let w = hz / f.hz.max(1.);
     let q = f.q.max(0.1);
-    // |a·s² + b·s + c| at s = jw.
     let two = |a: f64, b: f64, c: f64| (c - a * w * w).hypot(b * w);
     let resonant = two(1., 1. / q, 1.);
     let gentle = if f.poles >= 4 {
@@ -243,7 +222,6 @@ fn is_band(f: &Filter) -> bool {
     matches!(f.pass, Pass::Peak | Pass::LowShelf | Pass::HighShelf)
 }
 
-/// The filters in series, 20 Hz to 20 kHz, in unit coordinates.
 fn response(filters: &[Filter]) -> Vec<[f64; 2]> {
     (0..=160)
         .map(|k| {
@@ -254,7 +232,6 @@ fn response(filters: &[Filter]) -> Vec<[f64; 2]> {
         .collect()
 }
 
-/// A band at its frequency and gain; a filter at its cutoff and its Q in dB.
 fn response_handles(filters: &[Filter]) -> Vec<[f64; 2]> {
     filters
         .iter()
@@ -269,8 +246,6 @@ fn response_handles(filters: &[Filter]) -> Vec<[f64; 2]> {
         .collect()
 }
 
-/// Handle `i` moved to `[x, y]`: frequency across, a band's gain or a
-/// filter's Q up.
 fn response_edit(filters: &[Filter], i: usize, [x, y]: [f64; 2]) -> Vec<(Param, f64)> {
     let Some(f) = filters.get(i) else {
         return Vec::new();
@@ -285,7 +260,6 @@ fn response_edit(filters: &[Filter], i: usize, [x, y]: [f64; 2]) -> Vec<(Param, 
 
 // View -------------------------------------------------------------------
 
-/// Unit coordinates on a canvas of `s`, inset so handles are not clipped.
 fn place(s: Size, [x, y]: [f64; 2]) -> Point {
     Point::new(
         SPACE + x * (s.width - 2. * SPACE).max(1.),
@@ -370,13 +344,9 @@ pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut 
     let sound = p.sounds.get(g).cloned().unwrap_or_default();
     let envelope = envelope_panel(ui, &sound, n, v, tint, &mut edits);
     let response = response_panel(ui, &sound, n, v, tint, &mut edits);
+    let range = if v.sound_one { g..g + 1 } else { 0..count };
     for (param, value) in edits {
-        let targets: Vec<usize> = if v.sound_one {
-            vec![g]
-        } else {
-            (0..count).collect()
-        };
-        for t in targets {
+        for t in range.clone() {
             if let Some(slot) = p.sounds.get_mut(t).and_then(|s| param.slot(s)) {
                 *slot = value;
             }
@@ -399,8 +369,6 @@ pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut 
     .w(Len::Pct(100.))
 }
 
-/// Presses and drags on graph `which`'s canvas `id` among `handles` (unit
-/// coordinates): the handle held and where to now.
 fn drag(
     ui: &mut Ui,
     id: &str,
@@ -409,10 +377,7 @@ fn drag(
     axis: f64,
     v: &mut View,
 ) -> Option<(usize, [f64; 2], f64)> {
-    let size = ui
-        .scene()
-        .and_then(|s| s.surface(id))
-        .map(|s| s.frame.size)?;
+    let size = ui.scene().and_then(|s| s.surface(id))?.frame.size;
     let at = ui.local(id);
     let r = ui.get(id);
     if r.pressed
@@ -455,8 +420,35 @@ fn graph(id: String, title: &str, hint: &str, draw: impl Fn(Size) -> Vec<Draw> +
         .id(id)
 }
 
-fn squares(s: Size, handles: &[[f64; 2]], focus: usize, tint: Color) -> Vec<Draw> {
-    let mut out = Vec::new();
+fn draw_curve(
+    s: Size,
+    line: &[[f64; 2]],
+    handles: &[[f64; 2]],
+    focus: usize,
+    tint: Color,
+    close_to_floor: bool,
+) -> Vec<Draw> {
+    let fill_pts = line
+        .iter()
+        .copied()
+        .chain(
+            close_to_floor
+                .then_some([[1., 0.], [0., 0.]])
+                .into_iter()
+                .flatten(),
+        )
+        .map(|p| place(s, p));
+    let mut out = vec![
+        Draw::fill(
+            Path::polyline(fill_pts, true),
+            Fill::from(tint.with_alpha(0.14)),
+        ),
+        Draw::stroke(
+            Path::polyline(line.iter().map(|&p| place(s, p)), false),
+            Fill::from(tint),
+            1.5,
+        ),
+    ];
     for (i, &h) in handles.iter().enumerate() {
         let p = place(s, h);
         let r = if i == focus { 4.5 } else { 3.5 };
@@ -499,28 +491,17 @@ fn envelope_panel(
         .align(Align::Start);
     };
     let id = format!("part-{n}-envelope");
-    let grabbed = v.sound_grab.filter(|g| g.0 == ENVELOPE).map(|g| g.2);
-    // A held handle keeps the axis it was pressed on.
-    let span = grabbed.unwrap_or_else(|| span(&e));
+    let span = v
+        .sound_grab
+        .filter(|g| g.0 == ENVELOPE)
+        .map_or_else(|| span(&e), |g| g.2);
     let handles = envelope_handles(&e, span);
     if let Some((i, at, span)) = drag(ui, &id, ENVELOPE, &handles, span, v) {
         edits.extend(envelope_edit(&e, span, i, [at[0] * span, at[1]]));
     }
     let line = envelope_line(&e, span);
     let focus = v.sound_focus.get(ENVELOPE).copied().unwrap_or(0);
-    let draw = move |s: Size| {
-        let mut out = vec![Draw::fill(
-            Path::polyline(line.iter().map(|&p| place(s, p)), true),
-            Fill::from(tint.with_alpha(0.14)),
-        )];
-        out.push(Draw::stroke(
-            Path::polyline(line.iter().map(|&p| place(s, p)), false),
-            Fill::from(tint),
-            1.5,
-        ));
-        out.extend(squares(s, &handles, focus, tint));
-        out
-    };
+    let draw = move |s: Size| draw_curve(s, &line, &handles, focus, tint, false);
     col![
         row![section("Envelope"), spacer()],
         graph(id, "Envelope", "Drag a handle to shape the envelope", draw),
@@ -553,12 +534,11 @@ fn response_panel(
     let flat = s.filters.is_empty();
     let focus = v.sound_focus.get(RESPONSE).copied().unwrap_or(0);
     let draw = move |s: Size| {
-        let rule = |a: Point, b: Point| Path::polyline([a, b], false);
         let mut out = Vec::new();
         for hz in [100., 1000., 10_000.] {
             let x = place(s, [freq_x(hz), 0.]).x;
             out.push(Draw::stroke(
-                rule(Point::new(x, 0.), Point::new(x, s.height)),
+                Path::polyline([Point::new(x, 0.), Point::new(x, s.height)], false),
                 hairline(),
                 1.,
             ));
@@ -566,24 +546,20 @@ fn response_panel(
         for db in [-24., -12., 0., 12.] {
             let y = place(s, [0., db_y(db)]).y;
             out.push(Draw::stroke(
-                rule(Point::new(0., y), Point::new(s.width, y)),
+                Path::polyline([Point::new(0., y), Point::new(s.width, y)], false),
                 hairline(),
                 1.,
             ));
         }
-        let path = |close| Path::polyline(line.iter().map(|&p| place(s, p)), close);
         if flat {
-            out.push(Draw::stroke(path(false), Role::Ink.alpha(0.45), 1.5));
-            return out;
+            out.push(Draw::stroke(
+                Path::polyline(line.iter().map(|&p| place(s, p)), false),
+                Role::Ink.alpha(0.45),
+                1.5,
+            ));
+        } else {
+            out.extend(draw_curve(s, &line, &handles, focus, tint, true));
         }
-        let mut floor = line.clone();
-        floor.extend([[1., 0.], [0., 0.]]);
-        out.push(Draw::fill(
-            Path::polyline(floor.iter().map(|&p| place(s, p)), true),
-            Fill::from(tint.with_alpha(0.14)),
-        ));
-        out.push(Draw::stroke(path(false), Fill::from(tint), 1.5));
-        out.extend(squares(s, &handles, focus, tint));
         out
     };
     let shown = match s.filters.get(focus) {
@@ -637,26 +613,28 @@ fn kind(f: &Filter) -> String {
     format!("{pass} {}-pole", f.poles.max(1))
 }
 
-/// Under the graphs: the group's zones, what modulates it, or its effects.
 fn lower(ui: &mut Ui, p: &Part, n: usize, g: usize, v: &mut View, tint: Color) -> El {
-    let mut latches = Vec::new();
-    for (which, label, name) in [
+    const TABS: [(Lower, &str, &str); 3] = [
         (Lower::Zones, "Zones", "The group's zones"),
         (Lower::Modulation, "Modulation", "What modulates the group"),
         (Lower::Effects, "Effects", "The group's effects"),
-    ] {
-        let r = latch(
-            ui,
-            format!("part-{n}-sound-{which:?}"),
-            label,
-            name,
-            v.sound_lower == which,
-        );
-        if r.changed {
-            v.sound_lower = which;
-        }
-        latches.push(r.el);
-    }
+    ];
+    let latches: Vec<_> = TABS
+        .iter()
+        .map(|&(which, label, name)| {
+            let r = latch(
+                ui,
+                format!("part-{n}-sound-{which:?}"),
+                label,
+                name,
+                v.sound_lower == which,
+            );
+            if r.changed {
+                v.sound_lower = which;
+            }
+            r.el
+        })
+        .collect();
     let sound = p.sounds.get(g);
     let lines = |rows: Vec<String>, empty: &str| {
         if rows.is_empty() {
@@ -676,7 +654,7 @@ fn lower(ui: &mut Ui, p: &Part, n: usize, g: usize, v: &mut View, tint: Color) -
                 .map(|s| {
                     s.mods
                         .iter()
-                        .map(|(from, to, by)| format!("{from} to {to} · {by}"))
+                        .map(|(a, b, c)| format!("{a} to {b} · {c}"))
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -700,9 +678,10 @@ fn lower(ui: &mut Ui, p: &Part, n: usize, g: usize, v: &mut View, tint: Color) -
         .align(Align::Stretch)
 }
 
-/// The group's zones on a key × velocity strip.
 fn zones(p: &Part, g: usize, tint: Color) -> El {
-    let cells: Vec<(u8, u8, u8, u8)> = (p.zones.iter())
+    let cells: Vec<(u8, u8, u8, u8)> = p
+        .zones
+        .iter()
         .filter(|z| z.group == g)
         .map(|z| (z.keys.0, z.keys.1, z.velocities.0, z.velocities.1))
         .collect();

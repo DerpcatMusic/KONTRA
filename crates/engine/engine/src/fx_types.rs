@@ -1,11 +1,5 @@
-//! Effects a script loads into a slot by type (`$ENGINE_PAR_EFFECT_TYPE`, or
-//! an `EFFECT_SUBTYPE` of another kind: [`ir::SlotType`]). In `on init` the
-//! slot changes at once; the racks are built after it. Later the processor
-//! is built off the audio thread: the engine queues an [`EffectRequest`], the
-//! host builds it ([`Prepared::new`]) and hands it to [`Engine::install`],
-//! which swaps it in and only then completes the async id the script waits on.
-//! A library response a script loads into a convolution after `on init`
-//! (`load_ir_sample`) takes the same path, decoded where it is built.
+//! Effects a script loads into a slot by type (`$ENGINE_PAR_EFFECT_TYPE` /
+//! `EFFECT_SUBTYPE`: [`ir::SlotType`]) or convolution IR response (`load_ir_sample`).
 
 use kontra_ir as ir;
 
@@ -14,40 +8,29 @@ use crate::racks::{self, Dsp, Rack, Responses};
 use crate::script::Kind;
 use crate::{Engine, Plan, Response};
 
-/// Requests the engine holds until the host drains them; more answer as
-/// not loaded.
 pub(crate) const REQUESTS: usize = 16;
 
-/// Slot `slot` of `at` to load with type `ty` of the plan's
-/// [`ir::SlotShapes::types`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct EffectRequest {
     pub at: ir::RackAt,
     pub slot: u8,
-    /// What a project saves to load the slot again ([`Plan::load_type`]);
-    /// `None` for a response, or for the slot's own effect built again.
     pub ty: Option<u16>,
     pub effect: Option<ir::Effect>,
-    /// Instead of a type, a library response for the slot's convolution:
-    /// its index in [`Plan::responses`] and how to prepare it.
     pub response: Option<(u16, ir::Impulse)>,
-    script: u8,
-    id: i32,
-    epoch: u64,
+    pub script: u8,
+    /// 0 for a user's swap (a mixer's replace or remove): no script waits.
+    pub id: i32,
+    pub epoch: u64,
 }
 
 /// A request with its processor built.
 pub struct Prepared {
     request: EffectRequest,
     dsp: Dsp,
-    /// A requested response, decoded: its name in the plan, how it was
-    /// prepared, the response.
     response: Option<(String, ir::Impulse, Response)>,
 }
 
 impl Prepared {
-    /// Builds the processor `request` loads, at `rate`, decoding a response
-    /// from `plan`'s. Not real-time.
     #[must_use]
     pub fn new(request: EffectRequest, plan: Option<&Plan>, rate: u32) -> Self {
         let response = request.response.and_then(|(index, law)| {
@@ -57,7 +40,6 @@ impl Prepared {
         let dsp = match (&response, request.response) {
             (Some((_, _, r)), _) => racks::convolver(r),
             (None, Some(_)) => Dsp::None,
-            // Routed, so a script's later knob writes retune it.
             (None, None) => racks::processor(request.effect.as_ref(), rate, &Responses(&[], &[])),
         };
         Self {
@@ -72,18 +54,34 @@ impl Prepared {
         &self.request
     }
 
-    /// The plan's name of the response it decoded; `None` when it asked for
-    /// none or the decode failed (the slot then keeps what it plays).
     #[must_use]
     pub fn response_name(&self) -> Option<&str> {
         self.response.as_ref().map(|(name, ..)| name.as_str())
     }
 }
 
+fn push_bounded<T>(vec: &mut Vec<T>, item: T) {
+    if vec.len() < vec.capacity() {
+        vec.push(item);
+    }
+}
+
+fn find_slot_entry<T: Copy>(
+    entries: &[(ir::RackAt, u8, T)],
+    at: ir::RackAt,
+    slot: i32,
+) -> Option<T> {
+    entries
+        .iter()
+        .find(|&&(a, s, _)| a == at && i32::from(s) == slot)
+        .map(|&(_, _, v)| v)
+}
+
 impl Engine {
-    /// `set_engine_par` of an effect type, or of a subtype of another kind:
-    /// the answer the script gets (−1 in `on init`, else the async id), or
-    /// `None` when the type is unknown or the slot cannot change now.
+    fn in_init(&self) -> bool {
+        self.building || self.running.is(Kind::Init)
+    }
+
     pub(crate) fn load_type(
         &mut self,
         id: i32,
@@ -103,21 +101,19 @@ impl Engine {
             crate::knobs::rack_at(group, generic)?,
             u8::try_from(slot).ok()?,
         );
-        // A send slot returns only what it makes: its dry level starts at 0
-        // (Kontakt 8.13: a loaded reverb's, measured).
-        let effect = effect.map(|e| match at {
-            ir::RackAt::Sends => ir::Effect { dry: 0.0, ..e },
-            _ => e,
+        let effect = effect.map(|e| {
+            if matches!(at, ir::RackAt::Sends) {
+                ir::Effect { dry: 0.0, ..e }
+            } else {
+                e
+            }
         });
-        let init = self.building || self.running.is(Kind::Init);
-        // Loading the type a slot holds keeps it as it is (Kontakt 8.13: a
-        // reverb's size stays through a reverb load; measured). Compare the
-        // stored effect-type / subtype ID rather than the `ir::EffectKind`
-        // discriminant so distinct modules sharing an IR family always swap.
+        let init = self.in_init();
         let _ = self.slot_mut(group, slot, generic)?;
-        let same = match subtype {
-            true => self.subtype(group, slot, generic) == Some(id),
-            false => self.effect_type(group, slot, generic) == Some(target_kind),
+        let same = if subtype {
+            self.subtype(group, slot, generic) == Some(id)
+        } else {
+            self.effect_type(group, slot, generic) == Some(target_kind)
         };
         if same {
             return Some(if init {
@@ -137,11 +133,6 @@ impl Engine {
         self.queue(at, n, Some(ty), effect, None)
     }
 
-    /// `set_engine_par` of a reverb's network, entry `n` of the script
-    /// plan's. In `on init` the slot changes at once; later the reverb is
-    /// built again off the audio thread with its controls as they are, and
-    /// its tail starts over. False when the slot holds no reverb or there is
-    /// no such network.
     pub(crate) fn set_reverb_network(
         &mut self,
         n: i32,
@@ -152,7 +143,7 @@ impl Engine {
         let network = usize::try_from(n)
             .ok()
             .and_then(|n| self.script()?.reverb_networks.get(n).cloned());
-        let init = self.building || self.running.is(Kind::Init);
+        let init = self.in_init();
         let Some(slot_now) = self.effect_mut(group, slot, generic) else {
             return false;
         };
@@ -170,15 +161,12 @@ impl Engine {
         if let ir::EffectKind::Reverb(r) = &mut effect.kind {
             r.network = Some(network);
         }
-        let at = crate::knobs::rack_at(group, generic);
-        let n = u8::try_from(slot).ok();
-        at.zip(n)
+        crate::knobs::rack_at(group, generic)
+            .zip(u8::try_from(slot).ok())
             .and_then(|(at, n)| self.queue(at, n, None, Some(effect), None))
             .is_some()
     }
 
-    /// Queues the plan's response `index`, prepared by `law`, for the
-    /// convolution at `slot` of the `generic` rack.
     pub(crate) fn request_response(
         &mut self,
         slot: i32,
@@ -190,8 +178,6 @@ impl Engine {
         self.queue(at, u8::try_from(slot).ok()?, None, None, Some((index, law)))
     }
 
-    /// Queues a request: its async id, or `None` when the queue is full or
-    /// the slot is a group's.
     fn queue(
         &mut self,
         at: ir::RackAt,
@@ -200,8 +186,6 @@ impl Engine {
         effect: Option<ir::Effect>,
         response: Option<(u16, ir::Impulse)>,
     ) -> Option<i32> {
-        // ponytail: group inserts run per voice and per chain; they change in
-        // `on init` only.
         if matches!(at, ir::RackAt::Group(_)) || self.requests.len() >= REQUESTS {
             return None;
         }
@@ -219,24 +203,17 @@ impl Engine {
         Some(id)
     }
 
-    /// Hands each queued request to `f`. Audio thread, between blocks.
     pub fn drain_requests(&mut self, mut f: impl FnMut(EffectRequest)) {
-        for r in self.requests.drain(..) {
-            f(r);
-        }
+        self.requests.drain(..).for_each(&mut f);
     }
 
-    /// Puts `prepared` in its slot and completes the async id its script
-    /// waits on; one that cannot go in leaves the slot as it was. What it
-    /// replaces comes back, to be dropped off the audio thread. No
-    /// allocation.
     pub fn install(&mut self, prepared: Prepared) -> Prepared {
         let Prepared {
             request: mut r,
             dsp,
             mut response,
         } = prepared;
-        if r.epoch != self.recall_epoch {
+        if r.id != 0 && r.epoch != self.recall_epoch {
             return Prepared {
                 request: r,
                 dsp,
@@ -259,7 +236,7 @@ impl Engine {
         }
         let exit = Exit::from(swapped.is_ok());
         let (effect, dsp) = swapped.unwrap_or_else(|dsp| (r.effect, dsp));
-        self.queue_async(r.script, r.id, exit);
+        (r.id != 0).then(|| self.queue_async(r.script, r.id, exit));
         Prepared {
             request: EffectRequest { effect, ..r },
             dsp,
@@ -267,9 +244,6 @@ impl Engine {
         }
     }
 
-    /// The convolution at `slot` of `at` playing `response`, which moves
-    /// into the loaded responses unless an equal one is there; `None` when
-    /// the slot is no convolution or there is no room. No allocation.
     fn retarget(
         &mut self,
         at: ir::RackAt,
@@ -283,8 +257,11 @@ impl Engine {
         };
         let (bypass, output, dry) = (current.bypass, current.output, current.dry);
         let (name, law, _) = response.as_ref()?;
-        let known = (self.loaded.iter()).position(|(m, l, _)| m == name && l == law);
-        let j = match known {
+        let j = match self
+            .loaded
+            .iter()
+            .position(|(m, l, _)| m == name && l == law)
+        {
             Some(j) => j,
             None if self.loaded.len() < self.loaded.capacity() => {
                 self.loaded.push(response.take()?);
@@ -301,47 +278,34 @@ impl Engine {
         })
     }
 
-    /// The type slot `slot` of `at` was last loaded with.
     pub(crate) fn loaded_type(&self, at: ir::RackAt, slot: i32) -> Option<u16> {
-        let here = |&&(a, s, _): &&(ir::RackAt, u8, u16)| a == at && i32::from(s) == slot;
-        self.behaviour.loaded.iter().find(here).map(|l| l.2)
+        find_slot_entry(&self.behaviour.loaded, at, slot)
     }
 
-    /// `get_engine_par($ENGINE_PAR_EFFECT_SUBTYPE)`: the shape the slot last
-    /// switched to, else what its loaded type reads, else its saved subtype.
     pub(crate) fn subtype(&self, group: i32, slot: i32, generic: i32) -> Option<i32> {
         let (plan, at) = (&self.plan, crate::knobs::rack_at(group, generic)?);
         let shapes = &plan.slot_shapes;
-        let switched = crate::knobs::shape_slot(plan, at, slot)
+        if let Some(shape) = crate::knobs::shape_slot(plan, at, slot)
             .and_then(|n| self.behaviour.shapes.get(n).copied().flatten())
-            .and_then(|on| shapes.shapes.get(usize::from(on)));
-        if let Some(shape) = switched {
+            .and_then(|on| shapes.shapes.get(usize::from(on)))
+        {
             return Some(shape.id);
         }
         if let Some(ty) = self.loaded_type(at, slot) {
             return shapes.types.get(usize::from(ty)).map(|t| t.reads);
         }
-        // ponytail: a linear scan, run only by scripts that read it.
-        let saved = shapes
-            .subtypes
-            .iter()
-            .find(|s| s.0 == at && i32::from(s.1) == slot);
-        saved.map(|s| s.2)
+        find_slot_entry(&shapes.subtypes, at, slot)
     }
 
-    /// `get_engine_par($ENGINE_PAR_EFFECT_TYPE)`: the type last loaded into
-    /// the slot, else the one it was saved with, else for an empty slot
-    /// the type that loads nothing. `None` for an effect of no known type.
     pub(crate) fn effect_type(&mut self, group: i32, slot: i32, generic: i32) -> Option<i32> {
         let at = crate::knobs::rack_at(group, generic)?;
         let types = &self.plan.slot_shapes.types;
         if let Some(ty) = self.loaded_type(at, slot) {
             return types.get(usize::from(ty)).map(|t| t.kind);
         }
-        let saved = (self.plan.slot_shapes.saved_types.iter())
-            .find(|s| s.0 == at && i32::from(s.1) == slot)
-            .map(|s| s.2);
-        let none = (types.iter())
+        let saved = find_slot_entry(&self.plan.slot_shapes.saved_types, at, slot);
+        let none = types
+            .iter()
             .find(|t| !t.subtype && t.effect.is_none())
             .map(|t| t.kind);
         match self.slot_mut(group, slot, generic)? {
@@ -351,40 +315,36 @@ impl Engine {
     }
 
     fn mark_loaded(&mut self, at: ir::RackAt, slot: u8, ty: u16) {
-        // A load replaces the unit a shape switch changed.
         if let Some(n) = crate::knobs::shape_slot(&self.plan, at, i32::from(slot))
             && let Some(on) = self.behaviour.shapes.get_mut(n)
         {
             *on = None;
         }
-        // The new unit's controls start at its own values, not the old one's.
-        (self.behaviour.held).retain(|&(a, s, ..)| (a, s) != (at, slot));
+        self.behaviour
+            .held
+            .retain(|&(a, s, ..)| (a, s) != (at, slot));
         let shapes = &self.plan.slot_shapes;
         if let Some(t) = shapes.types.get(usize::from(ty)).filter(|t| !t.subtype) {
-            let held = &mut self.behaviour.held;
             for &(_, name, value) in shapes.fresh.iter().filter(|f| f.0 == t.id) {
-                if held.len() < held.capacity() {
-                    held.push((at, slot, name, value));
-                }
+                push_bounded(&mut self.behaviour.held, (at, slot, name, value));
             }
         }
-        let loaded = &mut self.behaviour.loaded;
-        loaded.retain(|&(a, s, _)| (a, s) != (at, slot));
-        if loaded.len() < loaded.capacity() {
-            loaded.push((at, slot, ty));
-        }
-        // Its knobs start where the new unit's are.
-        let knobs = &mut self.behaviour.knobs;
-        knobs.retain(|&(a, s, _)| (a, s) != (at, slot));
-        if let Some(model) = self.plan.knob_model(at, slot, Some(ty))
-            && knobs.len() < knobs.capacity()
-        {
-            knobs.push((at, slot, kontra_behaviour::positions(model)));
+        self.behaviour
+            .loaded
+            .retain(|&(a, s, _)| (a, s) != (at, slot));
+        push_bounded(&mut self.behaviour.loaded, (at, slot, ty));
+        self.behaviour
+            .knobs
+            .retain(|&(a, s, _)| (a, s) != (at, slot));
+        if let Some(model) = self.plan.knob_model(at, slot, Some(ty)) {
+            push_bounded(
+                &mut self.behaviour.knobs,
+                (at, slot, kontra_behaviour::positions(model)),
+            );
         }
     }
 
-    /// The rack and index slot `slot` of `at` addresses outside the groups.
-    fn rack_slot(&mut self, at: ir::RackAt, slot: u8) -> Option<(&mut Rack, usize)> {
+    pub fn rack_slot(&mut self, at: ir::RackAt, slot: u8) -> Option<(&mut Rack, usize)> {
         let n = usize::from(slot);
         match at {
             ir::RackAt::Group(_) => None,

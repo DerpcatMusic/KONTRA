@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use kontra_protocol::Ring;
+use crossbeam_queue::ArrayQueue;
 use kontra_vm::Text;
 
 /// Ring capacity for runtime swap requests and replies: sized well above a
@@ -19,71 +19,40 @@ pub const RUNTIME_RING_CAP: usize = 16_384;
 /// Maximum inline WAV cue/slice start offsets returned in one [`RuntimeReply`].
 pub const MAX_INLINE_SLICES: usize = 32;
 
-/// Oscillator parameter written via `Element:setParameter` at runtime.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OscParamKind {
-    BaseNote,
-    CoarseTune,
-    FineTune,
-    Pitch,
-    Gain,
-    Reverse,
-    SampleStart,
-    LoopStart,
-    LoopEnd,
-    Bypass,
+/// Declares a compact `#[repr(u8)]` parameter enum with `const fn from_code`.
+macro_rules! code_enum {
+    ($(#[$meta:meta])* pub enum $name:ident { $($variant:ident),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(u8)]
+        pub enum $name {
+            $($variant,)+
+        }
+
+        impl $name {
+            /// Decodes a compact integer code passed from `prelude.lua`.
+            #[must_use]
+            pub const fn from_code(code: u8) -> Option<Self> {
+                match code {
+                    $(x if x == Self::$variant as u8 => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
 }
 
-impl OscParamKind {
-    /// Decodes a compact integer code passed from `prelude.lua`.
-    #[must_use]
-    pub const fn from_code(code: u8) -> Option<Self> {
-        match code {
-            0 => Some(Self::BaseNote),
-            1 => Some(Self::CoarseTune),
-            2 => Some(Self::FineTune),
-            3 => Some(Self::Pitch),
-            4 => Some(Self::Gain),
-            5 => Some(Self::Reverse),
-            6 => Some(Self::SampleStart),
-            7 => Some(Self::LoopStart),
-            8 => Some(Self::LoopEnd),
-            9 => Some(Self::Bypass),
-            _ => None,
-        }
+code_enum! {
+    /// Oscillator parameter written via `Element:setParameter` at runtime.
+    pub enum OscParamKind {
+        BaseNote, CoarseTune, FineTune, Pitch, Gain, Reverse, SampleStart, LoopStart, LoopEnd, Bypass,
     }
 }
 
-/// Keygroup parameter written via `Element:setParameter` at runtime.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeygroupParamKind {
-    LowKey,
-    HighKey,
-    LowVelocity,
-    HighVelocity,
-    Tune,
-    CoarseTune,
-    FineTune,
-    Gain,
-    Pan,
-}
-
-impl KeygroupParamKind {
-    /// Decodes a compact integer code passed from `prelude.lua`.
-    #[must_use]
-    pub const fn from_code(code: u8) -> Option<Self> {
-        match code {
-            0 => Some(Self::LowKey),
-            1 => Some(Self::HighKey),
-            2 => Some(Self::LowVelocity),
-            3 => Some(Self::HighVelocity),
-            4 => Some(Self::Tune),
-            5 => Some(Self::CoarseTune),
-            6 => Some(Self::FineTune),
-            7 => Some(Self::Gain),
-            8 => Some(Self::Pan),
-            _ => None,
-        }
+code_enum! {
+    /// Keygroup parameter written via `Element:setParameter` at runtime.
+    pub enum KeygroupParamKind {
+        LowKey, HighKey, LowVelocity, HighVelocity, Tune, CoarseTune, FineTune, Gain, Pan,
     }
 }
 
@@ -205,8 +174,8 @@ impl RuntimeReply {
 pub struct RuntimeChannel {
     connected: AtomicBool,
     next_id: AtomicU32,
-    requests: Ring<RuntimeRequest>,
-    replies: Ring<RuntimeReply>,
+    requests: ArrayQueue<RuntimeRequest>,
+    replies: ArrayQueue<RuntimeReply>,
 }
 
 impl std::fmt::Debug for RuntimeChannel {
@@ -224,8 +193,8 @@ impl RuntimeChannel {
         Arc::new(Self {
             connected: AtomicBool::new(false),
             next_id: AtomicU32::new(1),
-            requests: Ring::new(RUNTIME_RING_CAP),
-            replies: Ring::new(RUNTIME_RING_CAP),
+            requests: ArrayQueue::new(RUNTIME_RING_CAP),
+            replies: ArrayQueue::new(RUNTIME_RING_CAP),
         })
     }
 
@@ -249,35 +218,33 @@ impl RuntimeChannel {
     /// Allocates a monotonic non-zero request ID (RT-safe).
     #[must_use]
     pub fn alloc_id(&self) -> u32 {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        if id == 0 {
-            self.next_id.fetch_add(1, Ordering::Relaxed)
-        } else {
-            id
+        match self.next_id.fetch_add(1, Ordering::Relaxed) {
+            0 => self.next_id.fetch_add(1, Ordering::Relaxed),
+            id => id,
         }
     }
 
     /// Enqueues a request from the audio thread. Returns `false` if full.
     #[must_use]
     pub fn push_request(&self, req: RuntimeRequest) -> bool {
-        self.requests.send(req).is_ok()
+        self.requests.push(req).is_ok()
     }
 
     /// Drains the oldest pending request on the control thread.
     #[must_use]
     pub fn pop_request(&self) -> Option<RuntimeRequest> {
-        self.requests.recv()
+        self.requests.pop()
     }
 
     /// Pushes a completion reply from the control thread. Returns `false` if full.
     #[must_use]
     pub fn push_reply(&self, reply: RuntimeReply) -> bool {
-        self.replies.send(reply).is_ok()
+        self.replies.push(reply).is_ok()
     }
 
     /// Polls the oldest completion reply on the audio thread.
     #[must_use]
     pub fn pop_reply(&self) -> Option<RuntimeReply> {
-        self.replies.recv()
+        self.replies.pop()
     }
 }

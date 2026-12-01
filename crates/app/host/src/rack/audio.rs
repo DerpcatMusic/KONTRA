@@ -2,72 +2,323 @@
 //! the commands the control side sends.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use kontra_engine::{Engine, Play, RenderMode, SampleTime, Timed};
-use kontra_protocol::{Meters, Slowest, Stats};
+use kontra_engine::{Engine, Play, RenderMode, SampleTime, Timed, ir};
+use kontra_protocol::{
+    MAX_PARTS, Meters, PERF_STAGES, PerfCollector, PerfStage, Ring, Slowest, Stats,
+};
 
 use super::hold::{Held, Hold};
 use super::{Channels, Command, Control, Event, HostPattern, MACROS, MacroTarget, Mix, OUTPUTS};
 use crate::persist::Capture;
-use kontra_protocol::MAX_PARTS;
 
 struct Playing {
     engine: Box<Engine>,
     mix: Mix,
-    /// Its channel changed: the notes and pedal it held on the old one are
-    /// let go at the next block, since their note-offs no longer reach it;
-    /// or its hold changed. The frames past the block start to let go at.
+    /// Frames past block start to release held notes/pedal after channel/hold/stop change.
     release: Option<u32>,
-    /// What each note into it waits (auto-align).
     held: Held,
-    /// Which load it is ([`Command::Install`]).
     generation: u64,
-    /// Highest UI command sequence executed on this part's audio thread.
     last_ui_seq: u64,
-    /// Last observed script activity fingerprint, to detect script mutations
-    /// without polling while idle.
     last_script_fp: u64,
-    /// Monotonic audio-side UI/persist epochs published to [`Channels`].
     ui_epoch: u64,
     persist_epoch: u64,
-    /// The engines this one replaced, fading out under it: an install never
-    /// stops a sound dead, effect tails included.
+    /// Replaced engines fading out under this one so installs never click.
     outgoing: [Option<Fading>; FADING],
-    /// Whether this part produced audible output in its last rendered block
-    /// (voices or effect tails), used to decide whether [`Command::Recall`]
-    /// must fade out before lending the engine back.
     audible: bool,
-    /// A pending [`Command::Recall`] fading this part smoothly to silence
-    /// before lending its engine to the control thread.
+    /// Pending [`Command::Recall`] fading this part smoothly to silence.
     recalling: Option<PendingRecall>,
 }
 
-/// A recall waiting for its live audio to ramp smoothly to silence before
-/// lending the part's engine back to the control thread (zero allocations).
+impl Playing {
+    fn new(
+        engine: Box<Engine>,
+        mix: Mix,
+        generation: u64,
+        last_script_fp: u64,
+        epoch: u64,
+        outgoing: [Option<Fading>; FADING],
+    ) -> Self {
+        Self {
+            engine,
+            mix,
+            release: None,
+            held: Held::new(Hold::default()),
+            generation,
+            last_ui_seq: 0,
+            last_script_fp,
+            ui_epoch: epoch,
+            persist_epoch: epoch,
+            outgoing,
+            audible: false,
+            recalling: None,
+        }
+    }
+}
+
 struct PendingRecall {
     recalling: Box<super::command::Recalling>,
     left: u32,
     total: u32,
 }
 
-/// An engine an install replaced: its whole output, effects included,
-/// ramps to silence over [`FADE`], then it is freed off audio.
 struct Fading {
     engine: Box<Engine>,
-    /// Frames of the ramp still to play.
     left: u32,
-    /// The level the ramp starts from: below 1 when the install cut short a
-    /// recall's fade, so the handoff keeps the level that was playing.
     gain: f32,
 }
 
-/// Replaced engines fading at once per part; past that the most faded goes.
 const FADING: usize = 2;
-/// How long a replaced engine fades, in seconds.
 const FADE: f64 = 0.02;
-/// Engines one command may retire: the part's and its fading ones.
 const RETIRES: usize = 1 + FADING;
+const CAPTURE_CELLS: usize = 128;
+const PLAYED: usize = 64;
+const PANIC: [Event; 2] = [Event::Choke(wildcard(true)), Event::Choke(wildcard(false))];
+
+/// Allocates stereo scratch/output buffers sized for `block` frames.
+#[allow(
+    clippy::type_complexity,
+    reason = "a tuple key or result used in one place"
+)]
+fn alloc_buffers(
+    block: usize,
+) -> (
+    Vec<Box<[[f32; 2]]>>,
+    Box<[[f32; 2]]>,
+    Vec<Box<[[f32; 2]]>>,
+    Box<[[f32; 2]]>,
+) {
+    let pair = || vec![[0.0; 2]; block].into_boxed_slice();
+    (
+        (0..OUTPUTS).map(|_| pair()).collect(),
+        pair(),
+        (0..OUTPUTS).map(|_| pair()).collect(),
+        pair(),
+    )
+}
+
+/// Sends `value` into a return ring, waking control on success or counting a drop.
+#[inline]
+fn send_return<T>(ring: &Ring<T>, wake: &AtomicBool, dropped: &mut u64, value: T) {
+    if let Err(v) = ring.send(value) {
+        *dropped += 1;
+        drop(v);
+    } else {
+        wake.store(true, Ordering::Release);
+    }
+}
+
+/// Scales `buf` by a linear fade ramp starting at `start_left / total`.
+#[inline]
+fn fade_buf(buf: &mut [[f32; 2]], start_left: u32, total: f32) -> u32 {
+    if start_left == 0 {
+        buf.fill([0.0; 2]);
+        return 0;
+    }
+    let inv_total = 1.0 / total;
+    let mut left = start_left;
+    let active = (left as usize).min(buf.len());
+    if let Some(head) = buf.get_mut(..active) {
+        let (chunks, rem) = head.as_chunks_mut::<4>();
+        for c in chunks {
+            let base = left;
+            let g0 = (base as f32).algebraic_mul(inv_total);
+            let g1 = ((base - 1) as f32).algebraic_mul(inv_total);
+            let g2 = ((base - 2) as f32).algebraic_mul(inv_total);
+            let g3 = ((base - 3) as f32).algebraic_mul(inv_total);
+            c[0][0] = c[0][0].algebraic_mul(g0);
+            c[0][1] = c[0][1].algebraic_mul(g0);
+            c[1][0] = c[1][0].algebraic_mul(g1);
+            c[1][1] = c[1][1].algebraic_mul(g1);
+            c[2][0] = c[2][0].algebraic_mul(g2);
+            c[2][1] = c[2][1].algebraic_mul(g2);
+            c[3][0] = c[3][0].algebraic_mul(g3);
+            c[3][1] = c[3][1].algebraic_mul(g3);
+            left -= 4;
+        }
+        for s in rem {
+            let g = (left as f32).algebraic_mul(inv_total);
+            left -= 1;
+            s[0] = s[0].algebraic_mul(g);
+            s[1] = s[1].algebraic_mul(g);
+        }
+    }
+    if let Some(tail) = buf.get_mut(active..) {
+        tail.fill([0.0; 2]);
+    }
+    left
+}
+
+/// Accumulates fading `tail` into `main_buf` with linear gain `gain * left / fade`.
+#[inline]
+fn mix_fade_tail(
+    main_buf: &mut [[f32; 2]],
+    tail: &[[f32; 2]],
+    gain: f32,
+    left: &mut u32,
+    fade: u32,
+) {
+    let rem_left = *left;
+    if rem_left == 0 || gain == 0.0 {
+        *left = rem_left.saturating_sub(main_buf.len().min(tail.len()) as u32);
+        return;
+    }
+    let step = gain / fade as f32;
+    let n = main_buf.len().min(tail.len()).min(rem_left as usize);
+    let mut cur = rem_left;
+    if let (Some(dst), Some(src)) = (main_buf.get_mut(..n), tail.get(..n)) {
+        let (d_chunks, d_rem) = dst.as_chunks_mut::<4>();
+        let (s_chunks, s_rem) = src.as_chunks::<4>();
+        for (dc, sc) in d_chunks.iter_mut().zip(s_chunks.iter()) {
+            let g0 = (cur as f32).algebraic_mul(step);
+            let g1 = ((cur - 1) as f32).algebraic_mul(step);
+            let g2 = ((cur - 2) as f32).algebraic_mul(step);
+            let g3 = ((cur - 3) as f32).algebraic_mul(step);
+            dc[0][0] = dc[0][0].algebraic_add(sc[0][0].algebraic_mul(g0));
+            dc[0][1] = dc[0][1].algebraic_add(sc[0][1].algebraic_mul(g0));
+            dc[1][0] = dc[1][0].algebraic_add(sc[1][0].algebraic_mul(g1));
+            dc[1][1] = dc[1][1].algebraic_add(sc[1][1].algebraic_mul(g1));
+            dc[2][0] = dc[2][0].algebraic_add(sc[2][0].algebraic_mul(g2));
+            dc[2][1] = dc[2][1].algebraic_add(sc[2][1].algebraic_mul(g2));
+            dc[3][0] = dc[3][0].algebraic_add(sc[3][0].algebraic_mul(g3));
+            dc[3][1] = dc[3][1].algebraic_add(sc[3][1].algebraic_mul(g3));
+            cur -= 4;
+        }
+        for (d, s) in d_rem.iter_mut().zip(s_rem.iter()) {
+            let g = (cur as f32).algebraic_mul(step);
+            cur -= 1;
+            d[0] = d[0].algebraic_add(s[0].algebraic_mul(g));
+            d[1] = d[1].algebraic_add(s[1].algebraic_mul(g));
+        }
+    }
+    *left = cur;
+}
+
+/// Peak absolute sample across stereo `buf`.
+#[inline]
+fn buf_peak(buf: &[[f32; 2]], mut peak: f32) -> f32 {
+    let mut acc = [peak; 8];
+    let (chunks, rem) = buf.as_flattened().as_chunks::<8>();
+    for c in chunks {
+        for (a, &x) in acc.iter_mut().zip(c.iter()) {
+            *a = a.max(x.abs());
+        }
+    }
+    for a in acc {
+        peak = peak.max(a);
+    }
+    for &x in rem {
+        peak = peak.max(x.abs());
+    }
+    peak
+}
+
+/// Updates stereo `[left, right]` peak across `buf`.
+#[inline]
+fn stereo_peak(buf: &[[f32; 2]], peak: &mut [f32; 2]) {
+    let mut pk_l = [peak[0]; 4];
+    let mut pk_r = [peak[1]; 4];
+    let (chunks, rem) = buf.as_chunks::<4>();
+    for c in chunks {
+        for ((pl, pr), s) in pk_l.iter_mut().zip(pk_r.iter_mut()).zip(c.iter()) {
+            *pl = pl.max(s[0].abs());
+            *pr = pr.max(s[1].abs());
+        }
+    }
+    let mut l = peak[0];
+    let mut r = peak[1];
+    for (pl, pr) in pk_l.into_iter().zip(pk_r) {
+        l = l.max(pl);
+        r = r.max(pr);
+    }
+    for s in rem {
+        l = l.max(s[0].abs());
+        r = r.max(s[1].abs());
+    }
+    *peak = [l, r];
+}
+
+/// Accumulates panned `src` into `out` scaled by `master`, updating stereo `peak`.
+#[inline]
+fn mix_into(
+    out: &mut [[f32; 2]],
+    src: &[[f32; 2]],
+    l: f32,
+    r: f32,
+    master: f32,
+    peak: &mut [f32; 2],
+) {
+    let n = out.len().min(src.len());
+    let (Some(out), Some(src)) = (out.get_mut(..n), src.get(..n)) else {
+        return;
+    };
+    let mut pk_l = [peak[0]; 4];
+    let mut pk_r = [peak[1]; 4];
+    let (o_chunks, o_rem) = out.as_chunks_mut::<4>();
+    let (s_chunks, s_rem) = src.as_chunks::<4>();
+    if master == 1.0 {
+        for (oc, sc) in o_chunks.iter_mut().zip(s_chunks.iter()) {
+            for (((o, s), pl), pr) in oc
+                .iter_mut()
+                .zip(sc.iter())
+                .zip(pk_l.iter_mut())
+                .zip(pk_r.iter_mut())
+            {
+                let a = s[0].algebraic_mul(l);
+                let b = s[1].algebraic_mul(r);
+                *pl = pl.max(a.abs());
+                *pr = pr.max(b.abs());
+                o[0] = o[0].algebraic_add(a);
+                o[1] = o[1].algebraic_add(b);
+            }
+        }
+        let (mut max_l, mut max_r) = (peak[0], peak[1]);
+        for (pl, pr) in pk_l.into_iter().zip(pk_r) {
+            max_l = max_l.max(pl);
+            max_r = max_r.max(pr);
+        }
+        for (o, s) in o_rem.iter_mut().zip(s_rem.iter()) {
+            let a = s[0].algebraic_mul(l);
+            let b = s[1].algebraic_mul(r);
+            max_l = max_l.max(a.abs());
+            max_r = max_r.max(b.abs());
+            o[0] = o[0].algebraic_add(a);
+            o[1] = o[1].algebraic_add(b);
+        }
+        *peak = [max_l, max_r];
+    } else {
+        for (oc, sc) in o_chunks.iter_mut().zip(s_chunks.iter()) {
+            for (((o, s), pl), pr) in oc
+                .iter_mut()
+                .zip(sc.iter())
+                .zip(pk_l.iter_mut())
+                .zip(pk_r.iter_mut())
+            {
+                let a = s[0].algebraic_mul(l);
+                let b = s[1].algebraic_mul(r);
+                *pl = pl.max(a.abs());
+                *pr = pr.max(b.abs());
+                o[0] = o[0].algebraic_add(a.algebraic_mul(master));
+                o[1] = o[1].algebraic_add(b.algebraic_mul(master));
+            }
+        }
+        let (mut max_l, mut max_r) = (peak[0], peak[1]);
+        for (pl, pr) in pk_l.into_iter().zip(pk_r) {
+            max_l = max_l.max(pl);
+            max_r = max_r.max(pr);
+        }
+        for (o, s) in o_rem.iter_mut().zip(s_rem.iter()) {
+            let a = s[0].algebraic_mul(l);
+            let b = s[1].algebraic_mul(r);
+            max_l = max_l.max(a.abs());
+            max_r = max_r.max(b.abs());
+            o[0] = o[0].algebraic_add(a.algebraic_mul(master));
+            o[1] = o[1].algebraic_add(b.algebraic_mul(master));
+        }
+        *peak = [max_l, max_r];
+    }
+}
 
 /// The audio side: renders every part into its output pair.
 pub struct RackAudio {
@@ -76,52 +327,31 @@ pub struct RackAudio {
     parts: Vec<Option<Playing>>,
     outputs: Vec<Box<[[f32; 2]]>>,
     scratch: Box<[[f32; 2]]>,
-    /// Per-stem scratch buffers for multi-output [`kontra_ir::AudioGraph`] parts.
     stem_scratch: Vec<Box<[[f32; 2]]>>,
-    /// What an outgoing engine renders, before it is added in.
     tail: Box<[[f32; 2]]>,
-    /// [`FADE`] in frames.
     fade: u32,
     events: Vec<Timed<Event>>,
-    /// The multi script's engine (no zones), and the events it passed on
-    /// this block; a fixed capacity.
     multi: Option<Box<Engine>>,
     routed: Vec<(u32, Event)>,
     master: f32,
     tempo: Option<f32>,
-    /// Frames per second.
     rate: f64,
-    /// The host's transport for the next block: running, the song
-    /// position in quarters, the time signature.
     transport: Option<(Play, f64, (u8, u8))>,
     panic: bool,
-    /// Events from [`Command::Play`] for the next block; a fixed capacity.
     played: Vec<Event>,
     meters: Meters,
     dropped: u64,
-    /// Time in [`RackAudio::process`] and the real time it rendered, in ns.
     busy_ns: u64,
     span_ns: u64,
-    /// By part, the capture being read, a budget of cells a block.
     capturing: Box<[Option<Box<Capture>>]>,
-    /// The part whose capture is served first this block: it turns, so a
-    /// busy part never keeps the budget from the others.
     capture_turn: usize,
-    /// Offline, voices wait for their pages.
     mode: RenderMode,
-    /// What each host macro moves ([`Command::Macro`]).
     macros: [Option<MacroTarget>; MACROS],
-    /// This block's time in the script callbacks a control or widget move
-    /// ran: script work, as a note's callbacks, not the commands' own.
     ui_scripts_ns: u64,
-    /// Pre-allocated deferred command buffers so a single full return ring
-    /// (e.g. `looks` or `captured`) never head-of-line blocks unrelated
-    /// commands such as `Control`, `Mix`, `SetParam`, or `Panic`.
     stalled: Vec<Command>,
     stalled_next: Vec<Command>,
-    /// Monotonic epoch generator shared across UI/persist bumps so epochs
-    /// never collide across preset swaps or reloads.
     next_epoch: u64,
+    perf: PerfCollector,
 }
 
 impl RackAudio {
@@ -131,19 +361,15 @@ impl RackAudio {
         rate: u32,
         max_block: usize,
     ) -> Self {
-        let block = max_block.max(1);
+        let (outputs, scratch, stem_scratch, tail) = alloc_buffers(max_block.max(1));
         Self {
             channels,
             stream,
             parts: (0..MAX_PARTS).map(|_| None).collect(),
-            outputs: (0..OUTPUTS)
-                .map(|_| vec![[0.0; 2]; block].into_boxed_slice())
-                .collect(),
-            scratch: vec![[0.0; 2]; block].into_boxed_slice(),
-            stem_scratch: (0..OUTPUTS)
-                .map(|_| vec![[0.0; 2]; block].into_boxed_slice())
-                .collect(),
-            tail: vec![[0.0; 2]; block].into_boxed_slice(),
+            outputs,
+            scratch,
+            stem_scratch,
+            tail,
             fade: (FADE * f64::from(rate)).max(1.0) as u32,
             events: Vec::with_capacity(4096),
             multi: None,
@@ -166,12 +392,11 @@ impl RackAudio {
             stalled: Vec::with_capacity(256),
             stalled_next: Vec::with_capacity(256),
             next_epoch: 1,
+            perf: PerfCollector::new(),
         }
     }
 
     /// Consumes the sticky audio→control wake flag (non-blocking, RT-safe).
-    /// Returns `true` when any return ring received data or any part's UI or
-    /// persistent epoch advanced since the last call.
     #[must_use]
     pub fn take_wake(&self) -> bool {
         self.channels.wake_tick.swap(false, Ordering::AcqRel)
@@ -194,45 +419,72 @@ impl RackAudio {
             .sum()
     }
 
-    fn signal_wake(&self) {
-        self.channels.wake_tick.store(true, Ordering::Release);
-    }
-
     fn alloc_epoch(&mut self) -> u64 {
         let e = self.next_epoch;
         self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
         e
     }
 
+    fn publish_epochs(&self, part: usize, epoch: u64) {
+        for table in [&self.channels.ui_epochs, &self.channels.persist_epochs] {
+            if let Some(cell) = table.get(part) {
+                cell.store(epoch, Ordering::Release);
+            }
+        }
+    }
+
     fn mark_part_dirty(&mut self, part: usize) {
         let epoch = self.alloc_epoch();
         if let Some(Some(p)) = self.parts.get_mut(part) {
-            p.ui_epoch = epoch;
-            p.persist_epoch = epoch;
+            (p.ui_epoch, p.persist_epoch) = (epoch, epoch);
             p.last_script_fp = script_fingerprint(&p.engine);
         }
-        if let Some(cell) = self.channels.ui_epochs.get(part) {
-            cell.store(epoch, Ordering::Release);
+        self.publish_epochs(part, epoch);
+        self.channels.wake_tick.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn live_part_mut(&mut self, part: usize, generation: u64) -> Option<&mut Playing> {
+        self.parts
+            .get_mut(part)
+            .and_then(Option::as_mut)
+            .filter(|p| p.generation == generation)
+    }
+
+    /// Runs a generation-checked UI mutation, optionally timing script work and marking dirty.
+    fn run_ui_cmd(
+        &mut self,
+        part: usize,
+        generation: u64,
+        ui_seq: Option<u64>,
+        timed: bool,
+        f: impl FnOnce(&mut Playing),
+    ) {
+        let t = timed.then(std::time::Instant::now);
+        let ran = if let Some(p) = self.live_part_mut(part, generation) {
+            f(p);
+            if let Some(seq) = ui_seq {
+                p.last_ui_seq = p.last_ui_seq.max(seq);
+            }
+            true
+        } else {
+            false
+        };
+        if let Some(t) = t {
+            self.ui_scripts_ns += ns_since(t);
         }
-        if let Some(cell) = self.channels.persist_epochs.get(part) {
-            cell.store(epoch, Ordering::Release);
+        if ran {
+            self.mark_part_dirty(part);
         }
-        self.signal_wake();
     }
 
     /// Ends the current notes on the next render, keeping the loaded parts.
-    /// Audio-owned and bounded: does not drain commands or wait for the
-    /// control side (which may be loading a library).
     pub fn panic(&mut self) {
         self.panic = true;
         self.played.clear();
     }
 
-    /// Whether the host renders offline (a bounce, faster or slower than
-    /// real time): then a voice waits for the sample pages it reads, deferred
-    /// heads among them, instead of playing silence. Never live: it blocks.
-    /// Fading engines too: one installed during a bounce must not keep
-    /// blocking once the host plays live.
+    /// Switches live vs offline render mode on all active and fading engines.
     pub fn set_render_mode(&mut self, mode: RenderMode) {
         if self.mode == mode {
             return;
@@ -246,20 +498,15 @@ impl RackAudio {
         }
     }
 
-    /// The host moved macro `n` to `normalized` (0..1): its control moves
-    /// now, between the frames before and after, and its script hears it.
-    /// False when the macro has no target here (the tick moves it).
+    /// The host moved macro `n` to `normalized` (0..1); returns false if unmapped.
     pub fn move_macro(&mut self, n: usize, normalized: f64) -> bool {
         self.apply_commands();
         let Some(Some(t)) = self.macros.get(n).copied() else {
             return false;
         };
-        let Some(Some(p)) = self.parts.get_mut(t.part) else {
+        let Some(p) = self.live_part_mut(t.part, t.generation) else {
             return false;
         };
-        if p.generation != t.generation {
-            return false;
-        }
         let start = std::time::Instant::now();
         let plain = t.plain(normalized);
         match t.control {
@@ -278,26 +525,18 @@ impl RackAudio {
         true
     }
 
-    /// Waits until the sample pages the parts asked for are read, so an
-    /// offline bounce misses none. Offline rendering only: it blocks.
+    /// Waits until pending sample pages are read (offline bounce only).
     pub fn settle(&self) {
-        // ponytail: a fixed 5 s cap; a disk slower than that drops frames.
         self.stream.settle(std::time::Duration::from_secs(5));
     }
 
-    /// The host's transport at the start of the next block: whether it
-    /// runs, where it is in quarter notes and its time signature. Scripts
-    /// read it, and hear it start and stop.
+    /// Updates host transport for the next block, releasing held notes on stop.
     pub fn set_transport(&mut self, playing: bool, quarters: f64, signature: (u8, u8)) {
         let play = if playing {
             Play::Running
         } else {
             Play::Stopped
         };
-        // The host stopped: what its notes held lets go (tails and release
-        // callbacks stay), as a part's old channel does. A host that sends
-        // no note-off at stop leaves nothing sounding (v2's
-        // `host_playing_transition`, src/plugin.rs).
         if !playing && self.transport.is_some_and(|(p, ..)| p == Play::Running) {
             for p in self.parts.iter_mut().flatten() {
                 p.release = p.release.max(Some(p.held.hold.max()));
@@ -306,39 +545,24 @@ impl RackAudio {
         self.transport = Some((play, quarters, signature));
     }
 
-    /// The host's tempo from the next block on, in quarter notes per minute;
-    /// parts installed later start at it too.
+    /// Updates host tempo in BPM for current and future parts.
     pub fn set_tempo(&mut self, bpm: f32) {
-        // A host without a transport reports 0.
         if bpm.is_finite() && bpm > 0.0 {
             self.tempo = Some(bpm);
         }
     }
 
-    /// The largest block [`RackAudio::process`] renders at once.
     #[must_use]
     pub fn max_block(&self) -> usize {
         self.scratch.len()
     }
 
-    /// Grows the audio scratch and output mix buffers to accommodate
-    /// `max_block` frames without dropping any loaded parts.
-    ///
-    /// Main-thread activation only: allocates when `max_block` exceeds
-    /// [`Self::max_block`]. Never call on the audio thread.
+    /// Grows audio scratch/output buffers on main-thread activation (never on RT thread).
     pub fn resize_max_block(&mut self, max_block: usize) {
         let block = max_block.max(1);
-        if block <= self.scratch.len() {
-            return;
+        if block > self.scratch.len() {
+            (self.outputs, self.scratch, self.stem_scratch, self.tail) = alloc_buffers(block);
         }
-        self.outputs = (0..OUTPUTS)
-            .map(|_| vec![[0.0; 2]; block].into_boxed_slice())
-            .collect();
-        self.scratch = vec![[0.0; 2]; block].into_boxed_slice();
-        self.stem_scratch = (0..OUTPUTS)
-            .map(|_| vec![[0.0; 2]; block].into_boxed_slice())
-            .collect();
-        self.tail = vec![[0.0; 2]; block].into_boxed_slice();
     }
 
     /// Output pair `n` as the last [`RackAudio::process`] left it.
@@ -351,24 +575,31 @@ impl RackAudio {
     }
 
     /// Renders `frames` (at most [`RackAudio::max_block`]) into the outputs.
-    /// `input` is (frame offset in this block, event), in time order; each
-    /// part gets the events on its channel.
     pub fn process(&mut self, frames: usize, input: &[(u32, Event)]) {
         let start = std::time::Instant::now();
+        let mut stage_ns = [0u64; PERF_STAGES];
+        let add_stage = |ns: &mut [u64; PERF_STAGES], st: PerfStage, dt: u64| {
+            if let Some(slot) = ns.get_mut(st.index()) {
+                *slot = slot.saturating_add(dt);
+            }
+        };
         let frames = frames.min(self.scratch.len());
         self.ui_scripts_ns = 0;
         self.apply_commands();
         self.read_captures(frames);
-        let commands = ns_since(start).saturating_sub(self.ui_scripts_ns);
+        let cmd_total = ns_since(start);
+        add_stage(&mut stage_ns, PerfStage::ScriptEvents, cmd_total);
+        let commands = cmd_total.saturating_sub(self.ui_scripts_ns);
+        let t_clear = std::time::Instant::now();
         for out in &mut self.outputs {
             if let Some(o) = out.get_mut(..frames) {
                 o.fill([0.0; 2]);
             }
         }
+        add_stage(&mut stage_ns, PerfStage::HostMixOutput, ns_since(t_clear));
         let mut stats = Stats::default();
-        // A multi script hears every event first; what it passes or sends
-        // is what the parts hear.
         let mut routed = std::mem::take(&mut self.routed);
+        let t_multi = std::time::Instant::now();
         let input = match self.multi.as_deref_mut() {
             Some(multi) => {
                 routed.clear();
@@ -386,16 +617,19 @@ impl RackAudio {
             }
             None => input,
         };
+        if self.multi.is_some() {
+            add_stage(&mut stage_ns, PerfStage::ScriptEvents, ns_since(t_multi));
+        }
         for (n, slot) in self.parts.iter_mut().enumerate() {
             let Some(p) = slot else {
                 continue;
             };
+            let t_mod = std::time::Instant::now();
             let now = p.engine.now();
             let held = SampleTime(now.0 + u64::from(p.held.hold.max()));
             let channel = p.mix.channel;
             self.events.clear();
             if self.panic {
-                // What sounds ends now; what is held ends as it comes due.
                 self.events
                     .extend(PANIC.map(|body| Timed { at: now, body }));
                 if held > now {
@@ -403,18 +637,17 @@ impl RackAudio {
                         .extend(PANIC.map(|body| Timed { at: held, body }));
                 }
             }
-            // What the old channel held lets go before this block's notes.
             if let Some(after) = p.release.take() {
                 p.held.clear();
                 let at = SampleTime(now.0 + u64::from(after));
                 self.events.extend(release().map(|body| Timed { at, body }));
             }
-            let played = self.played.iter().map(|&body| (0, body));
             let room = self.events.capacity() - self.events.len();
             if p.recalling.is_none() {
-                let input = (input.iter().copied()).filter(|(_, e)| listens(channel, e));
+                let played = self.played.iter().map(|&body| (0, body));
+                let filtered = input.iter().copied().filter(|(_, e)| listens(channel, e));
                 self.events
-                    .extend(played.chain(input).take(room).map(|(at, body)| Timed {
+                    .extend(played.chain(filtered).take(room).map(|(at, body)| Timed {
                         at: SampleTime(p.held.due(now.0 + u64::from(at), &body)),
                         body,
                     }));
@@ -423,16 +656,16 @@ impl RackAudio {
                 p.engine.set_tempo(bpm);
             }
             if let Some((play, quarters, signature)) = self.transport {
-                // A held part plays its notes late, so it hears the song
-                // where they land, and its start and stop as late: tempo-
-                // synced scripts stay on the grid.
                 let late = self.tempo.map_or(0.0, |bpm| {
                     f64::from(p.held.hold.max()) / self.rate * f64::from(bpm) / 60.0
                 });
                 let play = p.held.heard(play, now.0, frames as u64);
                 p.engine.set_transport(play, quarters - late, signature);
             }
+            add_stage(&mut stage_ns, PerfStage::ModControl, ns_since(t_mod));
+            let t_eng = std::time::Instant::now();
             let stems = p.engine.output_count().min(OUTPUTS);
+            p.engine.set_stage_timing(true);
             let multi_stem = stems > 1;
             if multi_stem {
                 let mut stem_slices: [&mut [[f32; 2]]; OUTPUTS] =
@@ -448,38 +681,34 @@ impl RackAudio {
                 if let Some(active) = stem_slices.get_mut(..stems) {
                     p.engine.process_multi(active, &self.events);
                 }
-            } else {
-                let Some(scratch) = self.scratch.get_mut(..frames) else {
-                    continue;
-                };
+            } else if let Some(scratch) = self.scratch.get_mut(..frames) {
                 p.engine.process(scratch, &self.events);
+            } else {
+                continue;
             }
-            let main_scratch = if multi_stem {
+            let eng_ns = ns_since(t_eng);
+            let t_out_fx = std::time::Instant::now();
+            let main_buf = if multi_stem {
                 self.stem_scratch
                     .first_mut()
                     .and_then(|b| b.get_mut(..frames))
             } else {
                 self.scratch.get_mut(..frames)
             };
-            if let Some(main_buf) = main_scratch {
-                for slot in &mut p.outgoing {
-                    let Some(f) = slot else { continue };
+            if let Some(main_buf) = main_buf {
+                for out_slot in &mut p.outgoing {
+                    let Some(f) = out_slot else { continue };
                     if let Some(tail) = self.tail.get_mut(..frames) {
                         f.engine.process(tail, &[]);
-                        for (s, t) in main_buf.iter_mut().zip(tail.iter()) {
-                            let g = f.gain * f.left as f32 / self.fade as f32;
-                            f.left = f.left.saturating_sub(1);
-                            (s[0], s[1]) = (s[0] + t[0] * g, s[1] + t[1] * g);
-                        }
+                        mix_fade_tail(main_buf, tail, f.gain, &mut f.left, self.fade);
                     }
                     if f.left == 0
-                        && let Some(f) = slot.take()
+                        && let Some(f) = out_slot.take()
                     {
                         match self.channels.retired.send(f.engine) {
                             Ok(()) => self.channels.wake_tick.store(true, Ordering::Release),
                             Err(engine) => {
-                                // No room this block: it stays, silent, until there is.
-                                *slot = Some(Fading {
+                                *out_slot = Some(Fading {
                                     engine,
                                     left: 0,
                                     gain: 0.0,
@@ -489,94 +718,91 @@ impl RackAudio {
                     }
                 }
             }
-            // Apply pre-recall fade-out across all rendered outputs so lending
-            // the engine back never produces a step discontinuity / click.
             if let Some(pending) = p.recalling.as_mut() {
-                let total = pending.total.max(1) as f32;
-                let start_left = pending.left;
+                let (total, start_left) = (pending.total.max(1) as f32, pending.left);
                 if multi_stem {
                     for stem_buf in self.stem_scratch.iter_mut().take(stems) {
-                        let Some(buf) = stem_buf.get_mut(..frames) else {
-                            continue;
-                        };
-                        let mut left = start_left;
-                        for s in buf.iter_mut() {
-                            let g = left as f32 / total;
-                            left = left.saturating_sub(1);
-                            (s[0], s[1]) = (s[0] * g, s[1] * g);
+                        if let Some(buf) = stem_buf.get_mut(..frames) {
+                            fade_buf(buf, start_left, total);
                         }
                     }
                     pending.left = start_left.saturating_sub(frames as u32);
                 } else if let Some(buf) = self.scratch.get_mut(..frames) {
-                    for s in buf.iter_mut() {
-                        let g = pending.left as f32 / total;
-                        pending.left = pending.left.saturating_sub(1);
-                        (s[0], s[1]) = (s[0] * g, s[1] * g);
-                    }
+                    pending.left = fade_buf(buf, start_left, total);
                 }
             }
             let mut rendered_peak = 0.0f32;
             if multi_stem {
-                for stem_buf in self.stem_scratch.iter().take(stems) {
-                    if let Some(buf) = stem_buf.get(..frames) {
-                        for s in buf {
-                            rendered_peak = rendered_peak.max(s[0].abs()).max(s[1].abs());
-                        }
-                    }
+                for buf in self
+                    .stem_scratch
+                    .iter()
+                    .take(stems)
+                    .filter_map(|b| b.get(..frames))
+                {
+                    rendered_peak = buf_peak(buf, rendered_peak);
                 }
             } else if let Some(buf) = self.scratch.get(..frames) {
-                for s in buf {
-                    rendered_peak = rendered_peak.max(s[0].abs()).max(s[1].abs());
-                }
+                rendered_peak = buf_peak(buf, rendered_peak);
             }
             p.audible = rendered_peak > 1e-6;
-            let (requests, generation) = (&self.channels.requests, p.generation);
-            let mut lost = 0;
-            let mut wake = false;
+            let tail_ns = ns_since(t_out_fx);
+            let es = p.engine.last_stage_ns();
+            let es_sum: u64 = es.iter().copied().sum();
+            if es_sum > 0 {
+                add_stage(&mut stage_ns, PerfStage::ScriptEvents, es[0]);
+                add_stage(&mut stage_ns, PerfStage::ModControl, es[1]);
+                add_stage(&mut stage_ns, PerfStage::VoiceRender, es[2]);
+                add_stage(&mut stage_ns, PerfStage::VoiceFxFilters, es[3]);
+                add_stage(&mut stage_ns, PerfStage::GroupsChains, es[4]);
+                add_stage(&mut stage_ns, PerfStage::BusMasterFx, es[5]);
+            } else {
+                add_stage(&mut stage_ns, PerfStage::VoiceRender, eng_ns);
+            }
+            if p.outgoing.iter().any(Option::is_some) {
+                add_stage(&mut stage_ns, PerfStage::VoiceFxFilters, tail_ns);
+            } else {
+                add_stage(&mut stage_ns, PerfStage::HostMixOutput, tail_ns);
+            }
+            let t_drain = std::time::Instant::now();
+            let (generation, mut wake) = (p.generation, false);
             p.engine.drain_requests(|r| {
-                if requests.send((n, generation, r)).is_err() {
-                    lost += 1;
+                if self.channels.requests.send((n, generation, r)).is_err() {
+                    self.dropped += 1;
                 } else {
                     wake = true;
                 }
             });
-            let edits = &self.channels.zones.edits;
-            p.engine.drain_zone_edits(|e| {
-                let ok = edits.send((n, generation, e)).is_ok();
-                wake |= ok;
-                ok
-            });
-            let asks = &self.channels.unpurges;
-            p.engine.drain_unpurges(|u| {
-                let ok = asks.send((n, generation, u)).is_ok();
-                wake |= ok;
-                ok
-            });
-            let files = &self.channels.files;
-            p.engine.drain_files(|r| {
-                let ok = files.send((n, generation, r)).is_ok();
-                wake |= ok;
-                ok
-            });
-            self.dropped += lost;
+            macro_rules! drain_ok {
+                ($method:ident, $ring:expr) => {
+                    let ring = &$ring;
+                    p.engine.$method(|item| {
+                        let ok = ring.send((n, generation, item)).is_ok();
+                        wake |= ok;
+                        ok
+                    });
+                };
+            }
+            drain_ok!(drain_zone_edits, self.channels.zones.edits);
+            drain_ok!(drain_unpurges, self.channels.unpurges);
+            drain_ok!(drain_files, self.channels.files);
             let fp = script_fingerprint(&p.engine);
             if !self.events.is_empty() || fp != p.last_script_fp {
                 p.last_script_fp = fp;
                 let epoch = self.next_epoch;
                 self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
-                p.ui_epoch = epoch;
-                p.persist_epoch = epoch;
-                if let Some(cell) = self.channels.ui_epochs.get(n) {
-                    cell.store(epoch, Ordering::Release);
-                }
-                if let Some(cell) = self.channels.persist_epochs.get(n) {
-                    cell.store(epoch, Ordering::Release);
+                (p.ui_epoch, p.persist_epoch) = (epoch, epoch);
+                for table in [&self.channels.ui_epochs, &self.channels.persist_epochs] {
+                    if let Some(cell) = table.get(n) {
+                        cell.store(epoch, Ordering::Release);
+                    }
                 }
                 wake = true;
             }
             if wake {
                 self.channels.wake_tick.store(true, Ordering::Release);
             }
+            add_stage(&mut stage_ns, PerfStage::ScriptEvents, ns_since(t_drain));
+            let t_mix = std::time::Instant::now();
             let s = p.engine.stats();
             stats.voices += u32::try_from(p.engine.active_voices()).unwrap_or(u32::MAX);
             stats.voices_stolen += s.voices_stolen;
@@ -584,7 +810,6 @@ impl RackAudio {
             stats.notes_refused += s.notes_refused;
             stats.events_refused += s.events_refused;
             stats.missing_frames += s.missing_frames;
-            // Taken every block, so a muted part's buses show silence.
             if let Some(buses) = self.meters.buses.get_mut(n) {
                 for (b, peak) in buses.iter_mut().enumerate() {
                     let [l, r] = p.engine.take_bus_peak(b);
@@ -600,37 +825,26 @@ impl RackAudio {
                 let (l, r) = pan_gains(p.mix.gain, p.mix.pan);
                 let base_out = usize::from(p.mix.output);
                 if multi_stem {
-                    for (stem_idx, stem_buf) in self.stem_scratch.iter().take(stems).enumerate() {
-                        let Some(out) = self
-                            .outputs
-                            .get_mut(base_out + stem_idx)
-                            .and_then(|o| o.get_mut(..frames))
-                        else {
-                            continue;
-                        };
-                        let Some(src) = stem_buf.get(..frames) else {
-                            continue;
-                        };
-                        for (o, s) in out.iter_mut().zip(src.iter()) {
-                            let (a, b) = (s[0] * l, s[1] * r);
-                            peak[0] = peak[0].max(a.abs());
-                            peak[1] = peak[1].max(b.abs());
-                            o[0] += a * self.master;
-                            o[1] += b * self.master;
+                    for (idx, stem_buf) in self.stem_scratch.iter().take(stems).enumerate() {
+                        if let (Some(out), Some(src)) = (
+                            self.outputs
+                                .get_mut(base_out + idx)
+                                .and_then(|o| o.get_mut(..frames)),
+                            stem_buf.get(..frames),
+                        ) {
+                            mix_into(out, src, l, r, self.master, peak);
                         }
                     }
-                } else if let (Some(out), Some(scratch)) =
-                    (self.outputs.get_mut(base_out), self.scratch.get(..frames))
-                {
-                    for (o, s) in out.iter_mut().zip(scratch.iter()) {
-                        let (a, b) = (s[0] * l, s[1] * r);
-                        peak[0] = peak[0].max(a.abs());
-                        peak[1] = peak[1].max(b.abs());
-                        o[0] += a * self.master;
-                        o[1] += b * self.master;
-                    }
+                } else if let (Some(out), Some(src)) = (
+                    self.outputs
+                        .get_mut(base_out)
+                        .and_then(|o| o.get_mut(..frames)),
+                    self.scratch.get(..frames),
+                ) {
+                    mix_into(out, src, l, r, self.master, peak);
                 }
             }
+            add_stage(&mut stage_ns, PerfStage::HostMixOutput, ns_since(t_mix));
             if p.recalling.as_ref().is_some_and(|r| r.left == 0)
                 && !self.channels.recalled.is_full()
                 && self.channels.retired.room() >= RETIRES
@@ -639,35 +853,37 @@ impl RackAudio {
             {
                 pending.recalling.engine = Some(finished.engine);
                 for f in finished.outgoing.into_iter().flatten() {
-                    if let Err(engine) = self.channels.retired.send(f.engine) {
-                        self.dropped += 1;
-                        drop(engine);
-                    }
+                    send_return(
+                        &self.channels.retired,
+                        &self.channels.wake_tick,
+                        &mut self.dropped,
+                        f.engine,
+                    );
                 }
-                if let Err(recalling) = self.channels.recalled.send(pending.recalling) {
-                    self.dropped += 1;
-                    drop(recalling);
-                } else {
-                    self.channels.wake_tick.store(true, Ordering::Release);
-                }
+                send_return(
+                    &self.channels.recalled,
+                    &self.channels.wake_tick,
+                    &mut self.dropped,
+                    pending.recalling,
+                );
             }
         }
         self.routed = routed;
         self.panic = false;
         self.played.clear();
-        // The song moved on: the next call (a later part of the host's
-        // block) starts where this one ended, not back at the block's start.
         if let (Some((Play::Running, quarters, _)), Some(bpm)) = (&mut self.transport, self.tempo) {
             *quarters += frames as f64 / self.rate * f64::from(bpm) / 60.0;
         }
+        let t_master = std::time::Instant::now();
         for o in self.outputs.iter().filter_map(|o| o.get(..frames)) {
-            for s in o {
-                self.meters.master[0] = self.meters.master[0].max(s[0].abs());
-                self.meters.master[1] = self.meters.master[1].max(s[1].abs());
-            }
+            stereo_peak(o, &mut self.meters.master);
         }
+        if let Some(master) = self.outputs.first().and_then(|o| o.get(..frames)) {
+            self.perf.scan_clicks(master);
+        }
+        add_stage(&mut stage_ns, PerfStage::HostMixOutput, ns_since(t_master));
         stats.dropped = self.dropped;
-        let busy = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let busy = ns_since(start);
         self.busy_ns = self.busy_ns.saturating_add(busy);
         self.span_ns += (frames as f64 * 1e9 / self.rate) as u64;
         (stats.busy_ns, stats.span_ns) = (self.busy_ns, self.span_ns);
@@ -676,15 +892,16 @@ impl RackAudio {
             frames: u32::try_from(frames).unwrap_or(u32::MAX),
         };
         stats.slowest_commands_ns = commands;
+        self.perf
+            .record_block(stage_ns, busy, frames, self.rate, stats.voices);
+        stats.perf = *self.perf.snapshot();
         self.channels.meters.publish(&self.meters);
         self.channels.stats.publish(&stats);
         self.meters = Meters::default();
     }
 
     /// Returns the part index if `cmd` mutates a part's state and must stay
-    /// ordered behind earlier stalled mutations on that part. Read-only
-    /// snapshots (`Look`, `Capture`) return `None` so they never head-of-line
-    /// block controls, mix, param writes, or panic.
+    /// ordered behind earlier stalled mutations on that part.
     fn mutated_part(cmd: &Command) -> Option<usize> {
         match *cmd {
             Command::Install { part, .. }
@@ -701,7 +918,9 @@ impl RackAudio {
             | Command::ControlDrop { part, .. }
             | Command::Widget { part, .. }
             | Command::Sound { part, .. }
-            | Command::SetParam { part, .. } => Some(part),
+            | Command::SetParam { part, .. }
+            | Command::SlotEdit { part, .. }
+            | Command::BusMute { part, .. } => Some(part),
             Command::Recall(ref r) => Some(r.part),
             Command::Multi(_)
             | Command::Macro { .. }
@@ -714,44 +933,35 @@ impl RackAudio {
         }
     }
 
-    /// Per-command room check: only requires space in the exact return ring(s)
-    /// that `cmd` actually writes to. Zero-return-ring commands (`Control`,
-    /// `Mix`, `Hold`, `Master`, `Tempo`, `Panic`, `Play`, `Macro`, `Widget`,
-    /// `SetParam`, `ControlDrop`, `Unpurged`) never wait on `looks` or
-    /// `captured`.
+    /// Per-command room check: only requires space in the return ring(s) `cmd` writes to.
     fn can_execute(&self, cmd: &Command, blocked: &[bool; MAX_PARTS]) -> bool {
         if let Some(part) = Self::mutated_part(cmd)
             && blocked.get(part).copied().unwrap_or(false)
         {
             return false;
         }
+        let ch = &self.channels;
         match cmd {
-            Command::Install { .. } => {
-                self.channels.retired.room() >= 1 && !self.channels.recalled.is_full()
+            Command::Install { .. } => ch.retired.room() >= 1 && !ch.recalled.is_full(),
+            Command::Remove { .. } | Command::Recall(_) => {
+                ch.retired.room() >= RETIRES && !ch.recalled.is_full()
             }
-            Command::Remove { .. } => {
-                self.channels.retired.room() >= RETIRES && !self.channels.recalled.is_full()
-            }
-            Command::Multi(_) => !self.channels.retired.is_full(),
-            Command::Zones { .. } => !self.channels.zones.done.is_full(),
-            Command::Effect { .. } => !self.channels.units.is_full(),
-            Command::Recall(_) => {
-                !self.channels.recalled.is_full() && self.channels.retired.room() >= RETIRES
-            }
-            Command::File { .. } => !self.channels.filed.is_full(),
+            Command::Multi(_) => !ch.retired.is_full(),
+            Command::Zones { .. } => !ch.zones.done.is_full(),
+            Command::Effect { .. } => !ch.units.is_full(),
+            Command::File { .. } => !ch.filed.is_full(),
             Command::Capture(c) => {
-                self.capturing.get(c.part).is_none_or(Option::is_none)
-                    || !self.channels.captured.is_full()
+                self.capturing.get(c.part).is_none_or(Option::is_none) || !ch.captured.is_full()
             }
-            Command::Look(_) => !self.channels.looks.is_full(),
-            Command::Sound { .. } => !self.channels.sounds.is_full(),
-            Command::ControlText { .. } | Command::DropItem { .. } => {
-                !self.channels.typed.is_full()
-            }
+            Command::Look(_) => !ch.looks.is_full(),
+            Command::Sound { .. } => !ch.sounds.is_full(),
+            Command::ControlText { .. } | Command::DropItem { .. } => !ch.typed.is_full(),
             Command::Control { .. }
             | Command::ControlDrop { .. }
             | Command::Widget { .. }
             | Command::SetParam { .. }
+            | Command::SlotEdit { .. }
+            | Command::BusMute { .. }
             | Command::Mix { .. }
             | Command::Hold { .. }
             | Command::Master(_)
@@ -763,46 +973,47 @@ impl RackAudio {
         }
     }
 
+    fn dispatch_or_defer(
+        &mut self,
+        command: Command,
+        blocked: &mut [bool; MAX_PARTS],
+        next: &mut Vec<Command>,
+    ) {
+        if self.can_execute(&command, blocked) {
+            self.execute_command(command);
+        } else {
+            if let Some(part) = Self::mutated_part(&command)
+                && let Some(b) = blocked.get_mut(part)
+            {
+                *b = true;
+            }
+            next.push(command);
+        }
+    }
+
     fn apply_commands(&mut self) {
         let mut blocked = [false; MAX_PARTS];
-        // Retry previously deferred commands first, in arrival order.
         let mut prev = std::mem::take(&mut self.stalled);
         let mut next = std::mem::take(&mut self.stalled_next);
         next.clear();
         for command in prev.drain(..) {
-            if self.can_execute(&command, &blocked) {
-                self.execute_command(command);
-            } else {
-                if let Some(part) = Self::mutated_part(&command)
-                    && let Some(b) = blocked.get_mut(part)
-                {
-                    *b = true;
-                }
-                next.push(command);
-            }
+            self.dispatch_or_defer(command, &mut blocked, &mut next);
         }
-        // Drain newly arrived commands without head-of-line blocking behind a
-        // full unrelated return ring (`looks`, `captured`, etc.).
         while next.len() < next.capacity() {
             let Some(command) = self.channels.commands.recv() else {
                 break;
             };
-            if self.can_execute(&command, &blocked) {
-                self.execute_command(command);
-            } else {
-                if let Some(part) = Self::mutated_part(&command)
-                    && let Some(b) = blocked.get_mut(part)
-                {
-                    *b = true;
-                }
-                next.push(command);
-            }
+            self.dispatch_or_defer(command, &mut blocked, &mut next);
         }
-        self.stalled = next;
-        self.stalled_next = prev;
+        (self.stalled, self.stalled_next) = (next, prev);
     }
 
     fn execute_command(&mut self, command: Command) {
+        macro_rules! ret {
+            ($ring:expr, $val:expr) => {
+                send_return(&$ring, &self.channels.wake_tick, &mut self.dropped, $val)
+            };
+        }
         match command {
             Command::Install {
                 part,
@@ -816,27 +1027,22 @@ impl RackAudio {
                     if let Some(bpm) = self.tempo {
                         engine.set_tempo(bpm);
                     }
-                    let (mut outgoing, mut gone) = ([None, None], None);
-                    let mut superseded_recall = None;
+                    let (mut outgoing, mut gone, mut superseded_recall) =
+                        ([None, None], None, None);
                     if let Some(mut old) = slot.take() {
                         superseded_recall = old.recalling.take();
-                        // A recall fading this part already scaled its
-                        // output (tails included): fade on from there.
                         let level = superseded_recall
                             .as_ref()
                             .map_or(1.0, |r| r.left as f32 / r.total.max(1) as f32);
                         old.engine.reset();
-                        // Every replaced engine fades; with no room, the
-                        // most faded goes now.
                         let [mut a, mut b] = old.outgoing;
                         for f in [&mut a, &mut b].into_iter().flatten() {
                             f.gain *= level;
                         }
-                        let left = self.fade;
                         let mut all = [
                             Some(Fading {
                                 engine: old.engine,
-                                left,
+                                left: self.fade,
                                 gain: level,
                             }),
                             a,
@@ -846,49 +1052,24 @@ impl RackAudio {
                         let [a, b, c] = all;
                         (outgoing, gone) = ([a, b], c);
                     }
-                    let mut engine = engine;
                     engine.set_render_mode(self.mode);
-                    *slot = Some(Playing {
-                        engine,
-                        mix,
-                        release: None,
-                        held: Held::new(Hold::default()),
-                        generation,
-                        last_ui_seq: 0,
-                        last_script_fp: fp,
-                        ui_epoch: epoch,
-                        persist_epoch: epoch,
-                        outgoing,
-                        audible: false,
-                        recalling: None,
-                    });
-                    if let Some(cell) = self.channels.ui_epochs.get(part) {
-                        cell.store(epoch, Ordering::Release);
-                    }
-                    if let Some(cell) = self.channels.persist_epochs.get(part) {
-                        cell.store(epoch, Ordering::Release);
-                    }
+                    *slot = Some(Playing::new(engine, mix, generation, fp, epoch, outgoing));
+                    self.publish_epochs(part, epoch);
                     if let Some(pending) = superseded_recall {
-                        self.return_recalling(pending.recalling);
+                        ret!(self.channels.recalled, pending.recalling);
                     }
                     if let Some(gone) = gone {
-                        self.retire_engine(gone.engine);
+                        ret!(self.channels.retired, gone.engine);
                     }
                 } else {
-                    self.retire(Some(Playing {
+                    self.retire(Some(Playing::new(
                         engine,
                         mix,
-                        release: None,
-                        held: Held::new(Hold::default()),
                         generation,
-                        last_ui_seq: 0,
-                        last_script_fp: fp,
-                        ui_epoch: epoch,
-                        persist_epoch: epoch,
-                        outgoing: [None, None],
-                        audible: false,
-                        recalling: None,
-                    }));
+                        fp,
+                        epoch,
+                        [None, None],
+                    )));
                 }
             }
             Command::Zones {
@@ -896,21 +1077,13 @@ impl RackAudio {
                 generation,
                 mut swap,
             } => {
-                if let Some(Some(p)) = self.parts.get_mut(part)
-                    && p.generation == generation
-                {
+                if let Some(p) = self.live_part_mut(part, generation) {
                     p.engine.swap_plan(&mut swap.plan, &swap.edits);
                     if let Some(racks) = &mut swap.racks {
                         p.engine.swap_racks(racks);
                     }
                 }
-                if let Err(swap) = self.channels.zones.done.send(swap) {
-                    // Checked for room first; if it ever fails, it frees here.
-                    self.dropped += 1;
-                    drop(swap);
-                } else {
-                    self.signal_wake();
-                }
+                ret!(self.channels.zones.done, swap);
             }
             Command::Unpurged {
                 part,
@@ -918,9 +1091,7 @@ impl RackAudio {
                 unpurge,
                 took,
             } => {
-                if let Some(Some(p)) = self.parts.get_mut(part)
-                    && p.generation == generation
-                {
+                if let Some(p) = self.live_part_mut(part, generation) {
                     p.engine.unpurged(unpurge, took);
                 }
             }
@@ -929,72 +1100,41 @@ impl RackAudio {
                 generation,
                 mut unit,
             } => {
-                if let Some(Some(p)) = self.parts.get_mut(part)
-                    && p.generation == generation
+                if let Some(p) = self.live_part_mut(part, generation)
                     && let Some(new) = unit.take()
                 {
                     *unit = Some(p.engine.install(new));
                 }
-                if let Err(unit) = self.channels.units.send(unit) {
-                    // Checked for room first; if it ever fails, it frees here.
-                    self.dropped += 1;
-                    drop(unit);
-                } else {
-                    self.signal_wake();
-                }
+                ret!(self.channels.units, unit);
             }
-            Command::Recall(recalling) => {
-                let part = recalling.part;
-                let generation = recalling.generation;
-                let fade = self.fade;
-                enum Action {
-                    Armed,
-                    Superseded(Box<super::command::Recalling>),
-                    Immediate(Box<super::command::Recalling>),
-                    Stale(Box<super::command::Recalling>),
-                }
-                let action = if let Some(Some(p)) = self.parts.get_mut(part)
-                    && p.generation == generation
-                {
+            Command::Recall(mut recalling) => {
+                let (part, generation, fade) = (recalling.part, recalling.generation, self.fade);
+                if let Some(p) = self.live_part_mut(part, generation) {
                     if let Some(mut prev) = p.recalling.take() {
                         let old = std::mem::replace(&mut prev.recalling, recalling);
                         p.recalling = Some(prev);
-                        Action::Superseded(old)
+                        ret!(self.channels.recalled, old);
                     } else if !p.mix.silent
                         && (p.audible
                             || p.engine.active_voices() > 0
                             || p.outgoing.iter().any(Option::is_some))
                     {
-                        // Fade active voices / tails smoothly to silence
-                        // before lending the engine back to the control thread.
                         p.recalling = Some(PendingRecall {
                             recalling,
                             left: fade,
                             total: fade,
                         });
-                        Action::Armed
                     } else {
-                        Action::Immediate(recalling)
-                    }
-                } else {
-                    Action::Stale(recalling)
-                };
-                match action {
-                    Action::Armed => {}
-                    Action::Superseded(old) | Action::Stale(old) => {
-                        self.return_recalling(old);
-                    }
-                    Action::Immediate(mut recalling) => {
-                        if let Some(slot) = self.parts.get_mut(part)
-                            && let Some(p) = slot.take()
-                        {
+                        if let Some(p) = self.parts.get_mut(part).and_then(Option::take) {
                             recalling.engine = Some(p.engine);
                             for f in p.outgoing.into_iter().flatten() {
-                                self.retire_engine(f.engine);
+                                ret!(self.channels.retired, f.engine);
                             }
                         }
-                        self.return_recalling(recalling);
+                        ret!(self.channels.recalled, recalling);
                     }
+                } else {
+                    ret!(self.channels.recalled, recalling);
                 }
             }
             Command::File {
@@ -1002,19 +1142,11 @@ impl RackAudio {
                 generation,
                 mut reply,
             } => {
-                if let Some(Some(p)) = self.parts.get_mut(part)
-                    && p.generation == generation
-                {
+                if let Some(p) = self.live_part_mut(part, generation) {
                     p.engine.file_done(&mut reply);
                     self.mark_part_dirty(part);
                 }
-                if let Err(reply) = self.channels.filed.send((part, generation, reply)) {
-                    // Checked for room first; if it ever fails, it frees here.
-                    self.dropped += 1;
-                    drop(reply);
-                } else {
-                    self.signal_wake();
-                }
+                ret!(self.channels.filed, (part, generation, reply));
             }
             Command::Remove { part, generation } => {
                 let old = self
@@ -1026,7 +1158,7 @@ impl RackAudio {
             }
             Command::Multi(engine) => {
                 if let Some(old) = std::mem::replace(&mut self.multi, engine) {
-                    self.retire_engine(old);
+                    ret!(self.channels.retired, old);
                 }
             }
             Command::Mix {
@@ -1034,28 +1166,21 @@ impl RackAudio {
                 generation,
                 mix,
             } => {
-                if let Some(Some(p)) = self.parts.get_mut(part)
-                    && p.generation == generation
-                {
+                if let Some(p) = self.live_part_mut(part, generation) {
                     if p.mix.channel != mix.channel {
                         p.release = p.release.max(Some(p.held.hold.max()));
                     }
                     p.mix = mix;
                 }
             }
-            // Notes held under the old hold let go after the later of
-            // the two, so no note-off overtakes its note-on.
             Command::Hold {
                 part,
                 generation,
                 hold,
             } => {
-                if let Some(Some(p)) = self.parts.get_mut(part)
-                    && p.generation == generation
+                if let Some(p) = self.live_part_mut(part, generation)
                     && p.held.hold != hold
                 {
-                    // The latest release asked for wins: several changes
-                    // may come before one block.
                     let longest = p.held.hold.max().max(hold.max());
                     p.release = p.release.max(Some(longest));
                     p.held.hold = hold;
@@ -1068,7 +1193,6 @@ impl RackAudio {
             }
             Command::Master(gain) => self.master = gain,
             Command::Tempo(bpm) => self.set_tempo(bpm),
-            // What was played before the panic ends with it.
             Command::Panic => self.panic(),
             Command::Play(event) => {
                 if self.played.len() < self.played.capacity() {
@@ -1077,18 +1201,9 @@ impl RackAudio {
                     self.dropped += 1;
                 }
             }
-            // Read from the next block on, a budget at a time.
             Command::Capture(c) => match self.capturing.get_mut(c.part) {
                 Some(slot @ None) => *slot = Some(c),
-                // One is being read already: this one goes back unread.
-                _ => {
-                    if let Err(c) = self.channels.captured.send(c) {
-                        self.dropped += 1;
-                        drop(c);
-                    } else {
-                        self.signal_wake();
-                    }
-                }
+                _ => ret!(self.channels.captured, c),
             },
             Command::Look(mut frame) => {
                 match self.parts.get(frame.part) {
@@ -1099,12 +1214,7 @@ impl RackAudio {
                     }
                     _ => frame.unfilled(),
                 }
-                if let Err(frame) = self.channels.looks.send(frame) {
-                    self.dropped += 1;
-                    drop(frame);
-                } else {
-                    self.signal_wake();
-                }
+                ret!(self.channels.looks, frame);
             }
             Command::Sound {
                 part,
@@ -1114,18 +1224,10 @@ impl RackAudio {
                 mut insert,
             } => {
                 let edit = insert.take();
-                if let Some(Some(p)) = self.parts.get_mut(part)
-                    && p.generation == generation
-                {
+                if let Some(p) = self.live_part_mut(part, generation) {
                     p.engine.set_group_sound(group, envelope, edit);
                 }
-                if let Err(insert) = self.channels.sounds.send(insert) {
-                    // Checked for room first; if it ever fails, it frees here.
-                    self.dropped += 1;
-                    drop(insert);
-                } else {
-                    self.signal_wake();
-                }
+                ret!(self.channels.sounds, insert);
             }
             Command::Control {
                 part,
@@ -1136,23 +1238,11 @@ impl RackAudio {
                 cell,
                 value,
                 keys,
-            } => {
-                let t = std::time::Instant::now();
-                let mut ran = false;
-                if let Some(Some(p)) = self.parts.get_mut(part)
-                    && p.generation == generation
-                {
-                    let held = [keys.shift, keys.alt, keys.ctrl || keys.cmd];
-                    p.engine.set_click(slot, id, held, cell);
-                    p.engine.set_control(slot, id, value);
-                    p.last_ui_seq = p.last_ui_seq.max(ui_seq);
-                    ran = true;
-                }
-                self.ui_scripts_ns += ns_since(t);
-                if ran {
-                    self.mark_part_dirty(part);
-                }
-            }
+            } => self.run_ui_cmd(part, generation, Some(ui_seq), true, |p| {
+                let held = [keys.shift, keys.alt, keys.ctrl || keys.cmd];
+                p.engine.set_click(slot, id, held, cell);
+                p.engine.set_control(slot, id, value);
+            }),
             Command::ControlText {
                 part,
                 generation,
@@ -1162,11 +1252,7 @@ impl RackAudio {
                 cell,
                 text,
             } => {
-                let t = std::time::Instant::now();
-                let mut ran = false;
-                if let Some(Some(p)) = self.parts.get_mut(part)
-                    && p.generation == generation
-                {
+                self.run_ui_cmd(part, generation, Some(ui_seq), true, |p| {
                     match cell {
                         Some(cell) => {
                             if let Some(vm) = p.engine.vm_mut(slot) {
@@ -1177,19 +1263,8 @@ impl RackAudio {
                     }
                     p.engine.set_click(slot, id, [false; 3], 0);
                     p.engine.set_control(slot, id, 0);
-                    p.last_ui_seq = p.last_ui_seq.max(ui_seq);
-                    ran = true;
-                }
-                self.ui_scripts_ns += ns_since(t);
-                if ran {
-                    self.mark_part_dirty(part);
-                }
-                // Freed on the control side: the loop takes no command while the ring is full.
-                if self.channels.typed.send(text).is_err() {
-                    self.dropped += 1;
-                } else {
-                    self.signal_wake();
-                }
+                });
+                ret!(self.channels.typed, text);
             }
             Command::DropItem {
                 part,
@@ -1198,16 +1273,10 @@ impl RackAudio {
                 first,
                 text,
             } => {
-                if let Some(Some(p)) = self.parts.get_mut(part)
-                    && p.generation == generation
-                {
+                if let Some(p) = self.live_part_mut(part, generation) {
                     p.engine.drop_item(first, kind, *text);
                 }
-                if self.channels.typed.send(text).is_err() {
-                    self.dropped += 1;
-                } else {
-                    self.signal_wake();
-                }
+                ret!(self.channels.typed, text);
             }
             Command::ControlDrop {
                 part,
@@ -1216,22 +1285,11 @@ impl RackAudio {
                 id,
                 drop,
                 over,
-            } => {
-                let t = std::time::Instant::now();
-                let mut ran = false;
-                if let Some(Some(p)) = self.parts.get_mut(part)
-                    && p.generation == generation
-                {
-                    p.engine.set_click(slot, id, [false; 3], 0);
-                    p.engine.drop_event(slot, drop, over);
-                    p.engine.set_control(slot, id, 0);
-                    ran = true;
-                }
-                self.ui_scripts_ns += ns_since(t);
-                if ran {
-                    self.mark_part_dirty(part);
-                }
-            }
+            } => self.run_ui_cmd(part, generation, None, true, |p| {
+                p.engine.set_click(slot, id, [false; 3], 0);
+                p.engine.drop_event(slot, drop, over);
+                p.engine.set_control(slot, id, 0);
+            }),
             Command::Widget {
                 part,
                 generation,
@@ -1240,21 +1298,9 @@ impl RackAudio {
                 n,
                 value,
                 cell,
-            } => {
-                let t = std::time::Instant::now();
-                let mut ran = false;
-                if let Some(Some(p)) = self.parts.get_mut(part)
-                    && p.generation == generation
-                {
-                    p.engine.set_widget(slot, n, value, cell);
-                    p.last_ui_seq = p.last_ui_seq.max(ui_seq);
-                    ran = true;
-                }
-                self.ui_scripts_ns += ns_since(t);
-                if ran {
-                    self.mark_part_dirty(part);
-                }
-            }
+            } => self.run_ui_cmd(part, generation, Some(ui_seq), true, |p| {
+                p.engine.set_widget(slot, n, value, cell);
+            }),
             Command::SetParam {
                 part,
                 generation,
@@ -1262,25 +1308,32 @@ impl RackAudio {
                 scope,
                 addr,
                 value,
-            } => {
-                let mut ran = false;
-                if let Some(Some(p)) = self.parts.get_mut(part)
-                    && p.generation == generation
-                {
-                    p.engine.set_param(scope, addr, value);
-                    p.last_ui_seq = p.last_ui_seq.max(ui_seq);
-                    ran = true;
-                }
-                if ran {
-                    self.mark_part_dirty(part);
-                }
-            }
+            } => self.run_ui_cmd(part, generation, Some(ui_seq), false, |p| {
+                p.engine.set_param(scope, addr, value);
+            }),
+            Command::BusMute {
+                part,
+                generation,
+                ui_seq,
+                bus,
+                muted,
+            } => self.run_ui_cmd(part, generation, Some(ui_seq), false, |p| {
+                p.engine.set_bus_muted(bus, muted);
+            }),
+            Command::SlotEdit {
+                part,
+                generation,
+                ui_seq,
+                at,
+                slot,
+                edit,
+            } => self.run_ui_cmd(part, generation, Some(ui_seq), false, |p| {
+                edit_slot(&mut p.engine, at, slot, edit);
+            }),
         }
     }
 
-    /// Reads on the captures being read, at most [`CAPTURE_CELLS`] a frame
-    /// of this block in all; a finished one goes back to the control side,
-    /// as does one whose part was replaced or removed, unfinished.
+    /// Reads active captures up to `frames * CAPTURE_CELLS` cells per block.
     fn read_captures(&mut self, frames: usize) {
         let mut budget = frames.saturating_mul(CAPTURE_CELLS);
         let (first, parts) = (self.capture_turn, self.capturing.len());
@@ -1302,10 +1355,7 @@ impl RackAudio {
             if done && let Some(c) = slot.take() {
                 match self.channels.captured.send(c) {
                     Ok(()) => self.channels.wake_tick.store(true, Ordering::Release),
-                    Err(c) => {
-                        // No room: it goes back in a later block.
-                        *slot = Some(c);
-                    }
+                    Err(c) => *slot = Some(c),
                 }
             }
             if budget == 0 {
@@ -1317,40 +1367,32 @@ impl RackAudio {
     fn retire(&mut self, old: Option<Playing>) {
         if let Some(mut p) = old {
             if let Some(pending) = p.recalling.take() {
-                self.return_recalling(pending.recalling);
+                send_return(
+                    &self.channels.recalled,
+                    &self.channels.wake_tick,
+                    &mut self.dropped,
+                    pending.recalling,
+                );
             }
-            self.retire_engine(p.engine);
+            send_return(
+                &self.channels.retired,
+                &self.channels.wake_tick,
+                &mut self.dropped,
+                p.engine,
+            );
             for f in p.outgoing.into_iter().flatten() {
-                self.retire_engine(f.engine);
+                send_return(
+                    &self.channels.retired,
+                    &self.channels.wake_tick,
+                    &mut self.dropped,
+                    f.engine,
+                );
             }
-        }
-    }
-
-    fn return_recalling(&mut self, recalling: Box<super::command::Recalling>) {
-        if let Err(recalling) = self.channels.recalled.send(recalling) {
-            // Checked for room before the command was taken; if it ever fails,
-            // it frees here.
-            self.dropped += 1;
-            drop(recalling);
-        } else {
-            self.signal_wake();
-        }
-    }
-
-    fn retire_engine(&mut self, engine: Box<Engine>) {
-        if let Err(engine) = self.channels.retired.send(engine) {
-            // Checked for room before the command was taken, so this does
-            // not happen; if it ever does, the engine is freed here.
-            self.dropped += 1;
-            drop(engine);
-        } else {
-            self.signal_wake();
         }
     }
 }
 
-/// Fast, allocation-free fingerprint of an engine's script execution counters
-/// across all script slots (KSP and Lua). Unchanged while completely idle.
+/// Fast, allocation-free fingerprint of an engine's script execution counters.
 fn script_fingerprint(engine: &Engine) -> u64 {
     let s = engine.stats();
     let mut h = s
@@ -1376,46 +1418,52 @@ const fn wildcard(clap: bool) -> HostPattern {
     }
 }
 
-/// What a part's old channel held: every note let go (CLAP-addressed or
-/// not), and the sustain pedal up on every channel.
 fn release() -> [Event; 18] {
-    let off = |clap| Event::NoteOff(wildcard(clap));
     std::array::from_fn(|n| match u8::try_from(n) {
         Ok(ch @ 0..=15) => Event::midi1(0xB0 | ch, 64, 0),
-        _ => off(n == 16),
+        _ => Event::NoteOff(wildcard(n == 16)),
     })
 }
 
-/// Persistent cells a capture reads per frame of a block: 64k cells (512
-/// KiB) in a 512-frame block, about 1% of its real time on a desktop core
-/// (measured 20-40 us), so a million-cell part is read in about 20 blocks
-/// (0.2 s at 48 kHz) and a few hundred cells at once.
-const CAPTURE_CELLS: usize = 128;
-
-/// Nanoseconds since `t`.
 fn ns_since(t: std::time::Instant) -> u64 {
     u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Events [`Command::Play`] holds for one block.
-const PLAYED: usize = 64;
-
-/// Every note, CLAP-addressed or not.
-const PANIC: [Event; 2] = [Event::Choke(wildcard(true)), Event::Choke(wildcard(false))];
-
-/// A balance control: unity on both sides at the centre, so a part's own
-/// stereo image stays as its library made it.
 fn pan_gains(gain: f32, pan: f32) -> (f32, f32) {
     let pan = pan.clamp(-1.0, 1.0);
     (gain * (1.0 - pan).min(1.0), gain * (1.0 + pan).min(1.0))
 }
 
-/// Whether a part on Kontakt's `channel` (1..=64 across ports A to D, 0
-/// for all) hears `e`. A pattern on every port matches on its channel.
 fn listens(channel: u8, e: &Event) -> bool {
     match (channel, e.channel()) {
         (0, _) | (_, None) => true,
         (_, Some(c)) if e.port().is_none() => (channel - 1) % 16 == c,
         _ => e.port_channel().is_some_and(|c| c + 1 == channel),
+    }
+}
+
+/// Applies a mixer's slot edit in place: bypass, or one send level of a
+/// send-levels slot. Allocates nothing; an empty or absent slot is left.
+fn edit_slot(
+    engine: &mut Engine,
+    at: ir::RackAt,
+    slot: u8,
+    edit: kontra_protocol::mixer::SlotEdit,
+) {
+    use kontra_protocol::mixer::SlotEdit;
+    let Some(Some(effect)) = engine
+        .rack_slot(at, slot)
+        .and_then(|(rack, n)| rack.slots.get_mut(n))
+    else {
+        return;
+    };
+    match (edit, &mut effect.kind) {
+        (SlotEdit::Bypass(on), _) => effect.bypass = on,
+        (SlotEdit::Send { send, level }, ir::EffectKind::Sends(levels)) => {
+            if let Some(l) = levels.get_mut(usize::from(send)) {
+                *l = level.max(0.0);
+            }
+        }
+        (SlotEdit::Send { .. }, _) => {}
     }
 }

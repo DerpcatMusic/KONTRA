@@ -31,7 +31,9 @@ fn sfz_loads_a_sample_and_reports_its_preloaded_bytes() {
     std::fs::write(&path, "<region> sample=sample.wav key=60\n").unwrap();
     let progress = Arc::new(LoadProgress::default());
     let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
-    store.set_progress(Arc::clone(&progress));
+    store.set_progress(Arc::new(kontra_host::ProtocolProgress(Arc::clone(
+        &progress,
+    ))));
     let (mut rack, _audio) = Rack::new(48_000, store, 512);
     rack.load(0, &path).unwrap();
     let part = rack.parts().first().and_then(Option::as_ref).unwrap();
@@ -54,7 +56,9 @@ fn uvi_loads_use_the_same_progress_path() {
     }
     let progress = Arc::new(LoadProgress::default());
     let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
-    store.set_progress(Arc::clone(&progress));
+    store.set_progress(Arc::new(kontra_host::ProtocolProgress(Arc::clone(
+        &progress,
+    ))));
     let (mut rack, _audio) = Rack::new(48_000, store, 512);
     rack.load(0, path).unwrap();
     let snapshot = progress.snapshot();

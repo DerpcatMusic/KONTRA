@@ -1,5 +1,6 @@
 //! Opt-in, thread-local tracing of actual load-time law applications.
 use std::cell::RefCell;
+use std::mem::DropGuard;
 
 /// Stable identifier assigned by the law's author, never inferred from a curve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,18 +28,11 @@ pub fn record(application: impl FnOnce() -> Application) {
     });
 }
 
-struct Scope(Option<Vec<Application>>);
-impl Drop for Scope {
-    fn drop(&mut self) {
-        RECORDING.with(|slot| *slot.borrow_mut() = self.0.take());
-    }
-}
-
 /// Collects only applications made on this thread during `f`; nested scopes
 /// are isolated, and the prior recorder is restored even if `f` panics.
 pub fn collect<T>(f: impl FnOnce() -> T) -> (T, Vec<Application>) {
     let prior = RECORDING.with(|slot| slot.replace(Some(Vec::new())));
-    let _scope = Scope(prior);
+    let _restore = DropGuard::new(prior, |p| RECORDING.with(|slot| *slot.borrow_mut() = p));
     let value = f();
     let events = RECORDING.with(|slot| slot.borrow_mut().take().unwrap_or_default());
     (value, events)

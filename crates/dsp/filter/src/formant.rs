@@ -1,13 +1,9 @@
 //! A vowel formant filter: three resonant band-passes in parallel, their
 //! centres, radii and levels read from a vowel table by `talk` and scaled by
-//! `size` and `sharp` (docs/re/engine/filt-formant-effect.md). Each band is
-//! `g(1 − z⁻²)/((1 + g) − 2cos(ω)z⁻¹ + (1 − g)z⁻²)` with `g = sin(ω)(1 − r)`.
-//!
-//! A knob change glides there: centre, radius and level move linearly over
-//! `round(15 ms · rate / 32) · 32` frames, the coefficients following every
-//! four frames (the same doc's decompiled ramp).
+//! `size` and `sharp`. Each band is `g(1 − z⁻²)/((1 + g) − 2cos(ω)z⁻¹ + (1 − g)z⁻²)`
+//! with `g = sin(ω)(1 − r)`.
 
-use crate::Biquad;
+use kontra_dsp_core::flush;
 
 #[rustfmt::skip]
 const HZ: [[f32; 3]; 10] = [
@@ -47,13 +43,52 @@ pub struct Vowels {
     pub set: VowelSet,
 }
 
-/// Per band: angular centre, pole radius and level.
 type Bands = [[f64; 3]; 3];
 
-/// The bands' settings for these knobs at `rate`.
+/// Band-pass biquad specialized for `b1 = 0` and `b2 = -b0`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Band {
+    b0: f64,
+    a1: f64,
+    a2: f64,
+    z: [[f64; 2]; 2],
+}
+
+impl Band {
+    #[inline]
+    fn coeffs([w, r, level]: [f64; 3]) -> (f64, f64, f64) {
+        let (sin_w, cos_w) = w.sin_cos();
+        let g = sin_w * (1.0 - r);
+        let inv_a0 = 1.0 / (1.0 + g);
+        (
+            g * inv_a0 * level,
+            -2.0 * cos_w * inv_a0,
+            (1.0 - g) * inv_a0,
+        )
+    }
+
+    fn new(p: [f64; 3]) -> Self {
+        let (b0, a1, a2) = Self::coeffs(p);
+        Self {
+            b0,
+            a1,
+            a2,
+            z: [[0.0; 2]; 2],
+        }
+    }
+
+    #[inline]
+    fn retune(&mut self, p: [f64; 3]) {
+        (self.b0, self.a1, self.a2) = Self::coeffs(p);
+    }
+
+    fn is_silent(&self) -> bool {
+        self.z.iter().flatten().all(|v| v.abs() < 1e-10)
+    }
+}
+
 fn targets(v: Vowels, rate: u32) -> Bands {
     let [talk, sharp, size] = [v.talk, v.sharp, v.size].map(|x| x.clamp(0.0, 1.0));
-    // Five vowels per set, talk sweeping them with linear steps between.
     let at = (match v.set {
         VowelSet::First => 0.0,
         VowelSet::Second => 5.0,
@@ -74,43 +109,31 @@ fn targets(v: Vowels, rate: u32) -> Bands {
     let level = (1.0 + sharpness * sharpness) * 5.0;
     let scale = std::f32::consts::TAU / rate.max(1) as f32 * (size + size.max(0.5));
     [0, 1, 2].map(|band| {
-        // Kept below Nyquist: past π, `g` turns negative and the poles leave
-        // the unit circle (low rates, large size).
         let w = f64::from(read(&HZ, band) * scale).min(0.99 * std::f64::consts::PI);
         let r = f64::from(read(&RADII, band) * radius);
         [w, r, f64::from(read(&LEVELS, band) * level)]
     })
 }
 
-fn band([w, r, level]: [f64; 3]) -> Biquad {
-    let g = w.sin() * (1.0 - r);
-    let mut b = Biquad::new([g, 0.0, -g, 1.0 + g, -2.0 * w.cos(), 1.0 - g]);
-    b.scale(level);
-    b
-}
-
 /// A stereo formant filter with its band states and glide.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Formant {
-    bands: [Biquad; 3],
+    bands: [Band; 3],
     now: Bands,
     target: Bands,
-    /// Per frame, while gliding.
     step: Bands,
     left: u32,
     glide: u32,
-    /// Frames until the next retune, counted across calls.
     phase: u32,
 }
 
 impl Formant {
-    /// At these knobs from the start.
     #[must_use]
     pub fn new(v: Vowels, rate: u32) -> Self {
         let now = targets(v, rate);
         let ticks = (0.015 * rate as f32 / 32.0).round().max(1.0) as u32;
         Self {
-            bands: now.map(band),
+            bands: now.map(Band::new),
             now,
             target: now,
             step: [[0.0; 3]; 3],
@@ -120,41 +143,37 @@ impl Formant {
         }
     }
 
-    /// Glides to these knobs; the state carries on.
     pub fn set(&mut self, v: Vowels, rate: u32) {
         let target = targets(v, rate);
         if target == self.target {
             return;
         }
-        let frames = f64::from(self.glide);
+        let inv_frames = 1.0 / f64::from(self.glide);
         for ((s, t), n) in self.step.iter_mut().zip(&target).zip(&self.now) {
             for ((s, t), n) in s.iter_mut().zip(t).zip(n) {
-                *s = (t - n) / frames;
+                *s = (t - n) * inv_frames;
             }
         }
         (self.target, self.left, self.phase) = (target, self.glide, 0);
     }
 
-    /// Filters `io` (frames of `[left, right]`) in place: the sum of the
-    /// three bands.
-    pub fn process(&mut self, io: &mut [[f32; 2]]) {
-        let mut io = io;
+    pub fn process(&mut self, mut io: &mut [[f32; 2]]) {
         while self.left > 0 && !io.is_empty() {
             if self.phase == 0 {
-                // Every four frames, the coefficients at the step's end.
                 let n = self.left.min(4);
                 self.left -= n;
                 if self.left == 0 {
                     self.now = self.target;
                 } else {
+                    let nf = f64::from(n);
                     for (now, step) in self.now.iter_mut().zip(&self.step) {
                         for (x, s) in now.iter_mut().zip(step) {
-                            *x += s * f64::from(n);
+                            *x += s * nf;
                         }
                     }
                 }
                 for (b, now) in self.bands.iter_mut().zip(self.now) {
-                    b.retune(&band(now));
+                    b.retune(now);
                 }
                 self.phase = n;
             }
@@ -171,22 +190,55 @@ impl Formant {
             return;
         }
         let [b0, b1, b2] = &mut self.bands;
+        let (c0_b0, c0_a1, c0_a2) = (b0.b0, b0.a1, b0.a2);
+        let (c1_b0, c1_a1, c1_a2) = (b1.b0, b1.a1, b1.a2);
+        let (c2_b0, c2_a1, c2_a2) = (b2.b0, b2.a1, b2.a2);
+        let [[mut z0_1l, mut z0_2l], [mut z0_1r, mut z0_2r]] = b0.z;
+        let [[mut z1_1l, mut z1_2l], [mut z1_1r, mut z1_2r]] = b1.z;
+        let [[mut z2_1l, mut z2_2l], [mut z2_1r, mut z2_2r]] = b2.z;
         for frame in io {
             let (xl, xr) = (f64::from(frame[0]), f64::from(frame[1]));
-            let (l0, r0) = b0.tick_f64(xl, xr);
-            let (l1, r1) = b1.tick_f64(xl, xr);
-            let (l2, r2) = b2.tick_f64(xl, xr);
+
+            let b0xl = c0_b0.algebraic_mul(xl);
+            let b0xr = c0_b0.algebraic_mul(xr);
+            let l0 = b0xl + z0_1l;
+            let r0 = b0xr + z0_1r;
+            z0_1l = z0_2l - c0_a1.algebraic_mul(l0);
+            z0_1r = z0_2r - c0_a1.algebraic_mul(r0);
+            z0_2l = -b0xl - c0_a2.algebraic_mul(l0);
+            z0_2r = -b0xr - c0_a2.algebraic_mul(r0);
+
+            let b1xl = c1_b0.algebraic_mul(xl);
+            let b1xr = c1_b0.algebraic_mul(xr);
+            let l1 = b1xl + z1_1l;
+            let r1 = b1xr + z1_1r;
+            z1_1l = z1_2l - c1_a1.algebraic_mul(l1);
+            z1_1r = z1_2r - c1_a1.algebraic_mul(r1);
+            z1_2l = -b1xl - c1_a2.algebraic_mul(l1);
+            z1_2r = -b1xr - c1_a2.algebraic_mul(r1);
+
+            let b2xl = c2_b0.algebraic_mul(xl);
+            let b2xr = c2_b0.algebraic_mul(xr);
+            let l2 = b2xl + z2_1l;
+            let r2 = b2xr + z2_1r;
+            z2_1l = z2_2l - c2_a1.algebraic_mul(l2);
+            z2_1r = z2_2r - c2_a1.algebraic_mul(r2);
+            z2_2l = -b2xl - c2_a2.algebraic_mul(l2);
+            z2_2r = -b2xr - c2_a2.algebraic_mul(r2);
+
             frame[0] = (l0 + l1 + l2) as f32;
             frame[1] = (r0 + r1 + r2) as f32;
         }
-        b0.settle();
-        b1.settle();
-        b2.settle();
+        b0.z = [[z0_1l, z0_2l], [z0_1r, z0_2r]];
+        b1.z = [[z1_1l, z1_2l], [z1_1r, z1_2r]];
+        b2.z = [[z2_1l, z2_2l], [z2_1r, z2_2r]];
+        for b in &mut self.bands {
+            flush(b.z.as_flattened_mut());
+        }
     }
 
-    /// Whether its bands have rung out.
     #[must_use]
     pub fn is_silent(&self) -> bool {
-        self.bands.iter().all(Biquad::is_silent)
+        self.bands.iter().all(Band::is_silent)
     }
 }

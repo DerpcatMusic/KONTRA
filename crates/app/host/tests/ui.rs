@@ -355,6 +355,8 @@ fn an_attached_level_meter_shows_its_channel() {
             declare ui_level_meter $group
             attach_level_meter(get_ui_id($bus), -1, -1, 0, 2)
             attach_level_meter(get_ui_id($group), 0, -1, 1, 2)
+            declare ui_level_meter $last
+            attach_level_meter(get_ui_id($last), -1, -1, 0, 15)
         end on",
     );
     let meter = |name| match widget(&ui, name).kind {
@@ -362,14 +364,17 @@ fn an_attached_level_meter_shows_its_channel() {
         _ => panic!("{name} is no level meter"),
     };
     assert_eq!(
-        ["$left", "$right", "$idle", "$bus", "$group"].map(meter),
+        ["$left", "$right", "$idle", "$bus", "$group", "$last"].map(meter),
         [
             (Some(0), None),
             (Some(1), None),
             (None, None),
-            (Some(0), Some(2)),
+            // Kontakt instrument bus 2 maps to 0-based IR bus 3 (IR bus 0 = Main).
+            (Some(0), Some(3)),
             // A group's FX chain is no instrument bus: the output, for now.
             (Some(1), None),
+            // Kontakt's last instrument bus (15) still meters: IR bus 16.
+            (Some(0), Some(16)),
         ]
     );
 }
@@ -642,6 +647,7 @@ fn binding_param_knob_drives_engine_directly_without_script_vm() {
     let engine = Engine::new(Arc::new(plan), store.client(), 48_000);
     let (mut rack, mut audio) = Rack::new(48_000, store, 512);
     let part = Part {
+        editor_state: Default::default(),
         path: None,
         source: None,
         recall: kontra_engine::Recall::Restart,
@@ -656,6 +662,7 @@ fn binding_param_knob_drives_engine_directly_without_script_vm() {
         delays: None,
         view: None,
         sounds: Default::default(),
+        mixer: Default::default(),
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
         modified: false,

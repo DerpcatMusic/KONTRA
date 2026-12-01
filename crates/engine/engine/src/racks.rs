@@ -236,7 +236,8 @@ impl Engine {
             // Re-sync currently sounding voices in mutated groups so live notes
             // immediately run the updated per-voice effect chain.
             let plan = Arc::clone(&self.plan);
-            for i in 0..self.voices.len() {
+            let live_end = self.live_end.min(self.voices.len());
+            for i in 0..live_end {
                 let active_in_mutated = self
                     .voices
                     .get(i)
@@ -391,22 +392,27 @@ impl Engine {
             }
         }
         graph.clear(len);
-        if graph.has_group_inputs() {
-            for (gi, gmix) in self.group_mix.iter().enumerate() {
-                if let Some(slice) = gmix.get(..len) {
+        let has_group_inputs = graph.has_group_inputs();
+        if has_group_inputs {
+            for &gi in &self.dirty_groups {
+                if let Some(slice) = self.group_mix.get(gi).and_then(|m| m.get(..len)) {
                     graph.add_group_audio(u16::try_from(gi).unwrap_or(u16::MAX), slice);
                 }
             }
             if self.graph_redirected {
-                for (bi, bus) in self.buses.iter().enumerate() {
-                    if let Some(slice) = bus.mix.get(..len) {
+                for &bi in &self.dirty_buses {
+                    if let Some(slice) = self.buses.get(bi).and_then(|b| b.mix.get(..len)) {
                         graph.add_bus_audio(bi, slice);
                     }
                 }
             }
         }
-        for tap in &mut self.taps {
-            tap.fill([0.0; 2]);
+        for (tap, send) in self.taps.iter_mut().zip(self.sends.iter()) {
+            if send.active()
+                && let Some(slice) = tap.get_mut(..len)
+            {
+                slice.fill([0.0; 2]);
+            }
         }
         let live = Live {
             behaviour: &self.behaviour,
@@ -424,6 +430,30 @@ impl Engine {
         if let Some(active) = stems.get_mut(..count) {
             graph.process(len, self.tempo, Some(buses), active);
         }
+        // In bus-graph mode, `bus::run` may write into buses with active racks
+        // or incoming bus sends; mark them dirty so the next span clears them.
+        if !has_group_inputs {
+            for (bi, bus) in self.buses.iter().enumerate() {
+                if bus.rack.active() {
+                    crate::filters::mark_dirty(
+                        &mut self.bus_dirty_len,
+                        &mut self.dirty_buses,
+                        bi,
+                        len,
+                    );
+                }
+                for send in &bus.sends {
+                    if send.bus > bi {
+                        crate::filters::mark_dirty(
+                            &mut self.bus_dirty_len,
+                            &mut self.dirty_buses,
+                            send.bus,
+                            len,
+                        );
+                    }
+                }
+            }
+        }
         if let Some(main_span) = stems.first_mut() {
             if self.rack.active() || self.sends.iter().any(Rack::active) || self.main.active() {
                 let tempo = self.tempo;
@@ -431,10 +461,7 @@ impl Engine {
                 for (send, tap) in self.sends.iter_mut().zip(self.taps.iter_mut()) {
                     if let Some(tap) = tap.get_mut(..len).filter(|_| send.active()) {
                         send.process(tap, &mut [], tempo);
-                        for (o, t) in main_span.iter_mut().zip(tap.iter()) {
-                            o[0] += t[0];
-                            o[1] += t[1];
-                        }
+                        kontra_dsp::core::simd::mix_scaled_stereo(main_span, tap, 1.0, 1.0);
                     }
                 }
                 self.main.process(main_span, &mut [], tempo);

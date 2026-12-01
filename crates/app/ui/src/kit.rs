@@ -1,7 +1,4 @@
-//! The components every view is built from, each written once. They take
-//! the [`Ui`], an id and the value they show, and return the element and
-//! whether the user acted on it this frame. Hover and press ease through
-//! morf's springs; a value never does: a control draws this frame's value.
+//! Shared UI primitives: flat controls, sliders, wedge level, popups, and sheets.
 
 use std::ops::RangeInclusive;
 
@@ -15,10 +12,11 @@ use crate::theme::{
     secondary,
 };
 
-/// The states every flat control shares: the pointing hand, a faint lift on
-/// hover, a deeper one pressed, a 1 px ring for keyboard focus. No easing:
-/// a node's paint carries its value too (a latch set, a button on), and a
-/// value shows the frame it changes.
+pub const WEDGE_TOP_DB: f64 = 6.;
+pub const WEDGE_FLOOR_DB: f64 = -60.;
+const WEDGE_STEP: f64 = 0.025;
+
+/// Shared flat-control states: hand cursor, hover/press lifts, 1 px focus ring.
 pub fn interactive(el: El) -> El {
     el.cursor(Cursor::Hand)
         .on(State::Hover, |s| s.fill(lift(1)))
@@ -36,7 +34,23 @@ fn ink(on: bool) -> Fill {
     }
 }
 
-/// A word that does something. `on` holds it raised with ink text.
+fn sync_open(open: &mut Option<String>, id: &str, shown: bool) {
+    if shown {
+        *open = Some(id.to_owned());
+    } else if open.as_deref() == Some(id) {
+        *open = None;
+    }
+}
+
+fn base_overlay() -> Overlay<'static> {
+    Overlay::default()
+        .area(Area::Bottom)
+        .fallback(Area::Top)
+        .gap(0.)
+        .frame(&popup_frame)
+}
+
+/// A word button; `on` holds it raised with ink text.
 pub fn button(ui: &mut Ui, id: impl Into<Id>, label: &str, on: bool) -> Response {
     let id: Id = id.into();
     let changed = ui.get(id.clone()).activated();
@@ -63,13 +77,11 @@ pub fn button(ui: &mut Ui, id: impl Into<Id>, label: &str, on: bool) -> Response
     }
 }
 
-/// A square icon that does something; `name` is its tooltip. `on` holds it
-/// raised, like a set switch.
+/// A square icon button; `name` is its tooltip (omitted when empty).
 pub fn icon_button(ui: &mut Ui, id: impl Into<Id>, icon: Icon, name: &str, on: bool) -> Response {
     let id: Id = id.into();
     let changed = ui.get(id.clone()).activated();
     let lit = on || ui.state(id.clone()).hover > 0.5;
-    // Warnings are the one amber on screen.
     let tint = if icon == Icon::Warning {
         Fill::from(Role::Warning)
     } else {
@@ -82,7 +94,6 @@ pub fn icon_button(ui: &mut Ui, id: impl Into<Id>, icon: Icon, name: &str, on: b
         .focusable()
         .a11y(A11y::Button)
         .named(name.to_owned())
-        // No name, no tip: a menu's button while its menu is open.
         .when(!name.is_empty(), |e| e.tip(name.to_owned()))
         .id(id);
     Response {
@@ -91,8 +102,7 @@ pub fn icon_button(ui: &mut Ui, id: impl Into<Id>, icon: Icon, name: &str, on: b
     }
 }
 
-/// A view switch: ink with an accent underline when current. The underline
-/// eases in, so a switch reads as one motion.
+/// A view switch with an eased accent underline when current.
 pub fn tab(ui: &mut Ui, id: impl Into<Id>, label: &str, current: bool) -> Response {
     let id: Id = id.into();
     let changed = ui.get(id.clone()).activated();
@@ -124,8 +134,7 @@ pub fn tab(ui: &mut Ui, id: impl Into<Id>, label: &str, current: bool) -> Respon
     }
 }
 
-/// A small word that latches: Solo, Mute, a filter. Set, it is raised and
-/// inked; clear, a dim word on a faint field. `name` is its tooltip.
+/// A small toggle latch (Solo, Mute, filters).
 pub fn latch(ui: &mut Ui, id: impl Into<Id>, label: &str, name: &str, on: bool) -> Response {
     let id: Id = id.into();
     let changed = ui.get(id.clone()).activated();
@@ -153,9 +162,7 @@ pub fn latch(ui: &mut Ui, id: impl Into<Id>, label: &str, name: &str, on: bool) 
     }
 }
 
-/// A dial: a vertical drag sweeps `range`, a double click puts back
-/// `default`. It shows no words; `name` and `readout` are its tooltip, so a
-/// strip of them stays quiet until asked. MORF's K knob (shared with KURV), quiet.
+/// A quiet MORF K-knob.
 pub fn knob(
     ui: &mut Ui,
     id: impl Into<Id>,
@@ -178,12 +185,7 @@ pub fn knob(
     }
 }
 
-/// A slider `size` big, vertical when taller than wide: a drag anywhere on
-/// it sweeps `range`, the arrow keys step it, a double click puts back
-/// `default`. A hairline rail, lit from the start, or from the middle with a
-/// tick there for a range centred on 0 (pan), and a block thumb. `name` is
-/// its tooltip. KONTRA's own slider as of v0.6.20, drawn at this frame's
-/// value with no glide.
+/// A flat slider (vertical when taller than wide) with optional center tick.
 pub fn slider(
     ui: &mut Ui,
     id: impl Into<Id>,
@@ -210,8 +212,6 @@ pub fn slider(
     let from: f64 = if lo == -hi { 0.5 } else { 0. };
     let hover = ui.state(id.clone()).hover as f32;
     let el = canvas(move |s| {
-        let rect = rect_path;
-        // Along the travel: 0 at the start (left, or bottom), 1 at the end.
         let (len, mid) = if vertical {
             (s.height - 4., s.width / 2.)
         } else {
@@ -221,9 +221,9 @@ pub fn slider(
         let bar = |a: f64, b: f64, half: f64| {
             let (a, b) = (pos(a).min(pos(b)), pos(a).max(pos(b)));
             if vertical {
-                rect(mid - half, a, mid + half, b)
+                rect_path(mid - half, a, mid + half, b)
             } else {
-                rect(a, mid - half, b, mid + half)
+                rect_path(a, mid - half, b, mid + half)
             }
         };
         let lit = Fill::from(Color::oklch(0.78 + 0.1 * hover, 0., 0.));
@@ -240,9 +240,9 @@ pub fn slider(
         let x = pos(t);
         draw.push(Draw::fill(
             if vertical {
-                rect(mid - 5., x - 2., mid + 5., x + 2.)
+                rect_path(mid - 5., x - 2., mid + 5., x + 2.)
             } else {
-                rect(x - 2., mid - 5., x + 2., mid + 5.)
+                rect_path(x - 2., mid - 5., x + 2., mid + 5.)
             },
             Fill::from(Color::oklch(0.85, 0., 0.)),
         ));
@@ -267,18 +267,12 @@ pub fn slider(
     }
 }
 
-/// The loudest a [`wedge`] goes, in dB: its end is twice the amplitude of
-/// 0 dB, VLC's 200 %.
-pub const WEDGE_TOP_DB: f64 = 6.;
-/// The quietest a [`wedge`] reads as a level; below it is silence.
-pub const WEDGE_FLOOR_DB: f64 = -60.;
-
-/// Where `db` sits along a [`wedge`], 0..1, by amplitude: 0 dB is the middle.
+/// Where `db` sits along a [`wedge`], 0..1, by amplitude (0 dB = 0.5).
 pub fn wedge_at(db: f64) -> f64 {
     if db <= WEDGE_FLOOR_DB {
         0.
     } else {
-        (10f64.powf((db - WEDGE_TOP_DB) / 20.)).clamp(0., 1.)
+        10f64.powf((db - WEDGE_TOP_DB) / 20.).clamp(0., 1.)
     }
 }
 
@@ -291,7 +285,7 @@ pub fn wedge_db(t: f64) -> f64 {
     }
 }
 
-/// A level for a [`wedge`]'s readout: its share of 0 dB, and dB.
+/// A level for a [`wedge`]'s readout.
 pub fn wedge_text(db: f64) -> String {
     let percent = (wedge_at(db) * 200.).round();
     if db <= WEDGE_FLOOR_DB {
@@ -301,10 +295,7 @@ pub fn wedge_text(db: f64) -> String {
     }
 }
 
-/// A master level VLC's way: a wedge rising left to right, filled from the
-/// left up to the level, lit past 100 %. A press or drag sets the level
-/// under the pointer, the wheel and arrow keys step it 5 %, a double click
-/// puts back 0 dB. `db` runs [`WEDGE_FLOOR_DB`]..[`WEDGE_TOP_DB`].
+/// A VLC-style master volume wedge (`WEDGE_FLOOR_DB..=WEDGE_TOP_DB`).
 pub fn wedge(
     ui: &mut Ui,
     id: impl Into<Id>,
@@ -316,8 +307,6 @@ pub fn wedge(
     let before = *db;
     let mut t = wedge_at(*db);
     let set = t;
-    // The press and each move set the level under the pointer; a still
-    // hold rewrites nothing, so a double click's 0 dB stays put.
     let r = ui.get(id.clone());
     if (r.pressed || (r.held && r.drag_delta != Vec2::ZERO))
         && let Some(p) = ui.local(id.clone())
@@ -325,14 +314,11 @@ pub fn wedge(
         t = (p.x / w).clamp(0., 1.);
     }
     if let Some(turn) = ui.wheel(id.clone()) {
-        // Wheel up is a negative y: louder.
         t = (t - turn.y.signum() * WEDGE_STEP).clamp(0., 1.);
     }
     let keyed = t;
     if morf::widgets::stepped(ui, id.as_str(), &mut t, &(0.0..=1.0)) {
         let moved = t - keyed;
-        // An arrow's step is finer than the grid: go to the next grid point
-        // its way, even from off the grid. Home/End/Page land on the grid.
         let k = keyed / WEDGE_STEP;
         t = if moved.abs() < WEDGE_STEP {
             let next = if moved > 0. {
@@ -348,7 +334,6 @@ pub fn wedge(
     if t != set {
         *db = wedge_db(t);
     }
-    // A screen reader's set/increment/decrement arrives in dB.
     if let Some(v) = ui.requested_value(id.clone()) {
         *db = v.clamp(WEDGE_FLOOR_DB, WEDGE_TOP_DB);
         t = wedge_at(*db);
@@ -360,7 +345,6 @@ pub fn wedge(
     let hover = ui.state(id.clone()).hover as f32;
     let el = canvas(move |s| {
         let (w, h) = (s.width, s.height);
-        // The wedge's height at `x`: nothing at the left, all of it at the right.
         let part = |a: f64, b: f64| {
             let (a, b) = (a * w, b * w);
             Path::polyline(
@@ -399,11 +383,253 @@ pub fn wedge(
     }
 }
 
-/// A [`wedge`]'s wheel and key step along it: 5 % of its 200 %.
-const WEDGE_STEP: f64 = 0.025;
+/// Classic KONTRA two-triangle stereo panner: opposing left and right wedges
+/// meeting at the centre, filling outward from centre to the current pan
+/// (`-1..=1`). Click, drag or arrow keys move it; double-click centres.
+pub fn pan_wedges(
+    ui: &mut Ui,
+    id: impl Into<Id>,
+    name: &str,
+    readout: &str,
+    pan: &mut f64,
+    (w, h): (f64, f64),
+) -> Response {
+    let id: Id = id.into();
+    let before = *pan;
+    let r = ui.get(id.clone());
+    if (r.pressed || (r.held && r.drag_delta != Vec2::ZERO))
+        && let Some(p) = ui.local(id.clone())
+        && w > 0.
+    {
+        *pan = ((p.x / w) * 2. - 1.).clamp(-1., 1.);
+    }
+    morf::widgets::stepped(ui, id.as_str(), pan, &(-1.0..=1.0));
+    if let Some(v) = ui.requested_value(id.clone()) {
+        *pan = v.clamp(-1., 1.);
+    }
+    if ui.double_click(id.clone()) {
+        *pan = 0.;
+    }
+    let val = pan.clamp(-1., 1.);
+    let hover = ui.state(id.clone()).hover as f32;
+    let el = canvas(move |s| {
+        let (w, h) = (s.width, s.height);
+        let mid = w * 0.5;
+        let gap = 1.;
+        let l_end = (mid - gap * 0.5).max(0.);
+        let r_start = (mid + gap * 0.5).min(w);
+        // Opposing wedges: full height at the outer edges, tapering to a point at centre.
+        let left_y = |x: f64| {
+            let u = if l_end > 0. { (l_end - x) / l_end } else { 0. };
+            h * (1. - u.clamp(0., 1.))
+        };
+        let right_y = |x: f64| {
+            let span = (w - r_start).max(1.);
+            let u = (x - r_start) / span;
+            h * (1. - u.clamp(0., 1.))
+        };
+        let trap = |x0: f64, x1: f64, y0: f64, y1: f64| {
+            Path::polyline(
+                [
+                    Point::new(x0, h),
+                    Point::new(x1, h),
+                    Point::new(x1, y1),
+                    Point::new(x0, y0),
+                ],
+                true,
+            )
+        };
+        let track = lift(3);
+        let lit = Fill::from(Color::oklch(0.80 + 0.08 * hover, 0., 0.));
+        let mut draw = vec![
+            Draw::fill(trap(0., l_end, left_y(0.), left_y(l_end)), track.clone()),
+            Draw::fill(trap(r_start, w, right_y(r_start), right_y(w)), track),
+        ];
+        if val < -0.005 {
+            let x = (l_end * (1. + val)).clamp(0., l_end);
+            draw.push(Draw::fill(trap(x, l_end, left_y(x), left_y(l_end)), lit));
+            draw.push(Draw::fill(
+                rect_path(x - 0.75, left_y(x), x + 0.75, h),
+                Fill::from(Color::oklch(0.92, 0., 0.)),
+            ));
+        } else if val > 0.005 {
+            let x = (r_start + (w - r_start) * val).clamp(r_start, w);
+            draw.push(Draw::fill(
+                trap(r_start, x, right_y(r_start), right_y(x)),
+                lit,
+            ));
+            draw.push(Draw::fill(
+                rect_path(x - 0.75, right_y(x), x + 0.75, h),
+                Fill::from(Color::oklch(0.92, 0., 0.)),
+            ));
+        } else {
+            draw.push(Draw::fill(
+                rect_path(mid - 0.75, h * 0.25, mid + 0.75, h),
+                Fill::from(Color::oklch(0.86, 0., 0.)),
+            ));
+        }
+        draw
+    })
+    .w(w)
+    .h(h)
+    .shrink(0)
+    .cursor(Cursor::Hand)
+    .focusable()
+    .a11y(A11y::Slider {
+        value: *pan,
+        min: -1.,
+        max: 1.,
+    })
+    .named(name.to_owned())
+    .tip(format!("{name} {readout} · double-click to centre"))
+    .id(id);
+    Response {
+        el,
+        changed: *pan != before,
+    }
+}
 
-/// A number with its icon that a horizontal drag nudges and a double click
-/// resets, for values set once and left: a part's tune.
+/// Integrated stereo dB meter and vertical fader: dual L/R bars painted on a
+/// fixed green→amber→red dB gradient inside a recessed well, with the fader
+/// handle riding directly over the meter. Dragging sweeps `range`, arrow keys
+/// step it, and double-click resets to `default`.
+#[allow(clippy::too_many_arguments)]
+pub fn fader_meter(
+    ui: &mut Ui,
+    id: impl Into<Id>,
+    name: &str,
+    readout: &str,
+    db: &mut f64,
+    range: RangeInclusive<f64>,
+    default: f64,
+    peaks: [f32; 2],
+    (w, h): (f64, f64),
+) -> Response {
+    let id: Id = id.into();
+    let before = *db;
+    ui.drag(id.clone(), db, range.clone(), h.max(CONTROL * 2.), true);
+    morf::widgets::stepped(ui, id.as_str(), db, &range);
+    if ui.double_click(id.clone()) {
+        *db = default;
+    }
+    let (lo, hi) = (*range.start(), *range.end());
+    let span = (hi - lo).max(1.);
+    let norm = |v_db: f64| ((v_db - lo) / span).clamp(0., 1.);
+    let fader_t = norm(*db);
+    let peak_t = peaks.map(|p| {
+        if p <= 1e-4 {
+            0.
+        } else {
+            norm(20. * f64::from(p).log10())
+        }
+    });
+    let zero_t = norm(0.);
+    let ticks_t = [-12., -24., -48.].map(norm);
+    let hover = ui.state(id.clone()).hover as f32;
+    let el = canvas(move |s| {
+        let (w, h) = (s.width, s.height);
+        let pad = 2.;
+        let gap = 1.5;
+        let inner_h = (h - pad * 2.).max(1.);
+        let y_at = |t: f64| pad + inner_h * (1. - t.clamp(0., 1.));
+        let inner_w = (w - pad * 2. - gap).max(2.);
+        let bar_w = inner_w * 0.5;
+        let lx0 = pad;
+        let lx1 = pad + bar_w;
+        let rx0 = lx1 + gap;
+        let rx1 = w - pad;
+
+        // Top-to-bottom fixed dB gradient locked to the full meter height:
+        // +12 dB red -> 0 dB amber -> -12 dB lime -> -24..-60 dB studio green.
+        let clip_stop = (1. - zero_t).clamp(0.05, 0.45) as f32;
+        let grad = Fill::from(Gradient::linear(
+            180.,
+            [
+                (0.0, Color::oklch(0.60, 0.22, 24.)),
+                ((clip_stop - 0.02).max(0.02), Color::oklch(0.64, 0.21, 28.)),
+                (clip_stop, Color::oklch(0.78, 0.17, 78.)),
+                ((clip_stop + 0.14).min(0.65), Color::oklch(0.76, 0.16, 120.)),
+                (0.62, Color::oklch(0.68, 0.16, 146.)),
+                (1.0, Color::oklch(0.54, 0.13, 154.)),
+            ],
+        ));
+
+        let mut draw = vec![
+            // Recessed meter well.
+            Draw::fill(rect_path(0., 0., w, h), Role::Field),
+        ];
+
+        // Dual L/R full-height gradient bars masked above each channel's peak so
+        // the colour scale stays anchored to physical dB (never squashed to bar height).
+        let cover = Role::Field.alpha(0.86);
+        for ((x0, x1), pt) in [((lx0, lx1), peak_t[0]), ((rx0, rx1), peak_t[1])] {
+            draw.push(Draw::fill(rect_path(x0, pad, x1, h - pad), grad.clone()));
+            let py = y_at(pt);
+            if py > pad {
+                draw.push(Draw::fill(rect_path(x0, pad, x1, py), cover.clone()));
+            }
+        }
+
+        // Subtle fader-level sheen below the handle so fader positions read on silent channels.
+        let fy = y_at(fader_t);
+        draw.push(Draw::fill(
+            rect_path(pad, fy, w - pad, h - pad),
+            Role::Ink.alpha(0.06),
+        ));
+
+        // dB scale ticks (-48, -24, -12) and brighter 0 dB unity reference.
+        for t in ticks_t {
+            let ty = y_at(t);
+            draw.push(Draw::fill(
+                rect_path(pad, ty - 0.5, w - pad, ty + 0.5),
+                Role::Ink.alpha(0.14),
+            ));
+        }
+        let zy = y_at(zero_t);
+        draw.push(Draw::fill(
+            rect_path(pad, zy - 0.5, w - pad, zy + 0.5),
+            Role::Ink.alpha(0.32),
+        ));
+
+        // Sleek horizontal fader handle riding inside the meter.
+        let cap_half = 3.5;
+        let cy = fy.clamp(pad + cap_half, h - pad - cap_half);
+        draw.push(Draw::fill(
+            rect_path(1., cy - cap_half - 1., w - 1., cy + cap_half + 1.),
+            Role::Background.alpha(0.85),
+        ));
+        draw.push(Draw::fill(
+            rect_path(1.5, cy - cap_half, w - 1.5, cy + cap_half),
+            Fill::from(Color::oklch(0.36 + 0.09 * hover, 0., 0.)),
+        ));
+        draw.push(Draw::fill(
+            rect_path(2., cy - 0.75, w - 2., cy + 0.75),
+            Fill::from(Color::oklch(0.92, 0., 0.)),
+        ));
+        draw
+    })
+    .w(w)
+    .h(h)
+    .stroke(Role::Ink.alpha(0.16))
+    .stroke_width(HAIR)
+    .shrink(0)
+    .cursor(Cursor::Hand)
+    .focusable()
+    .a11y(A11y::Slider {
+        value: *db,
+        min: lo,
+        max: hi,
+    })
+    .named(name.to_owned())
+    .tip(format!("{name} {readout} · double-click for 0.0 dB"))
+    .id(id);
+    Response {
+        el,
+        changed: *db != before,
+    }
+}
+
+/// A horizontal-drag numeric readout with icon and double-click reset.
 pub fn nudge(
     ui: &mut Ui,
     id: impl Into<Id>,
@@ -443,13 +669,11 @@ pub fn nudge(
     }
 }
 
-/// A one-line field with a dim `hint` while empty, a search glyph, and a
-/// clear button while it holds text.
+/// A one-line search field with placeholder hint, search glyph, and clear button.
 pub fn field(ui: &mut Ui, id: impl Into<Id>, hint: &str, value: &mut String) -> Response<TextEdit> {
     let id: Id = id.into();
     let clear_id = format!("{}-clear", id.as_str());
-    let cleared = !value.is_empty() && ui.get(clear_id.as_str()).activated();
-    if cleared {
+    if !value.is_empty() && ui.get(clear_id.as_str()).activated() {
         value.clear();
     }
     let empty = value.is_empty();
@@ -462,25 +686,19 @@ pub fn field(ui: &mut Ui, id: impl Into<Id>, hint: &str, value: &mut String) -> 
             .named(hint.to_owned()),
     ];
     if empty {
-        let hint = caption(hint.to_owned()).fill(secondary()).lines(1);
         body_layers.push(
-            row![hint]
+            row![caption(hint.to_owned()).fill(secondary()).lines(1)]
                 .align(Align::Center)
                 .pad((TIGHT * 2., 0.))
                 .h(Len::Pct(100.)),
         );
     }
-    let search_ink = if empty {
-        secondary()
-    } else {
-        Fill::from(Role::Ink)
-    };
     let mut parts = vec![
-        glyph(Icon::Search, TEXT, search_ink),
+        glyph(Icon::Search, TEXT, ink(!empty)),
         stack(body_layers).grow(1).min_w(0),
     ];
     if !empty {
-        let clear = interactive(
+        parts.push(interactive(
             stack![glyph(Icon::Close, SMALL, secondary()).centered()]
                 .square(CONTROL - TIGHT)
                 .shrink(0)
@@ -489,8 +707,7 @@ pub fn field(ui: &mut Ui, id: impl Into<Id>, hint: &str, value: &mut String) -> 
                 .named("Clear search")
                 .tip("Clear search")
                 .id(clear_id),
-        );
-        parts.push(clear);
+        ));
     }
     let el = row(parts)
         .align(Align::Center)
@@ -503,8 +720,7 @@ pub fn field(ui: &mut Ui, id: impl Into<Id>, hint: &str, value: &mut String) -> 
     }
 }
 
-/// A list row: `label` ellipsized, `detail` dim on the right, `mark` a
-/// colour edge on the left. Selected rows are raised.
+/// A list row with optional left colour mark, ellipsized label, and dim detail.
 pub fn list_row(
     ui: &mut Ui,
     id: impl Into<Id>,
@@ -547,62 +763,39 @@ pub fn list_row(
     }
 }
 
-/// KONTRA's look on MORF's overlays: a lifted, hairlined float of flat rows,
-/// a grid of cells when `columns` is above one. The width fits the longest
-/// of `items`: a list within 16 to 32 em so a long preset name reads whole,
-/// a grid's cells each as wide as its longest pick.
 fn overlay(items: &[&str], columns: usize) -> Overlay<'static> {
     let longest = items.iter().map(|i| i.chars().count()).max().unwrap_or(0) as f64;
     let wide = match columns {
         1 => (longest * TEXT * 0.6 + SPACE * 2.).clamp(TEXT * 16., TEXT * 32.),
         n => (longest * TEXT * 0.75 + SPACE * 3.).max(TEXT * 3.) * n as f64,
     };
-    Overlay::default()
-        .area(Area::Bottom)
-        .fallback(Area::Top)
-        .gap(0.)
-        .frame(&popup_frame)
+    base_overlay()
         .row(if columns == 1 { &list_face } else { &cell_face })
         .row_h(CONTROL + 1.)
         .min_w(wide)
         .columns(columns)
 }
 
-/// A menu row: the label to the menu's edge, the current pick raised.
+fn menu_row_body(r: MenuRow<'_>) -> El {
+    row![
+        body(r.label.to_owned())
+            .text_size(TEXT)
+            .fill(ink(r.selected))
+            .lines(1)
+            .min_w(0)
+    ]
+    .when(r.selected, |e| e.fill(Role::Raised))
+}
+
 fn list_face(r: MenuRow<'_>) -> El {
-    interactive(
-        row![
-            body(r.label.to_owned())
-                .text_size(TEXT)
-                .fill(ink(r.selected))
-                .lines(1)
-                .min_w(0)
-        ]
-        .center_y()
-        .pad(edges(0., SPACE, 0., SPACE))
-        .when(r.selected, |e| e.fill(Role::Raised)),
-    )
+    interactive(menu_row_body(r).center_y().pad(edges(0., SPACE, 0., SPACE)))
 }
 
-/// A grid cell: the label centred, the current pick raised.
 fn cell_face(r: MenuRow<'_>) -> El {
-    interactive(
-        row![
-            body(r.label.to_owned())
-                .text_size(TEXT)
-                .fill(ink(r.selected))
-                .lines(1)
-                .min_w(0)
-        ]
-        .center()
-        .when(r.selected, |e| e.fill(Role::Raised)),
-    )
+    interactive(menu_row_body(r).center())
 }
 
-/// A popup menu of `items` under the element `id` names, `columns` to a
-/// row (one for words, more for a grid of short picks); the index picked.
-/// `current` is raised. The caller opens it with [`toggle`]; Down on `id`
-/// enters it.
+/// A popup menu of `items` under `id`, `columns` per row.
 pub fn menu(
     ui: &mut Ui,
     id: &str,
@@ -623,9 +816,7 @@ pub fn menu(
     }
 }
 
-/// Opens or closes the popup `id` names on `hit`, and closes it on a click
-/// away or Escape (seen whatever holds the focus, as a sheet sees it);
-/// whether it is open. `open` holds the one open popup.
+/// Opens/closes popup `id` on `hit`, dismissing on click away or Escape.
 pub fn toggle(ui: &Ui, open: &mut Option<String>, id: &str, hit: bool) -> bool {
     let was = open.as_deref() == Some(id);
     if hit {
@@ -639,10 +830,7 @@ pub fn toggle(ui: &Ui, open: &mut Option<String>, id: &str, hit: bool) -> bool {
     open.as_deref() == Some(id)
 }
 
-/// A dropdown: `icon` and the current `label` with a drop arrow; clicked,
-/// it floats `items` under itself, a grid when they are many and short. The
-/// index picked comes back, and the pick closes it. `name` is its tooltip.
-/// `open` holds the one open popup.
+/// A dropdown button that floats `items` (as a 4-column grid when many & short).
 pub fn dropdown(
     ui: &mut Ui,
     open: &mut Option<String>,
@@ -658,44 +846,37 @@ pub fn dropdown(
     if !label.is_empty() {
         face.push(caption(label.to_owned()).fill(Role::Ink).lines(1));
     }
-    // Vector chevron: KONTRA bundles no icon font, so MORF's `chooser` symbol
-    // would shape as `.notdef` tofu boxes.
-    let arrow = glyph(if shown { Icon::Up } else { Icon::Down }, SMALL * 0.9, tint);
-    face.push(arrow);
-    let face = row(face)
-        .gap(TIGHT)
-        .align(Align::Center)
-        .pad((TIGHT * 1.5, 0))
-        .h(CONTROL * 0.9)
-        .shrink(0)
-        .stroke(if shown {
-            hairline()
-        } else {
-            Role::Ink.alpha(0.)
-        })
-        .stroke_width(HAIR);
-    // The pointer rests on the button it opened: its tip would float over
-    // the menu.
-    let face = interactive(face).when(!shown, |e| e.tip(name.to_owned()));
+    face.push(glyph(
+        if shown { Icon::Up } else { Icon::Down },
+        SMALL * 0.9,
+        tint,
+    ));
+    let face = interactive(
+        row(face)
+            .gap(TIGHT)
+            .align(Align::Center)
+            .pad((TIGHT * 1.5, 0))
+            .h(CONTROL * 0.9)
+            .shrink(0)
+            .stroke(if shown {
+                hairline()
+            } else {
+                Role::Ink.alpha(0.)
+            })
+            .stroke_width(HAIR),
+    )
+    .when(!shown, |e| e.tip(name.to_owned()));
     let grid = items.len() > 8 && items.iter().all(|i| i.chars().count() <= 4);
     let d = overlay(items, if grid { 4 } else { 1 })
         .dropdown(ui, id, name, face, &mut shown, items, current);
-    if shown {
-        *open = Some(id.to_owned());
-    } else if open.as_deref() == Some(id) {
-        *open = None;
-    }
+    sync_open(open, id, shown);
     Response {
         el: d.el,
         changed: d.changed,
     }
 }
 
-/// An icon button opening a menu of titled sections, each `(title, items,
-/// current)`; returns `(section, item)` picked. It stays open across picks so
-/// several sections can be set at once; a click away or Escape closes it.
-/// `active` raises the face while a non-default pick is set. The rows are
-/// `"{id}/{section}/{item}"`.
+/// An icon button opening a multi-section menu; returns `(section, item)` picked.
 pub fn sectioned_menu(
     ui: &mut Ui,
     open: &mut Option<String>,
@@ -744,38 +925,29 @@ pub fn sectioned_menu(
         .max()
         .unwrap_or(0);
     let width = longest as f64 * TEXT * 0.6 + SPACE * 4.;
-    let pop = Overlay::default()
-        .area(Area::Bottom)
-        .fallback(Area::Top)
-        .gap(0.)
-        .frame(&popup_frame)
-        .popover(
-            ui,
-            format!("{id}/menu"),
-            id,
-            &mut shown,
-            col(body)
-                .w(width)
-                .scroll()
-                .max_size((width, TEXT * 24.))
-                .id(format!("{id}/scroll")),
-        );
-    let tint = ink(active || shown);
-    let face = stack![glyph(icon, TEXT + TIGHT, tint).centered()]
-        .square(CONTROL)
-        .shrink(0)
-        .when(active, |e| e.fill(Role::Raised))
-        .focusable()
-        .a11y(A11y::Button)
-        .named(name.to_owned())
-        .when(!shown, |e| e.tip(name.to_owned()))
-        .id(id.to_owned());
-    if shown {
-        *open = Some(id.to_owned());
-    } else if open.as_deref() == Some(id) {
-        *open = None;
-    }
-    let face = interactive(face);
+    let pop = base_overlay().popover(
+        ui,
+        format!("{id}/menu"),
+        id,
+        &mut shown,
+        col(body)
+            .w(width)
+            .scroll()
+            .max_size((width, TEXT * 24.))
+            .id(format!("{id}/scroll")),
+    );
+    let face = interactive(
+        stack![glyph(icon, TEXT + TIGHT, ink(active || shown)).centered()]
+            .square(CONTROL)
+            .shrink(0)
+            .when(active, |e| e.fill(Role::Raised))
+            .focusable()
+            .a11y(A11y::Button)
+            .named(name.to_owned())
+            .when(!shown, |e| e.tip(name.to_owned()))
+            .id(id.to_owned()),
+    );
+    sync_open(open, id, shown);
     Response {
         el: match pop {
             Some(pop) => stack![face, pop],
@@ -785,8 +957,6 @@ pub fn sectioned_menu(
     }
 }
 
-/// A float's frame: lifted and hairlined. It opens and closes on the next
-/// frame, with no slide or fade.
 fn popup_frame(content: El) -> El {
     content
         .fill(lift(2))
@@ -795,9 +965,7 @@ fn popup_frame(content: El) -> El {
         .pad(TIGHT)
 }
 
-/// `content` floated over everything, pinned under the element `anchor`
-/// names. It keeps the wheel from what lies under it (a knob, the rack) while
-/// preserving `content`'s own identity, padding, and scroll container.
+/// Floats `content` pinned under `anchor`, capturing wheel events.
 pub fn popup(anchor: &str, content: El) -> El {
     popup_frame(col![content])
         .captures_wheel()
@@ -810,13 +978,9 @@ pub fn popup(anchor: &str, content: El) -> El {
         .id(format!("{anchor}-popup"))
 }
 
-/// A panel opened on demand over the view: a title, a close button, then
-/// `content`. Like a popup it keeps the wheel from what lies under it.
-/// Returns whether it was closed this frame.
+/// A modal sheet with title, close button, and Escape dismissal.
 pub fn sheet(ui: &mut Ui, id: &str, title_text: &str, content: El) -> Response {
     let close = icon_button(ui, format!("{id}-close"), Icon::Close, "Close", false);
-    // MORF drops focus on Escape before it hands the keys out, so only the
-    // whole stream sees it: the sheet's own `keys` never would.
     let closed = close.changed || ui.shortcuts().iter().any(|k| k.key == Key::Escape);
     let el = col![
         row![section(title_text), spacer(), close.el].align(Align::Center),

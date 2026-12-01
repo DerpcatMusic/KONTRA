@@ -40,18 +40,17 @@ Caches are accelerators, not test evidence or release artifacts.
 
 ## Releases
 
-`.github/workflows/release.yml` runs once a day and on demand. A scheduled
-run that finds nothing new in what ships (everything outside `docs/`,
-`website/`, `tools/` and Markdown) since the last release tag stops there.
-Otherwise it:
+`.github/workflows/release.yml` runs when `plugin/Cargo.toml` changes on
+`main`, and on demand. If the version it names already has a release, it
+stops there. Otherwise it:
 
 1. runs the full verification (`v3-verify.yml`) on the commit;
 2. builds the CLAP and VST3 bundles for Linux, Windows and both macOS
-   architectures, stamped with the release's version;
+   architectures;
 3. composes, signs and notarizes the universal macOS installer;
-4. tags the commit `vX.Y.Z` (`tools/version.py next`) and publishes the
-   release with notes from the merged pull requests
-   (`tools/release/notes.py`).
+4. tags the commit `vX.Y.Z` (`tools/version.py current`) and publishes the
+   release with that version's `CHANGELOG.md` section as its notes
+   (`tools/version.py notes`).
 
 Releases stay published. Download names are stable, so
 `releases/latest/download/<name>` always serves the newest. No pull request

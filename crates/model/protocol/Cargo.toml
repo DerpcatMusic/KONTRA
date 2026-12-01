@@ -10,3 +10,5 @@ workspace = true
 
 [dependencies]
 crossbeam-queue.workspace = true
+serde.workspace = true
+toml.workspace = true

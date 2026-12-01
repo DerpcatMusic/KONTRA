@@ -12,14 +12,108 @@
 
 use std::sync::Arc;
 
+use kontra_dsp::core::eq::{Bell, Biquad, Side, bell, process_cascade, shelf};
 use kontra_dsp::delay::{Comb, line_frames};
 use kontra_dsp::drive::{ColorSat, Core, Crush, Outer, Overdrive};
 use kontra_dsp::dynamics::Compressor;
-use kontra_dsp::filter::{Clocked, ClockedShape, Formant, SpectralMorph, Svf, Wah};
+use kontra_dsp::filter::{
+    Clocked, ClockedShape, Formant, PassBank, PassBankSettings, SpectralMorph, Svf, Wah,
+};
 use kontra_effects::processors::{
     color_sat, compressor, reduction, shaper, spectral_morph, voicing, wah,
 };
-use kontra_effects::summed::{VoiceEq, shape, vowels};
+use kontra_effects::summed::{shape, vowels};
+
+fn eq_band(b: &ir::Bell, rate: u32) -> Biquad {
+    match b.shape {
+        ir::Shape::Peak => bell(
+            Bell {
+                hz: b.hz,
+                q: b.q,
+                gain_db: b.gain_db,
+            },
+            rate,
+        ),
+        ir::Shape::LowShelf => shelf(b.hz, b.gain_db, b.q, Side::Low, rate),
+        ir::Shape::HighShelf => shelf(b.hz, b.gain_db, b.q, Side::High, rate),
+    }
+}
+
+fn eq_pass_settings(hp_hz: Option<f32>, lp_hz: Option<f32>) -> PassBankSettings {
+    PassBankSettings {
+        hp_on: hp_hz.is_some(),
+        hp_hz: hp_hz.unwrap_or(20.0),
+        lp_on: lp_hz.is_some(),
+        lp_hz: lp_hz.unwrap_or(20_000.0),
+    }
+}
+
+/// Fast per-voice 4-band stereo EQ + optional console pass-filter bank.
+/// Routes active bands through `kontra_dsp::core::eq::process_cascade`,
+/// skipping flat 0 dB bands in O(1) and fusing multi-band cascades into one pass.
+#[derive(Clone)]
+pub struct FastVoiceEq {
+    biquads: [Biquad; 4],
+    bells: [ir::Bell; 4],
+    pass: PassBank,
+    pass_cfg: PassBankSettings,
+    rate: u32,
+}
+
+impl FastVoiceEq {
+    fn new(bells: [ir::Bell; 4], rate: u32) -> Self {
+        Self::with_pass(bells, None, None, rate)
+    }
+
+    fn with_pass(bells: [ir::Bell; 4], hp_hz: Option<f32>, lp_hz: Option<f32>, rate: u32) -> Self {
+        let pass_cfg = eq_pass_settings(hp_hz, lp_hz);
+        Self {
+            biquads: bells.map(|b| eq_band(&b, rate)),
+            bells,
+            pass: PassBank::new(pass_cfg, rate),
+            pass_cfg,
+            rate,
+        }
+    }
+
+    fn retune(&mut self, bells: [ir::Bell; 4], rate: u32) {
+        self.retune_pass(bells, None, None, rate);
+    }
+
+    fn retune_pass(
+        &mut self,
+        bells: [ir::Bell; 4],
+        hp_hz: Option<f32>,
+        lp_hz: Option<f32>,
+        rate: u32,
+    ) {
+        let next_pass = eq_pass_settings(hp_hz, lp_hz);
+        if self.bells == bells && self.pass_cfg == next_pass && self.rate == rate {
+            return;
+        }
+        for ((f, prev), &next) in self.biquads.iter_mut().zip(&mut self.bells).zip(&bells) {
+            if *prev != next || self.rate != rate {
+                f.retune(&eq_band(&next, rate));
+                *prev = next;
+            }
+        }
+        if self.rate != rate {
+            self.pass = PassBank::new(next_pass, rate);
+        } else if self.pass_cfg != next_pass {
+            self.pass.set(next_pass);
+        }
+        self.pass_cfg = next_pass;
+        self.rate = rate;
+    }
+
+    #[inline]
+    fn process(&mut self, io: &mut [[f32; 2]]) {
+        if self.pass_cfg.hp_on || self.pass_cfg.lp_on {
+            self.pass.process(io);
+        }
+        process_cascade(&mut self.biquads, io);
+    }
+}
 use kontra_ir as ir;
 use kontra_plan::route_depth;
 
@@ -66,7 +160,7 @@ pub struct Ramp {
 pub enum Kind {
     Filter(Svf),
     Clocked(Clocked),
-    Eq(VoiceEq),
+    Eq(FastVoiceEq),
     Formant(Formant),
     Wah(Wah),
     SpectralMorph(SpectralMorph),
@@ -125,12 +219,12 @@ fn unit(kind: &ir::EffectKind, rate: u32) -> Option<(Kind, Outer)> {
             };
             Kind::Clocked(Clocked::new(shape, [c.cutoff, c.resonance], rate))
         }
-        ir::EffectKind::Eq(bells) => Kind::Eq(VoiceEq::new(*bells, rate)),
+        ir::EffectKind::Eq(bells) => Kind::Eq(FastVoiceEq::new(*bells, rate)),
         ir::EffectKind::EqPass {
             bands,
             hp_hz,
             lp_hz,
-        } => Kind::Eq(VoiceEq::with_pass(*bands, *hp_hz, *lp_hz, rate)),
+        } => Kind::Eq(FastVoiceEq::with_pass(*bands, *hp_hz, *lp_hz, rate)),
         ir::EffectKind::Formant(f) => Kind::Formant(Formant::new(vowels(*f), rate)),
         ir::EffectKind::Wah(w) => Kind::Wah(Wah::new(wah(*w), rate)),
         ir::EffectKind::SpectralMorph(m) => {
@@ -230,9 +324,133 @@ pub fn start(rack: &mut [Unit], lines: &mut [[f32; 2]]) {
     }
 }
 
+/// Returns the SIMD-eligible LP stage count (`1` for LP2, `2` for LP4, or `0`
+/// if ineligible) when `rack` is a single pre-amp, non-bypassed, non-ramping
+/// `Kind::Filter`.
+#[must_use]
+#[inline]
+pub fn single_lp_simd_stages(rack: &[Unit], inserts: &[Option<ir::Effect>], amp_split: u8) -> u8 {
+    let [u] = rack else { return 0 };
+    if u.insert >= amp_split || u.ramp.is_some() {
+        return 0;
+    }
+    let Some(e) = inserts.get(usize::from(u.insert)).and_then(Option::as_ref) else {
+        return 0;
+    };
+    if e.bypass {
+        return 0;
+    }
+    match &u.kind {
+        Kind::Filter(svf) => svf.lp_simd_stages(),
+        _ => 0,
+    }
+}
+
+/// Returns `true` when `rack` is a single pre-amp, non-bypassed, non-ramping
+/// `Kind::Filter` eligible for 4-wide SIMD LP2/LP4 batching.
+#[must_use]
+#[inline]
+pub fn is_single_lp2_simd_filter(
+    rack: &[Unit],
+    inserts: &[Option<ir::Effect>],
+    amp_split: u8,
+) -> bool {
+    single_lp_simd_stages(rack, inserts, amp_split) != 0
+}
+
+/// Returns `Some(&mut Svf)` when `rack` satisfies [`is_single_lp2_simd_filter`].
+#[inline]
+pub fn single_lp2_simd_filter<'a>(
+    rack: &'a mut [Unit],
+    inserts: &[Option<ir::Effect>],
+    amp_split: u8,
+) -> Option<&'a mut Svf> {
+    let [u] = rack else { return None };
+    if u.insert >= amp_split || u.ramp.is_some() {
+        return None;
+    }
+    let e = inserts
+        .get(usize::from(u.insert))
+        .and_then(Option::as_ref)?;
+    if e.bypass {
+        return None;
+    }
+    match &mut u.kind {
+        Kind::Filter(svf) if svf.is_lp2_simd_eligible() => Some(svf),
+        _ => None,
+    }
+}
+
 /// Runs a voice's rack on `io` (before its envelope and gain), skipping
 /// inserts a script has bypassed; a drive effect's output and dry levels
 /// follow it, `spare` holding the dry (filters' fold into the matrix).
+#[inline(always)]
+fn run_unit_chunk(
+    u: &mut Unit,
+    e: &ir::Effect,
+    chunk: &mut [[f32; 2]],
+    spare: &mut [[f32; 2]],
+    lines: &mut [[f32; 2]],
+    rate: u32,
+) {
+    match &mut u.kind {
+        Kind::Filter(f) => f.process(chunk),
+        Kind::Clocked(c) => c.process(chunk),
+        Kind::Eq(q) => q.process(chunk),
+        Kind::Formant(f) => f.process(chunk),
+        Kind::Wah(w) => drive(chunk, spare, e, |io| w.process(io)),
+        Kind::SpectralMorph(m) => drive(chunk, spare, e, |io| m.process(io)),
+        Kind::Shaper(s) => drive(chunk, spare, e, |io| {
+            u.outer.before(io);
+            s.process(io);
+            u.outer.after(io);
+        }),
+        Kind::Strip(c, s) => drive(chunk, spare, e, |io| {
+            c.process(io);
+            u.outer.before(io);
+            s.process(io);
+            u.outer.after(io);
+        }),
+        Kind::Crush(c) => drive(chunk, spare, e, |io| c.process(io)),
+        Kind::Overdrive(o) => drive(chunk, spare, e, |io| o.process(io)),
+        Kind::ColorSat(c) => drive(chunk, spare, e, |io| c.process(io)),
+        Kind::Comb(c) => {
+            let each = comb_line(rate);
+            let line = lines.get_mut(u.line * each..(u.line + 1) * each);
+            drive(chunk, spare, e, |io| {
+                if let Some(line) = line {
+                    c.process(io, line);
+                }
+            });
+        }
+        Kind::Matrix => {
+            let [[ll, lr], [rl, rr]] = kontra_effects::matrix::matrix(e);
+            if lr == 0.0 && rl == 0.0 {
+                if ll == 1.0 && rr == 1.0 {
+                    return;
+                }
+                let (chunks, rem) = chunk.as_chunks_mut::<4>();
+                for blk in chunks {
+                    for f in blk {
+                        f[0] = f[0].algebraic_mul(ll);
+                        f[1] = f[1].algebraic_mul(rr);
+                    }
+                }
+                for f in rem {
+                    f[0] = f[0].algebraic_mul(ll);
+                    f[1] = f[1].algebraic_mul(rr);
+                }
+            } else {
+                for [l, r] in chunk.iter_mut() {
+                    let (in_l, in_r) = (*l, *r);
+                    *l = ll.algebraic_mul(in_l).algebraic_add(lr.algebraic_mul(in_r));
+                    *r = rl.algebraic_mul(in_l).algebraic_add(rr.algebraic_mul(in_r));
+                }
+            }
+        }
+    }
+}
+
 pub fn process(
     rack: &mut [Unit],
     inserts: &[Option<ir::Effect>],
@@ -241,12 +459,18 @@ pub fn process(
     lines: &mut [[f32; 2]],
     rate: u32,
 ) {
-    let each = comb_line(rate);
+    if rack.is_empty() || io.is_empty() {
+        return;
+    }
     for u in rack {
         let Some(e) = inserts.get(usize::from(u.insert)).and_then(Option::as_ref) else {
             continue;
         };
         if e.bypass {
+            continue;
+        }
+        if u.ramp.as_ref().is_none_or(|r| r.at >= r.len) {
+            run_unit_chunk(u, e, io, spare, lines, rate);
             continue;
         }
         let mut rest = &mut io[..];
@@ -256,44 +480,7 @@ pub fn process(
                 _ => rest.len(),
             };
             let (chunk, tail) = rest.split_at_mut(n);
-            match &mut u.kind {
-                Kind::Filter(f) => f.process(chunk),
-                Kind::Clocked(c) => c.process(chunk),
-                Kind::Eq(q) => q.process(chunk),
-                Kind::Formant(f) => f.process(chunk),
-                Kind::Wah(w) => drive(chunk, spare, e, |io| w.process(io)),
-                Kind::SpectralMorph(m) => drive(chunk, spare, e, |io| m.process(io)),
-                Kind::Shaper(s) => drive(chunk, spare, e, |io| {
-                    u.outer.before(io);
-                    s.process(io);
-                    u.outer.after(io);
-                }),
-                Kind::Strip(c, s) => drive(chunk, spare, e, |io| {
-                    c.process(io);
-                    u.outer.before(io);
-                    s.process(io);
-                    u.outer.after(io);
-                }),
-                Kind::Crush(c) => drive(chunk, spare, e, |io| c.process(io)),
-                Kind::Overdrive(o) => drive(chunk, spare, e, |io| o.process(io)),
-                Kind::ColorSat(c) => drive(chunk, spare, e, |io| c.process(io)),
-                Kind::Comb(c) => {
-                    let line = lines.get_mut(u.line * each..(u.line + 1) * each);
-                    drive(chunk, spare, e, |io| {
-                        if let Some(line) = line {
-                            c.process(io, line);
-                        }
-                    });
-                }
-                Kind::Matrix => {
-                    let [[ll, lr], [rl, rr]] = kontra_effects::matrix::matrix(e);
-                    for [l, r] in chunk.iter_mut() {
-                        let (in_l, in_r) = (*l, *r);
-                        *l = ll * in_l + lr * in_r;
-                        *r = rl * in_l + rr * in_r;
-                    }
-                }
-            }
+            run_unit_chunk(u, e, chunk, spare, lines, rate);
             if let Some(r) = &mut u.ramp
                 && r.at < r.len
             {
@@ -309,6 +496,7 @@ pub fn process(
     }
 }
 
+#[inline]
 fn drive(
     io: &mut [[f32; 2]],
     spare: &mut [[f32; 2]],
@@ -321,14 +509,19 @@ fn drive(
     }
     f(io);
     if e.output != 1.0 {
-        for x in io.iter_mut().flatten() {
-            *x *= e.output;
+        let out_g = e.output;
+        let (chunks, rem) = io.as_flattened_mut().as_chunks_mut::<8>();
+        for c in chunks {
+            for x in c {
+                *x = x.algebraic_mul(out_g);
+            }
+        }
+        for x in rem {
+            *x = x.algebraic_mul(out_g);
         }
     }
     if let Some(dry) = dry {
-        for (x, d) in io.iter_mut().flatten().zip(dry.iter().flatten()) {
-            *x += d * e.dry;
-        }
+        kontra_dsp::core::simd::mix_scaled_stereo(io, dry, e.dry, e.dry);
     }
 }
 
@@ -357,7 +550,7 @@ fn tune(kind: &mut Kind, outer: &mut Outer, t: Tune<'_>, rate: u32) {
         (Kind::Clocked(c), Tune::Clocked(knobs)) => c.set(knobs),
         (Kind::Eq(q), Tune::Eq(bells)) => q.retune(bells, rate),
         (Kind::Eq(q), Tune::EqPass(bells, hp_hz, lp_hz)) => {
-            q.retune_pass(bells, hp_hz, lp_hz, rate);
+            q.retune_pass(bells, hp_hz, lp_hz, rate)
         }
         (
             Kind::Eq(q),
@@ -371,7 +564,7 @@ fn tune(kind: &mut Kind, outer: &mut Outer, t: Tune<'_>, rate: u32) {
         (Kind::Formant(f), Tune::Effect(ir::EffectKind::Formant(v))) => f.set(vowels(*v), rate),
         (Kind::Wah(w), Tune::Effect(ir::EffectKind::Wah(v))) => w.set(wah(*v)),
         (Kind::SpectralMorph(m), Tune::Effect(ir::EffectKind::SpectralMorph(v))) => {
-            m.set(spectral_morph(*v));
+            m.set(spectral_morph(*v))
         }
         (Kind::Shaper(s), Tune::Effect(ir::EffectKind::Shaper(v))) => {
             let new = shaper(v, rate);

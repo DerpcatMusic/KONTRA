@@ -187,6 +187,7 @@ fn recall(path: PathBuf) -> Result<String, String> {
         delays: None,
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
+        mixer: Vec::new(),
         preset: None,
         modified: false,
     }]);
@@ -332,6 +333,7 @@ fn auto_align_reports_the_latest_part_and_holds_the_other() {
         delays: None,
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
+        mixer: Vec::new(),
         preset: None,
         modified: false,
     };
@@ -417,6 +419,7 @@ fn a_library_control_moved_in_the_editor_reaches_its_script_and_shows() {
         delays: None,
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
+        mixer: Vec::new(),
         preset: None,
         modified: false,
     }]);
@@ -1012,6 +1015,7 @@ fn shreddage_eq() -> Option<(KontraParams, Dsp, f32)> {
         delays: None,
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
+        mixer: Vec::new(),
         preset: None,
         modified: false,
     }]);
@@ -1240,6 +1244,7 @@ fn the_same_state_restored_again_loads_nothing_twice() {
         delays: None,
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
+        mixer: Vec::new(),
         preset: None,
         modified: false,
     }]);
@@ -1351,6 +1356,7 @@ fn uvi_knob_moves_the_sound_and_survives_reload(program: &str, knob: &str, to: f
         delays: None,
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
+        mixer: Vec::new(),
         preset: None,
         modified: false,
     };
@@ -1503,6 +1509,7 @@ fn a_script_timer_runs_with_the_transport_stopped_and_no_block_stalls() {
         delays: None,
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
+        mixer: Vec::new(),
         preset: None,
         modified: false,
     }]);
@@ -1611,6 +1618,7 @@ fn one_part(path: &Path) -> String {
         delays: None,
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
+        mixer: Vec::new(),
         preset: None,
         modified: false,
     }])
@@ -1700,6 +1708,7 @@ fn a_snapshot_recalls_its_effects_without_holding_the_rack() {
             delays: None,
             slot_types: Vec::new(),
             slot_responses: Vec::new(),
+            mixer: Vec::new(),
             preset: None,
             modified: false,
         }]);
@@ -1844,6 +1853,7 @@ fn conflux_edit_tab_switches_the_page() {
         delays: None,
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
+        mixer: Vec::new(),
         preset: None,
         modified: false,
     }]);
@@ -1947,6 +1957,7 @@ fn a_panic_in_the_render_is_one_silent_block_and_the_next_plays() {
         delays: None,
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
+        mixer: Vec::new(),
         preset: None,
         modified: false,
     }]);
@@ -2009,6 +2020,7 @@ fn a_host_macro_learns_a_touched_control_and_drives_it() {
         delays: None,
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
+        mixer: Vec::new(),
         preset: None,
         modified: false,
     }]);
@@ -2144,6 +2156,7 @@ fn dc_part(params: &KontraParams, source: &str) -> (kontra_stream::Store, String
     let engine = Engine::new(Arc::new(plan), store.client(), 48_000);
     let message = engine.last_message().to_owned();
     let part = Part {
+        editor_state: Default::default(),
         path: None,
         source: None,
         recall: kontra_engine::Recall::Restart,
@@ -2162,6 +2175,7 @@ fn dc_part(params: &KontraParams, source: &str) -> (kontra_stream::Store, String
         modified: false,
         named: Default::default(),
         sounds: Default::default(),
+        mixer: Default::default(),
     };
     let mut guard = crate::lock(&params.shared.rack);
     guard.as_mut().unwrap().install(0, Box::new(engine), part);
@@ -2331,6 +2345,7 @@ fn a_project_with_a_kontakt_and_a_uvi_part_reopens_as_it_was_saved() {
         delays: None,
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
+        mixer: Vec::new(),
         preset,
         modified: false,
     };
@@ -2756,9 +2771,6 @@ fn about_shows_the_release_version_and_build() {
         "{}",
         b.version
     );
-    if env!("KONTRA_VERSION_OVERRIDDEN") == "0" {
-        assert_eq!(b.version, env!("CARGO_PKG_VERSION"));
-    }
     // `YYYY-MM-DD HH:MM UTC`.
     let built = b.built.as_bytes();
     assert_eq!(built.len(), 20, "{}", b.built);

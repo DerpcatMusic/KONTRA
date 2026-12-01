@@ -12,6 +12,9 @@ pub struct Bus {
     pub sends: Vec<BusSend>,
     /// Plays on the main output; otherwise it only feeds its sends.
     pub to_main: bool,
+    /// The instrument's stereo output it plays on: 0 its main (after the
+    /// instrument's racks), `n` stem `n` beside it, which skips those racks.
+    pub output: u8,
     /// Routes moving its inserts ([`ParamAddr::EffectParam`], `insert` a
     /// slot of [`Self::inserts`]) and its sends' levels
     /// ([`ParamAddr::BusSend`]), from sources no note owns (a controller,
@@ -40,6 +43,7 @@ impl Bus {
             inserts: Vec::new(),
             sends: Vec::new(),
             to_main: true,
+            output: 0,
             mods: Vec::new(),
             blends: Vec::new(),
             lfos: Vec::new(),

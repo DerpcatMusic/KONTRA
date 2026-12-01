@@ -8,6 +8,7 @@
 use crate::Settings;
 use crate::fade::flush;
 use crate::fdn::MAX_PREDELAY_MS;
+use kontra_dsp_core::math::fast_pow10_f32;
 use kontra_dsp_core::{Biquad, DelayLine};
 use kontra_law::CombNetwork;
 
@@ -27,6 +28,7 @@ pub struct Combs {
     narrow: f32,
     input: Biquad,
     w: usize,
+    last: Option<Settings>,
 }
 
 /// Native comb-network predelay ring capacity mask (8192-frame ring, max 8191
@@ -64,6 +66,7 @@ impl Combs {
             narrow: 0.0,
             input: Biquad::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
             w: 0,
+            last: None,
         };
         combs.set(s);
         combs
@@ -71,7 +74,11 @@ impl Combs {
 
     /// Never allocates.
     pub fn set(&mut self, s: Settings) {
-        self.feedback = 10f32.powf(-3.0 * self.law.mean_s() / s.seconds.max(1e-3));
+        if self.last == Some(s) {
+            return;
+        }
+        self.last = Some(s);
+        self.feedback = fast_pow10_f32(-3.0 * self.law.mean_s() / s.seconds.max(1e-3));
         self.keep = 1.0 - s.damping.clamp(0.0, 1.0);
         self.gain = s.diffusion.clamp(0.0, 0.99);
         self.narrow = 1.0 - s.stereo.clamp(0.0, 1.0);
@@ -85,37 +92,60 @@ impl Combs {
 
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         let (feedback, keep, g) = (self.feedback, self.keep, self.gain);
+        let one_minus_keep = 1.0 - keep;
         let (narrow, input_gain) = (self.narrow, self.law.input_gain);
+        let self_g = input_gain * (1.0 - 0.5 * narrow);
+        let cross_g = input_gain * (0.5 * narrow);
         for frame in io.iter_mut() {
-            let mean = 0.5 * (frame[0] + frame[1]);
-            *frame = frame.map(|x| input_gain * (narrow * mean + (1.0 - narrow) * x));
+            let [l, r] = *frame;
+            *frame = [
+                self_g
+                    .algebraic_mul(l)
+                    .algebraic_add(cross_g.algebraic_mul(r)),
+                self_g
+                    .algebraic_mul(r)
+                    .algebraic_add(cross_g.algebraic_mul(l)),
+            ];
         }
         self.input.process(io);
-        for frame in io {
-            let w = self.w;
-            for (x, c) in frame.iter_mut().zip(&mut self.channels) {
+
+        // Channel-major traversal keeps 13 delay lines hot in L1 instead of 26.
+        let w0 = self.w;
+        for (ch_idx, c) in self.channels.iter_mut().enumerate() {
+            let mut w = w0;
+            for frame in io.iter_mut() {
+                let x = if ch_idx == 0 {
+                    &mut frame[0]
+                } else {
+                    &mut frame[1]
+                };
                 c.pre.write_at(w, *x);
                 let input = c.pre.read_at(w);
-                let mut sum = 0.0;
+                let mut sum = 0.0f32;
                 for (line, f) in &mut c.combs {
                     let out = line.read_at(w);
-                    *f = flush(out * keep + (1.0 - keep) * *f);
-                    line.write_at(w, *f * feedback + input);
-                    sum += out;
+                    let filt = flush(
+                        out.algebraic_mul(keep)
+                            .algebraic_add(one_minus_keep.algebraic_mul(*f)),
+                    );
+                    *f = filt;
+                    line.write_at(w, filt.algebraic_mul(feedback).algebraic_add(input));
+                    sum = sum.algebraic_add(out);
                 }
                 for line in &mut c.allpasses {
-                    let v = line.read_at(w) - g * sum;
-                    line.write_at(w, flush(g * v + sum));
+                    let v = line.read_at(w).algebraic_sub(g.algebraic_mul(sum));
+                    line.write_at(w, flush(g.algebraic_mul(v).algebraic_add(sum)));
                     sum = v;
                 }
                 *x = sum;
+                w = w.wrapping_add(1);
             }
-            self.w = w.wrapping_add(1);
         }
+        self.w = w0.wrapping_add(io.len());
     }
 }
 
-/// The two-pole Butterworth low-pass at `fc` of the rate (−3 dB there).
+/// The two-pole Butterworth low-pass at `fc` of the rate (-3 dB there).
 fn butterworth(fc: f64) -> Biquad {
     let (sin, cos) = (std::f64::consts::TAU * fc).sin_cos();
     let alpha = sin * std::f64::consts::FRAC_1_SQRT_2;

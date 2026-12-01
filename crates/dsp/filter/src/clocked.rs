@@ -171,75 +171,64 @@ impl Clocked {
         {
             return;
         }
+        #[inline(always)]
+        fn tick_sec(c: Section, s: &mut [f32; 4], x: f32) -> f32 {
+            let y =
+                c.b0.algebraic_mul(x)
+                    .algebraic_add(c.b1.algebraic_mul(s[0]))
+                    .algebraic_add(c.b2.algebraic_mul(s[1]))
+                    .algebraic_add(c.c1.algebraic_mul(s[2]))
+                    .algebraic_add(c.c2.algebraic_mul(s[3]));
+            *s = [x, s[0], y, s[2]];
+            y
+        }
         match self.law {
             Law::Allpass { a, feedback } => {
-                let [[mut lx, mut ly], [mut rx, mut ry]] = self.state;
+                let [
+                    [
+                        [mut lx0, mut lx1, mut lx2, mut lx3],
+                        [mut ly0, mut ly1, mut ly2, mut ly3],
+                    ],
+                    [
+                        [mut rx0, mut rx1, mut rx2, mut rx3],
+                        [mut ry0, mut ry1, mut ry2, mut ry3],
+                    ],
+                ] = self.state;
                 for frame in io.iter_mut() {
-                    let vl = frame[0];
-                    let vr = frame[1];
-                    let mut sl = feedback * ly[3] + vl;
-                    let mut sr = feedback * ry[3] + vr;
+                    let (vl, vr) = (frame[0], frame[1]);
+                    let sl0 = feedback.algebraic_mul(ly3).algebraic_add(vl);
+                    let sr0 = feedback.algebraic_mul(ry3).algebraic_add(vr);
 
-                    let ol0 = (sl + ly[0]) * a - lx[0];
-                    let or0 = (sr + ry[0]) * a - rx[0];
-                    lx[0] = sl;
-                    rx[0] = sr;
-                    ly[0] = ol0;
-                    ry[0] = or0;
-                    sl = ol0;
-                    sr = or0;
+                    let ol0 = a.algebraic_mul(sl0.algebraic_add(ly0)) - lx0;
+                    let or0 = a.algebraic_mul(sr0.algebraic_add(ry0)) - rx0;
+                    (lx0, ly0, rx0, ry0) = (sl0, ol0, sr0, or0);
 
-                    let ol1 = (sl + ly[1]) * a - lx[1];
-                    let or1 = (sr + ry[1]) * a - rx[1];
-                    lx[1] = sl;
-                    rx[1] = sr;
-                    ly[1] = ol1;
-                    ry[1] = or1;
-                    sl = ol1;
-                    sr = or1;
+                    let ol1 = a.algebraic_mul(ol0.algebraic_add(ly1)) - lx1;
+                    let or1 = a.algebraic_mul(or0.algebraic_add(ry1)) - rx1;
+                    (lx1, ly1, rx1, ry1) = (ol0, ol1, or0, or1);
 
-                    let ol2 = (sl + ly[2]) * a - lx[2];
-                    let or2 = (sr + ry[2]) * a - rx[2];
-                    lx[2] = sl;
-                    rx[2] = sr;
-                    ly[2] = ol2;
-                    ry[2] = or2;
-                    sl = ol2;
-                    sr = or2;
+                    let ol2 = a.algebraic_mul(ol1.algebraic_add(ly2)) - lx2;
+                    let or2 = a.algebraic_mul(or1.algebraic_add(ry2)) - rx2;
+                    (lx2, ly2, rx2, ry2) = (ol1, ol2, or1, or2);
 
-                    let ol3 = (sl + ly[3]) * a - lx[3];
-                    let or3 = (sr + ry[3]) * a - rx[3];
-                    lx[3] = sl;
-                    rx[3] = sr;
-                    ly[3] = ol3;
-                    ry[3] = or3;
+                    let ol3 = a.algebraic_mul(ol2.algebraic_add(ly3)) - lx3;
+                    let or3 = a.algebraic_mul(or2.algebraic_add(ry3)) - rx3;
+                    (lx3, ly3, rx3, ry3) = (ol2, ol3, or2, or3);
 
-                    frame[0] = (ol3 + vl) * 0.5;
-                    frame[1] = (or3 + vr) * 0.5;
+                    frame[0] = (ol3 + vl).algebraic_mul(0.5);
+                    frame[1] = (or3 + vr).algebraic_mul(0.5);
                 }
-                self.state = [[lx, ly], [rx, ry]];
+                self.state = [
+                    [[lx0, lx1, lx2, lx3], [ly0, ly1, ly2, ly3]],
+                    [[rx0, rx1, rx2, rx3], [ry0, ry1, ry2, ry3]],
+                ];
             }
             Law::Vowel([c0, c1]) => {
                 let [[mut l0, mut l1], [mut r0, mut r1]] = self.state;
                 for frame in io.iter_mut() {
-                    let vl = frame[0];
-                    let vr = frame[1];
-                    let yl0 =
-                        c0.c1 * l0[2] + c0.c2 * l0[3] + c0.b2 * l0[1] + c0.b1 * l0[0] + c0.b0 * vl;
-                    l0 = [vl, l0[0], yl0, l0[2]];
-                    let yr0 =
-                        c0.c1 * r0[2] + c0.c2 * r0[3] + c0.b2 * r0[1] + c0.b1 * r0[0] + c0.b0 * vr;
-                    r0 = [vr, r0[0], yr0, r0[2]];
-
-                    let yl1 =
-                        c1.c1 * l1[2] + c1.c2 * l1[3] + c1.b2 * l1[1] + c1.b1 * l1[0] + c1.b0 * vl;
-                    l1 = [vl, l1[0], yl1, l1[2]];
-                    let yr1 =
-                        c1.c1 * r1[2] + c1.c2 * r1[3] + c1.b2 * r1[1] + c1.b1 * r1[0] + c1.b0 * vr;
-                    r1 = [vr, r1[0], yr1, r1[2]];
-
-                    frame[0] = yl0 + yl1;
-                    frame[1] = yr0 + yr1;
+                    let (vl, vr) = (frame[0], frame[1]);
+                    frame[0] = tick_sec(c0, &mut l0, vl) + tick_sec(c1, &mut l1, vl);
+                    frame[1] = tick_sec(c0, &mut r0, vr) + tick_sec(c1, &mut r1, vr);
                 }
                 self.state = [[l0, l1], [r0, r1]];
             }

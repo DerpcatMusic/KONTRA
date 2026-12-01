@@ -188,15 +188,11 @@ pub fn mono(public: &[u8]) -> bool {
 
 /// The KSP names of [`model`]'s knobs.
 pub fn rows() -> [(&'static str, ir::KnobTarget, ir::Law); 6] {
-    use crate::module::{UNIT_LAW, knob_row};
-    [
-        knob_row("$ENGINE_PAR_DS_VOLUME", 0, UNIT_LAW),
-        knob_row("$ENGINE_PAR_DS_TONE", 1, UNIT_LAW),
-        knob_row("$ENGINE_PAR_DS_DRIVE", 2, UNIT_LAW),
-        knob_row("$ENGINE_PAR_DS_BASS", 3, UNIT_LAW),
-        knob_row("$ENGINE_PAR_DS_MID", 4, UNIT_LAW),
-        knob_row("$ENGINE_PAR_DS_TREBLE", 5, UNIT_LAW),
-    ]
+    crate::knob_rows!(
+        "DS_";
+        0 => VOLUME: unit, 1 => TONE: unit, 2 => DRIVE: unit,
+        3 => BASS: unit, 4 => MID: unit, 5 => TREBLE: unit,
+    )
 }
 
 /// The odd part of the native table's 256 points over −127..=128, from 0 to

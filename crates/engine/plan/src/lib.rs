@@ -187,6 +187,48 @@ impl Level {
     }
 }
 
+/// Bitflags summarizing which modulation target families exist in [`Group::mods`],
+/// enabling O(1) skips of hot-loop `group.mods` scans.
+pub mod mod_bits {
+    pub const VOLUME: u32 = 1 << 0;
+    pub const PITCH: u32 = 1 << 1;
+    pub const PAN: u32 = 1 << 2;
+    pub const SAMPLE_START: u32 = 1 << 3;
+    pub const LOOP_SHIFT: u32 = 1 << 4;
+    pub const ENV_STAGE: u32 = 1 << 5;
+    pub const VOICE_RACK: u32 = 1 << 6;
+    pub const WAVETABLE: u32 = 1 << 7;
+    pub const AMP_ENV: u32 = 1 << 8;
+    pub const ZONE_MIX: u32 = 1 << 9;
+    pub const LFO_PARAM: u32 = 1 << 10;
+}
+
+/// Computes the [`mod_bits`] summary mask for a slice of group modulation routes.
+///
+/// Includes bypassed routes so runtime `bypass` toggles never require a mask rebuild.
+#[must_use]
+pub fn compute_mod_mask(mods: &[ir::Mod]) -> u32 {
+    mods.iter().fold(0u32, |mask, m| {
+        mask | match m.route.target {
+            ir::ParamAddr::Volume => mod_bits::VOLUME,
+            ir::ParamAddr::Pitch => mod_bits::PITCH,
+            ir::ParamAddr::Pan => mod_bits::PAN,
+            ir::ParamAddr::SampleStart => mod_bits::SAMPLE_START,
+            ir::ParamAddr::LoopShift { .. } => mod_bits::LOOP_SHIFT,
+            ir::ParamAddr::EnvelopeStage { .. } => mod_bits::ENV_STAGE,
+            ir::ParamAddr::FilterCutoff { .. }
+            | ir::ParamAddr::FilterResonance { .. }
+            | ir::ParamAddr::EqBandGain { .. }
+            | ir::ParamAddr::EffectParam { .. } => mod_bits::VOICE_RACK,
+            ir::ParamAddr::Wavetable(_) => mod_bits::WAVETABLE,
+            ir::ParamAddr::AmpEnvelope => mod_bits::AMP_ENV,
+            ir::ParamAddr::ZoneMix { .. } => mod_bits::ZONE_MIX,
+            ir::ParamAddr::LfoParam { .. } => mod_bits::LFO_PARAM,
+            ir::ParamAddr::RouteIntensity { .. } | ir::ParamAddr::BusSend { .. } => 0,
+        }
+    })
+}
+
 /// What a group's voices share and a script may change while they play.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
@@ -204,6 +246,8 @@ pub struct Group {
     /// post-amp). Values `>= inserts.len()` place every insert pre-amp.
     pub amp_split: u8,
     pub mods: Vec<ir::Mod>,
+    /// Precomputed [`mod_bits`] summary of [`Self::mods`].
+    pub mod_mask: u32,
     pub envelope: Ahdsr,
     /// Read by `Source::Envelope(n)` and `Source::Lfo(n)`.
     pub envelopes: Vec<ir::Breakpoints>,
@@ -309,6 +353,18 @@ pub fn bus(groups: &[Group], zone: &Zone) -> usize {
 }
 
 impl Group {
+    /// Recomputes [`Self::mod_mask`] from [`Self::mods`].
+    pub fn refresh_mod_mask(&mut self) {
+        self.mod_mask = compute_mod_mask(&self.mods);
+    }
+
+    /// Whether [`Self::mod_mask`] has any bit in `bits` set.
+    #[inline]
+    #[must_use]
+    pub const fn has_mod(&self, bits: u32) -> bool {
+        self.mod_mask & bits != 0
+    }
+
     /// Slot index where the amplitude stage sits, clamped to `self.inserts.len()`.
     #[must_use]
     pub fn amp_split_index(&self) -> usize {
@@ -390,6 +446,7 @@ impl Group {
                 route: ir::ModRoute::new(ir::Source::Velocity, ir::ParamAddr::Volume, 1.0)
                     .law(ir::RouteLaw::Gain(ir::Curve::Decibels(24.0))),
             }],
+            mod_mask: mod_bits::VOLUME,
             envelope: Ahdsr::GATE,
             envelopes: Vec::new(),
             lfos: Vec::new(),
@@ -693,6 +750,8 @@ pub struct Bus {
     pub sends: Vec<ir::BusSend>,
     /// Plays on the main output ([`ir::Bus::to_main`]).
     pub to_main: bool,
+    /// The stem it plays on ([`ir::Bus::output`]).
+    pub output: u8,
     /// A disabled bus starts no voices (purged mic): it costs no CPU.
     pub enabled: bool,
     /// Routes moving its inserts ([`ir::Bus::mods`]) and the blends they read.
@@ -798,6 +857,47 @@ pub struct Dormant {
 }
 
 impl Plan {
+    /// Stems a bus can play on: the main (0) and 15 more.
+    pub const STEMS: u8 = 16;
+
+    /// The plan bus `generic` addresses (`BUS_OFFSET + n` is bus `n + 1`).
+    fn bus_at(generic: i32) -> Option<usize> {
+        generic
+            .checked_sub(par_values::BUS_OFFSET - 1)
+            .filter(|&b| b > 0)
+            .and_then(|b| usize::try_from(b).ok())
+    }
+
+    /// Routes the bus `generic` addresses to stem `value` (-1 the main), as
+    /// `$ENGINE_PAR_OUTPUT_CHANNEL` does. False for no such bus or stem.
+    /// The engine takes it only while it builds: a stem is graph shape.
+    pub fn route_bus(&mut self, value: i32, generic: i32) -> bool {
+        let stem = match value {
+            -1 => Some(0),
+            v => u8::try_from(v).ok().filter(|&s| s < Self::STEMS),
+        };
+        match (
+            stem,
+            Self::bus_at(generic).and_then(|b| self.buses.get_mut(b)),
+        ) {
+            (Some(stem), Some(bus)) => {
+                bus.output = stem;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The stem the bus `generic` addresses plays on, -1 for the main.
+    #[must_use]
+    pub fn bus_output_par(&self, generic: i32) -> Option<i32> {
+        let bus = self.buses.get(Self::bus_at(generic)?)?;
+        Some(match bus.output {
+            0 => -1,
+            n => i32::from(n),
+        })
+    }
+
     /// Note-table entries for a voice limit: a held or stolen note keeps its
     /// entry, so at least one per voice, 128 at least. The queue holds four per note.
     // ponytail: capped at 4096 (per-note group masks); raise if a library plays more.
@@ -823,6 +923,7 @@ impl Plan {
                 inserts: Vec::new(),
                 sends: Vec::new(),
                 to_main: true,
+                output: 0,
                 enabled: true,
                 mods: Vec::new(),
                 blends: Vec::new(),
