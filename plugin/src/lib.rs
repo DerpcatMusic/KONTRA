@@ -33,7 +33,7 @@ use moose::prelude::*;
 
 /// The build as About shows it (stamped by build.rs), with the changelog.
 pub const BUILD: kontra_ui::app::Build = kontra_ui::app::Build {
-    version: env!("KONTRA_VERSION"),
+    version: env!("CARGO_PKG_VERSION"),
     revision: env!("KONTRA_REVISION"),
     built: env!("KONTRA_BUILT"),
     target: env!("KONTRA_TARGET"),
@@ -572,6 +572,30 @@ pub(crate) fn coalesce_requests(requests: Vec<Request>, rack: &Rack) -> Vec<Requ
                     ..
                 }),
             ) => (s1, w1, c1, k1) == (s2, w2, c2, k2) && is_continuous_control(rack, *s2, *w2),
+            (
+                Some(Request::Ui(editor::Edit {
+                    slot: Some(s1),
+                    action: Action::BusVolume { bus: b1, .. },
+                    ..
+                })),
+                Request::Ui(editor::Edit {
+                    slot: Some(s2),
+                    action: Action::BusVolume { bus: b2, .. },
+                    ..
+                }),
+            )
+            | (
+                Some(Request::Ui(editor::Edit {
+                    slot: Some(s1),
+                    action: Action::BusPan { bus: b1, .. },
+                    ..
+                })),
+                Request::Ui(editor::Edit {
+                    slot: Some(s2),
+                    action: Action::BusPan { bus: b2, .. },
+                    ..
+                }),
+            ) => (s1, b1) == (s2, b2),
             _ => false,
         };
         if same_continuous && let Some(last) = out.last_mut() {

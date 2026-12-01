@@ -332,7 +332,39 @@ fn parts() -> Vec<Part> {
                 .collect(),
             open: true,
             tab: PartTab::Articulations,
-            level: vec![[0.74, 0.60]],
+            level: vec![[0.74, 0.60], [0.70, 0.56], [0.58, 0.52], [0.32, 0.36]],
+            mixer: kontra_protocol::mixer::MixerModel {
+                strips: vec![
+                    kontra_protocol::mixer::MixerStrip {
+                        name: "Main".into(),
+                        kind: kontra_protocol::mixer::StripKind::Main,
+                        bus: Some(0),
+                        rack: Some(kontra_protocol::mixer::MixerRack::Bus(0)),
+                        meter_bus: Some(0),
+                        volume_db: 0.0,
+                        ..Default::default()
+                    },
+                    kontra_protocol::mixer::MixerStrip {
+                        name: "Close".into(),
+                        kind: kontra_protocol::mixer::StripKind::Bus,
+                        bus: Some(1),
+                        rack: Some(kontra_protocol::mixer::MixerRack::Bus(1)),
+                        meter_bus: Some(1),
+                        volume_db: -2.0,
+                        pan: -0.25,
+                        ..Default::default()
+                    },
+                    kontra_protocol::mixer::MixerStrip {
+                        name: "Hall".into(),
+                        kind: kontra_protocol::mixer::StripKind::Aux,
+                        bus: Some(2),
+                        rack: Some(kontra_protocol::mixer::MixerRack::Bus(2)),
+                        meter_bus: Some(2),
+                        volume_db: -6.0,
+                        ..Default::default()
+                    },
+                ],
+            },
             ..Part::default()
         },
         Part {
@@ -459,6 +491,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             );
         }
         s.save("mixer")?;
+        s.click("mix-0-expand")?;
+        s.save("mixer-patch")?;
+        s.click("mix-0-expand")?;
         s.click("mixer")?;
         s.click("tab-Report")?;
         s.click("report-0")?;

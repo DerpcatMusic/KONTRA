@@ -2758,9 +2758,6 @@ fn about_shows_the_release_version_and_build() {
         "{}",
         b.version
     );
-    if env!("KONTRA_VERSION_OVERRIDDEN") == "0" {
-        assert_eq!(b.version, env!("CARGO_PKG_VERSION"));
-    }
     // `YYYY-MM-DD HH:MM UTC`.
     let built = b.built.as_bytes();
     assert_eq!(built.len(), 20, "{}", b.built);

@@ -72,7 +72,7 @@ pixels; the Original look follows them, the KONTRA look keeps our tokens.
    existing `Binding::Meter { bus }` path. Proof: a Kontakt instrument with
    several buses and a UVI program with aux effects list the right strips
    (counts derived from their IR, not pinned).
-3. **Patch mixer view.** Selected part's strips in the same dock (a
+3. ✅ #442 **Patch mixer view.** Selected part's strips in the same dock (a
    rack/patch switch, or the part's strip opens its patch strips). Level,
    pan, mute, solo first. Proof: moving a bus fader changes that bus's
    render level by the shown dB (null test).
@@ -101,7 +101,8 @@ pixels; the Original look follows them, the KONTRA look keeps our tokens.
 | Spec proof gate | Doc | any | `python3 tools/check-spec-proof.py plugins/kontra/docs/specs/mixers.md` | Exit 0, zero proof errors | PASS (2026-12-01, linux-x86_64) |
 | Unit 1 dock layout | Validator/Runtime | linux-x86_64 | `build-slot cargo nextest run -p kontra-ui -E 'test(the_rack_mixer_docks_above_the_keyboard_and_resizes)'` + `app_shot` at min/default/1.8× | Dock between work area and keyboard at every size | PASS (2026-12-01, linux-x86_64, PR #437: 36/36 kontra-ui tests; dock 237.4px above 50px keyboard at 940×600, 1180×780, 2124×1404) |
 | Unit 2 MixerModel & bus index/mute/solo | Validator/Runtime | linux-x86_64 | `build-slot cargo nextest run --cargo-profile dsp-dev -p kontra-host -E 'binary(mixer_model) \| test(an_attached_level_meter_shows_its_channel)'` | Kontakt multi-bus + UVI aux derive strips from IR; bus meter matches `Scope::Bus(b)` (fails before); Kontakt bus 15 still meters (`BUSES` = 17); mute is a gain multiplier; host solo keeps a soloed bus's aux return open (fails before) | PASS (2026-12-01, linux-x86_64, PR #440: 5/5 named tests; clippy `-D warnings` clean) |
-| Units 3–5 | Validator/Runtime | linux-x86_64 | the proof named per unit above | Per unit | PENDING |
+| Unit 3 patch mixer view & bus fader null test | Validator/Runtime | linux-x86_64 | `build-slot cargo nextest run --cargo-profile dsp-dev -p kontra-host -p kontra-ui -E 'test(patch_mixer_chevron) \| test(bus_fader_move)'` + `app_shot` (`mixer-patch`) | Inline chevron expands the part's bus strips with the shared strip widget; a bus fader move nulls against the 0 dB render scaled by the shown dB (< -90 dB at -12/-6/+3 dB) | PASS (2026-12-01, linux-x86_64, PR #442: 37/37 `mixer_model` + `kontra-ui` app/tokens tests; `mixer-patch` shots at 940×600, 1180×780, 2124×1404 checked) |
+| Units 4–5 | Validator/Runtime | linux-x86_64 | the proof named per unit above | Per unit | PENDING |
 | Full PR verification gate | Validator/Runtime | linux-x86_64 | `matari check origin/main --project kontra` | fmt, tests, clippy, ratchets green | PENDING |
 
 ## Unverified Boundaries & Promotion Gate

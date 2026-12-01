@@ -148,6 +148,8 @@ pub struct Part {
     pub zones: Vec<Zone>,
     pub sounds: Vec<Sound>,
     pub mixer: kontra_protocol::mixer::MixerModel,
+    /// Inline patch mixer strips expanded beside this part's strip in the dock.
+    pub mixer_expanded: bool,
     pub face: Option<Face>,
     pub open: bool,
     pub tab: PartTab,
@@ -390,6 +392,26 @@ pub enum Action {
     Tune(usize, f64),
     Solo(usize, bool),
     Mute(usize, bool),
+    BusVolume {
+        part: usize,
+        bus: u16,
+        db: f64,
+    },
+    BusPan {
+        part: usize,
+        bus: u16,
+        pan: f64,
+    },
+    BusSolo {
+        part: usize,
+        bus: u16,
+        solo: bool,
+    },
+    BusMute {
+        part: usize,
+        bus: u16,
+        mute: bool,
+    },
     Channel(usize, u8),
     Output(usize, u8),
     Velocity(usize, u8),

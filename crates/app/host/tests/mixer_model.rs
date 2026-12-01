@@ -458,3 +458,76 @@ fn solo_keeps_the_soloed_bus_aux_return_open() {
     assert!(peak(ret) > 0.05, "its aux return stays open: {}", peak(ret));
     assert!(peak(2) < 1e-4, "an unrelated bus is muted: {}", peak(2));
 }
+
+/// Unit 3 proof (null test): moving a bus fader to a shown dB value changes
+/// that bus's rendered output by exactly `10^(shown_db / 20)` — the residual
+/// against the scaled 0 dB reference nulls below `-90 dB`.
+#[test]
+fn bus_fader_move_changes_render_level_by_shown_db_null_test() {
+    let make_inst = || ir::Instrument {
+        name: "NullBus".into(),
+        buses: vec![ir::Bus::new("Main"), ir::Bus::new("Lead")],
+        groups: vec![sine_group("Lead", 1)],
+        ..ir::Instrument::DEFAULT
+    };
+
+    for shown_db in [-12.0_f32, -6.0_f32, 3.0_f32] {
+        let store_ref = Store::new(StoreConfig::DEFAULT).unwrap();
+        let (mut rack_ref, mut audio_ref) = Rack::new(RATE, store_ref, 512);
+        rack_ref.load_ir(0, make_inst(), None).unwrap();
+
+        let store_moved = Store::new(StoreConfig::DEFAULT).unwrap();
+        let (mut rack_moved, mut audio_moved) = Rack::new(RATE, store_moved, 512);
+        rack_moved.load_ir(0, make_inst(), None).unwrap();
+
+        // Start identical notes on both racks.
+        audio_ref.process(512, &[note_on(69)]);
+        audio_moved.process(512, &[note_on(69)]);
+
+        // Move bus 1 fader by `shown_db` (exact dB-to-linear law used by editor.rs).
+        let linear = 10.0_f32.powf(shown_db / 20.0);
+        rack_moved.set_param(0, ir::Scope::Bus(1), ir::ParamAddr::Volume, linear);
+
+        // Verify the published MixerModel mirrors the shown dB.
+        let model_db = rack_moved.parts()[0].as_ref().unwrap().mixer.model().strips[1].volume_db;
+        assert!(
+            (model_db - shown_db).abs() < 1e-3,
+            "published MixerStrip volume_db ({model_db}) must match shown dB ({shown_db})"
+        );
+
+        // Let the 3.7 ms fader glide settle fully (~170 ms = 16 blocks of 512).
+        for _ in 0..16 {
+            audio_ref.process(512, &[]);
+            audio_moved.process(512, &[]);
+        }
+
+        // Capture steady-state blocks on stereo output 0 and compute null residual.
+        let mut sig_sq = 0.0_f64;
+        let mut err_sq = 0.0_f64;
+        for _ in 0..8 {
+            audio_ref.process(512, &[]);
+            audio_moved.process(512, &[]);
+            let r_out = audio_ref.output(0, 512);
+            let m_out = audio_moved.output(0, 512);
+            for (&r, &m) in r_out.iter().zip(m_out.iter()) {
+                for ch in 0..2 {
+                    let expected = f64::from(r[ch]) * f64::from(linear);
+                    let got = f64::from(m[ch]);
+                    let diff = got - expected;
+                    sig_sq += got * got;
+                    err_sq += diff * diff;
+                }
+            }
+        }
+        assert!(sig_sq > 1.0, "expected audible steady-state signal");
+        let null_db = if err_sq <= 1e-30 {
+            -300.0
+        } else {
+            10.0 * (err_sq / sig_sq).log10()
+        };
+        assert!(
+            null_db < -90.0,
+            "bus fader move to {shown_db} dB must null below -90 dB, got {null_db:.2} dB"
+        );
+    }
+}

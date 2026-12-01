@@ -592,10 +592,10 @@ impl Snapshot {
             let held = sent.get(&p.slot).is_some_and(|&s| s > self.applied)
                 && prev.is_some_and(|s| s.0 == p.generation)
                 && old.is_some();
-            let (open, tab, look) = old
+            let (open, tab, look, mixer_expanded) = old
                 .as_ref()
-                .map_or((true, Default::default(), None), |old| {
-                    (old.open, old.tab, old.look)
+                .map_or((true, Default::default(), None, false), |old| {
+                    (old.open, old.tab, old.look, old.mixer_expanded)
                 });
             let at = (p.generation, p.revision);
             let sound_now = (p.generation, p.sounds.0);
@@ -608,7 +608,7 @@ impl Snapshot {
             };
             let mixer_now = (p.generation, p.mixer.0);
             let mixer = match old.as_mut() {
-                Some(old) if prev_mixers.get(&p.slot) == Some(&mixer_now) => {
+                Some(old) if held || prev_mixers.get(&p.slot) == Some(&mixer_now) => {
                     std::mem::take(&mut old.mixer)
                 }
                 _ => p.mixer.1.as_ref().clone(),
@@ -696,6 +696,7 @@ impl Snapshot {
                 look,
                 sounds,
                 mixer,
+                mixer_expanded,
                 editor: p.editor.clone(),
                 ..Part::default()
             }
@@ -1132,6 +1133,30 @@ pub fn apply(rack: &mut Rack, edit: Edit) {
         Action::Output(_, o) => m.output = o.saturating_sub(1),
         Action::Solo(_, on) => return rack.set_solo_mute(slot, on, mute),
         Action::Mute(_, on) => return rack.set_solo_mute(slot, solo, on),
+        Action::BusVolume { bus, db, .. } => {
+            return rack.set_param_with_seq(
+                slot,
+                kontra_host::rack::ir::Scope::Bus(bus),
+                kontra_host::rack::ir::ParamAddr::Volume,
+                db_to_linear(db as f32),
+                seq,
+            );
+        }
+        Action::BusPan { bus, pan, .. } => {
+            return rack.set_param_with_seq(
+                slot,
+                kontra_host::rack::ir::Scope::Bus(bus),
+                kontra_host::rack::ir::ParamAddr::Pan,
+                pan as f32,
+                seq,
+            );
+        }
+        Action::BusSolo { bus, solo, .. } => {
+            return rack.set_bus_solo_with_seq(slot, bus, solo, seq);
+        }
+        Action::BusMute { bus, mute, .. } => {
+            return rack.set_bus_mute_with_seq(slot, bus, mute, seq);
+        }
         Action::Remove(_) => return rack.remove(slot),
         Action::Control {
             widget,
@@ -1219,6 +1244,10 @@ fn part_of(action: &Action) -> Option<usize> {
         | Action::Output(n, _)
         | Action::Solo(n, _)
         | Action::Mute(n, _)
+        | Action::BusVolume { part: n, .. }
+        | Action::BusPan { part: n, .. }
+        | Action::BusSolo { part: n, .. }
+        | Action::BusMute { part: n, .. }
         | Action::Remove(n)
         | Action::Control { part: n, .. }
         | Action::ControlText { part: n, .. }

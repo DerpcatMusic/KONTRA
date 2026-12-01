@@ -1741,3 +1741,147 @@ fn the_rack_mixer_docks_above_the_keyboard_and_resizes() {
     assert!(!app.view.mixer_open);
     assert!(surface(&ui, "mixer-dock").is_none());
 }
+
+/// Clicking a part strip's chevron expands its internal `MixerModel` strips
+/// inline beside that part, emits `BusVolume`/`BusPan`/`BusSolo`/`BusMute`
+/// from the same strip widget, and keeps read-only strips non-mutating.
+#[test]
+fn patch_mixer_chevron_expands_inline_bus_strips_and_emits_actions() {
+    use kontra_protocol::mixer::{MixerModel, MixerRack, MixerStrip, StripKind};
+
+    let mut ui = kontra_ui::ui();
+    let mut app = one_part();
+    app.view.mixer_open = true;
+    app.parts[0].mixer = MixerModel {
+        strips: vec![
+            MixerStrip {
+                name: "Main".into(),
+                kind: StripKind::Main,
+                bus: Some(0),
+                rack: Some(MixerRack::Bus(0)),
+                meter_bus: Some(0),
+                ..Default::default()
+            },
+            MixerStrip {
+                name: "Kick".into(),
+                kind: StripKind::Bus,
+                bus: Some(1),
+                rack: Some(MixerRack::Bus(1)),
+                meter_bus: Some(1),
+                volume_db: -3.0,
+                ..Default::default()
+            },
+            MixerStrip {
+                name: "Plate".into(),
+                kind: StripKind::Aux,
+                bus: Some(2),
+                rack: Some(MixerRack::Bus(2)),
+                meter_bus: Some(2),
+                ..Default::default()
+            },
+            MixerStrip {
+                name: "Main FX".into(),
+                kind: StripKind::Rack,
+                bus: None,
+                rack: Some(MixerRack::Main),
+                meter_bus: None,
+                read_only_reason: Some("instrument effect rack (no bus fader)".into()),
+                ..Default::default()
+            },
+        ],
+    };
+    settle(&mut ui, &mut app);
+
+    // Collapsed by default: chevron is present, inline patch tray is absent.
+    assert!(surface(&ui, "mix-0-expand").is_some());
+    assert!(surface(&ui, "mix-0-patch").is_none());
+
+    // Click chevron -> expands inline patch tray right beside part 0's strip.
+    click(&mut ui, &mut app, "mix-0-expand");
+    assert!(app.parts[0].mixer_expanded);
+    let part_strip = surface(&ui, "mix-0-strip").expect("part 0 strip");
+    let patch_tray = surface(&ui, "mix-0-patch").expect("inline patch tray");
+    assert!(
+        patch_tray.0 >= part_strip.0 + part_strip.2 - 1.,
+        "inline patch tray {patch_tray:?} sits beside part strip {part_strip:?}"
+    );
+    for idx in 0..4 {
+        assert!(
+            surface(&ui, &format!("mix-0-bus-{idx}-strip")).is_some(),
+            "internal strip {idx} must render inside inline tray"
+        );
+    }
+
+    // Double-click bus 1 fader (was -3 dB) -> resets to 0.0 dB and emits BusVolume.
+    let reset = clicks(&mut ui, &mut app, "mix-0-bus-1-volume", 2);
+    assert!(
+        reset.iter().any(|a| matches!(
+            a,
+            Action::BusVolume { part: 0, bus: 1, db } if db.abs() < 1e-6
+        )),
+        "double-click on bus 1 fader must emit Action::BusVolume(0.0): {reset:?}"
+    );
+    assert!(app.parts[0].mixer.strips[1].volume_db.abs() < 1e-4);
+
+    // Drag bus 1 fader down -> emits Action::BusVolume matching strip.volume_db.
+    let vol = surface(&ui, "mix-0-bus-1-volume").expect("bus 1 fader");
+    let cx = vol.0 + vol.2 * 0.5;
+    let mut emitted_db = None;
+    for k in 0..=4 {
+        let y = vol.1 + vol.3 * (0.25 + 0.12 * f64::from(k.min(3)));
+        let (actions, _) = frame(
+            &mut ui,
+            &mut app,
+            Input {
+                pointer: PointerInput {
+                    pos: Some(Point::new(cx, y)),
+                    buttons: if k < 4 {
+                        Buttons::PRIMARY
+                    } else {
+                        Buttons::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        for a in actions {
+            if let Action::BusVolume {
+                part: 0,
+                bus: 1,
+                db,
+            } = a
+            {
+                emitted_db = Some(db);
+            }
+        }
+    }
+    let db_val = emitted_db.expect("dragging bus 1 fader must emit Action::BusVolume");
+    assert!(db_val < -1.0, "downward drag lowered dB, got {db_val}");
+    assert!(
+        (f64::from(app.parts[0].mixer.strips[1].volume_db) - db_val).abs() < 1e-3,
+        "emitted dB {db_val} must match strip.volume_db {}",
+        app.parts[0].mixer.strips[1].volume_db
+    );
+
+    // Click Solo & Mute on bus 1 -> emits BusSolo / BusMute.
+    let solo_actions = click(&mut ui, &mut app, "mix-0-bus-1-solo");
+    assert!(solo_actions.contains(&Action::BusSolo {
+        part: 0,
+        bus: 1,
+        solo: true,
+    }));
+    let mute_actions = click(&mut ui, &mut app, "mix-0-bus-1-mute");
+    assert!(mute_actions.contains(&Action::BusMute {
+        part: 0,
+        bus: 1,
+        mute: true,
+    }));
+
+    // Read-only rack strip (index 3) emits no mutations on double-click.
+    let ro_actions = clicks(&mut ui, &mut app, "mix-0-bus-3-volume", 2);
+    assert!(
+        ro_actions.is_empty(),
+        "read-only strip must not emit bus edits: {ro_actions:?}"
+    );
+}
