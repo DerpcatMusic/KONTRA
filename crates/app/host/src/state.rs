@@ -169,6 +169,9 @@ pub struct SavedView {
     pub browser_hidden: bool,
     pub keyboard_hidden: bool,
     pub keys_hidden: bool,
+    pub mixer_open: bool,
+    /// The docked mixer's height in points; 0 is content-derived.
+    pub mixer_height: f32,
     pub mixer_wide: bool,
     pub octave: i8,
     pub scale: u8,

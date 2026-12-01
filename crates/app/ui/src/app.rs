@@ -1,6 +1,6 @@
-//! The editor: header (stats, master, switches), browser, Rack/Mixer/Report
-//! tabs, and keyboard along the foot. Built each frame from [`App`], emitting
-//! [`Action`]s for the host.
+//! The editor: header (stats, master, switches), browser, Rack/Report tabs,
+//! docked mixer, and keyboard along the foot. Built each frame from [`App`],
+//! emitting [`Action`]s for the host.
 
 mod browser;
 mod editor;
@@ -234,7 +234,6 @@ pub struct Stats {
 pub enum Tab {
     #[default]
     Rack,
-    Mixer,
     Report,
 }
 
@@ -305,6 +304,9 @@ pub struct View {
     pub menu: Option<String>,
     pub files: Option<crate::input::FileDrag>,
     pub pointer: Option<Point>,
+    pub mixer_open: bool,
+    /// The docked mixer's height, dragged at its top edge; 0 is content-derived.
+    pub mixer_height: f64,
     pub mixer_wide: bool,
     pub report_search: String,
     pub report_open: Option<usize>,
@@ -494,14 +496,17 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
         middle.push(edge(ui));
     }
     let modal = app.pick.is_some() || app.view.sheet.is_some();
+    let rack_w = app.width - width;
     let work = main(ui, app, &mut out).grow(1).min_w(0).min_h(0);
-    let keyboard = keys(ui, app, app.width - width, &mut out);
-    middle.push(
-        col![work, rule(), keyboard.shrink(0).fill(Role::Surface)]
-            .grow(1)
-            .min_w(0)
-            .min_h(0),
-    );
+    let mut column = vec![work];
+    if let Some((edge, dock)) = mixer::dock(ui, app, &mut out) {
+        column.push(edge);
+        column.push(dock);
+    }
+    let keyboard = keys(ui, app, rack_w, &mut out);
+    column.push(rule());
+    column.push(keyboard.shrink(0).fill(Role::Surface).id("keyboard-bar"));
+    middle.push(col(column).grow(1).min_w(0).min_h(0).id("work-column"));
     let base = col![
         header.shrink(0).fill(Role::Surface),
         loading_bar(app),
@@ -593,11 +598,7 @@ fn loading_bar(app: &App) -> El {
 
 fn main(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let mut tabs = vec![block(SPACE, HAIR).shrink(0)];
-    for (which, label) in [
-        (Tab::Rack, "Rack"),
-        (Tab::Mixer, "Mixer"),
-        (Tab::Report, "Report"),
-    ] {
+    for (which, label) in [(Tab::Rack, "Rack"), (Tab::Report, "Report")] {
         let t = tab(ui, format!("tab-{label}"), label, app.view.tab == which);
         if t.changed {
             app.view.tab = which;
@@ -606,7 +607,6 @@ fn main(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     }
     let shown = match app.view.tab {
         Tab::Rack => rack::view(ui, app, out),
-        Tab::Mixer => mixer::view(ui, app, out),
         Tab::Report => report::view(ui, app, out),
     };
     col![
@@ -709,6 +709,10 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         app.master = master;
         out.push(Action::Master(master));
     }
+    let mixer = icon_button(ui, "mixer", Icon::Mixer, "Mixer", app.view.mixer_open);
+    if mixer.changed {
+        app.view.mixer_open = !app.view.mixer_open;
+    }
     let keyboard = icon_button(
         ui,
         "keyboard",
@@ -744,6 +748,7 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             .h(MARK)
             .el(),
         vrule().h(CONTROL * 0.6),
+        mixer.el,
         keyboard.el,
         thru.el.tip("Pass MIDI through to the host"),
         panic.el.tip("Stop every note"),

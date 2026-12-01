@@ -99,7 +99,7 @@ pixels; the Original look follows them, the KONTRA look keeps our tokens.
 | Check | Tier | Target / OS | Exact Command | Pass Criterion | Status / Observed Evidence |
 |---|---|---|---|---|---|
 | Spec proof gate | Doc | any | `python3 tools/check-spec-proof.py plugins/kontra/docs/specs/mixers.md` | Exit 0, zero proof errors | PASS (2026-12-01, linux-x86_64) |
-| Unit 1 dock layout | Validator/Runtime | linux-x86_64 | `build-slot cargo nextest run -p kontra-ui -E 'test(the_rack_mixer_docks_above_the_keyboard_and_resizes)'` + `app_shot` at min/default/1.8× | Dock between work area and keyboard at every size | PENDING |
+| Unit 1 dock layout | Validator/Runtime | linux-x86_64 | `build-slot cargo nextest run -p kontra-ui -E 'test(the_rack_mixer_docks_above_the_keyboard_and_resizes)'` + `app_shot` at min/default/1.8× | Dock between work area and keyboard at every size | PASS (2026-12-01, linux-x86_64, PR #437: 36/36 kontra-ui tests; dock 237.4px above 50px keyboard at 940×600, 1180×780, 2124×1404) |
 | Units 2–5 | Validator/Runtime | linux-x86_64 | the proof named per unit above | Per unit | PENDING |
 | Full PR verification gate | Validator/Runtime | linux-x86_64 | `matari check origin/main --project kontra` | fmt, tests, clippy, ratchets green | PENDING |
 

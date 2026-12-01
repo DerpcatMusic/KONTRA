@@ -383,6 +383,252 @@ pub fn wedge(
     }
 }
 
+/// Classic KONTRA two-triangle stereo panner: opposing left and right wedges
+/// meeting at the centre, filling outward from centre to the current pan
+/// (`-1..=1`). Click, drag or arrow keys move it; double-click centres.
+pub fn pan_wedges(
+    ui: &mut Ui,
+    id: impl Into<Id>,
+    name: &str,
+    readout: &str,
+    pan: &mut f64,
+    (w, h): (f64, f64),
+) -> Response {
+    let id: Id = id.into();
+    let before = *pan;
+    let r = ui.get(id.clone());
+    if (r.pressed || (r.held && r.drag_delta != Vec2::ZERO))
+        && let Some(p) = ui.local(id.clone())
+        && w > 0.
+    {
+        *pan = ((p.x / w) * 2. - 1.).clamp(-1., 1.);
+    }
+    morf::widgets::stepped(ui, id.as_str(), pan, &(-1.0..=1.0));
+    if let Some(v) = ui.requested_value(id.clone()) {
+        *pan = v.clamp(-1., 1.);
+    }
+    if ui.double_click(id.clone()) {
+        *pan = 0.;
+    }
+    let val = pan.clamp(-1., 1.);
+    let hover = ui.state(id.clone()).hover as f32;
+    let el = canvas(move |s| {
+        let (w, h) = (s.width, s.height);
+        let mid = w * 0.5;
+        let gap = 1.;
+        let l_end = (mid - gap * 0.5).max(0.);
+        let r_start = (mid + gap * 0.5).min(w);
+        // Opposing wedges: full height at the outer edges, tapering to a point at centre.
+        let left_y = |x: f64| {
+            let u = if l_end > 0. { (l_end - x) / l_end } else { 0. };
+            h * (1. - u.clamp(0., 1.))
+        };
+        let right_y = |x: f64| {
+            let span = (w - r_start).max(1.);
+            let u = (x - r_start) / span;
+            h * (1. - u.clamp(0., 1.))
+        };
+        let trap = |x0: f64, x1: f64, y0: f64, y1: f64| {
+            Path::polyline(
+                [
+                    Point::new(x0, h),
+                    Point::new(x1, h),
+                    Point::new(x1, y1),
+                    Point::new(x0, y0),
+                ],
+                true,
+            )
+        };
+        let track = lift(3);
+        let lit = Fill::from(Color::oklch(0.80 + 0.08 * hover, 0., 0.));
+        let mut draw = vec![
+            Draw::fill(trap(0., l_end, left_y(0.), left_y(l_end)), track.clone()),
+            Draw::fill(trap(r_start, w, right_y(r_start), right_y(w)), track),
+        ];
+        if val < -0.005 {
+            let x = (l_end * (1. + val)).clamp(0., l_end);
+            draw.push(Draw::fill(trap(x, l_end, left_y(x), left_y(l_end)), lit));
+            draw.push(Draw::fill(
+                rect_path(x - 0.75, left_y(x), x + 0.75, h),
+                Fill::from(Color::oklch(0.92, 0., 0.)),
+            ));
+        } else if val > 0.005 {
+            let x = (r_start + (w - r_start) * val).clamp(r_start, w);
+            draw.push(Draw::fill(
+                trap(r_start, x, right_y(r_start), right_y(x)),
+                lit,
+            ));
+            draw.push(Draw::fill(
+                rect_path(x - 0.75, right_y(x), x + 0.75, h),
+                Fill::from(Color::oklch(0.92, 0., 0.)),
+            ));
+        } else {
+            draw.push(Draw::fill(
+                rect_path(mid - 0.75, h * 0.25, mid + 0.75, h),
+                Fill::from(Color::oklch(0.86, 0., 0.)),
+            ));
+        }
+        draw
+    })
+    .w(w)
+    .h(h)
+    .shrink(0)
+    .cursor(Cursor::Hand)
+    .focusable()
+    .a11y(A11y::Slider {
+        value: *pan,
+        min: -1.,
+        max: 1.,
+    })
+    .named(name.to_owned())
+    .tip(format!("{name} {readout} · double-click to centre"))
+    .id(id);
+    Response {
+        el,
+        changed: *pan != before,
+    }
+}
+
+/// Integrated stereo dB meter and vertical fader: dual L/R bars painted on a
+/// fixed green→amber→red dB gradient inside a recessed well, with the fader
+/// handle riding directly over the meter. Dragging sweeps `range`, arrow keys
+/// step it, and double-click resets to `default`.
+#[allow(clippy::too_many_arguments)]
+pub fn fader_meter(
+    ui: &mut Ui,
+    id: impl Into<Id>,
+    name: &str,
+    readout: &str,
+    db: &mut f64,
+    range: RangeInclusive<f64>,
+    default: f64,
+    peaks: [f32; 2],
+    (w, h): (f64, f64),
+) -> Response {
+    let id: Id = id.into();
+    let before = *db;
+    ui.drag(id.clone(), db, range.clone(), h.max(CONTROL * 2.), true);
+    morf::widgets::stepped(ui, id.as_str(), db, &range);
+    if ui.double_click(id.clone()) {
+        *db = default;
+    }
+    let (lo, hi) = (*range.start(), *range.end());
+    let span = (hi - lo).max(1.);
+    let norm = |v_db: f64| ((v_db - lo) / span).clamp(0., 1.);
+    let fader_t = norm(*db);
+    let peak_t = peaks.map(|p| {
+        if p <= 1e-4 {
+            0.
+        } else {
+            norm(20. * f64::from(p).log10())
+        }
+    });
+    let zero_t = norm(0.);
+    let ticks_t = [-12., -24., -48.].map(norm);
+    let hover = ui.state(id.clone()).hover as f32;
+    let el = canvas(move |s| {
+        let (w, h) = (s.width, s.height);
+        let pad = 2.;
+        let gap = 1.5;
+        let inner_h = (h - pad * 2.).max(1.);
+        let y_at = |t: f64| pad + inner_h * (1. - t.clamp(0., 1.));
+        let inner_w = (w - pad * 2. - gap).max(2.);
+        let bar_w = inner_w * 0.5;
+        let lx0 = pad;
+        let lx1 = pad + bar_w;
+        let rx0 = lx1 + gap;
+        let rx1 = w - pad;
+
+        // Top-to-bottom fixed dB gradient locked to the full meter height:
+        // +12 dB red -> 0 dB amber -> -12 dB lime -> -24..-60 dB studio green.
+        let clip_stop = (1. - zero_t).clamp(0.05, 0.45) as f32;
+        let grad = Fill::from(Gradient::linear(
+            180.,
+            [
+                (0.0, Color::oklch(0.60, 0.22, 24.)),
+                ((clip_stop - 0.02).max(0.02), Color::oklch(0.64, 0.21, 28.)),
+                (clip_stop, Color::oklch(0.78, 0.17, 78.)),
+                ((clip_stop + 0.14).min(0.65), Color::oklch(0.76, 0.16, 120.)),
+                (0.62, Color::oklch(0.68, 0.16, 146.)),
+                (1.0, Color::oklch(0.54, 0.13, 154.)),
+            ],
+        ));
+
+        let mut draw = vec![
+            // Recessed meter well.
+            Draw::fill(rect_path(0., 0., w, h), Role::Field),
+        ];
+
+        // Dual L/R full-height gradient bars masked above each channel's peak so
+        // the colour scale stays anchored to physical dB (never squashed to bar height).
+        let cover = Role::Field.alpha(0.86);
+        for ((x0, x1), pt) in [((lx0, lx1), peak_t[0]), ((rx0, rx1), peak_t[1])] {
+            draw.push(Draw::fill(rect_path(x0, pad, x1, h - pad), grad.clone()));
+            let py = y_at(pt);
+            if py > pad {
+                draw.push(Draw::fill(rect_path(x0, pad, x1, py), cover.clone()));
+            }
+        }
+
+        // Subtle fader-level sheen below the handle so fader positions read on silent channels.
+        let fy = y_at(fader_t);
+        draw.push(Draw::fill(
+            rect_path(pad, fy, w - pad, h - pad),
+            Role::Ink.alpha(0.06),
+        ));
+
+        // dB scale ticks (-48, -24, -12) and brighter 0 dB unity reference.
+        for t in ticks_t {
+            let ty = y_at(t);
+            draw.push(Draw::fill(
+                rect_path(pad, ty - 0.5, w - pad, ty + 0.5),
+                Role::Ink.alpha(0.14),
+            ));
+        }
+        let zy = y_at(zero_t);
+        draw.push(Draw::fill(
+            rect_path(pad, zy - 0.5, w - pad, zy + 0.5),
+            Role::Ink.alpha(0.32),
+        ));
+
+        // Sleek horizontal fader handle riding inside the meter.
+        let cap_half = 3.5;
+        let cy = fy.clamp(pad + cap_half, h - pad - cap_half);
+        draw.push(Draw::fill(
+            rect_path(1., cy - cap_half - 1., w - 1., cy + cap_half + 1.),
+            Role::Background.alpha(0.85),
+        ));
+        draw.push(Draw::fill(
+            rect_path(1.5, cy - cap_half, w - 1.5, cy + cap_half),
+            Fill::from(Color::oklch(0.36 + 0.09 * hover, 0., 0.)),
+        ));
+        draw.push(Draw::fill(
+            rect_path(2., cy - 0.75, w - 2., cy + 0.75),
+            Fill::from(Color::oklch(0.92, 0., 0.)),
+        ));
+        draw
+    })
+    .w(w)
+    .h(h)
+    .stroke(Role::Ink.alpha(0.16))
+    .stroke_width(HAIR)
+    .shrink(0)
+    .cursor(Cursor::Hand)
+    .focusable()
+    .a11y(A11y::Slider {
+        value: *db,
+        min: lo,
+        max: hi,
+    })
+    .named(name.to_owned())
+    .tip(format!("{name} {readout} · double-click for 0.0 dB"))
+    .id(id);
+    Response {
+        el,
+        changed: *db != before,
+    }
+}
+
 /// A horizontal-drag numeric readout with icon and double-click reset.
 pub fn nudge(
     ui: &mut Ui,

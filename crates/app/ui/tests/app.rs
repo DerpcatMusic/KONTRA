@@ -55,7 +55,11 @@ fn clicks_drive_the_editor_and_idle_costs_no_frames() {
         click(&mut ui, &mut app, "part-0-output/list/2"),
         vec![Action::Output(0, 2)]
     );
-    click(&mut ui, &mut app, "tab-Mixer");
+    click(&mut ui, &mut app, "mixer");
+    assert!(
+        app.view.mixer_open,
+        "the header button opens the docked mixer"
+    );
     assert_eq!(
         click(&mut ui, &mut app, "mix-0-sm-mute"),
         vec![Action::Mute(0, true)],
@@ -547,18 +551,19 @@ fn morf_audit_passes_across_sizes_and_views() {
             .join("\n")
     );
 
-    // 2. Mixer tab.
-    app.view.tab = app::Tab::Mixer;
+    // 2. Docked mixer above the keyboard.
+    app.view.mixer_open = true;
     let findings = morf::audit::audit(&mut ui, sizes, |ui| app::view(ui, &mut app).el);
     assert!(
         findings.is_empty(),
-        "Mixer view audit findings:\n{}",
+        "Docked mixer view audit findings:\n{}",
         findings
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n")
     );
+    app.view.mixer_open = false;
 
     // 3. Report tab.
     app.view.tab = app::Tab::Report;
@@ -1606,4 +1611,133 @@ fn the_scan_line_sits_below_the_format_tags() {
             "{tag} {t:?} overlaps the scan line {scan:?}"
         );
     }
+}
+
+/// The rack mixer sits docked between the rack work area and the keyboard,
+/// toggled from the header (not a tab), takes its default height from its
+/// content, and resizes when its top edge is dragged.
+#[test]
+fn the_rack_mixer_docks_above_the_keyboard_and_resizes() {
+    let mut ui = kontra_ui::ui();
+    let mut app = App {
+        parts: vec![
+            Part {
+                name: "2 Horns KS".into(),
+                library: "Afflatus".into(),
+                output: 1,
+                level: vec![[0.4, 0.35]],
+                ..Part::default()
+            },
+            Part {
+                name: "16 Violins".into(),
+                library: "Areia".into(),
+                output: 2,
+                volume: -3.5,
+                pan: -0.25,
+                ..Part::default()
+            },
+        ],
+        ..App::default()
+    };
+    settle(&mut ui, &mut app);
+    assert!(surface(&ui, "tab-Rack").is_some());
+    assert!(surface(&ui, "tab-Report").is_some());
+    assert!(
+        surface(&ui, "tab-Mixer").is_none(),
+        "Mixer is no longer a tab"
+    );
+    assert!(
+        surface(&ui, "mixer-dock").is_none(),
+        "dock starts collapsed"
+    );
+
+    // Toggle open from the header.
+    click(&mut ui, &mut app, "mixer");
+    assert!(app.view.mixer_open);
+    let rack = surface(&ui, "rack").expect("rack visible above dock");
+    let dock = surface(&ui, "mixer-dock").expect("mixer dock visible");
+    let keys = surface(&ui, "keyboard-bar").expect("keyboard visible below dock");
+    let browser = surface(&ui, "browser-column").expect("browser column visible");
+    assert!(
+        rack.1 + rack.3 <= dock.1 + 1.,
+        "rack {rack:?} sits above mixer dock {dock:?}"
+    );
+    assert!(
+        dock.1 + dock.3 <= keys.1 + 1.,
+        "mixer dock {dock:?} sits above keyboard {keys:?}"
+    );
+    assert!(
+        dock.0 >= browser.0 + browser.2 - 1.,
+        "mixer dock {dock:?} sits beside full-height browser {browser:?}"
+    );
+    let default_h = dock.3;
+    assert!(default_h > 0., "content-derived dock height");
+
+    // Master strip sits at the right end of the dock and binds the same master gain.
+    let part1_vol = surface(&ui, "mix-1-volume").expect("part 1 fader visible");
+    let master = surface(&ui, "mix-master").expect("master strip visible at right of dock");
+    let master_vol = surface(&ui, "mix-master-volume").expect("master fader visible");
+    assert!(
+        master.0 >= part1_vol.0 + part1_vol.2,
+        "master strip {master:?} sits to the right of part strips {part1_vol:?}"
+    );
+    assert!(
+        (master_vol.1 - part1_vol.1).abs() < 2.,
+        "master fader {master_vol:?} aligns vertically with part fader {part1_vol:?}"
+    );
+    app.master = -6.0;
+    settle(&mut ui, &mut app);
+    let reset_actions = clicks(&mut ui, &mut app, "mix-master-volume", 2);
+    assert!(
+        reset_actions
+            .iter()
+            .any(|a| matches!(a, Action::Master(v) if v.abs() < 1e-6)),
+        "double-clicking master fader emits Action::Master(0.0): {reset_actions:?}"
+    );
+    assert!(app.master.abs() < 1e-6);
+
+    // Drag the top edge up to make the dock taller, then double-click to reset.
+    let edge = surface(&ui, "mixer-edge").expect("mixer resize edge visible");
+    let (x, y) = (edge.0 + edge.2 / 2., edge.1 + edge.3 / 2.);
+    for k in 0..=6 {
+        let pointer = PointerInput {
+            pos: Some(Point::new(x, y - f64::from(k.min(5)) * 12.)),
+            buttons: if k < 6 {
+                Buttons::PRIMARY
+            } else {
+                Buttons::default()
+            },
+            ..Default::default()
+        };
+        frame(
+            &mut ui,
+            &mut app,
+            Input {
+                pointer,
+                ..Default::default()
+            },
+        );
+    }
+    settle(&mut ui, &mut app);
+    let grown = surface(&ui, "mixer-dock").expect("resized mixer dock");
+    assert!(
+        grown.3 > default_h + 30.,
+        "dragging edge up grows dock: before={default_h} after={}",
+        grown.3
+    );
+
+    // Double-click resets to content-derived height.
+    clicks(&mut ui, &mut app, "mixer-edge", 2);
+    assert_eq!(app.view.mixer_height, 0.);
+    let reset = surface(&ui, "mixer-dock").expect("reset mixer dock");
+    assert!(
+        (reset.3 - default_h).abs() < 1.5,
+        "double-click restores default height: before={default_h} reset={}",
+        reset.3
+    );
+
+    // Header button closes the dock again.
+    click(&mut ui, &mut app, "mixer");
+    assert!(!app.view.mixer_open);
+    assert!(surface(&ui, "mixer-dock").is_none());
 }

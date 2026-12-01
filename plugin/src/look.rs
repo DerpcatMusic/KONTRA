@@ -7,7 +7,19 @@ use kontra_ui::app::{
     View,
 };
 
-const TABS: [Tab; 3] = [Tab::Rack, Tab::Mixer, Tab::Report];
+/// A tab as saved: Report keeps index 2 beside the retired Mixer tab (1), so
+/// older builds still read it and legacy `tab == 1` opens the docked mixer.
+fn tab_index(tab: Tab) -> u8 {
+    match tab {
+        Tab::Rack => 0,
+        Tab::Report => 2,
+    }
+}
+
+fn tab_of(n: u8) -> Tab {
+    if n == 2 { Tab::Report } else { Tab::Rack }
+}
+
 const PART_TABS: [PartTab; 7] = [
     PartTab::Interface,
     PartTab::Articulations,
@@ -79,10 +91,12 @@ pub fn scale_of(saved: u8) -> u32 {
 pub fn saved(app: &App, slots: &[usize]) -> SavedView {
     let v = &app.view;
     SavedView {
-        tab: index(&TABS, &v.tab),
+        tab: tab_index(v.tab),
         browser_hidden: v.browser_hidden,
         keyboard_hidden: v.keyboard_hidden,
         keys_hidden: v.keys_hidden,
+        mixer_open: v.mixer_open,
+        mixer_height: v.mixer_height as f32,
         mixer_wide: v.mixer_wide,
         octave: v.octave,
         scale: u8::try_from(v.scale).unwrap_or(0),
@@ -112,10 +126,12 @@ pub fn saved(app: &App, slots: &[usize]) -> SavedView {
 /// they load.
 pub fn apply(app: &mut App, s: &SavedView) {
     app.view = View {
-        tab: pick(&TABS, s.tab),
+        tab: tab_of(s.tab),
         browser_hidden: s.browser_hidden,
         keyboard_hidden: s.keyboard_hidden,
         keys_hidden: s.keys_hidden,
+        mixer_open: s.mixer_open || s.tab == 1,
+        mixer_height: f64::from(s.mixer_height),
         mixer_wide: s.mixer_wide,
         octave: s.octave,
         scale: scale_of(s.scale),
@@ -163,7 +179,9 @@ mod tests {
     #[test]
     fn the_view_comes_back_as_it_was_left() {
         let mut app = App::default();
-        app.view.tab = Tab::Mixer;
+        app.view.tab = Tab::Report;
+        app.view.mixer_open = true;
+        app.view.mixer_height = 310.;
         app.view.browser_hidden = true;
         app.view.octave = -1;
         app.view.scale = 75;
@@ -184,8 +202,24 @@ mod tests {
         let mut again = App::default();
         apply(&mut again, &saved);
         assert_eq!(
-            (again.view.tab, again.view.browser_hidden),
-            (Tab::Mixer, true)
+            (
+                again.view.tab,
+                again.view.mixer_open,
+                again.view.browser_hidden
+            ),
+            (Tab::Report, true, true)
+        );
+        assert!(
+            (again.view.mixer_height - 310.).abs() < 1e-3,
+            "the docked mixer's height"
+        );
+        // Legacy project states saved on the retired Mixer tab (1) open the docked mixer.
+        let legacy_mixer = SavedView::read(r#"{"tab":1}"#);
+        let mut restored_mixer = App::default();
+        apply(&mut restored_mixer, &legacy_mixer);
+        assert_eq!(
+            (restored_mixer.view.tab, restored_mixer.view.mixer_open),
+            (Tab::Rack, true)
         );
         assert_eq!((again.view.octave, again.view.scale), (-1, 75));
         assert!((again.view.split - 0.3).abs() < 1e-6, "the browser's split");

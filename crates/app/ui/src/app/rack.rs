@@ -178,25 +178,13 @@ pub(super) fn pan_text(pan: f64) -> String {
     }
 }
 
-/// A part's pan: its readout over a short slider.
+/// A part's pan: its readout over the classic two-triangle panner.
 pub(super) fn pan(ui: &mut Ui, id: String, value: &mut f64) -> Response {
-    let s = kit::slider(
-        ui,
-        id,
-        "Pan",
-        value,
-        -1.0..=1.0,
-        0.,
-        (TEXT * 3., TEXT * 0.9),
-    );
-    let el = col![
-        caption(pan_text(*value))
-            .text_size(TEXT * 0.75)
-            .fill(secondary()),
-        s.el
-    ]
-    .align(Align::Center)
-    .shrink(0);
+    let text = pan_text(*value);
+    let s = kit::pan_wedges(ui, id, "Pan", &text, value, (TEXT * 3.25, TEXT * 0.85));
+    let el = col![caption(text).text_size(TEXT * 0.72).fill(secondary()), s.el]
+        .align(Align::Center)
+        .shrink(0);
     Response {
         el,
         changed: s.changed,

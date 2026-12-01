@@ -332,7 +332,7 @@ fn parts() -> Vec<Part> {
                 .collect(),
             open: true,
             tab: PartTab::Articulations,
-            level: vec![[0.3; 2]],
+            level: vec![[0.74, 0.60]],
             ..Part::default()
         },
         Part {
@@ -343,6 +343,7 @@ fn parts() -> Vec<Part> {
             volume: -3.5,
             pan: -0.3,
             keys: vec![(55, 100)],
+            level: vec![[0.28, 0.34]],
             ..Part::default()
         },
         Part {
@@ -351,6 +352,7 @@ fn parts() -> Vec<Part> {
             output: 3,
             keys: vec![(21, 108)],
             solo: true,
+            level: vec![[0.98, 0.86]],
             ..Part::default()
         },
     ]
@@ -435,8 +437,29 @@ fn main() -> Result<(), Box<dyn Error>> {
         s.click("part-0-sound-Modulation")?;
         s.save("sound-modulation")?;
         s.click("part-0-tab-Articulations")?;
-        s.click("tab-Mixer")?;
+        s.click("mixer")?;
+        if let Some(scene) = s.ui.scene() {
+            let rect = |id: &str| {
+                scene.surface(id).map(|f| {
+                    (
+                        f.frame.x,
+                        f.frame.y,
+                        f.frame.size.width,
+                        f.frame.size.height,
+                    )
+                })
+            };
+            println!(
+                "{{\"state\":\"mixer-metrics\",\"width\":{},\"height\":{},\"rack\":{:?},\"mixer_dock\":{:?},\"keyboard\":{:?}}}",
+                size.0,
+                size.1,
+                rect("rack"),
+                rect("mixer-dock"),
+                rect("keyboard-bar"),
+            );
+        }
         s.save("mixer")?;
+        s.click("mixer")?;
         s.click("tab-Report")?;
         s.click("report-0")?;
         s.save("report")?;
