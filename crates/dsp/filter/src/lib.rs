@@ -875,7 +875,8 @@ mod tests {
             pass: Pass::Band,
             ladder: Some(LadderKind::ZeroDelay(2)),
             gain: 0.25,
-            ..shape(Pass::Low, 1)
+            damping: [2.0, 3.0, 2.0],
+            ..shape(Pass::Low, 2)
         };
         let mut band = Svf::new(shape);
         band.set_cutoff(shape.hz, 48_000);
