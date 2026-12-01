@@ -428,6 +428,9 @@ pub struct BusSpec {
     pub pan: f32,
     #[serde(default = "default_true")]
     pub to_main: bool,
+    /// The stem it plays on (`ir::Bus::output`); 0 the main.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub output: u8,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -771,4 +774,8 @@ pub struct GroupSpec {
     pub mods: Vec<ModSpec>,
     #[serde(default)]
     pub zones: Vec<ZoneSpec>,
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
 }

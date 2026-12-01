@@ -750,6 +750,8 @@ pub struct Bus {
     pub sends: Vec<ir::BusSend>,
     /// Plays on the main output ([`ir::Bus::to_main`]).
     pub to_main: bool,
+    /// The stem it plays on ([`ir::Bus::output`]).
+    pub output: u8,
     /// A disabled bus starts no voices (purged mic): it costs no CPU.
     pub enabled: bool,
     /// Routes moving its inserts ([`ir::Bus::mods`]) and the blends they read.
@@ -855,6 +857,47 @@ pub struct Dormant {
 }
 
 impl Plan {
+    /// Stems a bus can play on: the main (0) and 15 more.
+    pub const STEMS: u8 = 16;
+
+    /// The plan bus `generic` addresses (`BUS_OFFSET + n` is bus `n + 1`).
+    fn bus_at(generic: i32) -> Option<usize> {
+        generic
+            .checked_sub(par_values::BUS_OFFSET - 1)
+            .filter(|&b| b > 0)
+            .and_then(|b| usize::try_from(b).ok())
+    }
+
+    /// Routes the bus `generic` addresses to stem `value` (-1 the main), as
+    /// `$ENGINE_PAR_OUTPUT_CHANNEL` does. False for no such bus or stem.
+    /// The engine takes it only while it builds: a stem is graph shape.
+    pub fn route_bus(&mut self, value: i32, generic: i32) -> bool {
+        let stem = match value {
+            -1 => Some(0),
+            v => u8::try_from(v).ok().filter(|&s| s < Self::STEMS),
+        };
+        match (
+            stem,
+            Self::bus_at(generic).and_then(|b| self.buses.get_mut(b)),
+        ) {
+            (Some(stem), Some(bus)) => {
+                bus.output = stem;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The stem the bus `generic` addresses plays on, -1 for the main.
+    #[must_use]
+    pub fn bus_output_par(&self, generic: i32) -> Option<i32> {
+        let bus = self.buses.get(Self::bus_at(generic)?)?;
+        Some(match bus.output {
+            0 => -1,
+            n => i32::from(n),
+        })
+    }
+
     /// Note-table entries for a voice limit: a held or stolen note keeps its
     /// entry, so at least one per voice, 128 at least. The queue holds four per note.
     // ponytail: capped at 4096 (per-note group masks); raise if a library plays more.
@@ -880,6 +923,7 @@ impl Plan {
                 inserts: Vec::new(),
                 sends: Vec::new(),
                 to_main: true,
+                output: 0,
                 enabled: true,
                 mods: Vec::new(),
                 blends: Vec::new(),

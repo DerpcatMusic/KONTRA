@@ -388,6 +388,7 @@ fn parts() -> Vec<Part> {
                         rack: Some(kontra_protocol::mixer::MixerRack::Bus(2)),
                         meter_bus: Some(2),
                         volume_db: -6.0,
+                        output: 2,
                         inserts: vec![kontra_protocol::mixer::InsertSlot {
                             slot: 0,
                             name: "Reverb".into(),

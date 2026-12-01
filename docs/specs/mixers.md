@@ -79,9 +79,17 @@ pixels; the Original look follows them, the KONTRA look keeps our tokens.
 4. ✅ #444 **Inserts and sends.** Per strip: insert slots (bypass, remove, replace
    by `SlotKind`), send levels. Proof: removing a reverb send nulls against
    a render of the instrument without that effect.
-5. **Bus outputs.** Plugin ports per bus, `NumOutputChannels` from them
+5. ✅ #450 **Bus outputs.** Plugin ports per bus, `NumOutputChannels` from them
    (shared with Kontakt multi-out scripts and Superior Drummer). Proof: a bus
    routed to output n renders only on port n.
+   `ir::Bus::output` names a bus's stem; `racks::graph::lower` gives each used
+   stem its own `Output`, and the host maps stem n to the part's port + n. Stem
+   0 alone runs the instrument insert, send and main racks, so a bus on stem
+   n > 0 skips them, as Kontakt does for a bus routed to an output; the Kontakt
+   translator encodes that and still reports a bus routed to output 0 (which
+   keeps the racks here). `$ENGINE_PAR_OUTPUT_CHANNEL` on a bus routes it in
+   `on init` (the graph is lowered again after init); later writes are refused,
+   as a stem changes the graph. The strip shows its stem; it is not edited here.
 
 ### Invariants
 - No format branch in `ui`, `ui-view` or the host's mixer derivation.
@@ -103,7 +111,7 @@ pixels; the Original look follows them, the KONTRA look keeps our tokens.
 | Unit 2 MixerModel & bus index/mute/solo | Validator/Runtime | linux-x86_64 | `build-slot cargo nextest run --cargo-profile dsp-dev -p kontra-host -E 'binary(mixer_model) \| test(an_attached_level_meter_shows_its_channel)'` | Kontakt multi-bus + UVI aux derive strips from IR; bus meter matches `Scope::Bus(b)` (fails before); Kontakt bus 15 still meters (`BUSES` = 17); mute is a gain multiplier; host solo keeps a soloed bus's aux return open (fails before) | PASS (2026-12-01, linux-x86_64, PR #440: 5/5 named tests; clippy `-D warnings` clean) |
 | Unit 3 patch mixer view & bus fader null test | Validator/Runtime | linux-x86_64 | `build-slot cargo nextest run --cargo-profile dsp-dev -p kontra-host -p kontra-ui -E 'test(patch_mixer_chevron) \| test(bus_fader_move)'` + `app_shot` (`mixer-patch`) | Inline chevron expands the part's bus strips with the shared strip widget; a bus fader move nulls against the 0 dB render scaled by the shown dB (< -90 dB at -12/-6/+3 dB) | PASS (2026-12-01, linux-x86_64, PR #442: 37/37 `mixer_model` + `kontra-ui` app/tokens tests; `mixer-patch` shots at 940×600, 1180×780, 2124×1404 checked) |
 | Unit 4 inserts & sends | Validator/Runtime | linux-x86_64 | `build-slot cargo nextest run --cargo-profile dsp-dev -p kontra-host -p kontra-ui -E 'test(removing_a_reverb_send_nulls) \| test(a_mixer_bypasses_removes_and_replaces) \| test(patch_strip_inserts_and_sends)'` + `app_shot` (`mixer-patch`) | Removing a reverb send nulls against the instrument built without it, for an instrument send-levels slot and for a bus send into an aux (< -90 dB; kept reverb > -20 dB); bypass/remove/replace reach a script-free part's rack (both proofs fail with the path disabled); faders stay level beside effect rows | PASS (2026-12-01, linux-x86_64, PR #444: 40/40 `mixer_model` + `kontra-ui` app/tokens tests; `mixer-patch` shots at 940×600, 1180×780, 2124×1404 checked; engine line ratchet held at 15480) |
-| Unit 5 | Validator/Runtime | linux-x86_64 | the proof named per unit above | Per unit | PENDING |
+| Unit 5 bus outputs | Validator/Runtime | linux-x86_64 | `build-slot cargo nextest run -p kontra-host -p kontra-format-kontakt -p kontra-engine -E 'test(a_bus_routed_to_output_n) \| test(a_script_routes_a_bus) \| test(kt22_insert_bus_phase_invert) \| test(output_channels_and_disable_logging) \| test(dsp_primitives)'` + `app_shot` (`mixer-patch`) | A bus routed to stem 1 or 2 renders only on plugin port 1 or 2 (others < 1e-6) at 4× the main-stem level under a 0.25 main rack (racks skipped); a script's `on init` route grows the engine to 3 stems, plays only on stem 2 and reads back 2; the translator encodes output n > 0 with no loss note | PASS (2026-12-01, linux-x86_64, PR #450: named tests green; `mixer-patch` shots at 940×600, 1180×780, 2124×1404 checked ("Aux · +2" label); engine line ratchet lowered to 15479) |
 | Full PR verification gate | Validator/Runtime | linux-x86_64 | `matari check origin/main --project kontra` | fmt, tests, clippy, ratchets green | PENDING |
 
 ## Unverified Boundaries & Promotion Gate
@@ -114,5 +122,7 @@ pixels; the Original look follows them, the KONTRA look keeps our tokens.
   saved form). A typed replace or remove is saved through the part's slot
   types, like a script's. Replace offers the instrument's own effect-type table
   (`ir::SlotShapes::types`); a format that names none shows no replace choices.
+- A bus's stem is set at load (format or `on init`); a script cannot move it
+  later, and the mixer shows it read-only.
 - IR bus 0's own rack has no `ir::RackAt` address; its inserts show as fixed,
   with the reason.

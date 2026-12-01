@@ -1173,7 +1173,7 @@ fn dsp_primitives_are_not_duplicated_and_no_dead_oracle_cores() {
     // A ratchet: lower these when code is removed, never raise them for new code.
     const DSP_CAP: usize = 28_070;
     const VOICE_CAP: usize = 5_880;
-    const ENGINE_CAP: usize = 15_480;
+    const ENGINE_CAP: usize = 15_479;
     assert!(
         dsp_prod <= DSP_CAP,
         "crates/dsp production lines regressed: {dsp_prod} > {DSP_CAP}"

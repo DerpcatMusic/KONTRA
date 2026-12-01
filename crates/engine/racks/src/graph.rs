@@ -668,9 +668,10 @@ impl GraphRuntime {
 
 /// Lowers `plan`'s buses to a graph: one `InstrumentBus` node per plan bus
 /// (node `b` is plan bus `b`, which runs its own racks, faders and sends),
-/// each send to a later bus as an edge, and every bus that plays on main
-/// into one `Output`. Voices and group chains sum into the buses as before;
-/// the instrument's insert, send and main racks run after the graph.
+/// each send to a later bus as an edge, and every bus that plays out into
+/// the `Output` of its stem (`Bus::output`; 0 is main). Voices and group
+/// chains sum into the buses as before; the instrument's insert, send and
+/// main racks run after the graph on stem 0 only.
 #[must_use]
 pub fn lower(plan: &Plan) -> ir::AudioGraph {
     let mut graph = ir::AudioGraph::default();
@@ -678,10 +679,21 @@ pub fn lower(plan: &Plan) -> ir::AudioGraph {
         .map_while(|b| u16::try_from(b).ok())
         .map(|bus| graph.push_node(ir::GraphNodeKind::InstrumentBus { bus }))
         .collect();
-    let out = graph.push_node(ir::GraphNodeKind::Output {
-        bus_index: 0,
-        layout: ir::ChannelLayout::Stereo,
-    });
+    // Outputs come after every bus, so the push order stays a valid order.
+    let mut outs: Vec<(u8, ir::NodeId)> = Vec::new();
+    let mut output = |graph: &mut ir::AudioGraph, stem: u8| match outs.iter().find(|o| o.0 == stem)
+    {
+        Some(&(_, id)) => id,
+        None => {
+            let id = graph.push_node(ir::GraphNodeKind::Output {
+                bus_index: stem,
+                layout: ir::ChannelLayout::Stereo,
+            });
+            outs.push((stem, id));
+            id
+        }
+    };
+    output(&mut graph, 0);
     for (b, bus) in plan.buses.iter().enumerate() {
         let Some(&from) = buses.get(b) else { continue };
         // A send to an earlier bus would come a span late: the engine drops it.
@@ -691,6 +703,7 @@ pub fn lower(plan: &Plan) -> ir::AudioGraph {
             }
         }
         if bus.to_main {
+            let out = output(&mut graph, bus.output);
             graph.connect(from, out, 1.0, true);
         }
     }

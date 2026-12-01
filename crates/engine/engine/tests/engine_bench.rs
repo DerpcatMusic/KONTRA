@@ -317,6 +317,7 @@ fn plain_bus(name: &str, gain: f32, pan: f32, inserts: Vec<Option<ir::Effect>>) 
         inserts,
         sends: Vec::new(),
         to_main: true,
+        output: 0,
         enabled: true,
         mods: Vec::new(),
         blends: Vec::new(),

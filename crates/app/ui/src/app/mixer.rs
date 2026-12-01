@@ -596,14 +596,25 @@ fn bus_channel(
         StripKind::Aux => accent(),
         StripKind::Main | StripKind::Bus | StripKind::Rack => part_accent,
     };
+    // A bus on another stem plays on the part's output + n, past the
+    // instrument racks; routing is shown, not edited (spec non-goal).
+    let kind_label = match strip.output {
+        0 => caption(kind_label),
+        n => caption(format!("{kind_label} \u{b7} +{n}")).tip(format!(
+            "Plays on the part's output + {n}, past the instrument racks"
+        )),
+    };
     let footer = col![
         sm,
         row![
-            caption(kind_label)
+            kind_label
                 .text_size(SMALL - HAIR)
                 .fill(secondary())
+                .lines(1)
+                .min_w(0)
         ]
         .center()
+        .w(Len::Pct(100.))
         .h(CONTROL * 0.9),
     ]
     .gap(TIGHT * 0.75)

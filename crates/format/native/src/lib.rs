@@ -178,6 +178,7 @@ pub fn to_ir(spec: &InstrumentSpec, base: &Path) -> Result<ir::Instrument, Error
             volume_db: b.volume_db,
             pan: b.pan.clamp(-1.0, 1.0),
             to_main: b.to_main,
+            output: b.output,
             ..ir::Bus::new(b.name.clone())
         })
         .collect();
@@ -684,6 +685,7 @@ pub fn from_ir_with_report(
                     volume_db: b.volume_db,
                     pan: b.pan,
                     to_main: b.to_main,
+                    output: b.output,
                 })
                 .collect(),
             graph,

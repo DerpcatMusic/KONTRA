@@ -759,7 +759,7 @@ impl Engine {
 
     fn output_channel(&self, group: i32, generic: i32) -> Option<i32> {
         let Ok(g) = usize::try_from(group) else {
-            return (generic >= BUS_OFFSET).then_some(-1);
+            return self.plan.bus_output_par(generic);
         };
         match self.groups.get(g)?.bus {
             0 => Some(-1),
@@ -776,7 +776,8 @@ impl Engine {
             _ => None,
         };
         let Ok(g) = usize::try_from(group) else {
-            return generic >= BUS_OFFSET && bus == Some(0);
+            return self.building
+                && std::sync::Arc::make_mut(&mut self.plan).route_bus(value, generic);
         };
         match (bus, self.groups.get_mut(g)) {
             (Some(bus), Some(g)) => {

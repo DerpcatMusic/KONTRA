@@ -714,7 +714,7 @@ impl HostApi for Engine {
                 .and_then(|n| n.custom.get(usize::try_from(int(0)).ok()?).copied())
                 .unwrap_or(0),
             Action::NumZones => self.plan.zones.len() as i32,
-            Action::NumOutputChannels => 2,
+            Action::NumOutputChannels => 2 * self.graph.output_count() as i32,
             Action::EngineUptime => (self.now.0 * 1000 / u64::from(self.rate)) as i32,
             _ => return None,
         };
@@ -1068,7 +1068,7 @@ impl HostApi for Engine {
                 HostValue::Wait(1000)
             },
             Action::WaitAsync | Action::DisableLogging => (),
-            Action::NumOutputChannels => 2,
+            Action::NumOutputChannels => 2 * self.graph.output_count() as i32,
             Action::StopWait => self.stop_wait(int(0), int(1) != 0),
             Action::GetPurgeState => self.groups.get(int(0) as usize).is_some_and(|g| !g.purged),
             Action::FindMod | Action::GetModIdx => {

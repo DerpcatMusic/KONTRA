@@ -774,6 +774,11 @@ impl Engine {
         engine.run_load_waits();
         engine.zones_moved();
         engine.pgs.prepare_runtime();
+        // `on init` routed a bus to another stem: lower its graph again.
+        if !Arc::ptr_eq(&plan, &engine.plan) && engine.plan.graph.is_none() {
+            let p = &engine.plan;
+            engine.graph = GraphRuntime::lowered(p, engine.rate, span, &p.impulses);
+        }
         engine.building = false;
         engine.rebuild_racks();
         engine.build_chains();

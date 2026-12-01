@@ -390,7 +390,7 @@ pub fn derive(plan: &Plan) -> MixerModel {
             pan: bus.pan.clamp(-1.0, 1.0),
             mute: false,
             solo: false,
-            output: 0,
+            output: bus.output,
             inserts,
             sends,
             inserts_locked,

@@ -718,3 +718,57 @@ fn removing_a_reverb_send_nulls_against_the_instrument_without_it() {
         assert!(removed < -90.0, "{what}: removal nulls ({removed:.1} dB)");
     }
 }
+
+/// Peak per plugin port after a held note settles; `route` sets IR bus 1's stem.
+fn port_peaks(route: u8, main_rack: f32) -> Vec<f32> {
+    let mut lead = ir::Bus::new("Lead");
+    lead.output = route;
+    let inst = ir::Instrument {
+        name: "Stems".into(),
+        buses: vec![ir::Bus::new("Main"), lead],
+        groups: vec![sine_group("Lead", 1)],
+        main: vec![Some(effect(ir::EffectKind::Gain(main_rack)))],
+        ..ir::Instrument::DEFAULT
+    };
+    let store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let (mut rack, mut audio) = Rack::new(RATE, store, 512);
+    rack.load_ir(0, inst, None).unwrap();
+    audio.process(512, &[note_on(69)]);
+    for _ in 0..8 {
+        audio.process(512, &[]);
+    }
+    (0..=usize::from(route).max(2))
+        .map(|port| {
+            let out = audio.output(port, 512);
+            out.iter().flatten().fold(0.0_f32, |m, s| m.max(s.abs()))
+        })
+        .collect()
+}
+
+/// Unit 5: a bus routed to stem n renders only on plugin port n, and skips
+/// the instrument's main rack there, as Kontakt does for a bus routed to an
+/// output; on the main stem the rack still applies.
+#[test]
+fn a_bus_routed_to_output_n_renders_only_on_port_n_past_the_instrument_racks() {
+    let cut = 0.25_f32;
+    let main = port_peaks(0, cut);
+    let heard = main[0];
+    assert!(heard > 0.01, "main stem plays: {main:?}");
+    for stem in [1_u8, 2] {
+        let peaks = port_peaks(stem, cut);
+        for (port, &p) in peaks.iter().enumerate() {
+            if port == usize::from(stem) {
+                let ratio = p / heard;
+                assert!(
+                    (ratio - 1.0 / cut).abs() < 0.05 / cut,
+                    "stem {stem} skips the main rack: {p} vs {heard} on main (ratio {ratio})"
+                );
+            } else {
+                assert!(
+                    p < 1e-6,
+                    "stem {stem}: port {port} must stay silent, got {p} ({peaks:?})"
+                );
+            }
+        }
+    }
+}

@@ -1068,12 +1068,17 @@ pub(crate) fn program(program: &Program, impulses: &mut Impulses, notes: &mut No
                 // KT-22: v0x12 carries two trailing flag bytes: phase invert
                 // (`unknown_tail[0]`) and L/R swap (`unknown_tail[1]`), applied
                 // after the bus's insert rack and before volume/pan. A bus routed
-                // to a host output (`output != -1`) skips instrument racks in the
-                // reference host and is still reported because multi-out stems
-                // route through main here.
+                // to a host output (`output != -1`) skips the instrument racks.
+                // Output n > 0 is stem n, which skips them here too; output 0 is
+                // the main stem, which still runs them, so it is reported.
                 let (mut phase_invert, mut swap_lr) = (false, false);
+                let output = params
+                    .as_ref()
+                    .and_then(|p| u8::try_from(p.output).ok())
+                    .filter(|&o| o < 16)
+                    .unwrap_or(0);
                 if let Some(p) = &params {
-                    if p.output != -1 {
+                    if p.output != -1 && output == 0 {
                         notes.add(
                             ir::Impact::Audible,
                             "instrument bus output routing",
@@ -1102,6 +1107,7 @@ pub(crate) fn program(program: &Program, impulses: &mut Impulses, notes: &mut No
                         .map_or(0.0, |p| crate::translate::db(p.volume)),
                     pan: params.as_ref().map_or(0.0, |p| p.pan.clamp(-1.0, 1.0)),
                     to_main: true,
+                    output,
                     ..ir::Bus::new("")
                 });
                 let array = bus.and_then(|bus| {
@@ -1548,10 +1554,17 @@ mod tests {
             }
         );
 
-        // Non-default output routing still diagnoses cleanly.
+        // Output n > 0 is stem n, which skips the instrument racks as the
+        // reference does: encoded, nothing lost.
         let mut notes2 = Notes::default();
-        let _ = program(&make_program(2, &[0, 0, 0, 0]), &mut impulses, &mut notes2);
-        let diags = notes2.finish();
+        let routed = program(&make_program(2, &[0, 0, 0, 0]), &mut impulses, &mut notes2);
+        assert!(notes2.finish().is_empty());
+        assert_eq!(routed.buses[0].output, 2);
+        // Output 0 is the main stem, which still runs the instrument racks.
+        let mut notes3 = Notes::default();
+        let main = program(&make_program(0, &[0, 0, 0, 0]), &mut impulses, &mut notes3);
+        assert_eq!(main.buses[0].output, 0);
+        let diags = notes3.finish();
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].impact, ir::Impact::Audible);
         assert_eq!(diags[0].feature, "instrument bus output routing");

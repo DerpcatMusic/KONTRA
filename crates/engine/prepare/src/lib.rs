@@ -7,9 +7,7 @@ use std::ops::{Range, RangeInclusive};
 use std::path::Path;
 use std::sync::Arc;
 
-mod graph;
 mod levels;
-pub use graph::lower_graph;
 
 use kontra_ir as ir;
 use kontra_stream::{
@@ -249,6 +247,7 @@ pub fn prepare(
                 inserts: Vec::new(),
                 sends: b.sends.clone(),
                 to_main: b.to_main,
+                output: b.output,
                 enabled: true,
                 mods: b.mods.clone(),
                 blends: b.blends.clone(),
