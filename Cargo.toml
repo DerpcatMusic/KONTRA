@@ -68,6 +68,7 @@ moose-au = { git = "https://github.com/Matari-Audio/moose" }
 moose-test = { git = "https://github.com/Matari-Audio/moose" }
 moose-standalone = { git = "https://github.com/Matari-Audio/moose" }
 moose-dsp = { git = "https://github.com/Matari-Audio/moose" }
+moose-grain = { git = "https://github.com/Matari-Audio/moose" }
 thiserror = "2"
 smallvec = "1"
 serde = { version = "1", features = ["derive"] }

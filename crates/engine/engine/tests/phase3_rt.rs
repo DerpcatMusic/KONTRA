@@ -316,6 +316,7 @@ fn granular_cloud_sidechain_ducking_and_param_addr_allocate_nothing_on_audio_thr
                 position: 0.3,
                 pitch_semitones: 0.0,
                 spread: 0.5,
+                ..kontra_voice::GranularSpec::default()
             }),
             inserts: vec![Some(ir::Effect {
                 kind: ir::EffectKind::Filter(ir::Filter {
@@ -401,7 +402,13 @@ fn granular_cloud_sidechain_ducking_and_param_addr_allocate_nothing_on_audio_thr
         let mut outs: [&mut [[f32; 2]]; 1] = [&mut out];
         engine.process_multi(&mut outs, &[]);
     }
-    let unducked_peak = out.iter().map(|f| f[0].abs()).fold(0.0_f32, f32::max);
+    // Both channels: `spread` scatters each grain's pan, so one side alone
+    // can hold a quiet grain.
+    let unducked_peak = out
+        .iter()
+        .flatten()
+        .map(|v| v.abs())
+        .fold(0.0_f32, f32::max);
 
     // Fire sidechain key on group 1 -> program must duck cleanly.
     {
@@ -412,7 +419,11 @@ fn granular_cloud_sidechain_ducking_and_param_addr_allocate_nothing_on_audio_thr
         let mut outs: [&mut [[f32; 2]]; 1] = [&mut out];
         engine.process_multi(&mut outs, &[]);
     }
-    let ducked_peak = out.iter().map(|f| f[0].abs()).fold(0.0_f32, f32::max);
+    let ducked_peak = out
+        .iter()
+        .flatten()
+        .map(|v| v.abs())
+        .fold(0.0_f32, f32::max);
 
     // Live zero-alloc ParamAddr API: close group 0 filter cutoff and verify get_param matches.
     assert!(engine.set_param(

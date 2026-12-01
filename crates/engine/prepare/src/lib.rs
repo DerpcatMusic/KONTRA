@@ -923,6 +923,7 @@ fn granular_of(group: &ir::Group) -> Option<(usize, GranularSpec)> {
             position,
             pitch_semitones,
             spread,
+            ..GranularSpec::default()
         },
     ))
 }

@@ -2233,6 +2233,7 @@ version = "0.0.0"
 dependencies = [
  "kontra-dsp-core",
  "kontra-stream",
+ "moose-grain",
  "smallvec",
 ]
 
@@ -2630,6 +2631,11 @@ dependencies = [
  "num-complex",
  "rustfft",
 ]
+
+[[package]]
+name = "moose-grain"
+version = "7.1.0"
+source = "git+https://github.com/Matari-Audio/moose#1b23ed1c0e06bb0845f6047b4dc4e520e0c2a2e4"
 
 [[package]]
 name = "moose-loader"

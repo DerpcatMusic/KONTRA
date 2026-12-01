@@ -22,7 +22,7 @@ use window::{
 use kontra_stream::{Mix, Sample, StreamClient};
 
 pub use envelope::{Ahdsr, Envelope};
-pub use granular::{Granular, GranularSpec, MAX_GRAINS};
+pub use granular::{GrainEnvelope, Granular, GranularSpec, MAX_GRAINS};
 pub use oscillator::{OSC_PERIOD, OscWave, Oscillator};
 pub use wavetable::{
     CYCLE, Inharmonic, LEVELS, ModOsc, ModOscKind, Osc, PERIOD, Quality, Read, SIZE, Shape, Shaper,
