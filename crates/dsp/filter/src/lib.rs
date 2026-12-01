@@ -424,9 +424,14 @@ impl Svf {
                         Pass::Band => {
                             run_n_ramped::<$n>(io, &mut self.state, c0, c, Pass::Band, cascade_gain)
                         }
-                        Pass::Notch => {
-                            run_n_ramped::<$n>(io, &mut self.state, c0, c, Pass::Notch, cascade_gain)
-                        }
+                        Pass::Notch => run_n_ramped::<$n>(
+                            io,
+                            &mut self.state,
+                            c0,
+                            c,
+                            Pass::Notch,
+                            cascade_gain,
+                        ),
                     }
                 };
             }
@@ -442,7 +447,9 @@ impl Svf {
                         Pass::Low => run_n::<$n>(io, &mut self.state, c, Pass::Low, cascade_gain),
                         Pass::High => run_n::<$n>(io, &mut self.state, c, Pass::High, cascade_gain),
                         Pass::Band => run_n::<$n>(io, &mut self.state, c, Pass::Band, cascade_gain),
-                        Pass::Notch => run_n::<$n>(io, &mut self.state, c, Pass::Notch, cascade_gain),
+                        Pass::Notch => {
+                            run_n::<$n>(io, &mut self.state, c, Pass::Notch, cascade_gain)
+                        }
                     }
                 };
             }
@@ -758,7 +765,7 @@ impl Svf {
         for (f, buf) in filters.iter_mut().zip(io.iter_mut()) {
             f.prev_g = f.g;
             f.prev_damping = f.shape.damping;
-            let gain = f.shape.gain;
+            let gain = output_gain(&f.shape) as f32;
             if gain != 1.0 {
                 for frame in buf.iter_mut() {
                     frame[0] *= gain;
