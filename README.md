@@ -6,7 +6,7 @@ KONTRA is a plugin that plays Kontakt and UVI / Falcon sample libraries, aiming 
 
 <!-- derpcat-support -->
 <p align="center">
-  <a href="https://www.patreon.com/derpcatmusic">
+  <a href="https://www.patreon.com/checkout/derpcatmusic?rid=9896858">
     <img src=".github/support-derpcat.svg" alt="Donate on Patreon" width="480">
   </a>
 </p>
