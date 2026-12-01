@@ -119,6 +119,14 @@ pub enum Command {
         addr: ir::ParamAddr,
         value: f32,
     },
+    /// Host-resolved effective mute for one IR bus (`muted || (any_solo && !solo)`).
+    BusMute {
+        part: usize,
+        generation: u64,
+        ui_seq: u64,
+        bus: usize,
+        muted: bool,
+    },
 }
 
 pub struct Recalling {

@@ -147,6 +147,7 @@ pub struct Part {
     pub groups: Vec<String>,
     pub zones: Vec<Zone>,
     pub sounds: Vec<Sound>,
+    pub mixer: kontra_protocol::mixer::MixerModel,
     pub face: Option<Face>,
     pub open: bool,
     pub tab: PartTab,

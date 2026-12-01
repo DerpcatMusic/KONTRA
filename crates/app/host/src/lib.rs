@@ -6,6 +6,7 @@ pub mod align;
 pub mod browser;
 pub mod edit;
 pub mod instrument;
+pub mod mixer;
 pub use kontra_face::perf_view;
 pub mod persist;
 pub mod presets;

@@ -553,6 +553,7 @@ impl Rack {
         {
             if let Some((plan, _)) = &next_plan {
                 p.plan = Some(Arc::clone(plan));
+                p.mixer.refresh(plan);
             }
             p.script.look_needed = true;
             p.script.capture_needed = true;

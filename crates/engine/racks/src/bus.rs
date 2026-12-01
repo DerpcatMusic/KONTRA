@@ -12,6 +12,9 @@ use crate::rack::{Live, Rack};
 /// A bus: what it carries mixed, then its rack, fader and balance.
 pub struct BusState {
     pub gain: f32,
+    /// Mixer mute multiplier (`true` drives the fader smoothly to `0.0`
+    /// without touching `gain` or purging voices via `enabled`).
+    pub muted: bool,
     pub enabled: bool,
     /// Its rack, on what it carries.
     pub rack: Rack,
@@ -46,6 +49,7 @@ impl BusState {
     pub fn new(b: &plan::Bus, rate: u32) -> Self {
         Self {
             gain: b.gain,
+            muted: false,
             enabled: b.enabled,
             rack: Rack::routed(
                 &b.inserts,
@@ -77,7 +81,8 @@ impl BusState {
     /// so an idle bus's meter keeps falling.
     pub fn idle(&mut self, len: usize) -> bool {
         let mix = self.mix.get(..len).unwrap_or_default();
-        let aim = [self.gain, self.pan];
+        let effective_gain = if self.muted { 0.0 } else { self.gain };
+        let aim = [effective_gain, self.pan];
         if aim != self.aim {
             (self.aim, self.still) = (aim, 0);
         }
@@ -117,7 +122,8 @@ pub fn run(
     };
     for post in [false, true] {
         if post {
-            bus.fader.process(mix, bus.gain, [1.0; 2]);
+            let effective_gain = if bus.muted { 0.0 } else { bus.gain };
+            bus.fader.process(mix, effective_gain, [1.0; 2]);
         }
         let sends = bus.sends.iter().enumerate();
         for (n, send) in sends.filter(|(_, s)| s.post_fader == post) {

@@ -918,7 +918,8 @@ impl RackAudio {
             | Command::ControlDrop { part, .. }
             | Command::Widget { part, .. }
             | Command::Sound { part, .. }
-            | Command::SetParam { part, .. } => Some(part),
+            | Command::SetParam { part, .. }
+            | Command::BusMute { part, .. } => Some(part),
             Command::Recall(ref r) => Some(r.part),
             Command::Multi(_)
             | Command::Macro { .. }
@@ -958,6 +959,7 @@ impl RackAudio {
             | Command::ControlDrop { .. }
             | Command::Widget { .. }
             | Command::SetParam { .. }
+            | Command::BusMute { .. }
             | Command::Mix { .. }
             | Command::Hold { .. }
             | Command::Master(_)
@@ -1306,6 +1308,15 @@ impl RackAudio {
                 value,
             } => self.run_ui_cmd(part, generation, Some(ui_seq), false, |p| {
                 p.engine.set_param(scope, addr, value);
+            }),
+            Command::BusMute {
+                part,
+                generation,
+                ui_seq,
+                bus,
+                muted,
+            } => self.run_ui_cmd(part, generation, Some(ui_seq), false, |p| {
+                p.engine.set_bus_muted(bus, muted);
             }),
         }
     }

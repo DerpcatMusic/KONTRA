@@ -2163,6 +2163,7 @@ fn dc_part(params: &KontraParams, source: &str) -> (kontra_stream::Store, String
         modified: false,
         named: Default::default(),
         sounds: Default::default(),
+        mixer: Default::default(),
     };
     let mut guard = crate::lock(&params.shared.rack);
     guard.as_mut().unwrap().install(0, Box::new(engine), part);

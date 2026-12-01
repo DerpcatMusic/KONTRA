@@ -13,6 +13,7 @@ use crossbeam_queue::ArrayQueue;
 
 pub mod edit;
 mod loading;
+pub mod mixer;
 pub use loading::{LoadProgress, LoadSnapshot, LoadStage};
 
 /// A fixed-capacity queue from one thread to another: commands into the
@@ -58,8 +59,9 @@ impl<T> Ring<T> {
 /// Parts a rack holds at most; publications carry one entry each.
 pub const MAX_PARTS: usize = 16;
 
-/// Instrument buses a part's meters can read.
-pub const BUSES: usize = 16;
+/// IR buses a part's meters can read: bus 0 (Main) plus Kontakt's 16
+/// instrument buses, in the `Scope::Bus` index space.
+pub const BUSES: usize = 17;
 
 /// Peak levels since the last publication, 0..1 (above 1 clips): the
 /// master's, each part's output's and each part's instrument buses'.

@@ -77,6 +77,7 @@ fn part(name: &str) -> Part {
         modified: false,
         named: Default::default(),
         sounds: Default::default(),
+        mixer: Default::default(),
     }
 }
 

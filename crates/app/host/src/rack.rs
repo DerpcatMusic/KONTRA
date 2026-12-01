@@ -106,6 +106,7 @@ pub struct Part {
     pub delays: Option<Delays>,
     pub view: Option<crate::view::View>,
     pub sounds: crate::sound::Sounds,
+    pub mixer: crate::mixer::Mixer,
     pub slot_types: Vec<(ir::RackAt, u8, u16)>,
     pub slot_responses: Vec<(ir::RackAt, u8, String)>,
     pub modified: bool,
@@ -765,6 +766,7 @@ impl Rack {
         let view = crate::view::View::of(&loaded.faces, &loaded.pages, &engine, near)
             .map(|view| view.with_waves(waves));
         let sounds = crate::sound::Sounds::new(self.rate, engine.group_sounds());
+        let mixer = crate::mixer::Mixer::from_plan(engine.plan());
         let lua_runtimes = std::mem::take(&mut loaded.lua_runtimes);
         let lua_slot_samples = std::mem::take(&mut loaded.lua_slot_samples);
         let part_info = Part {
@@ -772,6 +774,7 @@ impl Rack {
             recall: engine.recall_law(),
             view,
             sounds,
+            mixer,
             slot_types,
             slot_responses,
             modified: false,
@@ -1104,6 +1107,9 @@ impl Rack {
         let Some(generation) = self.part_generation(part) else {
             return;
         };
+        if let Some(Some(p)) = self.parts.get_mut(part) {
+            p.mixer.note_param(scope, addr, value);
+        }
         self.send(Command::SetParam {
             part,
             generation,
@@ -1112,6 +1118,54 @@ impl Rack {
             addr,
             value,
         });
+    }
+
+    pub fn set_bus_mute(&mut self, part: usize, bus: u16, muted: bool) {
+        self.set_bus_mute_with_seq(part, bus, muted, 0);
+    }
+
+    pub fn set_bus_mute_with_seq(&mut self, part: usize, bus: u16, muted: bool, ui_seq: u64) {
+        let Some(generation) = self.part_generation(part) else {
+            return;
+        };
+        let updates = self
+            .parts
+            .get_mut(part)
+            .and_then(Option::as_mut)
+            .map_or_else(Vec::new, |p| p.mixer.set_mute(bus, muted));
+        for (bus, effective_mute) in updates {
+            self.send(Command::BusMute {
+                part,
+                generation,
+                ui_seq,
+                bus,
+                muted: effective_mute,
+            });
+        }
+    }
+
+    pub fn set_bus_solo(&mut self, part: usize, bus: u16, solo: bool) {
+        self.set_bus_solo_with_seq(part, bus, solo, 0);
+    }
+
+    pub fn set_bus_solo_with_seq(&mut self, part: usize, bus: u16, solo: bool, ui_seq: u64) {
+        let Some(generation) = self.part_generation(part) else {
+            return;
+        };
+        let updates = self
+            .parts
+            .get_mut(part)
+            .and_then(Option::as_mut)
+            .map_or_else(Vec::new, |p| p.mixer.set_solo(bus, solo));
+        for (bus, effective_mute) in updates {
+            self.send(Command::BusMute {
+                part,
+                generation,
+                ui_seq,
+                bus,
+                muted: effective_mute,
+            });
+        }
     }
 
     pub fn set_master(&mut self, gain: f32) {

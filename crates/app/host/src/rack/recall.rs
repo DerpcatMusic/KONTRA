@@ -268,6 +268,9 @@ impl Rack {
         let revision = info.sounds.revision + 1;
         info.sounds = crate::sound::Sounds::new(self.rate, engine.group_sounds());
         info.sounds.revision = revision;
+        let mixer_rev = info.mixer.revision + 1;
+        info.mixer = crate::mixer::Mixer::from_plan(engine.plan());
+        info.mixer.revision = mixer_rev;
         // A capture still out answers the old load: ask the new one afresh.
         info.script.asked = false;
         self.install(part, engine, info);
@@ -303,6 +306,7 @@ impl Rack {
         let info = Part {
             recall: engine.recall_law(),
             sounds: crate::sound::Sounds::new(self.rate, engine.group_sounds()),
+            mixer: crate::mixer::Mixer::from_plan(engine.plan()),
             view,
             plan: Some(Arc::clone(engine.plan())),
             slot_types,

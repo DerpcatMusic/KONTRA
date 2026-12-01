@@ -51,6 +51,9 @@ struct PartView {
     /// Each group's sound, copied when an edit moves it
     /// ([`kontra_host::sound::Sounds::revision`]).
     sounds: (u64, Arc<Vec<app::Sound>>),
+    /// Format-neutral patch mixer derived from the loaded plan, copied only
+    /// when [`kontra_host::mixer::Mixer::revision`] advances.
+    mixer: (u64, Arc<kontra_protocol::mixer::MixerModel>),
     /// The keys its zones play, read again when its plan changes (a load,
     /// a zone edit, a sound swap).
     keys: PlayedKeys,
@@ -393,6 +396,10 @@ impl Snapshot {
                     Some(v) if v.sounds.0 == p.sounds.revision => v.sounds.clone(),
                     _ => (p.sounds.revision, Arc::new(sounds(&p.sounds))),
                 };
+                let mixer = match same.as_ref() {
+                    Some(v) if v.mixer.0 == p.mixer.revision => v.mixer.clone(),
+                    _ => (p.mixer.revision, Arc::new(p.mixer.model().clone())),
+                };
                 let keys = match same.as_ref() {
                     Some(v) if same_plan(v.keys.0.as_ref(), p.plan.as_ref()) => v.keys.clone(),
                     _ => (
@@ -433,6 +440,7 @@ impl Snapshot {
                     revision,
                     applied_seq,
                     sounds,
+                    mixer,
                     keys,
                     name: p.name.clone(),
                     library,
@@ -500,6 +508,7 @@ impl Snapshot {
                     p.generation,
                     p.revision,
                     p.applied_seq,
+                    p.mixer.0,
                     p.diag_count,
                     p.name.clone(),
                     p.library.clone(),
@@ -576,6 +585,7 @@ impl Snapshot {
             .collect();
         let prev_parts = std::mem::take(&mut shown.parts);
         let prev_sounds = std::mem::take(&mut shown.sounds);
+        let prev_mixers = std::mem::take(&mut shown.mixers);
         let parts = self.parts.iter().map(|p| {
             let mut old = old_by_slot.remove(&p.slot);
             let prev = prev_parts.get(&p.slot);
@@ -595,6 +605,13 @@ impl Snapshot {
                     std::mem::take(&mut old.sounds)
                 }
                 _ => p.sounds.1.as_ref().clone(),
+            };
+            let mixer_now = (p.generation, p.mixer.0);
+            let mixer = match old.as_mut() {
+                Some(old) if prev_mixers.get(&p.slot) == Some(&mixer_now) => {
+                    std::mem::take(&mut old.mixer)
+                }
+                _ => p.mixer.1.as_ref().clone(),
             };
             let face = match old.as_mut() {
                 Some(old) if prev.is_some_and(|s| (s.0, s.1) == at) => {
@@ -678,6 +695,7 @@ impl Snapshot {
                 tab,
                 look,
                 sounds,
+                mixer,
                 editor: p.editor.clone(),
                 ..Part::default()
             }
@@ -697,6 +715,11 @@ impl Snapshot {
             .parts
             .iter()
             .map(|p| (p.slot, (p.generation, p.sounds.0)))
+            .collect();
+        shown.mixers = self
+            .parts
+            .iter()
+            .map(|p| (p.slot, (p.generation, p.mixer.0)))
             .collect();
         app.level = f64::from(self.level);
         let r = &self.readout;
@@ -746,6 +769,8 @@ struct Shown {
     parts: HashMap<usize, (u64, u64, Option<PathBuf>)>,
     /// By rack slot: its load generation and sound revision.
     sounds: HashMap<usize, (u64, u64)>,
+    /// By rack slot: its load generation and mixer revision.
+    mixers: HashMap<usize, (u64, u64)>,
     browser: u64,
 }
 
@@ -2009,6 +2034,7 @@ mod tests {
             revision: 0,
             applied_seq: 0,
             sounds: Default::default(),
+            mixer: Default::default(),
             keys: Default::default(),
             name: String::new(),
             library: String::new(),
@@ -2069,6 +2095,7 @@ mod tests {
             revision,
             applied_seq,
             sounds: Default::default(),
+            mixer: Default::default(),
             keys: Default::default(),
             name: String::new(),
             library: String::new(),
@@ -2328,6 +2355,7 @@ mod tests {
                 revision: 0,
                 applied_seq: 0,
                 sounds: Default::default(),
+                mixer: Default::default(),
                 keys: Default::default(),
                 name: name.to_owned(),
                 library: String::new(),
