@@ -375,6 +375,10 @@ pub fn registered() -> Vec<PathBuf> {
             program.join("UVISoundBanks"),
             home.join(r"Documents\Native Instruments"),
             home.join(r"Documents\UVISoundBanks"),
+            env("ProgramData")
+                .unwrap_or_else(|| r"C:\ProgramData".into())
+                .join("Toontrack"),
+            home.join(r"Documents\Toontrack"),
         ]);
         if let Some(app) = env("APPDATA") {
             out.extend(uvi_pref_dirs(&app.join("UVI"), None));
@@ -413,6 +417,8 @@ pub fn registered() -> Vec<PathBuf> {
             PathBuf::from("/Users/Shared"),
             "/Library/Application Support/Native Instruments".into(),
             "/Library/Application Support/UVISoundBanks".into(),
+            "/Library/Application Support/Toontrack".into(),
+            home.join("Documents/Toontrack"),
             home.join("Documents/Native Instruments"),
             home.join("Documents/UVI Soundbanks"),
             home.join("Music/UVI Soundbanks"),
@@ -430,6 +436,7 @@ pub fn registered() -> Vec<PathBuf> {
             home.join("Documents/UVI Soundbanks"),
             home.join("UVI Soundbanks"),
             home.join("UVISoundBanks"),
+            home.join("Documents/Toontrack"),
         ]);
         for prefix in wine_prefixes(&home) {
             out.extend(in_prefix(&prefix));
@@ -528,6 +535,7 @@ pub fn in_prefix(prefix: &Path) -> Vec<PathBuf> {
         c.join("users/Public/Documents/UVISoundBanks"),
         c.join("Program Files/Native Instruments"),
         c.join("Program Files/UVISoundBanks"),
+        c.join("ProgramData/Toontrack"),
     ]);
     for user in children(&c.join("users")) {
         out.push(user.join("Documents/Native Instruments"));

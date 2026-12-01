@@ -29,7 +29,8 @@ const PART_TABS: [PartTab; 7] = [
     PartTab::Scripts,
     PartTab::Editor,
 ];
-const FORMATS: [Format; 2] = [Format::Kontakt, Format::Uvi];
+// Saved by index: new formats go at the end.
+const FORMATS: [Format; 3] = [Format::Kontakt, Format::Uvi, Format::Toontrack];
 const SHELVES: [Shelf; 3] = [Shelf::All, Shelf::Favorites, Shelf::Recent];
 const TILES: [Tiles; 2] = [Tiles::Grid, Tiles::Cards];
 const SORTS: [LibrarySort; 4] = [

@@ -839,6 +839,7 @@ pub(crate) fn libraries(browser: &Browser) -> Vec<app::Library> {
             format: match l.format {
                 kontra_library::Format::Kontakt => app::Format::Kontakt,
                 kontra_library::Format::Uvi => app::Format::Uvi,
+                kontra_library::Format::Toontrack => app::Format::Toontrack,
             },
             protection: match &l.protection {
                 kontra_library::ProtectionStatus::Open => app::Protection::Open,

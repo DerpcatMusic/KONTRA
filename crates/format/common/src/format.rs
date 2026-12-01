@@ -166,6 +166,7 @@ define_formats! {
     Sfz => ("sfz", "SFZ"),
     Sf2 => ("sf2", "SoundFont 2"),
     DecentSampler => ("decentsampler", "Decent Sampler"),
+    Toontrack => ("toontrack", "Toontrack"),
     Native => ("native", "KONTRA Native"),
 }
 

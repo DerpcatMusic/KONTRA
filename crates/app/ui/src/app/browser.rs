@@ -209,6 +209,7 @@ fn format_tag(format: Format) -> &'static str {
     match format {
         Format::Kontakt => "NK",
         Format::Uvi => "UVI",
+        Format::Toontrack => "SD",
     }
 }
 
@@ -453,7 +454,11 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             v.library_view = LibraryView::Unified;
         }
         let mut chips = vec![all];
-        for (format, label) in [(Format::Kontakt, "Kontakt"), (Format::Uvi, "Falcon / UVI")] {
+        for (format, label) in [
+            (Format::Kontakt, "Kontakt"),
+            (Format::Uvi, "Falcon / UVI"),
+            (Format::Toontrack, "Toontrack"),
+        ] {
             let count = app.libraries.iter().filter(|l| l.format == format).count();
             let current = !unified && v.format == format;
             let (chip, hit) =

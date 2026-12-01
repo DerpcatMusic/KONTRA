@@ -29,7 +29,8 @@ evidence_freshness_days: 180
 | F2 | `.s20` (SD2 project) and `.sd3p` (SD3 preset) are the same grammar (`SAMPLER {`/`HQ {`, `soundlib "SL-…"`, `instbox`, `xpad`, `pads { pad … }`, `alias`, `mixer`, `effect N`). `.sd3p` is NUL-terminated. | keyword census over all files |
 | F3 | Sound banks `Sounds/soundbN.obw` are RIFF `ttbw`: chunk `oidx` (mic-channel names, hit names, then a table of (layer, channel, length, offset)), then `data` holding one nested RIFF `ttpw` per mono mic channel of each hit. | RIFF chunk walk |
 | F4 | **Codec (decoded from the data).** `fmt ` = `u16 format(1), u16 channels(1\|2), u32 rate(44100), u16 source bits(20), u16 n`, then `u32 frames, u32 words`, then `n` segments `(u32 end_frame, u32 word_offset, u32 bits)`; segment `k` covers frames `[end_{k-1}, end_k)`. `data` holds `words` little-endian `u32` per channel. Each value is a signed `bits`-wide two's-complement PCM sample, packed MSB-first across consecutive `u32` words; channels are dealt out per 32-bit word, each channel its own bit stream (B1; the earlier frame-interleaved reading was wrong), and tag 3 is difference-coded (B3). Bit widths shrink as the hit decays (19 → 6), the encoder's lossless width per segment. Invariants that held on 400 consecutive samples: `Σ(seg frames × bits)/32 = next word_offset`, last end = `frames`, `data` = `channels × words × 4`, quiet tail L≈R. Scale: values are the 20-bit source (full scale 2^19). | `fmt`/`data` dump, invariant script |
-| F4b | **Banks are per mic group, not per hit.** Bank 8 starts with a 17752-frame mono sample (Kick), bank 11 with 49059-frame stereo (AmbMid), bank 12 with 27009-frame stereo (AmbNear), exactly `soundstats`' per-mic lengths for `KD01-01_FK_FH_R_A`. Each bank's `oidx` lists its hits as `(layer letter A.., round-robin n, riff size, cumulative end offset)` records; the group header grammar between articulations is not fully decoded yet. | `soundstats` vs bank heads |
+| F4b | **Banks are per mic group, not per hit.** Bank 8 starts with a 17752-frame mono sample (Kick), bank 11 with 49059-frame stereo (AmbMid), bank 12 with 27009-frame stereo (AmbNear), exactly `soundstats`' per-mic lengths for `KD01-01_FK_FH_R_A`. **`oidx` grammar (decoded, `format/toontrack/src/bank.rs`):** `u8 n` + `n` header bytes, `u8 mics` + mic names; then per hit `name\0, u32 (unread), u8 groups`, per group `u8 mic, u8 count`, per take `u32 stored offset, u8 layer, u8 rr, u32 size`. Takes tile `data` in index order. SL-Avatar stores the offset itself; SD3 banks store it XOR a per-bank constant (`0x374` Electronic, `0x3f4` Perc). All 16 banks parse to the exact chunk end: 150,520 SL-Avatar takes, 0 offset mismatches. | `oidx` parse vs RIFF walk of `data` |
+| F13 | Hit names are `<drum id>_<position nn>_<tool>_<articulation>` (`KD01_01_FK_FH_R`), tool from the kit's sticks/kick tool or the position's/pad's `tool`; an `ANY` position's drum id carries its `nn`. It names a `soundstats` hit for every sounding pad of all 18 SL-Avatar kits except `snareV` (brush swirl), which the padconf's `substitute snareSL` covers. `#` lines in `soundstats` comment out a layer (`CR01_04_DS_CR_R_A`) whose takes stay in the banks: `soundstats` decides what plays. | resolver over 18 kits |
 | F5 | `Sounds/soundstats` lists per hit: name, pack, `_intensity` (0..1), and per-mic lengths, peaks and energies for every mic channel (22 in Avatar). | text |
 | F6 | One hit sounds up to 22 mono mic channels at once (close, OH L/R, room pairs). Avatar: 13 banks, 18.9 GB, 327 articulation names, 1140 hit-name entries. | `oidx` parse |
 | F7 | Pad laws used by presets: `usemic`, `leakvolume`/`leakvol`/`nobleed` (bleed matrix), `cycle S`/`cycle NOT H` (round robin), `laylim`, `semimax`, `velocityknee`, `curve {}` (breakpoints, upper limit 111 per manual), `velvol`, `maxpoly`, `fade`/`fadetime`/`fadestart`/`xtrafade` (choke fades), `pitch`, `alias` (notes → pad), `blocknoteoff`, `sendnoteoff`, `aftertouchrelay`, `autoattackctrl`. | keyword census |
@@ -150,14 +151,45 @@ measured number.
 2. **Stream layout.** Add `Layout::Toontrack` beside `Ncw` in
    `crates/engine/stream/src/file.rs`; random access via the segment table.
    Proof: seek test (decode from offset == slice of full decode).
-3. **Config parser.** One tokenizer for the shared grammar (F1, F2) to a typed
+3. **Config parser ✅ #445.** One tokenizer for the shared grammar (F1, F2) to a typed
    AST; unknown keys go to `cx.diag`, never dropped silently. Proof: round-trip
    census over the shipped configs (0 unknown-structure errors).
+   Done in `crates/format/toontrack` (`text`, `config`, `ttfs`, `bank`, `stats`,
+   `library`). Measured with `examples/census.rs` over SL-Avatar, the three SD3
+   banks and the 86 user presets: 4 libraries, 123 config files, 104 presets,
+   4,196 soundstats layers, 16 banks, 161,060 takes, 0 offset mismatches,
+   0 structure errors. 3,680 unknown keys stay reported (mostly SD3 `xpad`
+   blocks, `macros`, `midilearn`, pad `attack`/`decay`/`sustain`); UI-only
+   mixer keys (`guiix`, `hidden`, `presetname`, `username`, `latcomp`) are
+   cosmetic. Open: Avatar `instrumentgroups` has top-level `group` blocks
+   grading hi-hat and ride articulations 0..1 (`CL_R 0.05` … `O5_R 1.0`); not
+   read yet.
 4. **Translator.** `FormatId::Toontrack` (open/closed: register in `Registry`,
    no edits to other formats). Builds samples from `oidx`, groups per
    (pad, mic), velocity ranges from intensity, chokes, polyphony, bleed gains.
    Proof: Avatar `EZDrummer.s20` loads; every pad sounds; zone/velocity map
    matches soundstats-derived expectation.
+   ✅ #449. `kit` (the kit as a document), `laws`, `chokes`, `translate`,
+   `format`. Chosen readings, each marked `verify vs RE facts` in code:
+   `laylim`'s first value caps layers, kept layers spread by rank (layers
+   ordered by mean `_intensity`); velocity, shaped by `curve` (x, y), plays
+   the knee table from the binary findings (`velocityknee` L/H, default
+   20/127, moved by `softlev`), with no layers below the knee (velocities
+   under L play the softest); a `leakvolume` mic without a level reuses
+   the last one;
+   MUTE/TRANSMUTE and `transmute` DISTRIBUTION groups choke (classes of
+   same-partner pads become voice groups, one exclusive set per connected
+   set; extra pairs are reported); bleed is a sound in another position's
+   close mic, scaled by the channel's `leakvol`, none on `nobleed`;
+   `fadestart` without `blocknoteoff` fades on note-off; DISTRIBUTION `dTrig`
+   pads play member *i* on CC 4 in [MAP*i*, MAP*i−1* − 1]; `velvol` spans
+   10 dB. `ALL NOT` naming either side of a stereo pair drops the pair.
+   A mic a later bank repeats for a hit is skipped: in SL-Avatar all 79
+   repeated (hit, mic, layer, rr) takes are byte-identical to the first.
+   Measured (`examples/kit.rs`, release, warm cache): all 18 SL-Avatar
+   kits load in 24–958 ms over two runs beside other lanes' builds (3.3 s cold); every pad sounds; every pad's mic
+   groups share one (velocity, slot, key) map; velocity ranges tile 1..127.
+   `EZDrummer.s20`: 282 groups, 28,259 zones, 4,134 samples, 26 buses.
 5. **Oracle parity.** Extend `tools/oracle` to drive the SD3 plugin with the
    same MIDI (velocity sweep, RR runs, hi-hat CC4, chokes) and null-test.
    Record rows on the parity board.
@@ -173,6 +205,14 @@ measured number.
 9. **G1 pressure choke.**
 10. **Library scan.** `crates/app/library` discovers SDX folders (`Name` +
    `Sounds/*.obw`) and offers their `.s20`/`.sd3p` kits.
+   ✅ #452. An SDX folder is a library of format `Toontrack`, named by its
+   `Name` title, vendor Toontrack; `.s20`/`.sd3p` are presets; Toontrack
+   install folders (ProgramData, the Wine prefix, `Documents/Toontrack`)
+   are discovery starts; the browser shows an `SD` badge and a Toontrack
+   chip. Measured on this machine: SL-Avatar is found with its 18 kits and
+   the 86 user presets as a Toontrack folder, in 14 ms. Open: SD3 banks
+   ship no preset files (their kits live in `Configs`), so they are not
+   listed until the loader can open a library kit by name.
 
 ### Invariants
 - RT-safe decode (no alloc on the audio thread; tables built at open).
@@ -192,7 +232,12 @@ measured number.
 | Codec unit tests (steps 1–2) | Compile/ABI | linux-x86_64 | `build-slot cargo nextest run -p kontra-stream` | Exit 0; ttpw round-trip and chunking law pass | PASS (2026-12-01, linux-x86_64, 5e0a4c4518) |
 | Codec vs real banks (steps 1–2) | Validator/Runtime | linux-x86_64 | local differential: public `kontra_stream::decode` vs reference decoder, index-weighted checksum per sample | 22/22 samples bit-identical (Avatar banks 1/8/11/13, SD3 Electronic) | PASS (2026-12-01, linux-x86_64) |
 | Codec vs vendor render | Validator/Runtime | linux-x86_64 (wine oracle) | render one hit in SD3 and null against KONTRA's decode | Null below −120 dBFS | PENDING |
-| Translator, kit UI, mixer (steps 3–10) | Validator/Runtime | linux-x86_64 | per step, named in the Plan | Per step | PENDING |
+| Config parser unit tests (step 3) | Compile/ABI | linux-x86_64 | `build-slot cargo nextest run -p kontra-format-toontrack` | Exit 0; grammar, bank index, soundstats and config views pass | PASS (2026-12-01, linux-x86_64, fc73421637) |
+| Config census (step 3) | Validator/Runtime | linux-x86_64 | `cargo run -p kontra-format-toontrack --example census -- <SDX roots> <preset roots>` | 0 structure errors, 0 offset mismatches (observed over 123 configs, 104 presets, 161,060 takes) | PASS (2026-12-01, linux-x86_64, fc73421637) |
+| Translator tests (step 4) | Compile/ABI | linux-x86_64 | `build-slot cargo nextest run -p kontra-format-toontrack` | Exit 0; synthetic library: every pad sounds, RR lockstep across mics, chokes, hi-hat CC, bleed, missing library named | PASS (2026-12-01, linux-x86_64, ccce873181) |
+| Avatar kits load (step 4) | Validator/Runtime | linux-x86_64 | `cargo run --release -p kontra-format-toontrack --example kit -- SL-Avatar/SampleProjs/*.s20` | Exit 0 (18/18 kits, every pad lockstep and tiled) | PASS (2026-12-01, linux-x86_64, ccce873181) |
+| Library scan (step 10) | Compile/ABI | linux-x86_64 | `build-slot cargo nextest run -p kontra-library` | Exit 0; an SDX folder is a Toontrack library offering its kits | PASS (2026-12-01, linux-x86_64, ec54d544c9) |
+| Translator, kit UI, mixer (steps 5–9) | Validator/Runtime | linux-x86_64 | per step, named in the Plan | Per step | PENDING |
 | Full PR verification gate | Validator/Runtime | linux-x86_64 | `matari check origin/main --project kontra` | fmt, tests, clippy, ratchets green | PENDING |
 
 ## Unverified Boundaries & Promotion Gate
@@ -201,6 +246,5 @@ measured number.
 - The vendor-render oracle runs under wine on the author's host only.
 
 ## Open questions
-- SD3-era banks use the same `ttpw` layout (`SL-SD3_Electronic`: 50/50 samples pass the F4 invariants with format tag 3 and 18-bit source; `SL-Perc`: same head layout). `SL-Perc` holds a later top-level chunk the parser must skip by size; identify it.
-- The `oidx` group header between articulations, and how a bank maps to its mic group (F4b).
+- SD3-era banks use the same `ttpw` layout (`SL-SD3_Electronic`: 50/50 samples pass the F4 invariants with format tag 3 and 18-bit source). `SL-Perc` has no extra top-level chunk: 8,488 of its 10,200 takes are 8 bytes longer in `oidx` than their RIFF (near-silent values after it); the RIFF size bounds the read.
 - Bit-exactness: confirm the decode against an SD3 render of one hit (oracle) before claiming parity.

@@ -44,6 +44,8 @@ pub enum Format {
     #[default]
     Kontakt,
     Uvi,
+    /// Superior Drummer / EZdrummer (SDX folders, `.s20`/`.sd3p` presets).
+    Toontrack,
 }
 
 /// One library found.
@@ -282,7 +284,11 @@ impl BankError {
 /// Lists a bank's programs with structured [`ProtectionStatus`] reporting.
 pub type BankInspector<'a> = &'a dyn Fn(&Path) -> Result<BankListing, BankError>;
 
-pub(crate) const PRESETS: &[&str] = &["nki", "nkm", "nksn", "uvip", "sfz", "dspreset", "kontra"];
+pub(crate) const PRESETS: &[&str] = &[
+    "nki", "nkm", "nksn", "uvip", "sfz", "dspreset", "kontra", "s20", "sd3p",
+];
+/// Toontrack preset extensions, among [`PRESETS`].
+const TOONTRACK_PRESETS: &[&str] = &["s20", "sd3p"];
 pub(crate) const BANKS: &[&str] = &["ufs", "sf2", "sf3"];
 pub(crate) const MONOLITHS: &[&str] = &["nkx", "nkc", "nkr"];
 pub(crate) const AUDIO: &[&str] = &["wav", "ncw", "aif", "aiff", "flac", "ogg"];
@@ -525,6 +531,8 @@ struct Found {
 #[derive(Default)]
 struct Listing {
     nicnt: Option<PathBuf>,
+    /// A `Name` file and a `Sounds` folder: maybe a Toontrack library.
+    sdx_hint: (bool, bool),
     instruments: bool,
     samples: bool,
     monolith: bool,
@@ -534,6 +542,24 @@ struct Listing {
     folders: Vec<PathBuf>,
     files: usize,
     other: usize,
+}
+
+/// The title of the Toontrack (SDX) library in `dir`: a `Name` file
+/// (`"N.Y. - AVATAR" SL-AVATAR`) beside a `Sounds` folder of `.obw` banks.
+#[must_use]
+pub fn toontrack_title(dir: &Path) -> Option<String> {
+    let sounds = std::fs::read_dir(dir.join("Sounds")).ok()?;
+    if !sounds.flatten().any(|e| ext(&e.path()) == "obw") {
+        return None;
+    }
+    let text = std::fs::read(dir.join("Name")).ok()?;
+    let text = String::from_utf8_lossy(&text);
+    let first = text.lines().next().unwrap_or_default();
+    let title = first
+        .split('"')
+        .nth(1)
+        .map_or_else(|| first.trim(), str::trim);
+    Some(title.to_owned())
 }
 
 pub(crate) fn ext(path: &Path) -> String {
@@ -586,6 +612,7 @@ fn list(dir: &Path, issues: &mut Vec<Issue>) -> Listing {
             match name.as_str() {
                 "instruments" | "multis" => out.instruments = true,
                 "samples" => out.samples = true,
+                "sounds" => out.sdx_hint.1 = true,
                 _ => {}
             }
             out.folders.push(path);
@@ -595,6 +622,9 @@ fn list(dir: &Path, issues: &mut Vec<Issue>) -> Listing {
             continue;
         }
         out.files += 1;
+        if name == "name" {
+            out.sdx_hint.0 = true;
+        }
         match ext(&path).as_str() {
             "nicnt" => out.nicnt = out.nicnt.take().or(Some(path)),
             e if MONOLITHS.contains(&e) => out.monolith = true,
@@ -778,8 +808,9 @@ fn search(
         let mut found_issues = Vec::new();
         let l = list(&v.dir, &mut found_issues);
         let presets = l.presets - if v.depth == 0 { l.banks.len() } else { 0 };
+        let sdx = l.sdx_hint == (true, true) && toontrack_title(&v.dir).is_some();
         let strong =
-            l.nicnt.is_some() || l.instruments || (presets > 0 && (l.samples || l.monolith));
+            sdx || l.nicnt.is_some() || l.instruments || (presets > 0 && (l.samples || l.monolith));
         let library = if v.within {
             l.nicnt.is_some()
         } else {
@@ -933,16 +964,35 @@ fn catalog(
         file_name(&found.dir)
     };
     let (folder_name, bracket) = clean_name(&stem);
+    let sdx = if bank {
+        None
+    } else {
+        toontrack_title(&found.dir)
+    };
+    let toontrack = presets
+        .iter()
+        .filter(|p| TOONTRACK_PRESETS.contains(&ext(p).as_str()))
+        .count();
     let (name, company) = found
         .nicnt
         .as_deref()
         .and_then(|p| cache.product(p))
         .unwrap_or_default();
     let product = (!name.is_empty()).then(|| format!("{name}|{company}"));
-    let vendor = [company, bracket, found.vendor.unwrap_or_default()]
-        .into_iter()
-        .find(|v| !v.is_empty())
-        .unwrap_or_default();
+    let sdx_vendor = if sdx.is_some() {
+        "Toontrack".to_owned()
+    } else {
+        String::new()
+    };
+    let vendor = [
+        company,
+        bracket,
+        sdx_vendor,
+        found.vendor.unwrap_or_default(),
+    ]
+    .into_iter()
+    .find(|v| !v.is_empty())
+    .unwrap_or_default();
     let uvi_bank = (bank && ext(&found.dir) == "ufs")
         || (presets.is_empty() && art.iter().any(|p| ext(p) == "ufs"));
     let uvi = presets.iter().filter(|p| ext(p) == "uvip").count();
@@ -952,9 +1002,15 @@ fn catalog(
         offline: None,
         moved_from: Vec::new(),
         stamps,
-        name: if name.is_empty() { folder_name } else { name },
+        name: match (name.is_empty(), sdx.filter(|t| !t.is_empty())) {
+            (false, _) => name,
+            (true, Some(title)) => title,
+            (true, None) => folder_name,
+        },
         vendor,
-        format: if uvi_bank || uvi * 2 > presets.len() {
+        format: if toontrack * 2 > presets.len() {
+            Format::Toontrack
+        } else if uvi_bank || uvi * 2 > presets.len() {
             Format::Uvi
         } else {
             Format::Kontakt

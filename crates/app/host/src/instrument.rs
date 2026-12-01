@@ -50,6 +50,7 @@ pub fn registry() -> &'static Registry {
             .register(kontra_format_sfz::Sfz)
             .register(kontra_format_decentsampler::DecentSampler)
             .register(kontra_format_sf2::Sf2)
+            .register(kontra_format_toontrack::Toontrack)
             .register(kontra_format_uvi::Uvi)
             .register(kontra_format_kontakt::Kontakt);
         reg
