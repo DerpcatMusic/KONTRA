@@ -988,3 +988,203 @@ fn mixer_edits_save_with_the_part_and_reload_to_the_same_render_and_model() {
         "the preset renders as edited ({preset_null:.1} dB)"
     );
 }
+
+/// Every effect unit `plan` runs, by rack: each bus's inserts, each group
+/// chain's, and the instrument's insert, send and main racks.
+fn plan_units(plan: &kontra_host::rack::Plan) -> Vec<(MixerRack, u8)> {
+    let occupied = |rack: MixerRack, slots: &[Option<ir::Effect>]| {
+        slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_some())
+            .map(move |(i, _)| (rack, u8::try_from(i).unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let mut out = Vec::new();
+    for (b, bus) in plan.buses.iter().enumerate() {
+        out.extend(occupied(
+            MixerRack::Bus(u16::try_from(b).unwrap()),
+            &bus.inserts,
+        ));
+    }
+    for (g, group) in plan.groups.iter().enumerate() {
+        out.extend(occupied(
+            MixerRack::Group(u32::try_from(g).unwrap()),
+            &group.inserts,
+        ));
+    }
+    out.extend(occupied(MixerRack::Inserts, &plan.inserts));
+    out.extend(occupied(MixerRack::Sends, &plan.sends));
+    out.extend(occupied(MixerRack::Main, &plan.main));
+    out.sort_by_key(|u| format!("{u:?}"));
+    out
+}
+
+/// Every occupied unit the mixer lists, by the rack its edits address.
+fn listed_units(model: &kontra_protocol::mixer::MixerModel) -> Vec<(MixerRack, u8)> {
+    let mut out: Vec<(MixerRack, u8)> = model
+        .strips
+        .iter()
+        .flat_map(|s| {
+            s.inserts.iter().filter(|i| !i.empty).map(move |i| {
+                (
+                    i.rack.or(s.rack).expect("every unit names its rack"),
+                    i.slot,
+                )
+            })
+        })
+        .collect();
+    out.sort_by_key(|u| format!("{u:?}"));
+    out
+}
+
+/// An SFZ program of a sine through a group low-pass, written to `dir`.
+fn sfz_with_filter(dir: &Path) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let sfz = dir.join("Filtered.sfz");
+    std::fs::write(
+        &sfz,
+        "<group> cutoff=300 fil_type=lpf_2p\n<region> sample=*sine lokey=0 hikey=127 pitch_keycenter=69\n",
+    )
+    .unwrap();
+    sfz
+}
+
+/// A Kontakt-shaped instrument: a group on bus 0 and one on bus 1 with its
+/// own chain, bus 0's rack, a bus insert, and instrument insert and main
+/// racks, each an audible gain.
+fn every_rack(cuts: [f32; 5]) -> ir::Instrument {
+    let gain = |g: f32| Some(effect(ir::EffectKind::Gain(g)));
+    let mut main_bus = ir::Bus::new("Main");
+    main_bus.inserts = vec![gain(cuts[0])];
+    let mut lead = ir::Bus::new("Lead");
+    lead.inserts = vec![gain(cuts[1])];
+    let mut group = sine_group("Lead", 1);
+    group.inserts = vec![gain(cuts[2])];
+    ir::Instrument {
+        name: "EveryRack".into(),
+        buses: vec![main_bus, lead],
+        groups: vec![sine_group("Body", 0), group],
+        inserts: vec![gain(cuts[3])],
+        main: vec![gain(cuts[4])],
+        ..ir::Instrument::DEFAULT
+    }
+}
+
+/// `inst` with the unit at slot `slot` of `rack` taken out.
+fn without(mut inst: ir::Instrument, rack: MixerRack, slot: u8) -> ir::Instrument {
+    let slots = match rack {
+        MixerRack::Bus(b) => &mut inst.buses[usize::from(b)].inserts,
+        MixerRack::Group(g) => &mut inst.groups[g as usize].inserts,
+        MixerRack::Inserts => &mut inst.inserts,
+        MixerRack::Sends => &mut inst.sends,
+        MixerRack::Main => &mut inst.main,
+    };
+    slots[usize::from(slot)] = None;
+    inst
+}
+
+/// Gap 2 (all processing listed): for a UVI program (layers, a send, an aux
+/// with inserts), an SFZ program (a group filter) and a Kontakt-shaped
+/// instrument (bus 0's rack, a bus insert, a group chain, instrument racks),
+/// the mixer lists every effect unit the part's plan runs exactly once, each
+/// under the rack its edits address. Counted from the plan, not pinned.
+#[test]
+fn every_effect_unit_of_a_part_is_listed_once_with_its_rack() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kontra_mixer_every_unit");
+    let _ = std::fs::remove_dir_all(&dir);
+    let uvip = aux_program(&dir);
+    let sfz = sfz_with_filter(&dir);
+    let store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let (mut rack, _audio) = Rack::new(RATE, store, 512);
+    rack.load(0, &uvip).unwrap();
+    rack.load(1, &sfz).unwrap();
+    rack.load_ir(2, every_rack([0.5; 5]), None).unwrap();
+    for part in 0..3 {
+        let p = rack.parts()[part].as_ref().unwrap();
+        let want = plan_units(p.plan.as_ref().unwrap());
+        assert!(!want.is_empty(), "part {part} runs effects");
+        let got = listed_units(p.mixer.model());
+        assert_eq!(got, want, "part {part}: the mixer lists every unit once");
+    }
+    let sfz_part = rack.parts()[1].as_ref().unwrap();
+    assert!(
+        listed_units(sfz_part.mixer.model())
+            .iter()
+            .any(|(r, _)| matches!(r, MixerRack::Group(_))),
+        "the SFZ group filter is listed on the bus it feeds"
+    );
+}
+
+/// Gap 2 (every unit editable): bypassing each unit of every rack kind —
+/// bus 0's own rack (no KSP address), a bus insert, a group chain, the
+/// instrument insert and main racks — nulls against the instrument built
+/// without that unit, and differs from the unedited render; the model shows
+/// it bypassed. An SFZ group filter bypassed lets its sine through.
+#[test]
+fn every_listed_unit_takes_bypass_and_nulls_against_its_removal() {
+    use kontra_protocol::mixer::SlotEdit;
+    let cuts = [0.5_f32, 0.6, 0.7, 0.8, 0.9];
+    let fresh = |inst: ir::Instrument| {
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let (mut rack, mut audio) = Rack::new(RATE, store, 512);
+        audio.set_render_mode(kontra_host::rack::RenderMode::Offline);
+        rack.load_ir(0, inst, None).unwrap();
+        (rack, audio)
+    };
+    let peak = |x: &[[f32; 2]]| {
+        x[x.len() / 2..]
+            .iter()
+            .flatten()
+            .fold(0.0_f32, |m, s| m.max(s.abs()))
+    };
+    let (mut base, mut base_audio) = fresh(every_rack(cuts));
+    let unedited = render_note(&mut base, &mut base_audio, 16);
+    let units = listed_units(base.parts()[0].as_ref().unwrap().mixer.model());
+    assert_eq!(
+        units,
+        plan_units(base.parts()[0].as_ref().unwrap().plan.as_ref().unwrap())
+    );
+    for (at, slot) in units {
+        let (mut plain, mut plain_audio) = fresh(without(every_rack(cuts), at, slot));
+        let want = render_note(&mut plain, &mut plain_audio, 16);
+        let (mut rack, mut audio) = fresh(every_rack(cuts));
+        rack.edit_slot(0, at, slot, SlotEdit::Bypass(true), 0);
+        let got = render_note(&mut rack, &mut audio, 16);
+        let null = null_db(&got, &want);
+        let moved = null_db(&unedited, &want);
+        assert!(
+            null < -90.0 && moved > -40.0,
+            "bypassing {at:?} slot {slot} plays as without it ({null:.1} dB; unedited {moved:.1} dB)"
+        );
+        let shown = rack.parts()[0].as_ref().unwrap().mixer.model().clone();
+        let bypassed = shown
+            .strips
+            .iter()
+            .flat_map(|s| s.inserts.iter().map(move |i| (i.rack.or(s.rack), i)))
+            .any(|(r, i)| r == Some(at) && i.slot == slot && i.bypassed);
+        assert!(bypassed, "{at:?} slot {slot} shows bypassed");
+    }
+
+    // SFZ: the group's low-pass, bypassed, passes its sine.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kontra_mixer_sfz_bypass");
+    let _ = std::fs::remove_dir_all(&dir);
+    let sfz = sfz_with_filter(&dir);
+    let load = || {
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let (mut rack, mut audio) = Rack::new(RATE, store, 512);
+        audio.set_render_mode(kontra_host::rack::RenderMode::Offline);
+        rack.load(0, &sfz).unwrap();
+        (rack, audio)
+    };
+    let (mut rack, mut audio) = load();
+    let filtered = peak(&render_note(&mut rack, &mut audio, 16));
+    let (mut rack, mut audio) = load();
+    let (at, slot) = listed_units(rack.parts()[0].as_ref().unwrap().mixer.model())[0];
+    rack.edit_slot(0, at, slot, SlotEdit::Bypass(true), 0);
+    let open = peak(&render_note(&mut rack, &mut audio, 16));
+    assert!(
+        open > filtered * 1.5,
+        "bypassing the SFZ filter ({at:?}) opens it: {filtered} -> {open}"
+    );
+}

@@ -83,6 +83,7 @@ impl Plan {
             ir::RackAt::Group(g) => self.groups.get_mut(g as usize).map(|g| &mut g.inserts),
             ir::RackAt::Inserts => Some(&mut self.inserts),
             ir::RackAt::Main => Some(&mut self.main),
+            ir::RackAt::MainBus => self.buses.first_mut().map(|b| &mut b.inserts),
             ir::RackAt::Sends => Some(&mut self.sends),
             ir::RackAt::Bus(b) => self
                 .buses

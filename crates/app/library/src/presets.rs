@@ -32,6 +32,7 @@ pub enum SavedRack {
     Sends,
     Main,
     Bus(u8),
+    MainBus,
 }
 
 /// One edit the player made in a part's mixer, as a file names it: a bus's

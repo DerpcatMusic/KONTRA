@@ -1202,6 +1202,10 @@ impl Rack {
         if let Some(Some(p)) = self.parts.get_mut(part) {
             p.mixer.edit_slot(rack, slot, edit);
         }
+        if let ir::RackAt::Group(g) = at {
+            self.rebuild_group(part, g, None);
+            return;
+        }
         self.send(Command::SlotEdit {
             part,
             generation,
@@ -1255,6 +1259,10 @@ impl Rack {
         if let Some(ty) = ty {
             p.slot_types.push((at, slot, ty));
         }
+        if let ir::RackAt::Group(g) = at {
+            self.rebuild_group(part, g, Some((slot, effect)));
+            return;
+        }
         let request = EffectRequest {
             at,
             slot,
@@ -1271,6 +1279,34 @@ impl Rack {
             generation,
             unit: Box::new(Some(unit)),
         });
+    }
+
+    /// Group `g`'s chain is run by every voice of it, so it has no slot to
+    /// edit in place: its racks are built again here, off the audio thread,
+    /// from the part's plan with the mixer's edits put in (and slot `slot`
+    /// holding `effect` for a swap), and swapped in between blocks with the
+    /// plan, as a script's plan edit is.
+    fn rebuild_group(&mut self, part: usize, g: u32, swap: Option<(u8, Option<ir::Effect>)>) {
+        let (Some(generation), Ok(group)) = (self.part_generation(part), usize::try_from(g)) else {
+            return;
+        };
+        let rate = self.rate;
+        let Some(Some(p)) = self.parts.get_mut(part) else {
+            return;
+        };
+        let Some(mut plan) = p.plan.as_deref().cloned() else {
+            return;
+        };
+        if let Some((slot, effect)) = swap
+            && let Some(s) = plan.slot_mut(ir::RackAt::Group(g), slot)
+        {
+            *s = effect;
+        }
+        crate::mixer::put(&mut plan, p.mixer.edits());
+        let racks = kontra_engine::PreparedRacks::build(&plan, rate, false, &[], &[group]);
+        let plan = Arc::new(plan);
+        p.plan = Some(Arc::clone(&plan));
+        self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
     }
 
     pub fn set_master(&mut self, gain: f32) {

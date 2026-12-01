@@ -58,8 +58,13 @@ pixels; the Original look follows them, the KONTRA look keeps our tokens.
 - **Edits are parameter writes.** Bypass, remove (empty slot), replace
   (`SlotKind`), send level and output are live `EnginePar` writes, saved with
   the part's preset like other user edits. No re-translation.
-- **Reported.** A bus the engine cannot address shows read-only with the
-  reason; nothing hides silently.
+- **Everything listed and editable.** A strip lists every effect unit on
+  its track, whatever the format: its bus's inserts, the instrument racks
+  it runs through, and every group chain feeding its bus (filters and EQ a
+  translator put on a group count). Each unit takes bypass, remove and
+  replace; none shows as fixed. A unit the engine cannot edit in place gets
+  a format-neutral address (`ir::RackAt`) or an off-thread rebuild, never a
+  read-only row. What still cannot be edited shows its reason on hover.
 
 ### Units (each its own PR, smallest first)
 
@@ -100,6 +105,18 @@ pixels; the Original look follows them, the KONTRA look keeps our tokens.
    each fresh engine. A typed replace stays saved as the part's slot types.
    Proof: edit, save state and preset, reload: same `MixerModel`, render
    nulls against the edited part.
+7. **Every unit listed and editable.** Bus 0's own rack gets the address
+   `ir::RackAt::MainBus` (KSP's `RackAt::Bus(n)` is plan bus `n + 1`), so it
+   takes in-place bypass and swaps like any bus. Each group chain's slots are
+   listed on the strip of the bus the group feeds (`InsertSlot::rack` =
+   `MixerRack::Group(g)`, `from` = the group's name). A group's chain runs per
+   voice and has no slot to edit in place, so its edits rebuild that group's
+   racks off the audio thread (`PreparedRacks::build`) and swap them with the
+   plan, as a script's plan edit does. `inserts_locked` and the "Inserts
+   fixed" row are gone. Proof: for a UVI program, an SFZ program and a
+   Kontakt-shaped instrument, the listed units equal the plan's units (counted
+   from the plan); bypassing each unit of every rack kind nulls against the
+   instrument built without it.
 
 ### Invariants
 - No format branch in `ui`, `ui-view` or the host's mixer derivation.
@@ -123,6 +140,7 @@ pixels; the Original look follows them, the KONTRA look keeps our tokens.
 | Unit 4 inserts & sends | Validator/Runtime | linux-x86_64 | `build-slot cargo nextest run --cargo-profile dsp-dev -p kontra-host -p kontra-ui -E 'test(removing_a_reverb_send_nulls) \| test(a_mixer_bypasses_removes_and_replaces) \| test(patch_strip_inserts_and_sends)'` + `app_shot` (`mixer-patch`) | Removing a reverb send nulls against the instrument built without it, for an instrument send-levels slot and for a bus send into an aux (< -90 dB; kept reverb > -20 dB); bypass/remove/replace reach a script-free part's rack (both proofs fail with the path disabled); faders stay level beside effect rows | PASS (2026-12-01, linux-x86_64, PR #444: 40/40 `mixer_model` + `kontra-ui` app/tokens tests; `mixer-patch` shots at 940×600, 1180×780, 2124×1404 checked; engine line ratchet held at 15480) |
 | Unit 5 bus outputs | Validator/Runtime | linux-x86_64 | `build-slot cargo nextest run -p kontra-host -p kontra-format-kontakt -p kontra-engine -E 'test(a_bus_routed_to_output_n) \| test(a_script_routes_a_bus) \| test(kt22_insert_bus_phase_invert) \| test(output_channels_and_disable_logging) \| test(dsp_primitives)'` + `app_shot` (`mixer-patch`) | A bus routed to stem 1 or 2 renders only on plugin port 1 or 2 (others < 1e-6) at 4× the main-stem level under a 0.25 main rack (racks skipped); a script's `on init` route grows the engine to 3 stems, plays only on stem 2 and reads back 2; the translator encodes output n > 0 with no loss note | PASS (2026-12-01, linux-x86_64, PR #450: named tests green; `mixer-patch` shots at 940×600, 1180×780, 2124×1404 checked ("Aux · +2" label); engine line ratchet lowered to 15479) |
 | Unit 6 mixer edits persist | Validator/Runtime | linux-x86_64 | `build-slot cargo nextest run --cargo-profile dsp-dev -p kontra-host -E 'test(mixer_edits_save_with_the_part)'` | A UVI program (two layers, a send, an aux with two inserts) edited on every mixer path reloads from the project state and from a user preset with an equal `MixerModel` and a render that nulls (< -90 dB) against the edited part; the edits are audible (> -20 dB against the unedited part); fails with the edits not put back | PASS (2026-12-01, linux-x86_64, sha 2e61220b15: 9/9 `mixer_model` + 28 preset/state/recall named tests; fails with `mixer::put` disabled (model differs on restore); clippy `-D warnings` clean on host, library, plugin, inspect, window) |
+| Unit 7 every unit listed & editable | Validator/Runtime | linux-x86_64 | `build-slot cargo nextest run --cargo-profile dsp-dev -p kontra-host -p kontra-ui -E 'test(every_effect_unit_of_a_part) \| test(every_listed_unit_takes_bypass) \| test(patch_strip_inserts_and_sends)'` + `app_shot` (`mixer-patch`) | UVI, SFZ (group filter) and Kontakt-shaped parts list every plan unit exactly once under its edit address; bypassing bus 0's rack, a bus insert, a group chain, the instrument insert and main racks each nulls (< -90 dB) against the instrument without that unit and differs from the unedited render; an SFZ group filter bypassed opens; the UI emits edits on bus 0's rack and a group's rack; fails with the bus-0 and group addresses removed | PASS (2026-12-01, linux-x86_64, sha 2448489b1d: 11/11 `mixer_model` + 33 `kontra-ui` app/tokens tests; negative run with the addresses removed fails (bus 0 bypass -9.1 dB); `mixer-patch` shots at 940×600, 1180×780, 2124×1404 checked: a group Filter row on "Close", dock +1 row, faders level; clippy `-D warnings` clean) |
 | Full PR verification gate | Validator/Runtime | linux-x86_64 | `matari check origin/main --project kontra` | fmt, tests, clippy, ratchets green | PENDING |
 
 ## Unverified Boundaries & Promotion Gate
@@ -132,5 +150,4 @@ pixels; the Original look follows them, the KONTRA look keeps our tokens.
   (`ir::SlotShapes::types`); a format that names none shows no replace choices.
 - A bus's stem is set at load (format or `on init`); a script cannot move it
   later, and the mixer shows it read-only.
-- IR bus 0's own rack has no `ir::RackAt` address; its inserts show as fixed,
-  with the reason.
+- A Toontrack kit is not yet in the listing proof: its translator has not landed.

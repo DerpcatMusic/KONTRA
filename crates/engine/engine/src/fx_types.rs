@@ -350,6 +350,7 @@ impl Engine {
             ir::RackAt::Group(_) => None,
             ir::RackAt::Inserts => Some((&mut self.rack, n)),
             ir::RackAt::Main => Some((&mut self.main, n)),
+            ir::RackAt::MainBus => Some((&mut self.buses.first_mut()?.rack, n)),
             ir::RackAt::Sends => Some((self.sends.get_mut(n)?, 0)),
             ir::RackAt::Bus(b) => Some((&mut self.buses.get_mut(usize::from(b) + 1)?.rack, n)),
         }

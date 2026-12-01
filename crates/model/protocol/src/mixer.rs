@@ -30,6 +30,8 @@ pub enum MixerRack {
     Sends,
     Main,
     Bus(u16),
+    /// The effect chain IR group `n`'s voices run before they reach their bus.
+    Group(u32),
 }
 
 /// One insert slot on a mixer strip (occupied or empty).
@@ -43,6 +45,11 @@ pub struct InsertSlot {
     pub empty: bool,
     /// True when the effect is bypassed.
     pub bypassed: bool,
+    /// The rack the slot is in when it is not the strip's own
+    /// ([`MixerStrip::rack`]): a group chain feeding the strip's bus.
+    pub rack: Option<MixerRack>,
+    /// What runs it when it is not the strip's own rack (the group's name).
+    pub from: String,
 }
 
 /// How a send routes signal from a strip (supports both IR send mechanisms
@@ -89,13 +96,11 @@ pub struct MixerStrip {
     pub solo: bool,
     /// Destination stereo output pair (0 = instrument main / automatic, 1..=16 = stem).
     pub output: u8,
-    /// Insert slots on this strip's rack.
+    /// Every effect unit on this strip's audio: its own rack's slots, then
+    /// those of each group chain feeding its bus.
     pub inserts: Vec<InsertSlot>,
     /// Outgoing sends from this strip.
     pub sends: Vec<MixerSend>,
-    /// Why this strip's insert slots cannot be edited live (shown, not
-    /// hidden); `None` when bypass, remove and replace reach the engine.
-    pub inserts_locked: Option<String>,
     /// Non-empty when the engine cannot address this strip (for example a bus
     /// past the `BUSES` meter cap, or an inserts-only rack strip): rendered
     /// read-only with this reason.

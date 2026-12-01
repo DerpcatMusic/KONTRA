@@ -650,14 +650,30 @@ fn effects(
     kinds: &[SlotChoice],
     out: &mut Vec<Action>,
 ) -> Option<El> {
-    let rack = strip.rack.filter(|_| strip.inserts_locked.is_none());
+    let rack = strip.rack;
     let mut rows = Vec::new();
     let empty = can_add(strip, kinds)
-        .then(|| strip.inserts.iter().find(|i| i.empty).map(|i| i.slot))
+        .then(|| {
+            strip
+                .inserts
+                .iter()
+                .find(|i| i.empty && i.rack.is_none())
+                .map(|i| i.slot)
+        })
         .flatten();
-    for insert in strip.inserts.iter_mut().filter(|i| !i.empty) {
-        let id = format!("mix-{part}-bus-{idx}-fx-{}", insert.slot);
-        rows.extend(insert_row(ui, menu, &id, (part, rack), insert, kinds, out));
+    for (n, insert) in strip
+        .inserts
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, i)| !i.empty)
+    {
+        // A group chain's slot is named by its place in the strip's list.
+        let id = match insert.rack {
+            None => format!("mix-{part}-bus-{idx}-fx-{}", insert.slot),
+            Some(_) => format!("mix-{part}-bus-{idx}-fx-u{n}"),
+        };
+        let at = insert.rack.or(rack);
+        rows.extend(insert_row(ui, menu, &id, (part, at), insert, kinds, out));
     }
     if let (Some(slot), Some(rack)) = (empty, rack) {
         let id = format!("mix-{part}-bus-{idx}-fx-add");
@@ -679,22 +695,6 @@ fn effects(
             }
             rows.push(m.el);
         }
-    }
-    if let Some(reason) = &strip.inserts_locked {
-        rows.push(
-            row![
-                caption("Inserts fixed")
-                    .text_size(SMALL - HAIR)
-                    .fill(secondary())
-                    .lines(1)
-                    .min_w(0)
-                    .tip(reason.clone())
-            ]
-            .center()
-            .w(Len::Pct(100.))
-            .h(FX_ROW)
-            .shrink(0),
-        );
     }
     let (bus, sends_rack) = (strip.bus, rack);
     for (n, send) in strip.sends.iter_mut().enumerate() {
@@ -768,8 +768,7 @@ fn effects(
 /// Whether a strip shows a row to fill one of its empty slots.
 fn can_add(strip: &MixerStrip, kinds: &[SlotChoice]) -> bool {
     strip.rack.is_some()
-        && strip.inserts_locked.is_none()
-        && strip.inserts.iter().any(|i| i.empty)
+        && strip.inserts.iter().any(|i| i.empty && i.rack.is_none())
         && kinds.iter().any(|k| !k.empty)
 }
 
@@ -777,7 +776,6 @@ fn can_add(strip: &MixerStrip, kinds: &[SlotChoice]) -> bool {
 fn fx_rows(strip: &MixerStrip, kinds: &[SlotChoice]) -> usize {
     strip.inserts.iter().filter(|i| !i.empty).count()
         + usize::from(can_add(strip, kinds))
-        + usize::from(strip.inserts_locked.is_some())
         + strip.sends.len()
 }
 
@@ -800,7 +798,10 @@ fn insert_row(
 ) -> Vec<El> {
     let r = ui.get(id);
     let state = if insert.bypassed { "bypassed" } else { "on" };
-    let tip = format!("{} ({state})", insert.name);
+    let tip = match insert.from.as_str() {
+        "" => format!("{} ({state})", insert.name),
+        from => format!("{} on {from} ({state})", insert.name),
+    };
     let mut els = vec![slot_face(
         id,
         &insert.name,

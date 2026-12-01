@@ -228,6 +228,7 @@ impl Engine {
                     .first_mut();
             }
             ir::RackAt::Main => &mut self.main.slots[..],
+            ir::RackAt::MainBus => &mut self.buses.first_mut()?.rack.slots[..],
             ir::RackAt::Bus(b) => {
                 &mut self
                     .buses

@@ -369,6 +369,14 @@ fn parts() -> Vec<Part> {
                                 empty: true,
                                 ..Default::default()
                             },
+                            // A group chain feeding the bus is listed with it.
+                            kontra_protocol::mixer::InsertSlot {
+                                slot: 0,
+                                name: "Filter".into(),
+                                rack: Some(kontra_protocol::mixer::MixerRack::Group(0)),
+                                from: "Close Mics".into(),
+                                ..Default::default()
+                            },
                         ],
                         sends: vec![kontra_protocol::mixer::MixerSend {
                             target: kontra_protocol::mixer::SendTarget::BusSend {

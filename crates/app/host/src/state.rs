@@ -163,6 +163,7 @@ pub(crate) fn saved(at: RackAt) -> SavedRack {
         RackAt::Sends => SavedRack::Sends,
         RackAt::Main => SavedRack::Main,
         RackAt::Bus(b) => SavedRack::Bus(b),
+        RackAt::MainBus => SavedRack::MainBus,
     }
 }
 
@@ -174,6 +175,7 @@ pub(crate) fn live(at: SavedRack) -> RackAt {
         SavedRack::Sends => RackAt::Sends,
         SavedRack::Main => RackAt::Main,
         SavedRack::Bus(b) => RackAt::Bus(b),
+        SavedRack::MainBus => RackAt::MainBus,
     }
 }
 

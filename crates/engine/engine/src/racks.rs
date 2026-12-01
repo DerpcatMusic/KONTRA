@@ -68,8 +68,10 @@ impl PreparedRacks {
                 continue;
             }
             if let Some(bus) = plan.buses.get(b) {
-                if let Some(bus_slot) = b.checked_sub(1).and_then(|v| u8::try_from(v).ok()) {
-                    dirty_knobs.push(ir::RackAt::Bus(bus_slot));
+                match b.checked_sub(1).map(u8::try_from) {
+                    None => dirty_knobs.push(ir::RackAt::MainBus),
+                    Some(Ok(bus_slot)) => dirty_knobs.push(ir::RackAt::Bus(bus_slot)),
+                    Some(Err(_)) => {}
                 }
                 let rack = Rack::routed(&bus.inserts, rate, impulses, &bus.mods, &bus.blends)
                     .with_lfos(&bus.lfos);
@@ -433,24 +435,13 @@ impl Engine {
         // In bus-graph mode, `bus::run` may write into buses with active racks
         // or incoming bus sends; mark them dirty so the next span clears them.
         if !has_group_inputs {
+            let (dl, db) = (&mut self.bus_dirty_len, &mut self.dirty_buses);
             for (bi, bus) in self.buses.iter().enumerate() {
                 if bus.rack.active() {
-                    crate::filters::mark_dirty(
-                        &mut self.bus_dirty_len,
-                        &mut self.dirty_buses,
-                        bi,
-                        len,
-                    );
+                    crate::filters::mark_dirty(dl, db, bi, len);
                 }
-                for send in &bus.sends {
-                    if send.bus > bi {
-                        crate::filters::mark_dirty(
-                            &mut self.bus_dirty_len,
-                            &mut self.dirty_buses,
-                            send.bus,
-                            len,
-                        );
-                    }
+                for send in bus.sends.iter().filter(|s| s.bus > bi) {
+                    crate::filters::mark_dirty(dl, db, send.bus, len);
                 }
             }
         }

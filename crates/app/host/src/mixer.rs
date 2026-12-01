@@ -34,18 +34,17 @@ pub struct Mixer {
     named: Vec<(MixerRack, u8, String)>,
 }
 
-/// The engine rack a mixer rack edits. IR bus `b` is `RackAt::Bus(b - 1)`;
-/// IR bus 0 (Main) has no rack address.
+/// The engine rack a mixer rack edits. IR bus `b` is `RackAt::Bus(b - 1)`
+/// and IR bus 0 is `RackAt::MainBus`.
 #[must_use]
 pub fn rack_at(rack: MixerRack) -> Option<ir::RackAt> {
     match rack {
         MixerRack::Inserts => Some(ir::RackAt::Inserts),
         MixerRack::Sends => Some(ir::RackAt::Sends),
         MixerRack::Main => Some(ir::RackAt::Main),
-        MixerRack::Bus(b) => b
-            .checked_sub(1)
-            .and_then(|b| u8::try_from(b).ok())
-            .map(ir::RackAt::Bus),
+        MixerRack::Group(g) => Some(ir::RackAt::Group(g)),
+        MixerRack::Bus(0) => Some(ir::RackAt::MainBus),
+        MixerRack::Bus(b) => u8::try_from(b - 1).ok().map(ir::RackAt::Bus),
     }
 }
 
@@ -57,7 +56,8 @@ pub fn mixer_rack(at: ir::RackAt) -> Option<MixerRack> {
         ir::RackAt::Sends => Some(MixerRack::Sends),
         ir::RackAt::Main => Some(MixerRack::Main),
         ir::RackAt::Bus(b) => Some(MixerRack::Bus(u16::from(b) + 1)),
-        ir::RackAt::Group(_) => None,
+        ir::RackAt::MainBus => Some(MixerRack::Bus(0)),
+        ir::RackAt::Group(g) => Some(MixerRack::Group(g)),
     }
 }
 
@@ -456,7 +456,12 @@ impl Mixer {
 
 /// Shows one user slot edit in `model`.
 fn apply_slot(model: &mut MixerModel, rack: MixerRack, slot: u8, note: &SlotNote) {
-    for strip in model.strips.iter_mut().filter(|s| s.rack == Some(rack)) {
+    for strip in &mut model.strips {
+        let own = strip.rack;
+        let here = |i: &InsertSlot| i.slot == slot && i.rack.or(own) == Some(rack);
+        if own != Some(rack) && !strip.inserts.iter().any(here) {
+            continue;
+        }
         if let SlotNote::Edit(SlotEdit::Send { send, level }) = *note {
             let tap = SendTarget::InstrumentSend {
                 insert_slot: slot,
@@ -467,7 +472,7 @@ fn apply_slot(model: &mut MixerModel, rack: MixerRack, slot: u8, note: &SlotNote
             }
             continue;
         }
-        let Some(insert) = strip.inserts.iter_mut().find(|i| i.slot == slot) else {
+        let Some(insert) = strip.inserts.iter_mut().find(|i| here(i)) else {
             continue;
         };
         match note {
@@ -478,6 +483,8 @@ fn apply_slot(model: &mut MixerModel, rack: MixerRack, slot: u8, note: &SlotNote
                     name: kind.clone().unwrap_or_default(),
                     empty: kind.is_none(),
                     bypassed: false,
+                    rack: insert.rack,
+                    from: std::mem::take(&mut insert.from),
                 };
                 // A tap names a send effect and the slot that feeds it.
                 strip.sends.retain(|s| {
@@ -572,9 +579,19 @@ pub fn derive(plan: &Plan) -> MixerModel {
             (bus_u16.map(MixerRack::Bus), &bus.inserts)
         };
 
-        let inserts = slots(rack_slots);
-        let inserts_locked = (!inserts.is_empty() && rack.and_then(rack_at).is_none())
-            .then(|| "the main bus's own rack has no live address".to_owned());
+        let mut inserts = slots(rack_slots);
+        // The group chains feeding this bus process its audio too.
+        for (g, group) in plan.groups.iter().enumerate() {
+            let Ok(g) = u32::try_from(g) else { break };
+            if group.bus != b || !has_any(&group.inserts) {
+                continue;
+            }
+            inserts.extend(slots(&group.inserts).into_iter().map(|s| InsertSlot {
+                rack: Some(MixerRack::Group(g)),
+                from: group.name.clone(),
+                ..s
+            }));
+        }
         let mut sends = Vec::new();
         for (idx, send) in bus.sends.iter().enumerate() {
             if send.bus <= b || send.bus >= plan.buses.len() {
@@ -614,7 +631,6 @@ pub fn derive(plan: &Plan) -> MixerModel {
             output: bus.output,
             inserts,
             sends,
-            inserts_locked,
             read_only_reason,
         });
     }
@@ -663,7 +679,6 @@ fn rack_strip(
         output: 0,
         inserts: slots(effects),
         sends,
-        inserts_locked: None,
         read_only_reason: Some("instrument effect rack (no bus fader)".to_owned()),
     }
 }
@@ -717,14 +732,13 @@ fn slots(effects: &[Option<ir::Effect>]) -> Vec<InsertSlot> {
                 Some(e) => InsertSlot {
                     slot,
                     name: effect_name(&e.kind).to_owned(),
-                    empty: false,
                     bypassed: e.bypass,
+                    ..InsertSlot::default()
                 },
                 None => InsertSlot {
                     slot,
-                    name: String::new(),
                     empty: true,
-                    bypassed: false,
+                    ..InsertSlot::default()
                 },
             })
         })

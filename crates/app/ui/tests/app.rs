@@ -1889,8 +1889,9 @@ fn patch_mixer_chevron_expands_inline_bus_strips_and_emits_actions() {
 
 /// A patch strip's insert slots open a menu that bypasses, removes (the
 /// table's empty type) or replaces them; an empty slot offers the types to
-/// add; a send knob writes its bus send; a rack the engine cannot address
-/// shows its inserts without a menu.
+/// add; a send knob writes its bus send. Every listed unit takes edits: the
+/// main bus's own rack, and a group chain's unit listed on the bus it feeds
+/// (its action names the group's rack).
 #[test]
 fn patch_strip_inserts_and_sends_emit_slot_actions() {
     use kontra_protocol::mixer::{
@@ -1901,6 +1902,7 @@ fn patch_strip_inserts_and_sends_emit_slot_actions() {
         name: name.into(),
         empty: name.is_empty(),
         bypassed: false,
+        ..InsertSlot::default()
     };
     let kinds: Vec<SlotChoice> = ["Empty", "Reverb", "Delay"]
         .iter()
@@ -1920,8 +1922,14 @@ fn patch_strip_inserts_and_sends_emit_slot_actions() {
                 name: "Main".into(),
                 bus: Some(0),
                 rack: Some(MixerRack::Bus(0)),
-                inserts: vec![slot(0, "EQ")],
-                inserts_locked: Some("no live address".into()),
+                inserts: vec![
+                    slot(0, "EQ"),
+                    InsertSlot {
+                        rack: Some(MixerRack::Group(3)),
+                        from: "Lead".into(),
+                        ..slot(0, "Filter")
+                    },
+                ],
                 ..Default::default()
             },
             MixerStrip {
@@ -1996,14 +2004,25 @@ fn patch_strip_inserts_and_sends_emit_slot_actions() {
         "add"
     );
 
-    let locked = click(&mut ui, &mut app, "mix-0-bus-0-fx-0");
-    settle(&mut ui, &mut app);
-    assert!(locked.is_empty());
+    let main_bus = Action::SlotEdit {
+        part: 0,
+        rack: MixerRack::Bus(0),
+        slot: 0,
+        edit: SlotEdit::Bypass(true),
+    };
     assert!(
-        ui.scene()
-            .and_then(|s| s.surface("mix-0-bus-0-fx-0-popup"))
-            .is_none(),
-        "a locked rack opens no menu"
+        pick("mix-0-bus-0-fx-0", 0).contains(&main_bus),
+        "the main bus's own rack takes edits"
+    );
+    let group = Action::SlotEdit {
+        part: 0,
+        rack: MixerRack::Group(3),
+        slot: 0,
+        edit: SlotEdit::Bypass(true),
+    };
+    assert!(
+        pick("mix-0-bus-0-fx-u1", 0).contains(&group),
+        "a group chain's unit takes edits on its own rack"
     );
 
     // The send knob's double-click resets it to its floor: the send is off.
