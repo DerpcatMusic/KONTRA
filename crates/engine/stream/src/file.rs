@@ -247,6 +247,19 @@ fn opened_in(sample: &ir::Sample, file: Arc<File>) -> io::Result<Opened> {
                 frames: params.n_frames.unwrap_or(0),
             })
         }
+        Layout::Ttpw(ttpw) => {
+            let fmt = SampleFmt {
+                encoding: Encoding::I24,
+                channels: ttpw.channels,
+            };
+            let (rate, frames) = (ttpw.rate, u64::from(ttpw.frames));
+            Ok(Opened {
+                source: Arc::new(TtpwSource { region, ttpw }),
+                fmt,
+                rate,
+                frames,
+            })
+        }
         Layout::Ncw => {
             // Buffered: the offset table is read four bytes at a time. 4 KiB
             // holds the header and the table of a typical sample (4 bytes a
@@ -436,6 +449,48 @@ impl Source for PcmSource {
         {
             dest.copy_from_slice(&pcm.value(src).to_le_bytes());
         }
+        Ok(())
+    }
+}
+
+/// A Toontrack `ttpw` sample: the segment table is read at open; a read
+/// fetches the words its frames occupy in one positional read and widens
+/// each packed value to 24 bits.
+struct TtpwSource {
+    region: Region,
+    ttpw: crate::ttpw::Ttpw,
+}
+
+impl Source for TtpwSource {
+    fn loaded(&self) {
+        self.region.loaded();
+    }
+
+    fn read(&self, first: u64, out: &mut [u8]) -> io::Result<()> {
+        out.fill(0);
+        let t = &self.ttpw;
+        let frame = 3 * usize::from(t.channels);
+        let (Ok(first), Ok(count)) = (
+            u32::try_from(first),
+            u32::try_from(out.len() / frame.max(1)),
+        ) else {
+            return Ok(());
+        };
+        let end = first.saturating_add(count).min(t.frames);
+        let Some((from, to)) = t.bits_of(first, end) else {
+            // At or past the end: the tail stays silent.
+            return Ok(());
+        };
+        let word0 = from / 32;
+        // One word past the last: a value may straddle into it.
+        let mut words = vec![0; (to.div_ceil(32) - word0 + 1) as usize * 4];
+        self.region.read_at(t.data.0 + word0 * 4, &mut words)?;
+        let mut dest = out.as_chunks_mut::<3>().0.iter_mut();
+        t.decode(&words, word0, first, end - first, |v| {
+            if let Some(d) = dest.next() {
+                d.copy_from_slice(v.to_le_bytes().get(..3).unwrap_or_default());
+            }
+        });
         Ok(())
     }
 }

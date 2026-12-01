@@ -1,4 +1,5 @@
-//! What a sample file holds, read from its header: WAV, AIFF/AIFC or NCW.
+//! What a sample file holds, read from its header: WAV, AIFF/AIFC, FLAC,
+//! NCW or Toontrack `ttpw`.
 //! Formats only say where the bytes are; the codec is the file's own.
 
 use std::io;
@@ -25,6 +26,8 @@ pub(crate) enum Layout {
     Ncw,
     /// A FLAC stream from the start of the region.
     Flac,
+    /// A Toontrack `ttpw` sample (one sound of an `.obw` bank).
+    Ttpw(crate::ttpw::Ttpw),
 }
 
 /// Reads the header through `read(pos, out)` over a region of `size` bytes.
@@ -41,6 +44,9 @@ pub(crate) fn sniff(
     let mut magic = [0; 12];
     read(0, &mut magic)?;
     match magic.get(..4) {
+        Some(b"RIFF") if magic.get(8..12) == Some(b"ttpw") => {
+            crate::ttpw::parse(size, read).map(Layout::Ttpw)
+        }
         Some(b"RIFF") => wav(size, read),
         Some(b"FORM") => aiff(size, magic.get(8..12) == Some(b"AIFC"), read),
         Some(b"fLaC") => Ok(Layout::Flac),

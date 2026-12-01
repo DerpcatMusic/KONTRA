@@ -13,6 +13,7 @@ mod sample;
 mod sniff;
 mod source;
 mod store;
+mod ttpw;
 
 pub use file::{Files, decode, describe, header, open};
 pub use fmt::{Encoding, MAX_CHANNELS, Mix, SampleFmt};
