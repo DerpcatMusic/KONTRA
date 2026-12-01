@@ -133,7 +133,6 @@ impl SincBank {
 
     /// The frame at read offset `frac` in [-½, ½] from the centre of `taps`
     /// (`taps` must contain at least `self.padded_frames` stereo frames).
-    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn read(&self, taps: &[[f32; 2]], frac: f64) -> Option<[f32; 2]> {
         let t = ((frac + 0.5) * BANK_PHASES as f64).clamp(0.0, BANK_PHASES as f64);
@@ -215,11 +214,7 @@ pub(crate) fn hermite(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
         .algebraic_add(y1)
 }
 
-/// Stereo 4-point, 3rd-order Hermite between `y1` and `y2`, structured for 2-wide SIMD.
-#[allow(
-    clippy::indexing_slicing,
-    reason = "indexes fixed-size arrays or span-bounded buffers in a hot loop"
-)]
+/// Stereo 4-point, 3rd-order Hermite between `y1` and `y2`.
 #[inline(always)]
 pub(crate) fn hermite_stereo(
     y0: [f32; 2],
@@ -228,32 +223,10 @@ pub(crate) fn hermite_stereo(
     y3: [f32; 2],
     t: f32,
 ) -> [f32; 2] {
-    let t2 = t.algebraic_mul(t);
-    let t3 = t2.algebraic_mul(t);
-    // Catmull-Rom / 4-point Hermite basis weights (computed once for both L & R!):
-    // w0 = -0.5*t + t^2 - 0.5*t^3
-    // w1 =  1.0   - 2.5*t^2 + 1.5*t^3
-    // w2 =  0.5*t + 2.0*t^2 - 1.5*t^3
-    // w3 =        - 0.5*t^2 + 0.5*t^3
-    let half_t = 0.5_f32.algebraic_mul(t);
-    let half_t3 = 0.5_f32.algebraic_mul(t3);
-    let three_half_t3 = 1.5_f32.algebraic_mul(t3);
-    let w0 = t2.algebraic_add(-half_t).algebraic_add(-half_t3);
-    let w1 = 1.0_f32
-        .algebraic_add((-2.5_f32).algebraic_mul(t2))
-        .algebraic_add(three_half_t3);
-    let w2 = half_t
-        .algebraic_add(2.0_f32.algebraic_mul(t2))
-        .algebraic_add(-three_half_t3);
-    let w3 = (-0.5_f32).algebraic_mul(t2).algebraic_add(half_t3);
-    [0, 1].map(|c| {
-        w0.algebraic_mul(y0[c])
-            .algebraic_add(w1.algebraic_mul(y1[c]))
-            .algebraic_add(
-                w2.algebraic_mul(y2[c])
-                    .algebraic_add(w3.algebraic_mul(y3[c])),
-            )
-    })
+    [
+        hermite(y0[0], y1[0], y2[0], y3[0], t),
+        hermite(y0[1], y1[1], y2[1], y3[1], t),
+    ]
 }
 
 #[cfg(test)]

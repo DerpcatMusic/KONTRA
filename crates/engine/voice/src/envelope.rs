@@ -186,32 +186,26 @@ macro_rules! drive_envelope {
                         rem => $self.stage = Stage::Hold(rem),
                     }
                 }
-                Stage::Attack | Stage::Decay | Stage::SustainGlide
-                    if $self.wait == 0 && $self.segment.left > 1 =>
-                {
-                    let $n_g = (($self.segment.left - 1) as usize).min(rem_len);
-                    let seg = &mut $self.segment;
-                    let $base = f64::from(s.floor)
-                        + f64::from(s.depth) * (f64::from(seg.from) - seg.scale);
-                    let $scale = f64::from(s.depth) * seg.scale;
-                    let $step = seg.step;
-                    let mut st = seg.state;
-                    let $state = &mut st;
-                    let $w_g = written;
-                    $on_geom;
-                    seg.state = st;
-                    seg.left -= $n_g as u32;
-                    $self.level = (f64::from(seg.from) + seg.scale * (st - 1.0)) as f32;
-                    written += $n_g;
-                }
-                Stage::Release | Stage::RetriggerAttack
+                Stage::Attack
+                | Stage::Decay
+                | Stage::SustainGlide
+                | Stage::Release
+                | Stage::RetriggerAttack
                     if ($self.stage == Stage::Release || $self.wait == 0)
                         && $self.segment.left > 1 =>
                 {
                     let $n_g = (($self.segment.left - 1) as usize).min(rem_len);
+                    let direct = matches!($self.stage, Stage::Release | Stage::RetriggerAttack);
                     let seg = &mut $self.segment;
-                    let $base = f64::from(seg.from) - seg.scale;
-                    let $scale = seg.scale;
+                    let ($base, $scale) = if direct {
+                        (f64::from(seg.from) - seg.scale, seg.scale)
+                    } else {
+                        (
+                            f64::from(s.floor)
+                                + f64::from(s.depth) * (f64::from(seg.from) - seg.scale),
+                            f64::from(s.depth) * seg.scale,
+                        )
+                    };
                     let $step = seg.step;
                     let mut st = seg.state;
                     let $state = &mut st;
@@ -219,7 +213,11 @@ macro_rules! drive_envelope {
                     $on_geom;
                     seg.state = st;
                     seg.left -= $n_g as u32;
-                    $self.level = ($base + $scale * st) as f32;
+                    $self.level = if direct {
+                        ($base + $scale * st) as f32
+                    } else {
+                        (f64::from(seg.from) + seg.scale * (st - 1.0)) as f32
+                    };
                     written += $n_g;
                 }
                 _ => {
@@ -536,46 +534,12 @@ impl Envelope {
         gr: f32,
     ) -> (usize, bool) {
         let total = dst.len().min(src.len());
-        // Single-shot fast path when one geometric stage spans the whole chunk.
-        if self.wait == 0 && (self.segment.left as usize) > total {
-            match self.stage {
-                Stage::Attack | Stage::Decay | Stage::SustainGlide => {
-                    let s = self.settings;
-                    let seg = &mut self.segment;
-                    let base =
-                        f64::from(s.floor) + f64::from(s.depth) * (f64::from(seg.from) - seg.scale);
-                    let scale = f64::from(s.depth) * seg.scale;
-                    let mut st = seg.state;
-                    if let (Some(dc), Some(sc)) = (dst.get_mut(..total), src.get(..total)) {
-                        mix_geom_4(dc, sc, base, scale, seg.step, &mut st, gl, gr);
-                    }
-                    seg.state = st;
-                    seg.left -= total as u32;
-                    self.level = (f64::from(seg.from) + seg.scale * (st - 1.0)) as f32;
-                    return (total, false);
-                }
-                Stage::Release | Stage::RetriggerAttack => {
-                    let seg = &mut self.segment;
-                    let base = f64::from(seg.from) - seg.scale;
-                    let scale = seg.scale;
-                    let mut st = seg.state;
-                    if let (Some(dc), Some(sc)) = (dst.get_mut(..total), src.get(..total)) {
-                        mix_geom_4(dc, sc, base, scale, seg.step, &mut st, gl, gr);
-                    }
-                    seg.state = st;
-                    seg.left -= total as u32;
-                    self.level = (base + scale * st) as f32;
-                    return (total, false);
-                }
-                _ => {}
-            }
-        }
         drive_envelope!(
             self, total,
             off: |w| w + 1,
             delay: |_w, _t| {},
             constant: |w, t, e| if let (Some(dc), Some(sc)) = (dst.get_mut(w..w + t), src.get(w..w + t)) {
-                mix_const_diag(dc, sc, e * gl, e * gr);
+                kontra_dsp_core::simd::mix_scaled_stereo(dc, sc, e * gl, e * gr);
             },
             geom: |w, n, base, scale, step, state| if let (Some(dc), Some(sc)) = (dst.get_mut(w..w + n), src.get(w..w + n)) {
                 mix_geom_4(dc, sc, base, scale, step, state, gl, gr);
@@ -672,12 +636,6 @@ fn fill_geom_4(chunk: &mut [f32], base: f64, scale: f64, step: f64, state: &mut 
         *d = (base + scale * st) as f32;
     }
     *state = st;
-}
-
-#[cfg(not(feature = "trace"))]
-#[inline(always)]
-fn mix_const_diag(dst: &mut [[f32; 2]], src: &[[f32; 2]], sl: f32, sr: f32) {
-    kontra_dsp_core::simd::mix_scaled_stereo(dst, src, sl, sr);
 }
 
 /// Fused geometric envelope + stereo diagonal mix. Levels come from the

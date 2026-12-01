@@ -47,8 +47,30 @@ fn render_loop(
 }
 
 #[inline(always)]
+fn render_const_loop(
+    phase: &mut f64,
+    dt: f64,
+    out: &mut [[f32; 2]],
+    mut sample_at: impl FnMut(f32) -> f32,
+) {
+    let mut p = *phase;
+    for frame in out.iter_mut() {
+        let s = sample_at(p as f32);
+        *frame = [s, s];
+        p += dt;
+        if p >= 1.0 {
+            p -= 1.0;
+        }
+    }
+    *phase = p;
+}
+
+/// Second-order polynomial band-limited step residual around a discontinuity at `t = 0`.
+#[inline(always)]
 fn poly_blep_inv(t: f32, dt: f32, inv_dt: f32) -> f32 {
-    if t < dt {
+    if dt <= 0.0 {
+        0.0
+    } else if t < dt {
         let x = t * inv_dt;
         x + x - x * x - 1.0
     } else if t > 1.0 - dt {
@@ -57,6 +79,11 @@ fn poly_blep_inv(t: f32, dt: f32, inv_dt: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+#[inline(always)]
+fn poly_blep(t: f32, dt: f32) -> f32 {
+    poly_blep_inv(t, dt, if dt > 0.0 { 1.0 / dt } else { 0.0 })
 }
 
 #[inline(always)]
@@ -69,10 +96,7 @@ fn pulse_blep_inv(t: f32, dt: f32, inv_dt: f32, w: f32) -> f32 {
 
 #[inline(always)]
 fn pulse_blep(t: f32, dt: f32, w: f32) -> f32 {
-    let mut v = if t < w { 1.0 } else { -1.0 };
-    v += poly_blep(t, dt);
-    let tw = if t >= w { t - w } else { t - w + 1.0 };
-    v - poly_blep(tw, dt)
+    pulse_blep_inv(t, dt, if dt > 0.0 { 1.0 / dt } else { 0.0 }, w)
 }
 
 impl Oscillator {
@@ -110,62 +134,29 @@ impl Oscillator {
                 self.phase = kontra_dsp_core::simd::osc_saw_const(self.phase, dt, out, true)
             }
             OscWave::Square { width } => {
-                let w = width.clamp(0.01, 0.99);
-                let dt32 = dt as f32;
+                let (w, dt32) = (width.clamp(0.01, 0.99), dt as f32);
                 let inv_dt = if dt32 > 0.0 { 1.0 / dt32 } else { 0.0 };
-                let mut p = self.phase;
-                for frame in out.iter_mut() {
-                    let s = if dt32 > 0.0 {
-                        pulse_blep_inv(p as f32, dt32, inv_dt, w)
-                    } else if (p as f32) < w {
-                        1.0
-                    } else {
-                        -1.0
-                    };
-                    *frame = [s, s];
-                    p += dt;
-                    if p >= 1.0 {
-                        p -= 1.0;
-                    }
-                }
-                self.phase = p;
+                render_const_loop(&mut self.phase, dt, out, |p| {
+                    pulse_blep_inv(p, dt32, inv_dt, w)
+                });
             }
             OscWave::Triangle => {
                 let dt32 = dt as f32;
                 let inv_dt = if dt32 > 0.0 { 1.0 / dt32 } else { 0.0 };
-                let leak = (1.0 - dt32).clamp(0.95, 0.9999);
-                let scale = 4.0 * dt32;
-                let mut p = self.phase;
-                let mut tri = self.tri_state;
-                for frame in out.iter_mut() {
-                    let sq = if dt32 > 0.0 {
-                        pulse_blep_inv(p as f32, dt32, inv_dt, 0.5)
-                    } else if (p as f32) < 0.5 {
-                        1.0
-                    } else {
-                        -1.0
-                    };
+                let (leak, scale, mut tri) =
+                    ((1.0 - dt32).clamp(0.95, 0.9999), 4.0 * dt32, self.tri_state);
+                render_const_loop(&mut self.phase, dt, out, |p| {
+                    let sq = pulse_blep_inv(p, dt32, inv_dt, 0.5);
                     tri = (tri * leak + scale * sq).clamp(-1.0, 1.0);
-                    *frame = [tri, tri];
-                    p += dt;
-                    if p >= 1.0 {
-                        p -= 1.0;
-                    }
-                }
-                self.phase = p;
+                    tri
+                });
                 self.tri_state = tri;
             }
             OscWave::Noise => {
-                let mut x = self.seed;
-                const SCALE: f32 = 2.0 / ((1u32 << 24) as f32);
                 for frame in out.iter_mut() {
-                    x ^= x << 13;
-                    x ^= x >> 7;
-                    x ^= x << 17;
-                    let s = ((x >> 40) as f32) * SCALE - 1.0;
+                    let s = self.next_noise();
                     *frame = [s, s];
                 }
-                self.seed = x;
                 self.phase = (self.phase + dt * out.len() as f64).rem_euclid(1.0);
             }
         }
@@ -229,23 +220,6 @@ fn fast_sin_unit(t: f32) -> f32 {
     let mid = (-1.0 / 5_040.0) * x2 + (1.0 / 120.0);
     let hi = (-1.0 / 39_916_800.0) * x2 + (1.0 / 362_880.0);
     x * (lo + x4 * (mid + x4 * hi))
-}
-
-/// Second-order polynomial band-limited step residual around a discontinuity at `t = 0`.
-#[inline(always)]
-fn poly_blep(t: f32, dt: f32) -> f32 {
-    if dt <= 0.0 {
-        return 0.0;
-    }
-    if t < dt {
-        let x = t / dt;
-        x + x - x * x - 1.0
-    } else if t > 1.0 - dt {
-        let x = (t - 1.0) / dt;
-        x * x + x + x + 1.0
-    } else {
-        0.0
-    }
 }
 
 #[cfg(test)]

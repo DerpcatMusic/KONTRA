@@ -4,6 +4,7 @@
 //! not in memory are silence and counted, and the cursor keeps moving, so a
 //! note is never late and never drifts (rule 4).
 
+mod align;
 mod envelope;
 mod fade;
 mod granular;
@@ -279,6 +280,12 @@ fn step_margin(step: f64) -> usize {
     } else {
         4
     }
+}
+
+/// Output frames one read window of [`SCRATCH`] source frames holds at up to
+/// `peak` source frames per output frame, the interpolator's margin left.
+fn fit_frames(peak: f64) -> usize {
+    (((SCRATCH.saturating_sub(step_margin(peak))) as f64 / peak).floor() as usize).max(1)
 }
 
 #[inline]
@@ -1041,8 +1048,7 @@ impl Voice {
                 if rem_out <= 64 && peak <= 4.0 {
                     rem_out
                 } else {
-                    let margin = step_margin(peak);
-                    (((SCRATCH.saturating_sub(margin)) as f64 / peak).floor() as usize).max(1)
+                    fit_frames(peak)
                 }
             };
             let mut n = fit.min(out.len() - done);
@@ -1140,15 +1146,7 @@ impl Voice {
                 // per-voice `self.ahead` (eliminates 2.4 MB L2/L3 thrashing at 300 voices).
                 let pos = self.anchor as i64 + self.elapsed as i64;
                 if let Some(window) = scratch.window.get_mut(..n) {
-                    if self.mode == RenderMode::Offline {
-                        std::hint::cold_path();
-                        region.runs_with(&self.loops, pos, window.len(), released, |_, run| {
-                            prefetch_run(sample, client, run, 0, 1.0);
-                        });
-                        if !client.settle(std::time::Duration::from_secs(5)) {
-                            self.offline_wait_timeouts += 1;
-                        }
-                    }
+                    self.settle_offline(client, &region, pos, window.len(), 1.0);
                     let ctx = (&self.loops, released, self.mix.as_ref());
                     let missing = fill_window(
                         &region,
@@ -1233,28 +1231,7 @@ impl Voice {
                 if gain[0][1] == 0.0 && gain[1][0] == 0.0 {
                     let (gl, gr) = (gain[0][0] * level, gain[1][1] * level);
                     #[cfg(not(feature = "trace"))]
-                    {
-                        let m = dst_slice.len() & !3;
-                        if m > 0
-                            && let (Some(d), Some(s)) = (dst_slice.get_mut(..m), src.get(..m))
-                        {
-                            kontra_dsp_core::simd::mix_scaled_stereo(d, s, gl, gr);
-                        }
-                        if m < dst_slice.len()
-                            && let (Some(dr), Some(sr)) = (dst_slice.get_mut(m..), src.get(m..))
-                        {
-                            let (mut dt, mut st, k) =
-                                ([[0.0f32; 2]; 4], [[0.0f32; 2]; 4], dr.len());
-                            if let (Some(di), Some(si)) = (dt.get_mut(..k), st.get_mut(..k)) {
-                                di.copy_from_slice(dr);
-                                si.copy_from_slice(sr);
-                                kontra_dsp_core::simd::mix_scaled_stereo(&mut dt, &st, gl, gr);
-                                if let Some(do_) = dt.get(..k) {
-                                    dr.copy_from_slice(do_);
-                                }
-                            }
-                        }
-                    }
+                    kontra_dsp_core::simd::mix_scaled_stereo(dst_slice, src, gl, gr);
                     #[cfg(feature = "trace")]
                     for (frame, &[l, r]) in dst_slice.iter_mut().zip(src.iter()) {
                         let (left, right) = (l * gl, r * gr);
@@ -1326,52 +1303,28 @@ impl Voice {
                 let src = Self::chunk_src(&self.ahead, scratch, unity_src, m);
                 let lv = levels.get(..src.len()).unwrap_or_default();
                 let dst_slice = out.get_mut(done..done + src.len()).unwrap_or_default();
-                if self.gain == self.target && !releasing {
-                    let gain = self.gain;
-                    if gain[0][1] == 0.0 && gain[1][0] == 0.0 {
-                        let (gl, gr) = (gain[0][0] * level_scale, gain[1][1] * level_scale);
-                        for ((frame, &[l, r]), &e) in dst_slice.iter_mut().zip(src.iter()).zip(lv) {
-                            let (left, right) = (l * (e * gl), r * (e * gr));
-                            record_peak!(self, left, right);
-                            frame[0] += left;
-                            frame[1] += right;
-                        }
-                    } else {
-                        for ((frame, &[l, r]), &e) in dst_slice.iter_mut().zip(src.iter()).zip(lv) {
-                            let s = e * level_scale;
-                            let (left, right) = apply_matrix(gain, l * s, r * s);
-                            record_peak!(self, left, right);
-                            frame[0] += left;
-                            frame[1] += right;
-                        }
+                let fixed_gain = self.gain == self.target;
+                let check_tail = releasing && !chunk_missing;
+                let mut silent_tail = self.silent_tail;
+                let mut gain = self.gain;
+                let target = self.target;
+                let gain_smooth = self.gain_smooth;
+                for ((frame, &[sl, sr]), &e) in dst_slice.iter_mut().zip(src.iter()).zip(lv) {
+                    if !fixed_gain {
+                        smooth_gain_matrix(&mut gain, target, gain_smooth);
                     }
-                    if !src.is_empty() {
-                        self.silent_tail = 0;
+                    let s = e * level_scale;
+                    let (left, right) = apply_matrix(gain, sl * s, sr * s);
+                    record_peak!(self, left, right);
+                    frame[0] += left;
+                    frame[1] += right;
+                    if advance_tail(&mut silent_tail, check_tail, left, right) {
+                        alive = false;
+                        break;
                     }
-                } else {
-                    let fixed_gain = self.gain == self.target;
-                    let check_tail = releasing && !chunk_missing;
-                    let mut silent_tail = self.silent_tail;
-                    let mut gain = self.gain;
-                    let target = self.target;
-                    let gain_smooth = self.gain_smooth;
-                    for ((frame, &[sl, sr]), &e) in dst_slice.iter_mut().zip(src.iter()).zip(lv) {
-                        if !fixed_gain {
-                            smooth_gain_matrix(&mut gain, target, gain_smooth);
-                        }
-                        let s = e * level_scale;
-                        let (left, right) = apply_matrix(gain, sl * s, sr * s);
-                        record_peak!(self, left, right);
-                        frame[0] += left;
-                        frame[1] += right;
-                        if advance_tail(&mut silent_tail, check_tail, left, right) {
-                            alive = false;
-                            break;
-                        }
-                    }
-                    self.gain = gain;
-                    self.silent_tail = silent_tail;
                 }
+                self.gain = gain;
+                self.silent_tail = silent_tail;
             }
             self.elapsed += n as u64;
             if !synth && region.finished_with(&self.loops, self.at(0), released) {
@@ -1398,9 +1351,7 @@ impl Voice {
     ) {
         let (step, now, missing) = (self.step(), self.at(0), self.missing);
         let frames = PREROLL.min((now / step).max(0.0) as usize);
-        let margin = step_margin(step);
-        // As many as the window holds, and no more than `raw` takes.
-        let fit = ((SCRATCH.saturating_sub(margin) as f64 / step) as usize).clamp(1, SCRATCH);
+        let fit = fit_frames(step).min(SCRATCH);
         let mut done = 0;
         while done < frames {
             let n = fit.min(frames - done);
@@ -1417,10 +1368,11 @@ impl Voice {
 
     /// `n` frames of a stretching voice into `raw`: its two heads read at the
     /// pitch's rate, each faded in and out over its grain (triangles that sum
-    /// to one), so the cursor moves at `speed` while the pitch holds. Head 0
-    /// plays the note's start in full.
-    // ponytail: a plain two-head overlap at a fixed 2048-frame grain, no
-    // waveform alignment; Kontakt's stretch is smoother on sustained tones.
+    /// to one), so the cursor moves at `speed` while the pitch holds. A head
+    /// restarts near the cursor, where it meets the other head in phase
+    /// ([`Self::restart_at`]). Head 0 plays the note's start in full.
+    // ponytail: a fixed 2048-frame grain; Time Machine's grain length and
+    // smoothing are held for scripts, not played.
     fn read_stretched(
         &mut self,
         scratch: &mut Scratch,
@@ -1429,13 +1381,13 @@ impl Voice {
         n: usize,
     ) -> usize {
         let at = self.at(0);
+        let step = self.step();
         if self.grain % GRAIN == HALF_GRAIN {
-            self.heads[0] = at;
+            self.heads[0] = self.restart_at(scratch, client, region, (self.heads[1], at, step));
         }
         if self.grain.is_multiple_of(GRAIN) {
-            self.heads[1] = at;
+            self.heads[1] = self.restart_at(scratch, client, region, (self.heads[0], at, step));
         }
-        let step = self.step();
         let (h0, h1) = (self.heads[0], self.heads[1]);
         let a = self.read_window(scratch, client, region, n, (h0, 0, step), Ramp::NONE);
         if let (Some(head), Some(raw)) = (scratch.head.get_mut(..a), scratch.raw.get(..a)) {
@@ -1454,6 +1406,114 @@ impl Voice {
         }
         self.grain += n as u64;
         filled
+    }
+
+    /// Where a head restarting at the cursor `at` starts, the other head now
+    /// at `other`, both reading at `step`: moved by up to [`align::RADIUS`]
+    /// output frames to where its first frames best match the other head's
+    /// next ones ([`align`]). The search reads ahead of what plays, so the
+    /// frames it finds not in memory are not counted as missing.
+    fn restart_at(
+        &mut self,
+        scratch: &mut Scratch,
+        client: &StreamClient,
+        region: &Region,
+        (other, at, step): (f64, f64, f64),
+    ) -> f64 {
+        let radius = align::RADIUS.min(fit_frames(step).saturating_sub(align::SPAN + 4) / 2);
+        if radius < align::MIN_RADIUS {
+            return at;
+        }
+        let missing = self.missing;
+        let mut template = [0.0; align::SPAN];
+        let mut candidates = [0.0; align::CANDIDATES];
+        let shift = if self.read_mono(scratch, client, region, (other, step), &mut template)
+            && let Some(template) = align::Template::new(&template)
+            && let Some(candidates) = candidates.get_mut(..align::SPAN + 2 * radius)
+            && self.read_mono(
+                scratch,
+                client,
+                region,
+                (at - radius as f64 * step, step),
+                candidates,
+            ) {
+            align::best_shift(&template, candidates, radius)
+        } else {
+            0
+        };
+        self.missing = missing;
+        at + shift as f64 * step
+    }
+
+    fn window_slice<'a>(
+        ahead: &'a [[f32; 2]],
+        scratch_window: &'a [[f32; 2]],
+        buf: WindowBuf,
+        span: usize,
+    ) -> &'a [[f32; 2]] {
+        match buf {
+            WindowBuf::Ahead(from) => ahead.get(from..from + span),
+            WindowBuf::Scratch => scratch_window.get(..span),
+        }
+        .unwrap_or_default()
+    }
+
+    fn settle_offline(
+        &mut self,
+        client: &StreamClient,
+        region: &Region,
+        lo: i64,
+        len: usize,
+        step: f64,
+    ) {
+        if self.mode != RenderMode::Offline {
+            return;
+        }
+        std::hint::cold_path();
+        region.runs_with(&self.loops, lo, len, self.released, |_, run| {
+            prefetch_run(&region.sample, client, run, 0, step);
+        });
+        if !client.settle(std::time::Duration::from_secs(5)) {
+            self.offline_wait_timeouts += 1;
+        }
+    }
+
+    /// The mono sums of `out.len()` frames of the region read from `base`
+    /// at `step`, linearly interpolated: plain, but enough to match
+    /// waveforms by. False when the read window cannot hold them all.
+    fn read_mono(
+        &mut self,
+        scratch: &mut Scratch,
+        client: &StreamClient,
+        region: &Region,
+        (base, step): (f64, f64),
+        out: &mut [f32],
+    ) -> bool {
+        let Some((buf, lo, span)) = self.prepare_window(
+            scratch,
+            client,
+            region,
+            out.len(),
+            (base, 0, step),
+            Ramp::NONE,
+            None,
+        ) else {
+            return false;
+        };
+        let window = Self::window_slice(&self.ahead, &scratch.window, buf, span);
+        for (i, v) in out.iter_mut().enumerate() {
+            let x = base + step * i as f64 - lo as f64;
+            let b = x.floor();
+            let Some(&[y0, y1]) = usize::try_from(b as i64)
+                .ok()
+                .and_then(|b| window.get(b..b + 2))
+            else {
+                return false;
+            };
+            let (y0, y1) = (y0[0] + y0[1], y1[0] + y1[1]);
+            *v = 0.5 * (y0 + (y1 - y0) * (x - b) as f32);
+        }
+        true
     }
 
     /// Ensures the decoded source window for `n` frames at `(base, frames, first_step)`
@@ -1486,8 +1546,8 @@ impl Voice {
             return Some((WindowBuf::Ahead((lo - self.ahead_lo) as usize), lo, span));
         }
         std::hint::cold_path();
-        let ctx = (&self.loops, released, self.mix.as_ref());
         if self.mode == RenderMode::Live && self.speed == 1.0 && lo >= self.ahead_retry {
+            let ctx = (&self.loops, released, self.mix.as_ref());
             let missing = fill_window(
                 region,
                 client,
@@ -1507,17 +1567,10 @@ impl Voice {
                 self.ahead_retry = lo + (AHEAD / 4) as i64;
             }
         }
+        let step = ramp.step_at(first_step, frames);
+        self.settle_offline(client, region, lo, span, step);
         let window = scratch.window.get_mut(..span)?;
-        if self.mode == RenderMode::Offline {
-            let sample = &region.sample;
-            let step = ramp.step_at(first_step, frames);
-            region.runs_with(&self.loops, lo, window.len(), released, |_, run| {
-                prefetch_run(sample, client, run, 0, step);
-            });
-            if !client.settle(std::time::Duration::from_secs(5)) {
-                self.offline_wait_timeouts += 1;
-            }
-        }
+        let ctx = (&self.loops, released, self.mix.as_ref());
         let missing = fill_window(
             region,
             client,
@@ -1552,10 +1605,7 @@ impl Voice {
         else {
             return 0;
         };
-        let window: &[[f32; 2]] = match buf {
-            WindowBuf::Ahead(from) => self.ahead.get(from..from + span).unwrap_or_default(),
-            WindowBuf::Scratch => scratch.window.get(..span).unwrap_or_default(),
-        };
+        let window = Self::window_slice(&self.ahead, &scratch.window, buf, span);
         interpolate_window(window, &mut scratch.raw, lo, n, cursor, ramp, bank)
     }
 }
