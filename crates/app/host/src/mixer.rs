@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 
+use crate::state::{MixerEdit, SavedRack};
 use kontra_engine::{Plan, ir};
 use kontra_protocol::BUSES;
 use kontra_protocol::mixer::{
@@ -24,32 +25,13 @@ pub struct Mixer {
     model: MixerModel,
     /// Bumps whenever the model is rebuilt or edited.
     pub revision: u64,
-    /// The user's slot edits since load, laid again over a re-derived model
-    /// (the plan keeps the instrument's own slots).
-    slot_edits: Vec<(MixerRack, u8, SlotNote)>,
-}
-
-/// One user edit of an insert slot as the model shows it.
-#[derive(Clone, Debug, PartialEq)]
-pub enum SlotNote {
-    Edit(SlotEdit),
-    /// Replaced by the named effect type, or emptied (`None`).
-    Kind(Option<String>),
-}
-
-impl SlotNote {
-    /// Whether `other` overwrites this edit (same kind of change).
-    fn same_place(&self, other: &Self) -> bool {
-        match (self, other) {
-            (
-                Self::Edit(SlotEdit::Send { send: a, .. }),
-                Self::Edit(SlotEdit::Send { send: b, .. }),
-            ) => a == b,
-            (Self::Edit(SlotEdit::Bypass(_)), Self::Edit(SlotEdit::Bypass(_)))
-            | (Self::Kind(_), Self::Kind(_)) => true,
-            _ => false,
-        }
-    }
+    /// The player's edits since the instrument loaded, saved with the part
+    /// ([`MixerEdit`]): put into every plan built for it ([`put`]) and laid
+    /// over every model derived again ([`show`]).
+    edits: Vec<MixerEdit>,
+    /// Slots the player replaced by an effect type, by the name shown (the
+    /// type itself is saved as the part's slot types).
+    named: Vec<(MixerRack, u8, String)>,
 }
 
 /// The engine rack a mixer rack edits. IR bus `b` is `RackAt::Bus(b - 1)`;
@@ -67,6 +49,164 @@ pub fn rack_at(rack: MixerRack) -> Option<ir::RackAt> {
     }
 }
 
+/// [`rack_at`] back: the mixer rack an engine rack shows as.
+#[must_use]
+pub fn mixer_rack(at: ir::RackAt) -> Option<MixerRack> {
+    match at {
+        ir::RackAt::Inserts => Some(MixerRack::Inserts),
+        ir::RackAt::Sends => Some(MixerRack::Sends),
+        ir::RackAt::Main => Some(MixerRack::Main),
+        ir::RackAt::Bus(b) => Some(MixerRack::Bus(u16::from(b) + 1)),
+        ir::RackAt::Group(_) => None,
+    }
+}
+
+/// `rack` as a file names it.
+#[must_use]
+pub fn saved_rack(rack: MixerRack) -> Option<SavedRack> {
+    rack_at(rack).map(crate::state::saved)
+}
+
+/// Puts `edits` into `plan` (a fresh load, a restart, a script's plan
+/// edit) and returns those it took: a bus or slot the plan lacks drops its
+/// edits. Mute and solo are host state, sent after the engine starts.
+pub fn put(plan: &mut Plan, edits: &[MixerEdit]) -> Vec<MixerEdit> {
+    edits
+        .iter()
+        .copied()
+        .filter(|e| put_one(plan, *e))
+        .collect()
+}
+
+fn put_one(plan: &mut Plan, edit: MixerEdit) -> bool {
+    use MixerEdit as E;
+    match edit {
+        E::Volume { bus: b, gain } => plan
+            .buses
+            .get_mut(usize::from(b))
+            .map(|b| b.gain = gain.max(0.0))
+            .is_some(),
+        E::Pan { bus: b, pan } => plan
+            .buses
+            .get_mut(usize::from(b))
+            .map(|b| b.pan = pan.clamp(-1.0, 1.0))
+            .is_some(),
+        E::BusSend {
+            bus: b,
+            send,
+            level,
+        } => plan
+            .buses
+            .get_mut(usize::from(b))
+            .and_then(|b| b.sends.get_mut(usize::from(send)))
+            .map(|s| s.level = level.max(0.0))
+            .is_some(),
+        E::Mute { bus: b, .. } | E::Solo { bus: b, .. } => {
+            plan.buses.get_mut(usize::from(b)).is_some()
+        }
+        E::Bypass { rack, slot, on } => match plan.slot_mut(crate::state::live(rack), slot) {
+            Some(Some(e)) => {
+                e.bypass = on;
+                true
+            }
+            _ => false,
+        },
+        E::SlotSend {
+            rack,
+            slot,
+            send,
+            level,
+        } => match plan.slot_mut(crate::state::live(rack), slot) {
+            Some(Some(ir::Effect {
+                kind: ir::EffectKind::Sends(levels),
+                ..
+            })) => levels
+                .get_mut(usize::from(send))
+                .map(|l| *l = level.max(0.0))
+                .is_some(),
+            _ => false,
+        },
+        E::Empty { rack, slot } => plan
+            .slot_mut(crate::state::live(rack), slot)
+            .map(|s| *s = None)
+            .is_some(),
+    }
+}
+
+/// Shows `edit` in `model`.
+fn show(model: &mut MixerModel, edit: MixerEdit) {
+    use MixerEdit as E;
+    fn strip(model: &mut MixerModel, b: u16) -> Option<&mut MixerStrip> {
+        model.strips.iter_mut().find(|s| s.bus == Some(b))
+    }
+    let slot_at = |rack: SavedRack| mixer_rack(crate::state::live(rack));
+    match edit {
+        E::Volume { bus, gain } => {
+            if let Some(s) = strip(model, bus) {
+                s.volume_db = linear_to_db(gain.max(0.0));
+            }
+        }
+        E::Pan { bus, pan } => {
+            if let Some(s) = strip(model, bus) {
+                s.pan = pan.clamp(-1.0, 1.0);
+            }
+        }
+        E::BusSend { bus, send, level } => {
+            let Some(s) = strip(model, bus) else { return };
+            for t in s
+                .sends
+                .iter_mut()
+                .filter(|t| matches!(t.target, SendTarget::BusSend { send: i, .. } if i == send))
+            {
+                t.level_db = linear_to_db(level.max(0.0));
+            }
+        }
+        E::Mute { bus, on } => {
+            if let Some(s) = strip(model, bus) {
+                s.mute = on;
+            }
+        }
+        E::Solo { bus, on } => {
+            if let Some(s) = strip(model, bus) {
+                s.solo = on;
+            }
+        }
+        E::Bypass { rack, slot, on } => {
+            if let Some(rack) = slot_at(rack) {
+                apply_slot(model, rack, slot, &SlotNote::Edit(SlotEdit::Bypass(on)));
+            }
+        }
+        E::SlotSend {
+            rack,
+            slot,
+            send,
+            level,
+        } => {
+            if let Some(rack) = slot_at(rack) {
+                apply_slot(
+                    model,
+                    rack,
+                    slot,
+                    &SlotNote::Edit(SlotEdit::Send { send, level }),
+                );
+            }
+        }
+        E::Empty { rack, slot } => {
+            if let Some(rack) = slot_at(rack) {
+                apply_slot(model, rack, slot, &SlotNote::Kind(None));
+            }
+        }
+    }
+}
+
+/// One user edit of an insert slot as the model shows it.
+#[derive(Clone, Debug, PartialEq)]
+enum SlotNote {
+    Edit(SlotEdit),
+    /// Replaced by the named effect type, or emptied (`None`).
+    Kind(Option<String>),
+}
+
 impl Mixer {
     /// Derives a fresh mixer model from `plan`.
     #[must_use]
@@ -74,8 +214,43 @@ impl Mixer {
         Self {
             model: derive(plan),
             revision: 1,
-            slot_edits: Vec::new(),
+            edits: Vec::new(),
+            named: Vec::new(),
         }
+    }
+
+    /// [`Self::from_plan`] for a plan `edits` were put into ([`put`]): they
+    /// stay the part's, shown (mute and solo with them).
+    #[must_use]
+    pub fn with_edits(plan: &Plan, edits: Vec<MixerEdit>) -> Self {
+        let mut mixer = Self::from_plan(plan);
+        for e in &edits {
+            show(&mut mixer.model, *e);
+        }
+        mixer.edits = edits;
+        mixer
+    }
+
+    /// The player's edits since load, as a file saves them.
+    #[must_use]
+    pub fn edits(&self) -> &[MixerEdit] {
+        &self.edits
+    }
+
+    /// Keeps `edit` as the player's latest of its kind there.
+    fn record(&mut self, edit: MixerEdit) {
+        self.edits.retain(|e| !e.same_place(&edit));
+        self.edits.push(edit);
+    }
+
+    /// `(bus, true)` for every bus the mixer's mute and solo silence: what
+    /// a fresh engine is sent after it starts.
+    #[must_use]
+    pub fn muted(&self) -> Vec<(usize, bool)> {
+        self.resolved_mutes()
+            .into_iter()
+            .filter(|&(_, m)| m)
+            .collect()
     }
 
     /// Re-derives the mixer model after a plan swap (e.g. live rack rebuild),
@@ -83,8 +258,11 @@ impl Mixer {
     pub fn refresh(&mut self, plan: &Plan) {
         let prev = &self.model.strips;
         let mut next = derive(plan);
-        for (rack, slot, note) in &self.slot_edits {
-            apply_slot(&mut next, *rack, *slot, note);
+        for e in &self.edits {
+            show(&mut next, *e);
+        }
+        for (rack, slot, name) in &self.named {
+            apply_slot(&mut next, *rack, *slot, &SlotNote::Kind(Some(name.clone())));
         }
         for strip in &mut next.strips {
             if let Some(bus) = strip.bus
@@ -109,6 +287,7 @@ impl Mixer {
     /// updates to forward to the audio thread. Solo is resolved here on the
     /// host: `effective_mute = muted || (any_solo && !solo)`.
     pub fn set_mute(&mut self, bus: u16, muted: bool) -> Vec<(usize, bool)> {
+        self.record(MixerEdit::Mute { bus, on: muted });
         self.update_mute_solo(bus, |s| {
             let changed = s.mute != muted;
             s.mute = muted;
@@ -119,6 +298,7 @@ impl Mixer {
     /// Updates a bus strip's user solo flag and returns `(bus, effective_mute)`
     /// updates for every bus whose resolved mute state changed.
     pub fn set_solo(&mut self, bus: u16, solo: bool) -> Vec<(usize, bool)> {
+        self.record(MixerEdit::Solo { bus, on: solo });
         self.update_mute_solo(bus, |s| {
             let changed = s.solo != solo;
             s.solo = solo;
@@ -180,12 +360,43 @@ impl Mixer {
             .collect()
     }
 
-    /// Records a user edit of slot `slot` of `rack` and shows it.
-    pub fn note_slot(&mut self, rack: MixerRack, slot: u8, note: SlotNote) {
-        self.slot_edits
-            .retain(|(r, s, n)| !(*r == rack && *s == slot && n.same_place(&note)));
-        apply_slot(&mut self.model, rack, slot, &note);
-        self.slot_edits.push((rack, slot, note));
+    /// Records the player's in-place edit of slot `slot` of `rack` and
+    /// shows it.
+    pub fn edit_slot(&mut self, rack: MixerRack, slot: u8, edit: SlotEdit) {
+        if let Some(saved) = saved_rack(rack) {
+            self.record(match edit {
+                SlotEdit::Bypass(on) => MixerEdit::Bypass {
+                    rack: saved,
+                    slot,
+                    on,
+                },
+                SlotEdit::Send { send, level } => MixerEdit::SlotSend {
+                    rack: saved,
+                    slot,
+                    send,
+                    level,
+                },
+            });
+        }
+        apply_slot(&mut self.model, rack, slot, &SlotNote::Edit(edit));
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Records that the player replaced slot `slot` of `rack` with the
+    /// effect type named `name`, or emptied it (`None`), and shows it.
+    /// Edits of the effect it held go with it.
+    pub fn swap_slot(&mut self, rack: MixerRack, slot: u8, name: Option<String>) {
+        if let Some(saved) = saved_rack(rack) {
+            self.edits.retain(|e| e.slot() != Some((saved, slot)));
+            if name.is_none() {
+                self.edits.push(MixerEdit::Empty { rack: saved, slot });
+            }
+        }
+        self.named.retain(|n| (n.0, n.1) != (rack, slot));
+        if let Some(name) = &name {
+            self.named.push((rack, slot, name.clone()));
+        }
+        apply_slot(&mut self.model, rack, slot, &SlotNote::Kind(name));
         self.revision = self.revision.saturating_add(1);
     }
 
@@ -195,6 +406,16 @@ impl Mixer {
         let ir::Scope::Bus(bus) = scope else {
             return;
         };
+        match addr {
+            ir::ParamAddr::Volume => self.record(MixerEdit::Volume { bus, gain: value }),
+            ir::ParamAddr::Pan => self.record(MixerEdit::Pan { bus, pan: value }),
+            ir::ParamAddr::BusSend { send } => self.record(MixerEdit::BusSend {
+                bus,
+                send,
+                level: value,
+            }),
+            _ => {}
+        }
         let Some(strip) = self.model.strips.iter_mut().find(|s| s.bus == Some(bus)) else {
             return;
         };

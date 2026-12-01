@@ -153,13 +153,13 @@ impl Rack {
         if self.loads.latest.get(job.part) != Some(&job.generation) {
             return Ok(());
         }
-        let (types, responses) = job
+        let slots = job
             .restore
             .as_ref()
             .map_or_else(Default::default, |(p, _)| {
-                crate::state::live_slots(&p.slot_types, &p.slot_responses)
+                crate::state::live_slots(&p.slot_types, &p.slot_responses, &p.mixer)
             });
-        self.install_built(job.part, built?, Some(job.path), &types, &responses)?;
+        self.install_built(job.part, built?, Some(job.path), &slots)?;
         if let (Some(base), Some(slot)) = (job.snapshot, self.snapshot_bases.get_mut(job.part)) {
             *slot = Some(base);
         }

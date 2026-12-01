@@ -1045,7 +1045,7 @@ pub fn browse(rack: &mut Rack, browser: &mut Browser, action: Action, report: &m
                 browser.relink(o.from, o.to);
                 rack.know(browser);
                 let scripts = rack.saved_scripts(o.part);
-                if let Err(e) = rack.load_saved(o.part, &o.path, &scripts, &[], &[]) {
+                if let Err(e) = rack.load_saved(o.part, &o.path, &scripts, &Default::default()) {
                     report.push(format!("{}: {e}", o.path.display()));
                 }
             }

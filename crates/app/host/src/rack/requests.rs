@@ -534,6 +534,11 @@ impl Rack {
         rt.pending_replies.extend(replies);
 
         let plan_swapped = edited_plan.is_some();
+        // A script's plan edit keeps the player's mixer edits: the racks it
+        // rebuilds are built with them, with no translation again.
+        if let (Some(plan), Some(Some(p))) = (edited_plan.as_mut(), self.parts.get(part)) {
+            crate::mixer::put(plan, p.mixer.edits());
+        }
         let next_plan = edited_plan.map(|plan| {
             let racks = (program_dirty || !dirty_buses.is_empty() || !dirty_groups.is_empty())
                 .then(|| {

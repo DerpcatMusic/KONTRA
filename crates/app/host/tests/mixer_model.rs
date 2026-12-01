@@ -772,3 +772,219 @@ fn a_bus_routed_to_output_n_renders_only_on_port_n_past_the_instrument_racks() {
         }
     }
 }
+
+/// A UVI program with two layers, a send and an aux with two inserts, written
+/// to `dir`: every kind of mixer edit has something to act on.
+fn aux_program(dir: &Path) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let uvip = dir.join("Persist.uvip");
+    std::fs::create_dir_all(dir.join("Samples")).unwrap();
+    std::fs::write(dir.join("Samples/tone.wav"), sine_wav(440.0, RATE as usize)).unwrap();
+    let xml = r#"<Program Name="Persist" Gain="1">
+      <Layers>
+        <Layer Name="Close" Gain="1" Pan="-0.25">
+          <BusRouters>
+            <BusRouter Bypass="0" Gain="0.5" Destination="../../Aux0" PreFader="0"/>
+          </BusRouters>
+          <Keygroups>
+            <Keygroup LowKey="0" HighKey="127">
+              <Oscillators><SamplePlayer SamplePath="Samples/tone.wav" BaseNote="69"/></Oscillators>
+            </Keygroup>
+          </Keygroups>
+        </Layer>
+        <Layer Name="Room" Gain="0.5" Pan="0.25">
+          <Keygroups>
+            <Keygroup LowKey="0" HighKey="127">
+              <Oscillators><SamplePlayer SamplePath="Samples/tone.wav" BaseNote="69"/></Oscillators>
+            </Keygroup>
+          </Keygroups>
+        </Layer>
+      </Layers>
+      <Auxs>
+        <AuxEffect Name="Aux0" DisplayName="Plate" Bypass="0" Gain="1" Pan="0" PreInsert="1">
+          <Inserts>
+            <DigitalEq Bypass="0"/>
+            <Gain Bypass="1" Volume="0.5"/>
+          </Inserts>
+        </AuxEffect>
+      </Auxs>
+    </Program>"#;
+    std::fs::write(&uvip, xml).unwrap();
+    uvip
+}
+
+/// A 16-bit mono PCM WAV of `frames` frames of a `hz` sine at half scale.
+fn sine_wav(hz: f64, frames: usize) -> Vec<u8> {
+    let mut pcm = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let s = (std::f64::consts::TAU * hz * i as f64 / f64::from(RATE)).sin() * 0.5;
+        pcm.extend_from_slice(&((s * 32_767.0).round() as i16).to_le_bytes());
+    }
+    let mut wav = b"RIFF".to_vec();
+    wav.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&RATE.to_le_bytes());
+    wav.extend_from_slice(&(RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&pcm);
+    wav
+}
+
+/// Output 0 over `blocks` blocks after a note starts, the control side
+/// ticking between blocks as a host's would.
+fn render_note(
+    rack: &mut Rack,
+    audio: &mut kontra_host::rack::RackAudio,
+    blocks: usize,
+) -> Vec<[f32; 2]> {
+    rack.tick();
+    audio.process(512, &[note_on(69)]);
+    let mut out = Vec::new();
+    for _ in 0..blocks {
+        rack.tick();
+        audio.process(512, &[]);
+        out.extend_from_slice(audio.output(0, 512));
+    }
+    out
+}
+
+/// Residual of `got` against `want` in dB below `want`'s power.
+fn null_db(got: &[[f32; 2]], want: &[[f32; 2]]) -> f64 {
+    let (mut sig, mut err) = (0.0_f64, 0.0_f64);
+    for (g, w) in got.iter().zip(want) {
+        for ch in 0..2 {
+            sig += f64::from(w[ch]).powi(2);
+            err += (f64::from(g[ch]) - f64::from(w[ch])).powi(2);
+        }
+    }
+    assert!(sig > 1.0, "the reference is audible");
+    10.0 * (err.max(1e-30) / sig).log10()
+}
+
+/// Gap 1: every mixer edit (bus fader, pan, send level, solo, insert bypass,
+/// slot removal) is saved with the part, in the project state and in a user
+/// preset, and a reload plays and shows the same: the render nulls against
+/// the edited part and the `MixerModel` is equal. The edits are audible (the
+/// unedited part does not null), so the proof is not vacuous.
+#[test]
+fn mixer_edits_save_with_the_part_and_reload_to_the_same_render_and_model() {
+    use kontra_host::presets::Overwrite;
+    use kontra_protocol::mixer::SlotEdit;
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kontra_mixer_persist");
+    let _ = std::fs::remove_dir_all(&dir);
+    let uvip = aux_program(&dir);
+    let fresh = || {
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let (rack, mut audio) = Rack::new(RATE, store, 512);
+        audio.set_render_mode(kontra_host::rack::RenderMode::Offline);
+        (rack, audio)
+    };
+
+    let (mut plain, mut plain_audio) = fresh();
+    plain.load(0, &uvip).unwrap();
+    let unedited = render_note(&mut plain, &mut plain_audio, 24);
+
+    let (mut rack, mut audio) = fresh();
+    rack.load(0, &uvip).unwrap();
+    let model = rack.parts()[0].as_ref().unwrap().mixer.model().clone();
+    let strip_of = |kind: StripKind| {
+        model
+            .strips
+            .iter()
+            .find(|s| s.kind == kind)
+            .unwrap_or_else(|| panic!("a {kind:?} strip"))
+            .clone()
+    };
+    let aux = strip_of(StripKind::Aux);
+    let aux_rack = aux.rack.expect("the aux strip names its rack");
+    let sender = (model.strips.iter())
+        .find(|s| {
+            s.sends
+                .iter()
+                .any(|t| matches!(t.target, SendTarget::BusSend { .. }))
+        })
+        .expect("a strip with a bus send")
+        .clone();
+    let SendTarget::BusSend { send, .. } = sender.sends[0].target else {
+        panic!("the first send is a bus send: {sender:?}")
+    };
+    let sender_bus = sender.bus.unwrap();
+    let other_bus = (model.strips.iter())
+        .filter_map(|s| s.bus)
+        .find(|&b| b != 0 && b != sender_bus && Some(b) != aux.bus)
+        .expect("a second layer bus");
+    assert!(aux.inserts.len() >= 2, "the aux has two inserts: {aux:?}");
+
+    rack.set_param(0, ir::Scope::Bus(sender_bus), ir::ParamAddr::Volume, 0.5);
+    rack.set_param(0, ir::Scope::Bus(other_bus), ir::ParamAddr::Pan, -0.5);
+    rack.set_param(
+        0,
+        ir::Scope::Bus(sender_bus),
+        ir::ParamAddr::BusSend { send },
+        0.25,
+    );
+    rack.set_bus_solo(0, sender_bus, true);
+    rack.set_bus_solo(0, other_bus, true);
+    rack.edit_slot(0, aux_rack, aux.inserts[1].slot, SlotEdit::Bypass(false), 0);
+    rack.swap_slot(0, aux_rack, aux.inserts[0].slot, None);
+    let edited_model = rack.parts()[0].as_ref().unwrap().mixer.model().clone();
+    // Faders glide: let them settle before the note.
+    for _ in 0..16 {
+        rack.tick();
+        audio.process(512, &[]);
+    }
+    let edited = render_note(&mut rack, &mut audio, 24);
+    let changed = null_db(&unedited, &edited);
+    assert!(
+        changed > -20.0,
+        "the edits are audible ({changed:.1} dB against the unedited part)"
+    );
+
+    // Project state: save, write, read, restore into a new rack.
+    let json = rack.save().write();
+    let saved = kontra_host::state::Saved::read(&json);
+    assert!(
+        !saved.parts[0].mixer.is_empty(),
+        "the state saves the mixer edits: {json}"
+    );
+    let (mut restored, mut restored_audio) = fresh();
+    assert!(restored.restore(&saved).is_empty());
+    let shown = restored.parts()[0].as_ref().unwrap().mixer.model().clone();
+    assert_eq!(
+        shown, edited_model,
+        "the restored part shows the same mixer"
+    );
+    let again = render_note(&mut restored, &mut restored_audio, 24);
+    let state_null = null_db(&again, &edited);
+    assert!(
+        state_null < -90.0,
+        "the restored part renders as edited ({state_null:.1} dB)"
+    );
+
+    // User preset: save, then load into a new rack.
+    let presets = dir.join("presets");
+    let path = rack
+        .save_preset(0, &presets, "Persist", "Edited", Overwrite::Create)
+        .unwrap();
+    let (mut from_preset, mut preset_audio) = fresh();
+    from_preset.load(0, &path).unwrap();
+    let shown = from_preset.parts()[0]
+        .as_ref()
+        .unwrap()
+        .mixer
+        .model()
+        .clone();
+    assert_eq!(shown, edited_model, "the preset shows the same mixer");
+    let again = render_note(&mut from_preset, &mut preset_audio, 24);
+    let preset_null = null_db(&again, &edited);
+    assert!(
+        preset_null < -90.0,
+        "the preset renders as edited ({preset_null:.1} dB)"
+    );
+}

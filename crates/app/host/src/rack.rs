@@ -115,6 +115,17 @@ pub struct Part {
 }
 
 impl Part {
+    /// What the player and its scripts changed in its slots and mixer
+    /// since it loaded, as a save or a restart puts them back.
+    #[must_use]
+    pub fn slots(&self) -> crate::state::LiveSlots {
+        crate::state::LiveSlots {
+            types: self.slot_types.clone(),
+            responses: self.slot_responses.clone(),
+            mixer: self.mixer.edits().to_vec(),
+        }
+    }
+
     /// Sorted, disjoint inclusive key ranges this part's zones play now.
     #[must_use]
     pub fn played_keys(&self) -> Vec<(u8, u8)> {
@@ -585,8 +596,7 @@ impl Rack {
         part: usize,
         path: &Path,
         scripts: &[Vec<String>],
-        slot_types: &[(ir::RackAt, u8, u16)],
-        slot_responses: &[(ir::RackAt, u8, String)],
+        slots: &crate::state::LiveSlots,
     ) -> Result<(), crate::Error> {
         let path = &crate::relink::resolve(&self.libraries, path, &[]);
         if let Some(progress) = self.store.progress() {
@@ -597,13 +607,7 @@ impl Rack {
             script.saved.clone_from(saved);
         }
         instrument.recalled = false;
-        self.load_built(
-            part,
-            instrument,
-            Some(path.to_owned()),
-            slot_types,
-            slot_responses,
-        )
+        self.load_built(part, instrument, Some(path.to_owned()), slots)
     }
 
     /// Saved script values for `part` as of the last [`Rack::tick`].
@@ -651,7 +655,7 @@ impl Rack {
         instrument: ir::Instrument,
         path: Option<PathBuf>,
     ) -> Result<(), crate::Error> {
-        self.load_built(part, instrument, path, &[], &[])
+        self.load_built(part, instrument, path, &crate::state::LiveSlots::default())
     }
 
     fn load_built(
@@ -659,8 +663,7 @@ impl Rack {
         part: usize,
         instrument: ir::Instrument,
         path: Option<PathBuf>,
-        slot_types: &[(ir::RackAt, u8, u16)],
-        slot_responses: &[(ir::RackAt, u8, String)],
+        slots: &crate::state::LiveSlots,
     ) -> Result<(), crate::Error> {
         check_part(part)?;
         let built = Self::build_part(
@@ -670,7 +673,7 @@ impl Rack {
             &self.moved,
             self.saves.as_deref(),
         );
-        self.install_built(part, built, path, slot_types, slot_responses)
+        self.install_built(part, built, path, slots)
     }
 
     /// Reads `instrument`'s samples into `store` and compiles its scripts.
@@ -726,8 +729,7 @@ impl Rack {
         part: usize,
         built: Built,
         path: Option<PathBuf>,
-        slot_types: &[(ir::RackAt, u8, u16)],
-        slot_responses: &[(ir::RackAt, u8, String)],
+        edits: &crate::state::LiveSlots,
     ) -> Result<(), crate::Error> {
         check_part(part)?;
         let Built {
@@ -758,15 +760,18 @@ impl Rack {
                 });
             }
         }
-        let (slot_types, slot_responses) =
-            recall::put_slots(&mut loaded.plan, slot_types, slot_responses, self.rate);
+        let crate::state::LiveSlots {
+            types: slot_types,
+            responses: slot_responses,
+            mixer: edits,
+        } = recall::put_slots(&mut loaded.plan, edits, self.rate);
         let mut engine = Engine::new(Arc::new(loaded.plan), self.store.client(), self.rate);
         requests::init_tables(&mut engine, &self.store.client());
         let near = source.as_deref().or(path.as_deref());
         let view = crate::view::View::of(&loaded.faces, &loaded.pages, &engine, near)
             .map(|view| view.with_waves(waves));
         let sounds = crate::sound::Sounds::new(self.rate, engine.group_sounds());
-        let mixer = crate::mixer::Mixer::from_plan(engine.plan());
+        let mixer = crate::mixer::Mixer::with_edits(engine.plan(), edits);
         let lua_runtimes = std::mem::take(&mut loaded.lua_runtimes);
         let lua_slot_samples = std::mem::take(&mut loaded.lua_slot_samples);
         let part_info = Part {
@@ -839,6 +844,7 @@ impl Rack {
             ..info
         });
         let generation = self.generation;
+        let muted = slot.as_ref().map_or_else(Vec::new, |p| p.mixer.muted());
         self.send(Command::Install {
             part,
             engine,
@@ -848,6 +854,16 @@ impl Rack {
             },
             generation,
         });
+        // A fresh engine plays every bus: the mixer's mutes and solos again.
+        for (bus, muted) in muted {
+            self.send(Command::BusMute {
+                part,
+                generation,
+                ui_seq: 0,
+                bus,
+                muted,
+            });
+        }
         self.resend_mix();
     }
 
@@ -1184,8 +1200,7 @@ impl Rack {
             return;
         };
         if let Some(Some(p)) = self.parts.get_mut(part) {
-            p.mixer
-                .note_slot(rack, slot, crate::mixer::SlotNote::Edit(edit));
+            p.mixer.edit_slot(rack, slot, edit);
         }
         self.send(Command::SlotEdit {
             part,
@@ -1233,12 +1248,12 @@ impl Rack {
         let name = effect
             .as_ref()
             .map(|e| crate::mixer::effect_name(&e.kind).to_owned());
-        p.mixer
-            .note_slot(rack, slot, crate::mixer::SlotNote::Kind(name));
+        p.mixer.swap_slot(rack, slot, name);
+        // What the slot held goes; a type replacing it is saved as one.
+        p.slot_types.retain(|&(a, s, _)| (a, s) != (at, slot));
+        p.slot_responses.retain(|&(a, s, _)| (a, s) != (at, slot));
         if let Some(ty) = ty {
-            p.slot_types.retain(|&(a, s, _)| (a, s) != (at, slot));
             p.slot_types.push((at, slot, ty));
-            p.slot_responses.retain(|&(a, s, _)| (a, s) != (at, slot));
         }
         let request = EffectRequest {
             at,

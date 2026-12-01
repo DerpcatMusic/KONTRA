@@ -67,6 +67,9 @@ pub struct SavedPart {
     /// `on init`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slot_responses: Vec<SlotResponse>,
+    /// The player's mixer edits ([`MixerEdit`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mixer: Vec<MixerEdit>,
     /// The preset it plays (the player's, or an instrument's snapshot),
     /// only to name it: a file that is gone leaves the part its base
     /// instrument, changed.
@@ -94,52 +97,66 @@ impl SavedPart {
             delays: None,
             slot_types: Vec::new(),
             slot_responses: Vec::new(),
+            mixer: Vec::new(),
             preset: None,
             modified: false,
         }
     }
 }
 
-pub use kontra_library::presets::{SavedRack, SlotResponse, SlotType};
+pub use kontra_library::presets::{MixerEdit, SavedRack, SlotResponse, SlotType};
 
-/// Effect types and responses scripts loaded after `on init`, by rack.
-pub(crate) type LiveSlots = (Vec<(RackAt, u8, u16)>, Vec<(RackAt, u8, String)>);
+/// What the player and the scripts changed in a part's effect slots and
+/// mixer after `on init`: put into its plan before every engine is built
+/// on it, so a reload or a restart plays as the part did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveSlots {
+    /// Effect types loaded into slots, by rack.
+    pub types: Vec<(RackAt, u8, u16)>,
+    /// Library responses loaded into convolutions, by rack.
+    pub responses: Vec<(RackAt, u8, String)>,
+    /// The player's mixer edits.
+    pub mixer: Vec<MixerEdit>,
+}
 
-/// `types` and `responses` as a part keeps them, as a file saves them.
-pub(crate) fn saved_slots(
-    types: &[(RackAt, u8, u16)],
-    responses: &[(RackAt, u8, String)],
-) -> (Vec<SlotType>, Vec<SlotResponse>) {
-    let types = (types.iter())
+/// `slots` as a file saves them: types, responses, mixer edits.
+pub(crate) fn saved_slots(slots: &LiveSlots) -> (Vec<SlotType>, Vec<SlotResponse>, Vec<MixerEdit>) {
+    let types = (slots.types.iter())
         .map(|&(at, slot, ty)| SlotType {
             rack: saved(at),
             slot,
             ty,
         })
         .collect();
-    let responses = (responses.iter())
+    let responses = (slots.responses.iter())
         .map(|(at, slot, name)| SlotResponse {
             rack: saved(*at),
             slot: *slot,
             name: name.clone(),
         })
         .collect();
-    (types, responses)
+    (types, responses, slots.mixer.clone())
 }
 
 /// [`saved_slots`] back as a part keeps them.
-pub(crate) fn live_slots(types: &[SlotType], responses: &[SlotResponse]) -> LiveSlots {
-    let types = (types.iter())
-        .map(|t| (live(t.rack), t.slot, t.ty))
-        .collect();
-    let responses = (responses.iter())
-        .map(|r| (live(r.rack), r.slot, r.name.clone()))
-        .collect();
-    (types, responses)
+pub(crate) fn live_slots(
+    types: &[SlotType],
+    responses: &[SlotResponse],
+    mixer: &[MixerEdit],
+) -> LiveSlots {
+    LiveSlots {
+        types: (types.iter())
+            .map(|t| (live(t.rack), t.slot, t.ty))
+            .collect(),
+        responses: (responses.iter())
+            .map(|r| (live(r.rack), r.slot, r.name.clone()))
+            .collect(),
+        mixer: mixer.to_vec(),
+    }
 }
 
 /// `at` as a file names it.
-fn saved(at: RackAt) -> SavedRack {
+pub(crate) fn saved(at: RackAt) -> SavedRack {
     match at {
         RackAt::Group(g) => SavedRack::Group(g),
         RackAt::Inserts => SavedRack::Inserts,
@@ -150,7 +167,7 @@ fn saved(at: RackAt) -> SavedRack {
 }
 
 /// [`saved`] back as the engine names it.
-fn live(at: SavedRack) -> RackAt {
+pub(crate) fn live(at: SavedRack) -> RackAt {
     match at {
         SavedRack::Group(g) => RackAt::Group(g),
         SavedRack::Inserts => RackAt::Inserts,
@@ -318,8 +335,9 @@ impl Rack {
                     mute: p.mute,
                     scripts: self.saved_scripts(part),
                     delays: p.delays.clone(),
-                    slot_types: saved_slots(&p.slot_types, &p.slot_responses).0,
-                    slot_responses: saved_slots(&p.slot_types, &p.slot_responses).1,
+                    slot_types: saved_slots(&p.slots()).0,
+                    slot_responses: saved_slots(&p.slots()).1,
+                    mixer: p.mixer.edits().to_vec(),
                     modified: p.modified,
                 })
             })

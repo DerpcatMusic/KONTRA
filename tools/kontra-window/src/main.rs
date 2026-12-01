@@ -43,6 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             delays: None,
             slot_types: Vec::new(),
             slot_responses: Vec::new(),
+            mixer: Vec::new(),
             preset: None,
             modified: false,
         }]);

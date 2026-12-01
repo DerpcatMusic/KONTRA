@@ -34,6 +34,94 @@ pub enum SavedRack {
     Bus(u8),
 }
 
+/// One edit the player made in a part's mixer, as a file names it: a bus's
+/// fader, pan, send, mute or solo, or an effect slot's bypass, send level or
+/// removal. Each holds the value it set, so putting it twice puts it once.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum MixerEdit {
+    /// Linear gain of IR bus `bus`.
+    Volume {
+        bus: u16,
+        gain: f32,
+    },
+    /// Balance of IR bus `bus`, -1..=1.
+    Pan {
+        bus: u16,
+        pan: f32,
+    },
+    /// Linear level of send `send` of IR bus `bus`.
+    BusSend {
+        bus: u16,
+        send: u8,
+        level: f32,
+    },
+    Mute {
+        bus: u16,
+        on: bool,
+    },
+    Solo {
+        bus: u16,
+        on: bool,
+    },
+    Bypass {
+        rack: SavedRack,
+        slot: u8,
+        on: bool,
+    },
+    /// Linear level of send `send` of the send-levels effect in the slot.
+    SlotSend {
+        rack: SavedRack,
+        slot: u8,
+        send: u8,
+        level: f32,
+    },
+    /// The slot holds no effect.
+    Empty {
+        rack: SavedRack,
+        slot: u8,
+    },
+}
+
+impl MixerEdit {
+    /// The effect slot the edit is in, if any.
+    #[must_use]
+    pub fn slot(&self) -> Option<(SavedRack, u8)> {
+        match *self {
+            Self::Bypass { rack, slot, .. }
+            | Self::SlotSend { rack, slot, .. }
+            | Self::Empty { rack, slot } => Some((rack, slot)),
+            _ => None,
+        }
+    }
+
+    /// Whether `other` sets what this edit sets, so it replaces it.
+    #[must_use]
+    pub fn same_place(&self, other: &Self) -> bool {
+        use MixerEdit as E;
+        match (*self, *other) {
+            (E::Volume { bus: a, .. }, E::Volume { bus: b, .. })
+            | (E::Pan { bus: a, .. }, E::Pan { bus: b, .. })
+            | (E::Mute { bus: a, .. }, E::Mute { bus: b, .. })
+            | (E::Solo { bus: a, .. }, E::Solo { bus: b, .. }) => a == b,
+            (
+                E::BusSend {
+                    bus: a, send: x, ..
+                },
+                E::BusSend {
+                    bus: b, send: y, ..
+                },
+            ) => (a, x) == (b, y),
+            (E::SlotSend { send: x, .. }, E::SlotSend { send: y, .. }) => {
+                self.slot() == other.slot() && x == y
+            }
+            (E::Bypass { .. }, E::Bypass { .. }) | (E::Empty { .. }, E::Empty { .. }) => {
+                self.slot() == other.slot()
+            }
+            _ => false,
+        }
+    }
+}
+
 pub const EXTENSION: &str = "kontra";
 pub const VERSION: u32 = 1;
 const LIMIT: u64 = 16 << 20;
@@ -48,6 +136,9 @@ pub struct UserPreset {
     pub slot_types: Vec<SlotType>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slot_responses: Vec<SlotResponse>,
+    /// The player's mixer edits, put back after the instrument loads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mixer: Vec<MixerEdit>,
 }
 
 /// KONTRA's presets folder.
@@ -303,6 +394,7 @@ mod tests {
             scripts,
             slot_types: Vec::new(),
             slot_responses: Vec::new(),
+            mixer: Vec::new(),
         }
     }
 
