@@ -28,7 +28,7 @@ evidence_freshness_days: 180
 | F1 | Every config is line-based text: `Name`, `uberconf`, `kitconf`, `micconf`, `GM-padconf`, `*presetconf`, `instrumentgroups`. Blocks are `key {` … `}`; templates are `TEMPLATE x` … `END`. | `file`, `xxd` |
 | F2 | `.s20` (SD2 project) and `.sd3p` (SD3 preset) are the same grammar (`SAMPLER {`/`HQ {`, `soundlib "SL-…"`, `instbox`, `xpad`, `pads { pad … }`, `alias`, `mixer`, `effect N`). `.sd3p` is NUL-terminated. | keyword census over all files |
 | F3 | Sound banks `Sounds/soundbN.obw` are RIFF `ttbw`: chunk `oidx` (mic-channel names, hit names, then a table of (layer, channel, length, offset)), then `data` holding one nested RIFF `ttpw` per mono mic channel of each hit. | RIFF chunk walk |
-| F4 | **Codec (decoded from the data).** `fmt ` = `u16 format(1), u16 channels(1\|2), u32 rate(44100), u16 source bits(20), u16 n`, then `u32 frames, u32 words`, then `n` segments `(u32 end_frame, u32 word_offset, u32 bits)`; segment `k` covers frames `[end_{k-1}, end_k)`. `data` holds `words` little-endian `u32` per channel. Each value is a signed `bits`-wide two's-complement PCM sample, packed MSB-first across consecutive `u32` words; frames interleave their channels (L, R per frame) under one segment table, and segment `k` starts at bit `word_offset × channels × 32` (tested against the planar alternative on bank 11: planar gives noise on R and a non-silent L tail). Bit widths shrink as the hit decays (19 → 6), the encoder's lossless width per segment. Invariants that held on 400 consecutive samples: `Σ(seg frames × bits)/32 = next word_offset`, last end = `frames`, `data` = `channels × words × 4`, quiet tail L≈R. Scale: values are the 20-bit source (full scale 2^19). | `fmt`/`data` dump, invariant script |
+| F4 | **Codec (decoded from the data).** `fmt ` = `u16 format(1), u16 channels(1\|2), u32 rate(44100), u16 source bits(20), u16 n`, then `u32 frames, u32 words`, then `n` segments `(u32 end_frame, u32 word_offset, u32 bits)`; segment `k` covers frames `[end_{k-1}, end_k)`. `data` holds `words` little-endian `u32` per channel. Each value is a signed `bits`-wide two's-complement PCM sample, packed MSB-first across consecutive `u32` words; channels are dealt out per 32-bit word, each channel its own bit stream (B1; the earlier frame-interleaved reading was wrong), and tag 3 is difference-coded (B3). Bit widths shrink as the hit decays (19 → 6), the encoder's lossless width per segment. Invariants that held on 400 consecutive samples: `Σ(seg frames × bits)/32 = next word_offset`, last end = `frames`, `data` = `channels × words × 4`, quiet tail L≈R. Scale: values are the 20-bit source (full scale 2^19). | `fmt`/`data` dump, invariant script |
 | F4b | **Banks are per mic group, not per hit.** Bank 8 starts with a 17752-frame mono sample (Kick), bank 11 with 49059-frame stereo (AmbMid), bank 12 with 27009-frame stereo (AmbNear), exactly `soundstats`' per-mic lengths for `KD01-01_FK_FH_R_A`. Each bank's `oidx` lists its hits as `(layer letter A.., round-robin n, riff size, cumulative end offset)` records; the group header grammar between articulations is not fully decoded yet. | `soundstats` vs bank heads |
 | F5 | `Sounds/soundstats` lists per hit: name, pack, `_intensity` (0..1), and per-mic lengths, peaks and energies for every mic channel (22 in Avatar). | text |
 | F6 | One hit sounds up to 22 mono mic channels at once (close, OH L/R, room pairs). Avatar: 13 banks, 18.9 GB, 327 articulation names, 1140 hit-name entries. | `oidx` parse |
@@ -38,6 +38,30 @@ evidence_freshness_days: 180
 | F11 | `instrumentgroups` maps MIDI notes to kit pieces and articulations (`name`, `prio`, `mainkey`, `note`, `subname`); GM layout in `GM-padconf`. | text |
 | F12 | Mixer: SD presets route each mic to channels with inserts (`effect <id>`), buses (`route buss`), sends (reverb/delay aux) and outputs (`route output`, up to 32). KONTRA tells scripts it has one stereo output (`NumOutputChannels` = 2), so per-bus outputs are a gap Kontakt shares. | keyword census, `engine/src/script.rs` |
 | F9 | The 86 SD3 presets reference `SL-SUPERIOR_DRUMMER_3` (46), `SL-AREA33` (12), `SL-DEATH` (10), and 10 others; **none** of those banks is on disk. Loadable today: Avatar (18 `.s20`), plus the small `SL-Perc`, `SL-SD3_Electronic`, `SL-Dummy` banks. | `soundlib` census vs. disk |
+
+## Binary findings (SD3 VST3 3.4.3, static analysis `[ref]`)
+
+Read from the vendor plugin binary (no GUI, no render), each checked against
+the installed banks. B1 and B3 correct F4; `stream/src/ttpw.rs` follows them.
+
+| # | Fact | Evidence |
+|---|---|---|
+| B1 | **Stereo is word-interleaved, not frame-interleaved.** `data` word `i·channels + c` belongs to channel `c`. Each channel is its own MSB-first bit stream of `words` words. The channels share one segment table, and segment `k` starts at bit `word_offset × 32` of each channel's stream. This replaces F4's "frames interleave, segment at `word_offset × channels × 32`". | `[ref]`; Avatar bank 11 `AmbMidComp`, first 3 takes: the F4 reading gives full-scale noise (mean \|Δx\| 8,000–16,000 per frame), the B1 reading gives smooth audio (90–170). |
+| B2 | **Scale.** `x_float = v / 2^(S−1)`, where `S` is the `fmt` source bits and `v` the signed decoded value. The codec has no dither, no DC offset and no per-sample gain. Format bit 0 clear means plain 24-bit PCM (`x = v / 2^23`). | `[ref]` |
+| B3 | **Format bit 1 (tag 3) is difference coding.** Each decoded value is a delta, so `x[n] = x[n−1] + d[n]` per channel, with `x[−1] = 0` and the same segment widths and scale (B2). The vendor seeks through a checkpoint every 64 frames. KONTRA builds running-sum checkpoints every 64 frames at open (RT-safe reads). `SL-SD3_Electronic` uses tag 3, so its takes need this decode; read as plain PCM, they play as their derivative. | `[ref]`; all 339 `SL-SD3_Electronic` takes: the running sum ends at exactly 0 and stays within full scale. |
+| B4 | **`oidx` header.** The first byte is `P`. If `P ≥ 4`, it is followed by `version`, record size (minimum 10), group header size (minimum 2) and hit-count width (minimum 1), then `P − 4` zero pad bytes. If `P < 4`, it is a legacy index with 6-byte records (layer, rr, size; no offset), followed by `P` pad bytes. `P` pads the chunk to a multiple of 4. Then come `u8` mic count (1–127) and that many NUL-terminated names (under 63 bytes). The mic table is per bank: bank 11 lists 4 mics, bank 8 lists 18. Step records by the record-size field, not by a constant 10. | `[ref]`; all 13 Avatar banks: `P` ∈ {4…7}, size fields 10/2/1, chunk size ≡ 0 mod 4 |
+| B5 | The `u32` after a hit name is the byte length of the rest of that hit's entry (its group count plus groups), so a reader can skip a hit without parsing it. | 13 Avatar banks, 0 mismatches |
+| B6 | **Offset key.** The vendor XORs each stored take offset with a per-bank key. The first take always starts at `data + 0`, so `key = stored offset of the first record` and `offset = stored XOR key`. This gives `0x374` (Electronic), `0x3f4` (Perc) and 0 (Avatar, Dummy). | `[ref]`; Electronic 339/339 takes, Perc and Dummy heads |
+| B7 | **One layer/RR list per hit, shared by all its mics.** In every hit, each mic group lists the same `(layer, rr)` sequence, in every bank that holds that hit. One layer/RR choice per hit therefore selects the same take for every mic, so the round-robin scope is the hit (pad), not the per-mic group. | 381 Avatar hits across 13 banks, 0 differences |
+| B8 | **Pad keyword arguments.** `laylim a b c`: three integers (soft, gradual, hard layer limits). `velocityknee L n` and/or `H n` (defaults L 20, H 127; L is clamped to ≤ H). `velocitycutoff n` (must be > 1). `softlev f` (default 1) and `softlevoff`. `cycle` tokens: `NOT` makes the letters after it clear their flag, `ALL` sets both, and the letters `H` and `S` toggle two independent round-robin flags. `random n`, `randomseed n`, `semimax n` (default 4), `velvolsoft n`. `leakvolume <mic> [level] <mic> [level] …`: a level is a numeric token, a mic without one reuses the last level, and a level on the left mic of a stereo pair also sets the right mic. Mic modes: `closemic`, `usemic`, `stereomic`, `phasemic`, `mutemic`. `noload 0..2`. | `[ref]` |
+| B9 | **Velocity → layer map** (built at load as a 128-entry table). With the knee `[L, H]` and `N` layers above it, layer `k` (0 = softest) covers velocities `L + ⌊k·w⌋ … L + ⌊(k+1)·w − 0.005⌋`, where `w = (H − L)/N`. Its nominal velocity is `L + ⌊(k + ½)·w⌋`. Velocities below `L` split evenly among the layers kept below the knee (layer 0 when there are none). A second table splits each layer's range evenly among that layer's slots in the same way. Soft level moves the knee: `L' = round((H + 1)·t/(1 + t))`, with `t = L/(H − L + 1) − log(softlev)/s` (`s` defaults to 10), clamped to 1…126. With `softlev = 1`, `L' = L`. | `[ref]` |
+
+Still open from the binary. Each needs its own trace, so they are not
+claimed here:
+- How `laylim`, `_intensity`, `semimax` and `velvol` set `N` and the slots in B9.
+- What the `H`/`S` cycle flags and `random` choose.
+- Bleed gain laws (`leakvolume` units, `nobleed`), choke and fade laws (`fade*`, `xtrafade`), hi-hat CC4 openness and `aftertouchrelay`.
+- The `effect <id>` table (G4), and the preset and KitLayout grammar beyond F2/F10.
 
 ## Gold architecture
 
@@ -112,8 +136,11 @@ measured number.
    `sniff` routes RIFF form `ttpw` to `Layout::Ttpw`; `TtpwSource` reads only
    the words a window covers. Measured: 16 Avatar samples (banks 1, 8, 11,
    13; mono and stereo) and 6 `SL-SD3_Electronic` samples (tag 3, 18-bit)
-   decode identically to the scratch reference decoder over every frame
-   (index-weighted checksums). Still open: the oracle render comparison below.
+   decode identically to a reference decoder written from the binary
+   findings (B1–B3): 16 Avatar samples (banks 1, 8, 11, 13, mono and stereo)
+   and 4 `SL-SD3_Electronic` difference-coded samples, every frame
+   (index-weighted checksums). The first codec PR decoded stereo and tag 3
+   wrongly; its "identical" check shared the bug with its own reference.
    Original step text:
    Decode one `ttpw` to `i16`/`f32`.
    Proof: bit-exact against the vendor render of the same hit (oracle), and

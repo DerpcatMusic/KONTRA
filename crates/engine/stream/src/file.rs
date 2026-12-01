@@ -453,9 +453,10 @@ impl Source for PcmSource {
     }
 }
 
-/// A Toontrack `ttpw` sample: the segment table is read at open; a read
-/// fetches the words its frames occupy in one positional read and widens
-/// each packed value to 24 bits.
+/// A Toontrack `ttpw` sample: the segment table (and, for difference-coded
+/// samples, the running-sum checkpoints) is read at open; a read fetches the
+/// words its frames occupy in one positional read and widens each value to
+/// 24 bits.
 struct TtpwSource {
     region: Region,
     ttpw: crate::ttpw::Ttpw,
@@ -477,13 +478,11 @@ impl Source for TtpwSource {
             return Ok(());
         };
         let end = first.saturating_add(count).min(t.frames);
-        let Some((from, to)) = t.bits_of(first, end) else {
+        let Some((word0, word_end)) = t.words_of(first, end) else {
             // At or past the end: the tail stays silent.
             return Ok(());
         };
-        let word0 = from / 32;
-        // One word past the last: a value may straddle into it.
-        let mut words = vec![0; (to.div_ceil(32) - word0 + 1) as usize * 4];
+        let mut words = vec![0; (word_end - word0) as usize * 4];
         self.region.read_at(t.data.0 + word0 * 4, &mut words)?;
         let mut dest = out.as_chunks_mut::<3>().0.iter_mut();
         t.decode(&words, word0, first, end - first, |v| {
