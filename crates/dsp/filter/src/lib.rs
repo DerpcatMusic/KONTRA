@@ -52,6 +52,22 @@ pub struct Shape {
     pub gain: f32,
 }
 
+/// Applies the caller's band-pass compensation to every cascaded stage.
+fn output_gain(shape: &Shape) -> f64 {
+    let extra = if shape.pass == Pass::Band {
+        shape
+            .damping
+            .iter()
+            .take(usize::from(shape.stages))
+            .skip(1)
+            .map(|&k| f64::from(k))
+            .product()
+    } else {
+        1.0
+    };
+    f64::from(shape.gain) * extra
+}
+
 /// Alternative filter kernels: a first-order pole, a ladder by tap selector
 /// 1..=12, or a [`SallenKey`] two-pole.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -100,7 +116,7 @@ pub fn sections(shape: &Shape, rate: u32) -> Vec<Biquad> {
             .collect()
     };
     if let Some(first) = out.first_mut() {
-        first.scale(f64::from(shape.gain));
+        first.scale(output_gain(shape));
     }
     out
 }
@@ -206,7 +222,7 @@ impl Svf {
         if io.is_empty() {
             return;
         }
-        let (g, gain) = (self.g, f64::from(self.shape.gain));
+        let (g, gain) = (self.g, output_gain(&self.shape));
         if let Some(ladder) = &mut self.ladder {
             let last = usize::from(self.shape.stages.clamp(1, 3) - 1);
             let k = self.shape.damping.get(last).copied().unwrap_or(2.0);
@@ -589,6 +605,22 @@ mod tests {
         };
         assert!((gain_db(&band, 1000.0) - 20.0 * 2f64.log10()).abs() < 0.05);
         assert!(gain_db(&shape(Pass::Notch, 1), 1000.0) < -40.0);
+    }
+
+    #[test]
+    fn cascaded_band_pass_stages_keep_their_peak_level() {
+        for stages in [1, 2] {
+            let shape = Shape {
+                damping: [2.0; 3],
+                gain: 2.0,
+                ..shape(Pass::Band, stages)
+            };
+            assert!(
+                gain_db(&shape, 1000.0).abs() < 0.05,
+                "{stages} stages: {} dB",
+                gain_db(&shape, 1000.0)
+            );
+        }
     }
 
     #[test]
