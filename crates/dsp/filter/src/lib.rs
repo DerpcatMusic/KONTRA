@@ -222,7 +222,8 @@ impl Svf {
         if io.is_empty() {
             return;
         }
-        let (g, gain) = (self.g, output_gain(&self.shape));
+        let (g, gain) = (self.g, f64::from(self.shape.gain));
+        let cascade_gain = output_gain(&self.shape);
         if let Some(ladder) = &mut self.ladder {
             let last = usize::from(self.shape.stages.clamp(1, 3) - 1);
             let k = self.shape.damping.get(last).copied().unwrap_or(2.0);
@@ -290,8 +291,8 @@ impl Svf {
                     let low_r = (vr - sr) * g_norm + sr;
                     sl = 2.0 * low_l - sl;
                     sr = 2.0 * low_r - sr;
-                    frame[0] = ((vl - low_l) * gain) as f32;
-                    frame[1] = ((vr - low_r) * gain) as f32;
+                    frame[0] = ((vl - low_l) * cascade_gain) as f32;
+                    frame[1] = ((vr - low_r) * cascade_gain) as f32;
                 }
             } else {
                 for frame in io {
@@ -301,8 +302,8 @@ impl Svf {
                     let low_r = (vr - sr) * g_norm + sr;
                     sl = 2.0 * low_l - sl;
                     sr = 2.0 * low_r - sr;
-                    frame[0] = (low_l * gain) as f32;
-                    frame[1] = (low_r * gain) as f32;
+                    frame[0] = (low_l * cascade_gain) as f32;
+                    frame[1] = (low_r * cascade_gain) as f32;
                 }
             }
             self.state[0][0][0] = sl;
@@ -368,18 +369,18 @@ impl Svf {
             [k, a1, g * a1, g * g * a1]
         });
         match (stages, pass) {
-            (1, Pass::Low) => run_n::<1>(io, &mut self.state, c, Pass::Low, gain),
-            (1, Pass::High) => run_n::<1>(io, &mut self.state, c, Pass::High, gain),
-            (1, Pass::Band) => run_n::<1>(io, &mut self.state, c, Pass::Band, gain),
-            (1, Pass::Notch) => run_n::<1>(io, &mut self.state, c, Pass::Notch, gain),
-            (2, Pass::Low) => run_n::<2>(io, &mut self.state, c, Pass::Low, gain),
-            (2, Pass::High) => run_n::<2>(io, &mut self.state, c, Pass::High, gain),
-            (2, Pass::Band) => run_n::<2>(io, &mut self.state, c, Pass::Band, gain),
-            (2, Pass::Notch) => run_n::<2>(io, &mut self.state, c, Pass::Notch, gain),
-            (_, Pass::Low) => run_n::<3>(io, &mut self.state, c, Pass::Low, gain),
-            (_, Pass::High) => run_n::<3>(io, &mut self.state, c, Pass::High, gain),
-            (_, Pass::Band) => run_n::<3>(io, &mut self.state, c, Pass::Band, gain),
-            (_, Pass::Notch) => run_n::<3>(io, &mut self.state, c, Pass::Notch, gain),
+            (1, Pass::Low) => run_n::<1>(io, &mut self.state, c, Pass::Low, cascade_gain),
+            (1, Pass::High) => run_n::<1>(io, &mut self.state, c, Pass::High, cascade_gain),
+            (1, Pass::Band) => run_n::<1>(io, &mut self.state, c, Pass::Band, cascade_gain),
+            (1, Pass::Notch) => run_n::<1>(io, &mut self.state, c, Pass::Notch, cascade_gain),
+            (2, Pass::Low) => run_n::<2>(io, &mut self.state, c, Pass::Low, cascade_gain),
+            (2, Pass::High) => run_n::<2>(io, &mut self.state, c, Pass::High, cascade_gain),
+            (2, Pass::Band) => run_n::<2>(io, &mut self.state, c, Pass::Band, cascade_gain),
+            (2, Pass::Notch) => run_n::<2>(io, &mut self.state, c, Pass::Notch, cascade_gain),
+            (_, Pass::Low) => run_n::<3>(io, &mut self.state, c, Pass::Low, cascade_gain),
+            (_, Pass::High) => run_n::<3>(io, &mut self.state, c, Pass::High, cascade_gain),
+            (_, Pass::Band) => run_n::<3>(io, &mut self.state, c, Pass::Band, cascade_gain),
+            (_, Pass::Notch) => run_n::<3>(io, &mut self.state, c, Pass::Notch, cascade_gain),
         }
         flush(self.state.as_flattened_mut().as_flattened_mut());
     }
@@ -552,6 +553,29 @@ mod tests {
             };
             assert_eq!(now, boxed, "the one box moves between ladder and spare");
         }
+    }
+
+    #[test]
+    fn band_compensation_does_not_scale_ladder_output() {
+        let impulse = |n: usize| if n == 0 { [1.0, -0.5] } else { [0.0; 2] };
+        let shape = Shape {
+            pass: Pass::Band,
+            ladder: Some(LadderKind::ZeroDelay(2)),
+            gain: 0.25,
+            ..shape(Pass::Low, 1)
+        };
+        let mut compensated = Svf::new(shape);
+        compensated.set_cutoff(shape.hz, 48_000);
+        let mut reference = Svf::new(Shape {
+            pass: Pass::Low,
+            ..shape
+        });
+        reference.set_cutoff(shape.hz, 48_000);
+        let mut a: Vec<[f32; 2]> = (0..256).map(impulse).collect();
+        let mut b = a.clone();
+        compensated.process(&mut a);
+        reference.process(&mut b);
+        assert_eq!(a, b);
     }
 
     #[test]
