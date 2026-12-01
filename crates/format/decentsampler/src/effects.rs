@@ -1,6 +1,7 @@
 //! DecentSampler `<effects>` translation into [`kontra_ir::Effect`].
 
 use std::path::Path;
+use std::str::FromStr;
 
 use kontra_format::Notes;
 use kontra_format::builder::SamplePool;
@@ -10,6 +11,9 @@ use roxmltree::Node;
 
 /// Default modulation octave span for DecentSampler filters (20 Hz .. ~20 kHz).
 pub(crate) const FILTER_OCTAVES: f32 = 10.0;
+
+/// `ln(1000)/2`: the phaser's sweep exponent per unit of `modDepth`.
+pub(crate) const PHASER_EXPONENT: f32 = 3.453_877_6;
 
 /// Fixed 7-voice ensemble shape used for DecentSampler `chorus` effects.
 static CHORUS_VOICES: ir::EnsembleVoices = ir::EnsembleVoices {
@@ -26,6 +30,32 @@ static CHORUS_VOICES: ir::EnsembleVoices = ir::EnsembleVoices {
         den: [1.0, 1.414, 1.0],
     }; ir::ENSEMBLE_VOICES],
 };
+
+/// The tempo-synced delay times, in quarter-note beats, a `musical_time`
+/// control sends as 0..=20: 1/64T .. 1D (decentsamples.com, 2024-02-08).
+const MUSICAL_BEATS: [f32; 21] = [
+    1.0 / 24.0,
+    1.0 / 16.0,
+    1.0 / 12.0,
+    3.0 / 32.0,
+    1.0 / 8.0,
+    1.0 / 6.0,
+    3.0 / 16.0,
+    1.0 / 4.0,
+    1.0 / 3.0,
+    3.0 / 8.0,
+    1.0 / 2.0,
+    2.0 / 3.0,
+    3.0 / 4.0,
+    1.0,
+    4.0 / 3.0,
+    3.0 / 2.0,
+    2.0,
+    8.0 / 3.0,
+    3.0,
+    4.0,
+    6.0,
+];
 
 /// What an effect may load: its IR files become samples and impulses.
 pub(crate) struct Assets<'r, 'p> {
@@ -55,34 +85,6 @@ pub(crate) fn translate_effects(
     out
 }
 
-/// The tempo-synced delay times, in quarter-note beats, a `musical_time`
-/// control sends as 0..=20: 1/64T, 1/64, 1/32T, 1/64D, 1/32, 1/16T, 1/32D,
-/// 1/16, 1/8T, 1/16D, 1/8, 1/4T, 1/8D, 1/4, 1/2T, 1/4D, 1/2, 1T, 1/2D, 1,
-/// 1D (decentsamples.com, "How to add tempo-synced delay", 2024-02-08).
-const MUSICAL_BEATS: [f32; 21] = [
-    1.0 / 24.0,
-    1.0 / 16.0,
-    1.0 / 12.0,
-    3.0 / 32.0,
-    1.0 / 8.0,
-    1.0 / 6.0,
-    3.0 / 16.0,
-    1.0 / 4.0,
-    1.0 / 3.0,
-    3.0 / 8.0,
-    1.0 / 2.0,
-    2.0 / 3.0,
-    3.0 / 4.0,
-    1.0,
-    4.0 / 3.0,
-    3.0 / 2.0,
-    2.0,
-    8.0 / 3.0,
-    3.0,
-    4.0,
-    6.0,
-];
-
 fn translate_effect(
     node: Node<'_, '_>,
     assets: &mut Assets<'_, '_>,
@@ -94,36 +96,37 @@ fn translate_effect(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    let clamped =
+        |name, def: f32, lo: f32, hi: f32| attr_f32(node, name).unwrap_or(def).clamp(lo, hi);
     let unit = |kind| (kind, 1.0, 0.0);
-    // A wet path mixed against the input: `mix` of it, `1 − mix` dry.
     let mixed = |kind, default: f32| {
-        let mix = attr_f32(node, "mix").unwrap_or(default).clamp(0.0, 1.0);
+        let mix = clamped("mix", default, 0.0, 1.0);
         (kind, mix, 1.0 - mix)
+    };
+    let wet_dry = |def_wet: f32| {
+        let wet = clamped("wetLevel", def_wet, 0.0, 1.0);
+        let dry = attr_f32(node, "dryLevel").map_or(1.0 - wet, |d| d.clamp(0.0, 1.0));
+        (wet, dry)
     };
 
     let (kind, output, dry) = match fx_type.as_str() {
         "lowpass" | "lowpass_4pl" | "lowpass_1pl" | "highpass" | "bandpass" | "notch" => {
             unit(ir::EffectKind::Filter(build_filter(&fx_type, node)))
         }
-        "peak" | "low_shelf" | "high_shelf" => {
-            let band = build_bell(&fx_type, node, notes);
-            unit(ir::EffectKind::Eq([
-                band,
-                ir::Bell::FLAT,
-                ir::Bell::FLAT,
-                ir::Bell::FLAT,
-            ]))
-        }
+        "peak" | "low_shelf" | "high_shelf" => unit(ir::EffectKind::Eq([
+            build_bell(&fx_type, node, notes),
+            ir::Bell::FLAT,
+            ir::Bell::FLAT,
+            ir::Bell::FLAT,
+        ])),
         "reverb" => {
-            let room = attr_f32(node, "roomSize").unwrap_or(0.7).clamp(0.0, 1.0);
-            let damping = attr_f32(node, "damping").unwrap_or(0.3).clamp(0.0, 1.0);
-            let wet = attr_f32(node, "wetLevel").unwrap_or(0.0).clamp(0.0, 1.0);
-            let dry = attr_f32(node, "dryLevel").map_or(1.0 - wet, |d| d.clamp(0.0, 1.0));
+            let room = clamped("roomSize", 0.7, 0.0, 1.0);
+            let (wet, dry) = wet_dry(0.0);
             let reverb = ir::Reverb {
                 seconds: 0.4 + room * 5.6,
                 size: 0.5 + room,
                 network: None,
-                damping,
+                damping: clamped("damping", 0.3, 0.0, 1.0),
                 diffusion: 0.7,
                 predelay_ms: 0.0,
                 high_cut_hz: 12_000.0,
@@ -135,24 +138,21 @@ fn translate_effect(
             (ir::EffectKind::Reverb(reverb), wet, dry)
         }
         "delay" => {
-            let time = attr_f32(node, "delayTime").unwrap_or(0.7);
+            let raw_time = attr_f32(node, "delayTime").unwrap_or(0.7);
             let time = match node.attribute("delayTimeFormat").map(str::trim) {
                 Some("musical_time") => {
-                    let step = time.round().clamp(0.0, 20.0) as usize;
+                    let step = raw_time.round().clamp(0.0, 20.0) as usize;
                     ir::DelayTime::Beats(MUSICAL_BEATS.get(step).copied().unwrap_or(1.0 / 24.0))
                 }
-                None | Some("seconds") => ir::DelayTime::Ms(time.clamp(0.001, 20.0) * 1000.0),
+                None | Some("seconds") => ir::DelayTime::Ms(raw_time.clamp(0.001, 20.0) * 1000.0),
                 Some(mode) => {
                     notes.add(ir::Impact::Audible, "unsupported delay timing mode", mode);
-                    ir::DelayTime::Ms(time.clamp(0.001, 20.0) * 1000.0)
+                    ir::DelayTime::Ms(raw_time.clamp(0.001, 20.0) * 1000.0)
                 }
             };
-            let fb = attr_f32(node, "feedback").unwrap_or(0.2).clamp(0.0, 0.99);
-            // Half the offset off the left line, half onto the right.
-            let spread_ms = attr_f32(node, "stereoOffset").unwrap_or(0.0) * 500.0;
+            let fb = clamped("feedback", 0.2, 0.0, 0.99);
             let cutoff = attr_f32(node, "feedbackCutoff").unwrap_or(22_000.0);
-            let wet = attr_f32(node, "wetLevel").unwrap_or(0.5).clamp(0.0, 1.0);
-            let dry = attr_f32(node, "dryLevel").map_or(1.0 - wet, |d| d.clamp(0.0, 1.0));
+            let (wet, dry) = wet_dry(0.5);
             let delay = ir::Delay {
                 time,
                 depth_ms: 0.0,
@@ -173,7 +173,8 @@ fn translate_effect(
                 shape: std::borrow::Cow::Borrowed(&[]),
                 noise: [0.0, 0.0],
                 high_shelf: None,
-                spread_ms,
+                // Half the offset off the left line, half onto the right.
+                spread_ms: attr_f32(node, "stereoOffset").unwrap_or(0.0) * 500.0,
                 rate: ir::Rate::Hz(0.0),
                 phase: 0.0,
                 direct: 0.0,
@@ -181,14 +182,12 @@ fn translate_effect(
             (ir::EffectKind::Delay(delay), wet, dry)
         }
         "chorus" => {
-            let rate_hz = attr_f32(node, "modRate").unwrap_or(0.2).max(0.01);
-            let depth = attr_f32(node, "modDepth").unwrap_or(0.2).clamp(0.0, 1.0);
-            let mix = attr_f32(node, "mix").unwrap_or(0.5).clamp(0.0, 1.0);
+            let mix = clamped("mix", 0.5, 0.0, 1.0);
             let ensemble = ir::Ensemble {
                 voices: ir::Shared::Borrowed(&CHORUS_VOICES),
                 span: 1.0,
-                hz: rate_hz,
-                sweep: depth * 0.005,
+                hz: attr_f32(node, "modRate").unwrap_or(0.2).max(0.01),
+                sweep: clamped("modDepth", 0.2, 0.0, 1.0) * 0.005,
                 levels: [1.0, 1.0, 0.7, 0.7, 0.0, 0.0, 0.0],
                 angles: [-0.2, 0.2, -0.15, 0.15, 0.0, 0.0, 0.0],
                 scatter: [0.5, -0.2, -0.2, 0.3, -0.2, 0.3, 0.3],
@@ -205,22 +204,17 @@ fn translate_effect(
             };
             unit(ir::EffectKind::Ensemble(ensemble))
         }
-        // JUCE's phaser, whose parameters these are: six first-order
-        // allpasses at `20·1000^p`, `p` the centre's log position swung by
-        // `depth/2·sin` — the centre times `1000^(depth/2·sin)`.
+        // JUCE's phaser: six first-order allpasses swept around `hz` by `1000^(depth/2·sin)`.
         "phaser" => {
-            let depth = attr_f32(node, "modDepth").unwrap_or(0.2).clamp(0.0, 1.0);
-            let hz = attr_f32(node, "centerFrequency")
-                .unwrap_or(400.0)
-                .clamp(20.0, 20_000.0);
+            let hz = clamped("centerFrequency", 400.0, 20.0, 20_000.0);
             let phaser = ir::Phaser {
                 stages: 6,
                 triangle: false,
                 hz,
                 spread_hz: hz,
-                exponent: depth * PHASER_EXPONENT,
-                feedback: attr_f32(node, "feedback").unwrap_or(0.7).clamp(-0.99, 0.99),
-                rate: ir::Rate::Hz(attr_f32(node, "modRate").unwrap_or(0.2).clamp(0.0, 10.0)),
+                exponent: clamped("modDepth", 0.2, 0.0, 1.0) * PHASER_EXPONENT,
+                feedback: clamped("feedback", 0.7, -0.99, 0.99),
+                rate: ir::Rate::Hz(clamped("modRate", 0.2, 0.0, 10.0)),
                 phase: 0.0,
             };
             mixed(ir::EffectKind::Phaser(phaser), 0.5)
@@ -230,10 +224,7 @@ fn translate_effect(
             None => mixed(ir::EffectKind::OtherWet, 0.5),
         },
         "pitch_shift" => {
-            let semis = attr_f32(node, "pitchShift")
-                .unwrap_or(0.0)
-                .clamp(-24.0, 24.0);
-            let speed = (semis / 12.0).exp2();
+            let speed = (clamped("pitchShift", 0.0, -24.0, 24.0) / 12.0).exp2();
             // ponytail: a 50 ms grain, DecentSampler's own is not documented.
             let shifter = ir::Shifter {
                 time: ir::DelayTime::Ms(50.0),
@@ -244,19 +235,15 @@ fn translate_effect(
             };
             mixed(ir::EffectKind::Shifter(shifter), 0.5)
         }
-        // A triangle fold at ±threshold: `asin(sin(d·x))` with `d =
-        // π·drive/(2·threshold)`, scaled back by `2·threshold/π`.
+        // Triangle fold at ±threshold: `asin(sin(d·x))` with `d = π·drive/(2·threshold)`.
         "wave_folder" => {
-            let drive = attr_f32(node, "drive").unwrap_or(1.0).clamp(1.0, 100.0);
-            let threshold = attr_f32(node, "threshold")
-                .unwrap_or(0.25)
-                .clamp(0.001, 10.0);
-            let output = threshold * std::f32::consts::FRAC_2_PI;
+            let drive = clamped("drive", 1.0, 1.0, 100.0);
+            let output = clamped("threshold", 0.25, 0.001, 10.0) * std::f32::consts::FRAC_2_PI;
             (shaper(ir::DriveCurve::Fold(drive / output)), output, 0.0)
         }
         "wave_shaper" => {
-            let drive = attr_f32(node, "drive").unwrap_or(1.0).clamp(0.0, 1000.0);
-            let output = attr_f32(node, "outputLevel").unwrap_or(0.1).clamp(0.0, 8.0);
+            let drive = clamped("drive", 1.0, 0.0, 1000.0);
+            let output = clamped("outputLevel", 0.1, 0.0, 8.0);
             if node.attribute("driveBoost").is_some() {
                 notes.add(
                     ir::Impact::Audible,
@@ -267,10 +254,7 @@ fn translate_effect(
             (shaper(ir::DriveCurve::Tanh(drive.max(0.001))), output, 0.0)
         }
         "bit_crusher" => {
-            let bits = attr_f32(node, "bitDepth").unwrap_or(24.0).clamp(1.0, 24.0);
-            let factor = attr_f32(node, "sampleRateReduction")
-                .unwrap_or(1.0)
-                .clamp(1.0, 32.0);
+            let factor = clamped("sampleRateReduction", 1.0, 1.0, 32.0);
             let crush = ir::Crush {
                 // The engine holds `1/rate + 1` frames.
                 rate: if factor > 1.0 {
@@ -278,19 +262,16 @@ fn translate_effect(
                 } else {
                     1.0
                 },
-                bits,
+                bits: clamped("bitDepth", 24.0, 1.0, 24.0),
                 noise: 0.0,
                 noise_tone: 1.0,
                 converter: None,
             };
             mixed(ir::EffectKind::Crush(crush), 1.0)
         }
-        // Input gain before the detector is the threshold lowered by it and
-        // the make-up raised by it.
+        // Input gain before the detector lowers threshold and raises make-up equally.
         "compressor" => {
-            let input_db = attr_f32(node, "inputGain")
-                .unwrap_or(0.0)
-                .clamp(-24.0, 24.0);
+            let input_db = clamped("inputGain", 0.0, -24.0, 24.0);
             if attr_bool(node, "autoBypass") == Some(true) {
                 notes.add(
                     ir::Impact::Cosmetic,
@@ -299,20 +280,12 @@ fn translate_effect(
                 );
             }
             let compressor = ir::Compressor {
-                threshold_db: attr_f32(node, "threshold")
-                    .unwrap_or(-12.0)
-                    .clamp(-60.0, 0.0)
-                    - input_db,
-                ratio: attr_f32(node, "ratio").unwrap_or(4.0).clamp(1.0, 20.0),
+                threshold_db: clamped("threshold", -12.0, -60.0, 0.0) - input_db,
+                ratio: clamped("ratio", 4.0, 1.0, 20.0),
                 knee_db: 0.0,
-                attack_ms: attr_f32(node, "attack").unwrap_or(5.0).clamp(0.1, 200.0),
-                release_ms: attr_f32(node, "release")
-                    .unwrap_or(100.0)
-                    .clamp(5.0, 2000.0),
-                makeup_db: attr_f32(node, "outputGain")
-                    .unwrap_or(0.0)
-                    .clamp(-24.0, 24.0)
-                    + input_db,
+                attack_ms: clamped("attack", 5.0, 0.1, 200.0),
+                release_ms: clamped("release", 100.0, 5.0, 2000.0),
+                makeup_db: clamped("outputGain", 0.0, -24.0, 24.0) + input_db,
                 makeup_slope: 0.0,
                 link: true,
                 mix: 1.0,
@@ -325,8 +298,7 @@ fn translate_effect(
             let linear = node
                 .attribute("levelUnit")
                 .is_some_and(|u| u.trim().eq_ignore_ascii_case("linear"));
-            let level = node.attribute("level").map(str::trim);
-            let gain = match level {
+            let gain = match node.attribute("level").map(str::trim) {
                 None if linear => 0.5,
                 None => db_to_gain(-6.0),
                 Some(l) => match l.strip_suffix("dB").or_else(|| l.strip_suffix("db")) {
@@ -353,9 +325,6 @@ fn translate_effect(
         dry,
     }
 }
-
-/// `ln(1000)/2`: the phaser's sweep exponent per unit of `modDepth`.
-pub(crate) const PHASER_EXPONENT: f32 = 3.453_877_6;
 
 fn shaper(curve: ir::DriveCurve) -> ir::EffectKind {
     ir::EffectKind::Shaper(ir::Shaper {
@@ -429,7 +398,13 @@ fn build_bell(fx_type: &str, node: Node<'_, '_>, notes: &mut Notes) -> ir::Bell 
         .unwrap_or(default_hz)
         .clamp(20.0, 22_000.0);
     let q = attr_q(node).unwrap_or(0.7).clamp(0.01, 18.0);
-    let gain_db = attr_f32(node, "gain").map_or(0.0, |g| filter_gain_db(node, g));
+    let gain_db = attr_f32(node, "gain").map_or(0.0, |g| {
+        if gain_in_db(node) {
+            g.clamp(-80.0, 20.0)
+        } else {
+            gain_to_db(g.clamp(0.0001, 10.0))
+        }
+    });
     let q = if shape == ir::Shape::Peak {
         q
     } else {
@@ -451,15 +426,6 @@ fn build_bell(fx_type: &str, node: Node<'_, '_>, notes: &mut Notes) -> ir::Bell 
     }
 }
 
-/// A peak or shelf `gain` in dB: linear unless `gainUnit="decibels"`.
-fn filter_gain_db(node: Node<'_, '_>, gain: f32) -> f32 {
-    if gain_in_db(node) {
-        gain.clamp(-80.0, 20.0)
-    } else {
-        gain_to_db(gain.clamp(0.0001, 10.0))
-    }
-}
-
 /// The effect's `gain` is written in dB (`gainUnit="decibels"`).
 pub(crate) fn gain_in_db(node: Node<'_, '_>) -> bool {
     node.attribute("gainUnit")
@@ -478,12 +444,12 @@ fn attr_q(node: Node<'_, '_>) -> Option<f32> {
     attr_f32(node, "Q").or_else(|| attr_f32(node, "q"))
 }
 
+pub(crate) fn attr_parse<T: FromStr>(node: Node<'_, '_>, name: &str) -> Option<T> {
+    node.attribute(name)?.trim().parse::<T>().ok()
+}
+
 pub(crate) fn attr_f32(node: Node<'_, '_>, name: &str) -> Option<f32> {
-    node.attribute(name)?
-        .trim()
-        .parse::<f32>()
-        .ok()
-        .filter(|v| v.is_finite())
+    attr_parse::<f32>(node, name).filter(|v| v.is_finite())
 }
 
 pub(crate) fn attr_bool(node: Node<'_, '_>, name: &str) -> Option<bool> {

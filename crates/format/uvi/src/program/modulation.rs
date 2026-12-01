@@ -1,9 +1,9 @@
 //! Modulation routes of a program that the engine carries.
 
-use kontra_ir as ir;
-use kontra_law::uvi::ENVELOPE_CURVE;
 use std::collections::HashMap;
 
+use kontra_ir as ir;
+use kontra_law::uvi::ENVELOPE_CURVE;
 use roxmltree::{Node, NodeId};
 
 use super::{Library, Translator, blend, flag, index_of, matrix, num, source_node};
@@ -24,24 +24,23 @@ impl<L: Library> Translator<'_, '_, L> {
             return Ok(None);
         };
         let source = connection.attribute("Source").unwrap_or_default();
-        // The keygroup's group goes at the end once built.
-        let at = (self.out.groups.len(), -1);
-        self.envelopes.entry(env.id()).or_default().push(at);
+        self.envelopes
+            .entry(env.id())
+            .or_default()
+            .push((self.out.groups.len(), -1));
         let seconds = |name| num(env, name, 0.0).map(|t| t.clamp(0.0, 30.0) as f32);
-        let delay = seconds("DelayTime")?;
-        let sustain = num(env, "SustainLevel", 1.0)?.clamp(0.0, 1.0) as f32;
         let shape = |name| curve(env, name).unwrap_or(0.0);
         let result = ir::Envelope {
             attack: seconds("AttackTime")?,
             hold: seconds("HoldTime")?,
             decay: seconds("DecayTime")?,
-            sustain,
+            sustain: num(env, "SustainLevel", 1.0)?.clamp(0.0, 1.0) as f32,
             release: seconds("ReleaseTime")?,
             attack_shape: shape("AttackCurve"),
             decay_shape: shape("DecayCurve"),
             release_shape: shape("ReleaseCurve"),
             lag: 0.0,
-            delay,
+            delay: seconds("DelayTime")?,
             floor: 0.0,
             depth: 1.0,
             one_shot: false,
@@ -51,14 +50,7 @@ impl<L: Library> Translator<'_, '_, L> {
     }
 
     /// A script's modulation (Script Event Modulation) on a gain or pitch:
-    /// a route on each group under the element it modulates, driven by the
-    /// value the script sends for the source's `EventId`. A gain scales
-    /// linearly by the connection's ratio; a pitch moves by ratio semitones.
-    /// A unipolar modulation is read through the connection's mapper.
-    /// An oscillator's route goes on its keygroup's group once.
-    /// ponytail: a bipolar one's mapper is not applied (VWinds' legato pitch
-    /// curve, monotone over the same range); add when Script enters a
-    /// table at `(x + 1)/2`.
+    /// a route on each group under the element it modulates, driven by `EventId`.
     pub(super) fn script_routes(&mut self) {
         for connection in self.program.descendants() {
             let Some((owner, source)) = script_route(self.program, connection) else {
@@ -67,42 +59,19 @@ impl<L: Library> Translator<'_, '_, L> {
             let Some(id) = source.attribute("EventId").and_then(|i| i.parse().ok()) else {
                 continue;
             };
-            // A macro on its ratio scales it (VWinds' release pitch drift),
-            // a live one as a factor on its source.
             let macros = matrix::macro_factors(self.program, connection);
             let held = matrix::unmacroed_ratio(self.program, connection);
             let on = held.iter().flat_map(|_| matrix::children(connection));
             self.carried.extend(on.map(|c| c.id()).collect::<Vec<_>>());
-            let raw = || num(connection, "Ratio", 1.0).unwrap_or(1.0) as f32;
-            let ratio = held.unwrap_or_else(raw);
+            let ratio = held.unwrap_or_else(|| num(connection, "Ratio", 1.0).unwrap_or(1.0) as f32);
             let pitch = connection.attribute("Destination") == Some("Pitch");
-            let kind = |source| {
-                if pitch {
-                    ir::ModRoute::new(source, ir::ParamAddr::Pitch, 1.0).span(ratio)
-                } else {
-                    // A negative ratio turns the gain down as the value rises.
-                    ir::ModRoute::new(source, ir::ParamAddr::Volume, ratio.abs()).law(
-                        ir::RouteLaw::Gain(if ratio < 0.0 {
-                            ir::Curve::Falling
-                        } else {
-                            ir::Curve::Depth { power: 1 }
-                        }),
-                    )
-                }
-            };
             let mapped = matrix::transfer(self.program, connection, None)
                 .filter(|t| t.source == ir::Source::Script(id) && !t.table.is_empty());
-            let route = |kind| ir::Mod {
-                name: connection
-                    .attribute("Source")
-                    .and_then(|s| s.rsplit('/').next())
-                    .unwrap_or_default()
-                    .into(),
-                slot: id,
-                target: 0,
-                bypass: false,
-                route: kind,
-            };
+            let name: String = connection
+                .attribute("Source")
+                .and_then(|s| s.rsplit('/').next())
+                .unwrap_or_default()
+                .into();
             let scope = if owner.has_tag_name("SamplePlayer") {
                 owner.ancestors().find(|n| n.has_tag_name("Keygroup"))
             } else {
@@ -117,37 +86,54 @@ impl<L: Library> Translator<'_, '_, L> {
                 let Some(g) = self.out.groups.get_mut(group) else {
                     continue;
                 };
-                let source = match &mapped {
-                    _ if !macros.is_empty() => {
-                        let term = ir::Term {
-                            input: mapped.clone().unwrap_or(ir::Transfer {
-                                source: ir::Source::Script(id),
-                                table: Vec::new(),
-                                ..Default::default()
-                            }),
-                            amount: 1.0,
-                            factors: macros.clone(),
-                        };
-                        let blend = ir::Blend {
-                            base: 0.0,
-                            terms: vec![term],
-                        };
-                        ir::Source::Blend(super::index_of(&mut g.blends, blend))
-                    }
-                    Some(t) => ir::Source::Shaped(super::index_of(&mut g.shapers, t.clone())),
-                    None => ir::Source::Script(id),
+                let source = if !macros.is_empty() {
+                    let input = mapped.clone().unwrap_or(ir::Transfer {
+                        source: ir::Source::Script(id),
+                        table: Vec::new(),
+                        ..Default::default()
+                    });
+                    let term = ir::Term {
+                        input,
+                        amount: 1.0,
+                        factors: macros.clone(),
+                    };
+                    let blend = ir::Blend {
+                        base: 0.0,
+                        terms: vec![term],
+                    };
+                    ir::Source::Blend(index_of(&mut g.blends, blend))
+                } else if let Some(t) = &mapped {
+                    ir::Source::Shaped(index_of(&mut g.shapers, t.clone()))
+                } else {
+                    ir::Source::Script(id)
                 };
-                let route = route(kind(source));
-                if !g.mods.contains(&route) {
-                    g.mods.push(route);
+                let route = if pitch {
+                    ir::ModRoute::new(source, ir::ParamAddr::Pitch, 1.0).span(ratio)
+                } else {
+                    let curve = if ratio < 0.0 {
+                        ir::Curve::Falling
+                    } else {
+                        ir::Curve::Depth { power: 1 }
+                    };
+                    ir::ModRoute::new(source, ir::ParamAddr::Volume, ratio.abs())
+                        .law(ir::RouteLaw::Gain(curve))
+                };
+                let entry = ir::Mod {
+                    name: name.clone(),
+                    slot: id,
+                    target: 0,
+                    bypass: false,
+                    route,
+                };
+                if !g.mods.contains(&entry) {
+                    g.mods.push(entry);
                 }
             }
         }
     }
 }
 
-/// A route: `unit × ratio` per unit of `source`, or of `timed` (then the
-/// group's copy of it is the source). A script may set the ratio.
+/// A route: `unit × ratio` per unit of `source`, or of `timed`.
 pub(super) struct Route {
     pub source: ir::Source,
     pub timed: Option<Timed>,
@@ -155,11 +141,30 @@ pub(super) struct Route {
     pub ratio: f32,
 }
 
+impl Route {
+    fn fixed(source: ir::Source, ratio: f32) -> Self {
+        Self {
+            source,
+            timed: None,
+            unit: 1.0,
+            ratio,
+        }
+    }
+
+    fn timed(timed: Timed, ratio: f32) -> Self {
+        Self {
+            source: ir::Source::Constant,
+            timed: Some(timed),
+            unit: 1.0,
+            ratio,
+        }
+    }
+}
+
 /// A program or layer modulator a group carries a copy of.
 pub(super) enum Timed {
     Lfo(ir::Lfo),
     Envelope(ir::Breakpoints),
-    /// A saw LFO read through a table ([`steps`]).
     /// A saw LFO through a table, and the seconds of a one-pole after it.
     Steps(ir::Lfo, Vec<f32>, f32),
     /// A source read through the connection's mapper ([`matrix::transfer`]).
@@ -169,10 +174,7 @@ pub(super) enum Timed {
     Rising(ir::Lfo, ir::Breakpoints, Vec<f32>),
     /// A source read as a blend ([`blend`]).
     Blend(blend::Blend),
-    /// A bipolar LFO read through its connection's mapper table, at
-    /// `(x + 1)/2`. Its depth and rise scale its own copy of the LFO (so no
-    /// other route reading the LFO feels them), and a `Discrete` mapper holds
-    /// each point (`stepped`).
+    /// A bipolar LFO read through its connection's mapper table at `(x + 1)/2`.
     MappedLfo {
         lfo: ir::Lfo,
         rise: Option<ir::Breakpoints>,
@@ -181,25 +183,14 @@ pub(super) enum Timed {
     },
 }
 
-/// The route a connection on `owner`'s `destination` makes, adding `Ratio`
-/// per unit (an oscillator's `Pitch` in semitones, a keygroup's `Pan` on
-/// −1..=1) of a pitch-bend (−1..=1), controller or velocity (0..=1) source,
-/// or of a program or layer modulator ([`lfo`], [`ahd`], [`steps`]); an
-/// inverted bend or LFO turns the other way (v1's native renders,
-/// crates/sampler-uvi/src/modulation.rs). A connection with a mapper adds
-/// `Ratio` per mapper output instead (UVIWorkstation [ref]: the table
-/// read linearly, scaled by `Max`, or `-Min` below zero). `None` for
-/// anything else: a nested or modulated connection, another source, an
-/// inverted unipolar or mapped source (reported).
+/// The route a connection on `owner`'s `destination` makes.
 pub(super) fn route(program: Node, connection: Node, to: (&str, &str)) -> Option<Route> {
-    if flag(connection, "Bypass") {
-        return None;
-    }
-    reach(program, connection, to)
+    (!flag(connection, "Bypass"))
+        .then(|| reach(program, connection, to))
+        .flatten()
 }
 
-/// [`route`] whether or not the connection is bypassed (a script may turn
-/// it on).
+/// [`route`] whether or not the connection is bypassed (a script may turn it on).
 pub(super) fn reach(
     program: Node,
     connection: Node,
@@ -223,10 +214,6 @@ pub(super) fn reach(
         .attribute("Mapper")
         .is_some_and(|m| !m.is_empty())
     {
-        // A bipolar LFO (rising or steady) through a mapper keeps the mapper's
-        // exact breakpoints intact: the LFO's depth `d` and rise envelope scale
-        // the LFO via `RouteIntensity` before `(x + 1)/2` enters the table,
-        // without uniform resampling.
         if let Some(node) = source_node(program, connection)
             && (node.has_tag_name("LFO") || node.has_tag_name("MultiLFO"))
             && let Some((lfo, depth, rise)) = rising(node)
@@ -242,9 +229,7 @@ pub(super) fn reach(
             let scaled_rise = match rise {
                 Some(mut bp) => {
                     bp.start *= abs_depth;
-                    for pt in &mut bp.points {
-                        pt.level *= abs_depth;
-                    }
+                    bp.points.iter_mut().for_each(|pt| pt.level *= abs_depth);
                     Some(bp)
                 }
                 None if (abs_depth - 1.0).abs() > 1e-6 => Some(ir::Breakpoints {
@@ -256,125 +241,93 @@ pub(super) fn reach(
                 }),
                 None => None,
             };
-            let timed = Timed::MappedLfo {
-                lfo,
-                rise: scaled_rise,
-                table,
-                stepped: matrix::discrete(connection),
-            };
-            let route = Route {
-                source: ir::Source::Constant,
-                timed: Some(timed),
-                unit: 1.0,
+            return keyed(Route::timed(
+                Timed::MappedLfo {
+                    lfo,
+                    rise: scaled_rise,
+                    table,
+                    stepped: matrix::discrete(connection),
+                },
                 ratio,
-            };
-            return keyed(route);
+            ));
         }
         let t = matrix::transfer(program, connection, None)?;
-        // A script's modulation is [`script_route`]'s.
         let held = matches!(
             t.source,
             ir::Source::Constant | ir::Source::Script(_) | ir::Source::Macro(_)
         );
-        let route = Route {
-            source: ir::Source::Constant,
-            timed: Some(Timed::Mapped(t)),
-            unit: 1.0,
-            ratio,
-        };
-        return (sign > 0.0 && !held).then(|| keyed(route)).flatten();
+        return (sign > 0.0 && !held)
+            .then(|| keyed(Route::timed(Timed::Mapped(t), ratio)))
+            .flatten();
     }
-    let fixed = |source| Route {
-        source,
-        timed: None,
-        unit: 1.0,
-        ratio,
-    };
     keyed(match connection.attribute("Source")? {
         "@PitchBend" => Route {
             unit: sign,
-            ..fixed(ir::Source::PitchBend)
+            ..Route::fixed(ir::Source::PitchBend, ratio)
         },
         "@VoiceParam Velocity" => {
-            // The source maps MIDI velocity 1..=127 to 0..=1.
-            // The engine's source is velocity/127, so tabulate the native
-            // value at every MIDI velocity, including zero clamped to one.
+            // MIDI velocity 1..=127 maps to 0..=1; tabulate over 0..=127.
             let table = (0..=127u8)
                 .map(|v| f32::from(v.saturating_sub(1)) / 126.0)
                 .map(|v| if sign < 0.0 { 1.0 - v } else { v })
                 .collect();
-            Route {
-                timed: Some(Timed::Mapped(ir::Transfer {
+            Route::timed(
+                Timed::Mapped(ir::Transfer {
                     source: ir::Source::Velocity,
                     table,
                     ..Default::default()
-                })),
-                ..fixed(ir::Source::Constant)
-            }
+                }),
+                ratio,
+            )
         }
         s if s.starts_with('$') => {
             let node = source_node(program, connection)?;
-            if ["AHD", "DAHDSR", "StepEnvelope"].contains(&node.tag_name().name()) {
-                if sign < 0.0 {
-                    return None;
-                }
-                let timed = if node.has_tag_name("AHD") {
-                    Timed::Envelope(ahd(node)?)
-                } else if node.has_tag_name("DAHDSR") {
-                    Timed::Envelope(dahdsr(node)?)
-                } else {
+            match node.tag_name().name() {
+                "AHD" if sign > 0.0 => Route::timed(Timed::Envelope(ahd(node)?), ratio),
+                "DAHDSR" if sign > 0.0 => Route::timed(Timed::Envelope(dahdsr(node)?), ratio),
+                "StepEnvelope" if sign > 0.0 => {
                     let (lfo, table, tau) = steps(node)?;
-                    Timed::Steps(lfo, table, tau)
-                };
-                Route {
-                    timed: Some(timed),
-                    ..fixed(ir::Source::Constant)
+                    Route::timed(Timed::Steps(lfo, table, tau), ratio)
                 }
-            } else if let Some(steps) = blend::table(program, node, sign < 0.0) {
-                Route {
-                    timed: Some(steps?),
-                    ..fixed(ir::Source::Constant)
-                }
-            } else {
-                let (lfo, depth, rise) = rising(node)?;
-                Route {
-                    source: ir::Source::Lfo(0),
-                    timed: Some(match rise {
-                        Some(rise) => Timed::Rising(lfo, rise, Vec::new()),
-                        None => Timed::Lfo(lfo),
-                    }),
-                    unit: sign * depth,
-                    ratio,
+                "AHD" | "DAHDSR" | "StepEnvelope" => return None,
+                _ => {
+                    if let Some(steps) = blend::table(program, node, sign < 0.0) {
+                        Route::timed(steps?, ratio)
+                    } else {
+                        let (lfo, depth, rise) = rising(node)?;
+                        let timed = match rise {
+                            Some(rise) => Timed::Rising(lfo, rise, Vec::new()),
+                            None => Timed::Lfo(lfo),
+                        };
+                        Route {
+                            source: ir::Source::Lfo(0),
+                            timed: Some(timed),
+                            unit: sign * depth,
+                            ratio,
+                        }
+                    }
                 }
             }
         }
         s => {
             let source = ir::Source::Controller(s.strip_prefix("@MIDI CC ")?.trim().parse().ok()?);
             if sign > 0.0 {
-                fixed(source)
+                Route::fixed(source, ratio)
             } else {
-                // Inverted, a unipolar source reads `1 − s`.
-                Route {
-                    timed: Some(Timed::Mapped(ir::Transfer {
+                Route::timed(
+                    Timed::Mapped(ir::Transfer {
                         source,
                         table: vec![1.0, 0.0],
                         ..Default::default()
-                    })),
-                    ..fixed(ir::Source::Constant)
-                }
+                    }),
+                    ratio,
+                )
             }
         }
     })
 }
 
-/// A connection on a keygroup's `Gain`, which scales it by `1 − r + r·x`,
-/// or `1 + r·x` below zero ([`ir::Curve::Signed`], `r` clamped to ±1;
-/// UVIWorkstation [ref], its constants −1 at [ref] and 0.5 at
-/// [ref]). A bipolar source enters at `x = (m + 1)/2` ([ref] on,
-/// per sample at [ref]), a unipolar one at `x = m`. An
-/// LFO's own depth `d` is inside `m`, so a bipolar LFO enters
-/// through `[(1 − d)/2, (1 + d)/2]` and rests at `1 − |r|/2` (AO Meadows:
-/// −6 dB with the wheel down). Not the amplitude DAHDSR ([`Translator::envelope`]).
+/// A connection on a keygroup's `Gain` (excluding the amplitude DAHDSR).
 pub(super) fn gain_route(program: Node, connection: Node) -> Option<Route> {
     if source_node(program, connection).is_some_and(|n| n.has_tag_name("DAHDSR")) {
         return None;
@@ -385,20 +338,15 @@ pub(super) fn gain_route(program: Node, connection: Node) -> Option<Route> {
     )
 }
 
-/// `r` for a destination the connection law scales by `1 − r + r·x`, or
-/// `1 + r·x` below zero ([`ir::Curve::Signed`], `r` clamped to ±1): an LFO's
-/// own depth `d` is inside the source, so it enters through `[(1 − d)/2,
-/// (1 + d)/2]`; a rise scales the LFO under that table, so the source is
-/// `(1 + ρ·d·w)/2`. A mapped source enters as
-/// [`matrix::centred`].
+/// Adapts `r` for a multiplicative destination (`1 − r + r·x`, or `1 + r·x` below zero).
 pub(super) fn factor(mut r: Route, connection: Node) -> Option<Route> {
     r.ratio = r.ratio.clamp(-1.0, 1.0);
     let d = r.unit;
     let table = vec![(1.0 - d) / 2.0, (1.0 + d) / 2.0];
-    match r.timed.take() {
+    r.timed = match r.timed.take() {
         Some(Timed::Rising(lfo, rise, t)) if t.is_empty() => {
-            r.timed = Some(Timed::Rising(lfo, rise, table));
             r.unit = 1.0;
+            Some(Timed::Rising(lfo, rise, table))
         }
         Some(Timed::MappedLfo {
             lfo,
@@ -406,25 +354,25 @@ pub(super) fn factor(mut r: Route, connection: Node) -> Option<Route> {
             table: t,
             stepped,
         }) => {
-            r.timed = Some(Timed::MappedLfo {
+            r.unit = 1.0;
+            Some(Timed::MappedLfo {
                 lfo,
                 rise,
                 table: matrix::centred(connection, t),
                 stepped,
-            });
-            r.unit = 1.0;
+            })
         }
         Some(Timed::Lfo(lfo)) => {
-            r.timed = Some(Timed::Steps(lfo, table, 0.0));
             r.unit = 1.0;
+            Some(Timed::Steps(lfo, table, 0.0))
         }
-        Some(Timed::Blend(b)) => r.timed = Some(Timed::Blend(blend::gain(b, r.ratio))),
+        Some(Timed::Blend(b)) => Some(Timed::Blend(blend::gain(b, r.ratio))),
         Some(Timed::Mapped(mut t)) => {
             t.table = matrix::centred(connection, t.table);
-            r.timed = Some(Timed::Mapped(t));
+            Some(Timed::Mapped(t))
         }
-        timed => r.timed = timed,
-    }
+        timed => timed,
+    };
     Some(r)
 }
 
@@ -433,19 +381,15 @@ pub(super) fn factor(mut r: Route, connection: Node) -> Option<Route> {
 pub(super) enum Slot {
     Envelope,
     Lfo,
-    /// An LFO's delay and rise, an envelope under it.
     Rise,
-    /// A mapped route's own copy of an LFO ([`Timed::MappedLfo`]).
     MappedLfo,
-    /// The depth and rise over a [`Slot::MappedLfo`] copy.
     MappedRise,
 }
 
 /// `(group, modulator node, slot)` to the index of its copy in the group.
 pub(super) type Slots = HashMap<(usize, NodeId, Slot), u8>;
 
-/// The index of `item` in `items`: modulator `at`'s own copy (one per
-/// group, node and slot), or without `at` any equal one.
+/// The index of `item` in `items`: modulator `at`'s own copy, or any equal one.
 pub(super) fn slot<T: PartialEq>(
     items: &mut Vec<T>,
     item: T,
@@ -467,9 +411,28 @@ pub(super) fn slot<T: PartialEq>(
     i
 }
 
-/// The source `timed` (or `source`) is in `group`, its modulator `at`
-/// (group index, node) copied onto it: a rising LFO is the LFO under an
-/// [`ir::ParamAddr::RouteIntensity`] from its rise.
+fn push_rise_intensity(
+    group: &mut ir::Group,
+    rise: ir::Breakpoints,
+    at: Option<(usize, NodeId)>,
+    kind: Slot,
+    of: ir::Source,
+    slots: &mut Slots,
+) {
+    let source = ir::Source::Envelope(slot(&mut group.envelopes, rise, at, kind, slots));
+    let route = ir::ModRoute::new(source, ir::ParamAddr::RouteIntensity { of }, 1.0);
+    if !group.mods.iter().any(|m| m.route == route) {
+        group.mods.push(ir::Mod {
+            name: String::new(),
+            slot: 0,
+            target: 0,
+            bypass: false,
+            route,
+        });
+    }
+}
+
+/// Lowers `timed` (or `source`) into `group`, copying its modulators as needed.
 pub(super) fn group_source(
     group: &mut ir::Group,
     source: ir::Source,
@@ -482,27 +445,18 @@ pub(super) fn group_source(
         Some(Timed::Lfo(lfo)) => ir::Source::Lfo(slot(&mut group.lfos, lfo, at, Slot::Lfo, slots)),
         Some(Timed::Rising(lfo, rise, table)) => {
             let of = ir::Source::Lfo(slot(&mut group.lfos, lfo, at, Slot::Lfo, slots));
-            let source =
-                ir::Source::Envelope(slot(&mut group.envelopes, rise, at, Slot::Rise, slots));
-            let kind = ir::ModRoute::new(source, ir::ParamAddr::RouteIntensity { of }, 1.0);
-            if !group.mods.iter().any(|m| m.route == kind) {
-                group.mods.push(ir::Mod {
-                    name: String::new(),
-                    slot: 0,
-                    target: 0,
-                    bypass: false,
-                    route: kind,
-                });
-            }
+            push_rise_intensity(group, rise, at, Slot::Rise, of, slots);
             if table.is_empty() {
                 of
             } else {
-                let t = ir::Transfer {
-                    source: of,
-                    table,
-                    ..Default::default()
-                };
-                ir::Source::Shaped(index_of(&mut group.shapers, t))
+                ir::Source::Shaped(index_of(
+                    &mut group.shapers,
+                    ir::Transfer {
+                        source: of,
+                        table,
+                        ..Default::default()
+                    },
+                ))
             }
         }
         Some(Timed::Envelope(e)) => {
@@ -528,12 +482,6 @@ pub(super) fn group_source(
             table,
             stepped,
         }) => {
-            // Under a rise (or depth) it reads its own copy, which an
-            // unmapped route of the same LFO never reads.
-            // ponytail: a Free-clock Random LFO keeps the shared copy, so its
-            // routes draw one sequence (its seed is its index); its depth and
-            // rise then also scale its unmapped routes. Carry an LFO's seed
-            // apart from its index if a library mixes both on one.
             let shared = lfo.clock == ir::Clock::Free && matches!(lfo.wave, ir::Wave::Random);
             let i = match (&rise, at) {
                 _ if shared => slot(&mut group.lfos, lfo, at, Slot::Lfo, slots),
@@ -546,23 +494,7 @@ pub(super) fn group_source(
             };
             let of = ir::Source::Lfo(i);
             if let Some(rise) = rise {
-                let source = ir::Source::Envelope(slot(
-                    &mut group.envelopes,
-                    rise,
-                    at,
-                    Slot::MappedRise,
-                    slots,
-                ));
-                let kind = ir::ModRoute::new(source, ir::ParamAddr::RouteIntensity { of }, 1.0);
-                if !group.mods.iter().any(|m| m.route == kind) {
-                    group.mods.push(ir::Mod {
-                        name: String::new(),
-                        slot: 0,
-                        target: 0,
-                        bypass: false,
-                        route: kind,
-                    });
-                }
+                push_rise_intensity(group, rise, at, Slot::MappedRise, of, slots);
             }
             ir::Source::Shaped(index_of(
                 &mut group.shapers,
@@ -577,13 +509,7 @@ pub(super) fn group_source(
     }
 }
 
-/// A bipolar `LFO` or `MultiLFO` ([`multi`]), with no delay or rise, as an LFO
-/// and its signed depth: `Depth·x`. The registry (UVIWorkstation [ref])
-/// names `WaveFormType` Sinus, Square, Triangle, RampUp, RampDown,
-/// AnalogSquare, Random S&H, Chaos Lorenz, Chaos Rossler, User and
-/// `Retrigger` No Retrigger, Retrigger, Legato, Song; a synchronized `Freq` is
-/// the cycle's length in beats (v1). ponytail: `Smooth` is not applied (a
-/// lag on the shape; AO's are under 25 ms on cycles of a beat or more).
+/// A bipolar `LFO` or `MultiLFO` with no delay or rise, as an LFO and its signed depth.
 pub(super) fn lfo(node: Node) -> Option<(ir::Lfo, f32)> {
     let still = !flag(node, "DelayTime") && !flag(node, "RiseTime");
     (still && matrix::bipolar(node))
@@ -591,13 +517,7 @@ pub(super) fn lfo(node: Node) -> Option<(ir::Lfo, f32)> {
         .flatten()
 }
 
-/// [`lfo`], and for one with a `DelayTime` or `RiseTime` the gain its routes
-/// reach it through: 0 for the delay, then linearly to 1 over the rise
-/// (process [ref], in 32-sample blocks; the wave starts at its
-/// `Phase` once the delay is over). A retriggered LFO's phase is moved back
-/// by the delay; one synced to the host is not carried with a delay (its
-/// shift depends on the tempo). ponytail: an LFO without a delay alike in
-/// every other way shares the delayed one's copy and its rise.
+/// [`lfo`], plus a delay/rise breakpoint envelope when `DelayTime` or `RiseTime` is set.
 fn rising(node: Node) -> Option<(ir::Lfo, f32, Option<ir::Breakpoints>)> {
     matrix::bipolar(node).then_some(())?;
     let (mut lfo, depth) = shape(node, false)?;
@@ -612,19 +532,25 @@ fn rising(node: Node) -> Option<(ir::Lfo, f32, Option<ir::Breakpoints>)> {
         };
         lfo.phase = (lfo.phase - hz * delay).rem_euclid(1.0);
     }
-    let point = |s: f32, level| ir::Breakpoint {
-        ms: s * 1000.0,
-        level,
-        curve: 0.0,
-    };
-    let rise = ir::Breakpoints {
+    let bp = ir::Breakpoints {
         start: 0.0,
-        points: vec![point(delay, 0.0), point(rise, 1.0)],
+        points: vec![
+            ir::Breakpoint {
+                ms: delay * 1000.0,
+                level: 0.0,
+                curve: 0.0,
+            },
+            ir::Breakpoint {
+                ms: rise * 1000.0,
+                level: 1.0,
+                curve: 0.0,
+            },
+        ],
         sustain: None,
         loop_from: None,
         stages: false,
     };
-    Some((lfo, depth, Some(rise)))
+    Some((lfo, depth, Some(bp)))
 }
 
 /// [`lfo`] whatever its delay and rise.
@@ -634,100 +560,85 @@ pub(super) fn shape(node: Node, user: bool) -> Option<(ir::Lfo, f32)> {
     result
 }
 
+fn parse_clock(node: Node, default: f64) -> Option<ir::Clock> {
+    match num(node, "Retrigger", default).ok()? {
+        0.0 => Some(ir::Clock::Free),
+        1.0 => Some(ir::Clock::Voice),
+        _ => None,
+    }
+}
+
+fn parse_rate(node: Node, freq: f32, scale: f32) -> ir::Rate {
+    if flag(node, "SyncToHost") {
+        ir::Rate::Beats(freq * scale)
+    } else {
+        ir::Rate::Hz(freq / scale)
+    }
+}
+
 fn shape_value(node: Node, user: bool) -> Option<(ir::Lfo, f32)> {
-    let unset = |name| !flag(node, name);
-    if flag(node, "Bypass") || !unset("ManualTrigger") {
+    if flag(node, "Bypass") || flag(node, "ManualTrigger") {
         return None;
     }
-    let (wave, sign) = if node.has_tag_name("LFO") {
+    let wave = if node.has_tag_name("LFO") {
         match num(node, "WaveFormType", 0.0).ok()? {
-            0.0 => (ir::Wave::Sine, 1.0),
-            1.0 => (ir::Wave::Square { width: 0.5 }, 1.0),
-            2.0 => (ir::Wave::Triangle, 1.0),
-            3.0 => (ir::Wave::Ramp, 1.0),
-            4.0 => (ir::Wave::Saw, 1.0),
-            // Random S&H: a uniform −1..=1 draw each time its 32-bit phase
-            // wraps, once a cycle (the random wave's half cycle).
-            6.0 => (ir::Wave::Random, 1.0),
-            // Chaos Lorenz and Rossler from (1, 1, 1), stepped once a
-            // 32-sample block (process [ref]; constants
-            // set at [ref]): Lorenz at Freq time units a second, its
-            // x × 0.0511; Rossler at 2.91 × Freq, its x × 0.0576.
-            7.0 => (
-                ir::Wave::Chaos {
-                    attractor: ir::Attractor::Lorenz {
-                        sigma: 10.0,
-                        rho: 28.0,
-                        beta: f32::from_bits(0x402a_9fbe),
-                    },
-                    step: 1.0,
-                    scale: f32::from_bits(0x3d51_2ec7),
+            0.0 => ir::Wave::Sine,
+            1.0 => ir::Wave::Square { width: 0.5 },
+            2.0 => ir::Wave::Triangle,
+            3.0 => ir::Wave::Ramp,
+            4.0 => ir::Wave::Saw,
+            6.0 => ir::Wave::Random,
+            7.0 => ir::Wave::Chaos {
+                attractor: ir::Attractor::Lorenz {
+                    sigma: 10.0,
+                    rho: 28.0,
+                    beta: f32::from_bits(0x402a_9fbe),
                 },
-                1.0,
-            ),
-            8.0 => (
-                ir::Wave::Chaos {
-                    attractor: ir::Attractor::Rossler {
-                        a: f32::from_bits(0x3e19_999a),
-                        b: f32::from_bits(0x3e4c_cccd),
-                        c: 10.0,
-                    },
-                    step: f32::from_bits(0x403a_3d71),
-                    scale: f32::from_bits(0x3d6b_ce85),
+                step: 1.0,
+                scale: f32::from_bits(0x3d51_2ec7),
+            },
+            8.0 => ir::Wave::Chaos {
+                attractor: ir::Attractor::Rossler {
+                    a: f32::from_bits(0x3e19_999a),
+                    b: f32::from_bits(0x3e4c_cccd),
+                    c: 10.0,
                 },
-                1.0,
-            ),
-            // A user table, read through it ([`blend::table`]).
-            9.0 if user => (ir::Wave::Saw, 1.0),
+                step: f32::from_bits(0x403a_3d71),
+                scale: f32::from_bits(0x3d6b_ce85),
+            },
+            9.0 if user => ir::Wave::Saw,
             _ => return None,
         }
     } else if node.has_tag_name("MultiLFO") {
-        (multi(node)?, 1.0)
+        multi(node)?
     } else {
         return None;
     };
-    let clock = match num(node, "Retrigger", 1.0).ok()? {
-        0.0 => ir::Clock::Free,
-        1.0 => ir::Clock::Voice,
-        _ => return None,
-    };
+    let clock = parse_clock(node, 1.0)?;
     let freq = num(node, "Freq", 0.5).ok()? as f32;
     if freq <= 0.0 || !freq.is_finite() {
         return None;
     }
     let half = if wave == ir::Wave::Random { 2.0 } else { 1.0 };
-    let rate = if flag(node, "SyncToHost") {
-        ir::Rate::Beats(freq * half)
-    } else {
-        ir::Rate::Hz(freq / half)
-    };
     let lfo = ir::Lfo {
         wave,
-        rate,
+        rate: parse_rate(node, freq, half),
         phase: num(node, "Phase", 0.0).ok()?.rem_euclid(1.0) as f32,
         fade_ms: 0.0,
         clock,
     };
-    Some((
-        lfo,
-        sign * num(node, "Depth", 1.0).ok()?.clamp(0.0, 1.0) as f32,
-    ))
+    Some((lfo, num(node, "Depth", 1.0).ok()?.clamp(0.0, 1.0) as f32))
 }
 
-/// A `MultiLFO`'s mix at phase `p` (process UVIWorkstation [ref]):
-/// `s·sin 2πp + t·tri + w·(1 − 2·fract(2p)) + q·pulse + n·noise`, the triangle from
-/// +1 at 0 and the pulse high below `PulseWidth`, the noise a new uniform
-/// draw each half cycle, all negated by `Invert`. `NormalizeOutput` divides
-/// by its native candidate peak when it passes 1; here that is
-/// folded into the weights.
+/// A `MultiLFO`'s mix at phase `p`, with `NormalizeOutput` and `Invert` folded into weights.
 fn multi(node: Node) -> Option<ir::Wave> {
-    let depth = |name| num(node, name, 0.0).ok().map(|d| d as f32);
+    let d = |name| num(node, name, 0.0).ok().map(|v| v as f32);
     let (s, t, w, q, n) = (
-        depth("SineDepth")?,
-        depth("TriangleDepth")?,
-        depth("SawDepth")?,
-        depth("SquareDepth")?,
-        depth("NoiseDepth")?,
+        d("SineDepth")?,
+        d("TriangleDepth")?,
+        d("SawDepth")?,
+        d("SquareDepth")?,
+        d("NoiseDepth")?,
     );
     let width = num(node, "PulseWidth", 0.5).ok()?.clamp(0.0, 1.0) as f32;
     let peak = super::multi_peak::peak(s, t, w, q, width) + n.abs();
@@ -751,82 +662,73 @@ fn multi(node: Node) -> Option<ir::Wave> {
     })
 }
 
-/// An `AHD` as breakpoints from 0: to 1 over `AttackTime`, holding 1 for
-/// `HoldTime`, to 0 over `DecayTime`, key-up or not. The registry
-/// (UVIWorkstation [ref]) builds these three `(time, level, curve)`
-/// segments with defaults 0, 1 and 0.1 s. A segment's curve `c` passes
-/// `(1 − c)/2` of its way at half its time on an exponential (setup
-/// [ref], coefficients [ref], clamped to 0.0001..=0.9999):
-/// `(1 − q^2t)/(1 − q²)`, `q = (1 + c)/(1 − c)`, the IR's `k = 2·ln q`.
-/// `None` when bypassed or velocity-scaled (not read).
-pub(super) fn ahd(node: Node) -> Option<ir::Breakpoints> {
-    let result = ahd_value(node);
-    super::provenance::record("uvi.ahd_envelope.v1", node, &(), &result);
-    result
-}
-
-fn ahd_value(node: Node) -> Option<ir::Breakpoints> {
-    if flag(node, "Bypass") || flag(node, "VelocityAmount") {
-        return None;
-    }
-    let point = |time, default, level, name| -> Option<ir::Breakpoint> {
-        Some(ir::Breakpoint {
-            ms: (num(node, time, default).ok()?.clamp(0.0, 30.0) * 1000.0) as f32,
-            level,
-            curve: curve(node, name)?,
+fn env_breakpoints(
+    node: Node,
+    specs: &[(&str, f64, f32, &str)],
+    sustain: Option<usize>,
+) -> Option<ir::Breakpoints> {
+    let points = specs
+        .iter()
+        .map(|&(time, default, level, curve_attr)| {
+            Some(ir::Breakpoint {
+                ms: (num(node, time, default).ok()?.clamp(0.0, 30.0) * 1000.0) as f32,
+                level,
+                curve: if curve_attr.is_empty() {
+                    0.0
+                } else {
+                    curve(node, curve_attr)?
+                },
+            })
         })
-    };
+        .collect::<Option<Vec<_>>>()?;
     Some(ir::Breakpoints {
         start: 0.0,
-        points: vec![
-            point("AttackTime", 0.0, 1.0, "AttackCurve")?,
-            point("HoldTime", 1.0, 1.0, "")?,
-            point("DecayTime", 0.1, 0.0, "DecayCurve")?,
-        ],
-        sustain: None,
+        points,
+        sustain,
         loop_from: None,
         stages: false,
     })
 }
 
-/// A `DAHDSR` as a modulation source: [`ahd`]'s segments after a `DelayTime`
-/// at 0, the decay falling to `SustainLevel` and held there, then
-/// `ReleaseTime` to 0 (process [ref], the same multi-point state as the
-/// AHD's). `None` when velocity scales it (`VelocityAmount`, `VelocitySens`).
+/// An `AHD` as breakpoints from 0: attack, hold, decay.
+pub(super) fn ahd(node: Node) -> Option<ir::Breakpoints> {
+    let result = (!flag(node, "Bypass") && !flag(node, "VelocityAmount"))
+        .then(|| {
+            env_breakpoints(
+                node,
+                &[
+                    ("AttackTime", 0.0, 1.0, "AttackCurve"),
+                    ("HoldTime", 1.0, 1.0, ""),
+                    ("DecayTime", 0.1, 0.0, "DecayCurve"),
+                ],
+                None,
+            )
+        })
+        .flatten();
+    super::provenance::record("uvi.ahd_envelope.v1", node, &(), &result);
+    result
+}
+
+/// A `DAHDSR` as a modulation source.
 fn dahdsr(node: Node) -> Option<ir::Breakpoints> {
     if flag(node, "Bypass") || flag(node, "VelocityAmount") || flag(node, "VelocitySens") {
         return None;
     }
     let sustain = num(node, "SustainLevel", 1.0).ok()?.clamp(0.0, 1.0) as f32;
-    let point = |time, level, name: &str| {
-        Some(ir::Breakpoint {
-            ms: (num(node, time, 0.0).ok()?.clamp(0.0, 30.0) * 1000.0) as f32,
-            level,
-            curve: if name.is_empty() {
-                0.0
-            } else {
-                curve(node, name)?
-            },
-        })
-    };
-    Some(ir::Breakpoints {
-        start: 0.0,
-        points: vec![
-            point("DelayTime", 0.0, "")?,
-            point("AttackTime", 1.0, "AttackCurve")?,
-            point("HoldTime", 1.0, "")?,
-            point("DecayTime", sustain, "DecayCurve")?,
-            point("ReleaseTime", 0.0, "ReleaseCurve")?,
+    env_breakpoints(
+        node,
+        &[
+            ("DelayTime", 0.0, 0.0, ""),
+            ("AttackTime", 0.0, 1.0, "AttackCurve"),
+            ("HoldTime", 0.0, 1.0, ""),
+            ("DecayTime", 0.0, sustain, "DecayCurve"),
+            ("ReleaseTime", 0.0, 0.0, "ReleaseCurve"),
         ],
-        sustain: Some(3),
-        loop_from: None,
-        stages: false,
-    })
+        Some(3),
+    )
 }
 
-/// An envelope segment's curve attribute `name` as the IR's shape `k`
-/// ([`ahd`]); a DAHDSR's segments run the same law (process
-/// [ref] calls setup [ref]).
+/// An envelope segment's curve attribute `name` as the IR's shape `k`.
 pub(super) fn curve(node: Node, name: &str) -> Option<f32> {
     Some(ENVELOPE_CURVE.eval_unclamped_f64(num(node, name, 0.0).ok()?) as f32)
 }
@@ -834,15 +736,7 @@ pub(super) fn curve(node: Node, name: &str) -> Option<f32> {
 /// Table entries per step: a step's edge ramps over 1/16 of it.
 const ENTRIES_PER_STEP: usize = 16;
 
-/// A `StepEnvelope` as a cycle of its `Levels`, each held for one step: a
-/// saw LFO (`1 − 2p` at phase `p`, read through a table as `(x + 1)/2`, so
-/// `1 − p`) and that table. UVIWorkstation's process holds
-/// level `⌊pos⌋ mod NumSteps`, `pos` advancing a step per `Freq` beats when
-/// synced (`Freq` steps a second when not; 1/60 at [ref]), from the
-/// song position when `Retrigger` is 0 or from the note when 1. `None`
-/// for an interpolated envelope (`InterpolationMode` 1, a cubic) or an
-/// unknown retrigger. `Smooth` is a one-pole reaching 2/3 of a step in
-/// `Smooth` s, baked into the table (see below).
+/// A `StepEnvelope` as a saw LFO read through a held-level table plus one-pole smooth tau.
 pub(super) fn steps(node: Node) -> Option<(ir::Lfo, Vec<f32>, f32)> {
     if flag(node, "Bypass") || flag(node, "InterpolationMode") {
         return None;
@@ -862,35 +756,23 @@ pub(super) fn steps(node: Node) -> Option<(ir::Lfo, Vec<f32>, f32)> {
     if n == 0 || num(node, "NumSteps", 16.0).ok()? != n as f64 || freq <= 0.0 {
         return None;
     }
-    let clock = match num(node, "Retrigger", 0.0).ok()? {
-        0.0 => ir::Clock::Free,
-        1.0 => ir::Clock::Voice,
-        _ => return None,
-    };
-    let rate = if flag(node, "SyncToHost") {
-        ir::Rate::Beats(freq * n as f32)
-    } else {
-        ir::Rate::Hz(freq / n as f32)
-    };
-    // `Smooth` seconds to reach 2/3 of a step: a one-pole of time constant
-    // `Smooth/ln 3`, applied live by the engine to the held table (the
-    // table's own past, so the glide follows the host tempo).
+    let clock = parse_clock(node, 0.0)?;
     let smooth = num(node, "Smooth", 0.0)
         .ok()
         .map_or(0.0, |v| v.max(0.0) as f32);
     let tau = smooth / 3f32.ln();
     let last = ENTRIES_PER_STEP * n;
-    // The cycle forward, each level held; entry j reads cycle position
-    // (last − j)/last (0 wraps to 1).
-    let table: Vec<f32> = (0..=last)
+    let table = (0..=last)
         .map(|j| {
-            let e = (last - j) % last;
-            levels.get(e / ENTRIES_PER_STEP).copied().unwrap_or(0.0)
+            levels
+                .get(((last - j) % last) / ENTRIES_PER_STEP)
+                .copied()
+                .unwrap_or(0.0)
         })
         .collect();
     let lfo = ir::Lfo {
         wave: ir::Wave::Saw,
-        rate,
+        rate: parse_rate(node, freq, n as f32),
         phase: 0.0,
         fade_ms: 0.0,
         clock,
@@ -898,9 +780,7 @@ pub(super) fn steps(node: Node) -> Option<(ir::Lfo, Vec<f32>, f32)> {
     Some((lfo, table, tau))
 }
 
-/// A live connection from a script modulation to the gain of a layer,
-/// keygroup or the program, or to the pitch of those or an oscillator: that
-/// element and the modulation.
+/// A live connection from a script modulation to the gain or pitch of an owner element.
 pub(super) fn script_route<'a, 'input>(
     program: Node<'a, 'input>,
     connection: Node<'a, 'input>,

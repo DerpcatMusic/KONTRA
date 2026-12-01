@@ -1,10 +1,7 @@
-//! Finding library folders the player never named: where Native Instruments
-//! and UVI registered or install them (the registry, Service Center XMLs,
-//! plists, Wine prefixes, UVI's `SoundBanksFolders` setting and prefs), and a parallel walk of the whole
-//! machine that matches folders by file extension alone, without opening any
-//! file.
-//!
-//! Every function here touches the disk and must run on the scan thread.
+//! Finding library folders the player never named: NI/UVI registrations,
+//! Service Center XMLs, plists, Wine prefixes, UVI prefs, and parallel
+//! extension-only machine walks. Every function here touches the disk and
+//! must run on the scan thread.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -12,17 +9,13 @@ use std::sync::atomic::Ordering;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
-use crate::{Progress, Root};
+use crate::{AUDIO, BANKS, MONOLITHS, PRESETS, Progress, Root, lock, unescape_xml};
 
 // ---------------------------------------------------------------------------
 // The parallel walk.
 
-/// Runs `visit` on every task, starting from `starts`, on `threads` threads.
-/// Each call returns the tasks it found (sub-folders). The walk ends when no
-/// task is left and no thread is busy. Work is taken last-in first-out, so
-/// it runs depth-first and holds little memory.
-// ponytail: a single shared stack. Use per-thread deques with work stealing
-// if lock contention ever shows up in a profile.
+/// Runs `visit` on every task starting from `starts` across `threads` threads
+/// (LIFO depth-first). Ends when no task is left and no thread is busy.
 pub(crate) fn par_walk<T: Send>(
     starts: Vec<T>,
     threads: usize,
@@ -37,13 +30,12 @@ pub(crate) fn par_walk<T: Send>(
         busy: 0,
     });
     let wake = Condvar::new();
-    let lock = || queue.lock().unwrap_or_else(PoisonError::into_inner);
     std::thread::scope(|s| {
         for _ in 0..threads.max(1) {
             s.spawn(|| {
                 loop {
                     let task = {
-                        let mut q = lock();
+                        let mut q = lock(&queue);
                         loop {
                             if let Some(task) = q.work.pop() {
                                 q.busy += 1;
@@ -57,7 +49,7 @@ pub(crate) fn par_walk<T: Send>(
                         }
                     };
                     let more = visit(task);
-                    let mut q = lock();
+                    let mut q = lock(&queue);
                     q.busy -= 1;
                     let any = !more.is_empty();
                     q.work.extend(more);
@@ -82,11 +74,8 @@ pub fn threads() -> usize {
 /// Limits on a machine walk. `Default` means no limit.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Limits {
-    /// The deepest level below a start that is listed.
     pub depth: Option<usize>,
-    /// When to stop.
     pub deadline: Option<Instant>,
-    /// The most folders to list.
     pub folders: Option<usize>,
 }
 
@@ -94,20 +83,12 @@ pub struct Limits {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Hit {
     pub dir: PathBuf,
-    /// A root scan of `dir` finds it without help: it is strongly marked
-    /// (`.nicnt`, `Instruments`, `Multis`, presets beside `Samples` or a
-    /// monolith) or it holds banks.
+    /// Strongly marked (`.nicnt`, `Instruments`/`Multis`, presets + `Samples`/monolith) or holds banks.
     pub standalone: bool,
 }
 
-/// Preset and bank extensions that mark a library. Nothing is opened.
-const PRESETS: [&str; 7] = ["nki", "nkm", "nksn", "uvip", "sfz", "dspreset", "kontra"];
-const BANKS: [&str; 3] = ["ufs", "sf2", "sf3"];
-const MONOLITHS: [&str; 3] = ["nkx", "nkc", "nkr"];
-const AUDIO: [&str; 6] = ["wav", "ncw", "aif", "aiff", "flac", "ogg"];
-
 /// Folder names that never hold libraries, at any depth (lowercase).
-const JUNK: [&str; 16] = [
+const JUNK: &[&str] = &[
     "node_modules",
     "__pycache__",
     "$recycle.bin",
@@ -126,9 +107,8 @@ const JUNK: [&str; 16] = [
     "steamapps",
 ];
 
-/// System folders a machine walk skips. Starts are always walked, so a
-/// drive mounted under `/run/media` is still searched.
-const SYSTEM: [&str; 22] = [
+/// System folders a machine walk skips (starts themselves are always walked).
+const SYSTEM: &[&str] = &[
     "/proc",
     "/sys",
     "/dev",
@@ -161,20 +141,15 @@ fn ext_of(name: &str) -> String {
 
 /// Inside a `Program Files` folder, only NI's and UVI's folders are walked.
 fn program_files_child(parent: &Path, name: &str) -> bool {
-    let p = parent
-        .file_name()
-        .map(|n| n.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if !p.starts_with("program files") {
-        return true;
-    }
-    name.contains("native instruments") || name.contains("uvi")
+    let is_pf = parent.file_name().is_some_and(|n| {
+        n.to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with("program files")
+    });
+    !is_pf || name.contains("native instruments") || name.contains("uvi")
 }
 
-/// Every library folder under `starts`. Symlinked folders are not followed,
-/// and a folder is listed only once, so overlapping starts cost nothing
-/// extra. The walk stops descending at a strongly marked library, because
-/// the catalog scan walks inside it. A canceled `progress` ends the walk early with what it found.
+/// Every library folder under `starts`, without following symlinked folders.
 #[must_use]
 pub fn walk(starts: &[PathBuf], limits: Limits, progress: &Progress) -> Vec<Hit> {
     let seen = Mutex::new(HashSet::<PathBuf>::new());
@@ -188,14 +163,7 @@ pub fn walk(starts: &[PathBuf], limits: Limits, progress: &Progress) -> Vec<Hit>
     };
     let tasks: Vec<(PathBuf, usize)> = starts.iter().map(|s| (s.clone(), 0)).collect();
     par_walk(tasks, threads(), |(dir, depth)| {
-        if over() {
-            return Vec::new();
-        }
-        if !seen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(dir.clone())
-        {
+        if over() || !lock(&seen).insert(dir.clone()) {
             return Vec::new();
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -207,12 +175,12 @@ pub fn walk(starts: &[PathBuf], limits: Limits, progress: &Progress) -> Vec<Hit>
         let mut folders = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_lowercase();
-            if name.starts_with('.') {
-                continue;
-            }
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
+            if name.starts_with('.') {
+                continue;
+            }
             if kind.is_dir() {
                 match name.as_str() {
                     "instruments" | "multis" => instruments = true,
@@ -226,10 +194,7 @@ pub fn walk(starts: &[PathBuf], limits: Limits, progress: &Progress) -> Vec<Hit>
                 }
                 continue;
             }
-            // A symlinked file is matched by its name; a symlinked folder
-            // is not followed.
-            let e = ext_of(&name);
-            match e.as_str() {
+            match ext_of(&name).as_str() {
                 "nicnt" => nicnt = true,
                 e if MONOLITHS.contains(&e) => monolith = true,
                 e if BANKS.contains(&e) => banks += 1,
@@ -241,12 +206,10 @@ pub fn walk(starts: &[PathBuf], limits: Limits, progress: &Progress) -> Vec<Hit>
         let strong = nicnt || instruments || (presets > 0 && (samples || monolith));
         if strong || presets > 0 || banks > 0 {
             progress.found.fetch_add(1, Ordering::Relaxed);
-            (hits.lock().unwrap_or_else(PoisonError::into_inner)).push(Hit {
+            lock(&hits).push(Hit {
                 dir: dir.clone(),
                 standalone: strong || banks > 0,
             });
-            // A strong library is the catalog scan's to search inside. A
-            // folder of loose presets may still hold libraries.
             if strong {
                 return Vec::new();
             }
@@ -255,7 +218,6 @@ pub fn walk(starts: &[PathBuf], limits: Limits, progress: &Progress) -> Vec<Hit>
             return Vec::new();
         }
         folders.sort();
-        // Reversed, so the stack pops them in name order.
         folders.into_iter().rev().map(|f| (f, depth + 1)).collect()
     });
     let mut hits = hits.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -263,16 +225,16 @@ pub fn walk(starts: &[PathBuf], limits: Limits, progress: &Progress) -> Vec<Hit>
     hits
 }
 
-/// The roots to scan for `hits`. Libraries that share a folder become one
-/// root of that folder. A library whose folder is a start (home, a drive) is
-/// its own root, so the whole drive is not scanned again. Loose files in a
-/// start itself are ignored. Roots inside another root are dropped, because
-/// the catalog scan has no depth limit.
-// ponytail: loose banks directly in home or at a drive's root are not
-// listed. Add each bank as a file root if players keep them there.
+fn finalize_roots(mut roots: Vec<Root>) -> Vec<Root> {
+    roots.sort_by(|a, b| a.path.cmp(&b.path));
+    roots.dedup_by(|a, b| a.path == b.path);
+    nest(roots, &[])
+}
+
+/// The roots to scan for `hits`, grouping siblings and dropping nested roots.
 #[must_use]
 pub fn group(hits: &[Hit], starts: &[PathBuf]) -> Vec<Root> {
-    let mut roots: Vec<Root> = hits
+    let roots = hits
         .iter()
         .filter(|hit| !starts.contains(&hit.dir))
         .map(|hit| match hit.dir.parent() {
@@ -288,13 +250,10 @@ pub fn group(hits: &[Hit], starts: &[PathBuf]) -> Vec<Root> {
             },
         })
         .collect();
-    roots.sort_by(|a, b| a.path.cmp(&b.path));
-    roots.dedup_by(|a, b| a.path == b.path);
-    nest(roots, &[])
+    finalize_roots(roots)
 }
 
-/// `roots` without those that `others`, or another of `roots`, already cover:
-/// the same path, or a path inside a folder root.
+/// `roots` without those already covered by `others` or another of `roots`.
 #[must_use]
 pub fn nest(roots: Vec<Root>, others: &[Root]) -> Vec<Root> {
     let covers = |r: &Root, p: &Path| !r.single && p != r.path && p.starts_with(&r.path);
@@ -308,6 +267,11 @@ pub fn nest(roots: Vec<Root>, others: &[Root]) -> Vec<Root> {
         })
         .cloned()
         .collect()
+}
+
+fn dedup_dirs(out: &mut Vec<PathBuf>) {
+    let mut seen = BTreeSet::new();
+    out.retain(|p| p.is_dir() && seen.insert(p.clone()));
 }
 
 /// Where a machine scan starts: the home folder and every mounted volume.
@@ -328,18 +292,15 @@ pub fn starts() -> Vec<PathBuf> {
             out.extend(children(Path::new(&parent)));
         }
     } else if cfg!(target_os = "macos") {
-        out.push("/Users/Shared".into());
-        out.push("/Library/Application Support".into());
+        out.extend([
+            PathBuf::from("/Users/Shared"),
+            PathBuf::from("/Library/Application Support"),
+        ]);
         out.extend(children(Path::new("/Volumes")));
     } else if cfg!(windows) {
-        out.extend(
-            (b'A'..=b'Z')
-                .map(|l| PathBuf::from(format!("{}:\\", l as char)))
-                .filter(|p| p.is_dir()),
-        );
+        out.extend((b'A'..=b'Z').map(|l| PathBuf::from(format!("{}:\\", l as char))));
     }
-    let mut seen = BTreeSet::new();
-    out.retain(|p| p.is_dir() && seen.insert(p.clone()));
+    dedup_dirs(&mut out);
     out
 }
 
@@ -357,7 +318,7 @@ fn children(dir: &Path) -> Vec<PathBuf> {
 /// The mount points in `/proc/self/mounts` text that hold disk filesystems.
 #[must_use]
 pub fn mount_points(mounts: &str) -> Vec<PathBuf> {
-    const DISK: [&str; 13] = [
+    const DISK: &[&str] = &[
         "ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "zfs", "ntfs", "ntfs3", "fuseblk", "exfat",
         "vfat", "hfsplus",
     ];
@@ -381,9 +342,7 @@ pub fn mount_points(mounts: &str) -> Vec<PathBuf> {
 // ---------------------------------------------------------------------------
 // Registrations and default folders.
 
-/// Folders that Native Instruments and UVI registered, or that they install
-/// to by default, and that exist. These are cheap to find: a few files read,
-/// plus `reg`/`plutil` on Windows and macOS.
+/// Folders that Native Instruments and UVI registered or install to by default.
 #[must_use]
 pub fn registered() -> Vec<PathBuf> {
     let home = dirs::home_dir().unwrap_or_default();
@@ -420,8 +379,16 @@ pub fn registered() -> Vec<PathBuf> {
         if let Some(app) = env("APPDATA") {
             out.extend(uvi_pref_dirs(&app.join("UVI"), None));
         }
-        let key = r"HKCU\SOFTWARE\com.uvisoundsource";
-        if let Some(text) = run("reg", &["query", key, "/s", "/v", "SoundBanksFolders"]) {
+        if let Some(text) = run(
+            "reg",
+            &[
+                "query",
+                r"HKCU\SOFTWARE\com.uvisoundsource",
+                "/s",
+                "/v",
+                "SoundBanksFolders",
+            ],
+        ) {
             out.extend(uvi_soundbank_folders(&text).into_iter().map(PathBuf::from));
         }
     }
@@ -430,7 +397,7 @@ pub fn registered() -> Vec<PathBuf> {
         let sc = Path::new("/Library/Application Support/Native Instruments/Service Center");
         out.extend(xml_dirs(sc).iter().flat_map(|d| hfs_path(d)));
         for prefs in [
-            Path::new("/Library/Preferences").to_path_buf(),
+            PathBuf::from("/Library/Preferences"),
             home.join("Library/Preferences"),
         ] {
             for plist in files(&prefs, |n| {
@@ -468,13 +435,10 @@ pub fn registered() -> Vec<PathBuf> {
             out.extend(in_prefix(&prefix));
         }
     }
-    let mut seen = BTreeSet::new();
-    out.retain(|p| p.is_dir() && seen.insert(p.clone()));
+    dedup_dirs(&mut out);
     out
 }
 
-/// What a command printed, when it ran and succeeded. Windows hides the
-/// console window.
 #[cfg(any(windows, target_os = "macos"))]
 fn run(program: &str, args: &[&str]) -> Option<String> {
     let mut cmd = std::process::Command::new(program);
@@ -484,7 +448,7 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd.creation_flags(0x0800_0000);
     }
     let out = cmd.output().ok()?;
     out.status
@@ -515,8 +479,7 @@ fn xml_dirs(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Wine prefixes under `home`: `$WINEPREFIX`, `~/.wine`, winetricks', Bottles'
-/// (native and Flatpak) and Lutris' (`~/Games/*`). A prefix has a `system.reg`.
+/// Wine prefixes under `home` that contain a `system.reg`.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn wine_prefixes(home: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = std::env::var_os("WINEPREFIX")
@@ -540,8 +503,7 @@ fn wine_prefixes(home: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The NI and UVI folders that a Wine prefix registered or holds, as host
-/// paths. Like [`registered`], it keeps only folders that exist.
+/// The NI and UVI folders that a Wine prefix registered or holds, as host paths.
 #[cfg(all(unix, not(target_os = "macos")))]
 #[must_use]
 pub fn in_prefix(prefix: &Path) -> Vec<PathBuf> {
@@ -579,12 +541,7 @@ pub fn in_prefix(prefix: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Soundbank folders that UVI Workstation's or Falcon's prefs name: every
-/// absolute path in the text files under `dir`, up to 3 levels deep, that is
-/// a folder named like a soundbank folder or holding a `.ufs`. `prefix` maps
-/// Windows paths in a Wine prefix to host paths.
-// ponytail: a path scrape, not a parser. UVI's pref formats are
-// undocumented. Parse them properly once one is known.
+/// Soundbank folders scraped from UVI Workstation/Falcon preference files.
 fn uvi_pref_dirs(dir: &Path, prefix: Option<&Path>) -> Vec<PathBuf> {
     let mut texts = Vec::new();
     let mut stack = vec![(dir.to_path_buf(), 0)];
@@ -626,76 +583,63 @@ fn uvi_pref_dirs(dir: &Path, prefix: Option<&Path>) -> Vec<PathBuf> {
 pub fn reg_query(text: &str) -> Vec<String> {
     text.lines()
         .filter_map(|l| {
-            let l = l.trim();
-            let rest = l.strip_prefix("ContentDir")?.trim_start();
+            let rest = l.trim().strip_prefix("ContentDir")?.trim_start();
             let value = rest.strip_prefix("REG_SZ")?.trim();
             (!value.is_empty()).then(|| value.to_owned())
         })
         .collect()
 }
 
-/// `ContentDir` values in the Native Instruments keys of a Wine `.reg` file
-/// (`system.reg`, `user.reg`), with `\\` unescaped.
+fn reg_section_values<'a>(text: &'a str, section: &str, prefix: &str) -> Vec<&'a str> {
+    let mut active = false;
+    let mut out = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            active = line.to_ascii_lowercase().contains(section);
+        } else if active && let Some(value) = line.strip_prefix(prefix) {
+            out.push(value);
+        }
+    }
+    out
+}
+
+/// `ContentDir` values in the Native Instruments keys of a Wine `.reg` file.
 #[must_use]
 pub fn reg_file(text: &str) -> Vec<String> {
-    let mut ni = false;
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            ni = line.to_ascii_lowercase().contains("native instruments");
-        } else if ni {
-            let Some(value) = line.strip_prefix("\"ContentDir\"=\"") else {
-                continue;
-            };
-            let value = value.strip_suffix('"').unwrap_or(value);
-            out.push(value.replace("\\\\", "\\"));
-        }
-    }
-    out
+    reg_section_values(text, "native instruments", "\"ContentDir\"=\"")
+        .into_iter()
+        .map(|v| v.strip_suffix('"').unwrap_or(v).replace("\\\\", "\\"))
+        .collect()
 }
 
-/// The soundbank folders UVI Workstation and Falcon search, from the
-/// `SoundBanksFolders` values (`<SearchPaths><folder path="…"/>`) under
-/// `com.uvisoundsource` in a Wine `.reg` file, unescaped.
+/// UVI `SoundBanksFolders` paths under `com.uvisoundsource` in a Wine `.reg` file.
 #[must_use]
 pub fn uvi_reg_file(text: &str) -> Vec<String> {
-    let mut uvi = false;
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            uvi = line.to_ascii_lowercase().contains("com.uvisoundsource");
-        } else if uvi && let Some(value) = line.strip_prefix("\"SoundBanksFolders\"=") {
-            out.extend(uvi_soundbank_folders(
-                &value.replace("\\\"", "\"").replace("\\\\", "\\"),
-            ));
-        }
-    }
-    out
+    reg_section_values(text, "com.uvisoundsource", "\"SoundBanksFolders\"=")
+        .into_iter()
+        .flat_map(|v| uvi_soundbank_folders(&v.replace("\\\"", "\"").replace("\\\\", "\\")))
+        .collect()
 }
 
-/// The `path` of each `<folder>` in a UVI `SoundBanksFolders` value, as
-/// `reg query` prints it or as the `.reg` file holds it once unescaped.
-#[must_use]
-pub fn uvi_soundbank_folders(text: &str) -> Vec<String> {
-    text.split("<folder path=\"")
+fn xml_extract(text: &str, open: &str, close: &str) -> Vec<String> {
+    text.split(open)
         .skip(1)
-        .filter_map(|s| s.split_once('"'))
-        .map(|(v, _)| unescape(v.trim()))
+        .filter_map(|s| s.split_once(close))
+        .map(|(v, _)| unescape_xml(v.trim()))
         .filter(|v| !v.is_empty())
         .collect()
+}
+
+/// The `path` of each `<folder>` in a UVI `SoundBanksFolders` value.
+#[must_use]
+pub fn uvi_soundbank_folders(text: &str) -> Vec<String> {
+    xml_extract(text, "<folder path=\"", "\"")
 }
 
 /// Every `<ContentDir>` value in a Service Center XML.
 #[must_use]
 pub fn service_center_xml(text: &str) -> Vec<String> {
-    text.split("<ContentDir>")
-        .skip(1)
-        .filter_map(|s| s.split_once("</ContentDir>"))
-        .map(|(v, _)| unescape(v.trim()))
-        .filter(|v| !v.is_empty())
-        .collect()
+    xml_extract(text, "<ContentDir>", "</ContentDir>")
 }
 
 /// The `ContentDir` `<string>` values in an XML plist.
@@ -705,22 +649,12 @@ pub fn plist_dirs(text: &str) -> Vec<String> {
         .skip(1)
         .filter_map(|s| {
             let s = s.trim_start().strip_prefix("<string>")?;
-            Some(unescape(s.split_once("</string>")?.0.trim()))
+            Some(unescape_xml(s.split_once("</string>")?.0.trim()))
         })
         .collect()
 }
 
-fn unescape(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&apos;", "'")
-        .replace("&quot;", "\"")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-}
-
-/// A Mac path as NI writes it: POSIX as it is, or HFS (`Macintosh
-/// HD:Users:Shared:Lib:`) as both `/Volumes/<vol>/…` and `/…`, because the
-/// boot volume's name is not known here.
+/// A Mac path as NI writes it: POSIX as-is, or HFS as both `/Volumes/<vol>/…` and `/…`.
 #[must_use]
 pub fn hfs_path(s: &str) -> Vec<PathBuf> {
     if s.starts_with('/') || !s.contains(':') {
@@ -737,8 +671,7 @@ pub fn hfs_path(s: &str) -> Vec<PathBuf> {
     ]
 }
 
-/// A Windows path inside the Wine prefix `prefix`, as a host path. `Z:` is
-/// `/`, `C:` is `drive_c`, and any other drive goes through `dosdevices`.
+/// A Windows path inside Wine `prefix`, as a host path.
 #[must_use]
 pub fn wine_path(prefix: &Path, win: &str) -> PathBuf {
     let win = win.replace('\\', "/");
@@ -759,16 +692,14 @@ pub fn wine_path(prefix: &Path, win: &str) -> PathBuf {
     }
 }
 
-/// Absolute paths in free text: POSIX (`/…`) or Windows (`X:\…`, `X:/…`),
-/// cut at quotes, angle brackets, `=` and line ends.
+/// Absolute POSIX or Windows paths in free text.
 #[must_use]
 pub fn paths_in(text: &str) -> Vec<String> {
     text.split(['"', '<', '>', '=', '\n', '\r', '\t', '\0'])
         .map(str::trim)
         .filter(|t| {
-            let b = t.as_bytes();
             (t.starts_with('/') && t.len() > 1)
-                || matches!(b, [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic())
+                || matches!(t.as_bytes(), [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic())
         })
         .map(|t| t.trim_end_matches(['/', '\\']).to_owned())
         .collect()
@@ -777,8 +708,7 @@ pub fn paths_in(text: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 // Flatpak.
 
-/// The Flatpak app id KONTRA runs inside, if any: `$FLATPAK_ID`, otherwise
-/// `/.flatpak-info`.
+/// The Flatpak app id KONTRA runs inside, if any.
 #[must_use]
 pub fn flatpak_app() -> Option<String> {
     std::env::var("FLATPAK_ID")
@@ -791,8 +721,7 @@ pub fn flatpak_app() -> Option<String> {
 #[must_use]
 pub fn flatpak_id(info: &str) -> Option<String> {
     let mut app = false;
-    for line in info.lines() {
-        let line = line.trim();
+    for line in info.lines().map(str::trim) {
         if line.starts_with('[') {
             app = line == "[Application]";
         } else if app && let Some(name) = line.strip_prefix("name=") {
@@ -819,9 +748,7 @@ pub fn flatpak_hint(path: &Path, app: &str) -> String {
 // ---------------------------------------------------------------------------
 // Putting it together.
 
-/// The roots found without asking: registrations and default folders, plus
-/// a shallow walk of home and the mounted volumes. The walk lists at most
-/// 3 levels, for at most 1.5 s or 40 000 folders.
+/// Roots found without asking: registrations + shallow walk (depth 3, 1.5s, 40k folders).
 #[must_use]
 pub fn quick(progress: &Progress) -> Vec<Root> {
     let starts = starts();
@@ -830,8 +757,7 @@ pub fn quick(progress: &Progress) -> Vec<Root> {
         deadline: Some(Instant::now() + std::time::Duration::from_millis(1500)),
         folders: Some(40_000),
     };
-    let found = Progress::default();
-    let hits = walk(&starts, limits, &found);
+    let hits = walk(&starts, limits, &Progress::default());
     if progress.canceled() {
         return Vec::new();
     }
@@ -844,23 +770,17 @@ pub fn quick(progress: &Progress) -> Vec<Root> {
         })
         .collect();
     roots.extend(group(&hits, &starts));
-    roots.sort_by(|a, b| a.path.cmp(&b.path));
-    roots.dedup_by(|a, b| a.path == b.path);
-    nest(roots, &[])
+    finalize_roots(roots)
 }
 
 /// The whole machine, walked with no limit; cancel it through `progress`.
 #[must_use]
 pub fn machine(progress: &Progress) -> Vec<Root> {
     let starts = starts();
-    let hits = walk(&starts, Limits::default(), progress);
-    group(&hits, &starts)
+    group(&walk(&starts, Limits::default(), progress), &starts)
 }
 
-/// The player's `user` roots, then `auto` roots that are not hidden and not
-/// already covered by another root; each folder once, by its canonical path
-/// (this session's discovery and the saved one can both list it, or name it
-/// through a link).
+/// Merges `user` and non-hidden `auto` roots, deduplicated by canonical path.
 #[must_use]
 pub fn merge(user: &[Root], auto: &[Root], hidden: &[PathBuf]) -> Vec<Root> {
     let auto: Vec<Root> = auto

@@ -19,6 +19,8 @@ pub struct Chain {
     pub filters: Box<[Stage]>,
     /// Per stage, whether it is heard ([`sounds`]).
     pub on: Box<[bool]>,
+    /// Bitmask of active (`on[i] == true`) stages in `0..64` for O(1) bypass skipping.
+    active_mask: u64,
     /// One group's spare chain, never shared and without twins: the group
     /// takes it once a write moves its inserts off its shared chain's, and
     /// the engine points it at the group's bus.
@@ -41,6 +43,7 @@ pub struct Chain {
 
 impl Chain {
     /// The group whose own chain this is, if any.
+    #[inline]
     pub fn owner(&self) -> Option<usize> {
         self.group.as_ref().map(|(g, _)| *g).or(self.graph_group)
     }
@@ -55,10 +58,13 @@ impl Chain {
             .iter()
             .filter_map(|(_, e)| live_stage(&e.kind, rate))
             .collect();
+        let on: Box<[bool]> = sections.iter().map(|(_, e)| sounds(e)).collect();
+        let active_mask = pack_active_mask(&on);
         Self {
             bus,
             filters,
-            on: sections.iter().map(|(_, e)| sounds(e)).collect(),
+            on,
+            active_mask,
             sections,
             private: false,
             group,
@@ -71,14 +77,44 @@ impl Chain {
     }
 
     /// Runs the heard stages on the first `len` frames of its mix.
+    #[inline]
     pub fn run(&mut self, len: usize) {
+        if len == 0 {
+            return;
+        }
         let Some(io) = self.mix.get_mut(..len) else {
             return;
         };
-        for (stage, _) in self.filters.iter_mut().zip(&self.on).filter(|(_, on)| **on) {
-            stage.process(io);
+        if self.filters.len() <= 64 {
+            let mut mask = self.active_mask;
+            if mask == 0 {
+                self.ringing = false;
+                return;
+            }
+            if !self.ringing && chain_is_silent(io) {
+                return;
+            }
+            let mut ringing = false;
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Some(stage) = self.filters.get_mut(idx) {
+                    stage.process(io);
+                    ringing |= !stage.is_silent();
+                }
+            }
+            self.ringing = ringing;
+        } else {
+            if !self.ringing && chain_is_silent(io) {
+                return;
+            }
+            let mut ringing = false;
+            for (stage, _) in self.filters.iter_mut().zip(&self.on).filter(|(_, on)| **on) {
+                stage.process(io);
+                ringing |= !stage.is_silent();
+            }
+            self.ringing = ringing;
         }
-        self.ringing = !self.filters.iter().all(Stage::is_silent);
     }
 
     /// Whether `inserts` hold what this chain runs.
@@ -112,7 +148,37 @@ impl Chain {
                 }
             }
         }
+        self.active_mask = pack_active_mask(&self.on);
     }
+}
+
+#[inline]
+fn pack_active_mask(on: &[bool]) -> u64 {
+    let mut mask = 0u64;
+    for (i, &active) in on.iter().take(64).enumerate() {
+        if active {
+            mask |= 1u64 << i;
+        }
+    }
+    mask
+}
+
+const CHAIN_SILENT_BITS: u32 = 1e-7_f32.to_bits();
+
+#[inline]
+fn chain_is_silent(io: &[[f32; 2]]) -> bool {
+    let (chunks, rem) = io.as_flattened().as_chunks::<8>();
+    for c in chunks {
+        let mut max_bits = 0u32;
+        for &x in c {
+            max_bits = max_bits.max(x.to_bits() & 0x7FFF_FFFF);
+        }
+        if max_bits >= CHAIN_SILENT_BITS {
+            return false;
+        }
+    }
+    rem.iter()
+        .all(|&x| (x.to_bits() & 0x7FFF_FFFF) < CHAIN_SILENT_BITS)
 }
 
 /// Chain `c`, or its twin on `bus` when a script moved the group there. A

@@ -8,13 +8,14 @@ use kontra_ui::app::{
 };
 
 const TABS: [Tab; 3] = [Tab::Rack, Tab::Mixer, Tab::Report];
-const PART_TABS: [PartTab; 6] = [
+const PART_TABS: [PartTab; 7] = [
     PartTab::Interface,
     PartTab::Articulations,
     PartTab::Mapping,
     PartTab::Sound,
     PartTab::Info,
     PartTab::Scripts,
+    PartTab::Editor,
 ];
 const FORMATS: [Format; 2] = [Format::Kontakt, Format::Uvi];
 const SHELVES: [Shelf; 3] = [Shelf::All, Shelf::Favorites, Shelf::Recent];

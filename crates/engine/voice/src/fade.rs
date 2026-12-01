@@ -21,6 +21,7 @@ pub enum FadeCurve {
 }
 
 impl FadeCurve {
+    #[inline]
     #[must_use]
     pub fn at(self, t: f32) -> f32 {
         use std::f32::consts::{FRAC_PI_2, PI};
@@ -30,7 +31,10 @@ impl FadeCurve {
             Self::QuarterSine => (FRAC_PI_2 * t).sin(),
             Self::HalfCosine => 0.5 * (1.0 - (PI * t).cos()),
             Self::Square => t * t,
-            Self::InverseSquare => 1.0 - (1.0 - t) * (1.0 - t),
+            Self::InverseSquare => {
+                let u = 1.0 - t;
+                1.0 - u * u
+            }
         }
     }
 }
@@ -52,6 +56,7 @@ pub(crate) struct Fade {
     level: f32,
     from: f32,
     to: f32,
+    inv_frames: f32,
     frames: u32,
     left: u32,
     stop: bool,
@@ -64,6 +69,7 @@ impl Fade {
         level: 1.0,
         from: 1.0,
         to: 1.0,
+        inv_frames: 0.0,
         frames: 0,
         left: 0,
         stop: false,
@@ -100,6 +106,7 @@ impl Fade {
                 level: 0.0,
                 from: 0.0,
                 to: 0.0,
+                inv_frames: 1.0,
                 frames: 1,
                 left: 1,
                 stop: true,
@@ -116,6 +123,7 @@ impl Fade {
         *self = Self {
             from,
             to,
+            inv_frames: 1.0 / frames as f32,
             frames,
             left: frames,
             stop,
@@ -124,30 +132,38 @@ impl Fade {
         };
     }
 
+    #[inline(always)]
     pub(crate) fn level(&self) -> f32 {
         self.level
     }
 
     /// The gain for the next frame.
+    #[inline(always)]
     pub(crate) fn next(&mut self) -> f32 {
         if self.left > 0 {
             self.left -= 1;
-            let t = (self.frames - self.left) as f32 / self.frames as f32;
-            self.level = match self.left {
-                0 => self.to,
-                _ if self.to >= self.from => self.from + (self.to - self.from) * self.curve.at(t),
-                _ => self.to + (self.from - self.to) * self.curve.at(1.0 - t),
-            };
+            if self.left == 0 {
+                self.level = self.to;
+            } else {
+                let t = (self.frames - self.left) as f32 * self.inv_frames;
+                self.level = if self.to >= self.from {
+                    self.from + (self.to - self.from) * self.curve.at(t)
+                } else {
+                    self.to + (self.from - self.to) * self.curve.at(1.0 - t)
+                };
+            }
         }
         self.level
     }
 
-    /// Whether a stopping fade has reached silence.
     /// No ramp in flight: each frame returns the same level.
+    #[inline(always)]
     pub(crate) fn settled(&self) -> bool {
         self.left == 0
     }
 
+    /// Whether a stopping fade has reached silence.
+    #[inline(always)]
     pub(crate) fn ended(&self) -> bool {
         self.stop && self.left == 0
     }

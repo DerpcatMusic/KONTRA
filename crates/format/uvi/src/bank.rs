@@ -1,6 +1,4 @@
-//! A UFS bank opened for reading: its programs, its members and the samples
-//! programs name, plus a disk-backed library adapter for standalone `.uvip`
-//! files. Audio header probing delegates to [`kontra_format::header`].
+//! A UFS bank opened for reading plus a disk-backed library adapter for standalone `.uvip` files.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -8,7 +6,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
+use kontra_format::header::AudioHeader;
 use kontra_format::io::{ReadAt, TransformedReader};
 pub(crate) use kontra_format::paths::normalize_virtual_path as normalize;
 use kontra_format::paths::{
@@ -21,20 +20,57 @@ use uvi_file::access::Namespaces;
 use uvi_file::ufs::{Directory, Member, NeedsMetadataNamespace, Protection, Ufs};
 
 use crate::Error;
-use crate::program::Sampled;
+use crate::program::{Library, Sampled};
 
-/// UVI keys member bytes in 512-byte blocks (uvi-file's `transform_blocks`).
 const BLOCK: u32 = 512;
-
-/// Audio extensions tried when a program references a `.wav` that is stored as
-/// `.flac`/`.aiff`/`.ogg` inside the bank or on disk.
 const AUDIO_EXTS: &[&str] = &["wav", "flac", "aif", "aiff", "ogg"];
 
 fn is_audio(path: &str) -> bool {
-    path.rsplit_once('.').is_some_and(|(_, ext)| {
-        AUDIO_EXTS
-            .iter()
-            .any(|audio| ext.eq_ignore_ascii_case(audio))
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| AUDIO_EXTS.iter().any(|a| ext.eq_ignore_ascii_case(a)))
+}
+
+fn split_ref(reference: &str) -> Option<(bool, String)> {
+    let normalized = normalize_separators(reference);
+    let (rooted, cleaned) = match normalized
+        .strip_prefix("$/")
+        .or_else(|| normalized.strip_prefix('$'))
+    {
+        Some(rest) => (true, rest.trim_start_matches('/')),
+        None => (
+            normalized.starts_with('/'),
+            normalized.trim_start_matches('/'),
+        ),
+    };
+    (!cleaned.is_empty()).then(|| (rooted, cleaned.to_owned()))
+}
+
+fn build_sampled(
+    name: String,
+    file: PathBuf,
+    offset: u64,
+    len: Option<u64>,
+    keystream: Option<ir::Keystream>,
+    hdr: AudioHeader,
+) -> std::result::Result<Sampled, &'static str> {
+    let channels = u8::try_from(hdr.channels).map_err(|_| "channel count exceeds 255")?;
+    if hdr.frames == 0 {
+        return Err("sample has no frames");
+    }
+    let loops = hdr.loops.into_iter().map(|l| l.to_ir_loop(false)).collect();
+    Ok(Sampled {
+        sample: ir::Sample {
+            name,
+            file,
+            offset,
+            len,
+            channels,
+            frames: hdr.frames,
+            rate: hdr.sample_rate,
+            keystream,
+            raw: None,
+        },
+        loops,
     })
 }
 
@@ -70,9 +106,7 @@ pub(crate) struct Bank {
     ufs: Ufs,
     directory: Directory,
     content_key: Option<u64>,
-    /// Lower-case member path to its index in the directory.
     by_path: HashMap<String, usize>,
-    /// Lower-case member name to its indices in the directory.
     by_name: HashMap<String, Vec<usize>>,
 }
 
@@ -143,27 +177,20 @@ impl Bank {
         })
     }
 
-    /// Fast, metadata-only protection inspection of a `.ufs` bank. Never runs
-    /// key recovery or bypasses DRM; reports locked/unsupported banks honestly.
     pub(crate) fn inspect_protection(path: &Path) -> std::result::Result<ProtectionStatus, Error> {
         let ufs = Ufs::open(path).map_err(|e| Error::new(path, "bank", format!("{e:#}")))?;
-        let directory = match ufs.decode_directory(&Namespaces::native().metadata) {
-            Ok(dir) => dir,
-            Err(err) => {
-                if err.chain().any(|c| c.is::<NeedsMetadataNamespace>()) {
-                    return Ok(ProtectionStatus::protected(
-                        ProtectionSystem::PaceIlok,
-                        "UFS directory metadata is encrypted",
-                    ));
-                }
-                return Err(Error::new(path, "bank", format!("{err:#}")));
+        match ufs.decode_directory(&Namespaces::native().metadata) {
+            Ok(dir) => Ok(directory_protection(path, &dir.files)),
+            Err(err) if err.chain().any(|c| c.is::<NeedsMetadataNamespace>()) => {
+                Ok(ProtectionStatus::protected(
+                    ProtectionSystem::PaceIlok,
+                    "UFS directory metadata is encrypted",
+                ))
             }
-        };
-        Ok(directory_protection(path, &directory.files))
+            Err(err) => Err(Error::new(path, "bank", format!("{err:#}"))),
+        }
     }
 
-    /// The program at `member` (a path inside the bank; empty: the first
-    /// program), as the path it has in the bank and its clear XML.
     pub(crate) fn program_text(&self, member: &str) -> Result<(String, String)> {
         let found = if member.is_empty() {
             self.programs().into_iter().next()
@@ -180,23 +207,17 @@ impl Bank {
         Ok((member.path.clone().unwrap_or_default(), text))
     }
 
-    /// The program paths of the bank at `path`, sorted, from its directory
-    /// alone: no content key is recovered, so listing a protected bank costs
-    /// what listing a clear one does.
     pub(crate) fn program_paths(path: &Path) -> std::result::Result<Vec<String>, Error> {
         Ok(Self::list_programs(path, false)?.0)
     }
 
-    /// Fast read-only check for whether a verified content key is already
-    /// cached for `path` (checking both `path` and its canonical target).
     pub(crate) fn has_cached_key(path: &Path) -> bool {
-        if crate::keys::has_cached_key(path) {
-            return true;
-        }
-        path.canonicalize()
-            .ok()
-            .filter(|canon| canon.as_path() != path)
-            .is_some_and(|canon| crate::keys::has_cached_key(&canon))
+        crate::keys::has_cached_key(path)
+            || path
+                .canonicalize()
+                .ok()
+                .filter(|canon| canon.as_path() != path)
+                .is_some_and(|canon| crate::keys::has_cached_key(&canon))
     }
 
     pub(crate) fn list_programs(
@@ -208,7 +229,7 @@ impl Bank {
         let files = match ufs.list_members(namespace, |n| !is_audio(n)) {
             Ok(files) => files,
             Err(_) => {
-                (ufs.decode_directory(namespace))
+                ufs.decode_directory(namespace)
                     .map_err(|e| classify_directory_error(path, e))?
                     .files
             }
@@ -218,12 +239,47 @@ impl Bank {
         } else {
             ProtectionStatus::Open
         };
-        let mut paths: Vec<String> = (files.into_iter())
+        let mut paths: Vec<String> = files
+            .into_iter()
             .filter_map(|m| m.path)
             .filter(|p| p.to_ascii_lowercase().ends_with(".uvip"))
             .collect();
         paths.sort();
         Ok((paths, protection))
+    }
+
+    pub(crate) fn resource(&self, path: &str) -> Option<Vec<u8>> {
+        let normalized = normalize_virtual_path(path);
+        let found = self.lookup(&normalized).or_else(|| {
+            let name = normalized.rsplit('/').next()?.to_ascii_lowercase();
+            match self.by_name.get(&name).map(Vec::as_slice) {
+                Some([only]) => Some(*only),
+                _ => None,
+            }
+        })?;
+        self.read(self.directory.files.get(found)?).ok()
+    }
+
+    pub(crate) fn cover(&self) -> Option<Vec<u8>> {
+        let mut pictures: Vec<(usize, &Member)> = self
+            .directory
+            .files
+            .iter()
+            .filter_map(|m| Some((picture_rank(m.path.as_deref()?)?, m)))
+            .collect();
+        pictures.sort_by_key(|(rank, m)| (*rank, std::cmp::Reverse(m.size)));
+        let (named, rest): (Vec<_>, Vec<_>) = pictures.into_iter().partition(|(r, _)| *r < STILL);
+        named
+            .into_iter()
+            .find_map(|(_, m)| self.read(m).ok())
+            .or_else(|| {
+                rest.into_iter()
+                    .take(8)
+                    .filter_map(|(_, m)| self.read(m).ok())
+                    .find(|b| {
+                        png_size(b).is_some_and(|(w, h)| w >= 300 && w * 3 >= h && h * 4 >= w)
+                    })
+            })
     }
 
     fn programs(&self) -> Vec<usize> {
@@ -241,31 +297,14 @@ impl Bank {
             .read_member(member, self.directory.metadata_key, self.content_key)
     }
 
-    /// The sample a program names, relative to the program's folder: exact
-    /// member path first, then alternate audio extensions across all candidate
-    /// roots, then unique or trailing-component-disambiguated basename lookup
-    /// (banks frequently keep `.wav` names over `.flac` members).
     fn resolve(&self, program_dir: &str, reference: &str) -> Option<usize> {
-        let normalized = normalize_separators(reference);
-        let (bank_rooted, cleaned) = match normalized
-            .strip_prefix("$/")
-            .or_else(|| normalized.strip_prefix('$'))
-        {
-            Some(rest) => (true, rest.trim_start_matches('/')),
-            None => (
-                normalized.starts_with('/'),
-                normalized.trim_start_matches('/'),
-            ),
-        };
-        if cleaned.is_empty() {
-            return None;
-        }
+        let (bank_rooted, cleaned) = split_ref(reference)?;
         let roots = if bank_rooted || program_dir.is_empty() {
             [
-                cleaned.to_owned(),
+                cleaned.clone(),
                 format!("Samples/{cleaned}"),
                 if program_dir.is_empty() {
-                    cleaned.to_owned()
+                    cleaned.clone()
                 } else {
                     format!("{program_dir}/{cleaned}")
                 },
@@ -273,7 +312,7 @@ impl Bank {
         } else {
             [
                 format!("{program_dir}/{cleaned}"),
-                cleaned.to_owned(),
+                cleaned.clone(),
                 format!("Samples/{cleaned}"),
             ]
         };
@@ -289,7 +328,7 @@ impl Bank {
         }) {
             return Some(index);
         }
-        let name = normalize_virtual_path(cleaned);
+        let name = normalize_virtual_path(&cleaned);
         let base = name
             .rsplit('/')
             .next()
@@ -344,6 +383,27 @@ impl Bank {
         }
         None
     }
+
+    fn open_sample(&self, member: &Member) -> Result<Sampled> {
+        let (offset, size, key) =
+            self.ufs
+                .locate(member, self.directory.metadata_key, self.content_key)?;
+        let keystream = key.map(|key| block_keystream(key, offset, BLOCK));
+        let reader = TransformedReader::new(
+            UfsMemberReader {
+                ufs: &self.ufs,
+                offset,
+                size,
+            },
+            offset,
+            keystream.as_ref(),
+        );
+        let hdr = kontra_format::header::probe_read_at(&reader, size)
+            .context("sample format: unsupported or malformed audio header")?;
+        let name = member.path.clone().unwrap_or_else(|| member.name.clone());
+        build_sampled(name, self.path.clone(), offset, Some(size), keystream, hdr)
+            .map_err(|msg| anyhow::anyhow!("{msg}"))
+    }
 }
 
 fn classify_directory_error(path: &Path, err: anyhow::Error) -> Error {
@@ -389,46 +449,6 @@ fn directory_protection(path: &Path, files: &[Member]) -> ProtectionStatus {
     }
 }
 
-impl Bank {
-    /// The member a script's picture path names: `./` and `../` lead up
-    /// from the script's folder, so the normalized path first, then the
-    /// member name if it is unique.
-    pub(crate) fn resource(&self, path: &str) -> Option<Vec<u8>> {
-        let normalized = normalize_virtual_path(path);
-        let found = self.lookup(&normalized).or_else(|| {
-            let name = normalized.rsplit('/').next()?.to_ascii_lowercase();
-            match self.by_name.get(&name).map(Vec::as_slice) {
-                Some([only]) => Some(*only),
-                _ => None,
-            }
-        })?;
-        self.read(self.directory.files.get(found)?).ok()
-    }
-}
-
-impl Bank {
-    /// The bank's cover: its own cover or splash picture, else its
-    /// interface's background, else its largest still picture (not a
-    /// control strip); the larger variant (`@2x`) first.
-    pub(crate) fn cover(&self) -> Option<Vec<u8>> {
-        let mut pictures: Vec<(usize, &Member)> = (self.directory.files.iter())
-            .filter_map(|m| Some((picture_rank(m.path.as_deref()?)?, m)))
-            .collect();
-        pictures.sort_by_key(|(rank, m)| (*rank, std::cmp::Reverse(m.size)));
-        let (named, rest): (Vec<_>, Vec<_>) = pictures.into_iter().partition(|(r, _)| *r < STILL);
-        let named = named.into_iter().find_map(|(_, m)| self.read(m).ok());
-        // ponytail: reads the largest few whole to see their size; a header
-        // read if a bank's pictures are huge.
-        named.or_else(|| {
-            (rest.into_iter().take(8))
-                .filter_map(|(_, m)| self.read(m).ok())
-                .find(|b| png_size(b).is_some_and(|(w, h)| w >= 300 && w * 3 >= h && h * 4 >= w))
-        })
-    }
-}
-
-/// Where a picture member stands as a bank's cover, best first; `STILL`
-/// and after are unnamed pictures, tried by their shape.
 const STILL: usize = 4;
 
 fn picture_rank(path: &str) -> Option<usize> {
@@ -451,14 +471,13 @@ fn picture_rank(path: &str) -> Option<usize> {
     Some(named + big * usize::from(named < STILL))
 }
 
-/// A PNG's width and height from its header.
 fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
     let be = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
     (bytes.get(..8) == Some(b"\x89PNG\r\n\x1a\n")).then_some(())?;
     Some((be(16)?, be(20)?))
 }
 
-impl crate::program::Library for Bank {
+impl Library for Bank {
     fn modules(&self) -> Vec<(String, Vec<u8>)> {
         self.directory
             .files
@@ -469,9 +488,6 @@ impl crate::program::Library for Bank {
             .collect()
     }
 
-    /// Small data members, each checked by its size against what is left
-    /// of `TOTAL_LIMIT` before it is read; one the budget leaves out is
-    /// listed with no bytes. A member over `FILE_LIMIT` is no script's data.
     fn data(&self) -> Vec<(String, Option<Vec<u8>>)> {
         use crate::program::files::{FILE_LIMIT, TOTAL_LIMIT, may_be_data};
         let mut out = Vec::new();
@@ -485,8 +501,10 @@ impl crate::program::Library for Bank {
             else {
                 continue;
             };
-            let bytes = (size <= left).then(|| self.read(m).ok()).flatten();
-            let bytes = bytes.filter(|b| b.len() <= FILE_LIMIT.min(left));
+            let bytes = (size <= left)
+                .then(|| self.read(m).ok())
+                .flatten()
+                .filter(|b| b.len() <= FILE_LIMIT.min(left));
             left -= bytes.as_ref().map_or(0, Vec::len);
             out.push((path.clone(), bytes));
         }
@@ -517,7 +535,10 @@ impl crate::program::Library for Bank {
     fn audio_under(&self, folder: &str) -> Vec<String> {
         let norm = normalize_virtual_path(folder).to_ascii_lowercase();
         let prefix = (!norm.is_empty()).then(|| format!("{norm}/"));
-        (self.directory.files.iter().filter_map(|m| m.path.clone()))
+        self.directory
+            .files
+            .iter()
+            .filter_map(|m| m.path.clone())
             .filter(|p| {
                 is_audio(p)
                     && prefix
@@ -528,43 +549,7 @@ impl crate::program::Library for Bank {
     }
 }
 
-impl Bank {
-    fn open_sample(&self, member: &Member) -> Result<Sampled> {
-        let (offset, size, key) =
-            self.ufs
-                .locate(member, self.directory.metadata_key, self.content_key)?;
-        let keystream = key.map(|key| block_keystream(key, offset, BLOCK));
-        let reader = TransformedReader::new(
-            UfsMemberReader {
-                ufs: &self.ufs,
-                offset,
-                size,
-            },
-            offset,
-            keystream.as_ref(),
-        );
-        let hdr = kontra_format::header::probe_read_at(&reader, size)
-            .context("sample format: unsupported or malformed audio header")?;
-        let channels = u8::try_from(hdr.channels).context("sample channel count exceeds 255")?;
-        ensure!(hdr.frames > 0, "sample has no frames");
-        let loops = hdr.loops.into_iter().map(|l| l.to_ir_loop(false)).collect();
-        let sample = ir::Sample {
-            name: member.path.clone().unwrap_or_else(|| member.name.clone()),
-            file: self.path.clone(),
-            offset,
-            len: Some(size),
-            channels,
-            frames: hdr.frames,
-            rate: hdr.sample_rate,
-            keystream,
-            raw: None,
-        };
-        Ok(Sampled { sample, loops })
-    }
-}
-
-/// Disk-backed [`crate::program::Library`] for standalone unpacked `.uvip`
-/// files living outside a `.ufs` bank.
+/// Disk-backed [`Library`] for standalone unpacked `.uvip` files.
 pub(crate) struct DiskLibrary {
     root: PathBuf,
     program_dir: PathBuf,
@@ -586,27 +571,19 @@ impl DiskLibrary {
     }
 
     fn resolve_file(&self, reference: &str) -> Option<PathBuf> {
-        let norm = normalize_separators(reference);
-        let cleaned = norm
-            .strip_prefix("$/")
-            .or_else(|| norm.strip_prefix('$'))
-            .unwrap_or(&norm)
-            .trim_start_matches('/');
-        if cleaned.is_empty() {
-            return None;
-        }
+        let (rooted, cleaned) = split_ref(reference)?;
         let mut cache = self.dir_cache.borrow_mut();
         let root = self.root.canonicalize().ok()?;
-        let candidates = if norm.starts_with(['$', '/']) {
+        let candidates = if rooted {
             [
-                (&self.root, cleaned.to_owned()),
+                (&self.root, cleaned.clone()),
                 (&self.root, format!("Samples/{cleaned}")),
-                (&self.program_dir, cleaned.to_owned()),
+                (&self.program_dir, cleaned),
             ]
         } else {
             [
-                (&self.program_dir, cleaned.to_owned()),
-                (&self.root, cleaned.to_owned()),
+                (&self.program_dir, cleaned.clone()),
+                (&self.root, cleaned.clone()),
                 (&self.root, format!("Samples/{cleaned}")),
             ]
         };
@@ -627,15 +604,17 @@ impl DiskLibrary {
             resolve_case_insensitive_bounded(base, &self.root, rel, Some(&mut cache))
                 .and_then(contained_file)
         };
-        if let Some(found) = candidates.iter().find_map(|(b, r)| resolve(b, r)) {
-            return Some(found);
-        }
-        candidates.iter().find_map(|(base, rel)| {
-            let (stem, _) = rel.rsplit_once('.')?;
-            AUDIO_EXTS
-                .iter()
-                .find_map(|ext| resolve(base, &format!("{stem}.{ext}")))
-        })
+        candidates
+            .iter()
+            .find_map(|(b, r)| resolve(b, r))
+            .or_else(|| {
+                candidates.iter().find_map(|(base, rel)| {
+                    let (stem, _) = rel.rsplit_once('.')?;
+                    AUDIO_EXTS
+                        .iter()
+                        .find_map(|ext| resolve(base, &format!("{stem}.{ext}")))
+                })
+            })
     }
 }
 
@@ -657,7 +636,7 @@ fn find_disk_root(start: &Path) -> PathBuf {
         .map_or_else(|| start.to_path_buf(), Path::to_path_buf)
 }
 
-impl crate::program::Library for DiskLibrary {
+impl Library for DiskLibrary {
     fn modules(&self) -> Vec<(String, Vec<u8>)> {
         let mut out = Vec::new();
         walk_disk(&self.root, &self.root, &mut |rel, path| {
@@ -676,26 +655,8 @@ impl crate::program::Library for DiskLibrary {
             .ok_or_else(|| format!("{reference}: not found on disk"))?;
         let hdr =
             kontra_format::header::probe_header(&file).map_err(|e| format!("{reference}: {e}"))?;
-        let channels = u8::try_from(hdr.channels)
-            .map_err(|_| format!("{reference}: channel count exceeds 255"))?;
-        if hdr.frames == 0 {
-            return Err(format!("{reference}: sample has no frames"));
-        }
-        let loops = hdr.loops.into_iter().map(|l| l.to_ir_loop(false)).collect();
-        Ok(Sampled {
-            sample: ir::Sample {
-                name: reference.to_owned(),
-                file,
-                offset: 0,
-                len: None,
-                channels,
-                frames: hdr.frames,
-                rate: hdr.sample_rate,
-                keystream: None,
-                raw: None,
-            },
-            loops,
-        })
+        build_sampled(reference.to_owned(), file, 0, None, None, hdr)
+            .map_err(|msg| format!("{reference}: {msg}"))
     }
 
     fn path_of(&self, _program_dir: &str, reference: &str) -> Option<String> {
@@ -706,12 +667,10 @@ impl crate::program::Library for DiskLibrary {
     }
 
     fn audio_under(&self, folder: &str) -> Vec<String> {
-        // path_of supplies root-relative paths with their on-disk case.
         let Ok(root) = self.root.canonicalize() else {
             return Vec::new();
         };
         let dir = root.join(normalize_virtual_path(folder));
-        // The starting directory must also be inside the root and unaliased.
         if !dir.starts_with(&root) || dir.canonicalize().ok().as_deref() != Some(dir.as_path()) {
             return Vec::new();
         }
@@ -735,7 +694,6 @@ fn walk_disk(root: &Path, dir: &Path, visit: &mut impl FnMut(String, &Path)) {
         let Ok(kind) = entry.file_type() else {
             continue;
         };
-        // Do not follow file or directory symlinks during discovery.
         let path = entry.path();
         if kind.is_dir() {
             walk_disk(root, &path, visit);
@@ -747,7 +705,6 @@ fn walk_disk(root: &Path, dir: &Path, visit: &mut impl FnMut(String, &Path)) {
     }
 }
 
-/// Member indices of a bank's programs, by path.
 fn programs(directory: &Directory) -> Vec<usize> {
     let mut found: Vec<(&str, usize)> = directory
         .files
@@ -772,15 +729,22 @@ enum RuntimeSource {
     Disk(DiskLibrary),
 }
 
-/// Open UVI bank or disk library kept on the control thread for off-audio
-/// runtime `loadSample` and `loadMapping` execution.
+impl RuntimeSource {
+    fn as_library(&self) -> &dyn Library {
+        match self {
+            Self::Bank(b) => b.as_ref(),
+            Self::Disk(d) => d,
+        }
+    }
+}
+
+/// Open UVI bank or disk library kept on the control thread for off-audio runtime swaps.
 pub struct RuntimeLibrary {
     source: RuntimeSource,
     program_dir: String,
 }
 
 impl RuntimeLibrary {
-    /// Opens the UFS bank or standalone disk library backing `path`.
     #[must_use]
     pub fn open(path: &Path) -> Option<Self> {
         if let Some((bank_path, member)) = crate::split(path) {
@@ -810,28 +774,19 @@ impl RuntimeLibrary {
         })
     }
 
-    /// Resolves `reference` (relative to `script_dir`) and probes its audio header and loops.
-    ///
-    /// # Errors
-    /// When the sample is missing or has an unreadable audio header.
     pub fn sample(
         &self,
         script_dir: &str,
         reference: &str,
     ) -> std::result::Result<RuntimeSample, String> {
         let joined = join_script_ref(script_dir, reference);
-        let Sampled { sample, loops } = match &self.source {
-            RuntimeSource::Bank(b) => {
-                crate::program::Library::sample(b.as_ref(), &self.program_dir, &joined)?
-            }
-            RuntimeSource::Disk(d) => {
-                crate::program::Library::sample(d, &self.program_dir, &joined)?
-            }
-        };
+        let Sampled { sample, loops } = self
+            .source
+            .as_library()
+            .sample(&self.program_dir, &joined)?;
         Ok(RuntimeSample { sample, loops })
     }
 
-    /// Reads raw bytes of a mapping or data member at `reference`, returning `(base_dir, bytes)`.
     #[must_use]
     pub fn read_member(&self, script_dir: &str, reference: &str) -> Option<(String, Vec<u8>)> {
         let joined = join_script_ref(script_dir, reference);
@@ -859,14 +814,10 @@ impl RuntimeLibrary {
         }
     }
 
-    /// Lists audio members under `folder` (relative to `script_dir`).
     #[must_use]
     pub fn audio_under(&self, script_dir: &str, folder: &str) -> Vec<String> {
         let folder = normalize_virtual_path(&join_script_ref(script_dir, folder));
-        match &self.source {
-            RuntimeSource::Bank(b) => crate::program::Library::audio_under(b.as_ref(), &folder),
-            RuntimeSource::Disk(d) => crate::program::Library::audio_under(d, &folder),
-        }
+        self.source.as_library().audio_under(&folder)
     }
 }
 

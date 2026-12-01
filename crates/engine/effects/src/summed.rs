@@ -289,7 +289,7 @@ pub fn stages(sections: &[ir::EffectKind], rate: u32) -> Box<[Stage]> {
                 );
             }
             ir::EffectKind::Formant(f) => {
-                out.push(Stage::Formant(Box::new(Formant::new(vowels(*f), rate))));
+                out.push(Stage::Formant(Box::new(Formant::new(vowels(*f), rate))))
             }
             _ => {}
         }

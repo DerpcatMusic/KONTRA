@@ -45,6 +45,7 @@ impl Engine {
     /// Stops voice `index` as `rule` stops voices: through its release, or a
     /// fade over the rule's time (at least 1 ms). Either way it stops counting.
     pub(crate) fn stop_by(&mut self, index: usize, rule: &ir::VoiceGroup) {
+        std::hint::cold_path();
         if !rule.release {
             let fade = (rule.fade_ms.max(1.0) * self.rate as f32 / 1000.0).round() as u32;
             self.steal(index, fade);
@@ -64,6 +65,7 @@ impl Engine {
     }
 
     /// The voice group a playing voice belongs to.
+    #[inline]
     fn voice_group_of(&self, s: &Slot) -> Option<u32> {
         (s.voice.is_active() && !s.voice.is_ending())
             .then(|| self.plan.zones.get(s.zone)?.voice_group)
@@ -73,18 +75,21 @@ impl Engine {
     /// Stops, each by its own voice group's rule, the voices that a new
     /// voice of voice group `vg` chokes (`off_by`), except the note's own.
     pub(crate) fn choke_by(&mut self, vg: u32, note: NoteRef) {
-        for i in 0..self.voices.len() {
+        let live_end = self.live_end.min(self.voices.len());
+        if live_end == 0 {
+            return;
+        }
+        for i in 0..live_end {
             let Some(s) = self.voices.get(i) else {
                 continue;
             };
+            if !s.voice.is_active() || s.voice.is_ending() || s.note == Some(note) {
+                continue;
+            }
             let Some(zone) = self.plan.zones.get(s.zone) else {
                 continue;
             };
-            if s.note == Some(note)
-                || zone.off_by != Some(vg)
-                || !s.voice.is_active()
-                || s.voice.is_ending()
-            {
+            if zone.off_by != Some(vg) {
                 continue;
             }
             let rule = (zone.voice_group)
@@ -97,11 +102,15 @@ impl Engine {
     /// Makes room for one more voice of `note` in voice group `vg`, before
     /// it starts.
     pub(crate) fn limit_voice_group(&mut self, vg: u32, note: NoteRef) {
+        let live_end = self.live_end.min(self.voices.len());
+        if live_end == 0 {
+            return;
+        }
         let Some(&group) = self.voice_groups.get(vg as usize) else {
             return;
         };
         if let Some(set) = group.exclusive {
-            for i in 0..self.voices.len() {
+            for i in 0..live_end {
                 let other = (self.voices.get(i))
                     .filter(|s| s.note != Some(note))
                     .and_then(|s| self.voice_group_of(s))
@@ -115,15 +124,19 @@ impl Engine {
         if let Some(limit) = group.per_key.filter(|&l| l > 0) {
             self.limit_key(vg, &group, note, limit);
         }
+        if group.voices == 0 {
+            return;
+        }
         // Notes other than this one (its earlier zones are not rivals), or voices.
         let playing = if group.per_note {
             self.note_stamp = self.note_stamp.wrapping_add(1);
             if self.note_stamp == 0 {
+                std::hint::cold_path();
                 self.note_seen.fill(0);
                 self.note_stamp = 1;
             }
             let mut notes = 0;
-            for i in 0..self.voices.len() {
+            for i in 0..live_end {
                 let Some(n) = (self.voices.get(i))
                     .filter(|s| self.voice_group_of(s) == Some(vg))
                     .and_then(|s| s.note.filter(|&n| n != note))
@@ -139,17 +152,26 @@ impl Engine {
             }
             notes
         } else {
-            (self.voices.iter())
+            self.voices
+                .get(..live_end)
+                .unwrap_or_default()
+                .iter()
                 .filter(|s| self.voice_group_of(s) == Some(vg))
                 .count()
         };
-        if group.voices == 0 || playing < usize::from(group.voices) {
+        if playing < usize::from(group.voices) {
             return;
         }
+        std::hint::cold_path();
         // Down to one under the limit: a limit lowered while notes were
         // held (a script switching Poly to mono) gives up all the excess.
         for _ in usize::from(group.voices)..=playing {
-            let victim = (self.voices.iter().enumerate())
+            let victim = self
+                .voices
+                .get(..live_end)
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
                 .filter(|(_, s)| self.voice_group_of(s) == Some(vg))
                 .filter(|(_, s)| !group.per_note || s.note != Some(note))
                 .min_by_key(|(_, s)| self.steal_order(&group, s))
@@ -158,13 +180,16 @@ impl Engine {
                 break;
             };
             // A counted note goes whole: every voice of it in the group.
-            for i in 0..self.voices.len() {
-                let whole = group.per_note
-                    && (self.voices.get(i))
+            if group.per_note {
+                for i in 0..live_end {
+                    let whole = (self.voices.get(i))
                         .is_some_and(|s| s.note == owner && self.voice_group_of(s) == Some(vg));
-                if i == index || whole {
-                    self.stop_by(i, &group);
+                    if i == index || whole {
+                        self.stop_by(i, &group);
+                    }
                 }
+            } else {
+                self.stop_by(index, &group);
             }
         }
     }
@@ -173,19 +198,40 @@ impl Engine {
     /// voices: past it the oldest stop, or with `quieter_only` those no
     /// louder than `note`, quietest first.
     fn limit_key(&mut self, vg: u32, group: &ir::VoiceGroup, note: NoteRef, limit: u16) {
+        let live_end = self.live_end.min(self.voices.len());
+        if live_end == 0 {
+            return;
+        }
         let Some((key, velocity)) = self.notes.get(note).map(|n| (n.key, n.velocity)) else {
             return;
         };
         let rival = |e: &Self, s: &Slot| {
-            s.note
-                .filter(|&n| n != note)
-                .and_then(|n| e.notes.get(n))
-                .is_some_and(|n| n.key == key)
+            s.voice.is_active()
+                && !s.voice.is_ending()
+                && s.note
+                    .filter(|&n| n != note)
+                    .and_then(|n| e.notes.get(n))
+                    .is_some_and(|n| n.key == key)
                 && e.voice_group_of(s) == Some(vg)
         };
-        let mut playing = self.voices.iter().filter(|s| rival(self, s)).count();
+        let mut playing = self
+            .voices
+            .get(..live_end)
+            .unwrap_or_default()
+            .iter()
+            .filter(|s| rival(self, s))
+            .count();
+        if playing < usize::from(limit) {
+            return;
+        }
+        std::hint::cold_path();
         while playing >= usize::from(limit) {
-            let victim = (self.voices.iter().enumerate())
+            let victim = self
+                .voices
+                .get(..live_end)
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
                 .filter(|(_, s)| rival(self, s))
                 .filter_map(|(i, s)| {
                     let v = s.note.and_then(|n| self.notes.get(n))?.velocity;

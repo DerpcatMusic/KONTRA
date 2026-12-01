@@ -521,6 +521,7 @@ fn tabs(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         (PartTab::Sound, "Sound", true),
         (PartTab::Info, "Info", true),
         (PartTab::Scripts, "Scripts", true),
+        (PartTab::Editor, "Editor", true),
     ] {
         if there {
             let t = tab(ui, format!("part-{n}-tab-{label}"), label, p.tab == which);

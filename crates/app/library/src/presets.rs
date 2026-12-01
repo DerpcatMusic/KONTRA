@@ -1,21 +1,14 @@
-//! The player's own presets: what a project saves of a part's scripts, kept
-//! as `<folder>/<library>/<name>.kontra` under KONTRA's own presets folder,
-//! never in a library. Loading one is loading its base instrument with
-//! these values (a recall when the part already plays that base).
-//!
-//! Writes go to a temporary file of their own, then into place: a new
-//! preset never replaces a file (the filesystem refuses one already there,
-//! whatever its case), a replace is one rename. Rename and delete touch
-//! only `.kontra` files inside the folder; no path read from a preset file
-//! is ever written to.
+//! User presets saved as `<folder>/<library>/<name>.kontra` under KONTRA's
+//! presets folder, written atomically via temp files and scoped strictly to
+//! `.kontra` files inside the presets directory.
 
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-/// One convolution a script loaded with a library response, by the name
-/// the plan gives it.
+/// One convolution a script loaded with a library response.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SlotResponse {
     pub rack: SavedRack,
@@ -23,8 +16,7 @@ pub struct SlotResponse {
     pub name: String,
 }
 
-/// One slot a script loaded with an effect type: the rack, the slot and
-/// the type, as the plan numbers them.
+/// One slot a script loaded with an effect type.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SlotType {
     pub rack: SavedRack,
@@ -42,16 +34,11 @@ pub enum SavedRack {
     Bus(u8),
 }
 
-/// The extension of a user preset file.
 pub const EXTENSION: &str = "kontra";
-/// The preset file format a [`UserPreset`] is written and read as.
 pub const VERSION: u32 = 1;
-/// The most a preset file may hold; anything larger is not one.
 const LIMIT: u64 = 16 << 20;
 
-/// A user preset: its base instrument and what a project saves of a part
-/// playing it: by instrument script its values, and the effect types and
-/// responses its scripts loaded after `on init`.
+/// A user preset: base instrument, per-script values, and post-init slot overrides.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UserPreset {
     pub version: u32,
@@ -69,34 +56,33 @@ pub fn folder() -> Option<PathBuf> {
     Some(dirs::data_dir()?.join("kontra/presets"))
 }
 
-/// `name` when it is a plain file name: nothing a path or a filesystem
-/// reads as more than a name. The caller cleans what the player typed.
+fn invalid(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, what)
+}
+
 fn plain(name: &str) -> io::Result<&str> {
     let odd = |c: char| c.is_control() || r#"/\:*?"<>|"#.contains(c);
-    match name.is_empty() || name.starts_with('.') || name != name.trim() || name.contains(odd) {
-        true => Err(invalid("preset name")),
-        false => Ok(name),
+    if name.is_empty() || name.starts_with('.') || name != name.trim() || name.contains(odd) {
+        Err(invalid("preset name"))
+    } else {
+        Ok(name)
     }
 }
 
 /// Whether a save may replace a preset of the same name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Overwrite {
-    /// A new preset: a file of that name (in any case) refuses it.
     Create,
-    /// The player chose to replace the preset of that name.
     Replace,
 }
 
 /// Whether `path` names a user preset file, by its extension in any case.
 #[must_use]
 pub fn ours(path: &Path) -> bool {
-    (path.extension()).is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION))
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION))
 }
 
-/// `library`'s folder under `folder`: its name with separators, reserved
-/// and control characters, `%` and a leading dot percent-encoded, so two
-/// libraries never share one.
 fn library_dir(folder: &Path, library: &str) -> io::Result<PathBuf> {
     let mut name = String::new();
     for (at, c) in library.trim().chars().enumerate() {
@@ -108,69 +94,48 @@ fn library_dir(folder: &Path, library: &str) -> io::Result<PathBuf> {
             name.push(c);
         }
     }
-    match name.is_empty() {
-        true => Err(invalid("library name")),
-        false => Ok(folder.join(name)),
+    if name.is_empty() {
+        Err(invalid("library name"))
+    } else {
+        Ok(folder.join(name))
     }
 }
 
-/// `bytes` in a new file of `dir` no other save uses; its path. Nothing is
-/// left behind when it cannot be written.
+/// Exclusively creates `path`, writes and syncs `bytes`, removing `path` on error.
+fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = std::fs::File::create_new(path)?;
+    let done = file.write_all(bytes).and_then(|()| file.sync_all());
+    if done.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+    done
+}
+
 fn written(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
     static SAVES: AtomicU64 = AtomicU64::new(0);
     let n = SAVES.fetch_add(1, Ordering::Relaxed);
     let temp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
-    let done = file.write_all(bytes).and_then(|()| file.sync_all());
-    if let Err(e) = done {
-        drop(file);
-        let _ = std::fs::remove_file(&temp);
-        return Err(e);
-    }
-    Ok(temp)
-}
-fn invalid(what: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, what)
+    write_new(&temp, bytes).map(|()| temp)
 }
 
-/// Puts the new file `temp` (holding `bytes`) at `path` by `link`, which
-/// the filesystem refuses in one step when the name is taken. Where it
-/// has no links (FAT, exFAT, some network mounts) the file is created
-/// there exclusively instead and written, removed again if the write
-/// fails.
+/// Hard-links `temp` to `path`, falling back to exclusive creation on filesystems without links.
 fn created(
     temp: &Path,
     path: &Path,
     bytes: &[u8],
     link: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    use std::io::Write;
     match link(temp, path) {
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
-            let mut file = std::fs::File::create_new(path)?;
-            let done = file.write_all(bytes).and_then(|()| file.sync_all());
-            if done.is_err() {
-                drop(file);
-                let _ = std::fs::remove_file(path);
-            }
-            done
-        }
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => write_new(path, bytes),
         linked => linked,
     }
 }
 
-/// Writes `preset` as `name` of `library`; its path. A preset of that
-/// name stays unless `overwrite` is [`Overwrite::Replace`].
+/// Writes `preset` as `name` of `library`; returns its path.
 ///
 /// # Errors
-/// `AlreadyExists` when creating over a preset of that name; when `name`
-/// is not a plain file name, the preset is larger than a preset file may
-/// be, or the file cannot be written.
+/// `AlreadyExists` when creating over a preset of that name, or on invalid name / size / I/O error.
 pub fn save(
     folder: &Path,
     library: &str,
@@ -204,29 +169,25 @@ pub fn save(
 pub fn read(path: &Path) -> Option<UserPreset> {
     let meta = std::fs::metadata(path)
         .ok()
-        .filter(|m| ours(path) && m.is_file())?;
-    if meta.len() > LIMIT {
-        return None;
-    }
-    let preset: UserPreset = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    // Its base is an instrument, never another preset.
+        .filter(|m| ours(path) && m.is_file() && m.len() <= LIMIT)?;
+    let _ = meta;
+    let preset: UserPreset = crate::load_json(path)?;
     (preset.version == VERSION && !ours(&preset.base)).then_some(preset)
 }
 
-/// `path` itself when it is a preset file inside `folder`.
 fn inside(folder: &Path, path: &Path) -> io::Result<PathBuf> {
     let (folder, path) = (folder.canonicalize()?, path.canonicalize()?);
-    match path.starts_with(&folder) && ours(&path) {
-        true => Ok(path),
-        false => Err(invalid("not a KONTRA user preset")),
+    if path.starts_with(&folder) && ours(&path) {
+        Ok(path)
+    } else {
+        Err(invalid("not a KONTRA user preset"))
     }
 }
 
-/// Renames the preset at `path` to `name` in its folder; its new path.
+/// Renames the preset at `path` to `name` in its folder; returns its new path.
 ///
 /// # Errors
-/// When `path` is not a user preset in `folder`, the name is empty or
-/// taken, or the rename fails.
+/// When `path` is not a user preset in `folder`, the name is invalid/taken, or rename fails.
 pub fn rename(folder: &Path, path: &Path, name: &str) -> io::Result<PathBuf> {
     let real = inside(folder, path)?;
     let name = plain(name)?;
@@ -236,8 +197,6 @@ pub fn rename(folder: &Path, path: &Path, name: &str) -> io::Result<PathBuf> {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, name));
     }
     std::fs::rename(&real, &to)?;
-    // As the caller spelled its folder (the listing's spelling, which may
-    // pass through a link), when that is the folder the file is really in.
     let spelled = path.parent().filter(|dir| {
         dir.canonicalize().ok().as_deref() == to.parent() && path.file_name() == real.file_name()
     });
@@ -252,47 +211,45 @@ pub fn delete(folder: &Path, path: &Path) -> io::Result<()> {
     std::fs::remove_file(inside(folder, path)?)
 }
 
+fn dir_paths(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect()
+}
+
 /// `library`'s user presets, sorted by name.
 #[must_use]
 pub fn list(folder: &Path, library: &str) -> Vec<PathBuf> {
     let Ok(dir) = library_dir(folder, library) else {
         return Vec::new();
     };
-    let mut out: Vec<PathBuf> = (std::fs::read_dir(dir).into_iter().flatten().flatten())
-        .map(|e| e.path())
-        .filter(|p| ours(p))
-        .collect();
+    let mut out: Vec<PathBuf> = dir_paths(&dir).into_iter().filter(|p| ours(p)).collect();
     out.sort();
     out
 }
 
-/// Kontakt's own folder of user snapshots (its `User Content`, a folder
-/// per instrument), where Kontakt keeps it.
+/// Kontakt's `User Content` snapshot folder.
 #[must_use]
 pub fn kontakt_folder() -> Option<PathBuf> {
     Some(dirs::document_dir()?.join("Native Instruments/User Content"))
 }
 
-/// The snapshots in `folder` (Kontakt's user snapshots) of each of
-/// `instruments`: `<folder>/<its name, any case>/*.nksn`, sorted. Only
-/// read, never written.
+/// Kontakt user snapshots (`<folder>/<instrument>/*.nksn`) for `instruments`, sorted.
 #[must_use]
 pub fn snapshots<'a>(
     folder: &Path,
     instruments: impl IntoIterator<Item = &'a Path>,
 ) -> Vec<PathBuf> {
-    let files = |dir: &Path| -> Vec<PathBuf> {
-        (std::fs::read_dir(dir).into_iter().flatten().flatten())
-            .map(|e| e.path())
-            .collect()
-    };
-    let named = files(folder);
+    let named = dir_paths(folder);
     let mut out = Vec::new();
     for stem in instruments.into_iter().filter_map(Path::file_stem) {
-        let dirs = named
+        let mut found: Vec<PathBuf> = named
             .iter()
-            .filter(|d| d.file_name().is_some_and(|n| n.eq_ignore_ascii_case(stem)));
-        let mut found: Vec<PathBuf> = (dirs.flat_map(|d| files(d)))
+            .filter(|d| d.file_name().is_some_and(|n| n.eq_ignore_ascii_case(stem)))
+            .flat_map(|d| dir_paths(d))
             .filter(|p| {
                 p.extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("nksn"))

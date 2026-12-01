@@ -16,7 +16,7 @@ pub(crate) struct Cache {
     /// so a read loads a word, not a byte, at a time. Allocated zeroed, so
     /// the pages of slots that never fill are never made resident.
     words: Box<[AtomicU64]>,
-    slot_bytes: usize,
+    slot_words: usize,
 }
 
 /// Words a read copies to the stack at a time (4 KiB).
@@ -32,6 +32,7 @@ struct Slot {
 }
 
 /// Owner tag of a page. Never `u64::MAX`, the empty tag.
+#[inline(always)]
 pub(crate) fn tag(sample: u32, page: u32) -> u64 {
     (u64::from(sample) << 32) | u64::from(page)
 }
@@ -40,7 +41,8 @@ const EMPTY: u64 = u64::MAX;
 
 impl Cache {
     pub(crate) fn new(slots: usize, slot_bytes: usize) -> Self {
-        let words = bytemuck::zeroed_slice_box(slots * slot_bytes.div_ceil(8));
+        let slot_words = slot_bytes.div_ceil(8);
+        let words = bytemuck::zeroed_slice_box(slots * slot_words);
         let slots = (0..slots)
             .map(|_| Slot {
                 generation: AtomicU32::new(0),
@@ -51,12 +53,13 @@ impl Cache {
         Self {
             slots,
             words,
-            slot_bytes,
+            slot_words,
         }
     }
 
+    #[inline(always)]
     fn words(&self, slot: usize) -> &[AtomicU64] {
-        let per = self.slot_bytes.div_ceil(8);
+        let per = self.slot_words;
         self.words
             .get(slot * per..(slot + 1) * per)
             .unwrap_or_default()
@@ -73,6 +76,7 @@ impl Cache {
 
     /// Audio thread. Decodes frames of slot `slot` into `out` if it still holds
     /// `owner`; otherwise leaves `out` silent and returns false.
+    #[inline]
     pub(crate) fn read(
         &self,
         slot: u32,
@@ -83,37 +87,62 @@ impl Cache {
         mix: Option<&crate::fmt::Mix>,
     ) -> bool {
         let Some(s) = self.slots.get(slot as usize) else {
+            std::hint::cold_path();
             return false;
         };
-        let words = self.words(slot as usize);
         let before = s.generation.load(Ordering::Acquire);
         if before & 1 == 1 || s.owner.load(Ordering::Relaxed) != owner {
+            std::hint::cold_path();
             out.fill([0.0; 2]);
             return false;
         }
+        let words = self.words(slot as usize);
         // The frames' bytes onto the stack a chunk of words at a time, then
         // decoded from there.
+        const SMALL_WORDS: usize = 66;
         let frame = fmt.bytes_per_frame().max(1);
-        let per_chunk = ((CHUNK_WORDS - 1) * 8 / frame).max(1);
-        let mut stack = [0u8; CHUNK_WORDS * 8];
-        for (k, out) in out.chunks_mut(per_chunk).enumerate() {
-            let start = (first + k * per_chunk) * frame;
-            let (w0, skip) = (start / 8, start % 8);
-            let w1 = (start + out.len() * frame).div_ceil(8);
-            let src = words.get(w0..w1.min(words.len())).unwrap_or_default();
+        let total_bytes = out.len().saturating_mul(frame);
+        let start0 = first * frame;
+        let w0_first = start0 >> 3;
+        let w1_first = (start0 + total_bytes).div_ceil(8);
+        if w1_first.saturating_sub(w0_first) <= SMALL_WORDS {
+            let skip = start0 & 7;
+            let src = words
+                .get(w0_first..w1_first.min(words.len()))
+                .unwrap_or_default();
             let filled = src.len() * 8;
-            for (dst, word) in stack.as_chunks_mut::<8>().0.iter_mut().zip(src) {
+            let mut small = [[0u8; 8]; SMALL_WORDS];
+            for (dst, word) in small.iter_mut().zip(src) {
                 *dst = word.load(Ordering::Relaxed).to_le_bytes();
             }
-            let bytes = stack.get(skip..filled).unwrap_or_default();
+            let bytes = small.as_flattened().get(skip..filled).unwrap_or_default();
             fmt.decode(bytes, 0, out, mix);
+        } else {
+            let per_chunk = ((CHUNK_WORDS - 1) * 8 / frame).max(1);
+            let mut stack = [[0u8; 8]; CHUNK_WORDS];
+            for (k, out) in out.chunks_mut(per_chunk).enumerate() {
+                let start = (first + k * per_chunk) * frame;
+                let (w0, skip) = (start >> 3, start & 7);
+                let w1 = (start + out.len() * frame).div_ceil(8);
+                let src = words.get(w0..w1.min(words.len())).unwrap_or_default();
+                let filled = src.len() * 8;
+                for (dst, word) in stack.iter_mut().zip(src) {
+                    *dst = word.load(Ordering::Relaxed).to_le_bytes();
+                }
+                let bytes = stack.as_flattened().get(skip..filled).unwrap_or_default();
+                fmt.decode(bytes, 0, out, mix);
+            }
         }
         fence(Ordering::Acquire);
         if s.generation.load(Ordering::Relaxed) != before {
+            std::hint::cold_path();
             out.fill([0.0; 2]);
             return false;
         }
-        s.touched.store(true, Ordering::Relaxed);
+        // Avoid dirtying the slot's cache line on every read when already touched.
+        if !s.touched.load(Ordering::Relaxed) {
+            s.touched.store(true, Ordering::Relaxed);
+        }
         true
     }
 
@@ -126,13 +155,22 @@ impl Cache {
         s.generation.store(g.wrapping_add(1), Ordering::Relaxed);
         fence(Ordering::Release);
         s.owner.store(owner, Ordering::Relaxed);
-        let mut data = data.chunks(8);
-        for cell in self.words(slot as usize) {
+        let (full, rem) = data.as_chunks::<8>();
+        let cells = self.words(slot as usize);
+        for (cell, chunk) in cells.iter().zip(full) {
+            cell.store(u64::from_le_bytes(*chunk), Ordering::Relaxed);
+        }
+        let mut written = full.len();
+        if !rem.is_empty()
+            && let Some(cell) = cells.get(written)
+        {
             let mut word = [0u8; 8];
-            if let Some(chunk) = data.next() {
-                word.iter_mut().zip(chunk).for_each(|(w, &b)| *w = b);
-            }
+            word.iter_mut().zip(rem).for_each(|(w, &b)| *w = b);
             cell.store(u64::from_le_bytes(word), Ordering::Relaxed);
+            written += 1;
+        }
+        for cell in cells.get(written..).unwrap_or_default() {
+            cell.store(0, Ordering::Relaxed);
         }
         s.touched.store(true, Ordering::Relaxed);
         s.generation.store(g.wrapping_add(2), Ordering::Release);

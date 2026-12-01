@@ -1,11 +1,4 @@
 //! Declarative single-encoding effect module descriptor.
-//!
-//! Each Kontakt modelled effect defines one static [`Module`] containing its
-//! [`ir::ModelId`], binary module id, supported version range, name, script
-//! type id, mix mode, knob layout, and single pure `build(&[f32]) ->
-//! Option<ir::EffectKind>` function. Both load-time decoding and audio-thread
-//! script knob updates evaluate the exact same [`Module::build`] via
-//! [`ir::EffectModel`].
 
 use kontra_ir as ir;
 
@@ -22,40 +15,28 @@ pub enum MixMode {
 
 /// Declarative descriptor for one modelled Kontakt effect.
 pub struct Module {
-    /// Stable serializable [`ir::ModelId`] in the Kontakt band (`0..64`).
     pub id: ir::ModelId,
-    /// Binary Kontakt module identifier (e.g. `0x42` for Tape Saturator).
     pub module_id: u32,
-    /// Inclusive supported binary record version range.
     pub versions: (u32, u32),
-    /// Human-readable module name.
     pub name: &'static str,
-    /// KSP `$EFFECT_TYPE_*` identifier.
     pub script_type: i32,
-    /// Slot wet/dry mixing convention.
     pub mix: MixMode,
-    /// Knobs in the order [`Self::build`] reads their positions.
     pub knobs: &'static [ir::SlotKnob],
-    /// Single pure builder shared by load-time decoding and live script moves.
     pub build: fn(&[f32]) -> Option<ir::EffectKind>,
 }
 
 impl Module {
-    /// Registers this module in `kontra-ir`'s wait-free model table (idempotent).
     #[inline]
     pub fn register(&'static self) {
         ir::register_model(self.id, self);
     }
 
-    /// Evaluates [`Self::build`] on `params`.
     #[inline]
     #[must_use]
     pub fn build_kind(&self, params: &[f32]) -> Option<ir::EffectKind> {
         (self.build)(params)
     }
 
-    /// Builds a serializable [`ir::KnobModel`] bound to [`Self::id`] with
-    /// `saved` positions, registering the module if needed.
     #[must_use]
     pub fn knob_model(&'static self, saved: &[f32]) -> ir::KnobModel {
         self.register();
@@ -66,8 +47,6 @@ impl Module {
         }
     }
 
-    /// Builds a fresh [`ir::SlotType`] from `model`, deriving the slot dry
-    /// level from [`Self::mix`] (`1.0` for `WetDry`, `0.0` otherwise).
     #[must_use]
     pub fn slot_type_model(&'static self, model: ir::KnobModel) -> ir::SlotType {
         let dry = match self.mix {
@@ -91,7 +70,6 @@ impl Module {
         }
     }
 
-    /// Builds a fresh [`ir::SlotType`] from `saved` knob positions.
     #[must_use]
     pub fn slot_type(&'static self, saved: &[f32]) -> ir::SlotType {
         self.slot_type_model(self.knob_model(saved))
@@ -104,8 +82,6 @@ impl ir::EffectModel for Module {
         (self.build)(params)
     }
 
-    /// As the default, except Supercharger GT's slot dry level follows its
-    /// live MIX with the law it loads by ([`crate::supergt::dry`]).
     fn build_effect(&self, params: &[f32], current: &ir::Effect) -> Option<ir::Effect> {
         let kind = (self.build)(params)?;
         let dry = if self.id == ids::SUPERGT {
@@ -115,9 +91,8 @@ impl ir::EffectModel for Module {
         };
         Some(ir::Effect {
             kind,
-            bypass: current.bypass,
-            output: current.output,
             dry,
+            ..*current
         })
     }
 }
@@ -128,48 +103,25 @@ pub mod ids {
 
     const B: u16 = ModelId::KONTAKT_BASE;
 
-    pub const TAPE: ModelId = ModelId(B);
-    pub const SKREAMER: ModelId = ModelId(B + 1);
-    pub const DSTORTION: ModelId = ModelId(B + 2);
-    pub const SUPERGT: ModelId = ModelId(B + 3);
-    pub const FEEDBACK_COMP: ModelId = ModelId(B + 4);
-    pub const PHASIS: ModelId = ModelId(B + 5);
-    pub const FLAIR: ModelId = ModelId(B + 6);
-    pub const CHORAL: ModelId = ModelId(B + 7);
-    pub const BITE: ModelId = ModelId(B + 8);
-    pub const FREAK: ModelId = ModelId(B + 9);
-    pub const PSYCHE: ModelId = ModelId(B + 10);
-    pub const VIBRATO: ModelId = ModelId(B + 11);
-    pub const SOLID_EQ: ModelId = ModelId(B + 12);
-    pub const SOLID_BUS_COMP: ModelId = ModelId(B + 13);
-    pub const RAUM: ModelId = ModelId(B + 14);
-    pub const WOWFLUTTER: ModelId = ModelId(B + 15);
-    pub const LEGACY_CHORUS: ModelId = ModelId(B + 16);
-    pub const LEGACY_FLANGER: ModelId = ModelId(B + 17);
-    pub const REPLIKA: ModelId = ModelId(B + 18);
-    pub const RINGMOD: ModelId = ModelId(B + 19);
-    pub const STEREO_TUNE: ModelId = ModelId(B + 20);
-    pub const CRY_WAH: ModelId = ModelId(B + 21);
-    pub const TWIN_DELAY: ModelId = ModelId(B + 22);
-    pub const PLATE_REVERB: ModelId = ModelId(B + 23);
-    pub const ROTATOR: ModelId = ModelId(B + 24);
-    pub const GATER: ModelId = ModelId(B + 25);
-    pub const BEAT_MASHER: ModelId = ModelId(B + 26);
-    pub const BEAT_SLICER: ModelId = ModelId(B + 27);
-    pub const REVERSE_GRAIN: ModelId = ModelId(B + 28);
-    pub const TRANSPOSE_STRETCH: ModelId = ModelId(B + 29);
-    pub const TWANG: ModelId = ModelId(B + 30);
-    pub const CABINET: ModelId = ModelId(B + 31);
-    pub const JUMP: ModelId = ModelId(B + 32);
-    pub const VAN51: ModelId = ModelId(B + 33);
-    pub const AC_BOX: ModelId = ModelId(B + 34);
-    pub const HOT_SOLO: ModelId = ModelId(B + 35);
-    pub const CAT: ModelId = ModelId(B + 36);
-    pub const BASS_PRO: ModelId = ModelId(B + 37);
-    pub const SKREAMER_DELUXE: ModelId = ModelId(B + 38);
-    pub const KOLOR: ModelId = ModelId(B + 39);
-    pub const DYX: ModelId = ModelId(B + 40);
-    pub const CORE_CELL: ModelId = ModelId(B + 41);
+    macro_rules! model_ids {
+        ($($offset:literal => $name:ident),* $(,)?) => {
+            $( pub const $name: ModelId = ModelId(B + $offset); )*
+        };
+    }
+
+    model_ids! {
+         0 => TAPE,             1 => SKREAMER,         2 => DSTORTION,        3 => SUPERGT,
+         4 => FEEDBACK_COMP,    5 => PHASIS,           6 => FLAIR,            7 => CHORAL,
+         8 => BITE,             9 => FREAK,           10 => PSYCHE,          11 => VIBRATO,
+        12 => SOLID_EQ,        13 => SOLID_BUS_COMP,  14 => RAUM,            15 => WOWFLUTTER,
+        16 => LEGACY_CHORUS,   17 => LEGACY_FLANGER,  18 => REPLIKA,         19 => RINGMOD,
+        20 => STEREO_TUNE,     21 => CRY_WAH,         22 => TWIN_DELAY,      23 => PLATE_REVERB,
+        24 => ROTATOR,         25 => GATER,           26 => BEAT_MASHER,     27 => BEAT_SLICER,
+        28 => REVERSE_GRAIN,   29 => TRANSPOSE_STRETCH, 30 => TWANG,         31 => CABINET,
+        32 => JUMP,            33 => VAN51,           34 => AC_BOX,          35 => HOT_SOLO,
+        36 => CAT,             37 => BASS_PRO,        38 => SKREAMER_DELUXE, 39 => KOLOR,
+        40 => DYX,             41 => CORE_CELL,
+    }
 }
 
 /// All modules defined in `kontra-kontakt-effects`.
@@ -214,32 +166,35 @@ pub static ALL: &[&Module] = &[
 ];
 
 /// Standard `Knob(0..N)` slice helper for static [`Module`] tables.
-pub const KNOBS: [ir::SlotKnob; ir::KnobModel::MAX] = [
-    ir::SlotKnob::Knob(0),
-    ir::SlotKnob::Knob(1),
-    ir::SlotKnob::Knob(2),
-    ir::SlotKnob::Knob(3),
-    ir::SlotKnob::Knob(4),
-    ir::SlotKnob::Knob(5),
-    ir::SlotKnob::Knob(6),
-    ir::SlotKnob::Knob(7),
-    ir::SlotKnob::Knob(8),
-    ir::SlotKnob::Knob(9),
-    ir::SlotKnob::Knob(10),
-    ir::SlotKnob::Knob(11),
-    ir::SlotKnob::Knob(12),
-    ir::SlotKnob::Knob(13),
-    ir::SlotKnob::Knob(14),
-    ir::SlotKnob::Knob(15),
-    ir::SlotKnob::Knob(16),
-    ir::SlotKnob::Knob(17),
-    ir::SlotKnob::Knob(18),
-    ir::SlotKnob::Knob(19),
-    ir::SlotKnob::Knob(20),
-    ir::SlotKnob::Knob(21),
-    ir::SlotKnob::Knob(22),
-    ir::SlotKnob::Knob(23),
-];
+pub const KNOBS: [ir::SlotKnob; ir::KnobModel::MAX] = {
+    use ir::SlotKnob::Knob as K;
+    [
+        K(0),
+        K(1),
+        K(2),
+        K(3),
+        K(4),
+        K(5),
+        K(6),
+        K(7),
+        K(8),
+        K(9),
+        K(10),
+        K(11),
+        K(12),
+        K(13),
+        K(14),
+        K(15),
+        K(16),
+        K(17),
+        K(18),
+        K(19),
+        K(20),
+        K(21),
+        K(22),
+        K(23),
+    ]
+};
 
 /// Registers every module in `kontra-kontakt-effects`.
 pub fn register_all() {
@@ -274,14 +229,12 @@ const SYNC_UNIT_BEATS: [f32; 22] = [
     1.0 / 64.0,
 ];
 
-/// Quarter-note beats for a `$NI_SYNC_UNIT_*` index (`None` when free or invalid).
 #[must_use]
 pub fn sync_beats(unit: i32) -> Option<f32> {
     let b = *SYNC_UNIT_BEATS.get(usize::try_from(unit).ok()?)?;
     (b > 0.0).then_some(b)
 }
 
-/// Nearest `$NI_SYNC_UNIT_*` index for a saved quarter-note beat count (0 = free).
 #[must_use]
 pub fn sync_unit(beats: f32) -> i32 {
     if beats <= 1e-9 {
@@ -296,49 +249,40 @@ pub fn sync_unit(beats: f32) -> i32 {
         .map_or(0, |(i, _)| i as i32)
 }
 
-/// Reads a finite little-endian `f32` at byte offset `at`.
 #[must_use]
 pub fn f32_le(bytes: &[u8], at: usize) -> Option<f32> {
-    let raw: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
-    Some(f32::from_le_bytes(raw)).filter(|v| v.is_finite())
+    Some(f32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?)).filter(|v| v.is_finite())
 }
 
-/// Reads a little-endian `i32` at byte offset `at`.
 #[must_use]
 pub fn i32_le(bytes: &[u8], at: usize) -> Option<i32> {
-    let raw: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
-    Some(i32::from_le_bytes(raw))
+    Some(i32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
 
-/// Reads a boolean byte at offset `at` (`!= 0`).
 #[must_use]
 #[inline]
 pub fn flag_at(bytes: &[u8], at: usize) -> Option<bool> {
     bytes.get(at).map(|&b| b != 0)
 }
 
-/// Encodes a boolean as a `0.0` / `1.0` knob value.
 #[must_use]
 #[inline]
 pub const fn bool_f(b: bool) -> f32 {
     if b { 1.0 } else { 0.0 }
 }
 
-/// Clamps `x` to `[0.0, 1.0]`.
 #[must_use]
 #[inline]
 pub fn unit(x: f32) -> f32 {
     x.clamp(0.0, 1.0)
 }
 
-/// Maps a normalized `0..=1` EQ knob symmetrically onto `[-span, +span]` dB.
 #[must_use]
 #[inline]
 pub fn eq_db(x: f32, span: f32) -> f32 {
     (unit(x) * 2.0 - 1.0) * span
 }
 
-/// Exponential sweep across `[lo, hi]` for normalized `x` in `0..=1`.
 #[must_use]
 #[inline]
 pub fn exp_range(x: f32, lo: f32, hi: f32) -> f32 {
@@ -446,13 +390,9 @@ impl KnobField for i32 {
     }
 }
 
-/// Normalized `0..=1` KSP knob law.
 pub const UNIT_LAW: ir::Law = ir::Law::Linear { lo: 0.0, hi: 1.0 };
-
-/// Raw integer-valued KSP switch/menu knob law (`0..=1e6`).
 pub const RAW_LAW: ir::Law = ir::Law::Linear { lo: 0.0, hi: 1e6 };
 
-/// Declarative KSP knob binding row targeting `Knob(slot)`.
 #[must_use]
 pub const fn knob_row(
     name: &'static str,
@@ -462,17 +402,74 @@ pub const fn knob_row(
     (name, ir::KnobTarget::Slot(ir::SlotKnob::Knob(slot)), law)
 }
 
+/// Builds a compile-time indexed array of `knob_row` entries sharing an `$ENGINE_PAR_` prefix.
+#[macro_export]
+macro_rules! knob_rows {
+    (@law unit) => { $crate::module::UNIT_LAW };
+    (@law raw) => { $crate::module::RAW_LAW };
+    (@law ($e:expr)) => { $e };
+    (@law $e:expr) => { $e };
+    ($prefix:literal; $($slot:literal => $suffix:ident : $law:tt),* $(,)?) => {
+        [$(
+            $crate::module::knob_row(
+                concat!("$ENGINE_PAR_", $prefix, stringify!($suffix)),
+                $slot,
+                $crate::knob_rows!(@law $law),
+            )
+        ),*]
+    };
+}
+
+/// Declares `MODULE`, `model_from`, `model`, `slot_type`, and `rows` for an
+/// array-backed Kontakt effect (`[f32; N]`) with an existing `INIT` and `build` fn.
+#[macro_export]
+macro_rules! define_array_effect {
+    (
+        n: $n:literal,
+        id: $id:expr,
+        module_id: $module_id:expr,
+        versions: $versions:expr,
+        name: $name:literal,
+        script_type: $script_type:expr,
+        mix: $mix:expr,
+        build: $build_fn:path,
+        prefix: $prefix:literal,
+        rows: [ $($slot:literal => $suffix:ident : $law:tt),* $(,)? ]
+    ) => {
+        pub static MODULE: $crate::module::Module = $crate::module::Module {
+            id: $id,
+            module_id: $module_id,
+            versions: $versions,
+            name: $name,
+            script_type: $script_type,
+            mix: $mix,
+            knobs: $crate::module::KNOBS.split_at($n).0,
+            build: |p| Some($build_fn(p.try_into().ok()?)),
+        };
+
+        pub fn model_from(saved: [f32; $n]) -> kontra_ir::KnobModel {
+            MODULE.knob_model(&saved)
+        }
+
+        pub fn model() -> kontra_ir::KnobModel {
+            model_from(INIT)
+        }
+
+        pub fn slot_type() -> kontra_ir::SlotType {
+            MODULE.slot_type(&INIT)
+        }
+
+        pub fn rows() -> [(&'static str, kontra_ir::KnobTarget, kontra_ir::Law); { 0 $( + { let _ = $slot; 1 } )* }] {
+            $crate::knob_rows!($prefix; $($slot => $suffix : $law),*)
+        }
+    };
+}
+
 /// Declares a single-encoding Kontakt effect module (`struct`, `INIT`/`FRESH`,
 /// `MODULE`, `model`, `slot_type`, `rows`, and optional sequential `saved`)
 /// from one field table.
-///
-/// Field entries support three forms:
-/// - `(name: ty = init, "$ENGINE_PAR_...")` — KSP row using `ty::DEFAULT_LAW`
-/// - `(name: ty = init, "$ENGINE_PAR_...", custom_law)` — KSP row with explicit law
-/// - `(name: ty = init)` — saved/model field without a KSP row
 #[macro_export]
 macro_rules! define_effect {
-    // Internal helper: count exposed KSP rows.
     (@count_rows ) => { 0usize };
     (@count_rows ($f:ident : $ty:ty = $init:expr, $par:literal $(, $law:expr)?) $($rest:tt)*) => {
         1usize + $crate::define_effect!(@count_rows $($rest)*)
@@ -481,7 +478,6 @@ macro_rules! define_effect {
         $crate::define_effect!(@count_rows $($rest)*)
     };
 
-    // Internal helper: construct compile-time indexed `rows()` array.
     (@rows $idx:expr; [$($acc:expr,)*]; ) => { [$($acc),*] };
     (@rows $idx:expr; [$($acc:expr,)*]; ($f:ident : $ty:ty = $init:expr, $par:literal, $law:expr) $($rest:tt)*) => {
         $crate::define_effect!(@rows ($idx + 1u8); [$($acc,)* $crate::module::knob_row($par, $idx, $law),]; $($rest)*)
@@ -493,7 +489,6 @@ macro_rules! define_effect {
         $crate::define_effect!(@rows ($idx + 1u8); [$($acc,)*]; $($rest)*)
     };
 
-    // Internal helper: optional sequential `saved(version, public)` reader.
     (@saved $Struct:ident; ; $($field:ident : $ty:ty),*) => {};
     (@saved $Struct:ident; $saved_ver:expr; $($field:ident : $ty:ty),*) => {
         #[must_use]
@@ -508,7 +503,6 @@ macro_rules! define_effect {
         }
     };
 
-    // Main entry point.
     (
         struct $Struct:ident,
         init: $InitName:ident,

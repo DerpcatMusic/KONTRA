@@ -1,22 +1,5 @@
 //! Where the player's libraries are, what they are called and what they
 //! hold: the browser's data, found by naming a folder and nothing else.
-//!
-//! A root is a folder of libraries, searched at any depth, or one folder
-//! (or `.ufs` bank) that is a library. A folder is a library when it holds a
-//! `.nicnt` (registered), an `Instruments` or `Multis` folder, presets beside
-//! a `Samples` folder or a monolith (`.nkx`/`.nkc`/`.nkr`), or, below the
-//! root, presets of its own. Loose `.ufs` banks at a root are libraries of
-//! their own. The search stops at a library, skips sample folders, follows
-//! symlinks safely with canonical-directory cycle guards, and gives up on a
-//! folder of many audio files with no presets.
-//!
-//! Each is named from its `.nicnt` product, else its folder name cleaned of
-//! versions, brackets and underscores; the vendor comes from the product, a
-//! bracketed name or the vendor folder it sits in.
-//!
-//! The crate reads no instrument: a bank's program list comes from the
-//! lister the host passes (`kontra_format_uvi::programs`), and what a scan
-//! reads once is kept in a [`Cache`] keyed by file size and time.
 
 pub mod discover;
 pub mod index;
@@ -31,8 +14,8 @@ mod prefs;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::PoisonError;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub use cache::Cache;
 pub use folder::{Folder, natural};
@@ -69,13 +52,11 @@ pub enum Format {
 pub struct Library {
     /// Who it is, whatever folder it sits in ([`identity`]).
     pub id: String,
-    /// Why it is not where the index last saw it ("not found", "can't read:
-    /// permission denied"…); its presets stay listed.
+    /// Why it is not where the index last saw it; its presets stay listed.
     pub offline: Option<String>,
     /// Folders it was found in before, oldest first.
     pub moved_from: Vec<PathBuf>,
-    /// Every folder its preset walk listed (or the bank file), with its
-    /// modification time: unchanged, the next scan does not walk it again.
+    /// Stamped folders (or bank file) with mtime: unchanged skips re-walking.
     pub stamps: Vec<(PathBuf, u128)>,
     /// Its folder, or the bank file for a loose `.ufs`.
     pub dir: PathBuf,
@@ -87,18 +68,11 @@ pub struct Library {
     pub registered: bool,
     /// Whether this library is open or guarded by DRM (e.g., PACE/iLok-locked UFS).
     pub protection: ProtectionStatus,
-    /// Its instruments and snapshots, sorted naturally by path. A UVI
-    /// program is `bank.ufs/Folder/Name.uvip`.
+    /// Its instruments and snapshots, sorted naturally by path.
     pub presets: Vec<PathBuf>,
-    /// How many multis (`.nkm`) it holds, among `presets`: one fills a
-    /// part for each of its slots.
+    /// How many multis (`.nkm`) it holds, among `presets`.
     pub multis: usize,
-    /// Pictures that may be its banner, best first: `wallpaper.png`, a
-    /// library-browser picture, the `.nicnt`/`.nkr` (which holds pictures),
-    /// then any picture named cover, artwork, banner, logo or background,
-    /// then a UVI bank (which picks its own), then the rest. A lone bank's
-    /// are its `.png`/`.jpg` sidecars, then the bank itself. Decoding and
-    /// the size check are the viewer's.
+    /// Banner candidates, best first. Decoding and sizing are the viewer's.
     pub art: Vec<PathBuf>,
 }
 
@@ -116,8 +90,7 @@ pub struct Issue {
     pub path: PathBuf,
     pub reason: String,
     pub protection: ProtectionStatus,
-    /// The I/O error behind it, when there was one: tells "permission
-    /// denied" from "not found".
+    /// The I/O error behind it, when there was one.
     pub kind: Option<std::io::ErrorKind>,
 }
 
@@ -126,30 +99,26 @@ pub struct Issue {
 pub struct RootStatus {
     pub path: PathBuf,
     pub auto: bool,
-    /// Libraries catalogued from it (not counting ones another root listed).
+    /// Libraries catalogued from it (not counting duplicates).
     pub libraries: usize,
     /// Why the root itself could not be read.
     pub error: Option<Issue>,
     /// Its modification time when scanned ([`stale`]).
     pub stamp: Option<u128>,
-    /// Files listed under it this scan (an unchanged library is not listed).
+    /// Files listed under it this scan.
     pub files: usize,
     /// Presets catalogued from it, by format, largest first.
     pub recognized: Vec<(&'static str, usize)>,
-    /// What was passed over, by reason: "other file types" (not an
-    /// instrument, bank, sample or picture), "unreadable", "protected",
-    /// "parse error", "duplicate" (a library another root listed).
+    /// What was passed over, by reason.
     pub skipped: Vec<(&'static str, usize)>,
 }
 
 impl RootStatus {
-    /// One line: "3 libraries found · presets 40 (UVI 38, SFZ 2) · files
-    /// listed 120 · skipped: other file types 70, protected 1", or "can't
-    /// read: permission denied"…
+    /// One-line summary of the root's scan result.
     #[must_use]
     pub fn summary(&self) -> String {
         use std::io::ErrorKind;
-        let mut line = match &self.error {
+        let head = match &self.error {
             Some(e) => {
                 return match e.kind {
                     Some(ErrorKind::PermissionDenied) => "can't read: permission denied".into(),
@@ -162,24 +131,27 @@ impl RootStatus {
             None => format!("{} libraries found", self.libraries),
         };
         let list = |counts: &[(&str, usize)]| {
-            let parts: Vec<String> = counts.iter().map(|(k, n)| format!("{k} {n}")).collect();
-            parts.join(", ")
+            counts
+                .iter()
+                .map(|(k, n)| format!("{k} {n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
         };
+        let mut parts = vec![head];
         let presets: usize = self.recognized.iter().map(|(_, n)| n).sum();
         if presets > 0 {
-            line += &format!(" \u{b7} presets {presets} ({})", list(&self.recognized));
+            parts.push(format!("presets {presets} ({})", list(&self.recognized)));
         }
         if self.files > 0 {
-            line += &format!(" \u{b7} files listed {}", self.files);
+            parts.push(format!("files listed {}", self.files));
         }
         if !self.skipped.is_empty() {
-            line += &format!(" \u{b7} skipped: {}", list(&self.skipped));
+            parts.push(format!("skipped: {}", list(&self.skipped)));
         }
-        line
+        parts.join(" \u{b7} ")
     }
 
-    /// What the player can do about an unreadable root: the Flatpak
-    /// override when sandboxed (`flatpak` is the app id), else a hint.
+    /// Actionable hint for an unreadable root (Flatpak override or mount hint).
     #[must_use]
     pub fn hint(&self, flatpak: Option<&str>) -> Option<String> {
         use std::io::ErrorKind;
@@ -233,29 +205,27 @@ pub struct Progress {
     pub files: AtomicUsize,
     pub other: AtomicUsize,
     /// The root being walked now.
-    pub root: std::sync::Mutex<PathBuf>,
-    /// Each library as it is catalogued, for the browser to show before the
-    /// scan ends; the browser takes them.
-    pub partial: std::sync::Mutex<Vec<Library>>,
+    pub root: Mutex<PathBuf>,
+    /// Each library as it is catalogued, for incremental browser display.
+    pub partial: Mutex<Vec<Library>>,
     /// Held while an instrument loads ([`Progress::pause`]).
-    paused: (std::sync::Mutex<bool>, std::sync::Condvar),
+    paused: (Mutex<bool>, std::sync::Condvar),
 }
 
 impl Progress {
     /// Whether the scan is canceled. While it is paused, waits first.
     fn canceled(&self) -> bool {
         let (paused, resume) = &self.paused;
-        let held = paused.lock().unwrap_or_else(PoisonError::into_inner);
         let _held = resume
-            .wait_while(held, |p| *p && !self.cancel.load(Ordering::Relaxed))
+            .wait_while(lock(paused), |p| *p && !self.cancel.load(Ordering::Relaxed))
             .unwrap_or_else(PoisonError::into_inner);
         self.cancel.load(Ordering::Relaxed)
     }
 
     /// Holds the scan at its next check while `on`, so an instrument load
-    /// has the disk to itself (one HDD serves both badly).
+    /// has the disk to itself.
     pub fn pause(&self, on: bool) {
-        *self.paused.0.lock().unwrap_or_else(PoisonError::into_inner) = on;
+        *lock(&self.paused.0) = on;
         self.paused.1.notify_all();
     }
 
@@ -267,19 +237,18 @@ impl Progress {
 
     /// The libraries catalogued since the last call.
     pub fn take_partial(&self) -> Vec<Library> {
-        std::mem::take(&mut self.partial.lock().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(&mut lock(&self.partial))
     }
 
     fn catalogued(&self, library: &Library) {
-        (self.partial.lock().unwrap_or_else(PoisonError::into_inner)).push(library.clone());
+        lock(&self.partial).push(library.clone());
     }
 }
 
 /// Lists a bank's programs as paths inside it, or says why it can't.
 pub type Programs<'a> = &'a dyn Fn(&Path) -> Result<Vec<String>, String>;
 
-/// Result of inspecting a bank (`.ufs` or `.sf2`): its preset member paths
-/// together with its structured [`ProtectionStatus`].
+/// Result of inspecting a bank (`.ufs` or `.sf2`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BankListing {
     pub presets: Vec<String>,
@@ -313,22 +282,21 @@ impl BankError {
 /// Lists a bank's programs with structured [`ProtectionStatus`] reporting.
 pub type BankInspector<'a> = &'a dyn Fn(&Path) -> Result<BankListing, BankError>;
 
-/// Files a library keeps beside its instruments that are not instruments
-/// (pictures, docs, monolith parts), not counted as other types.
-const COMPANIONS: [&str; 11] = [
+pub(crate) const PRESETS: &[&str] = &["nki", "nkm", "nksn", "uvip", "sfz", "dspreset", "kontra"];
+pub(crate) const BANKS: &[&str] = &["ufs", "sf2", "sf3"];
+pub(crate) const MONOLITHS: &[&str] = &["nkx", "nkc", "nkr"];
+pub(crate) const AUDIO: &[&str] = &["wav", "ncw", "aif", "aiff", "flac", "ogg"];
+const ART: &[&str] = &["png", "jpg", "jpeg", "nicnt", "nkr"];
+const COMPANIONS: &[&str] = &[
     "png", "jpg", "jpeg", "nkr", "nicnt", "nkx", "nkc", "pdf", "txt", "html", "nkp",
 ];
 
 /// A folder with this many audio files and no presets holds samples only.
 pub(crate) const SAMPLE_ONLY: usize = 64;
-/// Threads listing one root. A root sits on one drive, and on a spinning
-/// one more parallel listings cost more seeks than they save.
-// ponytail: fixed for every drive. Telling an HDD from an SSD takes the
-// seek-penalty query per OS (Windows IOCTL, Linux sysfs, macOS IOKit);
-// add it if first scans of SSD roots get slow.
+/// Threads listing one root (conservative for spinning disks).
 const ROOT_THREADS: usize = 2;
 /// Folders a library keeps no presets in, never searched for libraries.
-const SKIP: [&str; 6] = [
+const SKIP: &[&str] = &[
     "samples",
     "documentation",
     "documents",
@@ -336,6 +304,45 @@ const SKIP: [&str; 6] = [
     "resources",
     "data",
 ];
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Writes `bytes` to `path` via a unique sibling temporary file and atomic rename.
+pub(crate) fn write_atomic(path: &Path, suffix: &str, bytes: &[u8]) -> std::io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{suffix}.{}.{seq}", std::process::id()));
+    let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+pub(crate) fn unescape_xml(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&apos;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+pub(crate) fn path_identity(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
 
 /// Every library in `roots` and its presets; `None` once canceled.
 pub fn scan(
@@ -354,8 +361,7 @@ pub fn scan(
     scan_with_inspector(roots, progress, cache, &inspect)
 }
 
-/// Like [`scan`], but receives structured [`ProtectionStatus`] per bank from
-/// `inspect` so DRM-protected banks carry an explicit protection badge state.
+/// Like [`scan`], but receives structured [`ProtectionStatus`] per bank.
 pub fn scan_with_inspector(
     roots: &[Root],
     progress: &Progress,
@@ -365,11 +371,7 @@ pub fn scan_with_inspector(
     scan_incremental(roots, progress, cache, inspect, &[])
 }
 
-/// Like [`scan_with_inspector`], but a library of `previous` whose stamped
-/// folders are all unchanged is taken as it was: neither its folders nor
-/// its presets are listed again, only stat-ed.
-// ponytail: the folders above libraries are still listed. Stamp them too if
-// a drive of loose vendor folders stays slow.
+/// Like [`scan_with_inspector`], reusing unchanged libraries from `previous`.
 pub fn scan_incremental(
     roots: &[Root],
     progress: &Progress,
@@ -381,26 +383,21 @@ pub fn scan_incremental(
     let mut libraries = Vec::new();
     let mut seen = BTreeSet::new();
     let mut statuses = Vec::new();
+    let counted = |p: &Progress| {
+        (
+            p.files.load(Ordering::Relaxed),
+            p.other.load(Ordering::Relaxed),
+        )
+    };
     for root in roots {
-        (*progress.root.lock().unwrap_or_else(PoisonError::into_inner)).clone_from(&root.path);
+        lock(&progress.root).clone_from(&root.path);
         let before = (issues.len(), libraries.len());
-        let counted = |p: &Progress| {
-            (
-                p.files.load(Ordering::Relaxed),
-                p.other.load(Ordering::Relaxed),
-            )
-        };
         let (files, other) = counted(progress);
         let mut duplicates = 0;
         let founds = detect(root, progress, &mut issues, previous);
-        // Every library found under this root, nested ones included: a library
-        // inside another is catalogued as itself, so the outer one's walk stops
-        // at it rather than listing its presets a second time
-        // ([`visit_within`]).
         let dirs: BTreeSet<PathBuf> = founds.iter().map(|f| path_identity(&f.dir)).collect();
         for found in founds {
-            let key = path_identity(&found.dir);
-            if !seen.insert(key) {
+            if !seen.insert(path_identity(&found.dir)) {
                 duplicates += 1;
                 continue;
             }
@@ -422,11 +419,12 @@ pub fn scan_incremental(
                 libraries.push(library);
             }
         }
-        let error = (issues.iter().skip(before.0))
+        let mine = issues.get(before.0..).unwrap_or_default();
+        let error = mine
+            .iter()
             .find(|i| i.path == root.path && i.kind.is_some())
             .cloned();
         let (files_now, other_now) = counted(progress);
-        let mine = issues.get(before.0..).unwrap_or_default();
         let others = |keep: fn(&Issue) -> bool| {
             mine.iter()
                 .filter(|i| Some(*i) != error.as_ref() && keep(i))
@@ -488,25 +486,24 @@ fn recognized(libraries: &[Library]) -> Vec<(&'static str, usize)> {
     counts
 }
 
-/// Infers a structured [`ProtectionStatus`] from a plain string error returned
-/// by legacy [`Programs`] callbacks.
+/// Infers a structured [`ProtectionStatus`] from a plain string error.
 fn infer_protection(reason: &str) -> ProtectionStatus {
     let lower = reason.to_ascii_lowercase();
-    let diagnostic = lower
+    let pace = lower
         .rsplit(": ")
-        .find(|part| part.starts_with("protected ("));
-    if diagnostic.is_some_and(|part| {
-        matches!(
-            part.split_once(')').map(|(kind, _)| kind),
-            Some(
+        .find(|part| part.starts_with("protected ("))
+        .and_then(|part| part.split_once(')').map(|(k, _)| k))
+        .is_some_and(|k| {
+            matches!(
+                k,
                 "protected (pace / ilok"
                     | "protected (pace/ilok"
                     | "protected (pace"
                     | "protected (ilok"
             )
-        )
-    }) || lower.contains("requires pace/ilok license")
-    {
+        })
+        || lower.contains("requires pace/ilok license");
+    if pace {
         ProtectionStatus::protected(ProtectionSystem::PaceIlok, reason)
     } else if lower.contains("native access") || lower.contains("no .nicnt access") {
         ProtectionStatus::protected(ProtectionSystem::NativeAccess, reason)
@@ -517,15 +514,10 @@ fn infer_protection(reason: &str) -> ProtectionStatus {
     }
 }
 
-pub(crate) fn path_identity(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-}
-
 /// A library folder or loose bank found under a root.
 struct Found {
     dir: PathBuf,
     nicnt: Option<PathBuf>,
-    /// The folder it sits in below the root, which names its vendor.
     vendor: Option<String>,
 }
 
@@ -533,7 +525,6 @@ struct Found {
 #[derive(Default)]
 struct Listing {
     nicnt: Option<PathBuf>,
-    /// An `Instruments` or `Multis` folder.
     instruments: bool,
     samples: bool,
     monolith: bool,
@@ -541,15 +532,33 @@ struct Listing {
     banks: Vec<PathBuf>,
     audio: usize,
     folders: Vec<PathBuf>,
-    /// Files, and files of no type the scan knows.
     files: usize,
     other: usize,
 }
 
-fn ext(path: &Path) -> String {
+pub(crate) fn ext(path: &Path) -> String {
     path.extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default()
+}
+
+/// Resolves `(is_dir, is_file)` for a directory entry, following symlinks and
+/// recording broken symlinks as issues.
+fn entry_kind(
+    path: &Path,
+    kind: std::fs::FileType,
+    issues: &mut Vec<Issue>,
+) -> Option<(bool, bool)> {
+    if !kind.is_symlink() {
+        return Some((kind.is_dir(), kind.is_file()));
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) => Some((meta.is_dir(), meta.is_file())),
+        Err(e) => {
+            issues.push(io_issue(path, &e).prefixed("broken symlink"));
+            None
+        }
+    }
 }
 
 fn list(dir: &Path, issues: &mut Vec<Issue>) -> Listing {
@@ -562,24 +571,16 @@ fn list(dir: &Path, issues: &mut Vec<Issue>) -> Listing {
         }
     };
     for entry in entries.flatten() {
-        let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_lowercase();
-        if name.starts_with('.') {
-            continue;
-        }
         let Ok(kind) = entry.file_type() else {
             continue;
         };
-        let (is_dir, is_file) = if kind.is_symlink() {
-            match std::fs::metadata(&path) {
-                Ok(meta) => (meta.is_dir(), meta.is_file()),
-                Err(e) => {
-                    issues.push(io_issue(&path, &e).prefixed("broken symlink"));
-                    continue;
-                }
-            }
-        } else {
-            (kind.is_dir(), kind.is_file())
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Some((is_dir, is_file)) = entry_kind(&path, kind, issues) else {
+            continue;
         };
         if is_dir {
             match name.as_str() {
@@ -596,13 +597,13 @@ fn list(dir: &Path, issues: &mut Vec<Issue>) -> Listing {
         out.files += 1;
         match ext(&path).as_str() {
             "nicnt" => out.nicnt = out.nicnt.take().or(Some(path)),
-            "nkx" | "nkc" | "nkr" => out.monolith = true,
-            "ufs" | "sf2" | "sf3" => {
+            e if MONOLITHS.contains(&e) => out.monolith = true,
+            e if BANKS.contains(&e) => {
                 out.presets += 1;
                 out.banks.push(path);
             }
-            "nki" | "nkm" | "nksn" | "uvip" | "sfz" | "dspreset" | "kontra" => out.presets += 1,
-            "wav" | "ncw" | "aif" | "aiff" | "flac" | "ogg" => out.audio += 1,
+            e if PRESETS.contains(&e) => out.presets += 1,
+            e if AUDIO.contains(&e) => out.audio += 1,
             e if !COMPANIONS.contains(&e) => out.other += 1,
             _ => {}
         }
@@ -663,13 +664,11 @@ fn detect(
             issues.push(io_issue(&dir, &e));
             Vec::new()
         }
-        Ok(m) if m.is_file() && matches!(ext(&dir).as_str(), "ufs" | "sf2" | "sf3") => {
-            vec![Found {
-                dir,
-                nicnt: None,
-                vendor: None,
-            }]
-        }
+        Ok(m) if m.is_file() && BANKS.contains(&ext(&dir).as_str()) => vec![Found {
+            dir,
+            nicnt: None,
+            vendor: None,
+        }],
         Ok(m) if !m.is_dir() => {
             issues.push(issue(&dir, "not a library folder or UFS/SF2 bank"));
             Vec::new()
@@ -686,26 +685,17 @@ fn detect(
     }
 }
 
-/// One folder to visit in [`search`].
 struct Visit {
     dir: PathBuf,
     depth: usize,
-    /// The first folder below the root that is not a library: the vendor.
     vendor: Option<String>,
-    /// `dir` already sits inside a library.
     within: bool,
-    /// It was reached through a symlink.
     through_symlink: bool,
 }
 
-/// What [`search`]'s threads share.
 #[derive(Default)]
 struct Search {
-    /// Per `(canonical_dir, within)`: whether it was only reached through a
-    /// symlink. A real path revisits a folder first reached through an alias.
     visited: HashMap<(PathBuf, bool), bool>,
-    /// Per canonical library: the best route to it, `(through_symlink,
-    /// depth)` smallest first.
     found: HashMap<PathBuf, ((bool, usize), Found)>,
     issues: Vec<Issue>,
 }
@@ -719,12 +709,11 @@ impl Search {
         progress: &Progress,
     ) {
         match self.found.get_mut(&canonical) {
-            Some((best, slot)) => {
-                if rank < *best {
-                    *best = rank;
-                    *slot = candidate;
-                }
+            Some((best, slot)) if rank < *best => {
+                *best = rank;
+                *slot = candidate;
             }
+            Some(_) => {}
             None => {
                 progress.found.fetch_add(1, Ordering::Relaxed);
                 self.found.insert(canonical, (rank, candidate));
@@ -733,23 +722,14 @@ impl Search {
     }
 }
 
-/// Every library folder and loose bank under `root`, at any depth, found on
-/// all cores ([`discover::par_walk`]). The search skips sample folders and
-/// folders of many audio files without presets. Inside a library, only a
-/// `.nicnt` makes a folder a library of its own. Symlinks are followed, and
-/// canonical paths guard against cycles.
+/// Every library folder and loose bank under `root`, found in parallel.
 fn search(
     root: PathBuf,
     progress: &Progress,
     issues: &mut Vec<Issue>,
     previous: &[Library],
 ) -> Vec<Found> {
-    let shared = std::sync::Mutex::new(Search::default());
-    let lock = || {
-        shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    };
+    let shared = Mutex::new(Search::default());
     let start = Visit {
         dir: root,
         depth: 0,
@@ -761,27 +741,23 @@ fn search(
         if progress.canceled() {
             return Vec::new();
         }
-        let canonical = std::fs::canonicalize(&v.dir).unwrap_or_else(|_| v.dir.clone());
-        let is_symlink = v.through_symlink
-            || std::fs::symlink_metadata(&v.dir)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false);
+        let canonical = path_identity(&v.dir);
+        let through_symlink = v.through_symlink || is_symlink(&v.dir);
         {
-            let mut s = lock();
+            let mut s = lock(&shared);
             match s.visited.get_mut(&(canonical.clone(), v.within)) {
-                Some(prev) if is_symlink || !*prev => return Vec::new(),
+                Some(prev) if through_symlink || !*prev => return Vec::new(),
                 Some(prev) => *prev = false,
                 None => {
-                    s.visited.insert((canonical.clone(), v.within), is_symlink);
+                    s.visited
+                        .insert((canonical.clone(), v.within), through_symlink);
                 }
             }
         }
-        // A library the index knows, unchanged with every library inside
-        // it, is found from its stamps without listing it again.
         if !v.within
             && let Some(known) = unchanged_libraries(&v.dir, previous)
         {
-            let mut s = lock();
+            let mut s = lock(&shared);
             for l in known {
                 let rel = l.dir.strip_prefix(&v.dir).unwrap_or(Path::new(""));
                 let key = if rel.as_os_str().is_empty() {
@@ -789,33 +765,28 @@ fn search(
                 } else {
                     canonical.join(rel)
                 };
-                let vendor = (l.dir == v.dir).then(|| v.vendor.clone()).flatten();
                 let candidate = Found {
                     dir: l.dir.clone(),
                     nicnt: None,
-                    vendor,
+                    vendor: (l.dir == v.dir).then(|| v.vendor.clone()).flatten(),
                 };
-                s.found(key, (is_symlink, v.depth), candidate, progress);
+                s.found(key, (through_symlink, v.depth), candidate, progress);
             }
             return Vec::new();
         }
         progress.folders.fetch_add(1, Ordering::Relaxed);
         let mut found_issues = Vec::new();
         let l = list(&v.dir, &mut found_issues);
-        // Loose banks at the root are libraries of their own, not the root's presets.
         let presets = l.presets - if v.depth == 0 { l.banks.len() } else { 0 };
         let strong =
             l.nicnt.is_some() || l.instruments || (presets > 0 && (l.samples || l.monolith));
-        // Below the root, a folder of presets; at the root, stray presets must
-        // not hide the libraries beside them. Inside a library, only a
-        // `.nicnt` makes a folder a library of its own.
         let library = if v.within {
             l.nicnt.is_some()
         } else {
             strong || (v.depth > 0 && l.presets > 0)
         };
         {
-            let mut s = lock();
+            let mut s = lock(&shared);
             s.issues.append(&mut found_issues);
             if library {
                 let candidate = Found {
@@ -823,18 +794,20 @@ fn search(
                     nicnt: l.nicnt.clone(),
                     vendor: v.vendor.clone(),
                 };
-                s.found(canonical, (is_symlink, v.depth), candidate, progress);
+                s.found(canonical, (through_symlink, v.depth), candidate, progress);
             } else if v.depth == 0 {
                 for bank in &l.banks {
-                    let alias = std::fs::symlink_metadata(bank)
-                        .map(|m| m.file_type().is_symlink())
-                        .unwrap_or(false);
                     let candidate = Found {
                         dir: bank.clone(),
                         nicnt: None,
                         vendor: None,
                     };
-                    s.found(path_identity(bank), (alias, 0), candidate, progress);
+                    s.found(
+                        path_identity(bank),
+                        (is_symlink(bank), 0),
+                        candidate,
+                        progress,
+                    );
                 }
             }
         }
@@ -842,57 +815,49 @@ fn search(
             return Vec::new();
         }
         let inside = v.within || library;
-        // A library's own files are counted by its catalog walk.
         if !inside {
             progress.files.fetch_add(l.files, Ordering::Relaxed);
             progress.other.fetch_add(l.other, Ordering::Relaxed);
         }
-        // Below the root, the first folder that is not a library is its vendor.
-        let vendor = if library {
-            None
-        } else {
-            (v.vendor.clone()).or_else(|| (v.depth > 0).then(|| clean_name(&file_name(&v.dir)).0))
-        };
-        // Inside a library, its own folders (samples, docs, data) hold no
-        // libraries; above one, only sample folders are skipped, so a drive's
-        // `Documents` or `Data` folder is still searched.
-        let skip = |name: &str| {
-            if inside {
-                SKIP.contains(&name)
-            } else {
-                name == "samples"
-            }
-        };
+        let vendor = (!library).then(|| {
+            v.vendor
+                .clone()
+                .or_else(|| (v.depth > 0).then(|| clean_name(&file_name(&v.dir)).0))
+        });
+        let vendor = vendor.flatten();
         (l.folders.into_iter().rev())
-            .filter(|f| !skip(file_name(f).to_lowercase().as_str()))
+            .filter(|f| {
+                let name = file_name(f).to_lowercase();
+                !(if inside {
+                    SKIP.contains(&name.as_str())
+                } else {
+                    name == "samples"
+                })
+            })
             .map(|dir| Visit {
                 dir,
                 depth: v.depth + 1,
                 vendor: vendor.clone(),
                 within: inside,
-                through_symlink: is_symlink,
+                through_symlink,
             })
             .collect()
     });
-    let s = shared
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut found_issues = s.issues;
-    found_issues.sort_by(|a, b| a.path.cmp(&b.path));
-    issues.append(&mut found_issues);
+    let mut s = shared.into_inner().unwrap_or_else(PoisonError::into_inner);
+    s.issues.sort_by(|a, b| a.path.cmp(&b.path));
+    issues.append(&mut s.issues);
     let mut out: Vec<Found> = s.found.into_values().map(|(_, f)| f).collect();
     out.sort_by(|a, b| a.dir.cmp(&b.dir));
     out
 }
 
-/// The libraries of `previous` in `dir`, when `dir` is one of them and
-/// none changed since its stamps ([`index::unchanged`]).
+/// The libraries of `previous` in `dir`, when `dir` is one and none changed.
 fn unchanged_libraries<'a>(dir: &Path, previous: &'a [Library]) -> Option<Vec<&'a Library>> {
-    let inside: Vec<&Library> = (previous.iter())
-        .filter(|l| l.dir.starts_with(dir))
-        .collect();
+    let inside: Vec<&Library> = previous.iter().filter(|l| l.dir.starts_with(dir)).collect();
     let known = inside.iter().any(|l| l.dir == dir)
-        && (inside.iter()).all(|l| !l.stamps.is_empty() && index::unchanged(&l.stamps));
+        && inside
+            .iter()
+            .all(|l| !l.stamps.is_empty() && index::unchanged(&l.stamps));
     known.then_some(inside)
 }
 
@@ -903,8 +868,7 @@ fn file_name(path: &Path) -> String {
         .into_owned()
 }
 
-/// What a library folder holds: its presets (banks opened through
-/// `inspect`) and its banner candidates, from one walk that skips samples.
+/// What a library folder holds: its presets and banner candidates.
 fn catalog(
     found: Found,
     nested: &BTreeSet<PathBuf>,
@@ -1004,8 +968,6 @@ fn catalog(
     })
 }
 
-/// What one library's walk shares: where to report, how to read a bank, and
-/// which folders are libraries of their own.
 struct Walk<'a> {
     nested: &'a BTreeSet<PathBuf>,
     progress: &'a Progress,
@@ -1016,10 +978,23 @@ struct Walk<'a> {
     stamps: &'a mut Vec<(PathBuf, u128)>,
 }
 
-/// The presets and banner candidates under `dir`, skipping sample folders and
-/// the folders of libraries nested inside it (`state.nested`). Follows
-/// symlinks safely with canonical-path cycle tracking, and prefers real regular
-/// file paths over symlink aliases when deduplicating canonical targets.
+/// Inserts `path` keyed by canonical identity, preferring real paths over symlink aliases.
+fn record_best(map: &mut HashMap<PathBuf, (bool, PathBuf)>, path: PathBuf, alias: bool) {
+    let id = path_identity(&path);
+    match map.get_mut(&id) {
+        Some((was_alias, stored)) if *was_alias && !alias => {
+            *stored = path;
+            *was_alias = false;
+        }
+        Some(_) => {}
+        None => {
+            map.insert(id, (alias, path));
+        }
+    }
+}
+
+/// Walks a library folder for presets and banner candidates, skipping samples
+/// and nested libraries with canonical-path cycle tracking.
 fn walk(dir: &Path, state: &mut Walk<'_>, presets: &mut Vec<PathBuf>, art: &mut Vec<PathBuf>) {
     let mut visited: HashMap<PathBuf, bool> = HashMap::new();
     let mut files: HashMap<PathBuf, (bool, PathBuf)> = HashMap::new();
@@ -1029,7 +1004,7 @@ fn walk(dir: &Path, state: &mut Walk<'_>, presets: &mut Vec<PathBuf>, art: &mut 
         if state.progress.canceled() {
             return;
         }
-        let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        let canonical = path_identity(&dir);
         if visited
             .get(&canonical)
             .is_some_and(|&was_symlink| !was_symlink || through_symlink)
@@ -1059,21 +1034,13 @@ fn walk(dir: &Path, state: &mut Walk<'_>, presets: &mut Vec<PathBuf>, art: &mut 
                 continue;
             }
             let path = entry.path();
-            let is_symlink = kind.is_symlink();
-            let (is_dir, is_file) = if is_symlink {
-                match std::fs::metadata(&path) {
-                    Ok(meta) => (meta.is_dir(), meta.is_file()),
-                    Err(e) => {
-                        (state.issues).push(io_issue(&path, &e).prefixed("broken symlink"));
-                        continue;
-                    }
-                }
-            } else {
-                (kind.is_dir(), kind.is_file())
+            let alias = through_symlink || kind.is_symlink();
+            let Some((is_dir, is_file)) = entry_kind(&path, kind, state.issues) else {
+                continue;
             };
             if is_dir {
                 if name != "samples" && !state.nested.contains(&path_identity(&path)) {
-                    stack.push((path, through_symlink || is_symlink));
+                    stack.push((path, alias));
                 }
                 continue;
             }
@@ -1082,36 +1049,11 @@ fn walk(dir: &Path, state: &mut Walk<'_>, presets: &mut Vec<PathBuf>, art: &mut 
             }
             state.progress.files.fetch_add(1, Ordering::Relaxed);
             match ext(&path).as_str() {
-                "nki" | "nkm" | "nksn" | "uvip" | "sfz" | "dspreset" | "kontra" | "ufs" | "sf2"
-                | "sf3" => {
-                    let alias = through_symlink || is_symlink;
-                    let id = path_identity(&path);
-                    match files.get_mut(&id) {
-                        Some((was_alias, stored)) if *was_alias && !alias => {
-                            *stored = path;
-                            *was_alias = false;
-                        }
-                        Some(_) => {}
-                        None => {
-                            files.insert(id, (alias, path));
-                        }
-                    }
+                e if PRESETS.contains(&e) || BANKS.contains(&e) => {
+                    record_best(&mut files, path, alias);
                 }
-                "png" | "jpg" | "jpeg" | "nicnt" | "nkr" => {
-                    let alias = through_symlink || is_symlink;
-                    let id = path_identity(&path);
-                    match artwork.get_mut(&id) {
-                        Some((was_alias, stored)) if *was_alias && !alias => {
-                            *stored = path;
-                            *was_alias = false;
-                        }
-                        Some(_) => {}
-                        None => {
-                            artwork.insert(id, (alias, path));
-                        }
-                    }
-                }
-                "wav" | "ncw" | "aif" | "aiff" | "flac" | "ogg" => {}
+                e if ART.contains(&e) => record_best(&mut artwork, path, alias),
+                e if AUDIO.contains(&e) => {}
                 e if !COMPANIONS.contains(&e) => {
                     state.progress.other.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1124,10 +1066,11 @@ fn walk(dir: &Path, state: &mut Walk<'_>, presets: &mut Vec<PathBuf>, art: &mut 
     files.sort();
     let mut banks = Vec::new();
     for path in files {
-        match ext(&path).as_str() {
-            "ufs" => banks.push((path, true)),
-            "sf2" | "sf3" => banks.push((path, false)),
-            _ => presets.push(path),
+        let e = ext(&path);
+        if BANKS.contains(&e.as_str()) {
+            banks.push((path, e == "ufs"));
+        } else {
+            presets.push(path);
         }
     }
     for (path, is_ufs) in banks {
@@ -1136,11 +1079,11 @@ fn walk(dir: &Path, state: &mut Walk<'_>, presets: &mut Vec<PathBuf>, art: &mut 
         }
         bank_presets(
             &path,
-            &mut *state.cache,
+            state.cache,
             state.inspect,
-            &mut *state.issues,
+            state.issues,
             presets,
-            &mut *state.protection,
+            state.protection,
         );
         if is_ufs {
             art.push(path);
@@ -1156,6 +1099,15 @@ fn bank_presets(
     presets: &mut Vec<PathBuf>,
     library_protection: &mut ProtectionStatus,
 ) {
+    let record = |prot: &ProtectionStatus,
+                  reason: String,
+                  issues: &mut Vec<Issue>,
+                  dst: &mut ProtectionStatus| {
+        if prot.is_protected() && dst.is_open() {
+            *dst = prot.clone();
+        }
+        issues.push(issue_with_protection(bank, reason, prot.clone()));
+    };
     match cache.bank_listing(bank, inspect) {
         Ok(listing) => {
             presets.extend(
@@ -1165,22 +1117,11 @@ fn bank_presets(
                     .map(|m| bank.join(m.replace('\\', "/"))),
             );
             if listing.protection.is_protected() {
-                issues.push(issue_with_protection(
-                    bank,
-                    listing.protection.to_string(),
-                    listing.protection.clone(),
-                ));
-                if library_protection.is_open() {
-                    *library_protection = listing.protection;
-                }
+                let reason = listing.protection.to_string();
+                record(&listing.protection, reason, issues, library_protection);
             }
         }
-        Err(err) => {
-            if err.protection.is_protected() && library_protection.is_open() {
-                *library_protection = err.protection.clone();
-            }
-            issues.push(issue_with_protection(bank, err.reason, err.protection));
-        }
+        Err(err) => record(&err.protection, err.reason, issues, library_protection),
     }
 }
 
@@ -1202,8 +1143,7 @@ fn art_rank(path: &Path) -> usize {
     }
 }
 
-/// `libraries` sorted by name, each name made unique: the vendor in
-/// brackets first, then a number.
+/// `libraries` sorted by name, each name made unique: vendor in brackets, then number.
 pub(crate) fn unique(mut libraries: Vec<Library>) -> Vec<Library> {
     libraries.sort_by_cached_key(|l| (natural(&l.name), l.dir.clone()));
     let mut taken = BTreeSet::new();

@@ -7,6 +7,8 @@
 //! [`Plan::zone_table`]); the host builds their playing zones off the audio
 //! thread (`kontra_prepare::user_zones`).
 
+use std::sync::Arc;
+
 use kontra_ir as ir;
 use kontra_plan::files::{DetectJob, FileReply, FileRequest};
 use kontra_vm::{Action, HostCall, HostValue, Text};
@@ -14,8 +16,8 @@ use kontra_vm::{Action, HostCall, HostValue, Text};
 use crate::Engine;
 use crate::detect::{self, Audio, Kind};
 use crate::queue::Exit;
+use crate::script::{host_dispatch, text_val};
 use crate::zone_edits::Edit;
-use std::sync::Arc;
 
 /// Longest sample a detection reads: a minute at 48 kHz.
 const MAX_FRAMES: u64 = 48_000 * 60;
@@ -61,10 +63,8 @@ pub fn detect_sample(sample: &ir::Sample, what: u8) -> Option<f64> {
 fn invalid(what: u8) -> f64 {
     match kind_of(what) {
         // The reference 8.13 writes -1 for a key it cannot find, not its
-        // invalid-key constant (the detect_laws probe).
-        Kind::Key | Kind::Class => -1.0,
-        // The reference 8.13 (conformance units real_const_detect_*).
-        Kind::Tempo => -1.0,
+        // invalid-key constant (the detect_laws probe); tempo is -1 as well.
+        Kind::Key | Kind::Class | Kind::Tempo => -1.0,
         Kind::Pitch | Kind::Loudness | Kind::Peak | Kind::Rms => 1_000_000.0,
     }
 }
@@ -79,20 +79,44 @@ fn cell_value(what: u8, value: Option<f64>) -> i64 {
 }
 
 impl Engine {
+    /// Applies a user-zone sample or loop edit: inline during `on init` (-1),
+    /// otherwise queued for the host and completed asynchronously.
+    fn edit_user_zone(&mut self, zone: i32, edit: Edit) -> i32 {
+        let user = u32::try_from(zone)
+            .ok()
+            .filter(|&z| self.plan.is_user_zone(z));
+        match (user, self.building) {
+            (None, true) => -1,
+            (None, false) => self.start_async(Exit::Failed),
+            (Some(z), true) => {
+                match edit {
+                    Edit::Sample(path) => {
+                        if let Some(sample) = crate::zone_edits::describe(path.as_str()) {
+                            Arc::make_mut(&mut self.plan).set_user_sample(z, Arc::new(sample));
+                        }
+                    }
+                    Edit::Loop(i, p, v) => {
+                        Arc::make_mut(&mut self.plan).set_user_loop(z, i, p, v);
+                    }
+                    Edit::Par(_, _) => {}
+                }
+                -1
+            }
+            (Some(z), false) => self.queue_zone_edit(z, edit),
+        }
+    }
+
     /// The zone commands above; None for any other action.
     pub(crate) fn zone_call(&mut self, call: &mut HostCall<'_>) -> Option<HostValue> {
         use Action::*;
         let int = |i: usize| call.ints.get(i).map_or(0, |&v| v as i32);
-        Some(match call.action {
+        let z0 = || u32::try_from(int(0)).ok();
+        host_dispatch!(opt call.action, {
             GetSample => {
                 let what = int(1);
                 let mut text = Text::EMPTY;
-                if let Some(p) = u32::try_from(int(0))
-                    .ok()
-                    .and_then(|id| self.plan.zone_sample(id))
-                {
+                if let Some(p) = z0().and_then(|id| self.plan.zone_sample(id)) {
                     let p = &p.file;
-                    // A lossy name borrows unless the path is not UTF-8.
                     let part = match what {
                         // $NI_FILE_NAME: without folder or extension.
                         0 => p.file_stem().map(|s| s.to_string_lossy()),
@@ -111,131 +135,58 @@ impl Engine {
                         text = Text::from_str_cut(part).0;
                     }
                 }
-                *call.text_out = text;
-                HostValue::Text
-            }
+                text_val(call.text_out, text)
+            },
             // The zone at an index of the instrument's list; -1 past its end.
-            GetZoneId => HostValue::Int(
-                usize::try_from(int(0))
-                    .ok()
-                    .and_then(|i| self.plan.zone_id_at(i))
-                    .map_or(-1, |id| i32::try_from(id).unwrap_or(-1)),
-            ),
+            GetZoneId => usize::try_from(int(0))
+                .ok()
+                .and_then(|i| self.plan.zone_id_at(i))
+                .and_then(|id| i32::try_from(id).ok())
+                .unwrap_or(-1),
             // Every zone the instrument saved, played or not.
-            GetNumZones => HostValue::Int(self.plan.zone_count() as i32),
+            GetNumZones => self.plan.zone_count(),
             // The whole sample, microseconds; -1 for a zone the instrument lacks.
-            GetSampleLength => HostValue::Int(
-                u32::try_from(int(0))
-                    .ok()
-                    .and_then(|id| self.plan.zone_sample_length_us(id))
-                    .unwrap_or(-1),
-            ),
-            // Zone slice queries (microseconds and slice indices):
-            // - slice start and length are in microseconds (rounded from frames).
-            // - an unsliced or absent zone answers 0 for all six commands; a
-            //   sliced zone answers -1 for an unused or out-of-range loop slot.
-            NumSlicesZone => HostValue::Int(
-                u32::try_from(int(0))
-                    .ok()
-                    .map_or(0, |id| self.plan.zone_num_slices(id)),
-            ),
-            ZoneSliceStart => HostValue::Int(
-                u32::try_from(int(0))
-                    .ok()
-                    .map_or(0, |id| self.plan.zone_slice_start_us(id, int(1))),
-            ),
-            ZoneSliceLength => HostValue::Int(
-                u32::try_from(int(0))
-                    .ok()
-                    .map_or(0, |id| self.plan.zone_slice_length_us(id, int(1))),
-            ),
-            ZoneSliceIdxLoopStart => HostValue::Int(
-                u32::try_from(int(0))
-                    .ok()
-                    .map_or(0, |id| self.plan.zone_slice_loop_start(id, int(1))),
-            ),
-            ZoneSliceIdxLoopEnd => HostValue::Int(
-                u32::try_from(int(0))
-                    .ok()
-                    .map_or(0, |id| self.plan.zone_slice_loop_end(id, int(1))),
-            ),
-            ZoneSliceLoopCount => HostValue::Int(
-                u32::try_from(int(0))
-                    .ok()
-                    .map_or(0, |id| self.plan.zone_slice_loop_count(id, int(1))),
-            ),
+            GetSampleLength => z0().and_then(|id| self.plan.zone_sample_length_us(id)).unwrap_or(-1),
+            // Zone slice queries (microseconds and slice indices); unsliced/absent -> 0.
+            NumSlicesZone => z0().map_or(0, |id| self.plan.zone_num_slices(id)),
+            ZoneSliceStart => z0().map_or(0, |id| self.plan.zone_slice_start_us(id, int(1))),
+            ZoneSliceLength => z0().map_or(0, |id| self.plan.zone_slice_length_us(id, int(1))),
+            ZoneSliceIdxLoopStart => z0().map_or(0, |id| self.plan.zone_slice_loop_start(id, int(1))),
+            ZoneSliceIdxLoopEnd => z0().map_or(0, |id| self.plan.zone_slice_loop_end(id, int(1))),
+            ZoneSliceLoopCount => z0().map_or(0, |id| self.plan.zone_slice_loop_count(id, int(1))),
             GetZoneStatus => {
-                let id = u32::try_from(int(0)).ok();
+                let id = z0();
                 let group = id.and_then(|z| self.plan.zone_group(z)).map(|g| g as usize);
                 // $NI_ZONE_STATUS_EMPTY 0 (a user zone with no sample), _LOADED 1,
-                // _PURGED 2; a zone the instrument lacks reads purged (measured,
-                // probes/ksp/zone_and_detect.kspp).
-                HostValue::Int(match group {
+                // _PURGED 2; a zone the instrument lacks reads purged.
+                match group {
                     None => 2,
                     Some(_) if id.is_some_and(|z| self.plan.is_empty_user_zone(z)) => 0,
                     Some(g) if self.groups.get(g).is_some_and(|g| g.purged) => 2,
                     Some(_) => 1,
-                })
-            }
+                }
+            },
             // -1 past the eighth loop; the modes of a saved loop are unmeasured.
-            GetLoopPar => HostValue::Int(
-                u32::try_from(int(0))
-                    .ok()
-                    .map_or(0, |id| self.plan.zone_loop_par(id, int(1), int(2))),
-            ),
-            // Only user zones take a sample or a loop; in `on init` they land at
-            // once (-1), elsewhere the host builds them and the async completes.
+            GetLoopPar => z0().map_or(0, |id| self.plan.zone_loop_par(id, int(1), int(2))),
             SetSample => {
-                let user = u32::try_from(int(0))
-                    .ok()
-                    .filter(|&z| self.plan.is_user_zone(z));
                 let path = call.texts.first().copied().unwrap_or(Text::EMPTY);
-                match (user, self.building) {
-                    (None, true) => HostValue::Int(-1),
-                    (None, false) => HostValue::Int(self.start_async(Exit::Failed)),
-                    (Some(z), true) => {
-                        if let Some(sample) = crate::zone_edits::describe(path.as_str()) {
-                            Arc::make_mut(&mut self.plan).set_user_sample(z, Arc::new(sample));
-                        }
-                        HostValue::Int(-1)
-                    }
-                    (Some(z), false) => HostValue::Int(self.queue_zone_edit(z, Edit::Sample(path))),
-                }
-            }
-            SetLoopPar => {
-                let user = u32::try_from(int(0))
-                    .ok()
-                    .filter(|&z| self.plan.is_user_zone(z));
-                let what = Edit::Loop(int(1), int(2), int(3));
-                match (user, self.building) {
-                    (None, true) => HostValue::Int(-1),
-                    (None, false) => HostValue::Int(self.start_async(Exit::Failed)),
-                    (Some(z), true) => {
-                        if let Edit::Loop(i, p, v) = what {
-                            Arc::make_mut(&mut self.plan).set_user_loop(z, i, p, v);
-                        }
-                        HostValue::Int(-1)
-                    }
-                    (Some(z), false) => HostValue::Int(self.queue_zone_edit(z, what)),
-                }
-            }
+                self.edit_user_zone(int(0), Edit::Sample(path))
+            },
+            SetLoopPar => self.edit_user_zone(int(0), Edit::Loop(int(1), int(2), int(3))),
             // Only `on init` makes user zones.
             SetNumUserZones => {
                 if self.building {
-                    let n = usize::try_from(int(0)).unwrap_or(0);
-                    Arc::make_mut(&mut self.plan).make_user_zones(n);
+                    Arc::make_mut(&mut self.plan).make_user_zones(usize::try_from(int(0)).unwrap_or(0));
                 } else {
                     self.count_unhandled(call.action);
                 }
-                HostValue::Nothing
-            }
-            NumUserZones => HostValue::Int(self.plan.user_zone_ids().count() as i32),
-            UserZoneIds => HostValue::Int(
-                usize::try_from(int(0))
-                    .ok()
-                    .and_then(|i| self.plan.user_zone_ids().nth(i))
-                    .map_or(-1, |id| i32::try_from(id).unwrap_or(-1)),
-            ),
+            },
+            NumUserZones => self.plan.user_zone_ids().count(),
+            UserZoneIds => usize::try_from(int(0))
+                .ok()
+                .and_then(|i| self.plan.user_zone_ids().nth(i))
+                .and_then(|id| i32::try_from(id).ok())
+                .unwrap_or(-1),
             // The Mapping Editor selects nothing here: the list is just its end mark.
             GetSelZonesIdx => {
                 if let Some(cell) = usize::try_from(int(0))
@@ -244,8 +195,7 @@ impl Engine {
                 {
                     *cell = -1;
                 }
-                HostValue::Nothing
-            }
+            },
             DetectKey | DetectPitch | DetectLoudness | DetectPeak | DetectRms | DetectTempo
             | DetectSampleType | DetectDrumType | DetectInstrumentType => {
                 let what = match call.action {
@@ -266,47 +216,32 @@ impl Engine {
                     .and_then(|id| self.plan.zone_sample(id))
                     .cloned();
                 if self.building {
-                    // Under construction (off the audio thread): measured at
-                    // once. A zone with no sample leaves the variable as it
-                    // was (the reference 8.13, detect_tone probe).
+                    // Under construction (off the audio thread): measured at once.
+                    // A zone with no sample leaves the variable as it was.
                     let value = sample.map(|s| detect_sample(&s, what));
                     if let (Some(c), Some(value)) = (call.cells.get_mut(cell as usize), value) {
                         *c = cell_value(what, value);
                     }
-                    return Some(HostValue::Int(-1));
-                }
-                let Some(z) = u32::try_from(zone).ok().filter(|_| sample.is_some()) else {
+                    -1
+                } else if let Some(z) = u32::try_from(zone).ok().filter(|_| sample.is_some()) {
+                    let request = FileRequest {
+                        len: 1,
+                        detect: Some(DetectJob { zone: z, what, cell }),
+                        ..self.base_file_request()
+                    };
+                    self.request_file(request)
+                } else {
                     if let Some(c) = call.cells.get_mut(cell as usize) {
                         *c = cell_value(what, None);
                     }
-                    return Some(HostValue::Int(self.start_async(Exit::Failed)));
-                };
-                let request = FileRequest {
-                    slot: self.running.slot,
-                    id: 0,
-                    base: 0,
-                    len: 1,
-                    kind: kontra_plan::files::ArrayKind::Int,
-                    path: Text::EMPTY,
-                    name: Text::EMPTY,
-                    save: false,
-                    midi: None,
-                    detect: Some(DetectJob {
-                        zone: z,
-                        what,
-                        cell,
-                    }),
-                    navigate: None,
-                };
-                HostValue::Int(self.request_file(request))
-            }
+                    self.start_async(Exit::Failed)
+                }
+            },
             RedirectOutput => {
-                // $OUTPUT_TYPE_BUS_OUT n is plan bus n + 1; the master and aux
-                // outputs are the one stereo output, the main bus.
-                let (kind, index) = (int(1), int(2));
+                // $OUTPUT_TYPE_BUS_OUT n is plan bus n + 1; master and aux are the main bus.
                 let buses = self.buses.len();
-                let to = match kind {
-                    3 => usize::try_from(index)
+                let to = match int(1) {
+                    3 => usize::try_from(int(2))
                         .ok()
                         .map(|n| n + 1)
                         .filter(|&b| b < buses),
@@ -314,11 +249,9 @@ impl Engine {
                     _ => None,
                 };
                 self.each(int(0), |n| {
-                    n.redirect = to.and_then(|b| u8::try_from(b).ok())
+                    n.redirect = to.and_then(|b| u8::try_from(b).ok());
                 });
-                HostValue::Nothing
-            }
-            _ => return None,
+            },
         })
     }
 

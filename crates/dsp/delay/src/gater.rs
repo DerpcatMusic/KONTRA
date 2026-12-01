@@ -4,6 +4,8 @@
 //! Real-time safe: zero allocations on [`Gater::process`], per-sample parameter
 //! smoothing, and deterministic LCG noise generation.
 
+use kontra_dsp_core::math::fast_sin_cos_cycles_f32;
+
 use crate::slice_buf::{BeatClock, Smoother, flush};
 
 /// Settings for [`Gater`] in physical units.
@@ -33,6 +35,7 @@ const NOISE_SCALE: f32 = 4.656_613e-10; // 2^-31
 pub struct Gater {
     s: GaterSettings,
     rate: f32,
+    env_coeff: f32,
     clock: BeatClock,
     shape: Smoother,
     noise: Smoother,
@@ -49,9 +52,11 @@ impl Gater {
     #[must_use]
     pub fn new(s: GaterSettings, rate: u32) -> Self {
         let rate_f = rate.max(1) as f32;
+        let env_coeff = 1.0 - (-1.0 / (0.002 * rate_f)).exp();
         Self {
             s,
             rate: rate_f,
+            env_coeff,
             clock: BeatClock::new(),
             shape: Smoother::new(s.shape.clamp(0.0, 1.0), SMOOTH_S, rate_f),
             noise: Smoother::new(s.noise.clamp(0.0, 1.0), SMOOTH_S, rate_f),
@@ -88,7 +93,7 @@ impl Gater {
         if self.s.stutter { base * 2.0 } else { base }
     }
 
-    #[inline]
+    #[inline(always)]
     fn next_noise(&mut self) -> f32 {
         // Classic 32-bit LCG (x = x * 1103515245 + 12345).
         self.lcg = self.lcg.wrapping_mul(0x41c6_4e6d).wrapping_add(0x3039);
@@ -98,6 +103,7 @@ impl Gater {
     /// Processes stereo audio in place. Zero allocations, real-time safe.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         let inv_rate = 1.0 / f64::from(self.rate);
+        let env_coeff = self.env_coeff;
         let step_hz = self.effective_hz();
         let shape_t = self.s.shape.clamp(0.0, 1.0);
         let noise_t = self.s.noise.clamp(0.0, 1.0);
@@ -105,7 +111,82 @@ impl Gater {
         let in_t = if self.s.mute_input { 0.0 } else { 1.0 };
         let act_t = if self.s.active { 1.0 } else { 0.0 };
 
+        let settled = (self.shape.get() - shape_t).abs() <= 1e-7
+            && (self.noise.get() - noise_t).abs() <= 1e-7
+            && (self.mix.get() - mix_t).abs() <= 1e-7
+            && (self.input_gain.get() - in_t).abs() <= 1e-7
+            && (self.active_mix.get() - act_t).abs() <= 1e-7;
+
         let mut peak = 0.0f32;
+
+        if settled {
+            let duty = 0.15 + 0.70 * shape_t;
+            let r = (0.03 + 0.12 * shape_t)
+                .min(0.45 * duty)
+                .min(0.45 * (1.0 - duty))
+                .max(1e-4);
+            let fall_end = (duty + r).min(1.0);
+            let inv_r = 0.5 / r;
+            let inv_fall = 0.5 / (fall_end - duty).max(1e-4);
+            let has_noise = noise_t > 1e-6;
+            let noise_scale = noise_t * 0.25;
+            let dry_g = 1.0 - mix_t;
+            let mut env = self.env;
+
+            if !has_noise && act_t == 1.0 && in_t == 1.0 && mix_t == 1.0 {
+                for frame in io {
+                    let (phase_f64, _) = self.clock.tick(step_hz, inv_rate);
+                    let target =
+                        gate_trapezoid_fast(phase_f64 as f32, duty, r, fall_end, inv_r, inv_fall);
+                    env = flush(
+                        env.algebraic_add((target.algebraic_sub(env)).algebraic_mul(env_coeff)),
+                    );
+                    let out_l = flush(frame[0].algebraic_mul(env));
+                    let out_r = flush(frame[1].algebraic_mul(env));
+                    peak = peak.max(out_l.abs()).max(out_r.abs());
+                    *frame = [out_l, out_r];
+                }
+            } else if !has_noise {
+                let wet_in = in_t * mix_t;
+                for frame in io {
+                    let [dry_l, dry_r] = *frame;
+                    let (phase_f64, _) = self.clock.tick(step_hz, inv_rate);
+                    let target =
+                        gate_trapezoid_fast(phase_f64 as f32, duty, r, fall_end, inv_r, inv_fall);
+                    env = flush(
+                        env.algebraic_add((target.algebraic_sub(env)).algebraic_mul(env_coeff)),
+                    );
+                    let gate = 1.0 + (env - 1.0) * act_t;
+                    let total_g = dry_g.algebraic_add(wet_in.algebraic_mul(gate));
+                    let out_l = flush(dry_l.algebraic_mul(total_g));
+                    let out_r = flush(dry_r.algebraic_mul(total_g));
+                    peak = peak.max(out_l.abs()).max(out_r.abs());
+                    *frame = [out_l, out_r];
+                }
+            } else {
+                for frame in io {
+                    let [dry_l, dry_r] = *frame;
+                    let (phase_f64, _) = self.clock.tick(step_hz, inv_rate);
+                    let target =
+                        gate_trapezoid_fast(phase_f64 as f32, duty, r, fall_end, inv_r, inv_fall);
+                    env = flush(
+                        env.algebraic_add((target.algebraic_sub(env)).algebraic_mul(env_coeff)),
+                    );
+                    let gate = 1.0 + (env - 1.0) * act_t;
+                    let n_l = self.next_noise() * noise_scale;
+                    let n_r = self.next_noise() * noise_scale;
+                    let wet_l = (dry_l * in_t + n_l) * gate;
+                    let wet_r = (dry_r * in_t + n_r) * gate;
+                    let out_l = flush(dry_l + (wet_l - dry_l) * mix_t);
+                    let out_r = flush(dry_r + (wet_r - dry_r) * mix_t);
+                    peak = peak.max(out_l.abs()).max(out_r.abs());
+                    *frame = [out_l, out_r];
+                }
+            }
+            self.env = env;
+            self.written = peak;
+            return;
+        }
 
         for frame in io {
             let [dry_l, dry_r] = *frame;
@@ -118,28 +199,29 @@ impl Gater {
             let in_gain = self.input_gain.tick(in_t);
             let act = self.active_mix.tick(act_t);
 
-            // Duty cycle spans 0.15 (sharp staccato) to 0.85 (wide); ramp is
-            // placed symmetrically so full-width half-maximum equals `duty`.
             let duty = 0.15 + 0.70 * shape;
-            let ramp = (0.03 + 0.12 * shape)
+            let r = (0.03 + 0.12 * shape)
                 .min(0.45 * duty)
-                .min(0.45 * (1.0 - duty));
-            let target_gate = gate_trapezoid(phase, duty, ramp);
+                .min(0.45 * (1.0 - duty))
+                .max(1e-4);
+            let fall_end = (duty + r).min(1.0);
+            let target_gate = gate_trapezoid_fast(
+                phase,
+                duty,
+                r,
+                fall_end,
+                0.5 / r,
+                0.5 / (fall_end - duty).max(1e-4),
+            );
 
-            // Slight de-clicking follower on the gate envelope.
-            let env_coeff = 1.0 - (-1.0 / (0.002 * self.rate)).exp();
             self.env = flush(self.env + (target_gate - self.env) * env_coeff);
             let gate = 1.0 + (self.env - 1.0) * act;
 
-            let n_l = if noise_amt > 1e-6 {
-                self.next_noise() * noise_amt * 0.25
+            let (n_l, n_r) = if noise_amt > 1e-6 {
+                let s = noise_amt * 0.25;
+                (self.next_noise() * s, self.next_noise() * s)
             } else {
-                0.0
-            };
-            let n_r = if noise_amt > 1e-6 {
-                self.next_noise() * noise_amt * 0.25
-            } else {
-                0.0
+                (0.0, 0.0)
             };
 
             let wet_l = (dry_l * in_gain + n_l) * gate;
@@ -155,18 +237,23 @@ impl Gater {
 }
 
 /// Smooth raised-cosine trapezoidal gate on `phase` in `[0, 1)` whose
-/// half-amplitude width equals `duty`.
-#[inline]
-fn gate_trapezoid(phase: f32, duty: f32, ramp: f32) -> f32 {
-    let r = ramp.max(1e-4);
-    let fall_end = (duty + r).min(1.0);
+/// half-amplitude width equals `duty`, using `fast_sin_cos_cycles_f32` (`cos(pi*u) = cos(2*pi*(0.5*u))`).
+#[inline(always)]
+fn gate_trapezoid_fast(
+    phase: f32,
+    duty: f32,
+    r: f32,
+    fall_end: f32,
+    inv_r_half: f32,
+    inv_fall_half: f32,
+) -> f32 {
     if phase < r {
-        0.5 * (1.0 - (std::f32::consts::PI * phase / r).cos())
+        0.5 * (1.0 - fast_sin_cos_cycles_f32(phase * inv_r_half).1)
     } else if phase < duty {
         1.0
     } else if phase < fall_end {
-        let u = (phase - duty) / (fall_end - duty).max(1e-4);
-        0.5 * (1.0 + (std::f32::consts::PI * u).cos())
+        let c = fast_sin_cos_cycles_f32((phase - duty) * inv_fall_half).1;
+        0.5 * (1.0 + c)
     } else {
         0.0
     }
@@ -178,8 +265,6 @@ mod tests {
 
     #[test]
     fn gater_enforces_exact_tempo_locked_duty_cycle() {
-        // 120 BPM quarter-note steps -> 2 Hz (0.5s period = 24,000 frames at 48 kHz).
-        // shape = 0.5 -> duty = 0.50 (12,000 frames open, 12,000 frames closed).
         let mut g = Gater::new(
             GaterSettings {
                 rate_hz: 2.0,
@@ -194,8 +279,6 @@ mod tests {
         );
         let mut io = vec![[1.0f32; 2]; 48_000];
         g.process(&mut io);
-        // Second cycle (frames 24_000..48_000): middle of open half (~30_000) is ~1.0,
-        // middle of closed half (~42_000) is ~0.0.
         assert!(io[30_000][0] > 0.95, "open {}", io[30_000][0]);
         assert!(io[42_000][0] < 0.02, "closed {}", io[42_000][0]);
         let open_count = io[24_000..48_000].iter().filter(|f| f[0] > 0.5).count();
@@ -223,7 +306,6 @@ mod tests {
             .windows(2)
             .filter(|w| w[0][0] <= 0.5 && w[1][0] > 0.5)
             .count();
-        // 4 Hz over 1 s -> 3 or 4 rising edges (initial starts near 0).
         assert!((3..=4).contains(&rising_edges), "edges {rising_edges}");
     }
 }

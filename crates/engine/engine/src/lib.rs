@@ -84,7 +84,7 @@ pub use ledger::NoteRef;
 pub use pgs::PgsBudget;
 pub use plan::{
     Atom, Bus, Control, Crossfade, Dormant, Group, Level, ModSync, Plan, ReleaseZones, Response,
-    RoundRobin, RrCounter, SustainPedal, Trigger, Zone,
+    RoundRobin, RrCounter, SustainPedal, Trigger, Zone, compute_mod_mask, mod_bits,
 };
 pub use queue::Timed;
 pub use racks::PreparedRacks;
@@ -349,8 +349,12 @@ pub struct Engine {
     groups: Box<[Group]>,
     /// Pre-allocated per-group envelope followers, indexed by `[group][idx]`.
     followers: Box<[Box<[kontra_dsp::dynamics::EnvelopeFollower]>]>,
+    /// True if any group has at least one envelope follower.
+    has_followers: bool,
     /// Pre-allocated scratch buffer for tapping voice audio into group followers.
     follower_scratch: Box<[[f32; 2]]>,
+    /// Pre-allocated 4-voice scratch buffers for SIMD LP2/LP4 batching (zero RT stack memset).
+    lp_batch_bufs: Vec<[[f32; 2]; MAX_SPAN as usize]>,
     /// Each portamento scope's latest note ([`glide`]).
     glides: [glide::Latest; glide::SCOPES],
     /// The last two notes to arrive (played keys and script notes) and their keys, newest first
@@ -398,8 +402,22 @@ pub struct Engine {
     /// Per-group stereo sum buffers feeding [`Self::graph`]'s group inputs
     /// (empty when it has none).
     group_mix: Box<[Box<[[f32; 2]]>]>,
+    /// Per-group high-water dirty length for `group_mix` (0 = guaranteed zero).
+    group_mix_dirty_len: Box<[usize]>,
+    /// Pre-allocated list of group indices written in the current span.
+    dirty_groups: Vec<usize>,
+    /// Per-bus high-water dirty length for `buses[b].mix` (0 = guaranteed zero).
+    bus_dirty_len: Box<[usize]>,
+    /// Pre-allocated list of bus indices written in the current span.
+    dirty_buses: Vec<usize>,
     /// True during a span when any voice redirected its output to a bus in graph mode.
     graph_redirected: bool,
+    /// When enabled, `process_multi` accumulates per-stage timings into `stage_ns`.
+    stage_timing: bool,
+    /// Per-block stage timings in nanoseconds:
+    /// `[0]` Script/Events, `[1]` Mod/Control, `[2]` Voice Render,
+    /// `[3]` Voice Filters, `[4]` Groups/Chains, `[5]` Bus/Master FX.
+    pub stage_ns: [u64; 6],
 }
 
 impl Engine {
@@ -450,6 +468,7 @@ impl Engine {
         // (max 32 steps + sentinel) at engine construction so live script edits
         // never allocate on the audio thread.
         for g in &mut shared {
+            g.refresh_mod_mask();
             for e in &mut g.envelopes {
                 if e.points.capacity() < 32 {
                     e.points.reserve(32 - e.points.len());
@@ -580,6 +599,10 @@ impl Engine {
         } else {
             Box::new([])
         };
+        let group_mix_dirty_len: Box<[usize]> = vec![0; group_mix.len()].into_boxed_slice();
+        let dirty_groups = Vec::with_capacity(group_mix.len());
+        let bus_dirty_len: Box<[usize]> = vec![0; plan.buses.len()].into_boxed_slice();
+        let dirty_buses = Vec::with_capacity(plan.buses.len());
         let followers: Box<[Box<[kontra_dsp::dynamics::EnvelopeFollower]>]> = shared
             .iter()
             .map(|g| {
@@ -600,7 +623,9 @@ impl Engine {
                     .into_boxed_slice()
             })
             .collect();
+        let has_followers = followers.iter().any(|fs| !fs.is_empty());
         let follower_scratch = vec![[0.0; 2]; MAX_SPAN as usize].into_boxed_slice();
+        let lp_batch_bufs = vec![[[0.0f32; 2]; MAX_SPAN as usize]; 4];
         let mut engine = Self {
             #[cfg(feature = "trace")]
             trace: _trace_capacity.map(trace::Trace::new),
@@ -644,7 +669,9 @@ impl Engine {
             reshaped: shared.iter().map(reshaped::Reshaped::of).collect(),
             groups: shared,
             followers,
+            has_followers,
             follower_scratch,
+            lp_batch_bufs,
             glides: [glide::Latest::default(); glide::SCOPES],
             heard: [None; 2],
             lines: vec![mono::Line::default(); mono::LINES].into(),
@@ -714,7 +741,13 @@ impl Engine {
             graph,
             graph_error,
             group_mix,
+            group_mix_dirty_len,
+            dirty_groups,
+            bus_dirty_len,
+            dirty_buses,
             graph_redirected: false,
+            stage_timing: false,
+            stage_ns: [0; 6],
         };
         for ch in engine.cc_values.iter_mut() {
             ch[7] = 100;
@@ -758,6 +791,22 @@ impl Engine {
         self.stats
     }
 
+    /// Enables or disables lightweight per-stage timing telemetry in [`Self::process_multi`].
+    pub fn set_stage_timing(&mut self, enabled: bool) {
+        self.stage_timing = enabled;
+        if !enabled {
+            self.stage_ns = [0; 6];
+        }
+    }
+
+    /// Per-stage timings (ns) from the last [`Self::process_multi`] block:
+    /// `[0]` Script/Events, `[1]` Mod/Control, `[2]` Voice Render,
+    /// `[3]` Voice Filters, `[4]` Groups/Chains, `[5]` Bus/Master FX.
+    #[must_use]
+    pub fn last_stage_ns(&self) -> [u64; 6] {
+        self.stage_ns
+    }
+
     /// Host notes that ended during the last [`Engine::process`] (CLAP note end).
     #[must_use]
     pub fn ended(&self) -> &[HostNote] {
@@ -767,13 +816,22 @@ impl Engine {
     /// Voices sounding, fading ones included.
     #[must_use]
     pub fn active_voices(&self) -> usize {
-        self.voices.iter().filter(|s| s.voice.is_active()).count()
+        let end = self.live_end.min(self.voices.len());
+        self.voices
+            .get(..end)
+            .unwrap_or_default()
+            .iter()
+            .filter(|s| s.voice.is_active())
+            .count()
     }
 
     /// Voices sounding and not fading out: what polyphony counts.
     #[must_use]
     pub fn playing_voices(&self) -> usize {
+        let end = self.live_end.min(self.voices.len());
         self.voices
+            .get(..end)
+            .unwrap_or_default()
             .iter()
             .filter(|s| s.voice.is_active() && !s.voice.is_ending())
             .count()
@@ -811,12 +869,17 @@ impl Engine {
     /// `outputs[1..]` are aux/stem outputs driven by [`ir::GraphNodeKind::Output`]).
     /// Zero heap allocations on the audio thread.
     pub fn process_multi(&mut self, outputs: &mut [&mut [[f32; 2]]], input: &[Timed<Event>]) {
+        let timing = self.stage_timing;
+        if timing {
+            self.stage_ns = [0; 6];
+        }
         let frames = outputs.iter().map(|b| b.len()).min().unwrap_or(0);
         for out in outputs.iter_mut() {
             if let Some(s) = out.get_mut(..frames) {
                 s.fill([0.0; 2]);
             }
         }
+        let t_script = timing.then(std::time::Instant::now);
         self.ended.clear();
         for e in input {
             if !self.queue.push(e.at, Work::Input(e.body)) {
@@ -830,9 +893,14 @@ impl Engine {
         for vm in self.vms.iter_mut().flatten() {
             vm.begin_block();
         }
+        if let Some(t) = t_script {
+            self.stage_ns[0] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        }
+        let has_knob_mods = !self.plan.knob_mods.is_empty();
         while self.now < end {
             // One frame runs at most a queue's worth of resumes: a script
             // chain of sub-frame waits goes on next frame, never spins here.
+            let t_disp = timing.then(std::time::Instant::now);
             let mut resumes = 0;
             while let Some((due, work)) = self.queue.pop_due(self.now) {
                 if let Work::Resume(..) = work {
@@ -848,6 +916,9 @@ impl Engine {
                 }
                 self.dispatch(due, work);
             }
+            if let Some(t) = t_disp {
+                self.stage_ns[0] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            }
             let until = self
                 .queue
                 .next_at()
@@ -857,13 +928,31 @@ impl Engine {
                 .min(SampleTime((self.now.0 / MAX_SPAN + 1) * MAX_SPAN));
             let len = (until.0 - self.now.0) as usize;
             self.render_span(len);
+            let t_ctrl = timing.then(std::time::Instant::now);
             self.advance_transport(len);
+            if let Some(t) = t_ctrl {
+                self.stage_ns[1] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            }
             let from = (self.now.0 - start.0) as usize;
+            let t_bus = timing.then(std::time::Instant::now);
             self.mix_out_multi(outputs, from, len);
-            self.follow_knobs(false);
+            if let Some(t) = t_bus {
+                self.stage_ns[5] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            }
+            if has_knob_mods {
+                let t_knob = timing.then(std::time::Instant::now);
+                self.follow_knobs(false);
+                if let Some(t) = t_knob {
+                    self.stage_ns[1] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                }
+            }
             self.now = until;
         }
+        let t_end = timing.then(std::time::Instant::now);
         self.end_silent_notes();
+        if let Some(t) = t_end {
+            self.stage_ns[0] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        }
     }
 
     fn dispatch(&mut self, due: queue::Due, work: Work) {
@@ -936,17 +1025,21 @@ impl Engine {
         };
         self.masks.reset(note.slot());
         // A key played again stops the voices of that key that say so.
-        let fade = self.fade_frames();
-        let plan = self.plan.clone();
-        for i in 0..self.voices.len() {
-            let cut = self.voices.get(i).is_some_and(|s| {
-                plan.zones.get(s.zone).is_some_and(|z| z.repeat_cuts)
-                    && (s.note.filter(|&n| n != note))
-                        .and_then(|n| self.notes.get(n))
-                        .is_some_and(|n| n.key == host.key)
-            });
-            if cut {
-                self.steal(i, fade);
+        let live_end = self.live_end.min(self.voices.len());
+        if live_end > 0 {
+            let fade = self.fade_frames();
+            let plan = self.plan.clone();
+            for i in 0..live_end {
+                let cut = self.voices.get(i).is_some_and(|s| {
+                    s.voice.is_active()
+                        && (s.note.filter(|&n| n != note))
+                            .and_then(|n| self.notes.get(n))
+                            .is_some_and(|n| n.key == host.key)
+                        && plan.zones.get(s.zone).is_some_and(|z| z.repeat_cuts)
+                });
+                if cut {
+                    self.steal(i, fade);
+                }
             }
         }
         self.hear(note, host.key);
@@ -958,6 +1051,10 @@ impl Engine {
     /// `attack` steps round-robin counters; release triggers re-read the attack's draw.
     /// Makes room for one more voice in `group` under its polyphony limit.
     fn limit_group(&mut self, group: u32) {
+        let live_end = self.live_end.min(self.voices.len());
+        if live_end == 0 {
+            return;
+        }
         let Some(&(_, limit)) = self.plan.polyphony.iter().find(|(g, _)| *g == group) else {
             return;
         };
@@ -967,10 +1064,12 @@ impl Engine {
                 && !s.voice.is_ending()
                 && plan.zones.get(s.zone).is_some_and(|z| z.group == group)
         };
-        if self.voices.iter().filter(|s| in_group(s)).count() < usize::from(limit) {
+        let live = self.voices.get(..live_end).unwrap_or_default();
+        if live.iter().filter(|s| in_group(s)).count() < usize::from(limit) {
             return;
         }
-        let oldest = (self.voices.iter().enumerate())
+        std::hint::cold_path();
+        let oldest = (live.iter().enumerate())
             .filter(|(_, s)| in_group(s))
             .min_by_key(|(_, s)| (!s.voice.is_released(), s.started));
         if let Some((index, _)) = oldest {
@@ -1097,7 +1196,8 @@ impl Engine {
         self.mono_release(note);
         // Each voice's envelope stretches with their releases read again.
         let mut stretch = std::mem::take(&mut self.stretch_scratch);
-        for i in 0..self.voices.len() {
+        let live_end = self.live_end.min(self.voices.len());
+        for i in 0..live_end {
             let Some((zone_idx, age, release_base)) = self
                 .voices
                 .get(i)

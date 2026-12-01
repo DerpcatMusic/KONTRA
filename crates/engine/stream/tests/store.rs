@@ -377,26 +377,40 @@ fn the_samples_of_one_file_open_it_once() {
 
 #[test]
 fn load_progress_counts_pinned_bytes_for_new_and_reused_pages() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    #[derive(Default)]
+    struct AtomicObserver {
+        total: AtomicU64,
+        done: AtomicU64,
+    }
+    impl kontra_stream::LoadObserver for AtomicObserver {
+        fn begin(&self) {
+            self.total.store(0, Ordering::Relaxed);
+            self.done.store(0, Ordering::Relaxed);
+        }
+        fn sample_total(&self, bytes: u64) {
+            self.total.store(bytes, Ordering::Relaxed);
+        }
+        fn samples(&self, bytes: u64) {
+            self.done.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
     let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
-    let progress = Arc::new(kontra_protocol::LoadProgress::default());
-    store.set_progress(Arc::clone(&progress));
+    let progress = Arc::new(AtomicObserver::default());
+    store.set_progress(Arc::clone(&progress) as Arc<dyn kontra_stream::LoadObserver>);
     let (key, source) = ramp(2 * PAGE_FRAMES);
-    progress.begin();
-    progress.stage(kontra_protocol::LoadStage::Samples);
+    kontra_stream::LoadObserver::begin(progress.as_ref());
     let first = store
         .load(&key, source.clone(), 2 * PAGE_FRAMES, &[0..2 * PAGE_FRAMES])
         .unwrap();
-    let loaded = progress.snapshot();
-    assert_eq!(loaded.bytes, store.pinned_bytes());
-    assert_eq!(loaded.percent, 85);
-    progress.begin();
-    progress.stage(kontra_protocol::LoadStage::Samples);
+    let loaded = progress.done.load(Ordering::Relaxed);
+    assert_eq!(loaded, store.pinned_bytes());
+    assert_eq!(progress.total.load(Ordering::Relaxed), loaded);
+    kontra_stream::LoadObserver::begin(progress.as_ref());
     let second = store
         .load(&key, source, 2 * PAGE_FRAMES, &[0..2 * PAGE_FRAMES])
         .unwrap();
-    let reused = progress.snapshot();
-    assert_eq!(reused.bytes, loaded.bytes);
-    assert_eq!(reused.percent, 85);
+    assert_eq!(progress.done.load(Ordering::Relaxed), loaded);
     drop((first, second));
 }
 

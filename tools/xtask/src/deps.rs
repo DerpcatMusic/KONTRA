@@ -150,10 +150,24 @@ impl Graph {
             .enumerate()
             .map(|(at, package)| (&package.id, at))
             .collect();
-        let edges: HashMap<&PackageId, &Vec<PackageId>> = resolve
+        let edges: HashMap<&PackageId, Vec<&PackageId>> = resolve
             .nodes
             .iter()
-            .map(|node| (&node.id, &node.dependencies))
+            .map(|node| {
+                let normal: Vec<&PackageId> = node
+                    .deps
+                    .iter()
+                    .filter(|dep| {
+                        dep.dep_kinds.is_empty()
+                            || dep
+                                .dep_kinds
+                                .iter()
+                                .any(|k| k.kind == cargo_metadata::DependencyKind::Normal)
+                    })
+                    .map(|dep| &dep.pkg)
+                    .collect();
+                (&node.id, normal)
+            })
             .collect();
         let members: BTreeSet<&PackageId> = metadata.workspace_members.iter().collect();
 
@@ -164,7 +178,7 @@ impl Graph {
                 let deps: Vec<usize> = edges
                     .get(&package.id)
                     .into_iter()
-                    .flat_map(|ids| ids.iter())
+                    .flat_map(|ids| ids.iter().copied())
                     .filter_map(|id| index.get(id).copied())
                     .collect();
                 let dir = workspace::package_dir(package)

@@ -2037,7 +2037,7 @@ dependencies = [
 name = "kontra-lua"
 version = "0.0.0"
 dependencies = [
- "kontra-protocol",
+ "crossbeam-queue",
  "kontra-ui-model",
  "kontra-vm",
  "mlua",
@@ -2111,6 +2111,8 @@ name = "kontra-protocol"
 version = "0.0.0"
 dependencies = [
  "crossbeam-queue",
+ "serde",
+ "toml",
 ]
 
 [[package]]
@@ -2141,7 +2143,6 @@ dependencies = [
  "bytemuck",
  "crossbeam-queue",
  "kontra-ir",
- "kontra-protocol",
  "ncw",
  "rustix",
  "symphonia",
@@ -2221,6 +2222,7 @@ version = "0.0.0"
 name = "kontra-voice"
 version = "0.0.0"
 dependencies = [
+ "kontra-dsp-core",
  "kontra-stream",
  "smallvec",
 ]

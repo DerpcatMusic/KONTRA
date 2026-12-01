@@ -6,6 +6,8 @@
 
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
+use kontra_dsp_core::math::fast_pow10_f32;
+
 use crate::Settings;
 use crate::fade::flush;
 
@@ -17,6 +19,7 @@ const MAX_PREDELAY_MS: f32 = 250.0;
 const LOW_SHELF_HZ: f32 = 160.0;
 const OUTPUT_LEVEL: f32 = 0.042_169_65;
 const EARLY_LEVEL: f32 = 0.050_118_72;
+const FLUSH_CHUNK: usize = 256;
 
 /// The 16 plate delay line lengths in seconds.
 const LINE_TIMES_S: [f32; LINES] = [
@@ -36,14 +39,6 @@ const LINE_TIMES_S: [f32; LINES] = [
     0.048_354_167,
     0.050_979_167,
     0.055_062_5,
-];
-
-/// Polarity weights of the 16 lines into the 4 output groups.
-const GROUP_SIGNS: [[f32; 4]; 4] = [
-    [1.0, -1.0, 1.0, 1.0],
-    [-1.0, 1.0, -1.0, -1.0],
-    [-1.0, 1.0, -1.0, -1.0],
-    [1.0, -1.0, 1.0, 1.0],
 ];
 
 /// Early-reflection tap gains (32 taps, 8 per group).
@@ -89,83 +84,55 @@ const ER_TIMES_S: [f32; ER_TAPS] = [
     0.031_875,
 ];
 
-/// First-order bilinear shelf `(b0 + b1 z⁻¹) / (1 + a1 z⁻¹)`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Shelf {
-    b0: f32,
-    b1: f32,
-    a1: f32,
-    x1: f32,
-    y1: f32,
+/// First-order bilinear shelf coefficients `(b0 + b1 z^-1) / (1 + a1 z^-1)`.
+#[inline]
+fn design_shelf(hz: f32, rate: f32, dc: f32, nyq: f32) -> (f32, f32, f32) {
+    let f = (hz / rate).clamp(1e-5, 0.49);
+    let t = (PI * f).tan();
+    let s = (dc.max(1e-4) / nyq.max(1e-4)).sqrt();
+    let d = t / s + 1.0;
+    let inv_d = 1.0 / d;
+    (
+        nyq * (t * s + 1.0) * inv_d,
+        nyq * (t * s - 1.0) * inv_d,
+        (t / s - 1.0) * inv_d,
+    )
 }
 
-impl Shelf {
-    /// DC gain `dc`, Nyquist gain `nyq`, transition at `hz / rate`.
-    fn design(hz: f32, rate: f32, dc: f32, nyq: f32) -> Self {
-        let f = (hz / rate).clamp(1e-5, 0.49);
-        let t = (PI * f).tan();
-        let s = (dc.max(1e-4) / nyq.max(1e-4)).sqrt();
-        let d = t / s + 1.0;
+/// Structure-of-arrays bank of 16 first-order shelves for 8-wide SIMD auto-vectorization.
+struct ShelfBank {
+    b0: [f32; LINES],
+    b1: [f32; LINES],
+    a1: [f32; LINES],
+    x1: [f32; LINES],
+    y1: [f32; LINES],
+}
+
+impl Default for ShelfBank {
+    fn default() -> Self {
         Self {
-            b0: nyq * (t * s + 1.0) / d,
-            b1: nyq * (t * s - 1.0) / d,
-            a1: (t / s - 1.0) / d,
-            x1: 0.0,
-            y1: 0.0,
+            b0: [0.0; LINES],
+            b1: [0.0; LINES],
+            a1: [0.0; LINES],
+            x1: [0.0; LINES],
+            y1: [0.0; LINES],
         }
     }
+}
 
-    fn retune(&mut self, to: Self) {
-        self.b0 = to.b0;
-        self.b1 = to.b1;
-        self.a1 = to.a1;
-    }
-
-    #[inline]
-    fn tick(&mut self, x: f32) -> f32 {
-        let y = flush(self.b0 * x + self.b1 * self.x1 - self.a1 * self.y1);
-        self.x1 = x;
-        self.y1 = y;
-        y
-    }
-
+impl ShelfBank {
     fn reset(&mut self) {
-        self.x1 = 0.0;
-        self.y1 = 0.0;
+        self.x1 = [0.0; LINES];
+        self.y1 = [0.0; LINES];
     }
-}
 
-struct TankLine {
-    ring: kontra_dsp_core::FixedRing,
-    gain: f32,
-    low: Shelf,
-    high: Shelf,
-}
-
-impl TankLine {
-    fn new(len: usize) -> Self {
-        Self {
-            ring: kontra_dsp_core::FixedRing::new(len),
-            gain: 0.0,
-            low: Shelf::default(),
-            high: Shelf::default(),
+    fn flush_state(&mut self) {
+        for v in &mut self.x1 {
+            *v = flush(*v);
         }
-    }
-
-    #[inline]
-    fn read(&self) -> f32 {
-        self.ring.read()
-    }
-
-    #[inline]
-    fn write_advance(&mut self, x: f32) {
-        self.ring.write_advance(x);
-    }
-
-    fn reset(&mut self) {
-        self.ring.reset();
-        self.low.reset();
-        self.high.reset();
+        for v in &mut self.y1 {
+            *v = flush(*v);
+        }
     }
 }
 
@@ -174,10 +141,15 @@ pub struct Plate {
     rate: f32,
     allpass: [f32; ALLPASSES],
     er_ring: Box<[f32]>,
+    er_mask: usize,
     er_pos: usize,
     er_offsets: [usize; ER_TAPS],
-    lines: Box<[TankLine]>,
+    rings: [kontra_dsp_core::FixedRing; LINES],
+    gain: [f32; LINES],
+    low: ShelfBank,
+    high: ShelfBank,
     predelay: Box<[[f32; 2]]>,
+    pre_mask: usize,
     pre_write: usize,
     pre_frames: f32,
     cur_pre_frames: f32,
@@ -196,22 +168,29 @@ impl Plate {
     pub fn new(s: Settings, rate: u32) -> Self {
         let rate_f = rate.max(1) as f32;
         let max_er = ER_TIMES_S.iter().fold(0.0f32, |a, &b| a.max(b));
-        let er_len = ((max_er * rate_f).ceil() as usize + 8).max(64);
+        let er_len = ((max_er * rate_f).ceil() as usize + 8)
+            .max(64)
+            .next_power_of_two();
         let er_offsets = ER_TIMES_S.map(|t| ((t * rate_f) as usize).clamp(1, er_len - 1));
-        let lines: Box<[TankLine]> = LINE_TIMES_S
-            .iter()
-            .map(|&t| TankLine::new((t * rate_f).round().max(1.0) as usize))
-            .collect();
-        let pre_cap = ((MAX_PREDELAY_MS * 0.001 * rate_f).ceil() as usize + 4).max(16);
+        let rings = LINE_TIMES_S
+            .map(|t| kontra_dsp_core::FixedRing::new((t * rate_f).round().max(1.0) as usize));
+        let pre_cap = ((MAX_PREDELAY_MS * 0.001 * rate_f).ceil() as usize + 4)
+            .max(16)
+            .next_power_of_two();
         let smooth = 1.0 - (-1.0 / (0.020 * rate_f)).exp();
         let mut p = Self {
             rate: rate_f,
             allpass: [0.0; ALLPASSES],
             er_ring: vec![0.0; er_len].into_boxed_slice(),
+            er_mask: er_len - 1,
             er_pos: 0,
             er_offsets,
-            lines,
+            rings,
+            gain: [0.0; LINES],
+            low: ShelfBank::default(),
+            high: ShelfBank::default(),
             predelay: vec![[0.0; 2]; pre_cap].into_boxed_slice(),
+            pre_mask: pre_cap - 1,
             pre_write: 0,
             pre_frames: 1.0,
             cur_pre_frames: 1.0,
@@ -237,25 +216,38 @@ impl Plate {
         self.last = Some(s);
         let rate = self.rate;
         let t60 = s.seconds.clamp(0.1, 30.0);
+        let inv_t60 = -3.0 / t60;
         // Low shelf gain below 160 Hz (clamped <= 0 dB per pass so feedback stays bounded).
         let low_db = s.low_shelf_db.clamp(-30.0, 6.0);
         // Per-pass shelf scaling derived from low shelf and high damping controls.
         let low_per_s = (low_db / 4.2).clamp(-6.5, 0.4);
         let hd = s.damping.clamp(0.0, 1.0);
         let damp_hz = s.high_cut_hz.clamp(1000.0, 0.48 * rate);
-        let damp_gain = 10f32.powf((1.0 - hd) * 0.2 - 0.2);
+        let damp_gain = fast_pow10_f32((1.0 - hd) * 0.2 - 0.2).clamp(0.2, 1.0);
+        let (hb0, hb1, ha1) = design_shelf(damp_hz, rate, 1.0, damp_gain);
+        self.high.b0.fill(hb0);
+        self.high.b1.fill(hb1);
+        self.high.a1.fill(ha1);
 
-        for (line, &sec) in self.lines.iter_mut().zip(&LINE_TIMES_S) {
+        for (i, &sec) in LINE_TIMES_S.iter().enumerate() {
             // Line decay gain per pass, normalized by 1/sqrt(16) = 0.25 for FWHT.
-            let g_mid = 10f32.powf(-3.0 * sec / t60).min(0.995);
-            line.gain = g_mid * 0.25;
+            let g_mid = fast_pow10_f32(inv_t60 * sec).min(0.995);
+            if let Some(g) = self.gain.get_mut(i) {
+                *g = g_mid * 0.25;
+            }
             // Ensure combined per-pass shelf gain never exceeds 0.998/g_mid (guarantees stability).
             let max_boost = (0.996 / g_mid.max(1e-3)).min(1.15);
-            let low_dc = 10f32.powf(low_per_s * sec).clamp(0.2, max_boost);
-            line.low
-                .retune(Shelf::design(LOW_SHELF_HZ, rate, low_dc, 1.0));
-            line.high
-                .retune(Shelf::design(damp_hz, rate, 1.0, damp_gain.clamp(0.2, 1.0)));
+            let low_dc = fast_pow10_f32(low_per_s * sec).clamp(0.2, max_boost);
+            let (lb0, lb1, la1) = design_shelf(LOW_SHELF_HZ, rate, low_dc, 1.0);
+            if let (Some(b0), Some(b1), Some(a1)) = (
+                self.low.b0.get_mut(i),
+                self.low.b1.get_mut(i),
+                self.low.a1.get_mut(i),
+            ) {
+                *b0 = lb0;
+                *b1 = lb1;
+                *a1 = la1;
+            }
         }
 
         // Four-group constant-power stereo panning law.
@@ -282,14 +274,98 @@ impl Plate {
         self.allpass.fill(0.0);
         self.er_ring.fill(0.0);
         self.er_pos = 0;
-        for l in &mut self.lines {
-            l.reset();
+        for r in &mut self.rings {
+            r.reset();
         }
+        self.low.reset();
+        self.high.reset();
         self.predelay.fill([0.0; 2]);
         self.pre_write = 0;
         self.cur_pre_frames = self.pre_frames;
         self.cur_pan_l = self.pan_l;
         self.cur_pan_r = self.pan_r;
+    }
+
+    #[inline(always)]
+    fn step_tank(&mut self, mono_in: f32) -> ([f32; 4], [f32; 4]) {
+        // 20 cascaded first-order allpass diffusers (a = 0.9).
+        let mut x = mono_in;
+        for z in &mut self.allpass {
+            let zv = *z;
+            let v = x.algebraic_add(ALLPASS_COEFF.algebraic_mul(zv));
+            let y = zv.algebraic_sub(ALLPASS_COEFF.algebraic_mul(v));
+            *z = v;
+            x = y;
+        }
+
+        // Write diffused mono into early-reflection ring and read 32 taps into 4 groups.
+        let er_mask = self.er_mask;
+        let er_pos = self.er_pos;
+        if let Some(slot) = self.er_ring.get_mut(er_pos) {
+            *slot = x;
+        }
+        let mut er_groups = [0.0f32; 4];
+        for ((grp, offs), gains) in er_groups
+            .iter_mut()
+            .zip(self.er_offsets.as_chunks::<8>().0)
+            .zip(ER_GAINS.as_chunks::<8>().0)
+        {
+            let mut sum = 0.0f32;
+            for (&off, &gain) in offs.iter().zip(gains) {
+                let r_idx = er_pos.wrapping_sub(off) & er_mask;
+                let sample = self.er_ring.get(r_idx).copied().unwrap_or(0.0);
+                sum = sum.algebraic_add(sample.algebraic_mul(gain));
+            }
+            *grp = sum;
+        }
+        self.er_pos = er_pos.wrapping_add(1) & er_mask;
+
+        // Read all 16 delay lines, apply SoA low/high shelves and per-line gain, then 16-pt FWHT.
+        let mut y = [0.0f32; LINES];
+        for (out, ring) in y.iter_mut().zip(&self.rings) {
+            *out = ring.read();
+        }
+        kontra_dsp_core::simd::reverb::plate_shelves_gain_fwht16(
+            &mut y,
+            &self.low.b0,
+            &self.low.b1,
+            &self.low.a1,
+            &mut self.low.x1,
+            &mut self.low.y1,
+            self.high.b0[0],
+            self.high.b1[0],
+            self.high.a1[0],
+            &mut self.high.x1,
+            &mut self.high.y1,
+            &self.gain,
+        );
+
+        // Feed diffused input + early reflections back into the 16 lines.
+        // Group polarities: g0=[+,-,+ ,+], g1=[-,+,-,-], g2=[-,+,-,-], g3=[+,-,+,+].
+        let e = er_groups.map(|v| v.algebraic_mul(0.25));
+        let feed = [
+            e[0], -e[0], e[0], e[0], -e[1], e[1], -e[1], -e[1], -e[2], e[2], -e[2], -e[2], e[3],
+            -e[3], e[3], e[3],
+        ];
+        for ((ring, &mixed), &f) in self.rings.iter_mut().zip(&y).zip(&feed) {
+            ring.write_advance(mixed.algebraic_add(f));
+        }
+
+        let late_groups = [
+            (y[0].algebraic_sub(y[1])).algebraic_add(y[2].algebraic_add(y[3])),
+            -((y[4].algebraic_sub(y[5])).algebraic_add(y[6].algebraic_add(y[7]))),
+            -((y[8].algebraic_sub(y[9])).algebraic_add(y[10].algebraic_add(y[11]))),
+            (y[12].algebraic_sub(y[13])).algebraic_add(y[14].algebraic_add(y[15])),
+        ];
+        (late_groups, er_groups)
+    }
+
+    fn flush_all_states(&mut self) {
+        for z in &mut self.allpass {
+            *z = flush(*z);
+        }
+        self.low.flush_state();
+        self.high.flush_state();
     }
 
     /// Processes stereo audio in place, replacing `io` with the wet plate signal.
@@ -299,112 +375,133 @@ impl Plate {
         if er_len < 2 || pre_len < 2 {
             return;
         }
-
-        for frame in io {
-            let mut x = 0.5 * (frame[0] + frame[1]);
-
-            // 20 cascaded first-order allpass diffusers (a = 0.9).
-            for z in &mut self.allpass {
-                let v = flush(x + ALLPASS_COEFF * *z);
-                let y = -ALLPASS_COEFF * v + *z;
-                *z = v;
-                x = y;
-            }
-
-            // Write diffused mono into early-reflection ring and read 32 taps into 4 groups.
-            if let Some(slot) = self.er_ring.get_mut(self.er_pos) {
-                *slot = x;
-            }
-            let mut er_groups = [0.0f32; 4];
-            for ((grp, offs), gains) in er_groups
-                .iter_mut()
-                .zip(self.er_offsets.as_chunks::<8>().0)
-                .zip(ER_GAINS.as_chunks::<8>().0)
-            {
-                let mut sum = 0.0f32;
-                for (&off, &gain) in offs.iter().zip(gains) {
-                    let r_idx = (self.er_pos + er_len - off) % er_len;
-                    sum += self.er_ring.get(r_idx).copied().unwrap_or(0.0) * gain;
-                }
-                *grp = sum;
-            }
-            self.er_pos += 1;
-            if self.er_pos >= er_len {
-                self.er_pos = 0;
-            }
-
-            // Read all 16 delay lines, apply per-line shelves and gain, and mix via 16-pt FWHT.
-            let mut y = [0.0f32; LINES];
-            for (out, line) in y.iter_mut().zip(self.lines.iter_mut()) {
-                let raw = line.read();
-                let filt = line.high.tick(line.low.tick(raw));
-                *out = filt * line.gain;
-            }
-            crate::hadamard::fwht(&mut y);
-
-            // Feed diffused input + early reflections back into the 16 lines.
-            for (((lines_g, mixed_g), signs), &er) in self
-                .lines
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(y.as_chunks::<4>().0)
-                .zip(&GROUP_SIGNS)
-                .zip(&er_groups)
-            {
-                for ((line, &mixed), &sign) in lines_g.iter_mut().zip(mixed_g).zip(signs) {
-                    line.write_advance(mixed + sign * er * 0.25);
-                }
-            }
-
-            // Sum 16 lines into 4 polarity-weighted groups, pan across stereo with smooth glide.
-            let smooth = self.smooth;
-            self.cur_pre_frames += smooth * (self.pre_frames - self.cur_pre_frames);
-            let mut late_l = 0.0f32;
-            let mut late_r = 0.0f32;
-            let mut early_l = 0.0f32;
-            let mut early_r = 0.0f32;
-            for ((((cur_l, cur_r), (&tgt_l, &tgt_r)), (y_g, signs)), &er) in self
+        let pre_mask = self.pre_mask;
+        let max_d = (pre_len - 2) as f32;
+        let smooth = self.smooth;
+        let still = |a: f32, b: f32| (a + smooth * (b - a)).to_bits() == a.to_bits();
+        let settled = still(self.cur_pre_frames, self.pre_frames)
+            && self
                 .cur_pan_l
-                .iter_mut()
-                .zip(&mut self.cur_pan_r)
-                .zip(self.pan_l.iter().zip(&self.pan_r))
-                .zip(y.as_chunks::<4>().0.iter().zip(&GROUP_SIGNS))
-                .zip(&er_groups)
-            {
-                *cur_l += smooth * (tgt_l - *cur_l);
-                *cur_r += smooth * (tgt_r - *cur_r);
-                let late_g: f32 = y_g.iter().zip(signs).map(|(&v, &s)| v * s).sum();
-                late_l += late_g * *cur_l;
-                late_r += late_g * *cur_r;
-                early_l += er * *cur_l;
-                early_r += er * *cur_r;
-            }
+                .iter()
+                .zip(&self.pan_l)
+                .all(|(&a, &b)| still(a, b))
+            && self
+                .cur_pan_r
+                .iter()
+                .zip(&self.pan_r)
+                .all(|(&a, &b)| still(a, b));
 
-            // Combine early and late stereo reflections, then apply wet predelay to both
-            // (predelay offsets the full wet onset of both early and late paths).
-            let wet_l = OUTPUT_LEVEL * late_l + EARLY_LEVEL * early_l;
-            let wet_r = OUTPUT_LEVEL * late_r + EARLY_LEVEL * early_r;
-            if let Some(slot) = self.predelay.get_mut(self.pre_write) {
-                *slot = [wet_l, wet_r];
-            }
-            let d = self.cur_pre_frames.clamp(0.0, (pre_len - 2) as f32);
+        if settled {
+            let late_l_w = self.cur_pan_l.map(|p| OUTPUT_LEVEL * p);
+            let late_r_w = self.cur_pan_r.map(|p| OUTPUT_LEVEL * p);
+            let early_l_w = self.cur_pan_l.map(|p| EARLY_LEVEL * p);
+            let early_r_w = self.cur_pan_r.map(|p| EARLY_LEVEL * p);
+            let d = self.cur_pre_frames.clamp(0.0, max_d);
             let i0 = d as usize;
             let frac = d - i0 as f32;
-            let r0 = (self.pre_write + pre_len - i0) % pre_len;
-            let r1 = (self.pre_write + pre_len - (i0 + 1)) % pre_len;
-            let a = self.predelay.get(r0).copied().unwrap_or([0.0; 2]);
-            let b = self.predelay.get(r1).copied().unwrap_or([0.0; 2]);
-            let out_l = a[0] + frac * (b[0] - a[0]);
-            let out_r = a[1] + frac * (b[1] - a[1]);
-            self.pre_write += 1;
-            if self.pre_write >= pre_len {
-                self.pre_write = 0;
+            let zero_pre = i0 == 0 && frac == 0.0;
+
+            for chunk in io.chunks_mut(FLUSH_CHUNK) {
+                for frame in chunk {
+                    let (late_g, er_g) = self.step_tank(0.5 * (frame[0] + frame[1]));
+                    let mut wet_l = 0.0f32;
+                    let mut wet_r = 0.0f32;
+                    for ((((&lg, &eg), (&ll, &lr)), &el), &er) in late_g
+                        .iter()
+                        .zip(&er_g)
+                        .zip(late_l_w.iter().zip(&late_r_w))
+                        .zip(&early_l_w)
+                        .zip(&early_r_w)
+                    {
+                        wet_l = wet_l
+                            .algebraic_add(lg.algebraic_mul(ll))
+                            .algebraic_add(eg.algebraic_mul(el));
+                        wet_r = wet_r
+                            .algebraic_add(lg.algebraic_mul(lr))
+                            .algebraic_add(eg.algebraic_mul(er));
+                    }
+                    let pre_write = self.pre_write;
+                    if let Some(slot) = self.predelay.get_mut(pre_write) {
+                        *slot = [wet_l, wet_r];
+                    }
+                    let (out_l, out_r) = if zero_pre {
+                        (wet_l, wet_r)
+                    } else {
+                        let a = self
+                            .predelay
+                            .get(pre_write.wrapping_sub(i0) & pre_mask)
+                            .copied()
+                            .unwrap_or([0.0; 2]);
+                        let b = self
+                            .predelay
+                            .get(pre_write.wrapping_sub(i0 + 1) & pre_mask)
+                            .copied()
+                            .unwrap_or([0.0; 2]);
+                        (
+                            a[0].algebraic_add(frac.algebraic_mul(b[0].algebraic_sub(a[0]))),
+                            a[1].algebraic_add(frac.algebraic_mul(b[1].algebraic_sub(a[1]))),
+                        )
+                    };
+                    self.pre_write = pre_write.wrapping_add(1) & pre_mask;
+                    *frame = [
+                        if out_l.is_finite() { out_l } else { 0.0 },
+                        if out_r.is_finite() { out_r } else { 0.0 },
+                    ];
+                }
+                self.flush_all_states();
             }
-            *frame = [
-                if out_l.is_finite() { out_l } else { 0.0 },
-                if out_r.is_finite() { out_r } else { 0.0 },
-            ];
+            return;
+        }
+
+        for chunk in io.chunks_mut(FLUSH_CHUNK) {
+            for frame in chunk {
+                let (late_g, er_g) = self.step_tank(0.5 * (frame[0] + frame[1]));
+                self.cur_pre_frames += smooth * (self.pre_frames - self.cur_pre_frames);
+                let (mut late_l, mut late_r, mut early_l, mut early_r) =
+                    (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                for ((((cur_l, cur_r), (&tgt_l, &tgt_r)), &lg), &eg) in self
+                    .cur_pan_l
+                    .iter_mut()
+                    .zip(&mut self.cur_pan_r)
+                    .zip(self.pan_l.iter().zip(&self.pan_r))
+                    .zip(&late_g)
+                    .zip(&er_g)
+                {
+                    *cur_l += smooth * (tgt_l - *cur_l);
+                    *cur_r += smooth * (tgt_r - *cur_r);
+                    late_l = late_l.algebraic_add(lg.algebraic_mul(*cur_l));
+                    late_r = late_r.algebraic_add(lg.algebraic_mul(*cur_r));
+                    early_l = early_l.algebraic_add(eg.algebraic_mul(*cur_l));
+                    early_r = early_r.algebraic_add(eg.algebraic_mul(*cur_r));
+                }
+                let wet_l = OUTPUT_LEVEL * late_l + EARLY_LEVEL * early_l;
+                let wet_r = OUTPUT_LEVEL * late_r + EARLY_LEVEL * early_r;
+                let pre_write = self.pre_write;
+                if let Some(slot) = self.predelay.get_mut(pre_write) {
+                    *slot = [wet_l, wet_r];
+                }
+                let d = self.cur_pre_frames.clamp(0.0, max_d);
+                let i0 = d as usize;
+                let frac = d - i0 as f32;
+                let a = self
+                    .predelay
+                    .get(pre_write.wrapping_sub(i0) & pre_mask)
+                    .copied()
+                    .unwrap_or([0.0; 2]);
+                let b = self
+                    .predelay
+                    .get(pre_write.wrapping_sub(i0 + 1) & pre_mask)
+                    .copied()
+                    .unwrap_or([0.0; 2]);
+                let out_l = a[0] + frac * (b[0] - a[0]);
+                let out_r = a[1] + frac * (b[1] - a[1]);
+                self.pre_write = pre_write.wrapping_add(1) & pre_mask;
+                *frame = [
+                    if out_l.is_finite() { out_l } else { 0.0 },
+                    if out_r.is_finite() { out_r } else { 0.0 },
+                ];
+            }
+            self.flush_all_states();
         }
     }
 }

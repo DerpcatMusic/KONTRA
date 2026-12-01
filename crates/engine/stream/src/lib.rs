@@ -20,5 +20,6 @@ pub use probe::fast_storage;
 pub use sample::{Decoded, PAGE_FRAMES, Read, Sample, SampleId};
 pub use source::{MemSource, Source};
 pub use store::{
-    BlobKey, Heads, LoadRequest, Store, StoreConfig, StreamClient, StreamStats, pinned_bytes_read,
+    BlobKey, Heads, LoadObserver, LoadRequest, Store, StoreConfig, StreamClient, StreamStats,
+    pinned_bytes_read,
 };

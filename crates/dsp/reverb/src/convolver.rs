@@ -28,50 +28,44 @@ const SILENT: f32 = 1e-10;
 
 type Spectrum = Vec<Complex<f32>>;
 
-/// A spectrum as its real and imaginary parts apart, so a product of two
-/// runs on whole vector registers without shuffling the parts.
+/// Interleaved complex spectrum `[re, im]` for AVX2+FMA `fmaddsub` CMAC
+/// (half as many cache streams per partition as split real/imag arrays).
 #[derive(Clone)]
 struct Split {
-    re: Vec<f32>,
-    im: Vec<f32>,
+    bins: Vec<[f32; 2]>,
 }
 
 impl Split {
     fn of(spec: &[Complex<f32>]) -> Self {
         Self {
-            re: spec.iter().map(|c| c.re).collect(),
-            im: spec.iter().map(|c| c.im).collect(),
+            bins: spec.iter().map(|c| [c.re, c.im]).collect(),
         }
     }
 
     fn set(&mut self, spec: &[Complex<f32>]) {
-        for ((re, im), c) in self.re.iter_mut().zip(&mut self.im).zip(spec) {
-            (*re, *im) = (c.re, c.im);
+        for (dst, c) in self.bins.iter_mut().zip(spec) {
+            *dst = [c.re, c.im];
         }
     }
 
     fn clear(&mut self) {
-        self.re.fill(0.0);
-        self.im.fill(0.0);
+        self.bins.fill([0.0; 2]);
+    }
+
+    fn len(&self) -> usize {
+        self.bins.len()
     }
 
     /// Adds `h · x` over the bins in `r`.
     fn mac(&mut self, h: &Self, x: &Self, r: std::ops::Range<usize>) {
-        let (Some(re), Some(im)) = (self.re.get_mut(r.clone()), self.im.get_mut(r.clone())) else {
-            return;
-        };
-        let (Some((hre, him)), Some((xre, xim))) = (
-            h.re.get(r.clone()).zip(h.im.get(r.clone())),
-            x.re.get(r.clone()).zip(x.im.get(r)),
+        let (Some(acc), Some(hb), Some(xb)) = (
+            self.bins.get_mut(r.clone()),
+            h.bins.get(r.clone()),
+            x.bins.get(r),
         ) else {
             return;
         };
-        let acc = re.iter_mut().zip(im);
-        let hx = hre.iter().zip(him).zip(xre.iter().zip(xim));
-        for ((ar, ai), ((hr, hi), (xr, xi))) in acc.zip(hx) {
-            *ar += hr * xr - hi * xi;
-            *ai += hr * xi + hi * xr;
-        }
+        kontra_dsp_core::simd::reverb::cmac_add_complex(acc, hb, xb);
     }
 }
 
@@ -172,7 +166,7 @@ impl Stage {
                 *o += t;
             }
             (self.fill, done) = (to, done + take);
-            self.sum_to(self.acc.re.len() * self.fill / self.block);
+            self.sum_to(self.acc.len() * self.fill / self.block);
             if self.fill == self.block {
                 self.fill = 0;
                 self.block_done();
@@ -205,7 +199,7 @@ impl Stage {
         for (d, s) in self.fft_in.iter_mut().zip(&self.buf) {
             *d = *s;
         }
-        self.sum_to(self.acc.re.len());
+        self.sum_to(self.acc.len());
         let n = self.slots.len();
         self.slot = (self.slot + 1) % n;
         let _ =
@@ -214,18 +208,14 @@ impl Stage {
         if let Some(x) = self.slots.get_mut(self.slot) {
             x.set(&self.spec);
         }
-        let bins = self.acc.re.len();
+        let bins = self.acc.len();
         for (_, h) in self.parts.iter().take(1).filter(|(p, _)| *p == 0) {
             if let Some(x) = self.slots.get(self.slot) {
                 self.acc.mac(h, x, 0..bins);
             }
         }
-        for (c, (re, im)) in self
-            .spec
-            .iter_mut()
-            .zip(self.acc.re.iter().zip(&self.acc.im))
-        {
-            *c = Complex::new(*re, *im);
+        for (c, &[re, im]) in self.spec.iter_mut().zip(&self.acc.bins) {
+            *c = Complex::new(re, im);
         }
         // DC and Nyquist are real for a real signal; drop rounding residue so the inverse is clean.
         if let Some(c) = self.spec.first_mut() {
@@ -304,10 +294,8 @@ impl Mono {
         };
         fresh.copy_from_slice(io.get(..n).unwrap_or_default());
         let mut out = [0.0; CHUNK];
-        for (o, window) in out.iter_mut().zip(self.line.windows(HEAD)).take(n) {
-            *o = dot(window, &self.head);
-        }
         let out = out.get_mut(..n).unwrap_or_default();
+        kontra_dsp_core::simd::reverb::fir_head_block(&self.line, &self.head, out);
         for s in &mut self.stages {
             s.process(io, out);
         }

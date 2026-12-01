@@ -45,13 +45,20 @@ impl LawSource {
 }
 
 /// Parses a law file. See `README.md` for the schema.
+macro_rules! ensure {
+    ($cond:expr, $msg:literal) => {
+        if !($cond) {
+            return Err(LawError::Invalid($msg));
+        }
+    };
+}
+
 pub fn parse(text: &str) -> Result<LawSpec, LawError> {
     let file: File = toml::from_str(text)?;
-    if !(file.tolerance_db.is_finite() && file.tolerance_db >= 0.0) {
-        return Err(LawError::Invalid(
-            "tolerance_db must be finite and not negative",
-        ));
-    }
+    ensure!(
+        file.tolerance_db.is_finite() && file.tolerance_db >= 0.0,
+        "tolerance_db must be finite and not negative"
+    );
     Ok(LawSpec {
         id: None,
         law: file.law.into_law()?,
@@ -80,60 +87,45 @@ impl Shape {
     fn into_law(self) -> Result<Law, LawError> {
         match self {
             Self::Linear { lo, hi } => {
-                finite_bounds(lo, hi)?;
+                ensure!(lo.is_finite() && hi.is_finite(), "bounds must be finite");
                 Ok(Law::Linear { lo, hi })
             }
             Self::Exp { lo, hi } => {
-                finite_bounds(lo, hi)?;
-                if lo <= 0.0 || hi <= 0.0 {
-                    return Err(LawError::Invalid("exp bounds must be above zero"));
-                }
+                ensure!(lo.is_finite() && hi.is_finite(), "bounds must be finite");
+                ensure!(lo > 0.0 && hi > 0.0, "exp bounds must be above zero");
                 Ok(Law::Exp { lo, hi })
             }
             Self::Db { lo, hi } => {
-                finite_bounds(lo, hi)?;
-                if ![lo, hi].iter().all(|db| 10f32.powf(db / 20.0).is_finite()) {
-                    return Err(LawError::Invalid("db bounds must give a finite gain"));
-                }
+                ensure!(lo.is_finite() && hi.is_finite(), "bounds must be finite");
+                ensure!(
+                    [lo, hi].iter().all(|db| 10f32.powf(db / 20.0).is_finite()),
+                    "db bounds must give a finite gain"
+                );
                 Ok(Law::Db { lo, hi })
             }
             Self::Table { values } => {
-                if values.len() < 2 {
-                    return Err(LawError::Invalid("table needs at least two values"));
-                }
-                if !values.iter().all(|v| v.is_finite()) {
-                    return Err(LawError::Invalid("table values must be finite"));
-                }
+                ensure!(values.len() >= 2, "table needs at least two values");
+                ensure!(
+                    values.iter().all(|v| v.is_finite()),
+                    "table values must be finite"
+                );
                 Ok(Law::Table(values.into()))
             }
             Self::Breakpoints { points } => {
-                if points.len() < 2 {
-                    return Err(LawError::Invalid("breakpoints need at least two points"));
-                }
-                if !points.iter().flatten().all(|v| v.is_finite()) {
-                    return Err(LawError::Invalid("breakpoint values must be finite"));
-                }
-                if !points
-                    .windows(2)
-                    .all(|w| matches!(w, [a, b] if a[0] < b[0]))
-                {
-                    return Err(LawError::Invalid(
-                        "breakpoint x values must strictly increase",
-                    ));
-                }
+                ensure!(points.len() >= 2, "breakpoints need at least two points");
+                ensure!(
+                    points.iter().flatten().all(|v| v.is_finite()),
+                    "breakpoint values must be finite"
+                );
+                ensure!(
+                    points.array_windows().all(|[a, b]| a[0] < b[0]),
+                    "breakpoint x values must strictly increase"
+                );
                 let points: Vec<(f32, f32, f32)> =
                     points.into_iter().map(|[x, y, c]| (x, y, c)).collect();
                 Ok(Law::Breakpoints(points.into()))
             }
         }
-    }
-}
-
-fn finite_bounds(lo: f32, hi: f32) -> Result<(), LawError> {
-    if lo.is_finite() && hi.is_finite() {
-        Ok(())
-    } else {
-        Err(LawError::Invalid("bounds must be finite"))
     }
 }
 

@@ -24,6 +24,32 @@ pub const ENVELOPE: ir::Envelope = ir::Envelope {
     one_shot: false,
 };
 
+/// A group number's voice rules before its opcodes (sfizz's defaults): no
+/// limit, the oldest voice first with released ones counted alike, and a
+/// stopped voice gone in `off_mode=fast`'s 6 ms.
+pub const VOICE_GROUP: ir::VoiceGroup = ir::VoiceGroup {
+    prefer_released: false,
+    fade_ms: 6.0,
+    ..ir::VoiceGroup::DEFAULT
+};
+
+/// `fil_type` (sfzformat.com) mapped directly to `(pass, stages)`.
+const FILTERS: &[(&str, ir::Pass, u8)] = &[
+    ("lpf_1p", ir::Pass::Low, 0),
+    ("hpf_1p", ir::Pass::High, 0),
+    ("lpf_2p", ir::Pass::Low, 1),
+    ("hpf_2p", ir::Pass::High, 1),
+    ("bpf_2p", ir::Pass::Band, 1),
+    ("brf_2p", ir::Pass::Notch, 1),
+    ("lpf_4p", ir::Pass::Low, 2),
+    ("hpf_4p", ir::Pass::High, 2),
+    ("lpf_6p", ir::Pass::Low, 3),
+    ("hpf_6p", ir::Pass::High, 3),
+];
+
+/// Default `fil_type` (`lpf_2p`).
+pub const DEFAULT_FILTER: (ir::Pass, u8) = (ir::Pass::Low, 1);
+
 /// Envelope times are seconds and never negative.
 pub fn seconds(value: f64) -> f32 {
     value.max(0.0) as f32
@@ -61,30 +87,19 @@ pub fn velocity_track(percent: f64) -> Option<ir::Mod> {
     })
 }
 
-/// A group number's voice rules before its opcodes (sfizz's defaults): no
-/// limit, the oldest voice first with released ones counted alike, and a
-/// stopped voice gone in `off_mode=fast`'s 6 ms.
-pub const VOICE_GROUP: ir::VoiceGroup = ir::VoiceGroup {
-    prefer_released: false,
-    fade_ms: 6.0,
-    ..ir::VoiceGroup::DEFAULT
-};
-
 /// `trigger` (sfzformat.com). `release_key` is a release trigger.
 pub fn trigger(name: &str) -> Option<ir::Trigger> {
-    match name {
-        "attack" => Some(ir::Trigger::Attack),
-        "release" | "release_key" => Some(ir::Trigger::Release),
-        "first" => Some(ir::Trigger::First),
-        "legato" => Some(ir::Trigger::Legato),
-        _ => None,
-    }
+    Some(match name {
+        "attack" => ir::Trigger::Attack,
+        "release" | "release_key" => ir::Trigger::Release,
+        "first" => ir::Trigger::First,
+        "legato" => ir::Trigger::Legato,
+        _ => return None,
+    })
 }
 
-/// Whether `loop_mode` loops. `one_shot` and `no_loop` play once. `loop_continuous`
-/// loops until the note expires, through release; `loop_sustain` loops until
-/// release and then plays on (sfzformat.com/opcodes/loop_mode). `None` is a mode
-/// SFZ does not name.
+/// Whether `loop_mode` loops. `one_shot` and `no_loop` play once;
+/// `loop_continuous` and `loop_sustain` loop. `None` is unknown.
 pub fn loops(mode: &str) -> Option<bool> {
     match mode {
         "no_loop" | "one_shot" => Some(false),
@@ -93,55 +108,18 @@ pub fn loops(mode: &str) -> Option<bool> {
     }
 }
 
-/// `fil_type` (sfzformat.com). The default is `lpf_2p`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Filter {
-    Lpf1p,
-    Hpf1p,
-    Lpf2p,
-    Hpf2p,
-    Bpf2p,
-    Brf2p,
-    Lpf4p,
-    Hpf4p,
-    Lpf6p,
-    Hpf6p,
+/// The `(pass, stages)` `fil_type` names; `None` for an unknown name.
+pub fn filter(name: &str) -> Option<(ir::Pass, u8)> {
+    FILTERS
+        .iter()
+        .find_map(|&(n, pass, stages)| (n == name).then_some((pass, stages)))
 }
 
-/// The filter `fil_type` names; `None` for a name the spec does not list.
-pub fn filter(name: &str) -> Option<Filter> {
-    Some(match name {
-        "lpf_1p" => Filter::Lpf1p,
-        "hpf_1p" => Filter::Hpf1p,
-        "lpf_2p" => Filter::Lpf2p,
-        "hpf_2p" => Filter::Hpf2p,
-        "bpf_2p" => Filter::Bpf2p,
-        "brf_2p" => Filter::Brf2p,
-        "lpf_4p" => Filter::Lpf4p,
-        "hpf_4p" => Filter::Hpf4p,
-        "lpf_6p" => Filter::Lpf6p,
-        "hpf_6p" => Filter::Hpf6p,
-        _ => return None,
-    })
-}
-
-/// The voice filter for `shape` at `hz` with damping `k`. Poles beyond two
-/// are two-pole stages in series at the same damping; a band-pass is scaled
+/// The voice filter for `(pass, stages)` at `hz` with damping `k`. Poles beyond
+/// two are two-pole stages in series at the same damping; a band-pass is scaled
 /// to unity at its peak.
 // ponytail: 4- and 6-pole shapes repeat the resonance on every stage.
-pub fn voice_filter(shape: Filter, hz: f64, k: f64) -> ir::Filter {
-    let (pass, stages) = match shape {
-        Filter::Lpf1p => (ir::Pass::Low, 0),
-        Filter::Hpf1p => (ir::Pass::High, 0),
-        Filter::Lpf2p => (ir::Pass::Low, 1),
-        Filter::Hpf2p => (ir::Pass::High, 1),
-        Filter::Bpf2p => (ir::Pass::Band, 1),
-        Filter::Brf2p => (ir::Pass::Notch, 1),
-        Filter::Lpf4p => (ir::Pass::Low, 2),
-        Filter::Hpf4p => (ir::Pass::High, 2),
-        Filter::Lpf6p => (ir::Pass::Low, 3),
-        Filter::Hpf6p => (ir::Pass::High, 3),
-    };
+pub fn voice_filter((pass, stages): (ir::Pass, u8), hz: f64, k: f64) -> ir::Filter {
     let k = k as f32;
     ir::Filter {
         pass,

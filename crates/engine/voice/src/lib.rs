@@ -9,10 +9,16 @@ mod fade;
 mod granular;
 mod mod_waves;
 mod oscillator;
+mod resample;
 mod wavetable;
+mod window;
 mod zone;
 
-use kontra_stream::{Mix, StreamClient};
+use window::{
+    Ramp, WindowBuf, fill_window, interpolate_window, window_frames, window_span_with_bank,
+};
+
+use kontra_stream::{Mix, Sample, StreamClient};
 
 pub use envelope::{Ahdsr, Envelope};
 pub use granular::{Granular, GranularSpec, MAX_GRAINS};
@@ -74,241 +80,15 @@ const HALF_GRAIN: u64 = GRAIN / 2;
 const TAIL_SILENCE: f32 = 1e-6;
 const TAIL_FRAMES: u32 = 512;
 
-/// Windowed-sinc anti-aliasing resampler parameters for upward pitch shifts (`step > 1.0`).
-const SINC_LOBES: usize = 4;
-/// Cutoff fraction of output Nyquist (`0.90 * Fs_out / 2`) for >60 dB alias suppression.
-const SINC_CUTOFF: f64 = 0.90;
-/// Kaiser window beta parameter (~67 dB stopband attenuation).
-const KAISER_BETA: f64 = 6.5;
-/// Maximum source tap radius per side (limits work at high ratios).
-const MAX_SINC_HALF: usize = 32;
-/// Lookup table resolution over `[0, SINC_LOBES]`.
-const SINC_TABLE_LEN: usize = 2048;
-/// The table's stored length: zeros past [`SINC_TABLE_LEN`], a power of two
-/// so a masked index needs no bounds check.
-const SINC_STORED: usize = 2 * SINC_TABLE_LEN;
-
-static SINC_TABLE: std::sync::LazyLock<[f32; SINC_STORED]> =
-    std::sync::LazyLock::new(build_sinc_table);
-
 /// Per-frame one-pole gain smoothing coefficient for [`GAIN_SMOOTH_MS`] at `rate` Hz.
 #[must_use]
 fn gain_smooth_coef(rate: u32) -> f32 {
     let frames = GAIN_SMOOTH_MS * rate.max(1) as f32 / 1000.0;
     if frames > 1.0 {
-        1.0 - (-1.0 / frames).exp()
+        1.0 - kontra_dsp_core::math::fast_exp_f32(-1.0 / frames)
     } else {
         1.0
     }
-}
-
-/// Zeroth-order modified Bessel function of the first kind `I_0(x)` for the Kaiser window.
-fn bessel_i0(x: f64) -> f64 {
-    let mut sum = 1.0;
-    let mut term = 1.0;
-    let half_x = 0.5 * x;
-    for k in 1..=25 {
-        let ratio = half_x / f64::from(k);
-        term *= ratio * ratio;
-        sum += term;
-        if term < 1e-15 * sum {
-            break;
-        }
-    }
-    sum
-}
-
-/// The Kaiser-windowed sinc at `u >= 0` lobes; `inv_i0` is `1 / I0(β)`.
-fn windowed_sinc(u: f64, inv_i0: f64) -> f64 {
-    if u == 0.0 {
-        return 1.0;
-    }
-    if u >= SINC_LOBES as f64 {
-        return 0.0;
-    }
-    let x = std::f64::consts::PI * u;
-    let r = u / SINC_LOBES as f64;
-    x.sin() / x * bessel_i0(KAISER_BETA * (1.0 - r * r).max(0.0).sqrt()) * inv_i0
-}
-
-/// Precomputes the half-sided Kaiser-windowed sinc table over `u in [0, SINC_LOBES]`.
-fn build_sinc_table() -> [f32; SINC_STORED] {
-    let inv_i0 = 1.0 / bessel_i0(KAISER_BETA);
-    std::array::from_fn(|i| {
-        let u = (i as f64 / SINC_TABLE_LEN as f64) * SINC_LOBES as f64;
-        windowed_sinc(u, inv_i0) as f32
-    })
-}
-
-/// Banked kernel rows per octave of step (24 = half-semitone = 2.93% spacing).
-/// Covering every step up to [`BANK_OCTAVES`] with the next-higher bank keeps
-/// cutoff within `[0.874, 0.90] * Nyquist` (`>= 20.98 kHz` at 48 kHz) with
-/// strictly stronger alias suppression and zero per-frame trig/table math.
-const BANKS_PER_OCTAVE: f64 = 24.0;
-/// Octaves of step the banks cover (`1.0 < step <= 16.0`); steps above read the exact kernel.
-const BANK_OCTAVES: f64 = 4.0;
-/// Phases per bank, across the half frame either side of a tap.
-const BANK_PHASES: usize = 128;
-
-/// The kernel for one step, precomputed: for each of `BANK_PHASES + 1`
-/// read offsets in [-½, ½] a row of `2·half + 1` weights summing to 1.
-struct SincBank {
-    half: usize,
-    min_step: f64,
-    max_step: f64,
-    rows: Box<[f32]>,
-}
-
-impl SincBank {
-    fn new(min_step: f64, max_step: f64) -> Self {
-        let (half, scale) = sinc_params(max_step);
-        let inv_i0 = 1.0 / bessel_i0(KAISER_BETA);
-        let taps = 2 * half + 1;
-        let mut rows = Vec::with_capacity((BANK_PHASES + 1) * taps);
-        for p in 0..=BANK_PHASES {
-            let frac = p as f64 / BANK_PHASES as f64 - 0.5;
-            let row: Vec<f64> = (0..taps)
-                .map(|j| windowed_sinc((j as f64 - half as f64 - frac).abs() * scale, inv_i0))
-                .collect();
-            let sum: f64 = row.iter().sum();
-            rows.extend(row.iter().map(|w| (w / sum) as f32));
-        }
-        Self {
-            half,
-            min_step,
-            max_step,
-            rows: rows.into(),
-        }
-    }
-
-    /// The bank covering `1.0 < step <= 2^BANK_OCTAVES` (`None` past [`BANK_OCTAVES`]).
-    #[inline]
-    fn of(step: f64) -> Option<&'static Self> {
-        if step <= 1.0 || step.is_nan() {
-            return None;
-        }
-        let x = step.log2() * BANKS_PER_OCTAVE;
-        let max_m = BANK_OCTAVES * BANKS_PER_OCTAVE;
-        if x > max_m + 1e-9 {
-            return None;
-        }
-        let m = (x - 1e-9).ceil().clamp(0.0, max_m) as usize;
-        SINC_BANKS.get(m)
-    }
-
-    /// The frame at read offset `frac` in [-½, ½] from the centre of `taps`.
-    #[inline]
-    fn read(&self, taps: &[[f32; 2]], frac: f64) -> Option<[f32; 2]> {
-        let width = 2 * self.half + 1;
-        let t = ((frac + 0.5) * BANK_PHASES as f64).clamp(0.0, BANK_PHASES as f64);
-        let p = (t as usize).min(BANK_PHASES - 1);
-        let a = t - p as f64;
-        let r0 = self.rows.get(p * width..(p + 1) * width)?;
-        let taps = taps.get(..width)?;
-        if a == 0.0 {
-            let mut acc_l = [0.0f64; 4];
-            let mut acc_r = [0.0f64; 4];
-            let (tap_chunks, tap_rem) = taps.as_chunks::<4>();
-            let (r0_chunks, r0_rem) = r0.as_chunks::<4>();
-            for (&[t0, t1, t2, t3], &[u0, u1, u2, u3]) in tap_chunks.iter().zip(r0_chunks) {
-                let (w0, w1, w2, w3) = (f64::from(u0), f64::from(u1), f64::from(u2), f64::from(u3));
-                acc_l[0] += f64::from(t0[0]) * w0;
-                acc_r[0] += f64::from(t0[1]) * w0;
-                acc_l[1] += f64::from(t1[0]) * w1;
-                acc_r[1] += f64::from(t1[1]) * w1;
-                acc_l[2] += f64::from(t2[0]) * w2;
-                acc_r[2] += f64::from(t2[1]) * w2;
-                acc_l[3] += f64::from(t3[0]) * w3;
-                acc_r[3] += f64::from(t3[1]) * w3;
-            }
-            let mut l = (acc_l[0] + acc_l[1]) + (acc_l[2] + acc_l[3]);
-            let mut r = (acc_r[0] + acc_r[1]) + (acc_r[2] + acc_r[3]);
-            for (x, &w0) in tap_rem.iter().zip(r0_rem) {
-                let w = f64::from(w0);
-                l += f64::from(x[0]) * w;
-                r += f64::from(x[1]) * w;
-            }
-            return Some([l as f32, r as f32]);
-        }
-        let r1 = self.rows.get((p + 1) * width..(p + 2) * width)?;
-        let a32 = a as f32;
-        let mut fl = [0.0f32; 4];
-        let mut fr = [0.0f32; 4];
-        let (tap_chunks, tap_rem) = taps.as_chunks::<4>();
-        let (r0_chunks, r0_rem) = r0.as_chunks::<4>();
-        let (r1_chunks, r1_rem) = r1.as_chunks::<4>();
-        for ((&[t0, t1, t2, t3], &[u0, u1, u2, u3]), &[v0, v1, v2, v3]) in
-            tap_chunks.iter().zip(r0_chunks).zip(r1_chunks)
-        {
-            let w0 = u0 + (v0 - u0) * a32;
-            let w1 = u1 + (v1 - u1) * a32;
-            let w2 = u2 + (v2 - u2) * a32;
-            let w3 = u3 + (v3 - u3) * a32;
-            fl[0] += t0[0] * w0;
-            fr[0] += t0[1] * w0;
-            fl[1] += t1[0] * w1;
-            fr[1] += t1[1] * w1;
-            fl[2] += t2[0] * w2;
-            fr[2] += t2[1] * w2;
-            fl[3] += t3[0] * w3;
-            fr[3] += t3[1] * w3;
-        }
-        let mut l = (fl[0] + fl[1]) + (fl[2] + fl[3]);
-        let mut r = (fr[0] + fr[1]) + (fr[2] + fr[3]);
-        for ((x, &w0), &w1) in tap_rem.iter().zip(r0_rem).zip(r1_rem) {
-            let w = w0 + (w1 - w0) * a32;
-            l += x[0] * w;
-            r += x[1] * w;
-        }
-        Some([l, r])
-    }
-}
-
-static SINC_BANKS: std::sync::LazyLock<Box<[SincBank]>> = std::sync::LazyLock::new(|| {
-    let banks = (BANK_OCTAVES * BANKS_PER_OCTAVE) as usize;
-    (0..=banks)
-        .map(|m| {
-            let max_step = 2f64.powf(m as f64 / BANKS_PER_OCTAVE);
-            let min_step = if m == 0 {
-                1.0
-            } else {
-                2f64.powf((m - 1) as f64 / BANKS_PER_OCTAVE)
-            };
-            SincBank::new(min_step, max_step)
-        })
-        .collect()
-});
-
-/// Active tap radius for `step > 1.0`, matching [`SincBank::of`] when banked.
-#[inline]
-fn sinc_half_for(step: f64) -> usize {
-    SincBank::of(step).map_or_else(|| sinc_params(step).0, |b| b.half)
-}
-
-/// The windowed sinc at `u >= 0` source frames from the read position, with
-/// `k` table entries per frame: linear between the table's entries, 0 past
-/// [`SINC_LOBES`].
-#[inline]
-fn sinc_at(table: &[f32; SINC_STORED], k: f32, u: f32) -> f32 {
-    let pos = (u * k).min(SINC_TABLE_LEN as f32);
-    let idx = pos as usize;
-    let frac = pos - idx as f32;
-    let a = table.get(idx & (SINC_STORED - 1)).copied().unwrap_or(0.0);
-    let b = table
-        .get((idx + 1) & (SINC_STORED - 1))
-        .copied()
-        .unwrap_or(0.0);
-    a + (b - a) * frac
-}
-
-/// Tap radius (source frames per side) and frequency scale for upward shift `step > 1.0`.
-#[inline]
-fn sinc_params(step: f64) -> (usize, f64) {
-    let ideal_scale = SINC_CUTOFF / step;
-    let ideal_half = (SINC_LOBES as f64 / ideal_scale).ceil() as usize;
-    // At extreme ratios we truncate the kernel; raising its cutoff would
-    // let frequencies above the output Nyquist through.
-    (ideal_half.min(MAX_SINC_HALF), ideal_scale)
 }
 
 /// How each output channel (row) takes each source channel (column).
@@ -353,8 +133,7 @@ pub struct VoiceStart {
     pub region: Region,
     /// Onset loop shift `[start, length]` as fractions of sample frames (zero
     /// leaves loops untouched; the caller negates it for a reversed region).
-    /// Applied into [`Voice`]'s inline loop array
-    /// with zero allocation.
+    /// Applied into [`Voice`]'s inline loop array with zero allocation.
     pub loop_shift: [f32; 2],
     /// Optional modulated channel matrix overriding [`Region::mix`] at onset.
     pub mix: Option<Mix>,
@@ -458,13 +237,11 @@ pub struct Voice {
     ahead_retry: i64,
     /// Its last chunk was culled ([`CULL`]).
     culled: bool,
-}
-
-/// Which pre-decoded window buffer holds the source frames for the current chunk.
-#[derive(Clone, Copy)]
-enum WindowBuf {
-    Ahead(usize),
-    Scratch,
+    /// Cached `Region::has_tuned_loop(&self.loops)` computed once in `start`.
+    has_tuned_loop: bool,
+    /// Cursor position and release state at the last DFD prefetch walk.
+    last_prefetch_pos: i64,
+    last_prefetch_released: Option<u64>,
 }
 
 /// The buffers a voice renders through, one set for every voice an engine
@@ -495,13 +272,82 @@ impl Scratch {
     }
 }
 
+#[inline]
+fn step_margin(step: f64) -> usize {
+    if step > 1.0 {
+        2 * (resample::sinc_half_for(step) + 1) + 5
+    } else {
+        4
+    }
+}
+
+#[inline]
+fn prefetch_run(sample: &Sample, client: &StreamClient, run: zone::Run, due: u64, step: f64) {
+    let low = if run.descending {
+        run.first + 1 - run.count as u64
+    } else {
+        run.first
+    };
+    sample.prefetch(client, low, run.count as u64, due, step, run.descending);
+    if let Some(xf) = run.crossfade() {
+        let xf_due = if due == 0 {
+            0
+        } else {
+            due + (xf.offset as f64 / step) as u64
+        };
+        sample.prefetch(
+            client,
+            xf.partner_low,
+            xf.count as u64,
+            xf_due,
+            step,
+            xf.descending,
+        );
+    }
+}
+
+#[inline(always)]
+fn smooth_gain_matrix(gain: &mut Gain, target: Gain, smooth: f32) {
+    for (g, t) in gain
+        .as_flattened_mut()
+        .iter_mut()
+        .zip(target.as_flattened())
+    {
+        *g += (t - *g) * smooth;
+    }
+}
+
+#[inline(always)]
+fn apply_matrix([[ll, lr], [rl, rr]]: Gain, l: f32, r: f32) -> (f32, f32) {
+    (ll * l + lr * r, rl * l + rr * r)
+}
+
+#[inline(always)]
+fn advance_tail(silent_tail: &mut u32, check: bool, left: f32, right: f32) -> bool {
+    if check && left.abs().max(right.abs()) < TAIL_SILENCE {
+        *silent_tail += 1;
+        *silent_tail >= TAIL_FRAMES
+    } else {
+        *silent_tail = 0;
+        false
+    }
+}
+
+macro_rules! record_peak {
+    ($self:expr, $l:expr, $r:expr) => {
+        #[cfg(feature = "trace")]
+        {
+            $self.last_peak = $self.last_peak.max($l.abs()).max($r.abs());
+        }
+    };
+}
+
 impl Voice {
     /// Allocates the voice's state; call at prepare, never on the audio thread.
     #[must_use]
     pub fn allocate() -> Self {
         // Eagerly initialize the static windowed-sinc table off the audio thread.
-        let _ = std::sync::LazyLock::force(&SINC_TABLE);
-        let _ = std::sync::LazyLock::force(&SINC_BANKS);
+        resample::init();
         Self {
             region: None,
             loops: Loops::new(),
@@ -538,6 +384,9 @@ impl Voice {
             ahead_key: None,
             ahead_retry: i64::MIN,
             culled: false,
+            has_tuned_loop: false,
+            last_prefetch_pos: i64::MIN,
+            last_prefetch_released: None,
             offline_wait_timeouts: 0,
         }
     }
@@ -553,6 +402,8 @@ impl Voice {
         self.ahead_len = 0;
         self.ahead_retry = i64::MIN;
         self.culled = false;
+        self.last_prefetch_pos = i64::MIN;
+        self.last_prefetch_released = None;
         self.loops.clear();
         if let Some(loops) = &start.region.loops {
             // Capped at inline capacity (8) so the audio thread never spills to the heap.
@@ -600,6 +451,7 @@ impl Voice {
         } else {
             1.0
         };
+        self.has_tuned_loop = zone::Region::has_tuned_loop(&self.loops);
         self.loop_tune = 1.0;
         self.silent_tail = 0;
         self.heads = [0.0; 2];
@@ -614,10 +466,8 @@ impl Voice {
     /// the amplitude envelope or gain smoother to silence (avoiding step clicks
     /// while restarting the sample/synth cursor cleanly). No allocation.
     pub fn retrigger(&mut self, start: VoiceStart) {
-        let prev_env = self.env;
-        let prev_gain = self.gain;
-        let prev_lagged = self.lagged;
-        let prev_fade = self.fade;
+        let (prev_env, prev_gain, prev_lagged, prev_fade) =
+            (self.env, self.gain, self.lagged, self.fade);
         let active = self.is_active();
         let envelope = start.envelope;
         let has_fade = start.fade.is_some();
@@ -641,6 +491,7 @@ impl Voice {
     pub fn release(&mut self) {
         let at = self.at(0) as u64;
         self.released = self.released.or(Some(at));
+        self.last_prefetch_pos = i64::MIN;
         self.env.release();
     }
 
@@ -664,6 +515,7 @@ impl Voice {
         let at = self.released_at().unwrap_or(now);
         let position = self.at(0) as u64;
         self.released = self.released.or(Some(position));
+        self.last_prefetch_pos = i64::MIN;
         self.env.force_release();
         self.life = Life::Ending(Some(at));
         first
@@ -707,9 +559,7 @@ impl Voice {
         }
     }
 
-    /// Stops at once, without a release.
-    pub fn kill(&mut self) {
-        self.region = None;
+    fn clear_payload(&mut self) {
         self.loops.clear();
         self.mix = None;
         self.table = None;
@@ -717,11 +567,18 @@ impl Voice {
         self.granular = None;
     }
 
+    /// Stops at once, without a release.
+    pub fn kill(&mut self) {
+        self.region = None;
+        self.clear_payload();
+    }
+
     /// Changes pitch from the next frame.
     pub fn set_step(&mut self, step: f64) {
         self.anchor = self.at(0);
         self.elapsed = 0;
         self.step = clamp_step(step);
+        self.last_prefetch_pos = i64::MIN;
         self.ramp = Ramp::NONE;
     }
 
@@ -748,31 +605,61 @@ impl Voice {
         self.lag = lag;
     }
 
+    #[inline(always)]
+    fn chunk_src<'a>(
+        ahead: &'a [[f32; 2]],
+        scratch: &'a Scratch,
+        unity_src: Option<(WindowBuf, usize)>,
+        len: usize,
+    ) -> &'a [[f32; 2]] {
+        match unity_src {
+            Some((WindowBuf::Ahead(from), start)) => ahead
+                .get(from + start..from + start + len)
+                .unwrap_or_default(),
+            Some((WindowBuf::Scratch, start)) => {
+                scratch.window.get(start..start + len).unwrap_or_default()
+            }
+            None => scratch.raw.get(..len).unwrap_or_default(),
+        }
+    }
+
+    #[inline(always)]
+    fn fade_and_lags_settled(&self) -> bool {
+        self.fade.settled() && !self.fade.ended() && self.lags_settled()
+    }
+
     /// Whether a frame leaves its fade, lags and gain bit for bit as they
     /// are (the envelope aside): then frames can be skipped in one step.
-    #[inline]
+    #[inline(always)]
     fn settled(&self) -> bool {
-        if !self.fade.settled() || self.fade.ended() || !self.lags_settled() {
+        if !self.fade_and_lags_settled() {
             return false;
         }
         if self.gain == self.target {
             return true;
         }
         let still = |at: f32, to: f32, coef: f32| (at + (to - at) * coef).to_bits() == at.to_bits();
-        (self
-            .gain
+        self.gain
             .as_flattened()
             .iter()
-            .zip(self.target.as_flattened()))
-        .all(|(&g, &t)| still(g, t, self.gain_smooth))
+            .zip(self.target.as_flattened())
+            .all(|(&g, &t)| still(g, t, self.gain_smooth))
     }
 
-    #[inline]
+    #[inline(always)]
     fn lags_settled(&self) -> bool {
         let still = |at: f32, to: f32, coef: f32| {
             at == to || (at + (to - at) * coef).to_bits() == at.to_bits()
         };
-        (self.lagged.iter().zip(&self.lag)).all(|(&at, l)| still(at, l.gain, l.coef))
+        self.lagged
+            .iter()
+            .zip(&self.lag)
+            .all(|(&at, l)| still(at, l.gain, l.coef))
+    }
+
+    #[inline(always)]
+    fn lagged_product(&self) -> f32 {
+        self.lagged.iter().product()
     }
 
     fn tick_lags(&mut self) -> f32 {
@@ -782,6 +669,17 @@ impl Voice {
             lagged *= *at;
         }
         lagged
+    }
+
+    #[inline]
+    fn scaled_cursor_ramp(&self) -> ((f64, u64, f64), Ramp) {
+        (
+            (self.anchor, self.elapsed, self.step * self.loop_tune),
+            Ramp {
+                per_frame: self.ramp.per_frame * self.loop_tune,
+                frames: self.ramp.frames,
+            },
+        )
     }
 
     /// Changes the channel matrix (live cells) from the next chunk read.
@@ -813,8 +711,7 @@ impl Voice {
     /// Current gain matrix including its envelope and lag, before sample and effects.
     #[must_use]
     pub fn current_gain(&self) -> Gain {
-        let lagged: f32 = self.lagged.iter().product();
-        let level = lagged * self.env.output_gain() * self.fade.level();
+        let level = self.lagged_product() * self.env.output_gain() * self.fade.level();
         self.gain.map(|row| row.map(|gain| gain * level))
     }
 
@@ -943,6 +840,20 @@ impl Voice {
         self.render_inner::<true, false>(scratch, client, now, out, insert);
     }
 
+    fn sync_loop_tune(&mut self, region: &Region, released: Option<u64>) -> Option<f64> {
+        let pos = self.at(0);
+        let (target_tune, run_left) =
+            region.tune_span(&self.loops, pos.max(0.0) as u64, released)?;
+        if (target_tune - self.loop_tune).abs() > 1e-9 {
+            self.anchor = pos;
+            self.step = self.ramp.step_at(self.step, self.elapsed);
+            self.ramp.frames = self.ramp.frames.saturating_sub(self.elapsed);
+            self.elapsed = 0;
+            self.loop_tune = target_tune;
+        }
+        Some(pos.max(0.0).floor() + run_left as f64)
+    }
+
     /// `PLAIN`: no inserts see the voice, so a chunk it cannot be heard in
     /// (gain and its target exactly zero, not releasing) skips reading and
     /// interpolating its source; everything else steps as when it renders.
@@ -958,82 +869,185 @@ impl Voice {
         {
             self.last_peak = 0.0;
         }
+        // Fast straight-through unity-pitch sustain path: zero Region move,
+        // zero runs_with, zero scratch.window copy (fused decode+scale into out).
+        if cfg!(not(feature = "trace"))
+            && PLAIN
+            && !POST
+            && !out.is_empty()
+            && self.table.is_none()
+            && self.osc.is_none()
+            && self.granular.is_none()
+            && self.speed == 1.0
+            && !self.has_tuned_loop
+            && self.ramp.per_frame == 0.0
+            && self.step == 1.0
+            && self.loop_tune == 1.0
+            && self.anchor.fract() == 0.0
+            && self.mix.is_none()
+            && self.mode == RenderMode::Live
+            && !self.culled
+            && self.released.is_none()
+            && !self.is_ending()
+            && let Some(held) = self.env.held()
+            && self.settled()
+            && self.gain[0][1] == 0.0
+            && self.gain[1][0] == 0.0
+            && (self.gain[0][0].abs() >= CULL || self.gain[1][1].abs() >= CULL)
+            && let Some(region) = self.region.as_ref()
+            && !region.reverse
+        {
+            let pos_i64 = self.anchor as i64 + self.elapsed as i64;
+            if pos_i64 >= 0 {
+                let pos = pos_i64 as u64;
+                let n = out.len() as u64;
+                let sample_pos = if self.loops.is_empty() {
+                    let p = region.start.saturating_add(pos);
+                    (p.saturating_add(n) < region.end).then_some(p)
+                } else if let [l] = self.loops.as_slice()
+                    && !l.alternating
+                    && l.count == 0
+                    && l.start < l.end
+                    && l.start >= region.start
+                    && l.end <= region.end
+                {
+                    let fade = l.crossfade.min(l.end - l.start).min(l.start);
+                    let safe_end = l.end - fade;
+                    let raw_p = region.start.saturating_add(pos);
+                    let mapped = if raw_p < l.end {
+                        raw_p
+                    } else {
+                        l.start + (raw_p - l.start) % (l.end - l.start)
+                    };
+                    (mapped.saturating_add(n) <= safe_end).then_some(mapped)
+                } else {
+                    None
+                };
+                if let Some(sp) = sample_pos {
+                    if !region.sample.is_all_pinned()
+                        && (self.missing > 0
+                            || self.last_prefetch_released.is_some()
+                            || pos_i64 < self.last_prefetch_pos
+                            || pos_i64 >= self.last_prefetch_pos.saturating_add(512))
+                    {
+                        region.runs_with(
+                            &self.loops,
+                            pos_i64,
+                            LOOKAHEAD as usize,
+                            None,
+                            |off, run| {
+                                prefetch_run(&region.sample, client, run, now + off as u64, 1.0);
+                            },
+                        );
+                        self.last_prefetch_pos = pos_i64;
+                        self.last_prefetch_released = None;
+                    }
+                    let level = held * self.fade.level() * self.lagged_product();
+                    let (gl, gr) = (self.gain[0][0] * level, self.gain[1][1] * level);
+                    if let Some(read) =
+                        region
+                            .sample
+                            .mix_scaled_cached(sp, out, gl, gr, &mut self.decoded[0])
+                    {
+                        self.missing += u64::from(read.missing);
+                        self.env.skip_sustain(out.len());
+                        self.silent_tail = 0;
+                        self.elapsed += n;
+                        return;
+                    }
+                }
+            }
+        }
+
         let Some(region) = self.region.take() else {
             return;
         };
         let sample = &region.sample;
         let released = self.released;
-        let step = self.step() * self.speed;
-        // A stretching voice's heads trail or lead the cursor by up to a grain.
-        let from = if self.speed == 1.0 {
-            self.at(0)
-        } else {
-            self.heads.iter().fold(self.at(0), |a, &h| a.min(h))
-        };
-        let ahead = (LOOKAHEAD * step) as usize + (self.at(0) - from) as usize;
+        let stretched = self.speed != 1.0;
         let synth = self.table.is_some() || self.osc.is_some() || self.granular.is_some();
-        let ahead = if synth { 0 } else { ahead };
-        region.runs_with(&self.loops, from as i64, ahead, released, |offset, run| {
-            let low = if run.descending {
-                run.first + 1 - run.count as u64
+        if !synth && !sample.is_all_pinned() {
+            let step = self.step() * self.speed;
+            let cur = self.at(0);
+            // A stretching voice's heads trail or lead the cursor by up to a grain.
+            let from = if stretched {
+                self.heads.iter().fold(cur, |a, &h| a.min(h))
             } else {
-                run.first
+                cur
             };
-            // The voice reaches this run `offset` source frames from now.
-            let due = now + (offset as f64 / step) as u64;
-            let count = run.count as u64;
-            sample.prefetch(client, low, count, due, step, run.descending);
-            if let Some(xf) = run.crossfade() {
-                let due = due + (xf.offset as f64 / step) as u64;
-                sample.prefetch(
-                    client,
-                    xf.partner_low,
-                    xf.count as u64,
-                    due,
-                    step,
-                    xf.descending,
-                );
+            let from_i64 = from as i64;
+            let need_prefetch = stretched
+                || self.mode == RenderMode::Offline
+                || self.missing > 0
+                || self.last_prefetch_released != released
+                || from_i64 < self.last_prefetch_pos
+                || from_i64 >= self.last_prefetch_pos.saturating_add(512);
+            if need_prefetch {
+                let ahead = (LOOKAHEAD * step) as usize + (cur - from) as usize;
+                let inv_step = 1.0 / step;
+                region.runs_with(&self.loops, from_i64, ahead, released, |offset, run| {
+                    // The voice reaches this run `offset` source frames from now.
+                    let due = if step == 1.0 {
+                        now + offset as u64
+                    } else {
+                        now + (offset as f64 * inv_step) as u64
+                    };
+                    prefetch_run(sample, client, run, due, step);
+                });
+                self.last_prefetch_pos = from_i64;
+                self.last_prefetch_released = released;
             }
-        });
+        }
 
         // A live voice never stalls waiting on storage (02-ENGINE.md §5): any
         // unresident frames render as silence while the cursor keeps exact time,
         // preserving phase alignment across multi-mic layers. Offline bounces
         // settle inside `read_window`.
-        let has_tuned = !synth && zone::Region::has_tuned_loop(&self.loops);
+        let has_tuned = !synth && self.has_tuned_loop;
+        let releasing = self.released.is_some() || self.is_ending();
+        let plain_unity = PLAIN
+            && !POST
+            && !synth
+            && !stretched
+            && !has_tuned
+            && self.ramp.per_frame == 0.0
+            && (self.step * self.loop_tune) == 1.0
+            && self.anchor.fract() == 0.0;
+        let fixed_fit = if synth || plain_unity {
+            SCRATCH
+        } else if !has_tuned
+            && self.ramp.per_frame == 0.0
+            && self.step == 1.0
+            && self.loop_tune == 1.0
+        {
+            SCRATCH - 4
+        } else {
+            0
+        };
         let mut done = 0;
         let mut alive = true;
         while done < out.len() && alive {
-            let mut tune_boundary = None;
-            if has_tuned {
-                let pos = self.at(0);
-                if let Some((target_tune, run_left)) =
-                    region.tune_span(&self.loops, pos.max(0.0) as u64, released)
-                {
-                    if (target_tune - self.loop_tune).abs() > 1e-9 {
-                        self.anchor = pos;
-                        self.step = self.ramp.step_at(self.step, self.elapsed);
-                        self.ramp.frames = self.ramp.frames.saturating_sub(self.elapsed);
-                        self.elapsed = 0;
-                        self.loop_tune = target_tune;
-                    }
-                    tune_boundary = Some(pos.max(0.0).floor() + run_left as f64);
-                }
-            }
-            let fit = if synth {
-                SCRATCH
+            let tune_boundary = if has_tuned {
+                std::hint::cold_path();
+                self.sync_loop_tune(&region, released)
+            } else {
+                None
+            };
+            let rem_out = out.len() - done;
+            let fit = if fixed_fit > 0 {
+                fixed_fit
             } else {
                 let peak = self.ramp.peak(self.step) * self.loop_tune;
-                let margin = if peak > 1.0 {
-                    2 * (sinc_half_for(peak) + 1) + 2
+                if rem_out <= 64 && peak <= 4.0 {
+                    rem_out
                 } else {
-                    4
-                };
-                (((SCRATCH.saturating_sub(margin)) as f64 / peak).floor() as usize).max(1)
+                    let margin = step_margin(peak);
+                    (((SCRATCH.saturating_sub(margin)) as f64 / peak).floor() as usize).max(1)
+                }
             };
             let mut n = fit.min(out.len() - done);
-            let stretched = self.speed != 1.0;
             if stretched {
+                std::hint::cold_path();
                 // Heads restart only at a chunk's start.
                 n = n.min((HALF_GRAIN - self.grain % HALF_GRAIN) as usize);
             }
@@ -1054,7 +1068,6 @@ impl Voice {
                 n = lo;
             }
             let missing_before = self.missing;
-            let releasing = self.released.is_some() || self.is_ending();
             // A voice with post-amp inserts is never culled: their tails ring on.
             let silent = !POST
                 && !synth
@@ -1063,36 +1076,40 @@ impl Voice {
                 && self.gain.as_flattened().iter().all(|g| g.abs() < CULL)
                 && self.target.as_flattened().iter().all(|g| g.abs() < CULL);
             if silent {
+                std::hint::cold_path();
                 self.culled = true;
-            } else if std::mem::take(&mut self.culled) && !PLAIN && !synth && !stretched {
-                self.preroll(scratch, client, &region, &mut insert);
+            } else if self.culled {
+                std::hint::cold_path();
+                self.culled = false;
+                if !PLAIN && !synth && !stretched {
+                    self.preroll(scratch, client, &region, &mut insert);
+                }
             }
             // For plain unity-pitch integer-aligned playback, read directly from
             // the decoded window into the amp/mix stage with zero `scratch.raw` copy.
             let mut unity_src: Option<(WindowBuf, usize)> = None;
             let filled = if silent {
-                let cursor = (self.anchor, self.elapsed, self.step * self.loop_tune);
-                let ramp = Ramp {
-                    per_frame: self.ramp.per_frame * self.loop_tune,
-                    frames: self.ramp.frames,
-                };
+                let (cursor, ramp) = self.scaled_cursor_ramp();
                 window_frames(scratch, n, cursor, ramp)
             } else if let Some(mut osc) = self.osc.take() {
                 let raw = scratch.raw.get_mut(..n).unwrap_or_default();
-                let (base_step, elapsed, ramp, loop_tune) =
-                    (self.step, self.elapsed, self.ramp, self.loop_tune);
-                osc.render(|i| ramp.step_at(base_step, elapsed + i) * loop_tune, raw);
+                if self.ramp.per_frame == 0.0 {
+                    osc.render_const(self.step * self.loop_tune, raw);
+                } else {
+                    let (base_step, elapsed, ramp, loop_tune) =
+                        (self.step, self.elapsed, self.ramp, self.loop_tune);
+                    osc.render(|i| ramp.step_at(base_step, elapsed + i) * loop_tune, raw);
+                }
                 self.osc = Some(osc);
                 raw.len()
             } else if let Some(mut gran) = self.granular.take() {
                 let raw = scratch.raw.get_mut(..n).unwrap_or_default();
                 let cur_step = self.step();
-                let mix = self.mix.as_ref();
                 let [main_decoded, _] = &mut self.decoded;
                 let miss = gran.render(
                     &region,
                     client,
-                    mix,
+                    self.mix.as_ref(),
                     main_decoded,
                     &mut scratch.window,
                     cur_step,
@@ -1105,7 +1122,9 @@ impl Voice {
                 let raw = scratch.raw.get_mut(..n).unwrap_or_default();
                 // Each frame's own cursor: a gliding table moves pitch every
                 // frame, the same at any block size.
-                tbl.render(|i| self.at(i), self.step(), raw);
+                let const_step =
+                    (self.ramp.per_frame == 0.0).then_some(self.step * self.speed * self.loop_tune);
+                tbl.render(|i| self.at(i), const_step, self.step(), raw);
                 self.table = Some(tbl);
                 raw.len()
             } else if stretched {
@@ -1116,26 +1135,38 @@ impl Voice {
                 && (self.step * self.loop_tune) == 1.0
                 && self.anchor.fract() == 0.0
             {
-                let cursor = (self.anchor, self.elapsed, 1.0);
-                if let Some((buf, lo, span)) =
-                    self.prepare_window(scratch, client, &region, n, cursor, Ramp::NONE)
-                {
-                    let start_i = self.anchor as i64 + self.elapsed as i64 - lo;
-                    if n > 0 && start_i >= 1 && (start_i as usize) + n + 2 <= span {
-                        unity_src = Some((buf, start_i as usize));
-                        n
-                    } else {
-                        self.read_window_from_buf(scratch, (buf, lo, span), n, cursor, Ramp::NONE)
+                // Unity-pitch needs zero interpolation margin: decode exact `n` frames
+                // directly into the single L1-hot `scratch.window` instead of touching
+                // per-voice `self.ahead` (eliminates 2.4 MB L2/L3 thrashing at 300 voices).
+                let pos = self.anchor as i64 + self.elapsed as i64;
+                if let Some(window) = scratch.window.get_mut(..n) {
+                    if self.mode == RenderMode::Offline {
+                        std::hint::cold_path();
+                        region.runs_with(&self.loops, pos, window.len(), released, |_, run| {
+                            prefetch_run(sample, client, run, 0, 1.0);
+                        });
+                        if !client.settle(std::time::Duration::from_secs(5)) {
+                            self.offline_wait_timeouts += 1;
+                        }
                     }
+                    let ctx = (&self.loops, released, self.mix.as_ref());
+                    let missing = fill_window(
+                        &region,
+                        client,
+                        ctx,
+                        pos,
+                        &mut scratch.partner,
+                        &mut self.decoded,
+                        window,
+                    );
+                    self.missing += u64::from(missing);
+                    unity_src = Some((WindowBuf::Scratch, 0));
+                    n
                 } else {
                     0
                 }
             } else {
-                let cursor = (self.anchor, self.elapsed, self.step * self.loop_tune);
-                let ramp = Ramp {
-                    per_frame: self.ramp.per_frame * self.loop_tune,
-                    frames: self.ramp.frames,
-                };
+                let (cursor, ramp) = self.scaled_cursor_ramp();
                 self.read_window(scratch, client, &region, n, cursor, ramp)
             };
             let chunk_missing = self.missing != missing_before;
@@ -1156,14 +1187,7 @@ impl Voice {
                     self.env.tick();
                     self.fade.next();
                     self.tick_lags();
-                    for (g, target) in self
-                        .gain
-                        .as_flattened_mut()
-                        .iter_mut()
-                        .zip(self.target.as_flattened())
-                    {
-                        *g += (target - *g) * self.gain_smooth;
-                    }
+                    smooth_gain_matrix(&mut self.gain, self.target, self.gain_smooth);
                     if self.env.is_off() || self.fade.ended() {
                         alive = false;
                         break;
@@ -1175,18 +1199,10 @@ impl Voice {
                 let mut amp_frames = 0usize;
                 for sample in raw.iter_mut() {
                     let level = self.env.tick() * self.fade.next() * self.tick_lags();
-                    for (g, target) in self
-                        .gain
-                        .as_flattened_mut()
-                        .iter_mut()
-                        .zip(self.target.as_flattened())
-                    {
-                        *g += (target - *g) * self.gain_smooth;
-                    }
-                    let (l, r) = (sample[0] * level, sample[1] * level);
-                    let [[ll, lr], [rl, rr]] = self.gain;
-                    sample[0] = ll * l + lr * r;
-                    sample[1] = rl * l + rr * r;
+                    smooth_gain_matrix(&mut self.gain, self.target, self.gain_smooth);
+                    let (left, right) =
+                        apply_matrix(self.gain, sample[0] * level, sample[1] * level);
+                    *sample = [left, right];
                     amp_frames += 1;
                     if self.env.is_off() || self.fade.ended() {
                         alive = false;
@@ -1197,81 +1213,59 @@ impl Voice {
                 if !post.is_empty() {
                     insert(VoiceStage::PostAmp, post);
                 }
+                let check_tail = releasing && !chunk_missing;
                 for (frame, &[left, right]) in out.iter_mut().skip(done).zip(post.iter()) {
-                    #[cfg(feature = "trace")]
-                    {
-                        self.last_peak = self.last_peak.max(left.abs()).max(right.abs());
-                    }
+                    record_peak!(self, left, right);
                     frame[0] += left;
                     frame[1] += right;
-                    if releasing && !chunk_missing {
-                        if left.abs().max(right.abs()) < TAIL_SILENCE {
-                            self.silent_tail += 1;
-                            if self.silent_tail >= TAIL_FRAMES {
-                                alive = false;
-                                break;
-                            }
-                        } else {
-                            self.silent_tail = 0;
-                        }
-                    } else {
-                        self.silent_tail = 0;
+                    if advance_tail(&mut self.silent_tail, check_tail, left, right) {
+                        alive = false;
+                        break;
                     }
                 }
             } else if let Some(held) = self.env.held().filter(|_| !releasing && self.settled()) {
                 // Every frame's level and gain are the same: what the loop
                 // below computes each frame, computed once.
-                let mut lagged = 1.0;
-                for at in &self.lagged {
-                    lagged *= *at;
-                }
-                let level = held * self.fade.level() * lagged;
-                let [[ll, lr], [rl, rr]] = self.gain;
-                let src: &[[f32; 2]] = match unity_src {
-                    Some((WindowBuf::Ahead(from), start)) => self
-                        .ahead
-                        .get(from + start..from + start + limit)
-                        .unwrap_or_default(),
-                    Some((WindowBuf::Scratch, start)) => {
-                        scratch.window.get(start..start + limit).unwrap_or_default()
-                    }
-                    None => scratch.raw.get(..limit).unwrap_or_default(),
-                };
+                let level = held * self.fade.level() * self.lagged_product();
+                let gain = self.gain;
+                let src = Self::chunk_src(&self.ahead, scratch, unity_src, limit);
                 let dst_slice = out.get_mut(done..done + src.len()).unwrap_or_default();
-                if lr == 0.0 && rl == 0.0 {
-                    let (gl, gr) = (ll * level, rr * level);
+                if gain[0][1] == 0.0 && gain[1][0] == 0.0 {
+                    let (gl, gr) = (gain[0][0] * level, gain[1][1] * level);
                     #[cfg(not(feature = "trace"))]
-                    if gl == gr {
-                        for (d, &s) in dst_slice
-                            .as_flattened_mut()
-                            .iter_mut()
-                            .zip(src.as_flattened())
+                    {
+                        let m = dst_slice.len() & !3;
+                        if m > 0
+                            && let (Some(d), Some(s)) = (dst_slice.get_mut(..m), src.get(..m))
                         {
-                            *d += s * gl;
+                            kontra_dsp_core::simd::mix_scaled_stereo(d, s, gl, gr);
                         }
-                    } else {
-                        for (frame, &[l, r]) in dst_slice.iter_mut().zip(src.iter()) {
-                            frame[0] += l * gl;
-                            frame[1] += r * gr;
+                        if m < dst_slice.len()
+                            && let (Some(dr), Some(sr)) = (dst_slice.get_mut(m..), src.get(m..))
+                        {
+                            let (mut dt, mut st, k) =
+                                ([[0.0f32; 2]; 4], [[0.0f32; 2]; 4], dr.len());
+                            if let (Some(di), Some(si)) = (dt.get_mut(..k), st.get_mut(..k)) {
+                                di.copy_from_slice(dr);
+                                si.copy_from_slice(sr);
+                                kontra_dsp_core::simd::mix_scaled_stereo(&mut dt, &st, gl, gr);
+                                if let Some(do_) = dt.get(..k) {
+                                    dr.copy_from_slice(do_);
+                                }
+                            }
                         }
                     }
                     #[cfg(feature = "trace")]
                     for (frame, &[l, r]) in dst_slice.iter_mut().zip(src.iter()) {
-                        let left = l * gl;
-                        let right = r * gr;
+                        let (left, right) = (l * gl, r * gr);
                         self.last_peak = self.last_peak.max(left.abs()).max(right.abs());
                         frame[0] += left;
                         frame[1] += right;
                     }
                 } else {
                     for (frame, &[l, r]) in dst_slice.iter_mut().zip(src.iter()) {
-                        let (l, r) = (l * level, r * level);
-                        let left = ll * l + lr * r;
-                        let right = rl * l + rr * r;
-                        #[cfg(feature = "trace")]
-                        {
-                            self.last_peak = self.last_peak.max(left.abs()).max(right.abs());
-                        }
+                        let (left, right) = apply_matrix(gain, l * level, r * level);
+                        record_peak!(self, left, right);
                         frame[0] += left;
                         frame[1] += right;
                     }
@@ -1280,72 +1274,73 @@ impl Voice {
                     self.env.skip_sustain(src.len());
                     self.silent_tail = 0;
                 }
+            } else if cfg!(not(feature = "trace"))
+                && self.fade_and_lags_settled()
+                && self.gain == self.target
+                && !releasing
+                && self.gain[0][1] == 0.0
+                && self.gain[1][0] == 0.0
+            {
+                // Fused moving-envelope + diagonal stereo mix directly into `out`,
+                // eliminating the `[0f32; SCRATCH]` stack buffer round-trip.
+                #[cfg(not(feature = "trace"))]
+                {
+                    let level_scale = self.fade.level() * self.lagged_product();
+                    let (gl, gr) = (self.gain[0][0] * level_scale, self.gain[1][1] * level_scale);
+                    let src = Self::chunk_src(&self.ahead, scratch, unity_src, limit);
+                    let dst_slice = out.get_mut(done..done + src.len()).unwrap_or_default();
+                    let (written, ended) = self.env.mix_stereo_diag(dst_slice, src, gl, gr);
+                    if ended {
+                        alive = false;
+                    }
+                    if written > 0 {
+                        self.silent_tail = 0;
+                    }
+                }
             } else {
+                std::hint::cold_path();
                 // Compute per-frame envelope/fade/lag levels first (bulk fast path
                 // when fade and lags are settled), then fuse gain + mix directly
                 // into `out` in a single pass.
                 let mut levels = [0f32; SCRATCH];
-                let (m, level_scale) =
-                    if self.fade.settled() && !self.fade.ended() && self.lags_settled() {
-                        let (written, ended) = self
-                            .env
-                            .fill_levels(levels.get_mut(..limit).unwrap_or_default());
-                        if ended {
-                            alive = false;
-                        }
-                        let mut lagged = 1.0f32;
-                        for &at in &self.lagged {
-                            lagged *= at;
-                        }
-                        (written, self.fade.level() * lagged)
-                    } else {
-                        let mut written = 0usize;
-                        for level in levels.iter_mut().take(limit) {
-                            *level = self.env.tick() * self.fade.next() * self.tick_lags();
-                            written += 1;
-                            if self.env.is_off() || self.fade.ended() {
-                                alive = false;
-                                break;
-                            }
-                        }
-                        (written, 1.0f32)
-                    };
-                let src: &[[f32; 2]] = match unity_src {
-                    Some((WindowBuf::Ahead(from), start)) => self
-                        .ahead
-                        .get(from + start..from + start + m)
-                        .unwrap_or_default(),
-                    Some((WindowBuf::Scratch, start)) => {
-                        scratch.window.get(start..start + m).unwrap_or_default()
+                let (m, level_scale) = if self.fade_and_lags_settled() {
+                    let (written, ended) = self
+                        .env
+                        .fill_levels(levels.get_mut(..limit).unwrap_or_default());
+                    if ended {
+                        alive = false;
                     }
-                    None => scratch.raw.get(..m).unwrap_or_default(),
+                    (written, self.fade.level() * self.lagged_product())
+                } else {
+                    let mut written = 0usize;
+                    for level in levels.iter_mut().take(limit) {
+                        *level = self.env.tick() * self.fade.next() * self.tick_lags();
+                        written += 1;
+                        if self.env.is_off() || self.fade.ended() {
+                            alive = false;
+                            break;
+                        }
+                    }
+                    (written, 1.0f32)
                 };
+                let src = Self::chunk_src(&self.ahead, scratch, unity_src, m);
                 let lv = levels.get(..src.len()).unwrap_or_default();
                 let dst_slice = out.get_mut(done..done + src.len()).unwrap_or_default();
                 if self.gain == self.target && !releasing {
-                    let [[ll, lr], [rl, rr]] = self.gain;
-                    if lr == 0.0 && rl == 0.0 {
-                        let (gl, gr) = (ll * level_scale, rr * level_scale);
+                    let gain = self.gain;
+                    if gain[0][1] == 0.0 && gain[1][0] == 0.0 {
+                        let (gl, gr) = (gain[0][0] * level_scale, gain[1][1] * level_scale);
                         for ((frame, &[l, r]), &e) in dst_slice.iter_mut().zip(src.iter()).zip(lv) {
-                            let left = l * (e * gl);
-                            let right = r * (e * gr);
-                            #[cfg(feature = "trace")]
-                            {
-                                self.last_peak = self.last_peak.max(left.abs()).max(right.abs());
-                            }
+                            let (left, right) = (l * (e * gl), r * (e * gr));
+                            record_peak!(self, left, right);
                             frame[0] += left;
                             frame[1] += right;
                         }
                     } else {
                         for ((frame, &[l, r]), &e) in dst_slice.iter_mut().zip(src.iter()).zip(lv) {
                             let s = e * level_scale;
-                            let (l, r) = (l * s, r * s);
-                            let left = ll * l + lr * r;
-                            let right = rl * l + rr * r;
-                            #[cfg(feature = "trace")]
-                            {
-                                self.last_peak = self.last_peak.max(left.abs()).max(right.abs());
-                            }
+                            let (left, right) = apply_matrix(gain, l * s, r * s);
+                            record_peak!(self, left, right);
                             frame[0] += left;
                             frame[1] += right;
                         }
@@ -1362,33 +1357,16 @@ impl Voice {
                     let gain_smooth = self.gain_smooth;
                     for ((frame, &[sl, sr]), &e) in dst_slice.iter_mut().zip(src.iter()).zip(lv) {
                         if !fixed_gain {
-                            gain[0][0] += (target[0][0] - gain[0][0]) * gain_smooth;
-                            gain[0][1] += (target[0][1] - gain[0][1]) * gain_smooth;
-                            gain[1][0] += (target[1][0] - gain[1][0]) * gain_smooth;
-                            gain[1][1] += (target[1][1] - gain[1][1]) * gain_smooth;
+                            smooth_gain_matrix(&mut gain, target, gain_smooth);
                         }
                         let s = e * level_scale;
-                        let (l, r) = (sl * s, sr * s);
-                        let left = gain[0][0] * l + gain[0][1] * r;
-                        let right = gain[1][0] * l + gain[1][1] * r;
-                        #[cfg(feature = "trace")]
-                        {
-                            self.last_peak = self.last_peak.max(left.abs()).max(right.abs());
-                        }
+                        let (left, right) = apply_matrix(gain, sl * s, sr * s);
+                        record_peak!(self, left, right);
                         frame[0] += left;
                         frame[1] += right;
-                        if check_tail {
-                            if left.abs().max(right.abs()) < TAIL_SILENCE {
-                                silent_tail += 1;
-                                if silent_tail >= TAIL_FRAMES {
-                                    alive = false;
-                                    break;
-                                }
-                            } else {
-                                silent_tail = 0;
-                            }
-                        } else {
-                            silent_tail = 0;
+                        if advance_tail(&mut silent_tail, check_tail, left, right) {
+                            alive = false;
+                            break;
                         }
                     }
                     self.gain = gain;
@@ -1404,11 +1382,7 @@ impl Voice {
         if alive {
             self.region = Some(region);
         } else {
-            self.loops.clear();
-            self.mix = None;
-            self.table = None;
-            self.osc = None;
-            self.granular = None;
+            self.clear_payload();
         }
     }
 
@@ -1424,11 +1398,7 @@ impl Voice {
     ) {
         let (step, now, missing) = (self.step(), self.at(0), self.missing);
         let frames = PREROLL.min((now / step).max(0.0) as usize);
-        let margin = if step > 1.0 {
-            2 * (sinc_half_for(step) + 1) + 2
-        } else {
-            4
-        };
+        let margin = step_margin(step);
         // As many as the window holds, and no more than `raw` takes.
         let fit = ((SCRATCH.saturating_sub(margin) as f64 / step) as usize).clamp(1, SCRATCH);
         let mut done = 0;
@@ -1466,25 +1436,12 @@ impl Voice {
             self.heads[1] = at;
         }
         let step = self.step();
-        let a = self.read_window(
-            scratch,
-            client,
-            region,
-            n,
-            (self.heads[0], 0, step),
-            Ramp::NONE,
-        );
+        let (h0, h1) = (self.heads[0], self.heads[1]);
+        let a = self.read_window(scratch, client, region, n, (h0, 0, step), Ramp::NONE);
         if let (Some(head), Some(raw)) = (scratch.head.get_mut(..a), scratch.raw.get(..a)) {
             head.copy_from_slice(raw);
         }
-        let filled = a.min(self.read_window(
-            scratch,
-            client,
-            region,
-            n,
-            (self.heads[1], 0, step),
-            Ramp::NONE,
-        ));
+        let filled = a.min(self.read_window(scratch, client, region, n, (h1, 0, step), Ramp::NONE));
         let grain = self.grain;
         let pairs = scratch.raw.iter_mut().zip(scratch.head.iter()).take(filled);
         for (i, (b, a)) in pairs.enumerate() {
@@ -1502,6 +1459,11 @@ impl Voice {
     /// Ensures the decoded source window for `n` frames at `(base, frames, first_step)`
     /// is available in either `self.ahead` or `scratch.window`, returning which buffer
     /// holds it along with `(lo, span)`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "takes each buffer and coefficient as its own argument"
+    )]
+    #[inline]
     fn prepare_window(
         &mut self,
         scratch: &mut Scratch,
@@ -1510,28 +1472,26 @@ impl Voice {
         n: usize,
         (base, frames, first_step): (f64, u64, f64),
         ramp: Ramp,
+        bank: Option<&'static resample::SincBank>,
     ) -> Option<(WindowBuf, i64, usize)> {
-        let sample = &region.sample;
         let released = self.released;
-        let step = ramp.step_at(first_step, frames);
-        let (lo, span) = window_span(n, (base, frames, first_step), ramp);
+        let (lo, span) = window_span_with_bank(n, (base, frames, first_step), ramp, bank);
         let span = span.min(SCRATCH);
         let key = released;
-        let held = |v: &Self| {
-            v.ahead_len > 0
-                && v.ahead_key == key
-                && lo >= v.ahead_lo
-                && lo + span as i64 <= v.ahead_lo + v.ahead_len as i64
-        };
-        if self.mode == RenderMode::Live
-            && self.speed == 1.0
-            && lo >= self.ahead_retry
-            && !held(self)
+        if self.ahead_len > 0
+            && self.ahead_key == key
+            && lo >= self.ahead_lo
+            && lo + span as i64 <= self.ahead_lo + self.ahead_len as i64
         {
+            return Some((WindowBuf::Ahead((lo - self.ahead_lo) as usize), lo, span));
+        }
+        std::hint::cold_path();
+        let ctx = (&self.loops, released, self.mix.as_ref());
+        if self.mode == RenderMode::Live && self.speed == 1.0 && lo >= self.ahead_retry {
             let missing = fill_window(
                 region,
                 client,
-                (&self.loops, released, self.mix.as_ref()),
+                ctx,
                 lo,
                 &mut scratch.partner,
                 &mut self.decoded,
@@ -1539,52 +1499,36 @@ impl Voice {
             );
             if missing == 0 {
                 (self.ahead_lo, self.ahead_len, self.ahead_key) = (lo, AHEAD, key);
+                if span <= AHEAD {
+                    return Some((WindowBuf::Ahead(0), lo, span));
+                }
             } else {
                 self.ahead_len = 0;
                 self.ahead_retry = lo + (AHEAD / 4) as i64;
             }
         }
-        if held(self) {
-            let from = (lo - self.ahead_lo) as usize;
-            Some((WindowBuf::Ahead(from), lo, span))
-        } else {
-            let window = scratch.window.get_mut(..span)?;
-            if self.mode == RenderMode::Offline {
-                let loops = &self.loops;
-                region.runs_with(loops, lo, window.len(), released, |_, run| {
-                    let low = if run.descending {
-                        run.first + 1 - run.count as u64
-                    } else {
-                        run.first
-                    };
-                    sample.prefetch(client, low, run.count as u64, 0, step, run.descending);
-                    if let Some(xf) = run.crossfade() {
-                        sample.prefetch(
-                            client,
-                            xf.partner_low,
-                            xf.count as u64,
-                            0,
-                            step,
-                            xf.descending,
-                        );
-                    }
-                });
-                if !client.settle(std::time::Duration::from_secs(5)) {
-                    self.offline_wait_timeouts += 1;
-                }
+        let window = scratch.window.get_mut(..span)?;
+        if self.mode == RenderMode::Offline {
+            let sample = &region.sample;
+            let step = ramp.step_at(first_step, frames);
+            region.runs_with(&self.loops, lo, window.len(), released, |_, run| {
+                prefetch_run(sample, client, run, 0, step);
+            });
+            if !client.settle(std::time::Duration::from_secs(5)) {
+                self.offline_wait_timeouts += 1;
             }
-            let missing = fill_window(
-                region,
-                client,
-                (&self.loops, released, self.mix.as_ref()),
-                lo,
-                &mut scratch.partner,
-                &mut self.decoded,
-                window,
-            );
-            self.missing += u64::from(missing);
-            Some((WindowBuf::Scratch, lo, span))
         }
+        let missing = fill_window(
+            region,
+            client,
+            ctx,
+            lo,
+            &mut scratch.partner,
+            &mut self.decoded,
+            window,
+        );
+        self.missing += u64::from(missing);
+        Some((WindowBuf::Scratch, lo, span))
     }
 
     /// Reads the region about a cursor at the pitch's step, frame `i` at
@@ -1600,324 +1544,19 @@ impl Voice {
         cursor: (f64, u64, f64),
         ramp: Ramp,
     ) -> usize {
-        let Some((buf, lo, span)) = self.prepare_window(scratch, client, region, n, cursor, ramp)
+        let bank = (ramp.per_frame == 0.0 && cursor.2 > 1.0)
+            .then(|| resample::SincBank::of(cursor.2))
+            .flatten();
+        let Some((buf, lo, span)) =
+            self.prepare_window(scratch, client, region, n, cursor, ramp, bank)
         else {
             return 0;
         };
-        self.read_window_from_buf(scratch, (buf, lo, span), n, cursor, ramp)
-    }
-
-    fn read_window_from_buf(
-        &self,
-        scratch: &mut Scratch,
-        (buf, lo, span): (WindowBuf, i64, usize),
-        n: usize,
-        (base, frames, first_step): (f64, u64, f64),
-        ramp: Ramp,
-    ) -> usize {
         let window: &[[f32; 2]] = match buf {
             WindowBuf::Ahead(from) => self.ahead.get(from..from + span).unwrap_or_default(),
             WindowBuf::Scratch => scratch.window.get(..span).unwrap_or_default(),
         };
-        // Exact unity pitch aligned to source frames: copy directly, zero Hermite.
-        if ramp.per_frame == 0.0 && first_step == 1.0 && base.fract() == 0.0 && n > 0 {
-            let start_i = base as i64 + frames as i64 - lo;
-            if start_i >= 1 {
-                let start = start_i as usize;
-                if start + n + 2 <= window.len()
-                    && let (Some(src), Some(raw)) =
-                        (window.get(start..start + n), scratch.raw.get_mut(..n))
-                {
-                    raw.copy_from_slice(src);
-                    return n;
-                }
-            }
-        }
-        // A constant step at most 1: positions in the closed form a flat
-        // ramp reduces to, read bounds checked at the ends (positions only
-        // rise), Hermite throughout. The same values as the loop below.
-        if ramp.per_frame == 0.0
-            && first_step <= 1.0
-            && let Some(raw) = scratch.raw.get_mut(..n)
-        {
-            let x = |i: usize| base + first_step * (frames + i as u64) as f64 - lo as f64;
-            if n > 0
-                && reads(window.len(), x(0), first_step)
-                && reads(window.len(), x(n - 1), first_step)
-            {
-                for (i, frame) in raw.iter_mut().enumerate() {
-                    let x = x(i);
-                    let b = x.floor() as usize;
-                    let t = (x - b as f64) as f32;
-                    let Some(&[y0, y1, y2, y3]) = window.get(b - 1..b + 3) else {
-                        return i;
-                    };
-                    *frame = [
-                        hermite(y0[0], y1[0], y2[0], y3[0], t),
-                        hermite(y0[1], y1[1], y2[1], y3[1], t),
-                    ];
-                }
-                return n;
-            }
-        }
-        // Constant upward pitch covered by a precomputed SincBank: hoist bank
-        // lookup and endpoint bounds checks outside the frame loop.
-        if ramp.per_frame == 0.0
-            && first_step > 1.0
-            && let Some(bank) = SincBank::of(first_step)
-            && let Some(raw) = scratch.raw.get_mut(..n)
-        {
-            let x = |i: usize| base + first_step * (frames + i as u64) as f64 - lo as f64;
-            let half = bank.half;
-            let width = 2 * half + 1;
-            if n > 0
-                && reads(window.len(), x(0), first_step)
-                && reads(window.len(), x(n - 1), first_step)
-            {
-                for (i, frame) in raw.iter_mut().enumerate() {
-                    let pos = x(i);
-                    let center_i = pos.round() as isize;
-                    let frac = pos - center_i as f64;
-                    let Ok(center) = usize::try_from(center_i) else {
-                        return i;
-                    };
-                    let Some(from) = center.checked_sub(half) else {
-                        return i;
-                    };
-                    let Some(taps) = window.get(from..from + width) else {
-                        return i;
-                    };
-                    let Some(out) = bank.read(taps, frac) else {
-                        return i;
-                    };
-                    *frame = out;
-                }
-                return n;
-            }
-        }
-        let at = |i: u64| base + ramp.travel(first_step, frames + i);
-        let sinc_table = &*SINC_TABLE;
-        // Cached bank / exact sinc params: while a ramped step stays inside the
-        // cached bank's `(min_step, max_step]` range, skip `log2` entirely.
-        let mut cached_bank: Option<&'static SincBank> = None;
-        let mut exact_kernel = (f64::NAN, (0usize, 0.0f64));
-        let mut filled = 0;
-        for (i, frame) in scratch.raw.iter_mut().take(n).enumerate() {
-            let cur_step = ramp.step_at(first_step, frames + i as u64);
-            let x = at(i as u64) - lo as f64;
-            if !x.is_finite() || x < 1.0 {
-                break;
-            }
-            if cur_step > 1.0 {
-                let bank = match cached_bank {
-                    Some(b) if cur_step > b.min_step && cur_step <= b.max_step => Some(b),
-                    _ => {
-                        let b = SincBank::of(cur_step);
-                        cached_bank = b;
-                        b
-                    }
-                };
-                let center_i = x.round() as isize;
-                let frac = x - center_i as f64;
-                let Ok(center) = usize::try_from(center_i) else {
-                    break;
-                };
-                if let Some(bank) = bank {
-                    let half = bank.half;
-                    if center < half || center + half >= window.len() {
-                        break;
-                    }
-                    let Some(taps) = window.get(center - half..=center + half) else {
-                        break;
-                    };
-                    let Some(out) = bank.read(taps, frac) else {
-                        break;
-                    };
-                    *frame = out;
-                    filled += 1;
-                    continue;
-                }
-                if exact_kernel.0 != cur_step {
-                    exact_kernel = (cur_step, sinc_params(cur_step));
-                }
-                let (half, scale) = exact_kernel.1;
-                if center < half || center + half >= window.len() {
-                    break;
-                }
-                let Some(taps) = window.get(center - half..=center + half) else {
-                    break;
-                };
-                let k = (SINC_TABLE_LEN as f64 / SINC_LOBES as f64 * scale) as f32;
-                let (frac, half) = (frac as f32, half as f32);
-                let (mut acc_l, mut acc_r, mut w_sum) = (0.0f32, 0.0f32, 0.0f32);
-                for (j, t) in taps.iter().enumerate() {
-                    let w = sinc_at(sinc_table, k, (j as f32 - half - frac).abs());
-                    acc_l += t[0] * w;
-                    acc_r += t[1] * w;
-                    w_sum += w;
-                }
-                *frame = if w_sum.abs() > 1e-12 {
-                    [acc_l / w_sum, acc_r / w_sum]
-                } else {
-                    [0.0, 0.0]
-                };
-            } else {
-                let b = x.floor() as usize;
-                let t = (x - b as f64) as f32;
-                let Some(start) = b.checked_sub(1) else {
-                    break;
-                };
-                let Some(&[y0, y1, y2, y3]) = window.get(start..b + 3) else {
-                    break;
-                };
-                *frame = [
-                    hermite(y0[0], y1[0], y2[0], y3[0], t),
-                    hermite(y0[1], y1[1], y2[1], y3[1], t),
-                ];
-            }
-            filled += 1;
-        }
-        filled
-    }
-}
-
-/// Fills `window` with the source frames from unrolled position `lo` on:
-/// each run of the loops read (reversed when it plays backwards), its
-/// crossfade blended in, silence where no run reaches. Returns the frames
-/// that were not in memory.
-fn fill_window(
-    region: &Region,
-    client: &StreamClient,
-    (loops, released, mix): (&Loops, Option<u64>, Option<&Mix>),
-    lo: i64,
-    partner: &mut [[f32; 2]],
-    [main, blend_cache]: &mut [Box<kontra_stream::Decoded>; 2],
-    window: &mut [[f32; 2]],
-) -> u32 {
-    let sample = &region.sample;
-    let mut missing = 0;
-    // Runs tile the window from the first one's offset; each read writes
-    // all its frames, so only what no run covers needs zeroing.
-    let (mut first, mut end) = (window.len(), 0);
-    region.runs_with(loops, lo, window.len(), released, |offset, run| {
-        let count = run.count;
-        first = first.min(offset);
-        end = end.max(offset + count);
-        if let Some(dst) = window.get_mut(offset..offset + count) {
-            if run.descending {
-                missing += sample
-                    .read_cached(client, run.first + 1 - count as u64, dst, mix, Some(main))
-                    .missing;
-                dst.reverse();
-            } else {
-                missing += sample
-                    .read_cached(client, run.first, dst, mix, Some(main))
-                    .missing;
-            }
-            if let Some(xf) = run.crossfade()
-                && let (Some(blend), Some(head)) = (
-                    partner.get_mut(..xf.count),
-                    dst.get_mut(xf.offset..xf.offset + xf.count),
-                )
-            {
-                missing += sample
-                    .read_cached(client, xf.partner_low, blend, mix, Some(blend_cache))
-                    .missing;
-                if xf.descending {
-                    blend.reverse();
-                }
-                for (k, (d, b)) in head.iter_mut().zip(blend.iter()).enumerate() {
-                    let w = (xf.progress + k as u64) as f32 / xf.len as f32;
-                    d[0] += (b[0] - d[0]) * w;
-                    d[1] += (b[1] - d[1]) * w;
-                }
-            }
-        }
-    });
-    if first >= end {
-        window.fill([0.0; 2]);
-    } else {
-        window.get_mut(..first).unwrap_or_default().fill([0.0; 2]);
-        window.get_mut(end..).unwrap_or_default().fill([0.0; 2]);
-    }
-    missing
-}
-
-/// The window [`Voice::read_window`] reads for `n` frames: its first source
-/// frame and its length, with the interpolator's margin on both sides.
-fn window_span(n: usize, (base, frames, first_step): (f64, u64, f64), ramp: Ramp) -> (i64, usize) {
-    let at = |i: u64| base + ramp.travel(first_step, frames + i);
-    let peak = ramp.peak(first_step);
-    let (left_pad, right_pad) = if peak > 1.0 {
-        let h = sinc_half_for(peak) as i64 + 1;
-        (h, h + 1)
-    } else {
-        (1, 3)
-    };
-    let lo = at(0).floor() as i64 - left_pad;
-    let span = (at(n as u64 - 1).floor() as i64 + right_pad - lo) as usize;
-    (lo, span)
-}
-
-/// Whether the interpolator has every frame it needs at window position `x`.
-fn reads(window: usize, x: f64, step: f64) -> bool {
-    if !x.is_finite() || x < 1.0 {
-        return false;
-    }
-    if step > 1.0 {
-        let half = sinc_half_for(step);
-        usize::try_from(x.round() as isize).is_ok_and(|c| c >= half && c + half < window)
-    } else {
-        x.floor() as usize + 3 <= window
-    }
-}
-
-/// How many of `n` frames [`Voice::read_window`] fills at this cursor,
-/// without reading the source.
-fn window_frames(scratch: &Scratch, n: usize, cursor: (f64, u64, f64), ramp: Ramp) -> usize {
-    let (base, frames, first_step) = cursor;
-    let (lo, span) = window_span(n, cursor, ramp);
-    let Some(window) = scratch.window.get(..span.min(SCRATCH)).map(<[_]>::len) else {
-        return 0;
-    };
-    (0..n.min(scratch.raw.len()) as u64)
-        .take_while(|&i| {
-            let x = base + ramp.travel(first_step, frames + i) - lo as f64;
-            reads(window, x, ramp.step_at(first_step, frames + i))
-        })
-        .count()
-}
-
-/// A step that rises by `per_frame` each output frame for `frames` frames
-/// from the anchor, then holds: a glide's piece between two control steps.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Ramp {
-    per_frame: f64,
-    frames: u64,
-}
-
-impl Ramp {
-    const NONE: Self = Self {
-        per_frame: 0.0,
-        frames: 0,
-    };
-
-    /// The step of output frame `k` after the anchor.
-    fn step_at(self, step: f64, k: u64) -> f64 {
-        step + self.per_frame * k.min(self.frames) as f64
-    }
-
-    /// Source frames the first `k` output frames after the anchor cover:
-    /// the sum of their steps, in closed form.
-    fn travel(self, step: f64, k: u64) -> f64 {
-        let r = k.min(self.frames) as f64;
-        let held = k.saturating_sub(self.frames) as f64;
-        step * k as f64 + self.per_frame * (r * (r - 1.0) / 2.0 + held * self.frames as f64)
-    }
-
-    /// The largest step it reaches.
-    fn peak(self, step: f64) -> f64 {
-        step.max(self.step_at(step, self.frames))
+        interpolate_window(window, &mut scratch.raw, lo, n, cursor, ramp, bank)
     }
 }
 
@@ -1929,118 +1568,119 @@ fn clamp_step(step: f64) -> f64 {
     }
 }
 
-/// 4-point, 3rd-order Hermite between `y1` and `y2` (used for `step <= 1.0`;
-/// upward shifts `step > 1.0` use the band-limited Kaiser-windowed sinc kernel).
-#[inline(always)]
-fn hermite(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
-    let c1 = 0.5 * (y2 - y0);
-    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
-    ((c3 * t + c2) * t + c1) * t + y1
-}
-
 #[cfg(test)]
-mod sinc_quality_tests {
+mod bench_64_tests {
     use super::*;
+    use kontra_stream::{BlobKey, Encoding, SampleFmt, Source, Store, StoreConfig};
+    use std::io;
+    use std::sync::Arc;
 
-    /// Verifies that the 24-bank-per-octave SincBank covers arbitrary detuned upward
-    /// steps with flat passband (< 0.05 dB up to 16 kHz) and > 60 dB alias rejection.
+    struct SineSource(Vec<u8>);
+    impl Source for SineSource {
+        fn read(&self, first: u64, dst: &mut [u8]) -> io::Result<()> {
+            let off = first as usize * 4;
+            let src = self.0.get(off..off + dst.len()).unwrap_or_default();
+            dst.get_mut(..src.len())
+                .unwrap_or_default()
+                .copy_from_slice(src);
+            Ok(())
+        }
+    }
+
     #[test]
-    fn sinc_bank_detuned_preserves_passband_and_rejects_aliasing() {
-        let rate = 48_000.0f64;
-        for step in [1.05, 1.37, 2f64.powf(7.0 / 12.0), 2.73, 4.19] {
-            let bank = SincBank::of(step);
-            assert!(bank.is_some(), "expected SincBank coverage for step={step}");
-            let Some(bank) = bank else {
-                continue;
+    #[ignore = "bench_64"]
+    fn bench_unity_64_vs_256_vs_1024() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let frames = 65_536u64;
+        let mut raw = Vec::with_capacity(frames as usize * 4);
+        for i in 0..frames {
+            let v = ((std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin() * 20_000.0) as i16;
+            raw.extend_from_slice(&v.to_le_bytes());
+            raw.extend_from_slice(&(-v).to_le_bytes());
+        }
+        let src: Arc<dyn Source> = Arc::new(SineSource(raw));
+        let key = BlobKey {
+            file: Arc::from("bench64"),
+            offset: 0,
+            fmt: SampleFmt {
+                encoding: Encoding::I16,
+                channels: 2,
+            },
+        };
+        #[allow(
+            clippy::single_range_in_vec_init,
+            reason = "a list of ranges that here holds one range"
+        )]
+        let pinned = store
+            .load(&key, Arc::clone(&src), frames, &[0..frames])
+            .unwrap();
+        let streamed_key = BlobKey {
+            file: Arc::from("bench64-dfd"),
+            ..key
+        };
+        #[allow(
+            clippy::single_range_in_vec_init,
+            reason = "a list of ranges that here holds one range"
+        )]
+        let streamed = store.load(&streamed_key, src, frames, &[0..4096]).unwrap();
+        let client = store.client();
+        for (tag, sample) in [("pinned", pinned), ("streamed-cache", streamed)] {
+            let region = Region {
+                sample,
+                start: 0,
+                end: frames,
+                loops: Some(Arc::from([Loop {
+                    start: 8192,
+                    end: 57344,
+                    ..Loop::default()
+                }])),
+                mix: None,
+                table: None,
+                reverse: false,
             };
-            assert!(
-                step > bank.min_step && step <= bank.max_step + 1e-9,
-                "step={step} outside ({}, {}]",
-                bank.min_step,
-                bank.max_step
-            );
-            // Passband tone: 4 kHz output -> 4 kHz / step source.
-            let src_len = 2048usize;
-            let pass_src_hz = 4_000.0 / step;
-            let pass_src: Vec<[f32; 2]> = (0..src_len)
-                .map(|i| {
-                    let s = (std::f64::consts::TAU * pass_src_hz * i as f64 / rate).sin() as f32;
-                    [s, s]
-                })
-                .collect();
-            let mut pass_sq = 0.0f64;
-            let n = 256usize;
-            for i in 0..n {
-                let x = 64.0 + step * i as f64;
-                let c = x.round() as usize;
-                let frac = x - c as f64;
-                let Some(taps) = pass_src.get(c - bank.half..=c + bank.half) else {
-                    continue;
-                };
-                let y = bank.read(taps, frac).unwrap_or([0.0; 2]);
-                pass_sq += f64::from(y[0]) * f64::from(y[0]);
-            }
-            let pass_rms = (pass_sq / n as f64).sqrt();
-            let pass_db = 20.0 * (pass_rms / std::f64::consts::FRAC_1_SQRT_2).log10();
-            assert!(
-                pass_db.abs() < 0.05,
-                "step={step}: passband gain error {pass_db:.4} dB"
-            );
-
-            // Stopband tone above output Nyquist: compare directly against exact f64
-            // windowed_sinc reference kernel to prove zero added aliasing.
-            let alias_src_hz = (0.5 * rate * 1.5 / step).min(0.49 * rate);
-            if alias_src_hz * step > 0.56 * rate {
-                let alias_src: Vec<[f32; 2]> = (0..src_len)
-                    .map(|i| {
-                        let s =
-                            (std::f64::consts::TAU * alias_src_hz * i as f64 / rate).sin() as f32;
-                        [s, s]
-                    })
-                    .collect();
-                let (ref_half, ref_scale) = sinc_params(step);
-                let inv_i0 = 1.0 / bessel_i0(KAISER_BETA);
-                let mut alias_sq = 0.0f64;
-                let mut ref_sq = 0.0f64;
-                for i in 0..n {
-                    let x = 64.0 + step * i as f64;
-                    let c = x.round() as usize;
-                    let frac = x - c as f64;
-                    let Some(taps) = alias_src.get(c - bank.half..=c + bank.half) else {
-                        continue;
-                    };
-                    let y = bank.read(taps, frac).unwrap_or([0.0; 2]);
-                    alias_sq += f64::from(y[0]) * f64::from(y[0]);
-
-                    if let Some(rtaps) = alias_src.get(c - ref_half..=c + ref_half) {
-                        let (mut acc, mut wsum) = (0.0f64, 0.0f64);
-                        for (j, t) in rtaps.iter().enumerate() {
-                            let w = windowed_sinc(
-                                (j as f64 - ref_half as f64 - frac).abs() * ref_scale,
-                                inv_i0,
-                            );
-                            acc += f64::from(t[0]) * w;
-                            wsum += w;
-                        }
-                        let ry = acc / wsum;
-                        ref_sq += ry * ry;
+            for &blk in &[64usize, 256, 1024] {
+                let mut voices: Vec<Voice> = (0..300).map(|_| Voice::allocate()).collect();
+                for v in &mut voices {
+                    v.start(VoiceStart {
+                        region: region.clone(),
+                        loop_shift: [0.0; 2],
+                        mix: None,
+                        read: None,
+                        oscillator: None,
+                        granular: None,
+                        step: 1.0,
+                        gain: [[0.5, 0.0], [0.0, 0.5]],
+                        lag: [Lag::NONE; LAGS],
+                        envelope: Ahdsr::GATE,
+                        fade: None,
+                        speed: 1.0,
+                    });
+                }
+                let mut scratch = Scratch::allocate();
+                let mut out = vec![[0.0f32; 2]; blk];
+                // Warm up + settle streamed cache pages past pinned head
+                for b in 0..80 {
+                    out.fill([0.0; 2]);
+                    for v in &mut voices {
+                        v.render(&mut scratch, &client, (b * blk) as u64, &mut out);
+                    }
+                    if b == 0 {
+                        client.settle(std::time::Duration::from_secs(2));
                     }
                 }
-                let alias_db =
-                    20.0 * ((alias_sq / n as f64).sqrt() / std::f64::consts::FRAC_1_SQRT_2).log10();
-                let ref_db =
-                    20.0 * ((ref_sq / n as f64).sqrt() / std::f64::consts::FRAC_1_SQRT_2).log10();
-                // Both bank and exact Kaiser-6.5 reference must stay well below -55 dB
-                // (and below -60 dB deep in the stopband, well within Kaiser-6.5's lobe ripple).
-                let floor_db = if alias_src_hz * step >= 0.70 * rate {
-                    -60.0
-                } else {
-                    -55.0
-                };
-                assert!(
-                    alias_db < floor_db && (alias_db - ref_db) < 6.0,
-                    "step={step}: bank alias {alias_db:.2} dB vs ref {ref_db:.2} dB (floor {floor_db} dB)"
+                let blocks = (300 * 256 / blk).max(60);
+                let t0 = std::time::Instant::now();
+                for b in 0..blocks {
+                    out.fill([0.0; 2]);
+                    for v in &mut voices {
+                        v.render(&mut scratch, &client, ((80 + b) * blk) as u64, &mut out);
+                    }
+                    std::hint::black_box(&out);
+                }
+                let ns_f = t0.elapsed().as_nanos() as f64 / (blocks * blk) as f64;
+                eprintln!(
+                    "{tag:<15} 300v blk={blk:<4} | {ns_f:6.1} ns/f ({:.2} ns/vf)",
+                    ns_f / 300.0
                 );
             }
         }

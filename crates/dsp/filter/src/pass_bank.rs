@@ -30,6 +30,7 @@ impl Default for PassBankSettings {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PassBank {
     rate: u32,
+    settings: PassBankSettings,
     hp_on: bool,
     lp_on: bool,
     hp1: Biquad,
@@ -42,6 +43,11 @@ impl PassBank {
     pub fn new(settings: PassBankSettings, rate: u32) -> Self {
         let mut bank = Self {
             rate: rate.max(1),
+            settings: PassBankSettings {
+                hp_hz: f32::NAN,
+                lp_hz: f32::NAN,
+                ..PassBankSettings::default()
+            },
             hp_on: false,
             lp_on: false,
             hp1: Biquad::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
@@ -53,6 +59,10 @@ impl PassBank {
     }
 
     pub fn set(&mut self, s: PassBankSettings) {
+        if s == self.settings {
+            return;
+        }
+        self.settings = s;
         self.hp_on = s.hp_on;
         self.lp_on = s.lp_on;
         if s.hp_on && s.hp_hz.is_finite() {

@@ -187,6 +187,48 @@ impl Level {
     }
 }
 
+/// Bitflags summarizing which modulation target families exist in [`Group::mods`],
+/// enabling O(1) skips of hot-loop `group.mods` scans.
+pub mod mod_bits {
+    pub const VOLUME: u32 = 1 << 0;
+    pub const PITCH: u32 = 1 << 1;
+    pub const PAN: u32 = 1 << 2;
+    pub const SAMPLE_START: u32 = 1 << 3;
+    pub const LOOP_SHIFT: u32 = 1 << 4;
+    pub const ENV_STAGE: u32 = 1 << 5;
+    pub const VOICE_RACK: u32 = 1 << 6;
+    pub const WAVETABLE: u32 = 1 << 7;
+    pub const AMP_ENV: u32 = 1 << 8;
+    pub const ZONE_MIX: u32 = 1 << 9;
+    pub const LFO_PARAM: u32 = 1 << 10;
+}
+
+/// Computes the [`mod_bits`] summary mask for a slice of group modulation routes.
+///
+/// Includes bypassed routes so runtime `bypass` toggles never require a mask rebuild.
+#[must_use]
+pub fn compute_mod_mask(mods: &[ir::Mod]) -> u32 {
+    mods.iter().fold(0u32, |mask, m| {
+        mask | match m.route.target {
+            ir::ParamAddr::Volume => mod_bits::VOLUME,
+            ir::ParamAddr::Pitch => mod_bits::PITCH,
+            ir::ParamAddr::Pan => mod_bits::PAN,
+            ir::ParamAddr::SampleStart => mod_bits::SAMPLE_START,
+            ir::ParamAddr::LoopShift { .. } => mod_bits::LOOP_SHIFT,
+            ir::ParamAddr::EnvelopeStage { .. } => mod_bits::ENV_STAGE,
+            ir::ParamAddr::FilterCutoff { .. }
+            | ir::ParamAddr::FilterResonance { .. }
+            | ir::ParamAddr::EqBandGain { .. }
+            | ir::ParamAddr::EffectParam { .. } => mod_bits::VOICE_RACK,
+            ir::ParamAddr::Wavetable(_) => mod_bits::WAVETABLE,
+            ir::ParamAddr::AmpEnvelope => mod_bits::AMP_ENV,
+            ir::ParamAddr::ZoneMix { .. } => mod_bits::ZONE_MIX,
+            ir::ParamAddr::LfoParam { .. } => mod_bits::LFO_PARAM,
+            ir::ParamAddr::RouteIntensity { .. } | ir::ParamAddr::BusSend { .. } => 0,
+        }
+    })
+}
+
 /// What a group's voices share and a script may change while they play.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
@@ -204,6 +246,8 @@ pub struct Group {
     /// post-amp). Values `>= inserts.len()` place every insert pre-amp.
     pub amp_split: u8,
     pub mods: Vec<ir::Mod>,
+    /// Precomputed [`mod_bits`] summary of [`Self::mods`].
+    pub mod_mask: u32,
     pub envelope: Ahdsr,
     /// Read by `Source::Envelope(n)` and `Source::Lfo(n)`.
     pub envelopes: Vec<ir::Breakpoints>,
@@ -309,6 +353,18 @@ pub fn bus(groups: &[Group], zone: &Zone) -> usize {
 }
 
 impl Group {
+    /// Recomputes [`Self::mod_mask`] from [`Self::mods`].
+    pub fn refresh_mod_mask(&mut self) {
+        self.mod_mask = compute_mod_mask(&self.mods);
+    }
+
+    /// Whether [`Self::mod_mask`] has any bit in `bits` set.
+    #[inline]
+    #[must_use]
+    pub const fn has_mod(&self, bits: u32) -> bool {
+        self.mod_mask & bits != 0
+    }
+
     /// Slot index where the amplitude stage sits, clamped to `self.inserts.len()`.
     #[must_use]
     pub fn amp_split_index(&self) -> usize {
@@ -390,6 +446,7 @@ impl Group {
                 route: ir::ModRoute::new(ir::Source::Velocity, ir::ParamAddr::Volume, 1.0)
                     .law(ir::RouteLaw::Gain(ir::Curve::Decibels(24.0))),
             }],
+            mod_mask: mod_bits::VOLUME,
             envelope: Ahdsr::GATE,
             envelopes: Vec::new(),
             lfos: Vec::new(),

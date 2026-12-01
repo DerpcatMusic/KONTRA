@@ -67,12 +67,13 @@ pub mod event {
 }
 
 macro_rules! actions {
-    ($($(#[$doc:meta])* $id:ident,)*) => {
+    (pure { $($(#[$pdoc:meta])* $pid:ident,)* } host { $($(#[$hdoc:meta])* $hid:ident,)* }) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         #[repr(u16)]
-        pub enum Action { $($(#[$doc])* $id),* }
+        pub enum Action { $($(#[$pdoc])* $pid,)* $($(#[$hdoc])* $hid,)* }
 
-        const ALL: &[Action] = &[$(Action::$id),*];
+        const ALL: &[Action] = &[$(Action::$pid,)* $(Action::$hid,)*];
+        const PURE_COUNT: u16 = [$(Action::$pid),*].len() as u16;
     };
 }
 
@@ -96,448 +97,424 @@ impl Action {
     /// Whether the VM answers this action itself, without the host.
     #[must_use]
     #[inline]
-    pub fn is_pure(self) -> bool {
-        matches!(
-            self,
-            Self::Abs
-                | Self::InRange
-                | Self::Sgn
-                | Self::Signbit
-                | Self::Round
-                | Self::Floor
-                | Self::Ceil
-                | Self::Sqrt
-                | Self::Cbrt
-                | Self::Exp
-                | Self::Exp2
-                | Self::Log
-                | Self::Log2
-                | Self::Log10
-                | Self::Sin
-                | Self::Cos
-                | Self::Tan
-                | Self::Asin
-                | Self::Acos
-                | Self::Atan
-                | Self::Pow
-                | Self::Msb
-                | Self::Lsb
-                | Self::Search
-                | Self::Sort
-                | Self::ArrayEqual
-        )
+    pub const fn is_pure(self) -> bool {
+        (self as u16) < PURE_COUNT
     }
 }
 
 actions! {
-    // Arithmetic (pure).
-    Abs,
-    InRange,
-    Sgn,
-    Signbit,
-    Round,
-    Floor,
-    Ceil,
-    Sqrt,
-    Cbrt,
-    Exp,
-    Exp2,
-    Log,
-    Log2,
-    Log10,
-    Sin,
-    Cos,
-    Tan,
-    Asin,
-    Acos,
-    Atan,
-    Pow,
-    Msb,
-    Lsb,
-    // Arrays (pure).
-    Search,
-    Sort,
-    ArrayEqual,
-    // Host state.
-    Random,
-    MsToTicks,
-    TicksToMs,
-    LoadArray,
-    SaveArray,
-    LoadArrayStr,
-    SaveArrayStr,
-    ReadPersistentVar,
-    // Events.
-    PlayNote,
-    NoteOff,
-    IgnoreEvent,
-    ChangeVol,
-    ChangeTune,
-    ChangePan,
-    ChangeVelo,
-    ChangeNote,
-    FadeIn,
-    FadeOut,
-    SetEventPar,
-    GetEventPar,
-    SetEventParArr,
-    GetEventParArr,
-    AllowGroup,
-    DisallowGroup,
-    ByMarks,
-    SetEventMark,
-    DeleteEventMark,
-    GetEventMark,
-    EventStatus,
-    GetEventIds,
-    IgnoreController,
-    IgnoreMidi,
-    SetMidi,
-    SetController,
-    SetNoteController,
-    SetRpn,
-    SetNrpn,
-    ResetRlsTrigCounter,
-    WillNeverTerminate,
-    RedirectOutput,
-    /// A group's live level: `(group, millidecibels)`, at most -200 dB is
-    /// silence. The group's settings, not a note's.
-    GroupVolume,
-    /// `(group, per mille)`.
-    GroupPan,
-    /// `(group, millicents)`.
-    GroupTune,
-    /// An output bus's live level: `(bus, millidecibels)`, at most -200 dB
-    /// is silence.
-    BusVolume,
-    /// A route's live amount: `(key, millionths)`, set on every group route
-    /// whose name holds the word `#key`, in its kind's unit (semitones,
-    /// pan, octaves of depth, ...).
-    RouteAmount,
-    /// An effect's bypass: `(where, index, slot, on)`, where 0 is group
-    /// `index`'s inserts, 1 bus `index`'s rack, 2 the instrument's inserts.
-    EffectBypass,
-    /// A gain effect's level: `(where, index, slot, millionths)`, placed as
-    /// for [`Action::EffectBypass`].
-    EffectGain,
-    /// An effect control's value: `(where, index, slot, control, thousandths)`,
-    /// placed as for [`Action::EffectBypass`]; the control is an
-    /// `ir::EffectParam` code.
-    EffectField,
-    // Time.
-    /// Microseconds the transport takes for a number of MIDI ticks: `wait_ticks`
-    /// compiles to this and a `wait`.
-    TicksToMicros,
-    WaitAsync,
-    StopWait,
-    ResetKspTimer,
-    SetListener,
-    ChangeListenerPar,
-    // MIDI file object.
-    MfGetFirst,
-    MfGetLast,
-    MfGetNext,
-    MfGetPrev,
-    MfGetNextAt,
-    MfGetPrevAt,
-    MfGetId,
-    MfGetCommand,
-    MfSetCommand,
-    MfGetByteOne,
-    MfSetByteOne,
-    MfGetByteTwo,
-    MfSetByteTwo,
-    MfGetChannel,
-    MfSetChannel,
-    MfGetPos,
-    MfSetPos,
-    MfGetLength,
-    MfSetLength,
-    MfGetTrackIdx,
-    MfSetTrackIdx,
-    MfGetEventPar,
-    MfSetEventPar,
-    MfGetNumTracks,
-    MfGetBufferSize,
-    MfSetBufferSize,
-    MfInsertEvent,
-    MfRemoveEvent,
-    MfGetMark,
-    MfSetMark,
-    MfSetExportArea,
-    MfSetNumExportAreas,
-    MfCopyExportArea,
-    MfReset,
-    MfInsertFile,
-    SaveMidiFile,
-    LoadMidiFile,
-    MfGetLastFilename,
-    ByTrack,
-    // Groups, zones, modules and engine parameters.
-    FindGroup,
-    GetGroupIdx,
-    GroupName,
-    GetNumZones,
-    GetZoneId,
-    GetSampleLength,
-    GetZonePar,
-    SetZonePar,
-    PurgeGroup,
-    GetPurgeState,
-    FindMod,
-    FindTarget,
-    GetModIdx,
-    GetTargetIdx,
-    GetEnginePar,
-    GetEngineParDisp,
-    GetEngineParDispExt,
-    SetEnginePar,
-    GetEngineParM,
-    GetEngineParDispM,
-    SetEngineParM,
-    GetVoiceLimit,
-    SetVoiceLimit,
-    OutputChannelName,
-    GetScale,
-    GetScaleName,
-    SubscribeAsync,
-    SetGlobalKey,
-    SetGlobalScale,
-    LoadIrSample,
-    FindZone,
-    LoadNativeUi,
-    LoadPerformanceView,
-    // User interface.
-    AttachLevelMeter,
-    SetControlPar,
-    SetControlParStr,
-    SetControlParReal,
-    SetControlParArr,
-    SetControlParStrArr,
-    SetControlParRealArr,
-    GetControlPar,
-    GetControlParStr,
-    GetControlParReal,
-    GetControlParArr,
-    GetControlParStrArr,
-    GetControlParRealArr,
-    SetText,
-    AddTextLine,
-    SetKnobLabel,
-    SetKnobUnit,
-    SetKnobDefval,
-    SetControlHelp,
-    MoveControl,
-    MoveControlPx,
-    HidePart,
-    AddMenuItem,
-    SetMenuItemStr,
-    SetMenuItemVisibility,
-    SetMenuItemValue,
-    GetMenuItemStr,
-    GetMenuItemValue,
-    GetMenuItemVisibility,
-    SetTableStepsShown,
-    AttachZone,
-    SetSkinOffset,
-    SetUiColor,
-    SetUiHeight,
-    SetUiHeightPx,
-    SetUiWidthPx,
-    SetScriptTitle,
-    MakePerfview,
-    ExposeControls,
-    SetSnapshotType,
-    ShowLibraryTab,
-    SetUiWfProperty,
-    GetUiWfProperty,
-    GetFontId,
-    GetFolder,
-    FsGetFilename,
-    FsNavigate,
-    SetNksNavName,
-    SetNksNavPar,
-    ResetNksNav,
-    // Keyboard display.
-    SetKeyColor,
-    SetKeyName,
-    SetKeyType,
-    SetKeyPressed,
-    SetKeyPressedSupport,
-    GetKeyColor,
-    GetKeyName,
-    GetKeyType,
-    GetKeyTriggerstate,
-    SetKeyrange,
-    RemoveKeyrange,
-    SetPolyAt,
-    GetKeyrangeMinNote,
-    GetKeyrangeMaxNote,
-    GetKeyrangeName,
-    SetMapEditorEventColor,
-    LoadKompleteUi,
-    GetSample,
-    SetSample,
-    SetNumUserZones,
-    GetZoneStatus,
-    GetSelZonesIdx,
-    GetLoopPar,
-    SetLoopPar,
-    DetectKey,
-    DetectPitch,
-    DetectLoudness,
-    DetectPeak,
-    DetectRms,
-    DetectTempo,
-    DetectSampleType,
-    DetectDrumType,
-    DetectInstrumentType,
-    // Diagnostics.
-    Message,
-    DisableLogging,
-    // Program global storage, shared by every script slot.
-    PgsCreateKey,
-    PgsKeyExists,
-    PgsSetKeyVal,
-    PgsGetKeyVal,
-    PgsCreateStrKey,
-    PgsStrKeyExists,
-    PgsSetStrKeyVal,
-    PgsGetStrKeyVal,
-    // System variables, read in the running callback.
-    EventId,
-    EventNote,
-    EventVelocity,
-    NoteHeld,
-    CcNum,
-    PitchBend,
-    PolyAtNum,
-    NcNum,
-    NcNote,
-    NcValue,
-    MidiCommand,
-    MidiByte1,
-    MidiByte2,
-    RpnAddress,
-    RpnValue,
-    MidiChannel,
-    EngineUptime,
-    KspTimer,
-    CallbackType,
-    CallbackId,
-    SignalType,
-    AsyncId,
-    AsyncExitStatus,
-    DurationQuarter,
-    DurationEighth,
-    DurationSixteenth,
-    DurationQuarterTriplet,
-    DurationEighthTriplet,
-    DurationSixteenthTriplet,
-    DurationBar,
-    SongPosition,
-    SignatureNum,
-    SignatureDenom,
-    TransportRunning,
-    Bpm,
-    Tempo,
-    CurrentScriptSlot,
-    UiIdVar,
-    PlayedVoicesTotal,
-    PlayedVoicesInst,
-    DistanceBarStart,
-    NumGroups,
-    NumZones,
-    NumOutputChannels,
-    MouseOverControl,
-    ControlParIdx,
-    MouseEventType,
-    DateYear,
-    DateMonth,
-    DateDay,
-    TimeHour,
-    TimeMinute,
-    TimeSecond,
-    // System arrays: the index is the argument.
-    KeyDown,
-    Cc,
-    CcTouched,
-    PolyAt,
-    GroupsSelected,
-    GroupsAffected,
-    UserZoneIds,
-    NumUserZones,
-    KeyDownOct,
-    EventParAt,
-    // Appended rather than filed with their neighbours: an action's id is its
-    // position, and ids appear in traces and in the engine's per-action
-    // counts, so a new one goes on the end.
-    //
-    // `%NOTE_DURATION[key]`: microseconds since the newest live note on that
-    // key started (the KSP manual's time-and-transport array). A script that
-    // reads it failed to compile without it, so its `on init` never ran.
-    NoteDuration,
-    // `hide_inst_icon` and `dont_use_machine_mode`: answered, nothing to do
-    // (the engine's host-only list).
-    HideInstIcon,
-    DontUseMachineMode,
-    // Milliseconds since the engine started, with the fraction
-    // (`1000 * samples / rate`): notes one frame apart read apart.
-    // `EngineUptime` is the same clock in whole milliseconds.
-    EngineMs,
-    // A file the player picks in the editor (UVI `browseForFile`): ints
-    // (save 1, open 0), text the file type (`.ext`); an async id.
-    PickFile,
-    // The pick with async id int 0: its file name as text once picked, 0
-    // when cancelled, nothing while the player is still choosing.
-    PickedFile,
-    // A library response into a placed convolution (UVI `loadImpulse`):
-    // ints `(where, index, slot)` as for `EffectBypass`, text the file. The
-    // engine finds it by name as `LoadIrSample` does.
-    LoadImpulse,
-    // A placed convolution's response prepared again: ints `(where, index,
-    // slot)` as for `EffectBypass`, the knob (1 the share of the response
-    // kept, 2 predelay in ms) and its value in millionths.
-    ImpulseKnob,
-    // A line's play law: ints (voice group, glide scope, notes at once with
-    // 0 no limit, legato, returns, glides, glides only legato, resumes);
-    // flags 0 or 1.
-    VoiceLine,
-    // A number of a glide scope: ints (scope, knob: 1 seconds, 2 per
-    // semitone, 3 curve, value in millionths).
-    GlideKnob,
-    // A group's amplitude envelope as a script sets it: ints (group,
-    // attack, hold, decay, sustain level, release, attack shape, fall
-    // shape, silent delay before the attack); times in microseconds,
-    // the rest in millionths.
-    AmpEnvelope,
-    // A point of breakpoint envelope `index` of a group: ints (group,
-    // index, point, microseconds, level and curve in millionths).
-    EnvelopePoint,
-    // `!NI_DND_ITEMS_AUDIO`, `_MIDI`, `_ARRAY` at int 0: the path of a file
-    // dropped on a mouse area, as text.
-    DndItemsAudio,
-    DndItemsMidi,
-    DndItemsArray,
-    // `num_elements` of those: how many files of kind int 0 (0 audio, 1
-    // MIDI, 2 array) the drop holds.
-    DndItemsCount,
-    // LFO `index` of a group: ints (group, index, wave, five wave numbers
-    // as f32 bits, rate kind, rate in millionths, clock). Wave −1 keeps
-    // it, 0 sine, 1 triangle, 2 falling saw, 3 rising ramp, 4 square (high
-    // for the first number of the cycle), 5 random, 6 Lorenz (σ, ρ, β,
-    // step, scale), 7 Rössler (a, b, c, step, scale). Rate kind −1 keeps
-    // it, 0 Hz, 1 beats a cycle; clock −1 keeps it, 0 free, 1 per voice.
-    LfoSet,
-    // A modelled effect's live knob: ints `(where, index, slot, knob_index, value_f32_bits)`,
-    // placed as for `EffectBypass`. Rebuilds the slot through its registered `ModelId`.
-    EffectKnob,
-    // Zone slice queries: slice count, start/length in microseconds, and loop
-    // start/end slice indices and repeat counts.
-    NumSlicesZone,
-    ZoneSliceStart,
-    ZoneSliceLength,
-    ZoneSliceIdxLoopStart,
-    ZoneSliceIdxLoopEnd,
-    ZoneSliceLoopCount,
+    pure {
+        // Arithmetic (pure).
+        Abs,
+        InRange,
+        Sgn,
+        Signbit,
+        Round,
+        Floor,
+        Ceil,
+        Sqrt,
+        Cbrt,
+        Exp,
+        Exp2,
+        Log,
+        Log2,
+        Log10,
+        Sin,
+        Cos,
+        Tan,
+        Asin,
+        Acos,
+        Atan,
+        Pow,
+        Msb,
+        Lsb,
+        // Arrays (pure).
+        Search,
+        Sort,
+        ArrayEqual,
+    }
+    host {
+        // Host state.
+        Random,
+        MsToTicks,
+        TicksToMs,
+        LoadArray,
+        SaveArray,
+        LoadArrayStr,
+        SaveArrayStr,
+        ReadPersistentVar,
+        // Events.
+        PlayNote,
+        NoteOff,
+        IgnoreEvent,
+        ChangeVol,
+        ChangeTune,
+        ChangePan,
+        ChangeVelo,
+        ChangeNote,
+        FadeIn,
+        FadeOut,
+        SetEventPar,
+        GetEventPar,
+        SetEventParArr,
+        GetEventParArr,
+        AllowGroup,
+        DisallowGroup,
+        ByMarks,
+        SetEventMark,
+        DeleteEventMark,
+        GetEventMark,
+        EventStatus,
+        GetEventIds,
+        IgnoreController,
+        IgnoreMidi,
+        SetMidi,
+        SetController,
+        SetNoteController,
+        SetRpn,
+        SetNrpn,
+        ResetRlsTrigCounter,
+        WillNeverTerminate,
+        RedirectOutput,
+        /// A group's live level: `(group, millidecibels)`, at most -200 dB is
+        /// silence. The group's settings, not a note's.
+        GroupVolume,
+        /// `(group, per mille)`.
+        GroupPan,
+        /// `(group, millicents)`.
+        GroupTune,
+        /// An output bus's live level: `(bus, millidecibels)`, at most -200 dB
+        /// is silence.
+        BusVolume,
+        /// A route's live amount: `(key, millionths)`, set on every group route
+        /// whose name holds the word `#key`, in its kind's unit (semitones,
+        /// pan, octaves of depth, ...).
+        RouteAmount,
+        /// An effect's bypass: `(where, index, slot, on)`, where 0 is group
+        /// `index`'s inserts, 1 bus `index`'s rack, 2 the instrument's inserts.
+        EffectBypass,
+        /// A gain effect's level: `(where, index, slot, millionths)`, placed as
+        /// for [`Action::EffectBypass`].
+        EffectGain,
+        /// An effect control's value: `(where, index, slot, control, thousandths)`,
+        /// placed as for [`Action::EffectBypass`]; the control is an
+        /// `ir::EffectParam` code.
+        EffectField,
+        // Time.
+        /// Microseconds the transport takes for a number of MIDI ticks: `wait_ticks`
+        /// compiles to this and a `wait`.
+        TicksToMicros,
+        WaitAsync,
+        StopWait,
+        ResetKspTimer,
+        SetListener,
+        ChangeListenerPar,
+        // MIDI file object.
+        MfGetFirst,
+        MfGetLast,
+        MfGetNext,
+        MfGetPrev,
+        MfGetNextAt,
+        MfGetPrevAt,
+        MfGetId,
+        MfGetCommand,
+        MfSetCommand,
+        MfGetByteOne,
+        MfSetByteOne,
+        MfGetByteTwo,
+        MfSetByteTwo,
+        MfGetChannel,
+        MfSetChannel,
+        MfGetPos,
+        MfSetPos,
+        MfGetLength,
+        MfSetLength,
+        MfGetTrackIdx,
+        MfSetTrackIdx,
+        MfGetEventPar,
+        MfSetEventPar,
+        MfGetNumTracks,
+        MfGetBufferSize,
+        MfSetBufferSize,
+        MfInsertEvent,
+        MfRemoveEvent,
+        MfGetMark,
+        MfSetMark,
+        MfSetExportArea,
+        MfSetNumExportAreas,
+        MfCopyExportArea,
+        MfReset,
+        MfInsertFile,
+        SaveMidiFile,
+        LoadMidiFile,
+        MfGetLastFilename,
+        ByTrack,
+        // Groups, zones, modules and engine parameters.
+        FindGroup,
+        GetGroupIdx,
+        GroupName,
+        GetNumZones,
+        GetZoneId,
+        GetSampleLength,
+        GetZonePar,
+        SetZonePar,
+        PurgeGroup,
+        GetPurgeState,
+        FindMod,
+        FindTarget,
+        GetModIdx,
+        GetTargetIdx,
+        GetEnginePar,
+        GetEngineParDisp,
+        GetEngineParDispExt,
+        SetEnginePar,
+        GetEngineParM,
+        GetEngineParDispM,
+        SetEngineParM,
+        GetVoiceLimit,
+        SetVoiceLimit,
+        OutputChannelName,
+        GetScale,
+        GetScaleName,
+        SubscribeAsync,
+        SetGlobalKey,
+        SetGlobalScale,
+        LoadIrSample,
+        FindZone,
+        LoadNativeUi,
+        LoadPerformanceView,
+        // User interface.
+        AttachLevelMeter,
+        SetControlPar,
+        SetControlParStr,
+        SetControlParReal,
+        SetControlParArr,
+        SetControlParStrArr,
+        SetControlParRealArr,
+        GetControlPar,
+        GetControlParStr,
+        GetControlParReal,
+        GetControlParArr,
+        GetControlParStrArr,
+        GetControlParRealArr,
+        SetText,
+        AddTextLine,
+        SetKnobLabel,
+        SetKnobUnit,
+        SetKnobDefval,
+        SetControlHelp,
+        MoveControl,
+        MoveControlPx,
+        HidePart,
+        AddMenuItem,
+        SetMenuItemStr,
+        SetMenuItemVisibility,
+        SetMenuItemValue,
+        GetMenuItemStr,
+        GetMenuItemValue,
+        GetMenuItemVisibility,
+        SetTableStepsShown,
+        AttachZone,
+        SetSkinOffset,
+        SetUiColor,
+        SetUiHeight,
+        SetUiHeightPx,
+        SetUiWidthPx,
+        SetScriptTitle,
+        MakePerfview,
+        ExposeControls,
+        SetSnapshotType,
+        ShowLibraryTab,
+        SetUiWfProperty,
+        GetUiWfProperty,
+        GetFontId,
+        GetFolder,
+        FsGetFilename,
+        FsNavigate,
+        SetNksNavName,
+        SetNksNavPar,
+        ResetNksNav,
+        // Keyboard display.
+        SetKeyColor,
+        SetKeyName,
+        SetKeyType,
+        SetKeyPressed,
+        SetKeyPressedSupport,
+        GetKeyColor,
+        GetKeyName,
+        GetKeyType,
+        GetKeyTriggerstate,
+        SetKeyrange,
+        RemoveKeyrange,
+        SetPolyAt,
+        GetKeyrangeMinNote,
+        GetKeyrangeMaxNote,
+        GetKeyrangeName,
+        SetMapEditorEventColor,
+        LoadKompleteUi,
+        GetSample,
+        SetSample,
+        SetNumUserZones,
+        GetZoneStatus,
+        GetSelZonesIdx,
+        GetLoopPar,
+        SetLoopPar,
+        DetectKey,
+        DetectPitch,
+        DetectLoudness,
+        DetectPeak,
+        DetectRms,
+        DetectTempo,
+        DetectSampleType,
+        DetectDrumType,
+        DetectInstrumentType,
+        // Diagnostics.
+        Message,
+        DisableLogging,
+        // Program global storage, shared by every script slot.
+        PgsCreateKey,
+        PgsKeyExists,
+        PgsSetKeyVal,
+        PgsGetKeyVal,
+        PgsCreateStrKey,
+        PgsStrKeyExists,
+        PgsSetStrKeyVal,
+        PgsGetStrKeyVal,
+        // System variables, read in the running callback.
+        EventId,
+        EventNote,
+        EventVelocity,
+        NoteHeld,
+        CcNum,
+        PitchBend,
+        PolyAtNum,
+        NcNum,
+        NcNote,
+        NcValue,
+        MidiCommand,
+        MidiByte1,
+        MidiByte2,
+        RpnAddress,
+        RpnValue,
+        MidiChannel,
+        EngineUptime,
+        KspTimer,
+        CallbackType,
+        CallbackId,
+        SignalType,
+        AsyncId,
+        AsyncExitStatus,
+        DurationQuarter,
+        DurationEighth,
+        DurationSixteenth,
+        DurationQuarterTriplet,
+        DurationEighthTriplet,
+        DurationSixteenthTriplet,
+        DurationBar,
+        SongPosition,
+        SignatureNum,
+        SignatureDenom,
+        TransportRunning,
+        Bpm,
+        Tempo,
+        CurrentScriptSlot,
+        UiIdVar,
+        PlayedVoicesTotal,
+        PlayedVoicesInst,
+        DistanceBarStart,
+        NumGroups,
+        NumZones,
+        NumOutputChannels,
+        MouseOverControl,
+        ControlParIdx,
+        MouseEventType,
+        DateYear,
+        DateMonth,
+        DateDay,
+        TimeHour,
+        TimeMinute,
+        TimeSecond,
+        // System arrays: the index is the argument.
+        KeyDown,
+        Cc,
+        CcTouched,
+        PolyAt,
+        GroupsSelected,
+        GroupsAffected,
+        UserZoneIds,
+        NumUserZones,
+        KeyDownOct,
+        EventParAt,
+        // Appended rather than filed with their neighbours: an action's id is its
+        // position, and ids appear in traces and in the engine's per-action
+        // counts, so a new one goes on the end.
+        //
+        // `%NOTE_DURATION[key]`: microseconds since the newest live note on that
+        // key started (the KSP manual's time-and-transport array). A script that
+        // reads it failed to compile without it, so its `on init` never ran.
+        NoteDuration,
+        // `hide_inst_icon` and `dont_use_machine_mode`: answered, nothing to do
+        // (the engine's host-only list).
+        HideInstIcon,
+        DontUseMachineMode,
+        // Milliseconds since the engine started, with the fraction
+        // (`1000 * samples / rate`): notes one frame apart read apart.
+        // `EngineUptime` is the same clock in whole milliseconds.
+        EngineMs,
+        // A file the player picks in the editor (UVI `browseForFile`): ints
+        // (save 1, open 0), text the file type (`.ext`); an async id.
+        PickFile,
+        // The pick with async id int 0: its file name as text once picked, 0
+        // when cancelled, nothing while the player is still choosing.
+        PickedFile,
+        // A library response into a placed convolution (UVI `loadImpulse`):
+        // ints `(where, index, slot)` as for `EffectBypass`, text the file. The
+        // engine finds it by name as `LoadIrSample` does.
+        LoadImpulse,
+        // A placed convolution's response prepared again: ints `(where, index,
+        // slot)` as for `EffectBypass`, the knob (1 the share of the response
+        // kept, 2 predelay in ms) and its value in millionths.
+        ImpulseKnob,
+        // A line's play law: ints (voice group, glide scope, notes at once with
+        // 0 no limit, legato, returns, glides, glides only legato, resumes);
+        // flags 0 or 1.
+        VoiceLine,
+        // A number of a glide scope: ints (scope, knob: 1 seconds, 2 per
+        // semitone, 3 curve, value in millionths).
+        GlideKnob,
+        // A group's amplitude envelope as a script sets it: ints (group,
+        // attack, hold, decay, sustain level, release, attack shape, fall
+        // shape, silent delay before the attack); times in microseconds,
+        // the rest in millionths.
+        AmpEnvelope,
+        // A point of breakpoint envelope `index` of a group: ints (group,
+        // index, point, microseconds, level and curve in millionths).
+        EnvelopePoint,
+        // `!NI_DND_ITEMS_AUDIO`, `_MIDI`, `_ARRAY` at int 0: the path of a file
+        // dropped on a mouse area, as text.
+        DndItemsAudio,
+        DndItemsMidi,
+        DndItemsArray,
+        // `num_elements` of those: how many files of kind int 0 (0 audio, 1
+        // MIDI, 2 array) the drop holds.
+        DndItemsCount,
+        // LFO `index` of a group: ints (group, index, wave, five wave numbers
+        // as f32 bits, rate kind, rate in millionths, clock). Wave −1 keeps
+        // it, 0 sine, 1 triangle, 2 falling saw, 3 rising ramp, 4 square (high
+        // for the first number of the cycle), 5 random, 6 Lorenz (σ, ρ, β,
+        // step, scale), 7 Rössler (a, b, c, step, scale). Rate kind −1 keeps
+        // it, 0 Hz, 1 beats a cycle; clock −1 keeps it, 0 free, 1 per voice.
+        LfoSet,
+        // A modelled effect's live knob: ints `(where, index, slot, knob_index, value_f32_bits)`,
+        // placed as for `EffectBypass`. Rebuilds the slot through its registered `ModelId`.
+        EffectKnob,
+        // Zone slice queries: slice count, start/length in microseconds, and loop
+        // start/end slice indices and repeat counts.
+        NumSlicesZone,
+        ZoneSliceStart,
+        ZoneSliceLength,
+        ZoneSliceIdxLoopStart,
+        ZoneSliceIdxLoopEnd,
+        ZoneSliceLoopCount,
+    }
 }

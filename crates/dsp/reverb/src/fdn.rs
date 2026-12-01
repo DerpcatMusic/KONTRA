@@ -3,7 +3,7 @@
 //! input allpasses. Formats load their own laws into [`Settings`].
 
 use crate::fade::{Fade, flush};
-use kontra_dsp_core::DelayLine;
+use kontra_dsp_core::simd::reverb::{FdnBlockParams, FdnBlockState, fdn_process_block};
 use moose_dsp::time::coeff;
 
 /// What a reverb sounds like, in physical units.
@@ -52,13 +52,83 @@ fn pole(hz: f32, rate: f32) -> f32 {
     (-std::f32::consts::TAU * hz.clamp(1.0, 0.49 * rate) / rate).exp()
 }
 
+/// Power-of-two ring buffer exposing its raw slice to the SIMD FDN kernel.
+struct FdnLine {
+    buf: Box<[f32]>,
+    mask: usize,
+    write: usize,
+    len: usize,
+}
+
+impl FdnLine {
+    fn new(min_frames: usize) -> Self {
+        let max = min_frames.max(1);
+        let cap = (max + 2).max(4).next_power_of_two();
+        Self {
+            buf: vec![0.0_f32; cap].into_boxed_slice(),
+            mask: cap - 1,
+            write: 0,
+            len: max,
+        }
+    }
+
+    fn set_len(&mut self, len: usize) -> bool {
+        let next = len.min(self.buf.len().saturating_sub(2));
+        let grew = next > self.len;
+        self.len = next;
+        grew
+    }
+
+    fn reset(&mut self) {
+        self.buf.fill(0.0);
+        self.write = 0;
+    }
+
+    #[inline]
+    fn read_len_at(&self, w: usize) -> f32 {
+        self.buf
+            .get(w.wrapping_sub(self.len) & self.mask)
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    #[inline]
+    fn read_late_at(&self, w: usize, offset: f32) -> f32 {
+        let max_back = self.buf.len().saturating_sub(2) as f32;
+        let back = (self.len as f32 + offset).min(max_back);
+        let whole = back as usize;
+        let t = back - whole as f32;
+        let i0 = w.wrapping_sub(whole) & self.mask;
+        let i1 = i0.wrapping_sub(1) & self.mask;
+        let a = self.buf.get(i0).copied().unwrap_or(0.0);
+        let b = self.buf.get(i1).copied().unwrap_or(0.0);
+        a + t * (b - a)
+    }
+
+    #[inline]
+    fn push(&mut self, sample: f32) {
+        if let Some(slot) = self.buf.get_mut(self.write & self.mask) {
+            *slot = flush(sample);
+        }
+        self.write = (self.write + 1) & self.mask;
+    }
+
+    #[inline]
+    fn write_at(&mut self, w: usize, sample: f32) {
+        if let Some(slot) = self.buf.get_mut(w & self.mask) {
+            *slot = sample;
+        }
+    }
+}
+
 pub struct Fdn {
     rate: f32,
     fade: Fade,
-    predelay: DelayLine,
-    diffusers: Vec<DelayLine>,
+    predelay: FdnLine,
+    diffusers: [FdnLine; 4],
     diffusion: f32,
-    lines: Vec<DelayLine>,
+    lines: [FdnLine; 8],
+    line_w: usize,
     /// Per line: feedback gain for the decay, and its damping filter state.
     gains: [f32; 8],
     damp: f32,
@@ -99,16 +169,12 @@ impl Fdn {
         let mut fdn = Self {
             rate,
             fade: Fade::new(s, rate),
-            predelay: DelayLine::new(samples(MAX_PREDELAY_MS, rate)),
-            diffusers: DIFFUSERS_MS
-                .iter()
-                .map(|&ms| DelayLine::new(samples(ms, rate)))
-                .collect(),
+            predelay: FdnLine::new(samples(MAX_PREDELAY_MS, rate)),
+            diffusers: DIFFUSERS_MS.map(|ms| FdnLine::new(samples(ms, rate))),
             diffusion: 0.0,
             lines: LINES_MS
-                .iter()
-                .map(|&ms| DelayLine::new(samples(ms * MAX_SIZE + 2.0 * MAX_MODULATION_MS, rate)))
-                .collect(),
+                .map(|ms| FdnLine::new(samples(ms * MAX_SIZE + 2.0 * MAX_MODULATION_MS, rate))),
+            line_w: 0,
             gains: [0.0; 8],
             damp: 0.0,
             lows: [0.0; 8],
@@ -153,6 +219,7 @@ impl Fdn {
         for line in &mut self.lines {
             line.reset();
         }
+        self.line_w = 0;
         self.lows = [0.0; 8];
         self.out = [[0.0; 2]; 2];
         self.cycle = 0.0;
@@ -254,92 +321,152 @@ impl Fdn {
         } else {
             (0.0, 1.0)
         };
-        let mut block_peak = 0.0f32;
-        for frame in io.iter_mut() {
-            let wet = if settled {
-                fixed_wet
-            } else {
-                let w = self.duck();
+
+        let block_peak = if settled {
+            let params = FdnBlockParams {
+                wet_half: fixed_wet * 0.5,
+                diffusion: self.diffusion,
+                damp: self.damp,
+                gains: self.gains,
+                high_cut: self.high_cut,
+                shelf: self.shelf,
+                shelf_gain: self.shelf_gain,
+                stereo: self.stereo,
+                swing: self.swing,
+                step_s,
+                step_c,
+            };
+            let [d0, d1, d2, d3] = &mut self.diffusers;
+            let diff_masks = [d0.mask, d1.mask, d2.mask, d3.mask];
+            let diff_lens = [d0.len, d1.len, d2.len, d3.len];
+            let mut diff_w = [d0.write, d1.write, d2.write, d3.write];
+            let [l0, l1, l2, l3, l4, l5, l6, l7] = &mut self.lines;
+            let line_masks = [
+                l0.mask, l1.mask, l2.mask, l3.mask, l4.mask, l5.mask, l6.mask, l7.mask,
+            ];
+            let line_lens = [
+                l0.len, l1.len, l2.len, l3.len, l4.len, l5.len, l6.len, l7.len,
+            ];
+            let peak = fdn_process_block(
+                io,
+                &params,
+                FdnBlockState {
+                    pre_buf: &mut self.predelay.buf,
+                    pre_mask: self.predelay.mask,
+                    pre_len: self.predelay.len,
+                    pre_w: &mut self.predelay.write,
+                    diff_bufs: [&mut d0.buf, &mut d1.buf, &mut d2.buf, &mut d3.buf],
+                    diff_masks,
+                    diff_lens,
+                    diff_w: &mut diff_w,
+                    line_bufs: [
+                        &mut l0.buf,
+                        &mut l1.buf,
+                        &mut l2.buf,
+                        &mut l3.buf,
+                        &mut l4.buf,
+                        &mut l5.buf,
+                        &mut l6.buf,
+                        &mut l7.buf,
+                    ],
+                    line_masks,
+                    line_lens,
+                    line_w: &mut self.line_w,
+                    lows: &mut self.lows,
+                    out_state: &mut self.out,
+                    sin_p: &mut sin_p,
+                    cos_p: &mut cos_p,
+                },
+            );
+            [d0.write, d1.write, d2.write, d3.write] = diff_w;
+            peak
+        } else {
+            let mut peak = 0.0f32;
+            for frame in io.iter_mut() {
+                let wet = self.duck();
                 let k = self.ease;
                 for (g, to) in self.gains.iter_mut().zip(self.to.gains) {
                     *g += (to - *g) * k;
                 }
                 self.shelf_gain += (self.to.shelf_gain - self.shelf_gain) * k;
                 self.stereo += (self.to.stereo - self.stereo) * k;
-                w
-            };
-            let [l, r] = *frame;
-            let mut x = self.predelay.read_len();
-            self.predelay.push(0.5 * (l + r));
-            // Schroeder allpasses: y = −g·x + d, d' = x + g·y.
-            let diff = self.diffusion;
-            for d in &mut self.diffusers {
-                let y = d.read_len() - diff * x;
-                d.push(x + diff * y);
-                x = y;
-            }
-            let mut y = [0.0f32; 8];
-            let damp = self.damp;
-            if modulated {
-                let s1 = self.swing * (0.5 + 0.5 * sin_p as f32);
-                let s2 = self.swing * (0.5 + 0.5 * cos_p as f32);
-                let next_s = sin_p * step_c + cos_p * step_s;
-                let next_c = cos_p * step_c - sin_p * step_s;
-                sin_p = next_s;
-                cos_p = next_c;
-                let offsets = [0.0, s2, s1, s2, s1, s2, s1, s2];
-                for (i, ((v, (line, low)), (g, off))) in y
-                    .iter_mut()
-                    .zip(self.lines.iter().zip(&mut self.lows))
-                    .zip(self.gains.into_iter().zip(offsets))
-                    .enumerate()
-                {
-                    let out = if i == 0 {
-                        line.read_len()
-                    } else {
-                        line.read_late(off)
-                    };
-                    *low = out + damp * (*low - out);
-                    *v = *low * g;
+
+                let [l, r] = *frame;
+                let mut x = self.predelay.read_len_at(self.predelay.write);
+                self.predelay.push(0.5 * (l + r));
+                let diff = self.diffusion;
+                for d in &mut self.diffusers {
+                    let y = d.read_len_at(d.write) - diff * x;
+                    d.push(x + diff * y);
+                    x = y;
                 }
-            } else {
-                for ((v, (line, low)), g) in y
-                    .iter_mut()
-                    .zip(self.lines.iter().zip(&mut self.lows))
-                    .zip(self.gains)
-                {
-                    let out = line.read_len();
-                    *low = out + damp * (*low - out);
-                    *v = *low * g;
+                let mut y = [0.0f32; 8];
+                let damp = self.damp;
+                let lw = self.line_w;
+                if self.swing > 0.0 {
+                    let s1 = self.swing * (0.5 + 0.5 * sin_p as f32);
+                    let s2 = self.swing * (0.5 + 0.5 * cos_p as f32);
+                    let next_s = sin_p * step_c + cos_p * step_s;
+                    let next_c = cos_p * step_c - sin_p * step_s;
+                    sin_p = next_s;
+                    cos_p = next_c;
+                    let offsets = [0.0, s2, s1, s2, s1, s2, s1, s2];
+                    for (i, ((v, (line, low)), (g, off))) in y
+                        .iter_mut()
+                        .zip(self.lines.iter().zip(&mut self.lows))
+                        .zip(self.gains.into_iter().zip(offsets))
+                        .enumerate()
+                    {
+                        let out = if i == 0 {
+                            line.read_len_at(lw)
+                        } else {
+                            line.read_late_at(lw, off)
+                        };
+                        *low = out + damp * (*low - out);
+                        *v = *low * g;
+                    }
+                } else {
+                    for ((v, (line, low)), g) in y
+                        .iter_mut()
+                        .zip(self.lines.iter().zip(&mut self.lows))
+                        .zip(self.gains)
+                    {
+                        let out = line.read_len_at(lw);
+                        *low = out + damp * (*low - out);
+                        *v = *low * g;
+                    }
                 }
+                let [a, b, c, d, e, f, g, h] = y;
+                let (left, right) = (a - c + e - g, b - d + f - h);
+                hadamard(&mut y);
+                const SIGNS: [f32; 8] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0];
+                for ((line, v), sign) in self.lines.iter_mut().zip(y).zip(SIGNS) {
+                    let w = flush(v + sign * x);
+                    peak = peak.max(w.abs());
+                    line.write_at(lw, w);
+                }
+                self.line_w = lw.wrapping_add(1);
+                let (mid, side) = (0.5 * (left + right), 0.5 * (left - right) * self.stereo);
+                let hc = self.high_cut;
+                let sh = self.shelf;
+                let sg = self.shelf_gain;
+                let wet_half = wet * 0.5;
+                let vl = mid + side;
+                let vr = mid - side;
+                let cut_l = vl + hc * (self.out[0][0] - vl);
+                let low_l = cut_l + sh * (self.out[0][1] - cut_l);
+                self.out[0] = [cut_l, low_l];
+                let cut_r = vr + hc * (self.out[1][0] - vr);
+                let low_r = cut_r + sh * (self.out[1][1] - cut_r);
+                self.out[1] = [cut_r, low_r];
+                let out_l = wet_half * (cut_l + sg * low_l);
+                let out_r = wet_half * (cut_r + sg * low_r);
+                peak = peak.max(out_l.abs()).max(out_r.abs());
+                *frame = [out_l, out_r];
             }
-            let [a, b, c, d, e, f, g, h] = y;
-            let (left, right) = (a - c + e - g, b - d + f - h);
-            hadamard(&mut y);
-            const SIGNS: [f32; 8] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0];
-            for ((line, v), sign) in self.lines.iter_mut().zip(y).zip(SIGNS) {
-                let w = flush(v + sign * x);
-                block_peak = block_peak.max(w.abs());
-                line.push(w);
-            }
-            let (mid, side) = (0.5 * (left + right), 0.5 * (left - right) * self.stereo);
-            let hc = self.high_cut;
-            let sh = self.shelf;
-            let sg = self.shelf_gain;
-            let wet_half = wet * 0.5;
-            let vl = mid + side;
-            let vr = mid - side;
-            let cut_l = vl + hc * (self.out[0][0] - vl);
-            let low_l = cut_l + sh * (self.out[0][1] - cut_l);
-            self.out[0] = [cut_l, low_l];
-            let cut_r = vr + hc * (self.out[1][0] - vr);
-            let low_r = cut_r + sh * (self.out[1][1] - cut_r);
-            self.out[1] = [cut_r, low_r];
-            let out_l = wet_half * (cut_l + sg * low_l);
-            let out_r = wet_half * (cut_r + sg * low_r);
-            block_peak = block_peak.max(out_l.abs()).max(out_r.abs());
-            *frame = [out_l, out_r];
-        }
+            peak
+        };
+
         self.cycle = (self.cycle + self.cycle_step * io.len() as f64).fract();
         for s in self.lows.iter_mut().chain(self.out.as_flattened_mut()) {
             if s.abs() < 1e-20 {
@@ -352,10 +479,9 @@ impl Fdn {
             && self.out.iter().flatten().all(|v| v.abs() < 1e-7)
         {
             self.quiet_frames = self.quiet_frames.saturating_add(io.len());
-            let max_line = self.lines.iter().map(DelayLine::len).max().unwrap_or(0);
-            let diff_sum: usize = self.diffusers.iter().map(DelayLine::len).sum();
-            let max_mem =
-                self.predelay.len() + diff_sum + max_line + self.swing.ceil() as usize + 8;
+            let max_line = self.lines.iter().map(|l| l.len).max().unwrap_or(0);
+            let diff_sum: usize = self.diffusers.iter().map(|d| d.len).sum();
+            let max_mem = self.predelay.len + diff_sum + max_line + self.swing.ceil() as usize + 8;
             if self.quiet_frames >= max_mem {
                 self.asleep = true;
             }

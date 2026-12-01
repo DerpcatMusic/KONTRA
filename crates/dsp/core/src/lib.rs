@@ -7,6 +7,7 @@ mod glide;
 mod halfband;
 pub mod math;
 mod section;
+pub mod simd;
 pub mod smooth;
 
 pub use contract::DspCore;

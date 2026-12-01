@@ -1,9 +1,4 @@
-//! Real-time, zero-allocation Hann-windowed overlap-add granular voice engine
-//! (`kontra_ir::Generator::Granular`).
-//!
-//! Uses a fixed-size inline grain pool ([`MAX_GRAINS`]) and reads directly from
-//! a [`Region`]'s resident/streamed [`kontra_stream::Sample`] pages via
-//! caller-provided scratch buffers, allocating nothing on the audio thread.
+//! Real-time, zero-allocation Hann-windowed overlap-add granular voice engine.
 
 use kontra_stream::{Decoded, Mix, StreamClient};
 
@@ -15,30 +10,20 @@ pub const MAX_GRAINS: usize = 16;
 /// Declarative granular synthesis parameters prepared per group.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GranularSpec {
-    /// Grain duration in milliseconds (clamped to `>= 2.0`).
     pub grain_ms: f32,
-    /// Grain spawn density in grains per second (clamped to `0.1..=200.0`).
     pub density: f32,
-    /// Normalized cloud center within `region.start..region.end` (`0.0..=1.0`).
     pub position: f32,
-    /// Additional grain pitch shift in semitones on top of the note's pitch.
     pub pitch_semitones: f32,
-    /// Stereo pan and subtle position scatter amount (`0.0..=1.0`).
     pub spread: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Grain {
     active: bool,
-    /// Output-frame delay within the current block before this grain starts.
     delay: u32,
-    /// Current fractional source frame in `region.start..region.end`.
     pos: f64,
-    /// Frames already emitted by this grain.
     age: u32,
-    /// Total duration of this grain in output frames (`>= 4`).
     len: u32,
-    /// Equal-power stereo pan weights.
     pan_l: f32,
     pan_r: f32,
 }
@@ -55,6 +40,14 @@ impl Grain {
     };
 }
 
+fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback
+    }
+}
+
 /// Per-voice real-time granular synthesizer state (inline, zero heap allocation).
 #[derive(Clone, Copy, Debug)]
 pub struct Granular {
@@ -69,10 +62,9 @@ impl Granular {
     /// Creates a granular generator ready to fire its first grain immediately.
     #[must_use]
     pub fn new(spec: GranularSpec, output_rate: u32) -> Self {
-        let rate = output_rate.max(1) as f32;
         let seed = (spec.position.to_bits() as u64)
-            ^ ((spec.grain_ms.to_bits() as u64).rotate_left(17))
-            ^ ((spec.density.to_bits() as u64).rotate_left(33))
+            ^ (spec.grain_ms.to_bits() as u64).rotate_left(17)
+            ^ (spec.density.to_bits() as u64).rotate_left(33)
             ^ 0x9E37_79B9_7F4A_7C15;
         Self {
             spec: GranularSpec {
@@ -81,32 +73,15 @@ impl Granular {
                 } else {
                     50.0
                 },
-                density: if spec.density.is_finite() {
-                    spec.density.clamp(0.1, 200.0)
-                } else {
-                    12.0
-                },
-                position: if spec.position.is_finite() {
-                    spec.position.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                },
-                pitch_semitones: if spec.pitch_semitones.is_finite() {
-                    spec.pitch_semitones.clamp(-48.0, 48.0)
-                } else {
-                    0.0
-                },
-                spread: if spec.spread.is_finite() {
-                    spec.spread.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                },
+                density: finite_clamp(spec.density, 0.1, 200.0, 12.0),
+                position: finite_clamp(spec.position, 0.0, 1.0, 0.0),
+                pitch_semitones: finite_clamp(spec.pitch_semitones, -48.0, 48.0, 0.0),
+                spread: finite_clamp(spec.spread, 0.0, 1.0, 0.0),
             },
             grains: [Grain::EMPTY; MAX_GRAINS],
-            // Fire the first grain on frame 0 so notes have zero onset latency.
             spawn_accum: 1.0,
             rng: if seed == 0 { 1 } else { seed },
-            output_rate: rate,
+            output_rate: output_rate.max(1) as f32,
         }
     }
 
@@ -117,12 +92,10 @@ impl Granular {
         x ^= x >> 7;
         x ^= x << 17;
         self.rng = x;
-        // 24-bit mantissa uniform in [0, 1).
         ((x >> 40) as u32) as f32 * (1.0 / 16_777_216.0)
     }
 
-    /// Renders `out.len()` stereo frames into `out`, returning the number of
-    /// missing (non-resident) source frames encountered.
+    /// Renders `out.len()` stereo frames into `out`, returning missing source frames.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -144,10 +117,9 @@ impl Granular {
 
         let grain_len = ((self.spec.grain_ms * 0.001 * self.output_rate).round() as u32).max(4);
         let spawn_rate = self.spec.density / self.output_rate;
-        let pitch_mul = 2.0_f64.powf(f64::from(self.spec.pitch_semitones) / 12.0);
-        let grain_step = (step * pitch_mul).clamp(0.01, 16.0);
+        let grain_step =
+            (step * 2.0_f64.powf(f64::from(self.spec.pitch_semitones) / 12.0)).clamp(0.01, 16.0);
 
-        // Schedule new grains across this block.
         for i in 0..out.len() {
             if self.spawn_accum >= 1.0 {
                 self.spawn_accum -= 1.0;
@@ -156,11 +128,11 @@ impl Granular {
             self.spawn_accum += spawn_rate;
         }
 
-        // Normalize by sqrt(expected concurrent grains) for consistent loudness across densities.
-        let expected_overlap = (self.spec.density * self.spec.grain_ms * 0.001).max(1.0);
-        let norm = 1.0 / expected_overlap.sqrt();
-        let max_pos = (end_f - 1) as f64;
-        let min_pos = start_f as f64;
+        let norm = 1.0
+            / (self.spec.density * self.spec.grain_ms * 0.001)
+                .max(1.0)
+                .sqrt();
+        let (min_pos, max_pos) = (start_f as f64, (end_f - 1) as f64);
         let mut missing = 0u32;
 
         for grain in &mut self.grains {
@@ -173,19 +145,17 @@ impl Granular {
             while block_pos < out.len() && grain.age < grain.len {
                 let remain_out = out.len() - block_pos;
                 let remain_grain = (grain.len - grain.age) as usize;
-                // Cap frames per inner chunk so source span fits inside `scratch_win`.
                 let max_out_for_win =
                     (((scratch_win.len() - 2) as f64 / grain_step).floor() as usize).max(1);
                 let count = remain_out.min(remain_grain).min(max_out_for_win);
 
-                let lo_f = grain.pos.floor().clamp(min_pos, max_pos);
-                let lo = lo_f as u64;
-                let hi_f = (grain.pos + (count as f64) * grain_step)
+                let lo = grain.pos.floor().clamp(min_pos, max_pos) as u64;
+                let hi = (grain.pos + (count as f64) * grain_step)
                     .ceil()
-                    .clamp(min_pos, max_pos);
-                let span = ((hi_f as u64).saturating_sub(lo) as usize + 2)
+                    .clamp(min_pos, max_pos) as u64;
+                let span = (hi.saturating_sub(lo) as usize + 2)
                     .min(scratch_win.len())
-                    .min((end_f.saturating_sub(lo)) as usize);
+                    .min(end_f.saturating_sub(lo) as usize);
                 if span == 0 {
                     grain.active = false;
                     break;
@@ -198,19 +168,43 @@ impl Granular {
                     .read_cached(client, lo, win, mix, Some(decoded))
                     .missing;
 
-                // Incremental double-precision complex phasor for Hann window:
-                // zero per-sample `cos()` calls, exact to < 1e-12 across the chunk.
                 let d_angle = std::f64::consts::TAU / f64::from(grain.len);
                 let (sin_d, cos_d) = d_angle.sin_cos();
                 let (mut sin_p, mut cos_p) = (f64::from(grain.age) * d_angle).sin_cos();
-                let gain_l = 0.5 * norm * grain.pan_l;
-                let gain_r = 0.5 * norm * grain.pan_r;
+                let (gain_l, gain_r) = (0.5 * norm * grain.pan_l, 0.5 * norm * grain.pan_r);
                 let lo_f64 = lo as f64;
                 let last_idx = span.saturating_sub(1);
-                let dst_slice = out
-                    .get_mut(block_pos..block_pos + count)
-                    .unwrap_or_default();
-                for dst in dst_slice {
+                let mut done = 0usize;
+                if grain.pos < max_pos {
+                    let before_wrap =
+                        (((max_pos - grain.pos) / grain_step).floor() as usize).min(count);
+                    if before_wrap > 0
+                        && let Some(dst_slice) = out.get_mut(block_pos..block_pos + before_wrap)
+                    {
+                        (cos_p, sin_p) = kontra_dsp_core::simd::granular_mix_add(
+                            win,
+                            dst_slice,
+                            grain.pos - lo_f64,
+                            grain_step,
+                            cos_p,
+                            sin_p,
+                            cos_d,
+                            sin_d,
+                            gain_l,
+                            gain_r,
+                        );
+                        grain.pos += before_wrap as f64 * grain_step;
+                        if grain.pos >= max_pos {
+                            grain.pos = min_pos + (grain.pos - min_pos) % (region_len as f64);
+                        }
+                        grain.age += before_wrap as u32;
+                        done = before_wrap;
+                    }
+                }
+                for dst in out
+                    .get_mut(block_pos + done..block_pos + count)
+                    .unwrap_or_default()
+                {
                     let rel = grain.pos - lo_f64;
                     let idx0 = (rel.floor() as usize).min(last_idx);
                     let idx1 = (idx0 + 1).min(last_idx);
@@ -220,19 +214,13 @@ impl Granular {
                     let sl = s0[0] + (s1[0] - s0[0]) * frac;
                     let sr = s0[1] + (s1[1] - s0[1]) * frac;
 
-                    // Hann window: 0.5 * (1 - cos(2*pi*age/len)), pre-scaled by norm * pan.
                     let hann = 1.0 - cos_p as f32;
                     dst[0] += sl * (hann * gain_l);
                     dst[1] += sr * (hann * gain_r);
 
-                    let next_cos = cos_p * cos_d - sin_p * sin_d;
-                    let next_sin = sin_p * cos_d + cos_p * sin_d;
-                    cos_p = next_cos;
-                    sin_p = next_sin;
-
+                    (cos_p, sin_p) = (cos_p * cos_d - sin_p * sin_d, sin_p * cos_d + cos_p * sin_d);
                     grain.pos += grain_step;
                     if grain.pos >= max_pos {
-                        // Wrap cleanly inside the region window so sustained clouds never stall.
                         grain.pos = min_pos + (grain.pos - min_pos) % (region_len as f64);
                     }
                     grain.age += 1;
@@ -244,12 +232,10 @@ impl Granular {
                 grain.active = false;
             }
         }
-
         missing
     }
 
     fn spawn_grain(&mut self, delay: u32, start_f: u64, end_f: u64, len: u32) {
-        // Choose a free slot, or steal the oldest grain if the pool is full.
         let slot = self
             .grains
             .iter()
@@ -261,7 +247,6 @@ impl Granular {
                     .max_by_key(|(_, g)| g.age)
                     .map_or(0, |(i, _)| i)
             });
-
         let span = end_f.saturating_sub(start_f) as f64;
         let jitter = (self.next_unit_f32() * 2.0 - 1.0) * 0.05 * self.spec.spread;
         let norm_pos = (self.spec.position + jitter).clamp(0.0, 1.0);
@@ -277,7 +262,6 @@ impl Granular {
         } else {
             (1.0, 1.0)
         };
-
         if let Some(g) = self.grains.get_mut(slot) {
             *g = Grain {
                 active: true,

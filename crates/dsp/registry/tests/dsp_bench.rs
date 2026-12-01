@@ -106,6 +106,20 @@ fn dsp_kernel_suite() {
     svf1.set_cutoff(1200.0, RATE);
     bench_kernel("filter::Svf (1-stage LP2)", 4000, |io| svf1.process(io));
 
+    let mut svf4 = kontra_dsp::core::simd::Svf4State::default();
+    for v in 0..4 {
+        svf4.set_voice(v, 1200.0, 0.707, RATE as f32);
+    }
+    let mut v1_buf = test_signal();
+    let mut v2_buf = test_signal();
+    let mut v3_buf = test_signal();
+    bench_kernel("simd::Svf4 (4-voice AVX2+FMA, total)", 4000, |io| {
+        kontra_dsp::core::simd::svf_4voice_lp2_block(
+            &mut svf4,
+            [io, &mut v1_buf, &mut v2_buf, &mut v3_buf],
+        );
+    });
+
     let mut svf2 = Svf::new(Shape {
         pass: Pass::Low,
         hz: 1200.0,

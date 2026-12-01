@@ -13,6 +13,7 @@ pub mod icon;
 pub mod input;
 pub mod keyboard;
 pub mod kit;
+mod kit_editor;
 pub mod layout;
 pub mod meter;
 pub use kontra_ui_pictures as pictures;

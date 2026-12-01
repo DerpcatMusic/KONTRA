@@ -31,6 +31,10 @@ struct CompiledEdge {
     sidechain: bool,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "nodes live in one Vec walked every span; boxing a rack would add a pointer chase per node"
+)]
 enum RuntimeNodeKind {
     GroupInput {
         group: u16,
@@ -73,13 +77,53 @@ struct RuntimeNode {
     dirty_len: usize,
     /// High-water length of non-zero audio written into `sidechain` this block (0 = guaranteed zero).
     sc_dirty_len: usize,
+    /// True when non-zero audio was injected into `buffer` this span.
+    has_signal: bool,
+    /// True when this node's FX tail has fully decayed below -140 dBFS and can auto-sleep on silence.
+    asleep: bool,
+}
+
+impl RuntimeNode {
+    #[inline]
+    fn is_clean(&self) -> bool {
+        self.dirty_len == 0 && self.sc_dirty_len == 0
+    }
+
+    /// Writes scaled stereo audio into `buffer` (or `sidechain`).
+    /// Returns `true` if this node transitioned from clean to dirty.
+    #[inline]
+    fn write_audio(&mut self, src: &[[f32; 2]], gain: f32, sidechain: bool, len: usize) -> bool {
+        let was_clean = self.is_clean();
+        let (dst, dirty) = if sidechain {
+            (
+                self.sidechain.as_deref_mut().and_then(|b| b.get_mut(..len)),
+                &mut self.sc_dirty_len,
+            )
+        } else {
+            (self.buffer.get_mut(..len), &mut self.dirty_len)
+        };
+        if let Some(dst) = dst {
+            add_stereo(dst, src, gain);
+            *dirty = (*dirty).max(len);
+            if !sidechain {
+                self.has_signal = true;
+            }
+            self.asleep = false;
+            return was_clean && len > 0;
+        }
+        false
+    }
 }
 
 /// Real-time allocation-free audio DAG executor compiled from [`ir::AudioGraph`].
 pub struct GraphRuntime {
     nodes: Box<[RuntimeNode]>,
     order: Box<[usize]>,
+    /// Preallocated list of node indices whose buffers were dirtied this span (O(dirty) clear).
+    dirty_nodes: Box<[usize]>,
+    dirty_count: usize,
     max_frames: usize,
+    has_group_inputs: bool,
 }
 
 impl GraphRuntime {
@@ -91,8 +135,11 @@ impl GraphRuntime {
         max_frames: usize,
         impulses: &[Option<Response>],
     ) -> Result<Self, ir::NodeId> {
-        let topo = graph.topological_order()?;
-        let order = topo.into_iter().map(|n| usize::from(n.0)).collect();
+        let order = graph
+            .topological_order()?
+            .into_iter()
+            .map(|n| usize::from(n.0))
+            .collect();
         Ok(Self::compile(graph, order, rate, max_frames, impulses))
     }
 
@@ -119,12 +166,10 @@ impl GraphRuntime {
         impulses: &[Option<Response>],
     ) -> Self {
         let node_count = graph.nodes.len();
-
         let mut outgoing: Vec<Vec<CompiledEdge>> = (0..node_count).map(|_| Vec::new()).collect();
         let mut has_sidechain_in = vec![false; node_count];
         for e in &graph.edges {
-            let from = usize::from(e.from.0);
-            let to = usize::from(e.to.0);
+            let (from, to) = (usize::from(e.from.0), usize::from(e.to.0));
             if from < node_count
                 && to < node_count
                 && let Some(list) = outgoing.get_mut(from)
@@ -150,70 +195,85 @@ impl GraphRuntime {
                 .collect();
             Rack::new(&slots, rate, impulses)
         };
+        let alloc_buf = || vec![[0.0; 2]; max_frames].into_boxed_slice();
 
-        let mut nodes = Vec::with_capacity(node_count);
-        for (i, node) in graph.nodes.iter().enumerate() {
-            let edges = outgoing
-                .get_mut(i)
-                .map(std::mem::take)
-                .unwrap_or_default()
-                .into_boxed_slice();
-            let has_pre_fader = edges.iter().any(|e| !e.post_fader && !e.sidechain);
-            let kind = match &node.kind {
-                ir::GraphNodeKind::GroupInput { group } => {
-                    RuntimeNodeKind::GroupInput { group: *group }
+        let nodes = graph
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, node)| {
+                let edges = outgoing
+                    .get_mut(i)
+                    .map(std::mem::take)
+                    .unwrap_or_default()
+                    .into_boxed_slice();
+                let has_pre_fader = edges.iter().any(|e| !e.post_fader && !e.sidechain);
+                let kind = match &node.kind {
+                    ir::GraphNodeKind::GroupInput { group } => {
+                        RuntimeNodeKind::GroupInput { group: *group }
+                    }
+                    ir::GraphNodeKind::InstrumentBus { bus } => RuntimeNodeKind::InstrumentBus {
+                        bus: usize::from(*bus),
+                    },
+                    ir::GraphNodeKind::Bus {
+                        effects,
+                        gain_db,
+                        pan,
+                        ..
+                    } => RuntimeNodeKind::Bus {
+                        rack: build_rack(effects),
+                        gain: ir::common::DB_GAIN.eval_unclamped(*gain_db),
+                        pan: *pan,
+                    },
+                    ir::GraphNodeKind::Rack { effects, .. } => RuntimeNodeKind::Rack {
+                        rack: build_rack(effects),
+                    },
+                    ir::GraphNodeKind::Split {
+                        pre_amp,
+                        post_amp,
+                        amp_gain,
+                        amp_pan,
+                    } => RuntimeNodeKind::Split {
+                        pre: build_rack(pre_amp),
+                        post: build_rack(post_amp),
+                        amp_gain: *amp_gain,
+                        amp_pan: *amp_pan,
+                    },
+                    ir::GraphNodeKind::Mix { gain, pan } => RuntimeNodeKind::Mix {
+                        gain: *gain,
+                        pan: *pan,
+                    },
+                    ir::GraphNodeKind::Output { bus_index, .. } => RuntimeNodeKind::Output {
+                        bus_index: *bus_index,
+                    },
+                };
+                let sidechain_in = has_sidechain_in.get(i).copied().unwrap_or(false);
+                RuntimeNode {
+                    kind,
+                    edges,
+                    buffer: alloc_buf(),
+                    pre_fader: has_pre_fader.then(alloc_buf),
+                    sidechain: sidechain_in.then(alloc_buf),
+                    dirty_len: 0,
+                    sc_dirty_len: 0,
+                    has_signal: false,
+                    asleep: true,
                 }
-                ir::GraphNodeKind::InstrumentBus { bus } => RuntimeNodeKind::InstrumentBus {
-                    bus: usize::from(*bus),
-                },
-                ir::GraphNodeKind::Bus {
-                    effects,
-                    gain_db,
-                    pan,
-                    ..
-                } => RuntimeNodeKind::Bus {
-                    rack: build_rack(effects),
-                    gain: ir::common::DB_GAIN.eval_unclamped(*gain_db),
-                    pan: *pan,
-                },
-                ir::GraphNodeKind::Rack { effects, .. } => RuntimeNodeKind::Rack {
-                    rack: build_rack(effects),
-                },
-                ir::GraphNodeKind::Split {
-                    pre_amp,
-                    post_amp,
-                    amp_gain,
-                    amp_pan,
-                } => RuntimeNodeKind::Split {
-                    pre: build_rack(pre_amp),
-                    post: build_rack(post_amp),
-                    amp_gain: *amp_gain,
-                    amp_pan: *amp_pan,
-                },
-                ir::GraphNodeKind::Mix { gain, pan } => RuntimeNodeKind::Mix {
-                    gain: *gain,
-                    pan: *pan,
-                },
-                ir::GraphNodeKind::Output { bus_index, .. } => RuntimeNodeKind::Output {
-                    bus_index: *bus_index,
-                },
-            };
-            let sidechain_in = has_sidechain_in.get(i).copied().unwrap_or(false);
-            nodes.push(RuntimeNode {
-                kind,
-                edges,
-                buffer: vec![[0.0; 2]; max_frames].into_boxed_slice(),
-                pre_fader: has_pre_fader.then(|| vec![[0.0; 2]; max_frames].into_boxed_slice()),
-                sidechain: sidechain_in.then(|| vec![[0.0; 2]; max_frames].into_boxed_slice()),
-                dirty_len: 0,
-                sc_dirty_len: 0,
-            });
-        }
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
 
+        let has_group_inputs = nodes
+            .iter()
+            .any(|n| matches!(n.kind, RuntimeNodeKind::GroupInput { .. }));
+        let dirty_nodes = vec![0usize; nodes.len()].into_boxed_slice();
         Self {
-            nodes: nodes.into_boxed_slice(),
+            nodes,
             order,
+            dirty_nodes,
+            dirty_count: 0,
             max_frames,
+            has_group_inputs,
         }
     }
 
@@ -221,6 +281,7 @@ impl GraphRuntime {
     /// Not real-time.
     pub fn rebuild(&mut self, rate: u32, responses: kontra_effects::processors::Responses<'_>) {
         for node in &mut self.nodes {
+            node.asleep = true;
             match &mut node.kind {
                 RuntimeNodeKind::Bus { rack, .. } | RuntimeNodeKind::Rack { rack } => {
                     rack.rebuild(rate, responses);
@@ -240,8 +301,9 @@ impl GraphRuntime {
     /// Whether groups enter the graph through `GroupInput` nodes; otherwise
     /// voices sum into the instrument buses its `InstrumentBus` nodes run.
     #[must_use]
+    #[inline]
     pub fn has_group_inputs(&self) -> bool {
-        (self.nodes.iter()).any(|n| matches!(n.kind, RuntimeNodeKind::GroupInput { .. }))
+        self.has_group_inputs
     }
 
     /// Number of compiled nodes in the DAG.
@@ -263,48 +325,55 @@ impl GraphRuntime {
             .unwrap_or(1)
     }
 
-    /// Clears all node audio and sidechain buffers before injecting group audio for a block.
-    pub fn clear(&mut self, frames: usize) {
-        let _ = frames;
-        for node in &mut self.nodes {
-            if node.dirty_len > 0 {
-                if let Some(buf) = node.buffer.get_mut(..node.dirty_len) {
-                    buf.fill([0.0; 2]);
-                }
-                node.dirty_len = 0;
-            }
-            if node.sc_dirty_len > 0 {
-                if let Some(sc) = node
-                    .sidechain
-                    .as_mut()
-                    .and_then(|b| b.get_mut(..node.sc_dirty_len))
-                {
-                    sc.fill([0.0; 2]);
-                }
+    #[inline]
+    fn record_dirty(&mut self, idx: usize) {
+        if let Some(slot) = self.dirty_nodes.get_mut(self.dirty_count) {
+            *slot = idx;
+            self.dirty_count += 1;
+        }
+    }
+
+    /// Clears only nodes whose audio or sidechain buffers were dirtied on the previous span.
+    pub fn clear(&mut self, _frames: usize) {
+        if self.dirty_count == 0 {
+            return;
+        }
+        for pos in 0..self.dirty_count {
+            let Some(&idx) = self.dirty_nodes.get(pos) else {
+                continue;
+            };
+            let Some(node) = self.nodes.get_mut(idx) else {
+                continue;
+            };
+            clear_buf(&mut node.buffer, &mut node.dirty_len);
+            if let Some(sc) = node.sidechain.as_deref_mut() {
+                clear_buf(sc, &mut node.sc_dirty_len);
+            } else {
                 node.sc_dirty_len = 0;
             }
+            node.has_signal = false;
         }
+        self.dirty_count = 0;
     }
 
     /// Injects summed stereo audio for `group` into every matching `GroupInput` node.
     pub fn add_group_audio(&mut self, group: u16, audio: &[[f32; 2]]) {
         let len = audio.len().min(self.max_frames);
-        let Some(src) = audio.get(..len) else {
-            return;
-        };
+        let Some(src) = audio.get(..len) else { return };
         if !has_audio(src) {
             return;
         }
-        for node in &mut self.nodes {
-            if let RuntimeNodeKind::GroupInput { group: g } = node.kind
+        for idx in 0..self.nodes.len() {
+            let became_dirty = if let Some(node) = self.nodes.get_mut(idx)
+                && let RuntimeNodeKind::GroupInput { group: g } = node.kind
                 && g == group
-                && let Some(dst) = node.buffer.get_mut(..len)
             {
-                for (d, s) in dst.iter_mut().zip(src.iter()) {
-                    d[0] += s[0];
-                    d[1] += s[1];
-                }
-                node.dirty_len = node.dirty_len.max(len);
+                node.write_audio(src, 1.0, false, len)
+            } else {
+                false
+            };
+            if became_dirty {
+                self.record_dirty(idx);
             }
         }
     }
@@ -319,15 +388,18 @@ impl GraphRuntime {
         };
         let nonzero = has_audio(src);
         let mut seen_bus = 0usize;
-        for node in &mut self.nodes {
-            if matches!(node.kind, RuntimeNodeKind::Bus { .. }) {
+        for idx in 0..self.nodes.len() {
+            let is_bus = self
+                .nodes
+                .get(idx)
+                .is_some_and(|n| matches!(n.kind, RuntimeNodeKind::Bus { .. }));
+            if is_bus {
                 if seen_bus == bus_index {
-                    if nonzero && let Some(dst) = node.buffer.get_mut(..len) {
-                        for (d, s) in dst.iter_mut().zip(src.iter()) {
-                            d[0] += s[0];
-                            d[1] += s[1];
-                        }
-                        node.dirty_len = node.dirty_len.max(len);
+                    if nonzero
+                        && let Some(node) = self.nodes.get_mut(idx)
+                        && node.write_audio(src, 1.0, false, len)
+                    {
+                        self.record_dirty(idx);
                     }
                     return true;
                 }
@@ -335,17 +407,17 @@ impl GraphRuntime {
             }
         }
         let mut delivered = false;
-        for node in &mut self.nodes {
-            if let RuntimeNodeKind::Output { bus_index: idx } = node.kind
-                && usize::from(idx) == bus_index
-                && let Some(dst) = node.buffer.get_mut(..len)
-            {
-                if nonzero {
-                    for (d, s) in dst.iter_mut().zip(src.iter()) {
-                        d[0] += s[0];
-                        d[1] += s[1];
-                    }
-                    node.dirty_len = node.dirty_len.max(len);
+        for idx in 0..self.nodes.len() {
+            let matches_out = self.nodes.get(idx).is_some_and(|n| {
+                matches!(n.kind, RuntimeNodeKind::Output { bus_index: i } if usize::from(i) == bus_index)
+                    && n.buffer.len() >= len
+            });
+            if matches_out {
+                if nonzero
+                    && let Some(node) = self.nodes.get_mut(idx)
+                    && node.write_audio(src, 1.0, false, len)
+                {
+                    self.record_dirty(idx);
                 }
                 delivered = true;
             }
@@ -381,50 +453,63 @@ impl GraphRuntime {
             let Some(node) = self.nodes.get_mut(idx) else {
                 continue;
             };
+            let was_clean = node.is_clean();
             let Some(buf) = node.buffer.get_mut(..len) else {
                 continue;
             };
-
-            let was_dirty = node.dirty_len > 0;
+            let was_dirty = node.dirty_len > 0 || node.has_signal;
+            let sc_active = node.sc_dirty_len > 0;
             let sidechain_slice = node.sidechain.as_deref().and_then(|s| s.get(..len));
             let mut post_has_audio = was_dirty;
             let mut pre_has_audio = was_dirty;
+            let mut became_dirty = false;
 
             match &mut node.kind {
                 RuntimeNodeKind::GroupInput { .. } => {
-                    if was_dirty
-                        && let Some(pre) = node.pre_fader.as_mut().and_then(|b| b.get_mut(..len))
-                    {
-                        pre.copy_from_slice(buf);
+                    if was_dirty {
+                        snapshot_pre(&mut node.pre_fader, buf);
                     }
                 }
                 RuntimeNodeKind::Bus { rack, gain, pan } => {
+                    if !was_dirty && !sc_active && node.asleep && rack.is_asleep() {
+                        rack.tick_asleep(len);
+                        continue;
+                    }
                     if rack.active() {
                         rack.process_with_sidechain(buf, sidechain_slice, &mut [], tempo);
                         pre_has_audio = was_dirty || has_audio(buf);
                     }
                     if pre_has_audio {
-                        if let Some(pre) = node.pre_fader.as_mut().and_then(|b| b.get_mut(..len)) {
-                            pre.copy_from_slice(buf);
-                        }
+                        snapshot_pre(&mut node.pre_fader, buf);
                         apply_gain_pan(buf, *gain, *pan);
                         post_has_audio = *gain != 0.0;
                         node.dirty_len = node.dirty_len.max(len);
+                        node.asleep = false;
+                        became_dirty = was_clean && len > 0;
                     } else {
                         post_has_audio = false;
+                        if !sc_active && rack.is_asleep() {
+                            node.asleep = true;
+                        }
                     }
                 }
                 RuntimeNodeKind::Rack { rack } => {
+                    if !was_dirty && !sc_active && node.asleep && rack.is_asleep() {
+                        rack.tick_asleep(len);
+                        continue;
+                    }
                     if rack.active() {
                         rack.process_with_sidechain(buf, sidechain_slice, &mut [], tempo);
                         post_has_audio = was_dirty || has_audio(buf);
                         pre_has_audio = post_has_audio;
                     }
                     if post_has_audio {
-                        if let Some(pre) = node.pre_fader.as_mut().and_then(|b| b.get_mut(..len)) {
-                            pre.copy_from_slice(buf);
-                        }
+                        snapshot_pre(&mut node.pre_fader, buf);
                         node.dirty_len = node.dirty_len.max(len);
+                        node.asleep = false;
+                        became_dirty = was_clean && len > 0;
+                    } else if !sc_active && rack.is_asleep() {
+                        node.asleep = true;
                     }
                 }
                 RuntimeNodeKind::Split {
@@ -433,16 +518,22 @@ impl GraphRuntime {
                     amp_gain,
                     amp_pan,
                 } => {
+                    if !was_dirty
+                        && !sc_active
+                        && node.asleep
+                        && pre.is_asleep()
+                        && post.is_asleep()
+                    {
+                        pre.tick_asleep(len);
+                        post.tick_asleep(len);
+                        continue;
+                    }
                     if pre.active() {
                         pre.process_with_sidechain(buf, sidechain_slice, &mut [], tempo);
                         pre_has_audio = was_dirty || has_audio(buf);
                     }
                     if pre_has_audio {
-                        if let Some(pre_buf) =
-                            node.pre_fader.as_mut().and_then(|b| b.get_mut(..len))
-                        {
-                            pre_buf.copy_from_slice(buf);
-                        }
+                        snapshot_pre(&mut node.pre_fader, buf);
                         apply_gain_pan(buf, *amp_gain, *amp_pan);
                         post_has_audio = *amp_gain != 0.0;
                     } else {
@@ -454,13 +545,15 @@ impl GraphRuntime {
                     }
                     if post_has_audio || pre_has_audio {
                         node.dirty_len = node.dirty_len.max(len);
+                        node.asleep = false;
+                        became_dirty = was_clean && len > 0;
+                    } else if !sc_active && pre.is_asleep() && post.is_asleep() {
+                        node.asleep = true;
                     }
                 }
                 RuntimeNodeKind::Mix { gain, pan } => {
                     if was_dirty {
-                        if let Some(pre) = node.pre_fader.as_mut().and_then(|b| b.get_mut(..len)) {
-                            pre.copy_from_slice(buf);
-                        }
+                        snapshot_pre(&mut node.pre_fader, buf);
                         apply_gain_pan(buf, *gain, *pan);
                         post_has_audio = *gain != 0.0;
                     }
@@ -472,88 +565,71 @@ impl GraphRuntime {
                             .get_mut(usize::from(*bus_index))
                             .and_then(|slice| slice.get_mut(..len))
                     {
-                        for (o, s) in out.iter_mut().zip(buf.iter()) {
-                            o[0] += s[0];
-                            o[1] += s[1];
-                        }
+                        add_stereo(out, buf, 1.0);
                     }
                 }
             }
 
+            if became_dirty {
+                self.record_dirty(idx);
+            }
             if !post_has_audio && !pre_has_audio {
                 continue;
             }
 
             // Route outgoing edges to downstream nodes (guaranteed `to != idx` in a DAG).
-            let edge_count = node.edges.len();
+            let edge_count = self.nodes.get(idx).map_or(0, |n| n.edges.len());
+            if edge_count == 0 {
+                continue;
+            }
             for ei in 0..edge_count {
-                let (to, gain, post_fader, sidechain) =
-                    match self.nodes.get(idx).and_then(|n| n.edges.get(ei)) {
-                        Some(e) => (e.to, e.gain, e.post_fader, e.sidechain),
-                        None => continue,
-                    };
+                let Some((to, gain, post_fader, sidechain)) = self
+                    .nodes
+                    .get(idx)
+                    .and_then(|n| n.edges.get(ei))
+                    .map(|e| (e.to, e.gain, e.post_fader, e.sidechain))
+                else {
+                    continue;
+                };
                 if to == idx || gain == 0.0 {
                     continue;
                 }
                 let use_pre =
                     !post_fader && self.nodes.get(idx).is_some_and(|n| n.pre_fader.is_some());
-                if use_pre && !pre_has_audio {
-                    continue;
-                }
-                if !use_pre && !post_has_audio {
+                if (use_pre && !pre_has_audio) || (!use_pre && !post_has_audio) {
                     continue;
                 }
                 // Split `self.nodes` cleanly without unsafe code.
                 let (src_node, dst_node) = if idx < to {
                     let (left, right) = self.nodes.split_at_mut(to);
-                    match (left.get(idx), right.first_mut()) {
-                        (Some(s), Some(d)) => (s, d),
-                        _ => continue,
-                    }
+                    let (Some(s), Some(d)) = (left.get(idx), right.first_mut()) else {
+                        continue;
+                    };
+                    (s, d)
                 } else {
                     let (left, right) = self.nodes.split_at_mut(idx);
-                    match (right.first(), left.get_mut(to)) {
-                        (Some(s), Some(d)) => (s, d),
-                        _ => continue,
-                    }
+                    let (Some(s), Some(d)) = (right.first(), left.get_mut(to)) else {
+                        continue;
+                    };
+                    (s, d)
                 };
                 let src_slice = if !post_fader && let Some(pre) = src_node.pre_fader.as_deref() {
                     pre.get(..len)
                 } else {
                     src_node.buffer.get(..len)
                 };
-                let dst_slice = if sidechain {
-                    dst_node
-                        .sidechain
-                        .as_deref_mut()
-                        .and_then(|b| b.get_mut(..len))
+                let dst_became_dirty = if let Some(src) = src_slice {
+                    dst_node.write_audio(src, gain, sidechain, len)
                 } else {
-                    dst_node.buffer.get_mut(..len)
+                    false
                 };
-                if let (Some(src), Some(dst)) = (src_slice, dst_slice) {
-                    if gain == 1.0 {
-                        for (d, s) in dst.iter_mut().zip(src.iter()) {
-                            d[0] += s[0];
-                            d[1] += s[1];
-                        }
-                    } else {
-                        for (d, s) in dst.iter_mut().zip(src.iter()) {
-                            d[0] += s[0] * gain;
-                            d[1] += s[1] * gain;
-                        }
-                    }
-                    if sidechain {
-                        dst_node.sc_dirty_len = dst_node.sc_dirty_len.max(len);
-                    } else {
-                        dst_node.dirty_len = dst_node.dirty_len.max(len);
-                    }
+                if dst_became_dirty {
+                    self.record_dirty(to);
                 }
             }
         }
     }
-}
 
-impl GraphRuntime {
     /// Instrument bus node `idx`'s output along its edges. Its sends to other
     /// instrument buses already ran (with their fader taps and modulated
     /// levels, in [`bus::run`]): those edges only order the graph.
@@ -565,7 +641,9 @@ impl GraphRuntime {
             return;
         }
         for ei in 0..self.nodes.get(idx).map_or(0, |n| n.edges.len()) {
-            let Some((to, gain, sidechain)) = (self.nodes.get(idx))
+            let Some((to, gain, sidechain)) = self
+                .nodes
+                .get(idx)
                 .and_then(|n| n.edges.get(ei))
                 .map(|e| (e.to, e.gain, e.sidechain))
             else {
@@ -574,34 +652,15 @@ impl GraphRuntime {
             if gain == 0.0 {
                 continue;
             }
-            let Some(dst) = self.nodes.get_mut(to) else {
-                continue;
-            };
-            if matches!(dst.kind, RuntimeNodeKind::InstrumentBus { .. }) {
-                continue;
-            }
-            let dst_buf = if sidechain {
-                dst.sidechain.as_deref_mut().and_then(|b| b.get_mut(..len))
+            let became_dirty = if let Some(dst) = self.nodes.get_mut(to)
+                && !matches!(dst.kind, RuntimeNodeKind::InstrumentBus { .. })
+            {
+                dst.write_audio(mix, gain, sidechain, len)
             } else {
-                dst.buffer.get_mut(..len)
+                false
             };
-            if let Some(dst_buf) = dst_buf {
-                if gain == 1.0 {
-                    for (d, s) in dst_buf.iter_mut().zip(mix) {
-                        d[0] += s[0];
-                        d[1] += s[1];
-                    }
-                } else {
-                    for (d, s) in dst_buf.iter_mut().zip(mix) {
-                        d[0] += s[0] * gain;
-                        d[1] += s[1] * gain;
-                    }
-                }
-                if sidechain {
-                    dst.sc_dirty_len = dst.sc_dirty_len.max(len);
-                } else {
-                    dst.dirty_len = dst.dirty_len.max(len);
-                }
+            if became_dirty {
+                self.record_dirty(to);
             }
         }
     }
@@ -624,9 +683,7 @@ pub fn lower(plan: &Plan) -> ir::AudioGraph {
         layout: ir::ChannelLayout::Stereo,
     });
     for (b, bus) in plan.buses.iter().enumerate() {
-        let Some(&from) = buses.get(b) else {
-            continue;
-        };
+        let Some(&from) = buses.get(b) else { continue };
         // A send to an earlier bus would come a span late: the engine drops it.
         for send in bus.sends.iter().filter(|s| s.bus > b) {
             if let Some(&to) = buses.get(send.bus) {
@@ -641,10 +698,46 @@ pub fn lower(plan: &Plan) -> ir::AudioGraph {
 }
 
 #[inline]
-fn has_audio(buf: &[[f32; 2]]) -> bool {
-    buf.iter().any(|f| f[0] != 0.0 || f[1] != 0.0)
+fn clear_buf(buf: &mut [[f32; 2]], dirty: &mut usize) {
+    if *dirty > 0 {
+        if let Some(slice) = buf.get_mut(..*dirty) {
+            slice.fill([0.0; 2]);
+        }
+        *dirty = 0;
+    }
 }
 
+#[inline]
+fn snapshot_pre(pre_fader: &mut Option<Box<[[f32; 2]]>>, buf: &[[f32; 2]]) {
+    if let Some(pre) = pre_fader.as_mut().and_then(|b| b.get_mut(..buf.len())) {
+        pre.copy_from_slice(buf);
+    }
+}
+
+#[inline]
+fn add_stereo(dst: &mut [[f32; 2]], src: &[[f32; 2]], gain: f32) {
+    if gain == 0.0 {
+        return;
+    }
+    kontra_dsp::core::simd::mix_scaled_stereo(dst, src, gain, gain);
+}
+
+#[inline]
+fn has_audio(buf: &[[f32; 2]]) -> bool {
+    let (chunks, rem) = buf.as_flattened().as_chunks::<8>();
+    for c in chunks {
+        let mut bits = 0u32;
+        for &x in c {
+            bits |= x.to_bits() & 0x7FFF_FFFF;
+        }
+        if bits != 0 {
+            return true;
+        }
+    }
+    rem.iter().any(|&x| (x.to_bits() & 0x7FFF_FFFF) != 0)
+}
+
+#[inline]
 fn apply_gain_pan(buf: &mut [[f32; 2]], gain: f32, pan: f32) {
     if gain == 1.0 && pan == 0.0 {
         return;
@@ -658,9 +751,28 @@ fn apply_gain_pan(buf: &mut [[f32; 2]], gain: f32, pan: f32) {
     if gl == 1.0 && gr == 1.0 {
         return;
     }
-    for frame in buf {
-        frame[0] *= gl;
-        frame[1] *= gr;
+    if gl == gr {
+        let (chunks, rem) = buf.as_flattened_mut().as_chunks_mut::<8>();
+        for c in chunks {
+            for x in c.iter_mut() {
+                *x = x.algebraic_mul(gl);
+            }
+        }
+        for x in rem {
+            *x = x.algebraic_mul(gl);
+        }
+    } else {
+        let (chunks, rem) = buf.as_chunks_mut::<4>();
+        for c in chunks {
+            for f in c.iter_mut() {
+                f[0] = f[0].algebraic_mul(gl);
+                f[1] = f[1].algebraic_mul(gr);
+            }
+        }
+        for f in rem {
+            f[0] = f[0].algebraic_mul(gl);
+            f[1] = f[1].algebraic_mul(gr);
+        }
     }
 }
 
@@ -970,5 +1082,98 @@ mod tests {
         rt.clear(64);
         rt.process(64, 120.0, None, &mut [&mut dst]);
         assert!(dst.iter().flatten().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn graph_runtime_silent_nodes_auto_sleep_and_preserve_delay_tail() {
+        let mut graph = ir::AudioGraph::default();
+        let delay = graph.push_effect(ir::Effect {
+            kind: ir::EffectKind::Delay(ir::Delay {
+                direct: 0.0,
+                time: ir::DelayTime::Ms(15.0),
+                depth_ms: 5.0,
+                second_head: true,
+                input: [[1.0, 0.0], [0.0, 1.0]],
+                feedback: [[0.3, 0.0], [0.0, 0.3]],
+                output: [[1.0, 0.0], [0.0, 1.0]],
+                damping_hz: 16_000.0,
+                low_cut_hz: 0.0,
+                steep_low_cut: false,
+                body: std::borrow::Cow::Borrowed(&[]),
+                triangle_s: None,
+                shape: std::borrow::Cow::Borrowed(&[]),
+                noise: [0.0; 2],
+                high_shelf: None,
+                spread_ms: 0.0,
+                rate: ir::Rate::Hz(0.0),
+                phase: 0.0,
+            }),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        });
+        let g0 = graph.push_node(ir::GraphNodeKind::GroupInput { group: 0 });
+        let g1 = graph.push_node(ir::GraphNodeKind::GroupInput { group: 1 });
+        let fx0 = graph.push_node(ir::GraphNodeKind::Rack {
+            effects: vec![delay],
+            layout: ir::ChannelLayout::Stereo,
+        });
+        let fx1 = graph.push_node(ir::GraphNodeKind::Rack {
+            effects: vec![delay],
+            layout: ir::ChannelLayout::Stereo,
+        });
+        let out = graph.push_node(ir::GraphNodeKind::Output {
+            bus_index: 0,
+            layout: ir::ChannelLayout::Stereo,
+        });
+        graph.connect(g0, fx0, 1.0, true);
+        graph.connect(g1, fx1, 1.0, true);
+        graph.connect(fx0, out, 1.0, true);
+        graph.connect(fx1, out, 1.0, true);
+
+        let mut rt = GraphRuntime::new(&graph, 48_000, 64, &[]).unwrap();
+        // Starts asleep with zero dirty nodes.
+        assert!(rt.nodes[fx0.0 as usize].asleep);
+        assert!(rt.nodes[fx1.0 as usize].asleep);
+
+        // Inject a brief impulse into group 0 only; group 1 stays asleep.
+        let mut impulse = [[0.0; 2]; 64];
+        impulse[0] = [1.0, 1.0];
+        let mut out_buf = [[0.0; 2]; 64];
+        rt.clear(64);
+        rt.add_group_audio(0, &impulse);
+        rt.process(64, 120.0, None, &mut [&mut out_buf]);
+        assert!(!rt.nodes[fx0.0 as usize].asleep, "active node must wake");
+        assert!(
+            rt.nodes[fx1.0 as usize].asleep,
+            "silent sibling must stay asleep"
+        );
+
+        // Run silent blocks: the 20 ms delay (~960 samples = 15 blocks) MUST ring out!
+        let mut saw_echo = false;
+        for _ in 0..40 {
+            out_buf.fill([0.0; 2]);
+            rt.clear(64);
+            rt.process(64, 120.0, None, &mut [&mut out_buf]);
+            if out_buf.iter().any(|f| f[0].abs() > 0.1) {
+                saw_echo = true;
+            }
+        }
+        assert!(saw_echo, "delay tail was cut off early");
+
+        // After enough silent blocks for the feedback tail to decay below -140 dB, fx0 re-sleeps.
+        for _ in 0..2500 {
+            out_buf.fill([0.0; 2]);
+            rt.clear(64);
+            rt.process(64, 120.0, None, &mut [&mut out_buf]);
+        }
+        assert!(
+            rt.nodes[fx0.0 as usize].asleep,
+            "decayed node should auto-sleep"
+        );
+        assert_eq!(
+            rt.dirty_count, 0,
+            "fully asleep graph should have zero dirty nodes"
+        );
     }
 }

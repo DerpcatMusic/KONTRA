@@ -1,7 +1,5 @@
 //! The library index: every library the player has, kept between sessions
-//! as the catalog's source of truth. A scan only updates it. A library that
-//! cannot be read stays listed, offline. A library found by its
-//! [`identity`] in another folder is relocated, not added twice.
+//! as the catalog's source of truth.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -10,10 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Catalog, Library, Root};
 
-/// Bumped when what is kept changes meaning; an older file is dropped.
 const VERSION: u32 = 1;
-/// How much of each end of a file its fingerprint reads.
 const CHUNK: u64 = 64 * 1024;
+const FNV: u64 = 0xcbf2_9ce4_8422_2325;
 
 #[derive(Default, Serialize, Deserialize)]
 struct File {
@@ -34,13 +31,11 @@ pub(crate) fn unchanged(stamps: &[(PathBuf, u128)]) -> bool {
 }
 
 fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
-    for b in bytes {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
+    for &b in bytes {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
     }
     h
 }
-const FNV: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// A file's size and a hash of its first and last 64 KiB.
 fn fingerprint(path: &Path) -> Option<(u64, u64)> {
@@ -68,97 +63,78 @@ fn under(dir: &Path, rel: &Path) -> PathBuf {
     }
 }
 
-/// Who a library is, whatever folder it sits in or is renamed to:
-/// - a `.nicnt` library: `nicnt:{product}|{company}`;
-/// - a lone bank: `bank:{ext}:{size}:{hash of its first/last 64 KiB}`;
-/// - any other folder: `dir:{hash of its presets' relative paths}:{size and
-///   hash of its first preset file}`.
+/// Stable library identity across folder moves/renames.
 #[must_use]
 pub fn identity(dir: &Path, product: Option<&str>, presets: &[PathBuf]) -> String {
     if let Some(product) = product {
         return format!("nicnt:{product}");
     }
     if dir.is_file() {
-        let ext = crate::ext(dir);
         let (size, fp) = fingerprint(dir).unwrap_or_default();
-        return format!("bank:{ext}:{size}:{fp:016x}");
+        return format!("bank:{}:{size}:{fp:016x}", crate::ext(dir));
     }
     let names = presets.iter().fold(FNV, |h, p| {
         let rel = relative(dir, p).to_string_lossy().replace('\\', "/");
         fnv(fnv(h, rel.as_bytes()), &[0])
     });
-    let first = presets.iter().find(|p| p.is_file());
-    let (size, fp) = first.and_then(|p| fingerprint(p)).unwrap_or_default();
+    let (size, fp) = presets
+        .iter()
+        .find(|p| p.is_file())
+        .and_then(|p| fingerprint(p))
+        .unwrap_or_default();
     format!("dir:{names:016x}:{size}:{fp:016x}")
 }
 
-/// The libraries saved at `path`, their paths made whole again; none when
-/// the file is missing, broken or of another version.
+/// The libraries saved at `path`, with paths re-anchored to each library's folder.
 #[must_use]
 pub fn load(path: &Path) -> Vec<Library> {
-    let Some(file) = std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<File>(&b).ok())
-        .filter(|f| f.version == VERSION)
-    else {
+    let Some(file) = crate::load_json::<File>(path).filter(|f| f.version == VERSION) else {
         return Vec::new();
     };
-    (file.libraries.into_iter())
+    file.libraries
+        .into_iter()
         .map(|mut l| {
             let dir = l.dir.clone();
-            let whole = |v: &mut Vec<PathBuf>| v.iter_mut().for_each(|p| *p = under(&dir, p));
-            whole(&mut l.presets);
-            whole(&mut l.art);
-            l.stamps.iter_mut().for_each(|(p, _)| *p = under(&dir, p));
+            for p in l.presets.iter_mut().chain(&mut l.art) {
+                *p = under(&dir, p);
+            }
+            for (p, _) in &mut l.stamps {
+                *p = under(&dir, p);
+            }
             l
         })
         .collect()
 }
 
-/// Writes `libraries` to `path`, each one's files relative to its folder,
-/// through a temporary file renamed into place.
+/// Atomically writes `libraries` to `path` with paths relative to each library's folder.
 ///
 /// # Errors
 /// When the file can't be written.
 pub fn save(path: &Path, libraries: &[Library]) -> std::io::Result<()> {
-    let libraries = (libraries.iter())
+    let libraries = libraries
+        .iter()
         .map(|l| {
             let rel = |v: &[PathBuf]| v.iter().map(|p| relative(&l.dir, p)).collect();
             Library {
                 presets: rel(&l.presets),
                 art: rel(&l.art),
-                stamps: (l.stamps.iter())
+                stamps: l
+                    .stamps
+                    .iter()
                     .map(|(p, t)| (relative(&l.dir, p), *t))
                     .collect(),
                 ..l.clone()
             }
         })
         .collect();
-    let file = File {
+    let bytes = serde_json::to_vec(&File {
         version: VERSION,
         libraries,
-    };
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    // Unique per save: the browser's mid-scan saves may overlap the scan's.
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
-    let written =
-        std::fs::write(&tmp, serde_json::to_vec(&file)?).and_then(|()| std::fs::rename(&tmp, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
+    })?;
+    crate::write_atomic(path, "json.tmp", &bytes)
 }
 
-/// Folds what a scan found into what the index knew, as (old folder, new
-/// folder) for each library found moved:
-/// - a library found at a new folder, its old one gone, is relocated;
-/// - one not found, still under a root, stays listed offline, with why;
-/// - one under no root any more (the player removed it) is dropped, as is
-///   one whose folder is readable and no longer a library.
+/// Folds scan results into the previous index, returning `(old, new)` moved folders.
 pub fn reconcile(
     previous: &[Library],
     catalog: &mut Catalog,
@@ -174,21 +150,26 @@ pub fn reconcile(
             continue;
         }
         let gone = !prev.dir.exists();
-        if gone && !prev.id.is_empty() {
-            let elsewhere = (catalog.libraries.iter_mut())
-                .find(|l| l.id == prev.id && !previous.iter().any(|p| p.dir == l.dir));
-            if let Some(now) = elsewhere {
-                now.moved_from.clone_from(&prev.moved_from);
-                now.moved_from.push(prev.dir.clone());
-                moved.push((prev.dir.clone(), now.dir.clone()));
-                continue;
-            }
+        if gone
+            && !prev.id.is_empty()
+            && let Some(now) = catalog
+                .libraries
+                .iter_mut()
+                .find(|l| l.id == prev.id && !previous.iter().any(|p| p.dir == l.dir))
+        {
+            now.moved_from.clone_from(&prev.moved_from);
+            now.moved_from.push(prev.dir.clone());
+            moved.push((prev.dir.clone(), now.dir.clone()));
+            continue;
         }
         let Some(root) = roots.iter().find(|r| prev.dir.starts_with(&r.path)) else {
             continue;
         };
-        let status = catalog.roots.iter().find(|s| s.path == root.path);
-        let unreadable = status.and_then(|s| s.error.as_ref().map(|_| s.summary()));
+        let unreadable = catalog
+            .roots
+            .iter()
+            .find(|s| s.path == root.path)
+            .and_then(|s| s.error.as_ref().map(|_| s.summary()));
         if !gone && unreadable.is_none() {
             continue;
         }
@@ -203,11 +184,7 @@ pub fn reconcile(
     moved
 }
 
-/// Whether anything a scan saw changed since: a root's time, an offline
-/// library's folder come back (a drive mounted), or an online library's
-/// stamped folder. Only stats; run it off the audio and UI threads.
-// ponytail: polls with stat, no OS file-watch API (the `notify` crate is
-// not in the lockfile); a few thousand stats per check.
+/// Whether anything a scan saw changed since (root mtime, offline comeback, or stamps).
 #[must_use]
 pub fn stale(catalog: &Catalog) -> bool {
     catalog.roots.iter().any(|r| mtime(&r.path) != r.stamp)

@@ -703,6 +703,10 @@ pub struct LoopSpec {
 pub struct ZoneSpec {
     #[serde(default)]
     pub sample: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_len: Option<u64>,
     #[serde(default = "default_keys")]
     pub keys: [u8; 2],
     #[serde(default = "default_velocities")]

@@ -3,6 +3,7 @@
 //! diagnostic (06-FORMATS.md).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::mem::{Discriminant, discriminant};
 use std::path::Path;
 
 use kontra_format::Notes;
@@ -73,14 +74,18 @@ const MAPPED: &[&str] = &[
     "ampeg_release",
 ];
 
+const XF_CC_PREFIXES: [&str; 4] = ["xfin_locc", "xfin_hicc", "xfout_locc", "xfout_hicc"];
+const CC_PREFIXES: [&str; 6] = [
+    "locc",
+    "hicc",
+    "xfin_locc",
+    "xfin_hicc",
+    "xfout_locc",
+    "xfout_hicc",
+];
+
 fn mapped(name: &str) -> bool {
-    MAPPED.contains(&name)
-        || cc_number(name, "locc").is_some()
-        || cc_number(name, "hicc").is_some()
-        || cc_number(name, "xfin_locc").is_some()
-        || cc_number(name, "xfin_hicc").is_some()
-        || cc_number(name, "xfout_locc").is_some()
-        || cc_number(name, "xfout_hicc").is_some()
+    MAPPED.contains(&name) || CC_PREFIXES.iter().any(|p| cc_number(name, p).is_some())
 }
 
 /// The controller of `locc5` or `hicc5`.
@@ -109,20 +114,12 @@ pub(crate) fn instrument(doc: &Document, base: &Path) -> ir::Instrument {
 
 /// Canonical bit representation of `f32`, normalizing `-0.0` to `+0.0`.
 fn bits_f32(v: f32) -> u32 {
-    if v == 0.0 {
-        0.0_f32.to_bits()
-    } else {
-        v.to_bits()
-    }
+    if v == 0.0 { 0 } else { v.to_bits() }
 }
 
 /// Canonical bit representation of `f64`, normalizing `-0.0` to `+0.0`.
 fn bits_f64(v: f64) -> u64 {
-    if v == 0.0 {
-        0.0_f64.to_bits()
-    } else {
-        v.to_bits()
-    }
+    if v == 0.0 { 0 } else { v.to_bits() }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -153,11 +150,15 @@ struct GroupKey {
     envelope: [u32; 6],
     veltrack: Option<u32>,
     keytrack: u64,
-    trigger: u8,
+    trigger: Discriminant<ir::Trigger>,
     one_shot: bool,
     start: Vec<StartRuleKey>,
-    filter: Option<(u8, u32, u8, [u32; 3], u32)>,
-    oscillator: Option<u8>,
+    #[allow(
+        clippy::type_complexity,
+        reason = "a filter identity key: kind, cutoff, resonance, bands, gain bits"
+    )]
+    filter: Option<(Discriminant<ir::Pass>, u32, u8, [u32; 3], u32)>,
+    oscillator: Option<Discriminant<ir::Wave>>,
 }
 
 impl GroupKey {
@@ -166,21 +167,15 @@ impl GroupKey {
         let veltrack = settings.mods.first().and_then(|m| match m.route {
             ir::ModRoute {
                 target: ir::ParamAddr::Volume,
-                depth: intensity,
+                depth,
                 ..
-            } => Some(bits_f32(intensity)),
+            } => Some(bits_f32(depth)),
             _ => None,
         });
-        let trigger = match settings.trigger {
-            ir::Trigger::Attack => 0,
-            ir::Trigger::Release => 1,
-            ir::Trigger::First => 2,
-            ir::Trigger::Legato => 3,
-        };
         let start = settings
             .start
             .iter()
-            .filter_map(|(_, rule)| match rule {
+            .filter_map(|(_, rule)| match *rule {
                 ir::StartRule::RoundRobin {
                     scope,
                     position,
@@ -188,17 +183,17 @@ impl GroupKey {
                     random,
                     ..
                 } => Some(StartRuleKey::RoundRobin {
-                    scope: *scope,
-                    position: *position,
-                    length: *length,
-                    random: *random,
+                    scope,
+                    position,
+                    length,
+                    random,
                 }),
-                ir::StartRule::Controller { cc, range } => Some(StartRuleKey::Controller {
-                    cc: *cc,
+                ir::StartRule::Controller { cc, ref range } => Some(StartRuleKey::Controller {
+                    cc,
                     lo: *range.start(),
                     hi: *range.end(),
                 }),
-                ir::StartRule::Random { lo, hi } => Some(StartRuleKey::Random { lo: *lo, hi: *hi }),
+                ir::StartRule::Random { lo, hi } => Some(StartRuleKey::Random { lo, hi }),
                 _ => None,
             })
             .collect();
@@ -207,56 +202,35 @@ impl GroupKey {
             .first()
             .and_then(|slot| slot.as_ref())
             .and_then(|eff| match eff.kind {
-                ir::EffectKind::Filter(f) => {
-                    let pass = match f.pass {
-                        ir::Pass::Low => 0,
-                        ir::Pass::High => 1,
-                        ir::Pass::Band => 2,
-                        ir::Pass::Notch => 3,
-                    };
-                    Some((
-                        pass,
-                        bits_f32(f.hz),
-                        f.stages,
-                        [
-                            bits_f32(f.damping[0]),
-                            bits_f32(f.damping[1]),
-                            bits_f32(f.damping[2]),
-                        ],
-                        bits_f32(f.gain),
-                    ))
-                }
+                ir::EffectKind::Filter(f) => Some((
+                    discriminant(&f.pass),
+                    bits_f32(f.hz),
+                    f.stages,
+                    f.damping.map(bits_f32),
+                    bits_f32(f.gain),
+                )),
                 _ => None,
             });
-
         let oscillator = settings.generator.as_ref().and_then(|g| match g {
-            ir::Generator::Oscillator { wave, .. } => Some(match wave {
-                ir::Wave::Sine => 0,
-                ir::Wave::Saw => 1,
-                ir::Wave::Square { .. } => 2,
-                ir::Wave::Triangle => 3,
-                ir::Wave::Random => 4,
-                ir::Wave::Ramp => 5,
-                _ => 6,
-            }),
+            ir::Generator::Oscillator { wave, .. } => Some(discriminant(wave)),
             _ => None,
         });
-
         Self {
             number,
             off_by,
             polyphony: settings.polyphony,
             envelope: [
-                bits_f32(env.delay),
-                bits_f32(env.attack),
-                bits_f32(env.hold),
-                bits_f32(env.decay),
-                bits_f32(env.sustain),
-                bits_f32(env.release),
-            ],
+                env.delay,
+                env.attack,
+                env.hold,
+                env.decay,
+                env.sustain,
+                env.release,
+            ]
+            .map(bits_f32),
             veltrack,
             keytrack: bits_f64(settings.keytrack),
-            trigger,
+            trigger: discriminant(&settings.trigger),
             one_shot: settings.one_shot,
             start,
             filter,
@@ -323,19 +297,17 @@ impl Build {
             .read(ops, &["hikey"], parse_midi_note)
             .or(key)
             .unwrap_or(127);
-        let xfin_lokey = self.read(ops, &["xfin_lokey"], parse_midi_note);
-        let xfin_hikey = self.read(ops, &["xfin_hikey"], parse_midi_note);
-        let xfout_lokey = self.read(ops, &["xfout_lokey"], parse_midi_note);
-        let xfout_hikey = self.read(ops, &["xfout_hikey"], parse_midi_note);
+        let [xfin_lokey, xfin_hikey, xfout_lokey, xfout_hikey] =
+            ["xfin_lokey", "xfin_hikey", "xfout_lokey", "xfout_hikey"]
+                .map(|k| self.read(ops, &[k], parse_midi_note));
         let (keys, key_fade) =
             laws::span(lo, hi, xfin_lokey.unwrap_or(lo), xfout_hikey.unwrap_or(hi));
 
         let vlo = self.number(ops, &["lovel"]).map_or(0, midi);
         let vhi = self.number(ops, &["hivel"]).map_or(127, midi);
-        let xfin_lovel = self.number(ops, &["xfin_lovel"]).map(midi);
-        let xfin_hivel = self.number(ops, &["xfin_hivel"]).map(midi);
-        let xfout_lovel = self.number(ops, &["xfout_lovel"]).map(midi);
-        let xfout_hivel = self.number(ops, &["xfout_hivel"]).map(midi);
+        let [xfin_lovel, xfin_hivel, xfout_lovel, xfout_hivel] =
+            ["xfin_lovel", "xfin_hivel", "xfout_lovel", "xfout_hivel"]
+                .map(|k| self.number(ops, &[k]).map(midi));
         let (velocities, velocity_fade) = laws::span(
             vlo,
             vhi,
@@ -345,48 +317,37 @@ impl Build {
 
         let mut crossfades = Vec::new();
         let key_law = self.xf_law(ops, "xf_keycurve");
-        if let Some(xf) = build_crossfade(
+        crossfades.extend(build_crossfade(
             ir::CrossfadeControl::Key,
-            xfin_lokey,
-            xfin_hikey,
-            lo,
-            xfout_lokey,
-            xfout_hikey,
-            hi,
+            (xfin_lokey, xfin_hikey),
+            (xfout_lokey, xfout_hikey),
+            (lo, hi),
             key_law,
-        ) {
-            crossfades.push(xf);
-        }
+        ));
         let vel_law = self.xf_law(ops, "xf_velcurve");
-        if let Some(xf) = build_crossfade(
+        crossfades.extend(build_crossfade(
             ir::CrossfadeControl::Velocity,
-            xfin_lovel,
-            xfin_hivel,
-            vlo,
-            xfout_lovel,
-            xfout_hivel,
-            vhi,
+            (xfin_lovel, xfin_hivel),
+            (xfout_lovel, xfout_hivel),
+            (vlo, vhi),
             vel_law,
-        ) {
-            crossfades.push(xf);
-        }
+        ));
         self.cc_crossfades(ops, &mut crossfades);
 
         let start = self.number(ops, &["offset"]).map_or(0, frames).min(total);
+        // -1 is a region that triggers but plays nothing (it can still choke
+        // its off_by targets); end is otherwise inclusive.
         let end = self
             .number(ops, &["end"])
-            // -1 is a region that triggers but plays nothing (it can still
-            // choke its off_by targets); end is otherwise inclusive.
-            .map_or(total, |end| {
-                if end == -1.0 {
+            .map_or(total, |e| {
+                if e == -1.0 {
                     0
                 } else {
-                    frames(end).saturating_add(1)
+                    frames(e).saturating_add(1)
                 }
             })
             .min(total);
         let loops = self.looped(ops, total, sample_idx);
-        // No SFZ script addresses a zone by id.
         let zone = ir::Zone {
             id: 0,
             mix: Vec::new(),
@@ -445,14 +406,13 @@ impl Build {
     /// velocity tracking, round robin, controller conditions.
     fn settings(&mut self, ops: &Opcodes) -> ir::Group {
         let mut envelope = laws::ENVELOPE;
-        let times = [
+        for (name, field) in [
             ("ampeg_delay", &mut envelope.delay),
             ("ampeg_attack", &mut envelope.attack),
             ("ampeg_hold", &mut envelope.hold),
             ("ampeg_decay", &mut envelope.decay),
             ("ampeg_release", &mut envelope.release),
-        ];
-        for (name, field) in times {
+        ] {
             if let Some(v) = self.number(ops, &[name]) {
                 *field = laws::seconds(v);
             }
@@ -502,12 +462,13 @@ impl Build {
             .filter_map(|k| cc_number(k, "locc").or_else(|| cc_number(k, "hicc")))
             .collect();
         for cc in ccs {
-            let (lo_name, hi_name) = (format!("locc{cc}"), format!("hicc{cc}"));
-            let lo = self.number(ops, &[lo_name.as_str()]).map_or(0, midi);
-            let hi = self.number(ops, &[hi_name.as_str()]).map_or(127, midi);
+            let lo = self.number(ops, &[&format!("locc{cc}")]).map_or(0, midi);
+            let hi = self.number(ops, &[&format!("hicc{cc}")]).map_or(127, midi);
             if lo <= hi {
-                let range = lo..=hi;
-                rules.push((ir::Join::And, ir::StartRule::Controller { cc, range }));
+                rules.push((
+                    ir::Join::And,
+                    ir::StartRule::Controller { cc, range: lo..=hi },
+                ));
             } else {
                 self.notes
                     .add(ir::Impact::Audible, "cc range", format!("cc{cc}"));
@@ -554,50 +515,22 @@ impl Build {
     fn cc_crossfades(&mut self, ops: &Opcodes, out: &mut Vec<ir::Crossfade>) {
         let ccs: BTreeSet<u8> = ops
             .keys()
-            .filter_map(|k| {
-                cc_number(k, "xfin_locc")
-                    .or_else(|| cc_number(k, "xfin_hicc"))
-                    .or_else(|| cc_number(k, "xfout_locc"))
-                    .or_else(|| cc_number(k, "xfout_hicc"))
-            })
+            .filter_map(|k| XF_CC_PREFIXES.iter().find_map(|p| cc_number(k, p)))
             .collect();
         if ccs.is_empty() {
             return;
         }
         let law = self.xf_law(ops, "xf_cccurve");
         for cc in ccs {
-            let in_lo_k = format!("xfin_locc{cc}");
-            let in_hi_k = format!("xfin_hicc{cc}");
-            let out_lo_k = format!("xfout_locc{cc}");
-            let out_hi_k = format!("xfout_hicc{cc}");
-            let in_lo = self.number(ops, &[in_lo_k.as_str()]).map(midi);
-            let in_hi = self.number(ops, &[in_hi_k.as_str()]).map(midi);
-            let out_lo = self.number(ops, &[out_lo_k.as_str()]).map(midi);
-            let out_hi = self.number(ops, &[out_hi_k.as_str()]).map(midi);
-            let fade_in = (in_lo.is_some() || in_hi.is_some())
-                .then(|| {
-                    let lo = in_lo.unwrap_or(0);
-                    let hi = in_hi.unwrap_or(0);
-                    (lo, hi)
-                })
-                .filter(|(lo, hi)| hi > lo)
-                .map(|(lo, hi)| (i16::from(lo), i16::from(hi)));
-            let fade_out = (out_lo.is_some() || out_hi.is_some())
-                .then(|| {
-                    let lo = out_lo.unwrap_or(127);
-                    let hi = out_hi.unwrap_or(127);
-                    (lo, hi)
-                })
-                .filter(|(lo, hi)| hi > lo)
-                .map(|(lo, hi)| (i16::from(lo), i16::from(hi)));
-            if fade_in.is_some() || fade_out.is_some() {
-                out.push(ir::Crossfade {
-                    control: ir::CrossfadeControl::Cc(cc),
-                    fade_in,
-                    fade_out,
-                    law,
-                });
-            }
+            let [in_lo, in_hi, out_lo, out_hi] =
+                XF_CC_PREFIXES.map(|p| self.number(ops, &[&format!("{p}{cc}")]).map(midi));
+            out.extend(build_crossfade(
+                ir::CrossfadeControl::Cc(cc),
+                (in_lo, in_hi),
+                (out_lo, out_hi),
+                (0, 127),
+                law,
+            ));
         }
     }
 
@@ -658,7 +591,7 @@ impl Build {
         let cutoff = self.number(ops, &["cutoff"])?;
         let shape = self
             .read(ops, &["fil_type"], laws::filter)
-            .unwrap_or(laws::Filter::Lpf2p);
+            .unwrap_or(laws::DEFAULT_FILTER);
         let k = laws::damping(self.number(ops, &["resonance"]).unwrap_or(0.0));
         Some(ir::Effect {
             kind: ir::EffectKind::Filter(laws::voice_filter(shape, cutoff, k)),
@@ -670,8 +603,7 @@ impl Build {
 
     /// The voice rules a region gives its group number (the last region's
     /// win, as sfizz's): `polyphony` with `group`, `note_polyphony` and
-    /// `note_selfmask`, `off_mode` and `off_time`. sfizz counts voices not
-    /// yet stopped, released ones too, the oldest first.
+    /// `note_selfmask`, `off_mode` and `off_time`.
     fn voice_rules(&mut self, ops: &Opcodes, number: u32, polyphony: Option<u16>) {
         let per_key = self.number(ops, &["note_polyphony"]).map(voices);
         let mask = raw(ops, &["note_selfmask"]);
@@ -782,27 +714,24 @@ impl Build {
     }
 }
 
-/// Builds an explicit key or velocity crossfade when any `xfin_*`/`xfout_*`
+fn fade_pair(lo: Option<u8>, hi: Option<u8>, d_lo: u8, d_hi: u8) -> Option<(i16, i16)> {
+    (lo.is_some() || hi.is_some())
+        .then(|| (lo.unwrap_or(d_lo), hi.unwrap_or(d_hi)))
+        .filter(|(lo, hi)| hi > lo)
+        .map(|(lo, hi)| (i16::from(lo), i16::from(hi)))
+}
+
+/// Builds an explicit key, velocity, or CC crossfade when any `xfin_*`/`xfout_*`
 /// opcode is present on the region.
-#[allow(clippy::too_many_arguments)]
 fn build_crossfade(
     control: ir::CrossfadeControl,
-    in_lo: Option<u8>,
-    in_hi: Option<u8>,
-    default_in_hi: u8,
-    out_lo: Option<u8>,
-    out_hi: Option<u8>,
-    default_out_lo: u8,
+    fade_in_bounds: (Option<u8>, Option<u8>),
+    fade_out_bounds: (Option<u8>, Option<u8>),
+    (default_in_hi, default_out_lo): (u8, u8),
     law: ir::CrossfadeLaw,
 ) -> Option<ir::Crossfade> {
-    let fade_in = (in_lo.is_some() || in_hi.is_some())
-        .then(|| (in_lo.unwrap_or(0), in_hi.unwrap_or(default_in_hi)))
-        .filter(|(lo, hi)| hi > lo)
-        .map(|(lo, hi)| (i16::from(lo), i16::from(hi)));
-    let fade_out = (out_lo.is_some() || out_hi.is_some())
-        .then(|| (out_lo.unwrap_or(default_out_lo), out_hi.unwrap_or(127)))
-        .filter(|(lo, hi)| hi > lo)
-        .map(|(lo, hi)| (i16::from(lo), i16::from(hi)));
+    let fade_in = fade_pair(fade_in_bounds.0, fade_in_bounds.1, 0, default_in_hi);
+    let fade_out = fade_pair(fade_out_bounds.0, fade_out_bounds.1, default_out_lo, 127);
     (fade_in.is_some() || fade_out.is_some()).then_some(ir::Crossfade {
         control,
         fade_in,

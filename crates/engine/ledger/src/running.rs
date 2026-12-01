@@ -3,144 +3,75 @@
 
 use crate::NoteRef;
 
-/// The script callback kind.
-///
-/// Every variant maps to the callback-type number scripts read via
-/// [`Kind::callback_type`]. Wait resumption preserves the original [`Kind`] and
-/// typed [`CallbackContext`] on the coroutine frame rather than degrading to a
-/// synthetic resumed kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Init,
-    PersistenceChanged,
-    Note,
-    Release,
-    Controller,
-    /// `on rpn` and `on nrpn`.
-    Rpn,
-    Nrpn,
-    PolyAt,
-    /// `on note_controller`: a per-note controller another script slot set.
-    NoteController,
-    /// `on midi_in`: any incoming MIDI message, before the engine acts on it.
-    MidiIn,
-    Listener,
-    Pgs,
-    UiControl,
-    UiControls,
-    UiUpdate,
-    AsyncComplete,
-}
-
-impl Kind {
-    /// The measured callback-type number scripts read (probes/callback_constants.lua).
-    #[must_use]
-    pub const fn callback_type(self) -> u8 {
-        match self {
-            Self::Note => 1,
-            Self::Release => 2,
-            Self::Controller => 3,
-            // ponytail: unmeasured, the gap in the measured numbering (controller 3, init 5).
-            Self::PolyAt => 4,
-            Self::Init => 5,
-            Self::UiControl => 6,
-            // ponytail: unmeasured, the gap between ui_control (6) and pgs (8).
-            Self::UiUpdate => 7,
-            Self::Pgs => 8,
-            Self::MidiIn => kontra_vm::midi::CB_MIDI_IN,
-            Self::Rpn => 10,
-            Self::Nrpn => 11,
-            Self::Listener => 12,
-            Self::AsyncComplete => 13,
-            Self::PersistenceChanged => 14,
-            Self::UiControls => 15,
-            Self::NoteController => kontra_vm::midi::CB_NOTE_CONTROLLER,
+macro_rules! define_callbacks {
+    (@pat $Variant:ident) => { Self::$Variant };
+    (@pat $Variant:ident { $($rest:tt)* }) => { Self::$Variant { .. } };
+    (
+        $( $Variant:ident $( { $( $field:ident : $ty:ty ),* $(,)? } )? => $cb_type:expr ),* $(,)?
+    ) => {
+        /// The script callback kind.
+        ///
+        /// Every variant maps to the callback-type number scripts read via
+        /// [`Kind::callback_type`]. Wait resumption preserves the original [`Kind`] and
+        /// typed [`CallbackContext`] on the coroutine frame rather than degrading to a
+        /// synthetic resumed kind.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Kind {
+            $( $Variant, )*
         }
-    }
-}
 
-/// Typed callback identity and payload preserved across `wait(...)` on the
-/// coroutine frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CallbackContext {
-    Init,
-    PersistenceChanged,
-    Note {
-        event: NoteRef,
-    },
-    Release {
-        event: NoteRef,
-    },
-    Controller {
-        cc: u8,
-    },
-    Rpn {
-        address: u16,
-        value: u16,
-    },
-    Nrpn {
-        address: u16,
-        value: u16,
-    },
-    PolyAt {
-        key: u8,
-    },
-    NoteController {
-        cc: u8,
-        note: u8,
-        value: i32,
-    },
-    /// `on midi_in`: `[status nibble (0x80..0xE0), channel (0..=63), data 1, data 2]`
-    /// and its MIDI-queue event id (`1..=0xFFFF`, disjoint from `NoteRef` ids).
-    MidiIn {
-        bytes: [u8; 4],
-        id: i32,
-    },
-    Listener {
-        signal: u8,
-    },
-    Pgs,
-    UiControl {
-        id: i32,
-    },
-    UiControls {
-        id: i32,
-    },
-    UiUpdate {
-        id: i32,
-    },
-    AsyncComplete,
-}
-
-impl CallbackContext {
-    /// The callback's [`Kind`].
-    #[must_use]
-    pub const fn kind(self) -> Kind {
-        match self {
-            Self::Init => Kind::Init,
-            Self::PersistenceChanged => Kind::PersistenceChanged,
-            Self::Note { .. } => Kind::Note,
-            Self::Release { .. } => Kind::Release,
-            Self::Controller { .. } => Kind::Controller,
-            Self::Rpn { .. } => Kind::Rpn,
-            Self::Nrpn { .. } => Kind::Nrpn,
-            Self::PolyAt { .. } => Kind::PolyAt,
-            Self::NoteController { .. } => Kind::NoteController,
-            Self::MidiIn { .. } => Kind::MidiIn,
-            Self::Listener { .. } => Kind::Listener,
-            Self::Pgs => Kind::Pgs,
-            Self::UiControl { .. } => Kind::UiControl,
-            Self::UiControls { .. } => Kind::UiControls,
-            Self::UiUpdate { .. } => Kind::UiUpdate,
-            Self::AsyncComplete => Kind::AsyncComplete,
+        impl Kind {
+            /// The measured callback-type number scripts read (probes/callback_constants.lua).
+            #[must_use]
+            pub const fn callback_type(self) -> u8 {
+                match self {
+                    $( Self::$Variant => $cb_type, )*
+                }
+            }
         }
-    }
 
-    /// The callback-type number for this context.
-    #[must_use]
-    pub const fn callback_type(self) -> u8 {
-        self.kind().callback_type()
-    }
+        /// Typed callback identity and payload preserved across `wait(...)` on the
+        /// coroutine frame.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum CallbackContext {
+            $( $Variant $( { $( $field : $ty ),* } )?, )*
+        }
+
+        impl CallbackContext {
+            /// The callback's [`Kind`].
+            #[must_use]
+            pub const fn kind(self) -> Kind {
+                match self {
+                    $( define_callbacks!(@pat $Variant $( { $( $field : $ty ),* } )?) => Kind::$Variant, )*
+                }
+            }
+
+            /// The callback-type number for this context.
+            #[must_use]
+            pub const fn callback_type(self) -> u8 {
+                self.kind().callback_type()
+            }
+        }
+    };
+}
+
+define_callbacks! {
+    Init => 5,
+    PersistenceChanged => 14,
+    Note { event: NoteRef } => 1,
+    Release { event: NoteRef } => 2,
+    Controller { cc: u8 } => 3,
+    Rpn { address: u16, value: u16 } => 10,
+    Nrpn { address: u16, value: u16 } => 11,
+    PolyAt { key: u8 } => 4,
+    NoteController { cc: u8, note: u8, value: i32 } => kontra_vm::midi::CB_NOTE_CONTROLLER,
+    MidiIn { bytes: [u8; 4], id: i32 } => kontra_vm::midi::CB_MIDI_IN,
+    Listener { signal: u8 } => 12,
+    Pgs => 8,
+    UiControl { id: i32 } => 6,
+    UiControls { id: i32 } => 15,
+    UiUpdate { id: i32 } => 7,
+    AsyncComplete => 13,
 }
 
 /// Coroutine-frame metadata stored per active VM coroutine slot so `wait(...)`

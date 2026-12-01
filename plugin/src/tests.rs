@@ -2144,6 +2144,7 @@ fn dc_part(params: &KontraParams, source: &str) -> (kontra_stream::Store, String
     let engine = Engine::new(Arc::new(plan), store.client(), 48_000);
     let message = engine.last_message().to_owned();
     let part = Part {
+        editor_state: Default::default(),
         path: None,
         source: None,
         recall: kontra_engine::Recall::Restart,

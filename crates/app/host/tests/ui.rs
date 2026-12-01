@@ -642,6 +642,7 @@ fn binding_param_knob_drives_engine_directly_without_script_vm() {
     let engine = Engine::new(Arc::new(plan), store.client(), 48_000);
     let (mut rack, mut audio) = Rack::new(48_000, store, 512);
     let part = Part {
+        editor_state: Default::default(),
         path: None,
         source: None,
         recall: kontra_engine::Recall::Restart,

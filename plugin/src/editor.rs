@@ -74,6 +74,8 @@ struct PartView {
     diag_visible: Arc<Vec<String>>,
     /// Developer-only (`Impact::Latent`) diagnostics hidden behind Developer toggle.
     diag_latent: Arc<Vec<String>>,
+    /// Live Editor Mode snapshot projected from `Rack::editor_snapshot`.
+    editor: Option<kontra_protocol::edit::EditorSnapshot>,
 }
 
 impl PartView {
@@ -444,6 +446,7 @@ impl Snapshot {
                     needs,
                     diag_visible,
                     diag_latent,
+                    editor: rack.editor_snapshot(slot),
                 })
             })
             .collect();
@@ -503,6 +506,7 @@ impl Snapshot {
                     p.preset,
                     p.modified,
                     mix,
+                    p.editor.clone(),
                 )
             })
             .collect();
@@ -674,6 +678,7 @@ impl Snapshot {
                 tab,
                 look,
                 sounds,
+                editor: p.editor.clone(),
                 ..Part::default()
             }
         });
@@ -1525,6 +1530,29 @@ pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
             }
             // The browser's part actions name the rack slot, not the row.
             let row = |n: usize| slots.get(n).copied();
+            if matches!(
+                action,
+                Action::Edit { .. }
+                    | Action::Undo(_)
+                    | Action::Redo(_)
+                    | Action::ToggleAB(_)
+                    | Action::SaveDelta(_)
+            ) {
+                let req = match action {
+                    Action::Edit { part, tx_id, op } => {
+                        row(part).map(|part| Request::Edit { part, tx_id, op })
+                    }
+                    Action::Undo(part) => row(part).map(Request::UndoEdit),
+                    Action::Redo(part) => row(part).map(Request::RedoEdit),
+                    Action::ToggleAB(part) => row(part).map(Request::ToggleAb),
+                    Action::SaveDelta(part) => row(part).map(Request::SaveDelta),
+                    _ => None,
+                };
+                if let Some(req) = req {
+                    p.shared.request(req);
+                }
+                continue;
+            }
             let slotted = match action {
                 Action::Switch { part, preset } => {
                     row(part).map(|part| Action::Switch { part, preset })
@@ -1971,6 +1999,7 @@ mod tests {
     #[test]
     fn a_drag_never_springs_back_to_an_older_copy() {
         let part = |gain: f32| PartView {
+            editor: None,
             slot: 0,
             generation: 1,
             path: None,
@@ -2030,6 +2059,7 @@ mod tests {
     /// Rack slot 2 at load 7, its interface at `revision` and audio-acknowledged `applied_seq`.
     fn slot_two(revision: u64, applied_seq: u64) -> Vec<PartView> {
         vec![PartView {
+            editor: None,
             slot: 2,
             generation: 7,
             path: None,
@@ -2288,6 +2318,7 @@ mod tests {
                 },
             ));
             PartView {
+                editor: None,
                 slot,
                 generation,
                 path: None,

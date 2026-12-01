@@ -58,6 +58,7 @@ fn plan_of(store: &mut Store, level: f32) -> Plan {
 
 fn part(name: &str) -> Part {
     Part {
+        editor_state: Default::default(),
         path: None,
         source: None,
         recall: kontra_engine::Recall::Restart,

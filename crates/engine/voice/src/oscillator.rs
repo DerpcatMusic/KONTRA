@@ -1,10 +1,4 @@
-//! Zero-allocation real-time polyBLEP synth oscillator for [`kontra_voice::Voice`]
-//! (IR vNext Phase 3).
-//!
-//! Uses the same [`OSC_PERIOD`] convention as [`crate::wavetable::PERIOD`] so the
-//! engine's standard pitch step (`step = freq_hz / sample_rate * OSC_PERIOD`) drives
-//! keytracking, pitch bend, glide, vibrato LFOs, and MIDI 2.0 per-note tuning
-//! identically to samples and wavetables.
+//! Zero-allocation real-time polyBLEP synth oscillator for [`kontra_voice::Voice`].
 
 use std::f32::consts::TAU;
 
@@ -15,17 +9,10 @@ pub const OSC_PERIOD: f64 = 64.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum OscWave {
     Sine,
-    /// Band-limited falling sawtooth (`1 -> -1`).
     Saw,
-    /// Band-limited rising sawtooth (`-1 -> 1`).
     Ramp,
-    /// Band-limited pulse wave with duty cycle `width` in `(0.01..=0.99)`.
-    Square {
-        width: f32,
-    },
-    /// Integrated band-limited triangle wave.
+    Square { width: f32 },
     Triangle,
-    /// Deterministic white noise generator (xorshift64).
     Noise,
 }
 
@@ -33,12 +20,59 @@ pub enum OscWave {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Oscillator {
     pub wave: OscWave,
-    /// Current phase in `[0.0, 1.0)`.
     pub phase: f64,
-    /// Leaky integrator state for band-limited triangle synthesis.
     tri_state: f32,
-    /// Deterministic PRNG state for [`OscWave::Noise`].
     seed: u64,
+}
+
+#[inline(always)]
+fn render_loop(
+    phase: &mut f64,
+    step_at: impl Fn(u64) -> f64,
+    out: &mut [[f32; 2]],
+    mut sample_at: impl FnMut(f32, f32) -> f32,
+) {
+    const INV_PERIOD: f64 = 1.0 / OSC_PERIOD;
+    let mut p = *phase;
+    for (i, frame) in out.iter_mut().enumerate() {
+        let dt = (step_at(i as u64) * INV_PERIOD).clamp(0.0, 0.49);
+        let s = sample_at(p as f32, dt as f32);
+        *frame = [s, s];
+        p += dt;
+        if p >= 1.0 {
+            p -= 1.0;
+        }
+    }
+    *phase = p;
+}
+
+#[inline(always)]
+fn poly_blep_inv(t: f32, dt: f32, inv_dt: f32) -> f32 {
+    if t < dt {
+        let x = t * inv_dt;
+        x + x - x * x - 1.0
+    } else if t > 1.0 - dt {
+        let x = (t - 1.0) * inv_dt;
+        x * x + x + x + 1.0
+    } else {
+        0.0
+    }
+}
+
+#[inline(always)]
+fn pulse_blep_inv(t: f32, dt: f32, inv_dt: f32, w: f32) -> f32 {
+    let mut v = if t < w { 1.0 } else { -1.0 };
+    v += poly_blep_inv(t, dt, inv_dt);
+    let tw = if t >= w { t - w } else { t - w + 1.0 };
+    v - poly_blep_inv(tw, dt, inv_dt)
+}
+
+#[inline(always)]
+fn pulse_blep(t: f32, dt: f32, w: f32) -> f32 {
+    let mut v = if t < w { 1.0 } else { -1.0 };
+    v += poly_blep(t, dt);
+    let tw = if t >= w { t - w } else { t - w + 1.0 };
+    v - poly_blep(tw, dt)
 }
 
 impl Oscillator {
@@ -50,8 +84,6 @@ impl Oscillator {
         } else {
             0.0
         };
-        // Seed mixes the starting phase so voices don't start identically if phase varies,
-        // while staying nonzero for xorshift64.
         let seed = 0x9E37_79B9_7F4A_7C15_u64 ^ p.to_bits().rotate_left(17) | 1;
         Self {
             wave,
@@ -61,113 +93,127 @@ impl Oscillator {
         }
     }
 
-    /// Renders `out.len()` stereo frames using per-frame voice step `step_at(i)`.
-    pub fn render(&mut self, step_at: impl Fn(u64) -> f64, out: &mut [[f32; 2]]) {
+    /// Fast constant-step renderer dispatched to 8-wide branchless AVX2+FMA
+    /// (Sine/Saw/Ramp) or hoisted-reciprocal constant-step loops (Square/Triangle/Noise).
+    #[inline]
+    pub fn render_const(&mut self, step: f64, out: &mut [[f32; 2]]) {
         const INV_PERIOD: f64 = 1.0 / OSC_PERIOD;
-        let mut phase = self.phase;
+        let dt = (step * INV_PERIOD).clamp(0.0, 0.49);
         match self.wave {
             OscWave::Sine => {
-                for (i, frame) in out.iter_mut().enumerate() {
-                    let dt = (step_at(i as u64) * INV_PERIOD).clamp(0.0, 0.49);
-                    let sample = fast_sin_unit(phase as f32);
-                    *frame = [sample, sample];
-                    phase += dt;
-                    if phase >= 1.0 {
-                        phase -= 1.0;
-                    }
-                }
-            }
-            OscWave::Ramp => {
-                for (i, frame) in out.iter_mut().enumerate() {
-                    let dt = (step_at(i as u64) * INV_PERIOD).clamp(0.0, 0.49);
-                    let t = phase as f32;
-                    let sample = (2.0 * t - 1.0) - poly_blep(t, dt as f32);
-                    *frame = [sample, sample];
-                    phase += dt;
-                    if phase >= 1.0 {
-                        phase -= 1.0;
-                    }
-                }
+                self.phase = kontra_dsp_core::simd::osc_sine_const(self.phase, dt, out)
             }
             OscWave::Saw => {
-                for (i, frame) in out.iter_mut().enumerate() {
-                    let dt = (step_at(i as u64) * INV_PERIOD).clamp(0.0, 0.49);
-                    let t = phase as f32;
-                    let sample = (1.0 - 2.0 * t) + poly_blep(t, dt as f32);
-                    *frame = [sample, sample];
-                    phase += dt;
-                    if phase >= 1.0 {
-                        phase -= 1.0;
-                    }
-                }
+                self.phase = kontra_dsp_core::simd::osc_saw_const(self.phase, dt, out, false)
+            }
+            OscWave::Ramp => {
+                self.phase = kontra_dsp_core::simd::osc_saw_const(self.phase, dt, out, true)
             }
             OscWave::Square { width } => {
                 let w = width.clamp(0.01, 0.99);
-                for (i, frame) in out.iter_mut().enumerate() {
-                    let dt = (step_at(i as u64) * INV_PERIOD).clamp(0.0, 0.49);
-                    let dt32 = dt as f32;
-                    let t = phase as f32;
-                    let mut v = if t < w { 1.0 } else { -1.0 };
-                    v += poly_blep(t, dt32);
-                    let tw = if t >= w { t - w } else { t - w + 1.0 };
-                    v -= poly_blep(tw, dt32);
-                    *frame = [v, v];
-                    phase += dt;
-                    if phase >= 1.0 {
-                        phase -= 1.0;
+                let dt32 = dt as f32;
+                let inv_dt = if dt32 > 0.0 { 1.0 / dt32 } else { 0.0 };
+                let mut p = self.phase;
+                for frame in out.iter_mut() {
+                    let s = if dt32 > 0.0 {
+                        pulse_blep_inv(p as f32, dt32, inv_dt, w)
+                    } else if (p as f32) < w {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    *frame = [s, s];
+                    p += dt;
+                    if p >= 1.0 {
+                        p -= 1.0;
                     }
                 }
+                self.phase = p;
             }
             OscWave::Triangle => {
+                let dt32 = dt as f32;
+                let inv_dt = if dt32 > 0.0 { 1.0 / dt32 } else { 0.0 };
+                let leak = (1.0 - dt32).clamp(0.95, 0.9999);
+                let scale = 4.0 * dt32;
+                let mut p = self.phase;
                 let mut tri = self.tri_state;
-                for (i, frame) in out.iter_mut().enumerate() {
-                    let dt = (step_at(i as u64) * INV_PERIOD).clamp(0.0, 0.49);
-                    let dt32 = dt as f32;
-                    let t = phase as f32;
-                    let mut sq = if t < 0.5 { 1.0 } else { -1.0 };
-                    sq += poly_blep(t, dt32);
-                    let tw = if t >= 0.5 { t - 0.5 } else { t + 0.5 };
-                    sq -= poly_blep(tw, dt32);
-                    let leak = (1.0 - dt32).clamp(0.95, 0.9999);
-                    tri = (tri * leak + 4.0 * dt32 * sq).clamp(-1.0, 1.0);
+                for frame in out.iter_mut() {
+                    let sq = if dt32 > 0.0 {
+                        pulse_blep_inv(p as f32, dt32, inv_dt, 0.5)
+                    } else if (p as f32) < 0.5 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    tri = (tri * leak + scale * sq).clamp(-1.0, 1.0);
                     *frame = [tri, tri];
-                    phase += dt;
-                    if phase >= 1.0 {
-                        phase -= 1.0;
+                    p += dt;
+                    if p >= 1.0 {
+                        p -= 1.0;
                     }
                 }
+                self.phase = p;
                 self.tri_state = tri;
             }
             OscWave::Noise => {
-                for (i, frame) in out.iter_mut().enumerate() {
-                    let dt = (step_at(i as u64) * INV_PERIOD).clamp(0.0, 0.49);
-                    let sample = self.next_noise();
-                    *frame = [sample, sample];
-                    phase += dt;
-                    if phase >= 1.0 {
-                        phase -= 1.0;
-                    }
+                let mut x = self.seed;
+                const SCALE: f32 = 2.0 / ((1u32 << 24) as f32);
+                for frame in out.iter_mut() {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let s = ((x >> 40) as f32) * SCALE - 1.0;
+                    *frame = [s, s];
                 }
+                self.seed = x;
+                self.phase = (self.phase + dt * out.len() as f64).rem_euclid(1.0);
             }
+        }
+    }
+
+    /// Renders `out.len()` stereo frames using per-frame voice step `step_at(i)`.
+    pub fn render(&mut self, step_at: impl Fn(u64) -> f64, out: &mut [[f32; 2]]) {
+        let mut phase = self.phase;
+        match self.wave {
+            OscWave::Sine => render_loop(&mut phase, step_at, out, |t, _| fast_sin_unit(t)),
+            OscWave::Ramp => render_loop(&mut phase, step_at, out, |t, dt| {
+                (2.0 * t - 1.0) - poly_blep(t, dt)
+            }),
+            OscWave::Saw => render_loop(&mut phase, step_at, out, |t, dt| {
+                (1.0 - 2.0 * t) + poly_blep(t, dt)
+            }),
+            OscWave::Square { width } => {
+                let w = width.clamp(0.01, 0.99);
+                render_loop(&mut phase, step_at, out, |t, dt| pulse_blep(t, dt, w));
+            }
+            OscWave::Triangle => {
+                let mut tri = self.tri_state;
+                render_loop(&mut phase, step_at, out, |t, dt| {
+                    let sq = pulse_blep(t, dt, 0.5);
+                    let leak = (1.0 - dt).clamp(0.95, 0.9999);
+                    tri = (tri * leak + 4.0 * dt * sq).clamp(-1.0, 1.0);
+                    tri
+                });
+                self.tri_state = tri;
+            }
+            OscWave::Noise => render_loop(&mut phase, step_at, out, |_, _| self.next_noise()),
         }
         self.phase = phase;
     }
 
-    #[inline]
+    #[inline(always)]
     fn next_noise(&mut self) -> f32 {
         let mut x = self.seed;
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
         self.seed = x;
-        // Map top 24 bits to [-1.0, 1.0].
         let unit = ((x >> 40) as f32) * (1.0 / ((1u32 << 24) as f32));
         unit * 2.0 - 1.0
     }
 }
 
 /// Quarter-wave Estrin polynomial for `sin(2*pi*t)` with `t in [0, 1)`.
-/// Max absolute error `< 3e-7` (`> 130 dB` SFDR).
 #[inline(always)]
 fn fast_sin_unit(t: f32) -> f32 {
     let mut u = if t >= 0.5 { t - 1.0 } else { t };
@@ -186,7 +232,7 @@ fn fast_sin_unit(t: f32) -> f32 {
 }
 
 /// Second-order polynomial band-limited step residual around a discontinuity at `t = 0`.
-#[inline]
+#[inline(always)]
 fn poly_blep(t: f32, dt: f32) -> f32 {
     if dt <= 0.0 {
         return 0.0;
