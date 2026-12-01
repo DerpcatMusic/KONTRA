@@ -36,8 +36,8 @@ pub struct KitPosition {
     pub name: String,
     pub drum: String,
     pub close: Vec<String>,
-    /// Velocity layers kept (`laylims` / `laylim`, first value).
-    pub laylim: Option<u32>,
+    /// Takes kept per layer, soft/main/hard (the preset's `laylims`).
+    pub laylim: Option<Vec<i32>>,
     /// Mics it sounds in, when the preset says.
     pub usage: Option<Usage>,
 }
@@ -116,7 +116,7 @@ struct Filled<'a> {
     /// The preset's own pad laws.
     pads: Vec<(String, PadLaws)>,
     aliases: Vec<(String, Vec<u16>)>,
-    laylim: Option<u32>,
+    laylim: Option<Vec<i32>>,
 }
 
 /// Builds the kit `preset` plays from `lib`.
@@ -171,7 +171,7 @@ pub fn build(lib: &LibraryConf, preset: &Preset) -> Kit {
             .laylims
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(pos))
-            .and_then(|(_, v)| v.first().copied());
+            .map(|(_, v)| v.clone());
         filled.push(Filled {
             position: p,
             drum: d.id.clone(),
@@ -193,7 +193,7 @@ pub fn build(lib: &LibraryConf, preset: &Preset) -> Kit {
         let Some((drum, tool)) = &b.drum else {
             continue;
         };
-        let laylim = b.laylims.iter().find_map(|(_, v)| v.first().copied());
+        let laylim = b.laylims.first().map(|(_, v)| v.clone());
         let mut aliases = lib.padconf.aliases.clone();
         aliases.retain(|(pad, _)| !b.aliases.iter().any(|(p, _)| p == pad));
         aliases.extend(b.aliases.iter().cloned());

@@ -1,16 +1,22 @@
-//! Kit + takes → [`ir::Instrument`] (plan step 4).
+//! Kit + takes → [`ir::Instrument`] (plan step 4; laws B9–B17 of
+//! `docs/specs/toontrack-format.md`).
 //!
-//! - One bus per mic channel (a stereo pair is one bus), with the preset's
-//!   channel level, pan and polarity; channels routed to an SD bus (`route
-//!   16 + n`) send to a bus for it.
-//! - One group per (pad, mic) the pad sounds in, on that mic's bus. Its
-//!   zones are the pad's velocity layers × round-robin slots; every mic group
-//!   of a pad has the same zones and the same `Cycle` rule, so they step in
-//!   lockstep and draw the same take (round robin is per pad, across all its
-//!   notes).
-//! - Bleed (a pad in another position's close mic) takes the channel's
-//!   `leakvol`; a `nobleed` channel gets none. `leakvolume` sets a pad's
-//!   level per mic.
+//! - One bus per mic channel (a stereo pair is one bus) with the preset's
+//!   level, pan, polarity and effect slots ([`crate::fx`]); SD bus pairs a
+//!   route or send reaches become buses fed by bus sends.
+//! - One group per (pad, mic, layer) the pad sounds in, on that mic's bus.
+//!   Layers are soft, main or hard ([`laws::regions`]), capped by `laylim`,
+//!   and answer the velocities of the knee table ([`laws::spans`]). A
+//!   layer's zones are its takes; the layer cycles them in turn or at random
+//!   without repeating (`cycle H`). Every mic group of a layer has the same
+//!   zones and rule, so a hit draws the same take in every mic.
+//! - `velvol` pads scale level by velocity through a per-layer table
+//!   ([`laws::velocity_gain`]).
+//! - Bleed: a pad in a mic that is not its own takes the channel's
+//!   `leakvol`, and starts no voice there when that is 0 (`nobleed`);
+//!   `leakvolume` sets a pad's level per mic, `phasemic` flips it.
+//! - Fades: a note-off fades the pad's hits linearly over `fadetime`
+//!   (longer in ambience mics), `fadestart 1` cuts each hit to it.
 //! - Chokes from the padconf's groups ([`crate::chokes`]), `maxpoly` as group
 //!   polyphony, hi-hat (and other) controller distributions as
 //!   `StartRule::Controller` groups on the trigger pad's notes.
@@ -24,21 +30,17 @@ use kontra_ir as ir;
 
 use crate::bank::{Bank, Head, Take};
 use crate::chokes;
-use crate::config::{Channel, PadLaws, Usage};
+use crate::config::{Channel, PadLaws, Route, Usage};
+use crate::fx;
 use crate::kit::{Kit, KitPad};
 use crate::laws;
-use crate::stats::{StatLayer, Stats};
+use crate::stats::{StatLayer, StatTake, Stats};
 
 /// The MIDI controller a Toontrack hi-hat controller input plays on.
 /// Reading: presets write `CC1` for SD's first controller input, which the
 /// e-drum standard and EZdrummer put on CC 4 (hi-hat pedal).
 // verify vs RE facts: controller input → MIDI CC.
 pub const HAT_CC: u8 = 4;
-
-/// Extra level span `velvol 1` gives across velocity, dB (velocity also picks
-/// the layer, so this only smooths within and between layers).
-// verify vs RE facts: velvol depth.
-pub const VELVOL_DB: f32 = 10.0;
 
 /// Voices the instrument may sound at once.
 pub const VOICES: u16 = 512;
@@ -198,122 +200,189 @@ impl<'a> Builder<'a, '_> {
             leakvol: 1.0,
             route: None,
             effects: Vec::new(),
+            sends: Vec::new(),
             other: Vec::new(),
         })
     }
 
     fn buses(&mut self) {
         let solo = self.kit.mixer.channels.iter().any(|c| c.solo);
-        let mut routes: Vec<(usize, i32)> = Vec::new();
+        let mut feeds: Vec<(usize, Channel)> = Vec::new();
         for name in self.mics.clone() {
             let left = self.channel(&name);
             let right = self.channel(&format!("{name}R"));
             let mut bus = ir::Bus::new(name.clone());
             if let Some(l) = &left {
-                let (volume, pan) = match &right {
-                    // A stereo pair: the mean level, and the balance its pans leave.
-                    Some(r) => ((l.volume + r.volume) / 2.0, (l.pan + r.pan) - 1.0),
-                    None => (l.volume, l.pan * 2.0 - 1.0),
-                };
-                bus.volume_db = laws::db(volume);
-                bus.pan = pan.clamp(-1.0, 1.0) as f32;
-                if l.phasereverse {
-                    bus.inserts.push(Some(ir::Effect {
-                        kind: ir::EffectKind::Invert {
-                            phase: true,
-                            swap: false,
-                        },
-                        bypass: false,
-                        output: 1.0,
-                        dry: 0.0,
-                    }));
-                }
+                self.strip(&mut bus, l, right.as_ref());
                 if l.mute || (solo && !l.solo) {
                     self.muted.insert(name.clone());
                 }
-                if let Some(r) = l.route {
-                    routes.push((self.inst.buses.len(), r));
-                }
-                self.report_channel(l);
+                feeds.push((self.inst.buses.len(), l.clone()));
             }
             self.bus_of.insert(name, self.inst.buses.len());
             self.inst.buses.push(bus);
         }
-        self.sd_busses(&routes);
+        self.sd_busses(&feeds);
     }
 
-    /// Channels routed to SD busses (`route 16 + n`) feed a bus for each.
-    fn sd_busses(&mut self, routes: &[(usize, i32)]) {
-        let mut made: BTreeMap<u32, usize> = BTreeMap::new();
-        for &(from, route) in routes {
-            let Some(n) = route.checked_sub(16).and_then(|n| u32::try_from(n).ok()) else {
-                if route > 0 {
-                    self.notes.add(
-                        ir::Impact::Latent,
-                        "mic channel to a separate output",
-                        format!("output {route} plays on the main output (G3)"),
-                    );
-                }
+    /// A channel's level, pan, effects and polarity on `bus`; `right` is
+    /// the other half of a stereo pair (its mean level, the balance the two
+    /// pans leave).
+    fn strip(&mut self, bus: &mut ir::Bus, l: &Channel, right: Option<&Channel>) {
+        let (volume, pan) = match right {
+            Some(r) => ((l.volume + r.volume) / 2.0, (l.pan + r.pan) - 1.0),
+            None => (l.volume, l.pan * 2.0 - 1.0),
+        };
+        bus.volume_db = laws::db(volume);
+        bus.pan = pan.clamp(-1.0, 1.0) as f32;
+        for slot in &l.effects {
+            let Some((effect, note)) = fx::effect(slot) else {
                 continue;
             };
-            let to = match made.get(&n) {
-                Some(&to) => to,
-                None => {
-                    let ch = self
-                        .kit
-                        .mixer
-                        .busses
-                        .iter()
-                        .find(|(i, _)| *i == n)
-                        .map(|(_, c)| c.clone());
-                    let mut bus = ir::Bus::new(format!("Bus {}", n + 1));
-                    if let Some(c) = &ch {
-                        bus.volume_db = laws::db(c.volume);
-                        bus.pan = laws::pan(c.pan);
-                        bus.to_main = c.route.is_none_or(|r| r >= 0);
-                        if c.mute {
-                            bus.volume_db = -144.0;
-                        }
-                        self.report_channel(c);
-                    }
-                    let to = self.inst.buses.len();
-                    self.inst.buses.push(bus);
-                    made.insert(n, to);
-                    to
-                }
-            };
-            if let Some(src) = self.inst.buses.get_mut(from) {
-                src.to_main = false;
-                src.sends.push(ir::BusSend {
-                    bus: to,
-                    level: 1.0,
-                    post_fader: true,
-                });
+            let at = usize::try_from(slot.slot).unwrap_or(usize::MAX).min(63);
+            if bus.inserts.len() <= at {
+                bus.inserts.resize(at + 1, None);
+            }
+            let placeholder = matches!(
+                effect.kind,
+                ir::EffectKind::Other | ir::EffectKind::OtherWet
+            );
+            if let Some(slot) = bus.inserts.get_mut(at) {
+                *slot = Some(effect);
+            }
+            if let Some(note) = note {
+                let impact = if placeholder {
+                    ir::Impact::Audible
+                } else {
+                    ir::Impact::Cosmetic
+                };
+                self.notes.add(
+                    impact,
+                    if placeholder {
+                        "mixer effect placeholder"
+                    } else {
+                        "mixer effect approximated"
+                    },
+                    format!("{}: {note}", l.name),
+                );
             }
         }
-    }
-
-    fn report_channel(&mut self, ch: &Channel) {
-        for e in &ch.effects {
-            self.notes.add(
-                ir::Impact::Audible,
-                "mixer effect not carried",
-                format!("{}: effect {}", ch.name, e.id),
-            );
+        if l.phasereverse {
+            bus.inserts.push(Some(ir::Effect {
+                kind: ir::EffectKind::Invert {
+                    phase: true,
+                    swap: false,
+                },
+                bypass: false,
+                output: 1.0,
+                dry: 0.0,
+            }));
         }
-        for o in &ch.other {
+        for o in &l.other {
             if o.key() != "xtrafade" {
                 self.notes.add(
                     ir::Impact::Audible,
                     &format!("mixer {} not carried", o.key()),
-                    &ch.name,
+                    &l.name,
+                );
+            }
+        }
+    }
+
+    /// SD buses (B17) come in mono halves, `2p` left and `2p + 1` right, and
+    /// a route or send names pair `p` (`route buss p`, older `route 16 + p`,
+    /// `send p`). Each pair a route or send reaches becomes one bus, in pair
+    /// order; `feeds` are the mic buses and their channels.
+    fn sd_busses(&mut self, feeds: &[(usize, Channel)]) {
+        let busses = &self.kit.mixer.busses;
+        let half = |n: u32| busses.iter().find(|(i, _)| *i == n).map(|(_, c)| c.clone());
+        // Pairs reached, transitively through the pairs' own routes and sends.
+        let mut reached: BTreeSet<u32> = BTreeSet::new();
+        let mut stack: Vec<u32> = feeds.iter().flat_map(|(_, c)| targets(c)).collect();
+        while let Some(p) = stack.pop() {
+            if reached.insert(p)
+                && let Some(c) = half(2 * p)
+            {
+                stack.extend(targets(&c));
+            }
+        }
+        let mut made: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut pair_feeds: Vec<(usize, Channel)> = Vec::new();
+        for &p in &reached {
+            let left = half(2 * p);
+            let right = half(2 * p + 1);
+            let mut bus = ir::Bus::new(format!("Bus {}", p + 1));
+            if let Some(l) = &left {
+                self.strip(&mut bus, l, right.as_ref());
+                if l.mute {
+                    bus.volume_db = -144.0;
+                }
+                pair_feeds.push((self.inst.buses.len(), l.clone()));
+            }
+            made.insert(p, self.inst.buses.len());
+            self.inst.buses.push(bus);
+        }
+        for (from, ch) in feeds.iter().chain(&pair_feeds) {
+            self.route(*from, ch, &made);
+        }
+    }
+
+    /// `ch`'s route and sends from bus `from` onto the pair buses `made`.
+    fn route(&mut self, from: usize, ch: &Channel, made: &BTreeMap<u32, usize>) {
+        let mut sends: Vec<ir::BusSend> = Vec::new();
+        let mut to_main = true;
+        match ch.route {
+            Some(r) if r.buss().is_some() => {
+                to_main = false;
+                if let Some(&to) = r.buss().and_then(|n| made.get(&n)) {
+                    sends.push(ir::BusSend {
+                        bus: to,
+                        level: 1.0,
+                        post_fader: true,
+                    });
+                }
+            }
+            Some(r) => match r.output() {
+                Some(n) if n < 0 => to_main = false,
+                Some(n) if n > 0 => self.notes.add(
+                    ir::Impact::Latent,
+                    "mic channel to a separate output",
+                    format!("{}: output {n} plays on the main output (G3)", ch.name),
+                ),
+                _ => {}
+            },
+            None => {}
+        }
+        for s in ch.sends.iter().filter(|s| s.active && !s.blocked) {
+            if let Some(&to) = made.get(&s.pair) {
+                sends.push(ir::BusSend {
+                    bus: to,
+                    level: s.volume as f32,
+                    post_fader: !s.pre_fader,
+                });
+            }
+        }
+        let Some(src) = self.inst.buses.get_mut(from) else {
+            return;
+        };
+        src.to_main = to_main;
+        for send in sends {
+            if send.bus > from {
+                src.sends.push(send);
+            } else {
+                self.notes.add(
+                    ir::Impact::Audible,
+                    "mixer send to an earlier bus",
+                    format!("{} → bus {}", ch.name, send.bus),
                 );
             }
         }
     }
 
     /// The groups of `pad` on `keys`, sounding `sound`'s takes; `extra` is a
-    /// further start rule (a controller range).
+    /// further start rule (a controller range). One group per (mic, layer):
+    /// each layer cycles its own takes (B12), every mic of a layer in
+    /// lockstep.
     fn pad(&mut self, pad: &KitPad, sound: &KitPad, keys: &[u8], extra: Option<ir::StartRule>) {
         if keys.is_empty() {
             self.notes
@@ -321,7 +390,7 @@ impl<'a> Builder<'a, '_> {
             return;
         }
         let (kit, src) = (self.kit, self.sound);
-        let Some((hit, layers)) = layers_of(src, kit, self.notes, sound) else {
+        let Some((hit, mut layers)) = layers_of(src, kit, self.notes, sound) else {
             self.notes.add(
                 ir::Impact::Broken,
                 "pad without takes",
@@ -329,33 +398,58 @@ impl<'a> Builder<'a, '_> {
             );
             return;
         };
-        let laws = &sound.laws;
+        let law = &sound.laws;
         let position = kit.positions.get(sound.position);
-        // Layers softest first; a layer's loudness is its takes' mean intensity.
-        let mut ordered: Vec<(f32, &StatLayer)> = layers
+        // Layers in letter order, softest first (B10).
+        layers.sort_by_key(|l| l.layer);
+        let letters: Vec<u8> = layers.iter().map(|l| l.layer).collect();
+        let regions = laws::regions(&letters);
+        let kit_cap = position.and_then(|p| p.laylim.as_deref());
+        let kept: Vec<Layer<'_>> = layers
             .iter()
-            .map(|l| {
-                let sum: f32 = l.takes.iter().map(|t| t.intensity).sum();
-                (sum / l.takes.len() as f32, *l)
+            .zip(&regions)
+            .filter_map(|(l, &region)| {
+                let mut takes: Vec<&StatTake> = l.takes.iter().collect();
+                takes.sort_by_key(|t| t.rr);
+                if let Some(cap) = laws::cap(law.laylim.as_deref(), kit_cap, region) {
+                    takes.truncate(cap);
+                }
+                (!takes.is_empty()).then_some(Layer {
+                    letter: l.layer,
+                    region,
+                    takes,
+                })
             })
             .collect();
-        ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let limit = position
-            .and_then(|p| p.laylim)
-            .or_else(|| laws.laylim.as_ref().and_then(|l| l.first().copied()));
-        let kept: Vec<(f32, &StatLayer)> = laws::pick_layers(ordered.len(), limit)
-            .into_iter()
-            .filter_map(|i| ordered.get(i).copied())
-            .collect();
-        let knee = laws.velocityknee.unwrap_or_default();
-        let knee = laws::knee(knee.low, knee.high, laws.softlev);
-        let ranges = laws::velocity_ranges(kept.len(), knee, laws.curve.as_deref());
-        let slots = kept
+        if kept.is_empty() {
+            self.notes.add(
+                ir::Impact::Latent,
+                "pad unloaded by its layer limits",
+                &pad.name,
+            );
+            return;
+        }
+        let kept_regions: Vec<laws::Region> = kept.iter().map(|l| l.region).collect();
+        let knee = law.velocityknee.unwrap_or_default();
+        let knee = laws::knee(knee.low, knee.high, law.softlev);
+        let spans = laws::spans(&kept_regions, knee);
+        let ranges = laws::velocity_ranges(&spans, law.curve.as_deref());
+        let levels: Vec<f64> = kept
             .iter()
-            .map(|k| k.1.takes.len())
-            .max()
-            .unwrap_or(1)
-            .min(255);
+            .map(|l| l.takes.first().map_or(0.0, |t| f64::from(t.intensity)))
+            .collect();
+        let pick = laws::Pick::read(&law.cycle, law.random, law.alternate);
+        let gain = law.velvol.is_some_and(|v| v != 0.0).then(|| laws::VelGain {
+            cutoff: law.velocitycutoff,
+            soft: law.velvolsoft.unwrap_or(true),
+            normalized: law.normalized,
+            knee_width: f64::from(knee.1) - f64::from(knee.0) + 1.0,
+            k: if kept_regions.contains(&laws::Region::Main) {
+                laws::SOFT_K
+            } else {
+                4.0
+            },
+        });
         let mics = src.takes_of(&hit);
         let name = if pad.name == sound.name {
             pad.name.clone()
@@ -364,7 +458,7 @@ impl<'a> Builder<'a, '_> {
         };
         let usage = self.usage(pad, sound);
         let voice_group = self.chokes.of_pad.get(&sound.name).copied();
-        self.report_laws(sound);
+        self.report_laws(sound, pick);
         for mt in &mics {
             let Some(&bus) = self.bus_of.get(mt.mic) else {
                 continue;
@@ -372,22 +466,59 @@ impl<'a> Builder<'a, '_> {
             if !usage.contains(mt.mic) {
                 continue;
             }
-            let Some(level) = self.mic_level(sound, mt.mic) else {
+            let Some(mic) = self.mic_level(sound, mt.mic) else {
                 continue;
             };
-            let mut group = self.group(&name, mt.mic, laws, bus, level, voice_group, extra.clone());
-            for ((_, layer), velocities) in kept.iter().zip(&ranges) {
-                let Some(velocities) = velocities else {
+            for (li, layer) in kept.iter().enumerate() {
+                let Some(velocities) = ranges.get(li).cloned().flatten() else {
                     continue;
                 };
-                for slot in 0..slots {
-                    let Some(stat) = layer.takes.get(slot % layer.takes.len()) else {
-                        continue;
-                    };
+                let mut group = self.group(
+                    &format!("{name} {} {}", mt.mic, char::from(layer.letter)),
+                    law,
+                    bus,
+                    &mic,
+                    voice_group,
+                    extra.clone(),
+                    pick,
+                );
+                if let Some(g) = gain {
+                    let curve = law.curve.as_deref();
+                    let table: Vec<f64> = (0..=127u8)
+                        .map(|v| {
+                            let v = v.clamp(*velocities.start(), *velocities.end());
+                            laws::velocity_gain(laws::shaped(v, curve), li, &spans, &levels, g)
+                        })
+                        .collect();
+                    let top = table.iter().copied().fold(0.0f64, f64::max);
+                    if top > 0.0 {
+                        group.volume_db += laws::db(top);
+                        group.shapers.push(ir::Transfer {
+                            source: ir::Source::Velocity,
+                            table: table.iter().map(|g| (g / top) as f32).collect(),
+                            smooth_s: 0.0,
+                            stepped: false,
+                        });
+                        group.mods.push(ir::Mod {
+                            name: "velvol".into(),
+                            slot: 0,
+                            target: 0,
+                            bypass: false,
+                            route: ir::ModRoute::new(
+                                ir::Source::Shaped(0),
+                                ir::ParamAddr::Volume,
+                                1.0,
+                            )
+                            .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 })),
+                        });
+                    }
+                }
+                let slots = if pick.cycle { layer.takes.len() } else { 1 };
+                for (slot, stat) in layer.takes.iter().take(slots).enumerate() {
                     let Some(take) = mt
                         .takes
                         .iter()
-                        .find(|t| t.layer == layer.layer && t.rr == stat.rr)
+                        .find(|t| t.layer == layer.letter && t.rr == stat.rr)
                     else {
                         continue;
                     };
@@ -420,9 +551,9 @@ impl<'a> Builder<'a, '_> {
                         self.next_zone += 1;
                     }
                 }
-            }
-            if !group.zones.is_empty() {
-                self.inst.groups.push(group);
+                if !group.zones.is_empty() {
+                    self.inst.groups.push(group);
+                }
             }
         }
     }
@@ -435,6 +566,7 @@ impl<'a> Builder<'a, '_> {
         let usage = position.and_then(|p| p.usage.clone()).unwrap_or_else(|| {
             let mut mics: Vec<String> = sound.laws.usemic.clone().unwrap_or_default();
             mics.extend(position.map(|p| p.close.clone()).unwrap_or_default());
+            mics.extend(sound.laws.closemic.clone().unwrap_or_default());
             mics.extend(pad.laws.usemic.clone().unwrap_or_default());
             Usage {
                 all_but: false,
@@ -448,24 +580,39 @@ impl<'a> Builder<'a, '_> {
             .collect()
     }
 
-    /// The pad's level in `mic`, linear; `None` when it does not sound there.
-    fn mic_level(&self, pad: &KitPad, mic: &str) -> Option<f64> {
+    /// How `pad` sounds in `mic` (B13); `None` when it starts no voice
+    /// there: a muted mic, or bleed (a mic that is not the pad's own) on a
+    /// channel whose bleed is off (`nobleed`, `leakvol 0`).
+    fn mic_level(&self, pad: &KitPad, mic: &str) -> Option<MicLevel> {
         let position = self.kit.positions.get(pad.position)?;
-        let own = position.close.iter().any(|c| c == mic);
-        let bleed = !own && self.kit.close_mics.iter().any(|c| c == mic);
+        let names = |l: &Option<Vec<String>>| {
+            l.as_ref().is_some_and(|l| {
+                l.iter()
+                    .any(|m| m == mic || m.strip_suffix('R') == Some(mic))
+            })
+        };
+        if names(&pad.laws.mutemic) {
+            return None;
+        }
+        let close = position.close.iter().any(|c| c == mic) || names(&pad.laws.closemic);
         let mut level = pad.laws.pvolume.unwrap_or(1.0);
         if let Some((_, l)) = pad.laws.leakvolume.iter().find(|(m, _)| m == mic) {
             level *= l;
         }
-        if bleed {
-            // verify vs RE facts: bleed definition and leakvol scale.
+        if !close {
             let ch = self.channel(mic)?;
-            if ch.nobleed {
+            let bleed = if ch.nobleed { 0.0 } else { ch.leakvol };
+            if bleed <= 0.0 {
                 return None;
             }
-            level *= ch.leakvol;
+            level *= bleed;
         }
-        Some(level)
+        let ambient = self.kit.mics.iter().any(|m| m.name == mic && m.ambient);
+        Some(MicLevel {
+            gain: level,
+            invert: names(&pad.laws.phasemic),
+            ambient: ambient && !close,
+        })
     }
 
     #[expect(
@@ -474,57 +621,81 @@ impl<'a> Builder<'a, '_> {
     )]
     fn group(
         &self,
-        pad: &str,
-        mic: &str,
+        name: &str,
         laws: &PadLaws,
         bus: usize,
-        level: f64,
+        mic: &MicLevel,
         voice_group: Option<usize>,
         extra: Option<ir::StartRule>,
+        pick: laws::Pick,
     ) -> ir::Group {
-        // verify vs RE facts: note-off fade (fadestart) and steal fade.
-        let fades_at_off = laws.fadestart.is_some() && !laws.blocknoteoff;
         let mut envelope = ir::Envelope::GATE;
-        if fades_at_off {
-            envelope.release = laws.fadetime.unwrap_or(0.1) as f32;
+        let mut one_shot = true;
+        match fade(laws) {
+            Fade::None | Fade::Aftertouch(_) => {}
+            Fade::NoteOff(t) => {
+                envelope.release =
+                    laws::fade_seconds(t, laws.faderelaxtime, laws.fadexambient, mic.ambient)
+                        as f32;
+                envelope.release_shape = 0.0;
+                one_shot = false;
+            }
+            Fade::AtStart(t) => {
+                envelope.decay =
+                    laws::fade_seconds(t, laws.faderelaxtime, laws.fadexambient, mic.ambient)
+                        as f32;
+                envelope.decay_shape = 0.0;
+                envelope.sustain = 0.0;
+                envelope.one_shot = true;
+            }
         }
         let mut start = Vec::new();
         if let Some(rule) = extra {
             start.push((ir::Join::And, rule));
         }
-        start.push((
-            ir::Join::And,
-            ir::StartRule::Cycle {
-                random: laws.alternate != Some(true),
-            },
-        ));
-        let mut mods = Vec::new();
-        if let Some(v) = laws.velvol.filter(|v| *v > 0.0) {
-            mods.push(ir::Mod {
-                name: "velvol".into(),
-                slot: 0,
-                target: 0,
+        if pick.cycle {
+            start.push((
+                ir::Join::And,
+                ir::StartRule::Cycle {
+                    random: pick.random,
+                },
+            ));
+        }
+        let mut inserts = Vec::new();
+        if mic.invert {
+            inserts.push(Some(ir::Effect {
+                kind: ir::EffectKind::Invert {
+                    phase: true,
+                    swap: false,
+                },
                 bypass: false,
-                route: ir::ModRoute::new(ir::Source::Velocity, ir::ParamAddr::Volume, v as f32)
-                    .law(ir::RouteLaw::Gain(ir::Curve::Decibels(VELVOL_DB))),
-            });
+                output: 1.0,
+                dry: 0.0,
+            }));
         }
         ir::Group {
-            name: format!("{pad} {mic}"),
-            volume_db: laws::db(level),
+            name: name.to_owned(),
+            volume_db: laws::db(mic.gain),
             tune: laws
                 .pitch
                 .filter(|p| *p > 0.0)
                 .map_or(0.0, |p| 12.0 * p.log2()),
             keytrack: 0.0,
             envelope,
-            mods,
-            one_shot: !fades_at_off,
+            one_shot,
             start,
             polyphony: laws.maxpoly.filter(|p| *p > 0),
             bus,
-            muted: self.muted.contains(mic),
+            muted: self.muted.contains(
+                &self
+                    .inst
+                    .buses
+                    .get(bus)
+                    .map(|b| b.name.clone())
+                    .unwrap_or_default(),
+            ),
             voice_group,
+            inserts,
             ..ir::Group::DEFAULT
         }
     }
@@ -561,12 +732,24 @@ impl<'a> Builder<'a, '_> {
         Some(i)
     }
 
-    fn report_laws(&mut self, pad: &KitPad) {
+    fn report_laws(&mut self, pad: &KitPad, pick: laws::Pick) {
         for n in &pad.laws.uncarried {
             self.notes.ignored(&format!("pad.{}", n.key()), &pad.name);
         }
-        if pad.laws.semimax.is_some() {
-            self.notes.ignored("pad.semimax", &pad.name);
+        if pick.borrow {
+            // Needs a start rule on the time since the layer last played.
+            self.notes.add(
+                ir::Impact::Cosmetic,
+                "pad layer borrowing (cycle S) not carried",
+                &pad.name,
+            );
+        }
+        if let Fade::Aftertouch(_) = fade(&pad.laws) {
+            self.notes.add(
+                ir::Impact::Audible,
+                "pad aftertouch fade not carried (G1)",
+                &pad.name,
+            );
         }
     }
 
@@ -706,4 +889,63 @@ fn layers_of<'s>(
         at = next;
     }
     None
+}
+
+/// A kept layer of a hit: its letter, region and takes (lowest numbers first).
+struct Layer<'s> {
+    letter: u8,
+    region: laws::Region,
+    takes: Vec<&'s StatTake>,
+}
+
+/// How a pad sounds in one mic (B13).
+struct MicLevel {
+    /// Linear.
+    gain: f64,
+    /// `phasemic`: polarity flipped.
+    invert: bool,
+    /// An ambience mic the pad is not close in: fades run `fadexambient` longer.
+    ambient: bool,
+}
+
+/// What ends a pad's hits early (B14).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fade {
+    /// They ring out.
+    None,
+    /// A note-off fades them to silence over this many seconds.
+    NoteOff(f64),
+    /// Polyphonic aftertouch does (the cymbal grab).
+    Aftertouch(f64),
+    /// Each is cut to this length from its start (`fadestart 1`).
+    AtStart(f64),
+}
+
+/// A pad's fade: `fade 1` and a `fadetime` above 0 (reading: `fade`
+/// defaults off); then `fadestart 1` cuts at the start, otherwise the
+/// event is aftertouch with `blocknoteoff 1` and the note-off without.
+fn fade(laws: &PadLaws) -> Fade {
+    let t = laws.fadetime.unwrap_or(0.0);
+    if laws.fade.is_none_or(|f| f == 0.0) || t <= 0.0 {
+        return Fade::None;
+    }
+    if laws.fadestart.is_some_and(|f| f != 0.0) {
+        Fade::AtStart(t)
+    } else if laws.blocknoteoff {
+        Fade::Aftertouch(t)
+    } else {
+        Fade::NoteOff(t)
+    }
+}
+
+/// The bus pairs a channel's route and sends name.
+fn targets(ch: &Channel) -> Vec<u32> {
+    let mut out: Vec<u32> = ch.route.and_then(Route::buss).into_iter().collect();
+    out.extend(
+        ch.sends
+            .iter()
+            .filter(|s| s.active && !s.blocked)
+            .map(|s| s.pair),
+    );
+    out
 }

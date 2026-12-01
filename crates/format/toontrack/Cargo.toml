@@ -11,3 +11,4 @@ workspace = true
 [dependencies]
 kontra-format = { path = "../common" }
 kontra-ir = { path = "../../model/ir" }
+kontra-kontakt-effects = { path = "../kontakt-effects" }

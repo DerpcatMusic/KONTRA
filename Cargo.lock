@@ -1918,6 +1918,7 @@ version = "0.0.0"
 dependencies = [
  "kontra-format",
  "kontra-ir",
+ "kontra-kontakt-effects",
 ]
 
 [[package]]

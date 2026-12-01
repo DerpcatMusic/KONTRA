@@ -126,8 +126,47 @@ fn groups_of<'a>(inst: &'a ir::Instrument, pad: &str) -> Vec<&'a ir::Group> {
         .collect()
 }
 
+/// The (mic, layer letter) a group plays: its name is `pad mic layer`.
+fn mic_layer(g: &ir::Group) -> (String, u8) {
+    let mut parts = g.name.split(' ').skip(1);
+    let mic = parts.next().unwrap().to_owned();
+    let layer = parts.next().unwrap().as_bytes()[0];
+    (mic, layer)
+}
+
+/// The round robin (rr) of the take a zone plays, from its sample name
+/// `<hit>_<layer><rr> <mic>`.
+fn rr_of(inst: &ir::Instrument, hit: &str, z: &ir::Zone) -> u8 {
+    let n = &inst.samples[z.sample].name;
+    n[hit.len() + 2..]
+        .split(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// Loads the fixture kit with `pads` as the preset's pad laws and
+/// `mixer` added to its mixer.
+fn load_with(name: &str, pads: &str, mixer: &str) -> (PathBuf, ir::Instrument) {
+    let root = temp(name);
+    let lib = write_library(&root);
+    let preset = write_preset(
+        &lib,
+        "SL-TEST",
+        "\"Kick\" \"Kick\" \"Oh\" \"OhR\"\n\"Hats\" \"Oh\" \"OhR\"\n",
+    );
+    let text = std::fs::read_to_string(&preset)
+        .unwrap()
+        .replace("pad kickR {\nalternate\n}\n", pads)
+        .replace("mixer {\n", &format!("mixer {{\n{mixer}"));
+    std::fs::write(&preset, text).unwrap();
+    let inst = load(&preset, &[]).unwrap();
+    (root, inst)
+}
+
 #[test]
-fn every_pad_sounds_in_its_mics_with_layers_and_round_robins_from_soundstats() {
+fn every_pad_sounds_in_its_mics_one_group_per_layer_with_its_own_takes() {
     let root = temp("kit");
     let lib = write_library(&root);
     let preset = write_preset(
@@ -162,68 +201,66 @@ fn every_pad_sounds_in_its_mics_with_layers_and_round_robins_from_soundstats() {
             "hatsCL" => [42].into(),
             _ => [46].into(),
         };
-        let slots = layers.iter().map(|(_, r)| r.len()).max().unwrap();
-        // Layers by mean intensity, softest first: the oracle for velocity order.
-        let mut order: Vec<(f32, u8)> = layers
-            .iter()
-            .map(|(l, r)| (r.iter().sum::<f32>() / r.len() as f32, *l))
-            .collect();
-        order.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut shapes = Vec::new();
-        for g in groups_of(&inst, pad) {
-            assert_eq!(g.polyphony, Some(4));
-            assert!(g.one_shot);
-            assert_eq!(g.keytrack, 0.0);
-            let keys: BTreeSet<u8> = g.zones.iter().flat_map(|z| z.keys.clone()).collect();
-            assert_eq!(keys, notes, "{}", g.name);
-            // layers × slots zones; every pad's notes form one key run here.
-            assert_eq!(g.zones.len(), layers.len() * slots, "{}", g.name);
-            // Velocity: ranges tile 1..=127, louder layer higher.
-            let mut by_layer: BTreeMap<u8, (u8, u8)> = BTreeMap::new();
-            for z in &g.zones {
-                let name = &inst.samples[z.sample].name;
-                let layer = name.as_bytes()[hit.len() + 1];
-                let e = by_layer
+        let groups = groups_of(&inst, pad);
+        let mics: BTreeSet<String> = groups.iter().map(|g| mic_layer(g).0).collect();
+        // One group per (mic, layer).
+        assert_eq!(groups.len(), mics.len() * layers.len(), "{pad}");
+        let mut shapes: BTreeMap<u8, Vec<_>> = BTreeMap::new();
+        for mic in &mics {
+            let mut edges: Vec<(u8, u8, u8)> = Vec::new();
+            for g in groups.iter().filter(|g| mic_layer(g).0 == *mic) {
+                let layer = mic_layer(g).1;
+                let rrs = &layers.iter().find(|(l, _)| *l == layer).unwrap().1;
+                assert_eq!(g.polyphony, Some(4));
+                assert!(g.one_shot);
+                let keys: BTreeSet<u8> = g.zones.iter().flat_map(|z| z.keys.clone()).collect();
+                assert_eq!(keys, notes, "{}", g.name);
+                // Its zones are its own takes, each once, one per slot.
+                assert_eq!(g.zones.len(), rrs.len(), "{}", g.name);
+                let played: BTreeSet<u8> = g.zones.iter().map(|z| rr_of(&inst, hit, z)).collect();
+                assert_eq!(played.len(), rrs.len(), "{}", g.name);
+                let slots: BTreeSet<u16> = g.zones.iter().map(|z| z.slot).collect();
+                assert_eq!(slots.len(), rrs.len());
+                let v = &g.zones[0].velocities;
+                assert!(g.zones.iter().all(|z| z.velocities == *v));
+                edges.push((layer, *v.start(), *v.end()));
+                let mut shape: Vec<(u16, u8)> = g
+                    .zones
+                    .iter()
+                    .map(|z| (z.slot, rr_of(&inst, hit, z)))
+                    .collect();
+                shape.sort_unstable();
+                shapes
                     .entry(layer)
-                    .or_insert((*z.velocities.start(), *z.velocities.end()));
-                assert_eq!(*e, (*z.velocities.start(), *z.velocities.end()));
+                    .or_default()
+                    .push((g.start.clone(), v.clone(), shape));
             }
-            let edges: Vec<(u8, u8)> = order.iter().map(|(_, l)| by_layer[l]).collect();
-            assert_eq!(edges.first().unwrap().0, 1);
-            assert_eq!(edges.last().unwrap().1, 127);
+            // Layers tile 1..=127 in letter order (softest letter first).
+            edges.sort_unstable();
+            assert_eq!(edges.first().unwrap().1, 1, "{pad} {mic}");
+            assert_eq!(edges.last().unwrap().2, 127, "{pad} {mic}");
             for w in edges.windows(2) {
-                assert_eq!(w[0].1 + 1, w[1].0);
+                assert_eq!(w[0].2 + 1, w[1].1, "{pad} {mic}");
             }
-            // The (velocity, slot) → (layer, rr) shape every mic must share.
-            let mut shape: Vec<(u8, u16, String)> = g
-                .zones
-                .iter()
-                .map(|z| {
-                    let n = &inst.samples[z.sample].name;
-                    (
-                        *z.velocities.start(),
-                        z.slot,
-                        n[hit.len() + 1..hit.len() + 3].to_owned(),
-                    )
-                })
-                .collect();
-            shape.sort();
-            shapes.push((g.start.clone(), shape));
+            // From three layers the top is the hard layer: it answers only
+            // velocities from the knee's top (127 by default).
+            if layers.len() >= 3 {
+                assert_eq!(
+                    (edges.last().unwrap().1, edges.last().unwrap().2),
+                    (127, 127)
+                );
+            }
         }
-        // Round robin per pad: every mic group has the same zones and rule.
-        assert!(shapes.windows(2).all(|w| w[0] == w[1]), "{pad} mics differ");
-        // Each layer cycles through all its own round robins.
-        for (layer, rrs) in &layers {
-            let used: BTreeSet<String> = shapes[0]
-                .1
-                .iter()
-                .filter(|s| s.2.as_bytes()[0] == *layer)
-                .map(|s| s.2.clone())
-                .collect();
-            assert_eq!(used.len(), rrs.len(), "{pad} layer {}", char::from(*layer));
+        // Every mic of a layer draws in lockstep: same rule, range and slots.
+        for (layer, s) in &shapes {
+            assert!(
+                s.windows(2).all(|w| w[0] == w[1]),
+                "{pad} {}",
+                char::from(*layer)
+            );
         }
     }
-    // `alternate` → in turn; the default → at random.
+    // `alternate` → in turn; the default → at random without repeats.
     let rule = |pad: &str| groups_of(&inst, pad)[0].start.last().cloned();
     assert_eq!(
         rule("kickR"),
@@ -243,7 +280,11 @@ fn every_pad_sounds_in_its_mics_with_layers_and_round_robins_from_soundstats() {
         inst.voice_groups[o1].exclusive
     );
     assert!(inst.voice_groups[cl].exclusive.is_some());
-    assert_eq!(groups_of(&inst, "kickR")[0].voice_group, None);
+    assert!(
+        groups_of(&inst, "kickR")
+            .iter()
+            .all(|g| g.voice_group.is_none())
+    );
 
     // The trigger pad plays closed above the map threshold, open below, on CC 4.
     let trig: Vec<&ir::Group> = inst
@@ -262,6 +303,7 @@ fn every_pad_sounds_in_its_mics_with_layers_and_round_robins_from_soundstats() {
         })
         .collect();
     ranges.sort_by_key(|r| *r.1.start());
+    ranges.dedup();
     assert_eq!(
         ranges,
         [
@@ -293,6 +335,263 @@ fn every_pad_sounds_in_its_mics_with_layers_and_round_robins_from_soundstats() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// `velvol` (the library default here) scales level by velocity: per layer
+/// a table that never falls as velocity rises over the layer's own range
+/// and peaks at 1 (its peak is in the group level); `velvol 0` leaves level
+/// alone.
+#[test]
+fn velvol_scales_level_by_velocity_per_layer() {
+    let (root, inst) = load_with("velvol", "pad kickR {\n}\n", "");
+    for g in groups_of(&inst, "kickR") {
+        assert_eq!(g.shapers.len(), 1, "{}", g.name);
+        let t = &g.shapers[0].table;
+        let v = &g.zones[0].velocities;
+        let span: Vec<f32> = (*v.start()..=*v.end()).map(|i| t[usize::from(i)]).collect();
+        assert!(
+            span.windows(2).all(|w| w[0] <= w[1] + 1e-6),
+            "{}: {span:?}",
+            g.name
+        );
+        let top = t.iter().copied().fold(0.0, f32::max);
+        assert!((top - 1.0).abs() < 1e-6);
+        assert_eq!(g.mods[0].route.source, ir::Source::Shaped(0));
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+    let (root, inst) = load_with("novelvol", "pad kickR {\nvelvol 0\n}\n", "");
+    assert!(
+        groups_of(&inst, "kickR")
+            .iter()
+            .all(|g| g.mods.is_empty() && g.shapers.is_empty())
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// `cycle NOT H`: a layer always plays its first take; `laylim` caps the
+/// takes per layer by region and 0 unloads a region.
+#[test]
+fn cycle_and_layer_limits_choose_the_takes() {
+    let (root, inst) = load_with("noh", "pad kickR {\ncycle NOT H\n}\n", "");
+    for g in groups_of(&inst, "kickR") {
+        assert_eq!(g.zones.len(), 1, "{}", g.name);
+        assert_eq!(rr_of(&inst, "KD01_01_FK_FH_R", &g.zones[0]), 1);
+        assert!(
+            !g.start
+                .iter()
+                .any(|(_, r)| matches!(r, ir::StartRule::Cycle { .. }))
+        );
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+    let kick = &hits()[0].1;
+    for cap in 1..=3usize {
+        let (root, inst) = load_with(
+            "laylim",
+            &format!("pad kickR {{\nlaylim {cap} {cap} {cap}\n}}\n"),
+            "",
+        );
+        for g in groups_of(&inst, "kickR") {
+            let rrs = kick
+                .iter()
+                .find(|(l, _)| *l == mic_layer(g).1)
+                .unwrap()
+                .1
+                .len();
+            assert_eq!(g.zones.len(), rrs.min(cap), "{}", g.name);
+            // The lowest-numbered takes are kept.
+            assert!(
+                g.zones
+                    .iter()
+                    .all(|z| usize::from(rr_of(&inst, "KD01_01_FK_FH_R", z)) <= cap)
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    // Main region unloaded: only the hard layer (the top letter) is left,
+    // and it then answers every velocity.
+    let (root, inst) = load_with("laylim0", "pad kickR {\nlaylim 4 0 4\n}\n", "");
+    let top = kick.iter().map(|(l, _)| *l).max().unwrap();
+    for g in groups_of(&inst, "kickR") {
+        assert_eq!(mic_layer(g).1, top, "{}", g.name);
+        assert_eq!(g.zones[0].velocities, 1..=127);
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A note-off fade is a linear ramp that reaches silence at `fadetime`;
+/// `fadestart 1` cuts every hit to it; an ambience mic adds `fadexambient`.
+#[test]
+fn fades_reach_silence_at_fadetime() {
+    for t in [0.05f32, 0.2, 0.35, 0.8] {
+        let (root, inst) = load_with(
+            "fade",
+            &format!("pad kickR {{\nfade 1\nfadetime {t}\nfadexambient 0.5\n}}\n"),
+            "",
+        );
+        for g in groups_of(&inst, "kickR") {
+            assert!(!g.one_shot, "{}", g.name);
+            assert_eq!(g.envelope.release_shape, 0.0);
+            assert_eq!(g.envelope.sustain, 1.0);
+            assert!((g.envelope.release - t).abs() < 1e-6, "{}", g.name);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        let (root, inst) = load_with(
+            "fadestart",
+            &format!("pad kickR {{\nfade 1\nfadestart 1\nfadetime {t}\n}}\n"),
+            "",
+        );
+        for g in groups_of(&inst, "kickR") {
+            assert!(g.envelope.one_shot && g.envelope.sustain == 0.0);
+            assert!((g.envelope.decay - t).abs() < 1e-6);
+            assert_eq!(g.envelope.decay_shape, 0.0);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    // No `fade 1`: the hit rings out whatever its fadetime.
+    let (root, inst) = load_with("nofade", "pad kickR {\nfadetime 0.3\n}\n", "");
+    assert!(groups_of(&inst, "kickR").iter().all(|g| g.one_shot));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// `phasemic` flips the pad's polarity in that mic only.
+#[test]
+fn phasemic_flips_one_mic() {
+    let (root, inst) = load_with("phase", "pad kickR {\nphasemic Oh\n}\n", "");
+    for g in groups_of(&inst, "kickR") {
+        let flipped = g
+            .inserts
+            .iter()
+            .flatten()
+            .any(|e| matches!(e.kind, ir::EffectKind::Invert { phase: true, .. }));
+        assert_eq!(flipped, mic_layer(g).0 == "Oh", "{}", g.name);
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Effect slots become units on the channel's bus (unknown types a
+/// reported placeholder, never dropped); `route buss p` and `send p` feed
+/// the bus of pair `p` (halves `2p`, `2p + 1`).
+#[test]
+fn mixer_effects_routes_and_sends() {
+    let mixer = "Kick {\nvolume 1\neffect 0 {\neffect 11\nactive 1\n0 0.5\n}\neffect 2 {\neffect 99\nactive 0\n}\n\
+                 route buss 1\nsend 2 {\nactive 1\nvolume 0.5\npost fader\n}\n}\n\
+                 buss 2 {\npan 0\nvolume 0.5\n}\nbuss 3 {\npan 1\nvolume 0.5\n}\n\
+                 buss 4 {\npan 0\nvolume 1\nroute output -1\n}\nbuss 5 {\npan 1\nvolume 1\n}\n";
+    let (root, inst) = load_with("mixer", "", mixer);
+    let bus = |n: &str| inst.buses.iter().position(|b| b.name == n).unwrap();
+    let kick = &inst.buses[bus("Kick")];
+    assert!(matches!(
+        kick.inserts[0].as_ref().unwrap().kind,
+        ir::EffectKind::Compressor(_)
+    ));
+    assert!(kick.inserts[1].is_none());
+    let unknown = kick.inserts[2].as_ref().unwrap();
+    assert!(matches!(unknown.kind, ir::EffectKind::Other) && unknown.bypass);
+    assert!(inst.diagnostics.iter().any(|d| d.detail.contains("99")));
+    assert!(!kick.to_main);
+    let sends: BTreeSet<(usize, u32)> = kick
+        .sends
+        .iter()
+        .map(|s| (s.bus, (s.level * 100.0).round() as u32))
+        .collect();
+    assert_eq!(
+        sends,
+        BTreeSet::from([(bus("Bus 2"), 100), (bus("Bus 3"), 50)])
+    );
+    assert!((inst.buses[bus("Bus 2")].volume_db + 6.02).abs() < 0.01);
+    assert!(inst.buses[bus("Bus 2")].to_main);
+    assert!(!inst.buses[bus("Bus 3")].to_main);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A group's (slot, take name) pairs.
+type SlotTakes = Vec<(u16, String)>;
+
+/// One installed SDX library, when present: every kit of it loads, and per
+/// (pad, mic) the layer groups' velocity ranges are disjoint, every mic of a
+/// layer has the same takes in the same slots. Skipped when none is found
+/// (`KONTRA_TOONTRACK_PATH` or the default roots; `KONTRA_TOONTRACK_REQUIRE`
+/// fails instead).
+#[test]
+fn an_installed_library_keeps_the_layer_and_lockstep_laws() {
+    let roots = kontra_format_toontrack::format::library_roots();
+    let preset = roots.iter().find_map(|r| {
+        let walk = |d: &Path| -> Vec<PathBuf> {
+            std::fs::read_dir(d)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .collect()
+        };
+        let mut dirs = vec![r.clone()];
+        for _ in 0..3 {
+            let mut next = Vec::new();
+            for d in &dirs {
+                let projs = d.join("SampleProjs");
+                if let Some(p) = walk(&projs)
+                    .into_iter()
+                    .find(|p| p.extension().is_some_and(|e| e == "s20"))
+                {
+                    return Some(p);
+                }
+                next.extend(walk(d).into_iter().filter(|p| p.is_dir()));
+            }
+            dirs = next;
+        }
+        None
+    });
+    let Some(preset) = preset else {
+        // `KONTRA_TOONTRACK_REQUIRE=1` makes a missing library a failure.
+        assert!(
+            std::env::var_os("KONTRA_TOONTRACK_REQUIRE").is_none(),
+            "no installed Toontrack library under {roots:?}"
+        );
+        // silent-skip-ok: needs an installed Toontrack library, absent on CI (KONTRA_TOONTRACK_REQUIRE=1 makes it fail)
+        eprintln!("no installed Toontrack library: skipped");
+        return;
+    };
+    let inst = load(&preset, &roots).unwrap();
+    assert!(!inst.groups.is_empty());
+    let mut by_pad_mic: BTreeMap<(String, String), Vec<(u8, u8)>> = BTreeMap::new();
+    let mut by_pad_layer: BTreeMap<(String, String), Vec<SlotTakes>> = BTreeMap::new();
+    for g in &inst.groups {
+        let mut parts = g.name.split(' ');
+        let (pad, mic, layer) = (
+            parts.next().unwrap().to_owned(),
+            parts.next().unwrap().to_owned(),
+            parts.next().unwrap().to_owned(),
+        );
+        let v = &g.zones[0].velocities;
+        by_pad_mic
+            .entry((pad.clone(), mic.clone()))
+            .or_default()
+            .push((*v.start(), *v.end()));
+        let mut takes: Vec<(u16, String)> = g
+            .zones
+            .iter()
+            .map(|z| {
+                let n = &inst.samples[z.sample].name;
+                (z.slot, n.rsplit_once(' ').unwrap().0.to_owned())
+            })
+            .collect();
+        takes.sort();
+        takes.dedup();
+        let slots: BTreeSet<u16> = takes.iter().map(|t| t.0).collect();
+        assert_eq!(slots.len(), takes.len(), "{}: one take per slot", g.name);
+        by_pad_layer.entry((pad, layer)).or_default().push(takes);
+    }
+    for ((pad, mic), mut ranges) in by_pad_mic {
+        ranges.sort_unstable();
+        ranges.dedup();
+        assert!(
+            ranges.windows(2).all(|w| w[0].1 < w[1].0),
+            "{pad} {mic}: {ranges:?}"
+        );
+    }
+    for ((pad, layer), takes) in by_pad_layer {
+        assert!(takes.windows(2).all(|w| w[0] == w[1]), "{pad} {layer}");
+    }
+}
+
 #[test]
 fn a_missing_library_is_an_error_naming_it() {
     let root = temp("missing");
@@ -304,38 +603,49 @@ fn a_missing_library_is_an_error_naming_it() {
 }
 
 #[test]
-fn a_nobleed_channel_gets_no_bleed_and_leakvol_scales_it() {
+fn bleed_gain_is_linear_in_leakvol_and_muted_bleed_starts_no_voice() {
     let root = temp("bleed");
     let lib = write_library(&root);
-    // Kick sounds in Oh, the hats' close mic: bleed.
+    // Kick sounds in Oh, not its own mic: bleed.
     let preset = write_preset(
         &lib,
         "SL-TEST",
         "\"Kick\" \"Kick\" \"Oh\"\n\"Hats\" \"Oh\"\n",
     );
     let text = std::fs::read_to_string(&preset).unwrap();
-    std::fs::write(
-        &preset,
-        text.replace("Oh {\npan 0", "Oh {\nleakvol 0.5\npan 0"),
-    )
-    .unwrap();
-    let inst = load(&preset, &[]).unwrap();
-    let oh = groups_of(&inst, "kickR")
-        .into_iter()
-        .find(|g| inst.buses[g.bus].name == "Oh")
+    let oh_levels = |leak: &str| -> Option<BTreeMap<u8, f32>> {
+        std::fs::write(
+            &preset,
+            text.replace("Oh {\npan 0", &format!("Oh {{\n{leak}\npan 0")),
+        )
         .unwrap();
-    assert!((oh.volume_db + 6.02).abs() < 0.01, "{}", oh.volume_db);
-    std::fs::write(
-        &preset,
-        text.replace("Oh {\npan 0", "Oh {\nnobleed 1\npan 0"),
-    )
-    .unwrap();
-    let inst = load(&preset, &[]).unwrap();
-    assert!(
-        groups_of(&inst, "kickR")
-            .iter()
-            .all(|g| inst.buses[g.bus].name != "Oh")
-    );
+        let inst = load(&preset, &[]).unwrap();
+        let oh: BTreeMap<u8, f32> = groups_of(&inst, "kickR")
+            .into_iter()
+            .filter(|g| inst.buses[g.bus].name == "Oh")
+            .map(|g| (mic_layer(g).1, g.volume_db))
+            .collect();
+        // The kick's own mic does not follow the Oh channel's bleed.
+        let own: Vec<f32> = groups_of(&inst, "kickR")
+            .into_iter()
+            .filter(|g| inst.buses[g.bus].name == "Kick")
+            .map(|g| g.volume_db)
+            .collect();
+        assert!(!own.is_empty());
+        (!oh.is_empty()).then_some(oh)
+    };
+    let unity = oh_levels("leakvol 1").unwrap();
+    for leak in [0.1f32, 0.25, 0.5, 0.8, 1.5] {
+        let got = oh_levels(&format!("leakvol {leak}")).unwrap();
+        for (layer, db) in &got {
+            assert!(
+                (db - unity[layer] - 20.0 * leak.log10()).abs() < 0.01,
+                "{leak} {layer}"
+            );
+        }
+    }
+    assert!(oh_levels("leakvol 0").is_none());
+    assert!(oh_levels("nobleed 1").is_none());
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -363,6 +673,7 @@ fn a_mic_repeated_in_a_later_bank_plays_once() {
     let lib = write_library(&root);
     // Bank 2 repeats the kick's Kick takes.
     let (hit, layers) = hits().remove(0);
+    let hit_layers = layers.len();
     let takes: Vec<TakeBytes> = layers
         .iter()
         .flat_map(|(layer, rrs)| {
@@ -385,10 +696,11 @@ fn a_mic_repeated_in_a_later_bank_plays_once() {
     );
     let inst = load(&preset, &[]).unwrap();
     let kick = groups_of(&inst, "kickR");
-    assert_eq!(kick.len(), 1);
-    let files: BTreeSet<&std::path::Path> = kick[0]
-        .zones
+    // One group per layer, all in the Kick mic, all from the first bank.
+    assert_eq!(kick.len(), hit_layers);
+    let files: BTreeSet<&std::path::Path> = kick
         .iter()
+        .flat_map(|g| &g.zones)
         .map(|z| inst.samples[z.sample].file.as_path())
         .collect();
     assert_eq!(

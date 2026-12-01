@@ -10,6 +10,7 @@
 //! - [`bank`]: a sound bank's index of takes.
 //! - [`kit`]: the kit a preset plays, as a document.
 //! - [`laws`], [`chokes`]: velocity layers and chokes, computed at load.
+//! - [`fx`]: mixer effect slots as KONTRA units.
 //! - [`translate`]: the kit to an [`kontra_ir::Instrument`].
 //! - [`format`]: [`Toontrack`], the [`kontra_format::Format`].
 
@@ -17,6 +18,7 @@ pub mod bank;
 pub mod chokes;
 pub mod config;
 pub mod format;
+pub mod fx;
 pub mod kit;
 pub mod laws;
 pub mod library;

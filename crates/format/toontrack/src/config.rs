@@ -67,12 +67,35 @@ pub struct PadLaws {
     pub usemic: Option<Vec<String>>,
     /// Velocity also scales level, by this much (`velvol`, alone 1).
     pub velvol: Option<f64>,
-    /// `cycle` words (`S`, `NOT S L H`).
-    pub cycle: Option<Vec<String>>,
+    /// `cycle` statements in order (`S`, `NOT S L H`), each its own words:
+    /// a later one sets or clears flags on what the earlier ones left.
+    pub cycle: Vec<Vec<String>>,
+    /// `random n`: takes of a layer step at random (default on).
+    pub random: Option<bool>,
+    /// `velocitycutoff c`: velocities under it fade the level towards 1.
+    pub velocitycutoff: Option<f64>,
+    /// `velvolsoft n`: velocities under the softest layer lower the level
+    /// exponentially (default on).
+    pub velvolsoft: Option<bool>,
+    /// `normalized n`: soft-law compression of the velocity gain.
+    pub normalized: Option<f64>,
+    /// `nohardsemi`: layer borrowing does not reach the hard layer.
+    pub nohardsemi: bool,
+    /// Mic modes: the pad's own mics, the left side of a stereo pair, a
+    /// polarity flip, a muted mic.
+    pub closemic: Option<Vec<String>>,
+    pub stereomic: Option<Vec<String>>,
+    pub phasemic: Option<Vec<String>>,
+    pub mutemic: Option<Vec<String>>,
+    /// Seconds an ambience mic's fade runs past `fadetime`.
+    pub fadexambient: Option<f64>,
+    /// `faderelaxtime r`: a fade lasts at most `r·ln 10¹⁰` seconds.
+    pub faderelaxtime: Option<f64>,
     /// Round robins cycle in turn rather than at random.
     pub alternate: Option<bool>,
-    /// Layer limits (`laylim 6 4 6`).
-    pub laylim: Option<Vec<u32>>,
+    /// Takes kept per layer in the soft, main and hard regions
+    /// (`laylim 6 4 6`); negative: no cap.
+    pub laylim: Option<Vec<i32>>,
     pub semimax: Option<f64>,
     pub maxpoly: Option<u16>,
     pub fade: Option<f64>,
@@ -113,7 +136,6 @@ const PAD_UNCARRIED: &[&str] = &[
     "autoattacktime",
     "blocksounds",
     "fadeonset",
-    "faderelaxtime",
     "futurehit",
     "futureimmediate",
     "futureveltempo",
@@ -123,13 +145,10 @@ const PAD_UNCARRIED: &[&str] = &[
     "lo",
     "loadpitch",
     "maxslope",
-    "nohardsemi",
-    "normalized",
     "pitchtype",
     "randomseed",
     "velrange",
     "veltrafooff",
-    "velvolsoft",
     "xtrafade",
 ];
 
@@ -146,7 +165,18 @@ impl PadLaws {
             "name" => {}
             "usemic" => self.usemic = Some(words(n)),
             "velvol" => self.velvol = Some(flag_or_num(n)),
-            "cycle" => self.cycle = Some(words(n)),
+            "cycle" => self.cycle.push(words(n)),
+            "random" => self.random = Some(flag_or_num(n) != 0.0),
+            "velocitycutoff" => self.velocitycutoff = n.num(0).filter(|c| *c > 1.0),
+            "velvolsoft" => self.velvolsoft = Some(flag_or_num(n) != 0.0),
+            "normalized" => self.normalized = Some(flag_or_num(n)),
+            "nohardsemi" => self.nohardsemi = flag_or_num(n) != 0.0,
+            "closemic" => self.closemic = Some(words(n)),
+            "stereomic" => self.stereomic = Some(words(n)),
+            "phasemic" => self.phasemic = Some(words(n)),
+            "mutemic" => self.mutemic = Some(words(n)),
+            "fadexambient" => self.fadexambient = n.num(0),
+            "faderelaxtime" => self.faderelaxtime = n.num(0),
             "alternate" => self.alternate = Some(n.num(0).is_none_or(|v| v != 0.0)),
             "laylim" => {
                 self.laylim = Some(
@@ -232,16 +262,11 @@ pub struct Mic {
     /// Linear.
     pub volume: f64,
     pub nobleed: bool,
+    /// An ambience mic (`ambientoffset`): fades run longer in it.
+    pub ambient: bool,
 }
 
-const MIC_COSMETIC: &[&str] = &[
-    "always",
-    "ambientoffset",
-    "bleedcontrol",
-    "bouncename",
-    "route",
-    "track",
-];
+const MIC_COSMETIC: &[&str] = &["always", "bleedcontrol", "bouncename", "route", "track"];
 
 /// Reads `micconf`.
 #[must_use]
@@ -256,6 +281,7 @@ pub fn mics(nodes: &[Node], unknown: &mut Unknowns) -> Vec<Mic> {
                 pan: 0.5,
                 volume: 1.0,
                 nobleed: false,
+                ambient: false,
             };
             for c in m.children() {
                 match c.key() {
@@ -264,6 +290,7 @@ pub fn mics(nodes: &[Node], unknown: &mut Unknowns) -> Vec<Mic> {
                     "pan" => mic.pan = c.num(0).unwrap_or(0.5),
                     "volume" => mic.volume = c.num(0).unwrap_or(1.0),
                     "nobleed" => mic.nobleed = flag_or_num(c) != 0.0,
+                    "ambientoffset" => mic.ambient = true,
                     k if MIC_COSMETIC.contains(&k) => {}
                     _ => unknown.add("micconf.mic", c),
                 }
@@ -513,7 +540,16 @@ pub fn overlay(base: &mut PadLaws, over: &PadLaws) {
     take!(
         usemic,
         velvol,
-        cycle,
+        random,
+        velocitycutoff,
+        velvolsoft,
+        normalized,
+        closemic,
+        stereomic,
+        phasemic,
+        mutemic,
+        fadexambient,
+        faderelaxtime,
         alternate,
         laylim,
         semimax,
@@ -533,6 +569,8 @@ pub fn overlay(base: &mut PadLaws, over: &PadLaws) {
     if !over.leakvolume.is_empty() {
         base.leakvolume.clone_from(&over.leakvolume);
     }
+    base.cycle.extend(over.cycle.iter().cloned());
+    base.nohardsemi |= over.nohardsemi;
     base.blocknoteoff |= over.blocknoteoff;
     base.sendnoteoff |= over.sendnoteoff;
     base.nosound |= over.nosound;
@@ -703,6 +741,89 @@ pub struct EffectSlot {
     pub other: Vec<Node>,
 }
 
+/// Where a channel plays (B17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// `route output n`: hardware output `n` (−1 nowhere).
+    Output(i32),
+    /// `route buss n`: mixer bus `n`.
+    Buss(u32),
+    /// `route n` / `track n`: a raw target, buses numbered after the
+    /// outputs (SD2 projects: 16 outputs, so `16 + n` is bus `n`).
+    Raw(i32),
+}
+
+impl Route {
+    /// Outputs a raw target counts before the buses.
+    pub const OUTPUTS: i32 = 16;
+
+    /// The bus it names, if any.
+    #[must_use]
+    pub fn buss(self) -> Option<u32> {
+        match self {
+            Self::Buss(n) => Some(n),
+            Self::Raw(n) => u32::try_from(n - Self::OUTPUTS).ok(),
+            Self::Output(_) => None,
+        }
+    }
+
+    /// The hardware output it names, if any (−1 nowhere).
+    #[must_use]
+    pub fn output(self) -> Option<i32> {
+        match self {
+            Self::Output(n) => Some(n),
+            Self::Raw(n) if n < Self::OUTPUTS => Some(n),
+            Self::Raw(_) | Self::Buss(_) => None,
+        }
+    }
+}
+
+/// A channel's send (`send n { active pan volume pre|post }`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Send {
+    /// The bus pair it feeds: buses `2n` and `2n + 1`.
+    pub pair: u32,
+    pub active: bool,
+    pub blocked: bool,
+    /// 0 the pair's left bus, 1 its right.
+    pub pan: f64,
+    /// Linear.
+    pub volume: f64,
+    pub pre_fader: bool,
+}
+
+fn send(n: &Node) -> Option<Send> {
+    let mut out = Send {
+        pair: u32::try_from(n.num(0)? as i64).ok()?,
+        active: true,
+        blocked: false,
+        pan: 0.5,
+        volume: 1.0,
+        pre_fader: false,
+    };
+    for c in n.children() {
+        let on = || c.num(0).is_none_or(|v| v != 0.0);
+        match c.key() {
+            "active" => out.active = on(),
+            "blocked" => out.blocked = on(),
+            "pan" => out.pan = c.num(0).unwrap_or(0.5),
+            "volume" => out.volume = c.num(0).unwrap_or(1.0),
+            "pre" => out.pre_fader = on(),
+            "post" => out.pre_fader = false,
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+fn route(n: &Node) -> Option<Route> {
+    match n.arg(0) {
+        Some("buss") => Some(Route::Buss(u32::try_from(n.num(1)? as i64).ok()?)),
+        Some("output") => Some(Route::Output(n.num(1)? as i32)),
+        _ => n.num(0).map(|v| Route::Raw(v as i32)),
+    }
+}
+
 /// A mixer channel, bus or output.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Channel {
@@ -717,9 +838,11 @@ pub struct Channel {
     pub nobleed: bool,
     /// Bleed level, linear.
     pub leakvol: f64,
-    /// `route N`: where it plays (−1 nowhere).
-    pub route: Option<i32>,
+    /// Where it plays.
+    pub route: Option<Route>,
     pub effects: Vec<EffectSlot>,
+    /// `send n { … }`: taps onto bus pair `n`.
+    pub sends: Vec<Send>,
     /// Sends, sidechains and other entries, kept for diagnostics.
     pub other: Vec<Node>,
 }
@@ -739,7 +862,7 @@ pub struct InstBox {
     pub position: String,
     /// The drum id (`SD64`) and the tool name (`Drumsticks`).
     pub drum: Option<(String, String)>,
-    pub laylims: Vec<(String, Vec<u32>)>,
+    pub laylims: Vec<(String, Vec<i32>)>,
     pub pads: Vec<(String, PadLaws)>,
     pub aliases: Vec<(String, Vec<u16>)>,
 }
@@ -751,7 +874,7 @@ pub struct Preset {
     pub soundlib: String,
     pub mastervol: Option<f64>,
     /// `.s20`: per position.
-    pub laylims: Vec<(String, Vec<u32>)>,
+    pub laylims: Vec<(String, Vec<i32>)>,
     /// `.s20`: the kit.
     pub kit: KitDef,
     /// `.s20`: per pad laws, then `padsound`'s.
@@ -863,7 +986,7 @@ fn preset_into(nodes: &[Node], p: &mut Preset, unknown: &mut Unknowns) {
     }
 }
 
-fn laylims(n: &Node) -> Vec<(String, Vec<u32>)> {
+fn laylims(n: &Node) -> Vec<(String, Vec<i32>)> {
     n.children()
         .iter()
         .map(|l| {
@@ -937,7 +1060,7 @@ fn mixer(n: &Node, unknown: &mut Unknowns) -> Mixer {
     m
 }
 
-const CHANNEL_KEPT: &[&str] = &["send", "sidechain", "xtrafade"];
+const CHANNEL_KEPT: &[&str] = &["sidechain", "xtrafade"];
 /// Channel labels and layout: no effect on sound.
 const CHANNEL_COSMETIC: &[&str] = &["guiix", "hidden", "presetname", "username"];
 
@@ -953,6 +1076,7 @@ fn channel(n: &Node, unknown: &mut Unknowns) -> Channel {
         leakvol: 1.0,
         route: None,
         effects: Vec::new(),
+        sends: Vec::new(),
         other: Vec::new(),
     };
     for c in n.children() {
@@ -965,7 +1089,8 @@ fn channel(n: &Node, unknown: &mut Unknowns) -> Channel {
             "solo" => ch.solo = on(),
             "nobleed" => ch.nobleed = on(),
             "leakvol" => ch.leakvol = c.num(0).unwrap_or(1.0),
-            "route" => ch.route = c.num(0).map(|v| v as i32),
+            "route" | "track" => ch.route = route(c).or(ch.route),
+            "send" if c.block.is_some() => ch.sends.extend(send(c)),
             "effect" if c.block.is_some() => ch.effects.push(effect_slot(c)),
             k if CHANNEL_KEPT.contains(&k) => ch.other.push(c.clone()),
             k if CHANNEL_COSMETIC.contains(&k) => {}
@@ -1130,7 +1255,7 @@ mod tests {
                 kick.effects[0].id,
                 kick.effects[0].params.clone()
             ),
-            (Some(16), 1, vec![(0, 0.5)])
+            (Some(Route::Raw(16)), 1, vec![(0, 0.5)])
         );
         assert_eq!((p.mixer.busses.len(), p.mixer.outputs.len()), (1, 1));
     }

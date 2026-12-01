@@ -1,27 +1,88 @@
 //! Load-time maths of a pad (axiom A2: the engine plays plain zones).
-//! Each law records the reading we chose where Toontrack's is not measured
-//! (`docs/specs/toontrack-format.md`, Translator laws).
+//! Each law follows the binary findings of
+//! `docs/specs/toontrack-format.md` (B9–B12) `[ref]`, in our own words.
+//!
+//! - [`regions`], [`cap`]: which of a hit's layers are soft, main and hard,
+//!   and how many takes each keeps (B10).
+//! - [`knee`], [`spans`], [`velocity_ranges`]: the velocity each layer
+//!   answers (B9).
+//! - [`velocity_gain`]: the level a velocity plays a layer at (B11).
+//! - [`Pick`]: how a layer's takes are chosen (B12).
 
 use std::ops::RangeInclusive;
 
-/// The layers kept under a layer limit: `limit` indices of `0..n`, evenly
-/// spaced by loudness rank, always keeping the softest and the loudest.
-/// Reading: `laylim`/`laylims` first value caps the velocity layers played.
-// verify vs RE facts: laylim meaning.
+/// Where a layer sits on the velocity axis (B10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Region {
+    /// Below the knee.
+    Soft,
+    /// Velocity-layered across the knee.
+    Main,
+    /// Above the knee's top.
+    Hard,
+}
+
+impl Region {
+    /// Its place in a `laylim` triple.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Soft => 0,
+            Self::Main => 1,
+            Self::Hard => 2,
+        }
+    }
+}
+
+/// The region of each of a hit's layers, given softest first by their
+/// letters. Letters `L`/`S`/`H` alone (at most three) tag soft, main and
+/// hard. Otherwise, of `n` layers the top is hard when `n ≥ 3`, then the
+/// bottom is soft when three or more remain; the rest are main.
 #[must_use]
-pub fn pick_layers(n: usize, limit: Option<u32>) -> Vec<usize> {
-    let keep = limit.map_or(n, |l| usize::try_from(l).unwrap_or(n).clamp(1, n.max(1)));
-    if keep >= n || n == 0 {
-        return (0..n).collect();
+pub fn regions(letters: &[u8]) -> Vec<Region> {
+    let tagged = !letters.is_empty()
+        && letters.len() <= 3
+        && letters.iter().all(|l| matches!(l, b'L' | b'S' | b'H'));
+    if tagged {
+        return letters
+            .iter()
+            .map(|l| match l {
+                b'L' => Region::Soft,
+                b'H' => Region::Hard,
+                _ => Region::Main,
+            })
+            .collect();
     }
-    if keep == 1 {
-        return vec![n - 1];
+    let n = letters.len();
+    let mut out = vec![Region::Main; n];
+    let mut rest = n;
+    if n >= 3
+        && let Some(top) = out.last_mut()
+    {
+        *top = Region::Hard;
+        rest -= 1;
     }
-    let mut out: Vec<usize> = (0..keep)
-        .map(|i| (i * (n - 1) + (keep - 1) / 2) / (keep - 1))
-        .collect();
-    out.dedup();
+    if rest >= 3
+        && let Some(bottom) = out.first_mut()
+    {
+        *bottom = Region::Soft;
+    }
     out
+}
+
+/// Takes kept per layer in `region`: the smaller of the pad's and the
+/// kit's `laylim` value; negative or absent is no cap (`None`), 0 drops the
+/// region's layers.
+#[must_use]
+pub fn cap(pad: Option<&[i32]>, kit: Option<&[i32]>, region: Region) -> Option<usize> {
+    let read = |l: Option<&[i32]>| {
+        l.and_then(|l| l.get(region.index()))
+            .and_then(|&v| usize::try_from(v).ok())
+    };
+    match (read(pad), read(kit)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Velocity 1..=127 through the pad's curve (`curve { i x y }`: input `x`
@@ -48,75 +109,260 @@ pub fn curved(velocity: u8, curve: Option<&[(f64, f64)]>) -> f64 {
     prev.1 + (1.0 - prev.1) * (x - prev.0) / (1.0 - prev.0).max(f64::EPSILON)
 }
 
-/// The knee when a pad sets none: layers spread over velocities 20..=127.
+/// The curved velocity on 0..=127.
+#[must_use]
+pub fn shaped(velocity: u8, curve: Option<&[(f64, f64)]>) -> u8 {
+    (curved(velocity, curve) * 127.0).round().clamp(0.0, 127.0) as u8
+}
+
+/// The knee when a pad sets none.
 pub const KNEE: (f64, f64) = (20.0, 127.0);
 
-/// A pad's knee `(low, high)` as velocities. `softlev` (default 1) moves
-/// the low edge: L' = round((H+1)·t/(1+t)), t = L/(H−L+1) − ln(softlev)/10,
-/// so softlev 1 leaves L.
-// verify vs RE facts: the log base of softlev.
+/// The constant `s` of the soft-level and soft-gain laws.
+pub const SOFT_K: f64 = 10.0;
+
+/// A pad's knee `(L', H)`. `L` is clamped to `≤ H`. `softlev` (default 1)
+/// moves the low edge: `L' = round((H+1)·t/(1+t))` with
+/// `t = L/(H−L+1) − ln(softlev)/s`, clamped to 1..=126; softlev 1 leaves `L`.
 #[must_use]
 pub fn knee(low: Option<f64>, high: Option<f64>, softlev: Option<f64>) -> (u8, u8) {
     let high = high.unwrap_or(KNEE.1).clamp(1.0, 127.0);
-    let mut low = low.unwrap_or(KNEE.0).clamp(0.0, high - 1.0);
+    let mut low = low.unwrap_or(KNEE.0).clamp(0.0, high);
     if let Some(s) = softlev.filter(|s| *s > 0.0 && (*s - 1.0).abs() > f64::EPSILON) {
-        let t = low / (high - low + 1.0) - s.ln() / 10.0;
+        let t = low / (high - low + 1.0) - s.ln() / SOFT_K;
         if t > -1.0 {
-            low = ((high + 1.0) * t / (1.0 + t))
-                .round()
-                .clamp(0.0, high - 1.0);
+            low = ((high + 1.0) * t / (1.0 + t)).round().clamp(1.0, 126.0);
         }
     }
     (low as u8, high as u8)
 }
 
-/// The layer (0 softest) each velocity 0..=127 plays, for `layers` layers
-/// over `knee`. Layer k covers L+⌊k·w⌋ ..= L+⌊(k+1)·w − 0.005⌋, w = (H−L)/N,
-/// filled in order so a louder layer takes a shared edge. Velocities below
-/// the knee play the softest layer; above the last edge, the loudest.
-// verify vs RE facts: which layers sit below the knee (here none).
-#[must_use]
-pub fn layer_table(layers: usize, (low, high): (u8, u8)) -> [usize; 128] {
-    let mut table = [0usize; 128];
-    if layers == 0 {
-        return table;
-    }
-    let (l, h) = (f64::from(low), f64::from(high));
-    let w = (h - l) / layers as f64;
-    let mut last = usize::from(low);
-    for k in 0..layers {
-        let start = (l + (k as f64 * w).floor()) as usize;
-        let end = (l + ((k + 1) as f64 * w - 0.005).floor()) as usize;
-        for v in table.iter_mut().take(end.min(127) + 1).skip(start) {
-            *v = k;
-        }
-        last = last.max(end);
-    }
-    for v in table.iter_mut().skip(last + 1) {
-        *v = layers - 1;
-    }
-    table
+/// One kept layer's place on the (curved) velocity axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    /// Velocities it answers, inclusive; `lo > hi` when none.
+    pub lo: u8,
+    pub hi: u8,
+    /// The velocity it was recorded for (B9's nominal).
+    pub nominal: u8,
 }
 
-/// The velocity range of each of `layers` layers (softest first): velocity
-/// 1..=127 through the pad's curve, then [`layer_table`]. A layer no
-/// velocity reaches gets `None`.
+impl Span {
+    #[must_use]
+    pub fn contains(self, v: u8) -> bool {
+        self.lo <= v && v <= self.hi
+    }
+}
+
+/// The span of each layer (softest first) for `regions` over knee
+/// `(L', H)`. Main layer `k` of `N` covers `L' + ⌊k·w⌋ ..= L' +
+/// ⌊(k+1)·w − 0.005⌋`, `w = (H − L')/N` (an edge two layers share goes
+/// to the louder), nominal `L' + ⌊(k+½)·w⌋`. The soft
+/// layer takes `1..L'`, the hard one `H..=127`. Without a soft layer the
+/// softest main layer reaches down to 1; without a hard one the loudest
+/// reaches 127; with no main layers soft and hard meet at `H`.
+#[must_use]
+pub fn spans(regions: &[Region], (low, high): (u8, u8)) -> Vec<Span> {
+    let n_main = regions.iter().filter(|r| **r == Region::Main).count();
+    let has_soft = regions.contains(&Region::Soft);
+    let has_hard = regions.contains(&Region::Hard);
+    let mid = |lo: u8, hi: u8| ((u16::from(lo) + u16::from(hi)) / 2) as u8;
+    let (l, h) = (f64::from(low), f64::from(high));
+    let w = if n_main > 0 {
+        (h - l) / n_main as f64
+    } else {
+        0.0
+    };
+    let top = if has_hard {
+        high.saturating_sub(1)
+    } else {
+        127
+    };
+    let mut k = 0usize;
+    regions
+        .iter()
+        .map(|r| match r {
+            Region::Soft => {
+                let hi = if n_main > 0 {
+                    low.saturating_sub(1)
+                } else {
+                    top
+                };
+                Span {
+                    lo: 1,
+                    hi,
+                    nominal: mid(1, hi),
+                }
+            }
+            Region::Hard => {
+                let lo = if n_main == 0 && !has_soft {
+                    1
+                } else {
+                    high.max(1)
+                };
+                Span {
+                    lo,
+                    hi: 127,
+                    nominal: mid(lo, 127),
+                }
+            }
+            Region::Main => {
+                // A shared edge goes to the louder layer.
+                let start = |k: usize| (l + (k as f64 * w).floor()) as u8;
+                let mut lo = start(k);
+                let end = (l + ((k + 1) as f64 * w - 0.005).floor()).max(0.0) as u8;
+                let mut hi = end.min(start(k + 1).saturating_sub(1));
+                let nominal = (l + ((k as f64 + 0.5) * w).floor()) as u8;
+                if k == 0 && !has_soft {
+                    lo = 1;
+                }
+                if k + 1 == n_main {
+                    hi = top;
+                }
+                k += 1;
+                Span {
+                    lo: lo.max(1),
+                    hi,
+                    nominal,
+                }
+            }
+        })
+        .collect()
+}
+
+/// The layer each played velocity 1..=127 plays, through the pad's curve.
+#[must_use]
+pub fn layer_of(spans: &[Span], curve: Option<&[(f64, f64)]>) -> [Option<usize>; 128] {
+    let mut out = [None; 128];
+    for (v, slot) in (0u8..).zip(out.iter_mut()).skip(1) {
+        let s = shaped(v, curve).max(1);
+        *slot = spans.iter().position(|sp| sp.contains(s));
+    }
+    out
+}
+
+/// The played velocities of each layer, softest first: the lowest to the
+/// highest velocity that plays it (`None`: none does).
 #[must_use]
 pub fn velocity_ranges(
-    layers: usize,
-    knee: (u8, u8),
+    spans: &[Span],
     curve: Option<&[(f64, f64)]>,
 ) -> Vec<Option<RangeInclusive<u8>>> {
-    let table = layer_table(layers, knee);
-    let mut out: Vec<Option<RangeInclusive<u8>>> = vec![None; layers];
+    let table = layer_of(spans, curve);
+    let mut out: Vec<Option<RangeInclusive<u8>>> = vec![None; spans.len()];
     for v in 1..=127u8 {
-        let shaped = (curved(v, curve) * 127.0).round().clamp(0.0, 127.0) as usize;
-        let layer = table.get(shaped).copied().unwrap_or(0);
-        if let Some(slot) = out.get_mut(layer) {
+        if let Some(slot) = table
+            .get(usize::from(v))
+            .copied()
+            .flatten()
+            .and_then(|l| out.get_mut(l))
+        {
             *slot = Some(slot.clone().map_or(v..=v, |r| *r.start()..=v));
         }
     }
     out
+}
+
+/// What shapes a pad's level by velocity (B11).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VelGain {
+    /// `velocitycutoff c`: under it the level falls as `(v − 1)/(c − 1)`.
+    pub cutoff: Option<f64>,
+    /// `velvolsoft`: under the softest layer's nominal, an exponential fall.
+    pub soft: bool,
+    /// `normalized n`.
+    pub normalized: Option<f64>,
+    /// `H − L' + 1`.
+    pub knee_width: f64,
+    /// The soft law's constant: [`SOFT_K`], 4 when the pad has no main layers.
+    pub k: f64,
+}
+
+/// The linear gain velocity `v` (curved) plays layer `layer` at: `spans`
+/// and `levels` (each layer's first-take level statistic) of all layers.
+#[must_use]
+pub fn velocity_gain(v: u8, layer: usize, spans: &[Span], levels: &[f64], law: VelGain) -> f64 {
+    let v = f64::from(v);
+    let mut g = 1.0;
+    if let Some(c) = law.cutoff.filter(|c| *c > 1.0)
+        && v < c
+    {
+        g *= ((v - 1.0) / (c - 1.0)).max(0.0);
+    }
+    let (Some(first), Some(last), Some(own)) = (spans.first(), spans.last(), spans.get(layer))
+    else {
+        return g;
+    };
+    let nominal = |s: &Span| f64::from(s.nominal);
+    if v >= nominal(last) {
+        return g;
+    }
+    if v < nominal(first) {
+        if law.soft {
+            g *= (law.k * (v - nominal(first)) / law.knee_width.max(1.0)).exp();
+            if let Some(n) = law.normalized.filter(|n| *n != 0.0) {
+                g = (n + 1.0) * g / (n * g + 1.0);
+            }
+        }
+        return g;
+    }
+    let vk = nominal(own);
+    let Some(j) = (if v > vk {
+        layer.checked_add(1)
+    } else {
+        layer.checked_sub(1)
+    }) else {
+        return g;
+    };
+    let (Some(other), Some(&ek), Some(&ej)) = (spans.get(j), levels.get(layer), levels.get(j))
+    else {
+        return g;
+    };
+    let vj = nominal(other);
+    // Only where the level statistic grows the way velocity moves.
+    if (vj - vk).abs() > f64::EPSILON && ek > 0.0 && ej > 0.0 && (ej - ek) * (vj - vk) > 0.0 {
+        g *= (ej / ek).powf(0.5 * (v - vk) / (vj - vk));
+    }
+    g
+}
+
+/// How a layer's takes are chosen (B12, `cycle` and `random`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pick {
+    /// `H`: step through the layer's takes; off, its first take always plays.
+    pub cycle: bool,
+    /// `S`: on quick repeats, borrow takes of the neighbouring layers.
+    pub borrow: bool,
+    /// Step at random, never repeating the take just played; off, in turn.
+    pub random: bool,
+}
+
+impl Pick {
+    /// Defaults `H` on, `S` off, random on; then each `cycle` statement in
+    /// order: `NOT` makes the letters after it clear their flag, `ALL` is
+    /// both, other letters are ignored. `alternate` (an older key) and
+    /// `random 0` turn random off.
+    #[must_use]
+    pub fn read(cycle: &[Vec<String>], random: Option<bool>, alternate: Option<bool>) -> Self {
+        let mut p = Self {
+            cycle: true,
+            borrow: false,
+            random: random.unwrap_or(true) && alternate != Some(true),
+        };
+        for statement in cycle {
+            let mut set = true;
+            for w in statement {
+                match w.as_str() {
+                    "NOT" | "not" => set = false,
+                    "ALL" | "all" => (p.cycle, p.borrow) = (set, set),
+                    "H" | "h" => p.cycle = set,
+                    "S" | "s" => p.borrow = set,
+                    _ => {}
+                }
+            }
+        }
+        p
+    }
 }
 
 /// Notes as contiguous inclusive runs, sorted.
@@ -151,83 +397,286 @@ pub fn pan(p: f64) -> f32 {
     ((p.clamp(0.0, 1.0) * 2.0) - 1.0) as f32
 }
 
+/// Seconds a note-off or aftertouch fade lasts in a mic (B14): `fadetime`,
+/// capped at `r·ln 10¹⁰` by `faderelaxtime r > 0`, plus `fadexambient`
+/// in an ambience mic the pad is not close in.
+#[must_use]
+pub fn fade_seconds(
+    fadetime: f64,
+    relax: Option<f64>,
+    xambient: Option<f64>,
+    ambient: bool,
+) -> f64 {
+    let mut t = fadetime.max(0.0);
+    if let Some(r) = relax.filter(|r| *r > 0.0) {
+        t = t.min(r * 1e10f64.ln());
+    }
+    if ambient {
+        t += xambient.unwrap_or(0.0).max(0.0);
+    }
+    t
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn layer_limit_keeps_the_extremes_and_spreads_the_rest() {
-        for n in 1..=20usize {
-            for limit in 1..=24u32 {
-                let got = pick_layers(n, Some(limit));
-                let want = (limit as usize).min(n);
-                assert_eq!(got.len(), want, "n {n} limit {limit}");
-                assert!(got.windows(2).all(|w| w[0] < w[1]));
-                assert_eq!(got.last(), Some(&(n - 1)));
-                if want > 1 {
-                    assert_eq!(got.first(), Some(&0));
+    const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+    fn knees() -> Vec<(u8, u8)> {
+        let mut out = Vec::new();
+        for low in [1u8, 5, 20, 40, 64, 100, 126] {
+            for high in [low, 64, 100, 120, 127] {
+                if high >= low {
+                    out.push((low, high));
                 }
             }
         }
-        assert_eq!(pick_layers(5, None), [0, 1, 2, 3, 4]);
+        out
     }
 
-    fn widths(r: &[Option<RangeInclusive<u8>>]) -> Vec<(u8, u8)> {
-        r.iter()
-            .map(|r| r.clone().map_or((0, 0), |r| (*r.start(), *r.end())))
-            .collect()
-    }
-
-    /// The default knee over six layers, by hand: w = 107/6; starts
-    /// 20, 37, 55, 73, 91, 109; the softest also takes 1..20.
+    /// For every layer count and knee: every velocity 1..=127 plays exactly
+    /// one layer, layers follow velocity in order (monotonic), and the
+    /// loudest velocity plays the loudest layer that sounds.
     #[test]
-    fn six_layers_over_the_default_knee() {
-        let r = velocity_ranges(6, knee(None, None, None), None);
-        assert_eq!(
-            widths(&r),
-            [(1, 36), (37, 54), (55, 72), (73, 90), (91, 108), (109, 127)]
-        );
-        // An integral width: w = 25 over 27..=127.
-        let r = velocity_ranges(4, (27, 127), None);
-        assert_eq!(widths(&r), [(1, 51), (52, 76), (77, 101), (102, 127)]);
-    }
-
-    /// For any layer count and knee, ranges tile 1..=127 in layer order.
-    #[test]
-    fn velocity_ranges_tile_the_velocity_axis_in_layer_order() {
-        for n in 1..=24 {
-            for (lo, hi) in [(0, 127), (20, 127), (60, 100), (1, 2)] {
-                let r: Vec<_> = velocity_ranges(n, (lo, hi), None)
-                    .into_iter()
-                    .flatten()
+    fn the_layer_map_covers_every_velocity_monotonically() {
+        for n in 1..=LETTERS.len() {
+            let regions = regions(&LETTERS[..n]);
+            for k in knees() {
+                let spans = spans(&regions, k);
+                let table = layer_of(&spans, None);
+                let played: Vec<usize> = (1..=127)
+                    .map(|v| table[v].unwrap_or_else(|| panic!("n {n} knee {k:?} v {v}")))
                     .collect();
-                assert_eq!(*r[0].start(), 1);
-                assert_eq!(*r.last().unwrap().end(), 127);
-                assert!(r.windows(2).all(|w| *w[0].end() + 1 == *w[1].start()));
+                assert!(played.windows(2).all(|w| w[0] <= w[1]), "n {n} knee {k:?}");
+                // Velocity 1 plays the softest layer that sounds at all.
+                let first = spans.iter().position(|s| s.lo <= s.hi);
+                assert_eq!(played.first().copied(), first, "n {n} knee {k:?}");
+                assert_eq!(
+                    *played.last().unwrap(),
+                    spans.iter().rposition(|s| s.lo <= s.hi).unwrap()
+                );
+                // Nominal velocities rise with the layer among sounding layers.
+                let nominals: Vec<u8> = spans
+                    .iter()
+                    .filter(|s| s.lo <= s.hi)
+                    .map(|s| s.nominal)
+                    .collect();
+                assert!(
+                    nominals.windows(2).all(|w| w[0] <= w[1]),
+                    "n {n} knee {k:?} {spans:?}"
+                );
+            }
+        }
+    }
+
+    /// The region rule from its own statement: the top is hard from three
+    /// layers, the bottom soft when three remain under it, each at most once.
+    #[test]
+    fn regions_tag_the_extremes_only_when_enough_layers_remain() {
+        for n in 0..=LETTERS.len() {
+            let r = regions(&LETTERS[..n]);
+            let count = |x| r.iter().filter(|y| **y == x).count();
+            assert_eq!(count(Region::Hard), usize::from(n >= 3));
+            assert_eq!(count(Region::Soft), usize::from(n >= 4));
+            assert_eq!(
+                count(Region::Main),
+                n - count(Region::Hard) - count(Region::Soft)
+            );
+            assert!(r.windows(2).all(|w| w[0] <= w[1]));
+        }
+        assert_eq!(regions(b"LSH"), [Region::Soft, Region::Main, Region::Hard]);
+        assert_eq!(regions(b"SH"), [Region::Main, Region::Hard]);
+    }
+
+    /// Main layers split the knee evenly: widths differ by at most one and
+    /// the main region is exactly `L'..H` (hard takes `H..`).
+    #[test]
+    fn main_layers_split_the_knee_evenly() {
+        for n in 4..=LETTERS.len() {
+            let regions = regions(&LETTERS[..n]);
+            let n_main = regions.iter().filter(|r| **r == Region::Main).count();
+            for (low, high) in knees()
+                .into_iter()
+                .filter(|(l, h)| usize::from(h - l) >= 2 * n_main)
+            {
+                let spans = spans(&regions, (low, high));
+                let main: Vec<&Span> = spans
+                    .iter()
+                    .zip(&regions)
+                    .filter(|(_, r)| **r == Region::Main)
+                    .map(|(s, _)| s)
+                    .collect();
+                assert_eq!(main[0].lo, low);
+                assert_eq!(main.last().unwrap().hi, high - 1);
+                let widths: Vec<i32> = main
+                    .iter()
+                    .map(|s| i32::from(s.hi) - i32::from(s.lo) + 1)
+                    .collect();
+                let (lo, hi) = (widths.iter().min().unwrap(), widths.iter().max().unwrap());
+                assert!(hi - lo <= 1, "{widths:?}");
+                assert_eq!(widths.iter().sum::<i32>(), i32::from(high - low));
+                assert!(main.iter().all(|s| s.contains(s.nominal)));
             }
         }
     }
 
     #[test]
     fn softlev_one_leaves_the_knee_and_more_lowers_it() {
-        assert_eq!(knee(Some(20.0), Some(127.0), Some(1.0)), (20, 127));
-        let (low, _) = knee(Some(20.0), Some(127.0), Some(4.0));
-        assert!(low < 20, "{low}");
+        for low in [5.0, 20.0, 60.0] {
+            assert_eq!(knee(Some(low), Some(127.0), Some(1.0)).0, low as u8);
+            let mut last = low as u8;
+            for s in [1.5, 2.0, 4.0, 8.0] {
+                let (l, _) = knee(Some(low), Some(127.0), Some(s));
+                assert!(l <= last && (1..=126).contains(&l), "{low} {s} {l}");
+                last = l;
+            }
+        }
+        // L is clamped to H.
+        assert_eq!(knee(Some(110.0), Some(100.0), None), (100, 100));
     }
 
     #[test]
     fn a_curve_moves_layer_edges_the_way_it_bends() {
-        let flat = velocity_ranges(2, KNEE_U8, None);
-        // A curve that holds velocity low keeps the soft layer longer.
+        let spans = spans(&regions(b"AB"), (20, 127));
+        let flat = velocity_ranges(&spans, None);
         let soft = [(0.5, 0.1), (1.0, 1.0)];
-        let bent = velocity_ranges(2, KNEE_U8, Some(&soft));
+        let bent = velocity_ranges(&spans, Some(&soft));
         let edge = |r: &[Option<RangeInclusive<u8>>]| *r[0].clone().unwrap().end();
         assert!(edge(&bent) > edge(&flat));
-        assert_eq!(curved(127, Some(&soft)), 1.0);
-        assert_eq!(curved(0, Some(&soft)), 0.0);
     }
 
-    const KNEE_U8: (u8, u8) = (20, 127);
+    /// `laylim` caps: the smaller of pad and kit per region; negative and
+    /// absent mean none.
+    #[test]
+    fn caps_take_the_smaller_limit_per_region() {
+        for a in -1..6 {
+            for b in -1..6 {
+                for region in [Region::Soft, Region::Main, Region::Hard] {
+                    let mut pad = [9, 9, 9];
+                    let mut kit = [9, 9, 9];
+                    pad[region.index()] = a;
+                    kit[region.index()] = b;
+                    let got = cap(Some(&pad), Some(&kit), region);
+                    let want = match (a >= 0, b >= 0) {
+                        (true, true) => Some(a.min(b) as usize),
+                        (true, false) => Some(a as usize),
+                        (false, true) => Some(b as usize),
+                        (false, false) => None,
+                    };
+                    assert_eq!(got, want);
+                }
+            }
+        }
+        assert_eq!(cap(None, None, Region::Main), None);
+    }
+
+    fn law() -> VelGain {
+        VelGain {
+            cutoff: None,
+            soft: true,
+            normalized: None,
+            knee_width: 108.0,
+            k: SOFT_K,
+        }
+    }
+
+    /// The gain law from its statement, against an independent evaluation:
+    /// unity at each layer's nominal and above the top; a velocity cutoff
+    /// scales linearly to zero at velocity 1; between layers the level moves
+    /// half way (in log) towards the neighbour's level ratio at its nominal.
+    #[test]
+    fn velocity_gain_is_unity_at_nominals_and_halfway_at_neighbours() {
+        let spans = spans(&regions(b"ABCDEF"), (20, 127));
+        let levels: Vec<f64> = (0..spans.len())
+            .map(|i| 0.05 * 1.6f64.powi(i as i32))
+            .collect();
+        for (k, s) in spans.iter().enumerate() {
+            assert!((velocity_gain(s.nominal, k, &spans, &levels, law()) - 1.0).abs() < 1e-12);
+        }
+        for k in 0..spans.len() - 1 {
+            let (a, b) = (spans[k].nominal, spans[k + 1].nominal);
+            let at_next = velocity_gain(b, k, &spans, &levels, law());
+            let want = (levels[k + 1] / levels[k]).sqrt();
+            if f64::from(b) < f64::from(spans.last().unwrap().nominal) {
+                assert!((at_next - want).abs() < 1e-9, "{k}: {at_next} {want}");
+            }
+            // Monotone over the velocities that play layer k from its nominal up.
+            let g: Vec<f64> = (a..=b.min(spans[k].hi))
+                .map(|v| velocity_gain(v, k, &spans, &levels, law()))
+                .collect();
+            assert!(g.windows(2).all(|w| w[0] <= w[1] + 1e-12));
+        }
+        // Above the top layer's nominal: as played.
+        let top = spans.len() - 1;
+        for v in spans[top].nominal..=127 {
+            assert_eq!(velocity_gain(v, top, &spans, &levels, law()), 1.0);
+        }
+        // Cutoff: linear in v − 1 under it.
+        let c = 40.0;
+        let cut = VelGain {
+            cutoff: Some(c),
+            ..law()
+        };
+        for v in [1u8, 10, 20, 39] {
+            let ratio = velocity_gain(v, 1, &spans, &levels, cut)
+                / velocity_gain(v, 1, &spans, &levels, law());
+            assert!((ratio - (f64::from(v) - 1.0) / (c - 1.0)).abs() < 1e-12);
+        }
+        // Soft law: exponential below the softest nominal, 1 at it.
+        let v0 = f64::from(spans[0].nominal);
+        for v in 1..spans[0].nominal {
+            let g = velocity_gain(v, 0, &spans, &levels, law());
+            let want = (SOFT_K * (f64::from(v) - v0) / 108.0).exp();
+            assert!((g - want).abs() < 1e-12);
+            let off = VelGain {
+                soft: false,
+                ..law()
+            };
+            assert_eq!(velocity_gain(v, 0, &spans, &levels, off), 1.0);
+        }
+    }
+
+    #[test]
+    fn a_level_falling_towards_velocity_is_not_followed() {
+        let spans = spans(&regions(b"ABCD"), (20, 127));
+        // Levels fall with layer: no interpolation anywhere.
+        let levels = [0.4, 0.3, 0.2, 0.1];
+        for k in 0..spans.len() {
+            for v in spans[0].nominal..spans[spans.len() - 1].nominal {
+                assert_eq!(velocity_gain(v, k, &spans, &levels, law()), 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn cycle_statements_set_and_clear_flags_in_order() {
+        let w = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let d = Pick::read(&[], None, None);
+        assert_eq!((d.cycle, d.borrow, d.random), (true, false, true));
+        let p = Pick::read(&[w("S")], None, None);
+        assert!(p.cycle && p.borrow);
+        let p = Pick::read(&[w("S"), w("NOT S L H")], None, None);
+        assert!(!p.cycle && !p.borrow);
+        let p = Pick::read(&[w("NOT ALL"), w("H")], Some(false), None);
+        assert_eq!((p.cycle, p.borrow, p.random), (true, false, false));
+        assert!(!Pick::read(&[], None, Some(true)).random);
+    }
+
+    /// A fade reaches silence at `fadetime`; the relax cap and the ambience
+    /// extension follow their statements.
+    #[test]
+    fn fade_lengths() {
+        for t in [0.02, 0.2, 0.35, 0.8] {
+            assert_eq!(fade_seconds(t, None, None, false), t);
+            assert_eq!(fade_seconds(t, None, Some(0.5), true), t + 0.5);
+            assert_eq!(fade_seconds(t, None, Some(0.5), false), t);
+            let r = 0.01;
+            assert!(
+                (fade_seconds(t, Some(r), None, false) - t.min(r * 23.025_850_93)).abs() < 1e-9
+            );
+        }
+    }
 
     #[test]
     fn key_runs_join_neighbours() {
