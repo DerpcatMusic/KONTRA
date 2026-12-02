@@ -2,6 +2,7 @@
 //! presets folder, written atomically via temp files and scoped strictly to
 //! `.kontra` files inside the presets directory.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -155,6 +156,10 @@ pub struct UserPreset {
     /// The player's mixer edits, put back after the instrument loads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mixer: Vec<MixerEdit>,
+    /// Load-time options the base is translated with (a drum kit's swaps,
+    /// `drum.<position>` = piece), as a project's part keeps them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub load_overrides: BTreeMap<String, String>,
 }
 
 /// KONTRA's presets folder.
@@ -411,6 +416,7 @@ mod tests {
             slot_types: Vec::new(),
             slot_responses: Vec::new(),
             mixer: Vec::new(),
+            load_overrides: BTreeMap::new(),
         }
     }
 

@@ -265,8 +265,9 @@ fn mixer_model_derives_strips_from_kontakt_multibus_and_uvi_aux_ir() {
         }
     )));
     assert_eq!(kbus_strips[1].name, "Kick");
-    assert_eq!(kbus_strips[1].inserts.len(), 1);
-    assert_eq!(kbus_strips[1].inserts[0].name, "EQ");
+    let kick_fx: Vec<_> = kbus_strips[1].inserts.iter().filter(|i| !i.empty).collect();
+    assert_eq!(kick_fx.len(), 1);
+    assert_eq!(kick_fx[0].name, "EQ");
     assert!(
         kmodel
             .strips
@@ -282,7 +283,7 @@ fn mixer_model_derives_strips_from_kontakt_multibus_and_uvi_aux_ir() {
         "instrument main rack must publish as a Rack strip"
     );
 
-    // 3. Buses past `BUSES` cap are reported read-only with a reason (never hidden).
+    // 3. Buses past the `BUSES` meter cap stay editable: only the meter is capped.
     let over_cap = ir::Instrument {
         name: "ManyBuses".into(),
         buses: (0..BUSES + 2)
@@ -304,16 +305,26 @@ fn mixer_model_derives_strips_from_kontakt_multibus_and_uvi_aux_ir() {
     assert_eq!(omodel.strips.len(), oplan.buses.len());
     for (i, strip) in omodel.strips.iter().enumerate() {
         assert_eq!(strip.bus, Some(i as u16));
-        if i < BUSES {
-            assert_eq!(strip.meter_bus, Some(i as u8));
-            assert!(strip.read_only_reason.is_none());
-        } else {
-            assert_eq!(strip.meter_bus, None);
-            assert!(
-                strip.read_only_reason.is_some(),
-                "bus {i} past BUSES={BUSES} must report read_only_reason"
-            );
-        }
+        assert!(
+            strip.read_only_reason.is_none(),
+            "bus {i} must be editable whatever the meter cap"
+        );
+        let metered = (i < BUSES).then_some(i as u8);
+        assert_eq!(strip.meter_bus, metered);
+    }
+    // Every bus past the cap takes a mute and a fader edit.
+    let last = u16::try_from(omodel.strips.len() - 1).unwrap();
+    let past: Vec<u16> = (u16::try_from(BUSES).unwrap()..=last).collect();
+    assert!(!past.is_empty(), "the patch must reach past the meter cap");
+    for &b in &past {
+        rack.set_bus_mute(2, b, true);
+        rack.set_param(2, ir::Scope::Bus(b), ir::ParamAddr::Volume, 0.5);
+    }
+    let omodel = rack.parts()[2].as_ref().unwrap().mixer.model();
+    for &b in &past {
+        let strip = omodel.strips.iter().find(|s| s.bus == Some(b)).unwrap();
+        assert!(strip.mute, "bus {b} past the meter cap must take a mute");
+        assert!((strip.volume_db - 20.0 * 0.5_f32.log10()).abs() < 1e-3);
     }
 }
 
@@ -1392,5 +1403,147 @@ fn engaged_off(kind: &ir::EffectKind) -> bool {
         ir::EffectKind::Eq(bands) => bands.iter().all(|b| b.gain_db == 0.0),
         ir::EffectKind::Stereo { width, pan } => *width == 0.5 && *pan == 0.0,
         _ => false,
+    }
+}
+
+/// A strip whose rack a translator sized exactly to its effects (no empty
+/// slot) still offers one past its end; filling it grows the live rack (the
+/// render changes), shows the new effect with room for one more, and saves
+/// the edit. Strips stop offering room at `MAX_INSERTS`.
+#[test]
+fn a_full_rack_offers_a_slot_past_its_end_until_the_insert_cap() {
+    use kontra_host::mixer::MAX_INSERTS;
+    let cut = 0.25_f32;
+    let mut bus = ir::Bus::new("Lead");
+    bus.inserts = vec![Some(effect(ir::EffectKind::Gain(cut)))];
+    let full = bus.inserts.len();
+    let inst = ir::Instrument {
+        name: "Full".into(),
+        buses: vec![ir::Bus::new("Main"), bus],
+        groups: vec![sine_group("Lead", 1)],
+        ..ir::Instrument::DEFAULT
+    };
+    let store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let (mut rack, mut audio) = Rack::new(RATE, store, 512);
+    rack.load_ir(0, inst, None).unwrap();
+    let rack_of = MixerRack::Bus(1);
+    let lead = |rack: &Rack| {
+        let model = rack.parts()[0].as_ref().unwrap().mixer.model().clone();
+        model
+            .strips
+            .into_iter()
+            .find(|s| s.rack == Some(rack_of))
+            .unwrap()
+    };
+    let room = |rack: &Rack| {
+        let strip = lead(rack);
+        let empty: Vec<u8> = (strip.inserts.iter())
+            .filter(|i| i.empty && i.rack.is_none())
+            .map(|i| i.slot)
+            .collect();
+        empty
+    };
+    assert_eq!(
+        room(&rack),
+        [u8::try_from(full).unwrap()],
+        "one slot past the end"
+    );
+    let kinds = rack.parts()[0]
+        .as_ref()
+        .unwrap()
+        .mixer
+        .model()
+        .kinds
+        .clone();
+    let filter = kinds.iter().find(|k| k.name == "Filter").unwrap();
+
+    audio.process(512, &[note_on(60)]);
+    let before = settled_bus_peak(&rack, &mut audio, 1);
+    let slot = room(&rack)[0];
+    rack.swap_slot(0, rack_of, slot, Some(filter.ty));
+    let after = settled_bus_peak(&rack, &mut audio, 1);
+    assert!(
+        (after / before - 1.0).abs() > 0.02,
+        "the added {} sounds ({before} -> {after})",
+        filter.name
+    );
+    let p = rack.parts()[0].as_ref().unwrap();
+    let plan_len = p.plan.as_ref().unwrap().buses[1].inserts.len();
+    assert_eq!(plan_len, full + 1, "the rack grew by the added slot");
+    let strip = lead(&rack);
+    let added = strip.inserts.iter().find(|i| i.slot == slot).unwrap();
+    assert_eq!(added.name, filter.name);
+    let first = strip.inserts.iter().find(|i| i.slot == 0).unwrap();
+    assert!(!first.empty, "the translator's effect stays");
+    assert_eq!(room(&rack), [slot + 1], "room for one more");
+    let edits = rack.parts()[0].as_ref().unwrap().mixer.edits().to_vec();
+    assert!(
+        edits.iter().any(|e| e.slot().map(|s| s.1) == Some(slot)),
+        "the added effect saves with the part: {edits:?}"
+    );
+
+    // Fill to the cap: then no slot is offered.
+    while let Some(&next) = room(&rack).first() {
+        rack.swap_slot(0, rack_of, next, Some(filter.ty));
+    }
+    let p = rack.parts()[0].as_ref().unwrap();
+    assert_eq!(p.plan.as_ref().unwrap().buses[1].inserts.len(), MAX_INSERTS);
+    let shown = lead(&rack)
+        .inserts
+        .iter()
+        .filter(|i| i.rack.is_none())
+        .count();
+    assert_eq!(shown, MAX_INSERTS);
+}
+
+/// One player edit of a rack, for tests that try each.
+type Edit = dyn Fn(&mut Rack);
+
+/// Every mixer edit the player makes marks the part changed, as a script
+/// control does, so its preset shows as edited and a project saves it so.
+#[test]
+fn every_mixer_edit_marks_the_part_changed() {
+    use kontra_protocol::mixer::SlotEdit;
+    let make = || {
+        let mut bus = ir::Bus::new("Lead");
+        bus.inserts = vec![Some(effect(ir::EffectKind::Gain(0.5)))];
+        ir::Instrument {
+            name: "Edits".into(),
+            buses: vec![ir::Bus::new("Main"), bus],
+            groups: vec![sine_group("Lead", 1)],
+            ..ir::Instrument::DEFAULT
+        }
+    };
+    let rack_of = MixerRack::Bus(1);
+    let edits: Vec<(&str, Box<Edit>)> = vec![
+        (
+            "volume",
+            Box::new(|r| r.set_param(0, ir::Scope::Bus(1), ir::ParamAddr::Volume, 0.5)),
+        ),
+        (
+            "pan",
+            Box::new(|r| r.set_param(0, ir::Scope::Bus(1), ir::ParamAddr::Pan, -0.5)),
+        ),
+        ("mute", Box::new(|r| r.set_bus_mute(0, 1, true))),
+        ("solo", Box::new(|r| r.set_bus_solo(0, 1, true))),
+        (
+            "bypass",
+            Box::new(move |r| r.edit_slot(0, rack_of, 0, SlotEdit::Bypass(true), 0)),
+        ),
+        (
+            "remove",
+            Box::new(move |r| r.swap_slot(0, rack_of, 0, None)),
+        ),
+        ("route", Box::new(|r| r.route_bus(0, 1, 1))),
+    ];
+    for (what, edit) in &edits {
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let (mut rack, _audio) = Rack::new(RATE, store, 512);
+        rack.load_ir(0, make(), None).unwrap();
+        assert!(!rack.parts()[0].as_ref().unwrap().modified, "a fresh load");
+        edit(&mut rack);
+        let p = rack.parts()[0].as_ref().unwrap();
+        assert!(!p.mixer.edits().is_empty(), "{what} is a mixer edit");
+        assert!(p.modified, "{what} marks the part changed");
     }
 }

@@ -116,13 +116,13 @@ impl Rack {
         }
         let user = crate::presets::read(path)?;
         let slots = crate::state::live_slots(&user.slot_types, &user.slot_responses, &user.mixer);
-        Some(self.load_saved(part, path, &user.scripts, &slots))
+        Some(self.load_saved_with_overrides(part, path, &user.scripts, &slots, user.load_overrides))
     }
 
     /// The user preset at `path` as a [`Preset`] for `part`: its values by
     /// the slot each of the part's scripts sits in. None for other files,
-    /// and when its effect types or responses differ from the part's (those
-    /// only a load puts in).
+    /// and when its effect types, responses, mixer edits or load options
+    /// (drum swaps) differ from the part's (those only a load puts in).
     pub(crate) fn user_preset(&self, part: usize, path: &Path) -> Option<Preset> {
         let user = crate::presets::read(path)?;
         let p = self.parts.get(part)?.as_ref()?;
@@ -130,7 +130,8 @@ impl Rack {
         let now = p.slots();
         if !(same(&slots.types, &now.types)
             && same(&slots.responses, &now.responses)
-            && same(&slots.mixer, &now.mixer))
+            && same(&slots.mixer, &now.mixer)
+            && user.load_overrides == p.load_overrides)
         {
             return None;
         }
@@ -179,6 +180,7 @@ impl Rack {
             slot_types,
             slot_responses,
             mixer,
+            load_overrides: p.load_overrides.clone(),
         };
         let path = crate::presets::save(folder, library, name, &preset, overwrite)?;
         self.set_preset(part, &path);

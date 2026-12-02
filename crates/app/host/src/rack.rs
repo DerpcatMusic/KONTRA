@@ -599,16 +599,30 @@ impl Rack {
         scripts: &[Vec<String>],
         slots: &crate::state::LiveSlots,
     ) -> Result<(), crate::Error> {
+        self.load_saved_with_overrides(part, path, scripts, slots, BTreeMap::new())
+    }
+
+    /// [`Rack::load_saved`] translating with load-time options `overrides`
+    /// (a drum kit's swaps), which the part keeps.
+    pub(crate) fn load_saved_with_overrides(
+        &mut self,
+        part: usize,
+        path: &Path,
+        scripts: &[Vec<String>],
+        slots: &crate::state::LiveSlots,
+        overrides: BTreeMap<String, String>,
+    ) -> Result<(), crate::Error> {
         let path = &crate::relink::resolve(&self.libraries, path, &[]);
         if let Some(progress) = self.store.progress() {
             progress.begin();
         }
-        let mut instrument = crate::instrument::read_saved(path, scripts, &self.known.1)?;
+        let mut instrument =
+            crate::instrument::read_saved_with_options(path, scripts, &self.known.1, &overrides)?;
         for (script, saved) in instrument.scripts.iter_mut().zip(scripts) {
             script.saved.clone_from(saved);
         }
         instrument.recalled = false;
-        self.load_built(part, instrument, Some(path.to_owned()), slots)
+        self.load_built_with_overrides(part, instrument, Some(path.to_owned()), slots, overrides)
     }
 
     /// Saved script values for `part` as of the last [`Rack::tick`].
@@ -1187,8 +1201,10 @@ impl Rack {
         let Some(generation) = self.part_generation(part) else {
             return;
         };
-        if let Some(Some(p)) = self.parts.get_mut(part) {
-            p.mixer.note_param(scope, addr, value);
+        if let Some(Some(p)) = self.parts.get_mut(part)
+            && p.mixer.note_param(scope, addr, value)
+        {
+            p.modified = true;
         }
         self.send(Command::SetParam {
             part,
@@ -1212,7 +1228,10 @@ impl Rack {
             .parts
             .get_mut(part)
             .and_then(Option::as_mut)
-            .map_or_else(Vec::new, |p| p.mixer.set_mute(bus, muted));
+            .map_or_else(Vec::new, |p| {
+                p.modified = true;
+                p.mixer.set_mute(bus, muted)
+            });
         for (bus, effective_mute) in updates {
             self.send(Command::BusMute {
                 part,
@@ -1236,7 +1255,10 @@ impl Rack {
             .parts
             .get_mut(part)
             .and_then(Option::as_mut)
-            .map_or_else(Vec::new, |p| p.mixer.set_solo(bus, solo));
+            .map_or_else(Vec::new, |p| {
+                p.modified = true;
+                p.mixer.set_solo(bus, solo)
+            });
         for (bus, effective_mute) in updates {
             self.send(Command::BusMute {
                 part,
@@ -1265,6 +1287,7 @@ impl Rack {
         };
         if let Some(Some(p)) = self.parts.get_mut(part) {
             p.mixer.edit_slot(rack, slot, edit);
+            p.modified = true;
         }
         if let ir::RackAt::Group(g) = at {
             self.rebuild_group(part, g, None);
@@ -1309,7 +1332,16 @@ impl Rack {
         let Some(Some(p)) = self.parts.get_mut(part) else {
             return;
         };
+        let appends = (p.plan.as_deref()).is_some_and(|plan| crate::mixer::appends(plan, at, slot));
+        if appends && kind.is_none() {
+            return;
+        }
         p.mixer.swap_slot(rack, slot, kind.map(str::to_owned));
+        p.modified = true;
+        if appends {
+            self.append_slot(part, at);
+            return;
+        }
         // What a script loaded into the slot goes with what it held.
         p.slot_types.retain(|&(a, s, _)| (a, s) != (at, slot));
         p.slot_responses.retain(|&(a, s, _)| (a, s) != (at, slot));
@@ -1360,10 +1392,44 @@ impl Rack {
             return;
         }
         p.mixer.route(bus, output);
+        p.modified = true;
         crate::mixer::put(&mut plan, p.mixer.edits());
         let racks =
             kontra_engine::PreparedRacks::build(&plan, rate, false, &[], &[]).route(&plan, rate, b);
         let plan = Arc::new(plan);
+        p.plan = Some(Arc::clone(&plan));
+        self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
+    }
+
+    /// The player added an effect past the end of rack `at`: the engine's
+    /// racks have a fixed slot count, so the rack is built again here, off
+    /// the audio thread, from the part's plan with the mixer's edits put in
+    /// (which grow it, [`crate::mixer::put`]), and swapped in between blocks
+    /// with the plan.
+    fn append_slot(&mut self, part: usize, at: ir::RackAt) {
+        let Some(generation) = self.part_generation(part) else {
+            return;
+        };
+        let rate = self.rate;
+        let Some(Some(p)) = self.parts.get_mut(part) else {
+            return;
+        };
+        let Some(mut plan) = p.plan.as_deref().cloned() else {
+            return;
+        };
+        crate::mixer::put(&mut plan, p.mixer.edits());
+        let build = |program, buses: &[usize]| {
+            kontra_engine::PreparedRacks::build(&plan, rate, program, buses, &[])
+        };
+        let racks = match at {
+            ir::RackAt::Inserts => build(true, &[]),
+            ir::RackAt::MainBus => build(false, &[0]),
+            ir::RackAt::Bus(b) => build(false, &[usize::from(b) + 1]),
+            ir::RackAt::Group(_) | ir::RackAt::Main | ir::RackAt::Sends => return,
+        };
+        let plan = Arc::new(plan);
+        // The model shows the new slot and room for one more.
+        p.mixer.refresh(&plan);
         p.plan = Some(Arc::clone(&plan));
         self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
     }

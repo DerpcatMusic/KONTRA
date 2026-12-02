@@ -370,6 +370,12 @@ fn parts() -> Vec<Part> {
                         rack: Some(kontra_protocol::mixer::MixerRack::Bus(0)),
                         meter_bus: Some(0),
                         volume_db: 0.0,
+                        // The host offers one slot past every bus rack's end.
+                        inserts: vec![kontra_protocol::mixer::InsertSlot {
+                            slot: 0,
+                            empty: true,
+                            ..Default::default()
+                        }],
                         ..Default::default()
                     },
                     kontra_protocol::mixer::MixerStrip {
@@ -425,11 +431,19 @@ fn parts() -> Vec<Part> {
                         meter_bus: Some(2),
                         volume_db: -6.0,
                         output: 2,
-                        inserts: vec![kontra_protocol::mixer::InsertSlot {
-                            slot: 0,
-                            name: "Reverb".into(),
-                            ..Default::default()
-                        }],
+                        // A rack sized to its effects, with the slot past its end.
+                        inserts: vec![
+                            kontra_protocol::mixer::InsertSlot {
+                                slot: 0,
+                                name: "Reverb".into(),
+                                ..Default::default()
+                            },
+                            kontra_protocol::mixer::InsertSlot {
+                                slot: 1,
+                                empty: true,
+                                ..Default::default()
+                            },
+                        ],
                         ..Default::default()
                     },
                 ],

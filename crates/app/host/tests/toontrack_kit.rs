@@ -380,6 +380,62 @@ fn drum_swap_retranslates_only_swapped_position_keeps_mixer_edits_and_refreshes_
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A user preset keeps the kit's drum swaps, as a project's part does: the
+/// file carries them, and loading it into a part that plays the other piece
+/// loads the saved one (it does not recall over the part's kit). A swap
+/// keeps the bus list, so mixer edits keyed by bus index stay on their bus.
+#[test]
+fn a_user_preset_keeps_drum_swaps() {
+    let _guard = IO_METER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!("kontra-swap-preset-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let kit = write_synthetic_sdx(&root);
+    let store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let (mut rack, _audio) = Rack::new(48_000, store, 512);
+    rack.load(0, &kit).unwrap();
+    let buses = |rack: &Rack| {
+        let p = rack.parts()[0].as_ref().unwrap();
+        let plan = p.plan.as_deref().unwrap();
+        plan.buses
+            .iter()
+            .map(|b| b.name.clone())
+            .collect::<Vec<_>>()
+    };
+    let first = zone_lengths_for_key(&rack, 0, 38);
+    let before = buses(&rack);
+    rack.rebuild_option(0, "drum.Snare".into(), "S2".into())
+        .unwrap();
+    let swapped = zone_lengths_for_key(&rack, 0, 38);
+    assert_ne!(first, swapped, "the swap changes the snare");
+    assert_eq!(buses(&rack), before, "a drum swap keeps the bus list");
+    let swaps = rack.parts()[0].as_ref().unwrap().load_overrides.clone();
+    assert!(!swaps.is_empty());
+
+    let folder = root.join("presets");
+    let path = rack
+        .save_preset(
+            0,
+            &folder,
+            "Swap Test",
+            "Mine",
+            kontra_host::presets::Overwrite::Create,
+        )
+        .unwrap();
+    let file = kontra_host::presets::read(&path).unwrap();
+    assert_eq!(file.load_overrides, swaps, "the file carries the swaps");
+
+    // Back to the first piece, then the preset: it loads the saved swap.
+    rack.rebuild_option(0, "drum.Snare".into(), "S1".into())
+        .unwrap();
+    assert_eq!(zone_lengths_for_key(&rack, 0, 38), first);
+    rack.load(0, &path).unwrap();
+    assert_eq!(zone_lengths_for_key(&rack, 0, 38), swapped);
+    let p = rack.parts()[0].as_ref().unwrap();
+    assert_eq!(p.load_overrides, swaps, "the part keeps the swaps");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn real_avatar_drum_swap_timing_and_mixer_preservation() {
     let _guard = IO_METER_LOCK.lock().unwrap_or_else(|e| e.into_inner());

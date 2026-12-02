@@ -101,9 +101,9 @@ pub struct MixerStrip {
     pub inserts: Vec<InsertSlot>,
     /// Outgoing sends from this strip.
     pub sends: Vec<MixerSend>,
-    /// Non-empty when the engine cannot address this strip (for example a bus
-    /// past the `BUSES` meter cap, or an inserts-only rack strip): rendered
-    /// read-only with this reason.
+    /// Non-empty when the engine cannot address this strip (an inserts-only
+    /// rack strip): rendered read-only with this reason. A bus past the
+    /// `BUSES` meter cap stays editable; it only has no meter.
     pub read_only_reason: Option<String>,
 }
 

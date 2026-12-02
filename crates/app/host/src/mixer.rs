@@ -2,8 +2,8 @@
 //!
 //! Never inspects or branches on a source format: strips, kinds (`Main`, `Bus`,
 //! `Aux`, `Rack`), inserts, sends, and meter bindings come solely from the
-//! loaded IR buses and instrument racks. Buses past [`kontra_protocol::BUSES`]
-//! are reported read-only with the reason rather than hidden silently.
+//! loaded IR buses and instrument racks. Every bus is editable; buses past
+//! [`kontra_protocol::BUSES`] only have no meter.
 
 use std::collections::HashSet;
 
@@ -14,6 +14,11 @@ use kontra_protocol::mixer::{
     InsertSlot, MixerModel, MixerRack, MixerSend, MixerStrip, SendTarget, SlotChoice, SlotEdit,
     StripKind,
 };
+
+/// Insert slots a strip's own rack grows to when the player adds effects
+/// (Kontakt's eight bus inserts); a rack a translator made longer keeps its
+/// length but takes no more.
+pub const MAX_INSERTS: usize = 8;
 
 const FLOOR_DB: f32 = -60.0;
 const CEIL_DB: f32 = 12.0;
@@ -62,6 +67,42 @@ pub fn mixer_rack(at: ir::RackAt) -> Option<MixerRack> {
 #[must_use]
 pub fn saved_rack(rack: MixerRack) -> Option<SavedRack> {
     rack_at(rack).map(crate::state::saved)
+}
+
+/// Whether the player can add effects past the end of `at`: racks the
+/// engine rebuilds whole between blocks (a bus's, or the instrument inserts).
+#[must_use]
+pub fn grows(at: ir::RackAt) -> bool {
+    matches!(
+        at,
+        ir::RackAt::Bus(_) | ir::RackAt::MainBus | ir::RackAt::Inserts
+    )
+}
+
+/// `plan`'s slots of rack `at`, when it has that rack and it [`grows`].
+fn rack_mut(plan: &mut Plan, at: ir::RackAt) -> Option<&mut Vec<Option<ir::Effect>>> {
+    match at {
+        ir::RackAt::Inserts => Some(&mut plan.inserts),
+        ir::RackAt::MainBus => plan.buses.first_mut().map(|b| &mut b.inserts),
+        ir::RackAt::Bus(b) => plan
+            .buses
+            .get_mut(usize::from(b) + 1)
+            .map(|b| &mut b.inserts),
+        ir::RackAt::Group(_) | ir::RackAt::Main | ir::RackAt::Sends => None,
+    }
+}
+
+/// Whether slot `slot` of `at` is past the end of `plan`'s rack and the
+/// player may add an effect there ([`grows`], under [`MAX_INSERTS`]).
+#[must_use]
+pub fn appends(plan: &Plan, at: ir::RackAt, slot: u8) -> bool {
+    let len = match at {
+        ir::RackAt::Inserts => Some(plan.inserts.len()),
+        ir::RackAt::MainBus => plan.buses.first().map(|b| b.inserts.len()),
+        ir::RackAt::Bus(b) => plan.buses.get(usize::from(b) + 1).map(|b| b.inserts.len()),
+        _ => None,
+    };
+    grows(at) && usize::from(slot) < MAX_INSERTS && len.is_some_and(|n| usize::from(slot) >= n)
 }
 
 /// Puts `edits` into `plan` (a fresh load, a restart, a script's plan
@@ -132,6 +173,14 @@ fn put_one(plan: &mut Plan, edit: &MixerEdit) -> bool {
             .is_some(),
         E::Kind { rack, slot, kind } => {
             let at = crate::state::live(rack);
+            // An effect the player added past the rack's end grows it.
+            if grows(at)
+                && usize::from(slot) < MAX_INSERTS
+                && let Some(r) = rack_mut(plan, at)
+                && r.len() <= usize::from(slot)
+            {
+                r.resize(usize::from(slot) + 1, None);
+            }
             match (crate::kinds::unit(&kind, at), plan.slot_mut(at, slot)) {
                 (Some(unit), Some(s)) => {
                     *s = Some(unit);
@@ -427,10 +476,11 @@ impl Mixer {
     }
 
     /// Mirrors a live `Scope::Bus(b)` parameter write into the published model
-    /// so the UI reflects edits without waiting for a plan rebuild.
-    pub fn note_param(&mut self, scope: ir::Scope, addr: ir::ParamAddr, value: f32) {
+    /// so the UI reflects edits without waiting for a plan rebuild. Whether
+    /// it was a mixer edit the part saves.
+    pub fn note_param(&mut self, scope: ir::Scope, addr: ir::ParamAddr, value: f32) -> bool {
         let ir::Scope::Bus(bus) = scope else {
-            return;
+            return false;
         };
         match addr {
             ir::ParamAddr::Volume => self.record(MixerEdit::Volume { bus, gain: value }),
@@ -440,10 +490,10 @@ impl Mixer {
                 send,
                 level: value,
             }),
-            _ => {}
+            _ => return false,
         }
         let Some(strip) = self.model.strips.iter_mut().find(|s| s.bus == Some(bus)) else {
-            return;
+            return true;
         };
         let mut changed = false;
         match addr {
@@ -477,6 +527,7 @@ impl Mixer {
         if changed {
             self.revision = self.revision.saturating_add(1);
         }
+        true
     }
 }
 
@@ -573,13 +624,12 @@ pub fn derive(plan: &Plan) -> MixerModel {
         };
         let name = bus_name(b, &bus.name);
         let bus_u16 = u16::try_from(b).ok();
-        let (meter_bus, read_only_reason) = if b < BUSES {
-            (u8::try_from(b).ok(), None)
+        // Every bus the engine holds takes edits; only the shared meter
+        // snapshot is capped at `BUSES` (a fixed, allocation-free array).
+        let meter_bus = if b < BUSES {
+            u8::try_from(b).ok()
         } else {
-            (
-                None,
-                Some(format!("bus {} exceeds the {BUSES}-bus live cap", b + 1)),
-            )
+            None
         };
 
         let (rack, rack_slots): (Option<MixerRack>, &[Option<ir::Effect>]) = if b == 0 {
@@ -599,6 +649,9 @@ pub fn derive(plan: &Plan) -> MixerModel {
         };
 
         let mut inserts = slots(rack_slots);
+        if let Some(rack) = rack {
+            room(rack, rack_slots, &mut inserts);
+        }
         // The group chains feeding this bus process its audio too.
         for (g, group) in plan.groups.iter().enumerate() {
             let Ok(g) = u32::try_from(g) else { break };
@@ -650,7 +703,7 @@ pub fn derive(plan: &Plan) -> MixerModel {
             output: bus.output,
             inserts,
             sends,
-            read_only_reason,
+            read_only_reason: None,
         });
     }
 
@@ -691,6 +744,8 @@ fn rack_strip(
     if !send_rack.is_empty() {
         collect_send_taps(effects, send_rack, &mut sends);
     }
+    let mut inserts = slots(effects);
+    room(rack, effects, &mut inserts);
     MixerStrip {
         name: name.to_owned(),
         kind: StripKind::Rack,
@@ -702,7 +757,7 @@ fn rack_strip(
         mute: false,
         solo: false,
         output: 0,
-        inserts: slots(effects),
+        inserts,
         sends,
         read_only_reason: Some("instrument effect rack (no bus fader)".to_owned()),
     }
@@ -740,6 +795,24 @@ fn collect_send_taps(
                 post_fader: true,
             });
         }
+    }
+}
+
+/// One empty slot past the end of `rack` for the player to add an effect
+/// in, when it grows ([`grows`]) and is under [`MAX_INSERTS`]: no
+/// translator needs to pad its racks. It hangs on the rack's length alone,
+/// so a model derived again after any edit shows the same slots.
+fn room(rack: MixerRack, effects: &[Option<ir::Effect>], inserts: &mut Vec<InsertSlot>) {
+    let grows = rack_at(rack).is_some_and(grows);
+    if !grows || effects.len() >= MAX_INSERTS {
+        return;
+    }
+    if let Ok(slot) = u8::try_from(effects.len()) {
+        inserts.push(InsertSlot {
+            slot,
+            empty: true,
+            ..InsertSlot::default()
+        });
     }
 }
 

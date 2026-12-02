@@ -114,7 +114,10 @@ pub fn read_saved_with_options(
         } else {
             saved
         };
-        let mut out = read_saved_with_options(&user.base, saved, known, overrides)?;
+        // The preset's own load options, with the caller's over them.
+        let mut options = user.load_overrides.clone();
+        options.extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let mut out = read_saved_with_options(&user.base, saved, known, &options)?;
         for (script, saved) in out.scripts.iter_mut().zip(saved) {
             script.saved.clone_from(saved);
         }
