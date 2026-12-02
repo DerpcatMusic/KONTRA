@@ -52,6 +52,63 @@ pub struct Shape {
     pub gain: f32,
 }
 
+const CASCADE_GAIN_RAMP_SAMPLES: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CascadeGainRamp {
+    cur: f64,
+    tgt: f64,
+    step: f64,
+    rem: usize,
+}
+
+impl CascadeGainRamp {
+    fn new(gain: f64) -> Self {
+        Self {
+            cur: gain,
+            tgt: gain,
+            step: 0.0,
+            rem: 0,
+        }
+    }
+
+    fn snap(&mut self, gain: f64) {
+        self.cur = gain;
+        self.tgt = gain;
+        self.step = 0.0;
+        self.rem = 0;
+    }
+
+    fn set_target(&mut self, tgt: f64) {
+        if (tgt - self.tgt).abs() <= 1e-12 {
+            return;
+        }
+        if (tgt - self.cur).abs() <= 1e-12 {
+            self.snap(tgt);
+            return;
+        }
+        self.tgt = tgt;
+        self.step = (tgt - self.cur) / CASCADE_GAIN_RAMP_SAMPLES as f64;
+        self.rem = CASCADE_GAIN_RAMP_SAMPLES;
+    }
+
+    fn is_ramping(&self) -> bool {
+        self.rem > 0
+    }
+
+    fn next_sample(&mut self) -> f64 {
+        if self.rem > 0 {
+            self.cur += self.step;
+            self.rem -= 1;
+            if self.rem == 0 {
+                self.cur = self.tgt;
+                self.step = 0.0;
+            }
+        }
+        self.cur
+    }
+}
+
 /// Applies band-pass compensation for every cascaded two-pole stage after the first.
 fn cascade_gain(pass: Pass, stages: u8, damping: [f32; 3], gain: f32) -> f64 {
     let extra = if pass == Pass::Band {
@@ -231,7 +288,7 @@ fn run_n<const N: usize, const RAMP: bool>(
     state: &mut [[[f64; 2]; 2]; 3],
     mut c: [[f64; 4]; 3],
     tgt: [[f64; 4]; 3],
-    [mut gain, tgt_gain]: [f64; 2],
+    gain_ramp: &mut CascadeGainRamp,
     pass: Pass,
 ) {
     let inv_n = if RAMP {
@@ -244,7 +301,6 @@ fn run_n<const N: usize, const RAMP: bool>(
     } else {
         [[0.0; 4]; 3]
     };
-    let dgain = if RAMP { (tgt_gain - gain) * inv_n } else { 0.0 };
     let mut ic1 = [[0.0f64; 2]; N];
     let mut ic2 = [[0.0f64; 2]; N];
     for ((i1, i2), st) in ic1.iter_mut().zip(&mut ic2).zip(state.iter()) {
@@ -257,8 +313,12 @@ fn run_n<const N: usize, const RAMP: bool>(
                     *v += dv;
                 }
             }
-            gain += dgain;
         }
+        let gain = if RAMP {
+            gain_ramp.next_sample()
+        } else {
+            gain_ramp.cur
+        };
         let mut v = [f64::from(frame[0]), f64::from(frame[1])];
         for ((i1, i2), &cs) in ic1.iter_mut().zip(&mut ic2).zip(c.iter()) {
             v = svf_stage(pass, v, i1, i2, cs);
@@ -280,6 +340,7 @@ pub struct Svf {
     g: f64,
     prev_g: f64,
     prev_damping: [f32; 3],
+    cascade_gain_ramp: CascadeGainRamp,
     one_pole_a: f64,
     state: [[[f64; 2]; 2]; 3],
     rate: f64,
@@ -296,6 +357,12 @@ impl Svf {
             g: 0.0,
             prev_g: 0.0,
             prev_damping: shape.damping,
+            cascade_gain_ramp: CascadeGainRamp::new(cascade_gain(
+                shape.pass,
+                shape.stages,
+                shape.damping,
+                shape.gain,
+            )),
             one_pole_a: 1.0,
             state: [[[0.0; 2]; 2]; 3],
             rate: 1.0,
@@ -334,6 +401,27 @@ impl Svf {
         })
     }
 
+    #[inline]
+    fn target_cascade_gain(&self) -> f64 {
+        cascade_gain(
+            self.shape.pass,
+            self.shape.stages,
+            self.shape.damping,
+            self.shape.gain,
+        )
+    }
+
+    #[inline]
+    fn prepare_cascade_gain_ramp(&mut self) -> f64 {
+        let tgt = self.target_cascade_gain();
+        if self.prev_g <= 0.0 {
+            self.cascade_gain_ramp.snap(tgt);
+        } else {
+            self.cascade_gain_ramp.set_target(tgt);
+        }
+        tgt
+    }
+
     /// Moves the cutoff to `hz` at `rate`, held below 0.49 of the rate.
     pub fn set_cutoff(&mut self, hz: f32, rate: u32) {
         let rate = f64::from(rate.max(1));
@@ -345,6 +433,8 @@ impl Svf {
             if first {
                 self.prev_g = self.g;
                 self.prev_damping = self.shape.damping;
+                let gain = self.target_cascade_gain();
+                self.cascade_gain_ramp.snap(gain);
             }
         }
         (self.hz, self.rate) = (hz as f32, rate);
@@ -381,6 +471,8 @@ impl Svf {
         {
             self.prev_g = g;
             self.prev_damping = self.shape.damping;
+            let tgt_gain = self.target_cascade_gain();
+            self.cascade_gain_ramp.snap(tgt_gain);
             return;
         }
         let pass = self.shape.pass;
@@ -400,16 +492,39 @@ impl Svf {
             })
         };
         let c = stage_c(g, self.shape.damping);
-        let tgt_gain = cascade_gain(pass, self.shape.stages, self.shape.damping, self.shape.gain);
-        let ramping = (self.prev_g - g).abs() > 1e-9 || self.prev_damping != self.shape.damping;
+        self.prepare_cascade_gain_ramp();
+        let coeff_ramping =
+            (self.prev_g - g).abs() > 1e-9 || self.prev_damping != self.shape.damping;
+        let ramping = (coeff_ramping && self.prev_g > 0.0) || self.cascade_gain_ramp.is_ramping();
         macro_rules! dispatch {
-            ($ramp:expr, $c0:expr, $gains:expr) => {{
+            ($ramp:expr, $c0:expr) => {{
                 macro_rules! arm {
                     ($p:expr) => {
                         match self.shape.stages {
-                            1 => run_n::<1, $ramp>(io, &mut self.state, $c0, c, $gains, $p),
-                            2 => run_n::<2, $ramp>(io, &mut self.state, $c0, c, $gains, $p),
-                            _ => run_n::<3, $ramp>(io, &mut self.state, $c0, c, $gains, $p),
+                            1 => run_n::<1, $ramp>(
+                                io,
+                                &mut self.state,
+                                $c0,
+                                c,
+                                &mut self.cascade_gain_ramp,
+                                $p,
+                            ),
+                            2 => run_n::<2, $ramp>(
+                                io,
+                                &mut self.state,
+                                $c0,
+                                c,
+                                &mut self.cascade_gain_ramp,
+                                $p,
+                            ),
+                            _ => run_n::<3, $ramp>(
+                                io,
+                                &mut self.state,
+                                $c0,
+                                c,
+                                &mut self.cascade_gain_ramp,
+                                $p,
+                            ),
                         }
                     };
                 }
@@ -421,13 +536,15 @@ impl Svf {
                 }
             }};
         }
-        if ramping && self.prev_g > 0.0 {
-            let c0 = stage_c(self.prev_g, self.prev_damping);
-            let prev_gain =
-                cascade_gain(pass, self.shape.stages, self.prev_damping, self.shape.gain);
-            dispatch!(true, c0, [prev_gain, tgt_gain]);
+        if ramping {
+            let c0 = if coeff_ramping && self.prev_g > 0.0 {
+                stage_c(self.prev_g, self.prev_damping)
+            } else {
+                c
+            };
+            dispatch!(true, c0);
         } else {
-            dispatch!(false, c, [tgt_gain, tgt_gain]);
+            dispatch!(false, c);
         }
         self.prev_g = g;
         self.prev_damping = self.shape.damping;
@@ -490,6 +607,8 @@ impl Svf {
         self.state = [[[0.0; 2]; 2]; 3];
         self.prev_g = self.g;
         self.prev_damping = self.shape.damping;
+        let gain = self.target_cascade_gain();
+        self.cascade_gain_ramp.snap(gain);
         match &mut self.ladder {
             Some(Kernel::OnePole(state)) => *state = [0.0; 2],
             Some(other) => on_ladder!(other, (), |l| l.reset()),
@@ -733,21 +852,16 @@ impl Svf {
             }
         }
         for (f, buf) in filters.iter_mut().zip(io.iter_mut()) {
-            let s = &f.shape;
-            let prev = cascade_gain(s.pass, s.stages, f.prev_damping, s.gain);
-            let tgt = cascade_gain(s.pass, s.stages, s.damping, s.gain);
-            let ramp = f.prev_g > 0.0 && (prev - tgt).abs() > 1e-12;
-            (f.prev_g, f.prev_damping) = (f.g, s.damping);
-            if ramp || tgt != 1.0 {
-                let dgain = if ramp {
-                    (tgt - prev) / buf.len().max(1) as f64
-                } else {
-                    0.0
-                };
-                let mut cur = if ramp { prev } else { tgt };
+            let tgt = f.prepare_cascade_gain_ramp();
+            (f.prev_g, f.prev_damping) = (f.g, f.shape.damping);
+            if f.cascade_gain_ramp.is_ramping() {
                 for frame in buf.iter_mut() {
-                    cur += dgain;
-                    let g = cur as f32;
+                    let g = f.cascade_gain_ramp.next_sample() as f32;
+                    *frame = [frame[0] * g, frame[1] * g];
+                }
+            } else if tgt != 1.0 {
+                let g = tgt as f32;
+                for frame in buf.iter_mut() {
                     *frame = [frame[0] * g, frame[1] * g];
                 }
             }
@@ -1030,6 +1144,115 @@ mod tests {
             .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
             .fold(0.0f32, f32::max);
         assert!(settled_err < 5e-5, "settled batch diff {settled_err:e}");
+    }
+
+    #[test]
+    fn band_pass_cascade_gain_ramp_persists_across_split_calls() {
+        let mut base = Svf::new(Shape {
+            pass: Pass::Band,
+            hz: 1000.0,
+            stages: 2,
+            ladder: None,
+            damping: [1.0, 2.0, 1.0],
+            gain: 1.0,
+        });
+        base.set_cutoff(1000.0, 48_000);
+        let sine_frame = |i: usize| -> [f32; 2] {
+            let v = (std::f64::consts::TAU * 1000.0 * i as f64 / 48_000.0).sin() as f32;
+            [v, v]
+        };
+        let mut warmup: [[f32; 2]; 128] = std::array::from_fn(sine_frame);
+        base.process(&mut warmup);
+
+        base.set_damping([1.0, 0.5, 1.0]);
+        let mut scalar_whole = base.clone();
+        let mut scalar_split = base.clone();
+        let mut batch_whole = [base.clone(), base.clone(), base.clone(), base.clone()];
+        let mut batch_split = [base.clone(), base.clone(), base.clone(), base];
+
+        let block: [[f32; 2]; CASCADE_GAIN_RAMP_SAMPLES] =
+            std::array::from_fn(|i| sine_frame(128 + i));
+
+        let mut sw_buf = block;
+        scalar_whole.process(&mut sw_buf);
+
+        let mut bw_buf = [block; 4];
+        {
+            let [f0, f1, f2, f3] = &mut batch_whole;
+            let [b0, b1, b2, b3] = &mut bw_buf;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
+        }
+
+        let mut ss_buf = block;
+        let (ss_head, ss_tail) = ss_buf.split_at_mut(1);
+        scalar_split.process(ss_head);
+
+        let mut bs_buf = [block; 4];
+        {
+            let [f0, f1, f2, f3] = &mut batch_split;
+            let [b0, b1, b2, b3] = &mut bs_buf;
+            let (b0_head, _) = b0.split_at_mut(1);
+            let (b1_head, _) = b1.split_at_mut(1);
+            let (b2_head, _) = b2.split_at_mut(1);
+            let (b3_head, _) = b3.split_at_mut(1);
+            Svf::process_4_full_batch([f0, f1, f2, f3], [b0_head, b1_head, b2_head, b3_head]);
+        }
+
+        assert_eq!(
+            scalar_split.cascade_gain_ramp.rem,
+            CASCADE_GAIN_RAMP_SAMPLES - 1
+        );
+        assert_eq!(
+            batch_split[0].cascade_gain_ramp.rem,
+            CASCADE_GAIN_RAMP_SAMPLES - 1
+        );
+        assert!(
+            (scalar_split.cascade_gain_ramp.cur - batch_split[0].cascade_gain_ramp.cur).abs()
+                <= 1e-12
+        );
+
+        scalar_split.process(ss_tail);
+        {
+            let [f0, f1, f2, f3] = &mut batch_split;
+            let [b0, b1, b2, b3] = &mut bs_buf;
+            let (_, b0_tail) = b0.split_at_mut(1);
+            let (_, b1_tail) = b1.split_at_mut(1);
+            let (_, b2_tail) = b2.split_at_mut(1);
+            let (_, b3_tail) = b3.split_at_mut(1);
+            Svf::process_4_full_batch([f0, f1, f2, f3], [b0_tail, b1_tail, b2_tail, b3_tail]);
+        }
+
+        let target_gain = scalar_whole.target_cascade_gain();
+        for (name, ramp) in [
+            ("scalar_whole", &scalar_whole.cascade_gain_ramp),
+            ("scalar_split", &scalar_split.cascade_gain_ramp),
+            ("batch_whole", &batch_whole[0].cascade_gain_ramp),
+            ("batch_split", &batch_split[0].cascade_gain_ramp),
+        ] {
+            assert_eq!(ramp.rem, 0, "{name} rem");
+            assert!(
+                (ramp.cur - target_gain).abs() <= 1e-12,
+                "{name} cur {} != {target_gain}",
+                ramp.cur
+            );
+        }
+
+        let whole_err = sw_buf
+            .iter()
+            .zip(bw_buf[0].iter())
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(whole_err < 1e-5, "64-frame scalar/batch diff {whole_err:e}");
+
+        let split_err = ss_buf
+            .iter()
+            .zip(bs_buf[0].iter())
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(
+            split_err < 1e-5,
+            "1+63 split scalar/batch diff {split_err:e}"
+        );
     }
 
     #[test]
