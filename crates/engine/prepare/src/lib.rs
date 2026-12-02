@@ -248,6 +248,8 @@ pub fn prepare(
                 sends: b.sends.clone(),
                 to_main: b.to_main,
                 output: b.output,
+                muted: b.muted,
+                solo: b.solo,
                 enabled: true,
                 mods: b.mods.clone(),
                 blends: b.blends.clone(),

@@ -2,8 +2,10 @@
 //! `docs/specs/toontrack-format.md`).
 //!
 //! - One bus per mic channel (a stereo pair is one bus) with the preset's
-//!   level, pan, polarity and effect slots ([`crate::fx`]); SD bus pairs a
-//!   route or send reaches become buses fed by bus sends.
+//!   level, pan, polarity, mute, solo and effect slots ([`crate::fx`]); SD
+//!   bus pairs a route or send reaches become buses fed by bus sends, each
+//!   after every bus feeding it. `output 0`/`1` (the main pair) give the
+//!   instrument's fader, pan and main effects.
 //! - One group per (pad, mic, layer) the pad sounds in, on that mic's bus.
 //!   Layers are soft, main or hard ([`laws::regions`]), capped by `laylim`,
 //!   and answer the velocities of the knee table ([`laws::spans`]). A
@@ -31,7 +33,7 @@ use kontra_ir as ir;
 
 use crate::bank::{Bank, Head, Take};
 use crate::chokes;
-use crate::config::{Channel, PadLaws, Route, Usage};
+use crate::config::{Channel, PadLaws, Route, Send, Usage};
 use crate::fx;
 use crate::kit::{Kit, KitPad};
 use crate::laws;
@@ -94,7 +96,6 @@ struct Builder<'a, 'h> {
     mics: Vec<String>,
     samples: BTreeMap<(usize, u64), usize>,
     bus_of: BTreeMap<String, usize>,
-    muted: BTreeSet<String>,
     chokes: chokes::Chokes,
     release_groups: BTreeMap<String, u32>,
     next_zone: u32,
@@ -120,7 +121,6 @@ pub fn translate<'h>(
         mics: Vec::new(),
         samples: BTreeMap::new(),
         bus_of: BTreeMap::new(),
-        muted: BTreeSet::new(),
         chokes: chokes::build(&kit.groups, &pads),
         release_groups: BTreeMap::new(),
         next_zone: 0,
@@ -130,7 +130,7 @@ pub fn translate<'h>(
     b.buses();
     b.inst.voice_groups.clone_from(&b.chokes.voice_groups);
     for pad in &kit.pads {
-        if pad.hit.is_some() && !pad.laws.nosound {
+        if pad.hit.is_some() && pad.laws.nosound != Some(true) {
             b.pad(pad, pad, &pad.notes, None);
         }
     }
@@ -138,6 +138,7 @@ pub fn translate<'h>(
     if let Some(v) = kit.mastervol {
         b.inst.output.volume_db = laws::db(v);
     }
+    b.master();
     b.inst
 }
 
@@ -208,7 +209,6 @@ impl<'a> Builder<'a, '_> {
     }
 
     fn buses(&mut self) {
-        let solo = self.kit.mixer.channels.iter().any(|c| c.solo);
         let mut feeds: Vec<(usize, Channel)> = Vec::new();
         for name in self.mics.clone() {
             let left = self.channel(&name);
@@ -216,9 +216,6 @@ impl<'a> Builder<'a, '_> {
             let mut bus = ir::Bus::new(name.clone());
             if let Some(l) = &left {
                 self.strip(&mut bus, l, right.as_ref());
-                if l.mute || (solo && !l.solo) {
-                    self.muted.insert(name.clone());
-                }
                 feeds.push((self.inst.buses.len(), l.clone()));
             }
             self.bus_of.insert(name, self.inst.buses.len());
@@ -237,6 +234,8 @@ impl<'a> Builder<'a, '_> {
         };
         bus.volume_db = laws::db(volume);
         bus.pan = pan.clamp(-1.0, 1.0) as f32;
+        bus.muted = l.mute;
+        bus.solo = l.solo;
         for slot in &l.effects {
             let Some((effect, note)) = fx::effect(slot) else {
                 continue;
@@ -289,41 +288,84 @@ impl<'a> Builder<'a, '_> {
         }
     }
 
+    /// The main output pair (`output 0` left, `output 1` right): its level,
+    /// pan and polarity on the instrument's fader, its effects as the main
+    /// rack every bus on the main output plays through.
+    fn master(&mut self) {
+        let outputs = &self.kit.mixer.outputs;
+        let half = |n: u32| {
+            outputs
+                .iter()
+                .find(|(i, _)| *i == n)
+                .map(|(_, c)| c.clone())
+        };
+        let Some(left) = half(0) else {
+            return;
+        };
+        let mut bus = ir::Bus::new("Master");
+        self.strip(&mut bus, &left, half(1).as_ref());
+        self.inst.main = bus.inserts;
+        self.inst.output.volume_db += bus.volume_db;
+        self.inst.output.pan = bus.pan;
+        if bus.muted {
+            // The instrument's fader has no mute of its own.
+            self.inst.output.volume_db = SILENT_DB;
+            self.notes
+                .add(ir::Impact::Audible, "master output muted", "output 0");
+        }
+    }
+
     /// SD buses (B17) come in mono halves, `2p` left and `2p + 1` right, and
     /// a route or send names pair `p` (`route buss p`, older `route 16 + p`,
-    /// `send p`). Each pair a route or send reaches becomes one bus, in pair
-    /// order; `feeds` are the mic buses and their channels.
+    /// `send p`). Each pair a route or send reaches and the preset holds
+    /// becomes one bus, after every bus that feeds it (sends only reach
+    /// later buses); `feeds` are the mic buses and their channels.
     fn sd_busses(&mut self, feeds: &[(usize, Channel)]) {
         let busses = &self.kit.mixer.busses;
         let half = |n: u32| busses.iter().find(|(i, _)| *i == n).map(|(_, c)| c.clone());
-        // Pairs reached, transitively through the pairs' own routes and sends.
-        let mut reached: BTreeSet<u32> = BTreeSet::new();
-        let mut stack: Vec<u32> = feeds.iter().flat_map(|(_, c)| targets(c)).collect();
-        while let Some(p) = stack.pop() {
-            if reached.insert(p)
-                && let Some(c) = half(2 * p)
-            {
-                stack.extend(targets(&c));
-            }
-        }
+        let next = |p: u32| half(2 * p).map(|c| targets(&c)).unwrap_or_default();
+        let roots: BTreeSet<u32> = feeds.iter().flat_map(|(_, c)| targets(c)).collect();
+        let order = feed_order(&roots, next);
         let mut made: BTreeMap<u32, usize> = BTreeMap::new();
         let mut pair_feeds: Vec<(usize, Channel)> = Vec::new();
-        for &p in &reached {
-            let left = half(2 * p);
-            let right = half(2 * p + 1);
+        for &p in &order.pairs {
+            let Some(left) = half(2 * p) else {
+                self.notes.add(
+                    ir::Impact::Audible,
+                    "mixer route to a missing bus",
+                    format!("bus {} is not in the preset", p + 1),
+                );
+                continue;
+            };
             let mut bus = ir::Bus::new(format!("Bus {}", p + 1));
-            if let Some(l) = &left {
-                self.strip(&mut bus, l, right.as_ref());
-                if l.mute {
-                    bus.volume_db = -144.0;
-                }
-                pair_feeds.push((self.inst.buses.len(), l.clone()));
-            }
+            self.strip(&mut bus, &left, half(2 * p + 1).as_ref());
+            pair_feeds.push((self.inst.buses.len(), left));
             made.insert(p, self.inst.buses.len());
             self.inst.buses.push(bus);
         }
+        for p in order.loops {
+            self.notes.add(
+                ir::Impact::Audible,
+                "mixer bus loop",
+                format!("bus {} feeds a bus that feeds it", p + 1),
+            );
+        }
+        let mut bleed: Vec<String> = Vec::new();
         for (from, ch) in feeds.iter().chain(&pair_feeds) {
             self.route(*from, ch, &made);
+            if !bleed_sends_match(ch) {
+                bleed.push(ch.name.clone());
+            }
+        }
+        if !bleed.is_empty() {
+            self.notes.add(
+                ir::Impact::Audible,
+                "mixer bleed sends approximated",
+                format!(
+                    "{}: their bleed takes the channel's own sends",
+                    bleed.join(", ")
+                ),
+            );
         }
     }
 
@@ -331,6 +373,7 @@ impl<'a> Builder<'a, '_> {
     fn route(&mut self, from: usize, ch: &Channel, made: &BTreeMap<u32, usize>) {
         let mut sends: Vec<ir::BusSend> = Vec::new();
         let mut to_main = true;
+        let mut output = 0;
         match ch.route {
             Some(r) if r.buss().is_some() => {
                 to_main = false;
@@ -344,16 +387,13 @@ impl<'a> Builder<'a, '_> {
             }
             Some(r) => match r.output() {
                 Some(n) if n < 0 => to_main = false,
-                Some(n) if n > 0 => self.notes.add(
-                    ir::Impact::Latent,
-                    "mic channel to a separate output",
-                    format!("{}: output {n} plays on the main output (G3)", ch.name),
-                ),
-                _ => {}
+                // Outputs are mono halves: `2s` and `2s + 1` are stem `s`.
+                Some(n) => output = u8::try_from(n / 2).unwrap_or(u8::MAX),
+                None => {}
             },
             None => {}
         }
-        for s in ch.sends.iter().filter(|s| s.active && !s.blocked) {
+        for s in ch.sends.iter().filter(|s| plays(s) && !s.second) {
             if let Some(&to) = made.get(&s.pair) {
                 sends.push(ir::BusSend {
                     bus: to,
@@ -366,6 +406,7 @@ impl<'a> Builder<'a, '_> {
             return;
         };
         src.to_main = to_main;
+        src.output = output;
         for send in sends {
             if send.bus > from {
                 src.sends.push(send);
@@ -467,7 +508,13 @@ impl<'a> Builder<'a, '_> {
                     .or_insert(next)
             });
         let counts: Vec<usize> = kept.iter().map(|l| l.takes.len()).collect();
-        let borrows = laws::borrow_from(&kept_regions, &counts, pick, law.semimax, law.nohardsemi);
+        let borrows = laws::borrow_from(
+            &kept_regions,
+            &counts,
+            pick,
+            law.semimax,
+            law.nohardsemi == Some(true),
+        );
         self.report_laws(sound, pick, borrows.iter().any(|b| !b.is_empty()));
         let shape = Shape {
             gain,
@@ -828,14 +875,6 @@ impl<'a> Builder<'a, '_> {
             start,
             polyphony: laws.maxpoly.filter(|p| *p > 0),
             bus,
-            muted: self.muted.contains(
-                &self
-                    .inst
-                    .buses
-                    .get(bus)
-                    .map(|b| b.name.clone())
-                    .unwrap_or_default(),
-            ),
             voice_group,
             inserts,
             ..ir::Group::DEFAULT
@@ -1137,21 +1176,91 @@ fn fade(laws: &PadLaws) -> Fade {
     }
     if laws.fadestart.is_some_and(|f| f != 0.0) {
         Fade::AtStart(t)
-    } else if laws.blocknoteoff {
+    } else if laws.blocknoteoff == Some(true) {
         Fade::Aftertouch(t)
     } else {
         Fade::NoteOff(t)
     }
 }
 
-/// The bus pairs a channel's route and sends name.
+/// Bus volume standing for a mute where a fader has no mute of its own.
+const SILENT_DB: f32 = -144.0;
+
+/// Whether a send carries signal.
+fn plays(s: &Send) -> bool {
+    s.active && !s.blocked
+}
+
+/// The bus pairs a channel's route and first-bank sends name.
 fn targets(ch: &Channel) -> Vec<u32> {
     let mut out: Vec<u32> = ch.route.and_then(Route::buss).into_iter().collect();
     out.extend(
         ch.sends
             .iter()
-            .filter(|s| s.active && !s.blocked)
+            .filter(|s| plays(s) && !s.second)
             .map(|s| s.pair),
     );
+    out
+}
+
+/// Whether `ch`'s bleed sends (the second bank) feed each pair as its own
+/// sends do: the bus carries a channel's bleed with its own takes, so only
+/// then do the bus's sends carry both right.
+fn bleed_sends_match(ch: &Channel) -> bool {
+    let bank = |second: bool| -> BTreeMap<u32, (u64, bool)> {
+        ch.sends
+            .iter()
+            .filter(|s| plays(s) && s.second == second)
+            .map(|s| (s.pair, (s.volume.to_bits(), s.pre_fader)))
+            .collect()
+    };
+    bank(false) == bank(true)
+}
+
+/// SD bus pairs in an order where every pair comes before each pair it
+/// routes or sends to, from `roots` and what `next` says each pair feeds.
+struct FeedOrder {
+    pairs: Vec<u32>,
+    /// Pairs whose feed closes a loop; that feed is left out.
+    loops: Vec<u32>,
+}
+
+fn feed_order(roots: &BTreeSet<u32>, next: impl Fn(u32) -> Vec<u32>) -> FeedOrder {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mark {
+        Open,
+        Done,
+    }
+    fn visit(
+        p: u32,
+        next: &dyn Fn(u32) -> Vec<u32>,
+        marks: &mut BTreeMap<u32, Mark>,
+        out: &mut FeedOrder,
+    ) {
+        match marks.get(&p) {
+            Some(Mark::Done) => return,
+            Some(Mark::Open) => {
+                out.loops.push(p);
+                return;
+            }
+            None => {}
+        }
+        marks.insert(p, Mark::Open);
+        for q in next(p) {
+            visit(q, next, marks, out);
+        }
+        marks.insert(p, Mark::Done);
+        out.pairs.push(p);
+    }
+    let mut out = FeedOrder {
+        pairs: Vec::new(),
+        loops: Vec::new(),
+    };
+    let mut marks = BTreeMap::new();
+    for &p in roots {
+        visit(p, &next, &mut marks, &mut out);
+    }
+    // Post-order lists a pair after the pairs it feeds.
+    out.pairs.reverse();
     out
 }

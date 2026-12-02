@@ -784,6 +784,9 @@ pub struct Bus {
     pub to_main: bool,
     /// The stem it plays on ([`ir::Bus::output`]).
     pub output: u8,
+    /// Mute and solo as the patch starts ([`ir::Bus::muted`], [`ir::Bus::solo`]).
+    pub muted: bool,
+    pub solo: bool,
     /// A disabled bus starts no voices (purged mic): it costs no CPU.
     pub enabled: bool,
     /// Routes moving its inserts ([`ir::Bus::mods`]) and the blends they read.
@@ -889,6 +892,34 @@ pub struct Dormant {
 }
 
 impl Plan {
+    /// Which buses start silent: a bus's own mute, or another bus's solo
+    /// when no soloed bus reaches it. A soloed bus's send returns stay
+    /// heard (sends only reach later buses, so one pass carries it down
+    /// every chain), as the mixer resolves solo live.
+    #[must_use]
+    pub fn silenced_buses(&self) -> Vec<bool> {
+        let any_solo = self.buses.iter().any(|b| b.solo);
+        let mut heard = vec![false; self.buses.len()];
+        for (i, b) in self.buses.iter().enumerate() {
+            let Some(here) = heard.get_mut(i) else {
+                continue;
+            };
+            *here |= b.solo;
+            if *here {
+                for send in &b.sends {
+                    if let Some(h) = heard.get_mut(send.bus) {
+                        *h = true;
+                    }
+                }
+            }
+        }
+        self.buses
+            .iter()
+            .zip(heard)
+            .map(|(b, heard)| b.muted || (any_solo && !heard))
+            .collect()
+    }
+
     /// Stems a bus can play on: the main (0) and 15 more.
     pub const STEMS: u8 = 16;
 
@@ -956,6 +987,8 @@ impl Plan {
                 sends: Vec::new(),
                 to_main: true,
                 output: 0,
+                muted: false,
+                solo: false,
                 enabled: true,
                 mods: Vec::new(),
                 blends: Vec::new(),

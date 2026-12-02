@@ -82,7 +82,7 @@ pub struct PadLaws {
     /// `normalized n`: soft-law compression of the velocity gain.
     pub normalized: Option<f64>,
     /// `nohardsemi`: layer borrowing does not reach the hard layer.
-    pub nohardsemi: bool,
+    pub nohardsemi: Option<bool>,
     /// Mic modes: the pad's own mics, the left side of a stereo pair, a
     /// polarity flip, a muted mic.
     pub closemic: Option<Vec<String>>,
@@ -116,10 +116,12 @@ pub struct PadLaws {
     pub softlev: Option<f64>,
     /// Velocity curve breakpoints (`curve { i x y }`), 0..=1 each.
     pub curve: Option<Vec<(f64, f64)>>,
-    pub blocknoteoff: bool,
-    pub sendnoteoff: bool,
+    /// Flags are `None` until a setting names them, so a later `0` clears
+    /// an earlier `1`.
+    pub blocknoteoff: Option<bool>,
+    pub sendnoteoff: Option<bool>,
     /// A control pad: it makes no sound of its own.
-    pub nosound: bool,
+    pub nosound: Option<bool>,
     /// The pad played when this one has no takes in the chosen drum.
     pub substitute: Option<String>,
     /// The pad whose takes this one plays (`soundsource`).
@@ -172,7 +174,7 @@ impl PadLaws {
             "velocitycutoff" => self.velocitycutoff = n.num(0).filter(|c| *c > 1.0),
             "velvolsoft" => self.velvolsoft = Some(flag_or_num(n) != 0.0),
             "normalized" => self.normalized = Some(flag_or_num(n)),
-            "nohardsemi" => self.nohardsemi = flag_or_num(n) != 0.0,
+            "nohardsemi" => self.nohardsemi = Some(flag_or_num(n) != 0.0),
             "closemic" => self.closemic = Some(words(n)),
             "stereomic" => self.stereomic = Some(words(n)),
             "phasemic" => self.phasemic = Some(words(n)),
@@ -196,9 +198,7 @@ impl PadLaws {
             "faderatio" => self.faderatio = n.num(0),
             "pvolume" => self.pvolume = n.num(0),
             "pitch" => self.pitch = n.num(0),
-            "leakvolume" | "leakvol" => {
-                self.leakvolume = leak_levels(n.args());
-            }
+            "leakvolume" | "leakvol" => merge_leaks(&mut self.leakvolume, &leak_levels(n.args())),
             "velocityknee" => {
                 let mut knee = self.velocityknee.unwrap_or_default();
                 for pair in n.args().chunks(2) {
@@ -220,9 +220,9 @@ impl PadLaws {
                         .collect(),
                 );
             }
-            "blocknoteoff" => self.blocknoteoff = flag_or_num(n) != 0.0,
-            "sendnoteoff" => self.sendnoteoff = flag_or_num(n) != 0.0,
-            "nosound" => self.nosound = true,
+            "blocknoteoff" => self.blocknoteoff = Some(flag_or_num(n) != 0.0),
+            "sendnoteoff" => self.sendnoteoff = Some(flag_or_num(n) != 0.0),
+            "nosound" => self.nosound = Some(flag_or_num(n) != 0.0),
             "substitute" => self.substitute = n.arg(0).map(str::to_owned),
             "soundsource" => self.soundsource = n.arg(0).map(str::to_owned),
             k if PAD_UNCARRIED.contains(&k) => {
@@ -534,12 +534,27 @@ impl PadConf {
     }
 }
 
-/// `over`'s settings replace `base`'s where `over` sets them.
+/// `over`'s levels replace `base`'s mic by mic; other mics keep theirs.
+fn merge_leaks(base: &mut Vec<(String, f64)>, over: &[(String, f64)]) {
+    for (mic, level) in over {
+        match base.iter_mut().find(|(m, _)| m == mic) {
+            Some(b) => b.1 = *level,
+            None => base.push((mic.clone(), *level)),
+        }
+    }
+}
+
+/// `over`'s settings replace `base`'s where `over` sets them, field by
+/// field: a knee's two ends and each mic's bleed level on their own.
 pub fn overlay(base: &mut PadLaws, over: &PadLaws) {
     macro_rules! take {
         ($($f:ident),*) => {$(if over.$f.is_some() { base.$f.clone_from(&over.$f); })*};
     }
     take!(
+        nohardsemi,
+        blocknoteoff,
+        sendnoteoff,
+        nosound,
         usemic,
         velvol,
         random,
@@ -563,20 +578,18 @@ pub fn overlay(base: &mut PadLaws, over: &PadLaws) {
         faderatio,
         pvolume,
         pitch,
-        velocityknee,
         softlev,
         curve,
         substitute,
         soundsource
     );
-    if !over.leakvolume.is_empty() {
-        base.leakvolume.clone_from(&over.leakvolume);
+    if let Some(k) = over.velocityknee {
+        let b = base.velocityknee.get_or_insert_default();
+        b.low = k.low.or(b.low);
+        b.high = k.high.or(b.high);
     }
+    merge_leaks(&mut base.leakvolume, &over.leakvolume);
     base.cycle.extend(over.cycle.iter().cloned());
-    base.nohardsemi |= over.nohardsemi;
-    base.blocknoteoff |= over.blocknoteoff;
-    base.sendnoteoff |= over.sendnoteoff;
-    base.nosound |= over.nosound;
     for u in &over.uncarried {
         base.uncarried.retain(|b| b.key() != u.key());
         base.uncarried.push(u.clone());
@@ -781,11 +794,21 @@ impl Route {
     }
 }
 
-/// A channel's send (`send n { active pan volume pre|post }`).
+/// Send slots per bank: one per SD bus pair.
+pub const SEND_PAIRS: u32 = 32;
+
+/// A channel's send (`send n [count] { active pan volume pre|post }`).
+///
+/// A channel has two banks of [`SEND_PAIRS`] sends, one slot per bus pair
+/// in each. A file lists the first bank's first `count` slots (16 when the
+/// line gives none) as `0..count`, and every later number names the second
+/// bank: `send 22` in a 16-slot file is the second bank's pair 6 `[ref]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Send {
     /// The bus pair it feeds: buses `2n` and `2n + 1`.
     pub pair: u32,
+    /// In the second bank (the channel's bleed sends).
+    pub second: bool,
     pub active: bool,
     pub blocked: bool,
     /// 0 the pair's left bus, 1 its right.
@@ -795,9 +818,24 @@ pub struct Send {
     pub pre_fader: bool,
 }
 
+/// The send-table slot `send n [count]` names, `None` past the table.
+fn send_slot(n: u32, count: Option<u32>) -> Option<u32> {
+    let count = count.filter(|c| *c > 0).unwrap_or(16);
+    let slot = if count < SEND_PAIRS && n >= count {
+        n + (SEND_PAIRS - count)
+    } else {
+        n
+    };
+    (slot < 2 * SEND_PAIRS).then_some(slot)
+}
+
 fn send(n: &Node) -> Option<Send> {
+    let index = u32::try_from(n.num(0)? as i64).ok()?;
+    let count = n.num(1).and_then(|c| u32::try_from(c as i64).ok());
+    let slot = send_slot(index, count)?;
     let mut out = Send {
-        pair: u32::try_from(n.num(0)? as i64).ok()?,
+        pair: slot % SEND_PAIRS,
+        second: slot >= SEND_PAIRS,
         active: true,
         blocked: false,
         pan: 0.5,
@@ -887,6 +925,9 @@ pub struct Preset {
     /// `.s20`: per pad laws, then `padsound`'s.
     pub pads: Vec<(String, PadLaws)>,
     pub usage: Vec<(String, Usage)>,
+    /// `.s20`: per position, its pads' bleed levels per mic
+    /// (`bleed { "Hats" { leakvolume "Oh" 0.05 } }`), under each pad's own.
+    pub bleed: Vec<(String, Vec<(String, f64)>)>,
     /// (internal note, what plays it).
     pub midi: Vec<(u16, Vec<NoteIn>)>,
     pub mixer: Mixer,
@@ -986,11 +1027,27 @@ fn preset_into(nodes: &[Node], p: &mut Preset, unknown: &mut Unknowns) {
             }
             "mixer" => p.mixer = mixer(n, unknown),
             "instbox" => p.boxes.push(inst_box(n, unknown)),
-            "bleed" if n.children().is_empty() => {}
+            "bleed" => p.bleed = bleed(n, unknown),
             k if PRESET_COSMETIC.contains(&k) => {}
             _ => unknown.add("preset", n),
         }
     }
+}
+
+fn bleed(n: &Node, unknown: &mut Unknowns) -> Vec<(String, Vec<(String, f64)>)> {
+    n.children()
+        .iter()
+        .map(|pos| {
+            let mut levels = Vec::new();
+            for c in pos.children() {
+                match c.key() {
+                    "leakvolume" | "leakvol" => merge_leaks(&mut levels, &leak_levels(c.args())),
+                    _ => unknown.add(&format!("preset.bleed {}", pos.key()), c),
+                }
+            }
+            (pos.key().to_owned(), levels)
+        })
+        .collect()
 }
 
 fn laylims(n: &Node) -> Vec<(String, Vec<i32>)> {
@@ -1130,6 +1187,8 @@ fn effect_slot(n: &Node) -> EffectSlot {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::text::parse;
 
@@ -1195,6 +1254,74 @@ mod tests {
         };
         overlay(&mut laws, &preset);
         assert_eq!((laws.maxpoly, laws.pvolume), (Some(8), Some(3.35)));
+    }
+
+    /// A later setting changes only what it names: one knee end, a flag
+    /// back to 0, one mic's bleed level.
+    #[test]
+    fn a_pad_overlays_the_default_field_by_field() {
+        let (low, high, pad_low) = (10.0, 100.0, 30.0);
+        let (oh, room, pad_oh) = (0.5, 0.2, 0.1);
+        let text = format!(
+            "defaultpad {{\nvelocityknee L {low} H {high}\nblocknoteoff 1\nnohardsemi\n\
+             leakvolume Oh {oh} Room {room}\n}}\n\
+             pad {{\nname a\nvelocityknee L {pad_low}\nblocknoteoff 0\nleakvolume Oh {pad_oh}\n}}\n"
+        );
+        let pc = padconf(&parse(&text).unwrap(), &mut Unknowns::default());
+        let laws = pc.laws("a");
+        assert_eq!(
+            laws.velocityknee,
+            Some(Knee {
+                low: Some(pad_low),
+                high: Some(high)
+            })
+        );
+        assert_eq!(laws.blocknoteoff, Some(false));
+        assert_eq!(laws.nohardsemi, Some(true));
+        let leak: BTreeMap<&str, f64> = laws
+            .leakvolume
+            .iter()
+            .map(|(m, l)| (m.as_str(), *l))
+            .collect();
+        assert_eq!(leak, BTreeMap::from([("Oh", pad_oh), ("Room", room)]));
+        assert_eq!(pc.laws("b").blocknoteoff, Some(true));
+    }
+
+    /// `bleed { "<position>" { leakvolume … } }` is read per position, and
+    /// `send n` past a file's 16 slots names the second bank's pair `n - 16`.
+    #[test]
+    fn bleed_blocks_and_second_bank_sends_are_read() {
+        let (oh, tom) = (0.05, 0.09);
+        let text = format!(
+            "bleed {{\n\"Hats\" {{\nleakvolume \"Oh\" {oh}\n}}\n\"Ride1\" {{\nleakvolume \"Hats\" 0 \"Tom1\" {tom} \"Tom2\"\n}}\n}}\n\
+             mixer {{\nKick {{\nsend 6 {{\nactive 1\n}}\nsend 22 {{\nactive 1\n}}\nsend 3 8 {{\nactive 1\n}}\nsend 9 8 {{\nactive 1\n}}\n}}\n}}\n"
+        );
+        let mut unknown = Unknowns::default();
+        let p = preset(&parse(&text).unwrap(), &mut unknown);
+        assert!(unknown.0.is_empty(), "{unknown:?}");
+        let own = |s: &str, m: &[(&str, f64)]| -> (String, Vec<(String, f64)>) {
+            (
+                s.to_owned(),
+                m.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect(),
+            )
+        };
+        assert_eq!(
+            p.bleed,
+            [
+                own("Hats", &[("Oh", oh)]),
+                own("Ride1", &[("Hats", 0.0), ("Tom1", tom), ("Tom2", tom)])
+            ]
+        );
+        let sends: Vec<(u32, bool)> = p.mixer.channels[0]
+            .sends
+            .iter()
+            .map(|s| (s.pair, s.second))
+            .collect();
+        // 16 slots: 6 first bank, 22 second bank's 22 - 16; 8 slots: 3 first, 9 second's 9 - 8.
+        assert_eq!(
+            sends,
+            [(6, false), (22 - 16, true), (3, false), (9 - 8, true)]
+        );
     }
 
     #[test]

@@ -1660,6 +1660,8 @@ fn a_script_moves_a_group_onto_a_bus() {
             sends: Vec::new(),
             to_main: true,
             output: 0,
+            muted: false,
+            solo: false,
             enabled: true,
             mods: Vec::new(),
             blends: Vec::new(),

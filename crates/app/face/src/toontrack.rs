@@ -700,7 +700,7 @@ fn resolve_position<'a>(
     let pos_pads: Vec<&KitPad> = kit
         .pads
         .iter()
-        .filter(|p| p.position == pos_idx && !p.notes.is_empty() && !p.laws.nosound)
+        .filter(|p| p.position == pos_idx && !p.notes.is_empty() && p.laws.nosound != Some(true))
         .collect();
 
     let pad_key = |pad_name: &str| -> Option<u8> {
@@ -856,7 +856,7 @@ fn compute_viewport(
 fn populate_keybed(tree: &mut ui::Interface, kit: &Kit) {
     let mut seen: HashMap<u8, String> = HashMap::new();
     for pad in &kit.pads {
-        if pad.laws.nosound || pad.notes.is_empty() {
+        if pad.laws.nosound == Some(true) || pad.notes.is_empty() {
             continue;
         }
         let pos_name = kit

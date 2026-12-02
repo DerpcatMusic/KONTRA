@@ -143,6 +143,20 @@ pub struct BusState {
 const SETTLE_S: f32 = 0.25;
 
 impl BusState {
+    /// Every bus of `plan`, each starting muted when the plan silences it
+    /// ([`plan::Plan::silenced_buses`]).
+    #[must_use]
+    pub fn all(plan: &plan::Plan, rate: u32) -> Vec<Self> {
+        plan.buses
+            .iter()
+            .zip(plan.silenced_buses())
+            .map(|(b, muted)| Self {
+                muted,
+                ..Self::new(b, rate)
+            })
+            .collect()
+    }
+
     #[must_use]
     pub fn new(b: &plan::Bus, rate: u32) -> Self {
         Self {

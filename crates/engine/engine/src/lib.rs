@@ -538,7 +538,7 @@ impl Engine {
                 }
             })
             .collect();
-        let buses = plan.buses.iter().map(|b| BusState::new(b, rate)).collect();
+        let buses = BusState::all(&plan, rate);
         let notes = Ledger::new(plan.notes);
         let capacity = notes.capacity();
         // `$NUM_GROUPS` counts every group, those without zones too (measured).

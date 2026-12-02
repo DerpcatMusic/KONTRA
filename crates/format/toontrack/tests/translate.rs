@@ -1033,3 +1033,132 @@ fn pad_fades_act_across_all_keys_of_a_pad_and_note_length_stops_one_shots_live()
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
+
+/// Loads the fixture kit (kick in Kick, Oh and OhR, hats in Oh and OhR)
+/// with `edit` applied to the preset's text.
+fn load_edited(name: &str, edit: impl Fn(String) -> String) -> ir::Instrument {
+    let root = temp(name);
+    let lib = write_library(&root);
+    let preset = write_preset(
+        &lib,
+        "SL-TEST",
+        "\"Kick\" \"Kick\" \"Oh\" \"OhR\"\n\"Hats\" \"Oh\" \"OhR\"\n",
+    );
+    let text = std::fs::read_to_string(&preset).unwrap();
+    std::fs::write(&preset, edit(text)).unwrap();
+    let inst = load(&preset, &[]).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    inst
+}
+
+fn db(gain: f32) -> f32 {
+    20.0 * gain.log10()
+}
+
+/// `output 0`/`1` (the main pair): their level scales the instrument's
+/// fader on top of `mastervol`, their effects become the main rack.
+#[test]
+fn the_main_output_pair_sets_the_fader_and_main_effects() {
+    let (master, level) = (0.6f32, 0.5f32);
+    let outputs = format!(
+        "output 0 {{\npan 0\nvolume {level}\neffect 0 {{\neffect 11\nactive 1\n0 0.5\n}}\n}}\n\
+         output 1 {{\npan 1\nvolume {level}\n}}\noutput 2 {{\npan 0\nvolume 0.1\n}}\n"
+    );
+    let inst = load_edited("master", |t| {
+        t.replace("mastervol 0.6", &format!("mastervol {master}"))
+            .replace("mixer {\n", &format!("mixer {{\n{outputs}"))
+    });
+    let want = db(master) + db(level);
+    assert!(
+        (inst.output.volume_db - want).abs() < 0.01,
+        "{} vs {want}",
+        inst.output.volume_db
+    );
+    assert!(inst.output.pan.abs() < 1e-6);
+    assert!(matches!(
+        inst.main[0].as_ref().unwrap().kind,
+        ir::EffectKind::Compressor(_)
+    ));
+}
+
+/// A `.s20` `bleed` block sets a position's pads' level per mic; a pad's
+/// own `leakvolume` (`padsound`) replaces it for that mic.
+#[test]
+fn bleed_blocks_set_a_positions_level_per_mic_under_the_pads_own() {
+    let (block, own) = (0.25f32, 0.5f32);
+    let oh = |inst: &ir::Instrument| -> BTreeMap<u8, f32> {
+        groups_of(inst, "kickR")
+            .into_iter()
+            .filter(|g| inst.buses[g.bus].name == "Oh")
+            .map(|g| (mic_layer(g).1, g.volume_db))
+            .collect()
+    };
+    let bleed = format!("bleed {{\n\"Kick\" {{\nleakvolume \"Oh\" {block}\n}}\n}}\nmidi {{\n");
+    let plain = oh(&load_edited("bleed-none", |t| t));
+    let blocked = oh(&load_edited("bleed-block", |t| {
+        t.replace("midi {\n", &bleed)
+    }));
+    let padded = oh(&load_edited("bleed-pad", |t| {
+        t.replace("midi {\n", &bleed).replace(
+            "pad kickR {\nalternate\n}\n",
+            &format!("pad kickR {{\nalternate\nleakvolume Oh {own}\n}}\n"),
+        )
+    }));
+    assert!(!plain.is_empty());
+    for (layer, base) in &plain {
+        assert!((blocked[layer] - base - db(block)).abs() < 0.01);
+        assert!((padded[layer] - base - db(own)).abs() < 0.01);
+    }
+}
+
+/// A bus pair routed to a lower-numbered pair still plays (each bus comes
+/// after every bus feeding it), and a send past a 16-slot file's first
+/// bank (`send 22`) feeds no invented bus.
+#[test]
+fn buses_follow_their_routes_and_second_bank_sends_invent_no_bus() {
+    let mixer = "Kick {\nvolume 1\nroute buss 1\nsend 22 {\nactive 1\nvolume 0.5\n}\n}\n\
+                 buss 0 {\npan 0\nvolume 0.5\nroute output 0\n}\nbuss 1 {\npan 1\nvolume 0.5\n}\n\
+                 buss 2 {\npan 0\nroute buss 0\n}\nbuss 3 {\npan 1\n}\n";
+    let (root, inst) = load_with("routes", "", mixer);
+    std::fs::remove_dir_all(&root).unwrap();
+    let bus = |n: &str| inst.buses.iter().position(|b| b.name == n);
+    let (kick, pair1, pair0) = (
+        bus("Kick").unwrap(),
+        bus("Bus 2").unwrap(),
+        bus("Bus 1").unwrap(),
+    );
+    let feeds = |from: usize, to: usize| inst.buses[from].sends.iter().any(|s| s.bus == to);
+    assert!(feeds(kick, pair1) && feeds(pair1, pair0));
+    assert!(!inst.buses[kick].to_main && !inst.buses[pair1].to_main);
+    assert!(inst.buses[pair0].to_main);
+    // Send 22 is the second bank's pair 6: no bus beyond the two pairs.
+    let mics = MICS.len();
+    assert_eq!(inst.buses.len(), mics + 2);
+    assert!(
+        !inst
+            .diagnostics
+            .iter()
+            .any(|d| d.feature.contains("earlier bus"))
+    );
+}
+
+/// Mutes and solos are bus state the player can lift: a muted mic keeps its
+/// level and its groups play into it; `route output n` picks stem `n / 2`.
+#[test]
+fn mutes_and_solos_stay_on_the_bus_and_outputs_pick_a_stem() {
+    let (level, out) = (0.5f32, 5u8);
+    let mixer = format!(
+        "Kick {{\nvolume {level}\nmute 1\nroute output {out}\nsend 0 {{\nactive 1\n}}\n}}\n\
+         buss 0 {{\npan 0\nvolume {level}\nmute 1\nsolo 1\n}}\nbuss 1 {{\npan 1\nvolume {level}\n}}\n"
+    );
+    let (root, inst) = load_with("mutes", "", &mixer);
+    std::fs::remove_dir_all(&root).unwrap();
+    let bus = |n: &str| &inst.buses[inst.buses.iter().position(|b| b.name == n).unwrap()];
+    for b in [bus("Kick"), bus("Bus 1")] {
+        assert!(b.muted, "{}", b.name);
+        assert!((b.volume_db - db(level)).abs() < 0.01, "{}", b.name);
+    }
+    assert!(!bus("Kick").solo && bus("Bus 1").solo);
+    assert_eq!(bus("Kick").output, out / 2);
+    assert!(inst.groups.iter().all(|g| !g.muted));
+}
