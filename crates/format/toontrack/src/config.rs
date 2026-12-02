@@ -72,6 +72,8 @@ pub struct PadLaws {
     pub cycle: Vec<Vec<String>>,
     /// `random n`: takes of a layer step at random (default on).
     pub random: Option<bool>,
+    /// `randomseed n`: initial state of the pad's draw generator (default 1).
+    pub randomseed: Option<u32>,
     /// `velocitycutoff c`: velocities under it fade the level towards 1.
     pub velocitycutoff: Option<f64>,
     /// `velvolsoft n`: velocities under the softest layer lower the level
@@ -146,7 +148,6 @@ const PAD_UNCARRIED: &[&str] = &[
     "loadpitch",
     "maxslope",
     "pitchtype",
-    "randomseed",
     "velrange",
     "veltrafooff",
     "xtrafade",
@@ -167,6 +168,7 @@ impl PadLaws {
             "velvol" => self.velvol = Some(flag_or_num(n)),
             "cycle" => self.cycle.push(words(n)),
             "random" => self.random = Some(flag_or_num(n) != 0.0),
+            "randomseed" => self.randomseed = n.num(0).map(|v| v as u32),
             "velocitycutoff" => self.velocitycutoff = n.num(0).filter(|c| *c > 1.0),
             "velvolsoft" => self.velvolsoft = Some(flag_or_num(n) != 0.0),
             "normalized" => self.normalized = Some(flag_or_num(n)),
@@ -541,6 +543,7 @@ pub fn overlay(base: &mut PadLaws, over: &PadLaws) {
         usemic,
         velvol,
         random,
+        randomseed,
         velocitycutoff,
         velvolsoft,
         normalized,
@@ -838,6 +841,10 @@ pub struct Channel {
     pub nobleed: bool,
     /// Bleed level, linear.
     pub leakvol: f64,
+    /// Per-channel fade modifier: negative adds `-xtrafade` seconds to fades;
+    /// positive fades every hit from start to silence over `xtrafade` of its
+    /// pitched sample length.
+    pub xtrafade: f64,
     /// Where it plays.
     pub route: Option<Route>,
     pub effects: Vec<EffectSlot>,
@@ -1060,7 +1067,7 @@ fn mixer(n: &Node, unknown: &mut Unknowns) -> Mixer {
     m
 }
 
-const CHANNEL_KEPT: &[&str] = &["sidechain", "xtrafade"];
+const CHANNEL_KEPT: &[&str] = &["sidechain"];
 /// Channel labels and layout: no effect on sound.
 const CHANNEL_COSMETIC: &[&str] = &["guiix", "hidden", "presetname", "username"];
 
@@ -1074,6 +1081,7 @@ fn channel(n: &Node, unknown: &mut Unknowns) -> Channel {
         solo: false,
         nobleed: false,
         leakvol: 1.0,
+        xtrafade: 0.0,
         route: None,
         effects: Vec::new(),
         sends: Vec::new(),
@@ -1089,6 +1097,7 @@ fn channel(n: &Node, unknown: &mut Unknowns) -> Channel {
             "solo" => ch.solo = on(),
             "nobleed" => ch.nobleed = on(),
             "leakvol" => ch.leakvol = c.num(0).unwrap_or(1.0),
+            "xtrafade" => ch.xtrafade = c.num(0).unwrap_or(0.0),
             "route" | "track" => ch.route = route(c).or(ch.route),
             "send" if c.block.is_some() => ch.sends.extend(send(c)),
             "effect" if c.block.is_some() => ch.effects.push(effect_slot(c)),

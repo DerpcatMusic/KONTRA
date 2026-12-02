@@ -37,10 +37,8 @@ use crate::kit::{Kit, KitPad};
 use crate::laws;
 use crate::stats::{StatLayer, StatTake, Stats};
 
-/// The MIDI controller a Toontrack hi-hat controller input plays on.
-/// Reading: presets write `CC1` for SD's first controller input, which the
-/// e-drum standard and EZdrummer put on CC 4 (hi-hat pedal).
-// verify vs RE facts: controller input → MIDI CC.
+/// The MIDI controller a Toontrack hi-hat controller input plays on: MIDI CC
+/// `c` routes to internal note `128 + c`, so `hatsCtrl` (`132`) is CC 4 `[ref]`.
 pub const HAT_CC: u8 = 4;
 
 /// Voices the instrument may sound at once.
@@ -199,6 +197,7 @@ impl<'a> Builder<'a, '_> {
             solo: false,
             nobleed: mic.nobleed,
             leakvol: 1.0,
+            xtrafade: 0.0,
             route: None,
             effects: Vec::new(),
             sends: Vec::new(),
@@ -280,13 +279,11 @@ impl<'a> Builder<'a, '_> {
             }));
         }
         for o in &l.other {
-            if o.key() != "xtrafade" {
-                self.notes.add(
-                    ir::Impact::Audible,
-                    &format!("mixer {} not carried", o.key()),
-                    &l.name,
-                );
-            }
+            self.notes.add(
+                ir::Impact::Audible,
+                &format!("mixer {} not carried", o.key()),
+                &l.name,
+            );
         }
     }
 
@@ -484,54 +481,108 @@ impl<'a> Builder<'a, '_> {
                 };
                 let borrowed = borrows.get(li).map_or(&[][..], Vec::as_slice);
                 let own = if pick.cycle { layer.takes.len() } else { 1 };
-                let windows = laws::borrow_windows(own, borrowed.len());
-                // This group's index once pushed: the borrow rules read when it last started.
-                let index = self.inst.groups.len();
-                let recent = ir::StartRule::Recent {
-                    group: index,
-                    ms: laws::BORROW_MS,
-                };
                 let mut lead: Vec<ir::StartRule> = extra.iter().cloned().collect();
                 if pick.cycle {
                     lead.push(ir::StartRule::Cycle {
                         random: pick.random,
                     });
                 }
-                // Own takes: a slow hit, or a fast repeat drawing its own window.
-                let mut start = and_all(&lead, None);
-                if let Some(&(lo, hi)) = windows.first().filter(|_| !borrowed.is_empty()) {
-                    start.push((ir::Join::AndNot, recent.clone()));
-                    let mut fast = and_all(&lead, Some(ir::StartRule::Random { lo, hi }));
-                    if let Some(first) = fast.first_mut() {
-                        first.0 = ir::Join::Or;
-                    }
-                    start.extend(fast);
-                }
                 let letter = char::from(layer.letter);
                 let label = format!("{name} {} {letter}", mt.mic);
-                let mut group = self.group(&label, law, bus, &mic, voice_group, start);
-                shape.apply(&mut group, li, &velocities);
-                self.zones(&mut group, mt, layer, &velocities, (keys, &hit), pick);
-                if group.zones.is_empty() {
+                let mut own_group = self.group(&label, law, bus, &mic, voice_group, Vec::new());
+                shape.apply(&mut own_group, li, &velocities);
+                self.zones(&mut own_group, mt, layer, &velocities, (keys, &hit), pick);
+                if own_group.zones.is_empty() {
                     continue;
                 }
-                self.inst.groups.push(group);
-                // A fast repeat drawing a neighbour's window plays that
-                // layer's takes at this layer's velocities, at the level
-                // the played velocity gives the neighbour (B11).
-                for (&nb, &(lo, hi)) in borrowed.iter().zip(windows.iter().skip(1)) {
+                self.apply_positive_xtrafade(&mut own_group, law, mic.xtrafade);
+                let mut candidates = vec![(laws::BorrowPick::Own, own_group)];
+                // A fast repeat drawing a neighbour plays that layer's takes
+                // at this layer's velocities, at the level the played velocity
+                // gives the neighbour (B11).
+                for &nb in borrowed {
                     let Some(other) = kept.get(nb) else {
                         continue;
                     };
-                    let mut start = vec![(ir::Join::And, recent.clone())];
-                    start.extend(and_all(&lead, Some(ir::StartRule::Random { lo, hi })));
+                    let kind = if nb < li {
+                        laws::BorrowPick::Lower
+                    } else {
+                        laws::BorrowPick::Upper
+                    };
                     let label = format!("{label}<{}", char::from(other.letter));
-                    let mut group = self.group(&label, law, bus, &mic, voice_group, start);
+                    let mut group = self.group(&label, law, bus, &mic, voice_group, Vec::new());
                     shape.apply(&mut group, nb, &velocities);
                     self.zones(&mut group, mt, other, &velocities, (keys, &hit), pick);
                     if !group.zones.is_empty() {
-                        self.inst.groups.push(group);
+                        self.apply_positive_xtrafade(&mut group, law, mic.xtrafade);
+                        candidates.push((kind, group));
                     }
+                }
+                if candidates.len() == 1 {
+                    let (_, mut own_group) = candidates.remove(0);
+                    own_group.start = and_all(&lead, None);
+                    self.inst.groups.push(own_group);
+                    continue;
+                }
+                let has_lower = candidates
+                    .iter()
+                    .any(|(p, _)| *p == laws::BorrowPick::Lower);
+                let has_upper = candidates
+                    .iter()
+                    .any(|(p, _)| *p == laws::BorrowPick::Upper);
+                let seed = law.randomseed.unwrap_or(laws::DEFAULT_SEED);
+                let seq = laws::borrow_sequence(
+                    own,
+                    has_lower,
+                    has_upper,
+                    seed,
+                    usize::from(laws::BORROW_STEPS),
+                );
+                candidates.retain(|(p, _)| *p == laws::BorrowPick::Own || seq.contains(p));
+                let base = self.inst.groups.len();
+                let all_indices: Vec<usize> = (base..base + candidates.len()).collect();
+                let length = u8::try_from(seq.len()).unwrap_or(u8::MAX);
+                for (kind, mut group) in candidates {
+                    if kind == laws::BorrowPick::Own {
+                        group.start = and_all(&lead, None);
+                        for &g in &all_indices {
+                            group.start.push((
+                                ir::Join::AndNot,
+                                ir::StartRule::Recent {
+                                    group: g,
+                                    ms: laws::BORROW_MS,
+                                },
+                            ));
+                        }
+                    }
+                    for (s, &picked) in seq.iter().enumerate() {
+                        if picked != kind {
+                            continue;
+                        }
+                        let position = u8::try_from((s + 1) % seq.len()).unwrap_or(0);
+                        let rr = ir::StartRule::RoundRobin {
+                            scope: ir::RrScope::Key,
+                            position,
+                            length,
+                            random: false,
+                            no_repeat: false,
+                            release_redraws: false,
+                        };
+                        for &g in &all_indices {
+                            append_term(
+                                &mut group.start,
+                                &lead,
+                                [
+                                    ir::StartRule::Recent {
+                                        group: g,
+                                        ms: laws::BORROW_MS,
+                                    },
+                                    rr.clone(),
+                                ],
+                            );
+                        }
+                    }
+                    self.inst.groups.push(group);
                 }
             }
         }
@@ -630,8 +681,9 @@ impl<'a> Builder<'a, '_> {
         if let Some((_, l)) = pad.laws.leakvolume.iter().find(|(m, _)| m == mic) {
             level *= l;
         }
+        let ch = self.channel(mic);
         if !close {
-            let ch = self.channel(mic)?;
+            let ch = ch.as_ref()?;
             let bleed = if ch.nobleed { 0.0 } else { ch.leakvol };
             if bleed <= 0.0 {
                 return None;
@@ -639,11 +691,44 @@ impl<'a> Builder<'a, '_> {
             level *= bleed;
         }
         let ambient = self.kit.mics.iter().any(|m| m.name == mic && m.ambient);
+        let xtrafade = ch.map_or(0.0, |c| c.xtrafade);
         Some(MicLevel {
             gain: level,
             invert: names(&pad.laws.phasemic),
             ambient: ambient && !close,
+            xtrafade,
         })
+    }
+
+    /// Positive `xtrafade` starts a linear fade to silence at hit start over
+    /// `xtrafade` times the pitched sample length (B14) `[ref]`. When a start
+    /// fade is already set, the shorter fade wins.
+    fn apply_positive_xtrafade(&self, group: &mut ir::Group, laws: &PadLaws, xtrafade: f64) {
+        if xtrafade <= 0.0 {
+            return;
+        }
+        let Some(sample) = group
+            .zones
+            .first()
+            .and_then(|z| self.inst.samples.get(z.sample))
+        else {
+            return;
+        };
+        let Some(cut) = laws::xtrafade_seconds(sample.frames, sample.rate, laws.pitch, xtrafade)
+        else {
+            return;
+        };
+        let cut = cut as f32;
+        if group.envelope.one_shot && group.envelope.sustain == 0.0 {
+            group.envelope.decay = group.envelope.decay.min(cut);
+        } else {
+            group.envelope.decay = cut;
+            group.envelope.decay_shape = 0.0;
+            group.envelope.sustain = 0.0;
+            if matches!(fade(laws), Fade::None) {
+                group.envelope.one_shot = true;
+            }
+        }
     }
 
     fn group(
@@ -661,9 +746,13 @@ impl<'a> Builder<'a, '_> {
             Fade::None => {}
             // The same linear fade, on a note-off or past the grab pressure.
             Fade::NoteOff(t) | Fade::Aftertouch(t) => {
-                envelope.release =
-                    laws::fade_seconds(t, laws.faderelaxtime, laws.fadexambient, mic.ambient)
-                        as f32;
+                envelope.release = laws::fade_seconds(
+                    t,
+                    laws.faderelaxtime,
+                    laws.fadexambient,
+                    mic.ambient,
+                    mic.xtrafade,
+                ) as f32;
                 envelope.release_shape = 0.0;
                 if matches!(fade(laws), Fade::Aftertouch(_)) {
                     pressure_stop = Some(GRAB_PRESSURE);
@@ -672,9 +761,13 @@ impl<'a> Builder<'a, '_> {
                 }
             }
             Fade::AtStart(t) => {
-                envelope.decay =
-                    laws::fade_seconds(t, laws.faderelaxtime, laws.fadexambient, mic.ambient)
-                        as f32;
+                envelope.decay = laws::fade_seconds(
+                    t,
+                    laws.faderelaxtime,
+                    laws.fadexambient,
+                    mic.ambient,
+                    mic.xtrafade,
+                ) as f32;
                 envelope.decay_shape = 0.0;
                 envelope.sustain = 0.0;
                 envelope.one_shot = true;
@@ -756,17 +849,7 @@ impl<'a> Builder<'a, '_> {
         for n in &pad.laws.uncarried {
             self.notes.ignored(&format!("pad.{}", n.key()), &pad.name);
         }
-        if borrows {
-            self.notes.add(
-                ir::Impact::Cosmetic,
-                "pad layer borrowing approximated",
-                format!(
-                    "{}: a fast repeat draws its own or a neighbour's takes uniformly; \
-                     the vendor sequence and its avoidance of the last two layers are not kept",
-                    pad.name
-                ),
-            );
-        } else if pick.borrow {
+        if !borrows && pick.borrow {
             self.notes.add(
                 ir::Impact::Latent,
                 "pad layer borrowing inactive",
@@ -778,11 +861,11 @@ impl<'a> Builder<'a, '_> {
         }
     }
 
-    /// Controller distributions: `group DISTRIBUTION <d>` with `<d>Trig`
-    /// (the pads that trigger it) and `<d>Ctrl` (a `MAP` of thresholds on a
-    /// controller pad). Member `i` plays while the controller is in
-    /// `[map_i, map_{i-1})` (`map_{-1}` = 128, the last member down to 0).
-    // verify vs RE facts: distribution naming and threshold edges.
+    /// Controller distributions (B15) `[ref]`: `group DISTRIBUTION <d>` with
+    /// `<d>Trig` (the pads that trigger it) and `<d>Ctrl` (a `MAP` of strictly
+    /// decreasing thresholds on a controller pad). Higher CC selects earlier
+    /// members (more closed): member `i` plays on `[map_i, map_{i-1} - 1]`,
+    /// with `map_{-1} = 128` and the last member reaching down to `0`.
     fn distributions(&mut self) {
         let kit = self.kit;
         let groups = &kit.groups;
@@ -845,22 +928,14 @@ impl<'a> Builder<'a, '_> {
                 .flat_map(|m| chokes::resolve(m, groups, &pads))
                 .filter_map(|n| kit.pads.iter().find(|p| p.name == n))
                 .collect();
-            for (i, member) in d.members.iter().enumerate() {
-                let hi = match i.checked_sub(1).and_then(|j| map.maps.get(j)) {
-                    Some(t) => (*t as i32 - 1).clamp(0, 127),
-                    None => 127,
-                };
-                let lo = map.maps.get(i).map_or(0, |t| (*t as i32).clamp(0, 127));
-                if lo > hi {
-                    continue;
-                }
+            let ranges = laws::map_ranges(&map.maps);
+            for (member, range) in d.members.iter().zip(ranges) {
                 let Some(target) = chokes::resolve(member, groups, &pads)
                     .first()
                     .and_then(|n| kit.pads.iter().find(|p| p.name == *n))
                 else {
                     continue;
                 };
-                let range = u8::try_from(lo).unwrap_or(0)..=u8::try_from(hi).unwrap_or(127);
                 for t in &trig_pads {
                     self.pad(
                         t,
@@ -931,13 +1006,14 @@ struct MicLevel {
     invert: bool,
     /// An ambience mic the pad is not close in: fades run `fadexambient` longer.
     ambient: bool,
+    /// Channel `xtrafade`: negative extends fades by `-xtrafade` s; positive
+    /// cuts every hit from start to silence over `xtrafade` of its length (B14).
+    xtrafade: f64,
 }
 
-/// Polyphonic aftertouch above this ends a `blocknoteoff 1` pad's hits
-/// (B14, the cymbal grab): any pressure at all. Reading: the binary's
-/// threshold is not settled (spec open question); the first nonzero
-/// pressure is what a grab sensor sends.
-pub const GRAB_PRESSURE: u8 = 0;
+/// Polyphonic aftertouch strictly above this (`65..=127`) ends a
+/// `blocknoteoff 1` pad's hits (B14, the cymbal grab) `[ref]`.
+pub const GRAB_PRESSURE: u8 = 64;
 
 /// `lead` joined by `and`, then `last` (each rule once, in order).
 fn and_all(lead: &[ir::StartRule], last: Option<ir::StartRule>) -> Vec<(ir::Join, ir::StartRule)> {
@@ -946,6 +1022,25 @@ fn and_all(lead: &[ir::StartRule], last: Option<ir::StartRule>) -> Vec<(ir::Join
         .chain(last)
         .map(|r| (ir::Join::And, r))
         .collect()
+}
+
+/// Appends one conjunction (`lead` and `tail`) to `start`, joining the term
+/// with `Or` when `start` already holds earlier terms.
+fn append_term(
+    start: &mut Vec<(ir::Join, ir::StartRule)>,
+    lead: &[ir::StartRule],
+    tail: impl IntoIterator<Item = ir::StartRule>,
+) {
+    let mut first = !start.is_empty();
+    for rule in lead.iter().cloned().chain(tail) {
+        let join = if first {
+            first = false;
+            ir::Join::Or
+        } else {
+            ir::Join::And
+        };
+        start.push((join, rule));
+    }
 }
 
 /// Shapes a group's level by velocity (`velvol`, B11).

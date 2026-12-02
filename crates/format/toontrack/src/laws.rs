@@ -397,24 +397,42 @@ pub fn pan(p: f64) -> f32 {
     ((p.clamp(0.0, 1.0) * 2.0) - 1.0) as f32
 }
 
-/// Seconds a note-off or aftertouch fade lasts in a mic (B14): `fadetime`,
-/// capped at `r·ln 10¹⁰` by `faderelaxtime r > 0`, plus `fadexambient`
-/// in an ambience mic the pad is not close in.
+/// Seconds a note-off, aftertouch or start fade lasts in a mic (B14):
+/// `fadetime`, capped at `r·ln 10¹⁰` by `faderelaxtime r > 0`, plus
+/// `-xtrafade` when the channel's `xtrafade` is negative, plus
+/// `fadexambient` in an ambience mic the pad is not close in `[ref]`.
 #[must_use]
 pub fn fade_seconds(
     fadetime: f64,
     relax: Option<f64>,
     xambient: Option<f64>,
     ambient: bool,
+    xtrafade: f64,
 ) -> f64 {
     let mut t = fadetime.max(0.0);
     if let Some(r) = relax.filter(|r| *r > 0.0) {
         t = t.min(r * 1e10f64.ln());
     }
+    if xtrafade < 0.0 {
+        t += -xtrafade;
+    }
     if ambient {
         t += xambient.unwrap_or(0.0).max(0.0);
     }
     t
+}
+
+/// Linear hit-start fade length for a channel with positive `xtrafade` (B14):
+/// `xtrafade` times the pitched sample length `(frames − 1) / (rate · pitch)`,
+/// or `None` when `xtrafade <= 0` `[ref]`.
+#[must_use]
+pub fn xtrafade_seconds(frames: u64, rate: u32, pitch: Option<f64>, xtrafade: f64) -> Option<f64> {
+    if xtrafade <= 0.0 || frames <= 1 || rate == 0 {
+        return None;
+    }
+    let ratio = pitch.filter(|p| *p > 0.0).unwrap_or(1.0);
+    let duration = (frames - 1) as f64 / (f64::from(rate) * ratio);
+    Some(duration * xtrafade)
 }
 
 /// A re-hit counts as a fast repeat for layer borrowing within this many
@@ -423,6 +441,31 @@ pub const BORROW_MS: u32 = 500;
 
 /// `semimax` when a pad names none (B12).
 pub const SEMIMAX: f64 = 4.0;
+
+/// Per-pad linear congruential generator parameters (B12) `[ref]`.
+pub const LCG_MUL: u32 = 5_108_197;
+pub const LCG_ADD: u32 = 7_033_231;
+pub const LCG_MOD: u32 = 15_485_863;
+
+/// Default `randomseed` when a pad names none (B12) `[ref]`.
+pub const DEFAULT_SEED: u32 = 1;
+
+/// Steps precomputed for a fast-repeat borrowing cycle (B12).
+pub const BORROW_STEPS: u8 = 32;
+
+/// One step of the pad's 32-bit wrapping LCG (B12) `[ref]`.
+#[must_use]
+pub const fn lcg_next(state: u32) -> u32 {
+    state.wrapping_mul(LCG_MUL).wrapping_add(LCG_ADD) % LCG_MOD
+}
+
+/// Which layer a fast repeat plays during layer borrowing (B12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BorrowPick {
+    Own,
+    Lower,
+    Upper,
+}
 
 /// Layer borrowing (B12, `cycle S`): for each layer (`regions` and `takes`
 /// per kept layer, softest first), the neighbouring layers a fast repeat may
@@ -456,16 +499,116 @@ pub fn borrow_from(
         .collect()
 }
 
-/// The draw windows (on `[0, 10_000)`) of a fast repeat's candidates: the
-/// layer's own `own` takes as one window, then one window per borrowed
-/// layer, each candidate equally likely (B12).
+/// Fast-repeat layer sequence for a borrowing layer (B12) `[ref]`.
+///
+/// Starting right after an initial slow hit of the layer itself (`Own`), each
+/// step follows the pad's LCG and candidate-exclusion law:
+/// - With 3 or more total candidates (`own` + adjacent neighbours), the layer
+///   played on the previous hit loses one slot (so a borrowed neighbour never
+///   repeats back-to-back, and a 1-take layer never repeats itself), and the
+///   draw is `(x >> 2) mod remaining`.
+/// - With 2 candidates (`own == 1` and one neighbour), hits alternate except
+///   for a 1-in-4 chance (`(x & 0x18) == 0`) to repeat once, never twice in a
+///   row.
 #[must_use]
-pub fn borrow_windows(own: usize, borrowed: usize) -> Vec<(u16, u16)> {
-    let count = own + borrowed;
-    let edge = |i: usize| u16::try_from(i * 10_000 / count.max(1)).unwrap_or(10_000);
-    std::iter::once((0, edge(own)))
-        .chain((0..borrowed).map(|j| (edge(own + j), edge(own + j + 1))))
-        .collect()
+pub fn borrow_sequence(
+    own: usize,
+    has_lower: bool,
+    has_upper: bool,
+    seed: u32,
+    len: usize,
+) -> Vec<BorrowPick> {
+    let own_slots = i32::try_from(own.max(1)).unwrap_or(i32::MAX);
+    let base_count = own_slots + i32::from(has_lower) + i32::from(has_upper);
+    let base_off = if has_lower { -1 } else { 0 };
+    let mut state = seed;
+    let mut prev = BorrowPick::Own;
+    let mut repeated = false;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        let next = if base_count >= 3 {
+            let mut own_bound = own_slots;
+            let mut count = base_count;
+            let mut off = base_off;
+            match prev {
+                BorrowPick::Lower => {
+                    off += 1;
+                    count -= 1;
+                }
+                BorrowPick::Own => {
+                    own_bound -= 1;
+                    count -= 1;
+                }
+                BorrowPick::Upper => {
+                    count -= 1;
+                }
+            }
+            state = lcg_next(state);
+            let draw = ((state >> 2) % count as u32) as i32 + off;
+            repeated = false;
+            if draw >= own_bound {
+                BorrowPick::Upper
+            } else if draw < 0 {
+                BorrowPick::Lower
+            } else {
+                BorrowPick::Own
+            }
+        } else if base_count > own_slots {
+            let neighbour = if has_lower {
+                BorrowPick::Lower
+            } else {
+                BorrowPick::Upper
+            };
+            let flip = |p| match p {
+                BorrowPick::Own => neighbour,
+                _ => BorrowPick::Own,
+            };
+            if repeated {
+                repeated = false;
+                flip(prev)
+            } else {
+                state = lcg_next(state);
+                if (state & 0x18) == 0 {
+                    repeated = true;
+                    prev
+                } else {
+                    repeated = false;
+                    flip(prev)
+                }
+            }
+        } else {
+            BorrowPick::Own
+        };
+        prev = next;
+        out.push(next);
+    }
+    out
+}
+
+/// Controller CC ranges for a `MAP` group's `map` thresholds (B15) `[ref]`.
+///
+/// Thresholds appear in strictly decreasing order in the config (higher CC
+/// selects earlier members, e.g. more closed hi-hat steps). Member `i`
+/// answers `[t_i, t_{i-1} - 1]`, with `t_{-1} = 128` and the last member
+/// reaching down to `0`. Any non-decreasing entry is ignored, matching the
+/// parser rule.
+#[must_use]
+pub fn map_ranges(thresholds: &[f64]) -> Vec<RangeInclusive<u8>> {
+    let mut kept: Vec<u8> = Vec::with_capacity(thresholds.len());
+    for &raw in thresholds {
+        let t = (raw as i32).clamp(1, 127) as u8;
+        if kept.last().is_none_or(|&prev| t < prev) {
+            kept.push(t);
+        }
+    }
+    let mut out = Vec::with_capacity(kept.len() + 1);
+    let mut hi = 127u8;
+    for &t in &kept {
+        out.push(t..=hi);
+        hi = t - 1;
+    }
+    out.push(0..=hi);
+    out
 }
 
 #[cfg(test)]
@@ -714,18 +857,37 @@ mod tests {
         assert!(!Pick::read(&[], None, Some(true)).random);
     }
 
-    /// A fade reaches silence at `fadetime`; the relax cap and the ambience
-    /// extension follow their statements.
+    /// A fade reaches silence at `fadetime`; the relax cap, negative
+    /// `xtrafade` extension, ambience extension, and positive `xtrafade` cut
+    /// follow their statements.
     #[test]
     fn fade_lengths() {
         for t in [0.02, 0.2, 0.35, 0.8] {
-            assert_eq!(fade_seconds(t, None, None, false), t);
-            assert_eq!(fade_seconds(t, None, Some(0.5), true), t + 0.5);
-            assert_eq!(fade_seconds(t, None, Some(0.5), false), t);
+            assert_eq!(fade_seconds(t, None, None, false, 0.0), t);
+            assert_eq!(fade_seconds(t, None, Some(0.5), true, 0.0), t + 0.5);
+            assert_eq!(fade_seconds(t, None, Some(0.5), false, 0.0), t);
+            // Negative xtrafade extends fades; positive leaves fade_seconds alone.
+            assert!((fade_seconds(t, None, None, false, -0.25) - (t + 0.25)).abs() < 1e-12);
+            assert_eq!(fade_seconds(t, None, None, false, 0.25), t);
             let r = 0.01;
-            assert!(
-                (fade_seconds(t, Some(r), None, false) - t.min(r * 23.025_850_93)).abs() < 1e-9
-            );
+            let capped = t.min(r * 23.025_850_93);
+            assert!((fade_seconds(t, Some(r), None, false, 0.0) - capped).abs() < 1e-9);
+            assert!((fade_seconds(t, Some(r), None, false, -0.5) - (capped + 0.5)).abs() < 1e-9);
+        }
+        // Positive `xtrafade` cuts over its fraction of the pitched length:
+        // the cut scales linearly with `x` and inversely with the pitch ratio.
+        for rate in [44_100u32, 48_000] {
+            for seconds in [0.5f64, 2.0] {
+                let frames = (seconds * f64::from(rate)) as u64 + 1;
+                assert_eq!(xtrafade_seconds(frames, rate, None, 0.0), None);
+                assert_eq!(xtrafade_seconds(frames, rate, None, -0.5), None);
+                for x in [0.022, 0.1, 0.232] {
+                    for ratio in [0.5, 1.0, 2.0] {
+                        let cut = xtrafade_seconds(frames, rate, Some(ratio), x).unwrap();
+                        assert!((cut - seconds / ratio * x).abs() < 1e-9, "{cut}");
+                    }
+                }
+            }
         }
     }
 
@@ -744,23 +906,87 @@ mod tests {
         assert_eq!(db(0.0), -144.0);
     }
 
-    /// The windows tile the draw range, the own window holding one share per
-    /// own take and each borrowed layer one share.
+    /// Independent oracle for layer-borrowing transition laws:
+    /// - With 3+ candidates, no borrowed neighbour ever repeats back-to-back,
+    ///   and a 1-take layer never repeats itself (every hit changes layer).
+    /// - With 2 candidates (1 own + 1 neighbour), never 3 identical hits in a
+    ///   row, and both sides play.
+    /// - Deterministic for a given seed and sensitive to different seeds.
     #[test]
-    fn borrow_windows_tile_the_draw_one_share_per_candidate() {
-        for own in 1..6usize {
-            for borrowed in 0..3usize {
-                let w = borrow_windows(own, borrowed);
-                assert_eq!(w.len(), 1 + borrowed);
-                assert_eq!(w.first().map(|w| w.0), Some(0));
-                assert_eq!(w.last().map(|w| w.1), Some(10_000));
-                assert!(w.windows(2).all(|p| p[0].1 == p[1].0));
-                let share = 10_000.0 / (own + borrowed) as f64;
-                let width = |(lo, hi): (u16, u16)| f64::from(hi - lo);
-                assert!((width(w[0]) - share * own as f64).abs() <= 1.0);
-                assert!(w[1..].iter().all(|&x| (width(x) - share).abs() <= 1.0));
+    fn borrow_sequence_follows_exclusion_and_lcg_laws() {
+        for (own, lo, hi) in [
+            (1, true, true),
+            (2, true, false),
+            (2, false, true),
+            (2, true, true),
+            (3, true, true),
+        ] {
+            let seq = borrow_sequence(own, lo, hi, DEFAULT_SEED, 128);
+            assert_eq!(seq.len(), 128);
+            // Step 0 follows an initial slow hit of Own.
+            let full: Vec<BorrowPick> = std::iter::once(BorrowPick::Own).chain(seq).collect();
+            for w in full.windows(2) {
+                // Borrowed neighbours never repeat consecutively.
+                if w[0] != BorrowPick::Own {
+                    assert_ne!(w[0], w[1], "own={own} lo={lo} hi={hi}: repeat {:?}", w[0]);
+                }
+                // With own == 1, Own itself also never repeats consecutively.
+                if own == 1 {
+                    assert_ne!(w[0], w[1], "own=1 repeat {:?}", w[0]);
+                }
+            }
+            if lo {
+                assert!(full.contains(&BorrowPick::Lower));
+            }
+            if hi {
+                assert!(full.contains(&BorrowPick::Upper));
             }
         }
+        // Two-candidate case (own=1, one neighbour): never three identical in a row.
+        for (lo, hi) in [(true, false), (false, true)] {
+            let seq = borrow_sequence(1, lo, hi, DEFAULT_SEED, 256);
+            let full: Vec<BorrowPick> = std::iter::once(BorrowPick::Own).chain(seq).collect();
+            assert!(
+                full.windows(3).all(|w| !(w[0] == w[1] && w[1] == w[2])),
+                "lo={lo} hi={hi}: 3 in a row"
+            );
+            let repeats = full.windows(2).filter(|w| w[0] == w[1]).count();
+            // Steady-state repeat fraction for 1/4 repeat-once is 1/5 (= 0.20).
+            assert!(
+                repeats > 15 && repeats < 90,
+                "lo={lo} hi={hi}: repeats={repeats}"
+            );
+        }
+        // Different seeds produce different sequences.
+        let a = borrow_sequence(2, true, true, 1, 32);
+        let b = borrow_sequence(2, true, true, 42, 32);
+        assert_ne!(a, b);
+    }
+
+    /// Independent oracle for `MAP` thresholds: piecewise-linear mapping of
+    /// `0..=127` into `M + 1` buckets tiles `0..=127` without gaps or overlap,
+    /// with high CC selecting member 0 and each threshold `t` as the inclusive
+    /// lower edge of its upper bucket.
+    #[test]
+    fn map_ranges_tile_descending_from_closed_to_open() {
+        let thresholds = [126.0, 120.0, 90.0, 60.0, 30.0, 8.0];
+        let ranges = map_ranges(&thresholds);
+        assert_eq!(ranges.len(), thresholds.len() + 1);
+        for cc in 0..=127u8 {
+            let hits: Vec<usize> = ranges
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.contains(&cc))
+                .map(|(i, _)| i)
+                .collect();
+            let want = thresholds
+                .iter()
+                .position(|&t| f64::from(cc) >= t)
+                .unwrap_or(thresholds.len());
+            assert_eq!(hits, [want], "cc={cc}");
+        }
+        // Non-decreasing entries are dropped.
+        assert_eq!(map_ranges(&[90.0, 90.0, 95.0, 30.0]).len(), 3);
     }
 
     /// Borrowing needs `S` and two main layers; with `H` the layer must have
