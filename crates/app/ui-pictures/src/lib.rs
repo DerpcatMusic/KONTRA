@@ -131,10 +131,15 @@ mod shared {
 /// The decoded frames of one tree's pictures, by asset and frame.
 pub struct Pictures {
     jobs: mpsc::Sender<Job>,
-    done: mpsc::Receiver<Done>,
+    done: mpsc::Receiver<(String, Done)>,
+    /// The path each asset was last asked for: an asset index the tree
+    /// points at another file (a swapped drum) drops what it decoded.
+    paths: HashMap<AssetRef, String>,
     ready: HashMap<(AssetRef, u32), Option<Arc<Image>>>,
     last: HashMap<AssetRef, Arc<Image>>,
-    boosted: HashMap<(usize, u8), Arc<Image>>,
+    /// Brightened copies by source image; the source is held, so its
+    /// address cannot be reused by another picture while the entry lives.
+    boosted: HashMap<(usize, u8), (Arc<Image>, Arc<Image>)>,
     fonts: HashMap<AssetRef, Option<Glyphs>>,
     outlines: HashMap<AssetRef, Option<Font>>,
     vectors: HashMap<AssetRef, Option<Arc<Vector>>>,
@@ -177,11 +182,12 @@ impl Pictures {
         on_arrive: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let (jobs, inbox) = mpsc::channel::<Job>();
-        let (outbox, done) = mpsc::channel::<Done>();
+        let (outbox, done) = mpsc::channel::<(String, Done)>();
         std::thread::spawn(move || {
             for job in inbox {
+                let path = job.path.clone();
                 let result = run_job(job, &*read, look);
-                if outbox.send(result).is_err() {
+                if outbox.send((path, result)).is_err() {
                     break;
                 }
                 ARRIVED.store(true, Ordering::Release);
@@ -193,6 +199,7 @@ impl Pictures {
         Self {
             jobs,
             done,
+            paths: HashMap::new(),
             ready: HashMap::new(),
             last: HashMap::new(),
             boosted: HashMap::new(),
@@ -201,6 +208,23 @@ impl Pictures {
             vectors: HashMap::new(),
             pending: 0,
             scale: 1.,
+        }
+    }
+
+    /// Binds `asset` to `path`, forgetting what it decoded from another file.
+    fn bind(&mut self, asset: AssetRef, path: &str) {
+        match self.paths.get(&asset) {
+            Some(p) if p == path => {}
+            had => {
+                if had.is_some() {
+                    self.ready.retain(|(a, _), _| *a != asset);
+                    self.last.remove(&asset);
+                    self.fonts.remove(&asset);
+                    self.outlines.remove(&asset);
+                    self.vectors.remove(&asset);
+                }
+                self.paths.insert(asset, path.to_owned());
+            }
         }
     }
 
@@ -219,6 +243,7 @@ impl Pictures {
         n: usize,
         scale: f64,
     ) -> Option<Arc<Image>> {
+        self.bind(asset, path);
         let scale = quarter(scale);
         if scale != self.scale {
             self.ready.clear();
@@ -250,8 +275,15 @@ impl Pictures {
     /// Takes what the worker finished; `true` when something arrived to redraw.
     pub fn poll(&mut self) -> bool {
         let mut arrived = false;
-        while let Ok(done) = self.done.try_recv() {
+        while let Ok((path, done)) = self.done.try_recv() {
             self.pending = self.pending.saturating_sub(1);
+            let asset = match &done {
+                Done::Image(a, ..) | Done::Outline(a, _) | Done::Vector(a, _) => *a,
+            };
+            // A decode of the file the asset named before a swap.
+            if self.paths.get(&asset).is_some_and(|p| *p != path) {
+                continue;
+            }
             match done {
                 Done::Outline(asset, font) => {
                     arrived |= font.is_some();
@@ -310,6 +342,7 @@ impl Pictures {
 
     /// The glyphs of the picture font `asset` at `path`, once decoded.
     pub fn font(&mut self, asset: AssetRef, path: &str) -> Option<Glyphs> {
+        self.bind(asset, path);
         Self::fetch_once(
             &mut self.fonts,
             &self.jobs,
@@ -323,6 +356,7 @@ impl Pictures {
 
     /// A library outline face, read and parsed on the worker.
     pub fn outline_font(&mut self, asset: AssetRef, path: &str) -> Option<Font> {
+        self.bind(asset, path);
         Self::fetch_once(
             &mut self.outlines,
             &self.jobs,
@@ -339,6 +373,7 @@ impl Pictures {
         if !path.to_ascii_lowercase().ends_with(".svg") {
             return None;
         }
+        self.bind(asset, path);
         Self::fetch_once(
             &mut self.vectors,
             &self.jobs,
@@ -369,7 +404,9 @@ impl Pictures {
             return Arc::clone(img);
         }
         let key = (Arc::as_ptr(img) as usize, boost);
-        if let Some(hit) = self.boosted.get(&key) {
+        if let Some((source, hit)) = self.boosted.get(&key)
+            && Arc::ptr_eq(source, img)
+        {
             return Arc::clone(hit);
         }
         let mut rgba = img.rgba.to_vec();
@@ -387,7 +424,8 @@ impl Pictures {
         if self.boosted.len() >= 128 {
             self.boosted.clear();
         }
-        self.boosted.insert(key, Arc::clone(&out));
+        self.boosted
+            .insert(key, (Arc::clone(img), Arc::clone(&out)));
         out
     }
 
@@ -914,6 +952,53 @@ mod tests {
             assert!(w.write_image_data(rgba).is_ok());
         }
         out
+    }
+
+    /// A rebuilt tree (a swapped drum) can point an asset index at another
+    /// file. The picture drawn for it is the new file's, whether the old
+    /// file had decoded or was still on the worker when the swap came.
+    #[test]
+    fn an_asset_pointed_at_another_file_draws_the_new_file() {
+        let colours = [[200, 40, 10, 255], [10, 90, 220, 255]];
+        let files: Vec<(String, Vec<u8>)> = colours
+            .iter()
+            .enumerate()
+            .map(|(n, c)| (format!("drum{n}.png"), png(1, 1, c)))
+            .collect();
+        let read = files.clone();
+        let mut pictures = Pictures::new(Box::new(move |p| {
+            read.iter().find(|(f, _)| f == p).map(|(_, b)| b.clone())
+        }));
+        let meta = ImageMeta::default();
+        let settle = |p: &mut Pictures, path: &str| {
+            for _ in 0..1000 {
+                p.poll();
+                if p.pending() == 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            p.frame(AssetRef(0), path, meta, 0, 1.)
+                .and_then(|i| i.rgba.get(..4).map(<[u8]>::to_vec))
+        };
+        let (old, new) = (&files[0].0, &files[1].0);
+        pictures.frame(AssetRef(0), old, meta, 0, 1.);
+        assert_eq!(settle(&mut pictures, old), Some(colours[0].to_vec()));
+        pictures.frame(AssetRef(0), new, meta, 0, 1.);
+        assert_eq!(
+            settle(&mut pictures, new),
+            Some(colours[1].to_vec()),
+            "after a swap the asset draws its new file"
+        );
+        // Swapped back while the other file is still decoding.
+        pictures.frame(AssetRef(0), old, meta, 0, 1.);
+        pictures.frame(AssetRef(0), new, meta, 0, 1.);
+        pictures.frame(AssetRef(0), old, meta, 0, 1.);
+        assert_eq!(
+            settle(&mut pictures, old),
+            Some(colours[0].to_vec()),
+            "a decode of a file the asset no longer names is dropped"
+        );
     }
 
     #[test]

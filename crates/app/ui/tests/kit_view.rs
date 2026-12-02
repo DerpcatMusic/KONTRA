@@ -614,3 +614,236 @@ fn hovering_solid_drum_renders_highlight_overlay() {
         "hovering solid drum must visibly render highlight"
     );
 }
+
+/// One frame as a host that sleeps between events runs it: the tree built
+/// from the previous input, then this frame's `input`. Returns the edits and
+/// when the host owes the next build (`None`: not until the next event).
+fn host_frame(
+    morf_ui: &mut morf::prelude::Ui,
+    tree: &mut Interface,
+    pics: &mut Pictures,
+    g: &mut Gesture,
+    input: (Option<Point>, Buttons),
+    dt: f64,
+) -> (Vec<input::Edit>, Option<f64>) {
+    pics.poll();
+    let (edits, popup) =
+        input::read_with_pictures(morf_ui, 0, tree, PageRef(0), 1.0, Some(pics), g);
+    input::apply(tree, &edits);
+    let flashed = g.active_flash(morf_ui.time());
+    let (page, _) = view::page_as_flashed(
+        morf_ui,
+        0,
+        tree,
+        PageRef(0),
+        pics,
+        (1.0, &[]),
+        model::Presentation::Original,
+        flashed,
+    );
+    let root = match popup {
+        Some(m) => morf::prelude::stack![page, m],
+        None => page,
+    };
+    let frame = morf_ui
+        .frame(
+            root,
+            Some(morf::prelude::Size::new(240.0, 200.0)),
+            Input {
+                pointer: PointerInput {
+                    pos: input.0,
+                    buttons: input.1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            dt,
+        )
+        .unwrap();
+    let owed = if frame.animating {
+        Some(0.0)
+    } else {
+        frame.repaint_after.map(|d| d.as_secs_f64())
+    };
+    (edits, owed)
+}
+
+/// A click on a drum ends its note when the button comes up, even when the
+/// host draws only on events and on the frames the UI asks for (as a plugin
+/// window does). The note-off must not wait for the next pointer move.
+#[test]
+fn releasing_a_drum_click_ends_its_note_without_another_event() {
+    let (mut tree, mut pics) = overlapping_kit();
+    let mut morf_ui = ui();
+    let mut g = Gesture::default();
+    decode_all(&mut morf_ui, &mut tree, &mut pics, &mut g);
+    let at = Point::new(110.0, 70.0);
+    let tick = 1.0 / 60.0;
+    // Pointer events: arrive over the drum, press, then release after a hold
+    // longer than any one-shot wake the press itself asked for.
+    let hold = 0.18;
+    let events = [
+        (0.0, Buttons::default()),
+        (tick, Buttons::PRIMARY),
+        (tick + hold, Buttons::default()),
+    ];
+    let (mut now, mut buttons) = (0.0, Buttons::default());
+    let mut owed: Option<f64> = None;
+    let mut notes = Vec::new();
+    let mut next = 0;
+    let horizon = tick + hold + 1.0;
+    while now < horizon {
+        // The host's next frame: the next event, or a wake the UI asked for.
+        let event_at = events.get(next).map(|e| e.0);
+        let wake_at = owed.map(|o| now + o.max(tick));
+        let Some(t) = [event_at, wake_at].into_iter().flatten().reduce(f64::min) else {
+            break;
+        };
+        if event_at == Some(t) {
+            buttons = events[next].1;
+            next += 1;
+        }
+        let dt = (t - now).max(0.0);
+        now = t;
+        let (edits, o) = host_frame(
+            &mut morf_ui,
+            &mut tree,
+            &mut pics,
+            &mut g,
+            (Some(at), buttons),
+            dt,
+        );
+        owed = o;
+        notes.extend(edits.into_iter().filter_map(|e| match e.to {
+            Set::Note { on, .. } => Some((now, on)),
+            _ => None,
+        }));
+    }
+    let on = notes.iter().find(|n| n.1).map(|n| n.0);
+    let off = notes.iter().find(|n| !n.1).map(|n| n.0);
+    assert!(on.is_some(), "the press plays the drum: {notes:?}");
+    let released = tick + hold;
+    let off = off.unwrap_or(f64::INFINITY);
+    assert!(
+        off >= released && off <= released + 4.0 * tick,
+        "the note ends within a few frames of the release at {released:.3} s, not at {off:.3} s: {notes:?}"
+    );
+}
+
+/// The same click through the whole editor view, as the plugin window runs
+/// it: a press and a hold on a drum, then the release. The view must hand the
+/// host a note-off for the key it started, within a few frames of the release.
+#[test]
+fn the_editor_ends_a_drum_click_note_on_release() {
+    use kontra_ui::app::{self, Action, App, Face, Part};
+    let (tree, pictures) = overlapping_kit();
+    let mut app = App {
+        parts: vec![Part {
+            name: "Kit".into(),
+            open: true,
+            face: Some(Face {
+                tree,
+                pictures,
+                gesture: Gesture::default(),
+                meters: Default::default(),
+            }),
+            ..Part::default()
+        }],
+        ..App::default()
+    };
+    let win = morf::prelude::Size::new(1180., 780.);
+    let mut ui = ui();
+    let frame = |ui: &mut morf::prelude::Ui,
+                 app: &mut App,
+                 pos: Option<Point>,
+                 buttons: Buttons,
+                 dt: f64| {
+        if let Some(f) = app.parts[0].face.as_mut() {
+            f.pictures.poll();
+        }
+        let r = app::view(ui, app);
+        let f = ui
+            .frame(
+                r.el,
+                Some(win),
+                Input {
+                    pointer: PointerInput {
+                        pos,
+                        buttons,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                dt,
+            )
+            .unwrap();
+        let owed = if f.animating {
+            Some(0.0)
+        } else {
+            f.repaint_after.map(|d| d.as_secs_f64())
+        };
+        (r.changed, owed)
+    };
+    for _ in 0..200 {
+        frame(&mut ui, &mut app, None, Buttons::default(), 1.0 / 60.0);
+        let pending = app.parts[0]
+            .face
+            .as_ref()
+            .map_or(0, |f| f.pictures.pending());
+        if pending == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    for _ in 0..4 {
+        frame(&mut ui, &mut app, None, Buttons::default(), 1.0 / 60.0);
+    }
+    let page = ui
+        .scene()
+        .and_then(|s| s.surface(&view::page_surface(0)))
+        .map(|s| s.frame)
+        .expect("the kit page is drawn");
+    let page_w = app.parts[0].face.as_ref().unwrap().tree.pages[0].size.width;
+    let k = page.size.width / page_w;
+    let at = Point::new(page.x + 110.0 * k, page.y + 70.0 * k);
+
+    let tick = 1.0 / 60.0;
+    let hold = 0.18;
+    let events = [
+        (0.0, Buttons::default()),
+        (tick, Buttons::PRIMARY),
+        (tick + hold, Buttons::default()),
+    ];
+    let (mut now, mut buttons, mut owed, mut next) = (0.0, Buttons::default(), None::<f64>, 0);
+    let mut notes = Vec::new();
+    while now < tick + hold + 1.0 {
+        let event_at = events.get(next).map(|e| e.0);
+        let wake_at = owed.map(|o| now + o.max(tick));
+        let Some(t) = [event_at, wake_at].into_iter().flatten().reduce(f64::min) else {
+            break;
+        };
+        if event_at == Some(t) {
+            buttons = events[next].1;
+            next += 1;
+        }
+        let dt = (t - now).max(0.0);
+        now = t;
+        let (changed, o) = frame(&mut ui, &mut app, Some(at), buttons, dt);
+        owed = o;
+        notes.extend(changed.into_iter().filter_map(|a| match a {
+            Action::PartNote { key, on, .. } => Some((now, key, on)),
+            _ => None,
+        }));
+    }
+    let on = notes.iter().find(|n| n.2).copied();
+    assert!(on.is_some(), "the press plays the drum: {notes:?}");
+    let released = tick + hold;
+    let off = notes
+        .iter()
+        .find(|n| !n.2 && Some(n.1) == on.map(|o| o.1))
+        .map_or(f64::INFINITY, |n| n.0);
+    assert!(
+        off >= released && off <= released + 4.0 * tick,
+        "the note ends within a few frames of the release at {released:.3} s, not at {off:.3} s: {notes:?}"
+    );
+}
