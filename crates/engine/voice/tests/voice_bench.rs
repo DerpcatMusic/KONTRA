@@ -472,7 +472,6 @@ fn voice_polyphony_suite() {
                         position: 0.25,
                         pitch_semitones,
                         spread: 0.5,
-                        ..GranularSpec::default()
                     },
                     RATE,
                 )),
