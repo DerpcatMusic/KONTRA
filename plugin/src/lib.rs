@@ -33,7 +33,7 @@ use moose::prelude::*;
 
 /// The build as About shows it (stamped by build.rs), with the changelog.
 pub const BUILD: kontra_ui::app::Build = kontra_ui::app::Build {
-    version: env!("KONTRA_VERSION"),
+    version: env!("CARGO_PKG_VERSION"),
     revision: env!("KONTRA_REVISION"),
     built: env!("KONTRA_BUILT"),
     target: env!("KONTRA_TARGET"),
@@ -237,6 +237,20 @@ pub enum Request {
     Browse(kontra_ui::app::Action),
     /// A folder the player dropped, to scan for libraries.
     AddRoot(std::path::PathBuf),
+    /// Apply a live Editor Mode operation on `part`.
+    Edit {
+        part: usize,
+        tx_id: u64,
+        op: kontra_protocol::edit::EditOp,
+    },
+    /// Undo the latest Editor Mode transaction on `part`.
+    UndoEdit(usize),
+    /// Redo the latest undone Editor Mode transaction on `part`.
+    RedoEdit(usize),
+    /// Toggle A/B original-vs-edited compare on `part`.
+    ToggleAb(usize),
+    /// Export `part`'s active Editor Mode delta overlay as `.kontra.delta` TOML.
+    SaveDelta(usize),
 }
 
 impl Shared {
@@ -558,6 +572,30 @@ pub(crate) fn coalesce_requests(requests: Vec<Request>, rack: &Rack) -> Vec<Requ
                     ..
                 }),
             ) => (s1, w1, c1, k1) == (s2, w2, c2, k2) && is_continuous_control(rack, *s2, *w2),
+            (
+                Some(Request::Ui(editor::Edit {
+                    slot: Some(s1),
+                    action: Action::BusVolume { bus: b1, .. },
+                    ..
+                })),
+                Request::Ui(editor::Edit {
+                    slot: Some(s2),
+                    action: Action::BusVolume { bus: b2, .. },
+                    ..
+                }),
+            )
+            | (
+                Some(Request::Ui(editor::Edit {
+                    slot: Some(s1),
+                    action: Action::BusPan { bus: b1, .. },
+                    ..
+                })),
+                Request::Ui(editor::Edit {
+                    slot: Some(s2),
+                    action: Action::BusPan { bus: b2, .. },
+                    ..
+                }),
+            ) => (s1, b1) == (s2, b2),
             _ => false,
         };
         if same_continuous && let Some(last) = out.last_mut() {
@@ -660,6 +698,36 @@ impl BackgroundTask for Tick {
                 }
                 Request::Browse(action) => editor::browse(rack, browser, action, &mut report),
                 Request::AddRoot(path) => browser.add_root(path),
+                Request::Edit { part, tx_id, op } => {
+                    let inverse = op.clone();
+                    let _ = rack.apply_edit(part, tx_id, op, inverse);
+                }
+                Request::UndoEdit(part) => {
+                    let _ = rack.undo_edit(part);
+                }
+                Request::RedoEdit(part) => {
+                    let _ = rack.redo_edit(part);
+                }
+                Request::ToggleAb(part) => {
+                    let _ = rack.toggle_ab(part);
+                }
+                Request::SaveDelta(part) => match rack.save_delta_toml(part) {
+                    Some(Ok(toml)) => {
+                        let name = rack
+                            .parts()
+                            .get(part)
+                            .and_then(Option::as_ref)
+                            .map_or("part", |p| p.name.as_str());
+                        report.push(format!(
+                            "Saved delta overlay for {name} ({} bytes)",
+                            toml.len()
+                        ));
+                    }
+                    Some(Err(err)) => {
+                        report.push(format!("Could not save delta overlay: {err}"));
+                    }
+                    None => {}
+                },
             }
             p.shared.gate.set_holding(false);
             // Counted before `done`, so the load never looks finished.
@@ -1038,7 +1106,9 @@ fn build_rack(p: &KontraParams, c: &AudioConfig) -> Option<RackAudio> {
     let mut store = Store::new(StoreConfig::DEFAULT).ok()?;
     // Other instances in this host share this one's pinned pages.
     store.share_pages_in_process();
-    store.set_progress(Arc::clone(&p.shared.progress));
+    store.set_progress(Arc::new(kontra_host::ProtocolProgress(Arc::clone(
+        &p.shared.progress,
+    ))));
     // A part plays as soon as its plan exists; the sample heads follow.
     store.defer_heads(true);
     let (mut rack, audio) = Rack::new(rate, store, c.max_block_size);

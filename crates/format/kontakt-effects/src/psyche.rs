@@ -199,26 +199,13 @@ pub fn model(p: Psyche) -> ir::KnobModel {
 /// `fx_raum_delight_psyche_vibrato_phasis_replika.tsv`).
 #[must_use]
 pub fn rows() -> [(&'static str, ir::KnobTarget, ir::Law); 10] {
-    use crate::module::{RAW_LAW, UNIT_LAW, knob_row};
-    [
-        knob_row(
-            "$ENGINE_PAR_PSYDL_TIME",
-            0,
-            ir::Law::Linear {
-                lo: 0.0,
-                hi: LONGEST_MS,
-            },
-        ),
-        knob_row("$ENGINE_PAR_PSYDL_FEEDBACK", 1, UNIT_LAW),
-        knob_row("$ENGINE_PAR_PSYDL_DETUNE", 2, UNIT_LAW),
-        knob_row("$ENGINE_PAR_PSYDL_PITCH", 3, UNIT_LAW),
-        knob_row("$ENGINE_PAR_PSYDL_LR_OFFSET", 4, UNIT_LAW),
-        knob_row("$ENGINE_PAR_PSYDL_CROSS_FEEDBACK", 5, UNIT_LAW),
-        knob_row("$ENGINE_PAR_PSYDL_REVERSE_STEREO", 6, RAW_LAW),
-        knob_row("$ENGINE_PAR_PSYDL_DETUNE_STEREO", 7, RAW_LAW),
-        knob_row("$ENGINE_PAR_PSYDL_REVERSE", 8, RAW_LAW),
-        knob_row("$ENGINE_PAR_PSYDL_TIME_UNIT", 9, RAW_LAW),
-    ]
+    crate::knob_rows!(
+        "PSYDL_";
+        0 => TIME : (ir::Law::Linear { lo: 0.0, hi: LONGEST_MS }),
+        1 => FEEDBACK : unit,       2 => DETUNE : unit,         3 => PITCH : unit,
+        4 => LR_OFFSET : unit,      5 => CROSS_FEEDBACK : unit, 6 => REVERSE_STEREO : raw,
+        7 => DETUNE_STEREO : raw,   8 => REVERSE : raw,         9 => TIME_UNIT : raw,
+    )
 }
 
 #[cfg(test)]

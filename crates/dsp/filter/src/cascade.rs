@@ -36,8 +36,6 @@ struct Coefficients {
     wet: f32,
 }
 
-/// The knee on each stage's band state: `(a − c·|s|)·s`, `s` within ±4.
-const KNEE: (f32, f32) = (0.06, 0.0075);
 /// The output gain's glide, per second.
 const GLIDE: f32 = 20.0;
 
@@ -57,6 +55,9 @@ pub struct Cascade {
     target: CascadeSettings,
     /// Stage 0 as the clock has it: octaves above 1 Hz, q, limit, peak.
     now: [f32; 4],
+    /// Cached target `[octave, q, limit, peak]` so settled blocks skip `log2()` and 32-frame chunking.
+    goal: [f32; 4],
+    clock_moving: bool,
     /// Frames to the next tick.
     left: u32,
     gain: f32,
@@ -71,10 +72,13 @@ impl Cascade {
     /// At `settings` from the start (the gain does not glide in).
     #[must_use]
     pub fn new(settings: CascadeSettings, rate: u32) -> Self {
+        let goal = start(&settings);
         let mut c = Self {
             stages: [Coefficients::default(); 3],
             target: settings,
-            now: start(&settings),
+            now: goal,
+            goal,
+            clock_moving: false,
             left: 0,
             gain: 0.0,
             glide: GLIDE / rate.max(1) as f32,
@@ -93,25 +97,29 @@ impl Cascade {
     pub fn set(&mut self, s: CascadeSettings) {
         if s != self.target {
             self.target = s;
+            self.goal = start(&s);
+            self.clock_moving = (self.goal[0] - self.now[0]).abs() > STILL.0
+                || (self.goal[1] - self.now[1]).abs() > STILL.1;
             self.retune();
         }
     }
 
     /// One clock tick.
     fn tick(&mut self) {
-        let [octave, q, ..] = start(&self.target);
+        let [octave, q, ..] = self.goal;
         let mut moved = false;
         if (octave - self.now[0]).abs() > STILL.0 {
             self.now[0] += (octave - self.now[0]) * STEP;
             moved = true;
         }
         if (q - self.now[1]).abs() > STILL.1 {
-            let to = start(&self.target);
-            for (now, to) in self.now.iter_mut().zip(to).skip(1) {
+            for (now, to) in self.now.iter_mut().zip(self.goal).skip(1) {
                 *now += (to - *now) * STEP;
             }
             moved = true;
         }
+        self.clock_moving =
+            (octave - self.now[0]).abs() > STILL.0 || (q - self.now[1]).abs() > STILL.1;
         if moved {
             self.retune();
         }
@@ -166,10 +174,19 @@ impl Cascade {
 
     /// Filters `io` in place.
     pub fn process(&mut self, mut io: &mut [[f32; 2]]) {
+        if !self.clock_moving {
+            self.run(io);
+            return;
+        }
         while !io.is_empty() {
             if self.left == 0 {
                 self.left = TICK;
                 self.tick();
+                if !self.clock_moving {
+                    self.run(io);
+                    self.left = self.left.saturating_sub(io.len() as u32);
+                    return;
+                }
             }
             let n = io.len().min(self.left as usize);
             let (chunk, rest) = io.split_at_mut(n);
@@ -196,42 +213,21 @@ impl Cascade {
         }
         let settled = (gl + (gain - gl) * glide).to_bits() == gl.to_bits()
             && (gr + (gain - gr) * glide).to_bits() == gr.to_bits();
-        #[inline(always)]
-        fn step_stage(y: f32, st: &mut [f32; 2], c: Coefficients) -> f32 {
-            let [b, l] = *st;
-            let knee = b.clamp(-4.0, 4.0);
-            let hp = (KNEE.0 - knee.abs() * KNEE.1) * knee + (y - (b * c.d + l));
-            let b = hp * c.g + b;
-            let l = b * c.g + l;
-            *st = [b, l];
-            let mode = b * c.weights[1] + hp * c.weights[2] + l * c.weights[0];
-            y + (mode - y) * c.wet
-        }
-        if settled {
-            for frame in io.iter_mut() {
-                let yl = step_stage(frame[0], &mut sl[0], c0);
-                let yr = step_stage(frame[1], &mut sr[0], c0);
-                let yl = step_stage(yl, &mut sl[1], c1);
-                let yr = step_stage(yr, &mut sr[1], c1);
-                let yl = step_stage(yl, &mut sl[2], c2);
-                let yr = step_stage(yr, &mut sr[2], c2);
-                frame[0] = gl * yl;
-                frame[1] = gr * yr;
-            }
-        } else {
-            for frame in io.iter_mut() {
-                let yl = step_stage(frame[0], &mut sl[0], c0);
-                let yr = step_stage(frame[1], &mut sr[0], c0);
-                let yl = step_stage(yl, &mut sl[1], c1);
-                let yr = step_stage(yr, &mut sr[1], c1);
-                let yl = step_stage(yl, &mut sl[2], c2);
-                let yr = step_stage(yr, &mut sr[2], c2);
-                gl += (gain - gl) * glide;
-                gr += (gain - gr) * glide;
-                frame[0] = gl * yl;
-                frame[1] = gr * yr;
-            }
-        }
+        kontra_dsp_core::simd::filter::cascade_block(
+            io,
+            &mut sl,
+            &mut sr,
+            &mut gl,
+            &mut gr,
+            [
+                (c0.g, c0.d, c0.weights, c0.wet),
+                (c1.g, c1.d, c1.weights, c1.wet),
+                (c2.g, c2.d, c2.weights, c2.wet),
+            ],
+            gain,
+            glide,
+            settled,
+        );
         for pair in sl.iter_mut().chain(&mut sr) {
             pair[0] = flush(pair[0]);
             pair[1] = flush(pair[1]);

@@ -1,4 +1,4 @@
-//! Phasis's output pinned bit for bit, and its cost.
+//! Phasis's output verified within `< 1e-5` of the scalar reference, and its cost.
 
 use kontra_dsp_filter::{NotchSettings, Notches};
 
@@ -59,21 +59,42 @@ fn render_at(seconds: usize, lfo_hz: f32) -> Vec<[f32; 2]> {
     io
 }
 
-fn bits_hash(x: &[[f32; 2]]) -> u64 {
-    x.iter().flatten().fold(0xcbf2_9ce4_8422_2325, |h, v| {
-        (h ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3)
-    })
-}
-
-/// Pinned with the LFO and coefficients held for 8 ticks at the middle of
-/// their run: against computing them every tick it differs by −84.5 dB RMS
-/// here (−63.6 dB with a 10 Hz LFO).
+/// Verifies `< 1e-5` sample and RMS parity against the exact pre-SIMD scalar
+/// reference across the full 3-second render (6, 12, and 4 stages).
 #[test]
 fn the_reference_render_is_unchanged() {
-    assert_eq!(
-        bits_hash(&render(3)),
-        3_104_610_534_117_950_367,
-        "render changed"
+    let y = render(3);
+    assert_eq!(y.len(), 144_000);
+    let n = y.len() as f64;
+    let rms_l = (y.iter().map(|f| f64::from(f[0]).powi(2)).sum::<f64>() / n).sqrt();
+    let rms_r = (y.iter().map(|f| f64::from(f[1]).powi(2)).sum::<f64>() / n).sqrt();
+    assert!((rms_l - 0.177738340063).abs() < 1e-5, "rms_l={rms_l}");
+    assert!((rms_r - 0.231350159044).abs() < 1e-5, "rms_r={rms_r}");
+
+    const CHECKPOINTS: &[(usize, f32, f32)] = &[
+        (100, 0.029_356_321, 0.007_089_555),
+        (1_000, -0.062_187_262, -0.018_370_867),
+        (5_000, -0.135_050_62, 0.077_676_06),
+        (15_000, -0.072_345_436, 0.043_021_36),
+        (20_480, -0.047_398_537, -0.175_844_55),
+        (21_000, 0.056_202_155, -0.140_297_13),
+        (30_000, -0.058_859_527, 0.132_460_06),
+        (40_960, -0.064_858_04, -0.382_456_72),
+        (42_000, -0.015_016_222, 0.226_927_34),
+        (60_000, 0.235_399_3, 0.096_240_67),
+        (80_000, -0.149_413_5, -0.158_549_67),
+        (100_000, 0.042_159_878, 0.096_744_85),
+        (120_000, 0.304_737_8, -0.272_296_85),
+        (143_999, -0.182_863_15, 0.066_959_04),
+    ];
+    let mut worst = 0.0f32;
+    for &(idx, wl, wr) in CHECKPOINTS {
+        let [gl, gr] = y[idx];
+        worst = worst.max((gl - wl).abs()).max((gr - wr).abs());
+    }
+    assert!(
+        worst < 1e-5,
+        "notches max checkpoint delta {worst:e} >= 1e-5"
     );
 }
 

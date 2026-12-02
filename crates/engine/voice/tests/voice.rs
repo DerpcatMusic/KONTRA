@@ -37,6 +37,36 @@ fn ramp_region(store: &mut Store, frames: u64, pinned: u64) -> std::io::Result<R
     })
 }
 
+/// A mono region holding a sine at half scale, `period` frames per cycle.
+fn sine_region(store: &mut Store, frames: u64, period: f64) -> std::io::Result<Region> {
+    let bytes = (0..frames)
+        .flat_map(|n| {
+            let v = 0.5 * (std::f64::consts::TAU * n as f64 / period).sin();
+            (v as f32).to_le_bytes()
+        })
+        .collect();
+    let key = BlobKey {
+        file: format!("sine{frames}-{period}").into(),
+        offset: 0,
+        fmt: FMT,
+    };
+    let sample = store.load(
+        &key,
+        Arc::new(MemSource::new(FMT, bytes)),
+        frames,
+        std::slice::from_ref(&(0..frames)),
+    )?;
+    Ok(Region {
+        mix: None,
+        table: None,
+        sample,
+        start: 0,
+        end: frames,
+        loops: Default::default(),
+        reverse: false,
+    })
+}
+
 fn start(region: Region, step: f64, envelope: Ahdsr) -> VoiceStart {
     VoiceStart {
         speed: 1.0,
@@ -536,6 +566,58 @@ fn a_stretching_voice_keeps_its_pitch_and_takes_its_speeds_time() {
         );
         render(&mut voice, &client, 1024);
         assert!(!voice.is_active(), "speed {speed}: ended on time");
+    }
+}
+
+/// Stretching a steady tone keeps it steady: each head restarts where it
+/// meets the other head in phase, so their crossfade neither dips nor beats,
+/// whatever the block size.
+#[test]
+fn a_stretched_steady_tone_holds_its_level_through_every_crossfade() {
+    const FRAMES: usize = 24_000;
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let client = store.client();
+    // 240 Hz, 480 Hz and 1 kHz at 48 kHz: whole periods, so a window of two
+    // of them reads a steady tone's level exactly.
+    for period in [200usize, 100, 48] {
+        for speed in [0.5, 0.8, 1.5] {
+            let mut play = |block: usize| {
+                let region = sine_region(&mut store, 96_000, period as f64).unwrap();
+                let mut s = start(region, 1.0, Ahdsr::GATE);
+                s.speed = speed;
+                let mut voice = Voice::allocate();
+                voice.start(s);
+                let mut out = vec![[0.0; 2]; FRAMES];
+                let mut scratch = Scratch::allocate();
+                for (i, chunk) in out.chunks_mut(block).enumerate() {
+                    voice.render(&mut scratch, &client, (i * block) as u64, chunk);
+                }
+                out.iter().map(|f| f[0]).collect::<Vec<f32>>()
+            };
+            let out = play(128);
+            let levels: Vec<f32> = out
+                .windows(2 * period)
+                .step_by(period)
+                .map(|w| (w.iter().map(|v| v * v).sum::<f32>() / w.len() as f32).sqrt())
+                .collect();
+            let low = levels.iter().copied().fold(f32::INFINITY, f32::min);
+            let high = levels.iter().copied().fold(0.0, f32::max);
+            assert!(
+                low / high > 0.97,
+                "period {period}, speed {speed}: the level dips to {:.3} of its peak",
+                low / high
+            );
+            let other = play(61);
+            let drift = out
+                .iter()
+                .zip(&other)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(
+                drift < 1e-6,
+                "period {period}, speed {speed}: blocks of 61 differ by {drift:e}"
+            );
+        }
     }
 }
 

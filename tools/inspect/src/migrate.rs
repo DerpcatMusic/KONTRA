@@ -454,6 +454,9 @@ impl LibraryMatcher {
                             delays: None,
                             slot_types: Vec::new(),
                             slot_responses: Vec::new(),
+                            mixer: Vec::new(),
+                            load_overrides: Default::default(),
+                            note_length: false,
                             preset: None,
                             modified: false,
                         });

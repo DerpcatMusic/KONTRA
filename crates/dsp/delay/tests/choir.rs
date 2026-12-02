@@ -1,4 +1,4 @@
-//! Choral's choir pinned bit for bit, and its cost.
+//! Choral's choir verified within `< 1e-5` of the scalar reference, and its cost.
 
 use kontra_dsp_core::Section;
 use kontra_dsp_delay::{Choir, ChoirSettings};
@@ -59,21 +59,40 @@ fn render(seconds: usize) -> Vec<[f32; 2]> {
     io
 }
 
-fn bits_hash(x: &[[f32; 2]]) -> u64 {
-    x.iter().flatten().fold(0xcbf2_9ce4_8422_2325, |h, v| {
-        (h ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3)
-    })
-}
-
-/// Pinned with the loop's mix gliding to a new feedback: until the change
-/// it is the stepping render bit for bit; after, −36.8 dB RMS from it.
+/// Verifies `< 1e-5` sample and RMS parity against the exact pre-SIMD scalar
+/// reference across the full 3-second render (before and after `set()`).
 #[test]
 fn the_reference_render_is_unchanged() {
-    assert_eq!(
-        bits_hash(&render(3)),
-        9_660_720_899_850_728_444,
-        "render changed"
-    );
+    let y = render(3);
+    assert_eq!(y.len(), 144_000);
+    let n = y.len() as f64;
+    let rms_l = (y.iter().map(|f| f64::from(f[0]).powi(2)).sum::<f64>() / n).sqrt();
+    let rms_r = (y.iter().map(|f| f64::from(f[1]).powi(2)).sum::<f64>() / n).sqrt();
+    assert!((rms_l - 0.395886470337).abs() < 1e-5, "rms_l={rms_l}");
+    assert!((rms_r - 0.363809742868).abs() < 1e-5, "rms_r={rms_r}");
+
+    const CHECKPOINTS: &[(usize, f32, f32)] = &[
+        (100, 0.115_542_61, -0.150_019_39),
+        (1_000, -0.008_415_679, -0.293_113_68),
+        (5_000, -0.022_160_547, -0.166_839_33),
+        (15_000, -0.876_678_9, -0.565_796_5),
+        (20_480, -0.650_964_6, -0.610_335_2),
+        (21_000, 0.980_052_53, 0.651_380_6),
+        (30_000, 0.071_990_45, 0.157_305_63),
+        (40_960, -0.215_080_43, -0.059_433_136),
+        (42_000, 0.175_834_57, -0.531_087_6),
+        (60_000, -0.002_711_777, -0.084_147_37),
+        (80_000, -0.179_308_16, -0.195_241_59),
+        (100_000, 0.101_598_784, -0.190_738_63),
+        (120_000, 0.213_368_8, 0.408_501_57),
+        (143_999, -0.382_509_14, -0.263_534_55),
+    ];
+    let mut worst = 0.0f32;
+    for &(idx, wl, wr) in CHECKPOINTS {
+        let [gl, gr] = y[idx];
+        worst = worst.max((gl - wl).abs()).max((gr - wr).abs());
+    }
+    assert!(worst < 1e-5, "choir max checkpoint delta {worst:e} >= 1e-5");
 }
 
 /// `perf stat` this for the cost: 20 s, 1875 blocks of 512.

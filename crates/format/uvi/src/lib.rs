@@ -1,8 +1,5 @@
 //! UVI programs (`.uvip`, stored in `.ufs` banks or standalone on disk) read
-//! into the instrument model. A bank program is addressed as
-//! `bank.ufs/Folder/Name.uvip`; `bank.ufs` alone is the bank's first program.
-//! Scripts (UVIScript) run on the engine; [`load_with`] also takes the samples
-//! they load as the program loads.
+//! into the instrument model.
 
 mod bank;
 mod keys;
@@ -12,8 +9,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use kontra_format::{
-    Confidence, EntryRef, Format, FormatError, FormatId, LoadCx, ProtectionStatus, ScanEntry,
-    ScanSink,
+    Confidence, EntryRef, Format, FormatError, FormatId, LoadCx, ProtectionStatus,
+    STANDARD_SKIP_DIRS, ScanEntry, ScanSink, head_text,
 };
 use kontra_ir as ir;
 
@@ -29,15 +26,15 @@ pub fn decode_program_text(bytes: &[u8]) -> Option<String> {
         .or_else(|| String::from_utf8(bytes.to_vec()).ok())
 }
 
-/// A default [`ir::Effect`] and its [`ir::KnobModel`] for a registered UVI
-/// module tag name (`DigitalEq` carries no knob model).
+/// A default [`ir::Effect`] and its [`ir::KnobModel`] for a registered UVI module tag name.
 #[must_use]
 pub fn build_effect_by_type(effect_type: &str) -> Option<(ir::Effect, Option<ir::KnobModel>)> {
     program::models::register_all();
-    let m =
-        (program::models::ALL.iter().copied()).find(|m| m.tag.eq_ignore_ascii_case(effect_type))?;
+    let m = program::models::ALL
+        .iter()
+        .copied()
+        .find(|m| m.tag.eq_ignore_ascii_case(effect_type))?;
     if m.attrs.is_empty() {
-        // DigitalEq, addressed per band: all-zero shapes build four flat bells.
         return m.build_fresh(&[0.0; 17]).map(|e| (e, None));
     }
     let defaults: Vec<f32> = m.attrs.iter().map(|a| a.default).collect();
@@ -50,7 +47,7 @@ pub fn build_effect_by_type(effect_type: &str) -> Option<(ir::Effect, Option<ir:
 /// The knob index of UVI attribute `name` in model `id`'s saved values.
 #[must_use]
 pub fn attr_index(id: ir::ModelId, name: &str) -> Option<usize> {
-    let m = (program::models::ALL.iter()).find(|m| m.id == id)?;
+    let m = program::models::ALL.iter().find(|m| m.id == id)?;
     m.attrs.iter().position(|a| a.name == name)
 }
 
@@ -96,8 +93,6 @@ impl Error {
         }
     }
 
-    /// Returns the structured [`ProtectionStatus`] when this failure was caused
-    /// by DRM protection (e.g., a PACE/iLok-locked UFS bank).
     #[must_use]
     pub const fn protection(&self) -> Option<&ProtectionStatus> {
         if self.protection.is_protected() {
@@ -111,12 +106,12 @@ impl Error {
 impl From<Error> for FormatError {
     fn from(err: Error) -> Self {
         if err.protection.is_protected() {
-            return Self::protected(err.path, err.protection);
+            Self::protected(err.path, err.protection)
+        } else if err.reason.contains("no such program") {
+            Self::not_found(err.path, err.reason)
+        } else {
+            Self::malformed(err.path, err.what, err.reason)
         }
-        if err.reason.contains("no such program") {
-            return Self::not_found(err.path, err.reason);
-        }
-        Self::malformed(err.path, err.what, err.reason)
     }
 }
 
@@ -131,11 +126,7 @@ fn is_standalone_uvip(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("uvip"))
 }
 
-/// Inspects whether the UFS bank (or program path inside it) is open or
-/// DRM-protected without decoding payloads or performing key recovery.
-///
-/// # Errors
-/// When the file cannot be opened or has an invalid UFS header.
+/// Inspects whether the UFS bank (or program path inside it) is open or DRM-protected.
 pub fn inspect_protection(path: &Path) -> Result<ProtectionStatus, Error> {
     if let Some((bank_path, _)) = split(path) {
         return bank::Bank::inspect_protection(&bank_path);
@@ -151,46 +142,27 @@ pub fn inspect_protection(path: &Path) -> Result<ProtectionStatus, Error> {
 }
 
 /// The programs in the bank at `bank`, as paths inside it, sorted.
-///
-/// # Errors
-/// When the bank cannot be opened.
 pub fn programs(bank: &Path) -> Result<Vec<String>, Error> {
     bank::Bank::program_paths(bank)
 }
 
-/// Lists program paths and inspects the protection state from the same UFS
-/// directory. Does not read program payloads or recover keys.
-///
-/// # Errors
-/// When the bank or its directory cannot be opened. An encrypted directory
-/// that cannot be inspected returns an error with its protection status.
+/// Lists program paths and inspects the protection state from the same UFS directory.
 pub fn inspect_programs(bank: &Path) -> Result<(Vec<String>, ProtectionStatus), Error> {
     bank::Bank::list_programs(bank, true)
 }
 
-/// Fast read-only check for whether a verified content key is already cached
-/// for the UFS bank at `bank`. Used by library scan caches to invalidate stale
-/// [`ProtectionStatus::Protected`] entries once a bank is unlocked.
+/// Fast read-only check for whether a verified content key is already cached for `bank`.
 #[must_use]
 pub fn has_cached_key(bank: &Path) -> bool {
     bank::Bank::has_cached_key(bank)
 }
 
-/// Reads the program at `path` (see the module docs for the addressing).
-///
-/// # Errors
-/// When the bank cannot be opened or the program is not in it, or its XML is
-/// not a program this can read; a sample that is missing or unreadable is a
-/// diagnostic, not an error.
+/// Reads the program at `path`.
 pub fn load(path: &Path) -> Result<ir::Instrument, Error> {
     load_with(path, &|_| Vec::new())
 }
 
-/// [`load`], with `swaps` running each script's load and returning the
-/// samples it puts on oscillators.
-///
-/// # Errors
-/// As [`load`].
+/// [`load`], with `swaps` running each script's load and returning oscillator sample swaps.
 pub fn load_with(
     path: &Path,
     swaps: &dyn Fn(&ir::Script) -> Vec<Swap>,
@@ -198,8 +170,6 @@ pub fn load_with(
     load_with_read_error(path, swaps, |path, err| Error::new(path, "program", err))
 }
 
-// Let the public UVI API retain its error type while the registry keeps the
-// original filesystem error from reading a standalone program.
 fn load_with_read_error<E: From<Error>>(
     path: &Path,
     swaps: &dyn Fn(&ir::Script) -> Vec<Swap>,
@@ -245,11 +215,9 @@ fn translate_program<L: program::Library>(
     };
     let unfinished =
         program::unfinished(root, folder, library).map_err(|e| Error::new(path, "program", e))?;
-    // The scripts' load pass builds a script state: the document goes first.
     drop(doc);
-    let source_path = std::path::absolute(path).ok();
     Ok(ir::Instrument {
-        source_path,
+        source_path: std::path::absolute(path).ok(),
         ..unfinished.finish(swaps)
     })
 }
@@ -258,29 +226,24 @@ fn translate_program<L: program::Library>(
 pub struct Resources(Option<bank::Bank>);
 
 impl Resources {
-    /// The bank of the program at `path`; reads nothing when it cannot open.
     #[must_use]
     pub fn open(path: &Path) -> Self {
         Self(split(path).and_then(|(bank, _)| bank::Bank::open(&bank).ok()))
     }
 
-    /// The file at a script's picture path (`../artwork/knob.png`).
     #[must_use]
     pub fn read(&self, path: &str) -> Option<Vec<u8>> {
         self.0.as_ref()?.resource(path)
     }
 }
 
-/// The picture that stands for the bank at `path` in a browser: its cover
-/// or splash, else its interface's background, else its largest still
-/// picture; none when it cannot open or holds none.
+/// Cover or splash picture for the bank at `path`.
 #[must_use]
 pub fn cover(path: &Path) -> Option<Vec<u8>> {
     bank::Bank::open(path).ok()?.cover()
 }
 
-/// The bank a virtual path lies in, and its member (empty for the bank itself).
-/// Real standalone presets and directories named `*.ufs` do not address banks.
+/// Splits a virtual bank-member path into `(bank_path, member)`.
 fn split(path: &Path) -> Option<(PathBuf, String)> {
     if is_standalone_uvip(path) && path.is_file() {
         return None;
@@ -302,24 +265,23 @@ impl Format for Uvi {
     }
 
     fn sniff(&self, path: &Path, head: &[u8]) -> Confidence {
-        let ufs_magic = head.starts_with(b"UFS2");
         if let Some((_, member)) = split(path) {
-            if ufs_magic || !member.is_empty() {
-                return Confidence::Exact;
-            }
-            return Confidence::Extension;
+            return if head.starts_with(b"UFS2") || !member.is_empty() {
+                Confidence::Exact
+            } else {
+                Confidence::Extension
+            };
         }
         if is_standalone_uvip(path) {
-            let trimmed = std::str::from_utf8(head)
-                .map(|s| s.trim_start_matches('\u{feff}').trim_start())
-                .unwrap_or_default();
-            if trimmed.starts_with("<?xml")
-                || trimmed.starts_with("<UVI4")
-                || trimmed.starts_with("<Program")
+            let trimmed = head_text(head).trim_start();
+            return if ["<?xml", "<UVI4", "<Program"]
+                .iter()
+                .any(|p| trimmed.starts_with(p))
             {
-                return Confidence::Exact;
-            }
-            return Confidence::Extension;
+                Confidence::Exact
+            } else {
+                Confidence::Extension
+            };
         }
         Confidence::None
     }
@@ -336,8 +298,7 @@ impl Format for Uvi {
         let mut visited = BTreeSet::new();
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
-            let key = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-            if !visited.insert(key) {
+            if !visited.insert(dir.canonicalize().unwrap_or_else(|_| dir.clone())) {
                 continue;
             }
             let entries = match std::fs::read_dir(&dir) {
@@ -360,13 +321,8 @@ impl Format for Uvi {
                 let Ok(meta) = std::fs::metadata(&path) else {
                     continue;
                 };
-                if meta.is_dir() {
-                    if !matches!(
-                        name.as_str(),
-                        "samples" | "documentation" | "documents" | "docs" | "resources"
-                    ) {
-                        stack.push(path);
-                    }
+                if meta.is_dir() && !STANDARD_SKIP_DIRS.contains(&name.as_str()) {
+                    stack.push(path);
                 } else if meta.is_file() {
                     scan_file(&path, out);
                 }
@@ -395,12 +351,8 @@ fn scan_file(path: &Path, out: &mut dyn ScanSink) {
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("ufs"))
     {
-        let protection = match inspect_protection(path) {
-            Ok(status) => status,
-            Err(err) => return out.issue(path, err.to_string(), err.protection),
-        };
-        match programs(path) {
-            Ok(list) => {
+        match inspect_programs(path) {
+            Ok((list, protection)) => {
                 for member in list {
                     let name = stem(Path::new(&member));
                     out.entry(ScanEntry {
@@ -414,14 +366,7 @@ fn scan_file(path: &Path, out: &mut dyn ScanSink) {
                     out.issue(path, protection.to_string(), protection);
                 }
             }
-            Err(err) => {
-                let status = if err.protection.is_protected() {
-                    err.protection.clone()
-                } else {
-                    protection
-                };
-                out.issue(path, err.to_string(), status);
-            }
+            Err(err) => out.issue(path, err.to_string(), err.protection),
         }
     } else if is_standalone_uvip(path) {
         out.entry(ScanEntry {

@@ -7,15 +7,54 @@ About box shows this file, embedded when the plugin is built.
 - **Versions** are `0.MINOR.PATCH` while KONTRA is pre-1.0 (`tools/version.py`).
   Every release raises PATCH; MINOR rises only for a major feature. "v3" names
   the engine architecture, not the version.
-- **A release is cut once a day** when something that ships has changed, and
-  on demand. A release's notes are the `Release note:` lines of the pull
-  requests merged since the previous release; add its section here in the
-  pull request that bumps the version.
+- **A release is cut once a day** when KONTRA changed: `tools/version.py cut`
+  raises the version in `plugin/Cargo.toml` and writes its section here in
+  the same pull request, from the `Release note:` lines (then the titles) of
+  the pull requests merged since. The release's notes are that section.
 
 How a change gets from a pull request into the notes:
 [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-commits-and-releases).
 The hand-written notes of the 0.3 series (the previous engine) are kept in
 [docs/history/CHANGELOG-0.3.md](https://github.com/Matari-Audio/dsp-research/blob/main/plugins/kontra/docs/history/CHANGELOG-0.3.md).
+
+## 0.6.30 — 2026-11-29
+
+- The project site has one generated Progress page and real docs (#411)
+- Under the hood: the UI framework is now called MORF; builds on the pinned nightly compiler again (#416, #417)
+
+## 0.6.29 — 2026-11-28
+
+- Faster interface drawing: the live renderer redraws only what changed (#410)
+- Under the hood: interface spacing and corner tokens (#409)
+
+## 0.6.28 — 2026-11-28
+
+- The editor opens on Windows 10 with older graphics cards (#408)
+- Release builds run on older x86-64 CPUs (x86-64-v2) (#407)
+
+## 0.6.27 — 2026-11-27
+
+- DSP v4: effects and voices rebuilt, restored sessions wake without an open editor, and a Bitwig project migrator (#395)
+
+## 0.6.26 — 2026-11-26
+
+- The 18 missing Kontakt effect modules, every live Kontakt effect wired, and 23 modules calibrated against Kontakt 8.13.1 (#362, #363, #366)
+- Lower CPU: voices, DSP kernels and racks optimized; whole-semitone pitch uses polyphase sinc kernels (#365, #337)
+- UVI: keyboard zones play only mapped keys; sounds, mappings and effects swap live (#361, #364, #367)
+- KSP: zone slices, 28 modulator controls and script parameters display as Kontakt shows them (#359)
+- Mouse-wheel scrolling everywhere, and scrollable popovers (#360)
+- Resizing the window reflows the editor; the browser drills into folders (#343, #345)
+- Big multis load without hanging; a relinked library reloads with its samples (#357, #346)
+
+## 0.6.25 — 2026-11-25
+
+- Two looks: Original and KONTRA (#199)
+- Effect and control readouts show what Kontakt 8.13 shows (#203, #219, #237, #239, #250)
+- Loads and restores read on a loader thread, never on the control tick (#274, #276)
+- Faster Kontakt loads: one sample search per archive, samples decode in tight loops (#304, #306, #314)
+- Voices below -140 dB stop using CPU (#320)
+- UVI mono samples pan with UVI's half-sine law (#201)
+- 2,985 more scripts load: empty and very long strings read as Kontakt reads them (#243, #244)
 
 ## 0.6.24 — 2026-11-24
 

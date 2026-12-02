@@ -865,3 +865,47 @@ fn each_root_reports_what_it_recognised_and_skipped() {
     assert_eq!(catalog.roots[0].summary(), "not found");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// An SDX folder (a `Name` file beside `Sounds/*.obw`) is a Toontrack
+/// library named by its `Name` title, offering the kits (`.s20`) inside it;
+/// a `Name` and `Sounds` without banks is not one.
+#[test]
+fn an_sdx_folder_is_a_toontrack_library_offering_its_kits() {
+    let dir = tree(
+        "sdx",
+        &[
+            (
+                "Toontrack/SL-Avatar/Name",
+                "\"N.Y. - AVATAR\" SL-AVATAR\n\"Description\" a.pdf\n",
+            ),
+            ("Toontrack/SL-Avatar/Sounds/soundb1.obw", ""),
+            ("Toontrack/SL-Avatar/Sounds/soundstats", ""),
+            ("Toontrack/SL-Avatar/SampleProjs/Natural.s20", "#V 2.0\n"),
+            ("Toontrack/SL-Avatar/SampleProjs/Gated.s20", "#V 2.0\n"),
+            ("Toontrack/SL-Avatar/uberconf", ""),
+            ("Other/Name", "\"Not a library\"\n"),
+            ("Other/Sounds/readme.txt", ""),
+            ("Other/Kit.nki", ""),
+        ],
+    );
+    let catalog = run(&[root(&dir)], &mut Cache::default());
+    let sdx: Vec<_> = catalog
+        .libraries
+        .iter()
+        .filter(|l| l.format == Format::Toontrack)
+        .collect();
+    assert_eq!(sdx.len(), 1, "{:?}", catalog.libraries);
+    let l = sdx[0];
+    assert_eq!(l.name, "N.Y. - AVATAR");
+    assert_eq!(l.vendor, "Toontrack");
+    assert_eq!(l.dir, dir.join("Toontrack/SL-Avatar"));
+    let kits: Vec<_> = l.presets.iter().map(|p| p.file_name().unwrap()).collect();
+    assert_eq!(kits, ["Gated.s20", "Natural.s20"]);
+    let other = catalog
+        .libraries
+        .iter()
+        .find(|l| l.dir == dir.join("Other"))
+        .unwrap();
+    assert_eq!(other.format, Format::Kontakt);
+    std::fs::remove_dir_all(dir).unwrap();
+}

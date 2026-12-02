@@ -428,6 +428,9 @@ pub struct BusSpec {
     pub pan: f32,
     #[serde(default = "default_true")]
     pub to_main: bool,
+    /// The stem it plays on (`ir::Bus::output`); 0 the main.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub output: u8,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -489,6 +492,10 @@ pub enum StartRuleKindSpec {
         lo: u16,
         #[serde(default = "default_hirand")]
         hi: u16,
+    },
+    Recent {
+        group: usize,
+        ms: u32,
     },
 }
 
@@ -703,6 +710,10 @@ pub struct LoopSpec {
 pub struct ZoneSpec {
     #[serde(default)]
     pub sample: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_len: Option<u64>,
     #[serde(default = "default_keys")]
     pub keys: [u8; 2],
     #[serde(default = "default_velocities")]
@@ -750,6 +761,10 @@ pub struct GroupSpec {
     #[serde(default, skip_serializing_if = "is_false")]
     pub one_shot: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_stop: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_group: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polyphony: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_group: Option<usize>,
@@ -767,4 +782,8 @@ pub struct GroupSpec {
     pub mods: Vec<ModSpec>,
     #[serde(default)]
     pub zones: Vec<ZoneSpec>,
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
 }

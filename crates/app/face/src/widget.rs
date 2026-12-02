@@ -181,10 +181,13 @@ pub(super) fn widget(
             },
             channel: p.int("level_meter").and_then(|c| u8::try_from(c).ok()),
             // attach_level_meter(id, group, slot, channel, generic): with no
-            // group, a generic of 0..15 is that instrument bus.
+            // group, a generic of 0..15 is Kontakt's instrument bus, which maps
+            // to IR bus `generic + 1` (IR bus 0 is Main).
             bus: (p.int("level_meter_group") == Some(-1))
                 .then(|| p.int("level_meter_generic"))
                 .flatten()
+                .filter(|&b| b >= 0)
+                .and_then(|b| b.checked_add(1))
                 .and_then(|b| u8::try_from(b).ok())
                 .filter(|&b| usize::from(b) < kontra_protocol::BUSES),
         },

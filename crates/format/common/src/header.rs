@@ -24,22 +24,14 @@ pub struct AudioHeader {
 /// An embedded sample loop point read from a file's metadata (`smpl` or `INST`/`MARK`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioLoop {
-    /// First frame included in the loop (inclusive).
     pub start: u64,
-    /// First frame past the loop (exclusive), clamped to [`AudioHeader::frames`].
     pub end: u64,
-    /// Repeats after the first traversal (`0` means repeat forever).
     pub count: u32,
-    /// Alternates forward and backward on each repeat.
     pub ping_pong: bool,
 }
 
 impl AudioLoop {
     /// Converts this probed loop into an IR [`ir::Loop`].
-    ///
-    /// [`AudioLoop::count`] stores repeats after the first traversal (`0` =
-    /// infinite), whereas [`ir::Loop::count`] stores total passes (`0` =
-    /// infinite, `n` = `n - 1` repeats).
     #[must_use]
     pub const fn to_ir_loop(self, until_release: bool) -> ir::Loop {
         ir::Loop {
@@ -58,7 +50,6 @@ impl AudioLoop {
     }
 }
 
-/// Bounds on metadata chunk scanning so malformed files cannot loop or OOM.
 const MAX_WAV_PRE_DATA_CHUNKS: usize = 8192;
 const MAX_METADATA_CHUNKS: usize = 256;
 const MAX_INLINE_LOOPS: usize = 8;
@@ -67,21 +58,39 @@ const SMPL_PREFIX_BYTES: usize = 36 + 24 * MAX_SCANNED_LOOPS;
 const MAX_MARK_BYTES: usize = 65_536;
 const OGG_TAIL_SCAN_BYTES: u64 = 65_536;
 
-/// Probes an audio file on disk for sample rate, channel count, frame count,
-/// and embedded loop points.
-///
-/// # Errors
-/// Returns an [`io::Error`] if the file cannot be opened/read or if its header
-/// is unsupported, truncated, or malformed.
+macro_rules! ensure_data {
+    ($cond:expr, $msg:expr) => {
+        if !($cond) {
+            return Err(invalid_data($msg));
+        }
+    };
+}
+
+macro_rules! read_int {
+    ($($fn:ident($ty:ty, $n:literal, $conv:ident)),+ $(,)?) => {
+        $(
+            fn $fn(bytes: &[u8], at: usize) -> Option<$ty> {
+                let arr: [u8; $n] = bytes.get(at..at + $n)?.try_into().ok()?;
+                Some(<$ty>::$conv(arr))
+            }
+        )+
+    };
+}
+
+read_int!(
+    le16(u16, 2, from_le_bytes),
+    le32(u32, 4, from_le_bytes),
+    le64(u64, 8, from_le_bytes),
+    be16(u16, 2, from_be_bytes),
+    be32(u32, 4, from_be_bytes),
+);
+
+/// Probes an audio file on disk for sample rate, channel count, frame count, and loops.
 pub fn probe_header(path: &Path) -> io::Result<AudioHeader> {
     probe_region(path, 0, None)
 }
 
 /// Probes a container at `offset`, with reads bounded to `len` bytes (or EOF).
-///
-/// # Errors
-/// Returns an [`io::Error`] if the file cannot be opened/read, the region falls
-/// outside EOF, or the audio header is unsupported, truncated, or malformed.
 pub fn probe_region(path: &Path, offset: u64, len: Option<u64>) -> io::Result<AudioHeader> {
     let file = File::open(path)?;
     let available = file
@@ -90,32 +99,18 @@ pub fn probe_region(path: &Path, offset: u64, len: Option<u64>) -> io::Result<Au
         .checked_sub(offset)
         .ok_or_else(|| invalid_data("audio slice starts after EOF"))?;
     let len = len.unwrap_or(available);
-    if len > available {
-        return Err(invalid_data("audio slice extends past EOF"));
-    }
-    let region = SliceReader::new(file, offset, len);
-    probe_read_at(&region, len)
+    ensure_data!(len <= available, "audio slice extends past EOF");
+    probe_read_at(&SliceReader::new(file, offset, len), len)
 }
 
-/// Probes an in-memory audio byte slice for sample rate, channel count, frame
-/// count, and embedded loop points.
-///
-/// # Errors
-/// Returns an [`io::Error`] if the bytes are unsupported, truncated, or malformed.
+/// Probes an in-memory audio byte slice.
 pub fn probe_bytes(bytes: &[u8]) -> io::Result<AudioHeader> {
     probe_read_at(&bytes, bytes.len() as u64)
 }
 
-/// Probes any positioned [`ReadAt`] source of `file_len` bytes (e.g. a file,
-/// in-memory buffer, archive slice, or keystream-transformed container member).
-///
-/// # Errors
-/// Returns an [`io::Error`] if reads fail or the audio header is unsupported,
-/// truncated, or malformed.
+/// Probes any positioned [`ReadAt`] source of `file_len` bytes.
 pub fn probe_read_at(reader: &dyn ReadAt, file_len: u64) -> io::Result<AudioHeader> {
-    let mut magic = [0u8; 4];
-    read_at(reader, file_len, 0, &mut magic)?;
-    match &magic {
+    match &read_arr::<4>(reader, file_len, 0)? {
         b"RIFF" => probe_wav(reader, file_len, false),
         b"RF64" => probe_wav(reader, file_len, true),
         b"fLaC" => probe_flac(reader, file_len),
@@ -142,105 +137,87 @@ fn read_at(reader: &dyn ReadAt, file_len: u64, offset: u64, buf: &mut [u8]) -> i
     reader.read_exact_at(offset, buf)
 }
 
-fn le16(bytes: &[u8], at: usize) -> Option<u16> {
-    let slice = bytes.get(at..at + 2)?;
-    let arr: [u8; 2] = slice.try_into().ok()?;
-    Some(u16::from_le_bytes(arr))
+fn read_arr<const N: usize>(
+    reader: &dyn ReadAt,
+    file_len: u64,
+    offset: u64,
+) -> io::Result<[u8; N]> {
+    let mut buf = [0u8; N];
+    read_at(reader, file_len, offset, &mut buf)?;
+    Ok(buf)
 }
 
-fn le32(bytes: &[u8], at: usize) -> Option<u32> {
-    let slice = bytes.get(at..at + 4)?;
-    let arr: [u8; 4] = slice.try_into().ok()?;
-    Some(u32::from_le_bytes(arr))
+fn even_chunk_next(body: u64, size: u64, pos: u64, file_len: u64) -> Option<u64> {
+    let padded = size.saturating_add(size & 1);
+    body.checked_add(padded)
+        .filter(|&next| next > pos && next <= file_len)
 }
 
-fn le64(bytes: &[u8], at: usize) -> Option<u64> {
-    let slice = bytes.get(at..at + 8)?;
-    let arr: [u8; 8] = slice.try_into().ok()?;
-    Some(u64::from_le_bytes(arr))
-}
-
-fn be16(bytes: &[u8], at: usize) -> Option<u16> {
-    let slice = bytes.get(at..at + 2)?;
-    let arr: [u8; 2] = slice.try_into().ok()?;
-    Some(u16::from_be_bytes(arr))
-}
-
-fn be32(bytes: &[u8], at: usize) -> Option<u32> {
-    let slice = bytes.get(at..at + 4)?;
-    let arr: [u8; 4] = slice.try_into().ok()?;
-    Some(u32::from_be_bytes(arr))
+fn optional_smpl_loops(
+    reader: &dyn ReadAt,
+    file_len: u64,
+    smpl_loc: Option<(u64, u32)>,
+    frames: u64,
+) -> Vec<AudioLoop> {
+    smpl_loc.map_or_else(Vec::new, |(at, len)| {
+        read_smpl_loops(reader, file_len, at, len, frames)
+    })
 }
 
 /// Parses a RIFF or RF64 WAVE container: `ds64`, `fmt `, `fact`, `data`, and `smpl`.
 fn probe_wav(reader: &dyn ReadAt, file_len: u64, is_rf64: bool) -> io::Result<AudioHeader> {
-    let mut wave = [0u8; 4];
-    read_at(reader, file_len, 8, &mut wave)?;
-    if &wave != b"WAVE" {
-        return Err(invalid_data("RIFF/RF64 file is not WAVE"));
-    }
+    const EXTENSIBLE_TAIL: [u8; 14] = [0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71];
+    ensure_data!(
+        &read_arr::<4>(reader, file_len, 8)? == b"WAVE",
+        "RIFF/RF64 file is not WAVE"
+    );
 
     let mut pos = 12u64;
     let mut chunks_left = MAX_WAV_PRE_DATA_CHUNKS;
-
-    let mut rf64_data_size: Option<u64> = None;
-    let mut rf64_sample_count: Option<u64> = None;
+    let (mut rf64_data_size, mut rf64_sample_count) = (None, None);
     let mut fmt_info: Option<(u16, u16, u32, u16, u16)> = None;
-    let mut fact_samples: Option<u32> = None;
-    let mut data_bytes: Option<u64> = None;
-    let mut smpl_loc: Option<(u64, u32)> = None;
+    let (mut fact_samples, mut data_bytes, mut smpl_loc) = (None, None, None);
 
-    let mut hdr = [0u8; 8];
-    while chunks_left > 0 && read_at(reader, file_len, pos, &mut hdr).is_ok() {
+    while chunks_left > 0
+        && let Ok([id0, id1, id2, id3, s0, s1, s2, s3]) = read_arr::<8>(reader, file_len, pos)
+    {
         chunks_left -= 1;
-        let [id0, id1, id2, id3, s0, s1, s2, s3] = hdr;
         let id = [id0, id1, id2, id3];
         let raw_size = u32::from_le_bytes([s0, s1, s2, s3]);
         let body = pos.saturating_add(8);
 
         let chunk_size: u64 = match &id {
             b"ds64" if is_rf64 => {
-                if raw_size >= 28 {
-                    let mut ds64 = [0u8; 28];
-                    if read_at(reader, file_len, body, &mut ds64).is_ok() {
-                        rf64_data_size = le64(&ds64, 8);
-                        rf64_sample_count = le64(&ds64, 16);
-                    }
+                if raw_size >= 28
+                    && let Ok(ds64) = read_arr::<28>(reader, file_len, body)
+                {
+                    rf64_data_size = le64(&ds64, 8);
+                    rf64_sample_count = le64(&ds64, 16);
                 }
                 u64::from(raw_size)
             }
             b"fmt " if fmt_info.is_none() => {
-                if raw_size < 16 {
-                    return Err(invalid_data("WAV fmt chunk too short"));
-                }
-                let mut fmt = [0u8; 16];
-                read_at(reader, file_len, body, &mut fmt)?;
+                ensure_data!(raw_size >= 16, "WAV fmt chunk too short");
+                let fmt = read_arr::<16>(reader, file_len, body)?;
                 let mut tag = le16(&fmt, 0).ok_or_else(|| invalid_data("WAV fmt tag"))?;
                 if tag == 0xFFFE {
-                    if raw_size < 40 {
-                        return Err(invalid_data("WAV extensible fmt chunk too short"));
-                    }
-                    let mut sub = [0u8; 16];
-                    read_at(reader, file_len, body + 24, &mut sub)?;
-                    if !sub[2..].eq(&[0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71]) {
-                        return Err(invalid_data("unsupported WAV subformat GUID"));
-                    }
-                    tag = u16::from_le_bytes([sub[0], sub[1]]);
+                    ensure_data!(raw_size >= 40, "WAV extensible fmt chunk too short");
+                    let [t0, t1, tail @ ..] = read_arr::<16>(reader, file_len, body + 24)?;
+                    ensure_data!(tail == EXTENSIBLE_TAIL, "unsupported WAV subformat GUID");
+                    tag = u16::from_le_bytes([t0, t1]);
                 }
                 let channels = le16(&fmt, 2).ok_or_else(|| invalid_data("WAV channels"))?;
                 let sample_rate = le32(&fmt, 4).ok_or_else(|| invalid_data("WAV sample rate"))?;
                 let block_align = le16(&fmt, 12).ok_or_else(|| invalid_data("WAV block align"))?;
-                let bits_per_sample =
-                    le16(&fmt, 14).ok_or_else(|| invalid_data("WAV bits per sample"))?;
-                fmt_info = Some((tag, channels, sample_rate, block_align, bits_per_sample));
+                let bits = le16(&fmt, 14).ok_or_else(|| invalid_data("WAV bits per sample"))?;
+                fmt_info = Some((tag, channels, sample_rate, block_align, bits));
                 u64::from(raw_size)
             }
             b"fact" if fact_samples.is_none() => {
-                if raw_size >= 4 {
-                    let mut fact = [0u8; 4];
-                    if read_at(reader, file_len, body, &mut fact).is_ok() {
-                        fact_samples = Some(u32::from_le_bytes(fact));
-                    }
+                if raw_size >= 4
+                    && let Ok(fact) = read_arr::<4>(reader, file_len, body)
+                {
+                    fact_samples = Some(u32::from_le_bytes(fact));
                 }
                 u64::from(raw_size)
             }
@@ -250,8 +227,7 @@ fn probe_wav(reader: &dyn ReadAt, file_len: u64, is_rf64: bool) -> io::Result<Au
                 } else {
                     u64::from(raw_size)
                 };
-                let avail = file_len.saturating_sub(body);
-                data_bytes = Some(declared.min(avail));
+                data_bytes = Some(declared.min(file_len.saturating_sub(body)));
                 chunks_left = MAX_METADATA_CHUNKS;
                 declared
             }
@@ -264,23 +240,18 @@ fn probe_wav(reader: &dyn ReadAt, file_len: u64, is_rf64: bool) -> io::Result<Au
             _ => u64::from(raw_size),
         };
 
-        let padded = chunk_size.saturating_add(chunk_size & 1);
-        let Some(next) = body.checked_add(padded) else {
+        let Some(next) = even_chunk_next(body, chunk_size, pos, file_len) else {
             break;
         };
-        if next <= pos || next > file_len {
-            break;
-        }
         pos = next;
     }
 
     let (tag, channels, sample_rate, block_align, bits_per_sample) =
         fmt_info.ok_or_else(|| invalid_data("WAV missing fmt chunk"))?;
-    if channels == 0 || sample_rate == 0 {
-        return Err(invalid_data("WAV has zero channels or sample rate"));
-    }
-
-    // The playback reader supports PCM and IEEE float, both frame-aligned.
+    ensure_data!(
+        channels > 0 && sample_rate > 0,
+        "WAV has zero channels or sample rate"
+    );
     if !matches!(tag, 1 | 3) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -293,39 +264,23 @@ fn probe_wav(reader: &dyn ReadAt, file_len: u64, is_rf64: bool) -> io::Result<Au
     } else {
         u64::from(channels).saturating_mul(u64::from(bits_per_sample.div_ceil(8)))
     };
-
-    let frames = if let Some(bytes) = data_bytes {
-        if let Some(frames) = bytes.checked_div(frame_bytes) {
-            frames
-        } else if let Some(count) = rf64_sample_count {
-            count
-        } else if let Some(count) = fact_samples {
-            u64::from(count)
-        } else {
-            return Err(invalid_data("WAV has zero block align"));
-        }
-    } else if let Some(count) = rf64_sample_count {
-        count
-    } else if let Some(count) = fact_samples {
-        u64::from(count)
-    } else {
-        return Err(invalid_data("WAV missing data chunk"));
-    };
-
-    let loops = match smpl_loc {
-        Some((at, len)) => read_smpl_loops(reader, file_len, at, len, frames),
-        None => Vec::new(),
+    let fallback = rf64_sample_count.or_else(|| fact_samples.map(u64::from));
+    let frames = match data_bytes {
+        Some(bytes) => bytes
+            .checked_div(frame_bytes)
+            .or(fallback)
+            .ok_or_else(|| invalid_data("WAV has zero block align"))?,
+        None => fallback.ok_or_else(|| invalid_data("WAV missing data chunk"))?,
     };
 
     Ok(AudioHeader {
         sample_rate,
         channels,
         frames,
-        loops,
+        loops: optional_smpl_loops(reader, file_len, smpl_loc, frames),
     })
 }
 
-/// Reads and parses a WAV `smpl` chunk payload (bounded to [`SMPL_PREFIX_BYTES`]).
 fn read_smpl_loops(
     reader: &dyn ReadAt,
     file_len: u64,
@@ -344,12 +299,6 @@ fn read_smpl_loops(
     parse_smpl_loops(slice, frames)
 }
 
-/// Parses RIFF `smpl` loop records (offset 36, 24 bytes each).
-///
-/// Loop type 0 is forward, 1 is ping-pong; type 2 (reverse) and unknown types
-/// are skipped. `dwEnd` in RIFF `smpl` is inclusive, so we add 1 and clamp to
-/// `frames`. A `dwPlayCount` of 0 repeats infinitely; 1 plays once (no loop);
-/// `n > 1` repeats `n - 1` times.
 fn parse_smpl_loops(body: &[u8], frames: u64) -> Vec<AudioLoop> {
     let count = le32(body, 28).unwrap_or(0) as usize;
     (0..count.min(MAX_SCANNED_LOOPS))
@@ -379,15 +328,12 @@ fn parse_smpl_loops(body: &[u8], frames: u64) -> Vec<AudioLoop> {
 /// Parses a FLAC container: `STREAMINFO` plus optional `APPLICATION` (`riff`) `smpl` loops.
 fn probe_flac(reader: &dyn ReadAt, file_len: u64) -> io::Result<AudioHeader> {
     let mut pos = 4u64;
-    let mut stream_info: Option<(u32, u16, u64)> = None;
-    let mut smpl_loc: Option<(u64, u32)> = None;
+    let (mut stream_info, mut smpl_loc) = (None, None);
 
-    let mut hdr = [0u8; 4];
     for _ in 0..MAX_METADATA_CHUNKS {
-        if read_at(reader, file_len, pos, &mut hdr).is_err() {
+        let Ok([kind, l0, l1, l2]) = read_arr::<4>(reader, file_len, pos) else {
             break;
-        }
-        let [kind, l0, l1, l2] = hdr;
+        };
         let is_last = (kind & 0x80) != 0;
         let block_type = kind & 0x7F;
         let block_len = u32::from_be_bytes([0, l0, l1, l2]);
@@ -400,20 +346,20 @@ fn probe_flac(reader: &dyn ReadAt, file_len: u64) -> io::Result<AudioHeader> {
         };
 
         if block_type == 0 && block_len >= 34 && stream_info.is_none() {
-            let mut packed = [0u8; 8];
-            read_at(reader, file_len, body + 10, &mut packed)?;
-            let word = u64::from_be_bytes(packed);
-            let sample_rate = (word >> 44) as u32;
-            let channels = (((word >> 41) & 0x7) + 1) as u16;
-            let total_samples = word & ((1u64 << 36) - 1);
-            stream_info = Some((sample_rate, channels, total_samples));
-        } else if block_type == 2 && block_len >= 12 && smpl_loc.is_none() {
-            let mut riff = [0u8; 12];
-            if read_at(reader, file_len, body, &mut riff).is_ok() && riff.starts_with(b"riffsmpl") {
-                let declared = le32(&riff, 8).unwrap_or(0);
-                let avail = block_len.saturating_sub(12);
-                smpl_loc = Some((body + 12, avail.min(declared)));
-            }
+            let word = u64::from_be_bytes(read_arr::<8>(reader, file_len, body + 10)?);
+            stream_info = Some((
+                (word >> 44) as u32,
+                (((word >> 41) & 0x7) + 1) as u16,
+                word & ((1u64 << 36) - 1),
+            ));
+        } else if block_type == 2
+            && block_len >= 12
+            && smpl_loc.is_none()
+            && let Ok(riff) = read_arr::<12>(reader, file_len, body)
+            && riff.starts_with(b"riffsmpl")
+        {
+            let declared = le32(&riff, 8).unwrap_or(0);
+            smpl_loc = Some((body + 12, block_len.saturating_sub(12).min(declared)));
         }
 
         if is_last {
@@ -424,68 +370,53 @@ fn probe_flac(reader: &dyn ReadAt, file_len: u64) -> io::Result<AudioHeader> {
 
     let (sample_rate, channels, frames) =
         stream_info.ok_or_else(|| invalid_data("FLAC missing STREAMINFO block"))?;
-    if frames == 0 {
-        return Err(invalid_data(
-            "FLAC sample length is unknown (STREAMINFO sample count is zero)",
-        ));
-    }
-    if sample_rate == 0 || channels == 0 {
-        return Err(invalid_data("FLAC has zero sample rate or channels"));
-    }
-
-    let loops = match smpl_loc {
-        Some((at, len)) => read_smpl_loops(reader, file_len, at, len, frames),
-        None => Vec::new(),
-    };
+    ensure_data!(
+        frames > 0,
+        "FLAC sample length is unknown (STREAMINFO sample count is zero)"
+    );
+    ensure_data!(
+        sample_rate > 0 && channels > 0,
+        "FLAC has zero sample rate or channels"
+    );
 
     Ok(AudioHeader {
         sample_rate,
         channels,
         frames,
-        loops,
+        loops: optional_smpl_loops(reader, file_len, smpl_loc, frames),
     })
 }
 
-/// Parses an AIFF or AIFC container: `COMM` (with 80-bit IEEE 754 extended sample rate)
-/// plus optional `MARK` and `INST` sustain loops.
+/// Parses an AIFF or AIFC container: `COMM` plus optional `MARK` and `INST` sustain loops.
 fn probe_aiff(reader: &dyn ReadAt, file_len: u64) -> io::Result<AudioHeader> {
-    let mut form_type = [0u8; 4];
-    read_at(reader, file_len, 8, &mut form_type)?;
-    if &form_type != b"AIFF" && &form_type != b"AIFC" {
-        return Err(invalid_data("FORM container is not AIFF/AIFC"));
-    }
-
+    let form_type = read_arr::<4>(reader, file_len, 8)?;
+    ensure_data!(
+        &form_type == b"AIFF" || &form_type == b"AIFC",
+        "FORM container is not AIFF/AIFC"
+    );
     let aifc = &form_type == b"AIFC";
-    let mut form_size = [0u8; 4];
-    read_at(reader, file_len, 4, &mut form_size)?;
-    let file_len = file_len.min(8 + u64::from(u32::from_be_bytes(form_size)));
+    let form_size = u32::from_be_bytes(read_arr::<4>(reader, file_len, 4)?);
+    let file_len = file_len.min(8 + u64::from(form_size));
 
     let mut pos = 12u64;
     let mut chunks_left = MAX_WAV_PRE_DATA_CHUNKS;
-    let mut comm = None;
-    let mut sound_bytes = None;
+    let (mut comm, mut sound_bytes, mut sustain_loop) = (None, None, None);
     let mut markers: Vec<(u16, u64)> = Vec::new();
-    let mut sustain_loop: Option<(u16, u16, u16)> = None;
 
-    let mut hdr = [0u8; 8];
-    while chunks_left > 0 && read_at(reader, file_len, pos, &mut hdr).is_ok() {
+    while chunks_left > 0
+        && let Ok([id0, id1, id2, id3, s0, s1, s2, s3]) = read_arr::<8>(reader, file_len, pos)
+    {
         chunks_left -= 1;
-        let [id0, id1, id2, id3, s0, s1, s2, s3] = hdr;
         let id = [id0, id1, id2, id3];
         let raw_size = u32::from_be_bytes([s0, s1, s2, s3]);
         let body = pos.saturating_add(8);
 
         match &id {
             b"COMM" if comm.is_none() => {
-                if raw_size < 18 {
-                    return Err(invalid_data("AIFF COMM chunk too short"));
-                }
+                ensure_data!(raw_size >= 18, "AIFF COMM chunk too short");
                 if aifc {
-                    if raw_size < 22 {
-                        return Err(invalid_data("AIFC COMM chunk lacks a codec"));
-                    }
-                    let mut codec = [0; 4];
-                    read_at(reader, file_len, body + 18, &mut codec)?;
+                    ensure_data!(raw_size >= 22, "AIFC COMM chunk lacks a codec");
+                    let codec = read_arr::<4>(reader, file_len, body + 18)?;
                     if !matches!(&codec, b"NONE" | b"twos" | b"sowt" | b"fl32" | b"FL32") {
                         return Err(io::Error::new(
                             io::ErrorKind::Unsupported,
@@ -493,8 +424,7 @@ fn probe_aiff(reader: &dyn ReadAt, file_len: u64) -> io::Result<AudioHeader> {
                         ));
                     }
                 }
-                let mut buf = [0u8; 18];
-                read_at(reader, file_len, body, &mut buf)?;
+                let buf = read_arr::<18>(reader, file_len, body)?;
                 let channels = be16(&buf, 0).ok_or_else(|| invalid_data("AIFF channels"))?;
                 let frames = u64::from(be32(&buf, 2).ok_or_else(|| invalid_data("AIFF frames"))?);
                 let rate_bytes: [u8; 10] = buf
@@ -516,8 +446,7 @@ fn probe_aiff(reader: &dyn ReadAt, file_len: u64) -> io::Result<AudioHeader> {
                 }
             }
             b"INST" if sustain_loop.is_none() && raw_size >= 20 => {
-                let mut buf = [0u8; 20];
-                if read_at(reader, file_len, body, &mut buf).is_ok()
+                if let Ok(buf) = read_arr::<20>(reader, file_len, body)
                     && let (Some(play_mode), Some(begin_id), Some(end_id)) =
                         (be16(&buf, 8), be16(&buf, 10), be16(&buf, 12))
                     && (play_mode == 1 || play_mode == 2)
@@ -526,11 +455,8 @@ fn probe_aiff(reader: &dyn ReadAt, file_len: u64) -> io::Result<AudioHeader> {
                 }
             }
             b"SSND" if sound_bytes.is_none() => {
-                let mut prefix = [0u8; 8];
-                if raw_size < 8 {
-                    return Err(invalid_data("AIFF SSND chunk too short"));
-                }
-                read_at(reader, file_len, body, &mut prefix)?;
+                ensure_data!(raw_size >= 8, "AIFF SSND chunk too short");
+                let prefix = read_arr::<8>(reader, file_len, body)?;
                 let offset =
                     u64::from(be32(&prefix, 0).ok_or_else(|| invalid_data("AIFF sound offset"))?);
                 let payload = u64::from(raw_size).min(file_len - body) - 8;
@@ -544,38 +470,31 @@ fn probe_aiff(reader: &dyn ReadAt, file_len: u64) -> io::Result<AudioHeader> {
             _ => {}
         }
 
-        let size_u64 = u64::from(raw_size);
-        let padded = size_u64.saturating_add(size_u64 & 1);
-        let Some(next) = body.checked_add(padded) else {
+        let Some(next) = even_chunk_next(body, u64::from(raw_size), pos, file_len) else {
             break;
         };
-        if next <= pos || next > file_len {
-            break;
-        }
         pos = next;
     }
 
     let (channels, sample_rate, frames, frame_bytes) =
         comm.ok_or_else(|| invalid_data("AIFF missing COMM chunk"))?;
-    if channels == 0 || sample_rate == 0 {
-        return Err(invalid_data("AIFF has zero channels or sample rate"));
-    }
-
-    if frame_bytes == 0 || frames * frame_bytes > sound_bytes.unwrap_or(0) {
-        return Err(invalid_data(
-            "AIFF declared frames exceed available sound data",
-        ));
-    }
+    ensure_data!(
+        channels > 0 && sample_rate > 0,
+        "AIFF has zero channels or sample rate"
+    );
+    ensure_data!(
+        frame_bytes > 0 && frames * frame_bytes <= sound_bytes.unwrap_or(0),
+        "AIFF declared frames exceed available sound data"
+    );
 
     let mut loops = Vec::new();
     if let Some((play_mode, begin_id, end_id)) = sustain_loop {
-        let start = markers
-            .iter()
-            .find_map(|&(id, pos)| (id == begin_id).then_some(pos));
-        let end = markers
-            .iter()
-            .find_map(|&(id, pos)| (id == end_id).then_some(pos));
-        if let (Some(start), Some(end)) = (start, end) {
+        let find_marker = |want| {
+            markers
+                .iter()
+                .find_map(|&(id, p)| (id == want).then_some(p))
+        };
+        if let (Some(start), Some(end)) = (find_marker(begin_id), find_marker(end_id)) {
             let clamped_end = end.min(frames);
             if start < clamped_end {
                 loops.push(AudioLoop {
@@ -596,23 +515,23 @@ fn probe_aiff(reader: &dyn ReadAt, file_len: u64) -> io::Result<AudioHeader> {
     })
 }
 
-/// Decodes an 80-bit big-endian IEEE 754 extended float sample rate from AIFF `COMM`.
 fn parse_ieee_extended(bytes: [u8; 10]) -> io::Result<u32> {
     let [b0, b1, m0, m1, m2, m3, m4, m5, m6, m7] = bytes;
     let negative = (b0 & 0x80) != 0;
     let exponent = (u16::from(b0 & 0x7F) << 8) | u16::from(b1);
     let mantissa = u64::from_be_bytes([m0, m1, m2, m3, m4, m5, m6, m7]);
-    if negative || exponent == 0x7FFF || (exponent == 0 && mantissa == 0) {
-        return Err(invalid_data("invalid AIFF extended sample rate"));
-    }
+    ensure_data!(
+        !negative && exponent != 0x7FFF && (exponent != 0 || mantissa != 0),
+        "invalid AIFF extended sample rate"
+    );
     let value = (mantissa as f64) * 2.0_f64.powi(i32::from(exponent) - 16383 - 63);
-    if !value.is_finite() || value < 1.0 || value > f64::from(u32::MAX) {
-        return Err(invalid_data("out-of-range AIFF sample rate"));
-    }
+    ensure_data!(
+        value.is_finite() && (1.0..=f64::from(u32::MAX)).contains(&value),
+        "out-of-range AIFF sample rate"
+    );
     Ok(value.round() as u32)
 }
 
-/// Parses an AIFF `MARK` chunk into `(marker_id, frame_position)` pairs.
 fn parse_aiff_markers(buf: &[u8]) -> Vec<(u16, u64)> {
     let Some(num_markers) = be16(buf, 0) else {
         return Vec::new();
@@ -620,47 +539,37 @@ fn parse_aiff_markers(buf: &[u8]) -> Vec<(u16, u64)> {
     let mut out = Vec::with_capacity(usize::from(num_markers).min(64));
     let mut at = 2usize;
     for _ in 0..num_markers {
-        let Some(id) = be16(buf, at) else {
-            break;
-        };
-        let Some(position) = be32(buf, at + 2) else {
-            break;
-        };
-        let Some(&name_len) = buf.get(at + 6) else {
+        let (Some(id), Some(position), Some(&name_len)) =
+            (be16(buf, at), be32(buf, at + 2), buf.get(at + 6))
+        else {
             break;
         };
         let name_len = usize::from(name_len);
-        // Pascal string: 1 length byte + name_len bytes + 1 pad byte if total (1 + name_len) is odd.
         let pad = usize::from(name_len.is_multiple_of(2));
         let Some(next) = at
             .checked_add(7)
             .and_then(|v| v.checked_add(name_len))
             .and_then(|v| v.checked_add(pad))
+            .filter(|&n| n <= buf.len())
         else {
             break;
         };
-        if next > buf.len() {
-            break;
-        }
         out.push((id, u64::from(position)));
         at = next;
     }
     out
 }
 
-/// Parses an OGG/Vorbis container: identification header (`\x01vorbis`) and
-/// bounded tail scan for the last Ogg page's granule position.
+/// Parses an OGG/Vorbis container: identification header (`\x01vorbis`) and bounded tail scan.
 fn probe_ogg_vorbis(reader: &dyn ReadAt, file_len: u64) -> io::Result<AudioHeader> {
-    let mut page_hdr = [0u8; 27];
-    read_at(reader, file_len, 0, &mut page_hdr)?;
-    if page_hdr.get(4).copied() != Some(0) {
-        return Err(invalid_data("unsupported Ogg page version"));
-    }
+    let page_hdr = read_arr::<27>(reader, file_len, 0)?;
+    ensure_data!(
+        page_hdr.get(4).copied() == Some(0),
+        "unsupported Ogg page version"
+    );
     let serial = le32(&page_hdr, 14).ok_or_else(|| invalid_data("Ogg serial"))?;
     let n_segments = usize::from(page_hdr.get(26).copied().unwrap_or(0));
-    if n_segments == 0 {
-        return Err(invalid_data("Ogg BOS page has no segments"));
-    }
+    ensure_data!(n_segments > 0, "Ogg BOS page has no segments");
 
     let mut seg_table = [0u8; 255];
     let seg_slice = seg_table
@@ -668,52 +577,40 @@ fn probe_ogg_vorbis(reader: &dyn ReadAt, file_len: u64) -> io::Result<AudioHeade
         .ok_or_else(|| invalid_data("Ogg segment table overflow"))?;
     read_at(reader, file_len, 27, seg_slice)?;
     let payload_len: usize = seg_slice.iter().map(|&b| usize::from(b)).sum();
-    if payload_len < 30 {
-        return Err(invalid_data("Ogg Vorbis identification header too short"));
-    }
+    ensure_data!(
+        payload_len >= 30,
+        "Ogg Vorbis identification header too short"
+    );
 
-    let mut id_hdr = [0u8; 30];
-    read_at(reader, file_len, 27 + n_segments as u64, &mut id_hdr)?;
-    if !id_hdr.starts_with(b"\x01vorbis") {
-        return Err(invalid_data("Ogg stream is not Vorbis"));
-    }
-    if le32(&id_hdr, 7) != Some(0) {
-        return Err(invalid_data("unsupported Vorbis version"));
-    }
+    let id_hdr = read_arr::<30>(reader, file_len, 27 + n_segments as u64)?;
+    ensure_data!(
+        id_hdr.starts_with(b"\x01vorbis"),
+        "Ogg stream is not Vorbis"
+    );
+    ensure_data!(le32(&id_hdr, 7) == Some(0), "unsupported Vorbis version");
     let channels = u16::from(id_hdr.get(11).copied().unwrap_or(0));
     let sample_rate = le32(&id_hdr, 12).ok_or_else(|| invalid_data("Vorbis sample rate"))?;
-    if channels == 0 || sample_rate == 0 {
-        return Err(invalid_data("Vorbis has zero channels or sample rate"));
-    }
+    ensure_data!(
+        channels > 0 && sample_rate > 0,
+        "Vorbis has zero channels or sample rate"
+    );
 
-    // Bounded tail scan for the final matching OggS page's granule position.
     let tail_start = file_len.saturating_sub(OGG_TAIL_SCAN_BYTES);
     let tail_len = (file_len - tail_start) as usize;
     let mut tail = vec![0u8; tail_len];
     read_at(reader, file_len, tail_start, &mut tail)?;
 
-    let mut frames = 0u64;
-    if tail_len >= 27 {
-        for pos in (0..=tail_len - 27).rev() {
-            let Some(hdr) = tail.get(pos..pos + 27) else {
-                continue;
-            };
-            if !hdr.starts_with(b"OggS") || hdr.get(4).copied() != Some(0) {
-                continue;
-            }
-            if le32(hdr, 14) != Some(serial) {
-                continue;
-            }
-            let Some(raw_granule) = le64(hdr, 6) else {
-                continue;
-            };
-            let granule = raw_granule as i64;
-            if granule >= 0 {
-                frames = granule as u64;
-                break;
-            }
-        }
-    }
+    let frames = (0..=tail_len.saturating_sub(27))
+        .rev()
+        .filter_map(|pos| tail.get(pos..pos + 27))
+        .find_map(|hdr| {
+            let ok = hdr.starts_with(b"OggS")
+                && hdr.get(4).copied() == Some(0)
+                && le32(hdr, 14) == Some(serial);
+            let granule = ok.then(|| le64(hdr, 6))?? as i64;
+            (granule >= 0).then_some(granule as u64)
+        })
+        .unwrap_or(0);
 
     Ok(AudioHeader {
         sample_rate,

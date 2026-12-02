@@ -280,22 +280,42 @@ impl ModDelay {
 
     /// The sample `d` frames (at least 2) before write point `at` (below
     /// the ring's length), 4-point cubic.
+    #[inline(always)]
     fn read(&self, at: usize, c: usize, d: f32) -> f32 {
         let n = self.ring.len();
         // `max` maps NaN to the floor, so the index never underflows.
         let d = d.max(2.0).min(n.saturating_sub(3) as f32);
         let whole = d as usize;
         let t = d - whole as f32;
-        // `back` is within 1..n and `at` below n: one wrap, no division.
-        let at = |back: usize| {
-            let i = at + n - back;
-            self.ring
-                .get(if i >= n { i - n } else { i })
-                .and_then(|f| f.get(c))
-                .copied()
-                .unwrap_or(0.0)
+        let base_raw = at + n - whole;
+        let base = if base_raw >= n {
+            base_raw - n
+        } else {
+            base_raw
         };
-        let [ym1, y0, y1, y2] = [at(whole - 1), at(whole), at(whole + 1), at(whole + 2)];
+        let [ym1, y0, y1, y2] = if let Some(win) =
+            base.checked_sub(2).and_then(|lo| self.ring.get(lo..lo + 4))
+            && let &[f3, f2, f1, f0] = win
+        {
+            if c == 0 {
+                [f0[0], f1[0], f2[0], f3[0]]
+            } else {
+                [f0[1], f1[1], f2[1], f3[1]]
+            }
+        } else {
+            let at_back = |back: usize| {
+                let i = at + n - back;
+                self.ring
+                    .get(if i >= n { i - n } else { i })
+                    .map_or(0.0, |f| if c == 0 { f[0] } else { f[1] })
+            };
+            [
+                at_back(whole - 1),
+                at_back(whole),
+                at_back(whole + 1),
+                at_back(whole + 2),
+            ]
+        };
         // Catmull-Rom from y0 (t = 0) to y1 (t = 1).
         let a = -0.5 * ym1 + 1.5 * y0 - 1.5 * y1 + 0.5 * y2;
         let b = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
@@ -372,118 +392,194 @@ impl ModDelay {
     /// reaches back before the span, every read; then the filters, mixes
     /// and writes in order. Each value comes from the same operations as
     /// frame by frame.
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "hot DSP loop over fixed-size per-channel/per-line arrays and span-sized buffers"
+    )]
     fn span<const H: usize>(&mut self, io: &mut [[f32; 2]], mut written: f32) -> f32 {
         let n = io.len().min(SPAN);
         let per_ms = 0.001 * self.rate;
-        let longest = self.ring.len().saturating_sub(3) as f32;
+        let len = self.ring.len();
+        let longest = len.saturating_sub(3) as f32;
         let target = (self.s.ms * per_ms).max(0.0).min(longest);
         let mut delay = self.delay.unwrap_or(target);
         let swing = self.s.depth_ms * per_ms;
         let spread = [-self.s.spread_ms * per_ms, self.s.spread_ms * per_ms];
         let step = f64::from(self.s.lfo_hz / self.rate);
-        let offsets = [0.0, f64::from(self.s.phase)];
-        // The averaging window in cycles of the LFO.
+        let phase_r = f64::from(self.s.phase);
         let window = self
             .s
             .triangle_s
             .map(|t| f64::from(t.max(0.0) * self.s.lfo_hz));
         let mut d = [[[0f32; SPAN]; 2]; H];
         let mut nearest = f32::INFINITY;
-        for f in 0..n {
-            delay += (target - delay) * self.glide;
-            let all = [(delay, 0.0), (delay * 0.5, SECOND_AHEAD)];
-            for (d, &(base, ahead)) in d.iter_mut().zip(&all) {
-                for ((d, offset), spread) in d.iter_mut().zip(offsets).zip(spread) {
-                    // The delay grows as the LFO falls. Unswung, the LFO
-                    // adds a signed zero, which the read's floor of 2 hides.
-                    let sway = match swing == 0.0 {
-                        true => 0.0,
-                        false => {
-                            let at = self.cycle + offset + ahead;
-                            swing * window.map_or_else(|| lfo(at), |w| averaged_triangle(at, w))
-                        }
-                    };
-                    // As the read holds it: `max` maps NaN to the floor.
-                    let v = (base + spread - sway).max(2.0).min(longest);
-                    nearest = nearest.min(v);
-                    if let Some(d) = d.get_mut(f) {
-                        *d = v;
+        let mut cycle = self.cycle;
+
+        if swing == 0.0 {
+            for f in 0..n {
+                delay += (target - delay) * self.glide;
+                let bases = [delay, delay * 0.5];
+                for h in 0..H {
+                    let b = bases[h];
+                    let v0 = (b + spread[0]).max(2.0).min(longest);
+                    let v1 = (b + spread[1]).max(2.0).min(longest);
+                    nearest = nearest.min(v0).min(v1);
+                    d[h][0][f] = v0;
+                    d[h][1][f] = v1;
+                }
+                cycle = fract(cycle + step);
+            }
+        } else if window.is_none() && H == 2 {
+            // Compute all 4 `(head, channel)` sine LFOs in one bit-exact AVX2 `__m256d` pass!
+            for f in 0..n {
+                delay += (target - delay) * self.glide;
+                let s4 = kontra_dsp_core::simd::fx::sine_4_f64([
+                    cycle,
+                    cycle + phase_r,
+                    cycle + SECOND_AHEAD,
+                    cycle + phase_r + SECOND_AHEAD,
+                ]);
+                let b0 = delay;
+                let b1 = delay * 0.5;
+                let v00 = (b0 + spread[0] - swing * (-s4[0] as f32))
+                    .max(2.0)
+                    .min(longest);
+                let v01 = (b0 + spread[1] - swing * (-s4[1] as f32))
+                    .max(2.0)
+                    .min(longest);
+                let v10 = (b1 + spread[0] - swing * (-s4[2] as f32))
+                    .max(2.0)
+                    .min(longest);
+                let v11 = (b1 + spread[1] - swing * (-s4[3] as f32))
+                    .max(2.0)
+                    .min(longest);
+                nearest = nearest.min(v00).min(v01).min(v10).min(v11);
+                d[0][0][f] = v00;
+                d[0][1][f] = v01;
+                d[1][0][f] = v10;
+                d[1][1][f] = v11;
+                cycle = fract(cycle + step);
+            }
+        } else {
+            let offsets = [0.0, phase_r];
+            for f in 0..n {
+                delay += (target - delay) * self.glide;
+                let all = [(delay, 0.0), (delay * 0.5, SECOND_AHEAD)];
+                for (d_h, &(base, ahead)) in d.iter_mut().zip(&all) {
+                    for ((d_c, offset), sp) in d_h.iter_mut().zip(offsets).zip(spread) {
+                        let at = cycle + offset + ahead;
+                        let sway =
+                            swing * window.map_or_else(|| lfo(at), |w| averaged_triangle(at, w));
+                        let v = (base + sp - sway).max(2.0).min(longest);
+                        nearest = nearest.min(v);
+                        d_c[f] = v;
                     }
                 }
+                cycle = fract(cycle + step);
             }
-            self.cycle = fract(self.cycle + step);
         }
+        self.cycle = cycle;
         self.delay = Some(delay);
+
         // Reads at least `n + 1` back see no frame written in the span.
         let ahead = nearest >= (n + 1) as f32;
-        let len = self.ring.len();
         let mut x = [[[0f32; SPAN]; 2]; H];
         if ahead {
-            for (x, d) in x.iter_mut().zip(&d) {
-                for (c, (x, d)) in x.iter_mut().zip(d).enumerate() {
-                    for (f, (x, &d)) in x.iter_mut().zip(d).take(n).enumerate() {
-                        let at = self.at + f;
-                        *x = self.read(if at >= len { at - len } else { at }, c, d);
+            let at0 = self.at;
+            for h in 0..H {
+                for c in 0..2 {
+                    for f in 0..n {
+                        let ai = at0 + f;
+                        x[h][c][f] =
+                            self.read(if ai >= len { ai - len } else { ai }, c, d[h][c][f]);
                     }
                 }
             }
         }
+
+        let mut lp = self.lp;
+        let mut hp = self.hp;
+        let damping = self.damping;
+        let low_cut = self.low_cut;
+        let has_filters =
+            self.cut.is_some() || self.shelf.is_some() || self.body.iter().any(Option::is_some);
+        let has_shape = self.s.shape.len() > 1;
+        let [noise_level, noise_power] = self.s.noise;
+        let has_noise = noise_level > 0.0;
+        let inp_m = self.s.input;
+        let fb_m = self.s.feedback;
+        let out_m = self.s.output;
+        let direct = self.s.direct;
+        let mut at_idx = self.at;
+
         for (f, frame) in io.iter_mut().enumerate().take(n) {
-            let mut y = [0.0; 2];
-            for (c, out) in y.iter_mut().enumerate() {
-                for (h, (x, d)) in x.iter().zip(&d).enumerate() {
-                    let pick = |v: &[[f32; SPAN]; 2]| {
-                        v.get(c).and_then(|v| v.get(f)).copied().unwrap_or(0.0)
-                    };
-                    let x = match ahead {
-                        true => pick(x),
-                        false => self.read(self.at, c, pick(d)),
-                    };
-                    let lp = self.lp.get_mut(h).and_then(|l| l.get_mut(c));
-                    let hp = self.hp.get_mut(h).and_then(|l| l.get_mut(c));
-                    if let (Some(lp), Some(hp)) = (lp, hp) {
-                        *lp = flush(*lp + (x - *lp) * self.damping);
-                        *hp = flush(*hp + (*lp - *hp) * self.low_cut);
-                        *out += *lp - *hp;
+            let mut y = [0.0f32; 2];
+            for h in 0..H {
+                let xl = if ahead {
+                    x[h][0][f]
+                } else {
+                    self.read(at_idx, 0, d[h][0][f])
+                };
+                let xr = if ahead {
+                    x[h][1][f]
+                } else {
+                    self.read(at_idx, 1, d[h][1][f])
+                };
+                let l0 = flush(lp[h][0] + (xl - lp[h][0]) * damping);
+                let h0 = flush(hp[h][0] + (l0 - hp[h][0]) * low_cut);
+                let l1 = flush(lp[h][1] + (xr - lp[h][1]) * damping);
+                let h1 = flush(hp[h][1] + (l1 - hp[h][1]) * low_cut);
+                lp[h] = [l0, l1];
+                hp[h] = [h0, h1];
+                y[0] += l0 - h0;
+                y[1] += l1 - h1;
+            }
+            if has_filters {
+                if let Some(filt) = &mut self.cut {
+                    filt.process(std::slice::from_mut(&mut y));
+                }
+                if let Some(filt) = &mut self.shelf {
+                    filt.process(std::slice::from_mut(&mut y));
+                }
+                for filt in self.body.iter_mut().flatten() {
+                    filt.process(std::slice::from_mut(&mut y));
+                }
+            }
+            let [a, b] = apply(inp_m, *frame);
+            let [c, d_fb] = apply(fb_m, y);
+            let mut line = [a + c, b + d_fb];
+            if has_shape || has_noise {
+                for (v, p) in line.iter_mut().zip(&mut self.power) {
+                    if has_shape {
+                        *v = shaped(&self.s.shape, *v);
                     }
+                    if has_noise {
+                        *p = flush(*p + (*v * *v - *p) * self.smooth);
+                        self.seed ^= self.seed << 13;
+                        self.seed ^= self.seed >> 17;
+                        self.seed ^= self.seed << 5;
+                        let white = self.seed as f32 * (2.0 / u32::MAX as f32) - 1.0;
+                        *v += white * 3f32.sqrt() * noise_level * p.powf(0.5 * noise_power);
+                    }
+                    *v = flush(*v);
                 }
+            } else {
+                line = [flush(line[0]), flush(line[1])];
             }
-            let body = self.body.iter_mut();
-            for filter in [&mut self.cut, &mut self.shelf]
-                .into_iter()
-                .chain(body)
-                .flatten()
-            {
-                filter.process(std::slice::from_mut(&mut y));
-            }
-            let [a, b] = apply(self.s.input, *frame);
-            let [c, d] = apply(self.s.feedback, y);
-            let mut line = [a + c, b + d];
-            let [level, power] = self.s.noise;
-            for (v, p) in line.iter_mut().zip(&mut self.power) {
-                *v = shaped(&self.s.shape, *v);
-                if level > 0.0 {
-                    *p = flush(*p + (*v * *v - *p) * self.smooth);
-                    // xorshift32: uniform in −1..1, rms 1/√3.
-                    self.seed ^= self.seed << 13;
-                    self.seed ^= self.seed >> 17;
-                    self.seed ^= self.seed << 5;
-                    let white = self.seed as f32 * (2.0 / u32::MAX as f32) - 1.0;
-                    *v += white * 3f32.sqrt() * level * p.powf(0.5 * power);
-                }
-                *v = flush(*v);
-            }
-            written = line.iter().fold(written, |m, v| m.max(v.abs()));
-            if let Some(slot) = self.ring.get_mut(self.at) {
+            written = written.max(line[0].abs()).max(line[1].abs());
+            if let Some(slot) = self.ring.get_mut(at_idx) {
                 *slot = line;
             }
-            self.at += 1;
-            if self.at >= self.ring.len() {
-                self.at = 0;
+            at_idx += 1;
+            if at_idx >= len {
+                at_idx = 0;
             }
-            let [l, r] = apply(self.s.output, y);
-            *frame = [l + self.s.direct * frame[0], r + self.s.direct * frame[1]];
+            let [l, r] = apply(out_m, y);
+            *frame = [l + direct * frame[0], r + direct * frame[1]];
         }
+        self.at = at_idx;
+        self.lp = lp;
+        self.hp = hp;
         written
     }
 
@@ -567,6 +663,10 @@ impl Phaser {
     }
 
     /// Replaces `io` with the wet signal.
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "hot DSP loop over fixed-size per-channel/per-line arrays and span-sized buffers"
+    )]
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         if io.is_empty() {
             return;
@@ -608,63 +708,68 @@ impl Phaser {
             let w = ((s.hz + sweep) * scale).clamp(1e-5, 0.99);
             (1.0 - w) / (1.0 + w)
         }
-        if s.triangle {
-            for frame in io {
-                let al = coeff_from_lfo(s, scale, triangle(cycle));
-                let ar = if same_phase {
-                    al
-                } else {
-                    coeff_from_lfo(s, scale, triangle(cycle + offset_r))
-                };
-                let mut in_l = frame[0] + fb * ys_l.last().copied().unwrap_or(0.0);
-                let mut in_r = frame[1] + fb * ys_r.last().copied().unwrap_or(0.0);
-                for (((xl, yl), xr), yr) in xs_l
-                    .iter_mut()
-                    .zip(ys_l.iter_mut())
-                    .zip(xs_r.iter_mut())
-                    .zip(ys_r.iter_mut())
-                {
-                    let ol = flush((in_l + *yl) * al - *xl);
-                    let or = flush((in_r + *yr) * ar - *xr);
-                    *xl = in_l;
-                    *yl = ol;
-                    *xr = in_r;
-                    *yr = or;
-                    in_l = ol;
-                    in_r = or;
+        let mut al_buf = [0.0f32; SPAN];
+        let mut ar_buf = [0.0f32; SPAN];
+        for chunk in io.chunks_mut(SPAN) {
+            let n = chunk.len();
+            if s.triangle {
+                for i in 0..n {
+                    let al = coeff_from_lfo(s, scale, triangle(cycle));
+                    al_buf[i] = al;
+                    ar_buf[i] = if same_phase {
+                        al
+                    } else {
+                        coeff_from_lfo(s, scale, triangle(cycle + offset_r))
+                    };
+                    cycle = fract(cycle + step);
                 }
-                frame[0] = in_l;
-                frame[1] = in_r;
-                cycle = fract(cycle + step);
+            } else {
+                // Compute 4 LFO sine values at a time in bit-exact AVX2 `__m256d`.
+                let mut i = 0usize;
+                while i + 4 <= n {
+                    let c0 = cycle;
+                    let c1 = fract(c0 + step);
+                    let c2 = fract(c1 + step);
+                    let c3 = fract(c2 + step);
+                    cycle = fract(c3 + step);
+                    let sl = kontra_dsp_core::simd::fx::sine_4_f64([c0, c1, c2, c3]);
+                    let sr = if same_phase {
+                        sl
+                    } else {
+                        kontra_dsp_core::simd::fx::sine_4_f64([
+                            c0 + offset_r,
+                            c1 + offset_r,
+                            c2 + offset_r,
+                            c3 + offset_r,
+                        ])
+                    };
+                    for k in 0..4 {
+                        let al = coeff_from_lfo(s, scale, -sl[k] as f32);
+                        al_buf[i + k] = al;
+                        ar_buf[i + k] = if same_phase {
+                            al
+                        } else {
+                            coeff_from_lfo(s, scale, -sr[k] as f32)
+                        };
+                    }
+                    i += 4;
+                }
+                while i < n {
+                    let al = coeff_from_lfo(s, scale, lfo(cycle));
+                    al_buf[i] = al;
+                    ar_buf[i] = if same_phase {
+                        al
+                    } else {
+                        coeff_from_lfo(s, scale, lfo(cycle + offset_r))
+                    };
+                    cycle = fract(cycle + step);
+                    i += 1;
+                }
             }
-        } else {
-            for frame in io {
-                let al = coeff_from_lfo(s, scale, lfo(cycle));
-                let ar = if same_phase {
-                    al
-                } else {
-                    coeff_from_lfo(s, scale, lfo(cycle + offset_r))
-                };
-                let mut in_l = frame[0] + fb * ys_l.last().copied().unwrap_or(0.0);
-                let mut in_r = frame[1] + fb * ys_r.last().copied().unwrap_or(0.0);
-                for (((xl, yl), xr), yr) in xs_l
-                    .iter_mut()
-                    .zip(ys_l.iter_mut())
-                    .zip(xs_r.iter_mut())
-                    .zip(ys_r.iter_mut())
-                {
-                    let ol = flush((in_l + *yl) * al - *xl);
-                    let or = flush((in_r + *yr) * ar - *xr);
-                    *xl = in_l;
-                    *yl = ol;
-                    *xr = in_r;
-                    *yr = or;
-                    in_l = ol;
-                    in_r = or;
-                }
-                frame[0] = in_l;
-                frame[1] = in_r;
-                cycle = fract(cycle + step);
+            if let (Some(al_s), Some(ar_s)) = (al_buf.get(..n), ar_buf.get(..n)) {
+                kontra_dsp_core::simd::fx::phaser_allpass_block(
+                    chunk, xs_l, ys_l, xs_r, ys_r, al_s, ar_s, fb,
+                );
             }
         }
         self.cycle = cycle;

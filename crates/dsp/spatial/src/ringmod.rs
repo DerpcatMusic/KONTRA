@@ -74,37 +74,60 @@ pub enum Source {
 
 /// The two branches' allpass coefficients `a`; each stage is
 /// `(a² − z⁻²)/(1 − a²·z⁻²)`.
-const BRANCHES: [[f32; 4]; 2] = [
-    [0.692_387_8, 0.936_065_4, 0.988_229_5, 0.998_748_8],
-    [0.402_192_1, 0.856_171_1, 0.972_291, 0.995_288_5],
+const BRANCHES_SQ: [[f32; 4]; 2] = [
+    [
+        0.692_387_8 * 0.692_387_8,
+        0.936_065_4 * 0.936_065_4,
+        0.988_229_5 * 0.988_229_5,
+        0.998_748_8 * 0.998_748_8,
+    ],
+    [
+        0.402_192_1 * 0.402_192_1,
+        0.856_171_1 * 0.856_171_1,
+        0.972_291 * 0.972_291,
+        0.995_288_5 * 0.995_288_5,
+    ],
 ];
 
 /// The ADAA fallback's relative threshold.
 const CLOSE: f32 = 3.452_7e-4;
 
-/// The carrier's sine of a triangle phase −1..1 (`sin(π/2·t)`).
+/// The carrier's sine of a triangle phase -1..1 (`sin(pi/2*t)`).
+#[inline(always)]
 fn sine(t: f32) -> f32 {
-    let t2 = t * t;
-    (1.570_796_4 * t - 0.641_592_7 * t * t2) + 0.070_796_33 * t * (t2 * t2)
+    let t2 = t.algebraic_mul(t);
+    t.algebraic_mul(
+        1.570_796_4f32
+            .algebraic_sub(0.641_592_7f32.algebraic_mul(t2))
+            .algebraic_add(0.070_796_33f32.algebraic_mul(t2.algebraic_mul(t2))),
+    )
 }
 
-/// `−cos(2π·u)` for `u` in 0..1.
+/// `-cos(2*pi*u)` for `u` in 0..1.
+#[inline(always)]
 fn carrier(u: f32) -> f32 {
     let u = u - u.floor();
     sine(1.0 - (2.0 - 4.0 * u).abs())
 }
 
-/// The antiderivative of `√(q² + 1) − 1`.
+/// The antiderivative of `sqrt(q^2 + 1) - 1`.
+#[inline(always)]
 fn antiderivative(q: f32) -> f32 {
-    let r = (q * q + 1.0).sqrt();
-    ((q + r).ln() + q * r) * 0.5 - q
+    let r = (q.algebraic_mul(q).algebraic_add(1.0)).sqrt();
+    let ln_qr = kontra_dsp_core::math::fast_log2_f32(q + r) * kontra_dsp_core::math::LN_2_F32;
+    ln_qr
+        .algebraic_add(q.algebraic_mul(r))
+        .algebraic_mul(0.5)
+        .algebraic_sub(q)
 }
 
-/// The diode pair `√((k(m + a))² + 1) − √((k(m − a))² + 1)` without
+/// The diode pair `sqrt((k(m + a))^2 + 1) - sqrt((k(m - a))^2 + 1)` without
 /// antialiasing (the implicit solve's estimate).
+#[inline(always)]
 fn diodes(k: f32, m: f32, a: f32) -> f32 {
-    let (p, q) = (k * (m + a), k * (m - a));
-    (p * p + 1.0).sqrt() - (q * q + 1.0).sqrt()
+    let p = k.algebraic_mul(m.algebraic_add(a));
+    let q = k.algebraic_mul(m.algebraic_sub(a));
+    (p.algebraic_mul(p).algebraic_add(1.0)).sqrt() - (q.algebraic_mul(q).algebraic_add(1.0)).sqrt()
 }
 
 /// `1 − e^(ln 0.01 / (seconds · rate))`: a level follower's step.
@@ -136,6 +159,7 @@ impl OnePole {
         g * x + (1.0 - g) * self.0
     }
 
+    #[inline(always)]
     fn tick(&mut self, x: f32, g: f32) -> f32 {
         let v = (x - self.0) * g;
         let low = v + self.0;
@@ -158,6 +182,7 @@ struct Diode {
 }
 
 impl Diode {
+    #[inline(always)]
     fn tick(&mut self, x: f32) -> f32 {
         let f = antiderivative(x);
         let dx = x - self.x;
@@ -205,16 +230,19 @@ struct Analytic {
 
 impl Analytic {
     /// The analytic pair of `x` high-passed with step `g`.
+    #[inline(always)]
     fn tick(&mut self, x: f32, g: f32) -> [f32; 2] {
         let x = x - self.hp.tick(x, g);
         let mut out = [x; 2];
-        for ((o, stages), coefs) in out.iter_mut().zip(&mut self.allpass).zip(BRANCHES) {
-            for (s, a) in stages.iter_mut().zip(coefs) {
+        for ((o, stages), coefs) in out.iter_mut().zip(&mut self.allpass).zip(BRANCHES_SQ) {
+            let mut v = *o;
+            for (s, a2) in stages.iter_mut().zip(coefs) {
                 let [x1, x2, y1, y2] = *s;
-                let y = a * a * (*o + y2) - x2;
-                *s = [*o, x1, y, y1];
-                *o = y;
+                let y = a2.algebraic_mul(v.algebraic_add(y2)).algebraic_sub(x2);
+                *s = [v, x1, y, y1];
+                v = y;
             }
+            *o = v;
         }
         let [re, im] = out;
         [std::mem::replace(&mut self.delayed, re), im]
@@ -290,6 +318,7 @@ struct Coefs {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ring {
     s: RingMod,
+    last_rate: u32,
     c: Coefs,
     phase: f32,
     mod_phase: f32,
@@ -319,6 +348,7 @@ impl Ring {
         };
         let mut r = Self {
             s,
+            last_rate: 0,
             c: Coefs::default(),
             phase: 0.0,
             mod_phase: 0.0,
@@ -339,6 +369,10 @@ impl Ring {
 
     /// New settings; the carrier and filter state carry on.
     pub fn set(&mut self, s: RingMod, rate: u32) {
+        if self.last_rate == rate && self.s == s {
+            return;
+        }
+        self.last_rate = rate;
         let rate = rate.max(1) as f32;
         let x = f64::from(PI * s.highpass_hz.clamp(0.0, 0.45 * rate) / rate);
         // The native one-pole prewarp: a tan series as `P/(P + 1)`.
@@ -448,25 +482,37 @@ impl Ring {
             let depth = lfo_depth.max(0.0);
             let mask = self.fm_ring.len().saturating_sub(1);
             let max_idx = mask.saturating_sub(1) as f32;
+            #[inline(always)]
+            fn parabolic_wave(a: f32) -> f32 {
+                if a >= 0.5 {
+                    let u = a - 1.0;
+                    0.5 - u * u
+                } else {
+                    a * a
+                }
+            }
             let targets = [s.dry, s.wet, c.fm_frames, c.mod_inc];
             let alpha = c.mod_smooth;
+            let settled = self
+                .mod_live
+                .iter()
+                .zip(targets)
+                .all(|(&cur, tgt)| (cur + alpha * (tgt - cur)).to_bits() == cur.to_bits());
             for frame in io {
-                for (cur, tgt) in self.mod_live.iter_mut().zip(targets) {
-                    *cur += alpha * (tgt - *cur);
+                if !settled {
+                    for (cur, tgt) in self.mod_live.iter_mut().zip(targets) {
+                        *cur += alpha * (tgt - *cur);
+                    }
                 }
                 let [dry_g, wet_g, fm_frames, base_inc] = self.mod_live;
                 self.lfo_phase += c.lfo_inc;
                 if self.lfo_phase >= 1.0 {
                     self.lfo_phase -= 2.0;
                 }
-                let lfo_abs = self.lfo_phase.abs();
                 let lfo_val = if lfo_square {
                     if self.lfo_phase >= 0.0 { 0.5 } else { 0.0 }
-                } else if lfo_abs >= 0.5 {
-                    let u = lfo_abs - 1.0;
-                    0.5 - u * u
                 } else {
-                    lfo_abs * lfo_abs
+                    parabolic_wave(self.lfo_phase.abs())
                 };
                 let inst_inc = (base_inc * (1.0 + lfo_val * depth)).min(1.98);
                 self.mod_phase += inst_inc;
@@ -474,12 +520,7 @@ impl Ring {
                     self.mod_phase -= 2.0;
                 }
                 let abs_p = self.mod_phase.abs();
-                let parabolic = if abs_p >= 0.5 {
-                    let u = abs_p - 1.0;
-                    0.5 - u * u
-                } else {
-                    abs_p * abs_p
-                };
+                let parabolic = parabolic_wave(abs_p);
                 let carrier_val = c.edge_sin * parabolic + c.edge_tri * abs_p;
                 let gain = dry_g + wet_g * carrier_val;
                 let mixed = [frame[0] * gain, frame[1] * gain];
@@ -623,6 +664,30 @@ impl Ring {
             }
             self.phase += c.inc;
             self.phase -= self.phase.floor();
+        }
+        self.flush_denormals();
+    }
+
+    fn flush_denormals(&mut self) {
+        use kontra_dsp_core::flush_f32 as flush;
+        self.envelope = flush(self.envelope);
+        self.side = flush(self.side);
+        self.agc = flush(self.agc);
+        let flush_analytic = |a: &mut Analytic| {
+            a.hp.0 = flush(a.hp.0);
+            a.delayed = flush(a.delayed);
+            for v in a.allpass.as_flattened_mut().as_flattened_mut() {
+                *v = flush(*v);
+            }
+        };
+        for ch in &mut self.channels {
+            flush_analytic(&mut ch.input);
+            flush_analytic(&mut ch.side);
+            ch.wet = flush(ch.wet);
+            ch.smooth.0 = flush(ch.smooth.0);
+            ch.dc.0 = flush(ch.dc.0);
+            ch.radio.noise.0 = flush(ch.radio.noise.0);
+            ch.radio.dc.0 = flush(ch.radio.dc.0);
         }
     }
 }

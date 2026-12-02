@@ -236,10 +236,6 @@ impl Region {
         self.loops.as_deref().unwrap_or(&[])
     }
 
-    /// The run at logical position `logical`: frames played from the region's
-    /// start, so loops and reversal change only the mapping to source frames,
-    /// never the cursor. `None` once the region has ended. `released` is the
-    /// logical position of the note's release, if it came.
     /// The sample frame the cursor plays `logical` frames into the region,
     /// through its loops and reverse; `None` past its end.
     #[must_use]
@@ -279,19 +275,29 @@ impl Region {
             None => (self.start, self.end),
         };
         let map_run =
-            |m_first: u64, count: usize, m_desc: bool, tune_ratio: f32, fade: Option<Fade>| {
+            |m_first: u64, count: u64, m_desc: bool, tune_ratio: f32, fade: Option<Fade>| {
                 let (first, descending) = match mirror {
                     Some(total) => (total - 1 - m_first, !m_desc),
                     None => (m_first, m_desc),
                 };
                 Run {
                     first,
-                    count,
+                    count: usize::try_from(count).unwrap_or(usize::MAX),
                     descending,
                     tune_ratio,
                     fade,
                 }
             };
+        let make_fade = |l: &Loop, run_origin: u64, wraps: bool| {
+            let len = l.fade();
+            (!l.alternating && len > 0 && wraps).then_some(Fade {
+                run_origin,
+                end: l.end,
+                len,
+                span: l.end - l.start,
+                mirror,
+            })
+        };
         // `at` is the logical position at which the playhead reaches `src`.
         let (mut at, mut src) = (0u64, r_start);
         for raw in loops {
@@ -316,25 +322,12 @@ impl Region {
             };
             // Play forward (or descending in mirrored coords) to the loop's end;
             // the arrival wraps unless it is the last pass.
-            let arrive = l.end - src;
-            let b0 = at + arrive;
+            let b0 = at + (l.end - src);
             let repeats = l.repeats(b0, released);
             if logical < b0 {
                 let run_origin = src + (logical - at);
-                let fade = (!l.alternating && l.fade() > 0 && repeats != Some(0)).then_some(Fade {
-                    run_origin,
-                    end: l.end,
-                    len: l.fade(),
-                    span: l.end - l.start,
-                    mirror,
-                });
-                return Some(map_run(
-                    run_origin,
-                    usize::try_from(b0 - logical).unwrap_or(usize::MAX),
-                    false,
-                    1.0,
-                    fade,
-                ));
+                let fade = make_fade(&l, run_origin, repeats != Some(0));
+                return Some(map_run(run_origin, b0 - logical, false, 1.0, fade));
             }
             // Then the repeats, one turn each, until the count or the release.
             let (turn, back) = l.turn();
@@ -355,43 +348,16 @@ impl Region {
             let o = logical - at;
             let (t, u) = (o / turn, o % turn);
             if u < back {
-                return Some(map_run(
-                    l.end - 2 - u,
-                    usize::try_from(back - u).unwrap_or(usize::MAX),
-                    true,
-                    tune,
-                    None,
-                ));
+                return Some(map_run(l.end - 2 - u, back - u, true, tune, None));
             }
-            let wraps = repeats.is_none_or(|n| t + 1 < n);
             let run_origin = l.start + (u - back);
-            let fade = (!l.alternating && l.fade() > 0 && wraps).then_some(Fade {
-                run_origin,
-                end: l.end,
-                len: l.fade(),
-                span: l.end - l.start,
-                mirror,
-            });
-            return Some(map_run(
-                run_origin,
-                usize::try_from(turn - u).unwrap_or(usize::MAX),
-                false,
-                tune,
-                fade,
-            ));
+            let fade = make_fade(&l, run_origin, repeats.is_none_or(|n| t + 1 < n));
+            return Some(map_run(run_origin, turn - u, false, tune, fade));
         }
         // The rest of the region plays through to its end.
         let rest = r_end - src;
         let into = logical.checked_sub(at)?;
-        (into < rest).then(|| {
-            map_run(
-                src + into,
-                usize::try_from(rest - into).unwrap_or(usize::MAX),
-                false,
-                1.0,
-                None,
-            )
-        })
+        (into < rest).then(|| map_run(src + into, rest - into, false, 1.0, None))
     }
 
     /// Whether logical position `logical` is past everything the region plays.

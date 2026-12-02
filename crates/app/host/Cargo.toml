@@ -17,6 +17,7 @@ kontra-format-kontakt = { path = "../../format/kontakt" }
 kontra-format-native = { path = "../../format/native" }
 kontra-format-sf2 = { path = "../../format/sf2" }
 kontra-format-sfz = { path = "../../format/sfz" }
+kontra-format-toontrack = { path = "../../format/toontrack" }
 kontra-format-uvi = { path = "../../format/uvi" }
 kontra-ksp = { path = "../../script/ksp" }
 kontra-face = { path = "../face" }

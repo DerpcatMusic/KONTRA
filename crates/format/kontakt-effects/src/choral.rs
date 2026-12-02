@@ -234,47 +234,21 @@ pub fn saved(version: u16, public: &[u8]) -> Option<[f32; 10]> {
     ])
 }
 
-/// Single-encoding module descriptor for Choral (`0x5d`).
-pub static MODULE: crate::module::Module = crate::module::Module {
+crate::define_array_effect! {
+    n: 10,
     id: crate::module::ids::CHORAL,
     module_id: 0x5d,
     versions: (0, u32::MAX),
     name: "Choral",
     script_type: 43,
     mix: crate::module::MixMode::OwnMix,
-    knobs: crate::module::KNOBS.split_at(10).0,
-    build: |p| Some(choral(p.try_into().ok()?)),
-};
-
-/// A Choral's knobs from saved positions as a script moves them.
-pub fn model_from(saved: [f32; 10]) -> ir::KnobModel {
-    MODULE.knob_model(&saved)
-}
-
-/// A Choral's knobs as a script moves them: every move rebuilds it from all.
-pub fn model() -> ir::KnobModel {
-    model_from(INIT)
-}
-
-/// What `$EFFECT_TYPE_CHORAL` (43) loads: [`INIT`], every knob through [`model`].
-pub fn slot_type() -> ir::SlotType {
-    MODULE.slot_type(&INIT)
-}
-
-/// The KSP names of [`model`]'s knobs.
-pub fn rows() -> [(&'static str, ir::KnobTarget, ir::Law); 10] {
-    use crate::module::{RAW_LAW, UNIT_LAW, knob_row};
-    [
-        knob_row("$ENGINE_PAR_CHORAL_RATE", 0, UNIT_LAW),
-        knob_row("$ENGINE_PAR_CHORAL_MODE", 1, RAW_LAW),
-        knob_row("$ENGINE_PAR_CHORAL_AMOUNT", 2, UNIT_LAW),
-        knob_row("$ENGINE_PAR_CHORAL_VOICES", 3, UNIT_LAW),
-        knob_row("$ENGINE_PAR_CHORAL_DELAY", 4, UNIT_LAW),
-        knob_row("$ENGINE_PAR_CHORAL_WIDTH", 5, UNIT_LAW),
-        knob_row("$ENGINE_PAR_CHORAL_FEEDBACK", 6, UNIT_LAW),
-        knob_row("$ENGINE_PAR_CHORAL_SCATTER", 7, RAW_LAW),
-        knob_row("$ENGINE_PAR_CHORAL_INVERT_PHASE", 8, RAW_LAW),
-        knob_row("$ENGINE_PAR_CHORAL_MIX", 9, UNIT_LAW),
+    build: choral,
+    prefix: "CHORAL_",
+    rows: [
+        0 => RATE : unit,         1 => MODE : raw,          2 => AMOUNT : unit,
+        3 => VOICES : unit,       4 => DELAY : unit,        5 => WIDTH : unit,
+        6 => FEEDBACK : unit,     7 => SCATTER : raw,       8 => INVERT_PHASE : raw,
+        9 => MIX : unit,
     ]
 }
 

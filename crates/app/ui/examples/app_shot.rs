@@ -4,13 +4,15 @@
 //! many frames its motion runs before the editor is idle again (and stops
 //! drawing). `cargo run --release -p kontra-ui --example app_shot -- <out>`
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use kontra_ui::Pictures;
 use kontra_ui::app::{
-    self, Action, App, Envelope, Filter, Format, Library, Part, PartTab, Pass, Sound, Stats, Zone,
+    self, Action, App, Envelope, Face, Filter, Format, Library, Part, PartTab, Pass, Sound, Stats,
+    Zone,
 };
 use morf::prelude::{Buttons, Input, Point, PointerInput, Size, Ui};
 
@@ -54,11 +56,17 @@ impl Shot {
     /// One frame; its cost in µs and whether motion is still running.
     fn frame(&mut self, input: Input) -> Result<(u128, bool), Box<dyn Error>> {
         let t = Cpu::now();
-        // As the editor does each frame: take in the covers decoded since.
-        let decoding = self.app.covers.as_mut().is_some_and(|c| {
+        // As the editor does each frame: take in the covers and face pictures decoded since.
+        let mut decoding = self.app.covers.as_mut().is_some_and(|c| {
             c.poll();
             c.pending() > 0
         });
+        for part in &mut self.app.parts {
+            if let Some(face) = part.face.as_mut() {
+                face.pictures.poll();
+                decoding |= face.pictures.pending() > 0;
+            }
+        }
         let r = app::view(&mut self.ui, &mut self.app);
         self.actions.extend(r.changed);
         let size = Size::new(
@@ -70,6 +78,26 @@ impl Shot {
             .frame(r.el, Some(size), input, 1. / 60.)
             .map_err(|e| format!("{e:?}"))?;
         Ok((t.elapsed_us(), f.animating || decoding))
+    }
+
+    fn wait_pictures(&mut self) -> Result<(), Box<dyn Error>> {
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let (_, animating) = self.frame(Input::default())?;
+            let pending = self
+                .app
+                .parts
+                .iter()
+                .filter_map(|p| p.face.as_ref())
+                .any(|f| f.pictures.pending() > 0);
+            if !pending && !animating {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Ok(());
+            }
+            std::thread::yield_now();
+        }
     }
 
     /// Frames until nothing moves: the ones an action costs after it.
@@ -332,7 +360,104 @@ fn parts() -> Vec<Part> {
                 .collect(),
             open: true,
             tab: PartTab::Articulations,
-            level: vec![[0.3; 2]],
+            level: vec![[0.74, 0.60], [0.70, 0.56], [0.58, 0.52], [0.32, 0.36]],
+            mixer: kontra_protocol::mixer::MixerModel {
+                strips: vec![
+                    kontra_protocol::mixer::MixerStrip {
+                        name: "Main".into(),
+                        kind: kontra_protocol::mixer::StripKind::Main,
+                        bus: Some(0),
+                        rack: Some(kontra_protocol::mixer::MixerRack::Bus(0)),
+                        meter_bus: Some(0),
+                        volume_db: 0.0,
+                        // The host offers one slot past every bus rack's end.
+                        inserts: vec![kontra_protocol::mixer::InsertSlot {
+                            slot: 0,
+                            empty: true,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    kontra_protocol::mixer::MixerStrip {
+                        name: "Close".into(),
+                        kind: kontra_protocol::mixer::StripKind::Bus,
+                        bus: Some(1),
+                        rack: Some(kontra_protocol::mixer::MixerRack::Bus(1)),
+                        meter_bus: Some(1),
+                        volume_db: -2.0,
+                        pan: -0.25,
+                        inserts: vec![
+                            kontra_protocol::mixer::InsertSlot {
+                                slot: 0,
+                                name: "Channel Strip".into(),
+                                ..Default::default()
+                            },
+                            kontra_protocol::mixer::InsertSlot {
+                                slot: 1,
+                                name: "Compressor".into(),
+                                bypassed: true,
+                                ..Default::default()
+                            },
+                            kontra_protocol::mixer::InsertSlot {
+                                slot: 2,
+                                empty: true,
+                                ..Default::default()
+                            },
+                            // A group chain feeding the bus is listed with it.
+                            kontra_protocol::mixer::InsertSlot {
+                                slot: 0,
+                                name: "Filter".into(),
+                                rack: Some(kontra_protocol::mixer::MixerRack::Group(0)),
+                                from: "Close Mics".into(),
+                                ..Default::default()
+                            },
+                        ],
+                        sends: vec![kontra_protocol::mixer::MixerSend {
+                            target: kontra_protocol::mixer::SendTarget::BusSend {
+                                send: 0,
+                                dest_bus: 2,
+                            },
+                            name: "Hall".into(),
+                            level_db: -12.0,
+                            post_fader: true,
+                        }],
+                        ..Default::default()
+                    },
+                    kontra_protocol::mixer::MixerStrip {
+                        name: "Hall".into(),
+                        kind: kontra_protocol::mixer::StripKind::Aux,
+                        bus: Some(2),
+                        rack: Some(kontra_protocol::mixer::MixerRack::Bus(2)),
+                        meter_bus: Some(2),
+                        volume_db: -6.0,
+                        output: 2,
+                        // A rack sized to its effects, with the slot past its end.
+                        inserts: vec![
+                            kontra_protocol::mixer::InsertSlot {
+                                slot: 0,
+                                name: "Reverb".into(),
+                                ..Default::default()
+                            },
+                            kontra_protocol::mixer::InsertSlot {
+                                slot: 1,
+                                empty: true,
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                ],
+                kinds: ["Empty", "Reverb", "Delay", "Compressor"]
+                    .iter()
+                    .zip(0..)
+                    .map(|(name, ty)| kontra_protocol::mixer::SlotChoice {
+                        ty,
+                        name: (*name).into(),
+                        empty: *name == "Empty",
+                    })
+                    .collect(),
+                stems: 16,
+            },
             ..Part::default()
         },
         Part {
@@ -343,6 +468,7 @@ fn parts() -> Vec<Part> {
             volume: -3.5,
             pan: -0.3,
             keys: vec![(55, 100)],
+            level: vec![[0.28, 0.34]],
             ..Part::default()
         },
         Part {
@@ -351,9 +477,109 @@ fn parts() -> Vec<Part> {
             output: 3,
             keys: vec![(21, 108)],
             solo: true,
+            level: vec![[0.98, 0.86]],
             ..Part::default()
         },
     ]
+}
+
+fn toontrack_kit_part(preset: &Path) -> Result<Part, Box<dyn Error>> {
+    let tree = kontra_face::toontrack::interface(preset, &BTreeMap::new())
+        .ok_or_else(|| format!("no Toontrack kit interface for {}", preset.display()))?;
+    let lib = std::sync::Mutex::new(kontra_face::Library::open(preset));
+    let pictures = Pictures::new(Box::new(move |name: &str| lib.lock().ok()?.read(name)));
+    let mut keys: Vec<(u8, u8)> = Vec::new();
+    for &(n, _) in &tree.keybed {
+        if let Some((_, hi)) = keys.last_mut().filter(|(_, hi)| *hi + 1 == n) {
+            *hi = n;
+        } else {
+            keys.push((n, n));
+        }
+    }
+    let name = preset.file_stem().map_or_else(
+        || "Toontrack Kit".into(),
+        |s| s.to_string_lossy().into_owned(),
+    );
+    let library = preset
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .map_or_else(|| "Toontrack".into(), |s| s.to_string_lossy().into_owned());
+    Ok(Part {
+        name,
+        library,
+        channel: 1,
+        output: 1,
+        keys,
+        open: true,
+        tab: PartTab::Interface,
+        face: Some(Face {
+            tree,
+            pictures,
+            gesture: Default::default(),
+            meters: Default::default(),
+        }),
+        ..Part::default()
+    })
+}
+
+fn shoot_kit(s: &mut Shot, preset: &Path) -> Result<(), Box<dyn Error>> {
+    let part = toontrack_kit_part(preset)?;
+    let snare_rect = part.face.as_ref().and_then(|f| {
+        let page = f.tree.pages.first()?;
+        let w = f.tree.widgets.iter().find(|w| w.name == "drum_Snare")?;
+        Some((w.rect, page.size))
+    });
+    let swap_snare_idx = part
+        .face
+        .as_ref()
+        .and_then(|f| f.tree.widgets.iter().position(|w| w.name == "swap_Snare"));
+    s.app.parts = vec![part];
+    s.app.view.browser_hidden = true;
+    s.wait_pictures()?;
+    s.save("kit")?;
+
+    // Hover over the snare center to verify highlight overlay renders cleanly.
+    if let Some((rect, page_size)) = snare_rect
+        && let Some(surf) =
+            s.ui.scene()
+                .and_then(|sc| sc.surface(&kontra_ui::view::page_surface(0)))
+    {
+        let scale = if page_size.width > 0.0 {
+            surf.frame.size.width / page_size.width
+        } else {
+            1.0
+        };
+        let pt = Point::new(
+            surf.frame.x + (rect.x + rect.width * 0.5) * scale,
+            surf.frame.y + (rect.y + rect.height * 0.5) * scale,
+        );
+        let input = Input {
+            pointer: PointerInput {
+                pos: Some(pt),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        s.frame(input.clone())?;
+        s.frame(input)?;
+        let (w, h) = s.size;
+        let file = s.out.join(format!("kit-hover-{w}.png"));
+        save(&file, w, h, &paint(&s.ui, w, h, s.zoom)?)?;
+        println!("{{\"state\":\"kit-hover\",\"width\":{w},\"shot\":{file:?}}}");
+    }
+
+    // Open the snare swap menu to verify alternatives popup renders cleanly.
+    if let Some(idx) = swap_snare_idx {
+        let menu_id = kontra_ui::view::surface(0, idx);
+        if s.click(&menu_id).is_ok() {
+            let (w, h) = s.size;
+            let file = s.out.join(format!("kit-swap-{w}.png"));
+            save(&file, w, h, &paint(&s.ui, w, h, s.zoom)?)?;
+            println!("{{\"state\":\"kit-swap\",\"width\":{w},\"shot\":{file:?}}}");
+        }
+    }
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -364,6 +590,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     std::fs::create_dir_all(&out)?;
     let fit = std::env::var_os("KONTRA_SHOT_FIT").is_some();
+    let kit_preset = std::env::var_os("KONTRA_SHOT_KIT").map(PathBuf::from);
+    let kit_only = std::env::var_os("KONTRA_SHOT_KIT_ONLY").is_some();
     // The smallest window, the default and about 1.8× it.
     let smallest = if fit { (590, 390) } else { (940, 600) };
     for size in [smallest, (1180, 780), (2124, 1404)] {
@@ -380,6 +608,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             out: out.clone(),
             actions: Vec::new(),
         };
+        if kit_only {
+            if let Some(preset) = kit_preset.as_deref() {
+                shoot_kit(&mut s, preset)?;
+            }
+            continue;
+        }
         let t = Instant::now();
         s.frame(Input::default())?;
         println!(
@@ -435,8 +669,32 @@ fn main() -> Result<(), Box<dyn Error>> {
         s.click("part-0-sound-Modulation")?;
         s.save("sound-modulation")?;
         s.click("part-0-tab-Articulations")?;
-        s.click("tab-Mixer")?;
+        s.click("mixer")?;
+        if let Some(scene) = s.ui.scene() {
+            let rect = |id: &str| {
+                scene.surface(id).map(|f| {
+                    (
+                        f.frame.x,
+                        f.frame.y,
+                        f.frame.size.width,
+                        f.frame.size.height,
+                    )
+                })
+            };
+            println!(
+                "{{\"state\":\"mixer-metrics\",\"width\":{},\"height\":{},\"rack\":{:?},\"mixer_dock\":{:?},\"keyboard\":{:?}}}",
+                size.0,
+                size.1,
+                rect("rack"),
+                rect("mixer-dock"),
+                rect("keyboard-bar"),
+            );
+        }
         s.save("mixer")?;
+        s.click("mix-0-expand")?;
+        s.save("mixer-patch")?;
+        s.click("mix-0-expand")?;
+        s.click("mixer")?;
         s.click("tab-Report")?;
         s.click("report-0")?;
         s.save("report")?;
@@ -477,6 +735,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         s.app.view.library = None;
         s.settle()?;
         s.save("format-chips")?;
+        if let Some(preset) = kit_preset.as_deref() {
+            shoot_kit(&mut s, preset)?;
+        }
         eprintln!("actions: {:?}", s.actions);
     }
     Ok(())

@@ -100,8 +100,13 @@ def check() -> None:
         assert kontakt_cid not in rewritten_bytes
         assert b"Matari Audio" in rewritten_bytes
         assert b"Native Instruments" not in rewritten_bytes
+        new_entry = out["renamed_states"]["plugin-states/k8.vstpreset"]
+        assert new_entry != "plugin-states/k8.vstpreset"
+        assert b"k8.vstpreset" not in rewritten_bytes
+        assert Path(new_entry).name.encode() in rewritten_bytes
         with zipfile.ZipFile(dst) as archive:
-            assert vst_component(archive.read("plugin-states/k8.vstpreset")) == fake_oast
+            assert "plugin-states/k8.vstpreset" not in archive.namelist()
+            assert vst_component(archive.read(new_entry)) == fake_oast
             assert archive.read("plugin-states/keep.bin") == b"untouched"
 
         # Test --in-place creates a one-time .pre-kontra-migrate backup.

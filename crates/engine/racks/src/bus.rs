@@ -7,11 +7,112 @@ use kontra_effects::matrix::balance;
 use kontra_ir as ir;
 use kontra_plan as plan;
 
+use crate::graph::GraphRuntime;
 use crate::rack::{Live, Rack};
+
+/// A bus moving to another stem: the graph its plan lowers to, built off
+/// the audio thread ([`Reroute::new`]). The bus's own fader takes it down,
+/// the graph swaps in at silence and the fader brings it back, so neither
+/// port steps. After the swap it holds the graph it replaced, which leaves
+/// the audio thread with the next route or the engine.
+pub struct Reroute {
+    bus: usize,
+    graph: GraphRuntime,
+    /// Frames left until the swap.
+    left: u32,
+    swapped: bool,
+    /// The bus's own mute, given back after the swap.
+    muted: bool,
+}
+
+/// How long a moving bus fades before its graph swaps: eight time constants
+/// of the 3.7 ms bus fader, so less than -60 dB of it is left.
+const ROUTE_FADE_S: f64 = 0.03;
+
+impl Reroute {
+    /// Builds the lowered graph for `plan` at `rate` so plan bus `bus` can
+    /// move to its new stem off the audio thread. Not real-time.
+    #[must_use]
+    pub fn new(plan: &plan::Plan, rate: u32, bus: usize) -> Box<Self> {
+        let span = MAX_SPAN as usize;
+        Box::new(Self {
+            bus,
+            graph: GraphRuntime::lowered(plan, rate, span, &plan.impulses),
+            left: 0,
+            swapped: false,
+            muted: false,
+        })
+    }
+
+    /// Starts the route in `next`, handing back the one it replaces (a route
+    /// still fading gives its bus's mute back first). Allocates nothing.
+    pub fn take(
+        slot: &mut Option<Box<Self>>,
+        next: &mut Option<Box<Self>>,
+        buses: &mut [BusState],
+        rate: u32,
+    ) {
+        if let Some(r) = slot.as_deref()
+            && !r.swapped
+            && let Some(b) = buses.get_mut(r.bus)
+        {
+            b.muted = r.muted;
+        }
+        std::mem::swap(slot, next);
+        let left = (ROUTE_FADE_S * f64::from(rate)) as u32;
+        if let Some(r) = slot.as_deref_mut()
+            && let Some(b) = buses.get_mut(r.bus)
+        {
+            (r.left, r.muted) = (left, b.muted);
+            b.muted = true;
+        }
+    }
+
+    /// Counts a moving bus's fade down by `len` frames. Allocates nothing.
+    pub fn step(slot: &mut Option<Box<Self>>, len: usize) {
+        if let Some(r) = slot.as_deref_mut()
+            && !r.swapped
+        {
+            r.left = r
+                .left
+                .saturating_sub(u32::try_from(len).unwrap_or(u32::MAX));
+        }
+    }
+
+    /// At the end of a block whose fade is over, the new graph takes over and
+    /// the bus's own mute comes back. Only between blocks: the host sizes a
+    /// block's stems from `Engine::output_count` before it renders, so a graph
+    /// swapped mid-block would play the new stem's first frames nowhere while
+    /// the bus comes back up. Allocates nothing.
+    pub fn finish(slot: &mut Option<Box<Self>>, graph: &mut GraphRuntime, buses: &mut [BusState]) {
+        let Some(r) = slot.as_deref_mut() else {
+            return;
+        };
+        if r.swapped || r.left > 0 {
+            return;
+        }
+        std::mem::swap(graph, &mut r.graph);
+        r.swapped = true;
+        if let Some(b) = buses.get_mut(r.bus) {
+            b.muted = r.muted;
+        }
+    }
+
+    /// Whether bus `bus` is fading to another stem: its mute is held for the
+    /// route and set after it.
+    pub fn held_mute(slot: &mut Option<Box<Self>>, bus: usize) -> Option<&mut bool> {
+        slot.as_deref_mut()
+            .filter(|r| !r.swapped && r.bus == bus)
+            .map(|r| &mut r.muted)
+    }
+}
 
 /// A bus: what it carries mixed, then its rack, fader and balance.
 pub struct BusState {
     pub gain: f32,
+    /// Mixer mute multiplier (`true` drives the fader smoothly to `0.0`
+    /// without touching `gain` or purging voices via `enabled`).
+    pub muted: bool,
     pub enabled: bool,
     /// Its rack, on what it carries.
     pub rack: Rack,
@@ -42,10 +143,25 @@ pub struct BusState {
 const SETTLE_S: f32 = 0.25;
 
 impl BusState {
+    /// Every bus of `plan`, each starting muted when the plan silences it
+    /// ([`plan::Plan::silenced_buses`]).
+    #[must_use]
+    pub fn all(plan: &plan::Plan, rate: u32) -> Vec<Self> {
+        plan.buses
+            .iter()
+            .zip(plan.silenced_buses())
+            .map(|(b, muted)| Self {
+                muted,
+                ..Self::new(b, rate)
+            })
+            .collect()
+    }
+
     #[must_use]
     pub fn new(b: &plan::Bus, rate: u32) -> Self {
         Self {
             gain: b.gain,
+            muted: false,
             enabled: b.enabled,
             rack: Rack::routed(
                 &b.inserts,
@@ -77,7 +193,8 @@ impl BusState {
     /// so an idle bus's meter keeps falling.
     pub fn idle(&mut self, len: usize) -> bool {
         let mix = self.mix.get(..len).unwrap_or_default();
-        let aim = [self.gain, self.pan];
+        let effective_gain = if self.muted { 0.0 } else { self.gain };
+        let aim = [effective_gain, self.pan];
         if aim != self.aim {
             (self.aim, self.still) = (aim, 0);
         }
@@ -117,7 +234,8 @@ pub fn run(
     };
     for post in [false, true] {
         if post {
-            bus.fader.process(mix, bus.gain, [1.0; 2]);
+            let effective_gain = if bus.muted { 0.0 } else { bus.gain };
+            bus.fader.process(mix, effective_gain, [1.0; 2]);
         }
         let sends = bus.sends.iter().enumerate();
         for (n, send) in sends.filter(|(_, s)| s.post_fader == post) {

@@ -1,15 +1,5 @@
 //! A tree's pictures, decoded on a worker thread: only the frames the view
-//! draws, each once per file content.
-//!
-//! [`Pictures::frame`] asks the worker for a frame the first time the view
-//! draws it and hands back what is ready: that frame, else the frame of the
-//! same picture that arrived last (a knob keeps its old frame while the new
-//! one decodes), else nothing. [`Pictures::poll`] takes what the worker
-//! finished. No frame ever waits on a decode.
-//!
-//! Frames decode at the scale they are drawn at on the device, in quarter
-//! steps, so the painter maps them pixel for pixel; a new scale drops the
-//! frames of the old one.
+//! draws, each once per file content, at quarter-stepped device scale.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -43,12 +33,10 @@ struct Job {
     path: String,
     meta: ImageMeta,
     scale: f32,
-    /// A picture font: decoded at its own pixels, its glyphs cut by marker.
     font: bool,
     whole: Option<Whole>,
 }
 
-/// A file read and parsed whole, once.
 #[derive(Clone, Copy)]
 enum Whole {
     Outline,
@@ -64,21 +52,13 @@ enum Done {
 /// A picture font's 256 glyphs, in Windows-1252 order.
 pub type Glyphs = Arc<[Arc<Image>]>;
 
-/// Set by a worker when a decode arrives, taken by [`arrived`].
-// ponytail: one flag for every store in the process, so one editor's
-// arrival draws another's frame too; per editor if that ever costs.
 static ARRIVED: AtomicBool = AtomicBool::new(false);
+static DECODES: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether a picture arrived since the last call: the host's cue to draw a
-/// frame, whose [`Pictures::poll`] takes it. Only an arrival asks for a
-/// frame, so a decode that never comes back costs nothing.
+/// Whether a picture arrived since the last call.
 pub fn arrived() -> bool {
     ARRIVED.swap(false, Ordering::AcqRel)
 }
-
-/// Pictures decoded in this process so far (frames, fonts, outlines and
-/// vectors), for tests and probes that check nothing decodes twice.
-static DECODES: AtomicUsize = AtomicUsize::new(0);
 
 /// How many decodes ran in this process.
 #[must_use]
@@ -86,10 +66,7 @@ pub fn decodes() -> usize {
     DECODES.load(Ordering::Relaxed)
 }
 
-/// What every store in the process decoded, by content, so a face made
-/// again (another preset of the library, the editor reopened, a second
-/// rack slot) finds its pictures decoded and draws the same pixels, which
-/// the renderer keeps as the same textures.
+/// Process-wide content-keyed decode cache so reopened faces reuse pixels/textures.
 mod shared {
     use std::collections::HashMap;
     use std::hash::{Hash, Hasher};
@@ -97,9 +74,6 @@ mod shared {
 
     use super::{DECODES, Font, Image, Ordering, Vector, Whole};
 
-    /// Decoded pixels kept for no one past this are let go.
-    // ponytail: frees what no store holds once over budget, all at once;
-    // an LRU if faces start churning through more than this.
     const BUDGET: usize = 256 << 20;
 
     #[derive(Clone)]
@@ -108,26 +82,10 @@ mod shared {
         Vector(Option<Arc<Vector>>),
     }
 
-    impl Parsed {
-        pub(super) fn outline(self) -> Option<Font> {
-            match self {
-                Self::Outline(f) => f,
-                Self::Vector(_) => None,
-            }
-        }
-        pub(super) fn vector(self) -> Option<Arc<Vector>> {
-            match self {
-                Self::Vector(v) => v,
-                Self::Outline(_) => None,
-            }
-        }
-    }
-
     #[derive(Default)]
     struct Store {
         images: HashMap<u64, Option<Arc<Image>>>,
         bytes: usize,
-        // ponytail: outlines and vectors are few and small; never let go.
         parsed: HashMap<u64, Parsed>,
     }
 
@@ -137,7 +95,6 @@ mod shared {
         STORE.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The image keyed `key`, decoded by `decode` the first time.
     pub(super) fn image(
         key: u64,
         decode: impl FnOnce() -> Option<Arc<Image>>,
@@ -145,8 +102,6 @@ mod shared {
         if let Some(hit) = store().images.get(&key) {
             return hit.clone();
         }
-        // Decoded unlocked: two stores racing for one picture decode it
-        // twice, once each, and the first kept wins.
         DECODES.fetch_add(1, Ordering::Relaxed);
         let image = decode();
         let mut s = store();
@@ -155,12 +110,11 @@ mod shared {
         if s.bytes > BUDGET {
             s.images
                 .retain(|_, i| i.as_ref().is_some_and(|i| Arc::strong_count(i) > 1));
-            s.bytes = (s.images.values().flatten()).map(|i| i.rgba.len()).sum();
+            s.bytes = s.images.values().flatten().map(|i| i.rgba.len()).sum();
         }
         kept
     }
 
-    /// `bytes` read whole as `whole`, parsed by `parse` the first time.
     pub(super) fn parsed(bytes: &[u8], whole: Whole, parse: impl FnOnce() -> Parsed) -> Parsed {
         let mut h = std::hash::DefaultHasher::new();
         (bytes, whole as u8).hash(&mut h);
@@ -177,14 +131,19 @@ mod shared {
 /// The decoded frames of one tree's pictures, by asset and frame.
 pub struct Pictures {
     jobs: mpsc::Sender<Job>,
-    done: mpsc::Receiver<Done>,
+    done: mpsc::Receiver<(String, Done)>,
+    /// The path each asset was last asked for: an asset index the tree
+    /// points at another file (a swapped drum) drops what it decoded.
+    paths: HashMap<AssetRef, String>,
     ready: HashMap<(AssetRef, u32), Option<Arc<Image>>>,
     last: HashMap<AssetRef, Arc<Image>>,
+    /// Brightened copies by source image; the source is held, so its
+    /// address cannot be reused by another picture while the entry lives.
+    boosted: HashMap<(usize, u8), (Arc<Image>, Arc<Image>)>,
     fonts: HashMap<AssetRef, Option<Glyphs>>,
     outlines: HashMap<AssetRef, Option<Font>>,
     vectors: HashMap<AssetRef, Option<Arc<Vector>>>,
     pending: usize,
-    /// The scale the frames in `ready` decoded at.
     scale: f32,
 }
 
@@ -195,22 +154,19 @@ impl Pictures {
         Self::spawn(read, |_| None, None)
     }
 
-    /// A store whose worker reads files through `read` and wakes `on_arrive`
-    /// whenever a decoded picture finishes.
+    /// Like [`Self::new`], waking `on_arrive` whenever a picture finishes.
     #[must_use]
     pub fn with_wake(read: Box<Read>, on_arrive: Arc<dyn Fn() + Send + Sync>) -> Self {
         Self::spawn(read, |_| None, Some(on_arrive))
     }
 
-    /// A store whose worker reads files through `read` and draws each
-    /// picture as `look` makes it (`None` keeps it as it is).
+    /// Like [`Self::new`], transforming each decoded image via `look`.
     #[must_use]
     pub fn with_look(read: Box<Read>, look: fn(&Image) -> Option<Image>) -> Self {
         Self::spawn(read, look, None)
     }
 
-    /// Like [`Self::with_look`], also invoking `on_arrive` on the decode
-    /// worker whenever a picture finishes so the editor redraws immediately.
+    /// Like [`Self::with_look`], also waking `on_arrive` on arrival.
     #[must_use]
     pub fn with_look_and_wake(
         read: Box<Read>,
@@ -226,88 +182,12 @@ impl Pictures {
         on_arrive: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let (jobs, inbox) = mpsc::channel::<Job>();
-        let (outbox, done) = mpsc::channel::<Done>();
+        let (outbox, done) = mpsc::channel::<(String, Done)>();
         std::thread::spawn(move || {
             for job in inbox {
-                if let Some(whole) = job.whole {
-                    let bytes = match job.path.as_str() {
-                        "@stock/raldo" => stock::outline(),
-                        _ => read(&job.path),
-                    };
-                    let done = match whole {
-                        Whole::Outline => Done::Outline(
-                            job.asset,
-                            bytes.and_then(|b| {
-                                shared::parsed(&b, whole, || {
-                                    shared::Parsed::Outline(Font::new(b.clone()).ok())
-                                })
-                                .outline()
-                            }),
-                        ),
-                        Whole::Vector => Done::Vector(
-                            job.asset,
-                            bytes.and_then(|b| {
-                                shared::parsed(&b, whole, || {
-                                    shared::Parsed::Vector(vector::vector(&b).map(Arc::new))
-                                })
-                                .vector()
-                            }),
-                        ),
-                    };
-                    if outbox.send(done).is_err() {
-                        break;
-                    }
-                    ARRIVED.store(true, Ordering::Release);
-                    if let Some(wake) = &on_arrive {
-                        wake();
-                    }
-                    continue;
-                }
-                // Decoded at its own pixels, `got` of them a picture pixel,
-                // then resampled to the device unless it is a picture font.
-                let finish = |(image, got): (Image, f32)| {
-                    if job.font {
-                        return Some(Arc::new(image));
-                    }
-                    let image = look(&image).unwrap_or(image);
-                    at(image, job.scale / got).map(Arc::new)
-                };
-                let image = if job.path.starts_with("@stock/") {
-                    stock::frame(&job.path, job.meta, job.frame).and_then(|i| finish((i, 1.)))
-                } else {
-                    // Above 1x, the library's double-size variant when it
-                    // ships one (`name@2x.png`).
-                    let double = (job.scale > 1. && !job.font)
-                        .then(|| doubled(&job.path).and_then(|p| read(&p)))
-                        .flatten();
-                    let (bytes, density) = match double {
-                        Some(bytes) => (Some(bytes), 2_f32),
-                        None => (read(&job.path), 1.),
-                    };
-                    bytes.and_then(|bytes| {
-                        // The same frame of the same bytes, drawn the same
-                        // way, decodes once in the process, whatever store,
-                        // path or asset asks for it.
-                        let mut h = std::hash::DefaultHasher::new();
-                        bytes.hash(&mut h);
-                        let axis = job.meta.axis == Orientation::Vertical;
-                        (job.frame, job.meta.frames, axis, job.font).hash(&mut h);
-                        if !job.font {
-                            (job.scale.to_bits(), density.to_bits(), look as usize).hash(&mut h);
-                        }
-                        shared::image(h.finish(), || {
-                            let want = if job.font { 1. } else { job.scale / density };
-                            let (image, got) = decode(&bytes, job.meta, job.frame, want)?;
-                            finish((image, got * density))
-                        })
-                    })
-                };
-                if outbox
-                    .send(Done::Image(
-                        job.asset, job.frame, job.scale, job.font, image,
-                    ))
-                    .is_err()
-                {
+                let path = job.path.clone();
+                let result = run_job(job, &*read, look);
+                if outbox.send((path, result)).is_err() {
                     break;
                 }
                 ARRIVED.store(true, Ordering::Release);
@@ -319,8 +199,10 @@ impl Pictures {
         Self {
             jobs,
             done,
+            paths: HashMap::new(),
             ready: HashMap::new(),
             last: HashMap::new(),
+            boosted: HashMap::new(),
             fonts: HashMap::new(),
             outlines: HashMap::new(),
             vectors: HashMap::new(),
@@ -329,9 +211,30 @@ impl Pictures {
         }
     }
 
-    /// Frame `n` of the picture `asset` at `path`, decoded for `scale` device
-    /// pixels a picture pixel, or what stands in for it until it is; asks
-    /// for it the first time.
+    /// Binds `asset` to `path`, forgetting what it decoded from another file.
+    fn bind(&mut self, asset: AssetRef, path: &str) {
+        match self.paths.get(&asset) {
+            Some(p) if p == path => {}
+            had => {
+                if had.is_some() {
+                    self.ready.retain(|(a, _), _| *a != asset);
+                    self.last.remove(&asset);
+                    self.fonts.remove(&asset);
+                    self.outlines.remove(&asset);
+                    self.vectors.remove(&asset);
+                }
+                self.paths.insert(asset, path.to_owned());
+            }
+        }
+    }
+
+    fn enqueue(&mut self, job: Job) {
+        if self.jobs.send(job).is_ok() {
+            self.pending += 1;
+        }
+    }
+
+    /// Frame `n` of `asset` at `path` for `scale` device pixels per picture pixel.
     pub fn frame(
         &mut self,
         asset: AssetRef,
@@ -340,10 +243,11 @@ impl Pictures {
         n: usize,
         scale: f64,
     ) -> Option<Arc<Image>> {
+        self.bind(asset, path);
         let scale = quarter(scale);
         if scale != self.scale {
-            // The old frames stand in (`last`) until the new ones arrive.
             self.ready.clear();
+            self.boosted.clear();
             self.scale = scale;
         }
         let n = u32::try_from(n)
@@ -354,7 +258,7 @@ impl Pictures {
             Some(None) => {}
             None => {
                 self.ready.insert((asset, n), None);
-                let job = Job {
+                self.enqueue(Job {
                     asset,
                     frame: n,
                     path: path.to_owned(),
@@ -362,122 +266,169 @@ impl Pictures {
                     scale,
                     font: false,
                     whole: None,
-                };
-                if self.jobs.send(job).is_ok() {
-                    self.pending += 1;
-                }
+                });
             }
         }
         self.last.get(&asset).cloned()
     }
 
-    /// Takes what the worker finished; `true` when a frame arrived and the
-    /// view should be drawn again.
+    /// Takes what the worker finished; `true` when something arrived to redraw.
     pub fn poll(&mut self) -> bool {
         let mut arrived = false;
-        while let Ok(done) = self.done.try_recv() {
+        while let Ok((path, done)) = self.done.try_recv() {
             self.pending = self.pending.saturating_sub(1);
-            let (asset, n, scale, font, image) = match done {
-                Done::Image(asset, n, scale, font, image) => (asset, n, scale, font, image),
+            let asset = match &done {
+                Done::Image(a, ..) | Done::Outline(a, _) | Done::Vector(a, _) => *a,
+            };
+            // A decode of the file the asset named before a swap.
+            if self.paths.get(&asset).is_some_and(|p| *p != path) {
+                continue;
+            }
+            match done {
                 Done::Outline(asset, font) => {
                     arrived |= font.is_some();
                     self.outlines.insert(asset, font);
-                    continue;
                 }
                 Done::Vector(asset, vector) => {
                     arrived |= vector.is_some();
                     self.vectors.insert(asset, vector);
-                    continue;
                 }
-            };
-            if font {
-                let glyphs = image.as_deref().and_then(glyphs);
-                arrived |= glyphs.is_some();
-                self.fonts.insert(asset, glyphs);
-                continue;
-            }
-            if let Some(image) = &image {
-                self.last.insert(asset, image.clone());
-                arrived = true;
-            }
-            if scale == self.scale {
-                self.ready.insert((asset, n), image);
+                Done::Image(asset, _, _, true, image) => {
+                    let g = image.as_deref().and_then(glyphs);
+                    arrived |= g.is_some();
+                    self.fonts.insert(asset, g);
+                }
+                Done::Image(asset, n, scale, false, image) => {
+                    if let Some(image) = &image {
+                        self.last.insert(asset, image.clone());
+                        arrived = true;
+                    }
+                    if scale == self.scale {
+                        self.ready.insert((asset, n), image);
+                    }
+                }
             }
         }
         arrived
     }
 
-    /// The glyphs of the picture font `asset` at `path`, once decoded; asks
-    /// for them the first time. `None` until then, and for a file that is
-    /// not a picture font.
-    pub fn font(&mut self, asset: AssetRef, path: &str) -> Option<Glyphs> {
-        if let Some(glyphs) = self.fonts.get(&asset) {
-            return glyphs.clone();
+    fn fetch_once<T: Clone>(
+        slot: &mut HashMap<AssetRef, Option<T>>,
+        jobs: &mpsc::Sender<Job>,
+        pending: &mut usize,
+        asset: AssetRef,
+        path: &str,
+        font: bool,
+        whole: Option<Whole>,
+    ) -> Option<T> {
+        if let Some(hit) = slot.get(&asset) {
+            return hit.clone();
         }
-        self.fonts.insert(asset, None);
+        slot.insert(asset, None);
         let job = Job {
             asset,
             frame: 0,
             path: path.to_owned(),
             meta: ImageMeta::default(),
             scale: 1.,
-            font: true,
-            whole: None,
+            font,
+            whole,
         };
-        if self.jobs.send(job).is_ok() {
-            self.pending += 1;
+        if jobs.send(job).is_ok() {
+            *pending += 1;
         }
         None
+    }
+
+    /// The glyphs of the picture font `asset` at `path`, once decoded.
+    pub fn font(&mut self, asset: AssetRef, path: &str) -> Option<Glyphs> {
+        self.bind(asset, path);
+        Self::fetch_once(
+            &mut self.fonts,
+            &self.jobs,
+            &mut self.pending,
+            asset,
+            path,
+            true,
+            None,
+        )
     }
 
     /// A library outline face, read and parsed on the worker.
     pub fn outline_font(&mut self, asset: AssetRef, path: &str) -> Option<Font> {
-        if let Some(font) = self.outlines.get(&asset) {
-            return font.clone();
-        }
-        self.outlines.insert(asset, None);
-        let job = Job {
+        self.bind(asset, path);
+        Self::fetch_once(
+            &mut self.outlines,
+            &self.jobs,
+            &mut self.pending,
             asset,
-            frame: 0,
-            path: path.to_owned(),
-            meta: ImageMeta::default(),
-            scale: 1.,
-            font: false,
-            whole: Some(Whole::Outline),
-        };
-        if self.jobs.send(job).is_ok() {
-            self.pending += 1;
-        }
-        None
+            path,
+            false,
+            Some(Whole::Outline),
+        )
     }
 
-    /// The SVG `asset` at `path` as vector paths, parsed on the worker;
-    /// `None` until then, and for any other file or an SVG paths cannot
-    /// say, which [`Pictures::frame`] draws as pixels.
+    /// The SVG `asset` at `path` as vector paths, parsed on the worker.
     pub fn vector(&mut self, asset: AssetRef, path: &str) -> Option<Arc<Vector>> {
         if !path.to_ascii_lowercase().ends_with(".svg") {
             return None;
         }
-        if let Some(vector) = self.vectors.get(&asset) {
-            return vector.clone();
-        }
-        self.vectors.insert(asset, None);
-        let job = Job {
+        self.bind(asset, path);
+        Self::fetch_once(
+            &mut self.vectors,
+            &self.jobs,
+            &mut self.pending,
             asset,
-            frame: 0,
-            path: path.to_owned(),
-            meta: ImageMeta::default(),
-            scale: 1.,
-            font: false,
-            whole: Some(Whole::Vector),
-        };
-        if self.jobs.send(job).is_ok() {
-            self.pending += 1;
-        }
-        None
+            path,
+            false,
+            Some(Whole::Vector),
+        )
     }
 
-    /// Asked for and not back yet.
+    /// Samples the alpha channel (`0..=255`) of decoded `asset` frame `n` at
+    /// normalized coordinates `(u, v)` in `0.0..=1.0`, or `None` if not decoded yet.
+    #[must_use]
+    pub fn alpha_at(&self, asset: AssetRef, frame: u32, u: f64, v: f64) -> Option<u8> {
+        let img = self
+            .ready
+            .get(&(asset, frame))
+            .and_then(Option::as_ref)
+            .or_else(|| self.last.get(&asset))?;
+        image_alpha_at(img, u, v)
+    }
+
+    /// Returns a cached brightened copy of `img` (`rgb += boost`, alpha unchanged)
+    /// for hover/hit highlights on alpha-masked artwork.
+    pub fn boosted(&mut self, img: &Arc<Image>, boost: u8) -> Arc<Image> {
+        if boost == 0 {
+            return Arc::clone(img);
+        }
+        let key = (Arc::as_ptr(img) as usize, boost);
+        if let Some((source, hit)) = self.boosted.get(&key)
+            && Arc::ptr_eq(source, img)
+        {
+            return Arc::clone(hit);
+        }
+        let mut rgba = img.rgba.to_vec();
+        let (pixels, _) = rgba.as_chunks_mut::<4>();
+        for [r, g, b, a] in pixels {
+            if *a > 0 {
+                *r = r.saturating_add(boost);
+                *g = g.saturating_add(boost);
+                *b = b.saturating_add(boost);
+            }
+        }
+        let out = Image::rgba(img.width, img.height, rgba)
+            .map(Arc::new)
+            .unwrap_or_else(|| Arc::clone(img));
+        if self.boosted.len() >= 128 {
+            self.boosted.clear();
+        }
+        self.boosted
+            .insert(key, (Arc::clone(img), Arc::clone(&out)));
+        out
+    }
+
     #[must_use]
     pub fn pending(&self) -> usize {
         self.pending
@@ -496,6 +447,72 @@ impl Pictures {
     }
 }
 
+fn run_job(job: Job, read: &Read, look: fn(&Image) -> Option<Image>) -> Done {
+    if let Some(whole) = job.whole {
+        let bytes = match job.path.as_str() {
+            "@stock/raldo" => stock::outline(),
+            _ => read(&job.path),
+        };
+        return match whole {
+            Whole::Outline => Done::Outline(
+                job.asset,
+                bytes.and_then(|b| {
+                    match shared::parsed(&b, whole, || {
+                        shared::Parsed::Outline(Font::new(b.clone()).ok())
+                    }) {
+                        shared::Parsed::Outline(f) => f,
+                        shared::Parsed::Vector(_) => None,
+                    }
+                }),
+            ),
+            Whole::Vector => Done::Vector(
+                job.asset,
+                bytes.and_then(|b| {
+                    match shared::parsed(&b, whole, || {
+                        shared::Parsed::Vector(vector::vector(&b).map(Arc::new))
+                    }) {
+                        shared::Parsed::Vector(v) => v,
+                        shared::Parsed::Outline(_) => None,
+                    }
+                }),
+            ),
+        };
+    }
+    let finish = |(image, got): (Image, f32)| {
+        if job.font {
+            return Some(Arc::new(image));
+        }
+        let image = look(&image).unwrap_or(image);
+        at(image, job.scale / got).map(Arc::new)
+    };
+    let image = if job.path.starts_with("@stock/") {
+        stock::frame(&job.path, job.meta, job.frame).and_then(|i| finish((i, 1.)))
+    } else {
+        let double = (job.scale > 1. && !job.font)
+            .then(|| doubled(&job.path).and_then(|p| read(&p)))
+            .flatten();
+        let (bytes, density) = match double {
+            Some(bytes) => (Some(bytes), 2_f32),
+            None => (read(&job.path), 1.),
+        };
+        bytes.and_then(|bytes| {
+            let mut h = std::hash::DefaultHasher::new();
+            bytes.hash(&mut h);
+            let axis = job.meta.axis == Orientation::Vertical;
+            (job.frame, job.meta.frames, axis, job.font).hash(&mut h);
+            if !job.font {
+                (job.scale.to_bits(), density.to_bits(), look as usize).hash(&mut h);
+            }
+            shared::image(h.finish(), || {
+                let want = if job.font { 1. } else { job.scale / density };
+                let (image, got) = decode(&bytes, job.meta, job.frame, want)?;
+                finish((image, got * density))
+            })
+        })
+    };
+    Done::Image(job.asset, job.frame, job.scale, job.font, image)
+}
+
 impl std::fmt::Debug for Pictures {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Pictures")
@@ -504,17 +521,16 @@ impl std::fmt::Debug for Pictures {
     }
 }
 
-/// A Kontakt picture font's glyphs (KSP manual, `get_font_id`; v1's
-/// `src/artwork.rs` `font_frames`): 256 Windows-1252 characters side by
-/// side, a fully red pixel on the top row starting each; that row is not
-/// drawn. `None` when the markers are not 256 from x = 0.
+/// Cuts a Kontakt 256-glyph picture font by top-row red markers.
 fn glyphs(image: &Image) -> Option<Glyphs> {
     let (w, h) = (image.width as usize, image.height as usize);
     if h < 2 {
         return None;
     }
     let top = image.rgba.get(..w * 4)?.as_chunks::<4>().0;
-    let starts: Vec<usize> = (top.iter().enumerate())
+    let starts: Vec<usize> = top
+        .iter()
+        .enumerate()
         .filter(|(_, p)| matches!(p, [255, 0, 0, _]))
         .map(|(x, _)| x)
         .collect();
@@ -522,7 +538,9 @@ fn glyphs(image: &Image) -> Option<Glyphs> {
         return None;
     }
     let ends = starts.iter().skip(1).copied().chain([w]);
-    (starts.iter().zip(ends))
+    starts
+        .iter()
+        .zip(ends)
         .map(|(&x0, x1)| {
             let mut rgba = Vec::with_capacity((x1 - x0) * (h - 1) * 4);
             for y in 1..h {
@@ -533,29 +551,33 @@ fn glyphs(image: &Image) -> Option<Glyphs> {
         .collect()
 }
 
-/// Windows-1252's bytes 0x80 to 0x9f, its undefined ones as C1 controls.
 const EXTENDED: [char; 32] = [
     '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
     '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
 ];
 
-/// The glyph `c` is drawn with: its Windows-1252 byte, the font's question
-/// mark for characters outside that alphabet (v1's `font_glyph`).
+/// Windows-1252 glyph index for `c`, falling back to `'?'`.
 #[must_use]
 pub fn glyph(c: char) -> usize {
     match c as u32 {
         0..=127 | 160..=255 => c as usize,
-        _ => (EXTENDED.iter().position(|&g| g == c)).map_or(usize::from(b'?'), |n| n + 128),
+        _ => EXTENDED
+            .iter()
+            .position(|&g| g == c)
+            .map_or(usize::from(b'?'), |n| n + 128),
     }
 }
 
-/// Above this a PNG is not a UI picture (v2's bound).
 const LIMIT: usize = 32 << 20;
 
-/// Frame `n` of a PNG strip of `meta.frames` along `meta.axis`, as RGBA8,
-/// with how many of its pixels make a file pixel: 1, but an SVG is drawn as
-/// vectors at `scale`. A vertical strip stops decoding at the frame's last
-/// row.
+fn expand_rgb(px: &[u8]) -> impl Iterator<Item = u8> + '_ {
+    px.as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|&[r, g, b]| [r, g, b, 255])
+}
+
+/// Decodes frame `n` of a PNG strip (or JPEG/WebP/SVG) as RGBA8 plus pixel density.
 fn decode(bytes: &[u8], meta: ImageMeta, n: u32, scale: f32) -> Option<(Image, f32)> {
     if bytes.starts_with(&[0xff, 0xd8]) {
         return jpeg(bytes).map(|i| (i, 1.));
@@ -581,14 +603,8 @@ fn decode(bytes: &[u8], meta: ImageMeta, n: u32, scale: f32) -> Option<(Image, f
     };
     let (frames, n) = (meta.frames.max(1) as usize, n as usize);
     let [x, y, fw, fh] = match meta.axis {
-        Orientation::Vertical => {
-            let fh = h / frames;
-            [0, n * fh, w, fh]
-        }
-        Orientation::Horizontal => {
-            let fw = w / frames;
-            [n * fw, 0, fw, h]
-        }
+        Orientation::Vertical => [0, n * (h / frames), w, h / frames],
+        Orientation::Horizontal => [n * (w / frames), 0, w / frames, h],
     };
     if fw == 0 || fh == 0 || x + fw > w || y + fh > h {
         return None;
@@ -598,12 +614,7 @@ fn decode(bytes: &[u8], meta: ImageMeta, n: u32, scale: f32) -> Option<(Image, f
         let px = row.get(x * channels..(x + fw) * channels)?;
         match channels {
             4 => out.extend_from_slice(px),
-            3 => out.extend(
-                px.as_chunks::<3>()
-                    .0
-                    .iter()
-                    .flat_map(|&[r, g, b]| [r, g, b, 255]),
-            ),
+            3 => out.extend(expand_rgb(px)),
             2 => out.extend(
                 px.as_chunks::<2>()
                     .0
@@ -615,7 +626,6 @@ fn decode(bytes: &[u8], meta: ImageMeta, n: u32, scale: f32) -> Option<(Image, f
         Some(())
     };
     if reader.info().interlaced {
-        // Adam7 rows arrive out of order: the whole image, then the frame.
         let mut all = vec![0; reader.output_buffer_size()?];
         reader.next_frame(&mut all).ok()?;
         for row in all.chunks_exact(w * channels).skip(y).take(fh) {
@@ -632,13 +642,11 @@ fn decode(bytes: &[u8], meta: ImageMeta, n: u32, scale: f32) -> Option<(Image, f
     Image::rgba(fw as u32, fh as u32, out).map(|i| (i, 1.))
 }
 
-/// `path` with `@2x` before its extension.
 fn doubled(path: &str) -> Option<String> {
     let (stem, ext) = path.rsplit_once('.')?;
     (!stem.ends_with("@2x") && !ext.contains('/')).then(|| format!("{stem}@2x.{ext}"))
 }
 
-/// `scale` up to the next quarter, between a quarter and four.
 fn quarter(scale: f64) -> f32 {
     let q = (scale * 4.).ceil() / 4.;
     if q.is_finite() {
@@ -648,9 +656,25 @@ fn quarter(scale: f64) -> f32 {
     }
 }
 
-/// A library picture at `scale`, unchanged at 1, through a linear filter:
-/// Kontakt 8 draws its pictures at 150 % bilinear (oracle fit on Areia's
-/// buttons: linear 5.6 and 7.2, Catmull-Rom 9.0 and 14.5, nearest 14.7 and 32.7).
+/// Samples the alpha channel (`0..=255`) of `img` at normalized coordinates
+/// `(u, v)` in `[0.0, 1.0)`. Returns `None` outside `[0.0, 1.0)` or on empty images.
+#[must_use]
+pub fn image_alpha_at(img: &Image, u: f64, v: f64) -> Option<u8> {
+    if img.width == 0 || img.height == 0 || !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+        return None;
+    }
+    let x = ((u * f64::from(img.width)).floor() as usize).min(img.width as usize - 1);
+    let y = ((v * f64::from(img.height)).floor() as usize).min(img.height as usize - 1);
+    img.rgba.get((y * img.width as usize + x) * 4 + 3).copied()
+}
+
+/// Whether `img` at normalized `(u, v)` has alpha `>= threshold`.
+#[must_use]
+pub fn image_hits_alpha(img: &Image, u: f64, v: f64, threshold: u8) -> bool {
+    image_alpha_at(img, u, v).is_some_and(|a| a >= threshold)
+}
+
+/// Scales `image` linearly to `scale` (no-op at 1.0).
 pub fn at(image: Image, scale: f32) -> Option<Image> {
     if scale == 1. {
         return Some(image);
@@ -659,7 +683,7 @@ pub fn at(image: Image, scale: f32) -> Option<Image> {
     filtered(&image, size(image.width), size(image.height), (linear, 1.))
 }
 
-/// The `size` pixels of `img` from `at`.
+/// The `size` pixels of `img` from `(x, y)`.
 pub fn crop(img: &Image, (x, y): (u32, u32), (w, h): (u32, u32)) -> Option<Arc<Image>> {
     let stride = img.width as usize * 4;
     let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
@@ -670,16 +694,18 @@ pub fn crop(img: &Image, (x, y): (u32, u32), (w, h): (u32, u32)) -> Option<Arc<I
     Image::rgba(w, h, rgba).map(Arc::new)
 }
 
-/// `img` at `w` × `h` through a Catmull-Rom filter, widened when it
-/// shrinks, in premultiplied alpha so an edge keeps its colour.
+/// Resamples `img` to `w` × `h` via premultiplied Catmull-Rom.
 pub fn resample(img: &Image, w: u32, h: u32) -> Option<Image> {
     filtered(img, w, h, (catmull_rom, 2.))
 }
 
-/// `img` at `w` × `h` through `kernel` of `support` source pixels each way.
 fn filtered(img: &Image, w: u32, h: u32, kernel: (fn(f64) -> f64, f64)) -> Option<Image> {
-    let (sw, sh) = (img.width as usize, img.height as usize);
-    let (w, h) = (w as usize, h as usize);
+    let (sw, sh, w, h) = (
+        img.width as usize,
+        img.height as usize,
+        w as usize,
+        h as usize,
+    );
     let src: Vec<[f32; 4]> = img
         .rgba
         .as_chunks::<4>()
@@ -713,16 +739,14 @@ fn filtered(img: &Image, w: u32, h: u32, kernel: (fn(f64) -> f64, f64)) -> Optio
             .take(ws.len())
             .collect();
         for x in 0..w {
-            let px = mix(rows.iter().filter_map(|r| r.get(x)), &ws);
-            let k = if px[3] > 0. { 255. / px[3] } else { 0. };
-            let [r, g, b, a] = px;
+            let [r, g, b, a] = mix(rows.iter().filter_map(|r| r.get(x)), &ws);
+            let k = if a > 0. { 255. / a } else { 0. };
             out.extend([r * k, g * k, b * k, a].map(|c| c.round().clamp(0., 255.) as u8));
         }
     }
     Image::rgba(w as u32, h as u32, out)
 }
 
-/// The weighted sum of `px`.
 fn mix<'a>(px: impl Iterator<Item = &'a [f32; 4]>, ws: &[f32]) -> [f32; 4] {
     let mut sum = [0.; 4];
     for (p, &w) in px.zip(ws) {
@@ -733,8 +757,6 @@ fn mix<'a>(px: impl Iterator<Item = &'a [f32; 4]>, ws: &[f32]) -> [f32; 4] {
     sum
 }
 
-/// For each of `to` samples across `from`: its first source sample and the
-/// weights from there.
 fn weights(
     from: usize,
     to: usize,
@@ -775,7 +797,6 @@ fn catmull_rom(x: f64) -> f64 {
     }
 }
 
-/// A JPEG (a library's cover), whole, as RGBA8: JPEGs are stills.
 fn jpeg(bytes: &[u8]) -> Option<Image> {
     use zune_jpeg::zune_core::bytestream::ZCursor;
     use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -784,14 +805,16 @@ fn jpeg(bytes: &[u8]) -> Option<Image> {
     let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
     decoder.decode_headers().ok()?;
     let info = decoder.info()?;
-    let (w, h) = (u32::from(info.width), u32::from(info.height));
     if usize::from(info.width) * usize::from(info.height) * 4 > LIMIT {
         return None;
     }
-    Image::rgba(w, h, decoder.decode().ok()?)
+    Image::rgba(
+        u32::from(info.width),
+        u32::from(info.height),
+        decoder.decode().ok()?,
+    )
 }
 
-/// A WebP (Kontakt 8 `native_ui` artwork), as RGBA8.
 fn webp(bytes: &[u8]) -> Option<Image> {
     let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
     let (w, h) = decoder.dimensions();
@@ -802,18 +825,11 @@ fn webp(bytes: &[u8]) -> Option<Image> {
     let mut px = vec![0; size];
     decoder.read_image(&mut px).ok()?;
     if !decoder.has_alpha() {
-        px = px
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|&[r, g, b]| [r, g, b, 255])
-            .collect();
+        px = expand_rgb(&px).collect();
     }
     Image::rgba(w, h, px)
 }
 
-/// Rasters an SVG as vectors at `scale` device pixels a picture pixel:
-/// Kontakt 8 `native_ui` icons are vector art.
 fn svg(bytes: &[u8], scale: f32) -> Option<Image> {
     use resvg::{tiny_skia, usvg};
     let tree = usvg::Tree::from_data(bytes, &usvg::Options::default()).ok()?;
@@ -826,8 +842,11 @@ fn svg(bytes: &[u8], scale: f32) -> Option<Image> {
         return None;
     }
     let mut pixmap = tiny_skia::Pixmap::new(w.max(1), h.max(1))?;
-    let scale = tiny_skia::Transform::from_scale(scale, scale);
-    resvg::render(&tree, scale, &mut pixmap.as_mut());
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
     let px: Vec<u8> = pixmap
         .pixels()
         .iter()
@@ -933,6 +952,53 @@ mod tests {
             assert!(w.write_image_data(rgba).is_ok());
         }
         out
+    }
+
+    /// A rebuilt tree (a swapped drum) can point an asset index at another
+    /// file. The picture drawn for it is the new file's, whether the old
+    /// file had decoded or was still on the worker when the swap came.
+    #[test]
+    fn an_asset_pointed_at_another_file_draws_the_new_file() {
+        let colours = [[200, 40, 10, 255], [10, 90, 220, 255]];
+        let files: Vec<(String, Vec<u8>)> = colours
+            .iter()
+            .enumerate()
+            .map(|(n, c)| (format!("drum{n}.png"), png(1, 1, c)))
+            .collect();
+        let read = files.clone();
+        let mut pictures = Pictures::new(Box::new(move |p| {
+            read.iter().find(|(f, _)| f == p).map(|(_, b)| b.clone())
+        }));
+        let meta = ImageMeta::default();
+        let settle = |p: &mut Pictures, path: &str| {
+            for _ in 0..1000 {
+                p.poll();
+                if p.pending() == 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            p.frame(AssetRef(0), path, meta, 0, 1.)
+                .and_then(|i| i.rgba.get(..4).map(<[u8]>::to_vec))
+        };
+        let (old, new) = (&files[0].0, &files[1].0);
+        pictures.frame(AssetRef(0), old, meta, 0, 1.);
+        assert_eq!(settle(&mut pictures, old), Some(colours[0].to_vec()));
+        pictures.frame(AssetRef(0), new, meta, 0, 1.);
+        assert_eq!(
+            settle(&mut pictures, new),
+            Some(colours[1].to_vec()),
+            "after a swap the asset draws its new file"
+        );
+        // Swapped back while the other file is still decoding.
+        pictures.frame(AssetRef(0), old, meta, 0, 1.);
+        pictures.frame(AssetRef(0), new, meta, 0, 1.);
+        pictures.frame(AssetRef(0), old, meta, 0, 1.);
+        assert_eq!(
+            settle(&mut pictures, old),
+            Some(colours[0].to_vec()),
+            "a decode of a file the asset no longer names is dropped"
+        );
     }
 
     #[test]

@@ -165,9 +165,7 @@ fn depth_route(program: Node, connection: Node, owner: &str) -> Option<Route> {
         None => None,
         Some(
             Timed::Envelope(_) | Timed::Rising(..) | Timed::MappedLfo { .. } | Timed::Blend(_),
-        ) if falling => {
-            return None;
-        }
+        ) if falling => return None,
         timed => timed,
     };
     if r.timed.is_some() {

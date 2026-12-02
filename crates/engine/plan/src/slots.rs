@@ -77,11 +77,13 @@ impl Plan {
         true
     }
 
-    fn slot_mut(&mut self, at: ir::RackAt, slot: u8) -> Option<&mut Option<ir::Effect>> {
+    /// Slot `slot` of `at`, if the plan has it.
+    pub fn slot_mut(&mut self, at: ir::RackAt, slot: u8) -> Option<&mut Option<ir::Effect>> {
         let rack = match at {
             ir::RackAt::Group(g) => self.groups.get_mut(g as usize).map(|g| &mut g.inserts),
             ir::RackAt::Inserts => Some(&mut self.inserts),
             ir::RackAt::Main => Some(&mut self.main),
+            ir::RackAt::MainBus => self.buses.first_mut().map(|b| &mut b.inserts),
             ir::RackAt::Sends => Some(&mut self.sends),
             ir::RackAt::Bus(b) => self
                 .buses

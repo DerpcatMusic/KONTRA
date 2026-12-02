@@ -178,6 +178,7 @@ pub fn to_ir(spec: &InstrumentSpec, base: &Path) -> Result<ir::Instrument, Error
             volume_db: b.volume_db,
             pan: b.pan.clamp(-1.0, 1.0),
             to_main: b.to_main,
+            output: b.output,
             ..ir::Bus::new(b.name.clone())
         })
         .collect();
@@ -212,17 +213,10 @@ pub fn to_ir(spec: &InstrumentSpec, base: &Path) -> Result<ir::Instrument, Error
                 .crossfades
                 .iter()
                 .map(|xf| ir::Crossfade {
-                    control: match xf.control {
-                        CrossfadeControlSpec::Velocity => ir::CrossfadeControl::Velocity,
-                        CrossfadeControlSpec::Key => ir::CrossfadeControl::Key,
-                        CrossfadeControlSpec::Cc { cc } => ir::CrossfadeControl::Cc(cc),
-                    },
+                    control: map_xfade_ctrl(xf.control),
                     fade_in: xf.fade_in.map(|[a, b]| (a, b)),
                     fade_out: xf.fade_out.map(|[a, b]| (a, b)),
-                    law: match xf.law {
-                        CrossfadeLawSpec::Linear => ir::CrossfadeLaw::Linear,
-                        CrossfadeLawSpec::EqualPower => ir::CrossfadeLaw::EqualPower,
-                    },
+                    law: map_xfade_law(xf.law),
                 })
                 .collect();
             let [klo, khi] = z.keys;
@@ -255,11 +249,7 @@ pub fn to_ir(spec: &InstrumentSpec, base: &Path) -> Result<ir::Instrument, Error
             .start
             .iter()
             .map(|r| {
-                let join = match r.join {
-                    JoinSpec::And => ir::Join::And,
-                    JoinSpec::AndNot => ir::Join::AndNot,
-                    JoinSpec::Or => ir::Join::Or,
-                };
+                let join = map_join(r.join);
                 let rule = match r.rule {
                     StartRuleKindSpec::Keyswitch { range: [a, b] } => ir::StartRule::Keyswitch {
                         range: a.min(b)..=a.max(b),
@@ -278,11 +268,7 @@ pub fn to_ir(spec: &InstrumentSpec, base: &Path) -> Result<ir::Instrument, Error
                         no_repeat,
                         release_redraws,
                     } => ir::StartRule::RoundRobin {
-                        scope: match scope {
-                            RrScopeSpec::Global => ir::RrScope::Global,
-                            RrScopeSpec::Key => ir::RrScope::Key,
-                            RrScopeSpec::Group => ir::RrScope::Group,
-                        },
+                        scope: map_rr_scope(scope),
                         position,
                         length,
                         random,
@@ -291,6 +277,7 @@ pub fn to_ir(spec: &InstrumentSpec, base: &Path) -> Result<ir::Instrument, Error
                     },
                     StartRuleKindSpec::Cycle { random } => ir::StartRule::Cycle { random },
                     StartRuleKindSpec::Random { lo, hi } => ir::StartRule::Random { lo, hi },
+                    StartRuleKindSpec::Recent { group, ms } => ir::StartRule::Recent { group, ms },
                 };
                 (join, rule)
             })
@@ -340,12 +327,7 @@ pub fn to_ir(spec: &InstrumentSpec, base: &Path) -> Result<ir::Instrument, Error
                         },
                         intensity,
                     )
-                    .law(ir::RouteLaw::Time(match scale {
-                        TimeScaleSpec::Linear { power } => ir::TimeScale::Linear { power },
-                        TimeScaleSpec::LogKnob { floor_ms, power } => {
-                            ir::TimeScale::LogKnob { floor_ms, power }
-                        }
-                    })),
+                    .law(ir::RouteLaw::Time(map_time_scale(scale))),
                 },
             })
             .collect();
@@ -372,13 +354,10 @@ pub fn to_ir(spec: &InstrumentSpec, base: &Path) -> Result<ir::Instrument, Error
                 one_shot: g.envelope.one_shot,
             },
             mods,
-            trigger: match g.trigger {
-                TriggerSpec::Attack => ir::Trigger::Attack,
-                TriggerSpec::Release => ir::Trigger::Release,
-                TriggerSpec::First => ir::Trigger::First,
-                TriggerSpec::Legato => ir::Trigger::Legato,
-            },
+            trigger: map_trigger(g.trigger),
             one_shot: g.one_shot,
+            pressure_stop: g.pressure_stop,
+            release_group: g.release_group,
             start,
             polyphony: g.polyphony,
             voice_group: g.voice_group,
@@ -419,7 +398,39 @@ pub fn to_ir(spec: &InstrumentSpec, base: &Path) -> Result<ir::Instrument, Error
 /// Returns [`Error::UnsupportedExport`] if the instrument contains a generator
 /// or audio-graph effect that cannot be represented losslessly by the `.kontra`
 /// schema.
+/// Diagnostics returned by [`from_ir_with_report`] for any IR features
+/// that could not be represented losslessly by [`InstrumentSpec`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ExportReport {
+    /// Human-readable descriptions of modulation routes skipped during export.
+    pub dropped_mod_routes: Vec<String>,
+}
+
+/// Exports an [`ir::Instrument`] into a portable [`InstrumentSpec`], discarding
+/// non-fatal export diagnostics. Use [`from_ir_with_report`] when auditing
+/// lossless round-trips.
+///
+/// # Errors
+/// Returns [`Error::UnsupportedExport`] if the instrument contains a generator
+/// or audio-graph effect that cannot be represented losslessly by the `.kontra`
+/// schema.
 pub fn from_ir(instrument: &ir::Instrument, base: Option<&Path>) -> Result<InstrumentSpec, Error> {
+    Ok(from_ir_with_report(instrument, base)?.0)
+}
+
+/// Exports an [`ir::Instrument`] into a portable [`InstrumentSpec`] alongside
+/// an [`ExportReport`] listing any modulation routes not representable in the
+/// `.kontra` schema (instead of dropping them silently).
+///
+/// # Errors
+/// Returns [`Error::UnsupportedExport`] if the instrument contains a generator
+/// or audio-graph effect that cannot be represented losslessly by the `.kontra`
+/// schema.
+pub fn from_ir_with_report(
+    instrument: &ir::Instrument,
+    base: Option<&Path>,
+) -> Result<(InstrumentSpec, ExportReport), Error> {
+    let mut report = ExportReport::default();
     let sample_ref = |idx: usize| -> Result<String, Error> {
         let Some(s) = instrument.samples.get(idx) else {
             return Err(Error::UnsupportedExport(format!(
@@ -452,8 +463,15 @@ pub fn from_ir(instrument: &ir::Instrument, base: Option<&Path>) -> Result<Instr
             } else {
                 sample_ref(z.sample)?
             };
+            let (sample_offset, sample_len) = instrument
+                .samples
+                .get(z.sample)
+                .map(|s| ((s.offset > 0).then_some(s.offset), s.len))
+                .unwrap_or((None, None));
             zones.push(ZoneSpec {
                 sample,
+                sample_offset,
+                sample_len,
                 keys: [*z.keys.start(), *z.keys.end()],
                 velocities: [*z.velocities.start(), *z.velocities.end()],
                 root: z.root,
@@ -484,17 +502,10 @@ pub fn from_ir(instrument: &ir::Instrument, base: Option<&Path>) -> Result<Instr
                     .crossfades
                     .iter()
                     .map(|xf| CrossfadeSpec {
-                        control: match xf.control {
-                            ir::CrossfadeControl::Velocity => CrossfadeControlSpec::Velocity,
-                            ir::CrossfadeControl::Key => CrossfadeControlSpec::Key,
-                            ir::CrossfadeControl::Cc(cc) => CrossfadeControlSpec::Cc { cc },
-                        },
+                        control: unmap_xfade_ctrl(xf.control),
                         fade_in: xf.fade_in.map(|(a, b)| [a, b]),
                         fade_out: xf.fade_out.map(|(a, b)| [a, b]),
-                        law: match xf.law {
-                            ir::CrossfadeLaw::Linear => CrossfadeLawSpec::Linear,
-                            ir::CrossfadeLaw::EqualPower => CrossfadeLawSpec::EqualPower,
-                        },
+                        law: unmap_xfade_law(xf.law),
                     })
                     .collect(),
             });
@@ -505,13 +516,10 @@ pub fn from_ir(instrument: &ir::Instrument, base: Option<&Path>) -> Result<Instr
             pan: g.pan,
             tune: g.tune,
             keytrack: g.keytrack,
-            trigger: match g.trigger {
-                ir::Trigger::Attack => TriggerSpec::Attack,
-                ir::Trigger::Release => TriggerSpec::Release,
-                ir::Trigger::First => TriggerSpec::First,
-                ir::Trigger::Legato => TriggerSpec::Legato,
-            },
+            trigger: unmap_trigger(g.trigger),
             one_shot: g.one_shot,
+            pressure_stop: g.pressure_stop,
+            release_group: g.release_group,
             polyphony: g.polyphony,
             voice_group: g.voice_group,
             off_by: g.off_by,
@@ -533,11 +541,7 @@ pub fn from_ir(instrument: &ir::Instrument, base: Option<&Path>) -> Result<Instr
                 .start
                 .iter()
                 .map(|(join, rule)| StartRuleSpec {
-                    join: match join {
-                        ir::Join::And => JoinSpec::And,
-                        ir::Join::AndNot => JoinSpec::AndNot,
-                        ir::Join::Or => JoinSpec::Or,
-                    },
+                    join: unmap_join(*join),
                     rule: match rule {
                         ir::StartRule::Keyswitch { range } => StartRuleKindSpec::Keyswitch {
                             range: [*range.start(), *range.end()],
@@ -554,11 +558,7 @@ pub fn from_ir(instrument: &ir::Instrument, base: Option<&Path>) -> Result<Instr
                             no_repeat,
                             release_redraws,
                         } => StartRuleKindSpec::RoundRobin {
-                            scope: match scope {
-                                ir::RrScope::Global => RrScopeSpec::Global,
-                                ir::RrScope::Key => RrScopeSpec::Key,
-                                ir::RrScope::Group => RrScopeSpec::Group,
-                            },
+                            scope: unmap_rr_scope(*scope),
                             position: *position,
                             length: *length,
                             random: *random,
@@ -571,6 +571,10 @@ pub fn from_ir(instrument: &ir::Instrument, base: Option<&Path>) -> Result<Instr
                         ir::StartRule::Random { lo, hi } => {
                             StartRuleKindSpec::Random { lo: *lo, hi: *hi }
                         }
+                        ir::StartRule::Recent { group, ms } => StartRuleKindSpec::Recent {
+                            group: *group,
+                            ms: *ms,
+                        },
                     },
                 })
                 .collect(),
@@ -636,14 +640,15 @@ pub fn from_ir(instrument: &ir::Instrument, base: Option<&Path>) -> Result<Instr
                         } => ModKindSpec::Release {
                             source: unmap_source(source)?,
                             intensity,
-                            scale: match scale {
-                                ir::TimeScale::Linear { power } => TimeScaleSpec::Linear { power },
-                                ir::TimeScale::LogKnob { floor_ms, power } => {
-                                    TimeScaleSpec::LogKnob { floor_ms, power }
-                                }
-                            },
+                            scale: unmap_time_scale(scale),
                         },
-                        _ => return None,
+                        other => {
+                            report.dropped_mod_routes.push(format!(
+                                "group `{}` mod `{}` target {:?}",
+                                g.name, m.name, other.target
+                            ));
+                            return None;
+                        }
                     };
                     Some(ModSpec {
                         name: m.name.clone(),
@@ -656,43 +661,47 @@ pub fn from_ir(instrument: &ir::Instrument, base: Option<&Path>) -> Result<Instr
         });
     }
 
-    Ok(InstrumentSpec {
-        version: FORMAT_VERSION,
-        name: instrument.name.clone(),
-        voices: instrument.voices,
-        steal: unmap_steal(instrument.steal),
-        steal_released_first: instrument.steal_released_first,
-        steal_fade_ms: instrument.steal_fade_ms,
-        voice_groups: instrument
-            .voice_groups
-            .iter()
-            .map(|vg| VoiceGroupSpec {
-                voices: vg.voices,
-                steal: unmap_steal(vg.steal),
-                prefer_released: vg.prefer_released,
-                fade_ms: vg.fade_ms,
-                exclusive: vg.exclusive,
-                per_note: vg.per_note,
-                legato: vg.legato,
-                returns: vg.returns,
-                per_key: vg.per_key,
-                quieter_only: vg.quieter_only,
-                release: vg.release,
-            })
-            .collect(),
-        buses: instrument
-            .buses
-            .iter()
-            .map(|b| BusSpec {
-                name: b.name.clone(),
-                volume_db: b.volume_db,
-                pan: b.pan,
-                to_main: b.to_main,
-            })
-            .collect(),
-        graph,
-        groups,
-    })
+    Ok((
+        InstrumentSpec {
+            version: FORMAT_VERSION,
+            name: instrument.name.clone(),
+            voices: instrument.voices,
+            steal: unmap_steal(instrument.steal),
+            steal_released_first: instrument.steal_released_first,
+            steal_fade_ms: instrument.steal_fade_ms,
+            voice_groups: instrument
+                .voice_groups
+                .iter()
+                .map(|vg| VoiceGroupSpec {
+                    voices: vg.voices,
+                    steal: unmap_steal(vg.steal),
+                    prefer_released: vg.prefer_released,
+                    fade_ms: vg.fade_ms,
+                    exclusive: vg.exclusive,
+                    per_note: vg.per_note,
+                    legato: vg.legato,
+                    returns: vg.returns,
+                    per_key: vg.per_key,
+                    quieter_only: vg.quieter_only,
+                    release: vg.release,
+                })
+                .collect(),
+            buses: instrument
+                .buses
+                .iter()
+                .map(|b| BusSpec {
+                    name: b.name.clone(),
+                    volume_db: b.volume_db,
+                    pan: b.pan,
+                    to_main: b.to_main,
+                    output: b.output,
+                })
+                .collect(),
+            graph,
+            groups,
+        },
+        report,
+    ))
 }
 
 fn resolve_sample_path(base: &Path, raw: &str) -> std::path::PathBuf {
@@ -702,16 +711,6 @@ fn resolve_sample_path(base: &Path, raw: &str) -> std::path::PathBuf {
         p.to_path_buf()
     } else {
         base.join(p)
-    }
-}
-
-const fn map_steal(s: StealSpec) -> ir::Steal {
-    match s {
-        StealSpec::Oldest => ir::Steal::Oldest,
-        StealSpec::Newest => ir::Steal::Newest,
-        StealSpec::Highest => ir::Steal::Highest,
-        StealSpec::Lowest => ir::Steal::Lowest,
-        StealSpec::Quietest => ir::Steal::Quietest,
     }
 }
 
@@ -742,14 +741,7 @@ fn map_generator(
             tune_semitones,
             phase,
         } => ir::Generator::Oscillator {
-            wave: match *wave {
-                OscWaveSpec::Sine => ir::Wave::Sine,
-                OscWaveSpec::Saw => ir::Wave::Saw,
-                OscWaveSpec::Ramp => ir::Wave::Ramp,
-                OscWaveSpec::Square { width } => ir::Wave::Square { width },
-                OscWaveSpec::Triangle => ir::Wave::Triangle,
-                OscWaveSpec::Noise => ir::Wave::Random,
-            },
+            wave: map_osc_wave(*wave),
             tune_semitones: *tune_semitones,
             phase: *phase,
         },
@@ -796,19 +788,11 @@ fn unmap_generator(
             tune_semitones,
             phase,
         } => {
-            let wave = match wave {
-                ir::Wave::Sine => OscWaveSpec::Sine,
-                ir::Wave::Saw => OscWaveSpec::Saw,
-                ir::Wave::Ramp => OscWaveSpec::Ramp,
-                ir::Wave::Square { width } => OscWaveSpec::Square { width },
-                ir::Wave::Triangle => OscWaveSpec::Triangle,
-                ir::Wave::Random => OscWaveSpec::Noise,
-                other => {
-                    return Err(Error::UnsupportedExport(format!(
-                        "oscillator waveform {other:?} is not supported in .kontra"
-                    )));
-                }
-            };
+            let wave = unmap_osc_wave(wave).ok_or_else(|| {
+                Error::UnsupportedExport(format!(
+                    "oscillator waveform {wave:?} is not supported in .kontra"
+                ))
+            })?;
             Ok(GeneratorSpec::Oscillator {
                 wave,
                 tune_semitones,
@@ -836,550 +820,8 @@ fn unmap_generator(
     }
 }
 
-fn map_layout(l: ChannelLayoutSpec) -> ir::ChannelLayout {
-    match l {
-        ChannelLayoutSpec::Mono => ir::ChannelLayout::Mono,
-        ChannelLayoutSpec::Stereo => ir::ChannelLayout::Stereo,
-        ChannelLayoutSpec::Multi { channels } => ir::ChannelLayout::Multi(channels),
-        ChannelLayoutSpec::Surround51 => ir::ChannelLayout::Surround51,
-        ChannelLayoutSpec::Surround71 => ir::ChannelLayout::Surround71,
-        ChannelLayoutSpec::Ambisonics { order } => ir::ChannelLayout::Ambisonics { order },
-    }
-}
-
-fn unmap_layout(l: ir::ChannelLayout) -> ChannelLayoutSpec {
-    match l {
-        ir::ChannelLayout::Mono => ChannelLayoutSpec::Mono,
-        ir::ChannelLayout::Stereo => ChannelLayoutSpec::Stereo,
-        ir::ChannelLayout::Multi(channels) => ChannelLayoutSpec::Multi { channels },
-        ir::ChannelLayout::Surround51 => ChannelLayoutSpec::Surround51,
-        ir::ChannelLayout::Surround71 => ChannelLayoutSpec::Surround71,
-        ir::ChannelLayout::Ambisonics { order } => ChannelLayoutSpec::Ambisonics { order },
-    }
-}
-
-const fn map_pass(p: PassSpec) -> ir::Pass {
-    match p {
-        PassSpec::Low => ir::Pass::Low,
-        PassSpec::High => ir::Pass::High,
-        PassSpec::Band => ir::Pass::Band,
-        PassSpec::Notch => ir::Pass::Notch,
-    }
-}
-
-const fn unmap_pass(p: ir::Pass) -> PassSpec {
-    match p {
-        ir::Pass::Low => PassSpec::Low,
-        ir::Pass::High => PassSpec::High,
-        ir::Pass::Band => PassSpec::Band,
-        ir::Pass::Notch => PassSpec::Notch,
-    }
-}
-
-const fn map_eq_shape(s: EqShapeSpec) -> ir::Shape {
-    match s {
-        EqShapeSpec::Peak => ir::Shape::Peak,
-        EqShapeSpec::LowShelf => ir::Shape::LowShelf,
-        EqShapeSpec::HighShelf => ir::Shape::HighShelf,
-    }
-}
-
-const fn unmap_eq_shape(s: ir::Shape) -> EqShapeSpec {
-    match s {
-        ir::Shape::Peak => EqShapeSpec::Peak,
-        ir::Shape::LowShelf => EqShapeSpec::LowShelf,
-        ir::Shape::HighShelf => EqShapeSpec::HighShelf,
-    }
-}
-
-fn map_graph(spec: &AudioGraphSpec) -> ir::AudioGraph {
-    let effects = spec
-        .effects
-        .iter()
-        .map(|e| match *e {
-            GraphEffectSpec::Gain {
-                gain,
-                bypass,
-                output,
-                dry,
-            } => ir::Effect {
-                kind: ir::EffectKind::Gain(gain),
-                bypass,
-                output,
-                dry,
-            },
-            GraphEffectSpec::Compressor {
-                threshold_db,
-                ratio,
-                knee_db,
-                attack_ms,
-                release_ms,
-                makeup_db,
-                makeup_slope,
-                link,
-                mix,
-                detector,
-                sidechain_hz,
-                bypass,
-                output,
-                dry,
-            } => ir::Effect {
-                kind: ir::EffectKind::Compressor(ir::Compressor {
-                    threshold_db,
-                    ratio,
-                    knee_db,
-                    attack_ms,
-                    release_ms,
-                    makeup_db,
-                    makeup_slope,
-                    link,
-                    mix,
-                    detector: match detector {
-                        DetectorSpec::Input => ir::Detector::Input,
-                        DetectorSpec::Output => ir::Detector::Output,
-                        DetectorSpec::Trigger => ir::Detector::Trigger,
-                        DetectorSpec::Enhanced => ir::Detector::Enhanced,
-                        DetectorSpec::Bus { auto_release } => ir::Detector::Bus { auto_release },
-                    },
-                    sidechain_hz,
-                }),
-                bypass,
-                output,
-                dry,
-            },
-            GraphEffectSpec::Invert {
-                phase,
-                swap,
-                bypass,
-                output,
-                dry,
-            } => ir::Effect {
-                kind: ir::EffectKind::Invert { phase, swap },
-                bypass,
-                output,
-                dry,
-            },
-            GraphEffectSpec::Stereo {
-                width,
-                pan,
-                bypass,
-                output,
-                dry,
-            } => ir::Effect {
-                kind: ir::EffectKind::Stereo { width, pan },
-                bypass,
-                output,
-                dry,
-            },
-            GraphEffectSpec::Filter {
-                pass,
-                hz,
-                stages,
-                damping,
-                gain,
-                octaves,
-                q_octaves,
-                bypass,
-                output,
-                dry,
-            } => ir::Effect {
-                kind: ir::EffectKind::Filter(ir::Filter {
-                    pass: map_pass(pass),
-                    hz,
-                    stages,
-                    ladder: None,
-                    damping,
-                    gain,
-                    octaves,
-                    q_octaves,
-                }),
-                bypass,
-                output,
-                dry,
-            },
-            GraphEffectSpec::Eq {
-                bands,
-                hp_hz,
-                lp_hz,
-                bypass,
-                output,
-                dry,
-            } => {
-                let bands = bands.map(|b| ir::Bell {
-                    shape: map_eq_shape(b.shape),
-                    hz: b.hz,
-                    q: b.q,
-                    gain_db: b.gain_db,
-                });
-                let kind = if hp_hz.is_some() || lp_hz.is_some() {
-                    ir::EffectKind::EqPass {
-                        bands,
-                        hp_hz,
-                        lp_hz,
-                    }
-                } else {
-                    ir::EffectKind::Eq(bands)
-                };
-                ir::Effect {
-                    kind,
-                    bypass,
-                    output,
-                    dry,
-                }
-            }
-            GraphEffectSpec::Sends {
-                levels,
-                bypass,
-                output,
-                dry,
-            } => ir::Effect {
-                kind: ir::EffectKind::Sends(levels),
-                bypass,
-                output,
-                dry,
-            },
-        })
-        .collect();
-    let nodes = spec
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(i, n)| ir::GraphNode {
-            id: ir::NodeId(u16::try_from(i).unwrap_or(u16::MAX)),
-            kind: match n {
-                GraphNodeSpec::GroupInput { group } => {
-                    ir::GraphNodeKind::GroupInput { group: *group }
-                }
-                GraphNodeSpec::Bus {
-                    name,
-                    effects,
-                    gain_db,
-                    pan,
-                    layout,
-                    to_main,
-                } => ir::GraphNodeKind::Bus {
-                    name: name.clone(),
-                    effects: effects.iter().copied().map(ir::EffectId).collect(),
-                    gain_db: *gain_db,
-                    pan: *pan,
-                    layout: map_layout(*layout),
-                    to_main: *to_main,
-                },
-                GraphNodeSpec::Rack { effects, layout } => ir::GraphNodeKind::Rack {
-                    effects: effects.iter().copied().map(ir::EffectId).collect(),
-                    layout: map_layout(*layout),
-                },
-                GraphNodeSpec::Split {
-                    pre_amp,
-                    post_amp,
-                    amp_gain,
-                    amp_pan,
-                } => ir::GraphNodeKind::Split {
-                    pre_amp: pre_amp.iter().copied().map(ir::EffectId).collect(),
-                    post_amp: post_amp.iter().copied().map(ir::EffectId).collect(),
-                    amp_gain: *amp_gain,
-                    amp_pan: *amp_pan,
-                },
-                GraphNodeSpec::Mix { gain, pan } => ir::GraphNodeKind::Mix {
-                    gain: *gain,
-                    pan: *pan,
-                },
-                GraphNodeSpec::Output { bus_index, layout } => ir::GraphNodeKind::Output {
-                    bus_index: *bus_index,
-                    layout: map_layout(*layout),
-                },
-            },
-        })
-        .collect();
-    let edges = spec
-        .edges
-        .iter()
-        .map(|e| ir::GraphEdge {
-            from: ir::NodeId(e.from),
-            to: ir::NodeId(e.to),
-            gain: e.gain,
-            post_fader: e.post_fader,
-            sidechain: e.sidechain,
-        })
-        .collect();
-    ir::AudioGraph {
-        nodes,
-        edges,
-        effects,
-    }
-}
-
-fn unmap_graph(graph: &ir::AudioGraph) -> Result<AudioGraphSpec, Error> {
-    let mut effects = Vec::with_capacity(graph.effects.len());
-    for e in &graph.effects {
-        let mapped = match &e.kind {
-            ir::EffectKind::Gain(gain) => GraphEffectSpec::Gain {
-                gain: *gain,
-                bypass: e.bypass,
-                output: e.output,
-                dry: e.dry,
-            },
-            ir::EffectKind::Compressor(c) => GraphEffectSpec::Compressor {
-                threshold_db: c.threshold_db,
-                ratio: c.ratio,
-                knee_db: c.knee_db,
-                attack_ms: c.attack_ms,
-                release_ms: c.release_ms,
-                makeup_db: c.makeup_db,
-                makeup_slope: c.makeup_slope,
-                link: c.link,
-                mix: c.mix,
-                detector: match c.detector {
-                    ir::Detector::Input => DetectorSpec::Input,
-                    ir::Detector::Output => DetectorSpec::Output,
-                    ir::Detector::Trigger => DetectorSpec::Trigger,
-                    ir::Detector::Enhanced => DetectorSpec::Enhanced,
-                    ir::Detector::Bus { auto_release } => DetectorSpec::Bus { auto_release },
-                },
-                sidechain_hz: c.sidechain_hz,
-                bypass: e.bypass,
-                output: e.output,
-                dry: e.dry,
-            },
-            ir::EffectKind::Invert { phase, swap } => GraphEffectSpec::Invert {
-                phase: *phase,
-                swap: *swap,
-                bypass: e.bypass,
-                output: e.output,
-                dry: e.dry,
-            },
-            ir::EffectKind::Stereo { width, pan } => GraphEffectSpec::Stereo {
-                width: *width,
-                pan: *pan,
-                bypass: e.bypass,
-                output: e.output,
-                dry: e.dry,
-            },
-            ir::EffectKind::Filter(f) if f.ladder.is_none() => GraphEffectSpec::Filter {
-                pass: unmap_pass(f.pass),
-                hz: f.hz,
-                stages: f.stages,
-                damping: f.damping,
-                gain: f.gain,
-                octaves: f.octaves,
-                q_octaves: f.q_octaves,
-                bypass: e.bypass,
-                output: e.output,
-                dry: e.dry,
-            },
-            ir::EffectKind::Eq(bands) => GraphEffectSpec::Eq {
-                bands: bands.map(|b| BellSpec {
-                    shape: unmap_eq_shape(b.shape),
-                    hz: b.hz,
-                    q: b.q,
-                    gain_db: b.gain_db,
-                }),
-                hp_hz: None,
-                lp_hz: None,
-                bypass: e.bypass,
-                output: e.output,
-                dry: e.dry,
-            },
-            ir::EffectKind::EqPass {
-                bands,
-                hp_hz,
-                lp_hz,
-            } => GraphEffectSpec::Eq {
-                bands: bands.map(|b| BellSpec {
-                    shape: unmap_eq_shape(b.shape),
-                    hz: b.hz,
-                    q: b.q,
-                    gain_db: b.gain_db,
-                }),
-                hp_hz: *hp_hz,
-                lp_hz: *lp_hz,
-                bypass: e.bypass,
-                output: e.output,
-                dry: e.dry,
-            },
-            ir::EffectKind::Sends(levels) => GraphEffectSpec::Sends {
-                levels: *levels,
-                bypass: e.bypass,
-                output: e.output,
-                dry: e.dry,
-            },
-            other => {
-                return Err(Error::UnsupportedExport(format!(
-                    "graph effect {:?} cannot be exported losslessly to .kontra",
-                    other
-                )));
-            }
-        };
-        effects.push(mapped);
-    }
-    let nodes = graph
-        .nodes
-        .iter()
-        .map(|n| {
-            Ok(match &n.kind {
-            ir::GraphNodeKind::GroupInput { group } => GraphNodeSpec::GroupInput { group: *group },
-            ir::GraphNodeKind::InstrumentBus { bus } => {
-                return Err(Error::UnsupportedExport(format!(
-                    "graph node for instrument bus {bus}: prepare makes it, a file names the bus itself"
-                )));
-            }
-            ir::GraphNodeKind::Bus {
-                name,
-                effects,
-                gain_db,
-                pan,
-                layout,
-                to_main,
-            } => GraphNodeSpec::Bus {
-                name: name.clone(),
-                effects: effects.iter().map(|e| e.0).collect(),
-                gain_db: *gain_db,
-                pan: *pan,
-                layout: unmap_layout(*layout),
-                to_main: *to_main,
-            },
-            ir::GraphNodeKind::Rack { effects, layout } => GraphNodeSpec::Rack {
-                effects: effects.iter().map(|e| e.0).collect(),
-                layout: unmap_layout(*layout),
-            },
-            ir::GraphNodeKind::Split {
-                pre_amp,
-                post_amp,
-                amp_gain,
-                amp_pan,
-            } => GraphNodeSpec::Split {
-                pre_amp: pre_amp.iter().map(|e| e.0).collect(),
-                post_amp: post_amp.iter().map(|e| e.0).collect(),
-                amp_gain: *amp_gain,
-                amp_pan: *amp_pan,
-            },
-            ir::GraphNodeKind::Mix { gain, pan } => GraphNodeSpec::Mix {
-                gain: *gain,
-                pan: *pan,
-            },
-            ir::GraphNodeKind::Output { bus_index, layout } => GraphNodeSpec::Output {
-                bus_index: *bus_index,
-                layout: unmap_layout(*layout),
-            },
-            })
-        })
-        .collect::<Result<_, Error>>()?;
-    let edges = graph
-        .edges
-        .iter()
-        .map(|e| GraphEdgeSpec {
-            from: e.from.0,
-            to: e.to.0,
-            gain: e.gain,
-            post_fader: e.post_fader,
-            sidechain: e.sidechain,
-        })
-        .collect();
-    Ok(AudioGraphSpec {
-        nodes,
-        edges,
-        effects,
-    })
-}
-
-const fn unmap_steal(s: ir::Steal) -> StealSpec {
-    match s {
-        ir::Steal::Oldest => StealSpec::Oldest,
-        ir::Steal::Newest => StealSpec::Newest,
-        ir::Steal::Highest => StealSpec::Highest,
-        ir::Steal::Lowest => StealSpec::Lowest,
-        ir::Steal::Quietest => StealSpec::Quietest,
-    }
-}
-
-const fn map_note_expr(e: NoteExprSpec) -> ir::NoteExpr {
-    match e {
-        NoteExprSpec::Pressure => ir::NoteExpr::Pressure,
-        NoteExprSpec::Brightness => ir::NoteExpr::Brightness,
-        NoteExprSpec::Vibrato => ir::NoteExpr::Vibrato,
-        NoteExprSpec::Expression => ir::NoteExpr::Expression,
-        NoteExprSpec::Tune => ir::NoteExpr::Tune,
-        NoteExprSpec::Gain => ir::NoteExpr::Gain,
-        NoteExprSpec::Pan => ir::NoteExpr::Pan,
-    }
-}
-
-const fn unmap_note_expr(e: ir::NoteExpr) -> NoteExprSpec {
-    match e {
-        ir::NoteExpr::Pressure => NoteExprSpec::Pressure,
-        ir::NoteExpr::Brightness => NoteExprSpec::Brightness,
-        ir::NoteExpr::Vibrato => NoteExprSpec::Vibrato,
-        ir::NoteExpr::Expression => NoteExprSpec::Expression,
-        ir::NoteExpr::Tune => NoteExprSpec::Tune,
-        ir::NoteExpr::Gain => NoteExprSpec::Gain,
-        ir::NoteExpr::Pan => NoteExprSpec::Pan,
-    }
-}
-
-const fn map_source(s: SourceSpec) -> ir::Source {
-    match s {
-        SourceSpec::Velocity => ir::Source::Velocity,
-        SourceSpec::ReleaseVelocity => ir::Source::ReleaseVelocity,
-        SourceSpec::Controller { cc } => ir::Source::Controller(cc),
-        SourceSpec::ControllerFrom { cc, start } => ir::Source::ControllerFrom { cc, start },
-        SourceSpec::PitchBend => ir::Source::PitchBend,
-        SourceSpec::Pressure => ir::Source::Pressure,
-        SourceSpec::NoteExpr { expr } => ir::Source::NoteExpr(map_note_expr(expr)),
-        SourceSpec::PerNoteCc { registered, index } => ir::Source::PerNoteCc { registered, index },
-        SourceSpec::Key => ir::Source::Key,
-        SourceSpec::Constant => ir::Source::Constant,
-        SourceSpec::HeldTime { span_ms } => ir::Source::HeldTime { span_ms },
-        SourceSpec::Random { bipolar } => ir::Source::Random { bipolar },
-    }
-}
-
-const fn unmap_source(s: ir::Source) -> Option<SourceSpec> {
-    Some(match s {
-        ir::Source::Velocity => SourceSpec::Velocity,
-        ir::Source::ReleaseVelocity => SourceSpec::ReleaseVelocity,
-        ir::Source::Controller(cc) => SourceSpec::Controller { cc },
-        ir::Source::ControllerFrom { cc, start } => SourceSpec::ControllerFrom { cc, start },
-        ir::Source::PitchBend => SourceSpec::PitchBend,
-        ir::Source::Pressure => SourceSpec::Pressure,
-        ir::Source::NoteExpr(expr) => SourceSpec::NoteExpr {
-            expr: unmap_note_expr(expr),
-        },
-        ir::Source::PerNoteCc { registered, index } => SourceSpec::PerNoteCc { registered, index },
-        ir::Source::Key => SourceSpec::Key,
-        ir::Source::Constant => SourceSpec::Constant,
-        ir::Source::HeldTime { span_ms } => SourceSpec::HeldTime { span_ms },
-        ir::Source::Random { bipolar } => SourceSpec::Random { bipolar },
-        ir::Source::Envelope(_)
-        | ir::Source::Shaped(_)
-        | ir::Source::Lfo(_)
-        | ir::Source::Blend(_)
-        | ir::Source::Script(_)
-        | ir::Source::ScriptBipolar(_)
-        | ir::Source::Macro(_)
-        | ir::Source::ZoneEnvelope(_)
-        | ir::Source::EnvelopeFollower(_) => return None,
-    })
-}
-
-const fn map_curve(c: CurveSpec) -> ir::Curve {
-    match c {
-        CurveSpec::Decibels { range } => ir::Curve::Decibels(range),
-        CurveSpec::Depth { power } => ir::Curve::Depth { power },
-        CurveSpec::Squared => ir::Curve::Squared,
-        CurveSpec::Falling => ir::Curve::Falling,
-        CurveSpec::Signed => ir::Curve::Signed,
-    }
-}
-
-const fn unmap_curve(c: ir::Curve) -> CurveSpec {
-    match c {
-        ir::Curve::Decibels(range) => CurveSpec::Decibels { range },
-        ir::Curve::Depth { power } => CurveSpec::Depth { power },
-        ir::Curve::Squared => CurveSpec::Squared,
-        ir::Curve::Falling => CurveSpec::Falling,
-        ir::Curve::Signed => CurveSpec::Signed,
-    }
-}
+mod graph;
+use graph::*;
 
 fn is_native_extension(path: &Path) -> bool {
     path.extension()

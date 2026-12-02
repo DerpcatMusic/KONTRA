@@ -1,11 +1,196 @@
-//! The report: what did not load or play as the source meant. One line per
-//! entry, its summary; a click opens the whole of it.
+//! The report: live CPU profiler & diagnostics graphs, plus what did not load
+//! or play as the source meant. One line per entry, its summary; a click opens
+//! the whole of it.
 
+use kontra_protocol::{PERF_HISTORY_LEN, PerfSnapshot, PerfStage};
 use morf::prelude::*;
 
 use super::{Action, App};
-use crate::kit::{self, Icon, button, field, glyph, interactive, strip};
-use crate::theme::{CONTROL, HAIR, SPACE, TEXT, TIGHT, secondary};
+use crate::kit::{self, Icon, button, field, glyph, interactive, section, strip};
+use crate::theme::{CONTROL, HAIR, MARK, SPACE, TEXT, TIGHT, accent, secondary};
+
+fn stage_color(stage: PerfStage) -> Color {
+    match stage {
+        PerfStage::ScriptEvents => Color::oklch(0.70, 0.13, 285.),
+        PerfStage::ModControl => Color::oklch(0.72, 0.12, 235.),
+        PerfStage::VoiceRender => Color::oklch(0.72, 0.14, 165.),
+        PerfStage::VoiceFxFilters => Color::oklch(0.74, 0.14, 130.),
+        PerfStage::GroupsChains => Color::oklch(0.76, 0.14, 85.),
+        PerfStage::BusMasterFx => Color::oklch(0.72, 0.15, 45.),
+        PerfStage::HostMixOutput => Color::oklch(0.68, 0.12, 15.),
+    }
+}
+
+fn counter_pill(label: &str, value: String, alert: bool) -> El {
+    let val_fill = if alert {
+        Fill::from(Role::Warning)
+    } else {
+        Fill::from(Role::Ink)
+    };
+    row![section(label), caption(value).fill(val_fill)]
+        .gap(TIGHT)
+        .align(Align::Center)
+        .pad((SPACE, TIGHT))
+        .fill(Role::Raised)
+        .shrink(0)
+}
+
+fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
+    let voices = if perf.blocks > 0 {
+        perf.voices
+    } else {
+        fallback_voices
+    };
+    let counters = row![
+        counter_pill(
+            "CPU",
+            format!("{:.1}%", perf.total_cpu_pct),
+            perf.total_cpu_pct >= 80.
+        ),
+        counter_pill(
+            "Peak",
+            format!("{:.1}%", perf.peak_cpu_pct),
+            perf.peak_cpu_pct >= 100.
+        ),
+        counter_pill("Budget", format!("{:.0} µs", perf.budget_us), false),
+        counter_pill("Voices", voices.to_string(), false),
+        counter_pill("XRUNs", perf.xrun_count.to_string(), perf.xrun_count > 0),
+        counter_pill(
+            "Clicks",
+            format!("{} (Δ {:.2})", perf.click_count, perf.max_delta),
+            perf.click_count > 0,
+        ),
+    ]
+    .gap(TIGHT)
+    .align(Align::Center);
+
+    // 1. Stacked horizontal bar showing each stage's share of block budget.
+    let sum_pct: f32 = perf.stages.iter().map(|s| s.budget_pct.max(0.)).sum();
+    let scale = sum_pct.max(100.);
+    let mut bar_segs = Vec::new();
+    for stage in PerfStage::ALL {
+        let sp = perf.stages.get(stage.index()).copied().unwrap_or_default();
+        let w_pct = f64::from((sp.budget_pct.max(0.) / scale * 100.).clamp(0., 100.));
+        if w_pct > 0. {
+            bar_segs.push(
+                block(Len::Pct(w_pct), Len::Pct(100.))
+                    .fill(stage_color(stage))
+                    .tip(format!(
+                        "{}: avg {:.1} µs · peak {:.1} µs ({:.1}%)",
+                        stage.name(),
+                        sp.avg_us,
+                        sp.peak_us,
+                        sp.budget_pct
+                    )),
+            );
+        }
+    }
+    let stacked_bar = row(bar_segs)
+        .w(Len::Pct(100.))
+        .h(TEXT)
+        .fill(Role::Field)
+        .named("CPU Stage Breakdown");
+
+    // 2. Color-coded stage legend with avg µs / peak µs / % readouts.
+    let mut legend_rows = Vec::new();
+    for stage in PerfStage::ALL {
+        let sp = perf.stages.get(stage.index()).copied().unwrap_or_default();
+        legend_rows.push(
+            row![
+                block(SPACE, SPACE).fill(stage_color(stage)).shrink(0),
+                caption(stage.name()).w(TEXT * 11.).shrink(0),
+                caption(format!("avg {:>6.1} µs", sp.avg_us))
+                    .fill(secondary())
+                    .w(TEXT * 8.)
+                    .shrink(0),
+                caption(format!("peak {:>6.1} µs", sp.peak_us))
+                    .fill(secondary())
+                    .w(TEXT * 8.)
+                    .shrink(0),
+                caption(format!("{:>5.1}%", sp.budget_pct))
+                    .w(TEXT * 5.)
+                    .shrink(0),
+            ]
+            .gap(SPACE)
+            .align(Align::Center),
+        );
+    }
+
+    // 3. Rolling 64-block CPU history sparkline/bar graph (avg + peak).
+    let len = usize::from(perf.history_len).min(PERF_HISTORY_LEN);
+    let empty_slots = PERF_HISTORY_LEN.saturating_sub(len);
+    let mut hist_bars = Vec::with_capacity(PERF_HISTORY_LEN);
+    for _ in 0..empty_slots {
+        hist_bars.push(
+            col![
+                spacer(),
+                block(Len::Pct(100.), HAIR).fill(Role::Ink.alpha(0.12))
+            ]
+            .grow(1)
+            .min_w(0)
+            .h(Len::Pct(100.)),
+        );
+    }
+    let danger = Color::oklch(0.65, 0.20, 25.);
+    for i in 0..len {
+        let pct = perf.history_cpu_at(i).max(0.);
+        let h_pct = f64::from(pct.clamp(2., 100.));
+        let color = if pct >= 100. {
+            Fill::from(danger)
+        } else if pct >= 75. {
+            Fill::from(Role::Warning)
+        } else {
+            Fill::from(accent())
+        };
+        hist_bars.push(
+            col![
+                spacer(),
+                block(Len::Pct(100.), Len::Pct(h_pct))
+                    .fill(color)
+                    .tip(format!("Block -{}: {:.1}% CPU", len - i, pct))
+            ]
+            .grow(1)
+            .min_w(0)
+            .h(Len::Pct(100.)),
+        );
+    }
+    let history_graph = col![
+        row![
+            section("64-Block CPU History"),
+            spacer(),
+            caption(format!(
+                "avg {:.1} µs ({:.1}%) · peak {:.1} µs ({:.1}%)",
+                perf.total_avg_us, perf.total_cpu_pct, perf.total_peak_us, perf.peak_cpu_pct
+            ))
+            .fill(secondary()),
+        ]
+        .align(Align::Center)
+        .w(Len::Pct(100.)),
+        row(hist_bars)
+            .gap(HAIR)
+            .pad(MARK)
+            .w(Len::Pct(100.))
+            .h(CONTROL * 2.)
+            .fill(Role::Field)
+            .named("CPU History Graph"),
+    ]
+    .gap(TIGHT)
+    .w(Len::Pct(100.));
+
+    col![
+        row![section("CPU Profiler & Diagnostics"), spacer(), counters]
+            .gap(SPACE)
+            .align(Align::Center)
+            .w(Len::Pct(100.)),
+        stacked_bar,
+        col(legend_rows).gap(TIGHT * 0.5).w(Len::Pct(100.)),
+        history_graph,
+    ]
+    .gap(SPACE)
+    .pad((SPACE, SPACE))
+    .fill(Role::Surface)
+    .w(Len::Pct(100.))
+}
 
 pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let mut tools = Vec::new();
@@ -145,6 +330,8 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             .id("report-list")
     };
     col![
+        profiler_view(&app.perf, app.stats.voices),
+        kit::rule(),
         strip(tools),
         row![search.el.w(TEXT * 24.), summary]
             .gap(SPACE)

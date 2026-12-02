@@ -49,6 +49,9 @@ fn sequential_round_robin_cycles_and_mic_layers_agree() {
         inserts: Vec::new(),
         sends: Vec::new(),
         to_main: true,
+        output: 0,
+        muted: false,
+        solo: false,
         enabled: true,
         mods: Vec::new(),
         blends: Vec::new(),
@@ -696,6 +699,9 @@ fn a_disabled_mic_bus_starts_no_voices() {
         inserts: Vec::new(),
         sends: Vec::new(),
         to_main: true,
+        output: 0,
+        muted: false,
+        solo: false,
         enabled: true,
         mods: Vec::new(),
         blends: Vec::new(),
@@ -733,6 +739,9 @@ fn a_bus_sends_before_its_fader() {
             },
         ],
         to_main: true,
+        output: 0,
+        muted: false,
+        solo: false,
         enabled: true,
         mods: Vec::new(),
         blends: Vec::new(),
@@ -745,6 +754,9 @@ fn a_bus_sends_before_its_fader() {
         inserts: Vec::new(),
         sends: Vec::new(),
         to_main: true,
+        output: 0,
+        muted: false,
+        solo: false,
         enabled: true,
         mods: Vec::new(),
         blends: Vec::new(),
@@ -788,6 +800,9 @@ fn a_controller_scales_a_send_level_live() {
         inserts: Vec::new(),
         sends,
         to_main: true,
+        output: 0,
+        muted: false,
+        solo: false,
         enabled: true,
         mods,
         blends,
@@ -860,6 +875,9 @@ fn a_free_lfo_scales_a_send_level_live() {
             post_fader: false,
         }],
         to_main: true,
+        output: 0,
+        muted: false,
+        solo: false,
         enabled: true,
         mods: vec![ir::ModRoute::new(
             ir::Source::Blend(0),
@@ -876,6 +894,9 @@ fn a_free_lfo_scales_a_send_level_live() {
         inserts: Vec::new(),
         sends: Vec::new(),
         to_main: true,
+        output: 0,
+        muted: false,
+        solo: false,
         enabled: true,
         mods: Vec::new(),
         blends: Vec::new(),
@@ -1945,5 +1966,252 @@ fn zone_range_crossfade_at_key_zero_sounds_at_one_over_f_plus_one() {
     assert!(
         close(lvl, 0.25),
         "key 0 with fade_low_key=3 must sound at 1/(3+1)=0.25, got {lvl}"
+    );
+}
+
+/// Live `note_length` (forced 0-release): when on, one-shots, long envelope
+/// releases, AHD one-shot envelopes, and release-trigger zones all stop at
+/// note-off over `NOTE_LENGTH_FADE_SECONDS`, without reloading the plan.
+#[test]
+fn note_length_forces_zero_release_across_one_shot_long_release_and_ahd_live() {
+    use kontra_engine::NOTE_LENGTH_FADE_SECONDS;
+    use kontra_voice::Ahdsr;
+
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let fade_frames = (NOTE_LENGTH_FADE_SECONDS * f64::from(RATE)).round() as usize;
+    let hold_frames = fade_frames / 2 + 64;
+    let tail_frames = fade_frames * 2;
+    let long_frames = RATE * 2;
+
+    // Group 0 (key 36): one-shot drum hit.
+    let mut one_shot = Zone::new(
+        region(&mut store, 0.5, u64::from(long_frames)).unwrap(),
+        36,
+        RATE,
+    );
+    one_shot.keys = 36..=36;
+    one_shot.group = 0;
+    one_shot.one_shot = true;
+
+    // Group 1 (key 60): sustained instrument with a 2-second release.
+    let mut long_rel = Zone::new(
+        region(&mut store, 0.4, u64::from(long_frames)).unwrap(),
+        60,
+        RATE,
+    );
+    long_rel.keys = 60..=60;
+    long_rel.group = 1;
+
+    // Group 2 (key 60): release-trigger sample that fires on note-off normally.
+    let mut rel_trig = Zone::new(
+        region(&mut store, 0.3, u64::from(long_frames)).unwrap(),
+        60,
+        RATE,
+    );
+    rel_trig.keys = 60..=60;
+    rel_trig.group = 2;
+    rel_trig.trigger = Trigger::Release;
+    rel_trig.one_shot = true;
+
+    // Group 3 (key 64): AHD envelope (`envelope.one_shot = true`) with 2s decay.
+    let mut ahd = Zone::new(
+        region(&mut store, 0.6, u64::from(long_frames)).unwrap(),
+        64,
+        RATE,
+    );
+    ahd.keys = 64..=64;
+    ahd.group = 3;
+
+    let mut plan = Plan::new(vec![one_shot, long_rel, rel_trig, ahd], 16);
+    plan.groups[1].envelope = Ahdsr {
+        release: long_frames,
+        ..Ahdsr::GATE
+    };
+    plan.groups[3].envelope = Ahdsr {
+        decay: long_frames,
+        sustain: 0.0,
+        one_shot: true,
+        ..Ahdsr::GATE
+    };
+    let mut e = engine(&store, plan);
+
+    let render = |e: &mut Engine, events: &[Timed<Event>], frames: usize| -> Vec<f32> {
+        let mut out = vec![[0.0; 2]; frames];
+        e.process(&mut out, events);
+        out.into_iter().map(|s| s[0]).collect()
+    };
+
+    // Default off: one-shot rings on past note-off + 2*fade_frames.
+    assert!(!e.note_length());
+    let held = render(&mut e, &[on(36, 1.0)], hold_frames);
+    assert!(close(*held.last().unwrap(), 0.5));
+    let after = render(&mut e, &[off(36)], tail_frames);
+    assert!(
+        close(*after.last().unwrap(), 0.5),
+        "one-shot rings when off"
+    );
+
+    // Drain the ringing one-shot cleanly before switching on.
+    e.reset();
+    let _ = render(&mut e, &[], tail_frames);
+
+    // Switch on live: every voice type sustains while held, then fades cleanly
+    // to silence over NOTE_LENGTH_FADE_SECONDS on note-off.
+    e.set_note_length(true);
+    assert!(e.note_length());
+    for (key, expected) in [(36u8, 0.5f32), (60, 0.4), (64, 0.6)] {
+        let held = render(&mut e, &[on(key, 1.0)], hold_frames);
+        let peak = *held.last().unwrap();
+        assert!(
+            (peak - expected).abs() < 0.05,
+            "key {key} must sustain while held: got {peak}, expected ~{expected}"
+        );
+        let after = render(&mut e, &[off(key)], tail_frames);
+        // Click-free fade: first step does not jump by more than 2/fade_frames of peak.
+        let step = (after[0] - peak).abs();
+        assert!(
+            step <= peak * (4.0 / fade_frames as f32),
+            "key {key} clicked at note-off: step {step} vs peak {peak}"
+        );
+        // Midpoint of linear ramp is around half level.
+        let mid = after[fade_frames / 2];
+        assert!(
+            (mid - peak * 0.5).abs() < 0.08 * peak,
+            "key {key} mid-fade {mid} vs half {}",
+            peak * 0.5
+        );
+        // Completely silent past the fade window (no long release, no release trigger).
+        assert!(
+            after[fade_frames + 2..].iter().all(|x| x.abs() < 1e-6),
+            "key {key} did not stop within {fade_frames} frames: max={}",
+            after[fade_frames + 2..]
+                .iter()
+                .fold(0.0f32, |a, b| a.max(b.abs()))
+        );
+    }
+
+    // Switch off live again: one-shot returns to ringing out.
+    e.set_note_length(false);
+    let _ = render(&mut e, &[on(36, 1.0)], hold_frames);
+    let after = render(&mut e, &[off(36)], tail_frames);
+    assert!(
+        close(*after.last().unwrap(), 0.5),
+        "toggling off restores one-shot behaviour"
+    );
+}
+
+/// Shared `release_group` (B14 per-pad fade scope): a note-off or polyphonic
+/// aftertouch grab on any key mapped to the group fades every sounding hit in
+/// that group, without affecting other groups.
+#[test]
+fn release_group_fades_every_hit_of_a_multi_key_pad_on_note_off_and_aftertouch() {
+    use kontra_voice::Ahdsr;
+
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let fade_s = 0.05f64;
+    let fade_frames = (fade_s * f64::from(RATE)).round() as usize;
+    let long_frames = RATE * 2;
+
+    // Pad A (release_group 0): keys 49 and 55, note-off fade over `fade_s`.
+    let mut pad_a1 = Zone::new(
+        region(&mut store, 0.4, u64::from(long_frames)).unwrap(),
+        49,
+        RATE,
+    );
+    pad_a1.keys = 49..=49;
+    pad_a1.group = 0;
+    pad_a1.set_release_group(Some(0));
+    let mut pad_a2 = Zone::new(
+        region(&mut store, 0.4, u64::from(long_frames)).unwrap(),
+        55,
+        RATE,
+    );
+    pad_a2.keys = 55..=55;
+    pad_a2.group = 0;
+    pad_a2.set_release_group(Some(0));
+
+    // Pad B (release_group 1): keys 51 and 53, one-shot + poly-aftertouch grab.
+    let mut pad_b1 = Zone::new(
+        region(&mut store, 0.3, u64::from(long_frames)).unwrap(),
+        51,
+        RATE,
+    );
+    pad_b1.keys = 51..=51;
+    pad_b1.group = 1;
+    pad_b1.one_shot = true;
+    pad_b1.pressure_stop = Some(0);
+    pad_b1.set_release_group(Some(1));
+    let mut pad_b2 = Zone::new(
+        region(&mut store, 0.3, u64::from(long_frames)).unwrap(),
+        53,
+        RATE,
+    );
+    pad_b2.keys = 53..=53;
+    pad_b2.group = 1;
+    pad_b2.one_shot = true;
+    pad_b2.pressure_stop = Some(0);
+    pad_b2.set_release_group(Some(1));
+
+    // Pad C (release_group 2): key 57, independent pad that must stay ringing.
+    let mut pad_c = Zone::new(
+        region(&mut store, 0.2, u64::from(long_frames)).unwrap(),
+        57,
+        RATE,
+    );
+    pad_c.keys = 57..=57;
+    pad_c.group = 2;
+    pad_c.one_shot = true;
+    pad_c.pressure_stop = Some(0);
+    pad_c.set_release_group(Some(2));
+
+    let mut plan = Plan::new(vec![pad_a1, pad_a2, pad_b1, pad_b2, pad_c], 16);
+    for g in &mut plan.groups {
+        g.envelope = Ahdsr {
+            release: fade_frames as u32,
+            release_shape: 0.0,
+            ..Ahdsr::GATE
+        };
+    }
+    let mut e = engine(&store, plan);
+
+    let render = |e: &mut Engine, events: &[Timed<Event>], frames: usize| -> Vec<f32> {
+        let mut out = vec![[0.0; 2]; frames];
+        e.process(&mut out, events);
+        out.into_iter().map(|s| s[0]).collect()
+    };
+
+    // 1. Hit Pad A on key 49 and Pad C on key 57; send note-off on alias key 55.
+    // Pad A must fade to silence while Pad C keeps sounding at 0.2.
+    let held = render(&mut e, &[on(49, 1.0), on(57, 1.0)], 256);
+    assert!(close(*held.last().unwrap(), 0.6), "A (0.4) + C (0.2)");
+    let after = render(&mut e, &[off(55)], fade_frames * 2);
+    assert!(
+        after[fade_frames + 4..]
+            .iter()
+            .all(|&x| (x - 0.2).abs() < 1e-4),
+        "note-off on alias key 55 must fade Pad A (0.4) leaving only Pad C (0.2), got {}",
+        after.last().unwrap()
+    );
+
+    // 2. Hit Pad B on key 51; note-off leaves it ringing (one_shot);
+    // poly-aftertouch on alias key 53 must fade Pad B leaving only Pad C (0.2).
+    let held_bc = render(&mut e, &[on(51, 1.0)], 256);
+    assert!(close(*held_bc.last().unwrap(), 0.5), "B (0.3) + C (0.2)");
+    let still_bc = render(&mut e, &[off(51)], 256);
+    assert!(
+        close(*still_bc.last().unwrap(), 0.5),
+        "Pad B ignores note-off"
+    );
+    let poly_at = Timed {
+        at: SampleTime(0),
+        body: Event::midi1(0xA0, 53, 64),
+    };
+    let after_grab = render(&mut e, &[poly_at], fade_frames * 2);
+    assert!(
+        after_grab[fade_frames + 4..]
+            .iter()
+            .all(|&x| (x - 0.2).abs() < 1e-4),
+        "poly-AT on alias key 53 must fade Pad B (0.3) leaving only Pad C (0.2), got {}",
+        after_grab.last().unwrap()
     );
 }

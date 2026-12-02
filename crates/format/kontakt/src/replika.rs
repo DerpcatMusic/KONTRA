@@ -1,27 +1,5 @@
 //! Replika (module 0x5a, saved v0x12), all five modes (Modern, Analogue,
 //! Tape, Vintage, Diffuse) and all 30 script parameters onto [`ir::Delay`].
-//! Laws measured on Kontakt 8.13.1 through the oracle (scratch rig, INIT
-//! Replika, 2026-10-29) and kemu (docs/re/engine/k-replika-binding.md):
-//! - the line is TIME ms (+2 frames); in stereo mode the left runs
-//!   12.5 ms·LR_OFFSET short and the right as much long;
-//! - each repeat is scaled by 1.2·FEEDBACK (−18.42, −5.35, −0.35 dB at 0.1,
-//!   0.45, 0.8);
-//! - LOWCUT is a Q ½ high-pass at 10·100^x Hz (off at 0), HIGHCUT a −10 dB high shelf
-//!   (slope 0.75) at the corners below, open at 1; both sit in the loop, so
-//!   every echo is cut again;
-//! - ping-pong sends (l+r)/2 into the left line, left to right at 1, right
-//!   to left at the feedback (or right-first when PINGPONG_FLIP is on);
-//! - out L = 2(1−PAN)·(M + 2·WIDTH·S), out R = 2·PAN·(M − 2·WIDTH·S).
-//!
-//! The other modes, measured wet only on Kontakt 8.13.1 (2026-11-14,
-//! docs/re/engine/fx-measured/replika-modes.md): each has its own body
-//! inside the loop ([`body`]); Analogue and Vintage swing a smoothed
-//! triangle, Tape a FLUTTER sine; Tape's loop gain is FEEDBACK, not 1.2×.
-//! Diffuse (mode 4) runs a modulated dual-head dense/sparse diffusion delay
-//! driven by SIZE, AMOUNT, DENSE and MODULATION.
-//!
-//! A synced TIME (units 5 and up) saves beats per unit and a count in TIME
-//! (docs/re/kontakt-bindings, RDL_TIME_UNIT) and emits `DelayTime::Beats(count * beats)`.
 
 use kontra_ir as ir;
 
@@ -37,37 +15,28 @@ pub(crate) struct Replika {
     pub feedback: f32,
     pub low_cut: f32,
     pub high_cut: f32,
-    /// SATURATION (offset 20).
     pub saturation: f32,
-    /// Tape's age (its body) and flutter, Vintage's quality (its low-pass).
     pub tape_age: f32,
     pub flutter: f32,
     pub quality: f32,
-    /// The modulation's depth and rate knobs (Modern: a sine, ±8 ms·depth at 0.1·100^rate Hz).
     pub depth: f32,
     pub rate: f32,
     pub stereo: bool,
     pub noise: bool,
     pub pingpong: bool,
     pub flip: bool,
-    /// A synced TIME's beats per unit (the field is −1 when free); TIME is
-    /// then a count of units.
     pub beats: Option<f32>,
-    /// Analogue BBD chip type (offset 60, 0..=1 across 4 voicings).
     pub bbdtype: f32,
-    /// Diffuse amount (offset 64), size (offset 68), modulation (offset 72), dense (offset 76).
     pub amount: f32,
     pub size: f32,
     pub modulation: f32,
     pub dense: bool,
-    /// Rhythmic groove controls: shuffle (offset 77), feel (offset 81), accent (offset 85).
     pub shuffle: f32,
     pub feel: f32,
     pub accent: f32,
     pub pan: f32,
     pub width: f32,
     pub offset: f32,
-    /// Ducking controls (offsets 101, 105, 109).
     pub ducking_sense: f32,
     pub ducking_release: f32,
     pub ducking_amount: f32,
@@ -107,16 +76,13 @@ pub(crate) const INIT: Replika = Replika {
     ducking_amount: 0.0,
 };
 
-/// The record (reader layout: i32 mode, ten floats from TIME to RATE, the
-/// stereo, noise and ping-pong bytes, 13-byte sync block, Diffuse/BBD/groove
-/// fields, pan/width/offset, ducking floats, and ping-pong flip byte).
+/// Decodes the v0x12 114-byte Replika record.
 pub(crate) fn saved(version: u16, public: &[u8]) -> Option<Replika> {
     if version != 0x12 {
         return None;
     }
     let f = |n: usize| {
-        let bytes = public.get(n..n + 4)?.try_into().ok()?;
-        Some(f32::from_le_bytes(bytes)).filter(|v| v.is_finite())
+        Some(f32::from_le_bytes(public.get(n..n + 4)?.try_into().ok()?)).filter(|v| v.is_finite())
     };
     let flag = |n: usize| public.get(n).map(|&b| b != 0);
     Some(Replika {
@@ -158,25 +124,13 @@ pub(crate) fn lost(_r: Replika) -> impl Iterator<Item = &'static str> {
     std::iter::empty()
 }
 
-/// The Modern mode's delay swing at full depth, ms either side (Kontakt 8.13.1, 1 kHz tone through DEPTH 0.25, 0.5 and
-/// 1 at RATE 0.5: the wet signal's phase swings 4.00, 8.00 and 16.00 ms peak to peak; the same at RATE 0.2).
 const MODERN_DEPTH_MS: f32 = 8.0;
-/// The Modern mode's LFO rate at RATE 0, Hz: 0.1·100^RATE (RATE 0.5 measured 1.000 Hz, RATE 0.8 3.98 Hz).
 const MODERN_RATE_HZ: f32 = 0.1;
-
-/// Analogue and Vintage: a triangle of ±19.7 ms·DEPTH averaged over 0.196 s
-/// (Kontakt 8.13.1, 1 kHz tone, wet only: the swing's fundamental is the
-/// triangle's 8/π² times sinc(π·f·0.196 s) at 0.1, 0.25, 0.63, 1, 1.58,
-/// 2.51, 3.98 and 10 Hz, within 0.4 ms; linear in DEPTH at 1 Hz), at
-/// Modern's 0.1·100^RATE Hz (0.102 to 10.0 Hz measured).
 const BBD_DEPTH_MS: f32 = 19.7;
 const BBD_SMOOTH_S: f32 = 0.196;
-/// Tape: a 0.875 Hz sine of 4.68 ms·FLUTTER³ (0.127, 1.017, 4.68 ms at 0.3,
-/// 0.6, 1; DEPTH, RATE and TAPEAGE move nothing).
 const FLUTTER_MS: f32 = 4.68;
 const FLUTTER_HZ: f32 = 0.875;
 
-/// A second-order low-pass and high-pass at `hz`, `q`, scaled by `gain`.
 const fn low_pass(hz: f32, q: f32, gain: f32) -> ir::Section {
     ir::Section {
         hz,
@@ -192,11 +146,8 @@ const fn high_pass(hz: f32, q: f32, gain: f32) -> ir::Section {
     }
 }
 
-/// Analogue's 4 BBD chip voicings (`BBDTYPE` 0..=1). Index 3 (`BBDTYPE == 1.0`,
-/// INIT) is the Kontakt 8.13.1 measured body (within 0.45 dB rms, 30 Hz..16 kHz);
-/// indices 0..=2 step through progressively brighter/darker bucket-brigade chips.
+/// Analogue's 4 BBD chip voicings (`BBDTYPE` 0..=1). Index 3 is the measured INIT body.
 static ANALOGUE_BBD: [[ir::Section; 4]; 4] = [
-    // Type 0: Clean / bright BBD (higher clock low-pass)
     [
         high_pass(6.583, 0.236, 1.0),
         ir::Section {
@@ -211,7 +162,6 @@ static ANALOGUE_BBD: [[ir::Section; 4]; 4] = [
         },
         low_pass(11_400.0, 1.25, 1.0),
     ],
-    // Type 1: Warm BBD
     [
         high_pass(6.583, 0.236, 1.0),
         ir::Section {
@@ -226,7 +176,6 @@ static ANALOGUE_BBD: [[ir::Section; 4]; 4] = [
         },
         low_pass(9_800.0, 1.38, 1.0),
     ],
-    // Type 2: Dark / lo-fi BBD
     [
         high_pass(8.5, 0.28, 1.0),
         ir::Section {
@@ -241,7 +190,6 @@ static ANALOGUE_BBD: [[ir::Section; 4]; 4] = [
         },
         low_pass(6_400.0, 1.55, 1.0),
     ],
-    // Type 3 (INIT = 1.0): Kontakt 8.13.1 measured BBD body
     [
         high_pass(6.583, 0.236, 1.0),
         ir::Section {
@@ -258,16 +206,11 @@ static ANALOGUE_BBD: [[ir::Section; 4]; 4] = [
     ],
 ];
 
-/// Diffuse mode's gentle damping body inside the feedback loop.
 static DIFFUSE_BODY: [[ir::Section; 2]; 2] = [
     [high_pass(45.0, 0.5, 1.0), low_pass(11_000.0, 0.55, 0.95)],
     [high_pass(60.0, 0.5, 1.0), low_pass(7_800.0, 0.65, 0.92)],
 ];
 
-/// Tape's body at TAPEAGE 0, 0.25 and 1: a gain (+1.57, +1.84, +3.40 dB) on
-/// a high-pass, and a low-pass, each fitted to a sweep through FEEDBACK 0
-/// (within 0.1, 2.3 and 0.2 dB; the 0.25 miss is below 50 Hz). Between them
-/// the nearest measured age plays.
 static TAPE: [[ir::Section; 2]; 3] = [
     [
         high_pass(12.48, 0.379, 1.1987),
@@ -283,19 +226,14 @@ static TAPE: [[ir::Section; 2]; 3] = [
     ],
 ];
 
-/// Vintage's low-pass at QUALITY 0 and 1 (−0.07 dB; within 1 dB to
-/// 16 kHz); between them the nearer one plays.
 static VINTAGE: [[ir::Section; 1]; 2] = [
     [low_pass(9221.0, 0.438, 0.9924)],
     [low_pass(13_291.0, 0.402, 0.9924)],
 ];
 
-/// Analogue's and Tape's noise (level, power), heard only under sound.
 const ANALOGUE_NOISE: [f32; 2] = [1.84e-3, 0.5];
 const TAPE_NOISE: [f32; 2] = [8.2e-3, 1.0];
 
-/// Soft-saturation curves for `$ENGINE_PAR_RDL_SATURATION` (`tanh(k·x)/tanh(k)`
-/// over 17 evenly spaced points on −1..=1): mild (k=1.6), medium (k=3.0), hard (k=5.5).
 static SAT_MILD: [f32; 17] = [
     -1.0000, -0.9672, -0.9199, -0.8543, -0.7662, -0.6524, -0.5117, -0.3465, 0.0000, 0.3465, 0.5117,
     0.6524, 0.7662, 0.8543, 0.9199, 0.9672, 1.0000,
@@ -360,34 +298,38 @@ static TAPE_SHAPE: [f32; 97] = [
 
 /// A mode's body and loop gain per FEEDBACK.
 fn body(r: Replika) -> Option<(&'static [ir::Section], f32)> {
-    let [young, init, old] = &TAPE;
-    let [low, high] = &VINTAGE;
-    let [bbd0, bbd1, bbd2, bbd3] = &ANALOGUE_BBD;
-    let [diff_sparse, diff_dense] = &DIFFUSE_BODY;
     match r.mode {
         0 => Some((&[], 1.2)),
         1 => {
-            let bbd = match (r.bbdtype.clamp(0.0, 1.0) * 3.0).round() as usize {
-                0 => bbd0,
-                1 => bbd1,
-                2 => bbd2,
-                _ => bbd3,
+            let idx = ((r.bbdtype.clamp(0.0, 1.0) * 3.0).round() as usize).min(3);
+            Some((ANALOGUE_BBD.get(idx).map_or(&ANALOGUE_BBD[3], |s| s), 1.2))
+        }
+        2 => {
+            let idx = if r.tape_age < 0.125 {
+                0
+            } else if r.tape_age < 0.625 {
+                1
+            } else {
+                2
             };
-            Some((bbd, 1.2))
+            Some((TAPE.get(idx).map_or(&TAPE[2], |s| s), 1.0))
         }
-        2 => Some((
-            match r.tape_age {
-                a if a < 0.125 => young,
-                a if a < 0.625 => init,
-                _ => old,
+        3 => Some((
+            if r.quality < 0.5 {
+                &VINTAGE[0]
+            } else {
+                &VINTAGE[1]
             },
-            1.0,
+            1.2,
         )),
-        3 => Some((if r.quality < 0.5 { low } else { high }, 1.2)),
-        4 => {
-            let gain = 0.85 + 0.30 * r.amount.clamp(0.0, 1.0);
-            Some((if r.dense { diff_dense } else { diff_sparse }, gain))
-        }
+        4 => Some((
+            if r.dense {
+                &DIFFUSE_BODY[1]
+            } else {
+                &DIFFUSE_BODY[0]
+            },
+            0.85 + 0.30 * r.amount.clamp(0.0, 1.0),
+        )),
         _ => None,
     }
 }
@@ -403,14 +345,11 @@ fn modulation(r: Replika) -> (f32, f32, Option<f32>) {
             FLUTTER_HZ,
             None,
         ),
-        4 => {
-            let diff_mod = r.modulation.clamp(0.0, 1.0);
-            (
-                (MODERN_DEPTH_MS * depth + 6.0 * diff_mod).min(24.0),
-                hz,
-                None,
-            )
-        }
+        4 => (
+            (MODERN_DEPTH_MS * depth + 6.0 * r.modulation.clamp(0.0, 1.0)).min(24.0),
+            hz,
+            None,
+        ),
         _ => (BBD_DEPTH_MS * depth, hz, Some(BBD_SMOOTH_S)),
     }
 }
@@ -433,6 +372,24 @@ fn shape_curve(r: Replika) -> &'static [f32] {
 const HIGH_CUT_HZ: [f32; 11] = [
     203.0, 2201.0, 4115.0, 6212.0, 8169.0, 10103.0, 11958.0, 13822.0, 15567.0, 16849.0, 22000.0,
 ];
+
+fn high_cut_law() -> ir::Law {
+    ir::Law::Breakpoints(
+        HIGH_CUT_HZ
+            .iter()
+            .zip(0u8..)
+            .map(|(&hz, n)| (f32::from(n) / 10.0, hz, 0.0))
+            .collect(),
+    )
+}
+
+fn scale_matrix(m: &mut [[f32; 2]; 2], s: f32) {
+    for row in m {
+        for c in row {
+            *c *= s;
+        }
+    }
+}
 
 /// All five modes onto [`ir::Delay`].
 pub(crate) fn delay(r: Replika) -> Option<ir::Delay> {
@@ -469,10 +426,6 @@ pub(crate) fn delay(r: Replika) -> Option<ir::Delay> {
     let (p, w) = (r.pan.clamp(0.0, 1.0), r.width.clamp(0.0, 1.0));
     let (l, rr) = (2.0 * (1.0 - p) * duck_scale, 2.0 * p * duck_scale);
     let x = r.high_cut.clamp(0.0, 1.0);
-    let points = HIGH_CUT_HZ
-        .iter()
-        .zip(0u8..)
-        .map(|(&hz, n)| (f32::from(n) / 10.0, hz, 0.0));
     let time_scale = 1.0 + 0.15 * (r.feel.clamp(0.0, 1.0) - 0.5) + 0.10 * r.shuffle.clamp(0.0, 1.0);
     Some(ir::Delay {
         direct: 0.0,
@@ -489,7 +442,6 @@ pub(crate) fn delay(r: Replika) -> Option<ir::Delay> {
             [rr * (0.5 - w), rr * (0.5 + w)],
         ],
         damping_hz: f32::INFINITY,
-        // Off at 0: the echo keeps 30 Hz there (−0.9 dB at 10 Hz).
         low_cut_hz: if r.low_cut > 0.0 {
             kontra_law::kontakt::REPLIKA_LOW_CUT.eval(r.low_cut)
         } else {
@@ -499,18 +451,14 @@ pub(crate) fn delay(r: Replika) -> Option<ir::Delay> {
         body: std::borrow::Cow::Borrowed(body),
         triangle_s,
         shape: std::borrow::Cow::Borrowed(shape_curve(r)),
-        noise: if r.noise {
-            match r.mode {
-                1 => ANALOGUE_NOISE,
-                2 => TAPE_NOISE,
-                _ => [0.0; 2],
-            }
-        } else {
-            [0.0; 2]
+        noise: match (r.noise, r.mode) {
+            (true, 1) => ANALOGUE_NOISE,
+            (true, 2) => TAPE_NOISE,
+            _ => [0.0; 2],
         },
         high_shelf: Some(ir::Bell {
             shape: ir::Shape::HighShelf,
-            hz: ir::Law::Breakpoints(points.collect()).eval(x),
+            hz: high_cut_law().eval(x),
             q: 0.75,
             gain_db: if x < 1.0 { -10.0 } else { 0.0 },
         }),
@@ -520,11 +468,6 @@ pub(crate) fn delay(r: Replika) -> Option<ir::Delay> {
     })
 }
 
-/// Replika as a script moves it: the 24 coupled timing, feedback, groove,
-/// routing and mode knobs rebuild the delay together through [`REPLIKA_MODEL`],
-/// while the 6 independent filter/rate/ducking controls (`LOWCUT`, `HIGHCUT`,
-/// `RATE`, `DUCKING_*`) update via [`extra_knobs`] and are preserved across
-/// coupled rebuilds in [`ReplikaModel::build_effect`].
 pub(crate) static MODULE: Module = Module {
     id: ids::REPLIKA,
     module_id: 0x5a,
@@ -547,8 +490,6 @@ impl ir::EffectModel for ReplikaModel {
         let r = from_knobs(params.try_into().ok()?);
         let mut d = delay(r)?;
         if let ir::EffectKind::Delay(cur) = &current.kind {
-            // Preserve the independent SlotLaw controls (`LOWCUT`, `HIGHCUT`,
-            // `RATE`, and live ducking input attenuation) across coupled rebuilds.
             d.low_cut_hz = cur.low_cut_hz;
             d.high_shelf = cur.high_shelf;
             if r.mode != 2 {
@@ -558,27 +499,18 @@ impl ir::EffectModel for ReplikaModel {
                 .max(cur.input[1][0] + cur.input[1][1])
                 .clamp(0.0, 1.0);
             if cur_in_scale > 0.0 && (cur_in_scale - 1.0).abs() > 1e-5 {
-                for row in &mut d.input {
-                    for c in row {
-                        *c *= cur_in_scale;
-                    }
-                }
+                scale_matrix(&mut d.input, cur_in_scale);
             }
         }
         Some(ir::Effect {
             kind: ir::EffectKind::Delay(d),
-            bypass: current.bypass,
-            output: current.output,
-            dry: current.dry,
+            ..*current
         })
     }
 }
 
 static REPLIKA_MODEL: ReplikaModel = ReplikaModel;
 
-/// `r` as [`MODULE`]'s 24 coupled knobs: mode, TIME ms, feedback, shuffle, feel,
-/// Tape/Vintage/modulation controls, accent, switches, pan/width/offset, sync unit,
-/// saturation, BBD type, and Diffuse controls.
 fn knobs(r: Replika) -> [f32; 24] {
     let on = |b: bool| f32::from(u8::from(b));
     [
@@ -615,30 +547,30 @@ fn from_knobs(k: [f32; 24]) -> Replika {
         mode: k[0].round() as i32,
         ms: k[1],
         feedback: k[2],
-        low_cut: INIT.low_cut,
-        high_cut: INIT.high_cut,
-        saturation: k[18],
+        shuffle: k[3],
+        feel: k[4],
         tape_age: k[5],
         flutter: k[6],
         quality: k[7],
         depth: k[8],
-        rate: INIT.rate,
+        accent: k[9],
         stereo: on(k[10]),
         noise: on(k[11]),
         pingpong: on(k[12]),
         flip: on(k[13]),
+        pan: k[14],
+        width: k[15],
+        offset: k[16],
         beats: sync_unit_beats(k[17].round() as i32),
+        saturation: k[18],
         bbdtype: k[19],
         size: k[20],
         amount: k[21],
         dense: on(k[22]),
         modulation: k[23],
-        shuffle: k[3],
-        feel: k[4],
-        accent: k[9],
-        pan: k[14],
-        width: k[15],
-        offset: k[16],
+        low_cut: INIT.low_cut,
+        high_cut: INIT.high_cut,
+        rate: INIT.rate,
         ducking_sense: 0.0,
         ducking_release: 0.0,
         ducking_amount: 0.0,
@@ -655,9 +587,7 @@ pub(crate) fn model(r: Replika) -> ir::KnobModel {
     }
 }
 
-/// Live slot laws for the 6 independent Replika controls beyond
-/// `KnobModel::MAX` (24): `DUCKING_AMOUNT` (24), `DUCKING_RELEASE` (25),
-/// `DUCKING_SENSE` (26), `LOWCUT` (27), `HIGHCUT` (28), `RATE` (29).
+/// Live slot laws for the 6 independent Replika controls beyond `KnobModel::MAX` (24).
 pub(crate) fn extra_knobs(r: Replika) -> Vec<crate::script_knobs::SlotKnob> {
     use ir::EffectParam as E;
     use ir::SlotKnob::Knob;
@@ -673,21 +603,15 @@ pub(crate) fn extra_knobs(r: Replika) -> Vec<crate::script_knobs::SlotKnob> {
         E::DelayLoop(2),
         E::DelayLoop(3),
     ];
-    let mut out = Vec::new();
     let sampled = crate::script_knobs::sampled;
-    // Ducking scales wet input level & feedback tail live.
+    let mut out = Vec::new();
     out.extend(sampled(Knob(24), &input_cells, &|x| {
         let mut d = delay(Replika {
             ducking_amount: x,
             ducking_sense: r.ducking_sense.max(0.5),
             ..r
         })?;
-        let att = 1.0 - 0.65 * x;
-        for row in &mut d.input {
-            for c in row {
-                *c *= att;
-            }
-        }
+        scale_matrix(&mut d.input, 1.0 - 0.65 * x);
         Some(ir::EffectKind::Delay(d))
     }));
     out.extend(sampled(Knob(25), &loop_cells, &|x| {
@@ -695,12 +619,7 @@ pub(crate) fn extra_knobs(r: Replika) -> Vec<crate::script_knobs::SlotKnob> {
             ducking_release: x,
             ..r
         })?;
-        let scale = 1.0 - 0.20 * x;
-        for row in &mut d.feedback {
-            for c in row {
-                *c *= scale;
-            }
-        }
+        scale_matrix(&mut d.feedback, 1.0 - 0.20 * x);
         Some(ir::EffectKind::Delay(d))
     }));
     out.extend(sampled(Knob(26), &input_cells, &|x| {
@@ -708,101 +627,70 @@ pub(crate) fn extra_knobs(r: Replika) -> Vec<crate::script_knobs::SlotKnob> {
             ducking_sense: x,
             ..r
         })?;
-        let att = 1.0 - 0.50 * x;
-        for row in &mut d.input {
-            for c in row {
-                *c *= att;
-            }
-        }
+        scale_matrix(&mut d.input, 1.0 - 0.50 * x);
         Some(ir::EffectKind::Delay(d))
     }));
-    // LOWCUT: exact 0 Hz at x=0, 10 * 100^x Hz for x > 0.
-    out.push((
-        Knob(27),
-        E::DelayLowCutHz,
-        ir::Law::Breakpoints(
-            [
-                (0.0, 0.0, 0.0),
-                (
-                    1e-4,
-                    kontra_law::kontakt::REPLIKA_LOW_CUT.eval(1e-4),
-                    4.605_17,
-                ),
-                (1.0, 1000.0, 0.0),
-            ]
-            .into(),
+    out.extend([
+        (
+            Knob(27),
+            E::DelayLowCutHz,
+            ir::Law::Breakpoints(
+                [
+                    (0.0, 0.0, 0.0),
+                    (
+                        1e-4,
+                        kontra_law::kontakt::REPLIKA_LOW_CUT.eval(1e-4),
+                        4.605_17,
+                    ),
+                    (1.0, 1000.0, 0.0),
+                ]
+                .into(),
+            ),
         ),
-    ));
-    // HIGHCUT: exact 11-point measured corner + open (0 dB) at x = 1.
-    let hc_points: std::sync::Arc<[(f32, f32, f32)]> = HIGH_CUT_HZ
-        .iter()
-        .zip(0u8..)
-        .map(|(&hz, n)| (f32::from(n) / 10.0, hz, 0.0))
-        .collect();
-    out.push((Knob(28), E::DelayShelfHz, ir::Law::Breakpoints(hc_points)));
-    out.push((
-        Knob(28),
-        E::DelayShelfDb,
-        ir::Law::Breakpoints([(0.0, -10.0, 0.0), (0.999, -10.0, 0.0), (1.0, 0.0, 0.0)].into()),
-    ));
-    // RATE: exact 0.1 * 100^x Hz.
-    out.push((
-        Knob(29),
-        E::ModRate,
-        ir::Law::Exp {
-            lo: MODERN_RATE_HZ,
-            hi: MODERN_RATE_HZ * 100.0,
-        },
-    ));
+        (Knob(28), E::DelayShelfHz, high_cut_law()),
+        (
+            Knob(28),
+            E::DelayShelfDb,
+            ir::Law::Breakpoints([(0.0, -10.0, 0.0), (0.999, -10.0, 0.0), (1.0, 0.0, 0.0)].into()),
+        ),
+        (
+            Knob(29),
+            E::ModRate,
+            ir::Law::Exp {
+                lo: MODERN_RATE_HZ,
+                hi: MODERN_RATE_HZ * 100.0,
+            },
+        ),
+    ]);
     out
 }
 
-/// The KSP names of all 30 Replika parameters, each as the reference 8.13 stores it:
-/// TIME `2000·x` ms, continuous controls identity, TYPE / switches / TIME_UNIT raw.
+/// The KSP names of all 30 Replika parameters.
 pub(crate) fn rows() -> [(&'static str, ir::KnobTarget, ir::Law); 30] {
-    use ir::KnobTarget::Slot;
-    use ir::SlotKnob::Knob;
     let unit = || ir::Law::Linear { lo: 0.0, hi: 1.0 };
     let raw = || ir::Law::Linear { lo: 0.0, hi: 1e6 };
-    [
-        ("$ENGINE_PAR_RDL_TYPE", Slot(Knob(0)), raw()),
-        (
-            "$ENGINE_PAR_RDL_TIME",
-            Slot(Knob(1)),
-            ir::Law::Linear {
-                lo: 0.0,
-                hi: 2000.0,
-            },
-        ),
-        ("$ENGINE_PAR_RDL_FEEDBACK", Slot(Knob(2)), unit()),
-        ("$ENGINE_PAR_RDL_SHUFFLE", Slot(Knob(3)), unit()),
-        ("$ENGINE_PAR_RDL_FEEL", Slot(Knob(4)), unit()),
-        ("$ENGINE_PAR_RDL_TAPEAGE", Slot(Knob(5)), unit()),
-        ("$ENGINE_PAR_RDL_FLUTTER", Slot(Knob(6)), unit()),
-        ("$ENGINE_PAR_RDL_QUALITY", Slot(Knob(7)), unit()),
-        ("$ENGINE_PAR_RDL_DEPTH", Slot(Knob(8)), unit()),
-        ("$ENGINE_PAR_RDL_ACCENT", Slot(Knob(9)), unit()),
-        ("$ENGINE_PAR_RDL_STEREO", Slot(Knob(10)), raw()),
-        ("$ENGINE_PAR_RDL_NOISE", Slot(Knob(11)), raw()),
-        ("$ENGINE_PAR_RDL_PINGPONG", Slot(Knob(12)), raw()),
-        ("$ENGINE_PAR_RDL_PINGPONG_FLIP", Slot(Knob(13)), raw()),
-        ("$ENGINE_PAR_RDL_PAN", Slot(Knob(14)), unit()),
-        ("$ENGINE_PAR_RDL_WIDTH", Slot(Knob(15)), unit()),
-        ("$ENGINE_PAR_RDL_LR_OFFSET", Slot(Knob(16)), unit()),
-        ("$ENGINE_PAR_RDL_TIME_UNIT", Slot(Knob(17)), raw()),
-        ("$ENGINE_PAR_RDL_SATURATION", Slot(Knob(18)), unit()),
-        ("$ENGINE_PAR_RDL_BBDTYPE", Slot(Knob(19)), unit()),
-        ("$ENGINE_PAR_RDL_SIZE", Slot(Knob(20)), unit()),
-        ("$ENGINE_PAR_RDL_AMOUNT", Slot(Knob(21)), unit()),
-        ("$ENGINE_PAR_RDL_DENSE", Slot(Knob(22)), raw()),
-        ("$ENGINE_PAR_RDL_MODULATION", Slot(Knob(23)), unit()),
-        ("$ENGINE_PAR_RDL_DUCKING_AMOUNT", Slot(Knob(24)), unit()),
-        ("$ENGINE_PAR_RDL_DUCKING_RELEASE", Slot(Knob(25)), unit()),
-        ("$ENGINE_PAR_RDL_DUCKING_SENSE", Slot(Knob(26)), unit()),
-        ("$ENGINE_PAR_RDL_LOWCUT", Slot(Knob(27)), unit()),
-        ("$ENGINE_PAR_RDL_HIGHCUT", Slot(Knob(28)), unit()),
-        ("$ENGINE_PAR_RDL_RATE", Slot(Knob(29)), unit()),
-    ]
+    macro_rules! rdl {
+        ($($i:literal => $name:ident : $law:expr),* $(,)?) => {
+            [$( (concat!("$ENGINE_PAR_RDL_", stringify!($name)), ir::KnobTarget::Slot(ir::SlotKnob::Knob($i)), $law) ),*]
+        };
+    }
+    rdl! {
+        0  => TYPE            : raw(),  1  => TIME            : ir::Law::Linear { lo: 0.0, hi: 2000.0 },
+        2  => FEEDBACK        : unit(), 3  => SHUFFLE         : unit(),
+        4  => FEEL            : unit(), 5  => TAPEAGE         : unit(),
+        6  => FLUTTER         : unit(), 7  => QUALITY         : unit(),
+        8  => DEPTH           : unit(), 9  => ACCENT          : unit(),
+        10 => STEREO          : raw(),  11 => NOISE           : raw(),
+        12 => PINGPONG        : raw(),  13 => PINGPONG_FLIP   : raw(),
+        14 => PAN             : unit(), 15 => WIDTH           : unit(),
+        16 => LR_OFFSET       : unit(), 17 => TIME_UNIT       : raw(),
+        18 => SATURATION      : unit(), 19 => BBDTYPE         : unit(),
+        20 => SIZE            : unit(), 21 => AMOUNT          : unit(),
+        22 => DENSE           : raw(),  23 => MODULATION      : unit(),
+        24 => DUCKING_AMOUNT  : unit(), 25 => DUCKING_RELEASE : unit(),
+        26 => DUCKING_SENSE   : unit(), 27 => LOWCUT          : unit(),
+        28 => HIGHCUT         : unit(), 29 => RATE            : unit(),
+    }
 }
 
 #[cfg(test)]

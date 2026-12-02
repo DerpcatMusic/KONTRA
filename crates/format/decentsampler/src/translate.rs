@@ -12,8 +12,8 @@ use kontra_format::math::{clamp_midi, gain_to_db, parse_midi_note};
 use kontra_ir as ir;
 use roxmltree::Node;
 
-use crate::effects::{Assets, attr_bool, attr_f32, translate_effects};
-use crate::modulators::{TargetMap, translate_midi, translate_modulators};
+use crate::effects::{Assets, attr_bool, attr_f32, attr_parse, translate_effects};
+use crate::modulators::{ModCx, TargetMap};
 
 /// Shared inheritable settings (`<groups>` -> `<group>` -> `<sample>`).
 #[derive(Clone, Debug, PartialEq)]
@@ -72,6 +72,25 @@ enum SilencingMode {
     Normal,
 }
 
+const SEQ_MODES: &[(&str, SeqMode)] = &[
+    ("always", SeqMode::Always),
+    ("round_robin", SeqMode::RoundRobin),
+    ("random", SeqMode::Random),
+    ("true_random", SeqMode::Random),
+];
+
+const TRIGGERS: &[(&str, ir::Trigger)] = &[
+    ("attack", ir::Trigger::Attack),
+    ("release", ir::Trigger::Release),
+    ("first", ir::Trigger::First),
+    ("legato", ir::Trigger::Legato),
+];
+
+const SILENCING_MODES: &[(&str, SilencingMode)] = &[
+    ("normal", SilencingMode::Normal),
+    ("fast", SilencingMode::Fast),
+];
+
 /// Maps DecentSampler tag names to [`ir::VoiceGroup`] indices.
 #[derive(Default)]
 struct TagRegistry {
@@ -123,11 +142,8 @@ pub(crate) fn translate(
     };
     let mut tags = TagRegistry::default();
     let mut builder = InstrumentBuilder::new("");
-
-    let mut groups_nodes = Vec::new();
-    let mut effects_nodes = Vec::new();
-    let mut modulators_nodes = Vec::new();
-    let mut midi_nodes = Vec::new();
+    let (mut groups_nodes, mut effects_nodes, mut modulators_nodes, mut midi_nodes) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
 
     for child in root.children().filter(Node::is_element) {
         match child.tag_name().name() {
@@ -141,14 +157,12 @@ pub(crate) fn translate(
         }
     }
 
-    // Global effects
     for fx_node in effects_nodes {
         for effect in translate_effects(fx_node, &mut assets, &mut notes) {
             builder = builder.add_insert(effect);
         }
     }
 
-    // Groups & samples
     let mut xml_group_map: Vec<Vec<usize>> = Vec::new();
     let single_groups = groups_nodes.len() == 1;
     for groups_node in groups_nodes {
@@ -169,7 +183,7 @@ pub(crate) fn translate(
         let inferred_group_seq_len = group_children
             .iter()
             .filter(|n| n.has_tag_name("group"))
-            .filter_map(|n| attr_u8(*n, "seqPosition"))
+            .filter_map(|n| attr_parse::<u8>(*n, "seqPosition"))
             .max()
             .unwrap_or(1);
 
@@ -195,32 +209,25 @@ pub(crate) fn translate(
         }
     }
 
-    // Modulators & MIDI CC bindings
+    // Modulators & MIDI CC bindings (move out global inserts to avoid double-borrowing `builder`).
     let mut target_map = TargetMap {
         group_indices: &xml_group_map,
         tag_ids: &tags.index,
         promoted_filters: HashMap::new(),
     };
     {
-        // Temporarily move out global inserts to avoid double-borrowing `builder`.
         let mut global_inserts = std::mem::take(builder.inserts_mut());
+        let mut cx = ModCx {
+            groups: builder.groups_mut(),
+            global_inserts: &mut global_inserts,
+            targets: &mut target_map,
+            notes: &mut notes,
+        };
         for mod_node in modulators_nodes {
-            translate_modulators(
-                mod_node,
-                builder.groups_mut(),
-                &mut global_inserts,
-                &mut target_map,
-                &mut notes,
-            );
+            cx.translate_modulators(mod_node);
         }
         for midi_node in midi_nodes {
-            translate_midi(
-                midi_node,
-                builder.groups_mut(),
-                &mut global_inserts,
-                &mut target_map,
-                &mut notes,
-            );
+            cx.translate_midi(midi_node);
         }
         *builder.inserts_mut() = global_inserts;
     }
@@ -250,11 +257,7 @@ fn parse_tags_section(node: Node<'_, '_>, tags: &mut TagRegistry, notes: &mut No
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if let Some(poly) = child
-                .attribute("polyphony")
-                .and_then(|s| s.trim().parse::<u16>().ok())
-                .filter(|&v| v > 0)
-            {
+            if let Some(poly) = attr_parse::<u16>(child, "polyphony").filter(|&v| v > 0) {
                 tags.set_polyphony(name, poly);
             } else {
                 tags.intern(name);
@@ -300,12 +303,12 @@ fn translate_group(
 
     let inferred_sample_seq_len = sample_nodes
         .iter()
-        .filter_map(|n| attr_u8(*n, "seqPosition"))
+        .filter_map(|n| attr_parse::<u8>(*n, "seqPosition"))
         .max()
         .unwrap_or(1);
 
-    let mut primary_zones: Vec<ir::Zone> = Vec::new();
-    let mut split_groups: Vec<(Inherited, ir::Zone)> = Vec::new();
+    let mut primary_zones = Vec::new();
+    let mut split_groups = Vec::new();
 
     for sample_node in sample_nodes {
         let Some(raw_path) = sample_node.attribute("path").map(str::trim) else {
@@ -330,22 +333,14 @@ fn translate_group(
             .attribute("rootNote")
             .and_then(parse_midi_note)
             .unwrap_or(if lo_note == hi_note { lo_note } else { 60 });
-        let lo_vel = sample_node
-            .attribute("loVel")
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .map_or(1, clamp_midi);
-        let hi_vel = sample_node
-            .attribute("hiVel")
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .map_or(127, clamp_midi);
-
-        let start = attr_u64(sample_node, "start")
+        let lo_vel = attr_parse::<i32>(sample_node, "loVel").map_or(1, clamp_midi);
+        let hi_vel = attr_parse::<i32>(sample_node, "hiVel").map_or(127, clamp_midi);
+        let start = attr_parse::<u64>(sample_node, "start")
             .unwrap_or(0)
             .min(total_frames);
-        let end = attr_u64(sample_node, "end")
+        let end = attr_parse::<u64>(sample_node, "end")
             .unwrap_or(total_frames)
             .min(total_frames);
-
         let zone_vol = sample_node
             .attribute("volume")
             .and_then(parse_volume_db)
@@ -363,16 +358,15 @@ fn translate_group(
             .range(start, end);
 
         if attr_bool(sample_node, "loopEnabled").unwrap_or(false) {
-            let crossfade = attr_u64(sample_node, "loopCrossfade").unwrap_or(0);
-            let explicit_start = attr_u64(sample_node, "loopStart");
-            let explicit_end = attr_u64(sample_node, "loopEnd");
+            let crossfade = attr_parse::<u64>(sample_node, "loopCrossfade").unwrap_or(0);
+            let explicit_start = attr_parse::<u64>(sample_node, "loopStart");
+            let explicit_end = attr_parse::<u64>(sample_node, "loopEnd");
             if explicit_start.is_none() && explicit_end.is_none() && !embedded_loops.is_empty() {
                 let loops = embedded_loops
                     .iter()
-                    .map(|l| {
-                        let mut ir_loop = l.to_ir_loop(false);
-                        ir_loop.crossfade = crossfade;
-                        ir_loop
+                    .map(|l| ir::Loop {
+                        crossfade,
+                        ..l.to_ir_loop(false)
                     })
                     .collect();
                 zone_builder = zone_builder.loops(loops);
@@ -391,12 +385,10 @@ fn translate_group(
         }
 
         let zone = zone_builder.build();
-
-        // Check if this sample overrides any group-level IR properties.
         let mut sample_group_cfg = group_cfg.clone();
         let has_override = apply_sample_group_overrides(&mut sample_group_cfg, sample_node, notes);
-        if attr_u8(sample_node, "seqPosition").is_some()
-            && attr_u8(sample_node, "seqLength").is_none()
+        if attr_parse::<u8>(sample_node, "seqPosition").is_some()
+            && attr_parse::<u8>(sample_node, "seqLength").is_none()
             && group_seq_length.is_none()
         {
             sample_group_cfg.seq_length = Some(inferred_sample_seq_len);
@@ -420,12 +412,10 @@ fn translate_group(
         );
         emitted_indices.push(builder.push_group(ir_group));
     }
-
     for (cfg, zone) in split_groups {
         let ir_group = build_ir_group(&group_name, &cfg, &group_effects, vec![zone], tags, notes);
         emitted_indices.push(builder.push_group(ir_group));
     }
-
     emitted_indices
 }
 
@@ -456,22 +446,21 @@ fn build_ir_group(
         .or_else(|| cfg.seq_position.map(|_| SeqMode::RoundRobin));
     if let Some(mode) = effective_seq_mode
         && mode != SeqMode::Always
+        && let length = cfg.seq_length.unwrap_or(1)
+        && length > 1
     {
-        let length = cfg.seq_length.unwrap_or(1);
-        if length > 1 {
-            let pos = cfg.seq_position.unwrap_or(1).saturating_sub(1);
-            gb = gb.add_start_rule(
-                ir::Join::And,
-                ir::StartRule::RoundRobin {
-                    scope: ir::RrScope::Global,
-                    position: pos,
-                    length,
-                    random: mode == SeqMode::Random,
-                    no_repeat: mode == SeqMode::Random,
-                    release_redraws: false,
-                },
-            );
-        }
+        let pos = cfg.seq_position.unwrap_or(1).saturating_sub(1);
+        gb = gb.add_start_rule(
+            ir::Join::And,
+            ir::StartRule::RoundRobin {
+                scope: ir::RrScope::Global,
+                position: pos,
+                length,
+                random: mode == SeqMode::Random,
+                no_repeat: mode == SeqMode::Random,
+                release_redraws: false,
+            },
+        );
     }
 
     // Voice-group tags and choke rules.
@@ -484,8 +473,7 @@ fn build_ir_group(
         }
     }
     if let Some(first_choke) = cfg.silenced_by_tags.first() {
-        let choke_idx = tags.intern(first_choke);
-        gb = gb.off_by(Some(choke_idx));
+        gb = gb.off_by(Some(tags.intern(first_choke)));
         if cfg.silenced_by_tags.len() > 1 {
             notes.add(
                 ir::Impact::Audible,
@@ -498,7 +486,6 @@ fn build_ir_group(
     for zone in zones {
         gb = gb.add_zone(zone);
     }
-
     gb.build()
 }
 
@@ -525,92 +512,58 @@ fn apply_inherited(cfg: &mut Inherited, node: Node<'_, '_>, notes: &mut Notes) {
     apply_sample_group_overrides(cfg, node, notes);
 }
 
-/// Applies attributes that live on [`ir::Group`] (valid on `<groups>`, `<group>`, or `<sample>`).
-/// Returns `true` if any such attribute was present on `node`.
+/// Declaratively applies group-level XML attributes onto `cfg`, returning `true` if any matched.
 fn apply_sample_group_overrides(
     cfg: &mut Inherited,
     node: Node<'_, '_>,
     notes: &mut Notes,
 ) -> bool {
     let mut touched = false;
-    if let Some(v) = attr_f32(node, "attack") {
-        cfg.attack = v.max(0.0);
-        touched = true;
+    macro_rules! set_opt {
+        ($expr:expr => |$v:ident| $body:expr) => {
+            if let Some($v) = $expr {
+                $body;
+                touched = true;
+            }
+        };
     }
-    if let Some(v) = attr_f32(node, "decay") {
-        cfg.decay = v.max(0.0);
-        touched = true;
+    macro_rules! set_enum {
+        ($attr:literal, $table:expr => |$v:ident| $body:expr) => {
+            if let Some(raw) = node.attribute($attr) {
+                touched = true;
+                let key = raw.trim().to_ascii_lowercase();
+                if let Some($v) = $table.iter().find_map(|&(k, v)| (k == key).then_some(v)) {
+                    $body;
+                } else {
+                    notes.add(ir::Impact::Audible, $attr, &key);
+                }
+            }
+        };
     }
-    if let Some(v) = attr_f32(node, "sustain") {
-        cfg.sustain = v.clamp(0.0, 1.0);
-        touched = true;
-    }
-    if let Some(v) = attr_f32(node, "release") {
-        cfg.release = v.max(0.0);
-        touched = true;
-    }
-    if let Some(v) = attr_f32(node, "ampVelTrack") {
-        cfg.amp_vel_track = v.clamp(-1.0, 1.0);
-        touched = true;
-    }
-    if let Some(v) = attr_f64(node, "pitchKeyTrack") {
-        cfg.pitch_key_track = v;
-        touched = true;
-    }
-    if let Some(raw) = node.attribute("seqMode") {
-        touched = true;
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "always" => cfg.seq_mode = Some(SeqMode::Always),
-            "round_robin" => cfg.seq_mode = Some(SeqMode::RoundRobin),
-            "random" | "true_random" => cfg.seq_mode = Some(SeqMode::Random),
-            other => notes.add(ir::Impact::Audible, "seqMode", other),
-        }
-    }
-    if let Some(v) = attr_u8(node, "seqLength") {
-        cfg.seq_length = Some(v);
-        touched = true;
-    }
-    if let Some(v) = attr_u8(node, "seqPosition") {
-        cfg.seq_position = Some(v);
-        touched = true;
-    }
-    if let Some(raw) = node.attribute("trigger") {
-        touched = true;
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "attack" => cfg.trigger = ir::Trigger::Attack,
-            "release" => cfg.trigger = ir::Trigger::Release,
-            "first" => cfg.trigger = ir::Trigger::First,
-            "legato" => cfg.trigger = ir::Trigger::Legato,
-            other => notes.add(ir::Impact::Audible, "trigger", other),
-        }
-    }
-    if let Some(raw) = node.attribute("silencingMode") {
-        touched = true;
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "normal" => cfg.silencing_mode = SilencingMode::Normal,
-            "fast" => cfg.silencing_mode = SilencingMode::Fast,
-            other => notes.add(ir::Impact::Audible, "silencingMode", other),
-        }
-    }
-    if let Some(raw) = node.attribute("tags") {
-        touched = true;
-        cfg.tags = split_tags(raw);
-    }
-    if let Some(raw) = node.attribute("silencedByTags") {
-        touched = true;
-        cfg.silenced_by_tags = split_tags(raw);
-    }
+
+    set_opt!(attr_f32(node, "attack") => |v| cfg.attack = v.max(0.0));
+    set_opt!(attr_f32(node, "decay") => |v| cfg.decay = v.max(0.0));
+    set_opt!(attr_f32(node, "sustain") => |v| cfg.sustain = v.clamp(0.0, 1.0));
+    set_opt!(attr_f32(node, "release") => |v| cfg.release = v.max(0.0));
+    set_opt!(attr_f32(node, "ampVelTrack") => |v| cfg.amp_vel_track = v.clamp(-1.0, 1.0));
+    set_opt!(attr_f64(node, "pitchKeyTrack") => |v| cfg.pitch_key_track = v);
+    set_opt!(attr_parse::<u8>(node, "seqLength") => |v| cfg.seq_length = Some(v));
+    set_opt!(attr_parse::<u8>(node, "seqPosition") => |v| cfg.seq_position = Some(v));
+    set_opt!(node.attribute("tags") => |raw| cfg.tags = split_tags(raw));
+    set_opt!(node.attribute("silencedByTags") => |raw| cfg.silenced_by_tags = split_tags(raw));
+
+    set_enum!("seqMode", SEQ_MODES => |v| cfg.seq_mode = Some(v));
+    set_enum!("trigger", TRIGGERS => |v| cfg.trigger = v);
+    set_enum!("silencingMode", SILENCING_MODES => |v| cfg.silencing_mode = v);
     touched
 }
 
 /// Parses DecentSampler volume: `"0dB"`, `"-6 dB"`, or linear gain (`"0.5"` -> -6.02 dB).
 pub(crate) fn parse_volume_db(s: &str) -> Option<f32> {
     let trimmed = s.trim();
-    if let Some(prefix) = trimmed
-        .strip_suffix("dB")
-        .or_else(|| trimmed.strip_suffix("db"))
-        .or_else(|| trimmed.strip_suffix("DB"))
-        .or_else(|| trimmed.strip_suffix("Db"))
+    if let Some(prefix) = ["dB", "db", "DB", "Db"]
+        .iter()
+        .find_map(|sfx| trimmed.strip_suffix(sfx))
     {
         return prefix.trim().parse::<f32>().ok().filter(|v| v.is_finite());
     }
@@ -633,17 +586,5 @@ fn split_tags(raw: &str) -> Vec<String> {
 }
 
 fn attr_f64(node: Node<'_, '_>, name: &str) -> Option<f64> {
-    node.attribute(name)?
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite())
-}
-
-fn attr_u8(node: Node<'_, '_>, name: &str) -> Option<u8> {
-    node.attribute(name)?.trim().parse::<u8>().ok()
-}
-
-fn attr_u64(node: Node<'_, '_>, name: &str) -> Option<u64> {
-    node.attribute(name)?.trim().parse::<u64>().ok()
+    attr_parse::<f64>(node, name).filter(|v| v.is_finite())
 }

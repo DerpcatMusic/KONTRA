@@ -1,15 +1,9 @@
 //! The program's mixer as buses. Bus 0 is the main output; each layer and
 //! each aux is a strip of buses: its voices or sends enter the first, its
 //! inserts run in order, and its fader and pan sit on the last, which feeds
-//! the auxes a layer sends to (before or after the fader). An active
-//! EffectRack ends a bus: it feeds one bus per chain at the chain's gain,
-//! and the chains feed a bus where the rest of the inserts run. Every strip
-//! ends on the main output ahead of the program's own inserts, as an aux set
-//! `PreInsert` does. Of the effects, Gain, GainMatrix, TrackDelay (at 0),
-//! DigitalEq, Convolver, SampledReverb, ThreeBandShelves, DualDelay,
-//! Maximizer, SparkVerb, WaveShaper, DiodeClipper, Flanger and Phasor are
-//! carried (most by their [`models::UviModule`]); the rest pass their input
-//! and are reported (see `effects`).
+//! the auxes a layer sends to (before or after the fader).
+
+use std::collections::{BTreeSet, HashSet};
 
 use kontra_format::Notes;
 use kontra_ir as ir;
@@ -26,8 +20,7 @@ use super::{Library, Translator, db, flag, index_of, matrix, num, source_node};
 pub(super) type KnobMap = Vec<(String, u8)>;
 pub(super) type RoutedKnobs = (usize, Vec<(usize, usize)>);
 
-/// Where an insert's effect plays, for scripts that bypass it: a keygroup's
-/// voices (its slot), a bus's rack or the program's.
+/// Where an insert's effect plays, for scripts that bypass it.
 #[derive(Clone, Copy)]
 pub(super) enum Fx {
     Voice(roxmltree::NodeId, usize),
@@ -36,10 +29,15 @@ pub(super) enum Fx {
 }
 
 const PER_VOICE: [&str; 2] = ["Gain", "ThreeBandShelves"];
+const BUS_DIRECT_TAGS: [&str; 5] = [
+    "Gain",
+    "GainMatrix",
+    "TrackDelay",
+    "CombFilter",
+    "FeedbackMachine",
+];
 
-/// Whether `node` is an effect this module carries: in the program's
-/// inserts, a layer's, an aux's or a rack chain's, or a per-voice one in a
-/// keygroup's.
+/// Whether `node` is an effect this module carries.
 pub(super) fn carried(node: Node) -> bool {
     let Some(owner) = node
         .parent()
@@ -48,31 +46,19 @@ pub(super) fn carried(node: Node) -> bool {
     else {
         return false;
     };
-    let laid = owner.has_tag_name("Layer") || owner.has_tag_name("AuxEffect");
-    let kind = models::by_tag(node.tag_name().name()).is_some()
-        || [
-            "Gain",
-            "GainMatrix",
-            "TrackDelay",
-            "CombFilter",
-            "FeedbackMachine",
-        ]
-        .iter()
-        .any(|t| node.has_tag_name(*t))
-        || super::filters::on_bus(node);
     if owner.has_tag_name("Keygroup") {
         return PER_VOICE.iter().any(|t| node.has_tag_name(*t));
     }
-    let in_keygroup = node.ancestors().any(|a| a.has_tag_name("Keygroup"));
-    !in_keygroup
-        && ((laid && (kind || node.has_tag_name("EffectRack")))
-            || (owner.has_tag_name("Program") && kind))
+    let tag = node.tag_name().name();
+    let kind = models::by_tag(tag).is_some()
+        || BUS_DIRECT_TAGS.contains(&tag)
+        || super::filters::on_bus(node);
+    let laid = owner.has_tag_name("Layer") || owner.has_tag_name("AuxEffect");
+    !node.ancestors().any(|a| a.has_tag_name("Keygroup"))
+        && ((laid && (kind || tag == "EffectRack")) || (owner.has_tag_name("Program") && kind))
 }
 
-/// A keygroup's TriggerRule as a start rule: every oscillator (0), one per
-/// note in turn (1, "Cycle") or at random (2, "Random Cycle"). The names
-/// follow the keygroup's trigger parameters in UVIWorkstation's string table
-/// ([ref], before TriggerSync's "Immediate"/"Next Beat"/"Next Bar").
+/// A keygroup's TriggerRule as a start rule: 1 = Cycle, 2 = Random Cycle.
 pub(super) fn cycle(kg: Node) -> Option<(ir::Join, ir::StartRule)> {
     let random = match kg.attribute("TriggerRule")? {
         "1" => false,
@@ -82,18 +68,11 @@ pub(super) fn cycle(kg: Node) -> Option<(ir::Join, ir::StartRule)> {
     Some((ir::Join::And, ir::StartRule::Cycle { random }))
 }
 
-/// Latent for `node` on a program aux no open send reaches at load (by the
-/// name [`Translator::sends_of`] resolves: AO's Feedback aux, its sends off
-/// until a script turns one on), or for a connection from a bypassed
-/// modulator (it moves nothing until a script turns it on); else Audible.
+/// Latent for `node` on an unreachable program aux or from a bypassed modulator; else Audible.
 pub(super) fn impact(program: Node, node: Node) -> ir::Impact {
-    if super::source_node(program, node).is_some_and(|n| flag(n, "Bypass")) {
+    if source_node(program, node).is_some_and(|n| flag(n, "Bypass")) {
         return ir::Impact::Latent;
     }
-    let aux = node
-        .ancestors()
-        .filter(|a| a.has_tag_name("AuxEffect"))
-        .last();
     let open = |aux: Node| {
         program.descendants().any(|s| {
             s.has_tag_name("BusRouter")
@@ -104,7 +83,11 @@ pub(super) fn impact(program: Node, node: Node) -> ir::Impact {
                 && num(s, "Gain", 1.0).is_ok_and(|g| g > 0.0)
         })
     };
-    match aux {
+    match node
+        .ancestors()
+        .filter(|a| a.has_tag_name("AuxEffect"))
+        .last()
+    {
         Some(aux) if aux.parent().and_then(|p| p.parent()) == Some(program) && !open(aux) => {
             ir::Impact::Latent
         }
@@ -125,8 +108,7 @@ fn children<'a, 'input>(
 }
 
 impl<L: Library> Translator<'_, '_, L> {
-    /// Every bus, the program's inserts, and each layer's entry bus and each
-    /// layer's and aux's fader bus. Runs before the layers.
+    /// Every bus, the program's inserts, and each layer's and aux's strips.
     pub(super) fn buses(&mut self) -> Result<(), String> {
         let program = self.program;
         self.out.buses.push(ir::Bus::new("Main"));
@@ -148,7 +130,6 @@ impl<L: Library> Translator<'_, '_, L> {
         for aux in children(program, "Auxs", "AuxEffect") {
             let entry = self.push(aux);
             entries.push((aux, entry));
-            // A bypassed aux takes no sends.
             if flag(aux, "Bypass") {
                 continue;
             }
@@ -202,7 +183,6 @@ impl<L: Library> Translator<'_, '_, L> {
         Ok(slots)
     }
 
-    /// A new bus named for `owner`, off the main output.
     fn push(&mut self, owner: Node) -> usize {
         let name = owner
             .attribute("DisplayName")
@@ -212,6 +192,12 @@ impl<L: Library> Translator<'_, '_, L> {
         self.out.buses.len() - 1
     }
 
+    fn set_bus_db(&mut self, at: usize, volume_db: f32) {
+        if let Some(b) = self.out.buses.get_mut(at) {
+            b.volume_db = volume_db;
+        }
+    }
+
     /// `owner`'s gain and pan on its last bus `end`, which scripts move.
     fn strip(&mut self, owner: Node, end: usize) -> Result<(), String> {
         let (gain, pan) = (num(owner, "Gain", 1.0)?, num(owner, "Pan", 0.0)?);
@@ -219,7 +205,6 @@ impl<L: Library> Translator<'_, '_, L> {
         if let Some(b) = self.out.buses.get_mut(end) {
             b.volume_db = db(gain);
             b.to_main = true;
-            // A layer's pan is on its groups.
             if !owner.has_tag_name("Layer") {
                 b.pan = pan.clamp(-1.0, 1.0) as f32;
             }
@@ -234,128 +219,118 @@ impl<L: Library> Translator<'_, '_, L> {
                 self.routed_eq(node, at)?;
                 continue;
             }
-            let racked = node.has_tag_name("EffectRack") || node.has_tag_name("FeedbackMachine");
-            if !racked {
-                let insert = self
-                    .out
-                    .buses
-                    .get(at)
-                    .map(|b| u8::try_from(b.inserts.len()).map_err(|e| e.to_string()))
-                    .transpose()?;
-                let place = insert.and_then(|s| Some((bus_rack(at)?, s)));
-                let slot = self.slot(node, place)?;
-                if let (Some(b), Some(insert)) = (self.out.buses.get_mut(at), insert) {
-                    let present = slot.is_some();
-                    b.inserts.push(slot);
-                    if present {
-                        self.fx_of
-                            .insert(node.id(), Fx::Bus(at, usize::from(insert)));
-                        self.moves(node, at, insert)?;
-                    }
-                }
+            if node.has_tag_name("EffectRack") || node.has_tag_name("FeedbackMachine") {
+                at = self.lay_rack(node, at)?;
                 continue;
             }
-            // A FeedbackMachine's `Mix` is its wet share; its input is the rest.
-            let wet = if node.has_tag_name("FeedbackMachine") {
-                self.feedback_machine(node)?
-            } else {
-                1.0
-            };
-            let mut ends = Vec::new();
-            // A bypassed chain is built silent: a script may enable it.
-            for chain in children(node, "Chains", "AuxEffect") {
-                let entry = self.push(chain);
-                self.feed(at, entry, 1.0, false);
-                let end = self.lay(chain, entry)?;
-                self.bus_of.insert(chain.id(), end);
-                let gain = if flag(chain, "Bypass") {
-                    0.0
-                } else {
-                    num(chain, "Gain", 1.0)?
-                };
-                if let Some(b) = self.out.buses.get_mut(end) {
-                    b.volume_db = db(gain);
-                }
-                let pan = num(chain, "Pan", 0.0)?.clamp(-1.0, 1.0) as f32;
-                if pan != 0.0
-                    && let Some(b) = self.out.buses.get_mut(end)
-                {
-                    let kind = ir::EffectKind::Stereo { width: 0.5, pan };
-                    b.inserts.push(Some(effect(kind, 1.0, 0.0)));
-                }
-                ends.push(end);
-            }
-            // The chains' gains are their faders: scripts move them. The
-            // chains sum on a wet bus and the input passes on a dry one; the
-            // rack's Bypass (saved, or a script's) opens one and shuts the
-            // other, so a rack saved bypassed is built and can be switched on.
-            let input = at;
-            let wet_bus =
-                if node.has_tag_name("FeedbackMachine") && self.script_words.contains("Mix") {
-                    // Keep both shares present even at the endpoints. These gains
-                    // are separate from the wet/dry faders controlled by Bypass.
-                    let chains = self.rack_share(node, wet);
-                    let direct = self.rack_share(node, 1.0 - wet);
-                    let wet_bus = self.push(node);
-                    for end in ends {
-                        self.feed(end, chains, 1.0, true);
-                    }
-                    self.feed(input, direct, 1.0, false);
-                    self.feed(chains, wet_bus, 1.0, true);
-                    self.feed(direct, wet_bus, 1.0, true);
-                    self.rack_mix_of.insert(node.id(), (chains, direct));
-                    wet_bus
-                } else {
-                    let wet_bus = self.push(node);
-                    for end in ends {
-                        self.feed(end, wet_bus, wet, true);
-                    }
-                    if wet < 1.0 {
-                        self.feed(input, wet_bus, 1.0 - wet, false);
-                    }
-                    wet_bus
-                };
-            let dry_bus = self.push(node);
-            self.feed(input, dry_bus, 1.0, false);
-            at = self.push(node);
-            self.feed(wet_bus, at, 1.0, true);
-            self.feed(dry_bus, at, 1.0, true);
-            let bypassed = flag(node, "Bypass");
-            for (bus, open) in [(wet_bus, !bypassed), (dry_bus, bypassed)] {
-                if let Some(b) = self.out.buses.get_mut(bus) {
-                    b.volume_db = if open { 0.0 } else { SILENT };
+            let insert = self
+                .out
+                .buses
+                .get(at)
+                .map(|b| u8::try_from(b.inserts.len()).map_err(|e| e.to_string()))
+                .transpose()?;
+            let place = insert.and_then(|s| Some((bus_rack(at)?, s)));
+            let slot = self.slot(node, place)?;
+            if let (Some(b), Some(insert)) = (self.out.buses.get_mut(at), insert) {
+                let present = slot.is_some();
+                b.inserts.push(slot);
+                if present {
+                    self.fx_of
+                        .insert(node.id(), Fx::Bus(at, usize::from(insert)));
+                    self.moves(node, at, insert)?;
                 }
             }
-            self.bus_of.insert(node.id(), wet_bus);
-            self.dry_of.insert(node.id(), dry_bus);
         }
         Ok(at)
     }
 
-    /// A DigitalEq on bus `at` (one slot per four bands), its GainScale
-    /// connections as the bus's routes.
+    fn lay_rack(&mut self, node: Node, input: usize) -> Result<usize, String> {
+        let is_fb = node.has_tag_name("FeedbackMachine");
+        let wet = if is_fb {
+            self.feedback_machine(node)?
+        } else {
+            1.0
+        };
+        let mut ends = Vec::new();
+        for chain in children(node, "Chains", "AuxEffect") {
+            let entry = self.push(chain);
+            self.feed(input, entry, 1.0, false);
+            let end = self.lay(chain, entry)?;
+            self.bus_of.insert(chain.id(), end);
+            let gain = if flag(chain, "Bypass") {
+                0.0
+            } else {
+                num(chain, "Gain", 1.0)?
+            };
+            self.set_bus_db(end, db(gain));
+            let pan = num(chain, "Pan", 0.0)?.clamp(-1.0, 1.0) as f32;
+            if pan != 0.0
+                && let Some(b) = self.out.buses.get_mut(end)
+            {
+                b.inserts.push(Some(effect(
+                    ir::EffectKind::Stereo { width: 0.5, pan },
+                    1.0,
+                    0.0,
+                )));
+            }
+            ends.push(end);
+        }
+        let wet_bus = if is_fb && self.script_words.contains("Mix") {
+            let chains = self.rack_share(node, wet);
+            let direct = self.rack_share(node, 1.0 - wet);
+            let wet_bus = self.push(node);
+            ends.into_iter()
+                .for_each(|end| self.feed(end, chains, 1.0, true));
+            self.feed(input, direct, 1.0, false);
+            self.feed(chains, wet_bus, 1.0, true);
+            self.feed(direct, wet_bus, 1.0, true);
+            self.rack_mix_of.insert(node.id(), (chains, direct));
+            wet_bus
+        } else {
+            let wet_bus = self.push(node);
+            ends.into_iter()
+                .for_each(|end| self.feed(end, wet_bus, wet, true));
+            if wet < 1.0 {
+                self.feed(input, wet_bus, 1.0 - wet, false);
+            }
+            wet_bus
+        };
+        let dry_bus = self.push(node);
+        self.feed(input, dry_bus, 1.0, false);
+        let out = self.push(node);
+        self.feed(wet_bus, out, 1.0, true);
+        self.feed(dry_bus, out, 1.0, true);
+        let bypassed = flag(node, "Bypass");
+        self.set_bus_db(wet_bus, if bypassed { SILENT } else { 0.0 });
+        self.set_bus_db(dry_bus, if bypassed { 0.0 } else { SILENT });
+        self.bus_of.insert(node.id(), wet_bus);
+        self.dry_of.insert(node.id(), dry_bus);
+        Ok(out)
+    }
+
+    /// A DigitalEq on bus `at` (one slot per four bands), with GainScale routes.
     fn routed_eq(&mut self, node: Node, at: usize) -> Result<(), String> {
         let bands = digital_eq(node, &mut self.notes)?;
         let program = self.program;
-        if let Some(b) = self.out.buses.get_mut(at) {
-            let insert = u8::try_from(b.inserts.len()).map_err(|e| e.to_string())?;
-            // GainScale routes carry u8 insert addresses.
-            u8::try_from(b.inserts.len() + bands.effects.len() - 1).map_err(|e| e.to_string())?;
-            b.inserts.extend(bands.effects.iter().cloned().map(Some));
-            for c in gain_scale(program, node, &bands, insert, b) {
-                self.carried.insert(c.id());
-            }
-            let rack = bus_rack(at);
-            let slots: Vec<_> = (0..bands.effects.len())
-                .filter_map(|chunk| {
-                    let slot = usize::from(insert) + chunk;
-                    let place = rack.zip(u8::try_from(slot).ok());
-                    Some((slot, self.knobs(node, chunk, place)?))
-                })
-                .collect();
-            if !slots.is_empty() {
-                self.routed_knobs.insert(node.id(), (at, slots));
-            }
+        let Some(b) = self.out.buses.get_mut(at) else {
+            return Ok(());
+        };
+        let insert = u8::try_from(b.inserts.len()).map_err(|e| e.to_string())?;
+        u8::try_from(b.inserts.len() + bands.effects.len() - 1).map_err(|e| e.to_string())?;
+        b.inserts.extend(bands.effects.iter().cloned().map(Some));
+        for c in gain_scale(program, node, &bands, insert, b) {
+            self.carried.insert(c.id());
+        }
+        let rack = bus_rack(at);
+        let slots: Vec<_> = (0..bands.effects.len())
+            .filter_map(|chunk| {
+                let slot = usize::from(insert) + chunk;
+                let place = rack.zip(u8::try_from(slot).ok());
+                Some((slot, self.knobs(node, chunk, place)?))
+            })
+            .collect();
+        if !slots.is_empty() {
+            self.routed_knobs.insert(node.id(), (at, slots));
         }
         Ok(())
     }
@@ -389,10 +364,10 @@ impl<L: Library> Translator<'_, '_, L> {
                 .attribute("Destination")
                 .and_then(|d| d.rsplit('/').next())
                 .unwrap_or_default();
-            let found = auxes
+            if let Some(&(_, to)) = auxes
                 .iter()
-                .find(|(n, _)| n.attribute("Name") == Some(target) && !flag(*n, "Bypass"));
-            if let Some(&(_, to)) = found {
+                .find(|(n, _)| n.attribute("Name") == Some(target) && !flag(*n, "Bypass"))
+            {
                 let (level, factors) = self.send_level(send, from)?;
                 self.feed(from, to, level, !flag(send, "PreFader"));
                 self.move_send(from, factors);
@@ -401,43 +376,32 @@ impl<L: Library> Translator<'_, '_, L> {
         Ok(())
     }
 
-    /// A send's saved level and the live factors its `Gain` connections
-    /// scale it by: the parameter is multiplicative (BusRouter's ctor
-    /// [ref] gives it a MultiplicativeParameterModulation, vtable
-    /// [ref]: the law at [ref]). A macro folds in at its value;
-    /// a source no bus reads (an LFO, an envelope) stays reported.
+    /// A send's saved level and the live multiplicative factors scaling its `Gain`.
     fn send_level(&mut self, send: Node, from: usize) -> Result<(f64, Vec<ir::Factor>), String> {
         let program = self.program;
         let mut level = num(send, "Gain", 1.0)?;
         let mut factors = Vec::new();
-        // The sending bus's oscillators; a bus has no voice, so each runs free.
         let mut lfos = self
             .out
             .buses
             .get_mut(from)
             .map(|b| std::mem::take(&mut b.lfos))
             .unwrap_or_default();
-        let gains = matrix::children(send).filter(|c| c.attribute("Destination") == Some("Gain"));
-        for c in gains {
+        for c in matrix::children(send).filter(|c| c.attribute("Destination") == Some("Gain")) {
             let Some(f) = matrix::factor(program, c, Some(&mut lfos)) else {
                 continue;
             };
-            match f.input.source {
-                ir::Source::Constant => {
-                    let held = source_node(program, c)
-                        .is_some_and(|n| n.has_tag_name("ConstantModulation"));
-                    if !held {
-                        continue;
-                    }
-                    level *= f64::from(f.at(f.input.apply(1.0)));
+            if f.input.source == ir::Source::Constant {
+                if !source_node(program, c).is_some_and(|n| n.has_tag_name("ConstantModulation")) {
+                    continue;
                 }
-                _ => factors.push(f),
+                level *= f64::from(f.at(f.input.apply(1.0)));
+            } else {
+                factors.push(f);
             }
             self.carried.insert(c.id());
         }
-        for l in &mut lfos {
-            l.clock = ir::Clock::Free;
-        }
+        lfos.iter_mut().for_each(|l| l.clock = ir::Clock::Free);
         if let Some(b) = self.out.buses.get_mut(from) {
             b.lfos = lfos;
         }
@@ -452,18 +416,16 @@ impl<L: Library> Translator<'_, '_, L> {
         let Ok(send) = u8::try_from(b.sends.len().saturating_sub(1)) else {
             return;
         };
-        let term = ir::Term {
-            input: ir::Transfer {
-                source: ir::Source::Constant,
-                table: Vec::new(),
-                ..Default::default()
-            },
-            amount: 1.0,
-            factors,
-        };
         let blend = ir::Blend {
             base: 0.0,
-            terms: vec![term],
+            terms: vec![ir::Term {
+                input: ir::Transfer {
+                    source: ir::Source::Constant,
+                    ..Default::default()
+                },
+                amount: 1.0,
+                factors,
+            }],
         };
         let source = ir::Source::Blend(index_of(&mut b.blends, blend));
         b.mods.push(ir::ModRoute::new(
@@ -473,9 +435,6 @@ impl<L: Library> Translator<'_, '_, L> {
         ));
     }
 
-    /// One insert as a slot; one not carried is empty (its input passes).
-    /// `node`'s effect, built bypassed when it is saved so: a script may
-    /// switch it on.
     fn slot(
         &mut self,
         node: Node,
@@ -491,9 +450,7 @@ impl<L: Library> Translator<'_, '_, L> {
         Ok(built)
     }
 
-    /// Registers a slot's [`ir::KnobModel`] (evaluating the exact same Rust
-    /// [`models::UviModule`] used at load time) and returns its shared
-    /// attribute-name-to-knob-index map for Lua scripts.
+    /// Registers a slot's [`ir::KnobModel`] and returns its shared attribute map for Lua.
     fn knobs(
         &mut self,
         node: Node,
@@ -513,58 +470,66 @@ impl<L: Library> Translator<'_, '_, L> {
             return None;
         }
         self.out.slot_models.push((rack, slot, model));
-        if let Some(existing) = self.knob_sets.iter().position(|s| s == &out) {
-            Some(existing)
-        } else {
-            self.knob_sets.push(out);
-            Some(self.knob_sets.len() - 1)
-        }
+        Some(
+            self.knob_sets
+                .iter()
+                .position(|s| s == &out)
+                .unwrap_or_else(|| {
+                    self.knob_sets.push(out);
+                    self.knob_sets.len() - 1
+                }),
+        )
     }
 
     fn built(&mut self, node: Node) -> Result<Option<ir::Effect>, String> {
-        Ok(if node.has_tag_name("Gain") {
-            let kind = ir::EffectKind::Gain(num(node, "Volume", 1.0)? as f32);
-            Some(effect(kind, 1.0, 0.0))
-        } else if node.has_tag_name("DigitalEq") {
-            // Off a bus a slot holds one EQ: its first four bands.
-            let bands = digital_eq(node, &mut self.notes)?;
-            if bands.effects.len() > 1 {
-                self.notes
-                    .add(ir::Impact::Audible, "DigitalEq band past the fourth", "");
+        Ok(match node.tag_name().name() {
+            "Gain" => Some(effect(
+                ir::EffectKind::Gain(num(node, "Volume", 1.0)? as f32),
+                1.0,
+                0.0,
+            )),
+            "DigitalEq" => {
+                let bands = digital_eq(node, &mut self.notes)?;
+                if bands.effects.len() > 1 {
+                    self.notes
+                        .add(ir::Impact::Audible, "DigitalEq band past the fourth", "");
+                }
+                bands.effects.into_iter().next()
             }
-            bands.effects.into_iter().next()
-        } else if node.has_tag_name("TrackDelay") {
-            // A track delay at 0 (every one in VWinds) passes its input.
-            if num(node, "DelayTime", 0.0)? != 0.0 {
-                self.notes.add(ir::Impact::Audible, "TrackDelay time", "");
+            "TrackDelay" => {
+                if num(node, "DelayTime", 0.0)? != 0.0 {
+                    self.notes.add(ir::Impact::Audible, "TrackDelay time", "");
+                }
+                None
             }
-            None
-        } else if node.has_tag_name("GainMatrix") {
-            Some(matrix(node, &mut self.notes)?)
-        } else if let Some(e) = inserts::bus_effect(node, &mut self.notes)? {
-            Some(e)
-        } else if node.has_tag_name("XpanderFilter") {
-            // Off a bus ladder (`bus_effect`'s) it is not carried.
-            None
-        } else if node.has_tag_name("Convolver") || node.has_tag_name("SampledReverb") {
-            let raw = node.has_tag_name("SampledReverb") && !flag(node, "NormalizePower");
-            let wet = num(node, "Wet", 1.0)? as f32 * if raw { RAW_WET } else { 1.0 };
-            let dry = num(node, "Dry", 0.0)? as f32;
-            Some(match self.impulse(node)? {
-                Some(impulse) => effect(ir::EffectKind::Convolution { impulse }, wet, dry),
-                None => effect(ir::EffectKind::OtherWet, 1.0, dry),
-            })
-        } else if let Some(e) = models::UviModule::load(node, &mut self.notes)? {
-            Some(e)
-        } else {
-            // ponytail: an effect with a wet path not carried yet plays only
-            // its dry level; passing its input instead would be louder.
-            wet_only(node)?.map(|dry| effect(ir::EffectKind::OtherWet, 1.0, dry))
+            "GainMatrix" => Some(matrix(node, &mut self.notes)?),
+            "Convolver" | "SampledReverb" => {
+                let raw = node.has_tag_name("SampledReverb") && !flag(node, "NormalizePower");
+                let wet = num(node, "Wet", 1.0)? as f32 * if raw { RAW_WET } else { 1.0 };
+                let dry = num(node, "Dry", 0.0)? as f32;
+                Some(match self.impulse(node)? {
+                    Some(impulse) => effect(ir::EffectKind::Convolution { impulse }, wet, dry),
+                    None => effect(ir::EffectKind::OtherWet, 1.0, dry),
+                })
+            }
+            tag => {
+                if let Some(e) = inserts::bus_effect(node, &mut self.notes)? {
+                    Some(e)
+                } else if tag == "XpanderFilter" {
+                    None
+                } else if let Some(e) = models::UviModule::load(node, &mut self.notes)? {
+                    Some(e)
+                } else if tag == "FeedbackMachine" {
+                    let dry = 1.0 - num(node, "Mix", 1.0)?.clamp(0.0, 1.0) as f32;
+                    Some(effect(ir::EffectKind::OtherWet, 1.0, dry))
+                } else {
+                    None
+                }
+            }
         })
     }
 
-    /// A Convolver's or SampledReverb's response, `None` (reported) when its
-    /// file is missing.
+    /// A Convolver's or SampledReverb's response, `None` (reported) when missing.
     fn impulse(&mut self, node: Node) -> Result<Option<u16>, String> {
         let path = node.attribute("SamplePath").unwrap_or_default();
         let sample = match self.sample(path) {
@@ -579,21 +544,22 @@ impl<L: Library> Translator<'_, '_, L> {
             }
         };
         let reverb = node.has_tag_name("SampledReverb");
-        for (name, unset) in [("DampingLow", 0.0), ("DampingHigh", 0.0)] {
-            if reverb && num(node, name, unset)? != unset {
-                let feature = format!("sampled reverb {name}");
-                self.notes.add(ir::Impact::Audible, &feature, path);
+        if reverb {
+            for name in ["DampingLow", "DampingHigh"] {
+                if num(node, name, 0.0)? != 0.0 {
+                    self.notes
+                        .add(ir::Impact::Audible, &format!("sampled reverb {name}"), path);
+                }
             }
         }
-        let time = if reverb {
-            num(node, "Time", 1.0)?.clamp(0.0, 1.0) as f32
+        let (time, width, predelay_ms) = if reverb {
+            (
+                num(node, "Time", 1.0)?.clamp(0.0, 1.0) as f32,
+                num(node, "Width", 0.0)?.clamp(-1.0, 1.0) as f32,
+                num(node, "PreDelay", 0.0)?.max(0.0) as f32,
+            )
         } else {
-            1.0
-        };
-        let width = if reverb {
-            num(node, "Width", 0.0)?.clamp(-1.0, 1.0) as f32
-        } else {
-            0.0
+            (1.0, 0.0, 0.0)
         };
         let stereo = sample.channels >= 2;
         let sample = self.sample_index(sample);
@@ -601,38 +567,18 @@ impl<L: Library> Translator<'_, '_, L> {
             sample,
             reverse: false,
             normalize: flag(node, "NormalizePower").then_some(POWER),
-            predelay_ms: if reverb {
-                num(node, "PreDelay", 0.0)?.max(0.0) as f32
-            } else {
-                0.0
-            },
+            predelay_ms,
             cuts: None,
             envelope: None,
             mix: (width != 0.0 && stereo).then(|| widen(width)),
             size: [1.0, 1.0],
-            // UVI keeps `Time` of the response and fades it by a half
-            // cosine, `(cos(πn/(N+1)) + 1)/2` over the kept `N` frames
-            // ([ref], π at [ref]), skipped when `N` is the
-            // whole response unless UseWindowAtOriginalSize.
-            // Both stay in the law: a script's `Time` moves the length at
-            // run time, and the engine picks the one window from it.
             length: time,
             window_whole: flag(node, "UseWindowAtOriginalSize"),
         });
         Ok(u16::try_from(self.out.impulses.len() - 1).ok())
     }
-}
 
-impl<L: Library> Translator<'_, '_, L> {
-    /// The responses a script's `loadImpulse` may name, as
-    /// [`ir::Instrument::responses`]: every audio file in the response
-    /// folder of one the program's convolvers play. That folder is the
-    /// highest one above the played response that holds none of the zones'
-    /// samples: VWinds' `Samples/IRs` (69 seats × 4 microphone pairs in
-    /// `VirtSpace3`, rooms in `FalconIRs`, mutes beside them), Augmented
-    /// Orchestra's `IRs` (its menu's nested rooms). Located, not read: the
-    /// host decodes one when a script loads it. Only when a script calls
-    /// `loadImpulse`.
+    /// The responses a script's `loadImpulse` may name, as [`ir::Instrument::responses`].
     pub(super) fn responses(&mut self) {
         let loads = self.out.scripts.iter().any(|s| {
             s.source.contains("loadImpulse")
@@ -652,26 +598,32 @@ impl<L: Library> Translator<'_, '_, L> {
                     .path_of(self.program_dir, n.attribute("SamplePath")?)
             })
             .collect();
-        let responses: std::collections::HashSet<usize> =
-            self.out.impulses.iter().map(|i| i.sample).collect();
-        let zones: std::collections::HashSet<String> = (self.out.samples.iter().enumerate())
+        let responses: HashSet<usize> = self.out.impulses.iter().map(|i| i.sample).collect();
+        let zones: HashSet<String> = self
+            .out
+            .samples
+            .iter()
+            .enumerate()
             .filter(|(i, _)| !responses.contains(i))
             .map(|(_, s)| s.name.to_lowercase())
             .collect();
-        let mut folders = std::collections::BTreeSet::new();
+        let mut folders = BTreeSet::new();
         for path in &played {
             let mut folder = parent(path);
             while let Some(up) = folder.and_then(parent) {
-                let holds_zones = (self.library.audio_under(up).iter())
-                    .any(|p| zones.contains(&p.to_lowercase()));
-                if holds_zones {
+                if self
+                    .library
+                    .audio_under(up)
+                    .iter()
+                    .any(|p| zones.contains(&p.to_lowercase()))
+                {
                     break;
                 }
                 folder = Some(up);
             }
             folders.extend(folder.map(str::to_owned));
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for folder in folders {
             for path in self.library.audio_under(&folder) {
                 if !seen.insert(path.to_lowercase()) {
@@ -680,8 +632,6 @@ impl<L: Library> Translator<'_, '_, L> {
                 let Ok(sample) = self.sample(&path) else {
                     continue;
                 };
-                // The engine matches a load by its file name without the
-                // extension (`load_ir_sample`'s law).
                 let file = path.rsplit('/').next().unwrap_or(&path);
                 let stem = file
                     .rsplit_once('.')
@@ -708,16 +658,8 @@ fn parent(path: &str) -> Option<&str> {
         .filter(|f| !f.is_empty())
 }
 
-/// A sampled reverb's wet level when its response is not normalized: UVI's
-/// SampledReverbState audio path scales the convolved signal by 0.1 (−20 dB)
-/// unless NormalizePower is set ([ref], 0.1 at [ref]), before
-/// Wet. The Convolver's paths apply only Wet.
 const RAW_WET: f32 = models::RAW_WET;
 
-/// `NormalizePower`: the response scaled to unit energy (sum of squares).
-/// UVI (SampledReverb/Convolver IR build [ref]) divides by the root
-/// of the channels' mean energy, floored at 1e-10, after
-/// resampling to the host rate.
 const POWER: ir::Normalize = ir::Normalize {
     energy: 1.0,
     max_gain: 1e5,
@@ -726,11 +668,7 @@ const POWER: ir::Normalize = ir::Normalize {
     after_resample: true,
 };
 
-/// A sampled reverb's `Width` (-1..1) on a stereo response: UVI (IR build
-/// [ref], from setter [ref]) takes `c = -w`, `d = 2 + w` (2.0
-/// at [ref]) scaled to unit length, then `L = dL + cR` and
-/// `R = dR + cL` with the new `L`, before NormalizePower. A response with
-/// one channel has no pair and is left alone.
+/// A sampled reverb's `Width` (-1..1) on a stereo response.
 fn widen(w: f32) -> [[f32; 2]; 2] {
     let (c, d) = (-w, 2.0 + w);
     let n = c.hypot(d).recip();
@@ -738,13 +676,8 @@ fn widen(w: f32) -> [[f32; 2]; 2] {
     [[d, c], [c * d, d + c * c]]
 }
 
-/// Silence for an envelope knot, dB.
 const SILENT: f32 = -200.0;
 
-/// A bus GainMatrix: `Gain_i_j` is input channel `i` into output `j`. The
-/// buses carry two channels (a keygroup's matrix sums its sample channels
-/// into the first two), so the top-left block is the whole matrix; a row
-/// past the second feeding them is reported.
 fn matrix(node: Node, notes: &mut Notes) -> Result<ir::Effect, String> {
     let cell = |i: u8, j: u8| num(node, &format!("Gain_{i}_{j}"), f64::from(u8::from(i == j)));
     for i in 3..=12 {
@@ -758,22 +691,13 @@ fn matrix(node: Node, notes: &mut Notes) -> Result<ir::Effect, String> {
         }
     }
     let [ll, lr, rl, rr] = [(1, 1), (2, 1), (1, 2), (2, 2)].map(|(i, j)| cell(i, j));
-    let m = [[ll? as f32, lr? as f32], [rl? as f32, rr? as f32]];
-    Ok(effect(ir::EffectKind::Matrix(m), 1.0, 0.0))
+    Ok(effect(
+        ir::EffectKind::Matrix([[ll? as f32, lr? as f32], [rl? as f32, rr? as f32]]),
+        1.0,
+        0.0,
+    ))
 }
 
-/// The dry level of an effect whose output is mostly a wet path (a reverb,
-/// a delay); `None` for one that processes in place.
-fn wet_only(node: Node) -> Result<Option<f32>, String> {
-    let tag = node.tag_name().name();
-    Ok(match tag {
-        "FeedbackMachine" => Some(1.0 - num(node, "Mix", 1.0)?.clamp(0.0, 1.0) as f32),
-        _ => None,
-    })
-}
-
-/// A bus that only feeds its sends until [`Translator::strip`] gives it a
-/// fader on the main output.
 fn bus(name: &str) -> ir::Bus {
     ir::Bus {
         to_main: false,
@@ -790,16 +714,6 @@ fn effect(kind: ir::EffectKind, output: f32, dry: f32) -> ir::Effect {
     }
 }
 
-/// The part a program plays in: UVIWorkstation builds each part
-/// ([ref], always with defaults on) with three connections
-/// ([ref]..[ref]): `@MIDI CC 7` and `@MIDI CC 10` in Edition mode
-/// (ConnectionMode 1: the controller sets the knob) on the part's Gain
-/// (linear 0..10^(6/20), [ref]) and Pan (−1..1, [ref]), and
-/// `@MIDI CC 11` in Modulation mode at ratio 1 on Gain, `(1 − r) + r·v/127`.
-/// The script MIDI state starts CC 11 at 127. Gain and pan reach the mixer
-/// as signals (per-sample buffers or per-block constants) from the
-/// parameter; no smoother on them is found yet, so the output's measured
-/// glide stands in.
 pub(super) const PART_CONTROLLERS: ir::OutputControllers = ir::OutputControllers {
     volume: 7,
     pan: 10,
@@ -808,28 +722,15 @@ pub(super) const PART_CONTROLLERS: ir::OutputControllers = ir::OutputControllers
     expression: Some(11),
 };
 
-/// A stereo signal's pan in UVIWorkstation's mixer ([ref], the
-/// stereo-to-stereo case of the layout switch at [ref], whatever the
-/// element's PanLaw) turns the far channel to `(1 + sin(π/2 + π·|pan|))/2`
-/// via sinf [ref]. PanLaw (0 by default, never saved by the programs
-/// read) picks only the mono-to-stereo law: 0 is `(1 ∓ sin(π/2·pan))/2`
-/// ([ref], [`PART_MONO`]), 1 the equal-power `sin(π/4·(1 ∓ pan))`, which no program read asks for.
 pub(super) const PART_BALANCE: ir::Balance = ir::Balance::Cosine;
-
-/// A mono sample's pan into stereo at the default PanLaw 0 (see
-/// [`PART_BALANCE`]).
 pub(super) const PART_MONO: ir::Balance = ir::Balance::HalfSine;
 
-/// The voices a program sounds: `Polyphony` times the most zones a keygroup
-/// makes, one per oscillator or bundle member. A UVI voice is a keygroup's,
-/// all of them (VWinds' Alto Flute 2: 8 voices, a note's 10 sustain zones
-/// beside its chiff, air and key click); here each zone is a voice.
+/// The voices a program sounds: `Polyphony` times the most zones a keygroup makes.
 pub(super) fn voices(program: Node) -> Result<u16, String> {
     let widest = f64::from(zones_per_note(program));
     Ok((num(program, "Polyphony", 64.0)? * widest).clamp(1.0, 1024.0) as u16)
 }
 
-/// The most zones one keygroup under `node` sounds for a note.
 fn zones_per_note(node: Node) -> u16 {
     let zones = |p: Node| {
         p.attribute("SamplePath")
@@ -841,8 +742,12 @@ fn zones_per_note(node: Node) -> u16 {
             .map(zones)
             .sum::<usize>()
     };
-    let oscillators = node.descendants().filter(|n| n.has_tag_name("Oscillators"));
-    let widest = oscillators.map(players).max().unwrap_or(1);
+    let widest = node
+        .descendants()
+        .filter(|n| n.has_tag_name("Oscillators"))
+        .map(players)
+        .max()
+        .unwrap_or(1);
     u16::try_from(widest.clamp(1, 1024)).unwrap_or(1024)
 }
 
@@ -951,7 +856,6 @@ mod tests {
 
     #[test]
     fn single_encoding_uvi_models_match_built_effects_and_couple_live() {
-        // ThreeBandShelves: moving GainLow then GainMid computes exact coupled shelves!
         let xml = r#"<ThreeBandShelves FreqLowMid="250" FreqMidHigh="5000" GainLow="3" GainMid="-1" GainHigh="4"/>"#;
         let doc = roxmltree::Document::parse(xml).unwrap();
         let node = doc.root_element();
@@ -970,7 +874,6 @@ mod tests {
         assert!((high.gain_db - 2.0).abs() < 1e-6);
         assert!((moved.output - kontra_law::common::DB_GAIN.eval_unclamped(2.0)).abs() < 1e-5);
 
-        // SparkVerb: RoomSize * DecayTime and equal-power Mix/MixMode
         let sv_xml = r#"<SparkVerb RoomSize="20" DecayTime="2" Mix="0.5" MixMode="1" PreDelay="10" Rolloff="8000" Width="0.8"/>"#;
         let sv_doc = roxmltree::Document::parse(sv_xml).unwrap();
         let sv_built = models::load_one(sv_doc.root_element(), &mut Notes::default()).unwrap();
@@ -985,7 +888,6 @@ mod tests {
         };
         assert!((r.seconds - 6.0).abs() < 1e-5);
 
-        // Maximizer: Threshold & Ceiling couple live
         let mx_xml = r#"<Maximizer Threshold="-6" Ceiling="-0.1" SlewRate="20"/>"#;
         let mx_doc = roxmltree::Document::parse(mx_xml).unwrap();
         let mx_built = models::load_one(mx_doc.root_element(), &mut Notes::default()).unwrap();
@@ -1000,7 +902,6 @@ mod tests {
         };
         assert!((l.input_db - 9.9).abs() < 1e-4);
 
-        // XpanderFilter and DigitalEq load through their own paths; their models must agree
         for xml in [
             r#"<XpanderFilter DistortionType="0" Algorithm="0" Mode="3" Freq="1000" Q="0.5" Drive="6"/>"#,
             r#"<DigitalEq GainScale="0.5" Enabled1="1" Type1="6" Slope1="1" Freq1="1000" Gain1="6" Bandwidth1="1"/>"#,

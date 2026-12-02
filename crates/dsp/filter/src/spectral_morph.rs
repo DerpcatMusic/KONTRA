@@ -163,8 +163,10 @@ impl SpectralMorph {
     }
 
     pub fn set(&mut self, s: SpectralMorphSettings) {
-        self.s = s;
-        self.retune(s);
+        if self.s != s {
+            self.s = s;
+            self.retune(s);
+        }
     }
 
     pub fn reset(&mut self) {
@@ -188,7 +190,9 @@ impl SpectralMorph {
         let row_c = bank.get(hi).unwrap_or(&bank[0]);
         for ((b, &a), &c) in self.bands.iter_mut().zip(row_a.iter()).zip(row_c.iter()) {
             // Log-frequency interpolation for smooth formant sweeps.
-            let hz = a[0] * (c[0] / a[0].max(1.0)).powf(frac) * track_shift;
+            let hz = a[0]
+                * kontra_dsp_core::math::fast_powf_pos_f32(c[0] / a[0].max(1.0), frac)
+                * track_shift;
             let q = a[1] + (c[1] - a[1]) * frac;
             let db = a[2] + (c[2] - a[2]) * frac;
             b.retune(&peak(hz, q, db, self.rate));
@@ -201,25 +205,59 @@ impl SpectralMorph {
             return;
         }
         let amt_tgt = self.s.amount.clamp(0.0, 1.0);
-        let smooth = self.smooth;
-
-        for chunk in io.chunks_mut(64) {
+        if (amt_tgt - self.amount_cur).abs() <= 1e-6 {
+            self.amount_cur = amt_tgt;
+            if amt_tgt >= 1.0 - 1e-6 {
+                for band in &mut self.bands {
+                    band.process(io);
+                }
+                return;
+            }
+            let inv = 1.0 - amt_tgt;
             let mut dry = [[0.0f32; 2]; 64];
+            for chunk in io.chunks_mut(64) {
+                let n = chunk.len();
+                for (dst, &src) in dry.iter_mut().zip(chunk.iter()) {
+                    *dst = src;
+                }
+                for band in &mut self.bands {
+                    band.process(chunk);
+                }
+                for (frame, d) in chunk.iter_mut().zip(dry.iter().take(n)) {
+                    frame[0] = flush32(
+                        inv.algebraic_mul(d[0])
+                            .algebraic_add(amt_tgt.algebraic_mul(frame[0])),
+                    );
+                    frame[1] = flush32(
+                        inv.algebraic_mul(d[1])
+                            .algebraic_add(amt_tgt.algebraic_mul(frame[1])),
+                    );
+                }
+            }
+            return;
+        }
+        let smooth = self.smooth;
+        let mut dry = [[0.0f32; 2]; 64];
+        for chunk in io.chunks_mut(64) {
             let n = chunk.len();
             for (dst, &src) in dry.iter_mut().zip(chunk.iter()) {
                 *dst = src;
             }
-
             for band in &mut self.bands {
                 band.process(chunk);
             }
-
             for (frame, d) in chunk.iter_mut().zip(dry.iter().take(n)) {
                 self.amount_cur += (amt_tgt - self.amount_cur) * smooth;
                 let w = self.amount_cur;
                 let inv = 1.0 - w;
-                frame[0] = flush32(inv * d[0] + w * frame[0]);
-                frame[1] = flush32(inv * d[1] + w * frame[1]);
+                frame[0] = flush32(
+                    inv.algebraic_mul(d[0])
+                        .algebraic_add(w.algebraic_mul(frame[0])),
+                );
+                frame[1] = flush32(
+                    inv.algebraic_mul(d[1])
+                        .algebraic_add(w.algebraic_mul(frame[1])),
+                );
             }
         }
     }

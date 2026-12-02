@@ -10,6 +10,7 @@ pub mod io;
 pub mod math;
 pub mod paths;
 pub mod timing;
+pub mod universal;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

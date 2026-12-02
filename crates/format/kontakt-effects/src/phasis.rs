@@ -162,50 +162,22 @@ pub fn synced(version: u16, public: &[u8]) -> bool {
     version == 0x51 && crate::module::f32_le(public, 39).is_some_and(|beats| beats > 1e-9)
 }
 
-/// Single-encoding module descriptor for Phasis (`0x5b`).
-pub static MODULE: crate::module::Module = crate::module::Module {
+crate::define_array_effect! {
+    n: 13,
     id: crate::module::ids::PHASIS,
     module_id: 0x5b,
     versions: (0, u32::MAX),
     name: "Phasis",
     script_type: 41,
     mix: crate::module::MixMode::OwnMix,
-    knobs: crate::module::KNOBS.split_at(13).0,
-    build: |p| Some(phasis(p.try_into().ok()?)),
-};
-
-/// A Phasis's knobs from saved positions `p` as a script moves them.
-pub fn model_from(saved: [f32; 13]) -> ir::KnobModel {
-    MODULE.knob_model(&saved)
-}
-
-/// A Phasis's knobs as a script moves them: every move rebuilds it from all.
-pub fn model() -> ir::KnobModel {
-    model_from(INIT)
-}
-
-/// What `$EFFECT_TYPE_PHASIS` (41) loads: [`INIT`], every knob through [`model`].
-pub fn slot_type() -> ir::SlotType {
-    MODULE.slot_type(&INIT)
-}
-
-/// The KSP names of [`model`]'s active knobs.
-pub fn rows() -> [(&'static str, ir::KnobTarget, ir::Law); 13] {
-    use crate::module::{RAW_LAW, UNIT_LAW, knob_row};
-    [
-        knob_row("$ENGINE_PAR_PHASIS_RATE", 0, UNIT_LAW),
-        knob_row("$ENGINE_PAR_PHASIS_RATE_UNIT", 1, RAW_LAW),
-        knob_row("$ENGINE_PAR_PHASIS_ULTRA", 2, RAW_LAW),
-        knob_row("$ENGINE_PAR_PHASIS_AMOUNT", 3, UNIT_LAW),
-        knob_row("$ENGINE_PAR_PHASIS_CENTER", 4, UNIT_LAW),
-        knob_row("$ENGINE_PAR_PHASIS_STEREO", 5, UNIT_LAW),
-        knob_row("$ENGINE_PAR_PHASIS_SPREAD", 6, UNIT_LAW),
-        knob_row("$ENGINE_PAR_PHASIS_FEEDBACK", 7, UNIT_LAW),
-        knob_row("$ENGINE_PAR_PHASIS_MOD_MIX", 8, UNIT_LAW),
-        knob_row("$ENGINE_PAR_PHASIS_NOTCHES", 9, RAW_LAW),
-        knob_row("$ENGINE_PAR_PHASIS_INVERT_PHASE", 10, RAW_LAW),
-        knob_row("$ENGINE_PAR_PHASIS_INVERT_MOD_MIX", 11, RAW_LAW),
-        knob_row("$ENGINE_PAR_PHASIS_MIX", 12, UNIT_LAW),
+    build: phasis,
+    prefix: "PHASIS_",
+    rows: [
+        0 => RATE : unit,        1 => RATE_UNIT : raw,     2 => ULTRA : raw,
+        3 => AMOUNT : unit,      4 => CENTER : unit,       5 => STEREO : unit,
+        6 => SPREAD : unit,      7 => FEEDBACK : unit,     8 => MOD_MIX : unit,
+        9 => NOTCHES : raw,     10 => INVERT_PHASE : raw, 11 => INVERT_MOD_MIX : raw,
+        12 => MIX : unit,
     ]
 }
 

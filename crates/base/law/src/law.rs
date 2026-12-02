@@ -259,8 +259,7 @@ fn breakpoints_at<T: Real>(points: &[(f32, f32, f32)], x: T) -> T {
     if x >= T::of(last.0) {
         return T::of(last.1);
     }
-    for pair in points.windows(2) {
-        let [a, b] = pair else { continue };
+    for [a, b] in points.array_windows() {
         if x <= T::of(b.0) {
             // A zero-width segment (invalid input) snaps to its end point.
             let span = T::of(b.0) - T::of(a.0);

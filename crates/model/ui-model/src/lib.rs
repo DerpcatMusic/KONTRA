@@ -1,18 +1,9 @@
 //! Format-neutral description of a library's instrument interface.
 //!
-//! Source frontends (KSP `on init`, Creator Tools performance views, Falcon
-//! Lua) emit an [`Interface`]; the product UI renders it with either the
-//! library's own pictures or KONTRA's controls in the same places
-//! ([`Presentation`]).
-//!
-//! Plain data: no I/O, no decoded pixels, no runtime handles, no dependencies.
-//! Assets are referenced by library-relative path and loaded lazily by the
-//! renderer. Values live in the headless control service; a widget only names
-//! what it shows through its [`Binding`]. Meaning a frontend cannot express is
-//! listed in [`Interface::unsupported`] rather than dropped.
-//!
-//! Geometry is in source pixels at 1x. A child's [`Widget::rect`] is relative
-//! to its parent panel, as in KSP (`$CONTROL_PAR_PARENT_PANEL`) and Falcon.
+//! Plain data: no I/O, no decoded pixels, no runtime handles. Assets are
+//! referenced by library-relative path and loaded lazily by the renderer.
+//! Geometry is in source pixels at 1x; child [`Widget::rect`]s are relative
+//! to their parent panel.
 #![forbid(unsafe_code)]
 
 use std::fmt;
@@ -36,6 +27,84 @@ macro_rules! reference {
     )*};
 }
 
+macro_rules! opt_rgba_struct {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident { $($field:ident),+ $(,)? }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct $name {
+            $(pub $field: Option<Rgba>,)+
+        }
+    };
+}
+
+macro_rules! define_widget {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            required: { $($rf:ident : $rt:ty),+ $(,)? }
+            defaults: { $($df:ident : $dt:ty $(= $dv:expr)?),+ $(,)? }
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq)]
+        pub struct $name {
+            $(pub $rf: $rt,)+
+            $(pub $df: $dt,)+
+        }
+
+        impl $name {
+            /// A visible, enabled widget with no binding, text or images.
+            pub fn new(name: impl Into<String>, page: PageRef, rect: Rect, kind: Kind) -> Self {
+                Self {
+                    name: name.into(),
+                    page,
+                    rect,
+                    kind,
+                    $($df: define_widget!(@default $($dv)?),)+
+                }
+            }
+        }
+    };
+    (@default $dv:expr) => { $dv };
+    (@default) => { Default::default() };
+}
+
+macro_rules! define_errors {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident {
+            $($variant:ident($ref_ty:ty) => $msg:literal),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name {
+            $($variant($ref_ty),)+
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match self {
+                    $(Self::$variant(r) => write!(f, $msg, r.0),)+
+                }
+            }
+        }
+
+        impl std::error::Error for $name {}
+    };
+}
+
+macro_rules! ensure {
+    ($cond:expr, $err:expr) => {
+        if !($cond) {
+            return Err($err);
+        }
+    };
+}
+
 reference! {
     /// Index into [`Interface::pages`].
     PageRef,
@@ -47,51 +116,30 @@ reference! {
     StyleRef,
 }
 
-/// Stable identity of a headless control owned by the engine's control
-/// service (`sampler_core::ControlId`'s value). Independent of widget order.
+/// Stable identity of a headless control owned by the engine's control service.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ControlId(pub u128);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Interface {
     pub source: Source,
-    /// The source explicitly declares an authored performance view.
     pub performance: bool,
-    /// How widget z-layers resolve across panels (`Global` for KSP/Kontakt,
-    /// `SiblingLocal` for hierarchical trees like Falcon Lua).
     pub z_order: ZOrder,
-    /// How unstretched image sizes interact with authored widget bounds during
-    /// layout resolution.
     pub picture_sizing: PictureSizing,
-    /// Fallback visual style for controls without authored pictures.
     pub stock_skin: StockSkin,
-    /// Typography layout, inset, and fitting policy for this interface.
     pub text_policy: TextPolicy,
-    /// Default visual policy for [`Kind::Table`] widgets on this interface.
     pub table_style: TableStyle,
     pub pages: Vec<Page>,
-    /// Declaration order; ties in [`Widget::z`] draw in this order.
     pub widgets: Vec<Widget>,
-    /// Authored back-to-front traversal; `None` uses the source's default order.
     pub paint_order: Option<Vec<WidgetRef>>,
     pub assets: Vec<Asset>,
     pub styles: Vec<TextStyle>,
-    /// The instrument's icon in the host's rack header (KSP `$INST_ICON_ID`).
     pub icon: Option<AssetRef>,
-    /// The source hides the instrument icon (KSP `$INST_ICON_ID` `HIDE`).
     pub icon_hidden: bool,
-    /// A legacy authored NativeUI entry point, consumed by the editor frontend.
     pub native_ui: Option<NativeUi>,
-    /// The keys the source colours on the keyboard, by note, with the
-    /// colour each draws (KSP `set_key_color`).
     pub keybed: Vec<(u8, Rgba)>,
-    /// The keys the source names, by note (KSP `set_key_name`): shown when
-    /// the pointer is over them.
     pub key_names: Vec<(u8, String)>,
-    /// Set when the source shows only the keys it presses (KSP
-    /// `set_key_pressed_support`): those keys, in place of the keys played.
     pub key_pressed: Option<Vec<u8>>,
-    /// The last status text the source printed (KSP `message`).
     pub message: String,
     pub unsupported: Vec<Unsupported>,
 }
@@ -101,61 +149,48 @@ pub struct NativeUi {
     pub entry: String,
 }
 
-/// Which frontend produced the interface (diagnostic / telemetry tag only;
-/// rendering and layout behavior are driven by explicit policy fields).
+/// Diagnostic / telemetry tag identifying which frontend produced the interface.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Source {
-    /// No authored UI: generated from the instrument's controls.
     #[default]
     Generated,
-    /// A KSP script's `on init` declarations, in script slot `slot`.
-    Ksp { slot: u8 },
-    /// A Creator Tools GUI Designer performance view (`.nckp`).
+    Ksp {
+        slot: u8,
+    },
     PerformanceView,
-    /// A Falcon / UVI Lua script.
     FalconLua,
+    Kit,
 }
 
 /// How [`Widget::z`] orders widgets across container panels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ZOrder {
-    /// Siblings sort within their parent panel and children draw immediately
-    /// after their parent (hierarchical UI trees such as Falcon Lua).
     #[default]
     SiblingLocal,
-    /// Global Z layers across panels with Kontakt's type-priority tie-break.
     Global,
 }
 
-/// How an unstretched image's intrinsic size interacts with a widget's rect
-/// during layout resolution.
+/// How an unstretched image's intrinsic size interacts with a widget's rect.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PictureSizing {
-    /// Unstretched image dimensions override the widget's rect (Kontakt's rule).
     #[default]
     IntrinsicWhenUnstretched,
-    /// Keep the widget's authored rect without overriding from image headers.
     PreserveAuthoredRect,
 }
 
 /// Stock fallback appearance for controls that lack authored pictures.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum StockSkin {
-    /// No format-specific stock fallback skin.
     #[default]
     None,
-    /// Kontakt's stock control skin (knobs, buttons, fields, menus, labels).
     Kontakt,
-    /// Minimal vector fallback skin for generic/declarative UIs.
     Minimal,
 }
 
 /// How a multi-line label pitches consecutive lines relative to its font size.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LinePitch {
-    /// Fixed multiple of font size (Kontakt's measured `13/11`).
     Ratio(f64),
-    /// Font's own line height (JUCE / Falcon Lua `em_per_height`).
     FontLineHeight,
 }
 
@@ -168,22 +203,19 @@ impl Default for LinePitch {
 /// Default vertical anchor for single-line text when [`Widget::text_y`] is unset.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum VerticalAlign {
-    /// Labels anchor to the top of their box; other controls center.
     #[default]
     Top,
-    /// Single-line text centers vertically inside the widget (JUCE / Falcon Lua).
     Middle,
 }
 
 /// How single-line text fits when wider than its widget's room.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum TextFit {
-    /// Step font size down (`1.0`, `0.9`, `0.8`, `0.75`) until it fits (Kontakt).
     #[default]
     StepDown,
-    /// Horizontally condense down to `min_scale` before falling back (JUCE / Falcon Lua).
-    Squash { min_scale: f32 },
-    /// Render at authored size and clip to widget bounds.
+    Squash {
+        min_scale: f32,
+    },
     Clip,
 }
 
@@ -192,19 +224,14 @@ pub enum TextFit {
 pub struct TextPolicy {
     pub line_pitch: LinePitch,
     pub vertical_align: VerticalAlign,
-    /// Horizontal `[left, right]` inset in source pixels for [`Kind::Label`].
     pub label_inset: [f32; 2],
-    /// Horizontal `[left, right]` inset in source pixels for general controls.
     pub control_inset: [f32; 2],
-    /// Horizontal `[left, right]` inset in source pixels for [`Kind::Menu`].
     pub menu_inset: [f32; 2],
-    /// Extra right inset on [`Kind::Menu`] proportional to widget height (to clear an arrow box).
     pub menu_arrow_height_factor: f32,
     pub fit: TextFit,
 }
 
 impl TextPolicy {
-    /// Kontakt's measured typography policy (default).
     pub const KONTAKT: Self = Self {
         line_pitch: LinePitch::Ratio(13.0 / 11.0),
         vertical_align: VerticalAlign::Top,
@@ -215,7 +242,6 @@ impl TextPolicy {
         fit: TextFit::StepDown,
     };
 
-    /// Falcon / UVI (JUCE) typography policy.
     pub const FALCON_LUA: Self = Self {
         line_pitch: LinePitch::FontLineHeight,
         vertical_align: VerticalAlign::Middle,
@@ -236,33 +262,25 @@ impl Default for TextPolicy {
 /// How [`Display::format_value`] renders numeric readouts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ValueFormat {
-    /// Divide by `ratio`, format whole numbers without decimals or 2 decimal places, append `unit`.
     #[default]
     FixedPrecision,
-    /// Trim trailing zeros up to 3 decimals and interpret Falcon/UVI unit names (`Hertz`, `Seconds`, `MidiKey`, ...).
     CompactTrimmed,
 }
 
 /// How a widget selects a frame from a strip [`ImageUse`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum StripMode {
-    /// Frame chosen continuously from the widget's normalized value (or on/off for toggles).
     #[default]
     Value,
-    /// Kontakt 6-state interactive button/switch strip (off/on, pressed, hover).
     SixStateKontakt,
-    /// 2-state on/off toggle strip without hover/press frames.
     TwoStateToggle,
-    /// Always display this fixed frame index.
     Fixed(u32),
 }
 
 /// How [`Kind::Table`] separates adjacent columns.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TableGap {
-    /// 1 px gap when bars are at least 3 px wide, 0 px otherwise (Kontakt).
     Adaptive,
-    /// Per-cell background gaps when inner edges are visible, else seamless overlap (UVI).
     CellEdges {
         gap_px: f32,
         seamless_overlap_px: f32,
@@ -272,17 +290,13 @@ pub enum TableGap {
 /// Visual rendering policy for [`Kind::Table`] widgets.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TableStyle {
-    /// Draw a 1 px framed border inset around the table background.
     pub frame_rim: bool,
     pub inner_edge: TableGap,
-    /// Minimum pixel height for a bipolar bar sitting at zero.
     pub min_zero_bar_px: f32,
-    /// Draw a 1 px horizontal zero reference line on bipolar tables.
     pub draw_zero_line: bool,
 }
 
 impl TableStyle {
-    /// Kontakt's framed table policy (default).
     pub const KONTAKT: Self = Self {
         frame_rim: true,
         inner_edge: TableGap::Adaptive,
@@ -290,7 +304,6 @@ impl TableStyle {
         draw_zero_line: true,
     };
 
-    /// Falcon / UVI frameless cell-edge table policy.
     pub const UVI: Self = Self {
         frame_rim: false,
         inner_edge: TableGap::CellEdges {
@@ -311,43 +324,44 @@ impl Default for TableStyle {
 /// Curve mapping a widget's value range onto a physical IR parameter range.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum ParamMap {
-    /// Pass the widget's value straight through to the IR parameter.
     #[default]
     Direct,
-    /// Linearly map the widget's normalized `[0, 1]` position onto `[min, max]`.
-    Linear { min: f32, max: f32 },
-    /// Exponentially map `[0, 1]` onto `[min, max]` (e.g. filter cutoff Hz).
-    Exponential { min: f32, max: f32 },
-    /// Power-law map `[0, 1]` onto `[min, max]`: `min + (max - min) * t.powf(exponent)`.
-    Power { min: f32, max: f32, exponent: f32 },
+    Linear {
+        min: f32,
+        max: f32,
+    },
+    Exponential {
+        min: f32,
+        max: f32,
+    },
+    Power {
+        min: f32,
+        max: f32,
+        exponent: f32,
+    },
 }
 
 impl ParamMap {
     /// Converts this UI mapping into its canonical [`ir::Law`], or `None` for [`Self::Direct`].
     #[must_use]
     pub fn to_law(self) -> Option<ir::Law> {
-        match self {
-            Self::Direct => None,
-            Self::Linear { min, max } => Some(ir::Law::Linear { lo: min, hi: max }),
-            Self::Exponential { min, max } => {
-                if min > 0.0 && max > 0.0 {
-                    Some(ir::Law::Exp { lo: min, hi: max })
-                } else {
-                    Some(ir::Law::Linear { lo: min, hi: max })
+        Some(match self {
+            Self::Direct => return None,
+            Self::Linear { min, max } => ir::Law::Linear { lo: min, hi: max },
+            Self::Exponential { min, max } if min > 0.0 && max > 0.0 => {
+                ir::Law::Exp { lo: min, hi: max }
+            }
+            Self::Power { min, max, exponent } if exponent.is_finite() && exponent > 0.0 => {
+                ir::Law::Power {
+                    lo: min,
+                    hi: max,
+                    exponent,
                 }
             }
-            Self::Power { min, max, exponent } => {
-                if exponent.is_finite() && exponent > 0.0 {
-                    Some(ir::Law::Power {
-                        lo: min,
-                        hi: max,
-                        exponent,
-                    })
-                } else {
-                    Some(ir::Law::Linear { lo: min, hi: max })
-                }
+            Self::Exponential { min, max } | Self::Power { min, max, .. } => {
+                ir::Law::Linear { lo: min, hi: max }
             }
-        }
+        })
     }
 
     fn bounds(self) -> Option<(f32, f32)> {
@@ -417,17 +431,15 @@ impl ParamBinding {
         let Some(law) = self.map.to_law() else {
             return f64::from(physical);
         };
-        let t = if let Some((min, max)) = self.map.bounds() {
-            let span = f64::from(max) - f64::from(min);
-            if physical.is_finite() && finite_nonzero_span(span) {
-                law.inverse_f64(f64::from(physical)).unwrap_or(0.0)
-            } else {
-                0.0
-            }
+        let t = if let Some((min, max)) = self.map.bounds()
+            && physical.is_finite()
+            && finite_nonzero_span(f64::from(max) - f64::from(min))
+        {
+            law.inverse_f64(f64::from(physical)).unwrap_or(0.0)
         } else {
             0.0
-        };
-        let t = t.clamp(0.0, 1.0);
+        }
+        .clamp(0.0, 1.0);
         match range {
             Some(r) if finite_nonzero_span(r.max - r.min) => {
                 if t == 0.0 {
@@ -444,14 +456,11 @@ impl ParamBinding {
     }
 }
 
-/// One screen of the interface. KSP declares one; Falcon may declare several.
+/// One screen of the interface.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Page {
     pub name: String,
-    /// Width, and height unless [`Page::height_rows`] is set.
     pub size: Size,
-    /// Height in the source's grid rows (KSP `set_ui_height`); the renderer
-    /// converts it with its grid geometry.
     pub height_rows: Option<u32>,
     pub background: Background,
 }
@@ -476,21 +485,14 @@ impl Background {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Background {
     pub color: Option<Rgba>,
-    /// The wallpaper. Always kept, in both presentations.
     pub image: Option<AssetRef>,
-    /// Vertical source offset into the wallpaper, in pixels (KSP skin offset).
     pub offset_y: i32,
-    /// Source/profile header rows, independent of the script's skin offset.
     pub origin_y: u32,
-    /// Rows the page shows above its y 0: the wallpaper's rows over
-    /// `origin_y`, and whatever widget a script placed there.
     pub above: u32,
-    /// The selected wallpaper strip frame.
     pub frame: u32,
 }
 
-/// Raw, immutable modifiers from the actual UI input edge. Sources decide
-/// which platform key corresponds to their documented Command convention.
+/// Raw, immutable modifiers from the actual UI input edge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UiModifiers {
     pub shift: bool,
@@ -498,6 +500,7 @@ pub struct UiModifiers {
     pub alt: bool,
     pub cmd: bool,
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiActivationOrigin {
     PointerDown,
@@ -505,13 +508,14 @@ pub enum UiActivationOrigin {
     Keyboard,
     Accessibility,
 }
+
 /// A primary UI activation, distinct from a programmatic scalar value write.
-/// This describes input; it is not a Core admission or execution receipt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UiActivation {
     pub origin: UiActivationOrigin,
     pub modifiers: Option<UiModifiers>,
 }
+
 impl UiActivation {
     pub fn valid(self) -> bool {
         matches!(
@@ -525,178 +529,77 @@ impl UiActivation {
         )
     }
 }
-#[derive(Clone, Debug, PartialEq)]
-pub struct Widget {
-    /// Source identity: KSP variable (with type prefix) or Lua widget name.
-    pub name: String,
-    /// Source numeric identity where one exists (KSP `get_ui_id`).
-    pub source_id: Option<i32>,
-    pub page: PageRef,
-    /// Containing panel; geometry is relative to it.
-    pub parent: Option<WidgetRef>,
-    /// The knob or slider whose value this picture shows: the source sets
-    /// its frame or position from that value. [`Presentation::Kontra`]
-    /// leaves it out while that control is shown; the control shows its
-    /// value itself.
-    pub shows: Option<WidgetRef>,
-    /// The menu whose chosen item this picture spells: the source picks
-    /// the picture by that menu's value. Where [`Presentation::Kontra`]
-    /// leaves the picture out ([`Self::shows`]), it writes that item.
-    pub spells: Option<WidgetRef>,
-    /// Position and size in pixels. Position is ignored for
-    /// [`Placement::Grid`]; size is ignored when [`Widget::auto_size`].
-    pub rect: Rect,
-    pub placement: Placement,
-    /// The source did not size the widget; the renderer uses its default
-    /// size for the kind and source.
-    pub auto_size: bool,
-    /// Default width/height independently. Explicit zero stays zero.
-    pub default_axes: [bool; 2],
-    /// Higher draws later: global layers for KSP, sibling layers for Lua.
-    pub z: i32,
-    /// Hidden as a whole (`HIDE_WHOLE_CONTROL`, Lua `visible = false`).
-    pub hidden: bool,
-    /// Parts hidden while the control itself shows.
-    pub hide: Parts,
-    pub enabled: bool,
-    pub kind: Kind,
-    pub binding: Binding,
-    /// Caption, button text or label text; lines split on `\n` (KSP
-    /// per-index label lines are joined with `\n`).
-    pub text: String,
-    /// Vertical offset of the text inside the widget, in pixels (KSP
-    /// `TEXTPOS_Y`); `None` centres it.
-    pub text_y: Option<i32>,
-    /// Shift a button/switch caption while pressed (KSP's stock behavior).
-    /// Sources without this behavior leave it false.
-    pub text_shift_on_press: bool,
-    /// Source-requested primary pointer activation at press instead of release.
-    /// Keyboard and accessibility remain primary actions, not pointer edges.
-    pub activate_on_press: bool,
-    pub value_y: Option<i32>,
-    /// Shown instead of the formatted value (KSP knob `LABEL`).
-    pub value_text: Option<String>,
-    pub tooltip: String,
-    pub automation: Automation,
-    /// How a drag changes the value; `None` for the renderer's default.
-    pub drag: Option<Drag>,
-    /// The source runs the control's callback once more when the pointer
-    /// lets go, even when the value did not change (KSP `on ui_control`).
-    pub reports_release: bool,
-    /// Colours the source sets on its stock drawing; unset ones are the renderer's.
-    pub colors: Colors,
-    /// Authored separation between table bars. Unset preserves the stock drawing.
-    pub table_inner_edge: Option<TableInnerEdge>,
-    /// Optional per-widget table rendering policy overriding [`Interface::table_style`].
-    pub table_style: Option<TableStyle>,
-    /// Explicit supported table fill; absent retains the renderer's fallback.
-    pub table_fill: Option<TableFill>,
-    pub style: Option<StyleRef>,
-    /// Off/on, off/on pressed, off/on hover; absent entries inherit `style`.
-    pub state_styles: [Option<StyleRef>; 6],
-    /// Bitmaps the source draws this widget with, by role.
-    pub images: Vec<ImageUse>,
-    /// Table cell or XY axis controls, in component order.
-    pub components: Vec<ControlId>,
-    /// Scalar state for controls without a numeric range (toggles/menus).
-    pub initial_value: f64,
-    pub opacity: f32,
-    /// Degrees clockwise about its own centre (a `native_ui` knob pointer).
-    pub rotation: f64,
-    pub intercepts_mouse: bool,
-    /// Clip children and offset their origin (UVI Viewport).
-    pub viewport: Option<[i32; 2]>,
-    /// Source response curve, e.g. UVI Exponential.
-    pub mapper: Option<String>,
-    /// MultiStateButton advances on click; Menu opens a choice list.
-    pub menu_cycle: bool,
-    /// Show the stock right-hand menu arrow; authored skins may hide it.
-    pub menu_arrow: bool,
-    /// Validated slash-path menu tree; leaf indices refer to Kind::Menu items.
-    pub menu_hierarchy: Option<Vec<MenuNode>>,
-    /// Explicit authored value-popup policy. Unset retains the source default.
-    pub popup_display: Option<bool>,
-    /// Even coordinate index of the manually selected XY cursor.
-    pub active_index: Option<i32>,
-    /// Current source value for typed widgets; numeric controls use their service.
-    pub value: Option<Value>,
-    pub waveform: Option<Waveform>,
-    /// Unresolved Falcon display request; independent of a Kontakt zone descriptor.
-    pub uvi_wave_view_request: Option<UviWaveViewRequest>,
-    pub meter: Option<MeterAddress>,
-    /// Exact Falcon element request. It requires its own resolved tap and must
-    /// never fall back to an unrelated Kontakt/output meter address.
-    pub uvi_meter_request: Option<UviMeterRequest>,
-    /// Source display endpoints, including an inverted meter scale.
-    pub meter_range: Option<[i32; 2]>,
+
+define_widget! {
+    pub struct Widget {
+        required: {
+            name: String,
+            page: PageRef,
+            rect: Rect,
+            kind: Kind,
+        }
+        defaults: {
+            source_id: Option<i32>,
+            parent: Option<WidgetRef>,
+            shows: Option<WidgetRef>,
+            spells: Option<WidgetRef>,
+            context_menu: Option<WidgetRef>,
+            placement: Placement,
+            auto_size: bool,
+            default_axes: [bool; 2],
+            z: i32,
+            hidden: bool,
+            hide: Parts,
+            enabled: bool = true,
+            binding: Binding,
+            text: String,
+            text_y: Option<i32>,
+            text_shift_on_press: bool,
+            activate_on_press: bool,
+            value_y: Option<i32>,
+            value_text: Option<String>,
+            tooltip: String,
+            automation: Automation,
+            drag: Option<Drag>,
+            reports_release: bool,
+            colors: Colors,
+            table_inner_edge: Option<TableInnerEdge>,
+            table_style: Option<TableStyle>,
+            table_fill: Option<TableFill>,
+            style: Option<StyleRef>,
+            state_styles: [Option<StyleRef>; 6],
+            images: Vec<ImageUse>,
+            components: Vec<ControlId>,
+            initial_value: f64,
+            opacity: f32 = 1.0,
+            rotation: f64,
+            intercepts_mouse: bool = true,
+            viewport: Option<[i32; 2]>,
+            mapper: Option<String>,
+            menu_cycle: bool,
+            menu_arrow: bool = true,
+            menu_hierarchy: Option<Vec<MenuNode>>,
+            rebuild_values: Vec<String>,
+            highlight_boost: u8,
+            popup_display: Option<bool>,
+            active_index: Option<i32>,
+            value: Option<Value>,
+            waveform: Option<Waveform>,
+            uvi_wave_view_request: Option<UviWaveViewRequest>,
+            meter: Option<MeterAddress>,
+            uvi_meter_request: Option<UviMeterRequest>,
+            meter_range: Option<[i32; 2]>,
+        }
+    }
 }
 
 impl Widget {
-    /// A visible, enabled widget with no binding, text or images.
-    pub fn new(name: impl Into<String>, page: PageRef, rect: Rect, kind: Kind) -> Self {
-        Self {
-            name: name.into(),
-            source_id: None,
-            page,
-            parent: None,
-            shows: None,
-            spells: None,
-            rect,
-            placement: Placement::Pixels,
-            auto_size: false,
-            default_axes: [false; 2],
-            z: 0,
-            hidden: false,
-            hide: Parts::default(),
-            enabled: true,
-            kind,
-            binding: Binding::None,
-            text: String::new(),
-            text_y: None,
-            text_shift_on_press: false,
-            activate_on_press: false,
-            value_y: None,
-            value_text: None,
-            tooltip: String::new(),
-            automation: Automation::default(),
-            drag: None,
-            reports_release: false,
-            colors: Colors::default(),
-            table_inner_edge: None,
-            table_style: None,
-            table_fill: None,
-            style: None,
-            state_styles: [None; 6],
-            images: Vec::new(),
-            components: Vec::new(),
-            initial_value: 0.0,
-            opacity: 1.0,
-            rotation: 0.,
-            intercepts_mouse: true,
-            viewport: None,
-            mapper: None,
-            menu_cycle: false,
-            menu_arrow: true,
-            menu_hierarchy: None,
-            popup_display: None,
-            active_index: None,
-            value: None,
-            waveform: None,
-            uvi_wave_view_request: None,
-            meter: None,
-            uvi_meter_request: None,
-            meter_range: None,
-        }
-    }
-
     /// The image this widget uses in `role`, if any.
     pub fn image(&self, role: Role) -> Option<AssetRef> {
         self.images.iter().find(|i| i.role == role).map(|i| i.asset)
     }
 
-    /// A button or switch with no text: its picture carries the label (an
-    /// icon, baked words) or is a deliberately invisible hit area, so a
-    /// vector presentation keeps it rather than draw a blank box.
+    /// A button or switch whose picture carries the label (no text, has strip).
     pub fn label_in_image(&self) -> bool {
         matches!(self.kind, Kind::Button { .. } | Kind::Switch)
             && self.text.trim().is_empty()
@@ -725,23 +628,20 @@ impl Widget {
 /// How a widget's position is given.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Placement {
-    /// [`Widget::rect`]'s `x`/`y`.
     #[default]
     Pixels,
-    /// A cell of the source's layout grid, 1-based (KSP `move_control`).
-    Grid { column: u32, row: u32 },
+    Grid {
+        column: u32,
+        row: u32,
+    },
 }
 
 /// How the host sees a control.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Automation {
-    /// Name in the host's automation list, when it differs from the text.
     pub name: Option<String>,
-    /// Abbreviation for narrow host displays (KSP `SHORT_NAME`).
     pub short_name: Option<String>,
-    /// Whether the host may automate it (KSP `ALLOW_AUTOMATION`).
     pub allowed: bool,
-    /// Fixed automation slot (KSP `AUTOMATION_ID`, 0..=2047).
     pub id: Option<u32>,
 }
 
@@ -764,11 +664,7 @@ pub enum Value {
     Text(String),
     Integers(Vec<i32>),
     Reals(Vec<f64>),
-    /// Transient OS drop payload; never published as a widget value snapshot.
-    DropPath {
-        kind: DropKind,
-        path: String,
-    },
+    DropPath { kind: DropKind, path: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -787,7 +683,7 @@ pub struct MeterAddress {
     pub bus: Option<i32>,
 }
 
-/// Authored Falcon element identity, independent of DSP packing or UI order.
+/// Authored element identity, independent of DSP packing or UI order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UviMeterScope {
     Program,
@@ -798,19 +694,15 @@ pub enum UviMeterScope {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct UviMeterRequest {
-    /// Canonical promoted-element ordinal exposed by Lua `__id`.
     pub element_id: u32,
-    /// Actual XML NodeId from the same promoted element's retained source map.
     pub element_node: u32,
     pub scope: UviMeterScope,
     pub bus_id: u32,
     pub use_output: bool,
-    /// Authored mono-sum request; no channel averaging law is implied here.
     pub display_as_mono: bool,
 }
 
-/// Attached source zone and waveform properties. Zone is the native ID, not
-/// an index into a translated sample list; the importer resolves that identity.
+/// Attached source zone and waveform properties.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Waveform {
     pub zone: i32,
@@ -819,22 +711,12 @@ pub struct Waveform {
     pub table: Vec<i32>,
     pub highlighted: Option<u32>,
     pub midi_start_note: u8,
-    /// The zone's sample as columns of (lowest, highest) level, ±127 full
-    /// scale; empty until the host read it.
     pub peaks: Vec<[i8; 2]>,
-    /// The sample's length, for the cursor.
     pub length_us: i64,
-    /// Drawn as the sample's line seen through (KSP `WF_VIS_MODE` X-ray).
     pub xray: bool,
-    /// Per column of [`Waveform::peaks`], how many samples fall in each of
-    /// [`WAVE_BINS`] bands, top (+1) to bottom (-1): the X-ray's ink.
     pub density: Vec<u16>,
-    /// A wavetable's frames, each [`FRAME_POINTS`] levels, ±127 full scale.
     pub frames: Vec<Vec<i8>>,
-    /// The frame the table plays: its group's position, nearest frame.
     pub frame: usize,
-    /// Alphas the source set: background, wave, wave end, other frames,
-    /// their end (KSP `BG_ALPHA`, `WAVE_ALPHA`, ..., 0 to 255).
     pub alpha: [Option<u8>; 5],
 }
 
@@ -843,32 +725,26 @@ pub const WAVE_BINS: usize = 64;
 /// Points a wavetable frame is drawn through.
 pub const FRAME_POINTS: usize = 256;
 
-/// Exact authored WaveView display request. This does not assert that a
-/// sample provider, oscillator binding or native paint law is available.
+/// Exact authored WaveView display request.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UviWaveViewRequest {
     pub sample: UviWaveViewSample,
-    /// Assignment-time module context; never substitute a host CWD/search root.
     pub script_directory: Option<String>,
     pub binding: UviWaveViewBinding,
     pub colors: UviWaveViewColors,
 }
 
-/// Manual display sample, independent of the bound oscillator's own sample.
-/// Unspecified leaves the native default unknown. Empty strings remain authored.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum UviWaveViewSample {
     #[default]
     Unspecified,
-    /// An explicit sample=nil assignment, independent of an unset constructor.
     Cleared,
-    /// Original authored path; resolve with its authenticated source context.
     Manual(String),
-    /// The Lua source remains intact; do not invent a usable sample request.
-    Unsupported { type_name: String },
+    Unsupported {
+        type_name: String,
+    },
 }
 
-/// A retained oscillator request, never a Kontakt zone ID or sample edit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum UviWaveViewBinding {
     #[default]
@@ -882,74 +758,50 @@ pub enum UviWaveViewBinding {
     },
 }
 
-/// Each unset color leaves that native default unknown. Invalid authored values
-/// also retain a per-property finding; these are requests, not painted colors.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct UviWaveViewColors {
-    pub playback_cursor: Option<Rgba>,
-    pub high_wave: Option<Rgba>,
-    pub low_wave: Option<Rgba>,
-    pub axis: Option<Rgba>,
-    pub channel_separator: Option<Rgba>,
-    pub sample_name: Option<Rgba>,
-    pub sample_name_background: Option<Rgba>,
+opt_rgba_struct! {
+    /// Authored WaveView color requests.
+    pub struct UviWaveViewColors {
+        playback_cursor, high_wave, low_wave, axis,
+        channel_separator, sample_name, sample_name_background,
+    }
 }
 
-/// The drag gesture of a continuous control: which way it moves, and how
-/// far the pointer travels to sweep the whole range. The translator sets
-/// its format's law; the renderer only follows it.
+/// The drag gesture of a continuous control.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Drag {
     pub axis: Orientation,
     pub sweep: Sweep,
 }
 
-/// How far a drag travels to sweep a control's whole range, in view
-/// points at 100 % (the renderer scales them with the view).
+/// How far a drag travels to sweep a control's whole range, in view points at 100%.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Sweep {
-    /// A fixed distance, whatever the control's size.
     Points(f64),
-    /// This many times the control's own length along the axis.
     Lengths(f64),
 }
 
-/// Colours of the stock drawing (KSP `*_COLOR` control parameters).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Colors {
-    pub background: Option<Rgba>,
-    pub on: Option<Rgba>,
-    pub off: Option<Rgba>,
-    pub bar: Option<Rgba>,
-    /// Authored menu border and right-hand arrow ink.
-    pub outline: Option<Rgba>,
-    pub arrow: Option<Rgba>,
-    pub peak: Option<Rgba>,
-    pub overload: Option<Rgba>,
-    pub zero_line: Option<Rgba>,
-    pub wave: Option<Rgba>,
-    pub wave_cursor: Option<Rgba>,
-    pub slice_markers: Option<Rgba>,
-    /// A wave's gradient end, and a wavetable's other frames and their end.
-    pub wave_end: Option<Rgba>,
-    pub wavetable: Option<Rgba>,
-    pub wavetable_end: Option<Rgba>,
+opt_rgba_struct! {
+    /// Colours of the stock drawing.
+    pub struct Colors {
+        background, on, off, bar, outline, arrow, peak, overload,
+        zero_line, wave, wave_cursor, slice_markers, wave_end, wavetable, wavetable_end,
+    }
 }
 
-/// Table separator policy. An unknown native default colour remains unset.
+/// Table separator policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableInnerEdge {
     pub visible: bool,
     pub color: Option<Rgba>,
 }
 
-/// Supported authored table background/bar drawing. Native gloss is uncalibrated.
+/// Supported authored table background/bar drawing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableFill {
     Solid,
 }
 
-/// Parts of a control hidden individually (KSP `HIDE_PART_*`).
+/// Parts of a control hidden individually.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Parts {
     pub background: bool,
@@ -961,7 +813,6 @@ pub struct Parts {
 /// What a widget is, with the data only that kind has.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
-    /// Container for other widgets; draws nothing of its own but its images.
     Panel,
     Knob {
         range: Range,
@@ -971,26 +822,19 @@ pub enum Kind {
         range: Range,
         orientation: Orientation,
     },
-    /// A latching on/off button (KSP `ui_button`, Lua `OnOffButton`) or a
-    /// momentary one (Lua `Button`).
     Button {
         momentary: bool,
     },
-    /// KSP `ui_switch`: latching, drawn as a switch.
     Switch,
     Menu {
         items: Vec<MenuItem>,
     },
     Label,
-    /// `arrows`: step buttons beside the value (KSP `SHOW_ARROWS`).
     ValueEdit {
         range: Range,
         display: Display,
         arrows: bool,
     },
-    /// `cells`: initial values, one per column (may be shorter than `columns`);
-    /// `steps_shown`: number of leading columns displayed across the full widget
-    /// width (KSP `set_table_steps_shown`); absent means all columns.
     Table {
         columns: u32,
         range: Range,
@@ -998,34 +842,21 @@ pub enum Kind {
         cells: Vec<f64>,
         steps_shown: Option<u32>,
     },
-    /// `sensitivity`: per-axis drag sensitivity in source units (KSP
-    /// `MOUSE_BEHAVIOUR_X`/`_Y`); `mouse_mode`: the source's pointer mode,
-    /// verbatim (KSP `MOUSE_MODE`), until its meanings are verified.
     Xy {
         cursors: u32,
         sensitivity: [Option<u32>; 2],
         mouse_mode: Option<i32>,
     },
     Waveform,
-    /// `three_d`: every frame drawn, not only the current one (KSP
-    /// `WT_VIS_MODE` `$NI_WT_VIS_3D`); `parallax`: how far the frames step
-    /// apart across and down, millionths (KSP `PARALLAX_X`/`_Y`).
     Wavetable {
         three_d: bool,
         parallax: [i32; 2],
     },
-    /// `channel`: the output channel it shows (0 left, 1 right; KSP
-    /// `attach_level_meter`); `None` shows nothing. `bus`: the instrument bus
-    /// it reads, `None` the part's output.
     LevelMeter {
         orientation: Orientation,
         channel: Option<u8>,
         bus: Option<u8>,
     },
-    /// `base_path`: the folder it opens at (KSP `BASEPATH`); `files`: what it lists;
-    /// `column_width`: list column width in pixels; `tops`: the first row
-    /// each open column shows (the player's scrolling). The selected path
-    /// is the widget's text.
     FileSelector {
         base_path: Option<String>,
         files: Files,
@@ -1033,30 +864,21 @@ pub enum Kind {
         tops: Vec<u32>,
     },
     TextEdit,
-    /// A static picture (Lua `Image`); KSP pictures on labels are [`Kind::Label`].
     Image,
-    /// An invisible target files are dropped on. `takes`: how many audio,
-    /// MIDI and array files it accepts (0 none, 1 one, more any number);
-    /// `drag`: whether a drag passing over it calls back too, not only
-    /// the drop.
     MouseArea {
         takes: [u16; 3],
         drag: bool,
     },
-    /// A shape a Kontakt 8 `native_ui` page draws, filled with
-    /// `colors.background`.
     Shape(Shape),
-    /// What a Kontakt 8 `native_ui` page's painter drew, in page points.
     Canvas(Vec<Paint>),
 }
 
 /// A [`Kind::Shape`]'s outline.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shape {
-    /// A rectangle with rounded corners of `radius` points.
-    Rect { radius: f64 },
-    /// An arc of a ring `thickness` points wide, inside the widget's bounds,
-    /// from `start` degrees (0 at 3 o'clock, clockwise) over `sweep`.
+    Rect {
+        radius: f64,
+    },
     Ring {
         thickness: f64,
         start: f64,
@@ -1077,19 +899,14 @@ pub struct Range {
     pub min: f64,
     pub max: f64,
     pub default: f64,
-    /// Smallest change; `None` for continuous.
     pub step: Option<f64>,
 }
 
 /// How a numeric value reads as text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Display {
-    /// Shown value = raw value / `ratio` (KSP display ratio); a value
-    /// edit's 0 shows note names.
     pub ratio: f64,
-    /// Unit suffix or Falcon `Unit` name; empty for none.
     pub unit: String,
-    /// Readout formatting policy.
     pub format: ValueFormat,
 }
 
@@ -1107,57 +924,7 @@ impl Display {
     /// Formats a readout only; the raw value and edit conversion remain unchanged.
     pub fn format_value(&self, value: f64, integer: bool) -> String {
         if self.format == ValueFormat::CompactTrimmed {
-            // Port v1 4bffbb18:src/ui/uvi_instrument.rs::unit_text/number_text.
-            let number = |value: f64, integer: bool| {
-                if integer {
-                    format!("{value:.0}")
-                } else {
-                    format!("{value:.3}")
-                        .trim_end_matches('0')
-                        .trim_end_matches('.')
-                        .to_owned()
-                }
-            };
-            let (value, suffix) = match self.unit.as_str() {
-                "Percent" => (value, "%"),
-                "PercentNormalized" => (value * 100., "%"),
-                "Seconds" if value.abs() < 1. => (value * 1000., "ms"),
-                "Seconds" => (value, "s"),
-                "MilliSeconds" if value.abs() > 1000. => (value / 1000., "s"),
-                "MilliSeconds" => (value, "ms"),
-                "Hertz" if value.abs() > 1000. => (value / 1000., "kHz"),
-                "Hertz" => (value, "Hz"),
-                "Decibels" => (value, "dB"),
-                "LinearGain" if value <= 0. => return "-inf dB".into(),
-                "LinearGain" => (20. * value.log10(), "dB"),
-                "Pan" if value == 0. => return "Center".into(),
-                "SemiTones" => (value, "st"),
-                // The reference: "switches to semitones above 100 cents".
-                "Cents" if value.abs() > 100. => (value / 100., "st"),
-                "Cents" => (value, "ct"),
-                "Megabyte" => (value, "MB"),
-                // "display int value into MIDI value (ex C3)": middle C is C3.
-                "MidiKey" => {
-                    const NAMES: [&str; 12] = [
-                        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-                    ];
-                    let key = value.round() as i32;
-                    return format!(
-                        "{}{}",
-                        NAMES
-                            .get(key.rem_euclid(12) as usize)
-                            .copied()
-                            .unwrap_or_default(),
-                        key.div_euclid(12) - 2
-                    );
-                }
-                // shortcut: the filter's own formatting is not calibrated against native readouts.
-                "" | "Generic" | "UviFilter" | "Pan" => {
-                    return number(value, integer);
-                }
-                suffix => (value, suffix),
-            };
-            return format!("{} {suffix}", number(value + 0., false));
+            return format_compact(&self.unit, value, integer);
         }
         let value = value / if self.ratio == 0. { 1. } else { self.ratio };
         let number = if value.fract() == 0. {
@@ -1169,416 +936,53 @@ impl Display {
     }
 }
 
-/// Which files a file selector lists (KSP `FILE_TYPE`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Files {
-    /// No `FILE_TYPE`: Kontakt 8 lists MIDI files, drawn with the audio icon
-    /// (oracle probe fs3.ksp).
-    #[default]
-    Any,
-    Audio,
-    Midi,
-    /// Saved arrays / script data (KSP `$NI_FILE_TYPE_ARRAY`).
-    Data,
-}
-
-impl Files {
-    /// What file type `kind` lists: MIDI (2), arrays (3), audio (4), else
-    /// [`Files::Any`] (the script manual's file type constants).
-    #[must_use]
-    pub fn of_type(kind: i32) -> Self {
-        match kind {
-            2 => Self::Midi,
-            3 => Self::Data,
-            4 => Self::Audio,
-            _ => Self::Any,
-        }
-    }
-
-    /// The file extensions it lists.
-    #[must_use]
-    pub fn extensions(self) -> &'static [&'static str] {
-        match self {
-            Self::Any | Self::Midi => &["mid", "midi"],
-            Self::Audio => &["wav", "aif", "aiff", "ncw", "flac", "ogg"],
-            Self::Data => &["nka"],
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Orientation {
-    #[default]
-    Vertical,
-    Horizontal,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct MenuItem {
-    pub text: String,
-    pub value: i32,
-    pub visible: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MenuNode {
-    pub label: String,
-    pub item_index: Option<usize>,
-    pub children: Vec<MenuNode>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MenuHierarchyError {
-    EmptySegment,
-    DuplicatePath,
-    LeafIsAlsoBranch,
-    RendererLimit,
-}
-
-/// Falcon's documented slash paths, preserving original item indices/order.
-/// Ambiguous native cases stay unmodeled rather than choosing a value silently.
-pub fn menu_hierarchy(items: &[MenuItem]) -> Result<Vec<MenuNode>, MenuHierarchyError> {
-    struct Node {
-        label: String,
-        item_index: Option<usize>,
-        children: Vec<usize>,
-    }
-    fn materialize(at: usize, nodes: &mut [Node]) -> Option<MenuNode> {
-        let node = nodes.get_mut(at)?;
-        let label = std::mem::take(&mut node.label);
-        let item_index = node.item_index;
-        let children = std::mem::take(&mut node.children)
-            .into_iter()
-            .filter_map(|child| materialize(child, nodes))
-            .collect();
-        Some(MenuNode {
-            label,
-            item_index,
-            children,
-        })
-    }
-    let mut roots = Vec::new();
-    let mut nodes = Vec::<Node>::new();
-    let mut lookup = std::collections::HashMap::<(Option<usize>, &str), usize>::new();
-    for (item_index, item) in items.iter().enumerate().filter(|(_, item)| item.visible) {
-        let parts: Vec<_> = item.text.split('/').take(33).collect();
-        if parts.iter().any(|part| part.is_empty()) {
-            return Err(MenuHierarchyError::EmptySegment);
-        }
-        if parts.len() > 32 {
-            return Err(MenuHierarchyError::RendererLimit);
-        }
-        let mut parent = None;
-        for (depth, label) in parts.iter().enumerate() {
-            let at = match lookup.get(&(parent, *label)) {
-                Some(&at) => at,
-                None => {
-                    if nodes.len() >= 16_384 {
-                        return Err(MenuHierarchyError::RendererLimit);
-                    }
-                    let at = nodes.len();
-                    nodes.push(Node {
-                        label: (*label).into(),
-                        item_index: None,
-                        children: Vec::new(),
-                    });
-                    lookup.insert((parent, *label), at);
-                    if let Some(parent) = parent.and_then(|p| nodes.get_mut(p)) {
-                        parent.children.push(at);
-                    } else {
-                        roots.push(at);
-                    }
-                    at
-                }
-            };
-            let Some(node) = nodes.get_mut(at) else {
-                break;
-            };
-            if depth + 1 == parts.len() {
-                if node.item_index.is_some() {
-                    return Err(MenuHierarchyError::DuplicatePath);
-                }
-                if !node.children.is_empty() {
-                    return Err(MenuHierarchyError::LeafIsAlsoBranch);
-                }
-                node.item_index = Some(item_index);
-                break;
-            }
-            if node.item_index.is_some() {
-                return Err(MenuHierarchyError::LeafIsAlsoBranch);
-            }
-            parent = Some(at);
-        }
-    }
-    Ok(roots
-        .into_iter()
-        .filter_map(|at| materialize(at, &mut nodes))
-        .collect())
-}
-
-/// What a widget shows and edits.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum Binding {
-    /// Nothing: panels, static labels and images.
-    #[default]
-    None,
-    /// A host-visible control in the headless control service.
-    Control(ControlId),
-    /// Script memory with no host control behind it (a `ui_table`'s cells, a
-    /// label written at runtime), by script slot and variable name.
-    Variable { script: u8, name: String },
-    /// Direct binding to a format-neutral IR parameter (zero script VM overhead).
-    Param(ParamBinding),
-    /// A level meter's signal: an output bus, or the instrument when `None`.
-    Meter { bus: Option<u32>, channel: u8 },
-}
-
-/// A bitmap a widget is drawn with, and what it is for.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ImageUse {
-    pub asset: AssetRef,
-    pub role: Role,
-    /// A fixed frame (KSP `PICTURE_STATE`); `None` lets the value choose.
-    pub frame: Option<u32>,
-    /// Which of the widget's parts it draws: an XY pad cursor's index; 0
-    /// for anything else.
-    pub part: u32,
-    /// Source-pixel `[x, y]` inset inside the widget bounds before drawing.
-    pub inset: [f32; 2],
-    /// How this image selects its active strip frame.
-    pub strip_mode: StripMode,
-}
-
-impl ImageUse {
-    pub const fn new(asset: AssetRef, role: Role) -> Self {
-        Self {
-            asset,
-            role,
-            frame: None,
-            part: 0,
-            inset: [0.0, 0.0],
-            strip_mode: StripMode::Value,
-        }
-    }
-}
-
-/// What an image does for its widget; decides what [`Presentation::Kontra`] keeps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Role {
-    /// Static artwork that is part of the picture (a panel or label
-    /// background, a logo). Kept in both presentations.
-    Background,
-    /// Animation frames of a control's value (knob/slider/button/switch strip).
-    Strip,
-    /// A separately drawn moving part: slider handle, XY cursor, meter fill.
-    Handle,
-    Pressed,
-    Hover,
-    HoverPressed,
-}
-
-impl Role {
-    /// Whether vector controls replace this image.
-    pub fn replaced_by_vector(self) -> bool {
-        !matches!(self, Self::Background)
-    }
-}
-
-/// A file the interface draws with, loaded on demand by the renderer.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Asset {
-    /// Library-relative resource path, e.g. `"pictures/knob_big.png"`.
-    pub path: String,
-    pub kind: AssetKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum AssetKind {
-    Image(ImageMeta),
-    /// A bitmap font (KSP `get_font_id` picture font).
-    BitmapFont,
-    TrueTypeFont,
-}
-
-/// Layout of an image, from source metadata (KSP picture `.txt`, Lua args).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ImageMeta {
-    /// Animation frames stacked in the image; 1 for a still.
-    pub frames: u32,
-    /// Direction the frames are stacked in.
-    pub axis: Orientation,
-    pub alpha: bool,
-    /// One frame's pixel size, from the image file's header. A control
-    /// showing the image takes this size along each axis it does not
-    /// stretch, whatever size the source gave it (Kontakt's rule).
-    pub size: Option<Size>,
-    /// Stretches to the control across, down (Kontakt's sidecar
-    /// "Horizontal"/"Vertical Resizable").
-    pub stretch: [bool; 2],
-    /// Nine-slice fixed edges along the axes it stretches.
-    pub margins: Margins,
-}
-
-impl Default for ImageMeta {
-    fn default() -> Self {
-        Self {
-            frames: 1,
-            axis: Orientation::Vertical,
-            alpha: true,
-            size: None,
-            stretch: [false; 2],
-            margins: Margins::default(),
-        }
-    }
-}
-
-/// Kontakt switch/button/dropdown strips: off, on, off pressed, on pressed,
-/// off hover, on hover (NI Kontakt 4 Player Developer Guide §5.4.2).
-/// A short legacy strip retains its off/on fallback; a held pointer wins over hover.
-pub fn kontakt_picture_frame(on: bool, held: bool, hovered: bool, frames: usize) -> usize {
-    let state = usize::from(on)
-        + if frames >= 6 {
-            if held {
-                2
-            } else if hovered {
-                4
-            } else {
-                0
-            }
+fn format_compact(unit: &str, value: f64, integer: bool) -> String {
+    const NOTE_NAMES: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    let number = |v: f64, int: bool| {
+        if int {
+            format!("{v:.0}")
         } else {
-            0
-        };
-    state.min(frames.saturating_sub(1))
-}
-
-/// Fixed edges of a stretchable image, in pixels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Margins {
-    pub top: u32,
-    pub bottom: u32,
-    pub left: u32,
-    pub right: u32,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct TextStyle {
-    pub font: Font,
-    /// Pixel size; `None` for the font's own.
-    pub size: Option<f32>,
-    /// Variable-font weight axis (`wght`, e.g. `600.0`, `700.0`); `None` uses the face default.
-    pub weight: Option<f32>,
-    /// Optional per-style horizontal `[left, right]` inset in source pixels, overriding [`TextPolicy`].
-    pub inset: Option<[f32; 2]>,
-    pub color: Rgba,
-    pub align: Align,
-}
-
-impl Default for TextStyle {
-    fn default() -> Self {
-        Self {
-            font: Font::Default,
-            size: None,
-            weight: None,
-            inset: None,
-            color: Rgba::default(),
-            align: Align::default(),
+            format!("{v:.3}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_owned()
         }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Font {
-    /// The renderer's interface face.
-    Default,
-    /// A source's numbered stock font (KSP `$CONTROL_PAR_FONT_TYPE` 0..=25).
-    Stock(i32),
-    /// A font named by the source (Lua font name).
-    Named(String),
-    /// A bitmap font asset. [`Presentation::Kontra`] draws [`Font::Default`] instead.
-    Bitmap(AssetRef),
-    File(AssetRef),
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Align {
-    Left,
-    #[default]
-    Center,
-    Right,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Rgba {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-    pub a: u8,
-}
-
-impl Rgba {
-    /// Opaque, from `0xRRGGBB`.
-    pub const fn rgb(packed: u32) -> Self {
-        Self {
-            r: (packed >> 16) as u8,
-            g: (packed >> 8) as u8,
-            b: packed as u8,
-            a: 255,
+    };
+    let (scaled, suffix) = match unit {
+        "Percent" => (value, "%"),
+        "PercentNormalized" => (value * 100., "%"),
+        "Seconds" if value.abs() < 1. => (value * 1000., "ms"),
+        "Seconds" => (value, "s"),
+        "MilliSeconds" if value.abs() > 1000. => (value / 1000., "s"),
+        "MilliSeconds" => (value, "ms"),
+        "Hertz" if value.abs() > 1000. => (value / 1000., "kHz"),
+        "Hertz" => (value, "Hz"),
+        "Decibels" => (value, "dB"),
+        "LinearGain" if value <= 0. => return "-inf dB".into(),
+        "LinearGain" => (20. * value.log10(), "dB"),
+        "Pan" if value == 0. => return "Center".into(),
+        "SemiTones" => (value, "st"),
+        "Cents" if value.abs() > 100. => (value / 100., "st"),
+        "Cents" => (value, "ct"),
+        "Megabyte" => (value, "MB"),
+        "MidiKey" => {
+            let key = value.round() as i32;
+            let name = NOTE_NAMES
+                .get(key.rem_euclid(12) as usize)
+                .copied()
+                .unwrap_or_default();
+            return format!("{name}{}", key.div_euclid(12) - 2);
         }
-    }
+        "" | "Generic" | "UviFilter" | "Pan" => return number(value, integer),
+        suffix => (value, suffix),
+    };
+    format!("{} {suffix}", number(scaled + 0., false))
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Size {
-    pub width: f64,
-    pub height: f64,
-}
-
-impl Size {
-    fn valid(self) -> bool {
-        self.width.is_finite() && self.height.is_finite() && self.width >= 0. && self.height >= 0.
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Rect {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
-
-impl Rect {
-    pub const fn new(x: i32, y: i32, width: u32, height: u32) -> Self {
-        Self {
-            x: x as f64,
-            y: y as f64,
-            width: width as f64,
-            height: height as f64,
-        }
-    }
-
-    fn valid(self) -> bool {
-        self.x.is_finite()
-            && self.y.is_finite()
-            && Size {
-                width: self.width,
-                height: self.height,
-            }
-            .valid()
-            && (self.x + self.width).is_finite()
-            && (self.y + self.height).is_finite()
-    }
-}
-
-/// Source UI meaning with no IR representation, e.g. an unknown control property.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Unsupported {
-    pub widget: Option<WidgetRef>,
-    /// Source feature, e.g. `"$CONTROL_PAR_MOUSE_BEHAVIOUR"`.
-    pub feature: String,
-    /// Authored value, verbatim.
-    pub value: String,
-}
+mod geometry;
+pub use geometry::*;
 
 /// How a library's interface is drawn: its two looks. Both lay out the
 /// same controls in the same places on the same pages.
@@ -1597,12 +1001,8 @@ impl Presentation {
     pub const LABELS: [&str; 2] = ["Original", "KONTRA"];
 }
 
-// ---------------------------------------------------------------- queries
-
-/// Documented Kontakt back-to-front type priority within one Z layer.
-/// Image is the shared-IR representation of a picture label; panels paint no
-/// pixels and retain their position before ordinary controls.
-fn kontakt_paint_rank(kind: &Kind) -> u8 {
+/// Documented back-to-front type priority within one global Z layer.
+fn global_paint_rank(kind: &Kind) -> u8 {
     match kind {
         Kind::Panel => 0,
         Kind::FileSelector { .. } => 1,
@@ -1625,7 +1025,6 @@ fn kontakt_paint_rank(kind: &Kind) -> u8 {
 
 impl Interface {
     /// Which assets `presentation` draws, indexed like [`Self::assets`].
-    /// Everything else need not be decoded, or may be released.
     pub fn needed_assets(&self, presentation: Presentation) -> Vec<bool> {
         let mut keep = vec![false; self.assets.len()];
         let mut mark = |a: AssetRef| {
@@ -1662,7 +1061,6 @@ impl Interface {
     /// Whether `widget` and every panel containing it are shown.
     pub fn visible(&self, widget: WidgetRef) -> bool {
         let mut at = Some(widget);
-        // Bounded so a malformed (unvalidated) cycle cannot hang the caller.
         for _ in 0..=self.widgets.len() {
             let Some(w) = at.and_then(|w| self.widgets.get(w.0)) else {
                 return true;
@@ -1675,30 +1073,25 @@ impl Interface {
         false
     }
 
-    /// `widget`'s rectangle in page coordinates. Uses [`Widget::rect`] as
-    /// is: resolve [`Placement::Grid`] and [`Widget::auto_size`] first.
+    /// `widget`'s rectangle in page coordinates.
     pub fn page_rect(&self, widget: WidgetRef) -> Rect {
         let Some(w) = self.widgets.get(widget.0) else {
             return Rect::default();
         };
         let (mut rect, mut parent) = (w.rect, w.parent);
         for _ in 0..self.widgets.len() {
-            let Some(p) = parent else { break };
-            let Some(p) = self.widgets.get(p.0) else {
+            let Some(p) = parent.and_then(|p| self.widgets.get(p.0)) else {
                 break;
             };
-            rect.x += p.rect.x - f64::from(p.viewport.map_or(0, |v| v[0]));
-            rect.y += p.rect.y - f64::from(p.viewport.map_or(0, |v| v[1]));
+            let [vx, vy] = p.viewport.unwrap_or([0, 0]);
+            rect.x += p.rect.x - f64::from(vx);
+            rect.y += p.rect.y - f64::from(vy);
             parent = p.parent;
         }
         rect
     }
 
-    /// `page`'s widgets back to front. Kontakt layers order by widget type,
-    /// then declaration order (KSP Control Parameters, `$CONTROL_PAR_Z_LAYER`).
-    /// Kontakt uses global layers; native graphs order siblings and draw each
-    /// panel's contents straight after the panel.
-    /// Requires a [validated](Self::validate) interface.
+    /// `page`'s widgets back to front. Requires a [validated](Self::validate) interface.
     pub fn draw_order(&self, page: PageRef) -> Vec<WidgetRef> {
         if let Some(order) = &self.paint_order {
             return order
@@ -1717,12 +1110,12 @@ impl Interface {
                 .collect();
             out.sort_by_key(|n| {
                 let w = self.widgets.get(n.0);
-                (w.map(|w| (w.z, kontakt_paint_rank(&w.kind))), n.0)
+                (w.map(|w| (w.z, global_paint_rank(&w.kind))), n.0)
             });
             return out;
         }
-        let mut children: Vec<Vec<WidgetRef>> = vec![Vec::new(); self.widgets.len() + 1];
         let root = self.widgets.len();
+        let mut children: Vec<Vec<WidgetRef>> = vec![Vec::new(); root + 1];
         for (n, w) in self.widgets.iter().enumerate() {
             if w.page == page
                 && let Some(siblings) = children.get_mut(w.parent.map_or(root, |p| p.0))
@@ -1733,7 +1126,7 @@ impl Interface {
         for c in &mut children {
             c.sort_by_key(|w| (self.widgets.get(w.0).map(|w| w.z), w.0));
         }
-        let mut out = Vec::with_capacity(self.widgets.len());
+        let mut out = Vec::with_capacity(root);
         let mut stack: Vec<WidgetRef> = children
             .get(root)
             .map_or_else(Vec::new, |c| c.iter().rev().copied().collect());
@@ -1752,27 +1145,22 @@ impl Interface {
             Some(_) => Ok(()),
         };
         for (n, p) in self.pages.iter().enumerate() {
-            if !p.size.valid() {
-                return Err(Error::PageGeometry(PageRef(n)));
-            }
+            ensure!(p.size.valid(), Error::PageGeometry(PageRef(n)));
             if let Some(a) = p.background.image {
                 asset(a, true)?;
             }
         }
         for (n, a) in self.assets.iter().enumerate() {
-            if let AssetKind::Image(m) = a.kind
-                && m.size.is_some_and(|s| !s.valid())
-            {
-                return Err(Error::AssetGeometry(AssetRef(n)));
-            }
+            ensure!(
+                !matches!(a.kind, AssetKind::Image(m) if m.size.is_some_and(|s| !s.valid())),
+                Error::AssetGeometry(AssetRef(n))
+            );
         }
         if let Some(order) = &self.paint_order {
             let mut seen = vec![false; self.widgets.len()];
             for &w in order {
                 let at = seen.get_mut(w.0).ok_or(Error::MissingWidget(w))?;
-                if *at {
-                    return Err(Error::DuplicatePaintWidget(w));
-                }
+                ensure!(!*at, Error::DuplicatePaintWidget(w));
                 *at = true;
             }
         }
@@ -1786,47 +1174,34 @@ impl Interface {
         }
         for (n, w) in self.widgets.iter().enumerate() {
             let at = WidgetRef(n);
-            if !w.rect.valid() {
-                return Err(Error::WidgetGeometry(at));
-            }
-            if w.page.0 >= self.pages.len() {
-                return Err(Error::MissingPage(at));
-            }
-            if w.style.is_some_and(|s| s.0 >= self.styles.len()) {
-                return Err(Error::MissingStyle(at));
-            }
+            ensure!(w.rect.valid(), Error::WidgetGeometry(at));
+            ensure!(w.page.0 < self.pages.len(), Error::MissingPage(at));
+            ensure!(
+                w.style.is_none_or(|s| s.0 < self.styles.len()),
+                Error::MissingStyle(at)
+            );
             for i in &w.images {
                 asset(i.asset, true)?;
             }
+            if let Some(m) = w.context_menu {
+                ensure!(m.0 < self.widgets.len(), Error::MissingWidget(m));
+            }
             if let Some(p) = w.parent {
                 let parent = self.widgets.get(p.0).ok_or(Error::MissingParent(at))?;
-                if !parent.kind.is_container() {
-                    return Err(Error::ParentNotPanel(at));
-                }
-                if parent.page != w.page {
-                    return Err(Error::ParentOnOtherPage(at));
-                }
+                ensure!(parent.kind.is_container(), Error::ParentNotPanel(at));
+                ensure!(parent.page == w.page, Error::ParentOnOtherPage(at));
             }
-            // A chain longer than the widget count must revisit a widget.
             let mut up = w.parent;
             for _ in 0..self.widgets.len() {
-                match up {
-                    Some(p) => {
-                        up = self
-                            .widgets
-                            .get(p.0)
-                            .ok_or(Error::MissingParent(at))?
-                            .parent
-                    }
-                    None => break,
-                }
+                let Some(p) = up else { break };
+                up = self
+                    .widgets
+                    .get(p.0)
+                    .ok_or(Error::MissingParent(at))?
+                    .parent;
             }
-            if up.is_some() {
-                return Err(Error::ParentCycle(at));
-            }
-            if !self.page_rect(at).valid() {
-                return Err(Error::WidgetGeometry(at));
-            }
+            ensure!(up.is_none(), Error::ParentCycle(at));
+            ensure!(self.page_rect(at).valid(), Error::WidgetGeometry(at));
         }
         if let Some(w) = self
             .unsupported
@@ -1840,51 +1215,24 @@ impl Interface {
     }
 }
 
-/// Why an [`Interface`] is malformed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
-    PageGeometry(PageRef),
-    WidgetGeometry(WidgetRef),
-    AssetGeometry(AssetRef),
-    DuplicatePaintWidget(WidgetRef),
-    MissingAsset(AssetRef),
-    /// An image slot names a font, or a font slot names an image.
-    AssetKind(AssetRef),
-    MissingPage(WidgetRef),
-    MissingStyle(WidgetRef),
-    MissingParent(WidgetRef),
-    /// An [`Unsupported`] entry names a widget that does not exist.
-    MissingWidget(WidgetRef),
-    ParentNotPanel(WidgetRef),
-    ParentOnOtherPage(WidgetRef),
-    ParentCycle(WidgetRef),
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::PageGeometry(p) => write!(f, "page {} has invalid geometry", p.0),
-            Self::WidgetGeometry(w) => write!(f, "widget {} has invalid geometry", w.0),
-            Self::AssetGeometry(a) => write!(f, "asset {} has invalid geometry", a.0),
-            Self::DuplicatePaintWidget(w) => write!(f, "widget {} repeats in paint order", w.0),
-            Self::MissingAsset(a) => write!(f, "asset {} does not exist", a.0),
-            Self::AssetKind(a) => write!(f, "asset {} is the wrong kind for its use", a.0),
-            Self::MissingPage(w) => write!(f, "widget {} is on a page that does not exist", w.0),
-            Self::MissingStyle(w) => {
-                write!(f, "widget {} names a text style that does not exist", w.0)
-            }
-            Self::MissingParent(w) => {
-                write!(f, "widget {} names a widget that does not exist", w.0)
-            }
-            Self::MissingWidget(w) => write!(f, "widget {} does not exist", w.0),
-            Self::ParentNotPanel(w) => write!(f, "widget {}'s parent is not a panel", w.0),
-            Self::ParentOnOtherPage(w) => write!(f, "widget {}'s parent is on another page", w.0),
-            Self::ParentCycle(w) => write!(f, "widget {} is inside itself", w.0),
-        }
+define_errors! {
+    /// Why an [`Interface`] is malformed.
+    pub enum Error {
+        PageGeometry(PageRef) => "page {} has invalid geometry",
+        WidgetGeometry(WidgetRef) => "widget {} has invalid geometry",
+        AssetGeometry(AssetRef) => "asset {} has invalid geometry",
+        DuplicatePaintWidget(WidgetRef) => "widget {} repeats in paint order",
+        MissingAsset(AssetRef) => "asset {} does not exist",
+        AssetKind(AssetRef) => "asset {} is the wrong kind for its use",
+        MissingPage(WidgetRef) => "widget {} is on a page that does not exist",
+        MissingStyle(WidgetRef) => "widget {} names a text style that does not exist",
+        MissingParent(WidgetRef) => "widget {} names a widget that does not exist",
+        MissingWidget(WidgetRef) => "widget {} does not exist",
+        ParentNotPanel(WidgetRef) => "widget {}'s parent is not a panel",
+        ParentOnOtherPage(WidgetRef) => "widget {}'s parent is on another page",
+        ParentCycle(WidgetRef) => "widget {} is inside itself",
     }
 }
-
-impl std::error::Error for Error {}
 
 #[cfg(test)]
 mod tests {
@@ -2351,6 +1699,53 @@ mod tests {
             });
         }
         assert_eq!(ui.validate(), Err(Error::AssetGeometry(AssetRef(0))));
+    }
+
+    #[test]
+    fn velocity_from_is_monotonic_and_clamped_to_midi_range() {
+        // Center: dead center is loudest, distance toward edge decreases velocity.
+        let c = VelocityFrom::Center;
+        assert_eq!(c.velocity(0.5, 0.5), 127);
+        assert!(c.velocity(0.5, 0.5) > c.velocity(0.75, 0.5));
+        assert!(c.velocity(0.75, 0.5) > c.velocity(1.0, 0.5));
+        assert!(c.velocity(0.0, 0.0) >= 1);
+        assert_eq!(c.velocity(f64::NAN, f64::INFINITY), 127);
+
+        // Vertical & Horizontal: strictly increasing along axis, spanning 1..=127.
+        assert_eq!(VelocityFrom::Vertical.velocity(0.5, 0.0), 1);
+        assert_eq!(VelocityFrom::Vertical.velocity(0.5, 1.0), 127);
+        assert!(
+            VelocityFrom::Vertical.velocity(0.5, 0.8) > VelocityFrom::Vertical.velocity(0.5, 0.2)
+        );
+        assert_eq!(VelocityFrom::Horizontal.velocity(0.0, 0.5), 1);
+        assert_eq!(VelocityFrom::Horizontal.velocity(1.0, 0.5), 127);
+
+        // Fixed: clamped to 1..=127.
+        assert_eq!(VelocityFrom::Fixed(0).velocity(0.5, 0.5), 1);
+        assert_eq!(VelocityFrom::Fixed(96).velocity(0.1, 0.9), 96);
+        assert_eq!(VelocityFrom::Fixed(200).velocity(0.5, 0.5), 127);
+    }
+
+    #[test]
+    fn highlight_and_alpha_hit_shape_validate_cleanly() {
+        let mut ui = sample();
+        ui.widgets[1].images.push(
+            ImageUse::new(AssetRef(1), Role::Highlight)
+                .with_hit_shape(HitShape::Alpha { threshold: 220 }),
+        );
+        ui.widgets[1].binding = Binding::Note {
+            key: 38,
+            velocity: VelocityFrom::Center,
+        };
+        ui.widgets[2].binding = Binding::Rebuild {
+            option: "drum.Snare".into(),
+            value: "14LBB1".into(),
+        };
+        ui.widgets[1].context_menu = Some(WidgetRef(2));
+        assert_eq!(ui.validate(), Ok(()));
+        assert_eq!(ui.needed_assets(Presentation::Kontra), [true, true, false]);
+        ui.widgets[1].context_menu = Some(WidgetRef(99));
+        assert_eq!(ui.validate(), Err(Error::MissingWidget(WidgetRef(99))));
     }
 }
 

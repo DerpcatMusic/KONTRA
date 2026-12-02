@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crossbeam_queue::ArrayQueue;
 
+pub mod edit;
 mod loading;
+pub mod mixer;
 pub use loading::{LoadProgress, LoadSnapshot, LoadStage};
 
 /// A fixed-capacity queue from one thread to another: commands into the
@@ -57,8 +59,9 @@ impl<T> Ring<T> {
 /// Parts a rack holds at most; publications carry one entry each.
 pub const MAX_PARTS: usize = 16;
 
-/// Instrument buses a part's meters can read.
-pub const BUSES: usize = 16;
+/// IR buses a part's meters can read: bus 0 (Main) plus Kontakt's 16
+/// instrument buses, in the `Scope::Bus` index space.
+pub const BUSES: usize = 17;
 
 /// Peak levels since the last publication, 0..1 (above 1 clips): the
 /// master's, each part's output's and each part's instrument buses'.
@@ -67,6 +70,430 @@ pub struct Meters {
     pub master: [f32; 2],
     pub parts: [[f32; 2]; MAX_PARTS],
     pub buses: [[[f32; 2]; BUSES]; MAX_PARTS],
+}
+
+/// Number of profiled audio-thread pipeline stages.
+pub const PERF_STAGES: usize = 7;
+
+/// Rolling block history depth for live CPU graphs.
+pub const PERF_HISTORY_LEN: usize = 64;
+
+/// Sample-to-sample jump threshold (`|Δs| > 0.35`) flagged as a click/discontinuity.
+pub const CLICK_THRESHOLD: f32 = 0.35;
+
+/// The 7 named real-time audio pipeline stages.
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PerfStage {
+    ScriptEvents = 0,
+    ModControl = 1,
+    VoiceRender = 2,
+    VoiceFxFilters = 3,
+    GroupsChains = 4,
+    BusMasterFx = 5,
+    HostMixOutput = 6,
+}
+
+impl PerfStage {
+    pub const ALL: [Self; PERF_STAGES] = [
+        Self::ScriptEvents,
+        Self::ModControl,
+        Self::VoiceRender,
+        Self::VoiceFxFilters,
+        Self::GroupsChains,
+        Self::BusMasterFx,
+        Self::HostMixOutput,
+    ];
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ScriptEvents => "Script & Events",
+            Self::ModControl => "Mod & Control",
+            Self::VoiceRender => "Voice Render",
+            Self::VoiceFxFilters => "Voice FX/Filters",
+            Self::GroupsChains => "Groups & Chains",
+            Self::BusMasterFx => "Bus & Master FX",
+            Self::HostMixOutput => "Host Mix & Output",
+        }
+    }
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Per-stage CPU timing summary (EMA average µs, peak µs, % of block budget).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StageProfile {
+    pub avg_us: f32,
+    pub peak_us: f32,
+    pub budget_pct: f32,
+}
+
+/// Zero-allocation snapshot of audio-thread CPU profiler and click diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PerfSnapshot {
+    pub stages: [StageProfile; PERF_STAGES],
+    pub total_avg_us: f32,
+    pub total_peak_us: f32,
+    pub total_cpu_pct: f32,
+    pub peak_cpu_pct: f32,
+    pub budget_us: f32,
+    pub history_cpu_pct: [f32; PERF_HISTORY_LEN],
+    pub history_stage_fracs: [[f32; PERF_STAGES]; PERF_HISTORY_LEN],
+    pub history_head: u8,
+    pub history_len: u8,
+    pub voices: u32,
+    pub xrun_count: u64,
+    pub click_count: u64,
+    pub max_delta: f32,
+    pub blocks: u64,
+}
+
+impl Default for PerfSnapshot {
+    fn default() -> Self {
+        Self {
+            stages: [StageProfile::default(); PERF_STAGES],
+            total_avg_us: 0.0,
+            total_peak_us: 0.0,
+            total_cpu_pct: 0.0,
+            peak_cpu_pct: 0.0,
+            budget_us: 0.0,
+            history_cpu_pct: [0.0; PERF_HISTORY_LEN],
+            history_stage_fracs: [[0.0; PERF_STAGES]; PERF_HISTORY_LEN],
+            history_head: 0,
+            history_len: 0,
+            voices: 0,
+            xrun_count: 0,
+            click_count: 0,
+            max_delta: 0.0,
+            blocks: 0,
+        }
+    }
+}
+
+impl PerfSnapshot {
+    /// Returns the `i`-th oldest history sample's CPU % (`0 <= i < history_len`).
+    #[must_use]
+    pub fn history_cpu_at(&self, i: usize) -> f32 {
+        let len = usize::from(self.history_len).min(PERF_HISTORY_LEN);
+        if i >= len || len == 0 {
+            return 0.0;
+        }
+        let head = usize::from(self.history_head) % PERF_HISTORY_LEN;
+        let start = (head + PERF_HISTORY_LEN - len) % PERF_HISTORY_LEN;
+        self.history_cpu_pct
+            .get((start + i) % PERF_HISTORY_LEN)
+            .copied()
+            .unwrap_or(0.0)
+    }
+}
+
+/// Zero-allocation audio-thread profiler and discontinuity scanner.
+#[derive(Clone, Copy, Debug)]
+pub struct PerfCollector {
+    prev_out: [f32; 2],
+    has_prev: bool,
+    snapshot: PerfSnapshot,
+}
+
+impl Default for PerfCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PerfCollector {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            prev_out: [0.0; 2],
+            has_prev: false,
+            snapshot: PerfSnapshot {
+                stages: [StageProfile {
+                    avg_us: 0.0,
+                    peak_us: 0.0,
+                    budget_pct: 0.0,
+                }; PERF_STAGES],
+                total_avg_us: 0.0,
+                total_peak_us: 0.0,
+                total_cpu_pct: 0.0,
+                peak_cpu_pct: 0.0,
+                budget_us: 0.0,
+                history_cpu_pct: [0.0; PERF_HISTORY_LEN],
+                history_stage_fracs: [[0.0; PERF_STAGES]; PERF_HISTORY_LEN],
+                history_head: 0,
+                history_len: 0,
+                voices: 0,
+                xrun_count: 0,
+                click_count: 0,
+                max_delta: 0.0,
+                blocks: 0,
+            },
+        }
+    }
+
+    /// Scans stereo output `buf` for sample-to-sample jumps `|Δs| > CLICK_THRESHOLD`.
+    pub fn scan_clicks(&mut self, buf: &[[f32; 2]]) -> u64 {
+        let mut clicks = 0u64;
+        let mut prev = self.prev_out;
+        let mut has_prev = self.has_prev;
+        let mut max_delta = self.snapshot.max_delta;
+        for &[l, r] in buf {
+            if has_prev {
+                let dl = (l - prev[0]).abs();
+                let dr = (r - prev[1]).abs();
+                let d = dl.max(dr);
+                if d.is_finite() {
+                    if d > max_delta {
+                        max_delta = d;
+                    }
+                    if dl > CLICK_THRESHOLD || dr > CLICK_THRESHOLD {
+                        clicks += 1;
+                    }
+                }
+            } else {
+                has_prev = true;
+            }
+            prev = [l, r];
+        }
+        self.prev_out = prev;
+        self.has_prev = has_prev;
+        self.snapshot.max_delta = max_delta;
+        self.snapshot.click_count = self.snapshot.click_count.saturating_add(clicks);
+        clicks
+    }
+
+    /// Records one audio block's stage durations (ns) and total duration (ns).
+    pub fn record_block(
+        &mut self,
+        stage_ns: [u64; PERF_STAGES],
+        total_ns: u64,
+        frames: usize,
+        rate: f64,
+        voices: u32,
+    ) {
+        const ALPHA: f32 = 0.125;
+        let budget_us = if frames > 0 && rate > 0.0 {
+            (frames as f64 * 1_000_000.0 / rate) as f32
+        } else {
+            0.0
+        };
+        let inv_pct = if budget_us > 0.0 {
+            100.0 / budget_us
+        } else {
+            0.0
+        };
+        let inv_frac = if budget_us > 0.0 {
+            1.0 / budget_us
+        } else {
+            0.0
+        };
+        let first = self.snapshot.blocks == 0;
+        let mut fracs = [0.0f32; PERF_STAGES];
+        for ((stage, &ns), frac) in self
+            .snapshot
+            .stages
+            .iter_mut()
+            .zip(&stage_ns)
+            .zip(&mut fracs)
+        {
+            let us = ns as f32 * 1e-3;
+            stage.avg_us = if first {
+                us
+            } else {
+                stage.avg_us + ALPHA * (us - stage.avg_us)
+            };
+            if us > stage.peak_us {
+                stage.peak_us = us;
+            }
+            stage.budget_pct = stage.avg_us * inv_pct;
+            *frac = us * inv_frac;
+        }
+        let total_us = total_ns as f32 * 1e-3;
+        self.snapshot.total_avg_us = if first {
+            total_us
+        } else {
+            self.snapshot.total_avg_us + ALPHA * (total_us - self.snapshot.total_avg_us)
+        };
+        if total_us > self.snapshot.total_peak_us {
+            self.snapshot.total_peak_us = total_us;
+        }
+        self.snapshot.budget_us = budget_us;
+        let block_cpu_pct = total_us * inv_pct;
+        self.snapshot.total_cpu_pct = self.snapshot.total_avg_us * inv_pct;
+        if block_cpu_pct > self.snapshot.peak_cpu_pct {
+            self.snapshot.peak_cpu_pct = block_cpu_pct;
+        }
+        if budget_us > 0.0 && total_us > budget_us {
+            self.snapshot.xrun_count = self.snapshot.xrun_count.saturating_add(1);
+        }
+        let idx = usize::from(self.snapshot.history_head) % PERF_HISTORY_LEN;
+        if let Some(slot) = self.snapshot.history_cpu_pct.get_mut(idx) {
+            *slot = block_cpu_pct;
+        }
+        if let Some(slot) = self.snapshot.history_stage_fracs.get_mut(idx) {
+            *slot = fracs;
+        }
+        self.snapshot.history_head = ((idx + 1) % PERF_HISTORY_LEN) as u8;
+        if usize::from(self.snapshot.history_len) < PERF_HISTORY_LEN {
+            self.snapshot.history_len += 1;
+        }
+        self.snapshot.voices = voices;
+        self.snapshot.blocks = self.snapshot.blocks.saturating_add(1);
+    }
+
+    #[must_use]
+    pub const fn snapshot(&self) -> &PerfSnapshot {
+        &self.snapshot
+    }
+}
+
+/// Lock-free atomic cells for [`PerfSnapshot`].
+pub struct PerfCells {
+    stage_avg_us: [AtomicU32; PERF_STAGES],
+    stage_peak_us: [AtomicU32; PERF_STAGES],
+    stage_budget_pct: [AtomicU32; PERF_STAGES],
+    total_avg_us: AtomicU32,
+    total_peak_us: AtomicU32,
+    total_cpu_pct: AtomicU32,
+    peak_cpu_pct: AtomicU32,
+    budget_us: AtomicU32,
+    history_cpu_pct: [AtomicU32; PERF_HISTORY_LEN],
+    history_stage_fracs: [[AtomicU32; PERF_STAGES]; PERF_HISTORY_LEN],
+    history_head: AtomicU32,
+    history_len: AtomicU32,
+    voices: AtomicU32,
+    xrun_count: AtomicU64,
+    click_count: AtomicU64,
+    max_delta: AtomicU32,
+    blocks: AtomicU64,
+}
+
+impl Default for PerfCells {
+    fn default() -> Self {
+        Self {
+            stage_avg_us: std::array::from_fn(|_| AtomicU32::new(0)),
+            stage_peak_us: std::array::from_fn(|_| AtomicU32::new(0)),
+            stage_budget_pct: std::array::from_fn(|_| AtomicU32::new(0)),
+            total_avg_us: AtomicU32::new(0),
+            total_peak_us: AtomicU32::new(0),
+            total_cpu_pct: AtomicU32::new(0),
+            peak_cpu_pct: AtomicU32::new(0),
+            budget_us: AtomicU32::new(0),
+            history_cpu_pct: std::array::from_fn(|_| AtomicU32::new(0)),
+            history_stage_fracs: std::array::from_fn(|_| {
+                std::array::from_fn(|_| AtomicU32::new(0))
+            }),
+            history_head: AtomicU32::new(0),
+            history_len: AtomicU32::new(0),
+            voices: AtomicU32::new(0),
+            xrun_count: AtomicU64::new(0),
+            click_count: AtomicU64::new(0),
+            max_delta: AtomicU32::new(0),
+            blocks: AtomicU64::new(0),
+        }
+    }
+}
+
+impl PerfCells {
+    pub fn publish(&self, snap: &PerfSnapshot) {
+        for (((avg, peak), pct), s) in self
+            .stage_avg_us
+            .iter()
+            .zip(&self.stage_peak_us)
+            .zip(&self.stage_budget_pct)
+            .zip(&snap.stages)
+        {
+            avg.store(s.avg_us.to_bits(), Ordering::Relaxed);
+            peak.store(s.peak_us.to_bits(), Ordering::Relaxed);
+            pct.store(s.budget_pct.to_bits(), Ordering::Relaxed);
+        }
+        self.total_avg_us
+            .store(snap.total_avg_us.to_bits(), Ordering::Relaxed);
+        self.total_peak_us
+            .store(snap.total_peak_us.to_bits(), Ordering::Relaxed);
+        self.total_cpu_pct
+            .store(snap.total_cpu_pct.to_bits(), Ordering::Relaxed);
+        self.peak_cpu_pct
+            .store(snap.peak_cpu_pct.to_bits(), Ordering::Relaxed);
+        self.budget_us
+            .store(snap.budget_us.to_bits(), Ordering::Relaxed);
+        if snap.history_len > 0 {
+            let last = (usize::from(snap.history_head) + PERF_HISTORY_LEN - 1) % PERF_HISTORY_LEN;
+            if let (Some(dst), Some(&val)) = (
+                self.history_cpu_pct.get(last),
+                snap.history_cpu_pct.get(last),
+            ) {
+                dst.store(val.to_bits(), Ordering::Relaxed);
+            }
+            if let (Some(dst_row), Some(src_row)) = (
+                self.history_stage_fracs.get(last),
+                snap.history_stage_fracs.get(last),
+            ) {
+                for (dst, &val) in dst_row.iter().zip(src_row) {
+                    dst.store(val.to_bits(), Ordering::Relaxed);
+                }
+            }
+        }
+        self.history_head
+            .store(u32::from(snap.history_head), Ordering::Relaxed);
+        self.history_len
+            .store(u32::from(snap.history_len), Ordering::Relaxed);
+        self.voices.store(snap.voices, Ordering::Relaxed);
+        self.xrun_count.store(snap.xrun_count, Ordering::Relaxed);
+        self.click_count.store(snap.click_count, Ordering::Relaxed);
+        self.max_delta
+            .store(snap.max_delta.to_bits(), Ordering::Relaxed);
+        self.blocks.store(snap.blocks, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn load(&self) -> PerfSnapshot {
+        let mut snap = PerfSnapshot::default();
+        for (((avg, peak), pct), dst) in self
+            .stage_avg_us
+            .iter()
+            .zip(&self.stage_peak_us)
+            .zip(&self.stage_budget_pct)
+            .zip(&mut snap.stages)
+        {
+            dst.avg_us = f32::from_bits(avg.load(Ordering::Relaxed));
+            dst.peak_us = f32::from_bits(peak.load(Ordering::Relaxed));
+            dst.budget_pct = f32::from_bits(pct.load(Ordering::Relaxed));
+        }
+        snap.total_avg_us = f32::from_bits(self.total_avg_us.load(Ordering::Relaxed));
+        snap.total_peak_us = f32::from_bits(self.total_peak_us.load(Ordering::Relaxed));
+        snap.total_cpu_pct = f32::from_bits(self.total_cpu_pct.load(Ordering::Relaxed));
+        snap.peak_cpu_pct = f32::from_bits(self.peak_cpu_pct.load(Ordering::Relaxed));
+        snap.budget_us = f32::from_bits(self.budget_us.load(Ordering::Relaxed));
+        for (dst, src) in snap.history_cpu_pct.iter_mut().zip(&self.history_cpu_pct) {
+            *dst = f32::from_bits(src.load(Ordering::Relaxed));
+        }
+        for (dst_row, src_row) in snap
+            .history_stage_fracs
+            .iter_mut()
+            .zip(&self.history_stage_fracs)
+        {
+            for (dst, src) in dst_row.iter_mut().zip(src_row) {
+                *dst = f32::from_bits(src.load(Ordering::Relaxed));
+            }
+        }
+        snap.history_head =
+            (self.history_head.load(Ordering::Relaxed) % PERF_HISTORY_LEN as u32) as u8;
+        snap.history_len = self
+            .history_len
+            .load(Ordering::Relaxed)
+            .min(PERF_HISTORY_LEN as u32) as u8;
+        snap.voices = self.voices.load(Ordering::Relaxed);
+        snap.xrun_count = self.xrun_count.load(Ordering::Relaxed);
+        snap.click_count = self.click_count.load(Ordering::Relaxed);
+        snap.max_delta = f32::from_bits(self.max_delta.load(Ordering::Relaxed));
+        snap.blocks = self.blocks.load(Ordering::Relaxed);
+        snap
+    }
 }
 
 /// What the engine is doing, for the header and the report.
@@ -95,6 +522,8 @@ pub struct Stats {
     pub missing_frames: u64,
     /// Commands the audio thread had to refuse or could not retire.
     pub dropped: u64,
+    /// Real-time stage profiler and click/discontinuity diagnostics.
+    pub perf: PerfSnapshot,
 }
 
 /// One block's time rendering, in ns, and the frames it rendered.
@@ -197,6 +626,7 @@ pub struct StatCells {
     notes_refused: AtomicU64,
     missing_frames: AtomicU64,
     dropped: AtomicU64,
+    perf: PerfCells,
     fresh: AtomicBool,
 }
 
@@ -216,6 +646,7 @@ impl StatCells {
         self.missing_frames
             .store(s.missing_frames, Ordering::Relaxed);
         self.dropped.store(s.dropped, Ordering::Relaxed);
+        self.perf.publish(&s.perf);
         self.fresh.store(true, Ordering::Release);
     }
 
@@ -233,6 +664,7 @@ impl StatCells {
             notes_refused: self.notes_refused.load(Ordering::Relaxed),
             missing_frames: self.missing_frames.load(Ordering::Relaxed),
             dropped: self.dropped.load(Ordering::Relaxed),
+            perf: self.perf.load(),
         })
     }
 }

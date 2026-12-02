@@ -15,6 +15,8 @@ const MAX_INCLUDE_DEPTH: u8 = 8;
 /// includes another many times cannot fan out without bound.
 const MAX_INCLUDES: u16 = 256;
 
+const SCOPE_HEADERS: [&str; 4] = ["global", "master", "group", "region"];
+
 /// The text as the translator reads it.
 pub(crate) struct Document {
     /// The opcodes of `<control>`.
@@ -49,8 +51,10 @@ pub(crate) fn document(text: &str, base: &Path) -> Document {
         problems: pre.problems,
     };
     if let Some(stray) = chunks.next().filter(|s| !s.trim().is_empty()) {
-        let detail = stray.trim().chars().take(60).collect();
-        doc.problems.push(("text outside headers".into(), detail));
+        doc.problems.push((
+            "text outside headers".into(),
+            stray.trim().chars().take(60).collect(),
+        ));
     }
     // Scopes by level: global, master, group, region. A header replaces its
     // own level and clears every level below it.
@@ -58,20 +62,15 @@ pub(crate) fn document(text: &str, base: &Path) -> Document {
     for chunk in chunks {
         let (name, body) = chunk.split_once('>').unwrap_or((chunk, ""));
         let ops = opcodes(body);
-        let level = match name.trim() {
-            "control" => {
-                doc.control.extend(ops);
-                continue;
-            }
-            "global" => 0,
-            "master" => 1,
-            "group" => 2,
-            "region" => 3,
-            other => {
-                doc.problems
-                    .push((format!("header <{other}>"), "opcodes not read".into()));
-                continue;
-            }
+        let header = name.trim();
+        if header == "control" {
+            doc.control.extend(ops);
+            continue;
+        }
+        let Some(level) = SCOPE_HEADERS.iter().position(|&h| h == header) else {
+            doc.problems
+                .push((format!("header <{header}>"), "opcodes not read".into()));
+            continue;
         };
         for scope in scopes.iter_mut().skip(level) {
             scope.clear();
@@ -80,25 +79,21 @@ pub(crate) fn document(text: &str, base: &Path) -> Document {
             *scope = ops;
         }
         if level == 3 {
-            doc.regions.push(merged(&scopes));
+            doc.regions.push(
+                scopes
+                    .iter()
+                    .flatten()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            );
         }
     }
     doc
 }
 
-/// Every scope's opcodes, later scopes overriding earlier ones.
-fn merged(scopes: &[Opcodes; 4]) -> Opcodes {
-    let mut all = Opcodes::new();
-    for scope in scopes {
-        all.extend(scope.clone());
-    }
-    all
-}
-
 /// The `name=value` pairs of a header body. A value runs to the next `name=`
 /// (so it may hold spaces) or the end of the body.
 fn opcodes(body: &str) -> Opcodes {
-    // (name start, name end, value start) for each opcode.
     let mut starts = Vec::new();
     let mut at_word = true;
     for (i, c) in body.char_indices() {
@@ -113,14 +108,16 @@ fn opcodes(body: &str) -> Opcodes {
         }
         at_word = c.is_whitespace();
     }
-    let mut ops = Opcodes::new();
-    for (n, &(start, name_end, value_start)) in starts.iter().enumerate() {
-        let end = starts.get(n + 1).map_or(body.len(), |next| next.0);
-        let name = body.get(start..name_end).unwrap_or_default();
-        let value = body.get(value_start..end).unwrap_or_default().trim();
-        ops.insert(name.into(), value.into());
-    }
-    ops
+    starts
+        .iter()
+        .enumerate()
+        .map(|(n, &(start, name_end, value_start))| {
+            let end = starts.get(n + 1).map_or(body.len(), |next| next.0);
+            let name = body.get(start..name_end).unwrap_or_default();
+            let value = body.get(value_start..end).unwrap_or_default().trim();
+            (name.into(), value.into())
+        })
+        .collect()
 }
 
 /// Comments, `#define` and `#include`, applied in file order. Defines are
@@ -151,11 +148,11 @@ impl Preprocess {
             } else if let Some(rest) = trimmed.strip_prefix("#include") {
                 self.include(rest.trim().trim_matches('"'), dir, depth);
             } else {
-                let mut line = line.to_string();
-                for (name, value) in &self.defines {
-                    line = line.replace(name.as_str(), value);
-                }
-                self.out.push_str(&line);
+                let expanded = self
+                    .defines
+                    .iter()
+                    .fold(line.to_string(), |acc, (k, v)| acc.replace(k.as_str(), v));
+                self.out.push_str(&expanded);
                 self.out.push('\n');
             }
         }
@@ -191,7 +188,7 @@ fn lexical(path: &Path) -> PathBuf {
         match part {
             Component::CurDir => {}
             Component::ParentDir => {
-                out.pop();
+                let _ = out.pop();
             }
             other => out.push(other),
         }

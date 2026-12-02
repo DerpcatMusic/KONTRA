@@ -12,5 +12,7 @@ workspace = true
 trace = []
 
 [dependencies]
+kontra-dsp-core = { path = "../../dsp/core" }
 kontra-stream = { path = "../stream" }
 smallvec = { workspace = true }
+moose-grain = { workspace = true }

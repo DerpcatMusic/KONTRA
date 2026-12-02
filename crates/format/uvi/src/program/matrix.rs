@@ -1,40 +1,49 @@
 //! A keygroup GainMatrix's cells and the macros that crossfade them.
-//!
-//! UVI scales a cell by each multiplicative connection on it: `(r < 0 ? 1 : 1 - r) + r * m`, `r` the ratio clamped to
-//! ±1 and `m` its source through the connection's mapper. A macro
-//! (`ConstantModulation`) is its `Value` plus each additive connection on
-//! it ([ref]: `value + r * m`), each of those ratios scaled the
-//! same multiplicative way. The mapper reads a bipolar
-//! source at `(x + 1) / 2` of its table, linearly between points, and
-//! scales by `Max` (or `-Min` below zero). A macro's position on it is its
-//! value, bipolar or not: its knob is 0..=1 (no saved one is negative), and
-//! VWinds' brightness bells are silent at 0 and reach full at CC 8, the
-//! script's "until CCVel == 8 the rest is the peaks from the gain matrix
-//! mappers" (CC 102 → Macro 1 at ratio 1, Value 0), so its release, which
-//! takes the macro back to its Value, falls silent. It indexes `len - 2` of its
-//! in-memory table; read here as `len - 1` of the saved one, assuming a
-//! guard copy of the last point (saved bells peak on their last point, so
-//! it is reachable). A variant crossfade (VWinds' "main brightness") is one
-//! bell-shaped mapper per variant over the macro's range.
 
 use kontra_ir as ir;
 use kontra_law::uvi::{KEY_SOURCE, LOWER_KEY_FOLLOW, UPPER_KEY_FOLLOW};
-
-/// MIDI's largest key; changing it changes the normalized key source range.
-const MIDI_KEY_MAX: u8 = 127;
-/// Native key-follow neutral note at [ref]; changing it moves the pivot.
-const KEY_FOLLOW_CENTER: u8 = 60;
-/// Native key-follow upper limit at [ref]; changing it moves saturation.
-const KEY_FOLLOW_MAX: u8 = 120;
-
 use roxmltree::Node;
 
 use super::{flag, index_of, modulation, num, source_node};
 
+const MIDI_KEY_MAX: u8 = 127;
+const KEY_FOLLOW_CENTER: u8 = 60;
+const KEY_FOLLOW_MAX: u8 = 120;
+
+fn xfer(source: ir::Source, table: Vec<f32>, stepped: bool) -> ir::Transfer {
+    ir::Transfer {
+        source,
+        table,
+        stepped,
+        ..Default::default()
+    }
+}
+
+fn const_xfer(value: f32) -> ir::Transfer {
+    xfer(ir::Source::Constant, vec![value], false)
+}
+
+fn is_plain_mod(c: Node) -> bool {
+    !flag(c, "Inverted") && !flag(c, "ConnectionMode")
+}
+
+fn clamped_ratio(program: Node, c: Node) -> Option<f32> {
+    Some(held_ratio(program, c)?.clamp(-1.0, 1.0))
+}
+
+fn is_leaf_macro(node: Node) -> bool {
+    node.has_tag_name("ConstantModulation") && inputs(node).next().is_none()
+}
+
+fn dest_children<'a, 'input>(
+    node: Node<'a, 'input>,
+    dest: &'static str,
+) -> impl Iterator<Item = Node<'a, 'input>> {
+    children(node).filter(move |c| c.attribute("Destination") == Some(dest))
+}
+
 /// The factor a cell's connection holds it at: a macro at its saved value,
-/// one with live inputs only when `saved` ([`live`] carries those). None
-/// for any other source, a modulated or inverted connection, or an integer
-/// mapper.
+/// or one with live inputs only when `saved`.
 pub(super) fn held(program: Node, connection: Node, saved: bool) -> Option<f32> {
     if flag(connection, "Bypass") {
         return Some(1.0);
@@ -48,9 +57,7 @@ pub(super) fn held(program: Node, connection: Node, saved: bool) -> Option<f32> 
     Some(scale(r, read(&table, x).unwrap_or(x)))
 }
 
-/// A cell's connection from a macro that has live inputs, as the source of
-/// its live factor: the macro as a blend of its inputs, read through the
-/// connection's mapper and law. None when an input is not carried.
+/// A cell's connection from a macro with live inputs, lowered onto `group`.
 pub(super) fn live(program: Node, connection: Node, group: &mut ir::Group) -> Option<ir::Source> {
     let source = source_node(program, connection)?;
     if flag(connection, "Bypass") || !source.has_tag_name("ConstantModulation") {
@@ -70,7 +77,6 @@ pub(super) fn live(program: Node, connection: Node, group: &mut ir::Group) -> Op
             .push(term(program, input, Some(&mut group.lfos))?);
     }
     let blend = ir::Source::Blend(index_of(&mut group.blends, blend));
-    // The cell's factor over the macro's position, at the mapper's points.
     let points = if table.is_empty() {
         vec![0.0, 1.0]
     } else {
@@ -79,18 +85,11 @@ pub(super) fn live(program: Node, connection: Node, group: &mut ir::Group) -> Op
     let table = points.iter().map(|&m| scale(r, m)).collect();
     Some(ir::Source::Shaped(index_of(
         &mut group.shapers,
-        ir::Transfer {
-            source: blend,
-            table,
-            ..Default::default()
-        },
+        xfer(blend, table, false),
     )))
 }
 
-/// An additive connection as a blend's term: its source through its
-/// mapper at its ratio, each live connection on that ratio a factor (a
-/// constant one folded in). None for a multiplicative one, an inverted bipolar one, a
-/// constant source, or a source not carried; an LFO only with `lfos`.
+/// An additive connection as a blend's term.
 pub(super) fn term(
     program: Node,
     input: Node,
@@ -101,53 +100,45 @@ pub(super) fn term(
     }
     let mut amount = num(input, "Ratio", 1.0).ok()? as f32;
     let mut factors = Vec::new();
-    for f in children(input).filter(|f| f.attribute("Destination") == Some("Ratio")) {
+    for f in dest_children(input, "Ratio") {
         let factor = factor(program, f, lfos.as_deref_mut())?;
-        match factor.input.source {
-            ir::Source::Constant => amount *= factor.at(factor.input.apply(1.0)),
-            _ => factors.push(factor),
+        if factor.input.source == ir::Source::Constant {
+            amount *= factor.at(factor.input.apply(1.0));
+        } else {
+            factors.push(factor);
         }
     }
     let input = read_through(program, input, lfos)?;
-    if input.source == ir::Source::Constant {
-        return None;
-    }
-    Some(ir::Term {
+    (input.source != ir::Source::Constant).then_some(ir::Term {
         input,
         amount,
         factors,
     })
 }
 
-/// A connection on a multiplicative parameter as the factor it scales it
-/// by: its source through its mapper at its ratio. None for
-/// one with `ConnectionMode` set, or a source not carried.
+/// A connection on a multiplicative parameter as its scaling factor.
 pub(super) fn factor(
     program: Node,
     connection: Node,
     lfos: Option<&mut Vec<ir::Lfo>>,
 ) -> Option<ir::Factor> {
-    if flag(connection, "ConnectionMode") {
-        return None;
-    }
-    let depth = held_ratio(program, connection)?.clamp(-1.0, 1.0);
-    Some(ir::Factor {
-        input: read_through(program, connection, lfos)?,
-        depth,
-    })
+    (!flag(connection, "ConnectionMode"))
+        .then(|| {
+            Some(ir::Factor {
+                depth: clamped_ratio(program, connection)?,
+                input: read_through(program, connection, lfos)?,
+            })
+        })
+        .flatten()
 }
 
-/// A multiplicative connection onto a script knob as a table of `f − 1`, `f`
-/// the factor the knob's place in its range is scaled by: its
-/// source through its mapper at its ratio. Preserves every piecewise-linear
-/// mapper breakpoint exactly without uniform resampling. None for a source not
-/// carried.
+/// A multiplicative connection onto a script knob as a table of `f − 1`.
 pub(super) fn knob_scale(
     program: Node,
     connection: Node,
     lfos: Option<&mut Vec<ir::Lfo>>,
 ) -> Option<ir::Transfer> {
-    let depth = held_ratio(program, connection)?.clamp(-1.0, 1.0);
+    let depth = clamped_ratio(program, connection)?;
     let input = read_through(program, connection, lfos)?;
     let factor = ir::Factor {
         input: input.clone(),
@@ -158,19 +149,10 @@ pub(super) fn knob_scale(
     } else {
         input.table.iter().map(|&y| factor.at(y) - 1.0).collect()
     };
-    Some(ir::Transfer {
-        source: input.source,
-        table,
-        smooth_s: input.smooth_s,
-        stepped: input.stepped,
-    })
+    Some(ir::Transfer { table, ..input })
 }
 
-/// `connection`'s [`transfer`], an inverted one read at `1 − x`: UVI flips
-/// a unipolar source before its mapper ([ref]: `1 − x`), a bipolar
-/// one to `−x`, which its mapper reads at `(1 − x)/2`: its table reversed
-/// too (VWinds' V2 bend on its EQ). Not an unmapped bipolar one, nor a
-/// held macro or bipolar script modulation.
+/// `connection`'s [`transfer`], reversing its table when `Inverted`.
 fn read_through(
     program: Node,
     connection: Node,
@@ -196,130 +178,101 @@ fn read_through(
     Some(t)
 }
 
-/// A connection's ratio with each connection on it scaling it the same
-/// multiplicative way; None when one of those is live (not a constant).
 pub(super) fn held_ratio(program: Node, connection: Node) -> Option<f32> {
     ratio(program, connection, false, false)
 }
 
-/// [`held_ratio`] passing over the key and live macro connections
-/// [`super::blend::keyed`] carries.
 pub(super) fn unkeyed_ratio(program: Node, connection: Node) -> Option<f32> {
     ratio(program, connection, true, true)
 }
 
-/// [`held_ratio`] passing over the live macros ([`macro_factors`]).
 pub(super) fn unmacroed_ratio(program: Node, connection: Node) -> Option<f32> {
     ratio(program, connection, false, true)
 }
 
 fn ratio(program: Node, connection: Node, keys: bool, macros: bool) -> Option<f32> {
     let mut r = num(connection, "Ratio", 1.0).ok()? as f32;
-    for f in children(connection).filter(|f| f.attribute("Destination") == Some("Ratio")) {
-        if keys && key_factor(program, f).is_some() || macros && macro_factor(program, f).is_some()
+    for f in dest_children(connection, "Ratio") {
+        if (keys && key_factor(program, f).is_some())
+            || (macros && macro_factor(program, f).is_some())
         {
             continue;
         }
-        // A live macro is held at its saved value where nothing carries it
-        // live: on a factor's own ratio, one level down.
         let input = match transfer(program, f, None)? {
             ir::Transfer {
                 source: ir::Source::Macro(_),
                 table,
                 ..
             } => {
-                let node = source_node(program, f)?;
-                let x = num(node, "Value", 0.0).ok()? as f32;
-                ir::Transfer {
-                    source: ir::Source::Constant,
-                    table: vec![read(&table, x).unwrap_or(x)],
-                    ..Default::default()
-                }
+                let x = num(source_node(program, f)?, "Value", 0.0).ok()? as f32;
+                const_xfer(read(&table, x).unwrap_or(x))
             }
             t => t,
         };
-        if flag(f, "Inverted") || flag(f, "ConnectionMode") || input.source != ir::Source::Constant
-        {
+        if !is_plain_mod(f) || input.source != ir::Source::Constant {
             return None;
         }
-        r *= scale(held_ratio(program, f)?.clamp(-1.0, 1.0), input.apply(1.0));
+        r *= scale(clamped_ratio(program, f)?, input.apply(1.0));
     }
     Some(r)
 }
 
-/// A connection from a key on a ratio, as the factor it scales it by: the
-/// key read through a table exact at each MIDI key `x` (VoiceParam evaluate
-/// [ref], `x` the note clamped to 0..=127): `Key` `x/127`, `KeyFollow`
-/// `(x/60)² − 1` below 60, else `√((min(x, 120) − 60)/60)`, `LinearKeyFollow`
-/// `(x − 60)/60` within ±1. A bipolar one is read at `(k + 1)/2` and its
-/// mapper's output is centred too. None for any other connection.
+/// A connection from a key source on a ratio, tabulated across MIDI keys 0..=127.
 pub(super) fn key_factor(program: Node, connection: Node) -> Option<ir::Factor> {
-    if flag(connection, "Inverted") || flag(connection, "ConnectionMode") {
+    if !is_plain_mod(connection) {
         return None;
     }
     let source = connection.attribute("Source")?;
     let key: fn(f32) -> f32 = match source {
         "@VoiceParam Key" => |x| KEY_SOURCE.eval(x / f32::from(MIDI_KEY_MAX)),
         "@VoiceParam KeyFollow" => |x| {
-            let center = f32::from(KEY_FOLLOW_CENTER);
-            let k = if x < center {
-                LOWER_KEY_FOLLOW.eval(x / center)
+            let c = f32::from(KEY_FOLLOW_CENTER);
+            let k = if x < c {
+                LOWER_KEY_FOLLOW.eval(x / c)
             } else {
-                UPPER_KEY_FOLLOW.eval((x.min(f32::from(KEY_FOLLOW_MAX)) - center) / center)
+                UPPER_KEY_FOLLOW.eval((x.min(f32::from(KEY_FOLLOW_MAX)) - c) / c)
             };
             (k + 1.0) / 2.0
         },
         "@VoiceParam LinearKeyFollow" => |x| {
-            let center = f32::from(KEY_FOLLOW_CENTER);
-            (((x - center) / center).clamp(-1.0, 1.0) + 1.0) / 2.0
+            let c = f32::from(KEY_FOLLOW_CENTER);
+            (((x - c) / c).clamp(-1.0, 1.0) + 1.0) / 2.0
         },
         _ => return None,
     };
     let table = mapper(connection)?;
-    // VoiceParameterEnvelope is bipolar for KeyFollow and LinearKeyFollow,
-    // not Key. The multiplicative connection
-    // centres the mapped output according to that source polarity
-    //, irrespective of the mapper's Min.
     let bipolar = source != "@VoiceParam Key";
-    let at = |x: f32| {
-        let position = key(x);
-        match read(&table, position) {
-            Some(y) if bipolar => (y + 1.0) / 2.0,
-            Some(y) => y,
-            None => position,
-        }
-    };
+    let points = (0..128u8)
+        .map(|k| {
+            let pos = key(f32::from(k));
+            match read(&table, pos) {
+                Some(y) if bipolar => (y + 1.0) / 2.0,
+                Some(y) => y,
+                None => pos,
+            }
+        })
+        .collect();
     Some(ir::Factor {
-        input: ir::Transfer {
-            source: ir::Source::Key,
-            table: (0..128u8).map(|x| at(f32::from(x))).collect(),
-            smooth_s: 0.0,
-            stepped: false,
-        },
-        depth: held_ratio(program, connection)?.clamp(-1.0, 1.0),
+        input: xfer(ir::Source::Key, points, false),
+        depth: clamped_ratio(program, connection)?,
     })
 }
 
-/// A live macro on a ratio ([`live_macro`], its script setting it) as the
-/// factor it scales the ratio by, read live through the connection's
-/// mapper and law (VWinds' bend range, Macro 3, set from the script's knob
-/// at `bendAmount/12`). None for any other connection.
+/// A live macro on a ratio as a scaling factor.
 pub(super) fn macro_factor(program: Node, connection: Node) -> Option<ir::Factor> {
-    if flag(connection, "Inverted") || flag(connection, "ConnectionMode") {
+    if !is_plain_mod(connection) {
         return None;
     }
     let input = transfer(program, connection, None)?;
     matches!(input.source, ir::Source::Macro(_)).then_some(())?;
     Some(ir::Factor {
         input,
-        depth: held_ratio(program, connection)?.clamp(-1.0, 1.0),
+        depth: clamped_ratio(program, connection)?,
     })
 }
 
-/// The [`macro_factor`]s on `connection`'s ratio.
 pub(super) fn macro_factors(program: Node, connection: Node) -> Vec<ir::Factor> {
-    children(connection)
-        .filter(|f| f.attribute("Destination") == Some("Ratio"))
+    dest_children(connection, "Ratio")
         .filter_map(|f| macro_factor(program, f))
         .collect()
 }
@@ -329,7 +282,6 @@ pub(super) fn bipolar(node: Node) -> bool {
     num(node, "Bipolar", 1.0).is_ok_and(|b| b != 0.0)
 }
 
-/// The multiplier `m` gives at ratio `r`.
 fn scale(r: f32, m: f32) -> f32 {
     if r < 0.0 {
         1.0 + r * m
@@ -338,56 +290,35 @@ fn scale(r: f32, m: f32) -> f32 {
     }
 }
 
-/// A cell connection's clamped ratio and mapper table (empty: none). None
-/// for an inverted, additive or modulated connection or an integer mapper.
 fn cell_law(connection: Node) -> Option<(f32, Vec<f32>)> {
-    let result = cell_law_value(connection);
+    let result = (is_plain_mod(connection) && children(connection).next().is_none())
+        .then(|| {
+            let r = (num(connection, "Ratio", 1.0).ok()? as f32).clamp(-1.0, 1.0);
+            Some((r, centred(connection, mapper(connection)?)))
+        })
+        .flatten();
     super::provenance::record("uvi.matrix_cell.v1", connection, &(), &result);
     result
 }
 
-fn cell_law_value(connection: Node) -> Option<(f32, Vec<f32>)> {
-    if flag(connection, "Inverted")
-        || flag(connection, "ConnectionMode")
-        || children(connection).next().is_some()
-    {
-        return None;
-    }
-    let r = (num(connection, "Ratio", 1.0).ok()? as f32).clamp(-1.0, 1.0);
-    Some((r, centred(connection, mapper(connection)?)))
-}
-
-/// `x` (0..=1) on a mapper table, linearly between points; None for no table.
 fn read(table: &[f32], x: f32) -> Option<f32> {
-    (!table.is_empty()).then(|| {
-        ir::Transfer {
-            source: ir::Source::Constant,
-            table: table.to_vec(),
-            ..Default::default()
-        }
-        .apply(x)
-    })
+    (!table.is_empty()).then(|| xfer(ir::Source::Constant, table.to_vec(), false).apply(x))
 }
 
-/// The connection's mapper as a table scaled by `Max` (or `-Min` below
-/// zero); empty for none, None for one not found or rounding to integers.
-/// A `Discrete` one reads point `⌊(len − 1)·x⌋` of its in-memory table, not
-/// between two ([ref], the flag at +0x130): [`discrete`] marks the
-/// transfer stepped, so a 14-bit bend steps as UVI's does.
+/// The connection's mapper scaled by `Max` (or `-Min` below zero); empty for none.
 pub(super) fn mapper(connection: Node) -> Option<Vec<f32>> {
     if connection.attribute("Mapper").is_none_or(str::is_empty) {
         return Some(Vec::new());
     }
-    let mapper = mapper_node(connection)?;
-    if flag(mapper, "Integer") {
+    let node = mapper_node(connection)?;
+    if flag(node, "Integer") {
         return None;
     }
     let (max, min) = (
-        num(mapper, "Max", 1.0).ok()? as f32,
-        num(mapper, "Min", 0.0).ok()? as f32,
+        num(node, "Max", 1.0).ok()? as f32,
+        num(node, "Min", 0.0).ok()? as f32,
     );
-    mapper
-        .text()
+    node.text()
         .unwrap_or_default()
         .split_whitespace()
         .map(|p| {
@@ -406,12 +337,7 @@ fn mapper_node<'a, 'i>(connection: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
         .find(|n| n.attribute("Name") == Some(name))
 }
 
-/// `table`, a connection's mapper output on a multiplicative destination,
-/// as the law reads it: a bipolar mapper's (`Min` < 0) at `(y + 1)/2`, any
-/// other's as it is, whatever its source. Read from the libraries, not the
-/// binary: VWinds' brightness bells (`Min` 0, a bipolar macro) sum to ~1
-/// only as they are; its pitch-bend crossfade (`Min` −1) to 1 and its
-/// AttacksMapper (`Min` −1, mostly −1) to an attack that opens only so.
+/// Re-centres a bipolar mapper (`Min < 0`) to `(y + 1)/2` on multiplicative destinations.
 pub(super) fn centred(connection: Node, mut table: Vec<f32>) -> Vec<f32> {
     if centres(connection) {
         table.iter_mut().for_each(|v| *v = (*v + 1.0) / 2.0);
@@ -419,17 +345,11 @@ pub(super) fn centred(connection: Node, mut table: Vec<f32>) -> Vec<f32> {
     table
 }
 
-/// Whether [`centred`] re-centres the connection's mapper output.
 pub(super) fn centres(connection: Node) -> bool {
     mapper_node(connection).is_some_and(|m| num(m, "Min", 0.0).is_ok_and(|v| v < 0.0))
 }
 
-/// A connection's source through its mapper. A macro with no inputs of
-/// its own is a constant (a one-point table at its value); a bipolar LFO
-/// at depth 1 is a copy of it in `lfos`. A bipolar script modulation reads
-/// its table at `(x + 1)/2`: its upper half, exactly for x ≥ 0.
-/// ponytail: a negative value reads the table's middle (VWinds only ramps
-/// 0..1); carry the lower half when a script sends one.
+/// A connection's source through its mapper.
 pub(super) fn transfer(
     program: Node,
     connection: Node,
@@ -446,100 +366,56 @@ pub(super) fn transfer(
         let node = source_node(program, connection)?;
         if node.has_tag_name("ScriptEventModulation") {
             let source = ir::Source::Script(node.attribute("EventId")?.parse().ok()?);
-            if !flag(node, "Bipolar") || table.len() < 2 {
-                return Some(ir::Transfer {
-                    source,
-                    table,
-                    stepped,
-                    ..Default::default()
-                });
+            if flag(node, "Bipolar") && table.len() >= 2 {
+                let last = (table.len() - 1) as f32;
+                table = (0..table.len())
+                    .map(|k| read(&table, 0.5 + 0.5 * k as f32 / last))
+                    .collect::<Option<_>>()?;
             }
-            // Every point lands on a point or a segment's middle: exact.
-            let last = (table.len() - 1) as f32;
-            let half = (0..table.len())
-                .map(|k| read(&table, 0.5 + 0.5 * k as f32 / last))
-                .collect::<Option<_>>()?;
-            return Some(ir::Transfer {
-                source,
-                table: half,
-                stepped,
-                ..Default::default()
-            });
+            return Some(xfer(source, table, stepped));
         } else if let Some(id) = live_macro(program, node) {
-            // Its script sends its position ([`live_macro`]).
             ir::Source::Macro(id)
-        } else if node.has_tag_name("ConstantModulation") && inputs(node).next().is_none() {
+        } else if is_leaf_macro(node) {
             let x = num(node, "Value", 0.0).ok()? as f32;
-            let value = match table.is_empty() {
-                true => x,
-                false => ir::Transfer {
-                    table: table.clone(),
-                    stepped,
-                    ..Default::default()
-                }
-                .apply(x),
+            let value = if table.is_empty() {
+                x
+            } else {
+                xfer(ir::Source::Constant, table, stepped).apply(x)
             };
-            return Some(ir::Transfer {
-                source: ir::Source::Constant,
-                table: vec![value],
-                ..Default::default()
-            });
+            return Some(const_xfer(value));
         } else if let (Some((lfo, d)), Some(lfos)) = (modulation::lfo(node), lfos.as_deref_mut())
             && (d == 1.0 || table.is_empty())
         {
-            // At depth `d` the LFO enters as `(d·x + 1)/2`, a table over the
-            // `(x + 1)/2` it is read at.
             if d != 1.0 {
                 table = vec![(1.0 - d) / 2.0, (1.0 + d) / 2.0];
             }
             ir::Source::Lfo(index_of(lfos, lfo))
-        } else if let (true, Some((lfo, steps, tau)), Some(lfos)) = (
-            node.has_tag_name("StepEnvelope") && table.is_empty(),
-            modulation::steps(node),
-            lfos,
-        ) {
-            // A step cycle: its saw LFO read through the levels as a table.
+        } else if node.has_tag_name("StepEnvelope")
+            && table.is_empty()
+            && let (Some((lfo, steps, smooth_s)), Some(lfos)) = (modulation::steps(node), lfos)
+        {
             return Some(ir::Transfer {
                 source: ir::Source::Lfo(index_of(lfos, lfo)),
                 table: steps,
-                smooth_s: tau,
+                smooth_s,
                 stepped: false,
             });
         } else if node.has_tag_name("LFO") || node.has_tag_name("MultiLFO") {
-            // ponytail: an LFO not carried (VWinds' growl: a random wave whose
-            // depth a script opens) is held at its rest, 0, read at the
-            // middle of the table; carry it when its wave is.
-            return Some(ir::Transfer {
-                source: ir::Source::Constant,
-                table: vec![read(&table, 0.5).unwrap_or(0.0)],
-                ..Default::default()
-            });
+            return Some(const_xfer(read(&table, 0.5).unwrap_or(0.0)));
         } else {
             return None;
         }
     };
-    Some(ir::Transfer {
-        source,
-        table,
-        stepped,
-        ..Default::default()
-    })
+    Some(xfer(source, table, stepped))
 }
 
-/// Whether the connection's mapper is `Discrete`: it holds each point
-/// until the next ([`ir::Transfer::stepped`]).
 pub(super) fn discrete(connection: Node) -> bool {
     mapper_node(connection).is_some_and(|m| flag(m, "Discrete"))
 }
 
-/// The [`ir::Source::Macro`] a macro with no inputs of its own is read live
-/// as, in a program a script runs: its scripts set its `Value`
-/// (`setParameter`), sent as its table position, the saved one at init.
-/// `128·owner + n`, `n` its place among its container's macros and
-/// `owner` 0 for the program's, `k + 1` for layer `k`'s; None for one a
-/// keygroup holds.
+/// The [`ir::Source::Macro`] id for a script-controlled leaf macro (`128·owner + n`).
 pub(super) fn live_macro(program: Node, node: Node) -> Option<u16> {
-    if !node.has_tag_name("ConstantModulation") || inputs(node).next().is_some() {
+    if !is_leaf_macro(node) {
         return None;
     }
     let scripted = |owner: Node| {
@@ -567,9 +443,8 @@ pub(super) fn live_macro(program: Node, node: Node) -> Option<u16> {
     (n < 128 && owner < 256).then(|| 128 * owner as u16 + n as u16)
 }
 
-/// A macro's live inputs: connections onto its `Value`.
 fn inputs<'a, 'input>(source: Node<'a, 'input>) -> impl Iterator<Item = Node<'a, 'input>> {
-    children(source).filter(|c| c.attribute("Destination") == Some("Value"))
+    dest_children(source, "Value")
 }
 
 /// A node's active connections.

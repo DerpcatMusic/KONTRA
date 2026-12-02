@@ -1,9 +1,6 @@
 //! A rendered `native_ui` tree laid out as SwiftUI stacks do and lowered
-//! into widgets the renderer already draws: a rectangle or ring as a
-//! [`ui::Kind::Shape`], an image as an image, a text as a label. A node's
-//! modifiers wrap it from the inside out. Each component instance's root
-//! is recorded where it was placed ([`Slot`]), so a re-render goes back
-//! into the same room.
+//! into widgets the renderer already draws. A node's modifiers wrap it from
+//! the inside out; each component instance's root is recorded as a [`Slot`].
 
 use kontra_lua::nui::{Node, Prop};
 use kontra_ui_model as ui;
@@ -25,19 +22,67 @@ pub(crate) struct Env {
     resizable: bool,
 }
 
-/// How an `Image` fits inside its allocated room.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ImageFit {
-    /// Fill room (default when resizable with no aspect modifier).
     Stretch,
-    /// Preserve aspect ratio, fitting completely inside the room.
     Fit(Option<f64>),
-    /// Preserve aspect ratio, covering the room.
     Fill(Option<f64>),
 }
 
-/// A size, or an offer of room along each axis.
 type Size = (f64, f64);
+
+const WEIGHTS: &[(&str, f32)] = &[
+    ("thin", 100.0),
+    ("ultralight", 200.0),
+    ("extralight", 200.0),
+    ("light", 300.0),
+    ("medium", 500.0),
+    ("semibold", 600.0),
+    ("demibold", 600.0),
+    ("bold", 700.0),
+    ("heavy", 800.0),
+    ("extrabold", 800.0),
+    ("black", 900.0),
+];
+
+const VISUAL_MODS: &[&str] = &[
+    "offset",
+    "opacity",
+    "hidden",
+    "foreground_color",
+    "font_size",
+    "bold",
+    "font_weight",
+    "multiline_text_alignment",
+    "line_limit",
+    "tint",
+    "color_multiply",
+    "shadow",
+    "blur",
+    "border",
+    "effect",
+    "resizable",
+    "scaled_to_fit",
+    "scaled_to_fill",
+    "aspect_ratio",
+    "background",
+    "overlay",
+    "rotation",
+    "on_hover_gesture",
+    "on_tap_gesture",
+    "on_drag_gesture",
+    "disabled",
+    "popover",
+];
+
+fn rect(x: f64, y: f64, width: f64, height: f64) -> ui::Rect {
+    ui::Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
 
 pub(super) fn lower(root: &Node, size: ui::Size, bld: &mut Builder<'_>) {
     let env = Env {
@@ -52,13 +97,13 @@ pub(super) fn lower(root: &Node, size: ui::Size, bld: &mut Builder<'_>) {
         image_fit: ImageFit::Stretch,
         resizable: false,
     };
-    let r = ui::Rect {
-        x: 0.,
-        y: 0.,
-        width: size.width,
-        height: size.height,
-    };
-    place(root, root.mods.len(), r, env, bld);
+    place(
+        root,
+        root.mods.len(),
+        rect(0., 0., size.width, size.height),
+        env,
+        bld,
+    );
 }
 
 fn num(p: Option<&Prop>) -> Option<f64> {
@@ -72,13 +117,10 @@ fn text(p: Option<&Prop>) -> Option<&str> {
     }
 }
 
-/// Field `f` of a modifier's first argument.
 fn arg<'a>(args: &'a [Prop], f: &str) -> Option<&'a Prop> {
     args.first().and_then(|a| a.field(f))
 }
 
-/// Edge insets of a `padding`, left, top, right, bottom: one number for
-/// all, or named sides.
 fn pads(args: &[Prop]) -> [f64; 4] {
     if let Some(n) = num(args.first()) {
         return [n; 4];
@@ -93,8 +135,6 @@ fn pads(args: &[Prop]) -> [f64; 4] {
     ]
 }
 
-/// Where a smaller thing sits in its room, 0 to 1 along each axis, from
-/// words like `"top center"` or `"trailing"`.
 fn alignment(words: Option<&str>) -> Size {
     let w = words.unwrap_or("center");
     let has = |k: &[&str]| k.iter().any(|k| w.contains(k));
@@ -116,15 +156,9 @@ fn alignment(words: Option<&str>) -> Size {
 }
 
 fn aligned(r: ui::Rect, (w, h): Size, (ax, ay): Size) -> ui::Rect {
-    ui::Rect {
-        x: r.x + (r.width - w) * ax,
-        y: r.y + (r.height - h) * ay,
-        width: w,
-        height: h,
-    }
+    rect(r.x + (r.width - w) * ax, r.y + (r.height - h) * ay, w, h)
 }
 
-/// Parses a text alignment keyword (`leading`/`left`, `trailing`/`right`, `center`).
 fn text_align(words: Option<&str>) -> Option<ui::Align> {
     let w = words?.to_ascii_lowercase();
     if w.contains("leading") || w.contains("left") {
@@ -138,27 +172,17 @@ fn text_align(words: Option<&str>) -> Option<ui::Align> {
     }
 }
 
-/// Parses a font weight keyword or numeric CSS weight into a `wght` axis value.
 fn font_weight(p: Option<&Prop>) -> Option<f32> {
     match p {
         Some(Prop::Number(n)) if n.is_finite() => Some((*n as f32).clamp(100.0, 900.0)),
-        Some(Prop::Text(s)) => match s.to_ascii_lowercase().as_str() {
-            "thin" => Some(100.0),
-            "ultralight" | "extralight" => Some(200.0),
-            "light" => Some(300.0),
-            "regular" | "normal" => None,
-            "medium" => Some(500.0),
-            "semibold" | "demibold" => Some(600.0),
-            "bold" => Some(700.0),
-            "heavy" | "extrabold" => Some(800.0),
-            "black" => Some(900.0),
-            _ => None,
-        },
+        Some(Prop::Text(s)) => {
+            let lower = s.to_ascii_lowercase();
+            WEIGHTS.iter().find(|&&(k, _)| k == lower).map(|&(_, w)| w)
+        }
         _ => None,
     }
 }
 
-/// Parses an `.aspect_ratio(...)` argument into an [`ImageFit`].
 fn aspect_ratio_fit(args: &[Prop]) -> ImageFit {
     let ratio = num(args.first())
         .or_else(|| num(arg(args, "ratio")))
@@ -175,72 +199,33 @@ fn aspect_ratio_fit(args: &[Prop]) -> ImageFit {
     }
 }
 
-/// The environment inside modifier `m`.
-fn env_in(env: Env, m: &str, args: &[Prop]) -> Env {
+fn env_in(mut env: Env, m: &str, args: &[Prop]) -> Env {
     match (m, args.first()) {
-        ("font_size", Some(Prop::Number(n))) if n.is_finite() && *n > 0. => Env { font: *n, ..env },
-        ("bold", Some(Prop::Bool(false))) => Env {
-            weight: None,
-            ..env
-        },
-        ("bold", Some(Prop::Bool(true)) | None) => Env {
-            weight: Some(700.0),
-            ..env
-        },
-        ("font_weight", p) => Env {
-            weight: font_weight(p),
-            ..env
-        },
-        ("foreground_color", Some(Prop::Color(c))) => Env { color: *c, ..env },
-        ("opacity", Some(Prop::Number(n))) if n.is_finite() => Env {
-            opacity: (env.opacity * *n).clamp(0.0, 1.0),
-            ..env
-        },
-        ("disabled", p) => {
-            let off = matches!(p, Some(Prop::Bool(true)) | None);
-            Env {
-                disabled: env.disabled || off,
-                ..env
-            }
+        ("font_size", Some(Prop::Number(n))) if n.is_finite() && *n > 0. => env.font = *n,
+        ("bold", Some(Prop::Bool(false))) => env.weight = None,
+        ("bold", Some(Prop::Bool(true)) | None) => env.weight = Some(700.0),
+        ("font_weight", p) => env.weight = font_weight(p),
+        ("foreground_color", Some(Prop::Color(c))) => env.color = *c,
+        ("opacity", Some(Prop::Number(n))) if n.is_finite() => {
+            env.opacity = (env.opacity * *n).clamp(0.0, 1.0);
         }
-        ("multiline_text_alignment", p) => Env {
-            text_align: text_align(text(p)).or(env.text_align),
-            ..env
-        },
-        ("line_limit", Some(Prop::Number(n))) if n.is_finite() && *n >= 1.0 => Env {
-            line_limit: Some(*n as usize),
-            ..env
-        },
-        ("line_limit", _) => Env {
-            line_limit: None,
-            ..env
-        },
-        ("tint" | "color_multiply", Some(Prop::Color(c))) => Env {
-            tint: Some(*c),
-            ..env
-        },
-        ("resizable", p) => Env {
-            resizable: !matches!(p, Some(Prop::Bool(false))),
-            ..env
-        },
-        ("scaled_to_fit", _) => Env {
-            image_fit: ImageFit::Fit(None),
-            ..env
-        },
-        ("scaled_to_fill", _) => Env {
-            image_fit: ImageFit::Fill(None),
-            ..env
-        },
-        ("aspect_ratio", _) => Env {
-            image_fit: aspect_ratio_fit(args),
-            ..env
-        },
-        ("effect", _) => effect_env(env, args),
-        _ => env,
+        ("disabled", p) => env.disabled |= matches!(p, Some(Prop::Bool(true)) | None),
+        ("multiline_text_alignment", p) => env.text_align = text_align(text(p)).or(env.text_align),
+        ("line_limit", Some(Prop::Number(n))) if n.is_finite() && *n >= 1.0 => {
+            env.line_limit = Some(*n as usize);
+        }
+        ("line_limit", _) => env.line_limit = None,
+        ("tint" | "color_multiply", Some(Prop::Color(c))) => env.tint = Some(*c),
+        ("resizable", p) => env.resizable = !matches!(p, Some(Prop::Bool(false))),
+        ("scaled_to_fit", _) => env.image_fit = ImageFit::Fit(None),
+        ("scaled_to_fill", _) => env.image_fit = ImageFit::Fill(None),
+        ("aspect_ratio", _) => env.image_fit = aspect_ratio_fit(args),
+        ("effect", _) => return effect_env(env, args),
+        _ => {}
     }
+    env
 }
 
-/// Applies environment-level properties from an `.effect(...)` modifier (tint/opacity).
 fn effect_env(mut env: Env, args: &[Prop]) -> Env {
     if let Some(Prop::Number(n)) = arg(args, "opacity")
         && n.is_finite()
@@ -266,12 +251,6 @@ fn effect_env(mut env: Env, args: &[Prop]) -> Env {
     env
 }
 
-/// A frame's size along each axis from its `min_`/`max_` bounds, SwiftUI's
-/// flexible frame: what it is offered held between the bounds, a missing
-/// one being the child's size. Offered nothing (zero), it takes its finite
-/// most, or what it is given when that is unbounded (Conflux's steppers
-/// are `max_width = 72` around text framed `max_width = math.huge`).
-/// Without bounds on an axis it is `plain` there.
 fn flexible(args: &[Prop], room: Size, child: Size, plain: Size) -> [f64; 2] {
     let axis = |offered: f64, child: f64, plain: f64, min: &str, max: &str| {
         let (lo, hi) = (num(arg(args, min)), num(arg(args, max)));
@@ -291,20 +270,19 @@ fn flexible(args: &[Prop], room: Size, child: Size, plain: Size) -> [f64; 2] {
     ]
 }
 
-/// `n`'s children, those of a `ForEach` among them in its place, however
-/// deep (Conflux's radio groups wrap a `ForEach` of buttons in another).
 fn children(n: &Node) -> Vec<&Node> {
     n.children
         .iter()
-        .flat_map(|c| match c.kind.as_str() {
-            "ForEach" => children(c),
-            _ => vec![c],
+        .flat_map(|c| {
+            if c.kind == "ForEach" {
+                children(c)
+            } else {
+                vec![c]
+            }
         })
         .collect()
 }
 
-/// The size layer `k` of `n` (its first `k` modifiers) takes in `room`.
-/// Zero along an axis means it takes what it is given.
 fn measure(bld: &mut Builder<'_>, n: &Node, k: usize, room: Size, env: Env) -> Size {
     let Some((m, args)) = k.checked_sub(1).and_then(|i| n.mods.get(i)) else {
         return primitive_size(bld, n, room, env);
@@ -314,7 +292,7 @@ fn measure(bld: &mut Builder<'_>, n: &Node, k: usize, room: Size, env: Env) -> S
         "frame" => {
             let (w, h) = (num(arg(args, "width")), num(arg(args, "height")));
             let (iw, ih) = inner((w.unwrap_or(room.0), h.unwrap_or(room.1)));
-            let [fw, fh] = flexible(args, (room.0, room.1), (iw, ih), (iw, ih));
+            let [fw, fh] = flexible(args, room, (iw, ih), (iw, ih));
             (w.unwrap_or(fw), h.unwrap_or(fh))
         }
         "padding" => {
@@ -325,17 +303,11 @@ fn measure(bld: &mut Builder<'_>, n: &Node, k: usize, room: Size, env: Env) -> S
                 if ih > 0. { ih + t + b } else { 0. },
             )
         }
-        // It fills the room it is offered and sits where it says in it;
-        // a positioned view too, as in SwiftUI (Conflux's Random meter is
-        // a track under a cloud of positioned dots).
         "align" | "position" => (0., 0.),
         _ => inner(room),
     }
 }
 
-/// Proportional glyph advance in em units for Noto Sans / UI sans-serif,
-/// replacing flat character-count heuristics so narrow/wide labels lay out
-/// without clipping or misaligning.
 fn char_advance_em(c: char) -> f64 {
     match c {
         ' ' => 0.26,
@@ -353,7 +325,6 @@ fn char_advance_em(c: char) -> f64 {
     }
 }
 
-/// Measures a single line's advance width in points for `env`.
 fn line_width(line: &str, env: Env) -> f64 {
     let bold_scale = if env.weight.is_some_and(|w| w >= 600.0) {
         1.06
@@ -365,9 +336,6 @@ fn line_width(line: &str, env: Env) -> f64 {
         .sum()
 }
 
-/// Wraps `text` into display lines within `max_width` (when positive and not
-/// constrained to a single line) and enforces `env.line_limit`, appending an
-/// ellipsis if lines are truncated.
 fn layout_lines(text: &str, max_width: f64, env: Env) -> Vec<String> {
     let wrap = max_width > 0.0 && env.line_limit != Some(1);
     let mut lines: Vec<String> = Vec::new();
@@ -408,20 +376,15 @@ fn layout_lines(text: &str, max_width: f64, env: Env) -> Vec<String> {
     lines
 }
 
-/// Intrinsic size of `text` under `env` and available width `room_w`.
 fn measure_text(text: &str, room_w: f64, env: Env) -> Size {
     let lines = layout_lines(text, room_w, env);
     let width = lines
         .iter()
         .map(|l| line_width(l, env))
         .fold(0.0_f64, f64::max);
-    let height = (lines.len().max(1) as f64) * env.font * 1.25;
-    (width, height)
+    (width, (lines.len().max(1) as f64) * env.font * 1.25)
 }
 
-/// Fits an image of intrinsic size `intrinsic` into `room` under `fit`.
-/// When only one axis of `room` is constrained (> 0), derives the other from
-/// the aspect ratio.
 fn fit_image(intrinsic: Size, room: Size, fit: ImageFit) -> Size {
     let (iw, ih) = intrinsic;
     let ratio = match fit {
@@ -438,15 +401,14 @@ fn fit_image(intrinsic: Size, room: Size, fit: ImageFit) -> Size {
         (false, true) => (room.1 * ratio, room.1),
         (true, true) => match fit {
             ImageFit::Stretch => room,
-            ImageFit::Fit(_) => {
-                let by_w = (room.0, room.0 / ratio);
-                let by_h = (room.1 * ratio, room.1);
-                if by_w.1 <= room.1 { by_w } else { by_h }
-            }
-            ImageFit::Fill(_) => {
-                let by_w = (room.0, room.0 / ratio);
-                let by_h = (room.1 * ratio, room.1);
-                if by_w.1 >= room.1 { by_w } else { by_h }
+            ImageFit::Fit(_) | ImageFit::Fill(_) => {
+                let (by_w, by_h) = ((room.0, room.0 / ratio), (room.1 * ratio, room.1));
+                let pick_w = if matches!(fit, ImageFit::Fit(_)) {
+                    by_w.1 <= room.1
+                } else {
+                    by_w.1 >= room.1
+                };
+                if pick_w { by_w } else { by_h }
             }
         },
     }
@@ -467,10 +429,7 @@ fn image_fit_mode(n: &Node, env: Env) -> ImageFit {
     {
         Some("fit") => ImageFit::Fit(ratio),
         Some("fill") => ImageFit::Fill(ratio),
-        _ => match ratio {
-            Some(r) => ImageFit::Fit(Some(r)),
-            None => ImageFit::Stretch,
-        },
+        _ => ratio.map_or(ImageFit::Stretch, |r| ImageFit::Fit(Some(r))),
     }
 }
 
@@ -483,7 +442,7 @@ fn primitive_size(bld: &mut Builder<'_>, n: &Node, room: Size, env: Env) -> Size
             let display = if sample.is_empty() {
                 text(n.prop("placeholder")).unwrap_or("")
             } else {
-                sample.as_str()
+                &sample
             };
             let (tw, th) = measure_text(display, room.0, env);
             (tw + 8.0, (th + 4.0).max(env.font * 1.5))
@@ -491,25 +450,21 @@ fn primitive_size(bld: &mut Builder<'_>, n: &Node, room: Size, env: Env) -> Size
         "Image" => {
             let intrinsic = image(bld, n).and_then(|(_, s)| s);
             if !image_is_resizable(n, env) {
-                intrinsic.unwrap_or((0., 0.))
-            } else {
-                let fit = image_fit_mode(n, env);
-                match (fit, intrinsic) {
-                    (ImageFit::Stretch, _) => (0., 0.),
-                    (fit, Some(size)) if room.0 > 0. || room.1 > 0. => fit_image(size, room, fit),
-                    (ImageFit::Fit(Some(r)) | ImageFit::Fill(Some(r)), None)
-                        if room.0 > 0. || room.1 > 0. =>
-                    {
-                        fit_image((r, 1.0), room, fit)
-                    }
-                    (_, Some(size)) => size,
-                    (_, None) => (0., 0.),
+                return intrinsic.unwrap_or((0., 0.));
+            }
+            let fit = image_fit_mode(n, env);
+            match (fit, intrinsic) {
+                (ImageFit::Stretch, _) => (0., 0.),
+                (fit, Some(size)) if room.0 > 0. || room.1 > 0. => fit_image(size, room, fit),
+                (ImageFit::Fit(Some(r)) | ImageFit::Fill(Some(r)), None)
+                    if room.0 > 0. || room.1 > 0. =>
+                {
+                    fit_image((r, 1.0), room, fit)
                 }
+                (_, Some(size)) => size,
+                (_, None) => (0., 0.),
             }
         }
-        // As big as its biggest child, but flexible along an axis where an
-        // aligned child is (it fills its room): Conflux's source row aligns
-        // its two selectors left and right of the knob in one ZStack.
         "ZStack" | "ForEach" => {
             let mut flex = false;
             let size = children(n).iter().fold((0f64, 0f64), |(w, h), c| {
@@ -525,46 +480,12 @@ fn primitive_size(bld: &mut Builder<'_>, n: &Node, room: Size, env: Env) -> Size
     }
 }
 
-/// Whether `n` fills the room it is offered: its outermost size-giving
-/// modifier is an `align` or a `position` (offsets and looks keep their
-/// child's size).
 fn fills(n: &Node) -> bool {
     n.mods
         .iter()
         .rev()
         .map(|(m, _)| m.as_str())
-        .find(|m| {
-            !matches!(
-                *m,
-                "offset"
-                    | "opacity"
-                    | "hidden"
-                    | "foreground_color"
-                    | "font_size"
-                    | "bold"
-                    | "font_weight"
-                    | "multiline_text_alignment"
-                    | "line_limit"
-                    | "tint"
-                    | "color_multiply"
-                    | "shadow"
-                    | "blur"
-                    | "border"
-                    | "effect"
-                    | "resizable"
-                    | "scaled_to_fit"
-                    | "scaled_to_fill"
-                    | "aspect_ratio"
-                    | "background"
-                    | "overlay"
-                    | "rotation"
-                    | "on_hover_gesture"
-                    | "on_tap_gesture"
-                    | "on_drag_gesture"
-                    | "disabled"
-                    | "popover"
-            )
-        })
+        .find(|m| !VISUAL_MODS.contains(m))
         .is_some_and(|m| matches!(m, "align" | "position"))
 }
 
@@ -589,7 +510,6 @@ impl Axis {
     fn across(self, s: Size) -> f64 {
         if self == Self::Across { s.1 } else { s.0 }
     }
-    /// A size from its length along the axis and across it.
     fn size(self, along: f64, across: f64) -> Size {
         if self == Self::Across {
             (along, across)
@@ -599,9 +519,6 @@ impl Axis {
     }
 }
 
-/// A stack along `axis` in `room`: each child's length along it, and the
-/// stack's size. Children with a length of their own keep it; spacers and
-/// children that take what they are given share what is left.
 fn stack(bld: &mut Builder<'_>, n: &Node, axis: Axis, room: Size, env: Env) -> (Vec<f64>, Size) {
     let kids = children(n);
     let spacing = num(n.prop("spacing")).unwrap_or(0.);
@@ -610,9 +527,6 @@ fn stack(bld: &mut Builder<'_>, n: &Node, axis: Axis, room: Size, env: Env) -> (
         .map(|c| measure(bld, c, c.mods.len(), axis.size(0., axis.across(room)), env))
         .collect();
     let gaps = spacing * kids.len().saturating_sub(1) as f64;
-    // What is left goes to the children that fill their room; a spacer
-    // takes a share only when none does (Conflux's slot content fills its
-    // module above the spacer under it).
     let fills = kids
         .iter()
         .zip(&sizes)
@@ -622,7 +536,6 @@ fn stack(bld: &mut Builder<'_>, n: &Node, axis: Axis, room: Size, env: Env) -> (
         .zip(&sizes)
         .map(|(c, s)| axis.along(*s) <= 0. && (!fills || c.kind != "Spacer"))
         .collect();
-    let flexible = |i: usize| grows.get(i).copied().unwrap_or(false);
     let shares = grows.iter().filter(|g| **g).count();
     let fixed: f64 = sizes.iter().map(|s| axis.along(*s)).sum::<f64>() + gaps;
     let share = if shares == 0 {
@@ -632,18 +545,9 @@ fn stack(bld: &mut Builder<'_>, n: &Node, axis: Axis, room: Size, env: Env) -> (
     };
     let lengths: Vec<f64> = sizes
         .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            if flexible(i) {
-                share
-            } else {
-                axis.along(*s).max(0.)
-            }
-        })
+        .zip(&grows)
+        .map(|(s, &g)| if g { share } else { axis.along(*s).max(0.) })
         .collect();
-    // A child that fills across (a shape, a ZStack of aligned children)
-    // takes the room's whole width: Conflux's wide FX slot is a framed
-    // VStack as wide as its frame, not as its header.
     let thick = sizes.iter().map(|s| axis.across(*s)).fold(0., f64::max);
     let thick = if kids.iter().zip(&sizes).any(|(c, s)| {
         axis.across(*s) <= 0. && !matches!(c.kind.as_str(), "Spacer" | "Text" | "TextInput")
@@ -652,16 +556,12 @@ fn stack(bld: &mut Builder<'_>, n: &Node, axis: Axis, room: Size, env: Env) -> (
     } else {
         thick
     };
-    // One that shares out what is left takes what it is given, as a
-    // SwiftUI stack with a spacer does: Conflux's module header (toggle,
-    // spacer, title, spacer) spans its module, its toggle at the left.
-    let length = if shares > 0 { 0. } else { fixed };
-    (lengths, axis.size(length, thick))
+    (
+        lengths,
+        axis.size(if shares > 0 { 0. } else { fixed }, thick),
+    )
 }
 
-/// Where a component instance's root was placed: its room and what it
-/// inherited, its widgets (`start..end`), and how many slots inside it
-/// follow it in [`Builder::nui`].
 #[derive(Clone, Debug)]
 pub(crate) struct Slot {
     pub(super) path: String,
@@ -670,17 +570,37 @@ pub(crate) struct Slot {
     pub(super) start: usize,
     pub(super) end: usize,
     pub(super) inner: usize,
-    /// The parameters it read, and whether it is still being placed.
     reads: Vec<String>,
     open: bool,
-    /// The layer its widgets draw on: 1 inside a popover's content.
     z: i32,
-    /// Enclosing scrolling viewport widget, if placed inside an oversized popover.
     parent: Option<ui::WidgetRef>,
 }
 
-/// Places layer `k` of `n` in `r`, appending what it draws; a whole
-/// instance root is recorded as a [`Slot`].
+fn propagate_layer(
+    bld: &mut Builder<'_>,
+    w_start: usize,
+    s_start: usize,
+    min_z: Option<i32>,
+    parent: Option<ui::WidgetRef>,
+) {
+    for w in bld.ui.widgets.iter_mut().skip(w_start) {
+        if let Some(z) = min_z {
+            w.z = w.z.max(z);
+        }
+        if w.parent.is_none() && parent.is_some() {
+            w.parent = parent;
+        }
+    }
+    for s in bld.nui.iter_mut().skip(s_start) {
+        if let Some(z) = min_z {
+            s.z = s.z.max(z);
+        }
+        if s.parent.is_none() && parent.is_some() {
+            s.parent = parent;
+        }
+    }
+}
+
 pub(super) fn place(n: &Node, k: usize, r: ui::Rect, env: Env, bld: &mut Builder<'_>) {
     let Some(path) = n.instance.as_ref().filter(|_| k == n.mods.len()) else {
         return place_layer(n, k, r, env, bld);
@@ -705,7 +625,6 @@ pub(super) fn place(n: &Node, k: usize, r: ui::Rect, env: Env, bld: &mut Builder
     }
 }
 
-/// Result of splicing one `native_ui` component instance into the widget tree.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Spliced {
     pub(super) start: usize,
@@ -715,9 +634,6 @@ pub(super) struct Spliced {
     pub(super) z_changed: bool,
 }
 
-/// Puts instance `path`'s new tree (`None`: it draws nothing now) in the
-/// room its last one had, in place of that one's widgets and slots; the
-/// root (`""`) is the whole page again from widget `first` on.
 pub(super) fn splice(
     bld: &mut Builder<'_>,
     first: usize,
@@ -757,34 +673,17 @@ pub(super) fn splice(
     bld.nui.truncate(i);
     match node {
         Some(n) => {
-            // Re-open enclosing ancestor slots while placing this subtree so
-            // bindings (e.g. `TextInput`) still see ancestor `reads`.
-            for (j, s) in bld.nui.iter_mut().enumerate().take(i) {
-                if j + s.inner >= i {
-                    s.open = true;
+            let set_open = |nui: &mut [Slot], open: bool| {
+                for (j, s) in nui.iter_mut().enumerate().take(i) {
+                    if j + s.inner >= i {
+                        s.open = open;
+                    }
                 }
-            }
+            };
+            set_open(&mut bld.nui, true);
             place(n, n.mods.len(), old.rect, old.env, bld);
-            for (j, s) in bld.nui.iter_mut().enumerate().take(i) {
-                if j + s.inner >= i {
-                    s.open = false;
-                }
-            }
-            // Rebuilt on the layer and viewport it was on (a popover's content
-            // stays over the page and inside its scrolling viewport), or higher
-            // where the rebuild opened a popover.
-            for w in bld.ui.widgets.iter_mut().skip(old.start) {
-                w.z = w.z.max(old.z);
-                if w.parent.is_none() {
-                    w.parent = old.parent;
-                }
-            }
-            for s in bld.nui.iter_mut().skip(i) {
-                s.z = s.z.max(old.z);
-                if s.parent.is_none() {
-                    s.parent = old.parent;
-                }
-            }
+            set_open(&mut bld.nui, false);
+            propagate_layer(bld, old.start, i, Some(old.z), old.parent);
         }
         None => bld.nui.push(Slot {
             end: old.start,
@@ -793,8 +692,10 @@ pub(super) fn splice(
         }),
     }
     let new_end = bld.ui.widgets.len();
-    let shift = new_end.wrapping_sub(old.end);
-    let shift_signed = new_end as isize - old.end as isize;
+    let (shift, shift_signed) = (
+        new_end.wrapping_sub(old.end),
+        new_end as isize - old.end as isize,
+    );
     let z_changed = shift_signed != 0
         || bld
             .ui
@@ -824,7 +725,6 @@ pub(super) fn splice(
         parent: shift_parent(s.parent),
         ..s
     }));
-    // The slots around it end where it now ends, and hold what it holds.
     for (j, s) in bld.nui.iter_mut().enumerate().take(i) {
         if j + s.inner >= i {
             s.end = s.end.wrapping_add(shift);
@@ -846,14 +746,10 @@ fn place_layer(n: &Node, k: usize, r: ui::Rect, env: Env, bld: &mut Builder<'_>)
     };
     let inner_env = env_in(env, m, args);
     let size = |bld: &mut Builder<'_>, r: ui::Rect| {
-        let s = measure(bld, n, k - 1, (r.width, r.height), inner_env);
-        or_room(s, r)
+        or_room(measure(bld, n, k - 1, (r.width, r.height), inner_env), r)
     };
     let r = match m.as_str() {
         "hidden" if matches!(args.first(), Some(Prop::Bool(true)) | None) => return,
-        // Turned about the centre of its room, as SwiftUI's rotation
-        // effect: each widget's centre swings about it, and the widget
-        // turns as much about its own.
         "rotation" => {
             let start = bld.ui.widgets.len();
             place_layer(n, k - 1, r, inner_env, bld);
@@ -872,12 +768,16 @@ fn place_layer(n: &Node, k: usize, r: ui::Rect, env: Env, bld: &mut Builder<'_>)
             return;
         }
         "frame" => {
-            let own = measure(bld, n, k - 1, (r.width, r.height), inner_env);
-            let own = or_room(own, r);
+            let own = or_room(measure(bld, n, k - 1, (r.width, r.height), inner_env), r);
             let [fw, fh] = flexible(args, (r.width, r.height), own, (r.width, r.height));
-            let w = num(arg(args, "width")).unwrap_or(fw);
-            let h = num(arg(args, "height")).unwrap_or(fh);
-            let room = aligned(r, (w, h), (0.5, 0.5));
+            let room = aligned(
+                r,
+                (
+                    num(arg(args, "width")).unwrap_or(fw),
+                    num(arg(args, "height")).unwrap_or(fh),
+                ),
+                (0.5, 0.5),
+            );
             aligned(
                 room,
                 size(bld, room),
@@ -886,12 +786,12 @@ fn place_layer(n: &Node, k: usize, r: ui::Rect, env: Env, bld: &mut Builder<'_>)
         }
         "padding" => {
             let [l, t, rr, b] = pads(args);
-            ui::Rect {
-                x: r.x + l,
-                y: r.y + t,
-                width: (r.width - l - rr).max(0.),
-                height: (r.height - t - b).max(0.),
-            }
+            rect(
+                r.x + l,
+                r.y + t,
+                (r.width - l - rr).max(0.),
+                (r.height - t - b).max(0.),
+            )
         }
         "offset" => ui::Rect {
             x: r.x + num(arg(args, "x")).unwrap_or(0.),
@@ -901,27 +801,21 @@ fn place_layer(n: &Node, k: usize, r: ui::Rect, env: Env, bld: &mut Builder<'_>)
         "align" => aligned(r, size(bld, r), alignment(text(args.first()))),
         "position" => {
             let (w, h) = size(bld, r);
-            ui::Rect {
-                x: r.x + num(arg(args, "x")).unwrap_or(0.) - w / 2.,
-                y: r.y + num(arg(args, "y")).unwrap_or(0.) - h / 2.,
-                width: w,
-                height: h,
-            }
+            rect(
+                r.x + num(arg(args, "x")).unwrap_or(0.) - w / 2.,
+                r.y + num(arg(args, "y")).unwrap_or(0.) - h / 2.,
+                w,
+                h,
+            )
         }
         "popover" => {
             let first = bld.ui.widgets.len();
             place(n, k - 1, r, inner_env, bld);
-            // Anchored to where what it wraps was placed (its own align and
-            // offset included); measured and centred if it drew nothing.
             let anchor = bounds(bld.ui.widgets.iter().skip(first).map(|w| w.rect))
                 .unwrap_or_else(|| aligned(r, size(bld, r), (0.5, 0.5)));
             popover(bld, args, anchor, env);
             return;
         }
-        // Its area goes under what it wraps: a press goes to the innermost
-        // gesture, as in SwiftUI (Conflux's selectors open their popup from
-        // an inner tap inside an outer one that only reports a touch).
-        // Disabled views suppress interactive gestures.
         "on_drag_gesture" | "on_tap_gesture" | "on_hover_gesture" => {
             if !inner_env.disabled {
                 gesture(bld, m, args, r);
@@ -929,63 +823,38 @@ fn place_layer(n: &Node, k: usize, r: ui::Rect, env: Env, bld: &mut Builder<'_>)
             place_layer(n, k - 1, r, inner_env, bld);
             return;
         }
-        "shadow" => {
+        "shadow" | "blur" | "border" | "effect" => {
             place_with_layers(
                 n,
                 k - 1,
                 r,
                 inner_env,
                 bld,
-                |b, body| emit_shadow(b, body, args, inner_env),
-                |_, _| {},
+                |b, body| match m.as_str() {
+                    "shadow" => emit_shadow(b, body, args, inner_env),
+                    "blur" => emit_blur(b, body, args, inner_env),
+                    "effect" => emit_effect_under(b, body, args, inner_env),
+                    _ => {}
+                },
+                |b, body| match m.as_str() {
+                    "border" => emit_border(b, body, args, inner_env),
+                    "effect" => emit_effect_over(b, body, args, inner_env),
+                    _ => {}
+                },
             );
             return;
         }
-        "blur" => {
-            place_with_layers(
-                n,
-                k - 1,
-                r,
-                inner_env,
-                bld,
-                |b, body| emit_blur(b, body, args, inner_env),
-                |_, _| {},
-            );
-            return;
-        }
-        "border" => {
-            place_with_layers(
-                n,
-                k - 1,
-                r,
-                inner_env,
-                bld,
-                |_, _| {},
-                |b, body| emit_border(b, body, args, inner_env),
-            );
-            return;
-        }
-        "effect" => {
-            place_with_layers(
-                n,
-                k - 1,
-                r,
-                inner_env,
-                bld,
-                |b, body| emit_effect_under(b, body, args, inner_env),
-                |b, body| emit_effect_over(b, body, args, inner_env),
-            );
-            return;
-        }
-        // The other layer is offered the view's size and keeps its own,
-        // centred, as in SwiftUI (Conflux's fixed-size heading images sat
-        // stretched over their whole selector).
         "background" | "overlay" => {
             let other = |bld: &mut Builder<'_>| {
                 if let Some(Prop::Node(b)) = args.first() {
                     let own = measure(bld, b, b.mods.len(), (r.width, r.height), env);
-                    let at = aligned(r, or_room(own, r), (0.5, 0.5));
-                    place(b, b.mods.len(), at, env, bld);
+                    place(
+                        b,
+                        b.mods.len(),
+                        aligned(r, or_room(own, r), (0.5, 0.5)),
+                        env,
+                        bld,
+                    );
                 }
             };
             if m == "background" {
@@ -1002,11 +871,6 @@ fn place_layer(n: &Node, k: usize, r: ui::Rect, env: Env, bld: &mut Builder<'_>)
     place(n, k - 1, r, inner_env, bld);
 }
 
-/// A shown `.popover(visible, content, direction, alignment, spacing,
-/// auto_close_when, on_auto_close)` beside its anchor `a`: its content at
-/// its own size, over the whole page (`z` 1), and a press anywhere but on
-/// the anchor or the content runs `on_auto_close` (SwiftUI's popover; the
-/// anchor keeps its own tap, so it can close what it opened).
 fn popover(bld: &mut Builder<'_>, args: &[Prop], a: ui::Rect, env: Env) {
     let (Some(Prop::Bool(true)), Some(Prop::Node(content))) =
         (arg(args, "visible"), arg(args, "content"))
@@ -1021,38 +885,23 @@ fn popover(bld: &mut Builder<'_>, args: &[Prop], a: ui::Rect, env: Env) {
     let (start, slots) = (bld.ui.widgets.len(), bld.nui.len());
     let (full_w, full_h) = or_room(
         measure(bld, content, content.mods.len(), page, env),
-        ui::Rect {
-            x: 0.,
-            y: 0.,
-            width: a.width,
-            height: a.height,
-        },
+        rect(0., 0., a.width, a.height),
     );
-    // Clamped to the page; content exceeding the page scrolls inside a
-    // clipped viewport instead of being cut off.
     let (w, h) = (full_w.min(page.0), full_h.min(page.1));
     let overflows = full_w > page.0 + 0.5 || full_h > page.1 + 0.5;
     let gap = num(arg(args, "spacing")).unwrap_or(0.);
     let (ax, ay) = alignment(text(arg(args, "alignment")));
-    let along_x = a.x + (a.width - w) * ax;
-    let along_y = a.y + (a.height - h) * ay;
+    let (along_x, along_y) = (a.x + (a.width - w) * ax, a.y + (a.height - h) * ay);
     let (x, y) = match text(arg(args, "direction")).unwrap_or("up") {
         "down" => (along_x, a.y + a.height + gap),
         "left" => (a.x - gap - w, along_y),
         "right" => (a.x + a.width + gap, along_y),
         _ => (along_x, a.y - gap - h),
     };
-    // Kept on the page, as a popover is.
-    let c = ui::Rect {
-        x: x.min(page.0 - w).max(0.),
-        y: y.min(page.1 - h).max(0.),
-        width: w,
-        height: h,
-    };
+    let c = rect(x.min(page.0 - w).max(0.), y.min(page.1 - h).max(0.), w, h);
     if text(arg(args, "auto_close_when")) != Some("never")
         && let Some(Prop::Callback(close)) = arg(args, "on_auto_close")
     {
-        // A press anywhere but on the anchor or the content closes it.
         for r in outside(page, [a, c]) {
             let mut w = ui::Widget::new(
                 format!("{} {close} 0", super::TAP),
@@ -1070,23 +919,14 @@ fn popover(bld: &mut Builder<'_>, args: &[Prop], a: ui::Rect, env: Env) {
         panel.viewport = Some([0, 0]);
         bld.ui.widgets.push(panel);
         let (body_start, body_slots) = (bld.ui.widgets.len(), bld.nui.len());
-        let local = ui::Rect {
-            x: 0.,
-            y: 0.,
-            width: full_w,
-            height: full_h,
-        };
-        place(content, content.mods.len(), local, env, bld);
-        for w in bld.ui.widgets.iter_mut().skip(body_start) {
-            if w.parent.is_none() {
-                w.parent = Some(vp);
-            }
-        }
-        for s in bld.nui.iter_mut().skip(body_slots) {
-            if s.parent.is_none() {
-                s.parent = Some(vp);
-            }
-        }
+        place(
+            content,
+            content.mods.len(),
+            rect(0., 0., full_w, full_h),
+            env,
+            bld,
+        );
+        propagate_layer(bld, body_start, body_slots, None, Some(vp));
     } else {
         place(content, content.mods.len(), c, env, bld);
     }
@@ -1098,22 +938,14 @@ fn popover(bld: &mut Builder<'_>, args: &[Prop], a: ui::Rect, env: Env) {
     }
 }
 
-/// The smallest rect around `rects`, if any has area.
 fn bounds(rects: impl Iterator<Item = ui::Rect>) -> Option<ui::Rect> {
     rects
         .filter(|r| r.width > 0. && r.height > 0.)
         .map(|r| (r.x, r.y, r.x + r.width, r.y + r.height))
         .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
-        .map(|(x0, y0, x1, y1)| ui::Rect {
-            x: x0,
-            y: y0,
-            width: x1 - x0,
-            height: y1 - y0,
-        })
+        .map(|(x0, y0, x1, y1)| rect(x0, y0, x1 - x0, y1 - y0))
 }
 
-/// The page of `size` less `holes`, as rows of rects: the grid their
-/// edges cut, each row's free cells joined.
 fn outside(size: (f64, f64), holes: [ui::Rect; 2]) -> Vec<ui::Rect> {
     let cuts = |edges: [f64; 4], end: f64| {
         let mut v: Vec<f64> = [0., end]
@@ -1130,38 +962,31 @@ fn outside(size: (f64, f64), holes: [ui::Rect; 2]) -> Vec<ui::Rect> {
     let inside = |r: &ui::Rect, x: f64, y: f64| {
         (r.x..r.x + r.width).contains(&x) && (r.y..r.y + r.height).contains(&y)
     };
-    let span = |x0: f64, y0: f64, x1: f64, y1: f64| ui::Rect {
-        x: x0,
-        y: y0,
-        width: x1 - x0,
-        height: y1 - y0,
-    };
     let mut out = Vec::new();
     for row in ys.windows(2) {
         let &[y0, y1] = row else { continue };
         let mut run: Option<f64> = None;
         for col in xs.windows(2) {
             let &[x0, x1] = col else { continue };
-            let (mx, my) = ((x0 + x1) / 2., (y0 + y1) / 2.);
-            let free = !holes.iter().any(|h| inside(h, mx, my));
+            let free = !holes
+                .iter()
+                .any(|h| inside(h, (x0 + x1) / 2., (y0 + y1) / 2.));
             match (free, run) {
                 (true, None) => run = Some(x0),
                 (false, Some(from)) => {
-                    out.push(span(from, y0, x0, y1));
+                    out.push(rect(from, y0, x0 - from, y1 - y0));
                     run = None;
                 }
                 _ => {}
             }
         }
         if let (Some(from), Some(&end)) = (run, xs.last()) {
-            out.push(span(from, y0, end, y1));
+            out.push(rect(from, y0, end - from, y1 - y0));
         }
     }
     out
 }
 
-/// The hidden KSP `TextEdit` widget backing a `TextInput`, found via an
-/// explicit `parameter` prop or the innermost open instance's read set.
 fn text_input_control(bld: &Builder<'_>, n: &Node) -> Option<ui::Widget> {
     let matches_id = |w: &ui::Widget, id: &str| {
         w.hidden && super::id(&w.name) == id && matches!(w.kind, ui::Kind::TextEdit)
@@ -1171,14 +996,15 @@ fn text_input_control(bld: &Builder<'_>, n: &Node) -> Option<ui::Widget> {
     {
         return Some(w.clone());
     }
-    let open = bld.nui.iter().rev().filter(|s| s.open);
-    open.flat_map(|s| &s.reads)
+    bld.nui
+        .iter()
+        .rev()
+        .filter(|s| s.open)
+        .flat_map(|s| &s.reads)
         .find_map(|id| bld.ui.widgets.iter().find(|w| matches_id(w, id)))
         .cloned()
 }
 
-/// Places layer `k` of `n` and emits decorative `under` layers below it and
-/// `over` layers above it, sized to the wrapped body's actual placed rectangle.
 fn place_with_layers(
     n: &Node,
     k: usize,
@@ -1211,525 +1037,8 @@ fn place_with_layers(
     over(bld, body);
 }
 
-/// Bounds of the placed body, skipping decorations nested modifiers emitted
-/// (an inner `.shadow` must not grow an outer `.border`).
-fn union_rect(widgets: &[ui::Widget]) -> Option<ui::Rect> {
-    let decor = ["native_ui shadow", "native_ui blur", "native_ui border"];
-    let mut iter = widgets
-        .iter()
-        .filter(|w| !decor.contains(&w.name.as_str()))
-        .map(|w| w.rect);
-    let first = iter.next()?;
-    let (mut x0, mut y0, mut x1, mut y1) = (
-        first.x,
-        first.y,
-        first.x + first.width,
-        first.y + first.height,
-    );
-    for rect in iter {
-        x0 = x0.min(rect.x);
-        y0 = y0.min(rect.y);
-        x1 = x1.max(rect.x + rect.width);
-        y1 = y1.max(rect.y + rect.height);
-    }
-    Some(ui::Rect {
-        x: x0,
-        y: y0,
-        width: (x1 - x0).max(0.0),
-        height: (y1 - y0).max(0.0),
-    })
-}
-
-/// Emits layered translucent shadow rectangles behind `r` for `.shadow(...)`.
-fn emit_shadow(bld: &mut Builder<'_>, r: ui::Rect, args: &[Prop], env: Env) {
-    if r.width <= 0. || r.height <= 0. || env.opacity <= 0. {
-        return;
-    }
-    let color = match arg(args, "color").or_else(|| args.first()) {
-        Some(Prop::Color(c)) => *c,
-        _ => [0., 0., 0., 0.35],
-    };
-    let radius = num(arg(args, "radius"))
-        .or_else(|| num(args.get(1)))
-        .unwrap_or(4.0)
-        .max(0.0);
-    let ox = num(arg(args, "x"))
-        .or_else(|| num(args.get(2)))
-        .unwrap_or(0.0);
-    let oy = num(arg(args, "y"))
-        .or_else(|| num(args.get(3)))
-        .unwrap_or(2.0);
-    let layers: &[f64] = if radius > 1.0 { &[1.0, 0.5] } else { &[0.0] };
-    let alpha_share = 1.0 / layers.len() as f64;
-    for &frac in layers {
-        let spread = radius * frac;
-        let rect = ui::Rect {
-            x: r.x + ox - spread,
-            y: r.y + oy - spread,
-            width: r.width + 2.0 * spread,
-            height: r.height + 2.0 * spread,
-        };
-        let mut w = ui::Widget::new(
-            "native_ui shadow",
-            ui::PageRef(0),
-            rect,
-            ui::Kind::Shape(ui::Shape::Rect { radius: spread }),
-        );
-        w.opacity = effective_opacity(env) as f32;
-        w.colors.background = Some(rgba(color, alpha_share));
-        bld.ui.widgets.push(w);
-    }
-}
-
-/// Emits a soft translucent halo behind `r` for `.blur(radius)`.
-fn emit_blur(bld: &mut Builder<'_>, r: ui::Rect, args: &[Prop], env: Env) {
-    let radius = num(args.first())
-        .or_else(|| num(arg(args, "radius")))
-        .unwrap_or(0.0);
-    if radius <= 0.0 || r.width <= 0. || r.height <= 0. || env.opacity <= 0. {
-        return;
-    }
-    let spread = (radius * 0.5).min(16.0);
-    let rect = ui::Rect {
-        x: r.x - spread,
-        y: r.y - spread,
-        width: r.width + 2.0 * spread,
-        height: r.height + 2.0 * spread,
-    };
-    let mut w = ui::Widget::new(
-        "native_ui blur",
-        ui::PageRef(0),
-        rect,
-        ui::Kind::Shape(ui::Shape::Rect { radius: spread }),
-    );
-    w.opacity = (effective_opacity(env) * 0.18) as f32;
-    w.colors.background = Some(rgba(apply_tint(env.color, env.tint), 1.0));
-    bld.ui.widgets.push(w);
-}
-
-/// Emits a crisp vector stroke rectangle over `r` for `.border(...)`.
-fn emit_border(bld: &mut Builder<'_>, r: ui::Rect, args: &[Prop], env: Env) {
-    if r.width <= 0. || r.height <= 0. || env.opacity <= 0. {
-        return;
-    }
-    let color = match arg(args, "color").or_else(|| args.first()) {
-        Some(Prop::Color(c)) => *c,
-        _ => env.color,
-    };
-    let width = num(arg(args, "width"))
-        .or_else(|| num(args.get(1)))
-        .unwrap_or(1.0);
-    if width <= 0.0 {
-        return;
-    }
-    let inset = width * 0.5;
-    let x0 = inset;
-    let y0 = inset;
-    let x1 = (r.width - inset).max(x0);
-    let y1 = (r.height - inset).max(y0);
-    let paint = ui::Paint {
-        path: vec![
-            ui::Seg::Move([x0, y0]),
-            ui::Seg::Line([x1, y0]),
-            ui::Seg::Line([x1, y1]),
-            ui::Seg::Line([x0, y1]),
-            ui::Seg::Close,
-        ],
-        fill: None,
-        stroke: Some((rgba(apply_tint(color, env.tint), 1.0), width)),
-    };
-    let mut w = ui::Widget::new(
-        "native_ui border",
-        ui::PageRef(0),
-        r,
-        ui::Kind::Canvas(vec![paint]),
-    );
-    w.opacity = effective_opacity(env) as f32;
-    bld.ui.widgets.push(w);
-}
-
-/// Under-node visual layers from `.effect(...)` (shadow, blur).
-fn emit_effect_under(bld: &mut Builder<'_>, r: ui::Rect, args: &[Prop], env: Env) {
-    let kind = text(arg(args, "kind"))
-        .or_else(|| text(arg(args, "type")))
-        .map(str::to_ascii_lowercase);
-    match kind.as_deref() {
-        Some("shadow" | "drop_shadow") => emit_shadow(bld, r, args, env),
-        Some("blur") => emit_blur(bld, r, args, env),
-        _ => {
-            if let Some(sub) = arg(args, "shadow").or_else(|| arg(args, "drop_shadow")) {
-                emit_shadow(bld, r, std::slice::from_ref(sub), env);
-            }
-            if let Some(sub) = arg(args, "blur") {
-                emit_blur(bld, r, std::slice::from_ref(sub), env);
-            }
-        }
-    }
-}
-
-/// Over-node visual layers from `.effect(...)` (border).
-fn emit_effect_over(bld: &mut Builder<'_>, r: ui::Rect, args: &[Prop], env: Env) {
-    let kind = text(arg(args, "kind"))
-        .or_else(|| text(arg(args, "type")))
-        .map(str::to_ascii_lowercase);
-    if kind.as_deref() == Some("border") {
-        emit_border(bld, r, args, env);
-    } else if let Some(sub) = arg(args, "border") {
-        emit_border(bld, r, std::slice::from_ref(sub), env);
-    }
-}
-
-fn effective_opacity(env: Env) -> f64 {
-    if env.disabled {
-        env.opacity * 0.45
-    } else {
-        env.opacity
-    }
-}
-
-fn apply_tint(c: [f64; 4], tint: Option<[f64; 4]>) -> [f64; 4] {
-    match tint {
-        Some(t) => [
-            c[0] * (t[0] / 255.0).clamp(0.0, 1.0),
-            c[1] * (t[1] / 255.0).clamp(0.0, 1.0),
-            c[2] * (t[2] / 255.0).clamp(0.0, 1.0),
-            c[3] * t[3].clamp(0.0, 1.0),
-        ],
-        None => c,
-    }
-}
-
-/// The control a drag in the instance being placed moves: the innermost
-/// open instance that read a ranged control's parameter. Its own (hidden)
-/// widget, which the editor drags as it would that control.
-fn dragged(bld: &Builder<'_>) -> Option<ui::Widget> {
-    let open = bld.nui.iter().rev().filter(|s| s.open);
-    open.flat_map(|s| &s.reads)
-        .find_map(|id| {
-            bld.ui.widgets.iter().find(|w| {
-                w.hidden
-                    && super::id(&w.name) == id
-                    && matches!(
-                        w.kind,
-                        ui::Kind::Knob { .. }
-                            | ui::Kind::Slider { .. }
-                            | ui::Kind::ValueEdit { .. }
-                    )
-            })
-        })
-        .cloned()
-}
-
-/// A gesture's area over what it modifies, drawn as nothing: a drag
-/// drives its control's own widget; a tap is a momentary button the host
-/// answers with the page's own callbacks ([`super::TAP`]); a hover is one
-/// that takes no press, set while the pointer is over it, whose `enter` and
-/// `exit` run in place of a tap's `start` and `complete` (Conflux shows its
-/// macros' assign toggles while the row is hovered).
-fn gesture(bld: &mut Builder<'_>, m: &str, args: &[Prop], r: ui::Rect) {
-    let hover = m == "on_hover_gesture";
-    let callback = |k: &str| match arg(args, k) {
-        Some(Prop::Callback(n)) => *n,
-        _ => 0,
-    };
-    let (start, complete) = if hover {
-        (callback("enter"), callback("exit"))
-    } else {
-        (callback("start"), callback("complete"))
-    };
-    let w = match m {
-        "on_drag_gesture" => dragged(bld).map(|w| ui::Widget {
-            rect: r,
-            auto_size: false,
-            default_axes: [false; 2],
-            hidden: false,
-            parent: None,
-            images: Vec::new(),
-            z: 0,
-            ..w
-        }),
-        _ if start + complete > 0 => Some(ui::Widget {
-            intercepts_mouse: !hover,
-            ..ui::Widget::new(
-                format!("{} {start} {complete}", super::TAP),
-                ui::PageRef(0),
-                r,
-                ui::Kind::Button { momentary: true },
-            )
-        }),
-        _ => None,
-    };
-    if let Some(mut w) = w.filter(|_| r.width > 0. && r.height > 0.) {
-        w.opacity = 0.;
-        bld.ui.widgets.push(w);
-    }
-}
-
-/// What takes what it is given (zero) takes `r`'s size along that axis.
-fn or_room((w, h): Size, r: ui::Rect) -> Size {
-    (
-        if w > 0. { w } else { r.width },
-        if h > 0. { h } else { r.height },
-    )
-}
-
-/// An image node's asset, which stretches to the widget it shows in, and
-/// its own size.
-fn image(bld: &mut Builder<'_>, n: &Node) -> Option<(ui::AssetRef, Option<Size>)> {
-    let file = text(n.prop("file"))?;
-    let asset = bld.file_asset(format!("native_ui/{file}"));
-    let ui::AssetKind::Image(meta) = &mut bld.ui.assets.get_mut(asset.0)?.kind else {
-        return None;
-    };
-    meta.stretch = [true; 2];
-    Some((asset, meta.size.map(|s| (s.width, s.height))))
-}
-
-fn rgba(c: [f64; 4], opacity: f64) -> ui::Rgba {
-    let ch = |v: f64| v.clamp(0., 255.) as u8;
-    ui::Rgba {
-        r: ch(c[0]),
-        g: ch(c[1]),
-        b: ch(c[2]),
-        a: ch(c[3] * opacity * 255.),
-    }
-}
-
-/// Places a primitive: a stack's children, or one widget.
-fn primitive(n: &Node, r: ui::Rect, env: Env, bld: &mut Builder<'_>) {
-    let along = |axis| {
-        let a = alignment(text(n.prop("alignment")));
-        if axis == Axis::Across {
-            (0., a.1)
-        } else {
-            (a.0, 0.)
-        }
-    };
-    let kind = match n.kind.as_str() {
-        "Rectangle" => ui::Kind::Shape(ui::Shape::Rect {
-            radius: num(n.prop("corner_radius")).unwrap_or(0.),
-        }),
-        "Ring" => {
-            let sweep = num(n.prop("angle")).unwrap_or(360.);
-            if sweep.abs() < 0.5 {
-                return;
-            }
-            ui::Kind::Shape(ui::Shape::Ring {
-                thickness: num(n.prop("thickness")).unwrap_or(1.),
-                start: num(n.prop("start_angle")).unwrap_or(0.),
-                sweep,
-            })
-        }
-        "Text" => ui::Kind::Label,
-        "TextInput" => ui::Kind::TextEdit,
-        "Image" => ui::Kind::Image,
-        "Canvas" => ui::Kind::Canvas(Vec::new()),
-        "ZStack" | "ForEach" => {
-            let a = alignment(text(n.prop("alignment")));
-            for c in children(n) {
-                let size = or_room(measure(bld, c, c.mods.len(), (r.width, r.height), env), r);
-                place(c, c.mods.len(), aligned(r, size, a), env, bld);
-            }
-            return;
-        }
-        "HStack" | "VStack" => {
-            let axis = if n.kind == "HStack" {
-                Axis::Across
-            } else {
-                Axis::Down
-            };
-            let (lengths, _) = stack(bld, n, axis, (r.width, r.height), env);
-            let spacing = num(n.prop("spacing")).unwrap_or(0.);
-            let mut at = 0.;
-            for (c, len) in children(n).into_iter().zip(lengths) {
-                let slot = match axis {
-                    Axis::Across => ui::Rect {
-                        x: r.x + at,
-                        width: len,
-                        ..r
-                    },
-                    Axis::Down => ui::Rect {
-                        y: r.y + at,
-                        height: len,
-                        ..r
-                    },
-                };
-                let thick = axis.across(measure(
-                    bld,
-                    c,
-                    c.mods.len(),
-                    (slot.width, slot.height),
-                    env,
-                ));
-                let thick = if thick > 0. {
-                    thick
-                } else {
-                    axis.across((r.width, r.height))
-                };
-                place(
-                    c,
-                    c.mods.len(),
-                    aligned(slot, axis.size(len, thick), along(axis)),
-                    env,
-                    bld,
-                );
-                at += len + spacing;
-            }
-            return;
-        }
-        _ => return,
-    };
-    if r.width <= 0. || r.height <= 0. || env.opacity <= 0. {
-        return;
-    }
-    let align_of = |default: ui::Align| env.text_align.unwrap_or(default);
-    let anchor_x = |a: ui::Align| match a {
-        ui::Align::Left => 0.0,
-        ui::Align::Center => 0.5,
-        ui::Align::Right => 1.0,
-    };
-    let text_lines = (n.kind == "Text").then(|| layout_lines(&words(n), r.width, env));
-    // A text label uses explicit zero inset (bypassing KSP's 14 px label_inset)
-    // and modest overhang anchored to its text alignment so left/right labels
-    // never drift off their edge and narrow glyphs are never clipped.
-    let (r, img_asset) = match n.kind.as_str() {
-        "Text" => {
-            let lines = text_lines.as_deref().unwrap_or(&[]);
-            let measured_w = lines
-                .iter()
-                .map(|l| line_width(l, env))
-                .fold(0.0_f64, f64::max);
-            let measured_h = (lines.len().max(1) as f64) * env.font * 1.25;
-            let slack_w = (measured_w + env.font * 0.25).max(r.width);
-            let slack_h = measured_h.max(r.height);
-            let ax = anchor_x(align_of(ui::Align::Center));
-            (aligned(r, (slack_w, slack_h), (ax, 0.5)), None)
-        }
-        "Image" => {
-            let Some((asset, intrinsic)) = image(bld, n) else {
-                return;
-            };
-            let fitted = if !image_is_resizable(n, env) {
-                match intrinsic {
-                    Some(sz) => aligned(r, sz, (0.5, 0.5)),
-                    None => r,
-                }
-            } else {
-                let fit = image_fit_mode(n, env);
-                let sz = match (fit, intrinsic) {
-                    (ImageFit::Stretch, _) => (r.width, r.height),
-                    (fit, Some(int)) => fit_image(int, (r.width, r.height), fit),
-                    (ImageFit::Fit(Some(ratio)) | ImageFit::Fill(Some(ratio)), None) => {
-                        fit_image((ratio, 1.0), (r.width, r.height), fit)
-                    }
-                    (_, None) => (r.width, r.height),
-                };
-                aligned(r, sz, (0.5, 0.5))
-            };
-            (fitted, Some(asset))
-        }
-        _ => (r, None),
-    };
-    let mut w = if n.kind == "TextInput" {
-        if let Some(bound) = text_input_control(bld, n) {
-            ui::Widget {
-                rect: r,
-                auto_size: false,
-                default_axes: [false; 2],
-                hidden: false,
-                parent: None,
-                images: Vec::new(),
-                z: 0,
-                ..bound
-            }
-        } else {
-            ui::Widget::new(n.kind.clone(), ui::PageRef(0), r, kind)
-        }
-    } else {
-        ui::Widget::new(n.kind.clone(), ui::PageRef(0), r, kind)
-    };
-    w.opacity = effective_opacity(env) as f32;
-    w.colors.background = match n.prop("color") {
-        Some(Prop::Color(c)) => Some(rgba(apply_tint(*c, env.tint), 1.)),
-        _ => None,
-    };
-    let push_style = |bld: &mut Builder<'_>, style: ui::TextStyle| {
-        let at = bld.ui.styles.iter().position(|s| *s == style);
-        ui::StyleRef(at.unwrap_or_else(|| {
-            bld.ui.styles.push(style);
-            bld.ui.styles.len() - 1
-        }))
-    };
-    match n.kind.as_str() {
-        "Text" => {
-            w.text = text_lines.map_or_else(|| words(n), |lines| lines.join("\n"));
-            w.colors.background = None;
-            let style = ui::TextStyle {
-                font: ui::Font::Default,
-                size: Some(env.font as f32),
-                weight: env.weight,
-                inset: Some([0.0, 0.0]),
-                color: rgba(apply_tint(env.color, env.tint), 1.),
-                align: align_of(ui::Align::Center),
-            };
-            w.style = Some(push_style(bld, style));
-        }
-        "TextInput" => {
-            let explicit = words(n);
-            if !explicit.is_empty() {
-                w.text = explicit;
-            }
-            w.enabled = !env.disabled;
-            w.intercepts_mouse = !env.disabled;
-            let style = ui::TextStyle {
-                font: ui::Font::Default,
-                size: Some(env.font as f32),
-                weight: env.weight,
-                inset: Some([2.0, 2.0]),
-                color: rgba(apply_tint(env.color, env.tint), 1.),
-                align: align_of(ui::Align::Left),
-            };
-            w.style = Some(push_style(bld, style));
-            // Keep placeholder strictly out of `w.text` (the edit/commit buffer)
-            // and render it as a non-interactive hint label when empty.
-            if w.text.is_empty()
-                && let Some(ph) = text(n.prop("placeholder")).filter(|s| !s.is_empty())
-            {
-                let mut hint =
-                    ui::Widget::new("native_ui placeholder", ui::PageRef(0), r, ui::Kind::Label);
-                hint.text = ph.to_owned();
-                hint.intercepts_mouse = false;
-                hint.opacity = (effective_opacity(env) * 0.5) as f32;
-                let hint_style = ui::TextStyle {
-                    font: ui::Font::Default,
-                    size: Some(env.font as f32),
-                    weight: env.weight,
-                    inset: Some([2.0, 2.0]),
-                    color: rgba(apply_tint(env.color, env.tint), 1.),
-                    align: align_of(ui::Align::Left),
-                };
-                hint.style = Some(push_style(bld, hint_style));
-                bld.ui.widgets.push(w);
-                bld.ui.widgets.push(hint);
-                return;
-            }
-        }
-        "Image" => {
-            let Some(asset) = img_asset else {
-                return;
-            };
-            w.images
-                .push(ui::ImageUse::new(asset, ui::Role::Background));
-        }
-        "Canvas" => match n.prop("paint") {
-            Some(Prop::Callback(c)) => w.name = format!("{} {c}", super::CANVAS),
-            _ => return,
-        },
-        _ if w.colors.background.is_none() => return,
-        _ => {}
-    }
-    bld.ui.widgets.push(w);
-}
+mod emit;
+use emit::*;
 
 #[cfg(test)]
 mod tests {

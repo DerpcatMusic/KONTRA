@@ -1,15 +1,8 @@
 //! Compact Structure-of-Arrays (SoA) zone table for cache-hot note-on
 //! matching, compact cold playback metadata, and zero-duplication script zone
 //! queries (IR vNext Phase 2 / Lane L3).
-//!
-//! Hot note-on scans touch only the 8-byte [`ZoneMatch`] records (8 zones per
-//! 64-byte cache line — 50,000 zones occupy just 400 KB and fit in L2 cache).
-//! Cold playback fields live in 40-byte [`ZonePlay`] records, with zone IDs
-//! (`4 B`), deduplicated sample indices (`4 B`), flat loop arenas, crossfades,
-//! zone envelopes, start rules, and optional sampleless zone names stored
-//! sparsely so instruments with tens of thousands of plain zones pay zero
-//! per-zone heap allocations.
 
+use std::mem::size_of_val;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -94,8 +87,7 @@ impl ZoneMatch {
     /// Fast key + velocity + trigger check without touching cold [`Zone`] data.
     #[must_use]
     pub fn matches(self, key: u8, velocity: u8, accept: impl Fn(Trigger) -> bool) -> bool {
-        key >= self.key_lo
-            && key <= self.key_hi
+        self.holds_key(key)
             && velocity >= self.vel_lo
             && velocity <= self.vel_hi
             && accept(self.trigger())
@@ -183,6 +175,30 @@ pub struct ZoneTable {
     pub start_rules: Vec<(u32, Vec<(ir::Join, Atom)>)>,
 }
 
+fn span_slice<'a, T>(spans: &[(u32, u32, u16)], arena: &'a [T], row: usize) -> &'a [T] {
+    let Ok(key) = u32::try_from(row) else {
+        return &[];
+    };
+    let Ok(pos) = spans.binary_search_by_key(&key, |(r, _, _)| *r) else {
+        return &[];
+    };
+    let Some(&(_, off, len)) = spans.get(pos) else {
+        return &[];
+    };
+    let start = off as usize;
+    arena
+        .get(start..start.saturating_add(usize::from(len)))
+        .unwrap_or_default()
+}
+
+fn clamp_edge(lo: &mut u8, hi: &mut u8, low: bool, v: u8) {
+    if low {
+        (*lo, *hi) = (v, (*hi).max(v));
+    } else {
+        (*lo, *hi) = ((*lo).min(v), v);
+    }
+}
+
 impl ZoneTable {
     /// Pre-allocates columns for `cap` saved zones sharing `samples`.
     #[must_use]
@@ -193,19 +209,12 @@ impl ZoneTable {
             ids: Vec::with_capacity(cap),
             sample_idx: Vec::with_capacity(cap),
             samples,
-            loops: Vec::new(),
-            loop_spans: Vec::new(),
-            slices: Vec::new(),
-            slice_spans: Vec::new(),
-            custom_names: Vec::new(),
-            crossfades: Vec::new(),
-            envelopes: Vec::new(),
-            start_rules: Vec::new(),
+            ..Self::default()
         }
     }
 
-    /// Appends one saved zone row (active, purged, or oscillator) with zero
-    /// per-zone string or loop `Vec` allocations when backed by a sample.
+    /// Appends one saved zone row with zero per-zone string or loop `Vec`
+    /// allocations when backed by a sample.
     pub fn push_saved(&mut self, desc: SavedZoneDesc<'_>) {
         let row = u32::try_from(self.ids.len()).unwrap_or(u32::MAX);
         self.ids.push(desc.id);
@@ -253,46 +262,27 @@ impl ZoneTable {
     /// Packs a slice of [`Zone`]s into compact SoA arrays + sparse side-tables.
     #[must_use]
     pub fn from_zones(zones: &[Zone]) -> Self {
-        let mut matches = Vec::with_capacity(zones.len());
-        let mut play = Vec::with_capacity(zones.len());
-        let mut ids = Vec::with_capacity(zones.len());
-        let mut sample_idx = Vec::with_capacity(zones.len());
-        let mut crossfades = Vec::new();
-        let mut envelopes = Vec::new();
-        let mut start_rules = Vec::new();
-
+        let mut out = Self::with_capacity(zones.len(), Arc::from([]));
         for (idx, z) in zones.iter().enumerate() {
             let zone_idx = u32::try_from(idx).unwrap_or(u32::MAX);
-            matches.push(ZoneMatch::from_zone(z));
-            ids.push(z.id);
-            sample_idx.push(NO_SAMPLE);
+            out.matches.push(ZoneMatch::from_zone(z));
+            out.ids.push(z.id);
+            out.sample_idx.push(NO_SAMPLE);
 
-            let xf_offset = u16::try_from(crossfades.len()).unwrap_or(u16::MAX);
+            let xf_offset = u16::try_from(out.crossfades.len()).unwrap_or(u16::MAX);
             let xf_len = u8::try_from(z.crossfades.len()).unwrap_or(u8::MAX);
-            crossfades.extend_from_slice(&z.crossfades);
-
-            for env in &z.envelopes {
-                envelopes.push((zone_idx, env.clone()));
-            }
+            out.crossfades.extend_from_slice(&z.crossfades);
+            out.envelopes
+                .extend(z.envelopes.iter().cloned().map(|e| (zone_idx, e)));
             if !z.start.is_empty() {
-                start_rules.push((zone_idx, z.start.clone()));
+                out.start_rules.push((zone_idx, z.start.clone()));
             }
+            let flags = (u8::from(z.one_shot) * ZonePlay::ONE_SHOT)
+                | (u8::from(z.region.reverse) * ZonePlay::REVERSE)
+                | (u8::from(z.repeat_cuts) * ZonePlay::REPEAT_CUTS)
+                | (u8::from(z.offset_limited) * ZonePlay::OFFSET_LIMITED);
 
-            let mut flags = 0u8;
-            if z.one_shot {
-                flags |= ZonePlay::ONE_SHOT;
-            }
-            if z.region.reverse {
-                flags |= ZonePlay::REVERSE;
-            }
-            if z.repeat_cuts {
-                flags |= ZonePlay::REPEAT_CUTS;
-            }
-            if z.offset_limited {
-                flags |= ZonePlay::OFFSET_LIMITED;
-            }
-
-            play.push(ZonePlay {
+            out.play.push(ZonePlay {
                 sample_rate: z.sample_rate,
                 start: u32::try_from(z.region.start).unwrap_or(u32::MAX),
                 end: u32::try_from(z.region.end).unwrap_or(u32::MAX),
@@ -310,22 +300,7 @@ impl ZoneTable {
                 env_len: u8::try_from(z.envelopes.len()).unwrap_or(u8::MAX),
             });
         }
-
-        Self {
-            matches,
-            play,
-            ids,
-            sample_idx,
-            samples: Arc::from([]),
-            loops: Vec::new(),
-            loop_spans: Vec::new(),
-            slices: Vec::new(),
-            slice_spans: Vec::new(),
-            custom_names: Vec::new(),
-            crossfades,
-            envelopes,
-            start_rules,
-        }
+        out
     }
 
     /// Number of saved zones in the table.
@@ -352,12 +327,13 @@ impl ZoneTable {
         if let Some(sample) = self.sample_at(row) {
             return zone_name(&sample.name);
         }
-        let Ok(key) = u32::try_from(row) else {
-            return "";
-        };
-        self.custom_names
-            .binary_search_by_key(&key, |(r, _)| *r)
+        u32::try_from(row)
             .ok()
+            .and_then(|key| {
+                self.custom_names
+                    .binary_search_by_key(&key, |(r, _)| *r)
+                    .ok()
+            })
             .and_then(|i| self.custom_names.get(i))
             .map_or("", |(_, name)| name.as_ref())
     }
@@ -366,27 +342,15 @@ impl ZoneTable {
     #[must_use]
     pub fn sample_at(&self, row: usize) -> Option<&Arc<ir::Sample>> {
         let idx = *self.sample_idx.get(row)?;
-        if idx == NO_SAMPLE {
-            return None;
-        }
-        self.samples.get(idx as usize)
+        (idx != NO_SAMPLE)
+            .then(|| self.samples.get(idx as usize))
+            .flatten()
     }
 
     /// Saved zone's loops slice in the flat loop arena (zero allocation).
     #[must_use]
     pub fn loops_at(&self, row: usize) -> &[ir::Loop] {
-        let Ok(key) = u32::try_from(row) else {
-            return &[];
-        };
-        let Ok(pos) = self.loop_spans.binary_search_by_key(&key, |(r, _, _)| *r) else {
-            return &[];
-        };
-        let Some(&(_, off, len)) = self.loop_spans.get(pos) else {
-            return &[];
-        };
-        let start = off as usize;
-        let end = start.saturating_add(usize::from(len));
-        self.loops.get(start..end).unwrap_or_default()
+        span_slice(&self.loop_spans, &self.loops, row)
     }
 
     /// Appends or replaces slice boundary frames for saved zone `row` in the
@@ -395,8 +359,9 @@ impl ZoneTable {
         let Ok(key) = u32::try_from(row) else {
             return;
         };
+        let search = self.slice_spans.binary_search_by_key(&key, |(r, _, _)| *r);
         if markers.is_empty() {
-            if let Ok(pos) = self.slice_spans.binary_search_by_key(&key, |(r, _, _)| *r) {
+            if let Ok(pos) = search {
                 self.slice_spans.remove(pos);
             }
             return;
@@ -405,7 +370,7 @@ impl ZoneTable {
         let len = u16::try_from(markers.len()).unwrap_or(u16::MAX);
         self.slices
             .extend_from_slice(markers.get(..usize::from(len)).unwrap_or(markers));
-        match self.slice_spans.binary_search_by_key(&key, |(r, _, _)| *r) {
+        match search {
             Ok(pos) => {
                 if let Some(entry) = self.slice_spans.get_mut(pos) {
                     *entry = (key, offset, len);
@@ -418,18 +383,7 @@ impl ZoneTable {
     /// Saved zone's slice boundary frames in the flat slice arena (zero allocation).
     #[must_use]
     pub fn slices_at(&self, row: usize) -> &[u32] {
-        let Ok(key) = u32::try_from(row) else {
-            return &[];
-        };
-        let Ok(pos) = self.slice_spans.binary_search_by_key(&key, |(r, _, _)| *r) else {
-            return &[];
-        };
-        let Some(&(_, off, len)) = self.slice_spans.get(pos) else {
-            return &[];
-        };
-        let start = off as usize;
-        let end = start.saturating_add(usize::from(len));
-        self.slices.get(start..end).unwrap_or_default()
+        span_slice(&self.slice_spans, &self.slices, row)
     }
 
     /// Finds the first saved zone whose name matches `name` exactly.
@@ -440,12 +394,11 @@ impl ZoneTable {
             .and_then(|row| self.ids.get(row).copied())
     }
 
-    /// Reads a KSP `$ZONE_PAR_*` value directly from the SoA columns.
+    /// Reads a `$ZONE_PAR_*` value directly from the SoA columns.
     #[must_use]
     pub fn get_par(&self, row: usize, par: ZonePar) -> Option<i32> {
-        let m = *self.matches.get(row)?;
-        let p = *self.play.get(row)?;
-        let i32_u32 = |n: u32| i32::try_from(n).unwrap_or(i32::MAX);
+        let (m, p) = (*self.matches.get(row)?, *self.play.get(row)?);
+        let int = |n: u32| i32::try_from(n).unwrap_or(i32::MAX);
         Some(match par {
             ZonePar::LowKey => i32::from(m.key_lo),
             ZonePar::HighKey => i32::from(m.key_hi),
@@ -453,10 +406,10 @@ impl ZoneTable {
             ZonePar::HighVelocity => i32::from(m.vel_hi),
             ZonePar::RootKey => i32::from(p.root),
             ZonePar::Group => i32::from(m.group),
-            ZonePar::SampleStart => i32_u32(p.start),
-            ZonePar::SampleEnd => i32_u32(p.end),
-            ZonePar::StartRange => i32_u32(p.start_mod),
-            ZonePar::SampleRate => i32_u32(p.sample_rate),
+            ZonePar::SampleStart => int(p.start),
+            ZonePar::SampleEnd => int(p.end),
+            ZonePar::StartRange => int(p.start_mod),
+            ZonePar::SampleRate => int(p.sample_rate),
             ZonePar::Selected | ZonePar::Bpm => 0,
             ZonePar::Volume => (p.gain.max(1e-6).log10() * 2000.0).round() as i32,
             ZonePar::Pan => (p.pan * 1000.0).round() as i32,
@@ -468,8 +421,7 @@ impl ZoneTable {
         })
     }
 
-    /// Applies `set_zone_par` to a saved zone row in the SoA columns with
-    /// Kontakt's clamps. Returns `false` for read-only parameters or invalid group.
+    /// Applies `set_zone_par` to a saved zone row in the SoA columns with reference clamps.
     pub fn set_par(&mut self, row: usize, par: ZonePar, value: i32, group: Option<u32>) -> bool {
         let frames = self.sample_at(row).map_or_else(
             || u64::from(self.play.get(row).map_or(0, |p| p.end)),
@@ -484,21 +436,16 @@ impl ZoneTable {
         let bound =
             |v: i32| u32::try_from(u64::try_from(v).unwrap_or(0).min(frames)).unwrap_or(u32::MAX);
         match par {
-            ZonePar::LowKey => {
-                m.key_lo = key;
-                m.key_hi = m.key_hi.max(key);
+            ZonePar::LowKey | ZonePar::HighKey => {
+                clamp_edge(&mut m.key_lo, &mut m.key_hi, par == ZonePar::LowKey, key);
             }
-            ZonePar::HighKey => {
-                m.key_lo = m.key_lo.min(key);
-                m.key_hi = key;
-            }
-            ZonePar::LowVelocity => {
-                m.vel_lo = key;
-                m.vel_hi = m.vel_hi.max(key);
-            }
-            ZonePar::HighVelocity => {
-                m.vel_lo = m.vel_lo.min(key);
-                m.vel_hi = key;
+            ZonePar::LowVelocity | ZonePar::HighVelocity => {
+                clamp_edge(
+                    &mut m.vel_lo,
+                    &mut m.vel_hi,
+                    par == ZonePar::LowVelocity,
+                    key,
+                );
             }
             ZonePar::Group => match group {
                 Some(g) => m.group = u16::try_from(g).unwrap_or(u16::MAX),
@@ -506,24 +453,17 @@ impl ZoneTable {
             },
             ZonePar::RootKey => p.root = key,
             ZonePar::Volume => {
-                let v = value.clamp(VOLUME_RANGE.0, VOLUME_RANGE.1);
-                p.gain = 10f32.powf(v as f32 / 2000.0);
+                p.gain = 10f32.powf(value.clamp(VOLUME_RANGE.0, VOLUME_RANGE.1) as f32 / 2000.0);
             }
-            ZonePar::Pan => {
-                let v = value.clamp(PAN_RANGE.0, PAN_RANGE.1);
-                p.pan = v as f32 / 1000.0;
-            }
+            ZonePar::Pan => p.pan = value.clamp(PAN_RANGE.0, PAN_RANGE.1) as f32 / 1000.0,
             ZonePar::Tune => {
-                let v = value.clamp(TUNE_RANGE.0, TUNE_RANGE.1);
-                p.tune_semitones = v as f32 / 100.0;
+                p.tune_semitones = value.clamp(TUNE_RANGE.0, TUNE_RANGE.1) as f32 / 100.0;
             }
             ZonePar::FadeLowKey => crate::zones::share(&mut p.key_fade, 0, value, width),
             ZonePar::FadeHighKey => crate::zones::share(&mut p.key_fade, 1, value, width),
             ZonePar::FadeLowVelocity => crate::zones::share(&mut p.vel_fade, 0, value, vwidth),
             ZonePar::FadeHighVelocity => crate::zones::share(&mut p.vel_fade, 1, value, vwidth),
-            ZonePar::SampleStart => {
-                p.start = bound(value).min(p.end.saturating_sub(4));
-            }
+            ZonePar::SampleStart => p.start = bound(value).min(p.end.saturating_sub(4)),
             ZonePar::SampleEnd => {
                 let cap = u32::try_from(frames).unwrap_or(u32::MAX);
                 p.end = bound(value).max(p.start.saturating_add(4).min(cap));
@@ -538,12 +478,9 @@ impl ZoneTable {
     /// Reads `$LOOP_PAR_*` for saved zone at `row` from the flat loop arena.
     #[must_use]
     pub fn loop_par(&self, row: usize, index: i32, par: i32) -> i32 {
-        let Ok(i) = usize::try_from(index) else {
+        let Some(i) = usize::try_from(index).ok().filter(|&i| i < 8) else {
             return -1;
         };
-        if i >= 8 {
-            return -1;
-        }
         let Some(l) = self.loops_at(row).get(i) else {
             return 0;
         };
@@ -562,23 +499,23 @@ impl ZoneTable {
     /// Total heap bytes held by the SoA arrays and sparse side-tables.
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
-        self.matches.len() * std::mem::size_of::<ZoneMatch>()
-            + self.play.len() * std::mem::size_of::<ZonePlay>()
-            + self.ids.len() * std::mem::size_of::<u32>()
-            + self.sample_idx.len() * std::mem::size_of::<u32>()
-            + self.loops.len() * std::mem::size_of::<ir::Loop>()
-            + self.loop_spans.len() * std::mem::size_of::<(u32, u32, u16)>()
-            + self.slices.len() * std::mem::size_of::<u32>()
-            + self.slice_spans.len() * std::mem::size_of::<(u32, u32, u16)>()
-            + self.custom_names.len() * std::mem::size_of::<(u32, Box<str>)>()
+        size_of_val(self.matches.as_slice())
+            + size_of_val(self.play.as_slice())
+            + size_of_val(self.ids.as_slice())
+            + size_of_val(self.sample_idx.as_slice())
+            + size_of_val(self.loops.as_slice())
+            + size_of_val(self.loop_spans.as_slice())
+            + size_of_val(self.slices.as_slice())
+            + size_of_val(self.slice_spans.as_slice())
+            + size_of_val(self.custom_names.as_slice())
             + self
                 .custom_names
                 .iter()
                 .map(|(_, s)| s.len())
                 .sum::<usize>()
-            + self.crossfades.len() * std::mem::size_of::<Crossfade>()
-            + self.envelopes.len() * std::mem::size_of::<(u32, ir::ZoneEnvelope)>()
-            + self.start_rules.len() * std::mem::size_of::<(u32, Vec<(ir::Join, Atom)>)>()
+            + size_of_val(self.crossfades.as_slice())
+            + size_of_val(self.envelopes.as_slice())
+            + size_of_val(self.start_rules.as_slice())
     }
 }
 

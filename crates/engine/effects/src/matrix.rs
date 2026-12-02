@@ -108,9 +108,7 @@ pub fn matrix(e: &ir::Effect) -> Gain {
             | ir::EffectKind::Strip(_)
             | ir::EffectKind::Crush(_)
             | ir::EffectKind::Overdrive(_)
-            | ir::EffectKind::Comb(_) => {
-                return IDENTITY;
-            }
+            | ir::EffectKind::Comb(_) => return IDENTITY,
             // Its output gain trims processing that does not run here (a
             // compressor's makeup: ANALOG STRINGS stores +9 dB), so it passes.
             ir::EffectKind::Other => return IDENTITY,

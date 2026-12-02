@@ -5,6 +5,8 @@
 
 use std::f32::consts::TAU;
 
+use kontra_dsp_core::flush_f32 as flush;
+
 /// Settings in physical units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StereoDetuneSettings {
@@ -41,9 +43,14 @@ pub struct StereoDetune {
     out_ring: [Box<[f32]>; 2],
     out_write: usize,
     out_lags: [usize; 2],
+    last: Option<StereoDetuneSettings>,
 }
 
-use kontra_dsp_core::flush_f32 as flush;
+/// Wraps `pos` into `[0, len_f)` assuming `pos` is already within `[0, 2 * len_f)`.
+#[inline(always)]
+fn wrap_f32(pos: f32, len_f: f32) -> f32 {
+    if pos >= len_f { pos - len_f } else { pos }
+}
 
 impl StereoDetune {
     /// Allocates pitch-shift and output delay rings for `rate`. Not real-time.
@@ -79,6 +86,7 @@ impl StereoDetune {
             ],
             out_write: 0,
             out_lags: [lag_short.max(1), lag_long.max(2)],
+            last: None,
         };
         unit.set(s);
         unit.cur_split = unit.split_coeff;
@@ -89,6 +97,10 @@ impl StereoDetune {
 
     /// Updates parameters without allocating.
     pub fn set(&mut self, s: StereoDetuneSettings) {
+        if self.last == Some(s) {
+            return;
+        }
+        self.last = Some(s);
         let hz = s.split_hz.clamp(20.0, 0.45 * self.rate);
         self.split_coeff = (TAU * hz / self.rate).clamp(0.0, 0.99);
         let ratio = s.ratio.clamp(1.0, 2.0);
@@ -113,115 +125,192 @@ impl StereoDetune {
     }
 
     /// Reads `grain` with 4-point Catmull-Rom cubic interpolation.
-    #[inline]
-    fn cubic_read(grain: &[f32], pos: f32) -> f32 {
+    /// Caller guarantees `pos` is in `[0, grain.len())` and `grain.len() >= 4`.
+    #[inline(always)]
+    fn cubic_read_wrapped(grain: &[f32], pos: f32) -> f32 {
         let len = grain.len();
-        if len < 4 {
-            return 0.0;
-        }
-        let wrapped = pos.rem_euclid(len as f32);
-        let i1 = wrapped as usize % len;
-        let t = wrapped - i1 as f32;
-        let i0 = (i1 + len - 1) % len;
-        let i2 = (i1 + 1) % len;
-        let i3 = (i1 + 2) % len;
+        let i1 = (pos as usize).min(len - 1);
+        let t = pos - i1 as f32;
+        let i0 = if i1 == 0 { len - 1 } else { i1 - 1 };
+        let i2 = if i1 + 1 == len { 0 } else { i1 + 1 };
+        let i3 = if i2 + 1 == len { 0 } else { i2 + 1 };
         let y0 = grain.get(i0).copied().unwrap_or(0.0);
         let y1 = grain.get(i1).copied().unwrap_or(0.0);
         let y2 = grain.get(i2).copied().unwrap_or(0.0);
         let y3 = grain.get(i3).copied().unwrap_or(0.0);
-        let a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
-        let a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-        let a2 = -0.5 * y0 + 0.5 * y2;
-        ((a0 * t + a1) * t + a2) * t + y1
+        let a0 = (-0.5f32)
+            .algebraic_mul(y0)
+            .algebraic_add(1.5f32.algebraic_mul(y1))
+            .algebraic_sub(1.5f32.algebraic_mul(y2))
+            .algebraic_add(0.5f32.algebraic_mul(y3));
+        let a1 = y0
+            .algebraic_sub(2.5f32.algebraic_mul(y1))
+            .algebraic_add(2.0f32.algebraic_mul(y2))
+            .algebraic_sub(0.5f32.algebraic_mul(y3));
+        let a2 = 0.5f32.algebraic_mul(y2.algebraic_sub(y0));
+        a0.algebraic_mul(t)
+            .algebraic_add(a1)
+            .algebraic_mul(t)
+            .algebraic_add(a2)
+            .algebraic_mul(t)
+            .algebraic_add(y1)
     }
 
     /// Processes stereo audio in place.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         let g_len = self.grain.len();
         let half = g_len / 2;
+        let half_f = half as f32;
         let out_len = self.out_ring[0].len();
         if g_len < 4 || out_len < 2 {
             return;
         }
         let smooth = self.smooth;
         let g_len_f = g_len as f32;
+        let lag0 = self.out_lags[0] % out_len;
+        let lag1 = self.out_lags[1] % out_len;
+        let [rate0, rate1] = self.rates;
 
-        for frame in io {
-            self.cur_split += smooth * (self.split_coeff - self.cur_split);
-            self.cur_spread += smooth * (self.spread - self.cur_spread);
-            self.cur_mix += smooth * (self.mix - self.cur_mix);
-            let c = self.cur_split;
-            let mix = self.cur_mix;
-            // Cross-spread angle: 0 = mono center, 1 = wide stereo.
-            let s = self.cur_spread;
-            let same = 0.5 * (1.0 + s);
-            let cross = 0.5 * (1.0 - s);
-            let [in_l, in_r] = *frame;
+        let still = |a: f32, b: f32| (a + smooth * (b - a)).to_bits() == a.to_bits();
+        let settled = still(self.cur_split, self.split_coeff)
+            && still(self.cur_spread, self.spread)
+            && still(self.cur_mix, self.mix);
 
-            // Two-stage one-pole crossover per channel (low stays dry, high is detuned).
-            let mut low = [0.0f32; 2];
-            let mut high = [0.0f32; 2];
-            for ((low_c, high_c), (&x, st)) in low
-                .iter_mut()
-                .zip(&mut high)
-                .zip([in_l, in_r].iter().zip(&mut self.lp))
-            {
-                let hp = x - st[0] - st[1];
-                let lp1 = flush(st[0] + c * hp);
-                let lp2 = flush(st[1] + c * lp1);
-                st[0] = lp1;
-                st[1] = lp2;
-                *low_c = lp2;
-                *high_c = x - lp2;
-            }
+        let mut lp = self.lp;
+        let mut grain_write = self.grain_write;
+        let mut read_pos = self.read_pos;
+        let mut out_write = self.out_write;
+        let (out_l_ring, out_r_ring) = {
+            let [r0, r1] = &mut self.out_ring;
+            (&mut **r0, &mut **r1)
+        };
 
-            // Write summed high band into the pitch-shift ring.
-            let mono_high = 0.5 * (high[0] + high[1]);
-            if let Some(slot) = self.grain.get_mut(self.grain_write) {
-                *slot = mono_high;
-            }
-
-            // Dual Hann-windowed pitch-shifted taps per stereo side.
-            let mut shifted = [0.0f32; 2];
-            let grain_write = self.grain_write;
-            for ((sh, pos), &rate) in shifted.iter_mut().zip(&mut self.read_pos).zip(&self.rates) {
-                let pos_a = *pos;
-                let pos_b = (pos_a + half as f32).rem_euclid(g_len_f);
-                let dist_a = ((grain_write as f32 - pos_a).rem_euclid(g_len_f)) as usize % g_len;
-                let dist_b = (dist_a + half) % g_len;
-                let wa = self.window.get(dist_a).copied().unwrap_or(0.5);
-                let wb = self.window.get(dist_b).copied().unwrap_or(0.5);
-                *sh = wa * Self::cubic_read(&self.grain, pos_a)
-                    + wb * Self::cubic_read(&self.grain, pos_b);
-                *pos = (pos_a + rate).rem_euclid(g_len_f);
-            }
-            self.grain_write = (grain_write + 1) % g_len;
-
-            // Staggered stereo output delay rings (read before write).
-            let mut wet = [0.0f32; 2];
-            let out_write = self.out_write;
-            for (((w, ring), &lag), &sh) in wet
-                .iter_mut()
-                .zip(&mut self.out_ring)
-                .zip(&self.out_lags)
-                .zip(&shifted)
-            {
-                let lag = lag % out_len;
-                let r_idx = (out_write + out_len - lag) % out_len;
-                *w = ring.get(r_idx).copied().unwrap_or(0.0);
-                if let Some(slot) = ring.get_mut(out_write) {
-                    *slot = sh;
-                }
-            }
-            self.out_write = (out_write + 1) % out_len;
-
-            // Recombine dry low band + spread detuned high band, then blend by mix.
-            let spread_l = same * wet[0] + cross * wet[1];
-            let spread_r = same * wet[1] + cross * wet[0];
-            let full_l = low[0] + spread_l;
-            let full_r = low[1] + spread_r;
-            *frame = [in_l + mix * (full_l - in_l), in_r + mix * (full_r - in_r)];
+        #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
+        fn read_tap(
+            grain: &[f32],
+            window: &[f32],
+            pos: &mut f32,
+            rate: f32,
+            gw_f: f32,
+            half: usize,
+            half_f: f32,
+            g_len: usize,
+            g_len_f: f32,
+        ) -> f32 {
+            let pos_a = *pos;
+            let pos_b = wrap_f32(pos_a + half_f, g_len_f);
+            let d_f = gw_f - pos_a;
+            let dist_a = ((if d_f < 0.0 { d_f + g_len_f } else { d_f }) as usize).min(g_len - 1);
+            let dist_b = if dist_a + half >= g_len {
+                dist_a + half - g_len
+            } else {
+                dist_a + half
+            };
+            let wa = window.get(dist_a).copied().unwrap_or(0.5);
+            let wb = window.get(dist_b).copied().unwrap_or(0.5);
+            *pos = wrap_f32(pos_a + rate, g_len_f);
+            wa.algebraic_mul(StereoDetune::cubic_read_wrapped(grain, pos_a))
+                .algebraic_add(wb.algebraic_mul(StereoDetune::cubic_read_wrapped(grain, pos_b)))
         }
+
+        let mut step_frame =
+            |frame: &mut [f32; 2], c: f32, mix: f32, same: f32, cross: f32, dry_only: bool| {
+                let [in_l, in_r] = *frame;
+                let hp_l = in_l - lp[0][0] - lp[0][1];
+                let lp1_l = flush(lp[0][0] + c * hp_l);
+                let lp2_l = flush(lp[0][1] + c * lp1_l);
+                lp[0] = [lp1_l, lp2_l];
+
+                let hp_r = in_r - lp[1][0] - lp[1][1];
+                let lp1_r = flush(lp[1][0] + c * hp_r);
+                let lp2_r = flush(lp[1][1] + c * lp1_r);
+                lp[1] = [lp1_r, lp2_r];
+
+                if let Some(slot) = self.grain.get_mut(grain_write) {
+                    *slot = 0.5 * ((in_l - lp2_l) + (in_r - lp2_r));
+                }
+                let gw_f = grain_write as f32;
+                let sh0 = read_tap(
+                    &self.grain,
+                    &self.window,
+                    &mut read_pos[0],
+                    rate0,
+                    gw_f,
+                    half,
+                    half_f,
+                    g_len,
+                    g_len_f,
+                );
+                let sh1 = read_tap(
+                    &self.grain,
+                    &self.window,
+                    &mut read_pos[1],
+                    rate1,
+                    gw_f,
+                    half,
+                    half_f,
+                    g_len,
+                    g_len_f,
+                );
+                grain_write = if grain_write + 1 == g_len {
+                    0
+                } else {
+                    grain_write + 1
+                };
+
+                let r_idx0 = if out_write >= lag0 {
+                    out_write - lag0
+                } else {
+                    out_write + out_len - lag0
+                };
+                let r_idx1 = if out_write >= lag1 {
+                    out_write - lag1
+                } else {
+                    out_write + out_len - lag1
+                };
+                let w0 = out_l_ring.get(r_idx0).copied().unwrap_or(0.0);
+                let w1 = out_r_ring.get(r_idx1).copied().unwrap_or(0.0);
+                if let Some(slot) = out_l_ring.get_mut(out_write) {
+                    *slot = sh0;
+                }
+                if let Some(slot) = out_r_ring.get_mut(out_write) {
+                    *slot = sh1;
+                }
+                out_write = if out_write + 1 == out_len {
+                    0
+                } else {
+                    out_write + 1
+                };
+
+                if !dry_only {
+                    let full_l = lp2_l + (same * w0 + cross * w1);
+                    let full_r = lp2_r + (same * w1 + cross * w0);
+                    *frame = [in_l + mix * (full_l - in_l), in_r + mix * (full_r - in_r)];
+                }
+            };
+
+        if settled {
+            let (c, mix) = (self.cur_split, self.cur_mix);
+            let (same, cross) = (0.5 * (1.0 + self.cur_spread), 0.5 * (1.0 - self.cur_spread));
+            let dry_only = mix == 0.0;
+            for frame in io {
+                step_frame(frame, c, mix, same, cross, dry_only);
+            }
+        } else {
+            for frame in io {
+                self.cur_split += smooth * (self.split_coeff - self.cur_split);
+                self.cur_spread += smooth * (self.spread - self.cur_spread);
+                self.cur_mix += smooth * (self.mix - self.cur_mix);
+                let (same, cross) = (0.5 * (1.0 + self.cur_spread), 0.5 * (1.0 - self.cur_spread));
+                step_frame(frame, self.cur_split, self.cur_mix, same, cross, false);
+            }
+        }
+
+        self.lp = lp;
+        self.grain_write = grain_write;
+        self.read_pos = read_pos;
+        self.out_write = out_write;
     }
 }
 
@@ -255,7 +344,6 @@ mod tests {
         let mut wet = dry.clone();
         unit.process(&mut wet);
         assert!(wet.iter().flatten().all(|v| v.is_finite()));
-        // Mono 1200 Hz input above 200 Hz split must produce genuine stereo difference.
         let side_energy: f32 = wet[2048..]
             .iter()
             .map(|[l, r]| (l - r).powi(2))

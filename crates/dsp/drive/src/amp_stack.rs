@@ -3,10 +3,13 @@
 //! Pre-allocated, allocation-free on the audio thread, denormal-safe, and
 //! smoothed across parameter changes.
 
-use std::f64::consts::TAU;
-
 use crate::stage::{DcBlocker, ToneStack3};
-use kontra_dsp_core::{Biquad, Halfband, Side, high_pass, shelf};
+use kontra_dsp_core::math::{
+    db_to_gain_f32 as db_to_lin, fast_powf_pos_f32, fast_sin_cos_cycles_f32, fast_tanh_f32,
+};
+use kontra_dsp_core::{
+    Biquad, Halfband, Side, flush_f32 as flush32, high_pass, low_pass, peak, shelf,
+};
 
 /// Graphic EQ band center frequencies (Hz) for 9-band bass amplifiers.
 pub const GEQ_BANDS_HZ: [f32; 9] = [
@@ -16,22 +19,28 @@ pub const GEQ_BANDS_HZ: [f32; 9] = [
 /// Nonlinear circuit voicing topology.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AmpVoicing {
-    /// Clean combo with bright shelf and warm asymmetrical tube breakup.
     CleanCombo,
-    /// British high-gain cascaded triodes with strong upper-mid bite.
     BritishHighGain,
-    /// Modern high-gain dual-channel preamp with tight low-end resonance.
     ModernHighGain,
-    /// Class-A chimey combo with interactive tone stack and power-amp cut.
     ClassACombo,
-    /// Lead high-gain preamp with smooth singing sustain and depth control.
     LeadHighGain,
-    /// Hard-clipping op-amp distortion pedal with reverse low-pass filter.
     HardClipPedal,
-    /// Tube bass amplifier with sweepable mid frequency and 9-band graphic EQ.
     BassTube,
-    /// Mid-humped soft-clipping overdrive pedal with 3 clipping modes (`0..=2`).
     MidOverdrive(u8),
+}
+
+/// Base filter corners `[hp_hz, pre_mid_hz, bright_hz, bass_hz, treble_hz]` per voicing.
+fn voicing_corners(v: AmpVoicing) -> [f32; 5] {
+    match v {
+        AmpVoicing::CleanCombo => [35.0, 2200.0, 2200.0, 180.0, 1600.0],
+        AmpVoicing::BritishHighGain => [55.0, 1800.0, 850.0, 140.0, 1800.0],
+        AmpVoicing::ModernHighGain => [90.0, 1100.0, 2200.0, 130.0, 2000.0],
+        AmpVoicing::ClassACombo => [40.0, 1200.0, 2000.0, 140.0, 1800.0],
+        AmpVoicing::LeadHighGain => [80.0, 1500.0, 1800.0, 130.0, 2000.0],
+        AmpVoicing::HardClipPedal => [165.0, 1000.0, 1800.0, 130.0, 2000.0],
+        AmpVoicing::BassTube => [55.0, 240.0, 1600.0, 100.0, 2200.0],
+        AmpVoicing::MidOverdrive(_) => [135.0, 720.0, 1600.0, 120.0, 1800.0],
+    }
 }
 
 /// Physical settings for [`AmpStack`].
@@ -60,33 +69,102 @@ pub struct AmpStackSettings {
     pub mono: bool,
 }
 
-use kontra_dsp_core::flush_f32 as flush32;
-
-use kontra_dsp_core::math::db_to_gain_f32 as db_to_lin;
-
-use kontra_dsp_core::peak;
-
-use kontra_dsp_core::low_pass;
-
-/// Smooth saturator with unit small-signal slope at `x = 0` and level-dependent
-/// cathode self-bias (`bias_env`) that shifts the duty cycle under overdrive,
-/// producing authentic even harmonics (H2) without altering small-signal gain.
-#[inline]
-fn soft_stage(x: f32, ceiling: f32, asym: f32, env: f32) -> f32 {
-    let c = ceiling.max(1e-3);
-    // Self-bias grows smoothly with drive level (zero in small-signal regime).
-    let drive_ratio = (env / (env + c)).clamp(0.0, 1.0);
-    let shift = asym * env * drive_ratio;
-    ((x - shift) / c).tanh() * c
+/// Precomputed soft-stage parameters hoisted outside the 2x oversampled loop.
+#[derive(Clone, Copy)]
+struct SoftStageCoeffs {
+    sat_gain: f32,
+    clean_mix: f32,
+    ceiling: f32,
+    inv_ceiling: f32,
+    asym: f32,
 }
 
-/// Hard-clipping diode/op-amp stage with unit small-signal slope and flat ceiling `threshold`.
-#[inline]
-fn diode_clip(x: f32, threshold: f32) -> f32 {
-    let t = threshold.max(1e-3);
-    let u = x / t;
-    let clipped = u / (1.0 + u.abs().powf(6.0)).powf(1.0 / 6.0);
-    clipped * t
+impl SoftStageCoeffs {
+    #[inline(always)]
+    fn eval(self, x: f32, env: f32) -> f32 {
+        let e = env.algebraic_mul(self.sat_gain);
+        let shift = self
+            .asym
+            .algebraic_mul(e)
+            .algebraic_mul((e / e.algebraic_add(self.ceiling)).clamp(0.0, 1.0));
+        let shaped = fast_tanh_f32(
+            x.algebraic_mul(self.sat_gain)
+                .algebraic_sub(shift)
+                .algebraic_mul(self.inv_ceiling),
+        )
+        .algebraic_mul(self.ceiling);
+        if self.clean_mix == 0.0 {
+            shaped
+        } else {
+            self.clean_mix.algebraic_mul(x).algebraic_add(shaped)
+        }
+    }
+}
+
+/// Computes hoisted stage parameters for any non-diode voicing.
+#[inline(always)]
+fn resolve_soft(s: &AmpStackSettings, preamp: f32, drive: f32) -> SoftStageCoeffs {
+    let g = preamp.clamp(0.0, 256.0);
+    let d = drive.clamp(0.0, 24.0);
+    let (sat_gain, clean_mix, ceiling, asym) = match s.voicing {
+        AmpVoicing::CleanCombo => (g, 0.0, 0.220, 0.04),
+        AmpVoicing::BritishHighGain => {
+            let (boost, c, a) = if s.high_gain {
+                (30.0, 0.162, 0.16)
+            } else {
+                (1.0, 0.26, 0.04)
+            };
+            (g * boost, 0.0, c, a)
+        }
+        AmpVoicing::ModernHighGain => {
+            let boost = if s.high_gain { 2.65 } else { 1.0 } * if s.low_boost { 1.4 } else { 1.0 };
+            (
+                g * boost,
+                0.0,
+                0.420,
+                if s.high_boost { 0.15 } else { 0.03 },
+            )
+        }
+        AmpVoicing::ClassACombo => (g, 0.0, 0.210, 0.05),
+        AmpVoicing::LeadHighGain => {
+            let (boost, a) = if s.high_gain {
+                (10.5, 0.18)
+            } else {
+                (1.0, 0.03)
+            };
+            (g * boost, 0.0, 0.62, a)
+        }
+        AmpVoicing::BassTube => {
+            let drive_pre = 1.0 + 0.38 * (d - 0.5);
+            let ceiling = (0.76 - 0.58 * (d - 0.5).max(0.0)).max(0.35);
+            (g * drive_pre, 0.0, ceiling, 0.08)
+        }
+        AmpVoicing::MidOverdrive(mode) => {
+            let (clean_mix, ceiling, asym) = match mode {
+                1 => (0.12, 0.095, 0.03),
+                2 => (0.14, 0.090, 0.04),
+                _ => (0.28, 0.130, 0.03),
+            };
+            ((g - clean_mix).max(0.05), clean_mix, ceiling, asym)
+        }
+        AmpVoicing::HardClipPedal => (g, 0.0, 0.025, 0.0),
+    };
+    let c = ceiling.max(1e-3);
+    SoftStageCoeffs {
+        sat_gain,
+        clean_mix,
+        ceiling: c,
+        inv_ceiling: 1.0 / c,
+        asym,
+    }
+}
+
+#[inline(always)]
+fn diode_clip(x: f32, threshold: f32, inv_threshold: f32) -> f32 {
+    let u = x.algebraic_mul(inv_threshold);
+    let u2 = u.algebraic_mul(u);
+    let u6 = u2.algebraic_mul(u2).algebraic_mul(u2);
+    (u / fast_powf_pos_f32(1.0 + u6, 1.0 / 6.0)).algebraic_mul(threshold)
 }
 
 /// Multi-stage amplifier / overdrive / distortion processor.
@@ -102,19 +180,17 @@ pub struct AmpStack {
     resonance: Biquad,
     tone_cut: Biquad,
     geq: [Biquad; 9],
-    /// DC blocker state per channel.
     dc: DcBlocker,
-    /// Preamp envelope follower per channel for cathode self-bias (H2 asymmetry).
     bias_env: [f32; 2],
-    /// Smoothed preamp gain, secondary drive, master gain, tremolo depth.
     preamp_cur: f32,
     drive_cur: f32,
     master_cur: f32,
     trem_depth_cur: f32,
     smooth: f32,
-    /// Optical tremolo LFO phase in cycles (`0..1`).
+    smooth_os: f32,
+    env_att: f32,
+    env_rel: f32,
     trem_phase: f64,
-    /// 2x polyphase IIR halfband oversampler around the nonlinear stage.
     oversample: Halfband,
 }
 
@@ -122,7 +198,8 @@ impl AmpStack {
     #[must_use]
     pub fn new(s: AmpStackSettings, rate: u32) -> Self {
         let rate = rate.max(8_000);
-        let smooth = 1.0 - (-1.0 / (0.008 * rate as f32)).exp();
+        let os_rate = 2.0 * rate as f32;
+        let pole = |sec: f32, r: f32| 1.0 - (-1.0 / (sec * r)).exp();
         let mut amp = Self {
             s,
             rate,
@@ -136,131 +213,122 @@ impl AmpStack {
             geq: GEQ_BANDS_HZ.map(|hz| peak(hz, 1.4, 0.0, rate)),
             dc: DcBlocker::new(0.998),
             bias_env: [0.0; 2],
-            preamp_cur: s.preamp_gain.max(0.0),
-            drive_cur: s.drive.max(0.0),
-            master_cur: s.master.max(0.0),
-            trem_depth_cur: s.tremolo_depth.clamp(0.0, 1.0),
-            smooth,
+            preamp_cur: 0.0,
+            drive_cur: 0.0,
+            master_cur: 0.0,
+            trem_depth_cur: 0.0,
+            smooth: pole(0.008, rate as f32),
+            smooth_os: pole(0.008, os_rate),
+            env_att: pole(0.004, os_rate),
+            env_rel: pole(0.040, os_rate),
             trem_phase: 0.0,
             oversample: Halfband::new(rate),
         };
+        amp.snap_targets();
         amp.retune_filters(s);
         amp
+    }
+
+    fn snap_targets(&mut self) {
+        self.preamp_cur = self.s.preamp_gain.max(0.0);
+        self.drive_cur = self.s.drive.max(0.0);
+        self.master_cur = self.s.master.max(0.0);
+        self.trem_depth_cur = self.s.tremolo_depth.clamp(0.0, 1.0);
     }
 
     /// Updates settings without allocating; filter states and gain smoothers
     /// carry across seamlessly.
     pub fn set(&mut self, s: AmpStackSettings) {
+        if self.s == s {
+            return;
+        }
         self.s = s;
         self.retune_filters(s);
     }
 
     /// Clears all filter, oversampler, DC-blocker, and envelope states.
     pub fn reset(&mut self) {
-        self.pre_hp.reset();
-        self.bright_shelf.reset();
-        self.pre_mid.reset();
-        self.tone.reset();
-        self.presence.reset();
-        self.resonance.reset();
-        self.tone_cut.reset();
-        for band in &mut self.geq {
-            band.reset();
+        for f in [
+            &mut self.pre_hp,
+            &mut self.bright_shelf,
+            &mut self.pre_mid,
+            &mut self.presence,
+            &mut self.resonance,
+            &mut self.tone_cut,
+        ]
+        .into_iter()
+        .chain(&mut self.geq)
+        {
+            f.reset();
         }
+        self.tone.reset();
         self.dc.reset();
         self.bias_env = [0.0; 2];
-        self.preamp_cur = self.s.preamp_gain.max(0.0);
-        self.drive_cur = self.s.drive.max(0.0);
-        self.master_cur = self.s.master.max(0.0);
-        self.trem_depth_cur = self.s.tremolo_depth.clamp(0.0, 1.0);
+        self.snap_targets();
         self.trem_phase = 0.0;
         self.oversample.reset();
     }
 
     fn retune_filters(&mut self, s: AmpStackSettings) {
         let rate = self.rate;
-        let (hp_hz, pre_mid_hz, pre_mid_db, bright_hz, bright_db, bass_hz, treble_hz) =
-            match s.voicing {
-                AmpVoicing::CleanCombo => (
-                    35.0,
-                    2200.0,
-                    2.1,
-                    2200.0,
-                    if s.bright { 3.0 } else { 0.0 },
-                    180.0,
-                    1600.0,
-                ),
-                AmpVoicing::BritishHighGain => (
-                    55.0,
-                    1800.0,
-                    0.0,
-                    850.0,
-                    if s.high_gain { 2.5 } else { 14.0 } + if s.bright { 3.0 } else { 0.0 },
-                    140.0,
-                    1800.0,
-                ),
-                AmpVoicing::ModernHighGain => (
-                    90.0,
-                    1100.0,
-                    0.0,
-                    2200.0,
-                    if s.bright { 4.0 } else { -2.4 },
-                    130.0,
-                    2000.0,
-                ),
-                AmpVoicing::ClassACombo => (
-                    40.0,
-                    1200.0,
-                    0.0,
-                    2000.0,
-                    if s.bright { 4.5 } else { -2.6 },
-                    140.0,
-                    1800.0,
-                ),
-                AmpVoicing::LeadHighGain => (
-                    80.0,
-                    1500.0,
-                    0.0,
-                    1800.0,
-                    if s.bright { 7.5 } else { 4.5 },
-                    130.0,
-                    2000.0,
-                ),
-                AmpVoicing::HardClipPedal => (
-                    165.0,
-                    1000.0,
-                    0.0,
-                    1800.0,
-                    if s.bright { 0.0 } else { -5.8 },
-                    130.0,
-                    2000.0,
-                ),
-                AmpVoicing::BassTube => (
-                    55.0,
-                    240.0,
-                    if s.low_boost { -3.0 } else { 0.0 },
-                    1600.0,
-                    5.9 + (if s.low_boost { 3.5 } else { 0.0 })
-                        + (if s.high_boost { 3.8 } else { 0.0 })
-                        + (if s.bright { 4.0 } else { 0.0 }),
-                    100.0,
-                    2200.0,
-                ),
-                AmpVoicing::MidOverdrive(mode) => (
-                    135.0,
-                    720.0,
-                    0.0,
-                    1600.0,
-                    match mode {
-                        1 => 6.0,
-                        2 => 1.2,
-                        _ => -5.0,
-                    } + if s.bright { 3.0 } else { 0.0 },
-                    120.0,
-                    1800.0,
-                ),
-            };
-
+        let [hp_hz, pre_mid_hz, bright_hz, bass_hz, treble_hz] = voicing_corners(s.voicing);
+        let pre_mid_db = match s.voicing {
+            AmpVoicing::CleanCombo => 2.1,
+            AmpVoicing::BassTube if s.low_boost => -3.0,
+            _ => 0.0,
+        };
+        let bright_db = match s.voicing {
+            AmpVoicing::CleanCombo => {
+                if s.bright {
+                    3.0
+                } else {
+                    0.0
+                }
+            }
+            AmpVoicing::BritishHighGain => {
+                (if s.high_gain { 2.5 } else { 14.0 }) + if s.bright { 3.0 } else { 0.0 }
+            }
+            AmpVoicing::ModernHighGain => {
+                if s.bright {
+                    4.0
+                } else {
+                    -2.4
+                }
+            }
+            AmpVoicing::ClassACombo => {
+                if s.bright {
+                    4.5
+                } else {
+                    -2.6
+                }
+            }
+            AmpVoicing::LeadHighGain => {
+                if s.bright {
+                    7.5
+                } else {
+                    4.5
+                }
+            }
+            AmpVoicing::HardClipPedal => {
+                if s.bright {
+                    0.0
+                } else {
+                    -5.8
+                }
+            }
+            AmpVoicing::BassTube => {
+                5.9 + if s.low_boost { 3.5 } else { 0.0 }
+                    + if s.high_boost { 3.8 } else { 0.0 }
+                    + if s.bright { 4.0 } else { 0.0 }
+            }
+            AmpVoicing::MidOverdrive(mode) => {
+                (match mode {
+                    1 => 6.0,
+                    2 => 1.2,
+                    _ => -5.0,
+                }) + if s.bright { 3.0 } else { 0.0 }
+            }
+        };
         let low_extra = if s.low_boost {
             match s.voicing {
                 AmpVoicing::BassTube => 0.0,
@@ -300,59 +368,14 @@ impl AmpStack {
             Side::Low,
             rate,
         ));
-        let cut_hz = s.tone_cut_hz.clamp(400.0, 0.45 * rate as f32);
-        self.tone_cut.retune(&low_pass(cut_hz, 0.707, rate));
-
+        self.tone_cut.retune(&low_pass(
+            s.tone_cut_hz.clamp(400.0, 0.45 * rate as f32),
+            0.707,
+            rate,
+        ));
         if s.geq_enabled {
-            for (band, (&hz, &db)) in self
-                .geq
-                .iter_mut()
-                .zip(GEQ_BANDS_HZ.iter().zip(s.geq_db.iter()))
-            {
+            for (band, (&hz, &db)) in self.geq.iter_mut().zip(GEQ_BANDS_HZ.iter().zip(&s.geq_db)) {
                 band.retune(&peak(hz, 1.4, db.clamp(-16.0, 16.0), rate));
-            }
-        }
-    }
-
-    #[inline]
-    fn shape(s: &AmpStackSettings, x: f32, preamp: f32, drive: f32, env: f32) -> f32 {
-        let g = preamp.clamp(0.0, 256.0);
-        let d = drive.clamp(0.0, 24.0);
-        match s.voicing {
-            AmpVoicing::CleanCombo => soft_stage(x * g, 0.220, 0.04, env * g),
-            AmpVoicing::BritishHighGain => {
-                let boost = if s.high_gain { 30.0 } else { 1.0 };
-                let ceiling = if s.high_gain { 0.162 } else { 0.26 };
-                let asym = if s.high_gain { 0.16 } else { 0.04 };
-                soft_stage(x * g * boost, ceiling, asym, env * g * boost)
-            }
-            AmpVoicing::ModernHighGain => {
-                let boost =
-                    (if s.high_gain { 2.65 } else { 1.0 }) * (if s.low_boost { 1.4 } else { 1.0 });
-                let asym = if s.high_boost { 0.15 } else { 0.03 };
-                soft_stage(x * g * boost, 0.420, asym, env * g * boost)
-            }
-            AmpVoicing::ClassACombo => soft_stage(x * g, 0.210, 0.05, env * g),
-            AmpVoicing::LeadHighGain => {
-                let boost = if s.high_gain { 10.5 } else { 1.0 };
-                let asym = if s.high_gain { 0.18 } else { 0.03 };
-                soft_stage(x * g * boost, 0.62, asym, env * g * boost)
-            }
-            AmpVoicing::HardClipPedal => diode_clip(x * g, 0.025),
-            AmpVoicing::BassTube => {
-                let drive_pre = 1.0 + 0.38 * (d - 0.5);
-                let ceiling = (0.76 - 0.58 * (d - 0.5).max(0.0)).max(0.35);
-                soft_stage(x * g * drive_pre, ceiling, 0.08, env * g * drive_pre)
-            }
-            AmpVoicing::MidOverdrive(mode) => {
-                // Non-inverting overdrive topology: clean feed + clipped gain stage.
-                let (clean_mix, ceiling, asym) = match mode {
-                    1 => (0.12, 0.095, 0.03),
-                    2 => (0.14, 0.090, 0.04),
-                    _ => (0.28, 0.130, 0.03),
-                };
-                let sat_gain = (g - clean_mix).max(0.05);
-                clean_mix * x + soft_stage(x * sat_gain, ceiling, asym, env * sat_gain)
             }
         }
     }
@@ -362,7 +385,6 @@ impl AmpStack {
         if io.is_empty() {
             return;
         }
-        let mono = self.s.mono;
         let geq_on = self.s.geq_enabled;
         let geq_gain = if geq_on {
             db_to_lin(self.s.geq_gain_db.clamp(-24.0, 24.0))
@@ -371,77 +393,135 @@ impl AmpStack {
         };
         let use_cut = self.s.tone_cut_hz < 19_500.0;
         let trem_step = f64::from(self.s.tremolo_hz.clamp(0.0, 25.0)) / f64::from(self.rate);
-        let preamp_tgt = self.s.preamp_gain.max(0.0);
-        let drive_tgt = self.s.drive.max(0.0);
-        let master_tgt = self.s.master.max(0.0);
-        let trem_tgt = self.s.tremolo_depth.clamp(0.0, 1.0);
+        let (preamp_tgt, drive_tgt, master_tgt, trem_tgt) = (
+            self.s.preamp_gain.max(0.0),
+            self.s.drive.max(0.0),
+            self.s.master.max(0.0),
+            self.s.tremolo_depth.clamp(0.0, 1.0),
+        );
         let smooth = self.smooth;
 
-        if mono {
+        if self.s.mono {
             for frame in io.iter_mut() {
                 let m = 0.5 * (frame[0] + frame[1]);
                 *frame = [m, m];
             }
         }
-
         self.pre_hp.process(io);
         self.bright_shelf.process(io);
         self.pre_mid.process(io);
 
-        // 2x oversampled nonlinear preamp + power-amp waveshaping + DC block.
-        let os_rate = 2.0 * self.rate as f32;
-        let smooth_os = 1.0 - (-1.0 / (0.008 * os_rate)).exp();
-        let env_att = 1.0 - (-1.0 / (0.004 * os_rate)).exp();
-        let env_rel = 1.0 - (-1.0 / (0.040 * os_rate)).exp();
-        let s = self.s;
-        let preamp_cur = &mut self.preamp_cur;
-        let drive_cur = &mut self.drive_cur;
-        let dc = &mut self.dc;
-        let bias_env = &mut self.bias_env;
-        self.oversample.process(io, |mut frame| {
-            *preamp_cur += (preamp_tgt - *preamp_cur) * smooth_os;
-            *drive_cur += (drive_tgt - *drive_cur) * smooth_os;
-            let preamp = *preamp_cur;
-            let drive = *drive_cur;
-            for (ch, (sample, env)) in frame.iter_mut().zip(bias_env.iter_mut()).enumerate() {
-                let a = sample.abs();
-                let c = if a > *env { env_att } else { env_rel };
-                *env = flush32(*env + (a - *env) * c);
-                let shaped = Self::shape(&s, *sample, preamp, drive, *env);
-                *sample = dc.tick_ch(ch, shaped);
-            }
-            frame
-        });
+        let (smooth_os, env_att, env_rel, s) = (self.smooth_os, self.env_att, self.env_rel, self.s);
+        let still = |a: f32, b: f32, k: f32| (a + (b - a) * k).to_bits() == a.to_bits();
+        let os_settled = still(self.preamp_cur, preamp_tgt, smooth_os)
+            && still(self.drive_cur, drive_tgt, smooth_os);
+        let (preamp_cur, drive_cur, dc, bias_env) = (
+            &mut self.preamp_cur,
+            &mut self.drive_cur,
+            &mut self.dc,
+            &mut self.bias_env,
+        );
 
-        // Tone stack + power-amp presence/resonance + tone cut.
+        #[inline(always)]
+        fn step_soft(
+            [l, r]: [f32; 2],
+            coeffs: SoftStageCoeffs,
+            dc: &mut DcBlocker,
+            bias_env: &mut [f32; 2],
+            env_att: f32,
+            env_rel: f32,
+        ) -> [f32; 2] {
+            let (al, ar) = (l.abs(), r.abs());
+            let el =
+                bias_env[0] + (al - bias_env[0]) * if al > bias_env[0] { env_att } else { env_rel };
+            let er =
+                bias_env[1] + (ar - bias_env[1]) * if ar > bias_env[1] { env_att } else { env_rel };
+            *bias_env = [el, er];
+            [
+                dc.tick_ch(0, coeffs.eval(l, el)),
+                dc.tick_ch(1, coeffs.eval(r, er)),
+            ]
+        }
+
+        if matches!(s.voicing, AmpVoicing::HardClipPedal) {
+            const THRESH: f32 = 0.025;
+            const INV_THRESH: f32 = 1.0 / THRESH;
+            if os_settled {
+                let g = preamp_cur.clamp(0.0, 256.0);
+                self.oversample.process(io, |[l, r]| {
+                    [
+                        dc.tick_ch(0, diode_clip(l * g, THRESH, INV_THRESH)),
+                        dc.tick_ch(1, diode_clip(r * g, THRESH, INV_THRESH)),
+                    ]
+                });
+            } else {
+                self.oversample.process(io, |[l, r]| {
+                    *preamp_cur += (preamp_tgt - *preamp_cur) * smooth_os;
+                    *drive_cur += (drive_tgt - *drive_cur) * smooth_os;
+                    let g = preamp_cur.clamp(0.0, 256.0);
+                    [
+                        dc.tick_ch(0, diode_clip(l * g, THRESH, INV_THRESH)),
+                        dc.tick_ch(1, diode_clip(r * g, THRESH, INV_THRESH)),
+                    ]
+                });
+            }
+        } else if os_settled {
+            let coeffs = resolve_soft(&s, *preamp_cur, *drive_cur);
+            self.oversample
+                .process(io, |x| step_soft(x, coeffs, dc, bias_env, env_att, env_rel));
+            *bias_env = [flush32(bias_env[0]), flush32(bias_env[1])];
+        } else {
+            self.oversample.process(io, |x| {
+                *preamp_cur += (preamp_tgt - *preamp_cur) * smooth_os;
+                *drive_cur += (drive_tgt - *drive_cur) * smooth_os;
+                step_soft(
+                    x,
+                    resolve_soft(&s, *preamp_cur, *drive_cur),
+                    dc,
+                    bias_env,
+                    env_att,
+                    env_rel,
+                )
+            });
+            *bias_env = [flush32(bias_env[0]), flush32(bias_env[1])];
+        }
+
         self.tone.process(io);
         self.presence.process(io);
         self.resonance.process(io);
         if use_cut {
             self.tone_cut.process(io);
         }
-
-        // Optional 9-band graphic EQ.
         if geq_on {
             for band in &mut self.geq {
                 band.process(io);
             }
         }
 
-        // Optical tremolo + master volume.
-        for frame in io.iter_mut() {
-            self.master_cur += (master_tgt - self.master_cur) * smooth;
-            self.trem_depth_cur += (trem_tgt - self.trem_depth_cur) * smooth;
-            let trem = if self.trem_depth_cur > 1e-5 && trem_step > 0.0 {
-                let lfo = 0.5 * (1.0 - (TAU * self.trem_phase).cos()) as f32;
-                self.trem_phase = (self.trem_phase + trem_step).fract();
-                1.0 - 0.85 * self.trem_depth_cur * lfo
-            } else {
-                1.0
-            };
-            let gain = self.master_cur * geq_gain * trem;
-            frame[0] = flush32(3.0 * (frame[0] * gain / 3.0).tanh());
-            frame[1] = flush32(3.0 * (frame[1] * gain / 3.0).tanh());
+        let out_settled = still(self.master_cur, master_tgt, smooth)
+            && still(self.trem_depth_cur, trem_tgt, smooth);
+        if out_settled && (self.trem_depth_cur <= 1e-5 || trem_step == 0.0) {
+            let scaled = self.master_cur * geq_gain * (1.0 / 3.0);
+            for frame in io.iter_mut() {
+                frame[0] = flush32(3.0 * fast_tanh_f32(frame[0].algebraic_mul(scaled)));
+                frame[1] = flush32(3.0 * fast_tanh_f32(frame[1].algebraic_mul(scaled)));
+            }
+        } else {
+            for frame in io.iter_mut() {
+                self.master_cur += (master_tgt - self.master_cur) * smooth;
+                self.trem_depth_cur += (trem_tgt - self.trem_depth_cur) * smooth;
+                let trem = if self.trem_depth_cur > 1e-5 && trem_step > 0.0 {
+                    let lfo = 0.5 * (1.0 - fast_sin_cos_cycles_f32(self.trem_phase as f32).1);
+                    let next = self.trem_phase + trem_step;
+                    self.trem_phase = if next >= 1.0 { next - 1.0 } else { next };
+                    1.0 - 0.85 * self.trem_depth_cur * lfo
+                } else {
+                    1.0
+                };
+                let scaled = self.master_cur * geq_gain * trem * (1.0 / 3.0);
+                frame[0] = flush32(3.0 * fast_tanh_f32(frame[0].algebraic_mul(scaled)));
+                frame[1] = flush32(3.0 * fast_tanh_f32(frame[1].algebraic_mul(scaled)));
+            }
         }
     }
 }
