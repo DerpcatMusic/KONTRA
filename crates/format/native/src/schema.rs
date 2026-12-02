@@ -763,6 +763,8 @@ pub struct GroupSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pressure_stop: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_group: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polyphony: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_group: Option<usize>,

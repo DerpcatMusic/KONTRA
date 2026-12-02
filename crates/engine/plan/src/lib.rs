@@ -13,6 +13,7 @@ pub mod route_depth;
 mod script;
 mod slots;
 pub mod soa;
+pub mod zone_index;
 mod zones;
 
 pub use engine_pars::{EnginePar, EnginePars};
@@ -22,6 +23,7 @@ pub use script::{
     Saved, ScriptPlan,
 };
 pub use soa::{SavedZoneDesc, ZoneMatch, ZonePlay, ZoneTable};
+pub use zone_index::ZoneIndex;
 pub use zones::{LoopPar, UserZone, ZoneRules, user_loops, zone_name};
 
 use std::ops::RangeInclusive;
@@ -682,8 +684,27 @@ pub struct Zone {
     /// Its voices end through their release when their key's polyphonic
     /// aftertouch rises above this ([`ir::Group::pressure_stop`]).
     pub pressure_stop: Option<u8>,
+    /// Shared release group ([`ir::Group::release_group`]) plus one, so the
+    /// niche keeps [`Zone`] inside its footprint budget; read it with
+    /// [`Zone::release_group`].
+    pub release_group_plus_one: Option<std::num::NonZeroU16>,
     /// Per-zone sample-position envelopes read by [`ir::Source::ZoneEnvelope`].
     pub envelopes: Vec<ir::ZoneEnvelope>,
+}
+
+impl Zone {
+    /// The zone's shared release group ([`ir::Group::release_group`]).
+    #[must_use]
+    pub fn release_group(&self) -> Option<u32> {
+        self.release_group_plus_one.map(|g| u32::from(g.get()) - 1)
+    }
+
+    /// Sets the shared release group; one past `u16::MAX - 1` is dropped.
+    pub fn set_release_group(&mut self, g: Option<u32>) {
+        self.release_group_plus_one = g
+            .and_then(|g| u16::try_from(g).ok()?.checked_add(1))
+            .and_then(std::num::NonZeroU16::new);
+    }
 }
 
 impl Zone {
@@ -742,6 +763,7 @@ impl Zone {
             release_decay_db: 0.0,
             one_shot: false,
             pressure_stop: None,
+            release_group_plus_one: None,
             envelopes: Vec::new(),
         }
     }

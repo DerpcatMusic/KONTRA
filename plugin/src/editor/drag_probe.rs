@@ -32,6 +32,7 @@ fn part(path: PathBuf) -> SavedPart {
         load_overrides: Default::default(),
         preset: None,
         modified: false,
+        note_length: false,
     }
 }
 

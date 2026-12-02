@@ -101,6 +101,8 @@ pub struct Part {
     pub mix: Mix,
     pub solo: bool,
     pub mute: bool,
+    /// Play only for the MIDI note length (force a click-free 0 release).
+    pub note_length: bool,
     pub script: ScriptState,
     pub plan: Option<Arc<Plan>>,
     pub delays: Option<Delays>,
@@ -872,6 +874,7 @@ impl Rack {
             mix: self.mix_of(part),
             solo: false,
             mute: false,
+            note_length: false,
             script: ScriptState {
                 vars: loaded.persist,
                 loaded: saved,
@@ -887,7 +890,7 @@ impl Rack {
     }
 
     /// Hands a built engine to `part`; `info` is what the rack keeps of it.
-    pub fn install(&mut self, part: usize, engine: Box<Engine>, mut info: Part) {
+    pub fn install(&mut self, part: usize, mut engine: Box<Engine>, mut info: Part) {
         let Some(slot) = self.parts.get_mut(part) else {
             return;
         };
@@ -912,13 +915,17 @@ impl Rack {
         info.script.generation = self.generation;
         info.script.mark_dirty();
         (info.script.ui_epoch_seen, info.script.persist_epoch_seen) = (0, 0);
-        let (solo, mute, mix) = slot.as_ref().map_or((info.solo, info.mute, info.mix), |p| {
-            (p.solo, p.mute, p.mix)
-        });
+        let (solo, mute, mix, note_length) = slot
+            .as_ref()
+            .map_or((info.solo, info.mute, info.mix, info.note_length), |p| {
+                (p.solo, p.mute, p.mix, p.note_length)
+            });
+        engine.set_note_length(note_length);
         *slot = Some(Part {
             solo,
             mute,
             mix,
+            note_length,
             ..info
         });
         let generation = self.generation;
@@ -974,6 +981,19 @@ impl Rack {
         if let Some(p) = self.part_mut(part) {
             (p.solo, p.mute) = (solo, mute);
             self.resend_mix();
+        }
+    }
+
+    /// Switches play-only-for-note-length (forced 0-release) live on `part`.
+    pub fn set_note_length(&mut self, part: usize, on: bool) {
+        if let Some(p) = self.part_mut(part) {
+            p.note_length = on;
+            let generation = p.script.generation;
+            self.send(Command::NoteLength {
+                part,
+                generation,
+                on,
+            });
         }
     }
 

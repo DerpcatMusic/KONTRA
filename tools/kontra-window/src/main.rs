@@ -45,6 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             slot_responses: Vec::new(),
             mixer: Vec::new(),
             load_overrides: Default::default(),
+            note_length: false,
             preset: None,
             modified: false,
         }]);

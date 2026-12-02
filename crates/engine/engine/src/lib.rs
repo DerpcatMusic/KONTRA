@@ -48,7 +48,6 @@ mod voice_gain;
 mod voice_groups;
 mod voice_rack;
 mod zone_edits;
-mod zone_index;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -114,6 +113,10 @@ const BLOCK_SCRIPT_TURNS: u64 = 12;
 
 /// A voice ended early outside a voice group fades this long, a cut that never clicks.
 const FADE_SECONDS: f64 = 0.010;
+
+/// Short linear fade-out when note-length (forced 0-release) mode ends a
+/// voice on note-off: instantaneous to the ear, click-free on low drums.
+pub const NOTE_LENGTH_FADE_SECONDS: f64 = 0.010;
 
 /// Counters since the engine was created. Each names a refusal or a loss.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -223,9 +226,12 @@ pub struct Engine {
     /// The host keys held down (bit = key) as of this ledger version.
     keys_down: (u64, u128),
     /// Each zone's key range, packed: a note's start scans these, not the zones.
-    zone_index: Arc<zone_index::ZoneIndex>,
+    zone_index: Arc<plan::ZoneIndex>,
     /// A zone edit landed in the plan at once, not yet in `zone_index`.
     zones_edited: bool,
+    /// When `true`, every note stops at note-off over [`NOTE_LENGTH_FADE_SECONDS`]
+    /// (overriding one-shot, long envelope releases, and release triggers).
+    note_length: bool,
     stream: StreamClient,
     queue: EventQueue,
     notes: Ledger,
@@ -578,7 +584,7 @@ impl Engine {
         let ui = kontra_script_ui::Store::new(
             (plan.scripts.iter()).map(|s| (s.controls.cells.len(), s.controls.entries.as_slice())),
         );
-        let zone_index = Arc::new(zone_index::ZoneIndex::new(&plan.zones));
+        let zone_index = Arc::new(plan::ZoneIndex::new(&plan.zones));
         let release_zones = plan.zones.iter().any(|z| z.trigger == Trigger::Release);
         // A plan without a graph of its own routes its buses: the lowered
         // graph, which a cyclic one also falls back to.
@@ -657,6 +663,7 @@ impl Engine {
             keys_down: (u64::MAX, 0),
             zone_index,
             zones_edited: false,
+            note_length: false,
             stream,
             voices,
             voice_scratch: Scratch::allocate(),
@@ -797,6 +804,17 @@ impl Engine {
     #[must_use]
     pub fn stats(&self) -> Stats {
         self.stats
+    }
+
+    /// When `true`, every note stops at note-off over [`NOTE_LENGTH_FADE_SECONDS`]
+    /// (overriding one-shot, long envelope releases, and release triggers).
+    pub fn set_note_length(&mut self, on: bool) {
+        self.note_length = on;
+    }
+
+    #[must_use]
+    pub const fn note_length(&self) -> bool {
+        self.note_length
     }
 
     /// Enables or disables lightweight per-stage timing telemetry in [`Self::process_multi`].
@@ -1018,6 +1036,12 @@ impl Engine {
         (FADE_SECONDS * f64::from(self.rate)) as u32
     }
 
+    pub(crate) fn note_length_fade_frames(&self) -> u32 {
+        (NOTE_LENGTH_FADE_SECONDS * f64::from(self.rate))
+            .round()
+            .max(2.0) as u32
+    }
+
     fn note_on(&mut self, host: HostNote, velocity: f64, tune: f64) {
         self.behaviour
             .play(&self.plan, host.key, host.port_channel());
@@ -1121,7 +1145,9 @@ impl Engine {
                 if script.is_some_and(|s| s.held_release_ends_children) {
                     self.end_children(note);
                 }
-                continue;
+                if !self.note_length {
+                    continue;
+                }
             }
             let sustain_down = self.pedal.get(usize::from(channel)) == Some(&true);
             let sostenuto_held = self.notes.get(note).is_some_and(|n| n.sostenuto_held);
@@ -1135,6 +1161,7 @@ impl Engine {
             }
         }
         self.hits = hits;
+        self.release_group_note_off(pattern);
     }
 
     /// A script note's note-off (its duration, `note_off`, or its parent's
@@ -1178,6 +1205,9 @@ impl Engine {
             if script.is_some_and(|s| s.held_release_ends_children) {
                 self.end_children(note);
             }
+            if self.note_length {
+                self.release(note);
+            }
         } else {
             self.release(note);
         }
@@ -1204,9 +1234,19 @@ impl Engine {
         n.sostenuto_held = false;
         let snapshot = *n;
         self.mono_release(note);
+        let live_end = self.live_end.min(self.voices.len());
+        if self.note_length {
+            let fade = self.note_length_fade_frames();
+            for slot in self.voices.iter_mut().take(live_end) {
+                if slot.note == Some(note) && slot.voice.is_active() {
+                    slot.voice.fade(kontra_voice::FadeTarget::End, fade);
+                }
+            }
+            self.end_children(note);
+            return;
+        }
         // Each voice's envelope stretches with their releases read again.
         let mut stretch = std::mem::take(&mut self.stretch_scratch);
-        let live_end = self.live_end.min(self.voices.len());
         for i in 0..live_end {
             let Some((zone_idx, age, release_base)) = self
                 .voices
@@ -1302,22 +1342,24 @@ impl Engine {
         }
         // A note's pressure is its key's polyphonic aftertouch to the
         // scripts: `on poly_at` hears it, as it hears an MPE controller's.
-        let mut keys = [false; 128];
+        let mut keys = 0u128;
         if let NoteExpression::Pressure(p) = expression {
+            let value = (p.clamp(0.0, 1.0) * 127.0).round() as u8;
             for n in hits.iter().filter_map(|&note| self.notes.get(note)) {
-                if let Some(k) = keys.get_mut(usize::from(n.key)) {
-                    *k = true;
+                if n.key < 128 {
+                    keys |= 1u128 << n.key;
+                    if let Some(v) = self.poly_at.get_mut(usize::from(n.key)) {
+                        *v = value;
+                    }
                 }
             }
-            let value = (p.clamp(0.0, 1.0) * 127.0).round() as u8;
-            for (v, _) in self.poly_at.iter_mut().zip(keys).filter(|(_, k)| *k) {
-                *v = value;
-            }
-            self.pressure_stops(&hits, value);
+            self.pressure_stops(&hits, keys, None, value);
         }
         // The scripts run with the hit list back in place: they use it.
         self.hits = hits;
-        for key in (0u8..).zip(keys).filter_map(|(key, k)| k.then_some(key)) {
+        while keys != 0 {
+            let key = keys.trailing_zeros() as u8;
+            keys &= keys - 1;
             // A note's own expression is the host's: it stands either way.
             let _ = self.run_poly_at(key);
         }

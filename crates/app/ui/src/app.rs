@@ -137,6 +137,7 @@ pub struct Part {
     pub level: Vec<[f64; 2]>,
     pub solo: bool,
     pub mute: bool,
+    pub note_length: bool,
     pub velocity: u8,
     pub articulations: Vec<(String, Option<u8>)>,
     pub articulation: usize,
@@ -393,6 +394,8 @@ pub enum Action {
     Tune(usize, f64),
     Solo(usize, bool),
     Mute(usize, bool),
+    /// Play only for the MIDI note length (force a click-free 0 release).
+    NoteLength(usize, bool),
     BusVolume {
         part: usize,
         bus: u16,

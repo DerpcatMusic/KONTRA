@@ -847,3 +847,84 @@ fn the_editor_ends_a_drum_click_note_on_release() {
         "the note ends within a few frames of the release at {released:.3} s, not at {off:.3} s: {notes:?}"
     );
 }
+
+/// Clicking the per-part Note Length toggle on an open part header flips
+/// `Part::note_length` and emits `Action::NoteLength(0, true/false)`, with a
+/// named surface id and tooltip.
+#[test]
+fn part_header_note_length_toggle_emits_action_and_has_tooltip() {
+    use kontra_ui::app::{self, Action, App, Face, Part};
+
+    let (tree, pictures) = overlapping_kit();
+    let mut app = App {
+        parts: vec![Part {
+            name: "Kit".into(),
+            open: true,
+            face: Some(Face {
+                tree,
+                pictures,
+                gesture: Gesture::default(),
+                meters: Default::default(),
+            }),
+            ..Part::default()
+        }],
+        ..App::default()
+    };
+    let win = morf::prelude::Size::new(1180., 780.);
+    let mut ui = ui();
+    let step = |ui: &mut morf::prelude::Ui, app: &mut App, pos: Option<Point>, buttons: Buttons| {
+        let r = app::view(ui, app);
+        ui.frame(
+            r.el,
+            Some(win),
+            Input {
+                pointer: PointerInput {
+                    pos,
+                    buttons,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            1.0 / 60.0,
+        )
+        .unwrap();
+        r.changed
+    };
+    for _ in 0..3 {
+        step(&mut ui, &mut app, None, Buttons::default());
+    }
+    let surf = ui
+        .scene()
+        .and_then(|s| s.surface("part-0-note-length"))
+        .expect("part-0-note-length toggle must have a named id");
+    assert!(
+        surf.tip.as_deref().is_some_and(|t| !t.is_empty()),
+        "part-0-note-length toggle must carry a tooltip"
+    );
+    let center = Point::new(
+        surf.frame.x + surf.frame.size.width * 0.5,
+        surf.frame.y + surf.frame.size.height * 0.5,
+    );
+
+    // Click to turn on.
+    step(&mut ui, &mut app, Some(center), Buttons::PRIMARY);
+    let on_actions = step(&mut ui, &mut app, Some(center), Buttons::default());
+    let on_actions2 = step(&mut ui, &mut app, Some(center), Buttons::default());
+    let combined: Vec<_> = on_actions.into_iter().chain(on_actions2).collect();
+    assert!(
+        combined.contains(&Action::NoteLength(0, true)),
+        "expected Action::NoteLength(0, true), got {combined:?}"
+    );
+    assert!(app.parts[0].note_length);
+
+    // Click again to turn off.
+    step(&mut ui, &mut app, Some(center), Buttons::PRIMARY);
+    let off_actions = step(&mut ui, &mut app, Some(center), Buttons::default());
+    let off_actions2 = step(&mut ui, &mut app, Some(center), Buttons::default());
+    let combined: Vec<_> = off_actions.into_iter().chain(off_actions2).collect();
+    assert!(
+        combined.contains(&Action::NoteLength(0, false)),
+        "expected Action::NoteLength(0, false), got {combined:?}"
+    );
+    assert!(!app.parts[0].note_length);
+}

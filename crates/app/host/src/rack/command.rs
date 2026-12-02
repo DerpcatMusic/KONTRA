@@ -136,6 +136,12 @@ pub enum Command {
         bus: usize,
         muted: bool,
     },
+    /// Toggle play-only-for-note-length (forced 0-release) on one part.
+    NoteLength {
+        part: usize,
+        generation: u64,
+        on: bool,
+    },
 }
 
 pub struct Recalling {

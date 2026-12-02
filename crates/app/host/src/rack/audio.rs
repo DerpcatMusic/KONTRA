@@ -920,7 +920,8 @@ impl RackAudio {
             | Command::Sound { part, .. }
             | Command::SetParam { part, .. }
             | Command::SlotEdit { part, .. }
-            | Command::BusMute { part, .. } => Some(part),
+            | Command::BusMute { part, .. }
+            | Command::NoteLength { part, .. } => Some(part),
             Command::Recall(ref r) => Some(r.part),
             Command::Multi(_)
             | Command::Macro { .. }
@@ -962,6 +963,7 @@ impl RackAudio {
             | Command::SetParam { .. }
             | Command::SlotEdit { .. }
             | Command::BusMute { .. }
+            | Command::NoteLength { .. }
             | Command::Mix { .. }
             | Command::Hold { .. }
             | Command::Master(_)
@@ -1330,6 +1332,15 @@ impl RackAudio {
             } => self.run_ui_cmd(part, generation, Some(ui_seq), false, |p| {
                 edit_slot(&mut p.engine, at, slot, edit);
             }),
+            Command::NoteLength {
+                part,
+                generation,
+                on,
+            } => {
+                if let Some(p) = self.live_part_mut(part, generation) {
+                    p.engine.set_note_length(on);
+                }
+            }
         }
     }
 

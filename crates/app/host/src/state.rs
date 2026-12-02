@@ -82,6 +82,9 @@ pub struct SavedPart {
     /// The player changed its preset after it loaded ([`crate::rack::Part::modified`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub modified: bool,
+    /// Play only for the MIDI note length (force a click-free 0 release).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub note_length: bool,
 }
 
 impl SavedPart {
@@ -105,6 +108,7 @@ impl SavedPart {
             load_overrides: BTreeMap::new(),
             preset: None,
             modified: false,
+            note_length: false,
         }
     }
 }
@@ -347,6 +351,7 @@ impl Rack {
                     mixer: p.mixer.edits().to_vec(),
                     load_overrides: p.load_overrides.clone(),
                     modified: p.modified,
+                    note_length: p.note_length,
                 })
             })
             // A part still loading saves as what it loads.
@@ -479,6 +484,7 @@ impl Rack {
             },
         );
         self.set_solo_mute(p.part, p.solo, p.mute);
+        self.set_note_length(p.part, p.note_length);
         if let Some(delays) = p.delays.clone() {
             self.set_delays(p.part, delays);
         }

@@ -233,11 +233,10 @@ measured number.
      +`fadexambient` in a non-close ambience mic and −`xtrafade` for a
      negative channel `xtrafade`, after the cap); `fadestart 1` cuts each
      hit, and a positive `xtrafade` cuts each hit of its channel over that
-     fraction of the pitched sample length. ≈ The fade acts on the
-     released key's hits, not every hit of the pad. ✅ Aftertouch fades
+     fraction of the pitched sample length. ✅ Shared `Group::release_group` scopes both note-off fades and aftertouch grabs across every still-sounding hit of the same pad (all keys mapped to the pad). ✅ Aftertouch fades
      (`blocknoteoff 1`, step 9): the same linear release, started by
      polyphonic aftertouch (MIDI or a note's pressure expression) above
-     `GRAB_PRESSURE` (64) on the key; note-off plays on. ✗ `aftertouchrelay`/`noteoffrelay`
+     `GRAB_PRESSURE` (64) on any key of the pad; note-off plays on. ✅ **Note Length:** per-part live engine option (`Engine::set_note_length`, persisted in `SavedPart::note_length`, toggled from every open part's header bar across all formats) that stops any voice — one-shot, long envelope release, AHD, or release-trigger — over `NOTE_LENGTH_FADE_SECONDS` on note-off without reloading. ✗ `aftertouchrelay`/`noteoffrelay`
      forwarding a note to the `aftertoucher` pad has no IR rule (an event
      that starts another pad's note); reported.
    - ✅ B15 chokes: `MUTE`/`TRANSMUTE`/`transmute` groups as exclusive voice
@@ -349,6 +348,7 @@ measured number.
 | Kit view visual shots (step 7) | Validator/Runtime | linux-x86_64 | `KONTRA_SHOT_KIT=<SL-Avatar>/SampleProjs/EZDrummer.s20 KONTRA_SHOT_KIT_ONLY=1 build-slot cargo run --release -p kontra-ui --example app_shot -- /tmp/kontra-kit-shots` | `940×600`, `1180×780`, `2124×1404` kit, hover, and swap shots inspected; aligned stands/drums, no clipping, ~0.99 ms/frame | PASS (2026-12-02, linux-x86_64) |
 | Drum swap & store reuse (step 8, G6) | Validator/Runtime | linux-x86_64 | `build-slot cargo test --release -p kontra-host --test toontrack_kit -- --nocapture` | Exit 0; unchanged samples stay resident (0 B on no-op, 286/343 MiB vs 2097 MiB on SL-Avatar swaps in 438–607 ms), mixer edits & `SavedPart` survive | PASS (2026-12-02, linux-x86_64) |
 | Pressure choke & layer borrowing (step 9) | Compile/ABI | linux-x86_64 | `matari fast kontra -p kontra-format-toontrack -p kontra-prepare -p kontra-behaviour` | Exit 0; grab fade, borrow and `Recent` rule tests pass | PASS (2026-12-02, linux-x86_64, 77/77) |
+| Note Length (forced 0-release) & pad-scoped fades | Validator/Runtime | linux-x86_64 | `matari fast kontra -p kontra-engine -p kontra-format-toontrack -p kontra-format-native -p kontra-prepare -p kontra-host -p kontra-ui -p kontra-plugin` + `app_shot` at `940×600`, `1180×780`, `2124×1404` | Engine 0-release (one-shot, long release, AHD, release triggers), alias-key pad note-off/grab fades, `SavedPart` persistence & reinstall survival, UI toggle & kit click release pass; `arch_guards`, `tokens`, clippy `-D warnings` clean; PNGs inspected | PASS (2026-12-02, linux-x86_64) |
 | Oracle parity & effect null (steps 5, 6) | Validator/Runtime | linux-x86_64 | per step, named in the Plan | Per step | PENDING |
 | Full PR verification gate | Validator/Runtime | linux-x86_64 | `matari check origin/main --project kontra` | fmt, tests, clippy, ratchets green | PENDING |
 

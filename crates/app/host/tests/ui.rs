@@ -657,6 +657,7 @@ fn binding_param_knob_drives_engine_directly_without_script_vm() {
         mix: Mix::DEFAULT,
         solo: false,
         mute: false,
+        note_length: false,
         script: Default::default(),
         plan: None,
         delays: None,

@@ -96,6 +96,7 @@ struct Builder<'a, 'h> {
     bus_of: BTreeMap<String, usize>,
     muted: BTreeSet<String>,
     chokes: chokes::Chokes,
+    release_groups: BTreeMap<String, u32>,
     next_zone: u32,
 }
 
@@ -121,6 +122,7 @@ pub fn translate<'h>(
         bus_of: BTreeMap::new(),
         muted: BTreeSet::new(),
         chokes: chokes::build(&kit.groups, &pads),
+        release_groups: BTreeMap::new(),
         next_zone: 0,
     };
     b.report_kit();
@@ -456,6 +458,14 @@ impl<'a> Builder<'a, '_> {
         };
         let usage = self.usage(pad, sound);
         let voice_group = self.chokes.of_pad.get(&sound.name).copied();
+        let release_group =
+            matches!(fade(law), Fade::NoteOff(_) | Fade::Aftertouch(_)).then(|| {
+                let next = u32::try_from(self.release_groups.len()).unwrap_or(u32::MAX);
+                *self
+                    .release_groups
+                    .entry(sound.name.clone())
+                    .or_insert(next)
+            });
         let counts: Vec<usize> = kept.iter().map(|l| l.takes.len()).collect();
         let borrows = laws::borrow_from(&kept_regions, &counts, pick, law.semimax, law.nohardsemi);
         self.report_laws(sound, pick, borrows.iter().any(|b| !b.is_empty()));
@@ -489,7 +499,15 @@ impl<'a> Builder<'a, '_> {
                 }
                 let letter = char::from(layer.letter);
                 let label = format!("{name} {} {letter}", mt.mic);
-                let mut own_group = self.group(&label, law, bus, &mic, voice_group, Vec::new());
+                let mut own_group = self.group(
+                    &label,
+                    law,
+                    bus,
+                    &mic,
+                    voice_group,
+                    release_group,
+                    Vec::new(),
+                );
                 shape.apply(&mut own_group, li, &velocities);
                 self.zones(&mut own_group, mt, layer, &velocities, (keys, &hit), pick);
                 if own_group.zones.is_empty() {
@@ -510,7 +528,15 @@ impl<'a> Builder<'a, '_> {
                         laws::BorrowPick::Upper
                     };
                     let label = format!("{label}<{}", char::from(other.letter));
-                    let mut group = self.group(&label, law, bus, &mic, voice_group, Vec::new());
+                    let mut group = self.group(
+                        &label,
+                        law,
+                        bus,
+                        &mic,
+                        voice_group,
+                        release_group,
+                        Vec::new(),
+                    );
                     shape.apply(&mut group, nb, &velocities);
                     self.zones(&mut group, mt, other, &velocities, (keys, &hit), pick);
                     if !group.zones.is_empty() {
@@ -731,6 +757,7 @@ impl<'a> Builder<'a, '_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn group(
         &self,
         name: &str,
@@ -738,6 +765,7 @@ impl<'a> Builder<'a, '_> {
         bus: usize,
         mic: &MicLevel,
         voice_group: Option<usize>,
+        release_group: Option<u32>,
         start: Vec<(ir::Join, ir::StartRule)>,
     ) -> ir::Group {
         let mut envelope = ir::Envelope::GATE;
@@ -796,6 +824,7 @@ impl<'a> Builder<'a, '_> {
             envelope,
             one_shot,
             pressure_stop,
+            release_group,
             start,
             polyphony: laws.maxpoly.filter(|p| *p > 0),
             bus,

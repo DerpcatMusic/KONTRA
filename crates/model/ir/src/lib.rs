@@ -325,6 +325,10 @@ pub struct Group {
     /// their key rises above this value (a cymbal grab); `None`: pressure
     /// only modulates.
     pub pressure_stop: Option<u8>,
+    /// Shared release group: a note-off (when not `one_shot`) or polyphonic
+    /// aftertouch past `pressure_stop` on any key of a group in this release
+    /// group ends every sounding voice in the same release group.
+    pub release_group: Option<u32>,
     /// Its voices of a key stop when that key is played again (Kontakt's
     /// release-trigger Monophonic).
     pub repeat_cuts: bool,
@@ -416,6 +420,7 @@ impl Group {
         repeat_cuts: false,
         offset_limited: false,
         pressure_stop: None,
+        release_group: None,
         off_by: None,
         bus: 0,
         purged: false,

@@ -1135,6 +1135,7 @@ fn rules(group: &ir::Group, switches: &[RangeInclusive<u8>]) -> ZoneRules {
         release_decay_db: group.release_decay_db,
         one_shot: group.one_shot,
         pressure_stop: group.pressure_stop,
+        release_group: group.release_group,
         repeat_cuts: group.repeat_cuts,
         offset_limited: group.offset_limited,
     }

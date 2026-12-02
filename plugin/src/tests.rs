@@ -191,6 +191,7 @@ fn recall(path: PathBuf) -> Result<String, String> {
         load_overrides: Default::default(),
         preset: None,
         modified: false,
+        note_length: false,
     }]);
     let t = std::time::Instant::now();
     let (live, mut live_dsp) = activate(&saved.write());
@@ -338,6 +339,7 @@ fn auto_align_reports_the_latest_part_and_holds_the_other() {
         load_overrides: Default::default(),
         preset: None,
         modified: false,
+        note_length: false,
     };
     let saved = Saved::new(vec![part(0, a), part(1, b)]);
     let (params, mut dsp) = activate(&saved.write());
@@ -425,6 +427,7 @@ fn a_library_control_moved_in_the_editor_reaches_its_script_and_shows() {
         load_overrides: Default::default(),
         preset: None,
         modified: false,
+        note_length: false,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     settle(&params, &mut dsp);
@@ -1022,6 +1025,7 @@ fn shreddage_eq() -> Option<(KontraParams, Dsp, f32)> {
         load_overrides: Default::default(),
         preset: None,
         modified: false,
+        note_length: false,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     settle(&params, &mut dsp);
@@ -1252,6 +1256,7 @@ fn the_same_state_restored_again_loads_nothing_twice() {
         load_overrides: Default::default(),
         preset: None,
         modified: false,
+        note_length: false,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     settle(&params, &mut dsp);
@@ -1365,6 +1370,7 @@ fn uvi_knob_moves_the_sound_and_survives_reload(program: &str, knob: &str, to: f
         load_overrides: Default::default(),
         preset: None,
         modified: false,
+        note_length: false,
     };
     let (params, mut dsp) = activate(&Saved::new(vec![part(path)]).write());
     settle(&params, &mut dsp);
@@ -1519,6 +1525,7 @@ fn a_script_timer_runs_with_the_transport_stopped_and_no_block_stalls() {
         load_overrides: Default::default(),
         preset: None,
         modified: false,
+        note_length: false,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     let panel = |params: &KontraParams| {
@@ -1629,6 +1636,7 @@ fn one_part(path: &Path) -> String {
         load_overrides: Default::default(),
         preset: None,
         modified: false,
+        note_length: false,
     }])
     .write()
 }
@@ -1720,6 +1728,7 @@ fn a_snapshot_recalls_its_effects_without_holding_the_rack() {
             load_overrides: Default::default(),
             preset: None,
             modified: false,
+            note_length: false,
         }]);
         let (params, mut dsp) = activate(&saved.write());
         settle(&params, &mut dsp);
@@ -1866,6 +1875,7 @@ fn conflux_edit_tab_switches_the_page() {
         load_overrides: Default::default(),
         preset: None,
         modified: false,
+        note_length: false,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     settle(&params, &mut dsp);
@@ -1971,6 +1981,7 @@ fn a_panic_in_the_render_is_one_silent_block_and_the_next_plays() {
         load_overrides: Default::default(),
         preset: None,
         modified: false,
+        note_length: false,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     let peak = |audio: &[f32]| audio.iter().fold(0.0f32, |m, x| m.max(x.abs()));
@@ -2035,6 +2046,7 @@ fn a_host_macro_learns_a_touched_control_and_drives_it() {
         load_overrides: Default::default(),
         preset: None,
         modified: false,
+        note_length: false,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     settle(&params, &mut dsp);
@@ -2186,6 +2198,7 @@ fn dc_part(params: &KontraParams, source: &str) -> (kontra_stream::Store, String
         slot_responses: Vec::new(),
         load_overrides: Default::default(),
         modified: false,
+        note_length: false,
         named: Default::default(),
         sounds: Default::default(),
         mixer: Default::default(),
@@ -2362,6 +2375,7 @@ fn a_project_with_a_kontakt_and_a_uvi_part_reopens_as_it_was_saved() {
         load_overrides: Default::default(),
         preset,
         modified: false,
+        note_length: false,
     };
     let saved = Saved::new(vec![part(0, kontakt, None), part(1, uvi, None)]);
     let (params, mut dsp) = activate(&saved.write());
@@ -3211,4 +3225,149 @@ fn project_load_restores_parts_without_opening_editor() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// End-to-end kit-view click path (`Action::PartNote` -> `editor::played` ->
+/// `Player::play` -> audio thread): with `Action::NoteLength(0, true)` applied,
+/// a held click on a one-shot drum sustains until release and fades to silence
+/// over `NOTE_LENGTH_FADE_SECONDS` on release.
+#[test]
+fn kit_click_sustains_while_held_and_stops_on_release_with_note_length_on() {
+    use kontra_engine::{Engine, NOTE_LENGTH_FADE_SECONDS, Plan, Region, Zone};
+    use kontra_host::rack::{Mix, Part};
+    use kontra_stream::{BlobKey, Encoding, MemSource, SampleFmt, Store, StoreConfig};
+    use kontra_ui::app::Action;
+
+    let params = KontraParams::new();
+    let mut dsp = <Kontra as Plugin>::activate(
+        &params,
+        &AudioConfig::new(RATE, BLOCK),
+        &InitContext::new(None),
+    )
+    .expect("activate");
+
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let fmt = SampleFmt {
+        encoding: Encoding::F32,
+        channels: 1,
+    };
+    let frames = 48_000u64 * 2;
+    let bytes: Vec<u8> = (0..frames).flat_map(|_| 0.5f32.to_le_bytes()).collect();
+    let sample = store
+        .load(
+            &BlobKey {
+                file: "kit-click".into(),
+                offset: frames,
+                fmt,
+            },
+            Arc::new(MemSource::new(fmt, bytes)),
+            frames,
+            std::slice::from_ref(&(0..frames)),
+        )
+        .unwrap();
+    let mut zone = Zone::new(
+        Region {
+            mix: None,
+            table: None,
+            sample,
+            start: 0,
+            end: frames,
+            loops: Default::default(),
+            reverse: false,
+        },
+        36,
+        RATE as u32,
+    );
+    zone.keys = 36..=36;
+    zone.one_shot = true;
+    let mut plan = Plan::new(vec![zone], 8);
+    for g in &mut plan.groups {
+        g.mods.clear();
+    }
+    let engine = Engine::new(Arc::new(plan), store.client(), RATE as u32);
+    let part = Part {
+        editor_state: Default::default(),
+        path: None,
+        source: None,
+        recall: kontra_engine::Recall::Restart,
+        name: "Kit".into(),
+        diagnostics: vec![],
+        faces: vec![],
+        mix: Mix::DEFAULT,
+        solo: false,
+        mute: false,
+        note_length: false,
+        script: Default::default(),
+        plan: None,
+        delays: None,
+        view: None,
+        slot_types: Vec::new(),
+        slot_responses: Vec::new(),
+        load_overrides: Default::default(),
+        modified: false,
+        named: Default::default(),
+        sounds: Default::default(),
+        mixer: Default::default(),
+    };
+    {
+        let mut guard = crate::lock(&params.shared.rack);
+        let rack = guard.as_mut().unwrap();
+        rack.install(0, Box::new(engine), part);
+        crate::editor::apply(
+            rack,
+            crate::editor::Edit {
+                slot: Some(0),
+                action: Action::NoteLength(0, true),
+                seq: 1,
+            },
+        );
+    }
+
+    let player = crate::lock(&params.shared.player).clone().unwrap();
+    let nl_fade = (NOTE_LENGTH_FADE_SECONDS * RATE).round() as usize;
+    let blocks_for = |n: usize| n.div_ceil(BLOCK) + 2;
+
+    // Press: Action::PartNote { on: true } -> sustained sound across hold blocks.
+    assert!(
+        player.play(
+            crate::editor::played(&Action::PartNote {
+                part: 0,
+                key: 36,
+                velocity: 110,
+                on: true,
+            })
+            .unwrap()
+        )
+    );
+    let mut last_held = 0.0f32;
+    for _ in 0..blocks_for(nl_fade * 2) {
+        let out = block(&params, &mut dsp, &[]);
+        last_held = out.last().copied().unwrap_or(0.0);
+    }
+    assert!(
+        last_held.abs() > 0.2,
+        "held kit click must sustain while held: {last_held}"
+    );
+
+    // Release: Action::PartNote { on: false } -> fades cleanly to silence.
+    assert!(
+        player.play(
+            crate::editor::played(&Action::PartNote {
+                part: 0,
+                key: 36,
+                velocity: 0,
+                on: false,
+            })
+            .unwrap()
+        )
+    );
+    let mut after = Vec::new();
+    for _ in 0..blocks_for(nl_fade * 2) {
+        after.extend(block(&params, &mut dsp, &[]));
+    }
+    // `block()` returns stereo-interleaved samples (2 floats per frame).
+    assert!(
+        after[(nl_fade + 4) * 2..].iter().all(|s| s.abs() < 1e-5),
+        "released kit click must stop within {nl_fade} frames when note_length is on"
+    );
 }

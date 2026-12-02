@@ -940,3 +940,96 @@ fn a_fast_repeat_can_borrow_a_neighbour_take_and_a_slow_one_cannot() {
     }
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// B14 pad-scoped fades + live `note_length` (forced 0-release):
+/// 1. A pad with multiple alias keys (`kickR` on 36 and 35) assigns one shared
+///    `release_group` across all its mics and layers.
+/// 2. With `fade 1` (`blocknoteoff 0`), hitting key 36 and releasing alias key
+///    35 fades every mic voice of the pad linearly to silence over `fadetime`.
+/// 3. With `fade 1, blocknoteoff 1`, hitting key 36 and sending poly-AT on
+///    alias key 35 fades every mic voice linearly to silence over `fadetime`.
+/// 4. With `engine.set_note_length(true)` on a normal one-shot pad (`fade 0`),
+///    a hit sustains while held and fades cleanly to silence within
+///    `NOTE_LENGTH_FADE_SECONDS` on note-off.
+#[test]
+fn pad_fades_act_across_all_keys_of_a_pad_and_note_length_stops_one_shots_live() {
+    use kontra_engine::NOTE_LENGTH_FADE_SECONDS;
+    use kontra_format_toontrack::translate::GRAB_PRESSURE;
+
+    let t = 0.06f64;
+    let fade = (t * f64::from(play::RATE)).round() as usize;
+
+    // 1. Note-off fade across alias keys (kickR has alias 36 35 in the fixture).
+    {
+        let (root, inst) = load_with(
+            "pad-noteoff",
+            &format!("pad kickR {{\nfade 1\nblocknoteoff 0\nfadetime {t}\n}}\n"),
+            "",
+        );
+        let groups = groups_of(&inst, "kickR");
+        let rg = groups[0].release_group;
+        assert!(rg.is_some(), "fade pad must carry a release_group");
+        assert!(
+            groups.iter().all(|g| g.release_group == rg),
+            "all mic/layer groups of one pad share the same release_group"
+        );
+        let mut p = play::Player::new(inst, 20 * fade as u64);
+        let held = *p.play(&[play::note_on(36, 127)], fade).last().unwrap();
+        assert!(held > 0.0);
+        // Release the alias key (35), not the pressed key (36).
+        let out = p.play(&[play::note_off(35)], 2 * fade);
+        let half = out[fade / 2];
+        assert!((half - held / 2.0).abs() < 0.03 * held, "{half} of {held}");
+        assert!(
+            out[fade + 2..].iter().all(|l| l.abs() < 1e-6),
+            "alias key note-off must silence every hit of the pad"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // 2. Poly-aftertouch grab across alias keys (`blocknoteoff 1`).
+    {
+        let (root, inst) = load_with(
+            "pad-grab",
+            &format!("pad kickR {{\nfade 1\nblocknoteoff 1\nfadetime {t}\n}}\n"),
+            "",
+        );
+        let mut p = play::Player::new(inst, 20 * fade as u64);
+        let held = *p.play(&[play::note_on(36, 127)], fade).last().unwrap();
+        assert!(held > 0.0);
+        // Note-off on alias key leaves it ringing when `blocknoteoff 1`.
+        let still = p.play(&[play::note_off(35)], fade);
+        assert!(
+            still.iter().all(|l| (l - held).abs() <= 1e-4 * held),
+            "blocknoteoff 1 ignores note-off on alias key"
+        );
+        // Poly-aftertouch grab on alias key 35 fades the hit played on key 36.
+        let out = p.play(&[play::pressure(35, GRAB_PRESSURE + 1)], 2 * fade);
+        let half = out[fade / 2];
+        assert!((half - held / 2.0).abs() < 0.03 * held, "{half} of {held}");
+        assert!(
+            out[fade + 2..].iter().all(|l| l.abs() < 1e-6),
+            "alias key grab must silence every hit of the pad"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // 3. Live `note_length` toggle on a normal one-shot drum pad (`fade 0`).
+    {
+        let nl_fade = (NOTE_LENGTH_FADE_SECONDS * f64::from(play::RATE)).round() as usize;
+        let (root, inst) = load_with("pad-nl", "pad kickR {\n}\n", "");
+        let mut p = play::Player::new(inst, 20 * fade as u64);
+        p.engine.set_note_length(true);
+        let held = *p
+            .play(&[play::note_on(36, 127)], nl_fade * 2)
+            .last()
+            .unwrap();
+        assert!(held > 0.0, "one-shot drum sustains while key is held");
+        let out = p.play(&[play::note_off(36)], nl_fade * 3);
+        assert!(
+            out[nl_fade + 2..].iter().all(|l| l.abs() < 1e-6),
+            "note_length must stop one-shot drum within {nl_fade} frames"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

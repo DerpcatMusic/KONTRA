@@ -34,6 +34,9 @@ impl Engine {
             {
                 self.end_children(note);
             }
+            if self.note_length {
+                self.release(note);
+            }
         } else {
             self.release(note);
         }
@@ -395,7 +398,8 @@ impl Engine {
             }
         }
         self.refresh_voices(None, |slot, _| slot.note.is_some_and(|n| hits.contains(&n)));
-        self.pressure_stops(&hits, value);
+        let key_mask = if key < 128 { 1u128 << key } else { 0 };
+        self.pressure_stops(&hits, key_mask, Some(channel), value);
         self.hits = hits;
     }
 
