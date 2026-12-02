@@ -38,6 +38,8 @@ pub enum Icon {
     Output,
     /// A tuning fork.
     Tune,
+    /// Three vertical faders: the docked mixer panel.
+    Mixer,
     /// A padlock: a DRM-protected library.
     Lock,
 }
@@ -195,6 +197,14 @@ pub fn glyph(icon: Icon, size: f64, ink: Fill) -> El {
             Icon::Tune => vec![
                 line(&[(6., 2.5), (6., 8.5), (10., 8.5), (10., 2.5)], false),
                 line(&[(8., 8.5), (8., 13.5)], false),
+            ],
+            Icon::Mixer => vec![
+                line(&[(4., 2.5), (4., 13.5)], false),
+                line(&[(2.5, 6.), (5.5, 6.)], false),
+                line(&[(8., 2.5), (8., 13.5)], false),
+                line(&[(6.5, 10.), (9.5, 10.)], false),
+                line(&[(12., 2.5), (12., 13.5)], false),
+                line(&[(10.5, 5.), (13.5, 5.)], false),
             ],
             Icon::Lock => {
                 let mut shackle: Vec<(f64, f64)> = vec![(5.2, 7.5)];

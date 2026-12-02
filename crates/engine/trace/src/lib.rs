@@ -1,9 +1,14 @@
 //! Event data for opt-in engine inspection.
 
 mod buffer;
+pub mod perf;
 pub use buffer::Trace;
 use kontra_vm::Action;
 use kontra_voice::Gain;
+pub use perf::{
+    CLICK_THRESHOLD, HISTORY_LEN, PerfCells, PerfCollector, PerfSnapshot, PerfStage, STAGES,
+    StageProfile,
+};
 
 /// One event captured by the engine at its sample clock.
 #[derive(Clone, Copy, Debug)]

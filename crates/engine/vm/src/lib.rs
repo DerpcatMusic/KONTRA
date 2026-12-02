@@ -17,6 +17,7 @@ mod poly;
 mod program;
 mod pure;
 mod text;
+pub mod universal;
 
 pub use action::{Action, event};
 pub use fuse::fuse;

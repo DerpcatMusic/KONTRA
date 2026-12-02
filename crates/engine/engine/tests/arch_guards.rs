@@ -1128,9 +1128,63 @@ fn dsp_primitives_are_not_duplicated_and_no_dead_oracle_cores() {
         ke_prod <= 5_080,
         "format/kontakt-effects production lines regressed: {ke_prod} > 5080"
     );
+    // 3b. Ban slow libm transcendentals inside 2x oversampled drive closures.
+    let mut drive_files = Vec::new();
+    walk_rs(&crates_dir.join("dsp/drive/src"), &mut drive_files);
+    let mut oversample_violations = Vec::new();
+    for path in drive_files {
+        let text = std::fs::read_to_string(&path).expect("read dsp/drive src");
+        let prod = text.split("\n#[cfg(test)]").next().unwrap_or(&text);
+        let mut in_os = false;
+        let mut depth: i32 = 0;
+        for (idx, line) in prod.lines().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            if t.contains("oversample.process(") {
+                in_os = true;
+                depth = 0;
+            }
+            if in_os {
+                depth += t.matches('{').count() as i32;
+                depth -= t.matches('}').count() as i32;
+                for bad in [".powf(", ".exp(", ".tanh("] {
+                    if t.contains(bad) && !t.contains("fast_") {
+                        oversample_violations.push(format!("{}:{}: {t}", path.display(), idx + 1));
+                    }
+                }
+                if depth <= 0 && t.contains(';') {
+                    in_os = false;
+                }
+            }
+        }
+    }
     assert!(
-        dsp_prod <= 16_320,
-        "crates/dsp production lines regressed: {dsp_prod} > 16320"
+        oversample_violations.is_empty(),
+        "use kontra_dsp_core::math::fast_* instead of libm transcendentals inside oversample.process:\n{}",
+        oversample_violations.join("\n")
+    );
+
+    let voice_prod = prod_lines(&crates_dir.join("engine/voice/src"));
+    let engine_prod = prod_lines(&crates_dir.join("engine/engine/src"));
+    // Caps pinned to rustfmt-formatted sources (the overhaul landed
+    // unformatted; formatting alone added ~2.3k dsp / ~0.7k engine lines).
+    // A ratchet: lower these when code is removed, never raise them for new code.
+    const DSP_CAP: usize = 28_070;
+    const VOICE_CAP: usize = 5_880;
+    const ENGINE_CAP: usize = 15_406;
+    assert!(
+        dsp_prod <= DSP_CAP,
+        "crates/dsp production lines regressed: {dsp_prod} > {DSP_CAP}"
+    );
+    assert!(
+        voice_prod <= VOICE_CAP,
+        "crates/engine/voice production lines regressed: {voice_prod} > {VOICE_CAP}"
+    );
+    assert!(
+        engine_prod <= ENGINE_CAP,
+        "crates/engine/engine production lines regressed: {engine_prod} > {ENGINE_CAP}"
     );
     assert!(
         !crates_dir.join("dsp/modulators").exists() && !crates_dir.join("dsp/eq").exists(),

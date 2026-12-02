@@ -35,6 +35,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -283,6 +284,10 @@ def rewrite_project(
 
     edits: list[tuple[int, int, bytes]] = []
     new_states: dict[str, bytes] = {}
+    # Bitwig caches states globally in ~/.BitwigStudio/plugin-states/<name>, so a
+    # migrated state that kept the source's name is overwritten by the source
+    # project's Kontakt bytes and KONTRA then fails to load it. Rename each one.
+    renamed: dict[str, str] = {}
     skipped_shared: list[str] = []
 
     for entry, (old_cid, oast_bytes) in converted.items():
@@ -295,6 +300,7 @@ def rewrite_project(
         # Verify every referencing device is this Kontakt VST3 plugin and non-overlapping.
         valid_candidates = True
         local_edits: list[tuple[int, int, bytes]] = []
+        new_entry = f"{Path(entry).parent}/{uuid.uuid4()}.vstpreset"
         for start, end in candidates:
             if any(not (end <= a or start >= b) for a, b, _ in edits):
                 valid_candidates = False
@@ -304,6 +310,7 @@ def rewrite_project(
                 valid_candidates = False
                 break
             replacements = build_device_replacements(node, old_cid, plugin, kontra_cid)
+            replacements[preset_name.encode()] = Path(new_entry).name.encode()
             rewritten = RewriteReader(node, 0, len(node), replacements)
             rewritten.obj()
             if not rewritten.edits:
@@ -315,6 +322,7 @@ def rewrite_project(
             continue
         edits.extend(local_edits)
         new_states[entry] = vst3_preset(oast_bytes, kontra_cid)
+        renamed[entry] = new_entry
 
     if not new_states:
         return {"rewritten_entries": 0, "skipped_rewrite": skipped_shared}
@@ -327,14 +335,17 @@ def rewrite_project(
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as out_zip:
             for info in archive.infolist():
-                out_zip.writestr(copy.copy(info), new_states.get(info.filename, archive.read(info)))
+                out_info = copy.copy(info)
+                out_info.filename = renamed.get(info.filename, info.filename)
+                out_zip.writestr(out_info, new_states.get(info.filename, archive.read(info)))
         result_bytes = main + buf.getvalue()
         with zipfile.ZipFile(io.BytesIO(result_bytes)) as check_zip:
-            if check_zip.namelist() != archive.namelist() or check_zip.testzip() is not None:
+            expected_names = [renamed.get(n, n) for n in archive.namelist()]
+            if check_zip.namelist() != expected_names or check_zip.testzip() is not None:
                 raise ValueError("output archive validation failed")
             for info in archive.infolist():
                 expected = new_states.get(info.filename, archive.read(info))
-                if check_zip.read(info.filename) != expected:
+                if check_zip.read(renamed.get(info.filename, info.filename)) != expected:
                     raise ValueError(f"output entry {info.filename} differs from expected bytes")
 
     if hashlib.sha256(source.read_bytes()).digest() != hashlib.sha256(data).digest():
@@ -355,6 +366,7 @@ def rewrite_project(
     return {
         "rewritten_entries": len(new_states),
         "rewritten_devices": len(edits),
+        "renamed_states": renamed,
         "skipped_rewrite": skipped_shared,
         "output": str(destination),
     }

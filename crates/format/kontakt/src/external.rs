@@ -9,6 +9,79 @@ use crate::laws;
 
 const EXTERNAL_MODS: u16 = 0x3c;
 
+/// Location of a modulation route target for provenance tracing.
+#[derive(Clone, Copy)]
+pub(crate) struct RouteLoc {
+    pub group: usize,
+    pub slot: usize,
+    pub target: usize,
+}
+
+impl RouteLoc {
+    fn path(self, suffix: &str) -> String {
+        if suffix.is_empty() {
+            format!(
+                "groups/{}/routes/{}/targets/{}",
+                self.group, self.slot, self.target
+            )
+        } else {
+            format!(
+                "groups/{}/routes/{}/targets/{}/{suffix}",
+                self.group, self.slot, self.target
+            )
+        }
+    }
+}
+
+/// Deduplicated transfer-table interning into `shapers`.
+pub(crate) fn intern_transfer(
+    shapers: &mut Vec<ir::Transfer>,
+    source: ir::Source,
+    table: Vec<f32>,
+    stepped: bool,
+) -> Option<ir::Source> {
+    if let Some(i) = shapers.iter().position(|t| {
+        t.source == source && t.stepped == stepped && t.smooth_s == 0.0 && t.table == table
+    }) {
+        return u8::try_from(i).ok().map(ir::Source::Shaped);
+    }
+    let n = u8::try_from(shapers.len()).ok()?;
+    shapers.push(ir::Transfer {
+        source,
+        table,
+        smooth_s: 0.0,
+        stepped,
+    });
+    Some(ir::Source::Shaped(n))
+}
+
+/// Appends a modulation route to `out.mods`, reporting negative lag if present.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one translator call per modulation route field"
+)]
+pub(crate) fn push_mod(
+    out: &mut ir::Group,
+    notes: &mut Notes,
+    name: &str,
+    slot: u16,
+    target: usize,
+    bypass: bool,
+    lag_ms: i16,
+    route: ir::ModRoute,
+) {
+    if lag_ms < 0 {
+        notes.add(ir::Impact::Audible, "negative modulation lag", name);
+    }
+    out.mods.push(ir::Mod {
+        name: name.to_owned(),
+        slot,
+        target: u16::try_from(target).unwrap_or(u16::MAX),
+        bypass,
+        route,
+    });
+}
+
 /// Adds `group`'s external modulators to `out` as routes. `timed_slots` are
 /// the internal modulator slots that made an LFO or envelope, with the source
 /// each made.
@@ -20,246 +93,221 @@ pub(crate) fn external(
     out: &mut ir::Group,
     notes: &mut Notes,
 ) -> Result<(), ni_file::Error> {
-    let slot = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
-    if let Some(chunk) = group.0.find_first(EXTERNAL_MODS) {
-        for (ext_idx, m) in ExternalModArray32::try_from(chunk)?.slots()? {
-            let p = m.params()?;
-            let n = ext_idx.saturating_add(usize::from(laws::EXTERNAL_MOD_BASE));
-            out.routes.push(ir::Routes {
-                slot: slot(n),
-                name: p.name.clone(),
-                names: p.targets.iter().map(|t| t.name.clone()).collect(),
-                depths: p.targets.iter().map(|t| t.signed_intensity()).collect(),
-            });
-            // The loader reads a source only for category 1 ([ref],
-            // +0x538); an unassigned slot has nothing to modulate with.
-            if p.source == ModSource::Unassigned {
-                notes.add(
-                    ir::Impact::Cosmetic,
-                    "unassigned external modulator",
-                    &p.name,
-                );
+    let slot_u16 = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+    let Some(chunk) = group.0.find_first(EXTERNAL_MODS) else {
+        return Ok(());
+    };
+    for (ext_idx, m) in ExternalModArray32::try_from(chunk)?.slots()? {
+        let p = m.params()?;
+        let n = ext_idx.saturating_add(usize::from(laws::EXTERNAL_MOD_BASE));
+        out.routes.push(ir::Routes {
+            slot: slot_u16(n),
+            name: p.name.clone(),
+            names: p.targets.iter().map(|t| t.name.clone()).collect(),
+            depths: p.targets.iter().map(|t| t.signed_intensity()).collect(),
+        });
+        if p.source == ModSource::Unassigned {
+            notes.add(
+                ir::Impact::Cosmetic,
+                "unassigned external modulator",
+                &p.name,
+            );
+            continue;
+        }
+        let source = match p.source {
+            ModSource::Velocity => Some(ir::Source::Velocity),
+            ModSource::MidiCc(cc) => Some(match p.cc_start() {
+                Some(start) => ir::Source::ControllerFrom { cc, start },
+                None => ir::Source::Controller(cc),
+            }),
+            ModSource::PitchBend => Some(ir::Source::PitchBend),
+            ModSource::PolyAftertouch | ModSource::MonoAftertouch => Some(ir::Source::Pressure),
+            ModSource::KeyPosition => Some(ir::Source::Key),
+            ModSource::ReleaseVelocity => Some(ir::Source::ReleaseVelocity),
+            ModSource::Constant => Some(ir::Source::Constant),
+            ModSource::Script(index) => u16::try_from(index).ok().map(ir::Source::Script),
+            ModSource::ReleaseTriggerCounter => Some(release_counter),
+            ModSource::RandomUnipolar => Some(ir::Source::Random { bipolar: false }),
+            ModSource::RandomBipolar => Some(ir::Source::Random { bipolar: true }),
+            ModSource::ZoneEnvelope => u8::try_from(ext_idx).ok().map(ir::Source::ZoneEnvelope),
+            ModSource::PolyExpression(_) | ModSource::Unassigned => None,
+        };
+        for (target, t) in p.targets.iter().enumerate() {
+            if matches!(t.param.as_str(), "loopStart" | "loopLength") && out.stream.is_some() {
                 continue;
             }
-            let source = match p.source {
-                ModSource::Velocity => Some(ir::Source::Velocity),
-                ModSource::MidiCc(cc) => Some(match p.cc_start() {
-                    Some(start) => ir::Source::ControllerFrom { cc, start },
-                    None => ir::Source::Controller(cc),
-                }),
-                ModSource::PitchBend => Some(ir::Source::PitchBend),
-                // Kontakt's aftertouch sources: a note's own pressure, or
-                // its channel's (MPE: the same).
-                ModSource::PolyAftertouch | ModSource::MonoAftertouch => Some(ir::Source::Pressure),
-                ModSource::KeyPosition => Some(ir::Source::Key),
-                ModSource::ReleaseVelocity => Some(ir::Source::ReleaseVelocity),
-                ModSource::Constant => Some(ir::Source::Constant),
-                // KSP set_event_par_arr(id, $EVENT_PAR_MOD_VALUE_ID, v, index).
-                ModSource::Script(index) => u16::try_from(index).ok().map(ir::Source::Script),
-                ModSource::ReleaseTriggerCounter => Some(release_counter),
-                // "A random value between 0 and 1 (-1 and 1) for each received
-                // note" (Kontakt manual, external sources).
-                ModSource::RandomUnipolar => Some(ir::Source::Random { bipolar: false }),
-                ModSource::RandomBipolar => Some(ir::Source::Random { bipolar: true }),
-                // Per-zone sample-position envelope (BZEnvMod, BParExternalMod
-                // category 2); matches each zone's BZoneLevelEnv by ext_mod_idx.
-                ModSource::ZoneEnvelope => u8::try_from(ext_idx).ok().map(ir::Source::ZoneEnvelope),
-                ModSource::PolyExpression(_) | ModSource::Unassigned => None,
+            let loc = RouteLoc {
+                group: group_index,
+                slot: n,
+                target,
             };
-            for (target, t) in p.targets.iter().enumerate() {
-                // The loop consumer is off for a streamed sample (its preload
-                // budget, sample +0x177c, gates [ref]): nothing moves.
-                if matches!(t.param.as_str(), "loopStart" | "loopLength") && out.stream.is_some() {
-                    continue;
+            let raw = match source {
+                Some(ir::Source::Script(id)) if signed_route(&t.param) => {
+                    Some(ir::Source::ScriptBipolar(id))
                 }
-                let raw = match source {
-                    Some(ir::Source::Script(id)) if signed_route(&t.param) => {
-                        Some(ir::Source::ScriptBipolar(id))
-                    }
-                    other => other,
-                };
-                let source = match (raw, t.shaper.as_ref().filter(|s| s.enabled)) {
-                    (Some(s), Some(shaper)) => {
-                        let bipolar = s.is_bipolar() || matches!(s, ir::Source::Key);
-                        let signed = bipolar && signed_route(&t.param);
-                        let result = shaped(&mut out.shapers, s, &shaper.curve, signed);
-                        kontra_law::record(|| kontra_law::Application {
-                            id: kontra_law::LawId("kontakt.mod_shaper.v1"),
-                            location: format!(
-                                "groups/{group_index}/routes/{n}/targets/{target}/shaper"
-                            ),
-                            input: format!("source={s:?}, curve={:?}", shaper.curve),
-                            output: format!(
-                                "source={result:?}, transfer={:?}",
-                                result.and_then(|id| match id {
-                                    ir::Source::Shaped(i) => out.shapers.get(usize::from(i)),
-                                    _ => None,
-                                })
-                            ),
-                        });
-                        result
-                    }
-                    // Unshaped KeyPosition on signed targets produces C3-centered
-                    // octaves `(key - 60) / 12`: a 2-point
-                    // linear transfer mapping `key / 127` in `0..=1` to
-                    // `-5.0..=(67.0 / 12.0)`. Unipolar targets keep `key / 127`.
-                    (Some(ir::Source::Key), None) if signed_route(&t.param) => {
-                        key_bipolar(&mut out.shapers)
-                    }
-                    _ => raw,
-                };
-                if matches!(
-                    t.param.as_str(),
-                    "ahdsr_attack"
-                        | "ahdsr_hold"
-                        | "ahdsr_decay"
-                        | "ahdsr_sustain"
-                        | "ahdsr_release"
-                ) && let (Some(source), Some(at)) = (source, t.slot)
-                {
-                    let is_amp = out.mods.iter().any(|m| {
-                        m.route.target == ir::ParamAddr::AmpEnvelope && m.slot == u16::from(at)
+                other => other,
+            };
+            let source = match (raw, t.shaper.as_ref().filter(|s| s.enabled)) {
+                (Some(s), Some(shaper)) => {
+                    let signed =
+                        (s.is_bipolar() || matches!(s, ir::Source::Key)) && signed_route(&t.param);
+                    let result = shaped(&mut out.shapers, s, &shaper.curve, signed);
+                    kontra_law::record(|| kontra_law::Application {
+                        id: kontra_law::LawId("kontakt.mod_shaper.v1"),
+                        location: loc.path("shaper"),
+                        input: format!("source={s:?}, curve={:?}", shaper.curve),
+                        output: format!(
+                            "source={result:?}, transfer={:?}",
+                            result.and_then(|id| match id {
+                                ir::Source::Shaped(i) => out.shapers.get(usize::from(i)),
+                                _ => None,
+                            })
+                        ),
                     });
-                    let timed_env = staged_envelope(out, timed_slots, at, &t.param);
-                    if is_amp || timed_env.is_some() {
-                        let intensity = t.signed_intensity();
-                        let raw_source = raw.unwrap_or(source);
-                        let scale = laws::time_scale(raw_source, p.simulate_k2_env_time());
-                        if t.param != "ahdsr_sustain" {
-                            kontra_law::record(|| kontra_law::Application {
-                                id: kontra_law::LawId("kontakt.time_scale.v1"),
-                                location: format!(
-                                    "groups/{group_index}/routes/{n}/targets/{target}/time_scale"
-                                ),
-                                input: format!(
-                                    "source={raw_source:?}, simulate_k2={}",
-                                    p.simulate_k2_env_time()
-                                ),
-                                output: format!("{scale:?}"),
-                            });
-                        }
-                        if t.lag_ms < 0 {
-                            notes.add(ir::Impact::Audible, "negative modulation lag", &p.name);
-                        }
-                        let bypass = p.bypass();
-                        if is_amp
-                            && let Some(kind) =
-                                ahdsr_route(&t.param, source, raw_source, intensity, scale, None)
-                        {
-                            out.mods.push(ir::Mod {
-                                name: p.name.clone(),
-                                slot: slot(n),
-                                target: slot(target),
-                                bypass,
-                                route: kind,
-                            });
-                        }
-                        if let Some(env) = timed_env
-                            && let Some(kind) = ahdsr_route(
-                                &t.param,
-                                source,
-                                raw_source,
-                                intensity,
-                                scale,
-                                Some(env),
-                            )
-                        {
-                            out.mods.push(ir::Mod {
-                                name: p.name.clone(),
-                                slot: slot(n),
-                                target: slot(target),
-                                bypass,
-                                route: kind,
-                            });
-                        }
-                        continue;
-                    }
+                    result
                 }
-                let kind = match (source, t.param.as_str(), t.slot) {
-                    // Targets 7 and 8; the loop consumer
-                    // [ref] adds `(int)(frames · x)` to both bounds,
-                    // or to the end, every 32 frames.
-                    (Some(source), param @ ("loopStart" | "loopLength"), None)
-                        if !matches!(source, ir::Source::HeldTime { .. }) =>
-                    {
-                        Some(ir::ModRoute::new(
-                            source,
-                            ir::ParamAddr::LoopShift {
-                                length: param == "loopLength",
-                            },
-                            t.signed_intensity(),
-                        ))
-                    }
-                    (Some(source), "playPos", None) => Some(ir::ModRoute::new(
-                        source,
-                        ir::ParamAddr::SampleStart,
-                        t.signed_intensity(),
-                    )),
-                    // The target table names it 0xb4; the law
-                    // compiler adds `E·intensity` in knob
-                    // units, one cycle.
-                    (Some(source), "startPhase", Some(at))
-                        if !matches!(source, ir::Source::HeldTime { .. }) =>
-                    {
-                        timed_slots.iter().find_map(|&(n, of)| match of {
-                            ir::Source::Lfo(lfo) if n == usize::from(at) => {
-                                Some(ir::ModRoute::new(
-                                    source,
-                                    ir::ParamAddr::LfoParam {
-                                        lfo,
-                                        param: ir::LfoParam::Phase,
-                                    },
-                                    t.signed_intensity(),
-                                ))
-                            }
-                            _ => None,
-                        })
-                    }
-                    (Some(source), param @ ("frequency" | "intensity"), Some(at))
-                        if !matches!(source, ir::Source::HeldTime { .. }) =>
-                    {
-                        let result = modulator_route(source, param, at, t, timed_slots);
+                // Unshaped KeyPosition on signed targets produces C3-centered octaves `(key - 60) / 12`.
+                (Some(ir::Source::Key), None) if signed_route(&t.param) => {
+                    key_bipolar(&mut out.shapers)
+                }
+                _ => raw,
+            };
+            if let Some(env_stage) = ahdsr_stage(&t.param)
+                && let (Some(source), Some(at)) = (source, t.slot)
+            {
+                let is_amp = out.mods.iter().any(|m| {
+                    m.route.target == ir::ParamAddr::AmpEnvelope && m.slot == u16::from(at)
+                });
+                let timed_env = staged_envelope(out, timed_slots, at, &t.param);
+                if is_amp || timed_env.is_some() {
+                    let intensity = t.signed_intensity();
+                    let raw_source = raw.unwrap_or(source);
+                    let scale = laws::time_scale(raw_source, p.simulate_k2_env_time());
+                    if env_stage != ir::EnvStage::Sustain {
                         kontra_law::record(|| kontra_law::Application {
-                            id: kontra_law::LawId("kontakt.modulator_route.v1"),
-                            location: format!("groups/{group_index}/routes/{n}/targets/{target}"),
-                            input: format!("source={source:?}, param={param}, slot={at}"),
-                            output: format!("{result:?}"),
+                            id: kontra_law::LawId("kontakt.time_scale.v1"),
+                            location: loc.path("time_scale"),
+                            input: format!(
+                                "source={raw_source:?}, simulate_k2={}",
+                                p.simulate_k2_env_time()
+                            ),
+                            output: format!("{scale:?}"),
                         });
-                        result
                     }
-                    (Some(source), _, _) => common_route(
-                        source,
-                        raw.unwrap_or(source),
-                        t,
-                        laws::volume(raw.unwrap_or(source)),
-                        laws::PITCH_SEMITONES,
-                        true,
-                        group_index,
-                        n,
-                        target,
-                    ),
-                    _ => None,
-                };
-                if let Some(kind) = kind {
                     if t.lag_ms < 0 {
                         notes.add(ir::Impact::Audible, "negative modulation lag", &p.name);
                     }
-                    out.mods.push(ir::Mod {
-                        name: p.name.clone(),
-                        slot: slot(n),
-                        target: slot(target),
-                        bypass: p.bypass(),
-                        route: kind,
-                    });
-                } else {
-                    let to = if t.slot.is_some() { "module " } else { "" };
-                    let feature = format!("external modulator {:?} -> {to}{}", p.source, t.param);
-                    notes.add(ir::Impact::Audible, &feature, &p.name);
+                    for env in [is_amp.then_some(None), timed_env.map(Some)]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(kind) =
+                            ahdsr_route(&t.param, source, raw_source, intensity, scale, env)
+                        {
+                            out.mods.push(ir::Mod {
+                                name: p.name.clone(),
+                                slot: slot_u16(n),
+                                target: slot_u16(target),
+                                bypass: p.bypass(),
+                                route: kind,
+                            });
+                        }
+                    }
+                    continue;
                 }
+            }
+            let kind = match (source, t.param.as_str(), t.slot) {
+                (Some(source), param @ ("loopStart" | "loopLength"), None)
+                    if !matches!(source, ir::Source::HeldTime { .. }) =>
+                {
+                    Some(ir::ModRoute::new(
+                        source,
+                        ir::ParamAddr::LoopShift {
+                            length: param == "loopLength",
+                        },
+                        t.signed_intensity(),
+                    ))
+                }
+                (Some(source), "playPos", None) => Some(ir::ModRoute::new(
+                    source,
+                    ir::ParamAddr::SampleStart,
+                    t.signed_intensity(),
+                )),
+                (Some(source), "startPhase", Some(at))
+                    if !matches!(source, ir::Source::HeldTime { .. }) =>
+                {
+                    timed_slots.iter().find_map(|&(s, of)| match of {
+                        ir::Source::Lfo(lfo) if s == usize::from(at) => Some(ir::ModRoute::new(
+                            source,
+                            ir::ParamAddr::LfoParam {
+                                lfo,
+                                param: ir::LfoParam::Phase,
+                            },
+                            t.signed_intensity(),
+                        )),
+                        _ => None,
+                    })
+                }
+                (Some(source), param @ ("frequency" | "intensity"), Some(at))
+                    if !matches!(source, ir::Source::HeldTime { .. }) =>
+                {
+                    let result = modulator_route(source, param, at, t, timed_slots);
+                    kontra_law::record(|| kontra_law::Application {
+                        id: kontra_law::LawId("kontakt.modulator_route.v1"),
+                        location: loc.path(""),
+                        input: format!("source={source:?}, param={param}, slot={at}"),
+                        output: format!("{result:?}"),
+                    });
+                    result
+                }
+                (Some(source), _, _) => common_route(
+                    source,
+                    raw.unwrap_or(source),
+                    t,
+                    laws::volume(raw.unwrap_or(source)),
+                    laws::PITCH_SEMITONES,
+                    true,
+                    loc,
+                ),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                push_mod(
+                    out,
+                    notes,
+                    &p.name,
+                    slot_u16(n),
+                    target,
+                    p.bypass(),
+                    t.lag_ms,
+                    kind,
+                );
+            } else {
+                let to = if t.slot.is_some() { "module " } else { "" };
+                notes.add(
+                    ir::Impact::Audible,
+                    &format!("external modulator {:?} -> {to}{}", p.source, t.param),
+                    &p.name,
+                );
             }
         }
     }
     Ok(())
+}
+
+fn key_bipolar(shapers: &mut Vec<ir::Transfer>) -> Option<ir::Source> {
+    intern_transfer(shapers, ir::Source::Key, vec![-5.0, 67.0 / 12.0], false)
+}
+
+fn ahdsr_stage(param: &str) -> Option<ir::EnvStage> {
+    Some(match param {
+        "ahdsr_attack" => ir::EnvStage::Attack,
+        "ahdsr_hold" => ir::EnvStage::Hold,
+        "ahdsr_decay" => ir::EnvStage::Decay,
+        "ahdsr_sustain" => ir::EnvStage::Sustain,
+        "ahdsr_release" => ir::EnvStage::Release,
+        _ => return None,
+    })
 }
 
 fn staged_envelope(
@@ -284,11 +332,7 @@ fn staged_envelope(
     })
 }
 
-/// Shared live target routing for external and timed modulators: maps the
-/// common targets (`volume`, `pan`, `pitch`, `filterCutoff`, `filterQ`,
-/// wavetable, EQ gain, and drive/effect parameters) and preserves `t.lag_ms`
-/// via `smooth_ms` on every live route.
-#[allow(clippy::too_many_arguments)]
+/// Shared live target routing for external and timed modulators.
 pub(crate) fn common_route(
     source: ir::Source,
     raw_source: ir::Source,
@@ -296,9 +340,7 @@ pub(crate) fn common_route(
     volume_curve: ir::Curve,
     pitch_semitones: f32,
     record_volume_curve: bool,
-    group_index: usize,
-    route_slot: usize,
-    target: usize,
+    loc: RouteLoc,
 ) -> Option<ir::ModRoute> {
     let intensity = t.signed_intensity();
     let tau_ms = laws::route_tau_ms(t.lag_ms);
@@ -307,9 +349,7 @@ pub(crate) fn common_route(
             if record_volume_curve {
                 kontra_law::record(|| kontra_law::Application {
                     id: kontra_law::LawId("kontakt.volume_source_curve.v1"),
-                    location: format!(
-                        "groups/{group_index}/routes/{route_slot}/targets/{target}/curve"
-                    ),
+                    location: loc.path("curve"),
                     input: format!("source={raw_source:?}"),
                     output: format!("{volume_curve:?}"),
                 });
@@ -331,13 +371,13 @@ pub(crate) fn common_route(
             ir::ModRoute::new(source, ir::ParamAddr::Wavetable(value), intensity)
         }
         (param, Some(insert))
-            if crate::provenance::eq_band_index(param, group_index, route_slot, target)
+            if crate::provenance::eq_band_index(param, loc.group, loc.slot, loc.target)
                 .is_some() =>
         {
             let result = laws::eq_gain(source, insert, param, intensity);
             kontra_law::record(|| kontra_law::Application {
                 id: kontra_law::LawId("kontakt.eq_gain_route.v1"),
-                location: format!("groups/{group_index}/routes/{route_slot}/targets/{target}"),
+                location: loc.path(""),
                 input: format!(
                     "source={source:?}, insert={insert}, param={param}, intensity={intensity:?}"
                 ),
@@ -354,14 +394,12 @@ pub(crate) fn common_route(
             ir::ParamAddr::Volume | ir::ParamAddr::Pitch | ir::ParamAddr::Wavetable(_)
         )
     {
-        record_lag(group_index, route_slot, target, t.lag_ms, tau_ms);
+        record_lag(loc.group, loc.slot, loc.target, t.lag_ms, tau_ms);
     }
     Some(route.smooth(tau_ms))
 }
 
-/// A route to another modulator's knob, by the target's law whatever modulates it:
-/// an LFO's `frequency` (0x1a) moves by `signal·intensity`; `intensity` (0x19) scales by
-/// `1 − (1 − signal)·intensity` ([ref]; flag 4, a screen form, is unused).
+/// A route to another modulator's knob (`frequency` or `intensity`).
 pub(crate) fn modulator_route(
     source: ir::Source,
     param: &str,
@@ -387,7 +425,6 @@ pub(crate) fn modulator_route(
     }
 }
 
-/// Builds an AHDSR stage route for `stage` (`ahdsr_{attack,hold,decay,sustain,release}`).
 fn ahdsr_route(
     stage: &str,
     source: ir::Source,
@@ -396,18 +433,9 @@ fn ahdsr_route(
     scale: ir::TimeScale,
     envelope: Option<u8>,
 ) -> Option<ir::ModRoute> {
-    let env_stage = match stage {
-        "ahdsr_attack" => ir::EnvStage::Attack,
-        "ahdsr_hold" => ir::EnvStage::Hold,
-        "ahdsr_decay" => ir::EnvStage::Decay,
-        "ahdsr_sustain" => ir::EnvStage::Sustain,
-        "ahdsr_release" => ir::EnvStage::Release,
-        _ => return None,
-    };
-    // Sustain scales knob `u` by `m^p` (`p = 3` for external source types
-    // 7..=13 via `fcubic`, `p = 1` for types 1..=5 / ZoneEnvelope), and
-    // Kontakt sustain level is `S = u³`, so `S' = (u·m^p)³ = S·m^(3p)`.
-    let law = if env_stage == ir::EnvStage::Sustain {
+    let stage = ahdsr_stage(stage)?;
+    // Sustain scales knob `u` by `m^p`, and Kontakt sustain is `S = u³`, so `S' = S·m^(3p)`.
+    let law = if stage == ir::EnvStage::Sustain {
         ir::RouteLaw::Gain(ir::Curve::Depth {
             power: 3 * laws::source_power(raw_source),
         })
@@ -417,40 +445,14 @@ fn ahdsr_route(
     Some(
         ir::ModRoute::new(
             source,
-            ir::ParamAddr::EnvelopeStage {
-                envelope,
-                stage: env_stage,
-            },
+            ir::ParamAddr::EnvelopeStage { envelope, stage },
             intensity,
         )
         .law(law),
     )
 }
 
-/// Deduplicated 2-point linear transfer mapping `ir::Source::Key` (`key / 127`)
-/// to Kontakt's C3-centered octaves `(key - 60) / 12`.
-fn key_bipolar(shapers: &mut Vec<ir::Transfer>) -> Option<ir::Source> {
-    let table = [-5.0_f32, 67.0 / 12.0];
-    if let Some(i) = shapers.iter().position(|t| {
-        t.source == ir::Source::Key
-            && !t.stepped
-            && t.smooth_s == 0.0
-            && t.table.as_slice() == table
-    }) {
-        return u8::try_from(i).ok().map(ir::Source::Shaped);
-    }
-    let n = u8::try_from(shapers.len()).ok()?;
-    shapers.push(ir::Transfer {
-        source: ir::Source::Key,
-        table: table.to_vec(),
-        smooth_s: 0.0,
-        stepped: false,
-    });
-    Some(ir::Source::Shaped(n))
-}
-
-/// Whether a Kontakt target reads its source signed (-1..=1): every target
-/// but the gains and times the engine reads on 0..=1.
+/// Whether a Kontakt target reads its source signed (-1..=1).
 pub(crate) fn signed_route(param: &str) -> bool {
     !matches!(
         param,
@@ -466,10 +468,7 @@ pub(crate) fn signed_route(param: &str) -> bool {
     )
 }
 
-/// `source` through a modulation shaper, sampled at 128 even steps. Kontakt
-/// draws every shaper on 0..=1; a bipolar source's shaper keeps its source's
-/// polarity (centre 0.5 = rest), so on a `signed` route the table becomes
-/// `2y - 1`, the domain the IR reads it in.
+/// `source` through a modulation shaper, sampled at 128 even steps.
 pub(crate) fn shaped(
     shapers: &mut Vec<ir::Transfer>,
     source: ir::Source,
@@ -492,7 +491,7 @@ pub(crate) fn shaped(
                 let x = k as f32 / 127.0;
                 let y = law
                     .as_ref()
-                    .map_or_else(|| curve.evaluate(x), |law| law.eval(x));
+                    .map_or_else(|| curve.evaluate(x), |l| l.eval(x));
                 if signed { 2.0 * y - 1.0 } else { y }
             })
             .collect(),
@@ -766,9 +765,11 @@ mod tests {
                 ir::Curve::Depth { power: 1 },
                 laws::PITCH_SEMITONES,
                 false,
-                0,
-                0,
-                0,
+                RouteLoc {
+                    group: 0,
+                    slot: 0,
+                    target: 0,
+                },
             )
             .unwrap_or_else(|| panic!("expected route for {param}"));
             assert!(

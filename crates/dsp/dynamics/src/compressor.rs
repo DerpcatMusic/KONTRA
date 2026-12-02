@@ -33,10 +33,7 @@ pub enum Detector {
     Input,
     /// The input at the gain it last got (feedback).
     Output,
-    /// The input past the threshold triggers a hold that the gain follows
-    /// to a fixed depth, `threshold·(1 − 1/ratio)` dB, by the attack; the
-    /// hold falls by the release while nothing retriggers it. Linked, the
-    /// channels' mean triggers both.
+    /// Triggered hold with fixed depth and release recovery.
     Trigger,
     /// 8-segment piecewise linear transfer curve, 2-state attack recurrence,
     /// decaying peak hold, and signed-mean stereo link.
@@ -52,6 +49,22 @@ pub enum Detector {
 pub fn bus_coeff(ms: f32, rate: u32) -> f32 {
     let denom = f64::from(ms.max(1e-4)) * 0.001 * f64::from(rate.max(1));
     (0.8_f64.ln() / denom).exp().min(1.0) as f32
+}
+
+#[inline]
+fn finite_or(v: f32, min: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v.max(min) } else { fallback }
+}
+
+#[inline(always)]
+fn apply_wet(frame: &mut [f32; 2], [gl, gr]: [f32; 2], makeup: f32, mix: f32, dry: f32) {
+    let [l, r] = *frame;
+    let (wl, wr) = (l * gl * makeup, r * gr * makeup);
+    *frame = if mix >= 1.0_f32 {
+        [wl, wr]
+    } else {
+        [l * dry + wl * mix, r * dry + wr * mix]
+    };
 }
 
 /// 8-segment piecewise linear transfer curve (`(upper_bound, slope, intercept)`).
@@ -79,14 +92,10 @@ impl EnhancedState {
         let excess = (abs_sample - thr).max(0.0_f32);
         let curve = if excess > 0.0_f32 {
             let scaled = excess * excess_scale;
-            let mut out = 0.0_f32;
-            for &(upper, slope, intercept) in &ENHANCED_CURVE {
-                if scaled <= upper {
-                    out = slope * scaled + intercept;
-                    break;
-                }
-            }
-            out
+            ENHANCED_CURVE
+                .iter()
+                .find(|&&(upper, _, _)| scaled <= upper)
+                .map_or(0.0, |&(_, slope, intercept)| slope * scaled + intercept)
         } else {
             0.0_f32
         };
@@ -111,34 +120,29 @@ pub struct Compressor {
     attack: f32,
     release: f32,
     makeup: f32,
-    /// Gain reduction per channel, dB (≥ 0).
     reduction: [f32; 2],
-    /// [`Detector::Trigger`]: per channel, the hold and the envelope the
-    /// gain follows (0..=1), and the linear threshold and depth.
     hold: [f32; 2],
     envelope: [f32; 2],
     threshold: f32,
     depth: f32,
-    /// [`Detector::Enhanced`] parameters & per-channel state.
     enh_excess_scale: f32,
     enh_attack_k: f32,
     enh_release_mul: f32,
     enh: [EnhancedState; 2],
-    /// [`Detector::Bus`] coefficients & per-channel state.
     bus_attack: f32,
     bus_release: f32,
-    bus_rms: f32,
-    bus_auto_fast_rel: f32,
-    bus_auto_slow_att: f32,
-    bus_auto_slow_rel: f32,
+    /// `[rms, auto_fast_rel, auto_slow_att, auto_slow_rel]`.
+    bus_fixed: [f32; 4],
     bus: [BusState; 2],
-    /// [`Settings::sidechain_hz`]: its pole (0 passes all) and, per
-    /// channel, the last input and output.
     key: f32,
     keyed: [[f32; 2]; 2],
 }
 
 impl Compressor {
+    fn bus_fixed_for(rate: u32) -> [f32; 4] {
+        [2.5, 25.0, 80.0, 280.0].map(|ms| bus_coeff(ms, rate))
+    }
+
     #[must_use]
     pub fn new(s: Settings, rate: u32) -> Self {
         let rate = rate.max(1);
@@ -159,10 +163,7 @@ impl Compressor {
             enh: [EnhancedState::default(); 2],
             bus_attack: 0.0,
             bus_release: 0.0,
-            bus_rms: bus_coeff(2.5, rate),
-            bus_auto_fast_rel: bus_coeff(25.0, rate),
-            bus_auto_slow_att: bus_coeff(80.0, rate),
-            bus_auto_slow_rel: bus_coeff(280.0, rate),
+            bus_fixed: Self::bus_fixed_for(rate),
             bus: [BusState::default(); 2],
             key: 0.0,
             keyed: [[0.0; 2]; 2],
@@ -177,10 +178,7 @@ impl Compressor {
         let rate = rate_u32 as f32;
         if self.rate != rate_u32 {
             self.rate = rate_u32;
-            self.bus_rms = bus_coeff(2.5, rate_u32);
-            self.bus_auto_fast_rel = bus_coeff(25.0, rate_u32);
-            self.bus_auto_slow_att = bus_coeff(80.0, rate_u32);
-            self.bus_auto_slow_rel = bus_coeff(280.0, rate_u32);
+            self.bus_fixed = Self::bus_fixed_for(rate_u32);
         }
         if matches!(s.detector, Detector::Bus { auto_release: b } if !matches!(self.s.detector, Detector::Bus { auto_release: a } if a == b))
         {
@@ -196,7 +194,7 @@ impl Compressor {
         self.depth = gain(s.threshold_db * (1.0 - 1.0 / s.ratio.max(1.0)));
         self.key = s
             .sidechain_hz
-            .filter(|hz| *hz > 0.0)
+            .filter(|&hz| hz > 0.0)
             .map_or(0.0, |hz| (-std::f32::consts::TAU * hz / rate).exp());
 
         if s.detector == Detector::Enhanced {
@@ -206,16 +204,8 @@ impl Compressor {
             } else {
                 1.0_f32 / (saved_ratio + 0.13_f32) - 0.884_f32
             };
-            let attack_ms = if s.attack_ms.is_finite() {
-                s.attack_ms.max(1.0)
-            } else {
-                1.0
-            };
-            let release_ms = if s.release_ms.is_finite() {
-                s.release_ms.max(0.0)
-            } else {
-                100.0
-            };
+            let attack_ms = finite_or(s.attack_ms, 1.0, 1.0);
+            let release_ms = finite_or(s.release_ms, 0.0, 100.0);
             let attack_mult =
                 (1.0_f64 + 0.289_529_450_721_538_1_f64 * f64::from(attack_ms).ln()) as f32;
             self.enh_excess_scale = (ratio_scale / self.threshold.max(0.0004_f32)) * attack_mult;
@@ -227,18 +217,8 @@ impl Compressor {
             }
             .clamp(0.0_f32, 1.0_f32);
         } else if matches!(s.detector, Detector::Bus { .. }) {
-            let att_ms = if s.attack_ms.is_finite() {
-                s.attack_ms.max(0.05)
-            } else {
-                10.0
-            };
-            let rel_ms = if s.release_ms.is_finite() {
-                s.release_ms.max(1.0)
-            } else {
-                100.0
-            };
-            self.bus_attack = bus_coeff(att_ms, rate_u32);
-            self.bus_release = bus_coeff(rel_ms, rate_u32);
+            self.bus_attack = bus_coeff(finite_or(s.attack_ms, 0.05, 10.0), rate_u32);
+            self.bus_release = bus_coeff(finite_or(s.release_ms, 1.0, 100.0), rate_u32);
         }
     }
 
@@ -253,23 +233,30 @@ impl Compressor {
         self.process_inner(io, Some(key));
     }
 
+    #[inline(always)]
+    fn detect_frame(
+        &mut self,
+        frame: [f32; 2],
+        sc: Option<&[[f32; 2]]>,
+        i: usize,
+        has_hp: bool,
+    ) -> [f32; 2] {
+        let det_in = sc.and_then(|k| k.get(i).copied()).unwrap_or(frame);
+        if has_hp {
+            self.highpass(det_in)
+        } else {
+            det_in
+        }
+    }
+
     fn process_inner(&mut self, io: &mut [[f32; 2]], sidechain: Option<&[[f32; 2]]>) {
         if io.is_empty() {
             return;
         }
         match self.s.detector {
-            Detector::Trigger => {
-                self.trigger_inner(io, sidechain);
-                return;
-            }
-            Detector::Enhanced => {
-                self.enhanced_inner(io, sidechain);
-                return;
-            }
-            Detector::Bus { auto_release } => {
-                self.bus_inner(io, sidechain, auto_release);
-                return;
-            }
+            Detector::Trigger => return self.trigger_inner(io, sidechain),
+            Detector::Enhanced => return self.enhanced_inner(io, sidechain),
+            Detector::Bus { auto_release } => return self.bus_inner(io, sidechain, auto_release),
             Detector::Input | Detector::Output => {}
         }
         if self.reduction == [0.0; 2]
@@ -280,32 +267,20 @@ impl Compressor {
             return;
         }
         let mix = self.s.mix.clamp(0.0, 1.0);
+        let (dry, wet_makeup) = (1.0 - mix, mix * self.makeup);
         let slope = 1.0 - 1.0 / self.s.ratio.max(1.0);
         let w = self.s.knee_db.max(0.0);
-        let half_w = 0.5 * w;
-        let inv_2w = if w > 0.0 { 0.5 / w } else { 0.0 };
+        let (half_w, inv_2w) = (0.5 * w, if w > 0.0 { 0.5 / w } else { 0.0 });
         let thresh_db = self.s.threshold_db;
         let lin_knee_lo = db_to_gain_f32(thresh_db - half_w);
-        let attack = self.attack;
-        let release = self.release;
-        let makeup = self.makeup;
-        let has_hp = self.key != 0.0;
+        let (attack, release, has_hp) = (self.attack, self.release, self.key != 0.0);
         let is_fb = self.s.detector == Detector::Output && sidechain.is_none();
 
-        #[inline(always)]
-        fn target_red(
-            level: f32,
-            lin_knee_lo: f32,
-            thresh_db: f32,
-            half_w: f32,
-            inv_2w: f32,
-            slope: f32,
-        ) -> f32 {
+        let target_red = |level: f32| -> f32 {
             if level <= lin_knee_lo {
                 return 0.0;
             }
-            let db = gain_to_db_f32(level.max(1e-9));
-            let over = db - thresh_db;
+            let over = gain_to_db_f32(level.max(1e-9)) - thresh_db;
             let into = if over <= -half_w {
                 0.0
             } else if over < half_w {
@@ -315,52 +290,32 @@ impl Compressor {
                 over
             };
             into * slope
-        }
+        };
 
         // Fast path: stereo-linked feed-forward without external sidechain.
-        // Evaluates one detector and one dB-to-gain conversion per stereo frame.
-        if self.s.link && !is_fb && sidechain.is_none() {
-            let mut red = self.reduction[0].max(self.reduction[1]);
-            let same_red = self.reduction[0] == self.reduction[1];
-            if same_red {
-                let dry = 1.0 - mix;
-                let wet_makeup = mix * makeup;
-                for frame in io.iter_mut() {
-                    let key = if has_hp {
-                        self.highpass(*frame)
-                    } else {
-                        *frame
-                    };
-                    let level = key[0].abs().max(key[1].abs());
-                    let target = target_red(level, lin_knee_lo, thresh_db, half_w, inv_2w, slope);
-                    let k = if target > red { attack } else { release };
-                    red += (target - red) * k;
-                    if red < 1e-6 {
-                        red = 0.0;
-                    }
-                    let gr = if red == 0.0 {
-                        1.0
-                    } else {
-                        db_to_gain_f32(-red)
-                    };
-                    let total_g = dry + wet_makeup * gr;
-                    frame[0] *= total_g;
-                    frame[1] *= total_g;
-                }
-                self.reduction = [red, red];
-                return;
-            }
+        if self.s.link && !is_fb && sidechain.is_none() && self.reduction[0] == self.reduction[1] {
+            let mut red = self.reduction[0];
+            kontra_dsp_core::simd::compressor_ff_linked_block(
+                io,
+                &mut red,
+                &mut self.keyed,
+                self.key,
+                lin_knee_lo,
+                thresh_db,
+                half_w,
+                inv_2w,
+                slope,
+                attack,
+                release,
+                dry,
+                wet_makeup,
+            );
+            self.reduction = [red, red];
+            return;
         }
 
-        let dry = 1.0 - mix;
-        let wet_makeup = mix * makeup;
         for (i, frame) in io.iter_mut().enumerate() {
-            let det_in = sidechain.and_then(|k| k.get(i).copied()).unwrap_or(*frame);
-            let key = if has_hp {
-                self.highpass(det_in)
-            } else {
-                det_in
-            };
+            let key = self.detect_frame(*frame, sidechain, i, has_hp);
             let [l, r] = if is_fb {
                 let ([a, b], [ra, rb]) = (key, self.reduction);
                 [
@@ -372,10 +327,9 @@ impl Compressor {
             };
             let levels = if self.s.link { [l.max(r); 2] } else { [l, r] };
             for ((x, level), reduction) in frame.iter_mut().zip(levels).zip(&mut self.reduction) {
-                let target = target_red(level, lin_knee_lo, thresh_db, half_w, inv_2w, slope);
-                let k = if target > *reduction { attack } else { release };
-                *reduction += (target - *reduction) * k;
-                // Released to silence: no subnormal tail.
+                let target = target_red(level);
+                *reduction +=
+                    (target - *reduction) * if target > *reduction { attack } else { release };
                 if *reduction < 1e-6 {
                     *reduction = 0.0;
                 }
@@ -399,7 +353,6 @@ impl Compressor {
         let mut out = frame;
         for (x, [x1, y1]) in out.iter_mut().zip(&mut self.keyed) {
             let y = 0.5 * (1.0 + p) * (*x - *x1) + p * *y1;
-            // Silence settles to 0, never to a subnormal tail.
             *y1 = if y.abs() < 1e-20 { 0.0 } else { y };
             *x1 = *x;
             *x = *y1;
@@ -407,18 +360,11 @@ impl Compressor {
         out
     }
 
-    /// [`Detector::Trigger`]: a level past the threshold sets the hold to 1
-    /// once it has fallen below [`REARM`]; else the hold falls by the
-    /// release. The envelope drops to the hold at once and rises toward 1
-    /// by the attack, never above the hold. While it lags well behind a
-    /// fresh trigger, the hold restarts just above it ([`CATCH`]). The gain
-    /// is `1 − (1 − depth)·envelope`.
     fn trigger_inner(&mut self, io: &mut [[f32; 2]], sidechain: Option<&[[f32; 2]]>) {
         let mix = self.s.mix.clamp(0.0, 1.0);
         let (rise, fall) = (1.0 - self.attack, 1.0 - self.release);
         for (i, frame) in io.iter_mut().enumerate() {
-            let det_in = sidechain.and_then(|k| k.get(i).copied()).unwrap_or(*frame);
-            let [l, r] = self.highpass(det_in);
+            let [l, r] = self.detect_frame(*frame, sidechain, i, true);
             let levels = if self.s.link {
                 [((l + r) * 0.5).abs(); 2]
             } else {
@@ -450,52 +396,32 @@ impl Compressor {
         }
     }
 
-    /// [`Detector::Enhanced`]: 8-segment piecewise linear transfer curve,
-    /// 2-state attack recurrence, decaying peak hold, signed-mean link.
     fn enhanced_inner(&mut self, io: &mut [[f32; 2]], sidechain: Option<&[[f32; 2]]>) {
         let mix = self.s.mix.clamp(0.0, 1.0);
-        let dry = 1.0 - mix;
-        let makeup = self.makeup;
-        let thr = self.threshold;
-        let scale = self.enh_excess_scale;
-        let k = self.enh_attack_k;
-        let rel = self.enh_release_mul;
-        let link = self.s.link;
-        let has_hp = self.key != 0.0;
+        let (dry, makeup) = (1.0 - mix, self.makeup);
+        let (thr, scale, k, rel) = (
+            self.threshold,
+            self.enh_excess_scale,
+            self.enh_attack_k,
+            self.enh_release_mul,
+        );
+        let (link, has_hp) = (self.s.link, self.key != 0.0);
         let mut last_g = [1.0_f32; 2];
         for (i, frame) in io.iter_mut().enumerate() {
-            let det_in = sidechain.and_then(|s| s.get(i).copied()).unwrap_or(*frame);
-            let [kl, kr] = if has_hp {
-                self.highpass(det_in)
+            let [kl, kr] = self.detect_frame(*frame, sidechain, i, has_hp);
+            last_g = if link {
+                [self.enh[0].step((0.5_f32 * (kl + kr)).abs(), thr, scale, k, rel); 2]
             } else {
-                det_in
+                [
+                    self.enh[0].step(kl.abs(), thr, scale, k, rel),
+                    self.enh[1].step(kr.abs(), thr, scale, k, rel),
+                ]
             };
-            let [gl, gr] = if link {
-                let g = self.enh[0].step((0.5_f32 * (kl + kr)).abs(), thr, scale, k, rel);
-                [g, g]
-            } else {
-                let gl = self.enh[0].step(kl.abs(), thr, scale, k, rel);
-                let gr = self.enh[1].step(kr.abs(), thr, scale, k, rel);
-                [gl, gr]
-            };
-            last_g = [gl, gr];
-            let [l, r] = *frame;
-            let wl = l * gl * makeup;
-            let wr = r * gr * makeup;
-            if mix >= 1.0_f32 {
-                *frame = [wl, wr];
-            } else {
-                *frame = [l * dry + wl * mix, r * dry + wr * mix];
-            }
+            apply_wet(frame, last_g, makeup, mix, dry);
         }
-        self.reduction = [
-            -gain_to_db_f32(last_g[0].max(1e-9)).min(0.0),
-            -gain_to_db_f32(last_g[1].max(1e-9)).min(0.0),
-        ];
+        self.reduction = last_g.map(|g| -gain_to_db_f32(g.max(1e-9)).min(0.0));
     }
 
-    /// [`Detector::Bus`]: hybrid RMS/peak detector, 2 dB soft knee, `ln(0.8)`
-    /// ballistics, signed-mean link, and optional dual-stage auto-release.
     fn bus_inner(
         &mut self,
         io: &mut [[f32; 2]],
@@ -503,27 +429,21 @@ impl Compressor {
         auto_release: bool,
     ) {
         let mix = self.s.mix.clamp(0.0, 1.0);
-        let dry = 1.0 - mix;
-        let makeup = self.makeup;
-        let thr_db = self.s.threshold_db;
-        let slope = 1.0 - 1.0 / self.s.ratio.max(1.0);
-        let rms_c = self.bus_rms;
-        let att_c = self.bus_attack;
-        let rel_c = self.bus_release;
-        let auto = auto_release.then_some((
-            self.bus_auto_fast_rel,
-            self.bus_auto_slow_att,
-            self.bus_auto_slow_rel,
-        ));
-        let link = self.s.link;
-        let has_hp = self.key != 0.0;
+        let (dry, makeup) = (1.0 - mix, self.makeup);
+        let (thr_db, slope) = (self.s.threshold_db, 1.0 - 1.0 / self.s.ratio.max(1.0));
+        let [rms_c, fast_rel, slow_att, slow_rel] = self.bus_fixed;
+        let (att_c, rel_c, link, has_hp) = (
+            self.bus_attack,
+            self.bus_release,
+            self.s.link,
+            self.key != 0.0,
+        );
 
         let step_bus = |d: &mut BusState, x: f32| -> (f32, f32) {
             const KNEE_DB: f32 = 2.0;
             d.rms_sq = rms_c * d.rms_sq + (1.0 - rms_c) * (x * x);
-            let level = (0.5 * x.abs() + 0.5 * d.rms_sq.max(0.0).sqrt()).max(1e-12);
-            let level_db = gain_to_db_f32(level);
-            let over = level_db - thr_db;
+            let over = gain_to_db_f32((0.5 * x.abs() + 0.5 * d.rms_sq.max(0.0).sqrt()).max(1e-12))
+                - thr_db;
             let target_gr = if over <= -KNEE_DB * 0.5 {
                 0.0
             } else if over >= KNEE_DB * 0.5 {
@@ -532,7 +452,7 @@ impl Compressor {
                 let t = over + KNEE_DB * 0.5;
                 slope * (t * t) / (2.0 * KNEE_DB)
             };
-            let gr_db = if let Some((fast_rel, slow_att, slow_rel)) = auto {
+            let gr_db = if auto_release {
                 let c_fast = if target_gr > d.env_db {
                     att_c
                 } else {
@@ -555,13 +475,8 @@ impl Compressor {
         };
 
         for (i, frame) in io.iter_mut().enumerate() {
-            let det_in = sidechain.and_then(|s| s.get(i).copied()).unwrap_or(*frame);
-            let [kl, kr] = if has_hp {
-                self.highpass(det_in)
-            } else {
-                det_in
-            };
-            let ([gl, gr], red) = if link {
+            let [kl, kr] = self.detect_frame(*frame, sidechain, i, has_hp);
+            let (g, red) = if link {
                 let (g, db) = step_bus(&mut self.bus[0], 0.5 * (kl + kr));
                 ([g, g], [db, db])
             } else {
@@ -570,14 +485,7 @@ impl Compressor {
                 ([gl, gr], [dbl, dbr])
             };
             self.reduction = red;
-            let [l, r] = *frame;
-            let wl = l * gl * makeup;
-            let wr = r * gr * makeup;
-            if mix >= 1.0_f32 {
-                *frame = [wl, wr];
-            } else {
-                *frame = [l * dry + wl * mix, r * dry + wr * mix];
-            }
+            apply_wet(frame, g, makeup, mix, dry);
         }
     }
 

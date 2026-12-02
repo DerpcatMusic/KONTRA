@@ -2,7 +2,8 @@
 //! `.txt` beside it that says how the image animates and stretches. A UVI
 //! script's: a path from its folder inside the program's bank.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 
 use kontra_format_kontakt::Resources;
 use kontra_ui_model as ui;
@@ -11,6 +12,7 @@ use kontra_ui_model as ui;
 pub enum Library {
     Kontakt(Resources),
     Uvi(Box<kontra_format_uvi::Resources>),
+    Toontrack(PathBuf),
 }
 
 impl Library {
@@ -19,6 +21,22 @@ impl Library {
     pub fn open(path: &Path) -> Self {
         if kontra_format_uvi::is_uvi(path) {
             Self::Uvi(Box::new(kontra_format_uvi::Resources::open(path)))
+        } else if kontra_format_toontrack::format::is_preset(path) {
+            let dir = kontra_format_toontrack::format::inspect_kit(
+                path,
+                &kontra_format_toontrack::format::library_roots(),
+                &BTreeMap::new(),
+            )
+            .map(|v| v.library_dir)
+            .unwrap_or_else(|_| {
+                path.parent()
+                    .and_then(Path::parent)
+                    .unwrap_or(path)
+                    .to_path_buf()
+            });
+            Self::Toontrack(dir)
+        } else if kontra_format_toontrack::library::is_library(path) {
+            Self::Toontrack(path.to_path_buf())
         } else {
             Self::Kontakt(Resources::open(path))
         }
@@ -29,6 +47,20 @@ impl Library {
         match self {
             Self::Kontakt(r) => r.read(path.strip_prefix("Resources/").unwrap_or(path)),
             Self::Uvi(r) => r.read(path),
+            Self::Toontrack(dir) => {
+                let rel = Path::new(path);
+                if rel.is_absolute()
+                    || rel.components().any(|c| {
+                        matches!(
+                            c,
+                            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                        )
+                    })
+                {
+                    return None;
+                }
+                std::fs::read(dir.join(rel)).ok()
+            }
         }
     }
 

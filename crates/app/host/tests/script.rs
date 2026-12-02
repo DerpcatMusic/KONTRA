@@ -1659,6 +1659,9 @@ fn a_script_moves_a_group_onto_a_bus() {
             inserts: Vec::new(),
             sends: Vec::new(),
             to_main: true,
+            output: 0,
+            muted: false,
+            solo: false,
             enabled: true,
             mods: Vec::new(),
             blends: Vec::new(),
@@ -1689,6 +1692,47 @@ fn a_script_moves_a_group_onto_a_bus() {
         (l - 0.5).abs() < 1e-3 && read == "-1",
         "on the main bus: {l} {read}"
     );
+}
+
+/// `set_engine_par($ENGINE_PAR_OUTPUT_CHANNEL, n, -1, -1, $NI_BUS_OFFSET + b)`
+/// in `on init` routes bus b to stem n: the engine grows that stem, the bus
+/// plays only there, and the script reads both back.
+#[test]
+fn a_script_routes_a_bus_to_another_output() {
+    use kontra_engine::Bus;
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let mut plan = Plan::new(vec![zone(&mut store, 0.5, 0)], 16);
+    plan.buses.push(Bus {
+        name: "Room".into(),
+        ..plan.buses[0].clone()
+    });
+    let stem = 2;
+    let script = kontra_ksp::compile(
+        &format!(
+            "on init
+                set_engine_par($ENGINE_PAR_OUTPUT_CHANNEL, $NI_BUS_OFFSET, 0, -1, -1)
+                set_engine_par($ENGINE_PAR_OUTPUT_CHANNEL, {stem}, -1, -1, $NI_BUS_OFFSET)
+                message(get_engine_par($ENGINE_PAR_OUTPUT_CHANNEL, -1, -1, $NI_BUS_OFFSET))
+            end on"
+        ),
+        &[],
+    )
+    .unwrap();
+    plan.scripts = vec![kontra_host::script::plan(&script, &[], &[])];
+    let mut e = Engine::new(Arc::new(plan), store.client(), RATE);
+    assert_eq!(e.last_message(), stem.to_string());
+    assert_eq!(e.output_count(), stem + 1);
+    let mut bufs = vec![vec![[0.0_f32; 2]; 4096]; stem + 1];
+    let mut outs: Vec<&mut [[f32; 2]]> = bufs.iter_mut().map(Vec::as_mut_slice).collect();
+    e.process_multi(&mut outs, &[on(60)]);
+    let last: Vec<f32> = bufs.iter().map(|b| b.last().unwrap()[0]).collect();
+    for (n, &l) in last.iter().enumerate() {
+        if n == stem {
+            assert!((l - 0.5).abs() < 1e-3, "stem {n}: {last:?}");
+        } else {
+            assert!(l.abs() < 1e-6, "stem {n} silent: {last:?}");
+        }
+    }
 }
 
 /// What a script reads back from its menus, texts and keys (probes/menu_readback.lua).

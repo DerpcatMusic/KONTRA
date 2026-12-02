@@ -17,18 +17,23 @@ use super::{Command, Part, Rack, ScriptState};
 /// those the plan took.
 pub(crate) fn put_slots(
     plan: &mut Plan,
-    types: &[(ir::RackAt, u8, u16)],
-    responses: &[(ir::RackAt, u8, String)],
+    slots: &crate::state::LiveSlots,
     rate: u32,
 ) -> crate::state::LiveSlots {
-    let types = (types.iter().copied())
+    let types = (slots.types.iter().copied())
         .filter(|&(at, slot, ty)| plan.load_type(at, slot, ty))
         .collect();
-    let responses = (responses.iter())
+    let responses = (slots.responses.iter())
         .filter(|(at, slot, name)| plan.load_response(*at, *slot, name, rate))
         .cloned()
         .collect();
-    (types, responses)
+    // The player's mixer edits go over what the scripts loaded.
+    let mixer = crate::mixer::put(plan, &slots.mixer);
+    crate::state::LiveSlots {
+        types,
+        responses,
+        mixer,
+    }
 }
 
 /// `a` and `b` hold the same entries, in any order.
@@ -110,19 +115,24 @@ impl Rack {
             return Some(Ok(()));
         }
         let user = crate::presets::read(path)?;
-        let (types, responses) = crate::state::live_slots(&user.slot_types, &user.slot_responses);
-        Some(self.load_saved(part, path, &user.scripts, &types, &responses))
+        let slots = crate::state::live_slots(&user.slot_types, &user.slot_responses, &user.mixer);
+        Some(self.load_saved_with_overrides(part, path, &user.scripts, &slots, user.load_overrides))
     }
 
     /// The user preset at `path` as a [`Preset`] for `part`: its values by
     /// the slot each of the part's scripts sits in. None for other files,
-    /// and when its effect types or responses differ from the part's (those
-    /// only a load puts in).
+    /// and when its effect types, responses, mixer edits or load options
+    /// (drum swaps) differ from the part's (those only a load puts in).
     pub(crate) fn user_preset(&self, part: usize, path: &Path) -> Option<Preset> {
         let user = crate::presets::read(path)?;
         let p = self.parts.get(part)?.as_ref()?;
-        let (types, responses) = crate::state::live_slots(&user.slot_types, &user.slot_responses);
-        if !(same(&types, &p.slot_types) && same(&responses, &p.slot_responses)) {
+        let slots = crate::state::live_slots(&user.slot_types, &user.slot_responses, &user.mixer);
+        let now = p.slots();
+        if !(same(&slots.types, &now.types)
+            && same(&slots.responses, &now.responses)
+            && same(&slots.mixer, &now.mixer)
+            && user.load_overrides == p.load_overrides)
+        {
             return None;
         }
         let slots = &p.script.slots;
@@ -162,14 +172,15 @@ impl Rack {
         let p = p.ok_or_else(|| std::io::Error::other("no instrument in this part"))?;
         let base = p.source.clone();
         let base = base.ok_or_else(|| std::io::Error::other("no instrument in this part"))?;
-        let (slot_types, slot_responses) =
-            crate::state::saved_slots(&p.slot_types, &p.slot_responses);
+        let (slot_types, slot_responses, mixer) = crate::state::saved_slots(&p.slots());
         let preset = crate::presets::UserPreset {
             version: crate::presets::VERSION,
             base,
             scripts,
             slot_types,
             slot_responses,
+            mixer,
+            load_overrides: p.load_overrides.clone(),
         };
         let path = crate::presets::save(folder, library, name, &preset, overwrite)?;
         self.set_preset(part, &path);
@@ -233,7 +244,7 @@ impl Rack {
         };
         // The part's plan is as it loaded: what its scripts loaded since
         // goes in as a load puts it.
-        let slots = (p.slot_types.clone(), p.slot_responses.clone());
+        let slots = p.slots();
         let engine = (self.store.client(), self.rate);
         // Its library's resources are found near the instrument file.
         let face = (
@@ -268,6 +279,12 @@ impl Rack {
         let revision = info.sounds.revision + 1;
         info.sounds = crate::sound::Sounds::new(self.rate, engine.group_sounds());
         info.sounds.revision = revision;
+        let mixer_rev = info.mixer.revision + 1;
+        // The recalled plan holds what the part loaded with: the player's
+        // mixer edits since go over it again.
+        let edits = info.mixer.edits().to_vec();
+        info.mixer = crate::mixer::Mixer::with_edits(engine.plan(), edits);
+        info.mixer.revision = mixer_rev;
         // A capture still out answers the old load: ask the new one afresh.
         info.script.asked = false;
         self.install(part, engine, info);
@@ -280,7 +297,12 @@ impl Rack {
         };
         let Started {
             engine,
-            slots: (slot_types, slot_responses),
+            slots:
+                crate::state::LiveSlots {
+                    types: slot_types,
+                    responses: slot_responses,
+                    mixer: edits,
+                },
             view,
             diagnostics,
             snapshot_base,
@@ -303,6 +325,11 @@ impl Rack {
         let info = Part {
             recall: engine.recall_law(),
             sounds: crate::sound::Sounds::new(self.rate, engine.group_sounds()),
+            mixer: {
+                let mut mixer = crate::mixer::Mixer::with_edits(engine.plan(), edits);
+                mixer.revision = old.mixer.revision + 1;
+                mixer
+            },
             view,
             plan: Some(Arc::clone(engine.plan())),
             slot_types,
@@ -335,12 +362,12 @@ pub(super) struct Started {
 /// no rack, so it runs on any thread.
 pub(super) fn started(
     mut plan: Plan,
-    (types, responses): &crate::state::LiveSlots,
+    slots: &crate::state::LiveSlots,
     saved: Vec<Saved>,
     (client, rate): (kontra_stream::StreamClient, u32),
     (faces, path): (&[Option<crate::ui::Face>], Option<&Path>),
 ) -> Started {
-    let slots = put_slots(&mut plan, types, responses, rate);
+    let slots = put_slots(&mut plan, slots, rate);
     for (script, saved) in plan.scripts.iter_mut().zip(saved) {
         (script.restore, script.restore_texts) = (saved.ints, saved.texts);
     }

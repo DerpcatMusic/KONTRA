@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::cache::tag;
-use crate::fmt::{Mix, SampleFmt, emit, mixed, stereo};
-use crate::source::Source;
+use crate::fmt::{Encoding, Mix, SampleFmt, emit, mixed};
+use crate::source::{Packing, Source};
 use crate::store::{Request, StreamClient};
 
 /// Frames per page. 1024 frames of 24-bit stereo is 6 KiB, Kontakt's DFD
@@ -86,6 +86,7 @@ impl Decoded {
 }
 
 /// Block `n` of a [`Page::Blocks`] page.
+#[inline]
 fn block(page: &[u8], n: usize) -> Option<&[u8]> {
     let word = |i: usize| {
         let b = page.get(4 * i..4 * i + 4)?;
@@ -99,12 +100,90 @@ fn block(page: &[u8], n: usize) -> Option<&[u8]> {
     page.get(table + word(1 + n)?..table + word(2 + n)?)
 }
 
+/// Tight 4-wide `as_chunks` NCW block int-to-f32 converter with hoisted scale factor
+/// (zero per-sample encoding branch or `powi`).
+#[inline]
+fn emit_ncw_fast(
+    packing: &Packing,
+    channels: usize,
+    left: &[i32],
+    right: &[i32],
+    chunk: &mut [[f32; 2]],
+    mix: Option<&Mix>,
+) {
+    macro_rules! convert_loop {
+        ($conv:expr) => {{
+            let conv = $conv;
+            match (channels, mix) {
+                (1, None) => {
+                    let (o4, o_rem) = chunk.as_chunks_mut::<4>();
+                    let (l4, l_rem) = left.as_chunks::<4>();
+                    for (dst, &[a, b, c, d]) in o4.iter_mut().zip(l4) {
+                        let (fa, fb, fc, fd) = (conv(a), conv(b), conv(c), conv(d));
+                        *dst = [[fa, fa], [fb, fb], [fc, fc], [fd, fd]];
+                    }
+                    for (o, &l) in o_rem.iter_mut().zip(l_rem) {
+                        let f = conv(l);
+                        *o = [f, f];
+                    }
+                }
+                (_, None) => {
+                    let (o4, o_rem) = chunk.as_chunks_mut::<4>();
+                    let (l4, l_rem) = left.as_chunks::<4>();
+                    let (r4, r_rem) = right.as_chunks::<4>();
+                    for ((dst, &[la, lb, lc, ld]), &[ra, rb, rc, rd]) in
+                        o4.iter_mut().zip(l4).zip(r4)
+                    {
+                        *dst = [
+                            [conv(la), conv(ra)],
+                            [conv(lb), conv(rb)],
+                            [conv(lc), conv(rc)],
+                            [conv(ld), conv(rd)],
+                        ];
+                    }
+                    for (o, (&l, &r)) in o_rem.iter_mut().zip(l_rem.iter().zip(r_rem)) {
+                        *o = [conv(l), conv(r)];
+                    }
+                }
+                (1, Some(mix)) => {
+                    let [ml, mr] = mix[0];
+                    for (o, &l) in chunk.iter_mut().zip(left) {
+                        let f = conv(l);
+                        *o = [f * ml, f * mr];
+                    }
+                }
+                (_, Some(mix)) => {
+                    for (o, (&l, &r)) in chunk.iter_mut().zip(left.iter().zip(right)) {
+                        *o = mixed([conv(l), conv(r)], mix);
+                    }
+                }
+            }
+        }};
+    }
+
+    match (packing.encoding, packing.format) {
+        (Encoding::I16, _) => convert_loop!(|v: i32| f32::from(v as i16) * (1.0 / 32_768.0)),
+        (Encoding::I24, _) => convert_loop!(|v: i32| (v as f32) * (1.0 / 8_388_608.0)),
+        (Encoding::F32, ncw::SampleFormat::Float) => {
+            convert_loop!(|v: i32| f32::from_bits(v as u32))
+        }
+        (Encoding::F32, ncw::SampleFormat::Pcm) => {
+            let inv = 1.0 / 2f32.powi(i32::from(packing.header.bits_per_sample) - 1);
+            convert_loop!(|v: i32| (v as f32) * inv);
+        }
+    }
+}
+
 pub struct Sample {
     pub(crate) id: SampleId,
     pub(crate) fmt: SampleFmt,
     pub(crate) frames: u64,
     /// log2 of this sample's frames per page.
     pub(crate) shift: u32,
+    /// True when every page of this sample is pinned in RAM at construction.
+    pub(crate) all_pinned: bool,
+    /// Cached codec packing descriptor (avoids virtual `dyn Source` dispatch on audio thread).
+    pub(crate) packing: Option<Packing>,
     pub(crate) source: Arc<dyn Source>,
     /// Preloaded pages, shared with every other sample of the same blob.
     /// Each page is set once: at load, or later by [`crate::Heads`].
@@ -130,6 +209,14 @@ impl Sample {
     #[must_use]
     pub fn fmt(&self) -> SampleFmt {
         self.fmt
+    }
+
+    /// True when every page of this sample is permanently pinned in RAM
+    /// (zero streaming/prefetch work needed on the audio thread).
+    #[inline(always)]
+    #[must_use]
+    pub fn is_all_pinned(&self) -> bool {
+        self.all_pinned
     }
 
     /// Whether frame `frame` is preloaded, so a voice starting there plays at once.
@@ -159,6 +246,7 @@ impl Sample {
     }
 
     /// Frames in each of this sample's pages.
+    #[inline(always)]
     pub(crate) fn page_frames(&self) -> u64 {
         1 << self.shift
     }
@@ -185,6 +273,194 @@ impl Sample {
 
     /// [`Self::read_mixed`] reusing `decoded`, the last codec block this
     /// reader decoded: the same samples, less decoding.
+    /// Audio thread: fuses pinned-page decode + diagonal stereo gain `(gl, gr)`
+    /// directly into `out` (`out[i] += [l * gl, r * gr]`) without an intermediate
+    /// scratch buffer. Handles multi-page pinned PCM seamlessly so output is
+    /// bit-identical across all host block sizes (`1..=1024`). Returns `Some(Read)`
+    /// when handled on the fast path, or `None` to fall back to [`Self::read_cached`].
+    #[inline]
+    pub fn mix_scaled_cached(
+        &self,
+        first: u64,
+        out: &mut [[f32; 2]],
+        gl: f32,
+        gr: f32,
+        decoded: &mut Decoded,
+    ) -> Option<Read> {
+        let total = out.len() as u64;
+        if total == 0 {
+            return Some(Read::default());
+        }
+        if first.saturating_add(total) > self.frames {
+            return None;
+        }
+        let size = self.page_frames();
+        let mask = size - 1;
+        // Pre-verify every touched page is pinned (and same kind) before mutating `out`.
+        let p0 = page_of(first, self.shift);
+        let p1 = page_of(first + total - 1, self.shift);
+        let first_page = self.pinned.get(p0)?.get()?;
+        match first_page {
+            Page::Pcm(_) => {
+                if !matches!(
+                    (self.fmt.encoding, self.fmt.channels),
+                    (Encoding::I16 | Encoding::I24 | Encoding::F32, 1 | 2)
+                ) {
+                    return None;
+                }
+                for p in (p0 + 1)..=p1 {
+                    if !matches!(
+                        self.pinned.get(p).and_then(OnceLock::get),
+                        Some(Page::Pcm(_))
+                    ) {
+                        return None;
+                    }
+                }
+                let fb = self.fmt.bytes_per_frame();
+                let mut pos = first;
+                let mut rest = out;
+                while !rest.is_empty() {
+                    let page = page_of(pos, self.shift);
+                    let offset = (pos & mask) as usize;
+                    let take = ((size - (offset as u64)).min(rest.len() as u64)) as usize;
+                    let (chunk, tail) = rest.split_at_mut(take);
+                    let Some(Page::Pcm(bytes)) = self.pinned.get(page).and_then(OnceLock::get)
+                    else {
+                        return None;
+                    };
+                    let src = bytes.get(offset * fb..(offset + take) * fb)?;
+                    match (self.fmt.encoding, self.fmt.channels) {
+                        (Encoding::I16, 2) => {
+                            let (c, _) = src.as_chunks::<4>();
+                            for (dst, &[a, b, c0, d]) in chunk.iter_mut().zip(c) {
+                                let l = f32::from(i16::from_le_bytes([a, b])) * (1.0 / 32_768.0);
+                                let r = f32::from(i16::from_le_bytes([c0, d])) * (1.0 / 32_768.0);
+                                dst[0] += l * gl;
+                                dst[1] += r * gr;
+                            }
+                        }
+                        (Encoding::I16, 1) => {
+                            let (c, _) = src.as_chunks::<2>();
+                            for (dst, &b) in chunk.iter_mut().zip(c) {
+                                let v = f32::from(i16::from_le_bytes(b)) * (1.0 / 32_768.0);
+                                dst[0] += v * gl;
+                                dst[1] += v * gr;
+                            }
+                        }
+                        (Encoding::I24, 2) => {
+                            let (c, _) = src.as_chunks::<6>();
+                            for (dst, &[a0, b0, c0, a1, b1, c1]) in chunk.iter_mut().zip(c) {
+                                let l = (i32::from_le_bytes([0, a0, b0, c0]) >> 8) as f32
+                                    * (1.0 / 8_388_608.0);
+                                let r = (i32::from_le_bytes([0, a1, b1, c1]) >> 8) as f32
+                                    * (1.0 / 8_388_608.0);
+                                dst[0] += l * gl;
+                                dst[1] += r * gr;
+                            }
+                        }
+                        (Encoding::I24, 1) => {
+                            let (c, _) = src.as_chunks::<3>();
+                            for (dst, &[a, b, c0]) in chunk.iter_mut().zip(c) {
+                                let v = (i32::from_le_bytes([0, a, b, c0]) >> 8) as f32
+                                    * (1.0 / 8_388_608.0);
+                                dst[0] += v * gl;
+                                dst[1] += v * gr;
+                            }
+                        }
+                        (Encoding::F32, 2) => {
+                            let (c, _) = src.as_chunks::<8>();
+                            for (dst, &[a0, b0, c0, d0, a1, b1, c1, d1]) in chunk.iter_mut().zip(c)
+                            {
+                                let l = f32::from_le_bytes([a0, b0, c0, d0]);
+                                let r = f32::from_le_bytes([a1, b1, c1, d1]);
+                                dst[0] += l * gl;
+                                dst[1] += r * gr;
+                            }
+                        }
+                        (Encoding::F32, 1) => {
+                            let (c, _) = src.as_chunks::<4>();
+                            for (dst, &b) in chunk.iter_mut().zip(c) {
+                                let v = f32::from_le_bytes(b);
+                                dst[0] += v * gl;
+                                dst[1] += v * gr;
+                            }
+                        }
+                        _ => return None,
+                    }
+                    rest = tail;
+                    pos += take as u64;
+                }
+                Some(Read::default())
+            }
+            Page::Blocks(bytes) => {
+                if p0 != p1 {
+                    return None;
+                }
+                const BLOCK: usize = ncw::SAMPLES_PER_BLOCK;
+                const BLOCK_SHIFT: u32 = BLOCK.trailing_zeros();
+                let offset = (first & mask) as usize;
+                let skip = offset & (BLOCK - 1);
+                if skip + out.len() > BLOCK {
+                    return None;
+                }
+                let packing = self.packing.as_ref()?;
+                let channels = usize::from(self.fmt.channels);
+                if !(1..=2).contains(&channels) {
+                    return None;
+                }
+                let index = (first >> BLOCK_SHIFT) as usize;
+                if decoded.sample != self.id.0 || decoded.index != index {
+                    decoded.sample = u32::MAX;
+                    let group = block(bytes, offset >> BLOCK_SHIFT)?;
+                    let frames = ncw::decode_group_fixed(
+                        group,
+                        &packing.header,
+                        packing.format,
+                        index,
+                        &mut decoded.values,
+                    )
+                    .ok()?;
+                    (decoded.sample, decoded.index, decoded.frames) = (self.id.0, index, frames);
+                }
+                if skip + out.len() > decoded.frames {
+                    return None;
+                }
+                let [left, right] = &decoded.values;
+                let left = left.get(skip..skip + out.len())?;
+                let right = right.get(skip..skip + out.len())?;
+                let scale = match (packing.encoding, packing.format) {
+                    (Encoding::I16, _) => 1.0 / 32_768.0,
+                    (Encoding::I24, _) => 1.0 / 8_388_608.0,
+                    (Encoding::F32, ncw::SampleFormat::Pcm) => {
+                        1.0 / 2f32.powi(i32::from(packing.header.bits_per_sample) - 1)
+                    }
+                    (Encoding::F32, ncw::SampleFormat::Float) => return None,
+                };
+                if channels == 1 {
+                    for (dst, &v) in out.iter_mut().zip(left) {
+                        let f = (v as f32) * scale;
+                        dst[0] += f * gl;
+                        dst[1] += f * gr;
+                    }
+                } else {
+                    for (dst, (&l, &r)) in out.iter_mut().zip(left.iter().zip(right)) {
+                        dst[0] += ((l as f32) * scale) * gl;
+                        dst[1] += ((r as f32) * scale) * gl;
+                    }
+                }
+                Some(Read::default())
+            }
+        }
+    }
+
+    /// [`Self::read_mixed`] reusing `decoded`, the last codec block this
+    /// reader decoded: the same samples, less decoding.
+    /// Audio thread: fuses single-page decode + diagonal stereo gain `(gl, gr)`
+    /// directly into `out` (`out[i] += [l * gl, r * gr]`) without an intermediate
+    /// scratch buffer. Returns `Some(Read)` when handled on the fast path, or
+    /// [`Self::read_mixed`] reusing `decoded`, the last codec block this
+    /// reader decoded: the same samples, less decoding.
+    #[inline]
     pub fn read_cached(
         &self,
         client: &StreamClient,
@@ -194,21 +470,44 @@ impl Sample {
         mut decoded: Option<&mut Decoded>,
     ) -> Read {
         let size = self.page_frames();
+        let mask = size - 1;
+        let offset0 = first & mask;
+        let n = out.len() as u64;
+        if n > 0 && first.saturating_add(n) <= self.frames && offset0 + n <= size {
+            let page = page_of(first, self.shift);
+            return if self.read_page(client, page, offset0 as usize, out, mix, decoded) {
+                Read::default()
+            } else {
+                std::hint::cold_path();
+                Read {
+                    missing: out.len() as u32,
+                }
+            };
+        }
         let mut read = Read::default();
         let mut pos = first;
         let mut rest = out;
         while !rest.is_empty() {
             if pos >= self.frames {
+                std::hint::cold_path();
                 rest.fill([0.0; 2]);
                 break;
             }
             let page = page_of(pos, self.shift);
-            let offset = (pos % size) as usize;
-            let len = (size - pos % size)
+            let offset_u64 = pos & mask;
+            let len = (size - offset_u64)
                 .min(self.frames - pos)
                 .min(rest.len() as u64) as usize;
             let (chunk, tail) = rest.split_at_mut(len);
-            if !self.read_page(client, page, offset, chunk, mix, decoded.as_deref_mut()) {
+            if !self.read_page(
+                client,
+                page,
+                offset_u64 as usize,
+                chunk,
+                mix,
+                decoded.as_deref_mut(),
+            ) {
+                std::hint::cold_path();
                 read.missing += len as u32;
             }
             rest = tail;
@@ -217,6 +516,7 @@ impl Sample {
         read
     }
 
+    #[inline]
     fn read_page(
         &self,
         client: &StreamClient,
@@ -250,12 +550,15 @@ impl Sample {
                 mix,
             );
         }
+        std::hint::cold_path();
         out.fill([0.0; 2]);
         false
     }
 
-    /// [`Self::read_page`] from a page of stored blocks: decodes each block
-    /// the read touches on the stack. Never allocates.
+    /// [`Self::read_page`] from a page of stored blocks. When `decoded` is
+    /// provided (always on the voice audio thread), avoids zero-initializing
+    /// a 4 KiB stack scratch buffer on every call.
+    #[inline]
     fn read_blocks(
         &self,
         bytes: &[u8],
@@ -263,87 +566,79 @@ impl Sample {
         offset: usize,
         out: &mut [[f32; 2]],
         mix: Option<&Mix>,
-        mut decoded: Option<&mut Decoded>,
+        decoded: Option<&mut Decoded>,
+    ) -> bool {
+        match decoded {
+            Some(d) => self.read_blocks_cached(bytes, page, offset, out, mix, d),
+            None => {
+                std::hint::cold_path();
+                self.read_blocks_uncached(bytes, page, offset, out, mix)
+            }
+        }
+    }
+
+    fn read_blocks_cached(
+        &self,
+        bytes: &[u8],
+        page: usize,
+        offset: usize,
+        out: &mut [[f32; 2]],
+        mix: Option<&Mix>,
+        d: &mut Decoded,
     ) -> bool {
         const BLOCK: usize = ncw::SAMPLES_PER_BLOCK;
-        let Some(packing) = self.source.packing() else {
+        const BLOCK_MASK: usize = BLOCK - 1;
+        const BLOCK_SHIFT: u32 = BLOCK.trailing_zeros();
+        let Some(packing) = self.packing.as_ref() else {
+            std::hint::cold_path();
             out.fill([0.0; 2]);
             return false;
         };
         let page_first = (page as u64) << self.shift;
-        let mut local = [[0i32; BLOCK]; 2];
+        let channels = usize::from(self.fmt.channels);
         let mut done = 0;
         while done < out.len() {
             let at = offset + done;
-            let index = ((page_first + at as u64) / BLOCK as u64) as usize;
-            let frames = match decoded.as_deref_mut() {
-                Some(d) => {
-                    if d.sample != self.id.0 || d.index != index {
-                        d.sample = u32::MAX;
-                        let group = block(bytes, at / BLOCK);
-                        let ok = group.and_then(|group| {
-                            ncw::decode_group_fixed(
-                                group,
-                                &packing.header,
-                                packing.format,
-                                index,
-                                &mut d.values,
-                            )
-                            .ok()
-                        });
-                        if let Some(frames) = ok {
-                            (d.sample, d.index, d.frames) = (self.id.0, index, frames);
-                        }
-                    }
-                    (d.sample == self.id.0).then_some(d.frames)
-                }
-                None => block(bytes, at / BLOCK).and_then(|group| {
+            let index = ((page_first + at as u64) >> BLOCK_SHIFT) as usize;
+            if d.sample != self.id.0 || d.index != index {
+                d.sample = u32::MAX;
+                let group = block(bytes, at >> BLOCK_SHIFT);
+                let ok = group.and_then(|group| {
                     ncw::decode_group_fixed(
                         group,
                         &packing.header,
                         packing.format,
                         index,
-                        &mut local,
+                        &mut d.values,
                     )
                     .ok()
-                }),
-            };
-            let values = decoded.as_deref().map_or(&local, |d| &d.values);
-            let skip = at % BLOCK;
+                });
+                if let Some(frames) = ok {
+                    (d.sample, d.index, d.frames) = (self.id.0, index, frames);
+                }
+            }
+            let skip = at & BLOCK_MASK;
             let n = (BLOCK - skip).min(out.len() - done);
             let Some(chunk) = out.get_mut(done..done + n) else {
                 break;
             };
-            let Some(frames) = frames else {
+            if d.sample != self.id.0 {
+                std::hint::cold_path();
                 chunk.fill([0.0; 2]);
                 return false;
-            };
-            let channels = usize::from(self.fmt.channels);
-            let [left, right] = values;
+            }
+            let frames = d.frames;
+            let [left, right] = &d.values;
             if skip + n <= frames
                 && (1..=2).contains(&channels)
                 && let (Some(left), Some(right)) =
                     (left.get(skip..skip + n), right.get(skip..skip + n))
             {
-                match (channels, mix) {
-                    (1, Some(mix)) => (chunk.iter_mut().zip(left))
-                        .for_each(|(o, &l)| *o = mixed([packing.value(l)], mix)),
-                    (1, None) => (chunk.iter_mut().zip(left))
-                        .for_each(|(o, &l)| *o = stereo([packing.value(l)])),
-                    (_, Some(mix)) => {
-                        (chunk.iter_mut().zip(left.iter().zip(right))).for_each(|(o, (&l, &r))| {
-                            *o = mixed([packing.value(l), packing.value(r)], mix)
-                        })
-                    }
-                    (_, None) => {
-                        (chunk.iter_mut().zip(left.iter().zip(right))).for_each(|(o, (&l, &r))| {
-                            *o = stereo([packing.value(l), packing.value(r)])
-                        })
-                    }
-                }
+                emit_ncw_fast(packing, channels, left, right, chunk, mix);
                 done += n;
                 continue;
             }
+            let values = &d.values;
             let value = |f: usize, c: usize| {
                 let v = values.get(c).and_then(|ch| ch.get(skip + f)).copied();
                 if skip + f < frames {
@@ -352,10 +647,28 @@ impl Sample {
                     0.0
                 }
             };
-            emit(usize::from(self.fmt.channels), value, chunk, mix);
+            emit(channels, value, chunk, mix);
             done += n;
         }
         true
+    }
+
+    #[cold]
+    fn read_blocks_uncached(
+        &self,
+        bytes: &[u8],
+        page: usize,
+        offset: usize,
+        out: &mut [[f32; 2]],
+        mix: Option<&Mix>,
+    ) -> bool {
+        let mut scratch = Decoded {
+            sample: u32::MAX,
+            index: usize::MAX,
+            frames: 0,
+            values: [[0i32; ncw::SAMPLES_PER_BLOCK]; 2],
+        };
+        self.read_blocks_cached(bytes, page, offset, out, mix, &mut scratch)
     }
 
     /// Audio thread: asks the store for the streamed pages covering
@@ -365,6 +678,7 @@ impl Sample {
     /// store reads the most urgent first. Pages already pinned, resident or
     /// requested cost one load each. A full request ring is counted and the
     /// page is asked for again on the next call.
+    #[inline]
     pub fn prefetch(
         &self,
         client: &StreamClient,
@@ -374,28 +688,40 @@ impl Sample {
         step: f64,
         descending: bool,
     ) {
+        if self.all_pinned {
+            return;
+        }
         let end = first.saturating_add(frames).min(self.frames);
         if first >= end {
             return;
         }
-        for page in page_of(first, self.shift)..=page_of(end - 1, self.shift) {
-            let due = page_due(page, self.shift, first..end, due, step, descending);
-            if (self.pinned.get(page)).is_some_and(|p| p.get().is_some()) {
+        let p0 = page_of(first, self.shift);
+        let p1 = page_of(end - 1, self.shift);
+        for page in p0..=p1 {
+            if self.pinned.get(page).is_some_and(|p| p.get().is_some()) {
                 continue;
             }
             let Some(entry) = self.streamed.get(page) else {
                 continue;
             };
+            // Fast read-only check avoids atomic RMW cache-line bouncing on
+            // already-resident or already-requested pages.
+            if entry.load(Ordering::Relaxed) != ABSENT {
+                continue;
+            }
+            std::hint::cold_path();
             if entry
                 .compare_exchange(ABSENT, REQUESTED, Ordering::Relaxed, Ordering::Relaxed)
                 .is_err()
             {
                 continue;
             }
+            let inv_step = 1.0 / step.max(1e-3);
+            let page_due_at = page_due_inv(page, self.shift, first..end, due, inv_step, descending);
             if !client.push(Request {
                 sample: self.id,
                 page: page as u32,
-                due,
+                due: page_due_at,
             }) {
                 entry.store(ABSENT, Ordering::Relaxed);
             }
@@ -403,15 +729,13 @@ impl Sample {
     }
 }
 
-/// When a voice reading `run` (from its start, or its end when
-/// `descending`, at sample time `due`, `step` source frames per output frame)
-/// first needs `page`.
-fn page_due(
+#[inline]
+fn page_due_inv(
     page: usize,
     shift: u32,
     run: Range<u64>,
     due: u64,
-    step: f64,
+    inv_step: f64,
     descending: bool,
 ) -> u64 {
     let lo = ((page as u64) << shift).max(run.start);
@@ -421,9 +745,25 @@ fn page_due(
     } else {
         lo.saturating_sub(run.start)
     };
-    due.saturating_add((lead as f64 / step.max(1e-3)) as u64)
+    due.saturating_add((lead as f64 * inv_step) as u64)
 }
 
+/// When a voice reading `run` (from its start, or its end when
+/// `descending`, at sample time `due`, `step` source frames per output frame)
+/// first needs `page`.
+#[cfg(test)]
+fn page_due(
+    page: usize,
+    shift: u32,
+    run: Range<u64>,
+    due: u64,
+    step: f64,
+    descending: bool,
+) -> u64 {
+    page_due_inv(page, shift, run, due, 1.0 / step.max(1e-3), descending)
+}
+
+#[inline(always)]
 pub(crate) fn page_of(frame: u64, shift: u32) -> usize {
     (frame >> shift) as usize
 }

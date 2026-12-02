@@ -18,7 +18,8 @@
 
 use std::borrow::Cow;
 
-use kontra_dsp_core::{Biquad, Biquad32, Halfband, Section, Sections, Stage};
+use kontra_dsp_core::simd::drive::Halfband2x;
+use kontra_dsp_core::{Biquad, Biquad32, Section, Sections, Stage};
 
 /// A transfer curve and its amount.
 #[derive(Clone, Debug, PartialEq)]
@@ -136,6 +137,7 @@ enum Prepared {
 }
 
 /// `points` (evenly over 0..=1) at `at` spans in, held at the last.
+#[inline(always)]
 fn read(points: &[f32], at: f32) -> f32 {
     let at = at.min(points.len().saturating_sub(1) as f32);
     let i = at as usize;
@@ -203,6 +205,7 @@ impl Prepared {
         }
     }
 
+    #[inline(always)]
     fn apply(&self, x: f32) -> f32 {
         match self {
             Self::Identity => x,
@@ -429,7 +432,7 @@ impl Outer {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Core {
     curve: Prepared,
-    halfband: Halfband,
+    halfband: Halfband2x,
     inner: [Biquad32; INNER],
     /// Sections before the curve, then after it.
     counts: [u8; 2],
@@ -450,7 +453,7 @@ impl Core {
         let post = fill(rest, staged(Stage::Post));
         Self {
             curve: Prepared::new(curve),
-            halfband: Halfband::new(rate),
+            halfband: Halfband2x::new(rate),
             inner,
             counts: [pre, post],
         }
@@ -475,42 +478,90 @@ impl Core {
                 Prepared::Identity => {
                     self.halfband.process(io, |f| f);
                 }
-                Prepared::Clip { amount } if amount >= 1.0 => {
-                    self.halfband.process(io, |[l, r]| {
-                        let ml = (amount * l).abs().min(1.0);
-                        let mr = (amount * r).abs().min(1.0);
-                        [
-                            (2.0 * ml - ml * ml).copysign(l),
-                            (2.0 * mr - mr * mr).copysign(r),
-                        ]
-                    });
-                }
                 Prepared::Clip { amount } => {
-                    let dry = 1.0 - amount;
-                    self.halfband.process(io, |[l, r]| {
-                        let ml = l.abs().min(1.0);
-                        let mr = r.abs().min(1.0);
-                        let bl = (2.0 * ml - ml * ml).copysign(l);
-                        let br = (2.0 * mr - mr * mr).copysign(r);
-                        [dry * l + amount * bl, dry * r + amount * br]
-                    });
+                    self.halfband.process_clip(io, amount);
                 }
                 Prepared::Expand { q } => {
                     let inv = 1.0 / (1.0 + q);
-                    self.halfband
-                        .process(io, |[l, r]| [(l * l + q) * l * inv, (r * r + q) * r * inv]);
-                }
-                Prepared::Tanh(d) => {
                     self.halfband.process(io, |[l, r]| {
                         [
-                            kontra_dsp_core::math::fast_tanh_f32(d * l),
-                            kontra_dsp_core::math::fast_tanh_f32(d * r),
+                            l.algebraic_mul(l)
+                                .algebraic_add(q)
+                                .algebraic_mul(l)
+                                .algebraic_mul(inv),
+                            r.algebraic_mul(r)
+                                .algebraic_add(q)
+                                .algebraic_mul(r)
+                                .algebraic_mul(inv),
                         ]
                     });
                 }
+                Prepared::Tanh(d) => {
+                    self.halfband.process_tanh(io, d);
+                }
                 Prepared::Saturate(d2) => {
                     self.halfband.process(io, |[l, r]| {
-                        [l / (1.0 + d2 * l * l).sqrt(), r / (1.0 + d2 * r * r).sqrt()]
+                        [
+                            l / (1.0f32.algebraic_add(d2.algebraic_mul(l.algebraic_mul(l)))).sqrt(),
+                            r / (1.0f32.algebraic_add(d2.algebraic_mul(r.algebraic_mul(r)))).sqrt(),
+                        ]
+                    });
+                }
+                Prepared::Table {
+                    scale,
+                    makeup,
+                    ref points,
+                } => {
+                    let pts = points.as_ref();
+                    self.halfband.process(io, |[l, r]| {
+                        [
+                            read(pts, scale.algebraic_mul(l.abs()))
+                                .copysign(l)
+                                .algebraic_mul(makeup),
+                            read(pts, scale.algebraic_mul(r.abs()))
+                                .copysign(r)
+                                .algebraic_mul(makeup),
+                        ]
+                    });
+                }
+                Prepared::Blend {
+                    scale,
+                    inverse,
+                    ref rows,
+                    t,
+                } => {
+                    let (lower, upper) = rows.split_at(rows.len() / 2);
+                    self.halfband.process(io, |[l, r]| {
+                        let atl = scale.algebraic_mul(l.abs());
+                        let al = read(lower, atl);
+                        let yl = (read(upper, atl).algebraic_sub(al))
+                            .algebraic_mul(t)
+                            .algebraic_add(al)
+                            .copysign(l)
+                            .algebraic_mul(inverse);
+                        let atr = scale.algebraic_mul(r.abs());
+                        let ar = read(lower, atr);
+                        let yr = (read(upper, atr).algebraic_sub(ar))
+                            .algebraic_mul(t)
+                            .algebraic_add(ar)
+                            .copysign(r)
+                            .algebraic_mul(inverse);
+                        [yl, yr]
+                    });
+                }
+                Prepared::AsymBlend { ref rows, t } => {
+                    let half = rows.len() / 2;
+                    let (lower, upper) = rows.split_at(half);
+                    let half_scale = 0.5 * half.saturating_sub(1) as f32;
+                    self.halfband.process(io, |[l, r]| {
+                        let atl = (l.clamp(-1.0, 1.0) + 1.0) * half_scale;
+                        let al = read(lower, atl);
+                        let atr = (r.clamp(-1.0, 1.0) + 1.0) * half_scale;
+                        let ar = read(lower, atr);
+                        [
+                            al.algebraic_add((read(upper, atl).algebraic_sub(al)).algebraic_mul(t)),
+                            ar.algebraic_add((read(upper, atr).algebraic_sub(ar)).algebraic_mul(t)),
+                        ]
                     });
                 }
                 _ => {

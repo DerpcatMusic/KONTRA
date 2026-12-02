@@ -14,11 +14,7 @@ pub(crate) use kontra_racks::rack::{Live, Rack};
 struct PreparedGroupRacks {
     mutated: Vec<(usize, Vec<Option<ir::Effect>>)>,
     voice_units: Box<[Arc<[crate::voice_rack::Unit]>]>,
-    group_split: Box<[Option<usize>]>,
-    chains: Vec<crate::filters::Chain>,
-    group_chain: Box<[Option<u16>]>,
-    group_private: Box<[Option<u16>]>,
-    group_moved: Box<[bool]>,
+    built: crate::filters::BuiltChains,
     voice_racks: Vec<Vec<crate::voice_rack::Unit>>,
     voice_comb_lines: Vec<Vec<[f32; 2]>>,
     most_units: usize,
@@ -38,6 +34,7 @@ pub struct PreparedRacks {
     groups: Option<PreparedGroupRacks>,
     knobs: Option<Vec<(ir::RackAt, u8, kontra_behaviour::Positions)>>,
     dirty_knobs: Vec<ir::RackAt>,
+    route: Option<Box<crate::buses::Reroute>>,
 }
 
 impl PreparedRacks {
@@ -55,21 +52,20 @@ impl PreparedRacks {
         let impulses = Responses(&plan.impulses, &[]);
         let mut dirty_knobs = Vec::new();
 
-        let prog_rack = if program {
+        let prog_rack = program.then(|| {
             dirty_knobs.push(ir::RackAt::Inserts);
-            Some(Rack::new(&plan.inserts, rate, &plan.impulses))
-        } else {
-            None
-        };
+            Rack::new(&plan.inserts, rate, &plan.impulses)
+        });
 
         let mut bus_racks = Vec::new();
         for &b in dirty_buses {
-            if bus_racks.iter().any(|(idx, _)| *idx == b) {
-                continue;
-            }
-            if let Some(bus) = plan.buses.get(b) {
-                if let Some(bus_slot) = b.checked_sub(1).and_then(|v| u8::try_from(v).ok()) {
-                    dirty_knobs.push(ir::RackAt::Bus(bus_slot));
+            if !bus_racks.iter().any(|(idx, _)| *idx == b)
+                && let Some(bus) = plan.buses.get(b)
+            {
+                match b.checked_sub(1).map(u8::try_from) {
+                    None => dirty_knobs.push(ir::RackAt::MainBus),
+                    Some(Ok(bus_slot)) => dirty_knobs.push(ir::RackAt::Bus(bus_slot)),
+                    Some(Err(_)) => {}
                 }
                 let rack = Rack::routed(&bus.inserts, rate, impulses, &bus.mods, &bus.blends)
                     .with_lfos(&bus.lfos);
@@ -77,80 +73,67 @@ impl PreparedRacks {
             }
         }
 
-        let groups = if dirty_groups.is_empty() {
-            None
-        } else {
-            let mut mutated = Vec::new();
-            for &g in dirty_groups {
-                if mutated.iter().any(|(idx, _)| *idx == g) {
-                    continue;
+        let mut mutated = Vec::new();
+        for &g in dirty_groups {
+            if !mutated.iter().any(|(idx, _)| *idx == g)
+                && let Some(group) = plan.groups.get(g)
+            {
+                if let Ok(gid) = u32::try_from(g) {
+                    dirty_knobs.push(ir::RackAt::Group(gid));
                 }
-                if let Some(group) = plan.groups.get(g) {
-                    if let Ok(gid) = u32::try_from(g) {
-                        dirty_knobs.push(ir::RackAt::Group(gid));
-                    }
-                    mutated.push((g, group.inserts.clone()));
-                }
+                mutated.push((g, group.inserts.clone()));
             }
-            if mutated.is_empty() {
-                None
-            } else {
-                let voice_units: Box<[Arc<[crate::voice_rack::Unit]>]> = plan
-                    .groups
+        }
+        let groups = (!mutated.is_empty()).then(|| {
+            let voice_units: Box<[Arc<[crate::voice_rack::Unit]>]> = plan
+                .groups
+                .iter()
+                .map(|g| crate::voice_rack::template(g, rate))
+                .collect();
+            let has_graph = plan.graph.as_ref().is_some_and(|g| {
+                g.nodes
                     .iter()
-                    .map(|g| crate::voice_rack::template(g, rate))
-                    .collect();
-                let has_graph = plan.graph.as_ref().is_some_and(|g| {
-                    g.nodes
-                        .iter()
-                        .any(|n| matches!(n.kind, ir::GraphNodeKind::GroupInput { .. }))
-                });
-                let built = crate::filters::build_chains_for(
-                    &plan.groups,
-                    &voice_units,
-                    &plan.impulses,
-                    plan.buses.len(),
-                    has_graph,
-                    rate,
-                );
-                let most_units = voice_units.iter().map(|u| u.len()).max().unwrap_or(0);
-                let comb_frames = voice_units
-                    .iter()
-                    .map(|u| crate::voice_rack::combs(u))
-                    .max()
-                    .unwrap_or(0)
-                    * crate::voice_rack::comb_line(rate);
-                let pool = 2 * plan.voices + 1;
-                let voice_racks = if most_units > 0 {
-                    (0..pool).map(|_| Vec::with_capacity(most_units)).collect()
-                } else {
-                    Vec::new()
-                };
-                let voice_comb_lines = if comb_frames > 0 {
-                    (0..pool).map(|_| vec![[0.0; 2]; comb_frames]).collect()
-                } else {
-                    Vec::new()
-                };
-                Some(PreparedGroupRacks {
-                    mutated,
-                    voice_units,
-                    group_split: built.group_split,
-                    chains: built.chains,
-                    group_chain: built.group_chain,
-                    group_private: built.group_private,
-                    group_moved: built.group_moved,
-                    voice_racks,
-                    voice_comb_lines,
-                    most_units,
-                    comb_frames,
-                })
+                    .any(|n| matches!(n.kind, ir::GraphNodeKind::GroupInput { .. }))
+            });
+            let built = crate::filters::build_chains_for(
+                &plan.groups,
+                &voice_units,
+                &plan.impulses,
+                plan.buses.len(),
+                has_graph,
+                rate,
+            );
+            let most_units = voice_units.iter().map(|u| u.len()).max().unwrap_or(0);
+            let comb_frames = voice_units
+                .iter()
+                .map(|u| crate::voice_rack::combs(u))
+                .max()
+                .unwrap_or(0)
+                * crate::voice_rack::comb_line(rate);
+            let pool = 2 * plan.voices + 1;
+            let voice_racks = (0..if most_units > 0 { pool } else { 0 })
+                .map(|_| Vec::with_capacity(most_units))
+                .collect();
+            let voice_comb_lines = (0..if comb_frames > 0 { pool } else { 0 })
+                .map(|_| vec![[0.0; 2]; comb_frames])
+                .collect();
+            PreparedGroupRacks {
+                mutated,
+                voice_units,
+                built,
+                voice_racks,
+                voice_comb_lines,
+                most_units,
+                comb_frames,
             }
-        };
+        });
 
         let mut knobs = Vec::with_capacity(plan.slot_models.len() + crate::fx_types::REQUESTS * 2);
-        for (at, slot, model) in &plan.slot_models {
-            knobs.push((*at, *slot, kontra_behaviour::positions(model)));
-        }
+        knobs.extend(
+            plan.slot_models
+                .iter()
+                .map(|(at, slot, model)| (*at, *slot, kontra_behaviour::positions(model))),
+        );
 
         Self {
             program: prog_rack,
@@ -158,13 +141,25 @@ impl PreparedRacks {
             groups,
             knobs: Some(knobs),
             dirty_knobs,
+            route: None,
         }
+    }
+
+    /// Also moves plan bus `bus` to the stem `plan` gives it: the graph
+    /// `plan`'s buses lower to, at `rate`. Not real-time.
+    #[must_use]
+    pub fn route(mut self, plan: &Plan, rate: u32, bus: usize) -> Self {
+        self.route = Some(crate::buses::Reroute::new(plan, rate, bus));
+        self
     }
 
     /// Whether any rack or chain update is carried.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.program.is_none() && self.buses.is_empty() && self.groups.is_none()
+        self.program.is_none()
+            && self.buses.is_empty()
+            && self.groups.is_none()
+            && self.route.is_none()
     }
 }
 
@@ -173,6 +168,14 @@ impl Engine {
     /// zero allocations on the audio thread. Replaced processors and buffers
     /// swap back into `racks` to be dropped on the control thread.
     pub fn swap_racks(&mut self, racks: &mut PreparedRacks) {
+        if racks.route.is_some() {
+            crate::buses::Reroute::take(
+                &mut self.reroute,
+                &mut racks.route,
+                &mut self.buses,
+                self.rate,
+            );
+        }
         if let Some(prog) = &mut racks.program {
             std::mem::swap(&mut self.rack, prog);
         }
@@ -188,11 +191,11 @@ impl Engine {
                 }
             }
             std::mem::swap(&mut self.voice_units, &mut g.voice_units);
-            std::mem::swap(&mut self.group_split, &mut g.group_split);
-            std::mem::swap(&mut self.chains, &mut g.chains);
-            std::mem::swap(&mut self.group_chain, &mut g.group_chain);
-            std::mem::swap(&mut self.group_private, &mut g.group_private);
-            std::mem::swap(&mut self.group_moved, &mut g.group_moved);
+            std::mem::swap(&mut self.group_split, &mut g.built.group_split);
+            std::mem::swap(&mut self.chains, &mut g.built.chains);
+            std::mem::swap(&mut self.group_chain, &mut g.built.group_chain);
+            std::mem::swap(&mut self.group_private, &mut g.built.group_private);
+            std::mem::swap(&mut self.group_moved, &mut g.built.group_moved);
 
             // Preserve any prior live edits on groups not in `g.mutated` by
             // flagging them for `follow_groups` on the next span.
@@ -211,10 +214,7 @@ impl Engine {
             }
 
             // Grow per-voice scratch capacity using pre-allocated buffers when needed.
-            for i in 0..self.voices.len() {
-                let Some(slot) = self.voices.get_mut(i) else {
-                    continue;
-                };
+            for (i, slot) in self.voices.iter_mut().enumerate() {
                 if g.most_units > slot.rack.capacity()
                     && let Some(buf) = g.voice_racks.get_mut(i)
                 {
@@ -236,7 +236,8 @@ impl Engine {
             // Re-sync currently sounding voices in mutated groups so live notes
             // immediately run the updated per-voice effect chain.
             let plan = Arc::clone(&self.plan);
-            for i in 0..self.voices.len() {
+            let live_end = self.live_end.min(self.voices.len());
+            for i in 0..live_end {
                 let active_in_mutated = self
                     .voices
                     .get(i)
@@ -391,22 +392,27 @@ impl Engine {
             }
         }
         graph.clear(len);
-        if graph.has_group_inputs() {
-            for (gi, gmix) in self.group_mix.iter().enumerate() {
-                if let Some(slice) = gmix.get(..len) {
+        let has_group_inputs = graph.has_group_inputs();
+        if has_group_inputs {
+            for &gi in &self.dirty_groups {
+                if let Some(slice) = self.group_mix.get(gi).and_then(|m| m.get(..len)) {
                     graph.add_group_audio(u16::try_from(gi).unwrap_or(u16::MAX), slice);
                 }
             }
             if self.graph_redirected {
-                for (bi, bus) in self.buses.iter().enumerate() {
-                    if let Some(slice) = bus.mix.get(..len) {
+                for &bi in &self.dirty_buses {
+                    if let Some(slice) = self.buses.get(bi).and_then(|b| b.mix.get(..len)) {
                         graph.add_bus_audio(bi, slice);
                     }
                 }
             }
         }
-        for tap in &mut self.taps {
-            tap.fill([0.0; 2]);
+        for (tap, send) in self.taps.iter_mut().zip(self.sends.iter()) {
+            if send.active()
+                && let Some(slice) = tap.get_mut(..len)
+            {
+                slice.fill([0.0; 2]);
+            }
         }
         let live = Live {
             behaviour: &self.behaviour,
@@ -424,6 +430,19 @@ impl Engine {
         if let Some(active) = stems.get_mut(..count) {
             graph.process(len, self.tempo, Some(buses), active);
         }
+        // In bus-graph mode, `bus::run` may write into buses with active racks
+        // or incoming bus sends; mark them dirty so the next span clears them.
+        if !has_group_inputs {
+            let (dl, db) = (&mut self.bus_dirty_len, &mut self.dirty_buses);
+            for (bi, bus) in self.buses.iter().enumerate() {
+                if bus.rack.active() {
+                    crate::filters::mark_dirty(dl, db, bi, len);
+                }
+                for send in bus.sends.iter().filter(|s| s.bus > bi) {
+                    crate::filters::mark_dirty(dl, db, send.bus, len);
+                }
+            }
+        }
         if let Some(main_span) = stems.first_mut() {
             if self.rack.active() || self.sends.iter().any(Rack::active) || self.main.active() {
                 let tempo = self.tempo;
@@ -431,10 +450,7 @@ impl Engine {
                 for (send, tap) in self.sends.iter_mut().zip(self.taps.iter_mut()) {
                     if let Some(tap) = tap.get_mut(..len).filter(|_| send.active()) {
                         send.process(tap, &mut [], tempo);
-                        for (o, t) in main_span.iter_mut().zip(tap.iter()) {
-                            o[0] += t[0];
-                            o[1] += t[1];
-                        }
+                        kontra_dsp::core::simd::mix_scaled_stereo(main_span, tap, 1.0, 1.0);
                     }
                 }
                 self.main.process(main_span, &mut [], tempo);

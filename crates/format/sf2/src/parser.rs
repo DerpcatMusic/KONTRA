@@ -71,8 +71,7 @@ pub(crate) struct Modulator {
     pub transform: u16,
 }
 
-/// `pgen`/`igen`, 4 bytes: the amount as stored (a signed word, an unsigned
-/// word or a low/high byte range, by generator).
+/// `pgen`/`igen`, 4 bytes: the amount as stored (signed/unsigned word or byte range).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Generator {
     pub oper: u16,
@@ -86,8 +85,7 @@ pub(crate) struct InstrumentHeader {
     pub bag: u16,
 }
 
-/// `shdr`, 46 bytes. Positions are sample words from the start of `smpl`;
-/// `end` and `loop_end` are the first words after the sample and the loop.
+/// `shdr`, 46 bytes. Positions are sample words from the start of `smpl`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SampleHeader {
     pub name: String,
@@ -134,62 +132,80 @@ pub(crate) fn parse<R: Read + Seek>(r: &mut R, path: &Path) -> Result<SoundFont,
     let (mut info, mut sdta, mut pdta) = (None, None, None);
     let mut pos = 12;
     while pos + 8 <= end {
-        let header = read_at(r, pos, 8).map_err(io)?;
-        let len = u64::from(u32_at(&header, 4));
-        let body = pos + 8;
-        let next = body + len;
-        if next > end {
-            return Err(malformed(
-                "RIFF",
-                format!("chunk {} at byte {pos} runs past the end", fourcc(&header)),
-            ));
-        }
-        if header.get(..4) == Some(b"LIST".as_slice()) && len >= 4 {
-            let kind = read_at(r, body, 4).map_err(io)?;
+        let (id, span) = next_file_chunk(r, &mut pos, end, "RIFF", path)?;
+        if &id == b"LIST" && span.len >= 4 {
+            let kind = read_at(r, span.offset, 4).map_err(io)?;
             match kind.as_slice() {
-                b"INFO" => info = Some(read_at(r, body + 4, len - 4).map_err(io)?),
-                b"sdta" => sdta = Some(sample_data(r, body + 4, next, path)?),
-                b"pdta" => pdta = Some(read_at(r, body + 4, len - 4).map_err(io)?),
+                b"INFO" => info = Some(read_at(r, span.offset + 4, span.len - 4).map_err(io)?),
+                b"sdta" => {
+                    sdta = Some(sample_data(
+                        r,
+                        span.offset + 4,
+                        span.offset + span.len,
+                        path,
+                    )?)
+                }
+                b"pdta" => pdta = Some(read_at(r, span.offset + 4, span.len - 4).map_err(io)?),
                 _ => {}
             }
         }
-        pos = next + (len & 1);
     }
-    let (name, version) = info.as_deref().map_or_else(
-        || Ok((String::new(), (2, 1))),
-        |info| -> Result<_, Error> { read_info(info) },
-    )?;
+    let (name, version) = info
+        .as_deref()
+        .map_or_else(|| Ok((String::new(), (2, 1))), read_info)?;
     let (smpl, sm24) = sdta.unwrap_or((None, None));
     let pdta = pdta.ok_or_else(|| malformed("RIFF", "no pdta list"))?;
     let chunks = sub_chunks(&pdta, "pdta")?;
     let find = |name: &'static str| {
-        (chunks.iter())
+        chunks
+            .iter()
             .find(|(id, _)| id.as_slice() == name.as_bytes())
             .map(|(_, data)| *data)
             .ok_or_else(|| malformed("pdta", format!("no {name} chunk")))
     };
+    macro_rules! read_chunk {
+        ($name:literal, $size:literal, $f:expr) => {
+            records(find($name)?, $size, $name, $f)?
+        };
+    }
+    let read_bag = |b: &[u8]| Bag {
+        generator: u16_at(b, 0),
+        modulator: u16_at(b, 2),
+    };
+    let read_mod = |b: &[u8]| Modulator {
+        source: u16_at(b, 0),
+        destination: u16_at(b, 2),
+        amount: i16::from_le_bytes(at_n(b, 4)),
+        amount_source: u16_at(b, 6),
+        transform: u16_at(b, 8),
+    };
+    let read_gen = |b: &[u8]| Generator {
+        oper: u16_at(b, 0),
+        amount: u16_at(b, 2),
+    };
+
     Ok(SoundFont {
         name,
         version,
         smpl,
         sm24,
-        presets: records(find("phdr")?, 38, "phdr", |b| PresetHeader {
+        presets: read_chunk!("phdr", 38, |b| PresetHeader {
             name: name_of(b),
             program: u16_at(b, 20),
             bank: u16_at(b, 22),
             bag: u16_at(b, 24),
-        })?,
-        pbag: records(find("pbag")?, 4, "pbag", bag)?,
-        pmod: records(find("pmod")?, 10, "pmod", modulator)?,
-        pgen: records(find("pgen")?, 4, "pgen", generator)?,
-        inst: records(find("inst")?, 22, "inst", |b| InstrumentHeader {
+        }),
+        pbag: read_chunk!("pbag", 4, read_bag),
+        pmod: read_chunk!("pmod", 10, read_mod),
+        pgen: read_chunk!("pgen", 4, read_gen),
+        inst: read_chunk!("inst", 22, |b| InstrumentHeader {
             name: name_of(b),
             bag: u16_at(b, 20),
-        })?,
-        ibag: records(find("ibag")?, 4, "ibag", bag)?,
-        imod: records(find("imod")?, 10, "imod", modulator)?,
-        igen: records(find("igen")?, 4, "igen", generator)?,
-        samples: records(find("shdr")?, 46, "shdr", |b| SampleHeader {
+        }),
+        ibag: read_chunk!("ibag", 4, read_bag),
+        imod: read_chunk!("imod", 10, read_mod),
+        igen: read_chunk!("igen", 4, read_gen),
+        samples: read_chunk!("shdr", 46, |b| SampleHeader {
             name: name_of(b),
             start: u32_at(b, 20),
             end: u32_at(b, 24),
@@ -200,13 +216,11 @@ pub(crate) fn parse<R: Read + Seek>(r: &mut R, path: &Path) -> Result<SoundFont,
             pitch_correction: i8::from_le_bytes([b.get(41).copied().unwrap_or(0)]),
             link: u16_at(b, 42),
             kind: u16_at(b, 44),
-        })?,
+        }),
     })
 }
 
-/// The zones of a preset or instrument whose bags run `first..last`: each
-/// bag's generators and modulators run to the next bag's. `what` names the
-/// bag list in errors.
+/// The zones of a preset or instrument whose bags run `first..last`.
 pub(crate) fn zones<'a>(
     (first, last): (u16, u16),
     bags: &[Bag],
@@ -253,6 +267,32 @@ pub(crate) fn zones<'a>(
         .collect()
 }
 
+/// Reads one RIFF chunk header at `*pos`, validates bounds against `end`, and advances `*pos`.
+fn next_file_chunk<R: Read + Seek>(
+    r: &mut R,
+    pos: &mut u64,
+    end: u64,
+    scope: &'static str,
+    path: &Path,
+) -> Result<([u8; 4], Span), Error> {
+    let start = *pos;
+    let header = read_at(r, start, 8).map_err(|source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let id: [u8; 4] = at_n(&header, 0);
+    let len = u64::from(u32_at(&header, 4));
+    let offset = start + 8;
+    if len > end - offset {
+        return Err(malformed(
+            scope,
+            format!("chunk {} at byte {start} runs past the end", fourcc(&id)),
+        ));
+    }
+    *pos = offset + len + (len & 1);
+    Ok((id, Span { offset, len }))
+}
+
 /// The `smpl` and `sm24` sub-chunks of the `sdta` list at `pos..end`.
 fn sample_data<R: Read + Seek>(
     r: &mut R,
@@ -262,33 +302,19 @@ fn sample_data<R: Read + Seek>(
 ) -> Result<(Option<Span>, Option<Span>), Error> {
     let (mut smpl, mut sm24) = (None, None);
     while pos + 8 <= end {
-        let header = read_at(r, pos, 8).map_err(|source| Error::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let len = u64::from(u32_at(&header, 4));
-        let offset = pos + 8;
-        if len > end - offset {
-            return Err(malformed(
-                "sdta",
-                format!("chunk {} at byte {pos} runs past the end", fourcc(&header)),
-            ));
-        }
-        let span = Span { offset, len };
-        match header.get(..4) {
-            Some(b"smpl") => smpl = Some(span),
-            Some(b"sm24") => sm24 = Some(span),
+        let (id, span) = next_file_chunk(r, &mut pos, end, "sdta", path)?;
+        match &id {
+            b"smpl" => smpl = Some(span),
+            b"sm24" => sm24 = Some(span),
             _ => {}
         }
-        pos += 8 + len + (len & 1);
     }
     Ok((smpl, sm24))
 }
 
 /// The bank name (`INAM`) and version (`ifil`), each optional.
 fn read_info(info: &[u8]) -> Result<(String, (u16, u16)), Error> {
-    let mut name = String::new();
-    let mut version = (2, 1);
+    let (mut name, mut version) = (String::new(), (2, 1));
     for (id, data) in sub_chunks(info, "INFO")? {
         match &id {
             b"INAM" => name = text(data),
@@ -344,30 +370,6 @@ fn records<T>(
         return Err(malformed(chunk, "no terminal record"));
     }
     Ok(data.chunks_exact(size).map(read).collect())
-}
-
-fn bag(b: &[u8]) -> Bag {
-    Bag {
-        generator: u16_at(b, 0),
-        modulator: u16_at(b, 2),
-    }
-}
-
-fn modulator(b: &[u8]) -> Modulator {
-    Modulator {
-        source: u16_at(b, 0),
-        destination: u16_at(b, 2),
-        amount: i16::from_le_bytes(at_n(b, 4)),
-        amount_source: u16_at(b, 6),
-        transform: u16_at(b, 8),
-    }
-}
-
-fn generator(b: &[u8]) -> Generator {
-    Generator {
-        oper: u16_at(b, 0),
-        amount: u16_at(b, 2),
-    }
 }
 
 /// A record's 20-byte name, up to its first NUL.

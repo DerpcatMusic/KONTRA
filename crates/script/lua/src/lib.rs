@@ -45,10 +45,6 @@ const WIDGETS: &str = include_str!("widgets.lua");
 /// Luau heap per script while it loads; after, three times what the load
 /// left, room for the 200% GC goal and a cycle's garbage. UVI has no cap
 /// (its Lua pool adds 1 MB regions until the system refuses one).
-/// Augmented Orchestra's scripts, once they see their modulation
-/// connections, build about 88 MB (V Strings Pizzicato 2: 61 MB without
-/// them), so a 128 MB cap ran out mid-session (Antartide). ponytail: a
-/// runaway guard, not a GC budget.
 const MEMORY: usize = 128 << 20;
 /// Free arena kept after a load for its callbacks: at least this, or half
 /// the heap the load built (spikes/luau-alloc-mlua.md, "Per-script arena rule").
@@ -57,8 +53,7 @@ const HEADROOM: usize = 8 << 20;
 /// it is stopped: a runaway loop must not hold the audio thread.
 const CHECKPOINTS: u32 = 10_000_000;
 /// How long one editor run may hold the audio thread before it yields to the
-/// next block: 0.5 ms, 19% of a 128-frame block at 48 kHz. Kontakt and UVI
-/// defer long UI work the same way: the rest runs a slice per block.
+/// next block: 0.5 ms, 19% of a 128-frame block at 48 kHz.
 const SLICE: std::time::Duration = std::time::Duration::from_micros(500);
 /// The least a run gets whatever the block has left: it must get somewhere.
 const MIN_SLICE: std::time::Duration = std::time::Duration::from_micros(100);
@@ -72,10 +67,7 @@ thread_local! {
 }
 
 /// What a callback the editor started (a widget moved by a user, a route or a
-/// restore) and what it spawns may take: UVI runs these off its audio
-/// thread, and VWinds' flute style switch walks every keygroup of the
-/// program (about 40 million checkpoints). A musical callback starts its
-/// count that far in, so its limit stays [`CHECKPOINTS`].
+/// restore) and what it spawns may take.
 const UI_CHECKPOINTS: u32 = 400_000_000;
 /// Loading and restoring widgets runs off the audio thread and can traverse
 /// large instrument trees; it is bounded independently of callbacks.
@@ -172,7 +164,8 @@ pub fn compile(
         .globals()
         .get::<Table>("__controls")
         .map(|t| {
-            (t.sequence_values::<Table>().flatten())
+            t.sequence_values::<Table>()
+                .flatten()
                 .map(|c| c.get::<String>("name").unwrap_or_default())
                 .collect()
         })
@@ -377,12 +370,9 @@ impl Compiled {
 /// host-connected script VM.
 fn register_runtime(lua: &Lua, rt: &Arc<RuntimeChannel>) -> mlua::Result<()> {
     fn value_text(v: &Value) -> Option<Text> {
-        let Value::String(s) = v else {
-            return None;
-        };
+        let Value::String(s) = v else { return None };
         let bytes = s.as_bytes();
-        let text = std::str::from_utf8(&bytes).ok()?;
-        Some(Text::from_str_cut(text).0)
+        Some(Text::from_str_cut(std::str::from_utf8(&bytes).ok()?).0)
     }
     fn opt_bool(v: &Value) -> Option<bool> {
         match *v {
@@ -392,215 +382,191 @@ fn register_runtime(lua: &Lua, rt: &Arc<RuntimeChannel>) -> mlua::Result<()> {
             _ => None,
         }
     }
+    let opt_u64 = |v: Option<f64>| v.map(|x| x.max(0.0) as u64);
+    fn push_with_id(rt: &RuntimeChannel, f: impl FnOnce(u32) -> RuntimeRequest) -> u32 {
+        let id = rt.alloc_id();
+        if rt.push_request(f(id)) { id } else { 0 }
+    }
     let g = lua.globals();
-    {
-        let rt = Arc::clone(rt);
-        g.set(
-            "__runtime_connected",
-            lua.create_function(move |_, ()| Ok(rt.is_connected()))?,
-        )?;
+    macro_rules! bind_rt {
+        ($name:literal, $ty:ty, |$rt:ident, $args:pat_param| $body:expr) => {{
+            let $rt = Arc::clone(rt);
+            g.set($name, lua.create_function(move |_, $args: $ty| $body)?)?;
+        }};
     }
-    {
-        let rt = Arc::clone(rt);
-        type LoadSampleArgs = (
-            u32,
-            u16,
-            Value,
-            Option<f64>,
-            Option<f64>,
-            Value,
-            Option<f64>,
-            Option<f64>,
-            Option<f64>,
-        );
-        g.set(
-            "__runtime_load_sample",
-            lua.create_function(
-                move |_, (group, slot, path, root, sample_start, reverse, coarse, fine, gain): LoadSampleArgs| {
-                    let Some(path) = value_text(&path) else {
-                        return Ok(0u32);
-                    };
-                    let id = rt.alloc_id();
-                    let req = RuntimeRequest::LoadSample {
-                        id,
-                        group,
-                        slot,
-                        path,
-                        root: root.map(|r| r.round().clamp(0.0, 127.0) as u8),
-                        sample_start: sample_start.map(|s| s.max(0.0) as u64),
-                        reverse: opt_bool(&reverse),
-                        coarse_tune: coarse.map(|v| v as f32),
-                        fine_tune: fine.map(|v| v as f32),
-                        gain: gain.map(|v| v as f32),
-                    };
-                    Ok(if rt.push_request(req) { id } else { 0 })
+    type LoadSampleArgs = (
+        u32,
+        u16,
+        Value,
+        Option<f64>,
+        Option<f64>,
+        Value,
+        Option<f64>,
+        Option<f64>,
+        Option<f64>,
+    );
+    type PlaybackArgs = (
+        u32,
+        u16,
+        Option<f64>,
+        Option<f64>,
+        Option<f64>,
+        Option<f64>,
+        Value,
+    );
+
+    bind_rt!("__runtime_connected", (), |rt, ()| Ok(rt.is_connected()));
+    bind_rt!("__runtime_load_sample", LoadSampleArgs, |rt,
+                                                       (
+        group,
+        slot,
+        path,
+        root,
+        sample_start,
+        reverse,
+        coarse,
+        fine,
+        gain,
+    )| {
+        let Some(path) = value_text(&path) else {
+            return Ok(0u32);
+        };
+        Ok(push_with_id(&rt, |id| RuntimeRequest::LoadSample {
+            id,
+            group,
+            slot,
+            path,
+            root: root.map(|r| r.round().clamp(0.0, 127.0) as u8),
+            sample_start: opt_u64(sample_start),
+            reverse: opt_bool(&reverse),
+            coarse_tune: coarse.map(|v| v as f32),
+            fine_tune: fine.map(|v| v as f32),
+            gain: gain.map(|v| v as f32),
+        }))
+    });
+    bind_rt!("__runtime_load_mapping", (u32, u16, Value), |rt,
+                                                           (
+        group,
+        slot,
+        path,
+    )| {
+        let Some(path) = value_text(&path) else {
+            return Ok(0u32);
+        };
+        Ok(push_with_id(&rt, |id| RuntimeRequest::LoadMapping {
+            id,
+            group,
+            slot,
+            path,
+        }))
+    });
+    bind_rt!("__runtime_osc_param", (u32, u16, u8, f64), |rt,
+                                                          (
+        group,
+        slot,
+        code,
+        value,
+    )| {
+        Ok(OscParamKind::from_code(code).is_some_and(|param| {
+            rt.push_request(RuntimeRequest::OscParam {
+                group,
+                slot,
+                param,
+                value,
+            })
+        }))
+    });
+    bind_rt!("__runtime_kg_param", (u32, u8, f64), |rt,
+                                                    (
+        group,
+        code,
+        value,
+    )| {
+        Ok(KeygroupParamKind::from_code(code).is_some_and(|param| {
+            rt.push_request(RuntimeRequest::KeygroupParam {
+                group,
+                param,
+                value,
+            })
+        }))
+    });
+    bind_rt!("__runtime_playback_opts", PlaybackArgs, |rt,
+                                                       (
+        group,
+        slot,
+        sample_start,
+        loop_start,
+        loop_end,
+        loop_mode,
+        reverse,
+    )| {
+        Ok(push_with_id(&rt, |id| RuntimeRequest::PlaybackOptions {
+            id,
+            group,
+            slot,
+            sample_start: opt_u64(sample_start),
+            loop_start: opt_u64(loop_start),
+            loop_end: opt_u64(loop_end),
+            loop_mode: loop_mode.map(|v| v.round().clamp(0.0, 255.0) as u8),
+            reverse: opt_bool(&reverse),
+        }))
+    });
+    bind_rt!(
+        "__runtime_effect_op",
+        (u8, u32, u8, u16, u16, Value),
+        |rt, (target_kind, target_idx, op_kind, a, b, effect_type)| {
+            let Some(target) = EffectTarget::from_parts(target_kind, target_idx) else {
+                return Ok(false);
+            };
+            let op = match op_kind {
+                0 => EffectOp::Insert {
+                    index: a,
+                    effect_type: value_text(&effect_type).unwrap_or(Text::EMPTY),
                 },
-            )?,
-        )?;
-    }
-    {
-        let rt = Arc::clone(rt);
-        g.set(
-            "__runtime_load_mapping",
-            lua.create_function(move |_, (group, slot, path): (u32, u16, Value)| {
-                let Some(path) = value_text(&path) else {
-                    return Ok(0u32);
-                };
-                let id = rt.alloc_id();
-                let req = RuntimeRequest::LoadMapping {
-                    id,
-                    group,
-                    slot,
-                    path,
-                };
-                Ok(if rt.push_request(req) { id } else { 0 })
-            })?,
-        )?;
-    }
-    {
-        let rt = Arc::clone(rt);
-        g.set(
-            "__runtime_osc_param",
-            lua.create_function(move |_, (group, slot, code, value): (u32, u16, u8, f64)| {
-                let Some(param) = OscParamKind::from_code(code) else {
-                    return Ok(false);
-                };
-                Ok(rt.push_request(RuntimeRequest::OscParam {
-                    group,
-                    slot,
-                    param,
-                    value,
-                }))
-            })?,
-        )?;
-    }
-    {
-        let rt = Arc::clone(rt);
-        g.set(
-            "__runtime_kg_param",
-            lua.create_function(move |_, (group, code, value): (u32, u8, f64)| {
-                let Some(param) = KeygroupParamKind::from_code(code) else {
-                    return Ok(false);
-                };
-                Ok(rt.push_request(RuntimeRequest::KeygroupParam {
-                    group,
-                    param,
-                    value,
-                }))
-            })?,
-        )?;
-    }
-    {
-        let rt = Arc::clone(rt);
-        type PlaybackArgs = (
-            u32,
-            u16,
-            Option<f64>,
-            Option<f64>,
-            Option<f64>,
-            Option<f64>,
-            Value,
-        );
-        g.set(
-            "__runtime_playback_opts",
-            lua.create_function(
-                move |_, (group, slot, sample_start, loop_start, loop_end, loop_mode, reverse): PlaybackArgs| {
-                    let id = rt.alloc_id();
-                    let req = RuntimeRequest::PlaybackOptions {
-                        id,
-                        group,
-                        slot,
-                        sample_start: sample_start.map(|v| v.max(0.0) as u64),
-                        loop_start: loop_start.map(|v| v.max(0.0) as u64),
-                        loop_end: loop_end.map(|v| v.max(0.0) as u64),
-                        loop_mode: loop_mode.map(|v| v.round().clamp(0.0, 255.0) as u8),
-                        reverse: opt_bool(&reverse),
-                    };
-                    Ok(if rt.push_request(req) { id } else { 0 })
-                },
-            )?,
-        )?;
-    }
-    {
-        let rt = Arc::clone(rt);
-        g.set(
-            "__runtime_effect_op",
-            lua.create_function(
-                move |_,
-                      (target_kind, target_idx, op_kind, a, b, effect_type): (
-                    u8,
-                    u32,
-                    u8,
-                    u16,
-                    u16,
-                    Value,
-                )| {
-                    let Some(target) = EffectTarget::from_parts(target_kind, target_idx) else {
-                        return Ok(false);
-                    };
-                    let op = match op_kind {
-                        0 => EffectOp::Insert {
-                            index: a,
-                            effect_type: value_text(&effect_type).unwrap_or(Text::EMPTY),
-                        },
-                        1 => EffectOp::Remove { index: a },
-                        2 => EffectOp::Move { from: a, to: b },
-                        _ => return Ok(false),
-                    };
-                    Ok(rt.push_request(RuntimeRequest::EffectChain { target, op }))
-                },
-            )?,
-        )?;
-    }
-    {
-        let rt = Arc::clone(rt);
-        g.set(
-            "__runtime_effect_param",
-            lua.create_function(
-                move |_, (target_kind, target_idx, slot, name, value): (u8, u32, u16, Value, f64)| {
-                    let Some(target) = EffectTarget::from_parts(target_kind, target_idx) else {
-                        return Ok(false);
-                    };
-                    let Some(name) = value_text(&name) else {
-                        return Ok(false);
-                    };
-                    Ok(rt.push_request(RuntimeRequest::EffectParam {
-                        target,
-                        slot,
-                        name,
-                        value,
-                    }))
-                },
-            )?,
-        )?;
-    }
-    {
-        let rt = Arc::clone(rt);
-        g.set(
-            "__runtime_poll",
-            lua.create_function(move |_, slices_out: Option<Table>| {
-                let Some(reply) = rt.pop_reply() else {
-                    return Ok((None::<u32>, false, 0.0f64, 0u32, 0u16, 0u16));
-                };
-                if let Some(table) = slices_out {
-                    let count = usize::from(reply.num_slices).min(MAX_INLINE_SLICES);
-                    for i in 0..count {
-                        if let Some(&start) = reply.slice_starts.get(i) {
-                            let _ = table.raw_set(i + 1, start);
-                        }
-                    }
-                }
-                Ok((
-                    Some(reply.id),
-                    reply.ok,
-                    reply.frames as f64,
-                    reply.sample_rate,
-                    reply.num_zones,
-                    reply.num_slices,
-                ))
-            })?,
-        )?;
-    }
+                1 => EffectOp::Remove { index: a },
+                2 => EffectOp::Move { from: a, to: b },
+                _ => return Ok(false),
+            };
+            Ok(rt.push_request(RuntimeRequest::EffectChain { target, op }))
+        }
+    );
+    bind_rt!(
+        "__runtime_effect_param",
+        (u8, u32, u16, Value, f64),
+        |rt, (target_kind, target_idx, slot, name, value)| {
+            let (Some(target), Some(name)) = (
+                EffectTarget::from_parts(target_kind, target_idx),
+                value_text(&name),
+            ) else {
+                return Ok(false);
+            };
+            Ok(rt.push_request(RuntimeRequest::EffectParam {
+                target,
+                slot,
+                name,
+                value,
+            }))
+        }
+    );
+    bind_rt!("__runtime_poll", Option<Table>, |rt, slices_out| {
+        let Some(reply) = rt.pop_reply() else {
+            return Ok((None::<u32>, false, 0.0f64, 0u32, 0u16, 0u16));
+        };
+        if let Some(table) = slices_out {
+            let count = usize::from(reply.num_slices).min(MAX_INLINE_SLICES);
+            for (i, &start) in reply.slice_starts.iter().take(count).enumerate() {
+                let _ = table.raw_set(i + 1, start);
+            }
+        }
+        Ok((
+            Some(reply.id),
+            reply.ok,
+            reply.frames as f64,
+            reply.sample_rate,
+            reply.num_zones,
+            reply.num_slices,
+        ))
+    });
     Ok(())
 }
 
@@ -625,8 +591,6 @@ fn sandbox() -> mlua::Result<(Lua, Arc<AtomicU32>, Arc<AtomicU32>)> {
     // play the same on every load, as KSP's `random` does (Behaviour's rng),
     // so renders can be compared.
     lua.load("math.randomseed(0x5EED)").exec()?;
-    // Installed once and bounding the load too: the caller zeroes the count
-    // before each run, so a runaway loop stops the run, not the host.
     let checkpoints = Arc::new(AtomicU32::new(0));
     let count = Arc::clone(&checkpoints);
     let limit = Arc::new(AtomicU32::new(LOAD_CHECKPOINTS));
@@ -634,12 +598,13 @@ fn sandbox() -> mlua::Result<(Lua, Arc<AtomicU32>, Arc<AtomicU32>)> {
     lua.set_interrupt(move |lua| {
         let used = count.fetch_add(interrupt::stride(), Ordering::Relaxed);
         if used > current_limit.load(Ordering::Relaxed) {
-            // Where it was, innermost call first (a rare path: it allocates).
             let mut at = format!("script ran too long ({used} checkpoints), at");
             for level in 0..6 {
                 let here = lua.inspect_stack(level, |d| {
-                    let chunk = d.source().short_src.map(|s| s.to_string());
-                    (chunk, d.current_line())
+                    (
+                        d.source().short_src.map(|s| s.to_string()),
+                        d.current_line(),
+                    )
                 });
                 if let Some((chunk, Some(line))) = here {
                     at.push_str(&format!(" {}:{line}", chunk.unwrap_or_default()));
@@ -647,9 +612,6 @@ fn sandbox() -> mlua::Result<(Lua, Arc<AtomicU32>, Arc<AtomicU32>)> {
             }
             return Err(mlua::Error::runtime(at));
         }
-        // Past the deadline: ask to yield at the next safepoint Luau can yield
-        // at. Elsewhere (inside a C call) the count above still runs, and the
-        // yield is not asked for: Luau refuses it.
         if DEADLINE
             .with(std::cell::Cell::get)
             .is_some_and(|d| std::time::Instant::now() >= d)
@@ -682,63 +644,70 @@ fn state(
     globals.set("Action", actions)?;
     globals.set("__spawned", lua.create_table()?)?;
     globals.set("__saved", lua.create_table_from(saved.iter().cloned())?)?;
-    let found = Arc::clone(modules);
+    let (found, files, list_source) = (
+        Arc::clone(modules),
+        Arc::clone(modules),
+        Arc::clone(modules),
+    );
     let loaded = lua.create_table()?;
-    let require = lua.create_function(move |lua, name: String| {
-        let key = module_name(&name);
-        if let Ok(value) = loaded.get::<Value>(key.as_str())
-            && !value.is_nil()
-        {
-            return Ok(value);
-        }
-        // `uvi.*` modules are built in: the prelude defines their globals.
-        if name.starts_with("uvi.") && !found.contains_key(&key) {
-            return Ok(Value::Boolean(true));
-        }
-        let text = found
-            .get(&key)
-            .ok_or_else(|| mlua::Error::runtime(format!("module {name} not found")))?;
-        let value = match literal::read(lua, text) {
-            Some(value) => value,
-            None => lua.load(text.as_str()).set_name(&name).call(())?,
-        };
-        let value = if value.is_nil() {
-            Value::Boolean(true)
-        } else {
-            value
-        };
-        loaded.set(key, value.clone())?;
-        Ok(value)
-    })?;
-    globals.set("require", require)?;
-    // A carried data file's value, read fresh each time (a script may change
-    // the table it gets); nil for a file the program does not carry.
-    let files = Arc::clone(modules);
-    let file = lua.create_function(move |lua, path: String| {
-        let key = format!("{FILE}{}", path.to_lowercase());
-        Ok(files.get(&key).and_then(|text| literal::read(lua, text)))
-    })?;
-    globals.set("__file", file)?;
-    let list_source = Arc::clone(modules);
-    let list_files = lua.create_function(move |lua, prefix: String| {
-        let pref = prefix.trim_matches('/').to_lowercase();
-        let mut names: Vec<&str> = list_source
-            .keys()
-            .filter_map(|k| k.strip_prefix(FILE))
-            .filter(|p| {
-                pref.is_empty()
-                    || *p == pref
-                    || (p.starts_with(pref.as_str()) && p.as_bytes().get(pref.len()) == Some(&b'/'))
-            })
-            .collect();
-        names.sort_unstable();
-        let out = lua.create_table_with_capacity(names.len(), 0)?;
-        for (i, name) in names.into_iter().enumerate() {
-            out.raw_set(i + 1, name)?;
-        }
-        Ok(out)
-    })?;
-    globals.set("__list_files", list_files)?;
+    globals.set(
+        "require",
+        lua.create_function(move |lua, name: String| {
+            let key = module_name(&name);
+            if let Ok(value) = loaded.get::<Value>(key.as_str())
+                && !value.is_nil()
+            {
+                return Ok(value);
+            }
+            if name.starts_with("uvi.") && !found.contains_key(&key) {
+                return Ok(Value::Boolean(true));
+            }
+            let text = found
+                .get(&key)
+                .ok_or_else(|| mlua::Error::runtime(format!("module {name} not found")))?;
+            let value = match literal::read(lua, text) {
+                Some(value) => value,
+                None => lua.load(text.as_str()).set_name(&name).call(())?,
+            };
+            let value = if value.is_nil() {
+                Value::Boolean(true)
+            } else {
+                value
+            };
+            loaded.set(key, value.clone())?;
+            Ok(value)
+        })?,
+    )?;
+    // A carried data file's value, read fresh each time; nil when absent.
+    globals.set(
+        "__file",
+        lua.create_function(move |lua, path: String| {
+            let key = format!("{FILE}{}", path.to_lowercase());
+            Ok(files.get(&key).and_then(|text| literal::read(lua, text)))
+        })?,
+    )?;
+    globals.set(
+        "__list_files",
+        lua.create_function(move |lua, prefix: String| {
+            let pref = prefix.trim_matches('/').to_lowercase();
+            let mut names: Vec<&str> = list_source
+                .keys()
+                .filter_map(|k| k.strip_prefix(FILE))
+                .filter(|p| {
+                    pref.is_empty()
+                        || *p == pref
+                        || (p.starts_with(pref.as_str())
+                            && p.as_bytes().get(pref.len()) == Some(&b'/'))
+                })
+                .collect();
+            names.sort_unstable();
+            let out = lua.create_table_with_capacity(names.len(), 0)?;
+            for (i, name) in names.into_iter().enumerate() {
+                out.raw_set(i + 1, name)?;
+            }
+            Ok(out)
+        })?,
+    )?;
     lua.load(PRELUDE).set_name("prelude").exec()?;
     lua.load(WIDGETS).set_name("widgets").exec()?;
     lua.load(source).set_name("script").exec()?;
@@ -806,9 +775,6 @@ struct Entries {
     control_mod: Option<Function>,
     route_scopes: Option<Table>,
     controls: Option<Table>,
-    /// The globals and the `spawn` queue: a lookup per run would add a
-    /// reference to mlua's ref thread each time, which the GC shrinks and
-    /// the next lookup regrows.
     globals: Option<Table>,
     spawned: Option<Table>,
 }
@@ -880,12 +846,11 @@ impl LuaMachine {
         start: Option<(Function, First)>,
         context: u64,
     ) -> Option<CoId> {
-        // A callback takes a resident slot, a task a task slot: tasks never
-        // take the slots note, release and control callbacks need.
         let residents = COROUTINES.min(self.slots.len());
-        let mut range = match start.is_some() {
-            true => 0..residents,
-            false => residents..self.slots.len(),
+        let mut range = if start.is_some() {
+            0..residents
+        } else {
+            residents..self.slots.len()
         };
         let free = range.find(|&i| {
             self.slots
@@ -929,12 +894,25 @@ impl LuaMachine {
             .filter(|s| s.generation == co.generation() && !matches!(s.running, Running::Idle))
     }
 
-    /// Moves the coroutines the run queued into slots: a `spawn`'s has not
-    /// run (UVI's `_spawn` only queues its thread, which starts at the end
-    /// of the current instant: its embedded `uvi.thread`); a `run`'s ran
-    /// until its first wait, `{thread, microseconds}`.
+    fn with_reads<T>(&self, default: T, f: impl FnOnce(&ui::Reads) -> T) -> T {
+        let _arena = self.arena.audio();
+        self.reads.as_ref().map_or(default, f)
+    }
+
+    fn save_via(
+        &mut self,
+        f: fn(&Lua, &mut [u8]) -> Option<usize>,
+        out: &mut [u8],
+    ) -> Option<usize> {
+        let _run = probe::Run::start();
+        let _arena = self.arena.audio();
+        self.checkpoints.store(0, Ordering::Relaxed);
+        f(self.lua.as_ref()?, out)
+    }
+
+    /// Moves the coroutines the run queued into slots.
     fn collect_spawned(&mut self, context: u64, ui: bool) {
-        let Some(queued) = (self.entries.spawned.clone()).filter(|q| q.raw_len() > 0) else {
+        let Some(queued) = self.entries.spawned.clone().filter(|q| q.raw_len() > 0) else {
             return;
         };
         for n in 1..=queued.raw_len() {
@@ -951,13 +929,11 @@ impl LuaMachine {
             };
             if let Some(slot) = self.slot(co) {
                 slot.ui = ui;
-                // An editor's task waits for a block with budget, as the
-                // run that spawned it would have (1 counts no checkpoints).
                 slot.used = u32::from(ui);
             }
             if self.spawned.len() < self.spawned.capacity() {
-                let waited = waited.map(|m: f64| m.max(0.0) as u64);
-                self.spawned.push_back((co, waited));
+                self.spawned
+                    .push_back((co, waited.map(|m: f64| m.max(0.0) as u64)));
             } else {
                 self.faults.no_coroutine += 1;
                 self.cancel(co);
@@ -969,7 +945,6 @@ impl LuaMachine {
     /// Abandoned Lua frames never unwind their widget ownership.
     fn clear_route_scope(scopes: &Table, thread: &Thread) {
         if let Ok(scope) = scopes.raw_get::<Table>(thread) {
-            // A widget may still hold the scope as its changed owner.
             let _ = scope.clear();
         }
     }
@@ -985,7 +960,6 @@ impl Machine for LuaMachine {
             .callbacks
             .get(usize::try_from(entry).ok()?)?
             .clone();
-        // A widget the editor moved is the same kind of run as a control.
         let ui = std::mem::take(&mut self.widget_run);
         self.begin(callback, First::Nothing, context, ui)
     }
@@ -999,20 +973,13 @@ impl Machine for LuaMachine {
         let Some(slot) = self.slot(co) else {
             return Step::Done;
         };
-        let context = slot.context;
-        let (ui, used) = (slot.ui, slot.used);
-        // Every resume, not only a start, may change the state: a task that
-        // waited (a layer loading after `wait`) must be seen by the next save.
-        // An editor run that already had a slice waits for a block with budget
-        // left: the ones it shares the block with have used it.
+        let (context, ui, used) = (slot.context, slot.ui, slot.used);
         if ui && used > 0 && self.block_left.is_zero() {
             return Step::Yield;
         }
         if self.host.is_none() || self.entries.globals.is_none() {
             return Step::Done;
         }
-        // Past every early return: a resident thread leaves its slot for the
-        // run and comes back after it; the slot stays taken meanwhile.
         let Some(slot) = self.slot(co) else {
             return Step::Done;
         };
@@ -1038,8 +1005,6 @@ impl Machine for LuaMachine {
         SLICED.with(|s| s.set(false));
         let began = std::time::Instant::now();
         DEADLINE.with(|d| d.set(ui.then(|| began + self.block_left.max(MIN_SLICE))));
-        // The run's mode ends with it, on every exit: a synchronous callback
-        // after it (onSave) must not inherit the slice's deadline or `past`.
         let _mode = RunMode;
         interrupt::set_past(false);
         interrupt::set_stride(if ui { SLICE_STRIDE } else { interrupt::STRIDE });
@@ -1049,8 +1014,6 @@ impl Machine for LuaMachine {
         let mut lent = bridge::Lent { host, context };
         let resumed = self.lend.lend(&mut lent, || {
             set_host(&lua, globals, call)?;
-            // Whether this coroutine is the editor's: a control or widget
-            // move, or a task one spawned (the prelude's loadState reads it).
             set_global(&lua, globals, "__editing", ui)?;
             let result = match first {
                 First::Nothing => thread.resume::<Value>(()),
@@ -1068,8 +1031,6 @@ impl Machine for LuaMachine {
         let sliced = SLICED.with(std::cell::Cell::take);
         self.collect_spawned(context, ui);
         let step = match (resumed, thread.status()) {
-            // The slice ran out and Luau yielded (a wait gives a number):
-            // the rest runs in the next block.
             (Ok(Value::Nil), ThreadStatus::Resumable) if sliced => {
                 let spent = self.checkpoints.load(Ordering::Relaxed);
                 if let Some(slot) = self.slot(co) {
@@ -1078,8 +1039,6 @@ impl Machine for LuaMachine {
                 Step::Yield
             }
             (Ok(waited), ThreadStatus::Resumable) => {
-                // An editor run that waits has run: its resume is held to the
-                // block's budget like a slice's (1 counts no checkpoints).
                 if let Some(slot) = self.slot(co).filter(|_| ui) {
                     slot.used = 1;
                 }
@@ -1091,8 +1050,6 @@ impl Machine for LuaMachine {
                     Self::clear_route_scope(scopes, &thread);
                 }
                 self.faults.bad_code += 1;
-                // The latest: a move's own fault says what it hit, not the first
-                // of the session.
                 use std::fmt::Write;
                 self.faults.last_error.clear();
                 let _ = write!(self.faults.last_error, "{e}");
@@ -1134,7 +1091,9 @@ impl Machine for LuaMachine {
     }
 
     fn is_running(&self, matches: &dyn Fn(u64) -> bool) -> bool {
-        (self.slots.iter()).any(|s| !matches!(s.running, Running::Idle) && matches(s.context))
+        self.slots
+            .iter()
+            .any(|s| !matches!(s.running, Running::Idle) && matches(s.context))
     }
 
     fn spawned(&mut self) -> Option<(CoId, Option<u64>)> {
@@ -1153,8 +1112,12 @@ impl Machine for LuaMachine {
         let _run = probe::Run::start();
         let _arena = self.arena.audio();
         self.lua.as_ref()?;
-        let set = self.entries.control.clone();
-        self.begin(set, First::Control(id, value), context, true)
+        self.begin(
+            self.entries.control.clone(),
+            First::Control(id, value),
+            context,
+            true,
+        )
     }
 
     fn control_has_route_base(&self, id: i32) -> bool {
@@ -1170,8 +1133,12 @@ impl Machine for LuaMachine {
         let _run = probe::Run::start();
         let _arena = self.arena.audio();
         self.lua.as_ref()?;
-        let set = self.entries.control_mod.clone();
-        self.begin(set, First::ControlMod(id, scale, m), context, true)
+        self.begin(
+            self.entries.control_mod.clone(),
+            First::ControlMod(id, scale, m),
+            context,
+            true,
+        )
     }
 
     fn stage_widget(&mut self, n: u32, value: f64, cell: Option<u32>) {
@@ -1179,7 +1146,6 @@ impl Machine for LuaMachine {
         self.widget_run = true;
         if let Some(lua) = &self.lua {
             let g = lua.globals();
-            // The prelude's widget entry reads these when it starts.
             let _ = g.raw_set("__widget", i64::from(n) + 1);
             let _ = g.raw_set("__widget_value", value);
             let _ = g.raw_set("__widget_cell", cell.map(|c| i64::from(c) + 1));
@@ -1187,28 +1153,23 @@ impl Machine for LuaMachine {
     }
 
     fn widget(&self, n: u32) -> Option<kontra_vm::WidgetLook> {
-        let _arena = self.arena.audio();
-        self.reads.as_ref()?.widget(n)
+        self.with_reads(None, |r| r.widget(n))
     }
 
     fn widget_cells(&self, n: u32, out: &mut [f64]) -> bool {
-        let _arena = self.arena.audio();
-        self.reads.as_ref().is_some_and(|r| r.cells(n, out))
+        self.with_reads(false, |r| r.cells(n, out))
     }
 
     fn widget_text(&self, n: u32, out: &mut Text) -> bool {
-        let _arena = self.arena.audio();
-        self.reads.as_ref().is_some_and(|r| r.text(n, out))
+        self.with_reads(false, |r| r.text(n, out))
     }
 
     fn widget_image(&self, n: u32, out: &mut Text) -> bool {
-        let _arena = self.arena.audio();
-        self.reads.as_ref().is_some_and(|r| r.image(n, out))
+        self.with_reads(false, |r| r.image(n, out))
     }
 
     fn widget_item(&self, n: u32, i: u32, out: &mut Text) -> bool {
-        let _arena = self.arena.audio();
-        self.reads.as_ref().is_some_and(|r| r.item_text(n, i, out))
+        self.with_reads(false, |r| r.item_text(n, i, out))
     }
 
     fn own_page(&self) -> Option<Box<dyn std::any::Any + Send>> {
@@ -1220,26 +1181,15 @@ impl Machine for LuaMachine {
     }
 
     fn save_state(&mut self, out: &mut [u8]) -> Option<usize> {
-        let _run = probe::Run::start();
-        let _arena = self.arena.audio();
-        self.checkpoints.store(0, Ordering::Relaxed);
-        save::state(self.lua.as_ref()?, out)
+        self.save_via(save::state, out)
     }
 
     fn take_file(&mut self, out: &mut [u8]) -> Option<usize> {
-        let _run = probe::Run::start();
-        let _arena = self.arena.audio();
-        self.checkpoints.store(0, Ordering::Relaxed);
-        save::file(self.lua.as_ref()?, out)
+        self.save_via(save::file, out)
     }
 }
 
-/// Sets the `__host` global. Outside a run it is parked at `false`, never
-/// nil, so its key stays alive and the store allocates nothing; mlua's
-/// memory guard is lifted for it, since a guarded store makes a protected
-/// call whose two C closures every resume would leave for the GC
-/// (`starting_a_callback_makes_no_luau_object`). The prelude reads `false`
-/// as nil (`if not __host`).
+/// Sets the `__host` global without triggering mlua's memory guard.
 fn set_host(lua: &Lua, globals: &Table, value: impl mlua::IntoLua) -> mlua::Result<()> {
     set_global(lua, globals, "__host", value)
 }
@@ -1266,7 +1216,6 @@ fn number(v: &Value) -> Option<f64> {
     }
 }
 
-/// `__host(action, ...)`: numbers become int arguments, strings text ones.
 /// A host call's Lua arguments: the action and up to twelve more.
 type Args = (
     Value,
@@ -1284,6 +1233,7 @@ type Args = (
     Value,
 );
 
+/// `__host(action, ...)`: numbers become int arguments, strings text ones.
 fn host_call(lua: &Lua, host: &mut dyn HostApi, context: u64, args: &[Value]) -> Value {
     let Some(action) = args
         .first()
@@ -1292,7 +1242,6 @@ fn host_call(lua: &Lua, host: &mut dyn HostApi, context: u64, args: &[Value]) ->
     else {
         return Value::Nil;
     };
-    // The widest call (`LfoSet`) sends eleven.
     let mut ints = [0i64; 12];
     let mut texts = [Text::EMPTY; 4];
     let (mut n_int, mut n_text) = (0, 0);
@@ -1306,17 +1255,14 @@ fn host_call(lua: &Lua, host: &mut dyn HostApi, context: u64, args: &[Value]) ->
             }
             other => {
                 if let Some(i) = ints.get_mut(n_int) {
+                    let as_f64 = match other {
+                        Value::Boolean(b) => f64::from(u8::from(*b)),
+                        _ => number(other).unwrap_or(0.0),
+                    };
                     *i = if action == Action::EffectKnob && n_int == 4 {
-                        let f = match other {
-                            Value::Boolean(b) => f32::from(*b),
-                            _ => number(other).unwrap_or(0.0) as f32,
-                        };
-                        i64::from(f.to_bits())
+                        i64::from((as_f64 as f32).to_bits())
                     } else {
-                        match other {
-                            Value::Boolean(b) => i64::from(*b),
-                            _ => number(other).unwrap_or(0.0) as i64,
-                        }
+                        as_f64 as i64
                     };
                     n_int += 1;
                 }
@@ -1334,14 +1280,12 @@ fn host_call(lua: &Lua, host: &mut dyn HostApi, context: u64, args: &[Value]) ->
         text_out: &mut text_out,
     });
     match value {
-        HostValue::Nothing => Value::Nil,
+        HostValue::Nothing | HostValue::Wait(_) => Value::Nil,
         HostValue::Int(i) => Value::Number(f64::from(i)),
         HostValue::Real(r) => Value::Number(r),
-        // A text answer becomes a Lua string (in the script's own heap).
         HostValue::Text => lua
             .create_string(text_out.as_str())
             .map_or(Value::Nil, Value::String),
-        HostValue::Wait(_) => Value::Nil,
     }
 }
 

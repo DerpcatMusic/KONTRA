@@ -16,10 +16,6 @@ const DIFF_L_MS: [f32; 4] = [3.7, 7.1, 13.3, 21.7];
 const DIFF_R_MS: [f32; 4] = [4.3, 8.3, 14.9, 23.9];
 
 /// Pure 4-stage stereo Schroeder allpass diffusion cloud (zero feedback tank).
-///
-/// Shares [`Settings`] with every algorithmic reverb: `size` scales the
-/// allpass stages, `diffusion` sets the allpass coefficient, `predelay_ms`
-/// offsets onset, `high_cut_hz` damps the output, and `stereo` sets width.
 pub struct Diffuser {
     rate: f32,
     predelay: [DelayLine; 2],
@@ -37,14 +33,9 @@ impl Diffuser {
         let frames = |ms: f32| (ms * 0.001 * rate).round().max(1.0) as usize;
         let mut d = Self {
             rate,
-            predelay: [
-                DelayLine::new(frames(MAX_PREDELAY_MS)),
-                DelayLine::new(frames(MAX_PREDELAY_MS)),
-            ],
-            stages: [
-                DIFF_L_MS.map(|ms| DelayLine::new(frames(ms * MAX_SIZE))),
-                DIFF_R_MS.map(|ms| DelayLine::new(frames(ms * MAX_SIZE))),
-            ],
+            predelay: std::array::from_fn(|_| DelayLine::new(frames(MAX_PREDELAY_MS))),
+            stages: [DIFF_L_MS, DIFF_R_MS]
+                .map(|t| t.map(|ms| DelayLine::new(frames(ms * MAX_SIZE)))),
             gain: 0.5,
             high_cut: 0.0,
             out: [0.0; 2],
@@ -77,21 +68,18 @@ impl Diffuser {
     }
 
     pub fn reset(&mut self) {
-        for p in &mut self.predelay {
+        for p in self
+            .predelay
+            .iter_mut()
+            .chain(self.stages.as_flattened_mut())
+        {
             p.reset();
-        }
-        for bank in &mut self.stages {
-            for line in bank {
-                line.reset();
-            }
         }
         self.out = [0.0; 2];
     }
 
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
-        let g = self.gain;
-        let hc = self.high_cut;
-        let stereo = self.stereo;
+        let (g, hc, stereo) = (self.gain, self.high_cut, self.stereo);
         for frame in io {
             let mut lr = [0.0f32; 2];
             for ((((pre_line, bank), out_st), dst), &inp) in self
@@ -110,12 +98,10 @@ impl Diffuser {
                     stage.push(flush_f32(x + g * y));
                     x = y;
                 }
-                let cut = flush_f32(x + hc * (*out_st - x));
-                *out_st = cut;
-                *dst = cut;
+                *out_st = flush_f32(x + hc * (*out_st - x));
+                *dst = *out_st;
             }
-            let mid = 0.5 * (lr[0] + lr[1]);
-            let side = 0.5 * (lr[0] - lr[1]) * stereo;
+            let (mid, side) = (0.5 * (lr[0] + lr[1]), 0.5 * (lr[0] - lr[1]) * stereo);
             *frame = [mid + side, mid - side];
         }
     }
@@ -140,40 +126,39 @@ pub enum Space {
     },
 }
 
+macro_rules! space_ctors {
+    ($($fn_name:ident => $variant:ident ($($arg:ident: $ty:ty),*)),+ $(,)?) => {
+        $(
+            #[must_use]
+            pub fn $fn_name($($arg: $ty),*) -> Self {
+                Self::$variant(Box::new($variant::new($($arg),*)))
+            }
+        )+
+    };
+}
+
+macro_rules! space_dispatch {
+    ($self:expr, $($variant:ident),+ => |$u:ident| $body:expr; $($rest:tt)*) => {
+        match $self {
+            $(Self::$variant($u) => $body,)+
+            $($rest)*
+        }
+    };
+}
+
 impl Space {
-    #[must_use]
-    pub fn fdn(s: Settings, rate: u32) -> Self {
-        Self::Fdn(Box::new(Fdn::new(s, rate)))
-    }
-
-    #[must_use]
-    pub fn combs(law: &kontra_law::CombNetwork, s: Settings, rate: u32) -> Self {
-        Self::Combs(Box::new(Combs::new(law, s, rate)))
-    }
-
-    #[must_use]
-    pub fn hadamard(law: kontra_law::HadamardNetwork, s: Settings, rate: u32) -> Self {
-        Self::Hadamard(Box::new(Hadamard::new(law, s, rate)))
-    }
-
-    #[must_use]
-    pub fn network(law: &kontra_law::ReverbNetwork, s: Settings, rate: u32) -> Self {
-        Self::Network(Box::new(Network::new(law, s, rate)))
-    }
-
-    #[must_use]
-    pub fn plate(s: Settings, rate: u32) -> Self {
-        Self::Plate(Box::new(Plate::new(s, rate)))
+    space_ctors! {
+        fdn => Fdn(s: Settings, rate: u32),
+        combs => Combs(law: &kontra_law::CombNetwork, s: Settings, rate: u32),
+        hadamard => Hadamard(law: kontra_law::HadamardNetwork, s: Settings, rate: u32),
+        network => Network(law: &kontra_law::ReverbNetwork, s: Settings, rate: u32),
+        plate => Plate(s: Settings, rate: u32),
+        diffuser => Diffuser(s: Settings, rate: u32),
     }
 
     #[must_use]
     pub fn convolver(c: Convolver) -> Self {
         Self::Convolver(Box::new(c))
-    }
-
-    #[must_use]
-    pub fn diffuser(s: Settings, rate: u32) -> Self {
-        Self::Diffuser(Box::new(Diffuser::new(s, rate)))
     }
 
     #[must_use]
@@ -194,60 +179,36 @@ impl Space {
 
     /// Updates algorithmic/diffusion parameters in place (no-op for pure convolution).
     pub fn set(&mut self, s: Settings) {
-        match self {
-            Self::Fdn(u) => u.set(s),
-            Self::Combs(u) => u.set(s),
-            Self::Hadamard(u) => u.set(s),
-            Self::Network(u) => u.set(s),
-            Self::Plate(u) => u.set(s),
-            Self::Diffuser(u) => u.set(s),
+        space_dispatch!(self, Fdn, Combs, Hadamard, Network, Plate, Diffuser => |u| u.set(s);
             Self::Hybrid { late, .. } => late.set(s),
-            Self::Convolver(_) => {}
-        }
+            Self::Convolver(_) => {},
+        );
     }
 
     /// Resets internal delay/filter state where supported.
     pub fn reset(&mut self) {
-        match self {
-            Self::Fdn(u) => u.reset(),
-            Self::Plate(u) => u.reset(),
-            Self::Convolver(u) => u.reset(),
-            Self::Diffuser(u) => u.reset(),
-            Self::Hybrid { early, late, .. } => {
-                early.reset();
-                late.reset();
-            }
-            Self::Combs(_) | Self::Hadamard(_) | Self::Network(_) => {}
-        }
+        space_dispatch!(self, Fdn, Plate, Convolver, Diffuser => |u| u.reset();
+            Self::Hybrid { early, late, .. } => { early.reset(); late.reset(); }
+            Self::Combs(_) | Self::Hadamard(_) | Self::Network(_) => {},
+        );
     }
 
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
-        match self {
-            Self::Fdn(u) => u.process(io),
-            Self::Combs(u) => u.process(io),
-            Self::Hadamard(u) => u.process(io),
-            Self::Network(u) => u.process(io),
-            Self::Plate(u) => u.process(io),
-            Self::Convolver(u) => u.process(io),
-            Self::Diffuser(u) => u.process(io),
+        space_dispatch!(self, Fdn, Combs, Hadamard, Network, Plate, Convolver, Diffuser => |u| u.process(io);
             Self::Hybrid { early, late, blend } => {
-                let w_late = *blend;
-                let w_early = 1.0 - w_late;
+                let (w_early, w_late) = (1.0 - *blend, *blend);
                 for chunk in io.chunks_mut(64) {
                     let mut late_buf = [[0.0f32; 2]; 64];
-                    let Some(late_slice) = late_buf.get_mut(..chunk.len()) else {
-                        continue;
-                    };
+                    let Some(late_slice) = late_buf.get_mut(..chunk.len()) else { continue };
                     late_slice.copy_from_slice(chunk);
                     early.process(chunk);
                     late.process(late_slice);
                     for (dst, src) in chunk.iter_mut().zip(late_slice.iter()) {
-                        dst[0] = w_early * dst[0] + w_late * src[0];
-                        dst[1] = w_early * dst[1] + w_late * src[1];
+                        *dst = [w_early * dst[0] + w_late * src[0], w_early * dst[1] + w_late * src[1]];
                     }
                 }
             }
-        }
+        );
     }
 
     #[must_use]
@@ -256,11 +217,7 @@ impl Space {
             Self::Network(u) => Some(u.memory()),
             Self::Convolver(u) => Some(u.taps()),
             Self::Hybrid { early, .. } => Some(early.taps()),
-            Self::Fdn(_)
-            | Self::Combs(_)
-            | Self::Hadamard(_)
-            | Self::Plate(_)
-            | Self::Diffuser(_) => None,
+            _ => None,
         }
     }
 

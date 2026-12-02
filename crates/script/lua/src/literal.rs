@@ -133,7 +133,7 @@ impl Reader<'_> {
                     self.at += 2;
                     match self.code() {
                         Some(low @ 0xDC00..0xE000) => {
-                            code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                            code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
                         }
                         _ => self.at = at,
                     }

@@ -1,32 +1,13 @@
 //! A four-pole resonant ladder: four trapezoidal one-poles in series, the
-//! last fed back through a soft clip, its output a weighted mix of the taps
-//! (the clipped input and each pole). Its passband falls `1/(1 + 4.16 q)`
-//! as resonance rises, and each selector's compensation curve lifts it back.
-//!
-//! The law is the reference Ladder core [ref]: feedback scale 4.16, the tan series `((40.80263 w² + 10.335426) w² + π) w`
-//! for the pole gain clamped at 8, the ±24 clamp then `v (1 − |v|/48)`
-//! clip, tap weights [ref] and compensation knots/values
-//! [ref] (all twelve rows read from the binary).
-//!
-//! The feedback also runs through a one-pole at `80/R` Hz scaled by
-//! `R² − 1`, `R = 2^(1196.6814/60 − 20)` (prepare [ref]): it takes a
-//! little feedback out of the lows and damps the loop near self-oscillation.
-//!
-//! ponytail: the native 32/4-frame control clock is left out; the engine's
-//! spans move the cutoff instead.
+//! last fed back through a soft clip, its output a weighted mix of the taps.
 
 use kontra_dsp_core::flush;
 
 const FEEDBACK: f64 = 4.16;
 
-/// The correction's fixed gain `R`, its pole at `80/R` Hz.
-static CORRECTION_R: std::sync::LazyLock<f64> =
-    std::sync::LazyLock::new(|| 2f64.powf(1_196.681_396_5 / 60.0 - 20.0));
-
-#[inline]
-fn correction_r() -> f64 {
-    *CORRECTION_R
-}
+/// Exact compile-time `2^(1196.6813965 / 60 - 20)`.
+const CORRECTION_R: f64 = 9.623_875_883_260_87e-1;
+const CORRECTION_R2M1: f64 = CORRECTION_R * CORRECTION_R - 1.0;
 
 /// Per selector 1..=12: the weights of the input and the four pole taps.
 #[rustfmt::skip]
@@ -54,13 +35,11 @@ const COMPENSATION: [([f64; 4], [f64; 4]); 12] = [
     ([0., 0.25, 0.60, 1.], [0.5, 0.5, 0.49, 0.19]),
 ];
 
-/// The output gain of selector `row` (0-based) at feedback `q`.
 fn compensation(q: f64, row: usize) -> f64 {
     let Some(&(knots, values)) = COMPENSATION.get(row) else {
         return 1.0;
     };
     let p = q * q;
-    // The interval `p` falls in: its knots and values.
     let [k0, k1, k2, k3] = knots;
     let [v0, v1, v2, v3] = values;
     let ((a, b), (y, z)) = if p < k1 {
@@ -71,22 +50,16 @@ fn compensation(q: f64, row: usize) -> f64 {
         ((k2, k3), (v2, v3))
     };
     let t = (p - a) / (b - a);
-    // Between a smoothstep and an ease-out, by how far the knot sits from 0.
     let s = (1.0 - t) * (1.0 - t);
     let smooth = 1.0 - (2.0 - s) * s;
     let ease = smooth + y.abs() * ((2.0 - t) * t - smooth);
     2.0 * (y + (z - y) * ease)
 }
 
-/// The pole gain for a cutoff at `w` cycles per sample.
+#[inline(always)]
 fn pole(w: f64) -> f64 {
     let w2 = w * w;
     (((40.802_63 * w2 + 10.335_426) * w2 + std::f64::consts::PI) * w).min(8.0)
-}
-
-fn clip(v: f64) -> f64 {
-    let v = v.clamp(-24.0, 24.0);
-    v * (1.0 - v.abs() / 48.0)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -94,14 +67,11 @@ pub struct Ladder {
     row: usize,
     g: f64,
     q: f64,
-    /// The correction one-pole's gain.
     gc: f64,
-    /// Per channel, the four poles' states, then the correction's.
     state: [[f64; 5]; 2],
 }
 
 impl Ladder {
-    /// A ladder with output selector `taps` (1..=12, held in range).
     #[must_use]
     pub fn new(taps: u8) -> Self {
         Self {
@@ -113,14 +83,13 @@ impl Ladder {
         }
     }
 
-    /// Moves the cutoff to `hz` at `rate` and the feedback to `q` (0..=1).
     pub fn tune(&mut self, hz: f64, rate: f64, q: f64) {
-        self.g = pole(hz / rate.max(1.0));
+        let inv_rate = 1.0 / rate.max(1.0);
+        self.g = pole(hz * inv_rate);
         self.q = q.clamp(0.0, 1.0);
-        self.gc = pole(80.0 / correction_r() / rate.max(1.0));
+        self.gc = pole((80.0 / CORRECTION_R) * inv_rate);
     }
 
-    /// Filters `io` in place after the input `gain`.
     pub fn process(&mut self, io: &mut [[f32; 2]], gain: f64) {
         if io.is_empty() {
             return;
@@ -133,72 +102,33 @@ impl Ladder {
         let (g, k) = (self.g, self.q * FEEDBACK);
         let inv_1pg = 1.0 / (1.0 + g);
         let a = g * inv_1pg;
-        let [w0, w1, w2, w3, w4] = WEIGHTS.get(self.row).copied().unwrap_or_default();
         let out = compensation(self.q, self.row);
-        let (gc, r) = (self.gc, correction_r());
+        let [w0, w1, w2, w3, w4] = WEIGHTS
+            .get(self.row)
+            .copied()
+            .unwrap_or_default()
+            .map(|w| w * out);
+        let gc = self.gc;
         let a2 = a * a;
         let a4 = a2 * a2;
         let k_inv = k / (1.0 + k * a4);
+        let k_in = k_inv * a4;
+        let k_held = k_inv * inv_1pg;
         let inv_1pgc = 1.0 / (1.0 + gc);
         let gcm1 = gc - 1.0;
-        let gc_r2m1 = gc * (r * r - 1.0);
-        let [
-            [mut l0, mut l1, mut l2, mut l3, mut lc],
-            [mut r0, mut r1, mut r2, mut r3, mut rc],
-        ] = self.state;
-        for frame in io {
-            let held_l =
-                (((l0 * inv_1pg) * a + l1 * inv_1pg) * a + l2 * inv_1pg) * a + l3 * inv_1pg;
-            let held_r =
-                (((r0 * inv_1pg) * a + r1 * inv_1pg) * a + r2 * inv_1pg) * a + r3 * inv_1pg;
-            let in_l = gain * f64::from(frame[0]);
-            let in_r = gain * f64::from(frame[1]);
-            let fb_l0 = k_inv * (a4 * in_l + held_l);
-            let fb_r0 = k_inv * (a4 * in_r + held_r);
-            let low_l = (fb_l0 - lc * gcm1) * inv_1pgc;
-            let low_r = (fb_r0 - rc * gcm1) * inv_1pgc;
-            let fb_l = fb_l0 + (lc + low_l) * gc_r2m1;
-            let fb_r = fb_r0 + (rc + low_r) * gc_r2m1;
-            lc = low_l;
-            rc = low_r;
-
-            let vl = clip(in_l - fb_l);
-            let vr = clip(in_r - fb_r);
-
-            let dl0 = a * (vl - l0);
-            let dr0 = a * (vr - r0);
-            let pl0 = dl0 + l0;
-            let pr0 = dr0 + r0;
-            l0 = pl0 + dl0;
-            r0 = pr0 + dr0;
-
-            let dl1 = a * (pl0 - l1);
-            let dr1 = a * (pr0 - r1);
-            let pl1 = dl1 + l1;
-            let pr1 = dr1 + r1;
-            l1 = pl1 + dl1;
-            r1 = pr1 + dr1;
-
-            let dl2 = a * (pl1 - l2);
-            let dr2 = a * (pr1 - r2);
-            let pl2 = dl2 + l2;
-            let pr2 = dr2 + r2;
-            l2 = pl2 + dl2;
-            r2 = pr2 + dr2;
-
-            let dl3 = a * (pl2 - l3);
-            let dr3 = a * (pr2 - r3);
-            let pl3 = dl3 + l3;
-            let pr3 = dr3 + r3;
-            l3 = pl3 + dl3;
-            r3 = pr3 + dr3;
-
-            let mix_l = w0 * vl + w1 * pl0 + w2 * pl1 + w3 * pl2 + w4 * pl3;
-            let mix_r = w0 * vr + w1 * pr0 + w2 * pr1 + w3 * pr2 + w4 * pr3;
-            frame[0] = (mix_l * out) as f32;
-            frame[1] = (mix_r * out) as f32;
-        }
-        self.state = [[l0, l1, l2, l3, lc], [r0, r1, r2, r3, rc]];
+        let gc_r2m1 = gc * CORRECTION_R2M1;
+        kontra_dsp_core::simd::filter::ladder_block(
+            io,
+            &mut self.state,
+            a,
+            k_in,
+            k_held,
+            inv_1pgc,
+            gcm1,
+            gc_r2m1,
+            [w0, w1, w2, w3, w4],
+            gain,
+        );
         flush(self.state.as_flattened_mut());
     }
 

@@ -11,6 +11,7 @@ impl Engine {
         accept: impl Fn(Trigger) -> bool,
     ) {
         let Some(mut n) = self.notes.get(note).copied() else {
+            std::hint::cold_path();
             return;
         };
         let plan = self.plan.clone();
@@ -44,6 +45,11 @@ impl Engine {
         let index_of = Arc::clone(&self.zone_index);
         let listed = index_of.listed(n.key);
         let count = listed.map_or(plan.zones.len(), <[u32]>::len);
+        if count == 0 {
+            return;
+        }
+        let now_secs = self.now.0 as f32 / self.rate as f32;
+        let now_us = self.now.0 * 1_000_000 / u64::from(self.rate.max(1));
         for at in 0..count {
             let index = match listed.and_then(|l| l.get(at)) {
                 Some(&zone) => zone as usize,
@@ -70,9 +76,12 @@ impl Engine {
                     .get(plan::bus(&self.groups, zone))
                     .is_some_and(|b| b.enabled);
             if !selected
-                || !self
-                    .behaviour
-                    .starts(zone, n.host.port_channel(), n.key, n.draw, step)
+                || !self.behaviour.starts(
+                    zone,
+                    (n.host.port_channel(), n.key, now_us),
+                    n.draw,
+                    step,
+                )
             {
                 continue;
             }
@@ -101,13 +110,16 @@ impl Engine {
             }
             let mut region = zone.region.clone();
             let span = region.end.saturating_sub(region.start);
-            let script = u64::from(n.offset) * u64::from(zone.sample_rate) / 1_000_000;
-            let script = if zone.offset_limited {
-                if script > zone.start_mod { 0 } else { script }
+            let script = if n.offset == 0 {
+                0
             } else {
-                script.min(span)
+                let raw = u64::from(n.offset) * u64::from(zone.sample_rate) / 1_000_000;
+                if zone.offset_limited {
+                    if raw > zone.start_mod { 0 } else { raw }
+                } else {
+                    raw.min(span)
+                }
             };
-            let now_secs = self.now.0 as f32 / self.rate as f32;
             let pre_age = modulators::Age {
                 now: now_secs,
                 ..modulators::Age::START
@@ -173,24 +185,24 @@ impl Engine {
             let pan = self.group_pan(zone);
             let (gain, lag) = self.voice_gain(zone, &n, factor, onset, pan);
             let (step, bend) = self.step(zone, &n, onset);
-            let release_base = self
-                .groups
-                .get(zone.group as usize)
-                .map_or(0, |g| g.envelope.release);
+            let (release_base, oscillator, granular, speed) =
+                match self.groups.get(zone.group as usize) {
+                    Some(g) => (
+                        g.envelope.release,
+                        g.oscillator,
+                        g.granular
+                            .map(|spec| kontra_voice::Granular::new(spec, self.rate)),
+                        g.speed.map_or(1.0, f64::from),
+                    ),
+                    None => (0, None, None, 1.0),
+                };
             let start = VoiceStart {
                 region,
                 loop_shift,
                 mix,
                 read,
-                oscillator: self
-                    .groups
-                    .get(zone.group as usize)
-                    .and_then(|g| g.oscillator),
-                granular: self
-                    .groups
-                    .get(zone.group as usize)
-                    .and_then(|g| g.granular)
-                    .map(|spec| kontra_voice::Granular::new(spec, self.rate)),
+                oscillator,
+                granular,
                 step: voice_gain::bent(
                     self.plan.route_pitch,
                     step,
@@ -200,15 +212,14 @@ impl Engine {
                 lag,
                 envelope: self.envelope(zone, &n, onset),
                 fade: n.fade.filter(|_| attack),
-                speed: (self.groups.get(zone.group as usize))
-                    .and_then(|g| g.speed)
-                    .map_or(1.0, f64::from),
+                speed,
             };
             let now = self.now;
             let Some(i) = self
                 .free_slot()
                 .inspect(|&i| self.live_end = self.live_end.max(i + 1))
             else {
+                std::hint::cold_path();
                 #[cfg(feature = "trace")]
                 if let Some(trace) = &self.trace {
                     trace.routes.finish_onset(None);
@@ -260,7 +271,9 @@ impl Engine {
                     }
                 }
             }
+            self.behaviour.started(zone.group, now_us);
             let Some(slot) = self.voices.get_mut(i) else {
+                std::hint::cold_path();
                 self.lfo_phase_scratch = lfo_phase;
                 self.stretch_scratch = stretch;
                 continue;

@@ -198,51 +198,22 @@ pub fn saved(version: u16, public: &[u8]) -> Option<[f32; 15]> {
     ])
 }
 
-/// Single-encoding module descriptor for Flair (`0x5c`).
-pub static MODULE: crate::module::Module = crate::module::Module {
+crate::define_array_effect! {
+    n: 15,
     id: crate::module::ids::FLAIR,
     module_id: 0x5c,
     versions: (0, u32::MAX),
     name: "Flair",
     script_type: 42,
     mix: crate::module::MixMode::OwnMix,
-    knobs: crate::module::KNOBS.split_at(15).0,
-    build: |p| Some(flair(p.try_into().ok()?)),
-};
-
-/// A Flair's knobs from saved positions as a script moves them.
-pub fn model_from(saved: [f32; 15]) -> ir::KnobModel {
-    MODULE.knob_model(&saved)
-}
-
-/// A Flair's knobs as a script moves them: every move rebuilds it from all.
-pub fn model() -> ir::KnobModel {
-    model_from(INIT)
-}
-
-/// What `$EFFECT_TYPE_FLAIR` (42) loads: [`INIT`], every knob through [`model`].
-pub fn slot_type() -> ir::SlotType {
-    MODULE.slot_type(&INIT)
-}
-
-/// The KSP names of [`model`]'s knobs (excluding the rate unit).
-pub fn rows() -> [(&'static str, ir::KnobTarget, ir::Law); 14] {
-    use crate::module::{RAW_LAW, UNIT_LAW, knob_row};
-    [
-        knob_row("$ENGINE_PAR_FLAIR_MODE", 0, RAW_LAW),
-        knob_row("$ENGINE_PAR_FLAIR_CHORD", 1, RAW_LAW),
-        knob_row("$ENGINE_PAR_FLAIR_INVERT_PHASE", 2, RAW_LAW),
-        knob_row("$ENGINE_PAR_FLAIR_RATE", 3, UNIT_LAW),
-        knob_row("$ENGINE_PAR_FLAIR_FEEDBACK", 5, UNIT_LAW),
-        knob_row("$ENGINE_PAR_FLAIR_AMOUNT", 6, UNIT_LAW),
-        knob_row("$ENGINE_PAR_FLAIR_WIDTH", 7, UNIT_LAW),
-        knob_row("$ENGINE_PAR_FLAIR_PITCH", 8, RAW_LAW),
-        knob_row("$ENGINE_PAR_FLAIR_DAMPING", 9, UNIT_LAW),
-        knob_row("$ENGINE_PAR_FLAIR_VOICES", 10, UNIT_LAW),
-        knob_row("$ENGINE_PAR_FLAIR_DETUNE", 11, UNIT_LAW),
-        knob_row("$ENGINE_PAR_FLAIR_MIX", 12, UNIT_LAW),
-        knob_row("$ENGINE_PAR_FLAIR_OFFSET", 13, UNIT_LAW),
-        knob_row("$ENGINE_PAR_FLAIR_SCANMODE", 14, RAW_LAW),
+    build: flair,
+    prefix: "FLAIR_",
+    rows: [
+        0 => MODE : raw,         1 => CHORD : raw,         2 => INVERT_PHASE : raw,
+        3 => RATE : unit,        5 => FEEDBACK : unit,     6 => AMOUNT : unit,
+        7 => WIDTH : unit,       8 => PITCH : raw,         9 => DAMPING : unit,
+        10 => VOICES : unit,    11 => DETUNE : unit,      12 => MIX : unit,
+        13 => OFFSET : unit,    14 => SCANMODE : raw,
     ]
 }
 

@@ -22,6 +22,16 @@ pub struct Diagnostic {
     pub message: String,
 }
 
+impl Diagnostic {
+    fn lua(module: &str, e: mlua::Error) -> Self {
+        Self {
+            module: module.to_owned(),
+            line: None,
+            message: e.to_string(),
+        }
+    }
+}
+
 /// A primitive the page draws, with its properties, its modifiers in order
 /// (`frame`, `padding`, ...) and its children.
 #[derive(Clone, Debug, PartialEq)]
@@ -132,26 +142,20 @@ pub fn load(modules: &[(String, String)], entry: &str) -> Result<Page, Diagnosti
         })?;
         sources.insert(name, lua);
     }
-    let fail = |module: &str| {
-        let module = module.to_owned();
-        move |e: mlua::Error| Diagnostic {
-            module: module.clone(),
-            line: None,
-            message: e.to_string(),
-        }
-    };
     let arena = crate::alloc::Claim::arena();
     let load = arena.load();
-    let (lua, checkpoints, limit) = crate::sandbox().map_err(fail("native_ui"))?;
-    lua.load(PRELUDE)
-        .set_name("native_ui")
-        .exec()
-        .map_err(fail("native_ui"))?;
-    let require = require(&lua, sources).map_err(fail("native_ui"))?;
-    lua.globals()
-        .set("require", require.clone())
-        .map_err(fail("native_ui"))?;
-    let root = require.call::<Function>(entry).map_err(fail(entry))?;
+    let (lua, checkpoints, limit) =
+        crate::sandbox().map_err(|e| Diagnostic::lua("native_ui", e))?;
+    let require = (|| -> mlua::Result<Function> {
+        lua.load(PRELUDE).set_name("native_ui").exec()?;
+        let req = require(&lua, sources)?;
+        lua.globals().set("require", req.clone())?;
+        Ok(req)
+    })()
+    .map_err(|e| Diagnostic::lua("native_ui", e))?;
+    let root = require
+        .call::<Function>(entry)
+        .map_err(|e| Diagnostic::lua(entry, e))?;
     limit.store(crate::CHECKPOINTS, Ordering::Relaxed);
     drop(load);
     Ok(Page {
@@ -165,8 +169,13 @@ pub fn load(modules: &[(String, String)], entry: &str) -> Result<Page, Diagnosti
 /// Strips a `.nui` or `.lua` module extension case-insensitively.
 fn strip_module_ext(path: &str) -> &str {
     for ext in [".nui", ".lua"] {
-        if path.len() >= ext.len() && path[path.len() - ext.len()..].eq_ignore_ascii_case(ext) {
-            return &path[..path.len() - ext.len()];
+        if let Some(stem) = path.len().checked_sub(ext.len()).and_then(|n| {
+            path.get(n..)?
+                .eq_ignore_ascii_case(ext)
+                .then(|| path.get(..n))
+                .flatten()
+        }) {
+            return stem;
         }
     }
     path
@@ -221,40 +230,49 @@ fn require(lua: &Lua, sources: HashMap<String, String>) -> mlua::Result<Function
 }
 
 impl Page {
+    fn run_lua<T>(
+        &self,
+        reset: bool,
+        f: impl FnOnce(&Lua) -> mlua::Result<T>,
+    ) -> Result<T, Diagnostic> {
+        if reset {
+            self.checkpoints.store(0, Ordering::Relaxed);
+        }
+        f(&self.lua).map_err(|e| Diagnostic::lua("native_ui", e))
+    }
+
+    fn write_controls(lua: &Lua, controls: &[Control]) -> mlua::Result<()> {
+        let all: Table = lua.globals().get("__controls")?;
+        for c in controls {
+            let t = lua.create_table()?;
+            t.set("label", c.label.as_str())?;
+            t.set("value_text", c.value_text.as_str())?;
+            t.set("min", c.min)?;
+            t.set("max", c.max)?;
+            t.set("default", c.default)?;
+            t.set("normalized", c.normalized)?;
+            t.set("text", c.text.as_deref())?;
+            let entries = lua.create_table()?;
+            for (n, (text, value)) in (1..).zip(&c.entries) {
+                let e = lua.create_table()?;
+                e.set("text", text.as_str())?;
+                e.set("value", *value)?;
+                e.set("shown", true)?;
+                entries.set(n, e)?;
+            }
+            t.set("entries", entries)?;
+            all.set(c.name.as_str(), t)?;
+        }
+        Ok(())
+    }
+
     /// The controls the page's parameters read their properties from, over
     /// those it had.
     ///
     /// # Errors
     /// Only when the state is out of memory.
     pub fn set_controls(&mut self, controls: &[Control]) -> Result<(), Diagnostic> {
-        let fail = |e: mlua::Error| Diagnostic {
-            module: "native_ui".into(),
-            line: None,
-            message: e.to_string(),
-        };
-        let lua = &self.lua;
-        let all: Table = lua.globals().get("__controls").map_err(fail)?;
-        for c in controls {
-            let t = lua.create_table().map_err(fail)?;
-            t.set("label", c.label.as_str()).map_err(fail)?;
-            t.set("value_text", c.value_text.as_str()).map_err(fail)?;
-            t.set("min", c.min).map_err(fail)?;
-            t.set("max", c.max).map_err(fail)?;
-            t.set("default", c.default).map_err(fail)?;
-            t.set("normalized", c.normalized).map_err(fail)?;
-            t.set("text", c.text.as_deref()).map_err(fail)?;
-            let entries = lua.create_table().map_err(fail)?;
-            for (n, (text, value)) in (1..).zip(&c.entries) {
-                let e = lua.create_table().map_err(fail)?;
-                e.set("text", text.as_str()).map_err(fail)?;
-                e.set("value", *value).map_err(fail)?;
-                e.set("shown", true).map_err(fail)?;
-                entries.set(n, e).map_err(fail)?;
-            }
-            t.set("entries", entries).map_err(fail)?;
-            all.set(c.name.as_str(), t).map_err(fail)?;
-        }
-        Ok(())
+        self.run_lua(false, |lua| Self::write_controls(lua, controls))
     }
 
     /// The tree as it stands, with `params` (control name and value) read
@@ -263,20 +281,17 @@ impl Page {
     /// # Errors
     /// The page's runtime error, as Luau reports it.
     pub fn render(&mut self, params: &[(String, f64)]) -> Result<Option<Node>, Diagnostic> {
-        let fail = |e: mlua::Error| Diagnostic {
-            module: "native_ui".into(),
-            line: None,
-            message: e.to_string(),
-        };
-        self.checkpoints.store(0, Ordering::Relaxed);
-        let globals = self.lua.globals();
-        let table: Table = globals.get("__params").map_err(fail)?;
-        for (name, value) in params {
-            table.set(name.as_str(), *value).map_err(fail)?;
-        }
-        let render: Function = globals.get("__render").map_err(fail)?;
-        let tree: Value = render.call(self.root.clone()).map_err(fail)?;
-        Ok(node(&tree))
+        let root = self.root.clone();
+        self.run_lua(true, |lua| {
+            let globals = lua.globals();
+            let table: Table = globals.get("__params")?;
+            for (name, value) in params {
+                table.set(name.as_str(), *value)?;
+            }
+            let render: Function = globals.get("__render")?;
+            let tree: Value = render.call(root)?;
+            Ok(node(&tree))
+        })
     }
 
     /// Whether a state changed since the page last rendered: an
@@ -298,42 +313,26 @@ impl Page {
         position: [f64; 2],
         frame: [f64; 2],
     ) -> Result<Vec<(String, f64)>, Diagnostic> {
-        let fail = |e: mlua::Error| Diagnostic {
-            module: "native_ui".into(),
-            line: None,
-            message: e.to_string(),
-        };
-        self.checkpoints.store(0, Ordering::Relaxed);
-        let lua = &self.lua;
-        let pair = |a: &str, b: &str, [x, y]: [f64; 2]| -> mlua::Result<Table> {
-            let t = lua.create_table()?;
-            t.set(a, x)?;
-            t.set(b, y)?;
-            Ok(t)
-        };
-        let event = lua.create_table().map_err(fail)?;
-        event
-            .set("position", pair("x", "y", position).map_err(fail)?)
-            .map_err(fail)?;
-        event
-            .set("start_position", pair("x", "y", position).map_err(fail)?)
-            .map_err(fail)?;
-        event
-            .set("delta", pair("x", "y", [0.; 2]).map_err(fail)?)
-            .map_err(fail)?;
-        event
-            .set("frame", pair("width", "height", frame).map_err(fail)?)
-            .map_err(fail)?;
-        event
-            .set("modifiers", lua.create_table().map_err(fail)?)
-            .map_err(fail)?;
-        let call: Function = lua.globals().get("__call").map_err(fail)?;
-        let writes: Table = call.call((n, event)).map_err(fail)?;
-        Ok(writes
-            .sequence_values::<Table>()
-            .flatten()
-            .filter_map(|w| Some((w.get::<String>(1).ok()?, w.get::<f64>(2).ok()?)))
-            .collect())
+        self.run_lua(true, |lua| {
+            let pair = |a: &str, b: &str, [x, y]: [f64; 2]| -> mlua::Result<Table> {
+                let t = lua.create_table()?;
+                t.set(a, x)?;
+                t.set(b, y)?;
+                Ok(t)
+            };
+            let event = lua.create_table()?;
+            event.set("position", pair("x", "y", position)?)?;
+            event.set("start_position", pair("x", "y", position)?)?;
+            event.set("delta", pair("x", "y", [0.; 2])?)?;
+            event.set("frame", pair("width", "height", frame)?)?;
+            event.set("modifiers", lua.create_table()?)?;
+            let writes: Table = lua.globals().get::<Function>("__call")?.call((n, event))?;
+            Ok(writes
+                .sequence_values::<Table>()
+                .flatten()
+                .filter_map(|w| Some((w.get::<String>(1).ok()?, w.get::<f64>(2).ok()?)))
+                .collect())
+        })
     }
 
     /// Paints canvas `n` (its `paint` callback) in a `frame` (width,
@@ -342,41 +341,37 @@ impl Page {
     /// # Errors
     /// The page's runtime error, as Luau reports it.
     pub fn paint(&mut self, n: u32, [w, h]: [f64; 2]) -> Result<Vec<Paint>, Diagnostic> {
-        let fail = |e: mlua::Error| Diagnostic {
-            module: "native_ui".into(),
-            line: None,
-            message: e.to_string(),
-        };
-        self.checkpoints.store(0, Ordering::Relaxed);
-        let paint: Function = self.lua.globals().get("__paint").map_err(fail)?;
-        let out: Table = paint.call((n, w, h)).map_err(fail)?;
-        let rgba = |t: &Table, k: &str| -> Option<Rgba> {
-            let c = t.get::<Table>(k).ok()?;
-            let ch =
-                |k: &str, max: f64| (c.get::<f64>(k).unwrap_or(0.) * max).clamp(0., 255.) as u8;
-            Some(Rgba {
-                r: ch("r", 1.),
-                g: ch("g", 1.),
-                b: ch("b", 1.),
-                a: ch("a", 255.),
-            })
-        };
-        Ok(out
-            .sequence_values::<Table>()
-            .flatten()
-            .map(|t| Paint {
-                path: (t.get::<Table>("path"))
-                    .map(|p| {
-                        p.sequence_values::<Table>()
-                            .flatten()
-                            .filter_map(seg)
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                fill: rgba(&t, "fill"),
-                stroke: rgba(&t, "stroke").map(|c| (c, t.get::<f64>("width").unwrap_or(1.))),
-            })
-            .collect())
+        self.run_lua(true, |lua| {
+            let out: Table = lua.globals().get::<Function>("__paint")?.call((n, w, h))?;
+            let rgba = |t: &Table, k: &str| -> Option<Rgba> {
+                let c = t.get::<Table>(k).ok()?;
+                let ch =
+                    |k: &str, max: f64| (c.get::<f64>(k).unwrap_or(0.) * max).clamp(0., 255.) as u8;
+                Some(Rgba {
+                    r: ch("r", 1.),
+                    g: ch("g", 1.),
+                    b: ch("b", 1.),
+                    a: ch("a", 255.),
+                })
+            };
+            Ok(out
+                .sequence_values::<Table>()
+                .flatten()
+                .map(|t| Paint {
+                    path: t
+                        .get::<Table>("path")
+                        .map(|p| {
+                            p.sequence_values::<Table>()
+                                .flatten()
+                                .filter_map(seg)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    fill: rgba(&t, "fill"),
+                    stroke: rgba(&t, "stroke").map(|c| (c, t.get::<f64>("width").unwrap_or(1.))),
+                })
+                .collect())
+        })
     }
 
     /// Takes `params` (control name and value) and `controls` (their
@@ -392,39 +387,34 @@ impl Page {
         params: &[(String, f64)],
         controls: &[Control],
     ) -> Result<Vec<(String, Option<Node>)>, Diagnostic> {
-        let fail = |e: mlua::Error| Diagnostic {
-            module: "native_ui".into(),
-            line: None,
-            message: e.to_string(),
-        };
-        let globals = self.lua.globals();
-        let table: Table = globals.get("__params").map_err(fail)?;
-        let changed = self.lua.create_table().map_err(fail)?;
-        for (name, value) in params {
-            if table.get::<Option<f64>>(name.as_str()).map_err(fail)? != Some(*value) {
-                table.set(name.as_str(), *value).map_err(fail)?;
-                changed.set(name.as_str(), true).map_err(fail)?;
+        self.run_lua(false, |lua| {
+            let globals = lua.globals();
+            let table: Table = globals.get("__params")?;
+            let changed = lua.create_table()?;
+            for (name, value) in params {
+                if table.get::<Option<f64>>(name.as_str())? != Some(*value) {
+                    table.set(name.as_str(), *value)?;
+                    changed.set(name.as_str(), true)?;
+                }
             }
-        }
-        self.set_controls(controls)?;
-        for c in controls {
-            changed.set(c.name.as_str(), true).map_err(fail)?;
-        }
-        let dirty: bool = globals.get("__dirty").map_err(fail)?;
-        if changed.is_empty() && !dirty {
-            return Ok(Vec::new());
-        }
-        self.checkpoints.store(0, Ordering::Relaxed);
-        let update: Function = globals.get("__update").map_err(fail)?;
-        let out: Table = update.call(changed).map_err(fail)?;
-        Ok(out
-            .sequence_values::<Table>()
-            .flatten()
-            .filter_map(|r| {
-                let path = r.get::<String>("path").ok()?;
-                Some((path, node(&r.get::<Value>("tree").ok()?)))
-            })
-            .collect())
+            Self::write_controls(lua, controls)?;
+            for c in controls {
+                changed.set(c.name.as_str(), true)?;
+            }
+            if changed.is_empty() && !globals.get::<bool>("__dirty")? {
+                return Ok(Vec::new());
+            }
+            self.checkpoints.store(0, Ordering::Relaxed);
+            let out: Table = globals.get::<Function>("__update")?.call(changed)?;
+            Ok(out
+                .sequence_values::<Table>()
+                .flatten()
+                .filter_map(|r| {
+                    let path = r.get::<String>("path").ok()?;
+                    Some((path, node(&r.get::<Value>("tree").ok()?)))
+                })
+                .collect())
+        })
     }
 }
 

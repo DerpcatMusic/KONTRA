@@ -4,7 +4,10 @@
 #[cfg(feature = "align")]
 pub mod align;
 pub mod browser;
+pub mod edit;
 pub mod instrument;
+pub mod kinds;
+pub mod mixer;
 pub use kontra_face::perf_view;
 pub mod persist;
 pub mod presets;
@@ -42,3 +45,28 @@ mod error {
 }
 
 pub use error::Error;
+
+/// Adapts [`kontra_protocol::LoadProgress`] to [`kontra_stream::LoadObserver`]
+/// so `kontra-stream` stays decoupled from `kontra-protocol`.
+pub struct ProtocolProgress(pub std::sync::Arc<kontra_protocol::LoadProgress>);
+
+impl kontra_stream::LoadObserver for ProtocolProgress {
+    fn begin(&self) {
+        self.0.begin();
+    }
+    fn set_stage(&self, stage: u8) {
+        let s = match stage {
+            1 => kontra_protocol::LoadStage::Samples,
+            2 => kontra_protocol::LoadStage::Scripts,
+            3 => kontra_protocol::LoadStage::Interface,
+            _ => kontra_protocol::LoadStage::Reading,
+        };
+        self.0.stage(s);
+    }
+    fn sample_total(&self, bytes: u64) {
+        self.0.sample_total(bytes);
+    }
+    fn samples(&self, bytes: u64) {
+        self.0.samples(bytes);
+    }
+}

@@ -66,81 +66,19 @@ const fn model(
 use Map::Read;
 use kontra_kontakt_effects::module::{KNOBS, MixMode, Module};
 
-const ID_LOFI: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 52);
-const ID_HILBERT_LIMITER: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 53);
-const ID_LIMITER: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 54);
-const ID_INVERTER: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 55);
-const ID_GAINER: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 56);
-const ID_SATURATION: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 57);
-const ID_CONVOLUTION: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 58);
-const ID_STEREO: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 59);
-const ID_FILTER: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 60);
-
-struct LofiModel;
-impl ir::EffectModel for LofiModel {
-    fn build(&self, params: &[f32]) -> Option<ir::EffectKind> {
-        let &[noise, color, bits, freq] = params else {
-            return None;
-        };
-        Some(crate::drive::lofi(bits, freq, noise, color))
-    }
-
-    fn build_effect(&self, params: &[f32], current: &ir::Effect) -> Option<ir::Effect> {
-        let &[noise, color, ..] = params else {
-            return None;
-        };
-        let mut kind = current.kind.clone();
-        if let ir::EffectKind::Crush(c) = &mut kind {
-            c.noise = if noise >= 0.001 { noise * 0.075 } else { 0.0 };
-            c.noise_tone = 1.0 - 0.9 * color.clamp(0.0, 1.0);
-        } else {
-            kind = self.build(params)?;
-        }
-        Some(ir::Effect { kind, ..*current })
-    }
-}
-static LOFI_EFFECT_MODEL: LofiModel = LofiModel;
-
-struct SaturationModel;
-impl ir::EffectModel for SaturationModel {
-    fn build(&self, params: &[f32]) -> Option<ir::EffectKind> {
-        let &[algo, shape] = params else {
-            return None;
-        };
-        crate::drive::saturation_mode(algo.round() as i32, shape)
-    }
-
-    fn build_effect(&self, params: &[f32], current: &ir::Effect) -> Option<ir::Effect> {
-        let &[algo, saved_shape] = params else {
-            return None;
-        };
-        let shape = match &current.kind {
-            ir::EffectKind::Shaper(s) => match s.curve {
-                ir::DriveCurve::Soft(x) => x,
-                ir::DriveCurve::Blend { t, .. } => 2.0 * t - 1.0,
-                _ => saved_shape,
-            },
-            _ => saved_shape,
-        };
-        let kind = crate::drive::saturation_mode(algo.round() as i32, shape)?;
-        Some(ir::Effect { kind, ..*current })
-    }
-}
-static SATURATION_EFFECT_MODEL: SaturationModel = SaturationModel;
-
 /// Builds Stereo Modeller (`0x1f`) as `EffectKind::Stereo` when pseudo is off,
 /// or as a zero-feedback Haas delay (`10 * width^3` ms on the right channel)
 /// when `$ENGINE_PAR_STEREO_PSEUDO` is enabled.
 fn build_stereo(width: f32, pan: f32, pseudo: bool) -> ir::EffectKind {
-    let width = width.clamp(0.0, 1.0);
-    let pan = pan.clamp(-1.0, 1.0);
+    let (width, pan) = (width.clamp(0.0, 1.0), pan.clamp(-1.0, 1.0));
     if !pseudo {
         return ir::EffectKind::Stereo { width, pan };
     }
-    let delay_ms = 10.0 * width.powi(3);
-    let half = delay_ms * 0.5;
-    let l_gain = (1.0 - pan.max(0.0)).clamp(0.0, 1.0);
-    let r_gain = (1.0 + pan.min(0.0)).clamp(0.0, 1.0);
+    let half = 5.0 * width.powi(3);
+    let (l_gain, r_gain) = (
+        (1.0 - pan.max(0.0)).clamp(0.0, 1.0),
+        (1.0 + pan.min(0.0)).clamp(0.0, 1.0),
+    );
     ir::EffectKind::Delay(ir::Delay {
         time: ir::DelayTime::Ms(half + 0.05),
         depth_ms: 0.0,
@@ -163,161 +101,98 @@ fn build_stereo(width: f32, pan: f32, pseudo: bool) -> ir::EffectKind {
     })
 }
 
-struct StereoModel;
-impl ir::EffectModel for StereoModel {
-    fn build(&self, params: &[f32]) -> Option<ir::EffectKind> {
-        let &[pseudo, width, pan] = params else {
-            return None;
-        };
-        Some(build_stereo(width, pan, pseudo >= 0.5))
-    }
+/// Declarative single-table generator for local Kontakt [`Module`] statics and [`ir::ModelId`]s.
+macro_rules! fx_modules {
+    ($( $id:ident (+$off:expr) => $stat:ident { mod_id: $mid:expr, ver: $ver:expr, name: $name:expr, ty: $ty:expr, mix: $mix:ident, knobs: $kn:expr, build: $bld:expr } ),+ $(,)?) => {
+        $(
+            const $id: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + $off);
+            pub(crate) static $stat: Module = Module {
+                id: $id, module_id: $mid, versions: $ver, name: $name, script_type: $ty,
+                mix: MixMode::$mix, knobs: KNOBS.split_at($kn).0, build: $bld,
+            };
+        )+
+    };
+}
 
+/// Stateless [`ir::EffectModel`] adapter that delegates `build` and `build_effect` to pure functions.
+struct FnEffectModel {
+    build_fn: fn(&[f32]) -> Option<ir::EffectKind>,
+    effect_fn: fn(&[f32], &ir::Effect) -> Option<ir::Effect>,
+}
+impl ir::EffectModel for FnEffectModel {
+    fn build(&self, params: &[f32]) -> Option<ir::EffectKind> {
+        (self.build_fn)(params)
+    }
     fn build_effect(&self, params: &[f32], current: &ir::Effect) -> Option<ir::Effect> {
-        let &[pseudo, saved_width, saved_pan] = params else {
-            return None;
-        };
-        let (width, pan) = match &current.kind {
-            ir::EffectKind::Stereo { width, pan } => (*width, *pan),
-            _ => (saved_width, saved_pan),
-        };
-        let kind = build_stereo(width, pan, pseudo >= 0.5);
-        Some(ir::Effect { kind, ..*current })
+        (self.effect_fn)(params, current)
     }
 }
-static STEREO_EFFECT_MODEL: StereoModel = StereoModel;
 
-pub(crate) static LOFI_MODULE: Module = Module {
-    id: ID_LOFI,
-    module_id: 0x20,
-    versions: (0, u32::MAX),
-    name: "Lo-Fi",
-    script_type: 8,
-    mix: MixMode::InPlace,
-    knobs: KNOBS.split_at(2).0,
-    build: |p| {
-        let &[noise, color, bits, freq] = p else {
+fx_modules! {
+    ID_LOFI (+52) => LOFI_MODULE { mod_id: 0x20, ver: (0, u32::MAX), name: "Lo-Fi", ty: 8, mix: InPlace, knobs: 2, build: |p| match *p { [n, c, b, f] => Some(crate::drive::lofi(b, f, n, c)), _ => None } },
+    ID_HILBERT_LIMITER (+53) => HILBERT_LIMITER_MODULE { mod_id: 0x5f, ver: (0x51, 0x51), name: "Hilbert Limiter", ty: 45, mix: InPlace, knobs: 3, build: |p| match *p { [t, r, c] => Some(ir::EffectKind::Limiter(crate::laws::transparent_limiter(t, r, c))), _ => None } },
+    ID_LIMITER (+54) => LIMITER_MODULE { mod_id: 0x1c, ver: (0, u32::MAX), name: "Limiter", ty: 3, mix: InPlace, knobs: 0, build: |p| match *p { [g, r] => Some(ir::EffectKind::Limiter(crate::laws::limiter(g, r))), _ => None } },
+    ID_INVERTER (+55) => INVERTER_MODULE { mod_id: 0x1a, ver: (0, u32::MAX), name: "Inverter", ty: 4, mix: InPlace, knobs: 2, build: |p| match *p { [ph, sw] => Some(ir::EffectKind::Invert { phase: ph >= 0.5, swap: sw >= 0.5 }), _ => None } },
+    ID_GAINER (+56) => GAINER_MODULE { mod_id: 0x13, ver: (0, u32::MAX), name: "Gainer", ty: 20, mix: InPlace, knobs: 0, build: |p| p.first().copied().map(ir::EffectKind::Gain) },
+    ID_SATURATION (+57) => SATURATION_MODULE { mod_id: 0x1d, ver: (0, u32::MAX), name: "Saturation", ty: 6, mix: InPlace, knobs: 1, build: |p| match *p { [a, s] => crate::drive::saturation_mode(a.round() as i32, s), _ => None } },
+    ID_CONVOLUTION (+58) => CONVOLUTION_MODULE { mod_id: 0x16, ver: (0, u32::MAX), name: "Convolution", ty: 19, mix: WetDry, knobs: 0, build: |_| None },
+    ID_STEREO (+59) => STEREO_MODULE { mod_id: 0x1f, ver: (0, u32::MAX), name: "Stereo Modeller", ty: 9, mix: InPlace, knobs: 1, build: |p| match *p { [ps, w, pan] => Some(build_stereo(w, pan, ps >= 0.5)), _ => None } },
+    ID_FILTER (+60) => FILTER_MODULE { mod_id: 0x18, ver: (0, u32::MAX), name: "Filter", ty: 7, mix: InPlace, knobs: 0, build: |_| None },
+}
+
+static LOFI_EFFECT_MODEL: FnEffectModel = FnEffectModel {
+    build_fn: LOFI_MODULE.build,
+    effect_fn: |params, current| {
+        let &[noise, color, ..] = params else {
             return None;
         };
-        Some(crate::drive::lofi(bits, freq, noise, color))
+        let mut kind = current.kind.clone();
+        if let ir::EffectKind::Crush(c) = &mut kind {
+            c.noise = if noise >= 0.001 { noise * 0.075 } else { 0.0 };
+            c.noise_tone = 1.0 - 0.9 * color.clamp(0.0, 1.0);
+        } else {
+            kind = (LOFI_MODULE.build)(params)?;
+        }
+        Some(ir::Effect { kind, ..*current })
     },
 };
 
-pub(crate) static HILBERT_LIMITER_MODULE: Module = Module {
-    id: ID_HILBERT_LIMITER,
-    module_id: 0x5f,
-    versions: (0x51, 0x51),
-    name: "Hilbert Limiter",
-    script_type: 45,
-    mix: MixMode::InPlace,
-    knobs: KNOBS.split_at(3).0,
-    build: |p| {
-        let &[threshold, release, ceiling] = p else {
+static SATURATION_EFFECT_MODEL: FnEffectModel = FnEffectModel {
+    build_fn: SATURATION_MODULE.build,
+    effect_fn: |params, current| {
+        let &[algo, saved_shape] = params else {
             return None;
         };
-        Some(ir::EffectKind::Limiter(crate::laws::transparent_limiter(
-            threshold, release, ceiling,
-        )))
-    },
-};
-
-pub(crate) static LIMITER_MODULE: Module = Module {
-    id: ID_LIMITER,
-    module_id: 0x1c,
-    versions: (0, u32::MAX),
-    name: "Limiter",
-    script_type: 3,
-    mix: MixMode::InPlace,
-    knobs: &[],
-    build: |p| {
-        let &[gain, release] = p else {
-            return None;
+        let shape = match &current.kind {
+            ir::EffectKind::Shaper(s) => match s.curve {
+                ir::DriveCurve::Soft(x) => x,
+                ir::DriveCurve::Blend { t, .. } => 2.0 * t - 1.0,
+                _ => saved_shape,
+            },
+            _ => saved_shape,
         };
-        Some(ir::EffectKind::Limiter(crate::laws::limiter(gain, release)))
-    },
-};
-
-pub(crate) static INVERTER_MODULE: Module = Module {
-    id: ID_INVERTER,
-    module_id: 0x1a,
-    versions: (0, u32::MAX),
-    name: "Inverter",
-    script_type: 4,
-    mix: MixMode::InPlace,
-    knobs: KNOBS.split_at(2).0,
-    build: |p| {
-        let &[phase, swap] = p else {
-            return None;
-        };
-        Some(ir::EffectKind::Invert {
-            phase: phase >= 0.5,
-            swap: swap >= 0.5,
+        Some(ir::Effect {
+            kind: crate::drive::saturation_mode(algo.round() as i32, shape)?,
+            ..*current
         })
     },
 };
 
-pub(crate) static GAINER_MODULE: Module = Module {
-    id: ID_GAINER,
-    module_id: 0x13,
-    versions: (0, u32::MAX),
-    name: "Gainer",
-    script_type: 20,
-    mix: MixMode::InPlace,
-    knobs: &[],
-    build: |p| p.first().copied().map(ir::EffectKind::Gain),
-};
-
-pub(crate) static SATURATION_MODULE: Module = Module {
-    id: ID_SATURATION,
-    module_id: 0x1d,
-    versions: (0, u32::MAX),
-    name: "Saturation",
-    script_type: 6,
-    mix: MixMode::InPlace,
-    knobs: KNOBS.split_at(1).0,
-    build: |p| {
-        let &[algo, shape] = p else {
+static STEREO_EFFECT_MODEL: FnEffectModel = FnEffectModel {
+    build_fn: STEREO_MODULE.build,
+    effect_fn: |params, current| {
+        let &[pseudo, sw, sp] = params else {
             return None;
         };
-        crate::drive::saturation_mode(algo.round() as i32, shape)
-    },
-};
-
-pub(crate) static CONVOLUTION_MODULE: Module = Module {
-    id: ID_CONVOLUTION,
-    module_id: 0x16,
-    versions: (0, u32::MAX),
-    name: "Convolution",
-    script_type: 19,
-    mix: MixMode::WetDry,
-    knobs: &[],
-    build: |_| None,
-};
-
-pub(crate) static STEREO_MODULE: Module = Module {
-    id: ID_STEREO,
-    module_id: 0x1f,
-    versions: (0, u32::MAX),
-    name: "Stereo Modeller",
-    script_type: 9,
-    mix: MixMode::InPlace,
-    knobs: KNOBS.split_at(1).0,
-    build: |p| {
-        let &[pseudo, width, pan] = p else {
-            return None;
+        let (w, p) = match &current.kind {
+            ir::EffectKind::Stereo { width, pan } => (*width, *pan),
+            _ => (sw, sp),
         };
-        Some(build_stereo(width, pan, pseudo >= 0.5))
+        Some(ir::Effect {
+            kind: build_stereo(w, p, pseudo >= 0.5),
+            ..*current
+        })
     },
-};
-
-pub(crate) static FILTER_MODULE: Module = Module {
-    id: ID_FILTER,
-    module_id: 0x18,
-    versions: (0, u32::MAX),
-    name: "Filter",
-    script_type: 7,
-    mix: MixMode::InPlace,
-    knobs: &[],
-    build: |_| None,
 };
 
 /// KSP `$ENGINE_PAR_*` rows for the newly-wired live controls in this module:
@@ -1193,12 +1068,17 @@ pub(crate) fn program(program: &Program, impulses: &mut Impulses, notes: &mut No
                 // KT-22: v0x12 carries two trailing flag bytes: phase invert
                 // (`unknown_tail[0]`) and L/R swap (`unknown_tail[1]`), applied
                 // after the bus's insert rack and before volume/pan. A bus routed
-                // to a host output (`output != -1`) skips instrument racks in the
-                // reference host and is still reported because multi-out stems
-                // route through main here.
+                // to a host output (`output != -1`) skips the instrument racks.
+                // Output n > 0 is stem n, which skips them here too; output 0 is
+                // the main stem, which still runs them, so it is reported.
                 let (mut phase_invert, mut swap_lr) = (false, false);
+                let output = params
+                    .as_ref()
+                    .and_then(|p| u8::try_from(p.output).ok())
+                    .filter(|&o| o < 16)
+                    .unwrap_or(0);
                 if let Some(p) = &params {
-                    if p.output != -1 {
+                    if p.output != -1 && output == 0 {
                         notes.add(
                             ir::Impact::Audible,
                             "instrument bus output routing",
@@ -1227,6 +1107,7 @@ pub(crate) fn program(program: &Program, impulses: &mut Impulses, notes: &mut No
                         .map_or(0.0, |p| crate::translate::db(p.volume)),
                     pan: params.as_ref().map_or(0.0, |p| p.pan.clamp(-1.0, 1.0)),
                     to_main: true,
+                    output,
                     ..ir::Bus::new("")
                 });
                 let array = bus.and_then(|bus| {
@@ -1673,10 +1554,17 @@ mod tests {
             }
         );
 
-        // Non-default output routing still diagnoses cleanly.
+        // Output n > 0 is stem n, which skips the instrument racks as the
+        // reference does: encoded, nothing lost.
         let mut notes2 = Notes::default();
-        let _ = program(&make_program(2, &[0, 0, 0, 0]), &mut impulses, &mut notes2);
-        let diags = notes2.finish();
+        let routed = program(&make_program(2, &[0, 0, 0, 0]), &mut impulses, &mut notes2);
+        assert!(notes2.finish().is_empty());
+        assert_eq!(routed.buses[0].output, 2);
+        // Output 0 is the main stem, which still runs the instrument racks.
+        let mut notes3 = Notes::default();
+        let main = program(&make_program(0, &[0, 0, 0, 0]), &mut impulses, &mut notes3);
+        assert_eq!(main.buses[0].output, 0);
+        let diags = notes3.finish();
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].impact, ir::Impact::Audible);
         assert_eq!(diags[0].feature, "instrument bus output routing");

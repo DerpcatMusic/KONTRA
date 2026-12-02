@@ -2,13 +2,14 @@
 //! LFOs. Evaluated in closed form once per span; a voice carries only the
 //! cycles live rate routes added to its LFOs ([`Age::warp`]).
 
+use std::cell::Cell;
+
 use kontra_ir as ir;
 use kontra_time::SampleTime;
 
 use crate::ledger::Note;
 use crate::voice_gain::{self, GROUP_PAN_TAU_MS};
-use crate::{Engine, MAX_SPAN};
-use std::cell::Cell;
+use crate::{Engine, MAX_SPAN, mod_bits};
 
 /// Source values read more than once while one voice refreshes (per route,
 /// and again for the next refresh's ramp). Live only between [`Memo::begin`]
@@ -17,6 +18,9 @@ use std::cell::Cell;
 #[derive(Default)]
 pub(crate) struct Memo {
     live: Cell<bool>,
+    /// Monotonic generation stamped on every cached entry; `begin()` increments
+    /// it in O(1) instead of clearing all 48 cells per voice.
+    generation: Cell<u32>,
     lfo: [Slot; MEMO],
     envelope: [Slot; MEMO],
     zone_envelope: [Cell<Option<ZoneRead>>; 16],
@@ -25,60 +29,75 @@ pub(crate) struct Memo {
 /// A cached zone read for the current voice, including both position clocks.
 #[derive(Clone, Copy)]
 struct ZoneRead {
+    generation: u32,
     source: u8,
     position: [u64; 2],
     value: Option<f32>,
 }
 
-/// A source's value remembered at one age; `None` inside is "no value".
-type Aged = Option<(u64, Option<f32>)>;
+/// A source's value remembered at one age; `generation` matches `Memo::generation`.
+type Aged = (u32, u64, Option<f32>);
 
 /// Up to two ages (now, and the next refresh) per source.
 #[derive(Default)]
 struct Slot([Cell<Aged>; 2]);
 
 impl Memo {
+    #[inline]
     pub(crate) fn begin(&self) {
-        for s in self.lfo.iter().chain(&self.envelope) {
-            for c in &s.0 {
-                c.set(None);
+        let next = self.generation.get().wrapping_add(1);
+        if next == 0 {
+            std::hint::cold_path();
+            for c in self.lfo.iter().chain(&self.envelope).flat_map(|s| &s.0) {
+                c.set((0, 0, None));
             }
-        }
-        for entry in &self.zone_envelope {
-            entry.set(None);
+            for entry in &self.zone_envelope {
+                entry.set(None);
+            }
+            self.generation.set(1);
+        } else {
+            self.generation.set(next);
         }
         self.live.set(true);
     }
 
+    #[inline]
     pub(crate) fn end(&self) {
         self.live.set(false);
     }
 
+    #[inline]
     pub(crate) fn lfo(&self, n: u8, age: Age, f: impl FnOnce() -> Option<f32>) -> Option<f32> {
         self.read(self.lfo.get(usize::from(n)), age, f)
     }
 
+    #[inline]
     pub(crate) fn envelope(&self, n: u8, age: Age, f: impl FnOnce() -> Option<f32>) -> Option<f32> {
         self.read(self.envelope.get(usize::from(n)), age, f)
     }
 
+    #[inline]
     pub(crate) fn zone_envelope(
         &self,
         source: u8,
         age: Age,
         f: impl FnOnce() -> Option<f32>,
     ) -> Option<f32> {
-        if !self.live.get() {
-            return f();
-        }
-        let position = [age.sample_pos.to_bits(), age.unpitched_pos.to_bits()];
         let Some(entry) = self
-            .zone_envelope
-            .get(usize::from(source) % self.zone_envelope.len())
+            .live
+            .get()
+            .then(|| {
+                self.zone_envelope
+                    .get(usize::from(source) % self.zone_envelope.len())
+            })
+            .flatten()
         else {
             return f();
         };
+        let generation = self.generation.get();
+        let position = [age.sample_pos.to_bits(), age.unpitched_pos.to_bits()];
         if let Some(read) = entry.get()
+            && read.generation == generation
             && read.source == source
             && read.position == position
         {
@@ -86,6 +105,7 @@ impl Memo {
         }
         let value = f();
         entry.set(Some(ZoneRead {
+            generation,
             source,
             position,
             value,
@@ -93,17 +113,27 @@ impl Memo {
         value
     }
 
+    #[inline]
     fn read(&self, slot: Option<&Slot>, age: Age, f: impl FnOnce() -> Option<f32>) -> Option<f32> {
         let Some(slot) = slot.filter(|_| self.live.get()) else {
             return f();
         };
+        let generation = self.generation.get();
         let key = u64::from(age.held.to_bits()) << 32 | u64::from(age.now.to_bits());
-        if let Some((_, v)) = slot.0.iter().filter_map(Cell::get).find(|&(k, _)| k == key) {
-            return v;
+        let [c0, c1] = &slot.0;
+        let e0 = c0.get();
+        if e0.0 == generation && e0.1 == key {
+            return e0.2;
+        }
+        let e1 = c1.get();
+        if e1.0 == generation && e1.1 == key {
+            return e1.2;
         }
         let v = f();
-        if let Some(c) = slot.0.iter().find(|c| c.get().is_none()) {
-            c.set(Some((key, v)));
+        if e0.0 != generation {
+            c0.set((generation, key, v));
+        } else if e1.0 != generation {
+            c1.set((generation, key, v));
         }
         v
     }
@@ -156,8 +186,10 @@ impl Engine {
     }
 
     /// A voice's age now, from when it started and when its key went up.
+    #[inline]
     pub(crate) fn age(&self, started: SampleTime, released: Option<SampleTime>) -> Age<'static> {
-        let seconds = |t: SampleTime| t.0 as f32 / self.rate as f32;
+        let inv_rate = 1.0 / self.rate as f32;
+        let seconds = |t: SampleTime| t.0 as f32 * inv_rate;
         Age {
             held: seconds(SampleTime(self.now.0.saturating_sub(started.0))),
             released: released.map(|r| seconds(SampleTime(r.0.saturating_sub(started.0)))),
@@ -190,36 +222,112 @@ impl Engine {
         }
     }
 
-    /// Re-reads envelopes and LFOs for voices whose group has any, gliding
-    /// voices' lagging pitch and group pan, and every voice while a script modulation
-    /// ramps; once per [`MAX_SPAN`] grid step.
+    /// Re-reads envelopes and LFOs for voices whose group actually has active
+    /// time-varying routes, gliding voices' lagging pitch and group pan, and
+    /// script-mod ramps; skips static sustained voices in O(1) once per
+    /// [`MAX_SPAN`] grid step.
     pub(crate) fn refresh_timed(&mut self) {
-        let plan = self.plan.clone();
+        let end = self.live_end.min(self.voices.len());
+        if end == 0 {
+            return;
+        }
+        // Lazily cloned only if at least one voice needs a timed refresh, avoiding
+        // atomic Arc refcount churn on static sustained spans.
+        let mut plan_ref: Option<std::sync::Arc<crate::Plan>> = None;
         let ramping = self.now.0 < self.ramping_until;
-        for i in 0..self.live_end.min(self.voices.len()) {
+        let rate = self.rate;
+        let span = (MAX_SPAN - self.now.0 % MAX_SPAN) as f32 / rate as f32;
+        let law = self.plan.route_pitch;
+        // Per-group caches (zero allocation on stack):
+        // - `group_bits_cache`: `timed_target_bits` once per group (`u32::MAX` = uncomputed).
+        // - `group_mod_cache`: shared CC/Free-LFO/EnvelopeFollower Volume/Pan/Pitch routes
+        //   and pre-folded insert matrices once per active group.
+        let mut group_bits_cache = [u32::MAX; 256];
+        let mut group_mod_cache: [Option<voice_gain::GroupModCache>; 256] = [None; 256];
+        #[cfg(feature = "trace")]
+        let tracing = self.trace.is_some();
+        #[cfg(not(feature = "trace"))]
+        let tracing = false;
+        for i in 0..end {
             let Some(slot) = self.voices.get(i) else {
                 continue;
             };
-            let Some(zone) = plan.zones.get(slot.zone) else {
-                continue;
-            };
-            let gliding = slot.bend.iter().any(|b| b[0] != b[1])
-                || slot.pan[0] != slot.pan[1]
-                || slot.slide.is_some();
-            let timed = ramping
-                || gliding
-                || !zone.envelopes.is_empty()
-                || self.groups.get(zone.group as usize).is_some_and(|g| {
-                    !g.envelopes.is_empty() || !g.lfos.is_empty() || !g.followers.is_empty()
-                });
             #[cfg(feature = "trace")]
             let pending = slot.pending_trace_cc.replace(0);
-            let n = slot.note.and_then(|n| self.notes.get(n).copied());
-            let (Some(n), true, true) = (n, timed, slot.voice.is_active()) else {
+            if !slot.voice.is_active() {
+                continue;
+            }
+            let Some(n) = slot.note.and_then(|n| self.notes.get(n).copied()) else {
                 continue;
             };
-            // This span's warps, worked out beside the current ones.
-            let mut next = std::mem::take(&mut self.warp_scratch);
+            let zone_idx = slot.zone;
+            let Some(zone_peek) = self.plan.zones.get(zone_idx) else {
+                continue;
+            };
+            let bend_gliding = slot.bend.iter().any(|b| b[0] != b[1]);
+            let pan_gliding = slot.pan[0] != slot.pan[1];
+            let sliding = slot.slide.is_some();
+            let group_idx = zone_peek.group as usize;
+            let has_zone_env = !zone_peek.envelopes.is_empty();
+            let group = self.groups.get(group_idx);
+            let target_bits = match group {
+                None => 0,
+                Some(g) => {
+                    if !ramping
+                        && !has_zone_env
+                        && g.envelopes.is_empty()
+                        && g.lfos.is_empty()
+                        && g.followers.is_empty()
+                    {
+                        0
+                    } else if let Some(cached) = group_bits_cache.get_mut(group_idx) {
+                        if *cached == u32::MAX {
+                            *cached = kontra_plan::modulation::timed_target_bits(g, ramping, true);
+                        }
+                        *cached
+                    } else {
+                        kontra_plan::modulation::timed_target_bits(g, ramping, has_zone_env)
+                    }
+                }
+            };
+            #[cfg(feature = "trace")]
+            let trace_pending = pending != 0;
+            #[cfg(not(feature = "trace"))]
+            let trace_pending = false;
+            let do_warp =
+                !slot.warp.is_empty() && group.is_some_and(|g| g.has_mod(mod_bits::LFO_PARAM));
+            if !bend_gliding
+                && !pan_gliding
+                && !sliding
+                && !do_warp
+                && target_bits == 0
+                && !trace_pending
+            {
+                continue;
+            }
+            let has_memo = has_zone_env
+                || group.is_some_and(|g| !g.lfos.is_empty() || !g.envelopes.is_empty());
+            let plan = plan_ref.get_or_insert_with(|| std::sync::Arc::clone(&self.plan));
+            let Some(zone) = plan.zones.get(zone_idx) else {
+                continue;
+            };
+            let do_gain = pan_gliding
+                || trace_pending
+                || (target_bits & (mod_bits::VOLUME | mod_bits::PAN)) != 0;
+            let do_mix = (target_bits & mod_bits::ZONE_MIX) != 0;
+            let do_read = (target_bits & mod_bits::WAVETABLE) != 0
+                && group.is_some_and(|g| g.wavetable.is_some());
+            let do_step =
+                bend_gliding || sliding || trace_pending || (target_bits & mod_bits::PITCH) != 0;
+            let do_rack = !slot.rack.is_empty()
+                && (trace_pending || (target_bits & mod_bits::VOICE_RACK) != 0);
+            let do_chaos = !slot.chaos.is_empty();
+
+            let mut next = if do_warp {
+                std::mem::take(&mut self.warp_scratch)
+            } else {
+                Box::default()
+            };
             let mut timed = self.lend_timed(i);
             let Some(slot) = self.voices.get(i) else {
                 continue;
@@ -230,76 +338,158 @@ impl Engine {
             {
                 trace.routes.begin_mask(i, slot.zone, pending);
             }
-            self.memo.begin();
-            let rate = self.rate;
-            let span = (MAX_SPAN - self.now.0 % MAX_SPAN) as f32 / rate as f32;
-            self.chaos(zone, &mut timed.chaos, span);
+            if has_memo {
+                self.memo.begin();
+            }
+            if do_chaos {
+                self.chaos(zone, &mut timed.chaos, span);
+            }
             let age = timed.age(self.slot_timing(slot));
-            self.warp(zone, &n, age, span, &mut next);
-            let to = self.group_pan(zone);
-            let pan = voice_gain::glide(slot.pan[0], to, GROUP_PAN_TAU_MS, MAX_SPAN as f32, rate);
-            let (gain, lag) = self.voice_gain(zone, &n, slot.factor, age, pan);
-            let mix = self.voice_mix(zone, &n, age);
-            let read = self.voice_read(zone, &n, age);
-            let (step, bend) = self.step(zone, &n, age);
-            let law = self.plan.route_pitch;
-            self.retune_rack(i, zone, &n, age);
-            self.memo.end();
+            if do_warp {
+                self.warp(zone, &n, age, span, &mut next);
+            }
+            let (gain_update, step_update) = if !tracing
+                && (do_gain || do_step)
+                && let Some(entry) = group_mod_cache.get_mut(group_idx)
+            {
+                let channel = n.host.port_channel();
+                let cached = match *entry {
+                    Some(c) if c.channel == channel => Some(c),
+                    None => {
+                        let c = self.build_group_mod_cache(zone, &n, age);
+                        *entry = Some(c);
+                        Some(c)
+                    }
+                    Some(_) => None,
+                };
+                if let Some(c) = cached {
+                    let to = c.level.pan;
+                    let pan = if slot.pan[0] == to {
+                        to
+                    } else {
+                        voice_gain::glide(slot.pan[0], to, GROUP_PAN_TAU_MS, MAX_SPAN as f32, rate)
+                    };
+                    let (g_res, s_res) = self.voice_gain_and_step_cached(
+                        &c,
+                        do_gain,
+                        do_step,
+                        zone,
+                        &n,
+                        slot.factor,
+                        age,
+                        pan,
+                    );
+                    (g_res.map(|(gain, lag)| (gain, lag, pan, to)), s_res)
+                } else {
+                    let gu = do_gain.then(|| {
+                        let to = self.group_pan(zone);
+                        let pan = if slot.pan[0] == to {
+                            to
+                        } else {
+                            voice_gain::glide(
+                                slot.pan[0],
+                                to,
+                                GROUP_PAN_TAU_MS,
+                                MAX_SPAN as f32,
+                                rate,
+                            )
+                        };
+                        let (gain, lag) = self.voice_gain(zone, &n, slot.factor, age, pan);
+                        (gain, lag, pan, to)
+                    });
+                    let su = do_step.then(|| self.step(zone, &n, age));
+                    (gu, su)
+                }
+            } else {
+                let gu = do_gain.then(|| {
+                    let to = self.group_pan(zone);
+                    let pan = if slot.pan[0] == to {
+                        to
+                    } else {
+                        voice_gain::glide(slot.pan[0], to, GROUP_PAN_TAU_MS, MAX_SPAN as f32, rate)
+                    };
+                    let (gain, lag) = self.voice_gain(zone, &n, slot.factor, age, pan);
+                    (gain, lag, pan, to)
+                });
+                let su = do_step.then(|| self.step(zone, &n, age));
+                (gu, su)
+            };
+            let mix = if do_mix {
+                self.voice_mix(zone, &n, age)
+            } else {
+                None
+            };
+            let read = if do_read {
+                self.voice_read(zone, &n, age)
+            } else {
+                None
+            };
+            if do_rack {
+                self.retune_rack(i, zone, &n, age);
+            }
+            if has_memo {
+                self.memo.end();
+            }
             #[cfg(feature = "trace")]
             if let Some(trace) = &self.trace {
                 trace.routes.end();
             }
             if let Some(slot) = self.voices.get_mut(i) {
-                slot.voice.set_gain(gain);
-                slot.voice.set_lag(lag);
+                if let Some((gain, lag, pan, to)) = gain_update {
+                    slot.voice.set_gain(gain);
+                    slot.voice.set_lag(lag);
+                    slot.pan = [pan, to];
+                }
                 if let Some(mix) = mix {
                     slot.voice.set_mix(mix);
                 }
                 if let Some(read) = read {
                     slot.voice.set_read(read);
                 }
-                let mut at = 0.0;
-                for (b, (st, tau_ms)) in slot.bend.iter_mut().zip(bend.lagging) {
-                    *b = [
-                        voice_gain::glide(b[0], st, tau_ms, MAX_SPAN as f32, rate),
-                        st,
-                    ];
-                    at += b[0];
+                if do_warp {
+                    self.warp_scratch = std::mem::replace(&mut timed.warp, next);
                 }
-                slot.pan = [pan, to];
-                self.warp_scratch = std::mem::replace(&mut timed.warp, next);
                 (slot.warp, slot.lfo_phase, slot.chaos, slot.stretch) =
                     (timed.warp, timed.lfo_phase, timed.chaos, timed.stretch);
-                slot.voice
-                    .set_step(voice_gain::bent(law, step, bend.instant + at));
-                if slot.slide.is_some() {
-                    self.set_pitch(i, step, bend.instant + at);
+                if let Some((step, bend)) = step_update {
+                    let mut at = 0.0;
+                    for (b, (st, tau_ms)) in slot.bend.iter_mut().zip(bend.lagging) {
+                        let cur = if b[0] == st {
+                            st
+                        } else {
+                            voice_gain::glide(b[0], st, tau_ms, MAX_SPAN as f32, rate)
+                        };
+                        *b = [cur, st];
+                        at += cur;
+                    }
+                    slot.voice
+                        .set_step(voice_gain::bent(law, step, bend.instant + at));
+                    if slot.slide.is_some() {
+                        self.set_pitch(i, step, bend.instant + at);
+                    }
                 }
             }
         }
     }
-}
 
-impl Engine {
     /// `age`'s warps `span` seconds on, into `out` (one per LFO): each
     /// LFO's live rate routes, read now, held over the span (the rate steps,
     /// the phase stays continuous).
     fn warp(&self, zone: &crate::Zone, note: &Note, age: Age, span: f32, out: &mut [f32]) {
-        for (w, was) in out.iter_mut().zip(age.warp) {
-            *w = *was;
+        for (w, &was) in out.iter_mut().zip(age.warp) {
+            *w = was;
         }
         let Some(g) = self.groups.get(zone.group as usize) else {
             return;
         };
+        if !g.has_mod(mod_bits::LFO_PARAM) {
+            return;
+        }
+        let onset = Age::at_start(age.start_frame);
         for (n, (w, lfo)) in out.iter_mut().zip(&g.lfos).enumerate() {
-            // Hz added and its range once a route reaches it, places its
-            // synced rate moves along the note ladder, and its rate as its
-            // knob routes move it: by the sources fixed for the note (as it
-            // starts, `moved_lfo`) and by every source now.
             let (mut hz, mut range, mut places) = (0.0, None, 0.0f32);
             let nominal = kontra_plan::modulation::hz(lfo, self.tempo);
             let mut rated = [nominal; 2];
-            let onset = Age::at_start(age.start_frame);
             for m in g.mods.iter().filter(|m| !m.bypass) {
                 let ir::ModRoute {
                     source,
@@ -316,8 +506,8 @@ impl Engine {
                 }
                 match (param, law) {
                     (ir::LfoParam::Division, _) => {
-                        let input = self.source(zone, source, note, age);
-                        places += input.unwrap_or(0.0) * depth * 29.0;
+                        places +=
+                            self.source(zone, source, note, age).unwrap_or(0.0) * depth * 29.0;
                     }
                     // An LFO source here would recurse.
                     (ir::LfoParam::Rate, ir::RouteLaw::Range([lo, hi]))
@@ -333,7 +523,10 @@ impl Engine {
                                 continue;
                             }
                             let x = self.source(zone, source, note, at).unwrap_or(0.0);
-                            *r *= (x * depth * octaves).exp2();
+                            let e = x * depth * octaves;
+                            if e != 0.0 {
+                                *r *= kontra_dsp::core::math::fast_exp2_f32(e);
+                            }
                             if let ir::Rate::Hz(_) = lfo.rate {
                                 *r = r.clamp(lo, hi.max(lo));
                             }
@@ -350,7 +543,6 @@ impl Engine {
                     _ => {}
                 }
             }
-            // The phase follows the live rate from note-on on.
             *w = (*w + (rated[1] - rated[0]) * span).rem_euclid(1.0);
             if let (Some([lo, hi]), ir::Rate::Hz(f)) = (range, lfo.rate) {
                 *w = (*w + ((f + hz).clamp(lo, hi) - f) * span).rem_euclid(1.0);
@@ -368,9 +560,7 @@ impl Engine {
             }
         }
     }
-}
 
-impl Engine {
     /// A voice's chaotic LFOs `span` seconds on: each attractor's state
     /// (x, y, z) one Euler step further, and its level last.
     pub(crate) fn chaos(&self, zone: &crate::Zone, states: &mut [Chaos], span: f32) {

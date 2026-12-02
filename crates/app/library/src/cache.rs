@@ -1,21 +1,15 @@
-//! What a scan read once (a `.nicnt`'s product, a bank's program list and
-//! protection status), kept by path and reused while the file's size and time
-//! are unchanged. Only metadata: no instrument, script or sample is ever held.
+//! Scan metadata cache (`.nicnt` product, bank program lists and protection
+//! status), keyed by path and reused while file size and mtime are unchanged.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use kontra_format::ProtectionStatus;
 use serde::{Deserialize, Serialize};
 
 use crate::{BankError, BankInspector, BankListing};
 
-/// Bumped when what is kept, or how it is read, changes; an older file is
-/// dropped whole.
 const VERSION: u32 = 3;
-
-static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 enum Metadata {
@@ -35,13 +29,11 @@ enum Metadata {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Entry {
-    /// File length and modification time in nanoseconds.
     stamp: (u64, u128),
     metadata: Metadata,
 }
 
-/// The scan cache. [`Cache::load`] it before a scan and [`Cache::save`] it
-/// after; a missing or broken file is an empty cache.
+/// The scan cache. Load before a scan and save after; missing/broken = empty.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Cache {
     version: u32,
@@ -50,34 +42,32 @@ pub struct Cache {
     seen: BTreeSet<PathBuf>,
     #[serde(skip)]
     dirty: bool,
-    /// How many files were read rather than reused, since it was loaded.
+    /// How many files were read rather than reused since loading.
     #[serde(skip)]
     pub reads: usize,
 }
 
 fn stamp(path: &Path) -> Option<(u64, u128)> {
     let meta = path.metadata().ok()?;
-    let time = meta
+    let nanos = meta
         .modified()
         .ok()?
         .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    Some((meta.len(), time.as_nanos()))
+        .ok()?
+        .as_nanos();
+    Some((meta.len(), nanos))
 }
 
 impl Cache {
     /// The cache saved at `path`, or an empty one.
     #[must_use]
     pub fn load(path: &Path) -> Self {
-        std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+        crate::load_json::<Self>(path)
             .filter(|c| c.version == VERSION)
             .unwrap_or_default()
     }
 
-    /// Writes the cache to `path` if it changed, through a temporary file
-    /// renamed into place so a crash never leaves half a cache.
+    /// Atomically writes the cache to `path` if dirty.
     ///
     /// # Errors
     /// When the file can't be written.
@@ -86,21 +76,12 @@ impl Cache {
             return Ok(());
         }
         self.version = VERSION;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-        let written = std::fs::write(&tmp, serde_json::to_vec(self)?)
-            .and_then(|()| std::fs::rename(&tmp, path));
-        if written.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        let written = crate::write_atomic(path, "tmp", &serde_json::to_vec(self)?);
         self.dirty = written.is_err();
         written
     }
 
-    /// Drops what the last scan did not touch: removed files.
+    /// Drops what the last scan did not touch.
     pub(crate) fn forget_unseen(&mut self) {
         let before = self.entries.len();
         let seen = std::mem::take(&mut self.seen);
@@ -108,25 +89,19 @@ impl Cache {
         self.dirty |= before != self.entries.len();
     }
 
-    /// Evicts cached entries currently marked [`ProtectionStatus::Protected`]
-    /// when `should_recheck(path)` reports that external unlock/key state is
-    /// now available, so the next scan re-evaluates them without touching the
-    /// bank file's timestamp.
+    /// Evicts protected cached entries when `should_recheck(path)` is true.
     pub fn invalidate_protected(&mut self, mut should_recheck: impl FnMut(&Path) -> bool) -> usize {
         let before = self.entries.len();
         self.entries.retain(|path, entry| {
-            let is_protected = match &entry.metadata {
-                Metadata::Programs { protection, .. } | Metadata::Failed { protection, .. } => {
-                    protection.is_protected()
-                }
-                Metadata::Product(..) | Metadata::NoProduct => false,
-            };
-            !(is_protected && should_recheck(path))
+            let protected = matches!(
+                &entry.metadata,
+                Metadata::Programs { protection, .. } | Metadata::Failed { protection, .. }
+                    if protection.is_protected()
+            );
+            !(protected && should_recheck(path))
         });
         let dropped = before - self.entries.len();
-        if dropped > 0 {
-            self.dirty = true;
-        }
+        self.dirty |= dropped > 0;
         dropped
     }
 

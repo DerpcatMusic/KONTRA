@@ -4,6 +4,7 @@ use kontra_format::Notes;
 use kontra_ir as ir;
 use ni_file::kontakt::objects::{InternalModParams, Modulator, ShaperCurve, StepMod};
 
+use crate::external::{RouteLoc, intern_transfer, push_mod};
 use crate::laws;
 
 /// The bypass flag among a modulator's flags.
@@ -17,31 +18,6 @@ fn clock_of(p: &InternalModParams) -> ir::Clock {
     } else {
         ir::Clock::Free
     }
-}
-
-/// Deduplicated stepped transfer table for a looping StepMod target.
-fn step_mod_transfer(
-    shapers: &mut Vec<ir::Transfer>,
-    lfo_source: ir::Source,
-    step: &StepMod,
-    curve: Option<&ShaperCurve>,
-    signed: bool,
-) -> Option<ir::Source> {
-    let table = laws::step_mod_table(step, curve, signed)?;
-    if let Some(i) = shapers
-        .iter()
-        .position(|t| t.source == lfo_source && t.stepped && t.smooth_s == 0.0 && t.table == table)
-    {
-        return u8::try_from(i).ok().map(ir::Source::Shaped);
-    }
-    let n = u8::try_from(shapers.len()).ok()?;
-    shapers.push(ir::Transfer {
-        source: lfo_source,
-        table,
-        smooth_s: 0.0,
-        stepped: true,
-    });
-    Some(ir::Source::Shaped(n))
 }
 
 /// Deduplicated unipolar `0..=1` one-shot StepMod breakpoints envelope.
@@ -59,8 +35,7 @@ fn step_mod_oneshot_env(
     Some(ir::Source::Envelope(n))
 }
 
-/// Deduplicated one-shot StepMod source: keeps `ir::Breakpoints` strictly in
-/// `0..=1` and maps signed targets onto `-1..=1` through a linear transfer.
+/// Deduplicated one-shot StepMod source (unipolar `0..=1` or linear `-1..=1` transfer).
 fn step_mod_envelope(
     out: &mut ir::Group,
     step: &StepMod,
@@ -71,22 +46,7 @@ fn step_mod_envelope(
     if !signed {
         return Some(base);
     }
-    let table = vec![-1.0, 1.0];
-    if let Some(i) = out
-        .shapers
-        .iter()
-        .position(|t| t.source == base && !t.stepped && t.smooth_s == 0.0 && t.table == table)
-    {
-        return u8::try_from(i).ok().map(ir::Source::Shaped);
-    }
-    let n = u8::try_from(out.shapers.len()).ok()?;
-    out.shapers.push(ir::Transfer {
-        source: base,
-        table,
-        smooth_s: 0.0,
-        stepped: false,
-    });
-    Some(ir::Source::Shaped(n))
+    intern_transfer(&mut out.shapers, base, vec![-1.0, 1.0], false)
 }
 
 /// Resolves a timed modulator's `raw_source` through either its StepMod table
@@ -109,7 +69,8 @@ fn resolve_source(
         return if oneshot_step {
             step_mod_envelope(out, s, curve, signed)
         } else {
-            step_mod_transfer(&mut out.shapers, raw_source, s, curve, signed)
+            let table = laws::step_mod_table(s, curve, signed)?;
+            intern_transfer(&mut out.shapers, raw_source, table, true)
         };
     }
     let Some(curve) = curve else {
@@ -156,9 +117,6 @@ fn trace_timed(
 }
 
 /// Routes a timed envelope or LFO and reports unmapped targets and cutoff slots.
-/// `skip_target`, when set, omits one target index (used when the primary
-/// amplitude AHDSR already handles its first `volume` target via
-/// `ir::ModRoute::AMP_ENVELOPE` and routes any secondary targets here).
 pub(crate) fn timed(
     out: &mut ir::Group,
     p: &InternalModParams,
@@ -169,15 +127,17 @@ pub(crate) fn timed(
 ) -> Option<ir::Source> {
     let report = |notes: &mut Notes, what: &str| -> Option<ir::Source> {
         for (i, t) in p.targets.iter().enumerate() {
-            if skip_target == Some(i) {
-                continue;
+            if skip_target != Some(i) {
+                notes.add(
+                    ir::Impact::Audible,
+                    &format!("internal modulator {what} -> {}", t.param),
+                    &p.name,
+                );
             }
-            let feature = format!("internal modulator {what} -> {}", t.param);
-            notes.add(ir::Impact::Audible, &feature, &p.name);
         }
         None
     };
-    let mut envelope = |e: ir::Breakpoints| {
+    let mut push_env = |e: ir::Breakpoints| {
         let n = u8::try_from(out.envelopes.len()).ok()?;
         out.envelopes.push(e);
         Some(ir::Source::Envelope(n))
@@ -201,7 +161,7 @@ pub(crate) fn timed(
                 e,
                 &result,
             );
-            (envelope(result), "flex envelope", laws::PITCH_SEMITONES)
+            (push_env(result), "flex envelope", laws::PITCH_SEMITONES)
         }
         Modulator::Ahdsr(e) => {
             let result = laws::ahdsr(e);
@@ -213,7 +173,7 @@ pub(crate) fn timed(
                 e,
                 &result,
             );
-            (envelope(result), "AHDSR", laws::PITCH_SEMITONES)
+            (push_env(result), "AHDSR", laws::PITCH_SEMITONES)
         }
         Modulator::Dbd(e) => {
             let result = laws::dbd(e);
@@ -225,10 +185,9 @@ pub(crate) fn timed(
                 e,
                 &result,
             );
-            // DBD pitch routes scale by `9.0` instead of `3.0`,
-            // i.e., 3× standard pitch travel (±36 st) on the normalized `0..=1` shape.
+            // DBD pitch routes scale by `9.0` instead of `3.0` (±36 st on normalized `0..=1`).
             (
-                envelope(result),
+                push_env(result),
                 "DBD envelope",
                 3.0 * laws::PITCH_SEMITONES,
             )
@@ -268,8 +227,6 @@ pub(crate) fn timed(
                     &(s, clock),
                     &"oneshot",
                 );
-                // Return the canonical unipolar envelope source so knob-only and
-                // reused-envelope slots always register in `timed_slots`.
                 (Some(base_source), "step modulator", laws::PITCH_SEMITONES)
             } else {
                 let result = laws::step_mod_lfo(s, clock);
@@ -324,67 +281,52 @@ pub(crate) fn timed(
         return report(notes, what);
     };
     let flex = what == "flex envelope";
-    let amp = out.mods.iter().any(|m| {
-        matches!(
-            m.route,
-            ir::ModRoute {
-                target: ir::ParamAddr::AmpEnvelope,
-                ..
-            }
-        )
-    });
+    let amp = out
+        .mods
+        .iter()
+        .any(|m| m.route.target == ir::ParamAddr::AmpEnvelope);
+    let bypassed = p.unknown_flags.get(BYPASS).is_some_and(|&f| f != 0);
     for (target, t) in p.targets.iter().enumerate() {
-        if skip_target == Some(target) {
+        if skip_target == Some(target) || knob_route(t) {
             continue;
         }
-        // Another modulator's knob: `knob_routes`, once every slot is translated.
-        if knob_route(t) {
-            continue;
-        }
-        let Some(source) = resolve_source(
+        let loc = RouteLoc {
+            group: group_index,
+            slot: usize::from(slot),
+            target,
+        };
+        let route = resolve_source(
             out,
             &p.modulator,
             raw_source,
             t,
             step_mod_oneshot_kind,
             Some((group_index, slot, target)),
-        ) else {
+        )
+        .and_then(|src| {
+            crate::external::common_route(
+                src,
+                raw_source,
+                t,
+                ir::Curve::Depth { power: 1 },
+                pitch_semitones,
+                false,
+                loc,
+            )
+        });
+        let Some(kind) = route else {
             let to = if t.slot.is_some() { "module " } else { "" };
-            let feature = format!("internal modulator {what} -> {to}{}", t.param);
-            notes.add(ir::Impact::Audible, &feature, &p.name);
+            notes.add(
+                ir::Impact::Audible,
+                &format!("internal modulator {what} -> {to}{}", t.param),
+                &p.name,
+            );
             continue;
         };
-        // An LFO's volume route is linear in its unipolar swing (Depth { power: 1 }).
-        let Some(kind) = crate::external::common_route(
-            source,
-            raw_source,
-            t,
-            ir::Curve::Depth { power: 1 },
-            pitch_semitones,
-            false,
-            group_index,
-            usize::from(slot),
-            target,
-        ) else {
-            let to = if t.slot.is_some() { "module " } else { "" };
-            let feature = format!("internal modulator {what} -> {to}{}", t.param);
-            notes.add(ir::Impact::Audible, &feature, &p.name);
-            continue;
-        };
-        if t.lag_ms < 0 {
-            notes.add(ir::Impact::Audible, "negative modulation lag", &p.name);
-        }
-        let bypassed = p.unknown_flags.get(BYPASS).is_some_and(|&f| f != 0);
         if flex
             && !amp
             && !bypassed
-            && matches!(
-                kind,
-                ir::ModRoute {
-                    target: ir::ParamAddr::Volume,
-                    ..
-                }
-            )
+            && kind.target == ir::ParamAddr::Volume
             && let Some(e) = out.envelopes.last()
         {
             out.envelope = laws::flex_gate(e);
@@ -397,13 +339,7 @@ pub(crate) fn timed(
                 &out.envelope,
             );
         }
-        out.mods.push(ir::Mod {
-            name: p.name.clone(),
-            slot,
-            target: u16::try_from(target).unwrap_or(u16::MAX),
-            bypass: bypassed,
-            route: kind,
-        });
+        push_mod(out, notes, &p.name, slot, target, bypassed, t.lag_ms, kind);
     }
     Some(raw_source)
 }
@@ -424,33 +360,26 @@ pub(crate) fn knob_routes(
         let Some(&(_, raw_source)) = timed_slots.iter().find(|(s, _)| s == n) else {
             continue;
         };
+        let bypassed = p.unknown_flags.get(BYPASS).is_some_and(|&f| f != 0);
         for (target, t) in p.targets.iter().enumerate().filter(|(_, t)| knob_route(t)) {
-            let shapers_before = out.shapers.len();
-            let envelopes_before = out.envelopes.len();
+            let (shapers_before, envelopes_before) = (out.shapers.len(), out.envelopes.len());
             let oneshot = matches!(&p.modulator, Modulator::StepMod(s) if s.single_trigger);
-            let Some(source) = resolve_source(out, &p.modulator, raw_source, t, oneshot, None)
-            else {
-                notes.add(
-                    ir::Impact::Audible,
-                    "internal modulator -> module knob",
+            let route =
+                resolve_source(out, &p.modulator, raw_source, t, oneshot, None).and_then(|src| {
+                    let at = t.slot.unwrap_or(u8::MAX);
+                    crate::external::modulator_route(src, &t.param, at, t, timed_slots)
+                });
+            match route {
+                Some(kind) => push_mod(
+                    out,
+                    notes,
                     &p.name,
-                );
-                continue;
-            };
-            let at = t.slot.unwrap_or(u8::MAX);
-            match crate::external::modulator_route(source, &t.param, at, t, timed_slots) {
-                Some(kind) => {
-                    if t.lag_ms < 0 {
-                        notes.add(ir::Impact::Audible, "negative modulation lag", &p.name);
-                    }
-                    out.mods.push(ir::Mod {
-                        name: p.name.clone(),
-                        slot: u16::try_from(*n).unwrap_or(u16::MAX),
-                        target: u16::try_from(target).unwrap_or(u16::MAX),
-                        bypass: p.unknown_flags.get(BYPASS).is_some_and(|&f| f != 0),
-                        route: kind,
-                    });
-                }
+                    u16::try_from(*n).unwrap_or(u16::MAX),
+                    target,
+                    bypassed,
+                    t.lag_ms,
+                    kind,
+                ),
                 None => {
                     out.shapers.truncate(shapers_before);
                     out.envelopes.truncate(envelopes_before);

@@ -16,6 +16,69 @@ pub type ProbeFn<'a> = Box<dyn Fn(&Path) -> io::Result<AudioHeader> + 'a>;
 
 type RegionProbe<'a> = dyn Fn(&Path, u64, Option<u64>) -> io::Result<AudioHeader> + 'a;
 
+macro_rules! builder_methods {
+    ($inner:ident; $($item:tt)*) => {
+        builder_methods!(@each $inner; $($item)*);
+    };
+    (@each $inner:ident;) => {};
+    (@each $inner:ident; set $fn:ident($arg:ident : $ty:ty) => $field:ident; $($rest:tt)*) => {
+        #[must_use]
+        pub fn $fn(mut self, $arg: $ty) -> Self {
+            self.$inner.$field = $arg;
+            self
+        }
+        builder_methods!(@each $inner; $($rest)*);
+    };
+    (@each $inner:ident; set_map $fn:ident($arg:ident : $ty:ty) => $field:ident = $expr:expr; $($rest:tt)*) => {
+        #[must_use]
+        pub fn $fn(mut self, $arg: $ty) -> Self {
+            self.$inner.$field = $expr;
+            self
+        }
+        builder_methods!(@each $inner; $($rest)*);
+    };
+    (@each $inner:ident; push $fn:ident($arg:ident : $ty:ty) => $field:ident; $($rest:tt)*) => {
+        #[must_use]
+        pub fn $fn(mut self, $arg: $ty) -> Self {
+            self.$inner.$field.push($arg);
+            self
+        }
+        builder_methods!(@each $inner; $($rest)*);
+    };
+    (@each $inner:ident; push_into $fn:ident($arg:ident : $ty:ty) => $field:ident; $($rest:tt)*) => {
+        #[must_use]
+        pub fn $fn(mut self, $arg: impl Into<$ty>) -> Self {
+            self.$inner.$field.push($arg.into());
+            self
+        }
+        builder_methods!(@each $inner; $($rest)*);
+    };
+    (@each $inner:ident; push_some $fn:ident($arg:ident : $ty:ty) => $field:ident; $($rest:tt)*) => {
+        #[must_use]
+        pub fn $fn(mut self, $arg: $ty) -> Self {
+            self.$inner.$field.push(Some($arg));
+            self
+        }
+        builder_methods!(@each $inner; $($rest)*);
+    };
+    (@each $inner:ident; push_idx $fn:ident($arg:ident : $ty:ty) => $field:ident; $($rest:tt)*) => {
+        pub fn $fn(&mut self, $arg: $ty) -> usize {
+            let idx = self.$inner.$field.len();
+            self.$inner.$field.push($arg);
+            idx
+        }
+        builder_methods!(@each $inner; $($rest)*);
+    };
+    (@each $inner:ident; push_idx_into $fn:ident($arg:ident : $ty:ty) => $field:ident; $($rest:tt)*) => {
+        pub fn $fn(&mut self, $arg: impl Into<$ty>) -> usize {
+            let idx = self.$inner.$field.len();
+            self.$inner.$field.push($arg.into());
+            idx
+        }
+        builder_methods!(@each $inner; $($rest)*);
+    };
+}
+
 /// Deduplicates sample references by `(path, offset, length)` and probes each
 /// unique region once, caching both success and failure.
 pub struct SamplePool<'a> {
@@ -69,9 +132,7 @@ impl<'a> SamplePool<'a> {
         }
     }
 
-    /// Registers a whole sample file, deduplicating by resolved path and probing
-    /// its header once. Missing or unreadable files are reported into `notes`
-    /// and kept with zero frames so referencing zones remain visible in the IR.
+    /// Registers a whole sample file, deduplicating by resolved path and probing its header once.
     pub fn add(
         &mut self,
         name: impl Into<String>,
@@ -93,16 +154,16 @@ impl<'a> SamplePool<'a> {
         let file = crate::moved(path);
         let key = (file.clone(), offset, len);
         if let Some(&idx) = self.index.get(&key) {
-            return (idx, self.headers.get(idx).and_then(Option::as_ref));
+            return (idx, self.header(idx));
         }
 
         let (channels, rate, frames, header) = match (self.probe)(&file, offset, len) {
-            Ok(hdr) => {
-                let channels = u8::try_from(hdr.channels).unwrap_or(0);
-                let rate = hdr.sample_rate;
-                let frames = hdr.frames;
-                (channels, rate, frames, Some(hdr))
-            }
+            Ok(hdr) => (
+                u8::try_from(hdr.channels).unwrap_or(0),
+                hdr.sample_rate,
+                hdr.frames,
+                Some(hdr),
+            ),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 notes.add_missing(&file);
                 (0, 0, 0, None)
@@ -131,7 +192,7 @@ impl<'a> SamplePool<'a> {
         });
         self.headers.push(header);
         self.index.insert(key, idx);
-        (idx, self.headers.get(idx).and_then(Option::as_ref))
+        (idx, self.header(idx))
     }
 
     /// Returns the declared frame count for sample `index`, or 0 if out of range.
@@ -207,10 +268,21 @@ impl ZoneBuilder {
         }
     }
 
-    #[must_use]
-    pub fn keys(mut self, keys: RangeInclusive<u8>) -> Self {
-        self.zone.keys = keys;
-        self
+    builder_methods! { zone;
+        set keys(keys: RangeInclusive<u8>) => keys;
+        set velocities(velocities: RangeInclusive<u8>) => velocities;
+        set key_fade(fade: (u8, u8)) => key_fade;
+        set velocity_fade(fade: (u8, u8)) => velocity_fade;
+        push crossfade(crossfade: ir::Crossfade) => crossfades;
+        set root(root: u8) => root;
+        set gain_db(db: f32) => volume_db;
+        set_map pan(pan: f32) => pan = pan.clamp(-1.0, 1.0);
+        set tune(semitones: f64) => tune;
+        push add_loop(loop_def: ir::Loop) => loops;
+        set loops(loops: Vec<ir::Loop>) => loops;
+        set reverse(reverse: bool) => reverse;
+        set slot(slot: u16) => slot;
+        set id(id: u32) => id;
     }
 
     #[must_use]
@@ -221,87 +293,9 @@ impl ZoneBuilder {
     }
 
     #[must_use]
-    pub fn velocities(mut self, velocities: RangeInclusive<u8>) -> Self {
-        self.zone.velocities = velocities;
-        self
-    }
-
-    #[must_use]
-    pub fn key_fade(mut self, fade: (u8, u8)) -> Self {
-        self.zone.key_fade = fade;
-        self
-    }
-
-    #[must_use]
-    pub fn velocity_fade(mut self, fade: (u8, u8)) -> Self {
-        self.zone.velocity_fade = fade;
-        self
-    }
-
-    #[must_use]
-    pub fn crossfade(mut self, crossfade: ir::Crossfade) -> Self {
-        self.zone.crossfades.push(crossfade);
-        self
-    }
-
-    #[must_use]
-    pub fn root(mut self, root: u8) -> Self {
-        self.zone.root = root;
-        self
-    }
-
-    #[must_use]
-    pub fn gain_db(mut self, db: f32) -> Self {
-        self.zone.volume_db = db;
-        self
-    }
-
-    #[must_use]
-    pub fn pan(mut self, pan: f32) -> Self {
-        self.zone.pan = pan.clamp(-1.0, 1.0);
-        self
-    }
-
-    #[must_use]
-    pub fn tune(mut self, semitones: f64) -> Self {
-        self.zone.tune = semitones;
-        self
-    }
-
-    #[must_use]
     pub fn range(mut self, start: u64, end: u64) -> Self {
         self.zone.start = start.min(end);
         self.zone.end = end;
-        self
-    }
-
-    #[must_use]
-    pub fn add_loop(mut self, loop_def: ir::Loop) -> Self {
-        self.zone.loops.push(loop_def);
-        self
-    }
-
-    #[must_use]
-    pub fn loops(mut self, loops: Vec<ir::Loop>) -> Self {
-        self.zone.loops = loops;
-        self
-    }
-
-    #[must_use]
-    pub fn reverse(mut self, reverse: bool) -> Self {
-        self.zone.reverse = reverse;
-        self
-    }
-
-    #[must_use]
-    pub fn slot(mut self, slot: u16) -> Self {
-        self.zone.slot = slot;
-        self
-    }
-
-    #[must_use]
-    pub fn id(mut self, id: u32) -> Self {
-        self.zone.id = id;
         self
     }
 
@@ -336,34 +330,22 @@ impl GroupBuilder {
         }
     }
 
-    #[must_use]
-    pub fn gain_db(mut self, db: f32) -> Self {
-        self.group.volume_db = db;
-        self
-    }
-
-    #[must_use]
-    pub fn pan(mut self, pan: f32) -> Self {
-        self.group.pan = pan.clamp(-1.0, 1.0);
-        self
-    }
-
-    #[must_use]
-    pub fn tune(mut self, semitones: f64) -> Self {
-        self.group.tune = semitones;
-        self
-    }
-
-    #[must_use]
-    pub fn keytrack(mut self, ratio: f64) -> Self {
-        self.group.keytrack = ratio;
-        self
-    }
-
-    #[must_use]
-    pub fn envelope(mut self, envelope: ir::Envelope) -> Self {
-        self.group.envelope = envelope;
-        self
+    builder_methods! { group;
+        set gain_db(db: f32) => volume_db;
+        set_map pan(pan: f32) => pan = pan.clamp(-1.0, 1.0);
+        set tune(semitones: f64) => tune;
+        set keytrack(ratio: f64) => keytrack;
+        set envelope(envelope: ir::Envelope) => envelope;
+        set trigger(trigger: ir::Trigger) => trigger;
+        set one_shot(one_shot: bool) => one_shot;
+        set polyphony(voices: Option<u16>) => polyphony;
+        set voice_group(voice_group: Option<usize>) => voice_group;
+        set off_by(off_by: Option<usize>) => off_by;
+        push_some add_insert(effect: ir::Effect) => inserts;
+        push add_mod(m: ir::Mod) => mods;
+        push add_lfo(lfo: ir::Lfo) => lfos;
+        push add_envelope(envelope: ir::Breakpoints) => envelopes;
+        push_into add_zone(zone: ir::Zone) => zones;
     }
 
     #[must_use]
@@ -376,14 +358,12 @@ impl GroupBuilder {
     }
 
     /// Adds a standard linear velocity-to-volume modulation route (`amount` in `-1.0..=1.0`).
-    /// Does nothing when `amount == 0.0`.
     #[must_use]
     pub fn with_velocity_tracking(self, amount: f32) -> Self {
         self.with_velocity_tracking_curve(amount, ir::Curve::Depth { power: 1 })
     }
 
     /// Adds a velocity-to-volume modulation route using a specific [`ir::Curve`].
-    /// Does nothing when `amount == 0.0`.
     #[must_use]
     pub fn with_velocity_tracking_curve(mut self, amount: f32, curve: ir::Curve) -> Self {
         let intensity = amount.clamp(-1.0, 1.0);
@@ -401,68 +381,8 @@ impl GroupBuilder {
     }
 
     #[must_use]
-    pub fn trigger(mut self, trigger: ir::Trigger) -> Self {
-        self.group.trigger = trigger;
-        self
-    }
-
-    #[must_use]
-    pub fn one_shot(mut self, one_shot: bool) -> Self {
-        self.group.one_shot = one_shot;
-        self
-    }
-
-    #[must_use]
-    pub fn polyphony(mut self, voices: Option<u16>) -> Self {
-        self.group.polyphony = voices;
-        self
-    }
-
-    #[must_use]
-    pub fn voice_group(mut self, voice_group: Option<usize>) -> Self {
-        self.group.voice_group = voice_group;
-        self
-    }
-
-    #[must_use]
-    pub fn off_by(mut self, off_by: Option<usize>) -> Self {
-        self.group.off_by = off_by;
-        self
-    }
-
-    #[must_use]
     pub fn add_start_rule(mut self, join: ir::Join, rule: ir::StartRule) -> Self {
         self.group.start.push((join, rule));
-        self
-    }
-
-    #[must_use]
-    pub fn add_insert(mut self, effect: ir::Effect) -> Self {
-        self.group.inserts.push(Some(effect));
-        self
-    }
-
-    #[must_use]
-    pub fn add_mod(mut self, m: ir::Mod) -> Self {
-        self.group.mods.push(m);
-        self
-    }
-
-    #[must_use]
-    pub fn add_lfo(mut self, lfo: ir::Lfo) -> Self {
-        self.group.lfos.push(lfo);
-        self
-    }
-
-    #[must_use]
-    pub fn add_envelope(mut self, envelope: ir::Breakpoints) -> Self {
-        self.group.envelopes.push(envelope);
-        self
-    }
-
-    #[must_use]
-    pub fn add_zone(mut self, zone: impl Into<ir::Zone>) -> Self {
-        self.group.zones.push(zone.into());
         self
     }
 
@@ -495,46 +415,24 @@ impl InstrumentBuilder {
         }
     }
 
+    builder_methods! { instrument;
+        set voices(voices: u16) => voices;
+        push add_sample(sample: ir::Sample) => samples;
+        push_idx push_sample(sample: ir::Sample) => samples;
+        set samples(samples: Vec<ir::Sample>) => samples;
+        push_into add_group(group: ir::Group) => groups;
+        push_idx_into push_group(group: ir::Group) => groups;
+        push add_voice_group(vg: ir::VoiceGroup) => voice_groups;
+        push_idx push_voice_group(vg: ir::VoiceGroup) => voice_groups;
+        push_some add_insert(effect: ir::Effect) => inserts;
+        push_some add_main(effect: ir::Effect) => main;
+        set output(output: ir::Output) => output;
+    }
+
     #[must_use]
     pub fn source_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.instrument.source_path = Some(path.into());
         self
-    }
-
-    #[must_use]
-    pub fn voices(mut self, voices: u16) -> Self {
-        self.instrument.voices = voices;
-        self
-    }
-
-    #[must_use]
-    pub fn add_sample(mut self, sample: ir::Sample) -> Self {
-        self.instrument.samples.push(sample);
-        self
-    }
-
-    pub fn push_sample(&mut self, sample: ir::Sample) -> usize {
-        let idx = self.instrument.samples.len();
-        self.instrument.samples.push(sample);
-        idx
-    }
-
-    #[must_use]
-    pub fn samples(mut self, samples: Vec<ir::Sample>) -> Self {
-        self.instrument.samples = samples;
-        self
-    }
-
-    #[must_use]
-    pub fn add_group(mut self, group: impl Into<ir::Group>) -> Self {
-        self.instrument.groups.push(group.into());
-        self
-    }
-
-    pub fn push_group(&mut self, group: impl Into<ir::Group>) -> usize {
-        let idx = self.instrument.groups.len();
-        self.instrument.groups.push(group.into());
-        idx
     }
 
     /// Appends a zone to the last group, creating a default group if none exist yet.
@@ -546,36 +444,6 @@ impl InstrumentBuilder {
         if let Some(group) = self.instrument.groups.last_mut() {
             group.zones.push(zone.into());
         }
-        self
-    }
-
-    #[must_use]
-    pub fn add_voice_group(mut self, vg: ir::VoiceGroup) -> Self {
-        self.instrument.voice_groups.push(vg);
-        self
-    }
-
-    pub fn push_voice_group(&mut self, vg: ir::VoiceGroup) -> usize {
-        let idx = self.instrument.voice_groups.len();
-        self.instrument.voice_groups.push(vg);
-        idx
-    }
-
-    #[must_use]
-    pub fn add_insert(mut self, effect: ir::Effect) -> Self {
-        self.instrument.inserts.push(Some(effect));
-        self
-    }
-
-    #[must_use]
-    pub fn add_main(mut self, effect: ir::Effect) -> Self {
-        self.instrument.main.push(Some(effect));
-        self
-    }
-
-    #[must_use]
-    pub fn output(mut self, output: ir::Output) -> Self {
-        self.instrument.output = output;
         self
     }
 

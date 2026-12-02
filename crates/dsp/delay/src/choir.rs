@@ -12,15 +12,13 @@
 use kontra_dsp_core::{Biquad, Section, bilinear};
 use moose_dsp::time::coeff;
 
-use crate::{flush, fract, sine};
+use crate::{fract, sine};
 
 /// The voices.
 pub const CHOIR_VOICES: usize = 7;
 const V: usize = CHOIR_VOICES;
 /// The longest delay a line holds, s.
 pub const CHOIR_MAX_S: f32 = 0.5;
-/// The read's floor, frames: the cubic needs a newer frame.
-const FLOOR: f32 = 2.0;
 /// How long a rest delay glides to a new length.
 /// ponytail: the reference ramps its knobs and re-runs its laws; this
 /// glides what a knob moves (rest delays, sweep depth, bus levels and gain,
@@ -43,14 +41,42 @@ struct Live {
     gain: f32,
 }
 
+impl Live {
+    /// Returns `true` when every field is bit-identical to `other` and free of `-0.0`
+    /// (so `now + (aim - now) * glide` is guaranteed bit-identical to `now`).
+    #[inline]
+    fn settled_at(&self, other: &Self) -> bool {
+        let eq_f32 =
+            |a: f32, b: f32| a.to_bits() == b.to_bits() && a.to_bits() != (-0.0f32).to_bits();
+        let eq_row = |a: &Row, b: &Row| a.iter().zip(b).all(|(&x, &y)| eq_f32(x, y));
+        eq_row(&self.rest, &other.rest)
+            && eq_row(&self.swing, &other.swing)
+            && eq_row(&self.turn[0], &other.turn[0])
+            && eq_row(&self.turn[1], &other.turn[1])
+            && eq_f32(self.gain, other.gain)
+    }
+}
+
 /// Voice `v` of `r`.
+#[inline(always)]
 fn at(r: &Row, v: usize) -> f32 {
     r.get(v).copied().unwrap_or(0.0)
 }
 
 /// `f` per voice.
+#[inline(always)]
 fn row(f: impl FnMut(usize) -> f32) -> Row {
     std::array::from_fn(f)
+}
+
+/// Computes `Live` target from settings and sample rate.
+fn compute_aim(s: &ChoirSettings, rate: f32) -> Live {
+    Live {
+        rest: s.delay_s.map(|d| d * rate),
+        swing: s.swing_s.map(|d| d * rate),
+        turn: [f32::cos, f32::sin].map(|f| row(|v| at(&s.level, v) * f(at(&s.angle, v)))),
+        gain: s.gain,
+    }
 }
 
 /// A choir in physical units, a field per row.
@@ -102,6 +128,8 @@ pub struct Choir {
     at: usize,
     /// `None` until the first frame, which starts at the settings.
     live: Option<Live>,
+    /// Cached target `Live` computed in [`Self::set`].
+    aim: Live,
     glide: f32,
     /// The loop: the circulant times the loop gains and the sign, gliding
     /// to its setting for `mix_left` more frames.
@@ -129,14 +157,17 @@ impl Choir {
     #[must_use]
     pub fn new(s: ChoirSettings, rate: u32) -> Self {
         let len = ((CHOIR_MAX_S * rate as f32) as usize + 8).next_power_of_two();
+        let rate_f = rate as f32;
+        let aim = compute_aim(&s, rate_f);
         let mut c = Self {
             s,
-            rate: rate as f32,
+            rate: rate_f,
             ring: vec![[0.0; 2]; len * V].into(),
             len,
             at: 0,
             live: None,
-            glide: coeff(GLIDE_S * rate as f32),
+            aim,
+            glide: coeff(GLIDE_S * rate_f),
             mix: [[0.0; V]; V],
             mix_aim: [[0.0; V]; V],
             mix_left: 0,
@@ -158,6 +189,7 @@ impl Choir {
     pub fn set(&mut self, s: ChoirSettings) {
         self.s = s;
         let rate = self.rate as u32;
+        self.aim = compute_aim(&s, self.rate);
         self.mix_aim = std::array::from_fn(|i| {
             row(|k| s.sign * at(&s.loop_gain, i) * at(&s.scatter, (k + V - i) % V))
         });
@@ -198,7 +230,7 @@ impl Choir {
     /// move on, and whatever glides or rounds arrives (it sleeps for at
     /// least [`Self::memory`] frames).
     pub fn idle(&mut self, frames: usize) {
-        self.live = Some(self.aim());
+        self.live = Some(self.aim);
         (self.mix, self.mix_left) = (self.mix_aim, 0);
         self.at = (self.at + frames) & (self.len - 1);
         for (cycle, step) in self.cycle.iter_mut().zip(&self.step) {
@@ -209,18 +241,8 @@ impl Choir {
         self.sweep = self.shape();
     }
 
-    /// Where the settings put what glides.
-    fn aim(&self) -> Live {
-        let s = &self.s;
-        Live {
-            rest: s.delay_s.map(|d| d * self.rate),
-            swing: s.swing_s.map(|d| d * self.rate),
-            turn: [f32::cos, f32::sin].map(|f| row(|v| at(&s.level, v) * f(at(&s.angle, v)))),
-            gain: s.gain,
-        }
-    }
-
     /// Each sweep before its rounding, at the clocks' phases.
+    #[inline(always)]
     fn shape(&self) -> Row {
         let s = &self.s;
         let [p1, p2] = &self.cycle;
@@ -240,130 +262,46 @@ impl Choir {
         })
     }
 
-    /// Line `v`, both channels, `d` frames back from the newest frame (at
-    /// least [`FLOOR`]), 4-point cubic.
-    fn tap(&self, v: usize, d: f32) -> [f32; 2] {
-        let whole = d as usize;
-        let t = d - whole as f32;
-        let mask = self.len - 1;
-        let line = self.ring.get(v * self.len..).unwrap_or_default();
-        // The newest frame sits at `at − 1`: one back is it (no delay).
-        let back = |b: usize| {
-            line.get((self.at + self.len - b) & mask)
-                .copied()
-                .unwrap_or([0.0; 2])
-        };
-        let ([m0, m1], [a0, a1], [b0, b1], [c0, c1]) = (
-            back(whole - 1),
-            back(whole),
-            back(whole + 1),
-            back(whole + 2),
-        );
-        // Catmull-Rom from y0 (t = 0) to y1 (t = 1).
-        let cubic = |ym1: f32, y0: f32, y1: f32, y2: f32| {
-            let a = -0.5 * ym1 + 1.5 * y0 - 1.5 * y1 + 0.5 * y2;
-            let b = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
-            let k = -0.5 * ym1 + 0.5 * y1;
-            ((a * t + b) * t + k) * t + y0
-        };
-        [cubic(m0, a0, b0, c0), cubic(m1, a1, b1, c1)]
-    }
-
-    /// Replaces `io` with the wet signal.
-    ///
-    /// ponytail: frame by frame in f32, the voice loops straight over the
-    /// `[f32; 7]` rows (no lane-wide vectors yet).
+    /// Replaces `io` with the wet signal using the 8-lane AVX2+FMA kernel
+    /// (`kontra_dsp_core::simd::fx::choir_voices_block`, with portable fallback).
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         let s = self.s;
-        let aim = self.aim();
+        let aim = self.aim;
         let mut live = self.live.unwrap_or(aim);
-        let glide = self.glide;
-        let toward = |now: &mut Row, aim: &Row| {
-            for (now, aim) in now.iter_mut().zip(aim) {
-                *now += (aim - *now) * glide;
-            }
+        let live_settled = live.settled_at(&aim);
+        let mut state = kontra_dsp_core::simd::fx::ChoirBlockState {
+            ring: &mut self.ring,
+            len: self.len,
+            at: &mut self.at,
+            mix: &mut self.mix,
+            mix_aim: &self.mix_aim,
+            mix_left: &mut self.mix_left,
+            rest: &mut live.rest,
+            swing: &mut live.swing,
+            turn: &mut live.turn,
+            gain: &mut live.gain,
+            aim_rest: aim.rest,
+            aim_swing: aim.swing,
+            aim_turn: aim.turn,
+            aim_gain: aim.gain,
+            live_settled,
+            glide: self.glide,
+            sign: s.sign,
+            input: s.input,
+            start: s.start,
+            bend: s.bend,
+            wobble: s.wobble,
+            alpha: self.alpha,
+            step: self.step,
+            cycle: &mut self.cycle,
+            sweep: &mut self.sweep,
+            read: &mut self.read,
+            c: self.c,
+            z: &mut self.z,
+            bus: &mut self.bus,
         };
-        let longest = (self.len - 4) as f32;
-        let mut written = 0.0f32;
-        let dot = |a: &Row, b: &Row| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
-        for frame in io.iter_mut() {
-            // The lines' inputs, then the taps onto the bus.
-            let mut into = [[0.0f32; V]; 2];
-            let mut taps = [[0.0f32; V]; 2];
-            let per_channel = into.iter_mut().zip(&mut taps).zip(&self.read).zip(*frame);
-            for (((into, taps), read), x) in per_channel {
-                for (into, m) in into.iter_mut().zip(&self.mix) {
-                    *into = dot(m, read) + s.input * x;
-                }
-                for ((tap, &read), &into) in taps.iter_mut().zip(read).zip(&*into) {
-                    *tap = s.sign * read + into;
-                }
-            }
-            let [l, r] = &taps;
-            let [cos, sin] = &live.turn;
-            let mut bus = [dot(cos, l) - dot(sin, r), dot(sin, l) + dot(cos, r)];
-            self.bus.process(std::slice::from_mut(&mut bus));
-            *frame = bus.map(|b| b * live.gain);
-            // Each line's filter, into the ring.
-            let [b0, b1, b2, a1, a2] = &self.c;
-            for ((x, [z1, z2]), ch) in into.iter().zip(&mut self.z).zip(0..) {
-                let coeffs = b0.iter().zip(b1).zip(b2).zip(a1).zip(a2);
-                let states = x.iter().zip(z1.iter_mut()).zip(z2.iter_mut());
-                let lines = self.ring.chunks_exact_mut(self.len);
-                for ((((((&b0, &b1), &b2), &a1), &a2), ((&x, z1), z2)), line) in
-                    coeffs.zip(states).zip(lines)
-                {
-                    let y = b0 * x + *z1;
-                    *z1 = flush(b1 * x - a1 * y + *z2);
-                    *z2 = flush(b2 * x - a2 * y);
-                    written = written.max(y.abs());
-                    if let Some(slot) = line.get_mut(self.at).and_then(|f| f.get_mut(ch)) {
-                        *slot = y;
-                    }
-                }
-            }
-            self.at = (self.at + 1) & (self.len - 1);
-            // Each sweep, then the reads.
-            let shape = self.shape();
-            for ((sweep, shape), alpha) in self.sweep.iter_mut().zip(shape).zip(&self.alpha) {
-                *sweep = shape + (*sweep - shape) * alpha;
-            }
-            toward(&mut live.rest, &aim.rest);
-            toward(&mut live.swing, &aim.swing);
-            for (now, aim) in live.turn.iter_mut().zip(&aim.turn) {
-                toward(now, aim);
-            }
-            live.gain += (aim.gain - live.gain) * glide;
-            if self.mix_left > 0 {
-                self.mix_left -= 1;
-                match self.mix_left {
-                    0 => self.mix = self.mix_aim,
-                    _ => {
-                        for (now, aim) in self.mix.iter_mut().zip(&self.mix_aim) {
-                            toward(now, aim);
-                        }
-                    }
-                }
-            }
-            let mut read = [[0.0f32; V]; 2];
-            let [read_l, read_r] = &mut read;
-            let voices = (live.rest.iter().zip(&live.swing).zip(&self.sweep))
-                .zip(read_l.iter_mut().zip(read_r.iter_mut()));
-            for (v, (((&rest, &swing), &sweep), (l, r))) in voices.enumerate() {
-                // `max` maps NaN to the floor.
-                let d = (rest + swing * sweep).max(FLOOR).min(longest);
-                [*l, *r] = self.tap(v, d);
-            }
-            self.read = read;
-            for (cycle, step) in self.cycle.iter_mut().zip(&self.step) {
-                for (c, s) in cycle.iter_mut().zip(step) {
-                    let next = *c + s;
-                    *c = if next >= 1.0 { fract(next) } else { next };
-                }
-            }
-        }
+        self.written = kontra_dsp_core::simd::fx::choir_voices_block(&mut state, io);
         self.live = Some(live);
-        self.written = written;
     }
 }
 

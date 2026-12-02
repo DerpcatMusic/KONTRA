@@ -3,8 +3,16 @@
 //! Pre-allocated, zero allocations on the audio thread, denormal-safe, and
 //! smoothed across live parameter updates.
 
-use crate::stage::{DcBlocker, ToneStack3};
-use kontra_dsp_core::{Biquad, Halfband, high_pass};
+use crate::stage::ToneStack3;
+use kontra_dsp_core::math::{
+    db_to_gain_f32 as db_to_lin, fast_exp_f32, fast_exp2_f32, fast_powf_pos_f32,
+    fast_sin_cos_cycles_f32, fast_tanh_f32,
+};
+use kontra_dsp_core::simd::drive::{Halfband2x, blend_stereo_settled};
+use kontra_dsp_core::{Biquad, flush_f32 as flush32, high_pass, low_pass};
+
+const DC_R: f32 = 0.998;
+const MIX_CHUNK: usize = 256;
 
 /// Physical settings for [`ColorSat`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,63 +41,75 @@ pub struct ColorSatSettings {
     pub mix: f32,
 }
 
-use kontra_dsp_core::low_pass;
+#[inline(always)]
+fn dc_tick_stereo(st: &mut [[f32; 2]; 2], [xl, xr]: [f32; 2]) -> [f32; 2] {
+    let yl = flush32((xl - st[0][0]).algebraic_add(DC_R.algebraic_mul(st[0][1])));
+    let yr = flush32((xr - st[1][0]).algebraic_add(DC_R.algebraic_mul(st[1][1])));
+    *st = [[xl, yl], [xr, yr]];
+    [yl, yr]
+}
 
-use kontra_dsp_core::flush_f32 as flush32;
-
-use kontra_dsp_core::math::db_to_gain_f32 as db_to_lin;
-
-/// Evaluates one of the 10 harmonic transfer curves at input `x` with drive gain `g`.
-/// Ten-character saturation curves across linear gain, H2/H3 harmonics, and ceiling.
-#[inline]
-fn curve(character: u8, x: f32, g: f32) -> f32 {
+/// Evaluates one of the 10 harmonic transfer curves at input `x` with drive gain `g`,
+/// specialized on `CHAR` (`0..=9`) so the character dispatch is hoisted out of the
+/// 2x oversampled sample loop.
+#[inline(always)]
+fn curve<const CHAR: u8>(x: f32, g: f32) -> f32 {
     let u = x * g;
-    match character % 10 {
+    match CHAR {
         // 0: Solid console — symmetric soft saturation (~0.47 ceiling, lin200 ~ +10.3 dB)
-        0 => (u / 0.47).tanh() * 0.47,
+        0 => fast_tanh_f32(u * (1.0 / 0.47)) * 0.47,
         // 1: Warm analog aura — smooth algebraic knee
-        1 => (u * 1.05) / (1.0 + (u * 2.0).powi(2)).sqrt(),
+        1 => {
+            let u2 = u * 2.0;
+            (u * 1.05) / (1.0 + u2 * u2).sqrt()
+        }
         // 2: Harmonic control — asymmetric even+odd curve (strong H2 ~ -17 dB, ceiling ~0.46)
         2 => {
-            let b = 0.32f32;
-            let s = b.cosh();
-            let c = 0.47;
-            ((u * 1.12 * s * s / c + b).tanh() - b.tanh()) * c
+            const B: f32 = 0.32;
+            const C: f32 = 0.47;
+            const S: f32 = 1.051_636_2;
+            const B_TANH: f32 = 0.309_506_92;
+            const SCALE: f32 = 1.12 * S * S / C;
+            (fast_tanh_f32(u * SCALE + B) - B_TANH) * C
         }
         // 3: Full on — dense hard-knee saturation
         3 => {
-            let c = 0.44;
-            let a = u * 1.15 / c;
-            (a / (1.0 + a.abs().powf(2.2)).powf(1.0 / 2.2)) * c
+            const C: f32 = 0.44;
+            const INV_C: f32 = 1.15 / C;
+            const INV_P: f32 = 1.0 / 2.2;
+            let a = u * INV_C;
+            (a / fast_powf_pos_f32(1.0 + fast_powf_pos_f32(a.abs(), 2.2), INV_P)) * C
         }
         // 4: Super amp — two-stage asymmetric triode cascade
         4 => {
-            let s1 = (u * 1.2 + 0.18).tanh() - 0.178;
-            (s1 * 1.4 - 0.08).tanh() * 0.46
+            let s1 = fast_tanh_f32(u * 1.2 + 0.18) - 0.178;
+            fast_tanh_f32(s1 * 1.4 - 0.08) * 0.46
         }
         // 5: Smooth fuzz — pure odd exponential soft clip (H2 < -44 dB, H3 ~ -11 dB, ceiling ~0.42)
         5 => {
-            let c = 0.42;
-            let a = u * 1.22 / c;
-            let e = (-a.abs().min(20.0)).exp();
+            const C: f32 = 0.42;
+            const SCALE: f32 = 1.22 / C;
+            let a = u * SCALE;
+            let e = fast_exp_f32(-a.abs().min(20.0));
             let v = if a < 0.0 { e - 1.0 } else { 1.0 - e };
-            v * c
+            v * C
         }
         // 6: Magnetic tape — symmetric soft saturation with 3rd harmonic warmth
-        6 => (u / 0.50).tanh() * 0.50,
+        6 => fast_tanh_f32(u * 2.0) * 0.50,
         // 7: Crunch — asymmetric push-pull clipping
         7 => {
             let v = if u >= 0.0 {
-                (u * 2.4).tanh()
+                fast_tanh_f32(u * 2.4)
             } else {
-                (u * 1.7).tanh()
+                fast_tanh_f32(u * 1.7)
             };
             v * 0.44
         }
         // 8: Heavy saturator — rich overdrive with mild foldback edge
         8 => {
-            let s = (u * 2.4).tanh();
-            (s - 0.14 * (s * std::f32::consts::PI).sin()) * 0.44
+            let s = fast_tanh_f32(u * 2.4);
+            let (sin_pi_s, _) = fast_sin_cos_cycles_f32(0.5 * s);
+            (s - 0.14 * sin_pi_s) * 0.44
         }
         // 9: Diode bridge — lower-ceiling asymmetric diode clipper (~0.30 ceiling)
         _ => {
@@ -111,15 +131,16 @@ pub struct ColorSat {
     /// One-pole low-pass state for bass-saver clean sub path.
     sub_lp: [f32; 2],
     sub_coeff: f32,
-    /// DC blocker state per channel.
-    dc: DcBlocker,
+    /// Stereo DC blocker state `[[x1_l, y1_l], [x1_r, y1_r]]`.
+    dc_st: [[f32; 2]; 2],
     /// Smoothed drive, mix, bass saver.
     drive_cur: f32,
     mix_cur: f32,
     saver_cur: f32,
     smooth: f32,
+    smooth_os: f32,
     /// 2x polyphase IIR halfband oversampler around the nonlinear stage.
-    oversample: Halfband,
+    oversample: Halfband2x,
 }
 
 impl ColorSat {
@@ -127,6 +148,7 @@ impl ColorSat {
     pub fn new(s: ColorSatSettings, rate: u32) -> Self {
         let rate = rate.max(8_000);
         let smooth = 1.0 - (-1.0 / (0.008 * rate as f32)).exp();
+        let smooth_os = 1.0 - (-1.0 / (0.008 * 2.0 * rate as f32)).exp();
         let sub_coeff = 1.0 - (-std::f32::consts::TAU * 160.0 / (2.0 * rate as f32)).exp();
         let mut sat = Self {
             s,
@@ -136,18 +158,22 @@ impl ColorSat {
             tone: ToneStack3::new(120.0, 1000.0, 4000.0, rate),
             sub_lp: [0.0; 2],
             sub_coeff,
-            dc: DcBlocker::new(0.998),
+            dc_st: [[0.0; 2]; 2],
             drive_cur: s.drive.clamp(0.0, 1.0),
             mix_cur: s.mix.clamp(0.0, 1.0),
             saver_cur: s.bass_saver.clamp(0.0, 1.0),
             smooth,
-            oversample: Halfband::new(rate),
+            smooth_os,
+            oversample: Halfband2x::new(rate),
         };
         sat.retune(s);
         sat
     }
 
     pub fn set(&mut self, s: ColorSatSettings) {
+        if self.s == s {
+            return;
+        }
         self.s = s;
         self.retune(s);
     }
@@ -158,7 +184,7 @@ impl ColorSat {
         self.lpf.reset();
         self.tone.reset();
         self.sub_lp = [0.0; 2];
-        self.dc.reset();
+        self.dc_st = [[0.0; 2]; 2];
         self.drive_cur = self.s.drive.clamp(0.0, 1.0);
         self.mix_cur = self.s.mix.clamp(0.0, 1.0);
         self.saver_cur = self.s.bass_saver.clamp(0.0, 1.0);
@@ -183,12 +209,77 @@ impl ColorSat {
         );
     }
 
+    #[inline(always)]
+    fn process_oversampled<const CHAR: u8>(
+        &mut self,
+        chunk: &mut [[f32; 2]],
+        drive_tgt: f32,
+        saver_tgt: f32,
+        boost_lin: f32,
+    ) {
+        let smooth_os = self.smooth_os;
+        let sub_c = self.sub_coeff;
+        let drive_cur = &mut self.drive_cur;
+        let saver_cur = &mut self.saver_cur;
+        let sub_lp = &mut self.sub_lp;
+        let dc_st = &mut self.dc_st;
+
+        #[inline(always)]
+        fn step<const C: u8>(
+            [x0, x1]: [f32; 2],
+            sub_lp: &mut [f32; 2],
+            dc_st: &mut [[f32; 2]; 2],
+            sub_c: f32,
+            gain: f32,
+            saver: f32,
+        ) -> [f32; 2] {
+            let sub0 = sub_lp[0].algebraic_add((x0 - sub_lp[0]).algebraic_mul(sub_c));
+            let sub1 = sub_lp[1].algebraic_add((x1 - sub_lp[1]).algebraic_mul(sub_c));
+            *sub_lp = [flush32(sub0), flush32(sub1)];
+            let [d0, d1] = dc_tick_stereo(
+                dc_st,
+                [
+                    curve::<C>(x0 - saver.algebraic_mul(sub0), gain),
+                    curve::<C>(x1 - saver.algebraic_mul(sub1), gain),
+                ],
+            );
+            [
+                d0 + saver.algebraic_mul(sub0),
+                d1 + saver.algebraic_mul(sub1),
+            ]
+        }
+
+        if (*drive_cur - drive_tgt).abs() < 1e-6 && (*saver_cur - saver_tgt).abs() < 1e-6 {
+            (*drive_cur, *saver_cur) = (drive_tgt, saver_tgt);
+            let gain = 1.68 * fast_exp2_f32(2.0 * drive_tgt) * boost_lin;
+            if CHAR == 0 {
+                self.oversample
+                    .process_colorsat_char0(chunk, gain, saver_tgt, sub_c, sub_lp, dc_st, DC_R);
+            } else if saver_tgt == 0.0 {
+                self.oversample.process(chunk, |[x0, x1]| {
+                    dc_tick_stereo(dc_st, [curve::<CHAR>(x0, gain), curve::<CHAR>(x1, gain)])
+                });
+            } else {
+                self.oversample.process(chunk, |x| {
+                    step::<CHAR>(x, sub_lp, dc_st, sub_c, gain, saver_tgt)
+                });
+            }
+        } else {
+            self.oversample.process(chunk, |x| {
+                *drive_cur += (drive_tgt - *drive_cur) * smooth_os;
+                *saver_cur += (saver_tgt - *saver_cur) * smooth_os;
+                let gain = 1.68 * fast_exp2_f32(2.0 * *drive_cur) * boost_lin;
+                step::<CHAR>(x, sub_lp, dc_st, sub_c, gain, *saver_cur)
+            });
+        }
+    }
+
     /// Processes stereo audio in place with zero allocations.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         if io.is_empty() {
             return;
         }
-        let character = self.s.character;
+        let character = self.s.character % 10;
         let boost_lin = if self.s.boost {
             db_to_lin(self.s.boost_db.clamp(0.0, 24.0))
         } else {
@@ -198,54 +289,67 @@ impl ColorSat {
         let mix_tgt = self.s.mix.clamp(0.0, 1.0);
         let saver_tgt = self.s.bass_saver.clamp(0.0, 1.0);
         let smooth = self.smooth;
-        let sub_c = self.sub_coeff;
         let use_hpf = self.s.hpf_hz > 11.0;
         let use_lpf = self.s.lpf_hz < 19_500.0;
 
-        // Keep dry copies in chunks on the stack (no heap allocation).
-        for chunk in io.chunks_mut(64) {
-            let mut dry = [[0.0f32; 2]; 64];
-            let n = chunk.len();
-            for (dst, &src) in dry.iter_mut().zip(chunk.iter()) {
-                *dst = src;
-            }
-
-            if use_hpf {
-                self.hpf.process(chunk);
-            }
-
-            let smooth_os = 1.0 - (-1.0 / (0.008 * 2.0 * self.rate as f32)).exp();
-            let drive_cur = &mut self.drive_cur;
-            let saver_cur = &mut self.saver_cur;
-            let sub_lp = &mut self.sub_lp;
-            let dc = &mut self.dc;
-            self.oversample.process(chunk, |mut frame| {
-                *drive_cur += (drive_tgt - *drive_cur) * smooth_os;
-                *saver_cur += (saver_tgt - *saver_cur) * smooth_os;
-                let gain = 1.68 * (4.0f32).powf(*drive_cur) * boost_lin;
-                let saver = *saver_cur;
-                for (ch, (sample, lp)) in frame.iter_mut().zip(sub_lp.iter_mut()).enumerate() {
-                    let x = *sample;
-                    let sub = *lp + (x - *lp) * sub_c;
-                    *lp = flush32(sub);
-                    let to_shape = x - saver * sub;
-                    let shaped = curve(character, to_shape, gain);
-                    *sample = dc.tick_ch(ch, shaped) + saver * sub;
+        macro_rules! run_wet {
+            ($buf:expr) => {
+                if use_hpf {
+                    self.hpf.process($buf);
                 }
-                frame
-            });
+                match character {
+                    0 => self.process_oversampled::<0>($buf, drive_tgt, saver_tgt, boost_lin),
+                    1 => self.process_oversampled::<1>($buf, drive_tgt, saver_tgt, boost_lin),
+                    2 => self.process_oversampled::<2>($buf, drive_tgt, saver_tgt, boost_lin),
+                    3 => self.process_oversampled::<3>($buf, drive_tgt, saver_tgt, boost_lin),
+                    4 => self.process_oversampled::<4>($buf, drive_tgt, saver_tgt, boost_lin),
+                    5 => self.process_oversampled::<5>($buf, drive_tgt, saver_tgt, boost_lin),
+                    6 => self.process_oversampled::<6>($buf, drive_tgt, saver_tgt, boost_lin),
+                    7 => self.process_oversampled::<7>($buf, drive_tgt, saver_tgt, boost_lin),
+                    8 => self.process_oversampled::<8>($buf, drive_tgt, saver_tgt, boost_lin),
+                    _ => self.process_oversampled::<9>($buf, drive_tgt, saver_tgt, boost_lin),
+                }
+                if use_lpf {
+                    self.lpf.process($buf);
+                }
+                self.tone.process($buf);
+            };
+        }
 
-            if use_lpf {
-                self.lpf.process(chunk);
+        let mix_settled = (self.mix_cur - mix_tgt).abs() < 1e-6;
+        if mix_settled && mix_tgt >= 1.0 {
+            self.mix_cur = 1.0;
+            run_wet!(io);
+            return;
+        }
+        if mix_settled {
+            self.mix_cur = mix_tgt;
+        }
+        let mut dry = [[0.0f32; 2]; MIX_CHUNK];
+        for chunk in io.chunks_mut(MIX_CHUNK) {
+            let n = chunk.len();
+            if let Some(d) = dry.get_mut(..n) {
+                d.copy_from_slice(chunk);
             }
-            self.tone.process(chunk);
-
-            for (frame, d) in chunk.iter_mut().zip(dry.iter().take(n)) {
-                self.mix_cur += (mix_tgt - self.mix_cur) * smooth;
-                let w = self.mix_cur;
-                let inv = 1.0 - w;
-                frame[0] = flush32(inv * d[0] + w * frame[0]);
-                frame[1] = flush32(inv * d[1] + w * frame[1]);
+            run_wet!(chunk);
+            if let Some(d) = dry.get(..n) {
+                if mix_settled {
+                    blend_stereo_settled(chunk, d, mix_tgt);
+                } else {
+                    for (frame, d) in chunk.iter_mut().zip(d) {
+                        self.mix_cur += (mix_tgt - self.mix_cur) * smooth;
+                        let w = self.mix_cur;
+                        let inv = 1.0 - w;
+                        frame[0] = flush32(
+                            inv.algebraic_mul(d[0])
+                                .algebraic_add(w.algebraic_mul(frame[0])),
+                        );
+                        frame[1] = flush32(
+                            inv.algebraic_mul(d[1])
+                                .algebraic_add(w.algebraic_mul(frame[1])),
+                        );
+                    }
+                }
             }
         }
     }

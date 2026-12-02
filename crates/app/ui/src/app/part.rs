@@ -1,5 +1,5 @@
-//! An open part's view under its tabs: the library's interface, the
-//! articulations, what the instrument holds, its scripts.
+//! An open part's view under its tabs: interface, articulations, info, scripts,
+//! mapping, sound, and editor.
 
 use kontra_ui_model::PageRef;
 use morf::prelude::*;
@@ -10,7 +10,7 @@ use crate::kit::{self, Icon, glyph, icon_button, interactive, latch, section};
 use crate::theme::{CONTROL, MARK, SPACE, TEXT, TIGHT, part_color, secondary};
 use crate::{input, view};
 
-/// `room`: the width the rack has for a library's view, 0 while unknown.
+/// `room`: the width and height the rack has for a library's view (0 while unknown).
 pub(super) fn view(
     ui: &mut Ui,
     p: &mut Part,
@@ -26,8 +26,11 @@ pub(super) fn view(
     };
     let el = match (tab, &mut p.face) {
         (PartTab::Interface, Some(face)) => {
-            let size =
-                (face.tree.pages.first()).map_or((0., 0.), |p| (p.size.width, p.shown_height()));
+            let size = face
+                .tree
+                .pages
+                .first()
+                .map_or((0., 0.), |p| (p.size.width, p.shown_height()));
             let scale = fit(
                 FACE_SCALES.get(v.face_scale).copied().unwrap_or(0.),
                 room,
@@ -35,52 +38,66 @@ pub(super) fn view(
             );
             let look = p.look.unwrap_or(v.face_look);
             face.gesture.latest = v.pointer;
-            let (mut edits, popup) =
-                input::read(ui, n, &face.tree, PageRef(0), scale, &mut face.gesture);
+            let (mut edits, popup) = input::read_with_pictures(
+                ui,
+                n,
+                &face.tree,
+                PageRef(0),
+                scale,
+                Some(&face.pictures),
+                &mut face.gesture,
+            );
             if let Some(drag) = &v.files {
-                let page = (&face.tree, PageRef(0));
-                edits.extend(input::files(ui, n, page, scale, drag, &mut face.gesture));
+                edits.extend(input::files(
+                    ui,
+                    n,
+                    (&face.tree, PageRef(0)),
+                    scale,
+                    drag,
+                    &mut face.gesture,
+                ));
             }
-            // Shown this frame (a selector's browsing is drawn from them).
             input::apply(&mut face.tree, &edits);
             let (shown, moving) = face.meters.update(&p.level, ui.time());
             if moving {
                 ui.repaint_in(crate::meter::TICK);
             }
-            let at = (scale, shown);
-            let (page, _) =
-                view::page_as(ui, n, &face.tree, PageRef(0), &mut face.pictures, at, look);
+            let flashed = face.gesture.active_flash(ui.time());
+            let (page, _) = view::page_as_flashed(
+                ui,
+                n,
+                &face.tree,
+                PageRef(0),
+                &mut face.pictures,
+                (scale, shown),
+                look,
+                flashed,
+            );
             let page = match popup {
                 Some(menu) => stack![page, menu],
                 None => page,
             };
-            // Wider than the rack at a fixed scale, it scrolls sideways;
-            // taller, it scrolls down inside its own box, not the rack.
             let el = row![spacer(), page.shrink(0), spacer()]
                 .w(Len::Pct(100.))
                 .scroll()
                 .id(format!("part-{n}-face-x"));
-            let el = if size.1 * scale > room.1 + 0.5 && room.1 > 0. {
-                col![el]
-                    .w(Len::Pct(100.))
-                    .h(room.1)
-                    .scroll()
-                    .id(format!("part-{n}-face-y"))
-            } else {
-                el
-            };
             out.extend(edits.into_iter().filter_map(|e| {
                 let (widget, keys) = (e.widget.0, e.keys);
-                let control = |cell, value| Action::Control {
-                    part: n,
-                    widget,
-                    cell,
-                    value,
-                    keys,
-                };
                 Some(match e.to {
-                    input::Set::Value(v) => control(None, v),
-                    input::Set::Cell(k, v) => control(Some(k), v),
+                    input::Set::Value(value) => Action::Control {
+                        part: n,
+                        widget,
+                        cell: None,
+                        value,
+                        keys,
+                    },
+                    input::Set::Cell(k, value) => Action::Control {
+                        part: n,
+                        widget,
+                        cell: Some(k),
+                        value,
+                        keys,
+                    },
                     input::Set::Text(text) => Action::ControlText {
                         part: n,
                         widget,
@@ -93,23 +110,41 @@ pub(super) fn view(
                         over,
                         items,
                     },
-                    // The page's own browsing: drawn, never sent.
+                    input::Set::Note { key, velocity, on } => Action::PartNote {
+                        part: n,
+                        key,
+                        velocity,
+                        on,
+                    },
+                    input::Set::Rebuild { option, value } => Action::Rebuild {
+                        part: n,
+                        option,
+                        value,
+                    },
                     input::Set::Browse(..) => return None,
                 })
             }));
-            el
+            if size.1 * scale > room.1 + 0.5 && room.1 > 0. {
+                col![el]
+                    .w(Len::Pct(100.))
+                    .h(room.1)
+                    .scroll()
+                    .id(format!("part-{n}-face-y"))
+            } else {
+                el
+            }
         }
         (PartTab::Articulations, _) => articulations(ui, p, n, v, out),
         (PartTab::Info | PartTab::Interface, _) => info(p),
         (PartTab::Scripts, _) => listing("Scripts", &p.scripts, "This instrument runs no scripts."),
         (PartTab::Mapping, _) => super::mapping::view(ui, p, n, v, out),
         (PartTab::Sound, _) => super::sound::view(ui, p, n, v, out),
+        (PartTab::Editor, _) => super::editor::view(ui, p, n, v, out),
     };
     el.w(Len::Pct(100.))
         .pad(kit::edges(TIGHT, SPACE, SPACE, SPACE))
 }
 
-/// Fit the full face in the rack viewport, or preserve the selected scale.
 fn fit(chosen: f64, room: (f64, f64), size: (f64, f64)) -> f64 {
     if chosen > 0. {
         return chosen;
@@ -125,7 +160,6 @@ fn fit(chosen: f64, room: (f64, f64), size: (f64, f64)) -> f64 {
         width
     };
     let fit = width.min(height);
-    // Up from 1:1, whole and half steps keep a bitmap panel crisp.
     if fit >= 1. {
         ((fit * 2.).floor() / 2.).min(3.)
     } else {
@@ -147,6 +181,9 @@ fn listing(title: &str, lines: &[String], empty: &str) -> El {
 }
 
 fn info(p: &Part) -> El {
+    if p.info.is_empty() {
+        return listing("Info", &[], "Nothing known about this instrument yet.");
+    }
     let rows: Vec<El> = p
         .info
         .iter()
@@ -162,9 +199,6 @@ fn info(p: &Part) -> El {
             .align(Align::Center)
         })
         .collect();
-    if rows.is_empty() {
-        return listing("Info", &[], "Nothing known about this instrument yet.");
-    }
     col(rows).gap(TIGHT).align(Align::Start).pad(SPACE)
 }
 
@@ -188,8 +222,7 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
         .align(Align::Center)
         .pad((TIGHT, 0.)),
     ];
-    let mut picked = None;
-    let mut moved = None;
+    let (mut picked, mut moved) = (None, None);
     for a in 0..p.articulations.len() {
         let Some((name, key)) = p.articulations.get(a) else {
             continue;
@@ -199,11 +232,9 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
         if ui.get(id.clone()).activated() {
             picked = Some(a);
         }
-        // The grip carries the name, so it stays with its row as it moves.
         let grip = format!("part-{n}-grip-{name}");
         let drag = ui.get(grip.clone());
         if drag.held {
-            // Rows travelled count from where the drag began.
             let from = match &v.grip {
                 Some((g, start)) if *g == grip => *start,
                 _ => a,
@@ -217,9 +248,15 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
         } else if v.grip.as_ref().is_some_and(|(g, _)| *g == grip) {
             v.grip = None;
         }
-        let open = v.menu.as_deref() == Some(format!("{id}-more").as_str());
-        let tip = if open { "" } else { "More" };
-        let more = icon_button(ui, format!("{id}-more"), Icon::More, tip, false);
+        let more_id = format!("{id}-more");
+        let open = v.menu.as_deref() == Some(more_id.as_str());
+        let more = icon_button(
+            ui,
+            more_id.clone(),
+            Icon::More,
+            if open { "" } else { "More" },
+            false,
+        );
         let mut cells = vec![
             interactive(stack![glyph(Icon::Grip, TEXT, secondary()).centered()])
                 .square(CONTROL)
@@ -250,8 +287,8 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
             );
         }
         cells.push(more.el);
-        if kit::toggle(ui, &mut v.menu, &format!("{id}-more"), more.changed) {
-            let m = kit::menu(ui, &format!("{id}-more"), &["Make default"], 1, None);
+        if kit::toggle(ui, &mut v.menu, &more_id, more.changed) {
+            let m = kit::menu(ui, &more_id, &["Make default"], 1, None);
             if m.changed.is_some() {
                 p.default_articulation = a;
                 out.push(Action::DefaultArticulation(n, a));
@@ -259,17 +296,18 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
             }
             cells.push(m.el);
         }
-        let r = row(cells)
-            .gap(TIGHT)
-            .align(Align::Center)
-            .h(CONTROL)
-            .w(Len::Pct(100.))
-            .when(selected, |e| e.fill(Role::Raised))
-            .focusable()
-            .a11y(A11y::Button)
-            .named(name.clone())
-            .id(id);
-        rows.push(interactive(r));
+        rows.push(interactive(
+            row(cells)
+                .gap(TIGHT)
+                .align(Align::Center)
+                .h(CONTROL)
+                .w(Len::Pct(100.))
+                .when(selected, |e| e.fill(Role::Raised))
+                .focusable()
+                .a11y(A11y::Button)
+                .named(name.clone())
+                .id(id),
+        ));
     }
     if let Some(a) = picked {
         p.articulation = a;

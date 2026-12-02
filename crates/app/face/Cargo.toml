@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 kontra-engine = { path = "../../engine/engine" }
 kontra-format-kontakt = { path = "../../format/kontakt" }
+kontra-format-toontrack = { path = "../../format/toontrack" }
 kontra-format-uvi = { path = "../../format/uvi" }
 kontra-ksp = { path = "../../script/ksp" }
 kontra-lua = { path = "../../script/lua" }

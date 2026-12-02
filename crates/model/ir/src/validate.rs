@@ -1,11 +1,20 @@
 //! Structural validation of an [`Instrument`]: checks index bounds, loop and
-//! zone ranges and bus send cycles without mutating
-//! the IR.
+//! zone ranges and bus send cycles without mutating the IR.
 
 use crate::{
     CrossfadeControl, Diagnostic, Generator, GraphNodeKind, Impact, Instrument, ModRoute,
     ParamAddr, Source, StartRule,
 };
+
+macro_rules! check {
+    ($out:expr, $cond:expr, $feature:expr, $($arg:tt)+) => {
+        $out.extend(($cond).then(|| Diagnostic {
+            impact: Impact::Broken,
+            feature: $feature.into(),
+            detail: format!($($arg)+),
+        }))
+    };
+}
 
 /// Validates structural invariants of `instrument`, returning a diagnostic for
 /// every violation found. A well-formed instrument yields an empty vector.
@@ -17,182 +26,154 @@ pub fn validate(instrument: &Instrument) -> Vec<Diagnostic> {
     let vg_count = instrument.voice_groups.len();
 
     for (gi, g) in instrument.groups.iter().enumerate() {
-        if bus_count > 0 && g.bus >= bus_count {
-            out.push(Diagnostic {
-                impact: Impact::Broken,
-                feature: "ir.group.bus_out_of_bounds".into(),
-                detail: format!("group {gi} references bus {} (buses: {bus_count})", g.bus),
-            });
+        check!(
+            out,
+            bus_count > 0 && g.bus >= bus_count,
+            "ir.group.bus_out_of_bounds",
+            "group {gi} references bus {} (buses: {bus_count})",
+            g.bus
+        );
+        if let Some(vg) = g.voice_group {
+            check!(
+                out,
+                vg >= vg_count,
+                "ir.group.voice_group_out_of_bounds",
+                "group {gi} references voice_group {vg} (voice_groups: {vg_count})"
+            );
         }
-        if let Some(vg) = g.voice_group
-            && vg >= vg_count
-        {
-            out.push(Diagnostic {
-                impact: Impact::Broken,
-                feature: "ir.group.voice_group_out_of_bounds".into(),
-                detail: format!(
-                    "group {gi} references voice_group {vg} (voice_groups: {vg_count})"
-                ),
-            });
+        if let Some(vg) = g.off_by {
+            check!(
+                out,
+                vg >= vg_count,
+                "ir.group.off_by_out_of_bounds",
+                "group {gi} references off_by {vg} (voice_groups: {vg_count})"
+            );
         }
-        if let Some(vg) = g.off_by
-            && vg >= vg_count
-        {
-            out.push(Diagnostic {
-                impact: Impact::Broken,
-                feature: "ir.group.off_by_out_of_bounds".into(),
-                detail: format!("group {gi} references off_by {vg} (voice_groups: {vg_count})"),
-            });
-        }
-        if let Some(generator) = &g.generator {
-            match generator {
-                Generator::Pcm {
-                    sample, start, end, ..
-                } => {
-                    if *sample >= sample_count {
-                        out.push(Diagnostic {
-                            impact: Impact::Broken,
-                            feature: "ir.generator.sample_out_of_bounds".into(),
-                            detail: format!(
-                                "group {gi} PCM generator references sample {sample} (samples: {sample_count})"
-                            ),
-                        });
-                    }
-                    if *end > 0 && *start > *end {
-                        out.push(Diagnostic {
-                            impact: Impact::Broken,
-                            feature: "ir.generator.invalid_bounds".into(),
-                            detail: format!(
-                                "group {gi} PCM generator has start {start} > end {end}"
-                            ),
-                        });
-                    }
-                }
-                Generator::Oscillator {
-                    tune_semitones,
-                    phase,
-                    ..
-                } => {
-                    if !tune_semitones.is_finite() || !phase.is_finite() {
-                        out.push(Diagnostic {
-                            impact: Impact::Broken,
-                            feature: "ir.generator.non_finite_param".into(),
-                            detail: format!(
-                                "group {gi} oscillator generator has non-finite tune ({tune_semitones}) or phase ({phase})"
-                            ),
-                        });
-                    }
-                }
-                Generator::Granular {
-                    sample,
-                    grain_ms,
-                    density,
-                    position,
-                    pitch_semitones,
-                    spread,
-                } => {
-                    if *sample >= sample_count {
-                        out.push(Diagnostic {
-                            impact: Impact::Broken,
-                            feature: "ir.generator.sample_out_of_bounds".into(),
-                            detail: format!(
-                                "group {gi} granular generator references sample {sample} (samples: {sample_count})"
-                            ),
-                        });
-                    }
-                    if !grain_ms.is_finite()
-                        || *grain_ms <= 0.0
-                        || !density.is_finite()
-                        || *density <= 0.0
-                        || !position.is_finite()
-                        || !pitch_semitones.is_finite()
-                        || !spread.is_finite()
-                    {
-                        out.push(Diagnostic {
-                            impact: Impact::Broken,
-                            feature: "ir.generator.invalid_granular".into(),
-                            detail: format!(
-                                "group {gi} granular generator has invalid parameters (grain_ms={grain_ms}, density={density})"
-                            ),
-                        });
-                    }
-                }
-                Generator::Wavetable(_) => {}
+        match g.generator.as_ref() {
+            Some(Generator::Pcm {
+                sample, start, end, ..
+            }) => {
+                check!(
+                    out,
+                    *sample >= sample_count,
+                    "ir.generator.sample_out_of_bounds",
+                    "group {gi} PCM generator references sample {sample} (samples: {sample_count})"
+                );
+                check!(
+                    out,
+                    *end > 0 && *start > *end,
+                    "ir.generator.invalid_bounds",
+                    "group {gi} PCM generator has start {start} > end {end}"
+                );
             }
+            Some(Generator::Oscillator {
+                tune_semitones,
+                phase,
+                ..
+            }) => {
+                check!(
+                    out,
+                    !tune_semitones.is_finite() || !phase.is_finite(),
+                    "ir.generator.non_finite_param",
+                    "group {gi} oscillator generator has non-finite tune ({tune_semitones}) or phase ({phase})"
+                );
+            }
+            Some(Generator::Granular {
+                sample,
+                grain_ms,
+                density,
+                position,
+                pitch_semitones,
+                spread,
+            }) => {
+                check!(
+                    out,
+                    *sample >= sample_count,
+                    "ir.generator.sample_out_of_bounds",
+                    "group {gi} granular generator references sample {sample} (samples: {sample_count})"
+                );
+                let valid = [*grain_ms, *density, *position, *pitch_semitones, *spread]
+                    .into_iter()
+                    .all(f32::is_finite)
+                    && *grain_ms > 0.0
+                    && *density > 0.0;
+                check!(
+                    out,
+                    !valid,
+                    "ir.generator.invalid_granular",
+                    "group {gi} granular generator has invalid parameters (grain_ms={grain_ms}, density={density})"
+                );
+            }
+            Some(Generator::Wavetable(_)) | None => {}
         }
 
         let is_oscillator = matches!(g.generator, Some(Generator::Oscillator { .. }));
         for (zi, z) in g.zones.iter().enumerate() {
-            if !is_oscillator && z.sample >= sample_count {
-                out.push(Diagnostic {
-                    impact: Impact::Broken,
-                    feature: "ir.zone.sample_out_of_bounds".into(),
-                    detail: format!(
-                        "group {gi} zone {zi} (id {}) references sample {} (samples: {sample_count})",
-                        z.id, z.sample
-                    ),
-                });
-            }
-            if z.end > 0 && z.start > z.end {
-                out.push(Diagnostic {
-                    impact: Impact::Broken,
-                    feature: "ir.zone.invalid_bounds".into(),
-                    detail: format!(
-                        "group {gi} zone {zi} (id {}) has start {} > end {}",
-                        z.id, z.start, z.end
-                    ),
-                });
-            }
+            check!(
+                out,
+                !is_oscillator && z.sample >= sample_count,
+                "ir.zone.sample_out_of_bounds",
+                "group {gi} zone {zi} (id {}) references sample {} (samples: {sample_count})",
+                z.id,
+                z.sample
+            );
+            check!(
+                out,
+                z.end > 0 && z.start > z.end,
+                "ir.zone.invalid_bounds",
+                "group {gi} zone {zi} (id {}) has start {} > end {}",
+                z.id,
+                z.start,
+                z.end
+            );
             for (li, l) in z.loops.iter().enumerate() {
-                if l.start > l.end {
-                    out.push(Diagnostic {
-                        impact: Impact::Broken,
-                        feature: "ir.loop.invalid_bounds".into(),
-                        detail: format!(
-                            "group {gi} zone {zi} (id {}) loop {li} has start {} > end {}",
-                            z.id, l.start, l.end
-                        ),
-                    });
-                }
+                check!(
+                    out,
+                    l.start > l.end,
+                    "ir.loop.invalid_bounds",
+                    "group {gi} zone {zi} (id {}) loop {li} has start {} > end {}",
+                    z.id,
+                    l.start,
+                    l.end
+                );
             }
             for (xi, xf) in z.crossfades.iter().enumerate() {
-                if let CrossfadeControl::Cc(cc) = xf.control
-                    && cc > 127
-                {
-                    out.push(Diagnostic {
-                        impact: Impact::Broken,
-                        feature: "ir.zone.cc_out_of_bounds".into(),
-                        detail: format!(
-                            "group {gi} zone {zi} (id {}) crossfade {xi} references cc {cc} (> 127)",
-                            z.id
-                        ),
-                    });
+                if let CrossfadeControl::Cc(cc) = xf.control {
+                    check!(
+                        out,
+                        cc > 127,
+                        "ir.zone.cc_out_of_bounds",
+                        "group {gi} zone {zi} (id {}) crossfade {xi} references cc {cc} (> 127)",
+                        z.id
+                    );
                 }
-                if xf.fade_in.is_some_and(|(lo, hi)| lo > hi)
-                    || xf.fade_out.is_some_and(|(lo, hi)| lo > hi)
-                {
-                    out.push(Diagnostic {
-                        impact: Impact::Broken,
-                        feature: "ir.zone.invalid_crossfade".into(),
-                        detail: format!(
-                            "group {gi} zone {zi} (id {}) crossfade {xi} has inverted bounds",
-                            z.id
-                        ),
-                    });
-                }
+                let inverted = xf.fade_in.is_some_and(|(lo, hi)| lo > hi)
+                    || xf.fade_out.is_some_and(|(lo, hi)| lo > hi);
+                check!(
+                    out,
+                    inverted,
+                    "ir.zone.invalid_crossfade",
+                    "group {gi} zone {zi} (id {}) crossfade {xi} has inverted bounds",
+                    z.id
+                );
             }
         }
         for (ri, (_, rule)) in g.start.iter().enumerate() {
-            if let StartRule::Random { lo, hi } = rule
-                && (lo > hi || *hi > 10_000)
-            {
-                out.push(Diagnostic {
-                    impact: Impact::Broken,
-                    feature: "ir.start.invalid_random_range".into(),
-                    detail: format!(
-                        "group {gi} start rule {ri} has invalid random range [{lo}, {hi})"
-                    ),
-                });
+            if let StartRule::Random { lo, hi } = rule {
+                check!(
+                    out,
+                    lo > hi || *hi > 10_000,
+                    "ir.start.invalid_random_range",
+                    "group {gi} start rule {ri} has invalid random range [{lo}, {hi})"
+                );
+            }
+            if let StartRule::Recent { group, .. } = rule {
+                check!(
+                    out,
+                    *group >= instrument.groups.len(),
+                    "ir.start.unknown_group",
+                    "group {gi} start rule {ri} names group {group}, which does not exist"
+                );
             }
         }
 
@@ -240,27 +221,17 @@ pub fn validate(instrument: &Instrument) -> Vec<Diagnostic> {
         }
     }
 
-    // Bus send bounds and cycle detection (3-color DFS).
     for (bi, bus) in instrument.buses.iter().enumerate() {
         for (si, send) in bus.sends.iter().enumerate() {
-            if send.bus >= bus_count {
-                out.push(Diagnostic {
-                    impact: Impact::Broken,
-                    feature: "ir.bus.send_out_of_bounds".into(),
-                    detail: format!(
-                        "bus {bi} send {si} references bus {} (buses: {bus_count})",
-                        send.bus
-                    ),
-                });
-            }
+            check!(
+                out,
+                send.bus >= bus_count,
+                "ir.bus.send_out_of_bounds",
+                "bus {bi} send {si} references bus {} (buses: {bus_count})",
+                send.bus
+            );
         }
-        let limits = SourceLimits {
-            lfos: bus.lfos.len(),
-            envelopes: 0,
-            shapers: 0,
-            blends: bus.blends.len(),
-            followers: 0,
-        };
+        let limits = SourceLimits::lfos_and_blends(bus.lfos.len(), bus.blends.len());
         for (mi, kind) in bus.mods.iter().enumerate() {
             check_route(kind, limits, 0, &format!("bus {bi} mod {mi}"), &mut out);
         }
@@ -268,54 +239,41 @@ pub fn validate(instrument: &Instrument) -> Vec<Diagnostic> {
     detect_bus_cycles(instrument, &mut out);
 
     for (ii, imp) in instrument.impulses.iter().enumerate() {
-        if imp.sample >= sample_count {
-            out.push(Diagnostic {
-                impact: Impact::Broken,
-                feature: "ir.impulse.sample_out_of_bounds".into(),
-                detail: format!(
-                    "impulse {ii} references sample {} (samples: {sample_count})",
-                    imp.sample
-                ),
-            });
-        }
+        check!(
+            out,
+            imp.sample >= sample_count,
+            "ir.impulse.sample_out_of_bounds",
+            "impulse {ii} references sample {} (samples: {sample_count})",
+            imp.sample
+        );
     }
 
-    let knob_limits = SourceLimits {
-        lfos: instrument.knob_lfos.len(),
-        envelopes: 0,
-        shapers: 0,
-        blends: instrument.knob_blends.len(),
-        followers: 0,
-    };
+    let knob_limits =
+        SourceLimits::lfos_and_blends(instrument.knob_lfos.len(), instrument.knob_blends.len());
     for (ki, km) in instrument.knob_mods.iter().enumerate() {
         check_source(km.source, knob_limits, &format!("knob_mod {ki}"), &mut out);
     }
 
     if let Some(graph) = &instrument.graph {
         out.extend(graph.validate());
-        let has_legacy_racks = instrument.inserts.iter().any(Option::is_some)
+        let has_legacy = instrument.inserts.iter().any(Option::is_some)
             || instrument.sends.iter().any(Option::is_some)
             || instrument.main.iter().any(Option::is_some);
-        if has_legacy_racks {
-            out.push(Diagnostic {
-                impact: Impact::Broken,
-                feature: "ir.graph.conflicts_with_legacy_racks".into(),
-                detail: "instrument defines both an audio graph and legacy insert/send/main racks"
-                    .into(),
-            });
-        }
+        check!(
+            out,
+            has_legacy,
+            "ir.graph.conflicts_with_legacy_racks",
+            "instrument defines both an audio graph and legacy insert/send/main racks"
+        );
         let group_count = instrument.groups.len();
         for (ni, node) in graph.nodes.iter().enumerate() {
-            if let GraphNodeKind::GroupInput { group } = node.kind
-                && usize::from(group) >= group_count
-            {
-                out.push(Diagnostic {
-                    impact: Impact::Broken,
-                    feature: "ir.graph.group_out_of_bounds".into(),
-                    detail: format!(
-                        "graph node {ni} references group {group} (groups: {group_count})"
-                    ),
-                });
+            if let GraphNodeKind::GroupInput { group } = node.kind {
+                check!(
+                    out,
+                    usize::from(group) >= group_count,
+                    "ir.graph.group_out_of_bounds",
+                    "graph node {ni} references group {group} (groups: {group_count})"
+                );
             }
         }
     }
@@ -323,7 +281,7 @@ pub fn validate(instrument: &Instrument) -> Vec<Diagnostic> {
     out
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct SourceLimits {
     lfos: usize,
     envelopes: usize,
@@ -332,44 +290,58 @@ struct SourceLimits {
     followers: usize,
 }
 
-fn check_source(source: Source, limits: SourceLimits, where_: &str, out: &mut Vec<Diagnostic>) {
-    match source {
-        Source::Lfo(n) if usize::from(n) >= limits.lfos => out.push(Diagnostic {
-            impact: Impact::Broken,
-            feature: "ir.mod.lfo_out_of_bounds".into(),
-            detail: format!("{where_} references LFO {n} (lfos: {})", limits.lfos),
-        }),
-        Source::Envelope(n) if usize::from(n) >= limits.envelopes => out.push(Diagnostic {
-            impact: Impact::Broken,
-            feature: "ir.mod.envelope_out_of_bounds".into(),
-            detail: format!(
-                "{where_} references envelope {n} (envelopes: {})",
-                limits.envelopes
-            ),
-        }),
-        Source::Shaped(n) if usize::from(n) >= limits.shapers => out.push(Diagnostic {
-            impact: Impact::Broken,
-            feature: "ir.mod.shaper_out_of_bounds".into(),
-            detail: format!(
-                "{where_} references shaper {n} (shapers: {})",
-                limits.shapers
-            ),
-        }),
-        Source::Blend(n) if usize::from(n) >= limits.blends => out.push(Diagnostic {
-            impact: Impact::Broken,
-            feature: "ir.mod.blend_out_of_bounds".into(),
-            detail: format!("{where_} references blend {n} (blends: {})", limits.blends),
-        }),
-        Source::EnvelopeFollower(n) if usize::from(n) >= limits.followers => out.push(Diagnostic {
-            impact: Impact::Broken,
-            feature: "ir.mod.follower_out_of_bounds".into(),
-            detail: format!(
-                "{where_} references envelope follower {n} (followers: {})",
-                limits.followers
-            ),
-        }),
-        _ => {}
+impl SourceLimits {
+    const fn lfos_and_blends(lfos: usize, blends: usize) -> Self {
+        Self {
+            lfos,
+            envelopes: 0,
+            shapers: 0,
+            blends,
+            followers: 0,
+        }
     }
+}
+
+fn check_source(source: Source, limits: SourceLimits, where_: &str, out: &mut Vec<Diagnostic>) {
+    let spec = match source {
+        Source::Lfo(n) => ("ir.mod.lfo_out_of_bounds", "LFO", "lfos", n, limits.lfos),
+        Source::Envelope(n) => (
+            "ir.mod.envelope_out_of_bounds",
+            "envelope",
+            "envelopes",
+            n,
+            limits.envelopes,
+        ),
+        Source::Shaped(n) => (
+            "ir.mod.shaper_out_of_bounds",
+            "shaper",
+            "shapers",
+            n,
+            limits.shapers,
+        ),
+        Source::Blend(n) => (
+            "ir.mod.blend_out_of_bounds",
+            "blend",
+            "blends",
+            n,
+            limits.blends,
+        ),
+        Source::EnvelopeFollower(n) => (
+            "ir.mod.follower_out_of_bounds",
+            "envelope follower",
+            "followers",
+            n,
+            limits.followers,
+        ),
+        _ => return,
+    };
+    let (feature, noun, plural, idx, limit) = spec;
+    check!(
+        out,
+        usize::from(idx) >= limit,
+        feature,
+        "{where_} references {noun} {idx} ({plural}: {limit})"
+    );
 }
 
 fn check_route(
@@ -386,50 +358,58 @@ fn check_route(
     if let ParamAddr::RouteIntensity { of } = route.target {
         check_source(of, limits, where_, out);
     }
-    let mut broken = |feature: &str, detail: String| {
-        out.push(Diagnostic {
-            impact: Impact::Broken,
-            feature: feature.into(),
-            detail,
-        });
-    };
-    match route.target {
+    let spec = match route.target {
         ParamAddr::EnvelopeStage {
             envelope: Some(e), ..
-        } if usize::from(e) >= limits.envelopes => broken(
+        } => (
             "ir.mod.envelope_out_of_bounds",
-            format!(
-                "{where_} targets envelope {e} (envelopes: {})",
-                limits.envelopes
-            ),
+            "envelope",
+            "envelopes",
+            usize::from(e),
+            limits.envelopes,
         ),
-        ParamAddr::LfoParam { lfo, .. } if usize::from(lfo) >= limits.lfos => broken(
+        ParamAddr::LfoParam { lfo, .. } => (
             "ir.mod.lfo_out_of_bounds",
-            format!("{where_} targets LFO {lfo} (lfos: {})", limits.lfos),
+            "LFO",
+            "lfos",
+            usize::from(lfo),
+            limits.lfos,
         ),
-        ParamAddr::ZoneMix { zone, .. } if usize::from(zone) >= zones => broken(
+        ParamAddr::ZoneMix { zone, .. } => (
             "ir.mod.zone_out_of_bounds",
-            format!("{where_} targets zone {zone} (zones: {zones})"),
+            "zone",
+            "zones",
+            usize::from(zone),
+            zones,
         ),
-        _ => {}
-    }
+        _ => return,
+    };
+    let (feature, noun, plural, idx, limit) = spec;
+    check!(
+        out,
+        idx >= limit,
+        feature,
+        "{where_} targets {noun} {idx} ({plural}: {limit})"
+    );
 }
 
 fn detect_bus_cycles(instrument: &Instrument, out: &mut Vec<Diagnostic>) {
-    const WHITE: u8 = 0;
-    const GRAY: u8 = 1;
-    const BLACK: u8 = 2;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Color {
+        White,
+        Gray,
+        Black,
+    }
 
-    let n = instrument.buses.len();
-    let mut color = vec![WHITE; n];
+    let mut color = vec![Color::White; instrument.buses.len()];
     // Iterative 3-color DFS avoids deep recursion on long bus chains.
-    for start in 0..n {
-        if color.get(start).copied() != Some(WHITE) {
+    for start in 0..color.len() {
+        if color.get(start) != Some(&Color::White) {
             continue;
         }
-        let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+        let mut stack = vec![(start, 0usize)];
         if let Some(c) = color.get_mut(start) {
-            *c = GRAY;
+            *c = Color::Gray;
         }
         while let Some((u, next_edge)) = stack.last_mut() {
             let u = *u;
@@ -440,25 +420,22 @@ fn detect_bus_cycles(instrument: &Instrument, out: &mut Vec<Diagnostic>) {
             if let Some(send) = bus.sends.get(*next_edge) {
                 let v = send.bus;
                 *next_edge += 1;
-                match color.get(v).copied() {
-                    Some(WHITE) => {
-                        if let Some(c) = color.get_mut(v) {
-                            *c = GRAY;
-                        }
+                match color.get_mut(v) {
+                    Some(c @ Color::White) => {
+                        *c = Color::Gray;
                         stack.push((v, 0));
                     }
-                    Some(GRAY) => {
-                        out.push(Diagnostic {
-                            impact: Impact::Broken,
-                            feature: "ir.bus.send_cycle".into(),
-                            detail: format!("bus send cycle detected on edge {u} -> {v}"),
-                        });
-                    }
+                    Some(Color::Gray) => check!(
+                        out,
+                        true,
+                        "ir.bus.send_cycle",
+                        "bus send cycle detected on edge {u} -> {v}"
+                    ),
                     _ => {}
                 }
             } else {
                 if let Some(c) = color.get_mut(u) {
-                    *c = BLACK;
+                    *c = Color::Black;
                 }
                 stack.pop();
             }

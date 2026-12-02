@@ -13,21 +13,18 @@ use std::f32::consts::TAU;
 /// Four lanes: one per stage of the split, or one per upsampled phase.
 type Lanes = [f32; 4];
 
-/// Cubic interpolation rows, one per upsampled phase.
-const UP: [Lanes; 4] = [
-    [0.0, 1.0, 0.0, 0.0],
-    [-0.070_312_5, 0.867_187_5, 0.226_562_5, -0.023_437_5],
-    [-0.0625, 0.5625, 0.5625, -0.0625],
-    [-0.023_437_5, 0.226_562_5, 0.867_187_5, -0.070_312_5],
-];
+/// Cubic interpolation rows for phases 1..=3 (phase 0 is exact `a[1]`).
+const UP1: Lanes = [-0.070_312_5, 0.867_187_5, 0.226_562_5, -0.023_437_5];
+const UP2: Lanes = [-0.0625, 0.5625, 0.5625, -0.0625];
+const UP3: Lanes = [-0.023_437_5, 0.226_562_5, 0.867_187_5, -0.070_312_5];
 
 /// The decimating FIR, by delay (now, 1, 2, 3) and phase, in 512ths.
-const DOWN: [Lanes; 4] = [
-    [-3.0 / 512.0, -8.0 / 512.0, -9.0 / 512.0, 0.0],
-    [29.0 / 512.0, 72.0 / 512.0, 111.0 / 512.0, 128.0 / 512.0],
-    [111.0 / 512.0, 72.0 / 512.0, 29.0 / 512.0, 0.0],
-    [-9.0 / 512.0, -8.0 / 512.0, -3.0 / 512.0, 0.0],
-];
+/// Lane 3 is zero in c0, c2, c3 and `0.25` in c1.
+const C0: [f32; 3] = [-3.0 / 512.0, -8.0 / 512.0, -9.0 / 512.0];
+const C1: [f32; 3] = [29.0 / 512.0, 72.0 / 512.0, 111.0 / 512.0];
+const C1_L3: f32 = 128.0 / 512.0;
+const C2: [f32; 3] = [111.0 / 512.0, 72.0 / 512.0, 29.0 / 512.0];
+const C3: [f32; 3] = [-9.0 / 512.0, -8.0 / 512.0, -3.0 / 512.0];
 
 /// Frames per gain step: gains move in 32-frame blocks.
 const BLOCK: u32 = 32;
@@ -51,7 +48,7 @@ pub struct Voicing {
     pub mix: f32,
     /// Linear output gain.
     pub level: f32,
-    /// The clipping curve at 256 points over inputs −128..=127.
+    /// The clipping curve at 256 points over inputs -128..=127.
     pub curve: Cow<'static, [f32]>,
 }
 
@@ -116,9 +113,20 @@ impl Overdrive {
         }
     }
 
+    fn flush_ch(&mut self) {
+        // The state feeds back and there is no FTZ on the audio thread:
+        // a decaying tail must not go subnormal.
+        for v in self.ch.as_flattened_mut().as_flattened_mut() {
+            if v.abs() < f32::MIN_POSITIVE {
+                *v = 0.0;
+            }
+        }
+    }
+
     /// Drives `io` (frames of `[left, right]`) in place.
-    pub fn process(&mut self, io: &mut [[f32; 2]]) {
-        for frame in io {
+    pub fn process(&mut self, mut io: &mut [[f32; 2]]) {
+        let (split, smooth) = (self.split, self.smooth);
+        while !io.is_empty() {
             if self.frames == 0 {
                 if self.blocks == 0 {
                     (self.gain, self.step) = (self.target, [0.0; 4]);
@@ -126,22 +134,66 @@ impl Overdrive {
                     self.blocks -= 1;
                 }
                 self.frames = BLOCK;
-                // The state feeds back and there is no FTZ on the audio
-                // thread: a decaying tail must not go subnormal.
-                for v in self.ch.as_flattened_mut().as_flattened_mut() {
-                    if v.abs() < f32::MIN_POSITIVE {
-                        *v = 0.0;
+                self.flush_ch();
+            }
+            let n = io.len().min(self.frames as usize);
+            let (chunk, rest) = io.split_at_mut(n);
+            io = rest;
+            self.frames -= n as u32;
+
+            let settled = self.blocks == 0 && self.step == [0.0; 4];
+            let curve = self.curve.as_ref();
+            let mut gain = self.gain;
+            let step = self.step;
+            #[allow(
+                clippy::too_many_arguments,
+                reason = "per-chunk kernel takes each state buffer and coefficient separately"
+            )]
+            fn run_chunk(
+                ch: &mut [[[f32; 4]; 8]; 2],
+                chunk: &mut [[f32; 2]],
+                gain: &mut [f32; 4],
+                step: [f32; 4],
+                settled: bool,
+                split: Lanes,
+                smooth: Lanes,
+                mut look: impl FnMut(f32) -> f32,
+            ) {
+                for frame in chunk {
+                    if !settled {
+                        for (g, s) in gain.iter_mut().zip(step) {
+                            *g += s;
+                        }
                     }
+                    frame[0] = sample_core(&mut ch[0], frame[0], *gain, split, smooth, &mut look);
+                    frame[1] = sample_core(&mut ch[1], frame[1], *gain, split, smooth, &mut look);
                 }
             }
-            self.frames -= 1;
-            for (g, s) in self.gain.iter_mut().zip(self.step) {
-                *g += s;
+            if let Some(table) = curve.first_chunk::<256>() {
+                run_chunk(
+                    &mut self.ch,
+                    chunk,
+                    &mut gain,
+                    step,
+                    settled,
+                    split,
+                    smooth,
+                    |m| lookup_curve(table, m),
+                );
+            } else {
+                run_chunk(
+                    &mut self.ch,
+                    chunk,
+                    &mut gain,
+                    step,
+                    settled,
+                    split,
+                    smooth,
+                    |m| lookup_curve(curve, m),
+                );
             }
-            let (gain, split, smooth) = (self.gain, self.split, self.smooth);
-            let curve = self.curve.as_ref();
-            for (x, lanes) in frame.iter_mut().zip(&mut self.ch) {
-                *x = sample(lanes, *x, gain, curve, split, smooth);
+            if !settled {
+                self.gain = gain;
             }
         }
     }
@@ -155,15 +207,8 @@ impl Overdrive {
     }
 }
 
-fn map2(a: Lanes, b: Lanes, f: impl Fn(f32, f32) -> f32) -> Lanes {
-    let mut out = [0.0; 4];
-    for ((o, x), y) in out.iter_mut().zip(a).zip(b) {
-        *o = f(x, y);
-    }
-    out
-}
-
-fn lookup(curve: &[f32], m: f32) -> f32 {
+#[inline(always)]
+fn lookup_curve(curve: &[f32], m: f32) -> f32 {
     let m = if m.is_nan() {
         128.0
     } else {
@@ -172,46 +217,83 @@ fn lookup(curve: &[f32], m: f32) -> f32 {
     let i = m as usize;
     let a = curve.get(i).copied().unwrap_or(0.0);
     let b = curve.get(i + 1).copied().unwrap_or(a);
-    a + (b - a) * (m - i as f32)
+    a.algebraic_add((b.algebraic_sub(a)).algebraic_mul(m - i as f32))
 }
 
-/// One frame of one channel.
-fn sample(l: &mut [Lanes; 8], x: f32, g: Lanes, curve: &[f32], split: Lanes, smooth: Lanes) -> f32 {
+#[inline(always)]
+fn cubic_phase([a0, a1, a2, a3]: Lanes, u: Lanes) -> f32 {
+    a1.algebraic_mul(u[1])
+        .algebraic_add(a3.algebraic_mul(u[3]))
+        .algebraic_add(a0.algebraic_mul(u[0]).algebraic_add(a2.algebraic_mul(u[2])))
+        .algebraic_add(128.0)
+}
+
+#[inline(always)]
+fn sample_core(
+    l: &mut [Lanes; 8],
+    x: f32,
+    g: Lanes,
+    split: Lanes,
+    smooth: Lanes,
+    mut look: impl FnMut(f32) -> f32,
+) -> f32 {
     let [p, s, q, a, e, h0, h1, h2] = l;
     p[1] = x;
-    let d = map2(*p, *s, |p, s| p - s);
-    *s = map2(map2(d, split, |d, k| d * k), *s, |a, s| a + s);
-    let v = map2(d, g, |d, g| d * g);
-    let qn = [q[2], q[0], q[3], v[1]];
-    *q = qn;
-    a[0] = v[0];
-    let y: Lanes = UP.map(|r| {
-        let m = ((a[1] * r[1]) + (a[3] * r[3])) + ((a[0] * r[0]) + (a[2] * r[2])) + 128.0;
-        lookup(curve, m)
-    });
-    let [c0, c1, c2, c3] = DOWN;
-    let acc = map2(
-        map2(
-            map2(y, c0, |y, c| y * c),
-            map2(*h0, c1, |h, c| h * c),
-            |a, b| a + b,
-        ),
-        map2(*h1, c2, |h, c| h * c),
-        |a, b| a + b,
-    );
-    let acc = map2(acc, map2(c3, *h2, |c, h| c * h), |a, b| a + b);
+    let d0 = p[0].algebraic_sub(s[0]);
+    let d1 = p[1].algebraic_sub(s[1]);
+    let d2 = p[2].algebraic_sub(s[2]);
+    *s = [
+        s[0].algebraic_add(d0.algebraic_mul(split[0])),
+        s[1].algebraic_add(d1.algebraic_mul(split[1])),
+        s[2].algebraic_add(d2.algebraic_mul(split[2])),
+        s[3],
+    ];
+    let v0 = d0.algebraic_mul(g[0]);
+    let v1 = d1.algebraic_mul(g[1]);
+    let v2 = d2.algebraic_mul(g[2]);
+    let qn1 = q[0];
+    *q = [q[2], qn1, q[3], v1];
+    a[0] = v0;
+
+    let av = *a;
+    let [a0, a1, a2, _] = av;
+    let y = [
+        look(a1.algebraic_add(128.0)),
+        look(cubic_phase(av, UP1)),
+        look(cubic_phase(av, UP2)),
+        look(cubic_phase(av, UP3)),
+    ];
+
+    let acc0 = y[0]
+        .algebraic_mul(C0[0])
+        .algebraic_add(h0[0].algebraic_mul(C1[0]))
+        .algebraic_add(h1[0].algebraic_mul(C2[0]))
+        .algebraic_add(h2[0].algebraic_mul(C3[0]));
+    let acc1 = y[1]
+        .algebraic_mul(C0[1])
+        .algebraic_add(h0[1].algebraic_mul(C1[1]))
+        .algebraic_add(h1[1].algebraic_mul(C2[1]))
+        .algebraic_add(h2[1].algebraic_mul(C3[1]));
+    let acc2 = y[2]
+        .algebraic_mul(C0[2])
+        .algebraic_add(h0[2].algebraic_mul(C1[2]))
+        .algebraic_add(h1[2].algebraic_mul(C2[2]))
+        .algebraic_add(h2[2].algebraic_mul(C3[2]));
+    let acc3 = h0[3].algebraic_mul(C1_L3);
     (*h2, *h1, *h0) = (*h1, *h0, y);
-    let f = (acc[1] + acc[3]) + (acc[0] + acc[2]);
-    *a = [a[0], a[0], a[1], a[2]];
-    let target = [v[0] * v[0], f, v[2], v[2]];
-    *e = map2(
-        map2(map2(target, *e, |t, e| t - e), smooth, |d, k| d * k),
-        *e,
-        |a, e| a + e,
-    );
-    let fed = qn[1] + e[1];
-    *p = [d[1], d[1], fed, fed];
-    e[2]
+
+    let f = acc1
+        .algebraic_add(acc3)
+        .algebraic_add(acc0.algebraic_add(acc2));
+    *a = [a0, a0, a1, a2];
+    let e0 =
+        e[0].algebraic_add((v0.algebraic_mul(v0).algebraic_sub(e[0])).algebraic_mul(smooth[0]));
+    let e1 = e[1].algebraic_add((f.algebraic_sub(e[1])).algebraic_mul(smooth[1]));
+    let e2 = e[2].algebraic_add((v2.algebraic_sub(e[2])).algebraic_mul(smooth[2]));
+    *e = [e0, e1, e2, e[3]];
+    let fed = qn1.algebraic_add(e1);
+    *p = [d1, d1, fed, fed];
+    e2
 }
 
 #[cfg(test)]
@@ -241,10 +323,6 @@ mod tests {
         assert!(flat.iter().all(|v| *v == 0.0 || v.is_normal()));
     }
 
-    /// A 0.5 sine at 200 Hz through the pedal at 48 kHz, frames 960..976,
-    /// against the native core under emulation (v2 sampler-core
-    /// dsp/color/skreamer.rs, whose curve file this reads), at all knobs
-    /// 0.5 and at tone 0.2, drive 1, bass 0.8, bright 0.3, mix 0.9.
     #[test]
     fn a_sine_matches_the_native_core() {
         let bytes = include_bytes!("../tests/fixtures/skreamer.f32le");

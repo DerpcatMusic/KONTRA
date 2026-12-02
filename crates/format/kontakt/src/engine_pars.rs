@@ -2,14 +2,30 @@
 //! engine, through which law, and the text `get_engine_par_disp` answers.
 //!
 //! A known name on a target the instrument lacks reads 0, shows "" and
-//! drops the set, and the script runs on (Kontakt 8.13.1's getter miss
-//! path, [ref]; `get_engine_par_disp` [ref] calls the getter
-//! [ref] in text mode). The engine applies that as `Engine::absent`.
+//! drops the set, and the script runs on (Kontakt 8.13.1's getter miss path).
 
 use kontra_ir as ir;
 
 use crate::readouts::readouts;
 use crate::script_knobs::script_knobs;
+
+macro_rules! ep_list {
+    ($($name:ident),* $(,)?) => {
+        [$(concat!("$ENGINE_PAR_", stringify!($name))),*]
+    };
+}
+
+macro_rules! owners {
+    ($($par:ident => $fx:ident),* $(,)?) => {
+        &[$((concat!("$ENGINE_PAR_", stringify!($par)), concat!("$EFFECT_TYPE_", stringify!($fx)))),*]
+    };
+}
+
+macro_rules! accepts {
+    ($($par:ident => ($lo:expr, $hi:expr)),* $(,)?) => {
+        &[$((concat!("$ENGINE_PAR_", stringify!($par)), $lo, $hi)),*]
+    };
+}
 
 /// Every `$ENGINE_PAR_*` name KONTRA carries.
 pub fn engine_pars() -> Vec<ir::ScriptPar> {
@@ -45,8 +61,7 @@ pub fn engine_pars() -> Vec<ir::ScriptPar> {
             readout: readout(name).or_else(|| mod_readout(name)),
         })
         .collect();
-    // A module control KONTRA has no processor for still shows Kontakt's
-    // text: its slot holds the value (`Opaque` -> honestly marked `held`).
+    // A module control KONTRA has no processor for still shows Kontakt's text.
     pars.extend(
         texts
             .into_iter()
@@ -65,42 +80,43 @@ pub fn engine_pars() -> Vec<ir::ScriptPar> {
     pars
 }
 
-/// The effect type (its `$EFFECT_TYPE_*` name) parameter `name` belongs
-/// to, for the families only one module has. On a slot holding another
-/// type it names nothing: Kontakt 8.13.1 drops the set and reads 0, and the
-/// script runs on (`STEREO_PAN` addressed to a Lo-Fi slot, the group index
-/// winning over a bus `<generic>`; probe bus_group_override.lua,
-/// 2026-11-12). A name not listed is left to the slot's own check.
-/// The rate kind each `$NI_SYNC_UNIT_*` value picks (KSP reference: ABS 0,
-/// WHOLE 5 .. 256TH 21; 11 and 14 are unused): free Hz, or one count of the
-/// note value in quarter-note beats (−1: no unit).
+/// The rate kind each `$NI_SYNC_UNIT_*` value picks (ABS 0, WHOLE 5 .. 256TH 21).
 #[must_use]
 pub fn lfo_units() -> Vec<Option<ir::Rate>> {
     const T: f32 = 2.0 / 3.0;
     #[rustfmt::skip]
     let beats = [0.0, -1.0, -1.0, -1.0, -1.0, 4.0, 4.0 * T, 2.0, 2.0 * T, 1.0, T, -1.0, 0.5, 0.5 * T,
         -1.0, 0.25, 0.25 * T, 0.125, 0.125 * T, 0.0625, 0.0625 * T, 1.0 / 64.0];
-    #[rustfmt::skip]
-    let unit = |b: f32| if b > 0.0 { Some(ir::Rate::Steps { beats: b, count: 1.0 }) }
-        else { (b == 0.0).then_some(ir::Rate::Hz(1.0)) };
+    let unit = |b: f32| {
+        if b > 0.0 {
+            Some(ir::Rate::Steps {
+                beats: b,
+                count: 1.0,
+            })
+        } else {
+            (b == 0.0).then_some(ir::Rate::Hz(1.0))
+        }
+    };
     beats.into_iter().map(unit).collect()
 }
 
+/// The effect type (`$EFFECT_TYPE_*`) parameter `name` belongs to, for single-owner families.
 #[must_use]
 pub fn owner(name: &str) -> Option<&'static str> {
     let name = name.to_ascii_uppercase();
-    let family = |pattern: &str| match pattern.strip_suffix('_') {
-        Some(_) => name.starts_with(pattern),
-        None => name == pattern,
-    };
     OWNERS
         .iter()
-        .find(|(pattern, _)| family(pattern))
+        .find(|(pat, _)| {
+            if pat.ends_with('_') {
+                name.starts_with(pat)
+            } else {
+                name == *pat
+            }
+        })
         .map(|&(_, ty)| ty)
 }
 
-/// Whether `name`, a parameter not in [`engine_pars`], is a control of an
-/// effect module: its slot holds the value ([`ir::EnginePar::Held`]).
+/// Whether `name`, a parameter not in [`engine_pars`], is a control of an effect module.
 #[must_use]
 pub fn held(name: &str) -> bool {
     owner(name).is_some()
@@ -109,8 +125,7 @@ pub fn held(name: &str) -> bool {
             .any(|n| name.eq_ignore_ascii_case(n))
 }
 
-/// The values `set_engine_par` takes for `name`, when it takes only some:
-/// any other is refused, and the control keeps what it held.
+/// The accepted integer range for `set_engine_par(name, ...)`, when range-checked.
 #[must_use]
 pub fn accepts(name: &str) -> Option<(i32, i32)> {
     ACCEPTS
@@ -119,154 +134,76 @@ pub fn accepts(name: &str) -> Option<(i32, i32)> {
         .map(|&(_, lo, hi)| (lo, hi))
 }
 
-/// The reference 8.13's setter takes these in their own
-/// units (a count, a note, a menu index), each checked unsigned against its
-/// range; outside it the script gets an error ("Phasis notch count must be
-/// between 2 and 12!", "Invalid Replika delay type!", ...) and nothing is
-/// stored. Notches store `(n − 2)·0.1` and Flair's pitch `n/96`; the rest as
-/// given. Each range is the one its message's check gives, and the
-/// measured `$NI_*` value sets agree. Checks whose message names no one
-/// control (the wavetable forms, a filter feedback type, the reverb mode,
-/// S1200's filter) are not listed.
-const ACCEPTS: &[(&str, i32, i32)] = &[
-    ("$ENGINE_PAR_PHASIS_NOTCHES", 2, 12),
-    ("$ENGINE_PAR_FLAIR_PITCH", 0, 96),
-    ("$ENGINE_PAR_FLAIR_MODE", 0, 2),
-    ("$ENGINE_PAR_FLAIR_SCANMODE", 0, 2),
-    ("$ENGINE_PAR_FLAIR_CHORD", 0, 23),
-    ("$ENGINE_PAR_RDL_TYPE", 0, 4),
-    ("$ENGINE_PAR_CHORAL_MODE", 0, 3),
-    ("$ENGINE_PAR_SHAPE_TYPE", 0, 2),
-    ("$ENGINE_PAR_DISTORTION_TYPE", 0, 1),
-    ("$ENGINE_PAR_SUPERGT_HPF_MODE", 0, 2),
-    ("$ENGINE_PAR_SUPERGT_SAT_MODE", 0, 2),
-    ("$ENGINE_PAR_SUPERGT_CHAR_MODE", 0, 2),
-    ("$ENGINE_PAR_SUPERGT_CHANNEL_LINK_MODE", 0, 2),
-    ("$ENGINE_PAR_RINGMOD_LFO_WAVE", 0, 1),
-    ("$ENGINE_PAR_WT_MOD_TYPE", 0, 9),
-    ("$ENGINE_PAR_WT_MOD_WAVE", 0, 12),
-    ("$ENGINE_PAR_WT_MOD_TUNE_UNIT", 0, 2),
-    ("$ENGINE_PAR_HQI_MODE", 0, 2),
-    ("$ENGINE_PAR_STEPSEQ_NUM_STEPS", 2, 32),
-    ("$ENGINE_PAR_FLEXENV_LOOP_START", 1, 30),
-    ("$ENGINE_PAR_FLEXENV_LOOP_END", 2, 31),
-    ("$ENGINE_PAR_FLEXENV_NUM_STAGES", 3, 31),
-    ("$ENGINE_PAR_BEATMASHER_LENGTH", 0, 8),
-    ("$ENGINE_PAR_BEATSLICER_PATTERN", 0, 4),
-    ("$ENGINE_PAR_BEATSLICER_STYLE", 0, 4),
+const ACCEPTS: &[(&str, i32, i32)] = accepts! {
+    PHASIS_NOTCHES => (2, 12),        FLAIR_PITCH => (0, 96),
+    FLAIR_MODE => (0, 2),             FLAIR_SCANMODE => (0, 2),
+    FLAIR_CHORD => (0, 23),           RDL_TYPE => (0, 4),
+    CHORAL_MODE => (0, 3),            SHAPE_TYPE => (0, 2),
+    DISTORTION_TYPE => (0, 1),        SUPERGT_HPF_MODE => (0, 2),
+    SUPERGT_SAT_MODE => (0, 2),       SUPERGT_CHAR_MODE => (0, 2),
+    SUPERGT_CHANNEL_LINK_MODE => (0, 2), RINGMOD_LFO_WAVE => (0, 1),
+    WT_MOD_TYPE => (0, 9),            WT_MOD_WAVE => (0, 12),
+    WT_MOD_TUNE_UNIT => (0, 2),       HQI_MODE => (0, 2),
+    STEPSEQ_NUM_STEPS => (2, 32),     FLEXENV_LOOP_START => (1, 30),
+    FLEXENV_LOOP_END => (2, 31),      FLEXENV_NUM_STAGES => (3, 31),
+    BEATMASHER_LENGTH => (0, 8),      BEATSLICER_PATTERN => (0, 4),
+    BEATSLICER_STYLE => (0, 4),
+};
+
+/// Filter-slot controls with no processor yet.
+const UNCARRIED_FILTER: &[&str] = &ep_list![
+    GAIN,
+    BANDWIDTH,
+    FILTER_LADDER_HQ,
+    LP_CUTOFF,
+    HP_CUTOFF,
+    S1200_FILTER_MODE
 ];
 
-/// Filter-slot controls (KSP manual, "Filters") with no processor yet.
-const UNCARRIED_FILTER: &[&str] = &[
-    "$ENGINE_PAR_GAIN",
-    "$ENGINE_PAR_BANDWIDTH",
-    "$ENGINE_PAR_FILTER_LADDER_HQ",
-    "$ENGINE_PAR_LP_CUTOFF",
-    "$ENGINE_PAR_HP_CUTOFF",
-    "$ENGINE_PAR_S1200_FILTER_MODE",
-];
+/// Parameter families (a trailing `_` is a prefix, else exact name) -> effect type.
+const OWNERS: &[(&str, &str)] = owners! {
+    STEREO => STEREO,               STEREO_PAN => STEREO,           STEREO_PSEUDO => STEREO,
+    COMP_ => COMPRESSOR,            LIM_ => LIMITER,                SCOMP_ => BUS_COMP,
+    FCOMP_ => FB_COMP,              SEQ_ => SOLID_GEQ,              SK_ => SKREAMER,
+    SKDLX_ => SKREAMERDLX,          TP_ => TAPE_SAT,                IRC_ => IRC,
+    RV_ => REVERB,                  DL_ => DELAY,                   CH_ => CHORUS,
+    FL_ => FLANGER,                 PH_ => PHASER,                  RDL_ => REPLIKA,
+    TDL_ => TWINDELAY,              PSYDL_ => PSYCHEDELAY,          RAUM_ => RAUM,
+    JMP_ => JUMP,                   EPP_ => EP_PREAMPS,             FREAK_ => FREAK,
+    FLAIR_ => FLAIR,                PHASIS_ => PHASIS,              CHORAL_ => CHORAL,
+    KOLOR_ => KOLOR,                DIRT_ => DIRT,                  BITE_ => BITE,
+    BASSPRO_ => BASSPRO,            BASSINVADER_ => BASSINVADER,    V5_ => VAN51,
+    SF100_ => SUPERFAST100,         SUPERGT_ => SUPERGT,            REVERBDELIGHT_ => REVERBDELIGHT,
+    WOWFLUTTER_ => WOWFLUTTER,      RINGMOD_ => RINGMOD,            GATER_ => GATER,
+    BEATSLICER_ => BEATSLICER,      BEATMASHER_ => BEATMASHER,      BIGFUZZ_ => BIGFUZZ,
+    FUZZ_ => FUZZ,                  STEREOTUNE_ => STEREO_TUNE,     VC_ => VIBRATO_CHORUS,
+    RT_ => ROTATOR,                 TR_ => TRANS_MASTER,            RV2_ => REVERB2,
+    DS_ => DSTORTION,               GN_ => GAINER,                  AC_ => ACBOX,
+    HS_ => HOTSOLO,                 CAT_ => CAT,                    CT_ => CAT,
+    CW_ => CRYWAH,                  TW_ => TWANG,                   CB_ => CABINET,
+    CABINET_TYPE => CABINET,        RG_ => REVGRAIN,                TS_ => TRANS_STRETCH,
+    CS_ => CHAINSAW,                NOISELEVEL => LOFI,             NOISECOLOR => LOFI,
+    DISTORTION_TYPE => DISTORTION,  SHAPE_TYPE => SHAPER,           TRANSLIM_ => TRANSLIM,
+    SP_ => SURROUND_PANNER,         PR_ => PLATEREVERB,             EXP_FILTER_ => AET_FILTER,
+    PHASE_INVERT => INVERTER,       LR_SWAP => INVERTER,
+};
 
-/// Parameter families (a trailing `_` is a prefix, else the exact name)
-/// and their effect type, from the KSP manual's engine parameter sections.
-const OWNERS: &[(&str, &str)] = &[
-    ("$ENGINE_PAR_STEREO", "$EFFECT_TYPE_STEREO"),
-    ("$ENGINE_PAR_STEREO_PAN", "$EFFECT_TYPE_STEREO"),
-    ("$ENGINE_PAR_COMP_", "$EFFECT_TYPE_COMPRESSOR"),
-    ("$ENGINE_PAR_LIM_", "$EFFECT_TYPE_LIMITER"),
-    ("$ENGINE_PAR_SCOMP_", "$EFFECT_TYPE_BUS_COMP"),
-    ("$ENGINE_PAR_FCOMP_", "$EFFECT_TYPE_FB_COMP"),
-    ("$ENGINE_PAR_SEQ_", "$EFFECT_TYPE_SOLID_GEQ"),
-    ("$ENGINE_PAR_SK_", "$EFFECT_TYPE_SKREAMER"),
-    ("$ENGINE_PAR_SKDLX_", "$EFFECT_TYPE_SKREAMERDLX"),
-    ("$ENGINE_PAR_TP_", "$EFFECT_TYPE_TAPE_SAT"),
-    ("$ENGINE_PAR_IRC_", "$EFFECT_TYPE_IRC"),
-    ("$ENGINE_PAR_RV_", "$EFFECT_TYPE_REVERB"),
-    ("$ENGINE_PAR_DL_", "$EFFECT_TYPE_DELAY"),
-    ("$ENGINE_PAR_CH_", "$EFFECT_TYPE_CHORUS"),
-    ("$ENGINE_PAR_FL_", "$EFFECT_TYPE_FLANGER"),
-    ("$ENGINE_PAR_PH_", "$EFFECT_TYPE_PHASER"),
-    ("$ENGINE_PAR_RDL_", "$EFFECT_TYPE_REPLIKA"),
-    ("$ENGINE_PAR_TDL_", "$EFFECT_TYPE_TWINDELAY"),
-    ("$ENGINE_PAR_PSYDL_", "$EFFECT_TYPE_PSYCHEDELAY"),
-    ("$ENGINE_PAR_RAUM_", "$EFFECT_TYPE_RAUM"),
-    ("$ENGINE_PAR_JMP_", "$EFFECT_TYPE_JUMP"),
-    ("$ENGINE_PAR_EPP_", "$EFFECT_TYPE_EP_PREAMPS"),
-    ("$ENGINE_PAR_FREAK_", "$EFFECT_TYPE_FREAK"),
-    ("$ENGINE_PAR_FLAIR_", "$EFFECT_TYPE_FLAIR"),
-    ("$ENGINE_PAR_PHASIS_", "$EFFECT_TYPE_PHASIS"),
-    ("$ENGINE_PAR_CHORAL_", "$EFFECT_TYPE_CHORAL"),
-    ("$ENGINE_PAR_KOLOR_", "$EFFECT_TYPE_KOLOR"),
-    ("$ENGINE_PAR_DIRT_", "$EFFECT_TYPE_DIRT"),
-    ("$ENGINE_PAR_BITE_", "$EFFECT_TYPE_BITE"),
-    ("$ENGINE_PAR_BASSPRO_", "$EFFECT_TYPE_BASSPRO"),
-    ("$ENGINE_PAR_BASSINVADER_", "$EFFECT_TYPE_BASSINVADER"),
-    ("$ENGINE_PAR_V5_", "$EFFECT_TYPE_VAN51"),
-    ("$ENGINE_PAR_SF100_", "$EFFECT_TYPE_SUPERFAST100"),
-    ("$ENGINE_PAR_SUPERGT_", "$EFFECT_TYPE_SUPERGT"),
-    ("$ENGINE_PAR_REVERBDELIGHT_", "$EFFECT_TYPE_REVERBDELIGHT"),
-    ("$ENGINE_PAR_WOWFLUTTER_", "$EFFECT_TYPE_WOWFLUTTER"),
-    ("$ENGINE_PAR_RINGMOD_", "$EFFECT_TYPE_RINGMOD"),
-    ("$ENGINE_PAR_GATER_", "$EFFECT_TYPE_GATER"),
-    ("$ENGINE_PAR_BEATSLICER_", "$EFFECT_TYPE_BEATSLICER"),
-    ("$ENGINE_PAR_BEATMASHER_", "$EFFECT_TYPE_BEATMASHER"),
-    ("$ENGINE_PAR_BIGFUZZ_", "$EFFECT_TYPE_BIGFUZZ"),
-    ("$ENGINE_PAR_FUZZ_", "$EFFECT_TYPE_FUZZ"),
-    ("$ENGINE_PAR_STEREOTUNE_", "$EFFECT_TYPE_STEREO_TUNE"),
-    ("$ENGINE_PAR_VC_", "$EFFECT_TYPE_VIBRATO_CHORUS"),
-    ("$ENGINE_PAR_RT_", "$EFFECT_TYPE_ROTATOR"),
-    ("$ENGINE_PAR_TR_", "$EFFECT_TYPE_TRANS_MASTER"),
-    ("$ENGINE_PAR_RV2_", "$EFFECT_TYPE_REVERB2"),
-    ("$ENGINE_PAR_DS_", "$EFFECT_TYPE_DSTORTION"),
-    ("$ENGINE_PAR_GN_", "$EFFECT_TYPE_GAINER"),
-    ("$ENGINE_PAR_AC_", "$EFFECT_TYPE_ACBOX"),
-    ("$ENGINE_PAR_HS_", "$EFFECT_TYPE_HOTSOLO"),
-    ("$ENGINE_PAR_CAT_", "$EFFECT_TYPE_CAT"),
-    ("$ENGINE_PAR_CW_", "$EFFECT_TYPE_CRYWAH"),
-    ("$ENGINE_PAR_TW_", "$EFFECT_TYPE_TWANG"),
-    ("$ENGINE_PAR_CB_", "$EFFECT_TYPE_CABINET"),
-    ("$ENGINE_PAR_RG_", "$EFFECT_TYPE_REVGRAIN"),
-    ("$ENGINE_PAR_TS_", "$EFFECT_TYPE_TRANS_STRETCH"),
-    ("$ENGINE_PAR_CT_", "$EFFECT_TYPE_CAT"),
-    ("$ENGINE_PAR_CS_", "$EFFECT_TYPE_CHAINSAW"),
-    ("$ENGINE_PAR_CABINET_TYPE", "$EFFECT_TYPE_CABINET"),
-    ("$ENGINE_PAR_NOISELEVEL", "$EFFECT_TYPE_LOFI"),
-    ("$ENGINE_PAR_NOISECOLOR", "$EFFECT_TYPE_LOFI"),
-    ("$ENGINE_PAR_DISTORTION_TYPE", "$EFFECT_TYPE_DISTORTION"),
-    ("$ENGINE_PAR_SHAPE_TYPE", "$EFFECT_TYPE_SHAPER"),
-    ("$ENGINE_PAR_TRANSLIM_", "$EFFECT_TYPE_TRANSLIM"),
-    ("$ENGINE_PAR_SP_", "$EFFECT_TYPE_SURROUND_PANNER"),
-    ("$ENGINE_PAR_PR_", "$EFFECT_TYPE_PLATEREVERB"),
-    ("$ENGINE_PAR_EXP_FILTER_", "$EFFECT_TYPE_AET_FILTER"),
-    ("$ENGINE_PAR_PHASE_INVERT", "$EFFECT_TYPE_INVERTER"),
-    ("$ENGINE_PAR_LR_SWAP", "$EFFECT_TYPE_INVERTER"),
-    ("$ENGINE_PAR_STEREO_PSEUDO", "$EFFECT_TYPE_STEREO"),
-];
-
-/// A group's start criteria, read only (the KSP manual: "only work with
-/// get_engine_par()"), at index 0..=3, in the order of a saved criterion's
-/// fields ([`crate::translate`] seeds them). The reference 8.13 reads a
-/// criterion never set as mode 0, keys 24..24, controller 1, 0..64, class 0,
-/// zone and slice −1, and drops every set (measured 2026-11-25,
-/// sweeps/startc*.tsv).
-pub(crate) const CRITERIA: [&str; 11] = [
-    "$ENGINE_PAR_START_CRITERIA_MODE",
-    "$ENGINE_PAR_START_CRITERIA_NEXT_CRIT",
-    "$ENGINE_PAR_START_CRITERIA_KEY_MIN",
-    "$ENGINE_PAR_START_CRITERIA_KEY_MAX",
-    "$ENGINE_PAR_START_CRITERIA_CONTROLLER",
-    "$ENGINE_PAR_START_CRITERIA_CC_MIN",
-    "$ENGINE_PAR_START_CRITERIA_CC_MAX",
-    "$ENGINE_PAR_START_CRITERIA_CYCLE_CLASS",
-    "$ENGINE_PAR_START_CRITERIA_ZONE_IDX",
-    "$ENGINE_PAR_START_CRITERIA_SLICE_IDX",
-    "$ENGINE_PAR_START_CRITERIA_SEQ_ONLY",
+/// A group's start criteria, read only, in the order of a saved criterion's fields.
+pub(crate) const CRITERIA: [&str; 11] = ep_list![
+    START_CRITERIA_MODE,
+    START_CRITERIA_NEXT_CRIT,
+    START_CRITERIA_KEY_MIN,
+    START_CRITERIA_KEY_MAX,
+    START_CRITERIA_CONTROLLER,
+    START_CRITERIA_CC_MIN,
+    START_CRITERIA_CC_MAX,
+    START_CRITERIA_CYCLE_CLASS,
+    START_CRITERIA_ZONE_IDX,
+    START_CRITERIA_SLICE_IDX,
+    START_CRITERIA_SEQ_ONLY,
 ];
 
 /// Other held group controls, and what a set keeps.
-/// `VOICE_GROUP` reads the saved voice group (−1 none) and keeps any set,
-/// but moves no voice: KONTRA's voice groups are only those the groups name
-/// at load. `POST_FX_SLOT` reads 0 and drops every set in the reference
-/// 8.13, with group effects loaded or not (measured 2026-11-25).
 const GROUP_HELD: [(&str, ir::HeldSet); 2] = [
     ("$ENGINE_PAR_VOICE_GROUP", ir::HeldSet::Keep),
     ("$ENGINE_PAR_POST_FX_SLOT", ir::HeldSet::Drop),
@@ -277,145 +214,88 @@ const FIXED: &[(&str, ir::EnginePar)] = {
     use ir::EnginePar as P;
     use ir::ReverbPar as R;
     use ir::ZonePar as Z;
-    &[
-        ("$ENGINE_PAR_ATTACK", P::Attack),
-        ("$ENGINE_PAR_HOLD", P::Hold),
-        ("$ENGINE_PAR_DECAY", P::Decay),
-        ("$ENGINE_PAR_SUSTAIN", P::Sustain),
-        ("$ENGINE_PAR_RELEASE", P::Release),
-        ("$ENGINE_PAR_ATK_CURVE", P::AttackCurve),
-        ("$ENGINE_PAR_MOD_TARGET_INTENSITY", P::RouteIntensity),
-        ("$ENGINE_PAR_MOD_TARGET_MP_INTENSITY", P::RouteDepth),
-        ("$ENGINE_PAR_INTMOD_INTENSITY", P::RouteDepth),
-        ("$ENGINE_PAR_INTMOD_BYPASS", P::ModBypass),
-        ("$ENGINE_PAR_LFO_DELAY", P::LfoFade),
-        ("$ENGINE_PAR_LFO_DELAY_UNIT", P::LfoDelayUnit),
-        ("$ENGINE_PAR_LFO_NORMALIZE", P::LfoNormalize),
-        ("$ENGINE_PAR_INTMOD_RETRIGGER", P::LfoRetrigger),
-        ("$ENGINE_PAR_INTMOD_FREQUENCY_UNIT", P::LfoUnit),
-        ("$ENGINE_PAR_INTMOD_TYPE", P::IntModType),
-        ("$ENGINE_PAR_INTMOD_SUBTYPE", P::IntModSubtype),
-        ("$ENGINE_PAR_ENV_AHD", P::EnvAhd),
-        ("$ENGINE_PAR_ATTACK_UNIT", P::AttackUnit),
-        ("$ENGINE_PAR_HOLD_UNIT", P::HoldUnit),
-        ("$ENGINE_PAR_DECAY_UNIT", P::DecayUnit),
-        ("$ENGINE_PAR_RELEASE_UNIT", P::ReleaseUnit),
-        ("$ENGINE_PAR_DECAY1", P::Decay1),
-        ("$ENGINE_PAR_DECAY1_UNIT", P::Decay1Unit),
-        ("$ENGINE_PAR_BREAK", P::BreakLevel),
-        ("$ENGINE_PAR_DECAY2", P::Decay2),
-        ("$ENGINE_PAR_DECAY2_UNIT", P::Decay2Unit),
-        ("$ENGINE_PAR_ENV_DBD_EASY", P::DbdEasy),
-        ("$ENGINE_PAR_FLEXENV_NUM_STAGES", P::FlexNumStages),
-        ("$ENGINE_PAR_FLEXENV_ONESHOT", P::FlexOneshot),
-        ("$ENGINE_PAR_FLEXENV_LOOP", P::FlexLoop),
-        ("$ENGINE_PAR_FLEXENV_LOOP_START", P::FlexLoopStart),
-        ("$ENGINE_PAR_FLEXENV_LOOP_END", P::FlexLoopEnd),
-        ("$ENGINE_PAR_FLEXENV_STAGE_TIME", P::FlexStageTime),
-        ("$ENGINE_PAR_FLEXENV_STAGE_LEVEL", P::FlexStageLevel),
-        ("$ENGINE_PAR_FLEXENV_STAGE_SLOPE", P::FlexStageSlope),
-        ("$ENGINE_PAR_STEPSEQ_NUM_STEPS", P::StepSeqNumSteps),
-        ("$ENGINE_PAR_STEPSEQ_ONESHOT", P::StepSeqOneshot),
-        ("$ENGINE_PAR_STEPSEQ_STEP_VALUE", P::StepSeqStepValue),
-        ("$ENGINE_PAR_GLIDE_COEF", P::GlideCoef),
-        ("$ENGINE_PAR_GLIDE_COEF_UNIT", P::GlideCoefUnit),
-        ("$ENGINE_PAR_ENVF_ATTACK", P::FollowerAttack),
-        ("$ENGINE_PAR_ENVF_RELEASE", P::FollowerRelease),
-        ("$ENGINE_PAR_ENVF_GAIN_BOOST", P::FollowerGainBoost),
-        ("$ENGINE_PAR_TRACKING", P::KeyTracking),
-        // Position, the form amounts and Inharm are 0..=1 linear (readouts.rs
-        // shows 0..100); the voice clamps each with its routes to 0..=1
-        //. The modulator is not carried yet: its text answers,
-        // a set is reported. The form modes are the
-        // `$NI_WT_FORM_*` kinds (wavetable::warp_modes); no mode has text.
+    macro_rules! fixed {
         (
-            "$ENGINE_PAR_WT_POSITION",
-            P::Wavetable(ir::TableValue::Position),
-        ),
-        ("$ENGINE_PAR_WT_FORM", P::Wavetable(ir::TableValue::Warp(0))),
-        ("$ENGINE_PAR_WT_FORM_MODE", P::WarpMode(0)),
-        ("$ENGINE_PAR_WT_FORM2_MODE", P::WarpMode(1)),
-        (
-            "$ENGINE_PAR_WT_FORM2",
-            P::Wavetable(ir::TableValue::Warp(1)),
-        ),
-        (
-            "$ENGINE_PAR_WT_MOD_AMOUNT",
-            P::Wavetable(ir::TableValue::ModAmount),
-        ),
-        ("$ENGINE_PAR_WT_MOD_TYPE", P::ModOscKind),
-        ("$ENGINE_PAR_WT_MOD_WAVE", P::TableModWave),
-        ("$ENGINE_PAR_WT_MOD_TUNE_UNIT", P::ModOscUnit),
-        ("$ENGINE_PAR_WT_QUALITY", P::TableQuality),
-        ("$ENGINE_PAR_WT_PHASE", P::Wavetable(ir::TableValue::Phase)),
-        (
-            "$ENGINE_PAR_WT_PHASE_RAND",
-            P::Wavetable(ir::TableValue::PhaseRandom),
-        ),
-        (
-            "$ENGINE_PAR_WT_INHARMONIC",
-            P::Wavetable(ir::TableValue::Inharmonic),
-        ),
-        ("$ENGINE_PAR_WT_INHARMONIC_MODE", P::InharmonicOn),
-        (
-            "$ENGINE_PAR_WT_MOD_TUNE",
-            P::Wavetable(ir::TableValue::ModTune),
-        ),
-        ("$ENGINE_PAR_RELEASE_TRIGGER", P::ReleaseTrigger),
-        ("$ENGINE_PAR_OUTPUT_CHANNEL", P::OutputChannel),
-        ("$ENGINE_PAR_EFFECT_BYPASS", P::EffectBypass),
-        ("$ENGINE_PAR_EFFECT_SUBTYPE", P::EffectSubtype),
-        ("$ENGINE_PAR_EFFECT_TYPE", P::SlotKind),
-        ("$ENGINE_PAR_SEND_EFFECT_TYPE", P::SlotKind),
-        ("$ENGINE_PAR_SEND_EFFECT_BYPASS", P::EffectBypass),
-        ("$ENGINE_PAR_INSERT_EFFECT_OUTPUT_GAIN", P::EffectOutput),
-        ("$ENGINE_PAR_SEND_EFFECT_OUTPUT_GAIN", P::EffectOutput),
-        ("$ENGINE_PAR_SEND_EFFECT_DRY_LEVEL", P::EffectDry),
-        ("$ENGINE_PAR_SENDLEVEL_0", P::SendLevel(0)),
-        ("$ENGINE_PAR_SENDLEVEL_1", P::SendLevel(1)),
-        ("$ENGINE_PAR_SENDLEVEL_2", P::SendLevel(2)),
-        ("$ENGINE_PAR_SENDLEVEL_3", P::SendLevel(3)),
-        ("$ENGINE_PAR_SENDLEVEL_4", P::SendLevel(4)),
-        ("$ENGINE_PAR_SENDLEVEL_5", P::SendLevel(5)),
-        ("$ENGINE_PAR_SENDLEVEL_6", P::SendLevel(6)),
-        ("$ENGINE_PAR_SENDLEVEL_7", P::SendLevel(7)),
-        ("$ENGINE_PAR_RV2_MOD", P::Reverb(R::Modulation)),
-        ("$ENGINE_PAR_RV2_TYPE", P::ReverbNetwork),
-        ("$ENGINE_PAR_RV2_TIME", P::Reverb(R::Seconds)),
-        ("$ENGINE_PAR_RV2_SIZE", P::Reverb(R::Size)),
-        ("$ENGINE_PAR_RV2_DAMPING", P::Reverb(R::Damping)),
-        ("$ENGINE_PAR_RV2_DIFF", P::Reverb(R::Diffusion)),
-        ("$ENGINE_PAR_RV2_PREDELAY", P::Reverb(R::Predelay)),
-        ("$ENGINE_PAR_RV2_HIGHCUT", P::Reverb(R::HighCut)),
-        ("$ENGINE_PAR_RV2_LOWSHELF", P::Reverb(R::LowShelf)),
-        ("$ENGINE_PAR_RV2_STEREO", P::Reverb(R::Stereo)),
-        ("$ENGINE_PAR_GN_GAIN", P::GainerGain),
-        ("$ENGINE_PAR_STEREO", P::StereoWidth),
-        ("$ENGINE_PAR_STEREO_PAN", P::StereoPan),
-        ("$ENGINE_PAR_VOLUME", P::Volume),
-        ("$ENGINE_PAR_PAN", P::Pan),
-        ("$ENGINE_PAR_TUNE", P::Tune),
-        // get_zone_par's and set_zone_par's.
-        ("$ZONE_PAR_LOW_KEY", P::Zone(Z::LowKey)),
-        ("$ZONE_PAR_HIGH_KEY", P::Zone(Z::HighKey)),
-        ("$ZONE_PAR_LOW_VELO", P::Zone(Z::LowVelocity)),
-        ("$ZONE_PAR_HIGH_VELO", P::Zone(Z::HighVelocity)),
-        ("$ZONE_PAR_ROOT_KEY", P::Zone(Z::RootKey)),
-        ("$ZONE_PAR_GROUP", P::Zone(Z::Group)),
-        ("$ZONE_PAR_SAMPLE_START", P::Zone(Z::SampleStart)),
-        ("$ZONE_PAR_SAMPLE_END", P::Zone(Z::SampleEnd)),
-        ("$ZONE_PAR_SAMPLE_MOD_RANGE", P::Zone(Z::StartRange)),
-        ("$ZONE_PAR_SAMPLE_RATE", P::Zone(Z::SampleRate)),
-        ("$ZONE_PAR_SELECTED", P::Zone(Z::Selected)),
-        ("$ZONE_PAR_VOLUME", P::Zone(Z::Volume)),
-        ("$ZONE_PAR_PAN", P::Zone(Z::Pan)),
-        ("$ZONE_PAR_TUNE", P::Zone(Z::Tune)),
-        ("$ZONE_PAR_FADE_LOW_KEY", P::Zone(Z::FadeLowKey)),
-        ("$ZONE_PAR_FADE_HIGH_KEY", P::Zone(Z::FadeHighKey)),
-        ("$ZONE_PAR_FADE_LOW_VELO", P::Zone(Z::FadeLowVelocity)),
-        ("$ZONE_PAR_FADE_HIGH_VELO", P::Zone(Z::FadeHighVelocity)),
-        ("$ZONE_PAR_BPM", P::Zone(Z::Bpm)),
-    ]
+            engine: [ $($ep:ident => $ev:expr),* $(,)? ]
+            zone:   [ $($zp:ident => $zv:ident),* $(,)? ]
+        ) => {
+            &[
+                $((concat!("$ENGINE_PAR_", stringify!($ep)), $ev),)*
+                $((concat!("$ZONE_PAR_", stringify!($zp)), P::Zone(Z::$zv)),)*
+            ]
+        };
+    }
+    fixed! {
+        engine: [
+            ATTACK => P::Attack,                    HOLD => P::Hold,
+            DECAY => P::Decay,                      SUSTAIN => P::Sustain,
+            RELEASE => P::Release,                  ATK_CURVE => P::AttackCurve,
+            MOD_TARGET_INTENSITY => P::RouteIntensity,
+            MOD_TARGET_MP_INTENSITY => P::RouteDepth,
+            INTMOD_INTENSITY => P::RouteDepth,      INTMOD_BYPASS => P::ModBypass,
+            LFO_DELAY => P::LfoFade,                LFO_DELAY_UNIT => P::LfoDelayUnit,
+            LFO_NORMALIZE => P::LfoNormalize,       INTMOD_RETRIGGER => P::LfoRetrigger,
+            INTMOD_FREQUENCY_UNIT => P::LfoUnit,    INTMOD_TYPE => P::IntModType,
+            INTMOD_SUBTYPE => P::IntModSubtype,     ENV_AHD => P::EnvAhd,
+            ATTACK_UNIT => P::AttackUnit,           HOLD_UNIT => P::HoldUnit,
+            DECAY_UNIT => P::DecayUnit,             RELEASE_UNIT => P::ReleaseUnit,
+            DECAY1 => P::Decay1,                    DECAY1_UNIT => P::Decay1Unit,
+            BREAK => P::BreakLevel,                 DECAY2 => P::Decay2,
+            DECAY2_UNIT => P::Decay2Unit,           ENV_DBD_EASY => P::DbdEasy,
+            FLEXENV_NUM_STAGES => P::FlexNumStages, FLEXENV_ONESHOT => P::FlexOneshot,
+            FLEXENV_LOOP => P::FlexLoop,            FLEXENV_LOOP_START => P::FlexLoopStart,
+            FLEXENV_LOOP_END => P::FlexLoopEnd,     FLEXENV_STAGE_TIME => P::FlexStageTime,
+            FLEXENV_STAGE_LEVEL => P::FlexStageLevel, FLEXENV_STAGE_SLOPE => P::FlexStageSlope,
+            STEPSEQ_NUM_STEPS => P::StepSeqNumSteps, STEPSEQ_ONESHOT => P::StepSeqOneshot,
+            STEPSEQ_STEP_VALUE => P::StepSeqStepValue,
+            GLIDE_COEF => P::GlideCoef,             GLIDE_COEF_UNIT => P::GlideCoefUnit,
+            ENVF_ATTACK => P::FollowerAttack,       ENVF_RELEASE => P::FollowerRelease,
+            ENVF_GAIN_BOOST => P::FollowerGainBoost, TRACKING => P::KeyTracking,
+            WT_POSITION => P::Wavetable(ir::TableValue::Position),
+            WT_FORM => P::Wavetable(ir::TableValue::Warp(0)),
+            WT_FORM_MODE => P::WarpMode(0),         WT_FORM2_MODE => P::WarpMode(1),
+            WT_FORM2 => P::Wavetable(ir::TableValue::Warp(1)),
+            WT_MOD_AMOUNT => P::Wavetable(ir::TableValue::ModAmount),
+            WT_MOD_TYPE => P::ModOscKind,           WT_MOD_WAVE => P::TableModWave,
+            WT_MOD_TUNE_UNIT => P::ModOscUnit,      WT_QUALITY => P::TableQuality,
+            WT_PHASE => P::Wavetable(ir::TableValue::Phase),
+            WT_PHASE_RAND => P::Wavetable(ir::TableValue::PhaseRandom),
+            WT_INHARMONIC => P::Wavetable(ir::TableValue::Inharmonic),
+            WT_INHARMONIC_MODE => P::InharmonicOn,
+            WT_MOD_TUNE => P::Wavetable(ir::TableValue::ModTune),
+            RELEASE_TRIGGER => P::ReleaseTrigger,   OUTPUT_CHANNEL => P::OutputChannel,
+            EFFECT_BYPASS => P::EffectBypass,       EFFECT_SUBTYPE => P::EffectSubtype,
+            EFFECT_TYPE => P::SlotKind,             SEND_EFFECT_TYPE => P::SlotKind,
+            SEND_EFFECT_BYPASS => P::EffectBypass,
+            INSERT_EFFECT_OUTPUT_GAIN => P::EffectOutput,
+            SEND_EFFECT_OUTPUT_GAIN => P::EffectOutput,
+            SEND_EFFECT_DRY_LEVEL => P::EffectDry,
+            SENDLEVEL_0 => P::SendLevel(0),         SENDLEVEL_1 => P::SendLevel(1),
+            SENDLEVEL_2 => P::SendLevel(2),         SENDLEVEL_3 => P::SendLevel(3),
+            SENDLEVEL_4 => P::SendLevel(4),         SENDLEVEL_5 => P::SendLevel(5),
+            SENDLEVEL_6 => P::SendLevel(6),         SENDLEVEL_7 => P::SendLevel(7),
+            RV2_MOD => P::Reverb(R::Modulation),    RV2_TYPE => P::ReverbNetwork,
+            RV2_TIME => P::Reverb(R::Seconds),      RV2_SIZE => P::Reverb(R::Size),
+            RV2_DAMPING => P::Reverb(R::Damping),   RV2_DIFF => P::Reverb(R::Diffusion),
+            RV2_PREDELAY => P::Reverb(R::Predelay), RV2_HIGHCUT => P::Reverb(R::HighCut),
+            RV2_LOWSHELF => P::Reverb(R::LowShelf), RV2_STEREO => P::Reverb(R::Stereo),
+            GN_GAIN => P::GainerGain,               STEREO => P::StereoWidth,
+            STEREO_PAN => P::StereoPan,             VOLUME => P::Volume,
+            PAN => P::Pan,                          TUNE => P::Tune,
+        ]
+        zone: [
+            LOW_KEY => LowKey,                      HIGH_KEY => HighKey,
+            LOW_VELO => LowVelocity,                HIGH_VELO => HighVelocity,
+            ROOT_KEY => RootKey,                    GROUP => Group,
+            SAMPLE_START => SampleStart,            SAMPLE_END => SampleEnd,
+            SAMPLE_MOD_RANGE => StartRange,         SAMPLE_RATE => SampleRate,
+            SELECTED => Selected,                   VOLUME => Volume,
+            PAN => Pan,                             TUNE => Tune,
+            FADE_LOW_KEY => FadeLowKey,             FADE_HIGH_KEY => FadeHighKey,
+            FADE_LOW_VELO => FadeLowVelocity,       FADE_HIGH_VELO => FadeHighVelocity,
+            BPM => Bpm,
+        ]
+    }
 };
 
 fn make_readout(law: ir::Law, form: ir::Form) -> ir::Readout {
@@ -437,8 +317,7 @@ const fn shifted_exp(lo: f32, hi: f32) -> ir::Law {
     }
 }
 
-/// Verified Kontakt 8.13.1 display laws (`get_engine_par_disp_ext`) for the 28
-/// carried modulator parameters.
+/// Verified Kontakt 8.13.1 display laws (`get_engine_par_disp_ext`) for carried modulator params.
 const MOD_NUMERIC_READOUTS: &[(&str, ir::Law, ir::Form)] = &[
     (
         "$ENGINE_PAR_DECAY1",
@@ -480,37 +359,34 @@ const MOD_NUMERIC_READOUTS: &[(&str, ir::Law, ir::Form)] = &[
     ),
 ];
 
-const MOD_BLANK_READOUTS: &[&str] = &[
-    "$ENGINE_PAR_ATTACK_UNIT",
-    "$ENGINE_PAR_HOLD_UNIT",
-    "$ENGINE_PAR_DECAY_UNIT",
-    "$ENGINE_PAR_RELEASE_UNIT",
-    "$ENGINE_PAR_DECAY1_UNIT",
-    "$ENGINE_PAR_DECAY2_UNIT",
-    "$ENGINE_PAR_ENV_AHD",
-    "$ENGINE_PAR_ENV_DBD_EASY",
-    "$ENGINE_PAR_FLEXENV_NUM_STAGES",
-    "$ENGINE_PAR_FLEXENV_ONESHOT",
-    "$ENGINE_PAR_FLEXENV_LOOP",
-    "$ENGINE_PAR_FLEXENV_LOOP_START",
-    "$ENGINE_PAR_FLEXENV_LOOP_END",
-    "$ENGINE_PAR_FLEXENV_STAGE_TIME",
-    "$ENGINE_PAR_FLEXENV_STAGE_LEVEL",
-    "$ENGINE_PAR_FLEXENV_STAGE_SLOPE",
-    "$ENGINE_PAR_STEPSEQ_NUM_STEPS",
-    "$ENGINE_PAR_STEPSEQ_ONESHOT",
-    "$ENGINE_PAR_STEPSEQ_STEP_VALUE",
-    "$ENGINE_PAR_GLIDE_COEF_UNIT",
-    "$ENGINE_PAR_LFO_DELAY_UNIT",
-    "$ENGINE_PAR_LFO_NORMALIZE",
-    "$ENGINE_PAR_INTMOD_TYPE",
-    "$ENGINE_PAR_INTMOD_SUBTYPE",
+const MOD_BLANK_READOUTS: &[&str] = &ep_list![
+    ATTACK_UNIT,
+    HOLD_UNIT,
+    DECAY_UNIT,
+    RELEASE_UNIT,
+    DECAY1_UNIT,
+    DECAY2_UNIT,
+    ENV_AHD,
+    ENV_DBD_EASY,
+    FLEXENV_NUM_STAGES,
+    FLEXENV_ONESHOT,
+    FLEXENV_LOOP,
+    FLEXENV_LOOP_START,
+    FLEXENV_LOOP_END,
+    FLEXENV_STAGE_TIME,
+    FLEXENV_STAGE_LEVEL,
+    FLEXENV_STAGE_SLOPE,
+    STEPSEQ_NUM_STEPS,
+    STEPSEQ_ONESHOT,
+    STEPSEQ_STEP_VALUE,
+    GLIDE_COEF_UNIT,
+    LFO_DELAY_UNIT,
+    LFO_NORMALIZE,
+    INTMOD_TYPE,
+    INTMOD_SUBTYPE,
 ];
 
-/// Controls whose processor the engine does not play: Transient Size (no
-/// TM2), and the envelope follower's adaption, a dB baseline the follower's
-/// smoothing-time model has no law for. Stored as `EnginePar::Opaque`
-/// (`held`, `acts ✗`) with their verified Kontakt 8.13.1 display laws.
+/// Controls whose processor the engine does not play (stored as `EnginePar::Opaque`).
 const UNPLAYED_HELD: &[(&str, ir::Law, ir::Form)] = &[
     (
         "$ENGINE_PAR_TRANSIENT_SIZE",

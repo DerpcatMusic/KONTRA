@@ -131,6 +131,111 @@ pub struct Envelope {
 /// Smooth sustain-change ramp length when sustain is edited mid-note (~1.3 ms at 48 kHz).
 const SUSTAIN_GLIDE_FRAMES: u32 = 64;
 
+#[inline]
+fn effective_lag(s: Ahdsr) -> u32 {
+    if s.attack > s.lag { s.lag } else { 0 }
+}
+
+#[inline]
+fn rescale_left(left: u32, new_total: u32, old_total: u32) -> u32 {
+    ((f64::from(left) * f64::from(new_total) / f64::from(old_total.max(1))).round() as u32).max(1)
+}
+
+macro_rules! drive_envelope {
+    ($self:expr, $total:expr,
+     off: |$w_off:ident| $on_off:expr,
+     delay: |$w_del:ident, $t_del:ident| $on_delay:expr,
+     constant: |$w_c:ident, $t_c:ident, $e_c:ident| $on_const:expr,
+     geom: |$w_g:ident, $n_g:ident, $base:ident, $scale:ident, $step:ident, $state:ident| $on_geom:expr,
+     single: |$w_s:ident, $e_s:ident| $on_single:expr $(,)?) => {{
+        let total: usize = $total;
+        let s = $self.settings;
+        let mut written = 0;
+        while written < total {
+            let rem_len = total - written;
+            match $self.stage {
+                Stage::Off => {
+                    std::hint::cold_path();
+                    let $w_off = written;
+                    return ($on_off, true);
+                }
+                Stage::Delay(left) => {
+                    let $t_del = (left as usize).min(rem_len);
+                    let $w_del = written;
+                    $on_delay;
+                    written += $t_del;
+                    match left - $t_del as u32 {
+                        0 => $self.enter_attack(),
+                        rem => $self.stage = Stage::Delay(rem),
+                    }
+                }
+                Stage::Sustain if $self.wait == 0 => {
+                    $self.level = s.sustain;
+                    let ($w_c, $t_c, $e_c) = (written, rem_len, s.floor + s.depth * s.sustain);
+                    $on_const;
+                    written += rem_len;
+                }
+                Stage::Hold(left) if $self.wait == 0 => {
+                    let $t_c = (left as usize).min(rem_len);
+                    $self.level = 1.0;
+                    let ($w_c, $e_c) = (written, s.floor + s.depth);
+                    $on_const;
+                    written += $t_c;
+                    match left - $t_c as u32 {
+                        0 => $self.enter_decay(),
+                        rem => $self.stage = Stage::Hold(rem),
+                    }
+                }
+                Stage::Attack
+                | Stage::Decay
+                | Stage::SustainGlide
+                | Stage::Release
+                | Stage::RetriggerAttack
+                    if ($self.stage == Stage::Release || $self.wait == 0)
+                        && $self.segment.left > 1 =>
+                {
+                    let $n_g = (($self.segment.left - 1) as usize).min(rem_len);
+                    let direct = matches!($self.stage, Stage::Release | Stage::RetriggerAttack);
+                    let seg = &mut $self.segment;
+                    let ($base, $scale) = if direct {
+                        (f64::from(seg.from) - seg.scale, seg.scale)
+                    } else {
+                        (
+                            f64::from(s.floor)
+                                + f64::from(s.depth) * (f64::from(seg.from) - seg.scale),
+                            f64::from(s.depth) * seg.scale,
+                        )
+                    };
+                    let $step = seg.step;
+                    let mut st = seg.state;
+                    let $state = &mut st;
+                    let $w_g = written;
+                    $on_geom;
+                    seg.state = st;
+                    seg.left -= $n_g as u32;
+                    $self.level = if direct {
+                        ($base + $scale * st) as f32
+                    } else {
+                        (f64::from(seg.from) + seg.scale * (st - 1.0)) as f32
+                    };
+                    written += $n_g;
+                }
+                _ => {
+                    std::hint::cold_path();
+                    let $e_s = $self.tick();
+                    let $w_s = written;
+                    $on_single;
+                    written += 1;
+                    if $self.stage == Stage::Off {
+                        return (written, true);
+                    }
+                }
+            }
+        }
+        (written, $self.stage == Stage::Off)
+    }};
+}
+
 impl Envelope {
     /// Starts an envelope at its attack. Times in `settings` are frames. When
     /// `attack > lag`, `lag` silent frames precede the curve so full level still
@@ -167,56 +272,30 @@ impl Envelope {
                     self.stage = Stage::Delay(remaining);
                 }
             }
+            Stage::Attack | Stage::RetriggerAttack if settings.attack == 0 => {
+                self.wait = 0;
+                self.level = 1.0;
+                self.enter_after_attack();
+            }
             Stage::Attack => {
-                if settings.attack == 0 {
-                    self.wait = 0;
-                    self.level = 1.0;
-                    self.enter_after_attack();
-                } else if self.wait > 0 {
-                    let new_lag = if settings.attack > settings.lag {
-                        settings.lag
-                    } else {
-                        0
-                    };
+                let new_lag = effective_lag(settings);
+                let new_total = settings.attack.saturating_sub(new_lag).max(1);
+                let frames = if self.wait > 0 {
                     self.wait = self.wait.min(new_lag);
-                    let curve_frames = settings.attack.saturating_sub(new_lag).max(1);
-                    self.segment =
-                        Segment::new(self.level, 1.0, curve_frames, settings.attack_shape);
+                    new_total
                 } else {
-                    let old_lag = if old.attack > old.lag { old.lag } else { 0 };
-                    let old_total = old.attack.saturating_sub(old_lag).max(1);
-                    let new_lag = if settings.attack > settings.lag {
-                        settings.lag
-                    } else {
-                        0
-                    };
-                    let new_total = settings.attack.saturating_sub(new_lag).max(1);
-                    let left = (f64::from(self.segment.left) * f64::from(new_total)
-                        / f64::from(old_total))
-                    .round() as u32;
-                    self.segment =
-                        Segment::new(self.level, 1.0, left.max(1), settings.attack_shape);
-                }
+                    let old_total = old.attack.saturating_sub(effective_lag(old)).max(1);
+                    rescale_left(self.segment.left, new_total, old_total)
+                };
+                self.segment = Segment::new(self.level, 1.0, frames, settings.attack_shape);
             }
             Stage::RetriggerAttack => {
-                if settings.attack == 0 {
-                    self.wait = 0;
-                    self.level = 1.0;
-                    self.enter_after_attack();
-                } else {
-                    let old_total = old.attack.max(1);
-                    let new_total = settings.attack.max(1);
-                    let left = (f64::from(self.segment.left) * f64::from(new_total)
-                        / f64::from(old_total))
-                    .round() as u32;
-                    let peak_gain = settings.floor + settings.depth;
-                    self.segment =
-                        Segment::new(self.level, peak_gain, left.max(1), settings.attack_shape);
-                }
+                let frames = rescale_left(self.segment.left, settings.attack.max(1), old.attack);
+                let peak_gain = settings.floor + settings.depth;
+                self.segment = Segment::new(self.level, peak_gain, frames, settings.attack_shape);
             }
             Stage::Hold(left) => {
-                let elapsed = old.hold.saturating_sub(left);
-                let new_left = settings.hold.saturating_sub(elapsed);
+                let new_left = settings.hold.saturating_sub(old.hold.saturating_sub(left));
                 if new_left == 0 {
                     self.enter_decay();
                 } else {
@@ -230,47 +309,32 @@ impl Envelope {
                     settings.sustain
                 };
                 if settings.decay == 0 {
-                    self.level = target;
-                    self.stage = if settings.one_shot {
-                        Stage::Off
-                    } else {
-                        Stage::Sustain
-                    };
+                    self.finish_decay(target, settings.one_shot);
                 } else {
-                    let left = (f64::from(self.segment.left) * f64::from(settings.decay)
-                        / f64::from(old.decay.max(1)))
-                    .round() as u32;
-                    self.segment =
-                        Segment::new(self.level, target, left.max(1), settings.decay_shape);
+                    let frames = rescale_left(self.segment.left, settings.decay, old.decay);
+                    self.segment = Segment::new(self.level, target, frames, settings.decay_shape);
                 }
             }
-            Stage::Sustain => {
+            Stage::Sustain | Stage::SustainGlide => {
                 if settings.one_shot {
                     self.enter_decay();
-                } else if (settings.sustain - self.level).abs() > 1e-6 {
+                } else if (self.stage == Stage::Sustain
+                    && (settings.sustain - self.level).abs() > 1e-6)
+                    || (self.stage == Stage::SustainGlide && settings.sustain != old.sustain)
+                {
                     self.segment =
                         Segment::new(self.level, settings.sustain, SUSTAIN_GLIDE_FRAMES, 0.0);
                     self.stage = Stage::SustainGlide;
                 }
             }
-            Stage::SustainGlide => {
-                if settings.one_shot {
-                    self.enter_decay();
-                } else if settings.sustain != old.sustain {
-                    self.segment =
-                        Segment::new(self.level, settings.sustain, SUSTAIN_GLIDE_FRAMES, 0.0);
-                }
+            Stage::Release
+                if settings.release != old.release
+                    || settings.release_shape != old.release_shape =>
+            {
+                let frames = rescale_left(self.segment.left, settings.release.max(1), old.release);
+                self.segment = Segment::new(self.level, 0.0, frames, settings.release_shape);
             }
-            Stage::Release => {
-                if settings.release != old.release || settings.release_shape != old.release_shape {
-                    let left = (f64::from(self.segment.left) * f64::from(settings.release.max(1))
-                        / f64::from(old.release.max(1)))
-                    .round() as u32;
-                    self.segment =
-                        Segment::new(self.level, 0.0, left.max(1), settings.release_shape);
-                }
-            }
-            Stage::Off => {}
+            Stage::Release | Stage::Off => {}
         }
     }
 
@@ -280,7 +344,7 @@ impl Envelope {
             self.level = 1.0;
             self.enter_after_attack();
         } else {
-            self.wait = if s.attack > s.lag { s.lag } else { 0 };
+            self.wait = effective_lag(s);
             self.segment = Segment::new(0.0, 1.0, s.attack - self.wait, s.attack_shape);
             self.stage = Stage::Attack;
         }
@@ -294,16 +358,16 @@ impl Envelope {
         }
     }
 
+    fn finish_decay(&mut self, target: f32, one_shot: bool) {
+        self.level = target;
+        self.stage = if one_shot { Stage::Off } else { Stage::Sustain };
+    }
+
     fn enter_decay(&mut self) {
         let s = self.settings;
         let target = if s.one_shot { 0.0 } else { s.sustain };
         if s.decay == 0 || (!s.one_shot && s.sustain >= 1.0) {
-            self.level = target;
-            self.stage = if s.one_shot {
-                Stage::Off
-            } else {
-                Stage::Sustain
-            };
+            self.finish_decay(target, s.one_shot);
         } else {
             self.segment = Segment::new(self.level, target, s.decay, s.decay_shape);
             self.stage = Stage::Decay;
@@ -393,11 +457,13 @@ impl Envelope {
         self.stage = Stage::Release;
     }
 
+    #[inline(always)]
     pub(crate) fn level(&self) -> f32 {
         self.level
     }
 
     /// Current effective output gain, including `floor` and `depth`.
+    #[inline]
     pub(crate) fn output_gain(&self) -> f32 {
         match self.stage {
             Stage::Delay(_) | Stage::Off => 0.0,
@@ -406,14 +472,17 @@ impl Envelope {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn is_off(&self) -> bool {
         self.stage == Stage::Off
     }
 
     /// The gain for the next frame: `floor + depth·level` while held/decaying,
     /// smooth direct ramp to `0.0` during release, silent once off.
+    #[inline]
     pub fn tick(&mut self) -> f32 {
         if let Stage::Delay(left) = self.stage {
+            std::hint::cold_path();
             if left == 1 {
                 self.enter_attack();
             } else {
@@ -424,6 +493,7 @@ impl Envelope {
         let s = self.settings;
         let level = self.step();
         if self.stage == Stage::Off {
+            std::hint::cold_path();
             return 0.0;
         }
         // The stage after the step decides the representation: a retrigger
@@ -439,110 +509,51 @@ impl Envelope {
     /// to calling [`Self::tick`] repeatedly, stopping right after the frame
     /// that transitions the envelope to `Stage::Off`). Returns `(written, ended)`.
     pub fn fill_levels(&mut self, out: &mut [f32]) -> (usize, bool) {
-        let mut written = 0;
-        let total = out.len();
-        while written < total {
-            let Some(rest) = out.get_mut(written..) else {
-                break;
-            };
-            let s = self.settings;
-            match self.stage {
-                Stage::Off => {
-                    if let Some(dst) = rest.first_mut() {
-                        *dst = 0.0;
-                        written += 1;
-                    }
-                    return (written, true);
-                }
-                Stage::Delay(left) => {
-                    let take = (left as usize).min(rest.len());
-                    if let Some(chunk) = rest.get_mut(..take) {
-                        chunk.fill(0.0);
-                    }
-                    written += take;
-                    let rem = left - take as u32;
-                    if rem == 0 {
-                        self.enter_attack();
-                    } else {
-                        self.stage = Stage::Delay(rem);
-                    }
-                }
-                Stage::Sustain if self.wait == 0 => {
-                    self.level = s.sustain;
-                    rest.fill(s.floor + s.depth * s.sustain);
-                    written += rest.len();
-                }
-                Stage::Hold(left) if self.wait == 0 => {
-                    let take = (left as usize).min(rest.len());
-                    self.level = 1.0;
-                    if let Some(chunk) = rest.get_mut(..take) {
-                        chunk.fill(s.floor + s.depth);
-                    }
-                    written += take;
-                    let rem = left - take as u32;
-                    if rem == 0 {
-                        self.enter_decay();
-                    } else {
-                        self.stage = Stage::Hold(rem);
-                    }
-                }
-                Stage::Attack | Stage::Decay | Stage::SustainGlide
-                    if self.wait == 0 && self.segment.left > 1 =>
-                {
-                    let inner = ((self.segment.left - 1) as usize).min(rest.len());
-                    let base = f64::from(s.floor)
-                        + f64::from(s.depth) * (f64::from(self.segment.from) - self.segment.scale);
-                    let scale = f64::from(s.depth) * self.segment.scale;
-                    let step = self.segment.step;
-                    let mut state = self.segment.state;
-                    if let Some(chunk) = rest.get_mut(..inner) {
-                        for dst in chunk {
-                            state *= step;
-                            *dst = (base + scale * state) as f32;
-                        }
-                    }
-                    self.segment.state = state;
-                    self.segment.left -= inner as u32;
-                    self.level =
-                        (f64::from(self.segment.from) + self.segment.scale * (state - 1.0)) as f32;
-                    written += inner;
-                }
-                Stage::Release | Stage::RetriggerAttack
-                    if (self.stage == Stage::Release || self.wait == 0)
-                        && self.segment.left > 1 =>
-                {
-                    let inner = ((self.segment.left - 1) as usize).min(rest.len());
-                    let base = f64::from(self.segment.from) - self.segment.scale;
-                    let scale = self.segment.scale;
-                    let step = self.segment.step;
-                    let mut state = self.segment.state;
-                    if let Some(chunk) = rest.get_mut(..inner) {
-                        for dst in chunk {
-                            state *= step;
-                            *dst = (base + scale * state) as f32;
-                        }
-                    }
-                    self.segment.state = state;
-                    self.segment.left -= inner as u32;
-                    self.level = (base + scale * state) as f32;
-                    written += inner;
-                }
-                _ => {
-                    if let Some(dst) = rest.first_mut() {
-                        *dst = self.tick();
-                    }
-                    written += 1;
-                    if self.stage == Stage::Off {
-                        return (written, true);
-                    }
-                }
-            }
-        }
-        (written, self.stage == Stage::Off)
+        drive_envelope!(
+            self, out.len(),
+            off: |w| out.get_mut(w).map_or(w, |d| { *d = 0.0; w + 1 }),
+            delay: |w, t| if let Some(c) = out.get_mut(w..w + t) { c.fill(0.0); },
+            constant: |w, t, e| if let Some(c) = out.get_mut(w..w + t) { c.fill(e); },
+            geom: |w, n, base, scale, step, state| if let Some(c) = out.get_mut(w..w + n) {
+                fill_geom_4(c, base, scale, step, state);
+            },
+            single: |w, e| if let Some(d) = out.get_mut(w) { *d = e; },
+        )
+    }
+
+    /// Fuses envelope gain generation with stereo diagonal mixing
+    /// (`dst[i][0] += src[i][0] * (e * gl)`, `dst[i][1] += src[i][1] * (e * gr)`),
+    /// avoiding any intermediate per-frame level buffer. Returns `(written, ended)`.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) fn mix_stereo_diag(
+        &mut self,
+        dst: &mut [[f32; 2]],
+        src: &[[f32; 2]],
+        gl: f32,
+        gr: f32,
+    ) -> (usize, bool) {
+        let total = dst.len().min(src.len());
+        drive_envelope!(
+            self, total,
+            off: |w| w + 1,
+            delay: |_w, _t| {},
+            constant: |w, t, e| if let (Some(dc), Some(sc)) = (dst.get_mut(w..w + t), src.get(w..w + t)) {
+                kontra_dsp_core::simd::mix_scaled_stereo(dc, sc, e * gl, e * gr);
+            },
+            geom: |w, n, base, scale, step, state| if let (Some(dc), Some(sc)) = (dst.get_mut(w..w + n), src.get(w..w + n)) {
+                mix_geom_4(dc, sc, base, scale, step, state, gl, gr);
+            },
+            single: |w, e| if let (Some(d), Some(&[sl, sr])) = (dst.get_mut(w), src.get(w)) {
+                d[0] = d[0].algebraic_add(sl.algebraic_mul(e.algebraic_mul(gl)));
+                d[1] = d[1].algebraic_add(sr.algebraic_mul(e.algebraic_mul(gr)));
+            },
+        )
     }
 
     /// What every [`Self::tick`] returns while it holds its sustain with no
     /// wait left; None in any other state.
+    #[inline(always)]
     pub fn held(&self) -> Option<f32> {
         let s = self.settings;
         (self.stage == Stage::Sustain && self.wait == 0).then_some(s.floor + s.depth * s.sustain)
@@ -551,6 +562,7 @@ impl Envelope {
     /// Moves `frames` ticks on in one step while it holds its sustain (each
     /// tick there only counts down `wait`, then reads the sustain level);
     /// false, nothing moved, in any other stage.
+    #[inline(always)]
     pub fn skip_sustain(&mut self, frames: usize) -> bool {
         if self.stage != Stage::Sustain {
             return false;
@@ -610,6 +622,56 @@ impl Envelope {
         }
         self.level
     }
+}
+
+/// Geometric fill. The state follows the serial `state *= step` recurrence
+/// frame by frame and nothing is fused or reassociated, so a frame's level
+/// depends only on its position in the segment, never on how the host split
+/// the block (block-size invariance; `engine` tests it bit-exactly).
+#[inline]
+fn fill_geom_4(chunk: &mut [f32], base: f64, scale: f64, step: f64, state: &mut f64) {
+    let mut st = *state;
+    for d in chunk {
+        st *= step;
+        *d = (base + scale * st) as f32;
+    }
+    *state = st;
+}
+
+/// Fused geometric envelope + stereo diagonal mix. Levels come from the
+/// serial recurrence of [`fill_geom_4`] (eight per batch, so only that one
+/// multiply chain is serial); the mix is plain `d + s·g` per sample. Both are
+/// independent of where the block was split.
+#[cfg(not(feature = "trace"))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn mix_geom_4(
+    dst: &mut [[f32; 2]],
+    src: &[[f32; 2]],
+    base: f64,
+    scale: f64,
+    step: f64,
+    state: &mut f64,
+    gl: f32,
+    gr: f32,
+) {
+    let (base, scale, gl, gr) = if gl == gr {
+        (base * f64::from(gl), scale * f64::from(gl), 1.0, 1.0)
+    } else {
+        (base, scale, gl, gr)
+    };
+    let mut st = *state;
+    let mut env = [0.0f32; 8];
+    for (dc, sc) in dst.chunks_mut(8).zip(src.chunks(8)) {
+        let n = dc.len().min(sc.len());
+        let lv = env.get_mut(..n).unwrap_or_default();
+        fill_geom_4(lv, base, scale, step, &mut st);
+        for ((d, &[l, r]), &e) in dc.iter_mut().zip(sc).zip(lv.iter()) {
+            d[0] += l * (e * gl);
+            d[1] += r * (e * gr);
+        }
+    }
+    *state = st;
 }
 
 #[cfg(test)]

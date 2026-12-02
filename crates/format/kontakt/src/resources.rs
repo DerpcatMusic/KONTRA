@@ -267,10 +267,10 @@ impl Resources {
             match source {
                 Source::Loose(_) => {}
                 Source::Nicnt(_, table, _) => {
-                    names.extend(table.items.iter().map(|i| i.filename.clone()));
+                    names.extend(table.items.iter().map(|i| i.filename.clone()))
                 }
                 Source::Nkr(_, archive, _) => {
-                    names.extend(archive.members().map(|e| e.name.clone()));
+                    names.extend(archive.members().map(|e| e.name.clone()))
                 }
             }
         }

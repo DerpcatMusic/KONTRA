@@ -43,6 +43,10 @@ pub struct Rack {
     levels: Box<[Levels]>,
     /// Per slot, frames its input and output have both been silent.
     quiet: Box<[usize]>,
+    /// Bitmask of slots `0..64` targeted by at least one `EffectParam` mod route.
+    effect_mod_mask: u64,
+    /// True if any `EffectParam` mod route targets a slot index `>= 64`.
+    has_high_effect_mods: bool,
     rate: u32,
 }
 
@@ -58,6 +62,26 @@ fn reads_lfo(source: ir::Source, blends: &[ir::Blend]) -> bool {
         }),
         _ => false,
     }
+}
+
+fn effect_mod_mask(mods: &[ir::ModRoute]) -> (u64, bool) {
+    let mut mask = 0u64;
+    let mut high = false;
+    for m in mods {
+        if let ir::ModRoute {
+            target: ir::ParamAddr::EffectParam { insert, .. },
+            ..
+        } = *m
+        {
+            let idx = usize::from(insert);
+            if idx < 64 {
+                mask |= 1u64 << idx;
+            } else {
+                high = true;
+            }
+        }
+    }
+    (mask, high)
 }
 
 /// The oscillators a rack's routes read, each at its own time plus `offset`.
@@ -205,6 +229,8 @@ impl Rack {
             // A new processor holds nothing: it sleeps until its first sound,
             // instead of convolving silence for a whole response first.
             quiet: vec![usize::MAX; slots.len()].into(),
+            effect_mod_mask: effect_mod_mask(mods).0,
+            has_high_effect_mods: effect_mod_mask(mods).1,
             rate,
         }
     }
@@ -255,57 +281,66 @@ impl Rack {
 
     /// Reads its routes' sources for the next span.
     pub fn follow(&mut self, live: &Live) {
+        if self.lfos.is_empty() && self.mods.is_empty() {
+            self.last_seconds = live.seconds;
+            return;
+        }
         let dt = f64::from((live.seconds - self.last_seconds).max(0.0));
         self.last_seconds = live.seconds;
-        // Places each synced LFO's rate is moved along the note ladder.
-        let mut places = std::mem::take(&mut self.lfo_places);
-        places.fill(0.0);
-        for m in &self.mods {
-            if let ir::ModRoute {
-                target:
-                    ir::ParamAddr::LfoParam {
-                        param: ir::LfoParam::Division,
-                        lfo,
-                    },
-                source,
-                depth,
-                ..
-            } = *m
-                && let Some(p) = places.get_mut(usize::from(lfo))
-            {
-                let clock = Clock {
-                    lfos: &self.lfos,
-                    t: &self.lfo_t,
-                    offset: 0.0,
-                };
-                *p += live.read(source, &self.blends, clock).unwrap_or(0.0) * depth * 29.0;
-            }
-        }
-        for (((l, cycles), t), p) in self
-            .lfos
-            .iter()
-            .zip(self.lfo_cycles.iter_mut())
-            .zip(self.lfo_t.iter_mut())
-            .zip(places.iter().copied())
-        {
-            let moved = match l.rate {
-                ir::Rate::Beats(b) if p != 0.0 => ir::Lfo {
-                    rate: ir::Rate::Beats(ir::ladder_beats(b, p)),
-                    ..*l
-                },
-                _ => *l,
-            };
-            let hz = kontra_plan::modulation::hz(&moved, live.tempo);
-            let nominal = kontra_plan::modulation::hz(l, live.tempo);
-            *t = match l.rate {
-                ir::Rate::Hz(_) => live.seconds,
-                _ => {
-                    *cycles += f64::from(hz) * dt;
-                    (*cycles / f64::from(nominal.max(1e-6))) as f32
+        if !self.lfos.is_empty() {
+            // Places each synced LFO's rate is moved along the note ladder.
+            let mut places = std::mem::take(&mut self.lfo_places);
+            places.fill(0.0);
+            for m in &self.mods {
+                if let ir::ModRoute {
+                    target:
+                        ir::ParamAddr::LfoParam {
+                            param: ir::LfoParam::Division,
+                            lfo,
+                        },
+                    source,
+                    depth,
+                    ..
+                } = *m
+                    && let Some(p) = places.get_mut(usize::from(lfo))
+                {
+                    let clock = Clock {
+                        lfos: &self.lfos,
+                        t: &self.lfo_t,
+                        offset: 0.0,
+                    };
+                    *p += live.read(source, &self.blends, clock).unwrap_or(0.0) * depth * 29.0;
                 }
-            };
+            }
+            for (((l, cycles), t), p) in self
+                .lfos
+                .iter()
+                .zip(self.lfo_cycles.iter_mut())
+                .zip(self.lfo_t.iter_mut())
+                .zip(places.iter().copied())
+            {
+                let moved = match l.rate {
+                    ir::Rate::Beats(b) if p != 0.0 => ir::Lfo {
+                        rate: ir::Rate::Beats(ir::ladder_beats(b, p)),
+                        ..*l
+                    },
+                    _ => *l,
+                };
+                let hz = kontra_plan::modulation::hz(&moved, live.tempo);
+                let nominal = kontra_plan::modulation::hz(l, live.tempo);
+                *t = match l.rate {
+                    ir::Rate::Hz(_) => live.seconds,
+                    _ => {
+                        *cycles += f64::from(hz) * dt;
+                        (*cycles / f64::from(nominal.max(1e-6))) as f32
+                    }
+                };
+            }
+            self.lfo_places = places;
         }
-        self.lfo_places = places;
+        if self.mods.is_empty() {
+            return;
+        }
         let clock = Clock {
             lfos: &self.lfos,
             t: &self.lfo_t,
@@ -414,6 +449,101 @@ impl Rack {
         self.process_with_sidechain(io, None, taps, tempo);
     }
 
+    /// Bitmask of non-empty, non-bypassed slots in `0..64`.
+    #[inline]
+    fn active_mask_low(&self) -> u64 {
+        let mut mask = 0u64;
+        for (n, slot) in self.slots.iter().take(64).enumerate() {
+            if slot.as_ref().is_some_and(|e| !e.bypass) {
+                mask |= 1u64 << n;
+            }
+        }
+        mask
+    }
+
+    #[inline]
+    fn slot_has_mod(&self, n: usize) -> bool {
+        if n < 64 {
+            (self.effect_mod_mask & (1u64 << n)) != 0
+        } else {
+            self.has_high_effect_mods
+        }
+    }
+
+    /// Safe tail-sleep countdown (0.5 s) for infinite-tail processors (`memory() == None`)
+    /// after both input and internal state/output stay below -140 dBFS.
+    #[inline]
+    fn tail_sleep_frames(&self) -> usize {
+        (self.rate as usize / 2).max(1)
+    }
+
+    /// Returns `true` when every active (non-bypassed) slot is currently silent
+    /// and its FX tail has decayed below -140 dBFS.
+    #[inline]
+    pub fn is_asleep(&self) -> bool {
+        let tail = self.tail_sleep_frames();
+        for ((slot, dsp), &quiet) in self
+            .slots
+            .iter()
+            .zip(self.dsp.iter())
+            .zip(self.quiet.iter())
+        {
+            if !slot.as_ref().is_some_and(|e| !e.bypass) {
+                continue;
+            }
+            let slot_asleep = match dsp {
+                Dsp::Eq(f) => f.iter().all(filters::Stage::is_silent),
+                Dsp::Filter(svf) => svf.is_silent(),
+                Dsp::Bells(eq) => eq.is_silent(),
+                Dsp::Wet(p, _) => p.memory().map_or(quiet >= tail, |m| quiet >= m),
+                Dsp::None => true,
+            };
+            if !slot_asleep {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Advances LFO/modulation clocks and level smoothers for `len` silent frames
+    /// on an asleep rack without touching any audio buffer.
+    #[inline]
+    pub fn tick_asleep(&mut self, len: usize) {
+        if len == 0 || self.slots.is_empty() {
+            return;
+        }
+        let slots = self
+            .slots
+            .iter()
+            .zip(self.dsp.iter_mut())
+            .zip(self.levels.iter_mut());
+        for ((slot, dsp), levels) in slots {
+            let Some(e) = slot.as_ref().filter(|e| !e.bypass) else {
+                continue;
+            };
+            match dsp {
+                Dsp::Wet(processor, wet) => {
+                    let max_chunk = wet.len();
+                    if max_chunk == 0 {
+                        continue;
+                    }
+                    let mut rem = len;
+                    while rem > 0 {
+                        let n = rem.min(max_chunk);
+                        if let Some(wet_chunk) = wet.get_mut(..n) {
+                            processor.idle(wet_chunk);
+                        }
+                        levels.idle(e.dry, e.output, n);
+                        rem -= n;
+                    }
+                }
+                _ => {
+                    levels.idle_matrix(effects::matrix(e), len);
+                }
+            }
+        }
+    }
+
     /// Processes `io` with an optional external sidechain detector signal `sidechain`.
     pub fn process_with_sidechain(
         &mut self,
@@ -422,173 +552,228 @@ impl Rack {
         taps: &mut [Box<[[f32; 2]]>],
         tempo: f32,
     ) {
-        let slots = self.slots.iter().zip(self.dsp.iter_mut());
-        let slots = slots.zip(self.levels.iter_mut()).zip(self.quiet.iter_mut());
-        let has_mods = !self.mods.is_empty();
-        let mut io_silent = is_silent(io);
-        for (n, (((slot, dsp), levels), quiet)) in slots.enumerate() {
-            let Some(base) = slot.as_ref().filter(|e| !e.bypass) else {
-                continue;
-            };
-            let mut modulated = None;
-            if has_mods {
-                for (m, &amount) in self.mods.iter().zip(self.amounts.iter()) {
-                    if let ir::ModRoute {
-                        target: ir::ParamAddr::EffectParam { insert, param },
-                        ..
-                    } = *m
-                        && usize::from(insert) == n
-                    {
-                        param.add_to(modulated.get_or_insert_with(|| base.clone()), amount);
-                    }
-                }
+        if io.is_empty() || self.slots.is_empty() {
+            return;
+        }
+        if self.slots.len() <= 64 {
+            let mut mask = self.active_mask_low();
+            if mask == 0 {
+                return;
             }
-            let e = modulated.as_ref().unwrap_or(base);
-            match (dsp, &e.kind) {
-                (Dsp::Eq(f), _) => {
-                    if io_silent && f.iter().all(filters::Stage::is_silent) {
-                        levels.idle_matrix(effects::matrix(e), io.len());
-                        continue;
-                    }
-                    filters::run(f, io);
-                    io_silent = is_silent(io);
-                }
-                (Dsp::Filter(svf), ir::EffectKind::Filter(f)) => {
-                    svf.retune(filters::shape(f), self.rate);
-                    if io_silent && svf.is_silent() {
-                        levels.idle_matrix(effects::matrix(e), io.len());
-                        continue;
-                    }
-                    svf.process(io);
-                    io_silent = is_silent(io);
-                }
-                // ponytail: retuned once a span; per-sample if a sweep zippers.
-                (Dsp::Bells(eq), ir::EffectKind::Eq(bells)) => {
-                    eq.retune(*bells, self.rate);
-                    if !io_silent || !eq.is_silent() {
-                        eq.process(io);
-                        io_silent = is_silent(io);
-                    } else {
-                        levels.idle_matrix(effects::matrix(e), io.len());
-                        continue;
-                    }
-                }
-                (
-                    Dsp::Bells(eq),
-                    ir::EffectKind::EqPass {
-                        bands,
-                        hp_hz,
-                        lp_hz,
-                    },
-                ) => {
-                    eq.retune_pass(*bands, *hp_hz, *lp_hz, self.rate);
-                    if !io_silent || !eq.is_silent() {
-                        eq.process(io);
-                        io_silent = is_silent(io);
-                    } else {
-                        levels.idle_matrix(effects::matrix(e), io.len());
-                        continue;
-                    }
-                }
-                // The wet path from the input, then the dry level, then the wet at the output gain.
-                (Dsp::Wet(processor, wet), kind) => {
-                    // A script or the tempo may have moved it since the last block.
-                    processor.set(kind, tempo);
-                    let max_chunk = wet.len();
-                    if max_chunk == 0 {
-                        continue;
-                    }
-                    let mut all_out_silent = true;
-                    let mut offset = 0;
-                    while offset < io.len() {
-                        let end = (offset + max_chunk).min(io.len());
-                        let (Some(io_chunk), Some(wet_chunk)) =
-                            (io.get_mut(offset..end), wet.get_mut(..end - offset))
-                        else {
-                            break;
-                        };
-                        let key_chunk = sidechain.and_then(|s| s.get(offset..end));
-                        // Silence in (or an input it cannot hear) and nothing but
-                        // silence stored for longer than it remembers: its state is
-                        // silent, so its clocks move on alone.
-                        let deaf = processor.deaf();
-                        let chunk_silent = io_silent || is_silent(io_chunk);
-                        let key_silent = key_chunk.is_none_or(is_silent);
-                        let still = deaf || (chunk_silent && key_silent);
-                        if still && processor.memory().is_some_and(|m| *quiet >= m) {
-                            processor.idle(wet_chunk);
-                            if deaf {
-                                // The input still passes at the dry level.
-                                wet_chunk.fill([0.0; 2]);
-                                levels.mix(io_chunk, wet_chunk, e.dry, e.output);
-                                if !chunk_silent {
-                                    all_out_silent = false;
-                                }
-                            } else {
-                                levels.idle(e.dry, e.output, io_chunk.len());
-                            }
-                            offset = end;
-                            continue;
-                        }
-                        wet_chunk.copy_from_slice(io_chunk);
-                        if let Some(key) = key_chunk {
-                            processor.process_sidechain(wet_chunk, key);
-                        } else {
-                            processor.process(wet_chunk);
-                        }
-                        // Its state, not only what it let out: a closed filter or
-                        // a zero output may hide a tail still ringing inside.
-                        let settled = processor.written() < SILENT;
-                        let wet_silent = is_silent(wet_chunk);
-                        *quiet = if still && settled && wet_silent {
-                            quiet.saturating_add(io_chunk.len())
-                        } else {
-                            0
-                        };
-                        if !(chunk_silent && wet_silent) {
-                            levels.mix(io_chunk, wet_chunk, e.dry, e.output);
-                            all_out_silent = false;
-                        } else {
-                            levels.idle(e.dry, e.output, io_chunk.len());
-                        }
-                        offset = end;
-                    }
-                    io_silent = all_out_silent;
-                    continue;
-                }
-                (_, ir::EffectKind::Sends(send_levels)) if !io_silent => {
-                    for (tap, &level) in taps.iter_mut().zip(send_levels) {
-                        if level == 0.0 {
-                            continue;
-                        }
-                        for (t, x) in tap.iter_mut().zip(io.iter()) {
-                            t[0] += x[0] * level;
-                            t[1] += x[1] * level;
-                        }
-                    }
-                }
-                _ => {}
+            let mut io_silent = is_silent(io);
+            while mask != 0 {
+                let n = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                io_silent = self.process_slot(n, io, sidechain, taps, tempo, io_silent);
             }
-            if io_silent {
-                levels.idle_matrix(effects::matrix(e), io.len());
-            } else {
-                levels.matrix(io, effects::matrix(e));
+        } else {
+            let mut io_silent = is_silent(io);
+            for n in 0..self.slots.len() {
+                if self
+                    .slots
+                    .get(n)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|e| !e.bypass)
+                {
+                    io_silent = self.process_slot(n, io, sidechain, taps, tempo, io_silent);
+                }
             }
         }
     }
 
+    #[inline]
+    fn process_slot(
+        &mut self,
+        n: usize,
+        io: &mut [[f32; 2]],
+        sidechain: Option<&[[f32; 2]]>,
+        taps: &mut [Box<[[f32; 2]]>],
+        tempo: f32,
+        mut io_silent: bool,
+    ) -> bool {
+        let Some(base) = self.slots.get(n).and_then(Option::as_ref) else {
+            return io_silent;
+        };
+        let mut modulated = None;
+        if self.slot_has_mod(n) {
+            for (m, &amount) in self.mods.iter().zip(self.amounts.iter()) {
+                if let ir::ModRoute {
+                    target: ir::ParamAddr::EffectParam { insert, param },
+                    ..
+                } = *m
+                    && usize::from(insert) == n
+                {
+                    param.add_to(modulated.get_or_insert_with(|| base.clone()), amount);
+                }
+            }
+        }
+        let e = modulated.as_ref().unwrap_or(base);
+        let (Some(dsp), Some(levels), Some(quiet)) = (
+            self.dsp.get_mut(n),
+            self.levels.get_mut(n),
+            self.quiet.get_mut(n),
+        ) else {
+            return io_silent;
+        };
+        match (dsp, &e.kind) {
+            (Dsp::Eq(f), _) => {
+                if io_silent && f.iter().all(filters::Stage::is_silent) {
+                    levels.idle_matrix(effects::matrix(e), io.len());
+                    return true;
+                }
+                filters::run(f, io);
+                io_silent = is_silent(io);
+            }
+            (Dsp::Filter(svf), ir::EffectKind::Filter(f)) => {
+                svf.retune(filters::shape(f), self.rate);
+                if io_silent && svf.is_silent() {
+                    levels.idle_matrix(effects::matrix(e), io.len());
+                    return true;
+                }
+                svf.process(io);
+                io_silent = is_silent(io);
+            }
+            // ponytail: retuned once a span; per-sample if a sweep zippers.
+            (Dsp::Bells(eq), ir::EffectKind::Eq(bells)) => {
+                eq.retune(*bells, self.rate);
+                if !io_silent || !eq.is_silent() {
+                    eq.process(io);
+                    io_silent = is_silent(io);
+                } else {
+                    levels.idle_matrix(effects::matrix(e), io.len());
+                    return true;
+                }
+            }
+            (
+                Dsp::Bells(eq),
+                ir::EffectKind::EqPass {
+                    bands,
+                    hp_hz,
+                    lp_hz,
+                },
+            ) => {
+                eq.retune_pass(*bands, *hp_hz, *lp_hz, self.rate);
+                if !io_silent || !eq.is_silent() {
+                    eq.process(io);
+                    io_silent = is_silent(io);
+                } else {
+                    levels.idle_matrix(effects::matrix(e), io.len());
+                    return true;
+                }
+            }
+            // The wet path from the input, then the dry level, then the wet at the output gain.
+            (Dsp::Wet(processor, wet), kind) => {
+                // A script or the tempo may have moved it since the last block.
+                processor.set(kind, tempo);
+                let max_chunk = wet.len();
+                if max_chunk == 0 {
+                    return io_silent;
+                }
+                let mut all_out_silent = true;
+                let mut offset = 0;
+                while offset < io.len() {
+                    let end = (offset + max_chunk).min(io.len());
+                    let (Some(io_chunk), Some(wet_chunk)) =
+                        (io.get_mut(offset..end), wet.get_mut(..end - offset))
+                    else {
+                        break;
+                    };
+                    let key_chunk = sidechain.and_then(|s| s.get(offset..end));
+                    // Silence in (or an input it cannot hear) and nothing but
+                    // silence stored for longer than it remembers: its state is
+                    // silent, so its clocks move on alone.
+                    let deaf = processor.deaf();
+                    let chunk_silent = io_silent || is_silent(io_chunk);
+                    let key_silent = key_chunk.is_none_or(is_silent);
+                    let still = deaf || (chunk_silent && key_silent);
+                    if still && processor.memory().is_some_and(|m| *quiet >= m) {
+                        processor.idle(wet_chunk);
+                        if deaf {
+                            // The input still passes at the dry level.
+                            wet_chunk.fill([0.0; 2]);
+                            levels.mix(io_chunk, wet_chunk, e.dry, e.output);
+                            if !chunk_silent {
+                                all_out_silent = false;
+                            }
+                        } else {
+                            levels.idle(e.dry, e.output, io_chunk.len());
+                        }
+                        offset = end;
+                        continue;
+                    }
+                    wet_chunk.copy_from_slice(io_chunk);
+                    if let Some(key) = key_chunk {
+                        processor.process_sidechain(wet_chunk, key);
+                    } else {
+                        processor.process(wet_chunk);
+                    }
+                    // Its state, not only what it let out: a closed filter or
+                    // a zero output may hide a tail still ringing inside.
+                    let settled = processor.written() < SILENT;
+                    let wet_silent = is_silent(wet_chunk);
+                    *quiet = if still && settled && wet_silent {
+                        quiet.saturating_add(io_chunk.len())
+                    } else {
+                        0
+                    };
+                    if !(chunk_silent && wet_silent) {
+                        levels.mix(io_chunk, wet_chunk, e.dry, e.output);
+                        all_out_silent = false;
+                    } else {
+                        levels.idle(e.dry, e.output, io_chunk.len());
+                    }
+                    offset = end;
+                }
+                return all_out_silent;
+            }
+            (_, ir::EffectKind::Sends(send_levels)) if !io_silent => {
+                for (tap, &level) in taps.iter_mut().zip(send_levels) {
+                    if level == 0.0 {
+                        continue;
+                    }
+                    kontra_dsp::core::simd::mix_scaled_stereo(tap, io, level, level);
+                }
+            }
+            _ => {}
+        }
+        if io_silent {
+            levels.idle_matrix(effects::matrix(e), io.len());
+        } else {
+            levels.matrix(io, effects::matrix(e));
+        }
+        io_silent
+    }
+
     /// Whether any slot is active (a send slot with nothing in it returns nothing).
+    #[inline]
     pub fn active(&self) -> bool {
-        self.slots.iter().flatten().any(|e| !e.bypass)
+        if self.slots.len() <= 64 {
+            self.active_mask_low() != 0
+        } else {
+            self.slots.iter().flatten().any(|e| !e.bypass)
+        }
     }
 }
 
 /// Below this a span counts as silent: -140 dBFS, so a skipped wet path
 /// stays under -120 dB after a slot's output gain.
 const SILENT: f32 = 1e-7;
+const SILENT_BITS: u32 = SILENT.to_bits();
 
+#[inline]
 fn is_silent(io: &[[f32; 2]]) -> bool {
-    io.iter().flatten().all(|x| x.abs() < SILENT)
+    let (chunks, rem) = io.as_flattened().as_chunks::<8>();
+    for c in chunks {
+        let mut max_bits = 0u32;
+        for &x in c {
+            max_bits = max_bits.max(x.to_bits() & 0x7FFF_FFFF);
+        }
+        if max_bits >= SILENT_BITS {
+            return false;
+        }
+    }
+    rem.iter()
+        .all(|&x| (x.to_bits() & 0x7FFF_FFFF) < SILENT_BITS)
 }
 
 #[cfg(test)]
