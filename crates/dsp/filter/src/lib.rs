@@ -379,6 +379,8 @@ impl Svf {
         if self.state.iter().flatten().flatten().all(|&s| s == 0.0)
             && io.iter().all(|f| f[0] == 0.0 && f[1] == 0.0)
         {
+            self.prev_g = g;
+            self.prev_damping = self.shape.damping;
             return;
         }
         let pass = self.shape.pass;
@@ -1209,6 +1211,59 @@ mod tests {
             });
             let mut batched = scalar.clone();
             let mut max_diff = 0.0f32;
+            fn run_chunks(
+                sf: &mut [Svf; 4],
+                bf: &mut [Svf; 4],
+                sb: &mut [[[f32; 2]; 64]; 4],
+                bb: &mut [[[f32; 2]; 64]; 4],
+                chunks: &[(usize, usize)],
+            ) {
+                for &(start, len) in chunks {
+                    for (f, buf) in sf.iter_mut().zip(sb.iter_mut()) {
+                        f.process(&mut buf[start..start + len]);
+                    }
+                    let [f0, f1, f2, f3] = bf;
+                    let [b0, b1, b2, b3] = bb;
+                    Svf::process_4_full_batch(
+                        [f0, f1, f2, f3],
+                        [
+                            &mut b0[start..start + len],
+                            &mut b1[start..start + len],
+                            &mut b2[start..start + len],
+                            &mut b3[start..start + len],
+                        ],
+                    );
+                }
+            }
+
+            // Change damping while silent, run silence at different block sizes, and
+            // confirm the next audible block matches batch processing and block splits.
+            let next_damping = [0.75f32, 0.55, 1.0];
+            for (sf, bf) in scalar.iter_mut().zip(batched.iter_mut()) {
+                sf.set_damping(next_damping);
+                bf.set_damping(next_damping);
+            }
+            let mut chunked_scalar = scalar.clone();
+            let mut chunked_batched = batched.clone();
+            let mut silent_s = [[[0.0f32; 2]; 64]; 4];
+            let mut silent_b = silent_s;
+            run_chunks(
+                &mut scalar,
+                &mut batched,
+                &mut silent_s,
+                &mut silent_b,
+                &[(0, 64)],
+            );
+            let mut silent_cs = [[[0.0f32; 2]; 64]; 4];
+            let mut silent_cb = silent_cs;
+            run_chunks(
+                &mut chunked_scalar,
+                &mut chunked_batched,
+                &mut silent_cs,
+                &mut silent_cb,
+                &[(0, 1), (1, 15), (16, 48)],
+            );
+
             for block in 0..4usize {
                 if block > 0 {
                     let scale = 1.0 + 0.35 * block as f32;
@@ -1227,12 +1282,47 @@ mod tests {
                     })
                 });
                 let mut b_bufs = s_bufs;
-                for (f, buf) in scalar.iter_mut().zip(s_bufs.iter_mut()) {
-                    f.process(buf);
+                let mut cs_bufs = s_bufs;
+                let mut cb_bufs = s_bufs;
+                run_chunks(
+                    &mut scalar,
+                    &mut batched,
+                    &mut s_bufs,
+                    &mut b_bufs,
+                    &[(0, 64)],
+                );
+                if block == 0 {
+                    run_chunks(
+                        &mut chunked_scalar,
+                        &mut chunked_batched,
+                        &mut cs_bufs,
+                        &mut cb_bufs,
+                        &[(0, 7), (7, 13), (20, 17), (37, 27)],
+                    );
+                    let (mut s_chunk_diff, mut b_chunk_diff) = (0.0f32, 0.0f32);
+                    for v in 0..4 {
+                        for ((s, cs), (b, cb)) in s_bufs[v]
+                            .iter()
+                            .zip(cs_bufs[v].iter())
+                            .zip(b_bufs[v].iter().zip(cb_bufs[v].iter()))
+                        {
+                            s_chunk_diff = s_chunk_diff
+                                .max((s[0] - cs[0]).abs())
+                                .max((s[1] - cs[1]).abs());
+                            b_chunk_diff = b_chunk_diff
+                                .max((b[0] - cb[0]).abs())
+                                .max((b[1] - cb[1]).abs());
+                        }
+                    }
+                    assert!(
+                        s_chunk_diff < 1e-5,
+                        "stages={stages} silent-damping scalar chunk diff {s_chunk_diff:e}"
+                    );
+                    assert!(
+                        b_chunk_diff < 1e-5,
+                        "stages={stages} silent-damping batch chunk diff {b_chunk_diff:e}"
+                    );
                 }
-                let [f0, f1, f2, f3] = &mut batched;
-                let [b0, b1, b2, b3] = &mut b_bufs;
-                Svf::process_4_full_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
                 for v in 0..4 {
                     for (s, b) in s_bufs[v].iter().zip(b_bufs[v].iter()) {
                         assert!(s[0].is_finite() && b[0].is_finite());
