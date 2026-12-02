@@ -4,7 +4,7 @@
 //! and only renders. They share nothing but the protocol's rings and cells,
 //! so no lock is reachable from audio.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -109,6 +109,7 @@ pub struct Part {
     pub mixer: crate::mixer::Mixer,
     pub slot_types: Vec<(ir::RackAt, u8, u16)>,
     pub slot_responses: Vec<(ir::RackAt, u8, String)>,
+    pub load_overrides: BTreeMap<String, String>,
     pub modified: bool,
     pub named: named::Named,
     pub editor_state: crate::edit::PartEditorState,
@@ -665,6 +666,17 @@ impl Rack {
         path: Option<PathBuf>,
         slots: &crate::state::LiveSlots,
     ) -> Result<(), crate::Error> {
+        self.load_built_with_overrides(part, instrument, path, slots, BTreeMap::new())
+    }
+
+    fn load_built_with_overrides(
+        &mut self,
+        part: usize,
+        instrument: ir::Instrument,
+        path: Option<PathBuf>,
+        slots: &crate::state::LiveSlots,
+        overrides: BTreeMap<String, String>,
+    ) -> Result<(), crate::Error> {
         check_part(part)?;
         let built = Self::build_part(
             instrument,
@@ -673,7 +685,52 @@ impl Rack {
             &self.moved,
             self.saves.as_deref(),
         );
-        self.install_built(part, built, path, slots)
+        self.install_built(part, built, path, slots, overrides)
+    }
+
+    /// Re-translates `part` with load-time option `option = value` (G6 `Binding::Rebuild`),
+    /// preserving all mixer edits, effect slots, and stream-store resident samples.
+    ///
+    /// # Errors
+    /// When `part` is out of range, has no source file, or re-translation fails.
+    pub fn rebuild_option(
+        &mut self,
+        part: usize,
+        option: String,
+        value: String,
+    ) -> Result<(), crate::Error> {
+        check_part(part)?;
+        let (path, scripts, slots, mut overrides) = {
+            let Some(p) = self.part(part) else {
+                return Ok(());
+            };
+            let Some(path) = p.path.clone().or_else(|| p.source.clone()) else {
+                return Ok(());
+            };
+            (
+                path,
+                self.saved_scripts(part),
+                p.slots(),
+                p.load_overrides.clone(),
+            )
+        };
+        overrides.insert(option, value);
+        let resolved = crate::relink::resolve(&self.libraries, &path, &[]);
+        let mut instrument = crate::instrument::read_saved_with_options(
+            &resolved,
+            &scripts,
+            &self.known.1,
+            &overrides,
+        )?;
+        for (script, saved) in instrument.scripts.iter_mut().zip(&scripts) {
+            script.saved.clone_from(saved);
+        }
+        instrument.recalled = false;
+        self.load_built_with_overrides(part, instrument, Some(resolved), &slots, overrides)?;
+        if let Some(p) = self.part_mut(part) {
+            p.modified = true;
+        }
+        Ok(())
     }
 
     /// Reads `instrument`'s samples into `store` and compiles its scripts.
@@ -730,6 +787,7 @@ impl Rack {
         built: Built,
         path: Option<PathBuf>,
         edits: &crate::state::LiveSlots,
+        overrides: BTreeMap<String, String>,
     ) -> Result<(), crate::Error> {
         check_part(part)?;
         let Built {
@@ -769,7 +827,12 @@ impl Rack {
         requests::init_tables(&mut engine, &self.store.client());
         let near = source.as_deref().or(path.as_deref());
         let view = crate::view::View::of(&loaded.faces, &loaded.pages, &engine, near)
-            .map(|view| view.with_waves(waves));
+            .map(|view| view.with_waves(waves))
+            .or_else(|| {
+                let preset = near.filter(|p| kontra_format_toontrack::format::is_preset(p))?;
+                let tree = crate::ui::toontrack::interface(preset, &overrides)?;
+                Some(crate::view::View::direct(tree))
+            });
         let sounds = crate::sound::Sounds::new(self.rate, engine.group_sounds());
         let mixer = crate::mixer::Mixer::with_edits(engine.plan(), edits);
         let lua_runtimes = std::mem::take(&mut loaded.lua_runtimes);
@@ -782,6 +845,7 @@ impl Rack {
             mixer,
             slot_types,
             slot_responses,
+            load_overrides: overrides,
             modified: false,
             named: named::Named::default(),
             editor_state: crate::edit::PartEditorState::default(),

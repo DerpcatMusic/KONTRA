@@ -3,7 +3,7 @@ status: draft
 project: kontra
 owner: claude
 created: 2026-12-01
-updated: 2026-12-01
+updated: 2026-12-02
 proof_scope: external-api
 evidence_freshness_days: 180
 ---
@@ -64,14 +64,13 @@ the installed banks. B1 and B3 correct F4; `stream/src/ttpw.rs` follows them.
 | B15 | **Cross-pad chokes, hi-hat and mute groups are data**, written as `group <TYPE> <name> { … }` blocks in the library `GM-padconf` (`SET NAME v` defines `$NAME`, and `TEMPLATE … END` / `USE T args` expand `$1`…). The types are `MUTE`, `BEAT`, `TRANSMUTE`, `BUNDLE`, `COLLECTOR`, `RECEIVER`, `KEEPER`, `RELEASER`, `SENDER`, `MAP` and `DISTRIBUTION`. Every group takes `member <pad or group>` (a group may not join itself), `valuekind n` and `inactive`. Transmute-type keys: `crossfade t` (s, default 0.003), `loss f`, `velloss f`, `time`/`timeix`/`level`, `matchatstart`, `matchphase`, `volvel`, `skipfrontal`. Distribution keys: `transmute`, `startaction`, `transition`, `split`, `ignore0`, `velocity n`, `timelimit t`, `start2`, `blockctrltm`, `skip up\|down`. A `DISTRIBUTION X` also creates the controller pads `XCtrl` and `XTrig`. `MAP` lists `map n` thresholds over a controller pad. In the Avatar data: (a) the hi-hat is `DISTRIBUTION distHats` (tight, closed, open 1–4, open), selected by `MAP hatsCtrlMap` with thresholds `126 120 90 60 30 8` on `hatsCtrl` (CC4 in presets), so it has **seven discrete openness steps**. A change of step while a hit rings transmutes it with a 0.02 s crossfade. (b) The pedal chick (`hatsPL`) releases all ringing hat articulations through `TRANSMUTE hatsPedalizer` (0.02 s). (c) `MUTE mutecrashN { fade 0.18 }` chokes crash N when its muted articulation plays. (d) `TailMute`: aftertouch on a crash relays to a gathered tail pad sourced from the muted take (`loss 0.5`). Presets add `HatsSplash on sens` and `HatsPedalMode` (`hhLibDefault`, `hhEDrum`, `hhLegacy`, `hhNeverTM`). | grammar `[ref]`; group roles from the Avatar `GM-padconf` text |
 | B16 | **Mixer effects (G4).** Slot grammar: `effect <slot> { sidechain "<ch>" effect <type> active 0/1 [presetname s] [linked] [reset] [prog n] <param-index> <value> … }`. Values are **normalised 0–1**. Type `0` is an empty slot, and `6` is an external plugin (`effectFUID`/`effectstring`). Legacy types remap: `1`,`2` → 10, `3` → 28, `4` → 44, `5` → 15. Types 10–44 index a built-in table in order: 10 EQ (10 bands × 13 params), 11 Classic Compressor, 12 Multiband Compressor, 13 Creative Filter, 14 1981 Classic Reverb, 15 Transient (attack, sustain), 16 Punch Exciter 180, 17 Tape Simulator, 18 Bitcrusher, 19 Valve Distortion Box, 20 Plate Reverb, 21 Room Reverb, 22 Hall Reverb, 23 Inverse Reverb, 24 Spring Reverb, 25 Distortion, 26 Filter Delay, 27 Phaser, 28 Frequency Gate, 29 Punch Exciter 361, 30 Tremolo, 31 1981 Classic Echo, 32 Auto-Wah, 33 String Machine Chorus, 34 Limiter Pedal, 35 Chorus, 36 Vibrato, 37 Flanger, 38 Dimension T, 39 Tape Delay, 40 Comp 76, 41 Comp 670, 42 EQ84, 43 Fat Muff, 44 Compressor/Limiter (threshold, ratio, attack, release, makeup, auto-makeup). The table also gives each parameter's index, label, unit class and natural default. | `[ref]`; preset type census: 10 ×1,532, 44 ×375, 15 ×263, 29 ×220, 17 ×174, 11 ×162, 40 ×158, all inside 10–44 |
 | B17 | **Mixer routing.** A channel block is named by its mic (`"<mic>" { … }`) with `pan` (0–1; a stereo pair's halves sit at 0 and 1), `volume` (linear), `phasereverse`, `solo`, `mute`, effect slots (B16), `leakvol`/`nobleed`/`xtrafade` (B13), `route …` and `send n { … }`. `route output n` targets hardware output `n`. `route buss n` targets bus `n`, and buses are numbered after the outputs (target = output count + `n`). `route n` is a raw target, and `track n` sets the channel's own index and its target. Send keys: `active`, `blocked`, `pan`, `volume`, `pre`, `post [fader]`, `visible`. | `[ref]`; Area 33 preset: 72 `route buss`, 60 `route output`, 20 `send` |
-| B18 | **KitLayout grammar** (all values integers unless noted). `Position "<name>" <ix> { Type, Coords x y, StandCoords x y, Angle n, BackgroundZ z, StandZ z, PosColorCorrection r g b, StandColorCorrection r g b, Brightness a b, Opacity n, Drum … }`. `Drum <id> <alt> { Background "<png>", Animation …, AnimationCoords x y, StateAnimCoords x y, PropButtCoords x y, EdgeDetection a b (defaults 220 7), CropSmallImage x0 y0 x1 y1 (corners sorted on read), BackgroundZ, StandZ, StandCoords, Art <pad> { Hilite, GenerateHilite 0/1, GenerateHiliteValue n, HiliteCoords x y, HitAreaCoords x y, Velocity f } }`. `<alt>` numbers the alternative drums for a position (`None -1` = empty). | `[ref]`; Avatar `KitLayout`: 19 positions, 78 drums, `EdgeDetection` first value 116–250 (mostly 220), `Angle` ∈ {1, 2, 3} |
+| B18 | **KitLayout grammar** (all values integers unless noted). `Position "<name>" <ix> { Type, Coords x y, StandCoords x y, Angle n, BackgroundZ z, StandZ z, PosColorCorrection r g b, StandColorCorrection r g b, Brightness a b, Opacity n, Drum … }`. `Drum <id> <alt> { Background "<png>", Animation …, AnimationCoords x y, StateAnimCoords x y, PropButtCoords x y, EdgeDetection a b (defaults 220 7), CropSmallImage x0 y0 x1 y1 (corners sorted on read), BackgroundZ, StandZ, StandCoords, Art <pad> { Hilite, GenerateHilite 0/1, GenerateHiliteValue n, HiliteCoords x y, HitAreaCoords x y, Velocity f } }`. `<alt>` numbers the alternative drums for a position (`None -1` = empty). Resolved drawing laws (empirical against SL-Avatar PNGs and kit render): `Coords x y` is measured from the center of `Background.png` (`+X` right, `+Y` down; drums center on `(cx + x, cy + y)` and `StandCoords sx sy` aligns stand center horizontally at `cx + x + sx` and top edge vertically at `drum_top + sy`); `Angle` (`1..=3`) selects perspective PNG suffix (`1` = `_L45`/`_L`, `2` = `_C`/`_C45`/plain, `3` = `_R45`/`_R`); `EdgeDetection a b` uses alpha threshold `alpha >= a` (excluding soft drop shadows) with contour step `b`. | `[ref]`; Avatar `KitLayout`: 19 positions, 78 drums, `EdgeDetection` first value 116–250 (mostly 220), `Angle` ∈ {1, 2, 3}, 0 unknown keys |
 
 Still open from the binary. Each needs its own trace, so they are not
 claimed here:
 - Run-time meaning of each group type in B15 beyond the data's use: which way `MAP` thresholds compare, hysteresis, and how `HatsPedalMode` gates a step change.
 - `xtrafade` (a per-channel float, data mostly 0, −0.5, −1) and the run-time use of `leakvol`.
 - How B16's normalised 0–1 values map to each unit (the curves live in the effect DSP).
-- KitLayout drawing: the `Coords` origin, what `Angle` selects, and how `EdgeDetection` builds the hit mask.
 - Whether the B11 level statistic is exactly `_intensity`, and the aftertouch threshold for B14.
 
 Readings chosen for these where the translator needs one: plan step 4b.
@@ -253,12 +252,33 @@ measured number.
 6. **G9 and G3 are `mixers.md`** (rack mixer dock, patch mixer, bus
    outputs), shared with Kontakt and UVI. Here: **G4 effect table** only.
    Proof: bypassing the SD reverb send nulls against SD with its reverb off.
-7. **Kit view** in `face/src/toontrack.rs`: positions, Z order, angles,
-   per-drum pictures, highlights, with **G7** and **G8**. Proof: shot vs. a
-   vendor screenshot at the same size; every articulation's hit area plays
-   its note.
-8. **G6 drum swap.** Re-translate on option change. Proof: measured swap time
-   and resident bytes before/after; unchanged hits are not re-read.
+7. **Kit view ✅** in `face/src/toontrack.rs`: positions, Z order, angles,
+   per-drum pictures, highlights, with **G7** and **G8**.
+   Implemented via `format/toontrack/src/layout.rs` (`KitLayout` parser and
+   `GraphicsIndex` `Angle` 1–3 resolver), `face/src/toontrack.rs` → generic
+   `kontra_ui_model::Interface` (`Source::Kit`), generic **G7**
+   (`Binding::Note { key, velocity: VelocityFrom }`) and **G8**
+   (`HitShape::Alpha { threshold }`, `Role::Highlight`, `highlight_boost`) in
+   `ui-model` / `ui-pictures` / `ui-view` / `ui` (no Toontrack branch in the
+   renderer, axiom A3). Proof: `ui/tests/kit_view.rs` verifies solid alpha hit,
+   shadow fall-through, center vs. rim velocity scaling, hover highlight pixel
+   diff, and right-click context swap menu; `face/src/toontrack.rs` verifies
+   every loaded SL-Avatar pad maps to a sounding zone; headless `app_shot`
+   renders inspected at `940×600`, `1180×780`, and `2124×1404` (~0.99 ms/frame;
+   hover highlight and swap popup verified visually).
+8. **G6 drum swap ✅.** Re-translate on option change (`Binding::Rebuild { option, value }`,
+   `LoadOptions::overrides`, `SavedPart::load_overrides`, `Rack::rebuild_option`,
+   and per-library config/bank-head cache in `format/toontrack/src/format.rs`).
+   Preserves mixer edits (`slots()`, bus levels/pan/mute) and refreshes the kit
+   view; alternatives listed per position from `uberconf` and `instrumentgroups`
+   (accessible via the bottom swap tray or right-clicking any drum). Proof:
+   `host/tests/toontrack_kit.rs` proves unchanged samples stay resident in
+   `kontra_stream::Store` (0 pinned bytes read on unchanged rebuild) and mixer
+   edits + `SavedPart` overrides survive swap. Measured on SL-Avatar
+   `EZDrummer.s20` (`--release`): initial load `1351.0 ms` (`2096.9 MiB`),
+   Snare swap `14ROG → 14LBB1` `438.2 ms` (`286.0 MiB`, 86.4% resident),
+   second swap `14LBB1 → 14SLL` `607.0 ms` (`343.3 MiB`, 83.6% resident);
+   sub-second without a partial-swap path (axiom A4).
 9. **G1 pressure choke.**
 10. **Library scan.** `crates/app/library` discovers SDX folders (`Name` +
    `Sounds/*.obw`) and offers their `.s20`/`.sd3p` kits.
@@ -295,7 +315,10 @@ measured number.
 | Avatar kits load (step 4) | Validator/Runtime | linux-x86_64 | `cargo run --release -p kontra-format-toontrack --example kit -- SL-Avatar/SampleProjs/*.s20` | Exit 0 (18/18 kits, every pad lockstep and tiled) | PASS (2026-12-01, linux-x86_64, ccce873181) |
 | Library scan (step 10) | Compile/ABI | linux-x86_64 | `build-slot cargo nextest run -p kontra-library` | Exit 0; an SDX folder is a Toontrack library offering its kits | PASS (2026-12-01, linux-x86_64, ec54d544c9) |
 | Playback laws (step 4b) | Compile/ABI | linux-x86_64 | `matari fast kontra -p kontra-format-toontrack` (`KONTRA_TOONTRACK_REQUIRE=1 KONTRA_TOONTRACK_PATH=<SDX root>` for the library test) | Exit 0; laws, fx and translator tests pass, SL-Avatar law test runs | PASS (2026-12-01, linux-x86_64, 49/49) |
-| Translator, kit UI, mixer (steps 5–9) | Validator/Runtime | linux-x86_64 | per step, named in the Plan | Per step | PENDING |
+| Kit view & alpha/note primitives (step 7, G7/G8) | Compile/ABI | linux-x86_64 | `matari fast kontra -p kontra-ui-model -p kontra-face -p kontra-ui-pictures -p kontra-ui-view -p kontra-ui` | Exit 0; `KitLayout` parse, alpha hit/shadow fall-through, velocity scaling, hover highlight, right-click menu, SL-Avatar pad→zone mapping pass | PASS (2026-12-02, linux-x86_64) |
+| Kit view visual shots (step 7) | Validator/Runtime | linux-x86_64 | `KONTRA_SHOT_KIT=<SL-Avatar>/SampleProjs/EZDrummer.s20 KONTRA_SHOT_KIT_ONLY=1 build-slot cargo run --release -p kontra-ui --example app_shot -- /tmp/kontra-kit-shots` | `940×600`, `1180×780`, `2124×1404` kit, hover, and swap shots inspected; aligned stands/drums, no clipping, ~0.99 ms/frame | PASS (2026-12-02, linux-x86_64) |
+| Drum swap & store reuse (step 8, G6) | Validator/Runtime | linux-x86_64 | `build-slot cargo test --release -p kontra-host --test toontrack_kit -- --nocapture` | Exit 0; unchanged samples stay resident (0 B on no-op, 286/343 MiB vs 2097 MiB on SL-Avatar swaps in 438–607 ms), mixer edits & `SavedPart` survive | PASS (2026-12-02, linux-x86_64) |
+| Oracle parity, effect null & pressure choke (steps 5, 6, 9) | Validator/Runtime | linux-x86_64 | per step, named in the Plan | Per step | PENDING |
 | Full PR verification gate | Validator/Runtime | linux-x86_64 | `matari check origin/main --project kontra` | fmt, tests, clippy, ratchets green | PENDING |
 
 ## Unverified Boundaries & Promotion Gate

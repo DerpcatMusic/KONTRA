@@ -1,0 +1,616 @@
+//! Adaptive tests for generic kit-view primitives:
+//! - G8 (`HitShape::Alpha`): solid pixels hit, transparent/shadow pixels fall through
+//! - G7 (`Binding::Note` + `VelocityFrom`): click position determines MIDI velocity
+//! - G6 (`Binding::Rebuild` + `context_menu`): right-click opens swap menu, selection emits Rebuild
+//! - Hover/hit highlights: hovering solid pixels changes rendered pixels; hovering shadow does not
+
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use kontra_ui::input::{self, Gesture, Set};
+use kontra_ui::{Pictures, ui, view};
+use kontra_ui_model::{
+    self as model, Asset, AssetKind, AssetRef, Binding, HitShape, ImageMeta, ImageUse, Interface,
+    Kind, MenuItem, Page, PageRef, Rect, Role, Size, Source, StripMode, Value, VelocityFrom,
+    Widget, WidgetRef, ZOrder,
+};
+use morf::prelude::{Button, Buttons, Input, Point, PointerInput};
+
+fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(rgba).unwrap();
+    }
+    out
+}
+
+/// Generates a square PNG containing a solid inner disc (alpha = 255), a
+/// semi-transparent drop shadow ring (alpha = 120), and transparent corners (alpha = 0).
+fn disc_png(size: u32, solid_r: f64, shadow_r: f64, rgb: [u8; 3]) -> Vec<u8> {
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let c = (f64::from(size) - 1.0) / 2.0;
+    for y in 0..size {
+        for x in 0..size {
+            let d = (f64::from(x) - c).hypot(f64::from(y) - c);
+            let idx = ((y * size + x) * 4) as usize;
+            if d <= solid_r {
+                rgba[idx..idx + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            } else if d <= shadow_r {
+                rgba[idx..idx + 4].copy_from_slice(&[0, 0, 0, 120]);
+            }
+        }
+    }
+    encode_png(size, size, &rgba)
+}
+
+fn solid_png(size: u32, rgb: [u8; 3], alpha: u8) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+    for _ in 0..(size * size) {
+        rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], alpha]);
+    }
+    encode_png(size, size, &rgba)
+}
+
+/// Builds a two-drum kit interface where `front` (disc with drop shadow, z = 200)
+/// overlaps `back` (solid square, z = 100), plus a swap menu linked to `front`.
+fn overlapping_kit() -> (Interface, Pictures) {
+    let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+    // Front drum: 100x100, solid disc radius 30 (alpha 255), shadow radius 45 (alpha 120), corners alpha 0.
+    files.insert(
+        "front.png".into(),
+        disc_png(100, 30.0, 45.0, [180, 140, 80]),
+    );
+    // Back drum: 100x100, fully opaque (alpha 255).
+    files.insert("back.png".into(), solid_png(100, [60, 90, 160], 255));
+    // Highlight overlay for front drum: 40x40 white glow.
+    files.insert("front_hi.png".into(), solid_png(40, [255, 255, 255], 200));
+
+    let files = Arc::new(files);
+    let read_files = Arc::clone(&files);
+    let pictures = Pictures::new(Box::new(move |p: &str| read_files.get(p).cloned()));
+
+    let asset = |path: &str, w: u32, h: u32| Asset {
+        path: path.into(),
+        kind: AssetKind::Image(ImageMeta {
+            frames: 1,
+            size: Some(Size {
+                width: f64::from(w),
+                height: f64::from(h),
+            }),
+            ..ImageMeta::default()
+        }),
+    };
+
+    let page = PageRef(0);
+    // Widget 0: back drum at (20, 20, 100, 100), z = 100, note 45.
+    let mut back = Widget::new(
+        "drum_back",
+        page,
+        Rect::new(20, 20, 100, 100),
+        Kind::Button { momentary: true },
+    );
+    back.z = 100;
+    back.hide.background = true;
+    back.hide.title = true;
+    back.highlight_boost = 48;
+    back.images.push(
+        ImageUse::new(AssetRef(1), Role::Background)
+            .with_hit_shape(HitShape::Alpha { threshold: 220 }),
+    );
+    back.binding = Binding::Note {
+        key: 45,
+        velocity: VelocityFrom::Center,
+    };
+
+    // Widget 1: front drum at (60, 20, 100, 100), z = 200, note 38.
+    // Overlaps `back` horizontally over x in [60, 120).
+    // Front's center is at (110, 70); at (68, 70), distance from center is 42 (shadow alpha 120 < 220)
+    // and inside `back` ([20, 120) x [20, 120))!
+    // At (156, 24), distance from center is ~65 (corner alpha 0) and outside `back`!
+    let mut front = Widget::new(
+        "drum_front",
+        page,
+        Rect::new(60, 20, 100, 100),
+        Kind::Button { momentary: true },
+    );
+    front.z = 200;
+    front.hide.background = true;
+    front.hide.title = true;
+    front.images.push(
+        ImageUse::new(AssetRef(0), Role::Background)
+            .with_hit_shape(HitShape::Alpha { threshold: 220 }),
+    );
+    front.images.push(ImageUse {
+        asset: AssetRef(2),
+        role: Role::Highlight,
+        frame: Some(0),
+        part: 0,
+        inset: [30.0, 30.0],
+        strip_mode: StripMode::Fixed(0),
+        hit_shape: HitShape::Rect,
+    });
+    front.binding = Binding::Note {
+        key: 38,
+        velocity: VelocityFrom::Center,
+    };
+    front.context_menu = Some(WidgetRef(2));
+
+    // Widget 2: swap menu at (20, 140, 120, 24), z = 1000.
+    let mut menu = Widget::new(
+        "swap_front",
+        page,
+        Rect::new(20, 140, 120, 24),
+        Kind::Menu {
+            items: vec![
+                MenuItem {
+                    text: "Snare One".into(),
+                    value: 0,
+                    visible: true,
+                },
+                MenuItem {
+                    text: "Snare Two".into(),
+                    value: 1,
+                    visible: true,
+                },
+            ],
+        },
+    );
+    menu.z = 1000;
+    menu.initial_value = 0.0;
+    menu.value = Some(Value::Integer(0));
+    menu.binding = Binding::Rebuild {
+        option: "drum.Snare".into(),
+        value: "S1".into(),
+    };
+    menu.rebuild_values = vec!["S1".into(), "S2".into()];
+
+    let tree = Interface {
+        source: Source::Kit,
+        performance: true,
+        z_order: ZOrder::Global,
+        pages: vec![Page {
+            name: "Kit".into(),
+            size: Size {
+                width: 240.0,
+                height: 200.0,
+            },
+            ..Page::default()
+        }],
+        widgets: vec![back, front, menu],
+        assets: vec![
+            asset("front.png", 100, 100),
+            asset("back.png", 100, 100),
+            asset("front_hi.png", 40, 40),
+        ],
+        ..Interface::default()
+    };
+    tree.validate().unwrap();
+    (tree, pictures)
+}
+
+fn step_frame(
+    morf_ui: &mut morf::prelude::Ui,
+    tree: &mut Interface,
+    pics: &mut Pictures,
+    g: &mut Gesture,
+    pos: Option<Point>,
+    buttons: Buttons,
+) -> Vec<input::Edit> {
+    pics.poll();
+    let (edits, popup) =
+        input::read_with_pictures(morf_ui, 0, tree, PageRef(0), 1.0, Some(pics), g);
+    input::apply(tree, &edits);
+    let flashed = g.active_flash(morf_ui.time());
+    let (page, _) = view::page_as_flashed(
+        morf_ui,
+        0,
+        tree,
+        PageRef(0),
+        pics,
+        (1.0, &[]),
+        model::Presentation::Original,
+        flashed,
+    );
+    let root = match popup {
+        Some(m) => morf::prelude::stack![page, m],
+        None => page,
+    };
+    let input = Input {
+        pointer: PointerInput {
+            pos,
+            buttons,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    morf_ui
+        .frame(
+            root,
+            Some(morf::prelude::Size::new(240.0, 200.0)),
+            input,
+            1.0 / 60.0,
+        )
+        .unwrap();
+    edits
+}
+
+fn decode_all(
+    morf_ui: &mut morf::prelude::Ui,
+    tree: &mut Interface,
+    pics: &mut Pictures,
+    g: &mut Gesture,
+) {
+    for _ in 0..80 {
+        step_frame(morf_ui, tree, pics, g, None, Buttons::default());
+        if pics.pending() == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(pics.pending(), 0, "all test pictures decoded");
+}
+
+#[test]
+fn alpha_hit_shape_hits_solid_disc_falls_through_shadow_and_scales_velocity() {
+    let (mut tree, mut pics) = overlapping_kit();
+    let mut morf_ui = ui();
+    let mut g = Gesture::default();
+    decode_all(&mut morf_ui, &mut tree, &mut pics, &mut g);
+
+    // 1. Click transparent corner of front drum over empty space (156, 24): misses both.
+    let miss = Point::new(156.0, 24.0);
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(miss),
+        Buttons::default(),
+    );
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(miss),
+        Buttons::PRIMARY,
+    );
+    let edits = step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(miss),
+        Buttons::default(),
+    );
+    assert!(
+        edits
+            .iter()
+            .all(|e| !matches!(e.to, Set::Note { on: true, .. })),
+        "transparent corner outside alpha mask must miss: {edits:?}"
+    );
+
+    // 2. Click inside front's drop shadow (alpha 120 < 220) where it overlaps back (68, 70):
+    //    falls through front's shadow and hits back (note 45).
+    let shadow = Point::new(68.0, 70.0);
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(shadow),
+        Buttons::default(),
+    );
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(shadow),
+        Buttons::PRIMARY,
+    );
+    let edits = step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(shadow),
+        Buttons::PRIMARY,
+    );
+    let back_hit = edits.iter().find_map(|e| match e.to {
+        Set::Note {
+            key,
+            velocity,
+            on: true,
+        } => Some((key, velocity)),
+        _ => None,
+    });
+    assert_eq!(
+        back_hit.map(|(k, _)| k),
+        Some(45),
+        "shadow pixel must fall through to back drum"
+    );
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(shadow),
+        Buttons::default(),
+    );
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(shadow),
+        Buttons::default(),
+    );
+
+    // 3. Click dead center of front drum (110, 70): hits front (note 38) at maximum velocity (127).
+    let center = Point::new(110.0, 70.0);
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(center),
+        Buttons::default(),
+    );
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(center),
+        Buttons::PRIMARY,
+    );
+    let edits = step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(center),
+        Buttons::PRIMARY,
+    );
+    let (center_key, center_vel) = edits
+        .iter()
+        .find_map(|e| match e.to {
+            Set::Note {
+                key,
+                velocity,
+                on: true,
+            } => Some((key, velocity)),
+            _ => None,
+        })
+        .expect("center click must trigger NoteOn");
+    assert_eq!(center_key, 38);
+    assert_eq!(center_vel, 127);
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(center),
+        Buttons::default(),
+    );
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(center),
+        Buttons::default(),
+    );
+
+    // 4. Click near the solid rim of front drum (136, 70, radius 26 <= 30):
+    //    hits front (note 38) with strictly lower velocity than center.
+    let rim = Point::new(136.0, 70.0);
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(rim),
+        Buttons::default(),
+    );
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(rim),
+        Buttons::PRIMARY,
+    );
+    let edits = step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(rim),
+        Buttons::PRIMARY,
+    );
+    let (rim_key, rim_vel) = edits
+        .iter()
+        .find_map(|e| match e.to {
+            Set::Note {
+                key,
+                velocity,
+                on: true,
+            } => Some((key, velocity)),
+            _ => None,
+        })
+        .expect("solid rim click must trigger NoteOn");
+    assert_eq!(rim_key, 38);
+    assert!(
+        rim_vel < center_vel && rim_vel >= 1,
+        "rim velocity ({rim_vel}) must be softer than center ({center_vel})"
+    );
+}
+
+#[test]
+fn right_click_opens_context_swap_menu_and_selection_emits_rebuild() {
+    let (mut tree, mut pics) = overlapping_kit();
+    let mut morf_ui = ui();
+    let mut g = Gesture::default();
+    decode_all(&mut morf_ui, &mut tree, &mut pics, &mut g);
+
+    // Right-click center of front drum -> opens linked swap menu (widget 2).
+    let center = Point::new(110.0, 70.0);
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(center),
+        Buttons::default(),
+    );
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(center),
+        Buttons::default().set(Button::Secondary, true),
+    );
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(center),
+        Buttons::default(),
+    );
+    assert_eq!(
+        g.menu,
+        Some(2),
+        "right-click must open linked context swap menu"
+    );
+
+    // Render popup so item surface exists, then click item 1 ("Snare Two" -> "S2").
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(center),
+        Buttons::default(),
+    );
+    let item_id = format!("{}-popup/1", view::surface(0, 2));
+    let item_center = morf_ui
+        .scene()
+        .and_then(|s| s.surface(&item_id))
+        .map(|s| {
+            Point::new(
+                s.frame.x + s.frame.size.width / 2.0,
+                s.frame.y + s.frame.size.height / 2.0,
+            )
+        })
+        .expect("swap menu popup item 1 must be laid out");
+
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(item_center),
+        Buttons::default(),
+    );
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(item_center),
+        Buttons::PRIMARY,
+    );
+    let mut edits = step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(item_center),
+        Buttons::default(),
+    );
+    edits.extend(step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(item_center),
+        Buttons::default(),
+    ));
+
+    assert!(
+        edits.iter().any(|e| matches!(
+            &e.to,
+            Set::Rebuild { option, value } if option == "drum.Snare" && value == "S2"
+        )),
+        "picking item 1 must emit Set::Rebuild(drum.Snare, S2): {edits:?}"
+    );
+    assert_eq!(tree.widgets[2].value, Some(Value::Integer(1)));
+}
+
+#[test]
+fn hovering_solid_drum_renders_highlight_overlay() {
+    let (mut tree, mut pics) = overlapping_kit();
+    let mut morf_ui = ui();
+    let mut g = Gesture::default();
+    decode_all(&mut morf_ui, &mut tree, &mut pics, &mut g);
+
+    let raster = |u: &morf::prelude::Ui| {
+        morf_headless::Raster::new(240, 200)
+            .draw(u.scene().unwrap(), 1.0)
+            .unwrap()
+    };
+
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        None,
+        Buttons::default(),
+    );
+    let idle = raster(&morf_ui);
+
+    // Hover solid center of front drum -> highlight overlay renders.
+    let center = Point::new(110.0, 70.0);
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(center),
+        Buttons::default(),
+    );
+    decode_all(&mut morf_ui, &mut tree, &mut pics, &mut g);
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(center),
+        Buttons::default(),
+    );
+    step_frame(
+        &mut morf_ui,
+        &mut tree,
+        &mut pics,
+        &mut g,
+        Some(center),
+        Buttons::default(),
+    );
+    let hovered = raster(&morf_ui);
+
+    assert_ne!(
+        idle, hovered,
+        "hovering solid drum must visibly render highlight"
+    );
+}

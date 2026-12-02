@@ -188,6 +188,7 @@ fn recall(path: PathBuf) -> Result<String, String> {
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
         mixer: Vec::new(),
+        load_overrides: Default::default(),
         preset: None,
         modified: false,
     }]);
@@ -334,6 +335,7 @@ fn auto_align_reports_the_latest_part_and_holds_the_other() {
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
         mixer: Vec::new(),
+        load_overrides: Default::default(),
         preset: None,
         modified: false,
     };
@@ -420,6 +422,7 @@ fn a_library_control_moved_in_the_editor_reaches_its_script_and_shows() {
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
         mixer: Vec::new(),
+        load_overrides: Default::default(),
         preset: None,
         modified: false,
     }]);
@@ -1016,6 +1019,7 @@ fn shreddage_eq() -> Option<(KontraParams, Dsp, f32)> {
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
         mixer: Vec::new(),
+        load_overrides: Default::default(),
         preset: None,
         modified: false,
     }]);
@@ -1245,6 +1249,7 @@ fn the_same_state_restored_again_loads_nothing_twice() {
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
         mixer: Vec::new(),
+        load_overrides: Default::default(),
         preset: None,
         modified: false,
     }]);
@@ -1357,6 +1362,7 @@ fn uvi_knob_moves_the_sound_and_survives_reload(program: &str, knob: &str, to: f
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
         mixer: Vec::new(),
+        load_overrides: Default::default(),
         preset: None,
         modified: false,
     };
@@ -1510,6 +1516,7 @@ fn a_script_timer_runs_with_the_transport_stopped_and_no_block_stalls() {
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
         mixer: Vec::new(),
+        load_overrides: Default::default(),
         preset: None,
         modified: false,
     }]);
@@ -1619,6 +1626,7 @@ fn one_part(path: &Path) -> String {
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
         mixer: Vec::new(),
+        load_overrides: Default::default(),
         preset: None,
         modified: false,
     }])
@@ -1709,6 +1717,7 @@ fn a_snapshot_recalls_its_effects_without_holding_the_rack() {
             slot_types: Vec::new(),
             slot_responses: Vec::new(),
             mixer: Vec::new(),
+            load_overrides: Default::default(),
             preset: None,
             modified: false,
         }]);
@@ -1854,6 +1863,7 @@ fn conflux_edit_tab_switches_the_page() {
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
         mixer: Vec::new(),
+        load_overrides: Default::default(),
         preset: None,
         modified: false,
     }]);
@@ -1958,6 +1968,7 @@ fn a_panic_in_the_render_is_one_silent_block_and_the_next_plays() {
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
         mixer: Vec::new(),
+        load_overrides: Default::default(),
         preset: None,
         modified: false,
     }]);
@@ -2021,6 +2032,7 @@ fn a_host_macro_learns_a_touched_control_and_drives_it() {
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
         mixer: Vec::new(),
+        load_overrides: Default::default(),
         preset: None,
         modified: false,
     }]);
@@ -2172,6 +2184,7 @@ fn dc_part(params: &KontraParams, source: &str) -> (kontra_stream::Store, String
         view: None,
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
+        load_overrides: Default::default(),
         modified: false,
         named: Default::default(),
         sounds: Default::default(),
@@ -2346,6 +2359,7 @@ fn a_project_with_a_kontakt_and_a_uvi_part_reopens_as_it_was_saved() {
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
         mixer: Vec::new(),
+        load_overrides: Default::default(),
         preset,
         modified: false,
     };

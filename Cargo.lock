@@ -1829,6 +1829,7 @@ version = "0.0.0"
 dependencies = [
  "kontra-engine",
  "kontra-format-kontakt",
+ "kontra-format-toontrack",
  "kontra-format-uvi",
  "kontra-ksp",
  "kontra-lua",
@@ -2178,6 +2179,7 @@ dependencies = [
 name = "kontra-ui"
 version = "0.0.0"
 dependencies = [
+ "kontra-face",
  "kontra-protocol",
  "kontra-ui-model",
  "kontra-ui-pictures",

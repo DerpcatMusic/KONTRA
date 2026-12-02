@@ -29,6 +29,7 @@ fn part(path: PathBuf) -> SavedPart {
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
         mixer: Vec::new(),
+        load_overrides: Default::default(),
         preset: None,
         modified: false,
     }

@@ -2,6 +2,16 @@ use std::collections::hash_map::Entry;
 
 use super::*;
 
+/// How pointer hit-testing tests a widget that draws an image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HitShape {
+    /// The widget's bounding rectangle.
+    #[default]
+    Rect,
+    /// Pixels whose image alpha is at least `threshold` (`0..=255`).
+    Alpha { threshold: u8 },
+}
+
 /// A bitmap a widget is drawn with, and what it is for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImageUse {
@@ -15,6 +25,8 @@ pub struct ImageUse {
     pub inset: [f32; 2],
     /// How this image selects its active strip frame.
     pub strip_mode: StripMode,
+    /// Pointer hit shape for this image (default: bounding rectangle).
+    pub hit_shape: HitShape,
 }
 
 impl ImageUse {
@@ -26,7 +38,15 @@ impl ImageUse {
             part: 0,
             inset: [0.0, 0.0],
             strip_mode: StripMode::Value,
+            hit_shape: HitShape::Rect,
         }
+    }
+
+    /// Returns this image use with an explicit pointer hit shape.
+    #[must_use]
+    pub const fn with_hit_shape(mut self, hit_shape: HitShape) -> Self {
+        self.hit_shape = hit_shape;
+        self
     }
 }
 
@@ -42,12 +62,14 @@ pub enum Role {
     Pressed,
     Hover,
     HoverPressed,
+    /// Overlay drawn on top of the widget's artwork while hovered or pressed.
+    Highlight,
 }
 
 impl Role {
     /// Whether vector controls replace this image.
     pub fn replaced_by_vector(self) -> bool {
-        !matches!(self, Self::Background)
+        !matches!(self, Self::Background | Self::Highlight)
     }
 }
 
@@ -330,6 +352,46 @@ pub fn menu_hierarchy(items: &[MenuItem]) -> Result<Vec<MenuNode>, MenuHierarchy
         .collect())
 }
 
+/// How a click inside a note trigger derives its MIDI velocity (`1..=127`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VelocityFrom {
+    /// Fixed MIDI velocity (clamped to `1..=127`).
+    Fixed(u8),
+    /// Radial distance from the widget center (center = loudest, rim = softer).
+    #[default]
+    Center,
+    /// Vertical position inside the widget (bottom = loudest, top = softest).
+    Vertical,
+    /// Horizontal position inside the widget (right = loudest, left = softest).
+    Horizontal,
+}
+
+impl VelocityFrom {
+    /// Maps normalized widget-local coordinates `(u, v)` in `0.0..=1.0` to a MIDI velocity `1..=127`.
+    #[must_use]
+    pub fn velocity(self, u: f64, v: f64) -> u8 {
+        let u = if u.is_finite() {
+            u.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let v = if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        match self {
+            Self::Fixed(vel) => vel.clamp(1, 127),
+            Self::Center => {
+                let r = ((u - 0.5).hypot(v - 0.5) * 2.0).clamp(0.0, 1.0);
+                (127.0 - r * 100.0).round().clamp(1.0, 127.0) as u8
+            }
+            Self::Vertical => (1.0 + v * 126.0).round().clamp(1.0, 127.0) as u8,
+            Self::Horizontal => (1.0 + u * 126.0).round().clamp(1.0, 127.0) as u8,
+        }
+    }
+}
+
 /// What a widget shows and edits.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Binding {
@@ -344,6 +406,16 @@ pub enum Binding {
     Meter {
         bus: Option<u32>,
         channel: u8,
+    },
+    /// Triggers a MIDI note with velocity derived from click position.
+    Note {
+        key: u8,
+        velocity: VelocityFrom,
+    },
+    /// Sets a load-time translator option and rebuilds the instrument.
+    Rebuild {
+        option: String,
+        value: String,
     },
 }
 

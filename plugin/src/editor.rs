@@ -1200,6 +1200,10 @@ pub fn apply(rack: &mut Rack, edit: Edit) {
             ref items,
             ..
         } => return rack.control_drop(slot, widget, (drop, over), items),
+        Action::Rebuild { option, value, .. } => {
+            let _ = rack.rebuild_option(slot, option, value);
+            return;
+        }
         Action::Sound {
             group,
             param,
@@ -1281,6 +1285,7 @@ fn part_of(action: &Action) -> Option<usize> {
         | Action::Control { part: n, .. }
         | Action::ControlText { part: n, .. }
         | Action::ControlDrop { part: n, .. }
+        | Action::Rebuild { part: n, .. }
         | Action::Sound { part: n, .. } => Some(n),
         _ => None,
     }
@@ -1957,6 +1962,29 @@ fn played(action: &Action) -> Option<Event> {
             tune: 0.0,
         },
         Action::Note(key, false) => Event::NoteOff(HostPattern {
+            port: i32::from(EDITOR_PORT),
+            channel: 0,
+            key: i32::from(key),
+            id: -1,
+            clap: false,
+        }),
+        Action::PartNote {
+            key,
+            velocity,
+            on: true,
+            ..
+        } => Event::NoteOn {
+            note: HostNote {
+                port: EDITOR_PORT,
+                channel: 0,
+                key,
+                id: -1,
+                clap: false,
+            },
+            velocity: f64::from(velocity.clamp(1, 127)) / 127.0,
+            tune: 0.0,
+        },
+        Action::PartNote { key, on: false, .. } => Event::NoteOff(HostPattern {
             port: i32::from(EDITOR_PORT),
             channel: 0,
             key: i32::from(key),

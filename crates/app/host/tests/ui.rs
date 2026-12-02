@@ -665,6 +665,7 @@ fn binding_param_knob_drives_engine_directly_without_script_vm() {
         mixer: Default::default(),
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
+        load_overrides: Default::default(),
         modified: false,
         named: Default::default(),
     };

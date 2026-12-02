@@ -2,6 +2,7 @@
 //! struct. A reload loads each part's instrument again and puts back how it
 //! sat in the rack. No v1 or v2 compatibility.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -70,6 +71,9 @@ pub struct SavedPart {
     /// The player's mixer edits ([`MixerEdit`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mixer: Vec<MixerEdit>,
+    /// Format-defined load-time options (`Binding::Rebuild`), e.g. swapped drums.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub load_overrides: BTreeMap<String, String>,
     /// The preset it plays (the player's, or an instrument's snapshot),
     /// only to name it: a file that is gone leaves the part its base
     /// instrument, changed.
@@ -98,6 +102,7 @@ impl SavedPart {
             slot_types: Vec::new(),
             slot_responses: Vec::new(),
             mixer: Vec::new(),
+            load_overrides: BTreeMap::new(),
             preset: None,
             modified: false,
         }
@@ -340,6 +345,7 @@ impl Rack {
                     slot_types: saved_slots(&p.slots()).0,
                     slot_responses: saved_slots(&p.slots()).1,
                     mixer: p.mixer.edits().to_vec(),
+                    load_overrides: p.load_overrides.clone(),
                     modified: p.modified,
                 })
             })

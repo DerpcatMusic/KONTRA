@@ -74,6 +74,7 @@ fn part(name: &str) -> Part {
         view: None,
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
+        load_overrides: Default::default(),
         modified: false,
         named: Default::default(),
         sounds: Default::default(),

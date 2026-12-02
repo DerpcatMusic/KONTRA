@@ -1,7 +1,7 @@
 //! Loading an instrument file into a plan the engine plays: the format reads
 //! it into the IR, prepare loads its samples, its script is compiled.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -99,13 +99,22 @@ pub fn read_saved(
     saved: &[Vec<String>],
     known: &[PathBuf],
 ) -> Result<ir::Instrument, Error> {
+    read_saved_with_options(path, saved, known, &BTreeMap::new())
+}
+
+pub fn read_saved_with_options(
+    path: &Path,
+    saved: &[Vec<String>],
+    known: &[PathBuf],
+    overrides: &BTreeMap<String, String>,
+) -> Result<ir::Instrument, Error> {
     if let Some(user) = crate::presets::read(path) {
         let saved = if saved.is_empty() {
             &user.scripts
         } else {
             saved
         };
-        let mut out = read_saved(&user.base, saved, known)?;
+        let mut out = read_saved_with_options(&user.base, saved, known, overrides)?;
         for (script, saved) in out.scripts.iter_mut().zip(saved) {
             script.saved.clone_from(saved);
         }
@@ -114,13 +123,13 @@ pub fn read_saved(
         }
         return Ok(out);
     }
-    let Some(key) = read_key(path, saved, known) else {
-        return read_file(path, saved, known);
+    let Some(key) = read_key_with_options(path, saved, known, overrides) else {
+        return read_file(path, saved, known, overrides);
     };
     if let Some(hit) = recalled(&key) {
         return Ok(hit);
     }
-    let out = read_file(path, saved, known)?;
+    let out = read_file(path, saved, known, overrides)?;
     remember(key, &out);
     Ok(out)
 }
@@ -131,6 +140,7 @@ pub(crate) type ReadKey = (
     u64,
     Vec<Vec<String>>,
     Vec<PathBuf>,
+    BTreeMap<String, String>,
     u64,
 );
 
@@ -143,6 +153,15 @@ pub fn reads_translated() -> u64 {
 }
 
 pub(crate) fn read_key(path: &Path, saved: &[Vec<String>], known: &[PathBuf]) -> Option<ReadKey> {
+    read_key_with_options(path, saved, known, &BTreeMap::new())
+}
+
+pub(crate) fn read_key_with_options(
+    path: &Path,
+    saved: &[Vec<String>],
+    known: &[PathBuf],
+    overrides: &BTreeMap<String, String>,
+) -> Option<ReadKey> {
     let meta = path.ancestors().find_map(|p| std::fs::metadata(p).ok())?;
     Some((
         path.to_owned(),
@@ -150,6 +169,7 @@ pub(crate) fn read_key(path: &Path, saved: &[Vec<String>], known: &[PathBuf]) ->
         meta.len(),
         saved.to_vec(),
         known.to_vec(),
+        overrides.clone(),
         kontra_format::moved_generation(),
     ))
 }
@@ -167,6 +187,7 @@ fn read_file(
     path: &Path,
     saved: &[Vec<String>],
     known: &[PathBuf],
+    overrides: &BTreeMap<String, String>,
 ) -> Result<ir::Instrument, Error> {
     if let Some((multi, slot)) = multi_slot(path) {
         let loaded = kontra_format_kontakt::multi_load(
@@ -202,6 +223,7 @@ fn read_file(
             let mut notes = Notes::default();
             let options = LoadOptions {
                 known_instruments: known.to_vec(),
+                overrides: overrides.clone(),
             };
             Ok(fmt.load(&EntryRef::new(path), &mut LoadCx::new(&mut notes, &options))?)
         }

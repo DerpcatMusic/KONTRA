@@ -38,8 +38,15 @@ pub(super) fn view(
             );
             let look = p.look.unwrap_or(v.face_look);
             face.gesture.latest = v.pointer;
-            let (mut edits, popup) =
-                input::read(ui, n, &face.tree, PageRef(0), scale, &mut face.gesture);
+            let (mut edits, popup) = input::read_with_pictures(
+                ui,
+                n,
+                &face.tree,
+                PageRef(0),
+                scale,
+                Some(&face.pictures),
+                &mut face.gesture,
+            );
             if let Some(drag) = &v.files {
                 edits.extend(input::files(
                     ui,
@@ -55,7 +62,8 @@ pub(super) fn view(
             if moving {
                 ui.repaint_in(crate::meter::TICK);
             }
-            let (page, _) = view::page_as(
+            let flashed = face.gesture.active_flash(ui.time());
+            let (page, _) = view::page_as_flashed(
                 ui,
                 n,
                 &face.tree,
@@ -63,6 +71,7 @@ pub(super) fn view(
                 &mut face.pictures,
                 (scale, shown),
                 look,
+                flashed,
             );
             let page = match popup {
                 Some(menu) => stack![page, menu],
@@ -100,6 +109,17 @@ pub(super) fn view(
                         drop,
                         over,
                         items,
+                    },
+                    input::Set::Note { key, velocity, on } => Action::PartNote {
+                        part: n,
+                        key,
+                        velocity,
+                        on,
+                    },
+                    input::Set::Rebuild { option, value } => Action::Rebuild {
+                        part: n,
+                        option,
+                        value,
                     },
                     input::Set::Browse(..) => return None,
                 })

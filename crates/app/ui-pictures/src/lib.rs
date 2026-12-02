@@ -134,6 +134,7 @@ pub struct Pictures {
     done: mpsc::Receiver<Done>,
     ready: HashMap<(AssetRef, u32), Option<Arc<Image>>>,
     last: HashMap<AssetRef, Arc<Image>>,
+    boosted: HashMap<(usize, u8), Arc<Image>>,
     fonts: HashMap<AssetRef, Option<Glyphs>>,
     outlines: HashMap<AssetRef, Option<Font>>,
     vectors: HashMap<AssetRef, Option<Arc<Vector>>>,
@@ -194,6 +195,7 @@ impl Pictures {
             done,
             ready: HashMap::new(),
             last: HashMap::new(),
+            boosted: HashMap::new(),
             fonts: HashMap::new(),
             outlines: HashMap::new(),
             vectors: HashMap::new(),
@@ -220,6 +222,7 @@ impl Pictures {
         let scale = quarter(scale);
         if scale != self.scale {
             self.ready.clear();
+            self.boosted.clear();
             self.scale = scale;
         }
         let n = u32::try_from(n)
@@ -345,6 +348,47 @@ impl Pictures {
             false,
             Some(Whole::Vector),
         )
+    }
+
+    /// Samples the alpha channel (`0..=255`) of decoded `asset` frame `n` at
+    /// normalized coordinates `(u, v)` in `0.0..=1.0`, or `None` if not decoded yet.
+    #[must_use]
+    pub fn alpha_at(&self, asset: AssetRef, frame: u32, u: f64, v: f64) -> Option<u8> {
+        let img = self
+            .ready
+            .get(&(asset, frame))
+            .and_then(Option::as_ref)
+            .or_else(|| self.last.get(&asset))?;
+        image_alpha_at(img, u, v)
+    }
+
+    /// Returns a cached brightened copy of `img` (`rgb += boost`, alpha unchanged)
+    /// for hover/hit highlights on alpha-masked artwork.
+    pub fn boosted(&mut self, img: &Arc<Image>, boost: u8) -> Arc<Image> {
+        if boost == 0 {
+            return Arc::clone(img);
+        }
+        let key = (Arc::as_ptr(img) as usize, boost);
+        if let Some(hit) = self.boosted.get(&key) {
+            return Arc::clone(hit);
+        }
+        let mut rgba = img.rgba.to_vec();
+        let (pixels, _) = rgba.as_chunks_mut::<4>();
+        for [r, g, b, a] in pixels {
+            if *a > 0 {
+                *r = r.saturating_add(boost);
+                *g = g.saturating_add(boost);
+                *b = b.saturating_add(boost);
+            }
+        }
+        let out = Image::rgba(img.width, img.height, rgba)
+            .map(Arc::new)
+            .unwrap_or_else(|| Arc::clone(img));
+        if self.boosted.len() >= 128 {
+            self.boosted.clear();
+        }
+        self.boosted.insert(key, Arc::clone(&out));
+        out
     }
 
     #[must_use]
@@ -572,6 +616,24 @@ fn quarter(scale: f64) -> f32 {
     } else {
         1.
     }
+}
+
+/// Samples the alpha channel (`0..=255`) of `img` at normalized coordinates
+/// `(u, v)` in `[0.0, 1.0)`. Returns `None` outside `[0.0, 1.0)` or on empty images.
+#[must_use]
+pub fn image_alpha_at(img: &Image, u: f64, v: f64) -> Option<u8> {
+    if img.width == 0 || img.height == 0 || !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+        return None;
+    }
+    let x = ((u * f64::from(img.width)).floor() as usize).min(img.width as usize - 1);
+    let y = ((v * f64::from(img.height)).floor() as usize).min(img.height as usize - 1);
+    img.rgba.get((y * img.width as usize + x) * 4 + 3).copied()
+}
+
+/// Whether `img` at normalized `(u, v)` has alpha `>= threshold`.
+#[must_use]
+pub fn image_hits_alpha(img: &Image, u: f64, v: f64, threshold: u8) -> bool {
+    image_alpha_at(img, u, v).is_some_and(|a| a >= threshold)
 }
 
 /// Scales `image` linearly to `scale` (no-op at 1.0).

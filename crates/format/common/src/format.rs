@@ -1,7 +1,7 @@
 //! Unified sampler format contract, protection diagnostics, and format registry
 //! (`06-FORMATS.md`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
@@ -435,9 +435,11 @@ impl ScanSink for ScanCollector {
 }
 
 /// Options supplied by callers when loading an instrument via [`Format::load`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoadOptions {
     pub known_instruments: Vec<PathBuf>,
+    /// Format-defined load-time options (`option -> value`), e.g. from `Binding::Rebuild`.
+    pub overrides: BTreeMap<String, String>,
 }
 
 /// Shared load context passed into [`Format::load`].

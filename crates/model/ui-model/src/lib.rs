@@ -159,6 +159,7 @@ pub enum Source {
     },
     PerformanceView,
     FalconLua,
+    Kit,
 }
 
 /// How [`Widget::z`] orders widgets across container panels.
@@ -542,6 +543,7 @@ define_widget! {
             parent: Option<WidgetRef>,
             shows: Option<WidgetRef>,
             spells: Option<WidgetRef>,
+            context_menu: Option<WidgetRef>,
             placement: Placement,
             auto_size: bool,
             default_axes: [bool; 2],
@@ -577,6 +579,8 @@ define_widget! {
             menu_cycle: bool,
             menu_arrow: bool = true,
             menu_hierarchy: Option<Vec<MenuNode>>,
+            rebuild_values: Vec<String>,
+            highlight_boost: u8,
             popup_display: Option<bool>,
             active_index: Option<i32>,
             value: Option<Value>,
@@ -1179,6 +1183,9 @@ impl Interface {
             for i in &w.images {
                 asset(i.asset, true)?;
             }
+            if let Some(m) = w.context_menu {
+                ensure!(m.0 < self.widgets.len(), Error::MissingWidget(m));
+            }
             if let Some(p) = w.parent {
                 let parent = self.widgets.get(p.0).ok_or(Error::MissingParent(at))?;
                 ensure!(parent.kind.is_container(), Error::ParentNotPanel(at));
@@ -1692,6 +1699,53 @@ mod tests {
             });
         }
         assert_eq!(ui.validate(), Err(Error::AssetGeometry(AssetRef(0))));
+    }
+
+    #[test]
+    fn velocity_from_is_monotonic_and_clamped_to_midi_range() {
+        // Center: dead center is loudest, distance toward edge decreases velocity.
+        let c = VelocityFrom::Center;
+        assert_eq!(c.velocity(0.5, 0.5), 127);
+        assert!(c.velocity(0.5, 0.5) > c.velocity(0.75, 0.5));
+        assert!(c.velocity(0.75, 0.5) > c.velocity(1.0, 0.5));
+        assert!(c.velocity(0.0, 0.0) >= 1);
+        assert_eq!(c.velocity(f64::NAN, f64::INFINITY), 127);
+
+        // Vertical & Horizontal: strictly increasing along axis, spanning 1..=127.
+        assert_eq!(VelocityFrom::Vertical.velocity(0.5, 0.0), 1);
+        assert_eq!(VelocityFrom::Vertical.velocity(0.5, 1.0), 127);
+        assert!(
+            VelocityFrom::Vertical.velocity(0.5, 0.8) > VelocityFrom::Vertical.velocity(0.5, 0.2)
+        );
+        assert_eq!(VelocityFrom::Horizontal.velocity(0.0, 0.5), 1);
+        assert_eq!(VelocityFrom::Horizontal.velocity(1.0, 0.5), 127);
+
+        // Fixed: clamped to 1..=127.
+        assert_eq!(VelocityFrom::Fixed(0).velocity(0.5, 0.5), 1);
+        assert_eq!(VelocityFrom::Fixed(96).velocity(0.1, 0.9), 96);
+        assert_eq!(VelocityFrom::Fixed(200).velocity(0.5, 0.5), 127);
+    }
+
+    #[test]
+    fn highlight_and_alpha_hit_shape_validate_cleanly() {
+        let mut ui = sample();
+        ui.widgets[1].images.push(
+            ImageUse::new(AssetRef(1), Role::Highlight)
+                .with_hit_shape(HitShape::Alpha { threshold: 220 }),
+        );
+        ui.widgets[1].binding = Binding::Note {
+            key: 38,
+            velocity: VelocityFrom::Center,
+        };
+        ui.widgets[2].binding = Binding::Rebuild {
+            option: "drum.Snare".into(),
+            value: "14LBB1".into(),
+        };
+        ui.widgets[1].context_menu = Some(WidgetRef(2));
+        assert_eq!(ui.validate(), Ok(()));
+        assert_eq!(ui.needed_assets(Presentation::Kontra), [true, true, false]);
+        ui.widgets[1].context_menu = Some(WidgetRef(99));
+        assert_eq!(ui.validate(), Err(Error::MissingWidget(WidgetRef(99))));
     }
 }
 

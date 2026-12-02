@@ -9,11 +9,16 @@
 //! rule names a `soundstats` hit for every sounding pad of all 18 SL-Avatar
 //! kits but `snareV` (a brush swirl), which the padconf's `substitute` covers.
 
+use std::collections::BTreeMap;
+
 use crate::config::{
     self, InstGroup, Mic, Mixer, NoteIn, PadConf, PadGroup, PadLaws, Position, Preset, Unknowns,
     Usage,
 };
 use crate::library::Library;
+
+/// Prefix for load-time drum swap options (`"drum.<Position>" -> "<drum code>"`).
+pub const DRUM_OPTION_PREFIX: &str = "drum.";
 
 /// One pad of the kit.
 #[derive(Clone, Debug, PartialEq)]
@@ -34,12 +39,54 @@ pub struct KitPad {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KitPosition {
     pub name: String,
+    /// Drum code in `uberconf` and `KitLayout` (`"1822GMS"`).
+    pub code: String,
+    /// Drum take id (`"KD01"`).
     pub drum: String,
     pub close: Vec<String>,
     /// Takes kept per layer, soft/main/hard (the preset's `laylims`).
     pub laylim: Option<Vec<i32>>,
     /// Mics it sounds in, when the preset says.
     pub usage: Option<Usage>,
+}
+
+/// Applies load-time drum overrides (`"drum.<Position>" -> "<drum code>"` or
+/// `""` / `"None"` to empty the position) onto `preset`.
+pub fn apply_overrides(preset: &mut Preset, overrides: &BTreeMap<String, String>) {
+    for (key, value) in overrides {
+        let Some(pos) = key.strip_prefix(DRUM_OPTION_PREFIX) else {
+            continue;
+        };
+        let empty = value.is_empty() || value.eq_ignore_ascii_case("None");
+        if let Some(slot) = preset
+            .kit
+            .drums
+            .iter_mut()
+            .find(|(p, _)| p.eq_ignore_ascii_case(pos))
+        {
+            if empty {
+                slot.1.clear();
+            } else {
+                slot.1.clone_from(value);
+            }
+        } else if !empty {
+            preset.kit.drums.push((pos.to_owned(), value.clone()));
+        }
+        preset.kit.drums.retain(|(_, c)| !c.is_empty());
+        for b in &mut preset.boxes {
+            if b.position.eq_ignore_ascii_case(pos) {
+                if empty {
+                    b.drum = None;
+                } else {
+                    let tool = b
+                        .drum
+                        .as_ref()
+                        .map_or_else(|| "DS".to_owned(), |(_, t)| t.clone());
+                    b.drum = Some((value.clone(), tool));
+                }
+            }
+        }
+    }
 }
 
 /// Everything the translator reads about the kit.
@@ -110,6 +157,7 @@ fn lookup<'a>(table: &'a [(String, String)], name: Option<&str>) -> Option<&'a s
 /// One filled position before its pads are laid out.
 struct Filled<'a> {
     position: &'a Position,
+    code: String,
     drum: String,
     /// The preset's sticks or kick tool name.
     tool: Option<String>,
@@ -174,6 +222,7 @@ pub fn build(lib: &LibraryConf, preset: &Preset) -> Kit {
             .map(|(_, v)| v.clone());
         filled.push(Filled {
             position: p,
+            code: d.code.clone(),
             drum: d.id.clone(),
             tool,
             pads: preset.pads.clone(),
@@ -197,9 +246,18 @@ pub fn build(lib: &LibraryConf, preset: &Preset) -> Kit {
         let mut aliases = lib.padconf.aliases.clone();
         aliases.retain(|(pad, _)| !b.aliases.iter().any(|(p, _)| p == pad));
         aliases.extend(b.aliases.iter().cloned());
+        let matched = p
+            .drums
+            .iter()
+            .find(|d| d.id.eq_ignore_ascii_case(drum) || d.code.eq_ignore_ascii_case(drum));
+        let (code, drum_id) = match matched {
+            Some(d) => (d.code.clone(), d.id.clone()),
+            None => (drum.clone(), drum.clone()),
+        };
         filled.push(Filled {
             position: p,
-            drum: drum.clone(),
+            code,
+            drum: drum_id,
             tool: Some(tool.clone()),
             pads: b.pads.clone(),
             aliases,
@@ -209,6 +267,7 @@ pub fn build(lib: &LibraryConf, preset: &Preset) -> Kit {
     for f in filled {
         let Filled {
             position: p,
+            code,
             drum,
             tool: tool_name,
             pads: preset_pads,
@@ -223,6 +282,7 @@ pub fn build(lib: &LibraryConf, preset: &Preset) -> Kit {
             .map(|(_, u)| u.clone());
         kit.positions.push(KitPosition {
             name: p.name.clone(),
+            code,
             drum: drum.clone(),
             close: p.close.clone(),
             laylim,

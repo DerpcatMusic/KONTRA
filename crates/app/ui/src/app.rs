@@ -451,6 +451,19 @@ pub enum Action {
         value: f64,
         keys: kontra_ui_model::UiModifiers,
     },
+    /// A note triggered directly by a widget with [`kontra_ui_model::Binding::Note`].
+    PartNote {
+        part: usize,
+        key: u8,
+        velocity: u8,
+        on: bool,
+    },
+    /// A load-time translator option changed by a widget with [`kontra_ui_model::Binding::Rebuild`].
+    Rebuild {
+        part: usize,
+        option: String,
+        value: String,
+    },
     ControlText {
         part: usize,
         widget: usize,
