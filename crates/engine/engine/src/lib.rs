@@ -1313,6 +1313,7 @@ impl Engine {
             for (v, _) in self.poly_at.iter_mut().zip(keys).filter(|(_, k)| *k) {
                 *v = value;
             }
+            self.pressure_stops(&hits, value);
         }
         // The scripts run with the hit list back in place: they use it.
         self.hits = hits;

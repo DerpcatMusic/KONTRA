@@ -183,6 +183,7 @@ pub struct ZoneRules {
     pub keytrack: f64,
     pub release_decay_db: f32,
     pub one_shot: bool,
+    pub pressure_stop: Option<u8>,
     pub repeat_cuts: bool,
     pub offset_limited: bool,
 }
@@ -198,6 +199,7 @@ impl ZoneRules {
         keytrack: 1.0,
         release_decay_db: 0.0,
         one_shot: false,
+        pressure_stop: None,
         repeat_cuts: false,
         offset_limited: false,
     };
@@ -221,6 +223,7 @@ impl ZoneRules {
         zone.repeat_cuts = self.repeat_cuts;
         zone.offset_limited = self.offset_limited;
         zone.one_shot = self.one_shot;
+        zone.pressure_stop = self.pressure_stop;
     }
 }
 

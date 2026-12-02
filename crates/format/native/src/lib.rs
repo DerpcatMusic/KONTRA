@@ -277,6 +277,7 @@ pub fn to_ir(spec: &InstrumentSpec, base: &Path) -> Result<ir::Instrument, Error
                     },
                     StartRuleKindSpec::Cycle { random } => ir::StartRule::Cycle { random },
                     StartRuleKindSpec::Random { lo, hi } => ir::StartRule::Random { lo, hi },
+                    StartRuleKindSpec::Recent { group, ms } => ir::StartRule::Recent { group, ms },
                 };
                 (join, rule)
             })
@@ -355,6 +356,7 @@ pub fn to_ir(spec: &InstrumentSpec, base: &Path) -> Result<ir::Instrument, Error
             mods,
             trigger: map_trigger(g.trigger),
             one_shot: g.one_shot,
+            pressure_stop: g.pressure_stop,
             start,
             polyphony: g.polyphony,
             voice_group: g.voice_group,
@@ -515,6 +517,7 @@ pub fn from_ir_with_report(
             keytrack: g.keytrack,
             trigger: unmap_trigger(g.trigger),
             one_shot: g.one_shot,
+            pressure_stop: g.pressure_stop,
             polyphony: g.polyphony,
             voice_group: g.voice_group,
             off_by: g.off_by,
@@ -566,6 +569,10 @@ pub fn from_ir_with_report(
                         ir::StartRule::Random { lo, hi } => {
                             StartRuleKindSpec::Random { lo: *lo, hi: *hi }
                         }
+                        ir::StartRule::Recent { group, ms } => StartRuleKindSpec::Recent {
+                            group: *group,
+                            ms: *ms,
+                        },
                     },
                 })
                 .collect(),

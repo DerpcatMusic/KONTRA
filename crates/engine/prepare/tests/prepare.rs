@@ -478,3 +478,61 @@ fn oscillator_facts_and_cycle_positions_survive_purge_and_wake() {
         }
     }
 }
+
+/// `StartRule::Recent`: a group answers a note that comes less than the
+/// window after another group's last start, never the note that started
+/// that group, and not a later one.
+#[test]
+fn a_recent_rule_answers_only_fast_repeats() {
+    const WINDOW_MS: u32 = 100;
+    let (a, b) = (0.1f32, 0.2f32);
+    let level = |l: f32| (l * 1000.0).round() as u64;
+    let instrument = ir::Instrument {
+        samples: vec![sample("a", level(a)), sample("b", level(b))],
+        groups: vec![
+            ir::Group {
+                zones: vec![zone(0)],
+                ..ir::Group::DEFAULT
+            },
+            ir::Group {
+                start: vec![(
+                    ir::Join::And,
+                    ir::StartRule::Recent {
+                        group: 0,
+                        ms: WINDOW_MS,
+                    },
+                )],
+                zones: vec![zone(1)],
+                ..ir::Group::DEFAULT
+            },
+        ],
+        ..ir::Instrument::DEFAULT
+    };
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let (plan, _) = prepare(&instrument, RATE, &mut store, &open);
+    let mut e = Engine::new(Arc::new(plan), store.client(), RATE);
+    e.set_render_mode(kontra_engine::RenderMode::Offline);
+    let mut out = vec![[0.0; 2]; 64];
+    let window = u64::from(WINDOW_MS) * u64::from(RATE) / 1000;
+    let mut now = 0u64;
+    let mut last = 0.0f32;
+    // (frames since the previous note, the level the new note adds).
+    for (gap, adds) in [(0, a), (window / 2, a + b), (window * 2, a)] {
+        let mut ahead = gap;
+        while ahead > 0 {
+            let n = ahead.min(out.len() as u64);
+            e.process(&mut out[..n as usize], &[]);
+            (now, ahead) = (now + n, ahead - n);
+        }
+        let mut note = on(60);
+        note.at = SampleTime(now);
+        e.process(&mut out, &[note]);
+        now += out.len() as u64;
+        let level = out[out.len() - 1][0];
+        assert!(
+            (level - last - adds).abs() < 1e-3,
+            "after {gap} frames: {last} → {level}, expected +{adds}"
+        );
+        last = level;
+    }
+}

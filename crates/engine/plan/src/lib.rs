@@ -105,6 +105,12 @@ pub enum Atom {
         lo: u16,
         hi: u16,
     },
+    /// Group `group` started a voice less than `ms` milliseconds before
+    /// this note ([`ir::StartRule::Recent`]).
+    Recent {
+        group: u32,
+        ms: u32,
+    },
 }
 
 /// What a crossfade or a range reads.
@@ -673,6 +679,9 @@ pub struct Zone {
     pub release_decay_db: f32,
     /// Ignores note-off and plays to the end (drums, one-shots).
     pub one_shot: bool,
+    /// Its voices end through their release when their key's polyphonic
+    /// aftertouch rises above this ([`ir::Group::pressure_stop`]).
+    pub pressure_stop: Option<u8>,
     /// Per-zone sample-position envelopes read by [`ir::Source::ZoneEnvelope`].
     pub envelopes: Vec<ir::ZoneEnvelope>,
 }
@@ -732,6 +741,7 @@ impl Zone {
             pan: 0.0,
             release_decay_db: 0.0,
             one_shot: false,
+            pressure_stop: None,
             envelopes: Vec::new(),
         }
     }

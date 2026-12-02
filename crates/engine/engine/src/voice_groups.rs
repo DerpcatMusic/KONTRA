@@ -64,6 +64,22 @@ impl Engine {
         self.stats.voices_stolen += u64::from(stopped);
     }
 
+    /// Ends through its release each voice of `notes` whose zone stops at a
+    /// pressure below `value` ([`ir::Group::pressure_stop`]).
+    pub(crate) fn pressure_stops(&mut self, notes: &[NoteRef], value: u8) {
+        let (now, zones) = (self.now.0, &self.plan.zones);
+        for s in self.voices.iter_mut().take(self.live_end) {
+            let stop = zones.get(s.zone).and_then(|z| z.pressure_stop);
+            if stop.is_some_and(|t| value > t)
+                && s.note.is_some_and(|n| notes.contains(&n))
+                && s.voice.is_active()
+                && !s.voice.is_ending()
+            {
+                s.voice.end_by_release(now);
+            }
+        }
+    }
+
     /// The voice group a playing voice belongs to.
     #[inline]
     fn voice_group_of(&self, s: &Slot) -> Option<u32> {

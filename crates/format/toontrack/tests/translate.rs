@@ -119,10 +119,24 @@ fn temp(name: &str) -> PathBuf {
     root
 }
 
+/// A pad's own layer groups (`pad mic layer`), not its borrow groups
+/// (`pad mic layer<neighbour`, `cycle S`).
 fn groups_of<'a>(inst: &'a ir::Instrument, pad: &str) -> Vec<&'a ir::Group> {
     inst.groups
         .iter()
-        .filter(|g| g.name.split(' ').next() == Some(pad))
+        .filter(|g| g.name.split(' ').next() == Some(pad) && !g.name.contains('<'))
+        .collect()
+}
+
+/// A group's start rules with each `Recent` group index dropped: every mic
+/// group of a layer reads its own last start, and they start together.
+fn same_rules(start: &[(ir::Join, ir::StartRule)]) -> Vec<(ir::Join, ir::StartRule)> {
+    start
+        .iter()
+        .map(|(j, r)| match r {
+            ir::StartRule::Recent { ms, .. } => (*j, ir::StartRule::Recent { group: 0, ms: *ms }),
+            r => (*j, r.clone()),
+        })
         .collect()
 }
 
@@ -233,7 +247,7 @@ fn every_pad_sounds_in_its_mics_one_group_per_layer_with_its_own_takes() {
                 shapes
                     .entry(layer)
                     .or_default()
-                    .push((g.start.clone(), v.clone(), shape));
+                    .push((same_rules(&g.start), v.clone(), shape));
             }
             // Layers tile 1..=127 in letter order (softest letter first).
             edges.sort_unstable();
@@ -261,7 +275,13 @@ fn every_pad_sounds_in_its_mics_one_group_per_layer_with_its_own_takes() {
         }
     }
     // `alternate` → in turn; the default → at random without repeats.
-    let rule = |pad: &str| groups_of(&inst, pad)[0].start.last().cloned();
+    let rule = |pad: &str| {
+        groups_of(&inst, pad)[0]
+            .start
+            .iter()
+            .find(|(_, r)| matches!(r, ir::StartRule::Cycle { .. }))
+            .cloned()
+    };
     assert_eq!(
         rule("kickR"),
         Some((ir::Join::And, ir::StartRule::Cycle { random: false }))
@@ -707,5 +727,216 @@ fn a_mic_repeated_in_a_later_bank_plays_once() {
         files,
         BTreeSet::from([lib.join("Sounds/soundb1.obw").as_path()])
     );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Playing a translated kit through the engine: every take is a constant
+/// tone of level 1 at the engine rate, so the output level reads the
+/// voices' envelopes and a voice's position says when it started.
+mod play {
+    use std::io;
+    use std::sync::Arc;
+
+    use kontra_engine::{
+        Engine, Event, HostNote, HostPattern, Plan, RenderMode, SampleTime, Timed,
+    };
+    use kontra_ir as ir;
+    use kontra_stream::{Encoding, SampleFmt, Source, Store, StoreConfig};
+
+    pub const RATE: u32 = 48_000;
+    pub const BLOCK: usize = 64;
+    const FMT: SampleFmt = SampleFmt {
+        encoding: Encoding::F32,
+        channels: 1,
+    };
+
+    struct One;
+
+    impl Source for One {
+        fn read(&self, _: u64, out: &mut [u8]) -> io::Result<()> {
+            for frame in out.as_chunks_mut::<4>().0 {
+                *frame = 1.0f32.to_le_bytes();
+            }
+            Ok(())
+        }
+    }
+
+    #[expect(clippy::unnecessary_wraps, reason = "the prepare opener's shape")]
+    fn open(_: &ir::Sample) -> io::Result<(Arc<dyn Source>, SampleFmt)> {
+        Ok((Arc::new(One), FMT))
+    }
+
+    pub struct Player {
+        pub engine: Engine,
+        pub plan: Arc<Plan>,
+        _store: Store,
+        pub now: u64,
+    }
+
+    impl Player {
+        /// `inst` with its takes made `frames` long tones.
+        pub fn new(mut inst: ir::Instrument, frames: u64) -> Self {
+            for s in &mut inst.samples {
+                (s.frames, s.rate, s.channels) = (frames, RATE, 1);
+            }
+            for z in inst.groups.iter_mut().flat_map(|g| &mut g.zones) {
+                z.end = frames;
+            }
+            let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+            let (plan, _) = kontra_prepare::prepare(&inst, RATE, &mut store, &open);
+            let plan = Arc::new(plan);
+            let mut engine = Engine::new(Arc::clone(&plan), store.client(), RATE);
+            engine.set_render_mode(RenderMode::Offline);
+            Self {
+                engine,
+                plan,
+                _store: store,
+                now: 0,
+            }
+        }
+
+        /// Sends `events` now and renders `frames`: each frame's level,
+        /// both channels' magnitudes summed.
+        pub fn play(&mut self, events: &[Event], frames: usize) -> Vec<f32> {
+            let mut events: Vec<Timed<Event>> = events
+                .iter()
+                .map(|&body| Timed {
+                    at: SampleTime(self.now),
+                    body,
+                })
+                .collect();
+            let mut out = Vec::with_capacity(frames);
+            let mut block = [[0.0f32; 2]; BLOCK];
+            while out.len() < frames {
+                self.engine.process(&mut block, &events);
+                events.clear();
+                out.extend(block.iter().map(|f| f[0].abs() + f[1].abs()));
+                self.now += BLOCK as u64;
+            }
+            out.truncate(frames);
+            out
+        }
+    }
+
+    pub fn note_on(key: u8, velocity: u8) -> Event {
+        Event::NoteOn {
+            note: HostNote {
+                port: 0,
+                channel: 0,
+                key,
+                id: -1,
+                clap: false,
+            },
+            velocity: f64::from(velocity) / 127.0,
+            tune: 0.0,
+        }
+    }
+
+    pub fn note_off(key: u8) -> Event {
+        Event::NoteOff(HostPattern {
+            port: -1,
+            channel: -1,
+            key: i32::from(key),
+            id: -1,
+            clap: false,
+        })
+    }
+
+    /// Polyphonic aftertouch on `key`, channel 1.
+    pub fn pressure(key: u8, value: u8) -> Event {
+        Event::midi1(0xA0, key, value)
+    }
+}
+
+/// `blocknoteoff 1` (B14, G1, the cymbal grab): a note-off leaves the hit
+/// ringing, pressure at the grab threshold too; pressure above it fades
+/// the hit linearly to silence at `fadetime`.
+#[test]
+fn a_grab_fades_a_blocknoteoff_pad_to_silence_at_fadetime() {
+    use kontra_format_toontrack::translate::GRAB_PRESSURE;
+    for t in [0.05f64, 0.2] {
+        let (root, inst) = load_with(
+            "grab",
+            &format!("pad kickR {{\nfade 1\nblocknoteoff 1\nfadetime {t}\n}}\n"),
+            "",
+        );
+        let groups = groups_of(&inst, "kickR");
+        assert!(
+            groups
+                .iter()
+                .all(|g| g.pressure_stop == Some(GRAB_PRESSURE))
+        );
+        let key = *groups[0].zones[0].keys.start();
+        let fade = (t * f64::from(play::RATE)).round() as usize;
+        let mut p = play::Player::new(inst, 20 * fade as u64);
+        let held = *p.play(&[play::note_on(key, 127)], fade).last().unwrap();
+        assert!(held > 0.0);
+        let rings = |out: &[f32]| out.iter().all(|l| (l - held).abs() <= 1e-4 * held);
+        assert!(rings(&p.play(&[play::note_off(key)], 2 * fade)), "note-off");
+        assert!(
+            rings(&p.play(&[play::pressure(key, GRAB_PRESSURE)], 2 * fade)),
+            "pressure at the threshold"
+        );
+        let out = p.play(&[play::pressure(key, GRAB_PRESSURE + 1)], 2 * fade);
+        // A linear ramp: half way down at half the time, silent from `fadetime`.
+        let half = out[fade / 2];
+        assert!((half - held / 2.0).abs() < 0.02 * held, "{half} of {held}");
+        assert!(out[fade - fade / 10] > 0.0, "silent early");
+        assert!(out[fade + 1..].iter().all(|l| l.abs() < 1e-6), "rings on");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// `cycle S` (B12): a re-hit under the borrow window on a layer with fewer
+/// than `semimax` takes may sound a neighbouring layer's take; a re-hit
+/// after the window never does.
+#[test]
+fn a_fast_repeat_can_borrow_a_neighbour_take_and_a_slow_one_cannot() {
+    use kontra_format_toontrack::laws::{BORROW_MS, SEMIMAX};
+    const HITS: usize = 24;
+    let (hit, layers) = hits()
+        .into_iter()
+        .find(|(h, _)| h.contains("_CL_"))
+        .unwrap();
+    let (soft, takes) = &layers[0];
+    assert!(
+        (takes.len() as f64) < SEMIMAX,
+        "the fixture's layer borrows"
+    );
+    let (root, inst) = load_with("borrow", "pad kickR {\n}\n", "");
+    let own: Vec<&ir::Group> = groups_of(&inst, "hatsCL")
+        .into_iter()
+        .filter(|g| g.name.split(' ').nth(2) == Some(&*char::from(*soft).to_string()))
+        .collect();
+    let zone = &own[0].zones[0];
+    let (key, v) = (*zone.keys.start(), &zone.velocities);
+    let velocity = (*v.start() + *v.end()) / 2;
+    // The layer letter of every zone id.
+    let letters: BTreeMap<u32, u8> = inst
+        .groups
+        .iter()
+        .flat_map(|g| &g.zones)
+        .map(|z| (z.id, inst.samples[z.sample].name.as_bytes()[hit.len() + 1]))
+        .collect();
+    let window = u64::from(BORROW_MS) * u64::from(play::RATE) / 1000;
+    for (gap, borrows) in [(window / 5, true), (2 * window, false)] {
+        let mut p = play::Player::new(inst.clone(), play::BLOCK as u64 * 4);
+        let mut sounded = BTreeSet::new();
+        for _ in 0..HITS {
+            p.play(&[play::note_on(key, velocity)], play::BLOCK);
+            // The voices this hit started.
+            let started: Vec<u8> = p
+                .engine
+                .voices()
+                .filter(|(_, at, _)| *at <= play::BLOCK as f64)
+                .map(|(z, _, _)| letters[&p.plan.zones[z].id])
+                .collect();
+            assert!(!started.is_empty());
+            sounded.extend(started);
+            p.play(&[], gap as usize - play::BLOCK);
+        }
+        let borrowed = sounded.iter().any(|l| l != soft);
+        assert_eq!(borrowed, borrows, "gap {gap}: layers {sounded:?}");
+    }
     std::fs::remove_dir_all(&root).unwrap();
 }

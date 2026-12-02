@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use kontra_format::Notes;
@@ -458,7 +459,15 @@ impl<'a> Builder<'a, '_> {
         };
         let usage = self.usage(pad, sound);
         let voice_group = self.chokes.of_pad.get(&sound.name).copied();
-        self.report_laws(sound, pick);
+        let counts: Vec<usize> = kept.iter().map(|l| l.takes.len()).collect();
+        let borrows = laws::borrow_from(&kept_regions, &counts, pick, law.semimax, law.nohardsemi);
+        self.report_laws(sound, pick, borrows.iter().any(|b| !b.is_empty()));
+        let shape = Shape {
+            gain,
+            spans: &spans,
+            levels: &levels,
+            curve: law.curve.as_deref(),
+        };
         for mt in &mics {
             let Some(&bus) = self.bus_of.get(mt.mic) else {
                 continue;
@@ -473,87 +482,109 @@ impl<'a> Builder<'a, '_> {
                 let Some(velocities) = ranges.get(li).cloned().flatten() else {
                     continue;
                 };
-                let mut group = self.group(
-                    &format!("{name} {} {}", mt.mic, char::from(layer.letter)),
-                    law,
-                    bus,
-                    &mic,
-                    voice_group,
-                    extra.clone(),
-                    pick,
-                );
-                if let Some(g) = gain {
-                    let curve = law.curve.as_deref();
-                    let table: Vec<f64> = (0..=127u8)
-                        .map(|v| {
-                            let v = v.clamp(*velocities.start(), *velocities.end());
-                            laws::velocity_gain(laws::shaped(v, curve), li, &spans, &levels, g)
-                        })
-                        .collect();
-                    let top = table.iter().copied().fold(0.0f64, f64::max);
-                    if top > 0.0 {
-                        group.volume_db += laws::db(top);
-                        group.shapers.push(ir::Transfer {
-                            source: ir::Source::Velocity,
-                            table: table.iter().map(|g| (g / top) as f32).collect(),
-                            smooth_s: 0.0,
-                            stepped: false,
-                        });
-                        group.mods.push(ir::Mod {
-                            name: "velvol".into(),
-                            slot: 0,
-                            target: 0,
-                            bypass: false,
-                            route: ir::ModRoute::new(
-                                ir::Source::Shaped(0),
-                                ir::ParamAddr::Volume,
-                                1.0,
-                            )
-                            .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 })),
-                        });
-                    }
+                let borrowed = borrows.get(li).map_or(&[][..], Vec::as_slice);
+                let own = if pick.cycle { layer.takes.len() } else { 1 };
+                let windows = laws::borrow_windows(own, borrowed.len());
+                // This group's index once pushed: the borrow rules read when it last started.
+                let index = self.inst.groups.len();
+                let recent = ir::StartRule::Recent {
+                    group: index,
+                    ms: laws::BORROW_MS,
+                };
+                let mut lead: Vec<ir::StartRule> = extra.iter().cloned().collect();
+                if pick.cycle {
+                    lead.push(ir::StartRule::Cycle {
+                        random: pick.random,
+                    });
                 }
-                let slots = if pick.cycle { layer.takes.len() } else { 1 };
-                for (slot, stat) in layer.takes.iter().take(slots).enumerate() {
-                    let Some(take) = mt
-                        .takes
-                        .iter()
-                        .find(|t| t.layer == layer.letter && t.rr == stat.rr)
-                    else {
+                // Own takes: a slow hit, or a fast repeat drawing its own window.
+                let mut start = and_all(&lead, None);
+                if let Some(&(lo, hi)) = windows.first().filter(|_| !borrowed.is_empty()) {
+                    start.push((ir::Join::AndNot, recent.clone()));
+                    let mut fast = and_all(&lead, Some(ir::StartRule::Random { lo, hi }));
+                    if let Some(first) = fast.first_mut() {
+                        first.0 = ir::Join::Or;
+                    }
+                    start.extend(fast);
+                }
+                let letter = char::from(layer.letter);
+                let label = format!("{name} {} {letter}", mt.mic);
+                let mut group = self.group(&label, law, bus, &mic, voice_group, start);
+                shape.apply(&mut group, li, &velocities);
+                self.zones(&mut group, mt, layer, &velocities, (keys, &hit), pick);
+                if group.zones.is_empty() {
+                    continue;
+                }
+                self.inst.groups.push(group);
+                // A fast repeat drawing a neighbour's window plays that
+                // layer's takes at this layer's velocities, at the level
+                // the played velocity gives the neighbour (B11).
+                for (&nb, &(lo, hi)) in borrowed.iter().zip(windows.iter().skip(1)) {
+                    let Some(other) = kept.get(nb) else {
                         continue;
                     };
-                    let Some(sample) = self.sample(mt, take, &hit) else {
-                        continue;
-                    };
-                    let frames = self.inst.samples.get(sample).map_or(0, |s| s.frames);
-                    for run in laws::key_runs(keys) {
-                        group.zones.push(ir::Zone {
-                            id: self.next_zone,
-                            sample,
-                            keys: run.clone(),
-                            velocities: velocities.clone(),
-                            velocity_fade: (0, 0),
-                            key_fade: (0, 0),
-                            crossfades: Vec::new(),
-                            root: *run.start(),
-                            tune: 0.0,
-                            volume_db: 0.0,
-                            pan: 0.0,
-                            start: 0,
-                            end: frames,
-                            start_mod: 0,
-                            loops: Vec::new(),
-                            reverse: false,
-                            mix: Vec::new(),
-                            slot: u16::try_from(slot).unwrap_or(u16::MAX),
-                            envelopes: Vec::new(),
-                        });
-                        self.next_zone += 1;
+                    let mut start = vec![(ir::Join::And, recent.clone())];
+                    start.extend(and_all(&lead, Some(ir::StartRule::Random { lo, hi })));
+                    let label = format!("{label}<{}", char::from(other.letter));
+                    let mut group = self.group(&label, law, bus, &mic, voice_group, start);
+                    shape.apply(&mut group, nb, &velocities);
+                    self.zones(&mut group, mt, other, &velocities, (keys, &hit), pick);
+                    if !group.zones.is_empty() {
+                        self.inst.groups.push(group);
                     }
                 }
-                if !group.zones.is_empty() {
-                    self.inst.groups.push(group);
-                }
+            }
+        }
+    }
+
+    /// `layer`'s takes in mic `mt` as zones of `group` on `keys`, answering
+    /// `velocities`: one cycle slot per take, or its first take alone
+    /// without `H`.
+    fn zones(
+        &mut self,
+        group: &mut ir::Group,
+        mt: &MicTakes<'_>,
+        layer: &Layer<'_>,
+        velocities: &RangeInclusive<u8>,
+        (keys, hit): (&[u8], &str),
+        pick: laws::Pick,
+    ) {
+        let slots = if pick.cycle { layer.takes.len() } else { 1 };
+        for (slot, stat) in layer.takes.iter().take(slots).enumerate() {
+            let Some(take) = mt
+                .takes
+                .iter()
+                .find(|t| t.layer == layer.letter && t.rr == stat.rr)
+            else {
+                continue;
+            };
+            let Some(sample) = self.sample(mt, take, hit) else {
+                continue;
+            };
+            let frames = self.inst.samples.get(sample).map_or(0, |s| s.frames);
+            for run in laws::key_runs(keys) {
+                group.zones.push(ir::Zone {
+                    id: self.next_zone,
+                    sample,
+                    keys: run.clone(),
+                    velocities: velocities.clone(),
+                    velocity_fade: (0, 0),
+                    key_fade: (0, 0),
+                    crossfades: Vec::new(),
+                    root: *run.start(),
+                    tune: 0.0,
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    start: 0,
+                    end: frames,
+                    start_mod: 0,
+                    loops: Vec::new(),
+                    reverse: false,
+                    mix: Vec::new(),
+                    slot: u16::try_from(slot).unwrap_or(u16::MAX),
+                    envelopes: Vec::new(),
+                });
+                self.next_zone += 1;
             }
         }
     }
@@ -615,10 +646,6 @@ impl<'a> Builder<'a, '_> {
         })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one call site, all per-group inputs"
-    )]
     fn group(
         &self,
         name: &str,
@@ -626,19 +653,23 @@ impl<'a> Builder<'a, '_> {
         bus: usize,
         mic: &MicLevel,
         voice_group: Option<usize>,
-        extra: Option<ir::StartRule>,
-        pick: laws::Pick,
+        start: Vec<(ir::Join, ir::StartRule)>,
     ) -> ir::Group {
         let mut envelope = ir::Envelope::GATE;
-        let mut one_shot = true;
+        let (mut one_shot, mut pressure_stop) = (true, None);
         match fade(laws) {
-            Fade::None | Fade::Aftertouch(_) => {}
-            Fade::NoteOff(t) => {
+            Fade::None => {}
+            // The same linear fade, on a note-off or past the grab pressure.
+            Fade::NoteOff(t) | Fade::Aftertouch(t) => {
                 envelope.release =
                     laws::fade_seconds(t, laws.faderelaxtime, laws.fadexambient, mic.ambient)
                         as f32;
                 envelope.release_shape = 0.0;
-                one_shot = false;
+                if matches!(fade(laws), Fade::Aftertouch(_)) {
+                    pressure_stop = Some(GRAB_PRESSURE);
+                } else {
+                    one_shot = false;
+                }
             }
             Fade::AtStart(t) => {
                 envelope.decay =
@@ -648,18 +679,6 @@ impl<'a> Builder<'a, '_> {
                 envelope.sustain = 0.0;
                 envelope.one_shot = true;
             }
-        }
-        let mut start = Vec::new();
-        if let Some(rule) = extra {
-            start.push((ir::Join::And, rule));
-        }
-        if pick.cycle {
-            start.push((
-                ir::Join::And,
-                ir::StartRule::Cycle {
-                    random: pick.random,
-                },
-            ));
         }
         let mut inserts = Vec::new();
         if mic.invert {
@@ -683,6 +702,7 @@ impl<'a> Builder<'a, '_> {
             keytrack: 0.0,
             envelope,
             one_shot,
+            pressure_stop,
             start,
             polyphony: laws.maxpoly.filter(|p| *p > 0),
             bus,
@@ -732,23 +752,28 @@ impl<'a> Builder<'a, '_> {
         Some(i)
     }
 
-    fn report_laws(&mut self, pad: &KitPad, pick: laws::Pick) {
+    fn report_laws(&mut self, pad: &KitPad, pick: laws::Pick, borrows: bool) {
         for n in &pad.laws.uncarried {
             self.notes.ignored(&format!("pad.{}", n.key()), &pad.name);
         }
-        if pick.borrow {
-            // Needs a start rule on the time since the layer last played.
+        if borrows {
             self.notes.add(
                 ir::Impact::Cosmetic,
-                "pad layer borrowing (cycle S) not carried",
-                &pad.name,
+                "pad layer borrowing approximated",
+                format!(
+                    "{}: a fast repeat draws its own or a neighbour's takes uniformly; \
+                     the vendor sequence and its avoidance of the last two layers are not kept",
+                    pad.name
+                ),
             );
-        }
-        if let Fade::Aftertouch(_) = fade(&pad.laws) {
+        } else if pick.borrow {
             self.notes.add(
-                ir::Impact::Audible,
-                "pad aftertouch fade not carried (G1)",
-                &pad.name,
+                ir::Impact::Latent,
+                "pad layer borrowing inactive",
+                format!(
+                    "{}: too few main layers or too many takes (semimax)",
+                    pad.name
+                ),
             );
         }
     }
@@ -906,6 +931,63 @@ struct MicLevel {
     invert: bool,
     /// An ambience mic the pad is not close in: fades run `fadexambient` longer.
     ambient: bool,
+}
+
+/// Polyphonic aftertouch above this ends a `blocknoteoff 1` pad's hits
+/// (B14, the cymbal grab): any pressure at all. Reading: the binary's
+/// threshold is not settled (spec open question); the first nonzero
+/// pressure is what a grab sensor sends.
+pub const GRAB_PRESSURE: u8 = 0;
+
+/// `lead` joined by `and`, then `last` (each rule once, in order).
+fn and_all(lead: &[ir::StartRule], last: Option<ir::StartRule>) -> Vec<(ir::Join, ir::StartRule)> {
+    lead.iter()
+        .cloned()
+        .chain(last)
+        .map(|r| (ir::Join::And, r))
+        .collect()
+}
+
+/// Shapes a group's level by velocity (`velvol`, B11).
+struct Shape<'s> {
+    gain: Option<laws::VelGain>,
+    spans: &'s [laws::Span],
+    levels: &'s [f64],
+    curve: Option<&'s [(f64, f64)]>,
+}
+
+impl Shape<'_> {
+    /// Gives `group` the level layer `li` plays at, over `velocities`.
+    fn apply(&self, group: &mut ir::Group, li: usize, velocities: &RangeInclusive<u8>) {
+        let Some(g) = self.gain else {
+            return;
+        };
+        let table: Vec<f64> = (0..=127u8)
+            .map(|v| {
+                let v = v.clamp(*velocities.start(), *velocities.end());
+                laws::velocity_gain(laws::shaped(v, self.curve), li, self.spans, self.levels, g)
+            })
+            .collect();
+        let top = table.iter().copied().fold(0.0f64, f64::max);
+        if top <= 0.0 {
+            return;
+        }
+        group.volume_db += laws::db(top);
+        group.shapers.push(ir::Transfer {
+            source: ir::Source::Velocity,
+            table: table.iter().map(|g| (g / top) as f32).collect(),
+            smooth_s: 0.0,
+            stepped: false,
+        });
+        group.mods.push(ir::Mod {
+            name: "velvol".into(),
+            slot: 0,
+            target: 0,
+            bypass: false,
+            route: ir::ModRoute::new(ir::Source::Shaped(0), ir::ParamAddr::Volume, 1.0)
+                .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 })),
+        });
+    }
 }
 
 /// What ends a pad's hits early (B14).

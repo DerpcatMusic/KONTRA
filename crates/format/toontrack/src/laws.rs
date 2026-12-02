@@ -417,6 +417,57 @@ pub fn fade_seconds(
     t
 }
 
+/// A re-hit counts as a fast repeat for layer borrowing within this many
+/// milliseconds of the layer's last hit (B12).
+pub const BORROW_MS: u32 = 500;
+
+/// `semimax` when a pad names none (B12).
+pub const SEMIMAX: f64 = 4.0;
+
+/// Layer borrowing (B12, `cycle S`): for each layer (`regions` and `takes`
+/// per kept layer, softest first), the neighbouring layers a fast repeat may
+/// sound a take of; empty when it borrows none. Borrowing needs `S`, two main
+/// layers, and (with `H`) fewer than `semimax` takes in the layer; the layer
+/// above is left out when it is hard and the pad sets `nohardsemi`.
+#[must_use]
+pub fn borrow_from(
+    regions: &[Region],
+    takes: &[usize],
+    pick: Pick,
+    semimax: Option<f64>,
+    nohardsemi: bool,
+) -> Vec<Vec<usize>> {
+    let mains = regions.iter().filter(|r| **r == Region::Main).count();
+    let semimax = semimax.unwrap_or(SEMIMAX);
+    (0..regions.len())
+        .map(|i| {
+            let few = !pick.cycle || takes.get(i).is_some_and(|&n| (n as f64) < semimax);
+            if !pick.borrow || mains < 2 || !few {
+                return Vec::new();
+            }
+            let above = regions
+                .get(i + 1)
+                .filter(|r| !(nohardsemi && **r == Region::Hard));
+            i.checked_sub(1)
+                .into_iter()
+                .chain(above.map(|_| i + 1))
+                .collect()
+        })
+        .collect()
+}
+
+/// The draw windows (on `[0, 10_000)`) of a fast repeat's candidates: the
+/// layer's own `own` takes as one window, then one window per borrowed
+/// layer, each candidate equally likely (B12).
+#[must_use]
+pub fn borrow_windows(own: usize, borrowed: usize) -> Vec<(u16, u16)> {
+    let count = own + borrowed;
+    let edge = |i: usize| u16::try_from(i * 10_000 / count.max(1)).unwrap_or(10_000);
+    std::iter::once((0, edge(own)))
+        .chain((0..borrowed).map(|j| (edge(own + j), edge(own + j + 1))))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,5 +742,75 @@ mod tests {
         assert_eq!((pan(0.0), pan(0.5), pan(1.0)), (-1.0, 0.0, 1.0));
         assert!((db(0.5) + 6.0206).abs() < 1e-3);
         assert_eq!(db(0.0), -144.0);
+    }
+
+    /// The windows tile the draw range, the own window holding one share per
+    /// own take and each borrowed layer one share.
+    #[test]
+    fn borrow_windows_tile_the_draw_one_share_per_candidate() {
+        for own in 1..6usize {
+            for borrowed in 0..3usize {
+                let w = borrow_windows(own, borrowed);
+                assert_eq!(w.len(), 1 + borrowed);
+                assert_eq!(w.first().map(|w| w.0), Some(0));
+                assert_eq!(w.last().map(|w| w.1), Some(10_000));
+                assert!(w.windows(2).all(|p| p[0].1 == p[1].0));
+                let share = 10_000.0 / (own + borrowed) as f64;
+                let width = |(lo, hi): (u16, u16)| f64::from(hi - lo);
+                assert!((width(w[0]) - share * own as f64).abs() <= 1.0);
+                assert!(w[1..].iter().all(|&x| (width(x) - share).abs() <= 1.0));
+            }
+        }
+    }
+
+    /// Borrowing needs `S` and two main layers; with `H` the layer must have
+    /// fewer than `semimax` takes; neighbours are the adjacent layers, the
+    /// hard one above left out under `nohardsemi`.
+    #[test]
+    fn borrowing_reaches_the_adjacent_layers_of_small_main_layers() {
+        let on = Pick {
+            cycle: true,
+            borrow: true,
+            random: true,
+        };
+        let r = regions(b"ABCD");
+        let few = vec![1usize; r.len()];
+        let all = borrow_from(&r, &few, on, None, false);
+        for (i, n) in all.iter().enumerate() {
+            let want: Vec<usize> = (i.saturating_sub(1)..=(i + 1).min(r.len() - 1))
+                .filter(|&j| j != i)
+                .collect();
+            assert_eq!(n, &want, "layer {i}");
+        }
+        let off = Pick {
+            borrow: false,
+            ..on
+        };
+        assert!(
+            borrow_from(&r, &few, off, None, false)
+                .iter()
+                .all(Vec::is_empty)
+        );
+        // One main layer (tagged soft, main, hard).
+        let one = regions(b"LSH");
+        assert!(
+            borrow_from(&one, &few[..3], on, None, false)
+                .iter()
+                .all(Vec::is_empty)
+        );
+        // At semimax takes a cycling layer keeps to its own; without H it borrows.
+        let many = vec![SEMIMAX as usize; r.len()];
+        assert!(
+            borrow_from(&r, &many, on, None, false)
+                .iter()
+                .all(Vec::is_empty)
+        );
+        let first = Pick { cycle: false, ..on };
+        assert_eq!(borrow_from(&r, &many, first, None, false), all);
+        // `nohardsemi`: the layer under the hard one does not reach it.
+        let hard = r.iter().position(|x| *x == Region::Hard).unwrap();
+        let capped = borrow_from(&r, &few, on, None, true);
+        assert!(!capped[hard - 1].contains(&hard));
+        assert!(capped[hard].contains(&(hard - 1)));
     }
 }

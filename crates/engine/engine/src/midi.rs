@@ -395,6 +395,7 @@ impl Engine {
             }
         }
         self.refresh_voices(None, |slot, _| slot.note.is_some_and(|n| hits.contains(&n)));
+        self.pressure_stops(&hits, value);
         self.hits = hits;
     }
 

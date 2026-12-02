@@ -49,6 +49,7 @@ impl Engine {
             return;
         }
         let now_secs = self.now.0 as f32 / self.rate as f32;
+        let now_us = self.now.0 * 1_000_000 / u64::from(self.rate.max(1));
         for at in 0..count {
             let index = match listed.and_then(|l| l.get(at)) {
                 Some(&zone) => zone as usize,
@@ -75,9 +76,12 @@ impl Engine {
                     .get(plan::bus(&self.groups, zone))
                     .is_some_and(|b| b.enabled);
             if !selected
-                || !self
-                    .behaviour
-                    .starts(zone, n.host.port_channel(), n.key, n.draw, step)
+                || !self.behaviour.starts(
+                    zone,
+                    (n.host.port_channel(), n.key, now_us),
+                    n.draw,
+                    step,
+                )
             {
                 continue;
             }
@@ -267,6 +271,7 @@ impl Engine {
                     }
                 }
             }
+            self.behaviour.started(zone.group, now_us);
             let Some(slot) = self.voices.get_mut(i) else {
                 std::hint::cold_path();
                 self.lfo_phase_scratch = lfo_phase;

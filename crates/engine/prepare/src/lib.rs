@@ -1117,6 +1117,10 @@ fn rules(group: &ir::Group, switches: &[RangeInclusive<u8>]) -> ZoneRules {
                     release_redraws: false,
                 }),
                 ir::StartRule::Random { lo, hi } => Atom::Random { lo: *lo, hi: *hi },
+                ir::StartRule::Recent { group, ms } => Atom::Recent {
+                    group: u32::try_from(*group).ok()?,
+                    ms: *ms,
+                },
             };
             Some((*join, atom))
         })
@@ -1130,6 +1134,7 @@ fn rules(group: &ir::Group, switches: &[RangeInclusive<u8>]) -> ZoneRules {
         keytrack: group.keytrack,
         release_decay_db: group.release_decay_db,
         one_shot: group.one_shot,
+        pressure_stop: group.pressure_stop,
         repeat_cuts: group.repeat_cuts,
         offset_limited: group.offset_limited,
     }

@@ -71,7 +71,7 @@ claimed here:
 - Run-time meaning of each group type in B15 beyond the data's use: which way `MAP` thresholds compare, hysteresis, and how `HatsPedalMode` gates a step change.
 - `xtrafade` (a per-channel float, data mostly 0, −0.5, −1) and the run-time use of `leakvol`.
 - How B16's normalised 0–1 values map to each unit (the curves live in the effect DSP).
-- Whether the B11 level statistic is exactly `_intensity`, and the aftertouch threshold for B14.
+- Whether the B11 level statistic is exactly `_intensity`, and the aftertouch threshold for B14 (read as any nonzero pressure, `GRAB_PRESSURE`).
 
 Readings chosen for these where the translator needs one: plan step 4b.
 
@@ -127,7 +127,7 @@ maths, not engine features.
 | choke (`fade`, `fadetime`, hi-hat close) | `VoiceGroup::exclusive` + `fade_ms`, `Group::off_by` | none |
 | `maxpoly` per pad | `VoiceGroup { voices, per_note: true }` | none |
 | hi-hat openness (CC4) | `StartRule::Controller` | none for discrete steps; continuous openness morph is out of scope v1 |
-| `aftertouchrelay` (cymbal grab) | `Source::Pressure` is a mod, not a stop | **G1:** a stop-on-pressure rule (or approximate with Pressure → amp) |
+| `blocknoteoff 1` (cymbal grab) | `Group::pressure_stop`: poly aftertouch above it ends the group's voices through their release | ✅ G1 (step 9); `aftertouchrelay`/`noteoffrelay` forwarding stays reported |
 | `.obw` audio | `ir::Sample` + `stream/src/file.rs` layouts (PCM, NCW, FLAC) | **G2:** `Layout::Toontrack` decoder (the critical path) |
 | mic channels to separate outputs | `Bus::to_main` only; outputs are per rack part (16) | **G3:** bus → plugin output routing |
 | mixer effects (`effect <id>`) | IR effect set exists (`Compressor`, `Transient`, `Strip`, `Reverb`, …) | **G4:** id → IR effect table; unmapped ids reported in `cx.diag` |
@@ -212,17 +212,31 @@ measured number.
    - ✅ B12 take choice: per layer, `Cycle` in turn or at random with no
      immediate repeat; `cycle NOT H` plays the first take; `cycle`
      statements accumulate. ≈ The vendor LCG sequence is not reproduced
-     (same law: uniform over the other takes). ✗ `S` layer borrowing on
-     re-hits under 0.5 s needs a start rule on the time since the layer
-     last played; reported, not carried.
+     (same law: uniform over the other takes). ✅ `S` layer borrowing
+     (step 9): `StartRule::Recent { group, ms }` (the group started a voice
+     less than `ms` before this note). A layer with fewer than `semimax`
+     takes (default 4, `H` on) in a pad with two main layers gets one borrow
+     group per adjacent layer (`nohardsemi` drops a hard one above): on a
+     re-hit under 500 ms one per-note draw picks the layer's own takes or one
+     neighbour, each candidate equally likely; the neighbour's takes play at
+     the layer's velocities with the neighbour's `velvol` level at the played
+     velocity (B11). ≈ Not kept: the vendor draw sequence, the avoidance of
+     the two layers used last, the neighbour's own cursor, and a borrowed
+     hit does not restart the layer's 500 ms window.
    - ✅ B13 bleed: linear `leakvolume`/`leakvol`; any mic that is not the
      pad's own (`close`, `closemic`) is bleed; `nobleed`/`leakvol 0` start
      no voice there; `phasemic` flips the group; `mutemic` starts none.
    - ✅ B14 fades: note-off fade = linear release over `fadetime`
      (`fadetime` capped by `faderelaxtime`, then
      +`fadexambient` in a non-close ambience mic, after the cap); `fadestart 1` cuts each hit. ≈ The fade acts on the
-     released key's hits, not every hit of the pad. ✗ Aftertouch fades
-     (`blocknoteoff 1`) wait for G1 (step 9); reported.
+     released key's hits, not every hit of the pad. ✅ Aftertouch fades
+     (`blocknoteoff 1`, step 9): the same linear release, started by
+     polyphonic aftertouch (MIDI or a note's pressure expression) above
+     `GRAB_PRESSURE` on the key; note-off plays on. Reading: the threshold
+     is open, so any nonzero pressure grabs (`GRAB_PRESSURE = 0`, a
+     parameter in `Group::pressure_stop`). ✗ `aftertouchrelay`/`noteoffrelay`
+     forwarding a note to the `aftertoucher` pad has no IR rule (an event
+     that starts another pad's note); reported.
    - ✅ B15 chokes: `MUTE`/`TRANSMUTE`/`transmute` groups as exclusive voice
      groups with their fade (crash mute 0.18 s, pedal chick 0.02 s); hi-hat
      seven CC 4 steps. ✗ Transmuting a ringing hit on a step change
@@ -279,7 +293,22 @@ measured number.
    Snare swap `14ROG → 14LBB1` `438.2 ms` (`286.0 MiB`, 86.4% resident),
    second swap `14LBB1 → 14SLL` `607.0 ms` (`343.3 MiB`, 83.6% resident);
    sub-second without a partial-swap path (axiom A4).
-9. **G1 pressure choke.**
+9. **G1 pressure choke and layer borrowing ✅.** Generic IR:
+   `Group::pressure_stop: Option<u8>` (voices of the key end through their
+   release when polyphonic aftertouch rises above it) and
+   `StartRule::Recent { group, ms }` (per-group last-start stamps in the
+   behaviour state, two per group so a note's own starts do not count; no
+   allocation on the audio thread). `blocknoteoff 1` pads use the first,
+   `cycle S` borrow groups the second (B12, B14 above). Engine lines fell
+   (the timed-target helpers moved to `kontra-plan`), cap 15,479 → 15,406.
+   Proof: `tests/translate.rs`
+   `a_grab_fades_a_blocknoteoff_pad_to_silence_at_fadetime` (translated kit
+   through the engine: note-off and pressure at the threshold ring on,
+   pressure above it is half way down at `fadetime`/2 and silent from
+   `fadetime`, for two fadetimes),
+   `a_fast_repeat_can_borrow_a_neighbour_take_and_a_slow_one_cannot`,
+   `prepare` `a_recent_rule_answers_only_fast_repeats`, and the `laws`
+   borrow tests; each engine test fails with the engine change disabled.
 10. **Library scan.** `crates/app/library` discovers SDX folders (`Name` +
    `Sounds/*.obw`) and offers their `.s20`/`.sd3p` kits.
    ✅ #452. An SDX folder is a library of format `Toontrack`, named by its
@@ -318,7 +347,8 @@ measured number.
 | Kit view & alpha/note primitives (step 7, G7/G8) | Compile/ABI | linux-x86_64 | `matari fast kontra -p kontra-ui-model -p kontra-face -p kontra-ui-pictures -p kontra-ui-view -p kontra-ui` | Exit 0; `KitLayout` parse, alpha hit/shadow fall-through, velocity scaling, hover highlight, right-click menu, SL-Avatar pad→zone mapping pass | PASS (2026-12-02, linux-x86_64) |
 | Kit view visual shots (step 7) | Validator/Runtime | linux-x86_64 | `KONTRA_SHOT_KIT=<SL-Avatar>/SampleProjs/EZDrummer.s20 KONTRA_SHOT_KIT_ONLY=1 build-slot cargo run --release -p kontra-ui --example app_shot -- /tmp/kontra-kit-shots` | `940×600`, `1180×780`, `2124×1404` kit, hover, and swap shots inspected; aligned stands/drums, no clipping, ~0.99 ms/frame | PASS (2026-12-02, linux-x86_64) |
 | Drum swap & store reuse (step 8, G6) | Validator/Runtime | linux-x86_64 | `build-slot cargo test --release -p kontra-host --test toontrack_kit -- --nocapture` | Exit 0; unchanged samples stay resident (0 B on no-op, 286/343 MiB vs 2097 MiB on SL-Avatar swaps in 438–607 ms), mixer edits & `SavedPart` survive | PASS (2026-12-02, linux-x86_64) |
-| Oracle parity, effect null & pressure choke (steps 5, 6, 9) | Validator/Runtime | linux-x86_64 | per step, named in the Plan | Per step | PENDING |
+| Pressure choke & layer borrowing (step 9) | Compile/ABI | linux-x86_64 | `matari fast kontra -p kontra-format-toontrack -p kontra-prepare -p kontra-behaviour` | Exit 0; grab fade, borrow and `Recent` rule tests pass | PASS (2026-12-02, linux-x86_64, 77/77) |
+| Oracle parity & effect null (steps 5, 6) | Validator/Runtime | linux-x86_64 | per step, named in the Plan | Per step | PENDING |
 | Full PR verification gate | Validator/Runtime | linux-x86_64 | `matari check origin/main --project kontra` | fmt, tests, clippy, ratchets green | PENDING |
 
 ## Unverified Boundaries & Promotion Gate
