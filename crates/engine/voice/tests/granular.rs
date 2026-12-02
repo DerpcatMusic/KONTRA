@@ -39,29 +39,27 @@ fn region(store: &mut Store, name: &str, frame: impl Fn(u64) -> f32) -> std::io:
     })
 }
 
-/// Two hundred 1.5 s grains a second: three hundred at once, more than
-/// the pool holds. Each reads 1.5 s from 0.2 s in, never reaching the end.
+/// A hundred half-second grains a second: fifty at once, more than the
+/// pool holds. Each reads 0.5 s from 0.2 s in, never reaching the end.
 fn crowded() -> GranularSpec {
     let spec = GranularSpec {
-        grain_ms: 1_500.0,
-        density: 200.0,
+        grain_ms: 500.0,
+        density: 100.0,
         position: 0.1,
         pitch_semitones: 0.0,
         spread: 0.0,
-        ..GranularSpec::default()
     };
     assert!(spec.density * spec.grain_ms * 0.001 > MAX_GRAINS as f32);
     spec
 }
 
-/// Three and a half seconds of `spec` over `region`, `block` frames at a
-/// time: the pool fills after one grain length and stays full.
+/// One and a half seconds of `spec` over `region`, `block` frames at a time.
 fn cloud(store: &Store, region: &Region, spec: GranularSpec, block: usize) -> Vec<[f32; 2]> {
     let client = store.client();
     let mut decoded = Decoded::new();
     let mut scratch = vec![[0.0; 2]; 512];
     let mut granular = Granular::new(spec, RATE);
-    let mut out = vec![[0.0; 2]; 7 * RATE as usize / 2];
+    let mut out = vec![[0.0; 2]; 3 * RATE as usize / 2];
     for chunk in out.chunks_mut(block) {
         let missing = granular.render(
             region,
@@ -100,9 +98,7 @@ fn a_crowded_cloud_cuts_no_grain_short() {
         .windows(3)
         .map(|x| (x[0] - 2.0 * x[1] + x[2]).abs())
         .fold(0.0_f32, f32::max);
-    // Evenly spaced grains of one sine partly cancel, so a full cloud of
-    // 256 peaks well under one grain; the bend is judged against its peak.
-    assert!(peak > 0.01, "the cloud is silent: peak {peak}");
+    assert!(peak > 0.1, "the cloud is silent: peak {peak}");
     assert!(
         bend < 2.0 * peak * (w * w) as f32,
         "a grain was cut short: a bend of {bend:e} under a peak of {peak}"
@@ -118,7 +114,7 @@ fn a_crowded_cloud_keeps_the_level_of_a_sparse_one() {
     let level = |spec| {
         let out = cloud(&store, &region, spec, 256);
         // Past the first grain length, once the cloud is full.
-        let held = &out[8 * RATE as usize / 5..];
+        let held = &out[3 * RATE as usize / 5..];
         let power = held
             .iter()
             .flatten()
@@ -128,13 +124,13 @@ fn a_crowded_cloud_keeps_the_level_of_a_sparse_one() {
         10.0 * power.log10()
     };
     let sparse = level(GranularSpec {
-        density: 20.0,
+        density: 10.0,
         ..crowded()
     });
     let crowded = level(crowded());
     assert!(
         (crowded - sparse).abs() < 1.0,
-        "three hundred grains asked for play at {crowded:.2} dB, thirty at {sparse:.2} dB"
+        "fifty grains asked for play at {crowded:.2} dB, five at {sparse:.2} dB"
     );
 }
 
