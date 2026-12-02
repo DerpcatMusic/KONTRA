@@ -521,7 +521,11 @@ pub enum RackAt {
     Inserts,
     Sends,
     Main,
+    /// Plan bus `n + 1`'s inserts (KSP's bus numbering).
     Bus(u8),
+    /// Plan bus 0's own inserts, which KSP's bus numbering does not reach;
+    /// the mixer edits them like any other bus's.
+    MainBus,
 }
 
 /// Knob `knob` on slot `slot` of `at` sets the effect's `field` to `law(x)`.

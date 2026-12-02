@@ -581,6 +581,18 @@ fn tabs(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
             ));
         }
     }
+    let nl = latch(
+        ui,
+        format!("part-{n}-note-length"),
+        "Note Length",
+        "Play only for the note length (0 release)",
+        p.note_length,
+    );
+    if nl.changed {
+        p.note_length = !p.note_length;
+        out.push(Action::NoteLength(n, p.note_length));
+    }
+    items.push(nl.el);
     const VELOCITY: [u8; 3] = [0, 64, 127];
     let at = VELOCITY.iter().position(|&v| v == p.velocity);
     let labels = ["Auto", "64", "127"];

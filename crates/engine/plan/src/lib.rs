@@ -13,6 +13,7 @@ pub mod route_depth;
 mod script;
 mod slots;
 pub mod soa;
+pub mod zone_index;
 mod zones;
 
 pub use engine_pars::{EnginePar, EnginePars};
@@ -22,6 +23,7 @@ pub use script::{
     Saved, ScriptPlan,
 };
 pub use soa::{SavedZoneDesc, ZoneMatch, ZonePlay, ZoneTable};
+pub use zone_index::ZoneIndex;
 pub use zones::{LoopPar, UserZone, ZoneRules, user_loops, zone_name};
 
 use std::ops::RangeInclusive;
@@ -104,6 +106,12 @@ pub enum Atom {
     Random {
         lo: u16,
         hi: u16,
+    },
+    /// Group `group` started a voice less than `ms` milliseconds before
+    /// this note ([`ir::StartRule::Recent`]).
+    Recent {
+        group: u32,
+        ms: u32,
     },
 }
 
@@ -673,8 +681,30 @@ pub struct Zone {
     pub release_decay_db: f32,
     /// Ignores note-off and plays to the end (drums, one-shots).
     pub one_shot: bool,
+    /// Its voices end through their release when their key's polyphonic
+    /// aftertouch rises above this ([`ir::Group::pressure_stop`]).
+    pub pressure_stop: Option<u8>,
+    /// Shared release group ([`ir::Group::release_group`]) plus one, so the
+    /// niche keeps [`Zone`] inside its footprint budget; read it with
+    /// [`Zone::release_group`].
+    pub release_group_plus_one: Option<std::num::NonZeroU16>,
     /// Per-zone sample-position envelopes read by [`ir::Source::ZoneEnvelope`].
     pub envelopes: Vec<ir::ZoneEnvelope>,
+}
+
+impl Zone {
+    /// The zone's shared release group ([`ir::Group::release_group`]).
+    #[must_use]
+    pub fn release_group(&self) -> Option<u32> {
+        self.release_group_plus_one.map(|g| u32::from(g.get()) - 1)
+    }
+
+    /// Sets the shared release group; one past `u16::MAX - 1` is dropped.
+    pub fn set_release_group(&mut self, g: Option<u32>) {
+        self.release_group_plus_one = g
+            .and_then(|g| u16::try_from(g).ok()?.checked_add(1))
+            .and_then(std::num::NonZeroU16::new);
+    }
 }
 
 impl Zone {
@@ -732,6 +762,8 @@ impl Zone {
             pan: 0.0,
             release_decay_db: 0.0,
             one_shot: false,
+            pressure_stop: None,
+            release_group_plus_one: None,
             envelopes: Vec::new(),
         }
     }
@@ -752,6 +784,9 @@ pub struct Bus {
     pub to_main: bool,
     /// The stem it plays on ([`ir::Bus::output`]).
     pub output: u8,
+    /// Mute and solo as the patch starts ([`ir::Bus::muted`], [`ir::Bus::solo`]).
+    pub muted: bool,
+    pub solo: bool,
     /// A disabled bus starts no voices (purged mic): it costs no CPU.
     pub enabled: bool,
     /// Routes moving its inserts ([`ir::Bus::mods`]) and the blends they read.
@@ -857,6 +892,34 @@ pub struct Dormant {
 }
 
 impl Plan {
+    /// Which buses start silent: a bus's own mute, or another bus's solo
+    /// when no soloed bus reaches it. A soloed bus's send returns stay
+    /// heard (sends only reach later buses, so one pass carries it down
+    /// every chain), as the mixer resolves solo live.
+    #[must_use]
+    pub fn silenced_buses(&self) -> Vec<bool> {
+        let any_solo = self.buses.iter().any(|b| b.solo);
+        let mut heard = vec![false; self.buses.len()];
+        for (i, b) in self.buses.iter().enumerate() {
+            let Some(here) = heard.get_mut(i) else {
+                continue;
+            };
+            *here |= b.solo;
+            if *here {
+                for send in &b.sends {
+                    if let Some(h) = heard.get_mut(send.bus) {
+                        *h = true;
+                    }
+                }
+            }
+        }
+        self.buses
+            .iter()
+            .zip(heard)
+            .map(|(b, heard)| b.muted || (any_solo && !heard))
+            .collect()
+    }
+
     /// Stems a bus can play on: the main (0) and 15 more.
     pub const STEMS: u8 = 16;
 
@@ -924,6 +987,8 @@ impl Plan {
                 sends: Vec::new(),
                 to_main: true,
                 output: 0,
+                muted: false,
+                solo: false,
                 enabled: true,
                 mods: Vec::new(),
                 blends: Vec::new(),

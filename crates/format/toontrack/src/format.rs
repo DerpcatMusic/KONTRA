@@ -1,8 +1,11 @@
 //! [`Toontrack`]: the [`Format`] that loads `.s20` projects and `.sd3p`
 //! presets with the library they name.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use kontra_format::{
     Confidence, EntryRef, Format, FormatError, FormatId, LoadCx, Notes, ProtectionStatus,
@@ -12,6 +15,7 @@ use kontra_ir as ir;
 
 use crate::config::{self, Unknowns};
 use crate::kit::{self, LibraryConf};
+use crate::layout::{self, KitLayout};
 use crate::library::{self, Library};
 use crate::translate::{self, Sound};
 use crate::{bank, stats, text};
@@ -27,7 +31,9 @@ impl Toontrack {
 /// Preset extensions: SD2 projects and SD3 presets.
 pub const EXTENSIONS: &[&str] = &["s20", "sd3p"];
 
-fn is_preset(path: &Path) -> bool {
+/// Whether `path` has a Toontrack preset extension (`.s20` or `.sd3p`).
+#[must_use]
+pub fn is_preset(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
@@ -91,18 +97,17 @@ pub fn find_library(preset: &Path, id: &str, roots: &[PathBuf]) -> Option<PathBu
     None
 }
 
-/// Reads and translates the preset at `path`, its library found among
-/// `roots` (see [`find_library`]); notes land in the instrument's diagnostics.
-///
-/// # Errors
-/// The preset is unreadable or malformed, or its library is missing (the
-/// error names the library).
-pub fn load(path: &Path, roots: &[PathBuf]) -> Result<ir::Instrument, FormatError> {
+/// Parsed preset + resolved library directory.
+fn read_preset(
+    path: &Path,
+    roots: &[PathBuf],
+    overrides: &BTreeMap<String, String>,
+) -> Result<(config::Preset, Unknowns, PathBuf), FormatError> {
     let bytes = std::fs::read(path).map_err(|e| io_error(path, e))?;
     let nodes = text::parse_bytes(&bytes)
         .map_err(|e| FormatError::malformed(path, "toontrack preset", e.to_string()))?;
     let mut unknown = Unknowns::default();
-    let preset = config::preset(&nodes, &mut unknown);
+    let mut preset = config::preset(&nodes, &mut unknown);
     if preset.soundlib.is_empty() {
         return Err(FormatError::malformed(
             path,
@@ -110,33 +115,137 @@ pub fn load(path: &Path, roots: &[PathBuf]) -> Result<ir::Instrument, FormatErro
             "names no soundlib",
         ));
     }
+    kit::apply_overrides(&mut preset, overrides);
     let dir = find_library(path, &preset.soundlib, roots).ok_or_else(|| {
         FormatError::not_found(
             path,
             format!("Toontrack library {} is not installed", preset.soundlib),
         )
     })?;
-    let lib = Library::open(&dir).map_err(|e| io_error(&dir, e))?;
+    Ok((preset, unknown, dir))
+}
+
+/// Cached immutable library configs, bank indexes, and take headers, so
+/// swapping a drum re-translates only the changed kit without re-scanning
+/// `soundstats` or every `.obw` `oidx` table.
+struct CachedLibrary {
+    stamp: (Option<SystemTime>, u64, usize),
+    conf: LibraryConf,
+    sound: Sound,
+    heads: Mutex<HashMap<(usize, u64, u64), bank::Head>>,
+}
+
+static LIBRARY_CACHE: LazyLock<Mutex<HashMap<PathBuf, Arc<CachedLibrary>>>> =
+    LazyLock::new(Mutex::default);
+
+fn library_stamp(dir: &Path) -> (Option<SystemTime>, u64, usize) {
+    let meta = std::fs::metadata(dir.join("Sounds/soundstats")).ok();
+    let bank_count = library::banks(dir).len();
+    (
+        meta.as_ref().and_then(|m| m.modified().ok()),
+        meta.map_or(0, |m| m.len()),
+        bank_count,
+    )
+}
+
+fn open_cached_library(dir: &Path) -> Result<Arc<CachedLibrary>, FormatError> {
+    let stamp = library_stamp(dir);
+    {
+        let guard = LIBRARY_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(hit) = guard.get(dir)
+            && hit.stamp == stamp
+        {
+            return Ok(Arc::clone(hit));
+        }
+    }
+    let lib = Library::open(dir).map_err(|e| io_error(dir, e))?;
     let conf = LibraryConf::read(&lib)
-        .map_err(|e| FormatError::malformed(&dir, "toontrack library config", e))?;
+        .map_err(|e| FormatError::malformed(dir, "toontrack library config", e))?;
     let stats_path = dir.join("Sounds/soundstats");
     let stats_text = std::fs::read(&stats_path).map_err(|e| io_error(&stats_path, e))?;
     let stats = stats::parse(&String::from_utf8_lossy(&stats_text))
         .map_err(|e| FormatError::malformed(&stats_path, "soundstats", e.to_string()))?;
-    let mut files = Vec::new();
     let mut banks = Vec::new();
-    for p in library::banks(&dir) {
+    for p in library::banks(dir) {
         let f = File::open(&p).map_err(|e| io_error(&p, e))?;
         let b = bank::read(&f)
             .map_err(|e| FormatError::malformed(&p, "toontrack bank", e.to_string()))?;
-        files.push(f);
         banks.push((p, b));
     }
-    let sound = Sound { stats, banks };
+    let cached = Arc::new(CachedLibrary {
+        stamp,
+        conf,
+        sound: Sound { stats, banks },
+        heads: Mutex::new(HashMap::new()),
+    });
+    let mut guard = LIBRARY_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.len() >= 4 {
+        guard.clear();
+    }
+    guard.insert(dir.to_path_buf(), Arc::clone(&cached));
+    Ok(cached)
+}
+
+/// Everything a UI frontend needs to draw and edit a preset's kit view.
+#[derive(Clone, Debug)]
+pub struct KitView {
+    pub library_dir: PathBuf,
+    pub conf: LibraryConf,
+    pub kit: kit::Kit,
+    pub layout: Option<KitLayout>,
+}
+
+/// Reads the kit structure and `KitLayout` for `path` (with optional load-time
+/// overrides), without touching `.obw` sound banks.
+///
+/// # Errors
+/// When the preset or library configs cannot be read.
+pub fn inspect_kit(
+    path: &Path,
+    roots: &[PathBuf],
+    overrides: &BTreeMap<String, String>,
+) -> Result<KitView, FormatError> {
+    let (preset, unknown, dir) = read_preset(path, roots, overrides)?;
+    let lib = Library::open(&dir).map_err(|e| io_error(&dir, e))?;
+    let conf = LibraryConf::read(&lib)
+        .map_err(|e| FormatError::malformed(&dir, "toontrack library config", e))?;
     let mut kit = kit::build(&conf, &preset);
     kit.unknown.0.extend(unknown.0);
+    let layout = layout::read_layout(&dir);
+    Ok(KitView {
+        library_dir: dir,
+        conf,
+        kit,
+        layout,
+    })
+}
+
+/// Reads and translates the preset at `path`, its library found among
+/// `roots` (see [`find_library`]); notes land in the instrument's diagnostics.
+///
+/// # Errors
+/// The preset is unreadable or malformed, or its library is missing (the
+/// error names the library).
+pub fn load(path: &Path, roots: &[PathBuf]) -> Result<ir::Instrument, FormatError> {
+    load_with_options(path, roots, &BTreeMap::new())
+}
+
+/// Like [`load`], applying load-time option `overrides` (`"drum.<Position>" -> "<code|>"`).
+///
+/// # Errors
+/// Same as [`load`].
+pub fn load_with_options(
+    path: &Path,
+    roots: &[PathBuf],
+    overrides: &BTreeMap<String, String>,
+) -> Result<ir::Instrument, FormatError> {
+    let (preset, unknown, dir) = read_preset(path, roots, overrides)?;
+    let cached = open_cached_library(&dir)?;
+    let mut files: Vec<Option<File>> = (0..cached.sound.banks.len()).map(|_| None).collect();
+    let mut kit = kit::build(&cached.conf, &preset);
+    kit.unknown.0.extend(unknown.0);
     let mut notes = Notes::default();
-    for (p, b) in &sound.banks {
+    for (p, b) in &cached.sound.banks {
         if b.offset_mismatches > 0 {
             notes.add(
                 ir::Impact::Latent,
@@ -145,11 +254,38 @@ pub fn load(path: &Path, roots: &[PathBuf]) -> Result<ir::Instrument, FormatErro
             );
         }
     }
-    let mut head = |i: usize, t: &bank::Take| match files.get(i) {
-        Some(f) => bank::head(f, t.offset, t.size),
-        None => Err(std::io::Error::other("no such bank")),
+    let mut head = |i: usize, t: &bank::Take| {
+        let key = (i, t.offset, t.size);
+        {
+            let guard = cached.heads.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(&h) = guard.get(&key) {
+                return Ok(h);
+            }
+        }
+        let slot = files
+            .get_mut(i)
+            .ok_or_else(|| std::io::Error::other("no such bank"))?;
+        let file = match slot {
+            Some(f) => f,
+            None => {
+                let p = &cached
+                    .sound
+                    .banks
+                    .get(i)
+                    .ok_or_else(|| std::io::Error::other("no such bank"))?
+                    .0;
+                slot.insert(File::open(p)?)
+            }
+        };
+        let h = bank::head(file, t.offset, t.size)?;
+        cached
+            .heads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, h);
+        Ok(h)
     };
-    let mut inst = translate::translate(&kit, &sound, &mut head, &mut notes);
+    let mut inst = translate::translate(&kit, &cached.sound, &mut head, &mut notes);
     inst.name = path
         .file_stem()
         .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
@@ -199,7 +335,7 @@ impl Format for Toontrack {
     }
 
     fn load(&self, entry: &EntryRef, cx: &mut LoadCx<'_>) -> Result<ir::Instrument, FormatError> {
-        let inst = load(&entry.full_path(), &library_roots())?;
+        let inst = load_with_options(&entry.full_path(), &library_roots(), &cx.options.overrides)?;
         cx.diag.record_diagnostics(&inst.diagnostics);
         Ok(inst)
     }

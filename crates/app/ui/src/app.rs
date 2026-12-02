@@ -137,6 +137,7 @@ pub struct Part {
     pub level: Vec<[f64; 2]>,
     pub solo: bool,
     pub mute: bool,
+    pub note_length: bool,
     pub velocity: u8,
     pub articulations: Vec<(String, Option<u8>)>,
     pub articulation: usize,
@@ -393,6 +394,8 @@ pub enum Action {
     Tune(usize, f64),
     Solo(usize, bool),
     Mute(usize, bool),
+    /// Play only for the MIDI note length (force a click-free 0 release).
+    NoteLength(usize, bool),
     BusVolume {
         part: usize,
         bus: u16,
@@ -420,6 +423,12 @@ pub enum Action {
         send: u8,
         level: f32,
     },
+    /// Bus `bus` plays on stem `output` (0 the part's main output).
+    BusOutput {
+        part: usize,
+        bus: u16,
+        output: u8,
+    },
     /// Bypass, or an instrument send level, on slot `slot` of `rack`.
     SlotEdit {
         part: usize,
@@ -444,6 +453,19 @@ pub enum Action {
         cell: Option<u32>,
         value: f64,
         keys: kontra_ui_model::UiModifiers,
+    },
+    /// A note triggered directly by a widget with [`kontra_ui_model::Binding::Note`].
+    PartNote {
+        part: usize,
+        key: u8,
+        velocity: u8,
+        on: bool,
+    },
+    /// A load-time translator option changed by a widget with [`kontra_ui_model::Binding::Rebuild`].
+    Rebuild {
+        part: usize,
+        option: String,
+        value: String,
     },
     ControlText {
         part: usize,

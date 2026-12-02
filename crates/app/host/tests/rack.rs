@@ -68,12 +68,14 @@ fn part(name: &str) -> Part {
         mix: Mix::DEFAULT,
         solo: false,
         mute: false,
+        note_length: false,
         script: Default::default(),
         plan: None,
         delays: None,
         view: None,
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
+        load_overrides: Default::default(),
         modified: false,
         named: Default::default(),
         sounds: Default::default(),
@@ -2796,4 +2798,102 @@ fn a_restore_blocked_on_the_disk_returns_at_once_and_its_settings_land_after() {
     assert!(failed.is_empty(), "{failed:?}");
     let p = rack.parts()[0].as_ref().expect("the restored part is in");
     assert_eq!((p.mix.channel, p.mix.gain, p.mute), (3, 0.5, true));
+}
+
+#[test]
+fn note_length_switches_live_persists_in_saved_state_and_survives_reinstall() {
+    use kontra_engine::NOTE_LENGTH_FADE_SECONDS;
+    use kontra_host::state::{Saved, SavedPart};
+
+    let (mut rack, mut audio) = rack();
+    let mut plan = plan_of(rack.store_mut(), 0.5);
+    plan.zones[0].one_shot = true;
+    let plan = Arc::new(plan);
+    let e = Box::new(Engine::new(
+        Arc::clone(&plan),
+        rack.store_mut().client(),
+        RATE,
+    ));
+    rack.install(
+        0,
+        e,
+        Part {
+            path: Some("drums.s20".into()),
+            plan: Some(Arc::clone(&plan)),
+            ..part("drums")
+        },
+    );
+
+    let nl_fade = (NOTE_LENGTH_FADE_SECONDS * 48_000.0).round() as usize;
+    let render_block = |audio: &mut RackAudio, evs: &[(u32, Event)], frames: usize| -> f32 {
+        let mut left = frames;
+        let mut first = true;
+        let mut last = 0.0f32;
+        while left > 0 {
+            let n = left.min(BLOCK);
+            audio.process(n, if first { evs } else { &[] });
+            first = false;
+            last = audio.output(0, n).last().map_or(0.0, |s| s[0]);
+            left -= n;
+        }
+        last
+    };
+    let note_off = Event::NoteOff(kontra_engine::HostPattern {
+        port: 0,
+        channel: 0,
+        key: 60,
+        id: -1,
+        clap: false,
+    });
+
+    // Default off: one-shot keeps ringing after note-off.
+    assert!(render_block(&mut audio, &[(0, note(0))], 256) > 0.4);
+    assert!(
+        render_block(&mut audio, &[(0, note_off)], nl_fade * 2) > 0.4,
+        "one-shot rings when note_length is off"
+    );
+    rack.panic();
+    render_block(&mut audio, &[], nl_fade * 2);
+
+    // Toggle on live (no reload): sustains while held, stops after note-off.
+    rack.set_note_length(0, true);
+    assert!(rack.parts()[0].as_ref().unwrap().note_length);
+    assert!(render_block(&mut audio, &[(0, note(0))], 256) > 0.4);
+    assert!(
+        render_block(&mut audio, &[(0, note_off)], nl_fade * 2).abs() < 1e-6,
+        "one-shot stops on note-off when note_length is toggled on live"
+    );
+
+    // Persists in Saved JSON round-trip.
+    let saved = rack.save();
+    assert!(saved.parts[0].note_length);
+    let json = saved.write();
+    let parsed = Saved::parse(&json).unwrap();
+    assert!(parsed.parts[0].note_length);
+    // Legacy JSON without `note_length` deserializes as `false`.
+    let legacy = Saved::new(vec![SavedPart::new(0, "old.nki".into(), Mix::DEFAULT)]);
+    assert!(!legacy.write().contains("note_length"));
+    assert!(!Saved::parse(&legacy.write()).unwrap().parts[0].note_length);
+
+    // Reinstalling a fresh engine into the same slot (as drum swap does) preserves `note_length`.
+    let e2 = Box::new(Engine::new(
+        Arc::clone(&plan),
+        rack.store_mut().client(),
+        RATE,
+    ));
+    rack.install(
+        0,
+        e2,
+        Part {
+            path: Some("drums.s20".into()),
+            plan: Some(plan),
+            ..part("drums")
+        },
+    );
+    assert!(rack.parts()[0].as_ref().unwrap().note_length);
+    assert!(render_block(&mut audio, &[(0, note(0))], 256) > 0.4);
+    assert!(
+        render_block(&mut audio, &[(0, note_off)], nl_fade * 2).abs() < 1e-6,
+        "note_length must survive reinstall/swap"
+    );
 }

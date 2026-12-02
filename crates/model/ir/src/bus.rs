@@ -15,6 +15,12 @@ pub struct Bus {
     /// The instrument's stereo output it plays on: 0 its main (after the
     /// instrument's racks), `n` stem `n` beside it, which skips those racks.
     pub output: u8,
+    /// The mixer's mute as the patch was saved: it silences the bus, and
+    /// the player can lift it.
+    pub muted: bool,
+    /// The mixer's solo as the patch was saved: while any bus is soloed,
+    /// every bus that is not is silenced (the host resolves it).
+    pub solo: bool,
     /// Routes moving its inserts ([`ParamAddr::EffectParam`], `insert` a
     /// slot of [`Self::inserts`]) and its sends' levels
     /// ([`ParamAddr::BusSend`]), from sources no note owns (a controller,
@@ -44,6 +50,8 @@ impl Bus {
             sends: Vec::new(),
             to_main: true,
             output: 0,
+            muted: false,
+            solo: false,
             mods: Vec::new(),
             blends: Vec::new(),
             lfos: Vec::new(),

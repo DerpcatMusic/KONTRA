@@ -668,8 +668,10 @@ fn state(path: PathBuf) -> String {
         slot_types: Vec::new(),
         slot_responses: Vec::new(),
         mixer: Vec::new(),
+        load_overrides: Default::default(),
         preset: None,
         modified: false,
+        note_length: false,
     }]);
     saved.write()
 }

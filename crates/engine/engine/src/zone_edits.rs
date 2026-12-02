@@ -252,7 +252,7 @@ impl Engine {
     /// voice started). Not real-time.
     pub(crate) fn zones_moved(&mut self) {
         if std::mem::take(&mut self.zones_edited) {
-            self.zone_index = Arc::new(crate::zone_index::ZoneIndex::new(&self.plan.zones));
+            self.zone_index = Arc::new(crate::plan::ZoneIndex::new(&self.plan.zones));
             self.release_zones =
                 (self.plan.zones.iter()).any(|z| z.trigger == crate::Trigger::Release);
         }

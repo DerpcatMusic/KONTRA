@@ -4,7 +4,7 @@
 //! and only renders. They share nothing but the protocol's rings and cells,
 //! so no lock is reachable from audio.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -101,6 +101,8 @@ pub struct Part {
     pub mix: Mix,
     pub solo: bool,
     pub mute: bool,
+    /// Play only for the MIDI note length (force a click-free 0 release).
+    pub note_length: bool,
     pub script: ScriptState,
     pub plan: Option<Arc<Plan>>,
     pub delays: Option<Delays>,
@@ -109,6 +111,7 @@ pub struct Part {
     pub mixer: crate::mixer::Mixer,
     pub slot_types: Vec<(ir::RackAt, u8, u16)>,
     pub slot_responses: Vec<(ir::RackAt, u8, String)>,
+    pub load_overrides: BTreeMap<String, String>,
     pub modified: bool,
     pub named: named::Named,
     pub editor_state: crate::edit::PartEditorState,
@@ -598,16 +601,30 @@ impl Rack {
         scripts: &[Vec<String>],
         slots: &crate::state::LiveSlots,
     ) -> Result<(), crate::Error> {
+        self.load_saved_with_overrides(part, path, scripts, slots, BTreeMap::new())
+    }
+
+    /// [`Rack::load_saved`] translating with load-time options `overrides`
+    /// (a drum kit's swaps), which the part keeps.
+    pub(crate) fn load_saved_with_overrides(
+        &mut self,
+        part: usize,
+        path: &Path,
+        scripts: &[Vec<String>],
+        slots: &crate::state::LiveSlots,
+        overrides: BTreeMap<String, String>,
+    ) -> Result<(), crate::Error> {
         let path = &crate::relink::resolve(&self.libraries, path, &[]);
         if let Some(progress) = self.store.progress() {
             progress.begin();
         }
-        let mut instrument = crate::instrument::read_saved(path, scripts, &self.known.1)?;
+        let mut instrument =
+            crate::instrument::read_saved_with_options(path, scripts, &self.known.1, &overrides)?;
         for (script, saved) in instrument.scripts.iter_mut().zip(scripts) {
             script.saved.clone_from(saved);
         }
         instrument.recalled = false;
-        self.load_built(part, instrument, Some(path.to_owned()), slots)
+        self.load_built_with_overrides(part, instrument, Some(path.to_owned()), slots, overrides)
     }
 
     /// Saved script values for `part` as of the last [`Rack::tick`].
@@ -665,6 +682,17 @@ impl Rack {
         path: Option<PathBuf>,
         slots: &crate::state::LiveSlots,
     ) -> Result<(), crate::Error> {
+        self.load_built_with_overrides(part, instrument, path, slots, BTreeMap::new())
+    }
+
+    fn load_built_with_overrides(
+        &mut self,
+        part: usize,
+        instrument: ir::Instrument,
+        path: Option<PathBuf>,
+        slots: &crate::state::LiveSlots,
+        overrides: BTreeMap<String, String>,
+    ) -> Result<(), crate::Error> {
         check_part(part)?;
         let built = Self::build_part(
             instrument,
@@ -673,7 +701,52 @@ impl Rack {
             &self.moved,
             self.saves.as_deref(),
         );
-        self.install_built(part, built, path, slots)
+        self.install_built(part, built, path, slots, overrides)
+    }
+
+    /// Re-translates `part` with load-time option `option = value` (G6 `Binding::Rebuild`),
+    /// preserving all mixer edits, effect slots, and stream-store resident samples.
+    ///
+    /// # Errors
+    /// When `part` is out of range, has no source file, or re-translation fails.
+    pub fn rebuild_option(
+        &mut self,
+        part: usize,
+        option: String,
+        value: String,
+    ) -> Result<(), crate::Error> {
+        check_part(part)?;
+        let (path, scripts, slots, mut overrides) = {
+            let Some(p) = self.part(part) else {
+                return Ok(());
+            };
+            let Some(path) = p.path.clone().or_else(|| p.source.clone()) else {
+                return Ok(());
+            };
+            (
+                path,
+                self.saved_scripts(part),
+                p.slots(),
+                p.load_overrides.clone(),
+            )
+        };
+        overrides.insert(option, value);
+        let resolved = crate::relink::resolve(&self.libraries, &path, &[]);
+        let mut instrument = crate::instrument::read_saved_with_options(
+            &resolved,
+            &scripts,
+            &self.known.1,
+            &overrides,
+        )?;
+        for (script, saved) in instrument.scripts.iter_mut().zip(&scripts) {
+            script.saved.clone_from(saved);
+        }
+        instrument.recalled = false;
+        self.load_built_with_overrides(part, instrument, Some(resolved), &slots, overrides)?;
+        if let Some(p) = self.part_mut(part) {
+            p.modified = true;
+        }
+        Ok(())
     }
 
     /// Reads `instrument`'s samples into `store` and compiles its scripts.
@@ -730,6 +803,7 @@ impl Rack {
         built: Built,
         path: Option<PathBuf>,
         edits: &crate::state::LiveSlots,
+        overrides: BTreeMap<String, String>,
     ) -> Result<(), crate::Error> {
         check_part(part)?;
         let Built {
@@ -769,7 +843,12 @@ impl Rack {
         requests::init_tables(&mut engine, &self.store.client());
         let near = source.as_deref().or(path.as_deref());
         let view = crate::view::View::of(&loaded.faces, &loaded.pages, &engine, near)
-            .map(|view| view.with_waves(waves));
+            .map(|view| view.with_waves(waves))
+            .or_else(|| {
+                let preset = near.filter(|p| kontra_format_toontrack::format::is_preset(p))?;
+                let tree = crate::ui::toontrack::interface(preset, &overrides)?;
+                Some(crate::view::View::direct(tree))
+            });
         let sounds = crate::sound::Sounds::new(self.rate, engine.group_sounds());
         let mixer = crate::mixer::Mixer::with_edits(engine.plan(), edits);
         let lua_runtimes = std::mem::take(&mut loaded.lua_runtimes);
@@ -782,6 +861,7 @@ impl Rack {
             mixer,
             slot_types,
             slot_responses,
+            load_overrides: overrides,
             modified: false,
             named: named::Named::default(),
             editor_state: crate::edit::PartEditorState::default(),
@@ -794,6 +874,7 @@ impl Rack {
             mix: self.mix_of(part),
             solo: false,
             mute: false,
+            note_length: false,
             script: ScriptState {
                 vars: loaded.persist,
                 loaded: saved,
@@ -809,7 +890,7 @@ impl Rack {
     }
 
     /// Hands a built engine to `part`; `info` is what the rack keeps of it.
-    pub fn install(&mut self, part: usize, engine: Box<Engine>, mut info: Part) {
+    pub fn install(&mut self, part: usize, mut engine: Box<Engine>, mut info: Part) {
         let Some(slot) = self.parts.get_mut(part) else {
             return;
         };
@@ -834,13 +915,17 @@ impl Rack {
         info.script.generation = self.generation;
         info.script.mark_dirty();
         (info.script.ui_epoch_seen, info.script.persist_epoch_seen) = (0, 0);
-        let (solo, mute, mix) = slot.as_ref().map_or((info.solo, info.mute, info.mix), |p| {
-            (p.solo, p.mute, p.mix)
-        });
+        let (solo, mute, mix, note_length) = slot
+            .as_ref()
+            .map_or((info.solo, info.mute, info.mix, info.note_length), |p| {
+                (p.solo, p.mute, p.mix, p.note_length)
+            });
+        engine.set_note_length(note_length);
         *slot = Some(Part {
             solo,
             mute,
             mix,
+            note_length,
             ..info
         });
         let generation = self.generation;
@@ -896,6 +981,19 @@ impl Rack {
         if let Some(p) = self.part_mut(part) {
             (p.solo, p.mute) = (solo, mute);
             self.resend_mix();
+        }
+    }
+
+    /// Switches play-only-for-note-length (forced 0-release) live on `part`.
+    pub fn set_note_length(&mut self, part: usize, on: bool) {
+        if let Some(p) = self.part_mut(part) {
+            p.note_length = on;
+            let generation = p.script.generation;
+            self.send(Command::NoteLength {
+                part,
+                generation,
+                on,
+            });
         }
     }
 
@@ -1123,8 +1221,10 @@ impl Rack {
         let Some(generation) = self.part_generation(part) else {
             return;
         };
-        if let Some(Some(p)) = self.parts.get_mut(part) {
-            p.mixer.note_param(scope, addr, value);
+        if let Some(Some(p)) = self.parts.get_mut(part)
+            && p.mixer.note_param(scope, addr, value)
+        {
+            p.modified = true;
         }
         self.send(Command::SetParam {
             part,
@@ -1148,7 +1248,10 @@ impl Rack {
             .parts
             .get_mut(part)
             .and_then(Option::as_mut)
-            .map_or_else(Vec::new, |p| p.mixer.set_mute(bus, muted));
+            .map_or_else(Vec::new, |p| {
+                p.modified = true;
+                p.mixer.set_mute(bus, muted)
+            });
         for (bus, effective_mute) in updates {
             self.send(Command::BusMute {
                 part,
@@ -1172,7 +1275,10 @@ impl Rack {
             .parts
             .get_mut(part)
             .and_then(Option::as_mut)
-            .map_or_else(Vec::new, |p| p.mixer.set_solo(bus, solo));
+            .map_or_else(Vec::new, |p| {
+                p.modified = true;
+                p.mixer.set_solo(bus, solo)
+            });
         for (bus, effective_mute) in updates {
             self.send(Command::BusMute {
                 part,
@@ -1201,6 +1307,11 @@ impl Rack {
         };
         if let Some(Some(p)) = self.parts.get_mut(part) {
             p.mixer.edit_slot(rack, slot, edit);
+            p.modified = true;
+        }
+        if let ir::RackAt::Group(g) = at {
+            self.rebuild_group(part, g, None);
+            return;
         }
         self.send(Command::SlotEdit {
             part,
@@ -1212,10 +1323,11 @@ impl Rack {
         });
     }
 
-    /// Replaces slot `slot` of `rack` with the plan's effect type `ty`
-    /// ([`kontra_protocol::mixer::SlotChoice::ty`]), or empties it (`None`).
+    /// Replaces slot `slot` of `rack` with neutral kind `ty` (an index into
+    /// [`crate::kinds::all`], as [`kontra_protocol::mixer::SlotChoice::ty`]
+    /// gives it), or empties it (`None`). The same kinds serve every format.
     /// The unit is built here, off the audio thread, and swapped in between
-    /// blocks; a typed swap is saved with the part like a script's.
+    /// blocks; the swap is saved with the part as a mixer edit.
     pub fn swap_slot(
         &mut self,
         part: usize,
@@ -1228,37 +1340,40 @@ impl Rack {
         else {
             return;
         };
+        let kind = match ty {
+            Some(ty) => match crate::kinds::all().get(usize::from(ty)) {
+                Some(k) => Some(k.name),
+                None => return,
+            },
+            None => None,
+        };
+        let effect = kind.and_then(|k| crate::kinds::unit(k, at));
         let rate = self.rate;
         let Some(Some(p)) = self.parts.get_mut(part) else {
             return;
         };
-        let plan = p.plan.clone();
-        let types = plan
-            .as_deref()
-            .map_or(&[][..], |plan| &plan.slot_shapes.types[..]);
-        let chosen = ty.and_then(|ty| types.get(usize::from(ty)));
-        if ty.is_some() && chosen.is_none() {
+        let appends = (p.plan.as_deref()).is_some_and(|plan| crate::mixer::appends(plan, at, slot));
+        if appends && kind.is_none() {
             return;
         }
-        let effect = chosen.and_then(|t| t.effect.clone()).map(|e| match at {
-            // A send slot carries only the wet signal, as a script's load does.
-            ir::RackAt::Sends => ir::Effect { dry: 0.0, ..e },
-            _ => e,
-        });
-        let name = effect
-            .as_ref()
-            .map(|e| crate::mixer::effect_name(&e.kind).to_owned());
-        p.mixer.swap_slot(rack, slot, name);
-        // What the slot held goes; a type replacing it is saved as one.
+        p.mixer.swap_slot(rack, slot, kind.map(str::to_owned));
+        p.modified = true;
+        if appends {
+            self.append_slot(part, at);
+            return;
+        }
+        // What a script loaded into the slot goes with what it held.
         p.slot_types.retain(|&(a, s, _)| (a, s) != (at, slot));
         p.slot_responses.retain(|&(a, s, _)| (a, s) != (at, slot));
-        if let Some(ty) = ty {
-            p.slot_types.push((at, slot, ty));
+        if let ir::RackAt::Group(g) = at {
+            self.rebuild_group(part, g, Some((slot, effect)));
+            return;
         }
+        let plan = p.plan.clone();
         let request = EffectRequest {
             at,
             slot,
-            ty,
+            ty: None,
             effect,
             response: None,
             script: 0,
@@ -1271,6 +1386,100 @@ impl Rack {
             generation,
             unit: Box::new(Some(unit)),
         });
+    }
+
+    /// Plays IR bus `bus` on stem `output` (0 the main) while the part plays.
+    /// The graph its plan lowers to is built here, off the audio thread, and
+    /// swapped in with the plan; the engine fades the bus out and back in
+    /// around the swap. The route is saved with the part as a mixer edit. A
+    /// patch whose own graph routes its buses keeps it (no stems offered).
+    pub fn route_bus(&mut self, part: usize, bus: u16, output: u8) {
+        let Some(generation) = self.part_generation(part) else {
+            return;
+        };
+        let rate = self.rate;
+        let Some(Some(p)) = self.parts.get_mut(part) else {
+            return;
+        };
+        if output >= p.mixer.model().stems {
+            return;
+        }
+        let Some(mut plan) = p.plan.as_deref().cloned() else {
+            return;
+        };
+        let b = usize::from(bus);
+        if plan.buses.get(b).is_none_or(|x| x.output == output) {
+            return;
+        }
+        p.mixer.route(bus, output);
+        p.modified = true;
+        crate::mixer::put(&mut plan, p.mixer.edits());
+        let racks =
+            kontra_engine::PreparedRacks::build(&plan, rate, false, &[], &[]).route(&plan, rate, b);
+        let plan = Arc::new(plan);
+        p.plan = Some(Arc::clone(&plan));
+        self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
+    }
+
+    /// The player added an effect past the end of rack `at`: the engine's
+    /// racks have a fixed slot count, so the rack is built again here, off
+    /// the audio thread, from the part's plan with the mixer's edits put in
+    /// (which grow it, [`crate::mixer::put`]), and swapped in between blocks
+    /// with the plan.
+    fn append_slot(&mut self, part: usize, at: ir::RackAt) {
+        let Some(generation) = self.part_generation(part) else {
+            return;
+        };
+        let rate = self.rate;
+        let Some(Some(p)) = self.parts.get_mut(part) else {
+            return;
+        };
+        let Some(mut plan) = p.plan.as_deref().cloned() else {
+            return;
+        };
+        crate::mixer::put(&mut plan, p.mixer.edits());
+        let build = |program, buses: &[usize]| {
+            kontra_engine::PreparedRacks::build(&plan, rate, program, buses, &[])
+        };
+        let racks = match at {
+            ir::RackAt::Inserts => build(true, &[]),
+            ir::RackAt::MainBus => build(false, &[0]),
+            ir::RackAt::Bus(b) => build(false, &[usize::from(b) + 1]),
+            ir::RackAt::Group(_) | ir::RackAt::Main | ir::RackAt::Sends => return,
+        };
+        let plan = Arc::new(plan);
+        // The model shows the new slot and room for one more.
+        p.mixer.refresh(&plan);
+        p.plan = Some(Arc::clone(&plan));
+        self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
+    }
+
+    /// Group `g`'s chain is run by every voice of it, so it has no slot to
+    /// edit in place: its racks are built again here, off the audio thread,
+    /// from the part's plan with the mixer's edits put in (and slot `slot`
+    /// holding `effect` for a swap), and swapped in between blocks with the
+    /// plan, as a script's plan edit is.
+    fn rebuild_group(&mut self, part: usize, g: u32, swap: Option<(u8, Option<ir::Effect>)>) {
+        let (Some(generation), Ok(group)) = (self.part_generation(part), usize::try_from(g)) else {
+            return;
+        };
+        let rate = self.rate;
+        let Some(Some(p)) = self.parts.get_mut(part) else {
+            return;
+        };
+        let Some(mut plan) = p.plan.as_deref().cloned() else {
+            return;
+        };
+        if let Some((slot, effect)) = swap
+            && let Some(s) = plan.slot_mut(ir::RackAt::Group(g), slot)
+        {
+            *s = effect;
+        }
+        crate::mixer::put(&mut plan, p.mixer.edits());
+        let racks = kontra_engine::PreparedRacks::build(&plan, rate, false, &[], &[group]);
+        let plan = Arc::new(plan);
+        p.plan = Some(Arc::clone(&plan));
+        self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
     }
 
     pub fn set_master(&mut self, gain: f32) {

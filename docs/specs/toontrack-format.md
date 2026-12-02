@@ -3,7 +3,7 @@ status: draft
 project: kontra
 owner: claude
 created: 2026-12-01
-updated: 2026-12-01
+updated: 2026-12-02
 proof_scope: external-api
 evidence_freshness_days: 180
 ---
@@ -58,21 +58,19 @@ the installed banks. B1 and B3 correct F4; `stream/src/ttpw.rs` follows them.
 | B9 | **Velocity → layer map** (built at load as a 128-entry table). With the knee `[L, H]` and `N` layers above it, layer `k` (0 = softest) covers velocities `L + ⌊k·w⌋ … L + ⌊(k+1)·w − 0.005⌋`, where `w = (H − L)/N`. Its nominal velocity is `L + ⌊(k + ½)·w⌋`. Velocities below `L` split evenly among the layers kept below the knee (layer 0 when there are none). A second table splits each layer's range evenly among that layer's slots in the same way. Soft level moves the knee: `L' = round((H + 1)·t/(1 + t))`, with `t = L/(H − L + 1) − log(softlev)/s` (`s` defaults to 10), clamped to 1…126. With `softlev = 1`, `L' = L`. | `[ref]` |
 | B10 | **Layers, regions and `laylim`.** At load, a hit's takes are grouped into layers by the layer number in their names (1–99); the takes of one layer are its slots. When the layers carry the region tags soft, main and hard (at most three groups), they fill B9's three velocity regions: below the knee (`v < L'`), the main range `L' ≤ v < H` (B9's last main layer ends at `H − 1`), and the hard region `H ≤ v ≤ 127`. Untagged hits: with `n` layers, the top layer becomes the hard layer when `n ≥ 3`, then the bottom layer becomes the soft layer when at least 3 remain; the rest are main. The soft and hard regions are not velocity-layered: their velocity span is split evenly among that one layer's takes (B9's second table). Note that with the default `H = 127` the hard layer sounds only at velocity 127. `laylim a b c` caps the takes kept per layer in the soft, main and hard regions (the highest-numbered takes are dropped). The cap is `min(pad value, global layer limit)`; a negative or absent value means 128 (no cap), and `0` unloads that region's layers. So `N` in B9 is the number of main layers left after this step, and the slots are the kept takes. | `[ref]`; `layerlimitpresetconf` uses `0 0 0` to drop whole articulations and `4 2 4`/`6 4 6` caps; presets use `laylim 6 4 6`, `4 2 4`, `2 2 4` |
 | B11 | **Velocity → gain (`velvol`).** Only pads with `velvol` scale gain by velocity (10,969 of the census pads have it). With `v` the played velocity and the chosen layer's nominal velocity `v_k` (B9): (1) `v < velocitycutoff c`: `g ×= (v − 1)/(c − 1)`. (2) `v` above the top layer's nominal: no change. (3) `v` below the lowest layer's nominal `v_0`, and `velvolsoft` is on (default on; presets write `velvolsoft 0` to turn it off): `g ×= exp(k·(v − v_0)/(H − L' + 1))` with `k` the same constant as softlev's `s` (default 10; 4 when the pad has no main layers). With `normalized n ≠ 0`: `g ← (n + 1)·g/(n·g + 1)`. (4) Otherwise, between `v_k` and the nominal `v_j` of the next layer towards `v`: `g ×= (E_j/E_k)^(½·(v − v_k)/(v_j − v_k))`, where `E` is each layer's first-take level statistic from `soundstats` (read as the `_intensity` value). This is applied only when `E` grows towards `v`. `velvoldown` makes a played velocity just under a layer use the louder layer and scale it down. | `[ref]`; `_intensity` rises with layer in 227 of 380 Avatar hit groups |
-| B12 | **Take choice (`cycle`, `random`, `semimax`).** Three pad flags: `H` (cycle through a layer's takes), `S` (borrow neighbouring layers) and random. Defaults: `H` on, random on, `S` off, `randomseed 1`. All randomness uses one per-pad LCG, `x ← (5108197·x + 7033231) mod 15485863`. *In-layer pick:* each layer keeps a cursor `c` over its `n` takes. The pick is take `c`; then `c ← c + 1`, plus `(x >> 3) mod (n − 1)` when random is on, wrapped mod `n`. Random order therefore never repeats the take just played. With `H` off, the layer's first take always plays. *Layer borrowing (`S`)*: active only if the pad has ≥ 2 main layers, the same layer was hit less than 0.5 s ago, and (with `H` on) the layer has fewer than `semimax` takes (default 4). The candidates are the layer's own takes plus one slot for each adjacent layer (`nohardsemi` limits the top neighbour). The candidate is drawn as `(x >> 2) mod count`, and the two layers used most recently are avoided. B11 then rescales the borrowed layer to the played velocity. | `[ref]`; census: `cycle S` 11,090 pads (adds `S`), `cycle NOT H` 378, `cycle NOT S` 510; no preset writes `random`/`randomseed` (defaults hold) |
-| B13 | **Mic levels and bleed.** Each pad has a per-mic table: a use flag (`usemic`), `closemic` (the pad's own mic), `stereomic` (left of a pair), `phasemic` (polarity flip) and `mutemic`, plus a level. A hit starts one voice per used mic with gain `pan × velocity gain (B11) × level` (negated if `phasemic`). The level is a **linear amplitude factor** (1 = unity, 0 = silent); `leakvolume` sets it (B8). A non-close mic does not start a voice at all when its mixer channel's bleed is muted. Mixer channels carry `leakvol f` (linear bleed level, default 1) and `nobleed 0/1`; `nobleed 1` is the older spelling of `leakvol 0`. | `[ref]`; 709 distinct level values in the presets span 0.025–2.07 (−32 … +6.3 dB), and only 92 of them fall on 0.1 dB steps, so they are stored linear, not in dB |
-| B14 | **Note-off and aftertouch fades.** Pad keys: `fade 0/1`, `fadestart 0/1`, `fadetime t` (s), `fadexambient t` (s), `faderelaxtime t` (s), `faderatio 0/1`, `blocknoteoff 0/1`, `aftertouchrelay`, `noteoffrelay`, `aftertoucher <pad>`. With `fade 1`, `fadestart 0` and `fadetime > 0`, an event fades **every still-sounding hit of the same pad**. The event is a note-off when `blocknoteoff 0`, or polyphonic aftertouch when `blocknoteoff 1` (the cymbal grab). The fade is a **linear amplitude ramp to silence** over `fadetime × samplerate` samples, starting at once. Ambience mics fade over an extra `fadexambient` seconds, and each mic adds its own pre-delay. A new fade on a voice that is already fading keeps the current level and ends at the earlier end point. If the voices end before the fade would finish, nothing happens. `faderelaxtime r > 0` caps the length at `23.03·r` s (that is `−r·ln 10⁻¹⁰`); the `fadexambient` extension is added after the cap, so an ambience fade can exceed it. `faderatio 1` measures time in the hit's own time base instead of the sample rate. With `fadestart 1`, the fade is set up when the note starts, so the hit is cut to `fadetime`. `aftertouchrelay` (aftertouch) and `noteoffrelay` (note-off) do not fade. They forward the event as a note to the `aftertoucher` pad (B15 *TailMute*). | `[ref]`; presets: `fade 1` 1,986, `blocknoteoff 1` 2,186, `fadestart 0` 2,054, `fadetime` mostly 0.35 / 0.8 / 0.2 s, `fadexambient` and `faderelaxtime` rare |
-| B15 | **Cross-pad chokes, hi-hat and mute groups are data**, written as `group <TYPE> <name> { … }` blocks in the library `GM-padconf` (`SET NAME v` defines `$NAME`, and `TEMPLATE … END` / `USE T args` expand `$1`…). The types are `MUTE`, `BEAT`, `TRANSMUTE`, `BUNDLE`, `COLLECTOR`, `RECEIVER`, `KEEPER`, `RELEASER`, `SENDER`, `MAP` and `DISTRIBUTION`. Every group takes `member <pad or group>` (a group may not join itself), `valuekind n` and `inactive`. Transmute-type keys: `crossfade t` (s, default 0.003), `loss f`, `velloss f`, `time`/`timeix`/`level`, `matchatstart`, `matchphase`, `volvel`, `skipfrontal`. Distribution keys: `transmute`, `startaction`, `transition`, `split`, `ignore0`, `velocity n`, `timelimit t`, `start2`, `blockctrltm`, `skip up\|down`. A `DISTRIBUTION X` also creates the controller pads `XCtrl` and `XTrig`. `MAP` lists `map n` thresholds over a controller pad. In the Avatar data: (a) the hi-hat is `DISTRIBUTION distHats` (tight, closed, open 1–4, open), selected by `MAP hatsCtrlMap` with thresholds `126 120 90 60 30 8` on `hatsCtrl` (CC4 in presets), so it has **seven discrete openness steps**. A change of step while a hit rings transmutes it with a 0.02 s crossfade. (b) The pedal chick (`hatsPL`) releases all ringing hat articulations through `TRANSMUTE hatsPedalizer` (0.02 s). (c) `MUTE mutecrashN { fade 0.18 }` chokes crash N when its muted articulation plays. (d) `TailMute`: aftertouch on a crash relays to a gathered tail pad sourced from the muted take (`loss 0.5`). Presets add `HatsSplash on sens` and `HatsPedalMode` (`hhLibDefault`, `hhEDrum`, `hhLegacy`, `hhNeverTM`). | grammar `[ref]`; group roles from the Avatar `GM-padconf` text |
+| B12 | **Take choice (`cycle`, `random`, `semimax`).** Three pad flags: `H` (cycle through a layer's takes), `S` (borrow neighbouring layers) and random. Defaults: `H` on, random on, `S` off, `randomseed 1`. All randomness uses one per-pad LCG, `x ← (5108197·x + 7033231) mod 15485863`. *In-layer pick:* each layer keeps a cursor `c` over its `n` takes. The pick is take `c`; then `c ← c + 1`, plus `(x >> 3) mod (n − 1)` when random is on, wrapped mod `n`. Random order therefore never repeats the take just played. With `H` off, the layer's first take always plays. *Layer borrowing (`S`)*: active only if the pad has ≥ 2 main layers, the same layer was hit less than 0.5 s ago, and (with `H` on) the layer has fewer than `semimax` takes (default 4). The candidates are the layer's own takes plus one slot for each adjacent layer (`nohardsemi` limits the top neighbour). The layer played on the previous hit loses its slot, then the candidate is drawn as `(x >> 2) mod count`: a neighbour never plays twice in a row, and a layer with one take always changes. With one own take and one neighbour, hits alternate; one draw in four (`x & 0x18 = 0`) repeats the last layer once, never twice. B11 then rescales the borrowed layer to the played velocity. | `[ref]`; census: `cycle S` 11,090 pads (adds `S`), `cycle NOT H` 378, `cycle NOT S` 510; no preset writes `random`/`randomseed` (defaults hold) |
+| B13 | **Mic levels and bleed.** Each pad has a per-mic table: a use flag (`usemic`), `closemic` (the pad's own mic), `stereomic` (left of a pair), `phasemic` (polarity flip) and `mutemic`, plus a level. A hit starts one voice per used mic with gain `pan × velocity gain (B11) × level` (negated if `phasemic`). The level is a **linear amplitude factor** (1 = unity, 0 = silent); `leakvolume` sets it (B8). A non-close mic does not start a voice at all when its mixer channel's bleed is muted. Mixer channels carry `leakvol f` (linear bleed level, default 1) and `nobleed 0/1`; `nobleed 1` is the older spelling of `leakvol 0`. At run time `leakvol` is a linear gain on the sum of the channel's bleed (non-close) voices; close voices do not get it. | `[ref]`; 709 distinct level values in the presets span 0.025–2.07 (−32 … +6.3 dB), and only 92 of them fall on 0.1 dB steps, so they are stored linear, not in dB |
+| B14 | **Note-off and aftertouch fades.** Pad keys: `fade 0/1`, `fadestart 0/1`, `fadetime t` (s), `fadexambient t` (s), `faderelaxtime t` (s), `faderatio 0/1`, `blocknoteoff 0/1`, `aftertouchrelay`, `noteoffrelay`, `aftertoucher <pad>`. With `fade 1`, `fadestart 0` and `fadetime > 0`, an event fades **every still-sounding hit of the same pad**. The event is a note-off when `blocknoteoff 0`, or polyphonic aftertouch when `blocknoteoff 1` (the cymbal grab). The grab is a fixed threshold, not a curve: pressure that rises from 64 or less to above 64 (65–127) starts the fade; the pressure value does not change the fade time. The fade is a **linear amplitude ramp to silence** over `fadetime × samplerate` samples, starting at once. Ambience mics fade over an extra `fadexambient` seconds, and each mic adds its own pre-delay. A new fade on a voice that is already fading keeps the current level and ends at the earlier end point. If the voices end before the fade would finish, nothing happens. `faderelaxtime r > 0` caps the length at `23.03·r` s (that is `−r·ln 10⁻¹⁰`); the `fadexambient` extension is added after the cap, so an ambience fade can exceed it. `faderatio 1` measures time in the hit's own time base instead of the sample rate. The mixer channel's `xtrafade x` changes every fade of its mic: `x < 0` adds `−x` seconds to each fade (after the cap, like `fadexambient`); `x > 0` fades every hit of that channel from its start to silence over `x` times the pitched sample length. With `fadestart 1`, the fade is set up when the note starts, so the hit is cut to `fadetime`. `aftertouchrelay` (aftertouch) and `noteoffrelay` (note-off) do not fade. They forward the event as a note to the `aftertoucher` pad (B15 *TailMute*). | `[ref]`; presets: `fade 1` 1,986, `blocknoteoff 1` 2,186, `fadestart 0` 2,054, `fadetime` mostly 0.35 / 0.8 / 0.2 s, `fadexambient` and `faderelaxtime` rare |
+| B15 | **Cross-pad chokes, hi-hat and mute groups are data**, written as `group <TYPE> <name> { … }` blocks in the library `GM-padconf` (`SET NAME v` defines `$NAME`, and `TEMPLATE … END` / `USE T args` expand `$1`…). The types are `MUTE`, `BEAT`, `TRANSMUTE`, `BUNDLE`, `COLLECTOR`, `RECEIVER`, `KEEPER`, `RELEASER`, `SENDER`, `MAP` and `DISTRIBUTION`. Every group takes `member <pad or group>` (a group may not join itself), `valuekind n` and `inactive`. Transmute-type keys: `crossfade t` (s, default 0.003), `loss f`, `velloss f`, `time`/`timeix`/`level`, `matchatstart`, `matchphase`, `volvel`, `skipfrontal`. Distribution keys: `transmute`, `startaction`, `transition`, `split`, `ignore0`, `velocity n`, `timelimit t`, `start2`, `blockctrltm`, `skip up\|down`. A `DISTRIBUTION X` also creates the controller pads `XCtrl` and `XTrig`. `MAP` lists `map n` thresholds over a controller pad. In the Avatar data: (a) the hi-hat is `DISTRIBUTION distHats` (tight, closed, open 1–4, open), selected by `MAP hatsCtrlMap` with thresholds `126 120 90 60 30 8` on `hatsCtrl` (CC4 in presets), so it has **seven discrete openness steps**. Each threshold is the inclusive lower edge of its step, and higher CC 4 is more closed: member `i` plays for `map_i ≤ v ≤ map_{i−1} − 1` (`map_{−1}` = 128, the last member down to 0), so tight is 126–127 and open is 0–7. A change of step while a hit rings transmutes it with a 0.02 s crossfade. (b) The pedal chick (`hatsPL`) releases all ringing hat articulations through `TRANSMUTE hatsPedalizer` (0.02 s). (c) `MUTE mutecrashN { fade 0.18 }` chokes crash N when its muted articulation plays. (d) `TailMute`: aftertouch on a crash relays to a gathered tail pad sourced from the muted take (`loss 0.5`). Presets add `HatsSplash on sens` and `HatsPedalMode` (`hhLibDefault`, `hhEDrum`, `hhLegacy`, `hhNeverTM`). | grammar `[ref]`; group roles from the Avatar `GM-padconf` text |
 | B16 | **Mixer effects (G4).** Slot grammar: `effect <slot> { sidechain "<ch>" effect <type> active 0/1 [presetname s] [linked] [reset] [prog n] <param-index> <value> … }`. Values are **normalised 0–1**. Type `0` is an empty slot, and `6` is an external plugin (`effectFUID`/`effectstring`). Legacy types remap: `1`,`2` → 10, `3` → 28, `4` → 44, `5` → 15. Types 10–44 index a built-in table in order: 10 EQ (10 bands × 13 params), 11 Classic Compressor, 12 Multiband Compressor, 13 Creative Filter, 14 1981 Classic Reverb, 15 Transient (attack, sustain), 16 Punch Exciter 180, 17 Tape Simulator, 18 Bitcrusher, 19 Valve Distortion Box, 20 Plate Reverb, 21 Room Reverb, 22 Hall Reverb, 23 Inverse Reverb, 24 Spring Reverb, 25 Distortion, 26 Filter Delay, 27 Phaser, 28 Frequency Gate, 29 Punch Exciter 361, 30 Tremolo, 31 1981 Classic Echo, 32 Auto-Wah, 33 String Machine Chorus, 34 Limiter Pedal, 35 Chorus, 36 Vibrato, 37 Flanger, 38 Dimension T, 39 Tape Delay, 40 Comp 76, 41 Comp 670, 42 EQ84, 43 Fat Muff, 44 Compressor/Limiter (threshold, ratio, attack, release, makeup, auto-makeup). The table also gives each parameter's index, label, unit class and natural default. | `[ref]`; preset type census: 10 ×1,532, 44 ×375, 15 ×263, 29 ×220, 17 ×174, 11 ×162, 40 ×158, all inside 10–44 |
-| B17 | **Mixer routing.** A channel block is named by its mic (`"<mic>" { … }`) with `pan` (0–1; a stereo pair's halves sit at 0 and 1), `volume` (linear), `phasereverse`, `solo`, `mute`, effect slots (B16), `leakvol`/`nobleed`/`xtrafade` (B13), `route …` and `send n { … }`. `route output n` targets hardware output `n`. `route buss n` targets bus `n`, and buses are numbered after the outputs (target = output count + `n`). `route n` is a raw target, and `track n` sets the channel's own index and its target. Send keys: `active`, `blocked`, `pan`, `volume`, `pre`, `post [fader]`, `visible`. | `[ref]`; Area 33 preset: 72 `route buss`, 60 `route output`, 20 `send` |
-| B18 | **KitLayout grammar** (all values integers unless noted). `Position "<name>" <ix> { Type, Coords x y, StandCoords x y, Angle n, BackgroundZ z, StandZ z, PosColorCorrection r g b, StandColorCorrection r g b, Brightness a b, Opacity n, Drum … }`. `Drum <id> <alt> { Background "<png>", Animation …, AnimationCoords x y, StateAnimCoords x y, PropButtCoords x y, EdgeDetection a b (defaults 220 7), CropSmallImage x0 y0 x1 y1 (corners sorted on read), BackgroundZ, StandZ, StandCoords, Art <pad> { Hilite, GenerateHilite 0/1, GenerateHiliteValue n, HiliteCoords x y, HitAreaCoords x y, Velocity f } }`. `<alt>` numbers the alternative drums for a position (`None -1` = empty). | `[ref]`; Avatar `KitLayout`: 19 positions, 78 drums, `EdgeDetection` first value 116–250 (mostly 220), `Angle` ∈ {1, 2, 3} |
+| B17 | **Mixer routing.** A channel block is named by its mic (`"<mic>" { … }`) with `pan` (0–1; a stereo pair's halves sit at 0 and 1), `volume` (linear), `phasereverse`, `solo`, `mute`, effect slots (B16), `leakvol`/`nobleed`/`xtrafade` (B13), `route …` and `send n { … }`. `route output n` targets hardware output `n`. `route buss n` targets bus `n`, and buses are numbered after the outputs (target = output count + `n`). `route n` is a raw target, and `track n` sets the channel's own index and its target. Send keys: `active`, `blocked`, `pan`, `volume`, `pre`, `post [fader]`, `visible`. A channel has 64 send slots: the first 32 send its own (close) voices to bus pairs 0–31, the last 32 send its bleed voices to the same pairs. `send n [count] { … }` lists the first `count` slots (16 when the line gives none) as `0…count−1`, and a later `n` names the bleed bank: `send 22` in a 16-slot file is the bleed send to pair 6. `output 0`/`output 1` are the main pair's halves, with their own level, pan and effect slots. A `.s20` `bleed { "<position>" { leakvolume … } }` block gives a position's pads their per-mic bleed levels. | `[ref]`; Area 33 preset: 72 `route buss`, 60 `route output`, 20 `send`; 54 of 67 bleed-bank sends in the local presets equal their own-voice send |
+| B18 | **KitLayout grammar** (all values integers unless noted). `Position "<name>" <ix> { Type, Coords x y, StandCoords x y, Angle n, BackgroundZ z, StandZ z, PosColorCorrection r g b, StandColorCorrection r g b, Brightness a b, Opacity n, Drum … }`. `Drum <id> <alt> { Background "<png>", Animation …, AnimationCoords x y, StateAnimCoords x y, PropButtCoords x y, EdgeDetection a b (defaults 220 7), CropSmallImage x0 y0 x1 y1 (corners sorted on read), BackgroundZ, StandZ, StandCoords, Art <pad> { Hilite, GenerateHilite 0/1, GenerateHiliteValue n, HiliteCoords x y, HitAreaCoords x y, Velocity f } }`. `<alt>` numbers the alternative drums for a position (`None -1` = empty). Resolved drawing laws (empirical against SL-Avatar PNGs and kit render): `Coords x y` is measured from the center of `Background.png` (`+X` right, `+Y` down; drums center on `(cx + x, cy + y)` and `StandCoords sx sy` aligns stand center horizontally at `cx + x + sx` and top edge vertically at `drum_top + sy`); `Angle` (`1..=3`) selects perspective PNG suffix (`1` = `_L45`/`_L`, `2` = `_C`/`_C45`/plain, `3` = `_R45`/`_R`); `EdgeDetection a b` uses alpha threshold `alpha >= a` (excluding soft drop shadows) with contour step `b`. | `[ref]`; Avatar `KitLayout`: 19 positions, 78 drums, `EdgeDetection` first value 116–250 (mostly 220), `Angle` ∈ {1, 2, 3}, 0 unknown keys |
 
 Still open from the binary. Each needs its own trace, so they are not
 claimed here:
-- Run-time meaning of each group type in B15 beyond the data's use: which way `MAP` thresholds compare, hysteresis, and how `HatsPedalMode` gates a step change.
-- `xtrafade` (a per-channel float, data mostly 0, −0.5, −1) and the run-time use of `leakvol`.
+- Run-time meaning of each group type in B15 beyond the data's use: hysteresis, and how `HatsPedalMode` gates a step change.
 - How B16's normalised 0–1 values map to each unit (the curves live in the effect DSP).
-- KitLayout drawing: the `Coords` origin, what `Angle` selects, and how `EdgeDetection` builds the hit mask.
-- Whether the B11 level statistic is exactly `_intensity`, and the aftertouch threshold for B14.
+- Whether the B11 level statistic is exactly `_intensity`.
 
 Readings chosen for these where the translator needs one: plan step 4b.
 
@@ -128,9 +126,9 @@ maths, not engine features.
 | choke (`fade`, `fadetime`, hi-hat close) | `VoiceGroup::exclusive` + `fade_ms`, `Group::off_by` | none |
 | `maxpoly` per pad | `VoiceGroup { voices, per_note: true }` | none |
 | hi-hat openness (CC4) | `StartRule::Controller` | none for discrete steps; continuous openness morph is out of scope v1 |
-| `aftertouchrelay` (cymbal grab) | `Source::Pressure` is a mod, not a stop | **G1:** a stop-on-pressure rule (or approximate with Pressure → amp) |
+| `blocknoteoff 1` (cymbal grab) | `Group::pressure_stop`: poly aftertouch above it ends the group's voices through their release | ✅ G1 (step 9); `aftertouchrelay`/`noteoffrelay` forwarding stays reported |
 | `.obw` audio | `ir::Sample` + `stream/src/file.rs` layouts (PCM, NCW, FLAC) | **G2:** `Layout::Toontrack` decoder (the critical path) |
-| mic channels to separate outputs | `Bus::to_main` only; outputs are per rack part (16) | **G3:** bus → plugin output routing |
+| mic channels to separate outputs | `Bus::output`: `route output n` plays on stem `n / 2` | none |
 | mixer effects (`effect <id>`) | IR effect set exists (`Compressor`, `Transient`, `Strip`, `Reverb`, …) | **G4:** id → IR effect table; unmapped ids reported in `cx.diag` |
 | voices: 22 mics × `maxpoly` 16 per pad | `Instrument::voices: u16` | **G5:** measure CPU/stream load at 352 voices per pad before claiming parity |
 | swap a drum in a position | `Action::Replace` reloads a whole preset | **G6:** `Binding::Rebuild { option, value }`: a load-time option the translator reads. Other users: SFZ `#define` values, mic-position purges. |
@@ -213,17 +211,34 @@ measured number.
    - ✅ B12 take choice: per layer, `Cycle` in turn or at random with no
      immediate repeat; `cycle NOT H` plays the first take; `cycle`
      statements accumulate. ≈ The vendor LCG sequence is not reproduced
-     (same law: uniform over the other takes). ✗ `S` layer borrowing on
-     re-hits under 0.5 s needs a start rule on the time since the layer
-     last played; reported, not carried.
+     (same law: uniform over the other takes). ✅ `S` layer borrowing
+     (step 9): `StartRule::Recent { group, ms }` (the group started a voice
+     less than `ms` before this note). A layer with fewer than `semimax`
+     takes (default 4, `H` on) in a pad with two main layers gets one borrow
+     group per adjacent layer (`nohardsemi` drops a hard one above): on a
+     re-hit under 500 ms one per-note draw picks the layer's own takes or one
+     neighbour, each candidate equally likely; the neighbour's takes play at
+     the layer's velocities with the neighbour's `velvol` level at the played
+     velocity (B11). The pick follows the pad's LCG from `randomseed`
+     (default 1) and the last-layer exclusion (B12): the translator runs 32
+     draws ahead and gives each candidate group the per-key round-robin
+     steps it wins; any candidate's hit restarts the 500 ms window. ≈ The
+     sequence repeats every 32 hits on a key, and a borrowed layer does not
+     step that neighbour's own take cursor.
    - ✅ B13 bleed: linear `leakvolume`/`leakvol`; any mic that is not the
      pad's own (`close`, `closemic`) is bleed; `nobleed`/`leakvol 0` start
      no voice there; `phasemic` flips the group; `mutemic` starts none.
    - ✅ B14 fades: note-off fade = linear release over `fadetime`
      (`fadetime` capped by `faderelaxtime`, then
-     +`fadexambient` in a non-close ambience mic, after the cap); `fadestart 1` cuts each hit. ≈ The fade acts on the
-     released key's hits, not every hit of the pad. ✗ Aftertouch fades
-     (`blocknoteoff 1`) wait for G1 (step 9); reported.
+     +`fadexambient` in a non-close ambience mic and −`xtrafade` for a
+     negative channel `xtrafade`, after the cap); `fadestart 1` cuts each
+     hit, and a positive `xtrafade` cuts each hit of its channel over that
+     fraction of the pitched sample length. ✅ Shared `Group::release_group` scopes both note-off fades and aftertouch grabs across every still-sounding hit of the same pad (all keys mapped to the pad). ✅ Aftertouch fades
+     (`blocknoteoff 1`, step 9): the same linear release, started by
+     polyphonic aftertouch (MIDI or a note's pressure expression) above
+     `GRAB_PRESSURE` (64) on any key of the pad; note-off plays on. ✅ **Note Length:** per-part live engine option (`Engine::set_note_length`, persisted in `SavedPart::note_length`, toggled from every open part's header bar across all formats) that stops any voice — one-shot, long envelope release, AHD, or release-trigger — over `NOTE_LENGTH_FADE_SECONDS` on note-off without reloading. ✗ `aftertouchrelay`/`noteoffrelay`
+     forwarding a note to the `aftertoucher` pad has no IR rule (an event
+     that starts another pad's note); reported.
    - ✅ B15 chokes: `MUTE`/`TRANSMUTE`/`transmute` groups as exclusive voice
      groups with their fade (crash mute 0.18 s, pedal chick 0.02 s); hi-hat
      seven CC 4 steps. ✗ Transmuting a ringing hit on a step change
@@ -234,11 +249,15 @@ measured number.
      a close unit (gate, tremolo, auto-wah) and unknown or external ones are
      bypass-safe placeholders with a diagnostic, never dropped.
    - ✅ B17 routing: SD buses are mono halves; `route buss p`, `route 16 + p`
-     and `send p` feed the bus of pair `p`; `route output -1` leaves main.
-     Outputs above 0 play on main (G3).
-   Chosen readings for the open items: `MAP` thresholds are inclusive lower
-   bounds, higher CC 4 is more closed; `leakvol` scales every non-close
-   voice of its channel; `xtrafade` is ignored; effect knobs are linear over
+     and `send p` feed the bus of pair `p`, each pair bus after every bus
+     feeding it (a pair may route to a lower pair); a pair the preset does
+     not hold makes no bus. `route output -1` leaves main, `route output n`
+     plays on stem `n / 2`. `output 0`/`1` set the instrument's fader, pan
+     and main effects. Mute and solo are the buses' starting mixer state
+     (the player can lift them; the host resolves solo). ≈ Bleed-bank sends:
+     a mic bus carries close and bleed voices together, so its sends carry
+     both; a channel whose bleed sends differ from its own is reported.
+   Chosen readings for the open items: effect knobs are linear over
    each parameter's natural range (levels ±18 dB, frequencies 20 Hz·1000^x,
    times log); the B11 statistic is the first take's `_intensity`; `fade`
    defaults off; soft and hard layers cycle their takes like main layers.
@@ -253,13 +272,49 @@ measured number.
 6. **G9 and G3 are `mixers.md`** (rack mixer dock, patch mixer, bus
    outputs), shared with Kontakt and UVI. Here: **G4 effect table** only.
    Proof: bypassing the SD reverb send nulls against SD with its reverb off.
-7. **Kit view** in `face/src/toontrack.rs`: positions, Z order, angles,
-   per-drum pictures, highlights, with **G7** and **G8**. Proof: shot vs. a
-   vendor screenshot at the same size; every articulation's hit area plays
-   its note.
-8. **G6 drum swap.** Re-translate on option change. Proof: measured swap time
-   and resident bytes before/after; unchanged hits are not re-read.
-9. **G1 pressure choke.**
+7. **Kit view ✅** in `face/src/toontrack.rs`: positions, Z order, angles,
+   per-drum pictures, highlights, with **G7** and **G8**.
+   Implemented via `format/toontrack/src/layout.rs` (`KitLayout` parser and
+   `GraphicsIndex` `Angle` 1–3 resolver), `face/src/toontrack.rs` → generic
+   `kontra_ui_model::Interface` (`Source::Kit`), generic **G7**
+   (`Binding::Note { key, velocity: VelocityFrom }`) and **G8**
+   (`HitShape::Alpha { threshold }`, `Role::Highlight`, `highlight_boost`) in
+   `ui-model` / `ui-pictures` / `ui-view` / `ui` (no Toontrack branch in the
+   renderer, axiom A3). Proof: `ui/tests/kit_view.rs` verifies solid alpha hit,
+   shadow fall-through, center vs. rim velocity scaling, hover highlight pixel
+   diff, and right-click context swap menu; `face/src/toontrack.rs` verifies
+   every loaded SL-Avatar pad maps to a sounding zone; headless `app_shot`
+   renders inspected at `940×600`, `1180×780`, and `2124×1404` (~0.99 ms/frame;
+   hover highlight and swap popup verified visually).
+8. **G6 drum swap ✅.** Re-translate on option change (`Binding::Rebuild { option, value }`,
+   `LoadOptions::overrides`, `SavedPart::load_overrides`, `Rack::rebuild_option`,
+   and per-library config/bank-head cache in `format/toontrack/src/format.rs`).
+   Preserves mixer edits (`slots()`, bus levels/pan/mute) and refreshes the kit
+   view; alternatives listed per position from `uberconf` and `instrumentgroups`
+   (accessible via the bottom swap tray or right-clicking any drum). Proof:
+   `host/tests/toontrack_kit.rs` proves unchanged samples stay resident in
+   `kontra_stream::Store` (0 pinned bytes read on unchanged rebuild) and mixer
+   edits + `SavedPart` overrides survive swap. Measured on SL-Avatar
+   `EZDrummer.s20` (`--release`): initial load `1351.0 ms` (`2096.9 MiB`),
+   Snare swap `14ROG → 14LBB1` `438.2 ms` (`286.0 MiB`, 86.4% resident),
+   second swap `14LBB1 → 14SLL` `607.0 ms` (`343.3 MiB`, 83.6% resident);
+   sub-second without a partial-swap path (axiom A4).
+9. **G1 pressure choke and layer borrowing ✅.** Generic IR:
+   `Group::pressure_stop: Option<u8>` (voices of the key end through their
+   release when polyphonic aftertouch rises above it) and
+   `StartRule::Recent { group, ms }` (per-group last-start stamps in the
+   behaviour state, two per group so a note's own starts do not count; no
+   allocation on the audio thread). `blocknoteoff 1` pads use the first,
+   `cycle S` borrow groups the second (B12, B14 above). Engine lines fell
+   (the timed-target helpers moved to `kontra-plan`), cap 15,479 → 15,406.
+   Proof: `tests/translate.rs`
+   `a_grab_fades_a_blocknoteoff_pad_to_silence_at_fadetime` (translated kit
+   through the engine: note-off and pressure at the threshold ring on,
+   pressure above it is half way down at `fadetime`/2 and silent from
+   `fadetime`, for two fadetimes),
+   `a_fast_repeat_can_borrow_a_neighbour_take_and_a_slow_one_cannot`,
+   `prepare` `a_recent_rule_answers_only_fast_repeats`, and the `laws`
+   borrow tests; each engine test fails with the engine change disabled.
 10. **Library scan.** `crates/app/library` discovers SDX folders (`Name` +
    `Sounds/*.obw`) and offers their `.s20`/`.sd3p` kits.
    ✅ #452. An SDX folder is a library of format `Toontrack`, named by its
@@ -295,7 +350,12 @@ measured number.
 | Avatar kits load (step 4) | Validator/Runtime | linux-x86_64 | `cargo run --release -p kontra-format-toontrack --example kit -- SL-Avatar/SampleProjs/*.s20` | Exit 0 (18/18 kits, every pad lockstep and tiled) | PASS (2026-12-01, linux-x86_64, ccce873181) |
 | Library scan (step 10) | Compile/ABI | linux-x86_64 | `build-slot cargo nextest run -p kontra-library` | Exit 0; an SDX folder is a Toontrack library offering its kits | PASS (2026-12-01, linux-x86_64, ec54d544c9) |
 | Playback laws (step 4b) | Compile/ABI | linux-x86_64 | `matari fast kontra -p kontra-format-toontrack` (`KONTRA_TOONTRACK_REQUIRE=1 KONTRA_TOONTRACK_PATH=<SDX root>` for the library test) | Exit 0; laws, fx and translator tests pass, SL-Avatar law test runs | PASS (2026-12-01, linux-x86_64, 49/49) |
-| Translator, kit UI, mixer (steps 5–9) | Validator/Runtime | linux-x86_64 | per step, named in the Plan | Per step | PENDING |
+| Kit view & alpha/note primitives (step 7, G7/G8) | Compile/ABI | linux-x86_64 | `matari fast kontra -p kontra-ui-model -p kontra-face -p kontra-ui-pictures -p kontra-ui-view -p kontra-ui` | Exit 0; `KitLayout` parse, alpha hit/shadow fall-through, velocity scaling, hover highlight, right-click menu, SL-Avatar pad→zone mapping pass | PASS (2026-12-02, linux-x86_64) |
+| Kit view visual shots (step 7) | Validator/Runtime | linux-x86_64 | `KONTRA_SHOT_KIT=<SL-Avatar>/SampleProjs/EZDrummer.s20 KONTRA_SHOT_KIT_ONLY=1 build-slot cargo run --release -p kontra-ui --example app_shot -- /tmp/kontra-kit-shots` | `940×600`, `1180×780`, `2124×1404` kit, hover, and swap shots inspected; aligned stands/drums, no clipping, ~0.99 ms/frame | PASS (2026-12-02, linux-x86_64) |
+| Drum swap & store reuse (step 8, G6) | Validator/Runtime | linux-x86_64 | `build-slot cargo test --release -p kontra-host --test toontrack_kit -- --nocapture` | Exit 0; unchanged samples stay resident (0 B on no-op, 286/343 MiB vs 2097 MiB on SL-Avatar swaps in 438–607 ms), mixer edits & `SavedPart` survive | PASS (2026-12-02, linux-x86_64) |
+| Pressure choke & layer borrowing (step 9) | Compile/ABI | linux-x86_64 | `matari fast kontra -p kontra-format-toontrack -p kontra-prepare -p kontra-behaviour` | Exit 0; grab fade, borrow and `Recent` rule tests pass | PASS (2026-12-02, linux-x86_64, 77/77) |
+| Note Length (forced 0-release) & pad-scoped fades | Validator/Runtime | linux-x86_64 | `matari fast kontra -p kontra-engine -p kontra-format-toontrack -p kontra-format-native -p kontra-prepare -p kontra-host -p kontra-ui -p kontra-plugin` + `app_shot` at `940×600`, `1180×780`, `2124×1404` | Engine 0-release (one-shot, long release, AHD, release triggers), alias-key pad note-off/grab fades, `SavedPart` persistence & reinstall survival, UI toggle & kit click release pass; `arch_guards`, `tokens`, clippy `-D warnings` clean; PNGs inspected | PASS (2026-12-02, linux-x86_64) |
+| Oracle parity & effect null (steps 5, 6) | Validator/Runtime | linux-x86_64 | per step, named in the Plan | Per step | PENDING |
 | Full PR verification gate | Validator/Runtime | linux-x86_64 | `matari check origin/main --project kontra` | fmt, tests, clippy, ratchets green | PENDING |
 
 ## Unverified Boundaries & Promotion Gate

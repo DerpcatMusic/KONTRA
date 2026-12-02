@@ -1454,6 +1454,8 @@ fn a_controller_moves_a_bus_eq_band_while_it_plays() {
         sends: Vec::new(),
         to_main: true,
         output: 0,
+        muted: false,
+        solo: false,
         enabled: true,
         // CC 7 pulls the 1 kHz band down 20 dB at full travel.
         mods: vec![ir::ModRoute::new(

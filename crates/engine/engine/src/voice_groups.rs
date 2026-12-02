@@ -64,6 +64,86 @@ impl Engine {
         self.stats.voices_stolen += u64::from(stopped);
     }
 
+    /// Ends through its release each voice of `notes` (or sharing a
+    /// [`ir::Group::release_group`] with `key_mask`) past `pressure_stop`.
+    pub(crate) fn pressure_stops(
+        &mut self,
+        notes: &[NoteRef],
+        key_mask: u128,
+        channel: Option<u8>,
+        value: u8,
+    ) {
+        let (now, zones, idx) = (self.now.0, &self.plan.zones, &self.zone_index);
+        let has_rg = idx.has_release_groups();
+        for s in self.voices.iter_mut().take(self.live_end) {
+            let Some(z) = zones
+                .get(s.zone)
+                .filter(|z| z.pressure_stop.is_some_and(|t| value > t))
+            else {
+                continue;
+            };
+            if !s.voice.is_active() || s.voice.is_ending() {
+                continue;
+            }
+            let direct = s.note.is_some_and(|n| notes.contains(&n));
+            let shared = has_rg
+                && z.release_group()
+                    .is_some_and(|rg| idx.any_key_in_release_group(rg, key_mask))
+                && channel.is_none_or(|ch| {
+                    s.note
+                        .and_then(|n| self.notes.get(n))
+                        .is_none_or(|n| n.host.port_channel() == ch)
+                });
+            if direct || shared {
+                s.voice.end_by_release(now);
+            }
+        }
+    }
+
+    /// Ends active voices whose [`ir::Group::release_group`] includes `pattern.key`.
+    pub(crate) fn release_group_note_off(&mut self, pattern: crate::HostPattern) {
+        let Ok(key) = u8::try_from(pattern.key) else {
+            return;
+        };
+        if !self.zone_index.has_release_groups() || key >= 128 {
+            return;
+        }
+        let scope = crate::HostPattern {
+            key: -1,
+            id: -1,
+            ..pattern
+        };
+        let (now, nl, fade) = (self.now.0, self.note_length, self.note_length_fade_frames());
+        for i in 0..self.live_end.min(self.voices.len()) {
+            let Some(s) = self.voices.get(i) else {
+                continue;
+            };
+            if !s.voice.is_active() || s.voice.is_ending() || (!nl && s.voice.is_released()) {
+                continue;
+            }
+            let matched = self.plan.zones.get(s.zone).is_some_and(|z| {
+                (!z.one_shot || nl)
+                    && z.release_group()
+                        .is_some_and(|rg| self.zone_index.key_in_release_group(rg, key))
+            });
+            let held = s.note.and_then(|n| self.notes.get(n)).is_some_and(|n| {
+                !scope.matches(n.host)
+                    || self.pedal.get(usize::from(n.host.port_channel())) == Some(&true)
+                    || n.sostenuto_held
+            });
+            if matched
+                && !held
+                && let Some(slot) = self.voices.get_mut(i)
+            {
+                if nl {
+                    slot.voice.fade(kontra_voice::FadeTarget::End, fade);
+                } else {
+                    slot.voice.end_by_release(now);
+                }
+            }
+        }
+    }
+
     /// The voice group a playing voice belongs to.
     #[inline]
     fn voice_group_of(&self, s: &Slot) -> Option<u32> {

@@ -2,6 +2,8 @@
 
 use kontra_ir as ir;
 
+use crate::{Group, mod_bits};
+
 /// Per-voice envelope stage time multipliers and sustain scale, latched at
 /// note-on (and release at note-off) for breakpoint envelopes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -394,6 +396,101 @@ pub fn glide(at: f32, to: f32, tau_ms: f32, frames: f32, rate: u32) -> f32 {
 /// `step` raised by the pitch routes' `semitones`, through `law`.
 pub fn bent(law: ir::Exp2, step: f64, semitones: f32) -> f64 {
     step * law.of(f64::from(semitones) / 12.0)
+}
+
+/// Target bits in [`mod_bits`] the engine updates on sounding voices while
+/// a timed source moves them.
+pub const LIVE_TARGETS: u32 = mod_bits::VOLUME
+    | mod_bits::PITCH
+    | mod_bits::PAN
+    | mod_bits::VOICE_RACK
+    | mod_bits::WAVETABLE
+    | mod_bits::ZONE_MIX
+    | mod_bits::LFO_PARAM;
+
+#[inline]
+fn target_bit(target: ir::ParamAddr) -> u32 {
+    match target {
+        ir::ParamAddr::Volume => mod_bits::VOLUME,
+        ir::ParamAddr::Pitch => mod_bits::PITCH,
+        ir::ParamAddr::Pan => mod_bits::PAN,
+        ir::ParamAddr::FilterCutoff { .. }
+        | ir::ParamAddr::FilterResonance { .. }
+        | ir::ParamAddr::EqBandGain { .. }
+        | ir::ParamAddr::EffectParam { .. } => mod_bits::VOICE_RACK,
+        ir::ParamAddr::Wavetable(_) => mod_bits::WAVETABLE,
+        ir::ParamAddr::ZoneMix { .. } => mod_bits::ZONE_MIX,
+        ir::ParamAddr::LfoParam { .. } => mod_bits::LFO_PARAM,
+        _ => 0,
+    }
+}
+
+#[inline]
+fn source_is_timed_leaf(source: ir::Source, ramping: bool) -> bool {
+    match source {
+        ir::Source::Envelope(_)
+        | ir::Source::Lfo(_)
+        | ir::Source::EnvelopeFollower(_)
+        | ir::Source::ZoneEnvelope(_) => true,
+        ir::Source::Script(_) | ir::Source::ScriptBipolar(_) | ir::Source::Macro(_) => ramping,
+        _ => false,
+    }
+}
+
+#[inline]
+fn source_is_timed_inner(g: &Group, source: ir::Source, ramping: bool) -> bool {
+    match source {
+        ir::Source::Blend(n) => g.blends.get(usize::from(n)).is_some_and(|b| {
+            b.terms.iter().any(|t| {
+                source_is_timed_leaf(t.input.source, ramping)
+                    || t.factors
+                        .iter()
+                        .any(|f| source_is_timed_leaf(f.input.source, ramping))
+            })
+        }),
+        s => source_is_timed_leaf(s, ramping),
+    }
+}
+
+#[inline]
+fn source_is_timed(g: &Group, source: ir::Source, ramping: bool) -> bool {
+    match source {
+        ir::Source::Shaped(n) => g
+            .shapers
+            .get(usize::from(n))
+            .is_some_and(|t| source_is_timed_inner(g, t.source, ramping)),
+        s => source_is_timed_inner(g, s, ramping),
+    }
+}
+
+/// Returns the bitmask of [`LIVE_TARGETS`] on `g` that have at least one
+/// non-bypassed modulation route driven by a time-varying source (or an active
+/// script ramp). Returns `0` in O(1) when `g` has no live-target routes or no
+/// timed sources at all.
+#[inline]
+pub fn timed_target_bits(g: &Group, ramping: bool, has_zone_envelopes: bool) -> u32 {
+    if !g.has_mod(LIVE_TARGETS) {
+        return 0;
+    }
+    if !ramping
+        && !has_zone_envelopes
+        && g.envelopes.is_empty()
+        && g.lfos.is_empty()
+        && g.followers.is_empty()
+    {
+        return 0;
+    }
+    let mut bits = 0u32;
+    for m in &g.mods {
+        if m.bypass {
+            continue;
+        }
+        let bit = target_bit(m.route.target);
+        if bit != 0 && source_is_timed(g, m.route.source, ramping) {
+            bits |= bit;
+        }
+    }
+    bits
 }
 
 #[cfg(test)]

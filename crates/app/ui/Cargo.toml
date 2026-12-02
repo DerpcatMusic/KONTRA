@@ -16,5 +16,6 @@ kontra-ui-view = { path = "../ui-view" }
 morf = { workspace = true }
 
 [dev-dependencies]
+kontra-face = { path = "../face" }
 morf-headless = { workspace = true }
 png = "0.18"

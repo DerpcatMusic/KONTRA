@@ -321,6 +321,14 @@ pub struct Group {
     pub release_decay_db: f32,
     /// Ignores note-off and plays to the end.
     pub one_shot: bool,
+    /// Its voices end through their release when polyphonic aftertouch on
+    /// their key rises above this value (a cymbal grab); `None`: pressure
+    /// only modulates.
+    pub pressure_stop: Option<u8>,
+    /// Shared release group: a note-off (when not `one_shot`) or polyphonic
+    /// aftertouch past `pressure_stop` on any key of a group in this release
+    /// group ends every sounding voice in the same release group.
+    pub release_group: Option<u32>,
     /// Its voices of a key stop when that key is played again (Kontakt's
     /// release-trigger Monophonic).
     pub repeat_cuts: bool,
@@ -411,6 +419,8 @@ impl Group {
         polyphony: None,
         repeat_cuts: false,
         offset_limited: false,
+        pressure_stop: None,
+        release_group: None,
         off_by: None,
         bus: 0,
         purged: false,
@@ -808,6 +818,9 @@ pub enum StartRule {
     /// Random probability window on `[0, 10_000)` (`lorand`/`hirand` × 10,000);
     /// matches when `lo <= draw < hi`.
     Random { lo: u16, hi: u16 },
+    /// Group `group` (an index into [`Instrument::groups`]) started a voice
+    /// less than `ms` milliseconds before this note (a fast repeat).
+    Recent { group: usize, ms: u32 },
 }
 
 /// Gain curve of a [`Crossfade`] across its ramp.

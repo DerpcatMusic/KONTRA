@@ -2,6 +2,7 @@
 //! struct. A reload loads each part's instrument again and puts back how it
 //! sat in the rack. No v1 or v2 compatibility.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -70,6 +71,9 @@ pub struct SavedPart {
     /// The player's mixer edits ([`MixerEdit`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mixer: Vec<MixerEdit>,
+    /// Format-defined load-time options (`Binding::Rebuild`), e.g. swapped drums.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub load_overrides: BTreeMap<String, String>,
     /// The preset it plays (the player's, or an instrument's snapshot),
     /// only to name it: a file that is gone leaves the part its base
     /// instrument, changed.
@@ -78,6 +82,9 @@ pub struct SavedPart {
     /// The player changed its preset after it loaded ([`crate::rack::Part::modified`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub modified: bool,
+    /// Play only for the MIDI note length (force a click-free 0 release).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub note_length: bool,
 }
 
 impl SavedPart {
@@ -98,8 +105,10 @@ impl SavedPart {
             slot_types: Vec::new(),
             slot_responses: Vec::new(),
             mixer: Vec::new(),
+            load_overrides: BTreeMap::new(),
             preset: None,
             modified: false,
+            note_length: false,
         }
     }
 }
@@ -163,6 +172,7 @@ pub(crate) fn saved(at: RackAt) -> SavedRack {
         RackAt::Sends => SavedRack::Sends,
         RackAt::Main => SavedRack::Main,
         RackAt::Bus(b) => SavedRack::Bus(b),
+        RackAt::MainBus => SavedRack::MainBus,
     }
 }
 
@@ -174,6 +184,7 @@ pub(crate) fn live(at: SavedRack) -> RackAt {
         SavedRack::Sends => RackAt::Sends,
         SavedRack::Main => RackAt::Main,
         SavedRack::Bus(b) => RackAt::Bus(b),
+        SavedRack::MainBus => RackAt::MainBus,
     }
 }
 
@@ -338,7 +349,9 @@ impl Rack {
                     slot_types: saved_slots(&p.slots()).0,
                     slot_responses: saved_slots(&p.slots()).1,
                     mixer: p.mixer.edits().to_vec(),
+                    load_overrides: p.load_overrides.clone(),
                     modified: p.modified,
+                    note_length: p.note_length,
                 })
             })
             // A part still loading saves as what it loads.
@@ -471,6 +484,7 @@ impl Rack {
             },
         );
         self.set_solo_mute(p.part, p.solo, p.mute);
+        self.set_note_length(p.part, p.note_length);
         if let Some(delays) = p.delays.clone() {
             self.set_delays(p.part, delays);
         }

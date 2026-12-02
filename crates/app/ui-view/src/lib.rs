@@ -46,6 +46,83 @@ pub fn surface(face: usize, n: usize) -> String {
     format!("kontra-w-{face}-{n}")
 }
 
+/// Page-level pointer surface for alpha-threshold hit-tested widgets.
+pub fn page_surface(face: usize) -> String {
+    format!("kontra-page-{face}")
+}
+
+/// Whether `w` uses pixel-alpha hit testing on any of its images.
+#[must_use]
+pub fn has_alpha_hit(w: &model::Widget) -> bool {
+    w.images
+        .iter()
+        .any(|i| matches!(i.hit_shape, model::HitShape::Alpha { .. }))
+}
+
+/// Front-to-back alpha-threshold hit test across all visible interactive
+/// alpha-hit widgets on `page`, given pointer coordinates `local` in scaled
+/// page space. Returns the topmost hit widget and its normalized `(u, v)`.
+#[must_use]
+pub fn hit_test_alpha(
+    tree: &Interface,
+    page: PageRef,
+    scale: f64,
+    pictures: &Pictures,
+    local: Point,
+) -> Option<(model::WidgetRef, (f64, f64))> {
+    if scale <= 0.0 || !scale.is_finite() {
+        return None;
+    }
+    let above = f64::from(tree.pages.get(page.0)?.background.above);
+    for &idx in tree.draw_order(page).iter().rev() {
+        if !tree.visible(idx) {
+            continue;
+        }
+        let Some(w) = tree.widgets.get(idx.0) else {
+            continue;
+        };
+        if !takes_input(w) {
+            continue;
+        }
+        let Some(hit_img) = w
+            .images
+            .iter()
+            .find(|i| matches!(i.hit_shape, model::HitShape::Alpha { .. }))
+        else {
+            continue;
+        };
+        let model::HitShape::Alpha { threshold } = hit_img.hit_shape else {
+            continue;
+        };
+        let r = tree.page_rect(idx);
+        let (rx, ry, rw, rh) = (
+            r.x * scale,
+            (r.y + above) * scale,
+            r.width * scale,
+            r.height * scale,
+        );
+        if rw <= 0.0
+            || rh <= 0.0
+            || local.x < rx
+            || local.y < ry
+            || local.x >= rx + rw
+            || local.y >= ry + rh
+        {
+            continue;
+        }
+        let u = (local.x - rx) / rw;
+        let v = (local.y - ry) / rh;
+        let frame = hit_img.frame.unwrap_or(0);
+        if pictures
+            .alpha_at(hit_img.asset, frame, u, v)
+            .is_some_and(|a| a >= threshold)
+        {
+            return Some((idx, (u, v)));
+        }
+    }
+    None
+}
+
 pub fn hovers(w: &model::Widget) -> bool {
     !w.intercepts_mouse && matches!(w.kind, Kind::Button { momentary: true })
 }
@@ -111,9 +188,22 @@ fn pointer_states(
     ui: &Ui,
     face: usize,
     tree: &Interface,
-) -> (Vec<model::WidgetRef>, Vec<model::WidgetRef>) {
+    page: PageRef,
+    scale: f64,
+    pictures: &Pictures,
+    flashed: Option<model::WidgetRef>,
+) -> (
+    Vec<model::WidgetRef>,
+    Vec<model::WidgetRef>,
+    Option<model::WidgetRef>,
+) {
     let (mut pressed, mut hovered) = (Vec::new(), Vec::new());
+    let mut any_alpha = false;
     for (n, w) in tree.widgets.iter().enumerate() {
+        if has_alpha_hit(w) {
+            any_alpha = true;
+            continue;
+        }
         let strip = w
             .images
             .iter()
@@ -123,19 +213,45 @@ fn pointer_states(
         let art = w
             .images
             .iter()
-            .any(|i| matches!(i.role, Role::Hover | Role::HoverPressed));
-        if !(strip || state_font || shifts || art) || !tree.visible(model::WidgetRef(n)) {
+            .any(|i| matches!(i.role, Role::Hover | Role::HoverPressed | Role::Highlight));
+        let boosts = w.highlight_boost > 0;
+        if !(strip || state_font || shifts || art || boosts) || !tree.visible(model::WidgetRef(n)) {
             continue;
         }
         let r = ui.get(surface(face, n));
-        if (strip || state_font || shifts) && r.held && r.button == Some(Button::Primary) {
+        if (strip || state_font || shifts || art || boosts)
+            && r.held
+            && r.button == Some(Button::Primary)
+        {
             pressed.push(model::WidgetRef(n));
         }
         if r.hovered {
             hovered.push(model::WidgetRef(n));
         }
     }
-    (pressed, hovered)
+    let mut hovered_alpha = None;
+    if any_alpha {
+        let pid = page_surface(face);
+        let pr = ui.get(pid.clone());
+        if (pr.hovered || pr.held)
+            && let Some(local) = ui.local(&pid)
+            && let Some((hit, _)) = hit_test_alpha(tree, page, scale, pictures, local)
+        {
+            hovered_alpha = Some(hit);
+            hovered.push(hit);
+            if pr.held && pr.button == Some(Button::Primary) {
+                pressed.push(hit);
+            }
+        }
+    }
+    if let Some(f) = flashed {
+        pressed.push(f);
+    }
+    pressed.sort_unstable();
+    pressed.dedup();
+    hovered.sort_unstable();
+    hovered.dedup();
+    (pressed, hovered, hovered_alpha)
 }
 
 fn table_style_key(s: model::TableStyle) -> (bool, (u8, u32, u32), u32, bool) {
@@ -268,11 +384,31 @@ pub fn page_as(
     tree: &Interface,
     page: PageRef,
     pictures: &mut Pictures,
-    (scale, level): (f64, &[[Shown; 2]]),
+    at: (f64, &[[Shown; 2]]),
     look: Presentation,
 ) -> (El, usize) {
+    page_as_flashed(ui, face, tree, page, pictures, at, look, None)
+}
+
+/// Like [`page_as`], additionally rendering `flashed` in its pressed/hit highlight state.
+#[allow(clippy::too_many_arguments)]
+pub fn page_as_flashed(
+    ui: &mut Ui,
+    face: usize,
+    tree: &Interface,
+    page: PageRef,
+    pictures: &mut Pictures,
+    (scale, level): (f64, &[[Shown; 2]]),
+    look: Presentation,
+    flashed: Option<model::WidgetRef>,
+) -> (El, usize) {
     let bare = look == Presentation::Kontra;
-    let (pressed, hovered) = pointer_states(ui, face, tree);
+    let any_alpha = tree
+        .widgets
+        .iter()
+        .any(|w| w.page == page && has_alpha_hit(w));
+    let (pressed, hovered, hovered_alpha) =
+        pointer_states(ui, face, tree, page, scale, pictures, flashed);
     let Some(plan) = plan::page(tree, page, bare, scale, (&pressed, &hovered)) else {
         return (block(0., 0.), 0);
     };
@@ -286,7 +422,18 @@ pub fn page_as(
         .map_or(Fill::from(Color::srgb(0., 0., 0.)), |c| {
             Fill::from(color(c))
         });
-    let mut layers = vec![block(w, h).radius(0.).fill(bg_fill).at(0., 0.)];
+    let alpha_tip = hovered_alpha
+        .and_then(|idx| tree.widgets.get(idx.0))
+        .map(|w| w.tooltip.as_str())
+        .unwrap_or("");
+    let bg_block = block(w, h)
+        .radius(0.)
+        .fill(bg_fill)
+        .when(any_alpha, |e| e.id(page_surface(face)))
+        .when(hovered_alpha.is_some(), |e| e.cursor(Cursor::Hand))
+        .when(!alpha_tip.is_empty(), |e| e.tip(alpha_tip.to_owned()))
+        .at(0., 0.);
+    let mut layers = vec![bg_block];
     if let Some((a, (path, meta))) = p
         .background
         .image
@@ -346,9 +493,28 @@ pub fn page_as(
             _ => p.frame,
         };
         let picture = item.picture.as_ref().and_then(|p| {
-            Some((
-                pictures.frame(p.use_.asset, p.path, p.meta, stepped(p), device)?,
+            let img = pictures.frame(p.use_.asset, p.path, p.meta, stepped(p), device)?;
+            let img = if item.boost > 0 {
+                pictures.boosted(&img, item.boost)
+            } else {
+                img
+            };
+            Some((img, p.meta))
+        });
+        // Decode highlight overlays eagerly when they serve as alpha hit masks;
+        // otherwise decode only when hovered/pressed.
+        let highlight = item.highlight.as_ref().and_then(|p| {
+            let need_alpha = matches!(p.use_.hit_shape, model::HitShape::Alpha { .. });
+            if item.highlight_alpha <= 0.0 && !need_alpha {
+                return None;
+            }
+            let img = pictures.frame(p.use_.asset, p.path, p.meta, p.frame, device)?;
+            (item.highlight_alpha > 0.0).then_some((
+                img,
                 p.meta,
+                p.size,
+                p.use_.inset,
+                item.highlight_alpha,
             ))
         });
         let vector = item
@@ -466,6 +632,14 @@ pub fn page_as(
             art.map(|a| [a.width, a.height].map(f64::to_bits)),
             (
                 ptr_id(picture.as_ref().map(|(i, _)| i)),
+                ptr_id(highlight.as_ref().map(|(i, ..)| i)),
+                highlight.as_ref().map(|(_, _, s, inset, alpha)| {
+                    (
+                        [s.width, s.height].map(f64::to_bits),
+                        inset.map(f32::to_bits),
+                        alpha.to_bits(),
+                    )
+                }),
                 ptr_id(handle.as_ref().map(|(i, ..)| i)),
                 ptr_id(vector.as_ref()),
                 pic_inset.map(f32::to_bits),
@@ -595,6 +769,14 @@ pub fn page_as(
             } else if stock {
                 parts.push(stock::face(wd, t, (w, h), bare).at(0., 0.));
             }
+            if let Some((img, meta, size, inset, alpha)) = &highlight {
+                let [ix, iy] = inset.map(|v| f64::from(v) * scale);
+                parts.push(
+                    sliced(img, meta, (size.width, size.height), scale)
+                        .opacity(*alpha)
+                        .at(ix, iy),
+                );
+            }
             if matches!(wd.kind, Kind::Table { .. }) {
                 parts.push(
                     stock::table(wd, (w, h), bare, picture.is_some(), table_style).at(0., 0.),
@@ -722,6 +904,8 @@ pub fn page_as(
         };
         let el = if hovers(wd) || matches!(wd.kind, Kind::MouseArea { .. }) {
             block(MARK, MARK).id(id)
+        } else if has_alpha_hit(wd) {
+            el
         } else if takes_input(wd) {
             el.id(id)
                 .focusable()

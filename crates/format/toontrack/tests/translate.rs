@@ -119,10 +119,24 @@ fn temp(name: &str) -> PathBuf {
     root
 }
 
+/// A pad's own layer groups (`pad mic layer`), not its borrow groups
+/// (`pad mic layer<neighbour`, `cycle S`).
 fn groups_of<'a>(inst: &'a ir::Instrument, pad: &str) -> Vec<&'a ir::Group> {
     inst.groups
         .iter()
-        .filter(|g| g.name.split(' ').next() == Some(pad))
+        .filter(|g| g.name.split(' ').next() == Some(pad) && !g.name.contains('<'))
+        .collect()
+}
+
+/// A group's start rules with each `Recent` group index dropped: every mic
+/// group of a layer reads its own last start, and they start together.
+fn same_rules(start: &[(ir::Join, ir::StartRule)]) -> Vec<(ir::Join, ir::StartRule)> {
+    start
+        .iter()
+        .map(|(j, r)| match r {
+            ir::StartRule::Recent { ms, .. } => (*j, ir::StartRule::Recent { group: 0, ms: *ms }),
+            r => (*j, r.clone()),
+        })
         .collect()
 }
 
@@ -233,7 +247,7 @@ fn every_pad_sounds_in_its_mics_one_group_per_layer_with_its_own_takes() {
                 shapes
                     .entry(layer)
                     .or_default()
-                    .push((g.start.clone(), v.clone(), shape));
+                    .push((same_rules(&g.start), v.clone(), shape));
             }
             // Layers tile 1..=127 in letter order (softest letter first).
             edges.sort_unstable();
@@ -261,7 +275,13 @@ fn every_pad_sounds_in_its_mics_one_group_per_layer_with_its_own_takes() {
         }
     }
     // `alternate` → in turn; the default → at random without repeats.
-    let rule = |pad: &str| groups_of(&inst, pad)[0].start.last().cloned();
+    let rule = |pad: &str| {
+        groups_of(&inst, pad)[0]
+            .start
+            .iter()
+            .find(|(_, r)| matches!(r, ir::StartRule::Cycle { .. }))
+            .cloned()
+    };
     assert_eq!(
         rule("kickR"),
         Some((ir::Join::And, ir::StartRule::Cycle { random: false }))
@@ -708,4 +728,437 @@ fn a_mic_repeated_in_a_later_bank_plays_once() {
         BTreeSet::from([lib.join("Sounds/soundb1.obw").as_path()])
     );
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Playing a translated kit through the engine: every take is a constant
+/// tone of level 1 at the engine rate, so the output level reads the
+/// voices' envelopes and a voice's position says when it started.
+mod play {
+    use std::io;
+    use std::sync::Arc;
+
+    use kontra_engine::{
+        Engine, Event, HostNote, HostPattern, Plan, RenderMode, SampleTime, Timed,
+    };
+    use kontra_ir as ir;
+    use kontra_stream::{Encoding, SampleFmt, Source, Store, StoreConfig};
+
+    pub const RATE: u32 = 48_000;
+    pub const BLOCK: usize = 64;
+    const FMT: SampleFmt = SampleFmt {
+        encoding: Encoding::F32,
+        channels: 1,
+    };
+
+    struct One;
+
+    impl Source for One {
+        fn read(&self, _: u64, out: &mut [u8]) -> io::Result<()> {
+            for frame in out.as_chunks_mut::<4>().0 {
+                *frame = 1.0f32.to_le_bytes();
+            }
+            Ok(())
+        }
+    }
+
+    #[expect(clippy::unnecessary_wraps, reason = "the prepare opener's shape")]
+    fn open(_: &ir::Sample) -> io::Result<(Arc<dyn Source>, SampleFmt)> {
+        Ok((Arc::new(One), FMT))
+    }
+
+    pub struct Player {
+        pub engine: Engine,
+        pub plan: Arc<Plan>,
+        _store: Store,
+        pub now: u64,
+    }
+
+    impl Player {
+        /// `inst` with its takes made `frames` long tones.
+        pub fn new(mut inst: ir::Instrument, frames: u64) -> Self {
+            for s in &mut inst.samples {
+                (s.frames, s.rate, s.channels) = (frames, RATE, 1);
+            }
+            for z in inst.groups.iter_mut().flat_map(|g| &mut g.zones) {
+                z.end = frames;
+            }
+            let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+            let (plan, _) = kontra_prepare::prepare(&inst, RATE, &mut store, &open);
+            let plan = Arc::new(plan);
+            let mut engine = Engine::new(Arc::clone(&plan), store.client(), RATE);
+            engine.set_render_mode(RenderMode::Offline);
+            Self {
+                engine,
+                plan,
+                _store: store,
+                now: 0,
+            }
+        }
+
+        /// Sends `events` now and renders `frames`: each frame's level,
+        /// both channels' magnitudes summed.
+        pub fn play(&mut self, events: &[Event], frames: usize) -> Vec<f32> {
+            let mut events: Vec<Timed<Event>> = events
+                .iter()
+                .map(|&body| Timed {
+                    at: SampleTime(self.now),
+                    body,
+                })
+                .collect();
+            let mut out = Vec::with_capacity(frames);
+            let mut block = [[0.0f32; 2]; BLOCK];
+            while out.len() < frames {
+                self.engine.process(&mut block, &events);
+                events.clear();
+                out.extend(block.iter().map(|f| f[0].abs() + f[1].abs()));
+                self.now += BLOCK as u64;
+            }
+            out.truncate(frames);
+            out
+        }
+    }
+
+    pub fn note_on(key: u8, velocity: u8) -> Event {
+        Event::NoteOn {
+            note: HostNote {
+                port: 0,
+                channel: 0,
+                key,
+                id: -1,
+                clap: false,
+            },
+            velocity: f64::from(velocity) / 127.0,
+            tune: 0.0,
+        }
+    }
+
+    pub fn note_off(key: u8) -> Event {
+        Event::NoteOff(HostPattern {
+            port: -1,
+            channel: -1,
+            key: i32::from(key),
+            id: -1,
+            clap: false,
+        })
+    }
+
+    /// Polyphonic aftertouch on `key`, channel 1.
+    pub fn pressure(key: u8, value: u8) -> Event {
+        Event::midi1(0xA0, key, value)
+    }
+}
+
+/// `blocknoteoff 1` (B14, G1, the cymbal grab): a note-off leaves the hit
+/// ringing, pressure at the grab threshold too; pressure above it fades
+/// the hit linearly to silence at `fadetime`.
+#[test]
+fn a_grab_fades_a_blocknoteoff_pad_to_silence_at_fadetime() {
+    use kontra_format_toontrack::translate::GRAB_PRESSURE;
+    for t in [0.05f64, 0.2] {
+        let (root, inst) = load_with(
+            "grab",
+            &format!("pad kickR {{\nfade 1\nblocknoteoff 1\nfadetime {t}\n}}\n"),
+            "",
+        );
+        let groups = groups_of(&inst, "kickR");
+        assert!(
+            groups
+                .iter()
+                .all(|g| g.pressure_stop == Some(GRAB_PRESSURE))
+        );
+        let key = *groups[0].zones[0].keys.start();
+        let fade = (t * f64::from(play::RATE)).round() as usize;
+        let mut p = play::Player::new(inst, 20 * fade as u64);
+        let held = *p.play(&[play::note_on(key, 127)], fade).last().unwrap();
+        assert!(held > 0.0);
+        let rings = |out: &[f32]| out.iter().all(|l| (l - held).abs() <= 1e-4 * held);
+        assert!(rings(&p.play(&[play::note_off(key)], 2 * fade)), "note-off");
+        assert!(
+            rings(&p.play(&[play::pressure(key, GRAB_PRESSURE)], 2 * fade)),
+            "pressure at the threshold"
+        );
+        let out = p.play(&[play::pressure(key, GRAB_PRESSURE + 1)], 2 * fade);
+        // A linear ramp: half way down at half the time, silent from `fadetime`.
+        let half = out[fade / 2];
+        assert!((half - held / 2.0).abs() < 0.02 * held, "{half} of {held}");
+        assert!(out[fade - fade / 10] > 0.0, "silent early");
+        assert!(out[fade + 1..].iter().all(|l| l.abs() < 1e-6), "rings on");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// `cycle S` (B12): a re-hit under the borrow window on a layer with fewer
+/// than `semimax` takes may sound a neighbouring layer's take; a re-hit
+/// after the window never does.
+#[test]
+fn a_fast_repeat_can_borrow_a_neighbour_take_and_a_slow_one_cannot() {
+    use kontra_format_toontrack::laws::{BORROW_MS, SEMIMAX};
+    const HITS: usize = 24;
+    let (hit, layers) = hits()
+        .into_iter()
+        .find(|(h, _)| h.contains("_CL_"))
+        .unwrap();
+    let (soft, takes) = &layers[0];
+    assert!(
+        (takes.len() as f64) < SEMIMAX,
+        "the fixture's layer borrows"
+    );
+    let (root, inst) = load_with("borrow", "pad kickR {\n}\n", "");
+    let own: Vec<&ir::Group> = groups_of(&inst, "hatsCL")
+        .into_iter()
+        .filter(|g| g.name.split(' ').nth(2) == Some(&*char::from(*soft).to_string()))
+        .collect();
+    let zone = &own[0].zones[0];
+    let (key, v) = (*zone.keys.start(), &zone.velocities);
+    let velocity = (*v.start() + *v.end()) / 2;
+    // The layer letter of every zone id.
+    let letters: BTreeMap<u32, u8> = inst
+        .groups
+        .iter()
+        .flat_map(|g| &g.zones)
+        .map(|z| (z.id, inst.samples[z.sample].name.as_bytes()[hit.len() + 1]))
+        .collect();
+    let window = u64::from(BORROW_MS) * u64::from(play::RATE) / 1000;
+    for (gap, borrows) in [(window / 5, true), (2 * window, false)] {
+        let mut p = play::Player::new(inst.clone(), play::BLOCK as u64 * 4);
+        let mut sounded = BTreeSet::new();
+        for _ in 0..HITS {
+            p.play(&[play::note_on(key, velocity)], play::BLOCK);
+            // The voices this hit started.
+            let started: Vec<u8> = p
+                .engine
+                .voices()
+                .filter(|(_, at, _)| *at <= play::BLOCK as f64)
+                .map(|(z, _, _)| letters[&p.plan.zones[z].id])
+                .collect();
+            assert!(!started.is_empty());
+            sounded.extend(started);
+            p.play(&[], gap as usize - play::BLOCK);
+        }
+        let borrowed = sounded.iter().any(|l| l != soft);
+        assert_eq!(borrowed, borrows, "gap {gap}: layers {sounded:?}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// B14 pad-scoped fades + live `note_length` (forced 0-release):
+/// 1. A pad with multiple alias keys (`kickR` on 36 and 35) assigns one shared
+///    `release_group` across all its mics and layers.
+/// 2. With `fade 1` (`blocknoteoff 0`), hitting key 36 and releasing alias key
+///    35 fades every mic voice of the pad linearly to silence over `fadetime`.
+/// 3. With `fade 1, blocknoteoff 1`, hitting key 36 and sending poly-AT on
+///    alias key 35 fades every mic voice linearly to silence over `fadetime`.
+/// 4. With `engine.set_note_length(true)` on a normal one-shot pad (`fade 0`),
+///    a hit sustains while held and fades cleanly to silence within
+///    `NOTE_LENGTH_FADE_SECONDS` on note-off.
+#[test]
+fn pad_fades_act_across_all_keys_of_a_pad_and_note_length_stops_one_shots_live() {
+    use kontra_engine::NOTE_LENGTH_FADE_SECONDS;
+    use kontra_format_toontrack::translate::GRAB_PRESSURE;
+
+    let t = 0.06f64;
+    let fade = (t * f64::from(play::RATE)).round() as usize;
+
+    // 1. Note-off fade across alias keys (kickR has alias 36 35 in the fixture).
+    {
+        let (root, inst) = load_with(
+            "pad-noteoff",
+            &format!("pad kickR {{\nfade 1\nblocknoteoff 0\nfadetime {t}\n}}\n"),
+            "",
+        );
+        let groups = groups_of(&inst, "kickR");
+        let rg = groups[0].release_group;
+        assert!(rg.is_some(), "fade pad must carry a release_group");
+        assert!(
+            groups.iter().all(|g| g.release_group == rg),
+            "all mic/layer groups of one pad share the same release_group"
+        );
+        let mut p = play::Player::new(inst, 20 * fade as u64);
+        let held = *p.play(&[play::note_on(36, 127)], fade).last().unwrap();
+        assert!(held > 0.0);
+        // Release the alias key (35), not the pressed key (36).
+        let out = p.play(&[play::note_off(35)], 2 * fade);
+        let half = out[fade / 2];
+        assert!((half - held / 2.0).abs() < 0.03 * held, "{half} of {held}");
+        assert!(
+            out[fade + 2..].iter().all(|l| l.abs() < 1e-6),
+            "alias key note-off must silence every hit of the pad"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // 2. Poly-aftertouch grab across alias keys (`blocknoteoff 1`).
+    {
+        let (root, inst) = load_with(
+            "pad-grab",
+            &format!("pad kickR {{\nfade 1\nblocknoteoff 1\nfadetime {t}\n}}\n"),
+            "",
+        );
+        let mut p = play::Player::new(inst, 20 * fade as u64);
+        let held = *p.play(&[play::note_on(36, 127)], fade).last().unwrap();
+        assert!(held > 0.0);
+        // Note-off on alias key leaves it ringing when `blocknoteoff 1`.
+        let still = p.play(&[play::note_off(35)], fade);
+        assert!(
+            still.iter().all(|l| (l - held).abs() <= 1e-4 * held),
+            "blocknoteoff 1 ignores note-off on alias key"
+        );
+        // Poly-aftertouch grab on alias key 35 fades the hit played on key 36.
+        let out = p.play(&[play::pressure(35, GRAB_PRESSURE + 1)], 2 * fade);
+        let half = out[fade / 2];
+        assert!((half - held / 2.0).abs() < 0.03 * held, "{half} of {held}");
+        assert!(
+            out[fade + 2..].iter().all(|l| l.abs() < 1e-6),
+            "alias key grab must silence every hit of the pad"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // 3. Live `note_length` toggle on a normal one-shot drum pad (`fade 0`).
+    {
+        let nl_fade = (NOTE_LENGTH_FADE_SECONDS * f64::from(play::RATE)).round() as usize;
+        let (root, inst) = load_with("pad-nl", "pad kickR {\n}\n", "");
+        let mut p = play::Player::new(inst, 20 * fade as u64);
+        p.engine.set_note_length(true);
+        let held = *p
+            .play(&[play::note_on(36, 127)], nl_fade * 2)
+            .last()
+            .unwrap();
+        assert!(held > 0.0, "one-shot drum sustains while key is held");
+        let out = p.play(&[play::note_off(36)], nl_fade * 3);
+        assert!(
+            out[nl_fade + 2..].iter().all(|l| l.abs() < 1e-6),
+            "note_length must stop one-shot drum within {nl_fade} frames"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// Loads the fixture kit (kick in Kick, Oh and OhR, hats in Oh and OhR)
+/// with `edit` applied to the preset's text.
+fn load_edited(name: &str, edit: impl Fn(String) -> String) -> ir::Instrument {
+    let root = temp(name);
+    let lib = write_library(&root);
+    let preset = write_preset(
+        &lib,
+        "SL-TEST",
+        "\"Kick\" \"Kick\" \"Oh\" \"OhR\"\n\"Hats\" \"Oh\" \"OhR\"\n",
+    );
+    let text = std::fs::read_to_string(&preset).unwrap();
+    std::fs::write(&preset, edit(text)).unwrap();
+    let inst = load(&preset, &[]).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    inst
+}
+
+fn db(gain: f32) -> f32 {
+    20.0 * gain.log10()
+}
+
+/// `output 0`/`1` (the main pair): their level scales the instrument's
+/// fader on top of `mastervol`, their effects become the main rack.
+#[test]
+fn the_main_output_pair_sets_the_fader_and_main_effects() {
+    let (master, level) = (0.6f32, 0.5f32);
+    let outputs = format!(
+        "output 0 {{\npan 0\nvolume {level}\neffect 0 {{\neffect 11\nactive 1\n0 0.5\n}}\n}}\n\
+         output 1 {{\npan 1\nvolume {level}\n}}\noutput 2 {{\npan 0\nvolume 0.1\n}}\n"
+    );
+    let inst = load_edited("master", |t| {
+        t.replace("mastervol 0.6", &format!("mastervol {master}"))
+            .replace("mixer {\n", &format!("mixer {{\n{outputs}"))
+    });
+    let want = db(master) + db(level);
+    assert!(
+        (inst.output.volume_db - want).abs() < 0.01,
+        "{} vs {want}",
+        inst.output.volume_db
+    );
+    assert!(inst.output.pan.abs() < 1e-6);
+    assert!(matches!(
+        inst.main[0].as_ref().unwrap().kind,
+        ir::EffectKind::Compressor(_)
+    ));
+}
+
+/// A `.s20` `bleed` block sets a position's pads' level per mic; a pad's
+/// own `leakvolume` (`padsound`) replaces it for that mic.
+#[test]
+fn bleed_blocks_set_a_positions_level_per_mic_under_the_pads_own() {
+    let (block, own) = (0.25f32, 0.5f32);
+    let oh = |inst: &ir::Instrument| -> BTreeMap<u8, f32> {
+        groups_of(inst, "kickR")
+            .into_iter()
+            .filter(|g| inst.buses[g.bus].name == "Oh")
+            .map(|g| (mic_layer(g).1, g.volume_db))
+            .collect()
+    };
+    let bleed = format!("bleed {{\n\"Kick\" {{\nleakvolume \"Oh\" {block}\n}}\n}}\nmidi {{\n");
+    let plain = oh(&load_edited("bleed-none", |t| t));
+    let blocked = oh(&load_edited("bleed-block", |t| {
+        t.replace("midi {\n", &bleed)
+    }));
+    let padded = oh(&load_edited("bleed-pad", |t| {
+        t.replace("midi {\n", &bleed).replace(
+            "pad kickR {\nalternate\n}\n",
+            &format!("pad kickR {{\nalternate\nleakvolume Oh {own}\n}}\n"),
+        )
+    }));
+    assert!(!plain.is_empty());
+    for (layer, base) in &plain {
+        assert!((blocked[layer] - base - db(block)).abs() < 0.01);
+        assert!((padded[layer] - base - db(own)).abs() < 0.01);
+    }
+}
+
+/// A bus pair routed to a lower-numbered pair still plays (each bus comes
+/// after every bus feeding it), and a send past a 16-slot file's first
+/// bank (`send 22`) feeds no invented bus.
+#[test]
+fn buses_follow_their_routes_and_second_bank_sends_invent_no_bus() {
+    let mixer = "Kick {\nvolume 1\nroute buss 1\nsend 22 {\nactive 1\nvolume 0.5\n}\n}\n\
+                 buss 0 {\npan 0\nvolume 0.5\nroute output 0\n}\nbuss 1 {\npan 1\nvolume 0.5\n}\n\
+                 buss 2 {\npan 0\nroute buss 0\n}\nbuss 3 {\npan 1\n}\n";
+    let (root, inst) = load_with("routes", "", mixer);
+    std::fs::remove_dir_all(&root).unwrap();
+    let bus = |n: &str| inst.buses.iter().position(|b| b.name == n);
+    let (kick, pair1, pair0) = (
+        bus("Kick").unwrap(),
+        bus("Bus 2").unwrap(),
+        bus("Bus 1").unwrap(),
+    );
+    let feeds = |from: usize, to: usize| inst.buses[from].sends.iter().any(|s| s.bus == to);
+    assert!(feeds(kick, pair1) && feeds(pair1, pair0));
+    assert!(!inst.buses[kick].to_main && !inst.buses[pair1].to_main);
+    assert!(inst.buses[pair0].to_main);
+    // Send 22 is the second bank's pair 6: no bus beyond the two pairs.
+    let mics = MICS.len();
+    assert_eq!(inst.buses.len(), mics + 2);
+    assert!(
+        !inst
+            .diagnostics
+            .iter()
+            .any(|d| d.feature.contains("earlier bus"))
+    );
+}
+
+/// Mutes and solos are bus state the player can lift: a muted mic keeps its
+/// level and its groups play into it; `route output n` picks stem `n / 2`.
+#[test]
+fn mutes_and_solos_stay_on_the_bus_and_outputs_pick_a_stem() {
+    let (level, out) = (0.5f32, 5u8);
+    let mixer = format!(
+        "Kick {{\nvolume {level}\nmute 1\nroute output {out}\nsend 0 {{\nactive 1\n}}\n}}\n\
+         buss 0 {{\npan 0\nvolume {level}\nmute 1\nsolo 1\n}}\nbuss 1 {{\npan 1\nvolume {level}\n}}\n"
+    );
+    let (root, inst) = load_with("mutes", "", &mixer);
+    std::fs::remove_dir_all(&root).unwrap();
+    let bus = |n: &str| &inst.buses[inst.buses.iter().position(|b| b.name == n).unwrap()];
+    for b in [bus("Kick"), bus("Bus 1")] {
+        assert!(b.muted, "{}", b.name);
+        assert!((b.volume_db - db(level)).abs() < 0.01, "{}", b.name);
+    }
+    assert!(!bus("Kick").solo && bus("Bus 1").solo);
+    assert_eq!(bus("Kick").output, out / 2);
+    assert!(inst.groups.iter().all(|g| !g.muted));
 }

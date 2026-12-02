@@ -91,6 +91,9 @@ pub struct Behaviour {
     keys: [Counter; 128],
     /// (group, counter) for every group a round-robin zone names; built at prepare.
     groups: Vec<(u32, Counter)>,
+    /// Per group, the microseconds its last two distinct starts came at
+    /// (latest first; `u64::MAX`: none), for [`Atom::Recent`].
+    started: Vec<[u64; 2]>,
     rng: u64,
     /// Per key, the sample its release-trigger counter last restarted: every
     /// attack, and `reset_rls_trig_counter` (Kontakt's system script runs it
@@ -133,6 +136,7 @@ impl Behaviour {
         // Kontakt 8 (measured: %CC 1, 2, 7, 10, 11, 21, 64, 100 all 0); a
         // source that starts elsewhere says so (`Source::ControllerFrom`).
         let cc = [[0u8; 128]; CHANNELS];
+        let started = vec![[u64::MAX; 2]; groups.len()];
         let mut behaviour = Self {
             keyswitch: None,
             switches: vec![false; plan.switches.len()],
@@ -144,6 +148,7 @@ impl Behaviour {
             global: Counter::default(),
             keys: [Counter::default(); 128],
             groups,
+            started,
             rng: 0x9E37_79B9_7F4A_7C15,
             rls_reset: [0; 128],
             shapes: vec![None; plan.slot_shapes.slots.len()],
@@ -200,8 +205,15 @@ impl Behaviour {
 
     /// Whether `zone`'s start conditions hold for this note. They form one
     /// unparenthesized condition, so `and`/`and not` bind tighter than `or`: `a or b and c` is `a or (b and c)`.
-    /// Every atom is read, so each round robin steps.
-    pub fn starts(&mut self, zone: &Zone, channel: u8, key: u8, draw: RrDraw, step: Step) -> bool {
+    /// Every atom is read, so each round robin steps. `now` is the note's
+    /// time in microseconds.
+    pub fn starts(
+        &mut self,
+        zone: &Zone,
+        (channel, key, now): (u8, u8, u64),
+        draw: RrDraw,
+        step: Step,
+    ) -> bool {
         let (mut any, mut term) = (false, true);
         for (join, atom) in &zone.start {
             let value = match atom {
@@ -212,6 +224,7 @@ impl Behaviour {
                     let p = (draw.unit() * 10_000.0).min(9_999.0) as u16;
                     p >= *lo && p < *hi
                 }
+                Atom::Recent { group, ms } => self.recent(*group, now, *ms),
             };
             match join {
                 Join::And => term &= value,
@@ -223,6 +236,27 @@ impl Behaviour {
             }
         }
         any || term
+    }
+
+    /// Group `group` started a voice at `now` (microseconds).
+    pub fn started(&mut self, group: u32, now: u64) {
+        if let Some(s) = self.started.get_mut(group as usize)
+            && s[0] != now
+        {
+            *s = [now, s[0]];
+        }
+    }
+
+    /// Whether group `group` started a voice less than `ms` before `now`,
+    /// not counting starts at `now` itself (the note being started).
+    #[must_use]
+    pub fn recent(&self, group: u32, now: u64, ms: u32) -> bool {
+        self.started
+            .get(group as usize)
+            .is_some_and(|&[last, before]| {
+                let at = if last < now { last } else { before };
+                at < now && now - at < u64::from(ms) * 1000
+            })
     }
 
     pub fn cc(&self, channel: u8, controller: u8) -> u8 {

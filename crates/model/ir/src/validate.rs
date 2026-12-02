@@ -167,6 +167,14 @@ pub fn validate(instrument: &Instrument) -> Vec<Diagnostic> {
                     "group {gi} start rule {ri} has invalid random range [{lo}, {hi})"
                 );
             }
+            if let StartRule::Recent { group, .. } = rule {
+                check!(
+                    out,
+                    *group >= instrument.groups.len(),
+                    "ir.start.unknown_group",
+                    "group {gi} start rule {ri} names group {group}, which does not exist"
+                );
+            }
         }
 
         let limits = SourceLimits {

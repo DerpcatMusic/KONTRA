@@ -265,8 +265,9 @@ fn mixer_model_derives_strips_from_kontakt_multibus_and_uvi_aux_ir() {
         }
     )));
     assert_eq!(kbus_strips[1].name, "Kick");
-    assert_eq!(kbus_strips[1].inserts.len(), 1);
-    assert_eq!(kbus_strips[1].inserts[0].name, "EQ");
+    let kick_fx: Vec<_> = kbus_strips[1].inserts.iter().filter(|i| !i.empty).collect();
+    assert_eq!(kick_fx.len(), 1);
+    assert_eq!(kick_fx[0].name, "EQ");
     assert!(
         kmodel
             .strips
@@ -282,7 +283,7 @@ fn mixer_model_derives_strips_from_kontakt_multibus_and_uvi_aux_ir() {
         "instrument main rack must publish as a Rack strip"
     );
 
-    // 3. Buses past `BUSES` cap are reported read-only with a reason (never hidden).
+    // 3. Buses past the `BUSES` meter cap stay editable: only the meter is capped.
     let over_cap = ir::Instrument {
         name: "ManyBuses".into(),
         buses: (0..BUSES + 2)
@@ -304,16 +305,26 @@ fn mixer_model_derives_strips_from_kontakt_multibus_and_uvi_aux_ir() {
     assert_eq!(omodel.strips.len(), oplan.buses.len());
     for (i, strip) in omodel.strips.iter().enumerate() {
         assert_eq!(strip.bus, Some(i as u16));
-        if i < BUSES {
-            assert_eq!(strip.meter_bus, Some(i as u8));
-            assert!(strip.read_only_reason.is_none());
-        } else {
-            assert_eq!(strip.meter_bus, None);
-            assert!(
-                strip.read_only_reason.is_some(),
-                "bus {i} past BUSES={BUSES} must report read_only_reason"
-            );
-        }
+        assert!(
+            strip.read_only_reason.is_none(),
+            "bus {i} must be editable whatever the meter cap"
+        );
+        let metered = (i < BUSES).then_some(i as u8);
+        assert_eq!(strip.meter_bus, metered);
+    }
+    // Every bus past the cap takes a mute and a fader edit.
+    let last = u16::try_from(omodel.strips.len() - 1).unwrap();
+    let past: Vec<u16> = (u16::try_from(BUSES).unwrap()..=last).collect();
+    assert!(!past.is_empty(), "the patch must reach past the meter cap");
+    for &b in &past {
+        rack.set_bus_mute(2, b, true);
+        rack.set_param(2, ir::Scope::Bus(b), ir::ParamAddr::Volume, 0.5);
+    }
+    let omodel = rack.parts()[2].as_ref().unwrap().mixer.model();
+    for &b in &past {
+        let strip = omodel.strips.iter().find(|s| s.bus == Some(b)).unwrap();
+        assert!(strip.mute, "bus {b} past the meter cap must take a mute");
+        assert!((strip.volume_db - 20.0 * 0.5_f32.log10()).abs() < 1e-3);
     }
 }
 
@@ -563,34 +574,23 @@ fn settled_bus_peak(rack: &Rack, audio: &mut kontra_host::rack::RackAudio, bus: 
 
 /// A script-free instrument's insert slot takes the mixer's bypass, remove
 /// and replace live: the engine path needs no script, so UVI and SFZ racks
-/// get it too. Levels are read against the gain the slot applies.
+/// get it too. Levels are read against the gain the slot applies. Replace
+/// offers the neutral kinds, though the instrument names no effect types.
 #[test]
 fn a_mixer_bypasses_removes_and_replaces_a_slot_with_no_script() {
     use kontra_protocol::mixer::{MixerRack, SlotEdit};
     let cut = 0.25_f32;
     let mut bus = ir::Bus::new("Lead");
     bus.inserts = vec![Some(effect(ir::EffectKind::Gain(cut)))];
-    let half_gain = 0.5_f32;
-    let half = effect(ir::EffectKind::Gain(half_gain));
-    let ty = |effect: Option<ir::Effect>| ir::SlotType {
-        id: 0,
-        subtype: false,
-        reads: 0,
-        kind: 0,
-        effect,
-        laws: Vec::new().into(),
-        model: None,
-    };
-    let mut inst = ir::Instrument {
+    let inst = ir::Instrument {
         name: "NoScript".into(),
         buses: vec![ir::Bus::new("Main"), bus],
         groups: vec![sine_group("Lead", 1)],
         ..ir::Instrument::DEFAULT
     };
-    inst.slot_shapes.types = vec![ty(None), ty(Some(half.clone()))];
     assert!(
-        inst.scripts.is_empty(),
-        "the proof needs a script-free part"
+        inst.scripts.is_empty() && inst.slot_shapes.types.is_empty(),
+        "the proof needs a script-free part with no effect-type table"
     );
 
     let store = Store::new(StoreConfig::DEFAULT).unwrap();
@@ -603,11 +603,6 @@ fn a_mixer_bypasses_removes_and_replaces_a_slot_with_no_script() {
         .model()
         .kinds
         .clone();
-    let gain_ty = kinds
-        .iter()
-        .find(|k| !k.empty)
-        .expect("the gain type is offered")
-        .ty;
     let rack_of = MixerRack::Bus(1);
     audio.process(512, &[note_on(60)]);
     let cut_peak = settled_bus_peak(&rack, &mut audio, 1);
@@ -627,11 +622,20 @@ fn a_mixer_bypasses_removes_and_replaces_a_slot_with_no_script() {
         "un-bypass cuts again"
     );
 
-    rack.swap_slot(0, rack_of, 0, Some(gain_ty));
+    // A low-pass default: the sine it filters comes out at another level.
+    let other = kinds
+        .iter()
+        .find(|k| k.name == "Filter")
+        .expect("neutral kinds are offered");
+    rack.swap_slot(0, rack_of, 0, Some(other.ty));
+    let replaced = settled_bus_peak(&rack, &mut audio, 1);
     assert!(
-        near(settled_bus_peak(&rack, &mut audio, 1), open * half_gain),
-        "replace swaps in the chosen type's effect"
+        !near(replaced, cut_peak),
+        "replace swaps in {} ({cut_peak} -> {replaced})",
+        other.name
     );
+    let shown = &rack.parts()[0].as_ref().unwrap().mixer.model().strips[1].inserts[0];
+    assert_eq!(shown.name, other.name, "the model shows the replacement");
     rack.swap_slot(0, rack_of, 0, None);
     assert!(
         near(settled_bus_peak(&rack, &mut audio, 1), open),
@@ -987,4 +991,559 @@ fn mixer_edits_save_with_the_part_and_reload_to_the_same_render_and_model() {
         preset_null < -90.0,
         "the preset renders as edited ({preset_null:.1} dB)"
     );
+}
+
+/// Every effect unit `plan` runs, by rack: each bus's inserts, each group
+/// chain's, and the instrument's insert, send and main racks.
+fn plan_units(plan: &kontra_host::rack::Plan) -> Vec<(MixerRack, u8)> {
+    let occupied = |rack: MixerRack, slots: &[Option<ir::Effect>]| {
+        slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_some())
+            .map(move |(i, _)| (rack, u8::try_from(i).unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let mut out = Vec::new();
+    for (b, bus) in plan.buses.iter().enumerate() {
+        out.extend(occupied(
+            MixerRack::Bus(u16::try_from(b).unwrap()),
+            &bus.inserts,
+        ));
+    }
+    for (g, group) in plan.groups.iter().enumerate() {
+        out.extend(occupied(
+            MixerRack::Group(u32::try_from(g).unwrap()),
+            &group.inserts,
+        ));
+    }
+    out.extend(occupied(MixerRack::Inserts, &plan.inserts));
+    out.extend(occupied(MixerRack::Sends, &plan.sends));
+    out.extend(occupied(MixerRack::Main, &plan.main));
+    out.sort_by_key(|u| format!("{u:?}"));
+    out
+}
+
+/// Every occupied unit the mixer lists, by the rack its edits address.
+fn listed_units(model: &kontra_protocol::mixer::MixerModel) -> Vec<(MixerRack, u8)> {
+    let mut out: Vec<(MixerRack, u8)> = model
+        .strips
+        .iter()
+        .flat_map(|s| {
+            s.inserts.iter().filter(|i| !i.empty).map(move |i| {
+                (
+                    i.rack.or(s.rack).expect("every unit names its rack"),
+                    i.slot,
+                )
+            })
+        })
+        .collect();
+    out.sort_by_key(|u| format!("{u:?}"));
+    out
+}
+
+/// An SFZ program of a sine through a group low-pass, written to `dir`.
+fn sfz_with_filter(dir: &Path) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let sfz = dir.join("Filtered.sfz");
+    std::fs::write(
+        &sfz,
+        "<group> cutoff=300 fil_type=lpf_2p\n<region> sample=*sine lokey=0 hikey=127 pitch_keycenter=69\n",
+    )
+    .unwrap();
+    sfz
+}
+
+/// A Kontakt-shaped instrument: a group on bus 0 and one on bus 1 with its
+/// own chain, bus 0's rack, a bus insert, and instrument insert and main
+/// racks, each an audible gain.
+fn every_rack(cuts: [f32; 5]) -> ir::Instrument {
+    let gain = |g: f32| Some(effect(ir::EffectKind::Gain(g)));
+    let mut main_bus = ir::Bus::new("Main");
+    main_bus.inserts = vec![gain(cuts[0])];
+    let mut lead = ir::Bus::new("Lead");
+    lead.inserts = vec![gain(cuts[1])];
+    let mut group = sine_group("Lead", 1);
+    group.inserts = vec![gain(cuts[2])];
+    ir::Instrument {
+        name: "EveryRack".into(),
+        buses: vec![main_bus, lead],
+        groups: vec![sine_group("Body", 0), group],
+        inserts: vec![gain(cuts[3])],
+        main: vec![gain(cuts[4])],
+        ..ir::Instrument::DEFAULT
+    }
+}
+
+/// `inst` with the unit at slot `slot` of `rack` taken out.
+fn without(mut inst: ir::Instrument, rack: MixerRack, slot: u8) -> ir::Instrument {
+    let slots = match rack {
+        MixerRack::Bus(b) => &mut inst.buses[usize::from(b)].inserts,
+        MixerRack::Group(g) => &mut inst.groups[g as usize].inserts,
+        MixerRack::Inserts => &mut inst.inserts,
+        MixerRack::Sends => &mut inst.sends,
+        MixerRack::Main => &mut inst.main,
+    };
+    slots[usize::from(slot)] = None;
+    inst
+}
+
+/// Gap 2 (all processing listed): for a UVI program (layers, a send, an aux
+/// with inserts), an SFZ program (a group filter) and a Kontakt-shaped
+/// instrument (bus 0's rack, a bus insert, a group chain, instrument racks),
+/// the mixer lists every effect unit the part's plan runs exactly once, each
+/// under the rack its edits address. Counted from the plan, not pinned.
+#[test]
+fn every_effect_unit_of_a_part_is_listed_once_with_its_rack() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kontra_mixer_every_unit");
+    let _ = std::fs::remove_dir_all(&dir);
+    let uvip = aux_program(&dir);
+    let sfz = sfz_with_filter(&dir);
+    let store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let (mut rack, _audio) = Rack::new(RATE, store, 512);
+    rack.load(0, &uvip).unwrap();
+    rack.load(1, &sfz).unwrap();
+    rack.load_ir(2, every_rack([0.5; 5]), None).unwrap();
+    for part in 0..3 {
+        let p = rack.parts()[part].as_ref().unwrap();
+        let want = plan_units(p.plan.as_ref().unwrap());
+        assert!(!want.is_empty(), "part {part} runs effects");
+        let got = listed_units(p.mixer.model());
+        assert_eq!(got, want, "part {part}: the mixer lists every unit once");
+    }
+    let sfz_part = rack.parts()[1].as_ref().unwrap();
+    assert!(
+        listed_units(sfz_part.mixer.model())
+            .iter()
+            .any(|(r, _)| matches!(r, MixerRack::Group(_))),
+        "the SFZ group filter is listed on the bus it feeds"
+    );
+}
+
+/// Gap 2 (every unit editable): bypassing each unit of every rack kind —
+/// bus 0's own rack (no KSP address), a bus insert, a group chain, the
+/// instrument insert and main racks — nulls against the instrument built
+/// without that unit, and differs from the unedited render; the model shows
+/// it bypassed. An SFZ group filter bypassed lets its sine through.
+#[test]
+fn every_listed_unit_takes_bypass_and_nulls_against_its_removal() {
+    use kontra_protocol::mixer::SlotEdit;
+    let cuts = [0.5_f32, 0.6, 0.7, 0.8, 0.9];
+    let fresh = |inst: ir::Instrument| {
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let (mut rack, mut audio) = Rack::new(RATE, store, 512);
+        audio.set_render_mode(kontra_host::rack::RenderMode::Offline);
+        rack.load_ir(0, inst, None).unwrap();
+        (rack, audio)
+    };
+    let peak = |x: &[[f32; 2]]| {
+        x[x.len() / 2..]
+            .iter()
+            .flatten()
+            .fold(0.0_f32, |m, s| m.max(s.abs()))
+    };
+    let (mut base, mut base_audio) = fresh(every_rack(cuts));
+    let unedited = render_note(&mut base, &mut base_audio, 16);
+    let units = listed_units(base.parts()[0].as_ref().unwrap().mixer.model());
+    assert_eq!(
+        units,
+        plan_units(base.parts()[0].as_ref().unwrap().plan.as_ref().unwrap())
+    );
+    for (at, slot) in units {
+        let (mut plain, mut plain_audio) = fresh(without(every_rack(cuts), at, slot));
+        let want = render_note(&mut plain, &mut plain_audio, 16);
+        let (mut rack, mut audio) = fresh(every_rack(cuts));
+        rack.edit_slot(0, at, slot, SlotEdit::Bypass(true), 0);
+        let got = render_note(&mut rack, &mut audio, 16);
+        let null = null_db(&got, &want);
+        let moved = null_db(&unedited, &want);
+        assert!(
+            null < -90.0 && moved > -40.0,
+            "bypassing {at:?} slot {slot} plays as without it ({null:.1} dB; unedited {moved:.1} dB)"
+        );
+        let shown = rack.parts()[0].as_ref().unwrap().mixer.model().clone();
+        let bypassed = shown
+            .strips
+            .iter()
+            .flat_map(|s| s.inserts.iter().map(move |i| (i.rack.or(s.rack), i)))
+            .any(|(r, i)| r == Some(at) && i.slot == slot && i.bypassed);
+        assert!(bypassed, "{at:?} slot {slot} shows bypassed");
+    }
+
+    // SFZ: the group's low-pass, bypassed, passes its sine.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kontra_mixer_sfz_bypass");
+    let _ = std::fs::remove_dir_all(&dir);
+    let sfz = sfz_with_filter(&dir);
+    let load = || {
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let (mut rack, mut audio) = Rack::new(RATE, store, 512);
+        audio.set_render_mode(kontra_host::rack::RenderMode::Offline);
+        rack.load(0, &sfz).unwrap();
+        (rack, audio)
+    };
+    let (mut rack, mut audio) = load();
+    let filtered = peak(&render_note(&mut rack, &mut audio, 16));
+    let (mut rack, mut audio) = load();
+    let (at, slot) = listed_units(rack.parts()[0].as_ref().unwrap().mixer.model())[0];
+    rack.edit_slot(0, at, slot, SlotEdit::Bypass(true), 0);
+    let open = peak(&render_note(&mut rack, &mut audio, 16));
+    assert!(
+        open > filtered * 1.5,
+        "bypassing the SFZ filter ({at:?}) opens it: {filtered} -> {open}"
+    );
+}
+
+/// Gap 3: every patch offers the same neutral kinds, one per IR effect kind
+/// the engine builds, whatever its format names. Swapping any listed unit
+/// of a UVI program, an SFZ program and a Kontakt-shaped instrument for each
+/// of a few kinds changes the render, the model shows the new kind, and a
+/// swapped part saves and restores to the same model and render.
+#[test]
+fn any_patch_replaces_any_unit_with_a_neutral_kind_and_keeps_it_on_reload() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kontra_mixer_neutral_kinds");
+    let _ = std::fs::remove_dir_all(&dir);
+    let uvip = aux_program(&dir);
+    let sfz = sfz_with_filter(&dir);
+    let fresh = || {
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let (rack, mut audio) = Rack::new(RATE, store, 512);
+        audio.set_render_mode(kontra_host::rack::RenderMode::Offline);
+        (rack, audio)
+    };
+    type Load<'a> = dyn Fn(&mut Rack) + 'a;
+    let patches: [(&str, Box<Load<'_>>); 3] = [
+        ("uvi", Box::new(|r: &mut Rack| r.load(0, &uvip).unwrap())),
+        ("sfz", Box::new(|r: &mut Rack| r.load(0, &sfz).unwrap())),
+        (
+            "kontakt-shaped",
+            Box::new(|r: &mut Rack| r.load_ir(0, every_rack([0.5; 5]), None).unwrap()),
+        ),
+    ];
+    let mut offered = None;
+    for (what, load) in &patches {
+        let (mut base, mut base_audio) = fresh();
+        load(&mut base);
+        let model = base.parts()[0].as_ref().unwrap().mixer.model().clone();
+        let names: Vec<String> = model.kinds.iter().map(|k| k.name.clone()).collect();
+        assert!(
+            names.len() > 10,
+            "{what}: the neutral kinds are offered: {names:?}"
+        );
+        match &offered {
+            None => offered = Some(names.clone()),
+            Some(o) => assert_eq!(o, &names, "{what}: every patch offers the same kinds"),
+        }
+        let unedited = render_note(&mut base, &mut base_audio, 16);
+        // A tone-shaping kind, a level kind and a time kind.
+        let picks: Vec<_> = ["Filter", "Lo-Fi", "Reverb"]
+            .iter()
+            .map(|n| {
+                model
+                    .kinds
+                    .iter()
+                    .find(|k| k.name == *n)
+                    .unwrap_or_else(|| panic!("{n} is offered: {names:?}"))
+                    .clone()
+            })
+            .collect();
+        for (at, slot) in listed_units(&model) {
+            for kind in &picks {
+                let (mut rack, mut audio) = fresh();
+                load(&mut rack);
+                let before = listed_units(rack.parts()[0].as_ref().unwrap().mixer.model());
+                rack.swap_slot(0, at, slot, Some(kind.ty));
+                let got = render_note(&mut rack, &mut audio, 16);
+                let moved = null_db(&got, &unedited);
+                // The unit it replaces may already be that kind.
+                let shown = rack.parts()[0].as_ref().unwrap().mixer.model().clone();
+                assert_eq!(
+                    listed_units(&shown),
+                    before,
+                    "{what}: the unit stays listed"
+                );
+                let row = (shown.strips.iter())
+                    .flat_map(|s| s.inserts.iter().map(move |i| (i.rack.or(s.rack), i)))
+                    .find(|(r, i)| *r == Some(at) && i.slot == slot)
+                    .unwrap()
+                    .1;
+                assert_eq!(row.name, kind.name, "{what}: {at:?} shows {}", kind.name);
+                assert!(
+                    moved > -60.0,
+                    "{what}: {at:?} slot {slot} as {} changes the render ({moved:.1} dB)",
+                    kind.name
+                );
+            }
+        }
+    }
+
+    // A swap is saved: the restored part shows and plays it.
+    let (mut rack, mut audio) = fresh();
+    rack.load(0, &uvip).unwrap();
+    let model = rack.parts()[0].as_ref().unwrap().mixer.model().clone();
+    let (at, slot) = listed_units(&model)[0];
+    let reverb = model.kinds.iter().find(|k| k.name == "Reverb").unwrap().ty;
+    rack.swap_slot(0, at, slot, Some(reverb));
+    let edited_model = rack.parts()[0].as_ref().unwrap().mixer.model().clone();
+    let edited = render_note(&mut rack, &mut audio, 24);
+    let saved = kontra_host::state::Saved::read(&rack.save().write());
+    let (mut restored, mut restored_audio) = fresh();
+    assert!(restored.restore(&saved).is_empty());
+    let shown = restored.parts()[0].as_ref().unwrap().mixer.model().clone();
+    assert_eq!(shown, edited_model, "the restored part shows the swap");
+    let again = render_note(&mut restored, &mut restored_audio, 24);
+    let null = null_db(&again, &edited);
+    assert!(
+        null < -90.0,
+        "the restored swap renders the same ({null:.1} dB)"
+    );
+}
+
+/// Gap 3: each offered kind is one the engine builds: swapped into a bus
+/// slot of a sine, it changes the render (none is a silent placeholder).
+#[test]
+fn every_offered_kind_builds_and_changes_the_render() {
+    // Panned hard left, so a unit that only moves or swaps the channels
+    // changes the render too.
+    let make = || {
+        let mut lead = ir::Bus::new("Lead");
+        lead.inserts = vec![None];
+        let mut group = sine_group("Lead", 1);
+        group.zones[0].pan = -1.0;
+        ir::Instrument {
+            name: "Kinds".into(),
+            buses: vec![ir::Bus::new("Main"), lead],
+            groups: vec![group],
+            ..ir::Instrument::DEFAULT
+        }
+    };
+    // A running transport, so a tempo-synced unit has beats to cut.
+    let play = |rack: &mut Rack, audio: &mut kontra_host::rack::RackAudio| {
+        audio.set_tempo(120.0);
+        rack.tick();
+        audio.set_transport(true, 0.0, (4, 4));
+        audio.process(512, &[note_on(69)]);
+        let quarter = 512.0 * 2.0 / f64::from(RATE);
+        let mut out = Vec::new();
+        for block in 1..=96_u32 {
+            rack.tick();
+            audio.set_transport(true, f64::from(block) * quarter, (4, 4));
+            audio.process(512, &[]);
+            out.extend_from_slice(audio.output(0, 512));
+        }
+        out
+    };
+    let fresh = || {
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let (mut rack, mut audio) = Rack::new(RATE, store, 512);
+        audio.set_render_mode(kontra_host::rack::RenderMode::Offline);
+        rack.load_ir(0, make(), None).unwrap();
+        (rack, audio)
+    };
+    let (mut plain, mut plain_audio) = fresh();
+    let dry = play(&mut plain, &mut plain_audio);
+    let kinds = plain.parts()[0]
+        .as_ref()
+        .unwrap()
+        .mixer
+        .model()
+        .kinds
+        .clone();
+    let mut silent = Vec::new();
+    let mut idle = Vec::new();
+    for kind in &kinds {
+        let unit = &kontra_host::kinds::named(&kind.name)
+            .expect("offered kinds are named")
+            .effect;
+        if engaged_off(&unit.kind) {
+            idle.push(kind.name.clone());
+        }
+        let (mut rack, mut audio) = fresh();
+        rack.swap_slot(0, MixerRack::Bus(1), 0, Some(kind.ty));
+        let model = rack.parts()[0].as_ref().unwrap().mixer.model().clone();
+        let lead = model
+            .strips
+            .iter()
+            .find(|s| s.rack == Some(MixerRack::Bus(1)))
+            .unwrap();
+        let shown = lead
+            .inserts
+            .iter()
+            .find(|i| i.rack.is_none() && i.slot == 0);
+        assert_eq!(
+            shown.map(|i| i.name.as_str()),
+            Some(kind.name.as_str()),
+            "the slot shows its new kind"
+        );
+        let wet = play(&mut rack, &mut audio);
+        if null_db(&wet, &dry) < -60.0 {
+            silent.push(kind.name.clone());
+        }
+    }
+    // A kind may start at rest only where its own settings say so (a masher
+    // not mashing, an EQ at 0 dB), and then it must start at rest.
+    assert_eq!(
+        silent,
+        idle,
+        "kinds that leave the render alone, of {}",
+        kinds.len()
+    );
+    assert!(
+        silent.len() < kinds.len() / 4,
+        "most kinds sound at once: {silent:?}"
+    );
+}
+
+/// Whether `kind`'s settings leave audio as it is: a switch not engaged,
+/// zero gain, a wet of 0 or the unity width.
+fn engaged_off(kind: &ir::EffectKind) -> bool {
+    match kind {
+        ir::EffectKind::BeatMasher(m) => !m.mash,
+        ir::EffectKind::BeatSlicer(s) => !s.slice,
+        ir::EffectKind::Cascade(c) => c.stages.iter().all(|s| s.wet == 0.0),
+        ir::EffectKind::Eq(bands) => bands.iter().all(|b| b.gain_db == 0.0),
+        ir::EffectKind::Stereo { width, pan } => *width == 0.5 && *pan == 0.0,
+        _ => false,
+    }
+}
+
+/// A strip whose rack a translator sized exactly to its effects (no empty
+/// slot) still offers one past its end; filling it grows the live rack (the
+/// render changes), shows the new effect with room for one more, and saves
+/// the edit. Strips stop offering room at `MAX_INSERTS`.
+#[test]
+fn a_full_rack_offers_a_slot_past_its_end_until_the_insert_cap() {
+    use kontra_host::mixer::MAX_INSERTS;
+    let cut = 0.25_f32;
+    let mut bus = ir::Bus::new("Lead");
+    bus.inserts = vec![Some(effect(ir::EffectKind::Gain(cut)))];
+    let full = bus.inserts.len();
+    let inst = ir::Instrument {
+        name: "Full".into(),
+        buses: vec![ir::Bus::new("Main"), bus],
+        groups: vec![sine_group("Lead", 1)],
+        ..ir::Instrument::DEFAULT
+    };
+    let store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let (mut rack, mut audio) = Rack::new(RATE, store, 512);
+    rack.load_ir(0, inst, None).unwrap();
+    let rack_of = MixerRack::Bus(1);
+    let lead = |rack: &Rack| {
+        let model = rack.parts()[0].as_ref().unwrap().mixer.model().clone();
+        model
+            .strips
+            .into_iter()
+            .find(|s| s.rack == Some(rack_of))
+            .unwrap()
+    };
+    let room = |rack: &Rack| {
+        let strip = lead(rack);
+        let empty: Vec<u8> = (strip.inserts.iter())
+            .filter(|i| i.empty && i.rack.is_none())
+            .map(|i| i.slot)
+            .collect();
+        empty
+    };
+    assert_eq!(
+        room(&rack),
+        [u8::try_from(full).unwrap()],
+        "one slot past the end"
+    );
+    let kinds = rack.parts()[0]
+        .as_ref()
+        .unwrap()
+        .mixer
+        .model()
+        .kinds
+        .clone();
+    let filter = kinds.iter().find(|k| k.name == "Filter").unwrap();
+
+    audio.process(512, &[note_on(60)]);
+    let before = settled_bus_peak(&rack, &mut audio, 1);
+    let slot = room(&rack)[0];
+    rack.swap_slot(0, rack_of, slot, Some(filter.ty));
+    let after = settled_bus_peak(&rack, &mut audio, 1);
+    assert!(
+        (after / before - 1.0).abs() > 0.02,
+        "the added {} sounds ({before} -> {after})",
+        filter.name
+    );
+    let p = rack.parts()[0].as_ref().unwrap();
+    let plan_len = p.plan.as_ref().unwrap().buses[1].inserts.len();
+    assert_eq!(plan_len, full + 1, "the rack grew by the added slot");
+    let strip = lead(&rack);
+    let added = strip.inserts.iter().find(|i| i.slot == slot).unwrap();
+    assert_eq!(added.name, filter.name);
+    let first = strip.inserts.iter().find(|i| i.slot == 0).unwrap();
+    assert!(!first.empty, "the translator's effect stays");
+    assert_eq!(room(&rack), [slot + 1], "room for one more");
+    let edits = rack.parts()[0].as_ref().unwrap().mixer.edits().to_vec();
+    assert!(
+        edits.iter().any(|e| e.slot().map(|s| s.1) == Some(slot)),
+        "the added effect saves with the part: {edits:?}"
+    );
+
+    // Fill to the cap: then no slot is offered.
+    while let Some(&next) = room(&rack).first() {
+        rack.swap_slot(0, rack_of, next, Some(filter.ty));
+    }
+    let p = rack.parts()[0].as_ref().unwrap();
+    assert_eq!(p.plan.as_ref().unwrap().buses[1].inserts.len(), MAX_INSERTS);
+    let shown = lead(&rack)
+        .inserts
+        .iter()
+        .filter(|i| i.rack.is_none())
+        .count();
+    assert_eq!(shown, MAX_INSERTS);
+}
+
+/// One player edit of a rack, for tests that try each.
+type Edit = dyn Fn(&mut Rack);
+
+/// Every mixer edit the player makes marks the part changed, as a script
+/// control does, so its preset shows as edited and a project saves it so.
+#[test]
+fn every_mixer_edit_marks_the_part_changed() {
+    use kontra_protocol::mixer::SlotEdit;
+    let make = || {
+        let mut bus = ir::Bus::new("Lead");
+        bus.inserts = vec![Some(effect(ir::EffectKind::Gain(0.5)))];
+        ir::Instrument {
+            name: "Edits".into(),
+            buses: vec![ir::Bus::new("Main"), bus],
+            groups: vec![sine_group("Lead", 1)],
+            ..ir::Instrument::DEFAULT
+        }
+    };
+    let rack_of = MixerRack::Bus(1);
+    let edits: Vec<(&str, Box<Edit>)> = vec![
+        (
+            "volume",
+            Box::new(|r| r.set_param(0, ir::Scope::Bus(1), ir::ParamAddr::Volume, 0.5)),
+        ),
+        (
+            "pan",
+            Box::new(|r| r.set_param(0, ir::Scope::Bus(1), ir::ParamAddr::Pan, -0.5)),
+        ),
+        ("mute", Box::new(|r| r.set_bus_mute(0, 1, true))),
+        ("solo", Box::new(|r| r.set_bus_solo(0, 1, true))),
+        (
+            "bypass",
+            Box::new(move |r| r.edit_slot(0, rack_of, 0, SlotEdit::Bypass(true), 0)),
+        ),
+        (
+            "remove",
+            Box::new(move |r| r.swap_slot(0, rack_of, 0, None)),
+        ),
+        ("route", Box::new(|r| r.route_bus(0, 1, 1))),
+    ];
+    for (what, edit) in &edits {
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let (mut rack, _audio) = Rack::new(RATE, store, 512);
+        rack.load_ir(0, make(), None).unwrap();
+        assert!(!rack.parts()[0].as_ref().unwrap().modified, "a fresh load");
+        edit(&mut rack);
+        let p = rack.parts()[0].as_ref().unwrap();
+        assert!(!p.mixer.edits().is_empty(), "{what} is a mixer edit");
+        assert!(p.modified, "{what} marks the part changed");
+    }
 }

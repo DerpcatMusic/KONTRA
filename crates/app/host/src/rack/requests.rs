@@ -199,7 +199,7 @@ impl Rack {
         }
     }
 
-    fn send_plan_swap(
+    pub(super) fn send_plan_swap(
         &mut self,
         part: usize,
         generation: u64,

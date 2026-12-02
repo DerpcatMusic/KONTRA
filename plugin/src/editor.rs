@@ -67,6 +67,7 @@ struct PartView {
     mix: Mix,
     solo: bool,
     mute: bool,
+    note_length: bool,
     /// Its output's peaks, then each instrument bus's.
     level: Vec<[f32; 2]>,
     /// Diagnostic count when `needs`/`diag_visible`/`diag_latent` were built.
@@ -449,6 +450,7 @@ impl Snapshot {
                     mix: p.mix,
                     solo: p.solo,
                     mute: p.mute,
+                    note_length: p.note_length,
                     level: level(slot),
                     diag_count,
                     needs,
@@ -498,6 +500,7 @@ impl Snapshot {
                     p.mix,
                     p.solo,
                     p.mute,
+                    p.note_length,
                     p.level
                         .iter()
                         .map(|l| l.map(f32::to_bits))
@@ -668,13 +671,22 @@ impl Snapshot {
                 _ => theirs,
             };
             let (mix_held, old_mix) = match &old {
-                Some(old) if held => (true, (old.channel, old.output, old.solo, old.mute)),
+                Some(old) if held => (
+                    true,
+                    (old.channel, old.output, old.solo, old.mute, old.note_length),
+                ),
                 _ => (false, Default::default()),
             };
-            let (channel, output, solo, mute) = if mix_held {
+            let (channel, output, solo, mute, note_length) = if mix_held {
                 old_mix
             } else {
-                (p.mix.channel, p.mix.output + 1, p.solo, p.mute)
+                (
+                    p.mix.channel,
+                    p.mix.output + 1,
+                    p.solo,
+                    p.mute,
+                    p.note_length,
+                )
             };
             Part {
                 face,
@@ -689,6 +701,7 @@ impl Snapshot {
                 level: p.level.iter().map(|l| l.map(f64::from)).collect(),
                 solo,
                 mute,
+                note_length,
                 keys: p.keys.1.as_ref().clone(),
                 needs: p.needs.as_ref().clone(),
                 open,
@@ -1134,6 +1147,7 @@ pub fn apply(rack: &mut Rack, edit: Edit) {
         Action::Output(_, o) => m.output = o.saturating_sub(1),
         Action::Solo(_, on) => return rack.set_solo_mute(slot, on, mute),
         Action::Mute(_, on) => return rack.set_solo_mute(slot, solo, on),
+        Action::NoteLength(_, on) => return rack.set_note_length(slot, on),
         Action::BusVolume { bus, db, .. } => {
             return rack.set_param_with_seq(
                 slot,
@@ -1169,6 +1183,7 @@ pub fn apply(rack: &mut Rack, edit: Edit) {
                 seq,
             );
         }
+        Action::BusOutput { bus, output, .. } => return rack.route_bus(slot, bus, output),
         Action::SlotEdit {
             rack: at,
             slot: n,
@@ -1199,6 +1214,10 @@ pub fn apply(rack: &mut Rack, edit: Edit) {
             ref items,
             ..
         } => return rack.control_drop(slot, widget, (drop, over), items),
+        Action::Rebuild { option, value, .. } => {
+            let _ = rack.rebuild_option(slot, option, value);
+            return;
+        }
         Action::Sound {
             group,
             param,
@@ -1268,17 +1287,20 @@ fn part_of(action: &Action) -> Option<usize> {
         | Action::Output(n, _)
         | Action::Solo(n, _)
         | Action::Mute(n, _)
+        | Action::NoteLength(n, _)
         | Action::BusVolume { part: n, .. }
         | Action::BusPan { part: n, .. }
         | Action::BusSolo { part: n, .. }
         | Action::BusMute { part: n, .. }
         | Action::BusSend { part: n, .. }
+        | Action::BusOutput { part: n, .. }
         | Action::SlotEdit { part: n, .. }
         | Action::SlotSwap { part: n, .. }
         | Action::Remove(n)
         | Action::Control { part: n, .. }
         | Action::ControlText { part: n, .. }
         | Action::ControlDrop { part: n, .. }
+        | Action::Rebuild { part: n, .. }
         | Action::Sound { part: n, .. } => Some(n),
         _ => None,
     }
@@ -1941,7 +1963,7 @@ fn open_log_folder(params: &Arc<KontraParams>) {
 const EDITOR_PORT: u8 = 255;
 
 /// What the editor's keyboard and wheels play, on channel 1 of every part.
-fn played(action: &Action) -> Option<Event> {
+pub(crate) fn played(action: &Action) -> Option<Event> {
     Some(match *action {
         Action::Note(key, true) => Event::NoteOn {
             note: HostNote {
@@ -1955,6 +1977,29 @@ fn played(action: &Action) -> Option<Event> {
             tune: 0.0,
         },
         Action::Note(key, false) => Event::NoteOff(HostPattern {
+            port: i32::from(EDITOR_PORT),
+            channel: 0,
+            key: i32::from(key),
+            id: -1,
+            clap: false,
+        }),
+        Action::PartNote {
+            key,
+            velocity,
+            on: true,
+            ..
+        } => Event::NoteOn {
+            note: HostNote {
+                port: EDITOR_PORT,
+                channel: 0,
+                key,
+                id: -1,
+                clap: false,
+            },
+            velocity: f64::from(velocity.clamp(1, 127)) / 127.0,
+            tune: 0.0,
+        },
+        Action::PartNote { key, on: false, .. } => Event::NoteOff(HostPattern {
             port: i32::from(EDITOR_PORT),
             channel: 0,
             key: i32::from(key),
@@ -2105,6 +2150,7 @@ mod tests {
             },
             solo: false,
             mute: false,
+            note_length: false,
             level: Vec::new(),
             diag_count: 0,
             needs: Arc::default(),
@@ -2166,6 +2212,7 @@ mod tests {
             },
             solo: false,
             mute: false,
+            note_length: false,
             level: Vec::new(),
             diag_count: 0,
             needs: Arc::default(),
@@ -2420,6 +2467,7 @@ mod tests {
                 mix: Mix::DEFAULT,
                 solo: false,
                 mute: false,
+                note_length: false,
                 level: Vec::new(),
                 diag_count: 0,
                 needs: Arc::default(),

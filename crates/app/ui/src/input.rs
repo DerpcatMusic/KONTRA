@@ -30,6 +30,15 @@ pub enum Set {
         over: bool,
         items: Vec<(u8, String)>,
     },
+    Note {
+        key: u8,
+        velocity: u8,
+        on: bool,
+    },
+    Rebuild {
+        option: String,
+        value: String,
+    },
 }
 
 /// Files dragged over the window.
@@ -54,6 +63,8 @@ pub struct Gesture {
     hovered: Vec<[i64; 4]>,
     dragged_over: Option<WidgetRef>,
     menu_of: Option<Ident>,
+    note_down: Option<(usize, u8)>,
+    hit_flash: Option<(WidgetRef, f64)>,
     pub latest: Option<Point>,
 }
 
@@ -133,6 +144,18 @@ impl Gesture {
         self.arrow = None;
         self.xy = None;
         self.dragged_over = None;
+        self.note_down = None;
+    }
+
+    /// Returns the widget currently flashing from a recent hit, clearing it once expired.
+    pub fn active_flash(&mut self, now: f64) -> Option<WidgetRef> {
+        match self.hit_flash {
+            Some((w, until)) if now < until => Some(w),
+            _ => {
+                self.hit_flash = None;
+                None
+            }
+        }
     }
 
     fn follow(&mut self, tree: &Interface) {
@@ -414,6 +437,8 @@ fn read_range(
     }
 }
 
+const HIT_FLASH_SECONDS: f64 = 0.14;
+
 /// This frame's edits to the controls of `page` drawn at `scale`, and any floating popup.
 pub fn read(
     ui: &mut Ui,
@@ -421,6 +446,19 @@ pub fn read(
     tree: &Interface,
     page: PageRef,
     scale: f64,
+    g: &mut Gesture,
+) -> (Vec<Edit>, Option<El>) {
+    read_with_pictures(ui, face, tree, page, scale, None, g)
+}
+
+/// Like [`read`], using decoded `pictures` for alpha-threshold hit shapes (`HitShape::Alpha`).
+pub fn read_with_pictures(
+    ui: &mut Ui,
+    face: usize,
+    tree: &Interface,
+    page: PageRef,
+    scale: f64,
+    pictures: Option<&crate::Pictures>,
     g: &mut Gesture,
 ) -> (Vec<Edit>, Option<El>) {
     let mut edits = Vec::new();
@@ -435,6 +473,76 @@ pub fn read(
     }
     let down = ui.pointer().buttons.contains(morf::input::Button::Primary);
     g.follow(tree);
+    if !down && let Some((n, key)) = g.note_down.take() {
+        edits.push(plain_edit(
+            WidgetRef(n),
+            Set::Note {
+                key,
+                velocity: 0,
+                on: false,
+            },
+        ));
+    }
+    let mut opened_menu = false;
+    if let Some(pics) = pictures
+        && tree
+            .widgets
+            .iter()
+            .any(|w| w.page == page && kontra_ui_view::has_alpha_hit(w))
+    {
+        let pid = kontra_ui_view::page_surface(face);
+        let pr = ui.get(pid.clone());
+        if pr.pressed
+            && let Some(local) = ui.local(&pid)
+            && let Some((hit, (u, v))) =
+                kontra_ui_view::hit_test_alpha(tree, page, scale, pics, local)
+            && let Some(w) = tree.widgets.get(hit.0)
+        {
+            let keys = model::UiModifiers {
+                shift: pr.press_mods.shift,
+                ctrl: pr.press_mods.ctrl,
+                alt: pr.press_mods.alt,
+                cmd: pr.press_mods.cmd,
+            };
+            if pr.button == Some(Button::Secondary) {
+                if let Some(m) = w.context_menu {
+                    g.menu = Some(m.0);
+                    g.menu_of = tree.widgets.get(m.0).map(|mw| ident(tree, m, mw));
+                    g.branch.clear();
+                    opened_menu = true;
+                }
+            } else if pr.button == Some(Button::Primary) {
+                match &w.binding {
+                    model::Binding::Note { key, velocity } => {
+                        let vel = velocity.velocity(u, v);
+                        edits.push(Edit {
+                            widget: hit,
+                            to: Set::Note {
+                                key: *key,
+                                velocity: vel,
+                                on: true,
+                            },
+                            keys,
+                        });
+                        g.note_down = Some((hit.0, *key));
+                        g.hit_flash = Some((hit, ui.time() + HIT_FLASH_SECONDS));
+                        ui.repaint_in(HIT_FLASH_SECONDS);
+                    }
+                    model::Binding::Rebuild { option, value } => {
+                        edits.push(Edit {
+                            widget: hit,
+                            to: Set::Rebuild {
+                                option: option.clone(),
+                                value: value.clone(),
+                            },
+                            keys,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     let mut over = Vec::new();
     for (i, &n) in order.iter().enumerate() {
         if let Some(w) = tree.widgets.get(n.0).filter(|w| hovers(w)) {
@@ -460,7 +568,7 @@ pub fn read(
         let Some(w) = tree
             .widgets
             .get(n.0)
-            .filter(|w| takes_input(w) && tree.visible(n))
+            .filter(|w| takes_input(w) && tree.visible(n) && !kontra_ui_view::has_alpha_hit(w))
         else {
             continue;
         };
@@ -518,10 +626,35 @@ pub fn read(
             }
             Kind::Button { momentary: true } => {
                 if r.pressed {
-                    if now != 1. {
-                        edits.push(edit(Set::Value(1.)));
+                    match &w.binding {
+                        model::Binding::Note { key, velocity } => {
+                            let (u, v) = ui
+                                .local(id.as_str())
+                                .zip(surface_frame(ui, &id).map(|(_, s)| s))
+                                .filter(|(_, s)| s.width > 0. && s.height > 0.)
+                                .map_or((0.5, 0.5), |(p, s)| (p.x / s.width, p.y / s.height));
+                            edits.push(edit(Set::Note {
+                                key: *key,
+                                velocity: velocity.velocity(u, v),
+                                on: true,
+                            }));
+                            g.note_down = Some((n.0, *key));
+                            g.hit_flash = Some((n, ui.time() + HIT_FLASH_SECONDS));
+                            ui.repaint_in(HIT_FLASH_SECONDS);
+                        }
+                        model::Binding::Rebuild { option, value } => {
+                            edits.push(edit(Set::Rebuild {
+                                option: option.clone(),
+                                value: value.clone(),
+                            }));
+                        }
+                        _ => {
+                            if now != 1. {
+                                edits.push(edit(Set::Value(1.)));
+                            }
+                            g.tap = Some((n.0, ident(tree, n, w)));
+                        }
                     }
-                    g.tap = Some((n.0, ident(tree, n, w)));
                 } else if !down && g.tap.as_ref().is_some_and(|t| t.0 == n.0) {
                     g.tap = None;
                     edits.push(edit(Set::Value(0.)));
@@ -534,7 +667,14 @@ pub fn read(
                     r.clicked
                 };
                 if hit || r.key_activated {
-                    edits.push(edit(Set::Value(if now != 0. { 0. } else { 1. })));
+                    if let model::Binding::Rebuild { option, value } = &w.binding {
+                        edits.push(edit(Set::Rebuild {
+                            option: option.clone(),
+                            value: value.clone(),
+                        }));
+                    } else {
+                        edits.push(edit(Set::Value(if now != 0. { 0. } else { 1. })));
+                    }
                 }
             }
             Kind::Menu { .. } if r.clicked || r.key_activated => {
@@ -571,8 +711,8 @@ pub fn read(
         }
     }
     g.hovered = over;
-    let popup =
-        menu(ui, face, tree, g, &mut edits).or_else(|| entry(ui, face, tree, g, &mut edits));
+    let popup = menu(ui, face, tree, g, opened_menu, &mut edits)
+        .or_else(|| entry(ui, face, tree, g, &mut edits));
     (edits, popup)
 }
 
@@ -844,6 +984,7 @@ fn menu(
     face: usize,
     tree: &Interface,
     g: &mut Gesture,
+    just_opened: bool,
     edits: &mut Vec<Edit>,
 ) -> Option<El> {
     let m = g.menu?;
@@ -852,7 +993,7 @@ fn menu(
         return None;
     };
     let id = surface(face, m);
-    if ui.dismissed(&[&id, &format!("{id}-popup")]) {
+    if !just_opened && ui.dismissed(&[&id, &format!("{id}-popup")]) {
         g.menu = None;
         return None;
     }
@@ -864,7 +1005,22 @@ fn menu(
     let current = shown.iter().position(|i| i.value == w.number() as i32);
     let menu = kit::menu(ui, &id, &labels, 1, current);
     if let Some(item) = menu.changed.and_then(|k| shown.get(k)) {
-        edits.push(plain_edit(WidgetRef(m), Set::Value(f64::from(item.value))));
+        if let model::Binding::Rebuild { option, .. } = &w.binding {
+            let value = usize::try_from(item.value)
+                .ok()
+                .and_then(|i| w.rebuild_values.get(i))
+                .cloned()
+                .unwrap_or_else(|| item.text.clone());
+            edits.push(plain_edit(
+                WidgetRef(m),
+                Set::Rebuild {
+                    option: option.clone(),
+                    value,
+                },
+            ));
+        } else {
+            edits.push(plain_edit(WidgetRef(m), Set::Value(f64::from(item.value))));
+        }
         g.menu = None;
     }
     Some(menu.el)
@@ -1108,7 +1264,12 @@ pub fn apply(tree: &mut Interface, edits: &[Edit]) {
         };
         match (&e.to, &mut w.value) {
             (Set::Text(text), _) => w.text.clone_from(text),
-            (Set::Drop { .. }, _) => {}
+            (Set::Drop { .. } | Set::Note { .. }, _) => {}
+            (Set::Rebuild { value, .. }, _) => {
+                if let Some(idx) = w.rebuild_values.iter().position(|v| v == value) {
+                    w.value = Some(model::Value::Integer(idx as i32));
+                }
+            }
             (Set::Browse(path, shown), _) => {
                 w.text.clone_from(path);
                 if let Kind::FileSelector { tops, .. } = &mut w.kind {

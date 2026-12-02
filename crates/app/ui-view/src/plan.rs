@@ -30,6 +30,12 @@ pub(super) struct Widget<'a> {
     pub source: &'a model::Widget,
     pub rect: model::Rect,
     pub picture: Option<Picture<'a>>,
+    /// Overlay highlight image drawn on top of `picture` while hovered or pressed.
+    pub highlight: Option<Picture<'a>>,
+    /// Opacity of `highlight` (`0.0` idle, `0.65` hovered, `1.0` pressed).
+    pub highlight_alpha: f32,
+    /// RGB brighten boost applied to `picture` while hovered or pressed (`0` idle).
+    pub boost: u8,
     /// A slider's handle, drawn over its picture at its value.
     pub handle: Option<Picture<'a>>,
     pub style_ref: Option<model::StyleRef>,
@@ -97,12 +103,12 @@ pub(super) fn page<'a>(
                         // picture stretched across its control takes the
                         // control's snapped edges, so neighbours never overlap.
                         let size = match (use_.role, meta.size) {
-                            (Role::Handle, Some(own)) => own,
+                            (Role::Handle | Role::Highlight, Some(own)) => own,
                             _ => drawn(raw, meta),
                         };
                         let edges = snapped(raw.x, raw.y + above, raw.width, raw.height, scale);
                         let fills = |own: f64, of: f64| (own - of).abs() < 1e-9;
-                        let stretched = use_.role != Role::Handle;
+                        let stretched = !matches!(use_.role, Role::Handle | Role::Highlight);
                         model::Size {
                             width: if stretched && fills(size.width, raw.width) {
                                 edges.width
@@ -118,9 +124,32 @@ pub(super) fn page<'a>(
                     },
                 })
             };
-            let (handles, faces): (Vec<&ImageUse>, Vec<&ImageUse>) =
-                w.images.iter().partition(|u| u.role == Role::Handle);
+            let mut handles = Vec::new();
+            let mut highlights = Vec::new();
+            let mut faces = Vec::new();
+            for u in &w.images {
+                match u.role {
+                    Role::Handle => handles.push(u),
+                    Role::Highlight => highlights.push(u),
+                    _ => faces.push(u),
+                }
+            }
             let handle = handles.first().filter(|_| !bare).and_then(|u| picture(u));
+            let highlight = highlights.first().and_then(|u| picture(u));
+            let highlight_alpha = if held {
+                1.0
+            } else if over {
+                0.65
+            } else {
+                0.0
+            };
+            let boost = if held {
+                w.highlight_boost
+            } else if over {
+                (u16::from(w.highlight_boost) * 2 / 3) as u8
+            } else {
+                0
+            };
             // Under the pointer, the script's hover picture for its state.
             let hover = if w.number() != 0. {
                 Role::HoverPressed
@@ -160,6 +189,9 @@ pub(super) fn page<'a>(
                 source: w,
                 rect: snapped(raw.x, raw.y + above, raw.width, raw.height, scale),
                 picture,
+                highlight,
+                highlight_alpha,
+                boost,
                 handle,
                 style_ref,
                 style,

@@ -2,7 +2,7 @@
 
 use crate::{Engine, plan};
 
-pub(crate) use kontra_racks::bus::BusState;
+pub(crate) use kontra_racks::bus::{BusState, Reroute};
 
 impl Engine {
     /// `Scope::Bus(n)`'s output peaks since the last take (silence if none), then resets.
@@ -20,7 +20,9 @@ impl Engine {
 
     /// Mixer mute: a gain multiplier, voices play on (the host resolves solo).
     pub fn set_bus_muted(&mut self, bus: usize, muted: bool) {
-        if let Some(b) = self.buses.get_mut(bus) {
+        if let Some(held) = Reroute::held_mute(&mut self.reroute, bus) {
+            *held = muted;
+        } else if let Some(b) = self.buses.get_mut(bus) {
             b.muted = muted;
         }
     }

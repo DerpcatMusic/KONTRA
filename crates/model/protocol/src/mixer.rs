@@ -30,6 +30,8 @@ pub enum MixerRack {
     Sends,
     Main,
     Bus(u16),
+    /// The effect chain IR group `n`'s voices run before they reach their bus.
+    Group(u32),
 }
 
 /// One insert slot on a mixer strip (occupied or empty).
@@ -43,6 +45,11 @@ pub struct InsertSlot {
     pub empty: bool,
     /// True when the effect is bypassed.
     pub bypassed: bool,
+    /// The rack the slot is in when it is not the strip's own
+    /// ([`MixerStrip::rack`]): a group chain feeding the strip's bus.
+    pub rack: Option<MixerRack>,
+    /// What runs it when it is not the strip's own rack (the group's name).
+    pub from: String,
 }
 
 /// How a send routes signal from a strip (supports both IR send mechanisms
@@ -89,16 +96,14 @@ pub struct MixerStrip {
     pub solo: bool,
     /// Destination stereo output pair (0 = instrument main / automatic, 1..=16 = stem).
     pub output: u8,
-    /// Insert slots on this strip's rack.
+    /// Every effect unit on this strip's audio: its own rack's slots, then
+    /// those of each group chain feeding its bus.
     pub inserts: Vec<InsertSlot>,
     /// Outgoing sends from this strip.
     pub sends: Vec<MixerSend>,
-    /// Why this strip's insert slots cannot be edited live (shown, not
-    /// hidden); `None` when bypass, remove and replace reach the engine.
-    pub inserts_locked: Option<String>,
-    /// Non-empty when the engine cannot address this strip (for example a bus
-    /// past the `BUSES` meter cap, or an inserts-only rack strip): rendered
-    /// read-only with this reason.
+    /// Non-empty when the engine cannot address this strip (an inserts-only
+    /// rack strip): rendered read-only with this reason. A bus past the
+    /// `BUSES` meter cap stays editable; it only has no meter.
     pub read_only_reason: Option<String>,
 }
 
@@ -106,15 +111,19 @@ pub struct MixerStrip {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MixerModel {
     pub strips: Vec<MixerStrip>,
-    /// What an insert slot can be replaced with: the instrument's own effect
-    /// types (`ir::SlotShapes::types`), empty when its format names none.
+    /// What an insert slot can be replaced with: one default unit per IR
+    /// effect kind, the same list for every patch.
     pub kinds: Vec<SlotChoice>,
+    /// Stems a bus's output menu offers (0 the main, then `+1`...): none
+    /// when the patch's own audio graph routes its buses.
+    #[serde(default)]
+    pub stems: u8,
 }
 
 /// One effect type an insert slot can become.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlotChoice {
-    /// Index into the plan's `slot_shapes.types`.
+    /// Index into [`MixerModel::kinds`]' source list.
     pub ty: u16,
     pub name: String,
     /// The type that empties the slot (remove).

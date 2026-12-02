@@ -15,6 +15,7 @@ mod looks;
 pub mod lua;
 mod nui;
 mod picture;
+pub mod toontrack;
 mod waves;
 mod widget;
 use kontra_ui_model as ui;

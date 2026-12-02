@@ -75,9 +75,17 @@ fn read(job: &mut Job, rate: u32, store: &mut super::Store) -> Result<Built, cra
         .restore
         .as_ref()
         .map_or(&[][..], |(p, _)| &p.scripts[..]);
+    let overrides = job
+        .restore
+        .as_ref()
+        .map(|(p, _)| &p.load_overrides)
+        .cloned()
+        .unwrap_or_default();
     let mut instrument = match snapshot {
         Some(read) => read?,
-        None => crate::instrument::read_saved(&job.path, scripts, &job.known)?,
+        None => {
+            crate::instrument::read_saved_with_options(&job.path, scripts, &job.known, &overrides)?
+        }
     };
     if job.restore.is_some() {
         for (script, saved) in instrument.scripts.iter_mut().zip(scripts) {
@@ -159,7 +167,12 @@ impl Rack {
             .map_or_else(Default::default, |(p, _)| {
                 crate::state::live_slots(&p.slot_types, &p.slot_responses, &p.mixer)
             });
-        self.install_built(job.part, built?, Some(job.path), &slots)?;
+        let overrides = job
+            .restore
+            .as_ref()
+            .map(|(p, _)| p.load_overrides.clone())
+            .unwrap_or_default();
+        self.install_built(job.part, built?, Some(job.path), &slots, overrides)?;
         if let (Some(base), Some(slot)) = (job.snapshot, self.snapshot_bases.get_mut(job.part)) {
             *slot = Some(base);
         }
