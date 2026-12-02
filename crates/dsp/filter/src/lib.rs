@@ -852,6 +852,14 @@ impl Svf {
             }
         }
         for (f, buf) in filters.iter_mut().zip(io.iter_mut()) {
+            if f.state.iter().flatten().flatten().all(|&s| s == 0.0)
+                && buf.iter().all(|fr| fr[0] == 0.0 && fr[1] == 0.0)
+            {
+                let tgt = f.target_cascade_gain();
+                f.cascade_gain_ramp.snap(tgt);
+                (f.prev_g, f.prev_damping) = (f.g, f.shape.damping);
+                continue;
+            }
             let tgt = f.prepare_cascade_gain_ramp();
             (f.prev_g, f.prev_damping) = (f.g, f.shape.damping);
             if f.cascade_gain_ramp.is_ramping() {
@@ -1253,6 +1261,58 @@ mod tests {
             split_err < 1e-5,
             "1+63 split scalar/batch diff {split_err:e}"
         );
+    }
+
+    #[test]
+    fn band_pass_cascade_gain_snaps_across_short_silence() {
+        let mut base = Svf::new(Shape {
+            pass: Pass::Band,
+            hz: 1000.0,
+            stages: 2,
+            ladder: None,
+            damping: [1.0, 2.0, 1.0],
+            gain: 1.0,
+        });
+        base.set_cutoff(1000.0, 48_000);
+        base.set_damping([1.0, 0.5, 1.0]);
+
+        let mut scalar = base.clone();
+        let mut batched = [base.clone(), base.clone(), base.clone(), base];
+
+        let mut silent_scalar = [[0.0f32; 2]; 16];
+        scalar.process(&mut silent_scalar);
+        let mut silent_batch = [[[0.0f32; 2]; 16]; 4];
+        {
+            let [f0, f1, f2, f3] = &mut batched;
+            let [b0, b1, b2, b3] = &mut silent_batch;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
+        }
+
+        let target_gain = scalar.target_cascade_gain();
+        assert_eq!(scalar.cascade_gain_ramp.rem, 0);
+        assert_eq!(batched[0].cascade_gain_ramp.rem, 0);
+        assert!((scalar.cascade_gain_ramp.cur - target_gain).abs() <= 1e-12);
+        assert!((batched[0].cascade_gain_ramp.cur - target_gain).abs() <= 1e-12);
+
+        let active: [[f32; 2]; 64] = std::array::from_fn(|i| {
+            let v = (std::f64::consts::TAU * 1000.0 * i as f64 / 48_000.0).sin() as f32;
+            [v, v]
+        });
+        let mut active_scalar = active;
+        scalar.process(&mut active_scalar);
+        let mut active_batch = [active; 4];
+        {
+            let [f0, f1, f2, f3] = &mut batched;
+            let [b0, b1, b2, b3] = &mut active_batch;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
+        }
+
+        let err = active_scalar
+            .iter()
+            .zip(active_batch[0].iter())
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(err < 1e-5, "post-silence scalar/batch diff {err:e}");
     }
 
     #[test]
