@@ -64,14 +64,19 @@ impl DspCore for Boxed {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RatePolicy {
+    Required,
+    KnownFailure { reason: &'static str },
+    NotApplicable { reason: &'static str },
+}
+
 /// One DSP core under the contract.
 struct Core {
     name: &'static str,
     /// Block-size invariance tolerance.
     tol: f32,
-    /// Whether the rate contract holds it to the same sound at every host
-    /// rate; a core left out says why where it is listed.
-    same_at_every_rate: bool,
+    rate_policy: RatePolicy,
     make: fn(u32) -> Box<dyn DspCore>,
 }
 
@@ -80,7 +85,7 @@ fn cores() -> [Core; 16] {
         Core {
             name: "PassBank",
             tol: 1e-5,
-            same_at_every_rate: true,
+            rate_policy: RatePolicy::Required,
             make: |rate| {
                 Box::new(PassBank::new(
                     PassBankSettings {
@@ -96,7 +101,7 @@ fn cores() -> [Core; 16] {
         Core {
             name: "Wah",
             tol: 1e-5,
-            same_at_every_rate: true,
+            rate_policy: RatePolicy::Required,
             make: |rate| {
                 Box::new(Wah::new(
                     WahSettings {
@@ -118,7 +123,7 @@ fn cores() -> [Core; 16] {
         Core {
             name: "SpectralMorph",
             tol: 1e-5,
-            same_at_every_rate: true,
+            rate_policy: RatePolicy::Required,
             make: |rate| {
                 Box::new(SpectralMorph::new(
                     SpectralMorphSettings {
@@ -134,7 +139,7 @@ fn cores() -> [Core; 16] {
         Core {
             name: "Shaper",
             tol: 1e-5,
-            same_at_every_rate: true,
+            rate_policy: RatePolicy::Required,
             make: |rate| {
                 Box::new(Shaper::new(
                     Curve::Tanh(4.0),
@@ -151,7 +156,7 @@ fn cores() -> [Core; 16] {
         Core {
             name: "Clipper",
             tol: 1e-5,
-            same_at_every_rate: true,
+            rate_policy: RatePolicy::Required,
             make: |rate| {
                 Box::new(Clipper::new(
                     Circuit {
@@ -175,7 +180,9 @@ fn cores() -> [Core; 16] {
             // Exact one-pole corners in place of 2π·f/rate leave 1.3 dB, so
             // most of it lies elsewhere, likely in the shaped band's loop
             // into the next frame's split, which is one frame long.
-            same_at_every_rate: false,
+            rate_policy: RatePolicy::KnownFailure {
+                reason: "1-8 kHz band falls 1.7 dB from 48 to 192 kHz",
+            },
             make: |rate| {
                 Box::new(Overdrive::new(
                     Voicing {
@@ -198,7 +205,9 @@ fn cores() -> [Core; 16] {
             // 192 kHz, so its response shortens with the rate (by half at
             // 192 kHz). A pole that follows the rate holds 96 kHz; 192 kHz
             // still moves 18% for a reason not yet found.
-            same_at_every_rate: false,
+            rate_policy: RatePolicy::KnownFailure {
+                reason: "fixed DC blocker shortens the response as rate rises",
+            },
             make: |rate| {
                 Box::new(AmpStack::new(
                     AmpStackSettings {
@@ -235,7 +244,9 @@ fn cores() -> [Core; 16] {
             // shortens 29% at 96 kHz and 40% at 192 kHz. A pole that follows
             // the rate holds 96 kHz; 192 kHz still moves for a reason not
             // yet found.
-            same_at_every_rate: false,
+            rate_policy: RatePolicy::KnownFailure {
+                reason: "fixed DC blocker shortens the response as rate rises",
+            },
             make: |rate| {
                 Box::new(ColorSat::new(
                     ColorSatSettings {
@@ -260,7 +271,7 @@ fn cores() -> [Core; 16] {
         Core {
             name: "Cabinet",
             tol: 1e-5,
-            same_at_every_rate: true,
+            rate_policy: RatePolicy::Required,
             make: |rate| {
                 Box::new(Cabinet::new(
                     CabinetSettings {
@@ -277,7 +288,7 @@ fn cores() -> [Core; 16] {
         Core {
             name: "Plate",
             tol: 1e-5,
-            same_at_every_rate: true,
+            rate_policy: RatePolicy::Required,
             make: |rate| Box::new(Plate::new(reverb_settings(), rate)),
         },
         Core {
@@ -287,33 +298,39 @@ fn cores() -> [Core; 16] {
             // per frame, a corner that rises with the rate, so the tail rings
             // 11% longer at 192 kHz than at 48 kHz. The pole raised to
             // 48 kHz/rate holds every rate within 0.2%.
-            same_at_every_rate: false,
+            rate_policy: RatePolicy::KnownFailure {
+                reason: "fixed damping pole makes the tail ring 11% longer at 192 kHz",
+            },
             make: |rate| Box::new(Fdn::new(reverb_settings(), rate)),
         },
         Core {
             name: "Diffuser",
             tol: 1e-5,
-            same_at_every_rate: true,
+            rate_policy: RatePolicy::Required,
             make: |rate| Box::new(Diffuser::new(reverb_settings(), rate)),
         },
         Core {
             name: "Convolver",
             tol: 1e-4,
             // It takes no rate: its IR comes at the host rate.
-            same_at_every_rate: false,
+            rate_policy: RatePolicy::NotApplicable {
+                reason: "the impulse response is supplied at the host rate",
+            },
             make: |rate| Box::new(short_ir(rate)),
         },
         Core {
             name: "Space",
             tol: 1e-4,
             // ponytail: its late half is the Fdn above.
-            same_at_every_rate: false,
+            rate_policy: RatePolicy::KnownFailure {
+                reason: "its late half uses Fdn, which is not rate-invariant",
+            },
             make: |rate| Box::new(Space::hybrid(short_ir(rate), reverb_settings(), rate, 0.5)),
         },
         Core {
             name: "DualDelay",
             tol: 1e-5,
-            same_at_every_rate: true,
+            rate_policy: RatePolicy::Required,
             make: |rate| {
                 Box::new(DualDelay::new(
                     DualDelaySettings {
@@ -332,7 +349,7 @@ fn cores() -> [Core; 16] {
         Core {
             name: "StereoDetune",
             tol: 1e-5,
-            same_at_every_rate: true,
+            rate_policy: RatePolicy::Required,
             make: |rate| {
                 Box::new(StereoDetune::new(
                     StereoDetuneSettings {
@@ -360,8 +377,19 @@ fn dsp_families_satisfy_block_invariance_finite_and_reset_contract() {
 
 #[test]
 fn dsp_families_sound_the_same_at_every_host_rate() {
-    for core in cores().iter().filter(|core| core.same_at_every_rate) {
-        assert_same_sound_at_every_rate(core.name, |rate| Boxed((core.make)(rate)));
+    for core in cores() {
+        match core.rate_policy {
+            RatePolicy::Required => {
+                assert_same_sound_at_every_rate(core.name, |rate| Boxed((core.make)(rate)));
+            }
+            RatePolicy::KnownFailure { reason } | RatePolicy::NotApplicable { reason } => {
+                assert!(
+                    !reason.is_empty(),
+                    "{} rate-policy reason is empty",
+                    core.name
+                );
+            }
+        }
     }
 }
 
