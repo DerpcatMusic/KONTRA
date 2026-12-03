@@ -824,6 +824,9 @@ impl Svf {
     /// (`svf_4voice_full_block`) with click-free per-sample coefficient smoothing.
     #[inline]
     pub fn process_4_full_batch(mut filters: [&mut Self; 4], mut io: [&mut [[f32; 2]]; 4]) {
+        if io.iter().all(|b| b.is_empty()) {
+            return;
+        }
         Self::run_4_full_stage(&mut filters, &mut io, 0);
         if filters.iter().all(|f| f.shape.stages == 2) {
             Self::run_4_full_stage(&mut filters, &mut io, 1);
@@ -852,6 +855,9 @@ impl Svf {
             }
         }
         for (f, buf) in filters.iter_mut().zip(io.iter_mut()) {
+            if buf.is_empty() {
+                continue;
+            }
             if f.state.iter().flatten().flatten().all(|&s| s == 0.0)
                 && buf.iter().all(|fr| fr[0] == 0.0 && fr[1] == 0.0)
             {
@@ -1313,6 +1319,82 @@ mod tests {
             .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
             .fold(0.0f32, f32::max);
         assert!(err < 1e-5, "post-silence scalar/batch diff {err:e}");
+    }
+
+    #[test]
+    fn process_4_full_batch_zero_frames_leaves_cascade_ramp_unchanged() {
+        let mut base = Svf::new(Shape {
+            pass: Pass::Band,
+            hz: 1000.0,
+            stages: 2,
+            ladder: None,
+            damping: [1.0, 2.0, 1.0],
+            gain: 1.0,
+        });
+        base.set_cutoff(1000.0, 48_000);
+        base.set_damping([1.0, 0.5, 1.0]);
+
+        let expected_ramp = base.cascade_gain_ramp;
+        let expected_prev_damping = base.prev_damping;
+
+        let mut scalar = base.clone();
+        scalar.process(&mut []);
+        assert_eq!(scalar.cascade_gain_ramp, expected_ramp);
+        assert_eq!(scalar.prev_damping, expected_prev_damping);
+
+        let mut batched = [base.clone(), base.clone(), base.clone(), base];
+        {
+            let [f0, f1, f2, f3] = &mut batched;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [&mut [], &mut [], &mut [], &mut []]);
+        }
+        for (i, f) in batched.iter().enumerate() {
+            assert_eq!(
+                f.cascade_gain_ramp, expected_ramp,
+                "voice {i} ramp changed on empty batch"
+            );
+            assert_eq!(
+                f.prev_damping, expected_prev_damping,
+                "voice {i} prev_damping changed on empty batch"
+            );
+        }
+
+        // Mixed: voice 0 has zero frames while voices 1..4 receive nonempty silent frames.
+        let mut silent_1 = [[0.0f32; 2]; 4];
+        let mut silent_2 = [[0.0f32; 2]; 4];
+        let mut silent_3 = [[0.0f32; 2]; 4];
+        {
+            let [f0, f1, f2, f3] = &mut batched;
+            Svf::process_4_full_batch(
+                [f0, f1, f2, f3],
+                [&mut [], &mut silent_1, &mut silent_2, &mut silent_3],
+            );
+        }
+        assert_eq!(batched[0].cascade_gain_ramp, expected_ramp);
+        assert_eq!(batched[0].prev_damping, expected_prev_damping);
+        let target_gain = batched[1].target_cascade_gain();
+        for (i, f) in batched.iter().enumerate().skip(1) {
+            assert_eq!(f.cascade_gain_ramp.rem, 0, "voice {i} should snap");
+            assert!(
+                (f.cascade_gain_ramp.cur - target_gain).abs() <= 1e-12,
+                "voice {i} cur {} != {target_gain}",
+                f.cascade_gain_ramp.cur
+            );
+        }
+
+        // Mid-ramp: a zero-frame call must not advance or reset an active ramp.
+        let mut active = [[[0.25f32, -0.25]; 8]; 4];
+        {
+            let [f0, f1, f2, f3] = &mut batched;
+            let [b0, b1, b2, b3] = &mut active;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
+        }
+        let mid_ramp = batched[0].cascade_gain_ramp;
+        assert!(mid_ramp.is_ramping());
+        {
+            let [f0, f1, f2, f3] = &mut batched;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [&mut [], &mut [], &mut [], &mut []]);
+        }
+        assert_eq!(batched[0].cascade_gain_ramp, mid_ramp);
     }
 
     #[test]
