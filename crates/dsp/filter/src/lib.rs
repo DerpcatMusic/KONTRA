@@ -52,6 +52,77 @@ pub struct Shape {
     pub gain: f32,
 }
 
+const CASCADE_GAIN_RAMP_SAMPLES: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CascadeGainRamp {
+    cur: f64,
+    tgt: f64,
+    step: f64,
+    rem: usize,
+}
+
+impl CascadeGainRamp {
+    fn new(gain: f64) -> Self {
+        Self {
+            cur: gain,
+            tgt: gain,
+            step: 0.0,
+            rem: 0,
+        }
+    }
+
+    fn snap(&mut self, gain: f64) {
+        self.cur = gain;
+        self.tgt = gain;
+        self.step = 0.0;
+        self.rem = 0;
+    }
+
+    fn set_target(&mut self, tgt: f64) {
+        if (tgt - self.tgt).abs() <= 1e-12 {
+            return;
+        }
+        if (tgt - self.cur).abs() <= 1e-12 {
+            self.snap(tgt);
+            return;
+        }
+        self.tgt = tgt;
+        self.step = (tgt - self.cur) / CASCADE_GAIN_RAMP_SAMPLES as f64;
+        self.rem = CASCADE_GAIN_RAMP_SAMPLES;
+    }
+
+    fn is_ramping(&self) -> bool {
+        self.rem > 0
+    }
+
+    fn next_sample(&mut self) -> f64 {
+        if self.rem > 0 {
+            self.cur += self.step;
+            self.rem -= 1;
+            if self.rem == 0 {
+                self.cur = self.tgt;
+                self.step = 0.0;
+            }
+        }
+        self.cur
+    }
+}
+
+/// Returns the band-pass compensation factor for cascaded two-pole stages after the first.
+fn cascade_compensation(pass: Pass, stages: u8, damping: [f32; 3]) -> f64 {
+    if pass == Pass::Band {
+        damping
+            .iter()
+            .take(usize::from(stages))
+            .skip(1)
+            .map(|&k| f64::from(k))
+            .product()
+    } else {
+        1.0
+    }
+}
+
 /// Alternative filter kernels: a first-order pole, a ladder by tap selector
 /// 1..=12, or a [`SallenKey`] two-pole.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -111,7 +182,9 @@ pub fn sections(shape: &Shape, rate: u32) -> Vec<Biquad> {
             .collect()
     };
     if let Some(first) = out.first_mut() {
-        first.scale(f64::from(shape.gain));
+        first.scale(
+            cascade_compensation(shape.pass, shape.stages, shape.damping) * f64::from(shape.gain),
+        );
     }
     out
 }
@@ -206,58 +279,49 @@ fn svf_stage(
     reason = "hot DSP loop over fixed-size per-channel/per-line arrays and span-sized buffers"
 )]
 #[inline(always)]
-fn run_n_ramped<const N: usize>(
+fn run_n<const N: usize, const RAMP: bool>(
     io: &mut [[f32; 2]],
     state: &mut [[[f64; 2]; 2]; 3],
     mut c: [[f64; 4]; 3],
     tgt: [[f64; 4]; 3],
-    pass: Pass,
+    gain_ramp: &mut CascadeGainRamp,
     gain: f64,
+    pass: Pass,
 ) {
-    let inv_n = 1.0 / io.len().max(1) as f64;
-    let dc: [[f64; 4]; 3] =
-        std::array::from_fn(|s| std::array::from_fn(|j| (tgt[s][j] - c[s][j]) * inv_n));
+    let inv_n = if RAMP {
+        1.0 / io.len().max(1) as f64
+    } else {
+        0.0
+    };
+    let dc: [[f64; 4]; 3] = if RAMP {
+        std::array::from_fn(|s| std::array::from_fn(|j| (tgt[s][j] - c[s][j]) * inv_n))
+    } else {
+        [[0.0; 4]; 3]
+    };
     let mut ic1 = [[0.0f64; 2]; N];
     let mut ic2 = [[0.0f64; 2]; N];
     for ((i1, i2), st) in ic1.iter_mut().zip(&mut ic2).zip(state.iter()) {
         (*i1, *i2) = ([st[0][0], st[1][0]], [st[0][1], st[1][1]]);
     }
     for frame in io {
-        for (cs, dcs) in c.iter_mut().zip(dc.iter()).take(N) {
-            for (v, &dv) in cs.iter_mut().zip(dcs.iter()) {
-                *v += dv;
+        if RAMP {
+            for (cs, dcs) in c.iter_mut().zip(dc.iter()).take(N) {
+                for (v, &dv) in cs.iter_mut().zip(dcs.iter()) {
+                    *v += dv;
+                }
             }
         }
+        let comp = if RAMP {
+            gain_ramp.next_sample()
+        } else {
+            gain_ramp.cur
+        };
+        let total_gain = comp * gain;
         let mut v = [f64::from(frame[0]), f64::from(frame[1])];
         for ((i1, i2), &cs) in ic1.iter_mut().zip(&mut ic2).zip(c.iter()) {
             v = svf_stage(pass, v, i1, i2, cs);
         }
-        *frame = [(v[0] * gain) as f32, (v[1] * gain) as f32];
-    }
-    for (st, (&i1, &i2)) in state.iter_mut().zip(ic1.iter().zip(&ic2)) {
-        *st = [[i1[0], i2[0]], [i1[1], i2[1]]];
-    }
-}
-
-#[inline(always)]
-fn run_n<const N: usize>(
-    io: &mut [[f32; 2]],
-    state: &mut [[[f64; 2]; 2]; 3],
-    c: [[f64; 4]; 3],
-    pass: Pass,
-    gain: f64,
-) {
-    let mut ic1 = [[0.0f64; 2]; N];
-    let mut ic2 = [[0.0f64; 2]; N];
-    for ((i1, i2), st) in ic1.iter_mut().zip(&mut ic2).zip(state.iter()) {
-        (*i1, *i2) = ([st[0][0], st[1][0]], [st[0][1], st[1][1]]);
-    }
-    for frame in io {
-        let mut v = [f64::from(frame[0]), f64::from(frame[1])];
-        for ((i1, i2), &cs) in ic1.iter_mut().zip(&mut ic2).zip(c.iter()) {
-            v = svf_stage(pass, v, i1, i2, cs);
-        }
-        *frame = [(v[0] * gain) as f32, (v[1] * gain) as f32];
+        *frame = [(v[0] * total_gain) as f32, (v[1] * total_gain) as f32];
     }
     for (st, (&i1, &i2)) in state.iter_mut().zip(ic1.iter().zip(&ic2)) {
         *st = [[i1[0], i2[0]], [i1[1], i2[1]]];
@@ -274,6 +338,7 @@ pub struct Svf {
     g: f64,
     prev_g: f64,
     prev_damping: [f32; 3],
+    cascade_gain_ramp: CascadeGainRamp,
     one_pole_a: f64,
     state: [[[f64; 2]; 2]; 3],
     rate: f64,
@@ -290,6 +355,11 @@ impl Svf {
             g: 0.0,
             prev_g: 0.0,
             prev_damping: shape.damping,
+            cascade_gain_ramp: CascadeGainRamp::new(cascade_compensation(
+                shape.pass,
+                shape.stages,
+                shape.damping,
+            )),
             one_pole_a: 1.0,
             state: [[[0.0; 2]; 2]; 3],
             rate: 1.0,
@@ -328,6 +398,22 @@ impl Svf {
         })
     }
 
+    #[inline]
+    fn target_cascade_compensation(&self) -> f64 {
+        cascade_compensation(self.shape.pass, self.shape.stages, self.shape.damping)
+    }
+
+    #[inline]
+    fn prepare_cascade_gain_ramp(&mut self) -> f64 {
+        let tgt = self.target_cascade_compensation();
+        if self.prev_g <= 0.0 {
+            self.cascade_gain_ramp.snap(tgt);
+        } else {
+            self.cascade_gain_ramp.set_target(tgt);
+        }
+        tgt
+    }
+
     /// Moves the cutoff to `hz` at `rate`, held below 0.49 of the rate.
     pub fn set_cutoff(&mut self, hz: f32, rate: u32) {
         let rate = f64::from(rate.max(1));
@@ -339,9 +425,26 @@ impl Svf {
             if first {
                 self.prev_g = self.g;
                 self.prev_damping = self.shape.damping;
+                let comp = self.target_cascade_compensation();
+                self.cascade_gain_ramp.snap(comp);
             }
         }
         (self.hz, self.rate) = (hz as f32, rate);
+    }
+
+    #[inline]
+    fn snap_zero_state_silent_prefix(&mut self, buf: &[[f32; 2]]) -> usize {
+        if buf.is_empty() || !self.state.iter().flatten().flatten().all(|&s| s == 0.0) {
+            return 0;
+        }
+        let first_active = buf.iter().position(|fr| fr[0] != 0.0 || fr[1] != 0.0);
+        if first_active != Some(0) {
+            self.prev_g = self.g;
+            self.prev_damping = self.shape.damping;
+            let comp = self.target_cascade_compensation();
+            self.cascade_gain_ramp.snap(comp);
+        }
+        first_active.unwrap_or(buf.len())
     }
 
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
@@ -370,11 +473,10 @@ impl Svf {
             }
             return;
         }
-        if self.state.iter().flatten().flatten().all(|&s| s == 0.0)
-            && io.iter().all(|f| f[0] == 0.0 && f[1] == 0.0)
-        {
+        let silent_prefix = self.snap_zero_state_silent_prefix(io);
+        let Some(io) = io.get_mut(silent_prefix..).filter(|s| !s.is_empty()) else {
             return;
-        }
+        };
         let pass = self.shape.pass;
         if self.shape.stages == 0 {
             if pass == Pass::High {
@@ -392,48 +494,62 @@ impl Svf {
             })
         };
         let c = stage_c(g, self.shape.damping);
-        let ramping = (self.prev_g - g).abs() > 1e-9 || self.prev_damping != self.shape.damping;
-        if ramping && self.prev_g > 0.0 {
-            let c0 = stage_c(self.prev_g, self.prev_damping);
-            macro_rules! by_pass_ramped {
-                ($n:literal) => {
-                    match pass {
-                        Pass::Low => {
-                            run_n_ramped::<$n>(io, &mut self.state, c0, c, Pass::Low, gain)
+        self.prepare_cascade_gain_ramp();
+        let coeff_ramping =
+            (self.prev_g - g).abs() > 1e-9 || self.prev_damping != self.shape.damping;
+        let ramping = (coeff_ramping && self.prev_g > 0.0) || self.cascade_gain_ramp.is_ramping();
+        macro_rules! dispatch {
+            ($ramp:expr, $c0:expr) => {{
+                macro_rules! arm {
+                    ($p:expr) => {
+                        match self.shape.stages {
+                            1 => run_n::<1, $ramp>(
+                                io,
+                                &mut self.state,
+                                $c0,
+                                c,
+                                &mut self.cascade_gain_ramp,
+                                gain,
+                                $p,
+                            ),
+                            2 => run_n::<2, $ramp>(
+                                io,
+                                &mut self.state,
+                                $c0,
+                                c,
+                                &mut self.cascade_gain_ramp,
+                                gain,
+                                $p,
+                            ),
+                            _ => run_n::<3, $ramp>(
+                                io,
+                                &mut self.state,
+                                $c0,
+                                c,
+                                &mut self.cascade_gain_ramp,
+                                gain,
+                                $p,
+                            ),
                         }
-                        Pass::High => {
-                            run_n_ramped::<$n>(io, &mut self.state, c0, c, Pass::High, gain)
-                        }
-                        Pass::Band => {
-                            run_n_ramped::<$n>(io, &mut self.state, c0, c, Pass::Band, gain)
-                        }
-                        Pass::Notch => {
-                            run_n_ramped::<$n>(io, &mut self.state, c0, c, Pass::Notch, gain)
-                        }
-                    }
-                };
-            }
-            match self.shape.stages {
-                1 => by_pass_ramped!(1),
-                2 => by_pass_ramped!(2),
-                _ => by_pass_ramped!(3),
-            }
+                    };
+                }
+                match pass {
+                    Pass::Low => arm!(Pass::Low),
+                    Pass::High => arm!(Pass::High),
+                    Pass::Band => arm!(Pass::Band),
+                    Pass::Notch => arm!(Pass::Notch),
+                }
+            }};
+        }
+        if ramping {
+            let c0 = if coeff_ramping && self.prev_g > 0.0 {
+                stage_c(self.prev_g, self.prev_damping)
+            } else {
+                c
+            };
+            dispatch!(true, c0);
         } else {
-            macro_rules! by_pass {
-                ($n:literal) => {
-                    match pass {
-                        Pass::Low => run_n::<$n>(io, &mut self.state, c, Pass::Low, gain),
-                        Pass::High => run_n::<$n>(io, &mut self.state, c, Pass::High, gain),
-                        Pass::Band => run_n::<$n>(io, &mut self.state, c, Pass::Band, gain),
-                        Pass::Notch => run_n::<$n>(io, &mut self.state, c, Pass::Notch, gain),
-                    }
-                };
-            }
-            match self.shape.stages {
-                1 => by_pass!(1),
-                2 => by_pass!(2),
-                _ => by_pass!(3),
-            }
+            dispatch!(false, c);
         }
         self.prev_g = g;
         self.prev_damping = self.shape.damping;
@@ -496,6 +612,8 @@ impl Svf {
         self.state = [[[0.0; 2]; 2]; 3];
         self.prev_g = self.g;
         self.prev_damping = self.shape.damping;
+        let comp = self.target_cascade_compensation();
+        self.cascade_gain_ramp.snap(comp);
         match &mut self.ladder {
             Some(Kernel::OnePole(state)) => *state = [0.0; 2],
             Some(other) => on_ladder!(other, (), |l| l.reset()),
@@ -604,6 +722,39 @@ impl Svf {
         }
     }
 
+    #[inline]
+    fn apply_cascade_gain(&mut self, buf: &mut [[f32; 2]]) {
+        if buf.is_empty() {
+            return;
+        }
+        if self.state.iter().flatten().flatten().all(|&s| s == 0.0)
+            && buf.iter().all(|fr| fr[0] == 0.0 && fr[1] == 0.0)
+        {
+            let comp = self.target_cascade_compensation();
+            self.cascade_gain_ramp.snap(comp);
+            (self.prev_g, self.prev_damping) = (self.g, self.shape.damping);
+            return;
+        }
+        let comp = self.prepare_cascade_gain_ramp();
+        (self.prev_g, self.prev_damping) = (self.g, self.shape.damping);
+        let gain = f64::from(self.shape.gain);
+        if self.cascade_gain_ramp.is_ramping() {
+            for frame in buf.iter_mut() {
+                let g = (self.cascade_gain_ramp.next_sample() * gain) as f32;
+                frame[0] *= g;
+                frame[1] *= g;
+            }
+        } else {
+            let g = (comp * gain) as f32;
+            if g != 1.0 {
+                for frame in buf.iter_mut() {
+                    frame[0] *= g;
+                    frame[1] *= g;
+                }
+            }
+        }
+    }
+
     /// Processes 4 eligible 1-stage LP2 or 2-stage LP4 filters in lockstep through
     /// 8-wide AVX2+FMA SIMD (`kontra_dsp_core::simd::svf_4voice_lp2_block`).
     /// For 2-stage LP4 batches, runs stage 0 then stage 1 back-to-back on the
@@ -612,6 +763,12 @@ impl Svf {
     /// Caller must ensure every filter satisfies [`Self::is_lp2_simd_eligible`].
     #[inline]
     pub fn process_4_lp2_batch(mut filters: [&mut Self; 4], mut io: [&mut [[f32; 2]]; 4]) {
+        if io.iter().all(|b| b.is_empty()) {
+            return;
+        }
+        for (f, buf) in filters.iter_mut().zip(io.iter()) {
+            f.snap_zero_state_silent_prefix(buf);
+        }
         Self::run_4_lp_stage(&mut filters, &mut io, 0);
         if filters.iter().all(|f| f.shape.stages == 2) {
             Self::run_4_lp_stage(&mut filters, &mut io, 1);
@@ -641,13 +798,7 @@ impl Svf {
             }
         }
         for (f, buf) in filters.iter_mut().zip(io.iter_mut()) {
-            let gain = f.shape.gain;
-            if gain != 1.0 {
-                for frame in buf.iter_mut() {
-                    frame[0] *= gain;
-                    frame[1] *= gain;
-                }
-            }
+            f.apply_cascade_gain(buf);
         }
     }
 
@@ -711,6 +862,12 @@ impl Svf {
     /// (`svf_4voice_full_block`) with click-free per-sample coefficient smoothing.
     #[inline]
     pub fn process_4_full_batch(mut filters: [&mut Self; 4], mut io: [&mut [[f32; 2]]; 4]) {
+        if io.iter().all(|b| b.is_empty()) {
+            return;
+        }
+        for (f, buf) in filters.iter_mut().zip(io.iter()) {
+            f.snap_zero_state_silent_prefix(buf);
+        }
         Self::run_4_full_stage(&mut filters, &mut io, 0);
         if filters.iter().all(|f| f.shape.stages == 2) {
             Self::run_4_full_stage(&mut filters, &mut io, 1);
@@ -739,15 +896,7 @@ impl Svf {
             }
         }
         for (f, buf) in filters.iter_mut().zip(io.iter_mut()) {
-            f.prev_g = f.g;
-            f.prev_damping = f.shape.damping;
-            let gain = f.shape.gain;
-            if gain != 1.0 {
-                for frame in buf.iter_mut() {
-                    frame[0] *= gain;
-                    frame[1] *= gain;
-                }
-            }
+            f.apply_cascade_gain(buf);
         }
     }
 }
@@ -852,6 +1001,30 @@ mod tests {
     }
 
     #[test]
+    fn band_compensation_does_not_scale_ladder_output() {
+        let impulse = |n: usize| if n == 0 { [1.0, -0.5] } else { [0.0; 2] };
+        let shape = Shape {
+            pass: Pass::Band,
+            ladder: Some(LadderKind::ZeroDelay(2)),
+            gain: 0.25,
+            damping: [2.0, 0.5, 2.0],
+            ..shape(Pass::Low, 2)
+        };
+        let mut band = Svf::new(shape);
+        band.set_cutoff(shape.hz, 48_000);
+        let mut low = Svf::new(Shape {
+            pass: Pass::Low,
+            ..shape
+        });
+        low.set_cutoff(shape.hz, 48_000);
+        let mut a: Vec<[f32; 2]> = (0..256).map(impulse).collect();
+        let mut b = a.clone();
+        band.process(&mut a);
+        low.process(&mut b);
+        assert_eq!(a, b);
+    }
+
+    #[test]
     fn cutoffs_sit_3_db_down_and_slopes_follow_the_order() {
         for (pass, far) in [(Pass::Low, 4000.0), (Pass::High, 250.0)] {
             assert!((gain_db(&shape(pass, 0), 1000.0) + 3.01).abs() < 0.05);
@@ -902,6 +1075,540 @@ mod tests {
         };
         assert!((gain_db(&band, 1000.0) - 20.0 * 2f64.log10()).abs() < 0.05);
         assert!(gain_db(&shape(Pass::Notch, 1), 1000.0) < -40.0);
+    }
+
+    #[test]
+    fn cascaded_band_pass_stages_keep_their_peak_level() {
+        for stages in [1, 2, 3] {
+            let shape = Shape {
+                damping: [2.0; 3],
+                gain: 2.0,
+                ..shape(Pass::Band, stages)
+            };
+            assert!(
+                gain_db(&shape, 1000.0).abs() < 0.05,
+                "{stages} stages: {} dB",
+                gain_db(&shape, 1000.0)
+            );
+        }
+    }
+
+    #[test]
+    fn band_pass_cascade_damping_ramp_interpolates_compensation() {
+        let make = || {
+            let mut f = Svf::new(Shape {
+                pass: Pass::Band,
+                hz: 1000.0,
+                stages: 2,
+                ladder: None,
+                damping: [1.0, 2.0, 1.0],
+                gain: 1.0,
+            });
+            f.set_cutoff(1000.0, 48_000);
+            f
+        };
+        let mut scalar = make();
+        let mut batched = [make(), make(), make(), make()];
+        let sine_block = |offset: usize| -> [[f32; 2]; 64] {
+            std::array::from_fn(|i| {
+                let v =
+                    (std::f64::consts::TAU * 1000.0 * (offset + i) as f64 / 48_000.0).sin() as f32;
+                [v, v]
+            })
+        };
+
+        // Warm up at steady damping [1.0, 2.0, 1.0].
+        for blk in 0..8 {
+            let mut sb = sine_block(blk * 64);
+            scalar.process(&mut sb);
+            let mut bb = [sine_block(blk * 64); 4];
+            let [f0, f1, f2, f3] = &mut batched;
+            let [b0, b1, b2, b3] = &mut bb;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
+        }
+        let mut steady = scalar.clone();
+        let mut steady_buf = sine_block(9 * 64);
+        steady.process(&mut steady_buf);
+
+        // Jump stage-1 damping 4x: compensation ramps instead of stepping at frame 0.
+        let next_damping = [1.0, 0.5, 1.0];
+        scalar.set_damping(next_damping);
+        for f in &mut batched {
+            f.set_damping(next_damping);
+        }
+        let mut ramped = sine_block(9 * 64);
+        scalar.process(&mut ramped);
+        let mut ramped_batch = [sine_block(9 * 64); 4];
+        {
+            let [f0, f1, f2, f3] = &mut batched;
+            let [b0, b1, b2, b3] = &mut ramped_batch;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
+        }
+
+        // At frame 0, compensation only moved 1/64 toward the 4x target rather than jumping.
+        let step = (ramped[0][0] - steady_buf[0][0]).abs();
+        let peak = steady_buf.iter().map(|f| f[0].abs()).fold(0.0f32, f32::max);
+        assert!(
+            step < 0.05 * peak,
+            "expected smooth ramp at frame 0: steady={}, ramped={}, peak={peak}",
+            steady_buf[0][0],
+            ramped[0][0]
+        );
+        let batch_err = ramped
+            .iter()
+            .zip(ramped_batch[0].iter())
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(batch_err < 5e-5, "ramped batch diff {batch_err:e}");
+
+        // Next static block holds the target compensation and keeps scalar/batch parity.
+        let mut settled = sine_block(10 * 64);
+        scalar.process(&mut settled);
+        let mut settled_batch = [sine_block(10 * 64); 4];
+        {
+            let [f0, f1, f2, f3] = &mut batched;
+            let [b0, b1, b2, b3] = &mut settled_batch;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
+        }
+        let settled_err = settled
+            .iter()
+            .zip(settled_batch[0].iter())
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(settled_err < 5e-5, "settled batch diff {settled_err:e}");
+    }
+
+    #[test]
+    fn band_pass_cascade_gain_ramp_persists_across_split_calls() {
+        let mut base = Svf::new(Shape {
+            pass: Pass::Band,
+            hz: 1000.0,
+            stages: 2,
+            ladder: None,
+            damping: [1.0, 2.0, 1.0],
+            gain: 1.0,
+        });
+        base.set_cutoff(1000.0, 48_000);
+        let sine_frame = |i: usize| -> [f32; 2] {
+            let v = (std::f64::consts::TAU * 1000.0 * i as f64 / 48_000.0).sin() as f32;
+            [v, v]
+        };
+        let mut warmup: [[f32; 2]; 128] = std::array::from_fn(sine_frame);
+        base.process(&mut warmup);
+
+        base.set_damping([1.0, 0.5, 1.0]);
+        let mut scalar_whole = base.clone();
+        let mut scalar_split = base.clone();
+        let mut batch_whole = [base.clone(), base.clone(), base.clone(), base.clone()];
+        let mut batch_split = [base.clone(), base.clone(), base.clone(), base];
+
+        let block: [[f32; 2]; CASCADE_GAIN_RAMP_SAMPLES] =
+            std::array::from_fn(|i| sine_frame(128 + i));
+
+        let mut sw_buf = block;
+        scalar_whole.process(&mut sw_buf);
+
+        let mut bw_buf = [block; 4];
+        {
+            let [f0, f1, f2, f3] = &mut batch_whole;
+            let [b0, b1, b2, b3] = &mut bw_buf;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
+        }
+
+        let mut ss_buf = block;
+        let (ss_head, ss_tail) = ss_buf.split_at_mut(1);
+        scalar_split.process(ss_head);
+
+        let mut bs_buf = [block; 4];
+        {
+            let [f0, f1, f2, f3] = &mut batch_split;
+            let [b0, b1, b2, b3] = &mut bs_buf;
+            let (b0_head, _) = b0.split_at_mut(1);
+            let (b1_head, _) = b1.split_at_mut(1);
+            let (b2_head, _) = b2.split_at_mut(1);
+            let (b3_head, _) = b3.split_at_mut(1);
+            Svf::process_4_full_batch([f0, f1, f2, f3], [b0_head, b1_head, b2_head, b3_head]);
+        }
+
+        assert_eq!(
+            scalar_split.cascade_gain_ramp.rem,
+            CASCADE_GAIN_RAMP_SAMPLES - 1
+        );
+        assert_eq!(
+            batch_split[0].cascade_gain_ramp.rem,
+            CASCADE_GAIN_RAMP_SAMPLES - 1
+        );
+        assert!(
+            (scalar_split.cascade_gain_ramp.cur - batch_split[0].cascade_gain_ramp.cur).abs()
+                <= 1e-12
+        );
+
+        scalar_split.process(ss_tail);
+        {
+            let [f0, f1, f2, f3] = &mut batch_split;
+            let [b0, b1, b2, b3] = &mut bs_buf;
+            let (_, b0_tail) = b0.split_at_mut(1);
+            let (_, b1_tail) = b1.split_at_mut(1);
+            let (_, b2_tail) = b2.split_at_mut(1);
+            let (_, b3_tail) = b3.split_at_mut(1);
+            Svf::process_4_full_batch([f0, f1, f2, f3], [b0_tail, b1_tail, b2_tail, b3_tail]);
+        }
+
+        let target_gain = scalar_whole.target_cascade_compensation();
+        for (name, ramp) in [
+            ("scalar_whole", &scalar_whole.cascade_gain_ramp),
+            ("scalar_split", &scalar_split.cascade_gain_ramp),
+            ("batch_whole", &batch_whole[0].cascade_gain_ramp),
+            ("batch_split", &batch_split[0].cascade_gain_ramp),
+        ] {
+            assert_eq!(ramp.rem, 0, "{name} rem");
+            assert!(
+                (ramp.cur - target_gain).abs() <= 1e-12,
+                "{name} cur {} != {target_gain}",
+                ramp.cur
+            );
+        }
+
+        let whole_err = sw_buf
+            .iter()
+            .zip(bw_buf[0].iter())
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(whole_err < 1e-5, "64-frame scalar/batch diff {whole_err:e}");
+
+        let split_err = ss_buf
+            .iter()
+            .zip(bs_buf[0].iter())
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(
+            split_err < 1e-5,
+            "1+63 split scalar/batch diff {split_err:e}"
+        );
+    }
+
+    #[test]
+    fn band_pass_cascade_gain_snaps_across_short_silence() {
+        let mut base = Svf::new(Shape {
+            pass: Pass::Band,
+            hz: 1000.0,
+            stages: 2,
+            ladder: None,
+            damping: [1.0, 2.0, 1.0],
+            gain: 1.0,
+        });
+        base.set_cutoff(1000.0, 48_000);
+        base.set_damping([1.0, 0.5, 1.0]);
+
+        let mut scalar = base.clone();
+        let mut batched = [base.clone(), base.clone(), base.clone(), base];
+
+        let mut silent_scalar = [[0.0f32; 2]; 16];
+        scalar.process(&mut silent_scalar);
+        let mut silent_batch = [[[0.0f32; 2]; 16]; 4];
+        {
+            let [f0, f1, f2, f3] = &mut batched;
+            let [b0, b1, b2, b3] = &mut silent_batch;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
+        }
+
+        let target_gain = scalar.target_cascade_compensation();
+        assert_eq!(scalar.cascade_gain_ramp.rem, 0);
+        assert_eq!(batched[0].cascade_gain_ramp.rem, 0);
+        assert!((scalar.cascade_gain_ramp.cur - target_gain).abs() <= 1e-12);
+        assert!((batched[0].cascade_gain_ramp.cur - target_gain).abs() <= 1e-12);
+
+        let active: [[f32; 2]; 64] = std::array::from_fn(|i| {
+            let v = (std::f64::consts::TAU * 1000.0 * i as f64 / 48_000.0).sin() as f32;
+            [v, v]
+        });
+        let mut active_scalar = active;
+        scalar.process(&mut active_scalar);
+        let mut active_batch = [active; 4];
+        {
+            let [f0, f1, f2, f3] = &mut batched;
+            let [b0, b1, b2, b3] = &mut active_batch;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
+        }
+
+        let err = active_scalar
+            .iter()
+            .zip(active_batch[0].iter())
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(err < 1e-5, "post-silence scalar/batch diff {err:e}");
+    }
+
+    #[test]
+    fn process_4_full_batch_zero_frames_leaves_cascade_ramp_unchanged() {
+        let mut base = Svf::new(Shape {
+            pass: Pass::Band,
+            hz: 1000.0,
+            stages: 2,
+            ladder: None,
+            damping: [1.0, 2.0, 1.0],
+            gain: 1.0,
+        });
+        base.set_cutoff(1000.0, 48_000);
+        base.set_damping([1.0, 0.5, 1.0]);
+
+        let expected_ramp = base.cascade_gain_ramp;
+        let expected_prev_damping = base.prev_damping;
+
+        let mut scalar = base.clone();
+        scalar.process(&mut []);
+        assert_eq!(scalar.cascade_gain_ramp, expected_ramp);
+        assert_eq!(scalar.prev_damping, expected_prev_damping);
+
+        let mut batched = [base.clone(), base.clone(), base.clone(), base];
+        {
+            let [f0, f1, f2, f3] = &mut batched;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [&mut [], &mut [], &mut [], &mut []]);
+        }
+        for (i, f) in batched.iter().enumerate() {
+            assert_eq!(
+                f.cascade_gain_ramp, expected_ramp,
+                "voice {i} ramp changed on empty batch"
+            );
+            assert_eq!(
+                f.prev_damping, expected_prev_damping,
+                "voice {i} prev_damping changed on empty batch"
+            );
+        }
+
+        // Mixed: voice 0 has zero frames while voices 1..4 receive nonempty silent frames.
+        let mut silent_1 = [[0.0f32; 2]; 4];
+        let mut silent_2 = [[0.0f32; 2]; 4];
+        let mut silent_3 = [[0.0f32; 2]; 4];
+        {
+            let [f0, f1, f2, f3] = &mut batched;
+            Svf::process_4_full_batch(
+                [f0, f1, f2, f3],
+                [&mut [], &mut silent_1, &mut silent_2, &mut silent_3],
+            );
+        }
+        assert_eq!(batched[0].cascade_gain_ramp, expected_ramp);
+        assert_eq!(batched[0].prev_damping, expected_prev_damping);
+        let target_gain = batched[1].target_cascade_compensation();
+        for (i, f) in batched.iter().enumerate().skip(1) {
+            assert_eq!(f.cascade_gain_ramp.rem, 0, "voice {i} should snap");
+            assert!(
+                (f.cascade_gain_ramp.cur - target_gain).abs() <= 1e-12,
+                "voice {i} cur {} != {target_gain}",
+                f.cascade_gain_ramp.cur
+            );
+        }
+
+        // Mid-ramp: a zero-frame call must not advance or reset an active ramp.
+        let mut active = [[[0.25f32, -0.25]; 8]; 4];
+        {
+            let [f0, f1, f2, f3] = &mut batched;
+            let [b0, b1, b2, b3] = &mut active;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
+        }
+        let mid_ramp = batched[0].cascade_gain_ramp;
+        assert!(mid_ramp.is_ramping());
+        {
+            let [f0, f1, f2, f3] = &mut batched;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [&mut [], &mut [], &mut [], &mut []]);
+        }
+        assert_eq!(batched[0].cascade_gain_ramp, mid_ramp);
+    }
+
+    #[test]
+    fn configured_gain_change_applies_immediately_across_all_runners() {
+        let shape_on = Shape {
+            pass: Pass::Low,
+            hz: 1000.0,
+            stages: 2,
+            ladder: None,
+            damping: [1.0, 1.2, 1.0],
+            gain: 1.0,
+        };
+        let mut scalar = Svf::new(shape_on);
+        scalar.set_cutoff(1000.0, 48_000);
+        let warmup = [[0.5f32, -0.25]; 16];
+        let mut w_s = warmup;
+        scalar.process(&mut w_s);
+
+        let mut lp2_batch = [
+            scalar.clone(),
+            scalar.clone(),
+            scalar.clone(),
+            scalar.clone(),
+        ];
+        let mut full_batch = lp2_batch.clone();
+
+        let shape_off = Shape {
+            gain: 0.0,
+            ..shape_on
+        };
+        assert!(scalar.retune(shape_off, 48_000));
+        for f in lp2_batch.iter_mut().chain(full_batch.iter_mut()) {
+            assert!(f.retune(shape_off, 48_000));
+        }
+
+        let mut s_out = [[0.4f32, -0.3]; 16];
+        let mut l_out = [s_out; 4];
+        let mut f_out = [s_out; 4];
+
+        scalar.process(&mut s_out);
+        {
+            let [f0, f1, f2, f3] = &mut lp2_batch;
+            let [b0, b1, b2, b3] = &mut l_out;
+            Svf::process_4_lp2_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
+        }
+        {
+            let [f0, f1, f2, f3] = &mut full_batch;
+            let [b0, b1, b2, b3] = &mut f_out;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
+        }
+
+        assert_eq!(scalar.cascade_gain_ramp.rem, 0);
+        assert_eq!(lp2_batch[0].cascade_gain_ramp.rem, 0);
+        assert_eq!(full_batch[0].cascade_gain_ramp.rem, 0);
+        assert_eq!(s_out, [[0.0f32; 2]; 16]);
+        assert_eq!(l_out[0], [[0.0f32; 2]; 16]);
+        assert_eq!(f_out[0], [[0.0f32; 2]; 16]);
+    }
+
+    #[test]
+    fn lp2_batch_ramps_cascade_compensation_after_band_to_low_retune() {
+        let band_shape = Shape {
+            pass: Pass::Band,
+            hz: 1000.0,
+            stages: 2,
+            ladder: None,
+            damping: [1.0, 0.5, 1.0],
+            gain: 0.75,
+        };
+        let mut scalar = Svf::new(band_shape);
+        scalar.set_cutoff(1000.0, 48_000);
+        let mut warmup = [[0.3f32, -0.2]; 32];
+        scalar.process(&mut warmup);
+
+        let mut lp2_batch = [
+            scalar.clone(),
+            scalar.clone(),
+            scalar.clone(),
+            scalar.clone(),
+        ];
+
+        let low_shape = Shape {
+            pass: Pass::Low,
+            ..band_shape
+        };
+        assert!(scalar.retune(low_shape, 48_000));
+        for f in &mut lp2_batch {
+            assert!(f.retune(low_shape, 48_000));
+            assert!(f.is_lp2_simd_eligible());
+        }
+
+        let input: [[f32; 2]; 64] = std::array::from_fn(|i| {
+            let v = (std::f64::consts::TAU * 500.0 * i as f64 / 48_000.0).sin() as f32;
+            [v, -0.5 * v]
+        });
+        let mut s_out = input;
+        let mut b_out = [input; 4];
+
+        scalar.process(&mut s_out);
+        {
+            let [f0, f1, f2, f3] = &mut lp2_batch;
+            let [b0, b1, b2, b3] = &mut b_out;
+            Svf::process_4_lp2_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
+        }
+
+        assert_eq!(scalar.cascade_gain_ramp.rem, 0);
+        assert_eq!(lp2_batch[0].cascade_gain_ramp.rem, 0);
+        assert!((scalar.cascade_gain_ramp.cur - 1.0).abs() <= 1e-12);
+        assert!((lp2_batch[0].cascade_gain_ramp.cur - 1.0).abs() <= 1e-12);
+
+        let diff = s_out
+            .iter()
+            .zip(b_out[0].iter())
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(diff < 1e-5, "band->low scalar/lp2_batch diff {diff:e}");
+    }
+
+    #[test]
+    fn zero_state_silent_prefix_matches_split_and_preserves_active_ramp() {
+        let mut base = Svf::new(Shape {
+            pass: Pass::Band,
+            hz: 1000.0,
+            stages: 2,
+            ladder: None,
+            damping: [1.0, 2.0, 1.0],
+            gain: 1.0,
+        });
+        base.set_cutoff(1000.0, 48_000);
+        base.set_damping([1.0, 0.5, 1.0]);
+
+        let input = [[0.0f32, 0.0], [1.0, 1.0]];
+
+        // Whole 2-frame call vs 1+1 split across scalar and full batch.
+        let mut s_whole = base.clone();
+        let mut s_split = base.clone();
+        let mut b_whole = [base.clone(), base.clone(), base.clone(), base.clone()];
+        let mut b_split = [base.clone(), base.clone(), base.clone(), base.clone()];
+
+        let mut sw = input;
+        s_whole.process(&mut sw);
+
+        let mut ss_0 = [input[0]];
+        let mut ss_1 = [input[1]];
+        s_split.process(&mut ss_0);
+        s_split.process(&mut ss_1);
+
+        let mut bw = [input; 4];
+        {
+            let [f0, f1, f2, f3] = &mut b_whole;
+            let [i0, i1, i2, i3] = &mut bw;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [i0, i1, i2, i3]);
+        }
+
+        let mut bs_0 = [[input[0]]; 4];
+        let mut bs_1 = [[input[1]]; 4];
+        {
+            let [f0, f1, f2, f3] = &mut b_split;
+            let [i0, i1, i2, i3] = &mut bs_0;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [i0, i1, i2, i3]);
+        }
+        {
+            let [f0, f1, f2, f3] = &mut b_split;
+            let [i0, i1, i2, i3] = &mut bs_1;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [i0, i1, i2, i3]);
+        }
+
+        assert_eq!(sw[0], [0.0, 0.0]);
+        assert_eq!(bw[0][0], [0.0, 0.0]);
+        assert!((sw[1][0] - ss_1[0][0]).abs() < 1e-6);
+        assert!((bw[0][1][0] - bs_1[0][0][0]).abs() < 1e-6);
+        assert!((sw[1][0] - bw[0][1][0]).abs() < 1e-6);
+        assert_eq!(s_whole.cascade_gain_ramp.rem, 0);
+        assert_eq!(b_whole[0].cascade_gain_ramp.rem, 0);
+        assert!((s_whole.cascade_gain_ramp.cur - 0.5).abs() <= 1e-12);
+
+        // Active input starting at frame 0 (no silent prefix) preserves the 64-sample ramp.
+        let mut s_active = base.clone();
+        let mut b_active = [base.clone(), base.clone(), base.clone(), base];
+        let mut sa = [[1.0f32, 1.0]];
+        let mut ba = [[[1.0f32, 1.0]]; 4];
+        s_active.process(&mut sa);
+        {
+            let [f0, f1, f2, f3] = &mut b_active;
+            let [i0, i1, i2, i3] = &mut ba;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [i0, i1, i2, i3]);
+        }
+        assert_eq!(
+            s_active.cascade_gain_ramp.rem,
+            CASCADE_GAIN_RAMP_SAMPLES - 1
+        );
+        assert_eq!(
+            b_active[0].cascade_gain_ramp.rem,
+            CASCADE_GAIN_RAMP_SAMPLES - 1
+        );
+        assert!((sa[0][0] - ba[0][0][0]).abs() < 1e-6);
     }
 
     #[test]
@@ -1083,6 +1790,59 @@ mod tests {
             });
             let mut batched = scalar.clone();
             let mut max_diff = 0.0f32;
+            fn run_chunks(
+                sf: &mut [Svf; 4],
+                bf: &mut [Svf; 4],
+                sb: &mut [[[f32; 2]; 64]; 4],
+                bb: &mut [[[f32; 2]; 64]; 4],
+                chunks: &[(usize, usize)],
+            ) {
+                for &(start, len) in chunks {
+                    for (f, buf) in sf.iter_mut().zip(sb.iter_mut()) {
+                        f.process(&mut buf[start..start + len]);
+                    }
+                    let [f0, f1, f2, f3] = bf;
+                    let [b0, b1, b2, b3] = bb;
+                    Svf::process_4_full_batch(
+                        [f0, f1, f2, f3],
+                        [
+                            &mut b0[start..start + len],
+                            &mut b1[start..start + len],
+                            &mut b2[start..start + len],
+                            &mut b3[start..start + len],
+                        ],
+                    );
+                }
+            }
+
+            // Change damping while silent, run silence at different block sizes, and
+            // confirm the next audible block matches batch processing and block splits.
+            let next_damping = [0.75f32, 0.55, 1.0];
+            for (sf, bf) in scalar.iter_mut().zip(batched.iter_mut()) {
+                sf.set_damping(next_damping);
+                bf.set_damping(next_damping);
+            }
+            let mut chunked_scalar = scalar.clone();
+            let mut chunked_batched = batched.clone();
+            let mut silent_s = [[[0.0f32; 2]; 64]; 4];
+            let mut silent_b = silent_s;
+            run_chunks(
+                &mut scalar,
+                &mut batched,
+                &mut silent_s,
+                &mut silent_b,
+                &[(0, 64)],
+            );
+            let mut silent_cs = [[[0.0f32; 2]; 64]; 4];
+            let mut silent_cb = silent_cs;
+            run_chunks(
+                &mut chunked_scalar,
+                &mut chunked_batched,
+                &mut silent_cs,
+                &mut silent_cb,
+                &[(0, 1), (1, 15), (16, 48)],
+            );
+
             for block in 0..4usize {
                 if block > 0 {
                     let scale = 1.0 + 0.35 * block as f32;
@@ -1101,12 +1861,47 @@ mod tests {
                     })
                 });
                 let mut b_bufs = s_bufs;
-                for (f, buf) in scalar.iter_mut().zip(s_bufs.iter_mut()) {
-                    f.process(buf);
+                let mut cs_bufs = s_bufs;
+                let mut cb_bufs = s_bufs;
+                run_chunks(
+                    &mut scalar,
+                    &mut batched,
+                    &mut s_bufs,
+                    &mut b_bufs,
+                    &[(0, 64)],
+                );
+                if block == 0 {
+                    run_chunks(
+                        &mut chunked_scalar,
+                        &mut chunked_batched,
+                        &mut cs_bufs,
+                        &mut cb_bufs,
+                        &[(0, 7), (7, 13), (20, 17), (37, 27)],
+                    );
+                    let (mut s_chunk_diff, mut b_chunk_diff) = (0.0f32, 0.0f32);
+                    for v in 0..4 {
+                        for ((s, cs), (b, cb)) in s_bufs[v]
+                            .iter()
+                            .zip(cs_bufs[v].iter())
+                            .zip(b_bufs[v].iter().zip(cb_bufs[v].iter()))
+                        {
+                            s_chunk_diff = s_chunk_diff
+                                .max((s[0] - cs[0]).abs())
+                                .max((s[1] - cs[1]).abs());
+                            b_chunk_diff = b_chunk_diff
+                                .max((b[0] - cb[0]).abs())
+                                .max((b[1] - cb[1]).abs());
+                        }
+                    }
+                    assert!(
+                        s_chunk_diff < 1e-5,
+                        "stages={stages} silent-damping scalar chunk diff {s_chunk_diff:e}"
+                    );
+                    assert!(
+                        b_chunk_diff < 1e-5,
+                        "stages={stages} silent-damping batch chunk diff {b_chunk_diff:e}"
+                    );
                 }
-                let [f0, f1, f2, f3] = &mut batched;
-                let [b0, b1, b2, b3] = &mut b_bufs;
-                Svf::process_4_full_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
                 for v in 0..4 {
                     for (s, b) in s_bufs[v].iter().zip(b_bufs[v].iter()) {
                         assert!(s[0].is_finite() && b[0].is_finite());
