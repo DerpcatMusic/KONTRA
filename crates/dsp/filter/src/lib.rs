@@ -738,18 +738,23 @@ impl Svf {
         let comp = self.prepare_cascade_gain_ramp();
         (self.prev_g, self.prev_damping) = (self.g, self.shape.damping);
         let gain = f64::from(self.shape.gain);
+        // In f64 up to the sample, in `run_n`'s order: a total gain past the
+        // f32 range must not turn a quiet or silent sample into inf or NaN.
+        let scale = |frame: &mut [f32; 2], total_gain: f64| {
+            *frame = [
+                (f64::from(frame[0]) * total_gain) as f32,
+                (f64::from(frame[1]) * total_gain) as f32,
+            ];
+        };
         if self.cascade_gain_ramp.is_ramping() {
             for frame in buf.iter_mut() {
-                let g = (self.cascade_gain_ramp.next_sample() * gain) as f32;
-                frame[0] *= g;
-                frame[1] *= g;
+                scale(frame, self.cascade_gain_ramp.next_sample() * gain);
             }
         } else {
-            let g = (comp * gain) as f32;
-            if g != 1.0 {
+            let total_gain = comp * gain;
+            if total_gain != 1.0 {
                 for frame in buf.iter_mut() {
-                    frame[0] *= g;
-                    frame[1] *= g;
+                    scale(frame, total_gain);
                 }
             }
         }
@@ -1647,6 +1652,46 @@ mod tests {
                 io.iter().flatten().all(|v| v.is_finite()),
                 "{hz} {k} {rate}"
             );
+        }
+    }
+
+    /// A band cascade whose compensation times gain passes the f32 range
+    /// still plays finite in batches, ramping or not, as the scalar runner does.
+    #[test]
+    fn a_batched_band_cascade_gain_past_the_f32_range_stays_finite() {
+        let shape = Shape {
+            damping: [1.0, 1e34, 1.0],
+            gain: 1e6,
+            ..shape(Pass::Band, 2)
+        };
+        let mut base = Svf::new(shape);
+        base.set_cutoff(shape.hz, 48_000);
+        assert!(base.target_cascade_compensation() * 1e6 > f64::from(f32::MAX));
+        let input: [[f32; 2]; 256] = std::array::from_fn(|n| {
+            let v = (std::f64::consts::TAU * 1000.0 * n as f64 / 48_000.0).sin() as f32;
+            [v, -0.5 * v]
+        });
+        let mut scalar = base.clone();
+        let mut batched = [base.clone(), base.clone(), base.clone(), base];
+        for damping in [[1.0, 1e34, 1.0], [1.0, 3e34, 1.0]] {
+            scalar.set_damping(damping);
+            batched.iter_mut().for_each(|f| f.set_damping(damping));
+            let mut s_buf = input;
+            scalar.process(&mut s_buf);
+            let mut b_bufs = [input; 4];
+            let [f0, f1, f2, f3] = &mut batched;
+            let [b0, b1, b2, b3] = &mut b_bufs;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
+            let peak = s_buf.iter().flatten().fold(0.0f32, |m, v| m.max(v.abs()));
+            for buf in &b_bufs {
+                assert!(buf.iter().flatten().all(|v| v.is_finite()), "{damping:?}");
+                let worst = s_buf
+                    .iter()
+                    .flatten()
+                    .zip(buf.iter().flatten())
+                    .fold(0.0f32, |m, (s, b)| m.max((s - b).abs()));
+                assert!(worst <= 1e-4 * peak, "{damping:?}: {worst:e} of {peak:e}");
+            }
         }
     }
 
