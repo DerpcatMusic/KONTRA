@@ -344,9 +344,9 @@ pub(crate) fn timed(
     Some(raw_source)
 }
 
-/// Whether a target is another modulator's `intensity` or `frequency`.
+/// Whether a target is another modulator's `intensity`, `frequency`, or `startPhase`.
 pub(crate) fn knob_route(t: &ni_file::kontakt::objects::ModTarget) -> bool {
-    matches!(t.param.as_str(), "intensity" | "frequency") && t.slot.is_some()
+    matches!(t.param.as_str(), "intensity" | "frequency" | "startPhase") && t.slot.is_some()
 }
 
 /// Each slot's routes to another modulator's knob, now that every slot's source is known.

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use kontra_host::state::Saved;
 use kontra_ui::app::PartTab;
-use moose::morf::morf::prelude::{Input, Size as ViewSize};
+use morf::{Input, Size as ViewSize};
 
 use super::*;
 use crate::tests::{activate, block, settle};
@@ -33,7 +33,7 @@ fn counts() -> Counts {
 
 /// The editor's state across frames, as [`super::view`] keeps it.
 struct Editor {
-    ui: moose::morf::morf::Ui,
+    ui: morf::Ui,
     kept: Kept,
 }
 
@@ -54,7 +54,7 @@ impl Editor {
             view.fill(app, shown, mine);
         }
         let r = kontra_ui::app::view(&mut self.ui, app);
-        let size = ViewSize::new(f64::from(SIZE.0), f64::from(SIZE.1));
+        let size = ViewSize::new(SIZE.0 as f32, SIZE.1 as f32);
         self.ui
             .frame(r.el, Some(size), Input::default(), 1. / 60.)
             .expect("laid out");

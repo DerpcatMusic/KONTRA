@@ -5,7 +5,6 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use kontra_format::Notes;
 use kontra_ir as ir;
 use roxmltree::Node;
 
@@ -28,7 +27,20 @@ pub(super) enum Fx {
     Instrument(usize),
 }
 
-const PER_VOICE: [&str; 2] = ["Gain", "ThreeBandShelves"];
+const PER_VOICE: [&str; 12] = [
+    "Gain",
+    "GainMatrix",
+    "ThreeBandShelves",
+    "DigitalEq",
+    "WaveShaper",
+    "DiodeClipper",
+    "Drive",
+    "CompExp",
+    "Compressor",
+    "Redux",
+    "BitCrusher",
+    "AutoWah",
+];
 const BUS_DIRECT_TAGS: [&str; 5] = [
     "Gain",
     "GainMatrix",
@@ -58,11 +70,11 @@ pub(super) fn carried(node: Node) -> bool {
         && ((laid && (kind || tag == "EffectRack")) || (owner.has_tag_name("Program") && kind))
 }
 
-/// A keygroup's TriggerRule as a start rule: 1 = Cycle, 2 = Random Cycle.
+/// A keygroup's TriggerRule as a start rule: 1 = Cycle, 2 = Random Cycle, 3 = Random.
 pub(super) fn cycle(kg: Node) -> Option<(ir::Join, ir::StartRule)> {
     let random = match kg.attribute("TriggerRule")? {
         "1" => false,
-        "2" => true,
+        "2" | "3" => true,
         _ => return None,
     };
     Some((ir::Join::And, ir::StartRule::Cycle { random }))
@@ -116,44 +128,129 @@ impl<L: Library> Translator<'_, '_, L> {
             .descendants()
             .filter(|n| n.has_tag_name("Layer"))
             .collect();
+        let mut layer_ends = Vec::with_capacity(layers.len());
         for &layer in &layers {
             let entry = self.push(layer);
             self.entry.insert(layer.id(), entry);
-            let end = if flag(layer, "BypassInsertFX") {
-                entry
-            } else {
-                self.lay(layer, entry)?
-            };
+            let end = self.lay_with_bypass(layer, entry, flag(layer, "BypassInsertFX"))?;
             self.strip(layer, end)?;
+            layer_ends.push(end);
         }
-        let mut entries = Vec::new();
-        for aux in children(program, "Auxs", "AuxEffect") {
-            let entry = self.push(aux);
-            entries.push((aux, entry));
-            if flag(aux, "Bypass") {
-                continue;
+        let aux_nodes: Vec<Node> = children(program, "Auxs", "AuxEffect").collect();
+        let aux_names: HashSet<&str> = aux_nodes
+            .iter()
+            .filter_map(|a| a.attribute("Name"))
+            .collect();
+        let scripted = !self.out.scripts.is_empty();
+        // For scripted programs, allocate dedicated BusRouter send-fader buses
+        // strictly between each sender and its target AuxEffect (`from < sb < to`)
+        // so `sends[i]:setParameter("Gain"|"Bypass", ...)` drives `BusVolume`.
+        let mut send_buses = std::collections::HashMap::new();
+        if scripted {
+            for &layer in &layers {
+                for send in children(layer, "BusRouters", "BusRouter") {
+                    let target = send
+                        .attribute("Destination")
+                        .and_then(|d| d.rsplit('/').next())
+                        .unwrap_or_default();
+                    if aux_names.contains(target) {
+                        send_buses.insert(send.id(), self.push(send));
+                    }
+                }
             }
-            if !flag(aux, "PreInsert") {
-                self.notes.add(
-                    ir::Impact::Audible,
-                    "aux after the program's inserts",
-                    aux.attribute("DisplayName").unwrap_or_default(),
-                );
+        }
+        let prog_inserts: Vec<Node> = children(program, "Inserts", "").collect();
+        let has_post_insert_aux = aux_nodes.iter().any(|&a| !flag(a, "PreInsert"));
+        let split_post_insert = !prog_inserts.is_empty() && has_post_insert_aux;
+
+        let mut entries = Vec::with_capacity(aux_nodes.len());
+        if split_post_insert {
+            // PreInsert="1" auxes run before the program's inserts.
+            let mut pre_ends = Vec::new();
+            for &aux in aux_nodes.iter().filter(|&&a| flag(a, "PreInsert")) {
+                let entry = self.push(aux);
+                entries.push((aux, entry));
+                let end = self.lay(aux, entry)?;
+                self.strip(aux, end)?;
+                if scripted {
+                    for send in children(aux, "BusRouters", "BusRouter") {
+                        let target = send
+                            .attribute("Destination")
+                            .and_then(|d| d.rsplit('/').next())
+                            .unwrap_or_default();
+                        if aux_names.contains(target) {
+                            send_buses.insert(send.id(), self.push(send));
+                        }
+                    }
+                }
+                pre_ends.push(end);
             }
-            let end = self.lay(aux, entry)?;
-            self.strip(aux, end)?;
+            // Dedicated bus for the program's inserts, summing layers + PreInsert="1" auxes
+            // before sending into Main; PreInsert="0" auxes sum into Main directly, bypassing it.
+            let prog_bus = self.out.buses.len();
+            self.out.buses.push(ir::Bus::new("ProgramInserts"));
+            for end in layer_ends.into_iter().chain(pre_ends) {
+                if let Some(b) = self.out.buses.get_mut(end) {
+                    b.to_main = false;
+                }
+                self.feed(end, prog_bus, 1.0, true);
+            }
+            let prog_end = self.lay(program, prog_bus)?;
+            if let Some(b) = self.out.buses.get_mut(prog_end) {
+                b.to_main = true;
+            }
+            // PreInsert="0" auxes return directly to Main, after the program's inserts.
+            for &aux in aux_nodes.iter().filter(|&&a| !flag(a, "PreInsert")) {
+                let entry = self.push(aux);
+                entries.push((aux, entry));
+                let end = self.lay(aux, entry)?;
+                self.strip(aux, end)?;
+                if scripted {
+                    for send in children(aux, "BusRouters", "BusRouter") {
+                        let target = send
+                            .attribute("Destination")
+                            .and_then(|d| d.rsplit('/').next())
+                            .unwrap_or_default();
+                        if aux_names.contains(target) {
+                            send_buses.insert(send.id(), self.push(send));
+                        }
+                    }
+                }
+            }
+            self.out.inserts = Vec::new();
+        } else {
+            for &aux in &aux_nodes {
+                let entry = self.push(aux);
+                entries.push((aux, entry));
+                let end = self.lay(aux, entry)?;
+                self.strip(aux, end)?;
+                if scripted {
+                    for send in children(aux, "BusRouters", "BusRouter") {
+                        let target = send
+                            .attribute("Destination")
+                            .and_then(|d| d.rsplit('/').next())
+                            .unwrap_or_default();
+                        if aux_names.contains(target) {
+                            send_buses.insert(send.id(), self.push(send));
+                        }
+                    }
+                }
+            }
+            self.out.inserts = Vec::new();
+            for (n, node) in prog_inserts.into_iter().enumerate() {
+                let place = u8::try_from(n).ok().map(|s| (ir::RackAt::Inserts, s));
+                let slot = self.slot(node, place)?;
+                if slot.is_some() {
+                    self.fx_of.insert(node.id(), Fx::Instrument(n));
+                }
+                self.out.inserts.push(slot);
+            }
         }
         for &layer in &layers {
-            self.sends_of(layer, &entries)?;
+            self.sends_of(layer, &entries, &send_buses)?;
         }
-        self.out.inserts = Vec::new();
-        for (n, node) in children(program, "Inserts", "").enumerate() {
-            let place = u8::try_from(n).ok().map(|s| (ir::RackAt::Inserts, s));
-            let slot = self.slot(node, place)?;
-            if slot.is_some() {
-                self.fx_of.insert(node.id(), Fx::Instrument(n));
-            }
-            self.out.inserts.push(slot);
+        for &(aux, _) in &entries {
+            self.sends_of(aux, &entries, &send_buses)?;
         }
         Ok(())
     }
@@ -199,11 +296,14 @@ impl<L: Library> Translator<'_, '_, L> {
     }
 
     /// `owner`'s gain and pan on its last bus `end`, which scripts move.
+    /// Initially bypassed/muted layers and auxes stay alive in IR at `SILENT`
+    /// so runtime script unmute/unbypass (`BusVolume`) restores audio.
     fn strip(&mut self, owner: Node, end: usize) -> Result<(), String> {
         let (gain, pan) = (num(owner, "Gain", 1.0)?, num(owner, "Pan", 0.0)?);
+        let silent = flag(owner, "Bypass") || flag(owner, "Mute");
         self.bus_of.insert(owner.id(), end);
         if let Some(b) = self.out.buses.get_mut(end) {
-            b.volume_db = db(gain);
+            b.volume_db = if silent { SILENT } else { db(gain) };
             b.to_main = true;
             if !owner.has_tag_name("Layer") {
                 b.pan = pan.clamp(-1.0, 1.0) as f32;
@@ -213,14 +313,23 @@ impl<L: Library> Translator<'_, '_, L> {
     }
 
     /// `owner`'s inserts from bus `at` on; returns the bus they end on.
-    fn lay(&mut self, owner: Node, mut at: usize) -> Result<usize, String> {
+    fn lay(&mut self, owner: Node, at: usize) -> Result<usize, String> {
+        self.lay_with_bypass(owner, at, false)
+    }
+
+    fn lay_with_bypass(
+        &mut self,
+        owner: Node,
+        mut at: usize,
+        force_bypass: bool,
+    ) -> Result<usize, String> {
         for node in children(owner, "Inserts", "") {
-            if node.has_tag_name("DigitalEq") && !flag(node, "Bypass") {
-                self.routed_eq(node, at)?;
+            if node.has_tag_name("DigitalEq") {
+                self.routed_eq(node, at, force_bypass)?;
                 continue;
             }
             if node.has_tag_name("EffectRack") || node.has_tag_name("FeedbackMachine") {
-                at = self.lay_rack(node, at)?;
+                at = self.lay_rack(node, at, force_bypass)?;
                 continue;
             }
             let insert = self
@@ -230,7 +339,7 @@ impl<L: Library> Translator<'_, '_, L> {
                 .map(|b| u8::try_from(b.inserts.len()).map_err(|e| e.to_string()))
                 .transpose()?;
             let place = insert.and_then(|s| Some((bus_rack(at)?, s)));
-            let slot = self.slot(node, place)?;
+            let slot = self.slot_with_bypass(node, place, force_bypass)?;
             if let (Some(b), Some(insert)) = (self.out.buses.get_mut(at), insert) {
                 let present = slot.is_some();
                 b.inserts.push(slot);
@@ -244,19 +353,24 @@ impl<L: Library> Translator<'_, '_, L> {
         Ok(at)
     }
 
-    fn lay_rack(&mut self, node: Node, input: usize) -> Result<usize, String> {
-        let is_fb = node.has_tag_name("FeedbackMachine");
-        let wet = if is_fb {
-            self.feedback_machine(node)?
-        } else {
-            1.0
-        };
+    fn lay_chains(
+        &mut self,
+        node: Node,
+        input: usize,
+        bind_handles: bool,
+    ) -> Result<Vec<usize>, String> {
         let mut ends = Vec::new();
         for chain in children(node, "Chains", "AuxEffect") {
             let entry = self.push(chain);
             self.feed(input, entry, 1.0, false);
-            let end = self.lay(chain, entry)?;
-            self.bus_of.insert(chain.id(), end);
+            let end = if bind_handles {
+                self.lay(chain, entry)?
+            } else {
+                self.lay_unbound(chain, entry)?
+            };
+            if bind_handles {
+                self.bus_of.insert(chain.id(), end);
+            }
             let gain = if flag(chain, "Bypass") {
                 0.0
             } else {
@@ -274,6 +388,85 @@ impl<L: Library> Translator<'_, '_, L> {
                 )));
             }
             ends.push(end);
+        }
+        Ok(ends)
+    }
+
+    /// Materialises a chain's inserts onto bus `at` without overwriting script handles
+    /// (used for unrolled FeedbackMachine feedback passes).
+    fn lay_unbound(&mut self, owner: Node, mut at: usize) -> Result<usize, String> {
+        for node in children(owner, "Inserts", "") {
+            if node.has_tag_name("DigitalEq") {
+                let bands = digital_eq(node, !self.script_words.is_empty(), &mut self.notes)?;
+                if let Some(b) = self.out.buses.get_mut(at) {
+                    b.inserts.extend(bands.effects.into_iter().map(Some));
+                }
+                continue;
+            }
+            if node.has_tag_name("EffectRack") || node.has_tag_name("FeedbackMachine") {
+                at = self.lay_rack(node, at, false)?;
+                continue;
+            }
+            let bypass = flag(node, "Bypass");
+            let slot = self.built(node)?.map(|e| ir::Effect { bypass, ..e });
+            if let Some(b) = self.out.buses.get_mut(at) {
+                b.inserts.push(slot);
+            }
+        }
+        Ok(at)
+    }
+
+    fn lay_rack(&mut self, node: Node, input: usize, force_bypass: bool) -> Result<usize, String> {
+        let is_fb = node.has_tag_name("FeedbackMachine");
+        let fb_spec = if is_fb {
+            Some(self.feedback_machine(node)?)
+        } else {
+            None
+        };
+        let wet = fb_spec.as_ref().map_or(1.0, |s| s.mix);
+        let stage0 = self.lay_chains(node, input, true)?;
+        let mut ends = Vec::new();
+        if let Some(spec) = fb_spec {
+            if stage0.is_empty() {
+                if let Some(delay_eff) = spec.delay {
+                    let fb_bus = self.push(node);
+                    self.feed(input, fb_bus, 1.0, false);
+                    if let Some(b) = self.out.buses.get_mut(fb_bus) {
+                        b.inserts.push(Some(delay_eff));
+                    }
+                    ends.push(fb_bus);
+                }
+            } else if spec.feedback.abs() > 1e-6 {
+                // Wire child chains INSIDE the feedback loop by unrolling 3 loop
+                // passes (`C(x) + C(fb·D(C(x))) + C(fb·D(C(fb·D(C(x)))))`) followed
+                // by a decaying feedback tail through `C`, keeping the bus graph a
+                // valid forward DAG (`to > from`).
+                ends.extend(stage0.iter().copied());
+                let delay_ms = spec.delay_ms.max(0.1);
+                let fb = f64::from(spec.feedback);
+                let mut prev = stage0;
+                for pass in 0..3 {
+                    let tap_bus = self.push(node);
+                    for &src in &prev {
+                        self.feed(src, tap_bus, fb, true);
+                    }
+                    let mut d = models::DELAY_BASE;
+                    d.time = ir::DelayTime::Ms(delay_ms);
+                    let tail_fb = if pass == 2 { spec.feedback } else { 0.0 };
+                    d.feedback = [[tail_fb, 0.0], [0.0, tail_fb]];
+                    if let Some(b) = self.out.buses.get_mut(tap_bus) {
+                        b.inserts
+                            .push(Some(effect(ir::EffectKind::Delay(d), 1.0, 0.0)));
+                    }
+                    prev = self.lay_chains(node, tap_bus, false)?;
+                    ends.extend(prev.iter().copied());
+                }
+            } else {
+                // Feedback == 0: direct wet chain pass only (zero feedback return).
+                ends.extend(stage0);
+            }
+        } else {
+            ends.extend(stage0);
         }
         let wet_bus = if is_fb && self.script_words.contains("Mix") {
             let chains = self.rack_share(node, wet);
@@ -300,7 +493,7 @@ impl<L: Library> Translator<'_, '_, L> {
         let out = self.push(node);
         self.feed(wet_bus, out, 1.0, true);
         self.feed(dry_bus, out, 1.0, true);
-        let bypassed = flag(node, "Bypass");
+        let bypassed = force_bypass || flag(node, "Bypass");
         self.set_bus_db(wet_bus, if bypassed { SILENT } else { 0.0 });
         self.set_bus_db(dry_bus, if bypassed { 0.0 } else { SILENT });
         self.bus_of.insert(node.id(), wet_bus);
@@ -309,8 +502,14 @@ impl<L: Library> Translator<'_, '_, L> {
     }
 
     /// A DigitalEq on bus `at` (one slot per four bands), with GainScale routes.
-    fn routed_eq(&mut self, node: Node, at: usize) -> Result<(), String> {
-        let bands = digital_eq(node, &mut self.notes)?;
+    fn routed_eq(&mut self, node: Node, at: usize, force_bypass: bool) -> Result<(), String> {
+        let keep_disabled = !self.script_words.is_empty();
+        let mut bands = digital_eq(node, keep_disabled, &mut self.notes)?;
+        if force_bypass {
+            for effect in &mut bands.effects {
+                effect.bypass = true;
+            }
+        }
         let program = self.program;
         let Some(b) = self.out.buses.get_mut(at) else {
             return Ok(());
@@ -318,6 +517,8 @@ impl<L: Library> Translator<'_, '_, L> {
         let insert = u8::try_from(b.inserts.len()).map_err(|e| e.to_string())?;
         u8::try_from(b.inserts.len() + bands.effects.len() - 1).map_err(|e| e.to_string())?;
         b.inserts.extend(bands.effects.iter().cloned().map(Some));
+        self.fx_of
+            .insert(node.id(), Fx::Bus(at, usize::from(insert)));
         for c in gain_scale(program, node, &bands, insert, b) {
             self.carried.insert(c.id());
         }
@@ -350,27 +551,50 @@ impl<L: Library> Translator<'_, '_, L> {
                 bus: to,
                 level: level as f32,
                 post_fader,
+                ..ir::BusSend::DEFAULT
             });
         }
     }
 
-    /// A layer's active sends to active auxes, from its fader bus.
-    fn sends_of(&mut self, layer: Node, auxes: &[(Node, usize)]) -> Result<(), String> {
-        let Some(&from) = self.bus_of.get(&layer.id()) else {
+    /// A layer's or aux's sends to auxes, from its fader bus (keeping bypassed
+    /// sends at level 0 and wiring sends to initially-bypassed auxes).
+    /// When scripted, routes through a dedicated intermediate send-fader bus
+    /// registered in `bus_of` so `sends[i]:setParameter("Gain"|"Bypass", ...)`
+    /// controls the send live via `Action::BusVolume`.
+    fn sends_of(
+        &mut self,
+        owner: Node,
+        auxes: &[(Node, usize)],
+        send_buses: &std::collections::HashMap<roxmltree::NodeId, usize>,
+    ) -> Result<(), String> {
+        let Some(&from) = self.bus_of.get(&owner.id()) else {
             return Ok(());
         };
-        for send in children(layer, "BusRouters", "BusRouter").filter(|n| !flag(*n, "Bypass")) {
+        for send in children(owner, "BusRouters", "BusRouter") {
             let target = send
                 .attribute("Destination")
                 .and_then(|d| d.rsplit('/').next())
                 .unwrap_or_default();
             if let Some(&(_, to)) = auxes
                 .iter()
-                .find(|(n, _)| n.attribute("Name") == Some(target) && !flag(*n, "Bypass"))
+                .find(|(n, to)| n.attribute("Name") == Some(target) && *to > from)
             {
                 let (level, factors) = self.send_level(send, from)?;
-                self.feed(from, to, level, !flag(send, "PreFader"));
-                self.move_send(from, factors);
+                let bypassed = flag(send, "Bypass");
+                let level = if bypassed { 0.0 } else { level };
+                if let Some(&sb) = send_buses
+                    .get(&send.id())
+                    .filter(|&&sb| sb > from && to > sb)
+                {
+                    self.feed(from, sb, 1.0, !flag(send, "PreFader"));
+                    self.move_send(from, factors);
+                    self.set_bus_db(sb, if bypassed { SILENT } else { db(level) });
+                    self.feed(sb, to, 1.0, true);
+                    self.bus_of.insert(send.id(), sb);
+                } else {
+                    self.feed(from, to, level, !flag(send, "PreFader"));
+                    self.move_send(from, factors);
+                }
             }
         }
         Ok(())
@@ -440,7 +664,16 @@ impl<L: Library> Translator<'_, '_, L> {
         node: Node,
         place: Option<(ir::RackAt, u8)>,
     ) -> Result<Option<ir::Effect>, String> {
-        let bypass = flag(node, "Bypass");
+        self.slot_with_bypass(node, place, false)
+    }
+
+    fn slot_with_bypass(
+        &mut self,
+        node: Node,
+        place: Option<(ir::RackAt, u8)>,
+        force_bypass: bool,
+    ) -> Result<Option<ir::Effect>, String> {
+        let bypass = force_bypass || flag(node, "Bypass");
         let built = self.built(node)?.map(|e| ir::Effect { bypass, ..e });
         if built.is_some()
             && let Some(set) = self.knobs(node, 0, place)
@@ -451,7 +684,7 @@ impl<L: Library> Translator<'_, '_, L> {
     }
 
     /// Registers a slot's [`ir::KnobModel`] and returns its shared attribute map for Lua.
-    fn knobs(
+    pub(super) fn knobs(
         &mut self,
         node: Node,
         eq_chunk: usize,
@@ -461,10 +694,30 @@ impl<L: Library> Translator<'_, '_, L> {
             return None;
         }
         let (rack, slot) = place?;
-        let (model, all_attrs) = models::decode_model(node, eq_chunk)?;
+        let (model, all_attrs) = models::decode_model(node, eq_chunk, true)?;
         let out: KnobMap = all_attrs
             .into_iter()
-            .filter(|(name, _)| self.script_words.contains(name) && name != "Bypass")
+            .filter(|(name, _)| {
+                if name == "Bypass" {
+                    return false;
+                }
+                if self.script_words.contains(name) {
+                    return true;
+                }
+                // Match dynamically indexed Lua parameter names like `"Enabled"..i`
+                // (`Enabled1` -> `Enabled`) and `"Gain_"..i.."_"..j` (`Gain_1_1` -> `Gain_`).
+                let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
+                if !stem.is_empty() && stem != name && self.script_words.contains(stem) {
+                    return true;
+                }
+                if let Some((prefix, _)) = name.split_once('_')
+                    && (self.script_words.contains(prefix)
+                        || self.script_words.contains(&format!("{prefix}_")))
+                {
+                    return true;
+                }
+                false
+            })
             .collect();
         if out.is_empty() {
             return None;
@@ -489,27 +742,27 @@ impl<L: Library> Translator<'_, '_, L> {
                 0.0,
             )),
             "DigitalEq" => {
-                let bands = digital_eq(node, &mut self.notes)?;
+                let bands = digital_eq(node, !self.script_words.is_empty(), &mut self.notes)?;
                 if bands.effects.len() > 1 {
                     self.notes
                         .add(ir::Impact::Audible, "DigitalEq band past the fourth", "");
                 }
                 bands.effects.into_iter().next()
             }
-            "TrackDelay" => {
-                if num(node, "DelayTime", 0.0)? != 0.0 {
-                    self.notes.add(ir::Impact::Audible, "TrackDelay time", "");
-                }
-                None
-            }
-            "GainMatrix" => Some(matrix(node, &mut self.notes)?),
+            "TrackDelay" | "GainMatrix" => models::UviModule::load(node, &mut self.notes)?,
             "Convolver" | "SampledReverb" => {
                 let raw = node.has_tag_name("SampledReverb") && !flag(node, "NormalizePower");
                 let wet = num(node, "Wet", 1.0)? as f32 * if raw { RAW_WET } else { 1.0 };
                 let dry = num(node, "Dry", 0.0)? as f32;
-                Some(match self.impulse(node)? {
-                    Some(impulse) => effect(ir::EffectKind::Convolution { impulse }, wet, dry),
-                    None => effect(ir::EffectKind::OtherWet, 1.0, dry),
+                let empty_bypassed = flag(node, "Bypass")
+                    && node.attribute("SamplePath").unwrap_or_default().is_empty();
+                Some(if empty_bypassed {
+                    effect(ir::EffectKind::OtherWet, 1.0, dry)
+                } else {
+                    match self.impulse(node)? {
+                        Some(impulse) => effect(ir::EffectKind::Convolution { impulse }, wet, dry),
+                        None => effect(ir::EffectKind::OtherWet, 1.0, dry),
+                    }
                 })
             }
             tag => {
@@ -520,8 +773,17 @@ impl<L: Library> Translator<'_, '_, L> {
                 } else if let Some(e) = models::UviModule::load(node, &mut self.notes)? {
                     Some(e)
                 } else if tag == "FeedbackMachine" {
-                    let dry = 1.0 - num(node, "Mix", 1.0)?.clamp(0.0, 1.0) as f32;
-                    Some(effect(ir::EffectKind::OtherWet, 1.0, dry))
+                    let spec = self.feedback_machine(node)?;
+                    let wet = spec.mix as f32;
+                    let dry = (1.0 - spec.mix) as f32;
+                    match spec.delay {
+                        Some(mut delay) => {
+                            delay.output = wet;
+                            delay.dry = dry;
+                            Some(delay)
+                        }
+                        None => Some(effect(ir::EffectKind::OtherWet, 1.0, dry)),
+                    }
                 } else {
                     None
                 }
@@ -544,22 +806,26 @@ impl<L: Library> Translator<'_, '_, L> {
             }
         };
         let reverb = node.has_tag_name("SampledReverb");
-        if reverb {
-            for name in ["DampingLow", "DampingHigh"] {
-                if num(node, name, 0.0)? != 0.0 {
-                    self.notes
-                        .add(ir::Impact::Audible, &format!("sampled reverb {name}"), path);
+        let (time, width, predelay_ms, cuts) = if reverb {
+            let damp_lo = num(node, "DampingLow", 0.0)?.clamp(0.0, 1.0) as f32;
+            let damp_hi = num(node, "DampingHigh", 0.0)?.clamp(0.0, 1.0) as f32;
+            let cuts = (damp_lo > 0.0 || damp_hi > 0.0).then(|| {
+                let lo_hz = 20.0 * 100.0_f32.powf(damp_lo);
+                let hi_hz = 20_000.0 * 0.025_f32.powf(damp_hi);
+                ir::ImpulseCuts {
+                    early: [20.0, 20_000.0],
+                    late: [lo_hz.clamp(20.0, 2000.0), hi_hz.clamp(500.0, 20_000.0)],
+                    crossover: None,
                 }
-            }
-        }
-        let (time, width, predelay_ms) = if reverb {
+            });
             (
                 num(node, "Time", 1.0)?.clamp(0.0, 1.0) as f32,
                 num(node, "Width", 0.0)?.clamp(-1.0, 1.0) as f32,
                 num(node, "PreDelay", 0.0)?.max(0.0) as f32,
+                cuts,
             )
         } else {
-            (1.0, 0.0, 0.0)
+            (1.0, 0.0, 0.0, None)
         };
         let stereo = sample.channels >= 2;
         let sample = self.sample_index(sample);
@@ -568,12 +834,14 @@ impl<L: Library> Translator<'_, '_, L> {
             reverse: false,
             normalize: flag(node, "NormalizePower").then_some(POWER),
             predelay_ms,
-            cuts: None,
+            cuts,
             envelope: None,
             mix: (width != 0.0 && stereo).then(|| widen(width)),
             size: [1.0, 1.0],
             length: time,
             window_whole: flag(node, "UseWindowAtOriginalSize"),
+            rate_divisor: 1.0,
+            er_lr_boundary: None,
         });
         Ok(u16::try_from(self.out.impulses.len() - 1).ok())
     }
@@ -678,26 +946,6 @@ fn widen(w: f32) -> [[f32; 2]; 2] {
 
 const SILENT: f32 = -200.0;
 
-fn matrix(node: Node, notes: &mut Notes) -> Result<ir::Effect, String> {
-    let cell = |i: u8, j: u8| num(node, &format!("Gain_{i}_{j}"), f64::from(u8::from(i == j)));
-    for i in 3..=12 {
-        if cell(i, 1)? != 0.0 || cell(i, 2)? != 0.0 {
-            notes.add(
-                ir::Impact::Audible,
-                "GainMatrix channel past the second",
-                "",
-            );
-            break;
-        }
-    }
-    let [ll, lr, rl, rr] = [(1, 1), (2, 1), (1, 2), (2, 2)].map(|(i, j)| cell(i, j));
-    Ok(effect(
-        ir::EffectKind::Matrix([[ll? as f32, lr? as f32], [rl? as f32, rr? as f32]]),
-        1.0,
-        0.0,
-    ))
-}
-
 fn bus(name: &str) -> ir::Bus {
     ir::Bus {
         to_main: false,
@@ -753,6 +1001,8 @@ fn zones_per_note(node: Node) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    use kontra_format::Notes;
+
     use super::*;
 
     #[test]
@@ -817,7 +1067,7 @@ mod tests {
     fn eval_attr(xml: &str, name: &str, value: f32) -> ir::Effect {
         let doc = roxmltree::Document::parse(xml).unwrap();
         let node = doc.root_element();
-        let (model, attrs) = models::decode_model(node, 0).unwrap();
+        let (model, attrs) = models::decode_model(node, 0, true).unwrap();
         let idx = attrs
             .iter()
             .find(|(n, _)| n == name)
@@ -849,7 +1099,7 @@ mod tests {
         let doc = roxmltree::Document::parse(xml).unwrap();
         let node = doc.root_element();
         let built = models::load_one(node, &mut Notes::default()).unwrap();
-        let (model, _) = models::decode_model(node, 0).unwrap();
+        let (model, _) = models::decode_model(node, 0, true).unwrap();
         let from_model = model.build_effect(&model.saved, &built).unwrap();
         assert_eq!(from_model, built);
     }
@@ -860,7 +1110,7 @@ mod tests {
         let doc = roxmltree::Document::parse(xml).unwrap();
         let node = doc.root_element();
         let loaded = models::load_one(node, &mut Notes::default()).unwrap();
-        let (model, attrs) = models::decode_model(node, 0).unwrap();
+        let (model, attrs) = models::decode_model(node, 0, true).unwrap();
         assert_eq!(model.build_effect(&model.saved, &loaded).unwrap(), loaded);
         let idx = |n: &str| usize::from(attrs.iter().find(|(k, _)| k == n).unwrap().1);
         let mut p = model.saved.to_vec();
@@ -877,7 +1127,7 @@ mod tests {
         let sv_xml = r#"<SparkVerb RoomSize="20" DecayTime="2" Mix="0.5" MixMode="1" PreDelay="10" Rolloff="8000" Width="0.8"/>"#;
         let sv_doc = roxmltree::Document::parse(sv_xml).unwrap();
         let sv_built = models::load_one(sv_doc.root_element(), &mut Notes::default()).unwrap();
-        let (sv_model, _) = models::decode_model(sv_doc.root_element(), 0).unwrap();
+        let (sv_model, _) = models::decode_model(sv_doc.root_element(), 0, true).unwrap();
         assert_eq!(
             sv_model.build_effect(&sv_model.saved, &sv_built).unwrap(),
             sv_built
@@ -891,7 +1141,7 @@ mod tests {
         let mx_xml = r#"<Maximizer Threshold="-6" Ceiling="-0.1" SlewRate="20"/>"#;
         let mx_doc = roxmltree::Document::parse(mx_xml).unwrap();
         let mx_built = models::load_one(mx_doc.root_element(), &mut Notes::default()).unwrap();
-        let (mx_model, _) = models::decode_model(mx_doc.root_element(), 0).unwrap();
+        let (mx_model, _) = models::decode_model(mx_doc.root_element(), 0, true).unwrap();
         assert_eq!(
             mx_model.build_effect(&mx_model.saved, &mx_built).unwrap(),
             mx_built
@@ -908,13 +1158,13 @@ mod tests {
         ] {
             let doc = roxmltree::Document::parse(xml).unwrap();
             let node = doc.root_element();
-            let (m, _) = models::decode_model(node, 0).unwrap();
+            let (m, _) = models::decode_model(node, 0, true).unwrap();
             let built = m
                 .build_effect(&m.saved, &effect(ir::EffectKind::Other, 1.0, 0.0))
                 .unwrap();
             let expected = match node.tag_name().name() {
                 "XpanderFilter" => crate::program::filters::effect(node, 0),
-                "DigitalEq" => digital_eq(node, &mut Notes::default())
+                "DigitalEq" => digital_eq(node, true, &mut Notes::default())
                     .unwrap()
                     .effects
                     .into_iter()

@@ -4,8 +4,19 @@
 
 use std::collections::HashMap;
 
-use kontra_vm::{Text, WidgetLook};
+use kontra_vm::{PageGeom, Text, WidgetGeom, WidgetLook};
 use mlua::{Lua, LuaString, Table, Value};
+
+/// Monotonic UI dirty counters read in O(1) without scanning widgets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UiRevisions {
+    /// Increments on any widget or page visual/value mutation.
+    pub rev: u64,
+    /// Increments on widget geometry, z-order, viewport, range, colour, or image-role mutations.
+    pub geom_rev: u64,
+    /// Increments on page size, background, performance flag, or widget creation.
+    pub page_rev: u64,
+}
 
 /// The page a script built: its size, picture and colour, and its widgets
 /// in the order it made them (a widget's index names it to the engine).
@@ -17,8 +28,12 @@ pub struct Ui {
     pub height: f64,
     /// A picture path relative to the script's folder.
     pub background: Option<String>,
-    /// `RRGGBB` or `AARRGGBB` hex.
+    /// `RRGGBB`, `AARRGGBB`, `0x...`, or named colour.
     pub colour: Option<String>,
+    /// Script folder inside the bank (from `__dir.lua`), for resolving relative asset paths.
+    pub script_dir: Option<String>,
+    /// Dirty counters at snapshot time.
+    pub revisions: UiRevisions,
     pub widgets: Vec<Widget>,
 }
 
@@ -62,7 +77,17 @@ pub struct Widget {
     pub handle: Option<String>,
     /// A strip of value frames, and how many.
     pub strip: Option<(String, u32)>,
-    /// Hex colours by field: background, text, fill.
+    /// True when the strip frames run horizontally left-to-right.
+    pub strip_horizontal: bool,
+    /// SVG asset path (`SVG{path, ...}`).
+    pub svg: Option<String>,
+    /// Explicit z-order (`z`, `zOrder`, `toFront`, `toBack`).
+    pub z: i32,
+    /// Viewport scroll offset (`Viewport:setViewPosition(x, y)`).
+    pub viewport: Option<[i32; 2]>,
+    /// Monotonic UI dirty revision when this widget last changed.
+    pub revision: u64,
+    /// Colours by field: background, text, fill.
     pub colours: [Option<String>; 3],
     pub cells: Vec<f64>,
     pub slider_colour: Option<String>,
@@ -79,7 +104,7 @@ pub struct Widget {
 }
 
 /// The fields [`Widget`] reads by name; the rest are its `props`.
-const HANDLED: [&str; 40] = [
+const HANDLED: [&str; 44] = [
     "kind",
     "name",
     "x",
@@ -109,6 +134,10 @@ const HANDLED: [&str; 40] = [
     "handleImage",
     "stripImage",
     "stripSteps",
+    "stripHorizontal",
+    "svg",
+    "z",
+    "zOrder",
     "backgroundColour",
     "textColour",
     "fillColour",
@@ -202,12 +231,46 @@ pub(crate) fn read(lua: &Lua) -> Ui {
                     _ => None,
                 })
                 .collect();
+            if let Some(scope) = text(w, "__meter_scope") {
+                props.push(("meterScope".into(), scope));
+            }
+            if let Some(ord) = num(w, "__meter_ordinal") {
+                props.push(("meterOrdinal".into(), ord.to_string()));
+            }
+            if let Some(slot) = num(w, "__osc_slot") {
+                props.push(("oscSlot".into(), slot.to_string()));
+            }
+            for (internal, public) in [
+                ("__backgroundColourOn", "backgroundColourOn"),
+                ("__backgroundColourOff", "backgroundColourOff"),
+                ("__textColourOn", "textColourOn"),
+                ("__textColourOff", "textColourOff"),
+                ("__displayText", "displayText"),
+            ] {
+                if let Some(val) = text(w, internal) {
+                    props.push((public.into(), val));
+                }
+            }
             props.sort();
+            let t2 = |a: &str, b: &str| text(w, a).or_else(|| text(w, b));
+            let n2 = |a: &str, b: &str| num(w, a).or_else(|| num(w, b));
+            let f2 = |a: &str, b: &str, or: bool| match w.raw_get::<Value>(a) {
+                Ok(Value::Boolean(v)) => v,
+                _ => flag(w, b, or),
+            };
             Widget {
                 props,
                 parent,
-                rect: ["x", "y", "width", "height"].map(|k| num(w, k).unwrap_or(0.)),
-                sized: [flag(w, "width_set", false), flag(w, "height_set", false)],
+                rect: [
+                    n2("__x", "x").unwrap_or(0.),
+                    n2("__y", "y").unwrap_or(0.),
+                    n2("__width", "width").unwrap_or(0.),
+                    n2("__height", "height").unwrap_or(0.),
+                ],
+                sized: [
+                    f2("__width_set", "width_set", false),
+                    f2("__height_set", "height_set", false),
+                ],
                 value: num(w, "__value").unwrap_or(0.),
                 min: num(w, "min").unwrap_or(0.),
                 max: num(w, "max").unwrap_or(1.),
@@ -218,26 +281,42 @@ pub(crate) fn read(lua: &Lua) -> Ui {
                     .raw_get::<Table>("items")
                     .map(|t| t.sequence_values::<String>().flatten().collect())
                     .unwrap_or_default(),
-                text: text(w, "text")
+                text: t2("__text", "text")
                     .filter(|t| !t.is_empty())
                     .or_else(|| text(w, "displayName"))
                     .unwrap_or_default(),
                 tooltip: text(w, "tooltip").unwrap_or_default(),
                 unit: unit_symbol(text(w, "unit")),
-                visible: flag(w, "visible", true),
-                enabled: flag(w, "enabled", true),
-                alpha: num(w, "alpha").unwrap_or(1.),
+                visible: f2("__visible", "visible", true),
+                enabled: f2("__enabled", "enabled", true),
+                alpha: n2("__alpha", "alpha").unwrap_or(1.),
                 persistent: flag(w, "persistent", true),
-                image: text(w, "image"),
-                normal: text(w, "normalImage"),
-                pressed: text(w, "pressedImage"),
-                over: text(w, "overImage"),
-                over_pressed: text(w, "overPressedImage"),
-                background: text(w, "backgroundImage"),
-                handle: text(w, "handleImage"),
-                strip: text(w, "stripImage")
-                    .map(|p| (p, num(w, "stripSteps").map_or(1, |n| n.max(1.) as u32))),
-                colours: ["backgroundColour", "textColour", "fillColour"].map(|k| text(w, k)),
+                image: t2("__image", "image"),
+                normal: t2("__normalImage", "normalImage"),
+                pressed: t2("__pressedImage", "pressedImage"),
+                over: t2("__overImage", "overImage"),
+                over_pressed: t2("__overPressedImage", "overPressedImage"),
+                background: t2("__backgroundImage", "backgroundImage"),
+                handle: t2("__handleImage", "handleImage"),
+                strip: t2("__stripImage", "stripImage").map(|p| {
+                    (
+                        p,
+                        n2("__stripSteps", "stripSteps").map_or(1, |n| n.max(1.) as u32),
+                    )
+                }),
+                strip_horizontal: f2("__stripHorizontal", "stripHorizontal", false),
+                svg: t2("__svg", "svg"),
+                z: n2("__z", "z").map_or(0, |z| z.round() as i32),
+                viewport: match (num(w, "viewX"), num(w, "viewY")) {
+                    (Some(x), Some(y)) => Some([x.round() as i32, y.round() as i32]),
+                    _ => None,
+                },
+                revision: num(w, "__rev").map_or(0, |r| r.max(0.) as u64),
+                colours: [
+                    t2("__backgroundColour", "backgroundColour"),
+                    t2("__textColour", "textColour"),
+                    t2("__fillColour", "fillColour"),
+                ],
                 cells: w
                     .raw_get::<Table>("values")
                     .map(|t| {
@@ -247,7 +326,7 @@ pub(crate) fn read(lua: &Lua) -> Ui {
                             .collect()
                     })
                     .unwrap_or_default(),
-                slider_colour: text(w, "sliderColour"),
+                slider_colour: t2("__sliderColour", "sliderColour"),
                 inner_edge: match w.raw_get::<Value>("drawInnerEdge") {
                     Ok(Value::Boolean(b)) => Some(b),
                     _ => None,
@@ -267,6 +346,12 @@ pub(crate) fn read(lua: &Lua) -> Ui {
         height: num(&root, "height").unwrap_or(480.),
         background: text(&root, "background"),
         colour: text(&root, "colour"),
+        script_dir: text(&root, "script_dir").filter(|d| !d.is_empty()),
+        revisions: UiRevisions {
+            rev: num(&root, "__rev").map_or(0, |r| r.max(0.) as u64),
+            geom_rev: num(&root, "__geom_rev").map_or(0, |r| r.max(0.) as u64),
+            page_rev: num(&root, "__page_rev").map_or(0, |r| r.max(0.) as u64),
+        },
         widgets,
     }
 }
@@ -276,18 +361,17 @@ macro_rules! lua_keys {
         /// What a machine keeps to read its widgets without allocating: the list
         /// and the field names, made once.
         pub(crate) struct Reads {
+            ui: Table,
             widgets: Table,
             $($field: LuaString,)+
         }
 
         impl Reads {
             pub(crate) fn new(lua: &Lua) -> Option<Self> {
-                let widgets = lua
-                    .globals()
-                    .raw_get::<Table>("__ui")
-                    .and_then(|ui| ui.raw_get::<Table>("widgets"))
-                    .ok()?;
+                let ui = lua.globals().raw_get::<Table>("__ui").ok()?;
+                let widgets = ui.raw_get::<Table>("widgets").ok()?;
                 Some(Self {
+                    ui,
                     widgets,
                     $($field: lua.create_string($lit).ok()?,)+
                 })
@@ -298,15 +382,29 @@ macro_rules! lua_keys {
 
 lua_keys! {
     value: "__value",
-    visible: "visible",
-    enabled: "enabled",
-    text: "text",
+    visible: "__visible",
+    enabled: "__enabled",
+    text: "__text",
     values: "values",
     items: "items",
     revision: "__items_revision",
-    alpha: "alpha",
-    display: "displayText",
-    image: "image",
+    alpha: "__alpha",
+    display: "__displayText",
+    image: "__image",
+    rev: "__rev",
+    geom_rev: "__geom_rev",
+    page_rev: "__page_rev",
+    x: "__x",
+    y: "__y",
+    width: "__width",
+    height: "__height",
+    width_set: "__width_set",
+    height_set: "__height_set",
+    z: "__z",
+    view_x: "viewX",
+    view_y: "viewY",
+    page_w: "width",
+    page_h: "height",
 }
 
 fn write_text(s: LuaString, out: &mut Text, reject_cut: bool) -> bool {
@@ -334,6 +432,32 @@ impl Reads {
         self.widgets.raw_get::<Table>(i64::from(n) + 1).ok()
     }
 
+    /// Monotonic dirty counters for the entire UI (O(1), allocation-free).
+    pub(crate) fn revisions(&self) -> UiRevisions {
+        let rev = |k: &LuaString| {
+            self.ui
+                .raw_get::<Value>(k)
+                .ok()
+                .as_ref()
+                .and_then(number)
+                .map_or(0, |r| r.max(0.) as u64)
+        };
+        UiRevisions {
+            rev: rev(&self.rev),
+            geom_rev: rev(&self.geom_rev),
+            page_rev: rev(&self.page_rev),
+        }
+    }
+
+    /// Monotonic revision at which widget `n` was last modified (O(1), allocation-free).
+    pub(crate) fn widget_revision(&self, n: u32) -> u64 {
+        self.table(n)
+            .and_then(|w| w.raw_get::<Value>(&self.rev).ok())
+            .as_ref()
+            .and_then(number)
+            .map_or(0, |r| r.max(0.) as u64)
+    }
+
     /// Widget `n` (from 0) as it stands.
     pub(crate) fn widget(&self, n: u32) -> Option<WidgetLook> {
         let w = self.table(n)?;
@@ -345,6 +469,35 @@ impl Reads {
             enabled: flag(&self.enabled),
             items: num(&self.revision).map_or(0, |r| r as u32),
             alpha: num(&self.alpha).map_or(1., |a| a.clamp(0., 1.) as f32),
+        })
+    }
+
+    /// Widget `n`'s runtime geometry, z-order, and scroll viewport (allocation-free).
+    pub(crate) fn widget_geom(&self, n: u32) -> Option<WidgetGeom> {
+        let w = self.table(n)?;
+        let num = |k: &LuaString| w.raw_get::<Value>(k).ok().as_ref().and_then(number);
+        let flag = |k: &LuaString| matches!(w.raw_get::<Value>(k), Ok(Value::Boolean(true)));
+        let viewport = match (num(&self.view_x), num(&self.view_y)) {
+            (Some(vx), Some(vy)) => Some([vx.round() as i32, vy.round() as i32]),
+            _ => None,
+        };
+        Some(WidgetGeom {
+            x: num(&self.x).unwrap_or(0.),
+            y: num(&self.y).unwrap_or(0.),
+            width: num(&self.width).unwrap_or(0.),
+            height: num(&self.height).unwrap_or(0.),
+            sized: [flag(&self.width_set), flag(&self.height_set)],
+            z: num(&self.z).map_or(0, |z| z.round() as i32),
+            viewport,
+        })
+    }
+
+    /// Runtime page dimensions from `__ui` (allocation-free).
+    pub(crate) fn page_geom(&self) -> Option<PageGeom> {
+        let num = |k: &LuaString| self.ui.raw_get::<Value>(k).ok().as_ref().and_then(number);
+        Some(PageGeom {
+            width: num(&self.page_w)?,
+            height: num(&self.page_h)?,
         })
     }
 
@@ -562,5 +715,142 @@ mod tests {
         let again = std::str::from_utf8(&room[..len]).unwrap();
         assert!(again.contains(r#"["level"]=3"#), "{state} then {again}");
         assert!(again.contains(r#""a \"b\"""#), "{again}");
+    }
+
+    #[test]
+    fn constructor_scalar_xywh_and_post_init_width_height_mark_sized() {
+        let compiled = compile(
+            r#"
+            local a = Knob{"A", 0.5, 0, 1, x = 12, y = 34, width = 56, height = 78}
+            local b = Knob{"B", 0.5, 0, 1, w = 44, h = 22, pos = {7, 9}}
+            local c = Knob{"C", 0.5, 0, 1}
+            c.x = 100
+            c.y = 200
+            c.width = 90
+            c.height = 45
+            local d = Panel{"D", x = 5, y = 6}
+            d.w = 300
+            d.h = 150
+        "#,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let w = &compiled.ui.widgets;
+        assert_eq!(w[0].rect, [12., 34., 56., 78.]);
+        assert_eq!(w[0].sized, [true, true]);
+        assert_eq!(w[1].rect, [7., 9., 44., 22.]);
+        assert_eq!(w[1].sized, [true, true]);
+        assert_eq!(w[2].rect, [100., 200., 90., 45.]);
+        assert_eq!(w[2].sized, [true, true]);
+        assert_eq!(w[3].rect, [5., 6., 300., 150.]);
+        assert_eq!(w[3].sized, [true, true]);
+    }
+
+    #[test]
+    fn table_size_table_assignment_and_cell_resize_do_not_collide() {
+        let compiled = compile(
+            r#"
+            local t = Table{"T", 4, 0.25, 0, 1, false, size = {160, 48}, pos = {10, 20}}
+            t.size = {200, 60}
+            t.length = 6
+        "#,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let t = &compiled.ui.widgets[0];
+        assert_eq!(t.rect, [10., 20., 200., 60.]);
+        assert_eq!(t.sized, [true, true]);
+        assert_eq!(t.cells.len(), 6);
+    }
+
+    #[test]
+    fn widget_method_setters_z_order_horizontal_strip_and_viewport() {
+        let compiled = compile(
+            r#"
+            local k = Knob{"K", 0.5, 0, 1}
+            k:setBounds(11, 22, 33, 44)
+            k:setStripImage("../art/strip.png", 16, true)
+            k:toFront()
+            local b = Button{"B"}
+            b:setPosition(50, 60)
+            b:setSize(70, 24)
+            b:setVisible(false)
+            b:setEnabled(false)
+            b:setAlpha(0.5)
+            b:setText("Go")
+            b:setNormalImage("off.png")
+            b:setPressedImage("on.png")
+            b:toBack()
+            local vp = Viewport{"VP", bounds = {0, 0, 200, 100}}
+            vp:setViewPosition(15, 25)
+        "#,
+            &[(
+                "__dir.lua".into(),
+                r#"return "Presets/Bank/Scripts""#.into(),
+            )],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            compiled.ui.script_dir.as_deref(),
+            Some("Presets/Bank/Scripts")
+        );
+        let k = &compiled.ui.widgets[0];
+        assert_eq!(k.rect, [11., 22., 33., 44.]);
+        assert_eq!(k.sized, [true, true]);
+        assert_eq!(k.strip, Some(("../art/strip.png".into(), 16)));
+        assert!(k.strip_horizontal);
+        assert!(k.z > 0);
+        let b = &compiled.ui.widgets[1];
+        assert_eq!(b.rect, [50., 60., 70., 24.]);
+        assert_eq!((b.visible, b.enabled, b.alpha), (false, false, 0.5));
+        assert_eq!(b.text, "Go");
+        assert_eq!(b.normal.as_deref(), Some("off.png"));
+        assert_eq!(b.pressed.as_deref(), Some("on.png"));
+        assert!(b.z < 0);
+        assert_eq!(compiled.ui.widgets[2].viewport, Some([15, 25]));
+    }
+
+    #[test]
+    fn ui_revisions_stay_constant_on_noop_note_and_bump_only_on_visual_writes() {
+        use kontra_vm::Machine as _;
+        let compiled = compile(
+            r#"
+            local a = Knob{"A", 0.25, 0, 1, bounds = {0, 0, 40, 40}}
+            local b = Label{"B", text = "idle", bounds = {50, 0, 80, 20}}
+            local hits = 0
+            function onNote() hits = hits + 1 end
+            a.changed = function(self)
+                b:setPosition(self.value * 100, 10)
+                setSize(800, 500)
+            end
+        "#,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let mut m = compiled.build_lua_machine();
+        let rev0 = m.ui_revisions();
+        let b_rev0 = m.widget_revision(1);
+
+        // Non-visual onNote callback must NOT bump any UI revision.
+        let co = m.start(Callbacks::NOTE, 0).expect("note");
+        assert_eq!(m.run(co, &mut Quiet), Step::Done);
+        assert_eq!(m.ui_revisions(), rev0);
+        assert!(!m.widget_dirty_since(0, rev0.rev));
+        assert!(!m.widget_dirty_since(1, rev0.rev));
+
+        // Moving widget A runs changed -> moves B and resizes page -> bumps all revs.
+        m.stage_widget(0, 0.75, None);
+        let co = m.start(Callbacks::WIDGET, 0).expect("widget");
+        assert_eq!(m.run(co, &mut Quiet), Step::Done);
+        let rev1 = m.ui_revisions();
+        assert!(rev1.rev > rev0.rev);
+        assert!(rev1.geom_rev > rev0.geom_rev);
+        assert!(rev1.page_rev > rev0.page_rev);
+        assert!(m.widget_revision(1) > b_rev0);
+        assert!(m.widget_dirty_since(1, rev0.rev));
     }
 }

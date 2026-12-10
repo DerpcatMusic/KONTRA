@@ -7,11 +7,18 @@
 
 local init = __ui_init
 __ui_init = nil
+local mark_dirty = __mark_dirty
+__mark_dirty = nil
+local mark_page_dirty = __mark_page_dirty
+__mark_page_dirty = nil
 
 local function range(w)
 	w.setRange = function(self, min, max)
 		rawset(self, "min", tonumber(min) or self.min)
 		rawset(self, "max", tonumber(max) or self.max)
+		if mark_dirty then
+			mark_dirty(self, true)
+		end
 	end
 end
 
@@ -77,15 +84,47 @@ local watchers = setmetatable({}, { __mode = "k" })
 -- the value, as the prelude's parameter definitions have it.
 local function sync(w)
 	local target = rawget(w, "__target")
-	local value = target and target[1]:getParameter(target[2])
-	if type(value) == "boolean" then
-		value = value and 1 or 0
-	end
+	if not target then return end
+	local raw = target[1]:getParameter(target[2])
+	local is_bool = type(raw) == "boolean"
+	local value = is_bool and (raw and 1 or 0) or raw
 	if type(value) == "number" then
+		local was = rawget(w, "__value")
 		rawset(w, "__value", value)
+		if was ~= value and mark_dirty then
+			mark_dirty(w, false)
+		end
 		if rawget(w, "min") == nil then
-			rawset(w, "min", 0)
-			rawset(w, "max", math.max(1, value))
+			local lo, hi = 0, math.max(1, value)
+			local defs = target[1].parameterDefinitions
+			if type(defs) == "table" then
+				for _, d in ipairs(defs) do
+					if d.id == target[2] or d.name == target[2] then
+						lo = tonumber(d.min) or lo
+						hi = tonumber(d.max) or hi
+						if rawget(w, "default") == nil and d.default ~= nil then
+							rawset(w, "default", tonumber(d.default))
+						end
+						if rawget(w, "kind") == "ParamMenu" and #(rawget(w, "items") or {}) == 0 then
+							if type(d.items) == "table" and #d.items > 0 then
+								rawset(w, "items", d.items)
+							elseif is_bool then
+								rawset(w, "items", { "Off", "On" })
+							elseif hi > lo and hi - lo <= 32 and math.floor(lo) == lo and math.floor(hi) == hi then
+								local list = {}
+								for i = lo, hi do table.insert(list, tostring(i)) end
+								rawset(w, "items", list)
+							end
+						end
+						break
+					end
+				end
+			end
+			if rawget(w, "kind") == "ParamMenu" and #(rawget(w, "items") or {}) == 0 and is_bool then
+				rawset(w, "items", { "Off", "On" })
+			end
+			rawset(w, "min", lo)
+			rawset(w, "max", hi)
 		end
 	end
 end
@@ -128,9 +167,6 @@ for _, kind in ipairs({ "ParamKnob", "ParamSlider", "ParamOnOffButton", "ParamMe
 		end
 		if kind == "ParamOnOffButton" then
 			lottie(w, true)
-			w.setNormalImage = function(self, p) rawset(self, "normalImage", p) end
-			w.setPressedImage = function(self, p) rawset(self, "pressedImage", p) end
-			w.setOverImage = function(self, p) rawset(self, "overImage", p) end
 		end
 	end
 end
@@ -172,22 +208,50 @@ end
 init.WaveView = function(w)
 	w.bind = function(self, oscillator)
 		rawset(self, "__oscillator", oscillator)
+		if type(oscillator) == "userdata" or type(oscillator) == "table" then
+			rawset(self, "__osc_slot", oscillator.index or 1)
+		end
 	end
 end
 init.Viewport = function(w)
 	w.setViewPosition = function(self, x, y)
-		rawset(self, "viewX", x)
-		rawset(self, "viewY", y)
+		rawset(self, "viewX", tonumber(x) or 0)
+		rawset(self, "viewY", tonumber(y) or 0)
+		if mark_dirty then
+			mark_dirty(self, true)
+		end
 	end
 end
+local function elem_fields(el)
+	if type(el) == "userdata" then
+		local mt = getmetatable(el)
+		return mt and mt.__newindex
+	end
+	return el
+end
+
 init.AudioMeter = function(w, fields)
 	-- AudioMeter(name, element, isVertical, busId, useOutput)
-	rawset(w, "element", fields[2])
+	local el = fields[2]
+	rawset(w, "element", el)
 	rawset(w, "isVertical", fields[3] == true)
 	rawset(w, "busId", fields[4])
 	rawset(w, "useOutput", fields[5] == true)
-	w.setStripImage = function(self, image, steps)
-		self.stripImage, self.stripSteps = image, steps
+	local f = elem_fields(el)
+	if type(f) == "table" then
+		if el == Program then
+			rawset(w, "__meter_scope", "program")
+			rawset(w, "__meter_ordinal", 0)
+		elseif f.keygroups ~= nil then
+			rawset(w, "__meter_scope", "layer")
+			rawset(w, "__meter_ordinal", math.max(0, (f.index or 1) - 1))
+		elseif f.oscillators ~= nil then
+			rawset(w, "__meter_scope", "keygroup")
+			rawset(w, "__meter_ordinal", f.group or 0)
+		else
+			rawset(w, "__meter_scope", "oscillator")
+			rawset(w, "__meter_ordinal", math.max(0, (f.index or 1) - 1))
+		end
 	end
 	lottie(w, false)
 end
@@ -204,9 +268,15 @@ end
 -- The page's functions.
 function setHeight(h)
 	__ui.height = tonumber(h) or __ui.height
+	if mark_page_dirty then
+		mark_page_dirty()
+	end
 end
 -- A widget moved to a place on the automatic grid (1-based).
 function moveControl(w, column, row)
 	rawset(w, "gridColumn", column)
 	rawset(w, "gridRow", row)
+	if mark_dirty then
+		mark_dirty(w, true)
+	end
 end

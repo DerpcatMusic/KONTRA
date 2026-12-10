@@ -52,6 +52,7 @@ fn sequential_round_robin_cycles_and_mic_layers_agree() {
         output: 0,
         muted: false,
         solo: false,
+        solo_safe: false,
         enabled: true,
         mods: Vec::new(),
         blends: Vec::new(),
@@ -112,6 +113,52 @@ fn the_global_round_robin_steps_on_every_note() {
     let first = play(36);
     play(60);
     assert!(close(play(36), first), "two note-ons later, the same step");
+}
+
+/// A group's cycle steps only on notes whose other start rules hold: a
+/// note its controller range turns away leaves the cycle where it was.
+/// Oracle: a counter that counts only the notes inside the range.
+#[test]
+fn a_cycle_does_not_step_on_notes_its_controller_range_turns_away() {
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let range = 0..=63u8;
+    let levels = [0.1f32, 0.2, 0.3];
+    let mut zones = Vec::new();
+    for (position, &level) in (0u8..).zip(&levels) {
+        let mut z = zone(&mut store, level);
+        z.start = vec![
+            (Join::And, Atom::Cc(4, range.clone())),
+            (
+                Join::And,
+                Atom::RoundRobin(RoundRobin {
+                    counter: RrCounter::Group,
+                    position,
+                    length: levels.len() as u8,
+                    random: false,
+                    no_repeat: false,
+                    release_redraws: false,
+                }),
+            ),
+        ];
+        zones.push(z);
+    }
+    let mut e = engine(&store, Plan::new(zones, 16));
+    let mut inside = 0usize;
+    // Out-of-range runs whose lengths do not divide the cycle.
+    for (cc_value, notes) in [(10u8, 1usize), (100, 2), (20, 2), (127, 4), (0, 3)] {
+        level(&mut e, &[cc(4, cc_value)]);
+        for _ in 0..notes {
+            let l = level(&mut e, &[on(60, 1.0)])[0];
+            level(&mut e, &[off(60)]);
+            if range.contains(&cc_value) {
+                let want = levels[inside % levels.len()];
+                assert!(close(l, want), "note {inside} in range: {l}, want {want}");
+                inside += 1;
+            } else {
+                assert!(close(l, 0.0), "turned away: {l}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -286,12 +333,12 @@ fn a_choke_group_fades_the_open_hat() {
     open.keys = 46..=46;
     open.group = 1;
     open.voice_group = Some(0);
-    open.off_by = Some(1);
     let mut closed = zone(&mut store, 0.25);
     closed.keys = 42..=42;
     closed.group = 2;
     closed.voice_group = Some(1);
     let mut plan = Plan::new(vec![open, closed], 8);
+    plan.groups[1].zones.off_by = vec![1];
     plan.voice_groups = vec![kontra_ir::VoiceGroup::DEFAULT; 2];
     let mut e = engine(&store, plan);
     assert!(close(level(&mut e, &[on(46, 1.0)])[0], 0.5));
@@ -702,6 +749,7 @@ fn a_disabled_mic_bus_starts_no_voices() {
         output: 0,
         muted: false,
         solo: false,
+        solo_safe: false,
         enabled: true,
         mods: Vec::new(),
         blends: Vec::new(),
@@ -731,17 +779,20 @@ fn a_bus_sends_before_its_fader() {
                 bus: 2,
                 level: 0.5,
                 post_fader: false,
+                ..ir::BusSend::DEFAULT
             },
             ir::BusSend {
                 bus: 2,
                 level: 1.0,
                 post_fader: true,
+                ..ir::BusSend::DEFAULT
             },
         ],
         to_main: true,
         output: 0,
         muted: false,
         solo: false,
+        solo_safe: false,
         enabled: true,
         mods: Vec::new(),
         blends: Vec::new(),
@@ -757,6 +808,7 @@ fn a_bus_sends_before_its_fader() {
         output: 0,
         muted: false,
         solo: false,
+        solo_safe: false,
         enabled: true,
         mods: Vec::new(),
         blends: Vec::new(),
@@ -803,6 +855,7 @@ fn a_controller_scales_a_send_level_live() {
         output: 0,
         muted: false,
         solo: false,
+        solo_safe: false,
         enabled: true,
         mods,
         blends,
@@ -812,6 +865,7 @@ fn a_controller_scales_a_send_level_live() {
         bus: 2,
         level: 1.0,
         post_fader: false,
+        ..ir::BusSend::DEFAULT
     };
     let route = ir::ModRoute::new(
         ir::Source::Blend(0),
@@ -873,11 +927,13 @@ fn a_free_lfo_scales_a_send_level_live() {
             bus: 2,
             level: 1.0,
             post_fader: false,
+            ..ir::BusSend::DEFAULT
         }],
         to_main: true,
         output: 0,
         muted: false,
         solo: false,
+        solo_safe: false,
         enabled: true,
         mods: vec![ir::ModRoute::new(
             ir::Source::Blend(0),
@@ -897,6 +953,7 @@ fn a_free_lfo_scales_a_send_level_live() {
         output: 0,
         muted: false,
         solo: false,
+        solo_safe: false,
         enabled: true,
         mods: Vec::new(),
         blends: Vec::new(),
@@ -1061,12 +1118,14 @@ fn pitch_bend_moves_sounding_voices_by_its_route() {
     };
     level(&mut e, &[on(60, 1.0)]);
     assert!((advance(&mut e, &[]) - 1.0).abs() < 1e-6);
-    let up = advance(&mut e, &[bend(0x7F, 0x7F)]);
+    level(&mut e, &[bend(0x7F, 0x7F)]);
+    let up = advance(&mut e, &[]);
     assert!(
         (up - 2f64.powf(2.0 * 8191.0 / 8192.0 / 12.0)).abs() < 1e-6,
         "{up}"
     );
-    let down = advance(&mut e, &[bend(0, 0)]);
+    level(&mut e, &[bend(0, 0)]);
+    let down = advance(&mut e, &[]);
     assert!((down - 2f64.powf(-2.0 / 12.0)).abs() < 1e-6, "{down}");
 }
 
@@ -1099,9 +1158,11 @@ fn a_mapped_bend_bends_pitch_by_its_table_as_is() {
         12.0 * ((at(e) - from) / 256.0).log2()
     };
     level(&mut e, &[on(60, 1.0)]);
-    let down = semitones(&mut e, &[bend(0, 0)]);
+    level(&mut e, &[bend(0, 0)]);
+    let down = semitones(&mut e, &[]);
     assert!((down + 2.0).abs() < 1e-3, "{down}");
-    let up = semitones(&mut e, &[bend(0x7F, 0x7F)]);
+    level(&mut e, &[bend(0x7F, 0x7F)]);
+    let up = semitones(&mut e, &[]);
     assert!((up - 4.0).abs() < 2e-3, "{up}");
 }
 
@@ -1287,8 +1348,9 @@ fn a_controller_pitch_route_moves_sounding_voices() {
     let mut e = Engine::new(Arc::new(plan), store.client(), RATE);
     let at = |e: &Engine| e.voices().next().map(|(_, p, _)| p).unwrap();
     level(&mut e, &[on(60, 1.0)]);
-    let from = at(&e);
     level(&mut e, &[cc(1, 127)]);
+    let from = at(&e);
+    level(&mut e, &[]);
     assert!(
         (at(&e) - from - 512.0).abs() < 1e-6,
         "an octave up: {}",

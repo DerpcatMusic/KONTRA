@@ -28,6 +28,45 @@ pub use wavetable::{
     CYCLE, Inharmonic, LEVELS, ModOsc, ModOscKind, Osc, PERIOD, Quality, Read, SIZE, Shape, Shaper,
     Side, TOP, Table, Unit, Warp, shape, warp,
 };
+
+pub type HookState = ([f64; 6], [f32; 20], [u64; 3]);
+pub struct HookCtx<'a> {
+    pub region: &'a Region,
+    pub client: &'a StreamClient,
+    pub mix: Option<&'a Mix>,
+    pub decoded: &'a mut kontra_stream::Decoded,
+    pub win: &'a mut [[f32; 2]],
+    pub speed: f64,
+    pub rate_ratio: f64,
+}
+pub type SourceHookFn =
+    fn(&mut HookState, HookCtx<'_>, f64, f64, &mut [[f32; 2]]) -> (u32, usize, bool);
+
+/// Reads a stereo frame from `win` at `x` using Sinc (`hq_step`) or 4-point Hermite.
+#[must_use]
+pub fn resample_frame(win: &[[f32; 2]], x: f64, hq_step: Option<f64>) -> [f32; 2] {
+    if let Some(b) = hq_step.and_then(resample::SincBank::of)
+        && let c = x.round()
+        && let Some(y) = usize::try_from(c as i64 - b.half as i64)
+            .ok()
+            .and_then(|f| win.get(f..f + b.padded_frames))
+            .and_then(|taps| b.read(taps, x - c))
+    {
+        return y;
+    }
+    let idx = x.floor() as i64;
+    let t = (x - idx as f64) as f32;
+    match usize::try_from(idx - 1)
+        .ok()
+        .and_then(|f| win.get(f..f + 4))
+    {
+        Some(&[a, b, c, d]) => [
+            resample::hermite(a[0], b[0], c[0], d[0], t),
+            resample::hermite(a[1], b[1], c[1], d[1], t),
+        ],
+        _ => [0.0; 2],
+    }
+}
 pub use zone::{Loop, Loops, Region};
 
 use fade::Fade;
@@ -212,6 +251,8 @@ pub struct Voice {
     missing: u64,
     /// See [`VoiceStart::speed`]; the cursor moves at `step · speed`.
     speed: f64,
+    /// Sample rate divided by host sample rate (`zone.sample_rate / host_rate`).
+    rate_ratio: f64,
     /// Active loop tuning multiplier (1.0 outside tuned loop repeats).
     loop_tune: f64,
     /// Consecutive frames below `-120 dB` while releasing/ending.
@@ -243,6 +284,7 @@ pub struct Voice {
     /// Cursor position and release state at the last DFD prefetch walk.
     last_prefetch_pos: i64,
     last_prefetch_released: Option<u64>,
+    source_hook: Option<(SourceHookFn, HookState)>,
 }
 
 /// The buffers a voice renders through, one set for every voice an engine
@@ -378,6 +420,7 @@ impl Voice {
             released: None,
             missing: 0,
             speed: 1.0,
+            rate_ratio: 1.0,
             loop_tune: 1.0,
             silent_tail: 0,
             heads: [0.0; 2],
@@ -393,6 +436,7 @@ impl Voice {
             culled: false,
             has_tuned_loop: false,
             last_prefetch_pos: i64::MIN,
+            source_hook: None,
             last_prefetch_released: None,
             offline_wait_timeouts: 0,
         }
@@ -458,11 +502,13 @@ impl Voice {
         } else {
             1.0
         };
+        self.rate_ratio = 1.0;
         self.has_tuned_loop = zone::Region::has_tuned_loop(&self.loops);
         self.loop_tune = 1.0;
         self.silent_tail = 0;
         self.heads = [0.0; 2];
         self.grain = 0;
+        self.source_hook = None;
         #[cfg(feature = "trace")]
         {
             self.last_peak = 0.0;
@@ -476,14 +522,11 @@ impl Voice {
         let (prev_env, prev_gain, prev_lagged, prev_fade) =
             (self.env, self.gain, self.lagged, self.fade);
         let active = self.is_active();
-        let envelope = start.envelope;
-        let has_fade = start.fade.is_some();
+        let (envelope, has_fade) = (start.envelope, start.fade.is_some());
         self.start(start);
         if active {
-            self.env = prev_env;
+            (self.env, self.gain, self.lagged) = (prev_env, prev_gain, prev_lagged);
             self.env.retrigger(envelope);
-            self.gain = prev_gain;
-            self.lagged = prev_lagged;
             if !has_fade {
                 self.fade = prev_fade;
             }
@@ -578,6 +621,48 @@ impl Voice {
     pub fn kill(&mut self) {
         self.region = None;
         self.clear_payload();
+    }
+
+    pub fn set_speed(&mut self, speed: f64) {
+        self.speed = if speed.is_finite() {
+            speed.clamp(0.0, MAX_SPEED)
+        } else {
+            1.0
+        };
+    }
+
+    pub fn set_rate_ratio(&mut self, ratio: f64) {
+        self.rate_ratio = if ratio.is_finite() && ratio > 0.0 {
+            ratio.clamp(0.05, 16.0)
+        } else {
+            1.0
+        };
+    }
+
+    pub fn set_source_hook(&mut self, hook: Option<(SourceHookFn, HookState)>) {
+        self.source_hook = hook;
+    }
+
+    pub fn source_hook(&self) -> Option<&HookState> {
+        self.source_hook.as_ref().map(|(_, s)| s)
+    }
+
+    pub fn source_hook_mut(&mut self) -> Option<&mut HookState> {
+        self.source_hook.as_mut().map(|(_, s)| s)
+    }
+
+    #[must_use]
+    pub fn base_step(&self) -> f64 {
+        self.ramp.step_at(self.step, self.elapsed)
+    }
+
+    pub fn ramp_step_to(&mut self, to: f64, frames: u32) {
+        let (cur, target) = (self.base_step(), clamp_step(to));
+        if frames == 0 || (target - cur).abs() <= 1e-12 {
+            self.set_step(target);
+        } else {
+            self.set_step_ramp(cur, target, frames);
+        }
     }
 
     /// Changes pitch from the next frame.
@@ -702,12 +787,16 @@ impl Voice {
     }
 
     /// Where a wavetable voice reads its table from now on; others ignore it.
-    // ponytail: steps at each control span; Kontakt ramps over 32 frames
-    // (0x102ac): ramp inside `Table::render` if a fast route steps audibly.
     pub fn set_read(&mut self, read: Read) {
         if let Some(table) = self.table.as_mut() {
             table.read = read;
         }
+    }
+
+    /// Current normalized wavetable read position (`0.0..=1.0`), if playing a wavetable.
+    #[must_use]
+    pub fn wavetable_position(&self) -> Option<f32> {
+        self.table.as_ref().map(|t| t.read.position)
     }
 
     /// Updates the running amplitude envelope smoothly without clicks.
@@ -885,6 +974,7 @@ impl Voice {
             && self.table.is_none()
             && self.osc.is_none()
             && self.granular.is_none()
+            && self.source_hook.is_none()
             && self.speed == 1.0
             && !self.has_tuned_loop
             && self.ramp.per_frame == 0.0
@@ -972,6 +1062,10 @@ impl Voice {
         let sample = &region.sample;
         let released = self.released;
         let stretched = self.speed != 1.0;
+        let custom_mode = self.source_hook.is_some()
+            && self.table.is_none()
+            && self.osc.is_none()
+            && self.granular.is_none();
         let synth = self.table.is_some() || self.osc.is_some() || self.granular.is_some();
         if !synth && !sample.is_all_pinned() {
             let step = self.step() * self.speed;
@@ -1010,17 +1104,18 @@ impl Voice {
         // unresident frames render as silence while the cursor keeps exact time,
         // preserving phase alignment across multi-mic layers. Offline bounces
         // settle inside `read_window`.
-        let has_tuned = !synth && self.has_tuned_loop;
+        let has_tuned = !synth && !custom_mode && self.has_tuned_loop;
         let releasing = self.released.is_some() || self.is_ending();
         let plain_unity = PLAIN
             && !POST
             && !synth
+            && !custom_mode
             && !stretched
             && !has_tuned
             && self.ramp.per_frame == 0.0
             && (self.step * self.loop_tune) == 1.0
             && self.anchor.fract() == 0.0;
-        let fixed_fit = if synth || plain_unity {
+        let fixed_fit = if synth || custom_mode || plain_unity {
             SCRATCH
         } else if !has_tuned
             && self.ramp.per_frame == 0.0
@@ -1126,13 +1221,60 @@ impl Voice {
                 raw.len()
             } else if let Some(mut tbl) = self.table.take() {
                 let raw = scratch.raw.get_mut(..n).unwrap_or_default();
-                // Each frame's own cursor: a gliding table moves pitch every
-                // frame, the same at any block size.
-                let const_step =
-                    (self.ramp.per_frame == 0.0).then_some(self.step * self.speed * self.loop_tune);
-                tbl.render(|i| self.at(i), const_step, self.step(), raw);
+                // Piecewise-exact quadratic phase `(dp0, ddp)` across the span:
+                // splits into at most 2 SIMD runs when a pitch ramp terminates mid-chunk.
+                let rate_mul = self.speed * self.loop_tune;
+                let cur_step = self.step();
+                if self.ramp.per_frame == 0.0 || self.elapsed >= self.ramp.frames {
+                    let dp0 = self.ramp.step_at(self.step, self.elapsed) * rate_mul;
+                    tbl.render(|i| self.at(i), Some((dp0, 0.0)), cur_step, raw);
+                } else if self.elapsed + n as u64 <= self.ramp.frames {
+                    let dp0 = (self.step + self.ramp.per_frame * self.elapsed as f64) * rate_mul;
+                    let ddp = self.ramp.per_frame * rate_mul;
+                    tbl.render(|i| self.at(i), Some((dp0, ddp)), cur_step, raw);
+                } else {
+                    let split = (self.ramp.frames - self.elapsed) as usize;
+                    let dp0 = (self.step + self.ramp.per_frame * self.elapsed as f64) * rate_mul;
+                    let ddp = self.ramp.per_frame * rate_mul;
+                    let dp_held =
+                        (self.step + self.ramp.per_frame * self.ramp.frames as f64) * rate_mul;
+                    if let Some((head, tail)) = raw.split_at_mut_checked(split) {
+                        tbl.render(|i| self.at(i), Some((dp0, ddp)), cur_step, head);
+                        let held_step = self.ramp.step_at(self.step, self.ramp.frames);
+                        tbl.render(
+                            |i| self.at(split as u64 + i),
+                            Some((dp_held, 0.0)),
+                            held_step,
+                            tail,
+                        );
+                    }
+                }
                 self.table = Some(tbl);
                 raw.len()
+            } else if let Some((func, mut st)) = self.source_hook.take() {
+                let raw = scratch.raw.get_mut(..n).unwrap_or_default();
+                let inc = if self.ramp.per_frame == 0.0 || self.elapsed >= self.ramp.frames {
+                    0.0
+                } else {
+                    self.ramp.per_frame * self.loop_tune
+                };
+                let step = self.step();
+                let [decoded, _] = &mut self.decoded;
+                let win = &mut *scratch.window;
+                let ctx = HookCtx {
+                    region: &region,
+                    client,
+                    mix: self.mix.as_ref(),
+                    decoded,
+                    win,
+                    speed: self.speed,
+                    rate_ratio: self.rate_ratio,
+                };
+                let (miss, written, finished) = func(&mut st, ctx, step, inc, raw);
+                self.source_hook = Some((func, st));
+                self.missing += u64::from(miss);
+                alive &= !finished;
+                written
             } else if stretched {
                 self.read_stretched(scratch, client, &region, n)
             } else if PLAIN
@@ -1327,7 +1469,7 @@ impl Voice {
                 self.silent_tail = silent_tail;
             }
             self.elapsed += n as u64;
-            if !synth && region.finished_with(&self.loops, self.at(0), released) {
+            if !synth && !custom_mode && region.finished_with(&self.loops, self.at(0), released) {
                 alive = false;
             }
             done += n;

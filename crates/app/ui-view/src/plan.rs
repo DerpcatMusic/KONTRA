@@ -98,30 +98,7 @@ pub(super) fn page<'a>(
                     path,
                     meta,
                     frame: frame(w, use_, meta.frames as usize, held, over),
-                    size: {
-                        // A handle keeps its own size to ride its track; a
-                        // picture stretched across its control takes the
-                        // control's snapped edges, so neighbours never overlap.
-                        let size = match (use_.role, meta.size) {
-                            (Role::Handle | Role::Highlight, Some(own)) => own,
-                            _ => drawn(raw, meta),
-                        };
-                        let edges = snapped(raw.x, raw.y + above, raw.width, raw.height, scale);
-                        let fills = |own: f64, of: f64| (own - of).abs() < 1e-9;
-                        let stretched = !matches!(use_.role, Role::Handle | Role::Highlight);
-                        model::Size {
-                            width: if stretched && fills(size.width, raw.width) {
-                                edges.width
-                            } else {
-                                size.width * scale
-                            },
-                            height: if stretched && fills(size.height, raw.height) {
-                                edges.height
-                            } else {
-                                size.height * scale
-                            },
-                        }
-                    },
+                    size: picture_size(tree, w, raw, use_, meta, above, scale),
                 })
             };
             let mut handles = Vec::new();
@@ -238,7 +215,13 @@ fn resolve_style(w: &model::Widget, held: bool, over: bool) -> Option<model::Sty
 
 /// The frame `w` shows of a picture with `frames`: the script's
 /// `PICTURE_STATE`, else the strip mode's rule.
-fn frame(w: &model::Widget, u: &ImageUse, frames: usize, held: bool, over: bool) -> usize {
+pub(super) fn frame(
+    w: &model::Widget,
+    u: &ImageUse,
+    frames: usize,
+    held: bool,
+    over: bool,
+) -> usize {
     if let Some(f) = u.frame {
         return f as usize;
     }
@@ -262,9 +245,59 @@ fn frame(w: &model::Widget, u: &ImageUse, frames: usize, held: bool, over: bool)
     }
 }
 
-/// A picture takes its frame's own size along each axis it does not
-/// stretch, whatever size the widget has (a label's text keeps its bounds).
-fn drawn(r: model::Rect, m: model::ImageMeta) -> model::Size {
+/// Drawn size of `use_` on `w` in scaled view points, honoring `tree.picture_sizing`.
+pub(super) fn picture_size(
+    tree: &Interface,
+    w: &model::Widget,
+    raw: model::Rect,
+    use_: &ImageUse,
+    meta: model::ImageMeta,
+    above: f64,
+    scale: f64,
+) -> model::Size {
+    // A handle keeps its own size to ride its track; an unstretched highlight
+    // keeps its own overlay size. Otherwise honor `tree.picture_sizing`.
+    let size = match (use_.role, meta.size) {
+        (Role::Handle, Some(own)) => own,
+        (Role::Highlight, Some(own)) if !meta.stretch[0] && !meta.stretch[1] => own,
+        _ => drawn_for(tree.picture_sizing, w, use_.role, raw, meta),
+    };
+    let edges = snapped(raw.x, raw.y + above, raw.width, raw.height, scale);
+    let fills = |own: f64, of: f64| (own - of).abs() < 1e-9;
+    let stretched = !matches!(use_.role, Role::Handle);
+    model::Size {
+        width: if stretched && fills(size.width, raw.width) {
+            edges.width
+        } else {
+            size.width * scale
+        },
+        height: if stretched && fills(size.height, raw.height) {
+            edges.height
+        } else {
+            size.height * scale
+        },
+    }
+}
+
+/// A picture's 1x drawn size: under `IntrinsicWhenUnstretched` (Kontakt) it
+/// takes its frame's own size along each axis it does not stretch; under
+/// `PreserveAuthoredRect` (UVI/Toontrack) it fills the widget's authored rect
+/// (except unstretched panel backgrounds, which keep their natural top-left size).
+fn drawn_for(
+    sizing: model::PictureSizing,
+    w: &model::Widget,
+    role: Role,
+    r: model::Rect,
+    m: model::ImageMeta,
+) -> model::Size {
+    let keep_panel_intrinsic =
+        matches!(w.kind, Kind::Panel) && role == Role::Background && !m.stretch[0] && !m.stretch[1];
+    if sizing == model::PictureSizing::PreserveAuthoredRect && !keep_panel_intrinsic {
+        return model::Size {
+            width: r.width,
+            height: r.height,
+        };
+    }
     let own = m.size.unwrap_or(model::Size {
         width: r.width,
         height: r.height,
@@ -367,8 +400,11 @@ pub(super) fn text_insets(
     if let Some([left, right]) = style.and_then(|s| s.inset) {
         (f64::from(left) * scale, f64::from(right) * scale)
     } else {
+        let kontakt_pictured_edge_aligned = policy.vertical_align == model::VerticalAlign::Top
+            && !widget.images.is_empty()
+            && style.is_some_and(|s| s.align != model::Align::Center);
         match widget.kind {
-            model::Kind::Menu { .. } => (
+            model::Kind::Menu { .. } if !kontakt_pictured_edge_aligned => (
                 f64::from(policy.menu_inset[0]) * scale,
                 f64::from(policy.menu_inset[1]) * scale
                     + height * f64::from(policy.menu_arrow_height_factor),
@@ -377,6 +413,14 @@ pub(super) fn text_insets(
                 f64::from(policy.label_inset[0]) * scale,
                 f64::from(policy.label_inset[1]) * scale,
             ),
+            model::Kind::Button { .. } | model::Kind::Switch | model::Kind::Menu { .. }
+                if kontakt_pictured_edge_aligned =>
+            {
+                (
+                    f64::from(policy.label_inset[0]) * scale,
+                    f64::from(policy.label_inset[1]) * scale,
+                )
+            }
             _ => (
                 f64::from(policy.control_inset[0]) * scale,
                 f64::from(policy.control_inset[1]) * scale,
@@ -401,7 +445,7 @@ fn placed(
     } else {
         model::Align::Center
     };
-    let from_top = words.contains('\n') || (label && label_from_top);
+    let from_top = words.contains('\n') || (label && label_from_top && widget.images.is_empty());
     let top = widget
         .text_y
         .map_or(if from_top { 0. } else { (height - line) / 2. }, |y| {
@@ -572,7 +616,7 @@ pub(super) fn label_fits(
 /// A control's place in device pixels, its edges on whole pixels, so a
 /// picture resampled to the device lands on the grid instead of being
 /// filtered a second time at a half-pixel offset.
-fn snapped(x: f64, y: f64, width: f64, height: f64, scale: f64) -> model::Rect {
+pub(super) fn snapped(x: f64, y: f64, width: f64, height: f64, scale: f64) -> model::Rect {
     let (x0, y0) = ((x * scale).round(), (y * scale).round());
     model::Rect {
         x: x0,

@@ -41,7 +41,7 @@ bidi_enum!(unit map_pass / unmap_pass : PassSpec => ir::Pass {
     Low, High, Band, Notch
 });
 bidi_enum!(unit map_eq_shape / unmap_eq_shape : EqShapeSpec => ir::Shape {
-    Peak, LowShelf, HighShelf
+    Peak, LowShelf, HighShelf, HighPass, LowPass
 });
 bidi_enum!(unit map_join / unmap_join : JoinSpec => ir::Join {
     And, AndNot, Or
@@ -180,9 +180,15 @@ pub(super) fn map_graph(spec: &AudioGraphSpec) -> ir::AudioGraph {
                         makeup_db,
                         makeup_slope,
                         link,
+                        link_mode: if link {
+                            ir::CompLinkMode::StereoMax
+                        } else {
+                            ir::CompLinkMode::Unlinked
+                        },
                         mix,
                         detector: map_detector(detector),
                         sidechain_hz,
+                        sidechain_bus: None,
                     }),
                     bypass,
                     output,

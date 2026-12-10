@@ -23,8 +23,14 @@ pub struct ExternalModArray32(pub StructuredObject);
 impl ExternalModArray32 {
     /// Physical native capacity, independent of occupied-slot count.
     pub fn slot_count(&self) -> Result<usize, Error> {
-        if self.0.version != 0x13 {
+        if self.0.version < 0x13 {
             return Ok(SLOTS);
+        }
+        if self.0.version > 0x15 {
+            return Err(Error::Generic(format!(
+                "Unsupported external modulation array version 0x{:X}",
+                self.0.version
+            )));
         }
         let count = std::io::Cursor::new(&self.0.public_data).read_u32_le()? as usize;
         if !matches!(count, 32 | 64) {

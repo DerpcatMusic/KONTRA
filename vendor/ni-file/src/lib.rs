@@ -5,6 +5,7 @@ mod error;
 pub use error::*;
 
 // generic wrapper:
+pub mod access; // Native Access OS key discovery (Registry / plist / Service Center / Wine)
 pub mod nifile; // simplified api for all supported filetypes
 pub use nifile::NIFile;
 

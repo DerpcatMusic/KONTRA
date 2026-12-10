@@ -43,6 +43,11 @@ pub enum DriveCurve {
         drive: f32,
         points: Cow<'static, [f32]>,
     },
+    /// As [`Self::Table`], collapsing stereo input to dual-mono before shaping (`$ENGINE_PAR_DS_MONO`).
+    MonoTable {
+        drive: f32,
+        points: Cow<'static, [f32]>,
+    },
     /// Two measured odd curves stacked in `rows` (half each), blended by `t` in 0..=1.
     Blend {
         drive: f32,
@@ -65,6 +70,7 @@ impl DriveCurve {
             | Self::Atan(x)
             | Self::Saturate(x)
             | Self::Table { drive: x, .. }
+            | Self::MonoTable { drive: x, .. }
             | Self::Blend { drive: x, .. }
             | Self::AsymBlend { t: x, .. } => x,
         }
@@ -155,6 +161,7 @@ copy_struct! {
     /// Diode clipper circuit solved per frame with coupling high-pass, tone low-pass and DC blocker.
     pub struct Clipper {
         f32 => [drive, limit, tone_hz, coupling_hz, saturation, slope, asymmetry, dc_hz];
+        bool => [mono];
     }
 }
 
@@ -202,6 +209,69 @@ copy_struct! {
             drive, boost_db, bass_saver, lpf_hz, hpf_hz,
             bass_db, mid_db, mid_hz, mid_q, treble_db, mix,
         ];
+    }
+}
+
+/// Channel voicing mode for [`Superfast100`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SuperfastChannel {
+    Normal,
+    Crunch,
+    #[default]
+    Overdrive,
+}
+
+copy_struct! {
+    /// High-gain three-channel tube amplifier in physical units.
+    pub struct Superfast100 {
+        SuperfastChannel => [channel];
+        f32 => [gain, master, bass_db, mid_db, treble_db, presence_db, depth_db, output_db];
+        bool => [bright, mono];
+    }
+}
+
+copy_struct! {
+    /// Dual-gyrator high-gain distortion pedal in physical units.
+    pub struct Chainsaw {
+        f32 => [drive, low, high, level, mix];
+        bool => [mono];
+    }
+}
+
+/// Preamp circuit voicing for [`EpPreamps`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EpPreampModel {
+    #[default]
+    Suitcase,
+    Mk1,
+    Wurli,
+    Tube,
+}
+
+copy_struct! {
+    /// Electric-piano preamp with 3-band EQ and stereo vibrato/tremolo in physical units.
+    pub struct EpPreamps {
+        EpPreampModel => [model];
+        crate::Rate => [trem_rate];
+        u8 => [eq_mode, trem_mode, trem_wave];
+        f32 => [drive, bass_db, mid_db, treble_db, passive_bass_db, brilliant_db, trem_depth, trem_width, output_db];
+        bool => [stereo_pan, mono];
+    }
+}
+
+copy_struct! {
+    /// Vintage asymmetric transistor fuzz pedal in physical units.
+    pub struct Fuzz {
+        f32 => [gain, tone, bass_db, treble_db, bias, level, mix];
+        bool => [mono];
+    }
+}
+
+copy_struct! {
+    /// Dual-stage diode fuzz pedal with passive mid-scoop tone network in physical units.
+    pub struct BigFuzz {
+        f32 => [sustain, tone, bass_db, treble_db, level, mix];
+        bool => [bass_boost, mono];
     }
 }
 
@@ -280,6 +350,12 @@ define_effect_params! {
         ClockedCutoff, ClockedResonance,
         DelayMs, DelayDampingHz, DelayLowCutHz, DelayShelfHz, DelayShelfDb,
         Output, Dry,
+        SecondaryCutoffHz, SecondaryResonance, FilterBandwidth,
+        EqPassHpHz, EqPassLpHz,
+        StereoWidth, StereoPan,
+        SurroundX, SurroundY, SurroundDistance, SurroundAzimuth,
+        WahPeakHz, SpectralMorphPos, OverdriveDrive,
+        OverdriveTone, CrushNoise, CrushNoiseTone, ShaperWarmth, ShaperRolloff,
     ],
     indexed: [
         BellOctaves, BellHz, BellQ, BellGain,
@@ -287,7 +363,7 @@ define_effect_params! {
         CascadeShift, CascadeQ, CascadeLimit, CascadePeak, CascadeMorph, CascadeWet,
         DelayInput, DelayLoop,
     ],
-    uncoded: [ModBeats]
+    uncoded: [ModBeats, SecondaryCutoffOctaves, EqPassHpOctaves, EqPassLpOctaves]
 }
 
 fn shaper_field(param: EffectParam, s: &mut Shaper) -> Option<&mut f32> {
@@ -338,6 +414,8 @@ impl EffectParam {
             EffectKind::Crush(c) => match self {
                 Self::CrushRate => &mut c.rate,
                 Self::CrushBits => &mut c.bits,
+                Self::CrushNoise => &mut c.noise,
+                Self::CrushNoiseTone => &mut c.noise_tone,
                 _ => return None,
             },
             EffectKind::Phaser(p) => match self {
@@ -357,6 +435,18 @@ impl EffectParam {
                 Self::BellHz(n) => &mut b.get_mut(usize::from(n))?.hz,
                 Self::BellQ(n) => &mut b.get_mut(usize::from(n))?.q,
                 Self::BellGain(n) => &mut b.get_mut(usize::from(n))?.gain_db,
+                _ => return None,
+            },
+            EffectKind::EqPass {
+                bands,
+                hp_hz,
+                lp_hz,
+            } => match self {
+                Self::BellHz(n) => &mut bands.get_mut(usize::from(n))?.hz,
+                Self::BellQ(n) => &mut bands.get_mut(usize::from(n))?.q,
+                Self::BellGain(n) => &mut bands.get_mut(usize::from(n))?.gain_db,
+                Self::EqPassHpHz => hp_hz.as_mut()?,
+                Self::EqPassLpHz => lp_hz.as_mut()?,
                 _ => return None,
             },
             EffectKind::Reverb(r) => match self {
@@ -379,6 +469,21 @@ impl EffectParam {
                 Self::FilterLastDamping => {
                     f.damping.get_mut(usize::from(f.stages.checked_sub(1)?))?
                 }
+                Self::SecondaryCutoffHz => match f.ladder.as_mut()? {
+                    crate::Ladder::SimpleLpHp { hp_hz } | crate::Ladder::DualSkf { hp_hz, .. } => {
+                        hp_hz
+                    }
+                    _ => return None,
+                },
+                Self::SecondaryResonance => match f.ladder.as_mut()? {
+                    crate::Ladder::DualSkf { hp_res, .. } => hp_res,
+                    _ => return None,
+                },
+                Self::FilterBandwidth => match f.ladder.as_mut() {
+                    Some(crate::Ladder::SvDual { bandwidth, .. }) => bandwidth,
+                    None => f.damping.get_mut(usize::from(f.stages.checked_sub(1)?))?,
+                    _ => return None,
+                },
                 _ => return None,
             },
             EffectKind::Delay(d) => match self {
@@ -412,6 +517,35 @@ impl EffectParam {
                 Self::ClockedResonance => &mut c.resonance,
                 _ => return None,
             },
+            EffectKind::CombBank(cb) => match self {
+                Self::ModRate | Self::ModBeats => return rate_field(self, &mut cb.rate),
+                _ => return None,
+            },
+            EffectKind::Stereo { width, pan } => match self {
+                Self::StereoWidth => width,
+                Self::StereoPan => pan,
+                _ => return None,
+            },
+            EffectKind::SurroundPanner(sp) => match self {
+                Self::SurroundX => &mut sp.offset_x,
+                Self::SurroundY => &mut sp.offset_y,
+                Self::SurroundDistance => &mut sp.distance,
+                Self::SurroundAzimuth => &mut sp.azimuth,
+                _ => return None,
+            },
+            EffectKind::Wah(w) => match self {
+                Self::WahPeakHz => &mut w.peak_hz,
+                _ => return None,
+            },
+            EffectKind::SpectralMorph(sm) => match self {
+                Self::SpectralMorphPos => &mut sm.morph,
+                _ => return None,
+            },
+            EffectKind::Overdrive(o) => match self {
+                Self::OverdriveDrive => &mut o.drive,
+                Self::OverdriveTone => &mut o.smooth_hz[2],
+                _ => return None,
+            },
             _ => return None,
         })
     }
@@ -436,12 +570,100 @@ impl EffectParam {
 
     /// Adds `delta` to this control of `kind`; false when `kind` has none.
     pub fn add(self, kind: &mut EffectKind, delta: f32) -> bool {
-        if let (Self::BellOctaves(band), EffectKind::Eq(bells)) = (self, &mut *kind) {
-            let Some(b) = bells.get_mut(usize::from(band)) else {
+        match (self, &mut *kind) {
+            (Self::BellOctaves(band), EffectKind::Eq(bells))
+            | (Self::BellOctaves(band), EffectKind::EqPass { bands: bells, .. }) => {
+                let Some(b) = bells.get_mut(usize::from(band)) else {
+                    return false;
+                };
+                b.hz = (b.hz * delta.exp2()).clamp(20.0, 20_000.0);
+                return true;
+            }
+            (
+                Self::SecondaryCutoffOctaves,
+                EffectKind::Filter(crate::Filter {
+                    ladder:
+                        Some(
+                            crate::Ladder::SimpleLpHp { hp_hz }
+                            | crate::Ladder::DualSkf { hp_hz, .. },
+                        ),
+                    ..
+                }),
+            ) => {
+                *hp_hz = (*hp_hz * delta.exp2()).clamp(10.0, 20_000.0);
+                return true;
+            }
+            (
+                Self::EqPassHpOctaves,
+                EffectKind::EqPass {
+                    hp_hz: Some(hz), ..
+                },
+            )
+            | (
+                Self::EqPassLpOctaves,
+                EffectKind::EqPass {
+                    lp_hz: Some(hz), ..
+                },
+            ) => {
+                *hz = (*hz * delta.exp2()).clamp(20.0, 20_000.0);
+                return true;
+            }
+            (Self::OverdriveTone, EffectKind::Overdrive(o)) => {
+                o.smooth_hz[2] = (o.smooth_hz[2] * delta.exp2()).clamp(200.0, 20_000.0);
+                return true;
+            }
+            (Self::ShaperRolloff, EffectKind::Shaper(s)) => {
+                let mut moving = [None; 3];
+                let mut changed = false;
+                for (dst, (stage, mut sec)) in moving
+                    .iter_mut()
+                    .zip(s.sections.iter().skip(s.sections.fixed.len()))
+                {
+                    if stage == crate::Stage::Post {
+                        sec.hz = (sec.hz * delta.exp2()).clamp(1_000.0, 22_000.0);
+                        changed = true;
+                    }
+                    *dst = Some((stage, sec));
+                }
+                if changed {
+                    s.sections = crate::Sections::new(s.sections.fixed, moving);
+                    return true;
+                }
+                if let Some(lp) = &mut s.lowpass_hz {
+                    *lp = (*lp * delta.exp2()).clamp(500.0, 22_000.0);
+                    return true;
+                }
                 return false;
-            };
-            b.hz = (b.hz * delta.exp2()).clamp(20.0, 20_000.0);
-            return true;
+            }
+            (Self::ShaperWarmth, EffectKind::Shaper(s)) => {
+                let mut moving = [None; 3];
+                let mut changed = false;
+                for (dst, (stage, mut sec)) in moving
+                    .iter_mut()
+                    .zip(s.sections.iter().skip(s.sections.fixed.len()))
+                {
+                    if stage == crate::Stage::Out && sec.hz <= 100.0 {
+                        let gain = 10f32.powf((3.0 * delta) / 20.0);
+                        sec.num[0] = (1.0 + (sec.num[0] - 1.0).max(0.1) * gain).clamp(1.0, 80.0);
+                        changed = true;
+                    }
+                    *dst = Some((stage, sec));
+                }
+                if changed {
+                    s.sections = crate::Sections::new(s.sections.fixed, moving);
+                    return true;
+                }
+                return false;
+            }
+            (Self::CrushNoise, EffectKind::Crush(c)) => {
+                c.noise = (c.noise + delta).clamp(0.0, 1.0);
+                return true;
+            }
+            (Self::CrushNoiseTone, EffectKind::Crush(c)) => {
+                c.noise_tone = (c.noise_tone + delta).clamp(0.05, 1.0);
+                return true;
+            }
+            _ => {}
         }
         let Some(at) = self.field_mut(kind) else {
             return false;

@@ -1,16 +1,17 @@
-//! The engine's side of its racks (kontra-racks): response loads and the
-//! mix through the audio graph, then the instrument send and main racks.
+//! Engine rack plumbing: impulse loads, off-thread rack swaps, and audio-graph mixdown.
 
-use std::sync::Arc;
-
-use kontra_ir as ir;
+#[path = "pool.rs"]
+pub(crate) mod pool;
 
 use crate::{Engine, Plan};
 pub(crate) use kontra_effects::processors::{Dsp, Responses, convolver, processor};
 use kontra_effects::stem;
+use kontra_ir as ir;
 pub(crate) use kontra_racks::rack::{Live, Rack};
+use std::any::Any;
+use std::ops::Range;
+use std::sync::Arc;
 
-/// Pre-built per-group chain and voice-rack buffers prepared off the audio thread.
 struct PreparedGroupRacks {
     mutated: Vec<(usize, Vec<Option<ir::Effect>>)>,
     voice_units: Box<[Arc<[crate::voice_rack::Unit]>]>,
@@ -21,12 +22,7 @@ struct PreparedGroupRacks {
     comb_frames: usize,
 }
 
-/// Off-thread pre-built rack replacements for live insert-chain edits (insert,
-/// remove, reorder, or parameter update) on program, bus, or group chains.
-///
-/// [`Engine::swap_racks`] swaps these into the live engine with zero
-/// allocations on the audio thread; replaced racks, chains, and buffers move
-/// back into this struct so they drop on the control thread.
+/// Off-thread pre-built rack replacements swapped into the live engine with zero RT allocs.
 #[derive(Default)]
 pub struct PreparedRacks {
     program: Option<Rack>,
@@ -38,8 +34,7 @@ pub struct PreparedRacks {
 }
 
 impl PreparedRacks {
-    /// Builds replacement racks and chains from `plan` at `rate` for the dirty
-    /// targets (`program`, `dirty_buses`, `dirty_groups`). Not real-time.
+    /// Builds replacement racks and chains from `plan` at `rate` for dirty targets. Not real-time.
     #[must_use]
     pub fn build(
         plan: &Plan,
@@ -48,15 +43,12 @@ impl PreparedRacks {
         dirty_buses: &[usize],
         dirty_groups: &[usize],
     ) -> Self {
-        let rate = rate.max(1);
-        let impulses = Responses(&plan.impulses, &[]);
+        let (rate, impulses) = (rate.max(1), Responses(&plan.impulses, &[]));
         let mut dirty_knobs = Vec::new();
-
         let prog_rack = program.then(|| {
             dirty_knobs.push(ir::RackAt::Inserts);
             Rack::new(&plan.inserts, rate, &plan.impulses)
         });
-
         let mut bus_racks = Vec::new();
         for &b in dirty_buses {
             if !bus_racks.iter().any(|(idx, _)| *idx == b)
@@ -64,15 +56,16 @@ impl PreparedRacks {
             {
                 match b.checked_sub(1).map(u8::try_from) {
                     None => dirty_knobs.push(ir::RackAt::MainBus),
-                    Some(Ok(bus_slot)) => dirty_knobs.push(ir::RackAt::Bus(bus_slot)),
+                    Some(Ok(s)) => dirty_knobs.push(ir::RackAt::Bus(s)),
                     Some(Err(_)) => {}
                 }
-                let rack = Rack::routed(&bus.inserts, rate, impulses, &bus.mods, &bus.blends)
-                    .with_lfos(&bus.lfos);
-                bus_racks.push((b, rack));
+                bus_racks.push((
+                    b,
+                    Rack::routed(&bus.inserts, rate, impulses, &bus.mods, &bus.blends)
+                        .with_lfos(&bus.lfos),
+                ));
             }
         }
-
         let mut mutated = Vec::new();
         for &g in dirty_groups {
             if !mutated.iter().any(|(idx, _)| *idx == g)
@@ -111,30 +104,26 @@ impl PreparedRacks {
                 .unwrap_or(0)
                 * crate::voice_rack::comb_line(rate);
             let pool = 2 * plan.voices + 1;
-            let voice_racks = (0..if most_units > 0 { pool } else { 0 })
-                .map(|_| Vec::with_capacity(most_units))
-                .collect();
-            let voice_comb_lines = (0..if comb_frames > 0 { pool } else { 0 })
-                .map(|_| vec![[0.0; 2]; comb_frames])
-                .collect();
             PreparedGroupRacks {
                 mutated,
                 voice_units,
                 built,
-                voice_racks,
-                voice_comb_lines,
+                voice_racks: (0..if most_units > 0 { pool } else { 0 })
+                    .map(|_| Vec::with_capacity(most_units))
+                    .collect(),
+                voice_comb_lines: (0..if comb_frames > 0 { pool } else { 0 })
+                    .map(|_| vec![[0.0; 2]; comb_frames])
+                    .collect(),
                 most_units,
                 comb_frames,
             }
         });
-
         let mut knobs = Vec::with_capacity(plan.slot_models.len() + crate::fx_types::REQUESTS * 2);
         knobs.extend(
             plan.slot_models
                 .iter()
-                .map(|(at, slot, model)| (*at, *slot, kontra_behaviour::positions(model))),
+                .map(|(at, s, m)| (*at, *s, kontra_behaviour::positions(m))),
         );
-
         Self {
             program: prog_rack,
             buses: bus_racks,
@@ -145,15 +134,12 @@ impl PreparedRacks {
         }
     }
 
-    /// Also moves plan bus `bus` to the stem `plan` gives it: the graph
-    /// `plan`'s buses lower to, at `rate`. Not real-time.
     #[must_use]
     pub fn route(mut self, plan: &Plan, rate: u32, bus: usize) -> Self {
         self.route = Some(crate::buses::Reroute::new(plan, rate, bus));
         self
     }
 
-    /// Whether any rack or chain update is carried.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.program.is_none()
@@ -164,9 +150,7 @@ impl PreparedRacks {
 }
 
 impl Engine {
-    /// Atomically installs off-thread pre-built rack/chain replacements with
-    /// zero allocations on the audio thread. Replaced processors and buffers
-    /// swap back into `racks` to be dropped on the control thread.
+    /// Atomically swaps off-thread pre-built racks into the live engine (zero RT allocations).
     pub fn swap_racks(&mut self, racks: &mut PreparedRacks) {
         if racks.route.is_some() {
             crate::buses::Reroute::take(
@@ -196,24 +180,17 @@ impl Engine {
             std::mem::swap(&mut self.group_chain, &mut g.built.group_chain);
             std::mem::swap(&mut self.group_private, &mut g.built.group_private);
             std::mem::swap(&mut self.group_moved, &mut g.built.group_moved);
-
-            // Preserve any prior live edits on groups not in `g.mutated` by
-            // flagging them for `follow_groups` on the next span.
             for gi in 0..self.groups.len() {
-                if g.mutated.iter().any(|(m, _)| *m == gi) {
-                    continue;
-                }
-                let differs = self
-                    .groups
-                    .get(gi)
-                    .zip(self.plan.groups.get(gi))
-                    .is_some_and(|(live, planned)| live.inserts != planned.inserts);
-                if differs {
+                if !g.mutated.iter().any(|(m, _)| *m == gi)
+                    && self
+                        .groups
+                        .get(gi)
+                        .zip(self.plan.groups.get(gi))
+                        .is_some_and(|(live, planned)| live.inserts != planned.inserts)
+                {
                     self.group_written(gi);
                 }
             }
-
-            // Grow per-voice scratch capacity using pre-allocated buffers when needed.
             for (i, slot) in self.voices.iter_mut().enumerate() {
                 if g.most_units > slot.rack.capacity()
                     && let Some(buf) = g.voice_racks.get_mut(i)
@@ -232,34 +209,27 @@ impl Engine {
                     std::mem::swap(&mut slot.comb_lines, buf);
                 }
             }
-
-            // Re-sync currently sounding voices in mutated groups so live notes
-            // immediately run the updated per-voice effect chain.
-            let plan = Arc::clone(&self.plan);
-            let live_end = self.live_end.min(self.voices.len());
+            let (plan, live_end) = (Arc::clone(&self.plan), self.live_end.min(self.voices.len()));
             for i in 0..live_end {
-                let active_in_mutated = self
+                let hit = self
                     .voices
                     .get(i)
                     .filter(|s| s.voice.is_active())
                     .and_then(|s| {
-                        let zone = plan.zones.get(s.zone)?;
-                        let group = zone.group as usize;
-                        g.mutated.iter().any(|(m, _)| *m == group).then_some((
+                        let grp = plan.zones.get(s.zone)?.group as usize;
+                        g.mutated.iter().any(|(m, _)| *m == grp).then_some((
                             s.zone,
                             s.note?,
                             self.slot_timing(s),
                         ))
                     });
-                if let Some((zone_idx, note_ref, age)) = active_in_mutated
-                    && let (Some(zone), Some(note)) =
-                        (plan.zones.get(zone_idx), self.notes.get(note_ref).copied())
+                if let Some((zi, nr, age)) = hit
+                    && let (Some(z), Some(n)) = (plan.zones.get(zi), self.notes.get(nr).copied())
                 {
-                    self.start_rack(i, zone, &note, age);
+                    self.start_rack(i, z, &n, age);
                 }
             }
         }
-
         if let Some(knobs) = &mut racks.knobs {
             for (at, slot, pos) in knobs.iter_mut() {
                 if !racks.dirty_knobs.contains(at)
@@ -274,60 +244,48 @@ impl Engine {
             }
             std::mem::swap(&mut self.behaviour.knobs, knobs);
         }
-
         self.refresh_all(None);
     }
 }
 
 impl Engine {
-    /// `load_ir_sample`: the library response `name` (its extension and
-    /// folder dropped) into the convolution at `slot` of the `generic` rack,
-    /// prepared as the response it replaces. The answer: 0 when it plays now
-    /// (in the init callback, decoded at once: the racks are rebuilt after
-    /// it), or the async id of a load the host decodes off the audio thread
-    /// ([`Engine::request_response`]); `None` when it cannot load.
+    /// Loads a library or file impulse response into convolution `(slot, generic)`.
     pub(crate) fn load_ir_sample(&mut self, name: &str, slot: i32, generic: i32) -> Option<i32> {
-        // Borrowed, matched without case: this may run on the audio thread.
         let stem = stem(name);
         let plan = Arc::clone(&self.plan);
-        let Some(found) = (plan.responses.iter()).position(|(n, _)| n.eq_ignore_ascii_case(stem))
+        let Some(found) = plan
+            .responses
+            .iter()
+            .position(|(n, _)| n.eq_ignore_ascii_case(stem))
         else {
             return self.load_ir_file(name, slot, generic);
         };
         let (_, sample) = plan.responses.get(found)?;
         let (playing, law) = self.playing(slot, generic)?;
-        // 0 only when the slot holds it now; a match still loading is
-        // asked again, for an async id.
         if playing.map(usize::from) == Some(found) && !self.pending(slot, generic) {
             return Some(0);
         }
         if !self.building && !self.running.is(crate::script::Kind::Init) {
-            let index = u16::try_from(found).ok()?;
-            return self.ask(slot, generic, index, law);
+            return self.ask(slot, generic, u16::try_from(found).ok()?, law);
         }
         self.wanted.retain(|p| (p.0, p.1) != (slot, generic));
         self.install_response(stem, sample, (slot, generic), law)
     }
 
-    /// `load_ir_sample` of an absolute path (the manual's first form), in the
-    /// init callback only: the file is read here, on the control thread. After
-    /// init the audio thread cannot read it, and no response of that name is in
-    /// the plan, so it stays unanswered.
     fn load_ir_file(&mut self, path: &str, slot: i32, generic: i32) -> Option<i32> {
         if (!self.building && !self.running.is(crate::script::Kind::Init))
             || !path.contains(['/', '\\'])
         {
             return None;
         }
-        let sample = crate::zone_edits::describe(path)?;
-        let (_, law) = self.playing(slot, generic)?;
+        let (sample, (_, law)) = (
+            crate::zone_edits::describe(path)?,
+            self.playing(slot, generic)?,
+        );
         self.wanted.retain(|p| (p.0, p.1) != (slot, generic));
-        // The whole path is the key: two folders may hold the same file name.
         self.install_response(&path.to_lowercase(), &sample, (slot, generic), law)
     }
 
-    /// Decodes `sample` as the response it replaces (once per key and law) and
-    /// points the slot's convolution at it. Init callback only.
     fn install_response(
         &mut self,
         key: &str,
@@ -335,14 +293,15 @@ impl Engine {
         (slot, generic): (i32, i32),
         law: ir::Impulse,
     ) -> Option<i32> {
-        let known =
-            (self.loaded.iter()).position(|(n, l, _)| n.eq_ignore_ascii_case(key) && *l == law);
-        let index = match known {
+        let index = match self
+            .loaded
+            .iter()
+            .position(|(n, l, _)| n.eq_ignore_ascii_case(key) && *l == law)
+        {
             Some(j) => j,
             None => {
                 let r = crate::response(sample, &law, self.rate).ok()?;
                 self.loaded.push((key.to_lowercase(), law, r));
-                // Room for loads after init, which must not allocate.
                 self.loaded.reserve(crate::fx_types::REQUESTS);
                 self.loaded.len() - 1
             }
@@ -353,29 +312,22 @@ impl Engine {
         }
         Some(0)
     }
-}
 
-impl Engine {
-    /// Rebuilds every rack's processors from its slots as the init callback
-    /// left them. Not real-time.
     pub(crate) fn rebuild_racks(&mut self) {
         self.prepare_wanted();
-        let rate = self.rate;
-        let plan = Arc::clone(&self.plan);
-        let racks = std::iter::once(&mut self.rack)
-            .chain(self.sends.iter_mut())
+        let (rate, plan) = (self.rate, Arc::clone(&self.plan));
+        let resp = Responses(&plan.impulses, &self.loaded);
+        for rack in std::iter::once(&mut self.rack)
+            .chain(&mut self.sends)
             .chain(std::iter::once(&mut self.main))
-            .chain(self.buses.iter_mut().map(|b| &mut b.rack));
-        for rack in racks {
-            rack.rebuild(rate, Responses(&plan.impulses, &self.loaded));
+            .chain(self.buses.iter_mut().map(|b| &mut b.rack))
+        {
+            rack.rebuild(rate, resp);
         }
-        (self.graph).rebuild(rate, Responses(&plan.impulses, &self.loaded));
+        self.graph.rebuild(rate, resp);
     }
 
-    /// Routes the span through the compiled [`ir::AudioGraph`] (buses, sends,
-    /// stems) into `outputs[..][from..from+len]`, then runs the instrument
-    /// racks and output stage on the main stem.
-    /// Zero heap allocations on the audio thread.
+    /// Routes the span through the audio graph and instrument racks (zero RT allocs).
     pub(crate) fn mix_out_multi(
         &mut self,
         outputs: &mut [&mut [[f32; 2]]],
@@ -421,43 +373,436 @@ impl Engine {
             seconds: (self.now.0 as f64 / f64::from(self.rate)) as f32,
             tempo: self.tempo,
         };
-        let buses = kontra_racks::graph::Buses {
-            buses: &mut self.buses,
-            live: &live,
-            taps: &mut self.taps,
-            rate: self.rate,
+        let parallel_mask = if !has_group_inputs && self.buses.len() >= pool::BUS_PARALLEL_THRESHOLD
+        {
+            independent_active_bus_mask(&self.buses, len)
+        } else {
+            0
         };
-        if let Some(active) = stems.get_mut(..count) {
-            graph.process(len, self.tempo, Some(buses), active);
+        if parallel_mask != 0 {
+            let mut saved_slots: [(usize, Box<[Option<ir::Effect>]>); 64] =
+                std::array::from_fn(|_| (0, Box::default()));
+            let mut saved_count = 0usize;
+            let ran_parallel = pool::with_active_pool(|rt_pool| {
+                if rt_pool.workers() == 0 || pool::is_in_rt_worker() {
+                    return false;
+                }
+                rt_pool.parallel_for_mask_mut(
+                    &mut self.buses,
+                    parallel_mask,
+                    pool::BUS_PARALLEL_THRESHOLD,
+                    |_bi, bus| {
+                        bus.rack.follow(&live);
+                        if let Some(mix) = bus.mix.get_mut(..len) {
+                            bus.rack.process(mix, &mut [], live.tempo);
+                        }
+                    },
+                );
+                true
+            });
+            if ran_parallel {
+                let mut bits = parallel_mask;
+                while bits != 0 {
+                    let bi = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if let (Some(bus), Some(entry)) =
+                        (self.buses.get_mut(bi), saved_slots.get_mut(saved_count))
+                    {
+                        *entry = (bi, std::mem::take(&mut bus.rack.slots));
+                        saved_count += 1;
+                    }
+                }
+            }
+            let buses = kontra_racks::graph::Buses {
+                buses: &mut self.buses,
+                live: &live,
+                taps: &mut self.taps,
+                rate: self.rate,
+            };
+            if let Some(active) = stems.get_mut(..count) {
+                graph.process(len, self.tempo, Some(buses), active);
+            }
+            for (bi, slots) in saved_slots.iter_mut().take(saved_count) {
+                if let Some(bus) = self.buses.get_mut(*bi) {
+                    bus.rack.slots = std::mem::take(slots);
+                }
+            }
+        } else {
+            let buses = kontra_racks::graph::Buses {
+                buses: &mut self.buses,
+                live: &live,
+                taps: &mut self.taps,
+                rate: self.rate,
+            };
+            if let Some(active) = stems.get_mut(..count) {
+                graph.process(len, self.tempo, Some(buses), active);
+            }
         }
-        // In bus-graph mode, `bus::run` may write into buses with active racks
-        // or incoming bus sends; mark them dirty so the next span clears them.
+        let mut all_buses_asleep = true;
         if !has_group_inputs {
             let (dl, db) = (&mut self.bus_dirty_len, &mut self.dirty_buses);
             for (bi, bus) in self.buses.iter().enumerate() {
-                if bus.rack.active() {
+                let asleep = bus.rack.is_asleep();
+                all_buses_asleep &= asleep;
+                if bus.rack.active() && !asleep {
                     crate::filters::mark_dirty(dl, db, bi, len);
                 }
-                for send in bus.sends.iter().filter(|s| s.bus > bi) {
-                    crate::filters::mark_dirty(dl, db, send.bus, len);
-                }
-            }
-        }
-        if let Some(main_span) = stems.first_mut() {
-            if self.rack.active() || self.sends.iter().any(Rack::active) || self.main.active() {
-                let tempo = self.tempo;
-                self.rack.process(main_span, &mut self.taps, tempo);
-                for (send, tap) in self.sends.iter_mut().zip(self.taps.iter_mut()) {
-                    if let Some(tap) = tap.get_mut(..len).filter(|_| send.active()) {
-                        send.process(tap, &mut [], tempo);
-                        kontra_dsp::core::simd::mix_scaled_stereo(main_span, tap, 1.0, 1.0);
+                if !asleep || dl.get(bi).copied().unwrap_or(0) > 0 {
+                    for s in bus.sends.iter().filter(|s| s.bus > bi) {
+                        crate::filters::mark_dirty(dl, db, s.bus, len);
                     }
                 }
-                self.main.process(main_span, &mut [], tempo);
+            }
+        } else {
+            all_buses_asleep = self.buses.iter().all(|b| b.rack.is_asleep());
+        }
+        if let Some(main_span) = stems.first_mut() {
+            let is_silent = |buf: &[[f32; 2]]| buf.iter().all(|&f| f == [0.0; 2]);
+            let main_silent = is_silent(main_span);
+            let taps_silent = self
+                .sends
+                .iter()
+                .zip(&self.taps)
+                .all(|(s, t)| !s.active() || t.get(..len).is_none_or(is_silent));
+            let racks_asleep = main_silent
+                && taps_silent
+                && self.rack.is_asleep()
+                && self.sends.iter().all(Rack::is_asleep)
+                && self.main.is_asleep();
+            if !(racks_asleep
+                && all_buses_asleep
+                && self.dirty_groups.is_empty()
+                && self.dirty_buses.is_empty()
+                && self.behaviour.meters.is_settled())
+            {
+                self.update_fx_meters(main_span);
+            }
+            let tempo = self.tempo;
+            let run_rack =
+                |r: &mut Rack, io: &mut [[f32; 2]], taps: &mut [Box<[[f32; 2]]>], silent: bool| {
+                    if silent && r.is_asleep() {
+                        r.tick_asleep(io.len());
+                        false
+                    } else {
+                        r.process(io, taps, tempo);
+                        true
+                    }
+                };
+            if racks_asleep {
+                self.rack.tick_asleep(len);
+                self.sends
+                    .iter_mut()
+                    .filter(|s| s.active())
+                    .for_each(|s| s.tick_asleep(len));
+                self.main.tick_asleep(len);
+            } else if self.rack.active()
+                || self.sends.iter().any(Rack::active)
+                || self.main.active()
+            {
+                run_rack(&mut self.rack, main_span, &mut self.taps, main_silent);
+                for (send, tap) in self.sends.iter_mut().zip(&mut self.taps) {
+                    if let Some(tap) = tap.get_mut(..len).filter(|_| send.active()) {
+                        let s = is_silent(tap);
+                        if run_rack(send, tap, &mut [], s) {
+                            kontra_dsp::core::simd::mix_scaled_stereo(main_span, tap, 1.0, 1.0);
+                        }
+                    }
+                }
+                let ms = is_silent(main_span);
+                run_rack(&mut self.main, main_span, &mut [], ms);
             }
             let (gain, pan) = (self.instrument.gain * self.expression, self.instrument.pan);
             self.output
                 .process(main_span, gain, self.balance.gains(pan));
         }
+        for aux in 0..crate::AUX_CHANNELS {
+            let dirty = self.aux_dirty.get_mut(aux).map_or(0, std::mem::take);
+            if dirty == 0 {
+                continue;
+            }
+            let active_len = dirty.min(len);
+            if let Some(src) = self
+                .aux_mix
+                .get_mut(aux)
+                .and_then(|b| b.get_mut(..active_len))
+            {
+                let mut peak = self.aux_peaks.get(aux).copied().unwrap_or([0.0; 2]);
+                for &[l, r] in src.iter() {
+                    (peak[0], peak[1]) = (peak[0].max(l.abs()), peak[1].max(r.abs()));
+                }
+                if let Some(slot) = self.aux_peaks.get_mut(aux) {
+                    *slot = peak;
+                }
+                if let Some(send) = self.sends.get_mut(aux).filter(|s| s.active()) {
+                    send.process(src, &mut [], self.tempo);
+                }
+                if let Some(dst) = stems.get_mut(1 + aux).and_then(|s| s.get_mut(..active_len)) {
+                    kontra_dsp::core::simd::mix_scaled_stereo(dst, src, 1.0, 1.0);
+                }
+                src.fill([0.0; 2]);
+            }
+        }
     }
+
+    fn update_fx_meters(&mut self, main_span: &[[f32; 2]]) {
+        let (rate, len) = (self.rate, main_span.len());
+        self.behaviour
+            .meters
+            .update_slice(-1, 1, &self.plan.inserts, main_span, rate);
+        self.behaviour
+            .meters
+            .update_slice(-1, 0, &self.plan.main, main_span, rate);
+        for (bi, bus) in self.buses.iter().enumerate() {
+            let generic = if bi == 0 {
+                -1
+            } else {
+                crate::params::BUS_OFFSET + bi as i32 - 1
+            };
+            if let Some(pb) = self.plan.buses.get(bi) {
+                self.behaviour.meters.update_slice(
+                    -1,
+                    generic,
+                    &pb.inserts,
+                    bus.mix.get(..len).unwrap_or(main_span),
+                    rate,
+                );
+            }
+        }
+        for &gi in &self.dirty_groups {
+            if let (Some(g), Some(span)) = (
+                self.groups.get(gi),
+                self.group_mix.get(gi).and_then(|m| m.get(..len)),
+            ) {
+                self.behaviour
+                    .meters
+                    .update_slice(gi as i32, -1, &g.inserts, span, rate);
+            }
+        }
+    }
+
+    /// Minimum active rack parts before fanning out multi-part rendering across workers.
+    pub const RT_PART_PARALLEL_THRESHOLD: usize = pool::PART_PARALLEL_THRESHOLD;
+
+    /// Creates an owned RT worker pool handle sized from `KONTRA_RT_THREADS` (or host cores).
+    /// Dropping the returned handle shuts down and joins every worker thread cleanly.
+    #[must_use]
+    pub fn new_rt_pool_handle() -> Box<dyn Any + Send + Sync> {
+        Box::new(pool::RtPool::from_env())
+    }
+
+    /// Creates an owned RT worker pool handle with an explicit background worker count
+    /// (`0` = deterministic single-threaded inline execution, zero OS threads spawned).
+    #[must_use]
+    pub fn new_rt_pool_handle_with_workers(workers: usize) -> Box<dyn Any + Send + Sync> {
+        Box::new(pool::RtPool::new(workers))
+    }
+
+    /// Default background worker count respecting `KONTRA_RT_THREADS` (capped at 6).
+    #[must_use]
+    pub fn default_rt_workers() -> usize {
+        pool::default_worker_count()
+    }
+
+    /// Number of background worker threads owned by a handle from [`Self::new_rt_pool_handle`].
+    #[must_use]
+    pub fn rt_pool_workers(handle: &(dyn Any + Send + Sync)) -> usize {
+        handle
+            .downcast_ref::<pool::RtPool>()
+            .map_or(0, pool::RtPool::workers)
+    }
+
+    /// Binds `handle` as the thread-local active RT pool for the duration of `f`.
+    pub fn with_rt_pool<R>(handle: &(dyn Any + Send + Sync), f: impl FnOnce() -> R) -> R {
+        if let Some(rt_pool) = handle.downcast_ref::<pool::RtPool>() {
+            pool::with_pool(rt_pool, f)
+        } else {
+            f()
+        }
+    }
+
+    /// Executes `f(index)` in parallel on `handle` when `num_tasks >= min_tasks`.
+    pub fn rt_pool_parallel_for<F>(
+        handle: &(dyn Any + Send + Sync),
+        num_tasks: usize,
+        min_tasks: usize,
+        f: F,
+    ) where
+        F: Fn(usize) + Sync,
+    {
+        if let Some(rt_pool) = handle.downcast_ref::<pool::RtPool>() {
+            rt_pool.parallel_for(num_tasks, min_tasks, f);
+        } else {
+            for idx in 0..num_tasks {
+                f(idx);
+            }
+        }
+    }
+
+    /// Executes `f(index, &mut items[index])` across disjoint slice elements on `handle`.
+    pub fn rt_pool_parallel_for_mut<T: Send, F>(
+        handle: &(dyn Any + Send + Sync),
+        items: &mut [T],
+        min_items: usize,
+        f: F,
+    ) where
+        F: Fn(usize, &mut T) + Sync,
+    {
+        if let Some(rt_pool) = handle.downcast_ref::<pool::RtPool>() {
+            rt_pool.parallel_for_mut(items, min_items, f);
+        } else {
+            for (idx, item) in items.iter_mut().enumerate() {
+                f(idx, item);
+            }
+        }
+    }
+
+    /// Executes `f(index, &mut items[index])` for every set bit in `mask` on `handle`.
+    pub fn rt_pool_parallel_for_mask_mut<T: Send, F>(
+        handle: &(dyn Any + Send + Sync),
+        items: &mut [T],
+        mask: u64,
+        min_items: usize,
+        f: F,
+    ) where
+        F: Fn(usize, &mut T) + Sync,
+    {
+        if let Some(rt_pool) = handle.downcast_ref::<pool::RtPool>() {
+            rt_pool.parallel_for_mask_mut(items, mask, min_items, f);
+        } else {
+            let mut bits = mask;
+            while bits != 0 {
+                let idx = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if let Some(item) = items.get_mut(idx) {
+                    f(idx, item);
+                }
+            }
+        }
+    }
+
+    /// Executes `f(index, &mut a[index], &mut b[index])` for every set bit in `mask` on `handle`.
+    pub fn rt_pool_parallel_for_mask_mut_zip<A: Send, B: Send, F>(
+        handle: &(dyn Any + Send + Sync),
+        a: &mut [A],
+        b: &mut [B],
+        mask: u64,
+        min_items: usize,
+        f: F,
+    ) where
+        F: Fn(usize, &mut A, &mut B) + Sync,
+    {
+        if let Some(rt_pool) = handle.downcast_ref::<pool::RtPool>() {
+            rt_pool.parallel_for_mask_mut_zip(a, b, mask, min_items, f);
+        } else {
+            let mut bits = mask;
+            while bits != 0 {
+                let idx = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if let (Some(ia), Some(ib)) = (a.get_mut(idx), b.get_mut(idx)) {
+                    f(idx, ia, ib);
+                }
+            }
+        }
+    }
+
+    /// Partitions `0..count` into deterministic contiguous chunks on `handle`, returning
+    /// the number of chunks executed (`1..=7`) for fixed-order reduction.
+    pub fn rt_pool_parallel_voice_chunks<F>(
+        handle: &(dyn Any + Send + Sync),
+        count: usize,
+        min_per_worker: usize,
+        f: F,
+    ) -> usize
+    where
+        F: Fn(usize, Range<usize>) + Sync,
+    {
+        if let Some(rt_pool) = handle.downcast_ref::<pool::RtPool>() {
+            pool::parallel_voice_chunks(rt_pool, count, min_per_worker, f)
+        } else if count == 0 {
+            0
+        } else {
+            f(0, 0..count);
+            1
+        }
+    }
+
+    /// Activates hardware FTZ+DAZ (`DenormalGuard`) on the calling thread for the duration of `f`.
+    #[inline]
+    pub fn with_denormal_guard<R>(f: impl FnOnce() -> R) -> R {
+        let _guard = pool::DenormalGuard::new();
+        f()
+    }
+
+    /// Returns `true` when executing inside an active RT pool parallel region (worker or leader).
+    #[must_use]
+    #[inline]
+    pub fn is_in_rt_worker() -> bool {
+        pool::is_in_rt_worker()
+    }
+}
+
+/// Returns a bitmask of buses (`0..64`) whose racks are active (non-asleep or receiving audio)
+/// and completely independent of earlier buses / shared instrument send taps.
+/// Returns `0` when fewer than [`pool::BUS_PARALLEL_THRESHOLD`] buses qualify.
+fn independent_active_bus_mask(buses: &[crate::BusState], len: usize) -> u64 {
+    let limit = buses.len().min(64);
+    let mut receives_send_mask = 0u64;
+    for (bi, bus) in buses.iter().enumerate().take(limit) {
+        for s in &bus.sends {
+            if s.bus > bi && s.bus < limit {
+                receives_send_mask |= 1u64 << s.bus;
+            }
+        }
+    }
+
+    let mut eligible_mask = 0u64;
+    for (bi, bus) in buses.iter().enumerate().take(limit) {
+        if (receives_send_mask & (1u64 << bi)) != 0 {
+            continue;
+        }
+        if !bus.rack.active() {
+            continue;
+        }
+        if bus.sends.iter().any(|s| s.pre_fx) {
+            continue;
+        }
+        let has_audio = bus
+            .mix
+            .get(..len)
+            .is_some_and(|m| m.iter().any(|&f| f != [0.0; 2]));
+        if !has_audio && bus.rack.is_asleep() {
+            continue;
+        }
+        if !rack_is_parallel_safe(&bus.rack) {
+            continue;
+        }
+        eligible_mask |= 1u64 << bi;
+    }
+
+    if (eligible_mask.count_ones() as usize) >= pool::BUS_PARALLEL_THRESHOLD {
+        eligible_mask
+    } else {
+        0
+    }
+}
+
+/// Returns `true` if `rack` has no active slots writing shared instrument send taps
+/// or reading earlier-bus external sidechain keys.
+fn rack_is_parallel_safe(rack: &Rack) -> bool {
+    for slot in &rack.slots {
+        let Some(effect) = slot.as_ref() else {
+            continue;
+        };
+        if effect.bypass {
+            continue;
+        }
+        match &effect.kind {
+            ir::EffectKind::Sends(_) => return false,
+            ir::EffectKind::Compressor(c) if c.sidechain_bus.is_some() => return false,
+            ir::EffectKind::Gate(g) if g.sidechain_bus.is_some() => return false,
+            ir::EffectKind::MultibandComp(m) if m.sidechain_bus.is_some() => return false,
+            _ => {}
+        }
+    }
+    true
 }

@@ -67,6 +67,8 @@ pub struct ScriptPlan {
     pub held_release_ends_children: bool,
     /// MIDI controllers that move this script's controls.
     pub links: Vec<CcLink>,
+    /// Optional 0-based MIDI channel filter (`None` = omni).
+    pub midi_channel: Option<u8>,
 }
 
 impl ScriptPlan {

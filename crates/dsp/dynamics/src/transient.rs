@@ -41,6 +41,7 @@ fn high_pass(w: f32, rate: f32) -> [f32; 3] {
     [b, -b, (t - 1.0) * b]
 }
 
+#[derive(Clone)]
 pub struct Transient {
     s: Settings,
     k: [f32; 9],

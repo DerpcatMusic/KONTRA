@@ -64,6 +64,17 @@ pub fn rack_only(kind: &ir::EffectKind) -> bool {
             | ir::EffectKind::Cabinet(_)
             | ir::EffectKind::ColorSat(_)
             | ir::EffectKind::SpectralMorph(_)
+            | ir::EffectKind::Gate(_)
+            | ir::EffectKind::AutoWah(_)
+            | ir::EffectKind::Tremolo(_)
+            | ir::EffectKind::MultibandComp(_)
+            | ir::EffectKind::ReverbDelight(_)
+            | ir::EffectKind::SurroundPanner(_)
+            | ir::EffectKind::Superfast100(_)
+            | ir::EffectKind::Chainsaw(_)
+            | ir::EffectKind::EpPreamps(_)
+            | ir::EffectKind::Fuzz(_)
+            | ir::EffectKind::BigFuzz(_)
     )
 }
 
@@ -152,7 +163,18 @@ pub fn matrix(e: &ir::Effect) -> Gain {
             | ir::EffectKind::AmpStack(_)
             | ir::EffectKind::Cabinet(_)
             | ir::EffectKind::ColorSat(_)
-            | ir::EffectKind::SpectralMorph(_) => [[0.0; 2]; 2],
+            | ir::EffectKind::SpectralMorph(_)
+            | ir::EffectKind::Gate(_)
+            | ir::EffectKind::AutoWah(_)
+            | ir::EffectKind::Tremolo(_)
+            | ir::EffectKind::MultibandComp(_)
+            | ir::EffectKind::ReverbDelight(_)
+            | ir::EffectKind::SurroundPanner(_)
+            | ir::EffectKind::Superfast100(_)
+            | ir::EffectKind::Chainsaw(_)
+            | ir::EffectKind::EpPreamps(_)
+            | ir::EffectKind::Fuzz(_)
+            | ir::EffectKind::BigFuzz(_) => [[0.0; 2]; 2],
             // Handled above by `utility_matrix`.
             ir::EffectKind::Gain(_)
             | ir::EffectKind::Matrix(_)

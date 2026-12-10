@@ -1,0 +1,27 @@
+# Standalone release metadata exported to DerpcatMusic/KONTRA.
+# Consumed by shared reusable workflows in Matari-Audio/.github on free GitHub-hosted runners.
+
+[project]
+name = "kontra"
+visibility = "public"
+mirror = "subtree"
+mirror_repo = "DerpcatMusic/KONTRA"
+version_manifest = "plugin/Cargo.toml"
+changelog = "CHANGELOG.md"
+
+[release]
+product_id = "kontra"
+display_name = "KONTRA"
+bundle_stem = "KONTRA"
+plane = "public-mirror"
+channels = ["preview", "stable"]
+r2_publish = false
+github_release = true
+formats = ["CLAP", "VST3", "AU", "Standalone"]
+linux_formats = ["CLAP", "VST3", "Standalone"]
+windows_formats = ["CLAP", "VST3", "Standalone"]
+macos_formats = ["CLAP", "VST3", "AU"]
+macos_bundle_id = "audio.matari.kontra.installer"
+macos_mode = "native-moose"
+moose_package = "kontra-plugin"
+retention = 8

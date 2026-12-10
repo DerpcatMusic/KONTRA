@@ -10,8 +10,12 @@ use kontra_ui_model::{
     self as model, Interface, Kind, MenuItem, Page, PageRef, Range, Rect, Size, Widget, WidgetRef,
 };
 use morf::prelude::{
-    Buttons, Input, Key, KeyPress, Mods, Point, PointerInput, Size as ViewSize, Ui, Vec2,
+    Button, Buttons, Input, Key, KeyPress, Mods, PointerInput, Size as ViewSize, Ui, Vec2,
 };
+
+fn pt(x: f32, y: f32) -> Vec2 {
+    Vec2::new(x, y)
+}
 
 struct Face {
     ui: Ui,
@@ -113,7 +117,16 @@ impl Face {
     }
 
     /// One frame with `input`; the edits it carried.
-    fn frame(&mut self, input: Input) -> Vec<Edit> {
+    fn frame(&mut self, mut input: Input) -> Vec<Edit> {
+        let was_down = self.ui.last_buttons().primary;
+        if input.pointer.pressed.is_none() && !was_down && input.pointer.down.primary {
+            input.pointer.pressed = Some(Button::Primary);
+        }
+        if input.pointer.released.is_none() && was_down && !input.pointer.down.primary {
+            input.pointer.released = Some(Button::Primary);
+        }
+        self.ui
+            .begin_frame(input, ViewSize::new(400., 300.), 1. / 60.);
         let (edits, popup) = input::read(
             &mut self.ui,
             0,
@@ -135,30 +148,20 @@ impl Face {
             Some(menu) => morf::prelude::stack([page, menu]),
             None => page,
         };
-        let frame = self
-            .ui
-            .frame(el, Some(ViewSize::new(400., 300.)), input, 1. / 60.);
-        self.animating = frame.is_ok_and(|f| f.animating);
+        let frame = self.ui.end_frame(el);
+        self.animating = frame.animating;
         edits
     }
 
-    fn at(&self, id: &str) -> Point {
+    fn at(&self, id: &str) -> Vec2 {
         let f = self
             .ui
-            .scene()
-            .and_then(|s| s.surface(id))
-            .map_or((0., 0., 0., 0.), |s| {
-                (
-                    s.frame.x,
-                    s.frame.y,
-                    s.frame.size.width,
-                    s.frame.size.height,
-                )
-            });
-        Point::new(f.0 + f.2 / 2., f.1 + f.3 / 2.)
+            .rect(id)
+            .map_or((0., 0., 0., 0.), |r| (r.x, r.y, r.w, r.h));
+        pt(f.0 + f.2 / 2., f.1 + f.3 / 2.)
     }
 
-    fn pointer(&mut self, pos: Point, down: bool, mods: Mods) -> Vec<Edit> {
+    fn pointer(&mut self, pos: Vec2, down: bool, mods: Mods) -> Vec<Edit> {
         let buttons = if down {
             Buttons::PRIMARY
         } else {
@@ -167,8 +170,9 @@ impl Face {
         self.frame(Input {
             pointer: PointerInput {
                 pos: Some(pos),
-                buttons,
+                down: buttons,
                 mods,
+                ..Default::default()
             },
             ..Default::default()
         })
@@ -200,9 +204,9 @@ fn library_controls_answer_the_pointer_as_kontakt_plays_them() {
     let start = f.at(&knob);
     f.pointer(start, true, Mods::default());
     for dy in [20., 60., 100.] {
-        f.pointer(Point::new(start.x, start.y - dy), true, Mods::default());
+        f.pointer(pt(start.x, start.y - dy), true, Mods::default());
     }
-    f.pointer(Point::new(start.x, start.y - 100.), false, Mods::default());
+    f.pointer(pt(start.x, start.y - 100.), false, Mods::default());
     assert_eq!(f.value(0), 50.);
     // Ctrl with a click: the default.
     let ctrl = Mods {
@@ -247,12 +251,19 @@ fn library_controls_answer_the_pointer_as_kontakt_plays_them() {
     let edit = input::surface(0, 3);
     let start = f.at(&edit);
     f.pointer(start, true, Mods::default());
-    f.pointer(Point::new(start.x, start.y - 20.), true, Mods::default());
-    f.pointer(Point::new(start.x, start.y - 20.), false, Mods::default());
-    let released = f.frame(Input::default());
+    f.pointer(pt(start.x, start.y - 20.), true, Mods::default());
+    // The release frame reports the release (MORF 2 reads the let-go in
+    // the frame it happens, not the one after).
+    let mut released = f.pointer(pt(start.x, start.y - 20.), false, Mods::default());
+    released.extend(f.frame(Input::default()));
     assert_eq!(f.value(3), 5.);
     assert_eq!(released.len(), 1, "a moved drag reports its release too");
-    // A click that moves nothing still reports its release.
+    // A click that moves nothing still reports its release. A pause first,
+    // as a player makes one: MORF 2 counts the drag's press toward a
+    // double click.
+    for _ in 0..30 {
+        f.frame(Input::default());
+    }
     let still = f.click(&edit, Mods::default());
     assert_eq!(
         still.iter().map(|e| &e.to).collect::<Vec<_>>(),
@@ -277,9 +288,9 @@ fn library_controls_answer_the_pointer_as_kontakt_plays_them() {
     // A drag across the table at mid height sets every cell it crosses.
     let table = input::surface(0, 4);
     let mid = f.at(&table);
-    let mut crossed = f.pointer(Point::new(mid.x - 35., mid.y), true, Mods::default());
-    crossed.extend(f.pointer(Point::new(mid.x + 35., mid.y), true, Mods::default()));
-    crossed.extend(f.pointer(Point::new(mid.x + 35., mid.y), false, Mods::default()));
+    let mut crossed = f.pointer(pt(mid.x - 35., mid.y), true, Mods::default());
+    crossed.extend(f.pointer(pt(mid.x + 35., mid.y), true, Mods::default()));
+    crossed.extend(f.pointer(pt(mid.x + 35., mid.y), false, Mods::default()));
     crossed.extend(f.frame(Input::default()));
     assert_eq!(
         crossed.iter().map(|e| e.to.clone()).collect::<Vec<_>>(),
@@ -329,10 +340,7 @@ fn a_value_edit_arrow_steps_one_shown_unit_a_press() {
     f.frame(Input::default());
     let mid = f.at(&input::surface(0, 3));
     // The field is 60x18: its arrows sit in the right 14 points.
-    let (up, down) = (
-        Point::new(mid.x + 26., mid.y - 4.),
-        Point::new(mid.x + 26., mid.y + 4.),
-    );
+    let (up, down) = (pt(mid.x + 26., mid.y - 4.), pt(mid.x + 26., mid.y + 4.));
     let mut press = |p| {
         let mut out = f.pointer(p, true, Mods::default());
         out.extend(f.pointer(p, false, Mods::default()));
@@ -408,9 +416,9 @@ fn a_knob_under_its_own_tap_area_turns_and_still_taps() {
     let start = f.at(&input::surface(0, 1));
     let mut edits = f.pointer(start, true, Mods::default());
     for dy in [20., 60., 100.] {
-        edits.extend(f.pointer(Point::new(start.x, start.y - dy), true, Mods::default()));
+        edits.extend(f.pointer(pt(start.x, start.y - dy), true, Mods::default()));
     }
-    edits.extend(f.pointer(Point::new(start.x, start.y - 100.), false, Mods::default()));
+    edits.extend(f.pointer(pt(start.x, start.y - 100.), false, Mods::default()));
     edits.extend(f.frame(Input::default()));
     assert_eq!(f.value(0), 50.);
     let taps: Vec<_> = (edits.iter())
@@ -470,11 +478,8 @@ fn a_file_selector_selects_on_a_click_and_picks_on_a_double_click() {
     let n = f.tree.widgets.len() - 1;
     f.frame(Input::default());
     let id = input::surface(0, n);
-    let (x, y) =
-        f.ui.scene()
-            .and_then(|s| s.surface(id.as_str()))
-            .map_or((0., 0.), |s| (s.frame.x, s.frame.y));
-    let row = |r: f64| Point::new(x + 40., y + 8. + 17. * r);
+    let (x, y) = f.ui.rect(id.as_str()).map_or((0., 0.), |r| (r.x, r.y));
+    let row = |r: f32| pt(x + 40., y + 8. + 17. * r);
     let a = base.join("a.mid").to_string_lossy().into_owned();
     let mut first = f.pointer(row(1.), true, Mods::default());
     first.extend(f.pointer(row(1.), false, Mods::default()));
@@ -569,11 +574,11 @@ fn a_hover_area_answers_the_pointer_over_it() {
     let n = WidgetRef(f.tree.widgets.len() - 1);
     f.frame(Input::default());
     let at = f.at(&input::surface(0, n.0));
-    let inside = Point::new(at.x + 20., at.y + 10.);
+    let inside = pt(at.x + 20., at.y + 10.);
     let mut edits = f.pointer(inside, false, Mods::default());
     edits.extend(f.pointer(inside, false, Mods::default()));
-    edits.extend(f.pointer(Point::new(5., 5.), false, Mods::default()));
-    edits.extend(f.pointer(Point::new(5., 5.), false, Mods::default()));
+    edits.extend(f.pointer(pt(5., 5.), false, Mods::default()));
+    edits.extend(f.pointer(pt(5., 5.), false, Mods::default()));
     let set: Vec<_> = (edits.iter())
         .filter(|e| e.widget == n)
         .map(|e| &e.to)
@@ -604,11 +609,11 @@ fn a_drag_and_a_held_tap_survive_a_rebuild_that_moves_them() {
     let held = f.at(&input::surface(0, tap));
     // The knob: pressed, then the page puts a label before it.
     f.pointer(knob, true, Mods::default());
-    f.pointer(Point::new(knob.x, knob.y - 20.), true, Mods::default());
+    f.pointer(pt(knob.x, knob.y - 20.), true, Mods::default());
     let label = Widget::new("", PageRef(0), Rect::new(0, 280, 10, 10), Kind::Label);
     f.tree.widgets.insert(0, label.clone());
-    f.pointer(Point::new(knob.x, knob.y - 40.), true, Mods::default());
-    f.pointer(Point::new(knob.x, knob.y - 40.), false, Mods::default());
+    f.pointer(pt(knob.x, knob.y - 40.), true, Mods::default());
+    f.pointer(pt(knob.x, knob.y - 40.), false, Mods::default());
     f.frame(Input::default());
     assert_eq!(
         f.value(1),
@@ -667,7 +672,7 @@ fn a_hover_area_hidden_under_the_pointer_hears_it_leave() {
     let n = f.tree.widgets.len() - 1;
     f.frame(Input::default());
     let at = f.at(&input::surface(0, n));
-    let inside = Point::new(at.x + 20., at.y + 10.);
+    let inside = pt(at.x + 20., at.y + 10.);
     let mut edits = f.pointer(inside, false, Mods::default());
     edits.extend(f.pointer(inside, false, Mods::default()));
     if let Some(w) = f.tree.widgets.get_mut(n) {
@@ -707,8 +712,8 @@ fn a_replacement_tap_at_the_same_panel_offset_does_not_hear_the_release() {
     }
     f.frame(Input::default());
     let at = f.at(&input::surface(0, tap));
-    f.pointer(at, true, Mods::default());
-    let press = f.pointer(at, true, Mods::default());
+    let mut press = f.pointer(at, true, Mods::default());
+    press.extend(f.pointer(at, true, Mods::default()));
     assert!(
         press
             .iter()
@@ -754,14 +759,14 @@ fn an_entry_keeps_its_focus_and_target_if_the_tree_changes_just_after_opening() 
         ..Input::default()
     });
     assert_eq!(f.ui.focus_key(), Some(focus.as_str()));
-    f.frame(Input {
+    let mut edits = f.frame(Input {
         keys: vec![KeyPress {
             key: Key::Enter,
             mods: Mods::default(),
         }],
         ..Input::default()
     });
-    let edits = f.frame(Input::default());
+    edits.extend(f.frame(Input::default()));
     assert_eq!(
         edits.iter().map(|e| (e.widget, &e.to)).collect::<Vec<_>>(),
         [(WidgetRef(b + 1), &Set::Text("second!".into()))]
@@ -797,7 +802,7 @@ fn a_hidden_hover_area_in_another_panel_does_not_hear_the_other_hovered() {
     let hidden = first + 1;
     f.frame(Input::default());
     let at = f.at(&input::surface(0, first));
-    let inside = Point::new(at.x + 10., at.y + 10.);
+    let inside = pt(at.x + 10., at.y + 10.);
     let mut edits = f.pointer(inside, false, Mods::default());
     edits.extend(f.pointer(inside, false, Mods::default()));
     assert!(
@@ -841,8 +846,8 @@ fn binding_param_knob_drag_preserves_fractional_real_value() {
     f.frame(Input::default());
     let start = f.at(&input::surface(0, n));
     let mut edits = f.pointer(start, true, Mods::default());
-    edits.extend(f.pointer(Point::new(start.x, start.y - 30.0), true, Mods::default()));
-    edits.extend(f.pointer(Point::new(start.x, start.y - 30.0), false, Mods::default()));
+    edits.extend(f.pointer(pt(start.x, start.y - 30.0), true, Mods::default()));
+    edits.extend(f.pointer(pt(start.x, start.y - 30.0), false, Mods::default()));
     edits.extend(f.frame(Input::default()));
     let moved = edits
         .iter()

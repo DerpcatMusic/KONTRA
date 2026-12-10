@@ -78,6 +78,7 @@ impl MicMatrix {
                         bus: target,
                         level: 10.0f32.powf(db / 20.0),
                         post_fader,
+                        ..ir::BusSend::DEFAULT
                     })
                     .collect();
                 bus

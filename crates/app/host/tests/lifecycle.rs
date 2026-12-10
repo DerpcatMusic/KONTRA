@@ -25,6 +25,7 @@ fn ksp_instrument(name: &str, source: &str) -> ir::Instrument {
         links: Vec::new(),
         container: None,
         player: false,
+        midi_channel: None,
     });
     inst
 }

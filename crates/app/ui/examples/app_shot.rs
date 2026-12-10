@@ -14,7 +14,7 @@ use kontra_ui::app::{
     self, Action, App, Envelope, Face, Filter, Format, Library, Part, PartTab, Pass, Sound, Stats,
     Zone,
 };
-use morf::prelude::{Buttons, Input, Point, PointerInput, Size, Ui};
+use morf::prelude::{Button, Buttons, Input, PointerInput, Size, Ui, Vec2};
 
 /// This thread's CPU time where Linux reports it, else the wall clock: a
 /// frame's cost on a busy machine is what it ran, not what it waited.
@@ -54,7 +54,7 @@ struct Shot {
 
 impl Shot {
     /// One frame; its cost in µs and whether motion is still running.
-    fn frame(&mut self, input: Input) -> Result<(u128, bool), Box<dyn Error>> {
+    fn frame(&mut self, mut input: Input) -> Result<(u128, bool), Box<dyn Error>> {
         let t = Cpu::now();
         // As the editor does each frame: take in the covers and face pictures decoded since.
         let mut decoding = self.app.covers.as_mut().is_some_and(|c| {
@@ -67,16 +67,21 @@ impl Shot {
                 decoding |= face.pictures.pending() > 0;
             }
         }
+        let was_down = self.ui.last_buttons().primary;
+        if input.pointer.pressed.is_none() && !was_down && input.pointer.down.primary {
+            input.pointer.pressed = Some(Button::Primary);
+        }
+        if input.pointer.released.is_none() && was_down && !input.pointer.down.primary {
+            input.pointer.released = Some(Button::Primary);
+        }
+        let size = Size::new(
+            (f64::from(self.size.0) / self.zoom) as f32,
+            (f64::from(self.size.1) / self.zoom) as f32,
+        );
+        self.ui.begin_frame(input, size, 1. / 60.);
         let r = app::view(&mut self.ui, &mut self.app);
         self.actions.extend(r.changed);
-        let size = Size::new(
-            f64::from(self.size.0) / self.zoom,
-            f64::from(self.size.1) / self.zoom,
-        );
-        let f = self
-            .ui
-            .frame(r.el, Some(size), input, 1. / 60.)
-            .map_err(|e| format!("{e:?}"))?;
+        let f = self.ui.end_frame(r.el);
         Ok((t.elapsed_us(), f.animating || decoding))
     }
 
@@ -113,19 +118,18 @@ impl Shot {
     fn click(&mut self, id: &str) -> Result<(), Box<dyn Error>> {
         let at = self
             .ui
-            .scene()
-            .and_then(|s| s.surface(id))
-            .map(|s| {
-                Point::new(
-                    s.frame.x + s.frame.size.width / 2.,
-                    s.frame.y + s.frame.size.height / 2.,
-                )
-            })
+            .rect(id)
+            .map(|r| Vec2::new(r.x + r.w / 2., r.y + r.h / 2.))
             .ok_or_else(|| format!("no {id} on screen"))?;
-        for buttons in [Buttons::PRIMARY, Buttons::default()] {
+        for (down, pressed, released) in [
+            (Buttons::PRIMARY, Some(Button::Primary), None),
+            (Buttons::default(), None, Some(Button::Primary)),
+        ] {
             let pointer = PointerInput {
                 pos: Some(at),
-                buttons,
+                down,
+                pressed,
+                released,
                 ..Default::default()
             };
             self.frame(Input {
@@ -140,12 +144,8 @@ impl Shot {
     /// Median cost of a frame that scrolls `id` by a wheel notch, as the
     /// user does scrolling it: `{"state":"<id>-scroll","frame_us":..}`.
     fn scroll(&mut self, id: &str) -> Result<(), Box<dyn Error>> {
-        let s = self
-            .ui
-            .scene()
-            .and_then(|s| s.surface(id))
-            .ok_or("no scroller")?;
-        let at = Point::new(s.frame.x + s.frame.size.width / 2., s.frame.y + 40.);
+        let r = self.ui.rect(id).ok_or("no scroller")?;
+        let at = Vec2::new(r.x + r.w / 2., r.y + 40.);
         let mut costs = Vec::new();
         for i in 0..60 {
             let pointer = PointerInput {
@@ -155,7 +155,7 @@ impl Shot {
             let dy = if i < 30 { 40. } else { -40. };
             let input = Input {
                 pointer,
-                wheel: morf::prelude::Vec2::new(0., dy),
+                wheel: Vec2::new(0., dy),
                 ..Default::default()
             };
             costs.push(self.frame(input)?.0);
@@ -541,18 +541,16 @@ fn shoot_kit(s: &mut Shot, preset: &Path) -> Result<(), Box<dyn Error>> {
 
     // Hover over the snare center to verify highlight overlay renders cleanly.
     if let Some((rect, page_size)) = snare_rect
-        && let Some(surf) =
-            s.ui.scene()
-                .and_then(|sc| sc.surface(&kontra_ui::view::page_surface(0)))
+        && let Some(surf) = s.ui.rect(kontra_ui::view::page_surface(0))
     {
         let scale = if page_size.width > 0.0 {
-            surf.frame.size.width / page_size.width
+            f64::from(surf.w) / page_size.width
         } else {
             1.0
         };
-        let pt = Point::new(
-            surf.frame.x + (rect.x + rect.width * 0.5) * scale,
-            surf.frame.y + (rect.y + rect.height * 0.5) * scale,
+        let pt = Vec2::new(
+            surf.x + ((rect.x + rect.width * 0.5) * scale) as f32,
+            surf.y + ((rect.y + rect.height * 0.5) * scale) as f32,
         );
         let input = Input {
             pointer: PointerInput {
@@ -578,6 +576,46 @@ fn shoot_kit(s: &mut Shot, preset: &Path) -> Result<(), Box<dyn Error>> {
             save(&file, w, h, &paint(&s.ui, w, h, s.zoom)?)?;
             println!("{{\"state\":\"kit-swap\",\"width\":{w},\"shot\":{file:?}}}");
         }
+    }
+
+    // Right-click the snare in the picture: its swap menu opens, as the
+    // tray's does.
+    if let Some((rect, page_size)) = snare_rect
+        && let Some(surf) = s.ui.rect(kontra_ui::view::page_surface(0))
+    {
+        let scale = if page_size.width > 0.0 {
+            f64::from(surf.w) / page_size.width
+        } else {
+            1.0
+        };
+        // The snare's hit art is a ring: the top of its head is solid.
+        let pos = Some(Vec2::new(
+            surf.x + ((rect.x + rect.width * 0.5) * scale) as f32,
+            surf.y + ((rect.y + rect.height * 0.19) * scale) as f32,
+        ));
+        let right = Some(Button::Secondary);
+        for (down, pressed, released) in [
+            (Buttons::default(), None, None),
+            (Buttons::SECONDARY, right, None),
+            (Buttons::default(), None, right),
+            (Buttons::default(), None, None),
+        ] {
+            let pointer = PointerInput {
+                pos,
+                down,
+                pressed,
+                released,
+                ..Default::default()
+            };
+            s.frame(Input {
+                pointer,
+                ..Default::default()
+            })?;
+        }
+        let (w, h) = s.size;
+        let file = s.out.join(format!("kit-context-{w}.png"));
+        save(&file, w, h, &paint(&s.ui, w, h, s.zoom)?)?;
+        println!("{{\"state\":\"kit-context\",\"width\":{w},\"shot\":{file:?}}}");
     }
     Ok(())
 }
@@ -662,7 +700,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             s.click(&format!("part-0-tab-{tab}"))?;
             s.save(&tab.to_lowercase())?;
         }
-        s.click("part-0-grid")?;
+        s.click("part-0-map")?;
         s.save("mapping-picked")?;
         s.click("part-0-tab-Sound")?;
         s.save("sound")?;
@@ -670,17 +708,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         s.save("sound-modulation")?;
         s.click("part-0-tab-Articulations")?;
         s.click("mixer")?;
-        if let Some(scene) = s.ui.scene() {
-            let rect = |id: &str| {
-                scene.surface(id).map(|f| {
-                    (
-                        f.frame.x,
-                        f.frame.y,
-                        f.frame.size.width,
-                        f.frame.size.height,
-                    )
-                })
-            };
+        {
+            let rect = |id: &str| s.ui.rect(id).map(|r| (r.x, r.y, r.w, r.h));
             println!(
                 "{{\"state\":\"mixer-metrics\",\"width\":{},\"height\":{},\"rack\":{:?},\"mixer_dock\":{:?},\"keyboard\":{:?}}}",
                 size.0,
@@ -744,10 +773,21 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn paint(ui: &Ui, w: u16, h: u16, zoom: f64) -> Result<Vec<u8>, Box<dyn Error>> {
-    let scene = ui.scene().ok_or("no scene")?;
-    Ok(morf_headless::Raster::new(w, h).draw(scene, zoom)?)
+    let mut px = morf::Pixmap::new(w.into(), h.into());
+    let mut raster = morf::SoftwareRenderer::new(w.into(), h.into());
+    raster.set_scale(zoom as f32);
+    raster.render_scene(ui.scene(), &mut px);
+    Ok(px.data().to_vec())
 }
 
 fn save(file: &Path, w: u16, h: u16, rgba: &[u8]) -> Result<(), Box<dyn Error>> {
-    Ok(morf_headless::write_png(file, w.into(), h.into(), rgba)?)
+    let mut png = png::Encoder::new(
+        std::io::BufWriter::new(std::fs::File::create(file)?),
+        w.into(),
+        h.into(),
+    );
+    png.set_color(png::ColorType::Rgba);
+    png.set_depth(png::BitDepth::Eight);
+    png.write_header()?.write_image_data(rgba)?;
+    Ok(())
 }

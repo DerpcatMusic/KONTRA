@@ -429,6 +429,7 @@ fn script_controller_callback_links_indirect_route_evaluations() {
         arrays: Vec::new(),
         hears_own_releases: false,
         held_release_ends_children: false,
+        midi_channel: None,
     });
     let mut engine = Engine::new_traced(Arc::new(plan), store.client(), RATE, 256);
     level(&mut engine, &[on(60, 1.0)]);

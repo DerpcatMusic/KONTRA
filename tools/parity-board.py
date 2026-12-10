@@ -4,6 +4,9 @@
     tools/parity-board.py                  generate docs/PARITY.md and docs/PARITY.html (and blame new rows)
     tools/parity-board.py --check          fail when snapshots are malformed, dsp-oracle.tsv cites a
                                            missing/failing test, or flagged-claims.tsv is non-empty
+    tools/parity-board.py --ledger         generate machine-attested L0-L4 docs/parity/proof-ledger.json
+                                           and docs/parity/PARITY-LEDGER.md
+    tools/parity-board.py --check-ratchet  CI ratchet gate: fail on any L0-L4 tier drop or fabricated UVI XML attr
     tools/parity-board.py --ksp-manual KSP_Reference_Manual.txt    refresh snapshots/ksp-manual.tsv
     tools/parity-board.py --uvi-reference [DIR]   refresh snapshots/uvi-reference.tsv from lua.uvi.net
                                                   (or from a directory of its saved pages)
@@ -31,7 +34,14 @@ import re
 import subprocess
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+HERE = pathlib.Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from parity_ledger import ledger as proof_ledger
+from parity_ledger import rust_scan, toml_io
+
+ROOT = HERE.parent
 SNAP = ROOT / "docs/parity/snapshots"
 ATTRIBUTION = ROOT / "docs/parity/attribution.tsv"  # local caches, gitignored
 FLAGGED = ROOT / "docs/parity/flagged-claims.tsv"
@@ -43,6 +53,7 @@ STATUSES = ("tested", "done", "partial", "unseen", "missing")
 CACHE = pathlib.Path(os.environ.get("XDG_CACHE_HOME", pathlib.Path.home() / ".cache")) / "kontra-parity-blame"
 
 _TEXT_CACHE = {}
+_CODE_CACHE = {}
 
 
 def read(rel):
@@ -51,6 +62,16 @@ def read(rel):
     if key not in _TEXT_CACHE:
         _TEXT_CACHE[key] = p.read_text(errors="ignore") if p.is_file() else ""
     return _TEXT_CACHE[key]
+
+
+def read_code(rel):
+    """Read file with language comments stripped (`//`, `/* */`, `--`, `{ }`).
+    Comments MUST NEVER match as implemented or tested code."""
+    p = ROOT / rel
+    key = p.as_posix()
+    if key not in _CODE_CACHE:
+        _CODE_CACHE[key] = rust_scan.strip_comments_for_path(p, read(rel))
+    return _CODE_CACHE[key]
 
 
 def tsv(path, header=True):
@@ -64,11 +85,43 @@ def files(*globs):
     return sorted(p for g in globs for p in ROOT.glob(g) if p.is_file() and "target" not in p.parts)
 
 
-def find_regex(paths, pattern):
-    """First repo-relative path in `paths` whose text matches compiled regex `pattern`."""
+_IDENT_RE = re.compile(r"[A-Za-z0-9_]+")
+_TOKEN_INDEX_CACHE = {}
+
+
+def _token_index(paths):
+    """Inverted index `token_lower -> [rel, ...]` in `paths` order, invalidated when `_CODE_CACHE` changes."""
+    key = (ROOT, tuple(paths))
+    cached = _TOKEN_INDEX_CACHE.get(key)
+    if cached is not None and (not paths or cached[1] is read_code(cached[2])):
+        return cached[3]
+    idx = {}
+    rels = []
     for p in paths:
         rel = p.relative_to(ROOT).as_posix()
-        if pattern.search(read(rel)):
+        rels.append(rel)
+        for tok in set(_IDENT_RE.findall(read_code(rel).lower())):
+            idx.setdefault(tok, []).append(rel)
+    first_rel = rels[0] if rels else None
+    first_code = read_code(first_rel) if first_rel is not None else None
+    _TOKEN_INDEX_CACHE[key] = (len(_CODE_CACHE), first_code, first_rel, idx)
+    return idx
+
+
+def find_regex(paths, pattern, token=None):
+    """First repo-relative path in `paths` whose comment-stripped text matches compiled regex `pattern`.
+
+    When `token` is provided (an alphanumeric/underscore identifier required by `pattern`), an
+    inverted token index jumps directly to candidate files in O(1) before running regex.
+    """
+    if token and _IDENT_RE.fullmatch(token):
+        for rel in _token_index(paths).get(token.lower(), ()):
+            if pattern.search(read_code(rel)):
+                return rel
+        return None
+    for p in paths:
+        rel = p.relative_to(ROOT).as_posix()
+        if pattern.search(read_code(rel)):
             return rel
     return None
 
@@ -108,7 +161,8 @@ def ksp_inputs():
     manual = tsv(SNAP / "ksp-manual.tsv")
     status = {}
     for kind, name, st in tsv(SNAP / "ksp-status.tsv", header=False):
-        status[(kind, name.lower() if kind != "par" else name.lstrip("$").upper())] = st
+        key = name.lstrip("$").upper() if kind in ("par", "zpar") else name.lower()
+        status[(kind, key)] = st
     return manual, status
 
 
@@ -214,8 +268,8 @@ EVENT_CONST_TO_KSP = {
 
 
 def handled_event_pars():
-    """`$EVENT_PAR_*` names structurally matched in engine script/midi_in/midi_object handlers."""
-    ev_src = "\n".join(read(p) for p in (
+    """`$EVENT_PAR_*` names structurally matched in comment-stripped engine script/midi handlers."""
+    ev_src = "\n".join(read_code(p) for p in (
         "crates/engine/engine/src/script.rs",
         "crates/engine/engine/src/midi_in.rs",
         "crates/engine/engine/src/midi_object.rs",
@@ -229,17 +283,32 @@ def handled_event_pars():
     return out
 
 
+def _is_real_engine_test_file(rel):
+    """True iff `rel` exercises real `Engine`/`Rack` and does NOT use `MockHost`."""
+    code = read_code(rel)
+    if any(m in code for m in rust_scan._MOCK_HOST_MARKERS):
+        return False
+    return any(m in code for m in rust_scan._REAL_ENGINE_MARKERS)
+
+
 def kontakt_ksp_and_params(manual, status):
-    """The KSP manual's items, split into language items and parameters."""
+    """The KSP manual's items, split into language items and parameters (anti-Goodharting)."""
     tsv_consts = read("crates/script/ksp/data/constants.tsv")
     valued = {l.split("\t")[0].lstrip("$").upper() for l in tsv_consts.splitlines() if l and l[0] != "#"}
-    valued |= {n.lstrip("~").upper() for n in re.findall(r'"(~NI_[A-Z_]+)"', read("crates/script/ksp/src/consts.rs"))}
+    valued |= {n.lstrip("~").upper() for n in re.findall(r'"(~NI_[A-Z_]+)"', read_code("crates/script/ksp/src/consts.rs"))}
     vendor = {l.strip().lstrip("$%~@!").upper() for l in read("crates/script/ksp/data/vendor_constants.txt").splitlines()
               if l.strip() and l[0] != "#"}
-    # Only real Rust KSP tests and measured oracle probes verify KSP items (no `.lua` constant dumps).
+    # ONLY real Engine/Rack behavioral Rust tests (NEVER parser-only crates/script/ksp/tests,
+    # NEVER MockHost, NEVER comments) + real measured Kontakt 8 oracle probes.
     ksp_test_paths = [
-        p for p in files("crates/script/ksp/tests/**/*.rs", "crates/app/host/tests/**/*.rs")
-        if re.search("ksp", read(p.relative_to(ROOT).as_posix()), re.I)
+        p
+        for p in files(
+            "crates/app/host/tests/**/*.rs",
+            "crates/engine/engine/tests/**/*.rs",
+            "crates/format/kontakt/tests/**/*.rs",
+        )
+        if _is_real_engine_test_file(p.relative_to(ROOT).as_posix())
+        and re.search("ksp|on init|ENGINE_PAR_|CONTROL_PAR_", read_code(p.relative_to(ROOT).as_posix()), re.I)
     ] + [p for p in files("tools/kontakt-oracle/probes/ksp/*.kspp") if p.with_suffix(".measured").is_file()]
     measured_probe_paths = [
         p for p in files("tools/kontakt-oracle/probes/ksp/*.kspp", "tools/ksp-ui/probes/*.ksp")
@@ -251,14 +320,13 @@ def kontakt_ksp_and_params(manual, status):
     disp_file = "docs/re/kontakt-bindings/engine-par-disp.tsv"
     ui_paths = [p for d in ("crates/app/face/src", "crates/app/ui/src", "crates/engine/script-ui/src", "crates/app/host/src")
                 for p in sorted((ROOT / d).rglob("*.rs"))]
-    ui_text = "\n".join(read(p.relative_to(ROOT).as_posix()) for p in ui_paths)
-    ui_actions = set(re.findall(r"Action::(\w+)", ui_text))
+    ui_text = "\n".join(read_code(p.relative_to(ROOT).as_posix()) for p in ui_paths)
     ui_names = set(re.findall(r'"\$((?:CONTROL_PAR|UI_WF_PROP|UI_WAVEFORM|NI_MOUSE)[A-Z0-9_]*)"', ui_text))
     ev_handled = handled_event_pars()
     src_paths = files("crates/script/ksp/src/**/*.rs", "crates/engine/vm/src/**/*.rs",
                       "crates/engine/engine/src/**/*.rs", "crates/engine/script-ui/src/**/*.rs",
                       "crates/app/face/src/**/*.rs")
-    plan = read("crates/engine/plan/src/script.rs")
+    plan = read_code("crates/engine/plan/src/script.rs")
     ran = set(re.findall(r"pub (\w+):", plan[plan.index("pub struct Callbacks"):].split("\n}", 1)[0]))
     CB = {"init": "init", "note": "note", "release": "release", "controller": "controller", "poly_at": "polyat",
           "ui_control": "uicontrol", "ui_controls": "uicontrols", "ui_update": "uiupdate", "listener": "listener",
@@ -276,6 +344,7 @@ def kontakt_ksp_and_params(manual, status):
         for col in (cols[0], cols[3] if len(cols) > 3 else ""):
             if col.startswith("$ENGINE_PAR_"):
                 clamp_map.setdefault(col.lstrip("$").upper(), clamp_rel)
+    k_disq = proof_ledger._detect_kontakt_disqualifiers(ROOT)
 
     ksp, pars = [], []
     for item in manual:
@@ -286,8 +355,10 @@ def kontakt_ksp_and_params(manual, status):
             continue
         if kind == "par":  # $ENGINE_PAR_*: value law, display text, range, drives sound
             law_ev = law_map.get(bare)
-            # acts: the engine plays it; HeldOnly (`Opaque` and `GroupHeld`) reports `held`.
-            cells = [law_ev is not None, bare in disp, bare in clamp_map, status.get(("par", bare)) == "carried"]
+            # acts: ONLY active engine wiring; HeldOnly (`Opaque`/`GroupHeld`/`held`/`held_noop`) NEVER acts!
+            st_par = status.get(("par", bare))
+            acts = st_par in ("wired", "proved", "carried")
+            cells = [law_ev is not None, bare in disp, bare in clamp_map, acts]
             ev = (law_ev, name) if law_ev else (disp_file, name) if cells[1] else None
             if not ev and cells[3]:
                 ev = ("docs/parity/snapshots/ksp-status.tsv", bare)
@@ -295,7 +366,8 @@ def kontakt_ksp_and_params(manual, status):
             continue
         if kind in ("uipar", "evpar"):  # $CONTROL_PAR_*, $ZONE_PAR_*, $EVENT_PAR_*: measured law, acts
             if bare.startswith("ZONE_PAR"):
-                acts = status.get(("par", bare)) == "carried"
+                st_z = status.get(("zpar", bare), status.get(("par", bare)))
+                acts = st_z in ("wired", "proved", "carried")
                 group = "$ZONE_PAR"
             elif kind == "evpar":
                 acts = bare in ev_handled
@@ -304,43 +376,56 @@ def kontakt_ksp_and_params(manual, status):
                 acts = bare in ui_names
                 group = "$CONTROL_PAR"
             tok_rx = re.compile(rf"[$%]{re.escape(bare)}\b", re.I)
-            probe = find_regex(measured_probe_paths, tok_rx)
+            probe = find_regex(measured_probe_paths, tok_rx, bare)
             cells = [probe is not None, None, None, acts]
-            ev = (probe, name) if probe else (find_regex(src_paths, tok_rx), name) if acts else None
+            ev = (probe, name) if probe else (find_regex(src_paths, tok_rx, bare), name) if acts else None
             if ev and not ev[0]:
                 ev = None
             pars.append(row(f"kontakt.par.{bare}", "kontakt.par", group, name, grade(cells), ev, cells_note(cells)))
             continue
         ev = None
+        note = sec
         if kind == "fn":
             st = status.get(("fn", key))
-            got = {"vm": "done", "answered": "done", "partial": "partial", "missing": "missing"}.get(st, "missing")
-            if got in ("partial", "missing") and "".join(w.capitalize() for w in key.split("_")) in ui_actions:
-                got = "done"
-            group, rid = "commands", f"kontakt.ksp.cmd.{key}"
+            rid = f"kontakt.ksp.cmd.{key}"
+            disq = k_disq.get(rid, "")
+            if disq or st in ("stub_noop", "held_noop"):
+                got = "partial" if st == "held_noop" else "missing"
+                note = f"{sec} ({disq or st})"
+            else:
+                got = {"proved": "done", "wired": "done", "vm": "done", "answered": "done", "partial": "partial", "missing": "missing"}.get(st, "missing")
+            group = "commands"
+            tok = key
             test_rx = re.compile(rf"\b{re.escape(key)}\s*\(", re.I)
             src_rx = re.compile(rf"\b{re.escape(key)}\b", re.I)
         elif kind == "cb":
             got = "missing" if name not in CB else "partial" if name not in ran else "done"
             group, rid = "callbacks", f"kontakt.ksp.cb.{key}"
+            tok = key
             test_rx = re.compile(rf"\bon\s+{re.escape(key)}\b", re.I)
             src_rx = re.compile(rf"\b{re.escape(key)}\b", re.I)
         else:
-            known_fn = any(("fn", p + key) in status for p in ("", "$", "%"))
-            got = "done" if known_fn or bare in ui_names or bare in valued else "partial" if bare in vendor else "missing"
-            group = "built-in variables" if kind == "var" else "constants and names"
+            known_fn = any(status.get(("fn", p + key)) in ("proved", "wired", "vm", "answered") for p in ("", "$", "%"))
             rid = f"kontakt.ksp.{'var' if kind == 'var' else 'const'}.{bare}"
+            disq = k_disq.get(rid, "")
+            if disq:
+                got = "partial"
+                note = f"{sec} ({disq})"
+            else:
+                got = "done" if known_fn or bare in ui_names or bare in valued else "partial" if bare in vendor else "missing"
+            group = "built-in variables" if kind == "var" else "constants and names"
+            tok = bare
             test_rx = re.compile(rf"[$%~@!]{re.escape(bare)}\b", re.I)
             src_rx = re.compile(rf"\b{re.escape(bare)}\b", re.I)
         if got == "done":
-            t = find_regex(ksp_test_paths, test_rx)
+            t = find_regex(ksp_test_paths, test_rx, tok)
             if t:
                 got, ev = "tested", (t, key)
             else:
-                s = find_regex(src_paths, src_rx)
+                s = find_regex(src_paths, src_rx, tok)
                 if s:
                     ev = (s, key)
-        ksp.append(row(rid, "kontakt.ksp", group, name, got, ev, sec))
+        ksp.append(row(rid, "kontakt.ksp", group, name, got, ev, note))
     return ksp, pars
 
 
@@ -350,16 +435,23 @@ def cells_note(cells):
 
 
 def modulation_targets():
-    code = read_dir("crates/format/kontakt/src")
+    """Grade Kontakt modulation targets strictly from structural TargetKind in modulation.rs.
+    NeedsIr(...) and Sidechain NEVER count as `acts=True` or `done`."""
+    impls = rust_scan.parse_kontakt_modulation_rs(read("crates/format/kontakt/src/modulation.rs"))
     out = []
     for r in tsv(SNAP / "modulation-targets.tsv"):
         p = r["param"]
         if p == "UNREGISTERED":
             continue
-        cells = [bool(r["template"]), None, "UNPROVED" not in r["notes"], f'"{p}"' in code]
-        ev = (find_in_dir("crates/format/kontakt/src", f'"{p}"'), p) if cells[3] else ("docs/parity/snapshots/modulation-targets.tsv", p)
+        impl = impls.get(p)
+        wired = bool(impl and impl.wired)
+        cells = [bool(r["template"]), None, "UNPROVED" not in r["notes"], wired]
+        ev = ("crates/format/kontakt/src/modulation.rs", p) if wired else ("docs/parity/snapshots/modulation-targets.tsv", p)
+        note = cells_note(cells)
+        if impl and not impl.wired:
+            note += f" (unwired: {impl.kind})"
         out.append(row(f"kontakt.par.MOD_{p}", "kontakt.par", "modulation targets", f"{p} (target {r['target_id']})",
-                       grade(cells), ev, cells_note(cells)))
+                       grade(cells), ev, note))
     return out
 
 
@@ -568,7 +660,7 @@ def kontakt_dsp(status):
         for r in tsv(f):
             if r["class"] != "BParFX":
                 own.setdefault(key_of(r["effect"].removeprefix("Effects/")), set()).add(r["par"].lstrip("$").upper())
-    played = {n for (k, n), st in status.items() if k == "par" and st == "carried"}
+    played = {n for (k, n), st in status.items() if k == "par" and st in ("wired", "proved", "carried")}
     out = []
     for m in re.finditer(r'(fx|model)\((0x[0-9a-f]+|&crate::[\w:]+), "([^"]+)", [^\n]*?(Read|Unread|\|s\|)', table):
         kind, name = m[1], m[3]
@@ -610,20 +702,50 @@ def kontakt_dsp(status):
 
 # ------------------------------------------------------------------ UVI Falcon
 def uvi():
-    """UVI Falcon from its public script reference (snapshots/uvi-reference.tsv, cited per row)."""
+    """UVI Falcon from its public script reference + UVI 4.0.9 ABI validation (anti-Goodharting).
+
+    Never credits MockHost-only tests (`uvi_api_parity.rs`), comments, `report: nothing` laundered
+    modules, fabricated XML attributes, dead `__midi_flags`, or wrong Lua signatures.
+    """
     ref = tsv(SNAP / "uvi-reference.tsv")
-    lua_src = "\n".join(read(p) for p in ("crates/script/lua/src/prelude.lua", "crates/script/lua/src/widgets.lua")) \
-        + read_dir("crates/script/lua/src")
-    lua_test_paths = files("crates/script/lua/tests/**/*", "crates/format/uvi/src/program/tests.rs")
+    lua_src = "\n".join(read_code(p) for p in ("crates/script/lua/src/prelude.lua", "crates/script/lua/src/widgets.lua")) \
+        + "\n" + "\n".join(rust_scan.strip_rust_comments(t) for t in _read_tree("crates/script/lua/src").values())
+    # ONLY real Engine/Rack behavioral tests (NEVER MockHost!)
+    lua_test_paths = [
+        p for p in files("crates/app/host/tests/**/*.rs", "crates/engine/engine/tests/**/*.rs")
+        if _is_real_engine_test_file(p.relative_to(ROOT).as_posix())
+    ]
     probe = {}
     for l in read("crates/script/lua/tests/uvi_ui/probe.expected").splitlines():
         if ": " in l:
             k, v = l.rsplit(": ", 1)
             probe[k] = v
-    uvi_code = "\n".join(t for p, t in sorted(_read_tree("crates/format/uvi/src").items()) if not p.endswith("tests.rs"))
-    uvi_test = read("crates/format/uvi/src/program/tests.rs") + "\n".join(
-        t[t.find("#[cfg(test)]"):] for t in _read_tree("crates/format/uvi/src").values() if "#[cfg(test)]" in t)
+    uvi_code = "\n".join(
+        rust_scan.strip_rust_comments(t)
+        for p, t in sorted(_read_tree("crates/format/uvi/src").items())
+        if not p.endswith("tests.rs")
+    )
+    uvi_test = "\n".join(
+        read_code(p.relative_to(ROOT).as_posix())
+        for p in lua_test_paths
+    )
     features = {r["name"]: r["coverage"] for r in tsv(SNAP / "uvi-elements.tsv")}
+
+    # Load UVI ABI & run automated fabrication/laundering + Lua signature disqualifiers
+    uvi_abi_path = ROOT / "docs/parity/uvi_abi.toml"
+    uvi_abi = toml_io.load_toml(uvi_abi_path) if uvi_abi_path.is_file() else {"xml_elements": []}
+    el_abi_map = {e["name"]: set(e["attrs"]) for e in uvi_abi.get("xml_elements", [])}
+    uvi_audit = rust_scan.audit_uvi_against_abi(ROOT, el_abi_map) if el_abi_map else rust_scan.UviSchemaAudit()
+    u_disq = proof_ledger._detect_uvi_disqualifiers(ROOT, uvi_abi, uvi_audit)
+
+    # Extract per-element valid attrs from UviModule blocks so uvi.par does not cross-credit unrelated tags
+    mod_attrs_by_tag = {}
+    for p, t in _read_tree("crates/format/uvi/src").items():
+        if p.endswith("tests.rs"):
+            continue
+        for mod in rust_scan.parse_uvi_modules_rs(t, p):
+            mod_attrs_by_tag[mod.tag] = set(mod.attrs)
+
     out = []
     for r in ref:
         kind, group, owner, name = r["kind"], r["group"], r["owner"], r["name"]
@@ -631,11 +753,21 @@ def uvi():
         if kind in ("function", "member"):
             full = f"{owner}.{name}" if owner else name
             in_probe = probe.get(full)
+            disq = (
+                u_disq.get(f"uvi.lua.cb.{name}")
+                or u_disq.get(f"uvi.lua.fn.{name}")
+                or u_disq.get(f"uvi.lua.class.{full}")
+                or ""
+            )
             defined = re.search(rf"(function\s+(?:[\w.:]*[.:])?{re.escape(name)}\b|\b{re.escape(name)}\s*=|\"{re.escape(name)}\")", lua_src)
             call_rx = re.compile(rf"(?:[.:]\s*{re.escape(name)}\b|\b{re.escape(name)}\s*\()")
-            t = find_regex(lua_test_paths, call_rx)
-            if in_probe == "ok":
-                st, ev = "tested", ("crates/script/lua/tests/uvi_ui/probe.expected", f"{full}: ok")
+            t = find_regex(lua_test_paths, call_rx, name)
+            note = cite
+            if disq:
+                st, ev = ("partial" if defined else "missing"), None
+                note = f"{cite} ({disq})"
+            elif in_probe == "ok":
+                st, ev = "done", ("crates/script/lua/tests/uvi_ui/probe.expected", f"{full}: ok")
             elif in_probe:
                 st, ev = "partial", ("crates/script/lua/tests/uvi_ui/probe.expected", full)
             elif defined and t:
@@ -645,26 +777,36 @@ def uvi():
             else:
                 st, ev = "missing", None
             area = "uvi.ui" if r["group"] == "UI" else "uvi.api"
-            out.append(row(f"{area}.{full}", area, owner or group, full, st, ev, cite))
+            out.append(row(f"{area}.{full}", area, owner or group, full, st, ev, note))
         elif kind == "element":
             t = ptype(r["display"]) if group == "FX" else group.lower()
             lit = f'"{name}"' in uvi_code or f"<{name}" in uvi_code
             cov = features.get(name, "")
-            drv = lit and any(w in cov for w in ("mapped", "runtime-consumed"))
-            tested = f"<{name}" in uvi_test or f'"{name}"' in uvi_test
+            disq = u_disq.get(f"uvi.xml.elem.{name}", "")
+            drv = lit and (not disq) and any(w in cov for w in ("mapped", "runtime-consumed"))
+            tested = (not disq) and (f"<{name}" in uvi_test or f'"{name}"' in uvi_test)
             ev = (_uvi_file(name), name) if lit else None
             label = r["display"]
-            out.append(row(f"uvi.dsp.{name}.ir", "uvi.dsp", t, f"{label}: in IR", "tested" if lit and tested else "done" if lit else "missing", ev, cite))
-            out.append(row(f"uvi.dsp.{name}.driven", "uvi.dsp", t, f"{label}: driven", "done" if drv else "partial" if lit else "missing",
-                           ("docs/parity/snapshots/uvi-elements.tsv", name) if drv else None, cov))
+            ir_st = "partial" if (lit and disq) else ("tested" if lit and tested else "done" if lit else "missing")
+            drv_st = "partial" if (lit and disq) else ("done" if drv else "partial" if lit else "missing")
+            ir_note = f"{cite} ({disq})" if disq else cite
+            drv_note = f"{cov} ({disq})" if disq else cov
+            out.append(row(f"uvi.dsp.{name}.ir", "uvi.dsp", t, f"{label}: in IR", ir_st, ev, ir_note))
+            out.append(row(f"uvi.dsp.{name}.driven", "uvi.dsp", t, f"{label}: driven", drv_st,
+                           ("docs/parity/snapshots/uvi-elements.tsv", name) if drv else None, drv_note))
             out.append(row(f"uvi.dsp.{name}.measured", "uvi.dsp", t, f"{label}: output vs oracle", "missing", None,
                            "no UVI oracle in the repo yet"))
         elif kind == "param":
-            lit = f'"{name}"' in uvi_code
-            el_driven = f'"{owner}"' in uvi_code and any(w in features.get(owner, "") for w in ("mapped", "runtime-consumed"))
+            el_disq = u_disq.get(f"uvi.xml.elem.{owner}", "")
+            if owner in mod_attrs_by_tag:
+                lit = (name in mod_attrs_by_tag[owner]) and not el_disq
+            else:
+                lit = (f'"{owner}"' in uvi_code) and (f'"{name}"' in uvi_code) and not el_disq
+            el_driven = (not el_disq) and (f'"{owner}"' in uvi_code) and any(w in features.get(owner, "") for w in ("mapped", "runtime-consumed"))
             cells = [lit, None, lit and _ranged(uvi_code, name), lit and el_driven]
             ev = (_uvi_file(f'"{name}"'), name) if lit else None
-            out.append(row(f"uvi.par.{owner}.{name}", "uvi.par", group, f"{owner}.{name}", grade(cells), ev, cells_note(cells)))
+            note = cells_note(cells) + (f" ({el_disq})" if el_disq else "")
+            out.append(row(f"uvi.par.{owner}.{name}", "uvi.par", group, f"{owner}.{name}", grade(cells), ev, note))
     return out
 
 
@@ -1208,6 +1350,10 @@ def build(refresh):
 
 def main():
     args = sys.argv[1:]
+    if args[:1] == ["--ledger"]:
+        return proof_ledger.main(args[1:])
+    if args[:1] == ["--check-ratchet"]:
+        return proof_ledger.main(args)
     if args[:1] == ["--ksp-manual"]:
         return refresh_ksp_manual(args[1])
     if args[:1] == ["--uvi-reference"]:

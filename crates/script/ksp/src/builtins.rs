@@ -373,7 +373,7 @@ builtins! {
         GetKeyrangeMaxNote "get_keyrange_max_note" [I] 0 Int;
         GetKeyrangeName "get_keyrange_name" [I] 0 Text;
         SetMapEditorEventColor "set_map_editor_event_color" [I] 0 Void;
-        LoadKompleteUi "load_komplete_ui" [] 0 Void;
+        LoadKompleteUi "load_komplete_ui" [S] 1 Void;
         // Zone, sample and music-information commands (KSP manual: Zone Commands,
         // Music Information Retrieval). A `W` argument is a variable the command sets.
         GetSample "get_sample" [I I] 0 Text;
@@ -484,6 +484,8 @@ impl Builtin {
             Self::KeyDown | Self::PolyAt => 128,
             Self::Cc | Self::CcTouched => 130,
             Self::KeyDownOct => 12,
+            // Max system-array bound for indexing; `num_elements(...)` emits dynamic
+            // `Action::NumGroupsAffected` / `Action::NumGroupsSelected` at runtime.
             Self::GroupsSelected | Self::GroupsAffected => 4096,
             // Most user zones an instrument may have (the manual).
             Self::UserZoneIds => 1024,

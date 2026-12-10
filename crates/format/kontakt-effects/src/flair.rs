@@ -210,10 +210,10 @@ crate::define_array_effect! {
     prefix: "FLAIR_",
     rows: [
         0 => MODE : raw,         1 => CHORD : raw,         2 => INVERT_PHASE : raw,
-        3 => RATE : unit,        5 => FEEDBACK : unit,     6 => AMOUNT : unit,
-        7 => WIDTH : unit,       8 => PITCH : raw,         9 => DAMPING : unit,
-        10 => VOICES : unit,    11 => DETUNE : unit,      12 => MIX : unit,
-        13 => OFFSET : unit,    14 => SCANMODE : raw,
+        3 => RATE : unit,        4 => RATE_UNIT : raw,     5 => FEEDBACK : unit,
+        6 => AMOUNT : unit,      7 => WIDTH : unit,        8 => PITCH : raw,
+        9 => DAMPING : unit,    10 => VOICES : unit,      11 => DETUNE : unit,
+       12 => MIX : unit,        13 => OFFSET : unit,      14 => SCANMODE : raw,
     ]
 }
 

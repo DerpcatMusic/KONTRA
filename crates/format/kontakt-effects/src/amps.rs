@@ -1,10 +1,10 @@
 //! Amplifier models: Twang (`0x23`), Jump (`0x4d`), Van51 (`0x52`), AC Box
-//! (`0x53`), Hot Solo (`0x54` v`0x10`), and Bass Pro (`0x61`), mapped onto
-//! [`ir::AmpStack`].
+//! (`0x53`), Hot Solo (`0x54` v`0x10`), Bass Invader (`0x54` v`0x51..=0x52`),
+//! and Bass Pro (`0x61`), mapped onto [`ir::AmpStack`].
 
 use kontra_ir as ir;
 
-use crate::module::{Cursor, MixMode, Module, bool_f, eq_db, exp_range, ids, unit};
+use crate::module::{Cursor, MixMode, eq_db, exp_range, ids, unit};
 
 pub(crate) const fn base_amp(voicing: ir::AmpVoicing) -> ir::AmpStack {
     ir::AmpStack {
@@ -316,69 +316,51 @@ pub mod hot_solo {
 pub mod bass_pro {
     use super::*;
 
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    pub struct BassPro {
-        pub gain: f32,
-        pub bass: f32,
-        pub mid: f32,
-        pub midfreq: f32,
-        pub treble: f32,
-        pub drive: f32,
-        pub master: f32,
-        pub geq_bands: [f32; 9],
-        pub geq_volume: f32,
-        pub ultra_lo: bool,
-        pub ultra_hi: bool,
-        pub bright: bool,
-        pub geq: bool,
-        pub mono: bool,
-    }
-
-    pub const INIT: BassPro = BassPro {
-        gain: 0.5,
-        bass: 0.5,
-        mid: 0.5,
-        midfreq: 0.5,
-        treble: 0.5,
-        drive: 0.35,
-        master: 0.5,
-        geq_bands: [0.5; 9],
-        geq_volume: 0.5,
-        ultra_lo: false,
-        ultra_hi: false,
-        bright: false,
-        geq: false,
-        mono: false,
-    };
-
-    #[must_use]
-    pub fn saved(version: u16, public: &[u8]) -> Option<BassPro> {
-        if version != 0x10 {
-            return None;
-        }
-        let mut cur = Cursor::new(public);
-        Some(BassPro {
-            gain: cur.f32()?,
-            bass: cur.f32()?,
-            mid: cur.f32()?,
-            midfreq: cur.f32()?,
-            treble: cur.f32()?,
-            drive: cur.f32()?,
-            master: cur.f32()?,
-            geq_bands: cur.f32_array()?,
-            geq_volume: cur.f32()?,
-            ultra_lo: cur.bool()?,
-            ultra_hi: cur.bool()?,
-            bright: cur.bool()?,
-            geq: cur.bool()?,
-            mono: cur.bool()?,
-        })
+    crate::define_effect! {
+        struct BassPro,
+        init: INIT,
+        id: ids::BASS_PRO,
+        module_id: 0x61,
+        versions: (0x10, 0x10),
+        name: "Bass Pro",
+        script_type: 47,
+        mix: MixMode::InPlace,
+        saved: 0x10,
+        build: |s| ir::EffectKind::AmpStack(amp(s)),
+        fields: [
+            (gain:       f32  = 0.5,   "$ENGINE_PAR_BASSPRO_GAIN"),
+            (bass:       f32  = 0.5,   "$ENGINE_PAR_BASSPRO_BASS"),
+            (mid:        f32  = 0.5,   "$ENGINE_PAR_BASSPRO_MID"),
+            (midfreq:    f32  = 0.5,   "$ENGINE_PAR_BASSPRO_MIDFREQ"),
+            (treble:     f32  = 0.5,   "$ENGINE_PAR_BASSPRO_TREBLE"),
+            (drive:      f32  = 0.35,  "$ENGINE_PAR_BASSPRO_DRIVE"),
+            (master:     f32  = 0.5,   "$ENGINE_PAR_BASSPRO_MASTER"),
+            (geq_40:     f32  = 0.5,   "$ENGINE_PAR_BASSPRO_GEQ_40"),
+            (geq_90:     f32  = 0.5,   "$ENGINE_PAR_BASSPRO_GEQ_90"),
+            (geq_180:    f32  = 0.5,   "$ENGINE_PAR_BASSPRO_GEQ_180"),
+            (geq_300:    f32  = 0.5,   "$ENGINE_PAR_BASSPRO_GEQ_300"),
+            (geq_500:    f32  = 0.5,   "$ENGINE_PAR_BASSPRO_GEQ_500"),
+            (geq_1k:     f32  = 0.5,   "$ENGINE_PAR_BASSPRO_GEQ_1K"),
+            (geq_2k:     f32  = 0.5,   "$ENGINE_PAR_BASSPRO_GEQ_2K"),
+            (geq_4k:     f32  = 0.5,   "$ENGINE_PAR_BASSPRO_GEQ_4K"),
+            (geq_10k:    f32  = 0.5,   "$ENGINE_PAR_BASSPRO_GEQ_10K"),
+            (geq_volume: f32  = 0.5,   "$ENGINE_PAR_BASSPRO_GEQ_VOLUME"),
+            (ultra_lo:   bool = false, "$ENGINE_PAR_BASSPRO_ULTRALO"),
+            (ultra_hi:   bool = false, "$ENGINE_PAR_BASSPRO_ULTRAHI"),
+            (bright:     bool = false, "$ENGINE_PAR_BASSPRO_BRIGHT"),
+            (geq:        bool = false, "$ENGINE_PAR_BASSPRO_GEQ"),
+            (mono:       bool = false, "$ENGINE_PAR_BASSPRO_MONO"),
+        ]
     }
 
     #[must_use]
     pub fn amp(s: BassPro) -> ir::AmpStack {
         let g = unit(s.gain);
         let mst = unit(s.master);
+        let geq_bands = [
+            s.geq_40, s.geq_90, s.geq_180, s.geq_300, s.geq_500, s.geq_1k, s.geq_2k, s.geq_4k,
+            s.geq_10k,
+        ];
         ir::AmpStack {
             preamp_gain: 2.71 * 5.0f32.powf(g - 0.5),
             drive: unit(s.drive),
@@ -391,130 +373,194 @@ pub mod bass_pro {
             mid_hz: exp_range(s.midfreq, 220.0, 3_000.0),
             treble_db: eq_db(s.treble, 10.0),
             geq_enabled: s.geq,
-            geq_db: s.geq_bands.map(|b| eq_db(b, 12.0)),
+            geq_db: geq_bands.map(|b| eq_db(b, 12.0)),
             geq_gain_db: eq_db(s.geq_volume, 12.0),
             mono: s.mono,
             ..base_amp(ir::AmpVoicing::BassTube)
         }
     }
+}
 
-    pub static MODULE: Module = Module {
-        id: ids::BASS_PRO,
-        module_id: 0x61,
-        versions: (0x10, 0x10),
-        name: "Bass Pro",
-        script_type: 47,
+/// Bass Invader (`0x54`, v`0x51..=0x52`, `$EFFECT_TYPE_BASSINVADER` = 20).
+/// Shares chunk id `0x54` with Hot Solo (v`0x10`); disambiguated by version.
+pub mod bass_invader {
+    use super::*;
+
+    crate::define_effect! {
+        struct BassInvader,
+        init: INIT,
+        id: ids::BASS_INVADER,
+        module_id: 0x54,
+        versions: (0x51, 0x52),
+        name: "Bass Invader",
+        script_type: 20,
         mix: MixMode::InPlace,
-        knobs: crate::module::KNOBS.split_at(22).0,
-        build: |v| {
-            let [
-                gain,
-                bass,
-                mid,
-                midfreq,
-                treble,
-                drive,
-                master,
-                g0,
-                g1,
-                g2,
-                g3,
-                g4,
-                g5,
-                g6,
-                g7,
-                g8,
-                geq_volume,
-                ultra_lo,
-                ultra_hi,
-                bright,
-                geq,
-                mono,
-            ] = *v
-            else {
-                return None;
-            };
-            Some(ir::EffectKind::AmpStack(amp(BassPro {
-                gain,
-                bass,
-                mid,
-                midfreq,
-                treble,
-                drive,
-                master,
-                geq_bands: [g0, g1, g2, g3, g4, g5, g6, g7, g8],
-                geq_volume,
-                ultra_lo: ultra_lo >= 0.5,
-                ultra_hi: ultra_hi >= 0.5,
-                bright: bright >= 0.5,
-                geq: geq >= 0.5,
-                mono: mono >= 0.5,
-            })))
-        },
-    };
-
-    #[must_use]
-    pub fn model(s: BassPro) -> ir::KnobModel {
-        let [g0, g1, g2, g3, g4, g5, g6, g7, g8] = s.geq_bands;
-        MODULE.knob_model(&[
-            s.gain,
-            s.bass,
-            s.mid,
-            s.midfreq,
-            s.treble,
-            s.drive,
-            s.master,
-            g0,
-            g1,
-            g2,
-            g3,
-            g4,
-            g5,
-            g6,
-            g7,
-            g8,
-            s.geq_volume,
-            bool_f(s.ultra_lo),
-            bool_f(s.ultra_hi),
-            bool_f(s.bright),
-            bool_f(s.geq),
-            bool_f(s.mono),
-        ])
+        build: |s| ir::EffectKind::AmpStack(amp(s)),
+        fields: [
+            (volume:      f32  = 0.5,   "$ENGINE_PAR_BASSINVADER_VOLUME"),
+            (treble:      f32  = 0.5,   "$ENGINE_PAR_BASSINVADER_TREBLE"),
+            (hi_mid:      f32  = 0.5,   "$ENGINE_PAR_BASSINVADER_HI_MID"),
+            (lo_mid:      f32  = 0.5,   "$ENGINE_PAR_BASSINVADER_LO_MID"),
+            (bass:        f32  = 0.5,   "$ENGINE_PAR_BASSINVADER_BASS"),
+            (boost:       f32  = 0.35,  "$ENGINE_PAR_BASSINVADER_BOOST"),
+            (master:      f32  = 0.5,   "$ENGINE_PAR_BASSINVADER_MASTER"),
+            (lo_cut:      bool = false, "$ENGINE_PAR_BASSINVADER_LO_CUT"),
+            (mid_contour: bool = false, "$ENGINE_PAR_BASSINVADER_MID_CONTOUR"),
+            (hi_boost:    bool = false, "$ENGINE_PAR_BASSINVADER_HI_BOOST"),
+            (mono:        bool = false, "$ENGINE_PAR_BASSINVADER_MONO"),
+        ]
     }
 
     #[must_use]
-    pub fn slot_type() -> ir::SlotType {
-        MODULE.slot_type_model(model(INIT))
+    pub fn saved(version: u16, public: &[u8]) -> Option<BassInvader> {
+        if !matches!(version, 0x51 | 0x52) {
+            return None;
+        }
+        let mut cur = Cursor::new(public);
+        Some(BassInvader {
+            volume: cur.f32()?,
+            treble: cur.f32()?,
+            hi_mid: cur.f32()?,
+            lo_mid: cur.f32()?,
+            bass: cur.f32()?,
+            boost: cur.f32()?,
+            master: cur.f32()?,
+            lo_cut: cur.bool()?,
+            mid_contour: cur.bool()?,
+            hi_boost: cur.bool()?,
+            mono: if version >= 0x52 { cur.bool()? } else { false },
+        })
     }
 
     #[must_use]
-    pub fn rows() -> [(&'static str, ir::KnobTarget, ir::Law); 22] {
-        crate::knob_rows!(
-            "BASSPRO_";
-            0 => GAIN : unit,    1 => BASS : unit,     2 => MID : unit,       3 => MIDFREQ : unit,
-            4 => TREBLE : unit,  5 => DRIVE : unit,    6 => MASTER : unit,    7 => GEQ_40 : unit,
-            8 => GEQ_90 : unit,  9 => GEQ_180 : unit, 10 => GEQ_300 : unit,  11 => GEQ_500 : unit,
-            12 => GEQ_1K : unit, 13 => GEQ_2K : unit, 14 => GEQ_4K : unit,   15 => GEQ_10K : unit,
-            16 => GEQ_VOLUME : unit, 17 => ULTRALO : raw, 18 => ULTRAHI : raw,
-            19 => BRIGHT : raw,  20 => GEQ : raw,     21 => MONO : raw,
-        )
+    pub fn amp(s: BassInvader) -> ir::AmpStack {
+        let vol = unit(s.volume);
+        let boost = unit(s.boost);
+        let mid_mix = 0.5 * (unit(s.lo_mid) + unit(s.hi_mid));
+        ir::AmpStack {
+            preamp_gain: 2.2 * 6.0f32.powf(vol - 0.5),
+            drive: (0.25 + 0.75 * boost).clamp(0.0, 1.0),
+            master: 2.0 * unit(s.master),
+            bright: s.hi_boost,
+            low_boost: !s.lo_cut,
+            high_boost: s.hi_boost,
+            bass_db: eq_db(s.bass, 10.0) - if s.lo_cut { 4.0 } else { 0.0 },
+            mid_db: eq_db(mid_mix, 10.0) - if s.mid_contour { 5.0 } else { 0.0 },
+            mid_hz: 620.0,
+            treble_db: eq_db(s.treble, 10.0),
+            mono: s.mono,
+            ..base_amp(ir::AmpVoicing::BassTube)
+        }
     }
 }
 
-/// All KSP knob rows for the six amplifier modules.
+/// SuperFast 100 (`0x76`, v`0x10`, `$EFFECT_TYPE_SUPERFAST100` = 67) onto
+/// [`ir::AmpStack`] (`AmpVoicing::HotSolo`).
+pub mod superfast_100 {
+    use super::*;
+
+    crate::define_effect! {
+        struct SuperFast100,
+        init: INIT,
+        id: ids::SUPERFAST_100,
+        module_id: 0x76,
+        versions: (0x10, 0x10),
+        name: "SuperFast 100",
+        script_type: 67,
+        mix: MixMode::InPlace,
+        saved: 0x10,
+        build: |s| ir::EffectKind::Superfast100(effect(s)),
+        fields: [
+            (normal_gain: f32  = 0.5,   "$ENGINE_PAR_SF100_NORMAL_GAIN"),
+            (od_gain:     f32  = 0.5,   "$ENGINE_PAR_SF100_OD_GAIN"),
+            (bass:        f32  = 0.5,   "$ENGINE_PAR_SF100_BASS"),
+            (mid:         f32  = 0.5,   "$ENGINE_PAR_SF100_MID"),
+            (treble:      f32  = 0.5,   "$ENGINE_PAR_SF100_TREBLE"),
+            (master:      f32  = 0.5,   "$ENGINE_PAR_SF100_MASTER"),
+            (presence:    f32  = 0.5,   "$ENGINE_PAR_SF100_PRESENCE"),
+            (depth:       f32  = 0.5,   "$ENGINE_PAR_SF100_DEPTH"),
+            (overdrive:   bool = false, "$ENGINE_PAR_SF100_OVERDRIVE"),
+            (crunch:      bool = false, "$ENGINE_PAR_SF100_CRUNCH"),
+            (bright:      bool = false, "$ENGINE_PAR_SF100_BRIGHT"),
+            (mono:        bool = false, "$ENGINE_PAR_SF100_MONO"),
+        ]
+    }
+
+    /// Dedicated IR settings for SuperFast 100.
+    #[must_use]
+    pub fn effect(s: SuperFast100) -> ir::Superfast100 {
+        let channel = if s.overdrive {
+            ir::SuperfastChannel::Overdrive
+        } else if s.crunch {
+            ir::SuperfastChannel::Crunch
+        } else {
+            ir::SuperfastChannel::Normal
+        };
+        let gain = unit(if s.overdrive {
+            s.od_gain
+        } else {
+            s.normal_gain
+        });
+        ir::Superfast100 {
+            channel,
+            gain,
+            master: unit(s.master),
+            bass_db: eq_db(s.bass, 10.0),
+            mid_db: eq_db(s.mid, 10.0),
+            treble_db: eq_db(s.treble, 10.0),
+            presence_db: eq_db(s.presence, 8.0),
+            depth_db: eq_db(s.depth, 8.0),
+            output_db: 0.0,
+            bright: s.bright,
+            mono: s.mono,
+        }
+    }
+
+    /// Physical IR settings for `s`.
+    #[must_use]
+    pub fn amp(s: SuperFast100) -> ir::AmpStack {
+        let drive = unit(if s.overdrive {
+            s.od_gain
+        } else {
+            s.normal_gain
+        });
+        let crunch_gain = if s.crunch { 1.4 } else { 1.0 };
+        ir::AmpStack {
+            preamp_gain: 2.3 * crunch_gain * 5.0f32.powf(drive - 0.5),
+            drive,
+            master: 2.0 * unit(s.master),
+            bright: s.bright,
+            high_gain: s.overdrive || s.crunch,
+            bass_db: eq_db(s.bass, 10.0),
+            mid_db: eq_db(s.mid, 10.0),
+            mid_hz: 750.0,
+            treble_db: eq_db(s.treble, 10.0) + if s.bright { 3.0 } else { 0.0 },
+            presence_db: eq_db(s.presence, 8.0),
+            resonance_db: eq_db(s.depth, 8.0),
+            mono: s.mono,
+            ..base_amp(ir::AmpVoicing::LeadHighGain)
+        }
+    }
+}
+
+/// All KSP knob rows for the eight amplifier modules.
 #[must_use]
 pub fn rows() -> Vec<(&'static str, ir::KnobTarget, ir::Law)> {
-    let mut out = Vec::with_capacity(67);
+    let mut out = Vec::with_capacity(90);
     out.extend(twang::rows());
     out.extend(jump::rows());
     out.extend(van51::rows());
     out.extend(ac_box::rows());
     out.extend(hot_solo::rows());
     out.extend(bass_pro::rows());
+    out.extend(bass_invader::rows());
+    out.extend(superfast_100::rows());
     out
 }
 
-/// Fresh [`ir::SlotType`] entries for all six script-loadable amplifier modules.
+/// Fresh [`ir::SlotType`] entries for the six original script-loadable
+/// amplifier modules (saved type indices are pinned; newer amps append in
+/// `script_knobs::slot_types`).
 #[must_use]
 pub fn slot_types() -> Vec<ir::SlotType> {
     vec![

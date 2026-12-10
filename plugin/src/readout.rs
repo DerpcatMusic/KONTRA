@@ -112,6 +112,8 @@ mod tests {
     fn the_readout_is_the_audio_threads_mean_load_over_its_span() {
         let store = Store::new(StoreConfig::DEFAULT).unwrap();
         let (rack, mut audio) = Rack::new(48_000, store, 480);
+        // Must work even with detailed stage profiling explicitly off!
+        rack.set_perf_profiling(false);
         for _ in 0..100 {
             audio.process(480, &[]);
         }
@@ -120,6 +122,7 @@ mod tests {
         assert!(stats.busy_ns > 0 && stats.busy_ns < stats.span_ns);
         assert_eq!(stats.slowest.frames, 480);
         assert!(stats.slowest.ns > 0 && stats.slowest.share(48_000.0) < 1.0);
+        assert_eq!(stats.perf.blocks, 0);
         let mut r = Readout::default();
         let at = |busy_ns, span_ns| Stats {
             busy_ns,
@@ -153,5 +156,80 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert!(r.process_mb.is_some_and(|m| m > 0));
         }
+    }
+
+    #[test]
+    fn cpu_and_peak_rise_under_load_and_decay_cleanly_to_idle_when_voices_stop() {
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let (rack, _audio) = Rack::new(48_000, store, 256);
+        let mut r = Readout::default();
+        let block_span_ns = 500_000_000u64; // 500 ms per 2 Hz housekeeping window
+        let mut busy_acc = 0u64;
+        let mut span_acc = 0u64;
+
+        // Baseline sample at t = 0.
+        r.sample(&Stats::default(), &rack);
+
+        // Phase 1: heavy active audio load (~60% mean CPU, 75% peak block).
+        for _ in 0..4 {
+            busy_acc += 300_000_000; // 60% of 500 ms
+            span_acc += block_span_ns;
+            let s = Stats {
+                busy_ns: busy_acc,
+                span_ns: span_acc,
+                slowest: kontra_protocol::Slowest {
+                    ns: 4_000_000, // 75% of 5.333 ms (256 @ 48 kHz)
+                    frames: 256,
+                },
+                ..Stats::default()
+            };
+            r.peak(&s, 48_000);
+            r.at = r.at.map(|t| t - EVERY);
+            r.sample(&s, &rack);
+        }
+        assert!(
+            r.cpu > 50.0 && r.cpu <= 60.0,
+            "CPU should rise near 60% under load, got {}",
+            r.cpu
+        );
+        assert!(
+            r.peak > 70.0,
+            "Peak should reflect slowest active block, got {}",
+            r.peak
+        );
+
+        // Phase 2: voices stop -> 2 Hz housekeeping ticks continue with ~0.1% idle load.
+        // CPU and Peak must decay smoothly back down to 0% (settled below 0.5%) instead
+        // of freezing at the last active reading.
+        let mut prev_cpu = r.cpu;
+        for step in 0..10 {
+            busy_acc += 500_000; // 0.1% of 500 ms
+            span_acc += block_span_ns;
+            let s = Stats {
+                busy_ns: busy_acc,
+                span_ns: span_acc,
+                slowest: kontra_protocol::Slowest {
+                    ns: 5_000, // ~0.09% of 5.333 ms
+                    frames: 256,
+                },
+                ..Stats::default()
+            };
+            r.peak(&s, 48_000);
+            r.at = r.at.map(|t| t - EVERY);
+            r.sample(&s, &rack);
+            assert!(
+                r.cpu <= prev_cpu,
+                "step {step}: CPU must monotonically decay when voices stop ({} -> {})",
+                prev_cpu,
+                r.cpu
+            );
+            prev_cpu = r.cpu;
+        }
+        assert_eq!(r.cpu, 0.0, "CPU should settle cleanly to 0% at <0.5% idle");
+        assert!(
+            r.peak < 0.2,
+            "Peak should decay cleanly to idle (~0.09%), got {}",
+            r.peak
+        );
     }
 }

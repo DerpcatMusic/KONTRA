@@ -134,49 +134,256 @@ pub fn validate_png(bytes: &[u8]) -> Result<usize> {
     anyhow::bail!("PNG has no IEND")
 }
 
-fn candidates(directory: &Directory) -> Vec<&Member> {
-    let mut found: Vec<_> = directory
-        .files
-        .iter()
-        .filter(|m| {
-            m.mode == Protection::Content
-                && (45..=16 << 20).contains(&m.size)
-                && m.name.to_ascii_lowercase().ends_with(".png")
-        })
-        .collect();
+fn is_png_candidate(m: &Member) -> bool {
+    m.mode == Protection::Content
+        && (45..=16 << 20).contains(&m.size)
+        && m.name.to_ascii_lowercase().ends_with(".png")
+}
+
+fn is_xml_candidate(m: &Member) -> bool {
+    let lower = m.name.to_ascii_lowercase();
+    m.mode == Protection::Content
+        && (32..=16 << 20).contains(&m.size)
+        && (lower.ends_with(".uvip")
+            || lower.ends_with(".uvim")
+            || lower.ends_with(".m5p")
+            || lower.ends_with(".xml"))
+}
+
+fn is_wav_candidate(m: &Member) -> bool {
+    m.mode == Protection::Content
+        && (44..=u64::from(u32::MAX)).contains(&m.size)
+        && m.name.to_ascii_lowercase().ends_with(".wav")
+}
+
+fn is_aiff_candidate(m: &Member) -> bool {
+    let lower = m.name.to_ascii_lowercase();
+    m.mode == Protection::Content
+        && (54..=u64::from(u32::MAX)).contains(&m.size)
+        && (lower.ends_with(".aif") || lower.ends_with(".aiff"))
+}
+
+/// Whether `files` contains at least one mode-2 member with a verifiable
+/// standard header (PNG, XML/UVIP/UVIM/M5P, WAV, or AIFF).
+pub fn has_verifiable_content(files: &[Member]) -> bool {
+    files.iter().any(|m| {
+        is_png_candidate(m) || is_xml_candidate(m) || is_wav_candidate(m) || is_aiff_candidate(m)
+    })
+}
+
+fn read_member_slice(
+    bank: &Ufs,
+    member: &Member,
+    key: u64,
+    rel_offset: u64,
+    len: usize,
+) -> Result<Vec<u8>> {
+    ensure!(
+        rel_offset
+            .checked_add(len as u64)
+            .is_some_and(|end| end <= member.size),
+        "Slice exceeds member size"
+    );
+    let block_start = (rel_offset / 512) * 512;
+    let block_end = (rel_offset + len as u64)
+        .div_ceil(512)
+        .saturating_mul(512)
+        .min(member.size);
+    let mut buf = vec![0u8; (block_end - block_start) as usize];
+    bank.read_exact_at(member.offset + block_start, &mut buf)?;
+    crypto::transform_blocks(&mut buf, key, member.offset + block_start);
+    let start = (rel_offset - block_start) as usize;
+    Ok(buf[start..start + len].to_vec())
+}
+
+fn validate_wav_member(bank: &Ufs, member: &Member, key: u64) -> Result<()> {
+    let head = read_member_slice(bank, member, key, 0, 12)?;
+    ensure!(&head[..4] == b"RIFF" && &head[8..12] == b"WAVE", "Not WAV");
+    let riff_len = u32::from_le_bytes(head[4..8].try_into().unwrap()) as u64;
+    ensure!(riff_len + 8 == member.size, "WAV RIFF size mismatch");
+    let mut pos = 12u64;
+    let (mut has_fmt, mut has_data) = (false, false);
+    for _ in 0..64 {
+        if pos + 8 > member.size {
+            break;
+        }
+        let ch = read_member_slice(bank, member, key, pos, 8)?;
+        let fourcc = &ch[..4];
+        let size = u32::from_le_bytes(ch[4..8].try_into().unwrap()) as u64;
+        let data_pos = pos + 8;
+        ensure!(
+            data_pos
+                .checked_add(size)
+                .is_some_and(|end| end <= member.size),
+            "Truncated WAV chunk"
+        );
+        if fourcc == b"fmt " {
+            ensure!((16..=65536).contains(&size), "Invalid WAV fmt size");
+            let fmt = read_member_slice(bank, member, key, data_pos, 16)?;
+            let tag = u16::from_le_bytes(fmt[0..2].try_into().unwrap());
+            let channels = u16::from_le_bytes(fmt[2..4].try_into().unwrap());
+            let rate = u32::from_le_bytes(fmt[4..8].try_into().unwrap());
+            let byte_rate = u32::from_le_bytes(fmt[8..12].try_into().unwrap());
+            let block_align = u16::from_le_bytes(fmt[12..14].try_into().unwrap());
+            let bits = u16::from_le_bytes(fmt[14..16].try_into().unwrap());
+            ensure!(
+                matches!(tag, 1 | 3 | 6 | 7 | 17 | 0xfffe)
+                    && (1..=16).contains(&channels)
+                    && (8_000..=384_000).contains(&rate)
+                    && (8..=64).contains(&bits),
+                "Invalid WAV fmt parameters"
+            );
+            if matches!(tag, 1 | 3) {
+                let expected_align = channels.saturating_mul(bits / 8);
+                ensure!(
+                    block_align == expected_align
+                        && byte_rate == rate.saturating_mul(u32::from(block_align)),
+                    "Inconsistent WAV fmt rates"
+                );
+            }
+            has_fmt = true;
+        } else if fourcc == b"data" {
+            has_data = true;
+        }
+        pos = data_pos + size + (size & 1);
+        if pos >= member.size {
+            break;
+        }
+    }
+    ensure!(
+        has_fmt && has_data && pos >= member.size,
+        "Incomplete WAV structure"
+    );
+    Ok(())
+}
+
+fn validate_aiff_member(bank: &Ufs, member: &Member, key: u64) -> Result<()> {
+    let head = read_member_slice(bank, member, key, 0, 12)?;
+    ensure!(&head[..4] == b"FORM" && &head[8..12] == b"AIFF", "Not AIFF");
+    let form_len = u32::from_be_bytes(head[4..8].try_into().unwrap()) as u64;
+    ensure!(form_len + 8 == member.size, "AIFF FORM size mismatch");
+    let mut pos = 12u64;
+    let (mut has_comm, mut has_ssnd) = (false, false);
+    for _ in 0..64 {
+        if pos + 8 > member.size {
+            break;
+        }
+        let ch = read_member_slice(bank, member, key, pos, 8)?;
+        let fourcc = &ch[..4];
+        let size = u32::from_be_bytes(ch[4..8].try_into().unwrap()) as u64;
+        let data_pos = pos + 8;
+        ensure!(
+            data_pos
+                .checked_add(size)
+                .is_some_and(|end| end <= member.size),
+            "Truncated AIFF chunk"
+        );
+        if fourcc == b"COMM" {
+            ensure!(size == 18, "Invalid AIFF COMM size");
+            let comm = read_member_slice(bank, member, key, data_pos, 18)?;
+            let channels = u16::from_be_bytes(comm[0..2].try_into().unwrap());
+            let bits = u16::from_be_bytes(comm[6..8].try_into().unwrap());
+            ensure!(
+                (1..=16).contains(&channels) && (8..=32).contains(&bits),
+                "Invalid AIFF COMM parameters"
+            );
+            has_comm = true;
+        } else if fourcc == b"SSND" {
+            has_ssnd = true;
+        }
+        pos = data_pos + size + (size & 1);
+        if pos >= member.size {
+            break;
+        }
+    }
+    ensure!(
+        has_comm && has_ssnd && pos >= member.size,
+        "Incomplete AIFF structure"
+    );
+    Ok(())
+}
+
+fn select_candidates<'a>(
+    directory: &'a Directory,
+    pred: impl Fn(&Member) -> bool,
+) -> Vec<&'a Member> {
+    let mut found: Vec<_> = directory.files.iter().filter(|m| pred(m)).collect();
     found.sort_by_key(|m| m.size);
     found.truncate(8);
     found
 }
 
-/// Recover only from the verified v3 cipher and standard PNG header; verify every CRC.
-/// At most eight candidate members, each bounded to 16 MiB, are examined.
+/// Recover a v3 mode-2 content key from verified standard headers (PNG, XML/UVIP/UVIM,
+/// WAV, or AIFF) and structurally validate the decrypted member before accepting it.
+/// At most eight candidate members per kind are examined.
 pub fn recover_content_key(path: &Path, bank: &Ufs, directory: &Directory) -> Result<u64> {
-    let found = candidates(directory);
+    let pngs = select_candidates(directory, is_png_candidate);
+    let xmls = select_candidates(directory, is_xml_candidate);
+    let wavs = select_candidates(directory, is_wav_candidate);
+    let aiffs = select_candidates(directory, is_aiff_candidate);
     ensure!(
-        !found.is_empty(),
-        "This UVI bank has no supported encrypted PNG for automatic local setup"
+        !pngs.is_empty() || !xmls.is_empty() || !wavs.is_empty() || !aiffs.is_empty(),
+        "This UVI bank has no supported mode-2 PNG, XML, WAV, or AIFF member for automatic local setup"
     );
     let mut file = File::open(path)?;
     ensure!(
         file.metadata()?.len() == bank.header.physical_size,
         "UVI bank changed during local setup"
     );
-    for member in found {
+    let read_head = |file: &mut File, member: &Member| -> Result<[u8; 16]> {
         ensure!(
             member
                 .offset
                 .checked_add(member.size)
                 .is_some_and(|end| end <= bank.header.physical_size),
-            "UVI PNG range exceeds container"
+            "UVI member range exceeds container"
         );
         file.seek(SeekFrom::Start(member.offset))?;
         let mut cipher = [0; 16];
         file.read_exact(&mut cipher)?;
+        Ok(cipher)
+    };
+    for member in pngs {
+        let cipher = read_head(&mut file, member)?;
         let plain = *b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
         if let Ok(key) = crypto::recover_key(&cipher, &plain, member.offset)
             && let Ok(bytes) = bank.read_member(member, directory.metadata_key, Some(key))
             && validate_png(&bytes).is_ok()
+        {
+            return Ok(key);
+        }
+    }
+    for member in xmls {
+        let cipher = read_head(&mut file, member)?;
+        let plain = *b"<?xml version=\"1";
+        if let Ok(key) = crypto::recover_key(&cipher, &plain, member.offset)
+            && let Ok(bytes) = bank.read_member(member, directory.metadata_key, Some(key))
+            && let Ok(text) = std::str::from_utf8(&bytes)
+            && crate::parse_program_xml(text).is_ok()
+        {
+            return Ok(key);
+        }
+    }
+    for member in wavs {
+        let cipher = read_head(&mut file, member)?;
+        let mut plain = [0u8; 16];
+        plain[..4].copy_from_slice(b"RIFF");
+        plain[4..8].copy_from_slice(&((member.size - 8) as u32).to_le_bytes());
+        plain[8..16].copy_from_slice(b"WAVEfmt ");
+        if let Ok(key) = crypto::recover_key(&cipher, &plain, member.offset)
+            && validate_wav_member(bank, member, key).is_ok()
+        {
+            return Ok(key);
+        }
+    }
+    for member in aiffs {
+        let cipher = read_head(&mut file, member)?;
+        let mut plain = [0u8; 16];
+        plain[..4].copy_from_slice(b"FORM");
+        plain[4..8].copy_from_slice(&((member.size - 8) as u32).to_be_bytes());
+        plain[8..16].copy_from_slice(b"AIFFCOMM");
+        if let Ok(key) = crypto::recover_key(&cipher, &plain, member.offset)
+            && validate_aiff_member(bank, member, key).is_ok()
         {
             return Ok(key);
         }
@@ -453,5 +660,92 @@ mod tests {
         let crc = crc32fast::hash(&oversized[12..29]);
         oversized[29..33].copy_from_slice(&crc.to_be_bytes());
         assert!(validate_png(&oversized).is_err());
+    }
+
+    fn build_single_mode2_ufs(path: &Path, member_name: &str, plain: &[u8]) -> u64 {
+        let mixed = 328u64.wrapping_mul(0xc6a4_a793_5bd1_e995);
+        let key = (mixed ^ (mixed >> 47)).wrapping_mul(0xc6a4_a793_5bd1_e995);
+        let mut encrypted = plain.to_vec();
+        crypto::transform_blocks(&mut encrypted, key, 328);
+
+        let mut bytes = vec![0u8; 320];
+        bytes[..4].copy_from_slice(b"UFS2");
+        bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
+        bytes[8..24].fill(5);
+        bytes[48..54].copy_from_slice(b"NoPng!");
+        bytes[304] = 0;
+
+        // Payload record at 320 (data starts at 328).
+        bytes.extend_from_slice(&(encrypted.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&encrypted);
+
+        // File metadata record.
+        let mut meta = vec![0u8; 289];
+        meta[..4].copy_from_slice(&0x6758_50e4u32.to_le_bytes());
+        meta[4..4 + member_name.len()].copy_from_slice(member_name.as_bytes());
+        meta[260..268].copy_from_slice(&(plain.len() as u64).to_le_bytes());
+        meta[268..276].copy_from_slice(&328u64.to_le_bytes());
+        meta[276] = 2; // Protection::Content
+        bytes.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&meta);
+
+        let size = bytes.len() as u64;
+        bytes[32..40].copy_from_slice(&size.to_le_bytes());
+        std::fs::write(path, &bytes).unwrap();
+        key
+    }
+
+    #[test]
+    fn mode2_key_recovery_succeeds_without_png_using_xml_and_wav() {
+        let root = std::env::temp_dir().join(format!("kontra-access-nopng-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Mode-2 XML (.uvip) with NO PNG anywhere in the bank.
+        let xml_bank = root.join("xml_only.ufs");
+        let xml = b"<?xml version=\"1.0\"?><Program Name=\"NoPngXml\"/>";
+        let expected_xml_key = build_single_mode2_ufs(&xml_bank, "patch.uvip", xml);
+        let ufs = Ufs::open(&xml_bank).unwrap();
+        let dir = ufs.decode_directory(&[]).unwrap();
+        assert!(has_verifiable_content(&dir.files));
+        let got_key = recover_content_key(&xml_bank, &ufs, &dir).unwrap();
+        assert_eq!(got_key, expected_xml_key);
+        let recovered = ufs
+            .read_member(&dir.files[0], dir.metadata_key, Some(got_key))
+            .unwrap();
+        assert_eq!(recovered, xml);
+
+        // 2. Mode-2 PCM WAV with NO PNG anywhere in the bank.
+        let wav_bank = root.join("wav_only.ufs");
+        let mut wav = Vec::new();
+        let pcm = [0u8; 64];
+        let riff_size = (36 + pcm.len()) as u32;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_size.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm);
+
+        let expected_wav_key = build_single_mode2_ufs(&wav_bank, "sample.wav", &wav);
+        let ufs = Ufs::open(&wav_bank).unwrap();
+        let dir = ufs.decode_directory(&[]).unwrap();
+        assert!(has_verifiable_content(&dir.files));
+        let got_key = recover_content_key(&wav_bank, &ufs, &dir).unwrap();
+        assert_eq!(got_key, expected_wav_key);
+        let recovered = ufs
+            .read_member(&dir.files[0], dir.metadata_key, Some(got_key))
+            .unwrap();
+        assert_eq!(recovered, wav);
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

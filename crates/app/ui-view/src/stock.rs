@@ -4,7 +4,9 @@
 //! boxes beside it (shades measured on Kontakt 8's Pacific page), and a
 //! fader, a text field and the bars of a table (v1 `0cb7a8a0:src/ui/perf_view.rs`).
 
+use kontra_design::{place_at, srgb, srgba};
 use kontra_ui_model::{self as model, Interface, Kind, StockSkin, TextStyle, Widget};
+use kontra_ui_pictures::Image;
 use morf::prelude::*;
 use std::sync::Arc;
 
@@ -133,8 +135,10 @@ impl Look {
     }
 
     /// Its parts on a `w`×`h` widget at `scale`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         &self,
+        pictures: &mut kontra_ui_pictures::Pictures,
         wd: &Widget,
         style: Option<&TextStyle>,
         dims @ (w, h, scale, device): (f64, f64, f64, f64),
@@ -165,11 +169,9 @@ impl Look {
                             },
                             ..Default::default()
                         };
-                        parts.push(super::sliced(button, &meta, (w, h), scale));
+                        parts.push(super::sliced(pictures, button, &meta, (w, h), scale));
                     } else if *on {
-                        let fill =
-                            Gradient::linear(180., [(0., rgb(0xfe_fefe)), (1., rgb(0xe1_e1e1))])
-                                .into();
+                        let fill = Fill::from(rgb(0xef_efef));
                         parts.push(boxed(w, h, scale, fill, 0x2d_2d2d));
                     } else {
                         parts.push(dark_box(w, h, scale));
@@ -208,7 +210,10 @@ impl Look {
                 );
                 let offset = if *shift { scale } else { 0. };
                 parts.push(if offset > 0. {
-                    stack([label.at(offset, offset)]).w(w).h(h).clip()
+                    stack([place_at(label, offset as f32, offset as f32)])
+                        .w(w)
+                        .h(h)
+                        .clip()
                 } else {
                     label
                 });
@@ -224,7 +229,7 @@ impl Look {
                             || boxed(w, height, scale, rgb(0x3f_3f3f).into(), 0x2c_2c2c),
                             |field| super::image(&field, w, height),
                         );
-                    parts.push(el.at(0., scale));
+                    parts.push(place_at(el, 0.0, scale as f32));
                 }
                 let text_ink = ink(0xfe_fefe);
                 let arrows = matches!(wd.kind, Kind::ValueEdit { arrows: true, .. });
@@ -303,16 +308,19 @@ impl Look {
                 let px = (r - stroke * 2.5).mul_add(a.sin(), r) - stroke;
                 let py = (r - stroke * 2.5).mul_add(-a.cos(), r) - stroke;
                 vec![
-                    block(side - stroke, side - stroke)
-                        .pill()
-                        .fill(Color::srgba(0., 0., 0., 0.))
-                        .stroke(rgb(0xc8_c8c3))
-                        .stroke_width(stroke)
-                        .at(x + stroke / 2., y + stroke / 2.),
-                    block(stroke * 2., stroke * 2.)
-                        .pill()
-                        .fill(rgb(0xfe_fefe))
-                        .at(x + px, y + py),
+                    place_at(
+                        block(side - stroke, side - stroke)
+                            .pill()
+                            .fill(srgba(0., 0., 0., 0.))
+                            .stroke(rgb(0xc8_c8c3), stroke),
+                        (x + stroke / 2.) as f32,
+                        (y + stroke / 2.) as f32,
+                    ),
+                    place_at(
+                        block(stroke * 2., stroke * 2.).pill().fill(rgb(0xfe_fefe)),
+                        (x + px) as f32,
+                        (y + py) as f32,
+                    ),
                 ]
             }
         }
@@ -354,14 +362,17 @@ fn render_caption(
 }
 
 fn dark_box(w: f64, h: f64, scale: f64) -> El {
-    boxed(
-        (w - 2. * scale).max(0.),
-        (h - 2. * scale).max(0.),
-        scale,
-        rgb(0x5f_5f5f).into(),
-        0x2d_2d2d,
+    place_at(
+        boxed(
+            (w - 2. * scale).max(0.),
+            (h - 2. * scale).max(0.),
+            scale,
+            rgb(0x5f_5f5f).into(),
+            0x2d_2d2d,
+        ),
+        0.0,
+        scale as f32,
     )
-    .at(0., scale)
 }
 
 fn tint_rgba(color: model::Rgba, cov: u16) -> [u8; 4] {
@@ -550,7 +561,11 @@ fn field_words(
                 0.
             };
             let y = snap_px((CELL * s - gh) / 2. - lift * s - shift);
-            layers.push(super::image(&Arc::new(image), gw, gh).at(x, y));
+            layers.push(place_at(
+                super::image(&Arc::new(image), gw, gh),
+                x as f32,
+                y as f32,
+            ));
         }
         x += advance(c, glyph);
     }
@@ -600,11 +615,23 @@ fn bitmap_knob(
     glyphs: Option<&kontra_ui_pictures::Glyphs>,
 ) -> Vec<El> {
     vec![
-        super::image(base, 87. * s, 39. * s).at(0., 0.),
-        super::image(cap, 25. * s, 29. * s).at(7. * s, 7. * s),
-        super::image(light, 39. * s, 39. * s).at(0., 0.),
-        stock_words(title, s, glyphs).at(42. * s, wd.text_y.map_or(2., f64::from) * s),
-        stock_words(value, s, glyphs).at(42. * s, wd.value_y.map_or(22., f64::from) * s),
+        super::image(base, 87. * s, 39. * s),
+        place_at(
+            super::image(cap, 25. * s, 29. * s),
+            (7. * s) as f32,
+            (7. * s) as f32,
+        ),
+        super::image(light, 39. * s, 39. * s),
+        place_at(
+            stock_words(title, s, glyphs),
+            (42. * s) as f32,
+            (wd.text_y.map_or(2., f64::from) * s) as f32,
+        ),
+        place_at(
+            stock_words(value, s, glyphs),
+            (42. * s) as f32,
+            (wd.value_y.map_or(22., f64::from) * s) as f32,
+        ),
     ]
 }
 
@@ -623,7 +650,11 @@ fn stock_words(text: &str, scale: f64, glyphs: Option<&kontra_ui_pictures::Glyph
     for c in text.chars() {
         if let Some(glyph) = glyphs.get(kontra_ui_pictures::glyph(c)) {
             let width = f64::from(glyph.width) * scale;
-            layers.push(super::image(glyph, width, f64::from(glyph.height) * scale).at(x, 0.));
+            layers.push(place_at(
+                super::image(glyph, width, f64::from(glyph.height) * scale),
+                x as f32,
+                0.0,
+            ));
             x += width;
         }
     }
@@ -647,45 +678,41 @@ fn knob(wd: &Widget, title: &str, value: &str, turn: u16, s: f64, bare: bool) ->
     let ring: Fill = if bare {
         rgb(0x2e_2e2e).into()
     } else {
-        Gradient::linear(
-            180.,
-            [
-                (0., rgb(0x5f_5f5f)),
-                (0.5, rgb(0x2e_2e2e)),
-                (1., rgb(0x14_1414)),
-            ],
-        )
-        .into()
+        rgb(0x3a_3a3a).into()
     };
     let a = (f64::from(turn) / 1000.).mul_add(270., -135.).to_radians();
     let (x, y) = (19. + 7. * a.sin(), 20. - 7. * a.cos());
     let mut parts = vec![
-        block(38. * s, 38. * s)
-            .pill()
-            .fill(ring)
-            .stroke(rgb(0x14_1414))
-            .stroke_width(s)
-            .at(0., s),
-        block(22. * s, 22. * s)
-            .pill()
-            .fill(Gradient::linear(
-                160.,
-                [(0., rgb(0xff_ffff)), (1., rgb(0xc8_c8c3))],
-            ))
-            .at(8. * s, 9. * s),
-        block(3. * s, 3. * s)
-            .pill()
-            .fill(rgb(0x2a_2a2a))
-            .at((x - 1.5) * s, (y - 1.5) * s),
+        place_at(
+            block(38. * s, 38. * s)
+                .pill()
+                .fill(ring)
+                .stroke(rgb(0x14_1414), s),
+            0.0,
+            s as f32,
+        ),
+        place_at(
+            block(22. * s, 22. * s).pill().fill(rgb(0xe8_e8e5)),
+            (8. * s) as f32,
+            (9. * s) as f32,
+        ),
+        place_at(
+            block(3. * s, 3. * s).pill().fill(rgb(0x2a_2a2a)),
+            ((x - 1.5) * s) as f32,
+            ((y - 1.5) * s) as f32,
+        ),
     ];
     let side = (KNOB.0 - 36.) * s;
     let label_box = |text: &str, ink: u32, bh: f64, bg: u32, by: f64| {
-        stack([words(text, rgb(ink), model::Align::Left, side, bh * s, s)])
-            .w(side)
-            .h(bh * s)
-            .radius(3. * s)
-            .fill(rgb(bg))
-            .at(36. * s, by * s)
+        place_at(
+            stack([words(text, rgb(ink), model::Align::Left, side, bh * s, s)])
+                .w(side)
+                .h(bh * s)
+                .radius((3. * s) as f32)
+                .fill(rgb(bg)),
+            (36. * s) as f32,
+            (by * s) as f32,
+        )
     };
     if !wd.hide.title {
         parts.push(label_box(
@@ -714,10 +741,11 @@ fn arrow(ink: Color, w: f64, h: f64, s: f64) -> Vec<El> {
     (0..3)
         .map(|row| {
             let r = f64::from(row);
-            block((6. - 2. * r) * s, s)
-                .radius(0.)
-                .fill(ink)
-                .at(x + r * s, y + r * s)
+            place_at(
+                block((6. - 2. * r) * s, s).radius(0.).fill(ink),
+                (x + r * s) as f32,
+                (y + r * s) as f32,
+            )
         })
         .collect()
 }
@@ -737,23 +765,21 @@ pub(super) fn steps(w: f64, h: f64, s: f64) -> El {
             .copied()
             .chain(down)
             .map(|(width, y)| {
-                block(width * s, s)
-                    .radius(0.)
-                    .fill(ink)
-                    .at(w - (9.5 + width / 2.) * s, y * s)
+                place_at(
+                    block(width * s, s).radius(0.).fill(ink),
+                    (w - (9.5 + width / 2.) * s) as f32,
+                    (y * s) as f32,
+                )
             })
             .collect::<Vec<_>>(),
     )
-    .at(0., 0.)
 }
 
 fn boxed(w: f64, h: f64, s: f64, fill: Fill, edge: u32) -> El {
     block(w, h)
-        .radius(2. * s)
+        .radius((2. * s) as f32)
         .fill(fill)
-        .stroke(rgb(edge))
-        .stroke_width(s)
-        .at(0., 0.)
+        .stroke(rgb(edge), s)
 }
 
 fn label_words(
@@ -799,13 +825,13 @@ fn words_at(
             model::Align::Right => Justify::End,
         })
         .w(w)
-        .pad((4. * s, 0.));
+        .pad(((4. * s) as f32, 0.));
     match y_override {
-        Some(y) => stack([row.h(size * 1.25).at(0., f64::from(y) * s)])
+        Some(y) => stack([place_at(row.h(size * 1.25), 0.0, (f64::from(y) * s) as f32)])
             .w(w)
             .h(h)
             .clip(),
-        None => row.h(h).at(0., 0.),
+        None => row.h(h),
     }
 }
 
@@ -830,14 +856,7 @@ const EDGE: f32 = 0.32;
 const VALUE: f32 = 0.85;
 
 fn grey(l: f32) -> Fill {
-    Fill::from(Color::srgb(l, l, l))
-}
-
-fn rect(x: f64, y: f64, w: f64, h: f64) -> Path {
-    Path::polyline(
-        [(x, y), (x + w, y), (x + w, y + h), (x, y + h)].map(|(x, y)| Point::new(x, y)),
-        true,
-    )
+    Fill::from(srgb(l, l, l))
 }
 
 pub(super) fn shows(tree: &Interface, w: &Widget, bare: bool) -> bool {
@@ -857,10 +876,13 @@ pub(super) fn label_face(
         && !w.hide.background
         && unpictured(tree, w))
     .then(|| {
-        block((width - 2. * s).max(0.), (height - 2. * s).max(0.))
-            .radius(0.)
-            .fill(Color::srgba(0., 0., 0., 129. / 255.))
-            .at(s, s)
+        place_at(
+            block((width - 2. * s).max(0.), (height - 2. * s).max(0.))
+                .radius(0.)
+                .fill(srgba(0., 0., 0., 129. / 255.)),
+            s as f32,
+            s as f32,
+        )
     })
 }
 
@@ -874,67 +896,149 @@ fn unpictured(tree: &Interface, w: &Widget) -> bool {
         })
 }
 
-pub(super) fn face(w: &Widget, t: f64, (width, height): (f64, f64), bare: bool) -> El {
-    let (kind, background, page_width, bar) = (
-        w.kind.clone(),
-        w.colors.background,
-        w.rect.width,
-        w.colors.bar,
-    );
-    canvas(move |z| {
-        let (w, h) = (z.width, z.height);
-        let mut d = Vec::new();
-        match kind {
-            Kind::Slider { orientation, .. } => {
-                let vertical = if bare {
-                    matches!(orientation, model::Orientation::Vertical)
+pub(super) fn face(
+    w: &Widget,
+    t: f64,
+    (width, height): (f64, f64),
+    bare: bool,
+    shift: (f64, f64),
+) -> El {
+    let (background, page_width, bar) = (w.colors.background, w.rect.width, w.colors.bar);
+    match &w.kind {
+        Kind::Slider { orientation, .. } => {
+            let vertical = if bare {
+                matches!(orientation, model::Orientation::Vertical)
+            } else {
+                height > width
+            };
+            let (len, across) = if vertical {
+                (height, width)
+            } else {
+                (width, height)
+            };
+            let thumb = (across * 0.6).clamp(4., 12.).min(len / 3.);
+            let (at, mid) = (thumb / 2. + t * (len - thumb), (across / 2.).round());
+            let box_at = |along: f64, off: f64, l: f64, th: f64, fill: Fill, stroked: bool| {
+                let (x, y, bw, bh) = if vertical {
+                    (off, len - along - l, th, l)
                 } else {
-                    h > w
+                    (along, off, l, th)
                 };
-                let (len, across) = if vertical { (h, w) } else { (w, h) };
-                let thumb = (across * 0.6).clamp(4., 12.).min(len / 3.);
-                let (at, mid) = (thumb / 2. + t * (len - thumb), (across / 2.).round());
-                let place = |along: f64, off: f64, l: f64, th: f64| {
-                    if vertical {
-                        rect(off, len - along - l, th, l)
-                    } else {
-                        rect(along, off, l, th)
-                    }
+                let b = block(bw.max(0.), bh.max(0.)).radius(0.);
+                let b = if stroked {
+                    b.stroke(fill, 1.5)
+                } else {
+                    b.fill(fill)
                 };
-                let track = background.map_or(grey(EDGE), |c| Fill::from(super::color(c)));
-                let active = bar.map_or(grey(VALUE), |c| Fill::from(super::color(c)));
-                d.push(Draw::fill(
-                    place(thumb / 2., mid - 1., len - thumb, 2.),
-                    track,
-                ));
-                d.push(Draw::fill(
-                    place(thumb / 2., mid - 1., at - thumb / 2., 2.),
+                place_at(b, x.max(0.) as f32, y.max(0.) as f32)
+            };
+            let track = background.map_or(grey(EDGE), |c| Fill::from(super::color(c)));
+            let active = bar.map_or(grey(VALUE), |c| Fill::from(super::color(c)));
+            let th = (across - 2.).min(thumb * 1.4).max(2.);
+            stack([
+                box_at(thumb / 2., mid - 1., len - thumb, 2., track, false),
+                box_at(
+                    thumb / 2.,
+                    mid - 1.,
+                    at - thumb / 2.,
+                    2.,
                     active.clone(),
-                ));
-                let th = (across - 2.).min(thumb * 1.4).max(2.);
-                let knob_rect = place(at - thumb / 2., mid - th / 2., thumb, th);
-                d.push(if bare {
-                    Draw::stroke(knob_rect, active, 1.5)
-                } else {
-                    Draw::fill(knob_rect, active)
-                });
-            }
-            Kind::Shape(shape) => {
-                d.extend(super::shape::fill(shape, page_width, (w, h), background))
-            }
-            Kind::Canvas(ref p) => d.extend(kontra_ui_pictures::canvas(p, w / page_width)),
-            _ => {
-                d.push(Draw::fill(rect(0., 0., w, h), grey(FIELD)));
-                d.push(Draw::stroke(rect(0.5, 0.5, w - 1., h - 1.), grey(EDGE), 1.));
-            }
+                    false,
+                ),
+                box_at(at - thumb / 2., mid - th / 2., thumb, th, active, bare),
+            ])
+            .w(width)
+            .h(height)
         }
-        d
-    })
-    .w(width)
-    .h(height)
+        Kind::Shape(shape) => super::shape::draw(
+            *shape,
+            page_width,
+            (width, height),
+            background,
+            w.rotation,
+            shift,
+        )
+        .unwrap_or_else(|| stack(Vec::<El>::new()).w(width).h(height)),
+        Kind::Canvas(paints) => canvas_el(paints, page_width, (width, height)),
+        _ => block(width, height)
+            .radius(0.)
+            .fill(grey(FIELD))
+            .stroke(grey(EDGE), 1.0),
+    }
 }
 
-/// Draws a `Kind::Table` widget's background, zero line, and value bars.
+/// Converts [`Kind::Canvas`] painter paths into a MORF 2 vector `canvas` (or
+/// an empty transparent `stack([])` when `paints` produces no draw ops).
+pub(crate) fn canvas_el(
+    paints: &[model::Paint],
+    page_width: f64,
+    (width, height): (f64, f64),
+) -> El {
+    let draws = canvas_draws(paints, page_width, width);
+    if draws.is_empty() {
+        stack(Vec::<El>::new()).w(width).h(height)
+    } else {
+        canvas(draws).w(width).h(height)
+    }
+}
+
+/// Converts `paints` (in page points) into MORF 2 [`Draw`] operations scaled to
+/// `width` view points.
+pub(crate) fn canvas_draws(paints: &[model::Paint], page_width: f64, width: f64) -> Vec<Draw> {
+    if paints.is_empty() {
+        return Vec::new();
+    }
+    let k = width / page_width.max(f64::EPSILON);
+    let mut out = Vec::with_capacity(paints.len());
+    for p in paints {
+        let path = canvas_path(&p.path, k);
+        if path.is_empty() {
+            continue;
+        }
+        if let Some(c) = p.fill {
+            let paint = Paint::Solid(super::color(c).to_linear_rgba().to_array());
+            out.push(Draw::fill(path.clone(), paint));
+        }
+        if let Some((c, stroke_w)) = p.stroke
+            && stroke_w.is_finite()
+            && stroke_w > 0.0
+        {
+            let paint = Paint::Solid(super::color(c).to_linear_rgba().to_array());
+            let style = StrokeStyle {
+                width: (stroke_w * k) as f32,
+                cap: Cap::Butt,
+                join: Join::Miter,
+                ..StrokeStyle::default()
+            };
+            out.push(Draw::stroke(path, paint, style));
+        }
+    }
+    out
+}
+
+fn canvas_path(segs: &[model::Seg], k: f64) -> Path {
+    let at = |x: f64, y: f64| morf::geometry::Point::new((x * k) as f32, (y * k) as f32);
+    let mut p = Path::new();
+    for seg in segs {
+        match *seg {
+            model::Seg::Move([x, y]) => {
+                p.move_to(at(x, y));
+            }
+            model::Seg::Line([x, y]) => {
+                p.line_to(at(x, y));
+            }
+            model::Seg::Cubic([ax, ay, bx, by, x, y]) => {
+                p.cubic_to(at(ax, ay), at(bx, by), at(x, y));
+            }
+            model::Seg::Close => {
+                p.close();
+            }
+        }
+    }
+    p
+}
+
+/// Draws a `Kind::Table` widget using pure MORF 2 layout blocks (no raw canvas).
 pub(super) fn table(
     w: &Widget,
     (width, height): (f64, f64),
@@ -973,31 +1077,45 @@ pub(super) fn table(
     let draw_bg = !has_picture && (bare || !w.hide.background);
     let edges = w.table_inner_edge.is_none_or(|edge| edge.visible);
     let zero = norm(0.);
-    canvas(move |z| {
-        let (w, h) = (z.width, z.height);
-        let mut d = Vec::new();
-        let inset = if style.frame_rim {
-            if draw_bg {
-                for (i, c) in [(1., rgb(0x2c_2c2c)), (2., rgb(0x39_3939))] {
-                    d.push(Draw::fill(rect(i, i, w - 2. * i, h - 2. * i), c));
-                }
-                let bg_fill =
-                    background.map_or(Fill::from(rgb(0x3f_3f3f)), |c| Fill::from(super::color(c)));
-                d.push(Draw::fill(rect(3., 3., w - 6., h - 6.), bg_fill));
-            }
-            3.
-        } else {
-            0.
-        };
-        let (ix, iy, iw, ih) = (
-            inset,
-            inset,
-            (w - 2. * inset).max(0.),
-            (h - 2. * inset).max(0.),
-        );
-        if iw <= 0. || ih <= 0. {
-            return d;
+    let mut layers = Vec::new();
+    let put = |x: f64, y: f64, bw: f64, bh: f64, fill: Fill| {
+        place_at(
+            block(bw.max(0.), bh.max(0.)).radius(0.).fill(fill),
+            x.max(0.) as f32,
+            y.max(0.) as f32,
+        )
+    };
+    let inset = if style.frame_rim {
+        if draw_bg {
+            layers.push(put(
+                1.,
+                1.,
+                width - 2.,
+                height - 2.,
+                Fill::from(rgb(0x2c_2c2c)),
+            ));
+            layers.push(put(
+                2.,
+                2.,
+                width - 4.,
+                height - 4.,
+                Fill::from(rgb(0x39_3939)),
+            ));
+            let bg_fill =
+                background.map_or(Fill::from(rgb(0x3f_3f3f)), |c| Fill::from(super::color(c)));
+            layers.push(put(3., 3., width - 6., height - 6., bg_fill));
         }
+        3.
+    } else {
+        0.
+    };
+    let (ix, iy, iw, ih) = (
+        inset,
+        inset,
+        (width - 2. * inset).max(0.),
+        (height - 2. * inset).max(0.),
+    );
+    if iw > 0. && ih > 0. {
         let bw = iw / cols;
         let (cell_bg_w, bar_w, per_cell_bg) = match style.inner_edge {
             model::TableGap::Adaptive => {
@@ -1024,13 +1142,10 @@ pub(super) fn table(
             let fill = Fill::from(super::color(c));
             if per_cell_bg {
                 for n in 0..shown {
-                    d.push(Draw::fill(
-                        rect(ix + n as f64 * bw, iy, cell_bg_w, ih),
-                        fill.clone(),
-                    ));
+                    layers.push(put(ix + n as f64 * bw, iy, cell_bg_w, ih, fill.clone()));
                 }
             } else {
-                d.push(Draw::fill(rect(ix, iy, iw, ih), fill));
+                layers.push(put(ix, iy, iw, ih, fill));
             }
         }
         let bar = bar.or(style.frame_rim.then(|| model::Rgba::rgb(0xd9_dee0)));
@@ -1049,7 +1164,7 @@ pub(super) fn table(
             let dim = Fill::from(super::color(model::Rgba { a: c.a / 4, ..c }));
             for n in 0..shown {
                 let (x, cw) = column(n);
-                d.push(Draw::fill(rect(x, iy, cw, ih), dim.clone()));
+                layers.push(put(x, iy, cw, ih, dim.clone()));
             }
         }
         let is_bipolar = bipolar && zero > 0. && zero < 1.;
@@ -1075,17 +1190,15 @@ pub(super) fn table(
                 (iy + ih - bh, bh)
             };
             if bh > 0. {
-                d.push(Draw::fill(rect(x, top, cw, bh), ink.clone()));
+                layers.push(put(x, top, cw, bh, ink.clone()));
             }
         }
         if style.draw_zero_line && is_bipolar {
             let line = zero_line.or(style.frame_rim.then(|| model::Rgba::rgb(0xee_eeee)));
             let line_fill = line.map_or(grey(EDGE), |c| Fill::from(super::color(c)));
             let ly = base.round().clamp(iy, (iy + ih - 1.).max(iy));
-            d.push(Draw::fill(rect(ix, ly, iw, 1.), line_fill));
+            layers.push(put(ix, ly, iw, 1., line_fill));
         }
-        d
-    })
-    .w(width)
-    .h(height)
+    }
+    stack(layers).w(width).h(height)
 }

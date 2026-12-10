@@ -14,6 +14,7 @@ pub const ENVELOPE: ir::Envelope = ir::Envelope {
     decay: 0.0,
     sustain: 1.0,
     release: 0.001,
+    release_delay: 0.0,
     attack_shape: 0.0,
     decay_shape: 0.0,
     release_shape: 0.0,

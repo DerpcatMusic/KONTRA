@@ -4,9 +4,11 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use kontra_design::{a11y_button, place_at, srgb, srgba};
 use kontra_ui_model::{self as model, Interface, Kind, PageRef, Presentation, Role};
+use kontra_ui_pictures::Font;
 use kontra_ui_pictures::Pictures;
 use morf::prelude::*;
 
@@ -31,6 +33,23 @@ const METER_LIGHT: f64 = 3.;
 const METER_STRIPE: u32 = 0x5E_5E5E;
 
 static BUILT: AtomicUsize = AtomicUsize::new(0);
+static DEVICE_SCALE_BITS: AtomicU64 = AtomicU64::new(1.0f64.to_bits());
+
+/// Sets the active host HiDPI device pixel ratio used by [`page`] / [`page_as`].
+pub fn set_device_scale(dpr: f64) {
+    let clamped = if dpr.is_finite() && dpr > 0.0 {
+        dpr.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    DEVICE_SCALE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Returns the active host HiDPI device pixel ratio (defaults to `1.0`).
+#[must_use]
+pub fn device_scale() -> f64 {
+    f64::from_bits(DEVICE_SCALE_BITS.load(Ordering::Relaxed))
+}
 
 /// One channel of a meter as it shows (normal + inverted ballistics).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -68,7 +87,7 @@ pub fn hit_test_alpha(
     page: PageRef,
     scale: f64,
     pictures: &Pictures,
-    local: Point,
+    local: Vec2,
 ) -> Option<(model::WidgetRef, (f64, f64))> {
     if scale <= 0.0 || !scale.is_finite() {
         return None;
@@ -94,25 +113,27 @@ pub fn hit_test_alpha(
         let model::HitShape::Alpha { threshold } = hit_img.hit_shape else {
             continue;
         };
-        let r = tree.page_rect(idx);
-        let (rx, ry, rw, rh) = (
-            r.x * scale,
-            (r.y + above) * scale,
-            r.width * scale,
-            r.height * scale,
-        );
+        let Some((_, meta)) = image_asset(tree, hit_img.asset) else {
+            continue;
+        };
+        let raw = tree.page_rect(idx);
+        let edges = plan::snapped(raw.x, raw.y + above, raw.width, raw.height, scale);
+        let pic_size = plan::picture_size(tree, w, raw, hit_img, meta, above, scale);
+        let rx = edges.x + f64::from(hit_img.inset[0]) * scale;
+        let ry = edges.y + f64::from(hit_img.inset[1]) * scale;
+        let (rw, rh) = (pic_size.width, pic_size.height);
         if rw <= 0.0
             || rh <= 0.0
-            || local.x < rx
-            || local.y < ry
-            || local.x >= rx + rw
-            || local.y >= ry + rh
+            || f64::from(local.x) < rx
+            || f64::from(local.y) < ry
+            || f64::from(local.x) >= rx + rw
+            || f64::from(local.y) >= ry + rh
         {
             continue;
         }
-        let u = (local.x - rx) / rw;
-        let v = (local.y - ry) / rh;
-        let frame = hit_img.frame.unwrap_or(0);
+        let u = (f64::from(local.x) - rx) / rw;
+        let v = (f64::from(local.y) - ry) / rh;
+        let frame = plan::frame(w, hit_img, meta.frames as usize, false, false) as u32;
         if pictures
             .alpha_at(hit_img.asset, frame, u, v)
             .is_some_and(|a| a >= threshold)
@@ -155,21 +176,17 @@ pub fn note_name(note: u8) -> String {
     format!("{name}{}", i32::from(note / 12) - 2)
 }
 
-/// Closed rectangle path from `(x0, y0)` to `(x1, y1)`.
-pub fn rect_path(x0: f64, y0: f64, x1: f64, y1: f64) -> Path {
-    Path::polyline(
-        [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| Point::new(x, y)),
-        true,
-    )
-}
-
 #[must_use]
 pub fn widgets_built() -> usize {
     BUILT.load(Ordering::Relaxed)
 }
 
-fn ptr_id<T: ?Sized>(arc: Option<&Arc<T>>) -> Option<usize> {
-    arc.map(|a| Arc::as_ptr(a).cast::<()>() as usize)
+fn img_id(arc: Option<&Arc<kontra_ui_pictures::Image>>) -> Option<u64> {
+    arc.map(|a| a.id())
+}
+
+fn glyphs_id(arc: Option<&kontra_ui_pictures::Glyphs>) -> Option<u64> {
+    arc.and_then(|g| g.first().map(|img| img.id()))
 }
 
 fn justify_for(align: model::Align) -> Justify {
@@ -218,28 +235,28 @@ fn pointer_states(
         if !(strip || state_font || shifts || art || boosts) || !tree.visible(model::WidgetRef(n)) {
             continue;
         }
-        let r = ui.get(surface(face, n));
+        let id = surface(face, n);
         if (strip || state_font || shifts || art || boosts)
-            && r.held
-            && r.button == Some(Button::Primary)
+            && ui.active(&id)
+            && ui.last_buttons().primary
         {
             pressed.push(model::WidgetRef(n));
         }
-        if r.hovered {
+        if ui.hovered(&id) {
             hovered.push(model::WidgetRef(n));
         }
     }
     let mut hovered_alpha = None;
     if any_alpha {
         let pid = page_surface(face);
-        let pr = ui.get(pid.clone());
-        if (pr.hovered || pr.held)
-            && let Some(local) = ui.local(&pid)
+        let active = ui.active(&pid);
+        if (ui.hovered(&pid) || active)
+            && let Some(local) = ui.local_pos(&pid)
             && let Some((hit, _)) = hit_test_alpha(tree, page, scale, pictures, local)
         {
             hovered_alpha = Some(hit);
             hovered.push(hit);
-            if pr.held && pr.button == Some(Button::Primary) {
+            if active && ui.last_buttons().primary {
                 pressed.push(hit);
             }
         }
@@ -300,7 +317,7 @@ fn resolve_button_art(
     hide_bg: bool,
     pictures: &mut Pictures,
     device: f64,
-) -> Option<Arc<morf::prelude::Image>> {
+) -> Option<Arc<kontra_ui_pictures::Image>> {
     match look? {
         stock::Look::Button { on: true, .. } => pictures.frame(
             model::AssetRef(usize::MAX - 5),
@@ -398,7 +415,33 @@ pub fn page_as_flashed(
     tree: &Interface,
     page: PageRef,
     pictures: &mut Pictures,
+    at: (f64, &[[Shown; 2]]),
+    look: Presentation,
+    flashed: Option<model::WidgetRef>,
+) -> (El, usize) {
+    page_at_device_scale(
+        ui,
+        face,
+        tree,
+        page,
+        pictures,
+        at,
+        device_scale(),
+        look,
+        flashed,
+    )
+}
+
+/// Like [`page_as_flashed`], explicitly decoding pictures/waveforms at `scale * device_pixel_ratio`.
+#[allow(clippy::too_many_arguments)]
+pub fn page_at_device_scale(
+    ui: &mut Ui,
+    face: usize,
+    tree: &Interface,
+    page: PageRef,
+    pictures: &mut Pictures,
     (scale, level): (f64, &[[Shown; 2]]),
+    device_pixel_ratio: f64,
     look: Presentation,
     flashed: Option<model::WidgetRef>,
 ) -> (El, usize) {
@@ -415,13 +458,16 @@ pub fn page_as_flashed(
     let p = plan.source;
     let mut built = 0;
     let (w, h) = (plan.size.width, plan.size.height);
-    let device = scale * ui.scale().unwrap_or(1.);
+    let dpr = if device_pixel_ratio.is_finite() && device_pixel_ratio > 0.0 {
+        device_pixel_ratio.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let device = scale * dpr;
     let bg_fill = p
         .background
         .color
-        .map_or(Fill::from(Color::srgb(0., 0., 0.)), |c| {
-            Fill::from(color(c))
-        });
+        .map_or(Fill::from(srgb(0., 0., 0.)), |c| Fill::from(color(c)));
     let alpha_tip = hovered_alpha
         .and_then(|idx| tree.widgets.get(idx.0))
         .map(|w| w.tooltip.as_str())
@@ -430,9 +476,8 @@ pub fn page_as_flashed(
         .radius(0.)
         .fill(bg_fill)
         .when(any_alpha, |e| e.id(page_surface(face)))
-        .when(hovered_alpha.is_some(), |e| e.cursor(Cursor::Hand))
-        .when(!alpha_tip.is_empty(), |e| e.tip(alpha_tip.to_owned()))
-        .at(0., 0.);
+        .when(hovered_alpha.is_some(), |e| e.cursor(Cursor::Pointer))
+        .when(!alpha_tip.is_empty(), |e| e.tip(alpha_tip.to_owned()));
     let mut layers = vec![bg_block];
     if let Some((a, (path, meta))) = p
         .background
@@ -440,23 +485,69 @@ pub fn page_as_flashed(
         .and_then(|a| Some((a, image_asset(tree, a)?)))
     {
         let b = &p.background;
-        let skin = (b.frame, b.top_row(), b.offset_y.max(0));
+        let skin = (b.frame, b.top_row(), b.offset_y);
+        let decoded_scale = f64::from(kontra_ui_pictures::quantized_scale(device));
+        let mut tiles: Vec<(Arc<kontra_ui_pictures::Image>, f64, f64, f32)> = Vec::new();
         for (n, y) in wallpaper(skin, meta.size.map_or(0., |s| s.height), meta.frames) {
             if let Some(img) = pictures.frame(a, path, meta, n, device) {
-                let size = meta.size.unwrap_or(model::Size {
-                    width: f64::from(img.width),
-                    height: f64::from(img.height),
+                let intrinsic = meta.size.unwrap_or(model::Size {
+                    width: f64::from(img.width) / decoded_scale,
+                    height: f64::from(img.height) / decoded_scale,
                 });
-                layers.push(
-                    image(&img, size.width * scale, size.height * scale)
-                        .at(0., (y * scale).round()),
-                );
+                let size = model::Size {
+                    width: if meta.stretch[0] && p.size.width > 0.0 {
+                        p.size.width
+                    } else {
+                        intrinsic.width
+                    },
+                    height: if meta.stretch[1] && p.shown_height() > 0.0 {
+                        p.shown_height()
+                    } else {
+                        intrinsic.height
+                    },
+                };
+                if y < 0.0 && size.height > 0.0 {
+                    let crop_top = (-y).min(size.height);
+                    let crop_px = ((crop_top / size.height) * f64::from(img.height)).round() as u32;
+                    let rem_h = size.height - crop_top;
+                    if crop_px < img.height
+                        && rem_h > 0.0
+                        && let Some(cropped) =
+                            pictures.cropped(&img, (0, crop_px), (img.width, img.height - crop_px))
+                    {
+                        tiles.push((cropped, size.width * scale, rem_h * scale, 0.0));
+                    }
+                } else {
+                    tiles.push((
+                        img,
+                        size.width * scale,
+                        size.height * scale,
+                        (y * scale).round() as f32,
+                    ));
+                }
             }
+        }
+        if !tiles.is_empty() {
+            let deps: Vec<(u64, u64, u64, u32)> = tiles
+                .iter()
+                .map(|(img, tw, th, ty)| (img.id(), tw.to_bits(), th.to_bits(), ty.to_bits()))
+                .collect();
+            let wp_id = hash_u64((0x4B4F_4E54_5241_0002u64, face, page.0));
+            let wp_key = hash_u64((deps, w.to_bits(), h.to_bits()));
+            let wp = ui.memo(wp_id, wp_key, |_| {
+                let tile_els: Vec<El> = tiles
+                    .iter()
+                    .map(|(img, tw, th, ty)| place_at(image(img, *tw, *th), 0.0, *ty))
+                    .collect();
+                stack(tile_els).w(w).h(h)
+            });
+            layers.push(wp);
         }
     }
 
     let mut groups = HashMap::from([(None, layers)]);
     let mut regions = Vec::new();
+    let mut clip_panels = std::collections::HashSet::<model::WidgetRef>::new();
     let mut memo_seen = HashMap::<u64, u32>::new();
     let policy_key = text_policy_key(&tree.text_policy);
 
@@ -473,27 +564,65 @@ pub fn page_as_flashed(
         let lit = match wd.kind {
             Kind::LevelMeter {
                 orientation,
-                channel: Some(c),
+                channel,
                 bus,
             } => {
-                let shown = level
-                    .get(bus.map_or(0, |b| usize::from(b) + 1))
-                    .and_then(|l| l.get(usize::from(c)))
-                    .copied()
-                    .unwrap_or_default();
                 let inverted = wd.meter_range.is_some_and(|[min, max]| max < min);
-                Some((orientation, lit(shown, inverted)))
+                if let Some(req) = wd.uvi_meter_request {
+                    let bus_idx = if req.bus_id > 0 {
+                        usize::try_from(req.bus_id).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let pair = level.get(bus_idx).copied().unwrap_or_default();
+                    if req.display_as_mono {
+                        let mono = Shown {
+                            level: pair[0].level.max(pair[1].level),
+                            peak: pair[0].peak.max(pair[1].peak),
+                            over: pair[0].over || pair[1].over,
+                            low: pair[0].low.min(pair[1].low),
+                            trough: pair[0].trough.min(pair[1].trough),
+                        };
+                        Some((orientation, lit(mono, inverted), None))
+                    } else {
+                        Some((
+                            orientation,
+                            lit(pair[0], inverted),
+                            Some(lit(pair[1], inverted)),
+                        ))
+                    }
+                } else {
+                    channel.map(|c| {
+                        let shown = level
+                            .get(bus.map_or(0, |b| usize::from(b) + 1))
+                            .and_then(|l| l.get(usize::from(c)))
+                            .copied()
+                            .unwrap_or_default();
+                        (orientation, lit(shown, inverted), None)
+                    })
+                }
             }
             _ => None,
         };
         let stepped = |p: &plan::Picture| match lit {
-            Some((_, (t, ..))) if p.meta.frames > 1 => {
-                (t * f64::from(p.meta.frames - 1)).round() as usize
+            Some((_, (t, ..), r)) if p.meta.frames > 1 => {
+                let peak_t = r.map_or(t, |(rt, ..)| t.max(rt));
+                (peak_t * f64::from(p.meta.frames - 1)).round() as usize
             }
             _ => p.frame,
         };
+        let memo_id = stable_memo_id(face, wd, &mut memo_seen);
         let picture = item.picture.as_ref().and_then(|p| {
-            let img = pictures.frame(p.use_.asset, p.path, p.meta, stepped(p), device)?;
+            let target = svg_target_size(p.path, p.meta, p.size, dpr, device);
+            let img = pictures.frame_at_size_for(
+                Some(memo_id),
+                p.use_.asset,
+                p.path,
+                p.meta,
+                stepped(p),
+                device,
+                target,
+            )?;
             let img = if item.boost > 0 {
                 pictures.boosted(&img, item.boost)
             } else {
@@ -517,10 +646,6 @@ pub fn page_as_flashed(
                 item.highlight_alpha,
             ))
         });
-        let vector = item
-            .picture
-            .as_ref()
-            .and_then(|p| pictures.vector(p.use_.asset, p.path));
         let lit = lit.filter(|_| !item.picture.as_ref().is_some_and(|p| p.meta.frames > 1));
         let art = picture
             .as_ref()
@@ -626,13 +751,129 @@ pub fn page_as_flashed(
             .map_or([0.0f32, 0.0], |p| p.use_.inset);
         let table_style = wd.table_style.unwrap_or(tree.table_style);
 
+        let uvi_key = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            wd.uvi_meter_request.hash(&mut h);
+            if let Some(req) = &wd.uvi_wave_view_request {
+                match &req.sample {
+                    model::UviWaveViewSample::Unspecified => 0u8.hash(&mut h),
+                    model::UviWaveViewSample::Cleared => 1u8.hash(&mut h),
+                    model::UviWaveViewSample::Manual(s) => (2u8, s).hash(&mut h),
+                    model::UviWaveViewSample::Unsupported { type_name } => {
+                        (3u8, type_name).hash(&mut h);
+                    }
+                }
+                match &req.binding {
+                    model::UviWaveViewBinding::Unspecified => 0u8.hash(&mut h),
+                    model::UviWaveViewBinding::Oscillator {
+                        element_id,
+                        element_node,
+                    } => (1u8, element_id, element_node).hash(&mut h),
+                    model::UviWaveViewBinding::Unsupported { type_name } => {
+                        (2u8, type_name).hash(&mut h);
+                    }
+                }
+                (
+                    req.colors.high_wave,
+                    req.colors.low_wave,
+                    req.colors.axis,
+                    req.colors.playback_cursor,
+                    req.colors.sample_name,
+                    req.colors.sample_name_background,
+                )
+                    .hash(&mut h);
+            }
+            h.finish()
+        };
+        let host = {
+            let mut at = wd.parent;
+            let mut found = None;
+            for _ in 0..tree.widgets.len() {
+                let Some(parent_ref) = at else {
+                    break;
+                };
+                if clip_panels.contains(&parent_ref) {
+                    found = Some(parent_ref);
+                    break;
+                }
+                at = tree.widgets.get(parent_ref.0).and_then(|pw| pw.parent);
+            }
+            found.or_else(|| tree.scroller(n))
+        };
+        let (x, y) = if let Some(host_ref) = host {
+            let rel = tree.rect_in_ancestor(n, host_ref);
+            let vx = tree
+                .widgets
+                .get(host_ref.0)
+                .and_then(|pw| pw.viewport)
+                .map_or(0, |[vx, _]| vx);
+            (
+                ((rel.x - f64::from(vx)) * scale).round(),
+                (rel.y * scale).round(),
+            )
+        } else {
+            (r.x, r.y)
+        };
+        let rotated_picture = if let (Some((img, _)), Some(a)) = (&picture, art)
+            && wd.rotation.abs() > 1e-4
+        {
+            pictures.rotated(img, wd.rotation).map(|rot| {
+                let [ix, iy] = pic_inset.map(|v| f64::from(v) * scale);
+                let draw_w = a.width * (f64::from(rot.width) / f64::from(img.width.max(1)));
+                let draw_h = a.height * (f64::from(rot.height) / f64::from(img.height.max(1)));
+                let rx = ix + (a.width - draw_w) * 0.5;
+                let ry = iy + (a.height - draw_h) * 0.5;
+                (rot, rx, ry, draw_w, draw_h)
+            })
+        } else {
+            None
+        };
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (0.0_f64, 0.0_f64, r.width, r.height);
+        if let Some((_, rx, ry, draw_w, draw_h)) = &rotated_picture {
+            min_x = min_x.min(*rx);
+            min_y = min_y.min(*ry);
+            max_x = max_x.max(*rx + *draw_w);
+            max_y = max_y.max(*ry + *draw_h);
+        } else if picture.is_none()
+            && stock
+            && matches!(wd.kind, Kind::Shape(model::Shape::Rect { .. }))
+            && wd.rotation.abs() > 1e-4
+        {
+            let (bx0, by0, bx1, by1) = shape::rotated_rect_bounds((r.width, r.height), wd.rotation);
+            min_x = min_x.min(bx0);
+            min_y = min_y.min(by0);
+            max_x = max_x.max(bx1);
+            max_y = max_y.max(by1);
+        }
+        let pad_l = (-min_x).max(0.0);
+        let pad_t = (-min_y).max(0.0);
+        let place_x = x - pad_l;
+        let place_y = y - pad_t;
+        let shift_x = pad_l;
+        let shift_y = pad_t;
+        let box_w = (r.width + shift_x).max(max_x + shift_x);
+        let box_h = (r.height + shift_y).max(max_y + shift_y);
+        let kind_key = kind_memo_key(&wd.kind, wd.rect.width);
         let deps = (
-            lit.map(|(o, (t, peak, over))| (o as u8, t.to_bits(), peak.to_bits(), over)),
-            [r.x, r.y, r.width, r.height, scale, device].map(f64::to_bits),
+            (
+                lit.map(|(o, (t, peak, over), r)| {
+                    (
+                        o as u8,
+                        t.to_bits(),
+                        peak.to_bits(),
+                        over,
+                        r.map(|(rt, rp, ro)| (rt.to_bits(), rp.to_bits(), ro)),
+                    )
+                }),
+                uvi_key,
+                kind_key,
+            ),
+            [r.width, r.height, scale, device].map(f64::to_bits),
             art.map(|a| [a.width, a.height].map(f64::to_bits)),
             (
-                ptr_id(picture.as_ref().map(|(i, _)| i)),
-                ptr_id(highlight.as_ref().map(|(i, ..)| i)),
+                img_id(picture.as_ref().map(|(i, _)| i)),
+                img_id(rotated_picture.as_ref().map(|(i, ..)| i)),
+                img_id(highlight.as_ref().map(|(i, ..)| i)),
                 highlight.as_ref().map(|(_, _, s, inset, alpha)| {
                     (
                         [s.width, s.height].map(f64::to_bits),
@@ -640,8 +881,7 @@ pub fn page_as_flashed(
                         alpha.to_bits(),
                     )
                 }),
-                ptr_id(handle.as_ref().map(|(i, ..)| i)),
-                ptr_id(vector.as_ref()),
+                img_id(handle.as_ref().map(|(i, ..)| i)),
                 pic_inset.map(f32::to_bits),
             ),
             (
@@ -697,12 +937,13 @@ pub fn page_as_flashed(
                     wave_key,
                 ),
             ),
-            ptr_id(glyphs.as_ref()),
+            glyphs_id(glyphs.as_ref()),
             outline.as_ref().map(Font::id),
-            stock_art
-                .as_ref()
-                .map(|art| art.each_ref().map(|i| Arc::as_ptr(i) as usize)),
-            (ptr_id(button_art.as_ref()), ptr_id(stock_glyphs.as_ref())),
+            stock_art.as_ref().map(|art| art.each_ref().map(|i| i.id())),
+            (
+                img_id(button_art.as_ref()),
+                glyphs_id(stock_glyphs.as_ref()),
+            ),
             (
                 wd.text_y,
                 wd.value_y,
@@ -713,10 +954,8 @@ pub fn page_as_flashed(
                 cursors
                     .iter()
                     .map(|c| {
-                        c.as_ref().map(|(art, _)| {
-                            art.as_ref()
-                                .map(|(a, b)| (Arc::as_ptr(a) as usize, Arc::as_ptr(b) as usize))
-                        })
+                        c.as_ref()
+                            .map(|(art, _)| art.as_ref().map(|(a, b)| (a.id(), b.id())))
                     })
                     .collect::<Vec<_>>(),
             ),
@@ -742,23 +981,36 @@ pub fn page_as_flashed(
                     )
                 }),
             ),
-            (wd.opacity.to_bits(), wd.rotation.to_bits()),
+            (
+                wd.rotation.to_bits(),
+                [shift_x, shift_y, box_w, box_h].map(f64::to_bits),
+            ),
         );
-        let memo_id = stable_memo_id(face, wd, tree.page_rect(n), &mut memo_seen);
-        let el = ui.memo(memo_id.clone(), deps, |ui| {
+        let deps_key = hash_u64(deps);
+        let el = ui.memo(memo_id, deps_key, |ui| {
             built += 1;
             BUILT.fetch_add(1, Ordering::Relaxed);
             let (w, h) = (r.width, r.height);
             let mut parts = Vec::new();
-            if let (Some((img, meta)), Some(a)) = (&picture, art) {
+            if let Some((rot, rx, ry, draw_w, draw_h)) = &rotated_picture {
+                parts.push(
+                    canvas(vec![Draw::image(
+                        (*rx + shift_x) as f32,
+                        (*ry + shift_y) as f32,
+                        *draw_w as f32,
+                        *draw_h as f32,
+                        rot.morf(),
+                    )])
+                    .w(box_w)
+                    .h(box_h),
+                );
+            } else if let (Some((img, meta)), Some(a)) = (&picture, art) {
                 let [ix, iy] = pic_inset.map(|v| f64::from(v) * scale);
-                let pic = match &vector {
-                    Some(v) => block(a.width, a.height)
-                        .radius(0.)
-                        .fill(Fill::Vector(v.clone(), Fit::Fill)),
-                    None => sliced(img, meta, (a.width, a.height), scale),
-                }
-                .at(ix, iy);
+                let pic = place_at(
+                    sliced(pictures, img, meta, (a.width, a.height), scale),
+                    ix as f32,
+                    iy as f32,
+                );
                 parts.push(if ix > 0. || iy > 0. {
                     clipped(vec![pic], w, h)
                 } else {
@@ -767,27 +1019,39 @@ pub fn page_as_flashed(
             } else if let Some(face) = stock::label_face(tree, wd, (w, h, scale)) {
                 parts.push(face);
             } else if stock {
-                parts.push(stock::face(wd, t, (w, h), bare).at(0., 0.));
+                parts.push(stock::face(wd, t, (w, h), bare, (shift_x, shift_y)));
             }
             if let Some((img, meta, size, inset, alpha)) = &highlight {
                 let [ix, iy] = inset.map(|v| f64::from(v) * scale);
-                parts.push(
-                    sliced(img, meta, (size.width, size.height), scale)
-                        .opacity(*alpha)
-                        .at(ix, iy),
-                );
+                let hl = sliced(pictures, img, meta, (size.width, size.height), scale);
+                let hl = if (*alpha - 1.0).abs() > 1e-4 {
+                    hl.opacity(alpha.clamp(0.0, 1.0))
+                } else {
+                    hl
+                };
+                parts.push(place_at(hl, ix as f32, iy as f32));
             }
             if matches!(wd.kind, Kind::Table { .. }) {
-                parts.push(
-                    stock::table(wd, (w, h), bare, picture.is_some(), table_style).at(0., 0.),
-                );
+                parts.push(stock::table(
+                    wd,
+                    (w, h),
+                    bare,
+                    picture.is_some(),
+                    table_style,
+                ));
             }
             if let (Some((img, meta, a)), Kind::Slider { orientation, .. }) = (&handle, &wd.kind) {
                 let (x, y) = match orientation {
-                    model::Orientation::Vertical => (0., (1. - t) * (h - a.height)),
-                    model::Orientation::Horizontal => (t * (w - a.width), 0.),
+                    model::Orientation::Vertical => {
+                        ((w - a.width) * 0.5, (1. - t) * (h - a.height))
+                    }
+                    model::Orientation::Horizontal => (t * (w - a.width), (h - a.height) * 0.5),
                 };
-                parts.push(sliced(img, meta, (a.width, a.height), scale).at(x, y));
+                parts.push(place_at(
+                    sliced(pictures, img, meta, (a.width, a.height), scale),
+                    x as f32,
+                    y as f32,
+                ));
             }
             let text_layer = if let Some(glyphs) = &glyphs {
                 Some(bitmap_words(&words, style, wd, (w, h), scale, glyphs))
@@ -839,43 +1103,111 @@ pub fn page_as_flashed(
             };
             if let Some(el) = text_layer {
                 parts.push(if item.text_shift {
-                    stack([el.at(scale, scale)]).w(w).h(h).clip().at(0., 0.)
+                    stack([place_at(el, scale as f32, scale as f32)])
+                        .w(w)
+                        .h(h)
+                        .clip()
                 } else {
-                    el.at(0., 0.)
+                    el
                 });
             }
             if let Some((cols, listed, tops, lay)) = &browser {
-                parts.push(
-                    files::draw(cols, *listed, tops, *lay, (w / scale, h / scale, scale))
-                        .at(0., 0.),
-                );
+                parts.push(files::draw(
+                    cols,
+                    *listed,
+                    tops,
+                    *lay,
+                    (w / scale, h / scale, scale),
+                ));
             }
             if matches!(wd.kind, Kind::Xy { .. }) {
                 let art = |i: u32| cursors.get(i as usize).cloned().flatten();
-                parts.push(xy::draw(wd, (w / scale, h / scale, scale), field, &art).at(0., 0.));
+                parts.push(xy::draw(wd, (w / scale, h / scale, scale), field, &art));
             }
+            let has_wave_peaks = wd
+                .waveform
+                .as_ref()
+                .is_some_and(|v| !v.peaks.is_empty() || !v.frames.is_empty());
             if let Some(v) = wd.waveform.as_ref() {
                 let wl = wave::Look::of(wd);
                 let px = |v: f64| (v / scale * device).round() as usize;
                 let (pw, ph) = (px(w), px(h));
-                let pic = ui.memo(
-                    format!("{memo_id}-wave"),
-                    (wave_key, pw, ph, device.to_bits()),
-                    |_| {
-                        wave::raster(v, wl, (pw, ph, device))
-                            .map_or_else(|| stack(Vec::<El>::new()), |img| image(&img, w, h))
-                    },
-                );
-                parts.push(pic.at(0., 0.));
+                let raster_key = hash_u64((wave_key, pw, ph, device.to_bits()));
+                let cached_img = {
+                    let slot = ui.local::<WaveCache>(format!("kontra-wave-{memo_id:x}"));
+                    if slot.key != raster_key {
+                        slot.key = raster_key;
+                        slot.img = wave::raster(v, wl, (pw, ph, device));
+                    }
+                    slot.img.clone()
+                };
+                let pic =
+                    cached_img.map_or_else(|| stack(Vec::<El>::new()), |img| image(&img, w, h));
+                parts.push(pic);
                 if matches!(wd.kind, Kind::Waveform) {
-                    parts.extend(wave::cursor(v, &wd.colors, (w, h, scale)));
+                    let uvi_cursor = wd
+                        .uvi_wave_view_request
+                        .as_ref()
+                        .and_then(|req| req.colors.playback_cursor);
+                    parts.extend(wave::cursor(v, &wd.colors, uvi_cursor, (w, h, scale)));
                 }
             }
-            if let Some((o, t)) = lit {
-                parts.push(meter(&wd.colors, o, t, wd.meter_range, (w, h, scale)).at(0., 0.));
+            if let Some(req) = wd.uvi_wave_view_request.as_ref() {
+                parts.extend(wave::uvi_overlay(
+                    req,
+                    wd.colors.background,
+                    has_wave_peaks,
+                    (w, h, scale),
+                ));
             }
-            let (w, h) = look.as_ref().map_or((w, h), |look| {
+            if let Some((o, left_lit, right_lit)) = lit {
+                if let Some(right_lit) = right_lit {
+                    let gap = scale.max(1.0);
+                    match o {
+                        model::Orientation::Vertical => {
+                            let half = ((w - gap) * 0.5).max(1.0);
+                            parts.push(meter(
+                                &wd.colors,
+                                o,
+                                left_lit,
+                                wd.meter_range,
+                                (half, h, scale),
+                            ));
+                            parts.push(place_at(
+                                meter(&wd.colors, o, right_lit, wd.meter_range, (half, h, scale)),
+                                (half + gap) as f32,
+                                0.0,
+                            ));
+                        }
+                        model::Orientation::Horizontal => {
+                            let half = ((h - gap) * 0.5).max(1.0);
+                            parts.push(meter(
+                                &wd.colors,
+                                o,
+                                left_lit,
+                                wd.meter_range,
+                                (w, half, scale),
+                            ));
+                            parts.push(place_at(
+                                meter(&wd.colors, o, right_lit, wd.meter_range, (w, half, scale)),
+                                0.0,
+                                (half + gap) as f32,
+                            ));
+                        }
+                    }
+                } else {
+                    parts.push(meter(
+                        &wd.colors,
+                        o,
+                        left_lit,
+                        wd.meter_range,
+                        (w, h, scale),
+                    ));
+                }
+            }
+            let (out_w, out_h) = look.as_ref().map_or((box_w, box_h), |look| {
                 parts.extend(look.draw(
+                    pictures,
                     wd,
                     style,
                     (w, h, scale, device),
@@ -885,18 +1217,17 @@ pub fn page_as_flashed(
                 ));
                 look.size(w, h, scale)
             });
-            stack(parts)
-                .w(w)
-                .h(h)
-                .opacity(wd.opacity)
-                .rotation(wd.rotation.to_radians())
+            stack(parts).w(out_w).h(out_h)
         });
+        let el = if (wd.opacity - 1.0).abs() > 1e-4 {
+            el.opacity(wd.opacity.clamp(0.0, 1.0))
+        } else {
+            el
+        };
 
         let id = surface(face, n.0);
-        let el = if matches!(wd.kind, Kind::ValueEdit { arrows: true, .. })
-            && ui.get(id.clone()).hovered
-        {
-            stack(vec![el.at(0., 0.), stock::steps(r.width, r.height, scale)])
+        let el = if matches!(wd.kind, Kind::ValueEdit { arrows: true, .. }) && ui.hovered(&id) {
+            stack(vec![el, stock::steps(r.width, r.height, scale)])
                 .w(r.width)
                 .h(r.height)
         } else {
@@ -909,41 +1240,49 @@ pub fn page_as_flashed(
         } else if takes_input(wd) {
             el.id(id)
                 .focusable()
-                .cursor(Cursor::Hand)
-                .named(wd.name.clone())
+                .cursor(Cursor::Pointer)
+                .a11y(a11y_button(wd.name.clone()))
                 .when(!wd.tooltip.is_empty(), |e| e.tip(wd.tooltip.clone()))
         } else {
             el
         };
-        let host = tree.scroller(n);
-        let o = host.map_or(model::Rect::default(), |v| tree.page_rect(v));
-        let lift = f64::from(host.map_or(0, |_| p.background.above));
-        let (x, y) = (
-            r.x - (o.x * scale).round(),
-            r.y - ((o.y + lift) * scale).round(),
-        );
         let group = groups.entry(host).or_default();
-        group.push(el.at(x, y));
-        if wd.viewport.is_some() {
-            regions.push((n, host, group.len(), [x, y, r.width, r.height]));
+        group.push(place_at(el, place_x as f32, place_y as f32));
+        let is_scroll = wd.viewport.is_some();
+        let is_clip_panel = matches!(wd.kind, Kind::Panel) && r.width > 0. && r.height > 0.;
+        if is_scroll || is_clip_panel {
+            clip_panels.insert(n);
+            regions.push((n, host, group.len(), [x, y, r.width, r.height], is_scroll));
             group.push(block(0., 0.));
         }
     }
 
-    for (v, host, at, [x, y, w, h]) in regions.into_iter().rev() {
-        let size = tree.content(v);
-        let content = stack(groups.remove(&Some(v)).unwrap_or_default())
-            .w(size.width * scale)
-            .h(size.height * scale);
-        let overflows = size.width * scale > w + 0.5 || size.height * scale > h + 0.5;
-        let el = col![content]
-            .scroll()
-            .when(overflows, |e| e.captures_wheel())
-            .w(w)
-            .h(h)
-            .id(format!("kontra-v-{face}-{}", v.0));
+    for (v, host, at, [x, y, w, h], is_scroll) in regions.into_iter().rev() {
+        let children = groups.remove(&Some(v)).unwrap_or_default();
+        if !is_scroll && children.is_empty() {
+            continue;
+        }
+        let el = if is_scroll {
+            let size = tree.content(v);
+            let content = stack(children).w(size.width * scale).h(size.height * scale);
+            let scroll_id = format!("kontra-v-{face}-{}", v.0);
+            if let Some([_, vy]) = tree.widgets.get(v.0).and_then(|pw| pw.viewport) {
+                let tracked = ui.local::<Option<i32>>(format!("kontra-vp-{face}-{}", v.0));
+                let sync = match *tracked {
+                    Some(prev) => prev != vy,
+                    None => vy != 0,
+                };
+                if sync {
+                    *tracked = Some(vy);
+                    ui.set_scroll_y(scroll_id.clone(), (f64::from(vy) * scale).max(0.0) as f32);
+                }
+            }
+            col![content].scroll().w(w).h(h).id(scroll_id)
+        } else {
+            clipped(children, w, h)
+        };
         if let Some(slot) = groups.get_mut(&host).and_then(|g| g.get_mut(at)) {
-            *slot = el.at(x, y);
+            *slot = place_at(el, x as f32, y as f32);
         }
     }
     (
@@ -952,12 +1291,13 @@ pub fn page_as_flashed(
     )
 }
 
-fn stable_memo_id(
-    face: usize,
-    wd: &model::Widget,
-    rect: model::Rect,
-    seen: &mut HashMap<u64, u32>,
-) -> String {
+fn hash_u64(v: impl Hash) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}
+
+fn stable_memo_id(face: usize, wd: &model::Widget, seen: &mut HashMap<u64, u32>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     std::mem::discriminant(&wd.kind).hash(&mut h);
     if let Some(id) = wd.source_id {
@@ -965,19 +1305,19 @@ fn stable_memo_id(
     } else if !wd.name.is_empty() {
         (1u8, &wd.name).hash(&mut h);
     } else {
-        (2u8, rect.x.round() as i64, rect.y.round() as i64).hash(&mut h);
+        (
+            2u8,
+            wd.parent.map(|p| p.0),
+            &wd.text,
+            wd.images.first().map(|i| i.asset.0),
+        )
+            .hash(&mut h);
     }
     let key = h.finish();
     let occ = seen.entry(key).or_insert(0);
     let n = *occ;
     *occ += 1;
-    if let Some(id) = wd.source_id
-        && n == 0
-    {
-        format!("kontra-ui-{face}-s{id}")
-    } else {
-        format!("kontra-ui-{face}-{key:x}-{n}")
-    }
+    hash_u64((0x4B4F_4E54_5241_0001u64, face, key, n))
 }
 
 fn lit(s: Shown, inverted: bool) -> (f64, f64, bool) {
@@ -1006,9 +1346,9 @@ fn meter(
     (w, h, s): (f64, f64, f64),
 ) -> El {
     let vertical = matches!(o, model::Orientation::Vertical);
-    let off = c.off.map_or(Color::srgb(0.1, 0.1, 0.1), color);
+    let off = c.off.map_or(srgb(0.1, 0.1, 0.1), color);
     let stripe = color(c.background.unwrap_or(model::Rgba::rgb(METER_STRIPE)));
-    let on = c.on.or(c.bar).map_or(Color::srgb(0.45, 0.8, 0.45), color);
+    let on = c.on.or(c.bar).map_or(srgb(0.45, 0.8, 0.45), color);
     let shown = ranged(t, range);
     let light = if over || shown > 1. {
         color(c.overload.unwrap_or(model::Rgba::rgb(0xFF_0000)))
@@ -1045,9 +1385,9 @@ fn meter(
         .map(|(a, b, ink)| {
             let el = block(0., 0.).radius(0.).fill(Fill::from(ink));
             if vertical {
-                el.w(w).h(px(b) - px(a)).at(0., px(a))
+                place_at(el.w(w).h(px(b) - px(a)), 0.0, px(a) as f32)
             } else {
-                el.w(px(b) - px(a)).h(h).at(px(a), 0.)
+                place_at(el.w(px(b) - px(a)).h(h), px(a) as f32, 0.0)
             }
         })
         .collect();
@@ -1060,7 +1400,7 @@ fn wallpaper(
     frames: u32,
 ) -> Vec<(usize, f64)> {
     let row = f64::from(frame) * tall + f64::from(origin) + f64::from(offset);
-    let first = if tall > 0. {
+    let first = if tall > 0. && row > 0. {
         (row / tall).floor() as usize
     } else {
         0
@@ -1146,7 +1486,7 @@ pub fn char_at(
     let style = w.style.and_then(|s| tree.styles.get(s.0));
     let words = w.text.as_str();
     let geometry = plan::text(words, style, w, (height, scale, 1.), &tree.text_policy);
-    let carets = ui.carets(words, geometry.size);
+    let carets = carets(ui.default_font(), words, geometry.size);
     let wide = carets.last().map_or(0., |c| c.1);
     let room = (width - geometry.inset.0 - geometry.inset.1).max(0.);
     let left = geometry.inset.0
@@ -1190,17 +1530,17 @@ fn words_el(
     let (size, line, top, inset) = (geometry.size, geometry.line, geometry.top, geometry.inset);
     let px = if scale > 0. { device / scale } else { 1. };
     let grown = |size: f64| (size * px).max(TEXT_FLOOR) / px;
-    let ink = geometry.color.map_or(Color::srgb(1., 1., 1.), color);
+    let ink = geometry.color.map_or(srgb(1., 1., 1.), color);
     let justify = justify_for(geometry.align);
     let room = (width - inset.0 - inset.1).max(0.);
     let styled_text = |s: &str, sz: f64| {
         let el = text(s.to_owned()).text_size(sz).fill(Fill::from(ink));
         let el = match wght {
-            Some(v) => el.text_axis("wght", v),
+            Some(v) => el.axes(&[("wght", v)]),
             None => el,
         };
         match font {
-            Some(font) => el.font(font.clone()),
+            Some(font) => el.font(font.morf()),
             None => el,
         }
     };
@@ -1209,12 +1549,15 @@ fn words_el(
             .split('\n')
             .enumerate()
             .map(|(n, line_words)| {
-                row([styled_text(line_words.trim_end_matches('\r'), size)])
-                    .align(Align::Center)
-                    .justify(justify)
-                    .w(room)
-                    .h(line)
-                    .at(inset.0, top + n as f64 * line)
+                place_at(
+                    row([styled_text(line_words.trim_end_matches('\r'), size)])
+                        .align(Align::Center)
+                        .justify(justify)
+                        .w(room)
+                        .h(line),
+                    inset.0 as f32,
+                    (top + n as f64 * line) as f32,
+                )
             })
             .collect();
         return clipped(lines, width, height);
@@ -1224,11 +1567,40 @@ fn words_el(
             .and_then(|f| Some((f, room / kontra_ui_pictures::line_width(f, words, size)?)))
             .filter(|&(_, sx)| (f64::from(min_scale)..1.).contains(&sx))
     {
-        let draws = kontra_ui_pictures::squashed(f, words, size, sx, top + line / 2., ink);
-        let el = canvas(move |_| draws.clone())
-            .w(room)
-            .h(height)
-            .at(inset.0, 0.);
+        let condensed = kontra_ui_pictures::has_width_axis(f);
+        let (inner, baseline_dy) = if condensed {
+            let wdth = (sx * 100.0).clamp(50.0, 100.0) as f32;
+            let mut axes: Vec<(&str, f32)> = Vec::with_capacity(2);
+            if let Some(v) = wght {
+                axes.push(("wght", v));
+            }
+            axes.push(("wdth", wdth));
+            (
+                text(words.to_owned())
+                    .text_size(size)
+                    .fill(Fill::from(ink))
+                    .axes(&axes)
+                    .font(f.morf())
+                    .lines(1)
+                    .min_w(0.),
+                0.0,
+            )
+        } else {
+            let eff = (size * sx).max(TEXT_FLOOR);
+            (
+                styled_text(words, eff).lines(1).min_w(0.),
+                (size - eff) * 0.2,
+            )
+        };
+        let el = place_at(
+            row([inner])
+                .align(Align::Center)
+                .justify(justify)
+                .w(room)
+                .h(line),
+            inset.0 as f32,
+            (top + baseline_dy) as f32,
+        );
         return clipped(vec![el], width, height);
     }
     let (inner, line_h) = if matches!(policy.fit, model::TextFit::Clip) {
@@ -1252,17 +1624,21 @@ fn words_el(
         ]);
         (fits(steps).h(line_h), line_h)
     };
-    let el = row([inner])
-        .align(Align::Center)
-        .justify(justify)
-        .w(room)
-        .h(line_h)
-        .at(inset.0, top);
+    let el = place_at(
+        row([inner])
+            .align(Align::Center)
+            .justify(justify)
+            .w(room)
+            .h(line_h),
+        inset.0 as f32,
+        top as f32,
+    );
     clipped(vec![el], width, height)
 }
 
 fn sliced(
-    img: &Arc<morf::prelude::Image>,
+    pictures: &mut Pictures,
+    img: &Arc<kontra_ui_pictures::Image>,
     meta: &model::ImageMeta,
     (w, h): (f64, f64),
     scale: f64,
@@ -1275,14 +1651,11 @@ fn sliced(
                 .filter_map(|slice| {
                     let [sx, sy, sw, sh] = slice.source;
                     let [x, y, width, height] = slice.destination;
-                    Some(
-                        image(
-                            &kontra_ui_pictures::crop(img, (sx, sy), (sw, sh))?,
-                            width,
-                            height,
-                        )
-                        .at(x, y),
-                    )
+                    Some(place_at(
+                        image(&pictures.cropped(img, (sx, sy), (sw, sh))?, width, height),
+                        x as f32,
+                        y as f32,
+                    ))
                 })
                 .collect();
             stack(pieces).w(w).h(h)
@@ -1304,24 +1677,189 @@ fn bitmap_words(
     });
     let layers: Vec<El> = placements
         .into_iter()
-        .filter_map(|p| Some(image(glyphs.get(p.index)?, p.width, line).at(p.x, p.y)))
+        .filter_map(|p| {
+            Some(place_at(
+                image(glyphs.get(p.index)?, p.width, line),
+                p.x as f32,
+                p.y as f32,
+            ))
+        })
         .collect();
     clipped(layers, width, height)
 }
 
-fn image(img: &Arc<morf::prelude::Image>, w: f64, h: f64) -> El {
-    block(w, h)
-        .radius(0.)
-        .fill(Fill::Image(img.clone(), Fit::Fill))
+fn image(img: &Arc<kontra_ui_pictures::Image>, w: f64, h: f64) -> El {
+    morf::prelude::image(img.morf()).w(w).h(h)
+}
+
+/// Computes a content hash for [`Kind::Shape`] and [`Kind::Canvas`] fields so
+/// live knob drags and canvas repaints invalidate the widget memo immediately.
+pub(crate) fn kind_memo_key(kind: &Kind, page_width: f64) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match kind {
+        Kind::Shape(model::Shape::Rect { radius }) => {
+            (1u8, radius.to_bits(), page_width.to_bits()).hash(&mut h);
+        }
+        Kind::Shape(model::Shape::Ring {
+            thickness,
+            start,
+            sweep,
+        }) => {
+            (
+                2u8,
+                thickness.to_bits(),
+                start.to_bits(),
+                sweep.to_bits(),
+                page_width.to_bits(),
+            )
+                .hash(&mut h);
+        }
+        Kind::Canvas(paints) => {
+            (3u8, page_width.to_bits(), paints.len()).hash(&mut h);
+            for p in paints {
+                p.fill.hash(&mut h);
+                p.stroke.map(|(c, w)| (c, w.to_bits())).hash(&mut h);
+                p.path.len().hash(&mut h);
+                for seg in &p.path {
+                    match *seg {
+                        model::Seg::Move([x, y]) => (0u8, x.to_bits(), y.to_bits()).hash(&mut h),
+                        model::Seg::Line([x, y]) => (1u8, x.to_bits(), y.to_bits()).hash(&mut h),
+                        model::Seg::Cubic(arr) => (2u8, arr.map(f64::to_bits)).hash(&mut h),
+                        model::Seg::Close => 3u8.hash(&mut h),
+                    }
+                }
+            }
+        }
+        _ => 0u8.hash(&mut h),
+    }
+    h.finish()
+}
+
+/// Returns a target device-pixel rasterization size `(w, h)` for scaled `.svg`
+/// assets whose drawn size differs from their intrinsic size at `device` scale.
+fn svg_target_size(
+    path: &str,
+    meta: model::ImageMeta,
+    view_size: model::Size,
+    dpr: f64,
+    device: f64,
+) -> Option<(u32, u32)> {
+    if !std::path::Path::new(path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+        || meta.margins != model::Margins::default()
+        || meta.frames > 1
+    {
+        return None;
+    }
+    let tw = (view_size.width * dpr).round();
+    let th = (view_size.height * dpr).round();
+    if !tw.is_finite() || !th.is_finite() || tw < 1.0 || th < 1.0 {
+        return None;
+    }
+    let (tw, th) = (tw as u32, th as u32);
+    if let Some(own) = meta.size {
+        let iw = (own.width * device).round();
+        let ih = (own.height * device).round();
+        if (f64::from(tw) - iw).abs() <= 1.0 && (f64::from(th) - ih).abs() <= 1.0 {
+            return None;
+        }
+    }
+    Some((tw, th))
+}
+
+#[inline]
+fn srgb_to_lin(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn lin_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Converts an sRGB-authored overlay alpha (`0..=1`) into a linear-light alpha
+/// so MORF 2's linear compositor matches Kontakt / sRGB src-over blending.
+#[inline]
+fn srgb_alpha_to_linear(r: f32, g: f32, b: f32, a_srgb: f32) -> f32 {
+    let a = a_srgb.clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return 0.0;
+    }
+    if a >= 1.0 {
+        return 1.0;
+    }
+    let lum = (0.2126 * srgb_to_lin(r) + 0.7152 * srgb_to_lin(g) + 0.0722 * srgb_to_lin(b))
+        .clamp(0.0, 1.0);
+    let fg_srgb = lin_to_srgb(lum);
+    if fg_srgb >= 0.45 {
+        // Light foreground over dark library backgrounds (e.g. Conflux `[3, 6, 21]` .. studio dark).
+        const BG_SRGB: f32 = 0.045;
+        let bg_lin = srgb_to_lin(BG_SRGB);
+        let fg_lin = srgb_to_lin(fg_srgb.max(BG_SRGB + 0.05));
+        let target_srgb = a * fg_srgb + (1.0 - a) * BG_SRGB;
+        let target_lin = srgb_to_lin(target_srgb);
+        ((target_lin - bg_lin) / (fg_lin - bg_lin).max(1e-4)).clamp(0.0, 1.0)
+    } else {
+        // Dark foreground (scrim / shadow) over brighter content.
+        const BG_SRGB: f32 = 0.55;
+        let bg_lin = srgb_to_lin(BG_SRGB);
+        let fg_lin = srgb_to_lin(fg_srgb.min(BG_SRGB - 0.05));
+        let target_srgb = a * fg_srgb + (1.0 - a) * BG_SRGB;
+        let target_lin = srgb_to_lin(target_srgb);
+        ((bg_lin - target_lin) / (bg_lin - fg_lin).max(1e-4)).clamp(0.0, 1.0)
+    }
 }
 
 pub fn color(c: model::Rgba) -> Color {
-    Color::srgba(
+    let (r, g, b) = (
         f32::from(c.r) / 255.,
         f32::from(c.g) / 255.,
         f32::from(c.b) / 255.,
-        f32::from(c.a) / 255.,
-    )
+    );
+    let a = match c.a {
+        0 => 0.0,
+        255 => 1.0,
+        alpha => srgb_alpha_to_linear(r, g, b, f32::from(alpha) / 255.),
+    };
+    srgba(r, g, b, a)
+}
+
+#[derive(Default)]
+struct WaveCache {
+    key: u64,
+    img: Option<Arc<kontra_ui_pictures::Image>>,
+}
+
+fn carets(font: Option<&morf::Font>, text: &str, size: f64) -> Vec<(usize, f64)> {
+    let mut out = Vec::with_capacity(text.chars().count() + 1);
+    out.push((0, 0.0));
+    for (i, _) in text.char_indices().skip(1) {
+        let prefix = text.get(..i).unwrap_or("");
+        let w = font.map_or_else(
+            || prefix.chars().count() as f64 * size * 0.56,
+            |f| f64::from(f.measure(prefix, size as f32, &[]).w),
+        );
+        out.push((i, w));
+    }
+    if !text.is_empty() {
+        let w = font.map_or_else(
+            || text.chars().count() as f64 * size * 0.56,
+            |f| f64::from(f.measure(text, size as f32, &[]).w),
+        );
+        out.push((text.len(), w));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1366,12 +1904,10 @@ mod lifecycle_memo_tests {
         let size = Some(morf::prelude::Size::new(400., 300.));
         let (el, first_built) = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (1., &[]));
         assert_eq!(first_built, 10);
-        ui.frame(el, size, morf::input::Input::default(), 1. / 60.)
-            .unwrap();
+        ui.frame(el, size, Input::default(), 1. / 60.).unwrap();
         let (el, idle_built) = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (1., &[]));
         assert_eq!(idle_built, 0);
-        ui.frame(el, size, morf::input::Input::default(), 1. / 60.)
-            .unwrap();
+        ui.frame(el, size, Input::default(), 1. / 60.).unwrap();
         // Insert 2 popover widgets at index 3 (shifting 3..10 -> 5..12).
         for j in 0..2 {
             let mut pop = model::Widget::new(
@@ -1388,7 +1924,669 @@ mod lifecycle_memo_tests {
             splice_built, 2,
             "splicing 2 widgets must not bust memos of shifted tail widgets"
         );
-        ui.frame(el, size, morf::input::Input::default(), 1. / 60.)
+        ui.frame(el, size, Input::default(), 1. / 60.).unwrap();
+    }
+
+    #[test]
+    fn shape_ring_draws_partial_and_bipolar_arcs_and_invalidates_memo_on_sweep_change() {
+        // Partial 90° arc in the bottom-left quadrant must NOT cover a full 64x64 donut.
+        let arc = shape::outline(
+            model::Shape::Ring {
+                thickness: 8.0,
+                start: 135.0,
+                sweep: 90.0,
+            },
+            64.0,
+            (64.0, 64.0),
+            0.0,
+            (0.0, 0.0),
+        )
+        .expect("partial ring path");
+        let b = arc.bounds();
+        assert!(
+            b.w < 40.0,
+            "90° arc starting at 135° must stay in left half, not full 64px donut: {b:?}"
+        );
+        assert!(b.x + b.w <= 33.0, "expected left-half bounds, got {b:?}");
+
+        // Zero sweep emits no geometry.
+        assert!(
+            shape::outline(
+                model::Shape::Ring {
+                    thickness: 8.0,
+                    start: 135.0,
+                    sweep: 0.0,
+                },
+                64.0,
+                (64.0, 64.0),
+                0.0,
+                (0.0, 0.0),
+            )
+            .is_none()
+        );
+
+        // Bipolar negative vs positive sweep from 12 o'clock (-90°) lie on opposite halves.
+        let neg = shape::outline(
+            model::Shape::Ring {
+                thickness: 8.0,
+                start: -90.0,
+                sweep: -90.0,
+            },
+            64.0,
+            (64.0, 64.0),
+            0.0,
+            (0.0, 0.0),
+        )
+        .expect("negative bipolar arc")
+        .bounds();
+        let pos = shape::outline(
+            model::Shape::Ring {
+                thickness: 8.0,
+                start: -90.0,
+                sweep: 90.0,
+            },
+            64.0,
+            (64.0, 64.0),
+            0.0,
+            (0.0, 0.0),
+        )
+        .expect("positive bipolar arc")
+        .bounds();
+        assert!(
+            neg.x + neg.w <= 33.0,
+            "negative sweep should be left half: {neg:?}"
+        );
+        assert!(
+            pos.x >= 31.0,
+            "positive sweep should be right half: {pos:?}"
+        );
+
+        // Memo deps hash must distinguish different sweeps and repaint immediately while staying 0 on idle.
+        let k1 = kind_memo_key(
+            &Kind::Shape(model::Shape::Ring {
+                thickness: 8.0,
+                start: 135.0,
+                sweep: 45.0,
+            }),
+            64.0,
+        );
+        let k2 = kind_memo_key(
+            &Kind::Shape(model::Shape::Ring {
+                thickness: 8.0,
+                start: 135.0,
+                sweep: 180.0,
+            }),
+            64.0,
+        );
+        assert_ne!(
+            k1, k2,
+            "different Ring sweeps must produce distinct memo keys"
+        );
+
+        let mut tree = Interface::default();
+        tree.pages.push(model::Page {
+            size: model::Size {
+                width: 120.,
+                height: 120.,
+            },
+            ..Default::default()
+        });
+        let mut ring = model::Widget::new(
+            "knob_arc",
+            PageRef(0),
+            model::Rect::new(20, 20, 64, 64),
+            Kind::Shape(model::Shape::Ring {
+                thickness: 8.0,
+                start: 135.0,
+                sweep: 45.0,
+            }),
+        );
+        ring.colors.background = Some(model::Rgba::rgb(0xFF_FFFF));
+        tree.widgets.push(ring);
+
+        let mut ui = crate::ui();
+        let mut pics = Pictures::new(Box::new(|_| None));
+        let size = Some(morf::prelude::Size::new(120., 120.));
+        let (el, b0) = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (1., &[]));
+        assert_eq!(b0, 1);
+        ui.frame(el, size, Input::default(), 1. / 60.).unwrap();
+        let (el, idle) = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (1., &[]));
+        assert_eq!(idle, 0, "idle frame must hit memo cache");
+        ui.frame(el, size, Input::default(), 1. / 60.).unwrap();
+
+        if let Some(w) = tree.widgets.first_mut() {
+            w.kind = Kind::Shape(model::Shape::Ring {
+                thickness: 8.0,
+                start: 135.0,
+                sweep: 180.0,
+            });
+        }
+        let (el, moved) = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (1., &[]));
+        assert_eq!(
+            moved, 1,
+            "changing Ring sweep must invalidate memo immediately"
+        );
+        ui.frame(el, size, Input::default(), 1. / 60.).unwrap();
+    }
+
+    #[test]
+    fn shape_rect_rotation_rotates_bar_outline() {
+        let path = shape::outline(
+            model::Shape::Rect { radius: 0.0 },
+            4.0,
+            (4.0, 40.0),
+            90.0,
+            (0.0, 0.0),
+        )
+        .expect("rotated rect");
+        let b = path.bounds();
+        assert!(
+            (b.w - 40.0).abs() < 0.1,
+            "expected 40px wide after 90° rot, got {b:?}"
+        );
+        assert!(
+            (b.h - 4.0).abs() < 0.1,
+            "expected 4px tall after 90° rot, got {b:?}"
+        );
+    }
+
+    #[test]
+    fn canvas_empty_is_transparent_and_paint_mutations_invalidate_memo() {
+        let empty = stock::canvas_el(&[], 100.0, (100.0, 40.0));
+        assert!(
+            matches!(empty.kind, ElKind::Stack)
+                && empty.children.is_empty()
+                && empty.style.fill.is_none(),
+            "empty Canvas must emit a transparent empty stack, never a filled grey box"
+        );
+
+        let paint_a = model::Paint {
+            path: vec![
+                model::Seg::Move([0.0, 20.0]),
+                model::Seg::Line([50.0, 0.0]),
+                model::Seg::Line([50.0, 20.0]),
+                model::Seg::Close,
+            ],
+            fill: Some(model::Rgba {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 255,
+            }),
+            stroke: Some((model::Rgba::rgb(0x80_8080), 1.5)),
+        };
+        let draws = stock::canvas_draws(std::slice::from_ref(&paint_a), 50.0, 100.0);
+        assert_eq!(draws.len(), 2, "expected both fill and stroke draws");
+        assert!(matches!(draws.first(), Some(Draw::Fill { .. })));
+        match draws.get(1) {
+            Some(Draw::Stroke { style, .. }) => {
+                assert!((style.width - 3.0).abs() < 1e-4);
+                assert_eq!(style.cap, Cap::Butt);
+                assert_eq!(style.join, Join::Miter);
+            }
+            other => panic!("expected Draw::Stroke, got {other:?}"),
+        }
+
+        let mut tree = Interface::default();
+        tree.pages.push(model::Page {
+            size: model::Size {
+                width: 120.,
+                height: 80.,
+            },
+            ..Default::default()
+        });
+        tree.widgets.push(model::Widget::new(
+            "tri_slider",
+            PageRef(0),
+            model::Rect::new(10, 10, 50, 20),
+            Kind::Canvas(vec![paint_a.clone()]),
+        ));
+
+        let mut ui = crate::ui();
+        let mut pics = Pictures::new(Box::new(|_| None));
+        let size = Some(morf::prelude::Size::new(120., 80.));
+        let (el, b0) = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (1., &[]));
+        assert_eq!(b0, 1);
+        ui.frame(el, size, Input::default(), 1. / 60.).unwrap();
+        let (el, idle) = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (1., &[]));
+        assert_eq!(idle, 0);
+        ui.frame(el, size, Input::default(), 1. / 60.).unwrap();
+
+        let mut paint_b = paint_a;
+        if let Some(seg) = paint_b.path.get_mut(1) {
+            *seg = model::Seg::Line([25.0, 10.0]);
+        }
+        if let Some(w) = tree.widgets.first_mut() {
+            w.kind = Kind::Canvas(vec![paint_b]);
+        }
+        let (el, mutated) = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (1., &[]));
+        assert_eq!(
+            mutated, 1,
+            "mutating Canvas paints must invalidate memo immediately"
+        );
+        ui.frame(el, size, Input::default(), 1. / 60.).unwrap();
+    }
+
+    #[test]
+    fn color_preserves_opaque_and_calibrates_srgb_translucent_overlays() {
+        let opaque = color(model::Rgba::rgb(0xFF_8040)).to_linear_rgba();
+        assert!((opaque.a - 1.0).abs() < 1e-6);
+        let clear = color(model::Rgba {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 0,
+        })
+        .to_linear_rgba();
+        assert!(clear.a.abs() < 1e-6);
+
+        // white:opacity(0.12) blended in linear light over Conflux BG [4, 8, 26]
+        // must land near pre-MORF2 sRGB oracle [33, 37, 52], never washed-out [96, 97, 99].
+        let overlay = color(model::Rgba {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 31,
+        })
+        .to_linear_rgba();
+        let bg = [4.0 / 255.0, 8.0 / 255.0, 26.0 / 255.0];
+        let out: [u8; 3] = bg.map(|c| {
+            let lin = overlay.a * 1.0 + (1.0 - overlay.a) * srgb_to_lin(c);
+            (lin_to_srgb(lin) * 255.0).round() as u8
+        });
+        assert!(
+            out[0] >= 28 && out[0] <= 46 && out[2] >= 38 && out[2] <= 58,
+            "expected dark sRGB-matched overlay near [33, 37, 52], got {out:?}"
+        );
+    }
+
+    fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(rgba).unwrap();
+        }
+        out
+    }
+
+    fn wait_pictures(pics: &mut Pictures) {
+        for _ in 0..2000 {
+            pics.poll();
+            if pics.pending() == 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("pictures worker timed out with {} pending", pics.pending());
+    }
+
+    #[test]
+    fn preserve_authored_rect_sizes_controls_and_aligns_alpha_hit_test() {
+        // 2-frame vertical strip: frame 0 transparent, frame 1 opaque red (20×10 per frame).
+        let mut rgba = vec![0u8; 20 * 10 * 4];
+        rgba.extend([255u8, 0, 0, 255].repeat(20 * 10));
+        let strip = encode_png(20, 20, &rgba);
+        let mut pics = Pictures::new(Box::new(move |_| Some(strip.clone())));
+
+        let mut tree = Interface {
+            picture_sizing: model::PictureSizing::PreserveAuthoredRect,
+            ..Interface::default()
+        };
+        tree.pages.push(model::Page {
+            size: model::Size {
+                width: 300.0,
+                height: 200.0,
+            },
+            ..Default::default()
+        });
+        tree.assets.push(model::Asset {
+            path: "btn.png".into(),
+            kind: model::AssetKind::Image(model::ImageMeta {
+                frames: 2,
+                axis: model::Orientation::Vertical,
+                alpha: true,
+                size: Some(model::Size {
+                    width: 200.0,
+                    height: 100.0,
+                }),
+                stretch: [false, false],
+                margins: model::Margins::default(),
+            }),
+        });
+        // Non-panel button: must draw & hit-test at authored (80×40) with inset (4, 2).
+        let mut btn = model::Widget::new(
+            "drum",
+            PageRef(0),
+            model::Rect::new(10, 20, 80, 40),
+            Kind::Button { momentary: false },
+        );
+        btn.value = Some(model::Value::Integer(1));
+        let mut img_use = model::ImageUse::new(model::AssetRef(0), Role::Strip);
+        img_use.inset = [4.0, 2.0];
+        img_use.strip_mode = model::StripMode::TwoStateToggle;
+        img_use.hit_shape = model::HitShape::Alpha { threshold: 10 };
+        btn.images.push(img_use);
+        tree.widgets.push(btn);
+
+        // Unstretched panel background keeps intrinsic 200×100.
+        let mut panel = model::Widget::new(
+            "panel",
+            PageRef(0),
+            model::Rect::new(0, 80, 120, 60),
+            Kind::Panel,
+        );
+        panel
+            .images
+            .push(model::ImageUse::new(model::AssetRef(0), Role::Background));
+        tree.widgets.push(panel);
+
+        let planned = plan::page(&tree, PageRef(0), false, 1.0, (&[], &[])).expect("plan");
+        assert_eq!(
+            planned.widgets[0].picture.as_ref().map(|p| p.size),
+            Some(model::Size {
+                width: 80.0,
+                height: 40.0
+            }),
+            "PreserveAuthoredRect must draw non-panel widget at authored rect, not meta.size"
+        );
+        assert_eq!(
+            planned.widgets[1].picture.as_ref().map(|p| p.size),
+            Some(model::Size {
+                width: 200.0,
+                height: 100.0
+            }),
+            "unstretched Panel background preserves intrinsic size"
+        );
+
+        // Decode both strip frames.
+        let model::AssetKind::Image(meta) = tree.assets[0].kind else {
+            panic!("expected Image asset")
+        };
+        let _ = pics.frame(model::AssetRef(0), "btn.png", meta, 0, 1.0);
+        let _ = pics.frame(model::AssetRef(0), "btn.png", meta, 1, 1.0);
+        wait_pictures(&mut pics);
+
+        // With value=1 (frame 1 opaque): inside inset rect (14..94, 22..62) hits; outside misses.
+        assert!(
+            hit_test_alpha(&tree, PageRef(0), 1.0, &pics, Vec2::new(50.0, 40.0)).is_some(),
+            "active frame 1 must hit inside authored+inset rect"
+        );
+        assert!(
+            hit_test_alpha(&tree, PageRef(0), 1.0, &pics, Vec2::new(12.0, 40.0)).is_none(),
+            "inset must shift hit-test left edge from 10 to 14"
+        );
+        assert!(
+            hit_test_alpha(&tree, PageRef(0), 1.0, &pics, Vec2::new(120.0, 40.0)).is_none(),
+            "must NOT hit out to meta.size width 200"
+        );
+        // With value=0 (frame 0 transparent): StripMode selects frame 0 -> misses!
+        tree.widgets[0].value = Some(model::Value::Integer(0));
+        assert!(
+            hit_test_alpha(&tree, PageRef(0), 1.0, &pics, Vec2::new(50.0, 40.0)).is_none(),
+            "dynamic StripMode frame 0 is transparent and must miss"
+        );
+    }
+
+    #[test]
+    fn moving_widgets_and_anonymous_widgets_skip_interior_memo_rebuild_and_support_negative_coords()
+    {
+        let mut tree = Interface::default();
+        tree.pages.push(model::Page {
+            size: model::Size {
+                width: 400.0,
+                height: 300.0,
+            },
+            ..Default::default()
+        });
+        let mut named = model::Widget::new(
+            "$k0",
+            PageRef(0),
+            model::Rect::new(10, 10, 24, 24),
+            Kind::Knob {
+                range: model::Range {
+                    min: 0.0,
+                    max: 100.0,
+                    default: 0.0,
+                    step: Some(1.0),
+                },
+                display: model::Display::default(),
+            },
+        );
+        named.source_id = Some(42);
+        let anon = model::Widget::new(
+            "",
+            PageRef(0),
+            model::Rect::new(50, 20, 40, 20),
+            Kind::Label,
+        );
+        tree.widgets.push(named);
+        tree.widgets.push(anon);
+
+        let mut ui = crate::ui();
+        let mut pics = Pictures::new(Box::new(|_| None));
+        let size = Some(morf::prelude::Size::new(400.0, 300.0));
+
+        let (el, b0) = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (1.0, &[]));
+        assert_eq!(b0, 2);
+        ui.frame(el, size, Input::default(), 1.0 / 60.0).unwrap();
+        let r0 = ui.rect(surface(0, 0)).expect("named rect");
+        assert!((r0.x - 10.0).abs() < 1e-3 && (r0.y - 10.0).abs() < 1e-3);
+
+        // Move both widgets (named to negative coords partially on-page, anon to a new spot).
+        tree.widgets[0].rect.x = -8.0;
+        tree.widgets[0].rect.y = -4.0;
+        tree.widgets[1].rect.x = 120.0;
+        tree.widgets[1].rect.y = 85.0;
+
+        let (el, b_move) = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (1.0, &[]));
+        assert_eq!(
+            b_move, 0,
+            "moving named & anonymous widgets must run 0 interior memo rebuilds"
+        );
+        ui.frame(el, size, Input::default(), 1.0 / 60.0).unwrap();
+        let r1 = ui.rect(surface(0, 0)).expect("moved rect");
+        assert!(
+            (r1.x - (-8.0)).abs() < 1e-3 && (r1.y - (-4.0)).abs() < 1e-3,
+            "negative widget coords must land via El::nudge without clamping to 0: {r1:?}"
+        );
+    }
+
+    #[test]
+    fn wallpaper_none_size_at_2x_does_not_double_scale_and_negative_skin_offset_shifts_down() {
+        // 20×10 wallpaper: left half red, right half blue.
+        let mut rgba = Vec::with_capacity(20 * 10 * 4);
+        for _y in 0..10 {
+            for x in 0..20 {
+                rgba.extend_from_slice(if x < 10 {
+                    &[255, 0, 0, 255]
+                } else {
+                    &[0, 0, 255, 255]
+                });
+            }
+        }
+        let wp_png = encode_png(20, 10, &rgba);
+        let mut pics = Pictures::new(Box::new(move |p| (p == "bg.jpg").then(|| wp_png.clone())));
+
+        let mut tree = Interface::default();
+        tree.assets.push(model::Asset {
+            path: "bg.jpg".into(),
+            kind: model::AssetKind::Image(model::ImageMeta {
+                size: None, // simulates unparsed JPEG header
+                ..Default::default()
+            }),
+        });
+        tree.pages.push(model::Page {
+            size: model::Size {
+                width: 20.0,
+                height: 20.0,
+            },
+            background: model::Background {
+                color: Some(model::Rgba::rgb(0x00_FF00)),
+                image: Some(model::AssetRef(0)),
+                offset_y: -5, // negative skin_offset: shift wallpaper DOWN 5px
+                origin_y: 0,
+                above: 0,
+                frame: 0,
+            },
+            ..Default::default()
+        });
+
+        let mut ui = crate::ui();
+        // Prime decode at scale=2.0.
+        let _ = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (2.0, &[]));
+        wait_pictures(&mut pics);
+
+        // Verify wallpaper() itself handles negative skin_offset without saturating.
+        assert_eq!(wallpaper((0, 0, -5), 10.0, 1), vec![(0, 5.0)]);
+        assert_eq!(wallpaper((0, 68, -20), 569.0, 1), vec![(0, -48.0)]);
+
+        let (el, _) = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (2.0, &[]));
+        let frame = ui
+            .frame(
+                el,
+                Some(morf::prelude::Size::new(40.0, 40.0)),
+                Input::default(),
+                1.0 / 60.0,
+            )
             .unwrap();
+        let mut pixmap = morf::Pixmap::new(40, 40);
+        morf::SoftwareRenderer::new(40, 40).render_scene(frame.scene, &mut pixmap);
+        let fb = pixmap.data();
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 40 + x) * 4;
+            [fb[i], fb[i + 1], fb[i + 2], fb[i + 3]]
+        };
+        // Top 10px (5 * scale=2.0) must show green background because offset_y = -5 shifted wallpaper down!
+        assert_eq!(
+            px(5, 2),
+            [0, 255, 0, 255],
+            "negative offset_y must expose top band"
+        );
+        // At y=15 (inside wallpaper): x=10 is left half (red), x=30 is right half (blue).
+        // If double-scaled to 80px wide, x=30 would still be red!
+        assert_eq!(px(10, 15), [255, 0, 0, 255], "left half at 2x must be red");
+        assert_eq!(
+            px(30, 15),
+            [0, 0, 255, 255],
+            "right half at 2x must be blue (no scale² double-scaling)"
+        );
+    }
+
+    #[test]
+    fn slider_handle_centers_on_cross_axis_and_viewport_does_not_double_offset() {
+        let handle_png = encode_png(10, 10, &[255, 255, 0, 255].repeat(100));
+        let mut pics = Pictures::new(Box::new(move |_| Some(handle_png.clone())));
+
+        let mut tree = Interface::default();
+        tree.pages.push(model::Page {
+            size: model::Size {
+                width: 200.0,
+                height: 200.0,
+            },
+            background: model::Background {
+                color: Some(model::Rgba::rgb(0x00_0000)),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        tree.assets.push(model::Asset {
+            path: "thumb.png".into(),
+            kind: model::AssetKind::Image(model::ImageMeta {
+                size: Some(model::Size {
+                    width: 10.0,
+                    height: 10.0,
+                }),
+                ..Default::default()
+            }),
+        });
+        // Vertical slider 40×60 with 10×10 handle at top (value = 1.0): must center at x = 15..25.
+        let mut slider = model::Widget::new(
+            "fader",
+            PageRef(0),
+            model::Rect::new(0, 0, 40, 60),
+            Kind::Slider {
+                range: model::Range {
+                    min: 0.0,
+                    max: 1.0,
+                    default: 1.0,
+                    step: None,
+                },
+                orientation: model::Orientation::Vertical,
+            },
+        );
+        slider.value = Some(model::Value::Real(1.0));
+        slider.hide.background = true;
+        slider
+            .images
+            .push(model::ImageUse::new(model::AssetRef(0), Role::Handle));
+        tree.widgets.push(slider);
+
+        // Viewport panel with scripted scroll vy = 40 containing a child at y = 20.
+        let mut vp = model::Widget::new(
+            "vp",
+            PageRef(0),
+            model::Rect::new(60, 0, 100, 80),
+            Kind::Panel,
+        );
+        vp.viewport = Some([0, 40]);
+        tree.widgets.push(vp);
+        let mut child = model::Widget::new(
+            "item",
+            PageRef(0),
+            model::Rect::new(0, 20, 80, 20),
+            Kind::Button { momentary: false },
+        );
+        child.parent = Some(model::WidgetRef(1));
+        tree.widgets.push(child);
+        // Make viewport scrollable (content height 160 > viewport height 80, max_scroll = 80 >= 40).
+        let mut bottom = model::Widget::new(
+            "bottom",
+            PageRef(0),
+            model::Rect::new(0, 140, 80, 20),
+            Kind::Label,
+        );
+        bottom.parent = Some(model::WidgetRef(1));
+        tree.widgets.push(bottom);
+
+        let mut ui = crate::ui();
+        let _ = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (1.0, &[]));
+        wait_pictures(&mut pics);
+        let (el, _) = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (1.0, &[]));
+        let frame = ui
+            .frame(
+                el,
+                Some(morf::prelude::Size::new(200.0, 200.0)),
+                Input::default(),
+                1.0 / 60.0,
+            )
+            .unwrap();
+        let mut pixmap = morf::Pixmap::new(200, 200);
+        morf::SoftwareRenderer::new(200, 200).render_scene(frame.scene, &mut pixmap);
+        let fb = pixmap.data();
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 200 + x) * 4;
+            [fb[i], fb[i + 1], fb[i + 2], fb[i + 3]]
+        };
+        assert_eq!(
+            px(5, 5),
+            [0, 0, 0, 255],
+            "left margin of slider must stay empty"
+        );
+        assert_eq!(
+            px(20, 5),
+            [255, 255, 0, 255],
+            "10px handle on 40px vertical slider must center at x=15..25"
+        );
+        // Viewport scroll_y synced to 40, and child at y=20 is placed at content y=20
+        // (so visual y = 20 - 40 = -20, NOT double-offset to 20 - 40 - 40 = -60!).
+        assert!((ui.scroll_y("kontra-v-0-1") - 40.0).abs() < 1e-3);
+        let child_rect = ui.rect(surface(0, 2)).expect("child rect");
+        assert!(
+            (child_rect.y - (-20.0)).abs() < 1e-3,
+            "child inside viewport(vy=40) must NOT be double-offset (expected -20, got {})",
+            child_rect.y
+        );
     }
 }

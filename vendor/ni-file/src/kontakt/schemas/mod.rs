@@ -12,4 +12,4 @@ pub use kon1::KontaktV1;
 pub use kon2::KontaktV2;
 pub use kon4::KontaktV42;
 pub use preset::KontaktPreset;
-pub use xml::XMLDocument;
+pub use xml::{XMLDocument, XmlGroup, XmlPreset, XmlPresetKind, XmlProgram, XmlZone};

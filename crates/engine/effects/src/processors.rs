@@ -5,23 +5,30 @@ use kontra_dsp::delay::{
     BeatMasher, BeatMasherSettings, BeatSlicer, BeatSlicerSettings, CombBank, CombSettings,
     DUAL_MAX_MS, DualDelay, DualDelaySettings, Gater, GaterSettings, MAX_MS, ModDelay, Phaser,
     PhaserSettings, ReverseGrain, ReverseGrainSettings, Scanner, ScannerSettings, Shifter,
-    ShifterSettings, TransposeStretch, TransposeStretchSettings,
+    ShifterSettings, TransposeStretch, TransposeStretchSettings, Tremolo, TremoloSettings,
+    TremoloShape,
 };
 use kontra_dsp::drive::{
-    self, AmpStack, AmpStackSettings, AmpVoicing, Cabinet, CabinetSettings, Circuit, Clipper,
-    ColorSat, ColorSatSettings, Converter, Crush, Drive, Overdrive, Reduction, Shaper, Voicing,
+    self, AmpStack, AmpStackSettings, AmpVoicing, BigFuzz, BigFuzzSettings, Cabinet,
+    CabinetSettings, Chainsaw, ChainsawSettings, Circuit, Clipper, ColorSat, ColorSatSettings,
+    Converter, Crush, Drive, EpPreampModel, EpPreamps, EpPreampsSettings, Fuzz, FuzzSettings,
+    Overdrive, Reduction, Shaper, Superfast100, Superfast100Settings, SuperfastChannel, Voicing,
 };
 use kontra_dsp::dynamics::{
-    Compressor, CompressorSettings, Detector, Dynamics, Limiter, LimiterSettings, Transient,
-    TransientSettings,
+    BandSettings, Compressor, CompressorSettings, Detector, Dynamics, Gate, GateSettings, Limiter,
+    LimiterSettings, MultibandComp, MultibandSettings, Transient, TransientSettings,
 };
 use kontra_dsp::filter::{
-    Cascade, CascadeSettings, CascadeStage, Clocked, ClockedShape, NotchSettings, Notches,
-    SpectralMorph, SpectralMorphSettings, Svf, Wah, WahSettings,
+    AutoWah, AutoWahMode, AutoWahSettings, Cascade, CascadeSettings, CascadeStage, Clocked,
+    ClockedShape, NotchSettings, Notches, SpectralMorph, SpectralMorphSettings, Svf, Wah,
+    WahSettings,
 };
-use kontra_dsp::reverb::{Convolver, Settings, Space};
+use kontra_dsp::reverb::{
+    Convolver, DelightType, ReverbDelight, ReverbDelightSettings, Settings, Space,
+};
 use kontra_dsp::spatial::{
     Ring, RingMod, RingSource, Rotary, RotarySettings, StereoDetune, StereoDetuneSettings,
+    SurroundPanner, SurroundPannerSettings,
 };
 use kontra_ir as ir;
 use kontra_voice::Gain;
@@ -71,7 +78,7 @@ pub enum DspUnit {
     Space(Space),
     Dynamics(Dynamics),
     Drive(Drive),
-    Strip(Box<Compressor>, Box<Shaper>, u32),
+    Strip(Box<Compressor>, Box<Shaper>, u32, ir::CompLinkMode),
     Cascade(Box<Cascade>),
     Clocked(Box<Clocked>),
     Notches(Box<Notches>),
@@ -92,6 +99,20 @@ pub enum DspUnit {
     BeatSlicer(Box<BeatSlicer>),
     ReverseGrain(Box<ReverseGrain>),
     TransposeStretch(Box<TransposeStretch>),
+    Gate(Box<Gate>, u32),
+    AutoWah(Box<AutoWah>, u32),
+    Tremolo(Box<Tremolo>, u32),
+    MultibandComp(Box<MultibandComp>, u32),
+    ReverbDelight(Box<ReverbDelight>),
+    SurroundPanner(Box<SurroundPanner>, u32),
+    Superfast100(Box<Superfast100>),
+    Chainsaw(Box<Chainsaw>),
+    EpPreamps(Box<EpPreamps>),
+    Fuzz(Box<Fuzz>),
+    BigFuzz(Box<BigFuzz>),
+    ClipperMono(Box<Clipper>, u32, bool),
+    ShaperMono(Box<Shaper>, u32, bool),
+    CompressorSum(Box<Compressor>, u32, ir::CompLinkMode),
 }
 
 impl DspUnit {
@@ -99,8 +120,30 @@ impl DspUnit {
         macro_rules! run {
             ($($V:ident),* $(,)?) => {
                 match self {
-                    Self::Strip(c, s, _) => { c.process(io); s.process(io); }
+                    Self::Strip(c, s, _, mode) => {
+                        if matches!(mode, ir::CompLinkMode::StereoSum) { compress_stereo_sum(c, io, None); } else { c.process(io); }
+                        s.process(io);
+                    }
                     Self::Ring(u, _) => u.process(io),
+                    Self::Gate(u, _) => u.process(io),
+                    Self::AutoWah(u, _) => u.process(io),
+                    Self::Tremolo(u, _) => u.process(io),
+                    Self::MultibandComp(u, _) => u.process(io),
+                    Self::SurroundPanner(u, _) => u.process(io),
+                    Self::ClipperMono(u, _, mono) => {
+                        if *mono {
+                            collapse_mono(io);
+                        }
+                        u.process(io);
+                    }
+                    Self::ShaperMono(u, _, mono) => {
+                        if *mono { collapse_mono(io); }
+                        u.process(io);
+                    }
+                    Self::CompressorSum(c, _, mode) => match mode {
+                        ir::CompLinkMode::StereoSum => compress_stereo_sum(c, io, None),
+                        _ => c.process(io),
+                    },
                     $(Self::$V(u) => u.process(io),)*
                 }
             };
@@ -128,14 +171,29 @@ impl DspUnit {
             BeatSlicer,
             ReverseGrain,
             TransposeStretch,
+            ReverbDelight,
+            Superfast100,
+            Chainsaw,
+            EpPreamps,
+            Fuzz,
+            BigFuzz,
         );
     }
 
     pub fn process_sidechain(&mut self, io: &mut [[f32; 2]], key: &[[f32; 2]]) {
         match self {
             Self::Dynamics(u) => u.process_sidechain(io, key),
-            Self::Strip(c, s, _) => {
-                c.process_sidechain(io, key);
+            Self::CompressorSum(c, _, mode) => match mode {
+                ir::CompLinkMode::StereoSum => compress_stereo_sum(c, io, Some(key)),
+                _ => c.process_sidechain(io, key),
+            },
+            Self::Gate(u, _) => u.process_sidechain(io, key),
+            Self::Strip(c, s, _, mode) => {
+                if matches!(mode, ir::CompLinkMode::StereoSum) {
+                    compress_stereo_sum(c, io, Some(key));
+                } else {
+                    c.process_sidechain(io, key);
+                }
                 s.process(io);
             }
             _ => self.process(io),
@@ -153,8 +211,21 @@ impl DspUnit {
                 match (self, kind) {
                     (Self::Space(u), K::Reverb(r)) => u.set(settings(r)),
                     (Self::Dynamics(Dynamics::Compressor(c, rate)), K::Compressor(k)) => c.set(compressor(*k), *rate),
+                    (Self::CompressorSum(c, rate, mode), K::Compressor(k)) => {
+                        *mode = k.link_mode;
+                        c.set(compressor(*k), *rate);
+                    }
                     (Self::Dynamics(Dynamics::Limiter(l, rate)), K::Limiter(k)) => l.set(limiter(*k), *rate),
                     (Self::Dynamics(Dynamics::Transient(t)), K::Transient(k)) => t.set(transient(*k)),
+                    (Self::Drive(Drive::Clipper(c, rate)), K::Clipper(k)) => c.set(clipper(*k), *rate),
+                    (Self::ClipperMono(c, rate, mono), K::Clipper(k)) => {
+                        *mono = k.mono;
+                        c.set(clipper(*k), *rate);
+                    }
+                    (Self::ShaperMono(s, rate, mono), K::Shaper(k)) => {
+                        *mono = matches!(k.curve, ir::DriveCurve::MonoTable { .. });
+                        s.retune(curve(&k.curve), tone(k), *rate);
+                    }
                     (Self::Drive(Drive::Shaper(s, rate)), K::Shaper(k) | K::Strip(ir::Strip { shaper: k, .. })) => {
                         s.retune(curve(&k.curve), tone(k), *rate);
                     }
@@ -163,11 +234,24 @@ impl DspUnit {
                     (Self::Drive(Drive::AmpStack(a)), K::AmpStack(k)) => a.set(amp_stack(*k)),
                     (Self::Drive(Drive::ColorSat(c)), K::ColorSat(k)) => c.set(color_sat(*k)),
                     (Self::Drive(Drive::Cabinet(c)), K::Cabinet(k)) => c.set(cabinet(*k)),
-                    (Self::Strip(c, s, rate), K::Strip(ir::Strip { compressor: ck, shaper: sk })) => {
+                    (Self::Gate(u, rate), K::Gate(k)) => u.set(gate(*k), *rate),
+                    (Self::AutoWah(u, rate), K::AutoWah(k)) => u.set(auto_wah(*k, tempo), *rate),
+                    (Self::Tremolo(u, rate), K::Tremolo(k)) => u.set(tremolo(*k, tempo), *rate),
+                    (Self::MultibandComp(u, rate), K::MultibandComp(k)) => u.set(multiband_comp(*k), *rate),
+                    (Self::SurroundPanner(u, rate), K::SurroundPanner(k)) => u.set(surround_panner(*k), *rate),
+                    (Self::ReverbDelight(u), K::ReverbDelight(k)) => u.set(reverb_delight(*k, tempo)),
+                    (Self::Superfast100(u), K::Superfast100(k)) => u.set(superfast100(*k)),
+                    (Self::Chainsaw(u), K::Chainsaw(k)) => u.set(chainsaw(*k)),
+                    (Self::EpPreamps(u), K::EpPreamps(k)) => u.set(ep_preamps(*k, tempo)),
+                    (Self::Fuzz(u), K::Fuzz(k)) => u.set(fuzz(*k)),
+                    (Self::BigFuzz(u), K::BigFuzz(k)) => u.set(big_fuzz(*k)),
+                    (Self::Strip(c, s, rate, mode), K::Strip(ir::Strip { compressor: ck, shaper: sk })) => {
+                        *mode = ck.link_mode;
                         c.set(compressor(*ck), *rate);
                         s.retune(curve(&sk.curve), tone(sk), *rate);
                     }
-                    (Self::Strip(c, s, rate), K::Shaper(sk)) => {
+                    (Self::Strip(c, s, rate, mode), K::Shaper(sk)) => {
+                        *mode = ir::CompLinkMode::StereoMax;
                         c.set(compressor(PASS), *rate);
                         s.retune(curve(&sk.curve), tone(sk), *rate);
                     }
@@ -289,9 +373,11 @@ const PASS: ir::Compressor = ir::Compressor {
     makeup_db: 0.0,
     makeup_slope: 0.0,
     link: true,
+    link_mode: ir::CompLinkMode::StereoMax,
     mix: 0.0,
     detector: ir::Detector::Input,
     sidechain_hz: None,
+    sidechain_bus: None,
 };
 
 fn scanner(s: ir::Scanner) -> ScannerSettings {
@@ -308,7 +394,9 @@ fn rotary(r: ir::Rotary) -> RotarySettings {
     })
 }
 
-fn gater(g: ir::Gater, tempo: f32) -> GaterSettings {
+/// Gater settings for `g` at `tempo`.
+#[must_use]
+pub fn gater(g: ir::Gater, tempo: f32) -> GaterSettings {
     map_fields!(g => GaterSettings { rate_hz: hz(g.rate, tempo); shape, noise, mix, stutter, mute_input, active })
 }
 
@@ -434,7 +522,15 @@ pub fn spectral_morph(m: ir::SpectralMorph) -> SpectralMorphSettings {
     map_fields!(m => SpectralMorphSettings { morph, amount, bank, tracking })
 }
 
-fn transient(t: ir::Transient) -> TransientSettings {
+/// The clipper circuit for `c`.
+#[must_use]
+pub fn clipper(c: ir::Clipper) -> Circuit {
+    map_fields!(c => Circuit { drive, limit, tone_hz, coupling_hz, saturation, slope, asymmetry, dc_hz })
+}
+
+/// Transient-designer settings for `t`.
+#[must_use]
+pub fn transient(t: ir::Transient) -> TransientSettings {
     map_fields!(t => TransientSettings { attack, sustain, gain_db, clip })
 }
 
@@ -474,9 +570,133 @@ pub fn compressor(c: ir::Compressor) -> CompressorSettings {
     });
     map_fields!(c => CompressorSettings {
         makeup_db: c.makeup(),
+        link: c.link && c.link_mode != ir::CompLinkMode::Unlinked,
         detector: detector;
-        threshold_db, ratio, knee_db, attack_ms, release_ms, link, mix, sidechain_hz
+        threshold_db, ratio, knee_db, attack_ms, release_ms, mix, sidechain_hz
     })
+}
+
+fn collapse_mono(io: &mut [[f32; 2]]) {
+    for f in io {
+        let m = 0.5 * (f[0] + f[1]);
+        *f = [m, m];
+    }
+}
+
+fn compress_stereo_sum(c: &mut Compressor, io: &mut [[f32; 2]], key: Option<&[[f32; 2]]>) {
+    const CHUNK: usize = 64;
+    let mut key_buf = [[0.0f32; 2]; CHUNK];
+    for (blk, chunk) in io.chunks_mut(CHUNK).enumerate() {
+        let n = chunk.len();
+        let Some(ks) = key_buf.get_mut(..n) else {
+            continue;
+        };
+        let base = blk * CHUNK;
+        for (i, (k, &aud)) in ks.iter_mut().zip(chunk.iter()).enumerate() {
+            let src = key.and_then(|sc| sc.get(base + i).copied()).unwrap_or(aud);
+            let s = 0.5 * (src[0] + src[1]);
+            *k = [s, s];
+        }
+        c.process_sidechain(chunk, ks);
+    }
+}
+
+fn gate(g: ir::Gate) -> GateSettings {
+    map_fields!(g => GateSettings {
+        threshold_db, exp_threshold_db, ratio, range_db, hysteresis_db,
+        attack_ms, hold_ms, release_ms, sc_hpf_hz, sc_lpf_hz, link, mix
+    })
+}
+
+fn auto_wah(w: ir::AutoWah, tempo: f32) -> AutoWahSettings {
+    let mode =
+        map_enum!(w.mode, ir::AutoWahMode => AutoWahMode { LowPass, BandPass, HighPass, Peak });
+    map_fields!(w => AutoWahSettings {
+        lfo_hz: hz(w.rate, tempo),
+        mode: mode;
+        base_hz, depth, sensitivity, attack_ms, release_ms, resonance, invert, level_db, mix
+    })
+}
+
+fn tremolo(t: ir::Tremolo, tempo: f32) -> TremoloSettings {
+    let shape =
+        map_enum!(t.shape, ir::TremoloShape => TremoloShape { Sine, Triangle, Saw, Square });
+    map_fields!(t => TremoloSettings {
+        shape: shape,
+        rate_hz: hz(t.rate, tempo);
+        depth, stereo_phase_deg, smooth, gain
+    })
+}
+
+fn multiband_comp(m: ir::MultibandComp) -> MultibandSettings {
+    let bands = m.bands.map(|b| BandSettings {
+        comp: CompressorSettings {
+            threshold_db: b.threshold_db,
+            ratio: b.ratio,
+            knee_db: b.knee_db,
+            attack_ms: b.attack_ms,
+            release_ms: b.release_ms,
+            makeup_db: b.makeup_db,
+            link: true,
+            mix: 1.0,
+            detector: Detector::Input,
+            sidechain_hz: m.sidechain_hz,
+        },
+        gain_db: b.gain_db,
+        bypass: b.bypass,
+        solo: b.solo,
+    });
+    map_fields!(m => MultibandSettings {
+        bands: bands;
+        low_hz, high_hz, output_db, mix
+    })
+}
+
+fn reverb_delight(r: ir::ReverbDelight, tempo: f32) -> ReverbDelightSettings {
+    let verb_type =
+        map_enum!(r.verb_type, ir::DelightType => DelightType { Spring, Plate, Algorithmic });
+    map_fields!(r => ReverbDelightSettings {
+        verb_type: verb_type,
+        trem_speed_hz: hz(r.trem_rate, tempo);
+        verb_on, verb_volume, volume, bass_db, treble_db, bright, trem_on, trem_depth, trem_sag, mono
+    })
+}
+
+fn surround_panner(s: ir::SurroundPanner) -> SurroundPannerSettings {
+    map_fields!(s => SurroundPannerSettings {
+        offset_x, offset_y, distance, azimuth, polar, size, divergence, lfe_db, gain
+    })
+}
+
+fn superfast100(s: ir::Superfast100) -> Superfast100Settings {
+    let channel = map_enum!(s.channel, ir::SuperfastChannel => SuperfastChannel { Normal, Crunch, Overdrive });
+    map_fields!(s => Superfast100Settings {
+        channel: channel;
+        gain, master, bright, bass_db, mid_db, treble_db, presence_db, depth_db, output_db, mono
+    })
+}
+
+fn chainsaw(c: ir::Chainsaw) -> ChainsawSettings {
+    map_fields!(c => ChainsawSettings { drive, low, high, level, mix, mono })
+}
+
+fn ep_preamps(e: ir::EpPreamps, tempo: f32) -> EpPreampsSettings {
+    let model =
+        map_enum!(e.model, ir::EpPreampModel => EpPreampModel { Suitcase, Mk1, Wurli, Tube });
+    map_fields!(e => EpPreampsSettings {
+        model: model,
+        trem_rate_hz: hz(e.trem_rate, tempo);
+        eq_mode, trem_mode, trem_wave, drive, bass_db, mid_db, treble_db,
+        passive_bass_db, brilliant_db, trem_depth, trem_width, stereo_pan, output_db, mono
+    })
+}
+
+fn fuzz(f: ir::Fuzz) -> FuzzSettings {
+    map_fields!(f => FuzzSettings { gain, tone, bass_db, treble_db, bias, level, mix, mono })
+}
+
+fn big_fuzz(f: ir::BigFuzz) -> BigFuzzSettings {
+    map_fields!(f => BigFuzzSettings { sustain, tone, bass_db, treble_db, bass_boost, level, mix, mono })
 }
 
 fn limiter(l: ir::Limiter) -> LimiterSettings {
@@ -536,14 +756,18 @@ fn comb_bank(c: ir::CombBank, tempo: f32) -> CombSettings {
     })
 }
 
-fn phaser(p: ir::Phaser, tempo: f32) -> PhaserSettings {
+/// Phaser settings for `p` at `tempo`.
+#[must_use]
+pub fn phaser(p: ir::Phaser, tempo: f32) -> PhaserSettings {
     map_fields!(p => PhaserSettings {
         lfo_hz: hz(p.rate, tempo);
         stages, triangle, hz, spread_hz, exponent, feedback, phase
     })
 }
 
-fn cascade(c: ir::Cascade) -> CascadeSettings {
+/// Cascade-filter settings for `c`.
+#[must_use]
+pub fn cascade(c: ir::Cascade) -> CascadeSettings {
     let stage = |s: ir::CascadeStage| map_fields!(s => CascadeStage { q, limit, peak, morph, wet });
     map_fields!(c => CascadeSettings { stages: c.stages.map(stage); hz, shifts, gain })
 }
@@ -587,7 +811,11 @@ pub fn processor(slot: Option<&ir::Effect>, rate: u32, impulses: &Responses<'_>)
                     Some(ir::Network::Plate) => Space::plate(settings(r), rate),
                     None => Space::fdn(settings(r), rate),
                 })),
-                Some(K::Compressor(c)) => wet(DspUnit::Dynamics(Dynamics::Compressor(Box::new(Compressor::new(compressor(*c), rate)), rate))),
+                Some(K::Compressor(c)) => wet(DspUnit::CompressorSum(
+                    Box::new(Compressor::new(compressor(*c), rate)),
+                    rate,
+                    c.link_mode,
+                )),
                 Some(K::Limiter(l)) => wet(DspUnit::Dynamics(Dynamics::Limiter(Box::new(Limiter::new(limiter(*l), rate)), rate))),
                 Some(K::Transient(t)) => wet(DspUnit::Dynamics(Dynamics::Transient(Box::new(Transient::new(transient(*t), rate))))),
                 Some(K::Delay(d)) => {
@@ -601,15 +829,27 @@ pub fn processor(slot: Option<&ir::Effect>, rate: u32, impulses: &Responses<'_>)
                     let shape = map_enum!(c.shape, ir::ClockedShape => ClockedShape { Allpass, VowelLow, VowelHigh });
                     wet(DspUnit::Clocked(Box::new(Clocked::new(shape, [c.cutoff, c.resonance], rate))))
                 }
-                Some(K::Shaper(s)) => wet(DspUnit::Drive(Drive::Shaper(Box::new(shaper(s, rate)), rate))),
-                Some(K::Strip(s)) => wet(DspUnit::Strip(Box::new(Compressor::new(compressor(s.compressor), rate)), Box::new(shaper(&s.shaper, rate)), rate)),
+                Some(K::Shaper(s)) => wet(DspUnit::ShaperMono(Box::new(shaper(s, rate)), rate, matches!(s.curve, ir::DriveCurve::MonoTable { .. }))),
+                Some(K::Strip(s)) => wet(DspUnit::Strip(Box::new(Compressor::new(compressor(s.compressor), rate)), Box::new(shaper(&s.shaper, rate)), rate, s.compressor.link_mode)),
                 Some(K::Overdrive(o)) => wet(DspUnit::Drive(Drive::Overdrive(Box::new(Overdrive::new(voicing(o), rate)), rate))),
                 Some(K::Crush(c)) => wet(DspUnit::Drive(Drive::Crush(Box::new(Crush::new(reduction(*c, rate), 1)), rate))),
-                Some(K::Clipper(c)) => wet(DspUnit::Drive(Drive::Clipper(Box::new(Clipper::new(
-                    map_fields!(c => Circuit { drive, limit, tone_hz, coupling_hz, saturation, slope, asymmetry, dc_hz }),
+                Some(K::Clipper(c)) => wet(DspUnit::ClipperMono(
+                    Box::new(Clipper::new(clipper(*c), rate)),
                     rate,
-                ))))),
+                    c.mono,
+                )),
                 Some(K::RingMod(r)) => wet(DspUnit::Ring(Box::new(Ring::new(ring(*r, 120.0), rate)), rate)),
+                Some(K::Gate(g)) => wet(DspUnit::Gate(Box::new(Gate::new(gate(*g), rate)), rate)),
+                Some(K::AutoWah(w)) => wet(DspUnit::AutoWah(Box::new(AutoWah::new(auto_wah(*w, 120.0), rate)), rate)),
+                Some(K::Tremolo(t)) => wet(DspUnit::Tremolo(Box::new(Tremolo::new(tremolo(*t, 120.0), rate)), rate)),
+                Some(K::MultibandComp(m)) => wet(DspUnit::MultibandComp(Box::new(MultibandComp::new(multiband_comp(*m), rate)), rate)),
+                Some(K::SurroundPanner(s)) => wet(DspUnit::SurroundPanner(Box::new(SurroundPanner::new(surround_panner(*s), rate)), rate)),
+                Some(K::ReverbDelight(r)) => wet(DspUnit::ReverbDelight(Box::new(ReverbDelight::new(reverb_delight(*r, 120.0), rate)))),
+                Some(K::Superfast100(s)) => wet(DspUnit::Superfast100(Box::new(Superfast100::new(superfast100(*s), rate)))),
+                Some(K::Chainsaw(c)) => wet(DspUnit::Chainsaw(Box::new(Chainsaw::new(chainsaw(*c), rate)))),
+                Some(K::EpPreamps(e)) => wet(DspUnit::EpPreamps(Box::new(EpPreamps::new(ep_preamps(*e, 120.0), rate)))),
+                Some(K::Fuzz(f)) => wet(DspUnit::Fuzz(Box::new(Fuzz::new(fuzz(*f), rate)))),
+                Some(K::BigFuzz(f)) => wet(DspUnit::BigFuzz(Box::new(BigFuzz::new(big_fuzz(*f), rate)))),
                 $( Some(K::$Vp(x)) => wet(DspUnit::$Vp(Box::new($Vp::new($fp(*x), rate)))), )*
                 $( Some(K::$Vt(x)) => wet(DspUnit::$Vt(Box::new($Vt::new($ft(*x, 120.0), rate)))), )*
                 $( Some(K::$Vd(x)) => wet(DspUnit::Drive(Drive::$Vd(Box::new($Vd::new($fd(*x), rate))))), )*
@@ -658,10 +898,12 @@ pub fn curve(c: &ir::DriveCurve) -> drive::Curve {
         ir::DriveCurve::Tanh(x) => drive::Curve::Tanh(*x),
         ir::DriveCurve::Atan(x) => drive::Curve::Atan(*x),
         ir::DriveCurve::Saturate(x) => drive::Curve::Saturate(*x),
-        ir::DriveCurve::Table { drive, points } => drive::Curve::Table {
-            drive: *drive,
-            points: points.clone(),
-        },
+        ir::DriveCurve::Table { drive, points } | ir::DriveCurve::MonoTable { drive, points } => {
+            drive::Curve::Table {
+                drive: *drive,
+                points: points.clone(),
+            }
+        }
         ir::DriveCurve::Blend { drive, rows, t } => drive::Curve::Blend {
             drive: *drive,
             rows: rows.clone(),

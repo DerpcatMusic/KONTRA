@@ -44,6 +44,7 @@ pub(crate) fn script_knobs() -> Vec<(&'static str, ir::KnobTarget, ir::Law)> {
         SEQ_LMF_GAIN => S::BandGain(1),      SEQ_LMF_FREQ => S::BandHz(1),    SEQ_LMF_Q => S::BandWidth(1),
         SEQ_HMF_GAIN => S::BandGain(2),      SEQ_HMF_FREQ => S::BandHz(2),    SEQ_HMF_Q => S::BandWidth(2),
         SEQ_HF_GAIN => S::BandGain(3),       SEQ_HF_FREQ => S::BandHz(3),
+        SEQ_HP_FREQ => S::Knob(12),          SEQ_LP_FREQ => S::Knob(13),
         SCOMP_THRESHOLD => S::Threshold,     SCOMP_MAKEUP => S::Makeup,       SCOMP_MIX => S::Mix,
         FILTER_SHIFTB => S::StageShift(1),   FILTER_SHIFTC => S::StageShift(2),
         FILTER_RESB => S::StageResonance(1), FILTER_RESC => S::StageResonance(2),
@@ -66,9 +67,23 @@ pub(crate) fn script_knobs() -> Vec<(&'static str, ir::KnobTarget, ir::Law)> {
         ),
         ("$ENGINE_PAR_SEQ_LF_BELL", Slot(S::BandBell(0)), on()),
         ("$ENGINE_PAR_SEQ_HF_BELL", Slot(S::BandBell(3)), on()),
+        ("$ENGINE_PAR_SEQ_HP", Slot(S::Knob(14)), on()),
+        ("$ENGINE_PAR_SEQ_LP", Slot(S::Knob(15)), on()),
         ("$ENGINE_PAR_SCOMP_RATIO", Slot(S::Ratio), six_steps()),
         ("$ENGINE_PAR_SCOMP_ATTACK", Slot(S::Attack), six_steps()),
         ("$ENGINE_PAR_SCOMP_RELEASE", Slot(S::Release), six_steps()),
+        ("$ENGINE_PAR_SCOMP_LINK", Slot(S::Knob(6)), on()),
+        ("$ENGINE_PAR_DL_TIME_UNIT", Slot(S::Knob(4)), lin(0.0, 1e6)),
+        (
+            "$ENGINE_PAR_GAIN",
+            Effect(E::FilterGain),
+            exp(0.125_892_54, 7.943_282),
+        ),
+        (
+            "$ENGINE_PAR_BANDWIDTH",
+            Effect(E::FilterBandwidth),
+            lin(0.0, 1.0),
+        ),
         (
             "$ENGINE_PAR_FORMANT_TALK",
             Effect(E::FormantTalk),
@@ -181,7 +196,13 @@ pub(crate) fn script_knobs() -> Vec<(&'static str, ir::KnobTarget, ir::Law)> {
         skreamer_deluxe,
         kolor,
         dyx,
+        ep_preamps,
+        fuzz,
+        reverb_delight,
+        surround_panner,
     );
+    rows.extend(crate::kolor::dirt::rows());
+    rows.extend(crate::effects::live_rows());
     rows
 }
 
@@ -210,6 +231,7 @@ pub(crate) fn shape_laws(kind: i32) -> std::sync::Arc<[SlotKnob]> {
             crate::laws::SWITCHABLE
                 .into_iter()
                 .flatten()
+                .chain(crate::laws::EXTRA_SWITCHABLE.iter().copied())
                 .map(|k| (k, own_laws(k).into()))
                 .collect()
         });
@@ -376,7 +398,7 @@ pub fn slot_types() -> Vec<ir::SlotType> {
     let bus_comp = Some(unit(ir::EffectKind::Compressor(
         crate::laws::bus_compressor(BUS_COMP_INIT, true).0,
     )));
-    let shapes = crate::laws::filter_shapes().into_iter().map(|s| {
+    let mut shapes = crate::laws::filter_shapes().into_iter().map(|s| {
         ty(
             s.id,
             true,
@@ -385,6 +407,7 @@ pub fn slot_types() -> Vec<ir::SlotType> {
             s.laws,
         )
     });
+    let pinned_shapes = crate::laws::SWITCHABLE.into_iter().flatten().count();
 
     // A saved project/preset names a loaded type by index here: new entries are appended, never inserted.
     let mut types = vec![
@@ -412,7 +435,7 @@ pub fn slot_types() -> Vec<ir::SlotType> {
         ty(14, true, 14, clocked(14), crate::clocked::knobs().into()),
         ty(15, true, 15, clocked(15), crate::clocked::knobs().into()),
     ];
-    types.extend(shapes);
+    types.extend(shapes.by_ref().take(pinned_shapes));
     types.push(ty(0, true, 0, None, [].into()));
     types.extend([
         crate::phasis::slot_type(),
@@ -425,13 +448,16 @@ pub fn slot_types() -> Vec<ir::SlotType> {
     let compressor = Some(unit(ir::EffectKind::Compressor(crate::laws::compressor(
         0, t, r, a, rel, true,
     ))));
-    types.push(ty(
-        2,
-        false,
-        0,
-        compressor,
-        compressor_knobs(0, COMPRESSOR_INIT, true).into(),
-    ));
+    types.push(ir::SlotType {
+        model: Some(crate::effects::compressor_init_model(t, r, a, rel)),
+        ..ty(
+            2,
+            false,
+            0,
+            compressor,
+            compressor_knobs(0, COMPRESSOR_INIT, true).into(),
+        )
+    });
     for (id, public, model) in [
         (26, &TAPE_INIT[..], crate::tape::model as fn(&[u8]) -> _),
         (36, &DSTORTION_INIT[..], crate::dstortion::model),
@@ -444,13 +470,16 @@ pub fn slot_types() -> Vec<ir::SlotType> {
             ..ty(id, false, 0, effect, [].into())
         });
     }
-    types.push(ty(
-        10,
-        false,
-        0,
-        crate::drive::distortion(0, 0.25, 0.0).map(unit),
-        [].into(),
-    ));
+    types.push(ir::SlotType {
+        model: Some(crate::effects::distortion_init_model(0, 0.25, 0.0)),
+        ..ty(
+            10,
+            false,
+            0,
+            crate::drive::distortion(0, 0.25, 0.0).map(unit),
+            [].into(),
+        )
+    });
     types.push(ty(
         9,
         false,
@@ -497,6 +526,20 @@ pub fn slot_types() -> Vec<ir::SlotType> {
         skreamer_deluxe(INIT),
         kolor(INIT),
         dyx(INIT)
+    );
+    types.push(crate::amps::bass_invader::slot_type());
+    types.push(crate::kolor::dirt::slot_type());
+    types.push(crate::amps::superfast_100::slot_type());
+    types.push(crate::fuzz::chainsaw::slot_type());
+    types.push(crate::ep_preamps::slot_type());
+    types.push(crate::fuzz::fuzz::slot_type());
+    types.push(crate::fuzz::big_fuzz::slot_type());
+    types.push(crate::reverb_delight::slot_type());
+    types.push(crate::surround_panner::slot_type());
+    types.extend(shapes);
+    types.push(
+        crate::delays::DELAY
+            .slot_type_model(crate::delays::delay_model([250.0, 0.3, 0.0, 0.0, -1.0])),
     );
     types
 }
@@ -821,6 +864,31 @@ mod tests {
             (69, false),
             (70, false),
             (25, false),
+            // Bass Invader (20), Dirt (53).
+            (20, false),
+            (53, false),
+            // SuperFast 100 (67), Chainsaw (68), EP Preamps (58),
+            // Fuzz (59), Big Fuzz (60), Reverb Delight (71), Surround Panner (5).
+            (67, false),
+            (68, false),
+            (58, false),
+            (59, false),
+            (60, false),
+            (71, false),
+            (5, false),
+            // Extra filter subtypes: SV Par/Ser (63..=65), Simple LP/HP (120),
+            // Dual SKF (130), Monark (140..=143).
+            (63, true),
+            (64, true),
+            (65, true),
+            (120, true),
+            (130, true),
+            (140, true),
+            (141, true),
+            (142, true),
+            (143, true),
+            // Legacy Delay (18).
+            (18, false),
         ];
         let types: Vec<_> = slot_types().iter().map(|t| (t.id, t.subtype)).collect();
         assert_eq!(types, PINNED);
@@ -830,11 +898,11 @@ mod tests {
     fn a_script_loads_the_compressor_tape_saturator_dstortion_and_supergt() {
         let types = slot_types();
         for (id, modelled) in [
-            (2, false),
+            (2, true),
             (26, true),
             (36, true),
             (46, true),
-            (10, false),
+            (10, true),
             (9, false),
             (28, true),
             (19, false),

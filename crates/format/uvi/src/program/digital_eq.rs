@@ -22,8 +22,13 @@ pub(super) struct Bands {
     pub(super) gains: Vec<(u8, u8, f32)>,
 }
 
-/// The enabled peak and shelf bands, four to an EQ.
-pub(super) fn digital_eq(node: Node, notes: &mut Notes) -> Result<Bands, String> {
+/// The enabled (and when `keep_disabled` is true, also declared-but-disabled)
+/// peak and shelf bands, four to an EQ.
+pub(super) fn digital_eq(
+    node: Node,
+    keep_disabled: bool,
+    notes: &mut Notes,
+) -> Result<Bands, String> {
     for name in ["StereoMode", "Transpose", "KeyTracking", "OverallGain"] {
         if num(node, name, 0.0)? != 0.0 {
             notes.add(ir::Impact::Audible, &format!("DigitalEq {name}"), "");
@@ -34,53 +39,69 @@ pub(super) fn digital_eq(node: Node, notes: &mut Notes) -> Result<Bands, String>
     let mut gains = Vec::new();
     for n in 1..=16 {
         let at = |name: &str| format!("{name}{n}");
-        if !flag(node, &at("Enabled")) {
+        let enabled = flag(node, &at("Enabled"));
+        let declared =
+            enabled || (keep_disabled && node.attribute(at("Enabled").as_str()).is_some());
+        if !declared {
             continue;
         }
-        if num(node, &at("Channels"), 0.0)? != 0.0 {
+        if enabled && num(node, &at("Channels"), 0.0)? != 0.0 {
             notes.add(ir::Impact::Audible, "DigitalEq band on one channel", "");
         }
         let (kind, slope) = (num(node, &at("Type"), 6.0)?, num(node, &at("Slope"), 0.0)?);
         let shape = match kind as i32 {
+            0 => ir::Shape::LowPass,
+            1 => ir::Shape::HighPass,
             4 => ir::Shape::LowShelf,
             5 => ir::Shape::HighShelf,
             6 => ir::Shape::Peak,
             _ => {
-                notes.add(ir::Impact::Audible, "DigitalEq filter band", "");
+                if enabled {
+                    notes.add(ir::Impact::Audible, "DigitalEq filter band", "");
+                }
                 continue;
             }
         };
         let width = num(node, &at("Bandwidth"), 1.0)?.max(1e-3) as f32;
-        // ponytail: the analog bandwidth law, within 0.5% of the digital
-        // one below 1.3 kHz at 48 kHz; orders above these approximated.
-        let q = match (shape, slope as i32) {
-            // Orders 1 and 2 (Slope 0, 1): the bell is second order, so the
-            // order-2 peak is the bell itself (V Winds' 12 of 135 peaks).
-            (ir::Shape::Peak, 0 | 1) => 1.0 / ((width / 2.0).exp2() - (-width / 2.0).exp2()),
-            (ir::Shape::LowShelf | ir::Shape::HighShelf, 1) => 1.0,
-            _ => {
-                notes.add(ir::Impact::Audible, "DigitalEq band order", "");
-                if shape == ir::Shape::Peak {
-                    1.0 / ((width / 2.0).exp2() - (-width / 2.0).exp2())
-                } else {
-                    1.0
-                }
-            }
+        const SLOPES: [usize; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
+        let order = SLOPES
+            .get((slope as usize).min(SLOPES.len() - 1))
+            .copied()
+            .unwrap_or(2);
+        let stages = (order / 2).max(1);
+        let q = match shape {
+            ir::Shape::Peak => 1.0 / ((width / 2.0).exp2() - (-width / 2.0).exp2()),
+            ir::Shape::LowPass | ir::Shape::HighPass => std::f32::consts::FRAC_1_SQRT_2,
+            ir::Shape::LowShelf | ir::Shape::HighShelf => 1.0,
         };
         let gain = num(node, &at("Gain"), 0.0)? as f32;
-        // At most 16 bands: four EQs.
-        let n = bells.len() as u8;
-        gains.push((n / 4, n % 4, gain));
-        bells.push(ir::Bell {
-            shape,
-            hz: num(node, &at("Freq"), 1000.0)?.clamp(20.0, 20_000.0) as f32,
-            q,
-            gain_db: gain * scale,
-        });
+        let stage_gain = if matches!(shape, ir::Shape::LowPass | ir::Shape::HighPass) {
+            0.0
+        } else {
+            gain / stages as f32
+        };
+        let hz = num(node, &at("Freq"), 1000.0)?.clamp(20.0, 20_000.0) as f32;
+        for _ in 0..stages {
+            let slot_idx = bells.len() as u8;
+            if enabled {
+                if stage_gain != 0.0 {
+                    gains.push((slot_idx / 4, slot_idx % 4, stage_gain));
+                }
+                bells.push(ir::Bell {
+                    shape,
+                    hz,
+                    q,
+                    gain_db: stage_gain * scale,
+                });
+            } else {
+                bells.push(ir::Bell::FLAT);
+            }
+        }
     }
     if bells.is_empty() {
         bells.push(ir::Bell::FLAT);
     }
+    let bypass = flag(node, "Bypass");
     let effects = bells
         .chunks(4)
         .map(|chunk| {
@@ -90,7 +111,7 @@ pub(super) fn digital_eq(node: Node, notes: &mut Notes) -> Result<Bands, String>
             }
             ir::Effect {
                 kind: ir::EffectKind::Eq(four),
-                bypass: false,
+                bypass,
                 output: 1.0,
                 dry: 0.0,
             }

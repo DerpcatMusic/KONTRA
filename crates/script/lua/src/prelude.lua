@@ -243,10 +243,50 @@ local function leave_route_scope(scope)
 	end
 end
 
+-- The UI the script builds, for the editor: every widget in the order the
+-- script made it (its index there names it), the page's size, picture and
+-- colour, whether it asked for a performance view, and monotonic dirty
+-- revisions (`__rev`, `__geom_rev`, `__page_rev`) so audio-thread readers skip
+-- full scans when nothing visual changed.
+__ui = {
+	widgets = {},
+	width = 720,
+	height = 480,
+	__rev = 0,
+	__geom_rev = 0,
+	__page_rev = 0,
+	__next_z = 0,
+	__min_z = 0,
+}
+
+local function mark_page_dirty()
+	local rev = (__ui.__rev or 0) + 1
+	__ui.__rev = rev
+	__ui.__page_rev = (__ui.__page_rev or 0) + 1
+end
+
+local function mark_dirty(w, geom)
+	local rev = (__ui.__rev or 0) + 1
+	__ui.__rev = rev
+	if w then
+		rawset(w, "__rev", rev)
+	end
+	if geom then
+		__ui.__geom_rev = (__ui.__geom_rev or 0) + 1
+	end
+end
+
+__mark_dirty = mark_dirty
+__mark_page_dirty = mark_page_dirty
+
 -- Every write counts except one made by this control's routing coroutine,
 -- including echoes in changed. A write by another coroutine still counts.
 local function wrote(w, v)
+	local was = rawget(w, "__value")
 	rawset(w, "__value", v)
+	if was ~= v then
+		mark_dirty(w, false)
+	end
 	local co = coroutine.running()
 	local scope = co and route_scopes[co]
 	if not (scope and scope[w]) then
@@ -280,6 +320,7 @@ end
 -- editor reads to copy the items again.
 local function items_changed(w)
 	rawset(w, "__items_revision", (rawget(w, "__items_revision") or 0) + 1)
+	mark_dirty(w, true)
 end
 local menu_methods = {
 	getText = function(w, i)
@@ -300,35 +341,215 @@ local menu_methods = {
 	end,
 }
 
--- A widget's place and size: kept as its x, y, width and height, never as
--- the fields themselves, so one moved or sized after it is made
--- (`w.pos = {x, y}`, as V Winds does for its tuning layout) draws there.
+-- A widget's place, size, and tracked visual properties: stored under internal
+-- `__*` keys so constructor fields (`x`, `y`, `width`, `height`, `w`, `h`),
+-- post-construction assignments (`w.width = 80`, `w.visible = false`), and
+-- method setters (`w:setBounds(...)`) all update `width_set`/`height_set` and
+-- bump the UI dirty revisions.
 local geometry = { pos = true, position = true, size = true, bounds = true }
-local alias = { w = "width", h = "height" }
+local tracked = {
+	x = "__x",
+	y = "__y",
+	width = "__width",
+	height = "__height",
+	w = "__width",
+	h = "__height",
+	visible = "__visible",
+	enabled = "__enabled",
+	alpha = "__alpha",
+	text = "__text",
+	displayText = "__displayText",
+	image = "__image",
+	normalImage = "__normalImage",
+	pressedImage = "__pressedImage",
+	overImage = "__overImage",
+	overPressedImage = "__overPressedImage",
+	backgroundImage = "__backgroundImage",
+	handleImage = "__handleImage",
+	stripImage = "__stripImage",
+	stripSteps = "__stripSteps",
+	stripHorizontal = "__stripHorizontal",
+	svg = "__svg",
+	backgroundColour = "__backgroundColour",
+	textColour = "__textColour",
+	fillColour = "__fillColour",
+	sliderColour = "__sliderColour",
+	backgroundColourOn = "__backgroundColourOn",
+	backgroundColourOff = "__backgroundColourOff",
+	textColourOn = "__textColourOn",
+	textColourOff = "__textColourOff",
+	z = "__z",
+	zOrder = "__z",
+}
+local geom_keys = {
+	x = true,
+	y = true,
+	width = true,
+	height = true,
+	w = true,
+	h = true,
+	z = true,
+	zOrder = true,
+	normalImage = true,
+	pressedImage = true,
+	overImage = true,
+	overPressedImage = true,
+	backgroundImage = true,
+	handleImage = true,
+	stripImage = true,
+	stripSteps = true,
+	stripHorizontal = true,
+	svg = true,
+	backgroundColour = true,
+	textColour = true,
+	fillColour = true,
+	sliderColour = true,
+	backgroundColourOn = true,
+	backgroundColourOff = true,
+	textColourOn = true,
+	textColourOff = true,
+}
+
 local function place(w, key, v)
 	local n = function(i)
 		return tonumber(v[i])
 	end
 	local at = key == "bounds" and 2 or 0
 	if key ~= "size" then
-		rawset(w, "x", n(1) or w.x)
-		rawset(w, "y", n(2) or w.y)
+		rawset(w, "__x", n(1) or rawget(w, "__x") or 0)
+		rawset(w, "__y", n(2) or rawget(w, "__y") or 0)
 	end
 	if key == "size" or key == "bounds" then
-		rawset(w, "width", n(at + 1) or w.width)
-		rawset(w, "height", n(at + 2) or w.height)
-		rawset(w, "width_set", n(at + 1) ~= nil or w.width_set)
-		rawset(w, "height_set", n(at + 2) ~= nil or w.height_set)
+		local nw, nh = n(at + 1), n(at + 2)
+		if nw ~= nil then
+			rawset(w, "__width", nw)
+			rawset(w, "__width_set", true)
+		end
+		if nh ~= nil then
+			rawset(w, "__height", nh)
+			rawset(w, "__height_set", true)
+		end
 	end
+	mark_dirty(w, true)
 end
+
+local widget_methods = {
+	setBounds = function(self, x, y, width, height)
+		if type(x) == "table" then
+			place(self, "bounds", x)
+		else
+			place(self, "bounds", { x, y, width, height })
+		end
+	end,
+	setPosition = function(self, x, y)
+		if type(x) == "table" then
+			place(self, "pos", x)
+		else
+			place(self, "pos", { x, y })
+		end
+	end,
+	setPos = function(self, x, y)
+		if type(x) == "table" then
+			place(self, "pos", x)
+		else
+			place(self, "pos", { x, y })
+		end
+	end,
+	setSize = function(self, width, height)
+		if type(width) == "table" then
+			place(self, "size", width)
+		else
+			place(self, "size", { width, height })
+		end
+	end,
+	getBounds = function(self)
+		return { rawget(self, "__x") or 0, rawget(self, "__y") or 0, rawget(self, "__width") or 0, rawget(self, "__height") or 0 }
+	end,
+	getPosition = function(self)
+		return { rawget(self, "__x") or 0, rawget(self, "__y") or 0 }
+	end,
+	getSize = function(self)
+		return { rawget(self, "__width") or 0, rawget(self, "__height") or 0 }
+	end,
+	setVisible = function(self, v)
+		self.visible = v == true
+	end,
+	isVisible = function(self)
+		return rawget(self, "__visible") ~= false
+	end,
+	setEnabled = function(self, v)
+		self.enabled = v == true
+	end,
+	isEnabled = function(self)
+		return rawget(self, "__enabled") ~= false
+	end,
+	setAlpha = function(self, a)
+		self.alpha = tonumber(a) or self.alpha
+	end,
+	setText = function(self, s)
+		self.text = s
+	end,
+	setImage = function(self, p)
+		self.image = p
+	end,
+	setBackgroundImage = function(self, p)
+		self.backgroundImage = p
+	end,
+	setNormalImage = function(self, p)
+		self.normalImage = p
+	end,
+	setPressedImage = function(self, p)
+		self.pressedImage = p
+	end,
+	setOverImage = function(self, p)
+		self.overImage = p
+	end,
+	setOverPressedImage = function(self, p)
+		self.overPressedImage = p
+	end,
+	setHandleImage = function(self, p)
+		self.handleImage = p
+	end,
+	setStripImage = function(self, image, steps, horizontal)
+		rawset(self, "__stripImage", image)
+		rawset(self, "__stripSteps", steps)
+		if horizontal ~= nil then
+			rawset(self, "__stripHorizontal", horizontal == true)
+		end
+		mark_dirty(self, true)
+	end,
+	setZOrder = function(self, z)
+		self.z = tonumber(z) or 0
+	end,
+	toFront = function(self)
+		__ui.__next_z = (__ui.__next_z or 0) + 1
+		self.z = __ui.__next_z
+	end,
+	toBack = function(self)
+		__ui.__min_z = (__ui.__min_z or 0) - 1
+		self.z = __ui.__min_z
+	end,
+}
 
 local widget_meta = {
 	__newindex = function(w, key, v)
 		if key == "length" and rawget(w, "__resize") then
 			w:__resize(v)
-		elseif alias[key] then
-			rawset(w, alias[key], v)
-			rawset(w, alias[key] .. "_set", true)
+		elseif key == "size" and type(v) == "number" and rawget(w, "__resize") then
+			w:__resize(v)
+		elseif geometry[key] and type(v) == "table" then
+			place(w, key, v)
+		elseif key == "width" or key == "w" then
+			rawset(w, "__width", tonumber(v) or 0)
+			rawset(w, "__width_set", true)
+			mark_dirty(w, true)
+		elseif key == "height" or key == "h" then
+			rawset(w, "__height", tonumber(v) or 0)
+			rawset(w, "__height_set", true)
+			mark_dirty(w, true)
+		elseif key == "x" or key == "y" then
+			rawset(w, tracked[key], tonumber(v) or 0)
+			mark_dirty(w, true)
 		elseif key == "selected" then
 			w.value = v
 		elseif key == "value" and rawget(w, "__target") then
@@ -340,10 +561,19 @@ local widget_meta = {
 		elseif key == "value" then
 			wrote(w, v)
 			run_changed(w)
-		elseif geometry[key] and type(v) == "table" then
-			place(w, key, v)
+		elseif tracked[key] then
+			local slot = tracked[key]
+			local was = rawget(w, slot)
+			rawset(w, slot, v)
+			if was ~= v then
+				mark_dirty(w, geom_keys[key] == true)
+			end
 		else
+			local was = rawget(w, key)
 			rawset(w, key, v)
+			if was ~= v and type(key) == "string" and string.sub(key, 1, 2) ~= "__" and key ~= "changed" then
+				mark_dirty(w, true)
+			end
 		end
 	end,
 	__index = function(w, key)
@@ -353,8 +583,6 @@ local widget_meta = {
 				return target[1]:getParameter(target[2])
 			end
 			return rawget(w, "__value")
-		elseif alias[key] then
-			return rawget(w, alias[key])
 		elseif key == "displayName" or key == "tooltip" then
 			return rawget(w, "name")
 		elseif key == "length" and rawget(w, "items") then
@@ -368,24 +596,30 @@ local widget_meta = {
 		elseif key == "bound" then
 			return rawget(w, "__target") ~= nil
 		elseif key == "pos" or key == "position" then
-			return { rawget(w, "x"), rawget(w, "y") }
+			return { rawget(w, "__x") or 0, rawget(w, "__y") or 0 }
 		elseif key == "size" then
-			return { rawget(w, "width"), rawget(w, "height") }
+			return { rawget(w, "__width") or 0, rawget(w, "__height") or 0 }
 		elseif key == "bounds" then
-			return { rawget(w, "x"), rawget(w, "y"), rawget(w, "width"), rawget(w, "height") }
+			return { rawget(w, "__x") or 0, rawget(w, "__y") or 0, rawget(w, "__width") or 0, rawget(w, "__height") or 0 }
 		end
 		local items = rawget(w, "items")
 		if items and (key == "text" or key == "selectedText") then
 			return items[rawget(w, "__value")] or ""
 		end
+		if tracked[key] then
+			return rawget(w, tracked[key])
+		end
 		if items and menu_methods[key] then
 			return menu_methods[key]
 		end
+		if widget_methods[key] then
+			return widget_methods[key]
+		end
 		if is_kind[key] then
 			return function(parent, ...)
-				local w = widget(key, ...)
-				w.__parent = parent
-				return w
+				local child = widget(key, ...)
+				child.__parent = parent
+				return child
 			end
 		end
 		if string.match(key, "^%u") then
@@ -414,7 +648,7 @@ local function table_widget(w, name, fields)
 		values[i] = tonumber(fields[3]) or 0
 	end
 	w.values = values
-	w.size = size
+	rawset(w, "__table_size", size)
 	w.min, w.max, w.integer = tonumber(fields[4]) or 0, tonumber(fields[5]) or 1, fields[6] == true
 	-- UVIWorkstation 4.0.9: an index outside 1..size reads the widget's own
 	-- value, its default clamped to min..max, and
@@ -435,6 +669,8 @@ local function table_widget(w, name, fields)
 		for i = #values, n + 1, -1 do
 			values[i] = nil
 		end
+		rawset(self, "__table_size", #values)
+		mark_dirty(self, true)
 	end
 	-- ponytail: Table:setRange moves the range the out-of-range read clamps
 	-- to; the stored values are not clamped (the AO step table's checkbox
@@ -443,11 +679,16 @@ local function table_widget(w, name, fields)
 		lo, hi = tonumber(min) or lo, tonumber(max) or hi
 		self.min, self.max = lo, hi
 		own = math.min(math.max(own, math.min(lo, hi)), math.max(lo, hi))
+		mark_dirty(self, true)
 	end
 	w.setValue = function(self, index, v, call)
 		local i = at(index)
 		if i then
+			local was = values[i]
 			values[i] = v
+			if was ~= v then
+				mark_dirty(self, false)
+			end
 			-- `changed(self, index)`, unless the script asked it not to.
 			if call ~= false then
 				run_changed(self, i)
@@ -529,11 +770,6 @@ function __control_mod(id, scale, m)
 		error(err, 0)
 	end
 end
--- The UI the script builds, for the editor: every widget in the order the
--- script made it (its index there names it), the page's size, picture and
--- colour, and whether it asked for a performance view.
-__ui = { widgets = {}, width = 720, height = 480 }
-
 -- After the script's body: each persistent widget takes its saved value and,
 -- when that moves it from what the body left, runs its `changed`, before
 -- `onLoad` (lua.uvi.net, Widget::persistent: "Persistent widgets will call
@@ -584,13 +820,38 @@ widget = function(kind, name, value, ...)
 	if type(value) ~= "number" and type(value) ~= "boolean" then
 		value = kind ~= "OnOffButton" and kind ~= "Button" and 0
 	end
-	-- Reserve the restore flag at creation; loading a preset can run in a callback.
+	-- Reserve the restore flag and tracked geometry/visual backing slots at creation.
 	local w = setmetatable({
-		kind = kind, name = name, alpha = 1, enabled = true, visible = true, __restored = false,
+		kind = kind,
+		name = name,
+		__alpha = 1,
+		__enabled = true,
+		__visible = true,
+		__x = 0,
+		__y = 0,
+		__width = 0,
+		__height = 0,
+		__width_set = false,
+		__height_set = false,
+		__z = 0,
+		__rev = 0,
+		__restored = false,
 	}, widget_meta)
 	for k, v in pairs(fields) do
 		if type(k) == "string" and k ~= "value" and not geometry[k] then
-			rawset(w, k, v)
+			if k == "width" or k == "w" then
+				rawset(w, "__width", tonumber(v) or 0)
+				rawset(w, "__width_set", true)
+			elseif k == "height" or k == "h" then
+				rawset(w, "__height", tonumber(v) or 0)
+				rawset(w, "__height_set", true)
+			elseif k == "x" or k == "y" then
+				rawset(w, tracked[k], tonumber(v) or 0)
+			elseif tracked[k] then
+				rawset(w, tracked[k], v)
+			else
+				rawset(w, k, v)
+			end
 		end
 	end
 	-- Made with its value: no `changed` runs yet.
@@ -607,14 +868,15 @@ widget = function(kind, name, value, ...)
 			end
 		end
 	end
-	if kind == "Image" and rawget(w, "image") == nil and type(name) == "string" then
+	if kind == "Image" and rawget(w, "__image") == nil and type(name) == "string" then
 		-- `Image{path, ...}`: its first field is its picture.
-		w.image = name
+		rawset(w, "__image", name)
 	end
-	if kind == "SVG" and rawget(w, "svg") == nil and type(name) == "string" then
-		w.svg = name
+	if kind == "SVG" and rawget(w, "__svg") == nil and type(name) == "string" then
+		rawset(w, "__svg", name)
 	end
 	table.insert(__ui.widgets, w)
+	mark_page_dirty()
 	if init[kind] then
 		init[kind](w, fields)
 	end
@@ -623,13 +885,16 @@ widget = function(kind, name, value, ...)
 	end
 	-- UVI names it `position` (UVIWorkstation's Widget properties: width,
 	-- height, position, bounds); `pos` is kept for scripts that use it.
-	local pos, size = fields.position or fields.pos or {}, fields.size or {}
-	local bounds = fields.bounds or {}
-	w.x, w.y = pos[1] or bounds[1] or 0, pos[2] or bounds[2] or 0
-	w.width, w.height = size[1] or bounds[3] or 0, size[2] or bounds[4] or 0
-	w.width_set, w.height_set = (size[1] or bounds[3]) ~= nil, (size[2] or bounds[4]) ~= nil
-	w.setStripImage = function(self, image, steps)
-		self.stripImage, self.stripSteps = image, steps
+	-- Apply table geometry after scalar fields without clobbering `x`/`y`/`width`/`height`.
+	if type(fields.bounds) == "table" then
+		place(w, "bounds", fields.bounds)
+	end
+	local pos = type(fields.position) == "table" and fields.position or (type(fields.pos) == "table" and fields.pos or nil)
+	if pos then
+		place(w, "pos", pos)
+	end
+	if type(fields.size) == "table" then
+		place(w, "size", fields.size)
 	end
 	if kind == "Table" then
 		return table_widget(w, name, fields)
@@ -641,13 +906,35 @@ widget = function(kind, name, value, ...)
 	-- that failed leaves the value unsettled, so setting it again (the same
 	-- preset reloaded) runs `changed` again.
 	w.setValue = function(self, v, run)
+		local target = run == __FORCE and rawget(self, "__target")
+		if target and rawget(self, "kind") ~= "ParameterValue" then
+			local pv = v
+			if type(target[1]:getParameter(target[2])) == "boolean" then
+				if rawget(self, "kind") == "ParamMenu" and type(v) == "number" then
+					pv = (v >= 2)
+				else
+					pv = (v == true or (type(v) == "number" and v ~= 0))
+				end
+			end
+			target[1]:setParameter(target[2], pv)
+			return
+		end
 		local was = rawget(self, "__value")
 		wrote(self, v)
 		if run ~= false and (run == __FORCE or v ~= was or rawget(self, "__unsettled")) then
 			-- A click's modifier keys reach a button's `changed`; a script's
 			-- own move has none.
 			local click = run == __FORCE and pressed[kind]
-			local ok, err = pcall(run_changed, self, click and { altDown = false, commandDown = false, shiftDown = false } or nil)
+			local mods = nil
+			if click then
+				local m = __widget_mods
+				mods = {
+					altDown = (m and m.altDown) == true,
+					commandDown = (m and m.commandDown) == true,
+					shiftDown = (m and m.shiftDown) == true,
+				}
+			end
+			local ok, err = pcall(run_changed, self, mods)
 			rawset(self, "__unsettled", not ok or nil)
 			if not ok then
 				error(err, 0)
@@ -670,15 +957,19 @@ for _, kind in ipairs(kinds) do
 end
 makePerformanceView = function()
 	__ui.performance = true
+	mark_page_dirty()
 end
 setSize = function(width, height)
 	__ui.width, __ui.height = tonumber(width) or __ui.width, tonumber(height) or __ui.height
+	mark_page_dirty()
 end
 setBackground = function(path)
 	__ui.background = path
+	mark_page_dirty()
 end
 setBackgroundColour = function(colour)
 	__ui.colour = colour
+	mark_page_dirty()
 end
 -- UVIScript's enumerations, in the order its reference lists them
 -- (https://lua.uvi.net/class_mapper.html, class_unit.html); RectanglePlacement
@@ -816,7 +1107,7 @@ local GLIDE_KNOBS = { PortamentoTime = 1, PortamentoMode = 2, PortamentoCurve = 
 local function set_line(line, name, value)
 	local x = tonumber(value)
 	if not x then
-		return
+		return false
 	end
 	if name == "PlayMode" then
 		local m = math.floor(x)
@@ -826,9 +1117,17 @@ local function set_line(line, name, value)
 		end
 		host_call("VoiceLine", line[1], line[2], mono and 1 or line[3], bit(m == 3 or m == 4), bit(mono),
 			bit(m == 1 or m == 3 or m == 4), bit(m == 3), bit(m ~= 1))
+		return true
+	elseif name == "Polyphony" then
+		local limit = math.max(1, math.floor(x))
+		line[3] = limit
+		host_call("VoiceLine", line[1], line[2], limit, 0, 0, 0, 0, 1)
+		return true
 	elseif GLIDE_KNOBS[name] then
 		host_call("GlideKnob", line[2], GLIDE_KNOBS[name], math.floor(x * 1e6 + 0.5))
+		return true
 	end
+	return false
 end
 
 -- An AHD's or DAHDSR's times (seconds, 0..30), levels and curves, as
@@ -837,15 +1136,21 @@ end
 -- A segment curve c passes (1 - c)/2 of its way at half its time: shape
 -- 2 ln((1 + c)/(1 - c)), c within +-0.9998 (UVIWorkstation [ref]).
 local ENVELOPE_PARAMS = {
-	DelayTime = true, AttackTime = true, HoldTime = true, DecayTime = true, SustainLevel = true,
+	DelayTime = true, AttackTime = true, Attack = true, HoldTime = true, DecayTime = true, SustainLevel = true,
 	ReleaseTime = true, AttackCurve = true, DecayCurve = true, ReleaseCurve = true,
+	Bypass = true, LoopStart = true, LoopEnd = true, LoopMode = true, Speed = true,
+	SmoothTime = true, Range = true, VelocityAmount = true, TriggerMode = true,
 }
 local function micro(x)
 	return math.floor(x * 1e6 + 0.5)
 end
 local function set_envelope(p, env)
-	local function seconds(name, default)
-		return math.max(0, math.min(30, tonumber(p[name]) or default))
+	local function seconds(name, default, alt)
+		local raw = p[name]
+		if raw == nil and alt ~= nil then
+			raw = p[alt]
+		end
+		return math.max(0, math.min(30, tonumber(raw) or default))
 	end
 	local function curve(name)
 		local c = math.max(-0.9998, math.min(0.9998, tonumber(p[name]) or 0))
@@ -853,16 +1158,17 @@ local function set_envelope(p, env)
 	end
 	local sustain = math.max(0, math.min(1, tonumber(p.SustainLevel) or 1))
 	local points
-	if env[1] == "AHD" then
+	if env[1] == "AHD" or env[1] == "AttackDecayEnv" then
+		local hold_default = env[1] == "AttackDecayEnv" and 0 or 1
 		points = {
-			{ seconds("AttackTime", 0), 1, curve("AttackCurve") },
-			{ seconds("HoldTime", 1), 1, 0 },
+			{ seconds("AttackTime", 0, "Attack"), 1, curve("AttackCurve") },
+			{ seconds("HoldTime", hold_default), 1, 0 },
 			{ seconds("DecayTime", 0.1), 0, curve("DecayCurve") },
 		}
 	else
 		points = {
 			{ seconds("DelayTime", 0), 0, 0 },
-			{ seconds("AttackTime", 0), 1, curve("AttackCurve") },
+			{ seconds("AttackTime", 0, "Attack"), 1, curve("AttackCurve") },
 			{ seconds("HoldTime", 0), 1, 0 },
 			{ seconds("DecayTime", 0), sustain, curve("DecayCurve") },
 			{ seconds("ReleaseTime", 0), 0, curve("ReleaseCurve") },
@@ -894,7 +1200,23 @@ end
 -- is its table. WaveFormType (registry [ref]): its engine wave and
 -- that wave's numbers as f32 bits (the chaos constants set at
 -- [ref]); 5 AnalogSquare and 9 User keep the wave they have.
-local LFO_PARAMS = { Freq = true, SyncToHost = true, WaveFormType = true, Retrigger = true }
+local LFO_PARAMS = {
+	Freq = true,
+	Rate = true,
+	SyncToHost = true,
+	WaveFormType = true,
+	Retrigger = true,
+	Invert = true,
+	Bipolar = true,
+	NumSteps = true,
+	ManualTrigger = true,
+	Phase = true,
+	Smooth = true,
+	Bypass = true,
+}
+local function is_lfo_param(name)
+	return LFO_PARAMS[name] == true or (type(name) == "string" and string.match(name, "^Level%d+$") ~= nil)
+end
 local CHAOS_TEN = 1092616192
 local LFO_WAVES = {
 	[0] = { 0 },
@@ -914,7 +1236,7 @@ local function set_lfo(p, lfo)
 	end
 	local sync = p.SyncToHost == true or (tonumber(p.SyncToHost) or 0) ~= 0
 	local steps = tag == "StepEnvelope"
-	local freq = tonumber(p.Freq) or (steps and 0.25 or 0.5)
+	local freq = tonumber(p.Freq or p.Rate) or (steps and 0.25 or 0.5)
 	-- A random wave draws twice a cycle; a step envelope's cycle is its steps.
 	local per = steps and (tonumber(p.NumSteps) or 16) or (wave[1] == 5 and 2 or 1)
 	local kind, speed = -1, 0
@@ -923,6 +1245,9 @@ local function set_lfo(p, lfo)
 		speed = sync and freq * per or freq / per
 	end
 	local retrigger = tonumber(p.Retrigger) or (steps and 0 or 1)
+	if p.ManualTrigger == true or (tonumber(p.ManualTrigger) or 0) ~= 0 then
+		retrigger = 1
+	end
 	local clock = (retrigger == 0 or retrigger == 1) and retrigger or -1
 	for i = 2, #lfo do
 		host_call("LfoSet", lfo[i][1], lfo[i][2], wave[1], wave[2] or 0, wave[3] or 0, wave[4] or 0,
@@ -946,11 +1271,11 @@ local function write_effect_knobs(at, index, slot, knobs, name, value)
 	local x = type(value) == "boolean" and (value and 1 or 0) or tonumber(value)
 	local entry = x and (knobs or EMPTY)[name]
 	if not entry then
-		return
+		return false
 	end
 	if type(entry) == "number" then
 		host_call("EffectKnob", at, index, slot, entry, x)
-		return
+		return true
 	end
 	for _, knob in ipairs(entry) do
 		local y = knob[3]
@@ -967,6 +1292,7 @@ local function write_effect_knobs(at, index, slot, knobs, name, value)
 		end
 		host_call("EffectField", at, index, slot, knob[1], math.floor(y * 1000 + 0.5))
 	end
+	return true
 end
 
 local OSC_PARAMS = {
@@ -980,6 +1306,13 @@ local OSC_PARAMS = {
 	LoopStart = 7,
 	LoopEnd = 8,
 	Bypass = 9,
+	LoopCrossfade = 10,
+	NoteTracking = 11,
+	StartOffset = 12,
+	SampleEnd = 13,
+	LoopMode = 14,
+	Mute = 15,
+	Pan = 16,
 }
 
 local KG_PARAMS = {
@@ -992,7 +1325,39 @@ local KG_PARAMS = {
 	FineTune = 6,
 	Gain = 7,
 	Pan = 8,
+	Polyphony = 9,
+	ExclusiveGroup = 10,
+	TriggerRule = 11,
+	Mute = 12,
+	Bypass = 13,
+	Mode = 14,
+	Drive = 15,
+	Morph = 16,
+	Freq = 17,
+	DelayTime = 18,
+	Width = 19,
+	DampingLow = 20,
+	DampingHigh = 21,
+	NormalizePower = 22,
+	Gain_1_1 = 23,
+	Gain_1_2 = 24,
+	Gain_2_1 = 25,
+	Gain_2_2 = 26,
 }
+
+__dropped_params = {}
+__dropped_param_count = 0
+local function record_dropped_param(self, name)
+	local key = tostring(self:getType()) .. "." .. tostring(name)
+	__dropped_params[key] = (__dropped_params[key] or 0) + 1
+	__dropped_param_count = __dropped_param_count + 1
+	if __record_dropped_param then
+		__record_dropped_param()
+	end
+	if __lua_strict and __host then
+		host_call("Message", "dropped setParameter: " .. key)
+	end
+end
 
 local function runtime_connected()
 	return __runtime_connected ~= nil and __runtime_connected()
@@ -1023,20 +1388,24 @@ function Element.setParameter(self, name, value)
 	if was ~= value and __watch then
 		__watch(self, name)
 	end
+	if name == "Name" or name == "DisplayName" then
+		return
+	end
 	local fields = fields_of(self)
 	local env = fields.env
-	if env and ENVELOPE_PARAMS[name] and tonumber(value) then
-		set_envelope(self.params, env)
+	if env and ENVELOPE_PARAMS[name] then
+		if tonumber(value) or type(value) == "boolean" then
+			set_envelope(self.params, env)
+		end
 		return
 	end
 	local lfo = fields.lfo
-	if lfo and LFO_PARAMS[name] then
+	if lfo and is_lfo_param(name) then
 		set_lfo(self.params, lfo)
 		return
 	end
 	local line = fields.line
-	if line then
-		set_line(line, name, value)
+	if line and set_line(line, name, value) then
 		return
 	end
 	local rack_mix = fields.rack_mix
@@ -1048,54 +1417,85 @@ function Element.setParameter(self, name, value)
 	end
 	local routed = fields.routed_knobs
 	if routed then
+		local hit = false
 		for i = 2, #routed do
-			write_effect_knobs(1, routed[1], routed[i][1], routed[i][2], name, value)
+			if write_effect_knobs(1, routed[1], routed[i][1], routed[i][2], name, value) then
+				hit = true
+			end
 		end
-		return
+		if hit then
+			return
+		end
 	end
 	local fx = fields.fx
 	if not fx then
-		if runtime_connected() then
-			if type(fields.group) == "number" then
-				local code = KG_PARAMS[name]
-				local n = code ~= nil and to_param_number(value)
+		local forwarded = false
+		if type(fields.group) == "number" then
+			local code = KG_PARAMS[name]
+			if code ~= nil then
+				local n = to_param_number(value)
 				if n ~= nil then
-					__runtime_kg_param(fields.group, code, n)
+					forwarded = true
+					if runtime_connected() then
+						__runtime_kg_param(fields.group, code, n)
+					end
 				end
-			else
-				local parent = fields.parent
-				local pg = parent and fields_of(parent).group
-				if type(pg) == "number" then
-					if name == "SamplePath" and type(value) == "string" then
+			end
+		else
+			local parent = fields.parent
+			local pg = parent and fields_of(parent).group
+			if type(pg) == "number" then
+				if name == "SamplePath" and type(value) == "string" then
+					forwarded = true
+					if runtime_connected() then
 						loadSample(self, value)
-					else
-						local code = OSC_PARAMS[name]
-						local n = code ~= nil and to_param_number(value)
+					end
+				else
+					local code = OSC_PARAMS[name]
+					if code ~= nil then
+						local n = to_param_number(value)
 						if n ~= nil then
-							__runtime_osc_param(pg, (fields.index or 1) - 1, code, n)
+							forwarded = true
+							if runtime_connected() then
+								__runtime_osc_param(pg, (fields.index or 1) - 1, code, n)
+							end
 						end
 					end
 				end
 			end
 		end
+		if not forwarded then
+			record_dropped_param(self, name)
+		end
 		return
-	elseif name == "Bypass" then
+	end
+	local forwarded = false
+	if name == "Bypass" then
 		local on = value == true or (type(value) == "number" and value ~= 0)
 		host_call("EffectBypass", fx[1], fx[2], fx[3], on and 1 or 0)
+		forwarded = true
 	elseif name == "Volume" and type(value) == "number" then
 		host_call("EffectGain", fx[1], fx[2], fx[3], math.floor(value * 1e6 + 0.5))
+		forwarded = true
 	end
 	-- A number its response is prepared by: prepared again off the audio thread.
 	local knob = (fields.impulse or EMPTY)[name]
 	if knob and tonumber(value) then
 		host_call("ImpulseKnob", fx[1], fx[2], fx[3], knob, math.floor(tonumber(value) * 1e6 + 0.5))
+		forwarded = true
 	end
-	write_effect_knobs(fx[1], fx[2], fx[3], fields.knobs, name, value)
-	if fields.dynamic and runtime_connected() then
+	if write_effect_knobs(fx[1], fx[2], fx[3], fields.knobs, name, value) then
+		forwarded = true
+	end
+	if (fields.dynamic or not forwarded) and runtime_connected() then
 		local n = to_param_number(value)
 		if n ~= nil then
 			__runtime_effect_param(fx[1], fx[2], fx[3], name, n)
+			forwarded = true
 		end
+	end
+	if not forwarded then
+		record_dropped_param(self, name)
 	end
 end
 
@@ -1394,12 +1794,75 @@ local function set_element_purged(self, purged)
 	end
 end
 
-function Element.purgeZones(self, _zones)
-	set_element_purged(self, true)
+local function update_zone_purge(self, zones, purge)
+	local fields = fields_of(self)
+	if type(zones) ~= "table" or #zones == 0 then
+		fields.purgedZones = nil
+		set_element_purged(self, purge)
+		return
+	end
+	local map = fields.purgedZones
+	if not map then
+		map = {}
+		fields.purgedZones = map
+	end
+	local mode = purge and 0 or 1
+	local dispatched_per_zone = false
+	for _, z in ipairs(zones) do
+		local idx = math.floor(tonumber(z) or 0)
+		if idx >= 1 then
+			map[idx] = purge or nil
+			local zobj = fields.zones and fields.zones[idx]
+			local zg = type(zobj) == "table" and zobj.group or (type(zobj) == "userdata" and fields_of(zobj).group)
+			if type(zg) == "number" then
+				host_call("PurgeGroup", zg, mode)
+				dispatched_per_zone = true
+			elseif fields.keygroups and fields.keygroups[idx] then
+				local kg = fields.keygroups[idx]
+				local kgg = fields_of(kg).group
+				if type(kgg) == "number" then
+					host_call("PurgeGroup", kgg, mode)
+					dispatched_per_zone = true
+				end
+			end
+		end
+	end
+	local total = self:getNumZones()
+	if total <= 0 then
+		if not dispatched_per_zone then
+			set_element_purged(self, purge)
+		end
+		return
+	end
+	local count = 0
+	for _ in pairs(map) do
+		count = count + 1
+	end
+	if not dispatched_per_zone then
+		local parent = fields.parent
+		local g = fields.group or (parent and fields_of(parent).group)
+		if type(g) == "number" then
+			for _, z in ipairs(zones) do
+				local idx = math.floor(tonumber(z) or 0)
+				if idx >= 1 then
+					host_call("PurgeGroup", g, mode, idx - 1)
+				end
+			end
+		end
+	end
+	if count >= total then
+		fields.purged = true
+	elseif fields.purged then
+		fields.purged = false
+	end
 end
 
-function Element.unpurgeZones(self, _zones)
-	set_element_purged(self, false)
+function Element.purgeZones(self, zones)
+	update_zone_purge(self, zones, true)
+end
+
+function Element.unpurgeZones(self, zones)
+	update_zone_purge(self, zones, false)
 end
 
 function Element.waitForLoading(self)
@@ -1407,6 +1870,106 @@ function Element.waitForLoading(self)
 		wait(1)
 	end
 end
+
+function Element.getParameterDefinitions(self)
+	return self.parameterDefinitions
+end
+
+function Element.getName(self)
+	local fields = fields_of(self)
+	return (fields.params and fields.params.Name) or fields.name or ""
+end
+
+function Element.setName(self, name)
+	local fields = fields_of(self)
+	fields.params = fields.params or {}
+	fields.params.Name = tostring(name or "")
+	fields.name = fields.params.Name
+end
+
+function Element.getDisplayName(self)
+	local fields = fields_of(self)
+	local p = fields.params
+	return (p and (p.DisplayName or p.Name)) or fields.name or ""
+end
+
+function Element.setDisplayName(self, name)
+	local fields = fields_of(self)
+	fields.params = fields.params or {}
+	fields.params.DisplayName = tostring(name or "")
+end
+
+function Element.getType(self)
+	local fields = fields_of(self)
+	return fields.kind or fields.type or "Element"
+end
+
+function Element.isBypassed(self)
+	return self:getParameter("Bypass") == true
+end
+
+function Element.setBypassed(self, bypassed)
+	self:setParameter("Bypass", bypassed == true)
+end
+
+function Element.isMuted(self)
+	return self:getParameter("Mute") == true
+end
+
+function Element.setMuted(self, muted)
+	self:setParameter("Mute", muted == true)
+end
+
+function Element.getChildren(self)
+	return self.synthChildren
+end
+
+function Element.getLayers(self)
+	return self.layers
+end
+
+function Element.getKeygroups(self)
+	return self.keygroups
+end
+
+function Element.getOscillators(self)
+	return self.oscillators
+end
+
+function Element.getInserts(self)
+	return self.inserts
+end
+
+function Element.getModulations(self)
+	return self.modulations
+end
+
+local function find_child(list, name)
+	if type(list) ~= "table" then return nil end
+	if type(name) == "number" then return list[name] end
+	for _, item in ipairs(list) do
+		local p = fields_of(item).params
+		if p and (p.Name == name or p.DisplayName == name) then
+			return item
+		end
+	end
+	return nil
+end
+
+function Element.findOscillator(self, name)
+	return find_child(self.oscillators, name)
+end
+
+function Element.findFilter(self, name)
+	return find_child(self.inserts, name)
+end
+
+function Element.findModulator(self, name)
+	return find_child(self.modulations, name)
+end
+
+__missing_element_keys = {}
+local warned_missing_keys = {}
 
 local function element_index(e, key)
 	local fields = fields_of(e)
@@ -1440,7 +2003,7 @@ local function element_index(e, key)
 			basenote = p.BaseNote,
 			finetune = p.FineTune,
 			length = fields.sampleFrames or 0,
-			sampleRate = fields.sampleRate or 48000,
+			sampleRate = fields.sampleRate or getSamplingRate(),
 		}
 		fields.sampleInfo = info
 		return info
@@ -1461,12 +2024,68 @@ local function element_index(e, key)
 		fields.parameterDefinitions = list
 		return list
 	end
-	return Element[key] or noop
+	if key ~= nil then
+		local k = tostring(key)
+		__missing_element_keys[k] = true
+		if __host and not warned_missing_keys[k] then
+			warned_missing_keys[k] = true
+			host_call("Message", "Element." .. k .. " is not implemented")
+		end
+	end
+	return noop
+end
+
+local CONTAINER_KINDS = {
+	layers = "Layer",
+	keygroups = "Keygroup",
+	oscillators = "Oscillator",
+	inserts = "Effect",
+	effects = "Effect",
+	busses = "Bus",
+	busRouters = "BusRouter",
+	modulations = "Modulation",
+	eventProcessors = "EventProcessor",
+}
+
+local function infer_child_kind(container_key, child)
+	if type(child) == "table" then
+		if child.kind then
+			return child.kind
+		end
+		if child.type then
+			return child.type
+		end
+		if container_key == "oscillators" then
+			local p = child.params
+			if p and p.SamplePath ~= nil then
+				return "SampleOscillator"
+			end
+			return "Oscillator"
+		end
+		if container_key == "modulations" then
+			if child.env and child.env[1] then
+				return child.env[1]
+			end
+			if child.lfo and child.lfo[1] then
+				return child.lfo[1]
+			end
+			if child.mod then
+				return "Macro"
+			end
+		end
+		if container_key == "inserts" or container_key == "effects" then
+			local p = child.params
+			if p and type(p.Type) == "string" and p.Type ~= "" then
+				return p.Type
+			end
+		end
+	end
+	return CONTAINER_KINDS[container_key]
 end
 
 -- Macros the engine reads live, and their setter ([`set_macro`]).
 local macros, set_macro = {}, nil
-function element(node)
+function element(node, default_kind)
 	node = node or {}
 	-- The format's params, converted in place.
 	local params = node.params or {}
@@ -1494,6 +2113,10 @@ function element(node)
 		line = node.line,
 		env = node.env,
 		lfo = node.lfo,
+		slices = node.slices,
+		numZones = node.numZones,
+		zones = node.zones,
+		kind = node.kind or node.type or default_kind,
 		[LINKS] = node.links,
 	}
 	local e = newproxy(true)
@@ -1505,7 +2128,7 @@ function element(node)
 		if children and #children > 0 then
 			local list = {}
 			for i, child in ipairs(children) do
-				local c = element(child)
+				local c = element(child, infer_child_kind(key, child))
 				c.index = i
 				c.parent = e
 				list[i] = c
@@ -1619,24 +2242,26 @@ end
 local levels = { Gain = true, Pan = true, Mute = true, Bypass = true }
 
 local function set_level(self, name, value)
-	if name == "Mix" and fields_of(self).rack_mix then
-		return Element.setParameter(self, name, value)
-	end
-	self.params[name] = value
-	local f = fields_of(self)
-	local line = f.line
 	if levels[name] then
-		apply_level(self)
-	elseif line then
-		set_line(line, name, value)
-	end
-	if runtime_connected() and type(f.group) == "number" then
-		local code = KG_PARAMS[name]
-		local n = code ~= nil and to_param_number(value)
-		if n ~= nil then
-			__runtime_kg_param(f.group, code, n)
+		local was = self.params[name]
+		self.params[name] = value
+		if was ~= value and __watch then
+			__watch(self, name)
 		end
+		apply_level(self)
+		local f = fields_of(self)
+		if runtime_connected() and type(f.group) == "number" then
+			local code = KG_PARAMS[name]
+			if code ~= nil then
+				local n = to_param_number(value)
+				if n ~= nil then
+					__runtime_kg_param(f.group, code, n)
+				end
+			end
+		end
+		return
 	end
+	return Element.setParameter(self, name, value)
 end
 
 -- A live macro's `Value` goes to the engine as script modulation `mod`:
@@ -1658,9 +2283,9 @@ local function leveled(e)
 	return e
 end
 
-Program = element(tree)
+Program = element(tree, "Program")
 -- The part the program sits in.
-Program.parent = element({ params = { MidiChannel = "1", MidiInput = "0", Name = "Part 1" } })
+Program.parent = element({ params = { MidiChannel = "1", MidiInput = "0", Name = "Part 1" } }, "Part")
 each_bus(Program, leveled)
 for _, layer in ipairs(Program.layers) do
 	for _, kg in ipairs(layer.keygroups) do
@@ -1715,6 +2340,18 @@ end
 -- until one does (scripts mostly use it for ms/sample conversions).
 local DEFAULT_SAMPLE_RATE = 48000
 function getSamplingRate()
+	if Action.SampleRate and __host then
+		local sr = host_call("SampleRate")
+		if sr and sr > 0 then
+			return sr
+		end
+	end
+	if __runtime_sample_rate then
+		local sr = __runtime_sample_rate()
+		if sr and sr > 0 then
+			return sr
+		end
+	end
 	return DEFAULT_SAMPLE_RATE
 end
 
@@ -1768,7 +2405,10 @@ function getBarDuration()
 	return getBeatDuration() * num * 4 / den
 end
 
-function getCC(cc, _channel, _input)
+function getCC(cc, channel, input)
+	if channel ~= nil or input ~= nil then
+		return host_call("Cc", cc or 0, channel or 0, input or 0) or 0
+	end
 	return host_call("Cc", cc or 0) or 0
 end
 
@@ -1796,9 +2436,28 @@ end
 
 -- UVI's: returns once the note that started the callback is released
 -- (`playNote(.., 0)` then `waitForRelease()` then `releaseVoice`).
--- ponytail: polls every millisecond of engine time; a release wake-up would
--- save the resumes if many notes wait at once.
+-- Uses event-driven wakeup via StopWait from `__entries[2]` whenever the
+-- host assigns a CallbackId (> 0), avoiding any 1ms polling wakeups.
+local waiting_release = {}
 function waitForRelease()
+	if not isNoteHeld() then
+		return
+	end
+	local id = host_call("EventId")
+	local cb = host_call("CallbackId")
+	if id and id > 0 and cb and cb > 0 then
+		local list = waiting_release[id]
+		if not list then
+			list = {}
+			waiting_release[id] = list
+		end
+		table.insert(list, cb)
+		while isNoteHeld() do
+			if hearing ~= nil then decide() end
+			coroutine.yield(600000000)
+		end
+		return
+	end
 	while isNoteHeld() do
 		wait(1)
 	end
@@ -1807,20 +2466,81 @@ end
 -- UVI's signature (its embedded api): `slice` comes before `oscIndex`, and
 -- a duration > 0 releases after that many ms, 0 waits for releaseVoice,
 -- -1 (the default) releases with the note that started the callback.
+local function resolve_slice_offset_us(layer, oscIndex, slice)
+	if not slice or slice < 1 then
+		return 0
+	end
+	local l = type(layer) == "userdata" and layer or (layer and layer ~= -1 and Program.layers[layer]) or Program.layers[1]
+	local kgs = l and l.keygroups
+	if kgs then
+		for _, kg in ipairs(kgs) do
+			local osc = kg.oscillators and kg.oscillators[(oscIndex and oscIndex >= 0) and (oscIndex + 1) or 1]
+			local slices = osc and fields_of(osc).slices
+			local s = slices and slices[math.floor(slice)]
+			if s and s.start and s.start > 0 then
+				return math.floor(samples2ms(s.start) * 1000)
+			end
+		end
+	end
+	return 0
+end
+
+local voice_layer = {}
+local function resolve_layer_index(layer)
+	if layer == nil or layer == -1 or layer == 0 then
+		return nil
+	end
+	if type(layer) == "number" then
+		return math.floor(layer)
+	end
+	if type(layer) == "userdata" then
+		local idx = fields_of(layer).index
+		if type(idx) == "number" then
+			return idx
+		end
+		for i, l in ipairs(Program.layers or EMPTY) do
+			if l == layer then
+				return i
+			end
+		end
+	end
+	if type(layer) == "string" then
+		return findLayer(layer)
+	end
+	return nil
+end
+
 function playNote(note, velocity, duration, layer, channel, input, vol, pan, tune, slice, oscIndex)
 	if type(note) == "table" then
 		local t = note
 		note, velocity, duration = t.note or t[1], t.velocity or t[2], t.duration or t[3]
-		layer, vol, pan, tune = t.layer or t[4], t.vol or t[7], t.pan or t[8], t.tune or t[9]
-		oscIndex = t.oscIndex or t[11]
+		layer, channel, input = t.layer or t[4], t.channel or t[5], t.input or t[6]
+		vol, pan, tune = t.vol or t[7], t.pan or t[8], t.tune or t[9]
+		slice, oscIndex = t.slice or t[10], t.oscIndex or t[11]
 	end
 	duration = duration or -1
 	local micros = duration > 0 and math.floor(duration * 1000) or (duration < 0 and -1 or 0)
-	local id = host_call("PlayNote", note, velocity or 100, 0, micros)
+	local offset_us = resolve_slice_offset_us(layer, oscIndex, slice)
+	if offset_us == 0 and slice and slice >= 1 and Action.ZoneSliceStart then
+		local z_us = host_call("ZoneSliceStart", 0, math.floor(slice) - 1)
+		if z_us and z_us > 0 then
+			offset_us = z_us
+		end
+	end
+	local id = host_call("PlayNote", note, velocity or 100, offset_us, micros)
+	if id and id > 0 then
+		local li = resolve_layer_index(layer)
+		if li ~= nil then
+			voice_layer[id] = li
+		end
+		if offset_us > 0 then
+			host_call("SetEventPar", id, START_OFFSET, offset_us)
+		end
+	end
 	if oscIndex and oscIndex >= 0 then
 		host_call("SetEventPar", id, ZONE_SLOT, oscIndex)
 	end
-	if layer ~= nil and layer ~= -1 then
+	if layer ~= nil and layer ~= -1 and layer ~= 0 then
 		host_call("SetEventParArr", id, ALLOW_GROUP, 0, ALL_GROUPS)
 		for _, g in ipairs(layer_groups(layer)) do
 			host_call("SetEventParArr", id, ALLOW_GROUP, 1, g)
@@ -1839,6 +2559,7 @@ function playNote(note, velocity, duration, layer, channel, input, vol, pan, tun
 end
 
 function releaseVoice(id)
+	voice_layer[id] = nil
 	host_call("NoteOff", id)
 end
 
@@ -1846,16 +2567,37 @@ end
 local function send(e, delta)
 	local later = math.floor(math.max(0, delta or 0) * 1000)
 	if e.type == Event.ControlChange then
-		host_call("SetController", e.controller, e.value, later)
+		if e.channel ~= nil or e.input ~= nil then
+			host_call("SetController", e.controller, e.value, later, e.channel or 1, e.input or 1)
+		else
+			host_call("SetController", e.controller, e.value, later)
+		end
 	elseif e.type == Event.PitchBend then
-		host_call("SetController", 128, math.floor((e.bend or 0) * 8192 + 0.5), later)
+		local pb = math.floor((e.bend or 0) * 8192 + 0.5)
+		if e.channel ~= nil or e.input ~= nil then
+			host_call("SetController", 128, pb, later, e.channel or 1, e.input or 1)
+		else
+			host_call("SetController", 128, pb, later)
+		end
 	elseif e.type == Event.AfterTouch then
-		host_call("SetController", 129, e.value, later)
+		if e.channel ~= nil or e.input ~= nil then
+			host_call("SetController", 129, e.value, later, e.channel or 1, e.input or 1)
+		else
+			host_call("SetController", 129, e.value, later)
+		end
 	elseif e.type == Event.PolyAfterTouch then
-		host_call("SetPolyAt", e.note, e.value, later)
+		if e.channel ~= nil or e.input ~= nil then
+			host_call("SetPolyAt", e.note, e.value, later, e.channel or 1, e.input or 1)
+		else
+			host_call("SetPolyAt", e.note, e.value, later)
+		end
 	elseif e.type == Event.ProgramChange then
 		local ch = math.max(0, math.min(63, math.floor((e.channel or 1) - 1)))
-		host_call("SetMidi", ch, Event.ProgramChange, math.floor(e.program or e.value or 0), 0)
+		if e.input ~= nil then
+			host_call("SetMidi", ch, Event.ProgramChange, math.floor(e.program or e.value or 0), 0, e.input)
+		else
+			host_call("SetMidi", ch, Event.ProgramChange, math.floor(e.program or e.value or 0), 0)
+		end
 	end
 end
 
@@ -1888,17 +2630,60 @@ decide = function()
 	end
 end
 
+local function post_note_event(e)
+	if e.type == Event.NoteOn then
+		if (e.layer ~= nil and e.layer ~= -1 and e.layer ~= 0) or e.vol ~= nil or e.pan ~= nil or e.tune ~= nil or e.oscIndex ~= nil or e.slice ~= nil or e.duration ~= nil then
+			return playNote(e.note, e.velocity, e.duration or -1, e.layer, e.channel, e.input, e.vol, e.pan, e.tune, e.slice, e.oscIndex)
+		end
+		return host_call("PlayNote", e.note, e.velocity, 0, -1)
+	elseif e.type == Event.NoteOff then
+		host_call("NoteOff", e.id)
+	end
+end
+
 function postEvent(e, delta)
 	if e == hearing then
 		posted, posted_delta = table.copy(e), delta or 0
 		return
 	end
+	-- Per-layer CC 120 (All Sound Off) panic scoping: only kill voices on `e.layer`.
+	if e.type == Event.ControlChange and e.controller == 120 then
+		local target_layer = resolve_layer_index(e.layer)
+		if target_layer ~= nil then
+			local function panic_layer()
+				local doomed = {}
+				for id, li in pairs(voice_layer) do
+					if li == target_layer then
+						table.insert(doomed, id)
+					end
+				end
+				for _, id in ipairs(doomed) do
+					voice_layer[id] = nil
+					host_call("FadeOut", id, 0, 1)
+				end
+			end
+			if delta and delta > 0 then
+				spawn(function()
+					wait(delta)
+					panic_layer()
+				end)
+			else
+				panic_layer()
+			end
+			return
+		end
+	end
 	send(e, delta)
-	if e.type == Event.NoteOn then
-		-- The incoming note was held back; this plays it, ending with it.
-		return host_call("PlayNote", e.note, e.velocity, 0, -1)
-	elseif e.type == Event.NoteOff then
-		host_call("NoteOff", e.id)
+	if e.type == Event.NoteOn or e.type == Event.NoteOff then
+		if delta and delta > 0 then
+			local ev = table.copy(e)
+			spawn(function()
+				wait(delta)
+				post_note_event(ev)
+			end)
+			return nil
+		end
+		return post_note_event(e)
 	end
 end
 
@@ -1907,24 +2692,59 @@ local function millidecibels(gain)
 end
 
 function changeVolume(id, gain, relative, immediate)
-	host_call("ChangeVol", id, millidecibels(gain), relative and 1 or 0)
+	if immediate ~= nil then
+		host_call("ChangeVol", id, millidecibels(gain), relative and 1 or 0, immediate and 1 or 0)
+	else
+		host_call("ChangeVol", id, millidecibels(gain), relative and 1 or 0)
+	end
 end
 
 function changeVolumedB(id, db, relative, immediate)
-	host_call("ChangeVol", id, math.floor(db * 1000), relative and 1 or 0)
+	if immediate ~= nil then
+		host_call("ChangeVol", id, math.floor(db * 1000), relative and 1 or 0, immediate and 1 or 0)
+	else
+		host_call("ChangeVol", id, math.floor(db * 1000), relative and 1 or 0)
+	end
 end
 
 function changeTune(id, semitones, relative, immediate)
-	host_call("ChangeTune", id, math.floor(semitones * 100000), relative and 1 or 0)
+	if immediate ~= nil then
+		host_call("ChangeTune", id, math.floor(semitones * 100000), relative and 1 or 0, immediate and 1 or 0)
+	else
+		host_call("ChangeTune", id, math.floor(semitones * 100000), relative and 1 or 0)
+	end
 end
 
 function changePan(id, pan, relative, immediate)
-	host_call("ChangePan", id, math.floor(pan * 1000), relative and 1 or 0)
+	if immediate ~= nil then
+		host_call("ChangePan", id, math.floor(pan * 1000), relative and 1 or 0, immediate and 1 or 0)
+	else
+		host_call("ChangePan", id, math.floor(pan * 1000), relative and 1 or 0)
+	end
 end
 
 -- killVoice defaults to false (UVI's own prelude): the voice plays on silent.
-function fadeout(id, ms, kill)
+-- Full UVI 4.0.9 signature: fadeout(voiceId, duration, killVoice, reset, layer).
+local function fade_layer_matches(id, layer)
+	local target = resolve_layer_index(layer)
+	if target == nil then
+		return true
+	end
+	local owner = voice_layer[id]
+	return owner == nil or owner == target
+end
+
+function fadeout(id, ms, kill, reset, layer)
+	if not fade_layer_matches(id, layer) then
+		return
+	end
+	if reset then
+		host_call("ChangeVol", id, 0, 0, 1)
+	end
 	host_call("FadeOut", id, math.floor((ms or 0) * 1000), kill and 1 or 0)
+	if kill then
+		voice_layer[id] = nil
+	end
 end
 
 function print(...)
@@ -2109,6 +2929,14 @@ __entries = {
 	[2] = function()
 		local e = event(Event.NoteOff)
 		host_call("IgnoreEvent", e.id)
+		local waiters = waiting_release[e.id]
+		if waiters then
+			waiting_release[e.id] = nil
+			for _, cb in ipairs(waiters) do
+				host_call("StopWait", cb, 0)
+			end
+		end
+		voice_layer[e.id] = nil
 		local handler = onRelease or onEvent
 		if handler then
 			handler(e)
@@ -2119,24 +2947,43 @@ __entries = {
 	-- value stays a boolean (0 is true in Lua), a menu's an index.
 	[4] = function()
 		local w, v = __ui.widgets[__widget], __widget_value
-		if w == nil or rawget(w, "setValue") == nil then
+		if w == nil then
+			__widget_mods = nil
+			return
+		end
+		if w.kind == "Label" and rawget(w, "editable") == true and type(__widget_text) == "string" then
+			rawset(w, "text", __widget_text)
+			__widget_text = nil
+			if type(rawget(w, "changed")) == "function" then
+				w:changed()
+			end
+			__widget_mods = nil
+			return
+		end
+		if rawget(w, "setValue") == nil then
+			__widget_mods = nil
 			return
 		end
 		if w.kind == "Table" then
 			-- A table moves one cell; a move that names none changes nothing.
 			local index = __widget_cell
-			if index == nil then return end
+			if index == nil then
+				__widget_mods = nil
+				return
+			end
 			if w.integer then v = math.floor(v + 0.5) end
+			-- `w:setValue(index, v)` already invokes `run_changed(w, index)` once.
 			w:setValue(index, v)
-			if type(rawget(w, "changed")) == "function" then w:changed(index) end
+			__widget_mods = nil
 			return
 		end
 		if type(w.value) == "boolean" then
 			v = v ~= 0
-		elseif w.kind == "Menu" or rawget(w, "integer") == true then
+		elseif w.kind == "Menu" or w.kind == "ParamMenu" or rawget(w, "integer") == true then
 			v = math.floor(v + 0.5)
 		end
 		w:setValue(v, __FORCE)
+		__widget_mods = nil
 	end,
 	-- Polyphonic aftertouch on key `PolyAtNum`, or a note's own pressure.
 	[6] = function()
@@ -2155,13 +3002,33 @@ __entries = {
 	end,
 	[3] = function()
 		local cc = host_call("CcNum")
-		-- Pitch bend and channel pressure come as controllers 128 and 129.
+		-- Pitch bend, channel pressure, and virtual program change come as controllers 128..130.
 		if cc == 128 then
 			hear(onPitchBend or onEvent, { type = Event.PitchBend, bend = host_call("Cc", 128) / 8192, channel = 1, input = 1 })
 		elseif cc == 129 then
 			hear(onAfterTouch or onEvent, { type = Event.AfterTouch, value = host_call("Cc", 129), channel = 1, input = 1 })
+		elseif cc == 130 then
+			local prog = host_call("Cc", 130) or 0
+			hear(onProgramChange or onEvent, { type = Event.ProgramChange, program = prog, value = prog, channel = 1, input = 1 })
 		else
 			hear(onController or onEvent, { type = Event.ControlChange, controller = cc, value = host_call("Cc", cc), channel = 1, input = 1 })
+		end
+	end,
+	-- Engine `midi_in` (entry 7): dispatches 0xC0 Program Change to `onProgramChange` / `onEvent`.
+	[7] = function()
+		local cmd = host_call("GetEventPar", 0, 12)
+		if cmd == Event.ProgramChange then
+			local ch_across = host_call("GetEventPar", 0, 11) or 0
+			local prog = host_call("GetEventPar", 0, 13) or 0
+			local inp = math.floor(ch_across / 16) + 1
+			local ch = (ch_across % 16) + 1
+			hear(onProgramChange or onEvent, {
+				type = Event.ProgramChange,
+				program = prog,
+				value = prog,
+				channel = ch,
+				input = inp,
+			})
 		end
 	end,
 }
@@ -2176,26 +3043,51 @@ function table.copy(t)
 	return out
 end
 
-function controlChange(cc, value, _channel, _input)
-	host_call("SetController", cc, value)
+function controlChange(cc, value, channel, input)
+	if channel ~= nil or input ~= nil then
+		host_call("SetController", cc, value, 0, channel or 1, input or 1)
+	else
+		host_call("SetController", cc, value)
+	end
 end
 
-function pitchBend(value, _channel, _input)
-	host_call("SetController", 128, math.floor((value or 0) * 8192 + 0.5))
+function pitchBend(value, channel, input)
+	local scaled = math.floor((value or 0) * 8192 + 0.5)
+	if channel ~= nil or input ~= nil then
+		host_call("SetController", 128, scaled, 0, channel or 1, input or 1)
+	else
+		host_call("SetController", 128, scaled)
+	end
 end
 
-function afterTouch(value, _channel, _input)
-	host_call("SetController", 129, math.floor(tonumber(value) or 0))
+function afterTouch(value, channel, input)
+	local v = math.floor(tonumber(value) or 0)
+	if channel ~= nil or input ~= nil then
+		host_call("SetController", 129, v, 0, channel or 1, input or 1)
+	else
+		host_call("SetController", 129, v)
+	end
 end
 
-function polyAfterTouch(note, value, _channel, _input)
-	host_call("SetPolyAt", math.floor(tonumber(note) or 0), math.floor(tonumber(value) or 0))
+-- UVI 4.0.9 signature: polyAfterTouch(value, note, channel, input).
+function polyAfterTouch(value, note, channel, input)
+	local v = math.floor(tonumber(value) or 0)
+	local k = math.floor(tonumber(note) or 0)
+	if channel ~= nil or input ~= nil then
+		host_call("SetPolyAt", k, v, 0, channel or 1, input or 1)
+	else
+		host_call("SetPolyAt", k, v)
+	end
 end
 
-function programChange(program, channel, _input)
+function programChange(program, channel, input)
 	local ch = math.max(0, math.min(63, math.floor((tonumber(channel) or 1) - 1)))
 	local prog = math.floor(tonumber(program) or 0)
-	host_call("SetMidi", ch, Event.ProgramChange, prog, 0)
+	if input ~= nil then
+		host_call("SetMidi", ch, Event.ProgramChange, prog, 0, input)
+	else
+		host_call("SetMidi", ch, Event.ProgramChange, prog, 0)
+	end
 end
 
 __midi_flags = { data_entry_as_cc = false, nrpn_as_cc = false, rpn_as_cc = false }
@@ -2353,28 +3245,72 @@ SampledReverb = {
 	loadImpulse = loadImpulse,
 }
 
-function fadein(id, ms)
+-- Full UVI 4.0.9 signature: fadein(voiceId, duration, reset, layer).
+function fadein(id, ms, reset, layer)
+	if not fade_layer_matches(id, layer) then
+		return
+	end
+	if reset then
+		host_call("ChangeVol", id, 0, 0, 1)
+	end
 	host_call("FadeIn", id, math.floor((ms or 0) * 1000))
 end
 
--- UVI's fade gain sits on top of changeVolume (its embedded api: `fade`
--- ramps from the current fade value, `fade2` from `from`; the fifth
--- argument is a layer, not a kill). A note not yet started fades in from
--- silence, as `fade2(playNote{...}, 0, 1, ms)` asks.
--- ponytail: the engine fades to full or to silence; a target between
--- holds full, and a started voice's `from` is where it is. Every flagship
--- call is (new note, 0, 1|0, ms).
-function fade(id, to, ms)
-	local micros = math.floor(math.max(0, ms or 0) * 1000)
-	if (to or 0) <= 0 then
+-- UVI's fade gain uses native engine sample-accurate fades (zero 2 ms stepped
+-- Lua polling zipper noise and zero per-voice table leaks).
+local function fade_mdb(g)
+	if g <= 0 then
+		return -100000
+	end
+	return math.floor(20000 * math.log10(g) + 0.5)
+end
+
+local function start_fade(id, from, to, ms, reset, layer)
+	if not fade_layer_matches(id, layer) then
+		return
+	end
+	local target = math.max(0, math.min(1, tonumber(to) or 0))
+	local start = from ~= nil and math.max(0, math.min(1, tonumber(from) or 0)) or nil
+	local dur = math.max(0, tonumber(ms) or 0)
+	local micros = math.floor(dur * 1000)
+	if reset then
+		host_call("ChangeVol", id, 0, 0, 1)
+	end
+	if target <= 0 then
 		host_call("FadeOut", id, micros, 0)
-	else
+		return
+	end
+	if target >= 1 then
+		if start ~= nil and start > 0 and start < 1 then
+			host_call("ChangeVol", id, 0, 0, dur <= 0 and 1 or 0)
+		end
 		host_call("FadeIn", id, micros)
+		return
+	end
+	-- Intermediate target (0 < target < 1): set voice target gain cleanly and use
+	-- native engine FadeIn when ramping up from silence.
+	local target_mdb = fade_mdb(target)
+	if start ~= nil and start <= 0 then
+		host_call("ChangeVol", id, target_mdb, 0, 1)
+		host_call("FadeIn", id, micros)
+	else
+		host_call("ChangeVol", id, target_mdb, 0, dur <= 0 and 1 or 0)
 	end
 end
 
-function fade2(id, from, to, ms)
-	fade(id, to, ms)
+-- UVI 4.0.9 signature: fade(voiceId, targetValue, duration, layer)
+-- (also accepts optional reset before layer if 5 args are supplied).
+function fade(id, to, ms, a4, a5)
+	if a5 ~= nil then
+		start_fade(id, nil, to, ms, a4, a5)
+	else
+		start_fade(id, nil, to, ms, false, a4)
+	end
+end
+
+-- UVI 4.0.9 signature: fade2(voiceId, startValue, targetValue, duration, layer)
+function fade2(id, from, to, ms, layer)
+	start_fade(id, from, to, ms, false, layer)
 end
 
 -- class 'Name' or class 'Name' (Base): luabind-style classes. Calling the
@@ -2459,6 +3395,13 @@ local function bank_path(path)
 	return table.concat(parts, "/")
 end
 
+do
+	local found, dir = pcall(require, "__dir")
+	if found and type(dir) == "string" and dir ~= "" then
+		__ui.script_dir = dir
+	end
+end
+
 -- Script presets saved this session (saveState/saveData), by bank path.
 -- Each also goes out to the host (`__take_file`, read with the project's
 -- state), which writes it under KONTRA's saves for this instrument; the
@@ -2514,8 +3457,22 @@ function saveTextData(text, path, done)
 	return task
 end
 
-function createMidiFile()
-	return MidiSequence()
+-- UVI 4.0.9 signature: createMidiFile(maxNumTracks, maxNumEvents, callback).
+function createMidiFile(maxNumTracks, maxNumEvents, callback)
+	if type(maxNumTracks) == "function" then
+		callback, maxNumTracks, maxNumEvents = maxNumTracks, nil, nil
+	elseif type(maxNumEvents) == "function" then
+		callback, maxNumEvents = maxNumEvents, nil
+	end
+	local seq = MidiSequence()
+	seq.maxNumTracks = tonumber(maxNumTracks)
+	seq.maxNumEvents = tonumber(maxNumEvents)
+	if type(callback) == "function" then
+		local task = make_task(AsyncMidiFileLoadTask, { success = true, midi = seq })
+		callback(task)
+		return task
+	end
+	return seq
 end
 
 function saveMidi(seq, path, done)
@@ -2626,7 +3583,26 @@ function unpurge(target, done)
 	return task
 end
 
-function setPlaybackOptions(oscillator, options, done)
+-- UVI 4.0.9 signature: setPlaybackOptions(oscillator, start, end_, loopType, loopStart, loopEnd, playForward, callback)
+-- Also supports backwards-compatible table form: setPlaybackOptions(oscillator, options_table, done).
+function setPlaybackOptions(oscillator, start, end_, loopType, loopStart, loopEnd, playForward, callback)
+	local options, done
+	if type(start) == "table" then
+		options = start
+		done = end_
+	else
+		options = {}
+		if start ~= nil then options.SampleStart = start end
+		if end_ ~= nil then options.SampleEnd = end_ end
+		if loopType ~= nil then options.LoopMode = loopType end
+		if loopStart ~= nil then options.LoopStart = loopStart end
+		if loopEnd ~= nil then options.LoopEnd = loopEnd end
+		if playForward ~= nil then
+			local forward = playForward == true or (type(playForward) == "number" and playForward ~= 0)
+			options.Reverse = not forward
+		end
+		done = callback
+	end
 	if type(oscillator) == "userdata" and type(options) == "table" then
 		local f = fields_of(oscillator)
 		local p = f.params
@@ -2640,16 +3616,16 @@ function setPlaybackOptions(oscillator, options, done)
 			local g = parent and fields_of(parent).group
 			if type(g) == "number" then
 				local slot = (f.index or 1) - 1
-				local start = tonumber(options.SampleStart or options.StartOffset or options.start)
-				local loop_start = tonumber(options.LoopStart or options.loopStart)
-				local loop_end = tonumber(options.LoopEnd or options.loopEnd)
-				local loop_mode = tonumber(options.LoopMode or options.loopMode)
+				local s_start = tonumber(options.SampleStart or options.StartOffset or options.start)
+				local l_start = tonumber(options.LoopStart or options.loopStart)
+				local l_end = tonumber(options.LoopEnd or options.loopEnd)
+				local l_mode = tonumber(options.LoopMode or options.loopMode)
 				local reverse = options.Reverse
 				if reverse == nil then
 					reverse = options.reverse
 				end
 				f.loadingStatus = (f.loadingStatus or 0) + 1
-				local id = __runtime_playback_opts(g, slot, start, loop_start, loop_end, loop_mode, reverse)
+				local id = __runtime_playback_opts(g, slot, s_start, l_start, l_end, l_mode, reverse)
 				if id and id > 0 then
 					return register_swap(id, oscillator, "playback", done)
 				end
@@ -2681,7 +3657,7 @@ local function land(file, done, pace, task)
 		local ok, err = true, nil
 		if text ~= nil and w.kind == "Table" and w.persistent ~= false then
 			for i, v in ipairs(cells(text)) do
-				w:setValue(i, v)
+				w:setValue(i, v, false)
 			end
 			ok, err = pcall(run_changed, w)
 		elseif text ~= nil and w.persistent ~= false then
@@ -2874,11 +3850,137 @@ function resetKeyColour(key)
 	end
 end
 
+local key_pressed_supported = false
 function setKeyPressed(key, pressed)
 	local k = tonumber(key)
 	if not k then return end
 	k = math.floor(k)
 	if k < 0 or k > 127 then return end
+	if not key_pressed_supported and Action.SetKeyPressedSupport then
+		key_pressed_supported = true
+		host_call("SetKeyPressedSupport", 1)
+	end
 	local on = pressed == true or (type(pressed) == "number" and pressed ~= 0)
 	host_call("SetKeyPressed", k, on and 1 or 0)
+end
+
+-- External host/editor sync: updates `el.params` and triggers `__watch` without
+-- echoing back into `host_call`.
+local function each_el(e, f)
+	if not e then return end
+	f(e)
+	local fields = fields_of(e)
+	for _, key in ipairs(containers) do
+		for _, child in ipairs(fields[key] or EMPTY) do
+			each_el(child, f)
+		end
+	end
+end
+
+local function notify_param(el, name, val)
+	local was = el.params[name]
+	el.params[name] = val
+	if was ~= val and __watch then
+		__watch(el, name)
+	end
+end
+
+local GROUP_SYNC_NAMES = { [0] = "Gain", [1] = "Pan", [2] = "Tune", [3] = "Mute" }
+local BUS_SYNC_NAMES = { [0] = "Gain", [1] = "Pan", [2] = "Mute" }
+local ENV_SYNC_NAMES = {
+	[0] = { "AttackTime", "Attack" },
+	[1] = { "HoldTime", "Hold" },
+	[2] = { "DecayTime", "Decay" },
+	[3] = { "SustainLevel", "Sustain" },
+	[4] = { "ReleaseTime", "Release" },
+}
+local LFO_SYNC_NAMES = { [0] = "WaveFormType", [1] = "Freq", [2] = "DelayTime", [3] = "Phase" }
+
+function __sync_external(tag, a, b, c, d, val)
+	if not Program then return end
+	if tag == 0 then
+		local name = GROUP_SYNC_NAMES[b]
+		if not name then return end
+		local v = b == 3 and (val ~= 0) or val
+		each_el(Program, function(el)
+			local f = fields_of(el)
+			if type(f.group) == "number" and f.group == a then
+				notify_param(el, name, v)
+			end
+		end)
+	elseif tag == 1 then
+		local name = BUS_SYNC_NAMES[b]
+		if not name then return end
+		local v = b == 2 and (val ~= 0) or val
+		each_el(Program, function(el)
+			local f = fields_of(el)
+			if type(f.bus) == "number" and f.bus == a then
+				notify_param(el, name, v)
+			end
+		end)
+	elseif tag == 2 then
+		local v = val ~= 0
+		each_el(Program, function(el)
+			local fx = fields_of(el).fx
+			if fx and fx[1] == a and fx[2] == b and fx[3] == c then
+				notify_param(el, "Bypass", v)
+			end
+		end)
+	elseif tag == 3 then
+		each_el(Program, function(el)
+			local f = fields_of(el)
+			local fx = f.fx
+			if fx and fx[1] == a and fx[2] == b and fx[3] == c then
+				local matched = false
+				for pname, entry in pairs(f.knobs or EMPTY) do
+					if entry == d then
+						notify_param(el, pname, val)
+						matched = true
+					end
+				end
+				if not matched and d == 0 and el.params.Volume ~= nil then
+					notify_param(el, "Volume", val)
+				end
+			end
+		end)
+	elseif tag == 4 then
+		local names = ENV_SYNC_NAMES[b]
+		if not names then return end
+		each_el(Program, function(el)
+			local f = fields_of(el)
+			local env = f.env
+			if env and env[1] == a and (env[2] == nil or env[2] == 0) then
+				for _, pname in ipairs(names) do
+					if el.params[pname] ~= nil or pname == names[1] then
+						notify_param(el, pname, val)
+					end
+				end
+			end
+		end)
+	elseif tag == 5 then
+		local name = LFO_SYNC_NAMES[c]
+		if not name then return end
+		each_el(Program, function(el)
+			local f = fields_of(el)
+			local lfo = f.lfo
+			if lfo and lfo[1] == a and lfo[2] == b then
+				notify_param(el, name, val)
+			end
+		end)
+	elseif tag == 6 then
+		each_el(Program, function(el)
+			local f = fields_of(el)
+			for _, list in pairs(f.modulations or EMPTY) do
+				for _, conn in ipairs(list) do
+					if conn[4] == b then
+						if c ~= 0 then
+							conn[6] = val ~= 0
+						else
+							conn[3] = val
+						end
+					end
+				end
+			end
+		end)
+	end
 end

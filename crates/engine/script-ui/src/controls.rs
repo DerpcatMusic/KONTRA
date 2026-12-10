@@ -20,6 +20,7 @@ pub struct Controls {
     pub look: LookPars,
     pub key_pars: [i32; 3],
     pub kinds: Vec<u8>,
+    pub declared_grid: Vec<[i32; 2]>,
     pub shape_pars: [i32; 3],
     pub laws: Vec<ParLaw>,
     pub names: Vec<Box<str>>,
@@ -67,13 +68,30 @@ impl Controls {
 
     fn unset(&self, n: usize, par: i32) -> i32 {
         let kind = self.kinds.get(n).copied().unwrap_or(0);
+        let grid = self.declared_grid.get(n).copied().unwrap_or([0, 0]);
+        if kind != 0 {
+            if par == self.look.grid_width && grid[0] > 0 {
+                return grid[0];
+            }
+            if par == self.look.grid_height && grid[1] > 0 {
+                return grid[1];
+            }
+        }
         match self
             .shape_pars
             .iter()
             .position(|&p| p == par && p != i32::MIN)
         {
             Some(0) => i32::from(kind),
-            Some(at) if kind != 0 => DEFAULT_SIZE.get(at - 1).copied().unwrap_or(0),
+            Some(at) if kind != 0 => {
+                let axis = at - 1;
+                let cells = grid.get(axis).copied().unwrap_or(0);
+                if cells > 1 {
+                    cells.saturating_mul(if axis == 0 { 92 } else { 21 })
+                } else {
+                    DEFAULT_SIZE.get(axis).copied().unwrap_or(0)
+                }
+            }
             _ => self.law(n, par).map_or(0, |l| l.unset),
         }
     }
@@ -235,6 +253,66 @@ impl Store {
             .unwrap_or_else(|| c.unset(n, par))
     }
 
+    /// `set_control_par_real` (`at = None`) / `set_control_par_real_arr` (`at = Some(index)`).
+    pub(crate) fn set_control_par_real_at(
+        &mut self,
+        slot: u8,
+        n: Option<usize>,
+        par: i32,
+        value: f64,
+        at: Option<i32>,
+    ) {
+        if let Some(index) = at
+            && index < 0
+        {
+            return;
+        }
+        let Some(n) = n else {
+            return;
+        };
+        let Some(pars) = crate::cell_mut(&mut self.real_pars, slot, n) else {
+            return;
+        };
+        let idx_key = at.unwrap_or(-1);
+        let changed = match pars.iter_mut().find(|(p, i, _)| *p == par && *i == idx_key) {
+            Some(entry) => {
+                let diff = entry.2.to_bits() != value.to_bits();
+                entry.2 = value;
+                diff
+            }
+            None => {
+                pars.push((par, idx_key, value));
+                true
+            }
+        };
+        if changed {
+            self.touch(slot, n);
+        }
+    }
+
+    /// `get_control_par_real` (`at = None`) / `get_control_par_real_arr` (`at = Some(index)`).
+    #[must_use]
+    pub(crate) fn control_par_real_at(
+        &self,
+        slot: u8,
+        n: Option<usize>,
+        par: i32,
+        at: Option<i32>,
+    ) -> f64 {
+        if let Some(index) = at
+            && index < 0
+        {
+            return 0.0;
+        }
+        let Some(n) = n else {
+            return 0.0;
+        };
+        let idx_key = at.unwrap_or(-1);
+        crate::cell(&self.real_pars, slot, n)
+            .and_then(|pars| pars.iter().find(|(p, i, _)| *p == par && *i == idx_key))
+            .map_or(0.0, |&(_, _, v)| v)
+    }
+
     pub fn set_control_par(
         &mut self,
         c: &Controls,
@@ -278,17 +356,29 @@ impl Store {
                     let px = c.shape_pars.get(at).copied().unwrap_or(i32::MIN);
                     let value = value.max(1);
                     self.keep(slot, n, par, value);
-                    self.keep(slot, n, px, value.saturating_mul(pitch));
-                } else if let Some(&(_, pos, pitch)) =
-                    [(look.grid_x, look.pos_x, 92), (look.grid_y, look.pos_y, 21)]
-                        .iter()
-                        .find(|g| g.0 == par)
+                    if px != i32::MIN {
+                        self.keep(slot, n, px, value.saturating_mul(pitch));
+                    }
+                } else if let Some(&(_, pos, px_flag, pitch)) = [
+                    (look.grid_x, look.pos_x, look.pos_x_px, 92),
+                    (look.grid_y, look.pos_y, look.pos_y_px, 21),
+                ]
+                .iter()
+                .find(|g| g.0 == par)
                 {
                     let cell = value.max(1);
                     self.keep(slot, n, par, cell);
                     self.keep(slot, n, pos, grid_pos(cell, pitch));
+                    if px_flag != 0 {
+                        self.keep(slot, n, px_flag, 0);
+                    }
                 } else {
                     self.keep(slot, n, par, value);
+                    if par == look.pos_x && look.pos_x_px != 0 {
+                        self.keep(slot, n, look.pos_x_px, 1);
+                    } else if par == look.pos_y && look.pos_y_px != 0 {
+                        self.keep(slot, n, look.pos_y_px, 1);
+                    }
                 }
             }
             None => {}
@@ -370,6 +460,28 @@ impl Store {
             }
             return Some(value);
         }
+        match call.action {
+            Action::GetControlPar => {
+                return Some(HostValue::Int(self.control_par(c, slot, call.cells, id, a)));
+            }
+            Action::GetControlParArr => {
+                return Some(HostValue::Int(self.control_par_at(
+                    c,
+                    slot,
+                    call.cells,
+                    (id, a, b),
+                )));
+            }
+            Action::SetControlPar => {
+                self.set_control_par(c, slot, call.cells, id, a, b);
+                return Some(HostValue::Nothing);
+            }
+            Action::SetControlParArr => {
+                self.set_control_par_at(c, slot, call.cells, (id, a, b, int(3)));
+                return Some(HostValue::Nothing);
+            }
+            _ => {}
+        }
         let table = |index: i32| (index >= 0).then(|| WF_TABLE.wrapping_add(index));
         if call.action == Action::GetUiWfProperty {
             let held =
@@ -403,6 +515,12 @@ impl Store {
                     ] {
                         self.keep(slot, n, par, value);
                     }
+                    if look.pos_x_px != 0 {
+                        self.keep(slot, n, look.pos_x_px, 0);
+                    }
+                    if look.pos_y_px != 0 {
+                        self.keep(slot, n, look.pos_y_px, 0);
+                    }
                 }
             }
             return Some(HostValue::Nothing);
@@ -416,6 +534,7 @@ impl Store {
             Action::AttachLevelMeter => &[
                 (look.meter, int(3)),
                 (look.meter_group, int(1)),
+                (METER_SLOT_PAR, b),
                 (look.meter_generic, int(4)),
             ],
             Action::AttachZone => &[(look.wf_zone, a), (look.wf_flags, b)],
@@ -442,11 +561,33 @@ impl Store {
         }
         Some(HostValue::Nothing)
     }
+
+    /// Returns `(group, fx_slot, meter_type, generic)` for an attached `ui_level_meter`.
+    #[must_use]
+    pub fn meter_binding(
+        &self,
+        slot: u8,
+        n: usize,
+        look: &LookPars,
+    ) -> Option<(i32, i32, i32, i32)> {
+        let kind = self.stored_par(slot, n, look.meter)?;
+        let group = self.stored_par(slot, n, look.meter_group).unwrap_or(-1);
+        let fx_slot = self.stored_par(slot, n, METER_SLOT_PAR).unwrap_or(0);
+        let generic = self.stored_par(slot, n, look.meter_generic).unwrap_or(-1);
+        Some((group, fx_slot, kind, generic))
+    }
+
+    /// Returns the attached `zone_id` for a `ui_waveform` / `ui_wavetable` control.
+    #[must_use]
+    pub fn zone_binding(&self, slot: u8, n: usize, look: &LookPars) -> Option<i32> {
+        self.stored_par(slot, n, look.wf_zone)
+    }
 }
 
 const XY: u8 = 13;
 const HIDE_WHOLE_CONTROL: i32 = 16;
 const WF_TABLE: i32 = -0x4000_0000;
+const METER_SLOT_PAR: i32 = 0x4D45_5453;
 
 fn apply_write_law(law: Option<&ParLaw>, value: i32) -> Option<i32> {
     Some(match law.map(|l| l.write) {

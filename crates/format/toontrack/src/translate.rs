@@ -33,7 +33,7 @@ use kontra_ir as ir;
 
 use crate::bank::{Bank, Head, Take};
 use crate::chokes;
-use crate::config::{Channel, PadLaws, Route, Send, Usage};
+use crate::config::{Channel, PadLaws, Route, Send, SendTap, Usage};
 use crate::fx;
 use crate::kit::{Kit, KitPad};
 use crate::laws;
@@ -87,6 +87,67 @@ impl Sound {
 /// Reads a take's head: (bank index, take).
 pub type HeadReader<'h> = dyn FnMut(usize, &Take) -> io::Result<Head> + 'h;
 
+/// The velocities one kept take plays (`None`: none).
+type TakeRange = Option<RangeInclusive<u8>>;
+
+/// Default voice-steal fade time in seconds when `polytime` is unset or `<= 0`
+/// (`[ref]`: `0 -> 0.0002` s).
+const DEFAULT_POLYTIME_S: f64 = 0.0002;
+
+/// Where a bank mic's voices route.
+#[derive(Clone, Copy, Debug)]
+enum MicBus {
+    /// Single bus (mono mic or collapsed stereo pair), with an optional shadow
+    /// bleed bus when second-bank sends differ from first-bank sends.
+    Single { close: usize, bleed: Option<usize> },
+    /// Dual mono buses when a stereo pair's right half has independent FX,
+    /// route, or sends.
+    Dual {
+        left_close: usize,
+        left_bleed: Option<usize>,
+        right_close: usize,
+        right_bleed: Option<usize>,
+    },
+}
+
+type MicTarget = (usize, &'static str, Option<[[f32; 2]; 2]>);
+
+impl MicBus {
+    fn targets(self, close_voice: bool) -> [Option<MicTarget>; 2] {
+        match self {
+            Self::Single { close, bleed } => {
+                let bus = if close_voice {
+                    close
+                } else {
+                    bleed.unwrap_or(close)
+                };
+                [Some((bus, "", None)), None]
+            }
+            Self::Dual {
+                left_close,
+                left_bleed,
+                right_close,
+                right_bleed,
+            } => {
+                let bl = if close_voice {
+                    left_close
+                } else {
+                    left_bleed.unwrap_or(left_close)
+                };
+                let br = if close_voice {
+                    right_close
+                } else {
+                    right_bleed.unwrap_or(right_close)
+                };
+                [
+                    Some((bl, "", Some([[1.0, 0.0], [1.0, 0.0]]))),
+                    Some((br, "R", Some([[0.0, 1.0], [0.0, 1.0]]))),
+                ]
+            }
+        }
+    }
+}
+
 struct Builder<'a, 'h> {
     kit: &'a Kit,
     sound: &'a Sound,
@@ -95,9 +156,11 @@ struct Builder<'a, 'h> {
     inst: ir::Instrument,
     mics: Vec<String>,
     samples: BTreeMap<(usize, u64), usize>,
-    bus_of: BTreeMap<String, usize>,
+    bus_of: BTreeMap<String, MicBus>,
     chokes: chokes::Chokes,
+    pad_voice_groups: BTreeMap<String, usize>,
     release_groups: BTreeMap<String, u32>,
+    pending_sidechains: Vec<(usize, usize, String, String)>,
     next_zone: u32,
 }
 
@@ -109,6 +172,8 @@ pub fn translate<'h>(
     notes: &'h mut Notes,
 ) -> ir::Instrument {
     let pads: BTreeSet<String> = kit.pads.iter().map(|p| p.name.clone()).collect();
+    let chokes = chokes::build(&kit.groups, &pads);
+    let pad_voice_groups = chokes.of_pad.clone();
     let mut b = Builder {
         kit,
         sound,
@@ -121,8 +186,10 @@ pub fn translate<'h>(
         mics: Vec::new(),
         samples: BTreeMap::new(),
         bus_of: BTreeMap::new(),
-        chokes: chokes::build(&kit.groups, &pads),
+        chokes,
+        pad_voice_groups,
         release_groups: BTreeMap::new(),
+        pending_sidechains: Vec::new(),
         next_zone: 0,
     };
     b.report_kit();
@@ -130,7 +197,7 @@ pub fn translate<'h>(
     b.buses();
     b.inst.voice_groups.clone_from(&b.chokes.voice_groups);
     for pad in &kit.pads {
-        if pad.hit.is_some() && pad.laws.nosound != Some(true) {
+        if pad.hit.is_some() && pad.laws.nosound != Some(true) && pad.laws.dummy != Some(true) {
             b.pad(pad, pad, &pad.notes, None);
         }
     }
@@ -156,16 +223,6 @@ impl<'a> Builder<'a, '_> {
                 ir::Impact::Latent,
                 "unknown config key",
                 format!("{context}: {key} (line {line})"),
-            );
-        }
-        if self.chokes.extra_pairs > 0 {
-            self.notes.add(
-                ir::Impact::Audible,
-                "choke graph approximated",
-                format!(
-                    "{} pad pairs choke that the library leaves ringing",
-                    self.chokes.extra_pairs
-                ),
             );
         }
     }
@@ -198,10 +255,13 @@ impl<'a> Builder<'a, '_> {
             phasereverse: false,
             mute: false,
             solo: false,
+            soloout: false,
             nobleed: mic.nobleed,
             leakvol: 1.0,
             xtrafade: 0.0,
             route: None,
+            track: None,
+            sidechain: None,
             effects: Vec::new(),
             sends: Vec::new(),
             other: Vec::new(),
@@ -209,82 +269,306 @@ impl<'a> Builder<'a, '_> {
     }
 
     fn buses(&mut self) {
-        let mut feeds: Vec<(usize, Channel)> = Vec::new();
+        let defined_pairs: BTreeSet<u32> = self
+            .kit
+            .mixer
+            .busses
+            .iter()
+            .filter_map(|(i, _)| (*i % 2 == 0).then_some(*i / 2))
+            .collect();
+        // (bus_index, channel, second_bank_sends, is_stereo_pair)
+        let mut feeds: Vec<(usize, Channel, bool, bool)> = Vec::new();
         for name in self.mics.clone() {
             let left = self.channel(&name);
             let right = self.channel(&format!("{name}R"));
-            let mut bus = ir::Bus::new(name.clone());
-            if let Some(l) = &left {
-                self.strip(&mut bus, l, right.as_ref());
-                feeds.push((self.inst.buses.len(), l.clone()));
+            if let (Some(l), Some(r)) = (&left, &right)
+                && right_differs(l, r)
+            {
+                let left_close = self.inst.buses.len();
+                let mut bus_l = ir::Bus::new(name.clone());
+                self.strip(&mut bus_l, l, None, Some(left_close));
+                self.inst.buses.push(bus_l);
+                feeds.push((left_close, l.clone(), false, false));
+
+                let left_bleed = if !bleed_sends_match(l, &defined_pairs) {
+                    let idx = self.inst.buses.len();
+                    let mut b = ir::Bus::new(format!("{name} (Bleed)"));
+                    self.strip(&mut b, l, None, Some(idx));
+                    self.inst.buses.push(b);
+                    feeds.push((idx, l.clone(), true, false));
+                    Some(idx)
+                } else {
+                    None
+                };
+
+                let right_name = format!("{name}R");
+                let right_close = self.inst.buses.len();
+                let mut bus_r = ir::Bus::new(right_name.clone());
+                self.strip(&mut bus_r, r, None, Some(right_close));
+                self.inst.buses.push(bus_r);
+                feeds.push((right_close, r.clone(), false, false));
+
+                let right_bleed = if !bleed_sends_match(r, &defined_pairs) {
+                    let idx = self.inst.buses.len();
+                    let mut b = ir::Bus::new(format!("{right_name} (Bleed)"));
+                    self.strip(&mut b, r, None, Some(idx));
+                    self.inst.buses.push(b);
+                    feeds.push((idx, r.clone(), true, false));
+                    Some(idx)
+                } else {
+                    None
+                };
+
+                self.bus_of.insert(
+                    name,
+                    MicBus::Dual {
+                        left_close,
+                        left_bleed,
+                        right_close,
+                        right_bleed,
+                    },
+                );
+            } else {
+                let close = self.inst.buses.len();
+                let mut bus = ir::Bus::new(name.clone());
+                let is_stereo = right.is_some();
+                let bleed = if let Some(l) = &left {
+                    self.strip(&mut bus, l, right.as_ref(), Some(close));
+                    feeds.push((close, l.clone(), false, is_stereo));
+                    self.inst.buses.push(bus);
+                    if !bleed_sends_match(l, &defined_pairs) {
+                        let idx = self.inst.buses.len();
+                        let mut b = ir::Bus::new(format!("{name} (Bleed)"));
+                        self.strip(&mut b, l, right.as_ref(), Some(idx));
+                        self.inst.buses.push(b);
+                        feeds.push((idx, l.clone(), true, is_stereo));
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                } else {
+                    self.inst.buses.push(bus);
+                    None
+                };
+                self.bus_of.insert(name, MicBus::Single { close, bleed });
             }
-            self.bus_of.insert(name, self.inst.buses.len());
-            self.inst.buses.push(bus);
         }
         self.sd_busses(&feeds);
+        self.resolve_sidechains();
     }
 
-    /// A channel's level, pan, effects and polarity on `bus`; `right` is
-    /// the other half of a stereo pair (its mean level, the balance the two
-    /// pans leave).
-    fn strip(&mut self, bus: &mut ir::Bus, l: &Channel, right: Option<&Channel>) {
-        let (volume, pan) = match right {
-            Some(r) => ((l.volume + r.volume) / 2.0, (l.pan + r.pan) - 1.0),
-            None => (l.volume, l.pan * 2.0 - 1.0),
-        };
-        bus.volume_db = laws::db(volume);
-        bus.pan = pan.clamp(-1.0, 1.0) as f32;
-        bus.muted = l.mute;
-        bus.solo = l.solo;
-        for slot in &l.effects {
-            let Some((effect, note)) = fx::effect(slot) else {
-                continue;
-            };
-            let at = usize::try_from(slot.slot).unwrap_or(usize::MAX).min(63);
-            if bus.inserts.len() <= at {
-                bus.inserts.resize(at + 1, None);
-            }
-            let placeholder = matches!(
-                effect.kind,
-                ir::EffectKind::Other | ir::EffectKind::OtherWet
-            );
-            if let Some(slot) = bus.inserts.get_mut(at) {
-                *slot = Some(effect);
-            }
-            if let Some(note) = note {
-                let impact = if placeholder {
-                    ir::Impact::Audible
-                } else {
-                    ir::Impact::Cosmetic
-                };
+    fn resolve_sidechains(&mut self) {
+        let pending = std::mem::take(&mut self.pending_sidechains);
+        for (dst_bus, insert_idx, ch_name, sc_name) in pending {
+            let src_bus = self
+                .inst
+                .buses
+                .iter()
+                .position(|b| b.name.eq_ignore_ascii_case(&sc_name));
+            let resolved = src_bus.filter(|&src| src < dst_bus).and_then(|src| {
+                let bus = self.inst.buses.get_mut(dst_bus)?;
+                let fx = bus.inserts.get_mut(insert_idx)?.as_mut()?;
+                let src_u16 = u16::try_from(src).ok()?;
+                match &mut fx.kind {
+                    ir::EffectKind::Gate(g) => {
+                        g.sidechain_bus = Some(src_u16);
+                        Some(())
+                    }
+                    ir::EffectKind::Compressor(c) => {
+                        c.sidechain_bus = Some(src_u16);
+                        Some(())
+                    }
+                    ir::EffectKind::MultibandComp(m) => {
+                        m.sidechain_bus = Some(src_u16);
+                        Some(())
+                    }
+                    _ => None,
+                }
+            });
+            if resolved.is_none() {
                 self.notes.add(
-                    impact,
-                    if placeholder {
-                        "mixer effect placeholder"
-                    } else {
-                        "mixer effect approximated"
-                    },
-                    format!("{}: {note}", l.name),
+                    ir::Impact::Audible,
+                    "mixer sidechain not carried",
+                    format!("{ch_name} <- {sc_name}"),
                 );
             }
         }
-        if l.phasereverse {
-            bus.inserts.push(Some(ir::Effect {
-                kind: ir::EffectKind::Invert {
-                    phase: true,
-                    swap: false,
-                },
-                bypass: false,
-                output: 1.0,
-                dry: 0.0,
-            }));
+    }
+
+    /// A channel's level, pan, effects and polarity on `bus`; `right` is
+    /// the other half of a stereo pair. When `right` is present and the pair
+    /// narrows/folds stereo width, has asymmetric L/R gains, or differs in
+    /// mute/polarity, emits an exact 2×2 `ir::EffectKind::Matrix`.
+    fn strip(
+        &mut self,
+        bus: &mut ir::Bus,
+        l: &Channel,
+        right: Option<&Channel>,
+        bus_idx: Option<usize>,
+    ) {
+        if let Some(r) = right {
+            bus.muted = l.mute && r.mute;
+            bus.solo = l.solo || r.solo;
+            bus.solo_safe = l.soloout || r.soloout;
+            let (gl_mag, gr_mag) = if bus.muted {
+                (l.volume, r.volume)
+            } else {
+                (
+                    if l.mute { 0.0 } else { l.volume },
+                    if r.mute { 0.0 } else { r.volume },
+                )
+            };
+            let gl = gl_mag * if l.phasereverse { -1.0 } else { 1.0 };
+            let gr = gr_mag * if r.phasereverse { -1.0 } else { 1.0 };
+            let v_bus = gl.abs().max(gr.abs());
+            bus.volume_db = laws::db(v_bus);
+            bus.pan = 0.0;
+            self.push_effects(bus, l, bus_idx);
+            if v_bus > 0.0 {
+                let sl = (gl / v_bus) as f32;
+                let sr = (gr / v_bus) as f32;
+                let pl = l.pan.clamp(0.0, 1.0) as f32;
+                let pr = r.pan.clamp(0.0, 1.0) as f32;
+                let m = [[sl * (1.0 - pl), sr * (1.0 - pr)], [sl * pl, sr * pr]];
+                let approx = |a: [[f32; 2]; 2], b: [[f32; 2]; 2]| {
+                    (a[0][0] - b[0][0]).abs() < 1e-5
+                        && (a[0][1] - b[0][1]).abs() < 1e-5
+                        && (a[1][0] - b[1][0]).abs() < 1e-5
+                        && (a[1][1] - b[1][1]).abs() < 1e-5
+                };
+                if approx(m, [[1.0, 0.0], [0.0, 1.0]]) {
+                    // Unity stereo pass-through: no utility insert needed.
+                } else if approx(m, [[-1.0, 0.0], [0.0, -1.0]]) {
+                    bus.inserts.push(Some(ir::Effect {
+                        kind: ir::EffectKind::Invert {
+                            phase: true,
+                            swap: false,
+                        },
+                        bypass: false,
+                        output: 1.0,
+                        dry: 0.0,
+                    }));
+                } else {
+                    bus.inserts.push(Some(ir::Effect {
+                        kind: ir::EffectKind::Matrix(m),
+                        bypass: false,
+                        output: 1.0,
+                        dry: 0.0,
+                    }));
+                }
+            }
+            if let Some(sc) = l.sidechain.as_deref().or(r.sidechain.as_deref()) {
+                self.notes.add(
+                    ir::Impact::Audible,
+                    "mixer sidechain not carried",
+                    format!("{} <- {sc}", l.name),
+                );
+            }
+            for o in l.other.iter().chain(&r.other) {
+                self.notes.add(
+                    ir::Impact::Audible,
+                    &format!("mixer {} not carried", o.key()),
+                    &l.name,
+                );
+            }
+        } else {
+            bus.volume_db = laws::db(l.volume);
+            bus.pan = (l.pan * 2.0 - 1.0).clamp(-1.0, 1.0) as f32;
+            bus.muted = l.mute;
+            bus.solo = l.solo;
+            bus.solo_safe = l.soloout;
+            self.push_effects(bus, l, bus_idx);
+            if l.phasereverse {
+                bus.inserts.push(Some(ir::Effect {
+                    kind: ir::EffectKind::Invert {
+                        phase: true,
+                        swap: false,
+                    },
+                    bypass: false,
+                    output: 1.0,
+                    dry: 0.0,
+                }));
+            }
+            if let Some(sc) = &l.sidechain {
+                self.notes.add(
+                    ir::Impact::Audible,
+                    "mixer sidechain not carried",
+                    format!("{} <- {sc}", l.name),
+                );
+            }
+            for o in &l.other {
+                self.notes.add(
+                    ir::Impact::Audible,
+                    &format!("mixer {} not carried", o.key()),
+                    &l.name,
+                );
+            }
         }
-        for o in &l.other {
-            self.notes.add(
-                ir::Impact::Audible,
-                &format!("mixer {} not carried", o.key()),
-                &l.name,
-            );
+    }
+
+    fn push_effects(&mut self, bus: &mut ir::Bus, ch: &Channel, bus_idx: Option<usize>) {
+        let mut sorted: Vec<&crate::config::EffectSlot> = ch.effects.iter().collect();
+        sorted.sort_by_key(|s| s.slot);
+        for slot in sorted {
+            let chain = fx::effect_chain(slot);
+            if chain.is_empty() {
+                continue;
+            }
+            let target = usize::try_from(slot.slot).unwrap_or(usize::MAX).min(63);
+            let start = bus.inserts.len().max(target);
+            bus.inserts.resize(start, None);
+            for (effect, note) in chain {
+                let placeholder = matches!(
+                    effect.kind,
+                    ir::EffectKind::Other | ir::EffectKind::OtherWet
+                );
+                let insert_idx = bus.inserts.len();
+                let supports_sc = matches!(
+                    effect.kind,
+                    ir::EffectKind::Gate(_)
+                        | ir::EffectKind::Compressor(_)
+                        | ir::EffectKind::MultibandComp(_)
+                );
+                bus.inserts.push(Some(effect));
+                if supports_sc && let Some(sc) = &slot.sidechain {
+                    if let Some(dst) = bus_idx {
+                        self.pending_sidechains.push((
+                            dst,
+                            insert_idx,
+                            ch.name.clone(),
+                            sc.clone(),
+                        ));
+                    } else {
+                        self.notes.add(
+                            ir::Impact::Audible,
+                            "mixer sidechain not carried",
+                            format!("{} slot {} <- {sc}", ch.name, slot.slot),
+                        );
+                    }
+                } else if let Some(sc) = &slot.sidechain {
+                    self.notes.add(
+                        ir::Impact::Audible,
+                        "mixer sidechain not carried",
+                        format!("{} slot {} <- {sc}", ch.name, slot.slot),
+                    );
+                }
+                if let Some(note) = note {
+                    let impact = if placeholder {
+                        ir::Impact::Audible
+                    } else {
+                        ir::Impact::Cosmetic
+                    };
+                    self.notes.add(
+                        impact,
+                        if placeholder {
+                            "mixer effect placeholder"
+                        } else {
+                            "mixer effect approximated"
+                        },
+                        format!("{}: {note}", ch.name),
+                    );
+                }
+            }
         }
     }
 
@@ -303,7 +587,7 @@ impl<'a> Builder<'a, '_> {
             return;
         };
         let mut bus = ir::Bus::new("Master");
-        self.strip(&mut bus, &left, half(1).as_ref());
+        self.strip(&mut bus, &left, half(1).as_ref(), None);
         self.inst.main = bus.inserts;
         self.inst.output.volume_db += bus.volume_db;
         self.inst.output.pan = bus.pan;
@@ -320,14 +604,17 @@ impl<'a> Builder<'a, '_> {
     /// `send p`). Each pair a route or send reaches and the preset holds
     /// becomes one bus, after every bus that feeds it (sends only reach
     /// later buses); `feeds` are the mic buses and their channels.
-    fn sd_busses(&mut self, feeds: &[(usize, Channel)]) {
+    fn sd_busses(&mut self, feeds: &[(usize, Channel, bool, bool)]) {
         let busses = &self.kit.mixer.busses;
         let half = |n: u32| busses.iter().find(|(i, _)| *i == n).map(|(_, c)| c.clone());
-        let next = |p: u32| half(2 * p).map(|c| targets(&c)).unwrap_or_default();
-        let roots: BTreeSet<u32> = feeds.iter().flat_map(|(_, c)| targets(c)).collect();
+        let next = |p: u32| half(2 * p).map(|c| targets(&c, false)).unwrap_or_default();
+        let roots: BTreeSet<u32> = feeds
+            .iter()
+            .flat_map(|(_, c, second, _)| targets(c, *second))
+            .collect();
         let order = feed_order(&roots, next);
         let mut made: BTreeMap<u32, usize> = BTreeMap::new();
-        let mut pair_feeds: Vec<(usize, Channel)> = Vec::new();
+        let mut pair_feeds: Vec<(usize, Channel, bool, bool)> = Vec::new();
         for &p in &order.pairs {
             let Some(left) = half(2 * p) else {
                 self.notes.add(
@@ -337,10 +624,19 @@ impl<'a> Builder<'a, '_> {
                 );
                 continue;
             };
+            let right = half(2 * p + 1);
+            if right.as_ref().is_some_and(|r| right_differs(&left, r)) {
+                self.notes.add(
+                    ir::Impact::Audible,
+                    "stereo bus right-half independent FX/route/sends not carried",
+                    format!("Bus {}", p + 1),
+                );
+            }
+            let bus_idx = self.inst.buses.len();
             let mut bus = ir::Bus::new(format!("Bus {}", p + 1));
-            self.strip(&mut bus, &left, half(2 * p + 1).as_ref());
-            pair_feeds.push((self.inst.buses.len(), left));
-            made.insert(p, self.inst.buses.len());
+            self.strip(&mut bus, &left, right.as_ref(), Some(bus_idx));
+            pair_feeds.push((bus_idx, left, false, right.is_some()));
+            made.insert(p, bus_idx);
             self.inst.buses.push(bus);
         }
         for p in order.loops {
@@ -350,31 +646,25 @@ impl<'a> Builder<'a, '_> {
                 format!("bus {} feeds a bus that feeds it", p + 1),
             );
         }
-        let mut bleed: Vec<String> = Vec::new();
-        for (from, ch) in feeds.iter().chain(&pair_feeds) {
-            self.route(*from, ch, &made);
-            if !bleed_sends_match(ch) {
-                bleed.push(ch.name.clone());
-            }
-        }
-        if !bleed.is_empty() {
-            self.notes.add(
-                ir::Impact::Audible,
-                "mixer bleed sends approximated",
-                format!(
-                    "{}: their bleed takes the channel's own sends",
-                    bleed.join(", ")
-                ),
-            );
+        for (from, ch, second, is_stereo) in feeds.iter().chain(&pair_feeds) {
+            self.route(*from, ch, *second, *is_stereo, &made);
         }
     }
 
-    /// `ch`'s route and sends from bus `from` onto the pair buses `made`.
-    fn route(&mut self, from: usize, ch: &Channel, made: &BTreeMap<u32, usize>) {
+    /// `ch`'s route and sends (from bank `second`: `false` close, `true` bleed)
+    /// from bus `from` onto the pair buses `made`.
+    fn route(
+        &mut self,
+        from: usize,
+        ch: &Channel,
+        second: bool,
+        is_stereo: bool,
+        made: &BTreeMap<u32, usize>,
+    ) {
         let mut sends: Vec<ir::BusSend> = Vec::new();
         let mut to_main = true;
         let mut output = 0;
-        match ch.route {
+        match ch.effective_route() {
             Some(r) if r.buss().is_some() => {
                 to_main = false;
                 if let Some(&to) = r.buss().and_then(|n| made.get(&n)) {
@@ -382,6 +672,7 @@ impl<'a> Builder<'a, '_> {
                         bus: to,
                         level: 1.0,
                         post_fader: true,
+                        ..ir::BusSend::DEFAULT
                     });
                 }
             }
@@ -393,12 +684,26 @@ impl<'a> Builder<'a, '_> {
             },
             None => {}
         }
-        for s in ch.sends.iter().filter(|s| plays(s) && !s.second) {
+        for s in ch.sends.iter().filter(|s| plays(s) && s.second == second) {
             if let Some(&to) = made.get(&s.pair) {
+                let (post_fader, pre_fx) = match s.tap {
+                    SendTap::PostFader => (true, false),
+                    SendTap::PostFxPreFader => (false, false),
+                    SendTap::PreFx => (false, true),
+                };
+                // On a collapsed stereo pair, left sends with `pan 0` (matching
+                // right's `pan 1`) are standard unity stereo sends (centered).
+                let pan = if is_stereo && s.pan.abs() <= 1e-4 {
+                    0.0
+                } else {
+                    (s.pan * 2.0 - 1.0).clamp(-1.0, 1.0) as f32
+                };
                 sends.push(ir::BusSend {
                     bus: to,
                     level: s.volume as f32,
-                    post_fader: !s.pre_fader,
+                    post_fader,
+                    pre_fx,
+                    pan,
                 });
             }
         }
@@ -472,9 +777,15 @@ impl<'a> Builder<'a, '_> {
         }
         let kept_regions: Vec<laws::Region> = kept.iter().map(|l| l.region).collect();
         let knee = law.velocityknee.unwrap_or_default();
-        let knee = laws::knee(knee.low, knee.high, law.softlev);
+        let softlev = if law.softlevoff == Some(true) {
+            None
+        } else {
+            law.softlev
+        };
+        let knee = laws::knee(knee.low, knee.high, softlev);
         let spans = laws::spans(&kept_regions, knee);
-        let ranges = laws::velocity_ranges(&spans, law.curve.as_deref());
+        let velvoldown = law.velvoldown == Some(true);
+        let ranges = laws::velocity_ranges_with(&spans, law.curve.as_deref(), velvoldown);
         let levels: Vec<f64> = kept
             .iter()
             .map(|l| l.takes.first().map_or(0.0, |t| f64::from(t.intensity)))
@@ -498,7 +809,7 @@ impl<'a> Builder<'a, '_> {
             format!("{}→{}", pad.name, sound.name)
         };
         let usage = self.usage(pad, sound);
-        let voice_group = self.chokes.of_pad.get(&sound.name).copied();
+        let voice_group = self.pad_voice_group(&sound.name, law);
         let release_group =
             matches!(fade(law), Fade::NoteOff(_) | Fade::Aftertouch(_)).then(|| {
                 let next = u32::try_from(self.release_groups.len()).unwrap_or(u32::MAX);
@@ -507,7 +818,17 @@ impl<'a> Builder<'a, '_> {
                     .entry(sound.name.clone())
                     .or_insert(next)
             });
+        let off_by = self
+            .chokes
+            .off_by
+            .get(&sound.name)
+            .cloned()
+            .unwrap_or_default();
+        let choke = (voice_group, off_by.as_slice());
         let counts: Vec<usize> = kept.iter().map(|l| l.takes.len()).collect();
+        let splits = pick
+            .splits()
+            .then(|| laws::take_ranges(&kept_regions, knee, &counts, law.curve.as_deref()));
         let borrows = laws::borrow_from(
             &kept_regions,
             &counts,
@@ -523,7 +844,7 @@ impl<'a> Builder<'a, '_> {
             curve: law.curve.as_deref(),
         };
         for mt in &mics {
-            let Some(&bus) = self.bus_of.get(mt.mic) else {
+            let Some(&mic_bus) = self.bus_of.get(mt.mic) else {
                 continue;
             };
             if !usage.contains(mt.mic) {
@@ -532,149 +853,223 @@ impl<'a> Builder<'a, '_> {
             let Some(mic) = self.mic_level(sound, mt.mic) else {
                 continue;
             };
-            for (li, layer) in kept.iter().enumerate() {
-                let Some(velocities) = ranges.get(li).cloned().flatten() else {
-                    continue;
-                };
-                let borrowed = borrows.get(li).map_or(&[][..], Vec::as_slice);
-                let own = if pick.cycle { layer.takes.len() } else { 1 };
-                let mut lead: Vec<ir::StartRule> = extra.iter().cloned().collect();
-                if pick.cycle {
-                    lead.push(ir::StartRule::Cycle {
-                        random: pick.random,
-                    });
-                }
-                let letter = char::from(layer.letter);
-                let label = format!("{name} {} {letter}", mt.mic);
-                let mut own_group = self.group(
-                    &label,
-                    law,
-                    bus,
-                    &mic,
-                    voice_group,
-                    release_group,
-                    Vec::new(),
-                );
-                shape.apply(&mut own_group, li, &velocities);
-                self.zones(&mut own_group, mt, layer, &velocities, (keys, &hit), pick);
-                if own_group.zones.is_empty() {
-                    continue;
-                }
-                self.apply_positive_xtrafade(&mut own_group, law, mic.xtrafade);
-                let mut candidates = vec![(laws::BorrowPick::Own, own_group)];
-                // A fast repeat drawing a neighbour plays that layer's takes
-                // at this layer's velocities, at the level the played velocity
-                // gives the neighbour (B11).
-                for &nb in borrowed {
-                    let Some(other) = kept.get(nb) else {
+            let targets_for_mic = mic_bus.targets(mic.close);
+            for (bus, suffix, extract) in targets_for_mic.into_iter().flatten() {
+                for (li, layer) in kept.iter().enumerate() {
+                    let Some(velocities) = ranges.get(li).cloned().flatten() else {
                         continue;
                     };
-                    let kind = if nb < li {
-                        laws::BorrowPick::Lower
-                    } else {
-                        laws::BorrowPick::Upper
-                    };
-                    let label = format!("{label}<{}", char::from(other.letter));
-                    let mut group = self.group(
+                    let borrowed = borrows.get(li).map_or(&[][..], Vec::as_slice);
+                    let own = if pick.cycle { layer.takes.len() } else { 1 };
+                    let mut lead: Vec<ir::StartRule> = extra.iter().cloned().collect();
+                    if pick.cycle {
+                        lead.push(ir::StartRule::Cycle {
+                            random: pick.random,
+                        });
+                    }
+                    let letter = char::from(layer.letter);
+                    let label = format!("{name} {}{suffix} {letter}", mt.mic);
+                    let mut own_group = self.group(
                         &label,
                         law,
                         bus,
                         &mic,
-                        voice_group,
+                        choke,
                         release_group,
+                        extract,
                         Vec::new(),
                     );
-                    shape.apply(&mut group, nb, &velocities);
-                    self.zones(&mut group, mt, other, &velocities, (keys, &hit), pick);
-                    if !group.zones.is_empty() {
-                        self.apply_positive_xtrafade(&mut group, law, mic.xtrafade);
-                        candidates.push((kind, group));
+                    shape.apply(&mut own_group, li, &velocities);
+                    let split = splits.as_ref().and_then(|s| s.get(li)).map(Vec::as_slice);
+                    self.zones(
+                        &mut own_group,
+                        mt,
+                        layer,
+                        law,
+                        (&velocities, split),
+                        (keys, &hit),
+                        pick,
+                    );
+                    if own_group.zones.is_empty() {
+                        continue;
                     }
-                }
-                if candidates.len() == 1 {
-                    let (_, mut own_group) = candidates.remove(0);
-                    own_group.start = and_all(&lead, None);
-                    self.inst.groups.push(own_group);
-                    continue;
-                }
-                let has_lower = candidates
-                    .iter()
-                    .any(|(p, _)| *p == laws::BorrowPick::Lower);
-                let has_upper = candidates
-                    .iter()
-                    .any(|(p, _)| *p == laws::BorrowPick::Upper);
-                let seed = law.randomseed.unwrap_or(laws::DEFAULT_SEED);
-                let seq = laws::borrow_sequence(
-                    own,
-                    has_lower,
-                    has_upper,
-                    seed,
-                    usize::from(laws::BORROW_STEPS),
-                );
-                candidates.retain(|(p, _)| *p == laws::BorrowPick::Own || seq.contains(p));
-                let base = self.inst.groups.len();
-                let all_indices: Vec<usize> = (base..base + candidates.len()).collect();
-                let length = u8::try_from(seq.len()).unwrap_or(u8::MAX);
-                for (kind, mut group) in candidates {
-                    if kind == laws::BorrowPick::Own {
-                        group.start = and_all(&lead, None);
-                        for &g in &all_indices {
-                            group.start.push((
-                                ir::Join::AndNot,
-                                ir::StartRule::Recent {
-                                    group: g,
-                                    ms: laws::BORROW_MS,
-                                },
-                            ));
-                        }
-                    }
-                    for (s, &picked) in seq.iter().enumerate() {
-                        if picked != kind {
+                    self.apply_fade_ratio(&mut own_group, law, &mic);
+                    self.apply_positive_xtrafade(&mut own_group, law, mic.xtrafade);
+                    let mut candidates = vec![(laws::BorrowPick::Own, own_group)];
+                    // A fast repeat drawing a neighbour plays that layer's takes
+                    // at this layer's velocities, at the level the played velocity
+                    // gives the neighbour (B11).
+                    for &nb in borrowed {
+                        let Some(other) = kept.get(nb) else {
                             continue;
-                        }
-                        let position = u8::try_from((s + 1) % seq.len()).unwrap_or(0);
-                        let rr = ir::StartRule::RoundRobin {
-                            scope: ir::RrScope::Key,
-                            position,
-                            length,
-                            random: false,
-                            no_repeat: false,
-                            release_redraws: false,
                         };
-                        for &g in &all_indices {
-                            append_term(
-                                &mut group.start,
-                                &lead,
-                                [
+                        let kind = if nb < li {
+                            laws::BorrowPick::Lower
+                        } else {
+                            laws::BorrowPick::Upper
+                        };
+                        let label = format!("{label}<{}", char::from(other.letter));
+                        let mut group = self.group(
+                            &label,
+                            law,
+                            bus,
+                            &mic,
+                            choke,
+                            release_group,
+                            extract,
+                            Vec::new(),
+                        );
+                        shape.apply(&mut group, nb, &velocities);
+                        self.zones(
+                            &mut group,
+                            mt,
+                            other,
+                            law,
+                            (&velocities, None),
+                            (keys, &hit),
+                            pick,
+                        );
+                        if !group.zones.is_empty() {
+                            self.apply_fade_ratio(&mut group, law, &mic);
+                            self.apply_positive_xtrafade(&mut group, law, mic.xtrafade);
+                            candidates.push((kind, group));
+                        }
+                    }
+                    if candidates.len() == 1 {
+                        let (_, mut own_group) = candidates.remove(0);
+                        own_group.start = and_all(&lead, None);
+                        self.inst.groups.push(own_group);
+                        continue;
+                    }
+                    let has_lower = candidates
+                        .iter()
+                        .any(|(p, _)| *p == laws::BorrowPick::Lower);
+                    let has_upper = candidates
+                        .iter()
+                        .any(|(p, _)| *p == laws::BorrowPick::Upper);
+                    let seed = law.randomseed.unwrap_or(laws::DEFAULT_SEED);
+                    let seq = laws::borrow_sequence(
+                        own,
+                        has_lower,
+                        has_upper,
+                        seed,
+                        usize::from(laws::BORROW_STEPS),
+                    );
+                    candidates.retain(|(p, _)| *p == laws::BorrowPick::Own || seq.contains(p));
+                    let base = self.inst.groups.len();
+                    let all_indices: Vec<usize> = (base..base + candidates.len()).collect();
+                    let length = u8::try_from(seq.len()).unwrap_or(u8::MAX);
+                    for (kind, mut group) in candidates {
+                        if kind == laws::BorrowPick::Own {
+                            group.start = and_all(&lead, None);
+                            for &g in &all_indices {
+                                group.start.push((
+                                    ir::Join::AndNot,
                                     ir::StartRule::Recent {
                                         group: g,
                                         ms: laws::BORROW_MS,
                                     },
-                                    rr.clone(),
-                                ],
-                            );
+                                ));
+                            }
                         }
+                        for (s, &picked) in seq.iter().enumerate() {
+                            if picked != kind {
+                                continue;
+                            }
+                            let position = u8::try_from((s + 1) % seq.len()).unwrap_or(0);
+                            let rr = ir::StartRule::RoundRobin {
+                                scope: ir::RrScope::Key,
+                                position,
+                                length,
+                                random: false,
+                                no_repeat: false,
+                                release_redraws: false,
+                            };
+                            for &g in &all_indices {
+                                append_term(
+                                    &mut group.start,
+                                    &lead,
+                                    [
+                                        ir::StartRule::Recent {
+                                            group: g,
+                                            ms: laws::BORROW_MS,
+                                        },
+                                        rr.clone(),
+                                    ],
+                                );
+                            }
+                        }
+                        self.inst.groups.push(group);
                     }
-                    self.inst.groups.push(group);
                 }
             }
         }
     }
 
+    /// Returns the shared per-pad [`ir::VoiceGroup`] index, creating or
+    /// configuring one when `laws.maxpoly > 0` (per-pad across all layers and
+    /// mics, with `per_note = true` and `polytime` fade).
+    fn pad_voice_group(&mut self, pad: &str, laws: &PadLaws) -> Option<usize> {
+        let existing = self.pad_voice_groups.get(pad).copied();
+        let Some(maxpoly) = laws.maxpoly.filter(|&p| p > 0) else {
+            return existing;
+        };
+        let vg = match existing {
+            Some(i) => i,
+            None => {
+                let i = self.inst.voice_groups.len();
+                self.inst.voice_groups.push(ir::VoiceGroup {
+                    fade_ms: 0.0,
+                    ..ir::VoiceGroup::DEFAULT
+                });
+                self.pad_voice_groups.insert(pad.to_owned(), i);
+                i
+            }
+        };
+        if let Some(v) = self.inst.voice_groups.get_mut(vg) {
+            v.voices = maxpoly;
+            v.per_note = true;
+            if v.fade_ms == 0.0 {
+                let poly_s = laws
+                    .polytime
+                    .filter(|&t| t > 0.0)
+                    .unwrap_or(DEFAULT_POLYTIME_S);
+                v.fade_ms = (poly_s * 1000.0) as f32;
+            }
+        }
+        Some(vg)
+    }
+
     /// `layer`'s takes in mic `mt` as zones of `group` on `keys`, answering
-    /// `velocities`: one cycle slot per take, or its first take alone
-    /// without `H`.
+    /// `velocities`: one cycle slot per take, its first take alone without
+    /// `H`, or each take on its own share of `split` without `H` and `S`.
+    #[allow(clippy::too_many_arguments)]
     fn zones(
         &mut self,
         group: &mut ir::Group,
         mt: &MicTakes<'_>,
         layer: &Layer<'_>,
-        velocities: &RangeInclusive<u8>,
+        laws: &PadLaws,
+        (velocities, split): (&RangeInclusive<u8>, Option<&[TakeRange]>),
         (keys, hit): (&[u8], &str),
         pick: laws::Pick,
     ) {
-        let slots = if pick.cycle { layer.takes.len() } else { 1 };
+        let slots = if pick.cycle || split.is_some() {
+            layer.takes.len()
+        } else {
+            1
+        };
+        let offset_s = if laws.fade != Some(0.0) {
+            laws.offset.filter(|&o| o > 0.0)
+        } else {
+            None
+        };
         for (slot, stat) in layer.takes.iter().take(slots).enumerate() {
+            let Some(velocities) =
+                split.map_or(Some(velocities.clone()), |s| s.get(slot).cloned().flatten())
+            else {
+                continue;
+            };
             let Some(take) = mt
                 .takes
                 .iter()
@@ -685,7 +1080,12 @@ impl<'a> Builder<'a, '_> {
             let Some(sample) = self.sample(mt, take, hit) else {
                 continue;
             };
-            let frames = self.inst.samples.get(sample).map_or(0, |s| s.frames);
+            let (frames, rate) = self
+                .inst
+                .samples
+                .get(sample)
+                .map_or((0, 44_100), |s| (s.frames, s.rate));
+            let start = offset_s.map_or(0, |o| ((o * f64::from(rate)).round() as u64).min(frames));
             for run in laws::key_runs(keys) {
                 group.zones.push(ir::Zone {
                     id: self.next_zone,
@@ -699,11 +1099,11 @@ impl<'a> Builder<'a, '_> {
                     tune: 0.0,
                     volume_db: 0.0,
                     pan: 0.0,
-                    start: 0,
+                    start,
                     end: frames,
                     start_mod: 0,
                     loops: Vec::new(),
-                    reverse: false,
+                    reverse: laws.reverse == Some(true),
                     mix: Vec::new(),
                     slot: u16::try_from(slot).unwrap_or(u16::MAX),
                     envelopes: Vec::new(),
@@ -750,7 +1150,7 @@ impl<'a> Builder<'a, '_> {
             return None;
         }
         let close = position.close.iter().any(|c| c == mic) || names(&pad.laws.closemic);
-        let mut level = pad.laws.pvolume.unwrap_or(1.0);
+        let mut level = pad.laws.pvolume.unwrap_or(1.0) * pad.laws.volume.unwrap_or(1.0);
         if let Some((_, l)) = pad.laws.leakvolume.iter().find(|(m, _)| m == mic) {
             level *= l;
         }
@@ -768,9 +1168,67 @@ impl<'a> Builder<'a, '_> {
         Some(MicLevel {
             gain: level,
             invert: names(&pad.laws.phasemic),
+            close,
             ambient: ambient && !close,
             xtrafade,
         })
+    }
+
+    /// Applies `faderatio` (fade measured as fraction of sample duration) and
+    /// `fadeonset` (hold delay before `AtStart` decay) once zones are populated.
+    fn apply_fade_ratio(&self, group: &mut ir::Group, laws: &PadLaws, mic: &MicLevel) {
+        let ratio_dur = laws
+            .faderatio
+            .is_some_and(|v| v != 0.0)
+            .then(|| {
+                let (sum, count) = group.zones.iter().fold((0.0, 0usize), |(s, c), z| {
+                    let dur = self.inst.samples.get(z.sample).map_or(0.0, |smp| {
+                        if smp.rate > 0 {
+                            smp.frames as f64 / f64::from(smp.rate)
+                        } else {
+                            0.0
+                        }
+                    });
+                    (s + dur, c + 1)
+                });
+                if count > 0 { sum / count as f64 } else { 0.0 }
+            })
+            .filter(|&d| d > 0.0);
+        let need_onset = laws.fadeonset.is_some_and(|o| o > 0.0);
+        if ratio_dur.is_none() && !need_onset {
+            return;
+        }
+        match fade(laws) {
+            Fade::None => {}
+            Fade::NoteOff(t) | Fade::Aftertouch(t) => {
+                let (onset, secs) = laws::fade_seconds_with_ratio(
+                    t,
+                    laws.fadeonset,
+                    laws.faderelaxtime,
+                    laws.fadexambient,
+                    mic.ambient,
+                    mic.xtrafade,
+                    ratio_dur,
+                );
+                group.envelope.release = secs as f32;
+                group.envelope.release_delay = onset as f32;
+            }
+            Fade::AtStart(t) => {
+                let (onset, secs) = laws::fade_seconds_with_ratio(
+                    t,
+                    laws.fadeonset,
+                    laws.faderelaxtime,
+                    laws.fadexambient,
+                    mic.ambient,
+                    mic.xtrafade,
+                    ratio_dur,
+                );
+                if onset > 0.0 {
+                    group.envelope.hold += onset as f32;
+                }
+                group.envelope.decay = secs as f32;
+            }
+        }
     }
 
     /// Positive `xtrafade` starts a linear fade to silence at hit start over
@@ -780,15 +1238,24 @@ impl<'a> Builder<'a, '_> {
         if xtrafade <= 0.0 {
             return;
         }
-        let Some(sample) = group
-            .zones
-            .first()
-            .and_then(|z| self.inst.samples.get(z.sample))
-        else {
+        let mut sum_frames = 0.0f64;
+        let mut count = 0usize;
+        let mut rate = 0u32;
+        for z in &group.zones {
+            if let Some(smp) = self.inst.samples.get(z.sample)
+                && smp.frames > 1
+                && smp.rate > 0
+            {
+                sum_frames += smp.frames as f64;
+                rate = smp.rate;
+                count += 1;
+            }
+        }
+        if count == 0 || rate == 0 {
             return;
-        };
-        let Some(cut) = laws::xtrafade_seconds(sample.frames, sample.rate, laws.pitch, xtrafade)
-        else {
+        }
+        let mean_frames = (sum_frames / count as f64).round() as u64;
+        let Some(cut) = laws::xtrafade_seconds(mean_frames, rate, laws.pitch, xtrafade) else {
             return;
         };
         let cut = cut as f32;
@@ -811,12 +1278,28 @@ impl<'a> Builder<'a, '_> {
         laws: &PadLaws,
         bus: usize,
         mic: &MicLevel,
-        voice_group: Option<usize>,
+        (voice_group, off_by): (Option<usize>, &[usize]),
         release_group: Option<u32>,
+        extract: Option<[[f32; 2]; 2]>,
         start: Vec<(ir::Join, ir::StartRule)>,
     ) -> ir::Group {
         let mut envelope = ir::Envelope::GATE;
         let (mut one_shot, mut pressure_stop) = (true, None);
+        let env_enabled = laws.fade != Some(0.0);
+        if env_enabled {
+            if let Some(a) = laws.attack.filter(|&v| v > 0.0) {
+                envelope.attack = a as f32;
+            }
+            if let Some(h) = laws.sustaintime.filter(|&v| v > 0.0) {
+                envelope.hold = h as f32;
+            }
+            if let Some(d) = laws.decay.filter(|&v| v > 0.0) {
+                envelope.decay = d as f32;
+            }
+            if let Some(s) = laws.sustain {
+                envelope.sustain = s.clamp(0.0, 1.0) as f32;
+            }
+        }
         match fade(laws) {
             Fade::None => {}
             // The same linear fade, on a note-off or past the grab pressure.
@@ -849,6 +1332,14 @@ impl<'a> Builder<'a, '_> {
             }
         }
         let mut inserts = Vec::new();
+        if let Some(m) = extract {
+            inserts.push(Some(ir::Effect {
+                kind: ir::EffectKind::Matrix(m),
+                bypass: false,
+                output: 1.0,
+                dry: 0.0,
+            }));
+        }
         if mic.invert {
             inserts.push(Some(ir::Effect {
                 kind: ir::EffectKind::Invert {
@@ -873,10 +1364,12 @@ impl<'a> Builder<'a, '_> {
             pressure_stop,
             release_group,
             start,
-            polyphony: laws.maxpoly.filter(|p| *p > 0),
+            polyphony: None,
             bus,
             voice_group,
+            off_by: off_by.to_vec(),
             inserts,
+            relays: self.relays(laws),
             ..ir::Group::DEFAULT
         }
     }
@@ -913,9 +1406,96 @@ impl<'a> Builder<'a, '_> {
         Some(i)
     }
 
+    /// Translates `aftertouchrelay` / `noteoffrelay` + `aftertoucher <pad>`
+    /// into IR [`ir::Relay`] rules (B14, B15).
+    fn relays(&self, laws: &PadLaws) -> Vec<ir::Relay> {
+        let on_at = laws.aftertouchrelay == Some(true);
+        let on_off = laws.noteoffrelay == Some(true);
+        if !on_at && !on_off {
+            return Vec::new();
+        }
+        let Some(target) = laws.aftertoucher.as_deref() else {
+            return Vec::new();
+        };
+        let Some(key) = self.relay_target_key(target) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if on_at {
+            out.push(ir::Relay {
+                on: ir::RelayOn::Aftertouch {
+                    threshold: GRAB_PRESSURE,
+                },
+                key,
+                velocity: None,
+            });
+        }
+        if on_off {
+            out.push(ir::Relay {
+                on: ir::RelayOn::NoteOff,
+                key,
+                velocity: None,
+            });
+        }
+        out
+    }
+
+    /// Resolves an `aftertoucher` target pad name to its first MIDI key,
+    /// following `soundsource` indirections (such as `TailMute` tail pads).
+    fn relay_target_key(&self, target: &str) -> Option<u8> {
+        let mut cur = target;
+        for _ in 0..4 {
+            if let Some(p) = self
+                .kit
+                .pads
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(cur))
+                && let Some(&key) = p.notes.first()
+            {
+                return Some(key);
+            }
+            if let Some((_, src)) = self
+                .kit
+                .pad_sources
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(cur))
+            {
+                cur = src.as_str();
+                continue;
+            }
+            break;
+        }
+        None
+    }
+
     fn report_laws(&mut self, pad: &KitPad, pick: laws::Pick, borrows: bool) {
         for n in &pad.laws.uncarried {
             self.notes.ignored(&format!("pad.{}", n.key()), &pad.name);
+        }
+        if pad.laws.sendnoteoff == Some(true) {
+            self.notes.add(
+                ir::Impact::Cosmetic,
+                "MIDI-out sendnoteoff not carried",
+                &pad.name,
+            );
+        }
+        if (pad.laws.aftertouchrelay == Some(true) || pad.laws.noteoffrelay == Some(true))
+            && pad
+                .laws
+                .aftertoucher
+                .as_deref()
+                .and_then(|t| self.relay_target_key(t))
+                .is_none()
+        {
+            self.notes.add(
+                ir::Impact::Latent,
+                "relay target pad has no sounding MIDI key",
+                format!(
+                    "{} -> {}",
+                    pad.name,
+                    pad.laws.aftertoucher.as_deref().unwrap_or("(none)")
+                ),
+            );
         }
         if !borrows && pick.borrow {
             self.notes.add(
@@ -955,28 +1535,38 @@ impl<'a> Builder<'a, '_> {
             let Some(map) = map else {
                 continue;
             };
-            let ctrl_pads: Vec<String> = map
-                .members
-                .iter()
-                .flat_map(|m| chokes::resolve(m, groups, &pads))
-                .collect();
-            let driven = kit
+            let ctrl_pads = chokes::resolve(&ctrl.name, groups, &pads);
+            let ctrl_pad_objs: Vec<&KitPad> = kit
                 .pads
                 .iter()
                 .filter(|p| ctrl_pads.contains(&p.name))
-                .any(|p| {
-                    p.internal
+                .collect();
+            let cc = ctrl_pad_objs.iter().find_map(|p| {
+                p.internal.iter().find_map(|&n| {
+                    let controlled_cc = kit
+                        .controlled
                         .iter()
-                        .any(|n| kit.controlled.iter().any(|(k, _)| k == n))
-                });
-            if !driven {
+                        .find(|(k, _)| *k == n)
+                        .map(|&(_, cc)| cc)?;
+                    // In SD2/SD3 presets, `n 132 132 CC1` binds internal
+                    // note 132 (`128 + HAT_CC`) to both its native CC 4 and
+                    // Mod Wheel (`CC1`); preserve native CC 4 for that case
+                    // while honoring any explicit non-CC1 controller binding.
+                    if n == 128 + u16::from(HAT_CC) && controlled_cc == 1 {
+                        Some(HAT_CC)
+                    } else {
+                        Some(controlled_cc)
+                    }
+                })
+            });
+            let Some(cc) = cc else {
                 self.notes.add(
                     ir::Impact::Latent,
                     "controller distribution without a controller",
                     &d.name,
                 );
                 continue;
-            }
+            };
             if d.members.len() != map.maps.len() + 1 {
                 self.notes.add(
                     ir::Impact::Audible,
@@ -990,30 +1580,87 @@ impl<'a> Builder<'a, '_> {
                 );
                 continue;
             }
+            let transform = ctrl_pad_objs.iter().find_map(|p| {
+                let has = p.laws.lo.is_some()
+                    || p.laws.hi.is_some()
+                    || p.laws.lim.is_some()
+                    || p.laws.curve.is_some();
+                has.then(|| laws::CtrlTransform {
+                    lo: p.laws.lo.unwrap_or(0.0),
+                    hi: p.laws.hi.unwrap_or(127.0),
+                    lim: p.laws.lim.unwrap_or(127.0),
+                    curve: p.laws.curve.clone(),
+                })
+            });
+            if d.name.eq_ignore_ascii_case("hats") || cc == HAT_CC {
+                let curve =
+                    transform
+                        .as_ref()
+                        .map_or_else(ir::HatCurve::default, |t| ir::HatCurve {
+                            lo: t.lo.round().clamp(0.0, 127.0) as u8,
+                            hi: t.hi.round().clamp(0.0, 127.0) as u8,
+                            lim: t.lim.round().clamp(0.0, 127.0) as u8,
+                            gamma: 1.0,
+                            high_is_closed: map.maps.is_sorted_by(|a, b| a >= b),
+                        });
+                let closed_threshold = map
+                    .maps
+                    .first()
+                    .map_or(105, |v| v.round().clamp(0.0, 127.0) as u8);
+                let (splash_enabled, splash_sensitivity) =
+                    kit.hats_splash.map_or((false, 0.65), |(on, s)| {
+                        let norm = if s > 1.0 { s / 100.0 } else { s };
+                        (on, (norm as f32).clamp(0.0, 1.0))
+                    });
+                self.inst.hat_control = Some(ir::HatControl {
+                    cc,
+                    curve,
+                    transmute_enabled: d.distribution_meta.transmute || d.crossfade.is_some(),
+                    transmute_crossfade_ms: (d.crossfade.or(d.fade).unwrap_or(0.035) * 1000.0)
+                        as f32,
+                    transmute_loss_db: d.transmute_meta.loss.unwrap_or(3.0) as f32,
+                    transmute_match_phase: d.transmute_meta.match_phase,
+                    chick_enabled: false,
+                    chick_key: 44,
+                    closed_threshold,
+                    splash_enabled,
+                    splash_key: 46,
+                    splash_sensitivity,
+                    held_grab_threshold: GRAB_PRESSURE,
+                });
+            }
             let trig_pads: Vec<&KitPad> = trig
                 .members
                 .iter()
                 .flat_map(|m| chokes::resolve(m, groups, &pads))
                 .filter_map(|n| kit.pads.iter().find(|p| p.name == n))
                 .collect();
-            let ranges = laws::map_ranges(&map.maps);
-            for (member, range) in d.members.iter().zip(ranges) {
-                let Some(target) = chokes::resolve(member, groups, &pads)
-                    .first()
-                    .and_then(|n| kit.pads.iter().find(|p| p.name == *n))
-                else {
-                    continue;
-                };
-                for t in &trig_pads {
-                    self.pad(
-                        t,
-                        target,
-                        &t.notes,
-                        Some(ir::StartRule::Controller {
-                            cc: HAT_CC,
-                            range: range.clone(),
-                        }),
-                    );
+            let ranges = laws::map_ranges_transformed(&map.maps, transform.as_ref());
+            for (member, cc_runs) in d.members.iter().zip(ranges) {
+                let mut seen_targets = BTreeSet::new();
+                for target_name in chokes::resolve(member, groups, &pads) {
+                    if !seen_targets.insert(target_name.clone()) {
+                        continue;
+                    }
+                    let Some(target) = kit.pads.iter().find(|p| p.name == target_name) else {
+                        continue;
+                    };
+                    if target.laws.nosound == Some(true) || target.laws.dummy == Some(true) {
+                        continue;
+                    }
+                    for t in &trig_pads {
+                        for range in &cc_runs {
+                            self.pad(
+                                t,
+                                target,
+                                &t.notes,
+                                Some(ir::StartRule::Controller {
+                                    cc,
+                                    range: range.clone(),
+                                }),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1072,6 +1719,9 @@ struct MicLevel {
     gain: f64,
     /// `phasemic`: polarity flipped.
     invert: bool,
+    /// Whether this mic is a close mic of the pad (uses first-bank sends);
+    /// false means bleed (uses second-bank sends).
+    close: bool,
     /// An ambience mic the pad is not close in: fades run `fadexambient` longer.
     ambient: bool,
     /// Channel `xtrafade`: negative extends fades by `-xtrafade` s; positive
@@ -1191,30 +1841,55 @@ fn plays(s: &Send) -> bool {
     s.active && !s.blocked
 }
 
-/// The bus pairs a channel's route and first-bank sends name.
-fn targets(ch: &Channel) -> Vec<u32> {
-    let mut out: Vec<u32> = ch.route.and_then(Route::buss).into_iter().collect();
+/// The bus pairs a channel's route and `second`-bank sends name.
+fn targets(ch: &Channel, second: bool) -> Vec<u32> {
+    let mut out: Vec<u32> = ch
+        .effective_route()
+        .and_then(Route::buss)
+        .into_iter()
+        .collect();
     out.extend(
         ch.sends
             .iter()
-            .filter(|s| plays(s) && !s.second)
+            .filter(|s| plays(s) && s.second == second)
             .map(|s| s.pair),
     );
     out
 }
 
-/// Whether `ch`'s bleed sends (the second bank) feed each pair as its own
-/// sends do: the bus carries a channel's bleed with its own takes, so only
-/// then do the bus's sends carry both right.
-fn bleed_sends_match(ch: &Channel) -> bool {
-    let bank = |second: bool| -> BTreeMap<u32, (u64, bool)> {
+/// Whether `ch`'s bleed sends (the second bank) feed each defined pair as its
+/// own sends do: only then can close and bleed voices share one bus.
+fn bleed_sends_match(ch: &Channel, defined_pairs: &BTreeSet<u32>) -> bool {
+    let bank = |second: bool| -> BTreeMap<u32, (u64, SendTap, u64)> {
         ch.sends
             .iter()
-            .filter(|s| plays(s) && s.second == second)
-            .map(|s| (s.pair, (s.volume.to_bits(), s.pre_fader)))
+            .filter(|s| plays(s) && s.second == second && defined_pairs.contains(&s.pair))
+            .map(|s| (s.pair, (s.volume.to_bits(), s.tap, s.pan.to_bits())))
             .collect()
     };
     bank(false) == bank(true)
+}
+
+/// Whether stereo-pair right half `r` carries independent FX, route, or sends
+/// that cannot be represented on a single collapsed stereo bus with `l`.
+///
+/// In SD2/SD3 presets, stereo-linked effects live on the left half (`Oh`,
+/// `buss 2p`) while the right half has `effects: []` and omitted `route`.
+fn right_differs(l: &Channel, r: &Channel) -> bool {
+    (!r.effects.is_empty() && r.effects != l.effects)
+        || (r.effective_route().is_some() && r.effective_route() != l.effective_route())
+        || (!r.sends.is_empty() && sends_differ(l, r))
+}
+
+fn sends_differ(l: &Channel, r: &Channel) -> bool {
+    let map = |ch: &Channel| -> BTreeMap<(u32, bool), (u64, SendTap)> {
+        ch.sends
+            .iter()
+            .filter(|s| plays(s))
+            .map(|s| ((s.pair, s.second), (s.volume.to_bits(), s.tap)))
+            .collect()
+    };
+    map(l) != map(r)
 }
 
 /// SD bus pairs in an order where every pair comes before each pair it

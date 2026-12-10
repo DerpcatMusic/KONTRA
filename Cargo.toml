@@ -1,6 +1,7 @@
 [profile.release]
 panic = "unwind"
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 strip = "symbols"
 
 # The corpus-health scoreboard: release code, with function names kept so a
@@ -49,7 +50,8 @@ symphonia-format-riff = { path = "vendor/symphonia-format-riff" }
 symphonia-bundle-flac = { path = "vendor/symphonia-bundle-flac" }
 
 [workspace]
-members = ["tools/xtask", "tools/inspect", "tools/ui-shots", "tools/kontra-window", "crates/app/align", "crates/app/face", "crates/app/host", "crates/app/library", "crates/app/ui", "crates/app/ui-pictures", "crates/app/ui-view", "crates/base/law", "crates/base/fastlz", "crates/base/macros", "crates/base/time", "crates/dsp/core", "crates/dsp/delay", "crates/dsp/drive", "crates/dsp/dynamics", "crates/dsp/filter", "crates/dsp/registry", "crates/dsp/reverb", "crates/dsp/spatial", "crates/engine/behaviour", "crates/engine/effects", "crates/engine/engine", "crates/engine/ledger", "crates/engine/plan", "crates/engine/prepare", "crates/engine/racks", "crates/engine/script-ui", "crates/engine/stream", "crates/engine/trace", "crates/engine/vm", "crates/engine/voice", "crates/format/common", "crates/format/decentsampler", "crates/format/kontakt", "crates/format/kontakt-effects", "crates/format/native", "crates/format/sf2", "crates/format/sfz", "crates/format/toontrack", "crates/format/uvi", "crates/model/events", "crates/model/ir", "crates/model/params", "crates/model/protocol", "crates/model/ui-model", "crates/script/ksp", "crates/script/lua", "plugin"]
+members = ["tools/xtask", "tools/inspect", "tools/ui-shots", "tools/kontra-window", "crates/kontra-design", "crates/app/align", "crates/app/face", "crates/app/host", "crates/app/library", "crates/app/ui", "crates/app/ui-pictures", "crates/app/ui-view", "crates/base/law", "crates/base/fastlz", "crates/base/macros", "crates/base/time", "crates/dsp/core", "crates/dsp/delay", "crates/dsp/drive", "crates/dsp/dynamics", "crates/dsp/filter", "crates/dsp/registry", "crates/dsp/reverb", "crates/dsp/spatial", "crates/engine/behaviour", "crates/engine/effects", "crates/engine/engine", "crates/engine/ledger", "crates/engine/plan", "crates/engine/prepare", "crates/engine/racks", "crates/engine/script-ui", "crates/engine/stream", "crates/engine/trace", "crates/engine/vm", "crates/engine/voice", "crates/format/ample", "crates/format/common", "crates/format/decentsampler", "crates/format/kontakt", "crates/format/kontakt-effects", "crates/format/native", "crates/format/sf2", "crates/format/sfz", "crates/format/toontrack", "crates/format/uvi", "crates/model/events", "crates/model/ir", "crates/model/params", "crates/model/protocol", "crates/model/ui-model", "crates/script/ksp", "crates/script/lua", "plugin"]
+default-members = ["tools/xtask", "tools/ui-shots", "tools/kontra-window", "crates/kontra-design", "crates/app/align", "crates/app/face", "crates/app/host", "crates/app/library", "crates/app/ui", "crates/app/ui-pictures", "crates/app/ui-view", "crates/base/law", "crates/base/fastlz", "crates/base/macros", "crates/base/time", "crates/dsp/core", "crates/dsp/delay", "crates/dsp/drive", "crates/dsp/dynamics", "crates/dsp/filter", "crates/dsp/registry", "crates/dsp/reverb", "crates/dsp/spatial", "crates/engine/behaviour", "crates/engine/effects", "crates/engine/engine", "crates/engine/ledger", "crates/engine/plan", "crates/engine/prepare", "crates/engine/racks", "crates/engine/script-ui", "crates/engine/stream", "crates/engine/trace", "crates/engine/vm", "crates/engine/voice", "crates/format/ample", "crates/format/common", "crates/format/decentsampler", "crates/format/kontakt", "crates/format/kontakt-effects", "crates/format/native", "crates/format/sf2", "crates/format/sfz", "crates/format/toontrack", "crates/format/uvi", "crates/model/events", "crates/model/ir", "crates/model/params", "crates/model/protocol", "crates/model/ui-model", "crates/script/ksp", "crates/script/lua", "plugin"]
 exclude = ["vendor/ni-file", "vendor/ncw", "vendor/uvi-file", "vendor/symphonia-format-riff", "vendor/symphonia-bundle-flac", "vendor/derpcat-flight-recorder", "vendor/buffr-durable-file"]
 resolver = "3"
 
@@ -58,9 +60,13 @@ edition = "2024"
 
 # Versions match Cargo.lock today. Later v3 tasks depend on these with `workspace = true`.
 [workspace.dependencies]
-morf = { git = "https://github.com/Matari-Audio/MORF" }
-morf-headless = { git = "https://github.com/Matari-Audio/MORF" }
-morf-native-dialog = { git = "https://github.com/Matari-Audio/MORF" }
+morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+moose-morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2", features = ["vulkan-ffi"] }
+morf-kit = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+morf-kit-controls = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+morf-kit-data = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+morf-kit-entry = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+morf-native-dialog = { git = "https://github.com/Matari-Audio/MORF", branch = "v1", version = "0.4" }
 moose = { git = "https://github.com/Matari-Audio/moose", default-features = false }
 moose-clap = { git = "https://github.com/Matari-Audio/moose" }
 moose-vst3 = { git = "https://github.com/Matari-Audio/moose" }
@@ -91,10 +97,11 @@ unimplemented = "deny"
 unreachable = "deny"
 indexing_slicing = "deny"
 
-# Optimized CI keeps release semantics while avoiding cross-crate ThinLTO.
+# Optimized CI keeps release semantics while avoiding cross-crate LTO.
 [profile.ci]
 inherits = "release"
 lto = false
+codegen-units = 16
 
 # Local "release-like" iteration (09-BUILD.md). Shipping, CI and benchmarks use release/maxperf.
 [profile.fast]

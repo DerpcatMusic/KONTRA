@@ -26,6 +26,8 @@ pub struct Ahdsr {
     pub lag: u32,
     /// Silent frames before the attack, even if the attack is instantaneous.
     pub delay: u32,
+    /// Silent-wait frames after release trigger before the release fade starts.
+    pub release_delay: u32,
     /// The gain is `floor + depth·level` while the envelope runs.
     pub floor: f32,
     pub depth: f32,
@@ -46,6 +48,7 @@ impl Ahdsr {
         release_shape: 0.0,
         lag: 0,
         delay: 0,
+        release_delay: 0,
         floor: 0.0,
         depth: 1.0,
         one_shot: false,
@@ -63,6 +66,7 @@ enum Stage {
     Decay,
     Sustain,
     SustainGlide,
+    ReleaseDelay(u32),
     Release,
     Off,
 }
@@ -184,6 +188,16 @@ macro_rules! drive_envelope {
                     match left - $t_c as u32 {
                         0 => $self.enter_decay(),
                         rem => $self.stage = Stage::Hold(rem),
+                    }
+                }
+                Stage::ReleaseDelay(left) => {
+                    let $t_c = (left as usize).min(rem_len);
+                    let ($w_c, $e_c) = (written, $self.level);
+                    $on_const;
+                    written += $t_c;
+                    match left - $t_c as u32 {
+                        0 => $self.start_release(),
+                        rem => $self.stage = Stage::ReleaseDelay(rem),
                     }
                 }
                 Stage::Attack
@@ -327,6 +341,16 @@ impl Envelope {
                     self.stage = Stage::SustainGlide;
                 }
             }
+            Stage::ReleaseDelay(left) => {
+                let new_left = settings
+                    .release_delay
+                    .saturating_sub(old.release_delay.saturating_sub(left));
+                if new_left == 0 {
+                    self.start_release();
+                } else {
+                    self.stage = Stage::ReleaseDelay(new_left);
+                }
+            }
             Stage::Release
                 if settings.release != old.release
                     || settings.release_shape != old.release_shape =>
@@ -381,7 +405,7 @@ impl Envelope {
             Stage::Hold(_) => "hold",
             Stage::Decay => "decay",
             Stage::Sustain | Stage::SustainGlide => "sustain",
-            Stage::Release => "release",
+            Stage::ReleaseDelay(_) | Stage::Release => "release",
             Stage::Off => "off",
         }
     }
@@ -437,8 +461,18 @@ impl Envelope {
         }
     }
 
+    fn start_release(&mut self) {
+        let s = self.settings;
+        self.wait = 0;
+        self.segment = Segment::new(self.level, 0.0, s.release.max(1), s.release_shape);
+        self.stage = Stage::Release;
+    }
+
     pub(crate) fn force_release(&mut self) {
-        if matches!(self.stage, Stage::Off | Stage::Release) {
+        if matches!(
+            self.stage,
+            Stage::Off | Stage::Release | Stage::ReleaseDelay(_)
+        ) {
             return;
         }
         // A note released/choked while still in pre-attack delay never sounded:
@@ -453,8 +487,11 @@ impl Envelope {
         let current_gain = self.output_gain();
         self.wait = 0;
         self.level = current_gain;
-        self.segment = Segment::new(current_gain, 0.0, s.release.max(1), s.release_shape);
-        self.stage = Stage::Release;
+        if s.release_delay > 0 {
+            self.stage = Stage::ReleaseDelay(s.release_delay);
+        } else {
+            self.start_release();
+        }
     }
 
     #[inline(always)]
@@ -467,7 +504,7 @@ impl Envelope {
     pub(crate) fn output_gain(&self) -> f32 {
         match self.stage {
             Stage::Delay(_) | Stage::Off => 0.0,
-            Stage::Release | Stage::RetriggerAttack => self.level,
+            Stage::ReleaseDelay(_) | Stage::Release | Stage::RetriggerAttack => self.level,
             _ => self.settings.floor + self.settings.depth * self.level,
         }
     }
@@ -498,7 +535,10 @@ impl Envelope {
         }
         // The stage after the step decides the representation: a retrigger
         // attack that just ended hands over a normalized level.
-        if matches!(self.stage, Stage::Release | Stage::RetriggerAttack) {
+        if matches!(
+            self.stage,
+            Stage::ReleaseDelay(_) | Stage::Release | Stage::RetriggerAttack
+        ) {
             level
         } else {
             s.floor + s.depth * level
@@ -615,6 +655,13 @@ impl Envelope {
                     self.stage = Stage::Hold(left - 1);
                 } else {
                     self.enter_decay();
+                }
+            }
+            Stage::ReleaseDelay(left) => {
+                if left > 1 {
+                    self.stage = Stage::ReleaseDelay(left - 1);
+                } else {
+                    self.start_release();
                 }
             }
             Stage::Sustain => self.level = s.sustain,
@@ -1113,6 +1160,7 @@ mod tests {
             decay: 173,
             sustain: 0.42,
             release: 97,
+            release_delay: 0,
             attack_shape: -0.6,
             decay_shape: 0.5,
             release_shape: -0.4,

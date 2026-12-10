@@ -19,8 +19,33 @@ const DIRECTORY_TAG: u32 = 0x2fba_3632;
 const FILE_TAG: u32 = 0x6758_50e4;
 const DESCRIPTOR_TAG: u32 = 0x1847_b398;
 const TABLE_TAG: u32 = 0x3ca8_6aaf;
-const MAX_RECORDS: usize = 1_000_000;
+const MAX_RECORDS: usize = 4_000_000;
 pub const MAX_MEMBER_SIZE: u64 = 512 << 20;
+
+/// Canonicalizes UFS2 v1/v2 sequential tags (`0x32534655..=0x3253465a`) to v3 tags.
+fn canonical_tag(raw: u32, version: u32) -> u32 {
+    if version <= 2 {
+        match raw {
+            0x3253_4655 => 0x3253_4655,
+            0x3253_4656 => FILE_TAG,
+            0x3253_4657 => DIRECTORY_TAG,
+            0x3253_4658 => DESCRIPTOR_TAG,
+            0x3253_4659 => 0x4f9c_82ab,
+            0x3253_465a => TABLE_TAG,
+            _ => raw,
+        }
+    } else {
+        raw
+    }
+}
+
+fn ensure_safe_component(name: &str, at: u64) -> Result<()> {
+    ensure!(
+        !name.is_empty() && !matches!(name, "." | "..") && !name.contains(['/', '\\']),
+        "Unsafe UFS path component at {at}"
+    );
+    Ok(())
+}
 
 #[derive(Debug)]
 pub struct Header {
@@ -372,13 +397,21 @@ impl Ufs {
             bytes.iter().any(|&b| b != 0),
             "UFS header is zero-filled; the bank file is incomplete or damaged"
         );
+        if &bytes[..5] == b"UviFS" || &bytes[..5] == b"UVI S" {
+            bail!(
+                "Legacy UFS1 container detected; UFS1 volumes are not supported (expected UFS2 v1..=v3)"
+            );
+        }
         ensure!(&bytes[..4] == b"UFS2", "Expected UFS2 container");
         ensure!(
             same_file(&snapshot, &file.metadata()?),
             "UFS bank changed while reading header"
         );
         let version = u32_le(&bytes[4..8]);
-        ensure!(version == 3, "Unsupported UFS version {version}");
+        ensure!(
+            (1..=3).contains(&version),
+            "Unsupported UFS version {version}"
+        );
         Ok(Self {
             path: path.to_owned(),
             header: Header {
@@ -474,7 +507,8 @@ impl Ufs {
             let length = u64_le(&head[..head_size]);
             let payload_offset = offset + 8;
             let available = length.min(self.header.physical_size - payload_offset);
-            let tag = (available >= 4 && head_size == 12).then(|| u32_le(&head[8..12]));
+            let tag = (available >= 4 && head_size == 12)
+                .then(|| canonical_tag(u32_le(&head[8..12]), self.header.version));
             records.push(Record {
                 offset,
                 payload_offset,
@@ -508,26 +542,105 @@ impl Ufs {
         namespace: &[u8],
         keep: impl Fn(&str) -> bool,
     ) -> Result<Vec<Member>> {
-        if self.header.encoded_names && namespace.is_empty() {
-            return Err(NeedsMetadataNamespace.into());
+        self.walk_tree(namespace, keep, |_| false, false)
+            .map(|d| d.files)
+    }
+
+    /// Decodes the full directory tree in O(folders + files) by following
+    /// `root_entry_offset -> Descriptor -> Table` links without walking the
+    /// linear record chain across sample payloads.
+    pub fn decode_directory_tree(&self, namespace: &[u8]) -> Result<Directory> {
+        self.walk_tree(namespace, |_| true, |_| false, true)
+    }
+
+    /// Like [`Self::decode_directory_tree`], but skips reading the scattered
+    /// per-file metadata records for entries where `defer(name)` returns true
+    /// (typically audio samples). Deferred entries carry exact `record_offset`,
+    /// `name`, `parent`, and `path`, with `offset == 0`, and can be resolved on
+    /// demand via [`Self::resolve_member`].
+    pub fn decode_directory_tree_lazy(
+        &self,
+        namespace: &[u8],
+        defer: impl Fn(&str) -> bool,
+    ) -> Result<Directory> {
+        self.walk_tree(namespace, |_| true, defer, true)
+    }
+
+    /// Resolves a deferred member (one with `offset == 0` returned by
+    /// [`Self::decode_directory_tree_lazy`]) by reading its single file record.
+    pub fn resolve_member(&self, member: &Member) -> Result<Member> {
+        if member.offset != 0 {
+            return Ok(member.clone());
+        }
+        let start = member.record_offset;
+        ensure!(start >= HEADER_SIZE, "UFS member offset points into header");
+        let payload = start + 8;
+        let have = self.header.physical_size.saturating_sub(payload).min(289) as usize;
+        ensure!(have >= 277, "UFS file record at {start} is truncated");
+        let mut buf = [0u8; 8 + 289];
+        let slice = &mut buf[..8 + have];
+        self.read_exact_at(start, slice)?;
+        let rec_len = u64_le(&slice[..8]).min(have as u64) as usize;
+        ensure!(rec_len >= 277, "UFS file record at {start} is truncated");
+        let b = &slice[8..8 + rec_len];
+        let tag = canonical_tag(u32_le(&b[..4]), self.header.version);
+        ensure!(
+            tag == FILE_TAG,
+            "UFS record at {start} is not a file ({tag:#x})"
+        );
+        Ok(Member {
+            record_offset: start,
+            name: member.name.clone(),
+            parent: member.parent,
+            path: member.path.clone(),
+            size: u64_le(&b[260..268]),
+            offset: u64_le(&b[268..276]),
+            mode: b[276].into(),
+            footer: b[277..].to_vec(),
+        })
+    }
+
+    fn walk_tree(
+        &self,
+        namespace: &[u8],
+        keep: impl Fn(&str) -> bool,
+        defer: impl Fn(&str) -> bool,
+        collect_folders: bool,
+    ) -> Result<Directory> {
+        if self.header.encoded_names {
+            if self.header.version <= 2 {
+                bail!(
+                    "UFS2 v{} encrypted metadata names require legacy key material",
+                    self.header.version
+                );
+            }
+            if namespace.is_empty() {
+                return Err(NeedsMetadataNamespace.into());
+            }
         }
         let key = crypto::metadata_key(namespace, &self.header.bank_name);
-        // The record whose payload starts at `payload`: its tag and up to
-        // `want` payload bytes (fewer at the end of the file).
-        let read = |payload: u64, want: u64| -> Result<(u32, Vec<u8>)> {
+        let version = self.header.version;
+        let physical_size = self.header.physical_size;
+        let mut file = self.open_snapshot()?;
+        // The record whose payload starts at `payload`: its canonical tag and
+        // up to `want` payload bytes (fewer at the end of the file).
+        let read_vec = |file: &mut File, payload: u64, want: u64| -> Result<(u32, Vec<u8>)> {
             let start = payload
                 .checked_sub(8)
                 .filter(|&s| s >= HEADER_SIZE)
                 .context("UFS link points into the header")?;
-            let have = self.header.physical_size.saturating_sub(payload).min(want);
+            let have = physical_size.saturating_sub(payload).min(want);
             ensure!(have >= 4, "UFS link at {payload} is past the end");
             let mut bytes = vec![0; 8 + have as usize];
-            self.read_exact_at(start, &mut bytes)?;
+            read_exact_positioned(file, start, &mut bytes)?;
             // Only what the record holds; the rest belongs to the next one.
             bytes.truncate(8 + have.min(u64_le(&bytes[..8])) as usize);
             ensure!(bytes.len() >= 12, "UFS record at {start} is empty");
-            let payload = bytes.split_off(8);
-            Ok((u32_le(&payload[..4]), payload))
+            let payload_bytes = bytes.split_off(8);
+            Ok((
+                canonical_tag(u32_le(&payload_bytes[..4]), version),
+                payload_bytes,
+            ))
         };
         let expect = |(tag, bytes): (u32, Vec<u8>), want: u32, need: usize| {
             ensure!(
@@ -537,59 +650,188 @@ impl Ufs {
             Ok(bytes)
         };
         let mut members = Vec::new();
+        let mut directories = Vec::new();
         let mut tables = HashSet::new();
+        let mut seen_folders = HashSet::new();
         let root = self.header.root_entry_offset;
-        let mut folders = vec![(
-            root,
-            String::new(),
-            expect(read(root, 268)?, DIRECTORY_TAG, 268)?,
-        )];
-        while let Some((folder, prefix, bytes)) = folders.pop() {
-            let descriptor = expect(read(u64_le(&bytes[260..268]), 28)?, DESCRIPTOR_TAG, 28)?;
-            let mut table = u64_le(&descriptor[12..20]);
+        let root_bytes = expect(read_vec(&mut file, root, 272)?, DIRECTORY_TAG, 268)?;
+        seen_folders.insert(root);
+        let mut folders: Vec<(u64, Option<u64>, String, String, Vec<u8>)> =
+            vec![(root, None, String::new(), String::new(), root_bytes)];
+        let mut child_buf = [0u8; 8 + 289];
+        while let Some((folder, parent_record, folder_name, prefix, bytes)) = folders.pop() {
+            let descriptor_off = u64_le(&bytes[260..268]);
+            let descriptor = expect(read_vec(&mut file, descriptor_off, 28)?, DESCRIPTOR_TAG, 28)?;
+            let child_index = u64_le(&descriptor[4..12]);
+            let first_table = u64_le(&descriptor[12..20]);
+            let last_table = u64_le(&descriptor[20..28]);
+            let mut table = first_table;
+            let mut previous = u64::MAX;
+            let mut batch: Vec<(usize, String, u64)> = Vec::new();
             while table != u64::MAX {
                 ensure!(
                     tables.insert(table) && tables.len() < MAX_RECORDS,
                     "UFS child tables loop or exceed the record limit"
                 );
-                let count = u32_le(&expect(read(table, 8)?, TABLE_TAG, 8)?[4..8]) as usize;
-                let used = 24 + count * 264;
-                let mut entries = expect(read(table, used as u64)?, TABLE_TAG, used)?;
+                let count =
+                    u32_le(&expect(read_vec(&mut file, table, 8)?, TABLE_TAG, 8)?[4..8]) as usize;
+                let used = 24usize
+                    .checked_add(count.checked_mul(264).context("UFS table size overflow")?)
+                    .context("UFS table size overflow")?;
+                let mut entries =
+                    expect(read_vec(&mut file, table, used as u64)?, TABLE_TAG, used)?;
                 for i in 0..count {
                     let at = 8 + i * 264;
+                    ensure!(
+                        entries[at..at + 264].iter().any(|&b| b != 0),
+                        "UFS child table at {table} entry {i} is zero-filled; \
+                         the bank file is incomplete or damaged"
+                    );
                     if self.header.encoded_names {
                         crypto::transform(&mut entries[at..at + 256], key, table + at as u64);
                     }
                     let name = text(&entries[at..at + 256])?;
+                    ensure_safe_component(&name, table + at as u64)?;
                     if !keep(&name) {
                         continue;
                     }
                     let child = u64_le(&entries[at + 256..at + 264]);
+                    let order = batch.len();
+                    batch.push((order, name, child));
+                }
+                let link_at = 8 + count * 264;
+                ensure!(
+                    u64_le(&entries[link_at..link_at + 8]) == previous,
+                    "UFS child table at {table} has inconsistent previous link"
+                );
+                previous = table;
+                table = u64_le(&entries[link_at + 8..link_at + 16]);
+            }
+            ensure!(
+                previous == last_table,
+                "UFS directory record {} has inconsistent last table",
+                folder - 8
+            );
+            let mut folder_children: Vec<(usize, u64)> = if collect_folders {
+                Vec::with_capacity(batch.len())
+            } else {
+                Vec::new()
+            };
+            let mut eager = Vec::new();
+            for (order, name, child) in batch {
+                let start = child
+                    .checked_sub(8)
+                    .filter(|&s| s >= HEADER_SIZE)
+                    .context("UFS link points into the header")?;
+                if defer(&name) {
+                    ensure!(
+                        members.len() < MAX_RECORDS,
+                        "UFS exceeds record resource limit"
+                    );
+                    if collect_folders {
+                        folder_children.push((order, start));
+                    }
                     let path = format!("{prefix}{name}");
-                    match read(child, 277)? {
-                        (DIRECTORY_TAG, b) if b.len() >= 268 => {
-                            folders.push((child, format!("{path}/"), b));
+                    members.push(Member {
+                        record_offset: start,
+                        name,
+                        parent: Some(folder - 8),
+                        path: Some(path),
+                        size: 0,
+                        offset: 0,
+                        mode: Protection::Clear,
+                        footer: Vec::new(),
+                    });
+                } else {
+                    eager.push((order, name, child, start));
+                }
+            }
+            // Sort by physical offset so eager child metadata reads hit sequential OS pages.
+            eager.sort_unstable_by_key(|&(_, _, child, _)| child);
+            for (order, name, child, start) in eager {
+                let have = physical_size.saturating_sub(child).min(289) as usize;
+                ensure!(have >= 4, "UFS link at {child} is past the end");
+                let slice = &mut child_buf[..8 + have];
+                read_exact_positioned(&mut file, start, slice)?;
+                let rec_len = u64_le(&slice[..8]).min(have as u64) as usize;
+                ensure!(rec_len >= 4, "UFS record at {start} is empty");
+                let b = &slice[8..8 + rec_len];
+                let tag = canonical_tag(u32_le(&b[..4]), version);
+                let path = format!("{prefix}{name}");
+                match tag {
+                    DIRECTORY_TAG if b.len() >= 268 => {
+                        ensure!(
+                            seen_folders.insert(child) && seen_folders.len() < MAX_RECORDS,
+                            "UFS directory tree contains a cycle or exceeds limit at {child}"
+                        );
+                        if collect_folders {
+                            folder_children.push((order, start));
                         }
-                        (FILE_TAG, b) if b.len() >= 277 => members.push(Member {
-                            record_offset: child - 8,
+                        folders.push((
+                            child,
+                            Some(folder - 8),
+                            name,
+                            format!("{path}/"),
+                            b.to_vec(),
+                        ));
+                    }
+                    FILE_TAG if b.len() >= 277 => {
+                        ensure!(
+                            members.len() < MAX_RECORDS,
+                            "UFS exceeds record resource limit"
+                        );
+                        if collect_folders {
+                            folder_children.push((order, start));
+                        }
+                        members.push(Member {
+                            record_offset: start,
                             name,
                             parent: Some(folder - 8),
                             path: Some(path),
                             size: u64_le(&b[260..268]),
                             offset: u64_le(&b[268..276]),
                             mode: b[276].into(),
-                            footer: Vec::new(),
-                        }),
-                        (tag, _) => bail!("UFS child {path} has an unknown record ({tag:#x})"),
+                            footer: b[277..].to_vec(),
+                        });
                     }
+                    _ => bail!("UFS child {path} has an unknown record ({tag:#x})"),
                 }
-                table = u64_le(&entries[used - 8..used]);
+            }
+            if collect_folders {
+                folder_children.sort_unstable_by_key(|&(order, _)| order);
+                let children: Vec<u64> = folder_children.into_iter().map(|(_, off)| off).collect();
+                let child_count = Some(children.len() as u32);
+                let folder_path = if parent_record.is_none() {
+                    Some(String::new())
+                } else {
+                    Some(prefix.trim_end_matches('/').to_owned())
+                };
+                directories.push(Folder {
+                    record_offset: folder - 8,
+                    name: folder_name,
+                    parent: parent_record,
+                    path: folder_path,
+                    children,
+                    child_descriptor: descriptor_off,
+                    child_index: Some(child_index),
+                    last_child_table: Some(last_table),
+                    child_table: Some(first_table),
+                    child_count,
+                    footer: bytes[268..].to_vec(),
+                });
             }
         }
         if namespace.is_empty() && members.iter().any(|m| m.mode == Protection::Metadata) {
             return Err(NeedsMetadataNamespace.into());
         }
-        Ok(members)
+        self.check_snapshot(&file)?;
+        Ok(Directory {
+            files: members,
+            directories,
+            records: Vec::new(),
+            warnings: Vec::new(),
+            metadata_key: key,
+        })
     }
 
     pub fn decode_directory(&self, namespace: &[u8]) -> Result<Directory> {
@@ -647,8 +889,16 @@ impl Ufs {
         let mut transform_bytes = 0u64;
         let total_start = phase_start();
         let io_before = audit.then(|| process_read_counters()).flatten();
-        if self.header.encoded_names && namespace.is_empty() {
-            return Err(NeedsMetadataNamespace.into());
+        if self.header.encoded_names {
+            if self.header.version <= 2 {
+                bail!(
+                    "UFS2 v{} encrypted metadata names require legacy key material",
+                    self.header.version
+                );
+            }
+            if namespace.is_empty() {
+                return Err(NeedsMetadataNamespace.into());
+            }
         }
         let start = phase_start();
         let records =
@@ -995,13 +1245,21 @@ impl Ufs {
                 .is_some_and(|end| end <= self.header.physical_size),
             "UFS member range exceeds physical container"
         );
+        if self.header.version <= 2 && member.mode != Protection::Clear {
+            bail!(
+                "UFS2 v{} encrypted members require legacy cipher support",
+                self.header.version
+            );
+        }
         let key = match member.mode {
             Protection::Clear => None,
             Protection::Metadata => Some(metadata_key),
             Protection::Content => Some(
                 content_key.context("UFS mode 2 member requires a caller-supplied content key")?,
             ),
-            Protection::Unknown(mode) => bail!("Unsupported UFS member encryption mode {mode}"),
+            Protection::Unknown(mode) => bail!(
+                "PACE/iLok hardware or cloud license required (UFS protection mode {mode} is iLok-bound)"
+            ),
         };
         Ok((member.offset, member.size, key))
     }
@@ -1024,13 +1282,21 @@ impl Ufs {
                 .is_some_and(|end| end <= self.header.physical_size),
             "UFS member range exceeds physical container"
         );
+        if self.header.version <= 2 && member.mode != Protection::Clear {
+            bail!(
+                "UFS2 v{} encrypted members require legacy cipher support",
+                self.header.version
+            );
+        }
         let key = match member.mode {
             Protection::Clear => None,
             Protection::Metadata => Some(metadata_key),
             Protection::Content => Some(
                 content_key.context("UFS mode 2 member requires a caller-supplied content key")?,
             ),
-            Protection::Unknown(mode) => bail!("Unsupported UFS member encryption mode {mode}"),
+            Protection::Unknown(mode) => bail!(
+                "PACE/iLok hardware or cloud license required (UFS protection mode {mode} is iLok-bound)"
+            ),
         };
         let size = usize::try_from(member.size).context("UFS member does not fit address space")?;
         let mut bytes = vec![0; size];
@@ -1598,5 +1864,129 @@ mod tests {
                 .is_err()
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn decode_directory_tree_supports_ufs2_v1_v2_v3_and_diagnostics_for_ufs1_and_ilok() {
+        use std::io::Write;
+        let root_dir =
+            std::env::temp_dir().join(format!("kontra-ufs-versions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root_dir);
+        std::fs::create_dir_all(&root_dir).unwrap();
+
+        // 1. Legacy UFS1 magic gives an explicit UFS1 diagnostic.
+        for magic in [b"UviFS", b"UVI S"] {
+            let p = root_dir.join("legacy.ufs");
+            let mut hdr = vec![0u8; 320];
+            hdr[..5].copy_from_slice(magic);
+            File::create(&p).unwrap().write_all(&hdr).unwrap();
+            let err = Ufs::open(&p).unwrap_err().to_string();
+            assert!(err.contains("UFS1"), "expected UFS1 diagnostic, got: {err}");
+        }
+
+        // 2. UFS2 v1, v2 (sequential tags 0x32534656..=0x3253465a), and v3 tree walk.
+        for version in [1u32, 2, 3] {
+            let file_tag = if version <= 2 { 0x3253_4656 } else { FILE_TAG };
+            let dir_tag = if version <= 2 {
+                0x3253_4657
+            } else {
+                DIRECTORY_TAG
+            };
+            let desc_tag = if version <= 2 {
+                0x3253_4658
+            } else {
+                DESCRIPTOR_TAG
+            };
+            let tbl_tag = if version <= 2 { 0x3253_465a } else { TABLE_TAG };
+
+            let mut bytes = vec![0u8; 320];
+            bytes[..4].copy_from_slice(b"UFS2");
+            bytes[4..8].copy_from_slice(&version.to_le_bytes());
+            bytes[8..24].fill(version as u8);
+            bytes[48..55].copy_from_slice(b"VerBank");
+            bytes[304] = 0;
+
+            let push_rec = |buf: &mut Vec<u8>, payload: &[u8]| -> u64 {
+                buf.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+                let payload_off = buf.len() as u64;
+                buf.extend_from_slice(payload);
+                payload_off
+            };
+
+            let sample_body = b"hello-ufs-version-data";
+            let sample_off = push_rec(&mut bytes, sample_body);
+
+            let mut f_rec = vec![0u8; 289];
+            f_rec[..4].copy_from_slice(&file_tag.to_le_bytes());
+            f_rec[4..14].copy_from_slice(b"patch.uvip");
+            f_rec[260..268].copy_from_slice(&(sample_body.len() as u64).to_le_bytes());
+            f_rec[268..276].copy_from_slice(&sample_off.to_le_bytes());
+            f_rec[276] = 0; // Clear
+            let f_off = push_rec(&mut bytes, &f_rec);
+
+            let mut ilok_rec = vec![0u8; 289];
+            ilok_rec[..4].copy_from_slice(&file_tag.to_le_bytes());
+            ilok_rec[4..12].copy_from_slice(b"ilok.bin");
+            ilok_rec[260..268].copy_from_slice(&8u64.to_le_bytes());
+            ilok_rec[268..276].copy_from_slice(&sample_off.to_le_bytes());
+            ilok_rec[276] = 3; // Protection::Unknown(3) -> PACE/iLok
+            let ilok_off = push_rec(&mut bytes, &ilok_rec);
+
+            // Child table for root folder (2 entries).
+            let mut tbl = vec![0u8; 24 + 2 * 264];
+            tbl[..4].copy_from_slice(&tbl_tag.to_le_bytes());
+            tbl[4..8].copy_from_slice(&2u32.to_le_bytes());
+            tbl[8..18].copy_from_slice(b"patch.uvip");
+            tbl[8 + 256..8 + 264].copy_from_slice(&f_off.to_le_bytes());
+            tbl[8 + 264..8 + 264 + 8].copy_from_slice(b"ilok.bin");
+            tbl[8 + 264 + 256..8 + 264 + 264].copy_from_slice(&ilok_off.to_le_bytes());
+            let link_at = 8 + 2 * 264;
+            tbl[link_at..link_at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            tbl[link_at + 8..link_at + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+            let tbl_off = push_rec(&mut bytes, &tbl);
+
+            let mut desc = vec![0u8; 28];
+            desc[..4].copy_from_slice(&desc_tag.to_le_bytes());
+            desc[12..20].copy_from_slice(&tbl_off.to_le_bytes());
+            desc[20..28].copy_from_slice(&tbl_off.to_le_bytes());
+            let desc_off = push_rec(&mut bytes, &desc);
+
+            let mut root_rec = vec![0u8; 272];
+            root_rec[..4].copy_from_slice(&dir_tag.to_le_bytes());
+            root_rec[260..268].copy_from_slice(&desc_off.to_le_bytes());
+            let root_off = push_rec(&mut bytes, &root_rec);
+
+            let phys = bytes.len() as u64;
+            bytes[32..40].copy_from_slice(&phys.to_le_bytes());
+            bytes[40..48].copy_from_slice(&root_off.to_le_bytes());
+
+            let p = root_dir.join(format!("v{version}.ufs"));
+            File::create(&p).unwrap().write_all(&bytes).unwrap();
+            let ufs = Ufs::open(&p).unwrap();
+            assert_eq!(ufs.header.version, version);
+            let tree = ufs.decode_directory_tree(&[]).unwrap();
+            let linear = ufs.decode_directory(&[]).unwrap();
+            assert_eq!(tree.files.len(), 2);
+            assert_eq!(tree.files.len(), linear.files.len());
+            let clear = tree.files.iter().find(|m| m.name == "patch.uvip").unwrap();
+            assert_eq!(clear.path.as_deref(), Some("patch.uvip"));
+            assert_eq!(
+                ufs.read_member(clear, tree.metadata_key, None).unwrap(),
+                sample_body
+            );
+            let ilok = tree.files.iter().find(|m| m.name == "ilok.bin").unwrap();
+            assert_eq!(ilok.mode, Protection::Unknown(3));
+            let err = ufs
+                .locate(ilok, tree.metadata_key, None)
+                .unwrap_err()
+                .to_string();
+            if version == 3 {
+                assert!(
+                    err.contains("PACE/iLok"),
+                    "expected PACE/iLok error, got: {err}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&root_dir).unwrap();
     }
 }

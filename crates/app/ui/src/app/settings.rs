@@ -4,15 +4,24 @@
 use morf::prelude::*;
 
 use super::{Action, App, Build, Presentation, SCALES, Sheet};
-use crate::kit::{self, Icon, button, icon_button, interactive, latch, rule, section};
-use crate::theme::{self, CONTROL, HAIR, INSET, Look, SPACE, TEXT, TIGHT, TOKENS, secondary};
+use crate::kit::{self, Icon, button, icon_button, latch, rule, section};
+use crate::theme::{self, CONTROL, HAIR, INSET, Look, SPACE, TEXT, TIGHT, TOKENS, ink, secondary};
+use kontra_design::{a11y_button, activated, fade};
 
 /// A labelled row: the label takes the room left, the control sits at the end.
 fn line(label: &str, control: El) -> El {
-    row![body(label.to_owned()).lines(1).min_w(0).grow(1), control]
-        .gap(SPACE)
-        .align(Align::Center)
-        .min_h(CONTROL)
+    row![
+        body(label.to_owned())
+            .text_size(TEXT + HAIR)
+            .fill(ink())
+            .lines(1)
+            .min_w(0)
+            .grow(1),
+        control
+    ]
+    .gap(SPACE)
+    .align(Align::Center)
+    .min_h(CONTROL)
 }
 
 /// A titled block of rows, left aligned, rows stretched to its width.
@@ -26,7 +35,12 @@ fn group(title: &str, rows: Vec<El>) -> El {
 /// The settings sheet's body: two balanced columns (Library, MIDI & Output,
 /// About on the left; Interface and Appearance on the right) so every section
 /// is separated clearly and fits on screen without hiding controls off-fold.
-pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
+pub(super) fn view(
+    ui: &mut Ui,
+    app: &mut App,
+    out: &mut Vec<Action>,
+    floating: &mut Option<El>,
+) -> El {
     let left = col![
         library(ui, app, out),
         rule(),
@@ -39,17 +53,22 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     .flex(1)
     .min_w(0);
     // Equal halves: long folder paths ellipsize instead of squeezing this one.
-    let right = col![interface(ui, app, out), rule(), appearance(ui, app, out)]
-        .gap(SPACE)
-        .align(Align::Stretch)
-        .flex(1)
-        .min_w(0);
+    let right = col![
+        interface(ui, app, out, floating),
+        rule(),
+        appearance(ui, app, out, floating),
+    ]
+    .gap(SPACE)
+    .align(Align::Stretch)
+    .flex(1)
+    .min_w(0);
     // A column scrolls down; a scrolling row would scroll sideways and keep
     // its full height, spilling a long folder list out of the sheet.
     col![
         row![left, kit::vrule(), right]
             .gap(INSET * 2.)
             .align(Align::Stretch)
+            .pad(kit::edges(0., SPACE * 1.5, 0., 0.))
     ]
     .align(Align::Stretch)
     .scroll()
@@ -84,7 +103,11 @@ fn library(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     if app.folders.is_empty() {
         rows.push(caption("No folders yet").fill(secondary()));
     }
-    rows.push(row![rescan.el, add.el].gap(SPACE).right());
+    rows.push(
+        row![spacer(), rescan.el, add.el]
+            .gap(SPACE)
+            .w(Len::Pct(100.)),
+    );
     // One short status; the path, or what to do, on hover.
     let (path, found) = &app.snapshot_folder;
     let (said, tip) = match found {
@@ -109,7 +132,7 @@ fn library(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     group("Library", rows)
 }
 
-fn interface(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
+fn interface(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>, floating: &mut Option<El>) -> El {
     let labels: Vec<String> = SCALES.iter().map(|s| format!("{s}%")).collect();
     let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     let percent = if app.view.scale == 0 {
@@ -119,7 +142,7 @@ fn interface(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     };
     let at = SCALES.iter().position(|&s| s == percent);
     let current = at.and_then(|n| refs.get(n)).copied().unwrap_or("100%");
-    let size = kit::dropdown(
+    let (size_el, size_pop, size_changed) = kontra_design::dropdown_floating(
         ui,
         &mut app.view.menu,
         "scale",
@@ -127,12 +150,15 @@ fn interface(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         &refs,
         at,
     );
-    if let Some(&s) = size.changed.and_then(|n| SCALES.get(n)) {
+    if size_pop.is_some() {
+        *floating = size_pop;
+    }
+    if let Some(&s) = size_changed.and_then(|n| SCALES.get(n)) {
         app.view.scale = s;
         out.push(Action::Scale(s));
     }
     let faces = ["Fit", "100%", "150%", "200%"];
-    let face = kit::dropdown(
+    let (face_el, face_pop, face_changed) = kontra_design::dropdown_floating(
         ui,
         &mut app.view.menu,
         "face-scale",
@@ -144,13 +170,16 @@ fn interface(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         &faces,
         Some(app.view.face_scale),
     );
-    if let Some(n) = face.changed {
+    if face_pop.is_some() {
+        *floating = face_pop;
+    }
+    if let Some(n) = face_changed {
         app.view.face_scale = n;
     }
     let at = Presentation::ALL
         .iter()
         .position(|l| *l == app.view.face_look);
-    let look = kit::dropdown(
+    let (look_el, look_pop, look_changed) = kontra_design::dropdown_floating(
         ui,
         &mut app.view.menu,
         "face-look",
@@ -164,27 +193,30 @@ fn interface(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         &Presentation::LABELS,
         at,
     );
-    if let Some(&l) = look.changed.and_then(|a| Presentation::ALL.get(a)) {
+    if look_pop.is_some() {
+        *floating = look_pop;
+    }
+    if let Some(&l) = look_changed.and_then(|a| Presentation::ALL.get(a)) {
         app.view.face_look = l;
     }
     group(
         "Interface",
         vec![
-            line("Interface scale", size.el),
-            line("Library view size", face.el),
-            line("Library look", look.el),
+            line("Interface scale", size_el),
+            line("Library view size", face_el),
+            line("Library look", look_el),
         ],
     )
 }
 
 /// Presets, a tint and each colour token; every edit applies at once and
 /// goes to the host to save.
-fn appearance(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
+fn appearance(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>, floating: &mut Option<El>) -> El {
     let before = theme::look();
     let mut look = before;
     let names: Vec<&str> = Look::PRESETS.iter().map(|(n, _)| *n).collect();
     let at = Look::PRESETS.iter().position(|(_, l)| *l == look);
-    let preset = kit::dropdown(
+    let (preset_el, preset_pop, preset_changed) = kontra_design::dropdown_floating(
         ui,
         &mut app.view.menu,
         "theme-preset",
@@ -196,7 +228,10 @@ fn appearance(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         &names,
         at,
     );
-    if let Some(&(_, l)) = preset.changed.and_then(|n| Look::PRESETS.get(n)) {
+    if preset_pop.is_some() {
+        *floating = preset_pop;
+    }
+    if let Some(&(_, l)) = preset_changed.and_then(|n| Look::PRESETS.get(n)) {
         look = l;
     }
     let mut tint = f64::from(look.tint());
@@ -219,7 +254,7 @@ fn appearance(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let mut rows = vec![
         line(
             "Theme",
-            row![preset.el, reset.el].gap(SPACE).align(Align::Center),
+            row![preset_el, reset.el].gap(SPACE).align(Align::Center),
         ),
         line("Tint", slider.el),
     ];
@@ -228,34 +263,30 @@ fn appearance(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         let Some(mut color) = look.get(key) else {
             continue;
         };
-        let hit = ui.get(id.as_str()).activated();
+        let hit = activated(ui, id.as_str());
         let open = kit::toggle(ui, &mut app.view.menu, &id, hit);
-        let swatch = interactive(
-            row![
-                block(TEXT, TEXT)
-                    .fill(color)
-                    .stroke(Role::Ink.alpha(0.3))
-                    .stroke_width(HAIR),
-                caption(theme::hex(color)).fill(Role::Ink).lines(1),
-            ]
-            .gap(TIGHT)
-            .align(Align::Center)
-            .pad((TIGHT * 1.5, 0))
-            .h(CONTROL * 0.9)
-            .focusable()
-            .a11y(A11y::Button)
-            .named(format!("{label} colour"))
-            .id(id.clone()),
-        );
-        let mut control = vec![swatch];
+        let swatch = row![
+            block(TEXT, TEXT)
+                .fill(color)
+                .stroke(fade(Role::Ink, 0.3), HAIR),
+            caption(theme::hex(color)).fill(ink()).lines(1),
+        ]
+        .gap(TIGHT)
+        .align(Align::Center)
+        .pad((TIGHT * 1.5, 0.0))
+        .h(CONTROL * 0.9)
+        .focusable()
+        .cursor(Cursor::Pointer)
+        .a11y(a11y_button(format!("{label} colour")))
+        .id(id.clone());
         if open {
-            let picker = color_picker(ui, format!("{id}-picker"), &mut color, ColorOpts::default());
+            let picker = kontra_design::color_picker(ui, &id, &mut color);
             if picker.changed {
                 look.set(key, color);
             }
-            control.push(kit::popup(&id, picker.el));
+            *floating = Some(kit::popup(ui, &id, picker.el));
         }
-        rows.push(line(label, stack(control)));
+        rows.push(line(label, swatch));
     }
     if look != before {
         theme::set_look(look);
@@ -392,7 +423,7 @@ fn plain(s: &str) -> String {
 }
 
 /// About: the build on the left, the changelog scrolling on the right.
-fn about_view(ui: &mut Ui, build: &Build) -> El {
+fn about_view(_ui: &mut Ui, build: &Build) -> El {
     let fact = |k: &str, v: &str, id: &str| {
         row![
             caption(k.to_owned())
@@ -400,7 +431,7 @@ fn about_view(ui: &mut Ui, build: &Build) -> El {
                 .w(TEXT * 5.)
                 .shrink(0),
             caption(v.to_owned())
-                .fill(Role::Ink)
+                .fill(ink())
                 .lines(2)
                 .min_w(0)
                 .grow(1)
@@ -412,7 +443,10 @@ fn about_view(ui: &mut Ui, build: &Build) -> El {
     let left = col![
         row![title("KONTRA")].align(Align::Center),
         caption("One engine that plays Kontakt, UVI and SFZ libraries as they were written.")
-            .fill(secondary()),
+            .fill(secondary())
+            .wrap_text()
+            .w(Len::Pct(100.))
+            .min_w(0),
         rule(),
         fact("Version", build.version, "about-version"),
         fact("Commit", build.revision, "about-revision"),
@@ -428,9 +462,7 @@ fn about_view(ui: &mut Ui, build: &Build) -> El {
     // while the list scrolls under them (`changelog` is a `&'static str`,
     // so where it lives is what it is).
     let text = build.changelog;
-    let log = ui.memo("about-changelog-log", (text.as_ptr(), text.len()), |_| {
-        changelog_list(text)
-    });
+    let log = changelog_list(text);
     let right = col![
         row![section("Changelog")].align(Align::Center),
         col![log].scroll().id("about-changelog").min_h(0).grow(1),
@@ -454,7 +486,8 @@ fn changelog_list(text: &str) -> El {
         log.push(
             row![
                 body(r.heading)
-                    .text_weight(Weight::SEMIBOLD)
+                    .fill(ink())
+                    .axes(&[("wght", kontra_design::WEIGHT_SEMIBOLD)])
                     .lines(1)
                     .min_w(0)
             ]
@@ -464,7 +497,13 @@ fn changelog_list(text: &str) -> El {
         // the scroller each frame, so the cost follows the count of nodes.
         let lines: Vec<String> = r.lines.iter().map(|l| format!("•  {l}")).collect();
         if !lines.is_empty() {
-            log.push(caption(lines.join("\n")).fill(Role::Ink).min_w(0));
+            log.push(
+                caption(lines.join("\n"))
+                    .fill(ink())
+                    .wrap_text()
+                    .w(Len::Pct(100.))
+                    .min_w(0),
+            );
         }
     }
     col(log)
@@ -473,37 +512,48 @@ fn changelog_list(text: &str) -> El {
         .pad(kit::edges(0., SPACE, 0., 0.))
 }
 
-/// The open sheet: Settings, a preset dialog or About.
-pub(super) fn sheet(ui: &mut Ui, app: &mut App, which: Sheet, out: &mut Vec<Action>) -> El {
+/// The open sheet: Settings, a preset dialog or About, plus any hoisted
+/// floating popup so menus and colour pickers paint above the clipped sheet.
+pub(super) fn sheet(
+    ui: &mut Ui,
+    app: &mut App,
+    which: Sheet,
+    out: &mut Vec<Action>,
+) -> (El, Option<El>) {
+    let had_menu = app.view.menu.is_some();
+    let mut floating = None;
     let (title, content) = match which {
-        Sheet::Settings => ("Settings", view(ui, app, out)),
+        Sheet::Settings => ("Settings", view(ui, app, out, &mut floating)),
         Sheet::SavePreset(n) | Sheet::RenamePreset(n) | Sheet::DeletePreset(n) => {
             super::preset::sheet(ui, app, n, which, out)
         }
         Sheet::About => ("About", about_view(ui, &app.build)),
     };
     let r = kit::sheet(ui, "sheet", title, content);
-    if r.changed {
+    if r.changed && (!had_menu || activated(ui, "sheet-close")) {
         app.view.sheet = None;
     }
-    match which {
+    let card = match which {
         Sheet::About => {
             r.el.w(Len::Pct(100.))
                 .h(Len::Pct(100.))
-                .max_size((TEXT * 64., TEXT * 46.))
+                .max_w(TEXT * 64.)
+                .max_h(TEXT * 46.)
                 .shrink(1)
                 .min_w(0)
                 .min_h(0)
         }
         Sheet::Settings => {
             r.el.w(Len::Pct(100.))
-                .max_size((TEXT * 60., TEXT * 42.))
+                .max_w(TEXT * 60.)
+                .max_h(TEXT * 42.)
                 .shrink(1)
                 .min_w(0)
                 .min_h(0)
         }
         _ => r.el,
-    }
+    };
+    (card, floating)
 }
 
 #[cfg(test)]

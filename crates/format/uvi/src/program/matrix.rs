@@ -89,14 +89,22 @@ pub(super) fn live(program: Node, connection: Node, group: &mut ir::Group) -> Op
     )))
 }
 
-/// An additive connection as a blend's term.
+/// An additive connection as a blend's term (or centered macro delta when `ConnectionMode=1`).
 pub(super) fn term(
     program: Node,
     input: Node,
     mut lfos: Option<&mut Vec<ir::Lfo>>,
 ) -> Option<ir::Term> {
     if flag(input, "ConnectionMode") {
-        return None;
+        let m = source_node(program, input)?;
+        let id = live_macro(program, m)?;
+        let m0 = num(m, "Value", 0.0).ok()? as f32;
+        let amount = num(input, "Ratio", 1.0).ok()? as f32;
+        return Some(ir::Term {
+            input: xfer(ir::Source::Macro(id), vec![-m0, 1.0 - m0], false),
+            amount,
+            factors: Vec::new(),
+        });
     }
     let mut amount = num(input, "Ratio", 1.0).ok()? as f32;
     let mut factors = Vec::new();
@@ -432,8 +440,9 @@ pub(super) fn live_macro(program: Node, node: Node) -> Option<u16> {
             .flat_map(|c| c.children())
             .filter(Node::is_element)
     };
-    (scripted(program) || layers().any(scripted)).then_some(())?;
     let owner = node.parent()?.parent()?;
+    let exposed_program_macro = owner == program && flag(node, "Public");
+    (scripted(program) || layers().any(scripted) || exposed_program_macro).then_some(())?;
     let owner = if owner == program {
         0
     } else {

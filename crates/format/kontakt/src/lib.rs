@@ -4,12 +4,14 @@
 
 use kontra_kontakt_effects::amps::{ac_box, bass_pro, hot_solo, jump, twang, van51};
 use kontra_kontakt_effects::{
-    amps, bite, cabinet, cat, choral, core_cell, cry_wah, delays, dstortion, dynamics, dyx, flair,
-    freak, kolor, legacy_reverb, mangling, phasis, plate_reverb, psyche, ringmod, rotator,
-    skreamer, skreamer_deluxe, stereo_tune, supergt, tape, twin_delay, vibrato,
+    amps, bite, cabinet, cat, choral, core_cell, cry_wah, delays, dstortion, dynamics, dyx,
+    ep_preamps, flair, freak, fuzz, kolor, legacy_reverb, mangling, phasis, plate_reverb, psyche,
+    reverb_delight, ringmod, rotator, skreamer, skreamer_deluxe, stereo_tune, supergt,
+    surround_panner, tape, twin_delay, vibrato,
 };
 
 mod access;
+mod aet;
 #[cfg(test)]
 mod audit;
 mod clocked;
@@ -22,6 +24,7 @@ mod ignored;
 mod impulse;
 mod laws;
 mod links;
+mod modulation;
 mod multi;
 pub use multi::{
     Multi, Slot, is_multi, load as multi_load, scripts as multi_scripts, slots as multi,
@@ -57,6 +60,7 @@ pub use engine_pars::{accepts, engine_pars, held, lfo_units, owner};
 pub use resources::LIMIT as RESOURCE_LIMIT;
 pub use resources::Resources;
 pub use reverb::{reverb, reverb_laws, reverb_networks};
+pub use samples::{search_roots, set_search_roots};
 pub use script_knobs::slot_types;
 pub use wavetable::{mod_kinds, warp_modes};
 
@@ -198,8 +202,23 @@ pub fn load_known(path: &Path, known: &[std::path::PathBuf]) -> Result<ir::Instr
             container::opened(path)
         })?;
     kontra_format::timing::measure(kontra_format::timing::Stage::Translate, || {
-        translate::instrument(path, &chunks, monolith, &[], encrypted, None)
+        instrument_of(path, &chunks, monolith, encrypted)
     })
+}
+
+/// The instrument of a chunk stream: its program, or for a multi (`.nkm`)
+/// or instrument bank (`.nkb`) the one [`multi`] picks where a single
+/// instrument is asked for, the rest named in its diagnostics.
+pub(crate) fn instrument_of(
+    path: &Path,
+    chunks: &ni_file::kontakt::KontaktChunks,
+    monolith: Option<ni_file::file_container::NIFileContainer>,
+    encrypted: Option<bool>,
+) -> Result<ir::Instrument, Error> {
+    if multi::is_multi_stream(chunks) {
+        return multi::instrument(path, chunks, monolith, encrypted);
+    }
+    translate::instrument(path, chunks, monolith, &[], encrypted, None)
 }
 
 fn is_kontakt_extension(path: &Path) -> bool {

@@ -10,5 +10,8 @@ description = "Live behaviour state on top of a plan: articulation switch, contr
 workspace = true
 
 [dependencies]
+moose-dsp = { workspace = true, features = ["fft"] }
 kontra-ir = { path = "../../model/ir" }
 kontra-plan = { path = "../plan" }
+kontra-stream = { path = "../stream" }
+kontra-voice = { path = "../voice" }

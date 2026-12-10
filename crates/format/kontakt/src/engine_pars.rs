@@ -151,14 +151,7 @@ const ACCEPTS: &[(&str, i32, i32)] = accepts! {
 };
 
 /// Filter-slot controls with no processor yet.
-const UNCARRIED_FILTER: &[&str] = &ep_list![
-    GAIN,
-    BANDWIDTH,
-    FILTER_LADDER_HQ,
-    LP_CUTOFF,
-    HP_CUTOFF,
-    S1200_FILTER_MODE
-];
+const UNCARRIED_FILTER: &[&str] = &[];
 
 /// Parameter families (a trailing `_` is a prefix, else exact name) -> effect type.
 const OWNERS: &[(&str, &str)] = owners! {
@@ -203,10 +196,11 @@ pub(crate) const CRITERIA: [&str; 11] = ep_list![
     START_CRITERIA_SEQ_ONLY,
 ];
 
-/// Other held group controls, and what a set keeps.
-const GROUP_HELD: [(&str, ir::HeldSet); 2] = [
+/// Other held group/engine special controls, and what a set keeps.
+const GROUP_HELD: [(&str, ir::HeldSet); 3] = [
     ("$ENGINE_PAR_VOICE_GROUP", ir::HeldSet::Keep),
     ("$ENGINE_PAR_POST_FX_SLOT", ir::HeldSet::Drop),
+    ("$ENGINE_PAR_MIDI_CHANNEL", ir::HeldSet::Keep),
 ];
 
 /// The names with an engine parameter of their own.
@@ -274,6 +268,10 @@ const FIXED: &[(&str, ir::EnginePar)] = {
             SENDLEVEL_2 => P::SendLevel(2),         SENDLEVEL_3 => P::SendLevel(3),
             SENDLEVEL_4 => P::SendLevel(4),         SENDLEVEL_5 => P::SendLevel(5),
             SENDLEVEL_6 => P::SendLevel(6),         SENDLEVEL_7 => P::SendLevel(7),
+            SENDLEVEL_SMOOTHED_0 => P::SendLevel(0), SENDLEVEL_SMOOTHED_1 => P::SendLevel(1),
+            SENDLEVEL_SMOOTHED_2 => P::SendLevel(2), SENDLEVEL_SMOOTHED_3 => P::SendLevel(3),
+            SENDLEVEL_SMOOTHED_4 => P::SendLevel(4), SENDLEVEL_SMOOTHED_5 => P::SendLevel(5),
+            SENDLEVEL_SMOOTHED_6 => P::SendLevel(6), SENDLEVEL_SMOOTHED_7 => P::SendLevel(7),
             RV2_MOD => P::Reverb(R::Modulation),    RV2_TYPE => P::ReverbNetwork,
             RV2_TIME => P::Reverb(R::Seconds),      RV2_SIZE => P::Reverb(R::Size),
             RV2_DAMPING => P::Reverb(R::Damping),   RV2_DIFF => P::Reverb(R::Diffusion),
@@ -425,5 +423,65 @@ mod tests {
             .map(|(name, _)| name)
             .collect();
         assert!(orphans.is_empty(), "{orphans:?}");
+    }
+
+    #[test]
+    fn commercial_engine_pars_are_registered_and_active() {
+        let rows = super::engine_pars();
+        let find = |name: &str| {
+            rows.iter()
+                .find(|r| r.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        for name in [
+            "$ENGINE_PAR_GAIN",
+            "$ENGINE_PAR_BANDWIDTH",
+            "$ENGINE_PAR_SCOMP_LINK",
+            "$ENGINE_PAR_DL_TIME_UNIT",
+            "$ENGINE_PAR_DISTORTION_TYPE",
+            "$ENGINE_PAR_SUPERGT_CHANNEL_LINK_MODE",
+            "$ENGINE_PAR_DS_MONO",
+            "$ENGINE_PAR_TR_SMOOTH",
+            "$ENGINE_PAR_SENDLEVEL_SMOOTHED_0",
+            "$ENGINE_PAR_SENDLEVEL_SMOOTHED_1",
+            "$ENGINE_PAR_SENDLEVEL_SMOOTHED_2",
+            "$ENGINE_PAR_SENDLEVEL_SMOOTHED_3",
+            "$ENGINE_PAR_SENDLEVEL_SMOOTHED_4",
+            "$ENGINE_PAR_SENDLEVEL_SMOOTHED_5",
+            "$ENGINE_PAR_SENDLEVEL_SMOOTHED_6",
+            "$ENGINE_PAR_SENDLEVEL_SMOOTHED_7",
+        ] {
+            let par = find(name);
+            assert!(
+                matches!(
+                    par.drives,
+                    kontra_ir::Drives::Knob(_, _) | kontra_ir::Drives::Engine(_)
+                ),
+                "{name} must be wired"
+            );
+            assert!(
+                !matches!(
+                    par.drives,
+                    kontra_ir::Drives::Engine(kontra_ir::EnginePar::Opaque(_))
+                ),
+                "{name} must not be Opaque"
+            );
+        }
+        // MIDI_CHANNEL is registered and routes via set_special_par.
+        let _ = find("$ENGINE_PAR_MIDI_CHANNEL");
+        // All 11 START_CRITERIA_* match Kontakt 8.13's empirical read-only HeldSet::Drop.
+        for name in super::CRITERIA {
+            let par = find(name);
+            assert!(
+                matches!(
+                    par.drives,
+                    kontra_ir::Drives::Engine(kontra_ir::EnginePar::GroupHeld {
+                        set: kontra_ir::HeldSet::Drop,
+                        ..
+                    })
+                ),
+                "{name} must use HeldSet::Drop per Kontakt 8.13 engine_par_clamp.tsv"
+            );
+        }
     }
 }

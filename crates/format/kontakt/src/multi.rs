@@ -1,9 +1,13 @@
-//! A multi (`.nkm`): its bank's slots, each an instrument of its own.
+//! A multi (`.nkm`): its bank's slots, each an instrument of its own; and
+//! an instrument bank (`.nkb`), read as a multi of one slot.
 //!
 //! The bank (chunk 0x03) holds a slot list of up to 64 program containers;
-//! each holds a program list whose programs are the slot's instrument, as an
-//! `.nki` stores it. Each slot's program is cut out as its own chunk and
-//! translated as an instrument, with the multi's file table beside it.
+//! each holds a program list (0x36) of up to 128 programs, each under the
+//! MIDI program change that selects it, stored as an `.nki` stores its
+//! program. An instrument bank is one such program container at the root.
+//! Every program is cut out as its own chunk and translated as an
+//! instrument, with the file's file table beside it: a slot's first
+//! program is the instrument it plays, the others its bank.
 //!
 //! Where a slot listens and plays (measured with the native oracle: a multi
 //! Kontakt 8 built with known channels, outputs, volumes and pans, saved and
@@ -21,27 +25,64 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use kontra_ir as ir;
-use ni_file::kontakt::objects::{Bank, FNTableImpl, Program};
+use ni_file::kontakt::objects::{
+    Bank, FNTableImpl, MidiPortMaps, MultiSlots, OutputConfiguration, Program, ProgramContainer,
+};
 use ni_file::kontakt::{Chunk, KontaktChunks, StructuredObject};
 
-use crate::{Error, container, translate};
+use crate::{Error, container, laws, translate};
 
 const PROGRAM: u16 = 0x28;
+const PROGRAM_CONTAINER: u16 = 0x29;
 const PROGRAM_LIST: u16 = 0x36;
 const FILE_TABLE: u16 = 0x4b;
 const OLD_FILE_TABLE: u16 = 0x3d;
+const OUTPUT_CONFIGURATION: u16 = 0x3e;
 const SLOT_TABLE: u16 = 0x48;
+const MIDI_PORT_MAPS: u16 = 0x49;
+const SESSION_STATE: u16 = 0x0f02;
 const SCRIPT: u16 = 0x06;
+
+/// Bank-level master settings decoded from `Bank` (`0x03`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BankMaster {
+    pub name: String,
+    pub volume_db: f32,
+    pub tune: f64,
+    pub tempo: i32,
+}
+
+/// One output/aux mixer channel strip decoded from `BOutputConfiguration` (`0x3e`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputStrip {
+    pub index: usize,
+    pub name: String,
+    pub channels: u16,
+    /// `-1` on main strips; 0-based aux index on aux strips.
+    pub routing: i16,
+    pub level: f32,
+    pub fx: Vec<Option<ir::Effect>>,
+}
 
 /// One slot of a multi: where it sits and the instrument it holds.
 #[derive(Debug)]
 pub struct Slot {
     /// Its place in the multi, 0 to 63.
     pub index: u16,
+    /// The program it plays: the first of its program list.
     pub instrument: ir::Instrument,
+    /// The MIDI program change that selects [`Self::instrument`] (0 to 127).
+    pub program: u16,
+    /// The slot's other programs when it holds an instrument bank (`.nkb`):
+    /// each with the program change that selects it, in list order.
+    pub bank: Vec<(u16, ir::Instrument)>,
     /// The MIDI channel it listens on: 0 for every channel, else 1 to 64
     /// (channels 1 to 16 of ports A to D).
     pub channel: u16,
+    /// Per-slot byte flag from `MultiSlots` (`0x48`).
+    pub midi_flag: u8,
+    /// Per-slot extra `u32` routing/aux values from `MultiSlots` (`0x48`).
+    pub slot_values: Vec<u32>,
     /// The stereo output it plays into, from 0.
     pub output: u16,
     /// Whether it sounds itself: a zone plays something other than digital
@@ -49,13 +90,50 @@ pub struct Slot {
     pub sounds: bool,
 }
 
-/// A multi's decoded slots, multi scripts, and per-slot load failures, read
-/// from the `.nkm` in a single open/decrypt pass.
+/// A multi's decoded slots, multi scripts, bank/output/MIDI/session metadata,
+/// and per-slot load failures, read from the `.nkm` (or `.nkb`).
 #[derive(Debug)]
 pub struct Multi {
     pub slots: Vec<Slot>,
     pub scripts: Vec<ir::Script>,
+    pub master: BankMaster,
+    pub outputs: Vec<OutputStrip>,
+    pub channel_map: Vec<u32>,
+    pub midi_ports: Option<[Vec<u32>; 4]>,
+    pub session_state: Option<Vec<u8>>,
     pub failed: Vec<String>,
+}
+
+/// What a multi or bank file holds at its root: a multi's bank (0x03) of
+/// up to 64 slots, or an instrument bank's single program container (0x29)
+/// whose program list holds up to 128 programs, one per program change.
+enum Root {
+    Bank(Bank),
+    Container(ProgramContainer),
+}
+
+impl Root {
+    fn of(path: &Path, chunks: &KontaktChunks) -> Result<Self, Error> {
+        let decode = |what| move |e: ni_file::Error| Error::new(path, what, e);
+        if let Some(bank) = chunks.find_first(ni_file::kontakt::objects::KONTAKT_BANK_ID) {
+            return Bank::try_from(bank).map(Self::Bank).map_err(decode("bank"));
+        }
+        if let Some(container) = chunks.find_first(PROGRAM_CONTAINER) {
+            return (ProgramContainer::try_from(container))
+                .map(Self::Container)
+                .map_err(decode("program container"));
+        }
+        Err(Error::new(path, "multi", "no bank or program container"))
+    }
+}
+
+/// Whether a chunk stream is a multi or an instrument bank rather than a
+/// single instrument: it has no program of its own at its root.
+pub(crate) fn is_multi_stream(chunks: &KontaktChunks) -> bool {
+    chunks.find_first(PROGRAM).is_none()
+        && (chunks.find_first(ni_file::kontakt::objects::KONTAKT_BANK_ID))
+            .or_else(|| chunks.find_first(PROGRAM_CONTAINER))
+            .is_some()
 }
 
 /// Reads both slots and multi scripts of the multi at `path` in one open/decrypt
@@ -63,23 +141,177 @@ pub struct Multi {
 /// installations (their executables), where a slot's own resource container
 /// may be ([`slots`]).
 ///
+/// An instrument bank (`.nkb`) reads as a multi of one slot (0, every
+/// channel, the first output) holding all its programs.
+///
 /// # Errors
-/// When the file is not a multi this can read.
+/// When the file is not a multi or bank this can read.
 pub fn load(path: &Path, only: Option<u16>, installs: &[PathBuf]) -> Result<Multi, Error> {
     let (chunks, monolith, encrypted) = container::opened(path)?;
-    let decode = |what| move |e: ni_file::Error| Error::new(path, what, e);
-    let bank = chunks
-        .find_first(ni_file::kontakt::objects::KONTAKT_BANK_ID)
-        .ok_or_else(|| Error::new(path, "multi", "no bank"))?;
-    let bank = Bank::try_from(bank).map_err(decode("bank"))?;
-    let scripts = scripts_from_bank(path, &bank)?;
+    from_chunks(path, &chunks, monolith, encrypted, only, installs)
+}
+
+/// [`load`] of a chunk stream already opened.
+pub(crate) fn from_chunks(
+    path: &Path,
+    chunks: &KontaktChunks,
+    monolith: Option<ni_file::file_container::NIFileContainer>,
+    encrypted: Option<bool>,
+    only: Option<u16>,
+    installs: &[PathBuf],
+) -> Result<Multi, Error> {
+    let root = Root::of(path, chunks)?;
+    let scripts = match &root {
+        Root::Bank(bank) => scripts_from_bank(path, bank)?,
+        Root::Container(_) => Vec::new(),
+    };
+    let meta = match &root {
+        Root::Bank(bank) => bank_metadata(bank),
+        Root::Container(_) => BankMetadata::default(),
+    };
     let (slots, failed) =
-        slots_from_bank(path, &chunks, &bank, monolith, encrypted, only, installs)?;
+        slots_from_root(path, chunks, &root, monolith, encrypted, only, installs)?;
     Ok(Multi {
         slots,
         scripts,
+        master: meta.master,
+        outputs: meta.outputs,
+        channel_map: meta.channel_map,
+        midi_ports: meta.midi_ports,
+        session_state: meta.session_state,
         failed,
     })
+}
+
+#[derive(Default)]
+struct BankMetadata {
+    master: BankMaster,
+    outputs: Vec<OutputStrip>,
+    channel_map: Vec<u32>,
+    midi_ports: Option<[Vec<u32>; 4]>,
+    session_state: Option<Vec<u8>>,
+}
+
+fn bank_metadata(bank: &Bank) -> BankMetadata {
+    let master = bank
+        .params()
+        .map(|p| BankMaster {
+            name: p.name,
+            volume_db: laws::KONTAKT_DB * (p.master_volume.max(1e-6).log2() * 6.0),
+            tune: laws::semitones(p.master_tune),
+            tempo: p.master_tempo,
+        })
+        .unwrap_or_default();
+    let (outputs, channel_map) = bank
+        .0
+        .find_first(OUTPUT_CONFIGURATION)
+        .and_then(|c| OutputConfiguration::try_from(c).ok())
+        .map_or_else(Default::default, |cfg| {
+            let strips = cfg
+                .partitions
+                .into_iter()
+                .map(|p| {
+                    let fx =
+                        p.fx.iter()
+                            .enumerate()
+                            .map(|(i, c)| {
+                                crate::effects::translate_chunk(
+                                    c,
+                                    &format!("multi output {} slot {i}", p.name),
+                                )
+                            })
+                            .collect();
+                    OutputStrip {
+                        index: p.index,
+                        name: p.name,
+                        channels: p.channels,
+                        routing: p.routing,
+                        level: p.level,
+                        fx,
+                    }
+                })
+                .collect();
+            (strips, cfg.channel_map)
+        });
+    let midi_ports = bank
+        .0
+        .find_first(MIDI_PORT_MAPS)
+        .and_then(|c| MidiPortMaps::try_from(c).ok())
+        .map(|m| m.0);
+    let session_state = bank.0.find_first(SESSION_STATE).map(|c| c.data.clone());
+    BankMetadata {
+        master,
+        outputs,
+        channel_map,
+        midi_ports,
+        session_state,
+    }
+}
+
+/// The one instrument a multi or bank stream gives where a single
+/// instrument is asked for (a format load): its first sounding slot's first
+/// program, else its first slot's. What that leaves out (other slots, other
+/// programs of a bank) is a diagnostic naming each, so nothing is dropped
+/// silently.
+pub(crate) fn instrument(
+    path: &Path,
+    chunks: &KontaktChunks,
+    monolith: Option<ni_file::file_container::NIFileContainer>,
+    encrypted: Option<bool>,
+) -> Result<ir::Instrument, Error> {
+    let Multi {
+        mut slots,
+        scripts,
+        failed,
+        ..
+    } = from_chunks(path, chunks, monolith, encrypted, None, &[])?;
+    let at = (slots.iter().position(|s| s.sounds)).unwrap_or(0);
+    if slots.is_empty() {
+        return Err(Error::new(
+            path,
+            "multi",
+            format!("no slot loads: {failed:?}"),
+        ));
+    }
+    let chosen = slots.remove(at);
+    let mut instrument = chosen.instrument;
+    let mut note = |impact, feature: &str, detail: String| {
+        instrument.diagnostics.push(ir::Diagnostic {
+            impact,
+            feature: feature.into(),
+            detail,
+        });
+    };
+    for (program, other) in &chosen.bank {
+        note(
+            ir::Impact::Latent,
+            "bank program",
+            format!("program change {program}: {} (load as a multi)", other.name),
+        );
+    }
+    for slot in &slots {
+        note(
+            ir::Impact::Broken,
+            "multi slot",
+            format!(
+                "slot {} on channel {}: {} (load as a multi)",
+                slot.index + 1,
+                slot.channel,
+                slot.instrument.name
+            ),
+        );
+    }
+    for failure in failed {
+        note(ir::Impact::Broken, "multi slot", failure);
+    }
+    for script in scripts {
+        note(
+            ir::Impact::Audible,
+            "multi script",
+            format!("{} (load as a multi)", script.name),
+        );
+    }
+    Ok(instrument)
 }
 
 /// The slots of the multi at `path`, in slot order; with `only`, that slot
@@ -101,57 +333,59 @@ pub fn slots(
     installs: &[PathBuf],
 ) -> Result<(Vec<Slot>, Vec<String>), Error> {
     let (chunks, monolith, encrypted) = container::opened(path)?;
-    let decode = |what| move |e: ni_file::Error| Error::new(path, what, e);
-    let bank = chunks
-        .find_first(ni_file::kontakt::objects::KONTAKT_BANK_ID)
-        .ok_or_else(|| Error::new(path, "multi", "no bank"))?;
-    let bank = Bank::try_from(bank).map_err(decode("bank"))?;
-    slots_from_bank(path, &chunks, &bank, monolith, encrypted, only, installs)
+    let root = Root::of(path, &chunks)?;
+    slots_from_root(path, &chunks, &root, monolith, encrypted, only, installs)
 }
 
-fn slots_from_bank(
+fn slots_from_root(
     path: &Path,
     chunks: &KontaktChunks,
-    bank: &Bank,
+    root: &Root,
     monolith: Option<ni_file::file_container::NIFileContainer>,
     encrypted: Option<bool>,
     only: Option<u16>,
     installs: &[PathBuf],
 ) -> Result<(Vec<Slot>, Vec<String>), Error> {
     let decode = |what| move |e: ni_file::Error| Error::new(path, what, e);
-    let list = bank.slot_list().map_err(decode("slot list"))?;
+    let list;
+    let (containers, slot_table): (Vec<(u16, &StructuredObject)>, _) = match root {
+        Root::Bank(bank) => {
+            list = bank.slot_list().map_err(decode("slot list"))?;
+            let mut containers: Vec<_> = (list.slots.iter()).map(|(i, c)| (*i, &c.0)).collect();
+            containers.sort_unstable_by_key(|(i, _)| *i);
+            (containers, bank.0.find_first(SLOT_TABLE))
+        }
+        Root::Container(container) => (vec![(0, &container.0)], None),
+    };
     let table = (chunks.find_first(FILE_TABLE)).or_else(|| chunks.find_first(OLD_FILE_TABLE));
     let special = (chunks.find_first(FILE_TABLE))
         .and_then(|t| FNTableImpl::try_from(t).ok())
         .map(|t| t.special_filetable)
         .unwrap_or_default();
-    let slot_table = bank.0.find_first(SLOT_TABLE);
+    let parsed_slots = slot_table
+        .and_then(|t| MultiSlots::try_from(t).ok())
+        .map(|ms| ms.0);
     let stride = slot_table.map_or(0, |t| t.data.len() / 64);
     let channel = |index: u16| -> u16 {
+        if let Some(m) = parsed_slots
+            .as_ref()
+            .and_then(|s| s.get(usize::from(index)))
+        {
+            return u16::from_le_bytes([m.midi_channel, m.flag]);
+        }
         let at = usize::from(index) * stride;
         let bytes = slot_table.and_then(|t| t.data.get(at..at + 2));
         bytes
             .and_then(|b| b.try_into().ok())
             .map_or(0, u16::from_le_bytes)
     };
-    // ponytail: `only` still translates every slot, since a MIDI player
-    // slot folds into the one asked for; skip sounding others if rereads
-    // of big multis get slow.
-    let mut indices: Vec<u16> = list.slots.keys().copied().collect();
-    indices.sort_unstable();
-    let (mut slots, mut failed) = (Vec::new(), Vec::new());
-    for index in indices {
-        let Some(container) = list.slots.get(&index) else {
-            continue;
-        };
-        let program = container
-            .0
-            .find_first(PROGRAM_LIST)
-            .and_then(|l| first_program(&l.data));
-        let Some(program) = program else {
-            failed.push(format!("slot {}: no program", index + 1));
-            continue;
-        };
+    let slot_meta = |index: u16| -> (u8, Vec<u32>) {
+        parsed_slots
+            .as_ref()
+            .and_then(|s| s.get(usize::from(index)))
+            .map_or((0, Vec::new()), |m| (m.flag, m.values.clone()))
+    };
+    let translate = |program: Chunk| -> Result<ir::Instrument, Error> {
         let tool = tool_container(&program, &special, installs);
         let at = tool.as_ref().map_or(path, PathBuf::as_path);
         let table = table.map(|t| Chunk {
@@ -159,22 +393,50 @@ fn slots_from_bank(
             data: t.data.clone(),
         });
         let stream = KontaktChunks([Some(program), table].into_iter().flatten().collect());
-        match translate::instrument(at, &stream, monolith.clone(), &[], encrypted, None) {
-            Ok(mut instrument) => {
-                let folder = tool.as_deref().and_then(Path::parent);
-                for s in &mut instrument.scripts {
-                    s.container = folder.map(Path::to_path_buf);
-                }
-                slots.push(Slot {
-                    index,
-                    sounds: sounds(&instrument),
-                    instrument,
-                    channel: channel(index),
-                    output: output(&container.0.private_data),
-                });
-            }
-            Err(e) => failed.push(format!("slot {}: {e}", index + 1)),
+        let mut instrument =
+            translate::instrument(at, &stream, monolith.clone(), &[], encrypted, None)?;
+        let folder = tool.as_deref().and_then(Path::parent);
+        for s in &mut instrument.scripts {
+            s.container = folder.map(Path::to_path_buf);
         }
+        Ok(instrument)
+    };
+    // ponytail: `only` still translates every slot, since a MIDI player
+    // slot folds into the one asked for; skip sounding others if rereads
+    // of big multis get slow.
+    let (mut slots, mut failed) = (Vec::new(), Vec::new());
+    for (index, container) in containers {
+        let (programs, broken) = container
+            .find_first(PROGRAM_LIST)
+            .map(|l| programs(&l.data))
+            .unwrap_or_default();
+        if let Some(why) = broken {
+            failed.push(format!("slot {}: program list: {why}", index + 1));
+        }
+        let mut translated = Vec::with_capacity(programs.len());
+        for (program, chunk) in programs {
+            match translate(chunk) {
+                Ok(instrument) => translated.push((program, instrument)),
+                Err(e) => failed.push(format!("slot {} program {program}: {e}", index + 1)),
+            }
+        }
+        if translated.is_empty() {
+            failed.push(format!("slot {}: no program", index + 1));
+            continue;
+        }
+        let (program, instrument) = translated.remove(0);
+        let (midi_flag, slot_values) = slot_meta(index);
+        slots.push(Slot {
+            index,
+            sounds: sounds(&instrument),
+            instrument,
+            program,
+            bank: translated,
+            channel: channel(index),
+            midi_flag,
+            slot_values,
+            output: output(&container.private_data),
+        });
     }
     fold_players(&mut slots);
     slots.retain(|s| only.is_none_or(|o| o == s.index));
@@ -290,8 +552,10 @@ fn fold_players(slots: &mut Vec<Slot>) {
         .filter(|s| heard(s, slots))
         .map(|s| {
             let mut scripts = s.instrument.scripts.clone();
+            let ch = (s.channel > 0).then(|| ((s.channel - 1) % 16) as u8);
             for script in &mut scripts {
                 script.player = true;
+                script.midi_channel = ch;
             }
             (s.channel, scripts)
         })
@@ -337,11 +601,11 @@ fn output(private: &[u8]) -> u16 {
 /// When the file is not a multi this can read.
 pub fn scripts(path: &Path) -> Result<Vec<ir::Script>, Error> {
     let (chunks, _, _) = container::opened(path)?;
-    let bank = chunks
-        .find_first(ni_file::kontakt::objects::KONTAKT_BANK_ID)
-        .ok_or_else(|| Error::new(path, "multi", "no bank"))?;
-    let bank = Bank::try_from(bank).map_err(|e| Error::new(path, "bank", e))?;
-    scripts_from_bank(path, &bank)
+    match Root::of(path, &chunks)? {
+        Root::Bank(bank) => scripts_from_bank(path, &bank),
+        // An instrument bank has no multi scripts.
+        Root::Container(_) => Ok(Vec::new()),
+    }
 }
 
 fn scripts_from_bank(path: &Path, bank: &Bank) -> Result<Vec<ir::Script>, Error> {
@@ -391,6 +655,7 @@ fn scripts_from_bank(path: &Path, bank: &Bank) -> Result<Vec<ir::Script>, Error>
                     .collect(),
                 container: None,
                 player: false,
+                midi_channel: None,
             });
         }
     }
@@ -480,26 +745,51 @@ fn multi_script_data(
     files
 }
 
-/// Whether `path` names a multi.
+/// Whether `path` names a multi (`.nkm`) or an instrument bank (`.nkb`),
+/// which [`load`] reads as a multi of one slot.
 #[must_use]
 pub fn is_multi(path: &Path) -> bool {
     path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("nkm"))
+        .is_some_and(|e| e.eq_ignore_ascii_case("nkm") || e.eq_ignore_ascii_case("nkb"))
 }
 
-/// A program list's first program, as the chunk an `.nki` stores it in: a
-/// count, then per program a 16-bit tag and its structured object.
-fn first_program(list: &[u8]) -> Option<Chunk> {
-    let start = 4;
-    let mut reader = Cursor::new(list.get(start..)?);
-    let count = i16::from_le_bytes(list.get(..2)?.try_into().ok()?);
-    (count > 0).then_some(())?;
-    StructuredObject::read(&mut reader).ok()?;
-    let end = start + usize::try_from(reader.position()).ok()?;
-    Some(Chunk {
-        id: PROGRAM,
-        data: list.get(start..end)?.to_vec(),
-    })
+/// Every program of a program list (0x36), as the chunk an `.nki` stores
+/// each in: a count, then per program its program change (u16) and its
+/// structured object. With why the list stopped short, when it did: the
+/// programs before that are kept.
+fn programs(list: &[u8]) -> (Vec<(u16, Chunk)>, Option<String>) {
+    let mut out = Vec::new();
+    let Some(count) = (list.get(..2))
+        .and_then(|b| b.try_into().ok())
+        .map(i16::from_le_bytes)
+    else {
+        return (out, Some("no count".into()));
+    };
+    let mut at = 2;
+    for n in 0..count.max(0) {
+        let Some(program) = (list.get(at..at + 2))
+            .and_then(|b| b.try_into().ok())
+            .map(u16::from_le_bytes)
+        else {
+            return (out, Some(format!("program {n} of {count}: truncated")));
+        };
+        let start = at + 2;
+        let body = list.get(start..).unwrap_or_default();
+        let mut reader = Cursor::new(body);
+        if let Err(e) = StructuredObject::read(&mut reader) {
+            return (out, Some(format!("program {n} of {count}: {e}")));
+        }
+        let end = start + usize::try_from(reader.position()).unwrap_or(body.len());
+        out.push((
+            program,
+            Chunk {
+                id: PROGRAM,
+                data: list.get(start..end).unwrap_or_default().to_vec(),
+            },
+        ));
+        at = end;
+    }
+    (out, None)
 }
 
 #[cfg(test)]
@@ -517,6 +807,7 @@ mod tests {
             links: Vec::new(),
             container: None,
             player: false,
+            midi_channel: None,
         }
     }
 
@@ -536,8 +827,12 @@ mod tests {
                 ..ir::Instrument::DEFAULT
             },
             channel,
+            midi_flag: 0,
+            slot_values: Vec::new(),
             output: 0,
             sounds: zones,
+            program: 0,
+            bank: Vec::new(),
         }
     }
 
@@ -756,5 +1051,125 @@ mod tests {
         assert_eq!(scripts[0].links.len(), 1);
         assert_eq!(scripts[0].links[0].cc, 74);
         assert_eq!(scripts[0].links[0].control, ir::Linked::Slider(2));
+    }
+
+    /// A structured object's bytes, as Kontakt stores one: structured flag,
+    /// version, then its private, public and children areas, each counted.
+    fn object(object: &StructuredObject, children: &[Chunk]) -> Vec<u8> {
+        let mut kids = Vec::new();
+        for child in children {
+            child.write(&mut kids).unwrap();
+        }
+        let mut out = vec![1];
+        out.extend(object.version.to_le_bytes());
+        for area in [&object.private_data, &object.public_data, &kids] {
+            out.extend(u32::try_from(area.len()).unwrap().to_le_bytes());
+            out.extend(area.iter());
+        }
+        out
+    }
+
+    fn three_slots() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/three-slots.nkm")
+    }
+
+    /// An instrument bank built from the multi Kontakt 8 saved with three
+    /// slots (-6, 0 and +3.5 dB; pans -50, 0 and 25 %): one program
+    /// container, its program list holding the three slots' programs under
+    /// program changes 0, 5 and 9, and the multi's file table.
+    fn bank_stream() -> KontaktChunks {
+        let path = three_slots();
+        let (chunks, _, _) = container::opened(&path).unwrap();
+        let Root::Bank(bank) = Root::of(&path, &chunks).unwrap() else {
+            panic!("three-slots.nkm has a bank");
+        };
+        let list = bank.slot_list().unwrap();
+        let mut taken = Vec::new();
+        for index in 0..3 {
+            let container = &list.slots[&index].0;
+            let (programs, broken) = programs(&container.find_first(PROGRAM_LIST).unwrap().data);
+            assert!(broken.is_none(), "{broken:?}");
+            assert_eq!(programs.len(), 1, "slot {index} holds one program");
+            taken.extend(programs.into_iter().map(|(_, chunk)| chunk));
+        }
+        let mut data = 3i16.to_le_bytes().to_vec();
+        for (tag, program) in [0u16, 5, 9].into_iter().zip(&taken) {
+            data.extend(tag.to_le_bytes());
+            data.extend(&program.data);
+        }
+        let first = &list.slots[&0].0;
+        let children: Vec<Chunk> = (first.children.iter())
+            .map(|c| Chunk {
+                id: c.id,
+                data: if c.id == PROGRAM_LIST {
+                    data.clone()
+                } else {
+                    c.data.clone()
+                },
+            })
+            .collect();
+        let table = chunks.find_first(FILE_TABLE).unwrap();
+        KontaktChunks(vec![
+            Chunk {
+                id: PROGRAM_CONTAINER,
+                data: object(first, &children),
+            },
+            Chunk {
+                id: table.id,
+                data: table.data.clone(),
+            },
+        ])
+    }
+
+    fn level(i: &ir::Instrument) -> (f32, f32) {
+        ((i.output.volume_db * 10.0).round(), i.output.pan)
+    }
+
+    /// Every program of a bank's program list is translated under its
+    /// program change, not just the first (`first_program` dropped 2..128).
+    #[test]
+    fn a_banks_program_list_keeps_every_program_under_its_program_change() {
+        let stream = bank_stream();
+        let multi = from_chunks(&three_slots(), &stream, None, None, None, &[]).unwrap();
+        assert!(multi.failed.is_empty(), "{:?}", multi.failed);
+        assert!(multi.scripts.is_empty());
+        let [slot] = multi.slots.as_slice() else {
+            panic!("a bank is one slot: {}", multi.slots.len());
+        };
+        assert_eq!((slot.index, slot.channel, slot.output), (0, 0, 0));
+        assert_eq!((slot.program, level(&slot.instrument)), (0, (-60.0, -0.5)));
+        let bank: Vec<_> = (slot.bank.iter()).map(|(p, i)| (*p, level(i))).collect();
+        assert_eq!(bank, [(5, (0.0, 0.0)), (9, (35.0, 0.25))]);
+    }
+
+    /// A program list cut short keeps the programs before the damage and
+    /// says why it stopped.
+    #[test]
+    fn a_truncated_program_list_keeps_what_precedes_the_damage() {
+        let stream = bank_stream();
+        let pc = ProgramContainer::try_from(&stream.0[0]).unwrap();
+        let list = &pc.0.find_first(PROGRAM_LIST).unwrap().data;
+        let (whole, _) = programs(list);
+        let second_ends = 2 + (2 + whole[0].1.data.len()) + (2 + whole[1].1.data.len());
+        let (kept, broken) = programs(&list[..second_ends + 5]);
+        assert_eq!(kept.iter().map(|(p, _)| *p).collect::<Vec<_>>(), [0, 5]);
+        assert!(broken.is_some_and(|b| b.starts_with("program 2 of 3")));
+    }
+
+    /// An instrument bank's chunk stream (`.nkb`) loads through the format
+    /// loader as its first program, the others named, rather than failing
+    /// with "program: missing".
+    #[test]
+    fn a_bank_loads_through_the_format_loader_as_its_first_program() {
+        let mut bytes = Vec::new();
+        bank_stream().write(&mut bytes).unwrap();
+        let path = three_slots().with_extension("nkb");
+        let instrument = crate::load_chunks(&path, bytes, None).unwrap();
+        assert_eq!(level(&instrument), (-60.0, -0.5));
+        let named: Vec<_> = (instrument.diagnostics.iter())
+            .filter(|d| d.feature == "bank program")
+            .map(|d| d.detail.split(':').next().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(named, ["program change 5", "program change 9"]);
     }
 }

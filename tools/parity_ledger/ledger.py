@@ -1,0 +1,1222 @@
+#!/usr/bin/env python3
+"""Machine-Attested L0-L4 Proof Ledger for KONTRA (Kontakt 8.13 & UVI Workstation 4.0.9).
+
+Tiers (strictly monotonic, zero human checkboxes, zero comment/MockHost/Opaque theater):
+  L0: Missing / Unsupported / HeldOnly / Opaque / NeedsIr / Sidechain / StubNoop / Fabricated / Wrong-Sig
+  L1: Wired in VM + real Engine/IR (passes all anti-theater disqualifiers)
+  L2: Real-Engine behavioral test receipt (compiled KSP/Lua script running in real Engine/Rack,
+      NOT MockHost, NOT parser-only, linked to exact test_file::test_fn + source SHA-256)
+  L3: Signed offline differential oracle receipt JSON (`tools/oracle/receipts/*.json`) comparing
+      real Kontakt 8 / UVI Workstation vs KONTRA with verdict == "pass"
+  L4: Commercial corpus clean pass (L3 + 0 Broken/Audible/Unsupported diagnostics across every
+      corpus patch exercising the symbol)
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import hashlib
+import json
+import pathlib
+import re
+import subprocess
+import sys
+from typing import Any
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+    from parity_ledger import rust_scan, toml_io
+else:
+    from . import rust_scan, toml_io
+
+KONTRA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
+
+TIERS = ("L0", "L1", "L2", "L3", "L4")
+TIER_RANK = {t: i for i, t in enumerate(TIERS)}
+
+# Known semantic/theater disqualifiers proven by static & empirical code audit on eb97e91045.
+# Once Phase B fixes a defect, our dynamic source checks detect the fix automatically;
+# these checks inspect real source patterns so they stop firing as soon as the code is fixed!
+
+
+def _sha256_file(path: pathlib.Path) -> str:
+    if not path.is_file():
+        return ""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _git_head_sha(repo_root: pathlib.Path, full: bool = False) -> str:
+    cmd = ["git", "-C", str(repo_root), "rev-parse"]
+    if not full:
+        cmd.append("--short=10")
+    cmd.append("HEAD")
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else "unknown"
+
+
+def _read_tsv(path: pathlib.Path) -> list[dict[str, str]]:
+    if not path.is_file():
+        return []
+    lines = [
+        l.rstrip("\n").split("\t")
+        for l in path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        if l and not l.startswith("#")
+    ]
+    if not lines:
+        return []
+    hdr = lines[0]
+    return [dict(zip(hdr, row)) for row in lines[1:]]
+
+
+def _load_ksp_status(repo_root: pathlib.Path) -> dict[tuple[str, str], str]:
+    path = repo_root / "docs/parity/snapshots/ksp-status.tsv"
+    if not path.is_file():
+        return {}
+    out: dict[tuple[str, str], str] = {}
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) != 3:
+            continue
+        kind, name, st = parts
+        key = name.lstrip("$").upper() if kind in ("par", "zpar") else name.lower()
+        out[(kind, key)] = st
+    return out
+
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_COMMIT_HEX_RE = re.compile(r"^[0-9a-f]{7,40}$")
+_VALID_TARGET_FORMATS = frozenset({"kontakt", "uvi", "sd3"})
+_REQUIRED_AUDIO_METRIC_KEYS = frozenset({"null_db", "stft_db", "left_rms_delta_db", "right_rms_delta_db"})
+
+
+def _compute_receipt_integrity_sha256(data: dict[str, Any]) -> str:
+    """Mirror of `oracle/receipts.py::compute_receipt_integrity_sha256`."""
+    payload = {k: v for k, v in data.items() if k != "integrity_sha256"}
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _validate_l3_receipt_for_ledger(data: Any, head_full_sha: str) -> bool:
+    """Strictly validate a canonical `l3.v1` differential oracle receipt.
+
+    Rejects:
+      - wrong receipt_version or unknown target_format
+      - non-object or failing verdict (`passed != True`, `tier != "L3"`, non-empty `failures`)
+      - missing/unknown/wrong `commit_sha` (must match repo HEAD when available)
+      - empty/non-dict/malformed `sha256_inputs` or missing required ref/dut input hashes
+      - missing or mismatched `integrity_sha256` (catches any post-generation tampering)
+      - missing BOTH valid `audio_metrics` and valid `ui_metrics`
+    """
+    if not isinstance(data, dict):
+        return False
+    required_keys = {
+        "receipt_version",
+        "commit_sha",
+        "target_format",
+        "reference_binary",
+        "patch",
+        "symbols_exercised",
+        "audio_metrics",
+        "midi_metrics",
+        "ui_metrics",
+        "verdict",
+        "sha256_inputs",
+        "integrity_sha256",
+    }
+    if not required_keys.issubset(data.keys()):
+        return False
+    if data.get("receipt_version") != "l3.v1":
+        return False
+    if str(data.get("target_format", "")).lower() not in _VALID_TARGET_FORMATS:
+        return False
+
+    # 1. Canonical verdict object check
+    verdict = data.get("verdict")
+    if not isinstance(verdict, dict):
+        return False
+    if verdict.get("passed") is not True:
+        return False
+    if verdict.get("tier") != "L3":
+        return False
+    if verdict.get("failures"):
+        return False
+
+    # 2. Commit SHA check (valid hex, and matches current repo HEAD)
+    commit_sha = data.get("commit_sha")
+    if not isinstance(commit_sha, str) or not _COMMIT_HEX_RE.match(commit_sha.lower()):
+        return False
+    if head_full_sha and head_full_sha != "unknown":
+        if not head_full_sha.lower().startswith(commit_sha.lower()):
+            return False
+
+    # 3. Integrity digest check (catches tampered sha256_inputs, verdict, symbols, metrics, commit_sha)
+    integrity = data.get("integrity_sha256")
+    if not isinstance(integrity, str) or not _SHA256_HEX_RE.match(integrity):
+        return False
+    if integrity != _compute_receipt_integrity_sha256(data):
+        return False
+
+    # 4. At least one valid audio_metrics or ui_metrics payload MUST be present
+    audio_m = data.get("audio_metrics")
+    ui_m = data.get("ui_metrics")
+    has_valid_audio = (
+        isinstance(audio_m, dict)
+        and bool(audio_m)
+        and not audio_m.get("silent")
+        and _REQUIRED_AUDIO_METRIC_KEYS.issubset(audio_m.keys())
+    )
+    has_valid_ui_single = (
+        isinstance(ui_m, dict)
+        and "mean_delta_e76" in ui_m
+        and "ssim" in ui_m
+    )
+    has_valid_ui_seq = (
+        isinstance(ui_m, dict)
+        and isinstance(ui_m.get("steps"), list)
+        and len(ui_m["steps"]) > 0
+        and "worst_mean_delta_e76" in ui_m
+        and "min_ssim" in ui_m
+    )
+    has_valid_ui = has_valid_ui_single or has_valid_ui_seq
+    if not (has_valid_audio or has_valid_ui):
+        return False
+
+    # 5. sha256_inputs must be a non-empty dict of valid 64-hex SHA-256 digests with required pairs
+    sha_inputs = data.get("sha256_inputs")
+    if not isinstance(sha_inputs, dict) or not sha_inputs:
+        return False
+    for k, v in sha_inputs.items():
+        if not isinstance(k, str) or not k:
+            return False
+        if not isinstance(v, str) or not _SHA256_HEX_RE.match(v):
+            return False
+    if has_valid_audio and not ("ref_wav" in sha_inputs and "dut_wav" in sha_inputs):
+        return False
+    if has_valid_ui_single and not ("ref_png" in sha_inputs and "dut_png" in sha_inputs):
+        return False
+    if has_valid_ui_seq:
+        has_ref_step = any(k.endswith("_ref") or k == "ref_png" for k in sha_inputs)
+        has_dut_step = any(k.endswith("_dut") or k == "dut_png" for k in sha_inputs)
+        if not (has_ref_step and has_dut_step):
+            return False
+
+    # 6. symbols_exercised must be a non-empty list of non-empty strings
+    syms = data.get("symbols_exercised")
+    if not isinstance(syms, list) or not any(isinstance(s, str) and s for s in syms):
+        return False
+
+    return True
+
+
+def _load_l3_receipts(repo_root: pathlib.Path, receipts_dir: pathlib.Path | None = None) -> dict[str, dict[str, Any]]:
+    """Load and validate signed offline differential oracle L3 receipts from `tools/oracle/receipts/*.json`."""
+    rdir = receipts_dir or (repo_root / "tools/oracle/receipts")
+    if not rdir.is_dir():
+        return {}
+    head_full = _git_head_sha(repo_root, full=True)
+    by_sym: dict[str, dict[str, Any]] = {}
+    for p in sorted(rdir.glob("*.json")):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not _validate_l3_receipt_for_ledger(data, head_full):
+            continue
+        rel = p.relative_to(repo_root).as_posix() if p.is_relative_to(repo_root) else str(p)
+        file_sha = _sha256_file(p)
+        for sym in data.get("symbols_exercised", []):
+            if isinstance(sym, str) and sym:
+                by_sym[sym] = {
+                    "receipt": rel,
+                    "receipt_sha256": file_sha,
+                    "integrity_sha256": data["integrity_sha256"],
+                    "commit_sha": data["commit_sha"],
+                    "reference_binary": data["reference_binary"],
+                    "patch": data["patch"],
+                }
+    return by_sym
+
+
+def _load_corpus_usage(repo_root: pathlib.Path) -> dict[str, dict[str, dict[str, int]]]:
+    """Load docs/parity/corpus-usage.json into `{section: {symbol: {libraries, patches, calls}}}`."""
+    path = repo_root / "docs/parity/corpus-usage.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    out: dict[str, dict[str, dict[str, int]]] = {}
+    for fmt in ("kontakt", "uvi"):
+        usage = data.get(fmt, {}).get("usage", {})
+        for cat, rows in usage.items():
+            key = f"{fmt}.{cat}"
+            out[key] = {
+                r["symbol"]: {
+                    "libraries": int(r.get("libraries", 0)),
+                    "patches": int(r.get("patches", 0)),
+                    "calls": int(r.get("calls", 0)),
+                }
+                for r in rows
+            }
+    return out
+
+
+def _collect_real_engine_tests(repo_root: pathlib.Path) -> tuple[list[rust_scan.TestFunctionRef], dict[str, str]]:
+    """Scan ONLY real Engine/Rack behavioral test suites (NEVER MockHost, NEVER parser-only ksp/tests)."""
+    tests: list[rust_scan.TestFunctionRef] = []
+    file_hashes: dict[str, str] = {}
+    roots = [
+        repo_root / "crates/app/host/tests",
+        repo_root / "crates/engine/engine/tests",
+        repo_root / "crates/format/kontakt/tests",
+    ]
+    for r in roots:
+        if not r.is_dir():
+            continue
+        for p in sorted(r.rglob("*.rs")):
+            rel = p.relative_to(repo_root).as_posix()
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            extracted = rust_scan.extract_rust_test_functions(txt, rel)
+            real = [t for t in extracted if t.uses_real_engine and not t.uses_mock_host]
+            if real:
+                file_hashes[rel] = _sha256_file(p)
+                tests.extend(real)
+    return tests, file_hashes
+
+
+def _collect_measured_ksp_probes(repo_root: pathlib.Path) -> list[tuple[str, str, str]]:
+    """Return `[(rel_path, clean_text, sha256)]` for KSP probes with `.measured` files."""
+    out: list[tuple[str, str, str]] = []
+    for pat in ("tools/kontakt-oracle/probes/ksp/*.kspp", "tools/ksp-ui/probes/*.ksp"):
+        for p in sorted(repo_root.glob(pat)):
+            if p.with_suffix(".measured").is_file():
+                rel = p.relative_to(repo_root).as_posix()
+                clean = rust_scan.strip_ksp_comments(p.read_text(encoding="utf-8", errors="ignore"))
+                out.append((rel, clean, _sha256_file(p)))
+    return out
+
+
+def _detect_kontakt_disqualifiers(repo_root: pathlib.Path) -> dict[str, str]:
+    """Detect live source-level Kontakt no-ops, dead stores, and known broken semantics dynamically."""
+    bad: dict[str, str] = {}
+
+    # 1. Runtime silent `=> ()` no-ops in runtime.rs
+    rt_path = repo_root / "crates/engine/engine/src/runtime.rs"
+    if rt_path.is_file():
+        rt_txt = rust_scan.strip_rust_comments(rt_path.read_text(encoding="utf-8", errors="ignore"))
+        noops = rust_scan.parse_kontakt_runtime_noops(rt_txt)
+        # Exclude AttachZone / SetUiWfProperty because script-ui/src/controls.rs handles them
+        noops -= {"AttachZone", "SetUiWfProperty"}
+        # Map Action PascalCase back to snake_case builtin names via builtins.rs
+        b_path = repo_root / "crates/script/ksp/src/builtins.rs"
+        if b_path.is_file():
+            for b in rust_scan.parse_ksp_builtins_rs(b_path.read_text(encoding="utf-8", errors="ignore")):
+                if b.variant in noops:
+                    bad[f"kontakt.ksp.cmd.{b.name}"] = f"silent no-op Action::{b.variant} => () in runtime.rs"
+        # Check %GROUPS_SELECTED boolean-mask bug (`is_ok_and(|g| g < self.plan.groups.len())`)
+        if "Action::GroupsSelected =>" in rt_txt and "self.plan.groups.len()" in rt_txt:
+            bad["kontakt.ksp.var.GROUPS_SELECTED"] = "broken boolean mask (expected dense group index list)"
+
+    # 2. Check %GROUPS_AFFECTED boolean-mask bug in script.rs
+    sc_path = repo_root / "crates/engine/engine/src/script.rs"
+    if sc_path.is_file():
+        sc_txt = rust_scan.strip_rust_comments(sc_path.read_text(encoding="utf-8", errors="ignore"))
+        if re.search(r"Action::GroupsAffected\s*=>[^\n;]*self\.masks\.allows\(", sc_txt):
+            bad["kontakt.ksp.var.GROUPS_AFFECTED"] = "broken boolean mask (expected dense group index list)"
+
+    # 3. Check ShowLibraryTab silent no-op in script-ui/src/lib.rs
+    sui_path = repo_root / "crates/engine/script-ui/src/lib.rs"
+    if sui_path.is_file():
+        sui_txt = rust_scan.strip_rust_comments(sui_path.read_text(encoding="utf-8", errors="ignore"))
+        if re.search(r"Action::ShowLibraryTab\s*=>\s*HostValue::Nothing", sui_txt):
+            bad["kontakt.ksp.cmd.show_library_tab"] = "silent no-op Action::ShowLibraryTab => HostValue::Nothing"
+
+    # 4. Check dead-store engine fields (global_key, global_scale, async_subs, voice_limits)
+    eng_src = ""
+    for p in sorted((repo_root / "crates/engine/engine/src").rglob("*.rs")):
+        if p.name in ("runtime.rs", "lib.rs"):
+            continue
+        eng_src += "\n" + rust_scan.strip_rust_comments(p.read_text(encoding="utf-8", errors="ignore"))
+    if "global_key" not in eng_src:
+        bad["kontakt.ksp.cmd.set_global_key"] = "dead-store field Engine::global_key never read by DSP/MIDI"
+    if "global_scale" not in eng_src:
+        bad["kontakt.ksp.cmd.set_global_scale"] = "dead-store field Engine::global_scale never read by DSP/MIDI"
+    if "async_subs" not in eng_src:
+        bad["kontakt.ksp.cmd.subscribe_async"] = "dead-store field Engine::async_subs never dispatched"
+    if "voice_limits" not in eng_src:
+        bad["kontakt.ksp.cmd.set_voice_limit"] = "dead-store field Engine::voice_limits never enforced"
+        bad["kontakt.ksp.cmd.get_voice_limit"] = "dead-store field Engine::voice_limits never enforced"
+
+    # 5. Check get_sel_zones_idx stub returning -1
+    zc_path = repo_root / "crates/engine/engine/src/zone_commands.rs"
+    if zc_path.is_file():
+        zc_txt = rust_scan.strip_rust_comments(zc_path.read_text(encoding="utf-8", errors="ignore"))
+        if re.search(r"GetSelZonesIdx\s*=>\s*\{[^}]*\*cell\s*=\s*-1", zc_txt, re.S):
+            bad["kontakt.ksp.cmd.get_sel_zones_idx"] = "constant stub always writes -1"
+
+    # 6. watch_var / watch_array_idx compile to 0 ops
+    ce_path = repo_root / "crates/script/ksp/src/compile/expr.rs"
+    if ce_path.is_file():
+        ce_txt = rust_scan.strip_rust_comments(ce_path.read_text(encoding="utf-8", errors="ignore"))
+        if "WatchVar" in ce_txt and "WatchArrayIdx" in ce_txt:
+            if re.search(r"Builtin::WatchVar\s*\|\s*Builtin::WatchArrayIdx\s*=>\s*\{?\s*\(\s*\)", ce_txt, re.S) or (
+                "WatchVar | Builtin::WatchArrayIdx" in ce_txt and "Ok(None)" in ce_txt
+            ):
+                bad["kontakt.ksp.cmd.watch_var"] = "0-op compiler no-op"
+                bad["kontakt.ksp.cmd.watch_array_idx"] = "0-op compiler no-op"
+
+    return bad
+
+
+def _detect_uvi_disqualifiers(
+    repo_root: pathlib.Path,
+    uvi_abi: dict[str, Any],
+    uvi_audit: rust_scan.UviSchemaAudit,
+) -> dict[str, str]:
+    """Detect live source-level UVI Lua signature mismatches, dead tables, missing callbacks, and fabricated XML."""
+    bad: dict[str, str] = {}
+
+    prelude_path = repo_root / "crates/script/lua/src/prelude.lua"
+    prelude_clean = (
+        rust_scan.strip_lua_comments(prelude_path.read_text(encoding="utf-8", errors="ignore"))
+        if prelude_path.is_file()
+        else ""
+    )
+    prelude_fns = rust_scan.parse_lua_functions(prelude_clean)
+
+    # 1. Check onProgramChange actually dispatched in prelude.lua
+    if "onProgramChange" not in prelude_clean:
+        bad["uvi.lua.cb.onProgramChange"] = "0 occurrences in prelude.lua (never dispatched)"
+
+    # 2. Check dead __midi_flags (written in prelude.lua, 0 readers in Rust crates)
+    rust_lua_src = "\n".join(
+        rust_scan.strip_rust_comments(p.read_text(encoding="utf-8", errors="ignore"))
+        for p in sorted((repo_root / "crates/script/lua/src").rglob("*.rs"))
+    )
+    if "__midi_flags" in prelude_clean and "__midi_flags" not in rust_lua_src:
+        for fn in ("enable_data_entry_as_cc", "enable_nrpn_as_cc", "enable_rpn_as_cc"):
+            bad[f"uvi.lua.fn.{fn}"] = "dead Lua table __midi_flags (0 Rust readers)"
+
+    # 3. Check verified UVI 4.0.9 parameter signatures & order against prelude.lua!
+    # polyAfterTouch(v, n, ch, inp) vs wrong (note, value, ...)
+    if "polyAfterTouch" in prelude_fns:
+        args = prelude_fns["polyAfterTouch"]
+        if len(args) >= 2 and ("note" in args[0].lower() or "val" in args[1].lower()):
+            bad["uvi.lua.fn.polyAfterTouch"] = (
+                f"swapped args ({', '.join(args)}) vs UVI 4.0.9 polyAfterTouch(v, n, ch, inp)"
+            )
+    # setPlaybackOptions(oscillator, start, end_, loopType, loopStart, loopEnd, playForward, callback)
+    if "setPlaybackOptions" in prelude_fns:
+        args = prelude_fns["setPlaybackOptions"]
+        if len(args) < 8:
+            bad["uvi.lua.fn.setPlaybackOptions"] = (
+                f"wrong arity/signature ({', '.join(args)}) vs UVI 4.0.9 8-arg positional signature"
+            )
+    # fadein(voiceId, duration, reset, layer) & fadeout(voiceId, duration, killVoice, reset, layer)
+    if "fadein" in prelude_fns and len(prelude_fns["fadein"]) < 4:
+        bad["uvi.lua.fn.fadein"] = (
+            f"drops reset/layer ({', '.join(prelude_fns['fadein'])}) vs UVI 4.0.9 fadein(voiceId, duration, reset, layer)"
+        )
+    if "fadeout" in prelude_fns and len(prelude_fns["fadeout"]) < 5:
+        bad["uvi.lua.fn.fadeout"] = (
+            f"drops reset/layer ({', '.join(prelude_fns['fadeout'])}) vs UVI 4.0.9 fadeout(voiceId, duration, killVoice, reset, layer)"
+        )
+    # createMidiFile(maxNumTracks, maxNumEvents, callback)
+    if "createMidiFile" in prelude_fns and len(prelude_fns["createMidiFile"]) < 3:
+        bad["uvi.lua.fn.createMidiFile"] = (
+            f"drops args ({', '.join(prelude_fns['createMidiFile'])}) vs UVI 4.0.9 createMidiFile(maxNumTracks, maxNumEvents, callback)"
+        )
+
+    # 4. Disqualify XML elements with fabricated attributes or `report: nothing` laundering
+    fab_by_tag: dict[str, list[str]] = collections.defaultdict(list)
+    for item in uvi_audit.fabricated_attrs:
+        fab_by_tag[item["tag"]].append(item["attr"])
+    for tag, attrs in fab_by_tag.items():
+        bad[f"uvi.xml.elem.{tag}"] = f"fabricated XML attrs not in UVI 4.0.9 ABI: {', '.join(sorted(set(attrs))[:6])}"
+    for item in uvi_audit.laundered_modules:
+        tag = item["tag"]
+        bad.setdefault(
+            f"uvi.xml.elem.{tag}",
+            f"diagnostic laundering: report: nothing ({item['valid_attrs']}/{item['abi_attrs']} ABI attrs)",
+        )
+
+    return bad
+
+
+def _find_matching_test(
+    tests: list[rust_scan.TestFunctionRef],
+    file_hashes: dict[str, str],
+    pattern: re.Pattern[str],
+    exclude_fns: set[str] | None = None,
+) -> dict[str, str] | None:
+    excl = exclude_fns or set()
+    for t in tests:
+        if t.fn_name in excl:
+            continue
+        if pattern.search(t.body):
+            return {
+                "test_id": f"{t.file}::{t.fn_name}",
+                "source_sha256": file_hashes.get(t.file, ""),
+            }
+    return None
+
+
+def compute_ledger(
+    repo_root: pathlib.Path = KONTRA_ROOT,
+    receipts_dir: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Compute the full machine-attested L0-L4 Proof Ledger for the current repository tree."""
+    k_abi = toml_io.load_toml(repo_root / "docs/parity/kontakt_abi.toml")
+    u_abi = toml_io.load_toml(repo_root / "docs/parity/uvi_abi.toml")
+    ksp_status = _load_ksp_status(repo_root)
+    l3_receipts = _load_l3_receipts(repo_root, receipts_dir=receipts_dir)
+    corpus_usage = _load_corpus_usage(repo_root)
+    real_tests, test_hashes = _collect_real_engine_tests(repo_root)
+    measured_probes = _collect_measured_ksp_probes(repo_root)
+
+    # Split real tests into KSP-script vs UVI-Lua vs UVI-XML embedded-script views so Rust
+    # std methods (`f32::abs()`, `f32::sin()`, `Vec::push()`, `thread::spawn()`), KSP/Lua
+    # comments inside string literals, and `assert!(..., "...")` messages NEVER grant fake L2!
+    ksp_tests: list[rust_scan.TestFunctionRef] = []
+    uvi_lua_tests: list[rust_scan.TestFunctionRef] = []
+    uvi_xml_tests: list[rust_scan.TestFunctionRef] = []
+    for t in real_tests:
+        ksp_code = rust_scan.extract_ksp_code_from_rust_test(t.body)
+        if ksp_code and (
+            re.search(r"\bon\s+(?:init|note|release|controller|ui_control|ui_controls|listener|pgs_changed|async_complete|persistence_changed|poly_at|rpn|nrpn|ui_update|midi_in)\b", ksp_code, re.I)
+            or "$ENGINE_PAR_" in ksp_code
+            or "$CONTROL_PAR_" in ksp_code
+            or "$EVENT_PAR_" in ksp_code
+            or "$ZONE_PAR_" in ksp_code
+            or "$LOOP_PAR_" in ksp_code
+        ):
+            ksp_tests.append(
+                rust_scan.TestFunctionRef(
+                    file=t.file,
+                    fn_name=t.fn_name,
+                    body=ksp_code,
+                    uses_real_engine=t.uses_real_engine,
+                    uses_mock_host=t.uses_mock_host,
+                )
+            )
+
+        is_uvi_test = (
+            "uvi" in t.file.lower()
+            or "kontra_lua" in t.body
+            or "<UVI4" in t.body
+            or "ScriptProcessor" in t.body
+            or bool(re.search(r"\b(?:uvi|lua)_\w*\s*\(", t.body, re.I))
+            or bool(re.search(r"\bfunction\s+on(?:Init|Note|Release|Controller|PitchBend|AfterTouch|PolyAfterTouch|Transport|Save|Load|ProgramChange)\b", t.body))
+            or any(mk in t.body for mk in ("sendScriptModulation", "playNote(", "loadSample(", "loadImpulse(", "setKeyColour(", "setPlaybackOptions(", "waitForRelease("))
+        )
+        if is_uvi_test:
+            lua_code = rust_scan.extract_uvi_lua_from_rust_test(t.body)
+            if lua_code:
+                uvi_lua_tests.append(
+                    rust_scan.TestFunctionRef(
+                        file=t.file,
+                        fn_name=t.fn_name,
+                        body=lua_code,
+                        uses_real_engine=t.uses_real_engine,
+                        uses_mock_host=t.uses_mock_host,
+                    )
+                )
+            xml_code = rust_scan.extract_uvi_xml_from_rust_test(t.body)
+            if xml_code:
+                uvi_xml_tests.append(
+                    rust_scan.TestFunctionRef(
+                        file=t.file,
+                        fn_name=t.fn_name,
+                        body=xml_code,
+                        uses_real_engine=t.uses_real_engine,
+                        uses_mock_host=t.uses_mock_host,
+                    )
+                )
+
+    # Load verified DSP oracle manifest
+    dsp_oracle = {
+        r["effect_id"]: r
+        for r in _read_tsv(repo_root / "docs/parity/snapshots/dsp-oracle.tsv")
+        if r.get("status") == "tested"
+        and r.get("provenance") != "synthetic-approx"
+        and r.get("kind") not in ("sanity", "unit")
+    }
+
+    # Parse modulation.rs structurally (NeedsIr/Sidechain NEVER wired!)
+    mod_rs_path = repo_root / "crates/format/kontakt/src/modulation.rs"
+    mod_impls = (
+        rust_scan.parse_kontakt_modulation_rs(mod_rs_path.read_text(encoding="utf-8", errors="ignore"))
+        if mod_rs_path.is_file()
+        else {}
+    )
+
+    # Parse Kontakt effects.rs Read vs Unread
+    eff_rs_path = repo_root / "crates/format/kontakt/src/effects.rs"
+    eff_ir_ok: set[str] = set()
+    if eff_rs_path.is_file():
+        eff_clean = rust_scan.strip_rust_comments(eff_rs_path.read_text(encoding="utf-8", errors="ignore"))
+        idx = eff_clean.find("const MODULES")
+        if idx != -1:
+            tbl = eff_clean[idx : eff_clean.find("];", idx)]
+            for m in re.finditer(
+                r'(fx|model)\((0x[0-9a-f]+|&crate::[\w:]+),\s*"([^"]+)",\s*[^\n]*?(Read|Unread|\|s\|)',
+                tbl,
+            ):
+                if m.group(4) != "Unread":
+                    words = [w for w in re.findall(r"[a-z0-9]+", m.group(3).lower()) if w != "legacy"]
+                    eff_ir_ok.add("_".join(words))
+
+    # Kontakt callbacks wired in plan/src/script.rs
+    plan_script_path = repo_root / "crates/engine/plan/src/script.rs"
+    plan_cbs: set[str] = set()
+    if plan_script_path.is_file():
+        ps = rust_scan.strip_rust_comments(plan_script_path.read_text(encoding="utf-8", errors="ignore"))
+        if "pub struct Callbacks" in ps:
+            plan_cbs = set(re.findall(r"pub\s+(\w+)\s*:", ps[ps.index("pub struct Callbacks") :].split("\n}", 1)[0]))
+
+    # Kontakt UI control pars & event pars handled in real non-comment Rust code
+    ui_text = "\n".join(
+        rust_scan.strip_rust_comments(p.read_text(encoding="utf-8", errors="ignore"))
+        for d in ("crates/app/face/src", "crates/app/ui/src", "crates/engine/script-ui/src", "crates/app/host/src")
+        if (repo_root / d).is_dir()
+        for p in sorted((repo_root / d).rglob("*.rs"))
+    )
+    handled_ctrl_pars = set(re.findall(r'"\$((?:CONTROL_PAR|UI_WF_PROP|UI_WAVEFORM|NI_MOUSE)[A-Z0-9_]*)"', ui_text))
+
+    ev_src = "\n".join(
+        rust_scan.strip_rust_comments((repo_root / rel).read_text(encoding="utf-8", errors="ignore"))
+        for rel in (
+            "crates/engine/engine/src/script.rs",
+            "crates/engine/engine/src/midi_in.rs",
+            "crates/engine/engine/src/midi_object.rs",
+        )
+        if (repo_root / rel).is_file()
+    )
+    event_const_map = {
+        "VOLUME": ("EVENT_PAR_VOLUME",),
+        "PAN": ("EVENT_PAR_PAN",),
+        "TUNE": ("EVENT_PAR_TUNE",),
+        "NOTE": ("EVENT_PAR_NOTE",),
+        "SOURCE": ("EVENT_PAR_SOURCE",),
+        "VELOCITY": ("EVENT_PAR_VELOCITY",),
+        "REL_VELOCITY": ("EVENT_PAR_REL_VELOCITY",),
+        "ALLOW_GROUP": ("EVENT_PAR_ALLOW_GROUP",),
+        "MOD_VALUE": ("EVENT_PAR_MOD_VALUE_ID",),
+        "MOD_VALUE_EX": ("EVENT_PAR_MOD_VALUE_EX_ID",),
+        "CUSTOM": ("EVENT_PAR_CUSTOM",),
+        "CUSTOM_LAST": ("EVENT_PAR_0", "EVENT_PAR_1", "EVENT_PAR_2", "EVENT_PAR_3"),
+        "ZONE_SLOT": ("EVENT_PAR_ZONE_SLOT",),
+        "PLAY_POS": ("EVENT_PAR_PLAY_POS",),
+        "ZONE_ID": ("EVENT_PAR_ZONE_ID",),
+        "MIDI_CHANNEL": ("EVENT_PAR_MIDI_CHANNEL",),
+        "MIDI_COMMAND": ("EVENT_PAR_MIDI_COMMAND",),
+        "MIDI_BYTE_1": ("EVENT_PAR_MIDI_BYTE_1",),
+        "MIDI_BYTE_2": ("EVENT_PAR_MIDI_BYTE_2",),
+        "POS": ("EVENT_PAR_POS",),
+        "TRACK_NR": ("EVENT_PAR_TRACK_NR",),
+        "NOTE_LENGTH": ("EVENT_PAR_NOTE_LENGTH",),
+        "ID": ("EVENT_PAR_ID",),
+        "START_OFFSET": ("EVENT_PAR_START_OFFSET",),
+    }
+    handled_ev_pars: set[str] = set()
+    for c in re.findall(r"\bevent::([A-Z0-9_]+)\b", ev_src):
+        handled_ev_pars.update(event_const_map.get(c, ()))
+
+    # UVI schema audit + prelude/widgets + uvi format code (comment-stripped!)
+    uvi_el_map = {e["name"]: set(e["attrs"]) for e in u_abi.get("xml_elements", [])}
+    uvi_audit = rust_scan.audit_uvi_against_abi(repo_root, uvi_el_map)
+
+    k_disq = _detect_kontakt_disqualifiers(repo_root)
+    u_disq = _detect_uvi_disqualifiers(repo_root, u_abi, uvi_audit)
+
+    prelude_clean = ""
+    widgets_clean = ""
+    for rel in ("crates/script/lua/src/prelude.lua", "crates/script/lua/src/widgets.lua"):
+        p = repo_root / rel
+        if p.is_file():
+            cleaned = rust_scan.strip_lua_comments(p.read_text(encoding="utf-8", errors="ignore"))
+            if "prelude" in rel:
+                prelude_clean = cleaned
+            else:
+                widgets_clean = cleaned
+    lua_clean = prelude_clean + "\n" + widgets_clean
+    lua_fns_defined = rust_scan.parse_lua_functions(lua_clean)
+
+    uvi_fmt_clean = "\n".join(
+        rust_scan.strip_rust_comments(p.read_text(encoding="utf-8", errors="ignore"))
+        for p in sorted((repo_root / "crates/format/uvi/src").rglob("*.rs"))
+        if p.name != "tests.rs"
+    )
+    uvi_elements_tsv = {r["name"]: r.get("coverage", "") for r in _read_tsv(repo_root / "docs/parity/snapshots/uvi-elements.tsv")}
+
+    # Corpus cleanliness for L4 (currently 0/11 Kontakt and 0/660 UVI unless corpus-census proves 100%)
+    corpus_clean_fmt: dict[str, bool] = {"kontakt": False, "uvi": False}
+    for r in _read_tsv(repo_root / "docs/parity/snapshots/corpus-census.tsv"):
+        if r.get("check") == "clean":
+            fmt = r.get("format", "").lower()
+            if fmt in corpus_clean_fmt:
+                tot = int(r.get("instruments", 0))
+                ok = int(r.get("pass", 0))
+                corpus_clean_fmt[fmt] = tot > 0 and ok == tot
+
+    entries: list[dict[str, Any]] = []
+
+    def add_entry(
+        sym_id: str,
+        fmt: str,
+        category: str,
+        name: str,
+        wired: bool,
+        l2_receipt: dict[str, str] | None,
+        disqualifier: str = "",
+        corpus_key: str = "",
+        corpus_sym: str = "",
+    ) -> None:
+        if disqualifier:
+            tier = "L0"
+            l2_final = None
+        elif not wired:
+            tier = "L0"
+            l2_final = None
+        else:
+            tier = "L1"
+            l2_final = l2_receipt
+            if l2_final:
+                tier = "L2"
+
+        l3_final = l3_receipts.get(sym_id) or l3_receipts.get(name)
+        if tier in ("L1", "L2") and l3_final and not disqualifier:
+            tier = "L3"
+            if corpus_clean_fmt.get(fmt, False):
+                tier = "L4"
+
+        usage = corpus_usage.get(corpus_key, {}).get(corpus_sym or name, {"libraries": 0, "patches": 0, "calls": 0})
+        entries.append(
+            {
+                "id": sym_id,
+                "format": fmt,
+                "category": category,
+                "name": name,
+                "tier": tier,
+                "disqualifier": disqualifier,
+                "l2_receipt": l2_final,
+                "l3_receipt": l3_final if tier in ("L3", "L4") else None,
+                "corpus": usage,
+            }
+        )
+
+    # ---------------- KONTAKT ----------------
+    # 1. KSP Commands (267)
+    for item in k_abi["commands"]:
+        name = item["name"]
+        sid = f"kontakt.ksp.cmd.{name}"
+        st = ksp_status.get(("fn", name.lower()), "missing")
+        wired = item["in_builtins"] and st in ("wired", "proved", "vm", "answered")
+        disq = k_disq.get(sid, "")
+        if not disq and st in ("held_noop", "stub_noop"):
+            disq = f"ksp_status reports {st}"
+        l2 = None
+        if wired and not disq:
+            rx = re.compile(rf"\b{re.escape(name)}\s*\(", re.I)
+            l2 = _find_matching_test(ksp_tests, test_hashes, rx)
+            if not l2:
+                for prel, ptxt, psha in measured_probes:
+                    if rx.search(ptxt):
+                        l2 = {"test_id": f"crates/app/host/tests/oracle_probes.rs::{prel}", "source_sha256": psha}
+                        break
+        add_entry(sid, "kontakt", "ksp.commands", name, wired, l2, disq, "kontakt.commands", name.lower())
+
+    # 2. KSP Vars (71)
+    for item in k_abi["vars"]:
+        name = item["name"]
+        bare = item["bare"]
+        sid = f"kontakt.ksp.var.{bare}"
+        st = ksp_status.get(("fn", name.lower()), "missing")
+        wired = item["in_builtins"] and st in ("wired", "proved", "vm", "answered")
+        disq = k_disq.get(sid, "")
+        l2 = None
+        if wired and not disq:
+            rx = re.compile(rf"[$%~@!]{re.escape(bare)}\b", re.I)
+            l2 = _find_matching_test(ksp_tests, test_hashes, rx)
+            if not l2:
+                for prel, ptxt, psha in measured_probes:
+                    if rx.search(ptxt):
+                        l2 = {"test_id": f"crates/app/host/tests/oracle_probes.rs::{prel}", "source_sha256": psha}
+                        break
+        add_entry(sid, "kontakt", "ksp.vars", name, wired, l2, disq, "kontakt.vars", name.upper())
+
+    # 3. KSP Callbacks (16)
+    for item in k_abi["callbacks"]:
+        cb = item["name"]
+        sid = f"kontakt.ksp.cb.{cb}"
+        wired = cb in plan_cbs
+        l2 = None
+        if wired:
+            rx = re.compile(rf"\bon\s+{re.escape(cb)}\b", re.I)
+            l2 = _find_matching_test(ksp_tests, test_hashes, rx)
+        add_entry(sid, "kontakt", "ksp.callbacks", f"on {cb}", wired, l2, "", "kontakt.callbacks", cb)
+
+    # 4. Concrete $ENGINE_PAR_* (708)
+    for item in k_abi["engine_pars"]:
+        bare = item["bare"]
+        name = item["name"]
+        sid = f"kontakt.par.{bare}"
+        st = ksp_status.get(("par", bare), "missing")
+        wired = st in ("wired", "proved", "carried")
+        disq = "ParRole::HeldOnly (Opaque/GroupHeld readback-only no-op)" if st in ("held", "held_noop") else ""
+        l2 = None
+        if wired and not disq:
+            rx = re.compile(rf"\${re.escape(bare)}\b", re.I)
+            l2 = _find_matching_test(ksp_tests, test_hashes, rx)
+            if not l2:
+                for prel, ptxt, psha in measured_probes:
+                    if rx.search(ptxt):
+                        l2 = {"test_id": f"crates/app/host/tests/oracle_probes.rs::{prel}", "source_sha256": psha}
+                        break
+        add_entry(sid, "kontakt", "ksp.engine_pars", name, wired, l2, disq, "kontakt.engine_pars", name)
+
+    # 5. $EVENT_PAR_* (34)
+    for item in k_abi["event_pars"]:
+        bare = item["bare"]
+        name = item["name"]
+        sid = f"kontakt.evpar.{bare}"
+        wired = bare in handled_ev_pars
+        l2 = None
+        if wired:
+            rx = re.compile(rf"\${re.escape(bare)}\b", re.I)
+            l2 = _find_matching_test(ksp_tests, test_hashes, rx)
+        add_entry(sid, "kontakt", "ksp.event_pars", name, wired, l2, "", "kontakt.event_pars", name)
+
+    # 6. $CONTROL_PAR_* (94)
+    for item in k_abi["control_pars"]:
+        bare = item["bare"]
+        name = item["name"]
+        sid = f"kontakt.ctrlpar.{bare}"
+        wired = bare in handled_ctrl_pars
+        l2 = None
+        if wired:
+            rx = re.compile(rf"\${re.escape(bare)}\b", re.I)
+            for prel, ptxt, psha in measured_probes:
+                if rx.search(ptxt):
+                    l2 = {"test_id": f"crates/app/host/tests/oracle_probes.rs::{prel}", "source_sha256": psha}
+                    break
+            if not l2:
+                l2 = _find_matching_test(ksp_tests, test_hashes, rx)
+        add_entry(sid, "kontakt", "ksp.control_pars", name, wired, l2, "", "kontakt.control_pars", name)
+
+    # 7. $ZONE_PAR_* (19)
+    for item in k_abi["zone_pars"]:
+        bare = item["bare"]
+        name = item["name"]
+        sid = f"kontakt.zonepar.{bare}"
+        st = ksp_status.get(("zpar", bare), ksp_status.get(("par", bare), "missing"))
+        wired = st in ("wired", "proved", "carried")
+        l2 = None
+        if wired:
+            rx = re.compile(rf"\${re.escape(bare)}\b", re.I)
+            l2 = _find_matching_test(ksp_tests, test_hashes, rx)
+        add_entry(sid, "kontakt", "ksp.zone_pars", name, wired, l2, "", "kontakt.zone_pars", name)
+
+    # 8. $LOOP_PAR_* (6)
+    zc_clean = (
+        rust_scan.strip_rust_comments((repo_root / "crates/engine/engine/src/zone_commands.rs").read_text(encoding="utf-8", errors="ignore"))
+        if (repo_root / "crates/engine/engine/src/zone_commands.rs").is_file()
+        else ""
+    )
+    for item in k_abi["loop_pars"]:
+        bare = item["bare"]
+        name = item["name"]
+        sid = f"kontakt.looppar.{bare}"
+        wired = ("GetLoopPar" in zc_clean and "SetLoopPar" in zc_clean)
+        l2 = None
+        if wired:
+            rx = re.compile(rf"\${re.escape(bare)}\b", re.I)
+            l2 = _find_matching_test(ksp_tests, test_hashes, rx)
+        add_entry(sid, "kontakt", "ksp.loop_pars", name, wired, l2, "", "kontakt.loop_pars", name)
+
+    # 9. UI Controls (16)
+    declare_path = repo_root / "crates/script/ksp/src/compile/declare.rs"
+    declare_clean = (
+        rust_scan.strip_rust_comments(declare_path.read_text(encoding="utf-8", errors="ignore"))
+        if declare_path.is_file()
+        else ""
+    )
+    for item in k_abi["ui_controls"]:
+        name = item["name"]
+        sid = f"kontakt.ui.{name}"
+        wired = (f'"{name}"' in declare_clean) or (name in ui_text)
+        l2 = None
+        if wired:
+            rx = re.compile(rf"\bdeclare\s+{re.escape(name)}\b", re.I)
+            for prel, ptxt, psha in measured_probes:
+                if rx.search(ptxt):
+                    l2 = {"test_id": f"crates/app/host/tests/oracle_probes.rs::{prel}", "source_sha256": psha}
+                    break
+            if not l2:
+                l2 = _find_matching_test(ksp_tests, test_hashes, rx)
+        add_entry(sid, "kontakt", "ksp.ui_controls", name, wired, l2)
+
+    # 10. Modulation Targets (168) — NeedsIr and Sidechain are STRICTLY L0!
+    for item in k_abi["mod_targets"]:
+        param = item["param"]
+        sid = f"kontakt.mod.{param}"
+        if item.get("unregistered"):
+            add_entry(sid, "kontakt", "dsp.mod_targets", param, False, None, "UNREGISTERED in Kontakt")
+            continue
+        impl = mod_impls.get(param)
+        if not impl:
+            add_entry(sid, "kontakt", "dsp.mod_targets", param, False, None, "not in modulation.rs TARGETS")
+            continue
+        if not impl.wired:
+            add_entry(
+                sid,
+                "kontakt",
+                "dsp.mod_targets",
+                param,
+                False,
+                None,
+                f"unwired TargetKind::{impl.kind} ({impl.detail or 'slot_route returns None'})",
+            )
+            continue
+        # Wired modulation target -> check real Engine tests
+        rx = re.compile(rf'"{re.escape(param)}"')
+        l2 = _find_matching_test(real_tests, test_hashes, rx)
+        add_entry(sid, "kontakt", "dsp.mod_targets", param, True, l2)
+
+    # 11. Kontakt FX & Modulator Modules (78)
+    for item in k_abi["fx_modules"]:
+        slug = item["slug"]
+        name = item["name"]
+        sid = f"kontakt.dsp.{slug}"
+        wired = (slug in eff_ir_ok) if item["kind"] == "fx" else True
+        l2 = None
+        if wired and slug in dsp_oracle:
+            hit = dsp_oracle[slug]
+            tpath = hit["test_name"].split("::", 1)[0]
+            l2 = {"test_id": hit["test_name"], "source_sha256": _sha256_file(repo_root / tpath)}
+        add_entry(sid, "kontakt", "dsp.fx_modules", name, wired, l2)
+
+    # ---------------- UVI ----------------
+    # 1. UVI Lua Callbacks (14)
+    for item in u_abi["lua_callbacks"]:
+        name = item["name"]
+        sid = f"uvi.lua.cb.{name}"
+        disq = u_disq.get(sid, "")
+        wired = (name in prelude_clean) and not disq
+        l2 = None
+        if wired:
+            rx = re.compile(rf"\bfunction\s+{re.escape(name)}\b")
+            l2 = _find_matching_test(uvi_lua_tests, test_hashes, rx)
+        add_entry(sid, "uvi", "lua.callbacks", name, wired, l2, disq, "uvi.lua_callbacks", name)
+
+    # 2. UVI Lua Globals (71)
+    for item in u_abi["lua_globals"]:
+        name = item["name"]
+        sid = f"uvi.lua.fn.{name}"
+        disq = u_disq.get(sid, "")
+        defined = (name in lua_fns_defined) or bool(re.search(rf"\b{re.escape(name)}\s*=", lua_clean))
+        wired = defined and not disq
+        l2 = None
+        if wired:
+            rx = re.compile(rf"\b{re.escape(name)}\s*(?:\(|\{{)")
+            l2 = _find_matching_test(uvi_lua_tests, test_hashes, rx)
+        add_entry(sid, "uvi", "lua.globals", name, wired, l2, disq, "uvi.lua_globals", name)
+
+    # 3. UVI Lua Class Members (200)
+    for cls in u_abi["lua_classes"]:
+        owner = cls["name"]
+        for mem in cls["members"]:
+            full = f"{owner}.{mem}"
+            sid = f"uvi.lua.class.{full}"
+            defined = (
+                mem in lua_fns_defined
+                or f"{owner}.{mem}" in lua_fns_defined
+                or f"{owner}:{mem}" in lua_fns_defined
+                or bool(re.search(rf'(?:\b{re.escape(mem)}\s*=|"{re.escape(mem)}")', lua_clean))
+            )
+            l2 = None
+            if defined:
+                rx = re.compile(rf"[:.]\s*{re.escape(mem)}\s*\(")
+                l2 = _find_matching_test(uvi_lua_tests, test_hashes, rx)
+            add_entry(sid, "uvi", "lua.classes", full, defined, l2, "", "uvi.lua_members", mem)
+
+    # 4. UVI Official XML Elements (182)
+    for item in u_abi["xml_elements"]:
+        name = item["name"]
+        sid = f"uvi.xml.elem.{name}"
+        disq = u_disq.get(sid, "")
+        cov = uvi_elements_tsv.get(name, "")
+        in_code = (f'"{name}"' in uvi_fmt_clean) or (f"<{name}" in uvi_fmt_clean)
+        wired = in_code and any(w in cov for w in ("mapped", "runtime-consumed")) and not disq
+        l2 = None
+        if wired:
+            xml_rx = re.compile(rf"<{re.escape(name)}\b")
+            l2 = _find_matching_test(uvi_xml_tests, test_hashes, xml_rx)
+            if not l2:
+                lua_rx = re.compile(rf'(?:insertEffect|addEffect|createEffect)\s*\(\s*"{re.escape(name)}"')
+                l2 = _find_matching_test(uvi_lua_tests, test_hashes, lua_rx)
+        add_entry(sid, "uvi", "xml.elements", name, wired, l2, disq, "uvi.xml_elements", name)
+
+    # Summaries
+    def summarize(subset: list[dict[str, Any]]) -> dict[str, Any]:
+        c = collections.Counter(e["tier"] for e in subset)
+        total = len(subset)
+        return {
+            "total": total,
+            **{t: c[t] for t in TIERS},
+            "pct_L1_plus": round(100.0 * sum(c[t] for t in TIERS[1:]) / total, 1) if total else 0.0,
+            "pct_L2_plus": round(100.0 * sum(c[t] for t in TIERS[2:]) / total, 1) if total else 0.0,
+            "pct_L3_plus": round(100.0 * sum(c[t] for t in TIERS[3:]) / total, 1) if total else 0.0,
+            "pct_L4": round(100.0 * c["L4"] / total, 1) if total else 0.0,
+        }
+
+    by_format = {
+        fmt: summarize([e for e in entries if e["format"] == fmt]) for fmt in ("kontakt", "uvi")
+    }
+    by_category: dict[str, dict[str, Any]] = {}
+    for fmt in ("kontakt", "uvi"):
+        cats = sorted({e["category"] for e in entries if e["format"] == fmt})
+        for cat in cats:
+            by_category[f"{fmt}.{cat}"] = summarize(
+                [e for e in entries if e["format"] == fmt and e["category"] == cat]
+            )
+
+    return {
+        "schema_version": 1,
+        "commit_sha": _git_head_sha(repo_root),
+        "summary": {
+            "overall": summarize(entries),
+            "by_format": by_format,
+            "by_category": by_category,
+        },
+        "uvi_schema_audit": {
+            "fabricated_tags": uvi_audit.fabricated_tags,
+            "fabricated_attrs": uvi_audit.fabricated_attrs,
+            "laundered_modules": uvi_audit.laundered_modules,
+        },
+        "entries": entries,
+    }
+
+
+def render_ledger_markdown(ledger_data: dict[str, Any]) -> str:
+    """Render human-readable `docs/parity/PARITY-LEDGER.md` from machine-attested ledger data."""
+    sha = ledger_data.get("commit_sha", "unknown")
+    summ = ledger_data["summary"]
+    audit = ledger_data["uvi_schema_audit"]
+    entries = ledger_data["entries"]
+
+    lines: list[str] = [
+        "# KONTRA Machine-Attested `L0`–`L4` Proof Ledger",
+        "",
+        f"Generated automatically by `tools/parity-board.py --ledger` on commit `{sha}`.",
+        "**Zero manual checkboxes. Zero comment matches. Zero `MockHost` / `Opaque` / `NeedsIr` / `report: nothing` theater.**",
+        "",
+        "## Proof Tier Definitions",
+        "",
+        "| Tier | Meaning | Strict Machine Requirement |",
+        "|---|---|---|",
+        "| **`L0`** | Missing / Unwired / Disqualified | Unimplemented, `HeldOnly`/`Opaque`, `NeedsIr`/`Sidechain`, silent `=> ()` no-op, dead-store, fabricated XML attr, or wrong Lua signature |",
+        "| **`L1`** | Wired (Unproved) | Live VM + Engine/IR wiring passing all anti-theater disqualifiers |",
+        "| **`L2`** | Real-Engine Behavioral Proof | Compiled KSP/Lua script executed in real `Engine`/`Rack` (never `MockHost`), linked to exact `file::test_fn` + SHA-256 |",
+        "| **`L3`** | Signed Offline Differential Oracle | Passing `tools/oracle/receipts/*.json` comparing real Kontakt 8.13 / UVI Workstation 4.0.9 vs KONTRA |",
+        "| **`L4`** | Commercial Corpus Clean | `L3` + `0` Broken/Audible/Unsupported diagnostics across every commercial corpus patch using the symbol |",
+        "",
+        "## Honest Baseline Scorecard",
+        "",
+        "| Scope | Total | `L0` Missing/Disq | `L1` Wired | `L2` Engine-Proved | `L3` Binary-Oracle | `L4` Corpus-Clean | `% L2+` | `% L3+` |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+
+    def fmt_row(label: str, s: dict[str, Any]) -> str:
+        return (
+            f"| {label} | {s['total']} | {s['L0']} | {s['L1']} | {s['L2']} | {s['L3']} | {s['L4']} | "
+            f"{s['pct_L2_plus']:.1f}% | {s['pct_L3_plus']:.1f}% |"
+        )
+
+    for fmt, title in (("kontakt", "**Kontakt 8.13 Total**"), ("uvi", "**UVI Workstation 4.0.9 Total**")):
+        lines.append(fmt_row(title, summ["by_format"][fmt]))
+        for cat_key, cat_s in summ["by_category"].items():
+            if cat_key.startswith(fmt + "."):
+                lines.append(fmt_row(f"  `{cat_key}`", cat_s))
+    lines.append(fmt_row("**Grand Total**", summ["overall"]))
+
+    lines += [
+        "",
+        "## UVI 4.0.9 Binary Schema Audit (Automated Fabrication Detector)",
+        "",
+        f"- **Fabricated XML tags absent from `uvi_abi.toml`:** `{len(audit['fabricated_tags'])}` "
+        + (
+            "(" + ", ".join(f"`{x['tag']}`" for x in audit["fabricated_tags"]) + ")"
+            if audit["fabricated_tags"]
+            else "(none)"
+        ),
+        f"- **Fabricated XML attributes absent from `uvi_abi.toml`:** `{len(audit['fabricated_attrs'])}`",
+        f"- **Diagnostic-laundered `report: nothing` FX modules:** `{len(audit['laundered_modules'])}`",
+        "",
+    ]
+
+    if audit["fabricated_attrs"]:
+        lines += [
+            "<details><summary>All fabricated UVI XML attributes flagged against uvi_abi.toml</summary>",
+            "",
+            "| XML Tag | Fabricated Attr | File | Reason |",
+            "|---|---|---|---|",
+        ]
+        for x in audit["fabricated_attrs"]:
+            lines.append(f"| `{x['tag']}` | `{x['attr']}` | `{x['file']}` | {x['reason']} |")
+        lines += ["", "</details>", ""]
+
+    # High-priority commercial corpus gaps (L0 symbols used in commercial libraries!)
+    corp_l0 = [e for e in entries if e["tier"] == "L0" and e["corpus"]["calls"] > 0]
+    corp_l0.sort(key=lambda e: (-e["corpus"]["libraries"], -e["corpus"]["patches"], -e["corpus"]["calls"], e["id"]))
+    if corp_l0:
+        lines += [
+            "## Top Commercial Corpus `L0` Gaps (Ranked by Real Library Usage)",
+            "",
+            "| Symbol ID | Format | Category | Libs | Patches | Calls | Disqualifier / Gap |",
+            "|---|---|---|---:|---:|---:|---|",
+        ]
+        for e in corp_l0[:50]:
+            c = e["corpus"]
+            lines.append(
+                f"| `{e['id']}` | {e['format']} | `{e['category']}` | {c['libraries']} | {c['patches']} | {c['calls']} | {e['disqualifier'] or 'missing/unwired'} |"
+            )
+        lines.append("")
+
+    # Full per-category ledger tables
+    lines += ["## Complete Symbol Ledger", ""]
+    by_cat: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    for e in entries:
+        by_cat[f"{e['format']}.{e['category']}"].append(e)
+
+    for cat_key in sorted(by_cat):
+        cat_entries = by_cat[cat_key]
+        cs = summ["by_category"][cat_key]
+        lines += [
+            f"<details><summary><b>{cat_key}</b> — {cs['total']} symbols (L0:{cs['L0']} · L1:{cs['L1']} · L2:{cs['L2']} · L3:{cs['L3']} · L4:{cs['L4']})</summary>",
+            "",
+            "| Tier | ID | Name | Corpus (libs/patches/calls) | Proof Receipt / Disqualifier |",
+            "|---|---|---|---|---|",
+        ]
+        for e in cat_entries:
+            c = e["corpus"]
+            corp_str = f"{c['libraries']}/{c['patches']}/{c['calls']}" if c["calls"] else "—"
+            if e["l3_receipt"]:
+                proof = f"L3 `{e['l3_receipt']['receipt']}`"
+            elif e["l2_receipt"]:
+                proof = f"L2 `{e['l2_receipt']['test_id']}` (`{e['l2_receipt']['source_sha256'][:10]}`)"
+            elif e["disqualifier"]:
+                proof = f"DISQUALIFIED: {e['disqualifier']}"
+            else:
+                proof = "wired (no L2 receipt)" if e["tier"] == "L1" else "missing"
+            lines.append(f"| `{e['tier']}` | `{e['id']}` | `{e['name']}` | {corp_str} | {proof} |")
+        lines += ["", "</details>", ""]
+
+    return "\n".join(lines) + "\n"
+
+
+def write_ledger(
+    repo_root: pathlib.Path = KONTRA_ROOT,
+    receipts_dir: pathlib.Path | None = None,
+    json_out: pathlib.Path | None = None,
+    md_out: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    data = compute_ledger(repo_root=repo_root, receipts_dir=receipts_dir)
+    jpath = json_out or (repo_root / "docs/parity/proof-ledger.json")
+    mpath = md_out or (repo_root / "docs/parity/PARITY-LEDGER.md")
+    jpath.parent.mkdir(parents=True, exist_ok=True)
+    mpath.parent.mkdir(parents=True, exist_ok=True)
+    jpath.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    mpath.write_text(render_ledger_markdown(data), encoding="utf-8")
+    return data
+
+
+def check_ratchet(
+    current: dict[str, Any],
+    baseline: dict[str, Any],
+    strict_uvi_schema: bool = False,
+) -> list[str]:
+    """Compare current ledger against baseline. Fails on ANY tier drop or fabricated UVI XML attr."""
+    errors: list[str] = []
+
+    base_tiers = {e["id"]: e["tier"] for e in baseline.get("entries", [])}
+    curr_tiers = {e["id"]: e["tier"] for e in current.get("entries", [])}
+
+    for sym_id, base_t in sorted(base_tiers.items()):
+        curr_t = curr_tiers.get(sym_id)
+        if curr_t is None:
+            errors.append(f"ratchet: symbol removed from ledger: {sym_id} (was {base_t})")
+        elif TIER_RANK[curr_t] < TIER_RANK[base_t]:
+            errors.append(f"ratchet: symbol {sym_id} dropped tier {base_t} -> {curr_t}")
+
+    # Check fabricated UVI XML attrs & tags
+    curr_fab_attrs = {
+        (x["tag"], x["attr"], x["file"])
+        for x in current.get("uvi_schema_audit", {}).get("fabricated_attrs", [])
+    }
+    base_fab_attrs = {
+        (x["tag"], x["attr"], x["file"])
+        for x in baseline.get("uvi_schema_audit", {}).get("fabricated_attrs", [])
+    }
+    if strict_uvi_schema:
+        for tag, attr, f in sorted(curr_fab_attrs):
+            errors.append(f"uvi-schema: fabricated XML attr {tag}.{attr} in {f} (not in uvi_abi.toml)")
+    else:
+        for tag, attr, f in sorted(curr_fab_attrs - base_fab_attrs):
+            errors.append(f"ratchet: new fabricated UVI XML attr {tag}.{attr} in {f} (not in uvi_abi.toml)")
+
+    curr_fab_tags = {
+        (x["tag"], x["file"])
+        for x in current.get("uvi_schema_audit", {}).get("fabricated_tags", [])
+    }
+    base_fab_tags = {
+        (x["tag"], x["file"])
+        for x in baseline.get("uvi_schema_audit", {}).get("fabricated_tags", [])
+    }
+    if strict_uvi_schema:
+        for tag, f in sorted(curr_fab_tags):
+            errors.append(f"uvi-schema: fabricated XML tag <{tag}> in {f} (not in uvi_abi.toml)")
+    else:
+        for tag, f in sorted(curr_fab_tags - base_fab_tags):
+            errors.append(f"ratchet: new fabricated UVI XML tag <{tag}> in {f} (not in uvi_abi.toml)")
+
+    return errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Generate or check KONTRA's L0-L4 Proof Ledger.")
+    ap.add_argument("--check-ratchet", action="store_true", help="Fail if any symbol drops tier or new fabricated UVI XML attr is added")
+    ap.add_argument("--strict-uvi-schema", action="store_true", help="Fail if ANY fabricated UVI XML tag/attr exists")
+    ap.add_argument("--baseline", default="", help="Path to baseline proof-ledger.json")
+    ap.add_argument("--receipts-dir", default="", help="Optional L3 oracle receipts directory")
+    args = ap.parse_args(argv)
+
+    rdir = pathlib.Path(args.receipts_dir) if args.receipts_dir else None
+
+    if args.check_ratchet:
+        base_path = pathlib.Path(args.baseline) if args.baseline else (KONTRA_ROOT / "docs/parity/proof-ledger.json")
+        if not base_path.is_file():
+            sys.exit(f"ratchet baseline missing: {base_path}")
+        baseline = json.loads(base_path.read_text(encoding="utf-8"))
+        current = compute_ledger(KONTRA_ROOT, receipts_dir=rdir)
+        errs = check_ratchet(current, baseline, strict_uvi_schema=args.strict_uvi_schema)
+        if errs:
+            sys.exit("\n".join(errs))
+        print("proof-ledger ratchet OK: 0 tier regressions, 0 new fabricated UVI XML attributes")
+        return 0
+
+    data = write_ledger(KONTRA_ROOT, receipts_dir=rdir)
+    for fmt in ("kontakt", "uvi"):
+        s = data["summary"]["by_format"][fmt]
+        print(
+            f"{fmt:8s}: total={s['total']:4d}  L0={s['L0']:4d}  L1={s['L1']:4d}  L2={s['L2']:4d}  L3={s['L3']:4d}  L4={s['L4']:4d}  (L2+={s['pct_L2_plus']}%)"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

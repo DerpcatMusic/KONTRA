@@ -79,7 +79,10 @@ impl NcwHeader {
         }
         let table_bytes = self.data_offset - self.blocks_offset;
         let expected_entries = self.num_samples.div_ceil(512) + 1;
-        if table_bytes != expected_entries * 4 {
+        let required_bytes = expected_entries
+            .checked_mul(4)
+            .ok_or(Error::InvalidHeader("block table length overflow"))?;
+        if table_bytes < required_bytes || !table_bytes.is_multiple_of(4) {
             return Err(Error::InvalidHeader(
                 "block table length does not match frame count",
             ));

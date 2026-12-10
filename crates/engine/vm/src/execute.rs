@@ -509,9 +509,9 @@ pub(crate) fn execute(
             Op::Wait => {
                 let micros = pop!();
                 loop_count = 0;
-                if !c.no_wait {
+                if !c.no_wait && micros > 0 {
                     c.waits = c.waits.wrapping_add(1);
-                    leave!(Step::Wait(u64::try_from(micros).unwrap_or(0)));
+                    leave!(Step::Wait(micros as u64));
                 }
             }
             Op::Host {

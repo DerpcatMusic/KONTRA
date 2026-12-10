@@ -27,6 +27,7 @@ pub(crate) fn envelope(e: &EnvelopeAhdsr) -> ir::Envelope {
         decay: seconds(e.decay_ms),
         sustain: e.sustain_level(),
         release: seconds(e.release_ms),
+        release_delay: 0.0,
         attack_shape: ATTACK_CURVE.eval_unclamped(e.attack_curve),
         decay_shape: FALL,
         release_shape: FALL,
@@ -634,17 +635,27 @@ pub(crate) fn filter(kind: i32, cutoff: f32, resonance: f32, gain: f32) -> Optio
 /// beside its 0..1 knobs (reader [ref]), so a switch keeps the knobs and
 /// reads them through the new type's laws
 /// ([`crate::script_knobs::shape_laws`]). Legacy types switch to nothing.
+/// The filter types that keep one another's `cutoff` and `resonance` knobs
+/// when a script switches `$ENGINE_PAR_EFFECT_SUBTYPE`: AR, Daft, Ladder, SV,
+/// SV Par/Ser, Simple LP/HP, Dual SKF, and Monark. Legacy types switch to nothing.
 pub(crate) const SWITCHABLE: [std::ops::RangeInclusive<i32>; 4] =
     [100..=108, 70..=71, 30..=41, 50..=62];
 
+/// Additional Kontakt 6–8 filter subtypes appended after the pinned slot-type
+/// table so existing preset slot-type indices never shift.
+pub(crate) const EXTRA_SWITCHABLE: &[i32] = &[63, 64, 65, 120, 130, 140, 141, 142, 143];
+
 /// Whether a filter of `kind` may switch to [`filter_shapes`].
 pub(crate) fn switches(kind: i32) -> bool {
-    SWITCHABLE.iter().any(|f| f.contains(&kind))
+    SWITCHABLE.iter().any(|f| f.contains(&kind)) || EXTRA_SWITCHABLE.contains(&kind)
 }
 
-/// The shapes a [`switches`] filter may switch to.
+/// The shapes a [`switches`] filter may switch to (pinned 36 first, extra appended).
 pub(crate) fn filter_shapes() -> Vec<ir::SlotShape> {
-    let ids = SWITCHABLE.into_iter().flatten();
+    let ids = SWITCHABLE
+        .into_iter()
+        .flatten()
+        .chain(EXTRA_SWITCHABLE.iter().copied());
     ids.filter_map(|id| {
         Some(ir::SlotShape {
             id,
@@ -673,17 +684,81 @@ fn filter_at(kind: i32, cutoff: f32, resonance: f32, gain: f32) -> Option<ir::Fi
         60 => (Band, 3),
         61 => (High, 3),
         62 => (Notch, 3),
+        // SV Par LP/HP (63), SV Par BP/BP (64), SV Ser LP/HP (65): dual-band SVF.
+        63 => (if gain > 0.5 { High } else { Low }, 1),
+        64 => (Band, 1),
+        65 => (Band, 2),
+        // Simple LP/HP (120): cutoff = LP, resonance = HP.
+        120 => (Low, 1),
+        // Dual SKF (130).
+        130 => (Band, 2),
+        // Monark LP1 (140), LP2 (141), LP4 (142), BP (143).
+        140 | 141 => (Low, 1),
+        142 => (Low, 2),
+        143 => (Band, 1),
         _ => return None,
     };
     let (u, r) = (cutoff.clamp(0.0, 1.0), resonance.clamp(0.0, 1.0));
+    let g_clamped = gain.clamp(0.0, 1.0);
+    let ladder = if (30..=41).contains(&kind) {
+        u8::try_from(kind - 29).ok().map(ir::Ladder::ZeroDelay)
+    } else {
+        match kind {
+            63 => Some(ir::Ladder::SvDual {
+                mode: ir::SvDualMode::ParLpHp,
+                bandwidth: 0.5,
+                morph: g_clamped,
+            }),
+            64 => Some(ir::Ladder::SvDual {
+                mode: ir::SvDualMode::ParBpBp,
+                bandwidth: 0.5,
+                morph: g_clamped,
+            }),
+            65 => Some(ir::Ladder::SvDual {
+                mode: ir::SvDualMode::SerLpHp,
+                bandwidth: 0.5,
+                morph: g_clamped,
+            }),
+            70 | 71 => Some(ir::Ladder::Daft),
+            100..=108 => {
+                let mode = match (kind - 100) % 3 {
+                    1 => ir::ArMode::Band,
+                    2 => ir::ArMode::High,
+                    _ => ir::ArMode::Low,
+                };
+                let pole_morph = match kind {
+                    100..=102 => 0.0,
+                    103..=105 => 1.0,
+                    _ => 0.5,
+                };
+                Some(ir::Ladder::Ar {
+                    mode,
+                    pole_morph,
+                    curve: [2.065_561, 1.749_079],
+                })
+            }
+            120 => Some(ir::Ladder::SimpleLpHp {
+                hp_hz: FILTER_NOTE_HZ.eval_unclamped(100.0 * r + 20.0),
+            }),
+            130 => Some(ir::Ladder::DualSkf {
+                hp_hz: FILTER_NOTE_HZ.eval_unclamped(100.0 * u + 20.0),
+                hp_res: r,
+                lp_res: r,
+                drive: g_clamped,
+                parallel: false,
+            }),
+            140 => Some(ir::Ladder::Monark(ir::MonarkMode::Lp1)),
+            141 => Some(ir::Ladder::Monark(ir::MonarkMode::Lp2)),
+            142 => Some(ir::Ladder::Monark(ir::MonarkMode::Lp4)),
+            143 => Some(ir::Ladder::Monark(ir::MonarkMode::Bp)),
+            _ => None,
+        }
+    };
     let mut f = ir::Filter {
         pass,
         hz: 0.0,
         stages,
-        ladder: u8::try_from(kind - 29)
-            .ok()
-            .filter(|_| (30..=41).contains(&kind))
-            .map(ir::Ladder::ZeroDelay),
+        ladder,
         damping: [2.0; 3],
         gain: 1.0,
         octaves: 0.0,
@@ -697,16 +772,18 @@ fn filter_at(kind: i32, cutoff: f32, resonance: f32, gain: f32) -> Option<ir::Fi
         // Legacy Ladder (kind 17) uses the note law `100u + 20` (filt-legacy.md:123),
         // not the legacy Butterworth warp.
         ..=15 => legacy(&mut f, u, r),
-        50..=62 => sv(&mut f, u, r),
+        50..=65 => sv(&mut f, u, r),
         // The note each family's cutoff knob reaches (index `5n + 1381.88`
         // into the shared 2^(i/60 − 20) table): Ladder `115u + 20`
         // (filt-ladder-monark.md, its gain `2^(1.993g)`), Daft `125u + 20`
         // (filt-ar-daft.md, gain `2^(119.589409/60 * g)` = `LADDER_GAIN`),
         // AR `min(145u, 140)`, Pro-53 & Legacy Ladder `100u + 20`.
-        30..=41 => {
+        30..=41 | 140..=143 => {
             note(&mut f, 115.0 * u + 20.0, 115.0, r);
             f.gain = LADDER_GAIN.eval_unclamped(gain.clamp(-1.0, 1.0));
         }
+        120 => note(&mut f, 100.0 * u + 20.0, 100.0, 0.0),
+        130 => note(&mut f, 100.0 * u + 20.0, 100.0, r),
         70 | 71 => {
             note(&mut f, 125.0 * u + 20.0, 125.0, r);
             f.gain = LADDER_GAIN.eval_unclamped(gain.clamp(-1.0, 1.0));
@@ -974,9 +1051,15 @@ pub(crate) fn compressor(
         // The IR threshold is `2^(dB/6)` in true dB; Pro's slope reads the saved dB.
         makeup_slope: if mode == 2 { 0.666 / KONTAKT_DB } else { 0.0 },
         link: link || mode == 2,
+        link_mode: if link || mode == 2 {
+            ir::CompLinkMode::StereoMax
+        } else {
+            ir::CompLinkMode::Unlinked
+        },
         mix: 1.0,
         detector,
         sidechain_hz: None,
+        sidechain_bus: None,
     }
 }
 
@@ -1031,9 +1114,15 @@ pub(crate) fn bus_compressor(knobs: [f32; 6], link: bool) -> (ir::Compressor, bo
         makeup_db: -5.25 + 26.25 * makeup,
         makeup_slope: 0.0,
         link,
+        link_mode: if link {
+            ir::CompLinkMode::StereoMax
+        } else {
+            ir::CompLinkMode::Unlinked
+        },
         mix,
         detector: ir::Detector::Bus { auto_release },
         sidechain_hz: None,
+        sidechain_bus: None,
     };
     (c, auto_release)
 }
@@ -1099,8 +1188,21 @@ mod tests {
     #[test]
     fn a_filter_switches_to_any_modern_type_with_its_laws() {
         let ids: Vec<i32> = filter_shapes().iter().map(|s| s.id).collect();
-        assert_eq!(ids, SWITCHABLE.into_iter().flatten().collect::<Vec<_>>());
-        assert!(switches(103) && switches(52) && !switches(6));
+        let expected: Vec<i32> = SWITCHABLE
+            .into_iter()
+            .flatten()
+            .chain(EXTRA_SWITCHABLE.iter().copied())
+            .collect();
+        assert_eq!(ids, expected);
+        assert!(
+            switches(103)
+                && switches(52)
+                && switches(63)
+                && switches(120)
+                && switches(130)
+                && switches(142)
+                && !switches(6)
+        );
         let law = |kind, field| {
             let laws = crate::script_knobs::shape_laws(kind);
             laws.iter()
@@ -1371,5 +1473,21 @@ mod tests {
             "{}",
             bands_max[3].hz
         );
+    }
+
+    #[test]
+    fn sv_dual_filters_63_to_65_translate_through_svf_law() {
+        let lp = filter(63, 0.5, 0.25, 0.0).expect("SV_PAR_LPHP low");
+        assert_eq!((lp.pass, lp.stages), (ir::Pass::Low, 1));
+        assert!(lp.hz > 100.0 && lp.hz < 20000.0);
+
+        let hp = filter(63, 0.5, 0.25, 1.0).expect("SV_PAR_LPHP high");
+        assert_eq!((hp.pass, hp.stages), (ir::Pass::High, 1));
+
+        let bp = filter(64, 0.5, 0.25, 0.5).expect("SV_PAR_BPBP");
+        assert_eq!((bp.pass, bp.stages), (ir::Pass::Band, 1));
+
+        let ser = filter(65, 0.5, 0.25, 0.5).expect("SV_SER_LPHP");
+        assert_eq!((ser.pass, ser.stages), (ir::Pass::Band, 2));
     }
 }

@@ -10,7 +10,7 @@
 //! `#[global_allocator]` fails to link.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kontra_vm::{Action, CoId, Faults, Foreign, HostApi, HostCall, HostValue, Machine, Step, Text};
@@ -31,7 +31,7 @@ pub use runtime::{
     EffectOp, EffectTarget, KeygroupParamKind, MAX_INLINE_SLICES, OscParamKind, RuntimeChannel,
     RuntimeReply, RuntimeRequest,
 };
-pub use ui::{Ui, Widget};
+pub use ui::{Ui, UiRevisions, Widget};
 
 // With `system-allocator` (the host's heap-profile example) the binary brings
 // its own measuring allocator and Luau uses the system heap.
@@ -72,9 +72,17 @@ const UI_CHECKPOINTS: u32 = 400_000_000;
 /// Loading and restoring widgets runs off the audio thread and can traverse
 /// large instrument trees; it is bounded independently of callbacks.
 const LOAD_CHECKPOINTS: u32 = 100_000_000;
+static DROPPED_PARAMS: AtomicU64 = AtomicU64::new(0);
+
+/// Total unforwarded `Element:setParameter` calls recorded across Lua machines.
+#[must_use]
+pub fn dropped_params_total() -> u64 {
+    DROPPED_PARAMS.load(Ordering::Relaxed)
+}
+
 /// Callbacks that may run or wait at once, each on a resident coroutine;
 /// spawned tasks take the [`kontra_vm::TASKS`] slots after them.
-const COROUTINES: usize = 64;
+const COROUTINES: usize = 256;
 
 /// Which UVI callbacks a script defines, by the engine's entry number.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -87,6 +95,8 @@ pub struct Callbacks {
     pub transport: bool,
     /// `onPolyAfterTouch`.
     pub poly_at: bool,
+    /// `onProgramChange` / `onEvent` via engine `midi_in` (0xC0).
+    pub midi_in: bool,
 }
 
 impl Callbacks {
@@ -100,6 +110,8 @@ impl Callbacks {
     pub const TRANSPORT: u32 = 5;
     /// Polyphonic aftertouch.
     pub const POLY_AT: u32 = 6;
+    /// Raw MIDI-in (used for `onProgramChange` 0xC0 dispatch).
+    pub const MIDI_IN: u32 = 7;
 }
 
 /// A script that loaded once: its source, the modules `require` finds, and
@@ -146,7 +158,10 @@ pub fn compile(
         // Always: init pushes the levels the program tree sets.
         init: true,
         note: defined("onNote") || defined("onEvent"),
-        release: defined("onRelease") || defined("onEvent"),
+        release: defined("onRelease")
+            || defined("onEvent")
+            || source.contains("waitForRelease")
+            || modules.values().any(|m| m.contains("waitForRelease")),
         // Pitch bend, channel pressure, and program change reach scripts as controllers.
         controller: [
             "onController",
@@ -159,6 +174,7 @@ pub fn compile(
         .any(defined),
         transport: defined("onTransport"),
         poly_at: defined("onPolyAfterTouch") || defined("onEvent"),
+        midi_in: defined("onProgramChange") || defined("onEvent"),
     };
     let controls = lua
         .globals()
@@ -277,6 +293,13 @@ impl Compiled {
         Arc::clone(self.runtime.get_or_insert_with(RuntimeChannel::new))
     }
 
+    /// Builds a concrete [`LuaMachine`] for callers that inspect Lua-specific
+    /// dirty revisions ([`LuaMachine::ui_revisions`], [`LuaMachine::widget_revision`]).
+    #[must_use]
+    pub fn build_lua_machine(&self) -> LuaMachine {
+        self.lua_machine()
+    }
+
     fn lua_machine(&self) -> LuaMachine {
         let built = self.built.lock().ok().and_then(|mut b| b.take());
         let (lua, checkpoints, arena) = match built {
@@ -348,6 +371,8 @@ impl Compiled {
             spawned: VecDeque::with_capacity(kontra_vm::TASKS),
             faults: Faults::default(),
             runs: 0,
+            gc_steps_left: 0,
+            init_co: None,
             widget_run: false,
             block_left: SLICE,
             arena,
@@ -356,10 +381,23 @@ impl Compiled {
         if let Some(lua) = &machine.lua {
             let live = lua.used_memory();
             // Luau collects once the heap doubles what the last cycle left
-            // (its 200% goal), so a callback may allocate up to the live
-            // heap again before a collection frees it.
-            machine.arena.reserve(HEADROOM.max(live));
-            let _ = lua.set_memory_limit(MEMORY.max(3 * live));
+            // (its 200% goal), so pre-reserve headroom proportional to live
+            // memory and cap Luau's limit strictly inside the arena's free
+            // bytes so OOM stays deterministic without spilling to System.
+            machine.arena.reserve(HEADROOM.max(2 * live));
+            let free = machine.arena.free_bytes();
+            let arena_ceiling = live.saturating_add(free.saturating_sub(1 << 20));
+            let limit = MEMORY
+                .max(3 * live)
+                .min(arena_ceiling.max(live + (256 << 10)));
+            let _ = lua.set_memory_limit(limit);
+            // Finish any load-time GC cycle before entering audio scopes so
+            // the first incremental `gc_step()` in `begin_block` does not
+            // allocate an internal mark/gray buffer on the audio thread.
+            let _ = lua.gc_collect();
+            // Pause automatic GC so bursts in onNote/onController never run
+            // unbounded collections; `begin_block` steps GC incrementally.
+            lua.gc_stop();
         }
         machine
     }
@@ -567,6 +605,9 @@ fn register_runtime(lua: &Lua, rt: &Arc<RuntimeChannel>) -> mlua::Result<()> {
             reply.num_slices,
         ))
     });
+    bind_rt!("__runtime_sample_rate", (), |rt, ()| {
+        Ok(rt.sample_rate())
+    });
     Ok(())
 }
 
@@ -644,6 +685,15 @@ fn state(
     globals.set("Action", actions)?;
     globals.set("__spawned", lua.create_table()?)?;
     globals.set("__saved", lua.create_table_from(saved.iter().cloned())?)?;
+    let strict = std::env::var_os("KONTRA_LUA_STRICT").is_some_and(|v| !v.is_empty() && v != "0");
+    globals.set("__lua_strict", strict)?;
+    globals.set(
+        "__record_dropped_param",
+        lua.create_function(|_, ()| {
+            DROPPED_PARAMS.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })?,
+    )?;
     let (found, files, list_source) = (
         Arc::clone(modules),
         Arc::clone(modules),
@@ -737,6 +787,7 @@ struct Slot {
     /// What the next resume passes: a start's arguments, once.
     first: First,
     generation: u16,
+    waits: u32,
     context: u64,
     /// Started by the editor, or spawned by a coroutine that was: it has
     /// [`UI_CHECKPOINTS`], not [`CHECKPOINTS`].
@@ -769,14 +820,15 @@ enum First {
 /// The functions a start resets a resident coroutine to, looked up once.
 #[derive(Default)]
 struct Entries {
-    /// `__entries[0..=POLY_AT]`, by entry number.
-    callbacks: [Option<Function>; Callbacks::POLY_AT as usize + 1],
+    /// `__entries[0..=MIDI_IN]`, by entry number.
+    callbacks: [Option<Function>; Callbacks::MIDI_IN as usize + 1],
     control: Option<Function>,
     control_mod: Option<Function>,
     route_scopes: Option<Table>,
     controls: Option<Table>,
     globals: Option<Table>,
     spawned: Option<Table>,
+    sync_external: Option<Function>,
 }
 
 impl Entries {
@@ -790,12 +842,13 @@ impl Entries {
             route_scopes: g.get("__route_scopes").ok(),
             controls: g.get("__controls").ok(),
             spawned: g.get("__spawned").ok(),
+            sync_external: g.get("__sync_external").ok(),
             globals: Some(g),
         }
     }
 }
 
-struct LuaMachine {
+pub struct LuaMachine {
     /// `None` when the state could not be built: every callback is refused.
     lua: Option<Lua>,
     /// The script's widgets, for the editor's looks.
@@ -811,6 +864,11 @@ struct LuaMachine {
     faults: Faults,
     /// Runs of a callback or task, each resume one ([`Machine::runs`]).
     runs: u32,
+    /// Remaining incremental GC steps to execute on subsequent blocks after
+    /// Lua activity (`0` when idle, avoiding audio-thread arena locks & GC).
+    gc_steps_left: u8,
+    /// Active `Callbacks::INIT` coroutine, so load-time garbage is collected once it finishes.
+    init_co: Option<CoId>,
     /// The next start is a widget the editor moved.
     widget_run: bool,
     /// What editor runs may still use of this block: [`SLICE`] for all of them.
@@ -832,6 +890,8 @@ impl LuaMachine {
             spawned: VecDeque::new(),
             faults: Faults::default(),
             runs: 0,
+            gc_steps_left: 0,
+            init_co: None,
             widget_run: false,
             block_left: SLICE,
             arena,
@@ -867,6 +927,7 @@ impl LuaMachine {
         }
         let index = u16::try_from(i).ok()?;
         slot.generation = slot.generation.wrapping_add(1);
+        slot.waits = 0;
         slot.running = running;
         slot.context = context;
         slot.ui = false;
@@ -894,6 +955,24 @@ impl LuaMachine {
             .filter(|s| s.generation == co.generation() && !matches!(s.running, Running::Idle))
     }
 
+    /// Monotonic UI dirty counters (O(1), zero allocations on the audio thread).
+    #[must_use]
+    pub fn ui_revisions(&self) -> UiRevisions {
+        self.with_reads(UiRevisions::default(), ui::Reads::revisions)
+    }
+
+    /// Monotonic revision at which widget `n` (0-based) was last modified.
+    #[must_use]
+    pub fn widget_revision(&self, n: u32) -> u64 {
+        self.with_reads(0, |r| r.widget_revision(n))
+    }
+
+    /// Returns whether widget `n` (0-based) changed strictly after `since_rev`.
+    #[must_use]
+    pub fn widget_dirty_since(&self, n: u32, since_rev: u64) -> bool {
+        self.widget_revision(n) > since_rev
+    }
+
     fn with_reads<T>(&self, default: T, f: impl FnOnce(&ui::Reads) -> T) -> T {
         let _arena = self.arena.audio();
         self.reads.as_ref().map_or(default, f)
@@ -906,6 +985,7 @@ impl LuaMachine {
     ) -> Option<usize> {
         let _run = probe::Run::start();
         let _arena = self.arena.audio();
+        self.gc_steps_left = 4;
         self.checkpoints.store(0, Ordering::Relaxed);
         f(self.lua.as_ref()?, out)
     }
@@ -961,7 +1041,11 @@ impl Machine for LuaMachine {
             .get(usize::try_from(entry).ok()?)?
             .clone();
         let ui = std::mem::take(&mut self.widget_run);
-        self.begin(callback, First::Nothing, context, ui)
+        let co = self.begin(callback, First::Nothing, context, ui);
+        if entry == Callbacks::INIT {
+            self.init_co = co;
+        }
+        co
     }
 
     fn run(&mut self, co: CoId, host: &mut dyn HostApi) -> Step {
@@ -994,6 +1078,7 @@ impl Machine for LuaMachine {
             return Step::Done;
         };
         self.runs = self.runs.wrapping_add(1);
+        let mem_before = lua.used_memory();
         let from = if ui && used > 1 {
             used
         } else if ui {
@@ -1064,6 +1149,13 @@ impl Machine for LuaMachine {
                 slot.running = Running::Idle;
             }
         }
+        if step == Step::Done && self.init_co == Some(co) {
+            self.init_co = None;
+            let _ = lua.gc_collect();
+            self.gc_steps_left = 0;
+        } else if lua.used_memory() > mem_before {
+            self.gc_steps_left = 4;
+        }
         step
     }
 
@@ -1096,6 +1188,24 @@ impl Machine for LuaMachine {
             .any(|s| !matches!(s.running, Running::Idle) && matches(s.context))
     }
 
+    fn wait_epoch(&self, co: CoId) -> Option<u32> {
+        self.slots
+            .get(usize::from(co.index()))
+            .filter(|s| s.generation == co.generation() && !matches!(s.running, Running::Idle))
+            .map(|s| s.waits)
+    }
+
+    fn stop_wait(&mut self, matches: &dyn Fn(u64) -> bool, _rest: bool) -> Option<(CoId, u32)> {
+        let (i, slot) = self
+            .slots
+            .iter_mut()
+            .enumerate()
+            .find(|(_, s)| !matches!(s.running, Running::Idle) && matches(s.context))?;
+        let index = u16::try_from(i).ok()?;
+        slot.waits = slot.waits.wrapping_add(1);
+        Some((CoId::new(index, slot.generation), slot.waits))
+    }
+
     fn spawned(&mut self) -> Option<(CoId, Option<u64>)> {
         self.spawned.pop_front()
     }
@@ -1106,6 +1216,14 @@ impl Machine for LuaMachine {
 
     fn begin_block(&mut self) {
         self.block_left = SLICE;
+        if self.gc_steps_left == 0 {
+            return;
+        }
+        self.gc_steps_left -= 1;
+        let _arena = self.arena.audio();
+        if let Some(lua) = &self.lua {
+            let _ = lua.gc_step();
+        }
     }
 
     fn control(&mut self, id: i32, value: f64, context: u64) -> Option<CoId> {
@@ -1144,6 +1262,7 @@ impl Machine for LuaMachine {
     fn stage_widget(&mut self, n: u32, value: f64, cell: Option<u32>) {
         let _arena = self.arena.audio();
         self.widget_run = true;
+        self.gc_steps_left = 4;
         if let Some(lua) = &self.lua {
             let g = lua.globals();
             let _ = g.raw_set("__widget", i64::from(n) + 1);
@@ -1180,12 +1299,95 @@ impl Machine for LuaMachine {
         self.runs
     }
 
+    fn ui_revisions(&self) -> (u64, u64, u64) {
+        let r = self.ui_revisions();
+        (r.rev, r.geom_rev, r.page_rev)
+    }
+
+    fn widget_geom(&self, n: u32) -> Option<kontra_vm::WidgetGeom> {
+        self.with_reads(None, |r| r.widget_geom(n))
+    }
+
+    fn page_geom(&self) -> Option<kontra_vm::PageGeom> {
+        self.with_reads(None, ui::Reads::page_geom)
+    }
+
     fn save_state(&mut self, out: &mut [u8]) -> Option<usize> {
         self.save_via(save::state, out)
     }
 
     fn take_file(&mut self, out: &mut [u8]) -> Option<usize> {
         self.save_via(save::file, out)
+    }
+
+    fn sync_external(&mut self, sync: kontra_vm::ExternalSync) {
+        let _arena = self.arena.audio();
+        let Some(f) = &self.entries.sync_external else {
+            return;
+        };
+        let args: (i64, i64, i64, i64, i64, f64) = match sync {
+            kontra_vm::ExternalSync::Group { group, kind, value } => {
+                (0, group as i64, i64::from(kind), 0, 0, value)
+            }
+            kontra_vm::ExternalSync::Bus { bus, kind, value } => {
+                (1, bus as i64, i64::from(kind), 0, 0, value)
+            }
+            kontra_vm::ExternalSync::EffectBypass {
+                rack,
+                owner,
+                slot,
+                bypassed,
+            } => (
+                2,
+                i64::from(rack),
+                owner as i64,
+                i64::from(slot),
+                0,
+                if bypassed { 1.0 } else { 0.0 },
+            ),
+            kontra_vm::ExternalSync::EffectParam {
+                rack,
+                owner,
+                slot,
+                param,
+                value,
+            } => (
+                3,
+                i64::from(rack),
+                owner as i64,
+                i64::from(slot),
+                i64::from(param),
+                value,
+            ),
+            kontra_vm::ExternalSync::AmpEnv {
+                group,
+                stage,
+                value,
+            } => (4, group as i64, i64::from(stage), 0, 0, value),
+            kontra_vm::ExternalSync::Lfo {
+                group,
+                lfo,
+                kind,
+                value,
+            } => (5, group as i64, lfo as i64, i64::from(kind), 0, value),
+            kontra_vm::ExternalSync::ModRoute {
+                group,
+                route,
+                is_bypass,
+                value,
+            } => (
+                6,
+                group as i64,
+                route as i64,
+                i64::from(is_bypass),
+                0,
+                value,
+            ),
+        };
+        if f.call::<()>(args).is_ok() {
+            self.runs = self.runs.wrapping_add(1);
+            self.gc_steps_left = 4;
+        }
     }
 }
 
@@ -1328,10 +1530,11 @@ mod tests {
                 m.begin_block();
             }
         };
+        let lua = m.lua.clone().expect("a state");
+        let _ = lua.gc_collect();
         for _ in 0..100 {
             once(m);
         }
-        let lua = m.lua.clone().expect("a state");
         lua.gc_stop();
         let before = lua.used_memory();
         for _ in 0..1000 {
@@ -2637,5 +2840,40 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(draw(), draw());
+    }
+
+    #[test]
+    fn begin_block_gates_gc_step_on_lua_activity() {
+        let compiled = compile(
+            "function onNote(e) local t = {} for i = 1, 256 do t[i] = i end _t = t end",
+            &[],
+            &[],
+        )
+        .unwrap();
+        let mut machine = compiled.lua_machine();
+        assert_eq!(machine.gc_steps_left, 0);
+        // Idle blocks perform zero GC steps.
+        for _ in 0..8 {
+            machine.begin_block();
+            assert_eq!(machine.gc_steps_left, 0);
+        }
+        // Running a callback arms the incremental GC budget, which drains back to 0 on idle.
+        struct NoopHost;
+        impl HostApi for NoopHost {
+            fn call(&mut self, _: HostCall<'_>) -> HostValue {
+                HostValue::Int(0)
+            }
+        }
+        let co = machine.start(Callbacks::NOTE, 0).expect("note");
+        let mut host = NoopHost;
+        assert_eq!(machine.run(co, &mut host), Step::Done);
+        assert!(machine.gc_steps_left > 0);
+        let budget = machine.gc_steps_left;
+        for rem in (0..budget).rev() {
+            machine.begin_block();
+            assert_eq!(machine.gc_steps_left, rem);
+        }
+        machine.begin_block();
+        assert_eq!(machine.gc_steps_left, 0);
     }
 }

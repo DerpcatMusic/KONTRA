@@ -60,6 +60,28 @@ impl Archive {
         let mut member_count = 0;
         let mut visited = HashSet::new();
         let mut issues = Vec::new();
+        if length >= 4 {
+            reader.seek(SeekFrom::Start(0))?;
+            let head_magic = reader.read_u32_le()?;
+            if matches!(head_magic, 0x4916e63c | 0x3ce61649) {
+                read_nks_archive(
+                    &mut reader,
+                    length,
+                    head_magic == 0x3ce61649,
+                    &mut visited,
+                    &mut entries,
+                    &mut case_variants,
+                    &mut member_count,
+                    &mut issues,
+                )?;
+                return Ok(Self {
+                    entries,
+                    case_variants,
+                    length,
+                    issues,
+                });
+            }
+        }
         directory(
             &mut reader,
             0,
@@ -129,32 +151,167 @@ impl Archive {
     pub fn read_entry<R: Read + Seek>(&self, mut reader: R, name: &str) -> Result<Vec<u8>, Error> {
         self.read_entry_with_key(&mut reader, name, None)
     }
-    pub fn read_entry_with_key<R: Read + Seek>(
+    /// Read the raw (undecrypted) bytes and validated [`Entry`] metadata for `name`.
+    pub fn read_raw_entry<R: Read + Seek>(
         &self,
         mut reader: R,
         name: &str,
-        key: Option<&dyn crate::nis::LibraryKey>,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<(Entry, Vec<u8>), Error> {
         let e = self
             .member(&mut reader, name)?
             .ok_or(Error::Static("Archive member not found"))?;
         if !e.valid {
             return Err(invalid(e.issue.unwrap_or("Invalid archive member")));
         }
+        let size = usize::try_from(e.size)
+            .map_err(|_| invalid("Archive member exceeds addressable memory"))?;
         reader.seek(SeekFrom::Start(e.offset))?;
-        let mut bytes = reader.read_bytes(e.size as usize)?;
+        let bytes = reader.read_bytes(size)?;
+        Ok((e, bytes))
+    }
+    pub fn read_entry_with_key<R: Read + Seek>(
+        &self,
+        mut reader: R,
+        name: &str,
+        key: Option<&dyn crate::nis::LibraryKey>,
+    ) -> Result<Vec<u8>, Error> {
+        let (e, mut bytes) = self.read_raw_entry(&mut reader, name)?;
         if e.encoded && e.key_index != 0xff {
-            if e.key_index != 0x100 {
-                return Err(invalid("Unsupported legacy NKX cipher"));
-            }
-            key.ok_or_else(|| invalid("Encrypted archive member needs local library access data"))?
-                .apply(&mut bytes);
+            let key = key.ok_or_else(|| {
+                if e.key_index == 0x100 {
+                    invalid("Encrypted archive member needs local library access data")
+                } else {
+                    invalid(&format!(
+                        "Encrypted archive member (cipher {:#x}) needs local library access data",
+                        e.key_index
+                    ))
+                }
+            })?;
+            key.apply(&mut bytes);
         }
         Ok(bytes)
     }
 }
 fn invalid(message: &str) -> Error {
     Error::Generic(message.into())
+}
+
+/// Read an `NKSArchive` container starting with magic `0x4916e63c` (LE) or `0x3ce61649` (BE).
+///
+/// If the payload immediately following the 27-byte header begins with an NKX directory
+/// (`0x5e70ac54`), indexes that directory; otherwise exposes sequential `0x4916e63c`
+/// members in the file.
+#[allow(clippy::too_many_arguments)]
+fn read_nks_archive<R: ReadBytesExt>(
+    r: &mut R,
+    length: u64,
+    big_endian: bool,
+    visited: &mut HashSet<u64>,
+    entries: &mut HashMap<String, Entry>,
+    case_variants: &mut HashMap<String, Entry>,
+    member_count: &mut usize,
+    issues: &mut Vec<String>,
+) -> Result<(), Error> {
+    if length < 27 {
+        return Err(invalid("Truncated NKSArchive header"));
+    }
+    let mut offset = 0u64;
+    let mut index = 0usize;
+    while offset.checked_add(27).is_some_and(|end| end <= length) {
+        r.seek(SeekFrom::Start(offset))?;
+        let mut header = [0u8; 27];
+        r.read_exact(&mut header)?;
+        let magic = if big_endian {
+            u32::from_be_bytes([header[0], header[1], header[2], header[3]])
+        } else {
+            u32::from_le_bytes([header[0], header[1], header[2], header[3]])
+        };
+        if magic != 0x4916e63c {
+            break;
+        }
+        let version = if big_endian {
+            u16::from_be_bytes([header[4], header[5]])
+        } else {
+            u16::from_le_bytes([header[4], header[5]])
+        };
+        if !(0x100..=0x111).contains(&version) {
+            return Err(invalid(&format!(
+                "Unsupported NKSArchive version {version:#x} at {offset:#x}"
+            )));
+        }
+        let key_index = if big_endian {
+            u32::from_be_bytes([header[10], header[11], header[12], header[13]])
+        } else {
+            u32::from_le_bytes([header[10], header[11], header[12], header[13]])
+        };
+        let size = if big_endian {
+            u64::from_be_bytes([
+                header[19], header[20], header[21], header[22], header[23], header[24], header[25],
+                header[26],
+            ])
+        } else {
+            u64::from_le_bytes([
+                header[19], header[20], header[21], header[22], header[23], header[24], header[25],
+                header[26],
+            ])
+        };
+        let payload_offset = offset + 27;
+        // An NKSArchive wrapper may immediately precede a standard 0x5e70ac54 directory.
+        if offset == 0 && payload_offset + 22 <= length {
+            r.seek(SeekFrom::Start(payload_offset))?;
+            if r.read_u32_le()? == 0x5e70ac54 {
+                return directory(
+                    r,
+                    payload_offset,
+                    "",
+                    length,
+                    visited,
+                    entries,
+                    case_variants,
+                    member_count,
+                    issues,
+                    0,
+                );
+            }
+        }
+        if *member_count >= 1_000_000 {
+            return Err(invalid("Excessive NKX member"));
+        }
+        *member_count += 1;
+        let name = format!("member_{index:04}");
+        let valid = payload_offset
+            .checked_add(size)
+            .is_some_and(|end| end <= length);
+        let mut entry = Entry {
+            name: name.clone(),
+            header_offset: offset,
+            offset: payload_offset,
+            size,
+            encoded: key_index != 0 && key_index != 0xff,
+            key_index,
+            valid,
+            checked: true,
+            issue: (!valid).then_some("Truncated NKX member payload"),
+        };
+        if entry.valid && entry.encoded && entry.key_index != 0xff && entry.size > 0 {
+            if clear_member(r, &entry, 0x4916e63c, None)? {
+                entry.encoded = false;
+            }
+        }
+        entries.insert(name, entry);
+        index += 1;
+        let Some(next) = payload_offset.checked_add(size) else {
+            break;
+        };
+        if next <= offset || next >= length {
+            break;
+        }
+        offset = next;
+    }
+    if entries.is_empty() {
+        return Err(invalid("Empty or invalid NKSArchive container"));
+    }
+    Ok(())
 }
 #[allow(clippy::too_many_arguments)] // The recursive directory walk shares its bounded index.
 fn directory<R: ReadBytesExt>(
@@ -192,8 +349,8 @@ fn directory<R: ReadBytesExt>(
         return Ok(());
     }
     let version = r.read_u16_le()?;
-    if version != 0x110 && version != 0x111 {
-        return Err(invalid(&format!("Unsupported NKX directory version {version:#x} at {offset:#x} ({prefix}), supported 0x110/0x111, file length {length}")));
+    if !(0x100..=0x111).contains(&version) {
+        return Err(invalid(&format!("Unsupported NKX directory version {version:#x} at {offset:#x} ({prefix}), supported 0x100..=0x111, file length {length}")));
     }
     r.read_u32_le()?;
     r.read_u32_le()?;
@@ -219,14 +376,7 @@ fn directory<R: ReadBytesExt>(
         // Bounded by the check above; `read_bytes` would seek and drop the read buffer.
         let mut bytes = vec![0; (size - 8) as usize];
         r.read_exact(&mut bytes)?;
-        let words: Vec<_> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .take_while(|c| *c != 0)
-            .collect();
-        let name = String::from_utf16(&words).map_err(|_| invalid("Invalid NKX filename"))?;
+        let name = decode_directory_name(&bytes, version)?;
         if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
             return Err(invalid("Invalid NKX filename component"));
         }
@@ -337,7 +487,7 @@ fn check<R: Read + Seek>(r: &mut R, e: &mut Entry, length: u64) -> Result<(), Er
             Some("Zero-filled NKX member header")
         } else if header_size == 0 {
             Some("Invalid NKX member signature")
-        } else if version != 0x110 && version != 0x111 {
+        } else if !(0x100..=0x111).contains(&version) {
             Some("Unsupported NKX member version")
         } else if file_offset
             .checked_add(header_size)
@@ -347,29 +497,33 @@ fn check<R: Read + Seek>(r: &mut R, e: &mut Entry, length: u64) -> Result<(), Er
         } else {
             e.offset = file_offset + header_size;
             e.key_index = u32::from_le_bytes([header[10], header[11], header[12], header[13]]);
-            // A key hint can describe encrypted data even with the 22-byte
-            // header (Solo's shared NKR), but plaintext resources are verified below.
-            e.encoded = magic == 0x16ccf80a || e.key_index == 0x100;
+            // `0x16ccf80a` is the encrypted member header; `0x2ae905fa` and
+            // `0x4916e63c` use key_index == 0 or 0xff for unencrypted members.
+            e.encoded = magic == 0x16ccf80a
+                || e.key_index == 0x100
+                || (magic == 0x4916e63c && e.key_index != 0 && e.key_index != 0xff);
             let at = if magic == 0x2ae905fa { 14 } else { 19 };
-            e.size =
-                u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
-                    as u64;
+            e.size = u64::from_le_bytes([
+                header[at],
+                header[at + 1],
+                header[at + 2],
+                header[at + 3],
+                header[at + 4],
+                header[at + 5],
+                header[at + 6],
+                header[at + 7],
+            ]);
             if e.offset.checked_add(e.size).is_none_or(|end| end > length) {
                 Some("Truncated NKX member payload")
             } else {
-                // Shared NKR resources also use the 22-byte header and a key
-                // hint for plaintext pictures. Validate the whole resource before
-                // overriding that hint; an encrypted member still needs its key.
-                if magic == 0x2ae905fa && e.encoded && e.size <= 32 << 20 {
-                    let png = &header[22..30] == b"\x89PNG\r\n\x1a\n";
-                    let layout =
-                        e.size <= 64 << 10 && e.name.to_ascii_lowercase().ends_with(".txt");
-                    if png || layout {
-                        r.seek(SeekFrom::Start(e.offset))?;
-                        let bytes = r.read_bytes(e.size as usize)?;
-                        if (png && clear_png(&bytes)) || (layout && clear_picture_layout(&bytes)) {
-                            e.encoded = false;
-                        }
+                // Shared/unencrypted NKR containers can keep key_index=0x100 and
+                // 0x16ccf80a/0x2ae905fa headers on plaintext scripts, IRs, images,
+                // and fonts. Verify structural plaintext signatures before honoring
+                // the encryption hint so plaintext members are never XOR-garbled.
+                if e.encoded && e.key_index != 0xff && e.size > 0 {
+                    let inline_preview = (magic == 0x2ae905fa).then_some(&header[22..30]);
+                    if clear_member(r, e, magic, inline_preview)? {
+                        e.encoded = false;
                     }
                 }
                 None
@@ -445,6 +599,290 @@ mod tests {
         check(&mut Cursor::new(&header), &mut entry, header.len() as u64).unwrap();
         assert!(!entry.valid);
         assert_eq!(entry.issue, Some("Truncated NKX member payload"));
+    }
+}
+
+fn decode_directory_name(bytes: &[u8], version: u16) -> Result<String, Error> {
+    // v0x110+ always stores UTF-16LE directory names; older v0x100..0x10f archives
+    // may store either UTF-16LE or 8-bit Latin-1/ASCII.
+    if version < 0x110 && bytes.len() >= 2 && bytes[0] != 0 && bytes[1] != 0 {
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        let (decoded, _, _) = encoding_rs::WINDOWS_1252.decode(&bytes[..end]);
+        return Ok(decoded.into_owned());
+    }
+    let words: Vec<_> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .take_while(|c| *c != 0)
+        .collect();
+    String::from_utf16(&words).map_err(|_| invalid("Invalid NKX filename"))
+}
+
+/// Structurally verify whether an archive member marked with `key_index != 0xff` is
+/// actually stored in plaintext (common in shared/unencrypted `.nkr` containers).
+///
+/// Every check requires strong format invariants (RIFF/AIFF/NCW header consistency,
+/// full PNG chunk CRCs, SFNT font table math, or bounded high-confidence UTF-8/text
+/// validation) so encrypted payloads never bypass their cipher.
+fn clear_member<R: Read + Seek>(
+    r: &mut R,
+    e: &Entry,
+    magic: u32,
+    inline_preview: Option<&[u8]>,
+) -> Result<bool, Error> {
+    let ext = e
+        .name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // Fast path for 22-byte header PNGs whose first 8 bytes are already in `header[22..30]`.
+    if let Some(preview) = inline_preview {
+        if preview == b"\x89PNG\r\n\x1a\n" && e.size <= 32 << 20 {
+            r.seek(SeekFrom::Start(e.offset))?;
+            let bytes = r.read_bytes(e.size as usize)?;
+            return Ok(clear_png(&bytes));
+        }
+    }
+
+    let probe_len = match ext.as_str() {
+        "txt" | "ksp" | "nka" | "nui" | "xml" | "svg" | "json" | "css" | "js" | "ini" | "cfg" => {
+            e.size.min(4096) as usize
+        }
+        _ => e.size.min(128) as usize,
+    };
+    if probe_len == 0 {
+        return Ok(false);
+    }
+
+    r.seek(SeekFrom::Start(e.offset))?;
+    let probe = r.read_bytes(probe_len)?;
+
+    // PNG (for 0x16ccf80a / 0x4916e63c where inline_preview wasn't available).
+    if probe.starts_with(b"\x89PNG\r\n\x1a\n") && e.size <= 32 << 20 {
+        r.seek(SeekFrom::Start(e.offset))?;
+        let bytes = r.read_bytes(e.size as usize)?;
+        return Ok(clear_png(&bytes));
+    }
+
+    // Audio & media containers (WAV, AIFF/AIFC, NCW, WebP, FLAC, Ogg) — valid across
+    // both 0x16ccf80a (IR samples / audio) and 0x2ae905fa / 0x4916e63c.
+    if clear_riff_wave(&probe, e.size)
+        || clear_riff_webp(&probe, e.size)
+        || clear_aiff(&probe, e.size)
+        || clear_ncw(&probe, e.size)
+        || clear_flac(&probe)
+        || clear_ogg(&probe)
+    {
+        return Ok(true);
+    }
+
+    // OpenType / TrueType fonts (.ttf / .otf).
+    if matches!(ext.as_str(), "ttf" | "otf") && clear_sfnt(&probe) {
+        return Ok(true);
+    }
+
+    // Plaintext scripts, picture layouts, NKA/NUI/XML/SVG/JSON text files.
+    if matches!(
+        ext.as_str(),
+        "txt" | "ksp" | "nka" | "nui" | "xml" | "svg" | "json" | "css" | "js" | "ini" | "cfg"
+    ) {
+        if ext == "txt" && e.size <= 64 << 10 {
+            let full = if e.size as usize == probe.len() {
+                probe.as_slice()
+            } else {
+                // Prefix already tells us if it's clear text; read full only for tiny layout check.
+                probe.as_slice()
+            };
+            if clear_picture_layout(full) {
+                return Ok(true);
+            }
+        }
+        if clear_text_prefix(&probe, e.size, &ext) {
+            return Ok(true);
+        }
+    }
+
+    // XML/SVG without a recognized extension on 0x2ae905fa/0x4916e63c.
+    let _ = magic;
+    if probe.len() >= 16 && clear_xml_prefix(&probe) {
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
+fn clear_riff_wave(probe: &[u8], total_size: u64) -> bool {
+    if probe.len() < 20 || &probe[0..4] != b"RIFF" || &probe[8..12] != b"WAVE" {
+        return false;
+    }
+    let riff_size = u32::from_le_bytes([probe[4], probe[5], probe[6], probe[7]]) as u64;
+    let declared = riff_size.saturating_add(8);
+    if riff_size < 12 || declared > total_size || total_size - declared > 64 {
+        return false;
+    }
+    let subchunk = &probe[12..16];
+    let subchunk_size = u32::from_le_bytes([probe[16], probe[17], probe[18], probe[19]]) as u64;
+    subchunk
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b' ' || b == b'_')
+        && subchunk_size <= riff_size
+}
+
+fn clear_riff_webp(probe: &[u8], total_size: u64) -> bool {
+    if probe.len() < 16 || &probe[0..4] != b"RIFF" || &probe[8..12] != b"WEBP" {
+        return false;
+    }
+    let riff_size = u32::from_le_bytes([probe[4], probe[5], probe[6], probe[7]]) as u64;
+    riff_size >= 12
+        && riff_size.saturating_add(8) == total_size
+        && matches!(&probe[12..16], b"VP8 " | b"VP8L" | b"VP8X")
+}
+
+fn clear_aiff(probe: &[u8], total_size: u64) -> bool {
+    if probe.len() < 20 || &probe[0..4] != b"FORM" {
+        return false;
+    }
+    if !matches!(&probe[8..12], b"AIFF" | b"AIFC") {
+        return false;
+    }
+    let form_size = u32::from_be_bytes([probe[4], probe[5], probe[6], probe[7]]) as u64;
+    let declared = form_size.saturating_add(8);
+    if form_size < 12 || declared > total_size || total_size - declared > 64 {
+        return false;
+    }
+    let subchunk = &probe[12..16];
+    let subchunk_size = u32::from_be_bytes([probe[16], probe[17], probe[18], probe[19]]) as u64;
+    subchunk
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b' ')
+        && subchunk_size <= form_size
+}
+
+fn clear_ncw(probe: &[u8], total_size: u64) -> bool {
+    const NCW_HEADER_SIZE: usize = 120;
+    if probe.len() < NCW_HEADER_SIZE || total_size < NCW_HEADER_SIZE as u64 {
+        return false;
+    }
+    let Ok(header) = ncw::NcwHeader::read(&mut &probe[..NCW_HEADER_SIZE]) else {
+        return false;
+    };
+    header.channels > 0
+        && header.channels <= 64
+        && matches!(header.bits_per_sample, 8 | 16 | 24 | 32)
+        && header.sample_rate > 0
+        && header.blocks_offset >= NCW_HEADER_SIZE as u32
+        && header.data_offset >= header.blocks_offset
+        && u64::from(header.data_offset) + u64::from(header.data_size) <= total_size
+}
+
+fn clear_flac(probe: &[u8]) -> bool {
+    if probe.len() < 42 || &probe[0..4] != b"fLaC" {
+        return false;
+    }
+    // First metadata block must be STREAMINFO (type 0) of length 34.
+    let block_type = probe[4] & 0x7f;
+    let block_len = ((probe[5] as u32) << 16) | ((probe[6] as u32) << 8) | (probe[7] as u32);
+    block_type == 0 && block_len == 34
+}
+
+fn clear_ogg(probe: &[u8]) -> bool {
+    probe.len() >= 28 && &probe[0..5] == b"OggS\x00" && probe[5] <= 7 && probe[26] >= 1
+}
+
+fn clear_sfnt(probe: &[u8]) -> bool {
+    if probe.len() < 12 {
+        return false;
+    }
+    if !matches!(&probe[0..4], b"OTTO" | b"\x00\x01\x00\x00" | b"true") {
+        return false;
+    }
+    let num_tables = u16::from_be_bytes([probe[4], probe[5]]);
+    if num_tables == 0 || num_tables > 128 {
+        return false;
+    }
+    let search_range = u16::from_be_bytes([probe[6], probe[7]]);
+    let entry_selector = u16::from_be_bytes([probe[8], probe[9]]);
+    let range_shift = u16::from_be_bytes([probe[10], probe[11]]);
+    let log2 = (15 - num_tables.leading_zeros()) as u16;
+    let max_pow2 = 1u16 << log2;
+    search_range == max_pow2.saturating_mul(16)
+        && entry_selector == log2
+        && range_shift == num_tables.saturating_mul(16).saturating_sub(search_range)
+}
+
+fn clear_xml_prefix(probe: &[u8]) -> bool {
+    let trimmed = trim_bom_and_ws(probe);
+    if !(trimmed.starts_with(b"<?xml") || trimmed.starts_with(b"<svg")) {
+        return false;
+    }
+    is_clean_text(probe, false)
+}
+
+fn trim_bom_and_ws(mut bytes: &[u8]) -> &[u8] {
+    if let Some(rest) = bytes.strip_prefix(b"\xef\xbb\xbf") {
+        bytes = rest;
+    }
+    while let Some((&first, rest)) = bytes.split_first() {
+        if matches!(first, b' ' | b'\t' | b'\r' | b'\n') {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn clear_text_prefix(probe: &[u8], total_size: u64, ext: &str) -> bool {
+    let truncated = (probe.len() as u64) < total_size;
+    if probe.len() < 32 {
+        // Short text files require structural syntax to avoid false positives on tiny blobs.
+        let trimmed = trim_bom_and_ws(probe);
+        let structural = trimmed.starts_with(b"<?xml")
+            || trimmed.starts_with(b"<svg")
+            || trimmed.starts_with(b"on ")
+            || trimmed.starts_with(b"{")
+            || trimmed.starts_with(b"%")
+            || trimmed.starts_with(b"[")
+            || (ext == "json" && (trimmed.starts_with(b"{") || trimmed.starts_with(b"[")));
+        return structural && probe.len() >= 8 && is_clean_text(probe, false);
+    }
+    is_clean_text(probe, truncated)
+}
+
+fn is_clean_text(bytes: &[u8], truncated: bool) -> bool {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    if bytes.is_empty() {
+        return false;
+    }
+    // Reject NULs and binary C0/DEL control bytes (allowing tab, LF, FF, CR).
+    if bytes
+        .iter()
+        .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | 0x0c | b'\r')) || b == 0x7f)
+    {
+        return false;
+    }
+    // Validate UTF-8 (tolerating up to 3 trailing bytes if the probe sliced mid-codepoint).
+    let valid_utf8 = match std::str::from_utf8(bytes) {
+        Ok(_) => true,
+        Err(err) => truncated && bytes.len() - err.valid_up_to() <= 3,
+    };
+    let ascii_printable = bytes
+        .iter()
+        .filter(|&&b| (0x20..=0x7e).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r'))
+        .count();
+    if valid_utf8 {
+        // Even internationalized UTF-8 KSP/JSON/XML is overwhelmingly printable text.
+        ascii_printable * 100 >= bytes.len() * 80
+    } else {
+        // Windows-1252 fallback (e.g. legacy Kontakt scripts with Latin-1 comments):
+        // reject C1 undefined control bytes and require >= 92% printable ASCII.
+        let has_c1_ctrl = bytes
+            .iter()
+            .any(|&b| matches!(b, 0x81 | 0x8d | 0x8f | 0x90 | 0x9d));
+        !has_c1_ctrl && ascii_printable * 100 >= bytes.len() * 92
     }
 }
 
@@ -587,5 +1025,344 @@ mod stale_offset_tests {
         check(&mut Cursor::new(&bytes), &mut e, len as u64).unwrap();
         assert!(e.valid);
         assert_eq!(e.offset, 0x8000 + 22);
+    }
+
+    struct XorKey(u8);
+    impl crate::nis::LibraryKey for XorKey {
+        fn apply_at(&self, _offset: u64, bytes: &mut [u8]) {
+            for b in bytes {
+                *b ^= self.0;
+            }
+        }
+    }
+
+    fn build_single_member_archive(
+        name: &str,
+        kind: u16,
+        magic: u32,
+        key_index: u32,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let name_utf16: Vec<u8> = name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let entry_len = (8 + name_utf16.len()) as u16;
+        let member_offset = 22u32 + entry_len as u32;
+        let stored_ref = if kind == 2 {
+            member_offset ^ 0x1f4e0c8d
+        } else {
+            member_offset
+        };
+
+        let mut buf = Vec::new();
+        // Directory header (22 bytes)
+        buf.extend_from_slice(&0x5e70ac54u32.to_le_bytes());
+        buf.extend_from_slice(&0x111u16.to_le_bytes());
+        buf.extend_from_slice(&0xb335u32.to_le_bytes());
+        buf.extend_from_slice(&0xffu32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        // Directory entry
+        buf.extend_from_slice(&entry_len.to_le_bytes());
+        buf.extend_from_slice(&stored_ref.to_le_bytes());
+        buf.extend_from_slice(&kind.to_le_bytes());
+        buf.extend_from_slice(&name_utf16);
+        assert_eq!(buf.len(), member_offset as usize);
+
+        // Member header
+        buf.extend_from_slice(&magic.to_le_bytes());
+        buf.extend_from_slice(&0x111u16.to_le_bytes());
+        buf.extend_from_slice(&0xb335u32.to_le_bytes());
+        buf.extend_from_slice(&key_index.to_le_bytes());
+        if magic == 0x2ae905fa {
+            buf.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        } else if magic == 0x16ccf80a {
+            buf.extend_from_slice(&[1, 0, 0, 0, 0]);
+            buf.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&[0; 4]);
+        } else {
+            buf.extend_from_slice(&[1, 0, 0, 0, 0]);
+            buf.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        }
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    fn minimal_wav(pcm_bytes: usize) -> Vec<u8> {
+        let mut wav = Vec::with_capacity(44 + pcm_bytes);
+        let riff_size = (36 + pcm_bytes) as u32;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_size.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        wav.extend_from_slice(&48000u32.to_le_bytes());
+        wav.extend_from_slice(&192000u32.to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm_bytes as u32).to_le_bytes());
+        wav.resize(44 + pcm_bytes, 0x12);
+        wav
+    }
+
+    #[test]
+    fn kidx_0x100_plaintext_ksp_script_and_wav_ir_are_not_xor_corrupted() {
+        // Large (>64 KiB) plaintext KSP script with magic=0x2ae905fa and kidx=0x100.
+        let mut script = b"{ Compiled on Fri Aug 14 04:22:45 2020 }\r\non init\r\n".to_vec();
+        while script.len() < 80 * 1024 {
+            script.extend_from_slice(b"  declare $v := 1\r\n");
+        }
+        script.extend_from_slice(b"end on\r\n");
+
+        let ksp_archive_bytes =
+            build_single_member_archive("Orchestral.txt", 4, 0x2ae905fa, 0x100, &script);
+        let ksp_archive = Archive::read(Cursor::new(&ksp_archive_bytes)).unwrap();
+        let entry = ksp_archive.find("Orchestral.txt").unwrap();
+        assert!(
+            !entry.encoded,
+            "plaintext KSP script must not be marked encoded"
+        );
+        let key = XorKey(0xA5);
+        // Even when a LibraryKey is supplied, plaintext KSP must NOT be XORed!
+        let read_back = ksp_archive
+            .read_entry_with_key(
+                Cursor::new(&ksp_archive_bytes),
+                "Orchestral.txt",
+                Some(&key),
+            )
+            .unwrap();
+        assert_eq!(read_back, script);
+
+        // Plaintext WAV IR with magic=0x16ccf80a and kidx=0x100.
+        let wav = minimal_wav(1024);
+        let wav_archive_bytes =
+            build_single_member_archive("Sordino IR.wav", 2, 0x16ccf80a, 0x100, &wav);
+        let wav_archive = Archive::read(Cursor::new(&wav_archive_bytes)).unwrap();
+        let wav_entry = wav_archive.find("Sordino IR.wav").unwrap();
+        assert!(
+            !wav_entry.encoded,
+            "plaintext WAV IR must not be marked encoded"
+        );
+        let wav_read_back = wav_archive
+            .read_entry_with_key(
+                Cursor::new(&wav_archive_bytes),
+                "Sordino IR.wav",
+                Some(&key),
+            )
+            .unwrap();
+        assert_eq!(wav_read_back, wav);
+    }
+
+    #[test]
+    fn kidx_0x100_encrypted_wav_and_ksp_remain_encoded_and_decrypt_with_key() {
+        let key = XorKey(0x5A);
+        let wav_plain = minimal_wav(512);
+        let mut wav_enc = wav_plain.clone();
+        crate::nis::LibraryKey::apply(&key, &mut wav_enc);
+
+        let archive_bytes =
+            build_single_member_archive("Encrypted.wav", 2, 0x16ccf80a, 0x100, &wav_enc);
+        let archive = Archive::read(Cursor::new(&archive_bytes)).unwrap();
+        let entry = archive.find("Encrypted.wav").unwrap();
+        assert!(entry.encoded, "encrypted WAV must stay marked encoded");
+        assert!(archive
+            .read_entry(Cursor::new(&archive_bytes), "Encrypted.wav")
+            .is_err());
+        let decrypted = archive
+            .read_entry_with_key(Cursor::new(&archive_bytes), "Encrypted.wav", Some(&key))
+            .unwrap();
+        assert_eq!(decrypted, wav_plain);
+    }
+
+    /// Virtual sparse reader supporting >4 GiB lengths without allocating gigabytes of RAM.
+    struct SparseReader {
+        prefix: Vec<u8>,
+        total_len: u64,
+        pos: u64,
+    }
+
+    impl Read for SparseReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.total_len {
+                return Ok(0);
+            }
+            let avail = (self.total_len - self.pos).min(buf.len() as u64) as usize;
+            for (i, slot) in buf[..avail].iter_mut().enumerate() {
+                let at = self.pos + i as u64;
+                *slot = self.prefix.get(at as usize).copied().unwrap_or(0);
+            }
+            self.pos += avail as u64;
+            Ok(avail)
+        }
+    }
+
+    impl Seek for SparseReader {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            let next = match pos {
+                SeekFrom::Start(n) => n as i128,
+                SeekFrom::End(n) => self.total_len as i128 + n as i128,
+                SeekFrom::Current(n) => self.pos as i128 + n as i128,
+            };
+            if next < 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "negative seek",
+                ));
+            }
+            self.pos = next as u64;
+            Ok(self.pos)
+        }
+    }
+
+    #[test]
+    fn member_header_reads_full_u64_size_above_4_gib() {
+        let large_size: u64 = (1u64 << 32) + 0x1234;
+        for (magic, hdr_len, size_at) in [(0x2ae905fau32, 22u64, 14usize), (0x16ccf80au32, 31, 19)]
+        {
+            let mut prefix = vec![0u8; 64];
+            prefix[0..4].copy_from_slice(&magic.to_le_bytes());
+            prefix[4..6].copy_from_slice(&0x111u16.to_le_bytes());
+            prefix[10..14].copy_from_slice(&0xffu32.to_le_bytes());
+            prefix[size_at..size_at + 8].copy_from_slice(&large_size.to_le_bytes());
+
+            let total_len = hdr_len + large_size;
+            let mut reader = SparseReader {
+                prefix,
+                total_len,
+                pos: 0,
+            };
+            let mut e = entry(0);
+            check(&mut reader, &mut e, total_len).unwrap();
+            assert!(e.valid, "issue={:?}", e.issue);
+            assert_eq!(e.offset, hdr_len);
+            assert_eq!(e.size, large_size);
+        }
+    }
+
+    #[test]
+    fn legacy_cipher_index_uses_caller_key_and_nks_archive_parses() {
+        let key = XorKey(0x3C);
+        let plain = b"legacy sample payload 1234567890";
+        let mut enc = plain.to_vec();
+        crate::nis::LibraryKey::apply(&key, &mut enc);
+
+        // Standalone NKSArchive (0x4916e63c) with legacy key_index 0x05.
+        let mut nks_arch = Vec::new();
+        nks_arch.extend_from_slice(&0x4916e63cu32.to_le_bytes());
+        nks_arch.extend_from_slice(&0x100u16.to_le_bytes());
+        nks_arch.extend_from_slice(&0u32.to_le_bytes());
+        nks_arch.extend_from_slice(&0x05u32.to_le_bytes()); // legacy cipher index
+        nks_arch.extend_from_slice(&[0; 5]);
+        nks_arch.extend_from_slice(&(enc.len() as u64).to_le_bytes());
+        nks_arch.extend_from_slice(&enc);
+
+        let archive = Archive::read(Cursor::new(&nks_arch)).unwrap();
+        assert_eq!(archive.entries.len(), 1);
+        let entry = archive.find("member_0000").unwrap();
+        assert_eq!(entry.key_index, 0x05);
+        assert!(entry.encoded);
+        assert!(archive
+            .read_entry(Cursor::new(&nks_arch), "member_0000")
+            .is_err());
+        let decrypted = archive
+            .read_entry_with_key(Cursor::new(&nks_arch), "member_0000", Some(&key))
+            .unwrap();
+        assert_eq!(decrypted, plain);
+    }
+
+    #[test]
+    fn corpus_nkr_plaintext_and_encrypted_classification() {
+        let Ok(root) = std::env::var("NI_FILE_CORPUS_DIR") else {
+            return;
+        };
+        let mut stack = vec![std::path::PathBuf::from(root)];
+        let mut nkrs = Vec::new();
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("nkr"))
+                {
+                    nkrs.push(path);
+                }
+            }
+        }
+        nkrs.sort();
+        assert!(!nkrs.is_empty(), "expected .nkr files in corpus");
+        for path in nkrs {
+            let mut file = std::fs::File::open(&path).unwrap();
+            let archive = Archive::read(&mut file).unwrap();
+            let filename = path.file_name().unwrap().to_string_lossy();
+            let total = archive.members().count();
+            let clear = archive.members().filter(|e| !e.encoded).count();
+            let enc = archive.members().filter(|e| e.encoded).count();
+            println!("{filename}: total={total} clear={clear} encoded={enc}");
+
+            if filename == "Pyramid v1.0.0.nkr" {
+                let mut scripts_ok = 0usize;
+                let mut wavs_ok = 0usize;
+                for member in archive.members() {
+                    assert!(
+                        !member.encoded,
+                        "expected plaintext in Pyramid v1.0.0.nkr: {}",
+                        member.name
+                    );
+                    if member.name.starts_with("Resources/scripts/")
+                        && member.name.ends_with(".txt")
+                    {
+                        let data = archive.read_entry(&mut file, &member.name).unwrap();
+                        assert!(
+                            !data.contains(&0),
+                            "KSP script must not contain NUL bytes: {}",
+                            member.name
+                        );
+                        let text = crate::kontakt::objects::BParScript::decode_source(data);
+                        assert!(
+                            text.starts_with("{ Compiled on") && text.contains("on init"),
+                            "unexpected KSP header in {}",
+                            member.name
+                        );
+                        scripts_ok += 1;
+                    } else if member.name.starts_with("Resources/ir_samples/")
+                        && member.name.ends_with(".wav")
+                    {
+                        let data = archive.read_entry(&mut file, &member.name).unwrap();
+                        assert!(
+                            data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WAVE",
+                            "WAV IR must start with RIFF....WAVE: {}",
+                            member.name
+                        );
+                        wavs_ok += 1;
+                    }
+                }
+                assert_eq!(scripts_ok, 3, "expected 3 plaintext KSP scripts");
+                assert_eq!(wavs_ok, 4, "expected 4 plaintext WAV IRs");
+            } else if matches!(
+                filename.as_ref(),
+                "Pyramid - Areia.nkr" | "Afflatus_Brass.nkr" | "Pyramid - Dolce.nkr"
+            ) {
+                // Every kidx=0x100 member in genuinely encrypted NKRs must stay encoded!
+                for member in archive.members() {
+                    if member.key_index == 0x100 {
+                        assert!(
+                            member.encoded,
+                            "encrypted member falsely marked plaintext: {filename}:{}",
+                            member.name
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -113,7 +113,7 @@ impl NIFile {
             NIFileType::NKSContainer(_) | NIFileType::KontaktMultiV1 => {
                 NIFile::NKSContainer(NKSContainer::read(reader)?)
             }
-            NIFileType::KontaktResource => NIFile::KontaktResource,
+            NIFileType::KontaktResource | NIFileType::NKSArchive => NIFile::KontaktResource,
             NIFileType::NICache => NIFile::NICache,
             NIFileType::FM8LE => NIFile::FM8Preset,
 

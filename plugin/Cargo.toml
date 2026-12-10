@@ -1,6 +1,6 @@
 [package]
 name = "kontra-plugin"
-version = "0.6.30"
+version = "0.7.0"
 edition.workspace = true
 license = "Apache-2.0"
 description = "KONTRA: the plugin shell and standalone app over kontra-host and kontra-ui (CLAP, VST3, Standalone)"
@@ -35,10 +35,13 @@ kontra-align = { path = "../crates/app/align" }
 kontra-host = { path = "../crates/app/host", features = ["align"] }
 kontra-protocol = { path = "../crates/model/protocol" }
 kontra-ui = { path = "../crates/app/ui" }
+kontra-design = { path = "../crates/kontra-design" }
 kontra-ui-model = { path = "../crates/model/ui-model" }
 dirs = "5"
 kontra-library = { path = "../crates/app/library" }
-moose = { workspace = true, features = ["morf"] }
+moose = { workspace = true }
+morf = { workspace = true }
+moose-morf = { workspace = true }
 moose-clap = { workspace = true, features = ["mpe-input"], optional = true }
 moose-vst3 = { workspace = true, optional = true }
 moose-au = { workspace = true, optional = true }
@@ -51,7 +54,11 @@ morf-native-dialog = { workspace = true, features = ["xdg-portal"] }
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rfd = { version = "0.17", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+
 [dev-dependencies]
+png = "0.18"
 moose-test = { workspace = true }
 kontra-engine = { path = "../crates/engine/engine" }
 kontra-ksp = { path = "../crates/script/ksp" }

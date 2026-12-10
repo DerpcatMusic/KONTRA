@@ -21,4 +21,6 @@ thiserror.workspace = true
 
 [dev-dependencies]
 kontra-effects = { path = "../../engine/effects" }
+kontra-engine = { path = "../../engine/engine" }
+kontra-ksp = { path = "../../script/ksp" }
 kontra-stream = { path = "../../engine/stream" }

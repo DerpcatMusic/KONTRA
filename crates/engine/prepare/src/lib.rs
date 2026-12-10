@@ -250,6 +250,7 @@ pub fn prepare(
                 output: b.output,
                 muted: b.muted,
                 solo: b.solo,
+                solo_safe: b.solo_safe,
                 enabled: true,
                 mods: b.mods.clone(),
                 blends: b.blends.clone(),
@@ -257,6 +258,27 @@ pub fn prepare(
             })
             .collect();
     }
+    let mut relays: Vec<kontra_engine::NoteRelay> = Vec::new();
+    for g in &instrument.groups {
+        if g.relays.is_empty() {
+            continue;
+        }
+        for z in &g.zones {
+            for source_key in z.keys.clone() {
+                for &r in &g.relays {
+                    relays.push(kontra_engine::NoteRelay {
+                        source_key,
+                        on: r.on,
+                        target_key: r.key,
+                        velocity: r.velocity,
+                    });
+                }
+            }
+        }
+    }
+    relays.sort_unstable();
+    relays.dedup();
+    plan.relays = relays;
     plan.output = instrument.output;
     plan.route_pitch = instrument.route_pitch;
     plan.steal_whole_groups = instrument.steal_whole_groups;
@@ -279,6 +301,7 @@ pub fn prepare(
     {
         plan.graph = Some(graph.clone());
     }
+    plan.hat_control = instrument.hat_control;
     (plan, diagnostics)
 }
 
@@ -521,21 +544,78 @@ pub fn user_zones(
     Some((out, diagnostics))
 }
 
+/// Instruments whose heads are kept after their part lets go of them.
 const HEADS_KEPT: usize = 2;
+/// Most pinned bytes kept for instruments no part may be playing. The newest
+/// load is always kept (its part holds it anyway, so it costs nothing extra);
+/// older ones go first once the total passes this.
+const KEPT_BUDGET: u64 = 256 << 20;
+
+/// The heads of the last instruments loaded, kept so switching back to one
+/// re-reads nothing (the store's pinned table only holds weak references).
+/// Bounded by count and by bytes: two large libraries used to stay pinned
+/// for the whole session (6+ GB for two 3 GB instruments).
+struct KeptHeads<T> {
+    entries: std::collections::VecDeque<(std::path::PathBuf, u64, Vec<T>)>,
+    budget: u64,
+}
+
+impl<T> KeptHeads<T> {
+    const fn new(budget: u64) -> Self {
+        Self {
+            entries: std::collections::VecDeque::new(),
+            budget,
+        }
+    }
+
+    /// Keeps `heads` (`bytes` pinned) as the newest, dropping older entries
+    /// past the count or byte budget.
+    fn keep(&mut self, path: &Path, bytes: u64, heads: Vec<T>) {
+        self.entries.retain(|(p, ..)| p != path);
+        self.entries.push_back((path.to_path_buf(), bytes, heads));
+        while self.entries.len() > HEADS_KEPT
+            || (self.entries.len() > 1 && self.bytes() > self.budget)
+        {
+            self.entries.pop_front();
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.entries.iter().map(|(_, b, _)| b).sum()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+static KEPT: std::sync::Mutex<KeptHeads<Arc<Sample>>> =
+    std::sync::Mutex::new(KeptHeads::new(KEPT_BUDGET));
+
+fn kept() -> std::sync::MutexGuard<'static, KeptHeads<Arc<Sample>>> {
+    KEPT.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 fn keep_heads(instrument: &ir::Instrument, loaded: &[Option<Arc<Sample>>]) {
-    use std::sync::{Mutex, PoisonError};
-    type Kept = (std::path::PathBuf, Vec<Arc<Sample>>);
-    static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
     let Some(path) = &instrument.source_path else {
         return;
     };
-    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-    kept.retain(|(p, _)| p != path);
-    kept.push((path.clone(), loaded.iter().flatten().cloned().collect()));
-    if kept.len() > HEADS_KEPT {
-        kept.remove(0);
-    }
+    let heads: Vec<_> = loaded.iter().flatten().cloned().collect();
+    let bytes = heads.iter().map(|s| s.pinned_bytes()).sum();
+    kept().keep(path, bytes, heads);
+}
+
+/// Lets go of every instrument's kept heads: on purge, and when the plugin
+/// unloads. Pages a playing part still uses stay pinned through that part.
+pub fn release_kept_heads() {
+    kept().clear();
+}
+
+/// Pinned bytes held only for switching back to a recent instrument.
+#[must_use]
+pub fn kept_heads_bytes() -> u64 {
+    kept().bytes()
 }
 
 #[allow(
@@ -1131,7 +1211,9 @@ fn rules(group: &ir::Group, switches: &[RangeInclusive<u8>]) -> ZoneRules {
         start,
         slots,
         trigger,
-        off_by: group.off_by.and_then(|g| u32::try_from(g).ok()),
+        off_by: (group.off_by.iter())
+            .filter_map(|&g| u32::try_from(g).ok())
+            .collect(),
         voice_group: group.voice_group.and_then(|g| u32::try_from(g).ok()),
         keytrack: group.keytrack,
         release_decay_db: group.release_decay_db,
@@ -1157,6 +1239,7 @@ pub fn envelope(e: ir::Envelope, rate: u32) -> Ahdsr {
         release_shape: e.release_shape,
         lag: frames(e.lag),
         delay: frames(e.delay),
+        release_delay: frames(e.release_delay),
         floor: e.floor,
         depth: e.depth,
         one_shot: e.one_shot,
@@ -1179,6 +1262,43 @@ fn broken(feature: &str, detail: String) -> ir::Diagnostic {
 mod tests {
     use super::*;
     use kontra_stream::Encoding;
+
+    /// Kept heads stay within the byte budget whatever is loaded: two 3 GiB
+    /// libraries must not stay pinned together. The newest is always kept
+    /// (its part is playing it), and small instruments still share the slots.
+    #[test]
+    fn kept_heads_stay_within_their_byte_budget() {
+        const GIB: u64 = 1 << 30;
+        let budget = 256 << 20;
+        let mut kept = KeptHeads::<u32>::new(budget);
+        for (i, name) in ["goliath", "david", "strings"].into_iter().enumerate() {
+            kept.keep(Path::new(name), 3 * GIB, vec![i as u32]);
+            let newest = kept.entries.back().map(|(p, ..)| p.clone());
+            assert_eq!(newest.as_deref(), Some(Path::new(name)));
+            assert!(
+                kept.bytes() <= budget.max(3 * GIB),
+                "{} bytes kept after loading {name}",
+                kept.bytes()
+            );
+        }
+        // Two small instruments fit together: switching back reloads nothing.
+        kept.keep(Path::new("piano"), 10 << 20, vec![7]);
+        kept.keep(Path::new("organ"), 10 << 20, vec![8]);
+        assert_eq!(kept.entries.len(), 2);
+        assert_eq!(kept.bytes(), 20 << 20);
+        // Reloading one moves it to the front without duplicating it.
+        kept.keep(Path::new("piano"), 10 << 20, vec![7]);
+        assert_eq!(kept.entries.len(), 2);
+        kept.clear();
+        assert_eq!(kept.bytes(), 0);
+    }
+
+    #[test]
+    fn released_heads_free_the_process_wide_table() {
+        kept().keep(Path::new("released-test"), 1, Vec::new());
+        release_kept_heads();
+        assert_eq!(kept_heads_bytes(), 0);
+    }
 
     const STEREO_24: SampleFmt = SampleFmt {
         encoding: Encoding::I24,

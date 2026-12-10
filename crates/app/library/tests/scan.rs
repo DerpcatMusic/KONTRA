@@ -909,3 +909,15 @@ fn an_sdx_folder_is_a_toontrack_library_offering_its_kits() {
     assert_eq!(other.format, Format::Kontakt);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn scans_kontakt_instrument_banks_nkb() {
+    let dir = tree("nkb-bank", &[("MyBankLib/Instruments/Brass.nkb", "")]);
+    let catalog = run(&[root(&dir)], &mut Cache::default());
+    assert_eq!(catalog.libraries.len(), 1, "{:?}", catalog.libraries);
+    let lib = &catalog.libraries[0];
+    assert_eq!(lib.format, Format::Kontakt);
+    let names: Vec<_> = lib.presets.iter().map(|p| p.file_name().unwrap()).collect();
+    assert_eq!(names, ["Brass.nkb"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}

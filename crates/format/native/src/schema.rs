@@ -71,6 +71,20 @@ fn is_zero_f64(v: &f64) -> bool {
     *v == 0.0
 }
 
+/// A list written as one number or as a list of numbers.
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<usize>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(usize),
+        Many(Vec<usize>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::One(v) => vec![v],
+        OneOrMany::Many(v) => v,
+    })
+}
+
 fn is_false(v: &bool) -> bool {
     !*v
 }
@@ -183,6 +197,8 @@ pub enum EqShapeSpec {
     Peak,
     LowShelf,
     HighShelf,
+    HighPass,
+    LowPass,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -768,8 +784,14 @@ pub struct GroupSpec {
     pub polyphony: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_group: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub off_by: Option<usize>,
+    /// Voice groups whose starts stop this group's voices; a single index
+    /// (the first schema's form) reads as a list of one.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "one_or_many"
+    )]
+    pub off_by: Vec<usize>,
     #[serde(default)]
     pub bus: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -780,8 +802,29 @@ pub struct GroupSpec {
     pub start: Vec<StartRuleSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mods: Vec<ModSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<RelaySpec>,
     #[serde(default)]
     pub zones: Vec<ZoneSpec>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "on", rename_all = "snake_case")]
+pub enum RelayOnSpec {
+    NoteOff,
+    Aftertouch {
+        #[serde(default)]
+        threshold: u8,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelaySpec {
+    #[serde(flatten)]
+    pub on: RelayOnSpec,
+    pub key: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub velocity: Option<u8>,
 }
 
 fn is_zero_u8(v: &u8) -> bool {

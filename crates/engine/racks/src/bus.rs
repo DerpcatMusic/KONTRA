@@ -218,13 +218,49 @@ pub fn run(
     rate: u32,
     len: usize,
 ) {
-    let (done, later) = buses.split_at_mut((at + 1).min(buses.len()));
-    let Some(bus) = done.get_mut(at) else {
+    let Some((earlier, rest)) = buses.split_at_mut_checked(at) else {
         return;
     };
-    if let Some(mix) = bus.mix.get_mut(..len) {
+    let Some((bus, later)) = rest.split_first_mut() else {
+        return;
+    };
+    let mut scales = std::mem::take(&mut bus.scales);
+    let has_pre_fx = bus.sends.iter().any(|s| s.pre_fx);
+    if has_pre_fx {
         bus.rack.follow(live);
-        bus.rack.process(mix, taps, live.tempo);
+        if let Some(mix) = bus.mix.get(..len)
+            && !mix.iter().all(|m| *m == [0.0; 2])
+        {
+            for (n, send) in bus.sends.iter().enumerate().filter(|(_, s)| s.pre_fx) {
+                let Some(to) = send.bus.checked_sub(at + 1).and_then(|k| later.get_mut(k)) else {
+                    continue;
+                };
+                let [[pl, _], [_, pr]] = balance(send.pan);
+                if bus.rack.send_moves(n) {
+                    let sc = scales.get_mut(..len).unwrap_or_default();
+                    bus.rack.send_scales(live, n, 1.0 / rate as f32, sc);
+                    for ((o, m), g) in to.mix.iter_mut().zip(mix.iter()).zip(sc.iter()) {
+                        let level = send.level * g;
+                        o[0] += m[0] * level * pl;
+                        o[1] += m[1] * level * pr;
+                    }
+                } else {
+                    let level = send.level * bus.rack.send_scale(n);
+                    for (o, m) in to.mix.iter_mut().zip(mix.iter()) {
+                        o[0] += m[0] * level * pl;
+                        o[1] += m[1] * level * pr;
+                    }
+                }
+            }
+        }
+    }
+    bus.scales = scales;
+    if let Some(mix) = bus.mix.get_mut(..len) {
+        if !has_pre_fx {
+            bus.rack.follow(live);
+        }
+        bus.rack
+            .process_with_sidechain_buses(mix, earlier, taps, live.tempo);
     }
     if bus.idle(len) {
         return;
@@ -238,10 +274,11 @@ pub fn run(
             bus.fader.process(mix, effective_gain, [1.0; 2]);
         }
         let sends = bus.sends.iter().enumerate();
-        for (n, send) in sends.filter(|(_, s)| s.post_fader == post) {
+        for (n, send) in sends.filter(|(_, s)| !s.pre_fx && s.post_fader == post) {
             let Some(to) = send.bus.checked_sub(at + 1).and_then(|k| later.get_mut(k)) else {
                 continue;
             };
+            let [[pl, _], [_, pr]] = balance(send.pan);
             if bus.rack.send_moves(n) {
                 // An oscillator moves the level every frame, so the result
                 // does not depend on where blocks split.
@@ -249,16 +286,16 @@ pub fn run(
                 bus.rack.send_scales(live, n, 1.0 / rate as f32, scales);
                 for ((o, m), g) in to.mix.iter_mut().zip(mix.iter()).zip(scales.iter()) {
                     let level = send.level * g;
-                    o[0] += m[0] * level;
-                    o[1] += m[1] * level;
+                    o[0] += m[0] * level * pl;
+                    o[1] += m[1] * level * pr;
                 }
                 continue;
             }
             // ponytail: other moved levels step once a span; ramp if a ride zippers.
             let level = send.level * bus.rack.send_scale(n);
             for (o, m) in to.mix.iter_mut().zip(mix.iter()) {
-                o[0] += m[0] * level;
-                o[1] += m[1] * level;
+                o[0] += m[0] * level * pl;
+                o[1] += m[1] * level * pr;
             }
         }
     }

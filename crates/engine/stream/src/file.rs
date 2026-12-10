@@ -6,7 +6,8 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use kontra_ir as ir;
 
@@ -14,8 +15,8 @@ use symphonia::core::audio::{AudioBufferRef, Signal};
 use symphonia::core::codecs::{Decoder, DecoderOptions};
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
-use symphonia::default::codecs::FlacDecoder;
-use symphonia::default::formats::FlacReader;
+use symphonia::default::codecs::{FlacDecoder, VorbisDecoder};
+use symphonia::default::formats::{FlacReader, OggReader};
 
 use crate::sniff::{Layout, Pcm, sniff};
 use crate::source::Packing;
@@ -218,33 +219,36 @@ fn opened_in(sample: &ir::Sample, file: Arc<File>) -> io::Result<Opened> {
             Ok(Opened {
                 source: Arc::new(source),
                 fmt: SampleFmt { encoding, channels },
-                rate,
+                rate: if rate == 0 { sample.rate } else { rate },
                 frames: len / frame.max(1),
             })
         }
         Layout::Flac => {
-            let (reader, _) = FlacSource::open(&region)?;
-            let params = &reader
-                .default_track()
-                .ok_or_else(|| unsupported("FLAC without a track".into()))?
-                .codec_params;
-            let channels = params.channels.map_or(0, |c| c.count());
-            let encoding = match params.bits_per_sample {
-                Some(16) => Encoding::I16,
-                Some(24) => Encoding::I24,
-                _ => Encoding::F32,
+            let (source, rate, frames) = FlacSource::new(region)?;
+            let fmt = SampleFmt {
+                encoding: source.encoding,
+                channels: u8::try_from(source.channels)
+                    .map_err(|_| unsupported("channels".into()))?,
             };
-            let source = FlacSource {
-                region,
-                encoding,
-                channels,
-            };
-            let channels = u8::try_from(channels).map_err(|_| unsupported("channels".into()))?;
             Ok(Opened {
                 source: Arc::new(source),
-                fmt: SampleFmt { encoding, channels },
-                rate: params.sample_rate.unwrap_or(0),
-                frames: params.n_frames.unwrap_or(0),
+                fmt,
+                rate,
+                frames,
+            })
+        }
+        Layout::Ogg => {
+            let (source, rate, frames) = OggSource::new(region)?;
+            let fmt = SampleFmt {
+                encoding: Encoding::F32,
+                channels: u8::try_from(source.channels)
+                    .map_err(|_| unsupported("channels".into()))?,
+            };
+            Ok(Opened {
+                source: Arc::new(source),
+                fmt,
+                rate,
+                frames,
             })
         }
         Layout::Ttpw(ttpw) => {
@@ -618,27 +622,134 @@ impl Source for NcwSource {
     }
 }
 
-/// FLAC, as UVI banks store it in `.flac`, `.wav` and `.aif` members. A read
-/// opens the stream, seeks to the frame asked for and decodes only what it
-/// covers.
-// ponytail: each read re-reads the metadata and binary-searches for the
-// frame; keep a decoder per sample if FLAC page reads show in profiles.
+/// Copies frames in `range` (`pos..end`) that overlap a packed packet buffer
+/// covering `buf_range` (`buf_ts..buf_ts + buf_frames`) into `out` (whose frame
+/// 0 is `first`). Returns the advanced `pos`.
+fn copy_buffered(
+    out: &mut [u8],
+    first: u64,
+    range: Range<u64>,
+    frame: usize,
+    buf: &[u8],
+    buf_range: Range<u64>,
+) -> u64 {
+    let (pos, end) = (range.start, range.end);
+    if pos >= end || pos < buf_range.start || pos >= buf_range.end {
+        return pos;
+    }
+    let take_end = end.min(buf_range.end);
+    let src_off = (pos - buf_range.start) as usize * frame;
+    let dst_off = (pos - first) as usize * frame;
+    let bytes = (take_end - pos) as usize * frame;
+    if let (Some(src), Some(dst)) = (
+        buf.get(src_off..src_off + bytes),
+        out.get_mut(dst_off..dst_off + bytes),
+    ) {
+        dst.copy_from_slice(src);
+    }
+    take_end
+}
+
+struct FlacCursor {
+    reader: FlacReader,
+    decoder: FlacDecoder,
+    track: u32,
+    /// Frame timestamp expected from the next `reader.next_packet()` call.
+    next_ts: u64,
+    /// Cached decoded packet when a packet extended past the previous read's `end`.
+    buf_ts: u64,
+    buf_frames: u64,
+    buf: Vec<u8>,
+}
+
+/// FLAC, as UVI banks store it in `.flac`, `.wav` and `.aif` members. Keeps a
+/// persistent reader + decoder cursor so sequential DFD page reads advance
+/// without re-opening metadata or binary-search seeking; seeks only on
+/// discontinuity.
 struct FlacSource {
     region: Region,
     encoding: Encoding,
     channels: usize,
+    cursor: Mutex<Option<FlacCursor>>,
+    /// Times the stream was opened (and its metadata parsed).
+    opens: AtomicU32,
 }
 
 impl FlacSource {
-    fn open(region: &Region) -> io::Result<(FlacReader, u32)> {
+    /// The source, its rate and its length in frames, from the stream's header.
+    fn new(region: Region) -> io::Result<(Self, u32, u64)> {
+        let (cursor, channels, encoding, rate, frames) = Self::open_cursor(&region)?;
+        let source = Self {
+            region,
+            encoding,
+            channels,
+            cursor: Mutex::new(Some(cursor)),
+            opens: AtomicU32::new(1),
+        };
+        Ok((source, rate, frames))
+    }
+
+    fn open_cursor(region: &Region) -> io::Result<(FlacCursor, usize, Encoding, u32, u64)> {
         let stream = MediaSourceStream::new(Box::new(region.reader()), Default::default());
-        let reader = FlacReader::try_new(stream, &FormatOptions::default()).map_err(flac)?;
-        let track = reader.default_track().map_or(0, |t| t.id);
-        Ok((reader, track))
+        let reader =
+            FlacReader::try_new(stream, &FormatOptions::default()).map_err(symphonia_err)?;
+        let track_ref = reader
+            .default_track()
+            .ok_or_else(|| unsupported("FLAC without a track".into()))?;
+        let track = track_ref.id;
+        let params = track_ref.codec_params.clone();
+        let channels = params.channels.map_or(0, |c| c.count());
+        let encoding = match params.bits_per_sample {
+            Some(16) => Encoding::I16,
+            Some(24) => Encoding::I24,
+            _ => Encoding::F32,
+        };
+        let (rate, frames) = (
+            params.sample_rate.unwrap_or(0),
+            params.n_frames.unwrap_or(0),
+        );
+        let decoder =
+            FlacDecoder::try_new(&params, &DecoderOptions::default()).map_err(symphonia_err)?;
+        let cursor = FlacCursor {
+            reader,
+            decoder,
+            track,
+            next_ts: 0,
+            buf_ts: 0,
+            buf_frames: 0,
+            buf: Vec::new(),
+        };
+        Ok((cursor, channels, encoding, rate, frames))
+    }
+
+    fn pack_s32(
+        encoding: Encoding,
+        channels: usize,
+        buf: &symphonia::core::audio::AudioBuffer<i32>,
+        skip: usize,
+        dest: &mut [u8],
+    ) {
+        let width = encoding.bytes();
+        let frame = width * channels;
+        for c in 0..channels.min(buf.spec().channels.count()) {
+            let (values, at) = (buf.chan(c).get(skip..).unwrap_or_default(), c * width);
+            match encoding {
+                Encoding::I16 => put(dest, frame, at, values, |v| {
+                    ((v >> 16) as i16).to_le_bytes()
+                }),
+                Encoding::I24 => put(dest, frame, at, values, |v| {
+                    let [_, a, b, c] = v.to_le_bytes();
+                    [a, b, c]
+                }),
+                Encoding::F32 => put(dest, frame, at, values, |v| {
+                    (v as f32 / 2_147_483_648.0).to_le_bytes()
+                }),
+            }
+        }
     }
 }
 
-fn flac(e: symphonia::core::errors::Error) -> io::Error {
+fn symphonia_err(e: symphonia::core::errors::Error) -> io::Error {
     match e {
         symphonia::core::errors::Error::IoError(e) => e,
         e => io::Error::new(io::ErrorKind::InvalidData, e.to_string()),
@@ -654,60 +765,311 @@ impl Source for FlacSource {
         out.fill(0);
         let width = self.encoding.bytes();
         let frame = width * self.channels;
-        let end = first + (out.len() / frame.max(1)) as u64;
-        let (mut reader, track) = Self::open(&self.region)?;
-        let params = reader
-            .default_track()
-            .map(|t| t.codec_params.clone())
-            .unwrap_or_default();
-        let mut decoder =
-            FlacDecoder::try_new(&params, &DecoderOptions::default()).map_err(flac)?;
-        let to = SeekTo::TimeStamp {
-            ts: first,
-            track_id: track,
-        };
-        if reader.seek(SeekMode::Accurate, to).is_err() {
-            // Past the end: the tail stays silent.
+        let count = (out.len() / frame.max(1)) as u64;
+        if count == 0 {
             return Ok(());
         }
-        loop {
-            let packet = match reader.next_packet() {
+        let end = first + count;
+        let mut guard = self.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            let (cursor, ..) = Self::open_cursor(&self.region)?;
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            *guard = Some(cursor);
+        }
+        let Some(c) = guard.as_mut() else {
+            return Ok(());
+        };
+        let mut pos = copy_buffered(
+            out,
+            first,
+            first..end,
+            frame,
+            &c.buf,
+            c.buf_ts..c.buf_ts.saturating_add(c.buf_frames),
+        );
+        if pos >= end {
+            return Ok(());
+        }
+        if pos != c.next_ts {
+            c.buf_frames = 0;
+            c.decoder.reset();
+            let to = SeekTo::TimeStamp {
+                ts: pos,
+                track_id: c.track,
+            };
+            if c.reader.seek(SeekMode::Accurate, to).is_err() {
+                c.next_ts = u64::MAX;
+                return Ok(());
+            }
+        }
+        while pos < end {
+            let packet = match c.reader.next_packet() {
                 Ok(p) => p,
                 Err(symphonia::core::errors::Error::IoError(e))
                     if e.kind() == io::ErrorKind::UnexpectedEof =>
                 {
+                    // FlacReader's PacketParser can be left exhausted at EOF;
+                    // drop the cursor so a subsequent backward read re-opens cleanly.
+                    *guard = None;
                     return Ok(());
                 }
-                Err(e) => return Err(flac(e)),
+                Err(e) => {
+                    *guard = None;
+                    return Err(symphonia_err(e));
+                }
             };
-            if packet.ts >= end {
-                return Ok(());
+            if packet.track_id() != c.track {
+                continue;
             }
-            let AudioBufferRef::S32(buf) = decoder.decode(&packet).map_err(flac)? else {
+            let decoded = match c.decoder.decode(&packet) {
+                Ok(buf) => buf,
+                Err(e) => {
+                    *guard = None;
+                    return Err(symphonia_err(e));
+                }
+            };
+            let AudioBufferRef::S32(buf) = decoded else {
                 return Err(unsupported("FLAC decoded to a non-i32 buffer".into()));
             };
-            // The packet's frames inside `first..end`, then one channel at a time.
-            let skip = first.saturating_sub(packet.ts) as usize;
-            let at = packet.ts.saturating_sub(first) as usize * frame;
-            let Some(dest) = out.get_mut(at..) else {
+            let pkt_frames = buf.frames() as u64;
+            let pkt_ts = packet.ts;
+            let pkt_end = pkt_ts.saturating_add(pkt_frames);
+            c.next_ts = pkt_end;
+            if pkt_end <= pos {
                 continue;
-            };
-            for c in 0..self.channels.min(buf.spec().channels.count()) {
-                let (values, at) = (buf.chan(c).get(skip..).unwrap_or_default(), c * width);
-                match self.encoding {
-                    Encoding::I16 => put(dest, frame, at, values, |v| {
-                        ((v >> 16) as i16).to_le_bytes()
-                    }),
-                    Encoding::I24 => put(dest, frame, at, values, |v| {
-                        let [_, a, b, c] = v.to_le_bytes();
-                        [a, b, c]
-                    }),
-                    Encoding::F32 => put(dest, frame, at, values, |v| {
-                        (v as f32 / 2_147_483_648.0).to_le_bytes()
-                    }),
+            }
+            if pkt_end > end {
+                // Packet extends past `end`: cache its packed bytes so the next
+                // sequential page read continues without seeking or re-decoding.
+                let need = pkt_frames as usize * frame;
+                c.buf.resize(need, 0);
+                Self::pack_s32(self.encoding, self.channels, &buf, 0, &mut c.buf);
+                c.buf_ts = pkt_ts;
+                c.buf_frames = pkt_frames;
+                let _ = copy_buffered(
+                    out,
+                    first,
+                    first.max(pkt_ts)..end,
+                    frame,
+                    &c.buf,
+                    pkt_ts..pkt_end,
+                );
+                break;
+            }
+            c.buf_frames = 0;
+            let write_from = pos.max(pkt_ts);
+            let skip = (write_from - pkt_ts) as usize;
+            let at = (write_from - first) as usize * frame;
+            if let Some(dest) = out.get_mut(at..) {
+                Self::pack_s32(self.encoding, self.channels, &buf, skip, dest);
+            }
+            pos = pkt_end;
+        }
+        Ok(())
+    }
+}
+
+struct OggCursor {
+    reader: OggReader,
+    decoder: VorbisDecoder,
+    track: u32,
+    next_ts: u64,
+    buf_ts: u64,
+    buf_frames: u64,
+    buf: Vec<u8>,
+}
+
+/// Ogg/Vorbis, as UVI banks store it in `.ogg` members. Keeps a persistent
+/// reader + decoder cursor like [`FlacSource`].
+struct OggSource {
+    region: Region,
+    channels: usize,
+    cursor: Mutex<Option<OggCursor>>,
+}
+
+impl OggSource {
+    fn new(region: Region) -> io::Result<(Self, u32, u64)> {
+        let (cursor, channels, rate, frames) = Self::open_cursor(&region)?;
+        let source = Self {
+            region,
+            channels,
+            cursor: Mutex::new(Some(cursor)),
+        };
+        Ok((source, rate, frames))
+    }
+
+    fn open_cursor(region: &Region) -> io::Result<(OggCursor, usize, u32, u64)> {
+        let stream = MediaSourceStream::new(Box::new(region.reader()), Default::default());
+        let reader =
+            OggReader::try_new(stream, &FormatOptions::default()).map_err(symphonia_err)?;
+        let track_ref = reader
+            .default_track()
+            .ok_or_else(|| unsupported("OGG without a track".into()))?;
+        let track = track_ref.id;
+        let params = track_ref.codec_params.clone();
+        let channels = params.channels.map_or(0, |c| c.count());
+        let (rate, frames) = (
+            params.sample_rate.unwrap_or(0),
+            params.n_frames.unwrap_or(0),
+        );
+        let decoder =
+            VorbisDecoder::try_new(&params, &DecoderOptions::default()).map_err(symphonia_err)?;
+        let cursor = OggCursor {
+            reader,
+            decoder,
+            track,
+            next_ts: 0,
+            buf_ts: 0,
+            buf_frames: 0,
+            buf: Vec::new(),
+        };
+        Ok((cursor, channels, rate, frames))
+    }
+
+    fn pack_f32(
+        channels: usize,
+        buf: &symphonia::core::audio::AudioBuffer<f32>,
+        skip: usize,
+        limit: usize,
+        dest: &mut [u8],
+    ) {
+        let frame = 4 * channels;
+        for c in 0..channels.min(buf.spec().channels.count()) {
+            let chan = buf.chan(c);
+            let end = skip.saturating_add(limit).min(chan.len());
+            let (values, at) = (chan.get(skip..end).unwrap_or_default(), c * 4);
+            for (f, &v) in dest.chunks_exact_mut(frame).zip(values) {
+                if let Some(d) = f.get_mut(at..).and_then(|d| d.first_chunk_mut::<4>()) {
+                    *d = v.to_le_bytes();
                 }
             }
         }
+    }
+}
+
+impl Source for OggSource {
+    fn loaded(&self) {
+        self.region.loaded();
+    }
+
+    fn read(&self, first: u64, out: &mut [u8]) -> io::Result<()> {
+        out.fill(0);
+        let frame = 4 * self.channels;
+        let count = (out.len() / frame.max(1)) as u64;
+        if count == 0 {
+            return Ok(());
+        }
+        let end = first + count;
+        let mut guard = self.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            let (cursor, ..) = Self::open_cursor(&self.region)?;
+            *guard = Some(cursor);
+        }
+        let Some(c) = guard.as_mut() else {
+            return Ok(());
+        };
+        let mut pos = copy_buffered(
+            out,
+            first,
+            first..end,
+            frame,
+            &c.buf,
+            c.buf_ts..c.buf_ts.saturating_add(c.buf_frames),
+        );
+        if pos >= end {
+            return Ok(());
+        }
+        if pos != c.next_ts {
+            c.buf_frames = 0;
+            // Vorbis MDCT overlap-add and OggReader's per-page granule math both
+            // need at least one full preceding Ogg page decoded after a seek
+            // (`LogicalStream::reset` clears `prev_blocksize`).
+            if pos > c.next_ts && pos - c.next_ts <= 32_768 {
+                // Short forward gap: decode forward without resetting the stream.
+            } else if pos < 32_768 {
+                let (cursor, ..) = Self::open_cursor(&self.region)?;
+                *c = cursor;
+            } else {
+                c.decoder.reset();
+                let to = SeekTo::TimeStamp {
+                    ts: pos.saturating_sub(16_384),
+                    track_id: c.track,
+                };
+                if c.reader.seek(SeekMode::Accurate, to).is_err() {
+                    c.next_ts = u64::MAX;
+                    return Ok(());
+                }
+            }
+        }
+        while pos < end {
+            let packet = match c.reader.next_packet() {
+                Ok(p) => p,
+                Err(symphonia::core::errors::Error::IoError(e))
+                    if e.kind() == io::ErrorKind::UnexpectedEof =>
+                {
+                    c.next_ts = u64::MAX;
+                    return Ok(());
+                }
+                Err(e) => {
+                    *guard = None;
+                    return Err(symphonia_err(e));
+                }
+            };
+            if packet.track_id() != c.track {
+                continue;
+            }
+            let decoded = match c.decoder.decode(&packet) {
+                Ok(buf) => buf,
+                Err(e) => {
+                    *guard = None;
+                    return Err(symphonia_err(e));
+                }
+            };
+            let AudioBufferRef::F32(buf) = decoded else {
+                return Err(unsupported("OGG Vorbis decoded to a non-f32 buffer".into()));
+            };
+            let trim_start = packet.trim_start() as usize;
+            let trim_end = packet.trim_end() as usize;
+            let valid_frames = buf.frames().saturating_sub(trim_start + trim_end);
+            if valid_frames == 0 {
+                continue;
+            }
+            let pkt_frames = valid_frames as u64;
+            let pkt_ts = packet.ts;
+            let pkt_end = pkt_ts.saturating_add(pkt_frames);
+            c.next_ts = pkt_end;
+            if pkt_end <= pos {
+                continue;
+            }
+            if pkt_end > end {
+                let need = valid_frames * frame;
+                c.buf.resize(need, 0);
+                Self::pack_f32(self.channels, &buf, trim_start, valid_frames, &mut c.buf);
+                c.buf_ts = pkt_ts;
+                c.buf_frames = pkt_frames;
+                let _ = copy_buffered(
+                    out,
+                    first,
+                    first.max(pkt_ts)..end,
+                    frame,
+                    &c.buf,
+                    pkt_ts..pkt_end,
+                );
+                break;
+            }
+            c.buf_frames = 0;
+            // Use `first.max(pkt_ts)` so if OggReader emits a pre-skip packet
+            // followed by the real packet at `ts = 0`, the real packet wins.
+            let write_from = first.max(pkt_ts);
+            let skip = trim_start + (write_from - pkt_ts) as usize;
+            let limit = (pkt_end - write_from) as usize;
+            let at = (write_from - first) as usize * frame;
+            if let Some(dest) = out.get_mut(at..) {
+                Self::pack_f32(self.channels, &buf, skip, limit, dest);
+            }
+            pos = pkt_end;
+        }
+        Ok(())
     }
 }
 
@@ -839,5 +1201,243 @@ mod tests {
         // Past the end stays silent.
         source.read(9_990, &mut out).unwrap();
         assert!(out[10 * 4..].iter().all(|&b| b == 0));
+    }
+
+    fn ramp_flac_region() -> Region {
+        let flac = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/ramp-16-stereo.flac"
+        ))
+        .unwrap();
+        let mut bank = vec![0xAA; 100];
+        bank.extend(&flac);
+        let path = temp("ramp-seq.ufs", &bank);
+        Region {
+            file: Arc::new(File::open(path).unwrap()),
+            base: 100,
+            len: flac.len() as u64,
+            keystream: None,
+        }
+    }
+
+    /// Checks `out` (16-bit stereo) against the ramp: frame n is [n, -n].
+    fn assert_ramp(out: &[u8], first: u64) {
+        for (i, f) in out.as_chunks::<4>().0.iter().enumerate() {
+            let n = first + i as u64;
+            let want = if n < 10_000 {
+                [n as i16, -(n as i16)]
+            } else {
+                [0, 0]
+            };
+            let got = [
+                i16::from_le_bytes([f[0], f[1]]),
+                i16::from_le_bytes([f[2], f[3]]),
+            ];
+            assert_eq!(
+                got,
+                want,
+                "frame {n} (read first={first}, len={})",
+                out.len() / 4
+            );
+        }
+    }
+
+    /// The stream workers read a FLAC sample page after page. Each read must
+    /// carry on from where the last stopped: the stream is opened (metadata
+    /// parsed, decoder built) once, not once per page. Random reads in any
+    /// order still decode exactly (the oracle is the ramp itself).
+    #[test]
+    fn sequential_flac_page_reads_open_the_stream_once() {
+        let source = FlacSource::new(ramp_flac_region()).unwrap().0;
+        // 1024-frame pages (PAGE_FRAMES), as `store.rs` asks for them.
+        let page = 1024u64;
+        let mut out = vec![0u8; page as usize * 4];
+        let start = std::time::Instant::now();
+        let mut reads = 0;
+        for k in 0..10_000u64.div_ceil(page) {
+            source.read(k * page, &mut out).unwrap();
+            assert_ramp(&out, k * page);
+            reads += 1;
+        }
+        let sequential = start.elapsed();
+        let opens = source.opens.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!("{reads} sequential page reads: {sequential:?}, {opens} opens");
+        assert_eq!(
+            opens, 1,
+            "{reads} sequential reads opened the stream {opens} times"
+        );
+
+        // Odd lengths straddling FLAC blocks, then jumps both ways.
+        let mut at = 0u64;
+        for len in [1usize, 333, 1024, 7, 2048, 999] {
+            let mut out = vec![0u8; len * 4];
+            source.read(at, &mut out).unwrap();
+            assert_ramp(&out, at);
+            at += len as u64;
+        }
+        for first in [9_000u64, 17, 5_000, 4_999, 0, 9_990, 3_072] {
+            source.read(first, &mut out).unwrap();
+            assert_ramp(&out, first);
+        }
+    }
+
+    /// Before/after timing of the same sequential page reads (`--nocapture`
+    /// prints it; not asserted, machines differ). A fresh open per read is
+    /// what the stream workers did before the decoder was kept.
+    #[test]
+    fn flac_sequential_read_benchmark() {
+        let region = ramp_flac_region();
+        let page = 1024u64;
+        let mut out = vec![0u8; page as usize * 4];
+        let rounds = 20;
+        let kept = FlacSource::new(region.clone()).unwrap().0;
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            for k in 0..10_000u64.div_ceil(page) {
+                kept.read(k * page, &mut out).unwrap();
+            }
+        }
+        let kept_time = start.elapsed();
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            for k in 0..10_000u64.div_ceil(page) {
+                // A new source per read: open, parse, seek, decode, drop.
+                let fresh = FlacSource::new(region.clone()).unwrap().0;
+                fresh.read(k * page, &mut out).unwrap();
+            }
+        }
+        let fresh_time = start.elapsed();
+        eprintln!(
+            "FLAC sequential pages x{rounds}: kept decoder {kept_time:?}, fresh per read {fresh_time:?} ({:.1}x)",
+            fresh_time.as_secs_f64() / kept_time.as_secs_f64()
+        );
+    }
+
+    /// An embedded OGG Vorbis sample (offset inside a bank, as in UFS) decodes
+    /// cleanly to f32 stereo, matches its independent 440 Hz / 880 Hz sine oracle,
+    /// and returns identical frames on sequential vs random-access reads.
+    #[test]
+    fn ogg_vorbis_decodes_embedded_stream_and_seeks() {
+        let ogg = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/sine-stereo.ogg"
+        ))
+        .unwrap();
+        let mut bank = vec![0x55; 128];
+        bank.extend(&ogg);
+        let path = temp("sine.ufs", &bank);
+        let s = sample(path, 128, Some(ogg.len() as u64), 12_000);
+        let (ch, frames, rate) = header(&s).expect("OGG header must parse");
+        assert_eq!((ch, rate), (2, 48_000));
+        assert!(frames >= 11_000, "unexpected OGG frame count {frames}");
+
+        let (source, fmt) = open(&s).expect("OGG source must open");
+        assert_eq!((fmt.encoding, fmt.channels), (Encoding::F32, 2));
+
+        // Sequential 1024-frame page reads across the whole file.
+        let mut full = vec![0u8; 12_000 * 8];
+        let page = 1024usize;
+        for start in (0..12_000).step_by(page) {
+            let take = (12_000 - start).min(page);
+            source
+                .read(start as u64, &mut full[start * 8..(start + take) * 8])
+                .unwrap();
+        }
+        // Independent oracle: left is 440 Hz sine (non-trivial RMS, ~440 zero-crossings/s),
+        // right is 880 Hz sine (~2x left zero-crossing rate).
+        let frames_f32: Vec<[f32; 2]> = full
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| {
+                [
+                    f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                    f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                ]
+            })
+            .collect();
+        let slice = &frames_f32[1000..11_000];
+        let rms_l = (slice.iter().map(|f| f[0] * f[0]).sum::<f32>() / slice.len() as f32).sqrt();
+        let rms_r = (slice.iter().map(|f| f[1] * f[1]).sum::<f32>() / slice.len() as f32).sqrt();
+        assert!(
+            rms_l > 0.05 && rms_r > 0.05,
+            "silent OGG decode: {rms_l}, {rms_r}"
+        );
+        let zc_l = slice
+            .windows(2)
+            .filter(|w| w[0][0] <= 0.0 && w[1][0] > 0.0)
+            .count();
+        let zc_r = slice
+            .windows(2)
+            .filter(|w| w[0][1] <= 0.0 && w[1][1] > 0.0)
+            .count();
+        assert!(
+            (zc_r as f32 / zc_l.max(1) as f32 - 2.0).abs() < 0.1,
+            "expected ~2:1 freq ratio, got zc_l={zc_l}, zc_r={zc_r}"
+        );
+
+        // Random-access seeks (backwards and forwards) must match sequential decode.
+        for first in [8_000u64, 512, 4_096, 123, 0] {
+            let mut chunk = vec![0u8; 512 * 8];
+            source.read(first, &mut chunk).unwrap();
+            let got: Vec<[f32; 2]> = chunk
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|b| {
+                    [
+                        f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                        f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                    ]
+                })
+                .collect();
+            let want = &frames_f32[first as usize..first as usize + 512];
+            for (i, (g, w)) in got.iter().zip(want).enumerate() {
+                assert!(
+                    (g[0] - w[0]).abs() < 1e-4 && (g[1] - w[1]).abs() < 1e-4,
+                    "OGG seek mismatch at frame {}: got {g:?}, want {w:?}",
+                    first as usize + i
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rf64_wav_opens_and_streams_pcm_frames() {
+        let mut rf64 = b"RF64\xff\xff\xff\xffWAVE".to_vec();
+        rf64.extend(b"ds64");
+        rf64.extend(28u32.to_le_bytes());
+        rf64.extend(200u64.to_le_bytes());
+        rf64.extend(16u64.to_le_bytes());
+        rf64.extend(4u64.to_le_bytes());
+        rf64.extend(0u32.to_le_bytes());
+        rf64.extend(b"fmt \x10\0\0\0");
+        rf64.extend(1u16.to_le_bytes());
+        rf64.extend(2u16.to_le_bytes());
+        rf64.extend(48_000u32.to_le_bytes());
+        rf64.extend((48_000u32 * 4).to_le_bytes());
+        rf64.extend(4u16.to_le_bytes());
+        rf64.extend(16u16.to_le_bytes());
+        rf64.extend(b"data\xff\xff\xff\xff");
+        let samples: [[i16; 2]; 4] = [[100, -100], [200, -200], [300, -300], [400, -400]];
+        for [l, r] in samples {
+            rf64.extend(l.to_le_bytes());
+            rf64.extend(r.to_le_bytes());
+        }
+        let path = temp("test.rf64.wav", &rf64);
+        let s = sample(path, 0, None, 4);
+        let (source, fmt) = open(&s).expect("RF64 WAV must open");
+        assert_eq!((fmt.encoding, fmt.channels), (Encoding::I16, 2));
+        let mut out = vec![0u8; 16];
+        source.read(0, &mut out).unwrap();
+        for (i, f) in out.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(
+                [
+                    i16::from_le_bytes([f[0], f[1]]),
+                    i16::from_le_bytes([f[2], f[3]])
+                ],
+                samples[i]
+            );
+        }
     }
 }

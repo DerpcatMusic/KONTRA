@@ -227,47 +227,11 @@ pub(crate) fn interpolate_window(
         let end_rel = base_rel + first_step * (n - 1) as f64;
         if first_step <= 1.0 {
             if base_rel >= 1.0 && end_rel.is_finite() {
-                let b0 = base_rel.floor() as usize;
                 let b_last = end_rel.floor() as usize;
-                if b_last + 3 <= window.len()
-                    && let Some(active) = window.get(b0 - 1..b_last + 3)
-                {
-                    let main_n = raw.len() & !3;
-                    if main_n > 0
-                        && let Some(main_raw) = raw.get_mut(..main_n)
-                    {
-                        kontra_dsp_core::simd::hermite_const_stereo(
-                            active,
-                            main_raw,
-                            base_rel - b0 as f64,
-                            first_step,
-                        );
-                    }
-                    if main_n < raw.len() {
-                        let rem_rel = base_rel + first_step * main_n as f64;
-                        let rb0 = rem_rel.floor() as usize;
-                        let mut padded = [[0.0f32; 2]; 8];
-                        if let Some(src) = window.get(rb0 - 1..) {
-                            let copy_n = src.len().min(padded.len());
-                            if let (Some(d), Some(s)) =
-                                (padded.get_mut(..copy_n), src.get(..copy_n))
-                            {
-                                d.copy_from_slice(s);
-                            }
-                        }
-                        let mut tmp = [[0.0f32; 2]; 4];
-                        kontra_dsp_core::simd::hermite_const_stereo(
-                            &padded,
-                            &mut tmp,
-                            rem_rel - rb0 as f64,
-                            first_step,
-                        );
-                        let rem_n = raw.len() - main_n;
-                        if let (Some(dst), Some(src)) = (raw.get_mut(main_n..), tmp.get(..rem_n)) {
-                            dst.copy_from_slice(src);
-                        }
-                    }
-                    return raw.len();
+                if b_last + 3 <= window.len() {
+                    return kontra_dsp_core::simd::wavetable::hermite_const_stereo_fast(
+                        window, raw, base, lo, frames, first_step,
+                    );
                 }
             }
         } else if let Some(bank) = cached_bank.or_else(|| SincBank::of(first_step))
@@ -289,7 +253,9 @@ pub(crate) fn interpolate_window(
                 bank.chunks_per_row,
                 bank.half,
                 bank.padded_frames,
-                base_rel,
+                base,
+                lo,
+                frames,
                 first_step,
             );
         }
@@ -383,15 +349,50 @@ pub(crate) fn interpolate_window(
                 };
             }
         } else {
-            let b = x.floor() as usize;
-            let t = (x - b as f64) as f32;
-            let Some(&[y0, y1, y2, y3]) = b.checked_sub(1).and_then(|s| window.get(s..b + 3))
-            else {
+            // Maximal contiguous sub-run with `step <= 1.0` -> AVX-512 / AVX2 ramped Hermite.
+            let remain = limit - i;
+            let mut run = remain;
+            if ramp.per_frame > 0.0
+                && k0 < ramp.frames
+                && ramp.step_at(first_step, ramp.frames) > 1.0
+            {
+                let max_k = ((1.0 - first_step) / ramp.per_frame).floor();
+                if max_k >= k0 as f64 {
+                    run = run.min((max_k as u64 - k0 + 1) as usize);
+                } else {
+                    run = 1;
+                }
+            }
+            let Some(dst) = raw_buf.get_mut(i..i + run) else {
                 break;
             };
-            if let Some(frame) = raw_buf.get_mut(i) {
-                *frame = hermite_stereo(y0, y1, y2, y3, t);
+            if run == 1 {
+                let b = x.floor() as usize;
+                let t = (x - b as f64) as f32;
+                let Some(&[y0, y1, y2, y3]) = b.checked_sub(1).and_then(|s| window.get(s..b + 3))
+                else {
+                    break;
+                };
+                if let Some(frame) = dst.first_mut() {
+                    *frame = hermite_stereo(y0, y1, y2, y3, t);
+                }
+                filled += 1;
+                continue;
             }
+            let got = kontra_dsp_core::simd::wavetable::hermite_ramped_stereo_fast(
+                window,
+                dst,
+                base_minus_lo,
+                first_step,
+                ramp.per_frame,
+                ramp.frames,
+                k0,
+            );
+            filled += got;
+            if got < run {
+                break;
+            }
+            continue;
         }
         filled += 1;
     }

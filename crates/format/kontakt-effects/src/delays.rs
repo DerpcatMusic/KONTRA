@@ -105,6 +105,64 @@ pub fn delay(time: f32, feedback: f32, pan: f32, damping: f32, unit: f32) -> ir:
     }
 }
 
+/// Legacy Delay (`$EFFECT_TYPE_DELAY`, `0x10`): time (0..1), feedback, pan, damping, and time unit.
+const DELAY_MS_LAW: [(f32, f32, f32); 2] = [(0.0, 5.0, 6.027), (1.0, 2900.0, 0.0)];
+
+fn delay_ms_from_unit(x: f32) -> f32 {
+    ir::Law::Breakpoints(DELAY_MS_LAW.into()).eval(x.clamp(0.0, 1.0))
+}
+
+fn delay_unit_from_ms(ms: f32) -> f32 {
+    ir::Law::Breakpoints(DELAY_MS_LAW.into()).invert(ms.clamp(5.0, 2900.0))
+}
+
+/// Legacy Delay (`0x10`, `$EFFECT_TYPE_DELAY` = 18) with live `$ENGINE_PAR_DL_TIME_UNIT` sync.
+pub static DELAY: crate::module::Module = crate::module::Module {
+    id: crate::module::ids::LEGACY_DELAY,
+    module_id: 0x10,
+    versions: (0x50, 0x51),
+    name: "Delay (legacy)",
+    script_type: 18,
+    mix: crate::module::MixMode::WetDry,
+    knobs: &[
+        ir::SlotKnob::DelayTime,
+        ir::SlotKnob::DelayFeedback,
+        ir::SlotKnob::DelayPan,
+        ir::SlotKnob::DelayDamping,
+        ir::SlotKnob::Knob(4),
+    ],
+    build: |p| {
+        let &[time_x, feedback, pan, damping, unit_code] = p else {
+            return None;
+        };
+        let beats = crate::module::sync_beats(unit_code.round() as i32);
+        let (time, unit) = if let Some(b) = beats {
+            // Synced: time_x selects 1..=16 note counts (or 1 when near 0).
+            let count = (1.0 + 15.0 * time_x.clamp(0.0, 1.0)).round().max(1.0);
+            (count, b)
+        } else {
+            (delay_ms_from_unit(time_x), -1.0)
+        };
+        Some(ir::EffectKind::Delay(delay(
+            time, feedback, pan, damping, unit,
+        )))
+    },
+};
+
+/// Knob model for a saved legacy Delay (`0x10`) record.
+#[must_use]
+pub fn delay_model(saved: [f32; 5]) -> ir::KnobModel {
+    let [time, feedback, pan, damping, unit] = saved;
+    let (time_x, unit_code) = if unit > SYNC {
+        let code = crate::module::sync_unit(unit) as f32;
+        let x = ((time.max(1.0) - 1.0) / 15.0).clamp(0.0, 1.0);
+        (x, code)
+    } else {
+        (delay_unit_from_ms(time), 0.0)
+    };
+    DELAY.knob_model(&[time_x, feedback, pan, damping, unit_code])
+}
+
 /// The legacy Chorus (`$EFFECT_TYPE_CHORUS`): depth, speed, phase and unit.
 pub static CHORUS: crate::module::Module = crate::module::Module {
     id: crate::module::ids::LEGACY_CHORUS,

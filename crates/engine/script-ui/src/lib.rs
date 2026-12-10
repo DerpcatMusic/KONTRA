@@ -11,9 +11,10 @@ pub use controls::{Controls, ParLaw, ParRead, ParWrite};
 use kontra_vm::{Action, HostCall, HostValue, Text};
 
 type Pars = Vec<(i32, i32)>;
+type RealPars = Vec<(i32, i32, f64)>;
 type Texts = Vec<(i32, Text)>;
 
-const PARS: usize = 32;
+const PARS: usize = 128;
 const TEXTS: usize = 4;
 const ENTRIES: usize = 31;
 const KEYS: usize = 128;
@@ -102,6 +103,8 @@ pub struct LookPars {
     pub default: i32,
     pub pos_x: i32,
     pub pos_y: i32,
+    pub pos_x_px: i32,
+    pub pos_y_px: i32,
     pub hide: i32,
     pub grid_x: i32,
     pub grid_y: i32,
@@ -135,6 +138,7 @@ pub struct LookPars {
 #[derive(Debug)]
 pub struct Store {
     pars: Box<[Box<[Pars]>]>,
+    real_pars: Box<[Box<[RealPars]>]>,
     menus: Box<[Box<[Vec<MenuItem>]>]>,
     selected: Box<[Box<[u16]>]>,
     waiting: Box<[Box<[u16]>]>,
@@ -194,6 +198,7 @@ impl Store {
         let counts = scripts.clone().map(|(n, _)| n);
         Self {
             pars: grid_of(counts.clone(), || Vec::with_capacity(PARS)),
+            real_pars: grid_of(counts.clone(), || Vec::with_capacity(PARS)),
             menus: grid_of(counts.clone(), Vec::new),
             selected: grid_of(counts.clone(), || 0),
             waiting: grid_of(counts.clone(), || u16::MAX),
@@ -579,6 +584,20 @@ impl Store {
                 }
                 HostValue::Nothing
             }
+            Action::SetControlParReal | Action::SetControlParRealArr => {
+                let val = call.ints.get(2).map_or(0.0, |&v| f64::from_bits(v as u64));
+                let at = (call.action == Action::SetControlParRealArr).then(|| int(3));
+                self.set_control_par_real_at(slot, n, int(1), val, at);
+                HostValue::Nothing
+            }
+            Action::GetControlParReal | Action::GetControlParRealArr => {
+                let at = (call.action == Action::GetControlParRealArr).then(|| int(2));
+                HostValue::Real(self.control_par_real_at(slot, n, int(1), at))
+            }
+            Action::GetControlPar | Action::GetControlParArr if look.is_none() => HostValue::Int(0),
+            Action::SetControlPar | Action::SetControlParArr if look.is_none() => {
+                HostValue::Nothing
+            }
             Action::GetControlParStrArr | Action::GetControlParStr => {
                 let par = if call.action == Action::GetControlParStrArr {
                     entry_par(int(1), int(2))
@@ -811,5 +830,64 @@ mod tests {
         call(&mut s, Action::RemoveKeyrange, &[60]);
         assert_eq!(edge(&mut s, Action::GetKeyrangeMaxNote, 50), -1);
         assert_eq!(call(&mut s, Action::GetKeyrangeName, &[50]).1.as_str(), "");
+    }
+
+    #[test]
+    fn move_control_px_zero_tracks_pixel_flags_distinct_from_move_control() {
+        let look = LookPars {
+            pos_x: 10,
+            pos_y: 11,
+            pos_x_px: 12,
+            pos_y_px: 13,
+            grid_x: 14,
+            grid_y: 15,
+            grid_width: 16,
+            grid_height: 17,
+            hide: 18,
+            ..LookPars::default()
+        };
+        let c = Controls {
+            first: 100,
+            cells: vec![Some(0)],
+            kinds: vec![4],
+            declared_grid: vec![[6, 2]],
+            shape_pars: [19, 20, 21],
+            look,
+            ..Controls::default()
+        };
+        let mut store = Store::new([(1, &[][..])].into_iter());
+        let mut cells = [0i64; 1];
+        // Declared grid dimensions read back when unset.
+        assert_eq!(store.control_par(&c, 0, &cells, 100, look.grid_width), 6);
+        assert_eq!(store.control_par(&c, 0, &cells, 100, look.grid_height), 2);
+        assert_eq!(store.control_par(&c, 0, &cells, 100, c.shape_pars[1]), 552);
+        assert_eq!(store.control_par(&c, 0, &cells, 100, c.shape_pars[2]), 42);
+        let run = |store: &mut Store, cells: &mut [i64], action: Action, ints: &[i64]| {
+            let mut out = Text::EMPTY;
+            let mut call = HostCall {
+                action,
+                context: 0,
+                ints,
+                texts: &[],
+                cells,
+                text_cells: &mut [],
+                text_out: &mut out,
+            };
+            store.ui_call(&c, 0, &mut call)
+        };
+        // move_control(1, 1) sets grid flags (pos_x_px = 0, pos_y_px = 0).
+        run(&mut store, &mut cells, Action::MoveControl, &[100, 1, 1]);
+        assert_eq!(store.control_par(&c, 0, &cells, 100, look.pos_x_px), 0);
+        assert_eq!(store.control_par(&c, 0, &cells, 100, look.pos_y_px), 0);
+        // move_control_px(0, 0) marks both axes as explicit pixels.
+        run(&mut store, &mut cells, Action::MoveControlPx, &[100, 0, 0]);
+        assert_eq!(store.control_par(&c, 0, &cells, 100, look.pos_x), 0);
+        assert_eq!(store.control_par(&c, 0, &cells, 100, look.pos_y), 0);
+        assert_eq!(store.control_par(&c, 0, &cells, 100, look.pos_x_px), 1);
+        assert_eq!(store.control_par(&c, 0, &cells, 100, look.pos_y_px), 1);
+        // Changing GRID_Y back to cell 2 resets only pos_y_px.
+        store.set_control_par(&c, 0, &mut cells, 100, look.grid_y, 2);
+        assert_eq!(store.control_par(&c, 0, &cells, 100, look.pos_x_px), 1);
+        assert_eq!(store.control_par(&c, 0, &cells, 100, look.pos_y_px), 0);
     }
 }

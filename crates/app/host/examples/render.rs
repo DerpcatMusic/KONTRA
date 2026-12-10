@@ -111,6 +111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 links: Vec::new(),
                 container: None,
                 player: false,
+                midi_channel: None,
             });
         }
     }

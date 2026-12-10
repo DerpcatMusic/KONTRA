@@ -1,9 +1,72 @@
-//! Runtime-dispatched AVX2+FMA SIMD kernels for partitioned convolution CMAC,
-//! 64-tap FIR head, 8-line FDN, and 31-line Network / Hadamard reverbs.
+//! Runtime-dispatched AVX-512 / AVX2+FMA / AArch64 NEON SIMD kernels for
+//! partitioned convolution CMAC, FIR head, 8-line FDN, and 31-line Network /
+//! Hadamard reverbs.
 
 use super::detect_tier;
 use crate::flush_f32;
 use std::f32::consts::FRAC_1_SQRT_2;
+
+/// Cached runtime AVX-512 (F+VL+DQ+BW + AVX2 + FMA, excluding Skylake-X ZMM
+/// downclocking silicon) availability: 0 = uninitialized, 1 = unavailable, 2 = available.
+#[cfg(target_arch = "x86_64")]
+static AVX512_512B_TIER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Returns `true` when the host CPU supports full 512-bit AVX-512F+VL+DQ+BW
+/// without Skylake-X ZMM frequency throttling (allows Zen 4/5, Ice Lake+,
+/// Sapphire Rapids+, Nova Lake).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub fn has_avx512_512b() -> bool {
+    use std::sync::atomic::Ordering;
+    let cached = AVX512_512B_TIER.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached == 2;
+    }
+    let ok = std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512vl")
+        && std::arch::is_x86_feature_detected!("avx512dq")
+        && std::arch::is_x86_feature_detected!("avx512bw")
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+        && !is_skylake_x();
+    AVX512_512B_TIER.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+    ok
+}
+
+/// Returns `false` on non-x86_64 targets.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub const fn has_avx512_512b() -> bool {
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+fn is_skylake_x() -> bool {
+    // SAFETY: CPUID leaf 0 and 1 are architecturally mandatory on all x86_64 CPUs.
+    #[allow(unused_unsafe)]
+    let v = unsafe { std::arch::x86_64::__cpuid(0) };
+    // "GenuineIntel" in EBX/EDX/ECX.
+    if v.ebx != 0x756e_6547 || v.edx != 0x4965_6e69 || v.ecx != 0x6c65_746e {
+        return false;
+    }
+    #[allow(unused_unsafe)]
+    let sig = unsafe { std::arch::x86_64::__cpuid(1) }.eax;
+    let base_family = (sig >> 8) & 0xF;
+    let ext_family = (sig >> 20) & 0xFF;
+    let family = if base_family == 0xF {
+        base_family + ext_family
+    } else {
+        base_family
+    };
+    let base_model = (sig >> 4) & 0xF;
+    let ext_model = (sig >> 16) & 0xF;
+    let model = if base_family == 6 || base_family == 0xF {
+        (ext_model << 4) | base_model
+    } else {
+        base_model
+    };
+    family == 6 && model == 0x55
+}
 
 // ---------------------------------------------------------------------------
 // 1. Partitioned Convolution: Complex Multiply-Accumulate & 64-tap FIR head
@@ -90,11 +153,22 @@ fn cmac_add_complex_avx2(acc: &mut [[f32; 2]], h: &[[f32; 2]], x: &[[f32; 2]]) {
     cmac_add_complex_scalar(a_tail, h_tail, x_tail);
 }
 
-/// Split (SoA) complex multiply-accumulate:
+/// One split (SoA) partition pair `(h_re, h_im, x_re, x_im)` for [`cmac_add_split_many`].
+pub type SplitCmacPair<'a> = (&'a [f32], &'a [f32], &'a [f32], &'a [f32]);
+
+/// One stereo shared-IR partition `(h_re, h_im, xl_re, xl_im, xr_re, xr_im)` for [`cmac_add_split_dual_many`].
+pub type SplitCmacDual<'a> = (
+    &'a [f32],
+    &'a [f32],
+    &'a [f32],
+    &'a [f32],
+    &'a [f32],
+    &'a [f32],
+);
+
+/// Split (SoA) complex multiply-accumulate for one partition:
 /// `acc_re[i] += h_re[i] * x_re[i] - h_im[i] * x_im[i]`
 /// `acc_im[i] += h_re[i] * x_im[i] + h_im[i] * x_re[i]`
-///
-/// Processes 8 complex bins per AVX2+FMA iteration with 4 FMAs and zero shuffles.
 #[inline]
 pub fn cmac_add_split(
     acc_re: &mut [f32],
@@ -104,123 +178,524 @@ pub fn cmac_add_split(
     x_re: &[f32],
     x_im: &[f32],
 ) {
-    let n = acc_re
-        .len()
-        .min(acc_im.len())
-        .min(h_re.len())
-        .min(h_im.len())
-        .min(x_re.len())
-        .min(x_im.len());
-    let (Some(ar), Some(ai), Some(hr), Some(hi), Some(xr), Some(xi)) = (
-        acc_re.get_mut(..n),
-        acc_im.get_mut(..n),
-        h_re.get(..n),
-        h_im.get(..n),
-        x_re.get(..n),
-        x_im.get(..n),
-    ) else {
+    cmac_add_split_many(acc_re, acc_im, &[(h_re, h_im, x_re, x_im)]);
+}
+
+/// K=2 partition-unrolled split (SoA) complex multiply-accumulate.
+#[inline]
+pub fn cmac_add_split_2(
+    acc_re: &mut [f32],
+    acc_im: &mut [f32],
+    h_re: [&[f32]; 2],
+    h_im: [&[f32]; 2],
+    x_re: [&[f32]; 2],
+    x_im: [&[f32]; 2],
+) {
+    cmac_add_split_many(
+        acc_re,
+        acc_im,
+        &[
+            (h_re[0], h_im[0], x_re[0], x_im[0]),
+            (h_re[1], h_im[1], x_re[1], x_im[1]),
+        ],
+    );
+}
+
+/// K=4 partition-unrolled split (SoA) complex multiply-accumulate.
+#[inline]
+pub fn cmac_add_split_4(
+    acc_re: &mut [f32],
+    acc_im: &mut [f32],
+    h_re: [&[f32]; 4],
+    h_im: [&[f32]; 4],
+    x_re: [&[f32]; 4],
+    x_im: [&[f32]; 4],
+) {
+    cmac_add_split_many(
+        acc_re,
+        acc_im,
+        &[
+            (h_re[0], h_im[0], x_re[0], x_im[0]),
+            (h_re[1], h_im[1], x_re[1], x_im[1]),
+            (h_re[2], h_im[2], x_re[2], x_im[2]),
+            (h_re[3], h_im[3], x_re[3], x_im[3]),
+        ],
+    );
+}
+
+/// Multi-partition split (SoA) complex multiply-accumulate:
+/// keeps `acc_re` and `acc_im` live in SIMD registers across all partitions in
+/// `pairs` (`(h_re, h_im, x_re, x_im)`), paying one dispatch and one accumulator
+/// load/store per bin vector.
+#[inline]
+pub fn cmac_add_split_many(acc_re: &mut [f32], acc_im: &mut [f32], pairs: &[SplitCmacPair<'_>]) {
+    if pairs.is_empty() {
+        return;
+    }
+    let mut n = acc_re.len().min(acc_im.len());
+    for &(hr, hi, xr, xi) in pairs {
+        n = n.min(hr.len()).min(hi.len()).min(xr.len()).min(xi.len());
+    }
+    if n == 0 {
+        return;
+    }
+    let (Some(ar), Some(ai)) = (acc_re.get_mut(..n), acc_im.get_mut(..n)) else {
         return;
     };
     #[cfg(target_arch = "x86_64")]
-    if detect_tier() >= 2 {
-        // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
-        unsafe { cmac_add_split_avx2(ar, ai, hr, hi, xr, xi) };
+    {
+        if has_avx512_512b() {
+            // SAFETY: `has_avx512_512b()` verified avx512f+vl+dq+bw+avx2+fma at runtime.
+            unsafe { cmac_add_split_many_avx512(ar, ai, pairs) };
+            return;
+        }
+        if detect_tier() >= 2 {
+            // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
+            unsafe { cmac_add_split_many_avx2(ar, ai, pairs) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { cmac_add_split_many_neon(ar, ai, pairs) };
         return;
     }
-    cmac_add_split_scalar(ar, ai, hr, hi, xr, xi);
+    #[cfg(not(target_arch = "aarch64"))]
+    cmac_add_split_many_scalar(ar, ai, pairs);
 }
 
 #[inline(always)]
-fn cmac_add_split_scalar(
-    acc_re: &mut [f32],
-    acc_im: &mut [f32],
-    h_re: &[f32],
-    h_im: &[f32],
-    x_re: &[f32],
-    x_im: &[f32],
-) {
-    for ((ar, ai), ((&hr, &hi), (&xr, &xi))) in acc_re.iter_mut().zip(acc_im.iter_mut()).zip(
-        h_re.iter()
-            .zip(h_im.iter())
-            .zip(x_re.iter().zip(x_im.iter())),
-    ) {
-        *ar = ar.algebraic_add(hr.algebraic_mul(xr).algebraic_sub(hi.algebraic_mul(xi)));
-        *ai = ai.algebraic_add(hr.algebraic_mul(xi).algebraic_add(hi.algebraic_mul(xr)));
+fn cmac_add_split_many_scalar(acc_re: &mut [f32], acc_im: &mut [f32], pairs: &[SplitCmacPair<'_>]) {
+    for i in 0..acc_re.len() {
+        let (mut ar, mut ai) = (acc_re[i], acc_im[i]);
+        for &(hr_s, hi_s, xr_s, xi_s) in pairs {
+            let (hr, hi, xr, xi) = (hr_s[i], hi_s[i], xr_s[i], xi_s[i]);
+            ar = ar.algebraic_add(hr.algebraic_mul(xr).algebraic_sub(hi.algebraic_mul(xi)));
+            ai = ai.algebraic_add(hr.algebraic_mul(xi).algebraic_add(hi.algebraic_mul(xr)));
+        }
+        acc_re[i] = ar;
+        acc_im[i] = ai;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx2,fma")]
+fn cmac_add_split_many_avx512(acc_re: &mut [f32], acc_im: &mut [f32], pairs: &[SplitCmacPair<'_>]) {
+    use std::arch::x86_64::{__m512, _mm512_fmadd_ps, _mm512_fnmadd_ps};
+    let n = acc_re.len();
+    let chunks32 = n / 32;
+    let (ar_c, _) = acc_re.as_chunks_mut::<16>();
+    let (ai_c, _) = acc_im.as_chunks_mut::<16>();
+    for b in 0..chunks32 {
+        let (i0, i1) = (2 * b, 2 * b + 1);
+        let mut var0: __m512 = unsafe { std::mem::transmute(ar_c[i0]) };
+        let mut vai0: __m512 = unsafe { std::mem::transmute(ai_c[i0]) };
+        let mut var1: __m512 = unsafe { std::mem::transmute(ar_c[i1]) };
+        let mut vai1: __m512 = unsafe { std::mem::transmute(ai_c[i1]) };
+        for &(hr_s, hi_s, xr_s, xi_s) in pairs {
+            let (hr_c, hi_c) = (hr_s.as_chunks::<16>().0, hi_s.as_chunks::<16>().0);
+            let (xr_c, xi_c) = (xr_s.as_chunks::<16>().0, xi_s.as_chunks::<16>().0);
+            let vhr0: __m512 = unsafe { std::mem::transmute(hr_c[i0]) };
+            let vhi0: __m512 = unsafe { std::mem::transmute(hi_c[i0]) };
+            let vxr0: __m512 = unsafe { std::mem::transmute(xr_c[i0]) };
+            let vxi0: __m512 = unsafe { std::mem::transmute(xi_c[i0]) };
+            let vhr1: __m512 = unsafe { std::mem::transmute(hr_c[i1]) };
+            let vhi1: __m512 = unsafe { std::mem::transmute(hi_c[i1]) };
+            let vxr1: __m512 = unsafe { std::mem::transmute(xr_c[i1]) };
+            let vxi1: __m512 = unsafe { std::mem::transmute(xi_c[i1]) };
+            var0 = _mm512_fmadd_ps(vhr0, vxr0, var0);
+            vai0 = _mm512_fmadd_ps(vhr0, vxi0, vai0);
+            var1 = _mm512_fmadd_ps(vhr1, vxr1, var1);
+            vai1 = _mm512_fmadd_ps(vhr1, vxi1, vai1);
+            var0 = _mm512_fnmadd_ps(vhi0, vxi0, var0);
+            vai0 = _mm512_fmadd_ps(vhi0, vxr0, vai0);
+            var1 = _mm512_fnmadd_ps(vhi1, vxi1, var1);
+            vai1 = _mm512_fmadd_ps(vhi1, vxr1, vai1);
+        }
+        ar_c[i0] = unsafe { std::mem::transmute::<__m512, [f32; 16]>(var0) };
+        ai_c[i0] = unsafe { std::mem::transmute::<__m512, [f32; 16]>(vai0) };
+        ar_c[i1] = unsafe { std::mem::transmute::<__m512, [f32; 16]>(var1) };
+        ai_c[i1] = unsafe { std::mem::transmute::<__m512, [f32; 16]>(vai1) };
+    }
+    let mut done = chunks32 * 32;
+    if done + 16 <= n {
+        let i = chunks32 * 2;
+        let mut var: __m512 = unsafe { std::mem::transmute(ar_c[i]) };
+        let mut vai: __m512 = unsafe { std::mem::transmute(ai_c[i]) };
+        for &(hr_s, hi_s, xr_s, xi_s) in pairs {
+            let vhr: __m512 = unsafe { std::mem::transmute(hr_s.as_chunks::<16>().0[i]) };
+            let vhi: __m512 = unsafe { std::mem::transmute(hi_s.as_chunks::<16>().0[i]) };
+            let vxr: __m512 = unsafe { std::mem::transmute(xr_s.as_chunks::<16>().0[i]) };
+            let vxi: __m512 = unsafe { std::mem::transmute(xi_s.as_chunks::<16>().0[i]) };
+            var = _mm512_fnmadd_ps(vhi, vxi, _mm512_fmadd_ps(vhr, vxr, var));
+            vai = _mm512_fmadd_ps(vhi, vxr, _mm512_fmadd_ps(vhr, vxi, vai));
+        }
+        ar_c[i] = unsafe { std::mem::transmute::<__m512, [f32; 16]>(var) };
+        ai_c[i] = unsafe { std::mem::transmute::<__m512, [f32; 16]>(vai) };
+        done += 16;
+    }
+    for i in done..n {
+        let (mut ar, mut ai) = (acc_re[i], acc_im[i]);
+        for &(hr_s, hi_s, xr_s, xi_s) in pairs {
+            let (hr, hi, xr, xi) = (hr_s[i], hi_s[i], xr_s[i], xi_s[i]);
+            ar = ar.algebraic_add(hr.algebraic_mul(xr).algebraic_sub(hi.algebraic_mul(xi)));
+            ai = ai.algebraic_add(hr.algebraic_mul(xi).algebraic_add(hi.algebraic_mul(xr)));
+        }
+        acc_re[i] = ar;
+        acc_im[i] = ai;
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-fn cmac_add_split_avx2(
-    acc_re: &mut [f32],
-    acc_im: &mut [f32],
+fn cmac_add_split_many_avx2(acc_re: &mut [f32], acc_im: &mut [f32], pairs: &[SplitCmacPair<'_>]) {
+    use std::arch::x86_64::{__m256, _mm256_fmadd_ps, _mm256_fnmadd_ps};
+    let n = acc_re.len();
+    let chunks16 = n / 16;
+    let (ar_c, _) = acc_re.as_chunks_mut::<8>();
+    let (ai_c, _) = acc_im.as_chunks_mut::<8>();
+    for b in 0..chunks16 {
+        let (i0, i1) = (2 * b, 2 * b + 1);
+        let mut var0: __m256 = unsafe { std::mem::transmute(ar_c[i0]) };
+        let mut vai0: __m256 = unsafe { std::mem::transmute(ai_c[i0]) };
+        let mut var1: __m256 = unsafe { std::mem::transmute(ar_c[i1]) };
+        let mut vai1: __m256 = unsafe { std::mem::transmute(ai_c[i1]) };
+        for &(hr_s, hi_s, xr_s, xi_s) in pairs {
+            let (hr_c, hi_c) = (hr_s.as_chunks::<8>().0, hi_s.as_chunks::<8>().0);
+            let (xr_c, xi_c) = (xr_s.as_chunks::<8>().0, xi_s.as_chunks::<8>().0);
+            let vhr0: __m256 = unsafe { std::mem::transmute(hr_c[i0]) };
+            let vhi0: __m256 = unsafe { std::mem::transmute(hi_c[i0]) };
+            let vxr0: __m256 = unsafe { std::mem::transmute(xr_c[i0]) };
+            let vxi0: __m256 = unsafe { std::mem::transmute(xi_c[i0]) };
+            let vhr1: __m256 = unsafe { std::mem::transmute(hr_c[i1]) };
+            let vhi1: __m256 = unsafe { std::mem::transmute(hi_c[i1]) };
+            let vxr1: __m256 = unsafe { std::mem::transmute(xr_c[i1]) };
+            let vxi1: __m256 = unsafe { std::mem::transmute(xi_c[i1]) };
+            var0 = _mm256_fmadd_ps(vhr0, vxr0, var0);
+            vai0 = _mm256_fmadd_ps(vhr0, vxi0, vai0);
+            var1 = _mm256_fmadd_ps(vhr1, vxr1, var1);
+            vai1 = _mm256_fmadd_ps(vhr1, vxi1, vai1);
+            var0 = _mm256_fnmadd_ps(vhi0, vxi0, var0);
+            vai0 = _mm256_fmadd_ps(vhi0, vxr0, vai0);
+            var1 = _mm256_fnmadd_ps(vhi1, vxi1, var1);
+            vai1 = _mm256_fmadd_ps(vhi1, vxr1, vai1);
+        }
+        ar_c[i0] = unsafe { std::mem::transmute::<__m256, [f32; 8]>(var0) };
+        ai_c[i0] = unsafe { std::mem::transmute::<__m256, [f32; 8]>(vai0) };
+        ar_c[i1] = unsafe { std::mem::transmute::<__m256, [f32; 8]>(var1) };
+        ai_c[i1] = unsafe { std::mem::transmute::<__m256, [f32; 8]>(vai1) };
+    }
+    let mut done = chunks16 * 16;
+    if done + 8 <= n {
+        let i = chunks16 * 2;
+        let mut var: __m256 = unsafe { std::mem::transmute(ar_c[i]) };
+        let mut vai: __m256 = unsafe { std::mem::transmute(ai_c[i]) };
+        for &(hr_s, hi_s, xr_s, xi_s) in pairs {
+            let vhr: __m256 = unsafe { std::mem::transmute(hr_s.as_chunks::<8>().0[i]) };
+            let vhi: __m256 = unsafe { std::mem::transmute(hi_s.as_chunks::<8>().0[i]) };
+            let vxr: __m256 = unsafe { std::mem::transmute(xr_s.as_chunks::<8>().0[i]) };
+            let vxi: __m256 = unsafe { std::mem::transmute(xi_s.as_chunks::<8>().0[i]) };
+            var = _mm256_fnmadd_ps(vhi, vxi, _mm256_fmadd_ps(vhr, vxr, var));
+            vai = _mm256_fmadd_ps(vhi, vxr, _mm256_fmadd_ps(vhr, vxi, vai));
+        }
+        ar_c[i] = unsafe { std::mem::transmute::<__m256, [f32; 8]>(var) };
+        ai_c[i] = unsafe { std::mem::transmute::<__m256, [f32; 8]>(vai) };
+        done += 8;
+    }
+    for i in done..n {
+        let (mut ar, mut ai) = (acc_re[i], acc_im[i]);
+        for &(hr_s, hi_s, xr_s, xi_s) in pairs {
+            let (hr, hi, xr, xi) = (hr_s[i], hi_s[i], xr_s[i], xi_s[i]);
+            ar = ar.algebraic_add(hr.algebraic_mul(xr).algebraic_sub(hi.algebraic_mul(xi)));
+            ai = ai.algebraic_add(hr.algebraic_mul(xi).algebraic_add(hi.algebraic_mul(xr)));
+        }
+        acc_re[i] = ar;
+        acc_im[i] = ai;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+fn cmac_add_split_many_neon(acc_re: &mut [f32], acc_im: &mut [f32], pairs: &[SplitCmacPair<'_>]) {
+    use std::arch::aarch64::{float32x4_t, vfmaq_f32, vfmsq_f32};
+    let n = acc_re.len();
+    let chunks4 = n / 4;
+    let (ar_c, _) = acc_re.as_chunks_mut::<4>();
+    let (ai_c, _) = acc_im.as_chunks_mut::<4>();
+    for i in 0..chunks4 {
+        let mut var: float32x4_t = unsafe { std::mem::transmute(ar_c[i]) };
+        let mut vai: float32x4_t = unsafe { std::mem::transmute(ai_c[i]) };
+        for &(hr_s, hi_s, xr_s, xi_s) in pairs {
+            let vhr: float32x4_t = unsafe { std::mem::transmute(hr_s.as_chunks::<4>().0[i]) };
+            let vhi: float32x4_t = unsafe { std::mem::transmute(hi_s.as_chunks::<4>().0[i]) };
+            let vxr: float32x4_t = unsafe { std::mem::transmute(xr_s.as_chunks::<4>().0[i]) };
+            let vxi: float32x4_t = unsafe { std::mem::transmute(xi_s.as_chunks::<4>().0[i]) };
+            var = vfmsq_f32(vfmaq_f32(var, vhr, vxr), vhi, vxi);
+            vai = vfmaq_f32(vfmaq_f32(vai, vhr, vxi), vhi, vxr);
+        }
+        ar_c[i] = unsafe { std::mem::transmute::<float32x4_t, [f32; 4]>(var) };
+        ai_c[i] = unsafe { std::mem::transmute::<float32x4_t, [f32; 4]>(vai) };
+    }
+    for i in (chunks4 * 4)..n {
+        let (mut ar, mut ai) = (acc_re[i], acc_im[i]);
+        for &(hr_s, hi_s, xr_s, xi_s) in pairs {
+            let (hr, hi, xr, xi) = (hr_s[i], hi_s[i], xr_s[i], xi_s[i]);
+            ar = ar.algebraic_add(hr.algebraic_mul(xr).algebraic_sub(hi.algebraic_mul(xi)));
+            ai = ai.algebraic_add(hr.algebraic_mul(xi).algebraic_add(hi.algebraic_mul(xr)));
+        }
+        acc_re[i] = ar;
+        acc_im[i] = ai;
+    }
+}
+
+/// Stereo shared-IR split (SoA) CMAC for 1 partition.
+#[inline]
+pub fn cmac_add_split_dual(
+    al_re: &mut [f32],
+    al_im: &mut [f32],
+    ar_re: &mut [f32],
+    ar_im: &mut [f32],
     h_re: &[f32],
     h_im: &[f32],
-    x_re: &[f32],
-    x_im: &[f32],
+    xl_re: &[f32],
+    xl_im: &[f32],
+    xr_re: &[f32],
+    xr_im: &[f32],
+) {
+    cmac_add_split_dual_many(
+        al_re,
+        al_im,
+        ar_re,
+        ar_im,
+        &[(h_re, h_im, xl_re, xl_im, xr_re, xr_im)],
+    );
+}
+
+/// K=4 partition-unrolled stereo shared-IR split (SoA) CMAC.
+#[inline]
+pub fn cmac_add_split_dual_4(
+    al_re: &mut [f32],
+    al_im: &mut [f32],
+    ar_re: &mut [f32],
+    ar_im: &mut [f32],
+    h_re: [&[f32]; 4],
+    h_im: [&[f32]; 4],
+    xl_re: [&[f32]; 4],
+    xl_im: [&[f32]; 4],
+    xr_re: [&[f32]; 4],
+    xr_im: [&[f32]; 4],
+) {
+    cmac_add_split_dual_many(
+        al_re,
+        al_im,
+        ar_re,
+        ar_im,
+        &[
+            (h_re[0], h_im[0], xl_re[0], xl_im[0], xr_re[0], xr_im[0]),
+            (h_re[1], h_im[1], xl_re[1], xl_im[1], xr_re[1], xr_im[1]),
+            (h_re[2], h_im[2], xl_re[2], xl_im[2], xr_re[2], xr_im[2]),
+            (h_re[3], h_im[3], xl_re[3], xl_im[3], xr_re[3], xr_im[3]),
+        ],
+    );
+}
+
+/// Multi-partition stereo shared-IR split (SoA) CMAC:
+/// keeps both L and R accumulators live in SIMD registers across all partitions
+/// while loading shared `h` only once per partition.
+#[inline]
+pub fn cmac_add_split_dual_many(
+    al_re: &mut [f32],
+    al_im: &mut [f32],
+    ar_re: &mut [f32],
+    ar_im: &mut [f32],
+    triples: &[SplitCmacDual<'_>],
+) {
+    if triples.is_empty() {
+        return;
+    }
+    let mut n = al_re
+        .len()
+        .min(al_im.len())
+        .min(ar_re.len())
+        .min(ar_im.len());
+    for &(hr, hi, xlr, xli, xrr, xri) in triples {
+        n = n
+            .min(hr.len())
+            .min(hi.len())
+            .min(xlr.len())
+            .min(xli.len())
+            .min(xrr.len())
+            .min(xri.len());
+    }
+    if n == 0 {
+        return;
+    }
+    let (Some(alr), Some(ali), Some(arr), Some(ari)) = (
+        al_re.get_mut(..n),
+        al_im.get_mut(..n),
+        ar_re.get_mut(..n),
+        ar_im.get_mut(..n),
+    ) else {
+        return;
+    };
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512_512b() {
+            // SAFETY: `has_avx512_512b()` verified avx512f+vl+dq+bw+avx2+fma at runtime.
+            unsafe { cmac_add_split_dual_many_avx512(alr, ali, arr, ari, triples) };
+            return;
+        }
+        if detect_tier() >= 2 {
+            // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
+            unsafe { cmac_add_split_dual_many_avx2(alr, ali, arr, ari, triples) };
+            return;
+        }
+    }
+    cmac_add_split_dual_many_scalar(alr, ali, arr, ari, triples);
+}
+
+#[inline(always)]
+fn cmac_add_split_dual_many_scalar(
+    al_re: &mut [f32],
+    al_im: &mut [f32],
+    ar_re: &mut [f32],
+    ar_im: &mut [f32],
+    triples: &[SplitCmacDual<'_>],
+) {
+    for i in 0..al_re.len() {
+        let (mut alr, mut ali, mut arr, mut ari) = (al_re[i], al_im[i], ar_re[i], ar_im[i]);
+        for &(hr_s, hi_s, xlr_s, xli_s, xrr_s, xri_s) in triples {
+            let (hr, hi) = (hr_s[i], hi_s[i]);
+            let (xlr, xli, xrr, xri) = (xlr_s[i], xli_s[i], xrr_s[i], xri_s[i]);
+            alr = alr.algebraic_add(hr.algebraic_mul(xlr).algebraic_sub(hi.algebraic_mul(xli)));
+            ali = ali.algebraic_add(hr.algebraic_mul(xli).algebraic_add(hi.algebraic_mul(xlr)));
+            arr = arr.algebraic_add(hr.algebraic_mul(xrr).algebraic_sub(hi.algebraic_mul(xri)));
+            ari = ari.algebraic_add(hr.algebraic_mul(xri).algebraic_add(hi.algebraic_mul(xrr)));
+        }
+        al_re[i] = alr;
+        al_im[i] = ali;
+        ar_re[i] = arr;
+        ar_im[i] = ari;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx2,fma")]
+fn cmac_add_split_dual_many_avx512(
+    al_re: &mut [f32],
+    al_im: &mut [f32],
+    ar_re: &mut [f32],
+    ar_im: &mut [f32],
+    triples: &[SplitCmacDual<'_>],
+) {
+    use std::arch::x86_64::{__m512, _mm512_fmadd_ps, _mm512_fnmadd_ps};
+    let n = al_re.len();
+    let chunks16 = n / 16;
+    let (alr_c, _) = al_re.as_chunks_mut::<16>();
+    let (ali_c, _) = al_im.as_chunks_mut::<16>();
+    let (arr_c, _) = ar_re.as_chunks_mut::<16>();
+    let (ari_c, _) = ar_im.as_chunks_mut::<16>();
+    for i in 0..chunks16 {
+        let mut valr: __m512 = unsafe { std::mem::transmute(alr_c[i]) };
+        let mut vali: __m512 = unsafe { std::mem::transmute(ali_c[i]) };
+        let mut varr: __m512 = unsafe { std::mem::transmute(arr_c[i]) };
+        let mut vari: __m512 = unsafe { std::mem::transmute(ari_c[i]) };
+        for &(hr_s, hi_s, xlr_s, xli_s, xrr_s, xri_s) in triples {
+            let vhr: __m512 = unsafe { std::mem::transmute(hr_s.as_chunks::<16>().0[i]) };
+            let vhi: __m512 = unsafe { std::mem::transmute(hi_s.as_chunks::<16>().0[i]) };
+            let vxlr: __m512 = unsafe { std::mem::transmute(xlr_s.as_chunks::<16>().0[i]) };
+            let vxli: __m512 = unsafe { std::mem::transmute(xli_s.as_chunks::<16>().0[i]) };
+            let vxrr: __m512 = unsafe { std::mem::transmute(xrr_s.as_chunks::<16>().0[i]) };
+            let vxri: __m512 = unsafe { std::mem::transmute(xri_s.as_chunks::<16>().0[i]) };
+            valr = _mm512_fmadd_ps(vhr, vxlr, valr);
+            vali = _mm512_fmadd_ps(vhr, vxli, vali);
+            varr = _mm512_fmadd_ps(vhr, vxrr, varr);
+            vari = _mm512_fmadd_ps(vhr, vxri, vari);
+            valr = _mm512_fnmadd_ps(vhi, vxli, valr);
+            vali = _mm512_fmadd_ps(vhi, vxlr, vali);
+            varr = _mm512_fnmadd_ps(vhi, vxri, varr);
+            vari = _mm512_fmadd_ps(vhi, vxrr, vari);
+        }
+        alr_c[i] = unsafe { std::mem::transmute::<__m512, [f32; 16]>(valr) };
+        ali_c[i] = unsafe { std::mem::transmute::<__m512, [f32; 16]>(vali) };
+        arr_c[i] = unsafe { std::mem::transmute::<__m512, [f32; 16]>(varr) };
+        ari_c[i] = unsafe { std::mem::transmute::<__m512, [f32; 16]>(vari) };
+    }
+    for i in (chunks16 * 16)..n {
+        let (mut alr, mut ali, mut arr, mut ari) = (al_re[i], al_im[i], ar_re[i], ar_im[i]);
+        for &(hr_s, hi_s, xlr_s, xli_s, xrr_s, xri_s) in triples {
+            let (hr, hi) = (hr_s[i], hi_s[i]);
+            let (xlr, xli, xrr, xri) = (xlr_s[i], xli_s[i], xrr_s[i], xri_s[i]);
+            alr = alr.algebraic_add(hr.algebraic_mul(xlr).algebraic_sub(hi.algebraic_mul(xli)));
+            ali = ali.algebraic_add(hr.algebraic_mul(xli).algebraic_add(hi.algebraic_mul(xlr)));
+            arr = arr.algebraic_add(hr.algebraic_mul(xrr).algebraic_sub(hi.algebraic_mul(xri)));
+            ari = ari.algebraic_add(hr.algebraic_mul(xri).algebraic_add(hi.algebraic_mul(xrr)));
+        }
+        al_re[i] = alr;
+        al_im[i] = ali;
+        ar_re[i] = arr;
+        ar_im[i] = ari;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn cmac_add_split_dual_many_avx2(
+    al_re: &mut [f32],
+    al_im: &mut [f32],
+    ar_re: &mut [f32],
+    ar_im: &mut [f32],
+    triples: &[SplitCmacDual<'_>],
 ) {
     use std::arch::x86_64::{__m256, _mm256_fmadd_ps, _mm256_fnmadd_ps};
-    let (ar_c, ar_r) = acc_re.as_chunks_mut::<8>();
-    let (ai_c, ai_r) = acc_im.as_chunks_mut::<8>();
-    let (hr_c, hr_r) = h_re.as_chunks::<8>();
-    let (hi_c, hi_r) = h_im.as_chunks::<8>();
-    let (xr_c, xr_r) = x_re.as_chunks::<8>();
-    let (xi_c, xi_r) = x_im.as_chunks::<8>();
-
-    let (ar_p, ar_o) = ar_c.as_chunks_mut::<2>();
-    let (ai_p, ai_o) = ai_c.as_chunks_mut::<2>();
-    let (hr_p, hr_o) = hr_c.as_chunks::<2>();
-    let (hi_p, hi_o) = hi_c.as_chunks::<2>();
-    let (xr_p, xr_o) = xr_c.as_chunks::<2>();
-    let (xi_p, xi_o) = xi_c.as_chunks::<2>();
-    for ((ar, ai), ((hr, hi), (xr, xi))) in ar_p.iter_mut().zip(ai_p.iter_mut()).zip(
-        hr_p.iter()
-            .zip(hi_p.iter())
-            .zip(xr_p.iter().zip(xi_p.iter())),
-    ) {
-        // SAFETY: `[f32; 8]` and `__m256` have identical 32-byte layout.
-        let var0: __m256 = unsafe { std::mem::transmute(ar[0]) };
-        let vai0: __m256 = unsafe { std::mem::transmute(ai[0]) };
-        let vhr0: __m256 = unsafe { std::mem::transmute(hr[0]) };
-        let vhi0: __m256 = unsafe { std::mem::transmute(hi[0]) };
-        let vxr0: __m256 = unsafe { std::mem::transmute(xr[0]) };
-        let vxi0: __m256 = unsafe { std::mem::transmute(xi[0]) };
-
-        let var1: __m256 = unsafe { std::mem::transmute(ar[1]) };
-        let vai1: __m256 = unsafe { std::mem::transmute(ai[1]) };
-        let vhr1: __m256 = unsafe { std::mem::transmute(hr[1]) };
-        let vhi1: __m256 = unsafe { std::mem::transmute(hi[1]) };
-        let vxr1: __m256 = unsafe { std::mem::transmute(xr[1]) };
-        let vxi1: __m256 = unsafe { std::mem::transmute(xi[1]) };
-
-        let or0 = _mm256_fnmadd_ps(vhi0, vxi0, _mm256_fmadd_ps(vhr0, vxr0, var0));
-        let oi0 = _mm256_fmadd_ps(vhi0, vxr0, _mm256_fmadd_ps(vhr0, vxi0, vai0));
-        let or1 = _mm256_fnmadd_ps(vhi1, vxi1, _mm256_fmadd_ps(vhr1, vxr1, var1));
-        let oi1 = _mm256_fmadd_ps(vhi1, vxr1, _mm256_fmadd_ps(vhr1, vxi1, vai1));
-
-        ar[0] = unsafe { std::mem::transmute::<__m256, [f32; 8]>(or0) };
-        ai[0] = unsafe { std::mem::transmute::<__m256, [f32; 8]>(oi0) };
-        ar[1] = unsafe { std::mem::transmute::<__m256, [f32; 8]>(or1) };
-        ai[1] = unsafe { std::mem::transmute::<__m256, [f32; 8]>(oi1) };
+    let n = al_re.len();
+    let chunks8 = n / 8;
+    let (alr_c, _) = al_re.as_chunks_mut::<8>();
+    let (ali_c, _) = al_im.as_chunks_mut::<8>();
+    let (arr_c, _) = ar_re.as_chunks_mut::<8>();
+    let (ari_c, _) = ar_im.as_chunks_mut::<8>();
+    for i in 0..chunks8 {
+        let mut valr: __m256 = unsafe { std::mem::transmute(alr_c[i]) };
+        let mut vali: __m256 = unsafe { std::mem::transmute(ali_c[i]) };
+        let mut varr: __m256 = unsafe { std::mem::transmute(arr_c[i]) };
+        let mut vari: __m256 = unsafe { std::mem::transmute(ari_c[i]) };
+        for &(hr_s, hi_s, xlr_s, xli_s, xrr_s, xri_s) in triples {
+            let vhr: __m256 = unsafe { std::mem::transmute(hr_s.as_chunks::<8>().0[i]) };
+            let vhi: __m256 = unsafe { std::mem::transmute(hi_s.as_chunks::<8>().0[i]) };
+            let vxlr: __m256 = unsafe { std::mem::transmute(xlr_s.as_chunks::<8>().0[i]) };
+            let vxli: __m256 = unsafe { std::mem::transmute(xli_s.as_chunks::<8>().0[i]) };
+            let vxrr: __m256 = unsafe { std::mem::transmute(xrr_s.as_chunks::<8>().0[i]) };
+            let vxri: __m256 = unsafe { std::mem::transmute(xri_s.as_chunks::<8>().0[i]) };
+            valr = _mm256_fmadd_ps(vhr, vxlr, valr);
+            vali = _mm256_fmadd_ps(vhr, vxli, vali);
+            varr = _mm256_fmadd_ps(vhr, vxrr, varr);
+            vari = _mm256_fmadd_ps(vhr, vxri, vari);
+            valr = _mm256_fnmadd_ps(vhi, vxli, valr);
+            vali = _mm256_fmadd_ps(vhi, vxlr, vali);
+            varr = _mm256_fnmadd_ps(vhi, vxri, varr);
+            vari = _mm256_fmadd_ps(vhi, vxrr, vari);
+        }
+        alr_c[i] = unsafe { std::mem::transmute::<__m256, [f32; 8]>(valr) };
+        ali_c[i] = unsafe { std::mem::transmute::<__m256, [f32; 8]>(vali) };
+        arr_c[i] = unsafe { std::mem::transmute::<__m256, [f32; 8]>(varr) };
+        ari_c[i] = unsafe { std::mem::transmute::<__m256, [f32; 8]>(vari) };
     }
-    for ((ar, ai), ((hr, hi), (xr, xi))) in ar_o.iter_mut().zip(ai_o.iter_mut()).zip(
-        hr_o.iter()
-            .zip(hi_o.iter())
-            .zip(xr_o.iter().zip(xi_o.iter())),
-    ) {
-        // SAFETY: `[f32; 8]` and `__m256` have identical 32-byte layout.
-        let var: __m256 = unsafe { std::mem::transmute(*ar) };
-        let vai: __m256 = unsafe { std::mem::transmute(*ai) };
-        let vhr: __m256 = unsafe { std::mem::transmute(*hr) };
-        let vhi: __m256 = unsafe { std::mem::transmute(*hi) };
-        let vxr: __m256 = unsafe { std::mem::transmute(*xr) };
-        let vxi: __m256 = unsafe { std::mem::transmute(*xi) };
-        let out_r = _mm256_fnmadd_ps(vhi, vxi, _mm256_fmadd_ps(vhr, vxr, var));
-        let out_i = _mm256_fmadd_ps(vhi, vxr, _mm256_fmadd_ps(vhr, vxi, vai));
-        *ar = unsafe { std::mem::transmute::<__m256, [f32; 8]>(out_r) };
-        *ai = unsafe { std::mem::transmute::<__m256, [f32; 8]>(out_i) };
+    for i in (chunks8 * 8)..n {
+        let (mut alr, mut ali, mut arr, mut ari) = (al_re[i], al_im[i], ar_re[i], ar_im[i]);
+        for &(hr_s, hi_s, xlr_s, xli_s, xrr_s, xri_s) in triples {
+            let (hr, hi) = (hr_s[i], hi_s[i]);
+            let (xlr, xli, xrr, xri) = (xlr_s[i], xli_s[i], xrr_s[i], xri_s[i]);
+            alr = alr.algebraic_add(hr.algebraic_mul(xlr).algebraic_sub(hi.algebraic_mul(xli)));
+            ali = ali.algebraic_add(hr.algebraic_mul(xli).algebraic_add(hi.algebraic_mul(xlr)));
+            arr = arr.algebraic_add(hr.algebraic_mul(xrr).algebraic_sub(hi.algebraic_mul(xri)));
+            ari = ari.algebraic_add(hr.algebraic_mul(xri).algebraic_add(hi.algebraic_mul(xrr)));
+        }
+        al_re[i] = alr;
+        al_im[i] = ali;
+        ar_re[i] = arr;
+        ar_im[i] = ari;
     }
-    cmac_add_split_scalar(ar_r, ai_r, hr_r, hi_r, xr_r, xi_r);
 }
 
 /// 64-tap direct FIR over `out.len()` frames:
@@ -231,18 +706,71 @@ pub fn fir_head_block(line: &[f32], head: &[f32; 64], out: &mut [f32]) {
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    if detect_tier() >= 2 {
-        // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
-        unsafe { fir_head_block_avx2(line, head, out) };
+    {
+        if has_avx512_512b() {
+            // SAFETY: `has_avx512_512b()` verified avx512f+vl+dq+bw+avx2+fma at runtime.
+            unsafe { fir_head_avx512::<4>(line, head, out) };
+            return;
+        }
+        if detect_tier() >= 2 {
+            // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
+            unsafe { fir_head_block_avx2(line, head, out) };
+            return;
+        }
+    }
+    fir_head_scalar::<64>(line, head, out);
+}
+
+/// 128-tap direct FIR over `out.len()` frames:
+/// `out[k] = dot(&line[k..k + 128], head)`.
+#[inline]
+pub fn fir_head_128_block(line: &[f32], head: &[f32; 128], out: &mut [f32]) {
+    if out.is_empty() || line.len() < out.len().saturating_add(127) {
         return;
     }
-    fir_head_block_scalar(line, head, out);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512_512b() {
+            // SAFETY: `has_avx512_512b()` verified avx512f+vl+dq+bw+avx2+fma at runtime.
+            unsafe { fir_head_avx512::<8>(line, head, out) };
+            return;
+        }
+        if detect_tier() >= 2 {
+            // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
+            unsafe { fir_head_multi64_avx2::<2>(line, head, out) };
+            return;
+        }
+    }
+    fir_head_scalar::<128>(line, head, out);
+}
+
+/// 256-tap direct FIR over `out.len()` frames:
+/// `out[k] = dot(&line[k..k + 256], head)`.
+#[inline]
+pub fn fir_head_256_block(line: &[f32], head: &[f32; 256], out: &mut [f32]) {
+    if out.is_empty() || line.len() < out.len().saturating_add(255) {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512_512b() {
+            // SAFETY: `has_avx512_512b()` verified avx512f+vl+dq+bw+avx2+fma at runtime.
+            unsafe { fir_head_avx512::<16>(line, head, out) };
+            return;
+        }
+        if detect_tier() >= 2 {
+            // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
+            unsafe { fir_head_multi64_avx2::<4>(line, head, out) };
+            return;
+        }
+    }
+    fir_head_scalar::<256>(line, head, out);
 }
 
 #[inline(always)]
-fn fir_head_block_scalar(line: &[f32], head: &[f32; 64], out: &mut [f32]) {
+fn fir_head_scalar<const N: usize>(line: &[f32], head: &[f32; N], out: &mut [f32]) {
     let (h_chunks, _) = head.as_chunks::<16>();
-    for (o, win) in out.iter_mut().zip(line.windows(64)) {
+    for (o, win) in out.iter_mut().zip(line.windows(N)) {
         let (w_chunks, _) = win.as_chunks::<16>();
         let mut lanes = [0.0f32; 16];
         for (x, y) in w_chunks.iter().zip(h_chunks.iter()) {
@@ -255,6 +783,95 @@ fn fir_head_block_scalar(line: &[f32], head: &[f32; 64], out: &mut [f32]) {
             s = s.algebraic_add(v);
         }
         *o = s;
+    }
+}
+
+#[cfg(test)]
+#[inline(always)]
+fn fir_head_block_scalar(line: &[f32], head: &[f32; 64], out: &mut [f32]) {
+    fir_head_scalar::<64>(line, head, out);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx2,fma")]
+fn fir_head_avx512<const VECS: usize>(line: &[f32], head: &[f32], out: &mut [f32]) {
+    use std::arch::x86_64::{
+        __m512, _mm_add_ps, _mm_movehl_ps, _mm_movelh_ps, _mm_storeu_ps, _mm_unpackhi_ps,
+        _mm_unpacklo_ps, _mm256_add_ps, _mm256_castps256_ps128, _mm256_extractf128_ps,
+        _mm512_castps512_ps256, _mm512_extractf32x8_ps, _mm512_fmadd_ps, _mm512_loadu_ps,
+        _mm512_mul_ps, _mm512_reduce_add_ps,
+    };
+    let (h16, _) = head.as_chunks::<16>();
+    // Keep all `VECS * 16` taps live in ZMM registers across the entire block.
+    let h: [__m512; VECS] = std::array::from_fn(|t| unsafe { std::mem::transmute(h16[t]) });
+    let base = line.as_ptr();
+    let n = out.len();
+    let mut k = 0usize;
+    while k + 4 <= n {
+        unsafe {
+            let (p0, p1, p2, p3) = (
+                base.add(k),
+                base.add(k + 1),
+                base.add(k + 2),
+                base.add(k + 3),
+            );
+            let mut s0 = _mm512_mul_ps(_mm512_loadu_ps(p0), h[0]);
+            let mut s1 = _mm512_mul_ps(_mm512_loadu_ps(p1), h[0]);
+            let mut s2 = _mm512_mul_ps(_mm512_loadu_ps(p2), h[0]);
+            let mut s3 = _mm512_mul_ps(_mm512_loadu_ps(p3), h[0]);
+            for t in 1..VECS {
+                let (off, ht) = (t * 16, h[t]);
+                s0 = _mm512_fmadd_ps(_mm512_loadu_ps(p0.add(off)), ht, s0);
+                s1 = _mm512_fmadd_ps(_mm512_loadu_ps(p1.add(off)), ht, s1);
+                s2 = _mm512_fmadd_ps(_mm512_loadu_ps(p2.add(off)), ht, s2);
+                s3 = _mm512_fmadd_ps(_mm512_loadu_ps(p3.add(off)), ht, s3);
+            }
+            let y0 = _mm256_add_ps(_mm512_castps512_ps256(s0), _mm512_extractf32x8_ps::<1>(s0));
+            let y1 = _mm256_add_ps(_mm512_castps512_ps256(s1), _mm512_extractf32x8_ps::<1>(s1));
+            let y2 = _mm256_add_ps(_mm512_castps512_ps256(s2), _mm512_extractf32x8_ps::<1>(s2));
+            let y3 = _mm256_add_ps(_mm512_castps512_ps256(s3), _mm512_extractf32x8_ps::<1>(s3));
+            let x0 = _mm_add_ps(_mm256_castps256_ps128(y0), _mm256_extractf128_ps::<1>(y0));
+            let x1 = _mm_add_ps(_mm256_castps256_ps128(y1), _mm256_extractf128_ps::<1>(y1));
+            let x2 = _mm_add_ps(_mm256_castps256_ps128(y2), _mm256_extractf128_ps::<1>(y2));
+            let x3 = _mm_add_ps(_mm256_castps256_ps128(y3), _mm256_extractf128_ps::<1>(y3));
+            let u0 = _mm_add_ps(_mm_unpacklo_ps(x0, x1), _mm_unpackhi_ps(x0, x1));
+            let u1 = _mm_add_ps(_mm_unpacklo_ps(x2, x3), _mm_unpackhi_ps(x2, x3));
+            _mm_storeu_ps(
+                out.as_mut_ptr().add(k),
+                _mm_add_ps(_mm_movelh_ps(u0, u1), _mm_movehl_ps(u1, u0)),
+            );
+        }
+        k += 4;
+    }
+    while k < n {
+        unsafe {
+            let p = base.add(k);
+            let mut s = _mm512_mul_ps(_mm512_loadu_ps(p), h[0]);
+            for t in 1..VECS {
+                s = _mm512_fmadd_ps(_mm512_loadu_ps(p.add(t * 16)), h[t], s);
+            }
+            out[k] = _mm512_reduce_add_ps(s);
+        }
+        k += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn fir_head_multi64_avx2<const SEGS: usize>(line: &[f32], head: &[f32], out: &mut [f32]) {
+    let (h64, _) = head.as_chunks::<64>();
+    fir_head_block_avx2(line, &h64[0], out);
+    let mut tmp = [0.0f32; 128];
+    for seg in 1..SEGS {
+        let mut off = 0usize;
+        while off < out.len() {
+            let take = (out.len() - off).min(tmp.len());
+            fir_head_block_avx2(&line[off + seg * 64..], &h64[seg], &mut tmp[..take]);
+            for (o, &v) in out[off..off + take].iter_mut().zip(&tmp[..take]) {
+                *o += v;
+            }
+            off += take;
+        }
     }
 }
 
@@ -1145,5 +1762,237 @@ mod tests {
         fwht_inplace(&mut y);
         fwht_inplace(&mut y);
         assert_eq!(y, [8.0, 16.0, 24.0, 32.0, 40.0, 48.0, 56.0, 64.0]);
+    }
+
+    #[test]
+    fn cmac_split_avx512_avx2_scalar_match_f64_oracle() {
+        for n in [1usize, 7, 15, 16, 17, 31, 32, 33, 65, 129] {
+            let parts = 7usize;
+            let init_re: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.13).sin() * 0.5).collect();
+            let init_im: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.19).cos() * 0.5).collect();
+            let h_re: Vec<Vec<f32>> = (0..parts)
+                .map(|p| {
+                    (0..n)
+                        .map(|i| (((p * 31 + i) as f32) * 0.11).sin() * 0.25)
+                        .collect()
+                })
+                .collect();
+            let h_im: Vec<Vec<f32>> = (0..parts)
+                .map(|p| {
+                    (0..n)
+                        .map(|i| (((p * 17 + i) as f32) * 0.07).cos() * 0.25)
+                        .collect()
+                })
+                .collect();
+            let xl_re: Vec<Vec<f32>> = (0..parts)
+                .map(|p| {
+                    (0..n)
+                        .map(|i| (((p * 23 + i) as f32) * 0.09).cos() * 0.5)
+                        .collect()
+                })
+                .collect();
+            let xl_im: Vec<Vec<f32>> = (0..parts)
+                .map(|p| {
+                    (0..n)
+                        .map(|i| (((p * 29 + i) as f32) * 0.05).sin() * 0.5)
+                        .collect()
+                })
+                .collect();
+            let xr_re: Vec<Vec<f32>> = (0..parts)
+                .map(|p| {
+                    (0..n)
+                        .map(|i| (((p * 37 + i) as f32) * 0.12).sin() * 0.5)
+                        .collect()
+                })
+                .collect();
+            let xr_im: Vec<Vec<f32>> = (0..parts)
+                .map(|p| {
+                    (0..n)
+                        .map(|i| (((p * 41 + i) as f32) * 0.08).cos() * 0.5)
+                        .collect()
+                })
+                .collect();
+
+            // Independent f64 oracle across all 7 partitions (L and R).
+            let mut oracle_lr: Vec<f64> = init_re.iter().map(|&v| f64::from(v)).collect();
+            let mut oracle_li: Vec<f64> = init_im.iter().map(|&v| f64::from(v)).collect();
+            let mut oracle_rr: Vec<f64> = init_re.iter().map(|&v| f64::from(v)).collect();
+            let mut oracle_ri: Vec<f64> = init_im.iter().map(|&v| f64::from(v)).collect();
+            for p in 0..parts {
+                for i in 0..n {
+                    let (hr, hi) = (f64::from(h_re[p][i]), f64::from(h_im[p][i]));
+                    let (xlr, xli) = (f64::from(xl_re[p][i]), f64::from(xl_im[p][i]));
+                    let (xrr, xri) = (f64::from(xr_re[p][i]), f64::from(xr_im[p][i]));
+                    oracle_lr[i] += hr * xlr - hi * xli;
+                    oracle_li[i] += hr * xli + hi * xlr;
+                    oracle_rr[i] += hr * xrr - hi * xri;
+                    oracle_ri[i] += hr * xri + hi * xrr;
+                }
+            }
+
+            // Test dispatched `cmac_add_split_4` + `cmac_add_split_2` + `cmac_add_split`.
+            let (mut ar, mut ai) = (init_re.clone(), init_im.clone());
+            cmac_add_split_4(
+                &mut ar,
+                &mut ai,
+                [&h_re[0], &h_re[1], &h_re[2], &h_re[3]],
+                [&h_im[0], &h_im[1], &h_im[2], &h_im[3]],
+                [&xl_re[0], &xl_re[1], &xl_re[2], &xl_re[3]],
+                [&xl_im[0], &xl_im[1], &xl_im[2], &xl_im[3]],
+            );
+            cmac_add_split_2(
+                &mut ar,
+                &mut ai,
+                [&h_re[4], &h_re[5]],
+                [&h_im[4], &h_im[5]],
+                [&xl_re[4], &xl_re[5]],
+                [&xl_im[4], &xl_im[5]],
+            );
+            cmac_add_split(&mut ar, &mut ai, &h_re[6], &h_im[6], &xl_re[6], &xl_im[6]);
+            for i in 0..n {
+                assert!(
+                    (f64::from(ar[i]) - oracle_lr[i]).abs() < 1e-5,
+                    "n={n} i={i}"
+                );
+                assert!(
+                    (f64::from(ai[i]) - oracle_li[i]).abs() < 1e-5,
+                    "n={n} i={i}"
+                );
+            }
+
+            // Test dispatched `cmac_add_split_many`.
+            let pairs: Vec<SplitCmacPair<'_>> = (0..parts)
+                .map(|p| {
+                    (
+                        h_re[p].as_slice(),
+                        h_im[p].as_slice(),
+                        xl_re[p].as_slice(),
+                        xl_im[p].as_slice(),
+                    )
+                })
+                .collect();
+            let (mut mr, mut mi) = (init_re.clone(), init_im.clone());
+            cmac_add_split_many(&mut mr, &mut mi, &pairs);
+            for i in 0..n {
+                assert!((f64::from(mr[i]) - oracle_lr[i]).abs() < 1e-5);
+                assert!((f64::from(mi[i]) - oracle_li[i]).abs() < 1e-5);
+            }
+
+            // Test dispatched `cmac_add_split_dual_many` and `cmac_add_split_dual_4` + `cmac_add_split_dual`.
+            let triples: Vec<SplitCmacDual<'_>> = (0..parts)
+                .map(|p| {
+                    (
+                        h_re[p].as_slice(),
+                        h_im[p].as_slice(),
+                        xl_re[p].as_slice(),
+                        xl_im[p].as_slice(),
+                        xr_re[p].as_slice(),
+                        xr_im[p].as_slice(),
+                    )
+                })
+                .collect();
+            let (mut dlr, mut dli, mut drr, mut dri) = (
+                init_re.clone(),
+                init_im.clone(),
+                init_re.clone(),
+                init_im.clone(),
+            );
+            cmac_add_split_dual_many(&mut dlr, &mut dli, &mut drr, &mut dri, &triples);
+            for i in 0..n {
+                assert!((f64::from(dlr[i]) - oracle_lr[i]).abs() < 1e-5);
+                assert!((f64::from(dli[i]) - oracle_li[i]).abs() < 1e-5);
+                assert!((f64::from(drr[i]) - oracle_rr[i]).abs() < 1e-5);
+                assert!((f64::from(dri[i]) - oracle_ri[i]).abs() < 1e-5);
+            }
+
+            let (mut d4lr, mut d4li, mut d4rr, mut d4ri) = (
+                init_re.clone(),
+                init_im.clone(),
+                init_re.clone(),
+                init_im.clone(),
+            );
+            cmac_add_split_dual_4(
+                &mut d4lr,
+                &mut d4li,
+                &mut d4rr,
+                &mut d4ri,
+                [&h_re[0], &h_re[1], &h_re[2], &h_re[3]],
+                [&h_im[0], &h_im[1], &h_im[2], &h_im[3]],
+                [&xl_re[0], &xl_re[1], &xl_re[2], &xl_re[3]],
+                [&xl_im[0], &xl_im[1], &xl_im[2], &xl_im[3]],
+                [&xr_re[0], &xr_re[1], &xr_re[2], &xr_re[3]],
+                [&xr_im[0], &xr_im[1], &xr_im[2], &xr_im[3]],
+            );
+            for p in 4..parts {
+                cmac_add_split_dual(
+                    &mut d4lr, &mut d4li, &mut d4rr, &mut d4ri, &h_re[p], &h_im[p], &xl_re[p],
+                    &xl_im[p], &xr_re[p], &xr_im[p],
+                );
+            }
+            for i in 0..n {
+                assert!((f64::from(d4lr[i]) - oracle_lr[i]).abs() < 1e-5);
+                assert!((f64::from(d4li[i]) - oracle_li[i]).abs() < 1e-5);
+                assert!((f64::from(d4rr[i]) - oracle_rr[i]).abs() < 1e-5);
+                assert!((f64::from(d4ri[i]) - oracle_ri[i]).abs() < 1e-5);
+            }
+
+            // Explicit cross-ISA check on x86_64: AVX-512 == AVX2 == scalar.
+            #[cfg(target_arch = "x86_64")]
+            if has_avx512_512b() {
+                let (mut s_r, mut s_i) = (init_re.clone(), init_im.clone());
+                let (mut a2_r, mut a2_i) = (init_re.clone(), init_im.clone());
+                let (mut a5_r, mut a5_i) = (init_re.clone(), init_im.clone());
+                cmac_add_split_many_scalar(&mut s_r, &mut s_i, &pairs);
+                unsafe {
+                    cmac_add_split_many_avx2(&mut a2_r, &mut a2_i, &pairs);
+                    cmac_add_split_many_avx512(&mut a5_r, &mut a5_i, &pairs);
+                }
+                for i in 0..n {
+                    assert!((a5_r[i] - a2_r[i]).abs() < 1e-5);
+                    assert!((a5_i[i] - a2_i[i]).abs() < 1e-5);
+                    assert!((a5_r[i] - s_r[i]).abs() < 1e-5);
+                    assert!((a5_i[i] - s_i[i]).abs() < 1e-5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fir_head_64_128_256_match_f64_oracle() {
+        for out_len in [1usize, 3, 4, 7, 64, 128] {
+            let line: Vec<f32> = (0..(out_len + 256))
+                .map(|i| ((i as f32) * 0.21).cos() * 0.7)
+                .collect();
+
+            let h64: [f32; 64] = std::array::from_fn(|i| ((i as f32) * 0.17).sin() * 0.1);
+            let mut o64 = vec![0.0f32; out_len];
+            fir_head_block(&line, &h64, &mut o64);
+            for k in 0..out_len {
+                let ref64: f64 = (0..64)
+                    .map(|j| f64::from(line[k + j]) * f64::from(h64[j]))
+                    .sum();
+                assert!((f64::from(o64[k]) - ref64).abs() < 1e-5);
+            }
+
+            let h128: [f32; 128] = std::array::from_fn(|i| ((i as f32) * 0.13).sin() * 0.08);
+            let mut o128 = vec![0.0f32; out_len];
+            fir_head_128_block(&line, &h128, &mut o128);
+            for k in 0..out_len {
+                let ref128: f64 = (0..128)
+                    .map(|j| f64::from(line[k + j]) * f64::from(h128[j]))
+                    .sum();
+                assert!((f64::from(o128[k]) - ref128).abs() < 1e-5);
+            }
+
+            let h256: [f32; 256] = std::array::from_fn(|i| ((i as f32) * 0.09).cos() * 0.05);
+            let mut o256 = vec![0.0f32; out_len];
+            fir_head_256_block(&line, &h256, &mut o256);
+            for k in 0..out_len {
+                let ref256: f64 = (0..256)
+                    .map(|j| f64::from(line[k + j]) * f64::from(h256[j]))
+                    .sum();
+                assert!((f64::from(o256[k]) - ref256).abs() < 1e-5);
+            }
+        }
     }
 }

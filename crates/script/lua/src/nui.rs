@@ -99,7 +99,8 @@ pub struct Control {
     pub value_text: String,
     pub min: f64,
     pub max: f64,
-    pub default: f64,
+    /// Explicit KSP `$CONTROL_PAR_DEFAULT_VALUE` (the page's property 16), if set.
+    pub default: Option<f64>,
     /// Whether the page reads and writes it 0..1 across `min..max` (a knob
     /// or a slider, with an index or without), not raw (a value edit, a
     /// table, a menu, a button).
@@ -108,6 +109,44 @@ pub struct Control {
     pub entries: Vec<(String, f64)>,
     /// A text control's text: what the page's parameter reads as its value.
     pub text: Option<String>,
+    /// A `ui_table`'s integer cells (0-based), read via `Parameter:value(index)`.
+    pub table: Option<Vec<f64>>,
+}
+
+/// Phase of a native_ui Lua `on_drag_gesture` interaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragPhase {
+    Start,
+    Update,
+    Complete,
+}
+
+/// Modifier keys held during a gesture event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    pub shift: bool,
+    pub control: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+/// Pointer/gesture event delivered to a NUI Lua callback (`on_tap_gesture`, `on_drag_gesture`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Event {
+    pub position: [f64; 2],
+    pub start_position: [f64; 2],
+    pub delta: [f64; 2],
+    pub frame: [f64; 2],
+    pub modifiers: Modifiers,
+}
+
+/// One parameter write emitted by a NUI callback (`Parameter:set_value(v, index)`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Write {
+    pub id: String,
+    /// 0-based table cell index for `ui_table` writes (`None` for scalar controls).
+    pub index: Option<u32>,
+    pub value: f64,
 }
 
 /// A loaded page: its state, the count its interrupt stops at, its arena.
@@ -242,7 +281,9 @@ impl Page {
     }
 
     fn write_controls(lua: &Lua, controls: &[Control]) -> mlua::Result<()> {
-        let all: Table = lua.globals().get("__controls")?;
+        let globals = lua.globals();
+        let all: Table = globals.get("__controls")?;
+        let tables: Table = globals.get("__tables")?;
         for c in controls {
             let t = lua.create_table()?;
             t.set("label", c.label.as_str())?;
@@ -262,6 +303,13 @@ impl Page {
             }
             t.set("entries", entries)?;
             all.set(c.name.as_str(), t)?;
+            if let Some(cells) = &c.table {
+                let arr = lua.create_table_with_capacity(cells.len(), 0)?;
+                for (n, &value) in (1..).zip(cells) {
+                    arr.set(n, value)?;
+                }
+                tables.set(c.name.as_str(), arr)?;
+            }
         }
         Ok(())
     }
@@ -301,6 +349,49 @@ impl Page {
         self.lua.globals().get("__dirty").unwrap_or(false)
     }
 
+    /// Runs the page's callback `n` (a gesture's) with `event`; returns every
+    /// parameter write emitted by `Parameter:set_value(v, index)`.
+    ///
+    /// # Errors
+    /// The page's runtime error, as Luau reports it.
+    pub fn call_event(&mut self, n: u32, event: Event) -> Result<Vec<Write>, Diagnostic> {
+        self.run_lua(true, |lua| {
+            let pair = |a: &str, b: &str, [x, y]: [f64; 2]| -> mlua::Result<Table> {
+                let t = lua.create_table()?;
+                t.set(a, x)?;
+                t.set(b, y)?;
+                Ok(t)
+            };
+            let mods = lua.create_table()?;
+            mods.set("shift", event.modifiers.shift)?;
+            mods.set("control", event.modifiers.control)?;
+            mods.set("ctrl", event.modifiers.control)?;
+            mods.set("alt", event.modifiers.alt)?;
+            mods.set("meta", event.modifiers.meta)?;
+            let ev = lua.create_table()?;
+            ev.set("position", pair("x", "y", event.position)?)?;
+            ev.set("start_position", pair("x", "y", event.start_position)?)?;
+            ev.set("delta", pair("x", "y", event.delta)?)?;
+            ev.set("frame", pair("width", "height", event.frame)?)?;
+            ev.set("modifiers", mods)?;
+            let writes: Table = lua.globals().get::<Function>("__call")?.call((n, ev))?;
+            Ok(writes
+                .sequence_values::<Table>()
+                .flatten()
+                .filter_map(|w| {
+                    let id = w.get::<String>(1).ok()?;
+                    let value = w.get::<f64>(2).ok()?;
+                    let index = w
+                        .get::<Option<i64>>(3)
+                        .ok()
+                        .flatten()
+                        .and_then(|i| u32::try_from(i).ok());
+                    Some(Write { id, index, value })
+                })
+                .collect())
+        })
+    }
+
     /// Runs the page's callback `n` (a gesture's) with an event at
     /// `position` in a `frame` (width, height) large, still; what it
     /// wrote, as (parameter id, value).
@@ -313,24 +404,51 @@ impl Page {
         position: [f64; 2],
         frame: [f64; 2],
     ) -> Result<Vec<(String, f64)>, Diagnostic> {
-        self.run_lua(true, |lua| {
-            let pair = |a: &str, b: &str, [x, y]: [f64; 2]| -> mlua::Result<Table> {
-                let t = lua.create_table()?;
-                t.set(a, x)?;
-                t.set(b, y)?;
-                Ok(t)
-            };
-            let event = lua.create_table()?;
-            event.set("position", pair("x", "y", position)?)?;
-            event.set("start_position", pair("x", "y", position)?)?;
-            event.set("delta", pair("x", "y", [0.; 2])?)?;
-            event.set("frame", pair("width", "height", frame)?)?;
-            event.set("modifiers", lua.create_table()?)?;
-            let writes: Table = lua.globals().get::<Function>("__call")?.call((n, event))?;
-            Ok(writes
+        let writes = self.call_event(
+            n,
+            Event {
+                position,
+                start_position: position,
+                delta: [0.; 2],
+                frame,
+                modifiers: Modifiers::default(),
+            },
+        )?;
+        Ok(writes.into_iter().map(|w| (w.id, w.value)).collect())
+    }
+
+    /// Feeds live audio level meter values into `__meters` and re-renders only
+    /// the component instances that read a meter whose level moved.
+    ///
+    /// # Errors
+    /// The page's runtime error, as Luau reports it.
+    pub fn update_meters(
+        &mut self,
+        meters: &[(String, f64)],
+    ) -> Result<Vec<(String, Option<Node>)>, Diagnostic> {
+        self.run_lua(false, |lua| {
+            let globals = lua.globals();
+            let table: Table = globals.get("__meters")?;
+            let changed = lua.create_table()?;
+            for (name, value) in meters {
+                let prev = table.get::<Option<f64>>(name.as_str())?;
+                if prev.is_none_or(|p| (p - *value).abs() > 1e-4) {
+                    table.set(name.as_str(), *value)?;
+                    changed.set(name.as_str(), true)?;
+                }
+            }
+            if changed.is_empty() && !globals.get::<bool>("__dirty")? {
+                return Ok(Vec::new());
+            }
+            self.checkpoints.store(0, Ordering::Relaxed);
+            let out: Table = globals.get::<Function>("__update")?.call(changed)?;
+            Ok(out
                 .sequence_values::<Table>()
                 .flatten()
-                .filter_map(|w| Some((w.get::<String>(1).ok()?, w.get::<f64>(2).ok()?)))
+                .filter_map(|r| {
+                    let path = r.get::<String>("path").ok()?;
+                    Some((path, node(&r.get::<Value>("tree").ok()?)))
+                })
                 .collect())
         })
     }
@@ -623,10 +741,11 @@ mod tests {
             value_text: String::new(),
             min: -100.,
             max: 100.,
-            default: 0.,
+            default: Some(0.),
             normalized: true,
             entries: Vec::new(),
             text: None,
+            table: None,
         };
         let bend = Control {
             name: "Bend".into(),

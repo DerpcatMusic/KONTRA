@@ -9,7 +9,7 @@ use std::{
 };
 
 const MAGIC: &[u8] = b"KONTRA UFS directory metadata 1\n";
-const PARSER: &[u8] = b"ufs2-v3-linked-directory-20261014-1";
+const PARSER: &[u8] = b"ufs2-v3-linked-directory-20261204-2";
 const ENTRY_LIMIT: u64 = 64 << 20;
 const CACHE_LIMIT: u64 = 256 << 20;
 const MEMORY_LIMIT: usize = 128 << 20;
@@ -38,14 +38,6 @@ pub(super) fn stamp(ufs: &Ufs, namespace: &[u8]) -> Option<[u8; 32]> {
     let mut hash = Sha256::new();
     hash.update(MAGIC);
     hash.update(PARSER);
-    static PARSER_DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    hash.update(PARSER_DIGEST.get_or_init(|| {
-        let mut hash = Sha256::new();
-        hash.update(include_bytes!("ufs.rs"));
-        hash.update(include_bytes!("ufs_cache.rs"));
-        hash.update(include_bytes!("crypto.rs"));
-        hash.finalize().into()
-    }));
     hash.update(ufs.header.version.to_le_bytes());
     hash.update(Sha256::digest(namespace));
     let path = ufs.path.as_os_str().as_encoded_bytes();

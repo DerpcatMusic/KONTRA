@@ -167,9 +167,10 @@ setmetatable(ui, {
 	end,
 })
 
--- The host's parameters by name (`__params`, set before each render) and
--- what the page wrote (`__writes`, for the host to apply).
-__params, __meters, __writes = {}, {}, {}
+-- The host's parameters by name (`__params`, set before each render),
+-- indexed `ui_table` integer arrays (`__tables`), live audio meters
+-- (`__meters`), and what the page wrote (`__writes`, for the host to apply).
+__params, __tables, __meters, __writes = {}, {}, {}, {}
 local Parameter = {}
 Parameter.__index = Parameter
 -- The host gives raw values (`__params`). A knob or slider reads and
@@ -190,6 +191,11 @@ local function entries(id)
 end
 function Parameter:value(index)
 	current.reads[self.id] = true
+	local tbl = __tables[self.id]
+	if tbl then
+		local i = math.floor((index or 0) + 0.5)
+		return tbl[i + 1] or 0
+	end
 	-- A text edit reads as its text, as a macro's name field does.
 	local c = __controls[self.id]
 	if index == nil and c and c.text then
@@ -209,10 +215,21 @@ function Parameter:value(index)
 	return min and (raw - min) / width or raw
 end
 function Parameter:set_value(v, index)
+	local num = type(v) == "boolean" and (v and 1 or 0) or v
+	local tbl = __tables[self.id]
+	if tbl then
+		local i = math.floor((index or 0) + 0.5)
+		if i >= 0 then
+			tbl[i + 1] = num
+			__writes[#__writes + 1] = { self.id, num, i }
+			__dirty = true
+		end
+		return
+	end
 	local min, width = span(self.id)
 	local menu = entries(self.id)
-	local entry = menu and menu[math.floor(v + 0.5) + 1]
-	local raw = entry and entry.value or min and min + v * width or v
+	local entry = menu and menu[math.floor(num + 0.5) + 1]
+	local raw = entry and entry.value or min and min + num * width or num
 	__params[self.id] = raw
 	__writes[#__writes + 1] = { self.id, raw }
 	__dirty = true
@@ -261,6 +278,7 @@ local kontakt = {
 	connect_level_meter = function(id)
 		return {
 			level_value = getter(function()
+				current.reads[id] = true
 				return __meters[id] or 0
 			end),
 		}
@@ -299,7 +317,48 @@ setmetatable(util, {
 __builtins = { native_ui = ui, native_ui_util = util, kontakt = kontakt }
 
 -- Callbacks the tree holds (gestures), by number for the host.
+-- `free_cbs` and `instance_cbs` recycle callback slots when an incremental
+-- `__update` replaces a component subtree, preventing unbounded growth.
 __callbacks = {}
+-- The scope each canvas's `paint` was given in, by callback number: it
+-- paints there, so what it reads renders its instance again.
+local scopes = {}
+local free_cbs = {}
+local next_cb = 0
+local instance_cbs = {}
+
+local function alloc_cb(f)
+	local id = free_cbs[#free_cbs]
+	if id then
+		free_cbs[#free_cbs] = nil
+	else
+		next_cb = next_cb + 1
+		id = next_cb
+	end
+	__callbacks[id] = f
+	local inst = current.instance
+	if inst ~= nil then
+		local list = instance_cbs[inst]
+		if not list then
+			list = {}
+			instance_cbs[inst] = list
+		end
+		list[#list + 1] = id
+	end
+	return id
+end
+
+local function release_cbs(inst)
+	local list = instance_cbs[inst]
+	if list then
+		for _, id in ipairs(list) do
+			__callbacks[id] = nil
+			scopes[id] = nil
+			free_cbs[#free_cbs + 1] = id
+		end
+		instance_cbs[inst] = nil
+	end
+end
 
 -- Runs callback `n` with `event`; what the page wrote meanwhile, as
 -- { id, value } pairs.
@@ -313,10 +372,6 @@ function __call(n, event)
 	__writes = {}
 	return w
 end
-
--- The scope each canvas's `paint` was given in, by callback number: it
--- paints there, so what it reads renders its instance again.
-local scopes = {}
 
 -- A canvas's painter: what it draws, as paths for the host. `draw_path`
 -- fills, then strokes, and starts a new path; a dashed line is its dashes.
@@ -411,8 +466,7 @@ local function plain(v, path, context, reactive)
 		end
 	end
 	if type(v) == "function" then
-		__callbacks[#__callbacks + 1] = v
-		return { __callback = #__callbacks }
+		return { __callback = alloc_cb(v) }
 	elseif type(v) == "table" and not v.__color then
 		local out = {}
 		for k, x in pairs(v) do
@@ -527,7 +581,13 @@ expand = function(v, path, context)
 		end
 		-- A component's own modifiers wrap its root; the root is the
 		-- instance's, for the host to put a re-render back in place.
-		for _, m in ipairs(expand_mods(v.mods, path, context)) do
+		-- Expand them under `path`'s instance scope so incremental updates
+		-- reclaim their callbacks cleanly too.
+		local prev_cur = current
+		current = { path = path, hook = 0, context = context, reads = reads, instance = path }
+		local own_mods = expand_mods(v.mods, path, context)
+		current = prev_cur
+		for _, m in ipairs(own_mods) do
 			out.mods[#out.mods + 1] = m
 		end
 		out.instance = path
@@ -542,6 +602,7 @@ end
 -- The entry's tree, from `root` (the entry module's value: a function).
 function __render(root)
 	__callbacks, scopes = {}, {}
+	free_cbs, next_cb, instance_cbs = {}, 0, {}
 	instances, stale = {}, {}
 	__dirty = false
 	return expand(__nui(root, {}), "", {})
@@ -583,11 +644,11 @@ function __update(changed)
 			local i = instances[path]
 			for p in pairs(instances) do
 				if within(p, path) then
+					release_cbs(p)
 					instances[p] = nil
 				end
 			end
-			-- ponytail: the replaced subtree's callbacks stay numbered
-			-- until the next whole render.
+			release_cbs(path)
 			out[#out + 1] = { path = path, tree = expand(i.node, path, i.context) }
 		end
 	end

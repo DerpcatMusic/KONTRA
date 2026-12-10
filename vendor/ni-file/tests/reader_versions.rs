@@ -47,11 +47,11 @@ fn roundtrip(chunk: &Chunk) {
 
 #[test]
 fn reader_versions_fixed_arrays_keep_v11_slot_identities() {
-    for version in [0x10u16, 0x11, 0x12, 0x13] {
+    for version in [0x0u16, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15] {
         for (id, count, child_id) in [(0x3a, 8, 0x25), (0x3b, 16, 0x0d), (0x3c, 32, 0x0c)] {
             let child = structured(child_id, 0x80, &[0xde, 0xad], &[], &[]);
             let mut slots = Vec::new();
-            if version == 0x13 {
+            if version >= 0x13 {
                 slots.extend((count as u32).to_le_bytes());
             }
             slots.extend(vec![0; count - 1]);
@@ -100,7 +100,7 @@ fn reader_versions_fixed_arrays_keep_v11_slot_identities() {
                 assert!(ni_file::kontakt::objects::read_param_slots(&obj, count).is_err());
             }
             let mut damaged = slots.clone();
-            damaged[usize::from(version == 0x13) * 4] = 2;
+            damaged[usize::from(version >= 0x13) * 4] = 2;
             let obj = StructuredObject {
                 version,
                 private_data: vec![],

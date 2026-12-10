@@ -15,7 +15,7 @@ use ni_file::kontakt::objects::{BParSrcMode, GroupParams, SourceValue};
 /// value but 0; the interpolation quality keeps 0..=2 (the setter refuses
 /// the rest, `ACCEPTS`); Smooth, Env Order and Formant Shift keep an
 /// unclamped 0..=1 `f32`; the rest clamp to 0..=1e6.
-pub(crate) const SOURCE: [(&str, ir::HeldSet); 11] = {
+pub(crate) const SOURCE: [(&str, ir::HeldSet); 12] = {
     use ir::HeldSet::{Clamp, Drop, Keep, Switch, Unit};
     const UNIT: ir::HeldSet = Clamp(0, 1_000_000);
     [
@@ -30,6 +30,7 @@ pub(crate) const SOURCE: [(&str, ir::HeldSet); 11] = {
         ("$ENGINE_PAR_FORMANT_SHIFT", Unit),
         ("$ENGINE_PAR_SLICE_ATTACK", UNIT),
         ("$ENGINE_PAR_SLICE_RELEASE", UNIT),
+        ("$ENGINE_PAR_S1200_FILTER_MODE", Keep),
     ]
 };
 
@@ -121,9 +122,45 @@ pub(crate) fn held(record: &BParSrcMode, params: &GroupParams) -> Vec<(i8, u32, 
             ),
             ("$ENGINE_PAR_FORMANT_SHIFT", bipolar("pro_float_1")),
         ]),
+        6 => out.extend([("$ENGINE_PAR_S1200_FILTER_MODE", s1200_filter_mode(record))]),
         _ => {}
     }
     out.into_iter()
         .filter_map(|(name, v)| Some((-1, ir::held_key(name), v?)))
         .collect()
+}
+
+fn s1200_filter_mode(record: &BParSrcMode) -> Option<i32> {
+    let val = record
+        .fields
+        .iter()
+        .find(|f| f.name == "common_enum_12")
+        .and_then(|f| match f.value {
+            SourceValue::Integer(v) => Some(v as i32),
+            _ => None,
+        });
+    Some(val.map_or(1, |v| if v == 0 { 1 } else { v.clamp(1, 5) }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ni_file::kontakt::objects::SourceField;
+
+    #[test]
+    fn s1200_filter_mode_decodes_saved_enum_instead_of_hardcoding_zero() {
+        for (saved, expected) in [(0u32, 1i32), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)] {
+            let rec = BParSrcMode {
+                version: 0x106,
+                mode: 6,
+                fields: vec![SourceField {
+                    offset: 12,
+                    name: "common_enum_12",
+                    value: SourceValue::Integer(saved),
+                }],
+                bytes: 20,
+            };
+            assert_eq!(s1200_filter_mode(&rec), Some(expected), "saved={saved}");
+        }
+    }
 }

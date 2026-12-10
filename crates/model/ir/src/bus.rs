@@ -21,6 +21,8 @@ pub struct Bus {
     /// The mixer's solo as the patch was saved: while any bus is soloed,
     /// every bus that is not is silenced (the host resolves it).
     pub solo: bool,
+    /// Solo-safe flag: stays unmuted when unrelated buses are soloed.
+    pub solo_safe: bool,
     /// Routes moving its inserts ([`ParamAddr::EffectParam`], `insert` a
     /// slot of [`Self::inserts`]) and its sends' levels
     /// ([`ParamAddr::BusSend`]), from sources no note owns (a controller,
@@ -52,6 +54,7 @@ impl Bus {
             output: 0,
             muted: false,
             solo: false,
+            solo_safe: false,
             mods: Vec::new(),
             blends: Vec::new(),
             lfos: Vec::new(),
@@ -68,4 +71,19 @@ pub struct BusSend {
     pub level: f32,
     /// Scaled by the sender's volume as it changes.
     pub post_fader: bool,
+    /// Taps the sender prior to its insert effects (`pre_fx`) instead of post-FX.
+    pub pre_fx: bool,
+    /// Stereo send balance (`-1.0` = hard left, `0.0` = center, `+1.0` = hard right).
+    pub pan: f32,
+}
+
+impl BusSend {
+    /// A centered post-FX, pre-fader unity send to bus `0`.
+    pub const DEFAULT: Self = Self {
+        bus: 0,
+        level: 1.0,
+        post_fader: false,
+        pre_fx: false,
+        pan: 0.0,
+    };
 }

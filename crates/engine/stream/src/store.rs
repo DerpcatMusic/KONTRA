@@ -5,10 +5,11 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::io;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::thread::JoinHandle;
+use std::thread::Thread;
 use std::time::Duration;
 
 use crossbeam_queue::ArrayQueue;
@@ -68,6 +69,8 @@ struct Shared {
     requests_refused: AtomicU64,
     bytes_read: AtomicU64,
     outstanding: AtomicU64,
+    /// Wakes the I/O scheduler: on a request, and when a read completes.
+    wake: Waker,
 }
 
 /// The audio side's handle: reads the cache and queues requests.
@@ -83,6 +86,7 @@ impl StreamClient {
         let pushed = self.0.requests.push(request).is_ok();
         if pushed {
             self.0.outstanding.fetch_add(1, Ordering::AcqRel);
+            self.0.wake.wake();
         } else {
             self.0.requests_refused.fetch_add(1, Ordering::Relaxed);
         }
@@ -150,6 +154,7 @@ impl Store {
             requests_refused: AtomicU64::new(0),
             bytes_read: AtomicU64::new(0),
             outstanding: AtomicU64::new(0),
+            wake: Waker::new(),
         });
         let (registered, registrations) = channel();
         let io = {
@@ -640,7 +645,7 @@ pub struct LoadRequest {
 impl Drop for Store {
     fn drop(&mut self) {
         if let Some(io) = self.io.take() {
-            self.shared.stop.store(true, Ordering::Relaxed);
+            self.shared.stop.store(true, Ordering::SeqCst);
             io.thread().unpark();
             let _ = io.join();
         }
@@ -660,36 +665,155 @@ struct Read {
     ok: bool,
 }
 
+/// Wakes a thread parked in [`Waker::sleep`]. The waker pays a syscall only
+/// when the sleeper has announced it is about to park; an awake (busy) thread
+/// costs one fence and one load, so the audio thread may call [`Waker::wake`].
+pub(crate) struct Waker {
+    thread: OnceLock<Thread>,
+    sleeping: AtomicBool,
+}
+
+/// Longest a sleeper parks unwoken: a backstop, never the wake path.
+const BACKSTOP: Duration = Duration::from_millis(100);
+
+impl Waker {
+    const fn new() -> Self {
+        Self {
+            thread: OnceLock::new(),
+            sleeping: AtomicBool::new(false),
+        }
+    }
+
+    /// The sleeping thread, once, before its first [`Self::sleep`].
+    fn bind(&self) {
+        let _ = self.thread.set(std::thread::current());
+    }
+
+    /// Any thread, after publishing work the sleeper's `ready` sees.
+    #[inline]
+    pub(crate) fn wake(&self) {
+        // Pairs with the fence in `sleep` (Dekker): either the sleeper sees
+        // the work, or this sees `sleeping` and unparks it.
+        fence(Ordering::SeqCst);
+        if self.sleeping.load(Ordering::Relaxed)
+            && self.sleeping.swap(false, Ordering::AcqRel)
+            && let Some(thread) = self.thread.get()
+        {
+            thread.unpark();
+        }
+    }
+
+    /// The bound thread: parks unless `ready()` already sees work.
+    fn sleep(&self, ready: impl Fn() -> bool) {
+        self.sleeping.store(true, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        if !ready() {
+            std::thread::park_timeout(BACKSTOP);
+        }
+        self.sleeping.store(false, Ordering::Relaxed);
+    }
+}
+
+/// One reader thread's mailbox: a job at a time, handed over without allocating.
+struct Lane {
+    job: ArrayQueue<Read>,
+    waker: Waker,
+}
+
 fn serve(shared: &Shared, registrations: &Receiver<(SampleId, Weak<Sample>)>, slot_bytes: usize) {
-    let (done_tx, done) = channel::<Read>();
+    shared.wake.bind();
+    // At most READERS reads are in flight, so neither queue ever refuses one.
+    let done = ArrayQueue::<Read>::new(READERS);
+    let lanes: Vec<Lane> = (0..READERS)
+        .map(|_| Lane {
+            job: ArrayQueue::new(1),
+            waker: Waker::new(),
+        })
+        .collect();
     std::thread::scope(|scope| {
-        let (mut jobs, mut idle) = (Vec::with_capacity(READERS), Vec::with_capacity(READERS));
-        for reader in 0..READERS {
-            let (job_tx, job_rx) = channel::<Read>();
-            let done_tx = done_tx.clone();
+        let mut idle = Vec::with_capacity(READERS);
+        for (reader, lane) in lanes.iter().enumerate() {
+            let done = &done;
             scope.spawn(move || {
-                for mut read in job_rx {
-                    let data = read.buf.get_mut(..read.len).unwrap_or_default();
-                    read.ok = read
-                        .sample
-                        .source
-                        .read(read.page as u64 * read.sample.page_frames(), data)
-                        .is_ok();
-                    if done_tx.send(read).is_err() {
+                lane.waker.bind();
+                loop {
+                    if let Some(mut read) = lane.job.pop() {
+                        let data = read.buf.get_mut(..read.len).unwrap_or_default();
+                        read.ok = read
+                            .sample
+                            .source
+                            .read(read.page as u64 * read.sample.page_frames(), data)
+                            .is_ok();
+                        // Never full: one read in flight per lane.
+                        let _ = done.push(read);
+                        shared.wake.wake();
+                        continue;
+                    }
+                    if shared.stop.load(Ordering::Acquire) {
                         break;
                     }
+                    lane.waker
+                        .sleep(|| !lane.job.is_empty() || shared.stop.load(Ordering::Acquire));
                 }
             });
-            jobs.push(job_tx);
             idle.push((reader, vec![0u8; RUN * slot_bytes]));
         }
-        Scheduler::new(shared, idle).run(registrations, &jobs, &done);
+        Scheduler::new(shared, idle).run(registrations, &lanes, &done);
+        for lane in &lanes {
+            lane.waker.wake();
+        }
     });
+}
+
+/// The scheduler's table of live samples by id. Registrations arrive in
+/// batches as instruments load; dead entries are pruned only when the table
+/// has doubled since the last prune, so registering N samples costs O(N)
+/// in total rather than O(N) per batch (a 28,000-sample load arrives in
+/// thousands of batches, each of which used to walk the whole table).
+pub(crate) struct Registry {
+    samples: HashMap<SampleId, Weak<Sample>>,
+    prune_at: usize,
+    /// Full passes over the table so far.
+    pub(crate) prunes: usize,
+}
+
+const PRUNE_MIN: usize = 1024;
+
+impl Registry {
+    pub(crate) fn new() -> Self {
+        Self {
+            samples: HashMap::new(),
+            prune_at: PRUNE_MIN,
+            prunes: 0,
+        }
+    }
+
+    pub(crate) fn register(&mut self, fresh: impl IntoIterator<Item = (SampleId, Weak<Sample>)>) {
+        let mut fresh = fresh.into_iter().peekable();
+        if fresh.peek().is_none() {
+            return;
+        }
+        self.samples.extend(fresh);
+        if self.samples.len() >= self.prune_at {
+            self.samples.retain(|_, s| s.strong_count() > 0);
+            self.prunes += 1;
+            self.prune_at = (self.samples.len().saturating_mul(2)).max(PRUNE_MIN);
+        }
+    }
+
+    pub(crate) fn get(&self, id: SampleId) -> Option<Arc<Sample>> {
+        self.samples.get(&id).and_then(Weak::upgrade)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.samples.len()
+    }
 }
 
 struct Scheduler<'a> {
     shared: &'a Shared,
-    samples: HashMap<SampleId, Weak<Sample>>,
+    samples: Registry,
     queue: BinaryHeap<Reverse<(u64, u32, u32)>>,
     owners: Vec<Option<(Weak<Sample>, usize)>>,
     hand: usize,
@@ -701,7 +825,7 @@ impl<'a> Scheduler<'a> {
     fn new(shared: &'a Shared, idle: Vec<(usize, Vec<u8>)>) -> Self {
         Self {
             shared,
-            samples: HashMap::new(),
+            samples: Registry::new(),
             queue: BinaryHeap::new(),
             owners: vec![None; shared.cache.len()],
             hand: 0,
@@ -713,43 +837,40 @@ impl<'a> Scheduler<'a> {
     fn run(
         mut self,
         registrations: &Receiver<(SampleId, Weak<Sample>)>,
-        jobs: &[Sender<Read>],
-        done: &Receiver<Read>,
+        lanes: &[Lane],
+        done: &ArrayQueue<Read>,
     ) {
-        while !self.shared.stop.load(Ordering::Relaxed) {
+        while !self.shared.stop.load(Ordering::Acquire) {
             while let Some(r) = self.shared.requests.pop() {
                 self.queue.push(Reverse((r.due, r.sample.0, r.page)));
             }
-            let mut fresh = registrations.try_iter().peekable();
-            if fresh.peek().is_some() {
-                self.samples.retain(|_, s| s.strong_count() > 0);
-                self.samples.extend(fresh);
-            }
-            while let Ok(read) = done.try_recv() {
+            self.samples.register(registrations.try_iter());
+            while let Some(read) = done.pop() {
                 self.finish(read);
             }
             while let Some((reader, buf)) = self.idle.pop() {
                 match self.next_run(reader, buf) {
-                    Ok(read) => {
-                        if let Some(job) = jobs.get(read.reader)
-                            && let Err(e) = job.send(read)
-                        {
-                            self.land(&Read { ok: false, ..e.0 });
-                        }
-                    }
+                    Ok(read) => match lanes.get(read.reader) {
+                        Some(lane) => match lane.job.push(read) {
+                            Ok(()) => lane.waker.wake(),
+                            Err(read) => self.land(&Read { ok: false, ..read }),
+                        },
+                        None => self.land(&Read { ok: false, ..read }),
+                    },
                     Err(buf) => {
                         self.idle.push((reader, buf));
                         break;
                     }
                 }
             }
-            if self.idle.len() < READERS {
-                if let Ok(read) = done.recv_timeout(Duration::from_millis(1)) {
-                    self.finish(read);
-                }
-            } else {
-                std::thread::park_timeout(Duration::from_millis(1));
-            }
+            // Park until a request is pushed or a read completes: both wake
+            // this thread at once, with no polling period.
+            let shared = self.shared;
+            shared.wake.sleep(|| {
+                !shared.requests.is_empty()
+                    || !done.is_empty()
+                    || shared.stop.load(Ordering::Acquire)
+            });
         }
     }
 
@@ -765,7 +886,7 @@ impl<'a> Scheduler<'a> {
                 *waiting += 1;
                 continue;
             }
-            let sample = self.samples.get(&SampleId(id)).and_then(Weak::upgrade);
+            let sample = self.samples.get(SampleId(id));
             let requested = |p: usize| {
                 sample
                     .as_ref()
@@ -871,4 +992,65 @@ fn clock(cache: &Cache, hand: &mut usize) -> u32 {
 
 fn lock(map: &Mutex<PinnedPages>) -> std::sync::MutexGuard<'_, PinnedPages> {
     map.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Registering samples one batch at a time must not walk the whole table
+    /// per batch, yet dead entries must still be reclaimed.
+    #[test]
+    fn registering_many_batches_prunes_rarely_but_reclaims_the_dead() {
+        let mut registry = Registry::new();
+        let batches = 28_000u32;
+        let mut peak = 0;
+        for id in 0..batches {
+            // Each batch one sample, dropped at once (a dead weak).
+            registry.register([(SampleId(id), Weak::new())]);
+            peak = peak.max(registry.len());
+        }
+        // Amortized: the number of full passes grows like log(N), not N.
+        assert!(
+            registry.prunes <= 64,
+            "{} full passes for {batches} batches",
+            registry.prunes
+        );
+        // Yet dead entries never pile up beyond twice the prune floor.
+        assert!(peak <= 2 * PRUNE_MIN, "peak table size {peak}");
+    }
+
+    /// The scheduler's wake handshake loses no wakeup: a waker racing a
+    /// sleeper either finds it parked (and unparks it) or the sleeper sees
+    /// the published work and does not park. A lost wakeup would stall the
+    /// sleeper for the whole backstop.
+    #[test]
+    fn a_wake_racing_a_sleep_is_never_lost() {
+        let waker = Arc::new(Waker::new());
+        let work = Arc::new(AtomicU64::new(0));
+        let rounds = 2_000u64;
+        let sleeper = {
+            let (waker, work) = (Arc::clone(&waker), Arc::clone(&work));
+            std::thread::spawn(move || {
+                waker.bind();
+                let mut seen = 0;
+                let mut slow = 0;
+                while seen < rounds {
+                    let start = std::time::Instant::now();
+                    waker.sleep(|| work.load(Ordering::Acquire) > seen);
+                    if start.elapsed() >= BACKSTOP {
+                        slow += 1;
+                    }
+                    seen = work.load(Ordering::Acquire);
+                }
+                slow
+            })
+        };
+        for _ in 0..rounds {
+            work.fetch_add(1, Ordering::Release);
+            waker.wake();
+            std::hint::spin_loop();
+        }
+        assert_eq!(sleeper.join().unwrap(), 0, "a wakeup was lost");
+    }
 }

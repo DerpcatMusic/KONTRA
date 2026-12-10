@@ -34,27 +34,36 @@ pub(super) fn bus_effect(node: Node, notes: &mut Notes) -> Result<Option<ir::Eff
 }
 
 fn comb(node: Node, notes: &mut Notes) -> Result<ir::Effect, String> {
-    if num(node, "Mode", 0.0)? != 0.0 {
-        notes.add(ir::Impact::Audible, "CombFilter mode", "");
-    }
+    let raw_mode = num(node, "Mode", 0.0)? as i32;
+    let (mode, polarity) = match raw_mode {
+        0 => (ir::CombMode::Standard, ir::Polarity::Normal),
+        1 => (ir::CombMode::ThruZero, ir::Polarity::Normal),
+        2 => (ir::CombMode::Scan, ir::Polarity::Normal),
+        3 => (ir::CombMode::Standard, ir::Polarity::Inverted),
+        _ => {
+            notes.add(ir::Impact::Audible, "CombFilter mode", "");
+            (ir::CombMode::Standard, ir::Polarity::Normal)
+        }
+    };
     if node.attribute("KeyTracking").is_some_and(|k| k != "0") {
         notes.add(ir::Impact::Audible, "CombFilter key tracking", "");
     }
     let root_hz = (num(node, "Freq", 440.0)? as f32).max(COMB_FLOOR_HZ);
+    let fb = num(node, "Q", 0.0)? as f32;
     let bank = ir::CombBank {
         root_hz,
         ratio: [1.0; 4],
         detune: [1.0; 4],
         lowest_hz: COMB_FLOOR_HZ,
-        feedback: (num(node, "Q", 0.0)? as f32).clamp(0.0, COMB_FEEDBACK_MAX),
+        feedback: fb.clamp(-COMB_FEEDBACK_MAX, COMB_FEEDBACK_MAX),
         voices: 0.0,
         damping: 0.0,
         depth: 0.0,
         rate: ir::Rate::Hz(0.1),
         offset: 0.0,
-        polarity: ir::Polarity::Normal,
-        mode: ir::CombMode::Standard,
-        scan_depth: 0.0,
+        polarity,
+        mode,
+        scan_depth: if mode == ir::CombMode::Scan { 0.5 } else { 0.0 },
         scan_shape: ir::ScanShape::Triangle,
         width: 0.0,
         mix: 1.0,
@@ -62,13 +71,32 @@ fn comb(node: Node, notes: &mut Notes) -> Result<ir::Effect, String> {
     Ok(effect(ir::EffectKind::CombBank(bank), 1.0, 0.0))
 }
 
+pub(super) struct FeedbackSpec {
+    pub mix: f64,
+    pub delay_ms: f32,
+    pub feedback: f32,
+    pub delay: Option<ir::Effect>,
+}
+
 impl<L: Library> Translator<'_, '_, L> {
-    /// A FeedbackMachine's wet share (`Mix`); its loop is reported.
-    pub(super) fn feedback_machine(&mut self, node: Node) -> Result<f64, String> {
-        if num(node, "Feedback", 0.0)? != 0.0 {
-            self.notes
-                .add(ir::Impact::Audible, "FeedbackMachine feedback", "");
-        }
-        Ok(num(node, "Mix", 1.0)?.clamp(0.0, 1.0))
+    /// A FeedbackMachine's wet share (`Mix`), delay in milliseconds (UVI XML
+    /// stores `DelayTime` in seconds), feedback gain, and standalone delay effect.
+    pub(super) fn feedback_machine(&mut self, node: Node) -> Result<FeedbackSpec, String> {
+        let mix = num(node, "Mix", 1.0)?.clamp(0.0, 1.0);
+        let delay_s = num(node, "DelayTime", 0.0)?.clamp(0.0, 5.0);
+        let delay_ms = (delay_s * 1000.0) as f32;
+        let feedback = num(node, "Feedback", 0.0)?.clamp(-0.999, 0.999) as f32;
+        let delay = (delay_ms > 0.0 || feedback.abs() > 1e-6).then(|| {
+            let mut d = super::super::models::DELAY_BASE;
+            d.time = ir::DelayTime::Ms(delay_ms.max(0.1));
+            d.feedback = [[feedback, 0.0], [0.0, feedback]];
+            effect(ir::EffectKind::Delay(d), 1.0, 0.0)
+        });
+        Ok(FeedbackSpec {
+            mix,
+            delay_ms,
+            feedback,
+            delay,
+        })
     }
 }

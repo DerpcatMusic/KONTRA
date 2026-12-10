@@ -213,7 +213,7 @@ fn a_zone_moved_to_another_group_takes_that_groups_rules() {
     moved.id = 7;
     let mut released = group(25, vec![zone(0)]);
     (released.trigger, released.keytrack, released.one_shot) = (ir::Trigger::Release, 0.0, true);
-    released.off_by = Some(0);
+    released.off_by = vec![0];
     let instrument = ir::Instrument {
         samples: vec![sample("a", 500)],
         groups: vec![group(24, vec![moved]), released],
@@ -224,15 +224,17 @@ fn a_zone_moved_to_another_group_takes_that_groups_rules() {
     assert!(plan.edit_zone(7, ir::ZonePar::Group, 1));
     let (z, own) = (&plan.zones[0], &plan.zones[1]);
     assert_eq!(
-        (&z.start, z.trigger, z.off_by, z.keytrack, z.one_shot),
+        (&z.start, z.trigger, z.group, z.keytrack, z.one_shot),
         (
             &own.start,
             own.trigger,
-            own.off_by,
+            own.group,
             own.keytrack,
             own.one_shot
         )
     );
+    // The choke comes from the group it now names.
+    assert_eq!(plan.groups[z.group as usize].zones.off_by, [0]);
     assert_eq!(z.member, u16::MAX, "no mix route of its new group names it");
 }
 

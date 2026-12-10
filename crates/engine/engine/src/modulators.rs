@@ -2,8 +2,6 @@
 //! LFOs. Evaluated in closed form once per span; a voice carries only the
 //! cycles live rate routes added to its LFOs ([`Age::warp`]).
 
-use std::cell::Cell;
-
 use kontra_ir as ir;
 use kontra_time::SampleTime;
 
@@ -11,144 +9,11 @@ use crate::ledger::Note;
 use crate::voice_gain::{self, GROUP_PAN_TAU_MS};
 use crate::{Engine, MAX_SPAN, mod_bits};
 
-/// Source values read more than once while one voice refreshes (per route,
-/// and again for the next refresh's ramp). Live only between [`Memo::begin`]
-/// and [`Memo::end`]: no event or script write lands inside one voice's
-/// refresh, so a repeat read at the same age is the same value.
-#[derive(Default)]
-pub(crate) struct Memo {
-    live: Cell<bool>,
-    /// Monotonic generation stamped on every cached entry; `begin()` increments
-    /// it in O(1) instead of clearing all 48 cells per voice.
-    generation: Cell<u32>,
-    lfo: [Slot; MEMO],
-    envelope: [Slot; MEMO],
-    zone_envelope: [Cell<Option<ZoneRead>>; 16],
-}
-
-/// A cached zone read for the current voice, including both position clocks.
-#[derive(Clone, Copy)]
-struct ZoneRead {
-    generation: u32,
-    source: u8,
-    position: [u64; 2],
-    value: Option<f32>,
-}
-
-/// A source's value remembered at one age; `generation` matches `Memo::generation`.
-type Aged = (u32, u64, Option<f32>);
-
-/// Up to two ages (now, and the next refresh) per source.
-#[derive(Default)]
-struct Slot([Cell<Aged>; 2]);
-
-impl Memo {
-    #[inline]
-    pub(crate) fn begin(&self) {
-        let next = self.generation.get().wrapping_add(1);
-        if next == 0 {
-            std::hint::cold_path();
-            for c in self.lfo.iter().chain(&self.envelope).flat_map(|s| &s.0) {
-                c.set((0, 0, None));
-            }
-            for entry in &self.zone_envelope {
-                entry.set(None);
-            }
-            self.generation.set(1);
-        } else {
-            self.generation.set(next);
-        }
-        self.live.set(true);
-    }
-
-    #[inline]
-    pub(crate) fn end(&self) {
-        self.live.set(false);
-    }
-
-    #[inline]
-    pub(crate) fn lfo(&self, n: u8, age: Age, f: impl FnOnce() -> Option<f32>) -> Option<f32> {
-        self.read(self.lfo.get(usize::from(n)), age, f)
-    }
-
-    #[inline]
-    pub(crate) fn envelope(&self, n: u8, age: Age, f: impl FnOnce() -> Option<f32>) -> Option<f32> {
-        self.read(self.envelope.get(usize::from(n)), age, f)
-    }
-
-    #[inline]
-    pub(crate) fn zone_envelope(
-        &self,
-        source: u8,
-        age: Age,
-        f: impl FnOnce() -> Option<f32>,
-    ) -> Option<f32> {
-        let Some(entry) = self
-            .live
-            .get()
-            .then(|| {
-                self.zone_envelope
-                    .get(usize::from(source) % self.zone_envelope.len())
-            })
-            .flatten()
-        else {
-            return f();
-        };
-        let generation = self.generation.get();
-        let position = [age.sample_pos.to_bits(), age.unpitched_pos.to_bits()];
-        if let Some(read) = entry.get()
-            && read.generation == generation
-            && read.source == source
-            && read.position == position
-        {
-            return read.value;
-        }
-        let value = f();
-        entry.set(Some(ZoneRead {
-            generation,
-            source,
-            position,
-            value,
-        }));
-        value
-    }
-
-    #[inline]
-    fn read(&self, slot: Option<&Slot>, age: Age, f: impl FnOnce() -> Option<f32>) -> Option<f32> {
-        let Some(slot) = slot.filter(|_| self.live.get()) else {
-            return f();
-        };
-        let generation = self.generation.get();
-        let key = u64::from(age.held.to_bits()) << 32 | u64::from(age.now.to_bits());
-        let [c0, c1] = &slot.0;
-        let e0 = c0.get();
-        if e0.0 == generation && e0.1 == key {
-            return e0.2;
-        }
-        let e1 = c1.get();
-        if e1.0 == generation && e1.1 == key {
-            return e1.2;
-        }
-        let v = f();
-        if e0.0 != generation {
-            c0.set((generation, key, v));
-        } else if e1.0 != generation {
-            c1.set((generation, key, v));
-        }
-        v
-    }
-}
-
 pub(crate) use kontra_plan::modulation::{
-    Age, CHAOS_START, Chaos, EnvScale, chaos_step, lfo, smoothed_shared, stretched,
+    Age, CHAOS_START, Chaos, EnvScale, GroupSpanCache, Memo, MemoKind, chaos_step, lfo,
+    smoothed_shared, stretched,
 };
 
-/// How many of a group's LFOs and envelopes [`Memo`] remembers; later
-/// ones are read afresh each time.
-const MEMO: usize = 8;
-
-/// A voice's timed state ([`crate::Slot::warp`], `lfo_phase`, `chaos`, `stretch`),
-/// lent out of its slot while the engine reads it and changes the voice.
 #[derive(Default)]
 pub(crate) struct Timed {
     pub(crate) warp: Box<[f32]>,
@@ -158,7 +23,6 @@ pub(crate) struct Timed {
 }
 
 impl Timed {
-    /// `timing` reading this state.
     pub(crate) fn age<'a>(&'a self, timing: Age<'static>) -> Age<'a> {
         Age {
             warp: &self.warp,
@@ -171,8 +35,6 @@ impl Timed {
 }
 
 impl Engine {
-    /// Voice `i`'s timed state, taken out of its slot (no allocation): give
-    /// it back by assigning the slot's fields.
     pub(crate) fn lend_timed(&mut self, i: usize) -> Timed {
         let Some(s) = self.voices.get_mut(i) else {
             return Timed::default();
@@ -185,21 +47,17 @@ impl Engine {
         }
     }
 
-    /// A voice's age now, from when it started and when its key went up.
     #[inline]
     pub(crate) fn age(&self, started: SampleTime, released: Option<SampleTime>) -> Age<'static> {
-        let inv_rate = 1.0 / self.rate as f32;
-        let seconds = |t: SampleTime| t.0 as f32 * inv_rate;
+        let inv = 1.0 / self.rate as f32;
         Age {
-            held: seconds(SampleTime(self.now.0.saturating_sub(started.0))),
-            released: released.map(|r| seconds(SampleTime(r.0.saturating_sub(started.0)))),
-            now: seconds(self.now),
+            held: self.now.0.saturating_sub(started.0) as f32 * inv,
+            released: released.map(|r| r.0.saturating_sub(started.0) as f32 * inv),
+            now: self.now.0 as f32 * inv,
             ..Age::START
         }
     }
 
-    /// The full modulation age of an active voice slot, including its
-    /// sample-position coordinates for per-zone envelopes.
     pub(crate) fn slot_age<'a>(&self, slot: &'a crate::Slot) -> Age<'a> {
         Age {
             warp: &slot.warp,
@@ -210,8 +68,6 @@ impl Engine {
         }
     }
 
-    /// [`Self::slot_age`] without the slot's timed state, for a caller that
-    /// lends that out ([`Self::lend_timed`]) while it changes the engine.
     pub(crate) fn slot_timing(&self, slot: &crate::Slot) -> Age<'static> {
         let elapsed = self.now.0.saturating_sub(slot.started.0) as f64;
         Age {
@@ -222,41 +78,34 @@ impl Engine {
         }
     }
 
-    /// Re-reads envelopes and LFOs for voices whose group actually has active
-    /// time-varying routes, gliding voices' lagging pitch and group pan, and
-    /// script-mod ramps; skips static sustained voices in O(1) once per
-    /// [`MAX_SPAN`] grid step.
     pub(crate) fn refresh_timed(&mut self) {
         let end = self.live_end.min(self.voices.len());
         if end == 0 {
             return;
         }
-        // Lazily cloned only if at least one voice needs a timed refresh, avoiding
-        // atomic Arc refcount churn on static sustained spans.
         let mut plan_ref: Option<std::sync::Arc<crate::Plan>> = None;
-        let ramping = self.now.0 < self.ramping_until;
-        let rate = self.rate;
+        let (ramping, rate, law) = (
+            self.now.0 < self.ramping_until,
+            self.rate,
+            self.plan.route_pitch,
+        );
         let span = (MAX_SPAN - self.now.0 % MAX_SPAN) as f32 / rate as f32;
-        let law = self.plan.route_pitch;
-        // Per-group caches (zero allocation on stack):
-        // - `group_bits_cache`: `timed_target_bits` once per group (`u32::MAX` = uncomputed).
-        // - `group_mod_cache`: shared CC/Free-LFO/EnvelopeFollower Volume/Pan/Pitch routes
-        //   and pre-folded insert matrices once per active group.
-        let mut group_bits_cache = [u32::MAX; 256];
-        let mut group_mod_cache: [Option<voice_gain::GroupModCache>; 256] = [None; 256];
-        #[cfg(feature = "trace")]
-        let tracing = self.trace.is_some();
-        #[cfg(not(feature = "trace"))]
-        let tracing = false;
+        let mut cache = std::mem::take(&mut self.group_span);
+        cache.begin();
+        let tracing = self.is_tracing();
+        let glide_step = |cur: f32, to: f32, tau: f32| {
+            if cur == to {
+                to
+            } else {
+                voice_gain::glide(cur, to, tau, MAX_SPAN as f32, rate)
+            }
+        };
         for i in 0..end {
-            let Some(slot) = self.voices.get(i) else {
+            let Some(slot) = self.voices.get(i).filter(|s| s.voice.is_active()) else {
                 continue;
             };
             #[cfg(feature = "trace")]
             let pending = slot.pending_trace_cc.replace(0);
-            if !slot.voice.is_active() {
-                continue;
-            }
             let Some(n) = slot.note.and_then(|n| self.notes.get(n).copied()) else {
                 continue;
             };
@@ -264,31 +113,36 @@ impl Engine {
             let Some(zone_peek) = self.plan.zones.get(zone_idx) else {
                 continue;
             };
-            let bend_gliding = slot.bend.iter().any(|b| b[0] != b[1]);
-            let pan_gliding = slot.pan[0] != slot.pan[1];
-            let sliding = slot.slide.is_some();
-            let group_idx = zone_peek.group as usize;
-            let has_zone_env = !zone_peek.envelopes.is_empty();
+            let (bend_gliding, pan_gliding, sliding) = (
+                slot.bend.iter().any(|b| b[0] != b[1]),
+                slot.pan[0] != slot.pan[1],
+                slot.slide.is_some(),
+            );
+            let (group_idx, has_zone_env) =
+                (zone_peek.group as usize, !zone_peek.envelopes.is_empty());
             let group = self.groups.get(group_idx);
             let target_bits = match group {
-                None => 0,
-                Some(g) => {
-                    if !ramping
-                        && !has_zone_env
-                        && g.envelopes.is_empty()
-                        && g.lfos.is_empty()
-                        && g.followers.is_empty()
-                    {
-                        0
-                    } else if let Some(cached) = group_bits_cache.get_mut(group_idx) {
-                        if *cached == u32::MAX {
-                            *cached = kontra_plan::modulation::timed_target_bits(g, ramping, true);
-                        }
-                        *cached
-                    } else {
-                        kontra_plan::modulation::timed_target_bits(g, ramping, has_zone_env)
-                    }
+                Some(g)
+                    if ramping
+                        || has_zone_env
+                        || !g.envelopes.is_empty()
+                        || !g.lfos.is_empty()
+                        || !g.followers.is_empty() =>
+                {
+                    let mod_idx = self.group_mod_index(group_idx, g);
+                    cache
+                        .bits(group_idx, || match mod_idx {
+                            Some(idx) => idx.timed_target_bits(g, ramping, true),
+                            None => kontra_plan::modulation::timed_target_bits(g, ramping, true),
+                        })
+                        .unwrap_or_else(|| match mod_idx {
+                            Some(idx) => idx.timed_target_bits(g, ramping, has_zone_env),
+                            None => {
+                                kontra_plan::modulation::timed_target_bits(g, ramping, has_zone_env)
+                            }
+                        })
                 }
+                _ => 0,
             };
             #[cfg(feature = "trace")]
             let trace_pending = pending != 0;
@@ -296,17 +150,22 @@ impl Engine {
             let trace_pending = false;
             let do_warp =
                 !slot.warp.is_empty() && group.is_some_and(|g| g.has_mod(mod_bits::LFO_PARAM));
-            if !bend_gliding
-                && !pan_gliding
-                && !sliding
-                && !do_warp
-                && target_bits == 0
-                && !trace_pending
+            if !(bend_gliding
+                || pan_gliding
+                || sliding
+                || do_warp
+                || target_bits != 0
+                || trace_pending)
             {
                 continue;
             }
             let has_memo = has_zone_env
-                || group.is_some_and(|g| !g.lfos.is_empty() || !g.envelopes.is_empty());
+                || group.is_some_and(|g| {
+                    !g.lfos.is_empty()
+                        || !g.envelopes.is_empty()
+                        || !g.shapers.is_empty()
+                        || !g.blends.is_empty()
+                });
             let plan = plan_ref.get_or_insert_with(|| std::sync::Arc::clone(&self.plan));
             let Some(zone) = plan.zones.get(zone_idx) else {
                 continue;
@@ -314,15 +173,12 @@ impl Engine {
             let do_gain = pan_gliding
                 || trace_pending
                 || (target_bits & (mod_bits::VOLUME | mod_bits::PAN)) != 0;
-            let do_mix = (target_bits & mod_bits::ZONE_MIX) != 0;
             let do_read = (target_bits & mod_bits::WAVETABLE) != 0
                 && group.is_some_and(|g| g.wavetable.is_some());
             let do_step =
                 bend_gliding || sliding || trace_pending || (target_bits & mod_bits::PITCH) != 0;
             let do_rack = !slot.rack.is_empty()
                 && (trace_pending || (target_bits & mod_bits::VOICE_RACK) != 0);
-            let do_chaos = !slot.chaos.is_empty();
-
             let mut next = if do_warp {
                 std::mem::take(&mut self.warp_scratch)
             } else {
@@ -341,91 +197,57 @@ impl Engine {
             if has_memo {
                 self.memo.begin();
             }
-            if do_chaos {
+            if !timed.chaos.is_empty() {
                 self.chaos(zone, &mut timed.chaos, span);
             }
             let age = timed.age(self.slot_timing(slot));
             if do_warp {
                 self.warp(zone, &n, age, span, &mut next);
             }
-            let (gain_update, step_update) = if !tracing
-                && (do_gain || do_step)
-                && let Some(entry) = group_mod_cache.get_mut(group_idx)
+            let cached = if !tracing
+                && n.mod_values.iter().all(Option::is_none)
+                && (do_gain || do_step || do_rack || do_read)
             {
-                let channel = n.host.port_channel();
-                let cached = match *entry {
-                    Some(c) if c.channel == channel => Some(c),
-                    None => {
-                        let c = self.build_group_mod_cache(zone, &n, age);
-                        *entry = Some(c);
-                        Some(c)
-                    }
-                    Some(_) => None,
-                };
-                if let Some(c) = cached {
-                    let to = c.level.pan;
-                    let pan = if slot.pan[0] == to {
-                        to
-                    } else {
-                        voice_gain::glide(slot.pan[0], to, GROUP_PAN_TAU_MS, MAX_SPAN as f32, rate)
-                    };
-                    let (g_res, s_res) = self.voice_gain_and_step_cached(
-                        &c,
-                        do_gain,
-                        do_step,
-                        zone,
-                        &n,
-                        slot.factor,
-                        age,
-                        pan,
-                    );
-                    (g_res.map(|(gain, lag)| (gain, lag, pan, to)), s_res)
-                } else {
-                    let gu = do_gain.then(|| {
-                        let to = self.group_pan(zone);
-                        let pan = if slot.pan[0] == to {
-                            to
-                        } else {
-                            voice_gain::glide(
-                                slot.pan[0],
-                                to,
-                                GROUP_PAN_TAU_MS,
-                                MAX_SPAN as f32,
-                                rate,
-                            )
-                        };
-                        let (gain, lag) = self.voice_gain(zone, &n, slot.factor, age, pan);
-                        (gain, lag, pan, to)
-                    });
-                    let su = do_step.then(|| self.step(zone, &n, age));
-                    (gu, su)
-                }
-            } else {
-                let gu = do_gain.then(|| {
-                    let to = self.group_pan(zone);
-                    let pan = if slot.pan[0] == to {
-                        to
-                    } else {
-                        voice_gain::glide(slot.pan[0], to, GROUP_PAN_TAU_MS, MAX_SPAN as f32, rate)
-                    };
-                    let (gain, lag) = self.voice_gain(zone, &n, slot.factor, age, pan);
-                    (gain, lag, pan, to)
-                });
-                let su = do_step.then(|| self.step(zone, &n, age));
-                (gu, su)
-            };
-            let mix = if do_mix {
-                self.voice_mix(zone, &n, age)
+                cache.get_or_fill(group_idx, n.host.port_channel(), |dst| {
+                    self.fill_group_mod_cache(dst, zone, &n, age, span);
+                })
             } else {
                 None
             };
-            let read = if do_read {
-                self.voice_read(zone, &n, age)
-            } else {
-                None
+            let end_age = Age {
+                held: age.held + span,
+                released: age.released.map(|r| r + span),
+                now: age.now + span,
+                sample_pos: age.sample_pos + slot.voice.base_step() * MAX_SPAN as f64,
+                unpitched_pos: age.unpitched_pos + MAX_SPAN as f64,
+                ..age
             };
+            let to = cached.map_or_else(|| self.group_pan(zone), |c| c.level.pan);
+            let pan = if do_gain {
+                glide_step(slot.pan[0], to, GROUP_PAN_TAU_MS)
+            } else {
+                slot.pan[0]
+            };
+            let (g, step_update) = self.voice_gain_and_step_cached(
+                cached,
+                do_gain,
+                do_step,
+                zone,
+                &n,
+                slot.factor,
+                age,
+                end_age,
+                pan,
+            );
+            let gain_update = g.map(|(gain, lag)| (gain, lag, pan, to));
+            let mix = ((target_bits & mod_bits::ZONE_MIX) != 0)
+                .then(|| self.voice_mix(zone, &n, age))
+                .flatten();
+            let read = do_read
+                .then(|| self.voice_read_cached(zone, &n, age, cached))
+                .flatten();
             if do_rack {
-                self.retune_rack(i, zone, &n, age);
+                self.retune_rack_cached(i, zone, &n, age, cached, true);
             }
             if has_memo {
                 self.memo.end();
@@ -454,93 +276,96 @@ impl Engine {
                 if let Some((step, bend)) = step_update {
                     let mut at = 0.0;
                     for (b, (st, tau_ms)) in slot.bend.iter_mut().zip(bend.lagging) {
-                        let cur = if b[0] == st {
-                            st
-                        } else {
-                            voice_gain::glide(b[0], st, tau_ms, MAX_SPAN as f32, rate)
-                        };
+                        let cur = glide_step(b[0], st, tau_ms);
                         *b = [cur, st];
                         at += cur;
                     }
-                    slot.voice
-                        .set_step(voice_gain::bent(law, step, bend.instant + at));
+                    let target = voice_gain::bent(law, step, bend.instant + at);
                     if slot.slide.is_some() {
+                        slot.voice.set_step(target);
                         self.set_pitch(i, step, bend.instant + at);
+                    } else {
+                        slot.voice.ramp_step_to(target, 32);
                     }
                 }
             }
         }
+        self.group_span = cache;
     }
 
-    /// `age`'s warps `span` seconds on, into `out` (one per LFO): each
-    /// LFO's live rate routes, read now, held over the span (the rate steps,
-    /// the phase stays continuous).
     fn warp(&self, zone: &crate::Zone, note: &Note, age: Age, span: f32, out: &mut [f32]) {
-        for (w, &was) in out.iter_mut().zip(age.warp) {
-            *w = was;
-        }
-        let Some(g) = self.groups.get(zone.group as usize) else {
+        out.iter_mut().zip(age.warp).for_each(|(w, &was)| *w = was);
+        let group_idx = zone.group as usize;
+        let Some(g) = self
+            .groups
+            .get(group_idx)
+            .filter(|g| g.has_mod(mod_bits::LFO_PARAM))
+        else {
             return;
         };
-        if !g.has_mod(mod_bits::LFO_PARAM) {
-            return;
-        }
+        let mod_idx = self.group_mod_index(group_idx, g);
         let onset = Age::at_start(age.start_frame);
         for (n, (w, lfo)) in out.iter_mut().zip(&g.lfos).enumerate() {
             let (mut hz, mut range, mut places) = (0.0, None, 0.0f32);
-            let nominal = kontra_plan::modulation::hz(lfo, self.tempo);
-            let mut rated = [nominal; 2];
-            for m in g.mods.iter().filter(|m| !m.bypass) {
-                let ir::ModRoute {
-                    source,
-                    target: ir::ParamAddr::LfoParam { lfo: of, param },
-                    depth,
-                    law,
-                    ..
-                } = m.route
-                else {
-                    continue;
+            let mut rated = [kontra_plan::modulation::hz(lfo, self.tempo); 2];
+            let mut step_mod = |m: &ir::Mod| {
+                let r = m.route;
+                let ir::ParamAddr::LfoParam { lfo: of, param } = r.target else {
+                    return;
                 };
                 if usize::from(of) != n {
-                    continue;
+                    return;
                 }
-                match (param, law) {
+                match (param, r.law) {
                     (ir::LfoParam::Division, _) => {
                         places +=
-                            self.source(zone, source, note, age).unwrap_or(0.0) * depth * 29.0;
+                            self.source(zone, r.source, note, age).unwrap_or(0.0) * r.depth * 29.0;
                     }
-                    // An LFO source here would recurse.
                     (ir::LfoParam::Rate, ir::RouteLaw::Range([lo, hi]))
-                        if !matches!(source, ir::Source::Lfo(_)) =>
+                        if !matches!(r.source, ir::Source::Lfo(_)) =>
                     {
-                        let octaves = m.route.span;
-                        let fixed = source.fixed_for_note();
-                        for (live, (r, at)) in [false, true]
+                        let fixed = r.source.fixed_for_note();
+                        for (live, (rv, at)) in [false, true]
                             .into_iter()
                             .zip(rated.iter_mut().zip([onset, age]))
                         {
                             if !(live || fixed) {
                                 continue;
                             }
-                            let x = self.source(zone, source, note, at).unwrap_or(0.0);
-                            let e = x * depth * octaves;
+                            let e = self.source(zone, r.source, note, at).unwrap_or(0.0)
+                                * r.depth
+                                * r.span;
                             if e != 0.0 {
-                                *r *= kontra_dsp::core::math::fast_exp2_f32(e);
+                                *rv *= kontra_dsp::core::math::fast_exp2_f32(e);
                             }
                             if let ir::Rate::Hz(_) = lfo.rate {
-                                *r = r.clamp(lo, hi.max(lo));
+                                *rv = rv.clamp(lo, hi.max(lo));
                             }
                         }
                     }
                     (ir::LfoParam::Hz, ir::RouteLaw::Range([lo, hi])) => {
-                        let input = self.source(zone, source, note, age);
-                        let value = input.unwrap_or(0.0) * depth * (hi - lo);
+                        let input = self.source(zone, r.source, note, age);
+                        let value = input.unwrap_or(0.0) * r.depth * (hi - lo);
                         #[cfg(feature = "trace")]
                         self.trace_route(zone, m, input, value, crate::RouteUnit::LfoHertz);
                         hz += value;
                         range = Some([lo, hi.max(lo)]);
                     }
                     _ => {}
+                }
+            };
+            if let Some(idx) = mod_idx
+                && let Ok(n_u8) = u8::try_from(n)
+            {
+                let (bucket, _) = idx.lfo_param_mods(n_u8);
+                for &ri in bucket {
+                    if let Some(m) = g.mods.get(usize::from(ri)).filter(|m| !m.bypass) {
+                        step_mod(m);
+                    }
+                }
+            } else {
+                for m in g.mods.iter().filter(|m| !m.bypass) {
+                    step_mod(m);
                 }
             }
             *w = (*w + (rated[1] - rated[0]) * span).rem_euclid(1.0);
@@ -575,6 +400,8 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
     use kontra_plan::modulation::envelope;
 
@@ -745,5 +572,331 @@ mod tests {
             let got = lfo(&l, at(p, None), 0, 120.0);
             assert!((got - want).abs() < 1e-3, "{p}: {got} {want}");
         }
+    }
+
+    #[test]
+    fn group_span_cache_invalidates_by_epoch_and_handles_wrap_and_many_groups() {
+        let mut cache = GroupSpanCache::new(300);
+        cache.begin();
+        let mut calls = 0u32;
+        let first = cache.bits(299, || {
+            calls += 1;
+            0xA5
+        });
+        let second = cache.bits(299, || {
+            calls += 1;
+            0xFF
+        });
+        assert_eq!(first, Some(0xA5));
+        assert_eq!(second, Some(0xA5));
+        assert_eq!(calls, 1, "same span must reuse cached bits");
+        assert!(cache.bits(300, || 1).is_none());
+
+        // Next span invalidates without clearing untouched entries.
+        cache.begin();
+        let next = cache.bits(299, || {
+            calls += 1;
+            0x5A
+        });
+        assert_eq!(next, Some(0x5A));
+        assert_eq!(calls, 2);
+
+        // Epoch wrap-around (u32::MAX -> 0 -> 1) must not alias an old tag.
+        cache.epoch = u32::MAX;
+        cache.begin();
+        assert_eq!(cache.epoch, 1);
+        let after_wrap = cache.bits(299, || {
+            calls += 1;
+            0x33
+        });
+        assert_eq!(after_wrap, Some(0x33));
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn group_mod_cache_and_memo_match_uncached_evaluation_across_all_targets() {
+        use kontra_stream::{BlobKey, Encoding, MemSource, SampleFmt, Store, StoreConfig};
+        use std::sync::Arc;
+
+        let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let fmt = SampleFmt {
+            encoding: Encoding::F32,
+            channels: 1,
+        };
+        let key = BlobKey {
+            file: "group_mod_cache_test".into(),
+            offset: 0,
+            fmt,
+        };
+        let sample = store
+            .load(
+                &key,
+                Arc::new(MemSource::new(fmt, vec![0u8; 4 * 64])),
+                64,
+                std::slice::from_ref(&(0..64)),
+            )
+            .expect("sample");
+        let region = kontra_voice::Region {
+            mix: None,
+            table: None,
+            sample,
+            start: 0,
+            end: 64,
+            loops: Default::default(),
+            reverse: false,
+        };
+        let zone = crate::Zone::new(region, 60, 48_000);
+        let mut plan = crate::Plan::new(vec![zone.clone()], 16);
+        let group = &mut plan.groups[0];
+        group.lfos = vec![
+            // Free LFO (group-shared)
+            ir::Lfo {
+                wave: ir::Wave::Sine,
+                rate: ir::Rate::Hz(2.5),
+                phase: 0.1,
+                fade_ms: 0.0,
+                clock: ir::Clock::Free,
+            },
+            // Voice LFO (per-voice)
+            ir::Lfo {
+                wave: ir::Wave::Triangle,
+                rate: ir::Rate::Hz(4.0),
+                phase: 0.0,
+                fade_ms: 0.0,
+                clock: ir::Clock::Voice,
+            },
+        ];
+        group.shapers = vec![
+            ir::Transfer {
+                source: ir::Source::Lfo(0),
+                table: Vec::new(),
+                smooth_s: 0.01,
+                stepped: false,
+            },
+            ir::Transfer {
+                source: ir::Source::Lfo(1),
+                table: Vec::new(),
+                smooth_s: 0.0,
+                stepped: false,
+            },
+        ];
+        group.inserts = vec![
+            // Bypassed insert (skipped in retune_rack)
+            Some(ir::Effect {
+                kind: ir::EffectKind::Formant(ir::Formant {
+                    talk: 0.2,
+                    sharp: 0.3,
+                    size: 0.5,
+                    set: ir::VowelSet::First,
+                }),
+                bypass: true,
+                output: 1.0,
+                dry: 0.0,
+            }),
+            // Active filter insert (shared + per-voice + zero-depth routes)
+            Some(ir::Effect {
+                kind: ir::EffectKind::Filter(ir::Filter {
+                    pass: ir::Pass::Low,
+                    hz: 1000.0,
+                    stages: 1,
+                    ladder: None,
+                    damping: [1.2, 1.2, 1.2],
+                    gain: 1.0,
+                    octaves: 4.0,
+                    q_octaves: 1.0,
+                }),
+                bypass: false,
+                output: 1.0,
+                dry: 0.0,
+            }),
+            // Active comb insert (fully group-shared)
+            Some(ir::Effect {
+                kind: ir::EffectKind::Comb(ir::Comb {
+                    hz: 440.0,
+                    feedback: 0.5,
+                    octaves: 2.0,
+                    forward: false,
+                }),
+                bypass: false,
+                output: 1.0,
+                dry: 0.0,
+            }),
+        ];
+        let mk_mod = |slot: u16, route: ir::ModRoute| ir::Mod {
+            name: String::new(),
+            slot,
+            target: 0,
+            route,
+            bypass: false,
+        };
+        group.mods = vec![
+            // Group-shared smoothed Free LFO -> Volume
+            mk_mod(
+                0,
+                ir::ModRoute::new(ir::Source::Shaped(0), ir::ParamAddr::Volume, 0.4)
+                    .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 })),
+            ),
+            // Zero-depth route -> Volume (fast-skipped identically)
+            mk_mod(
+                1,
+                ir::ModRoute::new(ir::Source::Lfo(1), ir::ParamAddr::Volume, 0.0)
+                    .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 })),
+            ),
+            // Shared CC -> Pan
+            mk_mod(
+                2,
+                ir::ModRoute::new(ir::Source::Controller(1), ir::ParamAddr::Pan, 0.35),
+            ),
+            // Shared Free LFO + per-voice LFO -> Pitch
+            mk_mod(
+                3,
+                ir::ModRoute::new(ir::Source::Lfo(0), ir::ParamAddr::Pitch, 0.25).span(2.0),
+            ),
+            mk_mod(
+                4,
+                ir::ModRoute::new(ir::Source::Shaped(1), ir::ParamAddr::Pitch, 0.15).span(1.0),
+            ),
+            // Shared + per-voice routes on Filter (insert 1)
+            mk_mod(
+                5,
+                ir::ModRoute::new(
+                    ir::Source::Shaped(0),
+                    ir::ParamAddr::FilterCutoff { insert: 1 },
+                    0.3,
+                ),
+            ),
+            mk_mod(
+                6,
+                ir::ModRoute::new(
+                    ir::Source::Lfo(1),
+                    ir::ParamAddr::FilterCutoff { insert: 1 },
+                    0.2,
+                ),
+            ),
+            // RouteIntensity scaling on Lfo(0)
+            mk_mod(
+                7,
+                ir::ModRoute::new(
+                    ir::Source::Controller(1),
+                    ir::ParamAddr::RouteIntensity {
+                        of: ir::Source::Lfo(0),
+                    },
+                    0.5,
+                ),
+            ),
+            // Fully shared route on Comb (insert 2)
+            mk_mod(
+                8,
+                ir::ModRoute::new(
+                    ir::Source::Lfo(0),
+                    ir::ParamAddr::FilterCutoff { insert: 2 },
+                    0.4,
+                ),
+            ),
+        ];
+        let mut engine = Engine::new(Arc::new(plan), store.client(), 48_000);
+        // Set CC1 = 96 so shared CC & intensity scaling are non-trivial.
+        let mut buf = [[0.0f32; 2]; 64];
+        engine.process(
+            &mut buf,
+            &[crate::Timed {
+                at: SampleTime(0),
+                body: kontra_events::Event::midi1(0xB0, 1, 96),
+            }],
+        );
+
+        let zone_ref = engine.plan.zones[0].clone();
+        let note = Note::new(
+            kontra_events::HostNote {
+                port: 0,
+                channel: 0,
+                key: 64,
+                id: 1,
+                clap: false,
+            },
+            0.8,
+            0.0,
+            SampleTime(0),
+            kontra_behaviour::RrDraw::default(),
+        );
+        let span = MAX_SPAN as f32 / 48_000.0;
+        let age = Age {
+            held: 0.17,
+            released: None,
+            now: 0.42,
+            start_frame: 0.0,
+            sample_pos: 0.0,
+            unpitched_pos: 0.0,
+            warp: &[],
+            lfo_phase: &[],
+            chaos: &[],
+            stretch: &[],
+        };
+        let end_age = Age {
+            held: age.held + span,
+            now: age.now + span,
+            ..age
+        };
+
+        // Uncached reference (memo off)
+        let (ref_gain, _) = engine.voice_gain(&zone_ref, &note, 1.0, age, 0.0);
+        let (ref_step, ref_bend) = engine.step(&zone_ref, &note, end_age);
+        let ref_flt = engine.voice_filter(&zone_ref, 1, &note, age).expect("flt");
+        let ref_comb = engine
+            .voice_comb_cached(&zone_ref, 2, &note, age, None)
+            .expect("comb");
+
+        // Cached + Memo evaluation
+        engine.memo.begin();
+        let mut cache = voice_gain::GroupModCache::default();
+        engine.fill_group_mod_cache(&mut cache, &zone_ref, &note, age, span);
+        let (got_gain_opt, got_step_opt) = engine.voice_gain_and_step_cached(
+            Some(&cache),
+            true,
+            true,
+            &zone_ref,
+            &note,
+            1.0,
+            age,
+            end_age,
+            0.0,
+        );
+        let got_flt = engine
+            .voice_filter_cached(&zone_ref, 1, &note, age, Some(&cache))
+            .expect("cached flt");
+        let got_comb = engine
+            .voice_comb_cached(&zone_ref, 2, &note, age, Some(&cache))
+            .expect("cached comb");
+        engine.memo.end();
+
+        let (got_gain, _) = got_gain_opt.expect("gain");
+        let (got_step, got_bend) = got_step_opt.expect("step");
+        for r in 0..2 {
+            for c in 0..2 {
+                assert!(
+                    (got_gain[r][c] - ref_gain[r][c]).abs() < 1e-6,
+                    "gain[{r}][{c}] mismatch: got={} ref={}",
+                    got_gain[r][c],
+                    ref_gain[r][c]
+                );
+            }
+        }
+        assert!((got_step - ref_step).abs() < 1e-9);
+        assert!(
+            (got_bend.instant - ref_bend.instant).abs() < 1e-6,
+            "bend mismatch: got={} ref={}",
+            got_bend.instant,
+            ref_bend.instant
+        );
+        assert!(
+            (got_flt.0 - ref_flt.0).abs() < 1e-4,
+            "filter hz mismatch: got={} ref={}",
+            got_flt.0,
+            ref_flt.0
+        );
+        assert!(
+            (got_comb.0 - ref_comb.0).abs() < 1e-4 && (got_comb.1 - ref_comb.1).abs() < 1e-6,
+            "comb mismatch: got={got_comb:?} ref={ref_comb:?}"
+        );
     }
 }

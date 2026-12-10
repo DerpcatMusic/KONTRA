@@ -307,6 +307,7 @@ impl<'a> Build<'a> {
                 decay: laws::timecents(v(gens::DECAY_VOL_ENV)),
                 sustain: laws::sustain(v(gens::SUSTAIN_VOL_ENV)),
                 release: laws::timecents(v(gens::RELEASE_VOL_ENV)),
+                release_delay: 0.0,
                 attack_shape: 0.0,
                 decay_shape: laws::FALL_SHAPE,
                 release_shape: laws::FALL_SHAPE,

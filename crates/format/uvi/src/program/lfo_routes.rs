@@ -4,7 +4,7 @@ use kontra_ir as ir;
 use roxmltree::Node;
 
 use super::modulation::{Route, Timed, route};
-use super::{Library, Translator, flag, matrix, source_node};
+use super::{Library, Translator, flag, source_node};
 
 impl<L: Library> Translator<'_, '_, L> {
     /// The connections on the `Depth` of the LFO `connection` reads, as
@@ -40,13 +40,6 @@ impl<L: Library> Translator<'_, '_, L> {
             self.rate_routes(group, lfo, rated);
         }
         if !matches!(of, ir::Source::Lfo(_)) {
-            return;
-        }
-        // ponytail: an Intensity scales the wave around 0, a unipolar LFO's
-        // depth its `m`; carried when a library routes one (none does).
-        if lfo.has_tag_name("LFO") && !matrix::bipolar(lfo) {
-            self.notes
-                .add(ir::Impact::Audible, "unipolar LFO depth route", "");
             return;
         }
         let owner = lfo.tag_name().name();

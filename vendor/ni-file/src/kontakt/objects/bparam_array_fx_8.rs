@@ -25,13 +25,13 @@ impl BParamArrayBParFX8 {
     pub fn read<R: ReadBytesExt>(mut reader: R, num_items: u32) -> Result<Self, Error> {
         let is_structured_data = reader.read_bool()?;
         let version = reader.read_u16_le()?;
-        if is_structured_data || !matches!(version, 0x10..=0x13) {
+        if is_structured_data || !matches!(version, 0x0..=0x15) {
             return Err(NIFileError::Generic(format!(
                 "Unsupported BParamArrayBParFX8 v{version:x} (structured: {is_structured_data})"
             )));
         }
-        // v0x13 serializes the array length before the existing slot records.
-        if version == 0x13 && reader.read_u32_le()? != num_items {
+        // v0x13..=0x15 serialize the array length before the existing slot records.
+        if version >= 0x13 && reader.read_u32_le()? != num_items {
             return Err(NIFileError::Generic(
                 "BParamArray slot count differs from its array".into(),
             ));

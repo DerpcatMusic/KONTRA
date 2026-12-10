@@ -1,5 +1,5 @@
 //! A decoded artwork cache, indexed by executable identity and content hash.
-use morf::prelude::Image;
+use crate::Image;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -162,7 +162,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("kontakt.exe");
         std::fs::write(&exe, b"first").unwrap();
-        let image = || morf::prelude::Image::rgba(1, 1, vec![1, 2, 3, 255]).unwrap();
+        let image = || crate::Image::rgba(1, 1, vec![1, 2, 3, 255]).unwrap();
         let images = super::Art {
             main: [image(), image(), image(), image()],
             font13: Some(image()),

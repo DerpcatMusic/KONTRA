@@ -63,14 +63,11 @@ impl Clipper {
     /// Clips `io` (frames of `[left, right]`) in place.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         let (wt, wc, b) = (self.tone, self.coupling, self.slope);
-        let a = self.asymmetry * b;
-        let total = 1.0 + wt + wc;
-        let k = self.k * (1.0 + wc);
+        let (a, total, k) = (self.asymmetry * b, 1.0 + wt + wc, self.k * (1.0 + wc));
         for frame in io.iter_mut() {
             for (x, [s, v, dc]) in frame.iter_mut().zip(self.state.iter_mut()) {
                 let input = self.limit * (f64::from(*x) * self.drive / self.limit).tanh();
-                let target = wt * (input - *s) + (1.0 + wc) * *v;
-                let mut coupled = *s;
+                let (mut coupled, target) = (*s, wt * (input - *s) + (1.0 + wc) * *v);
                 for _ in 0..10 {
                     let (up, down) = ((b * *v).exp(), (-a * *v).exp());
                     let slope = total + k * (b * up + a * down);
@@ -84,14 +81,16 @@ impl Clipper {
                         break;
                     }
                 }
-                *s = coupled;
-                *dc += (*v - *dc) * (1.0 - self.pole);
+                (*s, *dc) = (coupled, *dc + (*v - *dc) * (1.0 - self.pole));
                 *x = (*v - *dc) as f32;
             }
         }
-        for c in &mut self.state {
-            kontra_dsp_core::flush(c);
-        }
+        kontra_dsp_core::flush(self.state.as_flattened_mut());
+    }
+
+    /// Retunes to `c` at `rate`, keeping the circuit's state (no click).
+    pub fn set(&mut self, c: Circuit, rate: u32) {
+        self.state = std::mem::replace(self, Self::new(c, rate)).state;
     }
 
     /// Clears the circuit's state.

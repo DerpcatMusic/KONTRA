@@ -1179,20 +1179,33 @@ fn apply_osc_param(plan: &mut Plan, group: u32, slot: u16, param: OscParamKind, 
     {
         match param {
             OscParamKind::BaseNote => z.root = value.round().clamp(0.0, 127.0) as u8,
-            OscParamKind::CoarseTune | OscParamKind::Pitch => z.tune = value.clamp(-96.0, 96.0),
-            OscParamKind::FineTune => z.tune = (value * 0.01).clamp(-12.0, 12.0),
+            OscParamKind::CoarseTune | OscParamKind::Pitch => {
+                let fine = z.tune - z.tune.round();
+                z.tune = (value.clamp(-96.0, 96.0) + fine).clamp(-96.0, 96.0);
+            }
+            OscParamKind::FineTune => {
+                let coarse = z.tune.round();
+                z.tune = (coarse + (value * 0.01).clamp(-12.0, 12.0)).clamp(-96.0, 96.0);
+            }
             OscParamKind::Gain => z.gain = (value as f32).clamp(0.0, 16.0),
+            OscParamKind::Pan => z.pan = (value as f32).clamp(-1.0, 1.0),
             OscParamKind::Reverse => z.region.reverse = value != 0.0,
-            OscParamKind::SampleStart => z.region.start = (value.max(0.0) as u64).min(z.region.end),
+            OscParamKind::SampleStart | OscParamKind::StartOffset => {
+                z.region.start = (value.max(0.0) as u64).min(z.region.end);
+            }
+            OscParamKind::SampleEnd => {
+                z.region.end = (value.max(0.0) as u64).max(z.region.start);
+            }
             OscParamKind::LoopStart => set_loop_bound(z, value, true),
             OscParamKind::LoopEnd => set_loop_bound(z, value, false),
-            OscParamKind::Bypass => {
+            OscParamKind::Bypass | OscParamKind::Mute => {
                 if value != 0.0 {
                     z.gain = 0.0;
                 } else if z.gain == 0.0 {
                     z.gain = 1.0;
                 }
             }
+            OscParamKind::LoopCrossfade | OscParamKind::NoteTracking | OscParamKind::LoopMode => {}
         }
     }
 }
@@ -1219,12 +1232,40 @@ fn apply_keygroup_param(plan: &mut Plan, group: u32, param: KeygroupParamKind, v
                 z.velocities = (*z.velocities.start()).min(hi)..=hi;
                 z.range_crossfades();
             }
-            KeygroupParamKind::Tune | KeygroupParamKind::CoarseTune => {
-                z.tune = value.clamp(-96.0, 96.0)
+            KeygroupParamKind::Tune => z.tune = value.clamp(-96.0, 96.0),
+            KeygroupParamKind::CoarseTune => {
+                let fine = z.tune - z.tune.round();
+                z.tune = (value.clamp(-96.0, 96.0) + fine).clamp(-96.0, 96.0);
             }
-            KeygroupParamKind::FineTune => z.tune = (value * 0.01).clamp(-12.0, 12.0),
+            KeygroupParamKind::FineTune => {
+                let coarse = z.tune.round();
+                z.tune = (coarse + (value * 0.01).clamp(-12.0, 12.0)).clamp(-96.0, 96.0);
+            }
             KeygroupParamKind::Gain => z.gain = (value as f32).clamp(0.0, 16.0),
             KeygroupParamKind::Pan => z.pan = (value as f32).clamp(-1.0, 1.0),
+            KeygroupParamKind::Mute | KeygroupParamKind::Bypass => {
+                if value != 0.0 {
+                    z.gain = 0.0;
+                } else if z.gain == 0.0 {
+                    z.gain = 1.0;
+                }
+            }
+            KeygroupParamKind::Polyphony
+            | KeygroupParamKind::ExclusiveGroup
+            | KeygroupParamKind::TriggerRule
+            | KeygroupParamKind::Mode
+            | KeygroupParamKind::Drive
+            | KeygroupParamKind::Morph
+            | KeygroupParamKind::Freq
+            | KeygroupParamKind::DelayTime
+            | KeygroupParamKind::Width
+            | KeygroupParamKind::DampingLow
+            | KeygroupParamKind::DampingHigh
+            | KeygroupParamKind::NormalizePower
+            | KeygroupParamKind::Gain11
+            | KeygroupParamKind::Gain12
+            | KeygroupParamKind::Gain21
+            | KeygroupParamKind::Gain22 => {}
         }
     }
 }
@@ -1287,3 +1328,85 @@ fn apply_playback_options(
 
 mod fx;
 use fx::{apply_effect_chain, apply_effect_param, mark_effect_target_dirty, probe_wav_cues};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kontra_stream::{BlobKey, Encoding, MemSource, SampleFmt, Store, StoreConfig};
+
+    fn test_plan() -> Plan {
+        let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let fmt = SampleFmt {
+            encoding: Encoding::F32,
+            channels: 1,
+        };
+        let bytes = vec![0u8; 64 * 4];
+        let sample = store
+            .load(
+                &BlobKey {
+                    file: "tune_test".into(),
+                    offset: 0,
+                    fmt,
+                },
+                Arc::new(MemSource::new(fmt, bytes)),
+                64,
+                std::slice::from_ref(&(0..64)),
+            )
+            .expect("load test sample");
+        let region = Region {
+            mix: None,
+            table: None,
+            sample,
+            start: 0,
+            end: 64,
+            loops: Default::default(),
+            reverse: false,
+        };
+        let mut z = Zone::new(region, 60, 48_000);
+        z.group = 0;
+        z.slot = 0;
+        Plan::new(vec![z], 16)
+    }
+
+    #[test]
+    fn osc_coarse_tune_preserves_fine_tune_and_vice_versa() {
+        let mut plan = test_plan();
+        apply_osc_param(&mut plan, 0, 0, OscParamKind::FineTune, 25.0);
+        assert!((plan.zones[0].tune - 0.25).abs() < 1e-9);
+
+        apply_osc_param(&mut plan, 0, 0, OscParamKind::CoarseTune, 5.0);
+        assert!(
+            (plan.zones[0].tune - 5.25).abs() < 1e-9,
+            "CoarseTune=5 must preserve FineTune=+25c, got {}",
+            plan.zones[0].tune
+        );
+
+        apply_osc_param(&mut plan, 0, 0, OscParamKind::FineTune, -15.0);
+        assert!(
+            (plan.zones[0].tune - 4.85).abs() < 1e-9,
+            "FineTune=-15c must preserve CoarseTune=5, got {}",
+            plan.zones[0].tune
+        );
+
+        apply_osc_param(&mut plan, 0, 0, OscParamKind::CoarseTune, -3.0);
+        assert!(
+            (plan.zones[0].tune - (-3.15)).abs() < 1e-9,
+            "CoarseTune=-3 must preserve FineTune=-15c, got {}",
+            plan.zones[0].tune
+        );
+    }
+
+    #[test]
+    fn keygroup_coarse_tune_preserves_fine_tune_and_vice_versa() {
+        let mut plan = test_plan();
+        apply_keygroup_param(&mut plan, 0, KeygroupParamKind::FineTune, -20.0);
+        assert!((plan.zones[0].tune - (-0.20)).abs() < 1e-9);
+
+        apply_keygroup_param(&mut plan, 0, KeygroupParamKind::CoarseTune, 7.0);
+        assert!(
+            (plan.zones[0].tune - 6.80).abs() < 1e-9,
+            "Keygroup CoarseTune=7 must preserve FineTune=-20c, got {}",
+            plan.zones[0].tune
+        );
+    }
+}

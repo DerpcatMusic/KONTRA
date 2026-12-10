@@ -5,13 +5,13 @@
 //! names read over any of it, and fading from opaque at the left to
 //! nothing at the right.
 
-use morf::prelude::Image;
+use kontra_ui_pictures::Image;
 
 use crate::theme::{CONTROL, TEXT, TIGHT};
 
 /// The banner's size in points (two header rows), drawn from pixels at
 /// twice that for crispness, as v2 did.
-pub const BANNER: (f64, f64) = (TEXT * 36., 2. * (CONTROL + 2. * TIGHT));
+pub const BANNER: (f64, f64) = (TEXT as f64 * 36., 2. * (CONTROL as f64 + 2. * TIGHT as f64));
 
 /// `image` as a header banner (see the module docs); `None` for an empty one.
 #[must_use]

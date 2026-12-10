@@ -3,7 +3,10 @@
 
 use std::sync::Arc;
 
-use crate::{CoId, Faults, Foreign, HostApi, Instance, Machine, Program, Step, Text, WidgetLook};
+use crate::{
+    CoId, ExternalSync, Faults, Foreign, HostApi, Instance, Machine, PageGeom, Program, Step, Text,
+    WidgetGeom, WidgetLook,
+};
 
 /// One script slot's machine.
 pub enum Vm {
@@ -85,9 +88,13 @@ impl Vm {
 
     /// `stop_wait` on the callback with this context; the epoch to resume it with.
     pub fn stop_wait(&mut self, matches: impl Fn(u64) -> bool, rest: bool) -> Option<(CoId, u32)> {
-        let Self::Code(vm) = self else { return None };
-        let co = vm.find(matches)?;
-        Some((co, vm.stop_wait(co, rest)?))
+        match self {
+            Self::Code(vm) => {
+                let co = vm.find(matches)?;
+                Some((co, vm.stop_wait(co, rest)?))
+            }
+            Self::Foreign(m) => m.stop_wait(&matches, rest),
+        }
     }
 
     /// [`Machine::runs`].
@@ -127,8 +134,8 @@ impl Vm {
         code fn set_fuel(&mut self, turns: u32);
         /// Loop turns the last [`Vm::run`] made (the interpreter's; 0 for a foreign machine).
         #[must_use] code fn last_turns(&self) -> u32 = 0;
-        /// A foreign machine's waits are never stopped: always epoch 0.
-        #[must_use] code fn wait_epoch(&self, co: CoId) -> Option<u32> = Some(0);
+        /// Current wait epoch of coroutine `co`.
+        #[must_use] both fn wait_epoch(&self, co: CoId) -> Option<u32>;
         #[must_use] code fn cell(&self, n: usize) -> Option<i64> = None;
         code fn set_cell(&mut self, n: usize, value: i64);
         code fn set_text(&mut self, n: usize, value: Text);
@@ -159,5 +166,13 @@ impl Vm {
         foreign fn widget_image(&self, n: u32, out: &mut Text) -> bool = false;
         /// As [`Machine::widget_item`].
         foreign fn widget_item(&self, n: u32, i: u32, out: &mut Text) -> bool = false;
+        /// As [`Machine::sync_external`].
+        foreign fn sync_external(&mut self, sync: ExternalSync);
+        /// As [`Machine::ui_revisions`].
+        #[must_use] foreign fn ui_revisions(&self) -> (u64, u64, u64) = (0, 0, 0);
+        /// As [`Machine::widget_geom`].
+        #[must_use] foreign fn widget_geom(&self, n: u32) -> Option<WidgetGeom> = None;
+        /// As [`Machine::page_geom`].
+        #[must_use] foreign fn page_geom(&self) -> Option<PageGeom> = None;
     }
 }

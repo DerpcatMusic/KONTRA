@@ -120,7 +120,10 @@ pub mod ids {
         28 => REVERSE_GRAIN,   29 => TRANSPOSE_STRETCH, 30 => TWANG,         31 => CABINET,
         32 => JUMP,            33 => VAN51,           34 => AC_BOX,          35 => HOT_SOLO,
         36 => CAT,             37 => BASS_PRO,        38 => SKREAMER_DELUXE, 39 => KOLOR,
-        40 => DYX,             41 => CORE_CELL,
+        40 => DYX,             41 => CORE_CELL,       42 => BASS_INVADER,    43 => DIRT,
+        44 => SUPERFAST_100,   45 => CHAINSAW,        46 => EP_PREAMPS,      47 => FUZZ,
+        48 => BIG_FUZZ,        49 => REVERB_DELIGHT,  50 => SURROUND_PANNER,
+        51 => LEGACY_DELAY,
     }
 }
 
@@ -138,6 +141,7 @@ pub static ALL: &[&Module] = &[
     &crate::freak::MODULE,
     &crate::psyche::MODULE,
     &crate::vibrato::MODULE,
+    &crate::delays::DELAY,
     &crate::delays::CHORUS,
     &crate::delays::FLANGER,
     &crate::rotator::MODULE,
@@ -163,6 +167,12 @@ pub static ALL: &[&Module] = &[
     &crate::kolor::MODULE,
     &crate::dyx::MODULE,
     &crate::core_cell::MODULE,
+    &crate::amps::superfast_100::MODULE,
+    &crate::fuzz::chainsaw::MODULE,
+    &crate::ep_preamps::MODULE,
+    &crate::fuzz::fuzz::MODULE,
+    &crate::fuzz::big_fuzz::MODULE,
+    &crate::reverb_delight::MODULE,
 ];
 
 /// Standard `Knob(0..N)` slice helper for static [`Module`] tables.
@@ -196,9 +206,27 @@ pub const KNOBS: [ir::SlotKnob; ir::KnobModel::MAX] = {
     ]
 };
 
+/// Additional modules that require version-aware dispatch (`lookup_ver`) or
+/// await loader table registration in `kontra-format-kontakt`.
+pub static VERSIONED: &[&Module] = &[
+    &crate::amps::bass_invader::MODULE,
+    &crate::kolor::dirt::MODULE,
+    &crate::surround_panner::MODULE,
+];
+
+/// Resolves a module by `(module_id, version)`, disambiguating shared chunk
+/// IDs such as `0x54` (Hot Solo v`0x10` vs Bass Invader v`0x51..=0x52`).
+#[must_use]
+pub fn lookup_ver(module_id: u32, version: u32) -> Option<&'static Module> {
+    ALL.iter()
+        .chain(VERSIONED)
+        .copied()
+        .find(|m| m.module_id == module_id && (m.versions.0..=m.versions.1).contains(&version))
+}
+
 /// Registers every module in `kontra-kontakt-effects`.
 pub fn register_all() {
-    for module in ALL {
+    for module in ALL.iter().chain(VERSIONED) {
         module.register();
     }
 }
@@ -602,5 +630,64 @@ mod tests {
         // Other modules keep the slot's dry level.
         let tape = crate::tape::MODULE.build_effect(&[0.5; 4], &current);
         assert!(tape.is_none_or(|e| e.dry == 0.0));
+    }
+
+    #[test]
+    fn lookup_ver_disambiguates_hot_solo_vs_bass_invader_and_resolves_dirt() {
+        super::register_all();
+        let hs = super::lookup_ver(0x54, 0x10).expect("Hot Solo 0x54 v0x10");
+        assert_eq!(hs.id, super::ids::HOT_SOLO);
+        assert_eq!(hs.script_type, 34);
+
+        for ver in [0x51u32, 0x52] {
+            let bi = super::lookup_ver(0x54, ver).expect("Bass Invader 0x54 v0x51/52");
+            assert_eq!(bi.id, super::ids::BASS_INVADER);
+            assert_eq!(bi.script_type, 20);
+        }
+        assert!(super::lookup_ver(0x54, 0x50).is_none());
+
+        let dirt = super::lookup_ver(0x67, 0x10).expect("Dirt 0x67 v0x10");
+        assert_eq!(dirt.id, super::ids::DIRT);
+        assert_eq!(dirt.script_type, 53);
+
+        // Saved-state version gating & roundtrip.
+        let mut bi_bytes = Vec::new();
+        for f in [0.6f32, 0.4, 0.5, 0.55, 0.7, 0.8, 0.5] {
+            bi_bytes.extend(f.to_le_bytes());
+        }
+        bi_bytes.extend([1u8, 0, 1, 1]);
+        assert!(crate::amps::bass_invader::saved(0x10, &bi_bytes).is_none());
+        let bi_v51 = crate::amps::bass_invader::saved(0x51, &bi_bytes).unwrap();
+        let bi_v52 = crate::amps::bass_invader::saved(0x52, &bi_bytes).unwrap();
+        assert!(!bi_v51.mono && bi_v52.mono);
+        let bi_model = crate::amps::bass_invader::model(bi_v52);
+        assert_eq!(
+            bi_model.build(&bi_model.saved),
+            Some(kontra_ir::EffectKind::AmpStack(
+                crate::amps::bass_invader::amp(bi_v52)
+            ))
+        );
+
+        let mut dirt_bytes = Vec::new();
+        for i in 0..10 {
+            dirt_bytes.extend((0.1f32 * (i as f32 + 1.0)).to_le_bytes());
+        }
+        dirt_bytes.extend([1u8, 0]);
+        for i in [1i32, 2, 1] {
+            dirt_bytes.extend(i.to_le_bytes());
+        }
+        let d = crate::kolor::dirt::saved(0x10, &dirt_bytes).unwrap();
+        assert!(d.safety_a && !d.safety_b && d.mode_a == 1 && d.mode_b == 2 && d.routing == 1);
+        let d_model = crate::kolor::dirt::model(d);
+        assert_eq!(
+            d_model.build(&d_model.saved),
+            Some(kontra_ir::EffectKind::ColorSat(
+                crate::kolor::dirt::color_sat(d)
+            ))
+        );
+
+        // +26 $ENGINE_PAR_* rows (11 Bass Invader + 15 Dirt).
+        assert_eq!(crate::amps::bass_invader::rows().len(), 11);
+        assert_eq!(crate::kolor::dirt::rows().len(), 15);
     }
 }

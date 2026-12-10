@@ -21,7 +21,9 @@
 
 use std::sync::Arc;
 
+use kontra_design::place_at;
 use kontra_ui_model as model;
+use kontra_ui_pictures::Image;
 use morf::prelude::*;
 
 /// The cursor when the script sets no `WAVE_CURSOR_COLOR`.
@@ -107,14 +109,19 @@ pub(super) struct Look {
 impl Look {
     pub(super) fn of(w: &model::Widget) -> Self {
         let c = &w.colors;
+        let uvi = w.uvi_wave_view_request.as_ref().map(|r| &r.colors);
         Self {
             table: match w.kind {
                 model::Kind::Wavetable { three_d, parallax } => Some((three_d, parallax)),
                 _ => None,
             },
-            background: c.background,
-            wave: c.wave,
-            wave_end: c.wave_end,
+            background: c
+                .background
+                .or_else(|| uvi.and_then(|u| u.sample_name_background)),
+            wave: c
+                .wave
+                .or_else(|| uvi.and_then(|u| u.high_wave.or(u.low_wave))),
+            wave_end: c.wave_end.or_else(|| uvi.and_then(|u| u.low_wave)),
             frames: c.wavetable,
             frames_end: c.wavetable_end,
         }
@@ -400,17 +407,75 @@ fn line(
 pub(super) fn cursor(
     wave: &model::Waveform,
     c: &model::Colors,
+    uvi_cursor: Option<model::Rgba>,
     (w, h, s): (f64, f64, f64),
 ) -> Option<El> {
     // At the sample's start Kontakt 8 draws none: the rim shows (oracle
     // probe gate.ksp, a waveform before any note).
     let at = (wave.cursor_us > 0 && wave.length_us > 0)
         .then(|| (wave.cursor_us as f64 / wave.length_us as f64).clamp(0., 1.))?;
-    let ink = super::color(c.wave_cursor.unwrap_or(model::Rgba::rgb(CURSOR)));
-    Some(
-        block(s, h)
-            .radius(0.)
-            .fill(Fill::from(ink))
-            .at((at * w).min(w - s), 0.),
-    )
+    let ink = super::color(
+        c.wave_cursor
+            .or(uvi_cursor)
+            .unwrap_or(model::Rgba::rgb(CURSOR)),
+    );
+    Some(place_at(
+        block(s, h).radius(0.).fill(Fill::from(ink)),
+        (at * w).min(w - s) as f32,
+        0.0,
+    ))
+}
+
+/// Renders UVI `WaveView` chrome (background/axis when no peaks are loaded yet,
+/// plus optional manual sample name caption) from `req`.
+pub(super) fn uvi_overlay(
+    req: &model::UviWaveViewRequest,
+    bg: Option<model::Rgba>,
+    has_peaks: bool,
+    (w, h, scale): (f64, f64, f64),
+) -> Vec<El> {
+    let mut els = Vec::new();
+    if matches!(req.sample, model::UviWaveViewSample::Cleared) {
+        return els;
+    }
+    if !has_peaks {
+        if let Some(fill) = bg.or(req.colors.sample_name_background) {
+            els.push(block(w, h).radius(0.).fill(Fill::from(super::color(fill))));
+        }
+        let axis = req.colors.axis.unwrap_or(model::Rgba::rgb(0x4A_4A4A));
+        let line_h = scale.max(1.0);
+        els.push(place_at(
+            block(w, line_h)
+                .radius(0.)
+                .fill(Fill::from(super::color(axis))),
+            0.0,
+            ((h - line_h) * 0.5).max(0.0) as f32,
+        ));
+    }
+    if let model::UviWaveViewSample::Manual(path) = &req.sample
+        && !path.is_empty()
+    {
+        let label = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let fg = req
+            .colors
+            .sample_name
+            .unwrap_or(model::Rgba::rgb(0xFF_FFFF));
+        let tag_h = (14.0 * scale).min(h);
+        if let Some(tag_bg) = req.colors.sample_name_background {
+            els.push(
+                block(w, tag_h)
+                    .radius(0.)
+                    .fill(Fill::from(super::color(tag_bg))),
+            );
+        }
+        els.push(place_at(
+            text(label.to_owned())
+                .text_size((10.0 * scale).max(7.0))
+                .fill(Fill::from(super::color(fg)))
+                .lines(1),
+            (4.0 * scale) as f32,
+            (2.0 * scale) as f32,
+        ));
+    }
+    els
 }

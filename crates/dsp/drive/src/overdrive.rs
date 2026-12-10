@@ -170,7 +170,7 @@ impl Overdrive {
                 }
             }
             if let Some(table) = curve.first_chunk::<256>() {
-                run_chunk(
+                kontra_dsp_core::simd::drive::overdrive_stereo_chunk(
                     &mut self.ch,
                     chunk,
                     &mut gain,
@@ -178,7 +178,7 @@ impl Overdrive {
                     settled,
                     split,
                     smooth,
-                    |m| lookup_curve(table, m),
+                    table,
                 );
             } else {
                 run_chunk(
@@ -195,6 +195,147 @@ impl Overdrive {
             if !settled {
                 self.gain = gain;
             }
+        }
+    }
+
+    /// Returns `true` when the initial gain ramp has settled and the clipping
+    /// curve is a standard 256-point table eligible for SoA batch processing.
+    #[must_use]
+    #[inline]
+    pub fn is_batch_ready(&self) -> bool {
+        self.blocks == 0 && self.step == [0.0; 4] && self.curve.len() == 256
+    }
+
+    /// Returns the curve's raw data address when it is a 256-point table, for
+    /// O(1) homogeneous batch grouping across voices.
+    #[must_use]
+    #[inline]
+    pub fn curve_id(&self) -> usize {
+        if self.curve.len() == 256 {
+            self.curve.as_ptr() as usize
+        } else {
+            0
+        }
+    }
+
+    /// Drives 4 stereo voices in lockstep using 8-lane AVX2+FMA SoA batching
+    /// when all 4 voices are settled and share the same 256-point curve.
+    #[inline]
+    pub fn process_batch_4(mut units: [&mut Self; 4], mut io: [&mut [[f32; 2]]; 4]) {
+        let cid0 = units[0].curve_id();
+        if cid0 == 0
+            || !units
+                .iter()
+                .all(|u| u.is_batch_ready() && u.curve_id() == cid0)
+        {
+            for (u, buf) in units.iter_mut().zip(io.iter_mut()) {
+                u.process(buf);
+            }
+            return;
+        }
+        let total = io.iter().map(|b| b.len()).min().unwrap_or(0);
+        if total == 0 {
+            return;
+        }
+        let mut gains = [[0.0f32; 4]; 4];
+        let mut splits = [[0.0f32; 4]; 4];
+        let mut smooths = [[0.0f32; 4]; 4];
+        for (v, u) in units.iter_mut().enumerate() {
+            u.gain = u.target;
+            u.frames = BLOCK.saturating_sub((total as u32) % BLOCK);
+            if let (Some(g), Some(sp), Some(sm)) =
+                (gains.get_mut(v), splits.get_mut(v), smooths.get_mut(v))
+            {
+                *g = u.gain;
+                *sp = u.split;
+                *sm = u.smooth;
+            }
+        }
+        let [u0, u1, u2, u3] = &mut units;
+        let [b0, b1, b2, b3] = &mut io;
+        if let Some(table) = u0.curve.as_ref().first_chunk::<256>()
+            && let (Some(s0), Some(s1), Some(s2), Some(s3)) = (
+                b0.get_mut(..total),
+                b1.get_mut(..total),
+                b2.get_mut(..total),
+                b3.get_mut(..total),
+            )
+        {
+            kontra_dsp_core::simd::drive::overdrive_4voice_chunk(
+                [&mut u0.ch, &mut u1.ch, &mut u2.ch, &mut u3.ch],
+                [s0, s1, s2, s3],
+                gains,
+                splits,
+                smooths,
+                table,
+            );
+        }
+        for u in &mut units {
+            u.flush_ch();
+        }
+    }
+
+    /// Drives 8 stereo voices in lockstep using 16-lane AVX-512 SoA batching
+    /// when available (else 2x 4-voice AVX2).
+    #[inline]
+    pub fn process_batch_8(mut units: [&mut Self; 8], mut io: [&mut [[f32; 2]]; 8]) {
+        let cid0 = units[0].curve_id();
+        if cid0 == 0
+            || !units
+                .iter()
+                .all(|u| u.is_batch_ready() && u.curve_id() == cid0)
+        {
+            for (u, buf) in units.iter_mut().zip(io.iter_mut()) {
+                u.process(buf);
+            }
+            return;
+        }
+        let total = io.iter().map(|b| b.len()).min().unwrap_or(0);
+        if total == 0 {
+            return;
+        }
+        let mut gains = [[0.0f32; 4]; 8];
+        let mut splits = [[0.0f32; 4]; 8];
+        let mut smooths = [[0.0f32; 4]; 8];
+        for (v, u) in units.iter_mut().enumerate() {
+            u.gain = u.target;
+            u.frames = BLOCK.saturating_sub((total as u32) % BLOCK);
+            if let (Some(g), Some(sp), Some(sm)) =
+                (gains.get_mut(v), splits.get_mut(v), smooths.get_mut(v))
+            {
+                *g = u.gain;
+                *sp = u.split;
+                *sm = u.smooth;
+            }
+        }
+        let [u0, u1, u2, u3, u4, u5, u6, u7] = &mut units;
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = &mut io;
+        if let Some(table) = u0.curve.as_ref().first_chunk::<256>()
+            && let (Some(s0), Some(s1), Some(s2), Some(s3), Some(s4), Some(s5), Some(s6), Some(s7)) = (
+                b0.get_mut(..total),
+                b1.get_mut(..total),
+                b2.get_mut(..total),
+                b3.get_mut(..total),
+                b4.get_mut(..total),
+                b5.get_mut(..total),
+                b6.get_mut(..total),
+                b7.get_mut(..total),
+            )
+        {
+            kontra_dsp_core::simd::drive::overdrive_8voice_chunk(
+                [
+                    &mut u0.ch, &mut u1.ch, &mut u2.ch, &mut u3.ch, &mut u4.ch, &mut u5.ch,
+                    &mut u6.ch, &mut u7.ch,
+                ],
+                [s0, s1, s2, s3, s4, s5, s6, s7],
+                gains,
+                splits,
+                smooths,
+                table,
+            );
+        }
+        for u in &mut units {
+            u.flush_ch();
         }
     }
 
@@ -410,5 +551,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn batch_4_and_8_match_single_voice_overdrive_oracle() {
+        static CURVE: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| {
+            std::array::from_fn(|i| ((i as f32 - 128.0) / 36.0).tanh() * 0.72)
+        });
+        let make = |v: usize| {
+            let mut o = Overdrive::new(
+                Voicing {
+                    split_hz: [220.0 + v as f32 * 30.0, 20.6, 4.6],
+                    smooth_hz: [8.0, 1100.0 + v as f32 * 120.0, 3200.0 + v as f32 * 250.0],
+                    drive: 4.0 + v as f32 * 0.5,
+                    mix: 0.4,
+                    level: 0.447,
+                    curve: Cow::Borrowed(CURVE.as_slice()),
+                },
+                48_000,
+            );
+            let mut warm = [[0.0f32; 2]; 640];
+            o.process(&mut warm);
+            assert!(o.is_batch_ready());
+            o
+        };
+        let mut ref_units: [Overdrive; 8] = std::array::from_fn(make);
+        let mut b4_units: [Overdrive; 4] = std::array::from_fn(make);
+        let mut b8_units = ref_units.clone();
+
+        let src: Vec<Vec<[f32; 2]>> = (0..8)
+            .map(|v| {
+                (0..128)
+                    .map(|i| {
+                        let t = (i as f32 + v as f32 * 5.0) * 0.12;
+                        [0.45 * t.sin(), 0.4 * (t * 1.37).cos()]
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let mut ref_io = src.clone();
+        for (u, io) in ref_units.iter_mut().zip(&mut ref_io) {
+            u.process(io);
+        }
+
+        let mut io4: Vec<Vec<[f32; 2]>> = src.iter().take(4).cloned().collect();
+        {
+            let [u0, u1, u2, u3] = &mut b4_units;
+            if let [b0, b1, b2, b3] = io4.as_mut_slice() {
+                Overdrive::process_batch_4([u0, u1, u2, u3], [b0, b1, b2, b3]);
+            }
+        }
+        let err4 = io4
+            .iter()
+            .zip(&ref_io)
+            .flat_map(|(a, b)| a.iter().zip(b))
+            .map(|(x, y)| (x[0] - y[0]).abs().max((x[1] - y[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(err4 < 1e-5, "Overdrive::process_batch_4 err={err4:e}");
+
+        let mut io8 = src;
+        {
+            let [u0, u1, u2, u3, u4, u5, u6, u7] = &mut b8_units;
+            if let [b0, b1, b2, b3, b4, b5, b6, b7] = io8.as_mut_slice() {
+                Overdrive::process_batch_8(
+                    [u0, u1, u2, u3, u4, u5, u6, u7],
+                    [b0, b1, b2, b3, b4, b5, b6, b7],
+                );
+            }
+        }
+        let err8 = io8
+            .iter()
+            .zip(&ref_io)
+            .flat_map(|(a, b)| a.iter().zip(b))
+            .map(|(x, y)| (x[0] - y[0]).abs().max((x[1] - y[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(err8 < 1e-5, "Overdrive::process_batch_8 err={err8:e}");
     }
 }

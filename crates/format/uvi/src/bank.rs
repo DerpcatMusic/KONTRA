@@ -1,10 +1,12 @@
 //! A UFS bank opened for reading plus a disk-backed library adapter for standalone `.uvip` files.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use kontra_format::header::AudioHeader;
@@ -24,10 +26,43 @@ use crate::program::{Library, Sampled};
 
 const BLOCK: u32 = 512;
 const AUDIO_EXTS: &[&str] = &["wav", "flac", "aif", "aiff", "ogg"];
+const PROGRAM_EXTS: &[&str] = &["uvip", "m5p", "uvim"];
+
+pub(crate) fn is_program_path(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| PROGRAM_EXTS.iter().any(|p| ext.eq_ignore_ascii_case(p)))
+}
 
 fn is_audio(path: &str) -> bool {
     path.rsplit_once('.')
         .is_some_and(|(_, ext)| AUDIO_EXTS.iter().any(|a| ext.eq_ignore_ascii_case(a)))
+}
+
+fn open_directory(path: &Path, ufs: &Ufs) -> std::result::Result<Directory, Error> {
+    let namespace = &Namespaces::native().metadata;
+    match ufs.decode_directory_tree_lazy(namespace, is_audio) {
+        Ok(mut dir) => {
+            // Probe one deferred audio record when no eager mode-2/iLok member was
+            // seen so audio-only mode-2 or iLok banks are classified accurately.
+            let has_protected = dir
+                .files
+                .iter()
+                .any(|m| matches!(m.mode, Protection::Content | Protection::Unknown(_)));
+            if !has_protected
+                && let Some(first_deferred) = dir.files.iter_mut().find(|m| m.offset == 0)
+                && let Ok(resolved) = ufs.resolve_member(first_deferred)
+            {
+                *first_deferred = resolved;
+            }
+            Ok(dir)
+        }
+        Err(err) if err.chain().any(|c| c.is::<NeedsMetadataNamespace>()) => {
+            Err(classify_directory_error(path, err))
+        }
+        Err(_) => ufs
+            .decode_directory(namespace)
+            .map_err(|e| classify_directory_error(path, e)),
+    }
 }
 
 fn split_ref(reference: &str) -> Option<(bool, String)> {
@@ -101,6 +136,31 @@ impl ReadAt for UfsMemberReader<'_> {
     }
 }
 
+type BankCacheKey = (PathBuf, Option<SystemTime>, u64);
+
+const BANK_RECENT: usize = 4;
+
+#[derive(Default)]
+struct BankCache {
+    weak: HashMap<BankCacheKey, Weak<Bank>>,
+    recent: VecDeque<(BankCacheKey, Arc<Bank>)>,
+}
+
+static BANK_CACHE: LazyLock<Mutex<BankCache>> = LazyLock::new(Mutex::default);
+static BANK_OPENS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of real UFS bank opens (`Ufs::open` + directory decode) executed in this process.
+#[must_use]
+pub fn bank_open_count() -> usize {
+    BANK_OPENS.load(Ordering::Relaxed)
+}
+
+fn bank_cache_key(path: &Path) -> Option<BankCacheKey> {
+    let meta = std::fs::metadata(path).ok()?;
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    Some((canon, meta.modified().ok(), meta.len()))
+}
+
 pub(crate) struct Bank {
     path: PathBuf,
     ufs: Ufs,
@@ -111,11 +171,38 @@ pub(crate) struct Bank {
 }
 
 impl Bank {
+    /// Opens `path` using the process-wide `(path, mtime, len)` cache so
+    /// consecutive `load`, `Resources::open`, `RuntimeLibrary::open`, and
+    /// `cover` calls decrypt the UFS directory only once.
+    pub(crate) fn open_cached(path: &Path) -> std::result::Result<Arc<Self>, Error> {
+        let key = bank_cache_key(path);
+        if let Some(ref k) = key {
+            let mut cache = BANK_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(hit) = cache.weak.get(k).and_then(Weak::upgrade) {
+                return Ok(hit);
+            }
+            cache.weak.retain(|_, v| v.strong_count() > 0);
+        }
+        let opened = Arc::new(Self::open(path)?);
+        if let Some(k) = key {
+            let mut cache = BANK_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(hit) = cache.weak.get(&k).and_then(Weak::upgrade) {
+                return Ok(hit);
+            }
+            cache.weak.insert(k.clone(), Arc::downgrade(&opened));
+            cache.recent.retain(|(existing, _)| existing != &k);
+            if cache.recent.len() >= BANK_RECENT {
+                cache.recent.pop_front();
+            }
+            cache.recent.push_back((k, Arc::clone(&opened)));
+        }
+        Ok(opened)
+    }
+
     pub(crate) fn open(path: &Path) -> std::result::Result<Self, Error> {
+        BANK_OPENS.fetch_add(1, Ordering::Relaxed);
         let ufs = Ufs::open(path).map_err(|e| Error::new(path, "bank", format!("{e:#}")))?;
-        let directory = ufs
-            .decode_directory(&Namespaces::native().metadata)
-            .map_err(|e| classify_directory_error(path, e))?;
+        let directory = open_directory(path, &ufs)?;
         if let Some(Protection::Unknown(mode)) = directory
             .files
             .iter()
@@ -127,7 +214,9 @@ impl Bank {
                 "bank",
                 ProtectionStatus::protected(
                     ProtectionSystem::PaceIlok,
-                    format!("UFS bank uses unsupported protection mode {mode}"),
+                    format!(
+                        "PACE/iLok hardware or cloud license required (UFS protection mode {mode} is iLok-bound)"
+                    ),
                 ),
             ));
         }
@@ -179,15 +268,10 @@ impl Bank {
 
     pub(crate) fn inspect_protection(path: &Path) -> std::result::Result<ProtectionStatus, Error> {
         let ufs = Ufs::open(path).map_err(|e| Error::new(path, "bank", format!("{e:#}")))?;
-        match ufs.decode_directory(&Namespaces::native().metadata) {
+        match open_directory(path, &ufs) {
             Ok(dir) => Ok(directory_protection(path, &dir.files)),
-            Err(err) if err.chain().any(|c| c.is::<NeedsMetadataNamespace>()) => {
-                Ok(ProtectionStatus::protected(
-                    ProtectionSystem::PaceIlok,
-                    "UFS directory metadata is encrypted",
-                ))
-            }
-            Err(err) => Err(Error::new(path, "bank", format!("{err:#}"))),
+            Err(err) if err.protection.is_protected() => Ok(err.protection),
+            Err(err) => Err(err),
         }
     }
 
@@ -242,21 +326,38 @@ impl Bank {
         let mut paths: Vec<String> = files
             .into_iter()
             .filter_map(|m| m.path)
-            .filter(|p| p.to_ascii_lowercase().ends_with(".uvip"))
+            .filter(|p| is_program_path(p))
             .collect();
         paths.sort();
         Ok((paths, protection))
     }
 
-    pub(crate) fn resource(&self, path: &str) -> Option<Vec<u8>> {
-        let normalized = normalize_virtual_path(path);
-        let found = self.lookup(&normalized).or_else(|| {
-            let name = normalized.rsplit('/').next()?.to_ascii_lowercase();
-            match self.by_name.get(&name).map(Vec::as_slice) {
-                Some([only]) => Some(*only),
-                _ => None,
-            }
-        })?;
+    /// Reads a resource (`png`, `svg`, `ttf`, `lua`, etc.) from the bank,
+    /// resolving `$/` bank-root paths, relative paths against `script_dir`,
+    /// suffix-matched nested folders, and unique filename fallback.
+    pub(crate) fn resource_from(&self, script_dir: Option<&str>, path: &str) -> Option<Vec<u8>> {
+        let (rooted, cleaned) = split_ref(path)?;
+        let dir = script_dir
+            .map(str::trim)
+            .filter(|d| !d.is_empty() && *d != ".");
+        let joined = if !rooted && let Some(dir) = dir {
+            normalize_virtual_path(&format!("{dir}/{cleaned}"))
+        } else {
+            normalize_virtual_path(&cleaned)
+        };
+        let plain = normalize_virtual_path(&cleaned);
+        let found = self
+            .lookup(&joined)
+            .or_else(|| (plain != joined).then(|| self.lookup(&plain)).flatten())
+            .or_else(|| {
+                let base = joined.rsplit('/').next()?.to_ascii_lowercase();
+                self.resolve_by_name(&base, &joined).or_else(|| {
+                    match self.by_name.get(&base).map(Vec::as_slice) {
+                        Some([only]) => Some(*only),
+                        _ => None,
+                    }
+                })
+            })?;
         self.read(self.directory.files.get(found)?).ok()
     }
 
@@ -293,8 +394,9 @@ impl Bank {
     }
 
     fn read(&self, member: &Member) -> Result<Vec<u8>> {
+        let resolved = self.ufs.resolve_member(member)?;
         self.ufs
-            .read_member(member, self.directory.metadata_key, self.content_key)
+            .read_member(&resolved, self.directory.metadata_key, self.content_key)
     }
 
     fn resolve(&self, program_dir: &str, reference: &str) -> Option<usize> {
@@ -385,9 +487,10 @@ impl Bank {
     }
 
     fn open_sample(&self, member: &Member) -> Result<Sampled> {
+        let resolved = self.ufs.resolve_member(member)?;
         let (offset, size, key) =
             self.ufs
-                .locate(member, self.directory.metadata_key, self.content_key)?;
+                .locate(&resolved, self.directory.metadata_key, self.content_key)?;
         let keystream = key.map(|key| block_keystream(key, offset, BLOCK));
         let reader = TransformedReader::new(
             UfsMemberReader {
@@ -429,22 +532,20 @@ fn directory_protection(path: &Path, files: &[Member]) -> ProtectionStatus {
     {
         return ProtectionStatus::protected(
             ProtectionSystem::PaceIlok,
-            format!("UFS bank uses unsupported protection mode {mode}"),
+            format!(
+                "PACE/iLok hardware or cloud license required (UFS protection mode {mode} is iLok-bound)"
+            ),
         );
     }
     if !files.iter().any(|m| m.mode == Protection::Content) || Bank::has_cached_key(path) {
         return ProtectionStatus::Open;
     }
-    if files.iter().any(|m| {
-        m.mode == Protection::Content
-            && (45..=16 << 20).contains(&m.size)
-            && m.name.to_ascii_lowercase().ends_with(".png")
-    }) {
+    if uvi_file::access::has_verifiable_content(files) {
         ProtectionStatus::Open
     } else {
         ProtectionStatus::protected(
             ProtectionSystem::PaceIlok,
-            "PACE/iLok-protected UFS bank (encrypted content)",
+            "PACE/iLok-protected UFS bank (encrypted content without verifiable header)",
         )
     }
 }
@@ -546,6 +647,73 @@ impl Library for Bank {
                         .is_none_or(|pre| p.to_ascii_lowercase().starts_with(pre))
             })
             .collect()
+    }
+
+    fn text_resource(&self, program_dir: &str, reference: &str) -> Option<String> {
+        let bytes =
+            self.resource_from((!program_dir.is_empty()).then_some(program_dir), reference)?;
+        String::from_utf8(bytes).ok()
+    }
+}
+
+/// Thread-safe disk resource resolver for standalone `.uvip`/`.m5p`/`.uvim` files.
+pub(crate) struct DiskResources {
+    root: PathBuf,
+    program_dir: PathBuf,
+    dir_cache: Mutex<DirCache>,
+}
+
+impl DiskResources {
+    pub(crate) fn new(uvip_path: &Path) -> Self {
+        let abs = std::path::absolute(uvip_path).unwrap_or_else(|_| uvip_path.to_path_buf());
+        let program_dir = abs
+            .parent()
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        let root = find_disk_root(&program_dir);
+        Self {
+            root,
+            program_dir,
+            dir_cache: Mutex::new(DirCache::new()),
+        }
+    }
+
+    pub(crate) fn resource_from(&self, script_dir: Option<&str>, path: &str) -> Option<Vec<u8>> {
+        let (rooted, cleaned) = split_ref(path)?;
+        let dir = script_dir
+            .map(str::trim)
+            .filter(|d| !d.is_empty() && *d != ".");
+        let joined = if !rooted && let Some(dir) = dir {
+            normalize_virtual_path(&format!("{dir}/{cleaned}"))
+        } else {
+            normalize_virtual_path(&cleaned)
+        };
+        let plain = normalize_virtual_path(&cleaned);
+        let root = self.root.canonicalize().ok()?;
+        let mut cache = self
+            .dir_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let candidates: [(&Path, &str); 4] = if rooted {
+            [
+                (&self.root, joined.as_str()),
+                (&self.root, plain.as_str()),
+                (&self.program_dir, joined.as_str()),
+                (&self.program_dir, plain.as_str()),
+            ]
+        } else {
+            [
+                (&self.program_dir, joined.as_str()),
+                (&self.root, joined.as_str()),
+                (&self.program_dir, plain.as_str()),
+                (&self.root, plain.as_str()),
+            ]
+        };
+        let target = candidates.iter().find_map(|(base, rel)| {
+            let p = resolve_case_insensitive_bounded(base, &self.root, rel, Some(&mut cache))?;
+            let canon = p.canonicalize().ok()?;
+            (canon.starts_with(&root) && canon.is_file()).then_some(canon)
+        })?;
+        std::fs::read(target).ok()
     }
 }
 
@@ -682,6 +850,12 @@ impl Library for DiskLibrary {
         });
         out
     }
+
+    fn text_resource(&self, program_dir: &str, reference: &str) -> Option<String> {
+        let joined = join_script_ref(program_dir, reference);
+        let file = self.resolve_file(&joined)?;
+        std::fs::read_to_string(file).ok()
+    }
 }
 
 fn walk_disk(root: &Path, dir: &Path, visit: &mut impl FnMut(String, &Path)) {
@@ -711,7 +885,7 @@ fn programs(directory: &Directory) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter_map(|(i, m)| Some((m.path.as_deref()?, i)))
-        .filter(|(p, _)| p.to_ascii_lowercase().ends_with(".uvip"))
+        .filter(|(p, _)| is_program_path(p))
         .collect();
     found.sort();
     found.into_iter().map(|(_, i)| i).collect()
@@ -725,7 +899,7 @@ pub struct RuntimeSample {
 }
 
 enum RuntimeSource {
-    Bank(Box<Bank>),
+    Bank(Arc<Bank>),
     Disk(DiskLibrary),
 }
 
@@ -748,7 +922,7 @@ impl RuntimeLibrary {
     #[must_use]
     pub fn open(path: &Path) -> Option<Self> {
         if let Some((bank_path, member)) = crate::split(path) {
-            let bank = Bank::open(&bank_path).ok()?;
+            let bank = Bank::open_cached(&bank_path).ok()?;
             let in_bank = if member.is_empty() {
                 bank.programs()
                     .first()
@@ -759,7 +933,7 @@ impl RuntimeLibrary {
             };
             let program_dir = in_bank.rsplit_once('/').map_or("", |(d, _)| d).to_owned();
             return Some(Self {
-                source: RuntimeSource::Bank(Box::new(bank)),
+                source: RuntimeSource::Bank(bank),
                 program_dir,
             });
         }

@@ -129,7 +129,7 @@ pub fn feedback_rows() -> [(&'static str, ir::KnobTarget, ir::Law); 8] {
 /// per envelope unit; gain `(x − ½)·12` dB above the centre, `·48` below.
 /// The core's follower rates and thresholds (in `kontra-dsp-dynamics`) come
 /// from process [ref] and reset [ref].
-fn transient(attack: f32, sustain: f32, gain: f32, clip: bool) -> ir::Transient {
+pub fn transient(attack: f32, sustain: f32, gain: f32, clip: bool) -> ir::Transient {
     let [attack, sustain, gain] = [attack, sustain, gain].map(|x| x.clamp(0.0, 1.0) - 0.5);
     ir::Transient {
         attack: 2.0 * attack * 120.0,
@@ -170,9 +170,15 @@ fn feedback(
         makeup_db: 50.0 * makeup - 40.0 + drive_db,
         makeup_slope: 0.0,
         link,
+        link_mode: if link {
+            ir::CompLinkMode::StereoMax
+        } else {
+            ir::CompLinkMode::Unlinked
+        },
         mix,
         detector: ir::Detector::Output,
         sidechain_hz: hq.then_some(10.0),
+        sidechain_bus: None,
     }
 }
 

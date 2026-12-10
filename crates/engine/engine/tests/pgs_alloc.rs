@@ -186,6 +186,7 @@ fn note_controller_and_ui_callbacks_do_not_allocate_for_pgs() {
         arrays: vec![],
         hears_own_releases: false,
         held_release_ends_children: false,
+        midi_channel: None,
     });
     let mut e = Engine::new(Arc::new(plan), store.client(), 48_000);
     let budget = e.pgs_budget();

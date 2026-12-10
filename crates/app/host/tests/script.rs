@@ -1662,6 +1662,7 @@ fn a_script_moves_a_group_onto_a_bus() {
             output: 0,
             muted: false,
             solo: false,
+            solo_safe: false,
             enabled: true,
             mods: Vec::new(),
             blends: Vec::new(),
@@ -3203,6 +3204,8 @@ fn a_script_loads_a_library_response_into_a_convolution() {
             size: [1.0, 1.0],
             length: 1.0,
             window_whole: false,
+            rate_divisor: 1.0,
+            er_lr_boundary: None,
         },
     )];
     plan.responses = vec![(
@@ -3338,6 +3341,8 @@ fn a_time_after_a_load_in_one_callback_keeps_the_new_response() {
         size: [1.0, 1.0],
         length: 1.0,
         window_whole: false,
+        rate_divisor: 1.0,
+        er_lr_boundary: None,
     };
     plan.impulse_laws = vec![("room".into(), law)];
     let sample = |name: &str| ir::Sample {
@@ -3424,6 +3429,8 @@ fn a_scripts_convolution_predelay_prepares_its_response_again() {
         size: [1.0, 1.0],
         length: 1.0,
         window_whole: false,
+        rate_divisor: 1.0,
+        er_lr_boundary: None,
     };
     plan.impulse_laws = vec![("half".into(), law)];
     plan.responses = vec![(
@@ -4096,6 +4103,7 @@ fn get_folder_patch_returns_prepared_directory() {
             links: vec![],
             container: None,
             player: false,
+            midi_channel: None,
         }],
         ..ir::Instrument::DEFAULT
     };
@@ -4748,24 +4756,31 @@ fn an_uncarried_modules_controls_hold_what_a_script_sets() {
         dry: 0.0,
     });
     plan.inserts = vec![pass.clone(), pass];
-    // Slot 0 holds a Supercharger GT (46), slot 1 a Jump (31).
-    plan.slot_shapes.saved_types = vec![(ir::RackAt::Inserts, 0, 46), (ir::RackAt::Inserts, 1, 31)];
+    // Slot 0 holds AET Filter (25), slot 1 a Jump (31).
+    plan.slot_shapes.saved_types = vec![(ir::RackAt::Inserts, 0, 25), (ir::RackAt::Inserts, 1, 31)];
     // What the instrument saved there (the translator's held seeds).
-    let link = ir::held_key("$ENGINE_PAR_SUPERGT_CHANNEL_LINK_MODE");
+    let link = ir::held_key("$ENGINE_PAR_EXP_FILTER_MORPH");
     plan.slot_shapes.held = vec![(ir::RackAt::Inserts, 0, link, 1)];
     let script = kontra_ksp::compile(
         "on init
             declare $saved
-            $saved := get_engine_par($ENGINE_PAR_SUPERGT_CHANNEL_LINK_MODE, -1, 0, 1)
-            set_engine_par($ENGINE_PAR_SUPERGT_CHANNEL_LINK_MODE, 2, -1, 0, 1)
-            set_engine_par($ENGINE_PAR_SUPERGT_CHANNEL_LINK_MODE, 1, -1, 1, 1)
-            message($saved & \" \" & get_engine_par($ENGINE_PAR_SUPERGT_CHANNEL_LINK_MODE, -1, 0, 1) ...
-                & \" \" & get_engine_par($ENGINE_PAR_SUPERGT_CHANNEL_LINK_MODE, -1, 1, 1))
+            $saved := get_engine_par($ENGINE_PAR_EXP_FILTER_MORPH, -1, 0, 1)
+            set_engine_par($ENGINE_PAR_EXP_FILTER_MORPH, 2, -1, 0, 1)
+            set_engine_par($ENGINE_PAR_EXP_FILTER_MORPH, 1, -1, 1, 1)
+            message($saved & \" \" & get_engine_par($ENGINE_PAR_EXP_FILTER_MORPH, -1, 0, 1) ...
+                & \" \" & get_engine_par($ENGINE_PAR_EXP_FILTER_MORPH, -1, 1, 1))
         end on",
         &[],
     )
     .unwrap();
-    plan.scripts = vec![kontra_host::script::plan(&script, &[], &[])];
+    let mut sp = kontra_host::script::plan(&script, &[], &[]);
+    let idx = script
+        .symbols
+        .iter()
+        .position(|s| s.as_ref() == "$ENGINE_PAR_EXP_FILTER_MORPH")
+        .unwrap();
+    sp.module_pars.by_id[idx] = Some(kontra_engine::EnginePar::Opaque(link));
+    plan.scripts = vec![sp];
     let e = Engine::new(Arc::new(plan), store.client(), RATE);
     assert_eq!(e.unhandled_actions(), vec![]);
     assert_eq!(e.last_message(), "1 2 0");
@@ -4780,15 +4795,28 @@ fn a_set_outside_what_a_control_takes_is_refused() {
     use kontra_engine::ir;
     let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
     let mut plan = Plan::new(vec![zone(&mut store, 0.5, 0)], 16);
+    let k = kontra_kontakt_effects::supergt::INIT;
+    let model = kontra_kontakt_effects::supergt::MODULE.knob_model(&[
+        k.trim,
+        k.saturation,
+        k.character,
+        k.sat_mode,
+        k.char_mode,
+        k.compress,
+        k.attack,
+        k.release,
+        k.hpf_mode,
+        k.mix,
+        1.0,
+    ]);
     plan.inserts = vec![Some(ir::Effect {
-        kind: ir::EffectKind::Gain(1.0),
+        kind: model.build(&model.saved).unwrap(),
         bypass: false,
         output: 1.0,
         dry: 0.0,
     })];
     plan.slot_shapes.saved_types = vec![(ir::RackAt::Inserts, 0, 46)];
-    let link = ir::held_key("$ENGINE_PAR_SUPERGT_CHANNEL_LINK_MODE");
-    plan.slot_shapes.held = vec![(ir::RackAt::Inserts, 0, link, 1)];
+    plan.slot_models = vec![(ir::RackAt::Inserts, 0, model)];
     let script = kontra_ksp::compile(
         "on init
             declare @t
@@ -4808,7 +4836,7 @@ fn a_set_outside_what_a_control_takes_is_refused() {
 }
 
 /// A module a script loads answers reads at once with Kontakt's fresh
-/// values (a held control: Psyche Delay's TIME_UNIT, as a fresh unit holds it).
+/// values (a held control: AET Filter's EXP_FILTER_MORPH, as a fresh unit holds it).
 #[test]
 fn a_loaded_module_reads_its_fresh_values() {
     use kontra_engine::ir;
@@ -4822,10 +4850,10 @@ fn a_loaded_module_reads_its_fresh_values() {
     };
     plan.inserts = vec![Some(unit(ir::EffectKind::Gain(1.0)))];
     plan.slot_shapes.types = vec![ir::SlotType {
-        id: 46,
+        id: 25,
         subtype: false,
         reads: 0,
-        kind: 46,
+        kind: 25,
         effect: Some(unit(ir::EffectKind::Stereo {
             width: 0.5,
             pan: 0.0,
@@ -4833,17 +4861,24 @@ fn a_loaded_module_reads_its_fresh_values() {
         laws: Vec::new().into(),
         model: None,
     }];
-    let mode = ir::held_key("$ENGINE_PAR_SUPERGT_CHANNEL_LINK_MODE");
-    plan.slot_shapes.fresh = vec![(46, mode, 1), (40, mode, 2)];
+    let mode = ir::held_key("$ENGINE_PAR_EXP_FILTER_MORPH");
+    plan.slot_shapes.fresh = vec![(25, mode, 1), (40, mode, 2)];
     let script = kontra_ksp::compile(
         "on init
-            set_engine_par($ENGINE_PAR_EFFECT_TYPE, 46, -1, 0, 1)
-            message(get_engine_par($ENGINE_PAR_SUPERGT_CHANNEL_LINK_MODE, -1, 0, 1))
+            set_engine_par($ENGINE_PAR_EFFECT_TYPE, 25, -1, 0, 1)
+            message(get_engine_par($ENGINE_PAR_EXP_FILTER_MORPH, -1, 0, 1))
         end on",
         &[],
     )
     .unwrap();
-    plan.scripts = vec![kontra_host::script::plan(&script, &[], &[])];
+    let mut sp = kontra_host::script::plan(&script, &[], &[]);
+    let idx = script
+        .symbols
+        .iter()
+        .position(|s| s.as_ref() == "$ENGINE_PAR_EXP_FILTER_MORPH")
+        .unwrap();
+    sp.module_pars.by_id[idx] = Some(kontra_engine::EnginePar::Opaque(mode));
+    plan.scripts = vec![sp];
     let e = Engine::new(Arc::new(plan), store.client(), RATE);
     assert_eq!(e.last_message(), "1");
 }
@@ -5147,9 +5182,11 @@ fn interacting_knobs_rebuild_the_slot_in_any_order() {
             makeup_db: 50.0 * makeup - 40.0 + 50.0 * input - 10.0,
             makeup_slope: 0.0,
             link: true,
+            link_mode: ir::CompLinkMode::StereoMax,
             mix: 1.0,
             detector: ir::Detector::Output,
             sidechain_hz: None,
+            sidechain_bus: None,
         }))
     }
     struct Model;
@@ -5220,9 +5257,11 @@ fn a_restored_type_in_an_empty_slot_reads_and_moves_its_modelled_knobs() {
             makeup_db: 50.0 * makeup - 40.0,
             makeup_slope: 0.0,
             link: true,
+            link_mode: ir::CompLinkMode::StereoMax,
             mix: 1.0,
             detector: ir::Detector::Output,
             sidechain_hz: None,
+            sidechain_bus: None,
         }))
     }
     struct Model;
@@ -6164,7 +6203,7 @@ fn detections_measure_a_zones_sample_in_init() {
         end on",
     );
     level(&mut e, &[]);
-    assert_eq!(e.last_message(), "690 -6 -1");
+    assert_eq!(e.last_message(), "690 -6 0");
 }
 
 /// Measured (Kontakt 8.13, probes/ksp/detect_tone.kspp, the same 1 s 440 Hz
@@ -7547,6 +7586,8 @@ fn convolution_engine(store: &mut Store, taps: &[f32], script: &str) -> Engine {
         size: [1.0, 1.0],
         length: 1.0,
         window_whole: false,
+        rate_divisor: 1.0,
+        er_lr_boundary: None,
     };
     plan.impulse_laws = vec![("taps".into(), law)];
     plan.responses = vec![(

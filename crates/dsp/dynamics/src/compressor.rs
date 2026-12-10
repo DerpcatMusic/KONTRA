@@ -113,7 +113,7 @@ struct BusState {
     slow_db: f32,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Compressor {
     s: Settings,
     rate: u32,
@@ -493,6 +493,28 @@ impl Compressor {
     #[must_use]
     pub fn reduction(&self) -> [f32; 2] {
         self.reduction
+    }
+
+    /// Sets stereo detector linking (`COMP_LINK`).
+    pub fn set_link(&mut self, link: bool) {
+        self.s.link = link;
+    }
+
+    /// Sets detector type (`TYPE`) and updates coefficients at `rate` Hz.
+    pub fn set_detector(&mut self, detector: Detector, rate: u32) {
+        let mut next = self.s;
+        next.detector = detector;
+        self.set(next, rate);
+    }
+
+    /// Clears all detector, sidechain, and gain-reduction states.
+    pub fn reset(&mut self) {
+        self.reduction = [0.0; 2];
+        self.hold = [0.0; 2];
+        self.envelope = [0.0; 2];
+        self.enh = [EnhancedState::default(); 2];
+        self.bus = [BusState::default(); 2];
+        self.keyed = [[0.0; 2]; 2];
     }
 }
 

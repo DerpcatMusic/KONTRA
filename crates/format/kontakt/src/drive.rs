@@ -301,43 +301,7 @@ pub(crate) fn route(
     name: &str,
     intensity: f32,
 ) -> Option<ir::ModRoute> {
-    // A release-trigger counter is read at note-on only; a voice's effect
-    // never sees it, so it is reported instead.
-    if matches!(source, ir::Source::HeldTime { .. }) {
-        return None;
-    }
-    let (param, scale) = match name {
-        "formantTalk" => (ir::EffectParam::FormantTalk, 1.0),
-        "formantSize" => (ir::EffectParam::FormantSize, 1.0),
-        "formantSharp" => (ir::EffectParam::FormantSharp, 1.0),
-        "shaper" | "distortionIntensity" => (ir::EffectParam::ShaperAmount, 1.0),
-        "bitdepth" => (ir::EffectParam::CrushBits, 16.0),
-        "downsample" => (ir::EffectParam::CrushRate, 1.0),
-        // The legacy EQ's centre is 20·1000^v (eq-kontakt.md §1.1), its
-        // source scaled by 0.5 (compiler string [ref]).
-        _ => match name
-            .strip_prefix("eqFreq")
-            .and_then(|n| n.parse::<u8>().ok())
-        {
-            Some(n @ 1..=3) => (ir::EffectParam::BellOctaves(n - 1), 0.5 * 1000f32.log2()),
-            _ => return None,
-        },
-    };
-    Some(
-        ir::ModRoute::new(
-            source,
-            ir::ParamAddr::EffectParam { insert, param },
-            intensity * scale,
-        )
-        .span(scale)
-        .law(
-            if param == ir::EffectParam::ShaperAmount && name == "distortionIntensity" {
-                ir::RouteLaw::Unipolar
-            } else {
-                ir::RouteLaw::Linear
-            },
-        ),
-    )
+    crate::modulation::slot_route(source, insert, name, intensity)
 }
 
 /// Reports the routes the engine cannot apply (KT-25): any `FilterCutoff`,

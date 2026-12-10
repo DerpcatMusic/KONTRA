@@ -1,12 +1,15 @@
-//! UVI programs (`.uvip`, stored in `.ufs` banks or standalone on disk) read
-//! into the instrument model.
+//! UVI programs (`.uvip`, `.m5p`) and multis (`.uvim`), stored in `.ufs`
+//! banks or standalone on disk, read into the instrument model.
 
 mod bank;
 mod keys;
+mod macro_page;
+mod multi;
 mod program;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use kontra_format::{
     Confidence, EntryRef, Format, FormatError, FormatId, LoadCx, ProtectionStatus,
@@ -14,7 +17,8 @@ use kontra_format::{
 };
 use kontra_ir as ir;
 
-pub use bank::{RuntimeLibrary, RuntimeSample};
+pub use bank::{RuntimeLibrary, RuntimeSample, bank_open_count};
+pub use macro_page::{MacroControl, MacroPage, MacroStyle, parse_macro_page};
 pub use program::Swap;
 pub use uvi_file::mapping::{MappingEntry, parse_mapping_xml};
 
@@ -115,15 +119,19 @@ impl From<Error> for FormatError {
     }
 }
 
-/// Whether `path` addresses a program inside a UFS bank or a standalone `.uvip` file.
+/// Whether `path` addresses a program/multi inside a UFS bank or a standalone
+/// `.uvip`/`.m5p`/`.uvim` file.
 #[must_use]
 pub fn is_uvi(path: &Path) -> bool {
-    is_standalone_uvip(path) || split(path).is_some()
+    is_standalone_uvi(path) || split(path).is_some()
 }
 
-fn is_standalone_uvip(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("uvip"))
+fn is_standalone_uvi(path: &Path) -> bool {
+    path.extension().is_some_and(|e| {
+        e.eq_ignore_ascii_case("uvip")
+            || e.eq_ignore_ascii_case("m5p")
+            || e.eq_ignore_ascii_case("uvim")
+    })
 }
 
 /// Inspects whether the UFS bank (or program path inside it) is open or DRM-protected.
@@ -131,7 +139,7 @@ pub fn inspect_protection(path: &Path) -> Result<ProtectionStatus, Error> {
     if let Some((bank_path, _)) = split(path) {
         return bank::Bank::inspect_protection(&bank_path);
     }
-    if is_standalone_uvip(path) {
+    if is_standalone_uvi(path) {
         return Ok(ProtectionStatus::Open);
     }
     Err(Error::new(
@@ -176,14 +184,27 @@ fn load_with_read_error<E: From<Error>>(
     read_error: impl FnOnce(&Path, std::io::Error) -> E,
 ) -> Result<ir::Instrument, E> {
     if let Some((bank_path, member)) = split(path) {
-        let bank = bank::Bank::open(&bank_path)?;
+        let bank = bank::Bank::open_cached(&bank_path)?;
         let (in_bank, text) = bank
             .program_text(&member)
             .map_err(|e| Error::new(path, "program", format!("{e:#}")))?;
         let folder = in_bank.rsplit_once('/').map_or("", |(folder, _)| folder);
-        return Ok(translate_program(path, &text, folder, &bank, swaps)?);
+        return Ok(translate_program(
+            path,
+            &text,
+            folder,
+            bank.as_ref(),
+            swaps,
+            &|ref_path| {
+                let (m_path, m_text) = bank
+                    .program_text(ref_path)
+                    .map_err(|e| Error::new(path, "multi part", format!("{e:#}")))?;
+                let m_dir = m_path.rsplit_once('/').map_or("", |(d, _)| d).to_owned();
+                Ok((m_dir, m_text))
+            },
+        )?);
     }
-    if is_standalone_uvip(path) {
+    if is_standalone_uvi(path) {
         let bytes = std::fs::read(path).map_err(|err| read_error(path, err))?;
         let text = uvi_file::crypto::decode_program_bytes(
             &bytes,
@@ -191,9 +212,36 @@ fn load_with_read_error<E: From<Error>>(
         )
         .map_err(|e| Error::new(path, "program", format!("{e:#}")))?;
         let disk = bank::DiskLibrary::new(path);
-        return Ok(translate_program(path, &text, "", &disk, swaps)?);
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        return Ok(translate_program(
+            path,
+            &text,
+            "",
+            &disk,
+            swaps,
+            &|ref_path| {
+                let cleaned = ref_path
+                    .trim_start_matches("$/")
+                    .trim_start_matches('$')
+                    .trim_start_matches('/');
+                let candidate = base_dir.join(cleaned);
+                let raw = std::fs::read(&candidate)
+                    .map_err(|e| Error::new(&candidate, "multi part", e))?;
+                let decoded = uvi_file::crypto::decode_program_bytes(
+                    &raw,
+                    &uvi_file::access::Namespaces::native().program,
+                )
+                .map_err(|e| Error::new(&candidate, "multi part", format!("{e:#}")))?;
+                Ok((String::new(), decoded))
+            },
+        )?);
     }
-    Err(Error::new(path, "address", "no .ufs bank or .uvip file in the path").into())
+    Err(Error::new(
+        path,
+        "address",
+        "no .ufs bank or .uvip/.m5p/.uvim file in the path",
+    )
+    .into())
 }
 
 fn translate_program<L: program::Library>(
@@ -202,16 +250,24 @@ fn translate_program<L: program::Library>(
     folder: &str,
     library: &L,
     swaps: &dyn Fn(&ir::Script) -> Vec<Swap>,
+    resolve_program: &multi::ProgramResolver<'_>,
 ) -> Result<ir::Instrument, Error> {
     let doc = uvi_file::parse_program_xml(text)
         .map_err(|e| Error::new(path, "program XML", format!("{e:#}")))?;
     let root = doc.root_element();
+    if let Some(multi_node) = if root.has_tag_name("Multi") {
+        Some(root)
+    } else {
+        root.children().find(|n| n.has_tag_name("Multi"))
+    } {
+        return multi::translate_multi(path, multi_node, folder, library, swaps, resolve_program);
+    }
     let root = if root.has_tag_name("Program") {
         root
     } else {
         root.children()
             .find(|n| n.has_tag_name("Program"))
-            .ok_or_else(|| Error::new(path, "program XML", "no Program element"))?
+            .ok_or_else(|| Error::new(path, "program XML", "no Program or Multi element"))?
     };
     let unfinished =
         program::unfinished(root, folder, library).map_err(|e| Error::new(path, "program", e))?;
@@ -222,30 +278,71 @@ fn translate_program<L: program::Library>(
     })
 }
 
-/// The files of the bank a program lies in, for its script's pictures.
-pub struct Resources(Option<bank::Bank>);
+enum ResourceBacking {
+    Bank(Arc<bank::Bank>),
+    Disk(bank::DiskResources),
+}
+
+/// The files of the bank (or disk folder for standalone `.uvip`/`.m5p`) a
+/// program lies in, for its script's pictures, SVGs, and fonts.
+pub struct Resources(Option<ResourceBacking>);
 
 impl Resources {
     #[must_use]
     pub fn open(path: &Path) -> Self {
-        Self(split(path).and_then(|(bank, _)| bank::Bank::open(&bank).ok()))
+        if let Some((bank, _)) = split(path) {
+            Self(
+                bank::Bank::open_cached(&bank)
+                    .ok()
+                    .map(ResourceBacking::Bank),
+            )
+        } else if is_standalone_uvi(path) {
+            Self(Some(ResourceBacking::Disk(bank::DiskResources::new(path))))
+        } else {
+            Self(None)
+        }
     }
 
     #[must_use]
     pub fn read(&self, path: &str) -> Option<Vec<u8>> {
-        self.0.as_ref()?.resource(path)
+        self.read_from(None, path)
     }
+
+    /// Reads a resource relative to `script_dir` when `path` is not bank-rooted (`$/...`).
+    #[must_use]
+    pub fn read_from(&self, script_dir: Option<&str>, path: &str) -> Option<Vec<u8>> {
+        match self.0.as_ref()? {
+            ResourceBacking::Bank(b) => b.resource_from(script_dir, path),
+            ResourceBacking::Disk(d) => d.resource_from(script_dir, path),
+        }
+    }
+}
+
+/// Loads and parses a Falcon XML Info/Macro page from a `.ufs` bank member or
+/// standalone `.uvip`/`.m5p` file, if present.
+#[must_use]
+pub fn load_macro_page(path: &Path) -> Option<MacroPage> {
+    let text = if let Some((bank_path, member)) = split(path) {
+        let bank = bank::Bank::open_cached(&bank_path).ok()?;
+        bank.program_text(&member).ok()?.1
+    } else if is_standalone_uvi(path) {
+        let bytes = std::fs::read(path).ok()?;
+        decode_program_text(&bytes)?
+    } else {
+        return None;
+    };
+    parse_macro_page(&text)
 }
 
 /// Cover or splash picture for the bank at `path`.
 #[must_use]
 pub fn cover(path: &Path) -> Option<Vec<u8>> {
-    bank::Bank::open(path).ok()?.cover()
+    bank::Bank::open_cached(path).ok()?.cover()
 }
 
 /// Splits a virtual bank-member path into `(bank_path, member)`.
 fn split(path: &Path) -> Option<(PathBuf, String)> {
-    if is_standalone_uvip(path) && path.is_file() {
+    if is_standalone_uvi(path) && path.is_file() {
         return None;
     }
     let bank = path
@@ -266,15 +363,22 @@ impl Format for Uvi {
 
     fn sniff(&self, path: &Path, head: &[u8]) -> Confidence {
         if let Some((_, member)) = split(path) {
-            return if head.starts_with(b"UFS2") || !member.is_empty() {
+            return if head.starts_with(b"UFS2")
+                || head.starts_with(b"UviFS")
+                || head.starts_with(b"UVI S")
+                || !member.is_empty()
+            {
                 Confidence::Exact
             } else {
                 Confidence::Extension
             };
         }
-        if is_standalone_uvip(path) {
+        if is_standalone_uvi(path) {
+            if head.starts_with(b"PK\x03\x04") || head.starts_with(b"UVI4") {
+                return Confidence::Exact;
+            }
             let trimmed = head_text(head).trim_start();
-            return if ["<?xml", "<UVI4", "<Program"]
+            return if ["<?xml", "<UVI4", "<Program", "<Multi"]
                 .iter()
                 .any(|p| trimmed.starts_with(p))
             {
@@ -368,7 +472,7 @@ fn scan_file(path: &Path, out: &mut dyn ScanSink) {
             }
             Err(err) => out.issue(path, err.to_string(), err.protection),
         }
-    } else if is_standalone_uvip(path) {
+    } else if is_standalone_uvi(path) {
         out.entry(ScanEntry {
             format: FormatId::Uvi,
             path: path.to_path_buf(),
@@ -576,6 +680,280 @@ mod tests {
                 .all(|d| d.impact != ir::Impact::Broken),
             "unexpected broken diagnostics: {:?}",
             inst.diagnostics
+        );
+    }
+
+    #[test]
+    fn standalone_m5p_and_uvim_multi_load_all_parts_with_transforms() {
+        let root = std::env::temp_dir().join(format!("kontra-uvi-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Samples")).unwrap();
+
+        // Minimal 16-bit mono PCM WAV (16 frames).
+        let mut wav = Vec::new();
+        let data_bytes = 32u32;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(wav.len() + data_bytes as usize, 0);
+        std::fs::write(root.join("Samples/tone.wav"), &wav).unwrap();
+
+        // 1. Standalone .m5p program.
+        let m5p = root.join("MachFive.m5p");
+        std::fs::write(
+            &m5p,
+            r#"<UVI4><Program Name="MachFive Patch"><Layers><Layer><Keygroups><Keygroup LowKey="0" HighKey="127">
+              <Oscillators><SamplePlayer Bypass="0" SamplePath="$/Samples/tone.wav"/></Oscillators>
+            </Keygroup></Keygroups></Layer></Layers></Program></UVI4>"#,
+        )
+        .unwrap();
+        assert!(is_uvi(&m5p));
+        let inst_m5p = load(&m5p).unwrap();
+        assert_eq!(inst_m5p.name, "MachFive Patch");
+        assert_eq!(inst_m5p.groups.len(), 1);
+        assert_eq!(inst_m5p.samples.len(), 1);
+
+        // 2. Standalone .uvim multi with 2 inline parts + 1 ProgramPath part.
+        let uvim = root.join("Split.uvim");
+        std::fs::write(
+            &uvim,
+            r#"<UVI4><Multi Name="Orch Split"><Parts>
+              <Part Name="Bass" LowKey="0" HighKey="59" Gain="0.5" Pan="-0.5">
+                <Program Name="BassProg">
+                  <Inserts><Gain Bypass="0" Volume="2"/></Inserts>
+                  <Layers><Layer><Keygroups><Keygroup LowKey="0" HighKey="127">
+                    <Oscillators><SamplePlayer Bypass="0" SamplePath="$/Samples/tone.wav"/></Oscillators>
+                  </Keygroup></Keygroups></Layer></Layers>
+                </Program>
+              </Part>
+              <Part Name="Lead" LowKey="60" HighKey="127" TransposeSemiTones="12" Pan="0.5">
+                <Program Name="LeadProg">
+                  <Layers><Layer><Keygroups><Keygroup LowKey="0" HighKey="127">
+                    <Oscillators><SamplePlayer Bypass="0" SamplePath="$/Samples/tone.wav"/></Oscillators>
+                  </Keygroup></Keygroups></Layer></Layers>
+                </Program>
+              </Part>
+              <Part Name="External" ProgramPath="MachFive.m5p" Mute="1"/>
+            </Parts></Multi></UVI4>"#,
+        )
+        .unwrap();
+        assert!(is_uvi(&uvim));
+        let mut collector = ScanCollector::default();
+        Uvi.scan(&root, &mut collector).unwrap();
+        assert_eq!(collector.entries.len(), 2);
+
+        let inst_multi = load(&uvim).unwrap();
+        assert_eq!(inst_multi.name, "Orch Split");
+        assert_eq!(inst_multi.groups.len(), 3);
+        assert_eq!(inst_multi.groups[0].zones[0].keys, 0..=59);
+        assert_eq!(inst_multi.groups[1].zones[0].keys, 60..=127);
+        assert_eq!(inst_multi.groups[1].tune, 12.0);
+        // Muted part 3 stays in IR silenced.
+        assert_eq!(inst_multi.groups[2].volume_db, -200.0);
+        assert!(inst_multi.groups[2].muted);
+        // Part 1's program insert was isolated onto a dedicated bus so it doesn't bleed into Part 2.
+        assert!(inst_multi.inserts.is_empty());
+        assert!(
+            inst_multi
+                .diagnostics
+                .iter()
+                .all(|d| d.impact != ir::Impact::Broken),
+            "unexpected broken diagnostics: {:?}",
+            inst_multi.diagnostics
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires KONTRA_UVI_CORPUS_DIR pointing to local UVI soundbanks"]
+    fn installed_uvi_corpus_opens_fast_and_loads_cleanly() {
+        let Some(root) = std::env::var_os("KONTRA_UVI_CORPUS_DIR") else {
+            return;
+        };
+        let mut banks = Vec::new();
+        let mut stack = vec![PathBuf::from(root)];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ufs")) {
+                    banks.push(p);
+                }
+            }
+        }
+        banks.sort();
+        assert!(!banks.is_empty(), "no .ufs banks found");
+        let ns = uvi_file::access::Namespaces::native();
+        let mut total_programs = 0usize;
+        let mut total_members = 0usize;
+        let mut ao_open_ms = None;
+        for bank_path in &banks {
+            let name = bank_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let t0 = std::time::Instant::now();
+            let ufs = uvi_file::ufs::Ufs::open(bank_path).unwrap();
+            let dir = ufs
+                .decode_directory_tree_lazy(&ns.metadata, |n| {
+                    n.rsplit_once('.').is_some_and(|(_, ext)| {
+                        ["wav", "flac", "aif", "aiff", "ogg"]
+                            .iter()
+                            .any(|a| ext.eq_ignore_ascii_case(a))
+                    })
+                })
+                .unwrap();
+            let tree_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let t1 = std::time::Instant::now();
+            let bank = bank::Bank::open(bank_path).unwrap();
+            let open_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            if name.contains("Augmented Orchestra") {
+                ao_open_ms = Some((tree_ms, open_ms));
+            }
+            let (progs, prot) = inspect_programs(bank_path).unwrap();
+            assert_eq!(prot, ProtectionStatus::Open, "{name} expected Open");
+            assert!(!progs.is_empty(), "{name} has no programs");
+            total_programs += progs.len();
+            total_members += dir.files.len();
+
+            // Load first program from each bank to prove end-to-end decoding + translation.
+            let t2 = std::time::Instant::now();
+            let first = bank_path.join(&progs[0]);
+            let inst = load(&first).unwrap();
+            let load_ms = t2.elapsed().as_secs_f64() * 1000.0;
+            assert!(!inst.groups.is_empty(), "{name}: no groups in {}", progs[0]);
+            let broken: Vec<_> = inst
+                .diagnostics
+                .iter()
+                .filter(|d| d.impact == ir::Impact::Broken)
+                .collect();
+            assert!(broken.is_empty(), "{name}: broken diagnostics: {broken:?}");
+            drop(bank);
+            println!(
+                "ok\t{name}\tmembers={}\tprograms={}\ttree_ms={tree_ms:.1}\topen_ms={open_ms:.1}\tload_ms={load_ms:.1}",
+                dir.files.len(),
+                progs.len()
+            );
+        }
+        println!(
+            "SUMMARY: banks={} members={} programs={} ao={ao_open_ms:?}",
+            banks.len(),
+            total_members,
+            total_programs
+        );
+        if let Some((tree_ms, open_ms)) = ao_open_ms {
+            assert!(
+                tree_ms < 2000.0 && open_ms < 2000.0,
+                "Augmented Orchestra open exceeded 2s budget: tree={tree_ms:.1}ms open={open_ms:.1}ms"
+            );
+        }
+    }
+
+    #[test]
+    fn standalone_uvip_resources_reads_disk_images_and_external_script_path() {
+        let root =
+            std::env::temp_dir().join(format!("kontra-uvi-standalone-res-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Samples")).unwrap();
+        std::fs::create_dir_all(root.join("Scripts")).unwrap();
+        std::fs::create_dir_all(root.join("Images")).unwrap();
+
+        let png_stub = b"\x89PNG\r\n\x1a\nFAKEPNGDATA";
+        std::fs::write(root.join("Images/bg.png"), png_stub).unwrap();
+        std::fs::write(
+            root.join("Scripts/ui.lua"),
+            r#"makePerformanceView(); setSize(640, 400); setBackground("../Images/bg.png")"#,
+        )
+        .unwrap();
+        let uvip = root.join("Synth.uvip");
+        let xml = r#"<UVI4><Program Name="Synth"><EventProcessors><ScriptProcessor Name="Main" Bypass="0"><Properties ScriptPath="$/Scripts/ui.lua"/></ScriptProcessor></EventProcessors></Program></UVI4>"#;
+        std::fs::write(&uvip, xml).unwrap();
+
+        let inst = load(&uvip).unwrap();
+        assert_eq!(inst.scripts.len(), 1);
+        assert!(
+            inst.scripts[0].source.contains("makePerformanceView"),
+            "external ScriptPath script was not loaded: {:?}",
+            inst.scripts[0].source
+        );
+        let dir_mod = inst.scripts[0]
+            .data
+            .iter()
+            .find(|(n, _)| n == "__dir.lua")
+            .map(|(_, b)| String::from_utf8_lossy(b).into_owned());
+        assert_eq!(dir_mod.as_deref(), Some(r#"return "Scripts""#));
+
+        let res = Resources::open(&uvip);
+        assert_eq!(
+            res.read_from(Some("Scripts"), "../Images/bg.png")
+                .as_deref(),
+            Some(png_stub.as_slice())
+        );
+        assert_eq!(
+            res.read("$/Images/bg.png").as_deref(),
+            Some(png_stub.as_slice())
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn parse_macro_page_extracts_authored_and_auto_grid_falcon_macros() {
+        let xml = r##"<UVI4>
+            <Program Name="Pad" DisplayName="Warm Pad">
+                <Properties CustomImage="$/Art/bg.png" BackgroundColour="#101820" PanelWidth="800" PanelHeight="500"/>
+                <ControlSignalSources>
+                    <ConstantModulation Name="Macro 1" DisplayName="Cutoff" Public="1" Value="0.6" X="30" Y="40" Width="64" Height="64" Style="Knob" Unit="Hertz"/>
+                    <ConstantModulation Name="Macro 2" DisplayName="Drive" Public="1" Bipolar="1" Value="-0.25" Style="Slider"/>
+                    <ConstantModulation Name="Macro 3" DisplayName="Hidden" Visible="0" Value="0.5"/>
+                </ControlSignalSources>
+                <InfoPage>
+                    <Label Name="Title" Text="Warm Pad" X="20" Y="8" Width="200" Height="24"/>
+                </InfoPage>
+            </Program>
+        </UVI4>"##;
+        let page = parse_macro_page(xml).expect("macro page");
+        assert_eq!(page.name, "Warm Pad");
+        assert_eq!(page.width, 800.0);
+        assert!(page.height >= 500.0);
+        assert_eq!(page.background.as_deref(), Some("$/Art/bg.png"));
+        assert_eq!(page.colour.as_deref(), Some("#101820"));
+        assert_eq!(page.controls.len(), 3, "hidden macro excluded");
+        assert_eq!(page.controls[0].rect, [30.0, 40.0, 64.0, 64.0]);
+        assert_eq!(page.controls[0].style, MacroStyle::Knob);
+        assert_eq!(page.controls[1].style, MacroStyle::Slider);
+        assert!(page.controls[1].bipolar);
+        assert_eq!((page.controls[1].min, page.controls[1].max), (-1.0, 1.0));
+        assert!(page.controls[1].rect[0] > 0.0 && page.controls[1].rect[2] > 0.0);
+        assert_eq!(page.controls[2].style, MacroStyle::Label);
+    }
+
+    #[test]
+    fn bank_open_cached_deduplicates_opens_for_same_ufs() {
+        let bank_path = Path::new("/data/main/Libraries/UVI/VWinds - Flutes/VWinds-C_Flute.ufs");
+        if !bank_path.is_file() {
+            return;
+        }
+        let _r1 = Resources::open(&bank_path.join("dummy.uvip"));
+        let after_first = bank_open_count();
+        let _r2 = Resources::open(&bank_path.join("dummy.uvip"));
+        let _r3 = RuntimeLibrary::open(&bank_path.join("dummy.uvip"));
+        assert_eq!(
+            bank_open_count(),
+            after_first,
+            "subsequent opens of unchanged UFS bank must hit process cache"
         );
     }
 }

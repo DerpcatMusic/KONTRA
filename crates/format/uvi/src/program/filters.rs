@@ -65,6 +65,42 @@ impl<L: Library> Translator<'_, '_, L> {
                 false => ir::ModRoute::new(source, ir::ParamAddr::FilterCutoff { insert }, depth),
             });
         }
+        // KeyTracking="1" tracks 1:1 (1 semitone/key) centered on MIDI note 60 (C3).
+        for (n, node) in kg
+            .children()
+            .filter(|n| n.has_tag_name("Inserts"))
+            .flat_map(|n| n.children())
+            .filter(Node::is_element)
+            .enumerate()
+        {
+            if !carried(node) || !flag(node, "KeyTracking") || node.has_tag_name("CombFilter") {
+                continue;
+            }
+            let Ok(insert) = u8::try_from(n) else {
+                continue;
+            };
+            let lo = -60.0 / (12.0 * FREQ_OCTAVES);
+            let hi = 67.0 / (12.0 * FREQ_OCTAVES);
+            let shaper = super::index_of(
+                &mut group.shapers,
+                ir::Transfer {
+                    source: ir::Source::Key,
+                    table: vec![lo, hi],
+                    ..Default::default()
+                },
+            );
+            group.mods.push(ir::Mod {
+                name: String::new(),
+                slot: 0,
+                target: 0,
+                bypass: false,
+                route: ir::ModRoute::new(
+                    ir::Source::Shaped(shaper),
+                    ir::ParamAddr::FilterCutoff { insert },
+                    1.0,
+                ),
+            });
+        }
     }
 }
 
@@ -81,7 +117,7 @@ const TRIM: [[f32; 2]; 11] = [
 ];
 
 /// The curve at `trim` (0..=1), linear between the pairs.
-fn trim_curve(trim: f64) -> [f32; 2] {
+pub(super) fn trim_curve(trim: f64) -> [f32; 2] {
     let at = (trim.clamp(0.0, 1.0) * 10.0) as f32;
     let i = (at.floor() as usize).min(9);
     let [lo, hi] = [i, i + 1].map(|j| TRIM.get(j).copied().unwrap_or_default());
@@ -89,23 +125,20 @@ fn trim_curve(trim: f64) -> [f32; 2] {
     [lo[0] + f * (hi[0] - lo[0]), lo[1] + f * (hi[1] - lo[1])]
 }
 
-/// An `XpanderFilter` on the explicit ladder with the soft saturator.
+/// An `XpanderFilter` on the ladder solver (`Mode 0..=11`, `Algorithm 0..=1`).
 fn ladder_shape(node: Node) -> bool {
-    // The Algorithm enum has two entries, "I" and "II" (table [ref]).
-    num(node, "DistortionType", 0.0) == Ok(0.0)
-        && matches!(num(node, "Algorithm", 0.0), Ok(a) if a == 0.0 || a == 1.0)
+    matches!(num(node, "Algorithm", 0.0), Ok(a) if a == 0.0 || a == 1.0)
         && num(node, "Mode", 3.0).is_ok_and(|m| (0.0..=11.0).contains(&m) && m.fract() == 0.0)
 }
 
-/// A keygroup insert this crate carries: an active `OnePole`, `XpanderFilter`
-/// or `MS20` (as above) with no key tracking.
+/// A keygroup insert this crate carries: a `OnePole`, `XpanderFilter`,
+/// `MS20` or `CombFilter` (including initially bypassed ones, which are kept
+/// in IR with `bypass: true` so scripts can unbypass them at runtime).
 pub(super) fn carried(node: Node) -> bool {
     let xpander = node.has_tag_name("XpanderFilter") && ladder_shape(node);
     let comb = node.has_tag_name("CombFilter")
-        && num(node, "Mode", 0.0).is_ok_and(|m| m == 0.0 || m == 1.0);
+        && num(node, "Mode", 0.0).is_ok_and(|m| (0.0..=3.0).contains(&m));
     (node.has_tag_name("OnePole") || node.has_tag_name("MS20") || xpander || comb)
-        && !flag(node, "Bypass")
-        && !flag(node, "KeyTracking")
         && node
             .parent()
             .filter(|p| p.has_tag_name("Inserts"))
@@ -136,26 +169,28 @@ fn freq_routes<'a, 'i>(kg: Node<'a, 'i>) -> Vec<(u8, Node<'a, 'i>)> {
 }
 
 /// An insert on a bus (a layer, aux or chain) that is an explicit ladder: the
-/// same filter a keygroup runs.
+/// same filter a keygroup runs (including initially bypassed ones).
 pub(super) fn on_bus(node: Node) -> bool {
-    node.has_tag_name("XpanderFilter") && ladder_shape(node) && !flag(node, "Bypass")
+    node.has_tag_name("XpanderFilter") && ladder_shape(node)
 }
 
 /// The filter at `node` (one `carried` or `on_bus` accepts), for slot `slot`.
 pub(super) fn effect(node: Node, slot: usize) -> ir::Effect {
+    let bypass = flag(node, "Bypass");
     if node.has_tag_name("CombFilter") {
-        // One feedback comb at `Freq` Hz, `Q` its loop gain (unverified law,
-        // as the bus comb); `Freq` moves on the same 20 Hz to 20 kHz range.
+        let raw_mode = num(node, "Mode", 0.0).unwrap_or(0.0) as i32;
+        let q = (num(node, "Q", 0.0).unwrap_or(0.0) as f32).clamp(-0.999, 0.999);
+        let feedback = if raw_mode == 3 { -q } else { q };
         let comb = ir::Comb {
             hz: (num(node, "Freq", 440.0).unwrap_or(440.0) as f32)
                 .clamp(ir::COMB_LOWEST_HZ, 20_000.0),
-            feedback: (num(node, "Q", 0.0).unwrap_or(0.0) as f32).clamp(0.0, 0.999),
-            forward: num(node, "Mode", 0.0) == Ok(1.0),
+            feedback,
+            forward: raw_mode == 1,
             octaves: FREQ_OCTAVES,
         };
         return ir::Effect {
             kind: ir::EffectKind::Comb(comb),
-            bypass: false,
+            bypass,
             output: 1.0,
             dry: 0.0,
         };
@@ -208,14 +243,15 @@ pub(super) fn effect(node: Node, slot: usize) -> ir::Effect {
     super::provenance::record("uvi.filter.v1", node, &slot, &filter);
     ir::Effect {
         kind: ir::EffectKind::Filter(filter),
-        bypass: false,
+        bypass,
         output: 1.0,
         dry: 0.0,
     }
 }
 
 /// A keygroup's inserts by slot (a slot not carried passes its input).
-pub(super) fn keygroup(kg: Node) -> Vec<Option<ir::Effect>> {
+/// Returns `(node, effect)` so callers can bind script `fx` and `knobs` handles.
+pub(super) fn keygroup<'a, 'i>(kg: Node<'a, 'i>) -> Vec<Option<(Node<'a, 'i>, ir::Effect)>> {
     let mut inserts = Vec::new();
     let slots = kg
         .children()
@@ -228,7 +264,7 @@ pub(super) fn keygroup(kg: Node) -> Vec<Option<ir::Effect>> {
             continue;
         }
         let effect = effect(node, inserts.len());
-        inserts.push(Some(effect));
+        inserts.push(Some((node, effect)));
     }
     inserts
 }

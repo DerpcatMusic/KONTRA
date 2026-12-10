@@ -14,21 +14,23 @@ use super::rack::{output, pan, solo_mute};
 use super::{Action, App, db};
 use crate::kit::{self, Icon, icon_button, latch, rule, section, vrule};
 use crate::theme::{
-    CONTROL, HAIR, MARK, NOTCH, SMALL, SPACE, TEXT, TIGHT, accent, part_color, secondary,
+    CONTROL, HAIR, MARK, NOTCH, SMALL, SPACE, TEXT, TIGHT, accent, ink, part_color, raised,
+    secondary, surface, well,
 };
+use kontra_design::{a11y_button, a11y_role, activated, fade};
 
 /// Minimum combo fader/meter travel so a dragged dock never clips.
-const FADER_MIN: f64 = CONTROL * 2.;
+const FADER_MIN: f32 = CONTROL * 2.;
 /// Default combo fader/meter travel when docked at rest.
-const FADER_DEFAULT: f64 = TEXT * 7.;
+const FADER_DEFAULT: f32 = TEXT * 7.;
 /// Overhead above and below the fader (toolbar, rule, strip header/footer, padding).
-const CHROME_OVERHEAD: f64 = CONTROL * 6.5;
+const CHROME_OVERHEAD: f32 = CONTROL * 6.5;
 /// One effect row on a patch strip (an insert slot, a send knob).
-const FX_ROW: f64 = CONTROL * 0.8;
+const FX_ROW: f32 = CONTROL * 0.8;
 /// Between effect rows.
-const FX_GAP: f64 = HAIR * 2.;
+const FX_GAP: f32 = HAIR * 2.;
 /// Minimum vertical room kept for the rack/report work area above the dock.
-const WORK_MIN: f64 = CONTROL * 7.;
+const WORK_MIN: f32 = CONTROL * 7.;
 
 /// The docked mixer's resize edge and panel, when open.
 pub(super) fn dock(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Option<(El, El)> {
@@ -48,7 +50,8 @@ pub(super) fn dock(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Option<
     let chrome = CHROME_OVERHEAD + fx_h;
     let (min_h, max_h) = bounds(ui, chrome);
     let edge = edge(ui, app, min_h, max_h);
-    let target = (app.view.mixer_height > 0.).then(|| app.view.mixer_height.clamp(min_h, max_h));
+    let target =
+        (app.view.mixer_height > 0.).then(|| (app.view.mixer_height as f32).clamp(min_h, max_h));
     let fader_h = match target {
         Some(h) => (h - chrome).max(FADER_MIN),
         None => FADER_DEFAULT.min((max_h - chrome).max(FADER_MIN)),
@@ -56,24 +59,18 @@ pub(super) fn dock(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Option<
     let panel = view(ui, app, (fader_h, fx_h), out)
         .w(Len::Pct(100.))
         .when(target.is_some(), |e| e.min_h(target.unwrap_or(min_h)))
+        .max_h(max_h)
         .shrink(0)
-        .fill(Role::Surface)
+        .fill(surface())
         .clip()
         .id("mixer-dock");
     Some((edge, panel))
 }
 
-fn bounds(ui: &Ui, chrome: f64) -> (f64, f64) {
+fn bounds(ui: &Ui, chrome: f32) -> (f32, f32) {
     let min_h = chrome + FADER_MIN;
-    let col_h = ui
-        .scene()
-        .and_then(|s| s.surface("work-column"))
-        .map(|s| s.frame.size.height)
-        .filter(|&h| h > 0.);
-    let kb_h = ui
-        .scene()
-        .and_then(|s| s.surface("keyboard-bar"))
-        .map_or(0., |s| s.frame.size.height);
+    let col_h = ui.rect("work-column").map(|r| r.h).filter(|&h| h > 0.);
+    let kb_h = ui.rect("keyboard-bar").map_or(0., |r| r.h);
     let max_h = match col_h {
         Some(h) => (h - kb_h - WORK_MIN).max(min_h),
         None => chrome + FADER_DEFAULT,
@@ -83,41 +80,40 @@ fn bounds(ui: &Ui, chrome: f64) -> (f64, f64) {
 
 /// The top resize edge of the docked mixer: a drag changes its height, a
 /// double-click resets it to its content-derived size.
-fn edge(ui: &mut Ui, app: &mut App, min_h: f64, max_h: f64) -> El {
+fn edge(ui: &mut Ui, app: &mut App, min_h: f32, max_h: f32) -> El {
     let id = "mixer-edge";
-    let r = ui.get(id);
-    if r.dragged {
+    let delta = ui.drag_delta_px(id);
+    if ui.active(id) && delta.y.abs() > 0.0 {
         let now = if app.view.mixer_height > 0. {
-            app.view.mixer_height
+            app.view.mixer_height as f32
         } else {
-            ui.scene()
-                .and_then(|s| s.surface("mixer-dock"))
-                .map(|s| s.frame.size.height)
+            ui.rect("mixer-dock")
+                .map(|r| r.h)
                 .filter(|&h| h > 0.)
                 .unwrap_or(CHROME_OVERHEAD + FADER_DEFAULT)
         };
-        app.view.mixer_height = (now - r.drag_delta.y).clamp(min_h, max_h);
+        app.view.mixer_height = f64::from((now - delta.y).clamp(min_h, max_h));
     }
-    if r.double_clicked {
+    if ui.double_click(id) {
         app.view.mixer_height = 0.;
     }
-    let lit = r.hovered || r.held;
+    let lit = ui.hovered(id) || ui.active(id);
     col![block(Len::Pct(100.), HAIR).fill(if lit {
         Fill::from(accent())
     } else {
-        Role::Ink.alpha(0.18)
+        fade(Role::Ink, 0.18)
     })]
     .justify(Justify::Center)
     .w(Len::Pct(100.))
     .h(TIGHT + HAIR)
     .shrink(0)
-    .cursor(Cursor::ResizeV)
+    .cursor(Cursor::NsResize)
     .tip("Drag to resize the mixer, double-click to reset")
-    .named("Resize the mixer")
+    .a11y(a11y_role("Resize the mixer", "separator", None))
     .id(id)
 }
 
-fn view(ui: &mut Ui, app: &mut App, (fader_h, fx_h): (f64, f64), out: &mut Vec<Action>) -> El {
+fn view(ui: &mut Ui, app: &mut App, (fader_h, fx_h): (f32, f32), out: &mut Vec<Action>) -> El {
     let widths = ["Narrow", "Wide"];
     let width = kit::dropdown(
         ui,
@@ -182,7 +178,7 @@ fn view(ui: &mut Ui, app: &mut App, (fader_h, fx_h): (f64, f64), out: &mut Vec<A
     .gap(SPACE)
     .align(Align::Center)
     .pad((SPACE, TIGHT * 0.5))
-    .fill(Role::Raised)
+    .fill(raised())
     .shrink(0);
 
     let (strip_w, meter_w) = if app.view.mixer_wide {
@@ -224,18 +220,18 @@ fn view(ui: &mut Ui, app: &mut App, (fader_h, fx_h): (f64, f64), out: &mut Vec<A
     .pad((SPACE, TIGHT * 0.75))
     .align(Align::Start)
     .shrink(0);
-    let body = row![left, vrule(), master]
+    let body = row![left, vrule().h(fader_h + fx_h + CONTROL * 4.5), master]
         .align(Align::Stretch)
         .w(Len::Pct(100.));
-    col![bar, rule(), body]
+    col![bar, rule(), body].align(Align::Stretch)
 }
 
 fn master_channel(
     ui: &mut Ui,
     app: &mut App,
-    w: f64,
-    meter_w: f64,
-    (fader_h, fx_h): (f64, f64),
+    w: f32,
+    meter_w: f32,
+    (fader_h, fx_h): (f32, f32),
     out: &mut Vec<Action>,
 ) -> El {
     let mut value = app.master;
@@ -260,9 +256,10 @@ fn master_channel(
         accent(),
         ("Master", "mix-master-title".to_owned()),
         None,
+        // The pan control's room, so every fader sits level.
         col![
             caption("Out").text_size(TEXT * 0.72).fill(secondary()),
-            block(TEXT * 3.25, TEXT * 0.85),
+            block(TEXT * 3.25, CONTROL * 0.75),
         ]
         .align(Align::Center)
         .shrink(0),
@@ -281,7 +278,7 @@ fn master_channel(
         .align(Align::Center)
         .shrink(0),
         w,
-        Role::Raised,
+        raised(),
     )
     .id("mix-master")
 }
@@ -292,16 +289,17 @@ fn strip_frame(
     (name, title_id): (&str, String),
     header_right: Option<El>,
     top_control: El,
-    (fx, fx_h): (Option<El>, f64),
+    (fx, fx_h): (Option<El>, f32),
     fader: El,
     db_text: String,
     footer: El,
-    w: f64,
-    surface: Role,
+    w: f32,
+    surface_fill: Fill,
 ) -> El {
     let title = tipped(
         caption(name.to_owned())
-            .text_weight(Weight::SEMIBOLD)
+            .fill(ink())
+            .axes(&[("wght", kontra_design::WEIGHT_SEMIBOLD)])
             .lines(1)
             .grow(1)
             .min_w(0),
@@ -331,7 +329,10 @@ fn strip_frame(
     }
     items.extend([
         fader,
-        caption(db_text).text_size(SMALL - HAIR).reserve("-inf dB"),
+        caption(db_text)
+            .text_size(SMALL - HAIR)
+            .fill(ink())
+            .reserve("-inf dB"),
         footer,
     ]);
     col(items)
@@ -339,9 +340,8 @@ fn strip_frame(
         .align(Align::Center)
         .pad(TIGHT * 0.75)
         .w(w)
-        .fill(surface)
-        .stroke(Role::Ink.alpha(0.14))
-        .stroke_width(HAIR)
+        .fill(surface_fill)
+        .stroke(fade(Role::Ink, 0.14), HAIR)
         .shrink(0)
 }
 
@@ -349,9 +349,9 @@ fn channel(
     ui: &mut Ui,
     app: &mut App,
     n: usize,
-    w: f64,
-    meter_w: f64,
-    (fader_h, fx_h): (f64, f64),
+    w: f32,
+    meter_w: f32,
+    (fader_h, fx_h): (f32, f32),
     out: &mut Vec<Action>,
 ) -> El {
     let id = |what: &str| format!("mix-{n}-{what}");
@@ -367,8 +367,8 @@ fn channel(
             format!("Expand patch mixer ({strip_count} strips)")
         };
         let expand_id = id("expand");
-        let r = ui.get(&expand_id);
-        let changed = r.clicked || r.activated();
+        let hovered = ui.hovered(&expand_id);
+        let changed = activated(ui, &expand_id);
         if changed {
             p.mixer_expanded = !p.mixer_expanded;
         }
@@ -379,22 +379,21 @@ fn channel(
         };
         let fg = if p.mixer_expanded {
             Fill::from(accent())
-        } else if r.hovered {
-            Fill::from(Role::Ink)
+        } else if hovered {
+            ink()
         } else {
             secondary()
         };
         stack![kit::glyph(icon, SMALL, fg).centered()]
             .w(TEXT * 1.1)
             .h(TEXT * 1.25)
-            .when(r.hovered || p.mixer_expanded, |e| {
-                e.fill(Role::Ink.alpha(if p.mixer_expanded { 0.14 } else { 0.08 }))
+            .when(hovered || p.mixer_expanded, |e| {
+                e.fill(fade(Role::Ink, if p.mixer_expanded { 0.14 } else { 0.08 }))
             })
             .focusable()
-            .a11y(A11y::Button)
-            .cursor(Cursor::Hand)
+            .a11y(a11y_button("Expand patch mixer"))
+            .cursor(Cursor::Pointer)
             .tip(tip)
-            .named("Expand patch mixer")
             .shrink(0)
             .id(expand_id)
     });
@@ -438,7 +437,7 @@ fn channel(
         db_text,
         footer,
         w,
-        Role::Raised,
+        raised(),
     )
     .id(id("strip"))
 }
@@ -448,9 +447,9 @@ fn patch_tray(
     ui: &mut Ui,
     app: &mut App,
     n: usize,
-    w: f64,
-    meter_w: f64,
-    (fader_h, fx_h): (f64, f64),
+    w: f32,
+    meter_w: f32,
+    (fader_h, fx_h): (f32, f32),
     out: &mut Vec<Action>,
 ) -> Option<El> {
     let menu = &mut app.view.menu;
@@ -462,7 +461,7 @@ fn patch_tray(
     let level = p.level.clone();
     let mixer = &mut p.mixer;
     let mut inner: Vec<El> = Vec::with_capacity(mixer.strips.len() + 1);
-    inner.push(block(MARK * 0.75, Len::Pct(100.)).fill(Fill::from(color)));
+    inner.push(col([]).w(MARK * 0.75).fill(Fill::from(color)).shrink(0));
     for (idx, strip) in mixer.strips.iter_mut().enumerate() {
         let fx = effects(ui, menu, (n, idx), strip, &mixer.kinds, out);
         inner.push(bus_channel(
@@ -484,11 +483,10 @@ fn patch_tray(
     Some(
         row(inner)
             .gap(TIGHT * 0.5)
-            .pad((TIGHT * 0.5, 0.))
+            .pad((TIGHT * 0.5, 0.0))
             .align(Align::Stretch)
-            .fill(Role::Ink.alpha(0.05))
-            .stroke(Role::Ink.alpha(0.16))
-            .stroke_width(HAIR)
+            .fill(fade(Role::Ink, 0.05))
+            .stroke(fade(Role::Ink, 0.16), HAIR)
             .shrink(0)
             .id(format!("mix-{n}-patch")),
     )
@@ -502,12 +500,12 @@ fn bus_channel(
     part: usize,
     idx: usize,
     strip: &mut MixerStrip,
-    fx: (Option<El>, f64),
+    fx: (Option<El>, f32),
     level: &[[f64; 2]],
     part_accent: Color,
-    w: f64,
-    meter_w: f64,
-    fader_h: f64,
+    w: f32,
+    meter_w: f32,
+    fader_h: f32,
     out: &mut Vec<Action>,
 ) -> El {
     let id = |what: &str| format!("mix-{part}-bus-{idx}-{what}");
@@ -627,8 +625,7 @@ fn bus_channel(
         .min_w(0);
     let mut output_menu = None;
     let kind_label = if routable && let Some(bus) = bus_id {
-        let r = ui.get(&out_id);
-        if kit::toggle(ui, menu, &out_id, r.clicked || r.activated()) {
+        if kit::toggle(ui, menu, &out_id, activated(ui, &out_id)) {
             let names: Vec<String> = (0..stems).map(stem).collect();
             let items: Vec<&str> = names.iter().map(String::as_str).collect();
             let m = kit::menu(ui, &out_id, &items, 1, Some(usize::from(strip.output)));
@@ -640,10 +637,10 @@ fn bus_channel(
             output_menu = Some(m.el);
         }
         tipped(
-            kit::interactive(face.pad((TIGHT * 0.5, 0.)))
+            face.pad((TIGHT * 0.5, 0.))
                 .focusable()
-                .a11y(A11y::Button)
-                .named(format!("Output of {}", strip.name)),
+                .a11y(a11y_button(format!("Output of {}", strip.name)))
+                .cursor(Cursor::Pointer),
             out_id,
             format!("{where_}. Click to choose its output."),
         )
@@ -667,7 +664,7 @@ fn bus_channel(
         db(f64::from(strip.volume_db)),
         footer,
         w,
-        Role::Surface,
+        surface(),
     )
     .id(id("strip"))
 }
@@ -714,10 +711,10 @@ fn effects(
     if let (Some(slot), Some(rack)) = (empty, rack) {
         let id = format!("mix-{part}-bus-{idx}-fx-add");
         let picks: Vec<&SlotChoice> = kinds.iter().filter(|k| !k.empty).collect();
-        let r = ui.get(&id);
-        let face = slot_face(&id, "+ Effect", "Add an effect", false, r.hovered);
+        let hovered = ui.hovered(&id);
+        let face = slot_face(&id, "+ Effect", "Add an effect", false, hovered);
         rows.push(face);
-        if kit::toggle(ui, menu, &id, r.clicked || r.activated()) {
+        if kit::toggle(ui, menu, &id, activated(ui, &id)) {
             let names: Vec<&str> = picks.iter().map(|k| k.name.as_str()).collect();
             let m = kit::menu(ui, &id, &names, 1, None);
             if let Some(k) = m.changed.and_then(|i| picks.get(i)) {
@@ -819,8 +816,8 @@ fn fx_rows(strip: &MixerStrip, kinds: &[SlotChoice]) -> usize {
 }
 
 /// Height of `rows` effect rows.
-fn fx_height(rows: usize) -> f64 {
-    let n = rows as f64;
+fn fx_height(rows: usize) -> f32 {
+    let n = rows as f32;
     (n * FX_ROW + (n - 1.).max(0.) * FX_GAP).max(0.)
 }
 
@@ -835,23 +832,17 @@ fn insert_row(
     kinds: &[SlotChoice],
     out: &mut Vec<Action>,
 ) -> Vec<El> {
-    let r = ui.get(id);
+    let hovered = ui.hovered(id);
     let state = if insert.bypassed { "bypassed" } else { "on" };
     let tip = match insert.from.as_str() {
         "" => format!("{} ({state})", insert.name),
         from => format!("{} on {from} ({state})", insert.name),
     };
-    let mut els = vec![slot_face(
-        id,
-        &insert.name,
-        &tip,
-        insert.bypassed,
-        r.hovered,
-    )];
+    let mut els = vec![slot_face(id, &insert.name, &tip, insert.bypassed, hovered)];
     let Some(rack) = rack else {
         return els;
     };
-    if !kit::toggle(ui, menu, id, r.clicked || r.activated()) {
+    if !kit::toggle(ui, menu, id, activated(ui, id)) {
         return els;
     }
     let toggle = if insert.bypassed { "Turn on" } else { "Bypass" };
@@ -909,36 +900,30 @@ fn tipped(el: El, id: String, tip: impl Into<String>) -> El {
 
 /// The face of one insert row.
 fn slot_face(id: &str, name: &str, tip: &str, dim: bool, hovered: bool) -> El {
-    let ink = if dim {
-        secondary()
-    } else {
-        Fill::from(Role::Ink)
-    };
+    let fg = if dim { secondary() } else { ink() };
     let mark = if dim {
         secondary()
     } else {
         Fill::from(accent())
     };
-    kit::interactive(
-        row![
-            block(NOTCH, SMALL * 0.8).fill(mark).shrink(0),
-            caption(name.to_owned())
-                .text_size(SMALL - HAIR)
-                .fill(ink)
-                .lines(1)
-                .min_w(0)
-                .grow(1),
-        ]
-        .gap(TIGHT * 0.5)
-        .align(Align::Center)
-        .pad((TIGHT * 0.75, 0.))
-        .h(FX_ROW)
-        .w(Len::Pct(100.))
-        .fill(if hovered { Role::Raised } else { Role::Field })
-        .focusable()
-        .a11y(A11y::Button)
-        .named(name.to_owned())
-        .tip(tip.to_owned())
-        .id(id.to_owned()),
-    )
+    row![
+        block(NOTCH, SMALL * 0.8).fill(mark).shrink(0),
+        caption(name.to_owned())
+            .text_size(SMALL - HAIR)
+            .fill(fg)
+            .lines(1)
+            .min_w(0)
+            .grow(1),
+    ]
+    .gap(TIGHT * 0.5)
+    .align(Align::Center)
+    .pad((TIGHT * 0.75, 0.))
+    .h(FX_ROW)
+    .w(Len::Pct(100.))
+    .fill(if hovered { raised() } else { well() })
+    .focusable()
+    .a11y(a11y_button(name.to_owned()))
+    .cursor(Cursor::Pointer)
+    .tip(tip.to_owned())
+    .id(id.to_owned())
 }

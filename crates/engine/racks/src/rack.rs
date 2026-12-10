@@ -43,10 +43,17 @@ pub struct Rack {
     levels: Box<[Levels]>,
     /// Per slot, frames its input and output have both been silent.
     quiet: Box<[usize]>,
+    /// Per slot, last `(EffectKind, tempo.to_bits())` passed to `Processor::set`
+    /// so unchanged spans skip redundant coefficient/delay recomputation.
+    last_wet: Box<[Option<(ir::EffectKind, u32)>]>,
     /// Bitmask of slots `0..64` targeted by at least one `EffectParam` mod route.
     effect_mod_mask: u64,
     /// True if any `EffectParam` mod route targets a slot index `>= 64`.
     has_high_effect_mods: bool,
+    /// Bitmask of sends `0..64` targeted by at least one live (LFO-driven) `BusSend` route.
+    send_live_mask: u64,
+    /// True if any live `BusSend` route targets a send index `>= 64`.
+    has_high_send_live: bool,
     rate: u32,
 }
 
@@ -74,6 +81,27 @@ fn effect_mod_mask(mods: &[ir::ModRoute]) -> (u64, bool) {
         } = *m
         {
             let idx = usize::from(insert);
+            if idx < 64 {
+                mask |= 1u64 << idx;
+            } else {
+                high = true;
+            }
+        }
+    }
+    (mask, high)
+}
+
+fn send_live_mask(mods: &[ir::ModRoute], live: &[bool]) -> (u64, bool) {
+    let mut mask = 0u64;
+    let mut high = false;
+    for (m, &moves) in mods.iter().zip(live.iter()) {
+        if moves
+            && let ir::ModRoute {
+                target: ir::ParamAddr::BusSend { send },
+                ..
+            } = *m
+        {
+            let idx = usize::from(send);
             if idx < 64 {
                 mask |= 1u64 << idx;
             } else {
@@ -208,6 +236,14 @@ impl Rack {
             .iter()
             .map(|slot| processor(slot.as_ref(), rate, &impulses))
             .collect();
+        let live: Box<[bool]> = mods
+            .iter()
+            .map(
+                |m| matches!(m, ir::ModRoute { target: ir::ParamAddr::BusSend { .. }, source, .. } if reads_lfo(*source, blends)),
+            )
+            .collect();
+        let (effect_mod_mask, has_high_effect_mods) = effect_mod_mask(mods);
+        let (send_live_mask, has_high_send_live) = send_live_mask(mods, &live);
         Self {
             slots: slots.into(),
             dsp,
@@ -218,19 +254,17 @@ impl Rack {
             lfo_cycles: Box::default(),
             lfo_places: Box::default(),
             last_seconds: 0.0,
-            live: mods
-                .iter()
-                .map(
-                    |m| matches!(m, ir::ModRoute { target: ir::ParamAddr::BusSend { .. }, source, .. } if reads_lfo(*source, blends)),
-                )
-                .collect(),
+            live,
             amounts: vec![0.0; mods.len()].into(),
             levels: vec![Levels::new(rate); slots.len()].into(),
             // A new processor holds nothing: it sleeps until its first sound,
             // instead of convolving silence for a whole response first.
             quiet: vec![usize::MAX; slots.len()].into(),
-            effect_mod_mask: effect_mod_mask(mods).0,
-            has_high_effect_mods: effect_mod_mask(mods).1,
+            last_wet: vec![None; slots.len()].into(),
+            effect_mod_mask,
+            has_high_effect_mods,
+            send_live_mask,
+            has_high_send_live,
             rate,
         }
     }
@@ -276,6 +310,9 @@ impl Rack {
         let (Some(slot), Some(old)) = (self.slots.get_mut(n), self.dsp.get_mut(n)) else {
             return Err(dsp);
         };
+        if let Some(cached) = self.last_wet.get_mut(n) {
+            *cached = None;
+        }
         Ok((std::mem::replace(slot, effect), std::mem::replace(old, dsp)))
     }
 
@@ -346,6 +383,19 @@ impl Rack {
             t: &self.lfo_t,
             offset: 0.0,
         };
+        // Adjacent routes on the same bus frequently share an identical source
+        // (e.g. four sends reading Blend(0)); reuse the just-evaluated value.
+        let mut last_read: Option<(ir::Source, Option<f32>)> = None;
+        let mut read_cached = |source: ir::Source| -> Option<f32> {
+            if let Some((prev, val)) = last_read
+                && prev == source
+            {
+                return val;
+            }
+            let val = live.read(source, &self.blends, clock);
+            last_read = Some((source, val));
+            val
+        };
         for (m, amount) in self.mods.iter().zip(self.amounts.iter_mut()) {
             *amount = match *m {
                 ir::ModRoute {
@@ -353,12 +403,12 @@ impl Rack {
                     source,
                     depth,
                     ..
-                } => live.read(source, &self.blends, clock).unwrap_or(0.0) * depth,
+                } => read_cached(source).unwrap_or(0.0) * depth,
                 ir::ModRoute {
                     target: ir::ParamAddr::BusSend { .. },
                     source,
                     ..
-                } => live.read(source, &self.blends, clock).unwrap_or(1.0),
+                } => read_cached(source).unwrap_or(1.0),
                 _ => continue,
             };
         }
@@ -373,36 +423,291 @@ impl Rack {
     }
 
     /// Whether send `n`'s level reads an oscillator, so it moves within a span.
+    #[inline]
     pub fn send_moves(&self, n: usize) -> bool {
-        self.mods.iter().zip(self.live.iter()).any(|(m, &l)| {
-            l && matches!(m, ir::ModRoute { target: ir::ParamAddr::BusSend { send }, .. } if usize::from(*send) == n)
-        })
+        if n < 64 {
+            (self.send_live_mask & (1u64 << n)) != 0
+        } else {
+            self.has_high_send_live
+                && self.mods.iter().zip(self.live.iter()).any(|(m, &l)| {
+                    l && matches!(m, ir::ModRoute { target: ir::ParamAddr::BusSend { send }, .. } if usize::from(*send) == n)
+                })
+        }
+    }
+
+    /// Maximum safe linear-interpolation stride (in samples, `1..=len`) for one
+    /// transfer reading an LFO over `[0, len * step]` so linear interpolation
+    /// stays within `< 1e-4` of sample-by-sample evaluation and never blurs a
+    /// waveform discontinuity or stepped table edge.
+    fn transfer_interp_stride(
+        &self,
+        t: &ir::Transfer,
+        live: &Live,
+        step: f32,
+        len: usize,
+    ) -> usize {
+        let ir::Source::Lfo(idx) = t.source else {
+            return len;
+        };
+        let Some(l) = self.lfos.get(usize::from(idx)) else {
+            return len;
+        };
+        if step <= 0.0 || len <= 1 {
+            return len;
+        }
+        let dt = len as f32 * step;
+        // One-pole smoothed LFO: curvature bounded by 1 / smooth_s^2, so
+        // linear interpolation error over sub_dt is <= (sub_dt / smooth_s)^2 / 8.
+        // Keeping sub_dt <= 0.028 * smooth_s guarantees error < 1e-4.
+        if t.smooth_s > 0.0 {
+            let max_sub_dt = 0.028 * t.smooth_s;
+            if dt <= max_sub_dt {
+                return len;
+            }
+            return ((max_sub_dt / step).floor() as usize).clamp(1, len);
+        }
+        if t.stepped {
+            return 1;
+        }
+        let hz = kontra_plan::modulation::hz(l, live.tempo);
+        if hz <= 0.0 {
+            return len;
+        }
+        let t0 = self
+            .lfo_t
+            .get(usize::from(idx))
+            .copied()
+            .unwrap_or(live.seconds);
+        let t1 = t0 + dt;
+        // Include a small cycle guard band so `f32` rounding of `t0 + k * step`
+        // can never cross a discontinuous edge that `[c0, c1]` missed.
+        const EDGE_EPS: f64 = 1e-5;
+        let c0 = f64::from(l.phase) + f64::from(hz) * f64::from(t0);
+        let c1 = f64::from(l.phase) + f64::from(hz) * f64::from(t1);
+        let c_lo = c0 - EDGE_EPS;
+        let c_hi = c1 + EDGE_EPS;
+        // Check if a sharp fade-in endpoint falls inside the span.
+        if l.fade_ms > 0.0 {
+            let fade_s = l.fade_ms * 1e-3;
+            if t0 < fade_s {
+                let max_sub_dt = 0.025 * fade_s;
+                if dt > max_sub_dt {
+                    return ((max_sub_dt / step).floor() as usize).clamp(1, len);
+                }
+            }
+        }
+        match l.wave {
+            ir::Wave::Sine => {
+                // Error <= (2*pi*hz*sub_dt)^2 / 8 < 1e-4 when hz*sub_dt <= 0.0045.
+                let max_sub_dt = 0.0045 / hz;
+                if dt <= max_sub_dt {
+                    len
+                } else {
+                    ((max_sub_dt / step).floor() as usize).clamp(1, len)
+                }
+            }
+            ir::Wave::Triangle => {
+                // Piecewise linear between corners at phase 0.25 and 0.75.
+                if (2.0 * c_lo + 0.5).floor() == (2.0 * c_hi + 0.5).floor() {
+                    if t.table.len() <= 2 {
+                        len
+                    } else {
+                        let bins = (c1 - c0) * (t.table.len() - 1) as f64;
+                        if bins <= 1.0 { len } else { 1 }
+                    }
+                } else {
+                    1
+                }
+            }
+            ir::Wave::Saw | ir::Wave::Ramp => {
+                // Piecewise linear between integer cycle wraps.
+                if c_lo.floor() == c_hi.floor() {
+                    if t.table.len() <= 2 {
+                        len
+                    } else {
+                        let bins = (c1 - c0) * (t.table.len() - 1) as f64;
+                        if bins <= 1.0 { len } else { 1 }
+                    }
+                } else {
+                    1
+                }
+            }
+            ir::Wave::Square { width } => {
+                let w = f64::from(width);
+                if c_lo.floor() == c_hi.floor() && (c_lo - w).floor() == (c_hi - w).floor() {
+                    len
+                } else {
+                    1
+                }
+            }
+            ir::Wave::Random => {
+                if (2.0 * c_lo).floor() == (2.0 * c_hi).floor() {
+                    len
+                } else {
+                    1
+                }
+            }
+            ir::Wave::Chaos { .. } => len,
+            ir::Wave::Multi { .. } => 1,
+        }
+    }
+
+    fn send_interp_stride(&self, live: &Live, n: usize, step: f32, len: usize) -> usize {
+        let mut stride = len;
+        for (m, &moves) in self.mods.iter().zip(self.live.iter()) {
+            if !moves {
+                continue;
+            }
+            let ir::ModRoute {
+                target: ir::ParamAddr::BusSend { send },
+                source,
+                ..
+            } = *m
+            else {
+                continue;
+            };
+            if usize::from(send) != n {
+                continue;
+            }
+            match source {
+                ir::Source::Lfo(_) => {
+                    let bare = ir::Transfer {
+                        source,
+                        table: Vec::new(),
+                        smooth_s: 0.0,
+                        stepped: false,
+                    };
+                    stride = stride.min(self.transfer_interp_stride(&bare, live, step, len));
+                }
+                ir::Source::Blend(b_idx) => {
+                    if let Some(b) = self.blends.get(usize::from(b_idx)) {
+                        for term in &b.terms {
+                            stride = stride.min(self.transfer_interp_stride(
+                                &term.input,
+                                live,
+                                step,
+                                len,
+                            ));
+                            for factor in &term.factors {
+                                stride = stride.min(self.transfer_interp_stride(
+                                    &factor.input,
+                                    live,
+                                    step,
+                                    len,
+                                ));
+                            }
+                            if stride <= 1 {
+                                return 1;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if stride <= 1 {
+                return 1;
+            }
+        }
+        stride
+    }
+
+    /// Evaluates the product of all live (LFO-driven) routes targeting send `n`
+    /// at `offset` seconds past the span start.
+    #[inline]
+    fn eval_live_send(&self, live: &Live, n: usize, offset: f32) -> f32 {
+        let clock = self.clock(offset);
+        let mut prod = 1.0f32;
+        for (m, &moves) in self.mods.iter().zip(self.live.iter()) {
+            if !moves {
+                continue;
+            }
+            if let ir::ModRoute {
+                target: ir::ParamAddr::BusSend { send },
+                source,
+                ..
+            } = *m
+                && usize::from(send) == n
+            {
+                prod *= live.read(source, &self.blends, clock).unwrap_or(1.0);
+            }
+        }
+        prod
     }
 
     /// Send `n`'s scale at each frame of the span `live` was followed for,
     /// `step` seconds apart, so it does not depend on where blocks split.
     pub fn send_scales(&self, live: &Live, n: usize, step: f32, out: &mut [f32]) {
+        let len = out.len();
+        if len == 0 {
+            return;
+        }
+        let mut static_scale = 1.0f32;
+        let mut has_live = false;
+        for ((m, &moves), &held) in self
+            .mods
+            .iter()
+            .zip(self.live.iter())
+            .zip(self.amounts.iter())
+        {
+            if let ir::ModRoute {
+                target: ir::ParamAddr::BusSend { send },
+                ..
+            } = *m
+                && usize::from(send) == n
+            {
+                if moves {
+                    has_live = true;
+                } else {
+                    static_scale *= held;
+                }
+            }
+        }
+        if !has_live {
+            out.fill(static_scale);
+            return;
+        }
+        if len == 1 {
+            if let Some(first) = out.first_mut() {
+                *first = static_scale * self.eval_live_send(live, n, 0.0);
+            }
+            return;
+        }
+
+        let stride = self.send_interp_stride(live, n, step, len);
+        if stride >= len {
+            // Smooth across the whole span: evaluate at [0, len * step] and
+            // linearly interpolate. Evaluating the right endpoint at `len * step`
+            // connects seamlessly to the next span and reuses the shared cache.
+            let s0 = static_scale * self.eval_live_send(live, n, 0.0);
+            let s_end = static_scale * self.eval_live_send(live, n, len as f32 * step);
+            let ds = (s_end - s0) / len as f32;
+            for (k, o) in out.iter_mut().enumerate() {
+                *o = (k as f32).mul_add(ds, s0);
+            }
+            return;
+        }
+        if stride > 1 {
+            let mut start = 0usize;
+            let mut s_start = static_scale * self.eval_live_send(live, n, 0.0);
+            while start < len {
+                let end = (start + stride).min(len);
+                let count = end - start;
+                let s_end = static_scale * self.eval_live_send(live, n, end as f32 * step);
+                let ds = (s_end - s_start) / count as f32;
+                if let Some(seg) = out.get_mut(start..end) {
+                    for (k, o) in seg.iter_mut().enumerate() {
+                        *o = (k as f32).mul_add(ds, s_start);
+                    }
+                }
+                s_start = s_end;
+                start = end;
+            }
+            return;
+        }
+
+        // Discontinuous edge or stepped table within this span: exact per-sample.
         for (k, o) in out.iter_mut().enumerate() {
-            let clock = self.clock(k as f32 * step);
-            let routes = self
-                .mods
-                .iter()
-                .zip(self.live.iter())
-                .zip(self.amounts.iter());
-            *o = routes
-                .filter_map(|((m, &moves), &held)| match *m {
-                    ir::ModRoute {
-                        target: ir::ParamAddr::BusSend { send },
-                        source,
-                        ..
-                    } if usize::from(send) == n => Some(if moves {
-                        live.read(source, &self.blends, clock).unwrap_or(1.0)
-                    } else {
-                        held
-                    }),
-                    _ => None,
-                })
-                .product();
+            *o = static_scale * self.eval_live_send(live, n, k as f32 * step);
         }
     }
 
@@ -477,25 +782,41 @@ impl Rack {
         (self.rate as usize / 2).max(1)
     }
 
+    /// Silence frames required before a wet processor may sleep, honoring
+    /// explicit processor memory or safe reverb predelay + tail margin.
+    #[inline]
+    fn slot_sleep_frames(&self, kind: &ir::EffectKind, memory: Option<usize>) -> usize {
+        if let Some(m) = memory {
+            return m;
+        }
+        let tail = self.tail_sleep_frames();
+        match kind {
+            ir::EffectKind::Reverb(r) if r.predelay_ms > 0.0 => {
+                let pre = ((r.predelay_ms / 1000.0) * self.rate as f32).ceil() as usize;
+                tail.max(pre.saturating_add(4096))
+            }
+            _ => tail,
+        }
+    }
+
     /// Returns `true` when every active (non-bypassed) slot is currently silent
     /// and its FX tail has decayed below -140 dBFS.
     #[inline]
     pub fn is_asleep(&self) -> bool {
-        let tail = self.tail_sleep_frames();
         for ((slot, dsp), &quiet) in self
             .slots
             .iter()
             .zip(self.dsp.iter())
             .zip(self.quiet.iter())
         {
-            if !slot.as_ref().is_some_and(|e| !e.bypass) {
+            let Some(e) = slot.as_ref().filter(|e| !e.bypass) else {
                 continue;
-            }
+            };
             let slot_asleep = match dsp {
                 Dsp::Eq(f) => f.iter().all(filters::Stage::is_silent),
                 Dsp::Filter(svf) => svf.is_silent(),
                 Dsp::Bells(eq) => eq.is_silent(),
-                Dsp::Wet(p, _) => p.memory().map_or(quiet >= tail, |m| quiet >= m),
+                Dsp::Wet(p, _) => quiet >= self.slot_sleep_frames(&e.kind, p.memory()),
                 Dsp::None => true,
             };
             if !slot_asleep {
@@ -544,6 +865,85 @@ impl Rack {
         }
     }
 
+    /// Processes `io` with per-slot external sidechain keys resolved against `earlier_buses`.
+    pub(crate) fn process_with_sidechain_buses(
+        &mut self,
+        io: &mut [[f32; 2]],
+        earlier_buses: &[crate::bus::BusState],
+        taps: &mut [Box<[[f32; 2]]>],
+        tempo: f32,
+    ) {
+        if io.is_empty() || self.slots.is_empty() {
+            return;
+        }
+        let len = io.len();
+        let bus_key = |slots: &[Option<ir::Effect>], n: usize| {
+            let e = slots.get(n).and_then(Option::as_ref)?;
+            let bus = match &e.kind {
+                ir::EffectKind::Compressor(c) => c.sidechain_bus?,
+                ir::EffectKind::Gate(g) => g.sidechain_bus?,
+                ir::EffectKind::MultibandComp(m) => m.sidechain_bus?,
+                _ => return None,
+            };
+            earlier_buses.get(usize::from(bus))?.mix.get(..len)
+        };
+        if self.slots.len() <= 64 {
+            let mut mask = self.active_mask_low();
+            if mask == 0 {
+                return;
+            }
+            let mut io_silent = is_silent(io);
+            if io_silent && self.is_asleep() {
+                let mut m = mask;
+                let mut sc_active = false;
+                while m != 0 {
+                    let n = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    if bus_key(&self.slots, n).is_some_and(|k| !is_silent(k)) {
+                        sc_active = true;
+                        break;
+                    }
+                }
+                if !sc_active {
+                    self.tick_asleep(len);
+                    return;
+                }
+            }
+            while mask != 0 {
+                let n = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let sc = bus_key(&self.slots, n);
+                io_silent = self.process_slot(n, io, sc, taps, tempo, io_silent);
+            }
+        } else {
+            let mut io_silent = is_silent(io);
+            if io_silent && self.is_asleep() {
+                let sc_active = (0..self.slots.len()).any(|n| {
+                    self.slots
+                        .get(n)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|e| !e.bypass)
+                        && bus_key(&self.slots, n).is_some_and(|k| !is_silent(k))
+                });
+                if !sc_active {
+                    self.tick_asleep(len);
+                    return;
+                }
+            }
+            for n in 0..self.slots.len() {
+                if self
+                    .slots
+                    .get(n)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|e| !e.bypass)
+                {
+                    let sc = bus_key(&self.slots, n);
+                    io_silent = self.process_slot(n, io, sc, taps, tempo, io_silent);
+                }
+            }
+        }
+    }
+
     /// Processes `io` with an optional external sidechain detector signal `sidechain`.
     pub fn process_with_sidechain(
         &mut self,
@@ -561,6 +961,10 @@ impl Rack {
                 return;
             }
             let mut io_silent = is_silent(io);
+            if io_silent && sidechain.is_none_or(is_silent) && self.is_asleep() {
+                self.tick_asleep(io.len());
+                return;
+            }
             while mask != 0 {
                 let n = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
@@ -568,6 +972,10 @@ impl Rack {
             }
         } else {
             let mut io_silent = is_silent(io);
+            if io_silent && sidechain.is_none_or(is_silent) && self.is_asleep() {
+                self.tick_asleep(io.len());
+                return;
+            }
             for n in 0..self.slots.len() {
                 if self
                     .slots
@@ -608,6 +1016,7 @@ impl Rack {
             }
         }
         let e = modulated.as_ref().unwrap_or(base);
+        let sleep_tail = self.slot_sleep_frames(&e.kind, None);
         let (Some(dsp), Some(levels), Some(quiet)) = (
             self.dsp.get_mut(n),
             self.levels.get_mut(n),
@@ -625,24 +1034,23 @@ impl Rack {
                 io_silent = is_silent(io);
             }
             (Dsp::Filter(svf), ir::EffectKind::Filter(f)) => {
-                svf.retune(filters::shape(f), self.rate);
                 if io_silent && svf.is_silent() {
                     levels.idle_matrix(effects::matrix(e), io.len());
                     return true;
                 }
+                svf.retune(filters::shape(f), self.rate);
                 svf.process(io);
                 io_silent = is_silent(io);
             }
             // ponytail: retuned once a span; per-sample if a sweep zippers.
             (Dsp::Bells(eq), ir::EffectKind::Eq(bells)) => {
-                eq.retune(*bells, self.rate);
-                if !io_silent || !eq.is_silent() {
-                    eq.process(io);
-                    io_silent = is_silent(io);
-                } else {
+                if io_silent && eq.is_silent() {
                     levels.idle_matrix(effects::matrix(e), io.len());
                     return true;
                 }
+                eq.retune(*bells, self.rate);
+                eq.process(io);
+                io_silent = is_silent(io);
             }
             (
                 Dsp::Bells(eq),
@@ -652,23 +1060,35 @@ impl Rack {
                     lp_hz,
                 },
             ) => {
-                eq.retune_pass(*bands, *hp_hz, *lp_hz, self.rate);
-                if !io_silent || !eq.is_silent() {
-                    eq.process(io);
-                    io_silent = is_silent(io);
-                } else {
+                if io_silent && eq.is_silent() {
                     levels.idle_matrix(effects::matrix(e), io.len());
                     return true;
                 }
+                eq.retune_pass(*bands, *hp_hz, *lp_hz, self.rate);
+                eq.process(io);
+                io_silent = is_silent(io);
             }
             // The wet path from the input, then the dry level, then the wet at the output gain.
             (Dsp::Wet(processor, wet), kind) => {
-                // A script or the tempo may have moved it since the last block.
-                processor.set(kind, tempo);
+                // Dirty-check `(kind, tempo)` before calling `processor.set` so
+                // idle/steady spans skip redundant delay/filter coefficient updates.
+                let tempo_bits = tempo.to_bits();
+                if let Some(cached) = self.last_wet.get_mut(n) {
+                    let unchanged = cached.as_ref().is_some_and(|(prev_kind, prev_tempo)| {
+                        *prev_tempo == tempo_bits && prev_kind == kind
+                    });
+                    if !unchanged {
+                        processor.set(kind, tempo);
+                        *cached = Some((kind.clone(), tempo_bits));
+                    }
+                } else {
+                    processor.set(kind, tempo);
+                }
                 let max_chunk = wet.len();
                 if max_chunk == 0 {
                     return io_silent;
                 }
+                let sleep_after = processor.memory().unwrap_or(sleep_tail);
                 let mut all_out_silent = true;
                 let mut offset = 0;
                 while offset < io.len() {
@@ -686,7 +1106,7 @@ impl Rack {
                     let chunk_silent = io_silent || is_silent(io_chunk);
                     let key_silent = key_chunk.is_none_or(is_silent);
                     let still = deaf || (chunk_silent && key_silent);
-                    if still && processor.memory().is_some_and(|m| *quiet >= m) {
+                    if still && *quiet >= sleep_after {
                         processor.idle(wet_chunk);
                         if deaf {
                             // The input still passes at the dry level.
@@ -1092,5 +1512,283 @@ mod tests {
             e
         };
         assert_revealed(echo(0.0), echo(1.0), 1.0);
+    }
+
+    #[test]
+    fn infinite_tail_reverb_preserves_wet_tail_then_sleeps_and_wakes_cleanly() {
+        // Hadamard/FDN reverb (`memory() == None`) with predelay + decay:
+        // active tail must match ungated within -120 dB (never clipped early),
+        // then transition to asleep once settled below -140 dBFS.
+        let reverb = wet(ir::EffectKind::Reverb(ir::Reverb {
+            seconds: 0.45,
+            size: 0.8,
+            network: None,
+            damping: 0.4,
+            diffusion: 0.7,
+            predelay_ms: 40.0,
+            high_cut_hz: 12_000.0,
+            low_shelf_db: 0.0,
+            stereo: 1.0,
+            modulation_ms: 0.0,
+            modulation_hz: 0.5,
+        }));
+        let mut gated = Rack::new(&[Some(reverb.clone())], RATE, &[]);
+        let mut ungated = Rack::new(&[Some(reverb)], RATE, &[]);
+        // Starts asleep on silence.
+        assert!(gated.is_asleep());
+        // Feed impulse burst, then 5 seconds of silence (long enough for 0.45s tail to decay below -140 dBFS + 0.5s margin),
+        // then a second burst to verify clean wakeup.
+        let total_frames = 6 * RATE as usize;
+        let mut a = vec![[0.0f32; 2]; total_frames];
+        for (i, frame) in a.iter_mut().enumerate().take(256) {
+            let s = ((i * 7919 % 101) as f32 / 101.0) - 0.5;
+            *frame = [s, s * 0.7];
+        }
+        for (i, frame) in a.iter_mut().enumerate().skip(5 * RATE as usize).take(256) {
+            let s = ((i * 3571 % 97) as f32 / 97.0) - 0.5;
+            *frame = [s, s];
+        }
+        let mut b = a.clone();
+        let mut slept_midway = false;
+        let mut active_tail_seen = false;
+        for (idx, (sa, sb)) in a.chunks_mut(SPAN).zip(b.chunks_mut(SPAN)).enumerate() {
+            gated.process(sa, &mut [], 120.0);
+            ungated.process(sb, &mut [], 120.0);
+            ungated.quiet.fill(0);
+            if idx == (RATE as usize / 4) / SPAN {
+                // At 250 ms after burst, wet tail must still be ringing and NOT asleep.
+                let peak = sa.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+                assert!(peak > 1e-4, "reverb tail clipped early at 250ms: {peak}");
+                assert!(
+                    !gated.is_asleep(),
+                    "reverb slept while tail was still audible"
+                );
+                active_tail_seen = true;
+            }
+            if idx == (5 * RATE as usize) / SPAN - 1 {
+                slept_midway = gated.is_asleep();
+            }
+        }
+        assert!(active_tail_seen);
+        assert!(
+            slept_midway,
+            "memory()==None reverb failed to sleep after tail settled"
+        );
+        let worst = a
+            .iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        let loudest = b.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(
+            loudest > 0.05 && worst < 1e-6 * loudest,
+            "gated vs ungated reverb diff: worst={worst} loudest={loudest}"
+        );
+    }
+
+    #[test]
+    fn send_scales_matches_per_sample_oracle_smooth_and_discontinuous() {
+        use super::{Behaviour, Live, Responses, SampleTime};
+
+        // Multi-factor blend exercising smooth sines + smoothed 257-entry saw +
+        // unsmoothed 257-entry saw (including wrap discontinuities) + CC factor.
+        let tbl: Vec<f32> = (0..257)
+            .map(|i| {
+                let x = i as f32 / 256.0;
+                0.2 + 0.8 * (x * std::f32::consts::PI).sin()
+            })
+            .collect();
+        let lfos = vec![
+            ir::Lfo {
+                wave: ir::Wave::Sine,
+                rate: ir::Rate::Beats(2.0 / 3.0),
+                phase: 0.0,
+                fade_ms: 0.0,
+                clock: ir::Clock::Free,
+            },
+            ir::Lfo {
+                wave: ir::Wave::Sine,
+                rate: ir::Rate::Beats(1.0),
+                phase: 0.0,
+                fade_ms: 0.0,
+                clock: ir::Clock::Free,
+            },
+            ir::Lfo {
+                wave: ir::Wave::Saw,
+                rate: ir::Rate::Beats(4.0),
+                phase: 0.0,
+                fade_ms: 0.0,
+                clock: ir::Clock::Free,
+            },
+            ir::Lfo {
+                wave: ir::Wave::Square { width: 0.5 },
+                rate: ir::Rate::Hz(12.0),
+                phase: 0.0,
+                fade_ms: 0.0,
+                clock: ir::Clock::Free,
+            },
+            ir::Lfo {
+                wave: ir::Wave::Sine,
+                rate: ir::Rate::Hz(25.0),
+                phase: 0.0,
+                fade_ms: 0.0,
+                clock: ir::Clock::Free,
+            },
+        ];
+        let blends = vec![
+            // Blend 0: smooth + saw + smoothed saw.
+            ir::Blend {
+                base: 0.0,
+                terms: vec![ir::Term {
+                    input: ir::Transfer {
+                        source: ir::Source::Constant,
+                        ..ir::Transfer::default()
+                    },
+                    amount: 1.0,
+                    factors: vec![
+                        ir::Factor {
+                            input: ir::Transfer {
+                                source: ir::Source::Controller(1),
+                                ..ir::Transfer::default()
+                            },
+                            depth: 0.8,
+                        },
+                        ir::Factor {
+                            input: ir::Transfer {
+                                source: ir::Source::Lfo(0),
+                                ..ir::Transfer::default()
+                            },
+                            depth: 0.5,
+                        },
+                        ir::Factor {
+                            input: ir::Transfer {
+                                source: ir::Source::Lfo(1),
+                                ..ir::Transfer::default()
+                            },
+                            depth: 0.4,
+                        },
+                        ir::Factor {
+                            input: ir::Transfer {
+                                source: ir::Source::Lfo(2),
+                                table: tbl.clone(),
+                                smooth_s: 0.076_895_3,
+                                stepped: false,
+                            },
+                            depth: 1.0,
+                        },
+                        ir::Factor {
+                            input: ir::Transfer {
+                                source: ir::Source::Lfo(2),
+                                table: tbl,
+                                smooth_s: 0.0,
+                                stepped: false,
+                            },
+                            depth: 0.5,
+                        },
+                    ],
+                }],
+            },
+            // Blend 1: discontinuous Square wave.
+            ir::Blend {
+                base: 0.5,
+                terms: vec![ir::Term {
+                    input: ir::Transfer {
+                        source: ir::Source::Lfo(3),
+                        ..ir::Transfer::default()
+                    },
+                    amount: 0.5,
+                    factors: Vec::new(),
+                }],
+            },
+            // Blend 2: fast 25 Hz Sine (exercises sub-span stride subdivision).
+            ir::Blend {
+                base: 0.5,
+                terms: vec![ir::Term {
+                    input: ir::Transfer {
+                        source: ir::Source::Lfo(4),
+                        ..ir::Transfer::default()
+                    },
+                    amount: 0.5,
+                    factors: Vec::new(),
+                }],
+            },
+        ];
+        let mods = vec![
+            ir::ModRoute::new(
+                ir::Source::Blend(0),
+                ir::ParamAddr::BusSend { send: 0 },
+                1.0,
+            ),
+            ir::ModRoute::new(
+                ir::Source::Blend(1),
+                ir::ParamAddr::BusSend { send: 1 },
+                1.0,
+            ),
+            ir::ModRoute::new(
+                ir::Source::Blend(2),
+                ir::ParamAddr::BusSend { send: 2 },
+                1.0,
+            ),
+        ];
+        let mut rack =
+            Rack::routed(&[], RATE, Responses(&[], &[]), &mods, &blends).with_lfos(&lfos);
+        assert!(rack.send_moves(0));
+        assert!(rack.send_moves(1));
+        assert!(rack.send_moves(2));
+        assert!(!rack.send_moves(3));
+
+        let plan = kontra_plan::Plan::new(Vec::new(), 1);
+        let mut behaviour = Behaviour::new(&plan);
+        behaviour.set_cc(0, 1, 110);
+        let step = 1.0 / RATE as f32;
+
+        // Sweep spans including the 2.0 s Saw wrap boundary and Square edges.
+        let mut worst = [0.0f32; 3];
+        for span_idx in 0..160usize {
+            // Start near t = 1.95s so Saw (period 2.0s) wraps during this sweep.
+            let base_frame = (1.95 * RATE as f64) as u64 + (span_idx * SPAN) as u64;
+            let live = Live {
+                behaviour: &behaviour,
+                scripts: &[],
+                now: SampleTime(base_frame),
+                seconds: base_frame as f32 / RATE as f32,
+                tempo: 120.0,
+            };
+            rack.follow(&live);
+
+            for send in 0..3usize {
+                let mut got = [0.0f32; SPAN];
+                rack.send_scales(&live, send, step, &mut got);
+                for (k, &val) in got.iter().enumerate() {
+                    let exact = live
+                        .read(
+                            ir::Source::Blend(send as u8),
+                            &rack.blends,
+                            rack.clock(k as f32 * step),
+                        )
+                        .unwrap_or(1.0);
+                    let err = (val - exact).abs();
+                    if let Some(w) = worst.get_mut(send) {
+                        *w = w.max(err);
+                    }
+                }
+            }
+        }
+        assert!(
+            worst[0] < 1e-4,
+            "smooth+saw blend max error exceeded 1e-4: {}",
+            worst[0]
+        );
+        assert!(
+            worst[1] < 1e-6,
+            "square edge max error exceeded 1e-6: {}",
+            worst[1]
+        );
+        assert!(
+            worst[2] < 1e-4,
+            "25 Hz fast sine max error exceeded 1e-4: {}",
+            worst[2]
+        );
     }
 }

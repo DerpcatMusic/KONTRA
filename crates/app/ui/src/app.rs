@@ -22,12 +22,15 @@ pub use settings::{Release, changelog};
 pub use sound::{Envelope, Filter, Lower, Param, Pass, Sound};
 
 use kontra_ui_model::Interface;
-use morf::prelude::*;
+use morf::{col, dsl::*, fits, row, runtime::*, stack};
 
 use crate::Pictures;
 use crate::keyboard::{self, Keys, note_name};
-use crate::kit::{self, Icon, button, icon_button, rule, section, strip, tab, vrule};
-use crate::theme::{CONTROL, HAIR, INSET, MARK, SIDEBAR, SPACE, TEXT, TIGHT, quick, secondary};
+use crate::kit::{self, Icon, Response, button, icon_button, rule, section, strip, tab, vrule};
+use crate::theme::{
+    CONTROL, HAIR, INSET, MARK, SIDEBAR, SPACE, TEXT, TIGHT, ground, ink, secondary, surface,
+};
+use kontra_design::{a11y_role, activated, fade};
 
 const DESIGN_WIDTH: f64 = 1180.;
 const BROWSER_SHARE: f64 = 0.25;
@@ -308,7 +311,7 @@ pub struct View {
     pub picking: Option<FilePick>,
     pub menu: Option<String>,
     pub files: Option<crate::input::FileDrag>,
-    pub pointer: Option<Point>,
+    pub pointer: Option<Vec2>,
     pub mixer_open: bool,
     /// The docked mixer's height, dragged at its top edge; 0 is content-derived.
     pub mixer_height: f64,
@@ -479,6 +482,23 @@ pub enum Action {
         over: bool,
         items: Vec<(u8, String)>,
     },
+    /// A `native_ui` Lua `on_drag_gesture` event (`Start` / `Update` / `Complete`).
+    ControlDrag {
+        part: usize,
+        widget: usize,
+        phase: crate::input::DragPhase,
+        position: [f64; 2],
+        start_position: [f64; 2],
+        delta: [f64; 2],
+        keys: kontra_ui_model::UiModifiers,
+    },
+    /// A `native_ui` Lua `on_tap_gesture(double = ...)` double-click event.
+    ControlDoubleTap {
+        part: usize,
+        widget: usize,
+        position: [f64; 2],
+        keys: kontra_ui_model::UiModifiers,
+    },
     Sound {
         part: usize,
         group: Option<usize>,
@@ -537,27 +557,31 @@ pub enum Action {
 pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     let mut out = Vec::new();
     crate::theme::sync(ui);
-    match ui.scene().map(|s| s.layout.size.width) {
+    match ui
+        .rect("kontra-root")
+        .map(|r| f64::from(r.w))
+        .filter(|&w| w > 0.)
+    {
         Some(w) if (w - app.width).abs() <= 0.5 => {}
         Some(w) => {
             app.width = w;
-            ui.repaint_in(0.);
+            ui.request_frame();
         }
-        None => ui.repaint_in(0.),
+        None => ui.request_frame(),
     }
     let header = header(ui, app, &mut out);
     let shown = ui.tween(
         "browser-shown",
         if app.view.browser_hidden { 0. } else { 1. },
     );
-    let width = shown * browser_edge(ui, app);
+    let width = f64::from(shown) * browser_edge(ui, app);
     let mut middle = Vec::new();
     if width > 0.5 {
         middle.push(
             browser::view(ui, app, &mut out)
                 .w(width)
                 .shrink(0)
-                .fill(Role::Surface)
+                .fill(surface())
                 .clip(),
         );
         middle.push(edge(ui));
@@ -572,84 +596,108 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     }
     let keyboard = keys(ui, app, rack_w, &mut out);
     column.push(rule());
-    column.push(keyboard.shrink(0).fill(Role::Surface).id("keyboard-bar"));
-    middle.push(col(column).grow(1).min_w(0).min_h(0).id("work-column"));
+    column.push(keyboard.shrink(0).fill(surface()).id("keyboard-bar"));
+    middle.push(
+        col(column)
+            .align(Align::Stretch)
+            .grow(1)
+            .min_w(0)
+            .min_h(0)
+            .id("work-column"),
+    );
     let base = col![
-        header.shrink(0).fill(Role::Surface),
+        header.shrink(0).fill(surface()),
         loading_bar(app),
         row(middle).grow(1).min_h(0).align(Align::Stretch),
     ]
+    .align(Align::Stretch)
     .w(Len::Pct(100.))
     .h(Len::Pct(100.))
-    .fill(Role::Background)
+    .fill(ground())
     .when(modal, |e| e.disabled());
 
     let panel = if let Some(pick) = app.pick.clone() {
-        Some(pick::sheet(ui, app, pick, &mut out))
+        Some((pick::sheet(ui, app, pick, &mut out), None))
     } else {
         app.view
             .sheet
             .map(|s| settings::sheet(ui, app, s, &mut out))
     };
     let el = match panel {
-        Some(panel) => {
-            let scrim = row![panel]
+        Some((panel, floating)) => {
+            let backdrop = row![panel]
                 .center()
                 .pad(INSET)
                 .w(Len::Pct(100.))
                 .h(Len::Pct(100.))
-                .fill(Role::Background.alpha(0.6));
+                .fill(fade(Role::Background, 0.6));
+            // An overlay: the wheel and pointer stop at it, not at the
+            // disabled editor under it; any hoisted sheet popup sits after
+            // `backdrop` so it paints outside `card.clip()` and above all rows.
+            let scrim = match floating {
+                Some(pop) => stack![backdrop, pop]
+                    .w(Len::Pct(100.))
+                    .h(Len::Pct(100.))
+                    .overlay(),
+                None => backdrop.overlay(),
+            };
             stack![base, scrim].w(Len::Pct(100.)).h(Len::Pct(100.))
         }
         None => base,
     };
-    Response { el, changed: out }
+    Response {
+        el: stack![el]
+            .w(Len::Pct(100.))
+            .h(Len::Pct(100.))
+            .id("kontra-root"),
+        changed: out,
+    }
 }
 
 /// The browser's width clamped between `SIDEBAR` and half the window.
 pub fn browser_width(view: &View, window: f64) -> f64 {
-    let max = (window * 0.5).max(SIDEBAR);
+    let sidebar = f64::from(SIDEBAR);
+    let max = (window * 0.5).max(sidebar);
     let wanted = if view.browser_width > 0. {
         view.browser_width
     } else {
-        SIDEBAR + BROWSER_SHARE * (window - DESIGN_WIDTH).max(0.)
+        sidebar + BROWSER_SHARE * (window - DESIGN_WIDTH).max(0.)
     };
-    wanted.clamp(SIDEBAR, max)
+    wanted.clamp(sidebar, max)
 }
 
 fn browser_edge(ui: &mut Ui, app: &mut App) -> f64 {
-    let r = ui.get("browser-edge");
+    let delta = ui.drag_delta_px("browser-edge");
     let now = browser_width(&app.view, app.width);
-    if r.dragged {
+    if ui.active("browser-edge") && delta.x.abs() > 0.0 {
         app.view.browser_width = browser_width(
             &View {
-                browser_width: now + r.drag_delta.x,
+                browser_width: now + f64::from(delta.x),
                 ..View::default()
             },
             app.width,
         );
     }
-    if r.double_clicked {
+    if ui.double_click("browser-edge") {
         app.view.browser_width = 0.;
     }
     browser_width(&app.view, app.width)
 }
 
 fn edge(ui: &mut Ui) -> El {
-    let r = ui.get("browser-edge");
-    let fill = if r.hovered || r.held {
+    let fill = if ui.hovered("browser-edge") || ui.active("browser-edge") {
         Fill::from(crate::theme::accent())
     } else {
-        Role::Ink.alpha(0.08)
+        fade(Role::Ink, 0.08)
     };
     row![block(HAIR, Len::Pct(100.)).fill(fill)]
         .justify(Justify::Center)
-        .w(2. * TIGHT + 1.)
+        .w(2. * TIGHT + HAIR)
         .h(Len::Pct(100.))
         .shrink(0)
-        .cursor(Cursor::ResizeH)
+        .cursor(Cursor::EwResize)
         .tip("Drag to widen the browser, double-click to reset")
-        .named("Resize the browser")
+        .a11y(a11y_role("Resize the browser", "separator", None))
         .id("browser-edge")
 }
 
@@ -658,9 +706,9 @@ fn loading_bar(app: &App) -> El {
         return rule();
     }
     block(Len::Pct(100.), HAIR)
-        .fill(Role::Ink.alpha(0.7))
+        .fill(fade(Role::Ink, 0.7))
         .shrink(0)
-        .named("Loading")
+        .a11y(a11y_role("Loading", "progressbar", None))
 }
 
 fn main(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
@@ -677,7 +725,7 @@ fn main(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         Tab::Report => report::view(ui, app, out),
     };
     col![
-        row(tabs).gap(TIGHT).shrink(0).fill(Role::Surface),
+        row(tabs).gap(TIGHT).shrink(0).fill(surface()),
         shown.grow(1).min_h(0).w(Len::Pct(100.))
     ]
     .w(Len::Pct(100.))
@@ -696,73 +744,94 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         app.view.browser_hidden = !app.view.browser_hidden;
     }
     let s = app.stats;
-    let stat = |label: &str, value: String, widest: &str, tip: String| {
-        row![section(label), caption(value).reserve(widest)]
-            .gap(TIGHT)
-            .align(Align::Center)
-            .shrink(0)
-            .tip(tip)
-            .id(format!("stat-{label}"))
-    };
     let ram = if s.ram_mb > 0 { s.ram_mb } else { s.samples_mb };
-    let cpu = || {
-        stat(
-            "CPU",
-            format!("{:.0}%", s.cpu),
-            "100%",
-            "The audio thread's time spent rendering".into(),
+    let stats_key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (
+            s.cpu.round() as i64,
+            s.peak.round() as i64,
+            s.voices,
+            ram,
+            s.samples_mb,
+            (s.disk_mbs * 10.0).round() as i64,
+            s.cache_mb,
         )
+            .hash(&mut h);
+        h.finish()
     };
-    let voices = || {
-        stat(
-            "Voices",
-            s.voices.to_string(),
-            "000",
-            "Voices playing".into(),
-        )
-    };
-    let memory = || {
-        stat(
-            "RAM",
-            format!("{ram} MB"),
-            "00000 MB",
-            format!(
-                "{} MB of samples in memory, of {ram} MB in all",
-                s.samples_mb
+    const HEADER_STATS_MEMO: u64 = 0x6b6f_6e74_7261_0001;
+    let load = ui.memo(HEADER_STATS_MEMO, stats_key, |_| {
+        let stat = |label: &str, value: String, widest: &str, tip: String| {
+            row![section(label), caption(value).fill(ink()).reserve(widest)]
+                .gap(TIGHT)
+                .align(Align::Center)
+                .shrink(0)
+                .tip(tip)
+                .id(format!("stat-{label}"))
+        };
+        let cpu = || {
+            stat(
+                "CPU",
+                format!("{:.0}%", s.cpu),
+                "100%",
+                "The audio thread's time spent rendering".into(),
+            )
+        };
+        let voices = || {
+            stat(
+                "Voices",
+                s.voices.to_string(),
+                "000",
+                "Voices playing".into(),
+            )
+        };
+        let memory = || {
+            stat(
+                "RAM",
+                format!("{ram} MB"),
+                "00000 MB",
+                format!(
+                    "{} MB of samples in memory, of {ram} MB in all",
+                    s.samples_mb
+                ),
+            )
+        };
+        let full = row![
+            cpu(),
+            stat(
+                "Peak",
+                format!("{:.0}%", s.peak),
+                "100%",
+                "The slowest block of the last half second, in percent of its real time: past 100% the host hears a dropout".into()
             ),
-        )
-    };
-    let full = row![
-        cpu(),
-        stat(
-            "Peak",
-            format!("{:.0}%", s.peak),
-            "100%",
-            "The slowest block of the last half second, in percent of its real time: past 100% the host hears a dropout".into()
-        ),
-        voices(),
-        memory(),
-        stat(
-            "Disk",
-            format!("{:.1} MB/s", s.disk_mbs),
-            "000.0 MB/s",
-            format!("Streamed from disk, through a {} MB cache", s.cache_mb)
-        ),
-    ];
-    let load = fits![
-        full.gap(SPACE * 1.5).center_x(),
-        row![
-            cpu().id("stat-CPU-short"),
-            voices().id("stat-Voices-short"),
-            memory().id("stat-RAM-short"),
+            voices(),
+            memory(),
+            stat(
+                "Disk",
+                format!("{:.1} MB/s", s.disk_mbs),
+                "000.0 MB/s",
+                format!("Streamed from disk, through a {} MB cache", s.cache_mb)
+            ),
+        ];
+        fits![
+            full.gap(SPACE * 1.5)
+                .justify(Justify::Center)
+                .w(Len::Pct(100.)),
+            row![
+                cpu().id("stat-CPU-short"),
+                voices().id("stat-Voices-short"),
+                memory().id("stat-RAM-short"),
+            ]
+            .gap(SPACE * 1.5)
+            .justify(Justify::Center)
+            .w(Len::Pct(100.)),
+            spacer(),
         ]
-        .gap(SPACE * 1.5)
-        .center_x(),
-        spacer(),
-    ]
-    .grow(1)
-    .min_w(0)
-    .id("load");
+        .grow(1)
+        .min_w(0)
+        .id("load")
+    });
 
     let mut master = app.master;
     let gain = kit::wedge(
@@ -801,19 +870,22 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     }
     let mut items = vec![
         side.el,
-        body("KONTRA").text_weight(Weight::SEMIBOLD),
+        body("KONTRA")
+            .text_size(TEXT + HAIR)
+            .fill(ink())
+            .axes(&[("wght", kontra_design::WEIGHT_SEMIBOLD)])
+            .lines(1)
+            .shrink(0),
         load,
         vrule().h(CONTROL * 0.6),
         section("Master").shrink(0),
         gain.el,
         caption(kit::wedge_text(app.master))
+            .fill(ink())
             .reserve("188% · -88.8 dB")
             .lines(1)
             .shrink(0),
-        meter(ui, "master-level", app.level)
-            .w(TEXT * 4.)
-            .h(MARK)
-            .el(),
+        kontra_design::bar_meter(ui, "master-level", app.level as f32, TEXT * 4., MARK).shrink(0),
         vrule().h(CONTROL * 0.6),
         mixer.el,
         keyboard.el,
@@ -836,7 +908,7 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         }
         items.push(warn.el);
     }
-    let hit = ui.get("app-menu").activated();
+    let hit = activated(ui, "app-menu");
     let open = kit::toggle(ui, &mut app.view.menu, "app-menu", hit);
     let more = icon_button(
         ui,
@@ -861,7 +933,7 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
 }
 
 fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>) -> El {
-    let octaves = (width / (SIDEBAR / 2.)).round().clamp(3., 10.) as u8;
+    let octaves = (width / (f64::from(SIDEBAR) / 2.)).round().clamp(3., 10.) as u8;
     let v = &mut app.view;
     let down = icon_button(ui, "octave-down", Icon::Left, "Octave down", false);
     let up = icon_button(ui, "octave-up", Icon::Right, "Octave up", false);
@@ -948,7 +1020,7 @@ fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>) -> El {
         0.,
         (TEXT * 1.5, height),
     );
-    if !ui.get("pitch").held {
+    if !ui.active("pitch") {
         pitch = 0.;
     }
     if pitch != v.pitch {
@@ -975,7 +1047,6 @@ fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>) -> El {
         .gap(TIGHT)
         .align(Align::Center)
         .pad((SPACE, TIGHT))
-        .animate_layout_with(quick())
 }
 
 fn db(v: f64) -> String {

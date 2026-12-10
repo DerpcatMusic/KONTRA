@@ -10,12 +10,10 @@
 //! that already ran). What is left reaches the engine's own handlers.
 
 use kontra_events::{Event, HostNote, HostPattern};
-use kontra_time::{Frames, SampleTime};
 use kontra_vm::midi;
 
 use crate::midi::Heard;
-use crate::queue::{Due, Work};
-use crate::{CallbackContext, Engine, MAX_SPAN, Play, Running};
+use crate::{CallbackContext, Engine, MultiBridge, Running};
 
 /// `set_midi` messages held in the inline ring before overflow is counted.
 pub(crate) const MADE: usize = 64;
@@ -125,6 +123,15 @@ impl Engine {
         event: Event,
         apply: &mut dyn FnMut(&mut Self, Event),
     ) -> Option<Event> {
+        self.through_midi_in_with_bridge(event, apply, None)
+    }
+
+    pub(crate) fn through_midi_in_with_bridge<'b>(
+        &mut self,
+        event: Event,
+        apply: &mut dyn FnMut(&mut Self, Event),
+        mut bridge: Option<&mut (dyn MultiBridge + 'b)>,
+    ) -> Option<Event> {
         let Some(mut m) = Self::midi_bytes(&event) else {
             return Some(event);
         };
@@ -134,12 +141,15 @@ impl Engine {
         let plan = std::sync::Arc::clone(&self.plan);
         let mut ignored = false;
         for (slot, script) in (0u8..).zip(&plan.scripts) {
+            if !self.script_allows_channel(slot, m[1]) {
+                continue;
+            }
             let Some(entry) = script.callbacks.midi_in else {
                 continue;
             };
             let base = self.midi_made.0;
             let running = Running::new(CallbackContext::MidiIn { bytes: m, id });
-            let ran = self.run_callback(slot, entry, running);
+            let ran = self.run_callback_with_bridge(slot, entry, running, bridge.as_deref_mut());
             m = ran.midi();
             ignored |= Heard::of(&ran) != Heard::Passed;
             let end = self.midi_made.0.min(MADE);
@@ -183,27 +193,6 @@ impl Engine {
         out
     }
 
-    /// Converts standalone `set_midi` bytes (from a delayed `wait`, `on
-    /// listener`, or `on ui_control`) into an [`Event`].
-    fn midi_event(bytes: [u8; 4]) -> Event {
-        Self::event_from(bytes, &Event::midi1(0xB0, 0, 0))
-    }
-
-    /// Drains any pending `set_midi` messages produced by resumed waits,
-    /// `on listener`, or `on ui_control` into `out` at `offset`, without
-    /// growing `out` past its pre-allocated capacity.
-    fn drain_midi_made(&mut self, offset: u32, out: &mut Vec<(u32, Event)>) {
-        let count = self.midi_made.0.min(MADE);
-        self.midi_made.0 = 0;
-        for &bytes in self.midi_made.1.iter().take(count) {
-            if out.len() < out.capacity() {
-                out.push((offset, Self::midi_event(bytes)));
-            } else {
-                self.stats.events_refused += 1;
-            }
-        }
-    }
-
     /// Drives MIDI-learned UI controls on a multi-script engine when an
     /// incoming CC arrives (instrument engines handle links in `controller`).
     fn apply_multi_cc_links(&mut self, event: &Event) {
@@ -228,94 +217,20 @@ impl Engine {
         }
     }
 
-    /// Sample-accurate multi-script block processor: forwards host `tempo` and
-    /// `transport`, schedules `input` at each event's exact sample offset,
-    /// advances the script clock / `wait(...)` resumes / `on listener` timers
-    /// across `frames`, and emits every passed-through or `set_midi` event
-    /// (including delayed, listener, and pre-block `ui_control` emissions) into
-    /// `out` with its exact block-relative sample offset. Zero heap allocations
-    /// on the audio thread (never grows `out` past `out.capacity()`).
-    pub fn process_midi(
+    /// Like [`Self::midi_in`], with a rack-level [`MultiBridge`] attached so
+    /// `set_engine_par_m` / `get_engine_par_m` / `get_engine_par_disp_m` inside
+    /// `on midi_in` read and mutate real rack parts, buses, and auxes.
+    pub fn midi_in_with_bridge(
         &mut self,
-        frames: usize,
-        input: &[(u32, Event)],
-        tempo: Option<f32>,
-        transport: Option<(Play, f64, (u8, u8))>,
-        out: &mut Vec<(u32, Event)>,
+        event: Event,
+        out: &mut dyn FnMut(Event),
+        bridge: &mut (dyn MultiBridge + '_),
     ) {
-        out.clear();
-        if let Some(bpm) = tempo {
-            self.set_tempo(bpm);
-        }
-        if let Some((play, quarters, signature)) = transport {
-            self.set_transport(play, quarters, signature);
-        }
-        // Emit any `set_midi` queued between blocks (e.g. from `on ui_control`).
-        self.drain_midi_made(0, out);
-
-        let start = self.now;
-        let frames_u32 = u32::try_from(frames).unwrap_or(u32::MAX);
-        let end = start.advance(Frames(frames_u32));
-        for &(at, event) in input {
-            let clamped = at.min(frames_u32.saturating_sub(1));
-            if !self
-                .queue
-                .push(SampleTime(start.0 + u64::from(clamped)), Work::Input(event))
-            {
-                self.stats.events_refused += 1;
-            }
-        }
-        self.block_end = end;
-        self.block_turns = 0;
-        for vm in self.vms.iter_mut().flatten() {
-            vm.begin_block();
-        }
-        while self.now < end {
-            let mut resumes = 0;
-            while let Some((due, work)) = self.queue.pop_due(self.now) {
-                if let Work::Resume(..) = work {
-                    resumes += 1;
-                    if resumes > self.queue.capacity() {
-                        let next = Due::at(SampleTime(self.now.0 + 1));
-                        self.stats.resumes_deferred += 1;
-                        if !self.queue.push_due(next, work) {
-                            self.stats.events_refused += 1;
-                        }
-                        continue;
-                    }
-                }
-                let offset = u32::try_from(self.now.0.saturating_sub(start.0)).unwrap_or(u32::MAX);
-                match work {
-                    Work::Input(event) => {
-                        self.apply_multi_cc_links(&event);
-                        let mut emit = |engine: &mut Self, e: Event| {
-                            if out.len() < out.capacity() {
-                                out.push((offset, e));
-                            } else {
-                                engine.stats.events_refused += 1;
-                            }
-                        };
-                        if let Some(passed) = self.through_midi_in(event, &mut emit) {
-                            emit(self, passed);
-                        }
-                    }
-                    other => {
-                        self.dispatch(due, other);
-                        self.drain_midi_made(offset, out);
-                    }
-                }
-            }
-            let until = self
-                .queue
-                .next_at()
-                .map_or(end, |at| at.min(end))
-                .min(SampleTime((self.now.0 / MAX_SPAN + 1) * MAX_SPAN));
-            let len = (until.0 - self.now.0) as usize;
-            self.advance_transport(len);
-            self.follow_knobs(false);
-            let offset = u32::try_from(self.now.0.saturating_sub(start.0)).unwrap_or(u32::MAX);
-            self.drain_midi_made(offset, out);
-            self.now = until;
+        self.drain_multi_pars(bridge);
+        self.apply_multi_cc_links(&event);
+        let mut made = |_: &mut Self, e: Event| out(e);
+        if let Some(e) = self.through_midi_in_with_bridge(event, &mut made, Some(bridge)) {
+            out(e);
         }
     }
 

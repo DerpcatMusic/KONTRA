@@ -127,6 +127,64 @@ fn the_chrome_takes_its_spacing_from_tokens() {
     );
 }
 
+const FORBIDDEN_RAW_DRAW: [&str; 9] = [
+    "canvas(",
+    "Draw::",
+    "Path::",
+    "Paint::",
+    "Color::oklch(",
+    "Color::from_rgb",
+    "Color::srgb",
+    "srgb(",
+    "srgba(",
+];
+
+fn scan_raw(dir: &Path, found: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            scan_raw(&path, found);
+            continue;
+        }
+        if path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+        for (n, line) in code.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            for pat in FORBIDDEN_RAW_DRAW {
+                for (at, _) in line.match_indices(pat) {
+                    let before = line[..at].chars().next_back();
+                    if before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ':') {
+                        continue;
+                    }
+                    found.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_editor_uses_kit_and_design_tokens_not_raw_draw_or_colour_literals() {
+    let mut found = Vec::new();
+    scan_raw(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut found,
+    );
+    assert!(
+        found.is_empty(),
+        "raw drawing or colour literals found in kontra-ui/src (move to kontra-design or kit):\n{}",
+        found.join("\n")
+    );
+}
+
 #[test]
 fn the_guard_tells_literals_from_tokens() {
     let hits = |line: &str| {

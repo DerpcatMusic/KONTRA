@@ -78,6 +78,7 @@ fn run_events(
                     links: Vec::new(),
                     container: None,
                     player: false,
+                    midi_channel: None,
                 }),
             }
         }

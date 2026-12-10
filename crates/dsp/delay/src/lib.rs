@@ -17,6 +17,7 @@ mod mangling;
 mod scanner;
 mod shifter;
 pub mod slice_buf;
+mod tremolo;
 pub use choir::{CHOIR_MAX_S, CHOIR_VOICES, Choir, ChoirSettings};
 pub use comb::{Comb, line_frames};
 pub use comb_bank::{COMB_VOICES, CombBank, CombSettings, ScanShape};
@@ -28,6 +29,7 @@ pub use mangling::{
 };
 pub use scanner::{SCANNER_SECTIONS, SCANNER_TAPS, Scanner, ScannerSettings};
 pub use shifter::{SHIFTER_MAX_MS, Shifter, ShifterSettings};
+pub use tremolo::{Tremolo, TremoloSettings, TremoloShape};
 
 /// The longest line [`ModDelay::new`] allocates, ms.
 pub const MAX_MS: f32 = 6000.0;
@@ -634,7 +636,7 @@ pub struct PhaserSettings {
 
 /// LFO-swept first-order allpasses around a feedback loop; see
 /// [`PhaserSettings`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Phaser {
     s: PhaserSettings,
     rate: f32,
@@ -871,4 +873,4 @@ mod tests {
     }
 }
 
-kontra_dsp_core::impl_dsp_core!(DualDelay);
+kontra_dsp_core::impl_dsp_core!(DualDelay, Tremolo);

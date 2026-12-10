@@ -50,6 +50,12 @@ pub mod event {
     /// `$EVENT_PAR_MOD_VALUE_EX_ID`: the same with no clamp (measured, see
     /// constants.tsv).
     pub const MOD_VALUE_EX: i32 = 34;
+    /// Per-note MPE pitch bend in millicents (`100_000` = 1 semitone).
+    pub const MPE_PITCH: i32 = 35;
+    /// Per-note MPE pressure (`0..=1_000_000`).
+    pub const MPE_PRESSURE: i32 = 36;
+    /// Per-note MPE slide / timbre (`0..=1_000_000`).
+    pub const MPE_SLIDE: i32 = 37;
     /// `$EVENT_PAR_CUSTOM` with `*_arr`: custom parameters 0..=15.
     pub const CUSTOM: i32 = 28;
     /// Before the note starts: only zones in this slot start; -1 (the
@@ -516,5 +522,13 @@ actions! {
         ZoneSliceIdxLoopStart,
         ZoneSliceIdxLoopEnd,
         ZoneSliceLoopCount,
+        /// Current audio engine sample rate in Hz.
+        SampleRate,
+        /// Dynamic length of `%GROUPS_AFFECTED` (count of allowed groups).
+        NumGroupsAffected,
+        /// Dynamic length of `%GROUPS_SELECTED` (count of instrument groups).
+        NumGroupsSelected,
+        /// Dynamic BPM-aware `wait_ticks(ticks)` suspension.
+        WaitTicks,
     }
 }

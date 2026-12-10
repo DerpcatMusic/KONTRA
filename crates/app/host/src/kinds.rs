@@ -103,6 +103,7 @@ fn own() -> Vec<ir::Effect> {
             slope: 1.0,
             asymmetry: 0.0,
             dc_hz: 5.0,
+            mono: false,
         })),
     ]
 }

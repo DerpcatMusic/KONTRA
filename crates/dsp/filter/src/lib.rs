@@ -6,28 +6,42 @@
 //! which a direct-form biquad's state does not guarantee (its state is not the
 //! filter's energy). One shape, two runners: they agree to 1e-5 at a fixed cutoff.
 
+mod ar;
+mod auto_wah;
 mod cascade;
 mod clocked;
+mod daft;
+mod dual_skf;
 mod formant;
 mod huovilainen;
 mod ladder;
+mod monark_ladder;
 mod notches;
 mod pass_bank;
 mod sallen_key;
+mod simple_lphp;
 mod spectral_morph;
+mod sv_dual;
 mod wah;
 
+pub use ar::{ArFilter, ArMode, ArSettings};
+pub use auto_wah::{AutoWah, AutoWahMode, AutoWahSettings, auto_wah_base_hz};
 pub use cascade::{Cascade, CascadeSettings, CascadeStage};
 pub use clocked::{Clocked, ClockedShape};
+pub use daft::{DaftFilter, DaftMode, DaftSettings};
+pub use dual_skf::{DualSkf, DualSkfRouting, DualSkfSettings};
 pub use formant::{Formant, VowelSet, Vowels};
 pub use huovilainen::Huovilainen;
 pub use kontra_dsp_core::Biquad;
 use kontra_dsp_core::flush;
 pub use ladder::Ladder;
+pub use monark_ladder::{MonarkLadder, MonarkMode, MonarkSettings};
 pub use notches::{MAX_STAGES, NotchSettings, Notches};
 pub use pass_bank::{PassBank, PassBankSettings};
 pub use sallen_key::SallenKey;
+pub use simple_lphp::{SimpleLpHp, SimpleLpHpSettings};
 pub use spectral_morph::{SpectralMorph, SpectralMorphSettings};
+pub use sv_dual::{SvDual, SvDualMode, SvDualSettings};
 pub use wah::{Wah, WahSettings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +66,21 @@ pub struct Shape {
     pub gain: f32,
 }
 
+/// Applies band-pass compensation for every cascaded two-pole stage after the first.
+fn cascade_gain(pass: Pass, stages: u8, damping: [f32; 3], gain: f32) -> f64 {
+    let extra = if pass == Pass::Band {
+        damping
+            .iter()
+            .take(usize::from(stages))
+            .skip(1)
+            .map(|&k| f64::from(k))
+            .product()
+    } else {
+        1.0
+    };
+    f64::from(gain) * extra
+}
+
 /// Alternative filter kernels: a first-order pole, a ladder by tap selector
 /// 1..=12, or a [`SallenKey`] two-pole.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -67,14 +96,49 @@ pub enum LadderKind {
         morph: f32,
         curve: [f32; 2],
     },
+    /// Nonlinear 2/4-pole morphing AR Sallen-Key filter (`AR 100..=108`).
+    Ar {
+        mode: ArMode,
+        pole_morph: f32,
+        curve: [f32; 2],
+    },
+    /// Nonlinear 2-pole Daft resonant filter (`Daft LP/HP`).
+    Daft,
+    /// Nonlinear ZDF 4-pole Monark ladder (`Monark LP1/LP2/LP4/BP`).
+    Monark(MonarkMode),
+    /// Series 1- or 2-pole TPT high-pass (`hp_hz`) and low-pass (`Shape.hz`).
+    SimpleLpHp {
+        hp_hz: f32,
+    },
+    /// Dual nonlinear Sallen-Key filter (`Dual SKF`: HP + LP in series or parallel).
+    DualSkf {
+        hp_hz: f32,
+        hp_res: f32,
+        lp_res: f32,
+        drive: f32,
+        parallel: bool,
+    },
+    /// Dual ZDF state-variable filter (`SV Par. LP/HP`, `SV Par. BP/BP`, `SV Ser. LP/HP`).
+    SvDual {
+        mode: SvDualMode,
+        bandwidth: f32,
+        morph: f32,
+    },
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 enum Kernel {
     OnePole([f64; 2]),
     ZeroDelay(Ladder),
-    Explicit(Box<Huovilainen>),
+    Explicit(Huovilainen),
     SallenKey(SallenKey),
+    Ar(ArFilter),
+    Daft(DaftFilter),
+    Monark(MonarkLadder),
+    SimpleLpHp(SimpleLpHp),
+    DualSkf(DualSkf),
+    SvDual(SvDual),
 }
 
 /// Dispatches an identical method expression across non-OnePole `Kernel` variants.
@@ -84,6 +148,12 @@ macro_rules! on_ladder {
             Kernel::ZeroDelay($l) => $body,
             Kernel::Explicit($l) => $body,
             Kernel::SallenKey($l) => $body,
+            Kernel::Ar($l) => $body,
+            Kernel::Daft($l) => $body,
+            Kernel::Monark($l) => $body,
+            Kernel::SimpleLpHp($l) => $body,
+            Kernel::DualSkf($l) => $body,
+            Kernel::SvDual($l) => $body,
             Kernel::OnePole(_) => $on_one,
         }
     };
@@ -111,7 +181,12 @@ pub fn sections(shape: &Shape, rate: u32) -> Vec<Biquad> {
             .collect()
     };
     if let Some(first) = out.first_mut() {
-        first.scale(f64::from(shape.gain));
+        first.scale(cascade_gain(
+            shape.pass,
+            shape.stages,
+            shape.damping,
+            shape.gain,
+        ));
     }
     out
 }
@@ -206,53 +281,39 @@ fn svf_stage(
     reason = "hot DSP loop over fixed-size per-channel/per-line arrays and span-sized buffers"
 )]
 #[inline(always)]
-fn run_n_ramped<const N: usize>(
+fn run_n<const N: usize, const RAMP: bool>(
     io: &mut [[f32; 2]],
     state: &mut [[[f64; 2]; 2]; 3],
     mut c: [[f64; 4]; 3],
     tgt: [[f64; 4]; 3],
+    [mut gain, tgt_gain]: [f64; 2],
     pass: Pass,
-    gain: f64,
 ) {
-    let inv_n = 1.0 / io.len().max(1) as f64;
-    let dc: [[f64; 4]; 3] =
-        std::array::from_fn(|s| std::array::from_fn(|j| (tgt[s][j] - c[s][j]) * inv_n));
+    let inv_n = if RAMP {
+        1.0 / io.len().max(1) as f64
+    } else {
+        0.0
+    };
+    let dc: [[f64; 4]; 3] = if RAMP {
+        std::array::from_fn(|s| std::array::from_fn(|j| (tgt[s][j] - c[s][j]) * inv_n))
+    } else {
+        [[0.0; 4]; 3]
+    };
+    let dgain = if RAMP { (tgt_gain - gain) * inv_n } else { 0.0 };
     let mut ic1 = [[0.0f64; 2]; N];
     let mut ic2 = [[0.0f64; 2]; N];
     for ((i1, i2), st) in ic1.iter_mut().zip(&mut ic2).zip(state.iter()) {
         (*i1, *i2) = ([st[0][0], st[1][0]], [st[0][1], st[1][1]]);
     }
     for frame in io {
-        for (cs, dcs) in c.iter_mut().zip(dc.iter()).take(N) {
-            for (v, &dv) in cs.iter_mut().zip(dcs.iter()) {
-                *v += dv;
+        if RAMP {
+            for (cs, dcs) in c.iter_mut().zip(dc.iter()).take(N) {
+                for (v, &dv) in cs.iter_mut().zip(dcs.iter()) {
+                    *v += dv;
+                }
             }
+            gain += dgain;
         }
-        let mut v = [f64::from(frame[0]), f64::from(frame[1])];
-        for ((i1, i2), &cs) in ic1.iter_mut().zip(&mut ic2).zip(c.iter()) {
-            v = svf_stage(pass, v, i1, i2, cs);
-        }
-        *frame = [(v[0] * gain) as f32, (v[1] * gain) as f32];
-    }
-    for (st, (&i1, &i2)) in state.iter_mut().zip(ic1.iter().zip(&ic2)) {
-        *st = [[i1[0], i2[0]], [i1[1], i2[1]]];
-    }
-}
-
-#[inline(always)]
-fn run_n<const N: usize>(
-    io: &mut [[f32; 2]],
-    state: &mut [[[f64; 2]; 2]; 3],
-    c: [[f64; 4]; 3],
-    pass: Pass,
-    gain: f64,
-) {
-    let mut ic1 = [[0.0f64; 2]; N];
-    let mut ic2 = [[0.0f64; 2]; N];
-    for ((i1, i2), st) in ic1.iter_mut().zip(&mut ic2).zip(state.iter()) {
-        (*i1, *i2) = ([st[0][0], st[1][0]], [st[0][1], st[1][1]]);
-    }
-    for frame in io {
         let mut v = [f64::from(frame[0]), f64::from(frame[1])];
         for ((i1, i2), &cs) in ic1.iter_mut().zip(&mut ic2).zip(c.iter()) {
             v = svf_stage(pass, v, i1, i2, cs);
@@ -278,7 +339,6 @@ pub struct Svf {
     state: [[[f64; 2]; 2]; 3],
     rate: f64,
     ladder: Option<Kernel>,
-    spare: Option<Box<Huovilainen>>,
 }
 
 impl Svf {
@@ -294,12 +354,6 @@ impl Svf {
             state: [[[0.0; 2]; 2]; 3],
             rate: 1.0,
             ladder: None,
-            spare: match shape.ladder {
-                Some(LadderKind::Explicit { taps, fat }) => {
-                    Some(Box::new(Huovilainen::new(taps, fat)))
-                }
-                _ => None,
-            },
         };
         svf.ladder = shape.ladder.and_then(|l| svf.kernel(l));
         svf
@@ -307,24 +361,84 @@ impl Svf {
 
     /// Keeps an explicit ladder's box at hand, off the audio thread, so a
     /// later [`Self::retune`] can switch to any ladder.
-    pub fn keep_spare(&mut self) {
-        if !matches!(self.ladder, Some(Kernel::Explicit(_))) && self.spare.is_none() {
-            self.spare = Some(Box::new(Huovilainen::new(1, 1.0)));
-        }
-    }
+    pub fn keep_spare(&mut self) {}
 
     fn kernel(&mut self, kind: LadderKind) -> Option<Kernel> {
         Some(match kind {
             LadderKind::OnePole => Kernel::OnePole([0.0; 2]),
             LadderKind::ZeroDelay(taps) => Kernel::ZeroDelay(Ladder::new(taps)),
-            LadderKind::Explicit { taps, fat } => {
-                let mut b = self.spare.take()?;
-                *b = Huovilainen::new(taps, fat);
-                Kernel::Explicit(b)
-            }
+            LadderKind::Explicit { taps, fat } => Kernel::Explicit(Huovilainen::new(taps, fat)),
             LadderKind::SallenKey { morph, curve } => {
                 Kernel::SallenKey(SallenKey::new(morph, curve))
             }
+            LadderKind::Ar {
+                mode,
+                pole_morph,
+                curve,
+            } => Kernel::Ar(ArFilter::new(
+                ArSettings {
+                    mode,
+                    pole_morph,
+                    curve,
+                    ..ArSettings::default()
+                },
+                48_000,
+            )),
+            LadderKind::Daft => Kernel::Daft(DaftFilter::new(DaftSettings::default(), 48_000)),
+            LadderKind::Monark(mode) => Kernel::Monark(MonarkLadder::new(
+                MonarkSettings {
+                    mode,
+                    ..MonarkSettings::default()
+                },
+                48_000,
+            )),
+            LadderKind::SimpleLpHp { hp_hz } => Kernel::SimpleLpHp(SimpleLpHp::new(
+                SimpleLpHpSettings {
+                    hp_hz,
+                    lp_hz: self.hz.max(1.0),
+                    poles: self.shape.stages.clamp(1, 2),
+                    gain: self.shape.gain,
+                },
+                self.rate.max(1.0) as u32,
+            )),
+            LadderKind::DualSkf {
+                hp_hz,
+                hp_res,
+                lp_res,
+                drive,
+                parallel,
+            } => Kernel::DualSkf(DualSkf::new(
+                DualSkfSettings {
+                    hp_hz,
+                    lp_hz: self.hz.max(10.0),
+                    hp_res,
+                    lp_res,
+                    drive,
+                    mix: 0.5,
+                    routing: if parallel {
+                        DualSkfRouting::Parallel
+                    } else {
+                        DualSkfRouting::Series
+                    },
+                    gain: self.shape.gain,
+                },
+                self.rate.max(1.0) as u32,
+            )),
+            LadderKind::SvDual {
+                mode,
+                bandwidth,
+                morph,
+            } => Kernel::SvDual(SvDual::new(
+                SvDualSettings {
+                    mode,
+                    hz: self.hz.max(10.0),
+                    bandwidth,
+                    resonance: 0.25,
+                    morph,
+                    gain: self.shape.gain,
+                },
+                self.rate.max(1.0) as u32,
+            )),
         })
     }
 
@@ -363,16 +477,122 @@ impl Svf {
                 let last = usize::from(self.shape.stages.clamp(1, 3) - 1);
                 let k = self.shape.damping.get(last).copied().unwrap_or(2.0);
                 let (hz, r) = (f64::from(self.hz), 1.0 - f64::from(k) / 2.0);
-                on_ladder!(ladder, (), |l| {
-                    l.tune(hz, self.rate, r);
-                    l.process(io, gain);
-                });
+                match ladder {
+                    Kernel::ZeroDelay(l) => {
+                        l.tune(hz, self.rate, r);
+                        l.process(io, gain);
+                    }
+                    Kernel::Explicit(l) => {
+                        l.tune(hz, self.rate, r);
+                        l.process(io, gain);
+                    }
+                    Kernel::SallenKey(l) => {
+                        l.tune(hz, self.rate, r);
+                        l.process(io, gain);
+                    }
+                    Kernel::Ar(l) => {
+                        let rate_u = self.rate.max(1.0) as u32;
+                        l.set_cutoff(self.hz, rate_u);
+                        l.set_resonance(r as f32);
+                        l.set_drive(gain as f32);
+                        l.process(io);
+                    }
+                    Kernel::Daft(l) => {
+                        let rate_u = self.rate.max(1.0) as u32;
+                        l.set_mode(if self.shape.pass == Pass::High {
+                            DaftMode::High
+                        } else {
+                            DaftMode::Low
+                        });
+                        l.set_cutoff(self.hz, rate_u);
+                        l.set_resonance(r as f32);
+                        l.set_drive(gain as f32);
+                        l.process(io);
+                    }
+                    Kernel::Monark(l) => {
+                        let rate_u = self.rate.max(1.0) as u32;
+                        l.set_cutoff(self.hz, rate_u);
+                        l.set_resonance(r as f32);
+                        l.set_drive(gain as f32);
+                        l.process(io);
+                    }
+                    Kernel::SimpleLpHp(l) => {
+                        if let Some(LadderKind::SimpleLpHp { hp_hz }) = self.shape.ladder {
+                            let rate_u = self.rate.max(1.0) as u32;
+                            l.set(
+                                SimpleLpHpSettings {
+                                    hp_hz,
+                                    lp_hz: self.hz.max(1.0),
+                                    poles: self.shape.stages.clamp(1, 2),
+                                    gain: self.shape.gain,
+                                },
+                                rate_u,
+                            );
+                        }
+                        l.process(io);
+                    }
+                    Kernel::DualSkf(l) => {
+                        if let Some(LadderKind::DualSkf {
+                            hp_hz,
+                            hp_res,
+                            lp_res,
+                            drive,
+                            parallel,
+                        }) = self.shape.ladder
+                        {
+                            let rate_u = self.rate.max(1.0) as u32;
+                            l.set(
+                                DualSkfSettings {
+                                    hp_hz,
+                                    lp_hz: self.hz.max(10.0),
+                                    hp_res,
+                                    lp_res,
+                                    drive,
+                                    mix: 0.5,
+                                    routing: if parallel {
+                                        DualSkfRouting::Parallel
+                                    } else {
+                                        DualSkfRouting::Series
+                                    },
+                                    gain: self.shape.gain,
+                                },
+                                rate_u,
+                            );
+                        }
+                        l.process(io);
+                    }
+                    Kernel::SvDual(l) => {
+                        if let Some(LadderKind::SvDual {
+                            mode,
+                            bandwidth,
+                            morph,
+                        }) = self.shape.ladder
+                        {
+                            let rate_u = self.rate.max(1.0) as u32;
+                            l.set(
+                                SvDualSettings {
+                                    mode,
+                                    hz: self.hz.max(10.0),
+                                    bandwidth,
+                                    resonance: r.clamp(0.0, 1.0) as f32,
+                                    morph,
+                                    gain: self.shape.gain,
+                                },
+                                rate_u,
+                            );
+                        }
+                        l.process(io);
+                    }
+                    Kernel::OnePole(_) => {}
+                }
             }
             return;
         }
         if self.state.iter().flatten().flatten().all(|&s| s == 0.0)
             && io.iter().all(|f| f[0] == 0.0 && f[1] == 0.0)
         {
+            self.prev_g = g;
+            self.prev_damping = self.shape.damping;
             return;
         }
         let pass = self.shape.pass;
@@ -392,48 +612,34 @@ impl Svf {
             })
         };
         let c = stage_c(g, self.shape.damping);
+        let tgt_gain = cascade_gain(pass, self.shape.stages, self.shape.damping, self.shape.gain);
         let ramping = (self.prev_g - g).abs() > 1e-9 || self.prev_damping != self.shape.damping;
+        macro_rules! dispatch {
+            ($ramp:expr, $c0:expr, $gains:expr) => {{
+                macro_rules! arm {
+                    ($p:expr) => {
+                        match self.shape.stages {
+                            1 => run_n::<1, $ramp>(io, &mut self.state, $c0, c, $gains, $p),
+                            2 => run_n::<2, $ramp>(io, &mut self.state, $c0, c, $gains, $p),
+                            _ => run_n::<3, $ramp>(io, &mut self.state, $c0, c, $gains, $p),
+                        }
+                    };
+                }
+                match pass {
+                    Pass::Low => arm!(Pass::Low),
+                    Pass::High => arm!(Pass::High),
+                    Pass::Band => arm!(Pass::Band),
+                    Pass::Notch => arm!(Pass::Notch),
+                }
+            }};
+        }
         if ramping && self.prev_g > 0.0 {
             let c0 = stage_c(self.prev_g, self.prev_damping);
-            macro_rules! by_pass_ramped {
-                ($n:literal) => {
-                    match pass {
-                        Pass::Low => {
-                            run_n_ramped::<$n>(io, &mut self.state, c0, c, Pass::Low, gain)
-                        }
-                        Pass::High => {
-                            run_n_ramped::<$n>(io, &mut self.state, c0, c, Pass::High, gain)
-                        }
-                        Pass::Band => {
-                            run_n_ramped::<$n>(io, &mut self.state, c0, c, Pass::Band, gain)
-                        }
-                        Pass::Notch => {
-                            run_n_ramped::<$n>(io, &mut self.state, c0, c, Pass::Notch, gain)
-                        }
-                    }
-                };
-            }
-            match self.shape.stages {
-                1 => by_pass_ramped!(1),
-                2 => by_pass_ramped!(2),
-                _ => by_pass_ramped!(3),
-            }
+            let prev_gain =
+                cascade_gain(pass, self.shape.stages, self.prev_damping, self.shape.gain);
+            dispatch!(true, c0, [prev_gain, tgt_gain]);
         } else {
-            macro_rules! by_pass {
-                ($n:literal) => {
-                    match pass {
-                        Pass::Low => run_n::<$n>(io, &mut self.state, c, Pass::Low, gain),
-                        Pass::High => run_n::<$n>(io, &mut self.state, c, Pass::High, gain),
-                        Pass::Band => run_n::<$n>(io, &mut self.state, c, Pass::Band, gain),
-                        Pass::Notch => run_n::<$n>(io, &mut self.state, c, Pass::Notch, gain),
-                    }
-                };
-            }
-            match self.shape.stages {
-                1 => by_pass!(1),
-                2 => by_pass!(2),
-                _ => by_pass!(3),
-            }
+            dispatch!(false, c, [tgt_gain, tgt_gain]);
         }
         self.prev_g = g;
         self.prev_damping = self.shape.damping;
@@ -444,25 +650,20 @@ impl Svf {
     /// count move in place, keeping the state.
     pub fn retune(&mut self, shape: Shape, rate: u32) -> bool {
         if shape.ladder != self.shape.ladder {
-            let old = match self.ladder.take() {
-                Some(Kernel::Explicit(b)) if self.spare.is_none() => {
-                    self.spare = Some(b);
-                    None
-                }
-                other => other,
-            };
-            if let Some(kind) = shape.ladder {
-                match self.kernel(kind) {
-                    Some(k) => self.ladder = Some(k),
-                    None => {
-                        self.ladder = old;
-                        return false;
-                    }
-                }
+            let same_boxed_variant = matches!(
+                (&self.ladder, shape.ladder),
+                (
+                    Some(Kernel::SimpleLpHp(_)),
+                    Some(LadderKind::SimpleLpHp { .. })
+                ) | (Some(Kernel::DualSkf(_)), Some(LadderKind::DualSkf { .. }))
+                    | (Some(Kernel::SvDual(_)), Some(LadderKind::SvDual { .. }))
+            );
+            if !same_boxed_variant {
+                self.ladder = shape.ladder.and_then(|kind| self.kernel(kind));
             }
         }
         self.shape = shape;
-        if shape.hz != self.hz {
+        if shape.hz != self.hz || self.rate != f64::from(rate.max(1)) {
             self.set_cutoff(shape.hz, rate);
         }
         true
@@ -739,13 +940,193 @@ impl Svf {
             }
         }
         for (f, buf) in filters.iter_mut().zip(io.iter_mut()) {
-            f.prev_g = f.g;
-            f.prev_damping = f.shape.damping;
+            let s = &f.shape;
+            let prev = cascade_gain(s.pass, s.stages, f.prev_damping, s.gain);
+            let tgt = cascade_gain(s.pass, s.stages, s.damping, s.gain);
+            let ramp = f.prev_g > 0.0 && (prev - tgt).abs() > 1e-12;
+            (f.prev_g, f.prev_damping) = (f.g, s.damping);
+            if ramp || tgt != 1.0 {
+                let dgain = if ramp {
+                    (tgt - prev) / buf.len().max(1) as f64
+                } else {
+                    0.0
+                };
+                let mut cur = if ramp { prev } else { tgt };
+                for frame in buf.iter_mut() {
+                    cur += dgain;
+                    let g = cur as f32;
+                    *frame = [frame[0] * g, frame[1] * g];
+                }
+            }
+        }
+    }
+    #[inline]
+    fn run_8_lp_stage(filters: &mut [&mut Self; 8], io: &mut [&mut [[f32; 2]]; 8], stage: usize) {
+        let mut st = kontra_dsp_core::simd::filter::Svf8State::default();
+        for (v, f) in filters.iter().enumerate() {
+            let (ic1, ic2, _, k) = f.lp2_stage_state_coeffs(stage);
+            let g64 = f.g;
+            let k64 = f64::from(k);
+            let a1 = 1.0 / (1.0 + g64 * (g64 + k64));
+            let a2 = g64 * a1;
+            let a3 = g64 * a2;
+            let base = v * 2;
+            if let Some(dst) = st.ic1.get_mut(base..base + 2) {
+                dst.copy_from_slice(&ic1);
+            }
+            if let Some(dst) = st.ic2.get_mut(base..base + 2) {
+                dst.copy_from_slice(&ic2);
+            }
+            if let Some(dst) = st.a1.get_mut(base..base + 2) {
+                dst.fill(a1 as f32);
+            }
+            if let Some(dst) = st.a2.get_mut(base..base + 2) {
+                dst.fill(a2 as f32);
+            }
+            if let Some(dst) = st.a3.get_mut(base..base + 2) {
+                dst.fill(a3 as f32);
+            }
+        }
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = io;
+        kontra_dsp_core::simd::filter::svf_8voice_lp2_block(
+            &mut st,
+            [b0, b1, b2, b3, b4, b5, b6, b7],
+        );
+        for (v, f) in filters.iter_mut().enumerate() {
+            let base = v * 2;
+            if let (Some(&[i1l, i1r]), Some(&[i2l, i2r])) =
+                (st.ic1.get(base..base + 2), st.ic2.get(base..base + 2))
+            {
+                f.set_lp2_stage_state(stage, [i1l, i1r], [i2l, i2r]);
+            }
+        }
+    }
+
+    /// Processes 8 eligible LP2/LP4 SVF filters in lockstep via 16-lane AVX-512
+    /// (`svf_8voice_lp2_block`, falling back to 2x 4-voice AVX2).
+    #[inline]
+    pub fn process_8_lp2_batch(mut filters: [&mut Self; 8], mut io: [&mut [[f32; 2]]; 8]) {
+        Self::run_8_lp_stage(&mut filters, &mut io, 0);
+        if filters.iter().all(|f| f.shape.stages == 2) {
+            Self::run_8_lp_stage(&mut filters, &mut io, 1);
+        } else if filters.iter().any(|f| f.shape.stages == 2) {
+            for (f, buf) in filters.iter_mut().zip(io.iter_mut()) {
+                if f.shape.stages == 2 {
+                    let g = f.g;
+                    let k = f64::from(f.shape.damping[1]);
+                    let a1 = 1.0 / (1.0 + g * (g + k));
+                    let cs = [k, a1, g * a1, g * g * a1];
+                    let mut ic1 = [f.state[1][0][0], f.state[1][1][0]];
+                    let mut ic2 = [f.state[1][0][1], f.state[1][1][1]];
+                    for frame in buf.iter_mut() {
+                        let v = svf_stage(
+                            Pass::Low,
+                            [f64::from(frame[0]), f64::from(frame[1])],
+                            &mut ic1,
+                            &mut ic2,
+                            cs,
+                        );
+                        *frame = [v[0] as f32, v[1] as f32];
+                    }
+                    f.state[1] = [[ic1[0], ic2[0]], [ic1[1], ic2[1]]];
+                    flush(f.state[1].as_flattened_mut());
+                }
+            }
+        }
+        for (f, buf) in filters.iter_mut().zip(io.iter_mut()) {
             let gain = f.shape.gain;
             if gain != 1.0 {
                 for frame in buf.iter_mut() {
                     frame[0] *= gain;
                     frame[1] *= gain;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn run_8_full_stage(filters: &mut [&mut Self; 8], io: &mut [&mut [[f32; 2]]; 8], stage: usize) {
+        let mut st = kontra_dsp_core::simd::filter::Svf8FullState::default();
+        for (v, f) in filters.iter().enumerate() {
+            let (ic1, ic2, _, k) = f.lp2_stage_state_coeffs(stage);
+            let prev_k = f.prev_damping.get(stage).copied().unwrap_or(k);
+            let prev_g = if f.prev_g > 0.0 { f.prev_g } else { f.g };
+            let cur_c = Self::full_stage_coeffs(f.shape.pass, prev_g, prev_k);
+            let tgt_c = Self::full_stage_coeffs(f.shape.pass, f.g, k);
+            let ramp = (prev_g - f.g).abs() > 1e-9 || prev_k != k;
+            let base = v * 2;
+            if let Some(dst) = st.ic1.get_mut(base..base + 2) {
+                dst.copy_from_slice(&ic1);
+            }
+            if let Some(dst) = st.ic2.get_mut(base..base + 2) {
+                dst.copy_from_slice(&ic2);
+            }
+            st.set_voice_raw(v, cur_c, tgt_c, ramp);
+        }
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = io;
+        kontra_dsp_core::simd::filter::svf_8voice_full_block::<false>(
+            &mut st,
+            [b0, b1, b2, b3, b4, b5, b6, b7],
+        );
+        for (v, f) in filters.iter_mut().enumerate() {
+            let base = v * 2;
+            if let (Some(&[i1l, i1r]), Some(&[i2l, i2r])) =
+                (st.ic1.get(base..base + 2), st.ic2.get(base..base + 2))
+            {
+                f.set_lp2_stage_state(stage, [i1l, i1r], [i2l, i2r]);
+            }
+        }
+    }
+
+    /// Processes 8 eligible SVF filters across ANY [`Pass`] mode (`Low`, `High`,
+    /// `Band`, `Notch`, 1-stage or 2-stage) in lockstep via 16-lane AVX-512
+    /// (`svf_8voice_full_block`) with click-free per-sample coefficient smoothing.
+    #[inline]
+    pub fn process_8_full_batch(mut filters: [&mut Self; 8], mut io: [&mut [[f32; 2]]; 8]) {
+        Self::run_8_full_stage(&mut filters, &mut io, 0);
+        if filters.iter().all(|f| f.shape.stages == 2) {
+            Self::run_8_full_stage(&mut filters, &mut io, 1);
+        } else if filters.iter().any(|f| f.shape.stages == 2) {
+            for (f, buf) in filters.iter_mut().zip(io.iter_mut()) {
+                if f.shape.stages == 2 {
+                    let g = f.g;
+                    let k = f64::from(f.shape.damping[1]);
+                    let a1 = 1.0 / (1.0 + g * (g + k));
+                    let cs = [k, a1, g * a1, g * g * a1];
+                    let mut ic1 = [f.state[1][0][0], f.state[1][1][0]];
+                    let mut ic2 = [f.state[1][0][1], f.state[1][1][1]];
+                    for frame in buf.iter_mut() {
+                        let v = svf_stage(
+                            f.shape.pass,
+                            [f64::from(frame[0]), f64::from(frame[1])],
+                            &mut ic1,
+                            &mut ic2,
+                            cs,
+                        );
+                        *frame = [v[0] as f32, v[1] as f32];
+                    }
+                    f.state[1] = [[ic1[0], ic2[0]], [ic1[1], ic2[1]]];
+                    flush(f.state[1].as_flattened_mut());
+                }
+            }
+        }
+        for (f, buf) in filters.iter_mut().zip(io.iter_mut()) {
+            let s = &f.shape;
+            let prev = cascade_gain(s.pass, s.stages, f.prev_damping, s.gain);
+            let tgt = cascade_gain(s.pass, s.stages, s.damping, s.gain);
+            let ramp = f.prev_g > 0.0 && (prev - tgt).abs() > 1e-12;
+            (f.prev_g, f.prev_damping) = (f.g, s.damping);
+            if ramp || tgt != 1.0 {
+                let dgain = if ramp {
+                    (tgt - prev) / buf.len().max(1) as f64
+                } else {
+                    0.0
+                };
+                let mut cur = if ramp { prev } else { tgt };
+                for frame in buf.iter_mut() {
+                    cur += dgain;
+                    let g = cur as f32;
+                    *frame = [frame[0] * g, frame[1] * g];
                 }
             }
         }
@@ -832,23 +1213,37 @@ mod tests {
             svf.set_cutoff(shape.hz, 48_000);
             play(&mut svf)
         };
-        let mut plain = Svf::new(stages);
-        plain.set_cutoff(stages.hz, 48_000);
-        assert!(!plain.retune(explicit, 48_000), "no spare box, no switch");
         let mut svf = Svf::new(stages);
         svf.set_cutoff(stages.hz, 48_000);
-        svf.keep_spare();
-        let boxed = svf.spare.as_deref().map(std::ptr::from_ref);
         for shape in [explicit, zero_delay, explicit, stages] {
             svf.reset();
             assert!(svf.retune(shape, 48_000));
             assert_eq!(play(&mut svf), fresh(shape), "{:?}", shape.ladder);
-            let now = match &svf.ladder {
-                Some(Kernel::Explicit(b)) => Some(std::ptr::from_ref(&**b)),
-                _ => svf.spare.as_deref().map(std::ptr::from_ref),
-            };
-            assert_eq!(now, boxed, "the one box moves between ladder and spare");
         }
+    }
+
+    #[test]
+    fn band_compensation_does_not_scale_ladder_output() {
+        let impulse = |n: usize| if n == 0 { [1.0, -0.5] } else { [0.0; 2] };
+        let shape = Shape {
+            pass: Pass::Band,
+            ladder: Some(LadderKind::ZeroDelay(2)),
+            gain: 0.25,
+            damping: [2.0, 0.5, 2.0],
+            ..shape(Pass::Low, 2)
+        };
+        let mut band = Svf::new(shape);
+        band.set_cutoff(shape.hz, 48_000);
+        let mut low = Svf::new(Shape {
+            pass: Pass::Low,
+            ..shape
+        });
+        low.set_cutoff(shape.hz, 48_000);
+        let mut a: Vec<[f32; 2]> = (0..256).map(impulse).collect();
+        let mut b = a.clone();
+        band.process(&mut a);
+        low.process(&mut b);
+        assert_eq!(a, b);
     }
 
     #[test]
@@ -902,6 +1297,107 @@ mod tests {
         };
         assert!((gain_db(&band, 1000.0) - 20.0 * 2f64.log10()).abs() < 0.05);
         assert!(gain_db(&shape(Pass::Notch, 1), 1000.0) < -40.0);
+    }
+
+    #[test]
+    fn cascaded_band_pass_stages_keep_their_peak_level() {
+        for stages in [1, 2, 3] {
+            let shape = Shape {
+                damping: [2.0; 3],
+                gain: 2.0,
+                ..shape(Pass::Band, stages)
+            };
+            assert!(
+                gain_db(&shape, 1000.0).abs() < 0.05,
+                "{stages} stages: {} dB",
+                gain_db(&shape, 1000.0)
+            );
+        }
+    }
+
+    #[test]
+    fn band_pass_cascade_damping_ramp_interpolates_compensation() {
+        let make = || {
+            let mut f = Svf::new(Shape {
+                pass: Pass::Band,
+                hz: 1000.0,
+                stages: 2,
+                ladder: None,
+                damping: [1.0, 2.0, 1.0],
+                gain: 1.0,
+            });
+            f.set_cutoff(1000.0, 48_000);
+            f
+        };
+        let mut scalar = make();
+        let mut batched = [make(), make(), make(), make()];
+        let sine_block = |offset: usize| -> [[f32; 2]; 64] {
+            std::array::from_fn(|i| {
+                let v =
+                    (std::f64::consts::TAU * 1000.0 * (offset + i) as f64 / 48_000.0).sin() as f32;
+                [v, v]
+            })
+        };
+
+        // Warm up at steady damping [1.0, 2.0, 1.0].
+        for blk in 0..8 {
+            let mut sb = sine_block(blk * 64);
+            scalar.process(&mut sb);
+            let mut bb = [sine_block(blk * 64); 4];
+            let [f0, f1, f2, f3] = &mut batched;
+            let [b0, b1, b2, b3] = &mut bb;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
+        }
+        let mut steady = scalar.clone();
+        let mut steady_buf = sine_block(9 * 64);
+        steady.process(&mut steady_buf);
+
+        // Jump stage-1 damping 4x: compensation ramps instead of stepping at frame 0.
+        let next_damping = [1.0, 0.5, 1.0];
+        scalar.set_damping(next_damping);
+        for f in &mut batched {
+            f.set_damping(next_damping);
+        }
+        let mut ramped = sine_block(9 * 64);
+        scalar.process(&mut ramped);
+        let mut ramped_batch = [sine_block(9 * 64); 4];
+        {
+            let [f0, f1, f2, f3] = &mut batched;
+            let [b0, b1, b2, b3] = &mut ramped_batch;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
+        }
+
+        // At frame 0, compensation only moved 1/64 toward the 4x target rather than jumping.
+        let step = (ramped[0][0] - steady_buf[0][0]).abs();
+        let peak = steady_buf.iter().map(|f| f[0].abs()).fold(0.0f32, f32::max);
+        assert!(
+            step < 0.05 * peak,
+            "expected smooth ramp at frame 0: steady={}, ramped={}, peak={peak}",
+            steady_buf[0][0],
+            ramped[0][0]
+        );
+        let batch_err = ramped
+            .iter()
+            .zip(ramped_batch[0].iter())
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(batch_err < 5e-5, "ramped batch diff {batch_err:e}");
+
+        // Next static block holds the target compensation and keeps scalar/batch parity.
+        let mut settled = sine_block(10 * 64);
+        scalar.process(&mut settled);
+        let mut settled_batch = [sine_block(10 * 64); 4];
+        {
+            let [f0, f1, f2, f3] = &mut batched;
+            let [b0, b1, b2, b3] = &mut settled_batch;
+            Svf::process_4_full_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
+        }
+        let settled_err = settled
+            .iter()
+            .zip(settled_batch[0].iter())
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(settled_err < 5e-5, "settled batch diff {settled_err:e}");
     }
 
     #[test]
@@ -1083,6 +1579,59 @@ mod tests {
             });
             let mut batched = scalar.clone();
             let mut max_diff = 0.0f32;
+            fn run_chunks(
+                sf: &mut [Svf; 4],
+                bf: &mut [Svf; 4],
+                sb: &mut [[[f32; 2]; 64]; 4],
+                bb: &mut [[[f32; 2]; 64]; 4],
+                chunks: &[(usize, usize)],
+            ) {
+                for &(start, len) in chunks {
+                    for (f, buf) in sf.iter_mut().zip(sb.iter_mut()) {
+                        f.process(&mut buf[start..start + len]);
+                    }
+                    let [f0, f1, f2, f3] = bf;
+                    let [b0, b1, b2, b3] = bb;
+                    Svf::process_4_full_batch(
+                        [f0, f1, f2, f3],
+                        [
+                            &mut b0[start..start + len],
+                            &mut b1[start..start + len],
+                            &mut b2[start..start + len],
+                            &mut b3[start..start + len],
+                        ],
+                    );
+                }
+            }
+
+            // Change damping while silent, run silence at different block sizes, and
+            // confirm the next audible block matches batch processing and block splits.
+            let next_damping = [0.75f32, 0.55, 1.0];
+            for (sf, bf) in scalar.iter_mut().zip(batched.iter_mut()) {
+                sf.set_damping(next_damping);
+                bf.set_damping(next_damping);
+            }
+            let mut chunked_scalar = scalar.clone();
+            let mut chunked_batched = batched.clone();
+            let mut silent_s = [[[0.0f32; 2]; 64]; 4];
+            let mut silent_b = silent_s;
+            run_chunks(
+                &mut scalar,
+                &mut batched,
+                &mut silent_s,
+                &mut silent_b,
+                &[(0, 64)],
+            );
+            let mut silent_cs = [[[0.0f32; 2]; 64]; 4];
+            let mut silent_cb = silent_cs;
+            run_chunks(
+                &mut chunked_scalar,
+                &mut chunked_batched,
+                &mut silent_cs,
+                &mut silent_cb,
+                &[(0, 1), (1, 15), (16, 48)],
+            );
+
             for block in 0..4usize {
                 if block > 0 {
                     let scale = 1.0 + 0.35 * block as f32;
@@ -1101,12 +1650,47 @@ mod tests {
                     })
                 });
                 let mut b_bufs = s_bufs;
-                for (f, buf) in scalar.iter_mut().zip(s_bufs.iter_mut()) {
-                    f.process(buf);
+                let mut cs_bufs = s_bufs;
+                let mut cb_bufs = s_bufs;
+                run_chunks(
+                    &mut scalar,
+                    &mut batched,
+                    &mut s_bufs,
+                    &mut b_bufs,
+                    &[(0, 64)],
+                );
+                if block == 0 {
+                    run_chunks(
+                        &mut chunked_scalar,
+                        &mut chunked_batched,
+                        &mut cs_bufs,
+                        &mut cb_bufs,
+                        &[(0, 7), (7, 13), (20, 17), (37, 27)],
+                    );
+                    let (mut s_chunk_diff, mut b_chunk_diff) = (0.0f32, 0.0f32);
+                    for v in 0..4 {
+                        for ((s, cs), (b, cb)) in s_bufs[v]
+                            .iter()
+                            .zip(cs_bufs[v].iter())
+                            .zip(b_bufs[v].iter().zip(cb_bufs[v].iter()))
+                        {
+                            s_chunk_diff = s_chunk_diff
+                                .max((s[0] - cs[0]).abs())
+                                .max((s[1] - cs[1]).abs());
+                            b_chunk_diff = b_chunk_diff
+                                .max((b[0] - cb[0]).abs())
+                                .max((b[1] - cb[1]).abs());
+                        }
+                    }
+                    assert!(
+                        s_chunk_diff < 1e-5,
+                        "stages={stages} silent-damping scalar chunk diff {s_chunk_diff:e}"
+                    );
+                    assert!(
+                        b_chunk_diff < 1e-5,
+                        "stages={stages} silent-damping batch chunk diff {b_chunk_diff:e}"
+                    );
                 }
-                let [f0, f1, f2, f3] = &mut batched;
-                let [b0, b1, b2, b3] = &mut b_bufs;
-                Svf::process_4_full_batch([f0, f1, f2, f3], [b0, b1, b2, b3]);
                 for v in 0..4 {
                     for (s, b) in s_bufs[v].iter().zip(b_bufs[v].iter()) {
                         assert!(s[0].is_finite() && b[0].is_finite());
@@ -1197,4 +1781,16 @@ mod tests {
     }
 }
 
-kontra_dsp_core::impl_dsp_core!(PassBank, Wah, Svf, SpectralMorph);
+kontra_dsp_core::impl_dsp_core!(
+    PassBank,
+    Wah,
+    Svf,
+    SpectralMorph,
+    SimpleLpHp,
+    DualSkf,
+    MonarkLadder,
+    SvDual,
+    AutoWah,
+    ArFilter,
+    DaftFilter
+);

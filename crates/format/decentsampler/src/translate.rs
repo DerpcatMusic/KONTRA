@@ -473,7 +473,7 @@ fn build_ir_group(
         }
     }
     if let Some(first_choke) = cfg.silenced_by_tags.first() {
-        gb = gb.off_by(Some(tags.intern(first_choke)));
+        gb = gb.off_by(vec![tags.intern(first_choke)]);
         if cfg.silenced_by_tags.len() > 1 {
             notes.add(
                 ir::Impact::Audible,

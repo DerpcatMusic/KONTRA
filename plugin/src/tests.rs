@@ -2397,7 +2397,8 @@ fn a_project_with_a_kontakt_and_a_uvi_part_reopens_as_it_was_saved() {
                 kontra_ui_model::Kind::Knob { .. } | kontra_ui_model::Kind::Slider { .. }
             );
             let (min, max) = crate::macros::range(w)?;
-            (knob && !w.hidden && max > min).then(|| (i, w.clone(), min + 0.75 * (max - min)))
+            (knob && !w.hidden && w.automation.allowed && max > min)
+                .then(|| (i, w.clone(), min + 0.75 * (max - min)))
         });
         let (widget, w, to) = found.unwrap_or_else(|| panic!("part {n}: no knob"));
         rack.control(n, widget, None, to, Default::default());
@@ -2934,6 +2935,7 @@ fn load_ksp_ui_part(params: &KontraParams, name: &str, source: &str) {
         links: Vec::new(),
         container: None,
         player: false,
+        midi_channel: None,
     });
     let mut guard = crate::lock(&params.shared.rack);
     guard.as_mut().unwrap().load_ir(0, inst, None).unwrap();
@@ -3044,8 +3046,9 @@ fn lifecycle_drag_coalescing_collapses_16_moves_preserving_edges_and_order() {
 }
 
 /// AC1: Event-driven `Kontra::process` wakes `Tick` immediately after audio
-/// processes a UI control (0 ms poll wait), and stays completely silent
-/// (0 `Tick` spawns) across 100 idle audio blocks.
+/// processes a UI control (0 ms poll wait), uses only 2 Hz (500 ms) CPU-meter
+/// housekeeping when the editor is open and idle (never 20 Hz polling), and
+/// spawns 0 ticks when the editor is closed and idle.
 #[test]
 fn lifecycle_audio_wakes_tick_immediately_on_drag_and_stays_quiet_when_idle() {
     use std::sync::mpsc;
@@ -3085,14 +3088,42 @@ fn lifecycle_audio_wakes_tick_immediately_on_drag_and_stays_quiet_when_idle() {
     Tick.run(&params);
     while rx.try_recv().is_ok() {}
 
-    // 100 completely idle audio blocks -> 0 Tick wakes!
+    // 100 idle audio blocks (~1.07 s @ 512/48k) with editor open:
+    // 2 Hz housekeeping (~2 ticks) for live CPU/Peak meter decay, never 20 Hz polling.
+    let mut open_idle_ticks = 0usize;
+    for b in 0..100 {
+        run_block(&mut dsp, &params, &mut channels);
+        // Under optimized profiles (dsp-dev), 100 empty blocks finish faster than
+        // the background task pool worker thread can deliver a coalesced Tick.
+        if (b == 50 || b == 99)
+            && rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_ok()
+        {
+            open_idle_ticks += 1;
+        }
+        while rx.try_recv().is_ok() {
+            open_idle_ticks += 1;
+        }
+    }
+    assert!(
+        (1..=3).contains(&open_idle_ticks),
+        "100 idle blocks (~1.07 s) with editor open should fire 2 Hz housekeeping (1..=3 ticks), got {open_idle_ticks}"
+    );
+
+    // 100 idle audio blocks with editor closed -> 0 Tick wakes!
+    params.shared.shown.store(false, Ordering::Release);
     for i in 0..100 {
         run_block(&mut dsp, &params, &mut channels);
         assert!(
             rx.try_recv().is_err(),
-            "idle block {i} must not wake Tick via 20 Hz polling"
+            "closed-editor idle block {i} must not wake Tick"
         );
     }
+    params.shared.open_editor();
+    run_block(&mut dsp, &params, &mut channels);
+    Tick.run(&params);
+    while rx.try_recv().is_ok() {}
 
     // One UI slider move -> single audio block wakes Tick immediately!
     params.shared.request_ui(crate::editor::Edit {

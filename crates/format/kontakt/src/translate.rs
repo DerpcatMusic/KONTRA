@@ -280,20 +280,6 @@ pub(crate) fn instrument(
     let params = program.params().map_err(decode("program parameters"))?;
     let mut notes = Notes::default();
     check_ignored_program_fields(&mut notes, &params);
-    // The programs' own playable range (a stored 0..127 / 1..127 is the whole keyboard).
-    if params.low_key != 0
-        || params.high_key != 127
-        || params.low_velocity > 1
-        || params.high_velocity != 127
-    {
-        notes.ignored(
-            "program key/velocity range",
-            format!(
-                "keys {}..{}, velocity {}..{}",
-                params.low_key, params.high_key, params.low_velocity, params.high_velocity
-            ),
-        );
-    }
     crate::ignored::chunks(
         &mut notes,
         "program",
@@ -303,6 +289,9 @@ pub(crate) fn instrument(
             GROUP_LIST,
             ZONE_LIST,
             VOICE_GROUPS,
+            crate::aet::AET_LAYER,
+            crate::aet::DYX_MORPH_GROUP,
+            crate::aet::DYX_MORPH_MAP,
             0x3a,
             0x3d,
             0x45,
@@ -310,6 +299,18 @@ pub(crate) fn instrument(
         ],
         &[QUICK_BROWSE],
     );
+    for aet in crate::aet::collect(&program.0) {
+        if aet.non_empty {
+            notes.add(
+                ir::Impact::Audible,
+                "AET spectral morphing",
+                format!(
+                    "program chunk {:#04x} ({} bytes)",
+                    aet.id, aet.payload_bytes
+                ),
+            );
+        }
+    }
     let mut out = ir::Instrument {
         name: params.name.clone(),
         // −1 (none) and anything off the keyboard fail the conversion.
@@ -342,16 +343,50 @@ pub(crate) fn instrument(
     };
     drop(phase);
     let phase = span("scripts");
+    let public_record = program.public_record().ok();
+    let special_table = chunks
+        .find_first(0x4b)
+        .and_then(|c| ni_file::kontakt::objects::FNTableImpl::try_from(c).ok());
+    let resolve_special = |id: Option<i32>| -> Option<String> {
+        let id = u32::try_from(id?).ok()?;
+        special_table
+            .as_ref()?
+            .special_filetable
+            .get(&id)
+            .filter(|s| !s.is_empty())
+            .cloned()
+    };
+    let preferred_container: Option<String> = public_record.as_ref().and_then(|r| {
+        resolve_special(
+            r.resource_container_filename_ref
+                .or(r.prefix.resource_container_filename),
+        )
+    });
+    let program_wallpaper: Option<String> = public_record.as_ref().and_then(|r| {
+        let is_image = |s: &str| {
+            let lower = s.to_ascii_lowercase();
+            lower.ends_with(".png")
+                || lower.ends_with(".tga")
+                || lower.ends_with(".jpg")
+                || lower.ends_with(".jpeg")
+        };
+        [
+            r.prefix.wallpaper_filename,
+            r.terminal_filename_ref,
+            r.filename_ref_1,
+        ]
+        .into_iter()
+        .filter_map(&resolve_special)
+        .chain(
+            [r.tail_string_0.as_deref(), r.tail_string_1.as_deref()]
+                .into_iter()
+                .flatten()
+                .map(str::to_owned),
+        )
+        .find(|s| is_image(s))
+    });
     let mut resources = None;
-    let (links, others) = crate::links::links(&program.0.private_data);
-    for name in others {
-        let kind = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
-        notes.add(
-            ir::Impact::Audible,
-            &format!("MIDI automation of {kind}"),
-            &name,
-        );
-    }
+    let (links, host_links) = crate::links::links(&program.0.private_data);
     for (slot, chunk) in (program.0.children.iter().filter(|c| c.id == SCRIPT)).enumerate() {
         let script = BParScript::try_from(chunk)
             .and_then(|s| s.params())
@@ -363,7 +398,9 @@ pub(crate) fn instrument(
                 .as_deref()
                 .filter(|n| !n.is_empty())
                 .and_then(|file| {
-                    let res = resources.get_or_insert_with(|| Resources::open(path));
+                    let res = resources.get_or_insert_with(|| {
+                        Resources::open_preferring(path, preferred_container.as_deref())
+                    });
                     let clean = file.replace('\\', "/");
                     let clean = clean.trim_start_matches('/');
                     let bytes = res
@@ -377,23 +414,31 @@ pub(crate) fn instrument(
         };
         match inline.or(linked) {
             _ if script.bypass => {}
-            Some(text) if !text.trim().is_empty() => out.scripts.push(ir::Script {
-                name: script.description.unwrap_or_default(),
-                slot,
-                dialect: ir::Dialect::Ksp,
-                data: data_files(&text, path, &mut resources),
-                source: text,
-                saved: crate::snapshot::over(
-                    script.persistent,
-                    saved.get(slot).map_or(&[], Vec::as_slice),
-                ),
-                links: (links.iter())
-                    .filter(|(s, _)| usize::from(*s) == slot)
-                    .map(|&(_, l)| l)
-                    .collect(),
-                container: None,
-                player: false,
-            }),
+            Some(text) if !text.trim().is_empty() => {
+                let mut data =
+                    data_files(&text, path, preferred_container.as_deref(), &mut resources);
+                if let Some(wp) = &program_wallpaper {
+                    data.push(("program.wallpaper".into(), wp.as_bytes().to_vec()));
+                }
+                out.scripts.push(ir::Script {
+                    name: script.description.unwrap_or_default(),
+                    slot,
+                    dialect: ir::Dialect::Ksp,
+                    data,
+                    source: text,
+                    saved: crate::snapshot::over(
+                        script.persistent,
+                        saved.get(slot).map_or(&[], Vec::as_slice),
+                    ),
+                    links: (links.iter())
+                        .filter(|(s, _)| usize::from(*s) == slot)
+                        .map(|&(_, l)| l)
+                        .collect(),
+                    container: None,
+                    player: false,
+                    midi_channel: None,
+                });
+            }
             _ => {
                 if let Some(file) = script.textfile_name.filter(|n| !n.is_empty()) {
                     notes.add(ir::Impact::Broken, "linked script file", file);
@@ -416,7 +461,8 @@ pub(crate) fn instrument(
         .transpose()
         .map_err(decode("sample table"))?
         .unwrap_or_default();
-    let mut impulses = crate::impulse::Impulses::new(others, &mut resolver, path, resources);
+    let mut impulses =
+        crate::impulse::Impulses::new(others, &mut resolver, path, resources, preferred_container);
     let mut criteria = Vec::new();
     let mut slots = crate::effects::Slots::default();
     // A snapshot's racks and group effects stand in for the base's.
@@ -636,15 +682,76 @@ pub(crate) fn instrument(
             g.zones.push(translated);
         }
     }
+    apply_program_range(
+        &mut out.groups,
+        params.low_key,
+        params.high_key,
+        params.low_velocity,
+        params.high_velocity,
+    );
     let first = out.samples.len();
     out.impulses.iter_mut().for_each(|i| i.sample += first);
     for (_, sample) in &mut out.responses {
         *sample += first;
     }
     out.samples.extend(responses);
+    apply_host_links(&mut out.groups, &host_links, &mut notes);
     drop(phase);
     let _phase = span("finish");
     Ok(finish(out, notes))
+}
+
+/// Applies non-script `BAutomationObject` (`0x01`) MIDI CC automation onto group
+/// parameters (`volume`, `pan`, `tune`/`pitch`), preserving the initial state
+/// before CC arrival via `ControllerFrom`.
+fn apply_host_links(groups: &mut [ir::Group], links: &[crate::links::HostLink], notes: &mut Notes) {
+    for link in links {
+        let (target, start, route_fn): (
+            _,
+            u8,
+            fn(crate::links::HostLink, ir::Source) -> ir::ModRoute,
+        ) = match link.name.as_str() {
+            "volume" => (ir::ParamAddr::Volume, 127, |l, src| {
+                ir::ModRoute::new(src, ir::ParamAddr::Volume, (l.to - l.from).clamp(-1.0, 1.0))
+                    .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 3 }))
+            }),
+            "pan" => (ir::ParamAddr::Pan, 64, |l, src| {
+                ir::ModRoute::new(src, ir::ParamAddr::Pan, l.to - l.from)
+            }),
+            "tune" | "pitch" => (ir::ParamAddr::Pitch, 64, |l, src| {
+                ir::ModRoute::new(
+                    src,
+                    ir::ParamAddr::Pitch,
+                    (l.to - l.from) * laws::PITCH_SEMITONES,
+                )
+                .span(laws::PITCH_SEMITONES)
+            }),
+            _ => {
+                let kind = link
+                    .name
+                    .trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+                notes.add(
+                    ir::Impact::Audible,
+                    &format!("MIDI automation of {kind}"),
+                    &link.name,
+                );
+                continue;
+            }
+        };
+        let _ = target;
+        let src = ir::Source::ControllerFrom { cc: link.cc, start };
+        let route = route_fn(link.clone(), src);
+        for g in groups.iter_mut() {
+            let slot = u16::try_from(g.mods.len()).unwrap_or(u16::MAX);
+            g.mods.push(ir::Mod {
+                name: format!("cc{}_{}", link.cc, link.name),
+                slot,
+                target: 0,
+                bypass: false,
+                route,
+            });
+        }
+    }
 }
 
 /// The slots a script may read, load into or switch shapes on.
@@ -871,6 +978,7 @@ fn split_ascii_ci<'a>(source: &'a str, needle: &str) -> Vec<&'a str> {
 fn data_files(
     source: &str,
     path: &Path,
+    preferred: Option<&str>,
     resources: &mut Option<Resources>,
 ) -> Vec<(String, Vec<u8>)> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
@@ -883,7 +991,7 @@ fn data_files(
             continue;
         }
         let found = resources
-            .get_or_insert_with(|| Resources::open(path))
+            .get_or_insert_with(|| Resources::open_preferring(path, preferred))
             .read(&format!("data/{stem}.nka"));
         if let Some(bytes) = found {
             files.push((stem, bytes));
@@ -906,7 +1014,7 @@ fn data_files(
             continue;
         }
         let found = resources
-            .get_or_insert_with(|| Resources::open(path))
+            .get_or_insert_with(|| Resources::open_preferring(path, preferred))
             .read(&format!("performance_view/{file}"));
         if let Some(bytes) = found {
             files.push((file, bytes));
@@ -922,7 +1030,8 @@ fn data_files(
         .map(|(a, _)| a.trim().trim_matches('"').to_owned())
         .filter(|e| !e.is_empty() && !e.contains(['"', '\\']))
     {
-        let resources = resources.get_or_insert_with(|| Resources::open(path));
+        let resources =
+            resources.get_or_insert_with(|| Resources::open_preferring(path, preferred));
         for module in resources.under("native_ui") {
             if !module.rsplit('.').next().is_some_and(|ext| {
                 ext.eq_ignore_ascii_case("nui") || ext.eq_ignore_ascii_case("lua")
@@ -957,6 +1066,9 @@ fn translate_group(
         &group.0,
         &[
             INTERNAL_MODS,
+            crate::aet::AET_LAYER,
+            crate::aet::DYX_MORPH_GROUP,
+            crate::aet::DYX_MORPH_MAP,
             0x3c,
             0x3a,
             0x45,
@@ -967,6 +1079,18 @@ fn translate_group(
         ],
         &[],
     );
+    for aet in crate::aet::collect(&group.0) {
+        if aet.non_empty {
+            notes.add(
+                ir::Impact::Audible,
+                "AET spectral morphing",
+                format!(
+                    "{} chunk {:#04x} ({} bytes)",
+                    v.name, aet.id, aet.payload_bytes
+                ),
+            );
+        }
+    }
     // `BParGroupDynamics` (0x4A, 64 floats at BGroup + 0x680, [ref]
     // / [ref]) has zero audio-engine consumers in Kontakt 8.13.1
     // and is all-zero in every measured library; report only non-zero or broken payloads.
@@ -1171,7 +1295,8 @@ fn translate_group(
                 | Modulator::Lfo(_)
                 | Modulator::StepMod(_)
                 | Modulator::Ahdsr(_)
-                | Modulator::Dbd(_) => {
+                | Modulator::Dbd(_)
+                | Modulator::Follower(_) => {
                     if let Some(src) = timed(&mut out, &p, group_index, slot(n), None, notes) {
                         timed_slots.push((n, src));
                     }
@@ -1385,6 +1510,57 @@ fn unsupported_source_mode(mode: u32) -> Option<&'static str> {
         7 => "MP60 source",
         _ => return None,
     })
+}
+
+/// Intersects every zone's key and velocity range with the program's own
+/// playable range (`low_key..=high_key`, `low_velocity..=high_velocity`).
+/// Zones completely outside the program range are removed.
+fn apply_program_range(
+    groups: &mut [ir::Group],
+    low_key: u8,
+    high_key: u8,
+    low_velocity: u8,
+    high_velocity: u8,
+) {
+    if low_key == 0 && high_key >= 127 && low_velocity <= 1 && high_velocity >= 127 {
+        return;
+    }
+    let empty = low_key > 127
+        || low_velocity > 127
+        || high_velocity < 1
+        || low_key > high_key
+        || low_velocity > high_velocity;
+    if empty {
+        for group in groups {
+            group.zones.clear();
+        }
+        return;
+    }
+    let p_lk = low_key.min(127);
+    let p_hk = high_key.min(127);
+    let p_lv = low_velocity.clamp(1, 127);
+    let p_hv = high_velocity.min(127);
+    for group in groups {
+        group.zones.retain_mut(|zone| {
+            let lk = (*zone.keys.start()).max(p_lk);
+            let hk = (*zone.keys.end()).min(p_hk);
+            let lv = (*zone.velocities.start()).max(p_lv);
+            let hv = (*zone.velocities.end()).min(p_hv);
+            if lk > hk || lv > hv {
+                return false;
+            }
+            let key_span = hk - lk;
+            let vel_span = hv - lv;
+            zone.keys = lk..=hk;
+            zone.velocities = lv..=hv;
+            zone.key_fade = (zone.key_fade.0.min(key_span), zone.key_fade.1.min(key_span));
+            zone.velocity_fade = (
+                zone.velocity_fade.0.min(vel_span),
+                zone.velocity_fade.1.min(vel_span),
+            );
+            true
+        });
+    }
 }
 
 fn translate_zone(
@@ -1605,6 +1781,7 @@ mod tests {
             links: Vec::new(),
             container: None,
             player: false,
+            midi_channel: None,
         });
         let bits = ir::held_key("$ENGINE_PAR_BITE_BITS");
         let slots = crate::effects::Slots {
@@ -1945,5 +2122,77 @@ mod tests {
 
         let malformed = group_with_dynamics(vec![0u8; 16]);
         assert!(malformed.dynamics().is_err());
+    }
+
+    #[test]
+    fn program_key_and_velocity_range_intersects_and_drops_out_of_range_zones() {
+        let mut z_inside = kontra_format::builder::ZoneBuilder::new(0, 1).build();
+        z_inside.keys = 36..=72;
+        z_inside.velocities = 20..=120;
+        z_inside.key_fade = (12, 12);
+        z_inside.velocity_fade = (30, 30);
+
+        let mut z_outside_key = kontra_format::builder::ZoneBuilder::new(0, 1).build();
+        z_outside_key.keys = 0..=40;
+        z_outside_key.velocities = 1..=127;
+
+        let mut z_outside_vel = kontra_format::builder::ZoneBuilder::new(0, 1).build();
+        z_outside_vel.keys = 48..=60;
+        z_outside_vel.velocities = 1..=40;
+
+        let mut groups = vec![ir::Group {
+            zones: vec![z_inside, z_outside_key, z_outside_vel],
+            ..ir::Group::DEFAULT
+        }];
+
+        // Program playable range: C3..=G3 (48..=55), velocity 50..=100.
+        super::apply_program_range(&mut groups, 48, 55, 50, 100);
+        assert_eq!(groups[0].zones.len(), 1);
+        let kept = &groups[0].zones[0];
+        assert_eq!(kept.keys, 48..=55);
+        assert_eq!(kept.velocities, 50..=100);
+        assert_eq!(kept.key_fade, (7, 7));
+        assert_eq!(kept.velocity_fade, (30, 30));
+    }
+
+    #[test]
+    fn host_midi_automation_routes_volume_pan_and_tune_without_diagnostics() {
+        let mut groups = vec![ir::Group::DEFAULT];
+        let mut notes = kontra_format::Notes::default();
+        let links = vec![
+            crate::links::HostLink {
+                cc: 7,
+                from: 0.0,
+                to: 0.793_7,
+                name: "volume".into(),
+            },
+            crate::links::HostLink {
+                cc: 10,
+                from: -1.0,
+                to: 1.0,
+                name: "pan".into(),
+            },
+            crate::links::HostLink {
+                cc: 21,
+                from: 0.0,
+                to: 1.0,
+                name: "unknownTarget".into(),
+            },
+        ];
+        super::apply_host_links(&mut groups, &links, &mut notes);
+        assert_eq!(groups.first().map(|g| g.mods.len()), Some(2));
+        assert_eq!(
+            groups
+                .first()
+                .and_then(|g| g.mods.first())
+                .map(|m| m.route.target),
+            Some(ir::ParamAddr::Volume)
+        );
+        let diags = notes.finish();
+        assert_eq!(diags.len(), 1);
+        assert_eq!(
+            diags.first().map(|d| d.feature.as_str()),
+            Some("MIDI automation of unknownTarget")
+        );
     }
 }

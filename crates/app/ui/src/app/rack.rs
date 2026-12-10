@@ -7,8 +7,11 @@ use morf::prelude::*;
 
 use super::browser::Carried;
 use super::{Action, App, Part, PartTab, Presentation, db, part};
-use crate::kit::{self, Icon, icon_button, knob, latch, nudge, rule, tab};
-use crate::theme::{CONTROL, HAIR, MARK, SMALL, SPACE, TEXT, TIGHT, lift, part_color, secondary};
+use crate::kit::{self, Icon, Response, icon_button, knob, latch, nudge, rule, tab};
+use crate::theme::{
+    CONTROL, HAIR, MARK, SMALL, SPACE, TEXT, TIGHT, ink, lift, part_color, secondary, surface,
+};
+use kontra_design::{a11y_button, a11y_role, activated, fade};
 
 /// A preset dropped on free rack space, or on its foot, adds a part. The
 /// rack holds the part headers, so it asks after them: a drop on a header
@@ -42,13 +45,12 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     }
     // What the rack has of the editor's width for a library's view.
     let room = ui
-        .scene()
-        .and_then(|s| s.surface("rack"))
-        .map_or(0., |s| (s.frame.size.width - 2. * SPACE).max(0.));
+        .rect("rack")
+        .map_or(0., |r| (f64::from(r.w) - 2. * f64::from(SPACE)).max(0.));
     // Fit one open face inside the rack viewport with its two header rows,
     // its rule and the foot below it, so the rack itself never scrolls.
-    let height = ui.scene().and_then(|s| s.surface("rack")).map_or(0., |s| {
-        (s.frame.size.height - 2. * ROW - TIGHT - SPACE - FOOT - 2.).max(0.)
+    let height = ui.rect("rack").map_or(0., |r| {
+        (f64::from(r.h) - 2. * f64::from(ROW) - f64::from(TIGHT + SPACE + FOOT) - 2.).max(0.)
     });
     let mut strips = Vec::new();
     for n in 0..app.parts.len() {
@@ -62,7 +64,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
                 preset,
             });
         }
-        let over = ui.get(id.as_str()).drop_target && ui.dragging::<Carried>().is_some();
+        let over = ui.group_hovered(id.as_str()) && ui.dragging::<Carried>().is_some();
         let open = app.parts.get(n).is_some_and(|p| p.open);
         // One header, one or two rows: a single colour edge and artwork
         // behind both, the tabs under the name, no seam between them.
@@ -78,7 +80,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         let rows = if open { 2 } else { 1 };
         strips.push(
             band(row![edge, head.grow(1).min_w(0)].gap(TIGHT), art, rows)
-                .when(over, |e| e.stroke(Role::Ink).stroke_width(HAIR))
+                .when(over, |e| e.stroke(ink(), HAIR))
                 .id(id),
         );
         if open && let Some(p) = app.parts.get_mut(n) {
@@ -99,19 +101,20 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
 
 /// What the load is doing, in words, over a bar that fills with it.
 fn chip(progress: kontra_protocol::LoadSnapshot) -> El {
-    let done = block(Len::Pct(f64::from(progress.percent)), MARK * 2.).fill(Role::Ink.alpha(0.85));
+    let done = block(Len::Pct(f32::from(progress.percent)), MARK * 2.).fill(fade(Role::Ink, 0.85));
     let bar = row![done]
         .w(Len::Pct(100.))
         .h(MARK * 2.)
-        .fill(Role::Ink.alpha(0.1));
+        .fill(fade(Role::Ink, 0.1));
     let said = progress.to_string();
-    let text = caption(said.clone()).text_size(SMALL).lines(1);
+    let text = caption(said.clone()).text_size(SMALL).fill(ink()).lines(1);
     // Wide enough for its stage beside a part's name; the rest on hover.
     col![text, bar]
         .gap(TIGHT)
+        .align(Align::Center)
         .grow(1)
         .min_w(TEXT * 11.)
-        .named("Loading")
+        .a11y(a11y_role("Loading", "progressbar", None))
         .tip(said)
 }
 
@@ -123,14 +126,14 @@ fn same_name(part: &str, preset: &str) -> bool {
 }
 
 /// A header row's height: both rows are one, so the artwork lines up.
-const ROW: f64 = CONTROL + 2. * TIGHT;
+const ROW: f32 = CONTROL + 2. * TIGHT;
 /// The "Add an instrument" row under the parts.
-const FOOT: f64 = CONTROL + 2. * SPACE;
+const FOOT: f32 = CONTROL + 2. * SPACE;
 /// The artwork behind a part's header, fading out over this width (v2's).
-const BANNER: f64 = crate::artwork::BANNER.0;
+const BANNER: f32 = crate::artwork::BANNER.0 as f32;
 
 /// Part `n`'s library cover, once it has decoded.
-fn art(app: &mut App, n: usize) -> Option<Arc<Image>> {
+fn art(app: &mut App, n: usize) -> Option<Arc<kontra_ui_pictures::Image>> {
     let name = &app.parts.get(n)?.library;
     let lib = app.libraries.iter().position(|l| &l.name == name)?;
     let art = &app.libraries.get(lib)?.art;
@@ -140,30 +143,23 @@ fn art(app: &mut App, n: usize) -> Option<Arc<Image>> {
 /// A part's header, `rows` rows tall, on its library's artwork, as v2 drew
 /// it: one image behind both rows, so the header reads as one surface; the
 /// names sit on a wash that fades out quickly.
-fn band(content: El, art: Option<Arc<Image>>, rows: u8) -> El {
+fn band(content: El, art: Option<Arc<kontra_ui_pictures::Image>>, rows: u8) -> El {
     let mut layers = Vec::new();
     if let Some(img) = art {
         // v2's light wash over the dimmed banner, fading out quickly.
-        let wash = Gradient::linear(
-            90.,
-            [
-                (0., Role::Surface.alpha(0.55)),
-                (0.5, Role::Surface.alpha(0.2)),
-                (1., Role::Surface.alpha(0.)),
-            ],
-        );
+        layers.push(image(img.morf()).fit(Fit::Cover).w(BANNER).h(ROW * 2.));
         layers.push(
-            block(BANNER, ROW * 2.)
-                .fill(Fill::Image(img, Fit::Cover))
-                .at(0., 0.),
+            kontra_design::banner_wash()
+                .w(BANNER * 0.75)
+                .h(ROW * 2.)
+                .pass_through(),
         );
-        layers.push(block(BANNER * 0.75, ROW * 2.).fill(wash).at(0., 0.));
     }
     layers.push(content.w(Len::Pct(100.)).h(Len::Pct(100.)));
     stack(layers)
         .w(Len::Pct(100.))
-        .h(ROW * f64::from(rows))
-        .fill(Role::Surface)
+        .h(ROW * f32::from(rows))
+        .fill(surface())
         .clip()
         .shrink(0)
 }
@@ -181,7 +177,7 @@ pub(super) fn pan_text(pan: f64) -> String {
 /// A part's pan: its readout over the classic two-triangle panner.
 pub(super) fn pan(ui: &mut Ui, id: String, value: &mut f64) -> Response {
     let text = pan_text(*value);
-    let s = kit::pan_wedges(ui, id, "Pan", &text, value, (TEXT * 3.25, TEXT * 0.85));
+    let s = kit::pan_wedges(ui, id, value);
     let el = col![caption(text).text_size(TEXT * 0.72).fill(secondary()), s.el]
         .align(Align::Center)
         .shrink(0);
@@ -300,7 +296,9 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         _ => p.name.clone(),
     };
     let name = body(title)
-        .text_weight(Weight::SEMIBOLD)
+        .text_size(TEXT + HAIR)
+        .fill(ink())
+        .axes(&[("wght", kontra_design::WEIGHT_SEMIBOLD)])
         .lines(1)
         .min_w(TEXT * 6.)
         .shrink(1)
@@ -315,12 +313,8 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         false => name,
     };
     // Kontakt's instrument header: the instrument and its snapshots.
-    let family = kontra_ui_model::displayed_preset_family(
-        std::path::Path::new(""),
-        &presets,
-        &recalls,
-        p.preset,
-    );
+    let family =
+        kontra_ui_model::displayed_preset_family("".as_ref(), &presets, &recalls, p.preset);
     let listed: Vec<&str> = (family.iter())
         .filter_map(|&n| names.get(n).map(String::as_str))
         .collect();
@@ -415,7 +409,9 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         p.tune = (value * 100.).round() / 100.;
         out.push(Action::Tune(n, p.tune));
     }
-    let readout = caption(format!("{:.1}", p.volume)).reserve("-00.0");
+    let readout = caption(format!("{:.1}", p.volume))
+        .fill(ink())
+        .reserve("-00.0");
     let solo_mute = solo_mute(ui, p, n, &id("sm"), out);
     let playing = p.level.first().is_some_and(|l| l.iter().any(|&l| l > 0.));
     let dot = block(MARK * 2., MARK * 2.)
@@ -551,7 +547,7 @@ fn tabs(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
             .min_w(0)
             .shrink(1)
             .grow(1)
-            .pad((SPACE, 0))
+            .pad((SPACE, 0.))
             .tip(art),
     );
     if !p.needs.is_empty() {
@@ -568,15 +564,17 @@ fn tabs(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
             let lines: Vec<El> = p
                 .needs
                 .iter()
-                .map(|l| caption(l.clone()).w(TEXT * 22.))
+                .map(|l| caption(l.clone()).fill(ink()).wrap_text().w(TEXT * 22.))
                 .collect();
             items.push(kit::popup(
+                ui,
                 &id,
                 col(lines)
                     .gap(TIGHT)
                     .pad(TIGHT)
                     .scroll()
-                    .max_size((TEXT * 24., TEXT * 20.))
+                    .max_w(TEXT * 24.)
+                    .max_h(TEXT * 20.)
                     .id(format!("{id}-list")),
             ));
         }
@@ -624,8 +622,8 @@ fn tabs(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
 /// browser to find one (v2's `src/ui/rack.rs` `foot`).
 fn foot(ui: &mut Ui, app: &mut App) -> El {
     let dragging = ui.dragging::<Carried>().is_some();
-    let over = ui.get("rack-drop").drop_target && dragging;
-    if ui.get("rack-drop").activated() {
+    let over = ui.group_hovered("rack-drop") && dragging;
+    if activated(ui, "rack-drop") {
         app.view.browser_hidden = false;
         ui.focus("search");
     }
@@ -634,13 +632,10 @@ fn foot(ui: &mut Ui, app: &mut App) -> El {
     } else {
         format!("Add an instrument · {} loaded", app.parts.len())
     };
-    let ink = if dragging {
-        Fill::from(Role::Ink)
-    } else {
-        secondary()
-    };
-    let el = row![
-        kit::glyph(Icon::Plus, TEXT, ink),
+    let text_ink = if dragging { ink() } else { secondary() };
+
+    row![
+        kit::glyph(Icon::Plus, TEXT, text_ink),
         caption(text).fill(secondary()).lines(1)
     ]
     .gap(SPACE)
@@ -649,14 +644,13 @@ fn foot(ui: &mut Ui, app: &mut App) -> El {
     .pad(SPACE)
     .h(FOOT)
     .w(Len::Pct(100.))
-    .when(over, |e| e.stroke(Role::Ink).stroke_width(HAIR))
+    .when(over, |e| e.stroke(ink(), HAIR))
     .focusable()
-    .a11y(A11y::Button)
-    .named("Add to rack")
+    .a11y(a11y_button("Add to rack"))
+    .cursor(Cursor::Pointer)
     .tip("Drop a preset here to add it, or click to search the browser.")
     .id("rack-drop")
-    .shrink(0);
-    kit::interactive(el)
+    .shrink(0)
 }
 
 #[cfg(test)]

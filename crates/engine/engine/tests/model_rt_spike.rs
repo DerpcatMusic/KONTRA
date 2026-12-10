@@ -125,6 +125,7 @@ fn tape_engine() -> (Engine, Store) {
         hears_own_releases: false,
         held_release_ends_children: false,
         links: Vec::new(),
+        midi_channel: None,
     };
     plan.scripts = vec![script];
     let engine = Engine::new(Arc::new(plan), store.client(), 48_000);

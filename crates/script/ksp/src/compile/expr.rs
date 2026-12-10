@@ -371,8 +371,7 @@ impl<'a> Compiler<'a> {
             }
             Builtin::WaitTicks => {
                 self.expr_as_at(arg(0)?, Ty::Int, span)?;
-                self.host(Action::TicksToMicros, 1, 0, Returns::Int);
-                self.emit(Op::Wait);
+                self.host(Action::WaitTicks, 1, 0, Returns::Nothing);
                 return Ok(None);
             }
             Builtin::IntToReal | Builtin::Real => {
@@ -582,6 +581,14 @@ impl<'a> Compiler<'a> {
         };
         match b {
             Builtin::UserZoneIds => self.host(Action::NumUserZones, 0, 0, Returns::Int),
+            Builtin::GroupsAffected => {
+                self.placed(b, e.span)?;
+                self.host(Action::NumGroupsAffected, 0, 0, Returns::Int);
+            }
+            Builtin::GroupsSelected => {
+                self.placed(b, e.span)?;
+                self.host(Action::NumGroupsSelected, 0, 0, Returns::Int);
+            }
             Builtin::DndItemsAudio | Builtin::DndItemsMidi | Builtin::DndItemsArray => {
                 let kind = match b {
                     Builtin::DndItemsAudio => 0,

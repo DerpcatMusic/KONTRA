@@ -16,8 +16,30 @@ impl Engine {
     /// Each voice's result reads only its own note, zone and group, so the
     /// order the voices are visited in does not matter.
     pub(crate) fn refresh_voices(&mut self, cc: Option<u8>, pick: impl Fn(&Slot, &Zone) -> bool) {
+        self.refresh_voices_inner(cc, 0, pick);
+    }
+
+    /// Recomputes every sounding voice that follows any controller bit in `cc_mask`
+    /// in a single coalesced pass.
+    pub(crate) fn refresh_voices_cc_mask(&mut self, cc_mask: u128) {
+        self.refresh_voices_inner(None, cc_mask, |_, _| true);
+    }
+
+    fn refresh_voices_inner(
+        &mut self,
+        cc: Option<u8>,
+        cc_mask: u128,
+        pick: impl Fn(&Slot, &Zone) -> bool,
+    ) {
+        let end = self.live_end.min(self.voices.len());
+        if end == 0 {
+            return;
+        }
         let plan = self.plan.clone();
-        for i in 0..self.voices.len() {
+        let tracing = self.is_tracing();
+        let mut cache = std::mem::take(&mut self.group_span);
+        cache.begin();
+        for i in 0..end {
             let Some(slot) = self.voices.get(i) else {
                 continue;
             };
@@ -43,7 +65,9 @@ impl Engine {
                 slot.pending_trace_cc
                     .set(slot.pending_trace_cc.get() | (1u128 << cc));
             }
-            if cc.is_some_and(|cc| !self.follows(zone, cc)) {
+            if cc.is_some_and(|c| !self.follows(zone, c))
+                || (cc_mask != 0 && !self.follows_any_cc(zone, cc_mask))
+            {
                 continue;
             }
             let timing = self.slot_timing(slot);
@@ -57,14 +81,42 @@ impl Engine {
                 trace.routes.begin(i, slot.zone, cc);
             }
             self.memo.begin();
-            let pan = [slot.pan[0], self.group_pan(zone)];
-            let (gain, lag) = self.voice_gain(zone, &n, slot.factor, age, pan[0]);
+            let group_idx = zone.group as usize;
+            let cached = if !tracing && n.mod_values.iter().all(Option::is_none) {
+                cache.get_or_fill(group_idx, n.host.port_channel(), |dst| {
+                    self.fill_group_mod_cache(dst, zone, &n, age, 0.0);
+                })
+            } else {
+                None
+            };
+            let pan = [
+                slot.pan[0],
+                cached.map_or_else(|| self.group_pan(zone), |c| c.level.pan),
+            ];
+            let pitch = if let Some(c) = cc {
+                self.pitch_follows(zone, c)
+            } else if cc_mask != 0 {
+                self.pitch_follows_any_cc(zone, cc_mask)
+            } else {
+                true
+            };
+            let (gain_opt, step_opt) = self.voice_gain_and_step_cached(
+                cached,
+                true,
+                pitch || tracing,
+                zone,
+                &n,
+                slot.factor,
+                age,
+                age,
+                pan[0],
+            );
             let mix = self.voice_mix(zone, &n, age);
-            let read = self.voice_read(zone, &n, age);
-            let (step, bend) = self.step(zone, &n, age);
+            let read = self.voice_read_cached(zone, &n, age, cached);
             let law = self.plan.route_pitch;
-            let pitch = cc.is_none_or(|cc| self.pitch_follows(zone, cc));
-            self.retune_rack(i, zone, &n, age);
+            if !slot.rack.is_empty() {
+                self.retune_rack_cached(i, zone, &n, age, cached, false);
+            }
             self.memo.end();
             #[cfg(feature = "trace")]
             if let Some(trace) = &self.trace {
@@ -74,27 +126,32 @@ impl Engine {
                 (slot.warp, slot.lfo_phase, slot.chaos, slot.stretch) =
                     (timed.warp, timed.lfo_phase, timed.chaos, timed.stretch);
                 slot.pan = pan;
-                slot.voice.set_gain(gain);
-                slot.voice.set_lag(lag);
+                if let Some((gain, lag)) = gain_opt {
+                    slot.voice.set_gain(gain);
+                    slot.voice.set_lag(lag);
+                }
                 if let Some(mix) = mix {
                     slot.voice.set_mix(mix);
                 }
                 if let Some(read) = read {
                     slot.voice.set_read(read);
                 }
-                if pitch {
+                if pitch && let Some((step, bend)) = step_opt {
                     for (b, (st, _)) in slot.bend.iter_mut().zip(bend.lagging) {
                         b[1] = st;
                     }
                     let at: f32 = slot.bend.iter().map(|b| b[0]).sum();
-                    slot.voice
-                        .set_step(voice_gain::bent(law, step, bend.instant + at));
+                    let target = voice_gain::bent(law, step, bend.instant + at);
                     if slot.slide.is_some() {
+                        slot.voice.set_step(target);
                         let semitones = bend.instant + at;
                         self.set_pitch(i, step, semitones);
+                    } else {
+                        slot.voice.ramp_step_to(target, 32);
                     }
                 }
             }
         }
+        self.group_span = cache;
     }
 }

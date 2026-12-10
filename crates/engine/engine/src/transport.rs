@@ -47,8 +47,18 @@ impl Engine {
     /// and positive.
     pub fn set_tempo(&mut self, bpm: f32) {
         if bpm.is_finite() && bpm > 0.0 {
+            let changed = (self.tempo - bpm).abs() > 1e-6;
             self.tempo = bpm;
+            if changed {
+                self.reschedule_tick_waits();
+                self.rearm_beat_timers();
+            }
         }
+    }
+
+    /// Current transport ticks if the DAW transport is playing, else `None`.
+    pub(crate) fn transport_running_ticks(&self) -> Option<f64> {
+        self.transport.playing.then_some(self.transport.ticks)
     }
 
     /// The host's transport at the start of the next block: whether it runs,
@@ -56,16 +66,27 @@ impl Engine {
     /// stopping runs the listener callbacks that asked for it.
     pub fn set_transport(&mut self, play: Play, quarters: f64, signature: (u8, u8)) {
         let playing = play == Play::Running;
+        let prev_ticks = self.transport.ticks;
+        let mut pos_jumped = false;
         if quarters.is_finite() {
-            self.transport.ticks = quarters.max(0.0) * PPQ;
+            let next_ticks = quarters.max(0.0) * PPQ;
+            pos_jumped = (next_ticks - prev_ticks).abs() > 1.0;
+            self.transport.ticks = next_ticks;
         }
         if signature.0 > 0 && signature.1 > 0 {
             self.transport.signature = signature;
         }
-        if playing == self.transport.playing {
+        let state_changed = playing != self.transport.playing;
+        if !state_changed {
+            if playing && pos_jumped {
+                self.rearm_beat_timers();
+            }
             return;
         }
         self.transport.playing = playing;
+        if playing {
+            self.rearm_beat_timers();
+        }
         let signal = if playing { TRANSP_START } else { TRANSP_STOP };
         for slot in 0..self.transport.listens.len() {
             let hears = self
@@ -93,12 +114,13 @@ impl Engine {
         }
     }
 
-    /// Moves the song position on by `frames` while the transport runs.
+    /// Moves the song position and monotonic tick clock on by `frames`.
     pub(crate) fn advance_transport(&mut self, frames: usize) {
+        let dt_ticks =
+            frames as f64 * f64::from(self.tempo) / SECONDS_PER_MINUTE * PPQ / f64::from(self.rate);
+        self.tick_pos += dt_ticks;
         if self.transport.playing {
-            self.transport.ticks += frames as f64 * f64::from(self.tempo) / SECONDS_PER_MINUTE
-                * PPQ
-                / f64::from(self.rate);
+            self.transport.ticks += dt_ticks;
         }
     }
 
@@ -123,6 +145,11 @@ impl Engine {
             // The manual: a bar's duration is 0 while the clock stands.
             Action::DurationBar if !t.playing => HostValue::Int(0),
             Action::DurationBar => int(quarter * 4.0 * f64::from(num) / f64::from(denom)),
+            Action::DistanceBarStart if !t.playing => HostValue::Int(0),
+            Action::DistanceBarStart => {
+                let bar_ticks = PPQ * 4.0 * f64::from(num) / f64::from(denom);
+                int(t.ticks.rem_euclid(bar_ticks) / PPQ * quarter)
+            }
             Action::DurationQuarter => int(quarter),
             Action::DurationEighth => int(quarter / 2.0),
             Action::DurationSixteenth => int(quarter / 4.0),

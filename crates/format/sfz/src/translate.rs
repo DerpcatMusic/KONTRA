@@ -695,7 +695,7 @@ impl Build {
             .entries
             .into_iter()
             .map(|e| ir::Group {
-                off_by: e.off_by.and_then(index),
+                off_by: e.off_by.and_then(index).into_iter().collect(),
                 voice_group: index(e.number),
                 zones: e.zones,
                 ..e.settings

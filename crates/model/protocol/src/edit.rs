@@ -15,49 +15,110 @@ pub const DELTA_SCHEMA_VERSION: u32 = 1;
 /// Number of wait-free modulation telemetry lanes published for UI activity meters.
 pub const MOD_TELEMETRY_SLOTS: usize = 64;
 
-/// Which pillar of the unified Editor Mode is active.
+/// Which mode of the unified Editor Mode is active.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EditorPillar {
-    /// Hierarchy tree, interactive mapping grid, wave/loop/slice & purge inspector.
+    /// Complete signal-flow studio workbench (default).
     #[default]
+    SignalFlow,
+    /// Hierarchy tree, interactive mapping grid, wave/loop/slice & zone inspector.
     Components,
-    /// AudioGraph / FX rack slots, modulation matrix, MPE expression curves.
+    /// Expanded multi-chain FX & Buses console.
     Processing,
-    /// Multi-slot script editor, diagnostics, profiler, hot-reload.
+    /// Full Modulation Matrix, envelopes, LFOs, and MPE expression curves.
+    Modulation,
+    /// Multi-slot script editor, live telemetry, diagnostics, and hot-reload.
     Scripting,
 }
 
-/// Target address of an edit or selection across the universal 5-tier hierarchy.
+/// Which effect chain an FX slot belongs to.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EditorRack {
+    /// Per-voice insert chain on `group`.
+    Group(usize),
+    /// Instrument insert chain on the main mix.
+    #[default]
+    Inserts,
+    /// Instrument send effects (slot `0..8`).
+    Sends,
+    /// Instrument master/main rack after sends.
+    Main,
+    /// Bus insert chain (IR bus index `0..N`, where `0` is main bus).
+    Bus(usize),
+}
+
+/// Target address of an edit or selection across the universal hierarchy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EditScope {
     Part(u8),
     Group { part: u8, group: usize },
     Zone { part: u8, group: usize, zone: usize },
     Bus { part: u8, bus: usize },
+    Rack { part: u8, rack: EditorRack },
     GraphNode { part: u8, node: u16 },
     Script { part: u8, slot: u8 },
 }
 
-/// Shared selection cursor driving Components, Processing, and Scripting in lockstep.
+/// Shared selection cursor driving all editor views in lockstep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EditorSelection {
     pub scope: EditScope,
     pub pillar: EditorPillar,
+    /// When enabled, group-scoped edits apply to every group simultaneously.
+    pub edit_all_groups: bool,
+    /// Currently selected FX rack in the Rack FX module (`Inserts`/`Sends`/`Main`/`Bus`).
+    pub active_rack: EditorRack,
+    /// Selected slot index inside the Group Insert FX chain (`0..8`).
+    pub group_fx_slot: u8,
+    /// Selected slot index inside the shared Rack FX chain (`0..8`).
+    pub rack_fx_slot: u8,
+    /// Selected script slot (`0..5`).
+    pub script_slot: u8,
 }
 
 impl Default for EditorSelection {
     fn default() -> Self {
         Self {
             scope: EditScope::Part(0),
-            pillar: EditorPillar::Components,
+            pillar: EditorPillar::SignalFlow,
+            edit_all_groups: false,
+            active_rack: EditorRack::Inserts,
+            group_fx_slot: 0,
+            rack_fx_slot: 0,
+            script_slot: 0,
         }
     }
 }
 
-/// One atomic, invertible mutation across any loaded sample library.
+/// One atomic, invertible mutation across any loaded instrument.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EditOp {
-    // --- Components ---
+    // --- Instrument & Bus ---
+    SetInstrumentMix {
+        volume_db: f32,
+        pan: f32,
+        tune_semitones: f32,
+    },
+    SetBusMix {
+        bus: usize,
+        volume_db: f32,
+        pan: f32,
+    },
+    SetBusMute {
+        bus: usize,
+        muted: bool,
+    },
+    SetBusSolo {
+        bus: usize,
+        solo: bool,
+    },
+    SetBusSend {
+        bus: usize,
+        send: u8,
+        level_db: f32,
+    },
+
+    // --- Group & Source ---
     SetGroupName {
         group: usize,
         name: String,
@@ -70,12 +131,41 @@ pub enum EditOp {
         group: usize,
         solo: bool,
     },
+    SetGroupPurged {
+        group: usize,
+        purged: bool,
+    },
     SetGroupGainPanTune {
         group: usize,
         volume_db: f32,
         pan: f32,
         tune_semitones: f32,
     },
+    SetGroupSource {
+        group: usize,
+        keytrack: f32,
+        speed: f32,
+        bus: usize,
+    },
+    SetGroupEnvelope {
+        group: usize,
+        attack_ms: f32,
+        hold_ms: f32,
+        decay_ms: f32,
+        sustain: f32,
+        release_ms: f32,
+    },
+    SetGroupLfo {
+        group: usize,
+        lfo: usize,
+        wave: u8,
+        rate_hz: f32,
+        fade_ms: f32,
+        phase: f32,
+        free_clock: bool,
+    },
+
+    // --- Zones & Mapping ---
     SetZoneKeyRange {
         group: usize,
         zone: usize,
@@ -88,6 +178,14 @@ pub enum EditOp {
         zone: usize,
         lo: u8,
         hi: u8,
+    },
+    SetZoneMix {
+        group: usize,
+        zone: usize,
+        volume_db: f32,
+        pan: f32,
+        tune_semitones: f32,
+        reverse: bool,
     },
     SetZoneLoop {
         group: usize,
@@ -113,7 +211,7 @@ pub enum EditOp {
         paths: Vec<String>,
     },
 
-    // --- Processing ---
+    // --- Processing (FX Chains) ---
     SetEffectBypass {
         scope: EditScope,
         slot: u8,
@@ -123,6 +221,7 @@ pub enum EditOp {
         scope: EditScope,
         slot: u8,
         param: u16,
+        /// Normalized `0.0..=1.0` parameter value.
         value: f32,
     },
     InsertEffect {
@@ -139,6 +238,8 @@ pub enum EditOp {
         from: u8,
         to: u8,
     },
+
+    // --- Modulation & MPE ---
     SetModRouteDepth {
         group: usize,
         route: usize,
@@ -187,12 +288,22 @@ impl EditOp {
     #[must_use]
     pub fn label(&self) -> &'static str {
         match self {
+            Self::SetInstrumentMix { .. } => "Instrument Mix",
+            Self::SetBusMix { .. } => "Bus Mix",
+            Self::SetBusMute { .. } => "Bus Mute",
+            Self::SetBusSolo { .. } => "Bus Solo",
+            Self::SetBusSend { .. } => "Bus Send",
             Self::SetGroupName { .. } => "Rename Group",
             Self::SetGroupMute { .. } => "Mute Group",
             Self::SetGroupSolo { .. } => "Solo Group",
+            Self::SetGroupPurged { .. } => "Purge Group",
             Self::SetGroupGainPanTune { .. } => "Group Mix",
+            Self::SetGroupSource { .. } => "Group Source",
+            Self::SetGroupEnvelope { .. } => "Amp Envelope",
+            Self::SetGroupLfo { .. } => "LFO",
             Self::SetZoneKeyRange { .. } => "Zone Key Range",
             Self::SetZoneVelRange { .. } => "Zone Velocity",
+            Self::SetZoneMix { .. } => "Zone Mix",
             Self::SetZoneLoop { .. } => "Zone Loop",
             Self::SetZoneSampleStart { .. } => "Sample Bounds",
             Self::SetZonePurged { .. } => "Purge Zone",
@@ -220,16 +331,101 @@ impl EditOp {
     pub const fn is_rt_param_lane(&self) -> bool {
         matches!(
             self,
-            Self::SetGroupMute { .. }
+            Self::SetInstrumentMix { .. }
+                | Self::SetBusMix { .. }
+                | Self::SetBusMute { .. }
+                | Self::SetBusSolo { .. }
+                | Self::SetBusSend { .. }
+                | Self::SetGroupMute { .. }
                 | Self::SetGroupSolo { .. }
                 | Self::SetGroupGainPanTune { .. }
+                | Self::SetGroupSource { .. }
+                | Self::SetGroupEnvelope { .. }
+                | Self::SetGroupLfo { .. }
                 | Self::SetEffectBypass { .. }
                 | Self::SetEffectParam { .. }
                 | Self::SetModRouteDepth { .. }
                 | Self::SetModRouteBypass { .. }
                 | Self::SetMpeCurve { .. }
+                | Self::SetScriptBypass { .. }
         )
     }
+}
+
+/// One live editable parameter on a DSP effect slot.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct EditorParam {
+    pub id: u16,
+    pub name: String,
+    /// Normalized `0.0..=1.0` knob value.
+    pub norm: f32,
+    /// Normalized default value for double-click reset.
+    pub default_norm: f32,
+    /// Formatted physical readout (e.g. `"1.24 kHz"`, `"-6.0 dB"`, `"45 ms"`).
+    pub display: String,
+    pub pinned: bool,
+}
+
+/// Amplitude AHDSR envelope snapshot for a group.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EditorEnvelope {
+    pub attack_ms: f32,
+    pub hold_ms: f32,
+    pub decay_ms: f32,
+    pub sustain: f32,
+    pub release_ms: f32,
+}
+
+impl Default for EditorEnvelope {
+    fn default() -> Self {
+        Self {
+            attack_ms: 0.0,
+            hold_ms: 0.0,
+            decay_ms: 250.0,
+            sustain: 1.0,
+            release_ms: 150.0,
+        }
+    }
+}
+
+/// LFO snapshot for a group modulator.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditorLfo {
+    pub index: usize,
+    pub wave: u8,
+    pub wave_name: String,
+    pub rate_hz: f32,
+    pub fade_ms: f32,
+    pub phase: f32,
+    pub free_clock: bool,
+    pub synced: bool,
+}
+
+impl Default for EditorLfo {
+    fn default() -> Self {
+        Self {
+            index: 0,
+            wave: 0,
+            wave_name: "Sine".to_owned(),
+            rate_hz: 2.0,
+            fade_ms: 0.0,
+            phase: 0.0,
+            free_clock: false,
+            synced: false,
+        }
+    }
+}
+
+/// Bus entry in the typed `EditorSnapshot` hierarchy.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct EditorBus {
+    pub index: usize,
+    pub name: String,
+    pub volume_db: f32,
+    pub pan: f32,
+    pub muted: bool,
+    pub solo: bool,
+    pub sends: Vec<(u8, String, f32)>,
 }
 
 /// Group entry in the typed `EditorSnapshot` hierarchy.
@@ -238,14 +434,22 @@ pub struct EditorGroup {
     pub index: usize,
     pub name: String,
     pub zone_count: usize,
+    pub active_voices: u16,
+    pub bus: usize,
+    pub source_mode: String,
+    pub keytrack: f32,
+    pub speed: f32,
     pub muted: bool,
     pub solo: bool,
+    pub purged: bool,
     pub volume_db: f32,
     pub pan: f32,
     pub tune_semitones: f32,
     pub start_rule_summary: String,
     pub fired_last_note: bool,
     pub ram_bytes: u64,
+    pub envelope: EditorEnvelope,
+    pub lfos: Vec<EditorLfo>,
 }
 
 /// Zone entry in the typed `EditorSnapshot`.
@@ -259,6 +463,10 @@ pub struct EditorZone {
     pub vel_lo: u8,
     pub vel_hi: u8,
     pub root: u8,
+    pub volume_db: f32,
+    pub pan: f32,
+    pub tune_semitones: f32,
+    pub reverse: bool,
     pub start: u32,
     pub end: u32,
     pub loop_start: u32,
@@ -271,10 +479,12 @@ pub struct EditorZone {
 /// Effect slot entry in the typed `EditorSnapshot`.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct EditorEffectSlot {
+    pub rack: EditorRack,
     pub slot: u8,
     pub kind: String,
+    pub empty: bool,
     pub bypassed: bool,
-    pub params: Vec<(u16, String, f32, bool)>,
+    pub params: Vec<EditorParam>,
 }
 
 /// Modulation route entry in the typed `EditorSnapshot`.
@@ -297,21 +507,31 @@ pub struct EditorScriptSlot {
     pub name: String,
     pub language: String,
     pub bypassed: bool,
+    pub runs: u32,
+    pub faults: u32,
+    pub last_message: String,
     pub source: String,
     pub diagnostics: Vec<(u32, String)>,
     pub cpu_us: f32,
 }
 
-/// Compact, typed, read-only snapshot projected from the host's canonical IR
-/// for the unified Editor Mode UI.
+/// Compact, typed, read-only snapshot projected from the live engine & canonical
+/// plan for the unified Editor Mode UI.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EditorSnapshot {
     pub part: u8,
     pub library_name: String,
     pub format_tag: String,
+    pub active_voices: u32,
+    pub instrument_volume_db: f32,
+    pub instrument_pan: f32,
+    pub instrument_tune_semitones: f32,
+    pub buses: Vec<EditorBus>,
     pub groups: Vec<EditorGroup>,
     pub zones: Vec<EditorZone>,
     pub effects: Vec<EditorEffectSlot>,
+    /// All effect kinds available to insert/swap into any slot.
+    pub available_effects: Vec<String>,
     pub mod_routes: Vec<EditorModRoute>,
     pub scripts: Vec<EditorScriptSlot>,
     pub mpe_curve: [f32; 5],
@@ -324,6 +544,8 @@ pub struct EditorSnapshot {
     pub override_count: usize,
     pub ram_bytes: u64,
     pub disk_bytes: u64,
+    /// Monotonic revision bumped whenever live engine or script state changes.
+    pub revision: u64,
 }
 
 impl Default for EditorSnapshot {
@@ -332,9 +554,15 @@ impl Default for EditorSnapshot {
             part: 0,
             library_name: String::new(),
             format_tag: String::new(),
+            active_voices: 0,
+            instrument_volume_db: 0.0,
+            instrument_pan: 0.0,
+            instrument_tune_semitones: 0.0,
+            buses: Vec::new(),
             groups: Vec::new(),
             zones: Vec::new(),
             effects: Vec::new(),
+            available_effects: Vec::new(),
             mod_routes: Vec::new(),
             scripts: Vec::new(),
             mpe_curve: [0.0, 0.25, 0.5, 0.75, 1.0],
@@ -347,6 +575,7 @@ impl Default for EditorSnapshot {
             override_count: 0,
             ram_bytes: 0,
             disk_bytes: 0,
+            revision: 0,
         }
     }
 }
@@ -401,8 +630,8 @@ impl ModTelemetry {
     }
 }
 
-/// Non-destructive `.kontra.delta` overlay file replayed onto any commercial or
-/// FOSS base library without mutating read-only vendor files.
+/// Non-destructive `.kontra.delta` overlay file replayed onto any base library
+/// without mutating read-only files.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeltaPatch {
     pub schema_version: u32,

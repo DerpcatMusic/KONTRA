@@ -166,4 +166,66 @@ impl Engine {
     pub fn font(&self, slot: u8, id: i32) -> Option<&str> {
         self.ui.font(slot, id)
     }
+
+    /// Live wavetable read position (`0.0..=1.0`) for `group`, reading the
+    /// newest active wavetable voice (including live modulation) or the group's
+    /// base table position when idle.
+    #[must_use]
+    pub fn wavetable_play_position(&self, group: usize) -> Option<f32> {
+        let zones = &self.plan.zones;
+        let live = self
+            .voices
+            .iter()
+            .take(self.live_end)
+            .filter(|s| {
+                s.voice.is_active() && zones.get(s.zone).is_some_and(|z| z.group as usize == group)
+            })
+            .max_by_key(|s| s.started)
+            .and_then(|s| s.voice.wavetable_position());
+        live.or_else(|| {
+            self.groups
+                .get(group)?
+                .wavetable
+                .as_ref()
+                .map(|t| t.position)
+        })
+    }
+
+    /// Live wavetable play position for an attached `ui_wavetable` control.
+    #[must_use]
+    pub fn ui_wavetable_position(&self, slot: u8, id: i32) -> Option<f32> {
+        let script = self.plan.scripts.get(usize::from(slot))?;
+        let n = script.controls.index(id)?;
+        let zone_id = self.ui.zone_binding(slot, n, &script.controls.look)?;
+        let z_idx = u32::try_from(zone_id).ok()?;
+        let group = self.plan.zones.iter().find(|z| z.id == z_idx)?.group as usize;
+        self.wavetable_play_position(group)
+    }
+
+    /// Live FX gain reduction in dB (`<= 0.0`) for the addressed effect slot.
+    #[must_use]
+    pub fn fx_gain_reduction_db(&self, group: i32, slot: i32, generic: i32) -> f32 {
+        self.behaviour
+            .meters
+            .gain_reduction_db(group, slot, generic)
+    }
+
+    /// Live meter reading (`0..=1_000_000`) for an attached `ui_level_meter`.
+    #[must_use]
+    pub fn level_meter_value(&self, slot: u8, id: i32) -> i32 {
+        let Some(script) = self.plan.scripts.get(usize::from(slot)) else {
+            return 0;
+        };
+        let Some(n) = script.controls.index(id) else {
+            return 0;
+        };
+        let Some((group, fx_slot, kind, generic)) =
+            self.ui.meter_binding(slot, n, &script.controls.look)
+        else {
+            return 0;
+        };
+        self.behaviour
+            .meters
+            .meter_value(group, fx_slot, kind, generic)
+    }
 }

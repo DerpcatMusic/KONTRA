@@ -20,13 +20,33 @@ pub enum BPatchHeader {
 }
 
 impl BPatchHeader {
-    pub fn read_le<R: ReadBytesExt>(mut reader: R) -> Result<Self, NKSError> {
+    pub fn read_le<R: ReadBytesExt>(reader: R) -> Result<Self, NKSError> {
+        Self::read_with_endian(reader, false)
+    }
+
+    pub fn read_be<R: ReadBytesExt>(reader: R) -> Result<Self, NKSError> {
+        Self::read_with_endian(reader, true)
+    }
+
+    pub fn read_with_endian<R: ReadBytesExt>(
+        mut reader: R,
+        big_endian: bool,
+    ) -> Result<Self, NKSError> {
         let at = reader.stream_position()?;
-        let header_version = reader.read_u16_le()?;
+        let header_version = if big_endian {
+            reader.read_u16_be()?
+        } else {
+            reader.read_u16_le()?
+        };
         match header_version {
-            0..=255 => BPatchHeaderV1::read_le(&mut reader).map(Self::BPatchHeaderV1),
-            256..=271 => BPatchHeaderV2::read_le(&mut reader).map(Self::BPatchHeaderV2),
-            _ => BPatchHeaderV42::read_le(&mut reader).map(Self::BPatchHeaderV42),
+            0..=255 => {
+                BPatchHeaderV1::read_with_endian(&mut reader, big_endian).map(Self::BPatchHeaderV1)
+            }
+            256..=271 => {
+                BPatchHeaderV2::read_with_endian(&mut reader, big_endian).map(Self::BPatchHeaderV2)
+            }
+            _ => BPatchHeaderV42::read_with_endian(&mut reader, big_endian)
+                .map(Self::BPatchHeaderV42),
         }
         .map_err(|e| {
             NKSError::context(
@@ -34,6 +54,58 @@ impl BPatchHeader {
                 e,
             )
         })
+    }
+}
+
+fn read_u16_e<R: ReadBytesExt>(r: &mut R, be: bool) -> Result<u16, NKSError> {
+    Ok(if be {
+        r.read_u16_be()?
+    } else {
+        r.read_u16_le()?
+    })
+}
+
+fn read_u32_e<R: ReadBytesExt>(r: &mut R, be: bool) -> Result<u32, NKSError> {
+    Ok(if be {
+        r.read_u32_be()?
+    } else {
+        r.read_u32_le()?
+    })
+}
+
+fn read_version_e<R: ReadBytesExt>(r: &mut R, be: bool) -> Result<NKIAppVersion, NKSError> {
+    let b = [r.read_u8()?, r.read_u8()?, r.read_u8()?, r.read_u8()?];
+    Ok(if be {
+        NKIAppVersion {
+            major: b[0],
+            minor_1: b[1],
+            minor_2: b[2],
+            minor_3: b[3],
+        }
+    } else {
+        NKIAppVersion {
+            minor_3: b[0],
+            minor_2: b[1],
+            minor_1: b[2],
+            major: b[3],
+        }
+    })
+}
+
+fn read_fourcc_e<R: ReadBytesExt>(r: &mut R, be: bool) -> Result<String, NKSError> {
+    let mut bytes = r.read_bytes(4)?;
+    if !be {
+        bytes.reverse();
+    }
+    Ok(bytes.into_iter().map(|c| c as char).collect())
+}
+
+fn decode_header_text(bytes: Vec<u8>) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let slice = &bytes[..end];
+    match std::str::from_utf8(slice) {
+        Ok(s) => s.to_owned(),
+        Err(_) => encoding_rs::WINDOWS_1252.decode(slice).0.into_owned(),
     }
 }
 
@@ -120,21 +192,33 @@ pub struct BPatchHeaderV1 {
 }
 
 impl BPatchHeaderV1 {
-    pub fn read_le<R: ReadBytesExt>(mut reader: R) -> Result<Self, NKSError> {
-        let u_version = reader.read_u16_le()?; // version? usually 2
-        let u_a = reader.read_u32_le()?; // ?
-        let u_b = reader.read_u32_le()?; // ?
-        let u_c = reader.read_u32_le()?; // ?
+    pub fn read_le<R: ReadBytesExt>(reader: R) -> Result<Self, NKSError> {
+        Self::read_with_endian(reader, false)
+    }
+
+    pub fn read_be<R: ReadBytesExt>(reader: R) -> Result<Self, NKSError> {
+        Self::read_with_endian(reader, true)
+    }
+
+    pub fn read_with_endian<R: ReadBytesExt>(
+        mut reader: R,
+        big_endian: bool,
+    ) -> Result<Self, NKSError> {
+        let u_version = read_u16_e(&mut reader, big_endian)?; // version? usually 2
+        let u_a = read_u32_e(&mut reader, big_endian)?; // ?
+        let u_b = read_u32_e(&mut reader, big_endian)?; // ?
+        let u_c = read_u32_e(&mut reader, big_endian)?; // ?
 
         let timestamp =
-            OffsetDateTime::from_unix_timestamp(reader.read_u32_le()? as i64).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid timestamp")
-            })?;
+            OffsetDateTime::from_unix_timestamp(read_u32_e(&mut reader, big_endian)? as i64)
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid timestamp")
+                })?;
         let created_at: time::Date = timestamp.date();
 
-        let samples_size = reader.read_u32_le()?; // total size of all samples
+        let samples_size = read_u32_e(&mut reader, big_endian)?; // total size of all samples
 
-        let u_d = reader.read_u32_le()?; // mostly 0, found 1
+        let u_d = read_u32_e(&mut reader, big_endian)?; // mostly 0, found 1
 
         Ok(Self {
             u_version,
@@ -149,71 +233,63 @@ impl BPatchHeaderV1 {
 }
 
 impl BPatchHeaderV2 {
-    pub fn read_le<R: ReadBytesExt>(mut reader: R) -> Result<Self, NKSError> {
+    pub fn read_le<R: ReadBytesExt>(reader: R) -> Result<Self, NKSError> {
+        Self::read_with_endian(reader, false)
+    }
+
+    pub fn read_be<R: ReadBytesExt>(reader: R) -> Result<Self, NKSError> {
+        Self::read_with_endian(reader, true)
+    }
+
+    pub fn read_with_endian<R: ReadBytesExt>(
+        mut reader: R,
+        big_endian: bool,
+    ) -> Result<Self, NKSError> {
         let data = reader.read_bytes(160)?; // 170 - 10
         let mut reader = Cursor::new(data);
 
-        let header_magic = reader.read_u32_le()?;
-        if header_magic != u32::swap_bytes(0x722A013E) {
+        let header_magic = read_u32_e(&mut reader, big_endian)?;
+        if header_magic != u32::swap_bytes(0x722A013E) && header_magic != 0x722A013E {
             return Err(NKSError::InvalidMagicNumber(header_magic));
         }
 
-        let patch_type: PatchType = reader.read_u16_le()?.into();
-        let patch_version = NKIAppVersion {
-            minor_3: reader.read_u8()?,
-            minor_2: reader.read_u8()?,
-            minor_1: reader.read_u8()?,
-            major: reader.read_u8()?,
-        };
-
-        let mut app_signature = reader.read_bytes(4)?;
-        app_signature.reverse();
-        let app_signature: String = app_signature.into_iter().map(|c| c as char).collect();
+        let patch_type: PatchType = read_u16_e(&mut reader, big_endian)?.into();
+        let patch_version = read_version_e(&mut reader, big_endian)?;
+        let app_signature = read_fourcc_e(&mut reader, big_endian)?;
 
         let datetime =
-            OffsetDateTime::from_unix_timestamp(reader.read_u32_le()? as i64).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid timestamp")
-            })?;
+            OffsetDateTime::from_unix_timestamp(read_u32_e(&mut reader, big_endian)? as i64)
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid timestamp")
+                })?;
         let created_at: time::Date = datetime.date();
 
-        let u_a = reader.read_u32_le()?;
+        let u_a = read_u32_e(&mut reader, big_endian)?;
 
-        let number_of_zones = reader.read_u16_le()?;
-        let number_of_groups = reader.read_u16_le()?;
-        let number_of_instruments = reader.read_u16_le()?;
+        let number_of_zones = read_u16_e(&mut reader, big_endian)?;
+        let number_of_groups = read_u16_e(&mut reader, big_endian)?;
+        let number_of_instruments = read_u16_e(&mut reader, big_endian)?;
 
-        let pcm_data_len = reader.read_u32_le()?;
-        let is_monolith = reader.read_u32_le()? == 1;
+        let pcm_data_len = read_u32_e(&mut reader, big_endian)?;
+        let is_monolith = read_u32_e(&mut reader, big_endian)? == 1;
 
-        let min_supported_version = NKIAppVersion {
-            minor_3: reader.read_u8()?,
-            minor_2: reader.read_u8()?,
-            minor_1: reader.read_u8()?,
-            major: reader.read_u8()?,
-        };
+        let min_supported_version = read_version_e(&mut reader, big_endian)?;
 
-        let u_c = reader.read_u32_le()?;
+        let u_c = read_u32_e(&mut reader, big_endian)?;
 
-        let cat_icon_idx = reader.read_u32_le()?;
+        let cat_icon_idx = read_u32_e(&mut reader, big_endian)?;
 
-        let instrument_author = String::from_utf8(reader.read_bytes(8)?)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.utf8_error()))?
-            .trim_matches(char::from(0))
-            .to_string();
+        let instrument_author = decode_header_text(reader.read_bytes(8)?);
 
         let instrument_cat1 = reader.read_u8()?;
         let instrument_cat2 = reader.read_u8()?;
         let instrument_cat3 = reader.read_u8()?;
 
-        let instrument_url = String::from_utf8(reader.read_bytes(85)?)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.utf8_error()))?
-            .trim_matches(char::from(0))
-            .to_string();
+        let instrument_url = decode_header_text(reader.read_bytes(85)?);
 
-        let u_b = reader.read_u32_le()?;
-        let patch_level = reader.read_u32_le()?;
-        let svn_revision = reader.read_u32_le()?;
-        // let unknown_offset = reader.read_u32_le()?;
+        let u_b = read_u32_e(&mut reader, big_endian)?;
+        let patch_level = read_u32_e(&mut reader, big_endian)?;
+        let svn_revision = read_u32_e(&mut reader, big_endian)?;
         let unknown_offset = 0;
 
         Ok(Self {
@@ -244,79 +320,71 @@ impl BPatchHeaderV2 {
 }
 
 impl BPatchHeaderV42 {
-    pub fn read_le<R: ReadBytesExt>(mut reader: R) -> Result<Self, NKSError> {
+    pub fn read_le<R: ReadBytesExt>(reader: R) -> Result<Self, NKSError> {
+        Self::read_with_endian(reader, false)
+    }
+
+    pub fn read_be<R: ReadBytesExt>(reader: R) -> Result<Self, NKSError> {
+        Self::read_with_endian(reader, true)
+    }
+
+    pub fn read_with_endian<R: ReadBytesExt>(
+        mut reader: R,
+        big_endian: bool,
+    ) -> Result<Self, NKSError> {
         let data = reader.read_bytes(212)?; // 222 - 10
         let mut reader = Cursor::new(data);
 
-        let magic: u32 = reader.read_le()?;
-        if magic != 0xEA37631A {
+        let magic = read_u32_e(&mut reader, big_endian)?;
+        if magic != 0xEA37631A && magic != u32::swap_bytes(0xEA37631A) {
             return Err(NKSError::InvalidMagicNumber(magic));
         }
 
-        let patch_type: PatchType = reader.read_u16_le()?.into();
-        let patch_version = NKIAppVersion {
-            minor_3: reader.read_u8()?,
-            minor_2: reader.read_u8()?,
-            minor_1: reader.read_u8()?,
-            major: reader.read_u8()?,
-        };
-
-        let mut app_signature = reader.read_bytes(4)?;
-        app_signature.reverse();
-        let app_signature: String = app_signature.into_iter().map(|c| c as char).collect();
+        let patch_type: PatchType = read_u16_e(&mut reader, big_endian)?.into();
+        let patch_version = read_version_e(&mut reader, big_endian)?;
+        let app_signature = read_fourcc_e(&mut reader, big_endian)?;
 
         let datetime =
-            OffsetDateTime::from_unix_timestamp(reader.read_u32_le()? as i64).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid timestamp")
-            })?;
+            OffsetDateTime::from_unix_timestamp(read_u32_e(&mut reader, big_endian)? as i64)
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid timestamp")
+                })?;
         let created_at: time::Date = datetime.date();
 
-        let u_a = reader.read_u32_le()?;
+        let u_a = read_u32_e(&mut reader, big_endian)?;
 
-        let number_of_zones = reader.read_u16_le()?;
-        let number_of_groups = reader.read_u16_le()?;
-        let number_of_instruments = reader.read_u16_le()?;
+        let number_of_zones = read_u16_e(&mut reader, big_endian)?;
+        let number_of_groups = read_u16_e(&mut reader, big_endian)?;
+        let number_of_instruments = read_u16_e(&mut reader, big_endian)?;
 
-        let pcm_data_len = reader.read_u32_le()?;
-        let is_monolith = reader.read_u32_le()? == 1;
+        let pcm_data_len = read_u32_e(&mut reader, big_endian)?;
+        let is_monolith = read_u32_e(&mut reader, big_endian)? == 1;
 
-        let min_supported_version = NKIAppVersion {
-            minor_3: reader.read_u8()?,
-            minor_2: reader.read_u8()?,
-            minor_1: reader.read_u8()?,
-            major: reader.read_u8()?,
-        };
+        let min_supported_version = read_version_e(&mut reader, big_endian)?;
 
-        let u_c = reader.read_u32_le()?;
+        let u_c = read_u32_e(&mut reader, big_endian)?;
 
-        let cat_icon_idx = reader.read_u32_le()?;
+        let cat_icon_idx = read_u32_e(&mut reader, big_endian)?;
 
-        let instrument_author = String::from_utf8(reader.read_bytes(8)?)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.utf8_error()))?
-            .trim_matches(char::from(0))
-            .to_string();
+        let instrument_author = decode_header_text(reader.read_bytes(8)?);
 
         let instrument_cat1 = reader.read_u8()?;
         let instrument_cat2 = reader.read_u8()?;
         let instrument_cat3 = reader.read_u8()?;
 
-        let instrument_url = String::from_utf8(reader.read_bytes(85)?)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.utf8_error()))?
-            .trim_matches(char::from(0))
-            .to_string();
+        let instrument_url = decode_header_text(reader.read_bytes(85)?);
 
-        let u_b = reader.read_u32_le()?;
+        let u_b = read_u32_e(&mut reader, big_endian)?;
 
         // NOTE: most likely some kind of bitflag field, as values
         // in the wild are 0x00 (0) or 0x01 (32)
-        let flags = reader.read_u32_le()?;
+        let flags = read_u32_e(&mut reader, big_endian)?;
 
-        // TODO: read as le bytes
         let md5_checksum = reader.read_bytes(16)?;
-        let svn_revision = reader.read_u32_le()?;
+        let svn_revision = read_u32_e(&mut reader, big_endian)?;
 
-        let crc32_fast = reader.read_u32_le()?.to_be_bytes();
-        let decompressed_length = reader.read_u32_le()?;
+        let crc32_fast = read_u32_e(&mut reader, big_endian)?.to_be_bytes();
+        let decompressed_length = read_u32_e(&mut reader, big_endian)?;
 
         // seems all zero bytes
         let _padding = reader.read_bytes(32)?;

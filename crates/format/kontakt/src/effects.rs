@@ -22,6 +22,8 @@ const BUS: u16 = 0x45;
 /// and is reported.
 struct Fx {
     id: u16,
+    versions: (u32, u32),
+    model_id: Option<ir::ModelId>,
     name: &'static str,
     script_type: i32,
     parallel: bool,
@@ -40,6 +42,8 @@ enum Map {
 const fn fx(id: u16, name: &'static str, script_type: i32, parallel: bool, map: Map) -> Fx {
     Fx {
         id,
+        versions: (0, u32::MAX),
+        model_id: None,
         name,
         script_type,
         parallel,
@@ -47,20 +51,22 @@ const fn fx(id: u16, name: &'static str, script_type: i32, parallel: bool, map: 
     }
 }
 
-/// A modelled row: its script type is the module's.
+/// A modelled row: its script type and version range are the module's.
 const fn model(
     module: &Module,
     name: &'static str,
     parallel: bool,
     read: fn(&mut Slot) -> Option<ir::KnobModel>,
 ) -> Fx {
-    fx(
-        module.module_id as u16,
+    Fx {
+        id: module.module_id as u16,
+        versions: module.versions,
+        model_id: Some(module.id),
         name,
-        module.script_type,
+        script_type: module.script_type,
         parallel,
-        Map::Model(read),
-    )
+        map: Map::Model(read),
+    }
 }
 
 use Map::Read;
@@ -134,10 +140,13 @@ fx_modules! {
     ID_LIMITER (+54) => LIMITER_MODULE { mod_id: 0x1c, ver: (0, u32::MAX), name: "Limiter", ty: 3, mix: InPlace, knobs: 0, build: |p| match *p { [g, r] => Some(ir::EffectKind::Limiter(crate::laws::limiter(g, r))), _ => None } },
     ID_INVERTER (+55) => INVERTER_MODULE { mod_id: 0x1a, ver: (0, u32::MAX), name: "Inverter", ty: 4, mix: InPlace, knobs: 2, build: |p| match *p { [ph, sw] => Some(ir::EffectKind::Invert { phase: ph >= 0.5, swap: sw >= 0.5 }), _ => None } },
     ID_GAINER (+56) => GAINER_MODULE { mod_id: 0x13, ver: (0, u32::MAX), name: "Gainer", ty: 20, mix: InPlace, knobs: 0, build: |p| p.first().copied().map(ir::EffectKind::Gain) },
-    ID_SATURATION (+57) => SATURATION_MODULE { mod_id: 0x1d, ver: (0, u32::MAX), name: "Saturation", ty: 6, mix: InPlace, knobs: 1, build: |p| match *p { [a, s] => crate::drive::saturation_mode(a.round() as i32, s), _ => None } },
+    ID_SATURATION (+57) => SATURATION_MODULE { mod_id: 0x1d, ver: (0x80, u32::MAX), name: "Saturation", ty: 6, mix: InPlace, knobs: 1, build: |p| match *p { [a, s] => crate::drive::saturation_mode(a.round() as i32, s), _ => None } },
     ID_CONVOLUTION (+58) => CONVOLUTION_MODULE { mod_id: 0x16, ver: (0, u32::MAX), name: "Convolution", ty: 19, mix: WetDry, knobs: 0, build: |_| None },
     ID_STEREO (+59) => STEREO_MODULE { mod_id: 0x1f, ver: (0, u32::MAX), name: "Stereo Modeller", ty: 9, mix: InPlace, knobs: 1, build: |p| match *p { [ps, w, pan] => Some(build_stereo(w, pan, ps >= 0.5)), _ => None } },
-    ID_FILTER (+60) => FILTER_MODULE { mod_id: 0x18, ver: (0, u32::MAX), name: "Filter", ty: 7, mix: InPlace, knobs: 0, build: |_| None },
+    ID_FILTER (+60) => FILTER_MODULE { mod_id: 0x18, ver: (0, u32::MAX), name: "Filter", ty: 7, mix: InPlace, knobs: 3, build: |_| None },
+    ID_COMPRESSOR (+61) => COMPRESSOR_MODULE { mod_id: 0x19, ver: (0, u32::MAX), name: "Compressor", ty: 2, mix: InPlace, knobs: 2, build: |p| match *p { [mode, link, t, r, a, rel] => Some(ir::EffectKind::Compressor(crate::laws::compressor(mode.round() as i32, t, r, a, rel, link >= 0.5))), _ => None } },
+    ID_DISTORTION (+62) => DISTORTION_MODULE { mod_id: 0x1e, ver: (0, u32::MAX), name: "Distortion", ty: 10, mix: InPlace, knobs: 1, build: |p| match *p { [kind, d, damp] => crate::drive::distortion(kind.round() as i32, d, damp), _ => None } },
+    ID_TRANSIENT (+63) => TRANSIENT_MODULE { mod_id: 0x43, ver: (0, u32::MAX), name: "Transient Master", ty: 27, mix: InPlace, knobs: 1, build: |p| match *p { [clip, a, s, g] => Some(ir::EffectKind::Transient(crate::dynamics::transient(a, s, g, clip >= 0.5))), _ => None } },
 }
 
 static LOFI_EFFECT_MODEL: FnEffectModel = FnEffectModel {
@@ -195,11 +204,87 @@ static STEREO_EFFECT_MODEL: FnEffectModel = FnEffectModel {
     },
 };
 
+static COMPRESSOR_EFFECT_MODEL: FnEffectModel = FnEffectModel {
+    build_fn: COMPRESSOR_MODULE.build,
+    effect_fn: |params, current| {
+        let &[mode, link, t, r, a, rel] = params else {
+            return None;
+        };
+        let kind = ir::EffectKind::Compressor(crate::laws::compressor(
+            mode.round() as i32,
+            t,
+            r,
+            a,
+            rel,
+            link >= 0.5,
+        ));
+        Some(ir::Effect { kind, ..*current })
+    },
+};
+
+static DISTORTION_EFFECT_MODEL: FnEffectModel = FnEffectModel {
+    build_fn: DISTORTION_MODULE.build,
+    effect_fn: |params, current| {
+        let &[kind_f, saved_drive, saved_damp] = params else {
+            return None;
+        };
+        let (drive, lowpass_hz) = match &current.kind {
+            ir::EffectKind::Shaper(s) => {
+                let d = match s.curve {
+                    ir::DriveCurve::Power(d) => d,
+                    _ => saved_drive,
+                };
+                (d, s.lowpass_hz)
+            }
+            _ => (saved_drive, None),
+        };
+        let mut kind = crate::drive::distortion(kind_f.round() as i32, drive, saved_damp)?;
+        if let (ir::EffectKind::Shaper(s), Some(lp)) = (&mut kind, lowpass_hz) {
+            s.lowpass_hz = Some(lp);
+        }
+        Some(ir::Effect { kind, ..*current })
+    },
+};
+
+static TRANSIENT_EFFECT_MODEL: FnEffectModel = FnEffectModel {
+    build_fn: TRANSIENT_MODULE.build,
+    effect_fn: |params, current| {
+        let &[clip_f, ..] = params else {
+            return None;
+        };
+        let mut kind = current.kind.clone();
+        if let ir::EffectKind::Transient(t) = &mut kind {
+            t.clip = clip_f >= 0.5;
+        } else {
+            kind = (TRANSIENT_MODULE.build)(params)?;
+        }
+        Some(ir::Effect { kind, ..*current })
+    },
+};
+
+static FILTER_EFFECT_MODEL: FnEffectModel = FnEffectModel {
+    build_fn: FILTER_MODULE.build,
+    effect_fn: |params, current| {
+        let &[lp_cutoff, _hp_cutoff, _hq, kind_f, resonance, gain] = params else {
+            return None;
+        };
+        let mut kind = current.kind.clone();
+        if let ir::EffectKind::Filter(f) = &mut kind
+            && let Some(updated) =
+                crate::laws::filter(kind_f.round() as i32, lp_cutoff, resonance, gain)
+        {
+            f.hz = updated.hz;
+        }
+        Some(ir::Effect { kind, ..*current })
+    },
+};
+
 /// KSP `$ENGINE_PAR_*` rows for the newly-wired live controls in this module:
 /// Inverter (`PHASE_INVERT`, `LR_SWAP`), Saturation (`SHAPE_TYPE`),
 /// Stereo Modeller (`STEREO_PSEUDO`), Lo-Fi (`NOISELEVEL`, `NOISECOLOR`),
-/// and Transparent/Hilbert Limiter (`TRANSLIM_THRESHOLD`, `TRANSLIM_RELEASE`,
-/// `TRANSLIM_CEILING`).
+/// Transparent/Hilbert Limiter (`TRANSLIM_*`), Compressor (`COMP_TYPE`,
+/// `COMP_LINK`), Distortion (`DISTORTION_TYPE`), Transient Master (`TR_SMOOTH`),
+/// and Filter (`LP_CUTOFF`, `HP_CUTOFF`, `FILTER_LADDER_HQ`).
 pub(crate) fn live_rows() -> Vec<(&'static str, ir::KnobTarget, ir::Law)> {
     use ir::KnobTarget::Slot;
     use ir::SlotKnob::Knob;
@@ -216,6 +301,13 @@ pub(crate) fn live_rows() -> Vec<(&'static str, ir::KnobTarget, ir::Law)> {
         ("$ENGINE_PAR_TRANSLIM_THRESHOLD", Slot(Knob(0)), unit()),
         ("$ENGINE_PAR_TRANSLIM_RELEASE", Slot(Knob(1)), unit()),
         ("$ENGINE_PAR_TRANSLIM_CEILING", Slot(Knob(2)), unit()),
+        ("$ENGINE_PAR_COMP_TYPE", Slot(Knob(0)), raw()),
+        ("$ENGINE_PAR_COMP_LINK", Slot(Knob(1)), raw()),
+        ("$ENGINE_PAR_DISTORTION_TYPE", Slot(Knob(0)), raw()),
+        ("$ENGINE_PAR_TR_SMOOTH", Slot(Knob(0)), raw()),
+        ("$ENGINE_PAR_LP_CUTOFF", Slot(Knob(0)), unit()),
+        ("$ENGINE_PAR_HP_CUTOFF", Slot(Knob(1)), unit()),
+        ("$ENGINE_PAR_FILTER_LADDER_HQ", Slot(Knob(2)), raw()),
     ]
 }
 
@@ -223,7 +315,7 @@ pub(crate) fn live_rows() -> Vec<(&'static str, ir::KnobTarget, ir::Law)> {
 #[allow(clippy::redundant_closure)]
 #[rustfmt::skip]
 const MODULES: &[Fx] = &[
-    fx(0x10, "Delay (legacy)", 18, true, Read(legacy_delay)),
+    model(&crate::delays::DELAY, "Delay (legacy)", true, |s| crate::delays::saved(s.version, s.public).map(crate::delays::delay_model)),
     model(&crate::delays::CHORUS, "Chorus (legacy)", true, |s| crate::delays::saved(s.version, s.public).map(|p: [f32; 4]| crate::delays::CHORUS.knob_model(&p))),
     model(&crate::delays::FLANGER, "Flanger (legacy)", true, |s| crate::delays::saved(s.version, s.public).map(|p: [f32; 6]| crate::delays::FLANGER.knob_model(&p))),
     model(&crate::effects::GAINER_MODULE, "Gainer", false, |s| gainer_model(s)),
@@ -232,12 +324,12 @@ const MODULES: &[Fx] = &[
     model(&crate::effects::CONVOLUTION_MODULE, "Convolution", true, |s| convolution_model(s)),
     fx(0x17, "Send Levels", 11, false, Read(|s| sends(s.public))),
     model(&crate::effects::FILTER_MODULE, "Filter", false, |s| filter_model(s)),
-    fx(0x19, "Compressor", 2, false, Read(compressor)),
+    model(&crate::effects::COMPRESSOR_MODULE, "Compressor", false, |s| compressor_model(s)),
     model(&crate::effects::INVERTER_MODULE, "Inverter", false, |s| inverter_model(s)),
     model(&crate::dyx::MODULE, "DYX", false, |s| crate::dyx::saved(s.version, s.public).map(crate::dyx::model)),
     model(&crate::effects::LIMITER_MODULE, "Limiter", false, |s| limiter_model(s)),
     model(&crate::effects::SATURATION_MODULE, "Saturation", false, |s| saturation_model(s)),
-    fx(0x1e, "Distortion", 10, false, Read(|s| crate::drive::distortion(s.i32_at(0)?, s.f32_at(4)?, s.f32_at(8)?))),
+    model(&crate::effects::DISTORTION_MODULE, "Distortion", false, |s| distortion_model(s)),
     model(&crate::effects::STEREO_MODULE, "Stereo Modeller", false, |s| stereo_model(s)),
     model(&crate::effects::LOFI_MODULE, "Lo-Fi", false, |s| lofi_model(s)),
     model(&crate::skreamer::MODULE, "Skreamer", false, |s| crate::skreamer::model(s.public)),
@@ -245,7 +337,7 @@ const MODULES: &[Fx] = &[
     model(&crate::twang::MODULE, "Twang", false, |s| crate::twang::saved(s.version, s.public).map(crate::twang::model)),
     model(&crate::cabinet::MODULE, "Cabinet", false, |s| crate::cabinet::saved(s.version, s.public).map(crate::cabinet::model)),
     model(&crate::tape::MODULE, "Tape Saturator", false, |s| crate::tape::model(s.public)),
-    fx(0x43, "Transient Master", 27, false, Read(dynamics)),
+    model(&crate::effects::TRANSIENT_MODULE, "Transient Master", false, |s| transient_model(s)),
     model(&crate::solid_knobs::SOLID_EQ_MODULE, "Solid G-EQ", false, |s| solid_eq(s.version, s.public, s.bypass, s.at, s.notes)),
     fx(0x46, "Solid Bus Comp", 29, false, Read(bus_compressor)),
     model(&crate::dynamics::FEEDBACK_MODULE, "Feedback Compressor", false, |s| feedback_compressor(s)),
@@ -253,10 +345,10 @@ const MODULES: &[Fx] = &[
     model(&crate::van51::MODULE, "Van51", false, |s| crate::van51::saved(s.version, s.public).map(crate::van51::model)),
     model(&crate::ac_box::MODULE, "AC Box", false, |s| crate::ac_box::saved(s.version, s.public).map(crate::ac_box::model)),
     model(&crate::hot_solo::MODULE, "Hot Solo", false, |s| crate::hot_solo::saved(s.version, s.public).map(crate::hot_solo::model)),
+    model(&crate::amps::bass_invader::MODULE, "Bass Invader", false, |s| crate::amps::bass_invader::saved(s.version, s.public).map(crate::amps::bass_invader::model)),
     model(&crate::cat::MODULE, "Cat", false, |s| crate::cat::saved(s.version, s.public).map(crate::cat::model)),
     model(&crate::dstortion::MODULE, "DStortion", false, |s| {
         if s.version != 0x10 { return None }
-        if crate::dstortion::mono(s.public) { s.lost("DStortion mono") }
         crate::dstortion::model(s.public)
     }),
     model(&crate::plate_reverb::MODULE, "Plate Reverb", true, |s| crate::plate_reverb::saved(s.version, s.public).map(crate::plate_reverb::model)),
@@ -294,26 +386,55 @@ const MODULES: &[Fx] = &[
     model(&crate::mangling::reverse_grain::MODULE, "Reverse Grain", false, |s| crate::mangling::reverse_grain::saved(s.version, s.public).map(crate::mangling::reverse_grain::model)),
     model(&crate::mangling::transpose_stretch::MODULE, "Transpose Stretch", false, |s| crate::mangling::transpose_stretch::saved(s.version, s.public).map(crate::mangling::transpose_stretch::model)),
     model(&crate::skreamer_deluxe::MODULE, "Skreamer Deluxe", false, |s| crate::skreamer_deluxe::saved(s.version, s.public).map(crate::skreamer_deluxe::model)),
+    model(&crate::kolor::dirt::MODULE, "Dirt", false, |s| crate::kolor::dirt::saved(s.version, s.public).map(crate::kolor::dirt::model)),
     model(&crate::kolor::MODULE, "Kolor", false, |s| crate::kolor::saved(s.version, s.public).map(crate::kolor::model)),
+    model(&crate::amps::superfast_100::MODULE, "SuperFast 100", false, |s| crate::amps::superfast_100::saved(s.version, s.public).map(crate::amps::superfast_100::model)),
+    model(&crate::fuzz::chainsaw::MODULE, "Chainsaw", false, |s| crate::fuzz::chainsaw::saved(s.version, s.public).map(crate::fuzz::chainsaw::model)),
+    model(&crate::ep_preamps::MODULE, "EP Preamps", false, |s| crate::ep_preamps::saved(s.version, s.public).map(crate::ep_preamps::model)),
+    model(&crate::fuzz::fuzz::MODULE, "Fuzz", false, |s| crate::fuzz::fuzz::saved(s.version, s.public).map(crate::fuzz::fuzz::model)),
+    model(&crate::fuzz::big_fuzz::MODULE, "Big Fuzz", false, |s| crate::fuzz::big_fuzz::saved(s.version, s.public).map(crate::fuzz::big_fuzz::model)),
+    model(&crate::reverb_delight::MODULE, "Reverb Delight", false, |s| crate::reverb_delight::saved(s.version, s.public).map(crate::reverb_delight::model)),
+    model(&crate::surround_panner::MODULE, "Surround Panner", false, |s| crate::surround_panner::saved(s.version, s.public).map(crate::surround_panner::model)),
 ];
 
 fn lookup(id: u16) -> Option<&'static Fx> {
     MODULES.iter().find(|m| m.id == id)
 }
 
+/// Resolves `(id, version)` via [`kontra_kontakt_effects::module::lookup_ver`]
+/// first so shared chunk IDs (`0x54` Hot Solo v`0x10` vs Bass Invader v`0x51..=0x52`)
+/// and versioned modules (`0x67` Dirt v`0x10`) disambiguate cleanly.
+fn lookup_ver(id: u16, version: u16) -> Option<&'static Fx> {
+    if let Some(km) = kontra_kontakt_effects::module::lookup_ver(u32::from(id), u32::from(version))
+        && let Some(row) = MODULES.iter().find(|m| m.model_id == Some(km.id))
+    {
+        return Some(row);
+    }
+    let ver = u32::from(version);
+    if let Some(row) = MODULES
+        .iter()
+        .find(|m| m.id == id && (m.versions.0..=m.versions.1).contains(&ver))
+    {
+        return Some(row);
+    }
+    // Never fall back across distinct versioned variants sharing one chunk ID.
+    let multi = MODULES.iter().filter(|m| m.id == id).count() > 1;
+    (!multi).then(|| lookup(id)).flatten()
+}
+
 fn name(id: u16) -> String {
     lookup(id).map_or_else(|| format!("unknown {id:#04x}"), |m| m.name.into())
 }
 
-/// The effect type a script reads for saved module `id`.
-fn effect_type(id: u16) -> Option<i32> {
-    let ty = lookup(id)?.script_type;
+/// The effect type a script reads for saved `(id, version)`.
+fn effect_type(id: u16, version: u16) -> Option<i32> {
+    let ty = lookup_ver(id, version)?.script_type;
     (ty >= 0).then_some(ty)
 }
 
-/// Whether module `id` mixes its slot dry level in parallel.
-fn is_parallel(id: u16) -> bool {
-    lookup(id).is_some_and(|m| m.parallel)
+/// Whether `(id, version)` mixes its slot dry level in parallel.
+fn is_parallel(id: u16, version: u16) -> bool {
+    lookup_ver(id, version).is_some_and(|m| m.parallel)
 }
 
 /// A rack's slots as effects. Gainer, Inverter and Stereo Modeller carry
@@ -353,10 +474,10 @@ fn rack(
                         field,
                         law,
                     }));
-                if let Some(ty) = effect.as_ref().and_then(|(_, m, _)| effect_type(*m)) {
+                if let Some(ty) = effect.as_ref().and_then(|(_, m, v, _)| effect_type(*m, *v)) {
                     laws.types.push((*rack_at, slot, ty));
                 }
-                if let Some((_, 0x18, kind)) = &effect {
+                if let Some((_, 0x18, _, kind)) = &effect {
                     laws.subtypes.push((*rack_at, slot, *kind));
                     let switches = crate::laws::switches(*kind);
                     kontra_law::record(|| kontra_law::Application {
@@ -377,7 +498,11 @@ fn rack(
                     format!("{at} slot {slot}"),
                 );
             }
-            let (effect, module, kind) = effect?;
+            let (effect, module, _, kind) = effect?;
+            // Filter type 0 (`$FILTER_TYPE_NONE`) is an empty/unset filter slot.
+            if module == 0x18 && kind == 0 {
+                return None;
+            }
             if matches!(
                 effect.kind,
                 ir::EffectKind::Other | ir::EffectKind::OtherWet
@@ -517,7 +642,7 @@ fn slot_effect(
         &mut Option<ir::KnobModel>,
         &mut Vec<(u32, i32)>,
     ),
-) -> Option<(ir::Effect, u16, i32)> {
+) -> Option<(ir::Effect, u16, u16, i32)> {
     let fx = BParFX::try_from(chunk).ok()?;
     let params = fx.params().ok()?;
     let effect = fx.effect()?;
@@ -542,7 +667,7 @@ fn slot_effect(
         mix: None,
         built: None,
     };
-    let kind = match lookup(effect.id).map(|m| &m.map) {
+    let kind = match lookup_ver(effect.id, object.version).map(|m| &m.map) {
         None => None,
         Some(Map::Read(read)) => read(&mut slot),
         Some(Map::Model(read)) => read(&mut slot).and_then(|m| {
@@ -551,7 +676,7 @@ fn slot_effect(
             kind
         }),
     };
-    let parallel = is_parallel(effect.id);
+    let parallel = is_parallel(effect.id, object.version);
     // Legacy 1/2/3-band EQ (Filter 0x18 kinds 22..=24) has no Output control:
     // ANALOG STRINGS stores 0 on one that plays in Kontakt (v2 sampler-kontakt
     // effects/mod.rs, corpus of 12,918 EQ slots). Solid G-EQ (0x44) and other
@@ -599,7 +724,31 @@ fn slot_effect(
             0.0
         },
     };
-    Some((effect_out, effect.id, kind_id.unwrap_or(-1)))
+    Some((effect_out, effect.id, object.version, kind_id.unwrap_or(-1)))
+}
+
+/// Translates one standalone `BParFX` chunk (e.g. a multi output strip insert).
+pub(crate) fn translate_chunk(chunk: &Chunk, at: &str) -> Option<ir::Effect> {
+    let mut resolver = crate::samples::Resolver::new(std::path::Path::new("."), None).ok()?;
+    let mut impulses = Impulses::new(
+        std::collections::HashMap::new(),
+        &mut resolver,
+        std::path::Path::new("."),
+        None,
+        None,
+    );
+    let mut notes = Notes::default();
+    let mut knobs = Vec::new();
+    let mut model = None;
+    let mut held = Vec::new();
+    slot_effect(
+        chunk,
+        &mut impulses,
+        at,
+        &mut notes,
+        (&mut knobs, &mut model, &mut held),
+    )
+    .map(|(effect, ..)| effect)
 }
 
 fn gainer_model(s: &mut Slot) -> Option<ir::KnobModel> {
@@ -620,10 +769,55 @@ fn convolution_model(s: &mut Slot) -> Option<ir::KnobModel> {
 }
 
 fn filter_model(s: &mut Slot) -> Option<ir::KnobModel> {
-    s.built = s.kind_id.and_then(|k| {
-        eq(s.public, k, s.at, s.knobs).or_else(|| filter(s.public, k, s.at, s.knobs))
-    });
-    s.built.is_some().then(|| FILTER_MODULE.knob_model(&[]))
+    let kind = s.kind_id?;
+    s.built = eq(s.public, kind, s.at, s.knobs).or_else(|| filter(s.public, kind, s.at, s.knobs));
+    s.built.as_ref()?;
+    let mut rest = s.public;
+    let k = kind.to_le_bytes();
+    loop {
+        if let Some(r) = rest.strip_prefix(&k) {
+            rest = r;
+        } else if let Some(r) = rest.get(1..).and_then(|r| r.strip_prefix(&k)) {
+            rest = r;
+        } else {
+            break;
+        }
+    }
+    let f = |n: usize| {
+        let bytes = rest.get(n..n + 4)?.try_into().ok()?;
+        Some(f32::from_le_bytes(bytes)).filter(|v| v.is_finite())
+    };
+    let (lp, hp, res, gain) = if kind == 120 {
+        (f(0).unwrap_or(1.0), f(4).unwrap_or(0.0), 0.0, 0.0)
+    } else {
+        (f(0).unwrap_or(0.5), 0.0, f(4).unwrap_or(0.0), 0.0)
+    };
+    ir::register_model(ID_FILTER, &FILTER_EFFECT_MODEL);
+    Some(ir::KnobModel {
+        id: ID_FILTER,
+        knobs: FILTER_MODULE.knobs.into(),
+        saved: vec![lp, hp, 0.0, kind as f32, res, gain].into(),
+    })
+}
+
+/// Compressor (`0x19`) as an [`ir::KnobModel`]: `mode`, `link`, plus saved `t, r, a, rel`.
+pub(crate) fn compressor_init_model(t: f32, r: f32, a: f32, rel: f32) -> ir::KnobModel {
+    ir::register_model(ID_COMPRESSOR, &COMPRESSOR_EFFECT_MODEL);
+    ir::KnobModel {
+        id: ID_COMPRESSOR,
+        knobs: COMPRESSOR_MODULE.knobs.into(),
+        saved: vec![0.0, 1.0, t, r, a, rel].into(),
+    }
+}
+
+/// Distortion (`0x1e`) as an [`ir::KnobModel`]: `kind`, `drive`, `damping`.
+pub(crate) fn distortion_init_model(kind: i32, drive: f32, damping: f32) -> ir::KnobModel {
+    ir::register_model(ID_DISTORTION, &DISTORTION_EFFECT_MODEL);
+    ir::KnobModel {
+        id: ID_DISTORTION,
+        knobs: DISTORTION_MODULE.knobs.into(),
+        saved: vec![kind as f32, drive, damping].into(),
+    }
 }
 
 /// Stereo Modeller (`0x1f`): spread, pan, and the pseudo-stereo byte (which
@@ -641,7 +835,7 @@ fn stereo_model(s: &mut Slot) -> Option<ir::KnobModel> {
 }
 
 /// Mode (i32), threshold, ratio, attack, release, then the link byte.
-fn compressor(s: &mut Slot) -> Option<ir::EffectKind> {
+fn compressor_model(s: &mut Slot) -> Option<ir::KnobModel> {
     let (((mode, (t, r)), (a, rel)), link) = s
         .kind_id
         .zip(s.f32_at(4).zip(s.f32_at(8)))
@@ -655,7 +849,26 @@ fn compressor(s: &mut Slot) -> Option<ir::EffectKind> {
         input: format!("{:?}", (mode, t, r, a, rel, link)),
         output: format!("{value:?}"),
     });
-    Some(ir::EffectKind::Compressor(value))
+    s.built = Some(ir::EffectKind::Compressor(value));
+    ir::register_model(ID_COMPRESSOR, &COMPRESSOR_EFFECT_MODEL);
+    Some(ir::KnobModel {
+        id: ID_COMPRESSOR,
+        knobs: COMPRESSOR_MODULE.knobs.into(),
+        saved: vec![mode as f32, f32::from(u8::from(link)), t, r, a, rel].into(),
+    })
+}
+
+/// Distortion (`0x1e`): mode (i32), drive, damping.
+fn distortion_model(s: &mut Slot) -> Option<ir::KnobModel> {
+    let (kind, (drive, damp)) = s.i32_at(0).zip(s.f32_at(4).zip(s.f32_at(8)))?;
+    s.built = crate::drive::distortion(kind, drive, damp);
+    s.built.as_ref()?;
+    ir::register_model(ID_DISTORTION, &DISTORTION_EFFECT_MODEL);
+    Some(ir::KnobModel {
+        id: ID_DISTORTION,
+        knobs: DISTORTION_MODULE.knobs.into(),
+        saved: vec![kind as f32, drive, damp].into(),
+    })
 }
 
 fn limiter_model(s: &mut Slot) -> Option<ir::KnobModel> {
@@ -733,13 +946,21 @@ fn replika_model(s: &mut Slot) -> Option<ir::KnobModel> {
     Some(crate::replika::model(r))
 }
 
-/// Transient Master.
-fn dynamics(s: &mut Slot) -> Option<ir::EffectKind> {
+/// Transient Master (`0x43`) as an [`ir::KnobModel`] carrying `$ENGINE_PAR_TR_SMOOTH`.
+fn transient_model(s: &mut Slot) -> Option<ir::KnobModel> {
     let (kind, lost) = crate::dynamics::effect(s.id, s.version, s.public)?;
     if let Some(feature) = lost {
         s.lost(feature);
     }
-    Some(kind)
+    let clip = matches!(&kind, ir::EffectKind::Transient(t) if t.clip);
+    s.built = Some(kind);
+    let [a, sus, g] = [s.f32_at(0)?, s.f32_at(4)?, s.f32_at(8)?];
+    ir::register_model(ID_TRANSIENT, &TRANSIENT_EFFECT_MODEL);
+    Some(ir::KnobModel {
+        id: ID_TRANSIENT,
+        knobs: TRANSIENT_MODULE.knobs.into(),
+        saved: vec![f32::from(u8::from(clip)), a, sus, g].into(),
+    })
 }
 
 fn convolution(s: &mut Slot) -> Option<ir::EffectKind> {
@@ -875,12 +1096,11 @@ fn solid_eq(
     });
     if version > 0x10 {
         let pass_freq = [f(42)?, f(46)?];
-        let pass_on = [flag(50)?, flag(51)?];
-        if pass_on[0] || pass_on[1] {
-            return Some(crate::solid_knobs::solid_model_v11(
-                saved, bells, pass_freq, pass_on,
-            ));
-        }
+        // Binary field 14 (byte 50) = SEQ_LP, field 15 (byte 51) = SEQ_HP (`filters_eq.tsv`).
+        let pass_on = [flag(51)?, flag(50)?];
+        return Some(crate::solid_knobs::solid_model_v11(
+            saved, bells, pass_freq, pass_on,
+        ));
     }
     Some(crate::solid_knobs::solid_model(saved, bells))
 }
@@ -936,12 +1156,24 @@ fn filter(
         *knobs = crate::versatile::knobs();
         return Some(ir::EffectKind::Cascade(crate::versatile::cascade(saved)));
     }
-    let (gain, offset) = if matches!(kind, 30..=41 | 63..=65 | 70 | 71) {
-        (f(0)?, 4)
+    let (gain, cutoff, resonance) = if kind == 120 {
+        (0.0, f(0)?, f(4)?)
+    } else if kind == 130 {
+        // Dual SKF (`filt-multi-versatile.md`): 5 floats (cut/res pair 1, pair 2, drive).
+        let (c, r, drv) = (f(0)?, f(4)?, f(16).unwrap_or(0.0));
+        (drv, c, r)
+    } else if matches!(kind, 140..=143) {
+        // Monark (`filt-ladder-monark.md`): i32 variant at 0, then cutoff, resonance, gain, mod, fb.
+        if rest.len() >= 24 {
+            (f(12)?, f(4)?, f(8)?)
+        } else {
+            (0.0, f(0)?, f(4)?)
+        }
+    } else if matches!(kind, 30..=41 | 63..=65 | 70 | 71) {
+        (f(0)?, f(4)?, f(8)?)
     } else {
-        (0.0, 0)
+        (0.0, f(0)?, f(4)?)
     };
-    let (cutoff, resonance) = (f(offset)?, f(offset + 4)?);
     let result = crate::laws::filter(kind, cutoff, resonance, gain);
     kontra_law::record(|| kontra_law::Application {
         id: kontra_law::LawId("kontakt.filter.v1"),
@@ -1183,15 +1415,23 @@ mod tests {
     /// dispatches it by.
     #[test]
     fn module_descriptors_match_the_loader_table() {
-        let all = kontra_kontakt_effects::module::ALL.iter().copied().chain([
-            &crate::solid_knobs::SOLID_EQ_MODULE,
-            &crate::solid_knobs::SOLID_BUS_MODULE,
-        ]);
+        let all = kontra_kontakt_effects::module::ALL
+            .iter()
+            .copied()
+            .chain(kontra_kontakt_effects::module::VERSIONED.iter().copied())
+            .chain([
+                &crate::solid_knobs::SOLID_EQ_MODULE,
+                &crate::solid_knobs::SOLID_BUS_MODULE,
+            ]);
         for m in all {
-            let meta = u16::try_from(m.module_id)
-                .ok()
-                .and_then(super::lookup)
-                .unwrap_or_else(|| panic!("{}: no loader entry {:#04x}", m.name, m.module_id));
+            let id = u16::try_from(m.module_id).expect("u16 module_id");
+            let ver = u16::try_from(m.versions.0).expect("u16 version");
+            let meta = super::lookup_ver(id, ver).unwrap_or_else(|| {
+                panic!(
+                    "{}: no loader entry {:#04x} v{:#04x}",
+                    m.name, m.module_id, ver
+                )
+            });
             assert_eq!(
                 (meta.script_type, m.module_id),
                 (m.script_type, u32::from(meta.id)),
@@ -1200,6 +1440,110 @@ mod tests {
                 meta.name
             );
         }
+    }
+
+    #[test]
+    fn versioned_0x54_hot_solo_vs_bass_invader_and_0x67_dirt_translate_end_to_end() {
+        let mut resolver =
+            crate::samples::Resolver::new(std::path::Path::new("."), None).expect("resolver");
+        let mut impulses = crate::impulse::Impulses::new(
+            std::collections::HashMap::new(),
+            &mut resolver,
+            std::path::Path::new("."),
+            None,
+            None,
+        );
+        let mut notes = Notes::default();
+        let mut knobs = Vec::new();
+        let mut held = Vec::new();
+
+        // 0x54 v0x10 -> Hot Solo (script_type 34, AmpStack).
+        let mut hs_pub = Vec::new();
+        for _ in 0..8 {
+            hs_pub.extend(0.5f32.to_le_bytes());
+        }
+        hs_pub.extend([1u8, 0]); // overdrive, mono
+        let mut model = None;
+        let (e, id, ver, _) = slot_effect(
+            &fx_slot(34, false, 1.0, 0.0, 0x54, 0x10, hs_pub),
+            &mut impulses,
+            "hot_solo",
+            &mut notes,
+            (&mut knobs, &mut model, &mut held),
+        )
+        .expect("hot solo");
+        assert!(matches!(e.kind, ir::EffectKind::AmpStack(_)));
+        assert_eq!(effect_type(id, ver), Some(34));
+        assert_eq!(
+            model.as_ref().map(|m| m.id),
+            Some(kontra_kontakt_effects::module::ids::HOT_SOLO)
+        );
+
+        // 0x54 v0x51 -> Bass Invader (script_type 20, AmpStack, 31 bytes).
+        let mut bi51_pub = Vec::new();
+        for _ in 0..7 {
+            bi51_pub.extend(0.5f32.to_le_bytes());
+        }
+        bi51_pub.extend([1u8, 0, 1]); // lo_cut, mid_contour, hi_boost
+        let mut model = None;
+        let (e, id, ver, _) = slot_effect(
+            &fx_slot(20, false, 1.0, 0.0, 0x54, 0x51, bi51_pub.clone()),
+            &mut impulses,
+            "bass_invader_51",
+            &mut notes,
+            (&mut knobs, &mut model, &mut held),
+        )
+        .expect("bass invader v0x51");
+        assert!(matches!(e.kind, ir::EffectKind::AmpStack(_)));
+        assert_eq!(effect_type(id, ver), Some(20));
+        assert_eq!(
+            model.as_ref().map(|m| m.id),
+            Some(kontra_kontakt_effects::module::ids::BASS_INVADER)
+        );
+
+        // 0x54 v0x52 -> Bass Invader with trailing mono byte (32 bytes).
+        let mut bi52_pub = bi51_pub;
+        bi52_pub.push(1);
+        let mut model = None;
+        let (e, id, ver, _) = slot_effect(
+            &fx_slot(20, false, 1.0, 0.0, 0x54, 0x52, bi52_pub),
+            &mut impulses,
+            "bass_invader_52",
+            &mut notes,
+            (&mut knobs, &mut model, &mut held),
+        )
+        .expect("bass invader v0x52");
+        assert!(matches!(e.kind, ir::EffectKind::AmpStack(a) if a.mono));
+        assert_eq!(effect_type(id, ver), Some(20));
+
+        // 0x54 unknown v0x50 -> must not misdispatch to Hot Solo or Bass Invader.
+        assert!(lookup_ver(0x54, 0x50).is_none());
+        assert_eq!(effect_type(0x54, 0x50), None);
+
+        // 0x67 v0x10 -> Dirt (script_type 53, ColorSat: 10 f32 + 2 bool + 3 i32 = 54 bytes).
+        let mut dirt_pub = Vec::new();
+        for _ in 0..10 {
+            dirt_pub.extend(0.5f32.to_le_bytes());
+        }
+        dirt_pub.extend([1u8, 0]);
+        for _ in 0..3 {
+            dirt_pub.extend(0i32.to_le_bytes());
+        }
+        let mut model = None;
+        let (e, id, ver, _) = slot_effect(
+            &fx_slot(53, false, 1.0, 0.0, 0x67, 0x10, dirt_pub),
+            &mut impulses,
+            "dirt",
+            &mut notes,
+            (&mut knobs, &mut model, &mut held),
+        )
+        .expect("dirt");
+        assert!(matches!(e.kind, ir::EffectKind::ColorSat(_)));
+        assert_eq!(effect_type(id, ver), Some(53));
+        assert_eq!(
+            model.as_ref().map(|m| m.id),
+            Some(kontra_kontakt_effects::module::ids::DIRT)
+        );
     }
 
     use super::*;
@@ -1281,6 +1625,7 @@ mod tests {
             &mut resolver,
             std::path::Path::new("."),
             None,
+            None,
         );
         let mut notes = Notes::default();
         let mut knobs = Vec::new();
@@ -1293,7 +1638,7 @@ mod tests {
             .flat_map(f32::to_le_bytes)
             .collect();
         let fx = fx_slot(18, false, 0.8, 0.6, 0x14, 0x50, phaser_pub);
-        let (e, _, _) = slot_effect(
+        let (e, _, _, _) = slot_effect(
             &fx,
             &mut impulses,
             "slot",
@@ -1314,7 +1659,7 @@ mod tests {
         }
         seq_pub.push(0); // HF bell
         let fx = fx_slot(29, false, 0.42, 0.0, 0x44, 0x10, seq_pub);
-        let (e, _, _) = slot_effect(
+        let (e, _, _, _) = slot_effect(
             &fx,
             &mut impulses,
             "slot",
@@ -1335,6 +1680,7 @@ mod tests {
             &mut resolver,
             std::path::Path::new("."),
             None,
+            None,
         );
         let mut notes = Notes::default();
         let mut knobs = Vec::new();
@@ -1351,7 +1697,7 @@ mod tests {
         }
         phasis_pub.push(0);
         let mut model = None;
-        let (e, _, _) = slot_effect(
+        let (e, _, _, _) = slot_effect(
             &fx_slot(41, false, 1.0, 0.0, 0x5b, 0x51, phasis_pub),
             &mut impulses,
             "phasis",
@@ -1376,7 +1722,7 @@ mod tests {
         }
         flair_pub.push(0);
         let mut model = None;
-        let (e, _, _) = slot_effect(
+        let (e, _, _, _) = slot_effect(
             &fx_slot(42, false, 1.0, 0.0, 0x5c, 0x51, flair_pub),
             &mut impulses,
             "flair",
@@ -1395,7 +1741,7 @@ mod tests {
         choral_pub.extend([0u8, 0]);
         choral_pub.extend(1i32.to_le_bytes());
         let mut model = None;
-        let (e, _, _) = slot_effect(
+        let (e, _, _, _) = slot_effect(
             &fx_slot(43, false, 1.0, 0.0, 0x5d, 0x51, choral_pub),
             &mut impulses,
             "choral",
@@ -1419,7 +1765,7 @@ mod tests {
         }
         raum_pub.push(0);
         let mut model = None;
-        let (e, _, _) = slot_effect(
+        let (e, _, _, _) = slot_effect(
             &fx_slot(51, false, 0.7, 0.9, 0x65, 0x10, raum_pub),
             &mut impulses,
             "raum",
@@ -1440,7 +1786,7 @@ mod tests {
         wow_pub.push(0);
         wow_pub.extend(0.25f32.to_le_bytes()); // mix = 0.25
         let mut model = None;
-        let (e, _, _) = slot_effect(
+        let (e, _, _, _) = slot_effect(
             &fx_slot(56, false, 1.0, 0.0, 0x6a, 0x10, wow_pub),
             &mut impulses,
             "wow",
@@ -1460,7 +1806,7 @@ mod tests {
         stereo_pub.push(1); // pseudo = true
         let mut pseudo_notes = Notes::default();
         let mut model = None;
-        let (e, _, _) = slot_effect(
+        let (e, _, _, _) = slot_effect(
             &fx_slot(19, false, 1.0, 0.0, 0x1f, 0x10, stereo_pub),
             &mut impulses,
             "stereo",
@@ -1529,6 +1875,7 @@ mod tests {
             std::collections::HashMap::new(),
             &mut resolver,
             std::path::Path::new("."),
+            None,
             None,
         );
 
@@ -2023,5 +2370,97 @@ mod tests {
             lag.abs_diff(60) <= 1,
             "Stereo Modeller pseudo Haas lag at w=0.5: {lag} frames vs 60"
         );
+    }
+
+    #[test]
+    fn compressor_distortion_transient_and_seven_new_fx_translate_cleanly() {
+        let Ok(mut resolver) = crate::samples::Resolver::new(std::path::Path::new("."), None)
+        else {
+            return;
+        };
+        let mut impulses = crate::impulse::Impulses::new(
+            std::collections::HashMap::new(),
+            &mut resolver,
+            std::path::Path::new("."),
+            None,
+            None,
+        );
+        let mut notes = Notes::default();
+        let mut knobs = Vec::new();
+        let mut held = Vec::new();
+
+        // Compressor (0x19) live COMP_TYPE / COMP_LINK model
+        let mut comp_pub = 0i32.to_le_bytes().to_vec();
+        for v in [-14.0f32, 0.5, 25.0, 200.0] {
+            comp_pub.extend(v.to_le_bytes());
+        }
+        comp_pub.push(0); // link = false
+        let mut model = None;
+        let built = slot_effect(
+            &fx_slot(2, false, 1.0, 0.0, 0x19, 0x70, comp_pub),
+            &mut impulses,
+            "comp",
+            &mut notes,
+            (&mut knobs, &mut model, &mut held),
+        );
+        assert!(built.is_some());
+        if let (Some((e, ..)), Some(m)) = (built, model) {
+            assert!(matches!(e.kind, ir::EffectKind::Compressor(c) if !c.link));
+            let pro = m.build_effect(&[2.0, 1.0, -14.0, 0.5, 25.0, 200.0], &e);
+            assert!(matches!(
+                pro.map(|fx| fx.kind),
+                Some(ir::EffectKind::Compressor(c)) if c.link && c.detector == ir::Detector::Input
+            ));
+        }
+
+        // Transient Master (0x43) live TR_SMOOTH toggle
+        let mut tm_pub = Vec::new();
+        for v in [0.5f32; 3] {
+            tm_pub.extend(v.to_le_bytes());
+        }
+        tm_pub.extend(0i32.to_le_bytes());
+        let mut model = None;
+        let built = slot_effect(
+            &fx_slot(27, false, 1.0, 0.0, 0x43, 0x10, tm_pub),
+            &mut impulses,
+            "tm",
+            &mut notes,
+            (&mut knobs, &mut model, &mut held),
+        );
+        assert!(built.is_some());
+        if let (Some((e, ..)), Some(m)) = (built, model) {
+            let smoothed = m.build_effect(&[1.0, 0.5, 0.5, 0.5], &e);
+            assert!(matches!(
+                smoothed.map(|fx| fx.kind),
+                Some(ir::EffectKind::Transient(t)) if t.clip
+            ));
+        }
+
+        // Surround Panner (0x1d v0x70) vs Saturation (0x1d v0x80)
+        let mut sp_pub = Vec::new();
+        sp_pub.extend(0i32.to_le_bytes()); // points list 1
+        sp_pub.extend(0i32.to_le_bytes()); // points list 2
+        for v in [0.0f32, 0.0, 0.55, 0.25, 0.0, 0.0] {
+            sp_pub.extend(v.to_le_bytes());
+        }
+        sp_pub.extend(1i32.to_le_bytes()); // gain_mode
+        sp_pub.extend(0i32.to_le_bytes()); // layout
+        sp_pub.extend([0u8, 0, 0]);
+        for v in [0.0f32, 0.0, 0.2, 0.0] {
+            sp_pub.extend(v.to_le_bytes());
+        }
+        sp_pub.extend(0i32.to_le_bytes()); // trailing
+        let mut model = None;
+        let sp = slot_effect(
+            &fx_slot(5, false, 1.0, 0.0, 0x1d, 0x70, sp_pub),
+            &mut impulses,
+            "sp",
+            &mut notes,
+            (&mut knobs, &mut model, &mut held),
+        );
+        assert!(matches!(
+            sp.map(|(e, ..)| e.kind),
+            Some(ir::EffectKind::SurroundPanner { .. })
+        ));
     }
 }

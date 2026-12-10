@@ -3,9 +3,10 @@
 
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ni_file::access::{DiscoveryConfig, KeyStore, resolve_credentials_for_path};
 use ni_file::nis::LibraryKey;
 
 /// Maximum `.nicnt` prefix scanned for `<JDX>` / `<HU>` registration tags.
@@ -18,7 +19,8 @@ pub(crate) struct NicntInfo {
     pub keystream: Option<Arc<[u8]>>,
 }
 
-/// Reads `<SNPID>`, `<Name>`, and `<JDX>`/`<HU>` keystream from a `.nicnt` file.
+/// Reads `<SNPID>`, `<Name>`, and `<JDX>`/`<HU>` keystream from a `.nicnt` file,
+/// falling back to Native Access registration stores when `.nicnt` omits keys.
 pub(crate) fn read_nicnt(path: &Path) -> Option<NicntInfo> {
     let mut bytes = Vec::new();
     File::open(path)
@@ -28,6 +30,7 @@ pub(crate) fn read_nicnt(path: &Path) -> Option<NicntInfo> {
     let name = text_tag(&bytes, b"Name");
     let keystream = field::<32>(&bytes, b"JDX")
         .zip(field::<16>(&bytes, b"HU"))
+        .or_else(|| resolve_credentials_for_path(path).map(|c| (c.jdx, c.hu)))
         .map(|(key, iv)| expand(key, iv));
     Some(NicntInfo {
         snpid,
@@ -57,22 +60,99 @@ pub(crate) fn library_key(path: &Path) -> Result<Arc<dyn LibraryKey>, String> {
 }
 
 /// The 64 KiB keystream of the library `path` belongs to; searches ancestors up
-/// to the library root depth for a `.nicnt` carrying `<JDX>` and `<HU>` tags.
+/// to the library root depth for a `.nicnt` carrying `<JDX>` and `<HU>` tags,
+/// then falls back to configured roots and OS Native Access registration stores.
 pub(crate) fn keystream(path: &Path) -> Result<Arc<[u8]>, String> {
+    let roots = crate::samples::search_roots();
+    keystream_with_roots(path, &roots)
+}
+
+/// Resolves the 64 KiB keystream for `path` using ancestor `.nicnt` tags first,
+/// then configured `roots` (Service Center XMLs, Wine prefixes, `.reg`/`.plist`),
+/// and finally host OS Native Access stores via [`resolve_credentials_for_path`].
+pub(crate) fn keystream_with_roots(path: &Path, roots: &[PathBuf]) -> Result<Arc<[u8]>, String> {
     let abs = std::path::absolute(path).map_err(|e| e.to_string())?;
     let canon = path.canonicalize().ok();
     let primary = canon.as_deref().unwrap_or(&abs);
-    match keystream_for(primary) {
-        Ok(stream) => Ok(stream),
-        Err(primary_err) => {
-            if primary != abs
-                && let Ok(stream) = keystream_for(&abs)
-            {
-                return Ok(stream);
-            }
-            Err(primary_err)
+    let primary_err = match keystream_for(primary) {
+        Ok(stream) => return Ok(stream),
+        Err(err) => err,
+    };
+    if primary != abs
+        && let Ok(stream) = keystream_for(&abs)
+    {
+        return Ok(stream);
+    }
+    if !roots.is_empty() {
+        let store = KeyStore::from_config(&discovery_config_for_roots(roots));
+        if let Some(creds) = resolve_with_candidates(&store, primary, &abs) {
+            return Ok(expand(creds.jdx, creds.hu));
         }
     }
+    if let Some(creds) =
+        resolve_credentials_for_path(primary).or_else(|| resolve_credentials_for_path(&abs))
+    {
+        return Ok(expand(creds.jdx, creds.hu));
+    }
+    Err(primary_err)
+}
+
+/// Resolves the 64 KiB keystream for `path` against an explicit [`KeyStore`].
+#[cfg(test)]
+pub(crate) fn keystream_with_store(path: &Path, store: &KeyStore) -> Result<Arc<[u8]>, String> {
+    let abs = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let canon = path.canonicalize().ok();
+    let primary = canon.as_deref().unwrap_or(&abs);
+    if let Some(creds) = resolve_with_candidates(store, primary, &abs) {
+        return Ok(expand(creds.jdx, creds.hu));
+    }
+    Err(format!(
+        "no library access keys found for {}",
+        path.display()
+    ))
+}
+
+fn resolve_with_candidates(
+    store: &KeyStore,
+    primary: &Path,
+    abs: &Path,
+) -> Option<ni_file::access::AccessCredentials> {
+    store.resolve_for_path(primary).or_else(|| {
+        (primary != abs)
+            .then(|| store.resolve_for_path(abs))
+            .flatten()
+    })
+}
+
+fn discovery_config_for_roots(roots: &[PathBuf]) -> DiscoveryConfig {
+    let mut config = DiscoveryConfig::default();
+    for root in roots {
+        if root.is_file() {
+            if root
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("reg"))
+            {
+                config.reg_files.push(root.clone());
+            }
+            continue;
+        }
+        if !root.is_dir() {
+            continue;
+        }
+        if root.join("system.reg").is_file()
+            || root.join("user.reg").is_file()
+            || root.join("drive_c").is_dir()
+        {
+            config.wine_prefixes.push(root.clone());
+        }
+        let sc = root.join("Service Center");
+        if sc.is_dir() {
+            config.service_center_dirs.push(sc);
+        }
+        config.service_center_dirs.push(root.clone());
+        config.plist_dirs.push(root.clone());
+    }
+    config
 }
 
 fn keystream_for(path: &Path) -> Result<Arc<[u8]>, String> {
@@ -280,6 +360,85 @@ mod tests {
         std::os::unix::fs::symlink(&real_patch, &alias).unwrap();
 
         assert!(keystream(&alias).is_ok());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn resolves_credentials_from_service_center_xml_and_wine_reg_when_nicnt_omits_keys() {
+        let base =
+            std::env::temp_dir().join(format!("kontra-access-keystore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib_sc = base.join("Libraries/BoughtSC");
+        let lib_wine = base.join("Libraries/BoughtWine");
+        let sc_dir = base.join("ServiceCenter");
+        let wine_prefix = base.join("WinePrefix");
+        std::fs::create_dir_all(lib_sc.join("Instruments")).unwrap();
+        std::fs::create_dir_all(lib_wine.join("Instruments")).unwrap();
+        std::fs::create_dir_all(&sc_dir).unwrap();
+        std::fs::create_dir_all(&wine_prefix).unwrap();
+
+        let jdx_sc = "12".repeat(32);
+        let hu_sc = "34".repeat(16);
+        let jdx_wine = "56".repeat(32);
+        let hu_wine = "78".repeat(16);
+
+        // .nicnt files intentionally omit <JDX>/<HU>, carrying only <SNPID>/<Name>.
+        std::fs::write(
+            lib_sc.join("BoughtSC.nicnt"),
+            "<ProductHints><Product><SNPID>sc1</SNPID><Name>Bought SC</Name></Product></ProductHints>",
+        )
+        .unwrap();
+        std::fs::write(
+            lib_wine.join("BoughtWine.nicnt"),
+            "<ProductHints><Product><SNPID>wn2</SNPID><Name>Bought Wine</Name></Product></ProductHints>",
+        )
+        .unwrap();
+        let nki_sc = lib_sc.join("Instruments/Patch.nki");
+        let nki_wine = lib_wine.join("Instruments/Patch.nki");
+        std::fs::write(&nki_sc, b"").unwrap();
+        std::fs::write(&nki_wine, b"").unwrap();
+
+        // Local .nicnt-only scan fails because <JDX>/<HU> are absent.
+        assert!(keystream_for(&nki_sc).is_err());
+        assert!(keystream_for(&nki_wine).is_err());
+
+        // 1. Service Center XML provides credentials via KeyStore + keystream_with_store.
+        std::fs::write(
+            sc_dir.join("Bought SC.xml"),
+            format!(
+                "<ProductHints><Product><SNPID>SC1</SNPID><Name>Bought SC</Name>\
+                 <JDX>{jdx_sc}</JDX><HU>{hu_sc}</HU></Product></ProductHints>"
+            ),
+        )
+        .unwrap();
+        let store = KeyStore::from_config(&DiscoveryConfig {
+            service_center_dirs: vec![sc_dir.clone()],
+            ..DiscoveryConfig::default()
+        });
+        let stream_sc = keystream_with_store(&nki_sc, &store).expect("Service Center keystream");
+        assert_eq!(stream_sc, expand([0x12; 32], [0x34; 16]));
+        // Verify LibraryKey applies the exact XOR stream.
+        let lib_key = Key(Arc::clone(&stream_sc));
+        let mut payload = vec![0u8; 32];
+        lib_key.apply_at(0, &mut payload);
+        assert_eq!(&payload, &stream_sc[..32]);
+
+        // 2. Wine system.reg provides credentials via configured root discovery.
+        std::fs::write(
+            wine_prefix.join("system.reg"),
+            format!(
+                "WINE REGISTRY Version 2\n\n\
+                 [Software\\\\Native Instruments\\\\Bought Wine]\n\
+                 \"SNPID\"=\"wn2\"\n\
+                 \"JDX\"=\"{jdx_wine}\"\n\
+                 \"HU\"=\"{hu_wine}\"\n"
+            ),
+        )
+        .unwrap();
+        let stream_wine =
+            keystream_with_roots(&nki_wine, &[wine_prefix]).expect("Wine system.reg keystream");
+        assert_eq!(stream_wine, expand([0x56; 32], [0x78; 16]));
+
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

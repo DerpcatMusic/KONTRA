@@ -54,6 +54,7 @@ fn model(effect: &str, keys: &HashMap<&str, f32>) -> Option<(ir::EffectKind, f32
                 hpf_mode: k("hpf", 0.0),
                 sat_mode: k("satmode", 0.0),
                 char_mode: k("charmode", 0.0),
+                channel_link_mode: k("link", 0.0),
             }),
             1.0 - k("mix", 1.0),
         )),

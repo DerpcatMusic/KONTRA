@@ -13,6 +13,7 @@ pub(crate) struct Job {
     pub path: PathBuf,
     pub restore: Option<(SavedPart, Vec<SavedId>)>,
     known: Arc<Vec<PathBuf>>,
+    roots: Arc<Vec<PathBuf>>,
     moved: Vec<(PathBuf, PathBuf)>,
     saves: Option<PathBuf>,
     pub bases: Vec<Arc<kontra_format_kontakt::SnapshotBase>>,
@@ -83,9 +84,9 @@ fn read(job: &mut Job, rate: u32, store: &mut super::Store) -> Result<Built, cra
         .unwrap_or_default();
     let mut instrument = match snapshot {
         Some(read) => read?,
-        None => {
-            crate::instrument::read_saved_with_options(&job.path, scripts, &job.known, &overrides)?
-        }
+        None => crate::instrument::read_saved_with_roots(
+            &job.path, scripts, &job.known, &job.roots, &overrides,
+        )?,
     };
     if job.restore.is_some() {
         for (script, saved) in instrument.scripts.iter_mut().zip(scripts) {
@@ -99,6 +100,7 @@ fn read(job: &mut Job, rate: u32, store: &mut super::Store) -> Result<Built, cra
         store,
         &job.moved,
         job.saves.as_deref(),
+        &overrides,
     ))
 }
 
@@ -134,7 +136,11 @@ impl Rack {
             *latest += 1;
             job.generation = *latest;
         }
-        (job.known, job.moved) = (Arc::clone(&self.known.1), self.moved.clone());
+        (job.known, job.roots, job.moved) = (
+            Arc::clone(&self.known.1),
+            Arc::clone(&self.roots),
+            self.moved.clone(),
+        );
         job.saves.clone_from(&self.saves);
         let saved = job.restore.as_ref().map_or_else(
             || SavedPart::new(job.part, job.path.clone(), self.mix_of(job.part)),

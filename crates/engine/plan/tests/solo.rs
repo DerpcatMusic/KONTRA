@@ -22,6 +22,7 @@ fn send_to(bus: usize) -> ir::BusSend {
         bus,
         level: 1.0,
         post_fader: true,
+        ..ir::BusSend::DEFAULT
     }
 }
 

@@ -12,19 +12,26 @@ pub struct BPatchMetaInfoHeader {
 }
 
 impl BPatchMetaInfoHeader {
-    pub fn read<R: ReadBytesExt>(mut reader: R) -> Result<Self, NKSError> {
-        // let mut buf = Vec::new();
-        // reader.read_to_end(&mut buf)?;
-        // std::fs::write("header", buf)?;
+    pub fn read<R: ReadBytesExt>(reader: R) -> Result<Self, NKSError> {
+        Self::read_with_endian(reader, false)
+    }
 
-        let magic: u32 = ReadBytesExt::read_le(&mut reader)?;
-        if magic != 0xB00EE1AE {
+    pub fn read_be<R: ReadBytesExt>(reader: R) -> Result<Self, NKSError> {
+        Self::read_with_endian(reader, true)
+    }
+
+    pub fn read_with_endian<R: ReadBytesExt>(
+        mut reader: R,
+        big_endian: bool,
+    ) -> Result<Self, NKSError> {
+        let magic: u32 = if big_endian {
+            reader.read_u32_be()?
+        } else {
+            reader.read_u32_le()?
+        };
+        if magic != 0xB00EE1AE && magic != 0xAEE10EB0 {
             return Err(NKSError::InvalidMetadataMagic(magic));
         }
-        // match magic {
-        //     0xB00EE1AE => {},
-        //     _ => panic!("Invalid BPatchMetaInfoHeader magic number: expected 0xB00EE1AE | 0xBDEC0178 got 0x{magic:x}")
-        // };
 
         // Found: 1
         let _u_a = reader.read_u8()?;
@@ -33,12 +40,12 @@ impl BPatchMetaInfoHeader {
         let _u_b = reader.read_u8()?;
 
         // chunk id
-        let _u_c = reader.read_u16_le()?;
-        // assert_eq!(reader.read_u16_le()?, 12);
+        let _u_c = if big_endian {
+            reader.read_u16_be()?
+        } else {
+            reader.read_u16_le()?
+        };
 
-        // let soundinfo_length = reader.read_u32_le()? as usize;
-        // let soundinfo = reader.read_bytes(soundinfo_length)?;
-        // let soundinfo = String::from_utf8(soundinfo).unwrap();
         let soundinfo = String::new();
 
         Ok(Self { soundinfo })

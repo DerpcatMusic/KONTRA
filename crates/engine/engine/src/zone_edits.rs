@@ -4,14 +4,60 @@
 //! async_complete`. The host applies them to a copy of the plan off the
 //! audio thread; [`Engine::swap_plan`] puts it in between blocks.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use kontra_ir::ZonePar;
+use kontra_stream::{
+    BlobKey, Encoding, LoadRequest, MemSource, Sample, SampleFmt, Store, StoreConfig,
+};
 
 use crate::queue::Exit;
 use kontra_vm::Text;
 
 use crate::{Engine, Plan};
+
+static EMPTY_SAMPLE: LazyLock<Option<Arc<Sample>>> = LazyLock::new(|| {
+    let fmt = SampleFmt {
+        encoding: Encoding::F32,
+        channels: 1,
+    };
+    let mut store = Store::new(StoreConfig::DEFAULT).ok()?;
+    let req = LoadRequest {
+        key: BlobKey {
+            file: "<purged>".into(),
+            offset: 0,
+            fmt,
+        },
+        source: Arc::new(MemSource::new(fmt, vec![0u8; 4])),
+        frames: 1,
+        pin: std::iter::once(0..1).collect(),
+    };
+    store
+        .load_many_now(vec![req])
+        .into_iter()
+        .next()
+        .and_then(Result::ok)
+});
+
+pub(crate) fn init_empty_sample() {
+    let _ = LazyLock::force(&EMPTY_SAMPLE);
+}
+
+/// Replaces every zone sample in `group` with the shared empty sentinel (off audio thread),
+/// dropping all resident head buffers for that group. Returns the number of zones evicted.
+pub fn evict_group_from_plan(plan: &mut Plan, group: u32) -> usize {
+    let Some(empty) = EMPTY_SAMPLE.as_ref().map(Arc::clone) else {
+        return 0;
+    };
+    let mut n = 0usize;
+    for z in &mut plan.zones {
+        if z.group == group && !Arc::ptr_eq(&z.region.sample, &empty) {
+            z.region.sample = Arc::clone(&empty);
+            n += 1;
+        }
+    }
+    n
+}
 
 /// Edits waiting for the host, at most (Conflux sets 297 per selection).
 pub(crate) const ZONE_EDITS: usize = 1024;
@@ -70,21 +116,47 @@ pub struct Unpurge {
     pub waiter: Option<(u8, i32)>,
 }
 
+/// A `purge_group(group, 0)` asking the host to evict the group's sample head
+/// buffers off the audio thread so resident memory is released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Purge {
+    pub group: u32,
+    pub waiter: Option<(u8, i32)>,
+}
+
 impl Engine {
+    fn is_group_evicted(&self, group: u32) -> bool {
+        self.group_evicted
+            .get(group as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn set_group_evicted(&mut self, group: u32, evicted: bool) {
+        if let Some(slot) = self.group_evicted.get_mut(group as usize) {
+            *slot = evicted;
+        }
+    }
+
     /// Un-purges `group`: at once when it is loaded (KSP `purge_group`);
-    /// when it is dormant ([`Plan::dormant`]) the host loads it and the
+    /// when it is dormant ([`Plan::dormant`]) or evicted, the host loads it and the
     /// async id completes then, so the first note after it plays the group.
     pub(crate) fn unpurge(&mut self, group: u32) -> i32 {
-        let dormant = self.plan.dormant.iter().any(|d| d.group == group);
+        let dormant =
+            self.plan.dormant.iter().any(|d| d.group == group) || self.is_group_evicted(group);
         if !dormant || self.building {
             if let Some(g) = self.groups.get_mut(group as usize) {
                 g.purged = false;
+            }
+            if self.building {
+                self.purges
+                    .retain(|p| p.group != group || p.waiter.is_some());
             }
             // Built from `on init` or a restore (a snapshot picks its
             // sounds there): nothing of a dormant group is loaded yet, so
             // the host still loads it, once; no script waits on that.
             let asked = self.unpurges.iter().any(|u| u.group == group);
-            if dormant && !asked {
+            if dormant && !asked && self.unpurges.len() < self.unpurges.capacity() {
                 self.unpurges.push(Unpurge {
                     group,
                     waiter: None,
@@ -101,17 +173,90 @@ impl Engine {
         id
     }
 
-    /// Purges `group` (KSP `purge_group(g, 0)`). While the engine is built
-    /// a load asked for earlier goes too: the script's last word stands.
+    /// Purges `group` (KSP `purge_group(g, 0)`): stops active voices of `group`,
+    /// evicts sample head buffers immediately on `on init`, or queues an off-thread
+    /// [`Purge`] eviction on the audio thread (zero audio-thread alloc or drop).
     pub(crate) fn purge(&mut self, group: u32) -> i32 {
         if let Some(g) = self.groups.get_mut(group as usize) {
             g.purged = true;
         }
-        if self.building {
-            self.unpurges
-                .retain(|u| u.group != group || u.waiter.is_some());
+        let fade = self.fade_frames();
+        for i in 0..self.voices.len() {
+            let in_group = self.voices.get(i).is_some_and(|s| {
+                s.voice.is_active()
+                    && self
+                        .plan
+                        .zones
+                        .get(s.zone)
+                        .is_some_and(|z| z.group == group)
+            });
+            if in_group {
+                self.steal(i, fade);
+            }
         }
-        self.start_async(Exit::Done)
+        self.unpurges
+            .retain(|u| u.group != group || u.waiter.is_some());
+        if self.building {
+            evict_group_from_plan(Arc::make_mut(&mut self.plan), group);
+            self.set_group_evicted(group, true);
+            return self.start_async(Exit::Done);
+        }
+        if self.is_group_evicted(group) {
+            return self.start_async(Exit::Done);
+        }
+        if self.purges.len() >= self.purges.capacity() {
+            return self.start_async(Exit::Failed);
+        }
+        let id = self.next_async_id();
+        self.purges.push(Purge {
+            group,
+            waiter: Some((self.running.slot, id)),
+        });
+        id
+    }
+
+    /// Hands each waiting [`Purge`] to `f` between audio blocks (zero allocation).
+    pub fn drain_purges(&mut self, mut f: impl FnMut(Purge) -> bool) {
+        let mut waiting = std::mem::take(&mut self.purges);
+        waiting.retain(|&p| {
+            if f(p) {
+                return false;
+            }
+            if let Some((script, id)) = p.waiter {
+                self.queue_async(script, id, Exit::Failed);
+            }
+            false
+        });
+        self.purges = waiting;
+    }
+
+    /// Installs `plan` (evicted off the audio thread via [`evict_group_from_plan`])
+    /// leaving the previous plan in `plan` so its `Arc<Sample>` head buffers drop off
+    /// the audio thread, and completes `p`'s async wait.
+    pub fn complete_purge(&mut self, plan: &mut Arc<Plan>, p: Purge, took: bool) {
+        if took && plan.zones.len() == self.plan.zones.len() {
+            // Kill any voice still holding an evicted sample BEFORE swapping `self.plan`
+            // so `self.plan` keeps strong_count >= 2 while voices release their refs.
+            for slot in &mut self.voices {
+                if slot.voice.is_active()
+                    && self
+                        .plan
+                        .zones
+                        .get(slot.zone)
+                        .is_some_and(|z| z.group == p.group)
+                {
+                    slot.voice.kill();
+                }
+            }
+            std::mem::swap(&mut self.plan, plan);
+            self.set_group_evicted(p.group, true);
+            if let Some(g) = self.groups.get_mut(p.group as usize) {
+                g.purged = true;
+            }
+        }
+        if let Some((script, id)) = p.waiter {
+            self.queue_async(script, id, Exit::from(took));
+        }
     }
 
     /// Hands each waiting un-purge to `f`; one it cannot take fails its
@@ -138,6 +283,9 @@ impl Engine {
     /// and the script's async completes. A load no script waited on leaves
     /// the purge flag as the script last set it.
     pub fn unpurged(&mut self, u: Unpurge, took: bool) {
+        if took {
+            self.set_group_evicted(u.group, false);
+        }
         let Some((script, id)) = u.waiter else {
             return;
         };

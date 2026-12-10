@@ -24,6 +24,10 @@ pub(crate) static SOLID_EQ_MODULE: Module = Module {
         ir::SlotKnob::BandHz(3),
         ir::SlotKnob::BandBell(0),
         ir::SlotKnob::BandBell(3),
+        ir::SlotKnob::Knob(12),
+        ir::SlotKnob::Knob(13),
+        ir::SlotKnob::Knob(14),
+        ir::SlotKnob::Knob(15),
     ],
     build: |p| {
         let [lg, lh, mg, mh, mq, hg, hh, hq, fg, fh, lb, hb] = *p.get(..12)? else {
@@ -67,6 +71,7 @@ pub(crate) static SOLID_BUS_MODULE: Module = Module {
         ir::SlotKnob::Release,
         ir::SlotKnob::Ratio,
         ir::SlotKnob::Mix,
+        ir::SlotKnob::Knob(6),
     ],
     build: |p| {
         let (knobs, link) = (p.get(..6)?.try_into().ok()?, *p.get(6)? > 0.5);
@@ -82,9 +87,7 @@ pub(crate) static SOLID_BUS_MODULE: Module = Module {
 /// and Hz, LMF and HMF gain, Hz and Q, HF gain and Hz (each 0..=1, the KSP
 /// value in millionths), then the LF and HF bell switches (0 or 1).
 pub(crate) fn solid_model(saved: [f32; 10], bells: [bool; 2]) -> ir::KnobModel {
-    let [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9] = saved;
-    let [b0, b1] = bells.map(|on| f32::from(u8::from(on)));
-    SOLID_EQ_MODULE.knob_model(&[p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, b0, b1])
+    solid_model_v11(saved, bells, [0.0, 1.0], [false, false])
 }
 
 /// Solid G-EQ v0x11 model including HP/LP pass-filter frequencies and enables.
@@ -126,5 +129,24 @@ mod tests {
         assert_eq!(lf(&p), ir::Shape::LowShelf);
         p[10] = 1.0;
         assert_eq!(lf(&p), ir::Shape::Peak);
+    }
+
+    #[test]
+    fn v11_model_keeps_pass_knobs_even_when_saved_bypassed() {
+        let model = solid_model_v11([0.5; 10], [false, false], [0.5, 0.5], [false, false]);
+        assert!(matches!(
+            model.build(&model.saved),
+            Some(ir::EffectKind::Eq(_))
+        ));
+        let mut p = model.saved.to_vec();
+        p[14] = 1.0;
+        assert!(matches!(
+            model.build(&p),
+            Some(ir::EffectKind::EqPass {
+                hp_hz: Some(_),
+                lp_hz: None,
+                ..
+            })
+        ));
     }
 }

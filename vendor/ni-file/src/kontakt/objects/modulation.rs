@@ -446,7 +446,7 @@ pub fn read_param_slots(
     object: &StructuredObject,
     slots: usize,
 ) -> Result<Vec<(usize, Chunk)>, Error> {
-    if !matches!(object.version, 0x10..=0x13) {
+    if !matches!(object.version, 0x0..=0x15) {
         return Err(Error::Generic(format!(
             "Unsupported parameter array version 0x{:X}",
             object.version
@@ -455,7 +455,7 @@ pub fn read_param_slots(
 
     let parse = |slot_words: bool| -> Result<Vec<(usize, Chunk)>, Error> {
         let mut reader = Cursor::new(object.public_data.as_slice());
-        if object.version == 0x13 && reader.read_u32_le()? as usize != slots {
+        if object.version >= 0x13 && reader.read_u32_le()? as usize != slots {
             return Err(Error::Static(
                 "Parameter array serialized slot count differs",
             ));
@@ -478,7 +478,7 @@ pub fn read_param_slots(
                 items.push((slot, Chunk::read(&mut reader)?));
             }
         }
-        if matches!(object.version, 0x11 | 0x13) {
+        if object.version == 0x11 || object.version >= 0x13 {
             ensure_consumed(&reader)?;
         }
         Ok(items)

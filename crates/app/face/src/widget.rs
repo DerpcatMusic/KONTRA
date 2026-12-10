@@ -216,13 +216,36 @@ pub(super) fn widget(
     // Missing sizes stay 0: the renderer applies Kontakt's stock sizes.
     // GRID_WIDTH and GRID_HEIGHT size in the grid's 92 by 21 cells
     // (Kontakt 8 oracle, probe/grid.ksp: 3 by 2 cells read back 276 by 42).
+    // Declaration grid sizes (e.g. `declare ui_label $l(6, 2)`,
+    // `declare ui_table %t[16](4, 3, 100)`, `declare ui_waveform $w(5, 4)`)
+    // fill default bounds without locking `default_axes` so non-stretched
+    // pictures can still size a label cleanly.
     let in_grid = |par: &str, cell: i32| p.int(par).map(|n| n * cell);
-    let width = p
+    let explicit_w = p
         .int("$CONTROL_PAR_WIDTH")
         .or_else(|| in_grid("$CONTROL_PAR_GRID_WIDTH", 92));
-    let height = p
+    let explicit_h = p
         .int("$CONTROL_PAR_HEIGHT")
         .or_else(|| in_grid("$CONTROL_PAR_GRID_HEIGHT", 21));
+    let grid_sized = matches!(
+        kind,
+        ControlKind::Label
+            | ControlKind::Table
+            | ControlKind::Waveform
+            | ControlKind::Wavetable
+            | ControlKind::Xy
+    );
+    let decl_grid = |idx: usize, cell: i32| {
+        grid_sized
+            .then(|| param(idx))
+            .flatten()
+            .filter(|&n| {
+                n > 1 || (n == 1 && matches!(kind, ControlKind::Waveform | ControlKind::Wavetable))
+            })
+            .map(|n| n.saturating_mul(cell))
+    };
+    let width = explicit_w.or_else(|| decl_grid(0, 92));
+    let height = explicit_h.or_else(|| decl_grid(1, 21));
     let rect = ui::Rect::new(
         p.int("$CONTROL_PAR_POS_X").unwrap_or(0),
         p.int("$CONTROL_PAR_POS_Y").unwrap_or(0),
@@ -230,8 +253,8 @@ pub(super) fn widget(
         height.map_or(0, |v| v.max(0) as u32),
     );
     let mut w = ui::Widget::new(name, ui::PageRef(0), rect, ui_kind);
-    w.auto_size = width.is_none() || height.is_none();
-    w.default_axes = [width.is_none(), height.is_none()];
+    w.auto_size = explicit_w.is_none() || explicit_h.is_none();
+    w.default_axes = [explicit_w.is_none(), explicit_h.is_none()];
     w.source_id = (id >= 0).then_some(id);
     w.active_index = p.int("$CONTROL_PAR_ACTIVE_INDEX");
     // A meter shows 0 to 1000000 unless the script narrows or inverts it.
@@ -293,16 +316,24 @@ pub(super) fn widget(
     w.hidden = hide & HIDE_WHOLE_CONTROL != 0;
     // move_control(x, y) places on Kontakt's grid; (0, 0) hides. A subsequent
     // pixel move (`move_control_px` / `$CONTROL_PAR_POS_X`/`_Y`) keeps the grid
-    // cells for readback but positions the widget at the pixel coordinates.
+    // cells for readback but positions the widget at the pixel coordinates,
+    // tracked explicitly via `pos_x_px` / `pos_y_px` so moving to `(0, 0)`
+    // never snaps back to grid cell `(1, 1)` (`+66, +2`).
     if let (Some(column), Some(row)) = (p.int("$CONTROL_PAR_GRID_X"), p.int("$CONTROL_PAR_GRID_Y"))
     {
         match (u32::try_from(column), u32::try_from(row)) {
             (Ok(column @ 1..), Ok(row @ 1..)) => {
                 let grid_x = (column as i32 - 1).saturating_mul(92);
                 let grid_y = (row as i32 - 1).saturating_mul(21);
-                let moved_px = p.int("$CONTROL_PAR_POS_X").is_some_and(|x| x != grid_x)
-                    || p.int("$CONTROL_PAR_POS_Y").is_some_and(|y| y != grid_y);
-                if !moved_px {
+                let moved_x = p.int("pos_x_px").map_or_else(
+                    || p.int("$CONTROL_PAR_POS_X").is_some_and(|x| x != grid_x),
+                    |f| f != 0,
+                );
+                let moved_y = p.int("pos_y_px").map_or_else(
+                    || p.int("$CONTROL_PAR_POS_Y").is_some_and(|y| y != grid_y),
+                    |f| f != 0,
+                );
+                if !moved_x && !moved_y {
                     w.placement = ui::Placement::Grid { column, row };
                 }
             }

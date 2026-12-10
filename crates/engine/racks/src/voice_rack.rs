@@ -12,15 +12,20 @@
 
 use std::sync::Arc;
 
-use kontra_dsp::core::eq::{Bell, Biquad, Side, bell, process_cascade, shelf};
+use kontra_dsp::core::eq::{
+    Bell, Biquad, Side, bell, process_cascade, process_cascade_batch_4, process_cascade_batch_8,
+    shelf,
+};
+use kontra_dsp::core::{high_pass, low_pass};
 use kontra_dsp::delay::{Comb, line_frames};
-use kontra_dsp::drive::{ColorSat, Core, Crush, Outer, Overdrive};
-use kontra_dsp::dynamics::Compressor;
+use kontra_dsp::drive::{Clipper, ColorSat, Core, Crush, Outer, Overdrive};
+use kontra_dsp::dynamics::{Compressor, Transient};
 use kontra_dsp::filter::{
-    Clocked, ClockedShape, Formant, PassBank, PassBankSettings, SpectralMorph, Svf, Wah,
+    Cascade, Clocked, ClockedShape, Formant, PassBank, PassBankSettings, SpectralMorph, Svf, Wah,
 };
 use kontra_effects::processors::{
-    color_sat, compressor, reduction, shaper, spectral_morph, voicing, wah,
+    cascade, clipper, color_sat, compressor, reduction, shaper, spectral_morph, transient, voicing,
+    wah,
 };
 use kontra_effects::summed::{shape, vowels};
 
@@ -36,6 +41,8 @@ fn eq_band(b: &ir::Bell, rate: u32) -> Biquad {
         ),
         ir::Shape::LowShelf => shelf(b.hz, b.gain_db, b.q, Side::Low, rate),
         ir::Shape::HighShelf => shelf(b.hz, b.gain_db, b.q, Side::High, rate),
+        ir::Shape::HighPass => high_pass(b.hz, b.q, rate),
+        ir::Shape::LowPass => low_pass(b.hz, b.q, rate),
     }
 }
 
@@ -113,6 +120,52 @@ impl FastVoiceEq {
         }
         process_cascade(&mut self.biquads, io);
     }
+
+    /// Processes 4 stereo voices in lockstep through their 4-band EQ cascades
+    /// using AVX2/AVX-512 SoA vectorization.
+    #[inline]
+    pub fn process_4_batch(mut eqs: [&mut Self; 4], mut io: [&mut [[f32; 2]]; 4]) {
+        for (eq, buf) in eqs.iter_mut().zip(io.iter_mut()) {
+            if eq.pass_cfg.hp_on || eq.pass_cfg.lp_on {
+                eq.pass.process(buf);
+            }
+        }
+        let [e0, e1, e2, e3] = eqs;
+        process_cascade_batch_4(
+            [
+                &mut e0.biquads,
+                &mut e1.biquads,
+                &mut e2.biquads,
+                &mut e3.biquads,
+            ],
+            io,
+        );
+    }
+
+    /// Processes 8 stereo voices in lockstep through their 4-band EQ cascades
+    /// using AVX-512 2×`__m512d` SoA vectorization.
+    #[inline]
+    pub fn process_8_batch(mut eqs: [&mut Self; 8], mut io: [&mut [[f32; 2]]; 8]) {
+        for (eq, buf) in eqs.iter_mut().zip(io.iter_mut()) {
+            if eq.pass_cfg.hp_on || eq.pass_cfg.lp_on {
+                eq.pass.process(buf);
+            }
+        }
+        let [e0, e1, e2, e3, e4, e5, e6, e7] = eqs;
+        process_cascade_batch_8(
+            [
+                &mut e0.biquads,
+                &mut e1.biquads,
+                &mut e2.biquads,
+                &mut e3.biquads,
+                &mut e4.biquads,
+                &mut e5.biquads,
+                &mut e6.biquads,
+                &mut e7.biquads,
+            ],
+            io,
+        );
+    }
 }
 use kontra_ir as ir;
 use kontra_plan::route_depth;
@@ -156,9 +209,15 @@ pub struct Ramp {
     pub len: u32,
 }
 
+/// A per-voice unit's DSP state, inline so a note's `clone` of its group's
+/// template never allocates on the audio thread. Every voice's rack holds
+/// `size_of::<Unit>()` per unit, so a variant may not grow the enum
+/// ([`KIND_BYTES`]); heavier kinds (Notches, Scanner, AmpStack) stay on the
+/// group's summed rack (group_racks.rs).
 #[derive(Clone)]
 pub enum Kind {
     Filter(Svf),
+    Cascade(Cascade),
     Clocked(Clocked),
     Eq(FastVoiceEq),
     Formant(Formant),
@@ -169,6 +228,9 @@ pub enum Kind {
     Strip(Compressor, Core),
     Crush(Crush),
     Overdrive(Overdrive),
+    Clipper(Clipper),
+    Compressor(Compressor),
+    Transient(Transient),
     ColorSat(ColorSat),
     Comb(Comb),
     /// A stateless 2×2 gain/pan/stereo/invert slot that cannot commute past a
@@ -177,6 +239,12 @@ pub enum Kind {
     Matrix,
 }
 
+/// The most bytes a [`Kind`] may take (`ColorSat`, the largest kind before
+/// the per-voice expansion): a bigger variant makes every voice's rack unit
+/// bigger and every note-on copy longer (perf audit P0-8).
+pub const KIND_BYTES: usize = 800;
+const _: () = assert!(std::mem::size_of::<Kind>() <= KIND_BYTES);
+
 fn is_drive(kind: &ir::EffectKind) -> bool {
     matches!(
         kind,
@@ -184,6 +252,9 @@ fn is_drive(kind: &ir::EffectKind) -> bool {
             | ir::EffectKind::Strip(_)
             | ir::EffectKind::Crush(_)
             | ir::EffectKind::Overdrive(_)
+            | ir::EffectKind::Clipper(_)
+            | ir::EffectKind::Compressor(_)
+            | ir::EffectKind::Transient(_)
             | ir::EffectKind::ColorSat(_)
             | ir::EffectKind::Comb(_)
     )
@@ -191,6 +262,30 @@ fn is_drive(kind: &ir::EffectKind) -> bool {
 
 fn is_matrix_effect(kind: &ir::EffectKind) -> bool {
     kontra_effects::matrix::utility_matrix(kind).is_some()
+}
+
+/// Whether `kind` has an inline per-voice unit in [`unit`].
+fn supported(kind: &ir::EffectKind) -> bool {
+    matches!(
+        kind,
+        ir::EffectKind::Shaper(_)
+            | ir::EffectKind::Strip(_)
+            | ir::EffectKind::Filter(_)
+            | ir::EffectKind::Cascade(_)
+            | ir::EffectKind::Clocked(_)
+            | ir::EffectKind::Eq(_)
+            | ir::EffectKind::EqPass { .. }
+            | ir::EffectKind::Formant(_)
+            | ir::EffectKind::Wah(_)
+            | ir::EffectKind::SpectralMorph(_)
+            | ir::EffectKind::Crush(_)
+            | ir::EffectKind::Overdrive(_)
+            | ir::EffectKind::Clipper(_)
+            | ir::EffectKind::Compressor(_)
+            | ir::EffectKind::Transient(_)
+            | ir::EffectKind::ColorSat(_)
+            | ir::EffectKind::Comb(_)
+    )
 }
 
 /// The unit for an insert, at its saved settings, and a shaper's base-rate
@@ -211,6 +306,7 @@ fn unit(kind: &ir::EffectKind, rate: u32) -> Option<(Kind, Outer)> {
             svf.set_cutoff(f.hz, rate);
             Kind::Filter(svf)
         }
+        ir::EffectKind::Cascade(c) => Kind::Cascade(Cascade::new(cascade(*c), rate)),
         ir::EffectKind::Clocked(c) => {
             let shape = match c.shape {
                 ir::ClockedShape::Allpass => ClockedShape::Allpass,
@@ -232,6 +328,9 @@ fn unit(kind: &ir::EffectKind, rate: u32) -> Option<(Kind, Outer)> {
         }
         ir::EffectKind::Crush(c) => Kind::Crush(Crush::new(reduction(*c, rate), 1)),
         ir::EffectKind::Overdrive(o) => Kind::Overdrive(Overdrive::new(voicing(o), rate)),
+        ir::EffectKind::Clipper(c) => Kind::Clipper(Clipper::new(clipper(*c), rate)),
+        ir::EffectKind::Compressor(c) => Kind::Compressor(Compressor::new(compressor(*c), rate)),
+        ir::EffectKind::Transient(t) => Kind::Transient(Transient::new(transient(*t), rate)),
         ir::EffectKind::ColorSat(c) => Kind::ColorSat(ColorSat::new(color_sat(*c), rate)),
         ir::EffectKind::Comb(c) => Kind::Comb(Comb::new(c.hz, c.feedback, c.forward, rate)),
         _ => return None,
@@ -241,27 +340,40 @@ fn unit(kind: &ir::EffectKind, rate: u32) -> Option<(Kind, Outer)> {
 
 /// A group's per-voice units in slot order; empty when all of it is shared.
 pub fn template(group: &kontra_plan::Group, rate: u32) -> Arc<[Unit]> {
-    let split = group.amp_split_index();
-    let last_drive = group
+    // An active wet slot no voice unit can run (a reverb, a delay) ends the
+    // voice's rack: Kontakt runs a group's slots in order, so it and every
+    // slot after it run on the group's sum (group_racks.rs) rather than the
+    // later units running per voice while it is skipped.
+    let cut = group
         .inserts
         .iter()
+        .position(|e| {
+            e.as_ref().is_some_and(|e| {
+                !e.bypass
+                    && crate::group_racks::wet(&e.kind)
+                    && !is_matrix_effect(&e.kind)
+                    && !supported(&e.kind)
+            })
+        })
+        .unwrap_or(group.inserts.len());
+    let pre_cut = group.inserts.get(..cut).unwrap_or(&group.inserts);
+    let split = group.amp_split_index().min(pre_cut.len());
+    let last_drive = pre_cut
+        .iter()
         .rposition(|e| e.as_ref().is_some_and(|e| is_drive(&e.kind)));
-    let last_pre_drive = group
-        .inserts
+    let last_pre_drive = pre_cut
         .get(..split)
         .unwrap_or_default()
         .iter()
         .rposition(|e| e.as_ref().is_some_and(|e| is_drive(&e.kind)));
-    let last_post_drive = group
-        .inserts
+    let last_post_drive = pre_cut
         .get(split..)
         .unwrap_or_default()
         .iter()
         .rposition(|e| e.as_ref().is_some_and(|e| is_drive(&e.kind)))
         .map(|rel| split + rel);
     let mut combs = 0;
-    group
-        .inserts
+    pre_cut
         .iter()
         .enumerate()
         .filter_map(|(n, e)| {
@@ -395,12 +507,25 @@ fn run_unit_chunk(
 ) {
     match &mut u.kind {
         Kind::Filter(f) => f.process(chunk),
+        Kind::Cascade(c) => drive(chunk, spare, e, |io| c.process(io)),
         Kind::Clocked(c) => c.process(chunk),
         Kind::Eq(q) => q.process(chunk),
         Kind::Formant(f) => f.process(chunk),
         Kind::Wah(w) => drive(chunk, spare, e, |io| w.process(io)),
         Kind::SpectralMorph(m) => drive(chunk, spare, e, |io| m.process(io)),
         Kind::Shaper(s) => drive(chunk, spare, e, |io| {
+            if matches!(
+                e.kind,
+                ir::EffectKind::Shaper(ir::Shaper {
+                    curve: ir::DriveCurve::MonoTable { .. },
+                    ..
+                })
+            ) {
+                for f in io.iter_mut() {
+                    let m = 0.5 * (f[0] + f[1]);
+                    *f = [m, m];
+                }
+            }
             u.outer.before(io);
             s.process(io);
             u.outer.after(io);
@@ -413,6 +538,9 @@ fn run_unit_chunk(
         }),
         Kind::Crush(c) => drive(chunk, spare, e, |io| c.process(io)),
         Kind::Overdrive(o) => drive(chunk, spare, e, |io| o.process(io)),
+        Kind::Clipper(c) => drive(chunk, spare, e, |io| c.process(io)),
+        Kind::Compressor(c) => drive(chunk, spare, e, |io| c.process(io)),
+        Kind::Transient(t) => drive(chunk, spare, e, |io| t.process(io)),
         Kind::ColorSat(c) => drive(chunk, spare, e, |io| c.process(io)),
         Kind::Comb(c) => {
             let each = comb_line(rate);
@@ -547,6 +675,9 @@ fn tune(kind: &mut Kind, outer: &mut Outer, t: Tune<'_>, rate: u32) {
             f.set_cutoff(hz, rate);
             f.set_damping(k);
         }
+        (Kind::Filter(f), Tune::Effect(ir::EffectKind::Filter(v))) => {
+            f.retune(shape(v), rate);
+        }
         (Kind::Clocked(c), Tune::Clocked(knobs)) => c.set(knobs),
         (Kind::Eq(q), Tune::Eq(bells)) => q.retune(bells, rate),
         (Kind::Eq(q), Tune::EqPass(bells, hp_hz, lp_hz)) => {
@@ -580,6 +711,12 @@ fn tune(kind: &mut Kind, outer: &mut Outer, t: Tune<'_>, rate: u32) {
         }
         (Kind::Crush(c), Tune::Effect(ir::EffectKind::Crush(v))) => c.set(reduction(*v, rate)),
         (Kind::Overdrive(o), Tune::Effect(ir::EffectKind::Overdrive(v))) => o.set(voicing(v), rate),
+        (Kind::Cascade(c), Tune::Effect(ir::EffectKind::Cascade(v))) => c.set(cascade(*v)),
+        (Kind::Clipper(c), Tune::Effect(ir::EffectKind::Clipper(v))) => c.set(clipper(*v), rate),
+        (Kind::Compressor(c), Tune::Effect(ir::EffectKind::Compressor(v))) => {
+            c.set(compressor(*v), rate);
+        }
+        (Kind::Transient(t), Tune::Effect(ir::EffectKind::Transient(v))) => t.set(transient(*v)),
         (Kind::ColorSat(c), Tune::Effect(ir::EffectKind::ColorSat(v))) => c.set(color_sat(*v)),
         _ => {}
     }
@@ -612,9 +749,11 @@ mod tests {
                 makeup_db: 0.0,
                 makeup_slope: 0.0,
                 link: true,
+                link_mode: ir::CompLinkMode::StereoMax,
                 mix: 1.0,
                 detector: ir::Detector::Input,
                 sidechain_hz: None,
+                sidechain_bus: None,
             },
             shaper: ir::Shaper {
                 pre_lowpass_hz: None,
@@ -828,5 +967,169 @@ mod tests {
         process(&mut rack, &g.inserts, &mut io, &mut spare, &mut [], rate);
         assert!(io.iter().flatten().all(|v| v.is_finite()));
         assert_ne!(io, dry);
+    }
+
+    #[test]
+    fn voice_rack_runs_expanded_inline_kinds_without_growing_unit() {
+        assert!(
+            std::mem::size_of::<Kind>() <= KIND_BYTES,
+            "Kind grew to {} > {KIND_BYTES}",
+            std::mem::size_of::<Kind>()
+        );
+        assert!(
+            std::mem::size_of::<Unit>() <= 1840,
+            "Unit grew to {} > 1840",
+            std::mem::size_of::<Unit>()
+        );
+        let rate = 48_000;
+        let cases: &[(&str, ir::EffectKind, ir::EffectKind)] = &[
+            (
+                "Cascade",
+                ir::EffectKind::Cascade(ir::Cascade {
+                    hz: 600.0,
+                    shifts: [0.0; 2],
+                    stages: [ir::CascadeStage {
+                        q: 0.7,
+                        limit: 1.0,
+                        peak: 0.0,
+                        morph: 0.0,
+                        wet: 1.0,
+                    }; 3],
+                    gain: 1.0,
+                }),
+                ir::EffectKind::Cascade(ir::Cascade {
+                    hz: 6_000.0,
+                    shifts: [0.0; 2],
+                    stages: [ir::CascadeStage {
+                        q: 0.7,
+                        limit: 1.0,
+                        peak: 0.0,
+                        morph: 0.0,
+                        wet: 1.0,
+                    }; 3],
+                    gain: 1.0,
+                }),
+            ),
+            (
+                "Compressor",
+                ir::EffectKind::Compressor(ir::Compressor {
+                    threshold_db: 0.0,
+                    ratio: 8.0,
+                    knee_db: 0.0,
+                    attack_ms: 1.0,
+                    release_ms: 40.0,
+                    makeup_db: 0.0,
+                    makeup_slope: 0.0,
+                    link: true,
+                    link_mode: ir::CompLinkMode::StereoMax,
+                    mix: 1.0,
+                    detector: ir::Detector::Input,
+                    sidechain_hz: None,
+                    sidechain_bus: None,
+                }),
+                ir::EffectKind::Compressor(ir::Compressor {
+                    threshold_db: -30.0,
+                    ratio: 8.0,
+                    knee_db: 0.0,
+                    attack_ms: 1.0,
+                    release_ms: 40.0,
+                    makeup_db: 0.0,
+                    makeup_slope: 0.0,
+                    link: true,
+                    link_mode: ir::CompLinkMode::StereoMax,
+                    mix: 1.0,
+                    detector: ir::Detector::Input,
+                    sidechain_hz: None,
+                    sidechain_bus: None,
+                }),
+            ),
+            (
+                "Transient",
+                ir::EffectKind::Transient(ir::Transient {
+                    attack: -0.5,
+                    sustain: 0.0,
+                    gain_db: 0.0,
+                    clip: false,
+                }),
+                ir::EffectKind::Transient(ir::Transient {
+                    attack: 0.9,
+                    sustain: 0.5,
+                    gain_db: 6.0,
+                    clip: false,
+                }),
+            ),
+            (
+                "Clipper",
+                ir::EffectKind::Clipper(ir::Clipper {
+                    drive: 1.0,
+                    limit: 1.0,
+                    tone_hz: 8000.0,
+                    coupling_hz: 60.0,
+                    saturation: 0.2,
+                    slope: 1.0,
+                    asymmetry: 0.0,
+                    dc_hz: 15.0,
+                    mono: false,
+                }),
+                ir::EffectKind::Clipper(ir::Clipper {
+                    drive: 16.0,
+                    limit: 0.3,
+                    tone_hz: 1200.0,
+                    coupling_hz: 60.0,
+                    saturation: 1.0,
+                    slope: 2.0,
+                    asymmetry: 0.4,
+                    dc_hz: 15.0,
+                    mono: false,
+                }),
+            ),
+        ];
+
+        for (name, a, b) in cases {
+            let mut g = kontra_plan::Group::standard();
+            g.inserts = vec![Some(ir::Effect {
+                kind: a.clone(),
+                bypass: false,
+                output: 1.0,
+                dry: 0.0,
+            })];
+            let mut rack: Vec<Unit> = if is_drive(a) {
+                let tmpl = template(&g, rate);
+                assert_eq!(tmpl.len(), 1, "{name}: expected per-voice drive unit");
+                tmpl.iter().cloned().collect()
+            } else {
+                let (kind, outer) = unit(a, rate).unwrap_or_else(|| panic!("{name}: no unit"));
+                vec![Unit {
+                    insert: 0,
+                    kind,
+                    outer,
+                    line: 0,
+                    ramp: None,
+                    tuned: None,
+                }]
+            };
+            let mut spare = vec![[0.0; 2]; 256];
+            let signal = || -> Vec<[f32; 2]> {
+                (0..256)
+                    .map(|i| {
+                        let t = i as f32 / rate as f32;
+                        let s = ((std::f32::consts::TAU * 220.0 * t).sin()
+                            + 0.5 * (std::f32::consts::TAU * 1320.0 * t).sin())
+                            * 0.5;
+                        [s, s]
+                    })
+                    .collect()
+            };
+            let mut io_a = signal();
+            process(&mut rack, &g.inserts, &mut io_a, &mut spare, &mut [], rate);
+            assert!(io_a.iter().flatten().all(|v| v.is_finite()), "{name}: NaN");
+
+            tune_unit(&mut rack[0], Tune::Effect(b), None, rate);
+            g.inserts[0].as_mut().unwrap().kind = b.clone();
+            let mut io_b = signal();
+            process(&mut rack, &g.inserts, &mut io_b, &mut spare, &mut [], rate);
+            assert!(io_b.iter().flatten().all(|v| v.is_finite()), "{name}: NaN");
+            assert_ne!(io_a, io_b, "{name}: live retune did not change audio");
+        }
     }
 }

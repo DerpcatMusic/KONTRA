@@ -160,7 +160,7 @@ pub(crate) fn from_bytes(
 ) -> Result<ir::Instrument, Error> {
     let chunks = KontaktChunks::read(Cursor::new(bytes))
         .map_err(|e| Error::new(path, "Kontakt chunks", e))?;
-    crate::translate::instrument(path, &chunks, None, &[], encrypted, None)
+    crate::instrument_of(path, &chunks, None, encrypted)
 }
 
 fn payload<R: Read + Seek>(

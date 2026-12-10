@@ -454,7 +454,7 @@ fn group_numbers_become_voice_groups_with_their_limits_and_off_modes() {
     );
     assert!(!closed.release && near(closed.fade_ms, 50.0));
     let groups: Vec<_> = (inst.groups.iter())
-        .map(|g| (g.voice_group, g.off_by, g.polyphony))
+        .map(|g| (g.voice_group, g.off_by.first().copied(), g.polyphony))
         .collect();
     assert_eq!(
         groups,

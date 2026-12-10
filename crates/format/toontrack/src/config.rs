@@ -67,6 +67,9 @@ pub struct PadLaws {
     pub usemic: Option<Vec<String>>,
     /// Velocity also scales level, by this much (`velvol`, alone 1).
     pub velvol: Option<f64>,
+    /// `velvoldown`: velocities above a layer's nominal play the next louder
+    /// layer scaled down rather than the lower layer scaled up.
+    pub velvoldown: Option<bool>,
     /// `cycle` statements in order (`S`, `NOT S L H`), each its own words:
     /// a later one sets or clears flags on what the earlier ones left.
     pub cycle: Vec<Vec<String>>,
@@ -93,6 +96,8 @@ pub struct PadLaws {
     pub fadexambient: Option<f64>,
     /// `faderelaxtime r`: a fade lasts at most `r·ln 10¹⁰` seconds.
     pub faderelaxtime: Option<f64>,
+    /// Delay in seconds before `fadestart` / fade begins (`fadeonset`).
+    pub fadeonset: Option<f64>,
     /// Round robins cycle in turn rather than at random.
     pub alternate: Option<bool>,
     /// Takes kept per layer in the soft, main and hard regions
@@ -100,58 +105,90 @@ pub struct PadLaws {
     pub laylim: Option<Vec<i32>>,
     pub semimax: Option<f64>,
     pub maxpoly: Option<u16>,
+    /// Voice-steal fade time in seconds (`polytime`; SD3 default `0.0002` s).
+    pub polytime: Option<f64>,
+    /// Envelope attack time in seconds (`attack`).
+    pub attack: Option<f64>,
+    /// Envelope decay time in seconds (`decay`).
+    pub decay: Option<f64>,
+    /// Envelope sustain level, linear `0..=1` (`sustain`, default `1.0`).
+    pub sustain: Option<f64>,
+    /// Envelope hold/sustain time in seconds (`sustaintime`).
+    pub sustaintime: Option<f64>,
+    /// Sample start offset in seconds (`offset`).
+    pub offset: Option<f64>,
     pub fade: Option<f64>,
     pub fadetime: Option<f64>,
     pub fadestart: Option<f64>,
     pub faderatio: Option<f64>,
-    /// Pad level, linear (`pvolume`).
+    /// Pad level, linear (`pvolume` and padback `volume`).
     pub pvolume: Option<f64>,
+    pub volume: Option<f64>,
     /// Pitch as a playback ratio (`pitch 0.94`).
     pub pitch: Option<f64>,
+    /// Reverse playback (`reverse` / `reversesound`) and reverse fade time (`reversetime`).
+    pub reverse: Option<bool>,
+    pub reversetime: Option<f64>,
     /// Per-mic bleed levels, linear (`leakvolume Oh 0.39 AmbNear 0.58`).
     pub leakvolume: Vec<(String, f64)>,
     /// The velocity knee (`velocityknee L 20`, `velocityknee H 127`).
     pub velocityknee: Option<Knee>,
     /// Moves the knee (`softlev 1.5`); 1 leaves it.
     pub softlev: Option<f64>,
-    /// Velocity curve breakpoints (`curve { i x y }`), 0..=1 each.
+    /// Disables `softlev` knee shifting (`softlevoff`).
+    pub softlevoff: Option<bool>,
+    /// Velocity/controller transformer bounds & cap (`lo`, `hi`, `lim`, `lolim`, `veladd`, `velgate`, `velorder`, `velmodifier`, `veltrafooff`, `maxslope`, `veldiscr`, `humanizeoff`).
+    pub lo: Option<f64>,
+    pub hi: Option<f64>,
+    pub lim: Option<f64>,
+    pub lolim: Option<f64>,
+    pub veladd: Option<f64>,
+    pub velgate: Option<bool>,
+    pub velorder: Option<bool>,
+    pub velmodifier: Option<f64>,
+    pub veltrafooff: Option<bool>,
+    pub maxslope: Option<f64>,
+    pub veldiscr: Option<i32>,
+    pub humanizeoff: Option<bool>,
+    /// Velocity/controller curve breakpoints (`curve { i x y }`), 0..=1 each.
     pub curve: Option<Vec<(f64, f64)>>,
     /// Flags are `None` until a setting names them, so a later `0` clears
     /// an earlier `1`.
     pub blocknoteoff: Option<bool>,
     pub sendnoteoff: Option<bool>,
-    /// A control pad: it makes no sound of its own.
+    /// A control pad: it makes no sound of its own (`nosound` / `dummy`).
     pub nosound: Option<bool>,
+    pub dummy: Option<bool>,
     /// The pad played when this one has no takes in the chosen drum.
     pub substitute: Option<String>,
     /// The pad whose takes this one plays (`soundsource`).
     pub soundsource: Option<String>,
+    /// Target pad for `aftertouchrelay` / `noteoffrelay` (`aftertoucher <pad>`).
+    pub aftertoucher: Option<String>,
+    /// Polyphonic aftertouch relays a note to `aftertoucher` (`aftertouchrelay`).
+    pub aftertouchrelay: Option<bool>,
+    /// Note-off relays a note to `aftertoucher` (`noteoffrelay`).
+    pub noteoffrelay: Option<bool>,
     /// Laws we read but do not carry yet, by key, for diagnostics.
     pub uncarried: Vec<Node>,
 }
 
 /// Pad keys we know but do not carry (census of every padconf and preset).
 const PAD_UNCARRIED: &[&str] = &[
-    "aftertoucher",
-    "aftertouchrelay",
     "autoattack",
     "autoattackctrl",
     "autoattacklevel",
     "autoattacktime",
     "blocksounds",
-    "fadeonset",
     "futurehit",
     "futureimmediate",
     "futureveltempo",
     "gather",
     "gatheroffset",
     "key",
-    "lo",
     "loadpitch",
-    "maxslope",
     "pitchtype",
     "velrange",
-    "veltrafooff",
     "xtrafade",
 ];
 
@@ -168,6 +205,7 @@ impl PadLaws {
             "name" => {}
             "usemic" => self.usemic = Some(words(n)),
             "velvol" => self.velvol = Some(flag_or_num(n)),
+            "velvoldown" => self.velvoldown = Some(flag_or_num(n) != 0.0),
             "cycle" => self.cycle.push(words(n)),
             "random" => self.random = Some(flag_or_num(n) != 0.0),
             "randomseed" => self.randomseed = n.num(0).map(|v| v as u32),
@@ -181,6 +219,7 @@ impl PadLaws {
             "mutemic" => self.mutemic = Some(words(n)),
             "fadexambient" => self.fadexambient = n.num(0),
             "faderelaxtime" => self.faderelaxtime = n.num(0),
+            "fadeonset" => self.fadeonset = n.num(0),
             "alternate" => self.alternate = Some(n.num(0).is_none_or(|v| v != 0.0)),
             "laylim" => {
                 self.laylim = Some(
@@ -192,12 +231,21 @@ impl PadLaws {
             }
             "semimax" => self.semimax = n.num(0),
             "maxpoly" => self.maxpoly = n.num(0).map(|v| v.clamp(0.0, 4096.0) as u16),
+            "polytime" => self.polytime = n.num(0),
+            "attack" => self.attack = n.num(0),
+            "decay" => self.decay = n.num(0),
+            "sustain" => self.sustain = n.num(0),
+            "sustaintime" => self.sustaintime = n.num(0),
+            "offset" => self.offset = n.num(0),
             "fade" => self.fade = Some(flag_or_num(n)),
             "fadetime" => self.fadetime = n.num(0),
             "fadestart" => self.fadestart = n.num(0),
-            "faderatio" => self.faderatio = n.num(0),
+            "faderatio" => self.faderatio = Some(flag_or_num(n)),
             "pvolume" => self.pvolume = n.num(0),
+            "volume" => self.volume = n.num(0),
             "pitch" => self.pitch = n.num(0),
+            "reverse" | "reversesound" => self.reverse = Some(flag_or_num(n) != 0.0),
+            "reversetime" => self.reversetime = n.num(0),
             "leakvolume" | "leakvol" => merge_leaks(&mut self.leakvolume, &leak_levels(n.args())),
             "velocityknee" => {
                 let mut knee = self.velocityknee.unwrap_or_default();
@@ -212,6 +260,19 @@ impl PadLaws {
                 self.velocityknee = Some(knee);
             }
             "softlev" => self.softlev = n.num(0),
+            "softlevoff" => self.softlevoff = Some(flag_or_num(n) != 0.0),
+            "lo" => self.lo = n.num(0),
+            "hi" => self.hi = n.num(0),
+            "lim" => self.lim = n.num(0),
+            "lolim" => self.lolim = n.num(0),
+            "veladd" => self.veladd = n.num(0),
+            "velgate" => self.velgate = Some(flag_or_num(n) != 0.0),
+            "velorder" => self.velorder = Some(flag_or_num(n) != 0.0),
+            "velmodifier" => self.velmodifier = n.num(0),
+            "veltrafooff" => self.veltrafooff = Some(flag_or_num(n) != 0.0),
+            "maxslope" => self.maxslope = n.num(0),
+            "veldiscr" => self.veldiscr = n.num(0).map(|v| v as i32),
+            "humanizeoff" => self.humanizeoff = Some(flag_or_num(n) != 0.0),
             "curve" => {
                 self.curve = Some(
                     n.children()
@@ -223,8 +284,12 @@ impl PadLaws {
             "blocknoteoff" => self.blocknoteoff = Some(flag_or_num(n) != 0.0),
             "sendnoteoff" => self.sendnoteoff = Some(flag_or_num(n) != 0.0),
             "nosound" => self.nosound = Some(flag_or_num(n) != 0.0),
+            "dummy" => self.dummy = Some(flag_or_num(n) != 0.0),
             "substitute" => self.substitute = n.arg(0).map(str::to_owned),
             "soundsource" => self.soundsource = n.arg(0).map(str::to_owned),
+            "aftertoucher" => self.aftertoucher = n.arg(0).map(str::to_owned),
+            "aftertouchrelay" => self.aftertouchrelay = Some(flag_or_num(n) != 0.0),
+            "noteoffrelay" => self.noteoffrelay = Some(flag_or_num(n) != 0.0),
             k if PAD_UNCARRIED.contains(&k) => {
                 self.uncarried.retain(|u| u.key() != k);
                 self.uncarried.push(n.clone());
@@ -491,6 +556,42 @@ fn kit_drums(nodes: &[Node], kit: &mut KitDef, context: &str, unknown: &mut Unkn
 
 // ---------------------------------------------------------------- padconf
 
+/// How a `TRANSMUTE` group measures attenuation across ring time `[ref]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransmuteTimeMode {
+    Time,
+    TimeIx,
+    Level,
+}
+
+/// Typed `TRANSMUTE` metadata parsed from a `PadGroup` (`crossfade`, `loss`, etc.).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TransmuteMeta {
+    pub velloss: Option<f64>,
+    pub loss: Option<f64>,
+    pub time_mode: Option<TransmuteTimeMode>,
+    pub match_at_start: bool,
+    pub match_phase: bool,
+    pub volvel: bool,
+    pub skip_frontal: bool,
+}
+
+/// Typed `DISTRIBUTION` metadata parsed from a `PadGroup`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DistributionMeta {
+    pub transmute: bool,
+    pub start_action: bool,
+    pub transition: bool,
+    pub split: bool,
+    pub ignore0: bool,
+    pub velocity: Option<i32>,
+    pub timelimit: Option<f64>,
+    pub start2: bool,
+    pub block_ctrl_tm: bool,
+    pub skip_up: bool,
+    pub skip_down: bool,
+}
+
 /// A choke or control group (`group MUTE name { … }`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PadGroup {
@@ -505,6 +606,10 @@ pub struct PadGroup {
     /// Seconds.
     pub fade: Option<f64>,
     pub crossfade: Option<f64>,
+    /// Parsed `TRANSMUTE` transition metadata.
+    pub transmute_meta: TransmuteMeta,
+    /// Parsed `DISTRIBUTION` metadata.
+    pub distribution_meta: DistributionMeta,
     /// Other entries, kept for diagnostics.
     pub other: Vec<Node>,
 }
@@ -555,8 +660,10 @@ pub fn overlay(base: &mut PadLaws, over: &PadLaws) {
         blocknoteoff,
         sendnoteoff,
         nosound,
+        dummy,
         usemic,
         velvol,
+        velvoldown,
         random,
         randomseed,
         velocitycutoff,
@@ -568,20 +675,46 @@ pub fn overlay(base: &mut PadLaws, over: &PadLaws) {
         mutemic,
         fadexambient,
         faderelaxtime,
+        fadeonset,
         alternate,
         laylim,
         semimax,
         maxpoly,
+        polytime,
+        attack,
+        decay,
+        sustain,
+        sustaintime,
+        offset,
         fade,
         fadetime,
         fadestart,
         faderatio,
         pvolume,
+        volume,
         pitch,
+        reverse,
+        reversetime,
         softlev,
+        softlevoff,
+        lo,
+        hi,
+        lim,
+        lolim,
+        veladd,
+        velgate,
+        velorder,
+        velmodifier,
+        veltrafooff,
+        maxslope,
+        veldiscr,
+        humanizeoff,
         curve,
         substitute,
-        soundsource
+        soundsource,
+        aftertoucher,
+        aftertouchrelay,
+        noteoffrelay
     );
     if let Some(k) = over.velocityknee {
         let b = base.velocityknee.get_or_insert_default();
@@ -654,6 +787,8 @@ fn pad_group(n: &Node) -> PadGroup {
         maps: Vec::new(),
         fade: None,
         crossfade: None,
+        transmute_meta: TransmuteMeta::default(),
+        distribution_meta: DistributionMeta::default(),
         other: Vec::new(),
     };
     for c in n.children() {
@@ -662,6 +797,33 @@ fn pad_group(n: &Node) -> PadGroup {
             "map" => g.maps.extend(c.num(0)),
             "fade" => g.fade = c.num(0),
             "crossfade" => g.crossfade = c.num(0),
+            "velloss" => g.transmute_meta.velloss = c.num(0),
+            "loss" => g.transmute_meta.loss = c.num(0),
+            "time" => g.transmute_meta.time_mode = Some(TransmuteTimeMode::Time),
+            "timeix" => g.transmute_meta.time_mode = Some(TransmuteTimeMode::TimeIx),
+            "level" => g.transmute_meta.time_mode = Some(TransmuteTimeMode::Level),
+            "matchatstart" => g.transmute_meta.match_at_start = true,
+            "matchphase" => g.transmute_meta.match_phase = true,
+            "volvel" => g.transmute_meta.volvel = true,
+            "skipfrontal" => g.transmute_meta.skip_frontal = true,
+            "transmute" => g.distribution_meta.transmute = true,
+            "startaction" => g.distribution_meta.start_action = true,
+            "transition" => g.distribution_meta.transition = true,
+            "split" => g.distribution_meta.split = true,
+            "ignore0" => g.distribution_meta.ignore0 = true,
+            "velocity" => g.distribution_meta.velocity = c.num(0).map(|v| v as i32),
+            "timelimit" => g.distribution_meta.timelimit = c.num(0),
+            "start2" => g.distribution_meta.start2 = true,
+            "blockctrltm" => g.distribution_meta.block_ctrl_tm = true,
+            "skip" => {
+                for a in c.args() {
+                    if a.text.eq_ignore_ascii_case("up") {
+                        g.distribution_meta.skip_up = true;
+                    } else if a.text.eq_ignore_ascii_case("down") {
+                        g.distribution_meta.skip_down = true;
+                    }
+                }
+            }
             _ => g.other.push(c.clone()),
         }
     }
@@ -752,6 +914,8 @@ pub struct EffectSlot {
     /// The effect type.
     pub id: u32,
     pub active: bool,
+    /// Optional external sidechain channel name (`sidechain "<ch>"`).
+    pub sidechain: Option<String>,
     /// (parameter index, value 0..=1).
     pub params: Vec<(u32, f64)>,
     pub other: Vec<Node>,
@@ -797,7 +961,19 @@ impl Route {
 /// Send slots per bank: one per SD bus pair.
 pub const SEND_PAIRS: u32 = 32;
 
-/// A channel's send (`send n [count] { active pan volume pre|post }`).
+/// Where in the channel strip a send taps signal (`[ref]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SendTap {
+    /// `pre`: before the channel's insert effects and fader (SD3 mode 1).
+    PreFx,
+    /// `post`: after the channel's insert effects, before its fader/pan (SD3 mode 0, default).
+    #[default]
+    PostFxPreFader,
+    /// `post fader`: after the channel's insert effects and fader (SD3 mode 2).
+    PostFader,
+}
+
+/// A channel's send (`send n [count] { active pan volume pre|post|post fader }`).
 ///
 /// A channel has two banks of [`SEND_PAIRS`] sends, one slot per bus pair
 /// in each. A file lists the first bank's first `count` slots (16 when the
@@ -815,7 +991,8 @@ pub struct Send {
     pub pan: f64,
     /// Linear.
     pub volume: f64,
-    pub pre_fader: bool,
+    /// Where the send taps signal (`pre` / `post` / `post fader`).
+    pub tap: SendTap,
 }
 
 /// The send-table slot `send n [count]` names, `None` past the table.
@@ -840,7 +1017,7 @@ fn send(n: &Node) -> Option<Send> {
         blocked: false,
         pan: 0.5,
         volume: 1.0,
-        pre_fader: false,
+        tap: SendTap::PostFxPreFader,
     };
     for c in n.children() {
         let on = || c.num(0).is_none_or(|v| v != 0.0);
@@ -849,8 +1026,20 @@ fn send(n: &Node) -> Option<Send> {
             "blocked" => out.blocked = on(),
             "pan" => out.pan = c.num(0).unwrap_or(0.5),
             "volume" => out.volume = c.num(0).unwrap_or(1.0),
-            "pre" => out.pre_fader = on(),
-            "post" => out.pre_fader = false,
+            "pre" => {
+                out.tap = if on() {
+                    SendTap::PreFx
+                } else {
+                    SendTap::PostFxPreFader
+                };
+            }
+            "post" => {
+                out.tap = if c.arg(0) == Some("fader") {
+                    SendTap::PostFader
+                } else {
+                    SendTap::PostFxPreFader
+                };
+            }
             _ => {}
         }
     }
@@ -876,6 +1065,8 @@ pub struct Channel {
     pub phasereverse: bool,
     pub mute: bool,
     pub solo: bool,
+    /// Solo-safe flag (`soloout`: stays audible when other channels are soloed).
+    pub soloout: bool,
     pub nobleed: bool,
     /// Bleed level, linear.
     pub leakvol: f64,
@@ -883,13 +1074,25 @@ pub struct Channel {
     /// positive fades every hit from start to silence over `xtrafade` of its
     /// pitched sample length.
     pub xtrafade: f64,
-    /// Where it plays.
+    /// Explicit destination (`route buss N`, `route output N`, `route N`).
     pub route: Option<Route>,
+    /// Mixer track index (`track N`); used as raw route only when `route` is absent.
+    pub track: Option<i32>,
+    /// Optional channel-level sidechain source (`sidechain "<ch>"`).
+    pub sidechain: Option<String>,
     pub effects: Vec<EffectSlot>,
     /// `send n { … }`: taps onto bus pair `n`.
     pub sends: Vec<Send>,
-    /// Sends, sidechains and other entries, kept for diagnostics.
+    /// Other uncarried entries, kept for diagnostics.
     pub other: Vec<Node>,
+}
+
+impl Channel {
+    /// Effective destination route: explicit `route` takes precedence over `track`.
+    #[must_use]
+    pub fn effective_route(&self) -> Option<Route> {
+        self.route.or_else(|| self.track.map(Route::Raw))
+    }
 }
 
 /// `mixer`.
@@ -901,18 +1104,76 @@ pub struct Mixer {
     pub outputs: Vec<(u32, Channel)>,
 }
 
-/// One drum box of an SD3 preset (`instbox N { xpad 0 LIB { pos … } drum … pads … }`).
+/// One entry of an SD3 `mastermics` table (`"Kick" "Kick In" 0 0`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MicMapEntry {
+    pub mic: String,
+    pub label: String,
+    pub stereo: bool,
+    pub index: i32,
+}
+
+/// Maps one X-drum mic channel into the host kit's mixer, either by master mic
+/// name (SD2 `micass`) or by master mic index (SD3 `micmap`, `-1` = unmapped).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MicMapping {
+    pub source: String,
+    pub target_name: Option<String>,
+    pub target_index: Option<i32>,
+    pub stereo: bool,
+}
+
+/// One `stack` / `stacku` / `istack` link inside an SD3 `instbox`
+/// (`stack <id> <host_xpad> <host_pad> <target_xpad> <target_pad>`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StackLink {
+    pub id: u32,
+    pub host_xpad: u32,
+    pub host_pad: String,
+    pub target_xpad: u32,
+    pub target_pad: String,
+}
+
+/// One target pad inside an SD2 `midinode` block.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MidiNodeTarget {
+    /// `None` for the main kit (`n <internal>`), `Some(idx)` for an X-pad (`x <idx> n <internal>`).
+    pub xpad: Option<u32>,
+    pub internal: u16,
+    pub vel_lo: u8,
+    pub vel_hi: u8,
+}
+
+/// One named MIDI routing node from a `midinode` block (`CombinedPresets`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MidiNode {
+    pub name: String,
+    pub targets: Vec<MidiNodeTarget>,
+    /// MIDI note numbers bound to this node via `m "<name>" <note>`.
+    pub triggers: Vec<u8>,
+}
+
+/// One drum box of an SD3 preset (`instbox N { xpad 0 LIB { pos … } drum … pads … }`)
+/// or an SD2 `xpads { xpad N LIB { … } }` entry.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct InstBox {
+    /// Library id named by `xpad <idx> <LIB_ID>`, if any.
+    pub soundlib: Option<String>,
+    /// X-pad index (`xpad <idx> …`).
+    pub xpad_index: Option<u32>,
     pub position: String,
-    /// The drum id (`SD64`) and the tool name (`Drumsticks`).
+    /// The drum id (`SD64`) or code (`18Sabian2`) and the tool name (`Drumsticks`).
     pub drum: Option<(String, String)>,
     pub laylims: Vec<(String, Vec<i32>)>,
     pub pads: Vec<(String, PadLaws)>,
     pub aliases: Vec<(String, Vec<u16>)>,
+    pub mastermics: Vec<MicMapEntry>,
+    pub micmap: Vec<MicMapping>,
+    pub stacks: Vec<StackLink>,
 }
 
-/// A `.s20` project or `.sd3p` preset.
+/// A `.s20` project, `.sd3p`/`.s3p`/`.ezd` preset, or entry from
+/// `compoundpresetconf` / `CombinedPresets`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Preset {
     /// The library it plays (`SL-AVATAR`).
@@ -922,7 +1183,7 @@ pub struct Preset {
     pub laylims: Vec<(String, Vec<i32>)>,
     /// `.s20`: the kit.
     pub kit: KitDef,
-    /// `.s20`: per pad laws, then `padsound`'s.
+    /// `.s20`: per pad laws, then `padsound`/`padcontrol`/`padvol`/`padpitch`/`padpoly`/`padsoftvel`.
     pub pads: Vec<(String, PadLaws)>,
     pub usage: Vec<(String, Usage)>,
     /// `.s20`: per position, its pads' bleed levels per mic
@@ -930,9 +1191,31 @@ pub struct Preset {
     pub bleed: Vec<(String, Vec<(String, f64)>)>,
     /// (internal note, what plays it).
     pub midi: Vec<(u16, Vec<NoteIn>)>,
+    /// SD2 `midinode` routing tables (`CombinedPresets`).
+    pub midinodes: Vec<MidiNode>,
     pub mixer: Mixer,
-    /// `.sd3p`: the drums.
+    /// `.sd3p` `instbox` entries and SD2 `xpads` X-drums.
     pub boxes: Vec<InstBox>,
+    /// Hi-hat splash trigger (`HatsSplash <on> <sensitivity>`).
+    pub hats_splash: Option<(bool, f64)>,
+    /// Hi-hat pedal mode (`HatsPedalMode hhLibDefault|hhEDrum|hhLegacy|hhNeverTM`).
+    pub hats_pedal_mode: Option<String>,
+}
+
+/// One named preset inside a `compoundpresetconf` or `CombinedPresets` file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NamedPreset {
+    pub submenu: Option<String>,
+    pub name: String,
+    pub preset: Preset,
+}
+
+/// One named mixer preset inside a `mixpresetconf` file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MixPreset {
+    pub submenu: Option<String>,
+    pub name: String,
+    pub mixer: Mixer,
 }
 
 /// Top-level `.sd3p` entries that hold song, groove and UI state, not sound.
@@ -953,18 +1236,96 @@ const PRESET_COSMETIC: &[&str] = &[
     "SongTrack",
     "SyncToHost",
     "editorVars",
+    "minreq",
     "mixerState",
     "sqlMidiProvider",
     "sqlSoundProvider",
+    "submenu",
     "version",
 ];
 
-/// Reads a `.s20` or `.sd3p` (whose sound lives in a `SAMPLER` block).
+/// Reads a `.s20`, `.sd3p`, `.s3p`, `.s3m`, or `.ezd` preset (whose sound may
+/// live inside a `SAMPLER` block).
 #[must_use]
 pub fn preset(nodes: &[Node], unknown: &mut Unknowns) -> Preset {
     let mut p = Preset::default();
     preset_into(nodes, &mut p, unknown);
     p
+}
+
+/// Reads all named presets in a `compoundpresetconf` or `CombinedPresets` file.
+#[must_use]
+pub fn compound_presets(nodes: &[Node], unknown: &mut Unknowns) -> Vec<NamedPreset> {
+    let mut out = Vec::new();
+    let mut submenu: Option<String> = None;
+    for n in nodes {
+        if n.key().eq_ignore_ascii_case("submenu") {
+            submenu = n.arg(0).map(str::to_owned);
+            continue;
+        }
+        if n.block.is_some() {
+            let mut p = Preset::default();
+            preset_into(n.children(), &mut p, unknown);
+            out.push(NamedPreset {
+                submenu: submenu.clone(),
+                name: n.key().to_owned(),
+                preset: p,
+            });
+        }
+    }
+    out
+}
+
+/// Reads all named mixer presets in a `mixpresetconf` file.
+#[must_use]
+pub fn mix_presets(nodes: &[Node], unknown: &mut Unknowns) -> Vec<MixPreset> {
+    let mut out = Vec::new();
+    let mut submenu: Option<String> = None;
+    for n in nodes {
+        if n.key().eq_ignore_ascii_case("submenu") {
+            submenu = n.arg(0).map(str::to_owned);
+            continue;
+        }
+        if n.block.is_some() {
+            out.push(MixPreset {
+                submenu: submenu.clone(),
+                name: n.key().to_owned(),
+                mixer: mixer(n, unknown),
+            });
+        }
+    }
+    out
+}
+
+/// Overlays a mixer preset onto `preset.mixer`, replacing channels/busses/outputs
+/// that share a name or index and appending any new ones.
+pub fn apply_mix_preset(preset: &mut Preset, mix: &Mixer) {
+    for ch in &mix.channels {
+        if let Some(dst) = preset
+            .mixer
+            .channels
+            .iter_mut()
+            .find(|c| c.name.eq_ignore_ascii_case(&ch.name))
+        {
+            *dst = ch.clone();
+        } else {
+            preset.mixer.channels.push(ch.clone());
+        }
+    }
+    for (idx, ch) in &mix.busses {
+        if let Some((_, dst)) = preset.mixer.busses.iter_mut().find(|(i, _)| i == idx) {
+            *dst = ch.clone();
+        } else {
+            preset.mixer.busses.push((*idx, ch.clone()));
+        }
+    }
+    for (idx, ch) in &mix.outputs {
+        if let Some((_, dst)) = preset.mixer.outputs.iter_mut().find(|(i, _)| i == idx) {
+            *dst = ch.clone();
+        } else {
+            preset.mixer.outputs.push((*idx, ch.clone()));
+        }
+    }
 }
 
 fn preset_into(nodes: &[Node], p: &mut Preset, unknown: &mut Unknowns) {
@@ -983,7 +1344,8 @@ fn preset_into(nodes: &[Node], p: &mut Preset, unknown: &mut Unknowns) {
             }
             "laylims" => p.laylims = laylims(n),
             "drums" => kit_drums(n.children(), &mut p.kit, "preset.drums", unknown),
-            "pads" | "padsound" => {
+            "pads" | "padsound" | "padcontrol" | "padvol" | "padpitch" | "padpoly"
+            | "padsoftvel" => {
                 for pad in n.children() {
                     let name = pad.arg(0).unwrap_or_default().to_owned();
                     let mut laws = PadLaws::default();
@@ -1025,9 +1387,19 @@ fn preset_into(nodes: &[Node], p: &mut Preset, unknown: &mut Unknowns) {
                     })
                     .collect();
             }
+            "midinode" => p.midinodes.extend(midinode(n, unknown)),
             "mixer" => p.mixer = mixer(n, unknown),
             "instbox" => p.boxes.push(inst_box(n, unknown)),
+            "xpads" => p.boxes.extend(xpads(n, unknown)),
             "bleed" => p.bleed = bleed(n, unknown),
+            "HatsSplash" | "hatssplash" => {
+                let on = n.num(0).is_none_or(|v| v != 0.0);
+                let sens = n.num(1).unwrap_or(0.5);
+                p.hats_splash = Some((on, sens));
+            }
+            "HatsPedalMode" | "hatspedalmode" => {
+                p.hats_pedal_mode = n.arg(0).map(str::to_owned);
+            }
             k if PRESET_COSMETIC.contains(&k) => {}
             _ => unknown.add("preset", n),
         }
@@ -1064,48 +1436,245 @@ fn laylims(n: &Node) -> Vec<(String, Vec<i32>)> {
         .collect()
 }
 
+fn mastermics(n: &Node) -> Vec<MicMapEntry> {
+    let mut out = Vec::new();
+    for c in n.children() {
+        if matches!(c.key(), "nrmaster" | "close") {
+            continue;
+        }
+        let Some(label) = c.arg(0) else {
+            continue;
+        };
+        let stereo = c.num(1).is_some_and(|v| v != 0.0);
+        let index = c.num(2).map_or(-1, |v| v as i32);
+        out.push(MicMapEntry {
+            mic: c.key().to_owned(),
+            label: label.to_owned(),
+            stereo,
+            index,
+        });
+    }
+    out
+}
+
+fn micmap(n: &Node) -> Vec<MicMapping> {
+    let mut out = Vec::new();
+    for c in n.children() {
+        if matches!(c.key(), "nrmaster" | "close") {
+            continue;
+        }
+        // SD3 `micmap`: `"PercM-2" "Shaker" 0 10` (label, stereo, master_index)
+        // SD2 `micass`: `"Kick" "Kick"` (target_mic_name)
+        if let Some(idx) = c.num(2) {
+            out.push(MicMapping {
+                source: c.key().to_owned(),
+                target_name: None,
+                target_index: Some(idx as i32),
+                stereo: c.num(1).is_some_and(|v| v != 0.0),
+            });
+        } else if let Some(target) = c.arg(0) {
+            out.push(MicMapping {
+                source: c.key().to_owned(),
+                target_name: Some(target.to_owned()),
+                target_index: None,
+                stereo: false,
+            });
+        }
+    }
+    out
+}
+
+fn parse_xpad(c: &Node, b: &mut InstBox, unknown: &mut Unknowns) {
+    if let Some(idx) = c.num(0) {
+        b.xpad_index = Some(idx as u32);
+    }
+    if let Some(lib) = c.arg(1) {
+        b.soundlib = Some(lib.to_owned());
+    }
+    for x in c.children() {
+        match x.key() {
+            "pos" => b.position = x.arg(0).unwrap_or_default().to_owned(),
+            "laylims" => b.laylims = laylims(x),
+            "mastermics" => b.mastermics = mastermics(x),
+            "micmap" => b.micmap = micmap(x),
+            "drum" => {
+                b.drum = x
+                    .arg(0)
+                    .map(|d| (d.to_owned(), x.arg(1).unwrap_or_default().to_owned()));
+            }
+            "drums" => {
+                let mut kit = KitDef::default();
+                kit_drums(x.children(), &mut kit, "preset.xpad.drums", unknown);
+                if let Some((pos, code)) = kit.drums.into_iter().next() {
+                    if b.position.is_empty() {
+                        b.position = pos;
+                    }
+                    let tool = kit.sticks.or(kit.kicktool).unwrap_or_default();
+                    b.drum = Some((code, tool));
+                }
+            }
+            "pads" => parse_box_pads(x, b, unknown),
+            "alias" => parse_box_alias(x, b),
+            "coor" | "xmics" | "xmode" => {}
+            _ => unknown.add("preset.instbox.xpad", x),
+        }
+    }
+}
+
+fn parse_box_pads(n: &Node, b: &mut InstBox, unknown: &mut Unknowns) {
+    for item in n.children() {
+        match item.key() {
+            "alias" => parse_box_alias(item, b),
+            "pad" => {
+                let name = item.arg(0).unwrap_or_default().to_owned();
+                let mut laws = PadLaws::default();
+                laws.apply(
+                    item.children(),
+                    &format!("preset.instbox.pad {name}"),
+                    unknown,
+                );
+                match b.pads.iter_mut().find(|(n, _)| *n == name) {
+                    Some((_, base)) => overlay(base, &laws),
+                    None => b.pads.push((name, laws)),
+                }
+            }
+            _ => unknown.add("preset.instbox.pads", item),
+        }
+    }
+}
+
+fn parse_box_alias(c: &Node, b: &mut InstBox) {
+    if let Some(pad) = c.arg(0) {
+        let notes = c.args().iter().skip(1).filter_map(|a| a.text.parse().ok());
+        b.aliases.push((pad.to_owned(), notes.collect()));
+    }
+}
+
+fn parse_stack_link(c: &Node) -> Option<StackLink> {
+    let id = c.num(0)? as u32;
+    let host_xpad = c.num(1)? as u32;
+    let host_pad = c.arg(2)?.to_owned();
+    let target_xpad = c.num(3)? as u32;
+    let target_pad = c.arg(4)?.to_owned();
+    Some(StackLink {
+        id,
+        host_xpad,
+        host_pad,
+        target_xpad,
+        target_pad,
+    })
+}
+
 fn inst_box(n: &Node, unknown: &mut Unknowns) -> InstBox {
     let mut b = InstBox::default();
     for c in n.children() {
         match c.key() {
-            "xpad" => {
-                for x in c.children() {
-                    match x.key() {
-                        "pos" => b.position = x.arg(0).unwrap_or_default().to_owned(),
-                        "laylims" => b.laylims = laylims(x),
-                        "mastermics" | "micmap" => {}
-                        _ => unknown.add("preset.instbox.xpad", x),
-                    }
-                }
-            }
+            "xpad" => parse_xpad(c, &mut b, unknown),
             "drum" => {
                 b.drum = c
                     .arg(0)
-                    .zip(c.arg(1))
-                    .map(|(d, t)| (d.to_owned(), t.to_owned()))
+                    .map(|d| (d.to_owned(), c.arg(1).unwrap_or_default().to_owned()));
             }
-            "pads" => {
-                for pad in c.children() {
-                    let name = pad.arg(0).unwrap_or_default().to_owned();
-                    let mut laws = PadLaws::default();
-                    laws.apply(
-                        pad.children(),
-                        &format!("preset.instbox.pad {name}"),
-                        unknown,
-                    );
-                    b.pads.push((name, laws));
+            "pads" => parse_box_pads(c, &mut b, unknown),
+            "alias" => parse_box_alias(c, &mut b),
+            "stack" | "stacku" | "istack" => {
+                if let Some(link) = parse_stack_link(c) {
+                    b.stacks.push(link);
                 }
             }
-            "alias" => {
-                if let Some(pad) = c.arg(0) {
-                    let notes = c.args().iter().skip(1).filter_map(|a| a.text.parse().ok());
-                    b.aliases.push((pad.to_owned(), notes.collect()));
-                }
-            }
+            "xboxdesc" | "stackdesc" | "stacksedited" => {}
             _ => unknown.add("preset.instbox", c),
         }
     }
     b
+}
+
+fn xpads(n: &Node, unknown: &mut Unknowns) -> Vec<InstBox> {
+    let mut micass: Vec<(String, Vec<MicMapping>)> = Vec::new();
+    let mut boxes = Vec::new();
+    for c in n.children() {
+        match c.key() {
+            "micass" => {
+                if let Some(lib) = c.arg(0) {
+                    micass.push((lib.to_owned(), micmap(c)));
+                }
+            }
+            "xpad" => {
+                let mut b = InstBox::default();
+                parse_xpad(c, &mut b, unknown);
+                if b.micmap.is_empty()
+                    && let Some(lib) = &b.soundlib
+                    && let Some((_, map)) = micass.iter().find(|(l, _)| l.eq_ignore_ascii_case(lib))
+                {
+                    b.micmap.clone_from(map);
+                }
+                boxes.push(b);
+            }
+            "xmics" | "xmode" => {}
+            _ => unknown.add("preset.xpads", c),
+        }
+    }
+    boxes
+}
+
+fn midinode(n: &Node, unknown: &mut Unknowns) -> Vec<MidiNode> {
+    let mut nodes: Vec<MidiNode> = Vec::new();
+    for c in n.children() {
+        match c.key() {
+            "node" => {
+                let Some(name) = c.arg(0) else {
+                    continue;
+                };
+                let mut targets = Vec::new();
+                for t in c.children() {
+                    let (xpad, internal) = match t.key() {
+                        "n" => (None, t.num(0).map(|v| v as u16)),
+                        "x" if t.arg(1) == Some("n") => {
+                            (t.num(0).map(|v| v as u32), t.num(2).map(|v| v as u16))
+                        }
+                        _ => {
+                            unknown.add("preset.midinode.node", t);
+                            continue;
+                        }
+                    };
+                    let Some(internal) = internal else {
+                        continue;
+                    };
+                    let (vel_lo, vel_hi) = t
+                        .child("vels")
+                        .and_then(|v| Some((v.num(0)? as u8, v.num(1)? as u8)))
+                        .unwrap_or((0, 127));
+                    targets.push(MidiNodeTarget {
+                        xpad,
+                        internal,
+                        vel_lo,
+                        vel_hi,
+                    });
+                }
+                nodes.push(MidiNode {
+                    name: name.to_owned(),
+                    targets,
+                    triggers: Vec::new(),
+                });
+            }
+            "m" => {
+                let Some(name) = c.arg(0) else {
+                    continue;
+                };
+                let Some(note) = c.num(1).and_then(|v| u8::try_from(v as u32).ok()) else {
+                    continue;
+                };
+                if note < 128
+                    && let Some(node) = nodes.iter_mut().find(|mn| mn.name == name)
+                    && !node.triggers.contains(&note)
+                {
+                    node.triggers.push(note);
+                }
+            }
+            _ => unknown.add("preset.midinode", c),
+        }
+    }
+    nodes
 }
 
 fn mixer(n: &Node, unknown: &mut Unknowns) -> Mixer {
@@ -1124,7 +1693,6 @@ fn mixer(n: &Node, unknown: &mut Unknowns) -> Mixer {
     m
 }
 
-const CHANNEL_KEPT: &[&str] = &["sidechain"];
 /// Channel labels and layout: no effect on sound.
 const CHANNEL_COSMETIC: &[&str] = &["guiix", "hidden", "presetname", "username"];
 
@@ -1136,10 +1704,13 @@ fn channel(n: &Node, unknown: &mut Unknowns) -> Channel {
         phasereverse: false,
         mute: false,
         solo: false,
+        soloout: false,
         nobleed: false,
         leakvol: 1.0,
         xtrafade: 0.0,
         route: None,
+        track: None,
+        sidechain: None,
         effects: Vec::new(),
         sends: Vec::new(),
         other: Vec::new(),
@@ -1152,13 +1723,15 @@ fn channel(n: &Node, unknown: &mut Unknowns) -> Channel {
             "phasereverse" => ch.phasereverse = on(),
             "mute" => ch.mute = on(),
             "solo" => ch.solo = on(),
+            "soloout" => ch.soloout = c.num(0).is_none_or(|v| v != 0.0),
             "nobleed" => ch.nobleed = on(),
             "leakvol" => ch.leakvol = c.num(0).unwrap_or(1.0),
             "xtrafade" => ch.xtrafade = c.num(0).unwrap_or(0.0),
-            "route" | "track" => ch.route = route(c).or(ch.route),
+            "route" => ch.route = route(c).or(ch.route),
+            "track" => ch.track = c.num(0).map(|v| v as i32).or(ch.track),
+            "sidechain" => ch.sidechain = c.arg(0).map(str::to_owned),
             "send" if c.block.is_some() => ch.sends.extend(send(c)),
             "effect" if c.block.is_some() => ch.effects.push(effect_slot(c)),
-            k if CHANNEL_KEPT.contains(&k) => ch.other.push(c.clone()),
             k if CHANNEL_COSMETIC.contains(&k) => {}
             _ => unknown.add("preset.mixer channel", c),
         }
@@ -1171,6 +1744,7 @@ fn effect_slot(n: &Node) -> EffectSlot {
         slot: n.num(0).map_or(0, |v| v as u32),
         id: 0,
         active: true,
+        sidechain: None,
         params: Vec::new(),
         other: Vec::new(),
     };
@@ -1178,6 +1752,7 @@ fn effect_slot(n: &Node) -> EffectSlot {
         match (c.key(), c.key().parse::<u32>()) {
             ("effect", _) => e.id = c.num(0).map_or(0, |v| v as u32),
             ("active", _) => e.active = c.num(0).is_none_or(|v| v != 0.0),
+            ("sidechain", _) => e.sidechain = c.arg(0).map(str::to_owned),
             (_, Ok(i)) => e.params.extend(c.num(0).map(|v| (i, v))),
             _ => e.other.push(c.clone()),
         }

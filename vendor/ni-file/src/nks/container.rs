@@ -1,6 +1,6 @@
 use std::io::{Cursor, Read, SeekFrom};
 
-use flate2::read::ZlibDecoder;
+use flate2::read::{DeflateDecoder, ZlibDecoder};
 
 use crate::{
     kontakt::{
@@ -21,19 +21,74 @@ pub struct NKSContainer {
     pub meta_info: Option<BPatchMetaInfoHeader>,
 }
 
+/// Full parsed NKS container retaining wire endianness and any trailing monolith bytes.
+#[derive(Debug)]
+pub struct NKSReadResult {
+    pub container: NKSContainer,
+    pub big_endian: bool,
+    pub trailing_data: Vec<u8>,
+}
+
+impl NKSReadResult {
+    /// Whether the header marks this container as a monolith with embedded samples.
+    pub fn is_monolith(&self) -> bool {
+        self.container.is_monolith()
+    }
+
+    /// If trailing monolith bytes contain an NKX/NKR directory (`0x5e70ac54`) or
+    /// `NKSArchive` (`0x4916e63c`), index and return it.
+    pub fn monolith_archive(&self) -> Option<crate::nkr::Archive> {
+        if self.trailing_data.len() < 22 {
+            return None;
+        }
+        let start = if matches!(
+            u32::from_le_bytes(self.trailing_data[..4].try_into().ok()?),
+            0x5e70ac54 | 0x4916e63c | 0x3ce61649
+        ) {
+            0
+        } else {
+            self.trailing_data
+                .windows(4)
+                .position(|w| w == 0x5e70ac54u32.to_le_bytes())?
+        };
+        crate::nkr::Archive::read(Cursor::new(&self.trailing_data[start..])).ok()
+    }
+}
+
 impl NKSContainer {
-    pub fn read<R: ReadBytesExt>(mut reader: R) -> Result<Self, NKSError> {
+    /// Whether the header marks this container as a monolith with embedded samples.
+    pub fn is_monolith(&self) -> bool {
+        match &self.header {
+            BPatchHeader::BPatchHeaderV1(_) => false,
+            BPatchHeader::BPatchHeaderV2(h) => h.is_monolith,
+            BPatchHeader::BPatchHeaderV42(h) => h.is_monolith,
+        }
+    }
+
+    pub fn read<R: ReadBytesExt>(reader: R) -> Result<Self, NKSError> {
+        Self::read_full(reader).map(|full| full.container)
+    }
+
+    /// Read an NKS container (LE or BE Mac, standalone or legacy monolith) and also
+    /// return its detected endianness and any trailing monolith/footer bytes.
+    pub fn read_full<R: ReadBytesExt>(mut reader: R) -> Result<NKSReadResult, NKSError> {
         let magic = reader.read_u32_le()?;
 
-        // NOTE: 0xab85ef01 is also valid
-        match magic {
-            0xB36EE55E | 0x7FA89012 | 0xA4D6E55A | 0x10874353 => {}
+        let big_endian = match magic {
+            // Little-Endian NKS magics (x86 Windows / Intel Mac)
+            0xB36EE55E | 0x7FA89012 | 0xA4D6E55A | 0x10874353 | 0xAB85EF01 | 0x74B5A69B => false,
+            // Big-Endian NKS magics (PowerPC Mac)
+            0x5EE56EB3 | 0x1290A87F | 0x5AE5D6A4 | 0x53438710 | 0x01EF85AB | 0x9BA6B574 => true,
             _ => return Err(NKSError::InvalidMagicNumber(magic)),
         };
 
         // For BPatchHeaderV1, this field is zlib_start
-        let compressed_length = reader.read_u32_le()? as usize;
-        let header = BPatchHeader::read_le(&mut reader)?;
+        let compressed_length = if big_endian {
+            reader.read_u32_be()? as usize
+        } else {
+            reader.read_u32_le()? as usize
+        };
+        let header = BPatchHeader::read_with_endian(&mut reader, big_endian)?;
         let version = match &header {
             BPatchHeader::BPatchHeaderV1(_) => "v1",
             BPatchHeader::BPatchHeaderV2(_) => "v2",
@@ -46,22 +101,17 @@ impl NKSContainer {
             "declared length"
         };
 
-        let compressed_data = (|| -> Result<Vec<u8>, NKSError> { Ok(match header {
-            BPatchHeader::BPatchHeaderV1(_) => {
-                // V1 stores the compressed stream's absolute start, not size.
-                if compressed_length < at as usize {
-                    return Err(NKSError::Decompression("Invalid V1 zlib offset".into()));
+        let compressed_data = (|| -> Result<Vec<u8>, NKSError> {
+            Ok(match header {
+                BPatchHeader::BPatchHeaderV1(_) => {
+                    // V1 stores the compressed stream's absolute start, not size.
+                    if compressed_length < at as usize {
+                        return Err(NKSError::Decompression("Invalid V1 zlib offset".into()));
+                    }
+                    reader.seek(SeekFrom::Start(compressed_length as u64))?;
+                    reader.read_all()?
                 }
-                reader.seek(SeekFrom::Start(compressed_length as u64))?;
-                reader.read_all()?
-            },
-            BPatchHeader::BPatchHeaderV2(ref h) => match h.is_monolith {
-                true => {
-                    return Err(NKSError::Decompression(
-                        "Legacy NKS monoliths are unsupported".into(),
-                    ))
-                }
-                false => {
+                BPatchHeader::BPatchHeaderV2(_) => {
                     if compressed_length == 0 {
                         let mut buf = Vec::new();
                         reader.read_to_end(&mut buf)?;
@@ -70,45 +120,36 @@ impl NKSContainer {
                         reader.read_bytes(compressed_length)?
                     }
                 }
-            },
-            BPatchHeader::BPatchHeaderV42(ref h) => match h.is_monolith {
-                true => {
-                    return Err(NKSError::Decompression(
-                        "Legacy NKS monoliths are unsupported".into(),
-                    ))
-                }
-                false => reader.read_bytes(compressed_length)?,
-            },
-        }) })().map_err(|e| NKSError::context(format!("NKS {version} compressed body at offset {at}, {size_field} {compressed_length}"), e))?;
+                BPatchHeader::BPatchHeaderV42(_) => reader.read_bytes(compressed_length)?,
+            })
+        })()
+        .map_err(|e| {
+            NKSError::context(
+                format!("NKS {version} compressed body at offset {at}, {size_field} {compressed_length}"),
+                e,
+            )
+        })?;
 
-        // std::fs::write("compressed", &compressed_data)?;
-
-        let footer_raw = reader.read_all()?;
+        let trailing_data = reader.read_all()?;
+        // Treat the v4.2 metadata footer as best-effort optional: legacy monoliths
+        // and stripped/older v4.2 patches may omit or replace the metadata footer.
         let meta_info = match header {
-            BPatchHeader::BPatchHeaderV1(_) => None,
-            BPatchHeader::BPatchHeaderV2(_) => None,
-            BPatchHeader::BPatchHeaderV42(_) => Some(
-                BPatchMetaInfoHeader::read(&mut Cursor::new(&footer_raw)).map_err(|e| {
-                    NKSError::context(
-                        format!(
-                            "NKS {version} footer at offset {}, available {} bytes",
-                            at + compressed_data.len() as u64,
-                            footer_raw.len()
-                        ),
-                        e,
-                    )
-                })?,
-            ),
+            BPatchHeader::BPatchHeaderV1(_) | BPatchHeader::BPatchHeaderV2(_) => None,
+            BPatchHeader::BPatchHeaderV42(_) if trailing_data.is_empty() => None,
+            BPatchHeader::BPatchHeaderV42(_) => {
+                BPatchMetaInfoHeader::read_with_endian(&mut Cursor::new(&trailing_data), big_endian)
+                    .ok()
+            }
         };
 
-        // let meta_info = None;
-
-        // std::fs::write("compressed", &reader.read_all()?)?;
-
-        Ok(Self {
-            header,
-            compressed_data,
-            meta_info,
+        Ok(NKSReadResult {
+            container: Self {
+                header,
+                compressed_data,
+                meta_info,
+            },
+            big_endian,
+            trailing_data,
         })
     }
 
@@ -122,21 +163,58 @@ impl NKSContainer {
         if self.compressed_data.is_empty() {
             return Err(Error::Static("No compressed preset data"));
         }
-        let reader = Cursor::new(&self.compressed_data);
 
         Ok(match &self.header {
             BPatchHeader::BPatchHeaderV1(_) | BPatchHeader::BPatchHeaderV2(_) => {
-                // zlib compression
-                let decoder = ZlibDecoder::new(reader);
-                let mut decompressed_data = Vec::new();
-                decoder
-                    .take((limit as u64).saturating_add(1))
-                    .read_to_end(&mut decompressed_data)?;
-                if decompressed_data.len() > limit {
-                    return Err(Error::Static("Expanded NKS preset exceeds decode limit"));
+                // Plaintext uncompressed XML fallback (seen in some early Kontakt 1 patches).
+                let trimmed = self
+                    .compressed_data
+                    .iter()
+                    .copied()
+                    .skip_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                    .next();
+                if trimmed == Some(b'<') {
+                    if self.compressed_data.len() > limit {
+                        return Err(Error::Static("Expanded NKS preset exceeds decode limit"));
+                    }
+                    return Ok(self.compressed_data.clone());
                 }
 
-                decompressed_data
+                // Standard zlib framing first; fall back to raw deflate (no zlib header).
+                let zlib_attempt = || -> Result<Vec<u8>, Error> {
+                    let decoder = ZlibDecoder::new(Cursor::new(&self.compressed_data));
+                    let mut out = Vec::new();
+                    decoder
+                        .take((limit as u64).saturating_add(1))
+                        .read_to_end(&mut out)?;
+                    if out.len() > limit {
+                        return Err(Error::Static("Expanded NKS preset exceeds decode limit"));
+                    }
+                    Ok(out)
+                };
+
+                match zlib_attempt() {
+                    Ok(data) => data,
+                    Err(zlib_err) => {
+                        let decoder = DeflateDecoder::new(Cursor::new(&self.compressed_data));
+                        let mut out = Vec::new();
+                        if decoder
+                            .take((limit as u64).saturating_add(1))
+                            .read_to_end(&mut out)
+                            .is_ok()
+                            && !out.is_empty()
+                        {
+                            if out.len() > limit {
+                                return Err(Error::Static(
+                                    "Expanded NKS preset exceeds decode limit",
+                                ));
+                            }
+                            out
+                        } else {
+                            return Err(zlib_err);
+                        }
+                    }
+                }
             }
             BPatchHeader::BPatchHeaderV42(ref h) => {
                 // fastlz decompression
@@ -227,5 +305,237 @@ mod tests {
         dbg!(nks.meta_info);
         // let _preset = nks.preset().unwrap();
         Ok(())
+    }
+
+    fn zlib_compress(data: &[u8]) -> Vec<u8> {
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::Write;
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn deflate_compress(data: &[u8]) -> Vec<u8> {
+        use flate2::{write::DeflateEncoder, Compression};
+        use std::io::Write;
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn fastlz_compress_bytes(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; data.len() + data.len() / 16 + 128];
+        let slice = fastlz::compress(data, &mut out).unwrap();
+        slice.to_vec()
+    }
+
+    fn build_v2_nks(big_endian: bool, is_monolith: bool, body: &[u8], tail: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let magic: u32 = if big_endian { 0x1290A87F } else { 0x7FA89012 };
+        buf.extend_from_slice(&magic.to_le_bytes());
+        let u32_bytes = |v: u32| {
+            if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let u16_bytes = |v: u16| {
+            if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+
+        buf.extend_from_slice(&u32_bytes(body.len() as u32));
+        buf.extend_from_slice(&u16_bytes(260)); // header_version in 256..=271 -> V2
+
+        // 160-byte BPatchHeaderV2 body
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(&u32_bytes(0x3E012A72)); // header_magic
+        hdr.extend_from_slice(&u16_bytes(1)); // PatchType::NKI
+        if big_endian {
+            hdr.extend_from_slice(&[3, 5, 0, 2]); // 3.5.0.2
+            hdr.extend_from_slice(b"Kon3");
+        } else {
+            hdr.extend_from_slice(&[2, 0, 5, 3]); // 3.5.0.2
+            hdr.extend_from_slice(b"3noK");
+        }
+        hdr.extend_from_slice(&u32_bytes(1_200_000_000)); // created_at
+        hdr.extend_from_slice(&u32_bytes(0)); // u_a
+        hdr.extend_from_slice(&u16_bytes(12)); // zones
+        hdr.extend_from_slice(&u16_bytes(2)); // groups
+        hdr.extend_from_slice(&u16_bytes(1)); // instruments
+        hdr.extend_from_slice(&u32_bytes(4096)); // pcm_data_len
+        hdr.extend_from_slice(&u32_bytes(u32::from(is_monolith)));
+        if big_endian {
+            hdr.extend_from_slice(&[2, 0, 0, 0]);
+        } else {
+            hdr.extend_from_slice(&[0, 0, 0, 2]);
+        }
+        hdr.extend_from_slice(&u32_bytes(0)); // u_c
+        hdr.extend_from_slice(&u32_bytes(0)); // cat_icon_idx
+        hdr.extend_from_slice(b"Derpcat\0"); // 8-byte author
+        hdr.extend_from_slice(&[0, 0, 0]); // cat1..3
+        hdr.extend_from_slice(&[0u8; 85]); // url
+        hdr.extend_from_slice(&u32_bytes(0)); // u_b
+        hdr.extend_from_slice(&u32_bytes(0)); // patch_level
+        hdr.extend_from_slice(&u32_bytes(42)); // svn_revision
+        hdr.extend_from_slice(&u32_bytes(0)); // unknown_offset (4 trailing header bytes)
+        assert_eq!(hdr.len(), 160);
+
+        buf.extend_from_slice(&hdr);
+        buf.extend_from_slice(body);
+        buf.extend_from_slice(tail);
+        buf
+    }
+
+    fn build_v42_nks(
+        big_endian: bool,
+        is_monolith: bool,
+        decompressed: &[u8],
+        tail: &[u8],
+    ) -> Vec<u8> {
+        let body = fastlz_compress_bytes(decompressed);
+        let mut buf = Vec::new();
+        let magic: u32 = if big_endian { 0x1290A87F } else { 0x7FA89012 };
+        buf.extend_from_slice(&magic.to_le_bytes());
+        let u32_bytes = |v: u32| {
+            if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let u16_bytes = |v: u16| {
+            if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+
+        buf.extend_from_slice(&u32_bytes(body.len() as u32));
+        buf.extend_from_slice(&u16_bytes(272)); // > 271 -> V42
+
+        // 212-byte BPatchHeaderV42 body
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(&u32_bytes(0xEA37631A));
+        hdr.extend_from_slice(&u16_bytes(1)); // NKI
+        if big_endian {
+            hdr.extend_from_slice(&[4, 2, 4, 0]);
+            hdr.extend_from_slice(b"Kon4");
+        } else {
+            hdr.extend_from_slice(&[0, 4, 2, 4]);
+            hdr.extend_from_slice(b"4noK");
+        }
+        hdr.extend_from_slice(&u32_bytes(1_300_000_000));
+        hdr.extend_from_slice(&u32_bytes(0)); // u_a
+        hdr.extend_from_slice(&u16_bytes(4)); // zones
+        hdr.extend_from_slice(&u16_bytes(1)); // groups
+        hdr.extend_from_slice(&u16_bytes(1)); // instruments
+        hdr.extend_from_slice(&u32_bytes(0)); // pcm_data_len
+        hdr.extend_from_slice(&u32_bytes(u32::from(is_monolith)));
+        if big_endian {
+            hdr.extend_from_slice(&[4, 2, 0, 0]);
+        } else {
+            hdr.extend_from_slice(&[0, 0, 2, 4]);
+        }
+        hdr.extend_from_slice(&u32_bytes(0)); // u_c
+        hdr.extend_from_slice(&u32_bytes(0)); // cat_icon_idx
+        hdr.extend_from_slice(b"NI Test\0"); // 8-byte author
+        hdr.extend_from_slice(&[0, 0, 0]);
+        hdr.extend_from_slice(&[0u8; 85]); // url
+        hdr.extend_from_slice(&u32_bytes(0)); // u_b
+        hdr.extend_from_slice(&u32_bytes(0)); // flags
+        hdr.extend_from_slice(&[0u8; 16]); // md5
+        hdr.extend_from_slice(&u32_bytes(5316)); // svn
+        hdr.extend_from_slice(&u32_bytes(0)); // crc32_fast
+        hdr.extend_from_slice(&u32_bytes(decompressed.len() as u32));
+        hdr.extend_from_slice(&[0u8; 32]); // padding
+        assert_eq!(hdr.len(), 212);
+
+        buf.extend_from_slice(&hdr);
+        buf.extend_from_slice(&body);
+        buf.extend_from_slice(tail);
+        buf
+    }
+
+    #[test]
+    fn big_endian_mac_nks_v1_v2_and_v42_decode_cleanly() {
+        // Big-Endian NKS v1 (0x5EE56EB3) with raw deflate XML.
+        let xml = b"<Program name=\"MacLead\"><Groups><Group name=\"G1\"/></Groups></Program>";
+        let raw_deflate = deflate_compress(xml);
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(&0x5EE56EB3u32.to_le_bytes()); // BE magic on disk
+        v1.extend_from_slice(&36u32.to_be_bytes()); // zlib_start = 36
+        v1.extend_from_slice(&80u16.to_be_bytes()); // header_version < 256 -> V1
+        v1.extend_from_slice(&2u16.to_be_bytes()); // u_version
+        v1.extend_from_slice(&0u32.to_be_bytes());
+        v1.extend_from_slice(&0u32.to_be_bytes());
+        v1.extend_from_slice(&1u32.to_be_bytes());
+        v1.extend_from_slice(&1_100_000_000u32.to_be_bytes()); // timestamp
+        v1.extend_from_slice(&512u32.to_be_bytes()); // samples_size
+        v1.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(v1.len(), 36);
+        v1.extend_from_slice(&raw_deflate);
+
+        let parsed_v1 = NKSContainer::read_full(Cursor::new(&v1)).unwrap();
+        assert!(parsed_v1.big_endian);
+        assert!(matches!(
+            parsed_v1.container.header,
+            BPatchHeader::BPatchHeaderV1(_)
+        ));
+        assert_eq!(parsed_v1.container.decompressed_preset().unwrap(), xml);
+
+        // Big-Endian NKS v2 (0x1290A87F) with zlib XML.
+        let k2_xml = b"<K2_Program name=\"PowerPC Piano\"></K2_Program>";
+        let v2_bytes = build_v2_nks(true, false, &zlib_compress(k2_xml), &[]);
+        let parsed_v2 = NKSContainer::read_full(Cursor::new(&v2_bytes)).unwrap();
+        assert!(parsed_v2.big_endian);
+        match &parsed_v2.container.header {
+            BPatchHeader::BPatchHeaderV2(h) => {
+                assert_eq!(h.app_signature, "Kon3");
+                assert_eq!(h.patch_version.to_string(), "3.5.0.2");
+                assert_eq!(h.number_of_zones, 12);
+            }
+            other => panic!("expected V2 header, got {other:?}"),
+        }
+        assert_eq!(parsed_v2.container.decompressed_preset().unwrap(), k2_xml);
+
+        // Big-Endian NKS v4.2 without optional BPatchMetaInfoHeader footer.
+        let payload = vec![0x42u8; 256];
+        let v42_bytes = build_v42_nks(true, false, &payload, &[]);
+        let parsed_v42 = NKSContainer::read_full(Cursor::new(&v42_bytes)).unwrap();
+        assert!(parsed_v42.big_endian);
+        assert!(parsed_v42.container.meta_info.is_none());
+        match &parsed_v42.container.header {
+            BPatchHeader::BPatchHeaderV42(h) => {
+                assert_eq!(h.app_signature, "Kon4");
+                assert_eq!(h.patch_version.to_string(), "4.2.4.0");
+            }
+            other => panic!("expected V42 header, got {other:?}"),
+        }
+        assert_eq!(parsed_v42.container.decompressed_preset().unwrap(), payload);
+    }
+
+    #[test]
+    fn legacy_nks_v2_and_v42_monoliths_preserve_preset_and_trailing_data() {
+        let k2_xml = b"<K2_Program name=\"MonoPatch\"></K2_Program>";
+        let sample_tail = b"MONOLITH_SAMPLE_TAIL_BYTES";
+        let v2_mono = build_v2_nks(false, true, &zlib_compress(k2_xml), sample_tail);
+        let parsed_v2 = NKSContainer::read_full(Cursor::new(&v2_mono)).unwrap();
+        assert!(parsed_v2.is_monolith());
+        assert_eq!(parsed_v2.container.decompressed_preset().unwrap(), k2_xml);
+        assert_eq!(parsed_v2.trailing_data, sample_tail);
+
+        let payload = vec![0x11u8; 256];
+        let v42_mono = build_v42_nks(false, true, &payload, sample_tail);
+        let parsed_v42 = NKSContainer::read_full(Cursor::new(&v42_mono)).unwrap();
+        assert!(parsed_v42.is_monolith());
+        assert!(parsed_v42.container.meta_info.is_none());
+        assert_eq!(parsed_v42.container.decompressed_preset().unwrap(), payload);
+        assert_eq!(parsed_v42.trailing_data, sample_tail);
     }
 }

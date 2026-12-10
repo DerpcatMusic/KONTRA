@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use kontra_host::state::{Saved, SavedPart};
 use kontra_ui_model::Kind;
-use moose::morf::morf::prelude::{Buttons, Input, Point, PointerInput, Size as ViewSize};
+use morf::{Buttons, Input, PointerInput, Size as ViewSize, Vec2};
 
 use super::*;
 use crate::Tick;
@@ -55,8 +55,8 @@ fn probe(name: &str, path: PathBuf, browser_hidden: bool) {
     settle(&params, &mut dsp);
     let (mut app, mut shown, mut mine) = (App::default(), Shown::default(), Mine::default());
     let mut ui = kontra_ui::ui();
-    let size = ViewSize::new(f64::from(SIZE.0), f64::from(SIZE.1));
-    let frame = |ui: &mut moose::morf::morf::Ui,
+    let size = ViewSize::new(SIZE.0 as f32, SIZE.1 as f32);
+    let frame = |ui: &mut morf::Ui,
                  app: &mut App,
                  shown: &mut Shown,
                  mine: &mut Mine,
@@ -100,7 +100,7 @@ fn probe(name: &str, path: PathBuf, browser_hidden: bool) {
                 sent += 1;
             }
         }
-        (t1 - t0, t2 - t1, t3 - t2, ui.layout_stats(), sent)
+        (t1 - t0, t2 - t1, t3 - t2, ui.scene().node_count, sent)
     };
     app.view.browser_hidden = browser_hidden;
     let idle = PointerInput::default();
@@ -112,9 +112,9 @@ fn probe(name: &str, path: PathBuf, browser_hidden: bool) {
         (f.tree.widgets.iter().enumerate()).find_map(|(n, w)| {
             let ranged = matches!(w.kind, Kind::Knob { .. } | Kind::Slider { .. });
             let id = kontra_ui::input::surface(0, n);
-            let s = ui.scene()?.surface(&id)?;
+            let r = ui.rect(id)?;
             (ranged && w.source_id.is_some() && f.tree.visible(kontra_ui_model::WidgetRef(n)))
-                .then(|| (n, w.name.clone(), s.frame))
+                .then(|| (n, w.name.clone(), r))
         })
     });
     let Some((n, knob, at)) = found else {
@@ -125,10 +125,10 @@ fn probe(name: &str, path: PathBuf, browser_hidden: bool) {
         .face
         .as_ref()
         .map_or(0, |f| f.tree.widgets.len());
-    let from = Point::new(at.x + at.size.width / 2., at.y + at.size.height / 2.);
-    let held = |p: Point| PointerInput {
+    let from = Vec2::new(at.x + at.w / 2., at.y + at.h / 2.);
+    let held = |p: Vec2| PointerInput {
         pos: Some(p),
-        buttons: Buttons::PRIMARY,
+        down: Buttons::PRIMARY,
         ..Default::default()
     };
     frame(
@@ -148,14 +148,14 @@ fn probe(name: &str, path: PathBuf, browser_hidden: bool) {
         if browser_hidden { "hidden" } else { "shown" }
     );
     println!(
-        " move | fill ms | view ms | frame ms | measured | arranged | sent | tick ms | echo fill | echo view | echo frame | echo measured | shown"
+        " move | fill ms | view ms | frame ms | nodes | sent | tick ms | echo fill | echo view | echo frame | echo nodes | shown"
     );
     let (mut sum_move, mut sum_echo) = (Duration::ZERO, Duration::ZERO);
     let moves = 20;
     let resolves_before = RESOLVES.load(Ordering::Relaxed);
     let built_before = kontra_ui::view::widgets_built();
     for k in 1..=moves {
-        let p = Point::new(from.x, from.y - 3. * f64::from(k));
+        let p = Vec2::new(from.x, from.y - 3. * k as f32);
         let (fill, view, ui_frame, stats, sent) =
             frame(&mut ui, &mut app, &mut shown, &mut mine, held(p));
         let shown_now = |app: &App| {
@@ -174,17 +174,14 @@ fn probe(name: &str, path: PathBuf, browser_hidden: bool) {
         sum_move += fill + view + ui_frame;
         sum_echo += efill + eview + eframe;
         println!(
-            " {k:4} | {:7.2} | {:7.2} | {:8.2} | {:8} | {:8} | {sent:4} | {:7.2} | {:9.2} | {:9.2} | {:10.2} | {:13} | {:.3}",
+            " {k:4} | {:7.2} | {:7.2} | {:8.2} | {stats:5} | {sent:4} | {:7.2} | {:9.2} | {:9.2} | {:10.2} | {estats:11} | {:.3}",
             ms(fill),
             ms(view),
             ms(ui_frame),
-            stats.measured_nodes,
-            stats.arranged_nodes,
             ms(tick),
             ms(efill),
             ms(eview),
             ms(eframe),
-            estats.measured_nodes,
             shown_now(&app),
         );
     }

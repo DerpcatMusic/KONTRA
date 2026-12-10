@@ -1,22 +1,64 @@
-//! Unified Falcon/Kontakt-grade Library Editor Mode (`PartTab::Editor`):
-//! one shared `EditorSelection` across three orthogonal pillars:
-//! - **Components**: Hierarchy tree, mapping grid, wave/loop/purge & auto-map.
-//! - **Processing**: AudioGraph / FX rack, modulation matrix, MPE curves.
-//! - **Scripting**: Multi-slot KSP / Lua / Native editor, diagnostics, profiler.
+//! Unified Kontakt Pro / UVI Falcon-grade Instrument Editor (`PartTab::Editor`).
+//!
+//! Persistent Falcon-style Structure Tree + five synchronized studio modes
+//! sharing one [`EditorSelection`]:
+//! - **Signal Flow** (default): Source/Group Mix, Group Insert FX, Amp AHDSR,
+//!   Modulation Matrix, Instrument/Bus/Send FX, and Live Script Link.
+//! - **Mapping & Wave**: Interactive Key×Velocity map, waveform/loop preview,
+//!   and complete Zone parameter inspector.
+//! - **FX & Buses**: Master & Bus mixer + expanded multi-chain DSP console.
+//! - **Modulation**: AHDSR, LFO bank, full Modulation Matrix, and MPE curve.
+//! - **Scripting**: Multi-slot live KSP / Luau / Native editor & compiler.
 
 mod components;
-mod processing;
+mod fx_chain;
+mod modulation;
 mod scripting;
+mod signal_flow;
+mod tree;
 
 use kontra_protocol::edit::{
-    EditScope, EditorEffectSlot, EditorGroup, EditorModRoute, EditorPillar, EditorScriptSlot,
-    EditorSnapshot, EditorZone,
+    EditScope, EditorEffectSlot, EditorGroup, EditorModRoute, EditorPillar, EditorRack,
+    EditorScriptSlot, EditorSnapshot, EditorZone,
 };
 use morf::prelude::*;
 
 use super::{Action, Part, View};
-use crate::kit::{button, edges, latch, rule, tab};
-use crate::theme::{HAIR, SPACE, TIGHT, hairline, secondary};
+use crate::kit::{button, edges, knob, latch, tab};
+use crate::theme::{HAIR, NOTCH, SPACE, TIGHT, hairline, ink, raised, secondary};
+
+/// Studio rotary knob with visible parameter label above and live formatted
+/// physical readout below (matching Kontakt Pro / UVI Falcon parameter cells).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn studio_knob(
+    ui: &mut Ui,
+    id: impl Into<Id>,
+    label: &str,
+    readout: &str,
+    value: &mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    default: f64,
+) -> crate::kit::Response {
+    let r = knob(ui, id, (label, readout), value, range, default);
+    let cell = col![
+        caption(label.to_owned()).fill(secondary()).lines(1),
+        r.el,
+        caption(readout.to_owned()).fill(ink()).lines(1),
+    ]
+    .gap(NOTCH)
+    .align(Align::Center)
+    .min_w(kontra_design::EDITOR_KNOB_CELL_MIN_W)
+    .pad(edges(NOTCH, TIGHT, NOTCH, TIGHT));
+    crate::kit::Response {
+        changed: r.changed,
+        el: cell,
+    }
+}
+
+/// Deterministic drag-coalescing transaction id for continuous knob/slider drags.
+pub(super) fn drag_tx_id(part: usize, kind: u64, a: usize, b: usize) -> u64 {
+    ((part as u64 + 1) << 48) | (kind << 32) | (((a as u64) & 0xFFFF) << 16) | ((b as u64) & 0xFFFF)
+}
 
 fn project_snapshot(p: &Part, part_idx: usize) -> EditorSnapshot {
     if let Some(snap) = &p.editor {
@@ -30,14 +72,11 @@ fn project_snapshot(p: &Part, part_idx: usize) -> EditorSnapshot {
             index: i,
             name: name.clone(),
             zone_count: p.zones.iter().filter(|z| z.group == i).count(),
-            muted: false,
-            solo: false,
-            volume_db: 0.0,
-            pan: 0.0,
-            tune_semitones: 0.0,
+            source_mode: "Sampler".to_owned(),
+            keytrack: 1.0,
+            speed: 1.0,
             start_rule_summary: "Always".to_owned(),
-            fired_last_note: false,
-            ram_bytes: 0,
+            ..EditorGroup::default()
         })
         .collect();
     let zones: Vec<EditorZone> = p
@@ -53,21 +92,24 @@ fn project_snapshot(p: &Part, part_idx: usize) -> EditorSnapshot {
             vel_lo: z.velocities.0,
             vel_hi: z.velocities.1,
             root: z.root,
+            volume_db: z.volume as f32,
+            pan: z.pan as f32,
+            tune_semitones: z.tune as f32,
             ..EditorZone::default()
         })
         .collect();
     let mut effects = Vec::new();
     let mut mod_routes = Vec::new();
     for (g_idx, s) in p.sounds.iter().enumerate() {
-        if g_idx == 0 {
-            for (slot, fx) in s.effects.iter().enumerate() {
-                effects.push(EditorEffectSlot {
-                    slot: u8::try_from(slot).unwrap_or(u8::MAX),
-                    kind: fx.clone(),
-                    bypassed: false,
-                    params: Vec::new(),
-                });
-            }
+        for (slot, fx) in s.effects.iter().enumerate() {
+            effects.push(EditorEffectSlot {
+                rack: EditorRack::Group(g_idx),
+                slot: u8::try_from(slot).unwrap_or(u8::MAX),
+                kind: fx.clone(),
+                empty: false,
+                bypassed: false,
+                params: Vec::new(),
+            });
         }
         for (r_idx, (src, tgt, _)) in s.mods.iter().enumerate() {
             mod_routes.push(EditorModRoute {
@@ -90,16 +132,13 @@ fn project_snapshot(p: &Part, part_idx: usize) -> EditorSnapshot {
             slot: u8::try_from(i).unwrap_or(u8::MAX),
             name: name.clone(),
             language: "Script".to_owned(),
-            bypassed: false,
-            source: String::new(),
-            diagnostics: Vec::new(),
-            cpu_us: 0.0,
+            ..EditorScriptSlot::default()
         })
         .collect();
     EditorSnapshot {
         part: u8::try_from(part_idx).unwrap_or(0),
         library_name: p.name.clone(),
-        format_tag: String::new(),
+        format_tag: "Instrument".to_owned(),
         groups,
         zones,
         effects,
@@ -109,7 +148,7 @@ fn project_snapshot(p: &Part, part_idx: usize) -> EditorSnapshot {
     }
 }
 
-/// Renders the unified Library Editor Mode for part `n`.
+/// Renders the unified Pro Instrument Editor for part `n`.
 pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<Action>) -> El {
     let snap = project_snapshot(p, n);
 
@@ -120,9 +159,11 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
 
     let mut pillars = Vec::new();
     for (pillar, label) in [
-        (EditorPillar::Components, "Components"),
-        (EditorPillar::Processing, "Processing"),
-        (EditorPillar::Scripting, "Scripting"),
+        (EditorPillar::SignalFlow, "Signal Flow"),
+        (EditorPillar::Components, "Mapping & Wave"),
+        (EditorPillar::Processing, "FX & Buses"),
+        (EditorPillar::Modulation, "Modulation"),
+        (EditorPillar::Scripting, "Scripts"),
     ] {
         let active = v.editor_selection.pillar == pillar;
         let r = tab(ui, format!("ed-{n}-pillar-{label}"), label, active);
@@ -130,6 +171,17 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
             v.editor_selection.pillar = pillar;
         }
         pillars.push(r.el);
+    }
+
+    let all_grp_r = latch(
+        ui,
+        format!("ed-{n}-edit-all-groups"),
+        "Edit All Groups",
+        "Apply group edits to all groups simultaneously",
+        v.editor_selection.edit_all_groups,
+    );
+    if all_grp_r.changed {
+        v.editor_selection.edit_all_groups = !v.editor_selection.edit_all_groups;
     }
 
     let undo_text = if snap.undo_label.is_empty() {
@@ -174,15 +226,16 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
     }
 
     let status = caption(format!(
-        "{} · {} edits · {} pinned · {:.1} MB RAM",
+        "{} · {}v · {}g · {}z · {} edits",
         if snap.format_tag.is_empty() {
-            "Library"
+            "Instrument"
         } else {
             &snap.format_tag
         },
+        snap.active_voices,
+        snap.groups.len(),
+        snap.zones.len(),
         snap.delta_count,
-        snap.override_count,
-        (snap.ram_bytes as f64) / (1024.0 * 1024.0),
     ))
     .fill(secondary())
     .lines(1)
@@ -190,6 +243,7 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
 
     let toolbar = row![
         row(pillars).gap(TIGHT).align(Align::Center),
+        all_grp_r.el,
         spacer(),
         status,
         undo_r.el,
@@ -198,18 +252,31 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
         save_r.el,
     ]
     .gap(SPACE)
+    .wrap()
     .align(Align::Center)
     .pad(edges(TIGHT, SPACE, TIGHT, SPACE))
-    .fill(Role::Raised)
-    .stroke(hairline())
-    .stroke_width(HAIR)
+    .fill(raised())
+    .stroke(hairline(), HAIR)
     .w(Len::Pct(100.));
 
-    let body_el = match v.editor_selection.pillar {
+    let tree_pane = tree::view(ui, &snap, n, &mut v.editor_selection, out);
+    let main_pane = match v.editor_selection.pillar {
+        EditorPillar::SignalFlow => {
+            signal_flow::view(ui, &mut v.menu, &snap, n, &mut v.editor_selection, out)
+        }
         EditorPillar::Components => components::view(ui, &snap, n, &mut v.editor_selection, out),
-        EditorPillar::Processing => processing::view(ui, &snap, n, &mut v.editor_selection, out),
+        EditorPillar::Processing => {
+            fx_chain::console_view(ui, &mut v.menu, &snap, n, &mut v.editor_selection, out)
+        }
+        EditorPillar::Modulation => {
+            modulation::view(ui, &mut v.menu, &snap, n, &v.editor_selection, out)
+        }
         EditorPillar::Scripting => scripting::view(ui, &snap, n, &mut v.editor_selection, out),
     };
 
-    col![toolbar, rule(), body_el].gap(SPACE).w(Len::Pct(100.))
+    let workspace = row![tree_pane, main_pane.grow(1.).min_w(0)]
+        .gap(SPACE)
+        .w(Len::Pct(100.));
+
+    col![toolbar, workspace].gap(SPACE).w(Len::Pct(100.))
 }

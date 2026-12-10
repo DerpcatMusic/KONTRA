@@ -357,6 +357,219 @@ pub fn stretch(x: &[f32], ratio: f32) -> Vec<f32> {
     out
 }
 
+/// Early/Late reflection crossover boundary (`IRC_ER_LR_BOUNDARY`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ErLrBoundary {
+    /// Automatically estimate the ER/LR boundary via energy moment [`split`].
+    #[default]
+    Auto,
+    /// Explicit normalized fraction of the IR length (`0.0..=1.0`).
+    Fraction(f32),
+    /// Explicit time offset from the start of the IR in milliseconds.
+    Ms(f32),
+}
+
+/// Resolves an [`ErLrBoundary`] into a normalized `0.0..=1.0` split fraction.
+#[must_use]
+pub fn resolve_boundary(channels: [&[f32]; 2], rate: u32, boundary: ErLrBoundary) -> f32 {
+    match boundary {
+        ErLrBoundary::Auto => split(channels, rate),
+        ErLrBoundary::Fraction(f) => f.clamp(0.0, 1.0),
+        ErLrBoundary::Ms(ms) => {
+            let len = channels[0].len().max(channels[1].len()).max(1) as f32;
+            let frames = ms.max(0.0) * 0.001 * rate.max(1) as f32;
+            (frames / len).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Filters `x` with separate early `[low_hz, high_hz]` and late `[low_hz, high_hz]`
+/// cuts across an explicit boundary fraction (`None` applies `late` globally).
+#[must_use]
+pub fn cut_with_boundary(
+    x: &[f32],
+    rate: u32,
+    early: [f32; 2],
+    late: [f32; 2],
+    boundary: Option<f32>,
+) -> Vec<f32> {
+    cut(
+        x,
+        rate,
+        &Cuts {
+            early,
+            late,
+            crossover: boundary.map(|b| b.clamp(0.0, 1.0)),
+        },
+    )
+}
+
+/// Resamples `c` by `S.Rate` factor `srate` (`0.1..=4.0`; `< 1.0` lowers rate / lengthens,
+/// `> 1.0` raises rate / shortens) using Kaiser-windowed sinc anti-aliasing. Not RT-safe.
+#[must_use]
+pub fn resample_ratio(c: &[f32], srate: f32, max: usize) -> Vec<f32> {
+    if (srate - 1.0).abs() < 1e-4 || !srate.is_finite() || srate <= 0.0 {
+        return c.iter().copied().take(max).collect();
+    }
+    const BASE: f32 = 10_000.0;
+    let from = (BASE * srate.clamp(0.1, 4.0)).round().max(100.0) as u32;
+    resample(c, from, BASE as u32, max)
+}
+
+/// Parametric IR amplitude envelope (`attack/hold/decay`, fade-in/out, optional 8-knot dB curve).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IrEnvelope {
+    /// Linear ramp-in time in milliseconds (`0.0` = instant).
+    pub attack_ms: f32,
+    /// Full-level hold plateau after attack, in milliseconds (`0.0` = none).
+    pub hold_ms: f32,
+    /// Exponential decay time to -60 dB after hold, in milliseconds (`0.0` = infinite/off).
+    pub decay_ms: f32,
+    /// Cosine fade-in window in milliseconds (`0.0` = none).
+    pub fade_in_ms: f32,
+    /// Cosine fade-out window at the end of the IR in milliseconds (`0.0` = none).
+    pub fade_out_ms: f32,
+    /// Optional 8-knot `[fraction, dB]` amplitude envelope applied after AHDSR.
+    pub knots: Option<[[f32; 2]; 8]>,
+}
+
+impl Default for IrEnvelope {
+    fn default() -> Self {
+        Self {
+            attack_ms: 0.0,
+            hold_ms: 0.0,
+            decay_ms: 0.0,
+            fade_in_ms: 0.0,
+            fade_out_ms: 0.0,
+            knots: None,
+        }
+    }
+}
+
+/// Applies [`IrEnvelope`] in place to stereo IR buffers at `rate` Hz.
+pub fn apply_envelope(channels: [&mut [f32]; 2], rate: u32, env: &IrEnvelope) {
+    let rate_f = rate.max(1) as f32;
+    let att_n = (env.attack_ms.max(0.0) * 0.001 * rate_f).round() as usize;
+    let hold_n = (env.hold_ms.max(0.0) * 0.001 * rate_f).round() as usize;
+    let decay_n = (env.decay_ms.max(0.0) * 0.001 * rate_f).max(0.0);
+    let fi_n = (env.fade_in_ms.max(0.0) * 0.001 * rate_f).round() as usize;
+    let fo_n = (env.fade_out_ms.max(0.0) * 0.001 * rate_f).round() as usize;
+    let decay_rate = if decay_n > 1.0 {
+        (-6.907_755_4_f32) / decay_n
+    } else {
+        0.0
+    };
+
+    let [c0, c1] = channels;
+    for ch in [c0 as &mut [f32], c1 as &mut [f32]] {
+        let len = ch.len();
+        for (i, sample) in ch.iter_mut().enumerate() {
+            let mut g = 1.0f32;
+            if att_n > 0 && i < att_n {
+                g *= (i as f32 + 1.0) / att_n as f32;
+            } else if decay_rate < 0.0 && i >= att_n + hold_n {
+                let t = (i - (att_n + hold_n)) as f32;
+                g *= (decay_rate * t).exp();
+            }
+            if fi_n > 0 && i < fi_n {
+                let t = (i as f32 / fi_n as f32) * std::f32::consts::FRAC_PI_2;
+                let s = t.sin();
+                g *= s * s;
+            }
+            if fo_n > 0 && i >= len.saturating_sub(fo_n) {
+                let rem = len.saturating_sub(i);
+                let t = (rem as f32 / fo_n as f32) * std::f32::consts::FRAC_PI_2;
+                let s = t.sin();
+                g *= s * s;
+            }
+            *sample *= g;
+        }
+    }
+    if let Some(knots) = env.knots {
+        envelope([c0, c1], knots);
+    }
+}
+
+/// Complete offline IR shaping specification (`S.Rate`, `IRC_ER_LR_BOUNDARY`, cuts, envelope, time).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IrShapeParams {
+    /// Sample-rate scaling (`S.Rate`, `1.0` = native).
+    pub srate: f32,
+    /// ER/LR crossover boundary.
+    pub boundary: ErLrBoundary,
+    /// Early `[low_cut_hz, high_cut_hz]`.
+    pub early_cuts: [f32; 2],
+    /// Late `[low_cut_hz, high_cut_hz]`.
+    pub late_cuts: [f32; 2],
+    /// IR amplitude envelope.
+    pub envelope: IrEnvelope,
+    /// Optional pre-delay in milliseconds (`0.0` = none).
+    pub predelay_ms: f32,
+    /// Time-stretch factor (`1.0` = unity).
+    pub stretch: f32,
+    /// Reverse the IR before playback.
+    pub reverse: bool,
+}
+
+impl Default for IrShapeParams {
+    fn default() -> Self {
+        Self {
+            srate: 1.0,
+            boundary: ErLrBoundary::Auto,
+            early_cuts: [20.0, 20_000.0],
+            late_cuts: [20.0, 20_000.0],
+            envelope: IrEnvelope::default(),
+            predelay_ms: 0.0,
+            stretch: 1.0,
+            reverse: false,
+        }
+    }
+}
+
+/// Applies `S.Rate`, time stretch, reverse, ER/LR boundary filtering, envelope, and pre-delay
+/// to a stereo IR offline. Not RT-safe.
+#[must_use]
+pub fn shape_stereo_ir(
+    left: &[f32],
+    right: &[f32],
+    rate: u32,
+    params: &IrShapeParams,
+    max_frames: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut l = resample_ratio(left, params.srate, max_frames);
+    let mut r = resample_ratio(right, params.srate, max_frames);
+    if (params.stretch - 1.0).abs() > 1e-4 && params.stretch > 0.0 {
+        l = stretch(&l, params.stretch);
+        r = stretch(&r, params.stretch);
+    }
+    if params.reverse {
+        l.reverse();
+        r.reverse();
+    }
+    let frac = resolve_boundary([&l, &r], rate, params.boundary);
+    l = cut_with_boundary(&l, rate, params.early_cuts, params.late_cuts, Some(frac));
+    r = cut_with_boundary(&r, rate, params.early_cuts, params.late_cuts, Some(frac));
+    apply_envelope([&mut l, &mut r], rate, &params.envelope);
+
+    let pre = (params.predelay_ms.max(0.0) * 0.001 * rate.max(1) as f32).round() as usize;
+    if pre > 0 {
+        let mut pl = vec![0.0; (pre + l.len()).min(max_frames)];
+        let mut pr = vec![0.0; (pre + r.len()).min(max_frames)];
+        let copy_l = l.len().min(pl.len().saturating_sub(pre));
+        let copy_r = r.len().min(pr.len().saturating_sub(pre));
+        if let (Some(dst), Some(src)) = (pl.get_mut(pre..pre + copy_l), l.get(..copy_l)) {
+            dst.copy_from_slice(src);
+        }
+        if let (Some(dst), Some(src)) = (pr.get_mut(pre..pre + copy_r), r.get(..copy_r)) {
+            dst.copy_from_slice(src);
+        }
+        return (pl, pr);
+    }
+    l.truncate(max_frames);
+    r.truncate(max_frames);
+    (l, r)
+}
+
 #[cfg(test)]
 mod stretch_tests {
     /// A decaying low-passed noise: a reverb tail.
@@ -398,5 +611,43 @@ mod stretch_tests {
         let ((r0, z0), (r1, z1)) = (measure(&x), measure(&y));
         assert!((r1 / r0 / 0.619 - 1.0).abs() < 0.1, "decay {r0} -> {r1}");
         assert!((z1 / z0 - 1.0).abs() < 0.15, "crossings {z0} -> {z1}");
+    }
+
+    #[test]
+    fn srate_er_lr_boundary_and_envelope_shape_ir_accurately() {
+        let mut ir = vec![0.0f32; 4800];
+        ir[0] = 1.0;
+        ir[2400] = 0.5;
+        // S.Rate = 0.5 lengthens IR 2x with Kaiser-sinc anti-aliasing.
+        let down = super::resample_ratio(&ir, 0.5, 20_000);
+        assert!(
+            down.len() >= 9500 && down.len() <= 9650,
+            "len={}",
+            down.len()
+        );
+
+        // Explicit boundary in ms vs fraction.
+        let frac = super::resolve_boundary([&ir, &ir], 48_000, super::ErLrBoundary::Ms(50.0));
+        assert!((frac - 0.5).abs() < 0.01, "frac={frac}");
+
+        // Envelope shapes attack, decay, and fade-out cleanly.
+        let mut l = vec![1.0f32; 4800];
+        let mut r = vec![1.0f32; 4800];
+        super::apply_envelope(
+            [&mut l, &mut r],
+            48_000,
+            &super::IrEnvelope {
+                attack_ms: 10.0,
+                hold_ms: 10.0,
+                decay_ms: 50.0,
+                fade_in_ms: 0.0,
+                fade_out_ms: 5.0,
+                knots: None,
+            },
+        );
+        assert!(l[0] < 0.01);
+        assert!((l[600] - 1.0).abs() < 1e-4);
+        assert!(l[3360] < 0.01); // 50 ms decay past 20 ms att+hold -> -60 dB (0.001)
+        assert!(l[4799] < 1e-4);
     }
 }

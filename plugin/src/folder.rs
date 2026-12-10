@@ -150,8 +150,9 @@ impl Dialog {
                 if let Some(from) = from {
                     d = d.set_directory(from);
                 }
-                if cfg!(windows) && owner != 0 {
-                    d = d.set_parent(&moose::morf::ParentWindow::win32(owner));
+                #[cfg(windows)]
+                if let Some(owner) = std::num::NonZeroIsize::new(owner) {
+                    d = d.set_parent(&Owner(owner));
                 }
                 if let Some(file_name) = save_name {
                     d.set_file_name(file_name).save_file()
@@ -280,5 +281,35 @@ mod tests {
         dialog.cancel();
         assert!(dialog.has_result());
         assert_eq!(dialog.picked(), Some(Err("portal error".into())));
+    }
+}
+
+/// The host's window as the picker's owner (Windows).
+#[cfg(windows)]
+struct Owner(std::num::NonZeroIsize);
+
+#[cfg(windows)]
+impl raw_window_handle::HasWindowHandle for Owner {
+    fn window_handle(
+        &self,
+    ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        let raw = raw_window_handle::Win32WindowHandle::new(self.0);
+        // SAFETY: the HWND is the host's editor parent, set on open and
+        // cleared on close; the host keeps it alive while the editor is open,
+        // and the picker is modal to it.
+        #[allow(
+            unsafe_code,
+            reason = "a raw HWND the host owns, borrowed for the picker's call"
+        )]
+        Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(raw.into()) })
+    }
+}
+
+#[cfg(windows)]
+impl raw_window_handle::HasDisplayHandle for Owner {
+    fn display_handle(
+        &self,
+    ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+        Ok(raw_window_handle::DisplayHandle::windows())
     }
 }

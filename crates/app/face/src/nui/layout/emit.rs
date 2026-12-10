@@ -218,25 +218,43 @@ pub(super) fn apply_tint(c: [f64; 4], tint: Option<[f64; 4]>) -> [f64; 4] {
 }
 
 /// The hidden ranged control widget driven by a drag gesture in the innermost open instance.
+/// Returns `None` when the innermost control-reading slot owns a `ui_table` (e.g. `Animator`)
+/// or multiple ranged controls (e.g. `Equalizer3BP`, `VelocityCurve`), letting Lua
+/// `on_drag_gesture` handle the interaction directly.
 pub(super) fn dragged(bld: &Builder<'_>) -> Option<ui::Widget> {
-    bld.nui
-        .iter()
-        .rev()
-        .filter(|s| s.open)
-        .flat_map(|s| &s.reads)
-        .find_map(|id| {
-            bld.ui.widgets.iter().find(|w| {
-                w.hidden
-                    && super::super::id(&w.name) == id
-                    && matches!(
-                        w.kind,
-                        ui::Kind::Knob { .. }
-                            | ui::Kind::Slider { .. }
-                            | ui::Kind::ValueEdit { .. }
-                    )
-            })
-        })
-        .cloned()
+    for slot in bld.nui.iter().rev().filter(|s| s.open) {
+        let mut ranged: Option<&ui::Widget> = None;
+        let mut ranged_count = 0usize;
+        let mut reads_table = false;
+        for id in &slot.reads {
+            if let Some(w) = bld
+                .ui
+                .widgets
+                .iter()
+                .find(|w| w.hidden && super::super::id(&w.name) == id)
+            {
+                match w.kind {
+                    ui::Kind::Knob { .. }
+                    | ui::Kind::Slider { .. }
+                    | ui::Kind::ValueEdit { .. } => {
+                        if ranged.is_none() {
+                            ranged = Some(w);
+                        }
+                        ranged_count += 1;
+                    }
+                    ui::Kind::Table { .. } => reads_table = true,
+                    _ => {}
+                }
+            }
+        }
+        if ranged_count == 1 {
+            return ranged.cloned();
+        }
+        if ranged_count > 1 || reads_table {
+            return None;
+        }
+    }
+    None
 }
 
 /// Invisible gesture area for drag, tap, or hover modifiers.
@@ -246,22 +264,43 @@ pub(super) fn gesture(bld: &mut Builder<'_>, m: &str, args: &[Prop], r: ui::Rect
         Some(Prop::Callback(n)) => *n,
         _ => 0,
     };
-    let (start, complete) = if hover {
-        (cb("enter"), cb("exit"))
+    let (start, update, complete, double) = if hover {
+        (cb("enter"), 0, cb("exit"), 0)
     } else {
-        (cb("start"), cb("complete"))
+        (
+            cb("start"),
+            cb("update").max(cb("change")),
+            cb("complete"),
+            cb("double"),
+        )
     };
     let w = match m {
-        "on_drag_gesture" => dragged(bld).map(|w| rebind_widget(w, r)),
-        _ if start + complete > 0 => Some(ui::Widget {
-            intercepts_mouse: !hover,
-            ..ui::Widget::new(
-                format!("{} {start} {complete}", super::super::TAP),
-                ui::PageRef(0),
-                r,
-                ui::Kind::Button { momentary: true },
-            )
+        "on_drag_gesture" => dragged(bld).map(|w| rebind_widget(w, r)).or_else(|| {
+            (start + update + complete > 0).then(|| {
+                ui::Widget::new(
+                    format!("{} {start} {update} {complete}", super::super::DRAG),
+                    ui::PageRef(0),
+                    r,
+                    ui::Kind::Button { momentary: true },
+                )
+            })
         }),
+        _ if start + complete + double > 0 => {
+            let name = if double > 0 {
+                format!("{} {start} {complete} {double}", super::super::TAP)
+            } else {
+                format!("{} {start} {complete}", super::super::TAP)
+            };
+            Some(ui::Widget {
+                intercepts_mouse: !hover,
+                ..ui::Widget::new(
+                    name,
+                    ui::PageRef(0),
+                    r,
+                    ui::Kind::Button { momentary: true },
+                )
+            })
+        }
         _ => None,
     };
     if let Some(mut w) = w.filter(|_| r.width > 0. && r.height > 0.) {

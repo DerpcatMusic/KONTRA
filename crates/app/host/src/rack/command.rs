@@ -119,6 +119,15 @@ pub enum Command {
         addr: ir::ParamAddr,
         value: f32,
     },
+    /// Sets a program macro modulation channel (`ir::Source::Macro(macro_id)`) directly
+    /// from a script-free macro-page control.
+    SetMacro {
+        part: usize,
+        generation: u64,
+        ui_seq: u64,
+        macro_id: u16,
+        value: f32,
+    },
     /// A mixer's in-place edit of slot `slot` of `at`: no script, no swap.
     SlotEdit {
         part: usize,
@@ -142,6 +151,33 @@ pub enum Command {
         generation: u64,
         on: bool,
     },
+    /// Real-time parameter edit from the unified Editor Mode (zero allocs).
+    LiveEdit {
+        part: usize,
+        generation: u64,
+        edit: kontra_engine::edit::LiveEdit,
+    },
+    /// Pre-allocated live readback frame sent to audio thread to fill and return.
+    ReadEdit(Box<kontra_engine::edit::EditFrame>),
+    /// Atomic structural swap of one group's live state (mod routes / inserts).
+    SwapGroup(Box<GroupSwap>),
+    /// Atomic structural swap of one recompiled script slot VM + updated Plan.
+    SwapScript(Box<ScriptSwap>),
+}
+
+pub struct GroupSwap {
+    pub part: usize,
+    pub generation: u64,
+    pub group: usize,
+    pub replacement: Option<Box<kontra_engine::Group>>,
+}
+
+pub struct ScriptSwap {
+    pub part: usize,
+    pub generation: u64,
+    pub slot: u8,
+    pub plan: std::sync::Arc<kontra_engine::Plan>,
+    pub vm: Option<kontra_engine::Vm>,
 }
 
 pub struct Recalling {

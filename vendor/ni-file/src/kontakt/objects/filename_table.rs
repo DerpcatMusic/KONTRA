@@ -10,6 +10,7 @@ use crate::{
 };
 
 const CHUNK_ID: u16 = 0x4B;
+const LEGACY_CHUNK_ID: u16 = 0x3D;
 
 /// Lossless, editable native v2 filename-table record. The existing FNTableImpl
 /// remains the convenient joined-path/calendar-date view for importers.
@@ -181,21 +182,67 @@ impl std::convert::TryFrom<&Chunk> for FNTableImpl {
     type Error = Error;
 
     fn try_from(chunk: &Chunk) -> Result<Self, Self::Error> {
-        if chunk.id != CHUNK_ID {
-            return Err(KontaktError::IncorrectID {
+        let reader = std::io::Cursor::new(&chunk.data);
+        match chunk.id {
+            CHUNK_ID => Self::read(reader),
+            // Kontakt 4.2 legacy FNTableImpl (SerType 0x3D) omits the u16 version prefix.
+            LEGACY_CHUNK_ID => Self::read_v1(reader),
+            _ => Err(KontaktError::IncorrectID {
                 expected: CHUNK_ID,
                 got: chunk.id,
             }
-            .into());
+            .into()),
         }
-        let reader = std::io::Cursor::new(&chunk.data);
-        Self::read(reader)
     }
 }
 
 impl FNTableImpl {
+    /// Read Kontakt 4.2 v1 filename table (`0x3D`, or `0x4B` with version 1):
+    /// special files, sample files + u64 timestamps (no sample u32 offsets),
+    /// and other files + u32 entries.
+    pub fn read_v1<R: ReadBytesExt>(mut reader: R) -> Result<Self, Error> {
+        let special_count = reader.read_u32_le()?;
+        let mut special_filetable = HashMap::new();
+        for i in 0..special_count {
+            special_filetable.insert(i, BFileName::read(&mut reader)?.join("/"));
+        }
+
+        let sample_count = reader.read_u32_le()?;
+        let mut sample_filetable = HashMap::new();
+        for i in 0..sample_count {
+            sample_filetable.insert(i, BFileName::read(&mut reader)?.join("/"));
+        }
+
+        let mut sample_timestamp_table = HashMap::new();
+        for i in 0..sample_count {
+            let unix_timestamp = reader.read_u64_le()? as i64;
+            if let Ok(datetime) = OffsetDateTime::from_unix_timestamp(unix_timestamp) {
+                sample_timestamp_table.insert(i, datetime.date());
+            }
+        }
+
+        let other_count = reader.read_u32_le()?;
+        let mut other_filetable = HashMap::new();
+        for i in 0..other_count {
+            other_filetable.insert(i, BFileName::read(&mut reader)?.join("/"));
+        }
+        for _ in 0..other_count {
+            let _flags = reader.read_u32_le()?;
+        }
+
+        Ok(Self {
+            special_filetable,
+            sample_filetable,
+            other_filetable,
+            sample_timestamp_table,
+        })
+    }
+
     pub fn read<R: ReadBytesExt>(mut reader: R) -> Result<Self, Error> {
         let version = reader.read_u16_le()?;
+        if version == 1 {
+            return Self::read_v1(reader);
+        }
         if version == 3 {
             // Kontakt 8 stores one flat namespace instead of three separate
             // tables. Keep the same native indices for every lookup category.
@@ -323,5 +370,66 @@ mod tests {
         file.read_bytes(6)?; // skip chunk header
         let _table = FNTableImpl::read(file)?;
         Ok(())
+    }
+
+    #[test]
+    fn fntable_v1_0x3d_and_v1_0x4b_decode_all_three_tables() {
+        let encode_bfilename = |parts: &[&str]| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(parts.len() as i32).to_le_bytes());
+            for (i, part) in parts.iter().enumerate() {
+                let kind: u8 = if i + 1 == parts.len() { 5 } else { 4 };
+                out.push(kind);
+                let units: Vec<u16> = part.encode_utf16().collect();
+                out.extend_from_slice(&(units.len() as u32).to_le_bytes());
+                for u in units {
+                    out.extend_from_slice(&u.to_le_bytes());
+                }
+            }
+            out
+        };
+
+        // Construct FNTableImpl v1 payload:
+        // special[1], sample[1] + u64 timestamp, other[1] + u32 flags.
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&encode_bfilename(&["Resources", "lib.nkr"]));
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&encode_bfilename(&["Samples", "piano_c3.wav"]));
+        body.extend_from_slice(&1_700_000_000u64.to_le_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&encode_bfilename(&["IR", "hall.wav"]));
+        body.extend_from_slice(&0u32.to_le_bytes());
+
+        // Chunk 0x3D (no u16 version prefix)
+        let chunk_3d = Chunk {
+            id: 0x3D,
+            data: body.clone(),
+        };
+        let t1 = FNTableImpl::try_from(&chunk_3d).unwrap();
+        assert_eq!(
+            t1.special_filetable.get(&0).map(String::as_str),
+            Some("Resources/lib.nkr")
+        );
+        assert_eq!(
+            t1.sample_filetable.get(&0).map(String::as_str),
+            Some("Samples/piano_c3.wav")
+        );
+        assert!(t1.sample_timestamp_table.contains_key(&0));
+        assert_eq!(
+            t1.other_filetable.get(&0).map(String::as_str),
+            Some("IR/hall.wav")
+        );
+
+        // Chunk 0x4B with explicit version = 1
+        let mut v1_4b = 1u16.to_le_bytes().to_vec();
+        v1_4b.extend_from_slice(&body);
+        let chunk_4b = Chunk {
+            id: 0x4B,
+            data: v1_4b,
+        };
+        let t2 = FNTableImpl::try_from(&chunk_4b).unwrap();
+        assert_eq!(t2.sample_filetable, t1.sample_filetable);
+        assert_eq!(t2.other_filetable, t1.other_filetable);
     }
 }

@@ -32,3 +32,4 @@ kontra-trace = { path = "../trace", optional = true }
 kontra-kontakt-effects = { path = "../../format/kontakt-effects" }
 kontra-format-uvi = { path = "../../format/uvi" }
 kontra-prepare = { path = "../prepare" }
+kontra-ksp = { path = "../../script/ksp" }

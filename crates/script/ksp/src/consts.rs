@@ -11,6 +11,12 @@ pub const FIRST_UI_ID: i32 = 32768;
 
 /// The value of a predefined integer constant.
 pub fn int(name: &str) -> Option<i32> {
+    match name {
+        "$EVENT_PAR_MPE_PITCH" => return Some(kontra_vm::event::MPE_PITCH),
+        "$EVENT_PAR_MPE_PRESSURE" => return Some(kontra_vm::event::MPE_PRESSURE),
+        "$EVENT_PAR_MPE_SLIDE" => return Some(kontra_vm::event::MPE_SLIDE),
+        _ => {}
+    }
     static TABLE: OnceLock<HashMap<&'static str, i32>> = OnceLock::new();
     let table = TABLE.get_or_init(|| {
         include_str!("../data/constants.tsv")

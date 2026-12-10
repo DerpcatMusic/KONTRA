@@ -42,6 +42,10 @@ impl<L: Library> Translator<'_, '_, L> {
             "Flanger" => &["Mix", "Speed", "Feedback"],
             "Phasor" => &["Depth", "Speed", "Feedback"],
             "WaveShaper" => &["Mix", "Amount"],
+            "Drive" => &["DriveAmount"],
+            "DualDelay" => &["Mix", "Feedback", "DelayTime"],
+            "Chorus" | "WhiteChorus" | "SimpleDelay" | "DelayBBD" | "RingModulator" => &["Mix"],
+            "Buzz" => &["Wet", "Dry"],
             _ => return Ok(()),
         };
         let Some(module) = models::by_tag(node.tag_name().name()) else {

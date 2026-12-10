@@ -2,18 +2,13 @@
 //! `spikes/luau-alloc-mlua.md`). mlua's Luau allocator calls the Rust global
 //! allocator, so [`Routed`] as the global allocator sends every allocation
 //! made inside a [`Scope`] (Luau's and the callback's own) to the TLSF arena
-//! of the Lua state that opened it, and everything else to the system heap. A
-//! free goes back by address, to the arena that owns it, whatever thread
-//! frees and whether or not a scope is open.
+//! of the Lua state that opened it, and everything else to the system heap.
 //!
-//! Each Lua state holds its own arena ([`Claim`]), so a script loading on
-//! another thread never takes the lock, or the free space, of a state playing
-//! on the audio thread. A load scope grows its arena from the system heap; an
-//! audio scope never does. An audio allocation that does not fit spills to
-//! the system heap and is counted ([`spills`]): a sizing bug, never an abort.
-//!
-//! ponytail: past [`ARENAS`] states at once, the rest share arena 0 and its
-//! lock again (the old single-arena design); raise the count if a host shows it.
+//! Each Lua state holds its own single-owner arena ([`Claim`]) with zero
+//! spinlocks during audio-thread execution. Cross-thread frees push into a
+//! lock-free intrusive MPSC stack (`remote_free`) drained on the owner thread's
+//! next scope entry or allocation. Audio-thread arena overflow never calls
+//! `System.alloc`: it records a spill and returns null for deterministic OOM.
 
 // The global allocator is the one FFI-shaped module here (09-BUILD.md §1.8):
 // each unsafe block carries its SAFETY note.
@@ -23,23 +18,40 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, UnsafeCell};
 use std::hint::spin_loop;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use rlsf::Tlsf;
 
 /// Largest block `(32 << 25) - 32` bytes, about 1 GiB; second-level classes of 32.
 type Heap = Tlsf<'static, u32, u32, 25, 32>;
-/// Lua states that each hold an arena of their own; arena 0 is shared by any
-/// past that.
-pub const ARENAS: usize = 64;
+/// Dedicated per-state arenas (`1..ARENAS`); slot `0` is overflow fallback only.
+pub const ARENAS: usize = 256;
 /// Pools are aligned to, and a whole number of, granules, so each granule
 /// belongs to one arena; also the smallest pool added at a time.
 const GRANULE: usize = 4 << 20;
 const SHIFT: u32 = GRANULE.trailing_zeros();
-/// Slots of the granule → arena table, kept at most half full: 32 GiB of
+/// Bits reserved for the arena index in [`OWNERS`] (`granule << INDEX_BITS | arena`).
+const INDEX_BITS: u32 = 12;
+const INDEX_MASK: u64 = (1 << INDEX_BITS) - 1;
+/// Slots of the granule → arena table, kept at most half full: 64 GiB of
 /// pools in all.
-const SLOTS: usize = 1 << 14;
+const SLOTS: usize = 1 << 15;
 const PAGE: usize = 4096;
+
+/// Intrusive node written into freed blocks pushed from non-owner threads.
+#[repr(C)]
+struct RemoteNode {
+    next: *mut RemoteNode,
+    align: usize,
+}
+
+#[inline]
+fn padded_layout(layout: Layout) -> Layout {
+    let size = layout.size().max(std::mem::size_of::<RemoteNode>());
+    let align = layout.align().max(std::mem::align_of::<RemoteNode>());
+    // SAFETY: `align` is a power of two (`max` of powers of two) and `size >= 16`.
+    unsafe { Layout::from_size_align_unchecked(size, align) }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -48,10 +60,15 @@ enum Mode {
     Audio,
 }
 
+static NEXT_TID: AtomicU64 = AtomicU64::new(1);
+static AUDIO_SYSTEM_ALLOCS: AtomicU64 = AtomicU64::new(0);
+
 thread_local! {
     /// This thread's scope and its arena. Const-initialised with no
     /// destructor, so reading it never allocates.
     static MODE: Cell<(Mode, usize)> = const { Cell::new((Mode::Off, 0)) };
+    /// Non-zero unique ID for the current thread (const-init, zero alloc).
+    static TID: Cell<u64> = const { Cell::new(0) };
     /// This thread's audio-scope spills, so one audio thread's count is not
     /// moved by another's.
     static SPILLS: Cell<u64> = const { Cell::new(0) };
@@ -61,13 +78,27 @@ fn mode() -> (Mode, usize) {
     MODE.try_with(Cell::get).unwrap_or((Mode::Off, 0))
 }
 
+#[inline]
+fn current_tid() -> u64 {
+    TID.try_with(|c| {
+        let v = c.get();
+        if v != 0 {
+            return v;
+        }
+        let next = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+        c.set(next);
+        next
+    })
+    .unwrap_or(0)
+}
+
 /// One Lua state's arena, held for the state's life and given back on drop.
 /// Drop it after the state (and anything allocated in its scopes).
 #[derive(Debug)]
 pub struct Claim(usize);
 
 impl Claim {
-    /// A free arena, or the shared arena 0 when all [`ARENAS`] are held. An
+    /// A free dedicated arena, or slot 0 when all [`ARENAS`] are held. An
     /// arena given back keeps its pools for the next state.
     #[must_use]
     pub fn arena() -> Self {
@@ -81,12 +112,27 @@ impl Claim {
 
     /// Building the state: the arena grows to fit.
     pub fn load(&self) -> Scope {
-        Scope(MODE.replace((Mode::Load, self.0)))
+        let acquired = ARENA
+            .get(self.0)
+            .is_some_and(|a| a.enter(current_tid(), true));
+        Scope {
+            prev: MODE.replace((Mode::Load, self.0)),
+            arena: self.0,
+            acquired,
+        }
     }
 
-    /// Running a callback on the audio thread: the arena never grows.
+    /// Running a callback on the audio thread: the arena never grows and never
+    /// falls back to `System.alloc`.
     pub fn audio(&self) -> Scope {
-        Scope(MODE.replace((Mode::Audio, self.0)))
+        let acquired = ARENA
+            .get(self.0)
+            .is_some_and(|a| a.enter(current_tid(), false));
+        Scope {
+            prev: MODE.replace((Mode::Audio, self.0)),
+            arena: self.0,
+            acquired,
+        }
     }
 
     /// Makes sure the arena has at least `bytes` free (by its count; TLSF
@@ -96,11 +142,26 @@ impl Claim {
             arena.reserve(bytes);
         }
     }
+
+    /// Approximate unallocated bytes currently in this arena's pools.
+    #[must_use]
+    pub fn free_bytes(&self) -> usize {
+        ARENA.get(self.0).map_or(0, |a| {
+            let pooled = a.pooled.load(Ordering::Relaxed);
+            let live = a.live.load(Ordering::Relaxed);
+            pooled.saturating_sub(live)
+        })
+    }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
         if let Some(arena) = ARENA.get(self.0).filter(|_| self.0 != 0) {
+            let tid = current_tid();
+            let acquired = arena.enter(tid, true);
+            if acquired {
+                arena.leave();
+            }
             arena.claimed.store(false, Ordering::Release);
         }
     }
@@ -108,38 +169,48 @@ impl Drop for Claim {
 
 /// Sends this thread's allocations to an arena until dropped. Scopes nest.
 #[must_use = "the scope ends when this guard is dropped"]
-pub struct Scope((Mode, usize));
+pub struct Scope {
+    prev: (Mode, usize),
+    arena: usize,
+    acquired: bool,
+}
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        MODE.set(self.0);
+        if self.acquired
+            && let Some(arena) = ARENA.get(self.arena)
+        {
+            arena.leave();
+        }
+        MODE.set(self.prev);
     }
 }
 
 struct Arena {
-    lock: AtomicBool,
+    owner_tid: AtomicU64,
+    remote_free: AtomicPtr<RemoteNode>,
     heap: UnsafeCell<Heap>,
     pooled: AtomicUsize,
     live: AtomicUsize,
     claimed: AtomicBool,
 }
 
-// SAFETY: `heap` is only reached through `Arena::locked`, which holds `lock`;
-// every other field is atomic.
+// SAFETY: `heap` is only reached while holding `owner_tid == current_tid()`,
+// and `remote_free` is a lock-free Treiber stack; all other fields are atomic.
 unsafe impl Sync for Arena {}
 
 static ARENA: [Arena; ARENAS] = [const {
     Arena {
-        lock: AtomicBool::new(false),
+        owner_tid: AtomicU64::new(0),
+        remote_free: AtomicPtr::new(ptr::null_mut()),
         heap: UnsafeCell::new(Tlsf::new()),
         pooled: AtomicUsize::new(0),
         live: AtomicUsize::new(0),
         claimed: AtomicBool::new(false),
     }
 }; ARENAS];
-/// Each granule of a pool, as `granule << 8 | arena`; 0 is free. Open
-/// addressing, never removed (a pool is never freed). The lookup costs the
-/// same however many arenas there are: it is on every free in the process.
+/// Each granule of a pool, as `granule << INDEX_BITS | arena`; 0 is free.
+/// Open addressing, never removed (a pool is never freed).
 static OWNERS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 /// Granules registered, to keep [`OWNERS`] at most half full.
 static GRANULES: AtomicUsize = AtomicUsize::new(0);
@@ -160,7 +231,7 @@ fn owner(p: *mut u8) -> Option<&'static Arena> {
     for slot in slots(g) {
         match slot.load(Ordering::Acquire) {
             0 => return None,
-            e if e >> 8 == g => return ARENA.get((e & 0xFF) as usize),
+            e if e >> INDEX_BITS == g => return ARENA.get((e & INDEX_MASK) as usize),
             _ => {}
         }
     }
@@ -168,23 +239,117 @@ fn owner(p: *mut u8) -> Option<&'static Arena> {
 }
 
 impl Arena {
-    fn locked<R>(&self, f: impl FnOnce(&mut Heap) -> R) -> R {
-        let acquire = || {
-            self.lock
-                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-        };
-        if !acquire() {
+    /// Acquires exclusive heap ownership for `tid` and drains any remote frees.
+    /// Returns `true` if ownership was acquired here (`false` when already held
+    /// by a nested scope on `tid`, or when contended in non-blocking mode).
+    fn enter(&self, tid: u64, may_spin: bool) -> bool {
+        if tid == 0 {
+            return false;
+        }
+        if self.owner_tid.load(Ordering::Relaxed) == tid {
+            return false;
+        }
+        if self
+            .owner_tid
+            .compare_exchange(0, tid, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            if !may_spin {
+                // Non-blocking RT path: never spin on the audio thread.
+                return false;
+            }
             let since = std::time::Instant::now();
-            while !acquire() {
+            while self
+                .owner_tid
+                .compare_exchange_weak(0, tid, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
                 spin_loop();
             }
             crate::probe::waited(since);
         }
-        // SAFETY: the lock is held, so this is the only reference to the heap.
+        // SAFETY: we now hold exclusive `owner_tid == tid`.
+        unsafe { self.drain_remote_locked() };
+        true
+    }
+
+    fn leave(&self) {
+        // SAFETY: caller holds exclusive `owner_tid`.
+        unsafe { self.drain_remote_locked() };
+        self.owner_tid.store(0, Ordering::Release);
+    }
+
+    /// SAFETY: caller must hold exclusive `owner_tid == current_tid()`.
+    unsafe fn drain_remote_locked(&self) {
+        if self.remote_free.load(Ordering::Relaxed).is_null() {
+            return;
+        }
+        let mut head = self.remote_free.swap(ptr::null_mut(), Ordering::Acquire);
+        // SAFETY: `head` and its chain came from `push_remote` and are exclusively ours.
+        let heap = unsafe { &mut *self.heap.get() };
+        while !head.is_null() {
+            // SAFETY: `head` is valid and aligned for `RemoteNode`.
+            let (next, align) = unsafe { ((*head).next, (*head).align) };
+            if let Some(block) = NonNull::new(head.cast::<u8>()) {
+                // SAFETY: `block` was allocated by `heap` with `align`.
+                unsafe { heap.deallocate(block, align) };
+            }
+            head = next;
+        }
+    }
+
+    fn push_remote(&self, p: *mut u8, align: usize) {
+        let node = p.cast::<RemoteNode>();
+        // SAFETY: `p` is `>= size_of::<RemoteNode>()` bytes and `align_of::<RemoteNode>()`-aligned,
+        // and we have exclusive ownership while deallocating it.
+        unsafe { (*node).align = align };
+        let mut head = self.remote_free.load(Ordering::Relaxed);
+        loop {
+            // SAFETY: `node` is exclusively ours until published via CAS.
+            unsafe { (*node).next = head };
+            match self.remote_free.compare_exchange_weak(
+                head,
+                node,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => head = actual,
+            }
+        }
+    }
+
+    fn try_with_owner<R>(&self, may_spin: bool, f: impl FnOnce(&mut Heap) -> R) -> Option<R> {
+        self.try_with_owner_tid(current_tid(), may_spin, f)
+    }
+
+    fn try_with_owner_tid<R>(
+        &self,
+        tid: u64,
+        may_spin: bool,
+        f: impl FnOnce(&mut Heap) -> R,
+    ) -> Option<R> {
+        if tid == 0 {
+            return None;
+        }
+        let already_owned = self.owner_tid.load(Ordering::Relaxed) == tid;
+        let acquired = if already_owned {
+            false
+        } else if self.enter(tid, may_spin) {
+            true
+        } else {
+            return None;
+        };
+        // SAFETY: either `already_owned` or `enter` succeeded, so `owner_tid == tid`.
         let result = f(unsafe { &mut *self.heap.get() });
-        self.lock.store(false, Ordering::Release);
-        result
+        if acquired {
+            self.leave();
+        }
+        Some(result)
+    }
+
+    fn with_owner<R>(&self, f: impl FnOnce(&mut Heap) -> R) -> Option<R> {
+        self.try_with_owner(true, f)
     }
 
     /// Allocates a pool of at least `bytes` and a quarter of what the arena
@@ -220,7 +385,7 @@ impl Arena {
         }
         let first = granule(block.as_ptr() as usize);
         for g in (first..).take(count) {
-            let entry = g << 8 | index as u64;
+            let entry = g << INDEX_BITS | index as u64;
             // At most half full, so a free slot is always found.
             let _ = slots(g).find(|slot| {
                 slot.compare_exchange(0, entry, Ordering::Release, Ordering::Relaxed)
@@ -236,13 +401,15 @@ impl Arena {
 
     /// Publishes a prepared pool, or gives it back when no slot is left.
     fn add(&self, pool: NonNull<u8>, layout: Layout, then: Option<Layout>) -> Option<*mut u8> {
-        let (block, published) = self.locked(|heap| {
-            if self.publish(heap, pool, layout.size()) {
-                (then.and_then(|l| self.take(heap, l)), true)
-            } else {
-                (None, false)
-            }
-        });
+        let (block, published) = self
+            .with_owner(|heap| {
+                if self.publish(heap, pool, layout.size()) {
+                    (then.and_then(|l| self.take(heap, l)), true)
+                } else {
+                    (None, false)
+                }
+            })
+            .unwrap_or((None, false));
         if !published {
             // SAFETY: allocated by `prepare` with this layout and not shared.
             unsafe { System.dealloc(pool.as_ptr(), layout) };
@@ -257,23 +424,34 @@ impl Arena {
     }
 
     fn alloc(&self, layout: Layout, grow: bool) -> *mut u8 {
-        if let Some(block) = self.locked(|heap| self.take(heap, layout)) {
+        let padded = padded_layout(layout);
+        if let Some(Some(block)) = self.try_with_owner(grow, |heap| {
+            // SAFETY: `try_with_owner` holds exclusive `owner_tid`.
+            unsafe { self.drain_remote_locked() };
+            self.take(heap, padded)
+        }) {
             return block;
+        }
+        if !grow {
+            return ptr::null_mut();
         }
         // Room for the block rounded up to the next size class (TLSF takes a
         // good fit, up to 1/32 above), its alignment and the pool's headers.
-        let room = layout
+        let room = padded
             .size()
-            .saturating_add(layout.size() / 16)
-            .saturating_add(layout.align() + PAGE);
-        let Some((pool, pool_layout)) = grow.then(|| self.prepare(room)).flatten() else {
+            .saturating_add(padded.size() / 16)
+            .saturating_add(padded.align() + PAGE);
+        let Some((pool, pool_layout)) = self.prepare(room) else {
             return ptr::null_mut();
         };
-        self.add(pool, pool_layout, Some(layout))
+        self.add(pool, pool_layout, Some(padded))
             .unwrap_or(ptr::null_mut())
     }
 
     fn reserve(&self, bytes: usize) {
+        if self.with_owner(|_| {}).is_none() {
+            return;
+        }
         let pooled = self.pooled.load(Ordering::Relaxed);
         let live = self.live.load(Ordering::Relaxed);
         if pooled.saturating_sub(live) >= bytes {
@@ -286,7 +464,7 @@ impl Arena {
 }
 
 /// The global allocator: a Lua state's arena inside a [`Scope`], the system
-/// heap outside.
+/// heap outside. Audio scopes never fall back to `System.alloc`.
 pub struct Routed;
 
 // SAFETY: every block comes from `System` or an arena's heap with its layout,
@@ -305,6 +483,12 @@ unsafe impl GlobalAlloc for Routed {
                 }
             }
             let _ = SPILLS.try_with(|s| s.set(s.get() + 1));
+            if m == Mode::Audio {
+                return ptr::null_mut();
+            }
+        }
+        if m == Mode::Audio {
+            AUDIO_SYSTEM_ALLOCS.fetch_add(1, Ordering::Relaxed);
         }
         // SAFETY: the caller's layout has a non-zero size.
         unsafe { System.alloc(layout) }
@@ -327,12 +511,15 @@ unsafe impl GlobalAlloc for Routed {
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
         match NonNull::new(p).and_then(|block| Some((block, owner(p)?))) {
             Some((block, arena)) => {
-                arena.locked(|heap| {
-                    // SAFETY: `block` lies in this arena's pool, so its heap
-                    // allocated it, with `layout`.
-                    unsafe { heap.deallocate(block, layout.align()) };
-                });
-                arena.live.fetch_sub(layout.size(), Ordering::Relaxed);
+                let padded = padded_layout(layout);
+                arena.live.fetch_sub(padded.size(), Ordering::Relaxed);
+                let tid = current_tid();
+                if tid != 0 && arena.owner_tid.load(Ordering::Relaxed) == tid {
+                    // SAFETY: `tid` holds exclusive ownership of `arena.heap`.
+                    unsafe { (*arena.heap.get()).deallocate(block, padded.align()) };
+                } else {
+                    arena.push_remote(p, padded.align());
+                }
             }
             // SAFETY: no arena's, so `System` allocated it with `layout`.
             None => unsafe { System.dealloc(p, layout) },
@@ -349,21 +536,28 @@ unsafe impl GlobalAlloc for Routed {
         let Ok(new) = Layout::from_size_align(new_size, layout.align()) else {
             return ptr::null_mut();
         };
+        let padded_old = padded_layout(layout);
+        let padded_new = padded_layout(new);
         // In place only within the scope's own arena.
         let scoped = ARENA.get(n).filter(|_| m != Mode::Off);
         if let (Some(arena), Some(mine)) = (owned, scoped)
             && ptr::eq(arena, mine)
             && let Some(block) = NonNull::new(p)
         {
-            // SAFETY: the heap allocated `block` with `layout.align()`, which
-            // `new` keeps.
-            let moved = arena.locked(|heap| unsafe { heap.reallocate(block, new) });
+            // SAFETY: `try_with_owner` holds exclusive access to `heap`, which
+            // allocated `block` with `padded_old.align()`. In `Mode::Audio`,
+            // `may_spin = false` guarantees zero spinning on contention.
+            let moved = arena
+                .try_with_owner(m != Mode::Audio, |heap| unsafe {
+                    heap.reallocate(block, padded_new)
+                })
+                .flatten();
             if let Some(moved) = moved {
                 if m == Mode::Audio {
                     crate::probe::alloc(new_size);
                 }
-                arena.live.fetch_add(new_size, Ordering::Relaxed);
-                arena.live.fetch_sub(layout.size(), Ordering::Relaxed);
+                arena.live.fetch_add(padded_new.size(), Ordering::Relaxed);
+                arena.live.fetch_sub(padded_old.size(), Ordering::Relaxed);
                 return moved.as_ptr();
             }
         }
@@ -381,10 +575,15 @@ unsafe impl GlobalAlloc for Routed {
     }
 }
 
-/// This thread's audio-scope allocations that did not fit their arena and
-/// went to the system heap. Zero is the target.
+/// This thread's audio-scope allocations that did not fit their arena.
+/// Zero is the target (audio mode returns null instead of calling `System.alloc`).
 pub fn spills() -> u64 {
     SPILLS.try_with(Cell::get).unwrap_or(0)
+}
+
+/// Total `System.alloc` calls executed while in [`Mode::Audio`] (must always remain 0).
+pub fn audio_system_allocs() -> u64 {
+    AUDIO_SYSTEM_ALLOCS.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -428,5 +627,69 @@ mod tests {
         let _scope = arena.load();
         let big = vec![0u8; 40 << 20];
         assert!(owner(big.as_ptr().cast_mut()).is_some());
+    }
+
+    #[test]
+    fn enter_non_blocking_returns_immediately_under_contention_without_spinning() {
+        use std::sync::{Arc, Barrier, mpsc};
+        use std::time::Duration;
+
+        let claim = Arc::new(Claim::arena());
+        claim.reserve(1 << 20);
+        let idx = claim.0;
+        let locked = Arc::new(Barrier::new(2));
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let locked_a = Arc::clone(&locked);
+        let claim_a = Arc::clone(&claim);
+        let holder = std::thread::spawn(move || {
+            let _load = claim_a.load();
+            // Signal that thread A holds exclusive `owner_tid` on `claim_a`.
+            locked_a.wait();
+            // Wait until thread B proves `enter(tid, false)` returned WITHOUT waiting for us!
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("thread B must not spin/deadlock on non-blocking enter");
+        });
+
+        locked.wait();
+        let arena = &super::ARENA[idx];
+        let my_tid = super::current_tid();
+        assert!(
+            !arena.enter(my_tid, false),
+            "contended Arena::enter(tid, false) must return false immediately"
+        );
+        let layout = std::alloc::Layout::from_size_align(64, 8).unwrap();
+        assert!(
+            arena.alloc(layout, false).is_null(),
+            "contended non-growing Arena::alloc must return null without spinning"
+        );
+        // Unblock thread A only AFTER proving non-blocking return!
+        done_tx.send(()).unwrap();
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn with_owner_rejects_zero_tid_without_touching_heap() {
+        let claim = Claim::arena();
+        let arena = &super::ARENA[claim.0];
+        let mut called = false;
+        assert!(
+            arena
+                .try_with_owner_tid(0, true, |_| {
+                    called = true;
+                    42
+                })
+                .is_none(),
+            "cold-path ownership acquisition must reject tid == 0"
+        );
+        assert!(
+            !called,
+            "closure must never run when tid == 0 (no unlocked heap access)"
+        );
+        assert!(
+            arena.with_owner(|_| 7) == Some(7),
+            "with_owner must run normally for a valid thread id"
+        );
     }
 }

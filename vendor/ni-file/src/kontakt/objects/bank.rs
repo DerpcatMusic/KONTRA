@@ -103,8 +103,7 @@ mod tests {
             "tests/data/Objects/Kontakt/Bank/BankV73-000.kon",
         )?)?;
         let bank = Bank::try_from(&chunk)?;
-        dbg!(bank.0.version);
-        dbg!(bank.params()?);
+        let _ = (bank.0.version, bank.params()?);
         for chunk in bank.0.children {
             println!("{:?} 0x{:x}", chunk.into_object()?, chunk.id);
 

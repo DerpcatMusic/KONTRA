@@ -2,29 +2,18 @@ use super::super::*;
 use super::*;
 
 fn amber() -> Color {
-    Color::srgb(0.95, 0.72, 0.28)
+    palette(LookSet::Kontra).star
 }
-const FOLDER: f64 = CONTROL + TIGHT;
+const FOLDER: f32 = CONTROL + TIGHT;
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const COVERS: usize = 4;
 
-fn selection_mark(width: f64, on: bool) -> El {
+fn selection_mark(width: f32, on: bool) -> El {
     block(width, Len::Pct(100.)).fill(if on {
         Fill::from(accent())
     } else {
-        Role::Ink.alpha(0.)
+        fade(Role::Ink, 0.)
     })
-}
-
-fn shadow_layer(blur: f64, dy: f64, spread: f64, alpha: f64, t: f64) -> Shadow {
-    Shadow {
-        blur: blur * t,
-        dx: 0.,
-        dy: dy * t,
-        spread: spread * t,
-        fill: Fill::Color(Color::oklcha(0., 0., 0., (alpha * t) as f32)),
-        ..Shadow::soft(blur * t)
-    }
 }
 
 /// A list row that highlights search hits in both its label and library detail.
@@ -34,61 +23,48 @@ pub(super) fn searchable_row(
     query: &str,
     selected: bool,
 ) -> El {
-    let ink = if selected {
-        Fill::from(Role::Ink)
-    } else {
-        secondary()
-    };
-    interactive(
-        row![
-            selection_mark(NOTCH, selected),
-            marked(label, query, TEXT, ink).grow(1).min_w(0),
-            marked(detail, query, SMALL, secondary()).shrink(0),
-        ]
-        .gap(SPACE)
-        .align(Align::Center)
-        .pad(kit::edges(0., SPACE, 0., 0.))
-        .h(CONTROL)
-        .w(Len::Pct(100.))
-        .when(selected, |e| e.fill(Role::Raised))
-        .focusable()
-        .a11y(A11y::Button)
-        .named(label.to_owned())
-        .tip(format!("{label} · {detail}"))
-        .id(id.to_owned()),
-    )
+    let label_ink = if selected { ink() } else { secondary() };
+    row![
+        selection_mark(NOTCH, selected),
+        marked(label, query, f64::from(TEXT), label_ink)
+            .grow(1)
+            .min_w(0),
+        marked(detail, query, f64::from(SMALL), secondary()).shrink(0),
+    ]
+    .gap(SPACE)
+    .align(Align::Center)
+    .pad(kit::edges(0., SPACE, 0., 0.))
+    .h(CONTROL)
+    .w(Len::Pct(100.))
+    .when(selected, |e| e.fill(raised()))
+    .focusable()
+    .a11y(a11y_button(label.to_owned()))
+    .cursor(Cursor::Pointer)
+    .tip(format!("{label} · {detail}"))
+    .id(id.to_owned())
 }
 
 /// A dark ramp up from a picture's foot, for white text over it.
 pub(super) fn scrim(foot: f32) -> El {
-    let black = |a: f32| Color::srgb(0., 0., 0.).with_alpha(a);
-    block(Len::Pct(100.), Len::Pct(100.)).fill(Gradient::linear(
-        180.,
-        [
-            (0., black(0.)),
-            (0.45, black(foot * 0.35)),
-            (1., black(foot)),
-        ],
-    ))
+    card_scrim(foot)
+        .w(Len::Pct(100.))
+        .h(Len::Pct(100.))
+        .pass_through()
 }
 
 /// A library's cover edge to edge, or a deterministic tinted gradient fallback.
-pub(super) fn picture(image: Option<Arc<Image>>, height: f64, name: &str) -> El {
-    let tile = block(Len::Pct(100.), height);
-    if let Some(image) = image {
-        return tile.fill(Fill::Image(image, Fit::Cover));
+pub(super) fn picture(art: Option<Arc<kontra_ui_pictures::Image>>, height: f64, name: &str) -> El {
+    if let Some(img) = art {
+        return stack![
+            image(img.morf())
+                .fit(Fit::Cover)
+                .w(Len::Pct(100.))
+                .h(height)
+        ]
+        .w(Len::Pct(100.))
+        .h(height);
     }
-    let hue = name
-        .bytes()
-        .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b.into()));
-    let [r, g, b] = [0, 8, 16].map(|s| 0.14 + 0.16 * ((hue >> s) & 0xff) as f32 / 255.);
-    tile.fill(Gradient::linear(
-        135.,
-        [
-            (0., Color::srgb(r, g, b)),
-            (1., Color::srgb(r * 0.45, g * 0.45, b * 0.45)),
-        ],
-    ))
+    card_fallback(name).w(Len::Pct(100.)).h(height)
 }
 
 pub(super) struct CardState {
@@ -105,7 +81,7 @@ pub(super) fn card(
     (name, count): (&str, &str),
     protection: &super::super::Protection,
     format_badge: Option<&str>,
-    image: Option<Arc<Image>>,
+    image: Option<Arc<kontra_ui_pictures::Image>>,
     state: CardState,
     query: &str,
 ) -> El {
@@ -116,19 +92,17 @@ pub(super) fn card(
         pop,
         dim,
     } = state;
-    let small = height < CONTROL * 3.;
+    let small = height < f64::from(CONTROL) * 3.;
     let (size, pad) = if small {
         (TEXT, TIGHT * 1.5)
     } else {
         (TEXT * 1.15, SPACE)
     };
     let foot = row![
-        marked(name, query, size, Fill::from(Color::srgb(1., 1., 1.)))
-            .grow(1)
-            .min_w(0),
+        marked(name, query, f64::from(size), ink()).grow(1).min_w(0),
         caption(count.to_owned())
             .text_size(SMALL * 0.9)
-            .fill(Color::srgb(0.88, 0.88, 0.88))
+            .fill(ink())
             .shrink(0),
     ]
     .gap(SPACE)
@@ -137,16 +111,12 @@ pub(super) fn card(
     let mut top_badges = Vec::new();
     if let Some(tag) = format_badge {
         top_badges.push(
-            row![
-                caption(tag.to_owned())
-                    .text_size(SMALL * 0.78)
-                    .fill(Color::srgb(0.84, 0.84, 0.88))
-            ]
-            .align(Align::Center)
-            .pad((HAIR, TIGHT))
-            .radius(NOTCH)
-            .fill(Color::srgb(0.06, 0.06, 0.08).with_alpha(0.72))
-            .shrink(0),
+            row![caption(tag.to_owned()).text_size(SMALL * 0.78).fill(ink())]
+                .align(Align::Center)
+                .pad((HAIR, TIGHT))
+                .radius(NOTCH)
+                .fill(palette(LookSet::Kontra).card_pill)
+                .shrink(0),
         );
     }
     if protection.is_protected() {
@@ -156,14 +126,14 @@ pub(super) fn card(
                 .align(Align::Center)
                 .pad((NOTCH, TIGHT))
                 .radius(MARK)
-                .fill(Color::srgb(0.08, 0.08, 0.1).with_alpha(0.8))
+                .fill(palette(LookSet::Kontra).card_pill)
                 .shrink(0),
         );
     }
 
     let mut inner = Vec::new();
     let top_pad = if top_badges.is_empty() {
-        0.
+        0.0_f32
     } else {
         let mut top_row = vec![spacer()];
         top_row.extend(top_badges);
@@ -194,7 +164,7 @@ pub(super) fn card(
     if dim > 0.005 {
         layers.push(
             block(Len::Pct(100.), Len::Pct(100.))
-                .fill(Color::srgb(0.04, 0.04, 0.06).with_alpha(dim as f32)),
+                .fill(fade_color(palette(LookSet::Kontra).scrim, dim as f32)),
         );
     }
     let content = stack(layers).w(Len::Pct(100.)).h(Len::Pct(100.)).clip();
@@ -202,31 +172,31 @@ pub(super) fn card(
     let mut card_box = stack![content]
         .w(Len::Pct(100.))
         .h(height)
-        .cursor(Cursor::Hand)
-        .on(State::FocusVisible, |s| {
-            s.stroke(Role::Primary.alpha(0.9)).stroke_width(HAIR)
-        })
+        .cursor(Cursor::Pointer)
+        // MORF2-GAP: no `El::on(State)`; the focus ring is MORF 2's own.
         .focusable()
-        .a11y(A11y::Button)
-        .named(a11y_name)
+        .a11y(a11y_button(a11y_name))
         .id(id.to_owned())
         .shrink(0);
 
     if lift_t > 0.01 {
         let rim = if chosen {
-            0.36
+            0.22
         } else if hovered {
-            0.26
-        } else {
             0.16
+        } else {
+            0.08
         };
         card_box = card_box
-            .shadows([
-                shadow_layer(16., 6., 1.5, 0.58, lift_t),
-                shadow_layer(4., 2., 0.5, 0.62, lift_t),
-            ])
-            .stroke(Color::srgb(1., 1., 1.).with_alpha((rim * lift_t) as f32))
-            .stroke_width(HAIR);
+            // MORF2-GAP: one shadow per element; the closer of v2's two layers.
+            .shadow(
+                0.,
+                (2. * lift_t) as f32,
+                (4. * lift_t) as f32,
+                (0.5 * lift_t) as f32,
+                fade_color(palette(LookSet::Kontra).scrim, (0.62 * lift_t) as f32),
+            )
+            .stroke(fade(Role::Ink, (rim * lift_t) as f32), HAIR);
     }
     card_box
 }
@@ -294,6 +264,9 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         return col![
             caption("Select a library above to browse its presets")
                 .fill(secondary())
+                .wrap_text()
+                .w(Len::Pct(100.))
+                .min_w(0)
                 .pad(SPACE * 2.)
         ];
     };
@@ -304,7 +277,10 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         "Search presets and folders",
         &mut v.preset_search,
     );
-    let search_el = search.el.pad(kit::edges(TIGHT, SPACE, TIGHT, SPACE));
+    let search_el = row![search.el.grow(1.0).min_w(0)]
+        .pad(kit::edges(TIGHT, SPACE, TIGHT, SPACE))
+        .w(Len::Pct(100.))
+        .shrink(0);
 
     let star = icon_button(
         ui,
@@ -370,75 +346,132 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     }
 
     let matched = hits.len();
+    let has_back = depth > 0 && query.is_empty();
+    let folder_h = f64::from(FOLDER);
+    let preset_h = f64::from(CONTROL);
+    let total_items = usize::from(has_back) + subfolders.len() + hits.len();
+    let total_h =
+        (usize::from(has_back) + subfolders.len()) as f64 * folder_h + hits.len() as f64 * preset_h;
+
+    let scroll_y = f64::from(ui.scroll_y("preset-list")).max(0.0);
+    let view_h = ui
+        .rect("preset-list")
+        .map_or(480.0, |r| f64::from(r.h).max(preset_h * 6.0));
+    let overscan = preset_h * 3.0;
+    let vis_top = (scroll_y - overscan).max(0.0);
+    let vis_bot = scroll_y + view_h + overscan;
+
     let mut rows = Vec::new();
-    let mut order: Vec<(String, Option<usize>, f64, f64)> = Vec::new();
-    let mut y = 0.;
+    let mut visible_order: Vec<(usize, String, Option<usize>, f64, f64)> = Vec::new();
+    let mut first_vis_y: Option<f64> = None;
+    let mut last_vis_end_y = 0.0_f64;
+    let mut y = 0.0_f64;
+    let mut item_idx = 0usize;
     let mut open = None;
-    if depth > 0 && query.is_empty() {
-        let id = "folder-up";
-        if ui.get(id).activated() {
-            open = v.folder.split_last().map(|(_, up)| up.to_vec());
+
+    if has_back {
+        if y + folder_h >= vis_top && y <= vis_bot {
+            first_vis_y.get_or_insert(y);
+            last_vis_end_y = y + folder_h;
+            let id = "folder-up";
+            if activated(ui, id) {
+                open = v.folder.split_last().map(|(_, up)| up.to_vec());
+            }
+            rows.push(back_row(id, tidy::library(&l.name), &v.folder));
+            visible_order.push((item_idx, id.to_owned(), None, y, folder_h));
         }
-        rows.push(back_row(id, tidy::library(&l.name), &v.folder));
-        order.push((id.to_owned(), None, y, FOLDER));
-        y += FOLDER;
+        y += folder_h;
+        item_idx += 1;
     }
     for &(name, count) in &subfolders {
-        let mut path = v.folder.clone();
-        path.push(name.to_owned());
-        let id = format!("folder-{}", path.join("/"));
-        if ui.get(id.as_str()).activated() {
-            open = Some(path.clone());
+        if y + folder_h >= vis_top && y <= vis_bot {
+            first_vis_y.get_or_insert(y);
+            last_vis_end_y = y + folder_h;
+            let mut path = v.folder.clone();
+            path.push(name.to_owned());
+            let id = format!("folder-{}", path.join("/"));
+            if activated(ui, id.as_str()) {
+                open = Some(path.clone());
+            }
+            rows.push(folder_row(&id, name, &path, count));
+            visible_order.push((item_idx, id, None, y, folder_h));
         }
-        rows.push(folder_row(&id, name, &path, count));
-        order.push((id, None, y, FOLDER));
-        y += FOLDER;
+        y += folder_h;
+        item_idx += 1;
     }
+    let presets_start_y = y;
     let mut starred = None;
     for &(n, s) in &hits {
-        let id = format!("preset-{n}");
-        let at = (lib, n);
-        let path = l.presets.get(n).map_or("", String::as_str);
-        let file = path.rsplit('/').next().unwrap_or(path);
-        let on = loaded.contains(&file) || v.picked == Some(at);
-        let busy = loading && v.picked == Some(at);
-        let place = s.crumbs.join(" \u{203a} ");
-        let detail = if busy {
-            load_label.as_str()
-        } else if !query.is_empty() {
-            place.as_str()
-        } else {
-            ""
-        };
-        order.push((id.clone(), Some(n), y, CONTROL));
-        y += CONTROL;
-        let row = preset_row(&id, (&s.name, path, detail), &query, on);
-        pick(
-            ui,
-            &id,
-            (&mut v.picked, &mut v.clicked),
-            at,
-            into,
-            loading,
-            out,
-        );
-        let fav = l.favorites.contains(&n);
-        let star = (v.picked == Some(at) || fav).then(|| {
-            let tip = if fav {
-                "Unstar this preset"
+        if y + preset_h >= vis_top && y <= vis_bot {
+            first_vis_y.get_or_insert(y);
+            last_vis_end_y = y + preset_h;
+            let id = format!("preset-{n}");
+            let at = (lib, n);
+            let path = l.presets.get(n).map_or("", String::as_str);
+            let file = path.rsplit('/').next().unwrap_or(path);
+            let on = loaded.contains(&file) || v.picked == Some(at);
+            let busy = loading && v.picked == Some(at);
+            let place = if !busy && !query.is_empty() {
+                s.crumbs.join(" \u{203a} ")
             } else {
-                "Star this preset"
+                String::new()
             };
-            let b = icon_button(ui, format!("fav-{n}"), Icon::Star, tip, fav);
-            if b.changed {
-                starred = Some((n, !fav));
-            }
-            b.el
-        });
-        rows.push(match star {
-            Some(star) => row![row.grow(1).min_w(0), star].align(Align::Center),
-            None => row,
-        });
+            let detail = if busy {
+                load_label.as_str()
+            } else {
+                place.as_str()
+            };
+            visible_order.push((item_idx, id.clone(), Some(n), y, preset_h));
+            let row_key = {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (&s.name, path, detail, query.as_str(), on).hash(&mut h);
+                h.finish()
+            };
+            let memo_slot = browser_memo_id("preset-row", (lib << 20) ^ n);
+            let row = ui.memo(memo_slot, row_key, |_| {
+                preset_row(&id, (&s.name, path, detail), &query, on)
+            });
+            pick(
+                ui,
+                &id,
+                (&mut v.picked, &mut v.clicked),
+                at,
+                into,
+                loading,
+                out,
+            );
+            let fav = l.favorites.contains(&n);
+            let star = (v.picked == Some(at) || fav).then(|| {
+                let tip = if fav {
+                    "Unstar this preset"
+                } else {
+                    "Star this preset"
+                };
+                let b = icon_button(ui, format!("fav-{n}"), Icon::Star, tip, fav);
+                if b.changed {
+                    starred = Some((n, !fav));
+                }
+                b.el
+            });
+            rows.push(match star {
+                Some(star) => row![row.grow(1).min_w(0), star].align(Align::Center),
+                None => row,
+            });
+        }
+        y += preset_h;
+        item_idx += 1;
+    }
+    if total_items > 0 {
+        if let Some(top_pad) = first_vis_y.filter(|&t| t > 0.5) {
+            rows.insert(0, block(HAIR, top_pad).shrink(0));
+        }
+        let bot_pad = (total_h - last_vis_end_y).max(0.0);
+        if bot_pad > 0.5 {
+            rows.push(block(HAIR, bot_pad).shrink(0));
+        }
+        if rows.is_empty() && total_h > 0.0 {
+            rows.push(block(HAIR, total_h).shrink(0));
+        }
     }
     if let Some((n, on)) = starred {
         l.favorites.retain(|&f| f != n);
@@ -448,16 +481,23 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         out.push(Action::StarPreset(lib, n, on));
     }
 
-    let mut to = ui
-        .keys("preset-search")
-        .iter()
-        .any(|k| k.key == Key::Down)
-        .then_some(0);
+    let mut to = (if ui.focused("preset-search") {
+        ui.keys()
+    } else {
+        &[]
+    })
+    .iter()
+    .any(|k| k.key == Key::Down)
+    .then_some(0usize);
     let mut typed = String::new();
-    for (k, (id, _, _, _)) in order.iter().enumerate() {
-        for key in ui.keys(id.as_str()) {
+    for (k, id, _, _, _) in &visible_order {
+        for key in if ui.focused(id.as_str()) {
+            ui.keys()
+        } else {
+            &[]
+        } {
             match key.key {
-                Key::Down => to = Some(k + 1),
+                Key::Down => to = Some(*k + 1),
                 Key::Up => to = k.checked_sub(1),
                 Key::Left if query.is_empty() && depth > 0 => {
                     open = v.folder.split_last().map(|(_, up)| up.to_vec());
@@ -465,24 +505,51 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
                 _ => {}
             }
         }
-        typed.push_str(ui.text(id.as_str()));
+        typed.push_str(&typed_on(ui, id.as_str()));
     }
     type_into(ui, "preset-search", &mut v.preset_search, &typed);
-    if let Some((id, n, top, h)) = to.and_then(|k| order.get(k)) {
-        if let Some(n) = n {
-            v.picked = Some((lib, *n));
+    if let Some(k) = to.filter(|&k| k < total_items) {
+        let back_count = usize::from(has_back);
+        let sub_end = back_count + subfolders.len();
+        let (target_id, target_n, top, h) = if has_back && k == 0 {
+            ("folder-up".to_owned(), None, 0.0, folder_h)
+        } else if k < sub_end {
+            let sub_i = k - back_count;
+            let mut path = v.folder.clone();
+            if let Some(&(name, _)) = subfolders.get(sub_i) {
+                path.push(name.to_owned());
+            }
+            (
+                format!("folder-{}", path.join("/")),
+                None,
+                k as f64 * folder_h,
+                folder_h,
+            )
+        } else {
+            let hit_i = k - sub_end;
+            let n = hits.get(hit_i).map(|&(n, _)| n).unwrap_or(0);
+            (
+                format!("preset-{n}"),
+                Some(n),
+                presets_start_y + hit_i as f64 * preset_h,
+                preset_h,
+            )
+        };
+        if let Some(n) = target_n {
+            v.picked = Some((lib, n));
         }
-        ui.focus(id.as_str());
-        follow(ui, "preset-list", *top, *h);
+        ui.focus(target_id.as_str());
+        follow(ui, "preset-list", top, h);
     }
     if let Some(path) = open {
         v.folder = path;
-        ui.set_scroll("preset-list", [0., 0.]);
+        ui.set_scroll_y("preset-list", 0.0);
     }
-    if v.reveal && ui.scene().is_some() {
+    if v.reveal && ui.rect("browser-column").is_some() {
         let want = v.picked.filter(|p| p.0 == lib).map(|p| p.1);
-        if let Some((_, _, top, _)) = order.iter().find(|o| o.1.is_some() && o.1 == want) {
-            ui.set_scroll("preset-list", [0., (top - CONTROL * 3.).max(0.)]);
+        if let Some(hit_i) = want.and_then(|w| hits.iter().position(|&(n, _)| n == w)) {
+            let top = presets_start_y + hit_i as f64 * preset_h;
+            ui.set_scroll_y("preset-list", (top - preset_h * 3.).max(0.) as f32);
         }
         v.reveal = false;
     }
@@ -501,8 +568,8 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let mut head_items = vec![
         body(tidy::library(&l.name).to_owned())
             .text_size(TEXT)
-            .text_weight(Weight::SEMIBOLD)
-            .fill(Role::Ink)
+            .axes(&[("wght", kontra_design::WEIGHT_SEMIBOLD)])
+            .fill(ink())
             .lines(1)
             .grow(1)
             .min_w(0)
@@ -527,7 +594,7 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             .align(Align::Center)
             .pad((NOTCH, TIGHT))
             .radius(MARK)
-            .fill(Color::srgb(0.08, 0.08, 0.1).with_alpha(0.85))
+            .fill(palette(LookSet::Kontra).card_pill)
             .tip(detail.clone())
             .shrink(0)
             .id("library-protection-badge"),
@@ -563,7 +630,7 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
                     glyph(Icon::Lock, TEXT, Fill::from(amber())),
                     body(format!("Protected library ({system})"))
                         .text_size(TEXT)
-                        .text_weight(Weight::SEMIBOLD)
+                        .axes(&[("wght", kontra_design::WEIGHT_SEMIBOLD)])
                         .fill(amber())
                         .lines(1)
                         .min_w(0),
@@ -589,35 +656,29 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         }
         (false, _) => col(rows).scroll().id("preset-list").min_h(0).grow(1),
     };
-    col![
-        header,
-        search_el,
-        list.when(l.offline.is_some(), |e| e.opacity(0.5))
-    ]
+    col![header, search_el, list]
 }
 
 fn folder_row(id: &str, name: &str, path: &[String], count: usize) -> El {
-    interactive(
-        row![
-            glyph(Icon::Folder, TEXT, secondary()),
-            body(name.to_owned())
-                .text_size(TEXT + HAIR)
-                .text_weight(Weight::SEMIBOLD)
-                .fill(Role::Ink)
-                .lines(1)
-                .min_w(0)
-                .grow(1),
-            caption(count.to_string()).fill(secondary()).shrink(0),
-        ]
-        .gap(SPACE)
-        .align(Align::Center)
-        .h(FOLDER)
-        .w(Len::Pct(100.))
-        .pad((SPACE, 0.)),
-    )
+    row![
+        glyph(Icon::Folder, TEXT, secondary()),
+        body(name.to_owned())
+            .text_size(TEXT + HAIR)
+            .axes(&[("wght", kontra_design::WEIGHT_SEMIBOLD)])
+            .fill(ink())
+            .lines(1)
+            .min_w(0)
+            .grow(1),
+        caption(count.to_string()).fill(secondary()).shrink(0),
+    ]
+    .gap(SPACE)
+    .align(Align::Center)
+    .h(FOLDER)
+    .w(Len::Pct(100.))
+    .pad((SPACE, 0.0))
     .focusable()
-    .a11y(A11y::Button)
-    .named(name.to_owned())
+    .cursor(Cursor::Pointer)
+    .a11y(a11y_button(name.to_owned()))
     .tip(path.join(" \u{203a} "))
     .id(id.to_owned())
 }
@@ -640,8 +701,8 @@ fn back_row(id: &str, library: &str, path: &[String]) -> El {
         caption("\u{203a}").fill(secondary()).shrink(0),
         body(here.clone())
             .text_size(TEXT + HAIR)
-            .text_weight(Weight::SEMIBOLD)
-            .fill(Role::Ink)
+            .axes(&[("wght", kontra_design::WEIGHT_SEMIBOLD)])
+            .fill(ink())
             .lines(1)
             .min_w(0)
             .grow(1),
@@ -650,47 +711,41 @@ fn back_row(id: &str, library: &str, path: &[String]) -> El {
         .chain(path.iter().map(String::as_str))
         .collect::<Vec<_>>()
         .join(" \u{203a} ");
-    interactive(
-        row(parts)
-            .gap(TIGHT)
-            .align(Align::Center)
-            .h(FOLDER)
-            .w(Len::Pct(100.))
-            .pad((SPACE, 0.))
-            .fill(Role::Ink.alpha(0.04)),
-    )
-    .focusable()
-    .a11y(A11y::Button)
-    .named(format!("Back to {parent}"))
-    .tip(whole)
-    .id(id.to_owned())
+    row(parts)
+        .gap(TIGHT)
+        .align(Align::Center)
+        .h(FOLDER)
+        .w(Len::Pct(100.))
+        .pad((SPACE, 0.0))
+        .fill(fade(Role::Ink, 0.04))
+        .focusable()
+        .cursor(Cursor::Pointer)
+        .a11y(a11y_button(format!("Back to {parent}")))
+        .tip(whole)
+        .id(id.to_owned())
 }
 
 fn preset_row(id: &str, (name, path, detail): (&str, &str, &str), query: &str, on: bool) -> El {
-    interactive(
-        row![
-            selection_mark(NOTCH, on),
-            marked(name, query, TEXT, Fill::from(Role::Ink))
-                .grow(1)
-                .min_w(0),
-            caption(detail.to_owned())
-                .fill(secondary())
-                .lines(1)
-                .min_w(0)
-                .shrink(2),
-        ]
-        .gap(SPACE - NOTCH)
-        .align(Align::Center)
-        .pad(kit::edges(0., SPACE, 0., 0.))
-        .h(CONTROL)
-        .w(Len::Pct(100.))
-        .when(on, |e| e.fill(Role::Raised))
-        .focusable()
-        .a11y(A11y::Button)
-        .named(name.to_owned())
-        .tip(path.to_owned())
-        .id(id.to_owned()),
-    )
+    row![
+        selection_mark(NOTCH, on),
+        marked(name, query, f64::from(TEXT), ink()).grow(1).min_w(0),
+        caption(detail.to_owned())
+            .fill(secondary())
+            .lines(1)
+            .min_w(0)
+            .shrink(2),
+    ]
+    .gap(SPACE - NOTCH)
+    .align(Align::Center)
+    .pad(kit::edges(0., SPACE, 0., 0.))
+    .h(CONTROL)
+    .w(Len::Pct(100.))
+    .when(on, |e| e.fill(raised()))
+    .focusable()
+    .a11y(a11y_button(name.to_owned()))
+    .cursor(Cursor::Pointer)
+    .tip(path.to_owned())
+    .id(id.to_owned())
 }
 
 /// The focused part: the first one open, else the first.
@@ -717,11 +772,12 @@ pub(super) fn pick(
     loading: bool,
     out: &mut Vec<Action>,
 ) {
-    let r = ui.get(id);
-    let again = r.clicked
+    let is_clicked = ui.clicked(id);
+    let key_activated = activated(ui, id) && !is_clicked;
+    let again = is_clicked
         && *picked == Some((library, preset))
         && clicked.is_some_and(|t| t.elapsed() < DOUBLE_CLICK);
-    if again || r.key_activated {
+    if again || key_activated {
         *clicked = None;
         if !loading {
             out.push(Action::Load {
@@ -730,18 +786,22 @@ pub(super) fn pick(
                 into,
             });
         }
-    } else if r.clicked {
+    } else if is_clicked {
         *picked = Some((library, preset));
         *clicked = Some(Instant::now());
     }
-    if r.dragged && ui.dragging::<Carried>().is_none() {
+    if ui.dragged(id) && ui.dragging::<Carried>().is_none() {
         *picked = Some((library, preset));
         ui.start_drag(id, Carried { library, preset });
     }
 }
 
 /// The first decoded cover picture of a library (requesting up to [`COVERS`]).
-pub(crate) fn cover(covers: &mut Pictures, lib: usize, art: &[String]) -> Option<Arc<Image>> {
+pub(crate) fn cover(
+    covers: &mut Pictures,
+    lib: usize,
+    art: &[String],
+) -> Option<Arc<kontra_ui_pictures::Image>> {
     let meta = ImageMeta::default();
     art.iter()
         .take(COVERS)

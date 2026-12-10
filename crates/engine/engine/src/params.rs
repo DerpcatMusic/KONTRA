@@ -2,137 +2,23 @@
 //! envelope stages and controller values. Values arrive in normalized
 //! `0..=1_000_000` units and are mapped through the script plan's parameter laws.
 
+use kontra_behaviour::mod_pars::{
+    get_amp_stage, get_mod_par, get_sym_group_par, group_held, group_held_at, in_unit, is_amp_slot,
+    set_amp_stage, set_follower_par, set_glide_coef_unit, set_group_amp_envelope,
+    set_group_envelope_point, set_group_lfo, set_lfo_delay_unit, set_mod_par, set_mod_subtype,
+    set_route_depth_par, set_sym_group_par,
+};
 use kontra_ir as ir;
 use kontra_plan::par_laws::{
-    CUBE, SIGNED_CUBE, SQUARE, STAGE_10S, STAGE_15S, STAGE_25S, attack_shape, attack_x,
-    routed_envelope, routed_index, setting, stage_point, stage_setting,
+    CUBE, SIGNED_CUBE, SQUARE, attack_shape, attack_x, routed_envelope, routed_index, setting,
+    stage_point, stage_setting,
 };
-use kontra_plan::route_depth::{has_depth, set_signed, signed};
-use kontra_voice::{Ahdsr, Quality, Unit};
+use kontra_plan::route_depth::{has_depth, signed};
 
-use crate::plan::{Group, Holder, addressed, is_dbd};
+use crate::plan::{Group, Holder, addressed};
 use crate::{Engine, EnginePar, Kind, Level};
 
-const fn exp_affine(base: f32, shift: f32, scale: f32) -> ir::Law {
-    ir::Law::ExpAffine {
-        base,
-        offset: 0.0,
-        factor: 1.0,
-        shift,
-        scale,
-    }
-}
-
-/// Glide portamento (`0..2500` ms) and envelope follower attack/release (`5..2500` / `40..2500` ms).
-const GLIDE_MS: ir::Law = exp_affine(1_251.0, -1.0, 2.0);
-const ENVF_ATTACK_MS: ir::Law = exp_affine(2_502.0 / 7.0, -2.0 / 7.0, 7.0);
-const ENVF_RELEASE_MS: ir::Law = exp_affine(2_502.0 / 42.0, -2.0 / 42.0, 42.0);
-
-/// Single-source-of-truth index tables for wavetable enum parameters.
-const TABLE_QUALITIES: [Quality; 4] =
-    [Quality::Lofi, Quality::Medium, Quality::High, Quality::Best];
-const MOD_OSC_UNITS: [Unit; 3] = [Unit::Semitones, Unit::Ratio, Unit::Hz];
-
 pub(crate) use kontra_plan::par_values::{BUS_OFFSET, LevelPar, RackScheme, effect_par, level_par};
-
-#[inline]
-pub(super) fn ms_to_frames(ms: f64, rate: u32) -> u32 {
-    (ms * f64::from(rate) / 1000.0).round() as u32
-}
-
-#[inline]
-fn frames_to_ms(frames: u32, rate: u32) -> f64 {
-    f64::from(frames) * 1000.0 / f64::from(rate)
-}
-
-/// Single source of truth for symmetric AHDSR amp-envelope stage get/set laws.
-macro_rules! amp_stage_pars {
-    ($( $par:ident => $field:ident : $law:ident ),* $(,)?) => {
-        fn get_amp_stage(e: &Ahdsr, par: EnginePar, rate: u32) -> Option<f64> {
-            match par {
-                $( EnginePar::$par => Some(stage_setting(&$law, frames_to_ms(e.$field, rate))), )*
-                EnginePar::Sustain => Some(setting(&CUBE, f64::from(e.sustain))),
-                EnginePar::AttackCurve => Some(attack_x(e.attack_shape)),
-                _ => None,
-            }
-        }
-
-        fn set_amp_stage(e: &mut Ahdsr, par: EnginePar, x: f64, rate: u32) -> bool {
-            match par {
-                $( EnginePar::$par => { e.$field = ms_to_frames($law.eval_f64(x), rate); true } )*
-                EnginePar::Sustain => { e.sustain = CUBE.eval_f64(x) as f32; true }
-                EnginePar::AttackCurve => { e.attack_shape = attack_shape(x); true }
-                _ => false,
-            }
-        }
-    };
-}
-
-amp_stage_pars! {
-    Attack => attack: STAGE_15S,
-    Hold => hold: STAGE_15S,
-    Decay => decay: STAGE_25S,
-    Release => release: STAGE_25S,
-}
-
-/// Single source of truth for symmetric group/wavetable/LFO/glide get/set parameters.
-macro_rules! sym_group_pars {
-    ($( $pat:pat => get($g:ident, $slot:ident) $get:expr ; set($gm:ident, $sm:ident, $val:ident, $x:ident) $set:expr ),* $(,)?) => {
-        fn get_sym_group_par(group: &Group, par: EnginePar, slot: i32) -> Option<i32> {
-            match par {
-                $( $pat => { let ($g, $slot) = (group, slot); $get } )*
-                _ => None,
-            }
-        }
-
-        fn set_sym_group_par(group: &mut Group, par: EnginePar, slot: i32, value: i32, x: f64) -> Option<bool> {
-            match par {
-                $( $pat => Some({ let ($gm, $sm, $val, $x) = (group, slot, value, x); $set }), )*
-                _ => None,
-            }
-        }
-    };
-}
-
-sym_group_pars! {
-    EnginePar::Wavetable(v) =>
-        get(g, _s) { let mut r = g.wavetable?; Some((f64::from(*crate::voice_gain::table_value(&mut r, v)?) * 1e6).round() as i32) };
-        set(g, _s, _v, x) g.wavetable.as_mut().and_then(|r| crate::voice_gain::table_value(r, v)).map(|r| *r = x as f32).is_some(),
-    EnginePar::InharmonicOn =>
-        get(g, _s) Some(i32::from(g.wavetable?.inharmonic.on));
-        set(g, _s, v, _x) g.wavetable.as_mut().map(|t| t.inharmonic.on = v != 0).is_some(),
-    EnginePar::TableModWave =>
-        get(g, _s) Some(i32::from(g.wavetable?.modosc.wave));
-        set(g, _s, v, _x) g.wavetable.as_mut().zip(u8::try_from(v).ok().filter(|&w| w <= 8)).map(|(t, w)| t.modosc.wave = w).is_some(),
-    EnginePar::TableQuality =>
-        get(g, _s) { let q = g.wavetable?.quality; TABLE_QUALITIES.iter().position(|&v| v == q).map(|i| i as i32) };
-        set(g, _s, v, _x) g.wavetable.as_mut().zip(usize::try_from(v).ok().and_then(|i| TABLE_QUALITIES.get(i).copied())).map(|(t, q)| t.quality = q).is_some(),
-    EnginePar::ModOscUnit =>
-        get(g, _s) { let u = g.wavetable?.modosc.unit; MOD_OSC_UNITS.iter().position(|&v| v == u).map(|i| i as i32) };
-        set(g, _s, v, _x) g.wavetable.as_mut().zip(usize::try_from(v).ok().and_then(|i| MOD_OSC_UNITS.get(i).copied())).map(|(t, u)| t.modosc.unit = u).is_some(),
-    EnginePar::LfoRetrigger =>
-        get(g, s) Some(i32::from(g.lfo(s)?.clock == ir::Clock::Voice));
-        set(g, s, v, _x) g.lfo_mut(s).is_some_and(|l| { l.clock = if v >= 1 { ir::Clock::Voice } else { ir::Clock::Free }; true }),
-    EnginePar::LfoFade =>
-        get(g, s) Some((stage_setting(&STAGE_10S, f64::from(g.lfo(s)?.fade_ms)) * 1e6).round() as i32);
-        set(g, s, _v, x) g.lfo_mut(s).is_some_and(|l| { l.fade_ms = STAGE_10S.eval_f64(x) as f32; true }),
-    EnginePar::LfoNormalize =>
-        get(g, s) Some(match g.lfo(s)?.wave { ir::Wave::Multi { normalize, .. } => i32::from(normalize), _ => 0 });
-        set(g, s, v, _x) g.lfo_mut(s).is_some_and(|l| { if let ir::Wave::Multi { normalize, .. } = &mut l.wave { *normalize = v != 0; } true }),
-    EnginePar::GlideCoef =>
-        get(g, _s) Some((stage_setting(&GLIDE_MS, f64::from(g.glide?.seconds * 1000.0)) * 1e6).round() as i32);
-        set(g, _s, _v, x) g.glide.as_mut().is_some_and(|gl| { gl.seconds = (GLIDE_MS.eval_f64(x) / 1000.0) as f32; true }),
-    EnginePar::ModBypass =>
-        get(g, s) Some(i32::from(g.mods.iter().find(|m| i32::from(m.slot) == s)?.bypass));
-        set(g, s, v, _x) {
-            let mut any = false;
-            for m in g.mods.iter_mut().filter(|m| i32::from(m.slot) == s) { m.bypass = v != 0; any = true; }
-            any
-        },
-    EnginePar::KeyTracking =>
-        get(g, _s) Some(i32::from(g.keytrack != 0.0));
-        set(g, _s, v, _x) { g.keytrack = if v != 0 { 1.0 } else { 0.0 }; true },
-}
 
 impl Engine {
     /// What the running script's parameter id `id` changes.
@@ -156,18 +42,6 @@ impl Engine {
         self.groups.get_mut(usize::try_from(group).ok()?)
     }
 
-    /// Looks up `value` in an indexable `Option<T>` table on the running script plan.
-    fn script_table<T: Copy>(
-        &self,
-        value: i32,
-        table: impl FnOnce(&crate::ScriptPlan) -> &[Option<T>],
-    ) -> Option<T> {
-        table(self.script()?)
-            .get(usize::try_from(value).ok()?)
-            .copied()
-            .flatten()
-    }
-
     /// Whether `par` at this address names nothing here: a group, bus,
     /// slot, LFO, route or modulator the instrument lacks.
     pub(crate) fn absent(&mut self, par: i32, group: i32, slot: i32, generic: i32) -> bool {
@@ -181,6 +55,12 @@ impl Engine {
             return true;
         }
         let found = self.engine_par(par).zip(self.script());
+        if let Some((EnginePar::Opaque(key) | EnginePar::GroupHeld { key, .. }, _)) = found
+            && let Some(is_abs) =
+                kontra_behaviour::engine_pars::is_special_absent(key, group, self.groups.len())
+        {
+            return is_abs;
+        }
         match found.map(|(p, s)| (p, s.holder(p))) {
             Some(_) if usize::try_from(group).is_ok_and(|g| g >= self.groups.len()) => true,
             Some((_, H::Slot)) => !matches!(self.slot_mut(group, slot, generic), Some(Some(_))),
@@ -360,22 +240,31 @@ impl Engine {
     }
 
     pub(crate) fn reverb_value(&self, par: EnginePar, raw: i32) -> Option<(ir::ReverbPar, f32)> {
+        Self::reverb_value_with(self.script()?, par, raw)
+    }
+
+    fn reverb_value_with(
+        script: &crate::ScriptPlan,
+        par: EnginePar,
+        raw: i32,
+    ) -> Option<(ir::ReverbPar, f32)> {
         let EnginePar::Reverb(which) = par else {
             return None;
         };
-        let law = self.script()?.reverb_laws.get(which);
+        let law = script.reverb_laws.get(which);
         Some((which, law.eval(raw.clamp(0, 1_000_000) as f32 / 1e6)))
     }
 
-    fn set_reverb(
+    fn set_reverb_with(
         &mut self,
+        script: &crate::ScriptPlan,
         par: EnginePar,
         value: i32,
         group: i32,
         slot: i32,
         generic: i32,
     ) -> bool {
-        let Some((which, value)) = self.reverb_value(par, value) else {
+        let Some((which, value)) = Self::reverb_value_with(script, par, value) else {
             return false;
         };
         if let Some(ir::EffectKind::Reverb(r)) =
@@ -386,6 +275,24 @@ impl Engine {
         } else {
             false
         }
+    }
+
+    fn get_reverb_with(
+        &mut self,
+        script: &crate::ScriptPlan,
+        which: ir::ReverbPar,
+        group: i32,
+        slot: i32,
+        generic: i32,
+    ) -> Option<i32> {
+        let ir::EffectKind::Reverb(reverb) = &self.effect_mut(group, slot, generic)?.kind else {
+            return None;
+        };
+        let physical = f64::from(reverb.control(which));
+        let value = script.reverb_laws.get(which).inverse_f64(physical)?;
+        value
+            .is_finite()
+            .then(|| (value * 1e6).round().clamp(0.0, 1e6) as i32)
     }
 
     pub(crate) fn set_group_level(&mut self, action: kontra_vm::Action, group: i32, value: i32) {
@@ -444,8 +351,31 @@ impl Engine {
             return Some(0);
         }
         let par = self.engine_par(par)?;
+        self.get_resolved_engine_par_with(None, par, group, slot, generic)
+    }
+
+    /// Directly reads a pre-resolved [`EnginePar`] using an explicit caller `script`
+    /// table for knob-law, reverb, and modulation lookups.
+    pub fn get_resolved_engine_par_with(
+        &mut self,
+        script: Option<&crate::ScriptPlan>,
+        par: EnginePar,
+        group: i32,
+        slot: i32,
+        generic: i32,
+    ) -> Option<i32> {
+        let generic = if matches!(par, EnginePar::SendLevel(_)) && group < 0 && generic == 0 {
+            1
+        } else {
+            generic
+        };
+        let plan = std::sync::Arc::clone(&self.plan);
+        let active_script = script.or_else(|| plan.scripts.get(usize::from(self.running.slot)));
         match par {
             EnginePar::Opaque(name) => {
+                if let Some(v) = self.get_special_par(name, group, slot, generic) {
+                    return Some(v);
+                }
                 let (at, slot) = slot_at(group, slot, generic)?;
                 return self
                     .behaviour
@@ -455,27 +385,21 @@ impl Engine {
                     .map(|h| h.3);
             }
             EnginePar::GroupHeld { key, .. } => {
+                if let Some(v) = self.get_special_par(key, group, slot, generic) {
+                    return Some(v);
+                }
                 let held = &self.group_mut(group)?.held;
                 return Some(group_held(held, key, slot).map_or(0, |h| h.2));
             }
             EnginePar::OutputChannel => return self.output_channel(group, generic),
-            EnginePar::Knob(n) => return self.knob(n, group, slot, generic),
+            EnginePar::Knob(n) => {
+                return active_script.and_then(|s| self.knob_with(s, n, group, slot, generic));
+            }
             EnginePar::EffectSubtype => return self.subtype(group, slot, generic),
             EnginePar::SlotKind => return self.effect_type(group, slot, generic),
             EnginePar::Reverb(which) => {
-                let ir::EffectKind::Reverb(reverb) = &self.effect_mut(group, slot, generic)?.kind
-                else {
-                    return None;
-                };
-                let physical = f64::from(reverb.control(which));
-                let value = self
-                    .script()?
-                    .reverb_laws
-                    .get(which)
-                    .inverse_f64(physical)?;
-                return value
-                    .is_finite()
-                    .then(|| (value * 1e6).round().clamp(0.0, 1e6) as i32);
+                return active_script
+                    .and_then(|s| self.get_reverb_with(s, which, group, slot, generic));
             }
             _ => {}
         }
@@ -504,6 +428,12 @@ impl Engine {
             };
             return Some((x * 1e6).round() as i32);
         }
+        if let EnginePar::Wavetable(v) = par {
+            let mut r = g.wavetable?;
+            return Some(
+                (f64::from(*crate::voice_gain::table_value(&mut r, v)?) * 1e6).round() as i32,
+            );
+        }
         if let Some(val) = get_sym_group_par(g, par, slot) {
             return Some(val);
         }
@@ -521,7 +451,7 @@ impl Engine {
             EnginePar::ModOscKind => {
                 let kind = g.wavetable?.modosc.kind;
                 return i32::try_from(
-                    self.script()?
+                    active_script?
                         .mod_kinds
                         .iter()
                         .position(|k| *k == Some(kind))?,
@@ -531,7 +461,7 @@ impl Engine {
             EnginePar::WarpMode(n) => {
                 let w = g.wavetable?.warps.get(usize::from(n)).copied()?;
                 return i32::try_from(
-                    self.script()?
+                    active_script?
                         .warp_modes
                         .iter()
                         .position(|m| *m == Some((w.shape, w.shaper)))?,
@@ -547,8 +477,7 @@ impl Engine {
                     }
                     _ => false,
                 };
-                return self
-                    .script()?
+                return active_script?
                     .lfo_units
                     .iter()
                     .position(same)
@@ -633,76 +562,115 @@ impl Engine {
         let Some(par) = self.engine_par(par) else {
             return false;
         };
+        self.apply_resolved_engine_par(None, par, value, group, slot, generic)
+    }
+
+    fn apply_resolved_engine_par(
+        &mut self,
+        script: Option<&crate::ScriptPlan>,
+        par: EnginePar,
+        value: i32,
+        group: i32,
+        slot: i32,
+        generic: i32,
+    ) -> bool {
+        let generic = if matches!(par, EnginePar::SendLevel(_)) && group < 0 && generic == 0 {
+            1
+        } else {
+            generic
+        };
         match par {
-            EnginePar::Opaque(name) => return self.hold(name, value, group, slot, generic),
+            EnginePar::Opaque(name) => {
+                if let Some(handled) = self.set_special_par(name, value, group, slot, generic) {
+                    return handled;
+                }
+                return self.hold(name, value, group, slot, generic);
+            }
             EnginePar::GroupHeld { key, set } => {
+                if set != ir::HeldSet::Drop
+                    && let Some(handled) = self.set_special_par(key, value, group, slot, generic)
+                {
+                    return handled;
+                }
                 let held = self.group_mut(group).and_then(|g| {
                     let at = g.held.iter().position(|h| group_held_at(h, key, slot))?;
                     g.held.get_mut(at)
                 });
                 if let (Some(h), Some(v)) = (held, set.apply(value)) {
                     h.2 = v;
+                    if kontra_behaviour::source_mode::is_source_mode_key(key)
+                        && let Ok(gi) = usize::try_from(group)
+                        && let Some(g) = self.groups.get(gi)
+                    {
+                        for s in self.voices.iter_mut().filter(|s| s.voice.is_active()) {
+                            if let Some(z) = self
+                                .plan
+                                .zones
+                                .get(s.zone)
+                                .filter(|z| z.group as usize == gi)
+                            {
+                                kontra_behaviour::source_mode::attach_group_mode(
+                                    &mut s.voice,
+                                    self.rate,
+                                    z.region.end.saturating_sub(z.region.start),
+                                    &g.held,
+                                    None,
+                                );
+                            }
+                        }
+                    }
                 }
                 return true;
             }
             EnginePar::OutputChannel => return self.set_output_channel(value, group, generic),
             _ => {}
         }
+        let plan = std::sync::Arc::clone(&self.plan);
+        let active_script = script.or_else(|| plan.scripts.get(usize::from(self.running.slot)));
         if self.set_level(par, value, group, generic)
-            || self.set_knob(par, value, group, slot, generic)
+            || active_script
+                .is_some_and(|s| self.set_knob_with(s, par, value, group, slot, generic))
             || (par == EnginePar::EffectSubtype && self.set_shape(value, group, slot, generic))
             || self.set_effect(par, value, group, slot, generic)
-            || self.set_reverb(par, value, group, slot, generic)
+            || active_script
+                .is_some_and(|s| self.set_reverb_with(s, par, value, group, slot, generic))
             || (par == EnginePar::ReverbNetwork
-                && self.set_reverb_network(value, group, slot, generic))
+                && active_script
+                    .is_some_and(|s| self.set_reverb_network_with(s, value, group, slot, generic)))
         {
             return true;
         }
         let x = f64::from(value.clamp(0, 1_000_000)) / 1e6;
+        let idx = usize::try_from(value).ok();
         let needs_unit = matches!(
             par,
             EnginePar::LfoUnit | EnginePar::LfoDelayUnit | EnginePar::GlideCoefUnit
         ) || par.env_unit_index().is_some();
         let unit = needs_unit
-            .then(|| self.script_table(value, |s| &s.lfo_units))
+            .then(|| active_script.zip(idx)?.0.lfo_units.get(idx?)?.to_owned())
             .flatten();
         let mode = matches!(par, EnginePar::WarpMode(_))
-            .then(|| self.script_table(value, |s| &s.warp_modes))
+            .then(|| active_script.zip(idx)?.0.warp_modes.get(idx?)?.to_owned())
             .flatten();
         let kind = (par == EnginePar::ModOscKind)
-            .then(|| self.script_table(value, |s| &s.mod_kinds))
+            .then(|| active_script.zip(idx)?.0.mod_kinds.get(idx?)?.to_owned())
             .flatten();
         let tempo = self.tempo;
         let Some(g) = self.group_mut(group) else {
             return false;
         };
-        let set = if let Some(handled) = set_sym_group_par(g, par, slot, value, x) {
+        let set = if let EnginePar::Wavetable(v) = par {
+            g.wavetable
+                .as_mut()
+                .and_then(|r| crate::voice_gain::table_value(r, v))
+                .map(|r| *r = x as f32)
+                .is_some()
+        } else if let Some(handled) = set_sym_group_par(g, par, slot, value, x) {
             handled
         } else {
             match par {
                 EnginePar::RouteIntensity | EnginePar::RouteDepth => {
-                    let is_intensity = par == EnginePar::RouteIntensity;
-                    let mag = if is_intensity {
-                        SQUARE.eval_f64(x)
-                    } else {
-                        SIGNED_CUBE.eval_f64(x)
-                    } as f32;
-                    let saved = uncarried(g, slot, generic)
-                        .map(|d| *d = if is_intensity { d.signum() * mag } else { mag });
-                    match g.mod_mut(slot, generic) {
-                        Some(m) => {
-                            let mut r = m.route;
-                            let depth = if is_intensity {
-                                signed(&r).unwrap_or(1.0).signum() * mag
-                            } else {
-                                mag
-                            };
-                            let set = set_signed(&mut r, depth);
-                            m.route = r;
-                            set
-                        }
-                        None => saved.is_some(),
-                    }
+                    set_route_depth_par(g, par, x, slot, generic)
                 }
                 EnginePar::ModOscKind => g
                     .wavetable
@@ -724,31 +692,12 @@ impl Engine {
                     }
                     _ => false,
                 },
-                EnginePar::LfoDelayUnit => {
-                    let Some(l) = g.lfo_mut(slot) else {
-                        return false;
-                    };
-                    if let Some(u) = unit {
-                        if let Some(ms) = sync_ms(u, tempo) {
-                            l.fade_ms = ms.min(10_002.0);
-                        }
-                        if let Some(sync) = g.mod_sync.slot_mut(slot) {
-                            sync.lfo_delay_unit = value as u8;
-                        }
-                    }
-                    true
-                }
-                EnginePar::GlideCoefUnit => g.glide.as_mut().is_some_and(|gl| {
-                    if let Some(u) = unit {
-                        g.mod_sync.glide_unit = value as u8;
-                        if let Some(ms) = sync_ms(u, tempo) {
-                            gl.seconds = ms / 1000.0;
-                        }
-                    }
-                    true
-                }),
+                EnginePar::LfoDelayUnit => set_lfo_delay_unit(g, slot, value, unit, tempo),
+                EnginePar::GlideCoefUnit => set_glide_coef_unit(g, value, unit, tempo),
                 EnginePar::IntModType => true,
-                EnginePar::IntModSubtype => set_mod_subtype(g, slot, value),
+                EnginePar::IntModSubtype => {
+                    set_mod_subtype(g, slot, value, routed_index(g, slot), is_amp_slot(g, slot))
+                }
                 _ => return self.set_mod_or_envelope(par, value, x, unit, group, slot, generic),
             }
         };
@@ -891,38 +840,12 @@ impl Engine {
         }
     }
 
-    pub(crate) fn set_amp_envelope(
-        &mut self,
-        group: i32,
-        [
-            attack,
-            hold,
-            decay,
-            sustain,
-            release,
-            attack_shape,
-            fall_shape,
-            delay,
-        ]: [f32; 8],
-    ) -> bool {
-        let rate = f64::from(self.rate);
+    pub(crate) fn set_amp_envelope(&mut self, group: i32, params: [f32; 8]) -> bool {
+        let rate = self.rate;
         let Some(g) = self.group_mut(group) else {
             return false;
         };
-        let frames = |s: f32| (f64::from(s.max(0.0)) * rate).round() as u32;
-        g.envelope = Ahdsr {
-            attack: frames(attack),
-            hold: frames(hold),
-            decay: frames(decay),
-            sustain: sustain.clamp(0.0, 1.0),
-            release: frames(release).max(1),
-            attack_shape,
-            decay_shape: fall_shape,
-            release_shape: fall_shape,
-            delay: frames(delay),
-            lag: 0,
-            ..g.envelope
-        };
+        set_group_amp_envelope(g, rate, params);
         true
     }
 
@@ -933,19 +856,8 @@ impl Engine {
         point: i32,
         to: ir::Breakpoint,
     ) -> bool {
-        let Some(p) = self
-            .group_mut(group)
-            .and_then(|g| g.envelopes.get_mut(usize::try_from(index).ok()?))
-            .and_then(|e| e.points.get_mut(usize::try_from(point).ok()?))
-        else {
-            return false;
-        };
-        *p = ir::Breakpoint {
-            ms: to.ms.max(0.0),
-            level: to.level,
-            curve: to.curve,
-        };
-        true
+        self.group_mut(group)
+            .is_some_and(|g| set_group_envelope_point(g, index, point, to))
     }
 
     pub(crate) fn set_lfo(
@@ -956,24 +868,8 @@ impl Engine {
         rate: Option<ir::Rate>,
         clock: Option<ir::Clock>,
     ) -> bool {
-        let Some(lfo) = self
-            .group_mut(group)
-            .and_then(|g| g.lfos.get_mut(usize::try_from(index).ok()?))
-        else {
-            return false;
-        };
-        if let Some(wave) = wave {
-            lfo.wave = wave;
-        }
-        if let Some(rate) =
-            rate.filter(|r| matches!(r, ir::Rate::Hz(x) | ir::Rate::Beats(x) if *x > 0.0))
-        {
-            lfo.rate = rate;
-        }
-        if let Some(clock) = clock {
-            lfo.clock = clock;
-        }
-        true
+        self.group_mut(group)
+            .is_some_and(|g| set_group_lfo(g, index, wave, rate, clock))
     }
 
     pub(crate) fn set_controller(&mut self, controller: i32, value: i32) {
@@ -1022,41 +918,204 @@ impl Engine {
     }
 
     pub(crate) fn refresh_all(&mut self, cc: Option<u8>) {
+        if !self.is_tracing() && (self.in_dispatch || self.running.context.is_some()) {
+            match cc {
+                None => self.deferred_refresh_all = true,
+                Some(c) if c < 128 => self.deferred_refresh_cc |= 1u128 << c,
+                Some(_) => self.deferred_refresh_all = true,
+            }
+            return;
+        }
         self.refresh_voices(cc, |_, _| true);
     }
-}
 
-fn uncarried(g: &mut Group, slot: i32, target: i32) -> Option<&mut f32> {
-    let r = g.routes.iter_mut().find(|r| i32::from(r.slot) == slot)?;
-    r.depths.get_mut(usize::try_from(target.max(0)).ok()?)
-}
-
-fn in_unit(rate: ir::Rate, unit: ir::Rate, tempo: f32) -> ir::Rate {
-    let sec_per_beat = 60.0 / tempo.clamp(1.0, 999.0);
-    let seconds = match rate {
-        ir::Rate::Hz(hz) => 1.0 / hz.max(1e-3),
-        ir::Rate::Beats(beats) => beats * sec_per_beat,
-        ir::Rate::Steps { beats, count } => beats * count * sec_per_beat,
-    };
-    match (unit, rate) {
-        (ir::Rate::Hz(_), ir::Rate::Hz(_)) => rate,
-        (ir::Rate::Hz(_), _) => ir::Rate::Hz(1.0 / seconds),
-        (ir::Rate::Steps { beats, .. }, ir::Rate::Steps { count, .. }) => {
-            ir::Rate::Steps { beats, count }
+    pub(crate) fn flush_deferred_refreshes(&mut self) {
+        if self.deferred_refresh_all {
+            self.deferred_refresh_all = false;
+            self.deferred_refresh_cc = 0;
+            self.refresh_voices(None, |_, _| true);
+        } else if self.deferred_refresh_cc != 0 {
+            let mask = self.deferred_refresh_cc;
+            self.deferred_refresh_cc = 0;
+            if mask.count_ones() == 1 {
+                let cc = mask.trailing_zeros() as u8;
+                self.refresh_voices(Some(cc), |_, _| true);
+            } else {
+                self.refresh_voices_cc_mask(mask);
+            }
         }
-        (ir::Rate::Steps { beats, .. } | ir::Rate::Beats(beats), _) => ir::Rate::Steps {
-            beats,
-            count: (seconds / (beats * sec_per_beat)).round().max(1.0),
-        },
     }
-}
 
-fn group_held_at(h: &(i8, u32, i32), key: u32, slot: i32) -> bool {
-    h.1 == key && (h.0 == -1 || i32::from(h.0) == slot)
-}
+    fn get_special_par(&mut self, key: u32, group: i32, slot: i32, generic: i32) -> Option<i32> {
+        use kontra_behaviour::engine_pars as ep;
+        if key == ep::PAR_VOICE_GROUP {
+            let g = usize::try_from(group).ok()?;
+            if let Some(vg) = self.group_voice_group.get(g).copied().flatten() {
+                return Some(vg);
+            }
+            let has_held = self
+                .groups
+                .get(g)
+                .is_some_and(|gr| gr.held.iter().any(|h| i32::from(h.0) == slot && h.1 == key));
+            if has_held {
+                return None;
+            }
+            return self
+                .plan
+                .zones
+                .iter()
+                .find(|z| z.group as usize == g)
+                .map(|z| z.voice_group.map_or(-1, |v| v as i32));
+        }
+        if key == ep::PAR_MIDI_CHANNEL {
+            let s = u8::try_from(slot).unwrap_or(self.running.slot);
+            return Some(self.script_channel(s).map_or(-1, i32::from));
+        }
+        if let Some(e) = self.effect_mut(group, slot, generic)
+            && let Some(v) = ep::get_effect_special(e, key)
+        {
+            return Some(v);
+        }
+        None
+    }
 
-fn group_held(held: &[(i8, u32, i32)], key: u32, slot: i32) -> Option<&(i8, u32, i32)> {
-    held.iter().find(|h| group_held_at(h, key, slot))
+    fn set_special_par(
+        &mut self,
+        key: u32,
+        value: i32,
+        group: i32,
+        slot: i32,
+        generic: i32,
+    ) -> Option<bool> {
+        use kontra_behaviour::engine_pars as ep;
+        if key == ep::PAR_VOICE_GROUP {
+            let Some(slot_vg) = usize::try_from(group)
+                .ok()
+                .and_then(|g| self.group_voice_group.get_mut(g))
+            else {
+                return Some(false);
+            };
+            *slot_vg = Some(value);
+            return Some(true);
+        }
+        if key == ep::PAR_MIDI_CHANNEL {
+            let s = u8::try_from(slot).unwrap_or(self.running.slot);
+            self.set_script_channel(s, u8::try_from(value).ok().filter(|&c| c < 64));
+            return Some(true);
+        }
+        if let Some(e) = self.effect_mut(group, slot, generic)
+            && ep::set_effect_special(e, key, value)
+        {
+            self.refresh_all(None);
+            return Some(true);
+        }
+        None
+    }
+    /// Directly sets a pre-resolved [`EnginePar`] (used by rack multi-script bridging).
+    pub fn set_resolved_engine_par(
+        &mut self,
+        par: EnginePar,
+        value: i32,
+        group: i32,
+        slot: i32,
+        generic: i32,
+    ) -> bool {
+        self.set_resolved_engine_par_with(None, par, value, group, slot, generic)
+    }
+
+    /// Directly sets a pre-resolved [`EnginePar`] using an explicit caller `script`
+    /// table for knob-law, reverb, and modulation lookups (falling back to the target
+    /// engine's own script when `script` is `None`).
+    pub fn set_resolved_engine_par_with(
+        &mut self,
+        script: Option<&crate::ScriptPlan>,
+        par: EnginePar,
+        value: i32,
+        group: i32,
+        slot: i32,
+        generic: i32,
+    ) -> bool {
+        let updated = self.apply_resolved_engine_par(script, par, value, group, slot, generic);
+        if updated && self.running.context.is_none() {
+            self.fire_ui_update();
+        }
+        updated
+    }
+
+    /// Directly reads a pre-resolved [`EnginePar`] (used by rack multi-script bridging).
+    pub fn get_resolved_engine_par(
+        &mut self,
+        par: EnginePar,
+        group: i32,
+        slot: i32,
+        generic: i32,
+    ) -> Option<i32> {
+        self.get_resolved_engine_par_with(None, par, group, slot, generic)
+    }
+
+    /// Formats a readout string for a pre-resolved [`EnginePar`] (used by multi-script bridging).
+    pub fn format_resolved_engine_par(
+        &mut self,
+        par: EnginePar,
+        group: i32,
+        slot: i32,
+        generic: i32,
+        out: &mut kontra_vm::Text,
+    ) -> bool {
+        self.format_resolved_engine_par_with(None, par, group, slot, generic, out)
+    }
+
+    /// Formats a readout string for a pre-resolved [`EnginePar`] using an explicit caller `script`.
+    pub fn format_resolved_engine_par_with(
+        &mut self,
+        script: Option<&crate::ScriptPlan>,
+        par: EnginePar,
+        group: i32,
+        slot: i32,
+        generic: i32,
+        out: &mut kontra_vm::Text,
+    ) -> bool {
+        let Some(raw) = self.get_resolved_engine_par_with(script, par, group, slot, generic) else {
+            return false;
+        };
+        let x = f64::from(raw.clamp(0, 1_000_000)) / 1e6;
+        match par {
+            EnginePar::Volume => {
+                let gain =
+                    CUBE.eval_unclamped_f64(f64::from(raw.max(0)) / ir::common::UNITY_VOLUME);
+                let db = if gain <= 0.0 {
+                    f64::NEG_INFINITY
+                } else {
+                    20.0 * gain.log10()
+                };
+                if db.is_finite() {
+                    out.push_fmt(format_args!("{db:.1} dB"));
+                } else {
+                    out.push_fmt(format_args!("-oo dB"));
+                }
+                true
+            }
+            EnginePar::Pan => {
+                let p = ((x * 2.0 - 1.0) * 100.0).round() as i32;
+                if p < 0 {
+                    out.push_fmt(format_args!("{}L", -p));
+                } else if p > 0 {
+                    out.push_fmt(format_args!("{p}R"));
+                } else {
+                    out.push_fmt(format_args!("C"));
+                }
+                true
+            }
+            EnginePar::EffectBypass => {
+                out.push_fmt(format_args!("{}", if raw != 0 { "On" } else { "Off" }));
+                true
+            }
+            _ => {
+                out.push_fmt(format_args!("{raw}"));
+                true
+            }
+        }
+    }
 }
 
 fn slot_at(group: i32, slot: i32, generic: i32) -> Option<(ir::RackAt, u8)> {
@@ -1073,18 +1132,6 @@ pub(crate) fn placed(at: i32, index: i32) -> (i32, i32) {
         _ => (-1, 1),
     }
 }
-
-fn sync_ms(unit: ir::Rate, tempo: f32) -> Option<f32> {
-    let ms_per_beat = 60_000.0 / tempo.clamp(1.0, 999.0);
-    match unit {
-        ir::Rate::Steps { beats, count } => Some(beats * count * ms_per_beat),
-        ir::Rate::Beats(beats) => Some(beats * ms_per_beat),
-        ir::Rate::Hz(_) => None,
-    }
-}
-
-mod mod_pars;
-use mod_pars::{get_mod_par, is_amp_slot, set_follower_par, set_mod_par, set_mod_subtype};
 
 #[cfg(test)]
 mod tests {

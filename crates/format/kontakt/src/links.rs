@@ -17,12 +17,21 @@ use kontra_ir as ir;
 /// Source kind 1: a MIDI controller (every assignment in the corpus).
 const MIDI: i32 = 1;
 
+/// Non-script MIDI automation target parsed from `BAutomationObject`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HostLink {
+    pub cc: u8,
+    pub from: f32,
+    pub to: f32,
+    pub name: String,
+}
+
 /// The MIDI assignments in a program's private data: those on script
-/// controls, each with its script slot, and the parameter names of the rest.
+/// controls, each with its script slot, and the host-parameter links of the rest.
 // ponytail: finds the objects by their own framing instead of decoding
 // the program's private fields before them; decode those when another
 // field there is needed.
-pub(crate) fn links(private: &[u8]) -> (Vec<(u8, ir::CcLink)>, Vec<String>) {
+pub(crate) fn links(private: &[u8]) -> (Vec<(u8, ir::CcLink)>, Vec<HostLink>) {
     let (mut links, mut others) = (Vec::new(), Vec::new());
     let mut at = 0;
     while at < private.len() {
@@ -30,7 +39,7 @@ pub(crate) fn links(private: &[u8]) -> (Vec<(u8, ir::CcLink)>, Vec<String>) {
             Some((len, found)) => {
                 match found {
                     Some(Ok(link)) => links.push(link),
-                    Some(Err(name)) => others.push(name),
+                    Some(Err(host)) => others.push(host),
                     None => {}
                 }
                 at += len;
@@ -41,13 +50,12 @@ pub(crate) fn links(private: &[u8]) -> (Vec<(u8, ir::CcLink)>, Vec<String>) {
     (links, others)
 }
 
-/// A MIDI assignment: on a script control (its slot and link), or the
-/// name of the parameter it moves.
-type Found = Result<(u8, ir::CcLink), String>;
+/// A MIDI assignment: on a script control (its slot and link), or a
+/// host/program parameter it moves.
+type Found = Result<(u8, ir::CcLink), HostLink>;
 
 /// One BAutomationObject at the start of `b`: its length and, when it is
-/// a MIDI controller, the link on a script control or else the name of
-/// the parameter it moves.
+/// a MIDI controller, the link on a script control or else the host link.
 fn record(b: &[u8]) -> Option<(usize, Option<Found>)> {
     let mut r = Reader(b, 0);
     let version = match (r.u8()?, r.u16()?) {
@@ -73,23 +81,34 @@ fn record(b: &[u8]) -> Option<(usize, Option<Found>)> {
     if !name.bytes().all(|c| c.is_ascii_graphic()) {
         return None;
     }
+    let cc_u8 = u8::try_from(cc).ok().filter(|&c| c < 128);
     let link = |(slot, control)| {
-        let cc = u8::try_from(cc).ok().filter(|&c| c < 128)?;
         Some((
             slot,
             ir::CcLink {
-                cc,
+                cc: cc_u8?,
                 control,
                 from,
                 to,
             },
         ))
     };
-    let found = (kind == MIDI).then(|| {
-        script_control(name)
-            .and_then(link)
-            .ok_or_else(|| name.to_owned())
-    });
+    let found = if kind == MIDI {
+        if let Some(script_link) = script_control(name).and_then(link) {
+            Some(Ok(script_link))
+        } else {
+            cc_u8.map(|cc| {
+                Err(HostLink {
+                    cc,
+                    from,
+                    to,
+                    name: name.to_owned(),
+                })
+            })
+        }
+    } else {
+        None
+    };
     Some((r.1, found))
 }
 
@@ -162,6 +181,28 @@ mod tests {
         assert_eq!(
             got,
             [(2, 1, Slider(40), 0.0, 1.0), (2, 11, Slider(42), 0.0, 1.0)]
+        );
+    }
+
+    #[test]
+    fn non_script_host_automation_extracts_cc_range_and_name() {
+        let mut b = vec![0, 0x71, 0, 1, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0];
+        b.extend(0xffu32.to_le_bytes());
+        b.extend(0.0f32.to_le_bytes());
+        b.extend(0.793_7f32.to_le_bytes());
+        let name = "volume";
+        b.extend(u32::try_from(name.len()).unwrap_or(0).to_le_bytes());
+        b.extend(name.bytes());
+        let (links, host) = super::links(&b);
+        assert!(links.is_empty());
+        assert_eq!(
+            host,
+            [super::HostLink {
+                cc: 7,
+                from: 0.0,
+                to: 0.793_7,
+                name: "volume".into(),
+            }]
         );
     }
 }

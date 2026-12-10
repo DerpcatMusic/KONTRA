@@ -85,17 +85,26 @@ pub fn cap(pad: Option<&[i32]>, kit: Option<&[i32]>, region: Region) -> Option<u
     }
 }
 
-/// Velocity 1..=127 through the pad's curve (`curve { i x y }`: input `x`
-/// to output `y`, both 0..=1, linear between points); no curve: as played.
-// verify vs RE facts: curve point meaning.
+/// Continuous 0..=1 lookup through a Toontrack `curve { i x y }` table
+/// (piecewise linear between sorted `(x, y)` breakpoints).
 #[must_use]
-pub fn curved(velocity: u8, curve: Option<&[(f64, f64)]>) -> f64 {
-    let x = f64::from(velocity) / 127.0;
+pub fn curved_norm(x: f64, curve: Option<&[(f64, f64)]>) -> f64 {
+    let x = x.clamp(0.0, 1.0);
     let Some(points) = curve.filter(|p| p.len() >= 2) else {
         return x;
     };
-    let mut prev = (0.0, 0.0);
-    for &(px, py) in points {
+    let mut sorted: Vec<(f64, f64)> = points
+        .iter()
+        .map(|&(px, py)| (px.clamp(0.0, 1.0), py.clamp(0.0, 1.0)))
+        .collect();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if let Some(&(x0, y0)) = sorted.first()
+        && x <= x0
+    {
+        return if x0 <= 0.0 { y0 } else { y0 * (x / x0) };
+    }
+    let mut prev = sorted.first().copied().unwrap_or((0.0, 0.0));
+    for &(px, py) in sorted.iter().skip(1) {
         if x <= px {
             let span = px - prev.0;
             return if span <= 0.0 {
@@ -107,6 +116,13 @@ pub fn curved(velocity: u8, curve: Option<&[(f64, f64)]>) -> f64 {
         prev = (px, py);
     }
     prev.1 + (1.0 - prev.1) * (x - prev.0) / (1.0 - prev.0).max(f64::EPSILON)
+}
+
+/// Velocity 1..=127 through the pad's curve (`curve { i x y }`: input `x`
+/// to output `y`, both 0..=1, linear between points); no curve: as played.
+#[must_use]
+pub fn curved(velocity: u8, curve: Option<&[(f64, f64)]>) -> f64 {
+    curved_norm(f64::from(velocity) / 127.0, curve)
 }
 
 /// The curved velocity on 0..=127.
@@ -158,15 +174,23 @@ impl Span {
 /// `(L', H)`. Main layer `k` of `N` covers `L' + ⌊k·w⌋ ..= L' +
 /// ⌊(k+1)·w − 0.005⌋`, `w = (H − L')/N` (an edge two layers share goes
 /// to the louder), nominal `L' + ⌊(k+½)·w⌋`. The soft
-/// layer takes `1..L'`, the hard one `H..=127`. Without a soft layer the
-/// softest main layer reaches down to 1; without a hard one the loudest
-/// reaches 127; with no main layers soft and hard meet at `H`.
+/// layer takes `1..L'` with nominal `L'`, the hard one `H..=127` with
+/// nominal `H`. Without a soft layer the softest main layer reaches down
+/// to 1; without a hard one the loudest reaches 127. With no main layers
+/// and both soft and hard, they meet at `M = ⌊(L' + H)/2⌋`, both nominal
+/// `M` (B9) `[ref]`.
 #[must_use]
 pub fn spans(regions: &[Region], (low, high): (u8, u8)) -> Vec<Span> {
     let n_main = regions.iter().filter(|r| **r == Region::Main).count();
     let has_soft = regions.contains(&Region::Soft);
     let has_hard = regions.contains(&Region::Hard);
-    let mid = |lo: u8, hi: u8| ((u16::from(lo) + u16::from(hi)) / 2) as u8;
+    // With no main layers, soft and hard meet half way up the knee.
+    let (soft_nominal, high) = if n_main == 0 && has_soft && has_hard {
+        let m = ((u16::from(low) + u16::from(high)) / 2) as u8;
+        (m, m)
+    } else {
+        (low, high)
+    };
     let (l, h) = (f64::from(low), f64::from(high));
     let w = if n_main > 0 {
         (h - l) / n_main as f64
@@ -191,7 +215,7 @@ pub fn spans(regions: &[Region], (low, high): (u8, u8)) -> Vec<Span> {
                 Span {
                     lo: 1,
                     hi,
-                    nominal: mid(1, hi),
+                    nominal: soft_nominal.max(1),
                 }
             }
             Region::Hard => {
@@ -203,7 +227,7 @@ pub fn spans(regions: &[Region], (low, high): (u8, u8)) -> Vec<Span> {
                 Span {
                     lo,
                     hi: 127,
-                    nominal: mid(lo, 127),
+                    nominal: high.max(1),
                 }
             }
             Region::Main => {
@@ -233,10 +257,31 @@ pub fn spans(regions: &[Region], (low, high): (u8, u8)) -> Vec<Span> {
 /// The layer each played velocity 1..=127 plays, through the pad's curve.
 #[must_use]
 pub fn layer_of(spans: &[Span], curve: Option<&[(f64, f64)]>) -> [Option<usize>; 128] {
+    layer_of_with(spans, curve, false)
+}
+
+/// Like [`layer_of`], optionally applying `velvoldown` (velocities above a
+/// layer's nominal play the next louder layer scaled down `[ref]`).
+#[must_use]
+pub fn layer_of_with(
+    spans: &[Span],
+    curve: Option<&[(f64, f64)]>,
+    velvoldown: bool,
+) -> [Option<usize>; 128] {
     let mut out = [None; 128];
     for (v, slot) in (0u8..).zip(out.iter_mut()).skip(1) {
         let s = shaped(v, curve).max(1);
-        *slot = spans.iter().position(|sp| sp.contains(s));
+        let base = spans.iter().position(|sp| sp.contains(s));
+        *slot = match base {
+            Some(li)
+                if velvoldown
+                    && li + 1 < spans.len()
+                    && spans.get(li).is_some_and(|sp| s > sp.nominal) =>
+            {
+                Some(li + 1)
+            }
+            other => other,
+        };
     }
     out
 }
@@ -248,7 +293,17 @@ pub fn velocity_ranges(
     spans: &[Span],
     curve: Option<&[(f64, f64)]>,
 ) -> Vec<Option<RangeInclusive<u8>>> {
-    let table = layer_of(spans, curve);
+    velocity_ranges_with(spans, curve, false)
+}
+
+/// Like [`velocity_ranges`], optionally applying `velvoldown`.
+#[must_use]
+pub fn velocity_ranges_with(
+    spans: &[Span],
+    curve: Option<&[(f64, f64)]>,
+    velvoldown: bool,
+) -> Vec<Option<RangeInclusive<u8>>> {
+    let table = layer_of_with(spans, curve, velvoldown);
     let mut out: Vec<Option<RangeInclusive<u8>>> = vec![None; spans.len()];
     for v in 1..=127u8 {
         if let Some(slot) = table
@@ -257,6 +312,83 @@ pub fn velocity_ranges(
             .flatten()
             .and_then(|l| out.get_mut(l))
         {
+            *slot = Some(slot.clone().map_or(v..=v, |r| *r.start()..=v));
+        }
+    }
+    out
+}
+
+/// The played velocities of each kept take, per layer (softest first),
+/// when the pad neither cycles (`H`) nor borrows (`S`): each layer's core
+/// span splits evenly among its `takes`, take `j` of `n` covering
+/// `lo + ⌊j·w⌋ ..= lo + ⌊(j+1)·w − 0.005⌋` with `w` = the core's width / `n`
+/// (B9's second table) `[ref]`. The cores are `0..L'` (soft), the knee
+/// split of [`spans`] (main) and `H..=127` (hard; with no main layers the
+/// meeting point). A velocity a layer plays below its core takes its first
+/// take; one at or above `H` in a pad without a hard layer takes the
+/// loudest layer's last take; any other above the core takes the first.
+#[must_use]
+pub fn take_ranges(
+    regions: &[Region],
+    knee: (u8, u8),
+    takes: &[usize],
+    curve: Option<&[(f64, f64)]>,
+) -> Vec<Vec<Option<RangeInclusive<u8>>>> {
+    let spans = spans(regions, knee);
+    let (low, high) = knee;
+    let n_main = regions.iter().filter(|r| **r == Region::Main).count();
+    let has_hard = regions.contains(&Region::Hard);
+    let hard_lo = spans
+        .iter()
+        .zip(regions)
+        .find(|(_, r)| **r == Region::Hard)
+        .map_or(high, |(s, _)| s.nominal);
+    let w = (f64::from(high) - f64::from(low)) / n_main.max(1) as f64;
+    // (lowest, highest, width) of each layer's core.
+    let mut k = 0usize;
+    let cores: Vec<(f64, f64, f64)> = regions
+        .iter()
+        .map(|r| match r {
+            Region::Soft => (0.0, f64::from(low) - 1.0, f64::from(low)),
+            Region::Hard => (f64::from(hard_lo), 127.0, 128.0 - f64::from(hard_lo)),
+            Region::Main => {
+                let lo = f64::from(low) + (k as f64 * w).floor();
+                let hi = f64::from(low) + ((k + 1) as f64 * w - 0.005).floor();
+                k += 1;
+                (lo, hi, hi - lo + 1.0)
+            }
+        })
+        .collect();
+    let take_of = |layer: usize, s: f64| -> usize {
+        let n = takes.get(layer).copied().unwrap_or(1).max(1);
+        let Some(&(lo, hi, width)) = cores.get(layer) else {
+            return 0;
+        };
+        if s < lo {
+            return 0;
+        }
+        if s > hi {
+            let loudest = layer + 1 == regions.len();
+            return if loudest && !has_hard && s >= f64::from(high) {
+                n - 1
+            } else {
+                0
+            };
+        }
+        let step = width / n as f64;
+        (0..n)
+            .find(|&j| s <= lo + ((j + 1) as f64 * step - 0.005).floor())
+            .unwrap_or(n - 1)
+    };
+    let table = layer_of(&spans, curve);
+    let mut out: Vec<Vec<Option<RangeInclusive<u8>>>> =
+        takes.iter().map(|&n| vec![None; n]).collect();
+    for v in 1..=127u8 {
+        let Some(layer) = table.get(usize::from(v)).copied().flatten() else {
+            continue;
+        };
+        let j = take_of(layer, f64::from(shaped(v, curve).max(1)));
+        if let Some(slot) = out.get_mut(layer).and_then(|l| l.get_mut(j)) {
             *slot = Some(slot.clone().map_or(v..=v, |r| *r.start()..=v));
         }
     }
@@ -280,9 +412,16 @@ pub struct VelGain {
 
 /// The linear gain velocity `v` (curved) plays layer `layer` at: `spans`
 /// and `levels` (each layer's first-take level statistic) of all layers.
+///
+/// Velocity is first held to the nominals: above the loudest nominal it
+/// counts as that nominal; at or under the loudest nominal with
+/// `normalized n ≠ 0` or under the softest nominal, `velvolsoft` takes the
+/// soft law and stops, and without `velvolsoft` it counts as the softest
+/// nominal. The held velocity then scales towards the neighbour, so a
+/// borrowed layer (B12) still moves to the played velocity (B11) `[ref]`.
 #[must_use]
 pub fn velocity_gain(v: u8, layer: usize, spans: &[Span], levels: &[f64], law: VelGain) -> f64 {
-    let v = f64::from(v);
+    let mut v = f64::from(v);
     let mut g = 1.0;
     if let Some(c) = law.cutoff.filter(|c| *c > 1.0)
         && v < c
@@ -294,19 +433,23 @@ pub fn velocity_gain(v: u8, layer: usize, spans: &[Span], levels: &[f64], law: V
         return g;
     };
     let nominal = |s: &Span| f64::from(s.nominal);
-    if v >= nominal(last) {
-        return g;
-    }
-    if v < nominal(first) {
+    let normalized = law.normalized.filter(|n| *n != 0.0);
+    if v > nominal(last) {
+        v = nominal(last);
+    } else if v < nominal(first) || normalized.is_some() {
         if law.soft {
             g *= (law.k * (v - nominal(first)) / law.knee_width.max(1.0)).exp();
-            if let Some(n) = law.normalized.filter(|n| *n != 0.0) {
+            if let Some(n) = normalized {
                 g = (n + 1.0) * g / (n * g + 1.0);
             }
+            return g;
         }
-        return g;
+        v = nominal(first);
     }
     let vk = nominal(own);
+    if (v - vk).abs() < f64::EPSILON {
+        return g;
+    }
     let Some(j) = (if v > vk {
         layer.checked_add(1)
     } else {
@@ -363,6 +506,13 @@ impl Pick {
         }
         p
     }
+
+    /// Without `H` and `S` a layer's velocity span splits among its takes
+    /// ([`take_ranges`]); otherwise the takes are picked per hit.
+    #[must_use]
+    pub const fn splits(self) -> bool {
+        !self.cycle && !self.borrow
+    }
 }
 
 /// Notes as contiguous inclusive runs, sorted.
@@ -409,9 +559,27 @@ pub fn fade_seconds(
     ambient: bool,
     xtrafade: f64,
 ) -> f64 {
-    let mut t = fadetime.max(0.0);
+    fade_seconds_with_ratio(fadetime, None, relax, xambient, ambient, xtrafade, None).1
+}
+
+/// Like [`fade_seconds`], also returning `fadeonset` seconds and scaling
+/// `fadetime`, `fadeonset`, and `faderelaxtime` by `ratio_duration_s` when
+/// `faderatio 1` is active `[ref]`.
+#[must_use]
+pub fn fade_seconds_with_ratio(
+    fadetime: f64,
+    fadeonset: Option<f64>,
+    relax: Option<f64>,
+    xambient: Option<f64>,
+    ambient: bool,
+    xtrafade: f64,
+    ratio_duration_s: Option<f64>,
+) -> (f64, f64) {
+    let base = ratio_duration_s.filter(|&d| d > 0.0).unwrap_or(1.0);
+    let onset = fadeonset.unwrap_or(0.0).max(0.0) * base;
+    let mut t = fadetime.max(0.0) * base;
     if let Some(r) = relax.filter(|r| *r > 0.0) {
-        t = t.min(r * 1e10f64.ln());
+        t = t.min(r * base * 1e10f64.ln());
     }
     if xtrafade < 0.0 {
         t += -xtrafade;
@@ -419,7 +587,7 @@ pub fn fade_seconds(
     if ambient {
         t += xambient.unwrap_or(0.0).max(0.0);
     }
-    t
+    (onset, t)
 }
 
 /// Linear hit-start fade length for a channel with positive `xtrafade` (B14):
@@ -585,6 +753,39 @@ pub fn borrow_sequence(
     out
 }
 
+/// Controller calibration transform for `hatsCtrl` (`lo`, `hi`, `lim`, `curve`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CtrlTransform {
+    pub lo: f64,
+    pub hi: f64,
+    pub lim: f64,
+    pub curve: Option<Vec<(f64, f64)>>,
+}
+
+impl Default for CtrlTransform {
+    fn default() -> Self {
+        Self {
+            lo: 0.0,
+            hi: 127.0,
+            lim: 127.0,
+            curve: None,
+        }
+    }
+}
+
+impl CtrlTransform {
+    /// Applies `curve` then `[lo, hi]` range scaling and `lim` cap to raw CC `0..=127`.
+    #[must_use]
+    pub fn eval(&self, cc: u8) -> u8 {
+        let lo = self.lo.clamp(0.0, 127.0);
+        let hi = self.hi.clamp(lo, 127.0);
+        let lim = self.lim.clamp(0.0, 127.0);
+        let y = curved_norm(f64::from(cc) / 127.0, self.curve.as_deref());
+        let scaled = lo + (hi - lo) * y;
+        scaled.min(lim).round().clamp(0.0, 127.0) as u8
+    }
+}
+
 /// Controller CC ranges for a `MAP` group's `map` thresholds (B15) `[ref]`.
 ///
 /// Thresholds appear in strictly decreasing order in the config (higher CC
@@ -609,6 +810,29 @@ pub fn map_ranges(thresholds: &[f64]) -> Vec<RangeInclusive<u8>> {
     }
     out.push(0..=hi);
     out
+}
+
+/// Maps `MAP` thresholds through an optional `hatsCtrl` [`CtrlTransform`],
+/// returning the raw MIDI CC runs `0..=127` that select each member.
+#[must_use]
+pub fn map_ranges_transformed(
+    thresholds: &[f64],
+    transform: Option<&CtrlTransform>,
+) -> Vec<Vec<RangeInclusive<u8>>> {
+    let base = map_ranges(thresholds);
+    let Some(t) = transform else {
+        return base.into_iter().map(|r| vec![r]).collect();
+    };
+    let mut buckets: Vec<Vec<u8>> = vec![Vec::new(); base.len()];
+    for cc in 0..=127u8 {
+        let eff = t.eval(cc);
+        if let Some(idx) = base.iter().position(|r| r.contains(&eff))
+            && let Some(bucket) = buckets.get_mut(idx)
+        {
+            bucket.push(cc);
+        }
+    }
+    buckets.into_iter().map(|ccs| key_runs(&ccs)).collect()
 }
 
 #[cfg(test)]
@@ -740,29 +964,189 @@ mod tests {
         assert!(edge(&bent) > edge(&flat));
     }
 
-    /// `laylim` caps: the smaller of pad and kit per region; negative and
-    /// absent mean none.
+    /// `laylim` caps by their algebra, not a copy of the rule: the cap is
+    /// one of the limits set (non-negative), no larger than any of them,
+    /// symmetric in pad and kit, unmoved by the other regions' values, and
+    /// absent only when neither side sets one.
     #[test]
     fn caps_take_the_smaller_limit_per_region() {
-        for a in -1..6 {
-            for b in -1..6 {
-                for region in [Region::Soft, Region::Main, Region::Hard] {
-                    let mut pad = [9, 9, 9];
-                    let mut kit = [9, 9, 9];
-                    pad[region.index()] = a;
-                    kit[region.index()] = b;
-                    let got = cap(Some(&pad), Some(&kit), region);
-                    let want = match (a >= 0, b >= 0) {
-                        (true, true) => Some(a.min(b) as usize),
-                        (true, false) => Some(a as usize),
-                        (false, true) => Some(b as usize),
-                        (false, false) => None,
+        let limits = [-3, -1, 0, 1, 2, 5, 9];
+        let regions = [Region::Soft, Region::Main, Region::Hard];
+        for (&a, &b) in limits
+            .iter()
+            .flat_map(|a| limits.iter().map(move |b| (a, b)))
+        {
+            for region in regions {
+                // The other regions carry limits that would win if read.
+                let triple = |v: i32| {
+                    let mut t = [0; 3];
+                    t[region.index()] = v;
+                    t
+                };
+                let (pad, kit) = (triple(a), triple(b));
+                let got = cap(Some(&pad), Some(&kit), region);
+                assert_eq!(got, cap(Some(&kit), Some(&pad), region), "symmetric");
+                let set: Vec<usize> = [a, b]
+                    .iter()
+                    .filter_map(|&v| usize::try_from(v).ok())
+                    .collect();
+                match got {
+                    None => assert!(set.is_empty(), "{a} {b}"),
+                    Some(n) => {
+                        assert!(set.contains(&n), "{a} {b} -> {n}");
+                        assert!(set.iter().all(|&m| n <= m), "{a} {b} -> {n}");
+                    }
+                }
+                // A side without `laylim` is the same as a negative one.
+                assert_eq!(
+                    cap(Some(&pad), None, region),
+                    cap(Some(&pad), Some(&triple(-1)), region)
+                );
+                assert_eq!(
+                    cap(None, Some(&kit), region),
+                    cap(Some(&triple(-1)), Some(&kit), region)
+                );
+            }
+        }
+        // Worked cases: 0 drops the region, a short triple leaves it uncapped.
+        assert_eq!(
+            cap(Some(&[0, 4, 4]), Some(&[3, 3, 3]), Region::Soft),
+            Some(0)
+        );
+        assert_eq!(cap(Some(&[2]), Some(&[3]), Region::Soft), Some(2));
+        assert_eq!(cap(Some(&[2]), None, Region::Hard), None);
+        assert_eq!(cap(None, None, Region::Main), None);
+    }
+
+    /// The soft layer is recorded at the knee's low edge `L'` and the hard one
+    /// at `H`; with no main layer the two meet half way, both recorded there,
+    /// and every velocity still plays exactly one of them.
+    #[test]
+    fn soft_and_hard_nominals_sit_on_the_knee_edges() {
+        for (low, high) in knees().into_iter().filter(|(l, h)| l < h) {
+            let three = spans(&regions(b"LSH"), (low, high));
+            assert_eq!(three[0].nominal, low.max(1), "{low} {high}");
+            assert_eq!(three[2].nominal, high, "{low} {high}");
+
+            let pair = spans(&regions(b"LH"), (low, high));
+            let meet = ((u32::from(low) + u32::from(high)) / 2) as u8;
+            assert_eq!(pair[0].nominal, meet.max(1), "{low} {high}");
+            assert_eq!(pair[1].nominal, meet.max(1), "{low} {high}");
+            assert_eq!(
+                (pair[0].hi, pair[1].lo),
+                (meet.saturating_sub(1), meet.max(1))
+            );
+            assert_eq!((pair[0].lo, pair[1].hi), (1, 127));
+        }
+    }
+
+    /// Velocity held to the nominals still scales a layer towards its
+    /// neighbour: a borrowed layer played louder than the top nominal sounds
+    /// at its level at that nominal (half way to the neighbour's level ratio),
+    /// and without `velvolsoft` one played under the softest nominal sounds as
+    /// at that nominal. `normalized n ≠ 0` takes the soft law,
+    /// `(n+1)e/(n·e+1)` with `e = exp(k(v − v₀)/w)`, up to the top nominal.
+    #[test]
+    fn held_velocities_still_scale_borrowed_layers() {
+        let spans = spans(&regions(b"ABCDE"), (20, 120));
+        let levels: Vec<f64> = (0..spans.len())
+            .map(|i| 0.05 * 1.6f64.powi(i as i32))
+            .collect();
+        let top = spans.len() - 1;
+        let (v0, vt) = (spans[0].nominal, spans[top].nominal);
+        let under = top - 1;
+        let half_up = (levels[top] / levels[under]).sqrt();
+        for v in vt..=127 {
+            let g = velocity_gain(v, under, &spans, &levels, law());
+            assert!((g - half_up).abs() < 1e-12, "v {v}: {g} {half_up}");
+        }
+        let hard = VelGain {
+            soft: false,
+            ..law()
+        };
+        let half_down = (levels[0] / levels[1]).sqrt();
+        for v in 1..v0 {
+            let g = velocity_gain(v, 1, &spans, &levels, hard);
+            assert!((g - half_down).abs() < 1e-12, "v {v}: {g} {half_down}");
+        }
+        for n in [-0.5, 0.5, 2.0] {
+            let norm = VelGain {
+                normalized: Some(n),
+                ..law()
+            };
+            for v in 1..=vt {
+                let e = (SOFT_K * (f64::from(v) - f64::from(v0)) / 108.0).exp();
+                let want = (n + 1.0) * e / (n * e + 1.0);
+                for layer in 0..spans.len() {
+                    let g = velocity_gain(v, layer, &spans, &levels, norm);
+                    assert!((g - want).abs() < 1e-12, "n {n} v {v} layer {layer}");
+                }
+            }
+            // `normalized 0` is no normalization.
+            let zero = VelGain {
+                normalized: Some(0.0),
+                ..law()
+            };
+            for v in 1..=127 {
+                assert_eq!(
+                    velocity_gain(v, 1, &spans, &levels, zero),
+                    velocity_gain(v, 1, &spans, &levels, law())
+                );
+            }
+        }
+    }
+
+    /// Without `H` and `S` every take of a layer plays: the takes tile the
+    /// layer's velocities in order with no gap or overlap, each take of a
+    /// layer inside the knee gets an even share of its core,
+    /// and in a pad without a hard layer velocities from `H` up play the
+    /// loudest layer's last take.
+    #[test]
+    fn kept_takes_split_each_layer_evenly() {
+        for letters in [&b"ABCDEF"[..], b"ABC", b"AB", b"LSH"] {
+            let regions = regions(letters);
+            let takes: Vec<usize> = (0..regions.len()).map(|i| 1 + (i * 2) % 5).collect();
+            for knee in [(20u8, 127u8), (30, 100), (10, 64)] {
+                let layers = velocity_ranges(&spans(&regions, knee), None);
+                let split = take_ranges(&regions, knee, &takes, None);
+                for (li, (layer, per_take)) in layers.iter().zip(&split).enumerate() {
+                    assert_eq!(per_take.len(), takes[li]);
+                    let played: Vec<&RangeInclusive<u8>> = per_take.iter().flatten().collect();
+                    let Some(layer) = layer else {
+                        assert!(played.is_empty());
+                        continue;
                     };
-                    assert_eq!(got, want);
+                    // In-order tiling of the layer's own velocities.
+                    assert_eq!(played.first().map(|r| *r.start()), Some(*layer.start()));
+                    assert_eq!(played.last().map(|r| *r.end()), Some(*layer.end()));
+                    assert!(
+                        played.windows(2).all(|w| w[0].end() + 1 == *w[1].start()),
+                        "{letters:?} {knee:?} layer {li}: {per_take:?}"
+                    );
+                    // A layer strictly inside the knee is all core: even
+                    // shares, except that the edge velocity it shares with
+                    // the louder layer goes there, out of its last take.
+                    let inside = *layer.start() >= knee.0 && *layer.end() < knee.1;
+                    if inside && regions[li] == Region::Main {
+                        assert_eq!(played.len(), takes[li], "{letters:?} {knee:?} {li}");
+                        let widths: Vec<usize> = played.iter().map(|r| r.len()).collect();
+                        let (last, rest) = widths.split_last().unwrap_or((&0, &[]));
+                        let lo = rest.iter().min().unwrap_or(last);
+                        let hi = rest.iter().max().unwrap_or(last);
+                        // Shares within one of each other; the last loses at
+                        // most the one shared edge velocity.
+                        assert!(hi - lo <= 1 && (hi - 2..=*hi).contains(last), "{widths:?}");
+                    }
+                }
+                if !regions.contains(&Region::Hard) {
+                    let last = split.last().and_then(|l| l.last()).cloned().flatten();
+                    assert!(
+                        last.is_some_and(|r| r.contains(&knee.1) && *r.end() == 127),
+                        "{letters:?} {knee:?}: {split:?}"
+                    );
                 }
             }
         }
-        assert_eq!(cap(None, None, Region::Main), None);
     }
 
     fn law() -> VelGain {

@@ -6,9 +6,8 @@
 use kontra_engine::Key;
 use kontra_ui_model::Rgba;
 
-/// A white key's colour by `$KEY_COLOR_*` value; `None` draws the key as
-/// it is (NONE 0, WHITE 1, INACTIVE 20). BLACK (7) is drawn inverted, see
-/// [`keybed`].
+/// A white key's colour by `$KEY_COLOR_*` value; `None` entries are handled
+/// explicitly in [`color`] (NONE 0, WHITE 1, BLACK 7, INACTIVE 20).
 const WHITE_KEY: [Option<u32>; 21] = [
     None,
     None,
@@ -33,8 +32,12 @@ const WHITE_KEY: [Option<u32>; 21] = [
     None,           // INACTIVE
 ];
 
+/// `$KEY_COLOR_WHITE`.
+const WHITE: i32 = 1;
 /// `$KEY_COLOR_BLACK`.
 const BLACK: i32 = 7;
+/// `$KEY_COLOR_INACTIVE`.
+const INACTIVE: i32 = 20;
 
 /// A black key draws its colour 98 darker in every channel (measured on
 /// all 15 colours, within 1).
@@ -71,9 +74,25 @@ pub(crate) fn names(keys: &[Key]) -> Vec<(u8, String)> {
 
 fn color(note: u8, value: i32) -> Option<Rgba> {
     let black_key = matches!(note % 12, 1 | 3 | 6 | 8 | 10);
-    if value == BLACK {
-        // Inverted: a white key draws black, a black key white.
-        return Some(Rgba::rgb(if black_key { 0xC6C6C6 } else { 0x2D2D2D }));
+    match value {
+        WHITE => {
+            // Explicit neutral playable key (overrides mapped/default tint).
+            return Some(Rgba::rgb(if black_key { 0x292929 } else { 0xEAEAEA }));
+        }
+        BLACK => {
+            // Inverted: a white key draws black, a black key white.
+            return Some(Rgba::rgb(if black_key { 0xC6C6C6 } else { 0x2D2D2D }));
+        }
+        INACTIVE => {
+            // Transparent black signals an unplayable/inactive key (`declared = false`).
+            return Some(Rgba {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            });
+        }
+        _ => {}
     }
     let white = Rgba::rgb((*WHITE_KEY.get(usize::try_from(value).ok()?)?)?);
     let dark = |c: u8| c.saturating_sub(BLACK_KEY_DARKER);
@@ -123,7 +142,50 @@ mod tests {
             "black on a white key"
         );
         assert_eq!(color(38, 0), None, "none");
-        assert_eq!(color(56, 20), None, "inactive");
+        assert_eq!(
+            color(56, 20),
+            Some(Rgba {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0
+            }),
+            "inactive emits transparent black (declared unplayable)"
+        );
+        assert_eq!(
+            color(40, 1).map(rgb),
+            Some((0xEA, 0xEA, 0xEA)),
+            "white on a white key"
+        );
+        assert_eq!(
+            color(41, 1).map(rgb),
+            Some((0xEA, 0xEA, 0xEA)),
+            "white on F (white key)"
+        );
+        assert_eq!(
+            color(42, 1).map(rgb),
+            Some((0x29, 0x29, 0x29)),
+            "white on F# (black key)"
+        );
         assert_eq!(color(56, 99), None, "out of range");
+    }
+
+    #[test]
+    fn inactive_and_white_are_distinct_from_none_for_both_key_types() {
+        for note in [60u8, 61u8] {
+            assert_eq!(color(note, 0), None, "NONE");
+            let inactive = color(note, 20).expect("INACTIVE must emit declared-unplayable");
+            assert_eq!(
+                (inactive.r, inactive.g, inactive.b, inactive.a),
+                (0, 0, 0, 0)
+            );
+            let white = color(note, 1).expect("WHITE must emit explicit neutral key");
+            assert_eq!(white.a, 255);
+            assert_ne!(
+                color(note, 1),
+                color(note, 7),
+                "WHITE must differ from BLACK"
+            );
+        }
     }
 }

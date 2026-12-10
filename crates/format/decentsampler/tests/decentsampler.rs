@@ -124,7 +124,7 @@ fn translates_round_robin_random_trigger_and_choke_tags() {
     assert!(inst.voice_groups[1].release);
 
     assert_eq!(inst.groups[0].voice_group, Some(1));
-    assert_eq!(inst.groups[0].off_by, Some(0));
+    assert_eq!(inst.groups[0].off_by, [0]);
     assert_eq!(
         inst.groups[0].start,
         vec![(

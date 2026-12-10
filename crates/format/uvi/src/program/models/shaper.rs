@@ -29,7 +29,7 @@ use kontra_law::common::DB_GAIN;
 use kontra_law::uvi::{CLIPPER_ASYMMETRY, WAVESHAPER_DRIVE};
 use roxmltree::Node;
 
-use super::{Attr, UviModule, eff, ids, nothing, num};
+use super::{Attr, UviModule, eff, ids, num};
 
 /// WaveShaper: `[InputGain, Amount, Mix, OutputGain, Mode, PreFreq, PostFreq]`.
 pub static WAVE_SHAPER: UviModule = UviModule {
@@ -92,7 +92,7 @@ pub static DIODE_CLIPPER: UviModule = UviModule {
         Attr::num("HighPass", 1.0),
         Attr::num("Asymmetry", 0.0),
     ],
-    report: nothing,
+    report: diode_clipper_report,
     build_effect: |p, current| {
         let [out_db, drive_db, tone_hz, coupling_hz, asymmetry] = *p else {
             return None;
@@ -106,6 +106,7 @@ pub static DIODE_CLIPPER: UviModule = UviModule {
             slope: 22.075_055,
             asymmetry: CLIPPER_ASYMMETRY.eval_unclamped(asymmetry),
             dc_hz: 1.0,
+            mono: false,
         };
         Some(eff(
             ir::EffectKind::Clipper(clipper),
@@ -115,6 +116,11 @@ pub static DIODE_CLIPPER: UviModule = UviModule {
         ))
     },
 };
+
+/// DiodeClipper carries all 5 audio parameters (`Bypass` handled by slot).
+fn diode_clipper_report(_node: Node, _notes: &mut Notes) -> Result<(), String> {
+    Ok(())
+}
 
 /// A mode not carried, or a `Knee`, is reported.
 fn wave_shaper_report(node: Node, notes: &mut Notes) -> Result<(), String> {

@@ -53,8 +53,13 @@ pub fn resolve(tree: &mut Interface, changed: impl IntoIterator<Item = usize>) {
                 [false; 2]
             };
         if let Placement::Grid { column, row } = w.placement {
-            w.rect.x = f64::from((column as i32 - 1) * GRID.0 + GRID.2);
-            w.rect.y = f64::from((row as i32 - 1) * GRID.1 + GRID.3);
+            let (ox, oy) = if w.parent.is_none() {
+                (GRID.2, GRID.3)
+            } else {
+                (0, 0)
+            };
+            w.rect.x = f64::from((column as i32 - 1) * GRID.0 + ox);
+            w.rect.y = f64::from((row as i32 - 1) * GRID.1 + oy);
             w.placement = Placement::Pixels;
         }
         if w.auto_size {
@@ -64,10 +69,10 @@ pub fn resolve(tree: &mut Interface, changed: impl IntoIterator<Item = usize>) {
             } else {
                 w.default_axes
             };
-            if axes[0] {
+            if axes[0] && w.rect.width == 0. {
                 w.rect.width = f64::from(width);
             }
-            if axes[1] {
+            if axes[1] && w.rect.height == 0. {
                 w.rect.height = f64::from(height);
             }
             w.auto_size = false;
@@ -130,5 +135,61 @@ mod tests {
             tree.widgets.first().map(|w| w.rect),
             Some(Rect::new(158, 44, 85, 52))
         );
+    }
+
+    #[test]
+    fn grid_child_inside_panel_does_not_double_apply_grid_origin_margin() {
+        let mut tree = Interface {
+            pages: vec![Page::default()],
+            ..Interface::default()
+        };
+        let mut panel = Widget::new("$panel", PageRef(0), Rect::default(), Kind::Panel);
+        panel.placement = Placement::Grid { column: 1, row: 1 };
+        let mut child1 = Widget::new("$c1", PageRef(0), Rect::default(), Kind::Label);
+        child1.parent = Some(kontra_ui_model::WidgetRef(0));
+        child1.placement = Placement::Grid { column: 1, row: 1 };
+        let mut child2 = Widget::new("$c2", PageRef(0), Rect::default(), Kind::Label);
+        child2.parent = Some(kontra_ui_model::WidgetRef(0));
+        child2.placement = Placement::Grid { column: 2, row: 3 };
+        tree.widgets.extend([panel, child1, child2]);
+        resolve(&mut tree, 0..3);
+        assert_eq!(tree.widgets[0].rect, Rect::new(66, 2, 0, 0));
+        assert_eq!(tree.widgets[1].rect, Rect::new(0, 0, 0, 0));
+        assert_eq!(tree.page_rect(kontra_ui_model::WidgetRef(1)).x, 66.);
+        assert_eq!(tree.page_rect(kontra_ui_model::WidgetRef(1)).y, 2.);
+        assert_eq!(tree.page_rect(kontra_ui_model::WidgetRef(2)).x, 158.);
+        assert_eq!(tree.page_rect(kontra_ui_model::WidgetRef(2)).y, 44.);
+    }
+
+    #[test]
+    fn declared_grid_bounds_kept_when_unpictured_and_picture_sizes_non_explicit_label() {
+        let mut tree = Interface {
+            pages: vec![Page::default()],
+            assets: vec![kontra_ui_model::Asset {
+                path: "Resources/pictures/logo.png".into(),
+                kind: AssetKind::Image(kontra_ui_model::ImageMeta {
+                    size: Some(kontra_ui_model::Size {
+                        width: 300.,
+                        height: 200.,
+                    }),
+                    ..Default::default()
+                }),
+            }],
+            ..Interface::default()
+        };
+        let mut plain = Widget::new("$plain", PageRef(0), Rect::new(0, 0, 552, 42), Kind::Label);
+        plain.auto_size = true;
+        plain.default_axes = [true, true];
+        let mut pictured = Widget::new("$pic", PageRef(0), Rect::new(0, 0, 552, 42), Kind::Label);
+        pictured.auto_size = true;
+        pictured.default_axes = [true, true];
+        pictured.images.push(kontra_ui_model::ImageUse::new(
+            kontra_ui_model::AssetRef(0),
+            Role::Background,
+        ));
+        tree.widgets.extend([plain, pictured]);
+        resolve(&mut tree, 0..2);
+        assert_eq!(tree.widgets[0].rect, Rect::new(0, 0, 552, 42));
+        assert_eq!(tree.widgets[1].rect, Rect::new(0, 0, 300, 200));
     }
 }

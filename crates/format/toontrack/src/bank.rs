@@ -4,15 +4,21 @@
 //! SL-Avatar (13), SL-Perc, SL-SD3_Electronic and SL-Dummy parses to the
 //! exact end of its index and its entries tile `data` exactly.
 //!
-//! `oidx`:
-//! - `u8 n`, `n` header bytes, `u8 mics`, then `mics` names (`\0`-ended): the
-//!   bank's mic channels. A stereo pair (`Oh` + `OhR` in `soundstats`) is one
-//!   channel here and one stereo take in `data`.
+//! `oidx` (B4, B5) `[ref]`:
+//! - `u8 P`. From 4 up, `u8 version`, then the record size (at least 10),
+//!   the group header size (at least 2) and the width of a hit's group
+//!   count (at least 1), then `P − 4` pad bytes. Under 4 it is the older
+//!   index: `P` pad bytes, 6-byte records without an offset, 2-byte group
+//!   headers, 1-byte group counts.
+//! - `u8 mics`, then `mics` names (`\0`-ended): the bank's mic channels. A
+//!   stereo pair (`Oh` + `OhR` in `soundstats`) is one channel here and one
+//!   stereo take in `data`.
 //! - Then hits to the end of the chunk (a trailing `\0` pads it): the hit
 //!   name without its layer letter (`KD01_01_FK_FH_R`), a `u32` we do not
-//!   read, `u8 groups`, and per group `u8 mic` (index into the bank's mics),
-//!   `u8 count`, then `count` takes of `u32 stored offset, u8 layer letter,
-//!   u8 round robin (from 1), u32 size`.
+//!   read, the group count, and per group `u8 mic` (index into the bank's
+//!   mics) and `u8 count` (padded to the group header size), then `count`
+//!   records of `u32 stored offset` (not in the older index), `u8 layer
+//!   letter, u8 round robin (from 1), u32 size`, padded to the record size.
 //!
 //! Takes are contiguous in index order: take `k` starts where `k - 1` ended,
 //! and the last ends at the end of `data`. The stored offset is that start in
@@ -104,8 +110,7 @@ pub fn read(file: &impl ReadAt) -> io::Result<Bank> {
 /// `InvalidData` when the index is cut short or its takes overrun `data`.
 pub fn parse_index(body: &[u8], data_start: u64, data_len: u64) -> io::Result<Bank> {
     let mut r = Cursor { body, at: 0 };
-    let skip = usize::from(r.u8()?);
-    r.take(skip)?;
+    let layout = Layout::read(&mut r)?;
     let mics = (0..r.u8()?)
         .map(|_| r.cstr())
         .collect::<io::Result<Vec<_>>>()?;
@@ -124,17 +129,31 @@ pub fn parse_index(body: &[u8], data_start: u64, data_len: u64) -> io::Result<Ba
         let name = r.cstr()?;
         r.take(4)?;
         let mut mics = Vec::new();
-        for _ in 0..r.u8()? {
+        let groups = r
+            .take(layout.count)?
+            .iter()
+            .rev()
+            .fold(0usize, |n, &b| n << 8 | usize::from(b));
+        for _ in 0..groups {
             let mic = r.u8()?;
+            let count = r.u8()?;
+            r.take(layout.group - 2)?;
             if usize::from(mic) >= bank.mics.len() {
                 return Err(invalid("take of an unknown mic"));
             }
             let mut takes = Vec::new();
-            for _ in 0..r.u8()? {
-                let stored = u64::from(r.u32()?);
+            for _ in 0..count {
+                let stored = if layout.offset {
+                    Some(u64::from(r.u32()?))
+                } else {
+                    None
+                };
                 let (layer, rr, size) = (r.u8()?, r.u8()?, u64::from(r.u32()?));
-                let mask = *mask.get_or_insert(stored ^ next);
-                bank.offset_mismatches += usize::from(stored ^ mask != next);
+                r.take(layout.record - layout.fixed())?;
+                if let Some(stored) = stored {
+                    let mask = *mask.get_or_insert(stored ^ next);
+                    bank.offset_mismatches += usize::from(stored ^ mask != next);
+                }
                 takes.push(Take {
                     layer,
                     rr,
@@ -151,6 +170,62 @@ pub fn parse_index(body: &[u8], data_start: u64, data_len: u64) -> io::Result<Ba
         return Err(invalid("bank takes overrun its data"));
     }
     Ok(bank)
+}
+
+/// The strides an `oidx` header gives (B4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    /// Bytes per take record.
+    pub record: usize,
+    /// Bytes per group header.
+    pub group: usize,
+    /// Bytes of a hit's group count.
+    pub count: usize,
+    /// Records start with the stored offset (`P ≥ 4`).
+    pub offset: bool,
+}
+
+impl Layout {
+    /// Every measured SL-Avatar and SD3 bank's.
+    pub const MEASURED: Self = Self {
+        record: 10,
+        group: 2,
+        count: 1,
+        offset: true,
+    };
+
+    /// The older index (`P < 4`).
+    pub const OLDER: Self = Self {
+        record: 6,
+        group: 2,
+        count: 1,
+        offset: false,
+    };
+
+    /// Bytes of a record's known fields.
+    #[must_use]
+    pub const fn fixed(self) -> usize {
+        if self.offset { 10 } else { 6 }
+    }
+
+    fn read(r: &mut Cursor<'_>) -> io::Result<Self> {
+        let p = usize::from(r.u8()?);
+        if p < 4 {
+            r.take(p)?;
+            return Ok(Self::OLDER);
+        }
+        let _version = r.u8()?;
+        let record = usize::from(r.u8()?).max(10);
+        let group = usize::from(r.u8()?).max(2);
+        let count = usize::from(r.u8()?).max(1);
+        r.take(p - 4)?;
+        Ok(Self {
+            record,
+            group,
+            count,
+            offset: true,
+        })
+    }
 }
 
 struct Cursor<'a> {
@@ -284,6 +359,15 @@ pub mod fixture {
     /// A `ttpw` RIFF of `frames` frames, all at one width, holding `value`.
     #[must_use]
     pub fn ttpw(channels: u16, frames: u32, value: i32) -> Vec<u8> {
+        ttpw_with(channels, frames, |_, _| value)
+    }
+
+    /// A tag-1 `ttpw` RIFF of `frames` 20-bit frames, frame `f` of channel `c`
+    /// holding `sample(f, c)`, in one segment. Each channel is its own
+    /// MSB-first bit stream and the streams' words are dealt out in turn
+    /// (B1).
+    #[must_use]
+    pub fn ttpw_with(channels: u16, frames: u32, sample: impl Fn(u32, u16) -> i32) -> Vec<u8> {
         let bits = 20u32;
         let words = (frames * bits).div_ceil(32);
         // tag, channels, rate, source bits, one segment covering every frame.
@@ -296,32 +380,30 @@ pub mod fixture {
         for v in [frames, words, frames, 0, bits] {
             fmt.extend(v.to_le_bytes());
         }
-        let mut packed = Vec::new();
-        let (mut acc, mut have) = (0u64, 0u32);
-        let raw = u64::from(value.cast_unsigned()) & ((1 << bits) - 1);
-        for _ in 0..frames * u32::from(channels) {
-            acc = (acc << bits) | raw;
-            have += bits;
-            while have >= 32 {
-                have -= 32;
-                packed.extend(
-                    u32::try_from((acc >> have) & 0xFFFF_FFFF)
-                        .unwrap_or(0)
-                        .to_le_bytes(),
-                );
-            }
-        }
-        if have > 0 {
-            packed.extend(
-                u32::try_from((acc << (32 - have)) & 0xFFFF_FFFF)
-                    .unwrap_or(0)
-                    .to_le_bytes(),
-            );
-        }
-        packed.resize(
-            usize::try_from(words).unwrap_or(0) * usize::from(channels) * 4,
-            0,
-        );
+        let streams: Vec<Vec<u32>> = (0..channels)
+            .map(|c| {
+                let mut out = Vec::new();
+                let (mut acc, mut have) = (0u64, 0u32);
+                for f in 0..frames {
+                    let raw = u64::from(sample(f, c).cast_unsigned()) & ((1 << bits) - 1);
+                    acc = (acc << bits) | raw;
+                    have += bits;
+                    while have >= 32 {
+                        have -= 32;
+                        out.push(u32::try_from((acc >> have) & 0xFFFF_FFFF).unwrap_or(0));
+                    }
+                }
+                if have > 0 {
+                    out.push(u32::try_from((acc << (32 - have)) & 0xFFFF_FFFF).unwrap_or(0));
+                }
+                out.resize(usize::try_from(words).unwrap_or(0), 0);
+                out
+            })
+            .collect();
+        let packed: Vec<u8> = (0..usize::try_from(words).unwrap_or(0))
+            .flat_map(|i| streams.iter().map(move |s| s.get(i).copied().unwrap_or(0)))
+            .flat_map(u32::to_le_bytes)
+            .collect();
         riff(b"ttpw", &[(b"fmt ", &fmt), (b"data", &packed)])
     }
 
@@ -351,7 +433,33 @@ pub mod fixture {
     /// bytes outside its RIFF.
     #[must_use]
     pub fn bank(mics: &[&str], hits: &[HitTakes<'_>], mask: u32, tail: usize) -> Vec<u8> {
-        let mut oidx = vec![4, 1, 10, 2, 1, u8::try_from(mics.len()).unwrap_or(0)];
+        bank_in(super::Layout::MEASURED, 4, mics, hits, mask, tail)
+    }
+
+    /// [`bank`] with the index in `layout`, header byte `p` (`p < 4` for
+    /// the older index, else `p − 4` pad bytes follow the sizes).
+    #[must_use]
+    pub fn bank_in(
+        layout: super::Layout,
+        p: u8,
+        mics: &[&str],
+        hits: &[HitTakes<'_>],
+        mask: u32,
+        tail: usize,
+    ) -> Vec<u8> {
+        let byte = |n: usize| u8::try_from(n).unwrap_or(u8::MAX);
+        let mut oidx = vec![p];
+        if p >= 4 {
+            oidx.extend([
+                1,
+                byte(layout.record),
+                byte(layout.group),
+                byte(layout.count),
+            ]);
+        }
+        let pad = if p >= 4 { p - 4 } else { p };
+        oidx.resize(oidx.len() + usize::from(pad), 0);
+        oidx.push(byte(mics.len()));
         for m in mics {
             oidx.extend(m.as_bytes());
             oidx.push(0);
@@ -361,17 +469,22 @@ pub mod fixture {
             oidx.extend(name.as_bytes());
             oidx.push(0);
             oidx.extend(0x7a9u32.to_le_bytes());
-            oidx.push(u8::try_from(groups.len()).unwrap_or(0));
+            let count = u32::try_from(groups.len()).unwrap_or(0).to_le_bytes();
+            oidx.extend((0..layout.count).map(|i| count.get(i).copied().unwrap_or(0)));
             for (mic, takes) in groups {
                 oidx.push(*mic);
-                oidx.push(u8::try_from(takes.len()).unwrap_or(0));
+                oidx.push(byte(takes.len()));
+                oidx.resize(oidx.len() + layout.group - 2, 0);
                 for t in takes {
                     let size = t.riff.len() + tail;
-                    let at = u32::try_from(data.len()).unwrap_or(0) ^ mask;
-                    oidx.extend(at.to_le_bytes());
+                    if layout.offset {
+                        let at = u32::try_from(data.len()).unwrap_or(0) ^ mask;
+                        oidx.extend(at.to_le_bytes());
+                    }
                     oidx.push(t.layer);
                     oidx.push(t.rr);
                     oidx.extend(u32::try_from(size).unwrap_or(0).to_le_bytes());
+                    oidx.resize(oidx.len() + layout.record - layout.fixed(), 0);
                     data.extend(&t.riff);
                     data.resize(data.len() + tail, 0);
                 }
@@ -383,7 +496,7 @@ pub mod fixture {
 
 #[cfg(test)]
 mod tests {
-    use super::fixture::{TakeBytes, bank, ttpw};
+    use super::fixture::{TakeBytes, bank_in, ttpw};
     use super::*;
 
     fn take(layer: u8, rr: u8, channels: u16, frames: u32) -> TakeBytes {
@@ -395,11 +508,29 @@ mod tests {
     }
 
     /// The index locates every take: each offset points at the RIFF it was
-    /// written at, whatever the mask and tail (independent oracle: the
-    /// fixture's own byte layout, re-read through `head`).
+    /// written at, whatever the mask, tail and header strides (B4: wider
+    /// records, group headers and group counts from `P ≥ 4`, the older
+    /// 6-byte records under it). Independent oracle: the fixture's own byte
+    /// layout, re-read through `head`.
     #[test]
-    fn takes_tile_data_under_any_mask_and_tail() {
-        for (mask, tail) in [(0, 0), (0x374, 0), (0x3f4, 8)] {
+    fn takes_tile_data_under_any_mask_tail_and_layout() {
+        let wide = Layout {
+            record: 13,
+            group: 3,
+            count: 2,
+            offset: true,
+        };
+        let layouts = [
+            (Layout::MEASURED, 4),
+            (Layout::MEASURED, 7),
+            (wide, 6),
+            (Layout::OLDER, 0),
+            (Layout::OLDER, 3),
+        ];
+        for ((mask, tail), (layout, p)) in [(0, 0), (0x374, 0), (0x3f4, 8)]
+            .into_iter()
+            .flat_map(|m| layouts.into_iter().map(move |l| (m, l)))
+        {
             let hits = vec![
                 (
                     "KD01_01_FK_FH_R",
@@ -424,7 +555,7 @@ mod tests {
                 ),
                 ("SD01_01_DS_FH_R", vec![(1, vec![take(b'A', 1, 2, 50)])]),
             ];
-            let bytes = bank(&["Kick", "Oh"], &hits, mask, tail);
+            let bytes = bank_in(layout, p, &["Kick", "Oh"], &hits, mask, tail);
             let got = read(&bytes).unwrap();
             assert_eq!(got.mics, ["Kick", "Oh"]);
             assert_eq!(got.offset_mismatches, 0);
@@ -449,17 +580,20 @@ mod tests {
         }
     }
 
+    /// An older index (`P` 0: 6-byte records, no offset) whose one take
+    /// is one byte longer than `data` is refused.
     #[test]
     fn a_take_overrunning_data_is_an_error() {
+        let size = 100u32;
         let mut oidx = vec![0, 1];
         oidx.extend(b"Kick\0h\0");
         oidx.extend([0; 4]);
         oidx.extend([1, 0, 1]);
-        oidx.extend(0u32.to_le_bytes());
         oidx.extend([b'A', 1]);
-        oidx.extend(100u32.to_le_bytes());
-        assert!(parse_index(&oidx, 0, 99).is_err());
-        assert_eq!(parse_index(&oidx, 0, 100).unwrap().hits.len(), 1);
+        oidx.extend(size.to_le_bytes());
+        let size = u64::from(size);
+        assert!(parse_index(&oidx, 0, size - 1).is_err());
+        assert_eq!(parse_index(&oidx, 0, size).unwrap().hits.len(), 1);
     }
 
     #[test]

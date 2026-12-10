@@ -1,0 +1,31 @@
+# Structured KSP behavioral proof manifest.
+# Every row MUST cite a real, non-ignored Rust test (`<rel_path>::<fn_name>`)
+# that asserts an observable audio, MIDI, UI, or engine state delta — never
+# mere syntax compilation or `unhandled_actions == 0`.
+# kind: audio-delta | midi-delta | ui-delta | state-delta | oracle-probe
+item_id	test_name	kind	status	commit
+kontakt.ksp.cmd.allow_group	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_live_runtime_vars_reflect_real_midi_transport_and_group_state	state-delta	tested	HEAD
+kontakt.ksp.cmd.change_vol	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_core_audio_commands_produce_real_audio_deltas	audio-delta	tested	HEAD
+kontakt.ksp.cmd.disallow_group	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_core_audio_commands_produce_real_audio_deltas	audio-delta	tested	HEAD
+kontakt.ksp.cmd.get_control_par_real	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_control_par_real_and_page_look_round_trip_in_ui_store	ui-delta	tested	HEAD
+kontakt.ksp.cmd.get_control_par_real_arr	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_control_par_real_and_page_look_round_trip_in_ui_store	ui-delta	tested	HEAD
+kontakt.ksp.cmd.get_engine_par_disp_m	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_multi_engine_par_m_changes_rendered_audio_and_reads_back	audio-delta	tested	HEAD
+kontakt.ksp.cmd.get_engine_par_m	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_multi_engine_par_m_changes_rendered_audio_and_reads_back	audio-delta	tested	HEAD
+kontakt.ksp.cmd.get_scale	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_scales_global_key_and_subscribe_async_mutate_real_state	state-delta	tested	HEAD
+kontakt.ksp.cmd.get_scale_name	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_scales_global_key_and_subscribe_async_mutate_real_state	state-delta	tested	HEAD
+kontakt.ksp.cmd.ignore_event	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_core_audio_commands_produce_real_audio_deltas	audio-delta	tested	HEAD
+kontakt.ksp.cmd.make_perfview	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_control_par_real_and_page_look_round_trip_in_ui_store	ui-delta	tested	HEAD
+kontakt.ksp.cmd.play_note	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_core_audio_commands_produce_real_audio_deltas	audio-delta	tested	HEAD
+kontakt.ksp.cmd.set_control_par_real	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_control_par_real_and_page_look_round_trip_in_ui_store	ui-delta	tested	HEAD
+kontakt.ksp.cmd.set_control_par_real_arr	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_control_par_real_and_page_look_round_trip_in_ui_store	ui-delta	tested	HEAD
+kontakt.ksp.cmd.set_engine_par_m	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_multi_engine_par_m_changes_rendered_audio_and_reads_back	audio-delta	tested	HEAD
+kontakt.ksp.cmd.set_global_key	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_scales_global_key_and_subscribe_async_mutate_real_state	state-delta	tested	HEAD
+kontakt.ksp.cmd.set_global_scale	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_scales_global_key_and_subscribe_async_mutate_real_state	state-delta	tested	HEAD
+kontakt.ksp.cmd.set_nrpn	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_set_rpn_and_set_nrpn_emit_real_14bit_midi_cc_sequences	midi-delta	tested	HEAD
+kontakt.ksp.cmd.set_rpn	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_set_rpn_and_set_nrpn_emit_real_14bit_midi_cc_sequences	midi-delta	tested	HEAD
+kontakt.ksp.cmd.set_ui_color	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_control_par_real_and_page_look_round_trip_in_ui_store	ui-delta	tested	HEAD
+kontakt.ksp.cmd.subscribe_async	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_scales_global_key_and_subscribe_async_mutate_real_state	state-delta	tested	HEAD
+kontakt.ksp.const.DISTANCE_BAR_START	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_live_runtime_vars_reflect_real_midi_transport_and_group_state	state-delta	tested	HEAD
+kontakt.ksp.var.GROUPS_AFFECTED	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_live_runtime_vars_reflect_real_midi_transport_and_group_state	state-delta	tested	HEAD
+kontakt.ksp.var.KEY_DOWN_OCT	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_live_runtime_vars_reflect_real_midi_transport_and_group_state	state-delta	tested	HEAD
+kontakt.ksp.var.PITCH_BEND	crates/engine/engine/tests/ksp_behavioral_proofs.rs::ksp_live_runtime_vars_reflect_real_midi_transport_and_group_state	state-delta	tested	HEAD

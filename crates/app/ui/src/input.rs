@@ -3,6 +3,7 @@
 //! stepping, Ctrl/Cmd default reset, double-click typed entry, momentary/latch
 //! buttons, table cells, XY pads, file selectors, and floating menus.
 
+use kontra_design::activated;
 use kontra_ui_model::{self as model, Interface, Kind, Orientation, PageRef, Sweep, WidgetRef};
 use morf::prelude::*;
 
@@ -18,6 +19,14 @@ pub struct Edit {
     pub keys: model::UiModifiers,
 }
 
+/// Phase of a native_ui Lua drag gesture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragPhase {
+    Start,
+    Update,
+    Complete,
+}
+
 /// What an [`Edit`] sets.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Set {
@@ -29,6 +38,15 @@ pub enum Set {
         drop: bool,
         over: bool,
         items: Vec<(u8, String)>,
+    },
+    Drag {
+        phase: DragPhase,
+        position: [f64; 2],
+        start_position: [f64; 2],
+        delta: [f64; 2],
+    },
+    DoubleTap {
+        position: [f64; 2],
     },
     Note {
         key: u8,
@@ -44,7 +62,7 @@ pub enum Set {
 /// Files dragged over the window.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FileDrag {
-    pub at: Point,
+    pub at: Vec2,
     pub paths: Vec<String>,
     pub dropped: bool,
 }
@@ -54,6 +72,7 @@ pub struct FileDrag {
 pub struct Gesture {
     press: Option<Press>,
     tap: Option<(usize, Ident)>,
+    nui_drag: Option<NuiDrag>,
     pub menu: Option<usize>,
     entry: Option<Entry>,
     arrow: Option<(usize, f64, f64)>,
@@ -65,7 +84,7 @@ pub struct Gesture {
     menu_of: Option<Ident>,
     note_down: Option<(usize, u8)>,
     hit_flash: Option<(WidgetRef, f64)>,
-    pub latest: Option<Point>,
+    pub latest: Option<Vec2>,
 }
 
 type Span = (usize, usize);
@@ -84,8 +103,16 @@ struct Press {
     n: usize,
     of: Ident,
     start: f64,
-    from: Point,
+    from: Vec2,
     fine: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct NuiDrag {
+    n: usize,
+    of: Ident,
+    start: [f64; 2],
+    last: [f64; 2],
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -122,10 +149,82 @@ fn plain_edit(widget: WidgetRef, to: Set) -> Edit {
     }
 }
 
-fn surface_frame(ui: &Ui, id: &str) -> Option<(Point, Size)> {
-    ui.scene()
-        .and_then(|s| s.surface(id))
-        .map(|s| (Point::new(s.frame.x, s.frame.y), s.frame.size))
+#[derive(Clone, Copy, Debug, Default)]
+struct Area {
+    width: f64,
+    height: f64,
+}
+
+#[derive(Default)]
+struct HoldMem {
+    held: bool,
+    press_mods: Mods,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Hit {
+    held: bool,
+    pressed: bool,
+    released: bool,
+    clicked: bool,
+    key_activated: bool,
+    drag_delta: Vec2,
+    drag_total: Vec2,
+    press_mods: Mods,
+}
+
+fn hit(ui: &mut Ui, id: impl Into<Id>) -> Hit {
+    let id = id.into();
+    let s = id.as_str();
+    let held = ui.active(s) && ui.last_buttons().primary;
+    let clicked = ui.clicked(s);
+    let key_activated = activated(ui, s) && !clicked;
+    let drag_delta = ui.drag_delta_px(s);
+    let drag_total = ui.drag_travel(s, 1.0);
+    let mods = ui.mods();
+    let edit = ui.edit(s);
+    let pressed = edit == Some(morf::Edit::Begin);
+    let released = edit == Some(morf::Edit::End);
+    let mem = ui.local::<HoldMem>(format!("kontra-hit-{s}"));
+    if pressed {
+        mem.press_mods = mods;
+    }
+    let press_mods = if held || released {
+        mem.press_mods
+    } else {
+        mods
+    };
+    mem.held = held;
+    Hit {
+        held,
+        pressed,
+        released,
+        clicked,
+        key_activated,
+        drag_delta,
+        drag_total,
+        press_mods,
+    }
+}
+
+fn surface_frame(ui: &Ui, id: &str) -> Option<(Vec2, Area)> {
+    let r = ui.rect(id)?;
+    Some((
+        Vec2::new(r.x, r.y),
+        Area {
+            width: f64::from(r.w),
+            height: f64::from(r.h),
+        },
+    ))
+}
+
+fn pointer_at(ui: &Ui, id: &str) -> Option<Vec2> {
+    ui.local_pos(id)
+}
+
+fn wheel_at(ui: &Ui, id: &str) -> Option<Vec2> {
+    let w = ui.wheel_over(id);
+    (w.x.abs() > 0.0 || w.y.abs() > 0.0).then_some(w)
 }
 
 fn ratio(d: &model::Display) -> f64 {
@@ -135,12 +234,13 @@ fn ratio(d: &model::Display) -> f64 {
 impl Gesture {
     #[must_use]
     pub fn held(&self) -> bool {
-        self.press.is_some() || self.xy.is_some() || self.arrow.is_some()
+        self.press.is_some() || self.nui_drag.is_some() || self.xy.is_some() || self.arrow.is_some()
     }
 
     pub fn cancel(&mut self) {
         self.press = None;
         self.tap = None;
+        self.nui_drag = None;
         self.arrow = None;
         self.xy = None;
         self.dragged_over = None;
@@ -169,6 +269,12 @@ impl Gesture {
             .tap
             .take()
             .and_then(|(n, of)| Some((find(tree, n, &of)?, of)));
+        if let Some(d) = &mut self.nui_drag {
+            match find(tree, d.n, &d.of) {
+                Some(n) => d.n = n,
+                None => self.nui_drag = None,
+            }
+        }
         if let Some(m) = self.menu {
             let of = self
                 .menu_of
@@ -337,9 +443,13 @@ fn arrow(ui: &Ui, id: &str, w: &model::Widget, scale: f64) -> Option<f64> {
         return None;
     };
     let size = surface_frame(ui, id)?.1;
-    let at = ui.local(id)?;
+    let at = pointer_at(ui, id)?;
     let unit = ratio(display);
-    (at.x >= size.width - 14. * scale).then_some(if at.y < size.height / 2. { unit } else { -unit })
+    (f64::from(at.x) >= size.width - 14. * scale).then_some(if f64::from(at.y) < size.height / 2. {
+        unit
+    } else {
+        -unit
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -351,9 +461,9 @@ fn read_range(
     w: &model::Widget,
     range: model::Range,
     id: &str,
-    r: &morf::input::Response,
+    r: &Hit,
     scale: f64,
-    (pointer, latest, down): (Option<Point>, Option<Point>, bool),
+    (pointer, latest, down): (Option<Vec2>, Option<Vec2>, bool),
     g: &mut Gesture,
     edit: &dyn Fn(Set) -> Edit,
     edits: &mut Vec<Edit>,
@@ -365,27 +475,29 @@ fn read_range(
         }
     };
     let (vertical, points) = travel(w, tree.page_rect(n), scale);
-    let along = |d: Vec2| if vertical { -d.y } else { d.x };
-    let reset = r.press_mods.ctrl || r.press_mods.cmd;
+    let along = |d: Vec2| f64::from(if vertical { -d.y } else { d.x });
+    let reset = r.press_mods.ctrl || r.press_mods.meta;
     let arrow = r.pressed.then(|| arrow(ui, id, w, scale)).flatten();
-    let t = ui.time();
     if let Some(unit) = arrow {
         set(snap(range, now + unit));
-        g.arrow = Some((n.0, unit, t + REPEAT_DELAY));
-    }
-    match g.arrow {
-        Some((a, unit, next)) if a == n.0 && r.held => {
-            let next = if t >= next {
-                set(snap(range, now + unit));
-                t + REPEAT_STEP
-            } else {
-                next
-            };
-            g.arrow = Some((a, unit, next));
-            ui.repaint_in(next - t);
+        g.arrow = Some((n.0, unit, REPEAT_DELAY));
+        ui.request_frame();
+    } else {
+        match g.arrow {
+            Some((a, unit, rem)) if a == n.0 && r.held => {
+                let left = rem - 1.0 / 60.0;
+                let next = if left <= 1e-6 {
+                    set(snap(range, now + unit));
+                    REPEAT_STEP + left
+                } else {
+                    left
+                };
+                g.arrow = Some((a, unit, next));
+                ui.request_frame();
+            }
+            Some((a, ..)) if a == n.0 => g.arrow = None,
+            _ => {}
         }
-        Some((a, ..)) if a == n.0 => g.arrow = None,
-        _ => {}
     }
     if r.pressed && arrow.is_none() {
         let start = if reset {
@@ -407,17 +519,27 @@ fn read_range(
     if let Some(p) = g.press.as_ref().filter(|p| p.n == n.0 && down)
         && let Some(at) = latest
     {
-        let by = along(at - p.from) / points * if p.fine { 0.1 } else { 1. };
+        let by = along(Vec2::new(at.x - p.from.x, at.y - p.from.y)) / points
+            * if p.fine { 0.1 } else { 1. };
         set(snap(range, slide(w, range, p.start, by)));
     }
-    if let Some(wheel) = ui.wheel(id).filter(|_| !r.held) {
-        set(wheel_value(w, range, now, wheel.y, ui.pointer().mods.shift));
+    if let Some(wheel) = wheel_at(ui, id).filter(|_| !r.held) {
+        set(wheel_value(
+            w,
+            range,
+            now,
+            f64::from(wheel.y),
+            ui.mods().shift,
+        ));
+        ui.request_frame();
     }
-    let step = ui.keys(id).iter().fold(0., |at, k| match k.key {
-        Key::Up | Key::Right => at + 1.,
-        Key::Down | Key::Left => at - 1.,
-        _ => at,
-    });
+    let step = if ui.focused(id) { ui.keys() } else { &[] }
+        .iter()
+        .fold(0., |at, k| match k.key {
+            Key::Up | Key::Right => at + 1.,
+            Key::Down | Key::Left => at - 1.,
+            _ => at,
+        });
     if step != 0. {
         set(snap(range, now + step * notch(&w.kind, range)));
     }
@@ -463,7 +585,7 @@ pub fn read_with_pictures(
 ) -> (Vec<Edit>, Option<El>) {
     let mut edits = Vec::new();
     let order = tree.draw_order(page);
-    let pointer = ui.pointer().pos;
+    let pointer = ui.last_pointer();
     let latest = g.latest.take().or(pointer);
     if pointer.is_none()
         && let Some(n) = g.dragged_over.take()
@@ -471,7 +593,7 @@ pub fn read_with_pictures(
     {
         edits.push(left(n));
     }
-    let down = ui.pointer().buttons.contains(morf::input::Button::Primary);
+    let down = ui.last_buttons().primary;
     g.follow(tree);
     if !down && let Some((n, key)) = g.note_down.take() {
         edits.push(plain_edit(
@@ -491,9 +613,10 @@ pub fn read_with_pictures(
             .any(|w| w.page == page && kontra_ui_view::has_alpha_hit(w))
     {
         let pid = kontra_ui_view::page_surface(face);
-        let pr = ui.get(pid.clone());
-        if pr.pressed
-            && let Some(local) = ui.local(&pid)
+        let pr = hit(ui, pid.clone());
+        let secondary = ui.clicked_with(&pid, Button::Secondary);
+        if (pr.pressed || secondary)
+            && let Some(local) = ui.local_pos(&pid)
             && let Some((hit, (u, v))) =
                 kontra_ui_view::hit_test_alpha(tree, page, scale, pics, local)
             && let Some(w) = tree.widgets.get(hit.0)
@@ -502,16 +625,16 @@ pub fn read_with_pictures(
                 shift: pr.press_mods.shift,
                 ctrl: pr.press_mods.ctrl,
                 alt: pr.press_mods.alt,
-                cmd: pr.press_mods.cmd,
+                cmd: pr.press_mods.meta,
             };
-            if pr.button == Some(Button::Secondary) {
+            if secondary {
                 if let Some(m) = w.context_menu {
                     g.menu = Some(m.0);
                     g.menu_of = tree.widgets.get(m.0).map(|mw| ident(tree, m, mw));
                     g.branch.clear();
                     opened_menu = true;
                 }
-            } else if pr.button == Some(Button::Primary) {
+            } else if pr.pressed {
                 match &w.binding {
                     model::Binding::Note { key, velocity } => {
                         let vel = velocity.velocity(u, v);
@@ -525,8 +648,14 @@ pub fn read_with_pictures(
                             keys,
                         });
                         g.note_down = Some((hit.0, *key));
-                        g.hit_flash = Some((hit, ui.time() + HIT_FLASH_SECONDS));
-                        ui.repaint_in(HIT_FLASH_SECONDS);
+                        g.hit_flash = Some((
+                            hit,
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0.0, |d| d.as_secs_f64())
+                                + HIT_FLASH_SECONDS,
+                        ));
+                        ui.request_frame();
                     }
                     model::Binding::Rebuild { option, value } => {
                         edits.push(Edit {
@@ -584,14 +713,14 @@ pub fn read_with_pictures(
             })
             .map_or(n.0, |m| m.0);
         let id = surface(face, grip);
-        let r = ui.get(id.clone());
+        let r = hit(ui, id.clone());
         let keys = match w.kind {
             Kind::Menu { .. } | Kind::ValueEdit { .. } => model::UiModifiers::default(),
             _ => model::UiModifiers {
                 shift: r.press_mods.shift,
                 ctrl: r.press_mods.ctrl,
                 alt: r.press_mods.alt,
-                cmd: r.press_mods.cmd,
+                cmd: r.press_mods.meta,
             },
         };
         let edit = |to| Edit {
@@ -625,22 +754,86 @@ pub fn read_with_pictures(
                 edits.extend(browse(ui, &id, &r, (w, n.0), scale, g, &edit))
             }
             Kind::Button { momentary: true } => {
-                if r.pressed {
+                let nui_local = |ptr: Option<Vec2>| -> [f64; 2] {
+                    let inv = 1.0 / scale.max(1e-6);
+                    if let (Some(p), Some((origin, _))) = (ptr, surface_frame(ui, &id)) {
+                        [
+                            f64::from(p.x - origin.x) * inv,
+                            f64::from(p.y - origin.y) * inv,
+                        ]
+                    } else if let Some(p) = pointer_at(ui, id.as_str()) {
+                        [f64::from(p.x) * inv, f64::from(p.y) * inv]
+                    } else {
+                        [w.rect.width * 0.5, w.rect.height * 0.5]
+                    }
+                };
+                if w.name.starts_with("native_ui drag") {
+                    if r.pressed {
+                        let pos = nui_local(pointer.or(latest));
+                        g.nui_drag = Some(NuiDrag {
+                            n: n.0,
+                            of: ident(tree, n, w),
+                            start: pos,
+                            last: pos,
+                        });
+                        edits.push(edit(Set::Drag {
+                            phase: DragPhase::Start,
+                            position: pos,
+                            start_position: pos,
+                            delta: [0.0, 0.0],
+                        }));
+                    } else if let Some(d) = g.nui_drag.as_mut().filter(|d| d.n == n.0) {
+                        let pos = nui_local(latest);
+                        let delta = [pos[0] - d.last[0], pos[1] - d.last[1]];
+                        if down {
+                            if delta[0].abs() > 1e-6 || delta[1].abs() > 1e-6 {
+                                d.last = pos;
+                                edits.push(edit(Set::Drag {
+                                    phase: DragPhase::Update,
+                                    position: pos,
+                                    start_position: d.start,
+                                    delta,
+                                }));
+                            }
+                        } else {
+                            let start = d.start;
+                            g.nui_drag = None;
+                            edits.push(edit(Set::Drag {
+                                phase: DragPhase::Complete,
+                                position: pos,
+                                start_position: start,
+                                delta,
+                            }));
+                        }
+                    }
+                } else if w.name.starts_with("native_ui tap") && ui.double_click(id.as_str()) {
+                    let pos = nui_local(pointer.or(latest));
+                    g.tap = None;
+                    edits.push(edit(Set::DoubleTap { position: pos }));
+                } else if r.pressed {
                     match &w.binding {
                         model::Binding::Note { key, velocity } => {
                             let (u, v) = ui
-                                .local(id.as_str())
+                                .local_pos(id.as_str())
                                 .zip(surface_frame(ui, &id).map(|(_, s)| s))
                                 .filter(|(_, s)| s.width > 0. && s.height > 0.)
-                                .map_or((0.5, 0.5), |(p, s)| (p.x / s.width, p.y / s.height));
+                                .map_or((0.5, 0.5), |(p, s)| {
+                                    (f64::from(p.x) / s.width, f64::from(p.y) / s.height)
+                                });
                             edits.push(edit(Set::Note {
                                 key: *key,
                                 velocity: velocity.velocity(u, v),
                                 on: true,
                             }));
                             g.note_down = Some((n.0, *key));
-                            g.hit_flash = Some((n, ui.time() + HIT_FLASH_SECONDS));
-                            ui.repaint_in(HIT_FLASH_SECONDS);
+                            g.hit_flash = Some((
+                                n,
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_or(0.0, |d| d.as_secs_f64())
+                                    + HIT_FLASH_SECONDS,
+                            ));
+                            ui.request_frame();
                         }
                         model::Binding::Rebuild { option, value } => {
                             edits.push(edit(Set::Rebuild {
@@ -684,8 +877,8 @@ pub fn read_with_pictures(
             }
             Kind::TextEdit if ui.double_click(id.as_str()) => {
                 let size = surface_frame(ui, &id).map(|(_, s)| s);
-                let at = ui.local(id.as_str()).zip(size).map_or(0, |(p, s)| {
-                    kontra_ui_view::char_at(ui, tree, w, (s.width, s.height, scale), p.x)
+                let at = pointer_at(ui, id.as_str()).zip(size).map_or(0, |(p, s)| {
+                    kontra_ui_view::char_at(ui, tree, w, (s.width, s.height, scale), f64::from(p.x))
                 });
                 type_into(
                     ui,
@@ -721,7 +914,7 @@ fn hover(
     id: String,
     (n, w, key): (WidgetRef, &model::Widget, [i64; 4]),
     scale: f64,
-    pointer: Option<Point>,
+    pointer: Option<Vec2>,
     g: &Gesture,
     over: &mut Vec<[i64; 4]>,
 ) -> Option<Edit> {
@@ -729,7 +922,10 @@ fn hover(
     let inside = pointer
         .zip(surface_frame(ui, &id))
         .is_some_and(|(p, (f, _))| {
-            p.x >= f.x && p.y >= f.y && p.x < f.x + r.width * scale && p.y < f.y + r.height * scale
+            p.x >= f.x
+                && p.y >= f.y
+                && f64::from(p.x) < f64::from(f.x) + r.width * scale
+                && f64::from(p.y) < f64::from(f.y) + r.height * scale
         });
     if inside {
         over.push(key);
@@ -756,8 +952,8 @@ pub fn files(
         let (f, _) = surface_frame(ui, &surface(face, n.0))?;
         let inside = p.x >= f.x
             && p.y >= f.y
-            && p.x < f.x + w.rect.width * scale
-            && p.y < f.y + w.rect.height * scale;
+            && f64::from(p.x) < f64::from(f.x) + w.rect.width * scale
+            && f64::from(p.y) < f64::from(f.y) + w.rect.height * scale;
         let items = taken(&drag.paths, takes);
         (inside && !items.is_empty()).then_some((n, hears, items))
     });
@@ -805,7 +1001,7 @@ fn left(n: WidgetRef) -> Edit {
 }
 
 fn taken(paths: &[String], takes: [u16; 3]) -> Vec<(u8, String)> {
-    let kind = |p: &str| match std::path::Path::new(p)
+    let kind = |p: &str| match AsRef::<std::path::Path>::as_ref(p)
         .extension()?
         .to_str()?
         .to_ascii_lowercase()
@@ -852,20 +1048,26 @@ fn cells(
         .filter(|&s| s > 0)
         .unwrap_or(columns)
         .min(columns);
-    let (Some(pos), Some(size)) = (ui.local(id), surface_frame(ui, id).map(|(_, s)| s)) else {
+    let (Some(pos), Some(size)) = (pointer_at(ui, id), surface_frame(ui, id).map(|(_, s)| s))
+    else {
         return Vec::new();
     };
     if shown == 0 || size.width <= 0. || size.height <= 0. {
         return Vec::new();
     }
-    let at = |x: f64| ((x / size.width * f64::from(shown)).floor().max(0.) as u32).min(shown - 1);
+    let at = |x: f32| {
+        ((f64::from(x) / size.width * f64::from(shown))
+            .floor()
+            .max(0.) as u32)
+            .min(shown - 1)
+    };
     let height = |y: f64| {
         snap(
             range,
             range.max - (y / size.height).clamp(0., 1.) * (range.max - range.min),
         )
     };
-    let from = pos - delta;
+    let from = Vec2::new(pos.x - delta.x, pos.y - delta.y);
     let (first, last) = (at(from.x), at(pos.x));
     let count = first.abs_diff(last);
     (0..=count)
@@ -880,7 +1082,7 @@ fn cells(
             } else {
                 first - step
             };
-            let v = height(from.y + (pos.y - from.y) * k);
+            let v = height(f64::from(from.y) + f64::from(pos.y - from.y) * k);
             (w.cell(c) != Some(v)).then(|| edit(Set::Cell(c, v)))
         })
         .collect()
@@ -889,7 +1091,7 @@ fn cells(
 fn pad(
     ui: &Ui,
     id: &str,
-    r: &morf::input::Response,
+    r: &Hit,
     (tree, n): (&Interface, model::WidgetRef),
     g: &mut Gesture,
     edit: &dyn Fn(Set) -> Edit,
@@ -906,7 +1108,8 @@ fn pad(
     else {
         return Vec::new();
     };
-    let (Some(pos), Some(size)) = (ui.local(id), surface_frame(ui, id).map(|(_, s)| s)) else {
+    let (Some(pos), Some(size)) = (pointer_at(ui, id), surface_frame(ui, id).map(|(_, s)| s))
+    else {
         return Vec::new();
     };
     let points = (w.rect.width, w.rect.height);
@@ -914,7 +1117,7 @@ fn pad(
         return Vec::new();
     }
     let k = size.width / points.0;
-    let at = (pos.x / k, pos.y / k);
+    let at = (f64::from(pos.x) / k, f64::from(pos.y) / k);
     let art = |i| xy::art_size(tree, w, i);
     let rect = |i| xy::rect(w, i, points, art(i));
     let inside = |i| {
@@ -965,8 +1168,8 @@ fn pad(
     } else {
         let [sx, sy] = sensitivity.map(|s| f64::from(s.unwrap_or(1000)) / 1000.);
         (
-            start.0 + r.drag_total.x / k * sx,
-            start.1 + r.drag_total.y / k * sy,
+            start.0 + f64::from(r.drag_total.x) / k * sx,
+            start.1 + f64::from(r.drag_total.y) / k * sy,
         )
     };
     let (x, y) = xy::value(corner, points, art(c));
@@ -1029,7 +1232,7 @@ fn menu(
 fn browse(
     ui: &mut Ui,
     id: &str,
-    r: &morf::input::Response,
+    r: &Hit,
     (w, n): (&model::Widget, usize),
     scale: f64,
     g: &mut Gesture,
@@ -1054,7 +1257,7 @@ fn browse(
         return Vec::new();
     };
     let size = (frame.width / scale, frame.height / scale);
-    let pos = ui.local(id).map(|p| (p.x / scale, p.y / scale));
+    let pos = pointer_at(ui, id).map(|p| (f64::from(p.x) / scale, f64::from(p.y) / scale));
     let mut cols = files::columns(base, &path, *listed);
     let mut lay = files::Layout::of(&cols, *column_width, size);
     let full = |c: &files::Column, i: usize| {
@@ -1075,7 +1278,7 @@ fn browse(
         path = p;
     }
     let deepest = cols.iter().rposition(|c| c.picked.is_some());
-    for k in ui.keys(id) {
+    for k in if ui.focused(id) { ui.keys() } else { &[] } {
         let col = deepest.and_then(|c| cols.get(c));
         let now = col.and_then(|c| c.picked);
         let to = match k.key {
@@ -1102,11 +1305,11 @@ fn browse(
         lay = files::Layout::of(&cols, *column_width, size);
     }
     tops.resize(cols.len(), 0);
-    let wheel = ui.wheel(id);
+    let wheel = wheel_at(ui, id);
     let under = pos.map(|(x, _)| ((x + lay.shift) / lay.pitch).floor().max(0.) as usize);
     for (c, (col, top)) in cols.iter().zip(tops.iter_mut()).enumerate() {
         let last = lay.last_top(col.entries.len());
-        if let Some(wy) = wheel.map(|v| v.y).filter(|_| under == Some(c)) {
+        if let Some(wy) = wheel.map(|v| f64::from(v.y)).filter(|_| under == Some(c)) {
             let rows = (wy / files::ROW).round();
             let rows = if rows == 0. { wy.signum() } else { rows };
             *top = (f64::from(*top) + rows).clamp(0., f64::from(last)) as u32;
@@ -1219,19 +1422,35 @@ fn entry(
     );
     let words = matches!(w.kind, Kind::TextEdit);
     let away = ui.dismissed(&[&id, &popup]);
-    if (away && !words) || ui.keys(field.as_str()).iter().any(|k| k.key == Key::Escape) {
+    if (away && !words)
+        || if ui.focused(field.as_str()) {
+            ui.keys()
+        } else {
+            &[]
+        }
+        .iter()
+        .any(|k| k.key == Key::Escape)
+    {
         return None;
     }
     if !away {
-        if let Some((from, to)) = entry.pending
-            && ui.request_action(SemanticAction::set_selection(field.as_str(), from, to))
-        {
-            entry.pending = None;
+        let typed = kit::entry(ui, field.as_str(), "", &mut entry.text);
+        // A new field takes the focus once it is laid out, then selects what
+        // the press asked for (the whole number, the word, the end).
+        if let Some((from, to)) = entry.pending {
+            if ui.focused(field.as_str()) {
+                let text = &entry.text;
+                let byte = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(b, _)| b);
+                let (anchor, caret) = (byte(from), byte(to));
+                kit::entry_select(ui, field.as_str(), anchor, caret);
+                entry.pending = None;
+            } else {
+                ui.focus(field.as_str());
+            }
         }
-        let typed = text_edit(ui, field.as_str(), &mut entry.text, TextOpts::default());
-        if !typed.changed.submitted {
+        if !kit::text_submitted(ui, field.as_str()) {
             g.entry = Some(entry);
-            return Some(kit::popup(&id, row![typed.el.w(TEXT * 6.)]).id(popup));
+            return Some(kit::popup(ui, &id, row![typed.el.w(TEXT * 6.0)]).id(popup));
         }
     }
     ui.blur();
@@ -1264,7 +1483,8 @@ pub fn apply(tree: &mut Interface, edits: &[Edit]) {
         };
         match (&e.to, &mut w.value) {
             (Set::Text(text), _) => w.text.clone_from(text),
-            (Set::Drop { .. } | Set::Note { .. }, _) => {}
+            (Set::Drop { .. } | Set::Drag { .. } | Set::DoubleTap { .. } | Set::Note { .. }, _) => {
+            }
             (Set::Rebuild { value, .. }, _) => {
                 if let Some(idx) = w.rebuild_values.iter().position(|v| v == value) {
                     w.value = Some(model::Value::Integer(idx as i32));
@@ -1326,35 +1546,39 @@ mod tests {
         tree.widgets.push(knob);
         let (mut ui, mut g) = (crate::ui(), Gesture::default());
         let mut pictures = crate::Pictures::new(Box::new(|_| None));
-        let mut frame = |at: Point, down: bool, tree: &mut Interface| {
-            g.latest = Some(at);
-            let (edits, _) = read(&mut ui, 0, tree, PageRef(0), 1., &mut g);
-            apply(tree, &edits);
-            let (page, _) =
-                crate::view::page(&mut ui, 0, tree, PageRef(0), &mut pictures, (1., &[]));
+        let mut frame = |at: Vec2, down: bool, tree: &mut Interface| {
+            let was_down = ui.last_buttons().primary;
+            let pressed = (!was_down && down).then_some(Button::Primary);
+            let released = (was_down && !down).then_some(Button::Primary);
             let buttons = if down {
                 Buttons::PRIMARY
             } else {
                 Buttons::default()
             };
-            let pointer = PointerInput {
-                pos: Some(at),
-                buttons,
-                ..Default::default()
-            };
             let input = Input {
-                pointer,
+                pointer: PointerInput {
+                    pos: Some(at),
+                    down: buttons,
+                    pressed,
+                    released,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
-            ui.frame(page, Some(Size::new(200., 200.)), input, 1. / 60.)
-                .expect("laid out");
+            ui.begin_frame(input, Size::new(200., 200.), 1. / 60.);
+            g.latest = Some(at);
+            let (edits, _) = read(&mut ui, 0, tree, PageRef(0), 1., &mut g);
+            apply(tree, &edits);
+            let (page, _) =
+                crate::view::page(&mut ui, 0, tree, PageRef(0), &mut pictures, (1., &[]));
+            let _ = ui.end_frame(page);
             edits
         };
-        let on = Point::new(35., 35.);
+        let on = Vec2::new(35., 35.);
         frame(on, false, &mut tree);
         frame(on, true, &mut tree);
         frame(on, true, &mut tree);
-        let moved = frame(Point::new(35., -65.), true, &mut tree);
+        let moved = frame(Vec2::new(35., -65.), true, &mut tree);
         assert_eq!(
             moved.iter().map(|e| e.to.clone()).collect::<Vec<_>>(),
             [Set::Value(50.)],

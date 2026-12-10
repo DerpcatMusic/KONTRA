@@ -2,6 +2,7 @@
 //! format translator (02-ENGINE.md §6). Sampler behaviour is data here
 //! (13-FRESH-CORE.md §2.1): scripts are optional, not where round robin lives.
 
+pub mod edit;
 mod engine_pars;
 pub mod files;
 pub mod midi_file;
@@ -153,11 +154,11 @@ impl Crossfade {
         };
         let shape_in = |t: f32| match self.law {
             ir::CrossfadeLaw::Linear => t,
-            ir::CrossfadeLaw::EqualPower => (t * std::f32::consts::FRAC_PI_2).sin(),
+            ir::CrossfadeLaw::EqualPower => modulation::sin_turns_f32(t * 0.25),
         };
         let shape_out = |t: f32| match self.law {
             ir::CrossfadeLaw::Linear => 1.0 - t,
-            ir::CrossfadeLaw::EqualPower => (t * std::f32::consts::FRAC_PI_2).cos(),
+            ir::CrossfadeLaw::EqualPower => modulation::sin_turns_f32(0.25 - t * 0.25),
         };
         let fade_in = self.fade_in.map_or(1.0, |r| shape_in(ramp(r)));
         let fade_out = self.fade_out.map_or(1.0, |r| shape_out(ramp(r)));
@@ -209,6 +210,7 @@ pub mod mod_bits {
     pub const AMP_ENV: u32 = 1 << 8;
     pub const ZONE_MIX: u32 = 1 << 9;
     pub const LFO_PARAM: u32 = 1 << 10;
+    pub const ROUTE_INTENSITY: u32 = 1 << 11;
 }
 
 /// Computes the [`mod_bits`] summary mask for a slice of group modulation routes.
@@ -232,7 +234,8 @@ pub fn compute_mod_mask(mods: &[ir::Mod]) -> u32 {
             ir::ParamAddr::AmpEnvelope => mod_bits::AMP_ENV,
             ir::ParamAddr::ZoneMix { .. } => mod_bits::ZONE_MIX,
             ir::ParamAddr::LfoParam { .. } => mod_bits::LFO_PARAM,
-            ir::ParamAddr::RouteIntensity { .. } | ir::ParamAddr::BusSend { .. } => 0,
+            ir::ParamAddr::RouteIntensity { .. } => mod_bits::ROUTE_INTENSITY,
+            ir::ParamAddr::BusSend { .. } => 0,
         }
     })
 }
@@ -523,6 +526,14 @@ impl Group {
             .filter(|m| i32::from(m.slot) == slot)
             .find_map(|m| match m.route.driver() {
                 Some(ir::Source::Lfo(n)) => Some(usize::from(n)),
+                // Curved LFOs route through a non-stepped transfer shaper (e.g. Shreddage vibrato).
+                Some(ir::Source::Shaped(s)) => match self.shapers.get(usize::from(s)) {
+                    Some(t) if !t.stepped => match t.source {
+                        ir::Source::Lfo(n) => Some(usize::from(n)),
+                        _ => None,
+                    },
+                    _ => None,
+                },
                 _ => None,
             })
     }
@@ -556,6 +567,13 @@ impl Group {
             .filter(|m| i32::from(m.slot) == slot)
             .find_map(|m| match m.route.driver() {
                 Some(ir::Source::EnvelopeFollower(n)) => Some(usize::from(n)),
+                Some(ir::Source::Shaped(s)) => match self.shapers.get(usize::from(s)) {
+                    Some(t) if !t.stepped => match t.source {
+                        ir::Source::EnvelopeFollower(n) => Some(usize::from(n)),
+                        _ => None,
+                    },
+                    _ => None,
+                },
                 _ => None,
             })
     }
@@ -652,9 +670,6 @@ pub struct Zone {
     pub group: u32,
     /// Its index among its group's zones ([`ir::ParamAddr::ZoneMix`] names it).
     pub member: u16,
-    /// A voice of this zone stops when a voice of voice group `off_by`
-    /// starts (hi-hat choke), as its own voice group stops voices.
-    pub off_by: Option<u32>,
     /// Its voices of a key stop when that key is played again.
     pub repeat_cuts: bool,
     /// A script offset past [`Self::start_mod`] plays from the start.
@@ -748,7 +763,6 @@ impl Zone {
             fades: [(0, 0); 2],
             group: 0,
             member: 0,
-            off_by: None,
             repeat_cuts: false,
             offset_limited: false,
             voice_group: None,
@@ -787,6 +801,7 @@ pub struct Bus {
     /// Mute and solo as the patch starts ([`ir::Bus::muted`], [`ir::Bus::solo`]).
     pub muted: bool,
     pub solo: bool,
+    pub solo_safe: bool,
     /// A disabled bus starts no voices (purged mic): it costs no CPU.
     pub enabled: bool,
     /// Routes moving its inserts ([`ir::Bus::mods`]) and the blends they read.
@@ -878,6 +893,19 @@ pub struct Plan {
     pub user_loaded: Vec<(u32, std::sync::Arc<ir::Sample>)>,
     /// Optional dynamic multi-channel audio routing DAG ([`ir::Instrument::graph`]).
     pub graph: Option<ir::AudioGraph>,
+    /// Continuous hi-hat pedal curve, transmute, and chick/splash parameters.
+    pub hat_control: Option<ir::HatControl>,
+    /// Deduplicated key-to-key event relays compiled from [`ir::Group::relays`].
+    pub relays: Vec<NoteRelay>,
+}
+
+/// A compiled key-to-key event relay ([`ir::Group::relays`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NoteRelay {
+    pub source_key: u8,
+    pub on: ir::RelayOn,
+    pub target_key: u8,
+    pub velocity: Option<u8>,
 }
 
 /// A purged group as saved: its zones and the samples they play, kept as the
@@ -916,7 +944,7 @@ impl Plan {
         self.buses
             .iter()
             .zip(heard)
-            .map(|(b, heard)| b.muted || (any_solo && !heard))
+            .map(|(b, heard)| b.muted || (any_solo && !heard && !b.solo_safe))
             .collect()
     }
 
@@ -989,6 +1017,7 @@ impl Plan {
                 output: 0,
                 muted: false,
                 solo: false,
+                solo_safe: false,
                 enabled: true,
                 mods: Vec::new(),
                 blends: Vec::new(),
@@ -1028,6 +1057,8 @@ impl Plan {
             dormant: std::sync::Arc::default(),
             user_loaded: Vec::new(),
             graph: None,
+            hat_control: None,
+            relays: Vec::new(),
         }
     }
 }

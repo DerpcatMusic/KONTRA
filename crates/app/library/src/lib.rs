@@ -285,7 +285,7 @@ impl BankError {
 pub type BankInspector<'a> = &'a dyn Fn(&Path) -> Result<BankListing, BankError>;
 
 pub(crate) const PRESETS: &[&str] = &[
-    "nki", "nkm", "nksn", "uvip", "sfz", "dspreset", "kontra", "s20", "sd3p",
+    "nki", "nkm", "nkb", "nksn", "uvip", "sfz", "dspreset", "kontra", "s20", "sd3p",
 ];
 /// Toontrack preset extensions, among [`PRESETS`].
 const TOONTRACK_PRESETS: &[&str] = &["s20", "sd3p"];
@@ -475,7 +475,7 @@ fn recognized(libraries: &[Library]) -> Vec<(&'static str, usize)> {
     let mut counts: Vec<(&'static str, usize)> = Vec::new();
     for preset in libraries.iter().flat_map(|l| &l.presets) {
         let format = match ext(preset).as_str() {
-            "nki" | "nkm" | "nksn" => "Kontakt",
+            "nki" | "nkm" | "nkb" | "nksn" => "Kontakt",
             "uvip" => "UVI",
             "sfz" => "SFZ",
             "sf2p" => "SoundFont",

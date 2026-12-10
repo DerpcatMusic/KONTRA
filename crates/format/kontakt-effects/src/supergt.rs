@@ -293,6 +293,7 @@ pub struct Knobs {
     pub hpf_mode: f32,
     pub sat_mode: f32,
     pub char_mode: f32,
+    pub channel_link_mode: f32,
 }
 
 /// The INIT record.
@@ -307,6 +308,7 @@ pub const INIT: Knobs = Knobs {
     hpf_mode: 0.0,
     sat_mode: 0.0,
     char_mode: 0.0,
+    channel_link_mode: 0.0,
 };
 
 /// The compressor's static curve at COMPRESS 0, 0.25, 0.5, 0.75 and 1:
@@ -397,6 +399,14 @@ pub fn supergt(k: Knobs) -> ir::EffectKind {
     {
         *a += (b - *a) * t;
     }
+    let link_mode = match pick(k.channel_link_mode) {
+        // $NI_SUPERGT_CHANNEL_LINK_MODE_DUAL_MONO = 1
+        1 => ir::CompLinkMode::Unlinked,
+        // $NI_SUPERGT_CHANNEL_LINK_MODE_MS = 2
+        2 => ir::CompLinkMode::StereoSum,
+        // $NI_SUPERGT_CHANNEL_LINK_MODE_STEREO = 0
+        _ => ir::CompLinkMode::StereoMax,
+    };
     ir::EffectKind::Strip(ir::Strip {
         compressor: ir::Compressor {
             // The trim is the gain into it: the same reduction at a
@@ -413,10 +423,12 @@ pub fn supergt(k: Knobs) -> ir::EffectKind {
             // by 0.25 so COMPRESS 0 passes at unity.
             makeup_db: makeup + timing_db(attack, release) * (4.0 * compress).min(1.0),
             makeup_slope: 0.0,
-            link: true,
+            link: link_mode != ir::CompLinkMode::Unlinked,
+            link_mode,
             mix: 1.0,
             detector: ir::Detector::Input,
             sidechain_hz,
+            sidechain_bus: None,
         },
         shaper,
     })
@@ -452,6 +464,7 @@ pub fn saved(public: &[u8]) -> Option<Knobs> {
         hpf_mode: mode()?,
         sat_mode: mode()?,
         char_mode: mode()?,
+        channel_link_mode: mode().unwrap_or(0.0),
     })
 }
 
@@ -469,7 +482,7 @@ pub static MODULE: crate::module::Module = crate::module::Module {
     name: "Supercharger GT",
     script_type: 46,
     mix: crate::module::MixMode::WetDry,
-    knobs: crate::module::KNOBS.split_at(10).0,
+    knobs: crate::module::KNOBS.split_at(11).0,
     build: |p| {
         let [
             trim,
@@ -482,10 +495,11 @@ pub static MODULE: crate::module::Module = crate::module::Module {
             release,
             hpf_mode,
             mix,
-        ] = *p
+        ] = *p.get(..10)?
         else {
             return None;
         };
+        let channel_link_mode = p.get(10).copied().unwrap_or(0.0);
         Some(supergt(Knobs {
             trim,
             saturation,
@@ -497,12 +511,13 @@ pub static MODULE: crate::module::Module = crate::module::Module {
             hpf_mode,
             sat_mode,
             char_mode,
+            channel_link_mode,
         }))
     },
 };
 
-/// The saved record as a script moves it: every knob and mode but MIX
-/// (as saved), in [`rows`]' order.
+/// The saved record as a script moves it: every knob and mode in [`rows`]' order
+/// (MIX sits at index 9).
 pub fn model(public: &[u8]) -> Option<ir::KnobModel> {
     let k = saved(public)?;
     Some(MODULE.knob_model(&[
@@ -516,11 +531,12 @@ pub fn model(public: &[u8]) -> Option<ir::KnobModel> {
         k.release,
         k.hpf_mode,
         k.mix,
+        k.channel_link_mode,
     ]))
 }
 
 /// The KSP names of [`model`]'s knobs.
-pub fn rows() -> [(&'static str, ir::KnobTarget, ir::Law); 10] {
+pub fn rows() -> [(&'static str, ir::KnobTarget, ir::Law); 11] {
     use crate::module::{RAW_LAW, UNIT_LAW, knob_row};
     [
         knob_row("$ENGINE_PAR_SUPERGT_TRIM", 0, UNIT_LAW),
@@ -533,5 +549,6 @@ pub fn rows() -> [(&'static str, ir::KnobTarget, ir::Law); 10] {
         knob_row("$ENGINE_PAR_SUPERGT_RELEASE", 7, UNIT_LAW),
         knob_row("$ENGINE_PAR_SUPERGT_HPF_MODE", 8, RAW_LAW),
         knob_row("$ENGINE_PAR_SUPERGT_MIX", 9, UNIT_LAW),
+        knob_row("$ENGINE_PAR_SUPERGT_CHANNEL_LINK_MODE", 10, RAW_LAW),
     ]
 }

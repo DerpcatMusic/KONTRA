@@ -4,13 +4,21 @@
 
 mod compressor;
 mod follower;
+mod gate;
 mod limiter;
+mod multiband;
+mod solid_bus;
 mod transient;
 
 pub use compressor::{Compressor, Detector, Settings as CompressorSettings, bus_coeff};
 pub use follower::{EnvelopeFollower, Settings as EnvelopeFollowerSettings};
+pub use gate::{Gate, GateSettings, sd3_gate_ratio};
 pub use limiter::{Limiter, Settings as LimiterSettings};
+pub use multiband::{BandSettings, MultibandComp, MultibandSettings};
+pub use solid_bus::{CompLinkMode, SolidBusComp, SolidBusCompSettings, SolidCompType};
 pub use transient::{Settings as TransientSettings, Transient};
+
+kontra_dsp_core::impl_dsp_core!(Compressor, Gate, MultibandComp, SolidBusComp);
 
 /// Unified static-dispatch dynamics processor covering compressors (all 5
 /// detector/ballistic laws), peak/lookahead limiters, and transient shapers.

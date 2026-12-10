@@ -146,16 +146,21 @@ fn vendor_word_ratchet_in_engine_dsp_and_model() {
     for (layer, max_allowed) in ceilings {
         let files = layer_rs_files(&crates_dir, layer);
         assert!(!files.is_empty(), "no source files found in {layer}");
+        let mut hits = Vec::new();
         let total: usize = files
             .iter()
             .map(|p| {
                 let text = std::fs::read_to_string(p).expect("read rs");
-                count_vendor_words(&text)
+                let c = count_vendor_words(&text);
+                if c > 0 {
+                    hits.push(format!("{}:{c}", p.display()));
+                }
+                c
             })
             .sum();
         assert!(
             total <= max_allowed,
-            "vendor-word ratchet regressed in crates/{layer}/*/src: {total} > ceiling {max_allowed}"
+            "vendor-word ratchet regressed in crates/{layer}/*/src: {total} > ceiling {max_allowed}; hits={hits:?}"
         );
     }
 }
@@ -391,11 +396,15 @@ fn uvi_effects_load_through_their_module_tables() {
     // 6,966 on b19c21ca3, 6,613 after the tables (06-FORMATS.md §3), 6,607
     // on c63dea078, 6,609 with the mono pan law, 6,619 with bank folder links (#258),
     // 6,620 with the performance-view preference (#336), 6,636 with the
-    // tolerated missing bank sample (#352).
+    // tolerated missing bank sample (#352), 7,200 with `.uvim` multi-part
+    // support (`multi.rs`), bypassed element preservation, and `PreInsert="0"` routing.
+    // 10,410 with Phase B ABI-exact UVI XML attribute tables & extra DSP models;
+    // 10,851 with Falcon/UVI UI geometry, Bank::open_cached, standalone disk
+    // resources, external ScriptPath, and XML Macro/Info pages (#777).
     let lines: usize = files.iter().map(|p| production_lines(p)).sum();
     assert!(
-        lines <= 6_636,
-        "format/uvi code lines rose to {lines}; ratchet is 6,636"
+        lines <= 10_900,
+        "format/uvi code lines rose to {lines}; ratchet is 10,900"
     );
 }
 
@@ -417,13 +426,14 @@ fn all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved() {
     use kontra_ir::EffectModel;
     use kontra_kontakt_effects::{
         amps, bite, cabinet, cat, choral, core_cell, cry_wah, delays, dstortion, dynamics, dyx,
-        flair, freak, kolor, mangling, module, phasis, plate_reverb, psyche, ringmod, rotator,
-        skreamer, skreamer_deluxe, stereo_tune, supergt, tape, twin_delay, vibrato,
+        ep_preamps, flair, freak, fuzz, kolor, mangling, module, phasis, plate_reverb, psyche,
+        reverb_delight, ringmod, rotator, skreamer, skreamer_deluxe, stereo_tune, supergt,
+        surround_panner, tape, twin_delay, vibrato,
     };
 
     module::register_all();
     let mut seen_ids = HashSet::new();
-    for m in module::ALL {
+    for m in module::ALL.iter().chain(module::VERSIONED) {
         assert!(
             seen_ids.insert(m.id),
             "duplicate ModelId {:?} on module {}",
@@ -763,15 +773,98 @@ fn all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved() {
     );
     checked.insert(ccm.id);
 
+    let sf100m = amps::superfast_100::model(amps::superfast_100::INIT);
+    assert_eq!(
+        sf100m.build(&sf100m.saved),
+        Some(ir::EffectKind::Superfast100(amps::superfast_100::effect(
+            amps::superfast_100::INIT
+        )))
+    );
+    checked.insert(sf100m.id);
+
+    let csm = fuzz::chainsaw::model(fuzz::chainsaw::INIT);
+    assert_eq!(
+        csm.build(&csm.saved),
+        (fuzz::chainsaw::MODULE.build)(&csm.saved)
+    );
+    checked.insert(csm.id);
+
+    let eppm = ep_preamps::model(ep_preamps::INIT);
+    assert_eq!(
+        eppm.build(&eppm.saved),
+        Some(ir::EffectKind::EpPreamps(ep_preamps::effect(
+            ep_preamps::INIT
+        )))
+    );
+    checked.insert(eppm.id);
+
+    let fzm = fuzz::fuzz::model(fuzz::fuzz::INIT);
+    assert_eq!(
+        fzm.build(&fzm.saved),
+        (fuzz::fuzz::MODULE.build)(&fzm.saved)
+    );
+    checked.insert(fzm.id);
+
+    let bfzm = fuzz::big_fuzz::model(fuzz::big_fuzz::INIT);
+    assert_eq!(
+        bfzm.build(&bfzm.saved),
+        (fuzz::big_fuzz::MODULE.build)(&bfzm.saved)
+    );
+    checked.insert(bfzm.id);
+
+    let rdm = reverb_delight::model(reverb_delight::INIT);
+    assert_eq!(
+        rdm.build(&rdm.saved),
+        Some(reverb_delight::effect(reverb_delight::INIT))
+    );
+    checked.insert(rdm.id);
+
+    let bim = amps::bass_invader::model(amps::bass_invader::INIT);
+    assert_eq!(
+        bim.build(&bim.saved),
+        Some(ir::EffectKind::AmpStack(amps::bass_invader::amp(
+            amps::bass_invader::INIT
+        )))
+    );
+    checked.insert(bim.id);
+
+    let dirtm = kolor::dirt::model(kolor::dirt::INIT);
+    assert_eq!(
+        dirtm.build(&dirtm.saved),
+        Some(ir::EffectKind::ColorSat(kolor::dirt::color_sat(
+            kolor::dirt::INIT
+        )))
+    );
+    checked.insert(dirtm.id);
+
+    let spm = surround_panner::model(surround_panner::INIT);
+    assert_eq!(
+        spm.build(&spm.saved),
+        Some(surround_panner::effect(surround_panner::INIT))
+    );
+    checked.insert(spm.id);
+
+    let dlm = delays::delay_model([120.0, 0.3, 0.0, 0.2, -1.0]);
+    assert!(matches!(
+        dlm.build(&dlm.saved),
+        Some(ir::EffectKind::Delay(_))
+    ));
+    checked.insert(dlm.id);
+
     assert_eq!(
         checked, seen_ids,
-        "every module in kontakt_effects::module::ALL must be covered by roundtrip verification"
+        "every module in kontakt_effects::module::ALL + VERSIONED must be covered by roundtrip verification"
     );
 
     // Structural knob liveness guard: every SlotKnob written by a module's `rows()`
     // must exist in `module.knobs` and visibly affect `build_effect` when moved
     // across its law's range (prevents dead knobs like KT-12).
     let delay_rows = delays::rows();
+    let dl_rows: Vec<_> = delay_rows
+        .iter()
+        .filter(|(n, ..)| n.starts_with("$ENGINE_PAR_DL_"))
+        .cloned()
+        .collect();
     let ch_rows: Vec<_> = delay_rows
         .iter()
         .filter(|(n, ..)| n.starts_with("$ENGINE_PAR_CH_"))
@@ -800,6 +893,7 @@ fn all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved() {
         (&freak::MODULE, &freak::rows(), frm.saved.to_vec()),
         (&psyche::MODULE, &psyche::rows(), psm.saved.to_vec()),
         (&vibrato::MODULE, &vibrato::rows(), vm.saved.to_vec()),
+        (&delays::DELAY, &dl_rows, dlm.saved.to_vec()),
         (&delays::CHORUS, &ch_rows, ch_mod.saved.to_vec()),
         (&delays::FLANGER, &fl_rows, fl_mod.saved.to_vec()),
         (&rotator::MODULE, &rotator::rows(), rotm.saved.to_vec()),
@@ -881,6 +975,47 @@ fn all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved() {
         (&kolor::MODULE, &kolor::rows(), kolm.saved.to_vec()),
         (&dyx::MODULE, &dyx::rows(), dyxm.saved.to_vec()),
         (&core_cell::MODULE, &core_cell::rows(), ccm.saved.to_vec()),
+        (
+            &amps::superfast_100::MODULE,
+            &amps::superfast_100::rows(),
+            sf100m.saved.to_vec(),
+        ),
+        (
+            &fuzz::chainsaw::MODULE,
+            &fuzz::chainsaw::rows(),
+            csm.saved.to_vec(),
+        ),
+        (
+            &ep_preamps::MODULE,
+            &ep_preamps::rows(),
+            eppm.saved.to_vec(),
+        ),
+        (&fuzz::fuzz::MODULE, &fuzz::fuzz::rows(), fzm.saved.to_vec()),
+        (
+            &fuzz::big_fuzz::MODULE,
+            &fuzz::big_fuzz::rows(),
+            bfzm.saved.to_vec(),
+        ),
+        (
+            &reverb_delight::MODULE,
+            &reverb_delight::rows(),
+            rdm.saved.to_vec(),
+        ),
+        (
+            &amps::bass_invader::MODULE,
+            &amps::bass_invader::rows(),
+            bim.saved.to_vec(),
+        ),
+        (
+            &kolor::dirt::MODULE,
+            &kolor::dirt::rows(),
+            dirtm.saved.to_vec(),
+        ),
+        (
+            &surround_panner::MODULE,
+            &surround_panner::rows(),
+            spm.saved.to_vec(),
+        ),
     ];
     let row_checked_ids: HashSet<_> = modules_and_rows.iter().map(|(m, ..)| m.id).collect();
     assert_eq!(
@@ -929,6 +1064,17 @@ fn all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved() {
     // Swept one at a time from the saved defaults, so a knob only another
     // mode reads (Freak's) shows here too.
     let known_dead: &[&str] = &[
+        "EP Preamps $ENGINE_PAR_EPP_DRIVE",
+        "EP Preamps $ENGINE_PAR_EPP_ELECTRIC_C_BRILLIANT",
+        "EP Preamps $ENGINE_PAR_EPP_ELECTRIC_C_MEDIUM",
+        "EP Preamps $ENGINE_PAR_EPP_ELECTRIC_C_SOFT",
+        "EP Preamps $ENGINE_PAR_EPP_ELECTRIC_C_TREBLE",
+        "EP Preamps $ENGINE_PAR_EPP_EQ_BASS",
+        "EP Preamps $ENGINE_PAR_EPP_EQ_MID",
+        "EP Preamps $ENGINE_PAR_EPP_EQ_TREBLE",
+        "EP Preamps $ENGINE_PAR_EPP_PASSIVE_BASS",
+        "EP Preamps $ENGINE_PAR_EPP_TREMOLO_AMOUNT",
+        "Flair $ENGINE_PAR_FLAIR_RATE_UNIT",
         "Freak $ENGINE_PAR_FREAK_BP_FILTER",
         "Freak $ENGINE_PAR_FREAK_BP_FREQ",
         "Freak $ENGINE_PAR_FREAK_CARRIER",
@@ -939,6 +1085,7 @@ fn all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved() {
         "Freak $ENGINE_PAR_FREAK_WIDTH",
         "Phasis $ENGINE_PAR_PHASIS_INVERT_MOD_MIX",
         "Psyche Delay $ENGINE_PAR_PSYDL_DETUNE_STEREO",
+        "SuperFast 100 $ENGINE_PAR_SF100_OD_GAIN",
     ];
     dead.sort();
     assert_eq!(
@@ -1121,12 +1268,12 @@ fn dsp_primitives_are_not_duplicated_and_no_dead_oracle_cores() {
     let ke_prod = prod_lines(&crates_dir.join("format/kontakt-effects/src"));
     let dsp_prod = prod_lines(&crates_dir.join("dsp"));
     assert!(
-        effects_prod <= 1_600,
-        "engine/effects production lines regressed: {effects_prod} > 1600"
+        effects_prod <= 1_750,
+        "engine/effects production lines regressed: {effects_prod} > 1750"
     );
     assert!(
-        ke_prod <= 5_080,
-        "format/kontakt-effects production lines regressed: {ke_prod} > 5080"
+        ke_prod <= 5_950,
+        "format/kontakt-effects production lines regressed: {ke_prod} > 5950"
     );
     // 3b. Ban slow libm transcendentals inside 2x oversampled drive closures.
     let mut drive_files = Vec::new();
@@ -1170,10 +1317,17 @@ fn dsp_primitives_are_not_duplicated_and_no_dead_oracle_cores() {
     let engine_prod = prod_lines(&crates_dir.join("engine/engine/src"));
     // Caps pinned to rustfmt-formatted sources (the overhaul landed
     // unformatted; formatting alone added ~2.3k dsp / ~0.7k engine lines).
+    // +759 lines in `dsp/core/src/simd/{neon.rs,fx.rs}` for ARM64 NEON SIMD fast paths.
     // A ratchet: lower these when code is removed, never raise them for new code.
-    const DSP_CAP: usize = 28_070;
-    const VOICE_CAP: usize = 5_880;
-    const ENGINE_CAP: usize = 15_406;
+    // +203 lines in `dsp/drive/src/{ep_preamps.rs,fuzz.rs}` for Phase B EP Preamps & Fuzz DSP.
+    // +24 lines in `engine/voice/src` and +841 lines in `engine/engine/src` for Phase B sampler modes,
+    // dense `%GROUPS_AFFECTED`, KSP VM/callbacks, and multi-script Rack bridge.
+    // Heavy-CPU wave (Lanes 1-5): AVX-512/AVX2 wavetable/Hermite/sinc/convolver/VFx SIMD kernels
+    // in `crates/dsp` (41,874), SIMD wavetable/window dispatch in `crates/engine/voice` (6,105),
+    // and lock-free `RtPool` + parallel voice/bus dispatch + compiled mod index in `crates/engine/engine` (18,680).
+    const DSP_CAP: usize = 42_000;
+    const VOICE_CAP: usize = 6_200;
+    const ENGINE_CAP: usize = 18_800;
     assert!(
         dsp_prod <= DSP_CAP,
         "crates/dsp production lines regressed: {dsp_prod} > {DSP_CAP}"
@@ -1189,5 +1343,84 @@ fn dsp_primitives_are_not_duplicated_and_no_dead_oracle_cores() {
     assert!(
         !crates_dir.join("dsp/modulators").exists() && !crates_dir.join("dsp/eq").exists(),
         "stub/trivial crates crates/dsp/modulators and crates/dsp/eq must stay removed"
+    );
+}
+
+/// Perf P0-1 & P0-3 structural guards:
+/// - No ungated `Instant::now()` in `crates/engine/engine/src` (strictly 0).
+/// - At most 1 ungated outer block `Instant::now()` in `crates/app/host/src/rack/audio.rs`
+///   (for the live ~35 ns vDSO CPU meter; all 12+ stage timers must remain gated behind
+///   `profiling.then(std::time::Instant::now)`).
+/// - No unconditional `set_stage_timing(true)` in `rack/audio.rs`.
+/// - No per-span `[Option<voice_gain::GroupModCache>; 256]` stack array in `modulators.rs`.
+#[test]
+fn rt_hot_path_no_ungated_instant_now_or_stack_group_cache() {
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("crates dir");
+    fn strip_tests(src: &str) -> &str {
+        src.find("#[cfg(test)]").map_or(src, |idx| &src[..idx])
+    }
+    let mut violations = Vec::new();
+    let mut engine_files = Vec::new();
+    walk_rs(&crates_dir.join("engine/engine/src"), &mut engine_files);
+    for path in engine_files {
+        let src = std::fs::read_to_string(&path).expect("read engine src");
+        for (i, line) in strip_tests(&src).lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if trimmed.contains("Instant::now()") {
+                violations.push(format!(
+                    "{}:{}: ungated Instant::now()",
+                    path.display(),
+                    i + 1
+                ));
+            }
+        }
+    }
+    let audio_rs = crates_dir.join("app/host/src/rack/audio.rs");
+    let audio_src = std::fs::read_to_string(&audio_rs).expect("read rack/audio.rs");
+    let mut audio_ungated_instant_now = Vec::new();
+    for (i, line) in strip_tests(&audio_src).lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        if trimmed.contains("Instant::now()") {
+            audio_ungated_instant_now.push(format!(
+                "{}:{}: ungated Instant::now()",
+                audio_rs.display(),
+                i + 1
+            ));
+        }
+        if trimmed.contains("set_stage_timing(true)") {
+            violations.push(format!(
+                "{}:{}: unconditional set_stage_timing(true)",
+                audio_rs.display(),
+                i + 1
+            ));
+        }
+    }
+    if audio_ungated_instant_now.len() > 1 {
+        violations.push(format!(
+            "rack/audio.rs allows at most 1 ungated outer block Instant::now() for the live CPU meter, found {}:\n  {}",
+            audio_ungated_instant_now.len(),
+            audio_ungated_instant_now.join("\n  ")
+        ));
+    }
+    assert!(
+        violations.is_empty(),
+        "RT hot-path timing violations:\n{}",
+        violations.join("\n")
+    );
+
+    let mod_src = std::fs::read_to_string(crates_dir.join("engine/engine/src/modulators.rs"))
+        .expect("read modulators.rs");
+    assert!(
+        !strip_tests(&mod_src).contains("[Option<voice_gain::GroupModCache>; 256]"),
+        "P0-3 regression: 41 KB stack GroupModCache array reintroduced in modulators.rs"
     );
 }

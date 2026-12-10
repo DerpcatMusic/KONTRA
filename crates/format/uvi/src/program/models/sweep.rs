@@ -26,7 +26,7 @@ use kontra_format::Notes;
 use kontra_ir as ir;
 use roxmltree::Node;
 
-use super::{Attr, DELAY_BASE, UviModule, eff, ids, nothing, num};
+use super::{Attr, DELAY_BASE, UviModule, eff, ids, num};
 
 /// Flanger: `[DelayTime, Depth, Feedback, Speed, Mix, SyncToHost]`.
 pub static FLANGER: UviModule = UviModule {
@@ -40,7 +40,7 @@ pub static FLANGER: UviModule = UviModule {
         Attr::num("Mix", 1.0),
         Attr::flag("SyncToHost"),
     ],
-    report: nothing,
+    report: flanger_report,
     build_effect: |p, current| {
         let [time, depth, feedback, speed, mix, synced] = *p else {
             return None;
@@ -116,6 +116,11 @@ pub static PHASOR: UviModule = UviModule {
         ))
     },
 };
+
+/// Flanger carries all 6 audio parameters (`Bypass` handled by slot).
+fn flanger_report(_node: Node, _notes: &mut Notes) -> Result<(), String> {
+    Ok(())
+}
 
 /// A Phasor LFO shape past the sine is reported.
 fn phasor_report(node: Node, notes: &mut Notes) -> Result<(), String> {

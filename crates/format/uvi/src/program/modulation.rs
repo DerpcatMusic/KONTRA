@@ -9,14 +9,20 @@ use roxmltree::{Node, NodeId};
 use super::{Library, Translator, blend, flag, index_of, matrix, num, source_node};
 
 impl<L: Library> Translator<'_, '_, L> {
-    /// The amplitude envelope: the DAHDSR a keygroup connects to its gain.
+    /// The amplitude envelope: `DAHDSR`, `AHD`, `AttackDecayEnv`, or `AnalogADSR`
+    /// connected to keygroup `Gain` (non-zero ratio).
     pub(super) fn envelope(&mut self, kg: Node) -> Result<Option<ir::Envelope>, String> {
         let Some(connection) = kg.descendants().find(|c| {
             c.has_tag_name("SignalConnection")
                 && c.attribute("Destination") == Some("Gain")
-                && num(*c, "Ratio", 0.0).is_ok_and(|r| r == 1.0)
+                && num(*c, "Ratio", 0.0).is_ok_and(|r| r != 0.0)
                 && !flag(*c, "Bypass")
-                && source_node(self.program, *c).is_some_and(|n| n.has_tag_name("DAHDSR"))
+                && source_node(self.program, *c).is_some_and(|n| {
+                    n.has_tag_name("DAHDSR")
+                        || n.has_tag_name("AHD")
+                        || n.has_tag_name("AttackDecayEnv")
+                        || n.has_tag_name("AnalogADSR")
+                })
         }) else {
             return Ok(None);
         };
@@ -28,22 +34,37 @@ impl<L: Library> Translator<'_, '_, L> {
             .entry(env.id())
             .or_default()
             .push((self.out.groups.len(), -1));
+        let ratio = num(connection, "Ratio", 1.0)?;
+        let depth = ratio.abs().clamp(0.0, 1.0) as f32;
+        let floor = (1.0 - depth).max(0.0);
+        let is_ad = env.has_tag_name("AttackDecayEnv");
+        let one_shot = env.has_tag_name("AHD") || is_ad || flag(env, "OneShot");
         let seconds = |name| num(env, name, 0.0).map(|t| t.clamp(0.0, 30.0) as f32);
         let shape = |name| curve(env, name).unwrap_or(0.0);
+        let sustain = if one_shot {
+            0.0
+        } else {
+            num(env, "SustainLevel", 1.0)?.clamp(0.0, 1.0) as f32
+        };
         let result = ir::Envelope {
-            attack: seconds("AttackTime")?,
-            hold: seconds("HoldTime")?,
+            attack: if is_ad {
+                seconds("Attack")?
+            } else {
+                seconds("AttackTime")?
+            },
+            hold: if is_ad { 0.0 } else { seconds("HoldTime")? },
             decay: seconds("DecayTime")?,
-            sustain: num(env, "SustainLevel", 1.0)?.clamp(0.0, 1.0) as f32,
-            release: seconds("ReleaseTime")?,
-            attack_shape: shape("AttackCurve"),
-            decay_shape: shape("DecayCurve"),
-            release_shape: shape("ReleaseCurve"),
+            sustain,
+            release: if is_ad { 0.0 } else { seconds("ReleaseTime")? },
+            release_delay: 0.0,
+            attack_shape: if is_ad { 0.0 } else { shape("AttackCurve") },
+            decay_shape: if is_ad { 0.0 } else { shape("DecayCurve") },
+            release_shape: if is_ad { 0.0 } else { shape("ReleaseCurve") },
             lag: 0.0,
-            delay: seconds("DelayTime")?,
-            floor: 0.0,
-            depth: 1.0,
-            one_shot: false,
+            delay: if is_ad { 0.0 } else { seconds("DelayTime")? },
+            floor,
+            depth,
+            one_shot,
         };
         super::provenance::record("uvi.amp_envelope.v1", env, &source, &result);
         Ok(Some(result))
@@ -199,7 +220,6 @@ pub(super) fn reach(
     if !connection.has_tag_name("SignalConnection")
         || !connection.parent()?.parent()?.has_tag_name(owner)
         || connection.attribute("Destination") != Some(destination)
-        || flag(connection, "ConnectionMode")
     {
         return None;
     }
@@ -210,6 +230,19 @@ pub(super) fn reach(
     };
     let ratio = matrix::unkeyed_ratio(program, connection)?;
     let keyed = |r| blend::keyed(program, connection, r);
+    if flag(connection, "ConnectionMode") {
+        let m = source_node(program, connection)?;
+        let id = matrix::live_macro(program, m)?;
+        let m0 = num(m, "Value", 0.0).ok()? as f32;
+        return keyed(Route::timed(
+            Timed::Mapped(ir::Transfer {
+                source: ir::Source::Macro(id),
+                table: vec![-m0, 1.0 - m0],
+                ..Default::default()
+            }),
+            ratio * sign,
+        ));
+    }
     if connection
         .attribute("Mapper")
         .is_some_and(|m| !m.is_empty())
@@ -284,12 +317,89 @@ pub(super) fn reach(
             let node = source_node(program, connection)?;
             match node.tag_name().name() {
                 "AHD" if sign > 0.0 => Route::timed(Timed::Envelope(ahd(node)?), ratio),
-                "DAHDSR" if sign > 0.0 => Route::timed(Timed::Envelope(dahdsr(node)?), ratio),
+                "AttackDecayEnv" if sign > 0.0 => {
+                    Route::timed(Timed::Envelope(attack_decay(node)?), ratio)
+                }
+                "DAHDSR" | "AnalogADSR" if sign > 0.0 => {
+                    Route::timed(Timed::Envelope(dahdsr(node)?), ratio)
+                }
+                "MultiEnvelope" | "DataEnvelope" if sign > 0.0 => {
+                    Route::timed(Timed::Envelope(multi_env(node)?), ratio)
+                }
                 "StepEnvelope" if sign > 0.0 => {
                     let (lfo, table, tau) = steps(node)?;
                     Route::timed(Timed::Steps(lfo, table, tau), ratio)
                 }
-                "AHD" | "DAHDSR" | "StepEnvelope" => return None,
+                "Drunk" => {
+                    let rate_hz = num(node, "Rate", 1.0).ok()?.clamp(0.05, 20.0) as f32;
+                    let step = num(node, "Step", 0.5).ok()?.clamp(0.05, 1.0) as f32;
+                    let lfo = ir::Lfo {
+                        wave: ir::Wave::Chaos {
+                            attractor: ir::Attractor::Lorenz {
+                                sigma: 10.0,
+                                rho: 28.0,
+                                beta: 8.0 / 3.0,
+                            },
+                            step: (step * 0.25).clamp(0.05, 0.35),
+                            scale: 0.05,
+                        },
+                        rate: ir::Rate::Hz(rate_hz),
+                        phase: 0.0,
+                        fade_ms: 0.0,
+                        clock: parse_clock(node, 1.0)?,
+                    };
+                    Route {
+                        source: ir::Source::Lfo(0),
+                        timed: Some(Timed::Lfo(lfo)),
+                        unit: sign,
+                        ratio,
+                    }
+                }
+                "InterpolationRandom" => {
+                    let rate_hz = num(node, "Rate", 1.0).ok()?.clamp(0.05, 20.0) as f32;
+                    let lfo = ir::Lfo {
+                        wave: ir::Wave::Chaos {
+                            attractor: ir::Attractor::Rossler {
+                                a: 0.2,
+                                b: 0.2,
+                                c: 5.7,
+                            },
+                            step: 0.6,
+                            scale: 0.1,
+                        },
+                        rate: ir::Rate::Hz(rate_hz),
+                        phase: 0.0,
+                        fade_ms: 0.0,
+                        clock: parse_clock(node, 1.0)?,
+                    };
+                    Route {
+                        source: ir::Source::Lfo(0),
+                        timed: Some(Timed::Lfo(lfo)),
+                        unit: sign * num(node, "Depth", 1.0).ok()?.clamp(0.0, 1.0) as f32,
+                        ratio,
+                    }
+                }
+                "StdRandom" => {
+                    let rate_hz = num(node, "Rate", 1.0).ok()?.clamp(0.05, 50.0) as f32;
+                    let lfo = ir::Lfo {
+                        wave: ir::Wave::Random,
+                        rate: ir::Rate::Hz(rate_hz),
+                        phase: 0.0,
+                        fade_ms: 0.0,
+                        clock: parse_clock(node, 1.0)?,
+                    };
+                    Route {
+                        source: ir::Source::Lfo(0),
+                        timed: Some(Timed::Lfo(lfo)),
+                        unit: sign * num(node, "Depth", 1.0).ok()?.clamp(0.0, 1.0) as f32,
+                        ratio,
+                    }
+                }
+                "VoiceModulator" => {
+                    Route::fixed(ir::Source::Random { bipolar: false }, ratio * sign)
+                }
+                "AHD" | "AttackDecayEnv" | "DAHDSR" | "AnalogADSR" | "MultiEnvelope"
+                | "DataEnvelope" | "StepEnvelope" => return None,
                 _ => {
                     if let Some(steps) = blend::table(program, node, sign < 0.0) {
                         Route::timed(steps?, ratio)
@@ -611,6 +721,15 @@ fn shape_value(node: Node, user: bool) -> Option<(ir::Lfo, f32)> {
         }
     } else if node.has_tag_name("MultiLFO") {
         multi(node)?
+    } else if node.has_tag_name("ParametricLFO") {
+        match num(node, "Shape", 0.0).ok()? as i32 {
+            1 => ir::Wave::Triangle,
+            2 => ir::Wave::Saw,
+            3 => ir::Wave::Square {
+                width: num(node, "PulseWidth", 0.5).ok()?.clamp(0.05, 0.95) as f32,
+            },
+            _ => ir::Wave::Sine,
+        }
     } else {
         return None;
     };
@@ -688,6 +807,58 @@ fn env_breakpoints(
         loop_from: None,
         stages: false,
     })
+}
+
+fn multi_env(node: Node) -> Option<ir::Breakpoints> {
+    if flag(node, "Bypass") {
+        return None;
+    }
+    let mut points = Vec::new();
+    for pt in node
+        .children()
+        .filter(|c| c.is_element() && (c.has_tag_name("Point") || c.has_tag_name("Breakpoint")))
+    {
+        let ms = (num(pt, "Time", num(pt, "X", 0.1).ok()?).ok()?.max(0.0) * 1000.0) as f32;
+        let level = num(pt, "Level", num(pt, "Y", 1.0).ok()?)
+            .ok()?
+            .clamp(0.0, 1.0) as f32;
+        points.push(ir::Breakpoint {
+            ms,
+            level,
+            curve: curve(pt, "Curve").unwrap_or(0.0),
+        });
+    }
+    if points.is_empty() {
+        return env_breakpoints(
+            node,
+            &[
+                ("AttackTime", 0.01, 1.0, "AttackCurve"),
+                ("DecayTime", 0.1, 0.0, "DecayCurve"),
+            ],
+            None,
+        );
+    }
+    Some(ir::Breakpoints {
+        start: 0.0,
+        points,
+        sustain: None,
+        loop_from: None,
+        stages: false,
+    })
+}
+
+/// An `AttackDecayEnv` as 2-stage breakpoints from 0: `Attack` -> 1, `DecayTime` -> 0
+/// (zero hold stage; official UVI 4.0.9 attrs `Attack`, `Bypass`, `DecayTime`).
+pub(super) fn attack_decay(node: Node) -> Option<ir::Breakpoints> {
+    (!flag(node, "Bypass"))
+        .then(|| {
+            env_breakpoints(
+                node,
+                &[("Attack", 0.0, 1.0, ""), ("DecayTime", 0.1, 0.0, "")],
+                None,
+            )
+        })
+        .flatten()
 }
 
 /// An `AHD` as breakpoints from 0: attack, hold, decay.

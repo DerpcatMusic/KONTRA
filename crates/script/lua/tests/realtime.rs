@@ -35,17 +35,19 @@ fn callbacks_take_no_system_memory_and_wait_on_no_lock_while_another_script_load
         })
     };
     // Warm up: the state's first notes size its tables and the arena.
-    let mut note = || {
+    for _ in 0..50 {
         let co = machine.start(Callbacks::NOTE, 0).unwrap();
         assert_eq!(machine.run(co, &mut Host), Step::Done);
-    };
-    for _ in 0..50 {
-        note();
     }
     let spills = alloc::spills();
+    let sys_allocs = alloc::audio_system_allocs();
     let _ = probe::take();
-    for _ in 0..2000 {
-        note();
+    for i in 0..2000 {
+        if i % 8 == 0 {
+            machine.begin_block();
+        }
+        let co = machine.start(Callbacks::NOTE, 0).unwrap();
+        assert_eq!(machine.run(co, &mut Host), Step::Done);
     }
     let seen = probe::take();
     stop.store(true, Ordering::Relaxed);
@@ -58,9 +60,111 @@ fn callbacks_take_no_system_memory_and_wait_on_no_lock_while_another_script_load
         "audio allocations went to the system heap"
     );
     assert_eq!(
+        alloc::audio_system_allocs(),
+        sys_allocs,
+        "Mode::Audio must never call System.alloc"
+    );
+    assert_eq!(
         seen.waits, 0,
         "the audio thread waited on another thread: {seen:?}"
     );
+}
+
+#[test]
+fn many_concurrent_states_use_isolated_arenas_without_contention() {
+    let source = "function onNote(e) local t = {} for i = 1, 50 do t[i] = {i, e.note} end end";
+    let compiled = compile(source, &[], &[]).unwrap();
+    let mut machines: Vec<_> = (0..80).map(|_| compiled.machine()).collect();
+    for m in &mut machines {
+        let co = m.start(Callbacks::NOTE, 0).unwrap();
+        assert_eq!(m.run(co, &mut Host), Step::Done);
+    }
+    let sys_before = alloc::audio_system_allocs();
+    let spills_before = alloc::spills();
+    let _ = probe::take();
+    for round in 0..10 {
+        for m in &mut machines {
+            if round % 2 == 0 {
+                m.begin_block();
+            }
+            let co = m.start(Callbacks::NOTE, 0).unwrap();
+            assert_eq!(m.run(co, &mut Host), Step::Done);
+            assert_eq!(m.faults().bad_code, 0);
+        }
+    }
+    let seen = probe::take();
+    assert_eq!(alloc::audio_system_allocs(), sys_before);
+    assert_eq!(alloc::spills(), spills_before);
+    assert_eq!(seen.waits, 0);
+}
+
+#[test]
+fn cross_thread_dealloc_never_spins_against_audio_thread() {
+    let arena = alloc::Claim::arena();
+    arena.reserve(8 << 20);
+    let mut batches: Vec<Vec<Vec<u8>>> = Vec::new();
+    for _ in 0..64 {
+        let _load = arena.load();
+        let batch: Vec<Vec<u8>> = (0..64).map(|_| vec![42u8; 4096]).collect();
+        batches.push(batch);
+    }
+    let drop_handle = std::thread::spawn(move || {
+        for batch in batches {
+            drop(batch);
+            std::thread::yield_now();
+        }
+    });
+    let sys_before = alloc::audio_system_allocs();
+    let _ = probe::take();
+    {
+        let _audio = arena.audio();
+        for _ in 0..512 {
+            let v = vec![7u8; 1024];
+            std::hint::black_box(&v);
+        }
+    }
+    let seen = probe::take();
+    drop_handle.join().unwrap();
+    assert_eq!(alloc::audio_system_allocs(), sys_before);
+    assert_eq!(seen.waits, 0);
+}
+
+#[test]
+fn audio_arena_exhaustion_fails_soft_without_system_alloc() {
+    let arena = alloc::Claim::arena();
+    arena.reserve(4 << 20);
+    let sys_before = alloc::audio_system_allocs();
+    let spills_before = alloc::spills();
+    {
+        let _audio = arena.audio();
+        let mut big = Vec::<u8>::new();
+        // Exceed 4 MiB granule without `grow`: Routed::alloc must refuse System.alloc
+        // and let `try_reserve` return Err rather than touching the OS allocator.
+        let err = big.try_reserve_exact(6 << 20);
+        assert!(err.is_err(), "expected deterministic audio OOM, got Ok");
+    }
+    assert_eq!(alloc::audio_system_allocs(), sys_before);
+    assert!(
+        alloc::spills() > spills_before,
+        "spill counter should record refused audio OOM"
+    );
+}
+
+#[test]
+fn audio_callbacks_step_gc_within_block_budget_without_oom() {
+    let source =
+        "function onNote(e) local t = {} for i = 1, 150 do t[i] = {i, tostring(i)} end end";
+    let mut machine = compile(source, &[], &[]).unwrap().machine();
+    let sys_before = alloc::audio_system_allocs();
+    let spills_before = alloc::spills();
+    for _ in 0..400 {
+        machine.begin_block();
+        let co = machine.start(Callbacks::NOTE, 0).unwrap();
+        assert_eq!(machine.run(co, &mut Host), Step::Done);
+        assert_eq!(machine.faults().bad_code, 0);
+    }
+    assert_eq!(alloc::audio_system_allocs(), sys_before);
+    assert_eq!(alloc::spills(), spills_before);
 }
 
 /// What the routing global allocator adds to an allocation outside any Lua

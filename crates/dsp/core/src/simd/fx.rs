@@ -2,7 +2,26 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(target_arch = "x86_64")]
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use super::detect_tier;
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx512() -> bool {
+    static AVX512: AtomicU8 = AtomicU8::new(0);
+    let c = AVX512.load(Ordering::Relaxed);
+    if c != 0 {
+        return c == 2;
+    }
+    let ok = std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512vl")
+        && std::arch::is_x86_feature_detected!("avx512dq")
+        && std::arch::is_x86_feature_detected!("avx512bw");
+    AVX512.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+    ok
+}
 
 /// Flushes subnormals below `1e-20` to `0.0`.
 #[inline(always)]
@@ -51,7 +70,49 @@ pub fn biquad_stereo_block(c: [f64; 5], state: &mut [[f64; 2]; 2], io: &mut [[f3
         unsafe { biquad_stereo_avx2(c, state, io) };
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    if detect_tier() == super::TIER_NEON {
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { biquad_stereo_neon(c, state, io) };
+        return;
+    }
     biquad_stereo_scalar(c, state, io);
+}
+
+/// NEON `float64x2` (L, R) TDF-II biquad; same fused schedule as the AVX2 path.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+fn biquad_stereo_neon(c: [f64; 5], state: &mut [[f64; 2]; 2], io: &mut [[f32; 2]]) {
+    use std::arch::aarch64::{
+        float32x2_t, float64x2_t, vcvt_f32_f64, vcvt_f64_f32, vdupq_n_f64, vfmaq_f64, vfmsq_f64,
+        vmulq_f64,
+    };
+    let [b0, b1, b2, a1, a2] = c;
+    let vb0 = vdupq_n_f64(b0);
+    let vb1 = vdupq_n_f64(b1);
+    let vb2 = vdupq_n_f64(b2);
+    let va1 = vdupq_n_f64(a1);
+    let va2 = vdupq_n_f64(a2);
+    // SAFETY: `[f64; 2]` and `float64x2_t` have identical 16-byte layout.
+    let mut s0: float64x2_t = unsafe { std::mem::transmute([state[0][0], state[1][0]]) };
+    // SAFETY: as above.
+    let mut s1: float64x2_t = unsafe { std::mem::transmute([state[0][1], state[1][1]]) };
+    for frame in io {
+        // SAFETY: `[f32; 2]` and `float32x2_t` have identical 8-byte layout.
+        let x = vcvt_f64_f32(unsafe { std::mem::transmute::<[f32; 2], float32x2_t>(*frame) });
+        let y = vfmaq_f64(s0, vb0, x);
+        s0 = vfmaq_f64(vfmsq_f64(s1, va1, y), vb1, x);
+        s1 = vfmsq_f64(vmulq_f64(vb2, x), va2, y);
+        // SAFETY: as above.
+        *frame = unsafe { std::mem::transmute::<float32x2_t, [f32; 2]>(vcvt_f32_f64(y)) };
+    }
+    // SAFETY: `float64x2_t` and `[f64; 2]` have identical 16-byte layout.
+    let (st0, st1): ([f64; 2], [f64; 2]) =
+        unsafe { (std::mem::transmute(s0), std::mem::transmute(s1)) };
+    *state = [
+        [flush_f64(st0[0]), flush_f64(st1[0])],
+        [flush_f64(st0[1]), flush_f64(st1[1])],
+    ];
 }
 
 #[inline(always)]
@@ -102,6 +163,424 @@ fn biquad_stereo_avx2(c: [f64; 5], state: &mut [[f64; 2]; 2], io: &mut [[f32; 2]
         [flush_f64(st0[0]), flush_f64(st1[0])],
         [flush_f64(st0[1]), flush_f64(st1[1])],
     ];
+}
+
+/// Processes stereo `io` in place through a series cascade of `1..=4` TDF-II
+/// `f64` biquads `[b0, b1, b2, a1, a2]` in a single pass using `__m128d` FMA.
+#[inline]
+pub fn biquad_cascade_stereo_block(
+    coeffs: &[[f64; 5]],
+    states: &mut [[[f64; 2]; 2]],
+    io: &mut [[f32; 2]],
+) {
+    let nb = coeffs.len().min(states.len());
+    if io.is_empty() || nb == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if detect_tier() >= 2 && nb <= 4 {
+        // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
+        unsafe {
+            match nb {
+                1 => biquad_cascade_stereo_avx2::<1>(coeffs, states, io),
+                2 => biquad_cascade_stereo_avx2::<2>(coeffs, states, io),
+                3 => biquad_cascade_stereo_avx2::<3>(coeffs, states, io),
+                4 => biquad_cascade_stereo_avx2::<4>(coeffs, states, io),
+                _ => {}
+            }
+        }
+        return;
+    }
+    for (c, st) in coeffs.iter().take(nb).zip(states.iter_mut().take(nb)) {
+        biquad_stereo_block(*c, st, io);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn biquad_cascade_stereo_avx2<const B: usize>(
+    coeffs: &[[f64; 5]],
+    states: &mut [[[f64; 2]; 2]],
+    io: &mut [[f32; 2]],
+) {
+    use std::arch::x86_64::{__m128d, _mm_fmadd_pd, _mm_fnmadd_pd, _mm_mul_pd, _mm_set1_pd};
+
+    let c: [[__m128d; 5]; B] = std::array::from_fn(|b| {
+        let [b0, b1, b2, a1, a2] = coeffs[b];
+        [
+            _mm_set1_pd(b0),
+            _mm_set1_pd(b1),
+            _mm_set1_pd(b2),
+            _mm_set1_pd(a1),
+            _mm_set1_pd(a2),
+        ]
+    });
+    let mut s0: [__m128d; B] =
+        std::array::from_fn(|b| unsafe { std::mem::transmute([states[b][0][0], states[b][1][0]]) });
+    let mut s1: [__m128d; B] =
+        std::array::from_fn(|b| unsafe { std::mem::transmute([states[b][0][1], states[b][1][1]]) });
+
+    for frame in io.iter_mut() {
+        let mut x: __m128d =
+            unsafe { std::mem::transmute([f64::from(frame[0]), f64::from(frame[1])]) };
+        for b in 0..B {
+            let y = _mm_fmadd_pd(c[b][0], x, s0[b]);
+            s0[b] = _mm_fmadd_pd(c[b][1], x, _mm_fnmadd_pd(c[b][3], y, s1[b]));
+            s1[b] = _mm_fnmadd_pd(c[b][4], y, _mm_mul_pd(c[b][2], x));
+            x = y;
+        }
+        let out: [f64; 2] = unsafe { std::mem::transmute(x) };
+        *frame = [out[0] as f32, out[1] as f32];
+    }
+
+    for b in 0..B {
+        let st0: [f64; 2] = unsafe { std::mem::transmute(s0[b]) };
+        let st1: [f64; 2] = unsafe { std::mem::transmute(s1[b]) };
+        states[b] = [
+            [flush_f64(st0[0]), flush_f64(st1[0])],
+            [flush_f64(st0[1]), flush_f64(st1[1])],
+        ];
+    }
+}
+
+/// Processes 4 stereo voices in lockstep through a series cascade of `1..=4`
+/// TDF-II `f64` biquads using AVX-512 (`__m512d`, 8 `f64` lanes) or AVX2
+/// (2× `__m256d`, 8 `f64` lanes).
+#[inline]
+pub fn biquad_cascade_4voice_block(
+    coeffs: &[[[f64; 5]; 4]],
+    states: &mut [[[[f64; 2]; 2]; 4]],
+    io: [&mut [[f32; 2]]; 4],
+) {
+    let nb = coeffs.len().min(states.len());
+    let n = io.iter().map(|b| b.len()).min().unwrap_or(0);
+    if n == 0 || nb == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if nb <= 4 {
+        if has_avx512() {
+            // SAFETY: `has_avx512()` verified avx512f/vl/dq/bw at runtime.
+            unsafe {
+                match nb {
+                    1 => biquad_cascade_4voice_avx512::<1>(coeffs, states, io),
+                    2 => biquad_cascade_4voice_avx512::<2>(coeffs, states, io),
+                    3 => biquad_cascade_4voice_avx512::<3>(coeffs, states, io),
+                    4 => biquad_cascade_4voice_avx512::<4>(coeffs, states, io),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if detect_tier() >= 2 {
+            // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
+            unsafe {
+                match nb {
+                    1 => biquad_cascade_4voice_avx2::<1>(coeffs, states, io),
+                    2 => biquad_cascade_4voice_avx2::<2>(coeffs, states, io),
+                    3 => biquad_cascade_4voice_avx2::<3>(coeffs, states, io),
+                    4 => biquad_cascade_4voice_avx2::<4>(coeffs, states, io),
+                    _ => {}
+                }
+            }
+            return;
+        }
+    }
+    for v in 0..4 {
+        for b in 0..nb {
+            biquad_stereo_block(coeffs[b][v], &mut states[b][v], &mut io[v][..n]);
+        }
+    }
+}
+
+/// Processes 8 stereo voices in lockstep through a series cascade of `1..=4`
+/// TDF-II `f64` biquads using 2 interleaved AVX-512 `__m512d` streams (16 `f64`
+/// lanes = 8 stereo voices, saturating dual FMA pipes) when available, else
+/// 2× 4-voice AVX2.
+#[inline]
+pub fn biquad_cascade_8voice_block(
+    coeffs: &[[[f64; 5]; 8]],
+    states: &mut [[[[f64; 2]; 2]; 8]],
+    io: [&mut [[f32; 2]]; 8],
+) {
+    let nb = coeffs.len().min(states.len());
+    let n = io.iter().map(|b| b.len()).min().unwrap_or(0);
+    if n == 0 || nb == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512() && nb <= 4 {
+        // SAFETY: `has_avx512()` verified avx512f/vl/dq/bw at runtime.
+        unsafe {
+            match nb {
+                1 => biquad_cascade_8voice_avx512::<1>(coeffs, states, io),
+                2 => biquad_cascade_8voice_avx512::<2>(coeffs, states, io),
+                3 => biquad_cascade_8voice_avx512::<3>(coeffs, states, io),
+                4 => biquad_cascade_8voice_avx512::<4>(coeffs, states, io),
+                _ => {}
+            }
+        }
+        return;
+    }
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = io;
+    let mut c_lo = [[[0.0f64; 5]; 4]; 4];
+    let mut c_hi = [[[0.0f64; 5]; 4]; 4];
+    let mut s_lo = [[[[0.0f64; 2]; 2]; 4]; 4];
+    let mut s_hi = [[[[0.0f64; 2]; 2]; 4]; 4];
+    let bands = nb.min(4);
+    for b in 0..bands {
+        c_lo[b].copy_from_slice(&coeffs[b][..4]);
+        c_hi[b].copy_from_slice(&coeffs[b][4..8]);
+        s_lo[b].copy_from_slice(&states[b][..4]);
+        s_hi[b].copy_from_slice(&states[b][4..8]);
+    }
+    biquad_cascade_4voice_block(&c_lo[..bands], &mut s_lo[..bands], [b0, b1, b2, b3]);
+    biquad_cascade_4voice_block(&c_hi[..bands], &mut s_hi[..bands], [b4, b5, b6, b7]);
+    for b in 0..bands {
+        states[b][..4].copy_from_slice(&s_lo[b]);
+        states[b][4..8].copy_from_slice(&s_hi[b]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn biquad_cascade_4voice_avx2<const B: usize>(
+    coeffs: &[[[f64; 5]; 4]],
+    states: &mut [[[[f64; 2]; 2]; 4]],
+    mut io: [&mut [[f32; 2]]; 4],
+) {
+    use std::arch::x86_64::*;
+
+    let n = io.iter().map(|b| b.len()).min().unwrap_or(0);
+    let pack_c = |b: usize, k: usize, lo: usize| -> __m256d {
+        unsafe {
+            std::mem::transmute([
+                coeffs[b][lo][k],
+                coeffs[b][lo][k],
+                coeffs[b][lo + 1][k],
+                coeffs[b][lo + 1][k],
+            ])
+        }
+    };
+    let c_a: [[__m256d; 5]; B] = std::array::from_fn(|b| std::array::from_fn(|k| pack_c(b, k, 0)));
+    let c_b: [[__m256d; 5]; B] = std::array::from_fn(|b| std::array::from_fn(|k| pack_c(b, k, 2)));
+
+    let pack_s = |b: usize, tap: usize, lo: usize| -> __m256d {
+        unsafe {
+            std::mem::transmute([
+                states[b][lo][0][tap],
+                states[b][lo][1][tap],
+                states[b][lo + 1][0][tap],
+                states[b][lo + 1][1][tap],
+            ])
+        }
+    };
+    let mut s0a: [__m256d; B] = std::array::from_fn(|b| pack_s(b, 0, 0));
+    let mut s1a: [__m256d; B] = std::array::from_fn(|b| pack_s(b, 1, 0));
+    let mut s0b: [__m256d; B] = std::array::from_fn(|b| pack_s(b, 0, 2));
+    let mut s1b: [__m256d; B] = std::array::from_fn(|b| pack_s(b, 1, 2));
+
+    let [b0, b1, b2, b3] = &mut io;
+    for (((f0, f1), f2), f3) in b0[..n]
+        .iter_mut()
+        .zip(&mut b1[..n])
+        .zip(&mut b2[..n])
+        .zip(&mut b3[..n])
+    {
+        let mut xa = _mm256_cvtps_pd(unsafe {
+            std::mem::transmute::<[f32; 4], __m128>([f0[0], f0[1], f1[0], f1[1]])
+        });
+        let mut xb = _mm256_cvtps_pd(unsafe {
+            std::mem::transmute::<[f32; 4], __m128>([f2[0], f2[1], f3[0], f3[1]])
+        });
+        for b in 0..B {
+            let ya = _mm256_fmadd_pd(c_a[b][0], xa, s0a[b]);
+            let yb = _mm256_fmadd_pd(c_b[b][0], xb, s0b[b]);
+            s0a[b] = _mm256_fmadd_pd(c_a[b][1], xa, _mm256_fnmadd_pd(c_a[b][3], ya, s1a[b]));
+            s0b[b] = _mm256_fmadd_pd(c_b[b][1], xb, _mm256_fnmadd_pd(c_b[b][3], yb, s1b[b]));
+            s1a[b] = _mm256_fnmadd_pd(c_a[b][4], ya, _mm256_mul_pd(c_a[b][2], xa));
+            s1b[b] = _mm256_fnmadd_pd(c_b[b][4], yb, _mm256_mul_pd(c_b[b][2], xb));
+            xa = ya;
+            xb = yb;
+        }
+        let oa: [f32; 4] = unsafe { std::mem::transmute(_mm256_cvtpd_ps(xa)) };
+        let ob: [f32; 4] = unsafe { std::mem::transmute(_mm256_cvtpd_ps(xb)) };
+        *f0 = [oa[0], oa[1]];
+        *f1 = [oa[2], oa[3]];
+        *f2 = [ob[0], ob[1]];
+        *f3 = [ob[2], ob[3]];
+    }
+
+    for b in 0..B {
+        let a0: [f64; 4] = unsafe { std::mem::transmute(s0a[b]) };
+        let a1: [f64; 4] = unsafe { std::mem::transmute(s1a[b]) };
+        let b0s: [f64; 4] = unsafe { std::mem::transmute(s0b[b]) };
+        let b1s: [f64; 4] = unsafe { std::mem::transmute(s1b[b]) };
+        states[b][0] = [
+            [flush_f64(a0[0]), flush_f64(a1[0])],
+            [flush_f64(a0[1]), flush_f64(a1[1])],
+        ];
+        states[b][1] = [
+            [flush_f64(a0[2]), flush_f64(a1[2])],
+            [flush_f64(a0[3]), flush_f64(a1[3])],
+        ];
+        states[b][2] = [
+            [flush_f64(b0s[0]), flush_f64(b1s[0])],
+            [flush_f64(b0s[1]), flush_f64(b1s[1])],
+        ];
+        states[b][3] = [
+            [flush_f64(b0s[2]), flush_f64(b1s[2])],
+            [flush_f64(b0s[3]), flush_f64(b1s[3])],
+        ];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
+fn biquad_cascade_4voice_avx512<const B: usize>(
+    coeffs: &[[[f64; 5]; 4]],
+    states: &mut [[[[f64; 2]; 2]; 4]],
+    mut io: [&mut [[f32; 2]]; 4],
+) {
+    use std::arch::x86_64::*;
+
+    let n = io.iter().map(|b| b.len()).min().unwrap_or(0);
+    let c: [[__m512d; 5]; B] = std::array::from_fn(|b| {
+        std::array::from_fn(|k| unsafe {
+            std::mem::transmute(std::array::from_fn::<f64, 8, _>(|lane| {
+                coeffs[b][lane / 2][k]
+            }))
+        })
+    });
+    let mut s0: [__m512d; B] = std::array::from_fn(|b| unsafe {
+        std::mem::transmute(std::array::from_fn::<f64, 8, _>(|lane| {
+            states[b][lane / 2][lane & 1][0]
+        }))
+    });
+    let mut s1: [__m512d; B] = std::array::from_fn(|b| unsafe {
+        std::mem::transmute(std::array::from_fn::<f64, 8, _>(|lane| {
+            states[b][lane / 2][lane & 1][1]
+        }))
+    });
+
+    let [b0, b1, b2, b3] = &mut io;
+    for (((f0, f1), f2), f3) in b0[..n]
+        .iter_mut()
+        .zip(&mut b1[..n])
+        .zip(&mut b2[..n])
+        .zip(&mut b3[..n])
+    {
+        let mut x = _mm512_cvtps_pd(unsafe {
+            std::mem::transmute::<[f32; 8], __m256>([
+                f0[0], f0[1], f1[0], f1[1], f2[0], f2[1], f3[0], f3[1],
+            ])
+        });
+        for b in 0..B {
+            let y = _mm512_fmadd_pd(c[b][0], x, s0[b]);
+            s0[b] = _mm512_fmadd_pd(c[b][1], x, _mm512_fnmadd_pd(c[b][3], y, s1[b]));
+            s1[b] = _mm512_fnmadd_pd(c[b][4], y, _mm512_mul_pd(c[b][2], x));
+            x = y;
+        }
+        let o: [f32; 8] = unsafe { std::mem::transmute(_mm512_cvtpd_ps(x)) };
+        (*f0, *f1, *f2, *f3) = ([o[0], o[1]], [o[2], o[3]], [o[4], o[5]], [o[6], o[7]]);
+    }
+
+    for b in 0..B {
+        let a0: [f64; 8] = unsafe { std::mem::transmute(s0[b]) };
+        let a1: [f64; 8] = unsafe { std::mem::transmute(s1[b]) };
+        for v in 0..4 {
+            let base = v * 2;
+            states[b][v] = [
+                [flush_f64(a0[base]), flush_f64(a1[base])],
+                [flush_f64(a0[base + 1]), flush_f64(a1[base + 1])],
+            ];
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
+fn biquad_cascade_8voice_avx512<const B: usize>(
+    coeffs: &[[[f64; 5]; 8]],
+    states: &mut [[[[f64; 2]; 2]; 8]],
+    mut io: [&mut [[f32; 2]]; 8],
+) {
+    use std::arch::x86_64::*;
+
+    let n = io.iter().map(|b| b.len()).min().unwrap_or(0);
+    let pack_c = |b: usize, k: usize, lo: usize| -> __m512d {
+        unsafe {
+            std::mem::transmute(std::array::from_fn::<f64, 8, _>(|lane| {
+                coeffs[b][lo + lane / 2][k]
+            }))
+        }
+    };
+    let c_a: [[__m512d; 5]; B] = std::array::from_fn(|b| std::array::from_fn(|k| pack_c(b, k, 0)));
+    let c_b: [[__m512d; 5]; B] = std::array::from_fn(|b| std::array::from_fn(|k| pack_c(b, k, 4)));
+
+    let pack_s = |b: usize, tap: usize, lo: usize| -> __m512d {
+        unsafe {
+            std::mem::transmute(std::array::from_fn::<f64, 8, _>(|lane| {
+                states[b][lo + lane / 2][lane & 1][tap]
+            }))
+        }
+    };
+    let mut s0a: [__m512d; B] = std::array::from_fn(|b| pack_s(b, 0, 0));
+    let mut s1a: [__m512d; B] = std::array::from_fn(|b| pack_s(b, 1, 0));
+    let mut s0b: [__m512d; B] = std::array::from_fn(|b| pack_s(b, 0, 4));
+    let mut s1b: [__m512d; B] = std::array::from_fn(|b| pack_s(b, 1, 4));
+
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = &mut io;
+    for i in 0..n {
+        let mut xa = _mm512_cvtps_pd(unsafe {
+            std::mem::transmute::<[f32; 8], __m256>([
+                b0[i][0], b0[i][1], b1[i][0], b1[i][1], b2[i][0], b2[i][1], b3[i][0], b3[i][1],
+            ])
+        });
+        let mut xb = _mm512_cvtps_pd(unsafe {
+            std::mem::transmute::<[f32; 8], __m256>([
+                b4[i][0], b4[i][1], b5[i][0], b5[i][1], b6[i][0], b6[i][1], b7[i][0], b7[i][1],
+            ])
+        });
+        for b in 0..B {
+            let ya = _mm512_fmadd_pd(c_a[b][0], xa, s0a[b]);
+            let yb = _mm512_fmadd_pd(c_b[b][0], xb, s0b[b]);
+            s0a[b] = _mm512_fmadd_pd(c_a[b][1], xa, _mm512_fnmadd_pd(c_a[b][3], ya, s1a[b]));
+            s0b[b] = _mm512_fmadd_pd(c_b[b][1], xb, _mm512_fnmadd_pd(c_b[b][3], yb, s1b[b]));
+            s1a[b] = _mm512_fnmadd_pd(c_a[b][4], ya, _mm512_mul_pd(c_a[b][2], xa));
+            s1b[b] = _mm512_fnmadd_pd(c_b[b][4], yb, _mm512_mul_pd(c_b[b][2], xb));
+            xa = ya;
+            xb = yb;
+        }
+        let oa: [f32; 8] = unsafe { std::mem::transmute(_mm512_cvtpd_ps(xa)) };
+        let ob: [f32; 8] = unsafe { std::mem::transmute(_mm512_cvtpd_ps(xb)) };
+        b0[i] = [oa[0], oa[1]];
+        b1[i] = [oa[2], oa[3]];
+        b2[i] = [oa[4], oa[5]];
+        b3[i] = [oa[6], oa[7]];
+        b4[i] = [ob[0], ob[1]];
+        b5[i] = [ob[2], ob[3]];
+        b6[i] = [ob[4], ob[5]];
+        b7[i] = [ob[6], ob[7]];
+    }
+
+    for b in 0..B {
+        let a0: [f64; 8] = unsafe { std::mem::transmute(s0a[b]) };
+        let a1: [f64; 8] = unsafe { std::mem::transmute(s1a[b]) };
+        let b0s: [f64; 8] = unsafe { std::mem::transmute(s0b[b]) };
+        let b1s: [f64; 8] = unsafe { std::mem::transmute(s1b[b]) };
+        for v in 0..4 {
+            let base = v * 2;
+            states[b][v] = [
+                [flush_f64(a0[base]), flush_f64(a1[base])],
+                [flush_f64(a0[base + 1]), flush_f64(a1[base + 1])],
+            ];
+            states[b][v + 4] = [
+                [flush_f64(b0s[base]), flush_f64(b1s[base])],
+                [flush_f64(b0s[base + 1]), flush_f64(b1s[base + 1])],
+            ];
+        }
+    }
 }
 
 // ============================================================================
@@ -1883,5 +2362,66 @@ mod tests {
                 run_case(m, tz);
             }
         }
+    }
+
+    type BiquadFn = fn([f64; 5], &mut [[f64; 2]; 2], &mut [[f32; 2]]);
+
+    fn check_biquad(kernel: BiquadFn) {
+        // Stable resonant lowpass + high-shelf + peaking coeff sets.
+        let coeffs_sets: [[f64; 5]; 3] = [
+            [0.06745527, 0.13491055, 0.06745527, -1.1429805, 0.4128016],
+            [1.12, -1.85, 0.78, -1.84, 0.86],
+            [0.98, -1.94, 0.96, -1.94, 0.95],
+        ];
+        let mut rng = super::super::tests::Rng::new(0xB10A_D001);
+        for &n in &[0usize, 1, 2, 3, 4, 7, 15, 31, 64, 131] {
+            for &c in &coeffs_sets {
+                let st0 = [
+                    [rng.range(-0.5, 0.5), rng.range(-0.5, 0.5)],
+                    [rng.range(-0.5, 0.5), rng.range(-0.5, 0.5)],
+                ];
+                let io0 = rng.frames(n, 1.0);
+                let (mut got_st, mut want_st) = (st0, st0);
+                let (mut got_io, mut want_io) = (io0.clone(), io0);
+                kernel(c, &mut got_st, &mut got_io);
+                biquad_stereo_scalar(c, &mut want_st, &mut want_io);
+                for (i, (g, w)) in got_io.iter().zip(&want_io).enumerate() {
+                    for ch in 0..2 {
+                        let err = (g[ch] - w[ch]).abs();
+                        assert!(
+                            err <= 1e-6 * (1.0 + w[ch].abs()),
+                            "biquad n={n} frame={i} ch={ch}: got {} want {} (err {err})",
+                            g[ch],
+                            w[ch]
+                        );
+                    }
+                }
+                for ch in 0..2 {
+                    for k in 0..2 {
+                        let err = (got_st[ch][k] - want_st[ch][k]).abs();
+                        assert!(
+                            err <= 1e-12 * (1.0 + want_st[ch][k].abs()),
+                            "biquad state ch={ch} k={k}: got {} want {} (err {err})",
+                            got_st[ch][k],
+                            want_st[ch][k]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_biquad_stereo_matches_scalar() {
+        check_biquad(biquad_stereo_block);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_biquad_stereo_matches_scalar() {
+        check_biquad(|c, st, io| {
+            // SAFETY: NEON is architecturally mandatory on AArch64.
+            unsafe { biquad_stereo_neon(c, st, io) }
+        });
     }
 }

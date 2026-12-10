@@ -1,15 +1,19 @@
-//! Components pillar: Hierarchy Tree (`Part -> Group -> Zone`), interactive
-//! Key×Velocity mapping canvas with edge-drag handles, Wave/Loop/Crossfade
-//! canvas, and per-zone purge/audition controls.
+//! Mapping & Wave mode: interactive Key×Velocity mapping grid, waveform & loop
+//! visualizer, and complete Zone parameter inspector (Key/Vel/Root, Gain/Pan/Tune,
+//! Reverse, Sample Start/End, Loop Start/End/Crossfade, Purge, Auto-Map).
 
 use kontra_protocol::edit::{EditOp, EditScope, EditorSelection, EditorSnapshot};
 use morf::prelude::*;
 
 use super::super::Action;
+use super::{drag_tx_id, fx_chain, studio_knob};
 use crate::keyboard::note_name;
-use crate::kit::{button, edges, interactive, latch, section};
-use crate::kit_editor::{mapping_canvas, tree_row, wave_loop_canvas};
-use crate::theme::{HAIR, SIDEBAR, SPACE, TIGHT, hairline, part_color, secondary};
+use crate::kit::{button, edges, latch, section, slider};
+use crate::kit_editor::{mapping_canvas, wave_loop_canvas};
+use crate::theme::{
+    CONTROL, HAIR, NOTCH, SPACE, TIGHT, hairline, part_color, raised, secondary, surface,
+};
+use kontra_design::{a11y_button, activated};
 
 pub(super) fn view(
     ui: &mut Ui,
@@ -24,71 +28,6 @@ pub(super) fn view(
         _ => 0,
     };
 
-    let mut tree_items = vec![section("Hierarchy")];
-    if snap.groups.is_empty() {
-        tree_items.push(body("No groups loaded.".to_owned()).fill(secondary()));
-    } else {
-        for g in &snap.groups {
-            let is_sel = matches!(
-                selection.scope,
-                EditScope::Group { group, .. } if group == g.index
-            );
-            let badge = if g.fired_last_note {
-                format!("{}z · {} · LIVE", g.zone_count, g.start_rule_summary)
-            } else {
-                format!("{}z · {}", g.zone_count, g.start_rule_summary)
-            };
-            let (row_el, clicked, mute_opt, solo_opt) = tree_row(
-                ui,
-                &format!("ed-{part}-grp-{}", g.index),
-                0,
-                &g.name,
-                &badge,
-                part_color(g.index),
-                is_sel,
-                Some(g.muted),
-                Some(g.solo),
-            );
-            if clicked {
-                selection.scope = EditScope::Group {
-                    part: part_u8,
-                    group: g.index,
-                };
-            }
-            if let Some(muted) = mute_opt {
-                out.push(Action::Edit {
-                    part,
-                    tx_id: 0,
-                    op: EditOp::SetGroupMute {
-                        group: g.index,
-                        muted,
-                    },
-                });
-            }
-            if let Some(solo) = solo_opt {
-                out.push(Action::Edit {
-                    part,
-                    tx_id: 0,
-                    op: EditOp::SetGroupSolo {
-                        group: g.index,
-                        solo,
-                    },
-                });
-            }
-            tree_items.push(row_el);
-        }
-    }
-
-    let tree_pane = col(tree_items)
-        .gap(TIGHT)
-        .pad(SPACE)
-        .w(SIDEBAR)
-        .shrink(0)
-        .fill(Role::Surface)
-        .stroke(hairline())
-        .stroke_width(HAIR);
-
-    let mut detail_items = Vec::new();
     let automap_r = button(ui, format!("ed-{part}-automap"), "Auto-Map", false);
     if automap_r.changed {
         out.push(Action::Edit {
@@ -100,22 +39,30 @@ pub(super) fn view(
             },
         });
     }
-    detail_items.push(
+
+    let group_name = snap
+        .groups
+        .get(selected_group)
+        .map_or("Group 1", |g| g.name.as_str());
+    let mut detail_items = vec![
         row![
-            section(&format!("Group {} Zones & Wave", selected_group + 1)),
+            section(format!(
+                "Mapping & Wave · Group {}: {group_name}",
+                selected_group + 1
+            )),
             spacer(),
             automap_r.el,
         ]
         .gap(SPACE)
         .align(Align::Center)
         .w(Len::Pct(100.)),
-    );
+    ];
 
     let group_zones: Vec<_> = snap
         .zones
         .iter()
         .filter(|z| z.group == selected_group)
-        .take(32)
+        .take(64)
         .collect();
     let group_color = part_color(selected_group);
 
@@ -131,175 +78,341 @@ pub(super) fn view(
     if group_zones.is_empty() {
         detail_items.push(
             body(
-                "Select a group with zones to edit key/velocity ranges, loops, and purge state."
-                    .to_owned(),
+                "Select a group with zones to edit key/velocity ranges, sample offsets, and loops.",
             )
             .fill(secondary()),
         );
-    } else {
-        let (map_el, picked_zone, map_edit) = mapping_canvas(
+        return col(detail_items)
+            .gap(SPACE)
+            .pad(SPACE)
+            .fill(surface())
+            .stroke(hairline(), HAIR)
+            .w(Len::Pct(100.));
+    }
+
+    let (map_el, picked_zone, map_edit) = mapping_canvas(
+        ui,
+        &format!("ed-{part}-map-{selected_group}"),
+        &group_zones,
+        selected_zone_idx,
+        group_color,
+    );
+    if let Some(zone) = picked_zone {
+        selection.scope = EditScope::Zone {
+            part: part_u8,
+            group: selected_group,
+            zone,
+        };
+    }
+    if let Some((tx_id, op)) = map_edit {
+        out.push(Action::Edit { part, tx_id, op });
+    }
+    detail_items.push(map_el);
+
+    if let Some(active) = selected_zone_idx.and_then(|i| group_zones.iter().find(|z| z.index == i))
+    {
+        let (wave_el, wave_edit) = wave_loop_canvas(
             ui,
-            &format!("ed-{part}-map-{selected_group}"),
-            &group_zones,
-            selected_zone_idx,
+            &format!("ed-{part}-wave-{}", active.index),
+            active,
             group_color,
         );
-        if let Some(zone) = picked_zone {
-            selection.scope = EditScope::Zone {
-                part: part_u8,
-                group: selected_group,
-                zone,
-            };
-        }
-        if let Some((tx_id, op)) = map_edit {
+        if let Some((tx_id, op)) = wave_edit {
             out.push(Action::Edit { part, tx_id, op });
         }
-        detail_items.push(map_el);
 
-        if let Some(active) =
-            selected_zone_idx.and_then(|i| group_zones.iter().find(|z| z.index == i))
-        {
-            let (wave_el, wave_edit) = wave_loop_canvas(
-                ui,
-                &format!("ed-{part}-wave-{}", active.index),
-                active,
-                group_color,
-            );
-            if let Some((tx_id, op)) = wave_edit {
-                out.push(Action::Edit { part, tx_id, op });
-            }
-            let loop_badge = if active.loop_end > active.loop_start {
-                format!(
-                    "Loop {}..{} · xf {}",
-                    active.loop_start, active.loop_end, active.loop_crossfade
-                )
-            } else {
-                "One-shot / Drag markers to loop".to_owned()
-            };
-            detail_items.push(
-                col![
-                    row![
-                        section(&format!("Wave · {}", active.sample_name)),
-                        spacer(),
-                        caption(loop_badge).fill(secondary()).lines(1),
-                    ]
-                    .gap(SPACE)
-                    .align(Align::Center)
-                    .w(Len::Pct(100.)),
-                    wave_el,
-                ]
-                .gap(TIGHT)
-                .w(Len::Pct(100.)),
-            );
+        // Zone Key / Velocity / Root Controls
+        let mut klo = f64::from(active.key_lo);
+        let mut khi = f64::from(active.key_hi);
+        let mut root = f64::from(active.root);
+        let mut vlo = f64::from(active.vel_lo);
+        let mut vhi = f64::from(active.vel_hi);
+
+        let klo_r = slider(
+            ui,
+            format!("ed-{part}-z-{}-klo", active.index),
+            "Low Key",
+            &mut klo,
+            0.0..=127.0,
+            0.0,
+            (84.0, CONTROL * 0.72),
+        );
+        let khi_r = slider(
+            ui,
+            format!("ed-{part}-z-{}-khi", active.index),
+            "High Key",
+            &mut khi,
+            0.0..=127.0,
+            127.0,
+            (84.0, CONTROL * 0.72),
+        );
+        let root_r = slider(
+            ui,
+            format!("ed-{part}-z-{}-root", active.index),
+            "Root Key",
+            &mut root,
+            0.0..=127.0,
+            60.0,
+            (84.0, CONTROL * 0.72),
+        );
+        if klo_r.changed || khi_r.changed || root_r.changed {
+            let lo = (klo.round() as u8).min(127);
+            let hi = (khi.round() as u8).clamp(lo, 127);
+            let rt = (root.round() as u8).min(127);
+            out.push(Action::Edit {
+                part,
+                tx_id: drag_tx_id(part, 40, active.group, active.index),
+                op: EditOp::SetZoneKeyRange {
+                    group: active.group,
+                    zone: active.index,
+                    lo,
+                    hi,
+                    root: rt,
+                },
+            });
         }
 
-        for z in group_zones {
-            let is_sel = selected_zone_idx == Some(z.index);
-            let row_id = format!("ed-{part}-z-{}", z.index);
-            if ui.get(row_id.as_str()).activated() {
-                selection.scope = EditScope::Zone {
-                    part: part_u8,
-                    group: z.group,
-                    zone: z.index,
-                };
-            }
-            let key_span = format!(
-                "{}–{} (root {}) · vel {}–{}",
-                note_name(z.key_lo),
-                note_name(z.key_hi),
-                note_name(z.root),
-                z.vel_lo,
-                z.vel_hi
-            );
-            let loop_info = if z.loop_end > z.loop_start {
-                format!(
-                    "Loop {}..{} (xf {})",
-                    z.loop_start, z.loop_end, z.loop_crossfade
-                )
+        let vlo_r = slider(
+            ui,
+            format!("ed-{part}-z-{}-vlo", active.index),
+            "Low Velocity",
+            &mut vlo,
+            0.0..=127.0,
+            0.0,
+            (72.0, CONTROL * 0.72),
+        );
+        let vhi_r = slider(
+            ui,
+            format!("ed-{part}-z-{}-vhi", active.index),
+            "High Velocity",
+            &mut vhi,
+            0.0..=127.0,
+            127.0,
+            (72.0, CONTROL * 0.72),
+        );
+        if vlo_r.changed || vhi_r.changed {
+            let lo = (vlo.round() as u8).min(127);
+            let hi = (vhi.round() as u8).clamp(lo, 127);
+            out.push(Action::Edit {
+                part,
+                tx_id: drag_tx_id(part, 41, active.group, active.index),
+                op: EditOp::SetZoneVelRange {
+                    group: active.group,
+                    zone: active.index,
+                    lo,
+                    hi,
+                },
+            });
+        }
+
+        // Zone Mix (Vol, Pan, Tune, Reverse)
+        let mut zvol = f64::from(active.volume_db);
+        let mut zpan = f64::from(active.pan);
+        let mut ztune = f64::from(active.tune_semitones);
+        let zv_txt = format!("{:+.1} dB", zvol);
+        let zp_txt = fx_chain::format_pan(zpan);
+        let zt_txt = format!("{:+.1} st", ztune);
+
+        let zv_r = studio_knob(
+            ui,
+            format!("ed-{part}-z-{}-vol", active.index),
+            "Zone Vol",
+            &zv_txt,
+            &mut zvol,
+            -60.0..=12.0,
+            0.0,
+        );
+        let zp_r = studio_knob(
+            ui,
+            format!("ed-{part}-z-{}-pan", active.index),
+            "Zone Pan",
+            &zp_txt,
+            &mut zpan,
+            -1.0..=1.0,
+            0.0,
+        );
+        let zt_r = studio_knob(
+            ui,
+            format!("ed-{part}-z-{}-tune", active.index),
+            "Zone Tune",
+            &zt_txt,
+            &mut ztune,
+            -24.0..=24.0,
+            0.0,
+        );
+        let rev_r = latch(
+            ui,
+            format!("ed-{part}-z-{}-rev", active.index),
+            "Rev",
+            "Reverse sample playback",
+            active.reverse,
+        );
+        if zv_r.changed || zp_r.changed || zt_r.changed || rev_r.changed {
+            let reverse = if rev_r.changed {
+                !active.reverse
             } else {
-                "One-shot".to_owned()
+                active.reverse
             };
-            let purge_r = latch(
-                ui,
-                format!("ed-{part}-z-{}-purge", z.index),
-                if z.purged { "Purged" } else { "Loaded" },
-                "Toggle zone purge",
-                z.purged,
-            );
-            if purge_r.changed {
-                out.push(Action::Edit {
-                    part,
-                    tx_id: 0,
-                    op: EditOp::SetZonePurged {
-                        group: z.group,
-                        zone: z.index,
-                        purged: !z.purged,
-                    },
-                });
-            }
-            let snap_r = button(
-                ui,
-                format!("ed-{part}-z-{}-zsnap", z.index),
-                "0-Snap",
-                false,
-            );
-            if snap_r.changed {
-                out.push(Action::Edit {
-                    part,
-                    tx_id: 0,
-                    op: EditOp::SetZoneLoop {
-                        group: z.group,
-                        zone: z.index,
-                        start: z.loop_start,
-                        end: z.loop_end,
-                        crossfade: z.loop_crossfade,
-                        zero_crossing_snap: true,
-                    },
-                });
-            }
-            let aud_r = button(ui, format!("ed-{part}-z-{}-play", z.index), "Play", false);
-            if aud_r.changed {
-                out.push(Action::Audition {
-                    part,
-                    zone: z.index,
-                });
-            }
-            let zrow = row![
-                col![
-                    body(z.sample_name.clone()).lines(1).min_w(0),
-                    caption(format!("{key_span} · {loop_info}"))
-                        .fill(secondary())
-                        .lines(1),
-                ]
-                .gap(TIGHT)
-                .grow(1.),
-                aud_r.el,
+            out.push(Action::Edit {
+                part,
+                tx_id: drag_tx_id(part, 42, active.group, active.index),
+                op: EditOp::SetZoneMix {
+                    group: active.group,
+                    zone: active.index,
+                    volume_db: zvol as f32,
+                    pan: zpan as f32,
+                    tune_semitones: ztune as f32,
+                    reverse,
+                },
+            });
+        }
+
+        let purge_r = latch(
+            ui,
+            format!("ed-{part}-z-{}-purge", active.index),
+            if active.purged { "Purged" } else { "Loaded" },
+            "Purge zone sample from RAM",
+            !active.purged,
+        );
+        if purge_r.changed {
+            out.push(Action::Edit {
+                part,
+                tx_id: 0,
+                op: EditOp::SetZonePurged {
+                    group: active.group,
+                    zone: active.index,
+                    purged: !active.purged,
+                },
+            });
+        }
+
+        let snap_r = button(
+            ui,
+            format!("ed-{part}-z-{}-zsnap", active.index),
+            "Snap Loop 0X",
+            false,
+        );
+        if snap_r.changed {
+            out.push(Action::Edit {
+                part,
+                tx_id: 0,
+                op: EditOp::SetZoneLoop {
+                    group: active.group,
+                    zone: active.index,
+                    start: active.loop_start,
+                    end: active.loop_end,
+                    crossfade: active.loop_crossfade,
+                    zero_crossing_snap: true,
+                },
+            });
+        }
+
+        let loop_badge = if active.loop_end > active.loop_start {
+            format!(
+                "Start {} · End {} · Loop {}..{} (xf {})",
+                active.start, active.end, active.loop_start, active.loop_end, active.loop_crossfade
+            )
+        } else {
+            format!("Start {} · End {} · One-shot", active.start, active.end)
+        };
+
+        let inspector = col![
+            row![
+                section(format!(
+                    "Zone {} · {}",
+                    active.index + 1,
+                    active.sample_name
+                )),
+                spacer(),
+                caption(loop_badge).fill(secondary()).lines(1),
+                rev_r.el,
                 snap_r.el,
                 purge_r.el,
             ]
-            .gap(SPACE)
+            .gap(TIGHT)
             .align(Align::Center)
-            .pad(edges(TIGHT, SPACE, TIGHT, SPACE))
-            .fill(if is_sel { Role::Raised } else { Role::Surface })
-            .stroke(hairline())
-            .stroke_width(HAIR)
-            .w(Len::Pct(100.))
-            .focusable()
-            .a11y(A11y::Button)
-            .named(z.sample_name.clone())
-            .id(row_id);
-            detail_items.push(interactive(zrow));
-        }
-    }
-
-    let detail_pane = col(detail_items)
+            .w(Len::Pct(100.)),
+            wave_el,
+            row![
+                caption(format!("Lo {}", note_name(active.key_lo)))
+                    .w(kontra_design::EDITOR_NOTE_LABEL_W)
+                    .shrink(0),
+                klo_r.el,
+                caption(format!("Hi {}", note_name(active.key_hi)))
+                    .w(kontra_design::EDITOR_NOTE_LABEL_W)
+                    .shrink(0),
+                khi_r.el,
+                caption(format!("Root {}", note_name(active.root)))
+                    .w(kontra_design::EDITOR_ROOT_LABEL_W)
+                    .shrink(0),
+                root_r.el,
+                caption(format!("Vel {}..{}", active.vel_lo, active.vel_hi))
+                    .fill(secondary())
+                    .shrink(0),
+                vlo_r.el,
+                vhi_r.el,
+            ]
+            .gap(TIGHT)
+            .wrap()
+            .align(Align::Center)
+            .w(Len::Pct(100.)),
+            row![zv_r.el, zp_r.el, zt_r.el]
+                .gap(SPACE)
+                .wrap()
+                .w(Len::Pct(100.)),
+        ]
         .gap(TIGHT)
         .pad(SPACE)
-        .grow(1.)
-        .min_w(0)
-        .fill(Role::Surface)
-        .stroke(hairline())
-        .stroke_width(HAIR);
+        .fill(raised())
+        .stroke(hairline(), HAIR)
+        .w(Len::Pct(100.));
+        detail_items.push(inspector);
+    }
 
-    row![tree_pane, detail_pane].gap(SPACE).w(Len::Pct(100.))
+    // Compact zone list below
+    let mut list_rows = Vec::new();
+    for z in group_zones.iter().take(16) {
+        let z_sel = selected_zone_idx == Some(z.index);
+        let row_id = format!("ed-{part}-zone-row-{}", z.index);
+        if activated(ui, &row_id) {
+            selection.scope = EditScope::Zone {
+                part: part_u8,
+                group: z.group,
+                zone: z.index,
+            };
+        }
+        let range = format!(
+            "{}–{} (root {}) · vel {}–{} · {:+.1} dB",
+            note_name(z.key_lo),
+            note_name(z.key_hi),
+            note_name(z.root),
+            z.vel_lo,
+            z.vel_hi,
+            z.volume_db,
+        );
+        list_rows.push(
+            row![
+                caption(z.sample_name.clone()).lines(1).min_w(0).grow(1.),
+                caption(range).fill(secondary()).lines(1).shrink(0),
+            ]
+            .gap(TIGHT)
+            .align(Align::Center)
+            .pad(edges(NOTCH, SPACE, NOTCH, SPACE))
+            .fill(if z_sel { raised() } else { surface() })
+            .stroke(hairline(), HAIR)
+            .w(Len::Pct(100.))
+            .id(row_id)
+            .focusable()
+            .cursor(Cursor::Pointer)
+            .a11y(a11y_button(format!("Select zone {}", z.sample_name))),
+        );
+    }
+    detail_items.push(col(list_rows).gap(NOTCH).w(Len::Pct(100.)));
+
+    col(detail_items)
+        .gap(SPACE)
+        .pad(SPACE)
+        .fill(surface())
+        .stroke(hairline(), HAIR)
+        .w(Len::Pct(100.))
 }

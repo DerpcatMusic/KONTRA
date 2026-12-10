@@ -5,6 +5,7 @@
 use morf::prelude::*;
 
 use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,19 +15,24 @@ use kontra_ui_model::{AssetRef, ImageMeta};
 use super::find::{self, found};
 use super::{Action, App, Format, LibraryFilter, LibrarySort, LibraryView, Shelf, Tiles, tidy};
 use crate::Pictures;
-use crate::kit::{self, Icon, button, field, glyph, icon_button, interactive, rule};
+use crate::kit::{self, Icon, button, field, glyph, icon_button, rule};
 use crate::theme::{
-    CONTROL, HAIR, MARK, NOTCH, SIDEBAR, SMALL, SPACE, TEXT, TIGHT, accent, secondary,
+    CONTROL, HAIR, MARK, NOTCH, SIDEBAR, SMALL, SPACE, TEXT, TIGHT, accent, ink, raised, secondary,
+    warning,
+};
+use kontra_design::{
+    LookSet, a11y_button, a11y_role, activated, card_fallback, card_scrim, fade, fade_color,
+    palette, place_at,
 };
 
 const SPLIT: f64 = 0.55;
 const SPLIT_MIN: f64 = 0.14;
 const SPLIT_MAX: f64 = 0.7;
-const HIT: Color = Color::oklch(0.8, 0.13, 235.);
+
 const CARD: f64 = 4.;
 const TILE: f64 = 2.;
-const GRID_PAD: f64 = NOTCH;
-const GRID_GAP: f64 = HAIR;
+const GRID_PAD: f32 = NOTCH;
+const GRID_GAP: f32 = HAIR;
 const POP_SELECTED: f64 = 3.5;
 const POP_HOVERED: f64 = 3.0;
 const POP_SELECTED_HOVERED: f64 = 4.0;
@@ -47,27 +53,36 @@ const FILTERS: [LibraryFilter; 4] = [
 ];
 
 pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
-    escape(ui, app);
+    // Asked before a menu or sheet closes on the same Escape, cleared after
+    // the search fields ran: a field reverts its own edit on Escape.
+    let escaping = escape(ui, app);
     let top = libraries(ui, app, out);
     let bottom = presets(ui, app, out);
+    if escaping {
+        let v = &mut app.view;
+        if v.preset_search.is_empty() {
+            v.search.clear();
+        } else {
+            v.preset_search.clear();
+        }
+    }
     let edge = split(ui, app);
     let top = match (app.view.split > 0., column_height(ui)) {
-        (true, _) | (false, None) => top.h(Len::Pct(shared(app.view.split) * 100.)),
-        (false, Some(h)) => top.max_size(Size::new(
-            super::browser_width(&app.view, app.width),
-            h * SPLIT,
-        )),
+        (true, _) | (false, None) => top.h(Len::Pct((shared(app.view.split) * 100.) as f32)),
+        (false, Some(h)) => top
+            .max_w(super::browser_width(&app.view, app.width))
+            .max_h(h * SPLIT),
     }
     .shrink(0);
     col![top, edge, bottom.grow(1).min_h(0)]
         .h(Len::Pct(100.))
+        .align(Align::Stretch)
         .id("browser-column")
 }
 
 fn column_height(ui: &Ui) -> Option<f64> {
-    ui.scene()
-        .and_then(|s| s.surface("browser-column"))
-        .map(|s| s.frame.size.height)
+    ui.rect("browser-column")
+        .map(|r| f64::from(r.h))
         .filter(|&h| h > 0.)
 }
 
@@ -82,32 +97,36 @@ fn shared(split: f64) -> f64 {
 /// Draggable divider between libraries and presets; double-click resets.
 fn split(ui: &mut Ui, app: &mut App) -> El {
     let id = "browser-split";
-    let r = ui.get(id);
+    let delta = ui.drag_delta_px(id);
     let height = column_height(ui).unwrap_or(600.).max(1.);
-    if r.dragged {
-        let at = ui
-            .scene()
-            .filter(|_| app.view.split <= 0.)
-            .and_then(|s| Some((s.surface(id)?.frame.y, s.surface("browser-column")?.frame.y)))
-            .map_or(shared(app.view.split), |(edge, top)| (edge - top) / height);
-        app.view.split = (at + r.drag_delta.y / height).clamp(SPLIT_MIN, SPLIT_MAX);
+    if ui.active(id) && delta.y.abs() > 0.0 {
+        let at = if app.view.split <= 0. {
+            ui.rect(id)
+                .zip(ui.rect("browser-column"))
+                .map_or(shared(app.view.split), |(edge, top)| {
+                    f64::from(edge.y - top.y) / height
+                })
+        } else {
+            shared(app.view.split)
+        };
+        app.view.split = (at + f64::from(delta.y) / height).clamp(SPLIT_MIN, SPLIT_MAX);
     }
-    if r.double_clicked {
+    if ui.double_click(id) {
         app.view.split = 0.;
     }
-    let fill = if r.hovered || r.held {
+    let fill = if ui.hovered(id) || ui.active(id) {
         Fill::from(accent())
     } else {
-        Role::Ink.alpha(0.08)
+        fade(Role::Ink, 0.08)
     };
     col![block(Len::Pct(100.), HAIR).fill(fill)]
         .justify(Justify::Center)
         .w(Len::Pct(100.))
-        .h(2. * TIGHT + 1.)
+        .h(2. * TIGHT + HAIR)
         .shrink(0)
-        .cursor(Cursor::ResizeV)
+        .cursor(Cursor::NsResize)
         .tip("Drag to share out the height, double-click to reset")
-        .named("Resize the library list")
+        .a11y(a11y_role("Resize the library list", "separator", None))
         .id(id)
 }
 
@@ -116,7 +135,8 @@ fn marked(text: &str, query: &str, size: f64, ink: Fill) -> El {
     let piece = |s: &str, hit: bool| {
         let t = body(s.to_owned()).text_size(size).lines(1).shrink(0);
         if hit {
-            t.fill(HIT).text_weight(Weight::SEMIBOLD)
+            t.fill(palette(LookSet::Kontra).hit)
+                .axes(&[("wght", kontra_design::WEIGHT_SEMIBOLD)])
         } else {
             t.fill(ink.clone())
         }
@@ -145,30 +165,19 @@ fn marked(text: &str, query: &str, size: f64, ink: Fill) -> El {
     row(pieces).align(Align::Center).min_w(0).clip()
 }
 
-/// Escape clears preset search first, then library search, when no menu/sheet is open.
-fn escape(ui: &Ui, app: &mut App) {
-    let v = &mut app.view;
-    if !ui.shortcuts().iter().any(|k| k.key == Key::Escape) || v.menu.is_some() || v.sheet.is_some()
-    {
-        return;
-    }
-    if v.preset_search.is_empty() {
-        v.search.clear();
-    } else {
-        v.preset_search.clear();
-    }
+/// Whether Escape clears a search this frame (preset search first, then
+/// library search): pressed while no menu or sheet is open.
+fn escape(ui: &Ui, app: &App) -> bool {
+    let v = &app.view;
+    ui.keys().iter().any(|k| k.key == Key::Escape) && v.menu.is_none() && v.sheet.is_none()
 }
 
 /// Keeps the row at `top`, `h` tall, in view of scroll area `list`.
 fn follow(ui: &mut Ui, list: &str, top: f64, h: f64) {
-    let Some(shown) = ui
-        .scene()
-        .and_then(|s| s.surface(list))
-        .map(|s| s.frame.size.height)
-    else {
+    let Some(shown) = ui.rect(list).map(|r| f64::from(r.h)) else {
         return;
     };
-    let at = ui.scroll(list)[1];
+    let at = f64::from(ui.scroll_y(list));
     let y = if top < at {
         top
     } else if top + h > at + shown {
@@ -176,7 +185,21 @@ fn follow(ui: &mut Ui, list: &str, top: f64, h: f64) {
     } else {
         return;
     };
-    ui.set_scroll(list, [0., y.max(0.)]);
+    ui.set_scroll_y(list, y.max(0.) as f32);
+}
+
+fn typed_on(ui: &Ui, id: &str) -> String {
+    if !ui.focused(id) {
+        return String::new();
+    }
+    ui.keys()
+        .iter()
+        .filter(|k| !k.mods.ctrl && !k.mods.alt && !k.mods.meta)
+        .filter_map(|k| match k.key {
+            Key::Char(c) if !c.is_control() => Some(c),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Routes text typed on a row into its list's search field.
@@ -186,8 +209,6 @@ fn type_into(ui: &mut Ui, field: &str, search: &mut String, typed: &str) {
     }
     search.push_str(typed);
     ui.focus(field);
-    let end = search.chars().count();
-    ui.request_action(SemanticAction::set_selection(field, end, end));
 }
 
 fn in_scope(library: &super::Library, view: LibraryView, format: Format) -> bool {
@@ -229,12 +250,8 @@ fn shelf_chip(
     active: bool,
     tip: String,
 ) -> (El, bool) {
-    let changed = ui.get(id).activated();
-    let tint = if active {
-        Fill::from(Role::Ink)
-    } else {
-        secondary()
-    };
+    let changed = activated(ui, id);
+    let tint = if active { ink() } else { secondary() };
     let mut parts = Vec::new();
     if let Some(ic) = icon {
         parts.push(glyph(ic, SMALL, tint.clone()));
@@ -246,25 +263,29 @@ fn shelf_chip(
     let line = if active {
         Fill::from(accent())
     } else {
-        Role::Ink.alpha(0.)
+        fade(Role::Ink, 0.)
     };
     let el = col![
         spacer(),
         row(parts).gap(TIGHT * 0.75).align(Align::Center),
         spacer(),
-        block(Len::Pct(100.), HAIR).fill(line),
+        row([])
+            .h(HAIR)
+            .fill(line)
+            .align_self(Align::Stretch)
+            .shrink(0),
     ]
     .align(Align::Center)
-    .pad((TIGHT * 1.5, 0.))
+    .pad((TIGHT * 1.5, 0.0))
     .h(CONTROL)
     .shrink(0)
-    .when(active, |e| e.fill(Role::Raised))
+    .when(active, |e| e.fill(raised()))
     .focusable()
-    .a11y(A11y::Button)
-    .named(tip.clone())
+    .a11y(a11y_button(tip.clone()))
+    .cursor(Cursor::Pointer)
     .tip(tip)
     .id(id.to_owned());
-    (interactive(el), changed)
+    ((el), changed)
 }
 
 fn format_chip(
@@ -274,18 +295,9 @@ fn format_chip(
     count: Option<usize>,
     current: bool,
 ) -> (El, bool) {
-    let hit = ui.get(id).activated();
-    let ink = if current {
-        Fill::from(Role::Ink)
-    } else {
-        secondary()
-    };
-    let mut parts = vec![
-        caption(label.to_owned())
-            .text_size(SMALL)
-            .fill(ink)
-            .lines(1),
-    ];
+    let hit = activated(ui, id);
+    let fg = if current { ink() } else { secondary() };
+    let mut parts = vec![caption(label.to_owned()).text_size(SMALL).fill(fg).lines(1)];
     parts.extend(count.map(count_badge));
     let named = count.map_or_else(|| label.to_owned(), |n| format!("{label} ({n})"));
     let el = row(parts)
@@ -294,12 +306,12 @@ fn format_chip(
         .pad((TIGHT * 1.5, TIGHT))
         .radius(NOTCH)
         .shrink(0)
-        .fill(Role::Ink.alpha(if current { 0.16 } else { 0.05 }))
+        .fill(fade(Role::Ink, if current { 0.16 } else { 0.05 }))
         .focusable()
-        .a11y(A11y::Button)
-        .named(named)
+        .a11y(a11y_button(named))
+        .cursor(Cursor::Pointer)
         .id(id.to_owned());
-    (interactive(el), hit)
+    ((el), hit)
 }
 
 fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
@@ -468,11 +480,7 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             }
             chips.push(chip);
         }
-        row(chips)
-            .wrap()
-            .gap(TIGHT * 0.5)
-            .line_gap(TIGHT * 0.5)
-            .align(Align::Center)
+        row(chips).wrap().gap(TIGHT * 0.5).align(Align::Center)
     };
 
     let list = match app.view.shelf {
@@ -510,14 +518,16 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         format_bar,
     ]
     .gap(TIGHT)
+    .align(Align::Stretch)
     .pad(kit::edges(SPACE, SPACE, SPACE, SPACE))
     .shrink(0);
     col![
         head,
         rule(),
-        col(progress.into_iter().collect::<Vec<_>>()),
+        col(progress.into_iter().collect::<Vec<_>>()).align(Align::Stretch),
         list.grow(1).min_h(0),
     ]
+    .align(Align::Stretch)
 }
 
 fn scan_line(s: &super::ScanProgress) -> (String, String) {
@@ -552,6 +562,7 @@ fn scan_line(s: &super::ScanProgress) -> (String, String) {
 pub(super) fn scan_folder(f: &super::LibraryFolder, control: Option<El>) -> El {
     let mut top = vec![
         caption(f.path.clone())
+            .fill(ink())
             .lines(1)
             .min_w(0)
             .grow(1)
@@ -567,11 +578,11 @@ pub(super) fn scan_folder(f: &super::LibraryFolder, control: Option<El>) -> El {
     top.extend(control);
     let mut lines = vec![row(top).gap(TIGHT).align(Align::Center)];
     if !f.status.is_empty() {
-        let status = caption(f.status.clone()).min_w(0).grow(1);
+        let status = caption(f.status.clone()).wrap_text().min_w(0).grow(1);
         lines.push(if f.problem {
             row![
-                glyph(Icon::Warning, TEXT, Role::Warning.into()).shrink(0),
-                status.fill(Role::Warning)
+                glyph(Icon::Warning, TEXT, Fill::from(warning())).shrink(0),
+                status.fill(warning())
             ]
             .gap(TIGHT)
         } else {
@@ -579,7 +590,13 @@ pub(super) fn scan_folder(f: &super::LibraryFolder, control: Option<El>) -> El {
         });
     }
     if let Some(hint) = &f.hint {
-        lines.push(caption(hint.clone()).fill(secondary()).min_w(0));
+        lines.push(
+            caption(hint.clone())
+                .fill(secondary())
+                .wrap_text()
+                .w(Len::Pct(100.))
+                .min_w(0),
+        );
     }
     col(lines)
         .gap(NOTCH)
@@ -602,12 +619,20 @@ fn empty(ui: &mut Ui, app: &App, out: &mut Vec<Action>) -> El {
     } else {
         "No libraries found in these folders:"
     };
-    let mut rows = vec![caption(said).fill(secondary())];
+    let mut rows = vec![
+        caption(said)
+            .fill(secondary())
+            .wrap_text()
+            .w(Len::Pct(100.))
+            .min_w(0),
+    ];
     rows.extend(app.folders.iter().map(|f| scan_folder(f, None)));
     rows.push(row![scan.el, add.el].gap(SPACE));
     col(rows)
         .gap(SPACE)
         .pad(SPACE * 2.)
+        .align(Align::Stretch)
+        .w(Len::Pct(100.))
         .scroll()
         .id("library-empty")
         .min_h(0)
@@ -641,6 +666,54 @@ struct ShownLibrary<'a> {
     library: &'a super::Library,
     name_score: Option<usize>,
     preset_hits: Option<usize>,
+}
+
+/// Cached filtered & sorted library indices so unchanged frames skip `O(N log N)`
+/// string lowercasing and preset-search scans across hundreds of libraries.
+#[derive(Default)]
+struct LibOrderCache {
+    key: u64,
+    items: Vec<(usize, Option<usize>)>,
+}
+
+fn lib_order_key(
+    libraries: &[super::Library],
+    library_view: LibraryView,
+    format: Format,
+    filter: LibraryFilter,
+    sort: LibrarySort,
+    starred_only: bool,
+    query: &str,
+) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (
+        libraries.len(),
+        library_view as u8,
+        format as u8,
+        filter as u8,
+        sort as u8,
+        starred_only,
+        query,
+    )
+        .hash(&mut h);
+    for l in libraries {
+        (
+            l.name.as_str(),
+            l.format as u8,
+            l.starred,
+            l.presets.len(),
+            !l.recalls.is_empty(),
+            l.protection.is_protected(),
+        )
+            .hash(&mut h);
+    }
+    h.finish()
+}
+
+fn browser_memo_id(tag: &str, index: usize) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (tag, index).hash(&mut h);
+    h.finish()
 }
 
 fn match_library<'a>(
@@ -765,101 +838,144 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
         app.view.library,
     );
 
-    let mut shown: Vec<ShownLibrary<'_>> = app
-        .libraries
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| {
-            in_scope(l, library_view, format)
-                && (!starred_only || l.starred)
-                && passes_filter(l, filter)
-        })
-        .filter_map(|(i, l)| match_library(i, l, &query))
-        .collect();
-    if shown.is_empty() {
+    let order_key = lib_order_key(
+        &app.libraries,
+        library_view,
+        format,
+        filter,
+        sort,
+        starred_only,
+        &query,
+    );
+    let ordered: Vec<(usize, Option<usize>)> = {
+        let cache = ui.local::<LibOrderCache>("library-order-cache");
+        if cache.key != order_key {
+            let mut matched: Vec<(ShownLibrary<'_>, String)> = app
+                .libraries
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| {
+                    in_scope(l, library_view, format)
+                        && (!starred_only || l.starred)
+                        && passes_filter(l, filter)
+                })
+                .filter_map(|(i, l)| {
+                    let s = match_library(i, l, &query)?;
+                    let lower = tidy::library(&l.name).to_lowercase();
+                    Some((s, lower))
+                })
+                .collect();
+            matched.sort_by(|(a, a_lo), (b, b_lo)| {
+                let base = match sort {
+                    LibrarySort::NameAsc => a_lo.cmp(b_lo),
+                    LibrarySort::NameDesc => b_lo.cmp(a_lo),
+                    LibrarySort::MostPresets => b
+                        .library
+                        .presets
+                        .len()
+                        .cmp(&a.library.presets.len())
+                        .then_with(|| a_lo.cmp(b_lo)),
+                    LibrarySort::FavoritesFirst => b
+                        .library
+                        .starred
+                        .cmp(&a.library.starred)
+                        .then_with(|| a_lo.cmp(b_lo)),
+                };
+                if query.is_empty() {
+                    return base;
+                }
+                match (a.name_score, b.name_score) {
+                    (Some(sa), Some(sb)) => sb.cmp(&sa).then(base),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => b
+                        .preset_hits
+                        .unwrap_or(0)
+                        .cmp(&a.preset_hits.unwrap_or(0))
+                        .then(base),
+                }
+            });
+            cache.key = order_key;
+            cache.items = matched
+                .into_iter()
+                .map(|(s, _)| (s.index, s.preset_hits))
+                .collect();
+        }
+        cache.items.clone()
+    };
+    if ordered.is_empty() {
         return None;
     }
-
-    shown.sort_by(|a, b| {
-        let cmp_name = || {
-            tidy::library(&a.library.name)
-                .to_lowercase()
-                .cmp(&tidy::library(&b.library.name).to_lowercase())
-        };
-        let base = match sort {
-            LibrarySort::NameAsc => cmp_name(),
-            LibrarySort::NameDesc => cmp_name().reverse(),
-            LibrarySort::MostPresets => b
-                .library
-                .presets
-                .len()
-                .cmp(&a.library.presets.len())
-                .then_with(cmp_name),
-            LibrarySort::FavoritesFirst => b
-                .library
-                .starred
-                .cmp(&a.library.starred)
-                .then_with(cmp_name),
-        };
-        if query.is_empty() {
-            return base;
-        }
-        match (a.name_score, b.name_score) {
-            (Some(sa), Some(sb)) => sb.cmp(&sa).then(base),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => b
-                .preset_hits
-                .unwrap_or(0)
-                .cmp(&a.preset_hits.unwrap_or(0))
-                .then(base),
-        }
-    });
 
     let (fit, ratio) = match tiles_mode {
         Tiles::Grid => (2usize, TILE),
         Tiles::Cards => (1usize, CARD),
     };
     let list_w = super::browser_width(&app.view, app.width);
-    let inner_w = (list_w - 2. * GRID_PAD).max(1.);
-    let tile_w = SIDEBAR / fit as f64;
-    let per_row = (((inner_w + GRID_GAP) / (tile_w + GRID_GAP)).floor() as usize).max(fit);
-    let cell_w = (inner_w - GRID_GAP * (per_row.saturating_sub(1)) as f64) / per_row as f64;
-    let height = (cell_w / ratio).max(CONTROL * 2.5);
+    let gap = f64::from(GRID_GAP);
+    let pad = f64::from(GRID_PAD);
+    let inner_w = (list_w - 2. * pad).max(1.);
+    let tile_w = f64::from(SIDEBAR) / fit as f64;
+    let per_row = (((inner_w + gap) / (tile_w + gap)).floor() as usize).max(fit);
+    let cell_w = (inner_w - gap * (per_row.saturating_sub(1)) as f64) / per_row as f64;
+    let height = (cell_w / ratio).max(f64::from(CONTROL) * 2.5);
 
-    let ids: Vec<String> = shown
-        .iter()
-        .map(|s| format!("library-{}", s.index))
-        .collect();
-    let hovered_lib = shown
-        .iter()
-        .zip(&ids)
-        .find_map(|(s, id)| ui.get(id.as_str()).hovered.then_some(s.index));
+    // Virtualize library grid: only build cards and request cover decodes for
+    // rows intersecting the scroll viewport (+2 rows overscan).
+    let total_rows = ordered.len().div_ceil(per_row);
+    let row_stride = height + gap;
+    let scroll_y = f64::from(ui.scroll_y("library-list")).max(0.0);
+    let view_h = ui
+        .rect("library-list")
+        .map_or(600.0, |r| f64::from(r.h).max(height * 2.0));
+    let first_row = (((scroll_y - pad).max(0.0)) / row_stride).floor() as usize;
+    let start_row = first_row.saturating_sub(2);
+    let visible_rows = (view_h / row_stride).ceil() as usize + 5;
+    let end_row = (start_row + visible_rows).min(total_rows);
+    let start_idx = (start_row * per_row).min(ordered.len());
+    let end_idx = (end_row * per_row).min(ordered.len());
+
+    let visible = ordered.get(start_idx..end_idx).unwrap_or(&[]);
+    let hovered_lib = visible.iter().find_map(|&(idx, _)| {
+        let id = format!("library-{idx}");
+        ui.hovered(id.as_str()).then_some(idx)
+    });
     let any_hovered = hovered_lib.is_some();
-    let any_selected = chosen_lib.is_some_and(|c| shown.iter().any(|s| s.index == c));
+    let any_selected = chosen_lib.is_some_and(|c| ordered.iter().any(|&(idx, _)| idx == c));
 
     let mut picked = None;
-    let mut focus = ui
-        .keys("search")
+    let mut focus = (if ui.focused("search") { ui.keys() } else { &[] })
         .iter()
         .any(|k| k.key == Key::Down)
         .then_some(0);
     let mut typed = String::new();
     let mut into_presets = false;
     let mut covers = app.covers.as_mut();
-    let mut grid_cells = Vec::with_capacity(shown.len());
+    let mut grid_cells = Vec::with_capacity(visible.len());
     let mut elevated_overlays: Vec<(u8, El)> = Vec::new();
 
-    for (k, (entry, id)) in shown.iter().zip(&ids).enumerate() {
-        let (n, l) = (entry.index, entry.library);
-        let r = ui.get(id.as_str());
-        if r.activated() {
+    for (k, &(n, preset_hits)) in visible
+        .iter()
+        .enumerate()
+        .map(|(off, item)| (start_idx + off, item))
+    {
+        let Some(l) = app.libraries.get(n) else {
+            continue;
+        };
+        let id = format!("library-{n}");
+        let clicked = ui.clicked(id.as_str());
+        let key_act = activated(ui, id.as_str()) && !clicked;
+        if clicked || key_act {
             picked = Some(n);
         }
-        if r.key_activated {
+        if key_act {
             into_presets = true;
         }
-        for key in ui.keys(id.as_str()) {
+        for key in if ui.focused(id.as_str()) {
+            ui.keys()
+        } else {
+            &[]
+        } {
             match (key.key, tiles_mode) {
                 (Key::Right, Tiles::Cards) => (picked, into_presets) = (Some(n), true),
                 (Key::Right, Tiles::Grid) => focus = Some(k + 1),
@@ -869,61 +985,86 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
                 _ => {}
             }
         }
-        typed.push_str(ui.text(id.as_str()));
+        typed.push_str(&typed_on(ui, id.as_str()));
 
         let chosen = chosen_lib == Some(n);
         let hovered = hovered_lib == Some(n);
         let (pop, dim) = tile_elevation(chosen, hovered, any_hovered, any_selected);
         let image = covers.as_deref_mut().and_then(|c| cover(c, n, &l.art));
-        let count = entry
-            .preset_hits
-            .map_or_else(|| l.presets.len().to_string(), |h| format!("{h} found"));
+        let count =
+            preset_hits.map_or_else(|| l.presets.len().to_string(), |h| format!("{h} found"));
         let name = tidy::library(&l.name);
         let format_badge = show_format_badge.then(|| format_tag(l.format));
         let popped = pop > POP_EPSILON;
         let tile_h = if popped { height + 2. * pop } else { height };
-        let el = card(
-            id,
-            (name, &count),
-            &l.protection,
-            format_badge,
-            image,
-            CardState {
+        let card_w = if popped { cell_w + 2. * pop } else { cell_w };
+        let card_key = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (
+                name,
+                count.as_str(),
+                format_badge,
+                l.protection.is_protected(),
+                image.as_ref().map(|img| Arc::as_ptr(img) as usize),
                 chosen,
                 hovered,
-                height: tile_h,
-                pop: if popped { pop } else { 0. },
-                dim,
-            },
-            &query,
-        );
+            )
+                .hash(&mut h);
+            (
+                tile_h.to_bits(),
+                card_w.to_bits(),
+                popped,
+                (if popped { pop } else { 0. }).to_bits(),
+                dim.to_bits(),
+                query.as_str(),
+            )
+                .hash(&mut h);
+            h.finish()
+        };
+        let memo_slot = browser_memo_id("library-card", n);
+        let el = ui.memo(memo_slot, card_key, |_| {
+            let c = card(
+                &id,
+                (name, &count),
+                &l.protection,
+                format_badge,
+                image,
+                CardState {
+                    chosen,
+                    hovered,
+                    height: tile_h,
+                    pop: if popped { pop } else { 0. },
+                    dim,
+                },
+                &query,
+            );
+            if popped {
+                c.w(card_w).h(tile_h)
+            } else {
+                c.w(cell_w).shrink(0)
+            }
+        });
         if popped {
             grid_cells.push(block(cell_w, height).shrink(0));
-            let popped_w = cell_w + 2. * pop;
-            let cell_x = GRID_PAD + (k % per_row) as f64 * (cell_w + GRID_GAP);
-            let cell_y = GRID_PAD + (k / per_row) as f64 * (height + GRID_GAP);
-            let x = (cell_x - pop).clamp(0.5, (list_w - popped_w - 0.5).max(0.5));
+            let cell_x = pad + (k % per_row) as f64 * (cell_w + gap);
+            let cell_y = pad + (k / per_row) as f64 * (height + gap);
+            let x = (cell_x - pop).clamp(0.5, (list_w - card_w - 0.5).max(0.5));
             let y = (cell_y - pop).max(0.5);
             let z_rank = if hovered { 2 } else { u8::from(chosen) };
-            elevated_overlays.push((z_rank, el.w(popped_w).h(tile_h).at(x, y).overlay()));
+            elevated_overlays.push((z_rank, place_at(el, x as f32, y as f32)));
         } else {
-            grid_cells.push(el.w(cell_w).shrink(0));
+            grid_cells.push(el);
         }
     }
 
     let v = &mut app.view;
     type_into(ui, "search", &mut v.search, &typed);
-    if let Some(k) = focus.filter(|&k| k < ids.len()) {
-        if let Some(id) = ids.get(k) {
-            ui.focus(id.as_str());
+    if let Some(k) = focus.filter(|&k| k < ordered.len()) {
+        if let Some(&(n, _)) = ordered.get(k) {
+            ui.focus(format!("library-{n}").as_str());
         }
-        let step = height + GRID_GAP;
-        follow(
-            ui,
-            "library-list",
-            GRID_PAD + (k / per_row) as f64 * step,
-            step,
-        );
+        let step = height + gap;
+        follow(ui, "library-list", pad + (k / per_row) as f64 * step, step);
     }
     if let Some(n) = picked {
         if v.library != Some(n) {
@@ -939,11 +1080,19 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
         ui.focus("preset-search");
     }
 
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity((end_row - start_row) + 2);
+    if start_row > 0 {
+        let top_h = (start_row as f64 * row_stride - gap).max(0.0);
+        rows.push(block(HAIR, top_h).shrink(0));
+    }
     let mut cells = grid_cells.into_iter().peekable();
     while cells.peek().is_some() {
         let pair: Vec<El> = cells.by_ref().take(per_row).collect();
         rows.push(row(pair).gap(GRID_GAP).w(Len::Pct(100.)).shrink(0));
+    }
+    if end_row < total_rows {
+        let bot_h = ((total_rows - end_row) as f64 * row_stride - gap).max(0.0);
+        rows.push(block(HAIR, bot_h).shrink(0));
     }
 
     elevated_overlays.sort_by_key(|(z, _)| *z);
@@ -1022,6 +1171,56 @@ mod tests {
         assert_eq!(
             line("UVI", 1_234_567, 1000, true),
             "Scanning this machine UVI… | 1,234,567 files · 1,000 libraries"
+        );
+    }
+
+    #[test]
+    fn browser_virtualization_bounds_nodes_for_500_libraries_and_2000_presets() {
+        use super::super::{App, Library, view};
+        use morf::{Input, Size as ViewSize};
+
+        let make_app = |n_libs: usize, n_presets_first: usize| {
+            let mut app = App {
+                width: 1180.,
+                ..App::default()
+            };
+            app.libraries = (0..n_libs)
+                .map(|i| {
+                    let presets = if i == 0 {
+                        (0..n_presets_first)
+                            .map(|p| format!("Preset {p:04}.nki"))
+                            .collect()
+                    } else {
+                        vec![format!("Patch {i}.nki")]
+                    };
+                    Library {
+                        name: format!("Library {i:04}"),
+                        presets,
+                        ..Library::default()
+                    }
+                })
+                .collect();
+            app.view.library = Some(0);
+            app
+        };
+
+        let measure_nodes = |mut app: App| {
+            let mut ui = crate::ui();
+            let size = Some(ViewSize::new(1180., 780.));
+            // Two frames so scroll containers settle their viewport rects.
+            for _ in 0..2 {
+                let r = view(&mut ui, &mut app);
+                ui.frame(r.el, size, Input::default(), 1. / 60.)
+                    .expect("laid out");
+            }
+            ui.scene().node_count
+        };
+
+        let small_nodes = measure_nodes(make_app(20, 20));
+        let huge_nodes = measure_nodes(make_app(500, 2000));
+        assert!(
+            huge_nodes < small_nodes + 120,
+            "virtualized 500-lib/2000-preset browser must stay O(visible), got huge={huge_nodes} vs small={small_nodes}"
         );
     }
 }

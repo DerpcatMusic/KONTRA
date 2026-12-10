@@ -31,7 +31,7 @@ const SMOOTH_S: f32 = 0.012;
 const NOISE_SCALE: f32 = 4.656_613e-10; // 2^-31
 
 /// Real-time rhythmic stereo gater.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Gater {
     s: GaterSettings,
     rate: f32,

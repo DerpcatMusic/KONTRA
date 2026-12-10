@@ -19,13 +19,27 @@ macro_rules! effect_struct {
     };
 }
 
+/// Stereo detector link topology for [`Compressor`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompLinkMode {
+    /// Dual-mono unlinked L/R detection.
+    Unlinked,
+    /// Linked via signed stereo sum `0.5 * (L + R)`.
+    StereoSum,
+    /// Linked via peak-max `max(|L|, |R|)`.
+    #[default]
+    StereoMax,
+}
+
 effect_struct! {
     /// A feed-forward or feedback compressor in physical units.
     pub struct Compressor {
         f32 => [threshold_db, ratio, knee_db, attack_ms, release_ms, makeup_db, makeup_slope, mix];
         bool => [link];
+        CompLinkMode => [link_mode];
         Detector => [detector];
         Option<f32> => [sidechain_hz];
+        Option<u16> => [sidechain_bus];
     }
 }
 
@@ -278,6 +292,7 @@ pub enum ImpulseKnob {
     Length,
     Reverse,
     AutoGain,
+    ErLrBoundary,
 }
 
 const fn pick(pair: [f32; 2], second: bool) -> f32 {
@@ -300,6 +315,10 @@ impl ImpulseKnob {
                 let want = fresh.filter(|_| on);
                 std::mem::replace(&mut law.normalize, want) != want
             }
+            Self::ErLrBoundary => {
+                let want = Some(y.clamp(0.0, 1.0));
+                std::mem::replace(&mut law.er_lr_boundary, want) != want
+            }
             _ => self
                 .field_mut(law)
                 .is_some_and(|at| std::mem::replace(at, y) != y),
@@ -312,6 +331,10 @@ impl ImpulseKnob {
         match self {
             Self::Reverse => f32::from(u8::from(law.reverse)),
             Self::AutoGain => f32::from(u8::from(law.normalize.is_some())),
+            Self::ErLrBoundary => law
+                .er_lr_boundary
+                .or_else(|| law.cuts.and_then(|c| c.crossover))
+                .unwrap_or(0.5),
             Self::PredelayMs => law.predelay_ms,
             Self::Length => law.length,
             Self::Size { late } => pick(law.size, late),
@@ -342,7 +365,7 @@ impl ImpulseKnob {
                     high,
                 )
             }
-            Self::Reverse | Self::AutoGain => return None,
+            Self::Reverse | Self::AutoGain | Self::ErLrBoundary => return None,
         })
     }
 }
@@ -475,5 +498,102 @@ effect_struct! {
         f32 => [morph, amount];
         u8 => [bank];
         bool => [tracking];
+    }
+}
+
+effect_struct! {
+    /// Frequency-selective noise gate and downward expander in physical units.
+    pub struct Gate {
+        f32 => [
+            threshold_db, exp_threshold_db, ratio, range_db, hysteresis_db,
+            attack_ms, hold_ms, release_ms, mix,
+        ];
+        Option<f32> => [sc_hpf_hz, sc_lpf_hz];
+        bool => [link];
+        Option<u16> => [sidechain_bus];
+    }
+}
+
+/// Filter response mode for [`AutoWah`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutoWahMode {
+    LowPass,
+    #[default]
+    BandPass,
+    HighPass,
+    Peak,
+}
+
+effect_struct! {
+    /// Envelope-follower and LFO-modulated resonant auto-wah in physical units.
+    pub struct AutoWah {
+        f32 => [base_hz, depth, sensitivity, attack_ms, release_ms, resonance, level_db, mix];
+        Rate => [rate];
+        AutoWahMode => [mode];
+        bool => [invert];
+    }
+}
+
+/// LFO waveform shape for [`Tremolo`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TremoloShape {
+    #[default]
+    Sine,
+    Triangle,
+    Saw,
+    Square,
+}
+
+effect_struct! {
+    /// Stereo amplitude tremolo and auto-pan processor in physical units.
+    pub struct Tremolo {
+        TremoloShape => [shape];
+        Rate => [rate];
+        f32 => [depth, stereo_phase_deg, smooth, gain];
+    }
+}
+
+effect_struct! {
+    /// Single band of a [`MultibandComp`] crossover dynamics processor.
+    pub struct MultibandBand {
+        f32 => [threshold_db, ratio, knee_db, attack_ms, release_ms, makeup_db, gain_db];
+        bool => [bypass, solo];
+    }
+}
+
+effect_struct! {
+    /// Three-band phase-aligned crossover dynamics processor in physical units.
+    pub struct MultibandComp {
+        f32 => [low_hz, high_hz, output_db, mix];
+        [MultibandBand; 3] => [bands];
+        Option<f32> => [sidechain_hz];
+        Option<u16> => [sidechain_bus];
+    }
+}
+
+/// Reverb tank character for [`ReverbDelight`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DelightType {
+    #[default]
+    Spring,
+    Plate,
+    Algorithmic,
+}
+
+effect_struct! {
+    /// Combo reverb tank, tone stack, and bias tremolo in physical units.
+    pub struct ReverbDelight {
+        bool => [verb_on, bright, trem_on, mono];
+        DelightType => [verb_type];
+        Rate => [trem_rate];
+        f32 => [verb_volume, volume, bass_db, treble_db, trem_depth, trem_sag];
+    }
+}
+
+effect_struct! {
+    /// 2D surround panner (`offset_x`/`offset_y` or `azimuth`/`distance`) in physical units.
+    pub struct SurroundPanner {
+        f32 => [offset_x, offset_y, distance, azimuth, size, divergence, lfe_db, gain];
+        bool => [polar];
     }
 }

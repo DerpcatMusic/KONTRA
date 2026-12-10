@@ -10,19 +10,16 @@ use std::sync::{Arc, mpsc};
 use kontra_ui_model::{AssetRef, ImageMeta, Orientation};
 
 mod cache;
-mod canvas;
 mod discovery;
 mod face_atlas;
+mod media;
 mod metrics;
 mod outline;
 mod squash;
 pub mod stock;
-mod vector;
-pub use canvas::canvas;
+pub use media::{Font, Image};
 pub use metrics::em_per_height;
-use morf::prelude::{Font, Image};
-pub use morf::scene::Vector;
-pub use squash::{MIN_SQUASH, line_width, squashed};
+pub use squash::{MIN_SQUASH, has_width_axis, line_width};
 
 /// Reads a library-relative path; `None` when there is no such file.
 pub type Read = dyn Fn(&str) -> Option<Vec<u8>> + Send;
@@ -33,6 +30,7 @@ struct Job {
     path: String,
     meta: ImageMeta,
     scale: f32,
+    target_size: Option<(u32, u32)>,
     font: bool,
     whole: Option<Whole>,
 }
@@ -40,13 +38,18 @@ struct Job {
 #[derive(Clone, Copy)]
 enum Whole {
     Outline,
-    Vector,
 }
 
 enum Done {
-    Image(AssetRef, u32, f32, bool, Option<Arc<Image>>),
+    Image(
+        AssetRef,
+        u32,
+        f32,
+        Option<(u32, u32)>,
+        bool,
+        Option<Arc<Image>>,
+    ),
     Outline(AssetRef, Option<Font>),
-    Vector(AssetRef, Option<Arc<Vector>>),
 }
 
 /// A picture font's 256 glyphs, in Windows-1252 order.
@@ -54,6 +57,7 @@ pub type Glyphs = Arc<[Arc<Image>]>;
 
 static ARRIVED: AtomicBool = AtomicBool::new(false);
 static DECODES: AtomicUsize = AtomicUsize::new(0);
+static PNG_DECODES: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether a picture arrived since the last call.
 pub fn arrived() -> bool {
@@ -66,20 +70,32 @@ pub fn decodes() -> usize {
     DECODES.load(Ordering::Relaxed)
 }
 
+/// How many full PNG decode passes ran in this process (excludes cached strip slices).
+#[must_use]
+pub fn png_decodes() -> usize {
+    PNG_DECODES.load(Ordering::Relaxed)
+}
+
 /// Process-wide content-keyed decode cache so reopened faces reuse pixels/textures.
 mod shared {
     use std::collections::HashMap;
     use std::hash::{Hash, Hasher};
     use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-    use super::{DECODES, Font, Image, Ordering, Vector, Whole};
+    use super::{DECODES, Font, Image, Ordering, Whole};
 
     const BUDGET: usize = 256 << 20;
+    const SHEET_BUDGET: usize = 64 << 20;
 
     #[derive(Clone)]
     pub(super) enum Parsed {
         Outline(Option<Font>),
-        Vector(Option<Arc<Vector>>),
+    }
+
+    pub(super) struct RawSheet {
+        pub(super) width: usize,
+        pub(super) height: usize,
+        pub(super) rgba: Arc<[u8]>,
     }
 
     #[derive(Default)]
@@ -87,12 +103,53 @@ mod shared {
         images: HashMap<u64, Option<Arc<Image>>>,
         bytes: usize,
         parsed: HashMap<u64, Parsed>,
+        sheets: HashMap<u64, (u64, Arc<RawSheet>)>,
+        sheet_bytes: usize,
+        sheet_clock: u64,
     }
 
     static STORE: LazyLock<Mutex<Store>> = LazyLock::new(Mutex::default);
 
     fn store() -> std::sync::MutexGuard<'static, Store> {
         STORE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn raw_sheet(
+        bytes: &[u8],
+        decode: impl FnOnce() -> Option<RawSheet>,
+    ) -> Option<Arc<RawSheet>> {
+        let mut h = std::hash::DefaultHasher::new();
+        (bytes.len(), bytes).hash(&mut h);
+        let key = h.finish();
+        {
+            let mut s = store();
+            let tick = s.sheet_clock.wrapping_add(1);
+            if let Some((used, hit)) = s.sheets.get_mut(&key) {
+                *used = tick;
+                let hit = Arc::clone(hit);
+                s.sheet_clock = tick;
+                return Some(hit);
+            }
+        }
+        let sheet = Arc::new(decode()?);
+        let mut s = store();
+        let tick = s.sheet_clock.wrapping_add(1);
+        s.sheet_clock = tick;
+        if let Some((used, existing)) = s.sheets.get_mut(&key) {
+            *used = tick;
+            return Some(Arc::clone(existing));
+        }
+        s.sheet_bytes += sheet.rgba.len();
+        s.sheets.insert(key, (tick, Arc::clone(&sheet)));
+        while s.sheet_bytes > SHEET_BUDGET && s.sheets.len() > 1 {
+            let Some((&oldest_key, _)) = s.sheets.iter().min_by_key(|(_, (t, _))| *t) else {
+                break;
+            };
+            if let Some((_, dropped)) = s.sheets.remove(&oldest_key) {
+                s.sheet_bytes = s.sheet_bytes.saturating_sub(dropped.rgba.len());
+            }
+        }
+        Some(sheet)
     }
 
     pub(super) fn image(
@@ -128,21 +185,35 @@ mod shared {
     }
 }
 
-/// The decoded frames of one tree's pictures, by asset and frame.
+type ReadyKey = (AssetRef, u32, u32);
+type SizedKey = (AssetRef, u32, u32, u32, u32);
+type CropKey = (u64, u32, u32, u32, u32);
+
+/// The decoded frames of one tree's pictures, by asset, frame, and device scale.
 pub struct Pictures {
     jobs: mpsc::Sender<Job>,
     done: mpsc::Receiver<(String, Done)>,
     /// The path each asset was last asked for: an asset index the tree
     /// points at another file (a swapped drum) drops what it decoded.
     paths: HashMap<AssetRef, String>,
-    ready: HashMap<(AssetRef, u32), Option<Arc<Image>>>,
-    last: HashMap<AssetRef, Arc<Image>>,
-    /// Brightened copies by source image; the source is held, so its
-    /// address cannot be reused by another picture while the entry lives.
-    boosted: HashMap<(usize, u8), (Arc<Image>, Arc<Image>)>,
+    /// Decoded frames keyed by `(asset, frame, scale_bits)`.
+    ready: HashMap<ReadyKey, Option<Arc<Image>>>,
+    /// Target-size rasterized vector frames (e.g. scaled SVGs) keyed by
+    /// `(asset, frame, scale_bits, target_w, target_h)`.
+    sized: HashMap<SizedKey, Option<Arc<Image>>>,
+    /// Last decoded frame per `(asset, scale_bits)` for single-owner fallback while pending.
+    last: HashMap<(AssetRef, u32), Arc<Image>>,
+    /// Per-widget last decoded frame keyed by `(widget_key, asset, scale_bits)`, preventing
+    /// cross-widget flashing when multiple controls share one strip `AssetRef`.
+    widget_last: HashMap<(u64, AssetRef, u32), Arc<Image>>,
+    /// Brightened copies keyed by `(source_image_id, boost)` (ABA-free monotonic ID).
+    boosted: HashMap<(u64, u8), Arc<Image>>,
+    /// Cropped sub-rectangles keyed by `(source_image_id, x, y, w, h)`.
+    cropped: HashMap<CropKey, Arc<Image>>,
+    /// Rotated copies keyed by `(source_image_id, angle_bits)`.
+    rotated: HashMap<(u64, u64), Arc<Image>>,
     fonts: HashMap<AssetRef, Option<Glyphs>>,
     outlines: HashMap<AssetRef, Option<Font>>,
-    vectors: HashMap<AssetRef, Option<Arc<Vector>>>,
     pending: usize,
     scale: f32,
 }
@@ -201,11 +272,14 @@ impl Pictures {
             done,
             paths: HashMap::new(),
             ready: HashMap::new(),
+            sized: HashMap::new(),
             last: HashMap::new(),
+            widget_last: HashMap::new(),
             boosted: HashMap::new(),
+            cropped: HashMap::new(),
+            rotated: HashMap::new(),
             fonts: HashMap::new(),
             outlines: HashMap::new(),
-            vectors: HashMap::new(),
             pending: 0,
             scale: 1.,
         }
@@ -217,11 +291,12 @@ impl Pictures {
             Some(p) if p == path => {}
             had => {
                 if had.is_some() {
-                    self.ready.retain(|(a, _), _| *a != asset);
-                    self.last.remove(&asset);
+                    self.ready.retain(|(a, _, _), _| *a != asset);
+                    self.sized.retain(|(a, _, _, _, _), _| *a != asset);
+                    self.last.retain(|(a, _), _| *a != asset);
+                    self.widget_last.retain(|(_, a, _), _| *a != asset);
                     self.fonts.remove(&asset);
                     self.outlines.remove(&asset);
-                    self.vectors.remove(&asset);
                 }
                 self.paths.insert(asset, path.to_owned());
             }
@@ -243,33 +318,135 @@ impl Pictures {
         n: usize,
         scale: f64,
     ) -> Option<Arc<Image>> {
+        self.frame_at_size(asset, path, meta, n, scale, None)
+    }
+
+    /// Frame `n` of `asset` at `path`, optionally rasterizing vector formats
+    /// (such as `.svg`) directly at `target_size` device pixels `(w, h)`.
+    pub fn frame_at_size(
+        &mut self,
+        asset: AssetRef,
+        path: &str,
+        meta: ImageMeta,
+        n: usize,
+        scale: f64,
+        target_size: Option<(u32, u32)>,
+    ) -> Option<Arc<Image>> {
+        self.frame_at_size_for(None, asset, path, meta, n, scale, target_size)
+    }
+
+    /// Like [`Self::frame_at_size`], isolating the pending-frame fallback to `widget_key`
+    /// so widgets sharing one strip `AssetRef` never flash each other's frames.
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame_at_size_for(
+        &mut self,
+        widget_key: Option<u64>,
+        asset: AssetRef,
+        path: &str,
+        meta: ImageMeta,
+        n: usize,
+        scale: f64,
+        target_size: Option<(u32, u32)>,
+    ) -> Option<Arc<Image>> {
         self.bind(asset, path);
         let scale = quarter(scale);
-        if scale != self.scale {
-            self.ready.clear();
-            self.boosted.clear();
-            self.scale = scale;
-        }
+        let sb = scale.to_bits();
+        self.scale = scale;
         let n = u32::try_from(n)
             .unwrap_or(u32::MAX)
             .min(meta.frames.saturating_sub(1));
-        match self.ready.get(&(asset, n)) {
-            Some(Some(image)) => return Some(image.clone()),
+        if let Some((tw, th)) = target_size {
+            let (tw, th) = (tw.max(1), th.max(1));
+            match self.sized.get(&(asset, n, sb, tw, th)) {
+                Some(Some(image)) => {
+                    let hit = Arc::clone(image);
+                    self.remember_widget(widget_key, asset, sb, &hit);
+                    return Some(hit);
+                }
+                Some(None) => {}
+                None => {
+                    if self.sized.len() >= 512 {
+                        self.sized.retain(|(_, _, s, _, _), _| *s == sb);
+                        if self.sized.len() >= 512 {
+                            self.sized.clear();
+                        }
+                    }
+                    self.sized.insert((asset, n, sb, tw, th), None);
+                    self.enqueue(Job {
+                        asset,
+                        frame: n,
+                        path: path.to_owned(),
+                        meta,
+                        scale,
+                        target_size: Some((tw, th)),
+                        font: false,
+                        whole: None,
+                    });
+                }
+            }
+            if let Some(hit) = self.ready.get(&(asset, n, sb)).and_then(Option::as_ref) {
+                return Some(Arc::clone(hit));
+            }
+            return self.pending_fallback(widget_key, asset, sb);
+        }
+        match self.ready.get(&(asset, n, sb)) {
+            Some(Some(image)) => {
+                let hit = Arc::clone(image);
+                self.remember_widget(widget_key, asset, sb, &hit);
+                return Some(hit);
+            }
             Some(None) => {}
             None => {
-                self.ready.insert((asset, n), None);
+                if self.ready.len() >= 4096 {
+                    self.ready.retain(|(_, _, s), _| *s == sb);
+                    if self.ready.len() >= 4096 {
+                        self.ready.clear();
+                    }
+                }
+                self.ready.insert((asset, n, sb), None);
                 self.enqueue(Job {
                     asset,
                     frame: n,
                     path: path.to_owned(),
                     meta,
                     scale,
+                    target_size: None,
                     font: false,
                     whole: None,
                 });
             }
         }
-        self.last.get(&asset).cloned()
+        self.pending_fallback(widget_key, asset, sb)
+    }
+
+    fn remember_widget(
+        &mut self,
+        widget_key: Option<u64>,
+        asset: AssetRef,
+        sb: u32,
+        img: &Arc<Image>,
+    ) {
+        if let Some(wk) = widget_key {
+            if self.widget_last.len() >= 2048 {
+                self.widget_last.retain(|(_, _, s), _| *s == sb);
+                if self.widget_last.len() >= 2048 {
+                    self.widget_last.clear();
+                }
+            }
+            self.widget_last.insert((wk, asset, sb), Arc::clone(img));
+        }
+    }
+
+    fn pending_fallback(
+        &self,
+        widget_key: Option<u64>,
+        asset: AssetRef,
+        sb: u32,
+    ) -> Option<Arc<Image>> {
+        match widget_key {
+            Some(wk) => self.widget_last.get(&(wk, asset, sb)).cloned(),
+            None => self.last.get(&(asset, sb)).cloned(),
+        }
     }
 
     /// Takes what the worker finished; `true` when something arrived to redraw.
@@ -278,7 +455,7 @@ impl Pictures {
         while let Ok((path, done)) = self.done.try_recv() {
             self.pending = self.pending.saturating_sub(1);
             let asset = match &done {
-                Done::Image(a, ..) | Done::Outline(a, _) | Done::Vector(a, _) => *a,
+                Done::Image(a, ..) | Done::Outline(a, _) => *a,
             };
             // A decode of the file the asset named before a swap.
             if self.paths.get(&asset).is_some_and(|p| *p != path) {
@@ -289,22 +466,23 @@ impl Pictures {
                     arrived |= font.is_some();
                     self.outlines.insert(asset, font);
                 }
-                Done::Vector(asset, vector) => {
-                    arrived |= vector.is_some();
-                    self.vectors.insert(asset, vector);
-                }
-                Done::Image(asset, _, _, true, image) => {
+                Done::Image(asset, _, _, _, true, image) => {
                     let g = image.as_deref().and_then(glyphs);
                     arrived |= g.is_some();
                     self.fonts.insert(asset, g);
                 }
-                Done::Image(asset, n, scale, false, image) => {
+                Done::Image(asset, n, scale, target_size, false, image) => {
+                    let sb = scale.to_bits();
                     if let Some(image) = &image {
-                        self.last.insert(asset, image.clone());
+                        if target_size.is_none() || !self.last.contains_key(&(asset, sb)) {
+                            self.last.insert((asset, sb), image.clone());
+                        }
                         arrived = true;
                     }
-                    if scale == self.scale {
-                        self.ready.insert((asset, n), image);
+                    if let Some((tw, th)) = target_size {
+                        self.sized.insert((asset, n, sb, tw, th), image);
+                    } else {
+                        self.ready.insert((asset, n, sb), image);
                     }
                 }
             }
@@ -331,6 +509,7 @@ impl Pictures {
             path: path.to_owned(),
             meta: ImageMeta::default(),
             scale: 1.,
+            target_size: None,
             font,
             whole,
         };
@@ -368,32 +547,22 @@ impl Pictures {
         )
     }
 
-    /// The SVG `asset` at `path` as vector paths, parsed on the worker.
-    pub fn vector(&mut self, asset: AssetRef, path: &str) -> Option<Arc<Vector>> {
-        if !path.to_ascii_lowercase().ends_with(".svg") {
-            return None;
-        }
-        self.bind(asset, path);
-        Self::fetch_once(
-            &mut self.vectors,
-            &self.jobs,
-            &mut self.pending,
-            asset,
-            path,
-            false,
-            Some(Whole::Vector),
-        )
-    }
-
     /// Samples the alpha channel (`0..=255`) of decoded `asset` frame `n` at
     /// normalized coordinates `(u, v)` in `0.0..=1.0`, or `None` if not decoded yet.
     #[must_use]
     pub fn alpha_at(&self, asset: AssetRef, frame: u32, u: f64, v: f64) -> Option<u8> {
+        let sb = self.scale.to_bits();
         let img = self
             .ready
-            .get(&(asset, frame))
+            .get(&(asset, frame, sb))
             .and_then(Option::as_ref)
-            .or_else(|| self.last.get(&asset))?;
+            .or_else(|| {
+                self.ready
+                    .iter()
+                    .find(|((a, f, _), img)| *a == asset && *f == frame && img.is_some())
+                    .and_then(|(_, img)| img.as_ref())
+            })
+            .or_else(|| self.last.get(&(asset, sb)))?;
         image_alpha_at(img, u, v)
     }
 
@@ -403,10 +572,8 @@ impl Pictures {
         if boost == 0 {
             return Arc::clone(img);
         }
-        let key = (Arc::as_ptr(img) as usize, boost);
-        if let Some((source, hit)) = self.boosted.get(&key)
-            && Arc::ptr_eq(source, img)
-        {
+        let key = (img.id(), boost);
+        if let Some(hit) = self.boosted.get(&key) {
             return Arc::clone(hit);
         }
         let mut rgba = img.rgba.to_vec();
@@ -424,11 +591,52 @@ impl Pictures {
         if self.boosted.len() >= 128 {
             self.boosted.clear();
         }
-        self.boosted
-            .insert(key, (Arc::clone(img), Arc::clone(&out)));
+        self.boosted.insert(key, Arc::clone(&out));
         out
     }
 
+    /// Returns a cached sub-rectangle of `img`, preserving a stable MORF image ID.
+    pub fn cropped(
+        &mut self,
+        img: &Arc<Image>,
+        (x, y): (u32, u32),
+        (w, h): (u32, u32),
+    ) -> Option<Arc<Image>> {
+        if x == 0 && y == 0 && w == img.width && h == img.height {
+            return Some(Arc::clone(img));
+        }
+        let key = (img.id(), x, y, w, h);
+        if let Some(hit) = self.cropped.get(&key) {
+            return Some(Arc::clone(hit));
+        }
+        let out = crop(img, (x, y), (w, h))?;
+        if self.cropped.len() >= 1024 {
+            self.cropped.clear();
+        }
+        self.cropped.insert(key, Arc::clone(&out));
+        Some(out)
+    }
+
+    /// Returns a cached clockwise-rotated copy of `img`, preserving a stable MORF image ID.
+    pub fn rotated(&mut self, img: &Arc<Image>, degrees: f64) -> Option<Arc<Image>> {
+        if !degrees.is_finite() {
+            return Some(Arc::clone(img));
+        }
+        let norm = degrees.rem_euclid(360.0);
+        if norm <= 1e-4 || (360.0 - norm) <= 1e-4 {
+            return Some(Arc::clone(img));
+        }
+        let key = (img.id(), norm.to_bits());
+        if let Some(hit) = self.rotated.get(&key) {
+            return Some(Arc::clone(hit));
+        }
+        let out = rotate(img, norm)?;
+        if self.rotated.len() >= 256 {
+            self.rotated.clear();
+        }
+        self.rotated.insert(key, Arc::clone(&out));
+        Some(out)
+    }
     #[must_use]
     pub fn pending(&self) -> usize {
         self.pending
@@ -440,6 +648,7 @@ impl Pictures {
         let mut seen = std::collections::HashSet::new();
         self.ready
             .values()
+            .chain(self.sized.values())
             .flatten()
             .filter(|i| seen.insert(Arc::as_ptr(i)))
             .map(|i| i.rgba.len())
@@ -461,18 +670,6 @@ fn run_job(job: Job, read: &Read, look: fn(&Image) -> Option<Image>) -> Done {
                         shared::Parsed::Outline(Font::new(b.clone()).ok())
                     }) {
                         shared::Parsed::Outline(f) => f,
-                        shared::Parsed::Vector(_) => None,
-                    }
-                }),
-            ),
-            Whole::Vector => Done::Vector(
-                job.asset,
-                bytes.and_then(|b| {
-                    match shared::parsed(&b, whole, || {
-                        shared::Parsed::Vector(vector::vector(&b).map(Arc::new))
-                    }) {
-                        shared::Parsed::Vector(v) => v,
-                        shared::Parsed::Outline(_) => None,
                     }
                 }),
             ),
@@ -499,18 +696,32 @@ fn run_job(job: Job, read: &Read, look: fn(&Image) -> Option<Image>) -> Done {
             let mut h = std::hash::DefaultHasher::new();
             bytes.hash(&mut h);
             let axis = job.meta.axis == Orientation::Vertical;
-            (job.frame, job.meta.frames, axis, job.font).hash(&mut h);
+            (job.frame, job.meta.frames, axis, job.meta.alpha, job.font).hash(&mut h);
             if !job.font {
-                (job.scale.to_bits(), density.to_bits(), look as usize).hash(&mut h);
+                (
+                    job.scale.to_bits(),
+                    job.target_size,
+                    density.to_bits(),
+                    look as usize,
+                )
+                    .hash(&mut h);
             }
             shared::image(h.finish(), || {
                 let want = if job.font { 1. } else { job.scale / density };
-                let (image, got) = decode(&bytes, job.meta, job.frame, want)?;
+                let (image, got) =
+                    decode_sized(&bytes, job.meta, job.frame, want, job.target_size)?;
                 finish((image, got * density))
             })
         })
     };
-    Done::Image(job.asset, job.frame, job.scale, job.font, image)
+    Done::Image(
+        job.asset,
+        job.frame,
+        job.scale,
+        job.target_size,
+        job.font,
+        image,
+    )
 }
 
 impl std::fmt::Debug for Pictures {
@@ -577,17 +788,163 @@ fn expand_rgb(px: &[u8]) -> impl Iterator<Item = u8> + '_ {
         .flat_map(|&[r, g, b]| [r, g, b, 255])
 }
 
-/// Decodes frame `n` of a PNG strip (or JPEG/WebP/SVG) as RGBA8 plus pixel density.
+/// Forces every pixel's alpha byte to 255 when a sidecar declares `Has Alpha Channel: no`.
+fn apply_alpha_policy(mut img: Image, alpha: bool) -> Image {
+    if !alpha {
+        let mut rgba = img.rgba.to_vec();
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        if let Some(opaque) = Image::rgba(img.width, img.height, rgba) {
+            img = opaque;
+        }
+    }
+    img
+}
+
+/// Decodes frame `n` of a PNG/TGA strip (or JPEG/WebP/SVG) as RGBA8 plus pixel density.
 fn decode(bytes: &[u8], meta: ImageMeta, n: u32, scale: f32) -> Option<(Image, f32)> {
+    decode_sized(bytes, meta, n, scale, None)
+}
+
+/// Like [`decode`], rasterizing SVG payloads directly at `target_size` pixels when requested.
+fn decode_sized(
+    bytes: &[u8],
+    meta: ImageMeta,
+    n: u32,
+    scale: f32,
+    target_size: Option<(u32, u32)>,
+) -> Option<(Image, f32)> {
+    let (img, density) = decode_raw(bytes, meta, n, scale, target_size)?;
+    Some((apply_alpha_policy(img, meta.alpha), density))
+}
+
+/// Slices frame `n` out of a decoded RGBA8 sheet according to `meta.frames` and `meta.axis`.
+fn slice_frame(img: Image, meta: ImageMeta, n: u32) -> Option<Image> {
+    let frames = meta.frames.max(1) as usize;
+    if frames == 1 {
+        return Some(img);
+    }
+    let (w, h, n) = (img.width as usize, img.height as usize, n as usize);
+    let [fx, fy, fw, fh] = match meta.axis {
+        Orientation::Vertical => [0, n * (h / frames), w, h / frames],
+        Orientation::Horizontal => [n * (w / frames), 0, w / frames, h],
+    };
+    if fw == 0 || fh == 0 || fx + fw > w || fy + fh > h {
+        return None;
+    }
+    let stride = w * 4;
+    let mut out = Vec::with_capacity(fw * fh * 4);
+    for row in fy..fy + fh {
+        let at = row * stride + fx * 4;
+        out.extend_from_slice(img.rgba.get(at..at + fw * 4)?);
+    }
+    Image::rgba(fw as u32, fh as u32, out)
+}
+
+fn slice_raw_sheet(sheet: &shared::RawSheet, meta: ImageMeta, n: u32) -> Option<Image> {
+    let frames = meta.frames.max(1) as usize;
+    let (w, h, n) = (sheet.width, sheet.height, n as usize);
+    let [fx, fy, fw, fh] = match meta.axis {
+        Orientation::Vertical => [0, n * (h / frames), w, h / frames],
+        Orientation::Horizontal => [n * (w / frames), 0, w / frames, h],
+    };
+    if fw == 0 || fh == 0 || fx + fw > w || fy + fh > h {
+        return None;
+    }
+    let stride = w * 4;
+    let mut out = Vec::with_capacity(fw * fh * 4);
+    for row in fy..fy + fh {
+        let at = row * stride + fx * 4;
+        out.extend_from_slice(sheet.rgba.get(at..at + fw * 4)?);
+    }
+    Image::rgba(fw as u32, fh as u32, out)
+}
+
+fn decode_png_full_rgba(bytes: &[u8]) -> Option<shared::RawSheet> {
+    let mut decoder =
+        png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits { bytes: LIMIT });
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let (w, h) = (reader.info().width as usize, reader.info().height as usize);
+    if w == 0 || h == 0 || w.checked_mul(h)?.checked_mul(4)? > LIMIT {
+        return None;
+    }
+    let channels = match reader.output_color_type().0 {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Grayscale => 1,
+        png::ColorType::Indexed => return None,
+    };
+    PNG_DECODES.fetch_add(1, Ordering::Relaxed);
+    let mut raw = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut raw).ok()?;
+    let raw = raw.get(..info.buffer_size())?;
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for row in raw.chunks_exact(w * channels).take(h) {
+        match channels {
+            4 => rgba.extend_from_slice(row),
+            3 => rgba.extend(expand_rgb(row)),
+            2 => rgba.extend(
+                row.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .flat_map(|&[l, a]| [l, l, l, a]),
+            ),
+            _ => rgba.extend(row.iter().flat_map(|&l| [l, l, l, 255])),
+        }
+    }
+    Some(shared::RawSheet {
+        width: w,
+        height: h,
+        rgba: Arc::from(rgba),
+    })
+}
+
+fn decode_raw(
+    bytes: &[u8],
+    meta: ImageMeta,
+    n: u32,
+    scale: f32,
+    target_size: Option<(u32, u32)>,
+) -> Option<(Image, f32)> {
     if bytes.starts_with(&[0xff, 0xd8]) {
-        return jpeg(bytes).map(|i| (i, 1.));
+        return jpeg(bytes)
+            .and_then(|i| slice_frame(i, meta, n))
+            .map(|i| (i, 1.));
     }
     if bytes.get(..4) == Some(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        return webp(bytes).map(|i| (i, 1.));
+        return webp(bytes)
+            .and_then(|i| slice_frame(i, meta, n))
+            .map(|i| (i, 1.));
     }
     let head = bytes.get(..bytes.len().min(256)).unwrap_or_default();
     if head.windows(4).any(|w| w == b"<svg") {
-        return svg(bytes, scale).map(|i| (i, scale));
+        let frames = meta.frames.max(1);
+        let rastered = match target_size {
+            Some((tw, th)) => {
+                let (rw, rh) = match meta.axis {
+                    Orientation::Vertical => (tw, th.saturating_mul(frames)),
+                    Orientation::Horizontal => (tw.saturating_mul(frames), th),
+                };
+                svg_at_size(bytes, rw, rh)
+            }
+            None => svg(bytes, scale),
+        };
+        return rastered
+            .and_then(|i| slice_frame(i, meta, n))
+            .map(|i| (i, scale));
+    }
+    if bytes.get(..8) != Some(b"\x89PNG\r\n\x1a\n") {
+        return tga(bytes, meta, n).map(|i| (i, 1.));
+    }
+    // For multi-frame PNG strips, decode the raw full sheet once into the shared
+    // cache so every frame slices in O(frame) instead of re-inflating from row 0.
+    if meta.frames > 1
+        && let Some(sheet) = shared::raw_sheet(bytes, || decode_png_full_rgba(bytes))
+    {
+        return slice_raw_sheet(&sheet, meta, n).map(|i| (i, 1.));
     }
     let mut decoder =
         png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits { bytes: LIMIT });
@@ -609,6 +966,7 @@ fn decode(bytes: &[u8], meta: ImageMeta, n: u32, scale: f32) -> Option<(Image, f
     if fw == 0 || fh == 0 || x + fw > w || y + fh > h {
         return None;
     }
+    PNG_DECODES.fetch_add(1, Ordering::Relaxed);
     let mut out = Vec::with_capacity(fw * fh * 4);
     let mut take = |row: &[u8]| -> Option<()> {
         let px = row.get(x * channels..(x + fw) * channels)?;
@@ -642,9 +1000,176 @@ fn decode(bytes: &[u8], meta: ImageMeta, n: u32, scale: f32) -> Option<(Image, f
     Image::rgba(fw as u32, fh as u32, out).map(|i| (i, 1.))
 }
 
+/// Decodes an uncompressed (type 1/2/3) or RLE (type 9/10/11) 8/16/24/32-bit Targa (`.tga`)
+/// sprite or bitmap font, slicing frame `n` according to `meta`.
+fn tga(bytes: &[u8], meta: ImageMeta, n: u32) -> Option<Image> {
+    let hdr: [u8; 18] = bytes.get(..18)?.try_into().ok()?;
+    let id_len = usize::from(hdr[0]);
+    let color_map_type = hdr[1];
+    let image_type = hdr[2];
+    let color_map_origin = usize::from(u16::from_le_bytes([hdr[3], hdr[4]]));
+    let color_map_len = usize::from(u16::from_le_bytes([hdr[5], hdr[6]]));
+    let color_map_depth = usize::from(hdr[7]);
+    let w = usize::from(u16::from_le_bytes([hdr[12], hdr[13]]));
+    let h = usize::from(u16::from_le_bytes([hdr[14], hdr[15]]));
+    let bpp = hdr[16];
+    let descriptor = hdr[17];
+
+    if color_map_type > 1 || w == 0 || h == 0 {
+        return None;
+    }
+    let is_rle = match image_type {
+        1..=3 => false,
+        9..=11 => true,
+        _ => return None,
+    };
+    let is_indexed = matches!(image_type, 1 | 9);
+    let is_gray = matches!(image_type, 3 | 11);
+    let bytes_per_pixel: usize = match (is_indexed, is_gray, bpp) {
+        (true, false, 8) => 1,
+        (true, false, 16) => 2,
+        (false, true, 8) => 1,
+        (false, false, 16) => 2,
+        (false, false, 24) => 3,
+        (false, false, 32) => 4,
+        _ => return None,
+    };
+    let total_pixels = w.checked_mul(h)?;
+    if total_pixels.checked_mul(4)? > LIMIT {
+        return None;
+    }
+    let cmap_entry_bytes = color_map_depth.div_ceil(8);
+    let color_map_bytes = if color_map_type == 1 {
+        color_map_len.checked_mul(cmap_entry_bytes)?
+    } else {
+        0
+    };
+    let cmap_start = 18usize.checked_add(id_len)?;
+    let data_start = cmap_start.checked_add(color_map_bytes)?;
+    let cmap = bytes.get(cmap_start..data_start)?;
+    let data = bytes.get(data_start..)?;
+
+    let decode_rgb16 = |lo: u8, hi: u8| -> [u8; 4] {
+        let v = u16::from_le_bytes([lo, hi]);
+        let r = (((v >> 10) & 0x1f) * 255 / 31) as u8;
+        let g = (((v >> 5) & 0x1f) * 255 / 31) as u8;
+        let b = ((v & 0x1f) * 255 / 31) as u8;
+        let a = if (descriptor & 0x0f) == 0 || (v & 0x8000) != 0 {
+            255
+        } else {
+            0
+        };
+        [r, g, b, a]
+    };
+
+    let decode_px = |raw: &[u8]| -> [u8; 4] {
+        if is_indexed {
+            let idx = match *raw {
+                [i] => usize::from(i),
+                [lo, hi] => usize::from(u16::from_le_bytes([lo, hi])),
+                _ => return [0, 0, 0, 255],
+            };
+            let Some(rel) = idx.checked_sub(color_map_origin) else {
+                return [0, 0, 0, 255];
+            };
+            let Some(entry) = cmap.get(rel * cmap_entry_bytes..(rel + 1) * cmap_entry_bytes) else {
+                return [0, 0, 0, 255];
+            };
+            return match *entry {
+                [lo, hi] => decode_rgb16(lo, hi),
+                [b, g, r] => [r, g, b, 255],
+                [b, g, r, a] => [r, g, b, a],
+                _ => [0, 0, 0, 255],
+            };
+        }
+        match *raw {
+            [l] => [l, l, l, 255],
+            [lo, hi] => decode_rgb16(lo, hi),
+            [b, g, r] => [r, g, b, 255],
+            [b, g, r, a] => [r, g, b, a],
+            _ => [0, 0, 0, 255],
+        }
+    };
+
+    let mut pixels = vec![0u8; total_pixels * 4];
+    if !is_rle {
+        let need = total_pixels.checked_mul(bytes_per_pixel)?;
+        let src = data.get(..need)?;
+        for (dst, chunk) in pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src.chunks_exact(bytes_per_pixel))
+        {
+            dst.copy_from_slice(&decode_px(chunk));
+        }
+    } else {
+        let mut src_pos = 0usize;
+        let mut dst_px = 0usize;
+        while dst_px < total_pixels {
+            let header = *data.get(src_pos)?;
+            src_pos += 1;
+            let count = usize::from(header & 0x7f) + 1;
+            if dst_px + count > total_pixels {
+                return None;
+            }
+            if (header & 0x80) != 0 {
+                let raw = data.get(src_pos..src_pos + bytes_per_pixel)?;
+                src_pos += bytes_per_pixel;
+                let px = decode_px(raw);
+                for i in 0..count {
+                    let off = (dst_px + i) * 4;
+                    pixels.get_mut(off..off + 4)?.copy_from_slice(&px);
+                }
+            } else {
+                let raw_len = count.checked_mul(bytes_per_pixel)?;
+                let raw = data.get(src_pos..src_pos + raw_len)?;
+                src_pos += raw_len;
+                for (i, chunk) in raw.chunks_exact(bytes_per_pixel).enumerate() {
+                    let off = (dst_px + i) * 4;
+                    pixels
+                        .get_mut(off..off + 4)?
+                        .copy_from_slice(&decode_px(chunk));
+                }
+            }
+            dst_px += count;
+        }
+    }
+
+    let top_origin = (descriptor & 0x20) != 0;
+    let right_origin = (descriptor & 0x10) != 0;
+    let (frames, n) = (meta.frames.max(1) as usize, n as usize);
+    let [fx, fy, fw, fh] = match meta.axis {
+        Orientation::Vertical => [0, n * (h / frames), w, h / frames],
+        Orientation::Horizontal => [n * (w / frames), 0, w / frames, h],
+    };
+    if fw == 0 || fh == 0 || fx + fw > w || fy + fh > h {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(fw * fh * 4);
+    for row in 0..fh {
+        let dy = fy + row;
+        let sy = if top_origin { dy } else { h - 1 - dy };
+        for col in 0..fw {
+            let dx = fx + col;
+            let sx = if right_origin { w - 1 - dx } else { dx };
+            let off = (sy * w + sx) * 4;
+            out.extend_from_slice(pixels.get(off..off + 4)?);
+        }
+    }
+    Image::rgba(fw as u32, fh as u32, out)
+}
+
 fn doubled(path: &str) -> Option<String> {
     let (stem, ext) = path.rsplit_once('.')?;
     (!stem.ends_with("@2x") && !ext.contains('/')).then(|| format!("{stem}@2x.{ext}"))
+}
+
+/// Quarter-stepped device scale used when decoding and caching raster frames.
+#[must_use]
+pub fn quantized_scale(scale: f64) -> f32 {
+    quarter(scale)
 }
 
 fn quarter(scale: f64) -> f32 {
@@ -692,6 +1217,100 @@ pub fn crop(img: &Image, (x, y): (u32, u32), (w, h): (u32, u32)) -> Option<Arc<I
         rgba.extend_from_slice(img.rgba.get(at..at + w as usize * 4)?);
     }
     Image::rgba(w, h, rgba).map(Arc::new)
+}
+
+/// Rotates `img` clockwise by `degrees` around its center into the unclipped
+/// rotated bounding box using premultiplied-alpha bilinear sampling.
+#[must_use]
+pub fn rotate(img: &Image, degrees: f64) -> Option<Arc<Image>> {
+    if img.width == 0 || img.height == 0 {
+        return None;
+    }
+    if !degrees.is_finite() {
+        return Image::rgba(img.width, img.height, img.rgba.to_vec()).map(Arc::new);
+    }
+    let norm = degrees.rem_euclid(360.0);
+    if norm <= 1e-4 || (360.0 - norm) <= 1e-4 {
+        return Image::rgba(img.width, img.height, img.rgba.to_vec()).map(Arc::new);
+    }
+    let (sw, sh) = (img.width as usize, img.height as usize);
+    let (sin_raw, cos_raw) = norm.to_radians().sin_cos();
+    let snap = |v: f64| if v.abs() < 1e-12 { 0.0 } else { v };
+    let (sin_a, cos_a) = (snap(sin_raw), snap(cos_raw));
+    let out_w = ((sw as f64 * cos_a.abs() + sh as f64 * sin_a.abs()) - 1e-9)
+        .ceil()
+        .max(1.0) as u32;
+    let out_h = ((sw as f64 * sin_a.abs() + sh as f64 * cos_a.abs()) - 1e-9)
+        .ceil()
+        .max(1.0) as u32;
+    if (out_w as usize)
+        .saturating_mul(out_h as usize)
+        .saturating_mul(4)
+        > LIMIT
+    {
+        return None;
+    }
+    let (ow, oh) = (out_w as usize, out_h as usize);
+    let (scx, scy) = ((sw as f64 - 1.0) * 0.5, (sh as f64 - 1.0) * 0.5);
+    let (dcx, dcy) = ((ow as f64 - 1.0) * 0.5, (oh as f64 - 1.0) * 0.5);
+    // Sample premultiplied RGBA in [0.0, 1.0] so transparent edges never bleed dark RGB.
+    let sample = |ix: isize, iy: isize| -> [f64; 4] {
+        let (Ok(ux), Ok(uy)) = (usize::try_from(ix), usize::try_from(iy)) else {
+            return [0.0; 4];
+        };
+        if ux >= sw || uy >= sh {
+            return [0.0; 4];
+        }
+        let off = (uy * sw + ux) * 4;
+        match img.rgba.get(off..off + 4) {
+            Some(&[r, g, b, a]) => {
+                let af = f64::from(a) / 255.0;
+                [
+                    (f64::from(r) / 255.0) * af,
+                    (f64::from(g) / 255.0) * af,
+                    (f64::from(b) / 255.0) * af,
+                    af,
+                ]
+            }
+            _ => [0.0; 4],
+        }
+    };
+    let mut out = Vec::with_capacity(ow * oh * 4);
+    for y in 0..oh {
+        let dy = y as f64 - dcy;
+        for x in 0..ow {
+            let dx = x as f64 - dcx;
+            // Inverse of clockwise y-down rotation (dx', dy') = (dx*cos - dy*sin, dx*sin + dy*cos).
+            let sx = dx * cos_a + dy * sin_a + scx;
+            let sy = -dx * sin_a + dy * cos_a + scy;
+            let x0 = sx.floor() as isize;
+            let y0 = sy.floor() as isize;
+            let fx = sx - x0 as f64;
+            let fy = sy - y0 as f64;
+            let [r00, g00, b00, a00] = sample(x0, y0);
+            let [r10, g10, b10, a10] = sample(x0 + 1, y0);
+            let [r01, g01, b01, a01] = sample(x0, y0 + 1);
+            let [r11, g11, b11, a11] = sample(x0 + 1, y0 + 1);
+            let interp = |c00: f64, c10: f64, c01: f64, c11: f64| {
+                let top = c00 + (c10 - c00) * fx;
+                let bot = c01 + (c11 - c01) * fx;
+                top + (bot - top) * fy
+            };
+            let pr = interp(r00, r10, r01, r11);
+            let pg = interp(g00, g10, g01, g11);
+            let pb = interp(b00, b10, b01, b11);
+            let a = interp(a00, a10, a01, a11).clamp(0.0, 1.0);
+            if a > 1e-6 {
+                out.push(((pr / a).clamp(0.0, 1.0) * 255.0).round() as u8);
+                out.push(((pg / a).clamp(0.0, 1.0) * 255.0).round() as u8);
+                out.push(((pb / a).clamp(0.0, 1.0) * 255.0).round() as u8);
+                out.push((a * 255.0).round() as u8);
+            } else {
+                out.extend_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+    }
+    Image::rgba(out_w, out_h, out).map(Arc::new)
 }
 
 /// Resamples `img` to `w` × `h` via premultiplied Catmull-Rom.
@@ -845,6 +1464,36 @@ fn svg(bytes: &[u8], scale: f32) -> Option<Image> {
     resvg::render(
         &tree,
         tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let px: Vec<u8> = pixmap
+        .pixels()
+        .iter()
+        .flat_map(|p| {
+            let c = p.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        })
+        .collect();
+    Image::rgba(pixmap.width(), pixmap.height(), px)
+}
+
+fn svg_at_size(bytes: &[u8], w: u32, h: u32) -> Option<Image> {
+    use resvg::{tiny_skia, usvg};
+    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default()).ok()?;
+    let size = tree.size();
+    if size.width() <= 0.0 || size.height() <= 0.0 {
+        return None;
+    }
+    let (w, h) = (w.max(1), h.max(1));
+    if (w as usize).saturating_mul(h as usize).saturating_mul(4) > LIMIT {
+        return None;
+    }
+    let sx = w as f32 / size.width();
+    let sy = h as f32 / size.height();
+    let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(sx, sy),
         &mut pixmap.as_mut(),
     );
     let px: Vec<u8> = pixmap
@@ -1122,5 +1771,320 @@ mod tests {
             small.map(|i| i.rgba.to_vec()),
             Some([90u8, 90, 90, 255].repeat(4))
         );
+    }
+
+    #[test]
+    fn cropped_and_rotated_hit_cache_with_stable_morf_image_identity() {
+        let mut pictures = Pictures::new(Box::new(|_| None));
+        let img = Arc::new(
+            Image::rgba(64, 64, [42u8, 84, 126, 255].repeat(64 * 64)).expect("valid image"),
+        );
+
+        // Full-rect crop & zero-degree rotate fast-path return the source Arc.
+        let full = pictures.cropped(&img, (0, 0), (64, 64)).expect("full crop");
+        assert!(Arc::ptr_eq(&full, &img));
+        let zero = pictures.rotated(&img, 0.0).expect("zero rotate");
+        assert!(Arc::ptr_eq(&zero, &img));
+
+        // Sub-rect crop caches both Arc<Image> and underlying morf::Image Texels::id.
+        let c1 = pictures.cropped(&img, (0, 16), (64, 48)).expect("crop 1");
+        let c2 = pictures.cropped(&img, (0, 16), (64, 48)).expect("crop 2");
+        assert!(Arc::ptr_eq(&c1, &c2), "cropped() must hit cache");
+        assert_eq!(c1.morf(), c2.morf(), "morf::Image handle must be stable");
+        let c1_id = c1.morf().texels().id();
+        let c2_id = c2.morf().texels().id();
+        assert_eq!(c1_id, c2_id, "Texels::id must not churn across frames");
+
+        // Rotate caches both Arc<Image> and underlying morf::Image Texels::id.
+        let r1 = pictures.rotated(&img, 30.0).expect("rotate 1");
+        let r2 = pictures.rotated(&img, 30.0).expect("rotate 2");
+        assert!(Arc::ptr_eq(&r1, &r2), "rotated() must hit cache");
+        assert_eq!(r1.morf(), r2.morf(), "morf::Image handle must be stable");
+        let r1_id = r1.morf().texels().id();
+        let r2_id = r2.morf().texels().id();
+        assert_eq!(r1_id, r2_id, "Texels::id must not churn across frames");
+    }
+
+    #[test]
+    fn rotate_expands_bounds_without_clipping_or_dark_alpha_fringe() {
+        // 2x12 pure white needle (matching Conflux's knob_indicator.svg).
+        let needle = Arc::new(
+            Image::rgba(2, 12, [255u8, 255, 255, 255].repeat(2 * 12)).expect("valid needle"),
+        );
+
+        // 90° clockwise rotation must expand to exact 12x2 (never clipped to 2x12).
+        let r90 = rotate(&needle, 90.0).expect("rotate 90");
+        assert_eq!((r90.width, r90.height), (12, 2));
+        assert!(
+            r90.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&p| p == [255, 255, 255, 255]),
+            "90° rotated opaque white needle must stay solid white across all 12x2 pixels"
+        );
+
+        // 45° diagonal rotation must expand to 10x10 and keep pure white RGB on all antialiased edges.
+        let r45 = rotate(&needle, 45.0).expect("rotate 45");
+        assert_eq!((r45.width, r45.height), (10, 10));
+        let non_clear: Vec<[u8; 4]> = r45
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .filter(|p| p[3] > 0)
+            .collect();
+        assert!(
+            non_clear.len() >= 18,
+            "45° rotated 2x12 needle should span the diagonal unclipped (got {} lit px)",
+            non_clear.len()
+        );
+        assert!(
+            non_clear.iter().all(|p| p[..3] == [255, 255, 255]),
+            "premultiplied rotation must not introduce dark RGB fringes on transparent edges: {non_clear:?}"
+        );
+
+        // Equivalent mod-360 angles share the same cache slot; 360° returns the source Arc.
+        let mut pictures = Pictures::new(Box::new(|_| None));
+        let full_turn = pictures.rotated(&needle, 360.0).expect("360 rotate");
+        assert!(Arc::ptr_eq(&full_turn, &needle));
+        let neg90 = pictures.rotated(&needle, -90.0).expect("-90 rotate");
+        let pos270 = pictures.rotated(&needle, 270.0).expect("270 rotate");
+        assert!(Arc::ptr_eq(&neg90, &pos270));
+        assert_eq!((neg90.width, neg90.height), (12, 2));
+    }
+
+    #[test]
+    fn svg_rasters_at_explicit_target_size_and_caches_stably() {
+        let svg_bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"><rect width="4" height="2" fill="#00ff00"/></svg>"##;
+        let (img, got) =
+            decode_sized(svg_bytes, ImageMeta::default(), 0, 1.0, Some((24, 12))).expect("svg");
+        assert_eq!((img.width, img.height, got), (24, 12, 1.0));
+        assert_eq!(img.rgba.get(..4), Some(&[0u8, 255, 0, 255][..]));
+
+        let bytes_owned = svg_bytes.to_vec();
+        let mut pictures = Pictures::new(Box::new(move |p| {
+            (p == "badge.svg").then(|| bytes_owned.clone())
+        }));
+        let wait_sized = |pictures: &mut Pictures, size: (u32, u32)| {
+            for _ in 0..1000 {
+                pictures.poll();
+                if let Some(hit) = pictures.frame_at_size(
+                    AssetRef(0),
+                    "badge.svg",
+                    ImageMeta::default(),
+                    0,
+                    1.0,
+                    Some(size),
+                ) && (hit.width, hit.height) == size
+                {
+                    return hit;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            panic!("timed out waiting for target-size SVG {size:?}");
+        };
+        let a1 = wait_sized(&mut pictures, (24, 12));
+        let a2 = pictures
+            .frame_at_size(
+                AssetRef(0),
+                "badge.svg",
+                ImageMeta::default(),
+                0,
+                1.0,
+                Some((24, 12)),
+            )
+            .expect("cached hit");
+        assert!(Arc::ptr_eq(&a1, &a2), "sized SVG must hit cache");
+        let b1 = wait_sized(&mut pictures, (48, 24));
+        assert_eq!((b1.width, b1.height), (48, 24));
+        assert!(!Arc::ptr_eq(&a1, &b1));
+    }
+
+    fn wait_ready(
+        pictures: &mut Pictures,
+        widget_key: Option<u64>,
+        asset: AssetRef,
+        path: &str,
+        meta: ImageMeta,
+        frame: usize,
+        scale: f64,
+    ) -> Arc<Image> {
+        let _ = pictures.frame_at_size_for(widget_key, asset, path, meta, frame, scale, None);
+        for _ in 0..2000 {
+            pictures.poll();
+            if pictures.pending() == 0
+                && let Some(hit) =
+                    pictures.frame_at_size_for(widget_key, asset, path, meta, frame, scale, None)
+            {
+                return hit;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("timed out waiting for {path} frame {frame} @ {scale}");
+    }
+
+    #[test]
+    fn multi_frame_png_strip_decodes_full_png_once_across_16_frames() {
+        let frames = 128u32;
+        let mut rgba = Vec::with_capacity((4 * frames * 2 * 4) as usize);
+        for f in 0..frames {
+            let color = [((f * 2) & 0xff) as u8, ((f * 5) & 0xff) as u8, 200, 255];
+            for _ in 0..8 {
+                rgba.extend_from_slice(&color);
+            }
+        }
+        let strip = png(4, frames * 2, &rgba);
+        let meta = ImageMeta {
+            frames,
+            axis: Orientation::Vertical,
+            ..ImageMeta::default()
+        };
+        let mut sheet_decodes = 0usize;
+        for f in (0..frames).step_by(8) {
+            let sheet = shared::raw_sheet(&strip, || {
+                sheet_decodes += 1;
+                decode_png_full_rgba(&strip)
+            })
+            .expect("raw sheet");
+            let img = slice_raw_sheet(&sheet, meta, f).expect("sliced frame");
+            assert_eq!((img.width, img.height), (4, 2));
+            assert_eq!(
+                img.rgba.get(..4),
+                Some(&[((f * 2) & 0xff) as u8, ((f * 5) & 0xff) as u8, 200, 255][..])
+            );
+            // Also verify `decode` itself hits the cached sheet and matches pixels.
+            let (via_decode, _) = decode(&strip, meta, f, 1.0).expect("strip frame");
+            assert_eq!(via_decode.rgba, img.rgba);
+        }
+        assert_eq!(
+            sheet_decodes, 1,
+            "16 frames from one 128-frame PNG strip must run exactly 1 full PNG decode"
+        );
+        // Confirm the strip remains cached (closure must not execute again).
+        let _ = shared::raw_sheet(&strip, || panic!("strip must already be cached"));
+    }
+
+    #[test]
+    fn interleaved_scales_preserve_cached_frames_without_wipe() {
+        let img_bytes = png(4, 4, &[10, 120, 220, 255].repeat(16));
+        let mut pictures = Pictures::new(Box::new(move |p| {
+            (p == "knob.png").then(|| img_bytes.clone())
+        }));
+        let meta = ImageMeta::default();
+        let at_1 = wait_ready(&mut pictures, None, AssetRef(0), "knob.png", meta, 0, 1.0);
+        let at_15 = wait_ready(&mut pictures, None, AssetRef(0), "knob.png", meta, 0, 1.5);
+        assert_eq!((at_1.width, at_1.height), (4, 4));
+        assert_eq!((at_15.width, at_15.height), (6, 6));
+        // Asking for 1.0 again must be an immediate cache hit (pending == 0, same Image::id).
+        let hit_1 = pictures
+            .frame(AssetRef(0), "knob.png", meta, 0, 1.0)
+            .expect("1x still cached");
+        assert_eq!(pictures.pending(), 0);
+        assert_eq!(hit_1.id(), at_1.id());
+        let hit_15 = pictures
+            .frame(AssetRef(0), "knob.png", meta, 0, 1.5)
+            .expect("1.5x still cached");
+        assert_eq!(pictures.pending(), 0);
+        assert_eq!(hit_15.id(), at_15.id());
+    }
+
+    #[test]
+    fn shared_asset_widgets_never_flash_each_others_frames() {
+        let mut rgba = Vec::new();
+        rgba.extend_from_slice(&[255, 0, 0, 255]); // frame 0: red
+        rgba.extend_from_slice(&[0, 255, 0, 255]); // frame 1: green
+        let strip = png(1, 2, &rgba);
+        let mut pictures = Pictures::new(Box::new(move |_| Some(strip.clone())));
+        let meta = ImageMeta {
+            frames: 2,
+            ..ImageMeta::default()
+        };
+        // Widget A decodes frame 0 (red).
+        let a0 = wait_ready(&mut pictures, Some(101), AssetRef(0), "s.png", meta, 0, 1.0);
+        assert_eq!(&*a0.rgba, &[255, 0, 0, 255]);
+        // Widget B asks for frame 1 (unloaded yet) — must NOT get Widget A's red frame!
+        let b1_pending =
+            pictures.frame_at_size_for(Some(202), AssetRef(0), "s.png", meta, 1, 1.0, None);
+        assert!(
+            b1_pending.is_none(),
+            "widget B must not flash widget A's frame from shared AssetRef"
+        );
+        let b1 = wait_ready(&mut pictures, Some(202), AssetRef(0), "s.png", meta, 1, 1.0);
+        assert_eq!(&*b1.rgba, &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn has_alpha_channel_no_forces_opaque_pixels() {
+        let semi = png(2, 2, &[10, 20, 30, 64].repeat(4));
+        let meta = ImageMeta {
+            alpha: false,
+            ..ImageMeta::default()
+        };
+        let (img, _) = decode(&semi, meta, 0, 1.0).expect("opaque png");
+        assert!(
+            img.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
+            "Has Alpha Channel: no must force alpha=255"
+        );
+    }
+
+    #[test]
+    fn svg_and_tga_strips_slice_frames_on_both_axes() {
+        // Horizontal 2-frame SVG: left half red, right half blue.
+        let svg_h = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4"><rect x="0" y="0" width="4" height="4" fill="#ff0000"/><rect x="4" y="0" width="4" height="4" fill="#0000ff"/></svg>"##;
+        let meta_h = ImageMeta {
+            frames: 2,
+            axis: Orientation::Horizontal,
+            ..ImageMeta::default()
+        };
+        let (f0, _) = decode(svg_h, meta_h, 0, 1.0).expect("svg frame 0");
+        let (f1, _) = decode(svg_h, meta_h, 1, 1.0).expect("svg frame 1");
+        assert_eq!((f0.width, f0.height), (4, 4));
+        assert_eq!(f0.rgba.get(..4), Some(&[255, 0, 0, 255][..]));
+        assert_eq!(f1.rgba.get(..4), Some(&[0, 0, 255, 255][..]));
+
+        // Uncompressed 24-bit top-origin 1×2 vertical TGA strip (red over green).
+        let mut tga24 = vec![0u8; 18];
+        tga24[2] = 2; // uncompressed truecolor
+        tga24[12..14].copy_from_slice(&1u16.to_le_bytes());
+        tga24[14..16].copy_from_slice(&2u16.to_le_bytes());
+        tga24[16] = 24;
+        tga24[17] = 0x20; // top-left origin
+        tga24.extend_from_slice(&[0, 0, 255, 0, 255, 0]); // BGR: red, green
+        let meta_v = ImageMeta {
+            frames: 2,
+            axis: Orientation::Vertical,
+            ..ImageMeta::default()
+        };
+        let (t0, _) = decode(&tga24, meta_v, 0, 1.0).expect("tga24 f0");
+        let (t1, _) = decode(&tga24, meta_v, 1, 1.0).expect("tga24 f1");
+        assert_eq!(&*t0.rgba, &[255, 0, 0, 255]);
+        assert_eq!(&*t1.rgba, &[0, 255, 0, 255]);
+
+        // RLE 32-bit bottom-origin 2×1 horizontal TGA (blue left, yellow right).
+        let mut tga_rle = vec![0u8; 18];
+        tga_rle[2] = 10; // RLE truecolor
+        tga_rle[12..14].copy_from_slice(&2u16.to_le_bytes());
+        tga_rle[14..16].copy_from_slice(&1u16.to_le_bytes());
+        tga_rle[16] = 32;
+        tga_rle[17] = 0x08; // 8 alpha bits, bottom origin
+        tga_rle.push(0x01); // 2 raw pixels
+        tga_rle.extend_from_slice(&[255, 0, 0, 200, 0, 255, 255, 180]); // BGRA
+        let (r0, _) = decode(&tga_rle, meta_h, 0, 1.0).expect("tga rle f0");
+        let (r1, _) = decode(&tga_rle, meta_h, 1, 1.0).expect("tga rle f1");
+        assert_eq!(&*r0.rgba, &[0, 0, 255, 200]);
+        assert_eq!(&*r1.rgba, &[255, 255, 0, 180]);
+
+        // 16-bit RGB555 uncompressed TGA (pure red: 0b0_11111_00000_00000 = 0x7c00).
+        let mut tga16 = vec![0u8; 18];
+        tga16[2] = 2;
+        tga16[12..14].copy_from_slice(&1u16.to_le_bytes());
+        tga16[14..16].copy_from_slice(&1u16.to_le_bytes());
+        tga16[16] = 16;
+        tga16[17] = 0x20;
+        tga16.extend_from_slice(&0x7c00u16.to_le_bytes());
+        let (b16, _) = decode(&tga16, ImageMeta::default(), 0, 1.0).expect("tga16");
+        assert_eq!(&*b16.rgba, &[255, 0, 0, 255]);
     }
 }

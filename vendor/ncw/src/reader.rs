@@ -54,9 +54,9 @@ impl<R: Read + Seek> NcwReader<R> {
         }
 
         // The table holds one entry per block plus a trailing end-of-data
-        // sentinel, which is not a block.
-        let table_entries = (header.data_offset - header.blocks_offset) / 4;
-        let num_blocks = table_entries.saturating_sub(1) as usize;
+        // sentinel, which is not a block. Extra aligned padding/metadata
+        // between the sentinel and `data_offset` is permitted.
+        let num_blocks = header.num_samples.div_ceil(SAMPLES_PER_BLOCK as u32) as usize;
 
         reader.seek(SeekFrom::Start(header.blocks_offset as u64))?;
         // Not pre-sized: `num_blocks` comes from an untrusted header, and a
@@ -215,7 +215,7 @@ pub fn decode_group<R: Read>(
 ) -> Result<(), Error> {
     let num_channels = header.channels as usize;
     channels.resize_with(num_channels, Vec::new);
-    let mut mid_side = false;
+    let mut pair_mid_side = Vec::with_capacity(num_channels / 2);
     for (channel_index, channel) in channels.iter_mut().enumerate() {
         let block_header = BlockHeader::read(group).map_err(|error| match error {
             Error::InvalidBlockSignature => Error::InvalidBlockSignatureAt {
@@ -227,20 +227,26 @@ pub fn decode_group<R: Read>(
         if block_header.sample_format() != format {
             return Err(Error::InvalidHeader("sample format changes between blocks"));
         }
-        if channel_index == 0 {
-            mid_side = block_header.channel_encoding() == ChannelEncoding::MidSide;
-            if mid_side && num_channels != 2 {
+        if channel_index % 2 == 0 {
+            let mid_side = block_header.channel_encoding() == ChannelEncoding::MidSide;
+            if mid_side && (num_channels < 2 || !num_channels.is_multiple_of(2)) {
                 return Err(Error::InvalidHeader(
-                    "mid/side encoding requires exactly two channels",
+                    "mid/side encoding requires an even channel count",
                 ));
+            }
+            if num_channels.is_multiple_of(2) {
+                pair_mid_side.push(mid_side);
             }
         }
         channel.clear();
         read_block(group, header, &block_header, channel)?;
     }
-    if mid_side {
-        let (mid, side) = channels.split_at_mut(1);
-        decode_mid_side(&mut mid[0], &mut side[0], format);
+    for (pair, &mid_side) in pair_mid_side.iter().enumerate() {
+        if mid_side {
+            let base = pair * 2;
+            let (left_half, right_half) = channels[base..base + 2].split_at_mut(1);
+            decode_mid_side(&mut left_half[0], &mut right_half[0], format);
+        }
     }
     let frames = (header.num_samples as usize)
         .saturating_sub(index * SAMPLES_PER_BLOCK)
@@ -253,8 +259,7 @@ pub fn decode_group<R: Read>(
 
 /// [`decode_group`] into fixed buffers, for a real-time reader: `group` holds
 /// exactly the group's bytes, `out` gets each channel's frames and the frame
-/// count comes back. Allocates nothing. One or two channels only; the legacy
-/// zero-width block is refused.
+/// count comes back. Allocates nothing. One or two channels only.
 pub fn decode_group_fixed(
     group: &[u8],
     header: &NcwHeader,
@@ -277,22 +282,39 @@ pub fn decode_group_fixed(
         }
         if channel == 0 {
             mid_side = block.channel_encoding() == ChannelEncoding::MidSide;
+            if mid_side && channels != 2 {
+                return Err(Error::InvalidHeader(
+                    "mid/side encoding requires an even channel count",
+                ));
+            }
         }
         let bits = block.bits.unsigned_abs() as usize;
-        if bits == 0 || bits > 32 {
+        if bits > 32 {
             return Err(Error::UnsupportedBitDepth(block.bits));
         }
-        let len = bits * SAMPLES_PER_BLOCK / 8;
-        let body = rest.get(..len).ok_or(Error::InvalidHeader("short block"))?;
-        let mut data = [0; BLOCK_BYTES];
-        data[..len].copy_from_slice(body);
-        rest = &rest[len..];
-        unpack_block(
-            &data,
-            bits,
-            (block.bits > 0).then_some(block.base_value),
-            values,
-        );
+        if bits == 0 {
+            let bytes_per_sample = header.bits_per_sample as usize / 8;
+            let len = bytes_per_sample * SAMPLES_PER_BLOCK;
+            let body = rest.get(..len).ok_or(Error::InvalidHeader("short block"))?;
+            rest = &rest[len..];
+            for (dest, chunk) in values.iter_mut().zip(body.chunks_exact(bytes_per_sample)) {
+                let mut raw = [0u8; 4];
+                raw[..bytes_per_sample].copy_from_slice(chunk);
+                *dest = crate::bits::sign_extend(u32::from_le_bytes(raw), bytes_per_sample * 8);
+            }
+        } else {
+            let len = bits * SAMPLES_PER_BLOCK / 8;
+            let body = rest.get(..len).ok_or(Error::InvalidHeader("short block"))?;
+            let mut data = [0; BLOCK_BYTES];
+            data[..len].copy_from_slice(body);
+            rest = &rest[len..];
+            unpack_block(
+                &data,
+                bits,
+                (block.bits > 0).then_some(block.base_value),
+                values,
+            );
+        }
     }
     if mid_side && channels == 2 {
         let [mid, side] = out;

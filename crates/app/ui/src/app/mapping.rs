@@ -1,13 +1,14 @@
 //! A part's mapping: filterable groups, key × velocity zone grid, stacked
 //! zones under the clicked cell, and picked-zone detail with audition.
 
+use kontra_design::{ZoneBox, mapping_grid_ranged};
 use morf::prelude::*;
 
 use super::rack::pan_text;
 use super::{Action, Part, View, Zone};
 use crate::keyboard::note_name;
 use crate::kit::{self, button, field, list_row, section};
-use crate::theme::{HAIR, SPACE, TEXT, TIGHT, hairline, lift, part_color, secondary};
+use crate::theme::{HAIR, SPACE, TEXT, TIGHT, part_color, secondary};
 
 pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<Action>) -> El {
     if p.zones.is_empty() {
@@ -111,76 +112,34 @@ fn grid(
     v: &mut View,
     out: &mut Vec<Action>,
 ) -> El {
-    let id = format!("part-{n}-grid");
-    let zones: Vec<&Zone> = shown.iter().filter_map(|&z| p.zones.get(z)).collect();
-    let (lo, hi) = span(&zones);
-    let keys = f64::from(hi - lo + 1);
-    let height = TEXT * 16.;
-    let size = ui
-        .scene()
-        .and_then(|s| s.surface(&id))
-        .map(|s| s.frame.size);
-    if ui.get(id.clone()).clicked
-        && let Some((at, size)) = ui.local(id.clone()).zip(size)
-    {
-        let key = lo + ((at.x / size.width * keys).floor().clamp(0., keys - 1.)) as u8;
-        let vel = (127. - (at.y / size.height * 127.).floor()).clamp(1., 127.) as u8;
-        let hits = holding(p, shown, (key, vel));
-        let next = match (v.mapping_cell == Some((key, vel)), v.mapping_zone) {
-            (true, Some(z)) => hits.iter().position(|&h| h == z).map_or(0, |i| i + 1),
-            _ => 0,
-        };
-        v.mapping_cell = Some((key, vel));
-        v.mapping_zone = hits.get(next % hits.len().max(1)).copied();
-        if let Some(zone) = v.mapping_zone {
-            out.push(Action::Audition { part: n, zone });
-        }
-    }
-    let cells: Vec<(f64, f64, f64, f64, Color, bool)> = shown
+    let visible: Vec<&Zone> = shown.iter().filter_map(|&z| p.zones.get(z)).collect();
+    let (lo, hi) = span(&visible);
+    let id = format!("part-{n}-map");
+    let height = TEXT * 16.0;
+    let boxes: Vec<(ZoneBox, Color)> = shown
         .iter()
         .filter_map(|&z| {
             let zone = p.zones.get(z)?;
             Some((
-                f64::from(zone.keys.0 - lo) / keys,
-                f64::from(zone.keys.1 - lo + 1) / keys,
-                1. - f64::from(zone.velocities.1) / 127.,
-                1. - f64::from(zone.velocities.0.saturating_sub(1)) / 127.,
+                ZoneBox {
+                    index: z,
+                    key_lo: zone.keys.0,
+                    key_hi: zone.keys.1,
+                    vel_lo: zone.velocities.0,
+                    vel_hi: zone.velocities.1,
+                },
                 part_color(zone.group),
-                v.mapping_zone == Some(z),
             ))
         })
         .collect();
-    let octaves = usize::from((hi - lo + 1) / 12);
-    let canvas = canvas(move |s| {
-        let rect = crate::kit::rect_path;
-        let mut draw = vec![Draw::fill(rect(0., 0., s.width, s.height), lift(1))];
-        for o in 1..octaves {
-            let x = s.width * o as f64 / octaves as f64;
-            draw.push(Draw::fill(rect(x, 0., x + 1., s.height), hairline()));
+    let (map, picked) = mapping_grid_ranged(ui, &id, &boxes, (lo, hi), v.mapping_zone, height);
+    if let Some(zone) = picked {
+        v.mapping_zone = Some(zone);
+        if let Some(z) = p.zones.get(zone) {
+            v.mapping_cell = Some((z.keys.0, z.velocities.1));
         }
-        for &(x0, x1, y0, y1, c, picked) in cells
-            .iter()
-            .filter(|c| !c.5)
-            .chain(cells.iter().filter(|c| c.5))
-        {
-            let r = rect(x0 * s.width, y0 * s.height, x1 * s.width, y1 * s.height);
-            draw.push(Draw::fill(r.clone(), Fill::from(c.with_alpha(0.35))));
-            let edge = if picked {
-                Fill::from(Role::Ink)
-            } else {
-                Fill::from(c)
-            };
-            draw.push(Draw::stroke(r, edge, if picked { 2. } else { 1. }));
-        }
-        draw
-    })
-    .w(Len::Pct(100.))
-    .h(height)
-    .cursor(Cursor::Hand)
-    .tracks_pointer()
-    .named("Zones")
-    .tip("Click a cell to audition · again to cycle the zones under it")
-    .id(id);
+        out.push(Action::Audition { part: n, zone });
+    }
     col![
         row![
             caption(format!(
@@ -200,7 +159,7 @@ fn grid(
             ]
             .h(height)
             .align(Align::End),
-            canvas,
+            map.tip("Click a zone to select and audition"),
         ]
         .gap(TIGHT),
     ]
@@ -213,7 +172,7 @@ fn under(ui: &mut Ui, p: &Part, n: usize, v: &mut View) -> El {
         return spacer().h(0);
     };
     let all: Vec<usize> = (0..p.zones.len()).collect();
-    let mut rows = vec![section(&format!(
+    let mut rows = vec![section(format!(
         "Zones under {} · velocity {}",
         note_name(cell.0),
         cell.1
@@ -260,7 +219,7 @@ fn detail(ui: &mut Ui, p: &Part, n: usize, v: &View, out: &mut Vec<Action>) -> E
     kit::strip(vec![
         col![
             body(zone.sample.clone())
-                .text_weight(Weight::SEMIBOLD)
+                .axes(&[("wght", kontra_design::WEIGHT_SEMIBOLD)])
                 .lines(1)
                 .min_w(0)
                 .tip(zone.sample.clone()),

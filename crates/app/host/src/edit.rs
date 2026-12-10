@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 
+use kontra_engine::edit::EditFrame;
 use kontra_protocol::edit::{DeltaPatch, EditOp, EditScope};
 
 /// One undoable transaction (potentially coalesced across a continuous drag).
@@ -327,17 +328,92 @@ fn parse_rr_token(stem: &str) -> Option<u8> {
 }
 
 /// Per-part live Editor Mode session combining `EditHistory`, `UserOverrideMask`,
-/// `SwapGate`, and `.kontra.delta` serialization.
-#[derive(Debug, Default, Clone)]
+/// `SwapGate`, group solo/mute arbitration, script source/diagnostic buffers,
+/// and `.kontra.delta` serialization.
+#[derive(Debug, Clone)]
 pub struct PartEditorState {
     pub base_path: String,
     pub base_hash: String,
+    pub format_tag: String,
     pub history: EditHistory,
     pub overrides: UserOverrideMask,
     pub swap_gate: SwapGate,
+    pub group_mutes: Vec<bool>,
+    pub group_solos: Vec<bool>,
+    pub mpe_curve: [f32; 5],
+    pub script_names: Vec<String>,
+    pub script_languages: Vec<String>,
+    pub script_sources: Vec<String>,
+    pub script_diagnostics: Vec<Vec<(u32, String)>>,
+    pub revision: u64,
+    /// Latest live engine readback frame returned from the audio thread.
+    pub edit_frame: Option<Box<EditFrame>>,
+    /// Spare pre-allocated readback frame waiting to be sent to audio thread.
+    pub edit_spare: Option<Box<EditFrame>>,
+    /// Highest audio `ui_epoch` captured in `edit_frame`.
+    pub edit_epoch_seen: u64,
+    /// Set when an edit landed and a fresh readback should be requested.
+    pub edit_dirty: bool,
+}
+
+impl Default for PartEditorState {
+    fn default() -> Self {
+        Self {
+            base_path: String::new(),
+            base_hash: String::new(),
+            format_tag: String::new(),
+            history: EditHistory::default(),
+            overrides: UserOverrideMask::default(),
+            swap_gate: SwapGate::default(),
+            group_mutes: Vec::new(),
+            group_solos: Vec::new(),
+            mpe_curve: [0.0, 0.25, 0.5, 0.75, 1.0],
+            script_names: Vec::new(),
+            script_languages: Vec::new(),
+            script_sources: Vec::new(),
+            script_diagnostics: Vec::new(),
+            revision: 0,
+            edit_frame: None,
+            edit_spare: None,
+            edit_epoch_seen: 0,
+            edit_dirty: false,
+        }
+    }
 }
 
 impl PartEditorState {
+    /// Initializes group/script metadata when a part loads.
+    pub fn init_for_load(
+        &mut self,
+        format_tag: String,
+        group_count: usize,
+        scripts: Vec<(String, String, String)>,
+    ) {
+        self.format_tag = format_tag;
+        self.group_mutes = vec![false; group_count];
+        self.group_solos = vec![false; group_count];
+        self.script_names.clear();
+        self.script_languages.clear();
+        self.script_sources.clear();
+        self.script_diagnostics.clear();
+        for (name, lang, src) in scripts {
+            self.script_names.push(name);
+            self.script_languages.push(lang);
+            self.script_sources.push(src);
+            self.script_diagnostics.push(Vec::new());
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Computes effective mute for group `g` (`muted || (any_solo && !solo)`).
+    #[must_use]
+    pub fn effective_group_mute(&self, g: usize) -> bool {
+        let any_solo = self.group_solos.iter().any(|&s| s);
+        let muted = self.group_mutes.get(g).copied().unwrap_or(false);
+        let solo = self.group_solos.get(g).copied().unwrap_or(false);
+        muted || (any_solo && !solo)
+    }
+
     /// Applies an edit operation, recording its inverse in `EditHistory`,
     /// updating `UserOverrideMask` for pin ops, and returning `(is_rt_lane, swap_rev)`.
     pub fn apply(&mut self, tx_id: u64, forward: EditOp, inverse: EditOp) -> (bool, Option<u64>) {
@@ -355,6 +431,7 @@ impl PartEditorState {
         }
         let rt = forward.is_rt_param_lane();
         self.history.push(tx_id, forward, inverse);
+        self.revision = self.revision.wrapping_add(1);
         let rev = if rt { None } else { self.swap_gate.request() };
         (rt, rev)
     }

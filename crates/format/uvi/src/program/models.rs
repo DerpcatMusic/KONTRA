@@ -21,11 +21,16 @@ use roxmltree::Node;
 use super::{flag, num};
 
 mod delay;
+mod extra;
 mod reverb;
 mod shaper;
 mod sweep;
 
 pub use delay::DUAL_DELAY;
+pub use extra::{
+    ANALOG_CHORUS, AUTO_WAH, BIQUAD_FILTER, BIT_CRUSHER, BUZZ, CHORUS, COMP_EXP, COMPRESSOR,
+    DELAY_BBD, REDUX, RING_MODULATOR, ROTARY, SIMPLE_DELAY, WHITE_CHORUS,
+};
 pub use reverb::SPARK_VERB;
 pub use shaper::{DIODE_CLIPPER, WAVE_SHAPER};
 pub use sweep::{FLANGER, PHASOR};
@@ -74,20 +79,6 @@ impl Attr {
             scripted: true,
         }
     }
-
-    /// Kept at its saved value: no script name maps to it.
-    #[must_use]
-    pub const fn held(self) -> Self {
-        Self {
-            scripted: false,
-            ..self
-        }
-    }
-}
-
-/// A module whose saved effect sets nothing the builder drops.
-fn nothing(_: Node, _: &mut Notes) -> Result<(), String> {
-    Ok(())
 }
 
 /// Declarative single-encoding descriptor for one UVI insert effect.
@@ -204,6 +195,25 @@ pub mod ids {
     pub const DUAL_DELAY: ModelId = ModelId(B + 10);
     pub const CONVOLVER: ModelId = ModelId(B + 11);
     pub const SAMPLED_REVERB: ModelId = ModelId(B + 12);
+    pub const CHORUS: ModelId = ModelId(B + 13);
+    pub const WHITE_CHORUS: ModelId = ModelId(B + 14);
+    pub const ANALOG_CHORUS: ModelId = ModelId(B + 15);
+    pub const SIMPLE_DELAY: ModelId = ModelId(B + 16);
+    pub const BUZZ: ModelId = ModelId(B + 17);
+    pub const DELAY_BBD: ModelId = ModelId(B + 18);
+    pub const ROTARY: ModelId = ModelId(B + 19);
+    pub const REDUX: ModelId = ModelId(B + 20);
+    pub const BIT_CRUSHER: ModelId = ModelId(B + 21);
+    pub const AUTO_WAH: ModelId = ModelId(B + 22);
+    pub const RING_MODULATOR: ModelId = ModelId(B + 23);
+    pub const BIQUAD_FILTER: ModelId = ModelId(B + 24);
+    pub const TRACK_DELAY: ModelId = ModelId(B + 25);
+    pub const GAIN_MATRIX: ModelId = ModelId(B + 26);
+    pub const ONE_POLE: ModelId = ModelId(B + 27);
+    pub const MS20: ModelId = ModelId(B + 28);
+    pub const COMB_FILTER: ModelId = ModelId(B + 29);
+    pub const COMP_EXP: ModelId = ModelId(B + 30);
+    pub const COMPRESSOR: ModelId = ModelId(B + 31);
 }
 
 /// SampledReverb un-normalized wet scaling (−20 dB).
@@ -259,6 +269,10 @@ pub(super) const DELAY_BASE: ir::Delay = ir::Delay {
 /// that first-order shelf exactly.
 ///
 /// Knobs: `[FreqLowMid, FreqMidHigh, GainLow, GainMid, GainHigh]`.
+fn three_band_shelves_report(_node: Node, _notes: &mut Notes) -> Result<(), String> {
+    Ok(())
+}
+
 pub static THREE_BAND_SHELVES: UviModule = UviModule {
     id: ids::THREE_BAND_SHELVES,
     tag: "ThreeBandShelves",
@@ -269,7 +283,7 @@ pub static THREE_BAND_SHELVES: UviModule = UviModule {
         Attr::num("GainMid", 0.0),
         Attr::num("GainHigh", 0.0),
     ],
-    report: nothing,
+    report: three_band_shelves_report,
     build_effect: |p, current| {
         let [f_low, f_high, g_low, g_mid, g_high] = *p else {
             return None;
@@ -299,20 +313,33 @@ pub static THREE_BAND_SHELVES: UviModule = UviModule {
     },
 };
 
+fn digital_eq_report(node: Node, notes: &mut Notes) -> Result<(), String> {
+    for name in ["StereoMode", "Transpose", "KeyTracking", "OverallGain"] {
+        if num(node, name, 0.0)? != 0.0 {
+            notes.add(ir::Impact::Audible, &format!("DigitalEq {name}"), "");
+        }
+    }
+    Ok(())
+}
+
 /// DigitalEq (one 4-band chunk):
-/// `[GainScale, f0, g0, bw0, f1, g1, bw1, f2, g2, bw2, f3, g3, bw3, s0, s1, s2, s3]`
-/// where `s_i`: `0 = flat, 1 = LowShelf, 2 = HighShelf, 3 = Peak`.
+/// `[GainScale, f0, g0, bw0, f1, g1, bw1, f2, g2, bw2, f3, g3, bw3, s0, s1, s2, s3, e0, e1, e2, e3]`
+/// where `s_i`: `0 = flat, 1 = LowShelf, 2 = HighShelf, 3 = Peak, 4 = LowPass, 5 = HighPass`,
+/// and `e_i`: `> 0.5` enabled (defaults to enabled when `p.len() == 17`).
 pub static DIGITAL_EQ: UviModule = UviModule {
     id: ids::DIGITAL_EQ,
     tag: "DigitalEq",
     attrs: &[],
-    report: nothing,
+    report: digital_eq_report,
     build_effect: |p, current| {
         if p.len() < 17 {
             return None;
         }
         let scale = p.first().copied()?;
         let make = |i: usize| -> ir::Bell {
+            if p.get(17 + i).copied().unwrap_or(1.0) <= 0.5 {
+                return ir::Bell::FLAT;
+            }
             let b = 1 + 3 * i;
             let (hz, gain, bw) = (
                 p.get(b).copied().unwrap_or(1000.0),
@@ -323,13 +350,17 @@ pub static DIGITAL_EQ: UviModule = UviModule {
                 1 => ir::Shape::LowShelf,
                 2 => ir::Shape::HighShelf,
                 3 => ir::Shape::Peak,
+                4 => ir::Shape::LowPass,
+                5 => ir::Shape::HighPass,
                 _ => return ir::Bell::FLAT,
             };
-            let q = if shape == ir::Shape::Peak {
-                let w = bw.max(1e-3);
-                1.0 / ((w / 2.0).exp2() - (-w / 2.0).exp2())
-            } else {
-                1.0
+            let q = match shape {
+                ir::Shape::Peak => {
+                    let w = bw.max(1e-3);
+                    1.0 / ((w / 2.0).exp2() - (-w / 2.0).exp2())
+                }
+                ir::Shape::LowPass | ir::Shape::HighPass => std::f32::consts::FRAC_1_SQRT_2,
+                ir::Shape::LowShelf | ir::Shape::HighShelf => 1.0,
             };
             ir::Bell {
                 shape,
@@ -421,7 +452,17 @@ pub static MAXIMIZER: UviModule = UviModule {
     },
 };
 
-/// XpanderFilter (bus/ladder): `[Freq, Q, Drive, Mode, Algorithm, Fat]`.
+fn xpander_filter_report(node: Node, notes: &mut Notes) -> Result<(), String> {
+    if num(node, "DistortionType", 0.0)? != 0.0 {
+        notes.add(ir::Impact::Audible, "XpanderFilter DistortionType", "");
+    }
+    if num(node, "Oversampling", 0.0)? != 0.0 {
+        notes.add(ir::Impact::Audible, "XpanderFilter Oversampling", "");
+    }
+    Ok(())
+}
+
+/// XpanderFilter (bus/keygroup ladder): `[Freq, Q, Drive, Mode, Algorithm, Fat]`.
 pub static XPANDER_FILTER: UviModule = UviModule {
     id: ids::XPANDER_FILTER,
     tag: "XpanderFilter",
@@ -433,7 +474,7 @@ pub static XPANDER_FILTER: UviModule = UviModule {
         Attr::num("Algorithm", 0.0),
         Attr::num("Fat", 1.0),
     ],
-    report: nothing,
+    report: xpander_filter_report,
     build_effect: |p, current| {
         let [hz, q, drive_db, mode, algorithm, fat] = *p else {
             return None;
@@ -505,14 +546,22 @@ pub static DRIVE: UviModule = UviModule {
     },
 };
 
-/// Convolver: `[Wet, Dry]` (preserves `current.kind` impulse index).
+fn convolver_report(_node: Node, _notes: &mut Notes) -> Result<(), String> {
+    Ok(())
+}
+
+/// Convolver: `[Wet, Dry, NormalizePower]` (preserves `current.kind` impulse index).
 pub static CONVOLVER: UviModule = UviModule {
     id: ids::CONVOLVER,
     tag: "Convolver",
-    attrs: &[Attr::num("Wet", 1.0), Attr::num("Dry", 0.0)],
-    report: nothing,
+    attrs: &[
+        Attr::num("Wet", 1.0),
+        Attr::num("Dry", 0.0),
+        Attr::flag("NormalizePower"),
+    ],
+    report: convolver_report,
     build_effect: |p, current| {
-        let [wet, dry] = *p else {
+        let [wet, dry, _normalized] = *p else {
             return None;
         };
         let output = if matches!(current.kind, ir::EffectKind::OtherWet) {
@@ -524,21 +573,26 @@ pub static CONVOLVER: UviModule = UviModule {
     },
 };
 
-/// SampledReverb: `[Wet, Dry, NormalizePower]` (preserves `current.kind` impulse index);
-/// NormalizePower holds its saved value ([`decode_model`] maps no script name to it).
+fn sampled_reverb_report(_node: Node, _notes: &mut Notes) -> Result<(), String> {
+    Ok(())
+}
+
+/// SampledReverb: `[Wet, Dry, NormalizePower, DampingLow, DampingHigh, Width]`
+/// (preserves `current.kind` impulse index; `Time` and `PreDelay` use `ImpulseKnob`).
 pub static SAMPLED_REVERB: UviModule = UviModule {
     id: ids::SAMPLED_REVERB,
     tag: "SampledReverb",
     attrs: &[
         Attr::num("Wet", 1.0),
         Attr::num("Dry", 0.0),
-        // How the response was prepared: a script may not move it, or the
-        // wet scale would leave the response's level.
-        Attr::flag("NormalizePower").held(),
+        Attr::flag("NormalizePower"),
+        Attr::num("DampingLow", 0.0),
+        Attr::num("DampingHigh", 0.0),
+        Attr::num("Width", 0.0),
     ],
-    report: nothing,
+    report: sampled_reverb_report,
     build_effect: |p, current| {
-        let [wet, dry, normalized] = *p else {
+        let [wet, dry, normalized, _damp_lo, _damp_hi, _width] = *p else {
             return None;
         };
         let scale = if normalized > 0.5 { 1.0 } else { RAW_WET };
@@ -548,6 +602,212 @@ pub static SAMPLED_REVERB: UviModule = UviModule {
             wet * scale
         };
         Some(eff(current.kind.clone(), current, output, dry))
+    },
+};
+
+fn track_delay_report(node: Node, notes: &mut Notes) -> Result<(), String> {
+    if num(node, "DelayTime", 0.0)? < 0.0 {
+        notes.add(ir::Impact::Audible, "TrackDelay negative time", "");
+    }
+    Ok(())
+}
+
+/// TrackDelay: `[DelayTime, SyncToHost]`. `DelayTime` is in seconds (`0..=5.0`).
+pub static TRACK_DELAY: UviModule = UviModule {
+    id: ids::TRACK_DELAY,
+    tag: "TrackDelay",
+    attrs: &[Attr::num("DelayTime", 0.0), Attr::flag("SyncToHost")],
+    report: track_delay_report,
+    build_effect: |p, current| {
+        let [time_s, sync] = *p else { return None };
+        let synced = sync > 0.5;
+        let delay = ir::Delay {
+            time: if synced {
+                ir::DelayTime::Beats(time_s.max(0.0))
+            } else {
+                ir::DelayTime::Ms((time_s.clamp(0.0, 5.0)) * 1000.0)
+            },
+            feedback: [[0.0, 0.0], [0.0, 0.0]],
+            direct: 0.0,
+            ..DELAY_BASE
+        };
+        Some(eff(ir::EffectKind::Delay(delay), current, 1.0, 0.0))
+    },
+};
+
+fn gain_matrix_report(node: Node, notes: &mut Notes) -> Result<(), String> {
+    for i in 3..=12u8 {
+        if num(node, &format!("Gain_{i}_1"), 0.0)? != 0.0
+            || num(node, &format!("Gain_{i}_2"), 0.0)? != 0.0
+        {
+            notes.add(
+                ir::Impact::Audible,
+                "GainMatrix channel past the second",
+                "",
+            );
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// GainMatrix (2×2 stereo core): `[Gain_1_1, Gain_2_1, Gain_1_2, Gain_2_2]`.
+pub static GAIN_MATRIX: UviModule = UviModule {
+    id: ids::GAIN_MATRIX,
+    tag: "GainMatrix",
+    attrs: &[
+        Attr::num("Gain_1_1", 1.0),
+        Attr::num("Gain_2_1", 0.0),
+        Attr::num("Gain_1_2", 0.0),
+        Attr::num("Gain_2_2", 1.0),
+    ],
+    report: gain_matrix_report,
+    build_effect: |p, current| {
+        let [ll, lr, rl, rr] = *p else { return None };
+        Some(eff(
+            ir::EffectKind::Matrix([[ll, lr], [rl, rr]]),
+            current,
+            1.0,
+            0.0,
+        ))
+    },
+};
+
+fn one_pole_report(_node: Node, _notes: &mut Notes) -> Result<(), String> {
+    Ok(())
+}
+
+/// OnePole: `[Freq, Mode, KeyTracking]`.
+pub static ONE_POLE: UviModule = UviModule {
+    id: ids::ONE_POLE,
+    tag: "OnePole",
+    attrs: &[
+        Attr::num("Freq", 20_000.0),
+        Attr::num("Mode", 0.0),
+        Attr::flag("KeyTracking"),
+    ],
+    report: one_pole_report,
+    build_effect: |p, current| {
+        let [hz, mode, _kt] = *p else { return None };
+        let filter = ir::Filter {
+            pass: if (mode - 1.0).abs() < 0.5 {
+                ir::Pass::High
+            } else {
+                ir::Pass::Low
+            },
+            hz: hz.clamp(20.0, 20_000.0),
+            stages: 0,
+            ladder: Some(ir::Ladder::OnePole),
+            damping: [2.0; 3],
+            gain: 1.0,
+            octaves: FREQ_OCTAVES,
+            q_octaves: 0.0,
+        };
+        Some(eff(ir::EffectKind::Filter(filter), current, 1.0, 0.0))
+    },
+};
+
+fn ms20_report(_node: Node, _notes: &mut Notes) -> Result<(), String> {
+    Ok(())
+}
+
+/// MS20: `[Freq, Q, Morph, ReferenceVoltage, ResonanceTrim, KeyTracking]`.
+pub static MS20: UviModule = UviModule {
+    id: ids::MS20,
+    tag: "MS20",
+    attrs: &[
+        Attr::num("Freq", 20_000.0),
+        Attr::num("Q", 0.0),
+        Attr::num("Morph", 1.0),
+        Attr::num("ReferenceVoltage", 1.0),
+        Attr::num("ResonanceTrim", 0.5),
+        Attr::flag("KeyTracking"),
+    ],
+    report: ms20_report,
+    build_effect: |p, current| {
+        let [hz, q, morph, ref_v, trim, _kt] = *p else {
+            return None;
+        };
+        let q = q.clamp(0.0, 1.0);
+        let filter = ir::Filter {
+            pass: ir::Pass::Low,
+            hz: hz.clamp(20.0, 20_000.0),
+            stages: 0,
+            ladder: Some(ir::Ladder::SallenKey {
+                morph: morph.clamp(0.0, 1.0),
+                curve: super::filters::trim_curve(f64::from(trim)),
+            }),
+            damping: [2.0 * (1.0 - q); 3],
+            gain: ref_v.max(0.01),
+            octaves: FREQ_OCTAVES,
+            q_octaves: 0.0,
+        };
+        Some(eff(ir::EffectKind::Filter(filter), current, 1.0, 0.0))
+    },
+};
+
+fn comb_filter_report(node: Node, notes: &mut Notes) -> Result<(), String> {
+    let mode = num(node, "Mode", 0.0)? as i32;
+    if !(0..=3).contains(&mode) {
+        notes.add(ir::Impact::Audible, "CombFilter mode", "");
+    }
+    Ok(())
+}
+
+/// CombFilter: `[Freq, Q, Mode, Algorithm, KeyTracking]`.
+pub static COMB_FILTER: UviModule = UviModule {
+    id: ids::COMB_FILTER,
+    tag: "CombFilter",
+    attrs: &[
+        Attr::num("Freq", 440.0),
+        Attr::num("Q", 0.0),
+        Attr::num("Mode", 0.0),
+        Attr::num("Algorithm", 0.0),
+        Attr::flag("KeyTracking"),
+    ],
+    report: comb_filter_report,
+    build_effect: |p, current| {
+        let [hz, q, raw_mode, _algo, _kt] = *p else {
+            return None;
+        };
+        let mode_i = raw_mode.round() as i32;
+        if matches!(current.kind, ir::EffectKind::CombBank(_)) {
+            let (mode, polarity) = match mode_i {
+                1 => (ir::CombMode::ThruZero, ir::Polarity::Normal),
+                2 => (ir::CombMode::Scan, ir::Polarity::Normal),
+                3 => (ir::CombMode::Standard, ir::Polarity::Inverted),
+                _ => (ir::CombMode::Standard, ir::Polarity::Normal),
+            };
+            let bank = ir::CombBank {
+                root_hz: hz.max(20.0),
+                ratio: [1.0; 4],
+                detune: [1.0; 4],
+                lowest_hz: 20.0,
+                feedback: q.clamp(-0.999, 0.999),
+                voices: 0.0,
+                damping: 0.0,
+                depth: 0.0,
+                rate: ir::Rate::Hz(0.1),
+                offset: 0.0,
+                polarity,
+                mode,
+                scan_depth: if mode == ir::CombMode::Scan { 0.5 } else { 0.0 },
+                scan_shape: ir::ScanShape::Triangle,
+                width: 0.0,
+                mix: 1.0,
+            };
+            Some(eff(ir::EffectKind::CombBank(bank), current, 1.0, 0.0))
+        } else {
+            let q = q.clamp(-0.999, 0.999);
+            let feedback = if mode_i == 3 { -q } else { q };
+            let comb = ir::Comb {
+                hz: hz.clamp(ir::COMB_LOWEST_HZ, 20_000.0),
+                feedback,
+                forward: mode_i == 1,
+                octaves: FREQ_OCTAVES,
+            };
+            Some(eff(ir::EffectKind::Comb(comb), current, 1.0, 0.0))
+        }
     },
 };
 
@@ -566,6 +826,25 @@ pub static ALL: &[&UviModule] = &[
     &DUAL_DELAY,
     &CONVOLVER,
     &SAMPLED_REVERB,
+    &CHORUS,
+    &WHITE_CHORUS,
+    &ANALOG_CHORUS,
+    &SIMPLE_DELAY,
+    &BUZZ,
+    &DELAY_BBD,
+    &ROTARY,
+    &REDUX,
+    &BIT_CRUSHER,
+    &AUTO_WAH,
+    &RING_MODULATOR,
+    &BIQUAD_FILTER,
+    &TRACK_DELAY,
+    &GAIN_MATRIX,
+    &ONE_POLE,
+    &MS20,
+    &COMB_FILTER,
+    &COMP_EXP,
+    &COMPRESSOR,
 ];
 
 /// [`UviModule::load`] for a test: the effect at `node`, which must load.
@@ -590,10 +869,13 @@ pub fn register_all() {
 /// Decodes a UVI XML insert node into `(ir::KnobModel, Vec<(String, u8)>)`
 /// where each entry in the map links an XML attribute name to its knob index.
 ///
-/// For `DigitalEq`, `eq_chunk` selects the 4-band EQ slice (`0..4`).
+/// For `DigitalEq`, `eq_chunk` selects the 4-band EQ slice (`0..4`) and
+/// `keep_disabled` retains declared-but-disabled bands so scripts can toggle
+/// `Enabled{n}` live.
 pub(super) fn decode_model(
     node: Node,
     eq_chunk: usize,
+    keep_disabled: bool,
 ) -> Option<(ir::KnobModel, Vec<(String, u8)>)> {
     let val = |attr: &str, default: f64| num(node, attr, default).unwrap_or(default) as f32;
     if let Some(m) = by_tag(node.tag_name().name()).filter(|m| !m.attrs.is_empty()) {
@@ -607,52 +889,81 @@ pub(super) fn decode_model(
     match node.tag_name().name() {
         "DigitalEq" => {
             let scale = val("GainScale", 1.0);
-            let mut saved = [0.0f32; 17];
+            let mut saved = [0.0f32; 21];
             saved[0] = scale;
             let mut map = Vec::new();
             let mut band = 0usize;
             let mut chunk_has_bands = false;
             for n in 1..=16u8 {
-                if !flag(node, &format!("Enabled{n}")) {
+                let enabled = flag(node, &format!("Enabled{n}"));
+                let declared = enabled
+                    || (keep_disabled && node.attribute(format!("Enabled{n}").as_str()).is_some());
+                if !declared {
                     continue;
                 }
                 let kind = num(node, &format!("Type{n}"), 6.0).unwrap_or(6.0) as i32;
                 let shape_code = match kind {
+                    0 => 4.0f32,
+                    1 => 5.0f32,
                     4 => 1.0f32,
                     5 => 2.0f32,
                     6 => 3.0f32,
                     _ => continue,
                 };
-                if band / 4 == eq_chunk {
-                    let b = band % 4;
-                    chunk_has_bands = true;
-                    let base = 1 + 3 * b;
-                    if let Some(s) = saved.get_mut(base) {
-                        *s = val(&format!("Freq{n}"), 1000.0);
+                const SLOPES: [usize; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
+                let slope = num(node, &format!("Slope{n}"), 0.0).unwrap_or(0.0) as usize;
+                let stages = (SLOPES
+                    .get(slope.min(SLOPES.len() - 1))
+                    .copied()
+                    .unwrap_or(2)
+                    / 2)
+                .max(1);
+                let stage_gain = if matches!(kind, 0 | 1) {
+                    0.0
+                } else {
+                    val(&format!("Gain{n}"), 0.0) / stages as f32
+                };
+                for s in 0..stages {
+                    if band / 4 == eq_chunk {
+                        let b = band % 4;
+                        chunk_has_bands = true;
+                        let base = 1 + 3 * b;
+                        if let Some(slot) = saved.get_mut(base) {
+                            *slot = val(&format!("Freq{n}"), 1000.0);
+                        }
+                        if let Some(slot) = saved.get_mut(base + 1) {
+                            *slot = stage_gain;
+                        }
+                        if let Some(slot) = saved.get_mut(base + 2) {
+                            *slot = val(&format!("Bandwidth{n}"), 1.0);
+                        }
+                        if let Some(slot) = saved.get_mut(13 + b) {
+                            *slot = shape_code;
+                        }
+                        if let Some(slot) = saved.get_mut(17 + b) {
+                            *slot = f32::from(u8::from(enabled));
+                        }
+                        if s == 0
+                            && let Some(idx) = u8::try_from(base).ok()
+                        {
+                            map.push((format!("Freq{n}"), idx));
+                            map.push((format!("Gain{n}"), idx + 1));
+                            if kind == 6 {
+                                map.push((format!("Bandwidth{n}"), idx + 2));
+                            }
+                            if let Ok(en_idx) = u8::try_from(17 + b) {
+                                map.push((format!("Enabled{n}"), en_idx));
+                            }
+                        }
                     }
-                    if let Some(s) = saved.get_mut(base + 1) {
-                        *s = val(&format!("Gain{n}"), 0.0);
-                    }
-                    if let Some(s) = saved.get_mut(base + 2) {
-                        *s = val(&format!("Bandwidth{n}"), 1.0);
-                    }
-                    if let Some(s) = saved.get_mut(13 + b) {
-                        *s = shape_code;
-                    }
-                    let idx = u8::try_from(base).ok()?;
-                    map.push((format!("Freq{n}"), idx));
-                    map.push((format!("Gain{n}"), idx + 1));
-                    if kind == 6 {
-                        map.push((format!("Bandwidth{n}"), idx + 2));
-                    }
+                    band += 1;
                 }
-                band += 1;
             }
             if !chunk_has_bands {
                 return None;
             }
             map.push(("GainScale".to_owned(), 0));
-            Some((DIGITAL_EQ.knob_model(13, &saved), map))
+            Some((DIGITAL_EQ.knob_model(21, &saved), map))
         }
         _ => None,
     }
@@ -688,18 +999,26 @@ mod tests {
             );
             assert_eq!(by_tag(m.tag).map(|x| x.id), Some(m.id));
         }
-        assert_eq!(ALL.len(), 13);
+        assert_eq!(ALL.len(), 32);
     }
 
-    /// A script reaches Wet and Dry, never NormalizePower: the response was
-    /// prepared at load with or without it, and the wet scale must agree.
     #[test]
-    fn sampled_reverb_normalize_power_is_not_script_movable() {
-        let xml = r#"<SampledReverb Wet="0.5" Dry="0.25" NormalizePower="0"/>"#;
+    fn sampled_reverb_exposes_live_damping_width_and_normalize_power() {
+        let xml = r#"<SampledReverb Wet="0.5" Dry="0.25" NormalizePower="0" DampingLow="0.2" DampingHigh="0.4" Width="0.5"/>"#;
         let doc = roxmltree::Document::parse(xml).unwrap();
-        let (model, map) = decode_model(doc.root_element(), 0).unwrap();
+        let (model, map) = decode_model(doc.root_element(), 0, true).unwrap();
         let names: Vec<_> = map.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["Wet", "Dry"]);
+        assert_eq!(
+            names,
+            [
+                "Wet",
+                "Dry",
+                "NormalizePower",
+                "DampingLow",
+                "DampingHigh",
+                "Width"
+            ]
+        );
         assert_eq!(model.saved.get(2), Some(&0.0));
     }
 }

@@ -5,24 +5,32 @@
 
 mod amp_stack;
 mod cabinet;
+mod chainsaw;
 mod clipper;
 mod color_sat;
 mod converter;
 mod crush;
+mod ep_preamps;
+mod fuzz;
 mod overdrive;
 mod shaper;
 mod stage;
+mod superfast100;
 
 pub use amp_stack::{AmpStack, AmpStackSettings, AmpVoicing, GEQ_BANDS_HZ};
 pub use cabinet::{Cabinet, CabinetSettings};
+pub use chainsaw::{Chainsaw, ChainsawSettings};
 pub use clipper::{Circuit, Clipper};
 pub use color_sat::{ColorSat, ColorSatSettings};
 pub use converter::Converter;
 pub use crush::{Crush, Reduction};
+pub use ep_preamps::{EpPreampModel, EpPreamps, EpPreampsSettings};
+pub use fuzz::{BigFuzz, BigFuzzSettings, Fuzz, FuzzSettings};
 pub use kontra_dsp_core::{Section, Sections, Stage};
 pub use overdrive::{Overdrive, Voicing};
 pub use shaper::{Core, Curve, Outer, Shaper, Tone};
 pub use stage::{DcBlocker, ToneStack3};
+pub use superfast100::{Superfast100, Superfast100Settings, SuperfastChannel};
 
 /// Unified static-dispatch nonlinear drive family covering waveshapers,
 /// overdrives, diode clippers, amp stacks, harmonic saturators, speaker
@@ -30,7 +38,7 @@ pub use stage::{DcBlocker, ToneStack3};
 pub enum Drive {
     Shaper(Box<Shaper>, u32),
     Overdrive(Box<Overdrive>, u32),
-    Clipper(Box<Clipper>),
+    Clipper(Box<Clipper>, u32),
     AmpStack(Box<AmpStack>),
     ColorSat(Box<ColorSat>),
     Cabinet(Box<Cabinet>),
@@ -42,7 +50,7 @@ impl Drive {
         match self {
             Self::Shaper(u, _) => u.process(io),
             Self::Overdrive(u, _) => u.process(io),
-            Self::Clipper(u) => u.process(io),
+            Self::Clipper(u, _) => u.process(io),
             Self::AmpStack(u) => u.process(io),
             Self::ColorSat(u) => u.process(io),
             Self::Cabinet(u) => u.process(io),
@@ -52,5 +60,16 @@ impl Drive {
 }
 
 kontra_dsp_core::impl_dsp_core!(
-    Shaper, Overdrive, Clipper, AmpStack, ColorSat, Cabinet, Crush
+    Shaper,
+    Overdrive,
+    Clipper,
+    AmpStack,
+    ColorSat,
+    Cabinet,
+    Crush,
+    Superfast100,
+    Chainsaw,
+    EpPreamps,
+    Fuzz,
+    BigFuzz
 );

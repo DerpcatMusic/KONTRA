@@ -178,7 +178,10 @@ pub struct ZoneRules {
     /// The group's cycle slots, sorted, each once.
     pub slots: Vec<u16>,
     pub trigger: Trigger,
-    pub off_by: Option<u32>,
+    /// A voice of its zones stops when a voice of a voice group in `off_by`
+    /// starts (hi-hat choke), as its own voice group stops voices. Read
+    /// through [`Zone::group`], so the zone keeps no copy.
+    pub off_by: Vec<u32>,
     pub voice_group: Option<u32>,
     pub keytrack: f64,
     pub release_decay_db: f32,
@@ -195,7 +198,7 @@ impl ZoneRules {
         start: Vec::new(),
         slots: Vec::new(),
         trigger: Trigger::Attack,
-        off_by: None,
+        off_by: Vec::new(),
         voice_group: None,
         keytrack: 1.0,
         release_decay_db: 0.0,
@@ -218,7 +221,6 @@ impl ZoneRules {
             }
         }
         zone.trigger = self.trigger;
-        zone.off_by = self.off_by;
         zone.voice_group = self.voice_group;
         zone.keytrack = self.keytrack;
         zone.release_decay_db = self.release_decay_db;

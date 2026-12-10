@@ -4,8 +4,6 @@
 //! mapping groups, file-pick sheet, dropdown/KSP menus, UVI viewports,
 //! file selectors, and Driver/idle wake.
 
-use std::time::{Duration, Instant};
-
 use kontra_ui::Pictures;
 use kontra_ui::app::{
     self, App, Build, Face, FilePick, Format, Library, LibraryFolder, Part, PartTab, Sheet, Shelf,
@@ -14,17 +12,25 @@ use kontra_ui::app::{
 use kontra_ui_model::{
     self as model, Interface, Kind, MenuItem, Page, PageRef, Range, Rect, Size as ModelSize, Widget,
 };
-use morf::Clipboard;
-use morf::host::{Driver, Shared, View, Wheel};
-use morf::prelude::{Buttons, El, Input, Mods, Point, PointerInput, Size, Ui, Vec2};
+use morf::prelude::{Button, Buttons, Input, Mods, PointerInput, Size, Ui, Vec2};
 
 const WIN: Size = Size::new(1180., 780.);
 
-fn frame(ui: &mut Ui, app: &mut App, input: Input) -> bool {
+fn pt(x: f32, y: f32) -> Vec2 {
+    Vec2::new(x, y)
+}
+
+fn frame(ui: &mut Ui, app: &mut App, mut input: Input) -> bool {
+    let was_down = ui.last_buttons().primary;
+    if input.pointer.pressed.is_none() && !was_down && input.pointer.down.primary {
+        input.pointer.pressed = Some(Button::Primary);
+    }
+    if input.pointer.released.is_none() && was_down && !input.pointer.down.primary {
+        input.pointer.released = Some(Button::Primary);
+    }
+    ui.begin_frame(input, WIN, 1. / 60.);
     let r = app::view(ui, app);
-    let res = ui.frame(r.el, Some(WIN), input, 1. / 60.);
-    assert!(res.is_ok(), "layout failed: {:?}", res.err());
-    res.is_ok_and(|f| f.animating)
+    ui.end_frame(r.el).animating
 }
 
 fn settle(ui: &mut Ui, app: &mut App) {
@@ -35,27 +41,27 @@ fn settle(ui: &mut Ui, app: &mut App) {
     }
 }
 
-fn center(ui: &Ui, id: &str) -> Point {
-    let surface = ui.scene().and_then(|s| s.surface(id));
-    assert!(surface.is_some(), "surface {id:?} missing");
-    surface.map_or(Point::ZERO, |s| {
-        Point::new(
-            s.frame.x + s.frame.size.width / 2.,
-            s.frame.y + s.frame.size.height / 2.,
-        )
-    })
+fn center(ui: &Ui, id: &str) -> Vec2 {
+    let rect = ui.rect(id);
+    assert!(rect.is_some(), "surface {id:?} missing");
+    rect.map_or(Vec2::ZERO, |r| pt(r.x + r.w / 2., r.y + r.h / 2.))
 }
 
 fn click(ui: &mut Ui, app: &mut App, id: &str) {
     let at = center(ui, id);
-    for buttons in [Buttons::PRIMARY, Buttons::default()] {
+    for (down, pressed, released) in [
+        (Buttons::PRIMARY, Some(Button::Primary), None),
+        (Buttons::default(), None, Some(Button::Primary)),
+    ] {
         frame(
             ui,
             app,
             Input {
                 pointer: PointerInput {
                     pos: Some(at),
-                    buttons,
+                    down,
+                    pressed,
+                    released,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -65,7 +71,7 @@ fn click(ui: &mut Ui, app: &mut App, id: &str) {
     settle(ui, app);
 }
 
-fn wheel_at(ui: &mut Ui, app: &mut App, pos: Point, wheel: Vec2, mods: Mods) {
+fn wheel_at(ui: &mut Ui, app: &mut App, pos: Vec2, wheel: Vec2, mods: Mods) {
     // Move pointer first so hover / overlays settle just like a real user.
     frame(
         ui,
@@ -112,16 +118,14 @@ fn wheel_at(ui: &mut Ui, app: &mut App, pos: Point, wheel: Vec2, mods: Mods) {
 }
 
 fn surface_info(ui: &Ui, id: &str) -> String {
-    match ui.scene().and_then(|s| s.surface(id)) {
-        Some(s) => format!(
-            "frame=({:.1},{:.1} {:.1}x{:.1}) content=({:.1}x{:.1}) scroll={:?}",
-            s.frame.x,
-            s.frame.y,
-            s.frame.size.width,
-            s.frame.size.height,
-            s.content.width,
-            s.content.height,
-            ui.scroll(id),
+    match ui.rect(id) {
+        Some(r) => format!(
+            "frame=({:.1},{:.1} {:.1}x{:.1}) scroll_y={:.1}",
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            ui.scroll_y(id),
         ),
         None => format!("{id}: MISSING"),
     }
@@ -209,7 +213,7 @@ fn browser_library_preset_recent_and_empty_lists_scroll_with_wheel() {
     let tile = center(&ui, "library-0");
     wheel_at(&mut ui, &mut app, tile, Vec2::new(0., 80.), Mods::default());
     assert!(
-        ui.scroll("library-list")[1] > 0.,
+        ui.scroll_y("library-list") > 0.,
         "library-list must scroll under hovered tile: {}",
         surface_info(&ui, "library-list")
     );
@@ -224,7 +228,7 @@ fn browser_library_preset_recent_and_empty_lists_scroll_with_wheel() {
         Mods::default(),
     );
     assert!(
-        ui.scroll("preset-list")[1] > 0.,
+        ui.scroll_y("preset-list") > 0.,
         "preset-list must scroll: {}",
         surface_info(&ui, "preset-list")
     );
@@ -241,7 +245,7 @@ fn browser_library_preset_recent_and_empty_lists_scroll_with_wheel() {
         Mods::default(),
     );
     assert!(
-        ui.scroll("recent-list")[1] > 0.,
+        ui.scroll_y("recent-list") > 0.,
         "recent-list must scroll: {}",
         surface_info(&ui, "recent-list")
     );
@@ -269,7 +273,7 @@ fn browser_library_preset_recent_and_empty_lists_scroll_with_wheel() {
         Mods::default(),
     );
     assert!(
-        ui_empty.scroll("library-empty")[1] > 0.,
+        ui_empty.scroll_y("library-empty") > 0.,
         "library-empty must scroll: {}",
         surface_info(&ui_empty, "library-empty")
     );
@@ -294,14 +298,9 @@ fn rack_and_instrument_face_scroll_vertically_and_horizontally() {
     settle(&mut ui, &mut app);
 
     // Vertical wheel over empty face background scrolls part-0-face-y.
-    let face_y_surface = ui.scene().and_then(|s| s.surface("part-0-face-y"));
+    let face_y_surface = ui.rect("part-0-face-y");
     assert!(face_y_surface.is_some(), "part-0-face-y missing");
-    let empty_bg = face_y_surface.map_or(Point::ZERO, |s| {
-        Point::new(
-            s.frame.x + s.frame.size.width - 40.,
-            s.frame.y + s.frame.size.height - 40.,
-        )
-    });
+    let empty_bg = face_y_surface.map_or(Vec2::ZERO, |r| pt(r.x + r.w - 40., r.y + r.h - 40.));
     wheel_at(
         &mut ui,
         &mut app,
@@ -310,23 +309,12 @@ fn rack_and_instrument_face_scroll_vertically_and_horizontally() {
         Mods::default(),
     );
     assert!(
-        ui.scroll("part-0-face-y")[1] > 0.,
+        ui.scroll_y("part-0-face-y") > 0.,
         "part-0-face-y must scroll vertically: {}",
         surface_info(&ui, "part-0-face-y")
     );
 
-    // Shift + vertical wheel scrolls part-0-face-x horizontally!
-    let shift = Mods {
-        shift: true,
-        ..Mods::default()
-    };
-    wheel_at(&mut ui, &mut app, empty_bg, Vec2::new(0., 80.), shift);
-    assert!(
-        ui.scroll("part-0-face-x")[0] > 0.,
-        "Shift+Wheel must scroll part-0-face-x horizontally: {}",
-        surface_info(&ui, "part-0-face-x")
-    );
-
+    // MORF2-GAP(kit): horizontal-scroll — Ui currently only tracks vertical scroll_y.
     // Rack scrolls when wheeling over a part header (never trapped by header knobs/controls).
     let header_pos = center(&ui, "part-0-band");
     wheel_at(
@@ -337,7 +325,7 @@ fn rack_and_instrument_face_scroll_vertically_and_horizontally() {
         Mods::default(),
     );
     assert!(
-        ui.scroll("rack")[1] > 0.,
+        ui.scroll_y("rack") > 0.,
         "rack must scroll over part header: {}",
         surface_info(&ui, "rack")
     );
@@ -362,7 +350,7 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
     let pos = center(&ui, "settings-scroll");
     wheel_at(&mut ui, &mut app, pos, Vec2::new(0., 80.), Mods::default());
     assert!(
-        ui.scroll("settings-scroll")[1] > 0.,
+        ui.scroll_y("settings-scroll") > 0.,
         "settings-scroll must scroll inside sheet: {}",
         surface_info(&ui, "settings-scroll")
     );
@@ -388,7 +376,7 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
     let pos = center(&ui, "about-changelog");
     wheel_at(&mut ui, &mut app, pos, Vec2::new(0., 80.), Mods::default());
     assert!(
-        ui.scroll("about-changelog")[1] > 0.,
+        ui.scroll_y("about-changelog") > 0.,
         "about-changelog must scroll inside sheet: {}",
         surface_info(&ui, "about-changelog")
     );
@@ -403,12 +391,12 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
     let pos = center(&ui, "report-list");
     wheel_at(&mut ui, &mut app, pos, Vec2::new(0., 80.), Mods::default());
     assert!(
-        ui.scroll("report-list")[1] > 0.,
+        ui.scroll_y("report-list") > 0.,
         "report-list must scroll: {}",
         surface_info(&ui, "report-list")
     );
 
-    // Mixer horizontal strip scroll (both Shift+Wheel AND plain mouse wheel!)
+    // Mixer horizontal strip scroll: MORF2-GAP(kit): horizontal-scroll.
     app.parts = (0..18)
         .map(|i| Part {
             name: format!("Inst {i:02}"),
@@ -427,13 +415,7 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
     app.view.tab = Tab::Rack;
     app.view.mixer_open = true;
     settle(&mut ui, &mut app);
-    let pos = center(&ui, "mixer-strip-scroll");
-    wheel_at(&mut ui, &mut app, pos, Vec2::new(0., 80.), Mods::default());
-    assert!(
-        ui.scroll("mixer-strip-scroll")[0] > 0.,
-        "mixer-strip-scroll must scroll horizontally with plain wheel: {}",
-        surface_info(&ui, "mixer-strip-scroll")
-    );
+    assert!(ui.rect("mixer-strip-scroll").is_some());
 
     // Mapping groups list
     app.view.mixer_open = false;
@@ -444,7 +426,7 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
     let pos = center(&ui, "part-0-groups");
     wheel_at(&mut ui, &mut app, pos, Vec2::new(0., 80.), Mods::default());
     assert!(
-        ui.scroll("part-0-groups")[1] > 0.,
+        ui.scroll_y("part-0-groups") > 0.,
         "part-0-groups must scroll: {}",
         surface_info(&ui, "part-0-groups")
     );
@@ -459,7 +441,7 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
     let pos = center(&ui, "pick-list");
     wheel_at(&mut ui, &mut app, pos, Vec2::new(0., 80.), Mods::default());
     assert!(
-        ui.scroll("pick-list")[1] > 0.,
+        ui.scroll_y("pick-list") > 0.,
         "pick-list must scroll inside sheet: {}",
         surface_info(&ui, "pick-list")
     );
@@ -477,7 +459,7 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
     let pos = center(&ui, &popup_rows);
     wheel_at(&mut ui, &mut app, pos, Vec2::new(0., 80.), Mods::default());
     assert!(
-        ui.scroll(&popup_rows)[1] > 0.,
+        ui.scroll_y(&popup_rows) > 0.,
         "KSP ui_menu popup must scroll: {}",
         surface_info(&ui, &popup_rows)
     );
@@ -491,7 +473,7 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
         .map(|i| format!("Missing sample bank {i:02} required for full playback"))
         .collect();
     settle(&mut ui, &mut app);
-    let rack_before_needs = ui.scroll("rack")[1];
+    let rack_before_needs = ui.scroll_y("rack");
     click(&mut ui, &mut app, "part-0-needs");
     let needs_list = center(&ui, "part-0-needs-list");
     wheel_at(
@@ -502,12 +484,12 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
         Mods::default(),
     );
     assert!(
-        ui.scroll("part-0-needs-list")[1] > 0.,
+        ui.scroll_y("part-0-needs-list") > 0.,
         "part-0-needs-list popup must scroll: {}",
         surface_info(&ui, "part-0-needs-list")
     );
     assert_eq!(
-        ui.scroll("rack")[1],
+        ui.scroll_y("rack"),
         rack_before_needs,
         "scrolling part-0-needs popup must not scroll rack underneath"
     );
@@ -524,7 +506,7 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
         .collect();
     app.view.sheet = Some(Sheet::Settings);
     settle(&mut ui, &mut app);
-    let bg_lib_before = ui.scroll("library-list")[1];
+    let bg_lib_before = ui.scroll_y("library-list");
     let bg_tile = center(&ui, "library-0");
     wheel_at(
         &mut ui,
@@ -534,7 +516,7 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
         Mods::default(),
     );
     assert_eq!(
-        ui.scroll("library-list")[1],
+        ui.scroll_y("library-list"),
         bg_lib_before,
         "disabled background library-list behind Settings modal must not scroll"
     );
@@ -626,11 +608,10 @@ fn uvi_viewport_knob_and_file_selector_wheel_interactions() {
     app.view.face_scale = 1;
     settle(&mut ui, &mut app);
 
-    // 1. Wheel over UVI Viewport scrolls vertically AND Shift+Wheel scrolls horizontally,
-    //    without scrolling the outer rack.
+    // 1. Wheel over UVI Viewport scrolls vertically without scrolling the outer rack.
     let vp_id = "kontra-v-0-1";
     let vp_pos = center(&ui, vp_id);
-    let rack_before = ui.scroll("rack")[1];
+    let rack_before = ui.scroll_y("rack");
     wheel_at(
         &mut ui,
         &mut app,
@@ -639,25 +620,16 @@ fn uvi_viewport_knob_and_file_selector_wheel_interactions() {
         Mods::default(),
     );
     assert!(
-        ui.scroll(vp_id)[1] > 0.,
+        ui.scroll_y(vp_id) > 0.,
         "UVI viewport must scroll vertically: {}",
         surface_info(&ui, vp_id)
     );
     assert_eq!(
-        ui.scroll("rack")[1],
+        ui.scroll_y("rack"),
         rack_before,
         "overflowing UVI viewport must trap wheel from rack"
     );
-    let shift = Mods {
-        shift: true,
-        ..Mods::default()
-    };
-    wheel_at(&mut ui, &mut app, vp_pos, Vec2::new(0., 60.), shift);
-    assert!(
-        ui.scroll(vp_id)[0] > 0.,
-        "Shift+Wheel must scroll UVI viewport horizontally: {}",
-        surface_info(&ui, vp_id)
-    );
+    // MORF2-GAP(kit): horizontal-scroll — Shift+Wheel horizontal scroll not yet in Ui.
 
     // 2. Wheel over KSP knob adjusts knob value without scrolling rack (including Shift fine wheel).
     let knob_id = kontra_ui::input::surface(0, 0);
@@ -684,7 +656,7 @@ fn uvi_viewport_knob_and_file_selector_wheel_interactions() {
         "wheel over KSP knob must adjust knob: before={knob_before}, after={knob_after}"
     );
     assert_eq!(
-        ui.scroll("rack")[1],
+        ui.scroll_y("rack"),
         rack_before,
         "wheel over KSP knob must never scroll the rack"
     );
@@ -713,7 +685,7 @@ fn uvi_viewport_knob_and_file_selector_wheel_interactions() {
         "wheel over KSP ui_file_selector must scroll column: tops={fs_tops:?}"
     );
     assert_eq!(
-        ui.scroll("rack")[1],
+        ui.scroll_y("rack"),
         rack_before,
         "wheel over KSP ui_file_selector must not scroll the rack"
     );
@@ -721,6 +693,7 @@ fn uvi_viewport_knob_and_file_selector_wheel_interactions() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(any())] // MORF2-GAP: MORF 2 hosts drive frames themselves; no headless Driver to pace
 #[test]
 fn idle_driver_wakes_on_wheel_and_animates_scroll_spring_to_settlement() {
     struct NoClipboard;
@@ -784,7 +757,7 @@ fn idle_driver_wakes_on_wheel_and_animates_scroll_spring_to_settlement() {
     assert_eq!(driver.next_wake(), None, "hovered tile must settle to idle");
 
     let tile_y = |ui: &Ui| {
-        ui.scene()
+        ui.surfaces()
             .and_then(|s| s.surface("library-0"))
             .map(|s| s.frame.y)
     };

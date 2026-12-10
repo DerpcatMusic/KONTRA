@@ -133,8 +133,9 @@ impl Engine {
         self.queue(at, n, Some(ty), effect, None)
     }
 
-    pub(crate) fn set_reverb_network(
+    pub(crate) fn set_reverb_network_with(
         &mut self,
+        script: &crate::ScriptPlan,
         n: i32,
         group: i32,
         slot: i32,
@@ -142,7 +143,7 @@ impl Engine {
     ) -> bool {
         let network = usize::try_from(n)
             .ok()
-            .and_then(|n| self.script()?.reverb_networks.get(n).cloned());
+            .and_then(|n| script.reverb_networks.get(n).cloned());
         let init = self.in_init();
         let Some(slot_now) = self.effect_mut(group, slot, generic) else {
             return false;

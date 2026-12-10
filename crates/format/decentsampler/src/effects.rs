@@ -288,9 +288,11 @@ fn translate_effect(
                 makeup_db: clamped("outputGain", 0.0, -24.0, 24.0) + input_db,
                 makeup_slope: 0.0,
                 link: true,
+                link_mode: ir::CompLinkMode::StereoMax,
                 mix: 1.0,
                 detector: ir::Detector::Input,
                 sidechain_hz: None,
+                sidechain_bus: None,
             };
             unit(ir::EffectKind::Compressor(compressor))
         }

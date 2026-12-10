@@ -170,6 +170,7 @@ pub fn plan(script: &Script, saved: &[String], data: &[(String, Vec<u8>)]) -> Sc
             .iter()
             .map(|(cell, text)| (*cell, Text::from_str_cut(text).0))
             .collect(),
+        midi_channel: None,
     }
 }
 
@@ -336,9 +337,22 @@ fn controls(script: &Script) -> Controls {
         .collect();
     menus.sort_unstable();
     let mut kinds = vec![0; script.variables.len()];
+    let mut declared_grid = vec![[0; 2]; script.variables.len()];
     for c in &script.controls {
         if let Some(k) = kinds.get_mut(c.variable as usize) {
             *k = c.kind as u8;
+        }
+        if matches!(
+            c.kind,
+            ControlKind::Label | ControlKind::Table | ControlKind::Wavetable | ControlKind::Xy
+        ) && let (Some(&w), Some(&h), Some(slot)) = (
+            c.params.first(),
+            c.params.get(1),
+            declared_grid.get_mut(c.variable as usize),
+        ) && w > 0
+            && h > 0
+        {
+            *slot = [w, h];
         }
     }
     let names = (script.variables.iter().zip(&kinds))
@@ -368,12 +382,12 @@ fn controls(script: &Script) -> Controls {
         ]
         .map(|name| symbol(script, name)),
         kinds,
+        declared_grid,
         shape_pars: [
-            "$CONTROL_PAR_TYPE",
-            "$CONTROL_PAR_WIDTH",
-            "$CONTROL_PAR_HEIGHT",
-        ]
-        .map(|name| symbol(script, name)),
+            symbol(script, "$CONTROL_PAR_TYPE"),
+            look_par(script, "$CONTROL_PAR_WIDTH"),
+            look_par(script, "$CONTROL_PAR_HEIGHT"),
+        ],
         laws: laws(script),
         names,
         named: NAMED
@@ -555,7 +569,10 @@ enum Read {
 pub(crate) fn look_par(script: &Script, name: &str) -> i32 {
     match symbol(script, name) {
         i32::MIN => {
-            let k = LOOK.iter().position(|l| *l == name).unwrap_or(LOOK.len());
+            let k = LOOK.iter().position(|l| *l == name).unwrap_or_else(|| {
+                debug_assert!(false, "LookPars entry missing from LOOK table: {name}");
+                LOOK.len()
+            });
             SYMBOL_BASE + (script.symbols.len() + k) as i32
         }
         id => id,
@@ -573,6 +590,8 @@ fn look(script: &Script) -> LookPars {
         default: par("$CONTROL_PAR_DEFAULT_VALUE"),
         pos_x: par("$CONTROL_PAR_POS_X"),
         pos_y: par("$CONTROL_PAR_POS_Y"),
+        pos_x_px: par("pos_x_px"),
+        pos_y_px: par("pos_y_px"),
         hide: par("$CONTROL_PAR_HIDE"),
         grid_x: par("$CONTROL_PAR_GRID_X"),
         grid_y: par("$CONTROL_PAR_GRID_Y"),
@@ -682,6 +701,7 @@ pub fn lua_plan(compiled: kontra_lua::Compiled) -> ScriptPlan {
         // A held-back NoteOff keeps the posted note (`_onRelease` posts it).
         held_release_ends_children: false,
         links: Vec::new(),
+        midi_channel: None,
     }
 }
 
@@ -701,5 +721,61 @@ mod folder_tests {
                 .as_str(),
             r"/library/foo\bar/"
         );
+    }
+
+    #[test]
+    fn look_pars_have_distinct_ids_even_when_unreferenced_in_script() {
+        let script = kontra_ksp::compile("on init\n  declare ui_label $l(6, 2)\nend on", &[])
+            .expect("valid ksp");
+        let c = super::controls(&script);
+        let l = c.look;
+        let ids = [
+            l.text,
+            l.label,
+            l.help,
+            l.unit,
+            l.default,
+            l.pos_x,
+            l.pos_y,
+            l.pos_x_px,
+            l.pos_y_px,
+            l.hide,
+            l.grid_x,
+            l.grid_y,
+            l.grid_width,
+            l.grid_height,
+            l.steps_shown,
+            l.meter,
+            l.meter_group,
+            l.meter_generic,
+            l.picture,
+            l.picture_state,
+            l.wf_zone,
+            l.wf_flags,
+            l.wf_cursor,
+            l.wf_prop_cursor,
+            l.wf_prop_flags,
+            l.wf_highlight,
+            l.wf_drag_note,
+            l.wf_prop_table,
+            l.wf_prop_highlight,
+            l.wf_prop_drag_note,
+            l.filepath,
+            l.basepath,
+            l.file_type,
+            c.shape_pars[1],
+            c.shape_pars[2],
+        ];
+        assert!(
+            ids.iter().all(|&id| id != i32::MIN),
+            "no LookPars or shape_pars width/height id may be i32::MIN"
+        );
+        let unique: std::collections::HashSet<i32> = ids.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            ids.len(),
+            "all synthetic LookPars ids must be unique (no LOOK.len() collisions)"
+        );
+        assert_eq!(c.declared_grid[0], [6, 2]);
     }
 }

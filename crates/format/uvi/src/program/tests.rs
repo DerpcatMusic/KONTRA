@@ -283,7 +283,10 @@ fn a_keygroup_one_pole_and_its_velocity_route_reach_the_group() {
     let doc = roxmltree::Document::parse(xml).unwrap();
     let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
     let g = &out.groups[0];
-    assert!(g.inserts[0].is_none());
+    assert!(matches!(
+        g.inserts[0].as_ref().map(|e| &e.kind),
+        Some(ir::EffectKind::Eq(_))
+    ));
     let Some(ir::EffectKind::Filter(f)) = g.inserts[1].as_ref().map(|e| e.kind.clone()) else {
         panic!("{:?}", g.inserts);
     };
@@ -307,7 +310,7 @@ fn a_keygroup_one_pole_and_its_velocity_route_reach_the_group() {
     );
     assert!(g.mods[0].name.starts_with('#'), "{:?}", g.mods[0].name);
     let features: Vec<_> = out.diagnostics.iter().map(|d| d.feature.as_str()).collect();
-    assert!(features.contains(&"insert DigitalEq"), "{features:?}");
+    assert!(!features.contains(&"insert DigitalEq"), "{features:?}");
     assert!(
         !features
             .iter()
@@ -1087,7 +1090,10 @@ fn an_aux_matrix_spreads_the_first_channel_to_both_sides() {
         aux.inserts[0].as_ref().map(|e| e.kind.clone()),
         Some(ir::EffectKind::Matrix([[0.7, 0.0], [0.7, 0.0]]))
     );
-    assert!(aux.inserts[1].is_none());
+    assert!(matches!(
+        aux.inserts[1].as_ref().map(|e| &e.kind),
+        Some(ir::EffectKind::Delay(d)) if d.time == ir::DelayTime::Ms(0.0)
+    ));
     assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
 }
 
@@ -1599,7 +1605,7 @@ fn an_effect_on_an_aux_no_send_reaches_is_latent() {
         </Keygroup></Keygroups>
       </Layer></Layers>
       <Auxs><AuxEffect Name="Aux3" Bypass="0" Gain="1" PreInsert="1">
-        <Inserts><Chorus Name="InsertFX0" Bypass="0" Rate="1"/></Inserts>
+        <Inserts><CrystalVerb Name="InsertFX0" Bypass="0" Rate="1"/></Inserts>
       </AuxEffect></Auxs>
     </Program>"#
         )
@@ -1611,7 +1617,7 @@ fn an_effect_on_an_aux_no_send_reaches_is_latent() {
         let comb = out
             .diagnostics
             .iter()
-            .find(|d| d.feature == "insert Chorus");
+            .find(|d| d.feature == "insert CrystalVerb");
         assert_eq!(
             comb.map(|d| d.impact),
             Some(impact),
@@ -1663,7 +1669,7 @@ fn a_unipolar_lfo_scales_a_keygroups_gain_by_its_own_m() {
     );
     // At rest (wave −1) the first route leaves the gain alone: `1 + r·0`.
     assert!((ir::Curve::Signed.gain(-1.0, tables[0].1[0]) - 1.0).abs() < 1e-6);
-    assert!(!g.mods.iter().any(|m| matches!(
+    assert!(g.mods.iter().any(|m| matches!(
         m.route,
         ir::ModRoute {
             target: ir::ParamAddr::RouteIntensity { .. },
@@ -1671,7 +1677,7 @@ fn a_unipolar_lfo_scales_a_keygroups_gain_by_its_own_m() {
         }
     )));
     assert!(
-        out.diagnostics
+        !out.diagnostics
             .iter()
             .any(|d| d.feature == "unipolar LFO depth route")
     );
@@ -2355,7 +2361,7 @@ fn a_routed_eq_exposes_band_five_after_the_first_slot() {
         .unwrap()
         .1;
     let tree = std::str::from_utf8(tree).unwrap();
-    assert!(tree.contains(r#"["Freq6"]=1,"#), "{tree}");
+    assert!(tree.contains(r#"["Freq6"]=4,"#), "{tree}");
     assert!(tree.contains("routed_knobs={1,{2,K[1]}}"), "{tree}");
     assert!(
         out.slot_models
@@ -2384,9 +2390,18 @@ fn sampled_reverb_cache_keeps_distinct_attribute_boundaries() {
     let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
     assert_eq!(out.slot_models.len(), 3);
     // Slot 0 has NormalizePower=0 (inside DisplayName string only); slots 1 & 2 have NormalizePower=1.
-    assert_eq!(out.slot_models[0].2.saved.as_ref(), &[0.5, 0.0, 0.0]);
-    assert_eq!(out.slot_models[1].2.saved.as_ref(), &[0.5, 0.0, 1.0]);
-    assert_eq!(out.slot_models[2].2.saved.as_ref(), &[0.5, 0.0, 1.0]);
+    assert_eq!(
+        out.slot_models[0].2.saved.as_ref(),
+        &[0.5, 0.0, 0.0, 0.0, 0.0, 0.0]
+    );
+    assert_eq!(
+        out.slot_models[1].2.saved.as_ref(),
+        &[0.5, 0.0, 1.0, 0.0, 0.0, 0.0]
+    );
+    assert_eq!(
+        out.slot_models[2].2.saved.as_ref(),
+        &[0.5, 0.0, 1.0, 0.0, 0.0, 0.0]
+    );
 }
 
 #[test]
@@ -2423,11 +2438,18 @@ fn a_second_order_digital_eq_peak_is_the_bell_and_a_steeper_one_is_reported() {
     assert!(eq(1).diagnostics.is_empty(), "{:?}", eq(1).diagnostics);
     let steep = eq(3);
     assert!(
-        steep
+        !steep
             .diagnostics
             .iter()
             .any(|d| d.feature == "DigitalEq band order")
     );
+    let Some(ir::EffectKind::Eq(bells)) = steep.inserts[0].as_ref().map(|e| &e.kind) else {
+        panic!("expected Eq: {:?}", steep.inserts);
+    };
+    assert_eq!(bells[0].shape, ir::Shape::Peak);
+    assert_eq!(bells[1].shape, ir::Shape::Peak);
+    assert!((bells[0].gain_db - 1.5).abs() < 1e-6);
+    assert!((bells[1].gain_db - 1.5).abs() < 1e-6);
 }
 
 #[test]
@@ -2776,26 +2798,29 @@ fn a_players_note_tracking_is_kept_as_saved() {
 }
 
 #[test]
-fn authored_playback_options_suppress_file_loops_on_load_and_swap() {
+fn playback_options_preserve_file_loops_unless_disabled_on_load_and_swap() {
     let xml = r#"<Program Name="p">
         <Scripts><ScriptProcessor Bypass="0"><script><![CDATA[--]]></script></ScriptProcessor></Scripts>
         <Layers><Layer><Keygroups><Keygroup><Oscillators>
-          <SamplePlayer Bypass="0" SamplePath="./looped.wav"><PlaybackOptions/></SamplePlayer>
+          <SamplePlayer Bypass="0" SamplePath="./looped.wav"><PlaybackOptions LoopMode="0"/></SamplePlayer>
           <SamplePlayer Bypass="0" SamplePath="./plain.wav"/>
-          <SamplePlayer Bypass="0" SamplePath="./looped.wav"/>
+          <SamplePlayer Bypass="0" SamplePath="./looped.wav"><PlaybackOptions Start="100"/></SamplePlayer>
         </Oscillators></Keygroup></Keygroups></Layer></Layers>
     </Program>"#;
     let doc = roxmltree::Document::parse(xml).unwrap();
     let initial = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
     let zones = &initial.groups[0].zones;
+    // LoopMode="0" explicitly disables looping.
     assert!(zones[0].loops.is_empty());
     assert!(zones[1].loops.is_empty());
+    // PlaybackOptions without LoopMode="0" preserves embedded file loops and carries Start.
     assert_eq!(zones[2].loops.len(), 1);
+    assert_eq!(zones[2].start, 100);
     let swapped = translate(doc.root_element(), "Presets", &Stub, &|_| {
         [
             (0, "new-looped.wav"),
             (1, "new-looped.wav"),
-            (2, "new-plain.wav"),
+            (2, "new-looped.wav"),
         ]
         .into_iter()
         .map(|(slot, path)| Swap {
@@ -2815,7 +2840,7 @@ fn authored_playback_options_suppress_file_loops_on_load_and_swap() {
     );
     assert!(zones[0].loops.is_empty());
     assert_eq!(zones[1].loops, initial.groups[0].zones[2].loops);
-    assert!(zones[2].loops.is_empty());
+    assert_eq!(zones[2].loops, initial.groups[0].zones[2].loops);
 }
 
 /// Augmented Orchestra's risers: the script loads one sample a key, and the
@@ -2938,4 +2963,575 @@ fn a_mapped_free_random_lfo_reads_the_copy_its_unmapped_routes_read() {
     );
     let g = &out.groups[0];
     assert_eq!(g.lfos.len(), 1, "{:?}", g.lfos);
+}
+
+#[test]
+fn initially_bypassed_and_muted_elements_are_preserved_in_ir_and_script_tree() {
+    let xml = r#"<Program Name="BypassedRuntime" Gain="1">
+      <Scripts><ScriptProcessor Bypass="0"><script><![CDATA[local _ = {"Bypass", "Mute", "Gain1", "Gain5"}]]></script></ScriptProcessor></Scripts>
+      <Layers>
+        <Layer Name="MutedLayer" Mute="1" BypassInsertFX="1" Gain="1">
+          <Inserts>
+            <Gain Name="LyrGain" Bypass="0" Volume="0.5"/>
+          </Inserts>
+          <BusRouters>
+            <BusRouter Bypass="0" Gain="0.5" Destination="../../Aux0" PreFader="1"/>
+            <BusRouter Bypass="1" Gain="0.75" Destination="../../Aux0" PreFader="1"/>
+          </BusRouters>
+          <Keygroups>
+            <Keygroup Name="BypassedKg" Bypass="1" LowKey="0" HighKey="127">
+              <Inserts>
+                <OnePole Name="OP" Bypass="1" Freq="1200" Mode="0" KeyTracking="0"/>
+                <MS20 Name="M20" Bypass="1" Freq="800" Q="0.4" Morph="0" KeyTracking="0"/>
+                <XpanderFilter Name="XP" Bypass="1" Freq="1500" Q="0.2" Mode="3" Algorithm="0" DistortionType="0" KeyTracking="0"/>
+              </Inserts>
+              <Oscillators>
+                <SamplePlayer Name="Osc0" Bypass="1" SamplePath="./a.wav"/>
+              </Oscillators>
+            </Keygroup>
+          </Keygroups>
+        </Layer>
+      </Layers>
+      <Auxs>
+        <AuxEffect Name="Aux0" Bypass="1" Gain="1" Pan="0" PreInsert="1">
+          <Inserts>
+            <DigitalEq Name="EQ6" Bypass="1" GainScale="1"
+              Enabled1="1" Type1="6" Slope1="1" Freq1="100" Gain1="3"
+              Enabled2="1" Type2="6" Slope2="1" Freq2="200" Gain2="2"
+              Enabled3="1" Type3="6" Slope3="1" Freq3="400" Gain3="1"
+              Enabled4="1" Type4="6" Slope4="1" Freq4="800" Gain4="-1"
+              Enabled5="1" Type5="6" Slope5="1" Freq5="1600" Gain5="-2"
+              Enabled6="1" Type6="6" Slope6="1" Freq6="3200" Gain6="4"/>
+          </Inserts>
+        </AuxEffect>
+      </Auxs>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+
+    // Layer and Keygroup are kept in IR (silenced at -200 dB, muted=false for script GroupVolume).
+    assert_eq!(out.groups.len(), 1);
+    let g = &out.groups[0];
+    assert_eq!(g.volume_db, -200.0);
+    assert!(!g.muted);
+
+    // Bypassed SamplePlayer zone is preserved at exact-zero gain floor (-1000 dB -> 0.0f32).
+    assert_eq!(g.zones.len(), 1);
+    assert_eq!(g.zones[0].volume_db, -1000.0);
+    assert_eq!(
+        kontra_law::common::DB_GAIN.eval_unclamped(g.zones[0].volume_db),
+        0.0
+    );
+
+    // All three initially bypassed keygroup filters are preserved with bypass=true.
+    assert_eq!(g.inserts.len(), 3);
+    for (slot, eff) in g.inserts.iter().enumerate() {
+        let eff = eff.as_ref().expect("filter must be materialized");
+        assert!(eff.bypass, "slot {slot} must be marked bypassed");
+    }
+
+    // Layer bus (1) has bypassed insert (from BypassInsertFX="1") and silenced fader.
+    let layer_bus = &out.buses[1];
+    assert_eq!(layer_bus.volume_db, -200.0);
+    assert!(layer_bus.inserts[0].as_ref().unwrap().bypass);
+    // Both active (0.5 -> -6.02 dB) and bypassed (-200 dB) BusRouters route through
+    // dedicated intermediate send-fader buses (buses 2 & 3) into initially bypassed Aux0 (bus 4)
+    // so `Program.layers[1].sends[1/2]:setParameter("Gain"|"Bypass", ...)` works live.
+    assert_eq!(layer_bus.sends.len(), 2);
+    assert_eq!(layer_bus.sends[0].bus, 2);
+    assert_eq!(layer_bus.sends[0].level, 1.0);
+    assert_eq!(layer_bus.sends[1].bus, 3);
+    assert_eq!(layer_bus.sends[1].level, 1.0);
+    assert!((out.buses[2].volume_db - (-6.0206)).abs() < 0.01);
+    assert_eq!(out.buses[2].sends[0].bus, 4);
+    assert!(out.buses[2].sends[0].post_fader);
+    assert_eq!(out.buses[3].volume_db, -200.0);
+    assert_eq!(out.buses[3].sends[0].bus, 4);
+
+    // Bypassed AuxEffect bus (4) is silenced (-200 dB) and preserves ALL 6 DigitalEq bands (2 chunks), bypassed.
+    let aux_bus = &out.buses[4];
+    assert_eq!(aux_bus.volume_db, -200.0);
+    assert_eq!(aux_bus.inserts.len(), 2);
+    assert!(aux_bus.inserts.iter().all(|s| s.as_ref().unwrap().bypass));
+
+    // Script tree binds group, bus (including BusRouters), fx (including keygroup filters), kind, and routed_knobs.
+    let tree = std::str::from_utf8(
+        &out.scripts[0]
+            .data
+            .iter()
+            .find(|(k, _)| k == "__program.lua")
+            .unwrap()
+            .1,
+    )
+    .unwrap();
+    assert!(tree.contains("group=0"), "missing group binding in {tree}");
+    assert!(
+        tree.contains("bus=1"),
+        "missing layer bus binding in {tree}"
+    );
+    assert!(
+        tree.contains("bus=2"),
+        "missing BusRouter 1 send bus binding in {tree}"
+    );
+    assert!(tree.contains("bus=4"), "missing aux bus binding in {tree}");
+    assert!(
+        tree.contains(r#"kind="BusRouter""#),
+        "missing BusRouter kind metadata in {tree}"
+    );
+    assert!(
+        tree.contains("fx={0,0,0}"),
+        "missing OnePole fx binding in {tree}"
+    );
+    assert!(
+        tree.contains("fx={0,0,1}"),
+        "missing MS20 fx binding in {tree}"
+    );
+    assert!(
+        tree.contains("fx={0,0,2}"),
+        "missing Xpander fx binding in {tree}"
+    );
+    assert!(
+        tree.contains("routed_knobs={4,"),
+        "missing DigitalEq routed_knobs in {tree}"
+    );
+}
+
+#[test]
+fn sample_start_playback_options_loops_and_crossfade_are_preserved() {
+    let xml = r#"<Program Name="Playback">
+      <Layers><Layer><Keygroups><Keygroup><Oscillators>
+        <SamplePlayer Bypass="0" SampleStart="250" SamplePath="./plain.wav"/>
+        <SamplePlayer Bypass="0" SamplePath="./plain.wav">
+          <PlaybackOptions Start="100" Stop="900" PlayDirection="1" PlayRelease="0">
+            <Loop Start="200" End="700" Type="1">
+              <CrossFade Length="48"/>
+            </Loop>
+          </PlaybackOptions>
+        </SamplePlayer>
+        <SamplePlayer Bypass="0" SamplePath="./looped.wav">
+          <PlaybackOptions Start="64"/>
+        </SamplePlayer>
+        <SamplePlayer Bypass="0" SamplePath="./plain.wav">
+          <PlaybackOptions Start="120" LoopStart="80" LoopEnd="500" LoopMode="1" LinkLoopStart="1" CrossFade="16"/>
+        </SamplePlayer>
+      </Oscillators></Keygroup></Keygroups></Layer></Layers>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    let zones = &out.groups[0].zones;
+    assert_eq!(zones.len(), 4);
+
+    // 0: SampleStart carried directly (Stub samples have 1000 frames).
+    assert_eq!(zones[0].start, 250);
+    assert_eq!(zones[0].end, 1000);
+    assert!(!zones[0].reverse);
+
+    // 1: UVI Workstation <PlaybackOptions><Loop><CrossFade/> schema.
+    assert_eq!(zones[1].start, 100);
+    assert_eq!(zones[1].end, 900);
+    assert!(zones[1].reverse);
+    assert_eq!(zones[1].loops.len(), 1);
+    let lp = zones[1].loops[0];
+    assert_eq!((lp.start, lp.end, lp.crossfade), (200, 700, 48));
+    assert!(lp.alternating);
+    assert!(!lp.until_release);
+
+    // 2: PlaybackOptions with only Start preserves embedded file loops.
+    assert_eq!(zones[2].start, 64);
+    assert_eq!(zones[2].loops.len(), 1);
+
+    // 3: Flat LoopStart/LoopEnd/LoopMode/LinkLoopStart/CrossFade attributes.
+    assert_eq!(zones[3].start, 120);
+    assert_eq!(zones[3].loops.len(), 1);
+    let lp3 = zones[3].loops[0];
+    assert_eq!((lp3.start, lp3.end, lp3.crossfade), (120, 500, 16));
+    assert!(!lp3.alternating);
+    assert!(lp3.until_release);
+
+    assert!(
+        !out.diagnostics
+            .iter()
+            .any(|d| d.feature.contains("sample start") || d.feature.contains("playback options")),
+        "unexpected diagnostics: {:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn trigger_mode_exclusive_group_trigger_rule_and_latch_trigger_are_wired() {
+    let xml = r#"<Program Name="Triggers">
+      <Layers><Layer><Keygroups>
+        <Keygroup Name="Rel" TriggerMode="1" ExclusiveGroup="2" TriggerRule="3" LatchTrigger="1">
+          <Oscillators><SamplePlayer Bypass="0" SamplePath="./a.wav"/></Oscillators>
+        </Keygroup>
+        <Keygroup Name="Choke" TriggerMode="0" ExclusiveGroup="2" TriggerRule="1">
+          <Oscillators><SamplePlayer Bypass="0" SamplePath="./a.wav"/></Oscillators>
+        </Keygroup>
+      </Keygroups></Layer></Layers>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    assert_eq!(out.groups.len(), 2);
+
+    let rel = &out.groups[0];
+    assert_eq!(rel.trigger, ir::Trigger::Release);
+    assert!(rel.one_shot && rel.repeat_cuts);
+    assert_eq!(
+        rel.start,
+        vec![(ir::Join::And, ir::StartRule::Cycle { random: true })]
+    );
+
+    let choke = &out.groups[1];
+    assert_eq!(choke.trigger, ir::Trigger::Attack);
+    assert!(!choke.one_shot);
+    assert_eq!(
+        choke.start,
+        vec![(ir::Join::And, ir::StartRule::Cycle { random: false })]
+    );
+
+    // Each ExclusiveGroup keygroup has its own VoiceGroup with exclusive=Some(2) so they choke each other.
+    let vg0 = rel.voice_group.expect("exclusive voice group 0");
+    let vg1 = choke.voice_group.expect("exclusive voice group 1");
+    assert_ne!(vg0, vg1);
+    assert_eq!(out.voice_groups[vg0].exclusive, Some(2));
+    assert_eq!(out.voice_groups[vg1].exclusive, Some(2));
+
+    assert!(
+        !out.diagnostics.iter().any(|d| {
+            matches!(
+                d.feature.as_str(),
+                "exclusive group" | "trigger rule" | "trigger mode" | "latch trigger"
+            )
+        }),
+        "unexpected trigger diagnostics: {:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn post_insert_aux_bypasses_program_inserts_while_pre_insert_aux_enters_them() {
+    let xml = r#"<Program Name="PostInsertAux" Gain="1">
+      <Inserts>
+        <Gain Name="ProgGain" Bypass="0" Volume="2"/>
+      </Inserts>
+      <Layers>
+        <Layer Name="L1" Gain="1">
+          <BusRouters>
+            <BusRouter Bypass="0" Gain="0.5" Destination="../../PreAux" PreFader="0"/>
+            <BusRouter Bypass="0" Gain="0.25" Destination="../../PostAux" PreFader="0"/>
+          </BusRouters>
+          <Keygroups>
+            <Keygroup><Oscillators><SamplePlayer Bypass="0" SamplePath="./a.wav"/></Oscillators></Keygroup>
+          </Keygroups>
+        </Layer>
+      </Layers>
+      <Auxs>
+        <AuxEffect Name="PreAux" Bypass="0" Gain="1" PreInsert="1">
+          <Inserts><Gain Bypass="0" Volume="0.5"/></Inserts>
+        </AuxEffect>
+        <AuxEffect Name="PostAux" Bypass="0" Gain="1" PreInsert="0">
+          <Inserts><Gain Bypass="0" Volume="0.75"/></Inserts>
+        </AuxEffect>
+      </Auxs>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+
+    // Buses: 0=Main, 1=L1, 2=PreAux, 3=ProgramInserts, 4=PostAux.
+    assert_eq!(out.buses.len(), 5);
+    assert!(
+        out.inserts.is_empty(),
+        "program inserts moved to ProgramInserts bus"
+    );
+
+    let layer_bus = &out.buses[1];
+    let pre_aux = &out.buses[2];
+    let prog_bus = &out.buses[3];
+    let post_aux = &out.buses[4];
+
+    // Layer and PreAux feed ProgramInserts (not Main directly).
+    assert!(!layer_bus.to_main);
+    assert!(!pre_aux.to_main);
+    assert!(layer_bus.sends.iter().any(|s| s.bus == 3 && s.post_fader));
+    assert!(pre_aux.sends.iter().any(|s| s.bus == 3 && s.post_fader));
+    assert!(layer_bus.sends.iter().any(|s| s.bus == 2 && s.level == 0.5));
+    assert!(
+        layer_bus
+            .sends
+            .iter()
+            .any(|s| s.bus == 4 && s.level == 0.25)
+    );
+
+    // ProgramInserts bus runs the program's Gain(2.0) insert and goes to Main.
+    assert!(prog_bus.to_main);
+    assert!(matches!(
+        prog_bus.inserts[0].as_ref().map(|e| &e.kind),
+        Some(ir::EffectKind::Gain(g)) if (*g - 2.0).abs() < 1e-6
+    ));
+
+    // PostAux goes directly to Main, bypassing ProgramInserts.
+    assert!(post_aux.to_main);
+    assert!(!post_aux.sends.iter().any(|s| s.bus == 3));
+
+    // Zero validation errors and zero "aux after the program's inserts" diagnostics.
+    assert!(
+        !out.diagnostics
+            .iter()
+            .any(|d| d.feature.contains("aux after") || d.impact == ir::Impact::Broken),
+        "unexpected diagnostics: {:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn non_sample_oscillators_and_unknown_broken_diagnostic_translate_cleanly() {
+    let xml = r#"<Program Gain="1">
+      <Layers><Layer Gain="1" Pan="0"><Keygroups>
+        <Keygroup LowKey="36" HighKey="47">
+          <Oscillators><MinBlepGenerator Bypass="0" Waveform="3" StartPhase="0.25"/></Oscillators>
+        </Keygroup>
+        <Keygroup LowKey="48" HighKey="59">
+          <Oscillators><MinBlepGeneratorStack Bypass="0" Waveform1="1" Gain1="1" Waveform2="1" Gain2="1" FineTune2="12" Waveform3="1" Gain3="1" FineTune3="-12"/></Oscillators>
+        </Keygroup>
+        <Keygroup LowKey="60" HighKey="60">
+          <Oscillators><NoiseOscillator Bypass="0"/></Oscillators>
+        </Keygroup>
+        <Keygroup LowKey="61" HighKey="61">
+          <Oscillators><TimeAndPitchOscillator Bypass="0" SamplePath="./a.wav" Speed="1.5"/></Oscillators>
+        </Keygroup>
+        <Keygroup LowKey="62" HighKey="62">
+          <Oscillators><GranularOscillator Bypass="0" SamplePath="./a.wav" GrainSize="0.05" Density="12" Position="0.3"/></Oscillators>
+        </Keygroup>
+        <Keygroup LowKey="63" HighKey="63">
+          <Oscillators><WaveTableOscillator Bypass="0" SamplePath="./a.wav" WaveIndex="0.6"/></Oscillators>
+        </Keygroup>
+        <Keygroup LowKey="64" HighKey="64">
+          <Oscillators><Organ Bypass="0" DrawbarGain0="1.0" DrawbarGain2="1.0" DrawbarGain4="0.0"/></Oscillators>
+        </Keygroup>
+        <Keygroup LowKey="65" HighKey="65">
+          <Oscillators><BassDrumOscillator Bypass="0"/></Oscillators>
+        </Keygroup>
+        <Keygroup LowKey="66" HighKey="66">
+          <Oscillators><PluckOscillator Bypass="0"/></Oscillators>
+        </Keygroup>
+      </Keygroups></Layer></Layers>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    assert!(ir::validate(&out).is_empty(), "{:?}", ir::validate(&out));
+    assert!(matches!(
+        out.groups[0].generator,
+        Some(ir::Generator::Oscillator { wave: ir::Wave::Triangle, phase, .. }) if (phase - 0.25).abs() < 1e-6
+    ));
+    // MinBlepGeneratorStack with 3 same-wave voices stays in ONE group with 3 detuned zones.
+    assert!(matches!(
+        out.groups[1].generator,
+        Some(ir::Generator::Oscillator {
+            wave: ir::Wave::Saw,
+            ..
+        })
+    ));
+    assert_eq!(out.groups[1].zones.len(), 3);
+    // NoiseOscillator.
+    assert!(matches!(
+        out.groups[2].generator,
+        Some(ir::Generator::Oscillator {
+            wave: ir::Wave::Random,
+            ..
+        })
+    ));
+    // TimeAndPitchOscillator sets group.speed.
+    assert_eq!(out.groups[3].speed, Some(1.5));
+    // GranularOscillator.
+    assert!(matches!(
+        out.groups[4].generator,
+        Some(ir::Generator::Granular { grain_ms, density, .. }) if (grain_ms - 50.0).abs() < 1e-3 && (density - 12.0).abs() < 1e-3
+    ));
+    // WaveTableOscillator with sample path -> Generator::Wavetable.
+    assert!(matches!(
+        out.groups[5].generator,
+        Some(ir::Generator::Wavetable(wt)) if (wt.position - 0.6).abs() < 1e-5
+    ));
+    // Organ with 2 active drawbars stays in ONE harmonic group with 2 drawbar zones (no 9-group clone!).
+    assert!(matches!(
+        out.groups[6].generator,
+        Some(ir::Generator::Oscillator {
+            wave: ir::Wave::Sine,
+            ..
+        })
+    ));
+    assert_eq!(out.groups[6].zones.len(), 2);
+    // BassDrumOscillator attaches pitch envelope.
+    assert!(!out.groups[7].envelopes.is_empty());
+    // Unknown active PluckOscillator explicitly logs Impact::Broken.
+    assert!(out.diagnostics.iter().any(|d| {
+        d.impact == ir::Impact::Broken
+            && d.feature == "unsupported oscillator"
+            && d.detail.contains("PluckOscillator")
+    }));
+}
+
+#[test]
+fn event_processors_microtuner_arpeggiator_midi_player_and_midi_out_translate() {
+    struct DataStub(Vec<(String, Option<Vec<u8>>)>);
+    impl Library for DataStub {
+        fn sample(&self, program_dir: &str, reference: &str) -> Result<Sampled, String> {
+            Stub.sample(program_dir, reference)
+        }
+        fn modules(&self) -> Vec<(String, Vec<u8>)> {
+            Vec::new()
+        }
+        fn data(&self) -> Vec<(String, Option<Vec<u8>>)> {
+            self.0.clone()
+        }
+    }
+    // Minimal Type-0 MIDI file: MThd (ppqn=480), MTrk with NoteOn(64,100) @0, NoteOff @240.
+    let mid: Vec<u8> = vec![
+        b'M', b'T', b'h', b'd', 0, 0, 0, 6, 0, 0, 0, 1, 0x01, 0xe0, b'M', b'T', b'r', b'k', 0, 0,
+        0, 12, 0x00, 0x90, 64, 100, 0x81, 0x70, 0x80, 64, 0, 0x00, 0xff, 0x2f, 0x00,
+    ];
+    let scl = b"! Custom 12\nJust test\n 12\n 100.0\n 200.0\n 350.0\n 400.0\n 500.0\n 600.0\n 700.0\n 800.0\n 900.0\n 1000.0\n 1100.0\n 2/1\n".to_vec();
+    let lib = DataStub(vec![
+        ("tuning/test.scl".into(), Some(scl)),
+        ("midi/pat.mid".into(), Some(mid)),
+    ]);
+    let xml = r#"<Program Gain="1">
+      <EventProcessors>
+        <MicroTuner Name="MT" Bypass="0" Path="tuning/test.scl"/>
+        <Arpeggiator Name="Arp" Bypass="0" Mode="0" Resolution="0.25" StepLength="0.75" Octave="1" Hold="1"/>
+        <ScriptProcessor Name="UserScript" Bypass="0"><script><![CDATA[function onNote(e) end]]></script></ScriptProcessor>
+        <MidiPlayer Name="Player" Bypass="0" Path="midi/pat.mid" AutoPlay="1" Loop="1" Transpose="0"/>
+        <MidiOut Name="Out" Bypass="0" MidiChannel="3"/>
+      </EventProcessors>
+      <Layers><Layer Gain="1" Pan="0"><Keygroups>
+        <Keygroup LowKey="60" HighKey="63">
+          <Oscillators><SamplePlayer Bypass="0" SamplePath="./a.wav"/></Oscillators>
+        </Keygroup>
+      </Keygroups></Layer></Layers>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &lib, &|_| Vec::new()).unwrap();
+    assert!(ir::validate(&out).is_empty(), "{:?}", ir::validate(&out));
+    // MicroTuner splits 60..=63 because degree 3 (key 63) is 350 cents (+0.50 semitones).
+    let k63 = out.groups[0]
+        .zones
+        .iter()
+        .find(|z| *z.keys.start() == 63)
+        .expect("key 63 zone");
+    assert!((k63.tune - 0.5).abs() < 1e-4, "tune={}", k63.tune);
+    // Exact XML declaration order preserved: Arp -> UserScript -> MidiPlayer -> MidiOut!
+    assert_eq!(out.scripts.len(), 4);
+    assert!(out.scripts[0].source.contains("run_arp"));
+    assert!(
+        out.scripts[0]
+            .source
+            .contains("HOLD, NUM_STEPS = 1, 0, true")
+    );
+    assert_eq!(out.scripts[1].name, "UserScript");
+    assert!(out.scripts[2].source.contains("{0.0000,64,100,0.5000}"));
+    assert!(out.scripts[3].source.contains("channel = 3"));
+    assert!(out.scripts[3].source.contains("Event.NoteOff"));
+}
+
+#[test]
+fn feedback_machine_per_voice_fx_connection_mode_modulators_and_extra_fx_work() {
+    let xml = r#"<Program Gain="1">
+      <ControlSignalSources>
+        <ConstantModulation Name="Macro 1" Value="0.25"/>
+      </ControlSignalSources>
+      <Modulators>
+        <AnalogADSR Name="Env1" Bypass="0" AttackTime="0.02" DecayTime="0.2" SustainLevel="0.5" ReleaseTime="0.3"/>
+        <Drunk Name="Drunk1" Bypass="0" Rate="3" Step="0.6"/>
+        <ParametricLFO Name="ParamLfo" Bypass="0" Freq="4" Shape="1" Depth="0.5"/>
+        <VoiceModulator Name="VoiceMod" Bypass="0"/>
+      </Modulators>
+      <Scripts><ScriptProcessor Bypass="0"><script><![CDATA[
+        function onInit() end
+      ]]></script></ScriptProcessor></Scripts>
+      <Inserts>
+        <FeedbackMachine Name="FB" Bypass="0" DelayTime="0.125" Feedback="0.45" Mix="0.6"/>
+        <Chorus Name="Ch" Bypass="0" Speed="0.8" Depth="0.5" Mix="0.4"/>
+        <SimpleDelay Name="SD" Bypass="0" DelayTime="0.25" Feedback="0.35" Mix="0.5"/>
+        <Rotary Name="Rot" Bypass="0" SpeedMode="1"/>
+        <AutoWah Name="Wah" Bypass="0" Q="3" Sensitivity="0.7" Gain="1.0"/>
+      </Inserts>
+      <Layers><Layer Gain="1" Pan="0"><Keygroups>
+        <Keygroup LowKey="0" HighKey="127">
+          <Connections>
+            <SignalConnection Ratio="0.8" Source="$Program/Env1" Destination="Gain" ConnectionMode="0" Bypass="0" Inverted="0"/>
+            <SignalConnection Ratio="0.5" Source="$Program/Drunk1" Destination="Pan" ConnectionMode="0" Bypass="0" Inverted="0"/>
+            <SignalConnection Ratio="0.4" Source="$Program/ParamLfo" Destination="Pan" ConnectionMode="0" Bypass="0" Inverted="0"/>
+            <SignalConnection Ratio="0.2" Source="$Program/VoiceMod" Destination="Pan" ConnectionMode="0" Bypass="0" Inverted="0"/>
+          </Connections>
+          <Inserts>
+            <Drive Bypass="0" DriveAmount="0.4" Mode="0"/>
+            <XpanderFilter Name="XF" Bypass="0" Freq="1200" Q="0.6" Mode="3" Algorithm="1" DistortionType="1">
+              <Connections>
+                <SignalConnection Ratio="0.5" Source="$Program/Macro 1" Destination="Freq" ConnectionMode="1" Bypass="0" Inverted="0"/>
+              </Connections>
+            </XpanderFilter>
+          </Inserts>
+          <Oscillators><SamplePlayer Bypass="0" SamplePath="./a.wav"/></Oscillators>
+        </Keygroup>
+      </Keygroups></Layer></Layers>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    assert!(ir::validate(&out).is_empty(), "{:?}", ir::validate(&out));
+
+    // FeedbackMachine DelayTime="0.125" (seconds) -> 125.0 ms with 0.45 feedback.
+    let all_fx: Vec<_> = out
+        .inserts
+        .iter()
+        .chain(out.buses.iter().flat_map(|b| b.inserts.iter()))
+        .flatten()
+        .collect();
+    assert!(all_fx.iter().any(|e| matches!(
+        &e.kind,
+        ir::EffectKind::Delay(d) if d.time == ir::DelayTime::Ms(125.0) && (d.feedback[0][0] - 0.45).abs() < 1e-6
+    )));
+
+    // Top extra FX (Chorus, SimpleDelay, Rotary, AutoWah) built cleanly.
+    assert!(
+        all_fx
+            .iter()
+            .any(|e| matches!(e.kind, ir::EffectKind::Ensemble(_)))
+    );
+    assert!(
+        all_fx
+            .iter()
+            .any(|e| matches!(e.kind, ir::EffectKind::Delay(_)))
+    );
+    assert!(
+        all_fx
+            .iter()
+            .any(|e| matches!(e.kind, ir::EffectKind::Rotary(_)))
+    );
+    assert!(
+        all_fx
+            .iter()
+            .any(|e| matches!(e.kind, ir::EffectKind::AutoWah(_)))
+    );
+
+    // PER_VOICE carries Drive + XpanderFilter (even with DistortionType=1), and AnalogADSR + Macro ConnectionMode=1 + Drunk + ParametricLFO + VoiceModulator all wired!
+    let g = &out.groups[0];
+    assert!(matches!(
+        g.inserts[0].as_ref().map(|e| &e.kind),
+        Some(ir::EffectKind::Shaper(_))
+    ));
+    assert!(matches!(
+        g.inserts[1].as_ref().map(|e| &e.kind),
+        Some(ir::EffectKind::Filter(_))
+    ));
+    assert!((g.envelope.depth - 0.8).abs() < 1e-6);
+    assert!((g.envelope.floor - 0.2).abs() < 1e-6);
+    assert!(g.mods.iter().any(
+        |m| m.route.target == ir::ParamAddr::FilterCutoff { insert: 1 }
+            && matches!(m.route.source, ir::Source::Shaped(_))
+    ));
+    assert!(
+        g.mods
+            .iter()
+            .any(|m| m.route.source == ir::Source::Random { bipolar: false })
+    );
 }

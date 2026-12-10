@@ -177,7 +177,7 @@ pub struct Shared {
     view: Mutex<editor::Snapshot>,
     dirty: AtomicBool,
     /// Coalesced wakeup handle for the currently open editor window.
-    waker: Mutex<Option<moose::morf::EditorWaker>>,
+    waker: Mutex<Option<moose_morf::WakeHandle>>,
     progress: Arc<kontra_protocol::LoadProgress>,
     /// Loads asked for and loads carried out: the editor shows one loading
     /// while the first is ahead.
@@ -211,6 +211,11 @@ pub struct Shared {
     scanning: AtomicBool,
     /// The editor is open: the tick keeps its copy of the rack current.
     shown: AtomicBool,
+    /// The editor's Report tab is open: enables detailed per-stage audio profiling.
+    report_open: AtomicBool,
+    /// Last `(part generation, view revision)` + macro/restore state at which
+    /// `macros::release` / `macros::declare` ran, avoiding 20 Hz heap churn.
+    macro_decl_rev: Mutex<Option<MacroDeclKey>>,
     /// What the last editor window left (its faces, pictures and view
     /// state), for the next one to take.
     editor: Mutex<Option<editor::Kept>>,
@@ -220,6 +225,59 @@ pub struct Shared {
     /// Tests only: the next render panics, as a bug in it would.
     #[cfg(test)]
     inject_panic: AtomicBool,
+}
+
+/// Fingerprint of rack part script/view revisions for gating `macros::declare`.
+#[derive(PartialEq, Eq)]
+struct MacroDeclKey {
+    parts: [Option<(u64, u64)>; kontra_protocol::MAX_PARTS],
+    macro_names: u64,
+    restored: u32,
+}
+
+fn perf_audit_env() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| std::env::var_os("KONTRA_PERF_AUDIT").is_some_and(|v| v == "1"))
+}
+
+/// Decides whether the audio thread should spawn a coalescing control `Tick`
+/// this block and updates `until_tick`.
+///
+/// - `urgent`: immediate wake (audio returned a look/capture/request or UI queued work).
+/// - `shown && (active || was_active)`: 20 Hz housekeeping for smooth level meters & voices.
+/// - `shown && !active && !was_active`: 2 Hz (500 ms = `Readout::EVERY`) housekeeping so
+///   header `CPU`/`Peak` decay cleanly after notes stop and track live idle load.
+/// - `!shown && !urgent`: 0 Hz (no ticks spawned while editor is closed and idle).
+#[inline]
+fn should_spawn_tick(
+    shown: bool,
+    active: bool,
+    was_active: bool,
+    urgent: bool,
+    frames: usize,
+    rate: f64,
+    until_tick: &mut usize,
+) -> bool {
+    let fast_meter = (active || was_active) && shown;
+    let interval = if fast_meter {
+        (rate / 20.0) as usize
+    } else {
+        (rate / 2.0) as usize
+    };
+    if urgent {
+        *until_tick = interval;
+        true
+    } else if shown {
+        if *until_tick <= frames {
+            *until_tick = interval;
+            true
+        } else {
+            *until_tick = (*until_tick - frames).min(interval);
+            false
+        }
+    } else {
+        false
+    }
 }
 
 /// What the host or the editor asks of the rack, carried out by [`Tick`].
@@ -263,7 +321,7 @@ impl Shared {
         self.wake_tick();
     }
 
-    pub fn set_waker(&self, waker: Option<moose::morf::EditorWaker>) {
+    pub fn set_waker(&self, waker: Option<moose_morf::WakeHandle>) {
         *lock(&self.waker) = waker;
     }
 
@@ -631,6 +689,11 @@ impl BackgroundTask for Tick {
         } else {
             Interfaces::Hidden
         };
+        let want_profiling = perf_audit_env()
+            || (open_epoch.is_some() && p.shared.report_open.load(Ordering::Acquire));
+        if rack.perf_profiling() != want_profiling {
+            rack.set_perf_profiling(want_profiling);
+        }
         // Clear any deferred wake before draining requests so work queued
         // concurrently after this point still triggers a follow-up tick.
         p.shared.pending_tick.store(false, Ordering::Release);
@@ -774,22 +837,44 @@ impl BackgroundTask for Tick {
         p.shared.latency.store(latency, Ordering::Relaxed);
         rack.show_interfaces(interfaces);
         // The host's automation of a macro moves its control, as the
-        // player's move does.
+        // player's move does. Only re-scan widgets when a part's generation,
+        // view revision, or macro/restore state changed.
         if !p.shared.loading() {
-            macros::release(p, |n| {
-                let part = rack.parts().get(n).and_then(Option::as_ref);
-                part.map(|p| macros::instrument(p.path.as_deref()))
-            });
-            // A script's controls with automation ids take their slots.
-            macros::declare(
-                p,
-                (rack.parts().iter().enumerate()).filter_map(|(n, part)| {
-                    let part = part.as_ref()?;
-                    let widgets = part.view.as_ref()?.tree().widgets.as_slice();
-                    let path = macros::instrument(part.path.as_deref());
-                    Some((n, part.name.as_str(), path, widgets))
-                }),
-            );
+            let mut parts_rev = [None; kontra_protocol::MAX_PARTS];
+            for (slot, part) in rack.parts().iter().enumerate() {
+                if let (Some(cell), Some(pt)) = (parts_rev.get_mut(slot), part.as_ref()) {
+                    *cell = Some((
+                        pt.script.generation(),
+                        pt.view.as_ref().map_or(0, |v| v.revision),
+                    ));
+                }
+            }
+            let decl_key = MacroDeclKey {
+                parts: parts_rev,
+                macro_names: p.shared.macro_names.load(Ordering::Acquire),
+                restored: p.shared.restored.load(Ordering::Acquire),
+            };
+            let mut last_decl = lock(&p.shared.macro_decl_rev);
+            if restores || last_decl.as_ref() != Some(&decl_key) {
+                macros::release(p, |n| {
+                    let part = rack.parts().get(n).and_then(Option::as_ref);
+                    part.map(|p| macros::instrument(p.path.as_deref()))
+                });
+                // A script's controls with automation ids take their slots.
+                macros::declare(
+                    p,
+                    (rack.parts().iter().enumerate()).filter_map(|(n, part)| {
+                        let part = part.as_ref()?;
+                        let widgets = part.view.as_ref()?.tree().widgets.as_slice();
+                        let path = macros::instrument(part.path.as_deref());
+                        Some((n, part.name.as_str(), path, widgets))
+                    }),
+                );
+                *last_decl = Some(MacroDeclKey {
+                    macro_names: p.shared.macro_names.load(Ordering::Acquire),
+                    ..decl_key
+                });
+            }
         }
         macros::send_targets(p, rack);
         for (part, name, value) in macros::moved(p) {
@@ -813,7 +898,11 @@ impl BackgroundTask for Tick {
         let refreshed = match open_epoch {
             Some(epoch) if epoch == view.open_epoch => {
                 let opened = !view.ready();
-                let changed = frames::time("copy", || view.refresh(rack, browser, report));
+                let meters = rack.meters();
+                rack.update_nui_meters(&meters);
+                let changed = frames::time("copy", || {
+                    view.refresh_with_meters(rack, meters, browser, report)
+                });
                 view.ready_epoch = epoch;
                 opened || changed
             }
@@ -1064,26 +1153,27 @@ impl Plugin for Kontra {
         // request or advanced a part's UI/persist epoch, wake `Tick`
         // immediately (≤ 1 block round-trip). While actively producing sound
         // with an open editor, keep a 20 Hz housekeeping tick for meters/stats;
-        // when completely silent and idle, spawn 0 ticks.
+        // while silent with an open editor, keep a lightweight 2 Hz (500 ms)
+        // housekeeping tick so CPU/Peak decay cleanly and track live idle load;
+        // when the editor is closed and idle, spawn 0 ticks.
+        let shown = p.shared.shown.load(Ordering::Relaxed);
         let active = peak > 1e-6 || audio.active_voices() > 0;
         let urgent = audio.take_wake() || p.shared.pending_tick.load(Ordering::Acquire);
-        let meter_tick = (active || s.was_active) && p.shared.shown.load(Ordering::Relaxed);
+        let spawn = should_spawn_tick(
+            shown,
+            active,
+            s.was_active,
+            urgent,
+            frames,
+            s.rate,
+            &mut s.until_tick,
+        );
         s.was_active = active;
-        if urgent {
-            if let Some(tasks) = cx.tasks::<Tick>() {
+        if spawn && let Some(tasks) = cx.tasks::<Tick>() {
+            if urgent {
                 p.shared.pending_tick.store(false, Ordering::Release);
-                tasks.spawn_coalescing(Tick);
             }
-            s.until_tick = (s.rate / 20.0) as usize;
-        } else if meter_tick {
-            if s.until_tick <= frames {
-                if let Some(tasks) = cx.tasks::<Tick>() {
-                    tasks.spawn_coalescing(Tick);
-                }
-                s.until_tick = (s.rate / 20.0) as usize;
-            } else {
-                s.until_tick -= frames;
-            }
+            tasks.spawn_coalescing(Tick);
         }
         ProcessStatus::Normal
     }
@@ -1270,6 +1360,51 @@ mod headless_restore_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn housekeeping_tick_runs_at_2hz_when_editor_open_and_idle_and_20hz_when_active() {
+        use crate::should_spawn_tick;
+        let rate = 48_000.0;
+        let block = 256usize;
+        let blocks_per_sec = (rate / block as f64).round() as usize; // 188 blocks ≈ 1.003 s
+
+        // 1. Editor closed + idle: 0 ticks over 2 seconds.
+        let mut until = 0usize;
+        let mut closed_ticks = 0usize;
+        for _ in 0..(blocks_per_sec * 2) {
+            if should_spawn_tick(false, false, false, false, block, rate, &mut until) {
+                closed_ticks += 1;
+            }
+        }
+        assert_eq!(closed_ticks, 0, "closed idle editor must spawn 0 ticks");
+
+        // 2. Editor open + idle: ~2 Hz housekeeping ticks (4 ticks in 2 seconds).
+        let mut until = (rate / 2.0) as usize;
+        let mut idle_ticks = 0usize;
+        for _ in 0..(blocks_per_sec * 2) {
+            if should_spawn_tick(true, false, false, false, block, rate, &mut until) {
+                idle_ticks += 1;
+            }
+        }
+        assert!(
+            (3..=5).contains(&idle_ticks),
+            "open idle editor must spawn ~2 Hz ticks (4 in 2 s), got {idle_ticks}"
+        );
+
+        // 3. Transition from idle (500 ms remaining) to active must clamp to <= 50 ms (20 Hz).
+        let mut until = (rate / 2.0) as usize;
+        let mut blocks_to_first_active_tick = 0usize;
+        for _ in 0..blocks_per_sec {
+            blocks_to_first_active_tick += 1;
+            if should_spawn_tick(true, true, false, false, block, rate, &mut until) {
+                break;
+            }
+        }
+        assert!(
+            blocks_to_first_active_tick <= 12,
+            "idle->active transition must wake within ~50 ms (<=12 blocks), took {blocks_to_first_active_tick}"
+        );
     }
 }
 

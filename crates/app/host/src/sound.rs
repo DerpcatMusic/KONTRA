@@ -107,11 +107,16 @@ impl Sounds {
                             ir::Shape::Peak => BandKind::Peak,
                             ir::Shape::LowShelf => BandKind::LowShelf,
                             ir::Shape::HighShelf => BandKind::HighShelf,
+                            ir::Shape::HighPass => BandKind::High,
+                            ir::Shape::LowPass => BandKind::Low,
                         },
                         hz: f64::from(b.hz),
                         q: f64::from(b.q),
                         gain_db: f64::from(b.gain_db),
-                        poles: 0,
+                        poles: match b.shape {
+                            ir::Shape::HighPass | ir::Shape::LowPass => 2,
+                            _ => 0,
+                        },
                     }));
                 }
                 _ => {}

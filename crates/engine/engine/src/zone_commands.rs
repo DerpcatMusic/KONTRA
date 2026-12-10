@@ -31,7 +31,9 @@ fn kind_of(what: u8) -> Kind {
         3 => Kind::Peak,
         4 => Kind::Rms,
         5 => Kind::Tempo,
-        _ => Kind::Class,
+        6 => Kind::SampleType,
+        7 => Kind::DrumType,
+        _ => Kind::InstrumentType,
     }
 }
 
@@ -40,9 +42,6 @@ fn kind_of(what: u8) -> Kind {
 #[must_use]
 pub fn detect_sample(sample: &ir::Sample, what: u8) -> Option<f64> {
     let kind = kind_of(what);
-    if kind == Kind::Class {
-        return None;
-    }
     let (rate, frames) = kontra_stream::decode(sample, MAX_FRAMES).ok()?;
     let audio = Audio {
         frames: &frames,
@@ -55,7 +54,11 @@ pub fn detect_sample(sample: &ir::Sample, what: u8) -> Option<f64> {
         Kind::Peak => detect::peak(&audio),
         Kind::Rms => detect::rms(&audio),
         Kind::Tempo => detect::tempo(&audio),
-        Kind::Class => None,
+        Kind::SampleType => kontra_behaviour::mir::sample_type(&frames, rate).map(f64::from),
+        Kind::DrumType => kontra_behaviour::mir::drum_type(&frames, rate).map(f64::from),
+        Kind::InstrumentType => {
+            kontra_behaviour::mir::instrument_type(&frames, rate).map(f64::from)
+        }
     }
 }
 
@@ -64,7 +67,7 @@ fn invalid(what: u8) -> f64 {
     match kind_of(what) {
         // The reference 8.13 writes -1 for a key it cannot find, not its
         // invalid-key constant (the detect_laws probe); tempo is -1 as well.
-        Kind::Key | Kind::Class | Kind::Tempo => -1.0,
+        Kind::Key | Kind::SampleType | Kind::DrumType | Kind::InstrumentType | Kind::Tempo => -1.0,
         Kind::Pitch | Kind::Loudness | Kind::Peak | Kind::Rms => 1_000_000.0,
     }
 }
@@ -73,7 +76,7 @@ fn invalid(what: u8) -> f64 {
 fn cell_value(what: u8, value: Option<f64>) -> i64 {
     let v = value.unwrap_or_else(|| invalid(what));
     match kind_of(what) {
-        Kind::Key | Kind::Class => v as i64,
+        Kind::Key | Kind::SampleType | Kind::DrumType | Kind::InstrumentType => v as i64,
         _ => v.to_bits() as i64,
     }
 }
@@ -205,12 +208,11 @@ impl Engine {
                     DetectPeak => 3,
                     DetectRms => 4,
                     DetectTempo => 5,
-                    _ => 6,
+                    DetectSampleType => 6,
+                    DetectDrumType => 7,
+                    _ => 8,
                 };
                 let (zone, cell) = (int(0), u32::try_from(int(1)).unwrap_or(u32::MAX));
-                if what == 6 {
-                    self.count_unhandled(call.action);
-                }
                 let sample = u32::try_from(zone)
                     .ok()
                     .and_then(|id| self.plan.zone_sample(id))
@@ -238,18 +240,26 @@ impl Engine {
                 }
             },
             RedirectOutput => {
-                // $OUTPUT_TYPE_BUS_OUT n is plan bus n + 1; master and aux are the main bus.
+                // $OUTPUT_TYPE_MASTER_OUT (1) -> main bus 0
+                // $OUTPUT_TYPE_AUX_OUT    (2) -> aux channel `int(2)` tagged with AUX_REDIRECT_BIT
+                // $OUTPUT_TYPE_BUS_OUT    (3) -> plan bus `int(2) + 1`
+                // $OUTPUT_TYPE_DEFAULT    (0) -> clear redirect (None)
                 let buses = self.buses.len();
-                let to = match int(1) {
+                let to: Option<u8> = match int(1) {
                     3 => usize::try_from(int(2))
                         .ok()
                         .map(|n| n + 1)
-                        .filter(|&b| b < buses),
-                    1 | 2 => Some(0),
+                        .filter(|&b| b < buses)
+                        .and_then(|b| u8::try_from(b).ok()),
+                    2 => usize::try_from(int(2))
+                        .ok()
+                        .filter(|&a| a < crate::AUX_CHANNELS)
+                        .map(|a| crate::AUX_REDIRECT_BIT | (a as u8)),
+                    1 => Some(0),
                     _ => None,
                 };
                 self.each(int(0), |n| {
-                    n.redirect = to.and_then(|b| u8::try_from(b).ok());
+                    n.redirect = to;
                 });
             },
         })

@@ -1,6 +1,15 @@
 //! Live behaviour state: articulation switch, controller values, round-robin
 //! counters. Deterministic: the same input gives the same voices, every run.
 
+pub mod detect;
+pub mod engine_pars;
+pub mod meters;
+pub mod mir;
+pub mod mod_pars;
+pub mod sd3;
+pub mod source_mode;
+pub use source_mode::{HqiMode, SourceConfig, SourceMode, VintageFilter};
+
 use kontra_ir::Join;
 use kontra_plan::{Atom, Control, Plan, RoundRobin, RrCounter, Zone};
 
@@ -112,6 +121,10 @@ pub struct Behaviour {
     /// value; the saved ones, then as scripts set them. Fixed capacity: a
     /// set beyond it is dropped.
     pub held: Vec<(kontra_ir::RackAt, u8, u32, i32)>,
+    /// Live FX gain-reduction and RMS/peak meters updated per audio span.
+    pub meters: meters::FxMeters,
+    /// Drum playback law state (10 ms choke debounce, hi-hat pedal curve/transmute).
+    pub sd3: sd3::DrumLaws,
 }
 
 /// A [`kontra_ir::KnobModel`]'s live positions.
@@ -155,8 +168,33 @@ impl Behaviour {
             loaded: Vec::with_capacity(LOADED.max(plan.loaded.len())),
             knobs: Vec::with_capacity(LOADED + plan.slot_models.len() + plan.loaded.len()),
             held: Vec::with_capacity(HELD + plan.slot_shapes.held.len()),
+            meters: meters::FxMeters::new(),
+            sd3: sd3::DrumLaws::new(),
         };
         behaviour.held.extend_from_slice(&plan.slot_shapes.held);
+        if let Some(hat) = plan.hat_control {
+            behaviour.sd3.hat = sd3::HatConfig {
+                cc: hat.cc,
+                curve: sd3::HatCurve {
+                    lo: hat.curve.lo,
+                    hi: hat.curve.hi,
+                    lim: hat.curve.lim,
+                    gamma: hat.curve.gamma,
+                    high_is_closed: hat.curve.high_is_closed,
+                },
+                transmute_enabled: hat.transmute_enabled,
+                transmute_crossfade_ms: hat.transmute_crossfade_ms,
+                transmute_loss_db: hat.transmute_loss_db,
+                transmute_match_phase: hat.transmute_match_phase,
+                chick_enabled: hat.chick_enabled,
+                chick_key: hat.chick_key,
+                closed_threshold: hat.closed_threshold,
+                splash_enabled: hat.splash_enabled,
+                splash_key: hat.splash_key,
+                splash_sensitivity: hat.splash_sensitivity,
+                held_grab_threshold: hat.held_grab_threshold,
+            };
+        }
         // Every modelled slot starts at its model's saved positions: the
         // type a recalled project loaded there, else the slot's own.
         let slots = (plan.slot_models.iter().map(|m| (m.0, m.1)))
@@ -205,8 +243,10 @@ impl Behaviour {
 
     /// Whether `zone`'s start conditions hold for this note. They form one
     /// unparenthesized condition, so `and`/`and not` bind tighter than `or`: `a or b and c` is `a or (b and c)`.
-    /// Every atom is read, so each round robin steps. `now` is the note's
-    /// time in microseconds.
+    /// A round robin steps after the note-on only when every other atom of
+    /// its `and` term holds, so a term another rule turns off (a controller
+    /// range, a recent start, another round robin) leaves its counter where
+    /// it is. `now` is the note's time in microseconds.
     pub fn starts(
         &mut self,
         zone: &Zone,
@@ -214,28 +254,59 @@ impl Behaviour {
         draw: RrDraw,
         step: Step,
     ) -> bool {
-        let (mut any, mut term) = (false, true);
-        for (join, atom) in &zone.start {
-            let value = match atom {
-                Atom::Switch(i) => self.switches.get(usize::from(*i)).copied() == Some(true),
-                Atom::Cc(cc, range) => range.contains(&self.cc(channel, *cc)),
-                Atom::RoundRobin(rr) => self.round_robin_plays(rr, zone.group, key, draw, step),
-                Atom::Random { lo, hi } => {
-                    let p = (draw.unit() * 10_000.0).min(9_999.0) as u16;
-                    p >= *lo && p < *hi
-                }
-                Atom::Recent { group, ms } => self.recent(*group, now, *ms),
-            };
-            match join {
-                Join::And => term &= value,
-                Join::AndNot => term &= !value,
-                Join::Or => {
-                    any |= term;
-                    term = value;
+        let atoms = zone.start.as_slice();
+        // A leading `or` follows an empty term, which holds.
+        let mut any = atoms.first().is_none_or(|(join, _)| *join == Join::Or);
+        let mut i = 0;
+        while i < atoms.len() {
+            let end = (i + 1..atoms.len())
+                .find(|&k| atoms.get(k).is_some_and(|(j, _)| *j == Join::Or))
+                .unwrap_or(atoms.len());
+            let term = atoms.get(i..end).unwrap_or_default();
+            let (mut falses, mut failed) = (0u32, usize::MAX);
+            for (k, (join, atom)) in term.iter().enumerate() {
+                let value = self.holds(atom, zone.group, (channel, key, now), draw, step);
+                if value == (*join == Join::AndNot) {
+                    falses += 1;
+                    failed = k;
                 }
             }
+            if matches!(step, Step::Advance) {
+                for (k, (_, atom)) in term.iter().enumerate() {
+                    if let Atom::RoundRobin(rr) = atom
+                        && (falses == 0 || (falses == 1 && failed == k))
+                    {
+                        self.mark(rr, zone.group, key, draw);
+                    }
+                }
+            }
+            any |= falses == 0;
+            i = end;
         }
-        any || term
+        any
+    }
+
+    /// One atom's value; reading changes nothing.
+    fn holds(
+        &self,
+        atom: &Atom,
+        group: u32,
+        (channel, key, now): (u8, u8, u64),
+        draw: RrDraw,
+        step: Step,
+    ) -> bool {
+        match atom {
+            Atom::Switch(i) => self.switches.get(usize::from(*i)).copied() == Some(true),
+            Atom::Cc(cc, range) => range.contains(&self.cc(channel, *cc)),
+            Atom::RoundRobin(rr) => self
+                .round_robin_step(rr, group, key, draw, step)
+                .is_none_or(|s| s == rr.position),
+            Atom::Random { lo, hi } => {
+                let p = (draw.unit() * 10_000.0).min(9_999.0) as u16;
+                p >= *lo && p < *hi
+            }
+            Atom::Recent { group, ms } => self.recent(*group, now, *ms),
+        }
     }
 
     /// Group `group` started a voice at `now` (microseconds).
@@ -372,23 +443,32 @@ impl Behaviour {
         }
     }
 
-    /// Whether `zone` plays on this draw. [`Step::Advance`] marks its counter to
-    /// step after the note-on; release triggers re-read the attack's draw.
-    fn round_robin_plays(
-        &mut self,
+    fn counter_ref(&self, rr: &RoundRobin, group: u32, key: u8) -> Option<&Counter> {
+        match rr.counter {
+            RrCounter::Global => Some(&self.global),
+            RrCounter::Key => self.keys.get(usize::from(key)),
+            RrCounter::Group => self
+                .groups
+                .iter()
+                .find(|(g, _)| *g == group)
+                .map(|(_, c)| c),
+        }
+    }
+
+    /// The step `rr` reads on this draw (`None`: it has no counter, so it
+    /// plays). Release triggers re-read the attack's draw.
+    fn round_robin_step(
+        &self,
         rr: &RoundRobin,
         group: u32,
         key: u8,
         draw: RrDraw,
         step: Step,
-    ) -> bool {
+    ) -> Option<u8> {
         let length = rr.length.max(1);
-        let Some(counter) = self.counter(rr, group, key) else {
-            return true;
-        };
+        let counter = self.counter_ref(rr, group, key)?;
         let advance = matches!(step, Step::Advance);
-        counter.used |= advance;
-        let chosen = if rr.random {
+        Some(if rr.random {
             let raw = match step {
                 Step::Reuse { release_random } if rr.release_redraws => release_random,
                 _ => draw.random,
@@ -406,11 +486,18 @@ impl Behaviour {
                 RrCounter::Group => counter.count.wrapping_sub(1),
             };
             (count % u32::from(length)) as u8
-        };
-        if rr.random && rr.no_repeat && advance {
-            counter.pending = Some(chosen);
+        })
+    }
+
+    /// Marks `rr`'s counter to step once after this note-on.
+    fn mark(&mut self, rr: &RoundRobin, group: u32, key: u8, draw: RrDraw) {
+        let chosen = self.round_robin_step(rr, group, key, draw, Step::Advance);
+        if let Some(counter) = self.counter(rr, group, key) {
+            counter.used = true;
+            if rr.random && rr.no_repeat {
+                counter.pending = chosen;
+            }
         }
-        chosen == rr.position
     }
 
     /// Steps every counter a note-on read, once. The global counter is

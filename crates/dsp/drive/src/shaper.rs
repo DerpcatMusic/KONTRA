@@ -410,6 +410,11 @@ impl Outer {
     }
 
     #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.counts == [0, 0]
+    }
+
+    #[must_use]
     pub fn is_silent(&self) -> bool {
         self.before
             .iter()
@@ -456,6 +461,166 @@ impl Core {
             halfband: Halfband2x::new(rate),
             inner,
             counts: [pre, post],
+        }
+    }
+
+    /// Returns a compact homogeneous batch tag when this `Core` has no inner
+    /// oversampled sections and uses a SIMD-batched curve (`1`=Identity,
+    /// `2`=Clip, `3`=Tanh; `0`=ineligible).
+    #[must_use]
+    #[inline]
+    pub fn simd_batch_tag(&self) -> u8 {
+        if self.counts != [0, 0] {
+            return 0;
+        }
+        match self.curve {
+            Prepared::Identity => 1,
+            Prepared::Clip { .. } => 2,
+            Prepared::Tanh(_) => 3,
+            _ => 0,
+        }
+    }
+
+    /// Processes 4 homogeneous `Core` instances in lockstep using AVX2+FMA SoA.
+    #[inline]
+    pub fn process_batch_4(mut cores: [&mut Self; 4], mut io: [&mut [[f32; 2]]; 4]) {
+        let tag = cores[0].simd_batch_tag();
+        if tag == 0 || !cores.iter().all(|c| c.simd_batch_tag() == tag) {
+            for (c, buf) in cores.iter_mut().zip(io.iter_mut()) {
+                c.process(buf);
+            }
+            return;
+        }
+        match tag {
+            1 => {
+                let [c0, c1, c2, c3] = cores;
+                Halfband2x::process_identity_batch_4(
+                    [
+                        &mut c0.halfband,
+                        &mut c1.halfband,
+                        &mut c2.halfband,
+                        &mut c3.halfband,
+                    ],
+                    io,
+                );
+            }
+            2 => {
+                let amounts = cores.each_ref().map(|c| match c.curve {
+                    Prepared::Clip { amount } => amount,
+                    _ => 0.0,
+                });
+                let [c0, c1, c2, c3] = cores;
+                Halfband2x::process_clip_batch_4(
+                    [
+                        &mut c0.halfband,
+                        &mut c1.halfband,
+                        &mut c2.halfband,
+                        &mut c3.halfband,
+                    ],
+                    io,
+                    amounts,
+                );
+            }
+            3 => {
+                let drives = cores.each_ref().map(|c| match c.curve {
+                    Prepared::Tanh(d) => d,
+                    _ => 0.0,
+                });
+                let [c0, c1, c2, c3] = cores;
+                Halfband2x::process_tanh_batch_4(
+                    [
+                        &mut c0.halfband,
+                        &mut c1.halfband,
+                        &mut c2.halfband,
+                        &mut c3.halfband,
+                    ],
+                    io,
+                    drives,
+                );
+            }
+            _ => {
+                for (c, buf) in cores.iter_mut().zip(io.iter_mut()) {
+                    c.process(buf);
+                }
+            }
+        }
+    }
+
+    /// Processes 8 homogeneous `Core` instances in lockstep using AVX-512 SoA
+    /// when available (else 2x 4-voice AVX2).
+    #[inline]
+    pub fn process_batch_8(mut cores: [&mut Self; 8], mut io: [&mut [[f32; 2]]; 8]) {
+        let tag = cores[0].simd_batch_tag();
+        if tag == 0 || !cores.iter().all(|c| c.simd_batch_tag() == tag) {
+            for (c, buf) in cores.iter_mut().zip(io.iter_mut()) {
+                c.process(buf);
+            }
+            return;
+        }
+        match tag {
+            1 => {
+                let [c0, c1, c2, c3, c4, c5, c6, c7] = cores;
+                Halfband2x::process_identity_batch_8(
+                    [
+                        &mut c0.halfband,
+                        &mut c1.halfband,
+                        &mut c2.halfband,
+                        &mut c3.halfband,
+                        &mut c4.halfband,
+                        &mut c5.halfband,
+                        &mut c6.halfband,
+                        &mut c7.halfband,
+                    ],
+                    io,
+                );
+            }
+            2 => {
+                let amounts = cores.each_ref().map(|c| match c.curve {
+                    Prepared::Clip { amount } => amount,
+                    _ => 0.0,
+                });
+                let [c0, c1, c2, c3, c4, c5, c6, c7] = cores;
+                Halfband2x::process_clip_batch_8(
+                    [
+                        &mut c0.halfband,
+                        &mut c1.halfband,
+                        &mut c2.halfband,
+                        &mut c3.halfband,
+                        &mut c4.halfband,
+                        &mut c5.halfband,
+                        &mut c6.halfband,
+                        &mut c7.halfband,
+                    ],
+                    io,
+                    amounts,
+                );
+            }
+            3 => {
+                let drives = cores.each_ref().map(|c| match c.curve {
+                    Prepared::Tanh(d) => d,
+                    _ => 0.0,
+                });
+                let [c0, c1, c2, c3, c4, c5, c6, c7] = cores;
+                Halfband2x::process_tanh_batch_8(
+                    [
+                        &mut c0.halfband,
+                        &mut c1.halfband,
+                        &mut c2.halfband,
+                        &mut c3.halfband,
+                        &mut c4.halfband,
+                        &mut c5.halfband,
+                        &mut c6.halfband,
+                        &mut c7.halfband,
+                    ],
+                    io,
+                    drives,
+                );
+            }
+            _ => {
+                for (c, buf) in cores.iter_mut().zip(io.iter_mut()) {
+                    c.process(buf);
+                }
+            }
         }
     }
 

@@ -52,6 +52,15 @@ pub trait Machine: Send {
     /// Whether a callback whose context `matches` has started and not ended
     /// (running or waiting), as [`Instance::find`] tells.
     fn is_running(&self, matches: &dyn Fn(u64) -> bool) -> bool;
+    /// The current wait epoch of coroutine `co`, if live.
+    fn wait_epoch(&self, _co: CoId) -> Option<u32> {
+        Some(0)
+    }
+    /// Ends the current wait of the callback whose context `matches`, returning
+    /// its handle and updated wait epoch.
+    fn stop_wait(&mut self, _matches: &dyn Fn(u64) -> bool, _rest: bool) -> Option<(CoId, u32)> {
+        None
+    }
     /// A task the last run started beside itself, in the order started:
     /// `None` not run yet (a front end's `spawn`), to start at the run's
     /// time after it; else run already and now waiting this many
@@ -122,6 +131,64 @@ pub trait Machine: Send {
     fn runs(&self) -> u32 {
         0
     }
+    /// Monotonic O(1) UI revision counters `(rev, geom_rev, page_rev)` for
+    /// foreign script UIs; `(0, 0, 0)` when unchanged or unsupported.
+    fn ui_revisions(&self) -> (u64, u64, u64) {
+        (0, 0, 0)
+    }
+    /// Widget `n`'s runtime geometry/order/viewport (`geom_rev` advanced);
+    /// `None` when unsupported or out of range.
+    fn widget_geom(&self, _n: u32) -> Option<WidgetGeom> {
+        None
+    }
+    /// Runtime page size (`page_rev` advanced); `None` when unsupported.
+    fn page_geom(&self) -> Option<PageGeom> {
+        None
+    }
+    /// Synchronizes an external host/editor parameter change into this foreign
+    /// machine's parameter state and UI watchers without echoing back to host.
+    fn sync_external(&mut self, _sync: ExternalSync) {}
+}
+
+/// An external parameter update pushed from the host editor into a foreign
+/// script machine so `getParameter` and bound UI watchers stay live-synced.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExternalSync {
+    /// Group mix/mute/tune (`kind`: 0=Gain, 1=Pan, 2=Tune, 3=Mute).
+    Group { group: usize, kind: u8, value: f64 },
+    /// Bus mix/mute (`kind`: 0=Gain, 1=Pan, 2=Mute).
+    Bus { bus: usize, kind: u8, value: f64 },
+    /// Effect bypass (`rack`: 0=Group, 1=Bus, 2=Program, 3=Sends, 4=Main).
+    EffectBypass {
+        rack: u8,
+        owner: usize,
+        slot: u8,
+        bypassed: bool,
+    },
+    /// Effect parameter (`param`: slot param id, `value`: physical value).
+    EffectParam {
+        rack: u8,
+        owner: usize,
+        slot: u8,
+        param: u16,
+        value: f64,
+    },
+    /// Group amplitude envelope stage (`stage`: 0=A, 1=H, 2=D, 3=S, 4=R).
+    AmpEnv { group: usize, stage: u8, value: f64 },
+    /// Group LFO parameter (`kind`: 0=Wave, 1=Freq, 2=Fade, 3=Phase).
+    Lfo {
+        group: usize,
+        lfo: usize,
+        kind: u8,
+        value: f64,
+    },
+    /// Modulation route depth or bypass.
+    ModRoute {
+        group: usize,
+        route: usize,
+        is_bypass: bool,
+        value: f64,
+    },
 }
 
 /// What the editor redraws of a front end's own widget.
@@ -135,6 +202,27 @@ pub struct WidgetLook {
     pub items: u32,
     /// How opaque it draws, 0 to 1: a script fades panels in and out by it.
     pub alpha: f32,
+}
+
+/// Runtime geometry, z-order, and scroll viewport of a foreign script widget,
+/// copied allocation-free on the audio thread when `geom_rev` advances.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WidgetGeom {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub sized: [bool; 2],
+    pub z: i32,
+    pub viewport: Option<[i32; 2]>,
+}
+
+/// Runtime page dimensions of a foreign script UI, copied allocation-free on
+/// the audio thread when `page_rev` advances.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageGeom {
+    pub width: f64,
+    pub height: f64,
 }
 
 /// Compiled code a [`Machine`] runs; each engine makes its own machine.

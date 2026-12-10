@@ -13,6 +13,7 @@ mod buses;
 mod callbacks;
 mod controls;
 mod detect;
+pub mod edit;
 
 mod filters;
 mod fx_types;
@@ -71,13 +72,15 @@ pub use kontra_effects::stem;
 pub use kontra_events::{Event, HostNote, HostPattern, NoteExpression};
 pub use kontra_ir as ir;
 pub use kontra_plan::{
-    EnginePar, EnginePars, LoopPar, Recall, Saved, SavedZoneDesc, UserZone, ZoneRules, ZoneTable,
-    files, midi_file, user_loops, zone_name,
+    EnginePar, EnginePars, LoopPar, NoteRelay, Recall, Saved, SavedZoneDesc, UserZone, ZoneRules,
+    ZoneTable, files, midi_file, user_loops, zone_name,
 };
 pub use kontra_script_ui::{ControlLook, Key, KeyRange, MenuItem, Page};
 pub use kontra_script_ui::{ENTRY, FIRST_FONT};
 pub use kontra_time::SampleTime;
-pub use kontra_vm::{Action, Faults, Foreign, Op, Program, Text, Vm, WidgetLook};
+pub use kontra_vm::{
+    Action, Faults, Foreign, Op, PageGeom, Program, Text, Vm, WidgetGeom, WidgetLook,
+};
 pub use kontra_voice::{Ahdsr, Envelope, Loop, Region, RenderMode};
 pub use ledger::NoteRef;
 pub use pgs::PgsBudget;
@@ -88,13 +91,14 @@ pub use plan::{
 pub use queue::Timed;
 pub use racks::PreparedRacks;
 pub use script::{
-    Callbacks, CcLink, Controls, KnobModPlan, LookPars, ParLaw, ParRead, ParWrite, ScriptPlan,
+    Callbacks, CcLink, Controls, KnobModPlan, LookPars, MultiBridge, ParLaw, ParRead, ParWrite,
+    ScriptPlan,
 };
 #[cfg(feature = "trace")]
 pub use trace::{RouteUnit, RouteValue, TraceEvent, VoiceEvent};
 pub use transport::Play;
 pub use zone_commands::detect_sample;
-pub use zone_edits::{Edit, Unpurge, ZoneEdit};
+pub use zone_edits::{Edit, Purge, Unpurge, ZoneEdit, evict_group_from_plan};
 
 use buses::{BusState, Reroute};
 use group_masks::GroupMasks;
@@ -110,6 +114,20 @@ use kontra_effects::matrix as effects;
 /// loop turn and goes on at the next block, as the rest of a chain of waits
 /// does: a block never holds all of a script's chunked work.
 const BLOCK_SCRIPT_TURNS: u64 = 12;
+
+/// Bit flag stored in `Note::redirect` indicating `$OUTPUT_TYPE_AUX_OUT` channel `r & 0x7F`.
+pub(crate) const AUX_REDIRECT_BIT: u8 = 0x80;
+/// Number of dedicated aux redirect channels (`$OUTPUT_TYPE_AUX_OUT` 0..4).
+pub(crate) const AUX_CHANNELS: usize = 4;
+
+/// Active dynamic BPM-tracking `wait_ticks` suspension.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TickWait {
+    pub(crate) slot: u8,
+    pub(crate) co: kontra_vm::CoId,
+    pub(crate) target_ticks: f64,
+    pub(crate) stopped: bool,
+}
 
 /// A voice ended early outside a voice group fades this long, a cut that never clicks.
 const FADE_SECONDS: f64 = 0.010;
@@ -212,6 +230,8 @@ pub struct Engine {
     zone_edits: Vec<ZoneEdit>,
     /// `purge_group(g, 1)` of dormant groups waiting for the host (zone_edits.rs).
     unpurges: Vec<Unpurge>,
+    purges: Vec<Purge>,
+    group_evicted: Box<[bool]>,
     /// Per script slot, the edits refused because that queue was full.
     zone_refused: Box<[u32]>,
     /// The block being rendered ends here; script turns run before it began.
@@ -253,8 +273,19 @@ pub struct Engine {
     stats: Stats,
     /// Each script slot's state; taken out while its callback runs.
     vms: Box<[Option<kontra_vm::Vm>]>,
+    /// Per script slot bypass state toggled from the editor.
+    script_bypassed: Box<[bool]>,
     /// Typed callback context per active coroutine slot, preserved across `wait(...)`.
     co_frames: Box<[Box<[Option<CallbackFrame>]>]>,
+    /// Consecutive sub-span `wait(micros)` count per coroutine slot to detect
+    /// polling spin-loops and coalesce their wakeups to the control-rate grid.
+    co_wait_streak: Box<[Box<[u32]>]>,
+    /// True while draining queued events at the current sample in `process_multi_inner`.
+    in_dispatch: bool,
+    /// Pending full voice refresh coalesced until the end of the current dispatch burst.
+    deferred_refresh_all: bool,
+    /// Pending per-CC voice refreshes (bitmask for CC 0..128) coalesced across dispatch.
+    deferred_refresh_cc: u128,
     running: Running,
     /// Notes through every script slot, starting once the callback returns.
     pending: Vec<NoteRef>,
@@ -270,12 +301,20 @@ pub struct Engine {
     /// `stop_wait` calls not yet applied: (slot, callback id, skip later waits).
     stop_waits: Vec<(u8, u32, bool)>,
     masks: GroupMasks,
+    /// Dedicated group-mask row for non-note callbacks (`on controller`, `on listener`,
+    /// `on ui_control`, `on pgs_changed`, etc.) so `allow_group`/`disallow_group` before
+    /// `play_note` is respected.
+    cb_mask_slot: usize,
+    /// Per-group selection state for `%GROUPS_SELECTED` (all selected by default).
+    selected_groups: Box<[bool]>,
     /// Scratch for script event targets (an action may run inside a ledger query).
     targets_scratch: Vec<NoteRef>,
     /// A voice's next warps while its current ones are read (one per LFO,
     /// as [`Slot::warp`]), and its envelopes' stretches while they are
     /// worked out at note-on and note-off (as [`Slot::stretch`]).
     warp_scratch: Box<[f32]>,
+    /// Per-group values `refresh_timed` computes once per span.
+    group_span: modulators::GroupSpanCache,
     lfo_phase_scratch: Box<[f32]>,
     stretch_scratch: Box<[modulators::EnvScale]>,
     /// Notes a running callback changed; their voices refresh when it ends.
@@ -291,8 +330,14 @@ pub struct Engine {
     next_midi_id: u16,
     /// Each key's last polyphonic aftertouch (`%POLY_AT`).
     poly_at: [u8; 128],
+    /// Each key's most recent host attack velocity (`1..=127`, 0 before first hit).
+    last_key_velocity: [u8; 128],
+    /// Re-entrancy guard preventing relay-to-relay chaining.
+    in_relay: bool,
     /// Time Machine Pro voice limits: standard, high quality.
     voice_limits: [i32; 2],
+    /// Whether `set_voice_limit` was explicitly called for standard / HQ mode.
+    voice_limit_set: [bool; 2],
     /// What `set_midi` made in the running `on midi_in`: count and messages.
     midi_made: (usize, [[u8; 4]; midi_in::MADE]),
     /// Where `$KSP_TIMER` counts from (`reset_ksp_timer`).
@@ -361,6 +406,8 @@ pub struct Engine {
     follower_scratch: Box<[[f32; 2]]>,
     /// Pre-allocated 4-voice scratch buffers for SIMD LP2/LP4 batching (zero RT stack memset).
     lp_batch_bufs: Vec<[[f32; 2]; MAX_SPAN as usize]>,
+    /// Pre-allocated per-worker voice scratch and bus/chain/group accumulation buffers for `RtPool`.
+    voice_pool_scratch: racks::pool::VoicePoolScratch,
     /// Each portamento scope's latest note ([`glide`]).
     glides: [glide::Latest; glide::SCOPES],
     /// The last two notes to arrive (played keys and script notes) and their keys, newest first
@@ -379,6 +426,8 @@ pub struct Engine {
     note_stamp: u32,
     /// What each group's routes reshape, by group.
     reshaped: Box<[reshaped::Reshaped]>,
+    /// Precompiled per-group modulation bitmasks and dense target buckets.
+    mod_index: Box<[kontra_plan::modulation::GroupModIndex]>,
     /// The routes each script `#key` tag names.
     route_tags: route_tags::RouteTags,
     /// The group whose route amounts the running callback moved, and whether
@@ -426,6 +475,30 @@ pub struct Engine {
     /// `[0]` Script/Events, `[1]` Mod/Control, `[2]` Voice Render,
     /// `[3]` Voice Filters, `[4]` Groups/Chains, `[5]` Bus/Master FX.
     pub stage_ns: [u64; 6],
+    /// Global key root (`0..12`, `set_global_key`) and scale index (`set_global_scale`).
+    global_key: u8,
+    global_scale: i32,
+    /// Registered async subscriptions (`subscribe_async(id, group, flag)`), preallocated.
+    async_subs: Vec<(i32, i32, i32)>,
+    /// Live per-group voice-group overrides (`None` = use zone default).
+    group_voice_group: Box<[Option<i32>]>,
+    /// Optional per-script MIDI channel gates (`None` = omni, `Some(ch)` = 0..63).
+    script_channels: [Option<u8>; 16],
+    /// Dedicated aux redirect buffers (`$OUTPUT_TYPE_AUX_OUT` 0..AUX_CHANNELS).
+    aux_mix: [Box<[[f32; 2]]>; AUX_CHANNELS],
+    /// Per-aux dirty frame length for the current span.
+    aux_dirty: [usize; AUX_CHANNELS],
+    /// Per-aux peak levels since last `take_aux_peak`.
+    aux_peaks: [[f32; 2]; AUX_CHANNELS],
+    /// Monotonic elapsed ticks at live BPM (960 PPQ), driving dynamic `wait_ticks`.
+    tick_pos: f64,
+    /// Active `wait_ticks` coroutines rescheduled dynamically on BPM changes.
+    tick_waits: Vec<TickWait>,
+    /// Currently executing coroutine ID inside `step_script`.
+    running_co: Option<kontra_vm::CoId>,
+    /// Multi-script `set_engine_par_m` writes issued before a `MultiBridge` is attached
+    /// (e.g. during `on init`), drained into the rack bridge on the first process block.
+    pending_multi_pars: Vec<(u8, EnginePar, i32, i32, i32, i32)>,
 }
 
 impl Engine {
@@ -455,6 +528,96 @@ impl Engine {
     #[must_use]
     pub fn graph_error(&self) -> Option<&str> {
         self.graph_error.as_deref()
+    }
+
+    /// Current global musical key root (`0..12`, C=0..B=11) set by `set_global_key`.
+    #[must_use]
+    pub fn global_key(&self) -> u8 {
+        self.global_key
+    }
+
+    /// Current global scale index set by `set_global_scale`.
+    #[must_use]
+    pub fn global_scale(&self) -> i32 {
+        self.global_scale
+    }
+
+    /// Async subscriptions registered via `subscribe_async`.
+    #[must_use]
+    pub fn async_subscriptions(&self) -> &[(i32, i32, i32)] {
+        &self.async_subs
+    }
+
+    /// Marks `group` selected/unselected for `%GROUPS_SELECTED`.
+    pub fn set_group_selected(&mut self, group: usize, selected: bool) {
+        if let Some(slot) = self.selected_groups.get_mut(group) {
+            *slot = selected;
+        }
+    }
+
+    /// Whether `group` is selected (`%GROUPS_SELECTED[group]`).
+    #[must_use]
+    pub fn is_group_selected(&self, group: i32) -> bool {
+        usize::try_from(group)
+            .ok()
+            .and_then(|g| self.selected_groups.get(g).copied())
+            .unwrap_or(false)
+    }
+
+    /// Peak stereo level on aux redirect channel `aux` since the last call, then resets.
+    pub fn take_aux_peak(&mut self, aux: usize) -> [f32; 2] {
+        self.aux_peaks.get_mut(aux).map_or([0.0; 2], std::mem::take)
+    }
+
+    /// Flushes any `set_engine_par_m` mutations queued during `on init` into `bridge`.
+    pub fn drain_multi_pars(&mut self, bridge: &mut dyn MultiBridge) {
+        let mut i = 0;
+        while let Some(&(src_slot, par, value, slot, generic, target)) =
+            self.pending_multi_pars.get(i)
+        {
+            let script = self.plan.scripts.get(usize::from(src_slot));
+            let _ = bridge.set_engine_par_m(script, par, value, slot, generic, target);
+            i += 1;
+        }
+        self.pending_multi_pars.clear();
+    }
+
+    /// Restricts script `slot` to MIDI channel `channel` (`None` = omni).
+    pub fn set_script_channel(&mut self, slot: u8, channel: Option<u8>) {
+        if let Some(c) = self.script_channels.get_mut(usize::from(slot)) {
+            *c = channel.map(|ch| ch.min(63));
+        }
+    }
+
+    /// Configured MIDI channel gate for script `slot` (`None` = omni).
+    #[must_use]
+    pub fn script_channel(&self, slot: u8) -> Option<u8> {
+        self.script_channels
+            .get(usize::from(slot))
+            .copied()
+            .flatten()
+    }
+
+    #[inline]
+    pub(crate) fn script_allows_channel(&self, slot: u8, channel: u8) -> bool {
+        self.script_channels
+            .get(usize::from(slot))
+            .copied()
+            .flatten()
+            .is_none_or(|c| c == channel)
+    }
+
+    #[inline]
+    pub(crate) fn zone_voice_group(&self, zone: &Zone) -> Option<u32> {
+        match self
+            .group_voice_group
+            .get(zone.group as usize)
+            .copied()
+            .flatten()
+        {
+            Some(v) => u32::try_from(v).ok(),
+            None => zone.voice_group,
+        }
     }
 
     /// Create an engine with bounded tracing enabled before its init callbacks.
@@ -573,6 +736,10 @@ impl Engine {
                 vec![None; cap].into_boxed_slice()
             })
             .collect();
+        let co_wait_streak: Box<[Box<[u32]>]> = co_frames
+            .iter()
+            .map(|f| vec![0u32; f.len()].into_boxed_slice())
+            .collect();
         let linked_cap = 64usize.max(
             plan.scripts
                 .iter()
@@ -634,6 +801,16 @@ impl Engine {
         let has_followers = followers.iter().any(|fs| !fs.is_empty());
         let follower_scratch = vec![[0.0; 2]; MAX_SPAN as usize].into_boxed_slice();
         let lp_batch_bufs = vec![[[0.0f32; 2]; MAX_SPAN as usize]; 4];
+        zone_edits::init_empty_sample();
+        let group_evicted = vec![false; plan.groups.len()].into_boxed_slice();
+        let mut script_channels = [None; 16];
+        for (slot, script) in plan.scripts.iter().enumerate() {
+            if let (Some(dst), Some(ch)) = (script_channels.get_mut(slot), script.midi_channel) {
+                *dst = Some(ch);
+            }
+        }
+        let voice_pool_scratch =
+            racks::pool::VoicePoolScratch::new(buses.len().max(1), MAX_SPAN as usize);
         let mut engine = Self {
             #[cfg(feature = "trace")]
             trace: _trace_capacity.map(trace::Trace::new),
@@ -655,6 +832,8 @@ impl Engine {
             recall_epoch: 0,
             zone_edits: Vec::with_capacity(zone_edits::ZONE_EDITS),
             unpurges: Vec::with_capacity(16),
+            purges: Vec::with_capacity(16),
+            group_evicted,
             zone_refused: vec![0; script_count].into(),
             block_end: SampleTime(0),
             block_turns: 0,
@@ -672,15 +851,25 @@ impl Engine {
             sostenuto: [false; kontra_behaviour::CHANNELS],
             stats: Stats::default(),
             vms,
+            script_bypassed: vec![false; script_count].into(),
             co_frames,
+            co_wait_streak,
+            in_dispatch: false,
+            deferred_refresh_all: false,
+            deferred_refresh_cc: 0,
             routes_moved: None,
             route_tags: route_tags::RouteTags::of_groups(&shared),
             reshaped: shared.iter().map(reshaped::Reshaped::of).collect(),
+            mod_index: shared
+                .iter()
+                .map(kontra_plan::modulation::GroupModIndex::of)
+                .collect(),
             groups: shared,
             followers,
             has_followers,
             follower_scratch,
             lp_batch_bufs,
+            voice_pool_scratch,
             glides: [glide::Latest::default(); glide::SCOPES],
             heard: [None; 2],
             lines: vec![mono::Line::default(); mono::LINES].into(),
@@ -695,9 +884,12 @@ impl Engine {
             pgs: pgs::Pgs::new(),
             timers,
             stop_waits: Vec::with_capacity(16),
-            masks: GroupMasks::new(capacity, groups),
+            masks: GroupMasks::new(capacity + 1, groups),
+            cb_mask_slot: capacity,
+            selected_groups: vec![true; groups].into(),
             targets_scratch: Vec::with_capacity(capacity),
             warp_scratch: vec![0.0; lfos].into(),
+            group_span: modulators::GroupSpanCache::new(groups),
             lfo_phase_scratch: vec![0.0; lfos].into(),
             stretch_scratch: vec![modulators::EnvScale::UNITY; envelopes].into(),
             refresh_later: Vec::with_capacity(64),
@@ -705,7 +897,10 @@ impl Engine {
             rpn_nrpn: [None; kontra_behaviour::CHANNELS],
             next_midi_id: 1,
             poly_at: [0; 128],
+            last_key_velocity: [0; 128],
+            in_relay: false,
             voice_limits: kontra_vm::midi::VL_DEFAULT,
+            voice_limit_set: [false; 2],
             midi_made: (0, [[0; 4]; midi_in::MADE]),
             timer_at: SampleTime(0),
             last_message: Text::EMPTY,
@@ -758,6 +953,18 @@ impl Engine {
             graph_redirected: false,
             stage_timing: false,
             stage_ns: [0; 6],
+            global_key: 0,
+            global_scale: 0,
+            async_subs: Vec::with_capacity(16),
+            group_voice_group: vec![None; groups].into(),
+            script_channels,
+            aux_mix: std::array::from_fn(|_| vec![[0.0; 2]; MAX_SPAN as usize].into()),
+            aux_dirty: [0; AUX_CHANNELS],
+            aux_peaks: [[0.0; 2]; AUX_CHANNELS],
+            tick_pos: 0.0,
+            tick_waits: Vec::with_capacity(128),
+            running_co: None,
+            pending_multi_pars: Vec::with_capacity(64),
         };
         for ch in engine.cc_values.iter_mut() {
             ch[7] = 100;
@@ -884,6 +1091,18 @@ impl Engine {
         self.process_multi(&mut [out], input);
     }
 
+    /// Renders `out` with a rack-level [`MultiBridge`] attached so `.nkm` multi-scripts
+    /// read and write real rack parts, buses, and auxes synchronously.
+    pub fn process_with_bridge(
+        &mut self,
+        out: &mut [[f32; 2]],
+        input: &[Timed<Event>],
+        bridge: &mut (dyn MultiBridge + '_),
+    ) {
+        self.drain_multi_pars(bridge);
+        self.process_multi_inner(&mut [out], input, Some(bridge));
+    }
+
     /// Number of stereo output stems addressed by this engine's compiled
     /// [`ir::AudioGraph`] (1 when running the standard stereo bus path).
     #[must_use]
@@ -895,6 +1114,15 @@ impl Engine {
     /// `outputs[1..]` are aux/stem outputs driven by [`ir::GraphNodeKind::Output`]).
     /// Zero heap allocations on the audio thread.
     pub fn process_multi(&mut self, outputs: &mut [&mut [[f32; 2]]], input: &[Timed<Event>]) {
+        Self::with_denormal_guard(|| self.process_multi_inner(outputs, input, None));
+    }
+
+    fn process_multi_inner<'b>(
+        &mut self,
+        outputs: &mut [&mut [[f32; 2]]],
+        input: &[Timed<Event>],
+        mut bridge: Option<&mut (dyn MultiBridge + 'b)>,
+    ) {
         let timing = self.stage_timing;
         if timing {
             self.stage_ns = [0; 6];
@@ -925,14 +1153,16 @@ impl Engine {
         let has_knob_mods = !self.plan.knob_mods.is_empty();
         while self.now < end {
             // One frame runs at most a queue's worth of resumes: a script
-            // chain of sub-frame waits goes on next frame, never spins here.
+            // chain of sub-frame waits goes on the next control grid, never spins here.
             let t_disp = timing.then(std::time::Instant::now);
             let mut resumes = 0;
+            self.in_dispatch = true;
             while let Some((due, work)) = self.queue.pop_due(self.now) {
                 if let Work::Resume(..) = work {
                     resumes += 1;
                     if resumes > self.queue.capacity() {
-                        let next = queue::Due::at(SampleTime(self.now.0 + 1));
+                        let next_grid = SampleTime((self.now.0 / MAX_SPAN + 1) * MAX_SPAN);
+                        let next = queue::Due::at(next_grid);
                         self.stats.resumes_deferred += 1;
                         if !self.queue.push_due(next, work) {
                             self.stats.events_refused += 1;
@@ -940,8 +1170,10 @@ impl Engine {
                         continue;
                     }
                 }
-                self.dispatch(due, work);
+                self.dispatch_with_bridge(due, work, bridge.as_deref_mut());
             }
+            self.in_dispatch = false;
+            self.flush_deferred_refreshes();
             if let Some(t) = t_disp {
                 self.stage_ns[0] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
             }
@@ -984,9 +1216,20 @@ impl Engine {
     }
 
     fn dispatch(&mut self, due: queue::Due, work: Work) {
+        self.dispatch_with_bridge(due, work, None);
+    }
+
+    fn dispatch_with_bridge<'b>(
+        &mut self,
+        due: queue::Due,
+        work: Work,
+        bridge: Option<&mut (dyn MultiBridge + 'b)>,
+    ) {
         let event = match work {
             Work::Input(event) => event,
-            Work::Resume(slot, co, wait) => return self.resume(slot, co, wait, due),
+            Work::Resume(slot, co, wait) => {
+                return self.resume_with_bridge(slot, co, wait, due, bridge);
+            }
             Work::Release(note) => return self.end_note(note),
             Work::ParentUp(note) => return self.parent_up(note),
             Work::PgsChanged => return self.run_pgs_changed(),
@@ -1002,10 +1245,10 @@ impl Engine {
                 slot,
                 signal,
                 generation,
-            } => return self.listen(slot, signal, generation),
+            } => return self.listen_with_bridge(slot, signal, generation, bridge),
             Work::Async { slot, id, exit } => return self.async_complete(slot, id, exit),
         };
-        if let Some(event) = self.through_midi_in(event, &mut Self::apply) {
+        if let Some(event) = self.through_midi_in_with_bridge(event, &mut Self::apply, bridge) {
             self.apply(event);
         }
     }
@@ -1043,6 +1286,12 @@ impl Engine {
     }
 
     fn note_on(&mut self, host: HostNote, velocity: f64, tune: f64) {
+        if !self.in_relay {
+            self.behaviour.sd3.record_note_on(host.key, self.now.0);
+            if let Some(v) = self.last_key_velocity.get_mut(usize::from(host.key)) {
+                *v = (velocity.clamp(0.0, 1.0) * 127.0).round().clamp(1.0, 127.0) as u8;
+            }
+        }
         self.behaviour
             .play(&self.plan, host.key, host.port_channel());
         // A script that plays its own release notes: the key going down
@@ -1079,6 +1328,9 @@ impl Engine {
         self.hear(note, host.key);
         self.pass_note(note);
         self.start_pending();
+        if !self.in_relay {
+            self.check_held_pressure_grab(note, host.port_channel(), host.key);
+        }
     }
 
     /// Starts every zone `accept`s whose rules match the note, all at now.
@@ -1162,6 +1414,89 @@ impl Engine {
         }
         self.hits = hits;
         self.release_group_note_off(pattern);
+        if let Ok(key) = u8::try_from(pattern.key) {
+            let port = u8::try_from(pattern.port).unwrap_or(0);
+            let channel = u8::try_from(pattern.channel).unwrap_or(0);
+            let id = Self::RELAY_NOTE_ID;
+            let host = HostNote {
+                port,
+                channel,
+                key,
+                id,
+                clap: false,
+            };
+            self.relay(host.port_channel(), key, |on| on == ir::RelayOn::NoteOff);
+        }
+    }
+
+    /// The host note id relayed hits carry, so their note-off reaches only them.
+    const RELAY_NOTE_ID: i32 = i32::MAX;
+
+    /// Plays the relays `key` fires on `channel`, each as one hit: its key
+    /// goes down and straight up, so the target never stays held, at the
+    /// source hit's velocity unless the relay sets one. Relayed hits do not
+    /// relay again.
+    pub(crate) fn relay(&mut self, channel: u8, key: u8, fires: impl Fn(ir::RelayOn) -> bool) {
+        if self.in_relay {
+            return;
+        }
+        self.in_relay = true;
+        let source = self.last_key_velocity.get(usize::from(key)).copied();
+        let (port, ch, id) = (channel / 16, channel % 16, Self::RELAY_NOTE_ID);
+        for i in 0..self.plan.relays.len() {
+            let Some(&r) = self.plan.relays.get(i) else {
+                break;
+            };
+            if r.source_key == key && fires(r.on) {
+                let velocity = r.velocity.or(source).unwrap_or(1).clamp(1, 127);
+                let host = HostNote {
+                    port,
+                    channel: ch,
+                    key: r.target_key,
+                    id,
+                    clap: false,
+                };
+                self.note_on(host, f64::from(velocity) / 127.0, 0.0);
+                let (port, channel, key) = (port.into(), ch.into(), r.target_key.into());
+                self.note_off(
+                    HostPattern {
+                        port,
+                        channel,
+                        key,
+                        id,
+                        clap: false,
+                    },
+                    None,
+                );
+            }
+        }
+        self.in_relay = false;
+    }
+
+    /// Fires the aftertouch relays whose threshold `key`'s pressure crossed
+    /// on its way up from `before` to `value`, respecting the 10 ms debounce window.
+    pub(crate) fn pressure_relays(&mut self, channel: u8, key: u8, before: u8, value: u8) {
+        if self
+            .behaviour
+            .sd3
+            .within_choke_debounce(key, self.now.0, self.rate)
+        {
+            return;
+        }
+        self.relay(channel, key, |on| {
+            matches!(on, ir::RelayOn::Aftertouch { threshold } if before <= threshold && value > threshold)
+        });
+    }
+
+    /// Reads the current SD3 drum playback state (debounce / hi-hat chick/splash/transmute).
+    #[must_use]
+    pub fn drum_laws(&self) -> &kontra_behaviour::sd3::DrumLaws {
+        &self.behaviour.sd3
+    }
+
+    /// Configures hi-hat pedal curve, `TRANSMUTE` crossfade, and chick/splash parameters.
+    pub fn set_hat_config(&mut self, hat: kontra_behaviour::sd3::HatConfig) {
+        self.behaviour.sd3.hat = hat;
     }
 
     /// A script note's note-off (its duration, `note_off`, or its parent's
@@ -1343,14 +1678,19 @@ impl Engine {
         // A note's pressure is its key's polyphonic aftertouch to the
         // scripts: `on poly_at` hears it, as it hears an MPE controller's.
         let mut keys = 0u128;
+        // Each key's channel and pressure before this change, for its relays.
+        let mut before = [(0u8, 0u8); 128];
+        let mut value = 0;
         if let NoteExpression::Pressure(p) = expression {
-            let value = (p.clamp(0.0, 1.0) * 127.0).round() as u8;
+            value = (p.clamp(0.0, 1.0) * 127.0).round() as u8;
             for n in hits.iter().filter_map(|&note| self.notes.get(note)) {
-                if n.key < 128 {
-                    keys |= 1u128 << n.key;
-                    if let Some(v) = self.poly_at.get_mut(usize::from(n.key)) {
-                        *v = value;
+                let k = usize::from(n.key);
+                if let (Some(v), Some(b)) = (self.poly_at.get_mut(k), before.get_mut(k)) {
+                    if keys & (1u128 << k) == 0 {
+                        *b = (n.host.port_channel(), *v);
                     }
+                    keys |= 1u128 << k;
+                    *v = value;
                 }
             }
             self.pressure_stops(&hits, keys, None, value);
@@ -1360,6 +1700,9 @@ impl Engine {
         while keys != 0 {
             let key = keys.trailing_zeros() as u8;
             keys &= keys - 1;
+            if let Some(&(channel, was)) = before.get(usize::from(key)) {
+                self.pressure_relays(channel, key, was, value);
+            }
             // A note's own expression is the host's: it stands either way.
             let _ = self.run_poly_at(key);
         }
@@ -1442,5 +1785,72 @@ mod release_regression {
         level(&mut engine, &[off(60)]);
         assert!((engine.voices[i].stretch[0].release - original).abs() < 0.001);
         assert!((engine.voices[i].stretch[1].release - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn sub_span_wait_spin_loop_coalesces_to_control_grid() {
+        use kontra_vm::{Op, Program};
+        // Coroutine that loops `wait(1)` indefinitely on a polling spin-loop.
+        let program = Program {
+            code: vec![Op::Int(1), Op::Wait, Op::Jump(0)],
+            texts: Vec::new(),
+            cells: 0,
+            text_cells: 0,
+            poly_cells: 0,
+            max_depth: 1,
+            max_stack: 4,
+        };
+        let script = ScriptPlan {
+            program,
+            callbacks: Callbacks {
+                init: Some(0),
+                ..Callbacks::default()
+            },
+            coroutines: 8,
+            data: Vec::new(),
+            text_data: Vec::new(),
+            source_folder: None,
+            library_folder: None,
+            rc_folder: None,
+            factory_folder: None,
+            restore: Vec::new(),
+            restore_texts: Vec::new(),
+            controls: Controls::default(),
+            module_pars: EnginePars::default(),
+            view: None,
+            reverb_laws: ir::ReverbControls::from_fn(|_| ir::Law::Linear { lo: 0.0, hi: 1.0 }),
+            reverb_networks: Vec::new(),
+            lfo_units: Vec::new(),
+            warp_modes: Vec::new(),
+            mod_kinds: Vec::new(),
+            knobs: Vec::new(),
+            foreign: None,
+            files: None,
+            arrays: Vec::new(),
+            hears_own_releases: true,
+            held_release_ends_children: true,
+            links: Vec::new(),
+            midi_channel: None,
+        };
+        let mut plan = Plan::new(Vec::new(), 4);
+        plan.scripts = vec![script];
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let mut engine = Engine::new(Arc::new(plan), store.client(), RATE);
+
+        let mut buf = vec![[0.0f32; 2]; 256];
+        // After load-window warmup, steady-state 256-sample blocks must wake at
+        // most once per MAX_SPAN (4 resumes/block) instead of 5,333/block.
+        for _ in 0..4 {
+            engine.process(&mut buf, &[]);
+        }
+        let before = engine.stats().script_resumes;
+        for _ in 0..10 {
+            engine.process(&mut buf, &[]);
+        }
+        let per_block = (engine.stats().script_resumes - before) / 10;
+        assert!(
+            per_block <= 4,
+            "polling wait(1) spin-loop should coalesce to <= 4 resumes/256-blk, got {per_block}"
+        );
     }
 }

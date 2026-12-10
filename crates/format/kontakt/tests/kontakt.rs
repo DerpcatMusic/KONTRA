@@ -734,3 +734,31 @@ fn accounted_records_read_every_byte_of_real_files() {
         assert!(seen.contains(class), "no {class} read: {seen:?}");
     }
 }
+
+/// A multi loaded where one instrument is asked for (the format loader)
+/// gives its first slot's instrument, and names each slot it leaves out,
+/// instead of failing with "program: missing".
+#[test]
+fn a_multi_loads_as_its_first_slot_naming_the_slots_left_out() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/three-slots.nkm");
+    let instrument = kontra_format_kontakt::load(&path).unwrap();
+    // Slot 1 as Kontakt saved it: -6 dB, pan -50 %.
+    assert_eq!(
+        (
+            (instrument.output.volume_db * 10.0).round(),
+            instrument.output.pan
+        ),
+        (-60.0, -0.5)
+    );
+    let left_out: Vec<_> = (instrument.diagnostics.iter())
+        .filter(|d| d.feature == "multi slot")
+        .map(|d| (d.impact, d.detail.split(':').next().unwrap_or_default()))
+        .collect();
+    assert_eq!(
+        left_out,
+        [
+            (kontra_ir::Impact::Broken, "slot 2 on channel 3"),
+            (kontra_ir::Impact::Broken, "slot 3 on channel 18"),
+        ]
+    );
+}

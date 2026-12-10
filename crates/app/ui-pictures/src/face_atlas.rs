@@ -3,7 +3,7 @@
 //! wide (the face's `hdmx`), a red marker pixel starting each on the top row,
 //! as `glyphs` reads an installed atlas.
 
-use morf::prelude::Image;
+use crate::Image;
 use resvg::tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, HintingInstance, HintingOptions, OutlinePen};

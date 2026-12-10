@@ -706,9 +706,11 @@ fn a_compressor_slot_mixes_its_dry_level_from_the_input() {
                 makeup_db: 0.0,
                 makeup_slope: 0.0,
                 link: true,
+                link_mode: ir::CompLinkMode::StereoMax,
                 mix: 1.0,
                 detector: ir::Detector::Input,
                 sidechain_hz: None,
+                sidechain_bus: None,
             }),
             bypass: false,
             output,
@@ -1456,6 +1458,7 @@ fn a_controller_moves_a_bus_eq_band_while_it_plays() {
         output: 0,
         muted: false,
         solo: false,
+        solo_safe: false,
         enabled: true,
         // CC 7 pulls the 1 kHz band down 20 dB at full travel.
         mods: vec![ir::ModRoute::new(
@@ -1712,6 +1715,7 @@ fn routes_onto_one_script_knob_move_it_once_with_their_sums() {
         arrays: Vec::new(),
         hears_own_releases: false,
         held_release_ends_children: false,
+        midi_channel: None,
     });
     let blend = |cc: u8, amount: f32| ir::Blend {
         base: 0.0,

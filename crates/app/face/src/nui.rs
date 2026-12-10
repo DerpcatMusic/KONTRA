@@ -37,9 +37,13 @@ impl Native {
     }
 }
 
-/// The name a tap area's widget carries, then its `start` and `complete`
-/// callbacks' numbers (0 for none).
+/// The name a tap area's widget carries, then its `start`, `complete`, and
+/// optional `double` callbacks' numbers (0 for none).
 pub(super) const TAP: &str = "native_ui tap";
+
+/// The name a Lua drag area's widget carries, then its `start`, `update`, and
+/// `complete` callbacks' numbers (0 for none).
+pub(super) const DRAG: &str = "native_ui drag";
 
 /// The name a canvas's widget carries, then its `paint` callback's number.
 pub(super) const CANVAS: &str = "native_ui canvas";
@@ -68,7 +72,21 @@ fn id(name: &str) -> &str {
     name.trim_start_matches(['$', '%', '@', '~', '?', '!'])
 }
 
-fn control(face: &Face, d: &Decl<'_>) -> Control {
+fn table_cells(bld: &Builder<'_>, first: usize, d: &Decl<'_>) -> Option<Vec<f64>> {
+    if d.kind != ControlKind::Table {
+        return None;
+    }
+    let slice = bld.ui.widgets.get(..first).unwrap_or(&bld.ui.widgets);
+    slice
+        .iter()
+        .find(|w| w.source_id == Some(d.id) || (d.id < 0 && w.name == d.name))
+        .and_then(|w| match &w.kind {
+            ui::Kind::Table { cells, .. } => Some(cells.clone()),
+            _ => None,
+        })
+}
+
+fn control(bld: &Builder<'_>, first: usize, face: &Face, d: &Decl<'_>) -> Control {
     let range = matches!(
         d.kind,
         ControlKind::Knob | ControlKind::Slider | ControlKind::ValueEdit
@@ -93,7 +111,25 @@ fn control(face: &Face, d: &Decl<'_>) -> Control {
     };
     let (min, max) = match d.kind {
         ControlKind::Button | ControlKind::Switch => (0., 1.),
-        _ => (par(0).unwrap_or(0.), par(1).unwrap_or(1_000_000.)),
+        ControlKind::Table => {
+            let r = d.params.get(2).copied().unwrap_or(100);
+            (
+                if r < 0 { f64::from(r) } else { 0.0 },
+                f64::from(r.unsigned_abs()),
+            )
+        }
+        _ => (
+            props
+                .int("$CONTROL_PAR_MIN_VALUE")
+                .map(f64::from)
+                .or_else(|| par(0))
+                .unwrap_or(0.),
+            props
+                .int("$CONTROL_PAR_MAX_VALUE")
+                .map(f64::from)
+                .or_else(|| par(1))
+                .unwrap_or(1_000_000.),
+        ),
     };
     Control {
         name: id(d.name).to_owned(),
@@ -101,13 +137,22 @@ fn control(face: &Face, d: &Decl<'_>) -> Control {
         value_text: text("$CONTROL_PAR_LABEL").unwrap_or_default(),
         min,
         max,
-        default: min,
+        default: props.int("$CONTROL_PAR_DEFAULT_VALUE").map(f64::from),
         // A value edit reads raw: a page's steppers read knobs 0..1 and
         // their value edits raw (`denorm`), both with an index.
         normalized: matches!(d.kind, ControlKind::Knob | ControlKind::Slider) && max > min,
         entries,
         text: d.text.map(str::to_owned),
+        table: table_cells(bld, first, d),
     }
+}
+
+/// Binding from a KSP `ui_level_meter` control to its engine bus/channel.
+#[derive(Clone, Debug)]
+struct MeterBinding {
+    name: String,
+    bus: usize,
+    channel: usize,
 }
 
 /// A page shown: its state, where its widgets start in the tree, its size
@@ -116,21 +161,81 @@ pub(crate) struct Shown {
     page: nui::Page,
     /// Each control's UI id, by the page's id.
     controls: Vec<(i32, String)>,
+    /// Each KSP level meter's NUI name and engine bus/channel.
+    meters: Vec<MeterBinding>,
     first: usize,
     size: ui::Size,
+    root: nui::Node,
     pub(super) slots: Vec<Slot>,
+}
+
+fn replace_in_prop(prop: &mut nui::Prop, path: &str, replacement: &nui::Node) -> bool {
+    match prop {
+        nui::Prop::Node(n) => replace_subtree(n, path, replacement),
+        nui::Prop::Table(entries) => entries
+            .iter_mut()
+            .any(|(_, p)| replace_in_prop(p, path, replacement)),
+        _ => false,
+    }
+}
+
+fn replace_subtree(node: &mut nui::Node, path: &str, replacement: &nui::Node) -> bool {
+    if node.instance.as_deref() == Some(path) {
+        *node = replacement.clone();
+        return true;
+    }
+    for child in &mut node.children {
+        if replace_subtree(child, path, replacement) {
+            return true;
+        }
+    }
+    for (_, args) in &mut node.mods {
+        for arg in args {
+            if replace_in_prop(arg, path, replacement) {
+                return true;
+            }
+        }
+    }
+    for (_, prop) in &mut node.props {
+        if replace_in_prop(prop, path, replacement) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The controls in `decls` as the page reads them, and their raw values
 /// (the page's parameters scale them, [`Control::normalized`]).
-fn read(face: &Face, decls: &[Decl<'_>]) -> (Vec<Control>, Vec<(String, f64)>) {
-    let controls: Vec<_> = decls.iter().map(|d| control(face, d)).collect();
+fn read(
+    bld: &Builder<'_>,
+    first: usize,
+    face: &Face,
+    decls: &[Decl<'_>],
+) -> (Vec<Control>, Vec<(String, f64)>) {
+    let controls: Vec<_> = decls.iter().map(|d| control(bld, first, face, d)).collect();
     let values = decls
         .iter()
         .zip(&controls)
         .filter_map(|(d, c)| Some((c.name.clone(), d.look.value? as f64)))
         .collect();
     (controls, values)
+}
+
+fn meter_bindings(bld: &Builder<'_>, first: usize) -> Vec<MeterBinding> {
+    bld.ui
+        .widgets
+        .get(..first)
+        .unwrap_or(&bld.ui.widgets)
+        .iter()
+        .filter_map(|w| match w.kind {
+            ui::Kind::LevelMeter { channel, bus, .. } => Some(MeterBinding {
+                name: id(&w.name).to_owned(),
+                bus: bus.map_or(0, usize::from),
+                channel: channel.map_or(0, usize::from).min(1),
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 fn report(bld: &mut Builder<'_>, e: &nui::Diagnostic) {
@@ -151,7 +256,9 @@ pub(super) fn face(
     native: &Native,
     decls: &[Decl<'_>],
 ) -> Option<Shown> {
-    let (read, values) = read(face, decls);
+    let first = bld.ui.widgets.len();
+    let (read, values) = read(bld, first, face, decls);
+    let meters = meter_bindings(bld, first);
     let controls = decls
         .iter()
         .zip(&read)
@@ -170,11 +277,21 @@ pub(super) fn face(
             return None;
         }
     };
-    let size = bld.ui.pages.first().map_or(PAGE, |p| p.size);
+    let size = match bld.ui.pages.first_mut() {
+        Some(p) => {
+            if let Some(rows) = p.height_rows.take() {
+                p.size.height = f64::from(rows * 68);
+            }
+            if p.size.width <= 0. || p.size.height <= 0. {
+                p.size = PAGE;
+            }
+            p.size
+        }
+        None => PAGE,
+    };
     for w in &mut bld.ui.widgets {
         w.hidden = true;
     }
-    let first = bld.ui.widgets.len();
     bld.nui.clear();
     layout::lower(&root, size, bld);
     let end = bld.ui.widgets.len();
@@ -183,8 +300,10 @@ pub(super) fn face(
     Some(Shown {
         page,
         controls,
+        meters,
         first,
         size,
+        root,
         slots: std::mem::take(&mut bld.nui),
     })
 }
@@ -196,60 +315,141 @@ impl Shown {
         self.page.dirty()
     }
 
+    fn map_writes(&self, writes: Vec<nui::Write>) -> Vec<(i32, u32, i64)> {
+        writes
+            .into_iter()
+            .filter_map(|w| {
+                let (ui_id, _) = self.controls.iter().find(|(_, name)| *name == w.id)?;
+                Some((*ui_id, w.index.unwrap_or(0), w.value.round() as i64))
+            })
+            .collect()
+    }
+
+    /// The user pressed (`value` 1) or let go (0) of tap or drag area `w`:
+    /// runs `start` or `complete` and returns `(UI id, cell index, raw value)`.
+    pub(super) fn tap_writes(&mut self, w: &ui::Widget, value: f64) -> Vec<(i32, u32, i64)> {
+        let n = if let Some(rest) = w.name.strip_prefix(TAP) {
+            let mut words = rest.split_whitespace();
+            let (start, complete) = (words.next(), words.next());
+            (if value > 0. { start } else { complete }).and_then(|s| s.parse::<u32>().ok())
+        } else if let Some(rest) = w.name.strip_prefix(DRAG) {
+            let mut words = rest.split_whitespace();
+            let (start, _update, complete) = (words.next(), words.next(), words.next());
+            (if value > 0. { start } else { complete }).and_then(|s| s.parse::<u32>().ok())
+        } else {
+            None
+        };
+        let Some(n) = n.filter(|&n| n > 0) else {
+            return Vec::new();
+        };
+        let at = [w.rect.width / 2., w.rect.height / 2.];
+        let event = nui::Event {
+            position: at,
+            start_position: at,
+            delta: [0.; 2],
+            frame: [w.rect.width, w.rect.height],
+            modifiers: nui::Modifiers::default(),
+        };
+        let writes = self.page.call_event(n, event).unwrap_or_default();
+        self.map_writes(writes)
+    }
+
     /// The user pressed (`value` 1) or let go (0) of tap area `w`: the
     /// page's own `start` or `complete` callback runs, and what it wrote
     /// comes back as (UI id, the control's value).
     pub(super) fn tap(&mut self, w: &ui::Widget, value: f64) -> Vec<(i32, i64)> {
+        self.tap_writes(w, value)
+            .into_iter()
+            .map(|(ui_id, _cell, raw)| (ui_id, raw))
+            .collect()
+    }
+
+    /// The user double-clicked tap area `w`: runs its `double` callback.
+    pub(super) fn double_tap(
+        &mut self,
+        w: &ui::Widget,
+        position: [f64; 2],
+        modifiers: nui::Modifiers,
+    ) -> Vec<(i32, u32, i64)> {
         let mut words = w
             .name
             .strip_prefix(TAP)
             .unwrap_or_default()
             .split_whitespace();
-        let (start, complete) = (words.next(), words.next());
-        let Some(n) = (if value > 0. { start } else { complete }).and_then(|n| n.parse().ok())
+        let (_start, _complete, double) = (words.next(), words.next(), words.next());
+        let Some(n) = double
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&n| n > 0)
         else {
             return Vec::new();
         };
-        let at = [w.rect.width / 2., w.rect.height / 2.];
-        let writes = (n > 0)
-            .then(|| self.page.call(n, at, [w.rect.width, w.rect.height]).ok())
-            .flatten()
-            .unwrap_or_default();
-        writes
-            .into_iter()
-            .filter_map(|(id, raw)| {
-                let (ui_id, _) = self.controls.iter().find(|(_, name)| *name == id)?;
-                Some((*ui_id, raw.round() as i64))
-            })
-            .collect()
+        let event = nui::Event {
+            position,
+            start_position: position,
+            delta: [0.; 2],
+            frame: [w.rect.width, w.rect.height],
+            modifiers,
+        };
+        let writes = self.page.call_event(n, event).unwrap_or_default();
+        self.map_writes(writes)
     }
 
-    /// Takes the controls in `decls` as they are now: the instances that
-    /// read one that moved render again, each back in its room, and the
-    /// page's widgets come back; nothing when nothing it reads moved.
-    pub(super) fn refresh(
+    /// Dispatches a `start`, `update`, or `complete` Lua `on_drag_gesture` event.
+    pub(super) fn drag(
+        &mut self,
+        w: &ui::Widget,
+        phase: nui::DragPhase,
+        event: nui::Event,
+    ) -> Vec<(i32, u32, i64)> {
+        let mut words = w
+            .name
+            .strip_prefix(DRAG)
+            .unwrap_or_default()
+            .split_whitespace();
+        let (start, update, complete) = (words.next(), words.next(), words.next());
+        let picked = match phase {
+            nui::DragPhase::Start => start,
+            nui::DragPhase::Update => update,
+            nui::DragPhase::Complete => complete,
+        };
+        let Some(n) = picked
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&n| n > 0)
+        else {
+            return Vec::new();
+        };
+        let writes = self.page.call_event(n, event).unwrap_or_default();
+        self.map_writes(writes)
+    }
+
+    fn apply_updates(
         &mut self,
         bld: &mut Builder<'_>,
-        face: &Face,
-        decls: &[Decl<'_>],
+        out: Vec<(String, Option<nui::Node>)>,
     ) -> Vec<ui::WidgetRef> {
-        let (controls, values) = read(face, decls);
-        let out = match self.page.update(&values, &controls) {
-            Ok(out) if !out.is_empty() => out,
-            Ok(_) => return Vec::new(),
-            Err(e) => {
-                report(bld, &e);
-                return Vec::new();
-            }
-        };
+        if out.is_empty() {
+            return Vec::new();
+        }
         bld.nui = std::mem::take(&mut self.slots);
         let mut dirty_ranges: Vec<(usize, usize)> = Vec::new();
         let mut structural = false;
+        let mut relayout_root = false;
         for (path, node) in &out {
+            if path.is_empty() {
+                if let Some(n) = node {
+                    self.root = n.clone();
+                }
+            } else if let Some(n) = node {
+                replace_subtree(&mut self.root, path, n);
+            }
             let Some(spliced) = layout::splice(bld, self.first, self.size, path, node.as_ref())
             else {
                 continue;
             };
+            if spliced.size_changed && !path.is_empty() {
+                relayout_root = true;
+                continue;
+            }
             if spliced.shift != 0 || spliced.z_changed || path.is_empty() {
                 structural = true;
             }
@@ -276,6 +476,14 @@ impl Shown {
                 dirty_ranges.push((spliced.start, spliced.end));
             }
         }
+        if relayout_root
+            && let Some(spliced) = layout::splice(bld, self.first, self.size, "", Some(&self.root))
+        {
+            structural = true;
+            paint_range(&mut self.page, bld, spliced.start..spliced.end);
+            dirty_ranges.clear();
+            dirty_ranges.push((spliced.start, spliced.end));
+        }
         self.slots = std::mem::take(&mut bld.nui);
         if structural || bld.ui.paint_order.is_none() {
             bld.ui.paint_order = Some(order(bld, self.first));
@@ -287,6 +495,58 @@ impl Shown {
         dirty.sort_unstable();
         dirty.dedup();
         dirty
+    }
+
+    /// Takes the controls in `decls` as they are now: the instances that
+    /// read one that moved render again, each back in its room, and the
+    /// page's widgets come back; nothing when nothing it reads moved.
+    pub(super) fn refresh(
+        &mut self,
+        bld: &mut Builder<'_>,
+        face: &Face,
+        decls: &[Decl<'_>],
+    ) -> Vec<ui::WidgetRef> {
+        let (controls, values) = read(bld, self.first, face, decls);
+        let out = match self.page.update(&values, &controls) {
+            Ok(out) => out,
+            Err(e) => {
+                report(bld, &e);
+                return Vec::new();
+            }
+        };
+        self.apply_updates(bld, out)
+    }
+
+    /// Feeds live bus/channel audio peak levels into `__meters` and splices
+    /// any component instances that read a meter whose level changed.
+    pub(super) fn set_meters(
+        &mut self,
+        bld: &mut Builder<'_>,
+        levels: &[[f64; 2]],
+    ) -> Vec<ui::WidgetRef> {
+        if self.meters.is_empty() {
+            return Vec::new();
+        }
+        let values: Vec<(String, f64)> = self
+            .meters
+            .iter()
+            .map(|m| {
+                let peak = levels
+                    .get(m.bus)
+                    .or_else(|| levels.first())
+                    .and_then(|lr| lr.get(m.channel).copied())
+                    .unwrap_or(0.0);
+                (m.name.clone(), peak)
+            })
+            .collect();
+        let out = match self.page.update_meters(&values) {
+            Ok(out) => out,
+            Err(e) => {
+                report(bld, &e);
+                return Vec::new();
+            }
+        };
+        self.apply_updates(bld, out)
     }
 }
 
@@ -306,13 +566,99 @@ const PAGE: ui::Size = ui::Size {
 
 impl super::Live {
     /// The user pressed (`value` 1) or let go (0) of `widget`, a native_ui
-    /// page's tap area: the controls the page set, as (UI id, value);
+    /// page's tap or drag area: the controls the page set, as (UI id, value);
     /// `None` for any other widget.
     pub fn tap(&mut self, widget: usize, value: f64) -> Option<Vec<(i32, i64)>> {
-        let w = (self.tree.widgets.get_mut(widget)).filter(|w| w.name.starts_with(TAP))?;
+        let w = self
+            .tree
+            .widgets
+            .get_mut(widget)
+            .filter(|w| w.name.starts_with(TAP) || w.name.starts_with(DRAG))?;
         // Held while pressed, as a momentary button is: its release is a
         // change the editor reports.
         w.initial_value = value;
         Some(self.native.as_mut()?.tap(w, value))
+    }
+
+    /// Like [`Self::tap`], preserving 0-based table cell indices for `ui_table`
+    /// writes (`(UI id, cell index, raw value)`).
+    pub fn tap_writes(&mut self, widget: usize, value: f64) -> Option<Vec<(i32, u32, i64)>> {
+        let w = self
+            .tree
+            .widgets
+            .get_mut(widget)
+            .filter(|w| w.name.starts_with(TAP) || w.name.starts_with(DRAG))?;
+        w.initial_value = value;
+        Some(self.native.as_mut()?.tap_writes(w, value))
+    }
+
+    /// Dispatches a double-click (`on_tap_gesture(double = ...)`) on a native_ui
+    /// tap area, returning `(UI id, cell index, raw value)` writes.
+    pub fn double_tap(
+        &mut self,
+        widget: usize,
+        position: [f64; 2],
+        modifiers: nui::Modifiers,
+    ) -> Option<Vec<(i32, u32, i64)>> {
+        let w = self
+            .tree
+            .widgets
+            .get(widget)
+            .filter(|w| w.name.starts_with(TAP))?;
+        Some(self.native.as_mut()?.double_tap(w, position, modifiers))
+    }
+
+    /// Dispatches a Lua `on_drag_gesture` (`start`, `update`, or `complete`) on
+    /// a native_ui drag area, returning `(UI id, cell index, raw value)` writes.
+    pub fn drag(
+        &mut self,
+        widget: usize,
+        phase: nui::DragPhase,
+        position: [f64; 2],
+        start_position: [f64; 2],
+        delta: [f64; 2],
+        modifiers: nui::Modifiers,
+    ) -> Option<Vec<(i32, u32, i64)>> {
+        let w = self
+            .tree
+            .widgets
+            .get(widget)
+            .filter(|w| w.name.starts_with(DRAG))?;
+        let event = nui::Event {
+            position,
+            start_position,
+            delta,
+            frame: [w.rect.width, w.rect.height],
+            modifiers,
+        };
+        Some(self.native.as_mut()?.drag(w, phase, event))
+    }
+
+    /// Whether this live face has a `native_ui` page with any connected audio level meters.
+    #[must_use]
+    pub fn has_meters(&self) -> bool {
+        self.native.as_ref().is_some_and(|n| !n.meters.is_empty())
+    }
+
+    /// Feeds live audio bus/channel peak levels (`[L, R]` per bus, index 0 = Main)
+    /// into a native_ui page's `__meters` and returns the widgets that changed.
+    pub fn set_meters(
+        &mut self,
+        levels: &[[f64; 2]],
+        picture: &dyn Fn(&str) -> Option<ui::ImageMeta>,
+    ) -> Vec<ui::WidgetRef> {
+        let Some(native) = &mut self.native else {
+            return Vec::new();
+        };
+        let mut bld = Builder {
+            ui: std::mem::take(&mut self.tree),
+            assets: std::mem::take(&mut self.assets),
+            styles: std::mem::take(&mut self.styles),
+            picture,
+            nui: Vec::new(),
+        };
+        let dirty = native.set_meters(&mut bld, levels);
+        (self.tree, self.assets, self.styles) = (bld.ui, bld.assets, bld.styles);
+        dirty
     }
 }

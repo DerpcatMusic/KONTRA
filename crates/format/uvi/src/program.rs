@@ -14,6 +14,7 @@ use roxmltree::Node;
 
 mod blend;
 mod digital_eq;
+mod event_proc;
 mod fade;
 pub(crate) mod files;
 mod filters;
@@ -25,6 +26,7 @@ mod matrix;
 pub(crate) mod models;
 mod modulation;
 mod multi_peak;
+mod oscillators;
 mod provenance;
 mod report;
 mod routing;
@@ -60,6 +62,10 @@ pub(crate) trait Library {
     /// depth), by member path.
     fn audio_under(&self, _folder: &str) -> Vec<String> {
         Vec::new()
+    }
+    /// Reads a UTF-8 text resource (such as an external `ScriptPath` `.lua` file).
+    fn text_resource(&self, _program_dir: &str, _reference: &str) -> Option<String> {
+        None
     }
 }
 
@@ -137,7 +143,7 @@ pub(crate) fn unfinished<'a, L: Library>(
         },
     };
     models::register_all();
-    t.scripts();
+    t.event_processors();
     t.script_words = quoted_words(&t.out.scripts);
     t.effects();
     t.buses()?;
@@ -145,6 +151,7 @@ pub(crate) fn unfinished<'a, L: Library>(
         t.layer(layer)?;
     }
     t.script_routes();
+    event_proc::apply_tuners(&mut t);
     // After the layers: they mark the matrix connections they carry.
     t.connections();
     t.responses();
@@ -261,14 +268,134 @@ struct Translator<'a, 'input, L> {
     slots: modulation::Slots,
 }
 
+/// Silenced bus/group volume matching `prelude.lua` `-200 dB` mute sentinel.
+const SILENT_DB: f32 = -200.0;
+/// Finite dB floor whose `DB_GAIN` evaluates to exact `0.0f32`, so
+/// `OscParamKind::Bypass` (`if z.gain == 0.0 { z.gain = 1.0 }`) restores full
+/// gain when a script unbypasses an initially bypassed `SamplePlayer`.
+const SILENT_OSC_DB: f32 = -1000.0;
+
+struct PlaybackSpec {
+    start: u64,
+    end: Option<u64>,
+    reverse: bool,
+    loops: LoopSpec,
+}
+
+enum LoopSpec {
+    PreserveFile,
+    Disabled,
+    Authored(ir::Loop),
+}
+
+fn parse_playback_options(player: Node) -> Result<PlaybackSpec, String> {
+    let mut start = num(player, "SampleStart", 0.0)?.max(0.0).round() as u64;
+    let mut end = None;
+    let mut reverse = flag(player, "Reverse");
+    let mut loops = LoopSpec::PreserveFile;
+
+    if let Some(opts) = player
+        .children()
+        .find(|n| n.has_tag_name("PlaybackOptions"))
+    {
+        if let Some(v) = opts.attribute("Start").filter(|s| !s.trim().is_empty()) {
+            let parsed = v
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| format!("Start={v:?} is not a number"))?;
+            let frames = parsed.max(0.0).round() as u64;
+            if frames > 0 {
+                start = frames;
+            }
+        }
+        if let Some(v) = opts
+            .attribute("Stop")
+            .or_else(|| opts.attribute("End"))
+            .filter(|s| !s.trim().is_empty())
+        {
+            let parsed = v
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| format!("Stop={v:?} is not a number"))?;
+            let frames = parsed.max(0.0).round() as u64;
+            if frames > 0 {
+                end = Some(frames);
+            }
+        }
+        if num(opts, "PlayDirection", 0.0)? != 0.0 {
+            reverse = true;
+        }
+        // UVI Workstation defaults PlayRelease to 1 (play past loop end on release).
+        let until_release = opts
+            .attribute("PlayRelease")
+            .is_none_or(|_| flag(opts, "PlayRelease"));
+
+        if let Some(loop_node) = opts.children().find(|n| n.has_tag_name("Loop")) {
+            let l_start = num(loop_node, "Start", 0.0)?.max(0.0).round() as u64;
+            let l_end = num(loop_node, "End", 0.0)?.max(0.0).round() as u64;
+            let l_type = num(loop_node, "Type", 0.0)? as i32;
+            let crossfade = loop_node
+                .children()
+                .find(|n| n.has_tag_name("CrossFade"))
+                .map(|cf| num(cf, "Length", 0.0))
+                .transpose()?
+                .unwrap_or(0.0)
+                .max(0.0)
+                .round() as u64;
+            loops = LoopSpec::Authored(ir::Loop {
+                start: l_start,
+                end: l_end,
+                crossfade,
+                count: 0,
+                alternating: l_type == 1,
+                until_release,
+                tune_ratio: 1.0,
+            });
+        } else if opts.attribute("LoopMode").is_some()
+            || opts.attribute("LoopStart").is_some()
+            || opts.attribute("LoopEnd").is_some()
+        {
+            let mode = num(opts, "LoopMode", 1.0)? as i32;
+            if mode == 0 {
+                loops = LoopSpec::Disabled;
+            } else {
+                let mut l_start = num(opts, "LoopStart", 0.0)?.max(0.0).round() as u64;
+                if flag(opts, "LinkLoopStart") && l_start < start {
+                    l_start = start;
+                }
+                let l_end = num(opts, "LoopEnd", 0.0)?.max(0.0).round() as u64;
+                let crossfade = num(opts, "CrossFade", 0.0)?.max(0.0).round() as u64;
+                loops = LoopSpec::Authored(ir::Loop {
+                    start: l_start,
+                    end: l_end,
+                    crossfade,
+                    count: 0,
+                    alternating: mode == 2,
+                    until_release,
+                    tune_ratio: 1.0,
+                });
+            }
+        }
+    }
+    Ok(PlaybackSpec {
+        start,
+        end,
+        reverse,
+        loops,
+    })
+}
+
 impl<L: Library> Translator<'_, '_, L> {
     /// A layer's keygroups, by its pan, on its bus (routing.rs: the fader
     /// and sends). VWinds layers are silent on the main output (gain 0) and
-    /// sound through a pre-fader send.
+    /// sound through a pre-fader send. Initially muted/bypassed layers are
+    /// kept in IR (silenced) so runtime scripts can unmute/unbypass them.
     fn layer(&mut self, layer: Node) -> Result<(), String> {
-        if flag(layer, "Mute") || flag(layer, "Bypass") {
-            return Ok(());
-        }
+        let layer_silent = flag(layer, "Mute") || flag(layer, "Bypass");
         let bus = self.entry.get(&layer.id()).copied().unwrap_or(0);
         let end = self.bus_of.get(&layer.id()).copied().unwrap_or(0);
         let fader = num(layer, "Gain", 1.0)?;
@@ -278,8 +405,8 @@ impl<L: Library> Translator<'_, '_, L> {
                 .any(|s| s.level > 0.0 && (!s.post_fader || fader > 0.0))
         });
         let pan = num(layer, "Pan", 0.0)?;
-        // A zero-gain layer sounds only when a script raises it.
-        if fader == 0.0 && !feeds && self.out.scripts.is_empty() {
+        // A zero-gain active layer sounds only when a script raises it.
+        if !layer_silent && fader == 0.0 && !feeds && self.out.scripts.is_empty() {
             let keygroups = layer.descendants().filter(|n| n.has_tag_name("Keygroup"));
             for _ in keygroups {
                 self.notes.add(
@@ -294,10 +421,12 @@ impl<L: Library> Translator<'_, '_, L> {
         let (voice_group, glide) = self.layer_polyphony(layer)?;
         for keygroup in layer.descendants().filter(|n| n.has_tag_name("Keygroup")) {
             let before = self.out.groups.len();
-            self.keygroup(keygroup, (1.0, pan), keys)?;
+            self.keygroup(keygroup, (1.0, pan), keys, layer_silent, voice_group)?;
             if let Some(group) = self.out.groups.get_mut(before) {
                 group.bus = bus;
-                group.voice_group = voice_group;
+                if group.voice_group.is_none() {
+                    group.voice_group = voice_group;
+                }
                 group.glide = glide;
                 self.made.insert(keygroup.id(), before);
             }
@@ -386,10 +515,10 @@ impl<L: Library> Translator<'_, '_, L> {
         kg: Node,
         layer: (f64, f64),
         layer_keys: (u8, u8),
+        layer_silent: bool,
+        layer_vg: Option<usize>,
     ) -> Result<(), String> {
-        if flag(kg, "Bypass") {
-            return Ok(());
-        }
+        let kg_silent = layer_silent || flag(kg, "Bypass") || flag(kg, "Mute");
         let keys = (
             midi_or(kg, "LowKey", 0).max(layer_keys.0),
             midi_or(kg, "HighKey", 127).min(layer_keys.1),
@@ -402,13 +531,48 @@ impl<L: Library> Translator<'_, '_, L> {
             return Ok(()); // Outside its layer's keys: never plays.
         }
         self.keygroup_effects_and_modes(kg);
+        let trigger_mode = num(kg, "TriggerMode", 0.0)? as i32;
+        let trigger = match trigger_mode {
+            1..=4 => ir::Trigger::Release,
+            _ => ir::Trigger::Attack,
+        };
+        let latch = flag(kg, "LatchTrigger");
+        let exclusive_vg = {
+            let ex = num(kg, "ExclusiveGroup", 0.0)?.max(0.0).round() as u32;
+            if ex > 0 {
+                let set = u8::try_from(ex).unwrap_or(u8::MAX);
+                let base = layer_vg
+                    .and_then(|idx| self.out.voice_groups.get(idx).copied())
+                    .unwrap_or(ir::VoiceGroup::DEFAULT);
+                let idx = self.out.voice_groups.len();
+                self.out.voice_groups.push(ir::VoiceGroup {
+                    exclusive: Some(set),
+                    ..base
+                });
+                Some(idx)
+            } else {
+                None
+            }
+        };
+        let volume_db = if kg_silent {
+            SILENT_DB
+        } else {
+            db(num(kg, "Gain", 1.0)?) + db(layer.0) + self.base.volume_db
+        };
         let mut group = ir::Group {
             name: kg.attribute("DisplayName").unwrap_or_default().into(),
-            volume_db: db(num(kg, "Gain", 1.0)?) + db(layer.0) + self.base.volume_db,
+            volume_db,
             pan: (num(kg, "Pan", 0.0)? + layer.1 + f64::from(self.base.pan)).clamp(-1.0, 1.0)
                 as f32,
             tune: self.base.tune,
             envelope: self.envelope(kg)?.unwrap_or(ir::Envelope::GATE),
+            trigger,
+            one_shot: latch,
+            repeat_cuts: latch,
+            // When scripted, keep muted=false with volume_db=-200 so prelude.lua
+            // `GroupVolume` unmutes the group; when unscripted, muted=true skips voices.
+            muted: kg_silent && self.out.scripts.is_empty(),
+            voice_group: exclusive_vg,
             stream: self.base.streaming.then_some(ir::Stream {
                 bytes_per_channel: PRELOAD_BYTES,
                 grain: GRAIN_BYTES,
@@ -423,14 +587,30 @@ impl<L: Library> Translator<'_, '_, L> {
             &(layer, self.base.volume_db, self.base.pan, self.base.tune),
             &(group.volume_db, group.pan, group.tune),
         );
-        // Per-voice gain and shelves, else a one-pole filter, slot by slot.
+        // Per-voice gain and shelves, else a carried keygroup filter, slot by slot.
+        let group_idx = u32::try_from(self.out.groups.len()).ok();
         let filters = filters::keygroup(kg);
-        group.inserts = (0..group.inserts.len().max(filters.len()))
-            .map(|n| {
-                let own = group.inserts.get(n).cloned().flatten();
-                own.or_else(|| filters.get(n).cloned().flatten())
-            })
-            .collect();
+        let len = group.inserts.len().max(filters.len());
+        let mut merged = Vec::with_capacity(len);
+        for n in 0..len {
+            let own = group.inserts.get(n).cloned().flatten();
+            if own.is_some() {
+                merged.push(own);
+            } else if let Some((filter_node, eff)) = filters.get(n).cloned().flatten() {
+                self.fx_of
+                    .insert(filter_node.id(), routing::Fx::Voice(kg.id(), n));
+                let place = group_idx
+                    .zip(u8::try_from(n).ok())
+                    .map(|(g, s)| (ir::RackAt::Group(g), s));
+                if let Some(set) = self.knobs(filter_node, 0, place) {
+                    self.knobs_of.insert(filter_node.id(), set);
+                }
+                merged.push(Some(eff));
+            } else {
+                merged.push(None);
+            }
+        }
+        group.inserts = merged;
         let program = self.program;
         self.cutoff_routes(&mut group, kg);
         let pans = kg
@@ -453,29 +633,39 @@ impl<L: Library> Translator<'_, '_, L> {
             key_fade: (0, 0),
             velocity_fade: (0, 0),
         };
-        let mut first = true;
+        let mut first_active = true;
+        let mut any_tracking = false;
+        let mut extra_groups = Vec::new();
         // A player's slot is its place among the keygroup's oscillators, of
-        // any kind, as scripts index them.
+        // any kind, as scripts index them. Keep initially bypassed oscillators
+        // alive in IR (at SILENT_OSC_DB) so scripts can unbypass them at runtime.
         for (slot, player) in kg
             .children()
             .filter(|n| n.has_tag_name("Oscillators"))
             .flat_map(|o| o.children().filter(Node::is_element))
             .enumerate()
-            .filter(|(_, n)| n.has_tag_name("SamplePlayer") && !flag(*n, "Bypass"))
         {
             let slot = u16::try_from(slot).unwrap_or(u16::MAX);
-            if first {
-                // Note tracking of the first enabled player, semitones per
-                // key (VWinds' contrabassoon tracks 1.008203); mixed
-                // tracking is reported.
-                group.keytrack = num(player, "NoteTracking", 1.0)?;
-                first = false;
-            } else if num(player, "NoteTracking", 1.0)? != group.keytrack {
-                self.notes.add(
-                    ir::Impact::Audible,
-                    "note tracking differs within a keygroup",
-                    "",
-                );
+            let bypassed = flag(player, "Bypass");
+            let track = num(player, "NoteTracking", 1.0)?;
+            if !bypassed {
+                if first_active {
+                    // Note tracking of the first enabled player, semitones per
+                    // key (VWinds' contrabassoon tracks 1.008203); mixed
+                    // tracking is reported.
+                    group.keytrack = track;
+                    first_active = false;
+                    any_tracking = true;
+                } else if track != group.keytrack {
+                    self.notes.add(
+                        ir::Impact::Audible,
+                        "note tracking differs within a keygroup",
+                        "",
+                    );
+                }
+            } else if !any_tracking {
+                group.keytrack = track;
+                any_tracking = true;
             }
             // ponytail: an oscillator's pitch routes move its whole
             // keygroup; split groups when a keygroup's players differ.
@@ -490,9 +680,23 @@ impl<L: Library> Translator<'_, '_, L> {
                     ir::ModRoute::new(source, ir::ParamAddr::Pitch, 1.0).span(semitones)
                 });
             }
-            self.player(player, placement, &span, &mut group, slot)?;
+            if player.has_tag_name("SamplePlayer") {
+                self.player(player, placement, &span, &mut group, slot, bypassed)?;
+            } else {
+                oscillators::translate(
+                    self,
+                    player,
+                    placement,
+                    &span,
+                    &mut group,
+                    &mut extra_groups,
+                    slot,
+                    bypassed,
+                )?;
+            }
         }
         self.out.groups.push(group);
+        self.out.groups.extend(extra_groups);
         Ok(())
     }
 
@@ -539,18 +743,17 @@ impl<L: Library> Translator<'_, '_, L> {
         self.routed.insert(connection.id(), key);
     }
 
-    /// Keygroup modes this crate does not carry, each reported with its value.
+    /// Keygroup modes outside the supported enum values are still reported.
     fn keygroup_effects_and_modes(&mut self, kg: Node) {
-        for (name, feature) in [
-            ("ExclusiveGroup", "exclusive group"),
-            ("TriggerRule", "trigger rule"),
-            ("TriggerMode", "trigger mode"),
-            ("LatchTrigger", "latch trigger"),
-        ] {
-            let value = kg.attribute(name).unwrap_or("0");
-            if value != "0" && (name != "TriggerRule" || routing::cycle(kg).is_none()) {
-                self.notes.add(ir::Impact::Audible, feature, value);
-            }
+        if let Some(value) = kg.attribute("TriggerRule")
+            && !matches!(value.trim(), "" | "0" | "1" | "2" | "3")
+        {
+            self.notes.add(ir::Impact::Audible, "trigger rule", value);
+        }
+        if let Some(value) = kg.attribute("TriggerMode")
+            && !matches!(value.trim(), "" | "0" | "1" | "2" | "3" | "4")
+        {
+            self.notes.add(ir::Impact::Audible, "trigger mode", value);
         }
     }
 
@@ -566,23 +769,21 @@ impl<L: Library> Translator<'_, '_, L> {
         span: &Span,
         group: &mut ir::Group,
         slot: u16,
+        bypassed: bool,
     ) -> Result<(), String> {
         let reference = player.attribute("SamplePath").unwrap_or_default();
+        if bypassed && reference.is_empty() {
+            return Ok(());
+        }
         let members: Vec<String> = match reference.split('*').collect::<Vec<_>>().as_slice() {
             [single] => vec![(*single).into()],
             [folder, names @ ..] => names.iter().map(|n| format!("{folder}{n}")).collect(),
             [] => Vec::new(),
         };
-        if let Some(start) = player.attribute("SampleStart").filter(|s| s.trim() != "0") {
-            self.notes.add(ir::Impact::Audible, "sample start", start);
-        }
-        let has_options = player.children().any(|n| n.has_tag_name("PlaybackOptions"));
-        if has_options {
+        let playback = parse_playback_options(player)?;
+        if matches!(playback.loops, LoopSpec::Disabled) {
             self.playback_overrides
                 .insert((self.out.groups.len(), slot));
-            // ponytail: loop and start points of PlaybackOptions are not carried yet.
-            self.notes
-                .add(ir::Impact::Audible, "playback options (loops, start)", "");
         }
         let own = self.own_gains(player, group);
         // The bundle's channel the next member starts at.
@@ -591,7 +792,12 @@ impl<L: Library> Translator<'_, '_, L> {
             let Sampled { sample, loops } = match self.sampled(&path) {
                 Ok(sampled) => sampled,
                 Err(e) => {
-                    self.notes.add(ir::Impact::Broken, "missing sample", e);
+                    let impact = if bypassed {
+                        ir::Impact::Latent
+                    } else {
+                        ir::Impact::Broken
+                    };
+                    self.notes.add(impact, "missing sample", e);
                     continue;
                 }
             };
@@ -632,6 +838,26 @@ impl<L: Library> Translator<'_, '_, L> {
                     ),
                 });
             }
+            let zone_end = playback.end.map_or(frames, |e| e.min(frames));
+            let zone_start = playback.start.min(zone_end);
+            let zone_loops = match playback.loops {
+                LoopSpec::PreserveFile => loops,
+                LoopSpec::Disabled => Vec::new(),
+                LoopSpec::Authored(mut lp) => {
+                    lp.end = if lp.end == 0 {
+                        zone_end
+                    } else {
+                        lp.end.min(frames)
+                    };
+                    lp.start = lp.start.min(lp.end);
+                    lp.crossfade = lp.crossfade.min(lp.end.saturating_sub(lp.start));
+                    if lp.start < lp.end {
+                        vec![lp]
+                    } else {
+                        Vec::new()
+                    }
+                }
+            };
             // No UVI script addresses a zone by id.
             let translated = ir::Zone {
                 id: 0,
@@ -646,16 +872,17 @@ impl<L: Library> Translator<'_, '_, L> {
                 tune: num(player, "CoarseTune", 0.0)?
                     + num(player, "FineTune", 0.0)? / 100.0
                     + num(player, "Pitch", 0.0)?,
-                volume_db: db(num(player, "Gain", 1.0)?),
+                volume_db: if bypassed {
+                    SILENT_OSC_DB
+                } else {
+                    db(num(player, "Gain", 1.0)?)
+                },
                 pan: 0.0,
-                start: 0,
-                end: frames,
+                start: zone_start,
+                end: zone_end,
                 start_mod: 0,
-                // A player without playback options plays its file's
-                // loops (UVIWorkstation's `sampleInfo` carries them,
-                // [ref]); AO's sustains loop from the second second on.
-                loops: if has_options { Vec::new() } else { loops },
-                reverse: flag(player, "Reverse"),
+                loops: zone_loops,
+                reverse: playback.reverse,
                 slot,
                 envelopes: Vec::new(),
             };
@@ -760,28 +987,62 @@ impl<L: Library> Translator<'_, '_, L> {
         sample_entry(&mut self.samples, &mut self.out.samples, sample)
     }
 
-    /// Each active ScriptProcessor, with the bank's Lua members as its
-    /// modules. Its other attributes are its widgets' saved values, by name.
-    fn scripts(&mut self) {
-        let processors: Vec<Node> = self
+    /// Every active `<ScriptProcessor>` and script-generating `<EventProcessors>`
+    /// child (`Arpeggiator`, `MidiPlayer`, `MidiOut`) in exact XML declaration
+    /// order, preserving per-`<Layer>` scope metadata.
+    fn event_processors(&mut self) {
+        let procs: Vec<Node> = self
             .program
             .descendants()
-            .filter(|n| n.has_tag_name("ScriptProcessor") && !flag(*n, "Bypass"))
+            .filter(|n| {
+                n.is_element()
+                    && !flag(*n, "Bypass")
+                    && (n.has_tag_name("ScriptProcessor")
+                        || n.parent()
+                            .is_some_and(|p| p.has_tag_name("EventProcessors")))
+            })
             .collect();
-        if processors.is_empty() {
+        if procs.is_empty() {
             return;
         }
-        let modules = self.library.modules();
-        let files = files::modules(&self.library.data(), &mut self.notes);
-        for processor in processors {
-            let source = processor
+        let has_script = procs.iter().any(|n| n.has_tag_name("ScriptProcessor"));
+        let modules = if has_script {
+            self.library.modules()
+        } else {
+            Vec::new()
+        };
+        let files = if has_script {
+            files::modules(&self.library.data(), &mut self.notes)
+        } else {
+            Vec::new()
+        };
+        for processor in procs {
+            let layer = event_proc::layer_scope(self.program, processor);
+            if !processor.has_tag_name("ScriptProcessor") {
+                event_proc::push_script_processor(self, processor, layer);
+                continue;
+            }
+            let child = |tag: &str| processor.children().find(|c| c.has_tag_name(tag));
+            let script_path = child("Properties").and_then(|p| p.attribute("ScriptPath"));
+            let mut raw_source = processor
                 .children()
                 .find(|c| c.has_tag_name("script"))
                 .and_then(|c| c.text())
                 .unwrap_or_default()
                 .trim()
                 .to_string();
-            let child = |tag: &str| processor.children().find(|c| c.has_tag_name(tag));
+            if raw_source.is_empty()
+                && let Some(sp) = script_path.filter(|s| !s.trim().is_empty())
+                && let Some(ext) = self.library.text_resource(self.program_dir, sp)
+            {
+                raw_source = ext.trim().to_string();
+            }
+            let source = match layer {
+                Some(idx) => format!(
+                    "if Program and Program.layers and Program.layers[{idx}] then this = setmetatable({{ parent = Program.layers[{idx}], program = Program }}, getmetatable(this)) end\n{raw_source}"
+                ),
+                None => raw_source,
+            };
             // Widget values: on the processor, tables in its ScriptData.
             let saved = processor
                 .attributes()
@@ -790,15 +1051,35 @@ impl<L: Library> Translator<'_, '_, L> {
                 .map(|a| format!("{}={}", a.name(), a.value()))
                 .collect();
             let mut data = modules.clone();
+            data.push(event_proc::scope_module(layer));
             if let Some(state) = child("state").and_then(|s| s.text()) {
                 data.push(("__state.lua".into(), load::lua_literal(state).into_bytes()));
             }
-            let script_path = child("Properties").and_then(|p| p.attribute("ScriptPath"));
-            let dir = (script_path.and_then(|p| p.rsplit_once('/'))).map_or(".", |(dir, _)| dir);
-            let in_bank = crate::bank::normalize(&format!("{}/{dir}", self.program_dir));
+            let norm_sp = script_path.map(|p| p.replace('\\', "/"));
+            let (rooted, cleaned_sp) = match norm_sp.as_deref() {
+                Some(p) if p.starts_with("$/") => (true, Some(p.trim_start_matches("$/"))),
+                Some(p) if p.starts_with('$') => (
+                    true,
+                    Some(p.trim_start_matches('$').trim_start_matches('/')),
+                ),
+                Some(p) if p.starts_with('/') => (true, Some(p.trim_start_matches('/'))),
+                other => (false, other),
+            };
+            let dir = cleaned_sp
+                .and_then(|p| p.rsplit_once('/'))
+                .map_or(".", |(dir, _)| if dir.is_empty() { "." } else { dir });
+            let in_bank = if rooted || self.program_dir.is_empty() {
+                crate::bank::normalize(dir)
+            } else {
+                crate::bank::normalize(&format!("{}/{dir}", self.program_dir))
+            };
             data.push(files::dir_module(&in_bank));
             data.extend(files.iter().cloned());
-            self.script_dirs.push(dir.into());
+            self.script_dirs.push(if rooted {
+                format!("$/{in_bank}")
+            } else {
+                dir.into()
+            });
             self.out.scripts.push(ir::Script {
                 name: processor.attribute("Name").unwrap_or_default().into(),
                 slot: self.out.scripts.len(),
@@ -809,6 +1090,7 @@ impl<L: Library> Translator<'_, '_, L> {
                 links: Vec::new(),
                 container: None,
                 player: false,
+                midi_channel: None,
             });
             self.knob_mods(processor);
         }
@@ -893,12 +1175,21 @@ struct Span {
     velocity_fade: (u8, u8),
 }
 
-/// The node a connection's `$Program/` or `$Layer/` source names.
+/// The node a connection's `$Program/`, `$Layer/`, or relative `./` source names.
 fn source_node<'a, 'input>(
     program: Node<'a, 'input>,
     connection: Node<'a, 'input>,
 ) -> Option<Node<'a, 'input>> {
     let source = connection.attribute("Source")?;
+    if source.starts_with("./") {
+        let name = source.rsplit('/').next()?;
+        return connection.ancestors().find_map(|a| {
+            a.children()
+                .filter(|c| c.has_tag_name("ControlSignalSources"))
+                .flat_map(|c| c.children())
+                .find(|m| m.attribute("Name") == Some(name))
+        });
+    }
     let (scope, name) = match source.strip_prefix("$Layer/") {
         Some(name) => (
             connection.ancestors().find(|n| n.has_tag_name("Layer"))?,

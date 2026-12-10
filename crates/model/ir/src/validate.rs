@@ -41,7 +41,7 @@ pub fn validate(instrument: &Instrument) -> Vec<Diagnostic> {
                 "group {gi} references voice_group {vg} (voice_groups: {vg_count})"
             );
         }
-        if let Some(vg) = g.off_by {
+        for &vg in &g.off_by {
             check!(
                 out,
                 vg >= vg_count,
@@ -529,6 +529,7 @@ mod tests {
             bus: 1,
             level: 0.5,
             post_fader: true,
+            ..BusSend::DEFAULT
         });
         let bus1 = Bus::new("Aux");
         let mut z = zone(0);
@@ -651,17 +652,20 @@ mod tests {
             bus: 1,
             level: 1.0,
             post_fader: true,
+            ..BusSend::DEFAULT
         });
         a.sends.push(BusSend {
             bus: 9,
             level: 1.0,
             post_fader: true,
+            ..BusSend::DEFAULT
         });
         let mut b = Bus::new("B");
         b.sends.push(BusSend {
             bus: 0,
             level: 1.0,
             post_fader: true,
+            ..BusSend::DEFAULT
         });
         let inst = Instrument {
             buses: vec![a, b],
@@ -678,6 +682,7 @@ mod tests {
             bus: 0,
             level: 1.0,
             post_fader: true,
+            ..BusSend::DEFAULT
         });
         let inst = Instrument {
             buses: vec![a],

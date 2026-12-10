@@ -227,7 +227,7 @@ fn tester_revision_fixes_reject_unknown_versions_and_truncated_records() {
     .unwrap()
     .params()
     .is_err());
-    for version in [0x0f, 0x14, 0xffff] {
+    for version in [0x16, 0x100, 0xffff] {
         let array = ExternalModArray32(StructuredObject {
             version,
             private_data: vec![],

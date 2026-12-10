@@ -6,7 +6,8 @@ use morf::prelude::*;
 use super::{Action, Part, View};
 use crate::keyboard::note_name;
 use crate::kit::{self, Icon, icon_button, latch, section};
-use crate::theme::{CONTROL, HAIR, SPACE, TEXT, TIGHT, hairline, lift, part_color, secondary};
+use crate::theme::{CONTROL, HAIR, SPACE, TEXT, TIGHT, ink, part_color, secondary};
+use kontra_design::{ZoneBox, a11y_role, mapping_grid, pointer_local, sound_graph};
 
 /// A group's sound as the engine plays it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -260,20 +261,6 @@ fn response_edit(filters: &[Filter], i: usize, [x, y]: [f64; 2]) -> Vec<(Param, 
 
 // View -------------------------------------------------------------------
 
-fn place(s: Size, [x, y]: [f64; 2]) -> Point {
-    Point::new(
-        SPACE + x * (s.width - 2. * SPACE).max(1.),
-        SPACE + (1. - y) * (s.height - 2. * SPACE).max(1.),
-    )
-}
-
-fn unplace(s: Size, p: Point) -> [f64; 2] {
-    [
-        (p.x - SPACE) / (s.width - 2. * SPACE).max(1.),
-        1. - (p.y - SPACE) / (s.height - 2. * SPACE).max(1.),
-    ]
-}
-
 pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Vec<Action>) -> El {
     if p.sounds.is_empty() {
         return col![
@@ -377,98 +364,86 @@ fn drag(
     axis: f64,
     v: &mut View,
 ) -> Option<(usize, [f64; 2], f64)> {
-    let size = ui.scene().and_then(|s| s.surface(id))?.frame.size;
-    let at = ui.local(id);
-    let r = ui.get(id);
-    if r.pressed
-        && let Some(at) = at
+    let rect = ui.rect(id)?;
+    let at = pointer_local(ui, id).map(|(x, y)| (f64::from(x), f64::from(y)));
+    let held_now = ui.active(id);
+    if held_now
+        && v.sound_grab.is_none()
+        && let Some((px, py)) = at
+        && rect.w > 1.0
+        && rect.h > 1.0
     {
-        let near = handles
+        let hit = handles
             .iter()
             .enumerate()
-            .map(|(i, &h)| {
-                let p = place(size, h);
-                (i, (p.x - at.x).hypot(p.y - at.y))
+            .map(|(i, h)| {
+                let hx = h[0] * f64::from(rect.w);
+                let hy = (1.0 - h[1]) * f64::from(rect.h);
+                (i, (hx - px).hypot(hy - py))
             })
-            .filter(|&(_, d)| d < TEXT)
             .min_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((i, _)) = near {
+        if let Some((i, _)) = hit {
             v.sound_grab = Some((which, i, axis));
-            if let Some(f) = v.sound_focus.get_mut(which) {
-                *f = i;
+            if let Some(slot) = v.sound_focus.get_mut(which) {
+                *slot = i;
             }
         }
     }
     let held = v.sound_grab.filter(|g| g.0 == which);
-    if r.released || !r.held {
+    if !held_now {
         v.sound_grab = v.sound_grab.filter(|g| g.0 != which);
     }
     let (_, i, axis) = held?;
-    Some((i, unplace(size, at?), axis))
+    let (px, py) = at?;
+    let pad = f64::from(SPACE);
+    let nx = ((px - pad) / (f64::from(rect.w) - 2.0 * pad).max(1.0)).clamp(0.0, 1.0);
+    let ny = (1.0 - (py - pad) / (f64::from(rect.h) - 2.0 * pad).max(1.0)).clamp(0.0, 1.0);
+    Some((i, [nx, ny], axis))
 }
 
-fn graph(id: String, title: &str, hint: &str, draw: impl Fn(Size) -> Vec<Draw> + 'static) -> El {
-    canvas(draw)
-        .w(Len::Pct(100.))
-        .h(TEXT * 14.)
-        .fill(lift(1))
-        .clip()
-        .cursor(Cursor::Grab)
-        .tracks_pointer()
-        .named(format!("{title} graph"))
-        .tip(hint.to_owned())
-        .id(id)
-}
-
-fn draw_curve(
-    s: Size,
+#[allow(clippy::too_many_arguments)]
+fn curve_graph(
+    ui: &Ui,
+    id: &str,
+    title: &str,
+    hint: &str,
     line: &[[f64; 2]],
     handles: &[[f64; 2]],
     focus: usize,
     tint: Color,
+    grid_x: &[f32],
+    grid_y: &[f32],
     close_to_floor: bool,
-) -> Vec<Draw> {
-    let fill_pts = line
-        .iter()
-        .copied()
-        .chain(
-            close_to_floor
-                .then_some([[1., 0.], [0., 0.]])
-                .into_iter()
-                .flatten(),
-        )
-        .map(|p| place(s, p));
-    let mut out = vec![
-        Draw::fill(
-            Path::polyline(fill_pts, true),
-            Fill::from(tint.with_alpha(0.14)),
-        ),
-        Draw::stroke(
-            Path::polyline(line.iter().map(|&p| place(s, p)), false),
-            Fill::from(tint),
-            1.5,
-        ),
-    ];
-    for (i, &h) in handles.iter().enumerate() {
-        let p = place(s, h);
-        let r = if i == focus { 4.5 } else { 3.5 };
-        let sq = Path::polyline(
-            [(-r, -r), (r, -r), (r, r), (-r, r)].map(|(x, y)| Point::new(p.x + x, p.y + y)),
-            true,
-        );
-        out.push(Draw::fill(sq.clone(), Fill::from(tint)));
-        out.push(Draw::stroke(sq, Fill::from(Role::Ink), 1.));
-    }
-    out
+) -> El {
+    let pts: Vec<(f32, f32)> = line.iter().map(|p| (p[0] as f32, p[1] as f32)).collect();
+    let hpts: Vec<(f32, f32)> = handles.iter().map(|p| (p[0] as f32, p[1] as f32)).collect();
+    sound_graph(
+        ui,
+        id,
+        TEXT * 14.0,
+        &pts,
+        &hpts,
+        focus,
+        tint,
+        grid_x,
+        grid_y,
+        close_to_floor,
+    )
+    .cursor(Cursor::Grab)
+    .a11y(a11y_role(format!("{title} graph"), "group", None))
+    .tip(hint.to_owned())
 }
 
 fn readouts(cells: Vec<(Param, f64)>) -> El {
     row(cells
         .into_iter()
         .map(|(p, v)| {
-            col![section(p.label()), body(p.text(v)).reserve("00.00 kHz")]
-                .gap(HAIR)
-                .align(Align::Start)
+            col![
+                section(p.label()),
+                body(p.text(v)).fill(ink()).reserve("00.00 kHz")
+            ]
+            .gap(HAIR)
+            .align(Align::Start)
         })
         .collect::<Vec<_>>())
     .gap(SPACE)
@@ -501,10 +476,21 @@ fn envelope_panel(
     }
     let line = envelope_line(&e, span);
     let focus = v.sound_focus.get(ENVELOPE).copied().unwrap_or(0);
-    let draw = move |s: Size| draw_curve(s, &line, &handles, focus, tint, false);
     col![
         row![section("Envelope"), spacer()],
-        graph(id, "Envelope", "Drag a handle to shape the envelope", draw),
+        curve_graph(
+            ui,
+            &id,
+            "Envelope",
+            "Drag a handle to shape the envelope",
+            &line,
+            &handles,
+            focus,
+            tint,
+            &[],
+            &[],
+            false,
+        ),
         readouts(vec![
             (Param::Attack, e.attack),
             (Param::Hold, e.hold),
@@ -533,35 +519,6 @@ fn response_panel(
     let line = response(&s.filters);
     let flat = s.filters.is_empty();
     let focus = v.sound_focus.get(RESPONSE).copied().unwrap_or(0);
-    let draw = move |s: Size| {
-        let mut out = Vec::new();
-        for hz in [100., 1000., 10_000.] {
-            let x = place(s, [freq_x(hz), 0.]).x;
-            out.push(Draw::stroke(
-                Path::polyline([Point::new(x, 0.), Point::new(x, s.height)], false),
-                hairline(),
-                1.,
-            ));
-        }
-        for db in [-24., -12., 0., 12.] {
-            let y = place(s, [0., db_y(db)]).y;
-            out.push(Draw::stroke(
-                Path::polyline([Point::new(0., y), Point::new(s.width, y)], false),
-                hairline(),
-                1.,
-            ));
-        }
-        if flat {
-            out.push(Draw::stroke(
-                Path::polyline(line.iter().map(|&p| place(s, p)), false),
-                Role::Ink.alpha(0.45),
-                1.5,
-            ));
-        } else {
-            out.extend(draw_curve(s, &line, &handles, focus, tint, true));
-        }
-        out
-    };
     let shown = match s.filters.get(focus) {
         Some(f) if is_band(f) => vec![
             (Param::Hz(focus), f.hz),
@@ -575,17 +532,39 @@ fn response_panel(
         || "No filter or EQ · flat".to_owned(),
         |f| format!("{} {} of {}", kind(f), focus + 1, s.filters.len()),
     );
+    let gx = [
+        freq_x(100.) as f32,
+        freq_x(1000.) as f32,
+        freq_x(10_000.) as f32,
+    ];
+    let gy = [
+        db_y(-24.) as f32,
+        db_y(-12.) as f32,
+        db_y(0.) as f32,
+        db_y(12.) as f32,
+    ];
     col![
         row![
             section("Filter · EQ"),
             spacer(),
             caption(what).fill(secondary())
         ],
-        graph(
-            id,
+        curve_graph(
+            ui,
+            &id,
             "Filter · EQ",
             "Drag a handle: across for frequency, up for gain or resonance",
-            draw
+            &line,
+            &handles,
+            focus,
+            if flat {
+                kontra_design::palette(kontra_design::LookSet::Kontra).secondary
+            } else {
+                tint
+            },
+            &gx,
+            &gy,
+            true,
         ),
         row![
             caption("20 Hz").fill(secondary()),
@@ -648,7 +627,7 @@ fn lower(ui: &mut Ui, p: &Part, n: usize, g: usize, v: &mut View, tint: Color) -
         .align(Align::Start)
     };
     let body = match v.sound_lower {
-        Lower::Zones => zones(p, g, tint),
+        Lower::Zones => zones(ui, p, g, tint),
         Lower::Modulation => lines(
             sound
                 .map(|s| {
@@ -678,49 +657,28 @@ fn lower(ui: &mut Ui, p: &Part, n: usize, g: usize, v: &mut View, tint: Color) -
         .align(Align::Stretch)
 }
 
-fn zones(p: &Part, g: usize, tint: Color) -> El {
-    let cells: Vec<(u8, u8, u8, u8)> = p
+fn zones(ui: &mut Ui, p: &Part, g: usize, tint: Color) -> El {
+    let boxes: Vec<ZoneBox> = p
         .zones
         .iter()
-        .filter(|z| z.group == g)
-        .map(|z| (z.keys.0, z.keys.1, z.velocities.0, z.velocities.1))
+        .enumerate()
+        .filter(|(_, z)| z.group == g)
+        .map(|(i, z)| ZoneBox {
+            index: i,
+            key_lo: z.keys.0,
+            key_hi: z.keys.1,
+            vel_lo: z.velocities.0,
+            vel_hi: z.velocities.1,
+        })
         .collect();
-    let map = canvas(move |s| {
-        let at = |key: u8, vel: u8| {
-            Point::new(
-                f64::from(key) / 128. * s.width,
-                f64::from(127 - vel.min(127)) / 128. * s.height,
-            )
-        };
-        let mut out = Vec::new();
-        for k in (12..128).step_by(12) {
-            out.push(Draw::stroke(
-                Path::polyline([at(k, 127), at(k, 0)], false),
-                hairline(),
-                1.,
-            ));
-        }
-        for &(lo, hi, lv, hv) in &cells {
-            let (a, b) = (at(lo, hv), at(hi.saturating_add(1), lv.saturating_sub(1)));
-            let r = Path::polyline(
-                [
-                    (a.x, a.y),
-                    (b.x - 1., a.y),
-                    (b.x - 1., b.y - 1.),
-                    (a.x, b.y - 1.),
-                ]
-                .map(|(x, y)| Point::new(x, y)),
-                true,
-            );
-            out.push(Draw::fill(r, Fill::from(tint.with_alpha(0.3))));
-        }
-        out
-    })
-    .w(Len::Pct(100.))
-    .h(CONTROL * 2.)
-    .fill(lift(1))
-    .clip()
-    .named("The group's zones by key and velocity");
+    let (map, _) = mapping_grid(
+        ui,
+        &format!("sound-zones-{g}"),
+        &boxes,
+        None,
+        tint,
+        CONTROL * 2.0,
+    );
     col![
         map,
         row![

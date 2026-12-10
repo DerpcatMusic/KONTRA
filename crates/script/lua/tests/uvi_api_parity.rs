@@ -180,7 +180,7 @@ fn midi_api_midi_event_and_midi_sequence_work_end_to_end() {
             controlChange(74, 100)
             pitchBend(0.5)
             afterTouch(80)
-            polyAfterTouch(60, 64)
+            polyAfterTouch(64, 60)
             programChange(5, 2)
             enable_data_entry_as_cc(true)
             enable_nrpn_as_cc(true)
@@ -617,5 +617,194 @@ fn runtime_channel_emits_swaps_mapping_slices_params_and_effects_zero_alloc() {
     // Verify Lua state saw every completion and slice position.
     let cc = m.start(Callbacks::CONTROLLER, 2).expect("cc");
     run_to_done(&mut m, cc, &mut host);
+    assert_eq!(m.faults().bad_code, 0, "{}", m.faults().last_error.as_str());
+}
+
+#[test]
+fn runtime_sample_rate_immediate_fade2_delta_post_event_and_element_api() {
+    let tree = "return {params={Name='Prog'},db=0,pan=0,layers={{
+        params={Name='Main',DisplayName='MainLayer',Mute='false',Bypass='false'},
+        group=0,
+        keygroups={{
+            params={Name='KG1',Bypass='false',Mute='false'},
+            group=0,
+            oscillators={{
+                params={Name='Osc1',SamplePath='kick.wav',BaseNote='60',FineTune='0'},
+                slices={{index=1,start=0,length=48000},{index=2,start=48000,length=48000}},
+                numZones=2
+            }}
+        }}
+    }}}";
+    let modules = [("__program.lua".to_owned(), tree.to_owned())];
+    let source = r#"
+        function onInit()
+            assert(getSamplingRate() == 96000)
+            assert(ms2samples(1000) == 96000)
+            assert(samples2ms(96000) == 1000)
+
+            local layer = Program:getLayers()[1]
+            assert(layer:getName() == "Main")
+            assert(layer:getDisplayName() == "MainLayer")
+            assert(layer:isBypassed() == false)
+            layer:setBypassed(true)
+            assert(layer:isBypassed() == true)
+            local kg = layer:getKeygroups()[1]
+            local osc = kg:findOscillator("Osc1")
+            assert(osc ~= nil and osc.sampleInfo.sampleRate == 96000)
+
+            -- Partial zone purge keeps group unpurged; purging all zones purges group.
+            osc:purgeZones({ 1 })
+            osc:purgeZones({ 2 })
+            osc:unpurgeZones({ 1 })
+
+            -- Trigger missing Element method: records diagnostic and warns once cleanly.
+            osc:futureUviMethod()
+            osc:futureUviMethod()
+            assert(__missing_element_keys.futureUviMethod == true)
+        end
+
+        function onNote(e)
+            local id = playNote({ note = 60, velocity = 100, layer = 1, channel = 2, input = 1, slice = 2 })
+            changeTune(id, 1.5, false, true)
+            changeVolume(id, 0.5, false, false)
+            fade(id, 0.5, 6)
+            fade2(id, 0.25, 0.75, 6, nil, 0.5)
+            postEvent({ type = Event.NoteOn, note = 67, velocity = 85, tune = 1.0 }, 5)
+        end
+    "#;
+    let mut compiled = compile(source, &modules, &[]).unwrap();
+    let rt = compiled.enable_runtime();
+    rt.set_sample_rate(96_000);
+    let mut m = compiled.machine();
+    let mut host = MockHost::new();
+
+    let init = m.start(Callbacks::INIT, 0).expect("init");
+    run_to_done(&mut m, init, &mut host);
+    assert_eq!(m.faults().bad_code, 0, "{}", m.faults().last_error.as_str());
+
+    // Partial purge dispatches per-zone PurgeGroup(group, mode, zone_idx) immediately.
+    assert_eq!(
+        host.actions(Action::PurgeGroup),
+        [vec![0, 0, 0], vec![0, 0, 1], vec![0, 1, 0]],
+        "partial zone purge must purge/unpurge each targeted zone immediately"
+    );
+    assert_eq!(
+        host.actions(Action::Message).len(),
+        1,
+        "missing Element method should emit exactly one diagnostic message"
+    );
+
+    let note = m.start(Callbacks::NOTE, 1).expect("note");
+    run_to_done(&mut m, note, &mut host);
+    assert_eq!(m.faults().bad_code, 0, "{}", m.faults().last_error.as_str());
+
+    // playNote with slice=2 (48000 frames @ 96kHz = 500ms = 500_000us) passed offset.
+    assert!(
+        host.actions(Action::PlayNote)
+            .iter()
+            .any(|args| args == &[60, 100, 500_000, -1]),
+        "playNote slice offset missing: {:?}",
+        host.actions(Action::PlayNote)
+    );
+    // immediate flags forwarded as 4th int.
+    assert!(
+        host.actions(Action::ChangeTune)
+            .contains(&[99, 150_000, 0, 1].as_slice())
+    );
+    assert!(
+        host.actions(Action::ChangeVol)
+            .contains(&[99, -6021, 0, 0].as_slice())
+    );
+
+    // Pump spawned fade2 & delayed postEvent coroutines to completion.
+    let mut deferred_waits = Vec::new();
+    while let Some((co, _)) = m.spawned() {
+        let mut step = m.run(co, &mut host);
+        while matches!(step, Step::Yield | Step::Wait(_)) {
+            if let Step::Wait(us) = step {
+                deferred_waits.push(us);
+            }
+            m.begin_block();
+            step = m.run(co, &mut host);
+        }
+    }
+    assert_eq!(m.faults().bad_code, 0, "{}", m.faults().last_error.as_str());
+    // Delayed postEvent spawned wait(5ms) and fired PlayNote(67, 85, ...).
+    assert!(deferred_waits.contains(&5_000));
+    assert!(
+        host.actions(Action::PlayNote)
+            .iter()
+            .any(|args| args.starts_with(&[67, 85])),
+        "delayed postEvent did not trigger PlayNote(67, 85): {:?}",
+        host.actions(Action::PlayNote)
+    );
+    // fade2 applies target volume cleanly without 2ms stepped polling zipper noise.
+    assert!(
+        !deferred_waits.contains(&2_000),
+        "fade2 must not spawn 2ms stepped polling coroutines: {deferred_waits:?}"
+    );
+    assert!(
+        host.actions(Action::ChangeVol)
+            .iter()
+            .any(|args| args.first() == Some(&99) && args.get(1) == Some(&-2499)),
+        "expected fade2 target 0.75 (-2499 mdb) ChangeVol, got {:?}",
+        host.actions(Action::ChangeVol)
+    );
+}
+
+#[test]
+fn wait_for_release_is_event_driven_with_zero_polling_when_callback_id_present() {
+    struct ReleaseHost {
+        calls: Vec<(Action, Vec<i64>)>,
+        note_held: bool,
+        cb_id: i32,
+    }
+    impl HostApi for ReleaseHost {
+        fn call(&mut self, call: HostCall<'_>) -> HostValue {
+            self.calls.push((call.action, call.ints.to_vec()));
+            match call.action {
+                Action::EventId => HostValue::Int(42),
+                Action::CallbackId => HostValue::Int(self.cb_id),
+                Action::NoteHeld => HostValue::Int(i32::from(self.note_held)),
+                Action::PlayNote => HostValue::Int(99),
+                _ => HostValue::Int(0),
+            }
+        }
+    }
+    let source = r#"
+        released_after_wait = false
+        function onNote(e)
+            waitForRelease()
+            released_after_wait = true
+        end
+    "#;
+    let compiled = compile(source, &[], &[]).unwrap();
+    // waitForRelease() must auto-enable callbacks.release even without explicit onRelease!
+    assert!(compiled.callbacks.release);
+    let mut m = compiled.machine();
+    let mut host = ReleaseHost {
+        calls: Vec::new(),
+        note_held: true,
+        cb_id: 7,
+    };
+
+    let note_co = m.start(Callbacks::NOTE, 1).expect("note");
+    // Parks immediately on single 600s wait — NO 1ms polling!
+    assert_eq!(m.run(note_co, &mut host), Step::Wait(600_000_000));
+
+    // Fire RELEASE for the same EventId (42) -> calls StopWait(7, 0).
+    host.note_held = false;
+    let rel_co = m.start(Callbacks::RELEASE, 2).expect("release");
+    assert_eq!(m.run(rel_co, &mut host), Step::Done);
+    assert!(
+        host.calls
+            .iter()
+            .any(|(a, ints)| *a == Action::StopWait && ints == &[7, 0]),
+        "release callback must wake parked waitForRelease via StopWait: {:?}",
+        host.calls
+    );
+
+    // Resuming note_co finishes immediately after single yield.
+    assert_eq!(m.run(note_co, &mut host), Step::Done);
     assert_eq!(m.faults().bad_code, 0, "{}", m.faults().last_error.as_str());
 }

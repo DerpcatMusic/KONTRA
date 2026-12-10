@@ -26,6 +26,8 @@ pub(crate) enum Layout {
     Ncw,
     /// A FLAC stream from the start of the region.
     Flac,
+    /// An Ogg/Vorbis stream from the start of the region.
+    Ogg,
     /// A Toontrack `ttpw` sample (one sound of an `.obw` bank).
     Ttpw(crate::ttpw::Ttpw),
 }
@@ -47,31 +49,62 @@ pub(crate) fn sniff(
         Some(b"RIFF") if magic.get(8..12) == Some(b"ttpw") => {
             crate::ttpw::parse(size, read).map(Layout::Ttpw)
         }
-        Some(b"RIFF") => wav(size, read),
+        Some(b"RIFF") => wav(size, false, read),
+        Some(b"RF64") if magic.get(8..12) == Some(b"WAVE") => wav(size, true, read),
         Some(b"FORM") => aiff(size, magic.get(8..12) == Some(b"AIFC"), read),
         Some(b"fLaC") => Ok(Layout::Flac),
+        Some(b"OggS") => Ok(Layout::Ogg),
         _ => {
             let mut head = [0; 120];
             let n = size.min(120) as usize;
             read(0, head.get_mut(..n).unwrap_or_default())?;
+            if n >= 32
+                && head.get(..18) == Some(b"aswvPleaseDontHack".as_slice())
+                && let (Some(&channels), Some(&bytes_per_sample)) = (head.get(18), head.get(19))
+            {
+                if !(channels == 1 || channels == 2) || bytes_per_sample != 3 {
+                    return Err(unsupported(&format!(
+                        "aswv {channels}ch, {}-bit",
+                        u16::from(bytes_per_sample) * 8
+                    )));
+                }
+                let frames = u32::from_le_bytes(at_n(&head, 20));
+                let len = (u64::from(frames) * u64::from(channels) * u64::from(bytes_per_sample))
+                    .min(size.saturating_sub(32));
+                return pcm((32, len), u16::from(channels), 24, (false, false), 0);
+            }
             ncw::NcwHeader::read(&mut head.get(..n).unwrap_or_default())
-                .map_err(|e| invalid(&format!("not WAV, AIFF, FLAC or NCW: {e}")))?;
+                .map_err(|e| invalid(&format!("not WAV, AIFF, FLAC, OGG or NCW: {e}")))?;
             Ok(Layout::Ncw)
         }
     }
 }
 
-fn wav(size: u64, read: impl Fn(u64, &mut [u8]) -> io::Result<()>) -> io::Result<Layout> {
+fn wav(
+    size: u64,
+    is_rf64: bool,
+    read: impl Fn(u64, &mut [u8]) -> io::Result<()>,
+) -> io::Result<Layout> {
     let mut pos = 12;
     let mut format = None;
+    let mut ds64_data_size: Option<u64> = None;
     while pos + 8 <= size {
         let mut head = [0; 8];
         read(pos, &mut head)?;
-        let len = u64::from(u32::from_le_bytes(at_n(&head, 4)));
-        match head.get(..4) {
+        let raw_len = u64::from(u32::from_le_bytes(at_n(&head, 4)));
+        let len = match head.get(..4) {
+            Some(b"ds64") if is_rf64 => {
+                if raw_len < 28 {
+                    return Err(invalid("RF64 ds64 chunk shorter than 28 bytes"));
+                }
+                let mut d = [0; 28];
+                read(pos + 8, &mut d)?;
+                ds64_data_size = Some(u64::from_le_bytes(at_n(&d, 8)));
+                raw_len
+            }
             Some(b"fmt ") => {
                 let mut f = [0; 40];
-                let n = len.min(40) as usize;
+                let n = raw_len.min(40) as usize;
                 read(pos + 8, f.get_mut(..n).unwrap_or_default())?;
                 let u16le = |i: usize| u16::from_le_bytes(at_n(&f, i));
                 let mut tag = u16le(0);
@@ -80,6 +113,7 @@ fn wav(size: u64, read: impl Fn(u64, &mut [u8]) -> io::Result<()>) -> io::Result
                 }
                 let rate = u32::from_le_bytes(at_n(&f, 4));
                 format = Some((tag, u16le(2), u16le(14), rate));
+                raw_len
             }
             Some(b"data") => {
                 let (tag, channels, bits, rate) =
@@ -89,12 +123,27 @@ fn wav(size: u64, read: impl Fn(u64, &mut [u8]) -> io::Result<()>) -> io::Result
                     3 => true,
                     _ => return Err(invalid(&format!("WAV format tag {tag}"))),
                 };
-                let data = (pos + 8, len.min(size - pos - 8));
+                let effective_len = if is_rf64 && raw_len == u64::from(u32::MAX) {
+                    ds64_data_size.ok_or_else(|| invalid("RF64 data chunk without ds64 size"))?
+                } else {
+                    raw_len
+                };
+                let data = (pos + 8, effective_len.min(size - pos - 8));
                 return pcm(data, channels, bits, (float, false), rate);
             }
-            _ => {}
+            _ => raw_len,
+        };
+        let Some(next) = pos
+            .checked_add(8)
+            .and_then(|p| p.checked_add(len))
+            .and_then(|p| p.checked_add(len & 1))
+        else {
+            break;
+        };
+        if next <= pos {
+            break;
         }
-        pos += 8 + len + (len & 1);
+        pos = next;
     }
     Err(invalid("WAV without data"))
 }
@@ -251,5 +300,57 @@ mod tests {
             rate: 0,
         };
         assert_eq!(of(&aiff).unwrap(), layout);
+    }
+
+    #[test]
+    fn rf64_wav_uses_ds64_64bit_data_length() {
+        let mut rf64 = b"RF64\xff\xff\xff\xffWAVE".to_vec();
+        // ds64 chunk (28 bytes): riff_size, data_size, sample_count, table_len
+        rf64.extend(b"ds64");
+        rf64.extend(28u32.to_le_bytes());
+        rf64.extend(1_000u64.to_le_bytes()); // riff_size
+        rf64.extend(16u64.to_le_bytes()); // data_size
+        rf64.extend(4u64.to_le_bytes()); // sample_count
+        rf64.extend(0u32.to_le_bytes()); // table_len
+        // fmt chunk (16 bytes): PCM 16-bit stereo 48kHz
+        rf64.extend(b"fmt \x10\0\0\0");
+        rf64.extend(1u16.to_le_bytes());
+        rf64.extend(2u16.to_le_bytes());
+        rf64.extend(48_000u32.to_le_bytes());
+        rf64.extend((48_000u32 * 4).to_le_bytes());
+        rf64.extend(4u16.to_le_bytes());
+        rf64.extend(16u16.to_le_bytes());
+        // data chunk with 0xFFFF_FFFF sentinel length -> must resolve via ds64
+        rf64.extend(b"data\xff\xff\xff\xff");
+        let data_offset = rf64.len() as u64;
+        rf64.extend([0u8; 16]);
+        // Trailing bytes after data (e.g. smpl/LIST chunk) must NOT be included in data len
+        rf64.extend(b"JUNK\x04\0\0\0abcd");
+
+        let layout = of(&rf64).expect("RF64 should sniff as PCM");
+        assert_eq!(
+            layout,
+            Layout::Pcm {
+                offset: data_offset,
+                len: 16,
+                channels: 2,
+                pcm: Pcm {
+                    bits: 16,
+                    float: false,
+                    big_endian: false,
+                },
+                rate: 48_000,
+            }
+        );
+    }
+
+    #[test]
+    fn ogg_magic_sniffs_as_ogg() {
+        let ogg = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/sine-stereo.ogg"
+        ))
+        .unwrap();
+        assert!(of(&ogg).is_ok(), "OggS stream should sniff cleanly");
     }
 }

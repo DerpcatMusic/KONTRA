@@ -36,7 +36,7 @@ impl<L: Library> Translator<'_, '_, L> {
             } else if tag == "BusRouter"
                 && !parent
                     .and_then(|p| p.parent())
-                    .is_some_and(|p| p.has_tag_name("Layer"))
+                    .is_some_and(|p| p.has_tag_name("Layer") || p.has_tag_name("AuxEffect"))
                 && num(node, "Gain", 1.0).is_ok_and(|g| g > 0.0)
             {
                 self.notes.add(
@@ -76,9 +76,13 @@ impl<L: Library> Translator<'_, '_, L> {
             }
             let dest = connection.attribute("Destination").unwrap_or_default();
             let source = connection.attribute("Source").unwrap_or_default();
-            let envelope =
-                source_node(self.program, connection).is_some_and(|n| n.has_tag_name("DAHDSR"));
-            if dest == "Gain" && envelope && num(connection, "Ratio", 0.0).is_ok_and(|r| r == 1.0) {
+            let envelope = source_node(self.program, connection).is_some_and(|n| {
+                n.has_tag_name("DAHDSR")
+                    || n.has_tag_name("AHD")
+                    || n.has_tag_name("AttackDecayEnv")
+                    || n.has_tag_name("AnalogADSR")
+            });
+            if dest == "Gain" && envelope && num(connection, "Ratio", 0.0).is_ok_and(|r| r != 0.0) {
                 continue;
             }
             if self.carried.contains(&connection.id()) {

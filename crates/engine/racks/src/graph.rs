@@ -898,6 +898,7 @@ mod tests {
             bus,
             level: 0.5,
             post_fader: true,
+            ..ir::BusSend::DEFAULT
         };
         plan.buses[1].sends = vec![send(0), send(2)];
         plan.buses[1].to_main = false;
@@ -922,6 +923,7 @@ mod tests {
             bus: 1,
             level: 0.5,
             post_fader: true,
+            ..ir::BusSend::DEFAULT
         }];
         plan.buses[0].pan = -0.5;
         let behaviour = kontra_behaviour::Behaviour::new(&plan);
@@ -989,9 +991,11 @@ mod tests {
                 makeup_db: 0.0,
                 makeup_slope: 0.0,
                 link: true,
+                link_mode: ir::CompLinkMode::StereoMax,
                 mix: 1.0,
                 detector: ir::Detector::Input,
                 sidechain_hz: None,
+                sidechain_bus: None,
             }),
             bypass: false,
             output: 1.0,

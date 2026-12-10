@@ -17,6 +17,52 @@ How a change gets from a pull request into the notes:
 The hand-written notes of the 0.3 series (the previous engine) are kept in
 [docs/history/CHANGELOG-0.3.md](https://github.com/Matari-Audio/dsp-research/blob/main/plugins/kontra/docs/history/CHANGELOG-0.3.md).
 
+## 0.7.0 — 2026-12-08
+
+- **Edit Tab Pro**: non-destructive live instrument editing with group/zone mapping, modulation routing, A/B comparison, undo/redo history, and pipelined `ReadEdit` state synchronization (#777)
+- **Major UI & Rendering Overhaul (MORF 2)**: incremental subtree layout caching, 4096×4096 LRU image atlas, dynamic Vulkan staging, nested memoization with `El::nudge` & outer opacity, `GpuState` fallback breaker, PNG strip caching, and event-driven audio-to-UI wakeups with zero idle polling (#776, #777)
+- **Format & Library Parity Overhaul**:
+  - **Ample Sound**: native Ample UI face, `.acpf` preset support, VoiceGroup string/choke stealing fixes, and automatic directory detection (#777)
+  - **Falcon / UVI**: interactive macro pages, UFS archive caching, O(1) Lua UI dirty revisions, geometry/page runtime sync, and single-owner lock-free TLSF Lua arenas with heap-growth-gated incremental GC (#777)
+  - **Kontakt (KSP / NUI)**: KSP grid/panel/z-layer/wallpaper/TGA fixes, NUI layout & leak fixes, and 537/537 Kontakt 8 oracle probe parity (#777)
+  - **Superior Drummer 3**: accurate kick/hi-hat/cowbell kit positioning, packed TTF & image header decoding, and load caching (#777)
+- **DSP Performance & Click-Free Audio Engine**:
+  - Real-time thread pool (`RtPool`) with parallel voice rendering & multi-bus convolution, plus AVX-512 / AVX2 / NEON SIMD kernels with block-size-invariant bit-exact Hermite/Sinc resampling (#777)
+  - Seven filter families (`Huovilainen`, `ArFilter`, `DaftFilter`, `MonarkLadder`, `SimpleLpHp`, `DualSkf`, `SvDual`) unboxed inline for zero RT heap allocations on note-on (#777)
+  - Eliminated polyphony-transition filter clicks (PreAmp exact batching), added `HalfCosine` quietest-voice steal fade-outs, ramped stereo/master rack mixer gains to stop pan/mute/volume clicks, FTZ+DAZ denormal guard across all audio paths, and clamped on-screen keyboard pointer drags (#777)
+- **Shared Controls & Cross-Platform Windowing**: cohesive fader-meter, pan wedge, and keybed controls (#767); native 4-OS desktop edge docking (#741); cross-platform outbound drag-and-drop (#719); and Metal/D3D12 HAL parity (#685)
+
+## 0.6.31 — 2026-12-03
+
+- Time-stretched notes keep a steady level instead of pulsing at every grain (#423)
+- Time-stretched notes keep a steady level instead of pulsing at every grain (#420)
+- morf-kits: music art — Face::Music, Shape::Glyph at its SMuFL origin, art in a w×h view, palette inks (K10–K13) (#595)
+- Image derives PartialEq only, as morf::Image is no longer Eq (#563)
+- morf-next: GPU outline text, native backdrop blur, no fallback caps (#558)
+- morf-next: design-system kit tier, tokens, lint and core controls (#476)
+- SD3 effect curves, note relays and a readable swap tray (#521)
+- import SVF band-pass gain and DSP rate contract from DerpcatMusic/KONTRA #1606, #1608 (#534)
+- Toontrack velocity nominals, velvol, takes, directional chokes and codec edges follow SD3 (#529)
+- port the editor to MORF 2 with the kit and kontra-design (#527)
+- Toontrack master bus, bleed blocks, swaps, bus routing and mutes translate right (#515)
+- drums can play only for the note length (#510)
+- every bus is editable, strips can add effects, user presets keep drum swaps (#514)
+- Toontrack grab, borrowing, hi-hat and fade laws follow SD3 (#509)
+- Toontrack cymbal grab (G1) and layer borrowing (cycle S) (#487)
+- a swapped drum draws its new artwork; a released kit click ends its note (#483)
+- Toontrack kit view and drum swap (G6-G8) (#472)
+- every slot offers the same neutral effect kinds, whatever the format (Unit 8) (#464)
+- every effect unit on a track is listed and editable in the mixer (Unit 7) (#463)
+- morf-next: MORF 2 GPU present path, Visage encoder, and relay as the first migrated plugin (#443)
+- Toontrack playback laws (layers, take choice, bleed, fades, chokes, effects) (#465)
+- mixer edits save with the part and come back on reload (Unit 6) (#461)
+- Toontrack playback laws from the binary (B10-B18) (#462)
+- kurv: resynth granular on moose-grain (#424)
+- Toontrack config parser, bank index and library reader (#445)
+- mixer bus outputs, one plugin port per bus stem (Unit 5) (#450)
+- ttpw decodes stereo and difference-coded Toontrack samples right (#447)
+- mixer inserts and sends (Unit 4) (#444)
+
 ## 0.6.30 — 2026-11-29
 
 - The project site has one generated Progress page and real docs (#411)

@@ -22,6 +22,7 @@ use std::sync::Arc;
 pub use kontra_library::selector::Entry;
 use kontra_library::selector::list;
 
+use kontra_design::place_at;
 use kontra_ui_model as model;
 use morf::prelude::*;
 
@@ -146,10 +147,13 @@ pub(super) fn draw(
 ) -> El {
     let px = |v: f64| (v * s).round();
     let fill = |x: f64, y: f64, w: f64, h: f64, c: u32| {
-        block(px(x + w) - px(x), px(y + h) - px(y))
-            .radius(0.)
-            .fill(super::color(model::Rgba::rgb(c)))
-            .at(px(x), px(y))
+        place_at(
+            block(px(x + w) - px(x), px(y + h) - px(y))
+                .radius(0.)
+                .fill(super::color(model::Rgba::rgb(c))),
+            px(x) as f32,
+            px(y) as f32,
+        )
     };
     let mut parts = Vec::new();
     for (c, col) in cols.iter().enumerate() {
@@ -169,15 +173,16 @@ pub(super) fn draw(
                 continue;
             };
             parts.push(icon(e.folder, files, (x0 + 4., y + 2.), &fill));
-            parts.push(
+            parts.push(place_at(
                 text(e.name.clone())
                     .text_size((super::TEXT - 1.) * s)
                     .fill(Fill::from(super::color(model::Rgba::rgb(0xFE_FEFE))))
                     .lines(1)
                     .w((list - 24.).max(0.) * s)
-                    .h((ROW - 1.) * s)
-                    .at(px(x0 + 20.), px(y)),
-            );
+                    .h((ROW - 1.) * s),
+                px(x0 + 20.) as f32,
+                px(y) as f32,
+            ));
             if e.folder {
                 // ▸ at the right, 3 points across.
                 for k in 0..3 {

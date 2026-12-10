@@ -1,7 +1,7 @@
 //! How large a font's em is for a line height: UVI's `fontSize` is JUCE's
 //! font height (ascent + descent), not the em size the renderer takes.
 
-use morf::prelude::Font;
+use crate::Font;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::metrics::Metrics;
 
@@ -27,7 +27,7 @@ mod tests {
 
     #[test]
     fn a_line_height_holds_less_than_an_em_of_noto() {
-        let noto = Font::new(include_bytes!("../../../../assets/NotoSans.ttf").to_vec());
+        let noto = Font::new(include_bytes!("../../../../assets/NotoSans.ttf").as_slice());
         let ratio = noto.ok().as_ref().map(em_per_height);
         // Noto Sans: 1000 units per em over 1069 + 293.
         assert_eq!(ratio.map(|r| (r * 1000.).round()), Some(734.));

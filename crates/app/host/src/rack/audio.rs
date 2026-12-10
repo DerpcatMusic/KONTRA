@@ -1,10 +1,13 @@
 //! The rack's audio side: renders every part into its output pair, from
 //! the commands the control side sends.
 
+use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use kontra_engine::{Engine, Play, RenderMode, SampleTime, Timed, ir};
+use kontra_engine::{
+    Engine, EnginePar, MultiBridge, Play, RenderMode, SampleTime, Text, Timed, ir,
+};
 use kontra_protocol::{
     MAX_PARTS, Meters, PERF_STAGES, PerfCollector, PerfStage, Ring, Slowest, Stats,
 };
@@ -16,12 +19,16 @@ use crate::persist::Capture;
 struct Playing {
     engine: Box<Engine>,
     mix: Mix,
+    /// Current smoothed stereo part gains (prevents mute/pan/volume clicks).
+    cur_l: f32,
+    cur_r: f32,
     /// Frames past block start to release held notes/pedal after channel/hold/stop change.
     release: Option<u32>,
     held: Held,
     generation: u64,
     last_ui_seq: u64,
     last_script_fp: u64,
+    last_ui_fp: u64,
     ui_epoch: u64,
     persist_epoch: u64,
     /// Replaced engines fading out under this one so installs never click.
@@ -40,14 +47,23 @@ impl Playing {
         epoch: u64,
         outgoing: [Option<Fading>; FADING],
     ) -> Self {
+        let last_ui_fp = ui_state_fingerprint(&engine);
+        let (cur_l, cur_r) = if mix.silent {
+            (0.0, 0.0)
+        } else {
+            pan_gains(mix.gain, mix.pan)
+        };
         Self {
             engine,
             mix,
+            cur_l,
+            cur_r,
             release: None,
             held: Held::new(Hold::default()),
             generation,
             last_ui_seq: 0,
             last_script_fp,
+            last_ui_fp,
             ui_epoch: epoch,
             persist_epoch: epoch,
             outgoing,
@@ -67,6 +83,29 @@ struct Fading {
     engine: Box<Engine>,
     left: u32,
     gain: f32,
+}
+
+/// Pre-allocated per-part scratch buffers for lock-free, zero-alloc multi-part parallel rendering.
+struct PartScratch {
+    scratch: Box<[[f32; 2]]>,
+    tail: Box<[[f32; 2]]>,
+    event_range: (usize, usize),
+    had_events: bool,
+    eng_ns: u64,
+    tail_ns: u64,
+}
+
+impl PartScratch {
+    fn new(block: usize) -> Self {
+        Self {
+            scratch: vec![[0.0; 2]; block].into_boxed_slice(),
+            tail: vec![[0.0; 2]; block].into_boxed_slice(),
+            event_range: (0, 0),
+            had_events: false,
+            eng_ns: 0,
+            tail_ns: 0,
+        }
+    }
 }
 
 const FADING: usize = 2;
@@ -239,6 +278,38 @@ fn stereo_peak(buf: &[[f32; 2]], peak: &mut [f32; 2]) {
     *peak = [l, r];
 }
 
+/// Linearly ramps stereo part gains and master across `out` to eliminate mute/pan/volume clicks.
+#[inline]
+fn mix_into_ramped(
+    out: &mut [[f32; 2]],
+    src: &[[f32; 2]],
+    (l0, l1): (f32, f32),
+    (r0, r1): (f32, f32),
+    (m0, m1): (f32, f32),
+    peak: &mut [f32; 2],
+) {
+    let n = out.len().min(src.len());
+    if n == 0 {
+        return;
+    }
+    let inv = 1.0 / n as f32;
+    let (dl, dr, dm) = ((l1 - l0) * inv, (r1 - r0) * inv, (m1 - m0) * inv);
+    let (mut l, mut r, mut m) = (l0, r0, m0);
+    let (mut max_l, mut max_r) = (peak[0], peak[1]);
+    for (o, s) in out.iter_mut().take(n).zip(src.iter()) {
+        l += dl;
+        r += dr;
+        m += dm;
+        let a = s[0].algebraic_mul(l);
+        let b = s[1].algebraic_mul(r);
+        max_l = max_l.max(a.abs());
+        max_r = max_r.max(b.abs());
+        o[0] = o[0].algebraic_add(a.algebraic_mul(m));
+        o[1] = o[1].algebraic_add(b.algebraic_mul(m));
+    }
+    *peak = [max_l, max_r];
+}
+
 /// Accumulates panned `src` into `out` scaled by `master`, updating stereo `peak`.
 #[inline]
 fn mix_into(
@@ -320,6 +391,143 @@ fn mix_into(
     }
 }
 
+/// Rack-scoped [`MultiBridge`] connecting `.nkm` multi-script `*_m` commands
+/// directly to real [`RackAudio`] parts, buses, auxes, and master volume (zero-alloc).
+struct RackMultiBridge<'a> {
+    parts: &'a mut [Option<Playing>],
+    master: &'a mut f32,
+}
+
+impl RackMultiBridge<'_> {
+    fn part_mut(&mut self, target: i32) -> Option<&mut Playing> {
+        let idx = usize::try_from(target).unwrap_or(0);
+        if let Some(p) = self.parts.get_mut(idx).and_then(Option::as_mut) {
+            return Some(p);
+        }
+        self.parts.first_mut().and_then(Option::as_mut)
+    }
+}
+
+impl MultiBridge for RackMultiBridge<'_> {
+    fn set_engine_par_m(
+        &mut self,
+        script: Option<&kontra_engine::ScriptPlan>,
+        par: EnginePar,
+        value: i32,
+        slot: i32,
+        generic: i32,
+        target: i32,
+    ) -> bool {
+        // Master output strip volume (`target < 0, slot < 0, generic < 0`) controls RackAudio::master.
+        if target < 0 && slot < 0 && generic < 0 && par == EnginePar::Volume {
+            let norm = f64::from(value.clamp(0, 1_000_000)) / ir::common::UNITY_VOLUME;
+            *self.master = (norm * norm * norm) as f32;
+            return true;
+        }
+        let target_is_part = usize::try_from(target)
+            .ok()
+            .and_then(|i| self.parts.get(i))
+            .is_some_and(Option::is_some);
+        let Some(part) = self.part_mut(target) else {
+            return false;
+        };
+        if slot < 0 && generic < 0 {
+            return part
+                .engine
+                .set_resolved_engine_par_with(script, par, value, -1, -1, -1);
+        }
+        let bus_gen = if target >= 0 && (!target_is_part || generic == 0) {
+            1024 + target
+        } else {
+            generic
+        };
+        part.engine
+            .set_resolved_engine_par_with(script, par, value, -1, slot, bus_gen)
+            || part
+                .engine
+                .set_resolved_engine_par_with(script, par, value, -1, slot, generic)
+    }
+
+    fn get_engine_par_m(
+        &mut self,
+        script: Option<&kontra_engine::ScriptPlan>,
+        par: EnginePar,
+        slot: i32,
+        generic: i32,
+        target: i32,
+    ) -> Option<i32> {
+        if target < 0 && slot < 0 && generic < 0 && par == EnginePar::Volume {
+            let raw = (ir::common::UNITY_VOLUME * f64::from((*self.master).max(0.0)).cbrt())
+                .round()
+                .clamp(0.0, 1e6) as i32;
+            return Some(raw);
+        }
+        let target_is_part = usize::try_from(target)
+            .ok()
+            .and_then(|i| self.parts.get(i))
+            .is_some_and(Option::is_some);
+        let part = self.part_mut(target)?;
+        if slot < 0 && generic < 0 {
+            return part
+                .engine
+                .get_resolved_engine_par_with(script, par, -1, -1, -1);
+        }
+        let bus_gen = if target >= 0 && (!target_is_part || generic == 0) {
+            1024 + target
+        } else {
+            generic
+        };
+        part.engine
+            .get_resolved_engine_par_with(script, par, -1, slot, bus_gen)
+            .or_else(|| {
+                part.engine
+                    .get_resolved_engine_par_with(script, par, -1, slot, generic)
+            })
+    }
+
+    fn get_engine_par_disp_m(
+        &mut self,
+        script: Option<&kontra_engine::ScriptPlan>,
+        par: EnginePar,
+        slot: i32,
+        generic: i32,
+        target: i32,
+        out: &mut Text,
+    ) -> bool {
+        if target < 0 && slot < 0 && generic < 0 && par == EnginePar::Volume {
+            let gain = f64::from((*self.master).max(0.0));
+            if gain > 0.0 {
+                out.push_fmt(format_args!("{:.1} dB", 20.0 * gain.log10()));
+            } else {
+                out.push_fmt(format_args!("-oo dB"));
+            }
+            return true;
+        }
+        let target_is_part = usize::try_from(target)
+            .ok()
+            .and_then(|i| self.parts.get(i))
+            .is_some_and(Option::is_some);
+        let Some(part) = self.part_mut(target) else {
+            return false;
+        };
+        if slot < 0 && generic < 0 {
+            return part
+                .engine
+                .format_resolved_engine_par_with(script, par, -1, -1, -1, out);
+        }
+        let bus_gen = if target >= 0 && (!target_is_part || generic == 0) {
+            1024 + target
+        } else {
+            generic
+        };
+        part.engine
+            .format_resolved_engine_par_with(script, par, -1, slot, bus_gen, out)
+            || part
+                .engine
+                .format_resolved_engine_par_with(script, par, -1, slot, generic, out)
+    }
+}
+
 /// The audio side: renders every part into its output pair.
 pub struct RackAudio {
     channels: Arc<Channels>,
@@ -334,6 +542,7 @@ pub struct RackAudio {
     multi: Option<Box<Engine>>,
     routed: Vec<(u32, Event)>,
     master: f32,
+    cur_master: f32,
     tempo: Option<f32>,
     rate: f64,
     transport: Option<(Play, f64, (u8, u8))>,
@@ -352,7 +561,20 @@ pub struct RackAudio {
     stalled_next: Vec<Command>,
     next_epoch: u64,
     perf: PerfCollector,
+    /// Bitmask of output pairs written in the previous block that need clearing.
+    dirty_outputs: u16,
+    /// Number of frames written in the previous block for each dirty output pair.
+    dirty_frames: [usize; OUTPUTS],
+    /// Owned RT worker pool shut down cleanly on [`RackAudio`] drop.
+    rt_pool: Box<dyn Any + Send + Sync>,
+    /// Pre-allocated per-part stereo scratch buffers for multi-part parallel rendering.
+    part_scratch: Vec<PartScratch>,
 }
+
+const _: () = assert!(
+    OUTPUTS <= 16,
+    "dirty_outputs bitmask requires OUTPUTS <= 16"
+);
 
 impl RackAudio {
     pub(super) fn new(
@@ -361,7 +583,8 @@ impl RackAudio {
         rate: u32,
         max_block: usize,
     ) -> Self {
-        let (outputs, scratch, stem_scratch, tail) = alloc_buffers(max_block.max(1));
+        let block = max_block.max(1);
+        let (outputs, scratch, stem_scratch, tail) = alloc_buffers(block);
         Self {
             channels,
             stream,
@@ -375,6 +598,7 @@ impl RackAudio {
             multi: None,
             routed: Vec::with_capacity(4096),
             master: 1.0,
+            cur_master: 1.0,
             tempo: None,
             rate: f64::from(rate.max(1)),
             transport: None,
@@ -393,6 +617,10 @@ impl RackAudio {
             stalled_next: Vec::with_capacity(256),
             next_epoch: 1,
             perf: PerfCollector::new(),
+            dirty_outputs: 0,
+            dirty_frames: [0; OUTPUTS],
+            rt_pool: Engine::new_rt_pool_handle(),
+            part_scratch: (0..MAX_PARTS).map(|_| PartScratch::new(block)).collect(),
         }
     }
 
@@ -400,6 +628,19 @@ impl RackAudio {
     #[must_use]
     pub fn take_wake(&self) -> bool {
         self.channels.wake_tick.swap(false, Ordering::AcqRel)
+    }
+
+    /// Enables or disables opt-in audio-thread stage timing and click scanning.
+    pub fn set_perf_profiling(&self, enabled: bool) {
+        self.channels
+            .perf_profiling
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether opt-in audio-thread performance profiling is currently enabled.
+    #[must_use]
+    pub fn perf_profiling(&self) -> bool {
+        self.channels.perf_profiling.load(Ordering::Relaxed)
     }
 
     /// Active voices across all parts (plus fading outgoing engines), RT-safe.
@@ -438,6 +679,7 @@ impl RackAudio {
         if let Some(Some(p)) = self.parts.get_mut(part) {
             (p.ui_epoch, p.persist_epoch) = (epoch, epoch);
             p.last_script_fp = script_fingerprint(&p.engine);
+            p.last_ui_fp = ui_state_fingerprint(&p.engine);
         }
         self.publish_epochs(part, epoch);
         self.channels.wake_tick.store(true, Ordering::Release);
@@ -460,7 +702,7 @@ impl RackAudio {
         timed: bool,
         f: impl FnOnce(&mut Playing),
     ) {
-        let t = timed.then(std::time::Instant::now);
+        let t = (timed && self.perf_profiling()).then(std::time::Instant::now);
         let ran = if let Some(p) = self.live_part_mut(part, generation) {
             f(p);
             if let Some(seq) = ui_seq {
@@ -504,10 +746,11 @@ impl RackAudio {
         let Some(Some(t)) = self.macros.get(n).copied() else {
             return false;
         };
+        let profiling = self.perf_profiling();
         let Some(p) = self.live_part_mut(t.part, t.generation) else {
             return false;
         };
-        let start = std::time::Instant::now();
+        let start = profiling.then(std::time::Instant::now);
         let plain = t.plain(normalized);
         match t.control {
             Control::Integer(id) | Control::Real(id) => {
@@ -520,7 +763,9 @@ impl RackAudio {
             }
             Control::Widget(n) => p.engine.set_widget(t.slot, n, plain, None),
         }
-        self.ui_scripts_ns += ns_since(start);
+        if let Some(start) = start {
+            self.ui_scripts_ns += ns_since(start);
+        }
         self.mark_part_dirty(t.part);
         true
     }
@@ -562,7 +807,21 @@ impl RackAudio {
         let block = max_block.max(1);
         if block > self.scratch.len() {
             (self.outputs, self.scratch, self.stem_scratch, self.tail) = alloc_buffers(block);
+            self.part_scratch = (0..MAX_PARTS).map(|_| PartScratch::new(block)).collect();
+            self.dirty_outputs = 0;
+            self.dirty_frames = [0; OUTPUTS];
         }
+    }
+
+    /// Number of background RT worker threads owned by this rack (`0` = inline serial).
+    #[must_use]
+    pub fn rt_workers(&self) -> usize {
+        Engine::rt_pool_workers(&*self.rt_pool)
+    }
+
+    /// Reconfigures the owned RT worker pool thread count off the audio thread.
+    pub fn set_rt_workers(&mut self, workers: usize) {
+        self.rt_pool = Engine::new_rt_pool_handle_with_workers(workers);
     }
 
     /// Output pair `n` as the last [`RackAudio::process`] left it.
@@ -576,6 +835,15 @@ impl RackAudio {
 
     /// Renders `frames` (at most [`RackAudio::max_block`]) into the outputs.
     pub fn process(&mut self, frames: usize, input: &[(u32, Event)]) {
+        Engine::with_denormal_guard(|| self.process_inner(frames, input));
+    }
+
+    fn process_inner(&mut self, frames: usize, input: &[(u32, Event)]) {
+        let profiling = self.perf_profiling();
+        // Always take one outer block timer (~35 ns on Linux vDSO, 0 syscalls,
+        // 0 allocs) so the header CPU/Peak meters always report real audio load
+        // while the 12+ per-stage timers and click scanner remain gated behind
+        // `profiling`.
         let start = std::time::Instant::now();
         let mut stage_ns = [0u64; PERF_STAGES];
         let add_stage = |ns: &mut [u64; PERF_STAGES], st: PerfStage, dt: u64| {
@@ -587,122 +855,203 @@ impl RackAudio {
         self.ui_scripts_ns = 0;
         self.apply_commands();
         self.read_captures(frames);
-        let cmd_total = ns_since(start);
-        add_stage(&mut stage_ns, PerfStage::ScriptEvents, cmd_total);
-        let commands = cmd_total.saturating_sub(self.ui_scripts_ns);
-        let t_clear = std::time::Instant::now();
-        for out in &mut self.outputs {
-            if let Some(o) = out.get_mut(..frames) {
-                o.fill([0.0; 2]);
+        let commands = if profiling {
+            let cmd_total = ns_since(start);
+            add_stage(&mut stage_ns, PerfStage::ScriptEvents, cmd_total);
+            cmd_total.saturating_sub(self.ui_scripts_ns)
+        } else {
+            0
+        };
+        let t_clear = profiling.then(std::time::Instant::now);
+        let mut to_clear = self.dirty_outputs;
+        while to_clear != 0 {
+            let idx = to_clear.trailing_zeros() as usize;
+            to_clear &= to_clear - 1;
+            let prev = self.dirty_frames.get_mut(idx).map_or(0, std::mem::take);
+            let clear_len = frames.max(prev);
+            if let Some(out) = self.outputs.get_mut(idx) {
+                let n = clear_len.min(out.len());
+                if let Some(o) = out.get_mut(..n) {
+                    o.fill([0.0; 2]);
+                }
             }
         }
-        add_stage(&mut stage_ns, PerfStage::HostMixOutput, ns_since(t_clear));
+        let mut written_outputs: u16 = 0;
+        if profiling {
+            add_stage(
+                &mut stage_ns,
+                PerfStage::HostMixOutput,
+                ns_since_opt(t_clear),
+            );
+        }
         let mut stats = Stats::default();
         let mut routed = std::mem::take(&mut self.routed);
-        let t_multi = std::time::Instant::now();
+        let t_multi = profiling.then(std::time::Instant::now);
         let input = match self.multi.as_deref_mut() {
             Some(multi) => {
                 routed.clear();
+                let mut bridge = RackMultiBridge {
+                    parts: &mut self.parts,
+                    master: &mut self.master,
+                };
                 for &(at, event) in input {
-                    multi.midi_in(event, &mut |e| {
-                        if routed.len() < routed.capacity() {
-                            routed.push((at, e));
-                        }
-                    });
+                    multi.midi_in_with_bridge(
+                        event,
+                        &mut |e| {
+                            if routed.len() < routed.capacity() {
+                                routed.push((at, e));
+                            }
+                        },
+                        &mut bridge,
+                    );
                 }
                 if let Some(scratch) = self.scratch.get_mut(..frames) {
-                    multi.process(scratch, &[]);
+                    multi.process_with_bridge(scratch, &[], &mut bridge);
                 }
                 routed.as_slice()
             }
             None => input,
         };
-        if self.multi.is_some() {
-            add_stage(&mut stage_ns, PerfStage::ScriptEvents, ns_since(t_multi));
+        if profiling && self.multi.is_some() {
+            add_stage(
+                &mut stage_ns,
+                PerfStage::ScriptEvents,
+                ns_since_opt(t_multi),
+            );
+        }
+        let mut parallel_mask = 0u64;
+        if Engine::rt_pool_workers(&*self.rt_pool) > 0 {
+            for (n, slot) in self.parts.iter().enumerate().take(MAX_PARTS) {
+                if let Some(p) = slot
+                    && p.engine.output_count().min(OUTPUTS) <= 1
+                {
+                    parallel_mask |= 1u64 << n;
+                }
+            }
+            if (parallel_mask.count_ones() as usize) < Engine::RT_PART_PARALLEL_THRESHOLD {
+                parallel_mask = 0;
+            }
+        }
+        if parallel_mask != 0 {
+            self.events.clear();
+            for (n, slot) in self.parts.iter_mut().enumerate().take(MAX_PARTS) {
+                if (parallel_mask & (1u64 << n)) == 0 {
+                    continue;
+                }
+                let Some(p) = slot else {
+                    continue;
+                };
+                let t_mod = profiling.then(std::time::Instant::now);
+                let ev_start = self.events.len();
+                let now = p.engine.now();
+                let held = SampleTime(now.0 + u64::from(p.held.hold.max()));
+                let channel = p.mix.channel;
+                if self.panic {
+                    let room = self.events.capacity() - self.events.len();
+                    self.events.extend(
+                        PANIC
+                            .map(|body| Timed { at: now, body })
+                            .into_iter()
+                            .take(room),
+                    );
+                    if held > now {
+                        let room = self.events.capacity() - self.events.len();
+                        self.events.extend(
+                            PANIC
+                                .map(|body| Timed { at: held, body })
+                                .into_iter()
+                                .take(room),
+                        );
+                    }
+                }
+                if let Some(after) = p.release.take() {
+                    p.held.clear();
+                    let at = SampleTime(now.0 + u64::from(after));
+                    let room = self.events.capacity() - self.events.len();
+                    self.events.extend(
+                        release()
+                            .map(|body| Timed { at, body })
+                            .into_iter()
+                            .take(room),
+                    );
+                }
+                let room = self.events.capacity() - self.events.len();
+                if p.recalling.is_none() {
+                    let played = self.played.iter().map(|&body| (0, body));
+                    let filtered = input.iter().copied().filter(|(_, e)| listens(channel, e));
+                    self.events
+                        .extend(played.chain(filtered).take(room).map(|(at, body)| Timed {
+                            at: SampleTime(p.held.due(now.0 + u64::from(at), &body)),
+                            body,
+                        }));
+                }
+                let ev_end = self.events.len();
+                if let Some(bpm) = self.tempo {
+                    p.engine.set_tempo(bpm);
+                }
+                if let Some((play, quarters, signature)) = self.transport {
+                    let late = self.tempo.map_or(0.0, |bpm| {
+                        f64::from(p.held.hold.max()) / self.rate * f64::from(bpm) / 60.0
+                    });
+                    let play = p.held.heard(play, now.0, frames as u64);
+                    p.engine.set_transport(play, quarters - late, signature);
+                }
+                p.engine.set_stage_timing(profiling);
+                if let Some(ps) = self.part_scratch.get_mut(n) {
+                    ps.event_range = (ev_start, ev_end);
+                    ps.had_events = ev_end > ev_start;
+                    ps.eng_ns = 0;
+                    ps.tail_ns = 0;
+                }
+                if profiling {
+                    add_stage(&mut stage_ns, PerfStage::ModControl, ns_since_opt(t_mod));
+                }
+            }
+            let events_slice = self.events.as_slice();
+            let fade = self.fade;
+            Engine::rt_pool_parallel_for_mask_mut_zip(
+                &*self.rt_pool,
+                &mut self.parts,
+                &mut self.part_scratch,
+                parallel_mask,
+                Engine::RT_PART_PARALLEL_THRESHOLD,
+                |_n, slot, ps| {
+                    let Some(p) = slot else {
+                        return;
+                    };
+                    let Some(scratch) = ps.scratch.get_mut(..frames) else {
+                        return;
+                    };
+                    let evs = events_slice
+                        .get(ps.event_range.0..ps.event_range.1)
+                        .unwrap_or_default();
+                    let t_eng = profiling.then(std::time::Instant::now);
+                    p.engine.process(scratch, evs);
+                    ps.eng_ns = ns_since_opt(t_eng);
+                    let t_out_fx = profiling.then(std::time::Instant::now);
+                    for f in p.outgoing.iter_mut().flatten() {
+                        if let Some(tail) = ps.tail.get_mut(..frames) {
+                            f.engine.process(tail, &[]);
+                            mix_fade_tail(scratch, tail, f.gain, &mut f.left, fade);
+                        }
+                    }
+                    if let Some(pending) = p.recalling.as_mut() {
+                        let (total, start_left) = (pending.total.max(1) as f32, pending.left);
+                        pending.left = fade_buf(scratch, start_left, total);
+                    }
+                    p.audible = buf_peak(scratch, 0.0) > 1e-6;
+                    ps.tail_ns = ns_since_opt(t_out_fx);
+                },
+            );
         }
         for (n, slot) in self.parts.iter_mut().enumerate() {
             let Some(p) = slot else {
                 continue;
             };
-            let t_mod = std::time::Instant::now();
-            let now = p.engine.now();
-            let held = SampleTime(now.0 + u64::from(p.held.hold.max()));
-            let channel = p.mix.channel;
-            self.events.clear();
-            if self.panic {
-                self.events
-                    .extend(PANIC.map(|body| Timed { at: now, body }));
-                if held > now {
-                    self.events
-                        .extend(PANIC.map(|body| Timed { at: held, body }));
-                }
-            }
-            if let Some(after) = p.release.take() {
-                p.held.clear();
-                let at = SampleTime(now.0 + u64::from(after));
-                self.events.extend(release().map(|body| Timed { at, body }));
-            }
-            let room = self.events.capacity() - self.events.len();
-            if p.recalling.is_none() {
-                let played = self.played.iter().map(|&body| (0, body));
-                let filtered = input.iter().copied().filter(|(_, e)| listens(channel, e));
-                self.events
-                    .extend(played.chain(filtered).take(room).map(|(at, body)| Timed {
-                        at: SampleTime(p.held.due(now.0 + u64::from(at), &body)),
-                        body,
-                    }));
-            }
-            if let Some(bpm) = self.tempo {
-                p.engine.set_tempo(bpm);
-            }
-            if let Some((play, quarters, signature)) = self.transport {
-                let late = self.tempo.map_or(0.0, |bpm| {
-                    f64::from(p.held.hold.max()) / self.rate * f64::from(bpm) / 60.0
-                });
-                let play = p.held.heard(play, now.0, frames as u64);
-                p.engine.set_transport(play, quarters - late, signature);
-            }
-            add_stage(&mut stage_ns, PerfStage::ModControl, ns_since(t_mod));
-            let t_eng = std::time::Instant::now();
-            let stems = p.engine.output_count().min(OUTPUTS);
-            p.engine.set_stage_timing(true);
-            let multi_stem = stems > 1;
-            if multi_stem {
-                let mut stem_slices: [&mut [[f32; 2]]; OUTPUTS] =
-                    std::array::from_fn(|_| &mut [][..]);
-                for (dst, buf) in stem_slices
-                    .iter_mut()
-                    .zip(self.stem_scratch.iter_mut().take(stems))
-                {
-                    if let Some(slice) = buf.get_mut(..frames) {
-                        *dst = slice;
-                    }
-                }
-                if let Some(active) = stem_slices.get_mut(..stems) {
-                    p.engine.process_multi(active, &self.events);
-                }
-            } else if let Some(scratch) = self.scratch.get_mut(..frames) {
-                p.engine.process(scratch, &self.events);
-            } else {
-                continue;
-            }
-            let eng_ns = ns_since(t_eng);
-            let t_out_fx = std::time::Instant::now();
-            let main_buf = if multi_stem {
-                self.stem_scratch
-                    .first_mut()
-                    .and_then(|b| b.get_mut(..frames))
-            } else {
-                self.scratch.get_mut(..frames)
-            };
-            if let Some(main_buf) = main_buf {
+            let was_parallel = n < MAX_PARTS && (parallel_mask & (1u64 << n)) != 0;
+            let (stems, multi_stem, eng_ns, tail_ns, had_events) = if was_parallel {
                 for out_slot in &mut p.outgoing {
-                    let Some(f) = out_slot else { continue };
-                    if let Some(tail) = self.tail.get_mut(..frames) {
-                        f.engine.process(tail, &[]);
-                        mix_fade_tail(main_buf, tail, f.gain, &mut f.left, self.fade);
-                    }
-                    if f.left == 0
+                    if out_slot.as_ref().is_some_and(|f| f.left == 0)
                         && let Some(f) = out_slot.take()
                     {
                         match self.channels.retired.send(f.engine) {
@@ -717,53 +1066,170 @@ impl RackAudio {
                         }
                     }
                 }
-            }
-            if let Some(pending) = p.recalling.as_mut() {
-                let (total, start_left) = (pending.total.max(1) as f32, pending.left);
+                let ps = self.part_scratch.get(n);
+                (
+                    1,
+                    false,
+                    ps.map_or(0, |s| s.eng_ns),
+                    ps.map_or(0, |s| s.tail_ns),
+                    ps.is_some_and(|s| s.had_events),
+                )
+            } else {
+                let t_mod = profiling.then(std::time::Instant::now);
+                let now = p.engine.now();
+                let held = SampleTime(now.0 + u64::from(p.held.hold.max()));
+                let channel = p.mix.channel;
+                self.events.clear();
+                if self.panic {
+                    self.events
+                        .extend(PANIC.map(|body| Timed { at: now, body }));
+                    if held > now {
+                        self.events
+                            .extend(PANIC.map(|body| Timed { at: held, body }));
+                    }
+                }
+                if let Some(after) = p.release.take() {
+                    p.held.clear();
+                    let at = SampleTime(now.0 + u64::from(after));
+                    self.events.extend(release().map(|body| Timed { at, body }));
+                }
+                let room = self.events.capacity() - self.events.len();
+                if p.recalling.is_none() {
+                    let played = self.played.iter().map(|&body| (0, body));
+                    let filtered = input.iter().copied().filter(|(_, e)| listens(channel, e));
+                    self.events
+                        .extend(played.chain(filtered).take(room).map(|(at, body)| Timed {
+                            at: SampleTime(p.held.due(now.0 + u64::from(at), &body)),
+                            body,
+                        }));
+                }
+                if let Some(bpm) = self.tempo {
+                    p.engine.set_tempo(bpm);
+                }
+                if let Some((play, quarters, signature)) = self.transport {
+                    let late = self.tempo.map_or(0.0, |bpm| {
+                        f64::from(p.held.hold.max()) / self.rate * f64::from(bpm) / 60.0
+                    });
+                    let play = p.held.heard(play, now.0, frames as u64);
+                    p.engine.set_transport(play, quarters - late, signature);
+                }
+                if profiling {
+                    add_stage(&mut stage_ns, PerfStage::ModControl, ns_since_opt(t_mod));
+                }
+                let t_eng = profiling.then(std::time::Instant::now);
+                let stems = p.engine.output_count().min(OUTPUTS);
+                p.engine.set_stage_timing(profiling);
+                let multi_stem = stems > 1;
                 if multi_stem {
-                    for stem_buf in self.stem_scratch.iter_mut().take(stems) {
-                        if let Some(buf) = stem_buf.get_mut(..frames) {
-                            fade_buf(buf, start_left, total);
+                    let mut stem_slices: [&mut [[f32; 2]]; OUTPUTS] =
+                        std::array::from_fn(|_| &mut [][..]);
+                    for (dst, buf) in stem_slices
+                        .iter_mut()
+                        .zip(self.stem_scratch.iter_mut().take(stems))
+                    {
+                        if let Some(slice) = buf.get_mut(..frames) {
+                            *dst = slice;
                         }
                     }
-                    pending.left = start_left.saturating_sub(frames as u32);
-                } else if let Some(buf) = self.scratch.get_mut(..frames) {
-                    pending.left = fade_buf(buf, start_left, total);
+                    if let Some(active) = stem_slices.get_mut(..stems) {
+                        Engine::with_rt_pool(&*self.rt_pool, || {
+                            p.engine.process_multi(active, &self.events);
+                        });
+                    }
+                } else if let Some(scratch) = self.scratch.get_mut(..frames) {
+                    Engine::with_rt_pool(&*self.rt_pool, || {
+                        p.engine.process(scratch, &self.events);
+                    });
+                } else {
+                    continue;
                 }
-            }
-            let mut rendered_peak = 0.0f32;
-            if multi_stem {
-                for buf in self
-                    .stem_scratch
-                    .iter()
-                    .take(stems)
-                    .filter_map(|b| b.get(..frames))
-                {
+                let eng_ns = ns_since_opt(t_eng);
+                let t_out_fx = profiling.then(std::time::Instant::now);
+                let main_buf = if multi_stem {
+                    self.stem_scratch
+                        .first_mut()
+                        .and_then(|b| b.get_mut(..frames))
+                } else {
+                    self.scratch.get_mut(..frames)
+                };
+                if let Some(main_buf) = main_buf {
+                    for out_slot in &mut p.outgoing {
+                        let Some(f) = out_slot else { continue };
+                        if let Some(tail) = self.tail.get_mut(..frames) {
+                            f.engine.process(tail, &[]);
+                            mix_fade_tail(main_buf, tail, f.gain, &mut f.left, self.fade);
+                        }
+                        if f.left == 0
+                            && let Some(f) = out_slot.take()
+                        {
+                            match self.channels.retired.send(f.engine) {
+                                Ok(()) => self.channels.wake_tick.store(true, Ordering::Release),
+                                Err(engine) => {
+                                    *out_slot = Some(Fading {
+                                        engine,
+                                        left: 0,
+                                        gain: 0.0,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(pending) = p.recalling.as_mut() {
+                    let (total, start_left) = (pending.total.max(1) as f32, pending.left);
+                    if multi_stem {
+                        for stem_buf in self.stem_scratch.iter_mut().take(stems) {
+                            if let Some(buf) = stem_buf.get_mut(..frames) {
+                                fade_buf(buf, start_left, total);
+                            }
+                        }
+                        pending.left = start_left.saturating_sub(frames as u32);
+                    } else if let Some(buf) = self.scratch.get_mut(..frames) {
+                        pending.left = fade_buf(buf, start_left, total);
+                    }
+                }
+                let mut rendered_peak = 0.0f32;
+                if multi_stem {
+                    for buf in self
+                        .stem_scratch
+                        .iter()
+                        .take(stems)
+                        .filter_map(|b| b.get(..frames))
+                    {
+                        rendered_peak = buf_peak(buf, rendered_peak);
+                    }
+                } else if let Some(buf) = self.scratch.get(..frames) {
                     rendered_peak = buf_peak(buf, rendered_peak);
                 }
-            } else if let Some(buf) = self.scratch.get(..frames) {
-                rendered_peak = buf_peak(buf, rendered_peak);
+                p.audible = rendered_peak > 1e-6;
+                (
+                    stems,
+                    multi_stem,
+                    eng_ns,
+                    ns_since_opt(t_out_fx),
+                    !self.events.is_empty(),
+                )
+            };
+            if profiling {
+                let es = p.engine.last_stage_ns();
+                let es_sum: u64 = es.iter().copied().sum();
+                if es_sum > 0 {
+                    add_stage(&mut stage_ns, PerfStage::ScriptEvents, es[0]);
+                    add_stage(&mut stage_ns, PerfStage::ModControl, es[1]);
+                    add_stage(&mut stage_ns, PerfStage::VoiceRender, es[2]);
+                    add_stage(&mut stage_ns, PerfStage::VoiceFxFilters, es[3]);
+                    add_stage(&mut stage_ns, PerfStage::GroupsChains, es[4]);
+                    add_stage(&mut stage_ns, PerfStage::BusMasterFx, es[5]);
+                } else {
+                    add_stage(&mut stage_ns, PerfStage::VoiceRender, eng_ns);
+                }
+                if p.outgoing.iter().any(Option::is_some) {
+                    add_stage(&mut stage_ns, PerfStage::VoiceFxFilters, tail_ns);
+                } else {
+                    add_stage(&mut stage_ns, PerfStage::HostMixOutput, tail_ns);
+                }
             }
-            p.audible = rendered_peak > 1e-6;
-            let tail_ns = ns_since(t_out_fx);
-            let es = p.engine.last_stage_ns();
-            let es_sum: u64 = es.iter().copied().sum();
-            if es_sum > 0 {
-                add_stage(&mut stage_ns, PerfStage::ScriptEvents, es[0]);
-                add_stage(&mut stage_ns, PerfStage::ModControl, es[1]);
-                add_stage(&mut stage_ns, PerfStage::VoiceRender, es[2]);
-                add_stage(&mut stage_ns, PerfStage::VoiceFxFilters, es[3]);
-                add_stage(&mut stage_ns, PerfStage::GroupsChains, es[4]);
-                add_stage(&mut stage_ns, PerfStage::BusMasterFx, es[5]);
-            } else {
-                add_stage(&mut stage_ns, PerfStage::VoiceRender, eng_ns);
-            }
-            if p.outgoing.iter().any(Option::is_some) {
-                add_stage(&mut stage_ns, PerfStage::VoiceFxFilters, tail_ns);
-            } else {
-                add_stage(&mut stage_ns, PerfStage::HostMixOutput, tail_ns);
-            }
-            let t_drain = std::time::Instant::now();
+            let t_drain = profiling.then(std::time::Instant::now);
             let (generation, mut wake) = (p.generation, false);
             p.engine.drain_requests(|r| {
                 if self.channels.requests.send((n, generation, r)).is_err() {
@@ -786,23 +1252,36 @@ impl RackAudio {
             drain_ok!(drain_unpurges, self.channels.unpurges);
             drain_ok!(drain_files, self.channels.files);
             let fp = script_fingerprint(&p.engine);
-            if !self.events.is_empty() || fp != p.last_script_fp {
+            if had_events || fp != p.last_script_fp {
                 p.last_script_fp = fp;
-                let epoch = self.next_epoch;
-                self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
-                (p.ui_epoch, p.persist_epoch) = (epoch, epoch);
-                for table in [&self.channels.ui_epochs, &self.channels.persist_epochs] {
-                    if let Some(cell) = table.get(n) {
-                        cell.store(epoch, Ordering::Release);
-                    }
+                let ui_fp = ui_state_fingerprint(&p.engine);
+                let ui_changed = ui_fp != p.last_ui_fp;
+                if ui_changed {
+                    p.last_ui_fp = ui_fp;
                 }
-                wake = true;
+                if ui_changed || had_events {
+                    let epoch = self.next_epoch;
+                    self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
+                    (p.ui_epoch, p.persist_epoch) = (epoch, epoch);
+                    for table in [&self.channels.ui_epochs, &self.channels.persist_epochs] {
+                        if let Some(cell) = table.get(n) {
+                            cell.store(epoch, Ordering::Release);
+                        }
+                    }
+                    wake = true;
+                }
             }
             if wake {
                 self.channels.wake_tick.store(true, Ordering::Release);
             }
-            add_stage(&mut stage_ns, PerfStage::ScriptEvents, ns_since(t_drain));
-            let t_mix = std::time::Instant::now();
+            if profiling {
+                add_stage(
+                    &mut stage_ns,
+                    PerfStage::ScriptEvents,
+                    ns_since_opt(t_drain),
+                );
+            }
+            let t_mix = profiling.then(std::time::Instant::now);
             let s = p.engine.stats();
             stats.voices += u32::try_from(p.engine.active_voices()).unwrap_or(u32::MAX);
             stats.voices_stolen += s.voices_stolen;
@@ -821,30 +1300,63 @@ impl RackAudio {
             let Some(peak) = self.meters.parts.get_mut(n) else {
                 continue;
             };
-            if !p.mix.silent {
-                let (l, r) = pan_gains(p.mix.gain, p.mix.pan);
+            let (tgt_l, tgt_r) = if p.mix.silent {
+                (0.0, 0.0)
+            } else {
+                pan_gains(p.mix.gain, p.mix.pan)
+            };
+            let (l0, r0) = (p.cur_l, p.cur_r);
+            let (m0, m1) = (self.cur_master, self.master);
+            let settled = l0 == tgt_l && r0 == tgt_r && m0 == m1;
+            let active_gain = l0 != 0.0 || r0 != 0.0 || tgt_l != 0.0 || tgt_r != 0.0;
+            if active_gain {
                 let base_out = usize::from(p.mix.output);
+                let single_src = if was_parallel {
+                    self.part_scratch
+                        .get(n)
+                        .and_then(|ps| ps.scratch.get(..frames))
+                } else {
+                    self.scratch.get(..frames)
+                };
                 if multi_stem {
                     for (idx, stem_buf) in self.stem_scratch.iter().take(stems).enumerate() {
+                        let out_idx = base_out + idx;
                         if let (Some(out), Some(src)) = (
                             self.outputs
-                                .get_mut(base_out + idx)
+                                .get_mut(out_idx)
                                 .and_then(|o| o.get_mut(..frames)),
                             stem_buf.get(..frames),
                         ) {
-                            mix_into(out, src, l, r, self.master, peak);
+                            if settled {
+                                mix_into(out, src, tgt_l, tgt_r, m1, peak);
+                            } else {
+                                mix_into_ramped(out, src, (l0, tgt_l), (r0, tgt_r), (m0, m1), peak);
+                            }
+                            if out_idx < OUTPUTS {
+                                written_outputs |= 1u16 << out_idx;
+                            }
                         }
                     }
                 } else if let (Some(out), Some(src)) = (
                     self.outputs
                         .get_mut(base_out)
                         .and_then(|o| o.get_mut(..frames)),
-                    self.scratch.get(..frames),
+                    single_src,
                 ) {
-                    mix_into(out, src, l, r, self.master, peak);
+                    if settled {
+                        mix_into(out, src, tgt_l, tgt_r, m1, peak);
+                    } else {
+                        mix_into_ramped(out, src, (l0, tgt_l), (r0, tgt_r), (m0, m1), peak);
+                    }
+                    if base_out < OUTPUTS {
+                        written_outputs |= 1u16 << base_out;
+                    }
                 }
             }
-            add_stage(&mut stage_ns, PerfStage::HostMixOutput, ns_since(t_mix));
+            (p.cur_l, p.cur_r) = (tgt_l, tgt_r);
+            if profiling {
+                add_stage(&mut stage_ns, PerfStage::HostMixOutput, ns_since_opt(t_mix));
+            }
             if p.recalling.as_ref().is_some_and(|r| r.left == 0)
                 && !self.channels.recalled.is_full()
                 && self.channels.retired.room() >= RETIRES
@@ -874,14 +1386,35 @@ impl RackAudio {
         if let (Some((Play::Running, quarters, _)), Some(bpm)) = (&mut self.transport, self.tempo) {
             *quarters += frames as f64 / self.rate * f64::from(bpm) / 60.0;
         }
-        let t_master = std::time::Instant::now();
-        for o in self.outputs.iter().filter_map(|o| o.get(..frames)) {
-            stereo_peak(o, &mut self.meters.master);
+        self.cur_master = self.master;
+        self.dirty_outputs = written_outputs;
+        let mut mark = written_outputs;
+        while mark != 0 {
+            let idx = mark.trailing_zeros() as usize;
+            mark &= mark - 1;
+            if let Some(slot) = self.dirty_frames.get_mut(idx) {
+                *slot = frames;
+            }
         }
-        if let Some(master) = self.outputs.first().and_then(|o| o.get(..frames)) {
+        let t_master = profiling.then(std::time::Instant::now);
+        let mut peak_mask = written_outputs;
+        while peak_mask != 0 {
+            let idx = peak_mask.trailing_zeros() as usize;
+            peak_mask &= peak_mask - 1;
+            if let Some(o) = self.outputs.get(idx).and_then(|o| o.get(..frames)) {
+                stereo_peak(o, &mut self.meters.master);
+            }
+        }
+        if profiling && let Some(master) = self.outputs.first().and_then(|o| o.get(..frames)) {
             self.perf.scan_clicks(master);
         }
-        add_stage(&mut stage_ns, PerfStage::HostMixOutput, ns_since(t_master));
+        if profiling {
+            add_stage(
+                &mut stage_ns,
+                PerfStage::HostMixOutput,
+                ns_since_opt(t_master),
+            );
+        }
         stats.dropped = self.dropped;
         let busy = ns_since(start);
         self.busy_ns = self.busy_ns.saturating_add(busy);
@@ -892,8 +1425,10 @@ impl RackAudio {
             frames: u32::try_from(frames).unwrap_or(u32::MAX),
         };
         stats.slowest_commands_ns = commands;
-        self.perf
-            .record_block(stage_ns, busy, frames, self.rate, stats.voices);
+        if profiling {
+            self.perf
+                .record_block(stage_ns, busy, frames, self.rate, stats.voices);
+        }
         stats.perf = *self.perf.snapshot();
         self.channels.meters.publish(&self.meters);
         self.channels.stats.publish(&stats);
@@ -919,9 +1454,13 @@ impl RackAudio {
             | Command::Widget { part, .. }
             | Command::Sound { part, .. }
             | Command::SetParam { part, .. }
+            | Command::SetMacro { part, .. }
             | Command::SlotEdit { part, .. }
             | Command::BusMute { part, .. }
-            | Command::NoteLength { part, .. } => Some(part),
+            | Command::NoteLength { part, .. }
+            | Command::LiveEdit { part, .. } => Some(part),
+            Command::SwapGroup(ref s) => Some(s.part),
+            Command::SwapScript(ref s) => Some(s.part),
             Command::Recall(ref r) => Some(r.part),
             Command::Multi(_)
             | Command::Macro { .. }
@@ -930,7 +1469,8 @@ impl RackAudio {
             | Command::Panic
             | Command::Play(_)
             | Command::Capture(_)
-            | Command::Look(_) => None,
+            | Command::Look(_)
+            | Command::ReadEdit(_) => None,
         }
     }
 
@@ -955,15 +1495,20 @@ impl RackAudio {
                 self.capturing.get(c.part).is_none_or(Option::is_none) || !ch.captured.is_full()
             }
             Command::Look(_) => !ch.looks.is_full(),
+            Command::ReadEdit(_) => !ch.edit_frames.is_full(),
+            Command::SwapGroup(_) => !ch.retired_groups.is_full(),
+            Command::SwapScript(_) => !ch.retired_scripts.is_full(),
             Command::Sound { .. } => !ch.sounds.is_full(),
             Command::ControlText { .. } | Command::DropItem { .. } => !ch.typed.is_full(),
             Command::Control { .. }
             | Command::ControlDrop { .. }
             | Command::Widget { .. }
             | Command::SetParam { .. }
+            | Command::SetMacro { .. }
             | Command::SlotEdit { .. }
             | Command::BusMute { .. }
             | Command::NoteLength { .. }
+            | Command::LiveEdit { .. }
             | Command::Mix { .. }
             | Command::Hold { .. }
             | Command::Master(_)
@@ -1208,13 +1753,29 @@ impl RackAudio {
                 _ => ret!(self.channels.captured, c),
             },
             Command::Look(mut frame) => {
-                match self.parts.get(frame.part) {
+                let mut overflowed = false;
+                let part = frame.part;
+                match self.parts.get(part) {
                     Some(Some(p)) if p.generation == frame.generation => {
                         frame.applied_seq = p.last_ui_seq;
                         frame.ui_epoch = p.ui_epoch;
                         frame.fill(&p.engine);
+                        overflowed = !frame.is_whole() || look_frame_overflowed(&frame, &p.engine);
                     }
                     _ => frame.unfilled(),
+                }
+                if overflowed {
+                    // Don't let `Rack::tick` advance `ui_epoch_seen` for an
+                    // overflowed frame; bump `ui_epochs` so the grown frame is
+                    // retried immediately even when idle scripts stop churning.
+                    frame.ui_epoch = 0;
+                    let epoch = self.alloc_epoch();
+                    if let Some(Some(p)) = self.parts.get_mut(part) {
+                        p.ui_epoch = epoch;
+                    }
+                    if let Some(cell) = self.channels.ui_epochs.get(part) {
+                        cell.store(epoch, Ordering::Release);
+                    }
                 }
                 ret!(self.channels.looks, frame);
             }
@@ -1313,6 +1874,15 @@ impl RackAudio {
             } => self.run_ui_cmd(part, generation, Some(ui_seq), false, |p| {
                 p.engine.set_param(scope, addr, value);
             }),
+            Command::SetMacro {
+                part,
+                generation,
+                ui_seq,
+                macro_id,
+                value,
+            } => self.run_ui_cmd(part, generation, Some(ui_seq), false, |p| {
+                p.engine.set_macro(macro_id, value);
+            }),
             Command::BusMute {
                 part,
                 generation,
@@ -1340,6 +1910,42 @@ impl RackAudio {
                 if let Some(p) = self.live_part_mut(part, generation) {
                     p.engine.set_note_length(on);
                 }
+            }
+            Command::LiveEdit {
+                part,
+                generation,
+                edit,
+            } => self.run_ui_cmd(part, generation, None, false, |p| {
+                p.engine.apply_live_edit(edit);
+            }),
+            Command::ReadEdit(mut frame) => {
+                if let Some(p) = self.live_part_mut(frame.part, frame.generation) {
+                    frame.ui_epoch = p.ui_epoch;
+                    p.engine.fill_edit_frame(&mut frame);
+                }
+                ret!(self.channels.edit_frames, frame);
+            }
+            Command::SwapGroup(mut swap) => {
+                let (part, generation, group) = (swap.part, swap.generation, swap.group);
+                let mut changed = false;
+                if let Some(p) = self.live_part_mut(part, generation) {
+                    changed = p.engine.swap_group(group, &mut swap.replacement);
+                }
+                if changed {
+                    self.mark_part_dirty(part);
+                }
+                ret!(self.channels.retired_groups, swap);
+            }
+            Command::SwapScript(mut swap) => {
+                let (part, generation, slot) = (swap.part, swap.generation, swap.slot);
+                let mut changed = false;
+                if let Some(p) = self.live_part_mut(part, generation) {
+                    changed = p.engine.swap_script(slot, &mut swap.plan, &mut swap.vm);
+                }
+                if changed {
+                    self.mark_part_dirty(part);
+                }
+                ret!(self.channels.retired_scripts, swap);
             }
         }
     }
@@ -1419,6 +2025,117 @@ fn script_fingerprint(engine: &Engine) -> u64 {
     h
 }
 
+/// Allocation-free, RT-safe FNV-1a fingerprint of observable KSP/script UI state.
+///
+/// Called only on blocks where [`script_fingerprint`] actually moved or an event
+/// arrived, so no-op `on listener` timer ticks that do not mutate any control,
+/// table cell, page property, keybed state, or message produce zero `ui_epochs` /
+/// `persist_epochs` churn and zero background `Tick` wakes.
+fn ui_state_fingerprint(engine: &Engine) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    #[inline]
+    fn mix(h: &mut u64, v: u64) {
+        *h ^= v;
+        *h = h.wrapping_mul(FNV_PRIME);
+    }
+    #[inline]
+    fn mix_bytes(h: &mut u64, bytes: &[u8]) {
+        mix(h, bytes.len() as u64);
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(FNV_PRIME);
+        }
+    }
+
+    let mut h = FNV_OFFSET;
+    mix(&mut h, engine.stats().messages);
+    mix_bytes(&mut h, engine.last_message().as_bytes());
+    mix(&mut h, u64::from(engine.key_pressed_support()));
+    mix(&mut h, engine.key_ranges().len() as u64);
+    for k in engine.keys() {
+        mix(&mut h, k.color as u64);
+        mix(&mut h, k.kind as u64);
+        mix(&mut h, u64::from(k.pressed));
+        mix_bytes(&mut h, k.name.as_str().as_bytes());
+    }
+    let plan = engine.plan();
+    for (s, script) in plan.scripts.iter().enumerate() {
+        let Ok(slot) = u8::try_from(s) else { break };
+        if let Some(page) = engine.page(slot) {
+            mix(&mut h, page.skin_offset as u64);
+            mix(&mut h, page.color.map_or(u64::MAX, |c| c as u64));
+            mix(&mut h, page.height_rows.map_or(u64::MAX, |v| v as u64));
+            mix(&mut h, page.height_px.map_or(u64::MAX, |v| v as u64));
+            mix(&mut h, page.width_px.map_or(u64::MAX, |v| v as u64));
+            mix(&mut h, u64::from(page.performance));
+            mix(&mut h, page.wallpaper_frame as u64);
+            mix(&mut h, page.icon_hide as u64);
+            mix_bytes(&mut h, page.title.as_str().as_bytes());
+            mix_bytes(&mut h, page.wallpaper.as_str().as_bytes());
+            mix_bytes(&mut h, page.icon.as_str().as_bytes());
+        }
+        let vm = engine.vm(slot);
+        if let Some(vm) = vm {
+            let (rev, geom_rev, page_rev) = vm.ui_revisions();
+            mix(&mut h, rev);
+            mix(&mut h, geom_rev);
+            mix(&mut h, page_rev);
+        }
+        let controls = &script.controls;
+        for n in 0..controls.cells.len() {
+            let id = controls.first.wrapping_add(n as i32);
+            if let Some(look) = engine.control_look(slot, id) {
+                mix(&mut h, u64::from(look.generation));
+                mix(&mut h, look.value.map_or(u64::MAX, |v| v as u64));
+            }
+            if let (Some(vm), Some(base)) = (vm, controls.cells.get(n).copied().flatten()) {
+                let steps = controls.steps.get(n).copied().unwrap_or(0) as usize;
+                let entries = controls.entries.get(n).copied().unwrap_or(0) as usize;
+                let len = steps.max(entries);
+                if len > 1
+                    && let Some(slice) = vm.cells(base as usize..base as usize + len)
+                {
+                    for &cell in slice {
+                        mix(&mut h, cell as u64);
+                    }
+                }
+                if let Some(t) = vm.text(base as usize) {
+                    mix_bytes(&mut h, t.as_str().as_bytes());
+                }
+            }
+        }
+    }
+    h
+}
+
+/// Allocation-free check whether [`LookFrame::fill`] overflowed any KSP control
+/// or key buffer capacity so [`RackAudio`] keeps `ui_epochs` ahead until the
+/// grown frame lands.
+fn look_frame_overflowed(frame: &crate::view::LookFrame, engine: &Engine) -> bool {
+    use crate::ui::Looks as _;
+    if frame.keys().len() != engine.keys().len() {
+        return true;
+    }
+    let plan = engine.plan();
+    for (s, script) in plan.scripts.iter().enumerate() {
+        let Ok(slot) = u8::try_from(s) else { break };
+        let controls = &script.controls;
+        for n in 0..controls.cells.len() {
+            let id = controls.first.wrapping_add(n as i32);
+            if let (Some(got), Some(want)) =
+                (frame.control_look(slot, id), engine.control_look(slot, id))
+                && (got.pars.len() != want.pars.len()
+                    || got.texts.len() != want.texts.len()
+                    || got.menu.len() != want.menu.len())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 const fn wildcard(clap: bool) -> HostPattern {
     HostPattern {
         port: -1,
@@ -1438,6 +2155,11 @@ fn release() -> [Event; 18] {
 
 fn ns_since(t: std::time::Instant) -> u64 {
     u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[inline]
+fn ns_since_opt(t: Option<std::time::Instant>) -> u64 {
+    t.map_or(0, ns_since)
 }
 
 fn pan_gains(gain: f32, pan: f32) -> (f32, f32) {
@@ -1476,5 +2198,720 @@ fn edit_slot(
             }
         }
         (SlotEdit::Send { .. }, _) => {}
+    }
+}
+
+#[cfg(test)]
+mod perf_gate_tests {
+    use crate::rack::Rack;
+
+    #[test]
+    fn audio_thread_profiling_is_disabled_by_default_and_opt_in() {
+        let store = kontra_stream::Store::new(kontra_stream::StoreConfig::DEFAULT).unwrap();
+        let (rack, mut audio) = Rack::new(48_000, store, 128);
+        // Ensure explicit off (independent of KONTRA_PERF_AUDIT env).
+        if std::env::var_os("KONTRA_PERF_AUDIT").is_none() {
+            assert!(
+                !rack.perf_profiling(),
+                "perf profiling must default to false in production"
+            );
+        }
+        rack.set_perf_profiling(false);
+        audio.process(128, &[]);
+        let off = audio.channels.stats.take().unwrap();
+        assert!(
+            off.busy_ns > 0,
+            "outer block timer must report real audio CPU load even when stage profiling is off"
+        );
+        assert!(
+            off.slowest.ns > 0,
+            "slowest block timing must be populated even when stage profiling is off"
+        );
+        assert_eq!(
+            off.perf.blocks, 0,
+            "no perf block recording when profiling is off"
+        );
+        assert_eq!(
+            off.perf.click_count, 0,
+            "no click scanning when profiling is off"
+        );
+
+        // Opt-in profiling records blocks and timings.
+        rack.set_perf_profiling(true);
+        audio.process(128, &[]);
+        let on = audio.channels.stats.take().unwrap();
+        assert_eq!(on.perf.blocks, 1, "opt-in profiling must record blocks");
+    }
+
+    #[test]
+    fn dirty_output_mask_clears_stale_samples_across_reroute_and_block_resize() {
+        use std::sync::Arc;
+
+        use super::{Engine, Event, Mix, Playing};
+        use kontra_engine::{HostNote, Region, Zone};
+        use kontra_stream::{BlobKey, Encoding, MemSource, SampleFmt};
+
+        let rate = 48_000u32;
+        let store = kontra_stream::Store::new(kontra_stream::StoreConfig::DEFAULT).unwrap();
+        let (mut rack, mut audio) = Rack::new(rate, store, 256);
+
+        let fmt = SampleFmt {
+            encoding: Encoding::F32,
+            channels: 1,
+        };
+        let frames = 4096u64;
+        let bytes: Vec<u8> = (0..frames).flat_map(|_| 0.5_f32.to_le_bytes()).collect();
+        let sample = rack
+            .store
+            .load(
+                &BlobKey {
+                    file: "dirty_mask_dc".into(),
+                    offset: 0,
+                    fmt,
+                },
+                Arc::new(MemSource::new(fmt, bytes)),
+                frames,
+                std::slice::from_ref(&(0..frames)),
+            )
+            .unwrap();
+        let mut z = Zone::new(
+            Region {
+                sample,
+                start: 0,
+                end: frames,
+                loops: None,
+                mix: None,
+                table: None,
+                reverse: false,
+            },
+            60,
+            rate,
+        );
+        z.keys = 0..=127;
+        let mut plan = kontra_engine::Plan::new(vec![z], 16);
+        plan.groups = vec![kontra_engine::Group::standard()];
+        let engine = Box::new(Engine::new(Arc::new(plan), rack.store.client(), rate));
+        audio.parts[0] = Some(Playing::new(engine, Mix::DEFAULT, 1, 0, 1, [None, None]));
+
+        // Block 1 (256 frames): note on -> writes non-zero audio to output 0.
+        let note_on = Event::NoteOn {
+            note: HostNote {
+                port: 0,
+                channel: 0,
+                key: 60,
+                id: 1,
+                clap: true,
+            },
+            velocity: 1.0,
+            tune: 0.0,
+        };
+        audio.process(256, &[(0, note_on)]);
+        assert!(
+            audio.output(0, 256).iter().any(|f| f[0].abs() > 1e-4),
+            "output 0 should carry signal while part plays"
+        );
+        assert_eq!(audio.dirty_outputs, 1 << 0);
+
+        // Reroute part from output 0 to output 1, and shrink block size to 64.
+        audio.parts[0].as_mut().unwrap().mix.output = 1;
+        audio.process(64, &[]);
+        assert_eq!(audio.dirty_outputs, 1 << 1);
+        assert!(
+            audio.output(1, 64).iter().any(|f| f[0].abs() > 1e-4),
+            "output 1 should now carry signal"
+        );
+
+        // Grow block size back to 256: output 0 must have ZERO stale samples in [64..256]!
+        audio.parts[0] = None;
+        audio.process(256, &[]);
+        assert_eq!(audio.dirty_outputs, 0);
+        assert!(
+            audio
+                .output(0, 256)
+                .iter()
+                .all(|f| f[0] == 0.0 && f[1] == 0.0),
+            "output 0 must have no stale samples after reroute + variable block size"
+        );
+        assert!(
+            audio
+                .output(1, 256)
+                .iter()
+                .all(|f| f[0] == 0.0 && f[1] == 0.0),
+            "output 1 must be fully cleared after part removal"
+        );
+    }
+
+    #[test]
+    fn nkm_multi_script_set_engine_par_m_mutates_real_rack_part_audio() {
+        use std::sync::Arc;
+
+        use super::{Engine, Event, Mix, Playing, RackAudio};
+        use kontra_engine::{HostNote, Region, Zone};
+        use kontra_stream::{BlobKey, Encoding, MemSource, SampleFmt};
+
+        let rate = 48_000u32;
+        let store = kontra_stream::Store::new(kontra_stream::StoreConfig::DEFAULT).unwrap();
+        let (mut rack, mut audio) = crate::rack::Rack::new(rate, store, 256);
+
+        // Build a real sounding instrument for Part 0 and Part 1 directly in the Rack's store.
+        let make_part = |store: &mut kontra_stream::Store, tag: &str, freq: f32| -> Box<Engine> {
+            let fmt = SampleFmt {
+                encoding: Encoding::F32,
+                channels: 1,
+            };
+            let frames = 12_000u64;
+            let bytes: Vec<u8> = (0..frames)
+                .flat_map(|i| {
+                    let s = (std::f32::consts::TAU * freq * i as f32 / rate as f32).sin() * 0.5;
+                    s.to_le_bytes()
+                })
+                .collect();
+            let sample = store
+                .load(
+                    &BlobKey {
+                        file: tag.into(),
+                        offset: 0,
+                        fmt,
+                    },
+                    Arc::new(MemSource::new(fmt, bytes)),
+                    frames,
+                    std::slice::from_ref(&(0..frames)),
+                )
+                .unwrap();
+            let mut z = Zone::new(
+                Region {
+                    sample,
+                    start: 0,
+                    end: frames,
+                    loops: None,
+                    mix: None,
+                    table: None,
+                    reverse: false,
+                },
+                60,
+                rate,
+            );
+            z.keys = 0..=127;
+            let mut plan = kontra_engine::Plan::new(vec![z], 16);
+            plan.groups = vec![kontra_engine::Group::standard()];
+            Box::new(Engine::new(Arc::new(plan), store.client(), rate))
+        };
+
+        let part0_loud = make_part(&mut rack.store, "multi_p0_loud", 440.0);
+        let part0_muted = make_part(&mut rack.store, "multi_p0_muted", 440.0);
+
+        let rms_of = |a: &RackAudio, frames: usize| -> f32 {
+            let out = a.output(0, frames);
+            let sum: f64 = out
+                .iter()
+                .map(|&[l, r]| f64::from(l * l) + f64::from(r * r))
+                .sum();
+            (sum / (2 * frames.max(1)) as f64).sqrt() as f32
+        };
+
+        // 1. Baseline: Part 0 without multi-script attenuation.
+        audio.parts[0] = Some(Playing::new(
+            part0_loud,
+            Mix::DEFAULT,
+            1,
+            0,
+            1,
+            [None, None],
+        ));
+        let note = Event::NoteOn {
+            note: HostNote {
+                port: 0,
+                channel: 0,
+                key: 60,
+                id: 1,
+                clap: true,
+            },
+            velocity: 1.0,
+            tune: 0.0,
+        };
+        audio.process(256, &[(0, note)]);
+        let mut loud_rms = rms_of(&audio, 256);
+        for _ in 0..4 {
+            audio.process(256, &[]);
+            loud_rms = loud_rms.max(rms_of(&audio, 256));
+        }
+
+        // 2. Attach real `.nkm` multi-script that attenuates Part 0 via `set_engine_par_m`
+        //    on incoming MIDI and verifies `get_engine_par_m` + `get_engine_par_disp_m`.
+        let multi_src = r#"
+on midi_in
+    if ($MIDI_COMMAND = $MIDI_COMMAND_NOTE_ON)
+        set_engine_par_m($ENGINE_PAR_VOLUME, 180000, -1, -1, 0)
+        declare $got := get_engine_par_m($ENGINE_PAR_VOLUME, -1, -1, 0)
+        declare @disp
+        @disp := get_engine_par_disp_m($ENGINE_PAR_VOLUME, -1, -1, 0)
+        message($got & "|" & @disp)
+    end if
+end on
+"#;
+        rack.set_multi_ksp(&[multi_src]);
+        audio.parts[0] = Some(Playing::new(
+            part0_muted,
+            Mix::DEFAULT,
+            2,
+            0,
+            2,
+            [None, None],
+        ));
+        audio.process(256, &[(0, note)]);
+        let mut quiet_rms = rms_of(&audio, 256);
+        for _ in 0..4 {
+            audio.process(256, &[]);
+            quiet_rms = quiet_rms.max(rms_of(&audio, 256));
+        }
+
+        assert!(
+            loud_rms > 0.1,
+            "baseline Rack part 0 must render audible signal: {loud_rms}"
+        );
+        assert!(
+            quiet_rms < loud_rms * 0.15,
+            "multi-script set_engine_par_m must audibly attenuate real Rack part 0: loud={loud_rms}, quiet={quiet_rms}"
+        );
+        let msg = audio
+            .multi
+            .as_deref()
+            .map(Engine::last_message)
+            .unwrap_or("");
+        assert!(
+            msg.starts_with("180000|") && msg.contains("dB"),
+            "get_engine_par_m / get_engine_par_disp_m must reflect real rack mutation, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn nkm_multi_script_set_engine_par_m_drives_knob_law_fx_on_real_rack_part() {
+        use std::sync::Arc;
+
+        use super::{Engine, Event, Mix, Playing, RackAudio};
+        use kontra_engine::{HostNote, Region, Zone, ir};
+        use kontra_stream::{BlobKey, Encoding, MemSource, SampleFmt};
+
+        let rate = 48_000u32;
+        let store = kontra_stream::Store::new(kontra_stream::StoreConfig::DEFAULT).unwrap();
+        let (mut rack, mut audio) = crate::rack::Rack::new(rate, store, 256);
+
+        // Rich harmonic tone so low-pass cutoff mutation creates a dramatic spectral & RMS delta.
+        let make_filtered_part = |store: &mut kontra_stream::Store, tag: &str| -> Box<Engine> {
+            let fmt = SampleFmt {
+                encoding: Encoding::F32,
+                channels: 1,
+            };
+            let frames = 12_000u64;
+            let bytes: Vec<u8> = (0..frames)
+                .flat_map(|i| {
+                    let t = i as f32 / rate as f32;
+                    let s = 0.4 * (std::f32::consts::TAU * 2_400.0 * t).sin()
+                        + 0.3 * (std::f32::consts::TAU * 4_800.0 * t).sin();
+                    s.to_le_bytes()
+                })
+                .collect();
+            let sample = store
+                .load(
+                    &BlobKey {
+                        file: tag.into(),
+                        offset: 0,
+                        fmt,
+                    },
+                    Arc::new(MemSource::new(fmt, bytes)),
+                    frames,
+                    std::slice::from_ref(&(0..frames)),
+                )
+                .unwrap();
+            let mut z = Zone::new(
+                Region {
+                    sample,
+                    start: 0,
+                    end: frames,
+                    loops: None,
+                    mix: None,
+                    table: None,
+                    reverse: false,
+                },
+                60,
+                rate,
+            );
+            z.keys = 0..=127;
+            let mut plan = kontra_engine::Plan::new(vec![z], 16);
+            plan.groups = vec![kontra_engine::Group::standard()];
+            plan.inserts = vec![Some(ir::Effect {
+                kind: ir::EffectKind::Filter(ir::Filter {
+                    pass: ir::Pass::Low,
+                    hz: 16_000.0,
+                    stages: 2,
+                    ladder: None,
+                    damping: [0.5; 3],
+                    gain: 1.0,
+                    octaves: 0.0,
+                    q_octaves: 0.0,
+                }),
+                bypass: false,
+                output: 1.0,
+                dry: 0.0,
+            })];
+            plan.slot_laws.push(ir::SlotLaw {
+                at: ir::RackAt::Inserts,
+                slot: 0,
+                knob: ir::SlotKnob::Cutoff,
+                field: ir::EffectParam::FilterHz,
+                law: ir::Law::Exp {
+                    lo: 20.0,
+                    hi: 20_000.0,
+                },
+            });
+            Box::new(Engine::new(Arc::new(plan), store.client(), rate))
+        };
+
+        let part_bright = make_filtered_part(&mut rack.store, "multi_fx_bright");
+        let part_dark = make_filtered_part(&mut rack.store, "multi_fx_dark");
+
+        let rms_of = |a: &RackAudio, frames: usize| -> f32 {
+            let out = a.output(0, frames);
+            let sum: f64 = out
+                .iter()
+                .map(|&[l, r]| f64::from(l * l) + f64::from(r * r))
+                .sum();
+            (sum / (2 * frames.max(1)) as f64).sqrt() as f32
+        };
+
+        let note = Event::NoteOn {
+            note: HostNote {
+                port: 0,
+                channel: 0,
+                key: 60,
+                id: 1,
+                clap: true,
+            },
+            velocity: 1.0,
+            tune: 0.0,
+        };
+
+        // 1. Baseline: filter wide open (16 kHz) passes 2.4 kHz + 4.8 kHz cleanly.
+        audio.parts[0] = Some(Playing::new(
+            part_bright,
+            Mix::DEFAULT,
+            1,
+            0,
+            1,
+            [None, None],
+        ));
+        audio.process(256, &[(0, note)]);
+        let mut bright_rms = 0.0f32;
+        for _ in 0..16 {
+            audio.process(256, &[]);
+            bright_rms = rms_of(&audio, 256);
+        }
+
+        // 2. Multi-script sets knob-law `$ENGINE_PAR_CUTOFF` on Part 0 insert slot 0 (`generic = 1`)
+        //    to `100000` (~40 Hz), attenuating the 2.4 kHz + 4.8 kHz tone heavily!
+        let multi_src = r#"
+on midi_in
+    if ($MIDI_COMMAND = $MIDI_COMMAND_NOTE_ON)
+        set_engine_par_m($ENGINE_PAR_CUTOFF, 100000, 0, 1, 0)
+        declare $got := get_engine_par_m($ENGINE_PAR_CUTOFF, 0, 1, 0)
+        message($got)
+    end if
+end on
+"#;
+        rack.set_multi_ksp(&[multi_src]);
+        audio.parts[0] = Some(Playing::new(part_dark, Mix::DEFAULT, 2, 0, 2, [None, None]));
+        audio.process(256, &[(0, note)]);
+        let mut dark_rms = 0.0f32;
+        for _ in 0..16 {
+            audio.process(256, &[]);
+            dark_rms = rms_of(&audio, 256);
+        }
+
+        assert!(
+            bright_rms > 0.2,
+            "baseline bright filtered part must render strongly: {bright_rms}"
+        );
+        assert!(
+            dark_rms < bright_rms * 0.10,
+            "multi-script set_engine_par_m($ENGINE_PAR_CUTOFF) must audibly low-pass part 0: bright={bright_rms}, dark={dark_rms}"
+        );
+        let msg = audio
+            .multi
+            .as_deref()
+            .map(Engine::last_message)
+            .unwrap_or("");
+        let got: i32 = msg
+            .parse()
+            .unwrap_or_else(|e| panic!("expected integer cutoff readback, got {msg:?}: {e}"));
+        assert!(
+            (got - 100_000).abs() <= 5,
+            "get_engine_par_m($ENGINE_PAR_CUTOFF) must read back ~100000, got {got}"
+        );
+    }
+
+    #[test]
+    fn multi_part_parallel_equals_serial_bit_exact_and_measures_speedup() {
+        use std::sync::Arc;
+
+        use super::{Engine, Event, Mix, Playing, RackAudio};
+        use kontra_engine::{Group, HostNote, Plan, Region, Zone, ir};
+        use kontra_stream::{BlobKey, Encoding, MemSource, SampleFmt, Store, StoreConfig};
+
+        const RATE: u32 = 48_000;
+        const BLOCK: usize = 256;
+        const PARTS: usize = 4;
+        const VOICES_PER_PART: usize = 16;
+
+        let build_rack = |workers: usize| -> (Rack, RackAudio) {
+            let store = Store::new(StoreConfig::DEFAULT).unwrap();
+            let (mut rack, mut audio) = Rack::new(RATE, store, BLOCK);
+            audio.set_rt_workers(workers);
+
+            let fmt = SampleFmt {
+                encoding: Encoding::F32,
+                channels: 1,
+            };
+            let frames = 24_000u64;
+            let bytes: Vec<u8> = (0..frames)
+                .flat_map(|i| {
+                    let t = i as f32 / RATE as f32;
+                    let s = 0.25 * (std::f32::consts::TAU * 220.0 * t).sin()
+                        + 0.15 * (std::f32::consts::TAU * 660.0 * t).sin();
+                    s.to_le_bytes()
+                })
+                .collect();
+            let sample = rack
+                .store
+                .load(
+                    &BlobKey {
+                        file: "multipart_parallel_test".into(),
+                        offset: 0,
+                        fmt,
+                    },
+                    Arc::new(MemSource::new(fmt, bytes)),
+                    frames,
+                    std::slice::from_ref(&(0..frames)),
+                )
+                .unwrap();
+
+            for (p_idx, part_slot) in audio.parts.iter_mut().take(PARTS).enumerate() {
+                let mut zones = Vec::with_capacity(VOICES_PER_PART);
+                for v in 0..VOICES_PER_PART {
+                    let mut z = Zone::new(
+                        Region {
+                            sample: Arc::clone(&sample),
+                            start: 0,
+                            end: frames,
+                            loops: None,
+                            mix: None,
+                            table: None,
+                            reverse: false,
+                        },
+                        52 + (v as u8 % 24),
+                        RATE,
+                    );
+                    z.keys = 0..=127;
+                    z.tune = (v as f64) * 0.03 + (p_idx as f64) * 0.01;
+                    zones.push(z);
+                }
+                let mut plan = Plan::new(zones, 64);
+                plan.groups = vec![Group::standard()];
+                plan.inserts = (0..6)
+                    .map(|s| {
+                        Some(ir::Effect {
+                            kind: ir::EffectKind::Filter(ir::Filter {
+                                pass: ir::Pass::Low,
+                                hz: 2_000.0 + (p_idx as f32) * 500.0 + (s as f32) * 400.0,
+                                stages: 2,
+                                ladder: None,
+                                damping: [0.45; 3],
+                                gain: 1.0,
+                                octaves: 0.0,
+                                q_octaves: 0.0,
+                            }),
+                            bypass: false,
+                            output: 0.9,
+                            dry: 0.1,
+                        })
+                    })
+                    .collect();
+                let engine = Box::new(Engine::new(Arc::new(plan), rack.store.client(), RATE));
+                let mut mix = Mix::DEFAULT;
+                mix.channel = p_idx as u8;
+                mix.pan = (p_idx as f32 - 1.5) * 0.25;
+                *part_slot = Some(Playing::new(
+                    engine,
+                    mix,
+                    (p_idx + 1) as u64,
+                    0,
+                    (p_idx + 1) as u64,
+                    [None, None],
+                ));
+            }
+            (rack, audio)
+        };
+
+        let (_rack_ser, mut audio_ser) = build_rack(0);
+        let par_workers = Engine::default_rt_workers().max(2);
+        let (_rack_par, mut audio_par) = build_rack(par_workers);
+        assert_eq!(audio_ser.rt_workers(), 0);
+        assert_eq!(audio_par.rt_workers(), par_workers);
+
+        let mut note_events = Vec::new();
+        for p_idx in 0..PARTS {
+            note_events.push((
+                0u32,
+                Event::NoteOn {
+                    note: HostNote {
+                        port: 0,
+                        channel: p_idx as u8,
+                        key: 60 + p_idx as u8,
+                        id: (p_idx + 1) as i32,
+                        clap: true,
+                    },
+                    velocity: 0.85,
+                    tune: 0.0,
+                },
+            ));
+        }
+
+        // First block triggers all 4 parts x 16 voices = 64 active voices + 24 filter stages.
+        audio_ser.process(BLOCK, &note_events);
+        audio_par.process(BLOCK, &note_events);
+
+        let mut ser_blocks = vec![vec![[0.0f32; 2]; BLOCK]; 32];
+        let mut par_blocks = vec![vec![[0.0f32; 2]; BLOCK]; 32];
+
+        let t0 = std::time::Instant::now();
+        for blk in &mut ser_blocks {
+            audio_ser.process(BLOCK, &[]);
+            blk.copy_from_slice(audio_ser.output(0, BLOCK));
+        }
+        let ser_ns = t0.elapsed().as_nanos();
+
+        let t1 = std::time::Instant::now();
+        for blk in &mut par_blocks {
+            audio_par.process(BLOCK, &[]);
+            blk.copy_from_slice(audio_par.output(0, BLOCK));
+        }
+        let par_ns = t1.elapsed().as_nanos();
+
+        let mut max_diff = 0.0f32;
+        let mut energy = 0.0f64;
+        for (sb, pb) in ser_blocks.iter().zip(par_blocks.iter()) {
+            for (&[sl, sr], &[pl, pr]) in sb.iter().zip(pb.iter()) {
+                max_diff = max_diff.max((sl - pl).abs()).max((sr - pr).abs());
+                energy += f64::from(pl * pl) + f64::from(pr * pr);
+            }
+        }
+        assert!(
+            energy > 0.01,
+            "expected audible multi-part output: {energy}"
+        );
+
+        let ser_us = (ser_ns as f64) / 32_000.0;
+        let par_us = (par_ns as f64) / 32_000.0;
+        eprintln!(
+            "[multi-part {PARTS} parts x {VOICES_PER_PART}v, {par_workers} workers] serial={ser_us:.1} us/blk, parallel={par_us:.1} us/blk, speedup={:.2}x, max_diff={max_diff:.2e}",
+            ser_us / par_us.max(0.001)
+        );
+        assert_eq!(
+            max_diff, 0.0,
+            "multi-part parallel reduction must be 100% bit-exact with serial: max_diff={max_diff}"
+        );
+    }
+
+    #[test]
+    fn noop_ksp_listener_timer_emits_zero_epoch_bumps_and_wakes() {
+        use crate::rack::{Rack, Store, StoreConfig, ir};
+        use std::sync::atomic::Ordering;
+
+        let make = |source: &str| {
+            let store = Store::new(StoreConfig::DEFAULT).unwrap();
+            let (mut rack, mut audio) = Rack::new(48_000, store, 256);
+            let mut inst = ir::Instrument {
+                name: "ListenerTest".into(),
+                ..ir::Instrument::DEFAULT
+            };
+            inst.scripts.push(ir::Script {
+                name: "timer".into(),
+                slot: 0,
+                dialect: ir::Dialect::Ksp,
+                source: source.into(),
+                saved: Vec::new(),
+                data: Vec::new(),
+                links: Vec::new(),
+                container: None,
+                player: false,
+                midi_channel: None,
+            });
+            rack.load_ir(0, inst, None).unwrap();
+            // Settle initial install & on init.
+            for _ in 0..2 {
+                rack.tick();
+                audio.process(256, &[]);
+            }
+            let _ = audio.take_wake();
+            rack.tick();
+            (rack, audio)
+        };
+
+        // 1) No-op on listener running every 5 ms: must not bump ui_epochs or wake Tick.
+        let (rack_noop, mut audio_noop) = make(
+            "on init
+                declare $x := 0
+                set_listener($NI_SIGNAL_TIMER_MS, 5000)
+            end on
+            on listener
+                $x := $x + 1
+            end on",
+        );
+        let ep0 = rack_noop.channels.ui_epochs[0].load(Ordering::Acquire);
+        let pe0 = rack_noop.channels.persist_epochs[0].load(Ordering::Acquire);
+        let mut wakes_noop = 0usize;
+        for _ in 0..40 {
+            audio_noop.process(256, &[]);
+            if audio_noop.take_wake() {
+                wakes_noop += 1;
+            }
+        }
+        assert_eq!(
+            rack_noop.channels.ui_epochs[0].load(Ordering::Acquire),
+            ep0,
+            "no-op on listener must not bump ui_epochs"
+        );
+        assert_eq!(
+            rack_noop.channels.persist_epochs[0].load(Ordering::Acquire),
+            pe0,
+            "no-op on listener must not bump persist_epochs"
+        );
+        assert_eq!(wakes_noop, 0, "no-op on listener must emit 0 Tick wakes");
+
+        // 2) Mutating on listener changing a UI control value: MUST bump ui_epochs and wake Tick.
+        let (rack_mut, mut audio_mut) = make(
+            "on init
+                declare ui_knob $k(0, 100, 1)
+                set_listener($NI_SIGNAL_TIMER_MS, 5000)
+            end on
+            on listener
+                $k := $k + 1
+            end on",
+        );
+        let ep1 = rack_mut.channels.ui_epochs[0].load(Ordering::Acquire);
+        let mut wakes_mut = 0usize;
+        for _ in 0..40 {
+            audio_mut.process(256, &[]);
+            if audio_mut.take_wake() {
+                wakes_mut += 1;
+            }
+        }
+        assert!(
+            rack_mut.channels.ui_epochs[0].load(Ordering::Acquire) > ep1,
+            "UI-mutating on listener must bump ui_epochs"
+        );
+        assert!(
+            wakes_mut > 0,
+            "UI-mutating on listener must wake Tick immediately"
+        );
     }
 }

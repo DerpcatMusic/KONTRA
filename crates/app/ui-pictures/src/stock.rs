@@ -4,8 +4,8 @@
 //! Kontakt 8.13.1. Unknown versions safely use the built-in vector fallback;
 //! no vendor artwork is distributed with KONTRA.
 
+use crate::Image;
 use kontra_ui_model::{ImageMeta, Orientation};
-use morf::prelude::Image;
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::Path;

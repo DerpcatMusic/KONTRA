@@ -101,7 +101,7 @@ pub(super) fn names(presets: &[String]) -> Vec<String> {
 }
 
 fn stem(folder: &str) -> &str {
-    std::path::Path::new(folder)
+    AsRef::<std::path::Path>::as_ref(folder)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(folder)
@@ -132,12 +132,9 @@ pub(super) fn sheet(
         items.push(caption(text).fill(secondary()));
     } else {
         let field = kit::field(ui, "preset-name", "Preset name", &mut app.view.preset_name);
-        submitted = field.changed.submitted;
-        // The field answers a selection once a frame has shown it.
-        let count = app.view.preset_name.chars().count();
-        if app.view.select_name
-            && ui.request_action(SemanticAction::set_selection("preset-name", 0, count))
-        {
+        submitted = kit::text_submitted(ui, "preset-name");
+        if app.view.select_name {
+            ui.focus("preset-name");
             app.view.select_name = false;
         }
         items.push(field.el);
@@ -160,7 +157,7 @@ pub(super) fn sheet(
         app.view.sheet = None;
     }
     items.push(go.el);
-    (title, col(items).gap(SPACE))
+    (title, col(items).gap(SPACE).align(Align::Stretch))
 }
 
 #[cfg(test)]

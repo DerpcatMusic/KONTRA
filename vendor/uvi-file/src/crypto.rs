@@ -160,37 +160,79 @@ fn unpack_program_zip(bytes: &[u8]) -> Result<Vec<u8>> {
     let word = |at| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
     let dword = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
     let (version, flags, method) = (word(4), word(6), word(8));
+    let has_descriptor = flags & 0x0008 != 0;
     ensure!(
-        matches!(version, 10 | 20) && flags & !0x0800 == 0,
+        matches!(version, 10 | 20) && flags & !(0x0800 | 0x0008) == 0,
         "Unsupported UVI ZIP version, encryption or flags"
     );
     ensure!(
         matches!(method, 0 | 8) && (method == 0 || version == 20),
         "Unsupported UVI ZIP compression method"
     );
-    let (crc, compressed, uncompressed) = (dword(14), dword(18) as usize, dword(22) as usize);
-    ensure!(
-        compressed <= PROGRAM_XML_LIMIT && uncompressed <= PROGRAM_XML_LIMIT,
-        "UVI ZIP program exceeds resource limit"
-    );
+    let (local_crc, local_compressed, local_uncompressed) =
+        (dword(14), dword(18) as usize, dword(22) as usize);
     let name_end = 30 + word(26) as usize;
     let data_at = name_end + word(28) as usize;
-    let data_end = data_at + compressed;
     let name = bytes
         .get(30..name_end)
         .context("Truncated UVI ZIP filename")?;
     let name_text = std::str::from_utf8(name).context("Invalid UVI ZIP filename")?;
+    let lower = name_text.to_ascii_lowercase();
     ensure!(
         !name_text.is_empty()
             && !name_text.contains(['\0', '/', '\\', ':'])
-            && name_text.to_ascii_lowercase().ends_with(".uvip"),
+            && (lower.ends_with(".uvip")
+                || lower.ends_with(".uvim")
+                || lower.ends_with(".m5p")
+                || lower.ends_with(".xml")),
         "Unsafe or unsupported UVI ZIP program filename"
+    );
+    let (crc, compressed, uncompressed, data_end, central_at) = if has_descriptor {
+        // Locate End of Central Directory (no comment or short comment) to find central header.
+        let eocd_pos = bytes
+            .windows(4)
+            .rposition(|w| w == b"PK\x05\x06")
+            .context("Missing UVI ZIP end record")?;
+        ensure!(eocd_pos + 22 <= bytes.len(), "Truncated UVI ZIP end record");
+        let central_off = dword(eocd_pos + 16) as usize;
+        let central = bytes
+            .get(central_off..central_off + 46)
+            .context("Truncated UVI ZIP central header")?;
+        ensure!(
+            central.starts_with(b"PK\x01\x02"),
+            "Invalid UVI ZIP central header"
+        );
+        let cd = |at| u32::from_le_bytes(central[at..at + 4].try_into().unwrap());
+        let (c_crc, c_comp, c_uncomp) = (cd(16), cd(20) as usize, cd(24) as usize);
+        let d_end = data_at
+            .checked_add(c_comp)
+            .context("UVI ZIP data span overflow")?;
+        ensure!(
+            d_end <= central_off && central_off - d_end <= 16,
+            "Unexpected UVI ZIP data descriptor gap"
+        );
+        (c_crc, c_comp, c_uncomp, d_end, central_off)
+    } else {
+        let d_end = data_at
+            .checked_add(local_compressed)
+            .context("UVI ZIP data span overflow")?;
+        (
+            local_crc,
+            local_compressed,
+            local_uncompressed,
+            d_end,
+            d_end,
+        )
+    };
+    ensure!(
+        compressed <= PROGRAM_XML_LIMIT && uncompressed <= PROGRAM_XML_LIMIT,
+        "UVI ZIP program exceeds resource limit"
     );
     let encoded = bytes
         .get(data_at..data_end)
         .context("Truncated UVI ZIP program data")?;
     let central = bytes
-        .get(data_end..data_end + 46)
+        .get(central_at..central_at + 46)
         .context("Truncated UVI ZIP central header")?;
     ensure!(
         central.starts_with(b"PK\x01\x02"),
@@ -214,9 +256,9 @@ fn unpack_program_zip(bytes: &[u8]) -> Result<Vec<u8>> {
         attributes & 0x10 == 0 && matches!((attributes >> 16) & 0xf000, 0 | 0x8000),
         "UVI ZIP program is not a regular file"
     );
-    let central_name_end = data_end + 46 + cw(28) as usize;
+    let central_name_end = central_at + 46 + cw(28) as usize;
     ensure!(
-        bytes.get(data_end + 46..central_name_end) == Some(name),
+        bytes.get(central_at + 46..central_name_end) == Some(name),
         "UVI ZIP filenames disagree"
     );
     let end_at = central_name_end + cw(30) as usize + cw(32) as usize;
@@ -231,8 +273,8 @@ fn unpack_program_zip(bytes: &[u8]) -> Result<Vec<u8>> {
             && ew(6) == 0
             && ew(8) == 1
             && ew(10) == 1
-            && ed(12) as usize == end_at - data_end
-            && ed(16) as usize == data_end
+            && ed(12) as usize == end_at - central_at
+            && ed(16) as usize == central_at
             && end_at + 22 + ew(20) as usize == bytes.len(),
         "Unsupported or inconsistent UVI ZIP directory"
     );
@@ -372,23 +414,80 @@ fn decode_base64(text: &str, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Decode a PasswordV2 Program wrapper using the supplied namespace.
-/// Clear Program/UVI4 XML passes through; unsupported legacy protection is explicit.
+/// Legacy `uvi::LightCrypt` 8-byte block XOR transform used by legacy `Password` programs.
+pub fn light_crypt_transform_blocks(data: &mut [u8], key: &[u8]) -> Result<()> {
+    ensure!(!key.is_empty(), "Empty LightCrypt key");
+    let mut size = 1usize;
+    let mut bits = 0u32;
+    while size < key.len() {
+        size = size.checked_shl(1).context("LightCrypt key too large")?;
+        bits += 1;
+    }
+    let half = size >> 1;
+    let mut table = vec![0u8; size];
+    for (i, slot) in table.iter_mut().enumerate() {
+        *slot = key[i % key.len()] ^ !key[(i + half) % key.len()];
+    }
+    let shift = 32 - bits;
+    for block in data.chunks_mut(8) {
+        let mut state = 0u32;
+        for byte in block.iter_mut() {
+            let idx = (u64::from(state) >> shift) as usize;
+            *byte ^= table[idx];
+            state = state.wrapping_mul(0x0bb3_8435).wrapping_add(0x3619_636b);
+        }
+    }
+    Ok(())
+}
+
+/// Decode a `Password` or `PasswordV2` Program/Multi wrapper using the supplied namespace.
+/// Clear `Program`/`Multi`/`UVI4` XML passes through unchanged.
 pub fn decode_program(text: &str, namespace: &[u8]) -> Result<String> {
     let doc = crate::parse_program_xml(text).context("Invalid UVI Program XML")?;
     let root = doc.root_element();
-    let program = if root.has_tag_name("Program") {
+    let target = if root.has_tag_name("Program") || root.has_tag_name("Multi") {
         root
     } else {
         root.children()
-            .find(|n| n.has_tag_name("Program"))
-            .context("Missing UVI Program")?
+            .find(|n| n.has_tag_name("Program") || n.has_tag_name("Multi"))
+            .context("Missing UVI Program or Multi")?
     };
-    ensure!(
-        program.attribute("Password").is_none(),
-        "Legacy UVI Password protection is unsupported"
-    );
-    let Some(encoded_password) = program.attribute("PasswordV2") else {
+    if let Some(encoded_password) = target.attribute("Password") {
+        if namespace.is_empty() {
+            return Err(NeedsProgramNamespace.into());
+        }
+        let mut password = decode_base64(encoded_password, 4096)?;
+        let pad = password.len().div_ceil(8) * 8;
+        password.resize(pad, 0);
+        light_crypt_transform_blocks(&mut password, namespace)?;
+        let end = password
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(password.len());
+        ensure!(end > 0, "Invalid legacy Password or namespace");
+        let inner_key = &password[..end];
+        let encoded: String = target.children().filter_map(|n| n.text()).collect();
+        let mut decoded = decode_base64(&encoded, PROGRAM_XML_LIMIT)?;
+        ensure!(!decoded.is_empty(), "Empty encrypted UVI Program payload");
+        let body_pad = decoded.len().div_ceil(8) * 8;
+        decoded.resize(body_pad, 0);
+        light_crypt_transform_blocks(&mut decoded, inner_key)?;
+        while decoded.last() == Some(&0) {
+            decoded.pop();
+        }
+        let decoded = String::from_utf8(decoded)
+            .context("Decoded legacy UVI Program is not UTF-8; check namespace")?;
+        let inner = crate::parse_program_xml(&decoded)
+            .context("Decoded legacy UVI Program is not XML; check namespace")?;
+        ensure!(
+            inner.root_element().has_tag_name("Program")
+                || inner.root_element().has_tag_name("Multi")
+                || inner.root_element().has_tag_name("UVI4"),
+            "Decoded UVI XML has no Program or Multi root"
+        );
+        return Ok(decoded);
+    }
+    let Some(encoded_password) = target.attribute("PasswordV2") else {
         return Ok(text.to_owned());
     };
     if namespace.is_empty() {
@@ -405,7 +504,7 @@ pub fn decode_program(text: &str, namespace: &[u8]) -> Result<String> {
         "Invalid PasswordV2 padding or namespace"
     );
     let key = key_from_string(&password[..end]);
-    let encoded: String = program.children().filter_map(|n| n.text()).collect();
+    let encoded: String = target.children().filter_map(|n| n.text()).collect();
     let mut decoded = decode_base64(&encoded, PROGRAM_XML_LIMIT)?;
     ensure!(
         decoded.len().is_multiple_of(8),
@@ -420,8 +519,10 @@ pub fn decode_program(text: &str, namespace: &[u8]) -> Result<String> {
     let inner = crate::parse_program_xml(&decoded)
         .context("Decoded UVI Program is not XML; check namespace")?;
     ensure!(
-        inner.root_element().has_tag_name("Program"),
-        "Decoded UVI XML has no Program root"
+        inner.root_element().has_tag_name("Program")
+            || inner.root_element().has_tag_name("Multi")
+            || inner.root_element().has_tag_name("UVI4"),
+        "Decoded UVI XML has no Program or Multi root"
     );
     Ok(decoded)
 }
@@ -669,5 +770,116 @@ mod tests {
         bad[22..26].copy_from_slice(&4u32.to_le_bytes());
         bad[central + 24..central + 28].copy_from_slice(&4u32.to_le_bytes());
         assert!(decode_program_bytes(&bad, namespace).is_err());
+
+        // ZIP-wrapped .uvim multi with data-descriptor flag (0x0008).
+        let multi_xml = b"<UVI4><Multi Name=\"Combo\"><Parts/></Multi></UVI4>";
+        let mut comp =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut comp, multi_xml).unwrap();
+        let deflated = comp.finish().unwrap();
+        let crc = crc32fast::hash(multi_xml);
+        let name = b"combo.uvim";
+        let mut dd_zip = Vec::new();
+        dd_zip.extend_from_slice(b"PK\x03\x04");
+        dd_zip.extend_from_slice(&20u16.to_le_bytes());
+        dd_zip.extend_from_slice(&0x0008u16.to_le_bytes()); // data descriptor flag
+        dd_zip.extend_from_slice(&8u16.to_le_bytes());
+        dd_zip.extend_from_slice(&0u32.to_le_bytes());
+        dd_zip.extend_from_slice(&0u32.to_le_bytes()); // crc in descriptor
+        dd_zip.extend_from_slice(&0u32.to_le_bytes()); // comp in descriptor
+        dd_zip.extend_from_slice(&0u32.to_le_bytes()); // uncomp in descriptor
+        dd_zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        dd_zip.extend_from_slice(&0u16.to_le_bytes());
+        dd_zip.extend_from_slice(name);
+        dd_zip.extend_from_slice(&deflated);
+        // Optional PK\x07\x08 data descriptor (16 bytes).
+        dd_zip.extend_from_slice(b"PK\x07\x08");
+        dd_zip.extend_from_slice(&crc.to_le_bytes());
+        dd_zip.extend_from_slice(&(deflated.len() as u32).to_le_bytes());
+        dd_zip.extend_from_slice(&(multi_xml.len() as u32).to_le_bytes());
+        let central_off = dd_zip.len() as u32;
+        dd_zip.extend_from_slice(b"PK\x01\x02");
+        dd_zip.extend_from_slice(&20u16.to_le_bytes());
+        dd_zip.extend_from_slice(&20u16.to_le_bytes());
+        dd_zip.extend_from_slice(&0x0008u16.to_le_bytes());
+        dd_zip.extend_from_slice(&8u16.to_le_bytes());
+        dd_zip.extend_from_slice(&0u32.to_le_bytes());
+        dd_zip.extend_from_slice(&crc.to_le_bytes());
+        dd_zip.extend_from_slice(&(deflated.len() as u32).to_le_bytes());
+        dd_zip.extend_from_slice(&(multi_xml.len() as u32).to_le_bytes());
+        dd_zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        dd_zip.extend_from_slice(&0u16.to_le_bytes());
+        dd_zip.extend_from_slice(&0u16.to_le_bytes());
+        dd_zip.extend_from_slice(&0u16.to_le_bytes());
+        dd_zip.extend_from_slice(&0u16.to_le_bytes());
+        dd_zip.extend_from_slice(&0x81a4_0000u32.to_le_bytes());
+        dd_zip.extend_from_slice(&0u32.to_le_bytes());
+        dd_zip.extend_from_slice(name);
+        let central_size = dd_zip.len() as u32 - central_off;
+        dd_zip.extend_from_slice(b"PK\x05\x06");
+        dd_zip.extend_from_slice(&0u16.to_le_bytes());
+        dd_zip.extend_from_slice(&0u16.to_le_bytes());
+        dd_zip.extend_from_slice(&1u16.to_le_bytes());
+        dd_zip.extend_from_slice(&1u16.to_le_bytes());
+        dd_zip.extend_from_slice(&central_size.to_le_bytes());
+        dd_zip.extend_from_slice(&central_off.to_le_bytes());
+        dd_zip.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            decode_program_bytes(&dd_zip, namespace).unwrap(),
+            std::str::from_utf8(multi_xml).unwrap()
+        );
+    }
+
+    #[test]
+    fn legacy_password_light_crypt_decodes_program_and_rejects_bad_namespace() {
+        // Independent oracle implementing the legacy LightCrypt 8-byte block XOR transform.
+        fn oracle_light_crypt(plain: &[u8], key: &[u8]) -> Vec<u8> {
+            let mut pow = 1usize;
+            let mut bits = 0u32;
+            while pow < key.len() {
+                pow *= 2;
+                bits += 1;
+            }
+            let table: Vec<u8> = (0..pow)
+                .map(|i| key[i % key.len()] ^ !key[(i + pow / 2) % key.len()])
+                .collect();
+            let shift = 32 - bits;
+            let mut out = plain.to_vec();
+            out.resize(out.len().div_ceil(8) * 8, 0);
+            for block in out.chunks_mut(8) {
+                let mut s: u32 = 0;
+                for b in block.iter_mut() {
+                    *b ^= table[(u64::from(s) >> shift) as usize];
+                    s = s.wrapping_mul(0x0bb3_8435).wrapping_add(0x3619_636b);
+                }
+            }
+            out
+        }
+
+        let namespace = b"legacy-test-namespace";
+        // Non-16-byte password (a 16-byte key is invariant under repeating 8-byte XOR masks
+        // because LightCrypt folds `k[i] ^ !k[i + 8]`).
+        let inner_password = b"s3cr3t-legacy-pw!";
+        let xml = r#"<Program Name="LegacySynth"><Layers><Layer/></Layers></Program>"#;
+
+        let enc_pw = oracle_light_crypt(inner_password, namespace);
+        let enc_body = oracle_light_crypt(xml.as_bytes(), inner_password);
+        let wrapper = format!(
+            "<UVI4><Program Password=\"{}\">{}</Program></UVI4>",
+            STANDARD.encode(&enc_pw),
+            STANDARD.encode(&enc_body)
+        );
+
+        assert_eq!(decode_program(&wrapper, namespace).unwrap(), xml);
+        assert!(decode_program(&wrapper, b"wrong-ns").is_err());
+        let err = decode_program(&wrapper, &[]).unwrap_err();
+        assert!(err.is::<NeedsProgramNamespace>());
+
+        // 1-byte key edge case (bits == 0, shift == 32).
+        let mut one = b"12345678".to_vec();
+        light_crypt_transform_blocks(&mut one, b"k").unwrap();
+        assert_eq!(one, oracle_light_crypt(b"12345678", b"k"));
+        light_crypt_transform_blocks(&mut one, b"k").unwrap();
+        assert_eq!(one, b"12345678");
     }
 }

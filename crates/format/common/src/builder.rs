@@ -340,7 +340,7 @@ impl GroupBuilder {
         set one_shot(one_shot: bool) => one_shot;
         set polyphony(voices: Option<u16>) => polyphony;
         set voice_group(voice_group: Option<usize>) => voice_group;
-        set off_by(off_by: Option<usize>) => off_by;
+        set off_by(off_by: Vec<usize>) => off_by;
         push_some add_insert(effect: ir::Effect) => inserts;
         push add_mod(m: ir::Mod) => mods;
         push add_lfo(lfo: ir::Lfo) => lfos;

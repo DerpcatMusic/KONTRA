@@ -231,6 +231,17 @@ impl Sample {
         self.heads_due.load(Ordering::Acquire) > 0
     }
 
+    /// Bytes of this sample's pages pinned in RAM (shared pages counted
+    /// once per sample holding them).
+    #[must_use]
+    pub fn pinned_bytes(&self) -> u64 {
+        self.pinned
+            .iter()
+            .filter_map(OnceLock::get)
+            .map(|p| p.bytes().len() as u64)
+            .sum()
+    }
+
     /// Whether every page under `first..first + frames` is in memory, pinned
     /// or streamed in, so a read there is whole.
     #[must_use]
@@ -436,6 +447,8 @@ impl Sample {
                     }
                     (Encoding::F32, ncw::SampleFormat::Float) => return None,
                 };
+                // Each channel by its own gain. Scale first, then gain: the
+                // same rounding as the decode-then-mix path.
                 if channels == 1 {
                     for (dst, &v) in out.iter_mut().zip(left) {
                         let f = (v as f32) * scale;
@@ -445,7 +458,7 @@ impl Sample {
                 } else {
                     for (dst, (&l, &r)) in out.iter_mut().zip(left.iter().zip(right)) {
                         dst[0] += ((l as f32) * scale) * gl;
-                        dst[1] += ((r as f32) * scale) * gl;
+                        dst[1] += ((r as f32) * scale) * gr;
                     }
                 }
                 Some(Read::default())

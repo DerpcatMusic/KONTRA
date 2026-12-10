@@ -165,7 +165,7 @@ impl<'a> Tape<'a> {
 
 /// Whether a reader here reads chunk `id` from its body on (a record, not an object).
 pub(crate) fn has_record(id: u16) -> bool {
-    matches!(id, 0x32 | 0x36 | 0x38 | 0x3e | 0x48 | 0x49 | 0x4b)
+    matches!(id, 0x32 | 0x36 | 0x38 | 0x3d | 0x3e | 0x48 | 0x49 | 0x4b)
 }
 
 /// Whether a reader here reads the blocks of objects of SerType `id`.
@@ -176,7 +176,7 @@ pub(crate) fn has_block(id: u16) -> bool {
 /// Whether a reader here reads stored `version` of SerType `id`.
 pub(crate) fn reads_block(id: u16, version: u16) -> bool {
     match id {
-        0x03 => matches!(version, 0x73 | 0x76 | 0x77),
+        0x03 => matches!(version, 0x70..=0x77),
         0x28 => program_suffix_len(version).is_some(),
         0x35 | 0x0f02 => version == 0x10,
         _ => false,
@@ -191,6 +191,7 @@ pub(crate) fn record(id: u16, data: &[u8]) -> Option<R<Decoded>> {
             0x32 => voice_groups(&mut t).map(|()| "VoiceGroups"),
             0x36 => program_list(&mut t).map(|()| "ProgramList"),
             0x38 => start_criteria(&mut t).map(|()| "StartCriteriaList"),
+            0x3d => file_name_table_v1(&mut t).map(|()| "FNTableImpl"),
             0x3e => output_configuration(&mut t).map(|()| "BOutputConfiguration"),
             0x48 => return multi_slots(data),
             0x49 => return midi_port_maps(data),
@@ -577,6 +578,19 @@ fn file_names(t: &mut Tape) -> R<usize> {
 /// - 2: special files, sample files, one u64 then one u32 per sample, other files, one
 ///   u16 per other file, and in some tables further counted name lists.
 /// - 3: a count, then per file two u32, two file names, a u64 and two u32.
+fn file_name_table_v1(t: &mut Tape) -> R<()> {
+    file_names(t)?;
+    let samples = file_names(t)?;
+    for _ in 0..samples {
+        t.u64()?;
+    }
+    let others = file_names(t)?;
+    for _ in 0..others {
+        t.u32()?;
+    }
+    Ok(())
+}
+
 fn file_name_table(t: &mut Tape) -> R<()> {
     match t.u16()? {
         2 => {

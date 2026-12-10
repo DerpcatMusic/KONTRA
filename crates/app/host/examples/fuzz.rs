@@ -184,8 +184,8 @@ impl Original {
         // Chunks are `id: u16, length: u32, payload`, one after another.
         let mut payloads = Vec::new();
         let mut at = 0usize;
-        while let Some(head) = bytes.get(at..at + 6) {
-            let n = u32::from_le_bytes([head[2], head[3], head[4], head[5]]) as usize;
+        while let Some(len) = bytes.get(at + 2..at + 6) {
+            let n = len.try_into().map_or(0, u32::from_le_bytes) as usize;
             let end = (at + 6).saturating_add(n).min(bytes.len());
             if end > at + 6 {
                 payloads.push(at + 6..end);
@@ -264,7 +264,7 @@ fn mutant(original: &Original, file: &str, index: u64) -> Mutant {
         }
         2 | 3 => {
             // A length-like field: a 16, 32 or 64-bit value set to an edge.
-            let width = [2usize, 4, 4, 8][rng.below(4)];
+            let width = [2usize, 4, 4, 8].get(rng.below(4)).copied().unwrap_or(4);
             let at = spot(&mut rng);
             let edges = [
                 0u64,
@@ -287,7 +287,7 @@ fn mutant(original: &Original, file: &str, index: u64) -> Mutant {
         4 => {
             let at = spot(&mut rng);
             let span = 1 + rng.below(if total > 0 { 8 } else { 64 });
-            let fill = [0u8, 0xFF][rng.below(2)];
+            let fill = if rng.below(2) == 0 { 0u8 } else { 0xFF };
             Mutant::Patches(vec![(at, vec![fill; span])])
         }
         5 => {
@@ -397,7 +397,12 @@ fn run_sample(path: &Path, store: &mut Store) {
         fmt,
     };
     let frames = sample.frames;
-    if let Ok(loaded) = store.load(&key, source, frames, &[0..PAGE_FRAMES * 8]) {
+    if let Ok(loaded) = store.load(
+        &key,
+        source,
+        frames,
+        std::slice::from_ref(&(0..PAGE_FRAMES * 8)),
+    ) {
         let client = store.client();
         let mut out = vec![[0.0f32; 2]; 4096];
         for first in [0, 100_000, 1_900_000] {
@@ -782,10 +787,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::thread::scope(|s| {
         for _ in 0..jobs {
             s.spawn(|| {
-                loop {
-                    let Some(file) = queue.lock().ok().and_then(|mut q| q.pop()) else {
-                        break;
-                    };
+                while let Some(file) = queue.lock().ok().and_then(|mut q| q.pop()) {
                     let found = fuzz_file(file, mutants, budget);
                     if let Ok(mut r) = results.lock() {
                         r.push((file.clone(), found));

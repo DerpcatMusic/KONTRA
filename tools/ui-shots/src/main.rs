@@ -97,7 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 ui.frame(
                     el,
-                    Some(Size::new(f64::from(w), f64::from(h))),
+                    Some(Size::new(f32::from(w), f32::from(h))),
                     Input::default(),
                     1. / 60.,
                 )
@@ -296,7 +296,7 @@ fn in_rack(
         let f = ui
             .frame(
                 r.el,
-                Some(Size::new(f64::from(w), f64::from(h))),
+                Some(Size::new(f32::from(w), f32::from(h))),
                 Input::default(),
                 1. / 60.,
             )
@@ -420,7 +420,7 @@ fn shot(
         let (el, _) = view::page_as(ui, 0, tree, PageRef(0), pictures, (scale, &[]), look());
         ui.frame(
             el,
-            Some(Size::new(f64::from(w), f64::from(h))),
+            Some(Size::new(f32::from(w), f32::from(h))),
             Input::default(),
             1. / 60.,
         )
@@ -523,8 +523,9 @@ fn status(key: &str) -> u64 {
 }
 
 fn paint(ui: &Ui, w: u16, h: u16) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let scene = ui.scene().ok_or("no scene")?;
-    Ok(morf_headless::Raster::new(w, h).draw(scene, 1.0)?)
+    let mut px = morf::Pixmap::new(w.into(), h.into());
+    morf::SoftwareRenderer::new(w.into(), h.into()).render_scene(ui.scene(), &mut px);
+    Ok(px.data().to_vec())
 }
 
 fn save(
@@ -533,5 +534,13 @@ fn save(
     h: u16,
     rgba: &[u8],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    Ok(morf_headless::write_png(file, w.into(), h.into(), rgba)?)
+    let mut png = png::Encoder::new(
+        std::io::BufWriter::new(std::fs::File::create(file)?),
+        w.into(),
+        h.into(),
+    );
+    png.set_color(png::ColorType::Rgba);
+    png.set_depth(png::BitDepth::Eight);
+    png.write_header()?.write_image_data(rgba)?;
+    Ok(())
 }

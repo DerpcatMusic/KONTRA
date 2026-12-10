@@ -2,6 +2,8 @@
 //! into widgets the renderer already draws. A node's modifiers wrap it from
 //! the inside out; each component instance's root is recorded as a [`Slot`].
 
+use std::sync::LazyLock;
+
 use kontra_lua::nui::{Node, Prop};
 use kontra_ui_model as ui;
 
@@ -136,7 +138,7 @@ fn pads(args: &[Prop]) -> [f64; 4] {
 }
 
 fn alignment(words: Option<&str>) -> Size {
-    let w = words.unwrap_or("center");
+    let w = words.unwrap_or("center").to_ascii_lowercase();
     let has = |k: &[&str]| k.iter().any(|k| w.contains(k));
     let x = if has(&["leading", "left"]) {
         0.
@@ -283,6 +285,12 @@ fn children(n: &Node) -> Vec<&Node> {
         .collect()
 }
 
+fn has_position(n: &Node, k: usize) -> bool {
+    n.mods
+        .get(..k)
+        .is_some_and(|ms| ms.iter().any(|(m, _)| m == "position"))
+}
+
 fn measure(bld: &mut Builder<'_>, n: &Node, k: usize, room: Size, env: Env) -> Size {
     let Some((m, args)) = k.checked_sub(1).and_then(|i| n.mods.get(i)) else {
         return primitive_size(bld, n, room, env);
@@ -290,6 +298,9 @@ fn measure(bld: &mut Builder<'_>, n: &Node, k: usize, room: Size, env: Env) -> S
     let mut inner = |room| measure(bld, n, k - 1, room, env_in(env, m, args));
     match m.as_str() {
         "frame" => {
+            if has_position(n, k - 1) {
+                return (0., 0.);
+            }
             let (w, h) = (num(arg(args, "width")), num(arg(args, "height")));
             let (iw, ih) = inner((w.unwrap_or(room.0), h.unwrap_or(room.1)));
             let [fw, fh] = flexible(args, room, (iw, ih), (iw, ih));
@@ -308,20 +319,181 @@ fn measure(bld: &mut Builder<'_>, n: &Node, k: usize, room: Size, env: Env) -> S
     }
 }
 
+const NOTO_SANS: &[u8] = include_bytes!("../../../../../assets/NotoSans.ttf");
+
+struct NotoMetrics {
+    upem: f64,
+    num_hmetrics: usize,
+    hmtx_off: usize,
+    cmap_f4_off: Option<usize>,
+    cmap_f12_off: Option<usize>,
+    ascii: [f64; 128],
+}
+
+impl NotoMetrics {
+    fn u16(data: &[u8], off: usize) -> Option<u16> {
+        let bytes: [u8; 2] = data.get(off..off + 2)?.try_into().ok()?;
+        Some(u16::from_be_bytes(bytes))
+    }
+
+    fn i16(data: &[u8], off: usize) -> Option<i16> {
+        let bytes: [u8; 2] = data.get(off..off + 2)?.try_into().ok()?;
+        Some(i16::from_be_bytes(bytes))
+    }
+
+    fn u32(data: &[u8], off: usize) -> Option<u32> {
+        let bytes: [u8; 4] = data.get(off..off + 4)?.try_into().ok()?;
+        Some(u32::from_be_bytes(bytes))
+    }
+
+    fn parse(data: &[u8]) -> Option<Self> {
+        let num_tables = usize::from(Self::u16(data, 4)?);
+        let mut head = None;
+        let mut hhea = None;
+        let mut hmtx = None;
+        let mut cmap = None;
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            let tag = data.get(rec..rec + 4)?;
+            let off = usize::try_from(Self::u32(data, rec + 8)?).ok()?;
+            match tag {
+                b"head" => head = Some(off),
+                b"hhea" => hhea = Some(off),
+                b"hmtx" => hmtx = Some(off),
+                b"cmap" => cmap = Some(off),
+                _ => {}
+            }
+        }
+        let upem = f64::from(Self::u16(data, head? + 18)?);
+        if upem <= 0.0 {
+            return None;
+        }
+        let num_hmetrics = usize::from(Self::u16(data, hhea? + 34)?);
+        if num_hmetrics == 0 {
+            return None;
+        }
+        let hmtx_off = hmtx?;
+        let cmap_off = cmap?;
+        let nsub = usize::from(Self::u16(data, cmap_off + 2)?);
+        let (mut cmap_f4_off, mut cmap_f12_off) = (None, None);
+        for i in 0..nsub {
+            let sub_rel = usize::try_from(Self::u32(data, cmap_off + 8 + i * 8)?).ok()?;
+            let sub = cmap_off + sub_rel;
+            match Self::u16(data, sub)? {
+                4 if cmap_f4_off.is_none() => cmap_f4_off = Some(sub),
+                12 if cmap_f12_off.is_none() => cmap_f12_off = Some(sub),
+                _ => {}
+            }
+        }
+        let mut metrics = Self {
+            upem,
+            num_hmetrics,
+            hmtx_off,
+            cmap_f4_off,
+            cmap_f12_off,
+            ascii: [0.56; 128],
+        };
+        let ascii = std::array::from_fn(|code| metrics.lookup_advance_em(code as u32));
+        metrics.ascii = ascii;
+        Some(metrics)
+    }
+
+    fn glyph_id_f4(&self, cp: u16) -> Option<u16> {
+        let f4 = self.cmap_f4_off?;
+        let seg_count = usize::from(Self::u16(NOTO_SANS, f4 + 6)?) / 2;
+        let end_base = f4 + 14;
+        let start_base = end_base + 2 * seg_count + 2;
+        let delta_base = start_base + 2 * seg_count;
+        let ro_base = delta_base + 2 * seg_count;
+        // Binary search end_codes for the first segment with end_code >= cp.
+        let (mut lo, mut hi) = (0usize, seg_count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let end = Self::u16(NOTO_SANS, end_base + mid * 2)?;
+            if end < cp {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo >= seg_count {
+            return Some(0);
+        }
+        let start = Self::u16(NOTO_SANS, start_base + lo * 2)?;
+        if cp < start {
+            return Some(0);
+        }
+        let delta = Self::i16(NOTO_SANS, delta_base + lo * 2)?;
+        let ro = usize::from(Self::u16(NOTO_SANS, ro_base + lo * 2)?);
+        if ro == 0 {
+            Some(cp.wrapping_add_signed(delta))
+        } else {
+            let addr = ro_base + lo * 2 + ro + usize::from(cp - start) * 2;
+            let g = Self::u16(NOTO_SANS, addr)?;
+            Some(if g == 0 {
+                0
+            } else {
+                g.wrapping_add_signed(delta)
+            })
+        }
+    }
+
+    fn glyph_id_f12(&self, cp: u32) -> Option<u32> {
+        let f12 = self.cmap_f12_off?;
+        let n_groups = usize::try_from(Self::u32(NOTO_SANS, f12 + 12)?).ok()?;
+        let base = f12 + 16;
+        let (mut lo, mut hi) = (0usize, n_groups);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let end = Self::u32(NOTO_SANS, base + mid * 12 + 4)?;
+            if end < cp {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo >= n_groups {
+            return Some(0);
+        }
+        let start = Self::u32(NOTO_SANS, base + lo * 12)?;
+        if cp < start {
+            return Some(0);
+        }
+        let start_gid = Self::u32(NOTO_SANS, base + lo * 12 + 8)?;
+        Some(start_gid + (cp - start))
+    }
+
+    fn lookup_advance_em(&self, cp: u32) -> f64 {
+        let gid = u16::try_from(cp)
+            .ok()
+            .and_then(|bmp| self.glyph_id_f4(bmp).map(u32::from))
+            .or_else(|| self.glyph_id_f12(cp))
+            .unwrap_or(0) as usize;
+        let idx = gid.min(self.num_hmetrics - 1);
+        let adv = Self::u16(NOTO_SANS, self.hmtx_off + idx * 4).unwrap_or(600);
+        f64::from(adv) / self.upem
+    }
+
+    fn advance_em(&self, c: char) -> f64 {
+        let cp = c as u32;
+        if let Some(&w) = self.ascii.get(cp as usize) {
+            w
+        } else {
+            self.lookup_advance_em(cp)
+        }
+    }
+}
+
+static NOTO_METRICS: LazyLock<Option<NotoMetrics>> =
+    LazyLock::new(|| NotoMetrics::parse(NOTO_SANS));
+
 fn char_advance_em(c: char) -> f64 {
-    match c {
-        ' ' => 0.26,
-        'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' => 0.28,
-        'j' | 't' | 'f' | 'r' | '(' | ')' | '[' | ']' | '{' | '}' | '/' | '\\' => 0.36,
-        '-' | '"' => 0.38,
-        's' | 'z' | 'c' | 'k' | 'v' | 'x' | 'y' => 0.50,
-        '0'..='9' => 0.57,
-        'm' | 'w' => 0.82,
-        'M' | 'W' => 0.88,
-        'A'..='Z' => 0.66,
-        'a'..='z' => 0.55,
-        c if c.is_ascii() => 0.56,
-        _ => 0.65,
+    if let Some(m) = NOTO_METRICS.as_ref() {
+        m.advance_em(c)
+    } else if c.is_ascii() {
+        0.56
+    } else {
+        0.65
     }
 }
 
@@ -481,12 +653,13 @@ fn primitive_size(bld: &mut Builder<'_>, n: &Node, room: Size, env: Env) -> Size
 }
 
 fn fills(n: &Node) -> bool {
-    n.mods
-        .iter()
-        .rev()
-        .map(|(m, _)| m.as_str())
-        .find(|m| !VISUAL_MODS.contains(m))
-        .is_some_and(|m| matches!(m, "align" | "position"))
+    has_position(n, n.mods.len())
+        || n.mods
+            .iter()
+            .rev()
+            .map(|(m, _)| m.as_str())
+            .find(|m| !VISUAL_MODS.contains(m))
+            .is_some_and(|m| matches!(m, "align" | "position"))
 }
 
 fn words(n: &Node) -> String {
@@ -522,11 +695,35 @@ impl Axis {
 fn stack(bld: &mut Builder<'_>, n: &Node, axis: Axis, room: Size, env: Env) -> (Vec<f64>, Size) {
     let kids = children(n);
     let spacing = num(n.prop("spacing")).unwrap_or(0.);
-    let sizes: Vec<Size> = kids
+    let mut sizes: Vec<Size> = kids
         .iter()
         .map(|c| measure(bld, c, c.mods.len(), axis.size(0., axis.across(room)), env))
         .collect();
     let gaps = spacing * kids.len().saturating_sub(1) as f64;
+    // In an HStack whose unwrapped text overflows `room.0`, re-measure the
+    // oversized text children within the remaining width so multi-word labels
+    // wrap instead of clipping off the right edge.
+    if axis == Axis::Across && room.0 > 0. {
+        let total: f64 = sizes.iter().map(|s| s.0).sum::<f64>() + gaps;
+        if total > room.0 {
+            let non_text: f64 = kids
+                .iter()
+                .zip(&sizes)
+                .filter(|(c, _)| c.kind != "Text")
+                .map(|(_, s)| s.0)
+                .sum::<f64>()
+                + gaps;
+            let text_count = kids.iter().filter(|c| c.kind == "Text").count();
+            if text_count > 0 {
+                let avail = ((room.0 - non_text).max(0.) / text_count as f64).max(1.);
+                for (c, s) in kids.iter().zip(&mut sizes) {
+                    if c.kind == "Text" && s.0 > avail {
+                        *s = measure(bld, c, c.mods.len(), (avail, room.1), env);
+                    }
+                }
+            }
+        }
+    }
     let fills = kids
         .iter()
         .zip(&sizes)
@@ -566,6 +763,7 @@ fn stack(bld: &mut Builder<'_>, n: &Node, axis: Axis, room: Size, env: Env) -> (
 pub(crate) struct Slot {
     pub(super) path: String,
     pub(super) rect: ui::Rect,
+    pub(super) measured: Size,
     pub(super) env: Env,
     pub(super) start: usize,
     pub(super) end: usize,
@@ -605,10 +803,12 @@ pub(super) fn place(n: &Node, k: usize, r: ui::Rect, env: Env, bld: &mut Builder
     let Some(path) = n.instance.as_ref().filter(|_| k == n.mods.len()) else {
         return place_layer(n, k, r, env, bld);
     };
+    let measured = measure(bld, n, n.mods.len(), (r.width, r.height), env);
     let (start, at) = (bld.ui.widgets.len(), bld.nui.len());
     bld.nui.push(Slot {
         path: path.clone(),
         rect: r,
+        measured,
         env,
         start,
         end: start,
@@ -632,6 +832,7 @@ pub(super) struct Spliced {
     pub(super) old_end: usize,
     pub(super) shift: isize,
     pub(super) z_changed: bool,
+    pub(super) size_changed: bool,
 }
 
 pub(super) fn splice(
@@ -655,10 +856,22 @@ pub(super) fn splice(
             old_end,
             shift: end as isize - old_end as isize,
             z_changed: true,
+            size_changed: false,
         });
     }
     let i = bld.nui.iter().position(|s| s.path == path)?;
     let old = bld.nui.get(i).cloned()?;
+    let new_measured = node.map_or((0., 0.), |n| {
+        measure(
+            bld,
+            n,
+            n.mods.len(),
+            (old.rect.width, old.rect.height),
+            old.env,
+        )
+    });
+    let size_changed = (new_measured.0 - old.measured.0).abs() > 0.5
+        || (new_measured.1 - old.measured.1).abs() > 0.5;
     let old_zs: Vec<i32> = bld
         .ui
         .widgets
@@ -737,6 +950,7 @@ pub(super) fn splice(
         old_end: old.end,
         shift: shift_signed,
         z_changed,
+        size_changed,
     })
 }
 
@@ -768,6 +982,7 @@ fn place_layer(n: &Node, k: usize, r: ui::Rect, env: Env, bld: &mut Builder<'_>)
             return;
         }
         "frame" => {
+            let positioned = has_position(n, k - 1);
             let own = or_room(measure(bld, n, k - 1, (r.width, r.height), inner_env), r);
             let [fw, fh] = flexible(args, (r.width, r.height), own, (r.width, r.height));
             let room = aligned(
@@ -776,13 +991,17 @@ fn place_layer(n: &Node, k: usize, r: ui::Rect, env: Env, bld: &mut Builder<'_>)
                     num(arg(args, "width")).unwrap_or(fw),
                     num(arg(args, "height")).unwrap_or(fh),
                 ),
-                (0.5, 0.5),
+                if positioned { (0.0, 0.0) } else { (0.5, 0.5) },
             );
-            aligned(
-                room,
-                size(bld, room),
-                alignment(text(arg(args, "alignment"))),
-            )
+            if positioned {
+                room
+            } else {
+                aligned(
+                    room,
+                    size(bld, room),
+                    alignment(text(arg(args, "alignment"))),
+                )
+            }
         }
         "padding" => {
             let [l, t, rr, b] = pads(args);
@@ -802,8 +1021,8 @@ fn place_layer(n: &Node, k: usize, r: ui::Rect, env: Env, bld: &mut Builder<'_>)
         "position" => {
             let (w, h) = size(bld, r);
             rect(
-                r.x + num(arg(args, "x")).unwrap_or(0.) - w / 2.,
-                r.y + num(arg(args, "y")).unwrap_or(0.) - h / 2.,
+                r.x + num(arg(args, "x")).unwrap_or(0.),
+                r.y + num(arg(args, "y")).unwrap_or(0.),
                 w,
                 h,
             )
@@ -845,16 +1064,44 @@ fn place_layer(n: &Node, k: usize, r: ui::Rect, env: Env, bld: &mut Builder<'_>)
             return;
         }
         "background" | "overlay" => {
+            let child = match args.first() {
+                Some(Prop::Node(b)) => Some(b.as_ref()),
+                Some(Prop::Table(_)) => match arg(args, "1").or_else(|| arg(args, "content")) {
+                    Some(Prop::Node(b)) => Some(b.as_ref()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let align = alignment(text(arg(args, "alignment")).or_else(|| text(args.get(1))));
             let other = |bld: &mut Builder<'_>| {
-                if let Some(Prop::Node(b)) = args.first() {
+                if let Some(b) = child {
+                    // Suspend outer slots' `open` flag while placing an overlay/background so
+                    // overlaid components (e.g. `ModulationControl` on a knob) do not steal
+                    // the host control's ranged drag rebind.
+                    let suspended: Vec<usize> = bld
+                        .nui
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, s)| s.open.then_some(i))
+                        .collect();
+                    for &i in &suspended {
+                        if let Some(s) = bld.nui.get_mut(i) {
+                            s.open = false;
+                        }
+                    }
                     let own = measure(bld, b, b.mods.len(), (r.width, r.height), env);
                     place(
                         b,
                         b.mods.len(),
-                        aligned(r, or_room(own, r), (0.5, 0.5)),
+                        aligned(r, or_room(own, r), align),
                         env,
                         bld,
                     );
+                    for &i in &suspended {
+                        if let Some(s) = bld.nui.get_mut(i) {
+                            s.open = true;
+                        }
+                    }
                 }
             };
             if m == "background" {
@@ -1883,5 +2130,105 @@ mod tests {
             assert_eq!(spliced.parent, Some(vp));
             assert_eq!(spliced.z, 1);
         }
+    }
+
+    #[test]
+    fn splice_flags_size_change_on_dynamic_growth_and_hstack_wraps_text() {
+        let picture = |_: &str| None;
+        let mut bld = Builder {
+            ui: ui::Interface::default(),
+            assets: std::collections::HashMap::new(),
+            styles: std::collections::HashMap::new(),
+            picture: &picture,
+            nui: Vec::new(),
+        };
+        let room = ui::Size {
+            width: 200.,
+            height: 200.,
+        };
+        let box_node = |h: f64| {
+            let mut n = node(
+                "Rectangle",
+                vec![(
+                    "frame",
+                    vec![Prop::Table(vec![
+                        ("width".into(), Prop::Number(100.)),
+                        ("height".into(), Prop::Number(h)),
+                    ])],
+                )],
+                Vec::new(),
+            );
+            n.instance = Some("child".into());
+            n
+        };
+        let sib = node(
+            "Rectangle",
+            vec![(
+                "frame",
+                vec![Prop::Table(vec![
+                    ("width".into(), Prop::Number(100.)),
+                    ("height".into(), Prop::Number(20.)),
+                ])],
+            )],
+            Vec::new(),
+        );
+        let root = node("VStack", Vec::new(), vec![box_node(20.), sib]);
+        lower(&root, room, &mut bld);
+        // Same-size splice keeps fast path (`size_changed == false`).
+        let same = splice(&mut bld, 0, room, "child", Some(&box_node(20.))).unwrap();
+        assert!(!same.size_changed);
+        // Grown child flags `size_changed == true` so Shown::apply_updates relayouts siblings.
+        let grown = splice(&mut bld, 0, room, "child", Some(&box_node(80.))).unwrap();
+        assert!(grown.size_changed);
+
+        // Long Text inside HStack wraps instead of overflowing room.width.
+        let mut bld2 = Builder {
+            ui: ui::Interface::default(),
+            assets: std::collections::HashMap::new(),
+            styles: std::collections::HashMap::new(),
+            picture: &picture,
+            nui: Vec::new(),
+        };
+        let mut long_text = node("Text", Vec::new(), Vec::new());
+        long_text.props = vec![(
+            "text".into(),
+            Prop::Text("One Two Three Four Five Six Seven Eight Nine Ten".into()),
+        )];
+        let icon = node(
+            "Rectangle",
+            vec![(
+                "frame",
+                vec![Prop::Table(vec![
+                    ("width".into(), Prop::Number(40.)),
+                    ("height".into(), Prop::Number(20.)),
+                ])],
+            )],
+            Vec::new(),
+        );
+        let row = node("HStack", Vec::new(), vec![icon, long_text]);
+        lower(
+            &row,
+            ui::Size {
+                width: 120.,
+                height: 100.,
+            },
+            &mut bld2,
+        );
+        let text_w = bld2
+            .ui
+            .widgets
+            .iter()
+            .find(|w| matches!(w.kind, ui::Kind::Label))
+            .expect("wrapped text widget");
+        assert!(
+            text_w.text.contains('\n'),
+            "long text in narrow HStack must wrap: {:?}",
+            text_w.text
+        );
+        assert!(
+            text_w.rect.x + text_w.rect.width <= 128.,
+            "wrapped text should stay near HStack room width: {:?}",
+            text_w.rect
+        );
     }
 }

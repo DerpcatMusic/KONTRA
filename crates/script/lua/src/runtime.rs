@@ -17,7 +17,7 @@ use kontra_vm::Text;
 pub const RUNTIME_RING_CAP: usize = 16_384;
 
 /// Maximum inline WAV cue/slice start offsets returned in one [`RuntimeReply`].
-pub const MAX_INLINE_SLICES: usize = 32;
+pub const MAX_INLINE_SLICES: usize = 128;
 
 /// Declares a compact `#[repr(u8)]` parameter enum with `const fn from_code`.
 macro_rules! code_enum {
@@ -45,14 +45,56 @@ macro_rules! code_enum {
 code_enum! {
     /// Oscillator parameter written via `Element:setParameter` at runtime.
     pub enum OscParamKind {
-        BaseNote, CoarseTune, FineTune, Pitch, Gain, Reverse, SampleStart, LoopStart, LoopEnd, Bypass,
+        BaseNote,
+        CoarseTune,
+        FineTune,
+        Pitch,
+        Gain,
+        Reverse,
+        SampleStart,
+        LoopStart,
+        LoopEnd,
+        Bypass,
+        LoopCrossfade,
+        NoteTracking,
+        StartOffset,
+        SampleEnd,
+        LoopMode,
+        Mute,
+        Pan,
     }
 }
 
 code_enum! {
     /// Keygroup parameter written via `Element:setParameter` at runtime.
     pub enum KeygroupParamKind {
-        LowKey, HighKey, LowVelocity, HighVelocity, Tune, CoarseTune, FineTune, Gain, Pan,
+        LowKey,
+        HighKey,
+        LowVelocity,
+        HighVelocity,
+        Tune,
+        CoarseTune,
+        FineTune,
+        Gain,
+        Pan,
+        Polyphony,
+        ExclusiveGroup,
+        TriggerRule,
+        Mute,
+        Bypass,
+        Mode,
+        Drive,
+        Morph,
+        Freq,
+        DelayTime,
+        Width,
+        DampingLow,
+        DampingHigh,
+        NormalizePower,
+        Gain11,
+        Gain12,
+        Gain21,
+        Gain22,
     }
 }
 
@@ -173,6 +215,7 @@ impl RuntimeReply {
 /// audio thread to the host control thread (`Rack`).
 pub struct RuntimeChannel {
     connected: AtomicBool,
+    sample_rate: AtomicU32,
     next_id: AtomicU32,
     requests: ArrayQueue<RuntimeRequest>,
     replies: ArrayQueue<RuntimeReply>,
@@ -182,6 +225,7 @@ impl std::fmt::Debug for RuntimeChannel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RuntimeChannel")
             .field("connected", &self.is_connected())
+            .field("sample_rate", &self.sample_rate())
             .finish()
     }
 }
@@ -192,10 +236,24 @@ impl RuntimeChannel {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             connected: AtomicBool::new(false),
+            sample_rate: AtomicU32::new(0),
             next_id: AtomicU32::new(1),
             requests: ArrayQueue::new(RUNTIME_RING_CAP),
             replies: ArrayQueue::new(RUNTIME_RING_CAP),
         })
+    }
+
+    /// Publishes the engine's live sample rate (Hz) so `getSamplingRate()` reads it dynamically.
+    pub fn set_sample_rate(&self, rate: u32) {
+        if rate > 0 {
+            self.sample_rate.store(rate, Ordering::Release);
+        }
+    }
+
+    /// Latest engine sample rate (Hz), or `0` if unset.
+    #[must_use]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate.load(Ordering::Acquire)
     }
 
     /// Marks the control-thread handler live (called after `Engine::new`
@@ -237,6 +295,10 @@ impl RuntimeChannel {
     }
 
     /// Pushes a completion reply from the control thread. Returns `false` if full.
+    ///
+    /// Note: `reply.sample_rate` is the decoded audio file's sample rate, NOT the
+    /// host engine's sample rate — it must never overwrite `self.sample_rate`, which
+    /// is published exclusively by [`Self::set_sample_rate`].
     #[must_use]
     pub fn push_reply(&self, reply: RuntimeReply) -> bool {
         self.replies.push(reply).is_ok()

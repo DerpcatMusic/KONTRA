@@ -12,7 +12,10 @@ use kontra_ui_model as ui;
 pub enum Library {
     Kontakt(Resources),
     Uvi(Box<kontra_format_uvi::Resources>),
-    Toontrack(PathBuf),
+    Toontrack {
+        dir: PathBuf,
+        extras: BTreeMap<String, PathBuf>,
+    },
 }
 
 impl Library {
@@ -22,21 +25,24 @@ impl Library {
         if kontra_format_uvi::is_uvi(path) {
             Self::Uvi(Box::new(kontra_format_uvi::Resources::open(path)))
         } else if kontra_format_toontrack::format::is_preset(path) {
-            let dir = kontra_format_toontrack::format::inspect_kit(
+            let (dir, extras) = kontra_format_toontrack::format::resolve_library_dirs(
                 path,
                 &kontra_format_toontrack::format::library_roots(),
-                &BTreeMap::new(),
             )
-            .map(|v| v.library_dir)
-            .unwrap_or_else(|_| {
-                path.parent()
+            .unwrap_or_else(|| {
+                let fallback = path
+                    .parent()
                     .and_then(Path::parent)
                     .unwrap_or(path)
-                    .to_path_buf()
+                    .to_path_buf();
+                (fallback, BTreeMap::new())
             });
-            Self::Toontrack(dir)
+            Self::Toontrack { dir, extras }
         } else if kontra_format_toontrack::library::is_library(path) {
-            Self::Toontrack(path.to_path_buf())
+            Self::Toontrack {
+                dir: path.to_path_buf(),
+                extras: BTreeMap::new(),
+            }
         } else {
             Self::Kontakt(Resources::open(path))
         }
@@ -47,7 +53,7 @@ impl Library {
         match self {
             Self::Kontakt(r) => r.read(path.strip_prefix("Resources/").unwrap_or(path)),
             Self::Uvi(r) => r.read(path),
-            Self::Toontrack(dir) => {
+            Self::Toontrack { dir, extras } => {
                 let rel = Path::new(path);
                 if rel.is_absolute()
                     || rel.components().any(|c| {
@@ -59,7 +65,13 @@ impl Library {
                 {
                     return None;
                 }
-                std::fs::read(dir.join(rel)).ok()
+                if let Some(rest) = path.strip_prefix("ext/")
+                    && let Some((lib_key, inner)) = rest.split_once('/')
+                    && let Some(edir) = extras.get(&lib_key.to_ascii_lowercase())
+                {
+                    return kontra_format_toontrack::layout::read_asset_bytes(edir, inner);
+                }
+                kontra_format_toontrack::layout::read_asset_bytes(dir, path)
             }
         }
     }
@@ -69,7 +81,7 @@ impl Library {
     // ponytail: reads the whole PNG for its 24-byte header; read a prefix
     // if tree builds show up in the load time.
     pub fn meta(&mut self, path: &str) -> Option<ui::ImageMeta> {
-        let stem = path.strip_suffix(".png").unwrap_or(path);
+        let stem = strip_image_ext(path);
         let txt = self.read(&format!("{stem}.txt"));
         let size = self.read(path).map(|png| size(&png));
         if txt.is_none() && size.is_none() {
@@ -93,8 +105,24 @@ impl Library {
     }
 }
 
-/// A picture's size, from its header: a PNG's or WebP's pixels, an SVG's
-/// points (`width`/`height`, else its `viewBox`).
+fn strip_image_ext(path: &str) -> &str {
+    const EXTS: [&str; 6] = [".png", ".tga", ".jpg", ".jpeg", ".webp", ".svg"];
+    for ext in EXTS {
+        if let Some(cut) = path.len().checked_sub(ext.len())
+            && cut > 0
+            && path
+                .get(cut..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(ext))
+            && let Some(stem) = path.get(..cut)
+        {
+            return stem;
+        }
+    }
+    path
+}
+
+/// A picture's size, from its header: a PNG's, WebP's, JPEG's, or TGA's pixels,
+/// or an SVG's points (`width`/`height`, else its `viewBox`).
 fn size(bytes: &[u8]) -> Option<(f64, f64)> {
     let at = |at: usize, n: usize| {
         Some(
@@ -105,7 +133,9 @@ fn size(bytes: &[u8]) -> Option<(f64, f64)> {
                 .fold(0, |v, b| v << 8 | u32::from(*b)),
         )
     };
-    if bytes.get(..8)? == b"\x89PNG\r\n\x1a\n" && bytes.get(12..16)? == b"IHDR" {
+    if bytes.get(..8) == Some(b"\x89PNG\r\n\x1a\n".as_slice())
+        && bytes.get(12..16) == Some(b"IHDR".as_slice())
+    {
         let be = |at: usize| {
             Some(f64::from(u32::from_be_bytes(
                 bytes.get(at..at + 4)?.try_into().ok()?,
@@ -113,7 +143,7 @@ fn size(bytes: &[u8]) -> Option<(f64, f64)> {
         };
         return Some((be(16)?, be(20)?));
     }
-    if bytes.get(..4)? == b"RIFF" && bytes.get(8..12)? == b"WEBP" {
+    if bytes.get(..4) == Some(b"RIFF".as_slice()) && bytes.get(8..12) == Some(b"WEBP".as_slice()) {
         let (w, h) = match bytes.get(12..16)? {
             b"VP8X" => (at(24, 3)? + 1, at(27, 3)? + 1),
             b"VP8L" => {
@@ -124,25 +154,136 @@ fn size(bytes: &[u8]) -> Option<(f64, f64)> {
         };
         return Some((f64::from(w), f64::from(h)));
     }
-    svg_size(std::str::from_utf8(bytes.get(..bytes.len().min(1024))?).ok()?)
+    if bytes.get(..2) == Some(&[0xFF, 0xD8])
+        && let Some(jpeg) = jpeg_size(bytes)
+    {
+        return Some(jpeg);
+    }
+    if let Some(svg) = std::str::from_utf8(bytes.get(..bytes.len().min(16_384))?)
+        .ok()
+        .and_then(svg_size)
+    {
+        return Some(svg);
+    }
+    // Targa (.tga) 18-byte header: color_map_type <= 1, image_type in {1,2,3,9,10,11}, bpp in {8,16,24,32}.
+    if let Some(hdr) = bytes.get(..18).and_then(|s| <[u8; 18]>::try_from(s).ok())
+        && hdr[1] <= 1
+        && matches!(hdr[2], 1 | 2 | 3 | 9 | 10 | 11)
+        && matches!(hdr[16], 8 | 16 | 24 | 32)
+    {
+        let w = u16::from_le_bytes([hdr[12], hdr[13]]);
+        let h = u16::from_le_bytes([hdr[14], hdr[15]]);
+        if w > 0 && h > 0 {
+            return Some((f64::from(w), f64::from(h)));
+        }
+    }
+    None
+}
+
+/// Reads `(width, height)` from a JPEG's first `SOF0..=SOF15` marker segment.
+fn jpeg_size(bytes: &[u8]) -> Option<(f64, f64)> {
+    let mut i = 2usize;
+    while i + 1 < bytes.len() {
+        while bytes.get(i).is_some_and(|&b| b != 0xFF) {
+            i += 1;
+        }
+        while bytes.get(i) == Some(&0xFF) {
+            i += 1;
+        }
+        let marker = *bytes.get(i)?;
+        i += 1;
+        // Standalone markers with no payload length.
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        // EOI or SOS (scan data follows; SOF always precedes SOS).
+        if marker == 0xD9 || marker == 0xDA {
+            return None;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([*bytes.get(i)?, *bytes.get(i + 1)?]));
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            return None;
+        }
+        let is_sof = (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
+        if is_sof && seg_len >= 7 {
+            let h = u16::from_be_bytes([*bytes.get(i + 3)?, *bytes.get(i + 4)?]);
+            let w = u16::from_be_bytes([*bytes.get(i + 5)?, *bytes.get(i + 6)?]);
+            if w > 0 && h > 0 {
+                return Some((f64::from(w), f64::from(h)));
+            }
+            return None;
+        }
+        i += seg_len;
+    }
+    None
 }
 
 fn svg_size(text: &str) -> Option<(f64, f64)> {
-    let tag = text.get(text.find("<svg")?..)?;
-    let tag = tag.get(..tag.find('>')?)?;
-    let attr = |name: &str| {
-        let v = tag.split(&format!(" {name}=\"")).nth(1)?;
-        v.get(..v.find('"')?)
+    let lower = text.to_ascii_lowercase();
+    let mut search = 0usize;
+    let start = loop {
+        let rel = lower.get(search..)?.find("<svg")?;
+        let at = search + rel;
+        let next = lower.as_bytes().get(at + 4).copied();
+        if matches!(next, Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/')) {
+            break at;
+        }
+        search = at + 4;
     };
-    let px = |v: &str| v.trim_end_matches("px").parse::<f64>().ok();
+    let tag_end = text.get(start..)?.find('>')?;
+    let tag = text.get(start..start + tag_end)?;
+    let attr = |name: &str| -> Option<&str> {
+        let bytes = tag.as_bytes();
+        let needle = name.as_bytes();
+        let mut idx = 1usize;
+        while idx + needle.len() < bytes.len() {
+            if bytes.get(idx - 1).is_some_and(u8::is_ascii_whitespace)
+                && bytes
+                    .get(idx..idx + needle.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(needle))
+            {
+                let mut j = idx + needle.len();
+                while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'=') {
+                    j += 1;
+                    while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
+                        j += 1;
+                    }
+                    let quote = *bytes.get(j)?;
+                    if quote == b'"' || quote == b'\'' {
+                        let val_start = j + 1;
+                        let val_rest = tag.get(val_start..)?;
+                        let end = val_rest.find(quote as char)?;
+                        return val_rest.get(..end);
+                    }
+                }
+            }
+            idx += 1;
+        }
+        None
+    };
+    let px = |v: &str| {
+        let trimmed = v.trim();
+        let num = trimmed
+            .strip_suffix("px")
+            .or_else(|| trimmed.strip_suffix("PX"))
+            .unwrap_or(trimmed)
+            .trim();
+        let n = num.parse::<f64>().ok()?;
+        (n.is_finite() && n > 0.0).then_some(n)
+    };
     if let (Some(w), Some(h)) = (attr("width").and_then(px), attr("height").and_then(px)) {
         return Some((w, h));
     }
     let view: Vec<f64> = attr("viewBox")?
-        .split_whitespace()
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
         .filter_map(|n| n.parse().ok())
         .collect();
-    Some((*view.get(2)?, *view.get(3)?))
+    let (w, h) = (*view.get(2)?, *view.get(3)?);
+    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h))
 }
 
 /// The sidecar's keys, in the order Kontakt writes them.
@@ -316,5 +457,90 @@ mod tests {
         );
         assert_eq!((m.frames, m.margins.right), (100, 0));
         assert_eq!(super::number("025"), 25, "a padded count keeps its value");
+    }
+
+    #[test]
+    fn size_parses_jpeg_sof0_and_sof2_headers() {
+        // Minimal JPEG: SOI + APP0 (16 bytes) + SOF0 (640x480) + EOI.
+        let mut sof0 = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x06, 0, 0, 0, 0];
+        sof0.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 8, 0x01, 0xE0, 0x02, 0x80, 3, 1, 1, 0,
+        ]);
+        sof0.extend_from_slice(&[0xFF, 0xD9]);
+        assert_eq!(super::size(&sof0), Some((640.0, 480.0)));
+
+        // Progressive JPEG (SOF2) with padding 0xFF bytes and restart marker before SOF2 (1024x512).
+        let mut sof2 = vec![0xFF, 0xD8, 0xFF, 0xFF, 0xD0, 0xFF, 0xC2, 0x00, 0x0B, 8];
+        sof2.extend_from_slice(&512u16.to_be_bytes());
+        sof2.extend_from_slice(&1024u16.to_be_bytes());
+        sof2.extend_from_slice(&[3, 1, 1, 0, 0xFF, 0xD9]);
+        assert_eq!(super::size(&sof2), Some((1024.0, 512.0)));
+    }
+
+    #[test]
+    fn size_parses_tga_headers_and_robust_svg_variants() {
+        // 16-bit and 32-bit TGA headers (types 2, 10, 1).
+        for (img_type, bpp, w, h) in [
+            (2u8, 32u8, 128u16, 64u16),
+            (10, 16, 300, 150),
+            (1, 8, 32, 48),
+        ] {
+            let mut tga = [0u8; 18];
+            tga[1] = u8::from(img_type == 1);
+            tga[2] = img_type;
+            tga[12..14].copy_from_slice(&w.to_le_bytes());
+            tga[14..16].copy_from_slice(&h.to_le_bytes());
+            tga[16] = bpp;
+            assert_eq!(super::size(&tga), Some((f64::from(w), f64::from(h))));
+        }
+
+        // SVG with >1 KiB XML comment prolog, single quotes, newlines, percentage width, comma viewBox.
+        let comment = "x".repeat(1400);
+        let svg = format!(
+            "<?xml version='1.0'?><!-- {comment} -->\n<svg\n  width='100%'\n  height = '100%'\n  viewBox='0, 0, 240, 96'>\n</svg>"
+        );
+        assert_eq!(super::size(svg.as_bytes()), Some((240.0, 96.0)));
+
+        // SVG with explicit px dimensions and single quotes.
+        let svg_px = "<svg width='88px' height='44px'></svg>";
+        assert_eq!(super::size(svg_px.as_bytes()), Some((88.0, 44.0)));
+    }
+
+    #[test]
+    fn toontrack_library_reads_packed_ttfs_and_cross_library_ext_assets() {
+        let dir = std::env::temp_dir().join(format!("kontra-pic-ttfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let main_lib = dir.join("SL-MAIN");
+        let ext_lib = dir.join("SL-EXT");
+        std::fs::create_dir_all(main_lib.join("Sounds")).unwrap();
+        std::fs::create_dir_all(ext_lib.join("Sounds")).unwrap();
+        std::fs::write(main_lib.join("Name"), "\"Main\" SL-MAIN\n").unwrap();
+        std::fs::write(ext_lib.join("Name"), "\"Ext\" SL-EXT\n").unwrap();
+        std::fs::write(main_lib.join("Sounds/soundb0.obw"), b"").unwrap();
+        std::fs::write(ext_lib.join("Sounds/soundb0.obw"), b"").unwrap();
+
+        let main_png = b"\x89PNG\r\n\x1a\nMAIN";
+        let ext_png = b"\x89PNG\r\n\x1a\nEXT!";
+        let main_ttfs = kontra_format_toontrack::ttfs::write(&[("Background.png", main_png)]);
+        let ext_ttfs = kontra_format_toontrack::ttfs::write(&[("Snare/Ext.png", ext_png)]);
+        std::fs::write(main_lib.join("GraphicsV3"), main_ttfs).unwrap();
+        std::fs::write(ext_lib.join("GraphicsV2"), ext_ttfs).unwrap();
+
+        let mut lib = super::Library::Toontrack {
+            dir: main_lib,
+            extras: std::collections::BTreeMap::from([("sl-ext".to_owned(), ext_lib)]),
+        };
+        assert_eq!(
+            lib.read("GraphicsV3/Background.png").as_deref(),
+            Some(main_png.as_slice())
+        );
+        assert_eq!(
+            lib.read("ext/sl-ext/GraphicsV2/Snare/Ext.png").as_deref(),
+            Some(ext_png.as_slice())
+        );
+        // Path traversal is always rejected.
+        assert_eq!(lib.read("../Name"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

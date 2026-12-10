@@ -312,8 +312,16 @@ fn fifty_swaps_hold_no_more_than_two() {
     }
     // Process RSS is not checked: other tests in this binary allocate in parallel, so it
     // measured their noise (a release gate failed on 4.7 MiB "growth").
-    assert_eq!(at[49], at[1], "sample pages held: {at:?}");
-    assert!(at[49] > 0);
+    // Likewise, `kontra_prepare`'s `HEADS_KEPT=2` cache is process-global, so parallel
+    // tests can evict `x.sfz` during early swaps (`at[1]` = 1 instrument instead of 2);
+    // verify all 50 swaps stay bounded within `[one, 2 * one]`.
+    let one = at[0];
+    assert!(one > 0);
+    assert!(
+        at.iter().all(|&b| b >= one && b <= one * 2),
+        "sample pages held exceeded 2 instruments ({one}..={}): {at:?}",
+        one * 2
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -632,6 +640,8 @@ fn loading_response(wav: &[u8], name: &str) -> (Rack, RackAudio) {
         size: [1.0, 1.0],
         length: 1.0,
         window_whole: false,
+        rate_divisor: 1.0,
+        er_lr_boundary: None,
     };
     plan.impulse_laws = vec![("room".into(), law)];
     let sample = ir::Sample {
@@ -933,6 +943,7 @@ fn a_lua_state_restored_after_a_wait_saves_as_restored() {
             links: Vec::new(),
             container: None,
             player: false,
+            midi_channel: None,
         }],
         ..ir::Instrument::DEFAULT
     };
@@ -977,6 +988,7 @@ fn a_big_persistent_array_is_captured_over_blocks_and_saves_what_changed() {
             links: Vec::new(),
             container: None,
             player: false,
+            midi_channel: None,
         }],
         ..ir::Instrument::DEFAULT
     };
@@ -1048,6 +1060,7 @@ fn snapshot_of(kind: u8, saved: &[&str]) -> kontra_engine::ir::Instrument {
             links: Vec::new(),
             container: None,
             player: false,
+            midi_channel: None,
         }],
         ..ir::Instrument::DEFAULT
     }
@@ -1350,6 +1363,7 @@ fn an_array_saved_by_path_loads_back_and_a_file_of_another_array_does_not() {
             links: Vec::new(),
             container: None,
             player: false,
+            midi_channel: None,
         }],
         ..ir::Instrument::DEFAULT
     };
@@ -1474,6 +1488,7 @@ fn scripted(
             links: Vec::new(),
             container: None,
             player: false,
+            midi_channel: None,
         }],
         ..ir::Instrument::DEFAULT
     }
@@ -1620,6 +1635,7 @@ fn a_rack_without_a_save_folder_writes_nothing() {
             links: Vec::new(),
             container: None,
             player: false,
+            midi_channel: None,
         }],
         ..ir::Instrument::DEFAULT
     };
@@ -1661,6 +1677,7 @@ fn an_array_loaded_in_init_saves_one_ended_line_per_value() {
             links: Vec::new(),
             container: None,
             player: false,
+            midi_channel: None,
         }],
         ..ir::Instrument::DEFAULT
     };
@@ -2178,6 +2195,7 @@ fn unpurged_plays(when: Unpurged) {
         links: Vec::new(),
         container: None,
         player: false,
+        midi_channel: None,
     }];
     let (mut rack, mut audio) = rack();
     rack.load_ir(0, instrument, Some(sfz)).unwrap();
@@ -2268,6 +2286,7 @@ fn batched_unpurges_load_multiple_groups_without_notice_spam() {
         links: Vec::new(),
         container: None,
         player: false,
+        midi_channel: None,
     }];
     let (mut rack, mut audio) = rack();
     rack.load_ir(0, instrument, Some(sfz)).unwrap();
@@ -2375,6 +2394,7 @@ fn recall_keep_fades_out_active_audio_without_step_click() {
         links: Vec::new(),
         container: None,
         player: false,
+        midi_channel: None,
     }];
 
     let (mut rack, mut audio) = rack();
@@ -2462,6 +2482,7 @@ fn an_install_during_a_recall_fade_carries_on_from_the_faded_level() {
         links: Vec::new(),
         container: None,
         player: false,
+        midi_channel: None,
     }];
 
     let (mut rack, mut audio) = rack();

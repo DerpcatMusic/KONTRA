@@ -21,11 +21,13 @@ const END: u8 = 65;
 
 /// Units KONTRA does not match yet; a fixed one must leave this list.
 const KNOWN_MISMATCHES: &[&str] = &[
-    // Kontakt rejects `load_performance_view("none")` at compile time: the view
-    // must be in the instrument's resource container, which the compiler is
-    // not given.
+    // Kontakt rejects `load_performance_view("none")` and `load_komplete_ui("none")`
+    // at compile time: the view must be in the instrument's resource container,
+    // which the standalone compiler is not given.
     "place_load_performance_view_init",
     "place_load_performance_view_note",
+    "place_load_komplete_ui_init",
+    "place_load_komplete_ui_note",
 ];
 
 #[derive(Debug, PartialEq)]

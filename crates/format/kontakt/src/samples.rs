@@ -1,9 +1,12 @@
-//! Where a preset's sample names live. Lookups
-//! never leave the library root: a sample outside it does not resolve.
+//! Where a preset's sample names live. Relative lookups stay inside the
+//! library root (or explicitly registered secondary library roots), while
+//! out-of-library `.nki` presets can resolve verified absolute audio/archive
+//! paths without `..` traversal.
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use kontra_format::io::ReadAt;
 use kontra_format::paths::{
@@ -15,6 +18,29 @@ use kontra_ir as ir;
 use ni_file::nkr::Archive;
 
 const ARCHIVE_EXTS: &[&str] = &["nkx", "nkr"];
+const AUDIO_EXTS: &[&str] = &["wav", "ncw", "aif", "aiff", "flac", "ogg"];
+
+static SEARCH_ROOTS: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
+
+/// Registers secondary library roots searched when a sample or IR is not
+/// found inside the instrument's own library (e.g. cross-library IRs or
+/// user-saved `.nki` presets stored outside a library folder).
+pub fn set_search_roots(roots: &[PathBuf]) {
+    let mut guard = SEARCH_ROOTS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.clear();
+    guard.extend(roots.iter().cloned());
+}
+
+/// Returns the currently registered secondary library search roots.
+#[must_use]
+pub fn search_roots() -> Vec<PathBuf> {
+    SEARCH_ROOTS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
 
 /// A sample's bytes: a whole file, or a member of a monolith or archive.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +54,9 @@ pub(crate) struct Location {
 
 pub(crate) struct Resolver {
     root: PathBuf,
+    /// Canonicalized secondary library roots (from [`search_roots`]) for
+    /// cross-library samples/IRs and out-of-library user `.nki` presets.
+    extra_roots: Vec<PathBuf>,
     /// The instrument's folder and each folder above it inside the root.
     bases: Vec<PathBuf>,
     /// Lower-case member path to its bytes, when the instrument is a monolith.
@@ -38,6 +67,8 @@ pub(crate) struct Resolver {
     dir_cache: DirCache,
     /// Lower-case basename to files under `root`, built on the first miss.
     loose: Option<HashMap<String, Vec<PathBuf>>>,
+    /// Lower-case basename to files under `extra_roots`, built lazily on miss.
+    extra_loose: Option<HashMap<String, Vec<PathBuf>>>,
     /// Streams by archive folder; moved archives can belong to another library.
     keys: HashMap<PathBuf, std::sync::Arc<[u8]>>,
     /// Each name resolved once: a large table names the same file many times.
@@ -123,13 +154,20 @@ impl Resolver {
                 );
             }
         }
+        let extra_roots: Vec<PathBuf> = search_roots()
+            .into_iter()
+            .filter_map(|r| r.canonicalize().ok())
+            .filter(|r| r.is_dir() && r != &root)
+            .collect();
         Ok(Self {
             root,
+            extra_roots,
             bases,
             monolith: members,
             archives: HashMap::new(),
             dir_cache: DirCache::new(),
             loose: None,
+            extra_loose: None,
             keys: HashMap::new(),
             resolved: HashMap::new(),
             #[cfg(test)]
@@ -141,11 +179,14 @@ impl Resolver {
         })
     }
 
-    /// Whether `file`, symlinks followed, is still under the (canonical) root.
+    /// Whether `file`, symlinks followed, is still under the (canonical) root
+    /// or one of the registered secondary library roots.
     fn inside(&self, file: &Path) -> bool {
         #[cfg(test)]
         self.inside_checks.set(self.inside_checks.get() + 1);
-        file.canonicalize().is_ok_and(|f| f.starts_with(&self.root))
+        file.canonicalize().is_ok_and(|f| {
+            f.starts_with(&self.root) || self.extra_roots.iter().any(|r| f.starts_with(r))
+        })
     }
 
     /// An archive already opened was checked when it was.
@@ -233,10 +274,168 @@ impl Resolver {
         {
             return self.archive_entry(&archive, member);
         }
-        match self.by_name(&normalized)? {
-            Some(file) if self.inside(&file) => Ok(Some(whole(file))),
-            _ => Ok(None),
+        if let Some(file) = self.by_name(&normalized)?
+            && self.inside(&file)
+        {
+            return Ok(Some(whole(file)));
         }
+
+        // Cross-library / registered secondary roots (bounded to each root).
+        if let Some(found) = self.find_in_extra_roots(&normalized, &rels)? {
+            return Ok(Some(found));
+        }
+
+        // Out-of-library `.nki` referencing a verified absolute audio or
+        // archive path on disk (no `..` traversal permitted).
+        self.try_absolute(&normalized)
+    }
+
+    /// Resolves an explicit absolute path on disk for out-of-library `.nki`
+    /// presets (e.g. a user-saved patch pointing at samples in another folder).
+    /// Rejects any `..` traversal component and restricts loose files to known
+    /// audio formats.
+    fn try_absolute(&mut self, normalized: &str) -> Result<Option<Location>, String> {
+        let path = Path::new(normalized);
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Ok(None);
+        }
+        if let Some((archive, member)) =
+            split_container_path(path, ARCHIVE_EXTS, |p| self.archives.contains_key(p))
+            && let Ok(canon) = archive.canonicalize()
+            && canon.is_file()
+            && let Some(found) = self.archive_entry(&canon, &member)?
+        {
+            return Ok(Some(found));
+        }
+        if let Some((prefix, member)) = split_container_reference(normalized, ARCHIVE_EXTS) {
+            let prefix_path = Path::new(prefix);
+            if prefix_path.is_file()
+                && let Ok(canon) = prefix_path.canonicalize()
+                && let Some(found) = self.archive_entry(&canon, member)?
+            {
+                return Ok(Some(found));
+            }
+        }
+        if path.is_file()
+            && path
+                .extension()
+                .is_some_and(|e| AUDIO_EXTS.iter().any(|ext| e.eq_ignore_ascii_case(ext)))
+            && let Ok(canon) = path.canonicalize()
+            && canon.is_file()
+        {
+            return Ok(Some(whole(canon)));
+        }
+        Ok(None)
+    }
+
+    /// Searches explicitly registered secondary library roots (`extra_roots`)
+    /// with the same strict per-root canonical confinement as `self.root`.
+    fn find_in_extra_roots(
+        &mut self,
+        normalized: &str,
+        rels: &[String],
+    ) -> Result<Option<Location>, String> {
+        if self.extra_roots.is_empty() {
+            return Ok(None);
+        }
+        for i in 0..self.extra_roots.len() {
+            let Some(extra) = self.extra_roots.get(i).cloned() else {
+                break;
+            };
+            for rel in rels {
+                let candidate = lexical_clean(&extra.join(rel));
+                if !candidate.starts_with(&extra) {
+                    continue;
+                }
+                if let Some((archive, member)) =
+                    split_container_path(&candidate, ARCHIVE_EXTS, |p| {
+                        self.archives.contains_key(p)
+                    })
+                    .or_else(|| {
+                        resolve_container_path(
+                            &extra,
+                            &extra,
+                            rel,
+                            ARCHIVE_EXTS,
+                            Some(&mut self.dir_cache),
+                        )
+                    })
+                {
+                    if archive.canonicalize().is_ok_and(|c| c.starts_with(&extra))
+                        && let Some(found) = self.archive_entry(&archive, &member)?
+                    {
+                        return Ok(Some(found));
+                    }
+                } else if candidate.is_file()
+                    && candidate
+                        .canonicalize()
+                        .is_ok_and(|c| c.starts_with(&extra))
+                {
+                    return Ok(Some(whole(candidate)));
+                } else if let Some(resolved) =
+                    resolve_case_insensitive_bounded(&extra, &extra, rel, Some(&mut self.dir_cache))
+                    && resolved.is_file()
+                    && resolved.canonicalize().is_ok_and(|c| c.starts_with(&extra))
+                {
+                    return Ok(Some(whole(resolved)));
+                }
+            }
+        }
+        if let Some((prefix, member)) = split_container_reference(normalized, ARCHIVE_EXTS)
+            && let Some(archive) = self.by_name_in_extra(prefix)?
+            && self.can_open_archive(&archive)
+        {
+            return self.archive_entry(&archive, member);
+        }
+        if let Some(file) = self.by_name_in_extra(normalized)?
+            && self.inside(&file)
+        {
+            return Ok(Some(whole(file)));
+        }
+        Ok(None)
+    }
+
+    fn by_name_in_extra(&mut self, name: &str) -> Result<Option<PathBuf>, String> {
+        let base = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+        let extra_roots = &self.extra_roots;
+        let loose = self.extra_loose.get_or_insert_with(|| {
+            let mut index = HashMap::<String, Vec<PathBuf>>::new();
+            for root in extra_roots {
+                walk(root, &mut |file| {
+                    let key = file
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_ascii_lowercase());
+                    index.entry(key.unwrap_or_default()).or_default().push(file);
+                });
+            }
+            index
+        });
+        let Some(matches) = loose.get(&base) else {
+            return Ok(None);
+        };
+        if let [only] = matches.as_slice() {
+            return Ok(Some(only.clone()));
+        }
+        let parts: Vec<_> = name
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".." && *s != ".")
+            .collect();
+        for n in (2..=parts.len()).rev() {
+            let Some(suffix) = parts.get(parts.len() - n..) else {
+                continue;
+            };
+            let mut found = matches
+                .iter()
+                .filter(|p| suffix_match_components(p, suffix));
+            if let (Some(only), None) = (found.next(), found.next()) {
+                return Ok(Some(only.clone()));
+            }
+        }
+        Ok(None)
     }
 
     /// Checks whether `candidate` remaps via `kontra_format::moved_with_case`
@@ -358,7 +557,7 @@ impl Resolver {
         let (Ok(path), Ok(file)) = (path.canonicalize(), file.try_clone()) else {
             return;
         };
-        if !path.starts_with(&self.root) {
+        if !path.starts_with(&self.root) && !self.extra_roots.iter().any(|r| path.starts_with(r)) {
             return;
         }
         self.archives
@@ -990,6 +1189,121 @@ mod tests {
         }
 
         kontra_format::set_moved(&[]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn out_of_library_nki_resolves_verified_absolute_sample_and_blocks_traversal() {
+        let base =
+            std::env::temp_dir().join(format!("kontra-samples-outoflib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let user_dir = base.join("UserPatches");
+        let lib_a = base.join("LibA");
+        let secret_dir = base.join("Secret");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(lib_a.join("Samples")).unwrap();
+        std::fs::create_dir_all(&secret_dir).unwrap();
+
+        let inst = user_dir.join("MyPatch.nki");
+        std::fs::write(&inst, b"").unwrap();
+        let wav = lib_a.join("Samples/Piano.wav");
+        std::fs::write(&wav, b"riff").unwrap();
+        let nkx = lib_a.join("Samples/pack.nkx");
+        std::fs::write(&nkx, archive(2)).unwrap();
+        let non_audio = lib_a.join("Samples/notes.txt");
+        std::fs::write(&non_audio, b"secret").unwrap();
+        let secret_wav = secret_dir.join("evil.wav");
+        std::fs::write(&secret_wav, b"evil").unwrap();
+
+        let mut resolver = Resolver::new(&inst, None).unwrap();
+
+        // Out-of-library `.nki` resolves verified absolute audio file.
+        let found = resolver
+            .resolve(&wav.to_string_lossy())
+            .unwrap()
+            .expect("absolute wav must resolve");
+        assert_eq!(found.file, wav.canonicalize().unwrap());
+
+        // Out-of-library `.nki` resolves verified absolute archive member.
+        let member_path = format!("{}/0.ncw", nkx.display());
+        let found_member = resolver
+            .resolve(&member_path)
+            .unwrap()
+            .expect("absolute nkx member must resolve");
+        assert_eq!(found_member.file, nkx.canonicalize().unwrap());
+        assert_eq!(found_member.size, Some(4));
+
+        // Non-audio absolute files are rejected.
+        assert_eq!(
+            resolver.resolve(&non_audio.to_string_lossy()).unwrap(),
+            None
+        );
+
+        // Absolute paths containing `..` traversal are rejected.
+        let traversal = format!("{}/Samples/../../Secret/evil.wav", lib_a.display());
+        assert_eq!(resolver.resolve(&traversal).unwrap(), None);
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn cross_library_search_roots_resolve_samples_and_ir_subfolders() {
+        let _moved = MOVED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let base =
+            std::env::temp_dir().join(format!("kontra-samples-crosslib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib_a = base.join("LibA");
+        let lib_b = base.join("LibB");
+        let outside = base.join("Outside");
+        std::fs::create_dir_all(lib_a.join("Instruments")).unwrap();
+        std::fs::create_dir_all(lib_b.join("Resources/ir_samples/Halls")).unwrap();
+        std::fs::create_dir_all(lib_b.join("Samples")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let inst = lib_a.join("Instruments/Patch.nki");
+        std::fs::write(&inst, b"").unwrap();
+        let ir = lib_b.join("Resources/ir_samples/Halls/Large.wav");
+        std::fs::write(&ir, b"riff").unwrap();
+        let shared_nkx = lib_b.join("Samples/Shared.nkx");
+        std::fs::write(&shared_nkx, archive(1)).unwrap();
+        let secret = outside.join("secret.wav");
+        std::fs::write(&secret, b"secret").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret, lib_b.join("Samples/escape.wav")).unwrap();
+        }
+
+        set_search_roots(std::slice::from_ref(&lib_b));
+        let mut resolver = Resolver::new(&inst, None).unwrap();
+
+        let found_ir = resolver
+            .resolve("Resources/ir_samples/Halls/Large.wav")
+            .unwrap()
+            .expect("cross-library IR subfolder must resolve");
+        assert_eq!(
+            found_ir.file.canonicalize().unwrap(),
+            ir.canonicalize().unwrap()
+        );
+
+        let found_nkx = resolver
+            .resolve("Samples/Shared.nkx/0.ncw")
+            .unwrap()
+            .expect("cross-library nkx must resolve");
+        assert_eq!(
+            found_nkx.file.canonicalize().unwrap(),
+            shared_nkx.canonicalize().unwrap()
+        );
+        assert_eq!(found_nkx.size, Some(4));
+
+        // Symlink inside secondary search root escaping outside is rejected.
+        #[cfg(unix)]
+        {
+            assert_eq!(resolver.resolve("Samples/escape.wav").unwrap(), None);
+        }
+
+        set_search_roots(&[]);
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

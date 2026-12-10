@@ -33,6 +33,7 @@ pub(crate) struct Impulses<'a> {
     /// The library's resource containers, opened on the first miss.
     resources: Option<Resources>,
     path: &'a Path,
+    preferred: Option<String>,
     pub(crate) out: Vec<ir::Impulse>,
     /// The responses' files, appended to the instrument's samples.
     pub(crate) samples: Vec<ir::Sample>,
@@ -48,6 +49,7 @@ impl<'a> Impulses<'a> {
         resolver: &'a mut Resolver,
         path: &'a Path,
         resources: Option<Resources>,
+        preferred: Option<String>,
     ) -> Self {
         for (path, file, index) in resources.iter().flat_map(Resources::opened) {
             resolver.adopt(path, file, index);
@@ -57,6 +59,7 @@ impl<'a> Impulses<'a> {
             resolver,
             resources,
             path,
+            preferred,
             out: Vec::new(),
             samples: Vec::new(),
             snapshot: false,
@@ -101,7 +104,8 @@ impl<'a> Impulses<'a> {
         // the response cannot hold, so the full-rate convolution here is the
         // same signal. Every corpus use (366 instruments) is that one.
         let auto_kept = float(0).is_some_and(|d| d < 0.0) && flag(12);
-        if let Some(d) = float(0).filter(|d| (*d > 1.0 || *d < 0.0) && !auto_kept) {
+        let rate_divisor = float(0).filter(|&d| d > 1.0).unwrap_or(1.0);
+        if let Some(d) = float(0).filter(|d| *d < 0.0 && !auto_kept) {
             let what = format!("{at}: 1/{d}, preserve length {}", flag(12));
             notes.add(ir::Impact::Audible, "impulse response S.Rate", what);
         }
@@ -167,6 +171,8 @@ impl<'a> Impulses<'a> {
             size: [size(3), size(6)],
             length: 1.0,
             window_whole: false,
+            rate_divisor,
+            er_lr_boundary: None,
         });
         u16::try_from(self.out.len() - 1).ok()
     }
@@ -234,24 +240,38 @@ impl<'a> Impulses<'a> {
     /// The library's containers, opened on first use with the archives the
     /// resolver already has open.
     fn resources(&mut self) -> &mut Resources {
-        let (path, resolver) = (self.path, &*self.resolver);
-        self.resources
-            .get_or_insert_with(|| Resources::open_sharing(path, &mut |p| resolver.opened(p)))
+        let (path, preferred, resolver) = (self.path, self.preferred.as_deref(), &*self.resolver);
+        self.resources.get_or_insert_with(|| {
+            Resources::open_sharing_preferring(path, preferred, &mut |p| resolver.opened(p))
+        })
     }
 
-    /// The responses in the library's `ir_samples` folder, which a script's
-    /// `load_ir_sample` names, as (lowercase name without extension, index
-    /// into [`Self::samples`]). Only located, not read.
+    /// The responses in the library's `ir_samples` folder (including
+    /// subfolders), which a script's `load_ir_sample` names, as (lowercase
+    /// path/stem without extension, index into [`Self::samples`]). Only
+    /// located, not read.
     pub(crate) fn library(&mut self) -> Vec<(String, usize)> {
-        let names = self.resources().listed("ir_samples");
-        names
-            .into_iter()
-            .filter_map(|n| {
-                let stem = n.rsplit_once('.').map_or(n.as_str(), |(stem, _)| stem);
-                let stem = stem.to_lowercase();
-                Some((stem, self.sample(format!("Resources/ir_samples/{n}")).ok()?))
-            })
-            .collect()
+        let names = self.resources().under("ir_samples");
+        let mut out: Vec<(String, usize)> = Vec::new();
+        for n in names {
+            let Ok(idx) = self.sample(format!("Resources/ir_samples/{n}")) else {
+                continue;
+            };
+            let rel = n
+                .rsplit_once('.')
+                .map_or(n.as_str(), |(stem, _)| stem)
+                .to_lowercase();
+            if !out.iter().any(|(k, _)| k == &rel) {
+                out.push((rel.clone(), idx));
+            }
+            if let Some((_, bare)) = rel.rsplit_once('/')
+                && !bare.is_empty()
+                && !out.iter().any(|(k, _)| k == bare)
+            {
+                out.push((bare.to_owned(), idx));
+            }
+        }
+        out
     }
 }
 
@@ -266,8 +286,8 @@ impl<'a> Impulses<'a> {
 ///
 /// ponytail: the ER/LR boundary (no corpus script writes it, and its saved
 /// units are unmeasured) is not carried.
-pub(crate) fn script_knobs() -> [(&'static str, ir::KnobTarget, ir::Law); 9] {
-    use ir::ImpulseKnob::{AutoGain, Cut, PredelayMs, Reverse, Size};
+pub(crate) fn script_knobs() -> [(&'static str, ir::KnobTarget, ir::Law); 10] {
+    use ir::ImpulseKnob::{AutoGain, Cut, ErLrBoundary, PredelayMs, Reverse, Size};
     use ir::KnobTarget::Impulse;
     let predelay: Vec<f32> = (0..=32)
         .map(|i| kontra_law::kontakt::CONVOLUTION_PREDELAY.eval(i as f32 / 32.0))
@@ -299,6 +319,11 @@ pub(crate) fn script_knobs() -> [(&'static str, ir::KnobTarget, ir::Law); 9] {
             "$ENGINE_PAR_IRC_LENGTH_RATIO_LR",
             Impulse(Size { late: true }),
             size(),
+        ),
+        (
+            "$ENGINE_PAR_IRC_ER_LR_BOUNDARY",
+            Impulse(ErLrBoundary),
+            ir::Law::Linear { lo: 0.0, hi: 1.0 },
         ),
         ("$ENGINE_PAR_IRC_AUTO_GAIN", Impulse(AutoGain), on()),
         ("$ENGINE_PAR_IRC_REVERSE", Impulse(Reverse), on()),

@@ -6,32 +6,31 @@ use kontra_protocol::{PERF_HISTORY_LEN, PerfSnapshot, PerfStage};
 use morf::prelude::*;
 
 use super::{Action, App};
-use crate::kit::{self, Icon, button, field, glyph, interactive, section, strip};
-use crate::theme::{CONTROL, HAIR, MARK, SPACE, TEXT, TIGHT, accent, secondary};
+use crate::kit::{self, Icon, button, field, glyph, section, strip};
+use crate::theme::{
+    CONTROL, HAIR, MARK, SPACE, TEXT, TIGHT, accent, ink, raised, secondary, surface, warning, well,
+};
+use kontra_design::{LookSet, a11y_button, activated, fade, palette};
 
 fn stage_color(stage: PerfStage) -> Color {
-    match stage {
-        PerfStage::ScriptEvents => Color::oklch(0.70, 0.13, 285.),
-        PerfStage::ModControl => Color::oklch(0.72, 0.12, 235.),
-        PerfStage::VoiceRender => Color::oklch(0.72, 0.14, 165.),
-        PerfStage::VoiceFxFilters => Color::oklch(0.74, 0.14, 130.),
-        PerfStage::GroupsChains => Color::oklch(0.76, 0.14, 85.),
-        PerfStage::BusMasterFx => Color::oklch(0.72, 0.15, 45.),
-        PerfStage::HostMixOutput => Color::oklch(0.68, 0.12, 15.),
-    }
+    kontra_design::stage_color(match stage {
+        PerfStage::ScriptEvents => 0,
+        PerfStage::ModControl => 1,
+        PerfStage::VoiceRender => 2,
+        PerfStage::VoiceFxFilters => 3,
+        PerfStage::GroupsChains => 4,
+        PerfStage::BusMasterFx => 5,
+        PerfStage::HostMixOutput => 6,
+    })
 }
 
 fn counter_pill(label: &str, value: String, alert: bool) -> El {
-    let val_fill = if alert {
-        Fill::from(Role::Warning)
-    } else {
-        Fill::from(Role::Ink)
-    };
+    let val_fill = if alert { Fill::from(warning()) } else { ink() };
     row![section(label), caption(value).fill(val_fill)]
         .gap(TIGHT)
         .align(Align::Center)
         .pad((SPACE, TIGHT))
-        .fill(Role::Raised)
+        .fill(raised())
         .shrink(0)
 }
 
@@ -73,7 +72,7 @@ fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
         let w_pct = f64::from((sp.budget_pct.max(0.) / scale * 100.).clamp(0., 100.));
         if w_pct > 0. {
             bar_segs.push(
-                block(Len::Pct(w_pct), Len::Pct(100.))
+                block(Len::Pct(w_pct as f32), Len::Pct(100.))
                     .fill(stage_color(stage))
                     .tip(format!(
                         "{}: avg {:.1} µs · peak {:.1} µs ({:.1}%)",
@@ -85,11 +84,16 @@ fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
             );
         }
     }
-    let stacked_bar = row(bar_segs)
-        .w(Len::Pct(100.))
-        .h(TEXT)
-        .fill(Role::Field)
-        .named("CPU Stage Breakdown");
+    let stacked_bar =
+        row(bar_segs)
+            .w(Len::Pct(100.))
+            .h(TEXT)
+            .fill(well())
+            .a11y(kontra_design::a11y_role(
+                "CPU Stage Breakdown",
+                "group",
+                None,
+            ));
 
     // 2. Color-coded stage legend with avg µs / peak µs / % readouts.
     let mut legend_rows = Vec::new();
@@ -124,28 +128,28 @@ fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
         hist_bars.push(
             col![
                 spacer(),
-                block(Len::Pct(100.), HAIR).fill(Role::Ink.alpha(0.12))
+                block(Len::Pct(100.), HAIR).fill(fade(Role::Ink, 0.12))
             ]
             .grow(1)
             .min_w(0)
             .h(Len::Pct(100.)),
         );
     }
-    let danger = Color::oklch(0.65, 0.20, 25.);
+    let danger = palette(LookSet::Kontra).danger;
     for i in 0..len {
         let pct = perf.history_cpu_at(i).max(0.);
         let h_pct = f64::from(pct.clamp(2., 100.));
         let color = if pct >= 100. {
             Fill::from(danger)
         } else if pct >= 75. {
-            Fill::from(Role::Warning)
+            Fill::from(warning())
         } else {
             Fill::from(accent())
         };
         hist_bars.push(
             col![
                 spacer(),
-                block(Len::Pct(100.), Len::Pct(h_pct))
+                block(Len::Pct(100.), Len::Pct(h_pct as f32))
                     .fill(color)
                     .tip(format!("Block -{}: {:.1}% CPU", len - i, pct))
             ]
@@ -171,8 +175,8 @@ fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
             .pad(MARK)
             .w(Len::Pct(100.))
             .h(CONTROL * 2.)
-            .fill(Role::Field)
-            .named("CPU History Graph"),
+            .fill(well())
+            .a11y(kontra_design::a11y_role("CPU History Graph", "group", None)),
     ]
     .gap(TIGHT)
     .w(Len::Pct(100.));
@@ -188,7 +192,7 @@ fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
     ]
     .gap(SPACE)
     .pad((SPACE, SPACE))
-    .fill(Role::Surface)
+    .fill(surface())
     .w(Len::Pct(100.))
 }
 
@@ -270,7 +274,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let mut toggled = None;
     for &(n, entry) in &shown {
         let id = format!("report-{n}");
-        if ui.get(id.clone()).activated() {
+        if activated(ui, &id) {
             toggled = Some(n);
         }
         let open = v.report_open == Some(n);
@@ -305,10 +309,12 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             );
         }
         rows.push(
-            interactive(col(lines).w(Len::Pct(100.)).pad((0., SPACE)))
+            col(lines)
+                .w(Len::Pct(100.))
+                .pad((0.0_f32, SPACE))
+                .cursor(Cursor::Pointer)
                 .focusable()
-                .a11y(A11y::Button)
-                .named(first)
+                .a11y(a11y_button(first))
                 .id(id),
         );
     }
@@ -333,7 +339,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         profiler_view(&app.perf, app.stats.voices),
         kit::rule(),
         strip(tools),
-        row![search.el.w(TEXT * 24.), summary]
+        row![search.el.w(TEXT * 24.).grow(0.), summary]
             .gap(SPACE)
             .align(Align::Center)
             .pad((SPACE, TIGHT)),

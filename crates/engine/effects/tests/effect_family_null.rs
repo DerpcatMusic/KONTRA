@@ -118,9 +118,11 @@ const COMP: ir::Compressor = ir::Compressor {
     makeup_db: 0.0,
     makeup_slope: 0.0,
     link: true,
+    link_mode: ir::CompLinkMode::StereoMax,
     mix: 1.0,
     detector: ir::Detector::Input,
     sidechain_hz: None,
+    sidechain_bus: None,
 };
 
 fn shaper(curve: ir::DriveCurve) -> ir::Shaper {
@@ -404,6 +406,7 @@ fn pairs() -> Vec<Pair> {
                 slope: 22.075_055,
                 asymmetry: 1.5,
                 dc_hz: 1.0,
+                mono: false,
             }),
             b: vec![K::Shaper(shaper(ir::DriveCurve::Tanh(4.0)))],
             expect: Distinct(-20.0),

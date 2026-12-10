@@ -27,11 +27,31 @@
 )]
 
 use std::f32::consts::TAU;
+#[cfg(not(target_arch = "aarch64"))]
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// Cached runtime ISA tier: 0 = uninitialized, 1 = baseline, 2 = AVX2+FMA.
+/// ISA tier: portable scalar kernels only.
+#[cfg(not(target_arch = "aarch64"))]
+const TIER_BASELINE: u8 = 1;
+/// ISA tier: x86-64 AVX2 + FMA kernels (runtime-detected).
+const TIER_AVX2: u8 = 2;
+/// ISA tier: AArch64 NEON (AdvSIMD) kernels. NEON is architecturally mandatory
+/// on AArch64, so this tier is a compile-time constant there. Every `>= 2`
+/// AVX2 dispatch check is `cfg(target_arch = "x86_64")`, so it never sees it.
+#[cfg(target_arch = "aarch64")]
+const TIER_NEON: u8 = 3;
+
+/// Cached runtime ISA tier: 0 = uninitialized, else one of the `TIER_*` values.
+#[cfg(not(target_arch = "aarch64"))]
 static ISA_TIER: AtomicU8 = AtomicU8::new(0);
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+const fn detect_tier() -> u8 {
+    TIER_NEON
+}
+
+#[cfg(not(target_arch = "aarch64"))]
 #[inline]
 fn detect_tier() -> u8 {
     let cached = ISA_TIER.load(Ordering::Relaxed);
@@ -42,12 +62,12 @@ fn detect_tier() -> u8 {
     let tier = if std::arch::is_x86_feature_detected!("avx2")
         && std::arch::is_x86_feature_detected!("fma")
     {
-        2
+        TIER_AVX2
     } else {
-        1
+        TIER_BASELINE
     };
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    let tier = 1;
+    let tier = TIER_BASELINE;
     ISA_TIER.store(tier, Ordering::Relaxed);
     tier
 }
@@ -56,7 +76,14 @@ fn detect_tier() -> u8 {
 #[inline(always)]
 #[must_use]
 pub fn has_avx2_fma() -> bool {
-    detect_tier() >= 2
+    detect_tier() == TIER_AVX2
+}
+
+/// Returns `true` when the kernels run their AArch64 NEON paths.
+#[inline(always)]
+#[must_use]
+pub fn has_neon() -> bool {
+    cfg!(target_arch = "aarch64")
 }
 
 /// Stereo scale-and-accumulate: `dst[i] += [src[i][0] * gl, src[i][1] * gr]`.
@@ -66,6 +93,11 @@ pub fn mix_scaled_stereo(dst: &mut [[f32; 2]], src: &[[f32; 2]], gl: f32, gr: f3
     if detect_tier() >= 2 {
         // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
         unsafe { mix_scaled_stereo_avx2(dst, src, gl, gr) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if detect_tier() == TIER_NEON {
+        neon::mix_scaled_stereo(dst, src, gl, gr);
         return;
     }
     mix_scaled_stereo_scalar(dst, src, gl, gr);
@@ -133,6 +165,10 @@ pub fn hermite_const_stereo(
     if detect_tier() >= 2 {
         // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
         return unsafe { hermite_const_stereo_avx2(active, raw, base_adj, first_step) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if detect_tier() == TIER_NEON {
+        return neon::hermite_const_stereo(active, raw, base_adj, first_step);
     }
     hermite_const_stereo_inner(active, raw, base_adj, first_step)
 }
@@ -294,6 +330,21 @@ pub fn sinc_const_stereo(
                 first_step,
             )
         };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if detect_tier() == TIER_NEON {
+        return sinc_const_drive(
+            window,
+            raw,
+            rows,
+            bank_phases,
+            chunks_per_row,
+            half,
+            padded_frames,
+            base_rel,
+            first_step,
+            neon::sinc_dot_reduce,
+        );
     }
     sinc_const_stereo_scalar(
         window,
@@ -552,6 +603,24 @@ pub fn sinc_ramped_bank_stereo(
             )
         };
     }
+    #[cfg(target_arch = "aarch64")]
+    if detect_tier() == TIER_NEON {
+        return sinc_ramped_drive(
+            window,
+            raw,
+            rows,
+            bank_phases,
+            chunks_per_row,
+            half,
+            padded_frames,
+            base_minus_lo,
+            first_step,
+            per_frame,
+            ramp_frames,
+            start_k,
+            neon::sinc_dot_reduce,
+        );
+    }
     sinc_ramped_bank_stereo_scalar(
         window,
         raw,
@@ -695,50 +764,21 @@ fn sinc_ramped_bank_stereo_scalar(
     ramp_frames: u64,
     start_k: u64,
 ) -> usize {
-    let phases_f = bank_phases as f64;
-    let max_p = (bank_phases - 1) as i32;
-    let rf_f = ramp_frames as f64;
-    for (i, frame) in raw.iter_mut().enumerate() {
-        let k = start_k + i as u64;
-        let r = k.min(ramp_frames) as f64;
-        let held = k.saturating_sub(ramp_frames) as f64;
-        let pos =
-            base_minus_lo + first_step * k as f64 + per_frame * (r * (r - 1.0) * 0.5 + held * rf_f);
-        let center_i = (pos + 0.5) as i32;
-        let frac = pos - f64::from(center_i);
-        let Some(from) = (center_i as usize).checked_sub(half) else {
-            return i;
-        };
-        let Some(taps) = window.get(from..from + padded_frames) else {
-            return i;
-        };
-        let t = ((frac + 0.5) * phases_f).clamp(0.0, phases_f);
-        let p_i = (t as i32).min(max_p);
-        let a32 = (t - f64::from(p_i)) as f32;
-        let base_idx = (p_i as usize) * chunks_per_row;
-        let Some(pair) = rows.get(base_idx..base_idx + 2 * chunks_per_row) else {
-            return i;
-        };
-        let (u0, u1) = pair.split_at(chunks_per_row);
-        let (tc, _) = taps.as_flattened().as_chunks::<8>();
-        let mut a0 = [0.0f32; 8];
-        let mut a1 = [0.0f32; 8];
-        for ((x, u), v) in tc.iter().zip(u0).zip(u1) {
-            for (((d0, d1), &xi), (&ui, &vi)) in
-                a0.iter_mut().zip(a1.iter_mut()).zip(x).zip(u.iter().zip(v))
-            {
-                *d0 = d0.algebraic_add(xi.algebraic_mul(ui));
-                *d1 = d1.algebraic_add(xi.algebraic_mul(vi));
-            }
-        }
-        let l0 = (a0[0] + a0[2]) + (a0[4] + a0[6]);
-        let r0 = (a0[1] + a0[3]) + (a0[5] + a0[7]);
-        let l1 = (a1[0] + a1[2]) + (a1[4] + a1[6]);
-        let r1 = (a1[1] + a1[3]) + (a1[5] + a1[7]);
-        let b32 = 1.0 - a32;
-        *frame = [l0 * b32 + l1 * a32, r0 * b32 + r1 * a32];
-    }
-    raw.len()
+    sinc_ramped_drive(
+        window,
+        raw,
+        rows,
+        bank_phases,
+        chunks_per_row,
+        half,
+        padded_frames,
+        base_minus_lo,
+        first_step,
+        per_frame,
+        ramp_frames,
+        start_k,
+        sinc_dot_reduce_scalar,
+    )
 }
 
 /// Hann-windowed linear-interpolated stereo grain accumulate over a non-wrapping
@@ -765,6 +805,12 @@ pub fn granular_mix_add(
                 win, out, rel_start, grain_step, cos_p, sin_p, cos_d, sin_d, gain_l, gain_r,
             )
         };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if detect_tier() == TIER_NEON {
+        return neon::granular_mix_add(
+            win, out, rel_start, grain_step, cos_p, sin_p, cos_d, sin_d, gain_l, gain_r,
+        );
     }
     granular_mix_add_scalar(
         win, out, rel_start, grain_step, cos_p, sin_p, cos_d, sin_d, gain_l, gain_r,
@@ -899,46 +945,18 @@ fn sinc_const_stereo_scalar(
     base_rel: f64,
     first_step: f64,
 ) -> usize {
-    let phases_f = bank_phases as f64;
-    let max_p = (bank_phases - 1) as i32;
-    for (i, frame) in raw.iter_mut().enumerate() {
-        let pos = base_rel + first_step * f64::from(i as i32);
-        let center_i = (pos + 0.5) as i32;
-        let frac = pos - f64::from(center_i);
-        let center = center_i as usize;
-        let Some(from) = center.checked_sub(half) else {
-            return i;
-        };
-        let Some(taps) = window.get(from..from + padded_frames) else {
-            return i;
-        };
-        let t = ((frac + 0.5) * phases_f).clamp(0.0, phases_f);
-        let p_i = (t as i32).min(max_p);
-        let a32 = (t - f64::from(p_i)) as f32;
-        let base_idx = (p_i as usize) * chunks_per_row;
-        let Some(pair) = rows.get(base_idx..base_idx + 2 * chunks_per_row) else {
-            return i;
-        };
-        let (u0, u1) = pair.split_at(chunks_per_row);
-        let (tc, _) = taps.as_flattened().as_chunks::<8>();
-        let mut a0 = [0.0f32; 8];
-        let mut a1 = [0.0f32; 8];
-        for ((x, u), v) in tc.iter().zip(u0).zip(u1) {
-            for (((dst0, dst1), &xi), (&ui, &vi)) in
-                a0.iter_mut().zip(a1.iter_mut()).zip(x).zip(u.iter().zip(v))
-            {
-                *dst0 = dst0.algebraic_add(xi.algebraic_mul(ui));
-                *dst1 = dst1.algebraic_add(xi.algebraic_mul(vi));
-            }
-        }
-        let l0 = (a0[0] + a0[2]) + (a0[4] + a0[6]);
-        let r0 = (a0[1] + a0[3]) + (a0[5] + a0[7]);
-        let l1 = (a1[0] + a1[2]) + (a1[4] + a1[6]);
-        let r1 = (a1[1] + a1[3]) + (a1[5] + a1[7]);
-        let b32 = 1.0 - a32;
-        *frame = [l0 * b32 + l1 * a32, r0 * b32 + r1 * a32];
-    }
-    raw.len()
+    sinc_const_drive(
+        window,
+        raw,
+        rows,
+        bank_phases,
+        chunks_per_row,
+        half,
+        padded_frames,
+        base_rel,
+        first_step,
+        sinc_dot_reduce_scalar,
+    )
 }
 
 /// 8-wide hardware AVX2+FMA constant-step sine oscillator (`phase in [0, 1)`).
@@ -948,6 +966,10 @@ pub fn osc_sine_const(phase: f64, dt: f64, out: &mut [[f32; 2]]) -> f64 {
     if detect_tier() >= 2 {
         // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
         return unsafe { osc_sine_const_avx2(phase, dt, out) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if detect_tier() == TIER_NEON {
+        return neon::osc_sine_const(phase, dt, out);
     }
     osc_sine_const_scalar(phase, dt, out)
 }
@@ -1044,6 +1066,10 @@ pub fn osc_saw_const(phase: f64, dt: f64, out: &mut [[f32; 2]], ramp: bool) -> f
     if detect_tier() >= 2 {
         // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
         return unsafe { osc_saw_const_avx2(phase, dt, out, ramp) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if detect_tier() == TIER_NEON {
+        return neon::osc_saw_const(phase, dt, out, ramp);
     }
     osc_saw_const_scalar(phase, dt, out, ramp)
 }
@@ -1142,6 +1168,18 @@ pub fn sinc_dot_pair(taps: &[[f32; 2]], u0: &[[f32; 8]], u1: &[[f32; 8]], a32: f
         return unsafe { sinc_dot_pair_avx2(taps, u0, u1, a32) };
     }
     let (tc, _) = taps.as_flattened().as_chunks::<8>();
+    #[cfg(target_arch = "aarch64")]
+    if detect_tier() == TIER_NEON {
+        return neon::sinc_dot_reduce(tc, u0, u1, a32);
+    }
+    sinc_dot_reduce_scalar(tc, u0, u1, a32)
+}
+
+/// Portable stereo sinc dot product pair over 8-float chunks (`[L, R] x 4`),
+/// blended between the two phase rows by `a32`. Scalar oracle for every
+/// SIMD `sinc_dot_reduce_*`.
+#[inline(always)]
+fn sinc_dot_reduce_scalar(tc: &[[f32; 8]], u0: &[[f32; 8]], u1: &[[f32; 8]], a32: f32) -> [f32; 2] {
     let mut a0 = [0.0f32; 8];
     let mut a1 = [0.0f32; 8];
     for ((x, u), v) in tc.iter().zip(u0).zip(u1) {
@@ -1158,6 +1196,98 @@ pub fn sinc_dot_pair(taps: &[[f32; 2]], u0: &[[f32; 8]], u1: &[[f32; 8]], a32: f
     let r1 = (a1[1] + a1[3]) + (a1[5] + a1[7]);
     let b32 = 1.0 - a32;
     [l0 * b32 + l1 * a32, r0 * b32 + r1 * a32]
+}
+
+/// Constant-step banked sinc driver: resolves each output frame's tap window
+/// and phase-row pair, then hands the dot product to `reduce`. Returns the
+/// number of frames written (stops at the first frame whose window or rows
+/// fall outside the inputs).
+#[inline(always)]
+fn sinc_const_drive(
+    window: &[[f32; 2]],
+    raw: &mut [[f32; 2]],
+    rows: &[[f32; 8]],
+    bank_phases: usize,
+    chunks_per_row: usize,
+    half: usize,
+    padded_frames: usize,
+    base_rel: f64,
+    first_step: f64,
+    reduce: impl Fn(&[[f32; 8]], &[[f32; 8]], &[[f32; 8]], f32) -> [f32; 2],
+) -> usize {
+    let phases_f = bank_phases as f64;
+    let max_p = (bank_phases - 1) as i32;
+    for (i, frame) in raw.iter_mut().enumerate() {
+        let pos = base_rel + first_step * f64::from(i as i32);
+        let center_i = (pos + 0.5) as i32;
+        let frac = pos - f64::from(center_i);
+        let Some(from) = (center_i as usize).checked_sub(half) else {
+            return i;
+        };
+        let Some(taps) = window.get(from..from + padded_frames) else {
+            return i;
+        };
+        let t = ((frac + 0.5) * phases_f).clamp(0.0, phases_f);
+        let p_i = (t as i32).min(max_p);
+        let a32 = (t - f64::from(p_i)) as f32;
+        let base_idx = (p_i as usize) * chunks_per_row;
+        let Some(pair) = rows.get(base_idx..base_idx + 2 * chunks_per_row) else {
+            return i;
+        };
+        let (u0, u1) = pair.split_at(chunks_per_row);
+        let (tc, _) = taps.as_flattened().as_chunks::<8>();
+        *frame = reduce(tc, u0, u1, a32);
+    }
+    raw.len()
+}
+
+/// Ramped-step banked sinc driver (closed-form `f64` travel); see
+/// [`sinc_const_drive`].
+#[inline(always)]
+fn sinc_ramped_drive(
+    window: &[[f32; 2]],
+    raw: &mut [[f32; 2]],
+    rows: &[[f32; 8]],
+    bank_phases: usize,
+    chunks_per_row: usize,
+    half: usize,
+    padded_frames: usize,
+    base_minus_lo: f64,
+    first_step: f64,
+    per_frame: f64,
+    ramp_frames: u64,
+    start_k: u64,
+    reduce: impl Fn(&[[f32; 8]], &[[f32; 8]], &[[f32; 8]], f32) -> [f32; 2],
+) -> usize {
+    let phases_f = bank_phases as f64;
+    let max_p = (bank_phases - 1) as i32;
+    let rf_f = ramp_frames as f64;
+    for (i, frame) in raw.iter_mut().enumerate() {
+        let k = start_k + i as u64;
+        let r = k.min(ramp_frames) as f64;
+        let held = k.saturating_sub(ramp_frames) as f64;
+        let pos =
+            base_minus_lo + first_step * k as f64 + per_frame * (r * (r - 1.0) * 0.5 + held * rf_f);
+        let center_i = (pos + 0.5) as i32;
+        let frac = pos - f64::from(center_i);
+        let Some(from) = (center_i as usize).checked_sub(half) else {
+            return i;
+        };
+        let Some(taps) = window.get(from..from + padded_frames) else {
+            return i;
+        };
+        let t = ((frac + 0.5) * phases_f).clamp(0.0, phases_f);
+        let p_i = (t as i32).min(max_p);
+        let a32 = (t - f64::from(p_i)) as f32;
+        let base_idx = (p_i as usize) * chunks_per_row;
+        let Some(pair) = rows.get(base_idx..base_idx + 2 * chunks_per_row) else {
+            return i;
+        };
+        let (u0, u1) = pair.split_at(chunks_per_row);
+        let (tc, _) = taps.as_flattened().as_chunks::<8>();
+        *frame = reduce(tc, u0, u1, a32);
+    }
+    raw.len()
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1227,6 +1357,11 @@ pub fn svf_4voice_lp2_block(state: &mut Svf4State, io: [&mut [[f32; 2]]; 4]) {
     if detect_tier() >= 2 {
         // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
         unsafe { svf_4voice_lp2_avx2(state, io) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if detect_tier() == TIER_NEON {
+        neon::svf_4voice_lp2(state, io);
         return;
     }
     svf_4voice_lp2_scalar(state, io);
@@ -1561,6 +1696,8 @@ pub mod drive;
 mod dynamics;
 pub mod filter;
 pub mod fx;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 pub mod reverb;
 mod reverb_net;
 pub mod wavetable;
@@ -1611,6 +1748,559 @@ mod tests {
             .zip(r0.iter().chain(&r1).chain(&r2).chain(&r3))
         {
             assert!((a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Differential harnesses: the scalar kernel is the oracle, the kernel
+    // under test is a parameter. Each harness runs against the public
+    // dispatcher on every arch (AVX2 on x86-64 hosts, NEON on AArch64) and,
+    // on AArch64, directly against the `neon::` kernel.
+    // ------------------------------------------------------------------
+
+    /// Deterministic xorshift64* stream (no dev-dependencies).
+    pub(super) struct Rng(u64);
+
+    impl Rng {
+        pub(super) fn new(seed: u64) -> Self {
+            Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+        }
+        pub(super) fn next_u64(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        /// Uniform in `[0, 1)`.
+        pub(super) fn unit(&mut self) -> f64 {
+            (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+        }
+        pub(super) fn range(&mut self, lo: f64, hi: f64) -> f64 {
+            lo + (hi - lo) * self.unit()
+        }
+        /// Signed sample in `[-scale, scale)`; one in 16 is an exact zero
+        /// and one in 16 a subnormal-sized value.
+        pub(super) fn sample(&mut self, scale: f32) -> f32 {
+            match self.next_u64() % 16 {
+                0 => 0.0,
+                1 => 1.0e-39 * if self.unit() < 0.5 { -1.0 } else { 1.0 },
+                _ => (self.range(-1.0, 1.0) as f32) * scale,
+            }
+        }
+        pub(super) fn frames(&mut self, n: usize, scale: f32) -> Vec<[f32; 2]> {
+            (0..n)
+                .map(|_| [self.sample(scale), self.sample(scale)])
+                .collect()
+        }
+        pub(super) fn index(&mut self, n: usize) -> usize {
+            (self.next_u64() % n as u64) as usize
+        }
+    }
+
+    /// Lengths that hit empty, sub-vector, exact-vector and ragged tails for
+    /// 2-, 4- and 8-frame bodies.
+    const LENS: [usize; 16] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33, 64, 131];
+    /// Input magnitudes: unit, loud and quiet.
+    const SCALES: [f32; 3] = [1.0, 1.0e3, 1.0e-3];
+
+    fn assert_frames_close(got: &[[f32; 2]], want: &[[f32; 2]], tol: f32, what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}: length");
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            for c in 0..2 {
+                let err = (g[c] - w[c]).abs();
+                assert!(
+                    err <= tol * (1.0 + w[c].abs()),
+                    "{what}: frame {i} ch {c}: got {} want {} (err {err})",
+                    g[c],
+                    w[c]
+                );
+            }
+        }
+    }
+
+    type MixFn = fn(&mut [[f32; 2]], &[[f32; 2]], f32, f32);
+
+    fn check_mix(kernel: MixFn) {
+        let mut rng = Rng::new(1);
+        for &n in &LENS {
+            for &scale in &SCALES {
+                // `src` shorter than, equal to, and longer than `dst`.
+                for src_n in [n.saturating_sub(3), n, n + 5] {
+                    let src = rng.frames(src_n, scale);
+                    let dst0 = rng.frames(n, scale);
+                    let (gl, gr) = (rng.range(-2.0, 2.0) as f32, rng.range(-2.0, 2.0) as f32);
+                    for (gl, gr) in [(gl, gr), (gl, gl)] {
+                        let mut got = dst0.clone();
+                        let mut want = dst0.clone();
+                        kernel(&mut got, &src, gl, gr);
+                        mix_scaled_stereo_scalar(&mut want, &src, gl, gr);
+                        assert_frames_close(&got, &want, 1e-6 * scale, "mix_scaled_stereo");
+                    }
+                }
+            }
+        }
+    }
+
+    type SincReduceFn = fn(&[[f32; 8]], &[[f32; 8]], &[[f32; 8]], f32) -> [f32; 2];
+
+    fn check_sinc_reduce(kernel: SincReduceFn) {
+        let mut rng = Rng::new(2);
+        for chunks in 0..7 {
+            for &scale in &SCALES {
+                // Ragged operands: the shortest one bounds the dot product.
+                for (nt, nu) in [(chunks, chunks), (chunks + 1, chunks), (chunks, chunks + 2)] {
+                    let tc: Vec<[f32; 8]> = (0..nt)
+                        .map(|_| std::array::from_fn(|_| rng.sample(scale)))
+                        .collect();
+                    let u0: Vec<[f32; 8]> = (0..nu)
+                        .map(|_| std::array::from_fn(|_| rng.sample(1.0)))
+                        .collect();
+                    let u1: Vec<[f32; 8]> = (0..nu)
+                        .map(|_| std::array::from_fn(|_| rng.sample(1.0)))
+                        .collect();
+                    for a32 in [0.0, 1.0, rng.unit() as f32] {
+                        let got = kernel(&tc, &u0, &u1, a32);
+                        let want = sinc_dot_reduce_scalar(&tc, &u0, &u1, a32);
+                        let tol = 1e-6 * scale * (8 * chunks.max(1)) as f32;
+                        assert_frames_close(&[got], &[want], tol, "sinc_dot_reduce");
+                    }
+                }
+            }
+        }
+    }
+
+    struct SincCase {
+        window: Vec<[f32; 2]>,
+        rows: Vec<[f32; 8]>,
+        bank_phases: usize,
+        chunks_per_row: usize,
+        half: usize,
+        padded_frames: usize,
+    }
+
+    /// Random banked-sinc geometry, rows sized for the `p_i + 1` row read.
+    fn sinc_case(rng: &mut Rng, scale: f32) -> SincCase {
+        let chunks_per_row = 1 + rng.index(5);
+        let bank_phases = [1, 2, 7, 32][rng.index(4)];
+        let padded_frames = chunks_per_row * 4;
+        let half = padded_frames / 2;
+        let win_len = 96 + rng.index(64);
+        let window = rng.frames(win_len, scale);
+        let rows = (0..(bank_phases + 1) * chunks_per_row)
+            .map(|_| std::array::from_fn(|_| rng.sample(1.0)))
+            .collect();
+        SincCase {
+            window,
+            rows,
+            bank_phases,
+            chunks_per_row,
+            half,
+            padded_frames,
+        }
+    }
+
+    fn check_sinc_const(kernel: fn(SincConstArgs<'_>, &mut [[f32; 2]]) -> usize) {
+        let mut rng = Rng::new(3);
+        for &n in &LENS {
+            for &scale in &SCALES {
+                let sc = sinc_case(&mut rng, scale);
+                let (cpr, half, padded) = (sc.chunks_per_row, sc.half, sc.padded_frames);
+                // Runs that end inside and past the window (early return).
+                let step = rng.range(0.3, 2.5);
+                let base_rel = half as f64 + rng.range(0.0, 4.0);
+                let args = SincConstArgs {
+                    window: &sc.window,
+                    rows: &sc.rows,
+                    bank_phases: sc.bank_phases,
+                    chunks_per_row: cpr,
+                    half,
+                    padded_frames: padded,
+                    base_rel,
+                    first_step: step,
+                };
+                let sentinel = vec![[7.0f32, -7.0]; n];
+                let (mut got, mut want) = (sentinel.clone(), sentinel);
+                let got_n = kernel(args, &mut got);
+                let want_n = sinc_const_stereo_scalar(
+                    &sc.window,
+                    &mut want,
+                    &sc.rows,
+                    sc.bank_phases,
+                    cpr,
+                    half,
+                    padded,
+                    base_rel,
+                    step,
+                );
+                assert_eq!(got_n, want_n, "sinc_const_stereo: frames written");
+                let tol = 1e-6 * scale * (8 * cpr) as f32;
+                assert_frames_close(&got, &want, tol, "sinc_const_stereo");
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct SincConstArgs<'a> {
+        window: &'a [[f32; 2]],
+        rows: &'a [[f32; 8]],
+        bank_phases: usize,
+        chunks_per_row: usize,
+        half: usize,
+        padded_frames: usize,
+        base_rel: f64,
+        first_step: f64,
+    }
+
+    fn sinc_const_dispatch(a: SincConstArgs<'_>, raw: &mut [[f32; 2]]) -> usize {
+        sinc_const_stereo(
+            a.window,
+            raw,
+            a.rows,
+            a.bank_phases,
+            a.chunks_per_row,
+            a.half,
+            a.padded_frames,
+            a.base_rel,
+            a.first_step,
+        )
+    }
+
+    fn check_sinc_ramped(kernel: SincReduceFn, via_dispatch: bool) {
+        let mut rng = Rng::new(4);
+        for &n in &LENS {
+            for &scale in &SCALES {
+                let sc = sinc_case(&mut rng, scale);
+                let (window, rows, bank_phases, cpr, half, padded) = (
+                    sc.window,
+                    sc.rows,
+                    sc.bank_phases,
+                    sc.chunks_per_row,
+                    sc.half,
+                    sc.padded_frames,
+                );
+                let step = rng.range(0.4, 1.6);
+                let per_frame = rng.range(-0.01, 0.01);
+                let ramp_frames = rng.index(40) as u64;
+                let start_k = rng.index(8) as u64;
+                let base = half as f64 + rng.range(0.0, 3.0);
+                let sentinel = vec![[7.0f32, -7.0]; n];
+                let (mut got, mut want) = (sentinel.clone(), sentinel);
+                let got_n = if via_dispatch {
+                    sinc_ramped_bank_stereo(
+                        &window,
+                        &mut got,
+                        &rows,
+                        bank_phases,
+                        cpr,
+                        half,
+                        padded,
+                        base,
+                        step,
+                        per_frame,
+                        ramp_frames,
+                        start_k,
+                    )
+                } else {
+                    sinc_ramped_drive(
+                        &window,
+                        &mut got,
+                        &rows,
+                        bank_phases,
+                        cpr,
+                        half,
+                        padded,
+                        base,
+                        step,
+                        per_frame,
+                        ramp_frames,
+                        start_k,
+                        kernel,
+                    )
+                };
+                let want_n = sinc_ramped_bank_stereo_scalar(
+                    &window,
+                    &mut want,
+                    &rows,
+                    bank_phases,
+                    cpr,
+                    half,
+                    padded,
+                    base,
+                    step,
+                    per_frame,
+                    ramp_frames,
+                    start_k,
+                );
+                assert_eq!(got_n, want_n, "sinc_ramped_bank_stereo: frames written");
+                let tol = 1e-6 * scale * (8 * cpr) as f32;
+                assert_frames_close(&got, &want, tol, "sinc_ramped_bank_stereo");
+            }
+        }
+    }
+
+    type HermiteFn = fn(&[[f32; 2]], &mut [[f32; 2]], f64, f64) -> usize;
+
+    fn check_hermite(kernel: HermiteFn) {
+        let mut rng = Rng::new(5);
+        for &n in &LENS {
+            for &scale in &SCALES {
+                let active_len = 40 + rng.index(40);
+                let active = rng.frames(active_len, scale);
+                let base = rng.range(0.0, 6.0);
+                let step = rng.range(0.2, 2.2);
+                let sentinel = vec![[7.0f32, -7.0]; n];
+                let (mut got, mut want) = (sentinel.clone(), sentinel);
+                let got_n = kernel(&active, &mut got, base, step);
+                let want_n = hermite_const_stereo_inner(&active, &mut want, base, step);
+                assert_eq!(got_n, want_n, "hermite_const_stereo: frames written");
+                assert_frames_close(&got, &want, 4e-6 * scale, "hermite_const_stereo");
+            }
+        }
+    }
+
+    type GranularFn =
+        fn(&[[f32; 2]], &mut [[f32; 2]], f64, f64, f64, f64, f64, f64, f32, f32) -> (f64, f64);
+
+    fn check_granular(kernel: GranularFn) {
+        let mut rng = Rng::new(6);
+        for &n in &LENS {
+            for &scale in &SCALES {
+                let win_len = 1 + rng.index(60);
+                let win = rng.frames(win_len, scale);
+                // Positions run past the window end (clamped reads).
+                let rel = rng.range(0.0, 20.0);
+                let step = rng.range(0.25, 1.75);
+                let (ph, w) = (rng.range(0.0, 6.0), rng.range(0.0, 0.2));
+                let (cos_p, sin_p, cos_d, sin_d) = (ph.cos(), ph.sin(), w.cos(), w.sin());
+                let (gl, gr) = (rng.range(-1.0, 1.0) as f32, rng.range(-1.0, 1.0) as f32);
+                let dst0 = rng.frames(n, scale);
+                let (mut got, mut want) = (dst0.clone(), dst0);
+                let gp = kernel(
+                    &win, &mut got, rel, step, cos_p, sin_p, cos_d, sin_d, gl, gr,
+                );
+                let wp = granular_mix_add_scalar(
+                    &win, &mut want, rel, step, cos_p, sin_p, cos_d, sin_d, gl, gr,
+                );
+                assert_eq!(gp, wp, "granular_mix_add: phasor");
+                assert_frames_close(&got, &want, 4e-6 * scale, "granular_mix_add");
+            }
+        }
+    }
+
+    fn wrap_dist(a: f64, b: f64) -> f64 {
+        let d = (a - b).rem_euclid(1.0);
+        d.min(1.0 - d)
+    }
+
+    type OscFn = fn(f64, f64, &mut [[f32; 2]]) -> f64;
+
+    fn check_osc_sine(kernel: OscFn) {
+        let mut rng = Rng::new(7);
+        for &n in &LENS {
+            for _ in 0..4 {
+                let phase = rng.unit();
+                let dt = rng.range(1e-4, 0.3);
+                let (mut got, mut want) = (vec![[0.0f32; 2]; n], vec![[0.0f32; 2]; n]);
+                let gp = kernel(phase, dt, &mut got);
+                let wp = osc_sine_const_scalar(phase, dt, &mut want);
+                assert!(
+                    wrap_dist(gp, wp) < 1e-9,
+                    "osc_sine_const: end phase {gp} vs {wp}"
+                );
+                assert_frames_close(&got, &want, 2e-5, "osc_sine_const");
+            }
+        }
+    }
+
+    type SawFn = fn(f64, f64, &mut [[f32; 2]], bool) -> f64;
+
+    fn check_osc_saw(kernel: SawFn) {
+        let mut rng = Rng::new(8);
+        for &n in &LENS {
+            for ramp in [false, true] {
+                let phase = rng.unit();
+                let dt = rng.range(5e-3, 0.3);
+                let (mut got, mut want) = (vec![[0.0f32; 2]; n], vec![[0.0f32; 2]; n]);
+                let gp = kernel(phase, dt, &mut got, ramp);
+                let wp = osc_saw_const_scalar(phase, dt, &mut want, ramp);
+                assert!(
+                    wrap_dist(gp, wp) < 1e-9,
+                    "osc_saw_const: end phase {gp} vs {wp}"
+                );
+                for (k, (g, w)) in got.iter().zip(&want).enumerate() {
+                    // The saw is discontinuous at the wrap: an f32-vs-f64 phase
+                    // ulp may land a sample on either side, so skip that edge.
+                    let ph = (phase + dt * k as f64).rem_euclid(1.0);
+                    if ph.min(1.0 - ph) < 1e-4 {
+                        continue;
+                    }
+                    assert!(
+                        (g[0] - w[0]).abs() < 1e-3 && g[0] == g[1],
+                        "osc_saw_const: sample {k}: got {g:?} want {w:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    type SvfFn = fn(&mut Svf4State, [&mut [[f32; 2]]; 4]);
+
+    fn check_svf(kernel: SvfFn) {
+        let mut rng = Rng::new(9);
+        for &n in &LENS {
+            let mut s_got = Svf4State::default();
+            for v in 0..4 {
+                let hz = rng.range(20.0, 20_000.0) as f32;
+                s_got.set_voice(v, hz, rng.range(0.05, 2.0) as f32, 48_000.0);
+            }
+            s_got.ic1 = std::array::from_fn(|_| rng.sample(0.5));
+            s_got.ic2 = std::array::from_fn(|_| rng.sample(0.5));
+            let mut s_want = s_got;
+            // Ragged voice buffers: only the shortest length is processed.
+            let lens = [n, n + 1, n + rng.index(4), n + 3];
+            let mut got = lens.map(|l| rng.frames(l, 1.0));
+            let mut want = got.clone();
+            let [g0, g1, g2, g3] = &mut got;
+            kernel(&mut s_got, [g0, g1, g2, g3]);
+            let [w0, w1, w2, w3] = &mut want;
+            svf_4voice_lp2_scalar(&mut s_want, [w0, w1, w2, w3]);
+            for (g, w) in got.iter().zip(&want) {
+                assert_frames_close(g, w, 1e-4, "svf_4voice_lp2");
+            }
+            let st = |s: &Svf4State| {
+                let mut v = s.ic1.to_vec();
+                v.extend(s.ic2);
+                v.chunks(2).map(|c| [c[0], c[1]]).collect::<Vec<_>>()
+            };
+            assert_frames_close(&st(&s_got), &st(&s_want), 1e-4, "svf_4voice_lp2 state");
+        }
+    }
+
+    fn dot_pair_dispatch(tc: &[[f32; 8]], u0: &[[f32; 8]], u1: &[[f32; 8]], a32: f32) -> [f32; 2] {
+        let taps: Vec<[f32; 2]> = tc.as_flattened().as_chunks::<2>().0.to_vec();
+        sinc_dot_pair(&taps, u0, u1, a32)
+    }
+
+    #[test]
+    fn dispatch_mix_scaled_stereo_matches_scalar() {
+        check_mix(mix_scaled_stereo);
+    }
+
+    #[test]
+    fn dispatch_sinc_dot_pair_matches_scalar() {
+        check_sinc_reduce(dot_pair_dispatch);
+    }
+
+    #[test]
+    fn dispatch_sinc_const_stereo_matches_scalar() {
+        check_sinc_const(sinc_const_dispatch);
+    }
+
+    #[test]
+    fn dispatch_sinc_ramped_bank_stereo_matches_scalar() {
+        check_sinc_ramped(sinc_dot_reduce_scalar, true);
+    }
+
+    #[test]
+    fn dispatch_hermite_const_stereo_matches_scalar() {
+        check_hermite(hermite_const_stereo);
+    }
+
+    #[test]
+    fn dispatch_granular_mix_add_matches_scalar() {
+        check_granular(granular_mix_add);
+    }
+
+    #[test]
+    fn dispatch_osc_sine_const_matches_scalar() {
+        check_osc_sine(osc_sine_const);
+    }
+
+    #[test]
+    fn dispatch_osc_saw_const_matches_scalar() {
+        check_osc_saw(osc_saw_const);
+    }
+
+    #[test]
+    fn dispatch_svf_4voice_lp2_matches_scalar() {
+        check_svf(svf_4voice_lp2_block);
+    }
+
+    #[test]
+    fn tier_flags_match_arch() {
+        assert_eq!(has_neon(), cfg!(target_arch = "aarch64"));
+        if cfg!(not(target_arch = "x86_64")) {
+            assert!(!has_avx2_fma(), "AVX2 tier reported on a non-x86-64 target");
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    mod neon_direct {
+        use super::super::neon;
+        use super::*;
+
+        #[test]
+        fn neon_tier_is_selected() {
+            assert_eq!(detect_tier(), TIER_NEON);
+            assert!(has_neon() && !has_avx2_fma());
+        }
+
+        #[test]
+        fn neon_mix_scaled_stereo_matches_scalar() {
+            check_mix(neon::mix_scaled_stereo);
+        }
+
+        #[test]
+        fn neon_sinc_dot_reduce_matches_scalar() {
+            check_sinc_reduce(neon::sinc_dot_reduce);
+        }
+
+        #[test]
+        fn neon_sinc_const_drive_matches_scalar() {
+            check_sinc_const(|a, raw| {
+                sinc_const_drive(
+                    a.window,
+                    raw,
+                    a.rows,
+                    a.bank_phases,
+                    a.chunks_per_row,
+                    a.half,
+                    a.padded_frames,
+                    a.base_rel,
+                    a.first_step,
+                    neon::sinc_dot_reduce,
+                )
+            });
+        }
+
+        #[test]
+        fn neon_sinc_ramped_drive_matches_scalar() {
+            check_sinc_ramped(neon::sinc_dot_reduce, false);
+        }
+
+        #[test]
+        fn neon_hermite_const_stereo_matches_scalar() {
+            check_hermite(neon::hermite_const_stereo);
+        }
+
+        #[test]
+        fn neon_granular_mix_add_matches_scalar() {
+            check_granular(neon::granular_mix_add);
+        }
+
+        #[test]
+        fn neon_osc_sine_const_matches_scalar() {
+            check_osc_sine(neon::osc_sine_const);
+        }
+
+        #[test]
+        fn neon_osc_saw_const_matches_scalar() {
+            check_osc_saw(neon::osc_saw_const);
+        }
+
+        #[test]
+        fn neon_svf_4voice_lp2_matches_scalar() {
+            check_svf(neon::svf_4voice_lp2);
         }
     }
 }

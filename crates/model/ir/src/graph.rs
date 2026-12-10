@@ -519,6 +519,7 @@ mod tests {
             bus: 1,
             level: 0.5,
             post_fader: true,
+            ..BusSend::DEFAULT
         });
         let bus1 = Bus::new("Hall");
         let inst = Instrument {

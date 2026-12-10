@@ -9,7 +9,9 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 
-use kontra_engine::{ControlLook, Engine, FIRST_FONT, Key, MenuItem, Page, Text, WidgetLook};
+use kontra_engine::{
+    ControlLook, Engine, FIRST_FONT, Key, MenuItem, Page, PageGeom, Text, WidgetGeom, WidgetLook,
+};
 use kontra_ui_model as model;
 
 use crate::ui::lua::Page as _;
@@ -37,6 +39,28 @@ impl KeyState {
             message: tree.message.clone(),
         }
     }
+}
+
+/// Fast order-sensitive signature of `Interface::paint_order` (zero heap allocation).
+fn paint_order_sig(order: &Option<Vec<model::WidgetRef>>) -> Option<(usize, u64)> {
+    order.as_ref().map(|v| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for w in v {
+            w.0.hash(&mut h);
+        }
+        (v.len(), h.finish())
+    })
+}
+
+/// Computes `paint_order` diff field for `TreePatch`, catching in-place permutations
+/// as well as length/structural changes.
+fn paint_order_diff(
+    old_sig: Option<(usize, u64)>,
+    current: &Option<Vec<model::WidgetRef>>,
+    same_len: bool,
+) -> Option<Option<Vec<model::WidgetRef>>> {
+    (paint_order_sig(current) != old_sig || !same_len).then(|| current.clone())
 }
 
 /// Widget-level diff carried by a [`TreePatch`].
@@ -160,6 +184,15 @@ enum Shown {
     Ksp(Box<Live>),
     Lua(Box<model::Interface>),
     Direct(Box<model::Interface>),
+}
+
+fn nui_modifiers(keys: model::UiModifiers) -> kontra_lua::nui::Modifiers {
+    kontra_lua::nui::Modifiers {
+        shift: keys.shift,
+        control: keys.ctrl,
+        alt: keys.alt,
+        meta: keys.cmd,
+    }
 }
 
 fn lua_own_page(engine: &Engine, at: u8) -> Option<Box<kontra_lua::Ui>> {
@@ -340,46 +373,56 @@ impl View {
     }
 
     /// Brings the tree up to `frame`, keeping (or growing) the frame for the next trip.
+    /// Returns `true` when the readable widget set expanded (e.g. a hidden panel became
+    /// visible) so the caller should schedule one immediate follow-up `Look` refresh.
     pub(crate) fn refresh(
         &mut self,
         faces: &[Option<Face>],
         path: Option<&Path>,
         mut frame: Box<LookFrame>,
-    ) {
+    ) -> bool {
         let whole = frame.state == Filled::Whole;
         if whole {
             self.applied_seq = self.applied_seq.max(frame.applied_seq);
         }
+        let mut resync_needed = false;
         let patch = match &mut self.shown {
-            Shown::Direct(_) => return,
+            Shown::Direct(_) => return false,
             Shown::Lua(tree) => whole.then(|| {
-                let (old_assets, old_styles) = (tree.assets.len(), tree.styles.len());
-                let changed = frame.apply(tree);
+                let (old_assets, old_styles, old_order_sig) = (
+                    tree.assets.len(),
+                    tree.styles.len(),
+                    paint_order_sig(&tree.paint_order),
+                );
+                let (changed, page_changed, resync) = frame.apply(tree);
+                resync_needed = resync;
                 let keybed = crate::ui::lua::keybed(&frame.keys);
                 let keys = (keybed != tree.keybed).then(|| {
                     tree.keybed = keybed;
                     KeyState::from_tree(tree)
                 });
-                (!changed.is_empty() || keys.is_some()).then(|| {
-                    let from = self.revision;
-                    self.revision += 1;
-                    TreePatch::from_diff(
-                        from,
-                        self.revision,
-                        tree,
-                        changed,
-                        true,
-                        old_assets,
-                        old_styles,
-                        None,
-                        None,
-                        keys,
-                    )
-                })
+                let paint_order = paint_order_diff(old_order_sig, &tree.paint_order, true);
+                (!changed.is_empty() || page_changed || keys.is_some() || paint_order.is_some())
+                    .then(|| {
+                        let from = self.revision;
+                        self.revision += 1;
+                        TreePatch::from_diff(
+                            from,
+                            self.revision,
+                            tree,
+                            changed,
+                            true,
+                            old_assets,
+                            old_styles,
+                            page_changed.then(|| tree.pages.clone()),
+                            paint_order,
+                            keys,
+                        )
+                    })
             }),
             Shown::Ksp(live) => {
                 let Some(face) = faces.get(usize::from(self.slot)).and_then(Option::as_ref) else {
-                    return;
+                    return false;
                 };
                 let library = RefCell::new(self.library.take());
                 let meta = |p: &str| {
@@ -390,25 +433,23 @@ impl View {
                         .meta(p)
                 };
                 let patch = whole.then(|| {
-                    let (old_len, old_assets, old_styles, old_order_len) = (
+                    let (old_len, old_assets, old_styles, old_order_sig) = (
                         live.tree.widgets.len(),
                         live.tree.assets.len(),
                         live.tree.styles.len(),
-                        live.tree.paint_order.as_ref().map(Vec::len),
+                        paint_order_sig(&live.tree.paint_order),
                     );
                     let changes: Changes = live.refresh(face, self.slot, &*frame, &meta);
-                    (!changes.is_empty()).then(|| {
+                    let same_len = live.tree.widgets.len() == old_len;
+                    let paint_order =
+                        paint_order_diff(old_order_sig, &live.tree.paint_order, same_len);
+                    (!changes.is_empty() || paint_order.is_some()).then(|| {
                         self.waves.fill(&mut live.tree);
                         let from = self.revision;
                         self.revision += 1;
                         let mut indices: Vec<usize> = changes.widgets.iter().map(|w| w.0).collect();
                         indices.sort_unstable();
                         indices.dedup();
-                        let same_len = live.tree.widgets.len() == old_len;
-                        let paint_order = (live.tree.paint_order.as_ref().map(Vec::len)
-                            != old_order_len
-                            || !same_len)
-                            .then(|| live.tree.paint_order.clone());
                         TreePatch::from_diff(
                             from,
                             self.revision,
@@ -432,6 +473,7 @@ impl View {
             self.push_patch(patch);
         }
         self.frame = Some(frame.kept());
+        resync_needed
     }
 
     #[must_use]
@@ -444,17 +486,134 @@ impl View {
     }
 
     pub fn tap(&mut self, widget: usize, value: f64) -> Option<Vec<(u8, i32, i64)>> {
+        Some(
+            self.tap_writes(widget, value)?
+                .into_iter()
+                .map(|(slot, id, _cell, v)| (slot, id, v))
+                .collect(),
+        )
+    }
+
+    pub fn tap_writes(&mut self, widget: usize, value: f64) -> Option<Vec<(u8, i32, u32, i64)>> {
         let Shown::Ksp(live) = &mut self.shown else {
             return None;
         };
         let slot = self.slot;
-        let set = live.tap(widget, value)?;
+        let set = live.tap_writes(widget, value)?;
         if let Some(w) = live.tree.widgets.get(widget).cloned() {
             self.bump_single_widget(widget, w);
         } else {
             self.revision += 1;
         }
-        Some(set.into_iter().map(|(id, v)| (slot, id, v)).collect())
+        Some(
+            set.into_iter()
+                .map(|(id, cell, v)| (slot, id, cell, v))
+                .collect(),
+        )
+    }
+
+    pub fn double_tap(
+        &mut self,
+        widget: usize,
+        position: [f64; 2],
+        keys: model::UiModifiers,
+    ) -> Option<Vec<(u8, i32, u32, i64)>> {
+        let Shown::Ksp(live) = &mut self.shown else {
+            return None;
+        };
+        let slot = self.slot;
+        let set = live.double_tap(widget, position, nui_modifiers(keys))?;
+        Some(
+            set.into_iter()
+                .map(|(id, cell, v)| (slot, id, cell, v))
+                .collect(),
+        )
+    }
+
+    pub fn drag(
+        &mut self,
+        widget: usize,
+        phase: kontra_lua::nui::DragPhase,
+        position: [f64; 2],
+        start_position: [f64; 2],
+        delta: [f64; 2],
+        keys: model::UiModifiers,
+    ) -> Option<Vec<(u8, i32, u32, i64)>> {
+        let Shown::Ksp(live) = &mut self.shown else {
+            return None;
+        };
+        let slot = self.slot;
+        let set = live.drag(
+            widget,
+            phase,
+            position,
+            start_position,
+            delta,
+            nui_modifiers(keys),
+        )?;
+        Some(
+            set.into_iter()
+                .map(|(id, cell, v)| (slot, id, cell, v))
+                .collect(),
+        )
+    }
+
+    #[must_use]
+    pub fn has_nui_meters(&self) -> bool {
+        matches!(&self.shown, Shown::Ksp(live) if live.has_meters())
+    }
+
+    /// Feeds live `[L, R]` audio peak levels (index 0 = Main, 1.. = buses) into a
+    /// `native_ui` page, pushing an incremental [`TreePatch`] only if any widget changed.
+    pub fn set_meters(&mut self, levels: &[[f64; 2]], path: Option<&Path>) -> bool {
+        let Shown::Ksp(live) = &mut self.shown else {
+            return false;
+        };
+        if !live.has_meters() {
+            return false;
+        }
+        let library = RefCell::new(self.library.take());
+        let meta = |p: &str| {
+            let path = path?;
+            library
+                .borrow_mut()
+                .get_or_insert_with(|| Library::open(path))
+                .meta(p)
+        };
+        let (old_len, old_assets, old_styles, old_order_len) = (
+            live.tree.widgets.len(),
+            live.tree.assets.len(),
+            live.tree.styles.len(),
+            live.tree.paint_order.as_ref().map(Vec::len),
+        );
+        let dirty = live.set_meters(levels, &meta);
+        self.library = library.into_inner();
+        if dirty.is_empty() {
+            return false;
+        }
+        let from = self.revision;
+        self.revision += 1;
+        let mut indices: Vec<usize> = dirty.into_iter().map(|w| w.0).collect();
+        indices.sort_unstable();
+        indices.dedup();
+        let same_len = live.tree.widgets.len() == old_len;
+        let paint_order = (live.tree.paint_order.as_ref().map(Vec::len) != old_order_len
+            || !same_len)
+            .then(|| live.tree.paint_order.clone());
+        let patch = TreePatch::from_diff(
+            from,
+            self.revision,
+            &live.tree,
+            indices,
+            same_len,
+            old_assets,
+            old_styles,
+            None,
+            paint_order,
+            None,
+        );
+        self.push_patch(patch);
+        true
     }
 
     #[must_use]
@@ -498,6 +657,49 @@ impl View {
             self.bump_single_widget(widget, w);
         }
         Some(param)
+    }
+
+    /// Updates a Falcon XML macro-page widget on a script-free [`Shown::Direct`] view
+    /// and returns `(macro_id, value)` for the engine's `ir::Source::Macro` channel.
+    pub(crate) fn apply_direct_macro(&mut self, widget: usize, value: f64) -> Option<(u16, f32)> {
+        if !matches!(self.shown, Shown::Direct(_)) || self.tree().source != model::Source::FalconLua
+        {
+            return None;
+        }
+        let (macro_id, next, out_val) = {
+            let w = self.tree().widgets.get(widget)?;
+            let macro_id = u16::try_from(w.source_id?).ok()?;
+            match &w.kind {
+                model::Kind::Button { .. } => {
+                    let on = value > 0.5;
+                    (
+                        macro_id,
+                        model::Value::Integer(i32::from(on)),
+                        if on { 1.0 } else { 0.0 },
+                    )
+                }
+                model::Kind::Menu { .. } => {
+                    let v = value.round() as i32;
+                    (macro_id, model::Value::Integer(v), f64::from(v))
+                }
+                model::Kind::Knob { range, .. } | model::Kind::Slider { range, .. } => {
+                    let v = value.clamp(range.min, range.max);
+                    (macro_id, model::Value::Real(v), v)
+                }
+                _ => return None,
+            }
+        };
+        let updated = {
+            let w = self.tree_mut().widgets.get_mut(widget)?;
+            (w.value.as_ref() != Some(&next)).then(|| {
+                w.value = Some(next);
+                w.clone()
+            })
+        };
+        if let Some(w) = updated {
+            self.bump_single_widget(widget, w);
+        }
+        Some((macro_id, out_val as f32))
     }
 
     #[must_use]
@@ -544,6 +746,8 @@ pub struct LookFrame {
     strings: Box<[(u32, Text)]>,
     page: Option<Page>,
     widgets: Box<[Option<WidgetLook>]>,
+    geoms: Box<[Option<WidgetGeom>]>,
+    lua_page: Option<PageGeom>,
     reads: Vec<u32>,
     texts: Box<[(u32, bool, Text)]>,
     images: Box<[(u32, bool, Text)]>,
@@ -553,6 +757,9 @@ pub struct LookFrame {
     keys: Vec<Key>,
     pressed_support: bool,
     message: Text,
+    lua_rev: Option<u64>,
+    lua_geom_rev: Option<u64>,
+    lua_page_rev: Option<u64>,
     state: Filled,
 }
 
@@ -581,6 +788,8 @@ impl LookFrame {
             strings: Box::default(),
             page: None,
             widgets: Box::default(),
+            geoms: Box::default(),
+            lua_page: None,
             reads: Vec::new(),
             texts: Box::default(),
             images: Box::default(),
@@ -590,8 +799,17 @@ impl LookFrame {
             keys: Vec::new(),
             pressed_support: false,
             message: Text::EMPTY,
+            lua_rev: None,
+            lua_geom_rev: None,
+            lua_page_rev: None,
             state: Filled::No,
         }
+    }
+
+    /// Whether the last [`Self::fill`] completed without overflowing any buffer.
+    #[must_use]
+    pub(crate) fn is_whole(&self) -> bool {
+        self.state == Filled::Whole
     }
 
     fn new(slot: u8, live: &Live, face: &Face, now: &dyn Looks) -> Box<Self> {
@@ -633,6 +851,7 @@ impl LookFrame {
         let indexed = || (0u32..).zip(&tree.widgets);
         Box::new(Self {
             widgets: vec![None; tree.widgets.len()].into(),
+            geoms: vec![None; tree.widgets.len()].into(),
             reads: readable(tree),
             texts: indexed()
                 .filter(|(_, w)| worded(&w.kind) || matches!(w.kind, model::Kind::Menu { .. }))
@@ -666,9 +885,52 @@ impl LookFrame {
         })
     }
 
-    fn apply(&mut self, tree: &mut model::Interface) -> Vec<usize> {
+    fn apply(&mut self, tree: &mut model::Interface) -> (Vec<usize>, bool, bool) {
         let mut texts = self.texts.iter().filter(|t| t.1).peekable();
         let mut changed = Vec::new();
+        let mut page_changed = false;
+        if let Some(pg) = self.lua_page.take()
+            && let Some(p) = tree.pages.first_mut()
+        {
+            let next_size = model::Size {
+                width: pg.width,
+                height: pg.height,
+            };
+            if p.size != next_size {
+                p.size = next_size;
+                page_changed = true;
+            }
+        }
+        for (n, geom) in self.geoms.iter_mut().enumerate() {
+            let Some(g) = geom.take() else { continue };
+            let Some(w) = tree.widgets.get_mut(n) else {
+                continue;
+            };
+            let next_rect = model::Rect {
+                x: g.x,
+                y: g.y,
+                width: if g.sized[0] { g.width } else { w.rect.width },
+                height: if g.sized[1] { g.height } else { w.rect.height },
+            };
+            let mut dirty = false;
+            if w.rect != next_rect {
+                w.rect = next_rect;
+                dirty = true;
+            }
+            if w.z != g.z {
+                w.z = g.z;
+                dirty = true;
+            }
+            if let Some(vp) = g.viewport
+                && w.viewport != Some(vp)
+            {
+                w.viewport = Some(vp);
+                dirty = true;
+            }
+            if dirty {
+                changed.push(n);
+            }
+        }
         for m in self.menus.iter().filter(|m| m.fresh) {
             if let Some(model::Kind::Menu { items }) =
                 tree.widgets.get_mut(m.n as usize).map(|w| &mut w.kind)
@@ -710,10 +972,16 @@ impl LookFrame {
             }
         }
         let reads = readable(tree);
-        self.reads.clear();
-        self.reads.extend(reads);
+        let resync = reads != self.reads;
+        if resync {
+            self.reads = reads;
+            // A hidden panel may have just become visible with children mutated in the
+            // same callback (`rev` unchanged); clear `lua_rev` so the follow-up look
+            // refreshes every newly-readable child.
+            self.lua_rev = None;
+        }
         sort_dedup(&mut changed);
-        changed
+        (changed, page_changed, resync)
     }
 
     /// Copies the reads out of `engine`; on the audio thread, in place.
@@ -747,46 +1015,101 @@ impl LookFrame {
         whole &= copy(&mut self.keys, engine.keys());
         self.pressed_support = engine.pressed_support();
         self.message = Text::from_str_cut(engine.last_message()).0;
-        for &n in &self.reads {
-            if let Some(look) = self.widgets.get_mut(n as usize) {
-                *look = engine.widget(self.slot, n);
-            }
-        }
-        let reads = &self.reads;
-        let visible = |n: &u32| reads.binary_search(n).is_ok();
-        for (n, has, text) in &mut *self.texts {
-            *has = visible(n) && engine.widget_text(self.slot, *n, text);
-        }
-        for (n, has, path) in &mut *self.images {
-            *has = visible(n) && engine.widget_image(self.slot, *n, path);
-        }
-        for (n, has, cells) in &mut *self.arrays {
-            *has = visible(n) && vm.is_some_and(|vm| vm.widget_cells(*n, cells));
-        }
-        for m in &mut *self.menus {
-            m.fresh = false;
-            let look = visible(&m.n)
-                .then(|| self.widgets.get(m.n as usize).copied().flatten())
-                .flatten();
-            let (Some(look), Some(vm)) = (look, vm) else {
-                continue;
-            };
-            if m.revision == Some(look.items) {
-                continue;
-            }
-            m.items.clear();
-            let mut text = Text::EMPTY;
-            let mut fits = true;
-            while vm.widget_item(m.n, m.items.len() as u32, &mut text) {
-                if m.items.len() == m.items.capacity() {
-                    fits = false;
-                    break;
+        let (lua_rev, lua_geom_rev, lua_page_rev) =
+            vm.map_or((0, 0, 0), kontra_engine::Vm::ui_revisions);
+        let mut geom_changed = false;
+        let mut page_changed = false;
+        if !self.geoms.is_empty() {
+            geom_changed = lua_geom_rev > 0 && self.lua_geom_rev != Some(lua_geom_rev);
+            if geom_changed {
+                if let Some(vm) = vm {
+                    for (n, slot) in self.geoms.iter_mut().enumerate() {
+                        *slot = u32::try_from(n).ok().and_then(|i| vm.widget_geom(i));
+                    }
                 }
-                m.items.push(text);
+            } else {
+                for slot in &mut *self.geoms {
+                    *slot = None;
+                }
             }
-            whole &= fits;
-            m.fresh = fits;
-            m.revision = fits.then_some(look.items);
+            page_changed = lua_page_rev > 0 && self.lua_page_rev != Some(lua_page_rev);
+            if page_changed {
+                self.lua_page = vm.and_then(kontra_engine::Vm::page_geom);
+            } else {
+                self.lua_page = None;
+            }
+        }
+        let lua_unchanged =
+            !self.widgets.is_empty() && lua_rev > 0 && self.lua_rev == Some(lua_rev);
+        if lua_unchanged {
+            for look in &mut *self.widgets {
+                *look = None;
+            }
+            for (_, has, _) in &mut *self.texts {
+                *has = false;
+            }
+            for (_, has, _) in &mut *self.images {
+                *has = false;
+            }
+            for (_, has, _) in &mut *self.arrays {
+                *has = false;
+            }
+            for m in &mut *self.menus {
+                m.fresh = false;
+            }
+        } else {
+            for &n in &self.reads {
+                if let Some(look) = self.widgets.get_mut(n as usize) {
+                    *look = engine.widget(self.slot, n);
+                }
+            }
+            let reads = &self.reads;
+            let visible = |n: &u32| reads.binary_search(n).is_ok();
+            for (n, has, text) in &mut *self.texts {
+                *has = visible(n) && engine.widget_text(self.slot, *n, text);
+            }
+            for (n, has, path) in &mut *self.images {
+                *has = visible(n) && engine.widget_image(self.slot, *n, path);
+            }
+            for (n, has, cells) in &mut *self.arrays {
+                *has = visible(n) && vm.is_some_and(|vm| vm.widget_cells(*n, cells));
+            }
+            for m in &mut *self.menus {
+                m.fresh = false;
+                let look = visible(&m.n)
+                    .then(|| self.widgets.get(m.n as usize).copied().flatten())
+                    .flatten();
+                let (Some(look), Some(vm)) = (look, vm) else {
+                    continue;
+                };
+                if m.revision == Some(look.items) {
+                    continue;
+                }
+                m.items.clear();
+                let mut text = Text::EMPTY;
+                let mut fits = true;
+                while vm.widget_item(m.n, m.items.len() as u32, &mut text) {
+                    if m.items.len() == m.items.capacity() {
+                        fits = false;
+                        break;
+                    }
+                    m.items.push(text);
+                }
+                whole &= fits;
+                m.fresh = fits;
+                m.revision = fits.then_some(look.items);
+            }
+            if whole && !self.widgets.is_empty() && lua_rev > 0 {
+                self.lua_rev = Some(lua_rev);
+            }
+        }
+        if whole {
+            if geom_changed {
+                self.lua_geom_rev = Some(lua_geom_rev);
+            }
+            if page_changed {
+                self.lua_page_rev = Some(lua_page_rev);
+            }
         }
         self.state = if whole {
             Filled::Whole
@@ -820,6 +1143,7 @@ impl LookFrame {
             cells: self.cells.clone(),
             strings: self.strings.clone(),
             widgets: self.widgets.clone(),
+            geoms: self.geoms.clone(),
             reads: self.reads.clone(),
             arrays: self.arrays.clone(),
             menus: self
@@ -952,12 +1276,12 @@ mod tests {
         let mut frame = LookFrame::lua(0, &tree);
         frame.arrays[0].1 = true;
         frame.arrays[0].2.copy_from_slice(&[0.25, 0.75]);
-        assert!(!frame.apply(&mut tree).is_empty());
+        assert!(!frame.apply(&mut tree).0.is_empty());
         assert_eq!(
             tree.widgets[0].value,
             Some(model::Value::Reals(vec![0.25, 0.75]))
         );
-        assert!(frame.apply(&mut tree).is_empty());
+        assert!(frame.apply(&mut tree).0.is_empty());
     }
 
     #[test]
@@ -985,12 +1309,205 @@ mod tests {
         menu.items
             .extend([Text::from_str_cut("a").0, Text::from_str_cut("b").0]);
         menu.fresh = true;
-        assert!(!frame.apply(&mut tree).is_empty());
+        assert!(!frame.apply(&mut tree).0.is_empty());
         let model::Kind::Menu { items } = &tree.widgets[0].kind else {
             panic!("a menu");
         };
         let texts: Vec<_> = items.iter().map(|i| (i.text.as_str(), i.value)).collect();
         assert_eq!(texts, [("a", 1), ("b", 2)]);
-        assert!(frame.apply(&mut tree).is_empty());
+        assert!(frame.apply(&mut tree).0.is_empty());
+    }
+
+    #[test]
+    fn lua_rev_resyncs_newly_revealed_panel_child_mutated_in_same_callback() {
+        use crate::rack::{Rack, Store, StoreConfig, ir};
+
+        let source = r#"
+            local tab = Panel{"Tab", bounds={0, 0, 200, 100}, visible=false}
+            local child = tab:Knob{"Cutoff", 0.2, 0, 1, pos={10, 10}}
+            local show = OnOffButton{"Show", false, pos={0, 110}}
+            show.changed = function(self)
+                child.value = 0.85
+                tab.visible = true
+            end
+        "#;
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let (mut rack, mut audio) = Rack::new(48_000, store, 64);
+        let mut inst = ir::Instrument::DEFAULT;
+        inst.scripts.push(ir::Script {
+            name: "main".into(),
+            slot: 0,
+            dialect: ir::Dialect::Lua,
+            source: source.into(),
+            saved: Vec::new(),
+            data: Vec::new(),
+            links: Vec::new(),
+            container: None,
+            player: false,
+            midi_channel: None,
+        });
+        rack.load_ir(0, inst, None).unwrap();
+        for _ in 0..2 {
+            rack.tick();
+            audio.process(64, &[]);
+        }
+        rack.tick();
+        let view0 = rack.parts()[0].as_ref().unwrap().view.as_ref().unwrap();
+        assert!(view0.tree().widgets[0].hidden);
+        assert_eq!(view0.tree().widgets[1].value, Some(model::Value::Real(0.2)));
+
+        // Trigger show button (widget 2): mutates child.value = 0.85 AND tab.visible = true in one callback.
+        rack.control(0, 2, None, 1.0, model::UiModifiers::default());
+        // Pass 1: LookFrame reads tab (visible=true), expands reads -> sets look_needed=true & resets lua_rev.
+        // Pass 2: follow-up LookFrame reads newly-revealed child (0.85) even with unchanged rev.
+        for _ in 0..4 {
+            audio.process(64, &[]);
+            rack.tick();
+        }
+        let view = rack.parts()[0].as_ref().unwrap().view.as_ref().unwrap();
+        assert!(!view.tree().widgets[0].hidden);
+        assert_eq!(
+            view.tree().widgets[1].value,
+            Some(model::Value::Real(0.85)),
+            "newly-revealed child mutated in same callback must not remain stale"
+        );
+    }
+
+    #[test]
+    fn lua_runtime_geometry_z_viewport_and_page_size_sync_via_look_frame() {
+        use crate::rack::{Rack, Store, StoreConfig, ir};
+
+        let source = r#"
+            setSize(400, 200)
+            local a = Label{"A", bounds={10, 20, 80, 30}}
+            local b = Panel{"B", bounds={100, 20, 120, 60}}
+            local go = OnOffButton{"Go", false, pos={0, 0}}
+            go.changed = function(self)
+                a:setBounds(55, 65, 140, 44)
+                a:toFront()
+                b.viewX = 12
+                b.viewY = 34
+                setSize(640, 360)
+            end
+        "#;
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let (mut rack, mut audio) = Rack::new(48_000, store, 64);
+        let mut inst = ir::Instrument::DEFAULT;
+        inst.scripts.push(ir::Script {
+            name: "main".into(),
+            slot: 0,
+            dialect: ir::Dialect::Lua,
+            source: source.into(),
+            saved: Vec::new(),
+            data: Vec::new(),
+            links: Vec::new(),
+            container: None,
+            player: false,
+            midi_channel: None,
+        });
+        rack.load_ir(0, inst, None).unwrap();
+        for _ in 0..2 {
+            rack.tick();
+            audio.process(64, &[]);
+        }
+        rack.tick();
+        let view0 = rack.parts()[0].as_ref().unwrap().view.as_ref().unwrap();
+        let rev_before = view0.revision;
+        assert_eq!(
+            view0.tree().pages[0].size,
+            model::Size {
+                width: 400.0,
+                height: 200.0
+            }
+        );
+
+        rack.control(0, 2, None, 1.0, model::UiModifiers::default());
+        for _ in 0..4 {
+            audio.process(64, &[]);
+            rack.tick();
+        }
+        let view = rack.parts()[0].as_ref().unwrap().view.as_ref().unwrap();
+        assert_eq!(
+            view.tree().pages[0].size,
+            model::Size {
+                width: 640.0,
+                height: 360.0
+            }
+        );
+        assert_eq!(
+            view.tree().widgets[0].rect,
+            model::Rect::new(55, 65, 140, 44)
+        );
+        assert!(
+            view.tree().widgets[0].z > view.tree().widgets[1].z,
+            "toFront must raise widget z above siblings"
+        );
+        assert_eq!(view.tree().widgets[1].viewport, Some([12, 34]));
+        let patches = view.patches_since(rev_before).unwrap();
+        assert!(
+            patches.iter().any(|p| p.page.is_some()),
+            "runtime setSize must publish page in TreePatch"
+        );
+    }
+
+    #[test]
+    fn in_place_paint_order_permutation_publishes_in_tree_patch() {
+        let mut base = model::Interface::default();
+        base.pages.push(model::Page {
+            size: model::Size {
+                width: 200.0,
+                height: 100.0,
+            },
+            ..Default::default()
+        });
+        base.widgets.push(model::Widget::new(
+            "a",
+            model::PageRef(0),
+            model::Rect::new(0, 0, 50, 50),
+            model::Kind::Label,
+        ));
+        base.widgets.push(model::Widget::new(
+            "b",
+            model::PageRef(0),
+            model::Rect::new(10, 10, 50, 50),
+            model::Kind::Label,
+        ));
+        base.paint_order = Some(vec![model::WidgetRef(0), model::WidgetRef(1)]);
+
+        let old_sig = paint_order_sig(&base.paint_order);
+        let mut updated = base.clone();
+        // In-place Z-order swap: identical widget count & identical paint_order.len() == 2!
+        updated.paint_order = Some(vec![model::WidgetRef(1), model::WidgetRef(0)]);
+        let diff_order = paint_order_diff(old_sig, &updated.paint_order, true);
+        assert_eq!(
+            diff_order,
+            Some(Some(vec![model::WidgetRef(1), model::WidgetRef(0)])),
+            "in-place paint_order permutation must publish even when lengths match"
+        );
+        let patch =
+            TreePatch::from_diff(0, 1, &updated, vec![], true, 0, 0, None, diff_order, None);
+        let mut client = base.clone();
+        patch.apply(&mut client);
+        assert_eq!(client.paint_order, updated.paint_order);
+        // Unchanged order must produce None.
+        let sig2 = paint_order_sig(&updated.paint_order);
+        assert_eq!(paint_order_diff(sig2, &updated.paint_order, true), None);
+    }
+
+    #[test]
+    fn falcon_macro_page_direct_view_updates_widget_and_returns_macro_id() {
+        let xml = r#"<Program Name="Pad">
+            <ControlSignalSources>
+                <ConstantModulation Name="Macro 1" DisplayName="Cutoff" Public="1" Value="0.25" Style="Knob"/>
+            </ControlSignalSources>
+        </Program>"#;
+        let mp = kontra_format_uvi::parse_macro_page(xml).unwrap();
+        let tree = crate::ui::lua::macro_page(&mp, &|_| None);
+        let mut view = View::direct(tree);
+        assert_eq!(view.tree().widgets[0].value, Some(model::Value::Real(0.25)));
+        let rev_before = view.revision;
+        assert_eq!(view.apply_direct_macro(0, 0.75), Some((0, 0.75)));
+        assert_eq!(view.tree().widgets[0].value, Some(model::Value::Real(0.75)));
+        assert!(view.revision > rev_before);
     }
 }

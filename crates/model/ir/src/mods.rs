@@ -61,27 +61,51 @@ pub struct Transfer {
 /// Taps of [`Transfer::smoothed`] over five time constants.
 const SMOOTH_TAPS: usize = 20;
 
+/// Step multiplier `5 / (SMOOTH_TAPS - 1)` for [`Transfer::smoothed`].
+const SMOOTH_STEP: f32 = 5.0 / (SMOOTH_TAPS - 1) as f32;
+
+/// Normalized trapezoidal weights `end_j * exp(-5 * j / 19) / norm` for
+/// [`Transfer::smoothed`]. Because `-back / smooth_s = -5 * j / 19`, the
+/// weights are compile-time constants independent of `smooth_s`, eliminating
+/// 20 `exp()` calls and 21 divisions per evaluation.
+const SMOOTH_WEIGHTS: [f32; SMOOTH_TAPS] = [
+    1.317_122_9e-1,
+    2.024_735_5e-1,
+    1.556_253_3e-1,
+    1.196_168_2e-1,
+    9.193_994e-2,
+    7.066_693e-2,
+    5.431_605e-2,
+    4.174_843e-2,
+    3.208_87e-2,
+    2.466_403_5e-2,
+    1.895_728_3e-2,
+    1.457_095_7e-2,
+    1.119_953_7e-2,
+    8.608_194e-3,
+    6.616_434_5e-3,
+    5.085_527_4e-3,
+    3.908_840_7e-3,
+    3.004_415_2e-3,
+    2.309_255_2e-3,
+    8.874_705e-4,
+];
+
 impl Transfer {
     /// The output smoothed by [`Self::smooth_s`]: `at(back)` is the table's
     /// output `back` seconds ago, averaged under `e^(−back/τ)` (a one-pole's
     /// impulse response) over five time constants.
+    #[inline]
     pub fn smoothed(&self, mut at: impl FnMut(f32) -> Option<f32>) -> Option<f32> {
         if self.smooth_s <= 0.0 {
             return at(0.0);
         }
-        let (mut sum, mut norm) = (0.0, 0.0);
-        for j in 0..SMOOTH_TAPS {
-            let back = 5.0 * self.smooth_s * j as f32 / (SMOOTH_TAPS - 1) as f32;
-            let end = if j == 0 || j == SMOOTH_TAPS - 1 {
-                0.5
-            } else {
-                1.0
-            };
-            let w = end * (-back / self.smooth_s).exp();
-            sum += w * at(back)?;
-            norm += w;
+        let dt = self.smooth_s * SMOOTH_STEP;
+        let mut sum = 0.0f32;
+        for (j, &w) in SMOOTH_WEIGHTS.iter().enumerate() {
+            sum = w.mul_add(at(dt * j as f32)?, sum);
         }
-        Some(sum / norm)
+        Some(sum)
     }
     /// The table's output for `x`, clamped to 0..=1; an empty table passes
     /// `x` through.
@@ -422,6 +446,61 @@ mod tests {
                 let x = k as f32 / 10.0;
                 assert!(c.gain(-1.0, x) <= 1.0 + 1e-6);
             }
+        }
+    }
+
+    #[test]
+    fn transfer_smoothed_matches_f64_exponential_oracle() {
+        use super::{SMOOTH_TAPS, Transfer};
+
+        let oracle = |smooth_s: f64, f: &dyn Fn(f64) -> f64| -> f64 {
+            if smooth_s <= 0.0 {
+                return f(0.0);
+            }
+            let (mut sum, mut norm) = (0.0f64, 0.0f64);
+            for j in 0..SMOOTH_TAPS {
+                let back = 5.0 * smooth_s * j as f64 / (SMOOTH_TAPS - 1) as f64;
+                let end = if j == 0 || j == SMOOTH_TAPS - 1 {
+                    0.5
+                } else {
+                    1.0
+                };
+                let w = end * (-back / smooth_s).exp();
+                sum += w * f(back);
+                norm += w;
+            }
+            sum / norm
+        };
+
+        for smooth_s in [0.0f32, 0.005, 0.076_895_3, 0.5, 2.0] {
+            let t = Transfer {
+                smooth_s,
+                ..Transfer::default()
+            };
+            // Constant signal must be preserved to < 1e-6 (weights sum to 1).
+            let got_const = t.smoothed(|_| Some(0.75));
+            assert!(got_const.is_some_and(|v| (v - 0.75).abs() < 1e-6));
+
+            // Sinusoidal signal against f64 trapezoidal exp(-back/tau) oracle.
+            let got_sin = t.smoothed(|back| Some((3.7 * back + 0.4).sin()));
+            let want_sin = oracle(f64::from(smooth_s), &|back| (3.7 * back + 0.4).sin());
+            assert!(
+                got_sin.is_some_and(|v| (f64::from(v) - want_sin).abs() < 1e-6),
+                "smooth_s={smooth_s}: got={got_sin:?} want={want_sin}"
+            );
+
+            // Step response against f64 oracle.
+            let got_step = t.smoothed(|back| Some(if back < 0.1 { 1.0 } else { 0.0 }));
+            let want_step = oracle(f64::from(smooth_s), &|back| {
+                if back < 0.1 { 1.0 } else { 0.0 }
+            });
+            assert!(
+                got_step.is_some_and(|v| (f64::from(v) - want_step).abs() < 1e-6),
+                "smooth_s={smooth_s}: got={got_step:?} want={want_step}"
+            );
+
+            // None short-circuit propagation.
+            assert_eq!(t.smoothed(|_| None), None);
         }
     }
 }

@@ -81,6 +81,57 @@ for r in fmt_rows:
 assert len(fmt_unseen) > 0, "corpus-absent classes must report unseen, not done"
 assert not any(r["status"] == "done" for r in fmt_rows), "ni-file classes with 0 objects must not report done"
 
+# Adversarial anti-Goodharting checks directly on parity-board.py:
+# 1. NeedsIr and Sidechain modulation targets MUST NEVER grade `done` or `tested`.
+mod_rows = {r["id"]: r for r in board.modulation_targets()}
+for unwired in ("kontakt.par.MOD_formantShift", "kontakt.par.MOD_overlap", "kontakt.par.MOD_scLevelB00"):
+    assert unwired in mod_rows, f"missing mod target row: {unwired}"
+    assert mod_rows[unwired]["status"] not in ("done", "tested"), f"unwired mod target Goodharted: {mod_rows[unwired]}"
+assert mod_rows["kontakt.par.MOD_volume"]["status"] in ("done", "tested"), mod_rows["kontakt.par.MOD_volume"]
+
+# 2. Comment lines (`// ...`) MUST NEVER match via find_regex.
+with tempfile.TemporaryDirectory() as td:
+    fake_rs = pathlib.Path(td) / "comment_only.rs"
+    fake_rs.write_text("// set_engine_par($ENGINE_PAR_VOLUME, 0, 0, -1, -1)\n/* play_note(60, 100, 0, 0) */\n")
+    old_root = board.ROOT
+    try:
+        board.ROOT = pathlib.Path(td)
+        board._TEXT_CACHE.clear()
+        board._CODE_CACHE.clear()
+        assert board.find_regex([fake_rs], board.re.compile(r"\bset_engine_par\b")) is None
+        assert board.find_regex([fake_rs], board.re.compile(r"\bplay_note\b")) is None
+        # 3. MockHost test file MUST NEVER qualify as real-Engine test file.
+        mock_rs = pathlib.Path(td) / "mock_test.rs"
+        mock_rs.write_text("struct MockHost;\nimpl HostApi for MockHost {}\nfn t() { Engine::new(); }\n")
+        assert not board._is_real_engine_test_file("mock_test.rs"), "MockHost file must be rejected"
+    finally:
+        board.ROOT = old_root
+        board._TEXT_CACHE.clear()
+        board._CODE_CACHE.clear()
+
+# 4. HeldOnly ($ENGINE_PAR_POST_FX_SLOT) and silent no-op / dead-store KSP commands MUST NOT pass.
+ksp_rows, par_rows = board.kontakt_ksp_and_params(manual, status)
+ksp_by_id = {r["id"]: r for r in ksp_rows}
+par_by_id = {r["id"]: r for r in par_rows}
+assert par_by_id["kontakt.par.ENGINE_PAR_POST_FX_SLOT"]["status"] not in ("done", "tested")
+assert ksp_by_id["kontakt.ksp.cmd.set_voice_limit"]["status"] == "tested"
+assert ksp_by_id["kontakt.ksp.cmd.dont_use_machine_mode"]["status"] not in ("done", "tested")
+assert ksp_by_id["kontakt.ksp.cmd.will_never_terminate"]["status"] not in ("done", "tested")
+
+# 5. Unimplemented UVI XML FX / dead __midi_flags Lua globals MUST NOT pass,
+# while Phase B ABI-exact fixes (`AnalogChorus`, `Rotary`, `polyAfterTouch`, `onProgramChange`) now pass.
+uvi_rows = {r["id"]: r for r in board.uvi()}
+assert uvi_rows["uvi.dsp.AnalogFlanger.ir"]["status"] not in ("done", "tested"), uvi_rows["uvi.dsp.AnalogFlanger.ir"]
+assert uvi_rows["uvi.dsp.Autopan.ir"]["status"] not in ("done", "tested"), uvi_rows["uvi.dsp.Autopan.ir"]
+assert uvi_rows["uvi.api.enable_data_entry_as_cc"]["status"] not in ("done", "tested"), uvi_rows["uvi.api.enable_data_entry_as_cc"]
+assert uvi_rows["uvi.api.enable_rpn_as_cc"]["status"] not in ("done", "tested"), uvi_rows["uvi.api.enable_rpn_as_cc"]
+assert uvi_rows["uvi.dsp.AnalogChorus.ir"]["status"] in ("done", "tested"), uvi_rows["uvi.dsp.AnalogChorus.ir"]
+assert uvi_rows["uvi.dsp.Rotary.ir"]["status"] in ("done", "tested"), uvi_rows["uvi.dsp.Rotary.ir"]
+assert uvi_rows["uvi.api.polyAfterTouch"]["status"] == "tested", uvi_rows["uvi.api.polyAfterTouch"]
+assert uvi_rows["uvi.api.onProgramChange"]["status"] == "tested", uvi_rows["uvi.api.onProgramChange"]
+# MockHost-only UVI function (`beat2ms`) MUST NOT grade `tested`
+assert uvi_rows["uvi.api.beat2ms"]["status"] != "tested", uvi_rows["uvi.api.beat2ms"]
+
 r = subprocess.run([sys.executable, str(HERE / "parity-board.py"), "--check"], capture_output=True, text=True)
 assert r.returncode == 0, r.stderr or r.stdout
 print("parity board ok")

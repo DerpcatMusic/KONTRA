@@ -24,16 +24,18 @@ mod wavetable;
 pub use address::{EnvStage, LfoParam, ModRoute, ParamAddr, RouteLaw, Scope};
 pub use bus::{Bus, BusSend};
 pub use drive::{
-    AmpStack, AmpVoicing, Cabinet, Clipper, ColorSat, Converter, Crush, DriveCurve, EffectParam,
-    KnobModel, KnobTarget, Overdrive, RackAt, RingMod, RingSource, Shaper, SlotKnob, SlotLaw,
-    SlotShape, SlotShapes, SlotType,
+    AmpStack, AmpVoicing, BigFuzz, Cabinet, Chainsaw, Clipper, ColorSat, Converter, Crush,
+    DriveCurve, EffectParam, EpPreampModel, EpPreamps, Fuzz, KnobModel, KnobTarget, Overdrive,
+    RackAt, RingMod, RingSource, Shaper, SlotKnob, SlotLaw, SlotShape, SlotShapes, SlotType,
+    Superfast100, SuperfastChannel,
 };
 pub use effects::{
-    COMB_LOWEST_HZ, Cascade, CascadeStage, Clocked, ClockedShape, Comb, CombBank, CombMode,
-    Compressor, Delay, DelayTime, Detector, DualDelay, ENSEMBLE_VOICES, Ensemble, EnsembleVoices,
-    Formant, IDENTITY, ImpulseCuts, ImpulseKnob, Limiter, Matrix, Notches, Phaser, Polarity,
-    Reverb, ScanShape, Scanner, Shifter, SpectralMorph, StereoDetune, Strip, Transient, VowelSet,
-    Wah,
+    AutoWah, AutoWahMode, COMB_LOWEST_HZ, Cascade, CascadeStage, Clocked, ClockedShape, Comb,
+    CombBank, CombMode, CompLinkMode, Compressor, Delay, DelayTime, DelightType, Detector,
+    DualDelay, ENSEMBLE_VOICES, Ensemble, EnsembleVoices, Formant, Gate, IDENTITY, ImpulseCuts,
+    ImpulseKnob, Limiter, Matrix, MultibandBand, MultibandComp, Notches, Phaser, Polarity, Reverb,
+    ReverbDelight, ScanShape, Scanner, Shifter, SpectralMorph, StereoDetune, Strip, SurroundPanner,
+    Transient, Tremolo, TremoloShape, VowelSet, Wah,
 };
 pub use engine_par::{
     Drives, EnginePar, HeldSet, ParRole, ScriptPar, ZonePar, held_key, unit_read,
@@ -127,7 +129,69 @@ pub struct Instrument {
     /// Optional dynamic multi-channel audio routing DAG (IR vNext Phase 3).
     /// When `None`, the engine runs the standard bus/insert/send/main racks.
     pub graph: Option<AudioGraph>,
+    /// Continuous hi-hat pedal curve, transmute, and chick/splash parameters.
+    pub hat_control: Option<HatControl>,
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Hi-hat pedal response curve and clamping parameters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HatCurve {
+    pub lo: u8,
+    pub hi: u8,
+    pub lim: u8,
+    pub gamma: f32,
+    pub high_is_closed: bool,
+}
+
+impl Default for HatCurve {
+    fn default() -> Self {
+        Self {
+            lo: 0,
+            hi: 127,
+            lim: 127,
+            gamma: 1.0,
+            high_is_closed: true,
+        }
+    }
+}
+
+/// Hi-hat pedal synthesis and ringing-voice transmute crossfade parameters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HatControl {
+    pub cc: u8,
+    pub curve: HatCurve,
+    pub transmute_enabled: bool,
+    pub transmute_crossfade_ms: f32,
+    pub transmute_loss_db: f32,
+    pub transmute_match_phase: bool,
+    pub chick_enabled: bool,
+    pub chick_key: u8,
+    pub closed_threshold: u8,
+    pub splash_enabled: bool,
+    pub splash_key: u8,
+    pub splash_sensitivity: f32,
+    pub held_grab_threshold: u8,
+}
+
+impl Default for HatControl {
+    fn default() -> Self {
+        Self {
+            cc: 4,
+            curve: HatCurve::default(),
+            transmute_enabled: false,
+            transmute_crossfade_ms: 35.0,
+            transmute_loss_db: 3.0,
+            transmute_match_phase: true,
+            chick_enabled: false,
+            chick_key: 44,
+            closed_threshold: 105,
+            splash_enabled: false,
+            splash_key: 46,
+            splash_sensitivity: 0.65,
+            held_grab_threshold: 64,
+        }
+    }
 }
 
 impl Instrument {
@@ -162,6 +226,7 @@ impl Instrument {
         knob_blends: Vec::new(),
         knob_lfos: Vec::new(),
         graph: None,
+        hat_control: None,
         diagnostics: Vec::new(),
     };
 }
@@ -192,6 +257,10 @@ pub struct Impulse {
     /// That window over the whole response too, at `length` 1. One window
     /// either way, chosen from the length the response is prepared at now.
     pub window_whole: bool,
+    /// Sample-rate divisor (`>= 1.0`) applied by bandlimiting/resampling the prepared response.
+    pub rate_divisor: f32,
+    /// Optional normalized (`0.0..=1.0`) boundary separating early reflections from late tail.
+    pub er_lr_boundary: Option<f32>,
 }
 
 impl Impulse {
@@ -211,6 +280,8 @@ impl Impulse {
         size: [1.0, 1.0],
         length: 1.0,
         window_whole: false,
+        rate_divisor: 1.0,
+        er_lr_boundary: None,
     };
 }
 
@@ -341,10 +412,10 @@ pub struct Group {
     pub start: Vec<(Join, StartRule)>,
     /// Voices of this group that may sound at once.
     pub polyphony: Option<u16>,
-    /// Voices of this group stop when a voice of that voice group (index
-    /// into [`Instrument::voice_groups`]) starts, as their own voice group
-    /// stops a voice (hi-hat choke).
-    pub off_by: Option<usize>,
+    /// Voices of this group stop when a voice of any of these voice groups
+    /// (indices into [`Instrument::voice_groups`]) starts, as their own
+    /// voice group stops a voice (hi-hat choke).
+    pub off_by: Vec<usize>,
     pub bus: usize,
     /// Saved unloaded: no preload until a script loads it.
     pub purged: bool,
@@ -388,7 +459,29 @@ pub struct Group {
     /// Each modulator's route names, in route order, carried or not: what
     /// scripts find routes by.
     pub routes: Vec<Routes>,
+    /// Event-driven note triggers: when an event happens on a key this group
+    /// covers, trigger another key with a fixed or inherited velocity.
+    pub relays: Vec<Relay>,
     pub zones: Vec<Zone>,
+}
+
+/// What event on a key triggers a [`Relay`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RelayOn {
+    /// Note-off on the key.
+    NoteOff,
+    /// Polyphonic aftertouch on the key rising above `threshold` (`0..=127`).
+    Aftertouch { threshold: u8 },
+}
+
+/// An event-driven note trigger attached to a [`Group`]: when `on` occurs on
+/// a key the group covers, trigger `key` with `velocity` (`None`: the
+/// triggering note's velocity, or 1 when unknown).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Relay {
+    pub on: RelayOn,
+    pub key: u8,
+    pub velocity: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -421,7 +514,7 @@ impl Group {
         offset_limited: false,
         pressure_stop: None,
         release_group: None,
-        off_by: None,
+        off_by: Vec::new(),
         bus: 0,
         purged: false,
         muted: false,
@@ -440,6 +533,7 @@ impl Group {
         blends: Vec::new(),
         followers: Vec::new(),
         routes: Vec::new(),
+        relays: Vec::new(),
         zones: Vec::new(),
     };
 
@@ -592,6 +686,8 @@ pub struct Envelope {
     pub lag: f32,
     /// Silent time before the attack, independent of its duration.
     pub delay: f32,
+    /// Seconds held after release trigger before the release fade begins.
+    pub release_delay: f32,
     /// The voice gain is `floor + depth·level`: a volume route's intensity
     /// below full either scales the envelope or keeps a floor under it.
     pub floor: f32,
@@ -613,6 +709,7 @@ impl Envelope {
         release_shape: 0.0,
         lag: 0.0,
         delay: 0.0,
+        release_delay: 0.0,
         floor: 0.0,
         depth: 1.0,
         one_shot: false,
@@ -1102,6 +1199,28 @@ pub enum EffectKind {
     ColorSat(ColorSat),
     /// A dynamic four-band spectral/formant morphing filter, in place.
     SpectralMorph(SpectralMorph),
+    /// A frequency-selective noise gate and downward expander, in place.
+    Gate(Gate),
+    /// An envelope-follower and LFO-modulated resonant auto-wah, in place.
+    AutoWah(AutoWah),
+    /// A stereo amplitude tremolo and auto-panner, in place.
+    Tremolo(Tremolo),
+    /// A three-band crossover dynamics compressor, in place.
+    MultibandComp(MultibandComp),
+    /// A combo reverb tank, tone stack, and bias tremolo, in place.
+    ReverbDelight(ReverbDelight),
+    /// A 2D surround panner downmixed to stereo, in place.
+    SurroundPanner(SurroundPanner),
+    /// A high-gain three-channel tube amplifier, in place.
+    Superfast100(Superfast100),
+    /// A dual-gyrator high-gain distortion pedal, in place.
+    Chainsaw(Chainsaw),
+    /// An electric-piano preamp with EQ and stereo tremolo, in place.
+    EpPreamps(EpPreamps),
+    /// A vintage asymmetric transistor fuzz pedal, in place.
+    Fuzz(Fuzz),
+    /// A dual-stage diode fuzz pedal with mid-scoop tone stack, in place.
+    BigFuzz(BigFuzz),
     /// Not carried, an insert: audio passes unchanged (its output gain trims
     /// processing that does not run); the translator reports it.
     Other,
@@ -1131,6 +1250,34 @@ pub struct Filter {
     pub q_octaves: f32,
 }
 
+/// Pass topology for [`Ladder::Ar`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArMode {
+    #[default]
+    Low,
+    Band,
+    High,
+}
+
+/// Tap mode for [`Ladder::Monark`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MonarkMode {
+    Lp1,
+    Lp2,
+    #[default]
+    Lp4,
+    Bp,
+}
+
+/// Dual routing mode for [`Ladder::SvDual`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SvDualMode {
+    #[default]
+    ParLpHp,
+    ParBpBp,
+    SerLpHp,
+}
+
 /// Alternative filter kernels. Ladder taps 1..=12 select low 1..4 poles,
 /// high 1..4, band 2 and 4, then peak and notch, or notch 2 and 4.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1145,6 +1292,32 @@ pub enum Ladder {
     Explicit { taps: u8, fat: f32 },
     /// A two-pole Sallen-Key, low (`morph` 1) to high (0), its feedback curve `[a, b]`.
     SallenKey { morph: f32, curve: [f32; 2] },
+    /// Nonlinear 4-pole transistor ladder filter.
+    Monark(MonarkMode),
+    /// Nonlinear 2/4-pole morphing Sallen-Key AR filter.
+    Ar {
+        mode: ArMode,
+        pole_morph: f32,
+        curve: [f32; 2],
+    },
+    /// Nonlinear 2-pole resonant filter.
+    Daft,
+    /// Series 1- or 2-pole TPT high-pass (`hp_hz`) and low-pass (`Filter::hz`).
+    SimpleLpHp { hp_hz: f32 },
+    /// Dual nonlinear Sallen-Key filter (HP + LP in series or parallel).
+    DualSkf {
+        hp_hz: f32,
+        hp_res: f32,
+        lp_res: f32,
+        drive: f32,
+        parallel: bool,
+    },
+    /// Dual ZDF state-variable filter (`ParLpHp`, `ParBpBp`, `SerLpHp`).
+    SvDual {
+        mode: SvDualMode,
+        bandwidth: f32,
+        morph: f32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1170,9 +1343,20 @@ pub enum Shape {
     Peak,
     LowShelf,
     HighShelf,
+    /// A 12 dB/octave high-pass (low cut) at `hz` with resonance `q`; no gain.
+    HighPass,
+    /// A 12 dB/octave low-pass (high cut) at `hz` with resonance `q`; no gain.
+    LowPass,
 }
 
 impl Bell {
+    /// Whether the band changes the sound: a pass filter always does, a
+    /// bell or shelf only while it cuts or boosts.
+    #[must_use]
+    pub fn sounds(&self) -> bool {
+        matches!(self.shape, Shape::HighPass | Shape::LowPass) || self.gain_db != 0.0
+    }
+
     pub const FLAT: Self = Self {
         shape: Shape::Peak,
         hz: 1000.0,
@@ -1206,6 +1390,8 @@ pub struct Script {
     /// instrument's own scripts, but its page belongs to that player's part,
     /// not to this instrument's performance view.
     pub player: bool,
+    /// Optional 0-based MIDI channel filter when folded from a multi part (`None` = omni).
+    pub midi_channel: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

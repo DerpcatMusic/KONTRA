@@ -2,6 +2,7 @@
 //! and `.nicnt` containers in the library root and the folders just under it
 //! (Shreddage keeps its archive in `Samples/`).
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,8 @@ pub struct Resources {
     key: Option<Arc<dyn LibraryKey>>,
     /// The key was looked up, found or not: it is looked up once.
     keyed: bool,
+    /// AES keystreams cached per archive folder for [`Self::locate`].
+    keystreams: HashMap<PathBuf, Arc<[u8]>>,
     /// The `.nkr` archives present that could not be opened or read, with
     /// why: their resources are missing, and the player is told.
     pub unreadable: Vec<String>,
@@ -39,13 +42,22 @@ impl Resources {
     /// Every resource source of the library the instrument at `path` belongs to.
     #[must_use]
     pub fn open(path: &Path) -> Self {
-        Self::open_sharing(path, &mut |_| None)
+        Self::open_sharing_preferring(path, None, &mut |_| None)
     }
 
-    /// [`Resources::open`], taking an archive already open (`shared`)
+    /// Every resource source of the library the instrument at `path` belongs to,
+    /// prioritizing `preferred` (from `ProgramPublicParams.resource_container_filename`)
+    /// ahead of other `.nkr` containers in the library.
+    #[must_use]
+    pub fn open_preferring(path: &Path, preferred: Option<&str>) -> Self {
+        Self::open_sharing_preferring(path, preferred, &mut |_| None)
+    }
+
+    /// [`Resources::open_preferring`], taking an archive already open (`shared`)
     /// rather than opening it and reading its index again.
-    pub(crate) fn open_sharing(
+    pub(crate) fn open_sharing_preferring(
         path: &Path,
+        preferred: Option<&str>,
         shared: &mut dyn FnMut(&Path) -> Option<(File, Archive)>,
     ) -> Self {
         let instrument = std::path::absolute(path).unwrap_or_else(|_| path.into());
@@ -54,46 +66,101 @@ impl Resources {
             .or_else(|_| std::path::absolute(path))
             .unwrap_or_else(|_| path.into());
         let root = root(&path);
+        let root_canon = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let mut sources = Vec::new();
+        let mut unreadable = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        let open_nkr = |p: &Path,
+                        shared: &mut dyn FnMut(&Path) -> Option<(File, Archive)>,
+                        unreadable: &mut Vec<String>|
+         -> Option<Source> {
+            shared(p)
+                .or_else(|| {
+                    let read = File::open(p).map_err(|e| e.to_string()).and_then(|mut f| {
+                        let index = Archive::read_index(&mut f).map_err(|e| e.to_string())?;
+                        Ok((f, index))
+                    });
+                    read.map_err(|e| unreadable.push(format!("{}: {e}", p.display())))
+                        .ok()
+                })
+                .map(|(f, index)| Source::Nkr(f, index, p.to_path_buf()))
+        };
+
+        // 1. Honor the instrument's explicit `resource_container_filename` first.
+        let preferred_name = preferred
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| {
+                let norm = kontra_format::paths::normalize_separators(raw);
+                if let Some(resolved) = resolve_preferred_container(&path, &root_canon, &norm) {
+                    let canon = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
+                    if seen.insert(canon.clone()) {
+                        if canon.is_dir() {
+                            sources.push(Source::Loose(canon));
+                        } else if canon
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("nkr"))
+                        {
+                            sources.extend(open_nkr(&canon, shared, &mut unreadable));
+                        }
+                    }
+                }
+                norm.rsplit('/')
+                    .next()
+                    .unwrap_or(&norm)
+                    .to_ascii_lowercase()
+            });
+
         let mut places = vec![root.clone()];
         places.extend(
             entries(&root)
                 .into_iter()
                 .filter(|p| p.is_dir() && !named(p, "Instruments") && !named(p, "Resources")),
         );
-        let mut sources = Vec::new();
-        let mut unreadable = Vec::new();
         for place in places {
             for p in entries(&place) {
+                let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
                 let ext = p
                     .extension()
                     .and_then(|e| e.to_str())
                     .map(str::to_ascii_lowercase);
                 if named(&p, "Resources") && p.is_dir() {
-                    sources.push(Source::Loose(p));
+                    if seen.insert(canon) {
+                        sources.push(Source::Loose(p));
+                    }
                 } else if ext.as_deref() == Some("nkr") {
-                    let archive = shared(&p)
-                        .or_else(|| {
-                            let read =
-                                File::open(&p).map_err(|e| e.to_string()).and_then(|mut f| {
-                                    let index =
-                                        Archive::read_index(&mut f).map_err(|e| e.to_string())?;
-                                    Ok((f, index))
-                                });
-                            read.map_err(|e| unreadable.push(format!("{}: {e}", p.display())))
-                                .ok()
-                        })
-                        .map(|(f, index)| Source::Nkr(f, index, p.clone()));
-                    sources.extend(archive);
-                } else if ext.as_deref() == Some("nicnt") {
+                    if seen.insert(canon) {
+                        sources.extend(open_nkr(&p, shared, &mut unreadable));
+                    }
+                } else if ext.as_deref() == Some("nicnt") && seen.insert(canon) {
                     sources.extend(nicnt_table(&p));
                 }
             }
         }
+
+        // If `preferred` wasn't directly resolved by relative path (e.g. stored
+        // with a foreign OS prefix), promote the matching `.nkr` by filename.
+        if let Some(want_name) = preferred_name
+            && !want_name.is_empty()
+            && let Some(pos) = sources.iter().position(|s| match s {
+                Source::Nkr(_, _, p) => p
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&want_name)),
+                _ => false,
+            })
+            && pos > 0
+        {
+            let preferred_src = sources.remove(pos);
+            sources.insert(0, preferred_src);
+        }
+
         Self {
             sources,
             instrument,
             key: None,
             keyed: false,
+            keystreams: HashMap::new(),
             unreadable,
         }
     }
@@ -170,55 +237,96 @@ impl Resources {
 }
 
 impl Resources {
-    /// Where `Resources/<name>` sits in a loose folder or a `.nicnt`, for a
-    /// reader that opens it itself (a convolution response).
-    pub(crate) fn locate(&self, name: &str) -> Option<crate::samples::Location> {
+    /// Where `Resources/<name>` sits in a loose folder, `.nicnt`, or `.nkr`
+    /// archive, for a reader that opens it itself (a convolution response).
+    pub(crate) fn locate(&mut self, name: &str) -> Option<crate::samples::Location> {
         let normalized = kontra_format::paths::normalize_separators(name);
         let want = format!(
             "/{}",
             normalized.trim_start_matches('/').to_ascii_lowercase()
         );
-        self.sources.iter().find_map(|source| match source {
-            Source::Loose(dir) => {
-                let file = loose_path(dir, &normalized)?;
-                // Inside the folder, `..` and symlinks resolved.
-                let real = |p: &Path| p.canonicalize().ok();
-                let inside = real(&file)
-                    .zip(real(dir))
-                    .is_some_and(|(f, d)| f.starts_with(d));
-                (inside && file.is_file()).then_some(crate::samples::Location {
-                    file,
-                    offset: 0,
-                    size: None,
-                    keystream: None,
-                })
-            }
-            Source::Nicnt(_, table, path) => {
-                let item = table.items.iter().find(|item| {
-                    format!(
-                        "/{}",
-                        item.filename.replace(['|', '\\'], "/").to_lowercase()
-                    )
-                    .ends_with(&want)
-                })?;
-                Some(crate::samples::Location {
-                    file: path.clone(),
-                    offset: table
+        let matches = |stored: &str| {
+            format!("/{}", stored.replace(['|', '\\'], "/").to_ascii_lowercase()).ends_with(&want)
+        };
+        for i in 0..self.sources.len() {
+            let found = match self.sources.get_mut(i)? {
+                Source::Loose(dir) => {
+                    let Some(file) = loose_path(dir, &normalized) else {
+                        continue;
+                    };
+                    // Inside the folder, `..` and symlinks resolved.
+                    let real = |p: &Path| p.canonicalize().ok();
+                    let inside = real(&file)
+                        .zip(real(dir))
+                        .is_some_and(|(f, d)| f.starts_with(d));
+                    (inside && file.is_file()).then_some(crate::samples::Location {
+                        file,
+                        offset: 0,
+                        size: None,
+                        keystream: None,
+                    })
+                }
+                Source::Nicnt(_, table, path) => {
+                    let Some(item) = table.items.iter().find(|item| matches(&item.filename)) else {
+                        continue;
+                    };
+                    let Some(offset) = table
                         .file_section_offset
-                        .checked_add(item.file_start_offset)?,
-                    size: Some(item.file_size),
-                    keystream: None,
-                })
+                        .checked_add(item.file_start_offset)
+                    else {
+                        continue;
+                    };
+                    Some(crate::samples::Location {
+                        file: path.clone(),
+                        offset,
+                        size: Some(item.file_size),
+                        keystream: None,
+                    })
+                }
+                Source::Nkr(file, archive, path) => {
+                    let Some(member_name) = archive
+                        .members()
+                        .find(|entry| matches(&entry.name))
+                        .map(|entry| entry.name.clone())
+                    else {
+                        continue;
+                    };
+                    let Ok(Some(entry)) = archive.member(&mut *file, &member_name) else {
+                        continue;
+                    };
+                    if !entry.valid {
+                        continue;
+                    }
+                    let keystream = match (entry.encoded, entry.key_index) {
+                        (false, _) | (true, 0xff) => None,
+                        (true, 0x100) => {
+                            let dir = path.parent().unwrap_or(path).to_path_buf();
+                            let stream = match self.keystreams.entry(dir) {
+                                std::collections::hash_map::Entry::Occupied(k) => k.get().clone(),
+                                std::collections::hash_map::Entry::Vacant(slot) => {
+                                    let Ok(key) = crate::access::keystream(path) else {
+                                        continue;
+                                    };
+                                    slot.insert(key).clone()
+                                }
+                            };
+                            Some(crate::access::repeat_keystream(stream, entry.offset))
+                        }
+                        (true, _) => continue,
+                    };
+                    Some(crate::samples::Location {
+                        file: path.clone(),
+                        offset: entry.offset,
+                        size: Some(entry.size),
+                        keystream,
+                    })
+                }
+            };
+            if found.is_some() {
+                return found;
             }
-            Source::Nkr(..) => None,
-        })
-    }
-
-    /// The files directly in `Resources/<folder>/` of every source, by name.
-    pub(crate) fn listed(&self, folder: &str) -> Vec<String> {
-        let mut names = self.under(folder);
-        names.retain(|n| !n.contains('/'));
-        names
+        }
+        None
     }
 
     /// The files anywhere under `Resources/<folder>/` of every source, by
@@ -417,6 +525,52 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// A loose resource name consists of normal components relative to Resources.
+fn resolve_preferred_container(
+    instrument_path: &Path,
+    root_canon: &Path,
+    norm: &str,
+) -> Option<PathBuf> {
+    let raw = Path::new(norm);
+    if raw.is_absolute()
+        && !raw
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        && raw.exists()
+    {
+        return Some(raw.to_path_buf());
+    }
+    let parent = instrument_path.parent()?;
+    let rels: Vec<&str> = [norm, norm.trim_start_matches('/')]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+    for base in [parent, root_canon] {
+        for &rel in &rels {
+            let candidate = kontra_format::paths::lexical_clean(&base.join(rel));
+            if !candidate.starts_with(root_canon) {
+                continue;
+            }
+            if candidate.exists()
+                && candidate
+                    .canonicalize()
+                    .is_ok_and(|c| c.starts_with(root_canon))
+            {
+                return Some(candidate);
+            }
+            if let Some(resolved) =
+                kontra_format::paths::resolve_case_insensitive_bounded(base, root_canon, rel, None)
+                && resolved.exists()
+                && resolved
+                    .canonicalize()
+                    .is_ok_and(|c| c.starts_with(root_canon))
+            {
+                return Some(resolved);
+            }
+        }
+    }
+    None
+}
+
 fn loose_path(root: &Path, normalized: &str) -> Option<PathBuf> {
     Path::new(normalized)
         .components()
@@ -548,6 +702,141 @@ fn complete_unregistered_nested_library_is_not_shadowed_by_enclosing_nicnt() {
     let sub_preset = sub.join("Tone.nki");
     std::fs::write(&sub_preset, b"").unwrap();
     assert_eq!(find_root(&sub_preset), Some(dir.clone()));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(test)]
+fn make_plain_nkr_nested(segments: &[&str], payload: &[u8]) -> Vec<u8> {
+    assert!(!segments.is_empty());
+    let mut out = Vec::new();
+    let enc = |s: &str| -> Vec<u8> {
+        s.encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    };
+    let mut dir_offsets = Vec::with_capacity(segments.len());
+    let mut cur = 0u32;
+    for seg in segments {
+        dir_offsets.push(cur);
+        cur += 22 + 8 + enc(seg).len() as u32;
+    }
+    let member_offset = cur;
+    for (i, seg) in segments.iter().enumerate() {
+        let name = enc(seg);
+        let is_file = i + 1 == segments.len();
+        let (reference, kind): (u32, u16) = if is_file {
+            (member_offset, 0)
+        } else {
+            (dir_offsets[i + 1], 1)
+        };
+        out.extend(0x5e70_ac54u32.to_le_bytes());
+        out.extend(0x110u16.to_le_bytes());
+        out.extend([0; 8]);
+        out.extend(1u32.to_le_bytes());
+        out.extend([0; 4]);
+        out.extend((8 + name.len() as u16).to_le_bytes());
+        out.extend(reference.to_le_bytes());
+        out.extend(kind.to_le_bytes());
+        out.extend(name);
+    }
+    out.extend(0x2ae9_05fau32.to_le_bytes());
+    out.extend(0x110u16.to_le_bytes());
+    out.extend([0; 4]);
+    out.extend(0xffu32.to_le_bytes());
+    out.extend((payload.len() as u32).to_le_bytes());
+    out.extend([0; 4]);
+    out.extend(payload);
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn preferred_nkr_is_selected_ahead_of_alphabetically_earlier_nkr() {
+    let dir = std::env::temp_dir().join(format!("kontra-preferred-nkr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Instruments")).unwrap();
+    std::fs::create_dir_all(dir.join("Samples")).unwrap();
+    let inst = dir.join("Instruments/Patch.nki");
+    std::fs::write(&inst, b"").unwrap();
+
+    std::fs::write(
+        dir.join("Samples/Alpha.nkr"),
+        make_plain_nkr_nested(&["Resources", "scripts", "main.txt"], b"FROM_ALPHA"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("Samples/Zeta.nkr"),
+        make_plain_nkr_nested(&["Resources", "scripts", "main.txt"], b"FROM_ZETA"),
+    )
+    .unwrap();
+
+    let mut default_res = Resources::open(&inst);
+    assert!(
+        default_res.unreadable.is_empty(),
+        "{:?}",
+        default_res.unreadable
+    );
+    assert_eq!(
+        default_res.read("scripts/main.txt").as_deref(),
+        Some(&b"FROM_ALPHA"[..])
+    );
+
+    let mut preferred_rel = Resources::open_preferring(&inst, Some("../Samples/Zeta.nkr"));
+    assert_eq!(
+        preferred_rel.read("scripts/main.txt").as_deref(),
+        Some(&b"FROM_ZETA"[..])
+    );
+
+    let mut preferred_foreign =
+        Resources::open_preferring(&inst, Some(r"C:\Foreign\Samples\Zeta.nkr"));
+    assert_eq!(
+        preferred_foreign.read("scripts/main.txt").as_deref(),
+        Some(&b"FROM_ZETA"[..])
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn locate_resolves_source_nkr_members_directly() {
+    let dir = std::env::temp_dir().join(format!("kontra-locate-nkr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Instruments")).unwrap();
+    std::fs::create_dir_all(dir.join("Samples")).unwrap();
+    let inst = dir.join("Instruments/Patch.nki");
+    std::fs::write(&inst, b"").unwrap();
+
+    let ir_payload = b"RIFF\x04\x00\x00\x00WAVE";
+    let nkr_path = dir.join("Samples/Pack.nkr");
+    std::fs::write(
+        &nkr_path,
+        make_plain_nkr_nested(
+            &["Resources", "ir_samples", "Halls", "Large.wav"],
+            ir_payload,
+        ),
+    )
+    .unwrap();
+
+    let mut res = Resources::open(&inst);
+    let loc = res
+        .locate("ir_samples/Halls/Large.wav")
+        .expect("Source::Nkr must locate archive member");
+    assert_eq!(
+        loc.file.canonicalize().unwrap(),
+        nkr_path.canonicalize().unwrap()
+    );
+    assert!(loc.offset > 0);
+    assert_eq!(loc.size, Some(ir_payload.len() as u64));
+    assert!(loc.keystream.is_none());
+
+    let mut f = File::open(&loc.file).unwrap();
+    f.seek(SeekFrom::Start(loc.offset)).unwrap();
+    let mut got = vec![0u8; loc.size.unwrap() as usize];
+    f.read_exact(&mut got).unwrap();
+    assert_eq!(got, ir_payload);
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

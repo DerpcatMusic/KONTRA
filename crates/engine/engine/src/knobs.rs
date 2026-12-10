@@ -8,10 +8,11 @@ use std::sync::Arc;
 use crate::{Engine, EnginePar, Plan};
 
 impl Engine {
-    /// `set_engine_par` of a knob. False when `par` is not one, or the slot
-    /// has no such control.
-    pub(crate) fn set_knob(
+    /// `set_engine_par` of a knob using an explicit `script` knob table (used by
+    /// both instrument scripts and cross-engine multi-script bridging).
+    pub(crate) fn set_knob_with(
         &mut self,
+        script: &crate::ScriptPlan,
         par: EnginePar,
         value: i32,
         group: i32,
@@ -22,10 +23,10 @@ impl Engine {
             return false;
         };
         let x = value.clamp(0, 1_000_000) as f32 / 1e6;
-        let n = self.row(n, group, slot);
-        let Some((target, y)) = self
-            .script()
-            .and_then(|s| s.knobs.get(usize::from(n)))
+        let n = self.row_with(script, n, group, slot);
+        let Some((target, y)) = script
+            .knobs
+            .get(usize::from(n))
             .map(|(t, law)| (*t, law.eval(x)))
         else {
             return false;
@@ -44,35 +45,61 @@ impl Engine {
         } else {
             y
         };
+        if target == ir::KnobTarget::Speed
+            && let Ok(gi) = usize::try_from(group)
+        {
+            for s in self.voices.iter_mut().filter(|s| s.voice.is_active()) {
+                if self
+                    .plan
+                    .zones
+                    .get(s.zone)
+                    .is_some_and(|z| z.group as usize == gi)
+                {
+                    s.voice.set_speed(f64::from(y));
+                }
+            }
+        }
         self.refresh_all(None);
         true
     }
 
-    /// `get_engine_par` of knob `n`: the setting whose law gives the value
-    /// the control holds.
-    pub(crate) fn knob(&mut self, n: u16, group: i32, slot: i32, generic: i32) -> Option<i32> {
-        let n = self.row(n, group, slot);
-        let target = self.script()?.knobs.get(usize::from(n))?.0;
-        if let ir::KnobTarget::Slot(knob) = target {
+    /// `get_engine_par` of knob `n` using an explicit `script` knob table.
+    pub(crate) fn knob_with(
+        &mut self,
+        script: &crate::ScriptPlan,
+        n: u16,
+        group: i32,
+        slot: i32,
+        generic: i32,
+    ) -> Option<i32> {
+        let n = self.row_with(script, n, group, slot);
+        let (target, law) = script.knobs.get(usize::from(n))?;
+        if let ir::KnobTarget::Slot(knob) = *target {
             let x = self.slot_x(knob, group, slot, generic)?;
-            let law = &self.script()?.knobs.get(usize::from(n))?.1;
             return Some((law.invert(x) * 1e6).round() as i32);
         }
-        let y = match target {
+        let y = match *target {
             ir::KnobTarget::Impulse(knob) => self.impulse_knob(knob, slot, generic)?,
-            _ => *self.knob_mut(target, group, slot, generic)?,
+            _ => *self.knob_mut(*target, group, slot, generic)?,
         };
-        let law = &self.script()?.knobs.get(usize::from(n))?.1;
         Some((law.invert(y) * 1e6).round() as i32)
     }
 
     /// Row `n`, or the [`ir::KnobTarget::LfoSteps`] row after it when `n`
     /// sets the rate of a stepped LFO.
     pub(crate) fn row(&mut self, n: u16, group: i32, slot: i32) -> u16 {
+        let plan = Arc::clone(&self.plan);
+        let Some(script) = plan.scripts.get(usize::from(self.running.slot)) else {
+            return n;
+        };
+        self.row_with(script, n, group, slot)
+    }
+
+    fn row_with(&mut self, script: &crate::ScriptPlan, n: u16, group: i32, slot: i32) -> u16 {
         let next = n.saturating_add(1);
-        let target = |e: &Self, k: u16| e.script()?.knobs.get(usize::from(k)).map(|r| r.0);
-        if target(self, n) != Some(ir::KnobTarget::LfoRate)
-            || target(self, next) != Some(ir::KnobTarget::LfoSteps)
+        let target = |k: u16| script.knobs.get(usize::from(k)).map(|r| r.0);
+        if target(n) != Some(ir::KnobTarget::LfoRate)
+            || target(next) != Some(ir::KnobTarget::LfoSteps)
         {
             return n;
         }

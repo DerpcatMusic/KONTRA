@@ -11,7 +11,9 @@ use std::sync::{Arc, mpsc};
 
 use kontra_engine::{EffectRequest, Engine, Prepared};
 pub use kontra_engine::{Event, HostNote, HostPattern, NoteExpression, Plan, RenderMode, ir};
-use kontra_protocol::{MAX_PARTS, MeterCells, Meters, Ring, StatCells, Stats};
+pub use kontra_lua::nui::DragPhase as NuiDragPhase;
+pub use kontra_protocol::Meters;
+use kontra_protocol::{MAX_PARTS, MeterCells, Ring, StatCells, Stats};
 pub use kontra_stream::{Store, StoreConfig};
 use kontra_ui_model::UiModifiers;
 
@@ -23,6 +25,7 @@ pub use picks::Pick;
 
 mod audio;
 mod command;
+mod edit_bridge;
 mod files;
 mod hold;
 pub(crate) mod loader;
@@ -83,11 +86,17 @@ pub struct Channels {
     pub sounds: Ring<Box<Option<(usize, ir::Effect)>>>,
     pub typed: Ring<Box<kontra_engine::Text>>,
     pub looks: Ring<Box<crate::view::LookFrame>>,
+    pub edit_frames: Ring<Box<kontra_engine::edit::EditFrame>>,
+    pub retired_groups: Ring<Box<command::GroupSwap>>,
+    pub retired_scripts: Ring<Box<command::ScriptSwap>>,
     pub meters: MeterCells,
     pub stats: StatCells,
     pub ui_epochs: [AtomicU64; MAX_PARTS],
     pub persist_epochs: [AtomicU64; MAX_PARTS],
     pub wake_tick: AtomicBool,
+    /// Opt-in diagnostic flag gating audio-thread `Instant::now()` stage timing
+    /// and click scanning (default `false` in production; perf audit P0-1).
+    pub perf_profiling: AtomicBool,
 }
 
 /// A loaded part as the control thread knows it.
@@ -273,7 +282,7 @@ pub struct Rack {
     known: (u64, Arc<Vec<PathBuf>>),
     multi: Option<PathBuf>,
     moved: Vec<(PathBuf, PathBuf)>,
-    roots: Vec<PathBuf>,
+    roots: Arc<Vec<PathBuf>>,
     pub(crate) libraries: Vec<(String, PathBuf, bool)>,
     pub(crate) awaiting: Vec<(crate::state::SavedPart, Vec<crate::state::SavedId>)>,
     offers: Vec<crate::relink::Offer>,
@@ -294,6 +303,36 @@ pub(crate) struct Built {
     source: Option<PathBuf>,
     slots: Vec<usize>,
     waves: crate::ui::Waves,
+    ample_face: Option<kontra_ui_model::Interface>,
+}
+
+fn is_ample_source(path: &Path) -> bool {
+    use kontra_format::{Confidence, Format as _};
+    if path.is_dir() {
+        return std::fs::read_dir(path).is_ok_and(|entries| {
+            entries.flatten().take(256).any(|entry| {
+                let p = entry.path();
+                p.is_file() && kontra_format_ample::Ample.sniff(&p, &[]) != Confidence::None
+            })
+        });
+    }
+    if kontra_format_ample::Ample.sniff(path, &[]) != Confidence::None {
+        return true;
+    }
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+    {
+        return false;
+    }
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let mut head = [0u8; 128];
+    let n = std::fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
+        .unwrap_or(0);
+    kontra_format_ample::Ample.sniff(path, head.get(..n).unwrap_or(&[])) != Confidence::None
 }
 
 fn check_part(part: usize) -> Result<(), crate::Error> {
@@ -329,12 +368,18 @@ impl Rack {
             files: Ring::new(16 * MAX_PARTS),
             filed: Ring::new(16 * MAX_PARTS),
             looks: Ring::new(2 * MAX_PARTS),
+            edit_frames: Ring::new(2 * MAX_PARTS),
+            retired_groups: Ring::new(4 * MAX_PARTS),
+            retired_scripts: Ring::new(4 * MAX_PARTS),
             typed: Ring::new(16),
             meters: MeterCells::default(),
             stats: StatCells::default(),
             ui_epochs: std::array::from_fn(|_| AtomicU64::new(0)),
             persist_epochs: std::array::from_fn(|_| AtomicU64::new(0)),
             wake_tick: AtomicBool::new(false),
+            perf_profiling: AtomicBool::new(
+                std::env::var_os("KONTRA_PERF_AUDIT").is_some_and(|v| v == "1"),
+            ),
         });
         let audio = RackAudio::new(Arc::clone(&channels), store.client(), rate, max_block);
         let rack = Self {
@@ -358,7 +403,7 @@ impl Rack {
             captures_sent: 0,
             multi: None,
             moved: Vec::new(),
-            roots: Vec::new(),
+            roots: Arc::default(),
             libraries: Vec::new(),
             awaiting: Vec::new(),
             offers: Vec::new(),
@@ -386,6 +431,20 @@ impl Rack {
     #[must_use]
     pub fn rate(&self) -> u32 {
         self.rate
+    }
+
+    /// Enables or disables opt-in audio-thread stage timing and click scanning.
+    /// Off by default in production so the audio thread performs zero clock syscalls.
+    pub fn set_perf_profiling(&self, enabled: bool) {
+        self.channels
+            .perf_profiling
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether opt-in audio-thread performance profiling is currently enabled.
+    #[must_use]
+    pub fn perf_profiling(&self) -> bool {
+        self.channels.perf_profiling.load(Ordering::Relaxed)
     }
 
     #[must_use]
@@ -543,6 +602,28 @@ impl Rack {
         self.install_multi_scripts(path, scripts);
     }
 
+    /// Installs compiled KSP multi-script sources directly into the rack's multi slot
+    /// (wired via [`kontra_engine::MultiBridge`] to real rack parts, buses, and auxes).
+    pub fn set_multi_ksp(&mut self, sources: &[&str]) {
+        let scripts = sources
+            .iter()
+            .enumerate()
+            .map(|(i, src)| ir::Script {
+                name: format!("multi-{i}"),
+                slot: i,
+                dialect: ir::Dialect::Ksp,
+                source: (*src).to_owned(),
+                saved: Vec::new(),
+                data: Vec::new(),
+                links: Vec::new(),
+                container: None,
+                player: false,
+                midi_channel: None,
+            })
+            .collect();
+        self.install_multi_scripts(None, scripts);
+    }
+
     fn install_multi_scripts(&mut self, path: Option<&Path>, scripts: Vec<ir::Script>) {
         self.multi = path.map(Path::to_owned);
         let engine = (!scripts.is_empty()).then(|| {
@@ -575,7 +656,7 @@ impl Rack {
         }
         self.moved.clone_from(&browser.prefs.moved);
         kontra_format::set_moved(&self.moved);
-        self.roots = browser.roots().into_iter().map(|r| r.path).collect();
+        self.roots = Arc::new(browser.roots().into_iter().map(|r| r.path).collect());
         if changed && !self.awaiting.is_empty() {
             self.load_pending();
         }
@@ -618,8 +699,13 @@ impl Rack {
         if let Some(progress) = self.store.progress() {
             progress.begin();
         }
-        let mut instrument =
-            crate::instrument::read_saved_with_options(path, scripts, &self.known.1, &overrides)?;
+        let mut instrument = crate::instrument::read_saved_with_roots(
+            path,
+            scripts,
+            &self.known.1,
+            &self.roots,
+            &overrides,
+        )?;
         for (script, saved) in instrument.scripts.iter_mut().zip(scripts) {
             script.saved.clone_from(saved);
         }
@@ -700,6 +786,7 @@ impl Rack {
             &mut self.store,
             &self.moved,
             self.saves.as_deref(),
+            &overrides,
         );
         self.install_built(part, built, path, slots, overrides)
     }
@@ -732,10 +819,11 @@ impl Rack {
         };
         overrides.insert(option, value);
         let resolved = crate::relink::resolve(&self.libraries, &path, &[]);
-        let mut instrument = crate::instrument::read_saved_with_options(
+        let mut instrument = crate::instrument::read_saved_with_roots(
             &resolved,
             &scripts,
             &self.known.1,
+            &self.roots,
             &overrides,
         )?;
         for (script, saved) in instrument.scripts.iter_mut().zip(&scripts) {
@@ -756,6 +844,7 @@ impl Rack {
         store: &mut Store,
         moved: &[(PathBuf, PathBuf)],
         saves: Option<&Path>,
+        overrides: &BTreeMap<String, String>,
     ) -> Built {
         crate::relink::apply(moved, &mut instrument);
         let own = picks::script_files(saves, instrument.source_path.as_deref());
@@ -770,6 +859,9 @@ impl Rack {
         let source = instrument.source_path.clone();
         let slots = instrument.scripts.iter().map(|s| s.slot).collect();
         let waves = crate::ui::Waves::of(&instrument);
+        let ample_face = (instrument.scripts.is_empty()
+            && source.as_deref().is_some_and(is_ample_source))
+        .then(|| crate::ui::ample::interface(&instrument, overrides));
         let mut loaded = crate::instrument::build(instrument, rate, store);
         trim::release_freed_memory();
         if let Some(heads) = store.take_heads() {
@@ -793,6 +885,7 @@ impl Rack {
             source,
             slots,
             waves,
+            ample_face,
         }
     }
 
@@ -812,6 +905,7 @@ impl Rack {
             source,
             slots,
             waves,
+            ample_face,
         } = built;
         self.offers.retain(|o| o.part != part);
         for (summary, first) in crate::relink::missing(&loaded.diagnostics) {
@@ -846,13 +940,35 @@ impl Rack {
             .map(|view| view.with_waves(waves))
             .or_else(|| {
                 let preset = near.filter(|p| kontra_format_toontrack::format::is_preset(p))?;
-                let tree = crate::ui::toontrack::interface(preset, &overrides)?;
+                let tree =
+                    crate::ui::toontrack::interface_with_roots(preset, &self.roots, &overrides)?;
                 Some(crate::view::View::direct(tree))
-            });
+            })
+            .or_else(|| {
+                let preset = near.filter(|p| kontra_format_uvi::is_uvi(p))?;
+                let mp = kontra_format_uvi::load_macro_page(preset)?;
+                for ctrl in &mp.controls {
+                    if let Ok(id) = u16::try_from(ctrl.index)
+                        && id < 128
+                    {
+                        engine.set_macro(id, ctrl.value as f32);
+                    }
+                }
+                let lib = std::cell::RefCell::new(crate::ui::Library::open(preset));
+                let tree = crate::ui::lua::macro_page(&mp, &|p| lib.borrow_mut().meta(p));
+                Some(crate::view::View::direct(tree))
+            })
+            .or_else(|| ample_face.map(crate::view::View::direct));
         let sounds = crate::sound::Sounds::new(self.rate, engine.group_sounds());
         let mixer = crate::mixer::Mixer::with_edits(engine.plan(), edits);
         let lua_runtimes = std::mem::take(&mut loaded.lua_runtimes);
         let lua_slot_samples = std::mem::take(&mut loaded.lua_slot_samples);
+        let mut editor_state = crate::edit::PartEditorState::default();
+        editor_state.init_for_load(
+            edit_bridge::detect_format_tag(path.as_deref(), engine.plan()),
+            engine.plan().groups.len(),
+            loaded.script_meta,
+        );
         let part_info = Part {
             source,
             recall: engine.recall_law(),
@@ -864,7 +980,7 @@ impl Rack {
             load_overrides: overrides,
             modified: false,
             named: named::Named::default(),
-            editor_state: crate::edit::PartEditorState::default(),
+            editor_state,
             plan: Some(Arc::clone(engine.plan())),
             delays: None,
             path,
@@ -915,6 +1031,36 @@ impl Rack {
         info.script.generation = self.generation;
         info.script.mark_dirty();
         (info.script.ui_epoch_seen, info.script.persist_epoch_seen) = (0, 0);
+        if info.editor_state.format_tag.is_empty() {
+            info.editor_state.format_tag =
+                edit_bridge::detect_format_tag(info.path.as_deref(), engine.plan());
+        }
+        if info.editor_state.group_mutes.len() < engine.plan().groups.len() {
+            info.editor_state
+                .group_mutes
+                .resize(engine.plan().groups.len(), false);
+            info.editor_state
+                .group_solos
+                .resize(engine.plan().groups.len(), false);
+        }
+        let mut initial_frame = Box::new(kontra_engine::edit::EditFrame::for_plan(
+            part,
+            self.generation,
+            self.rate,
+            engine.plan(),
+        ));
+        engine.fill_edit_frame(&mut initial_frame);
+        let spare_frame = Box::new(kontra_engine::edit::EditFrame::for_plan(
+            part,
+            self.generation,
+            self.rate,
+            engine.plan(),
+        ));
+        info.editor_state.edit_frame = Some(initial_frame);
+        info.editor_state.edit_spare = Some(spare_frame);
+        info.editor_state.edit_epoch_seen = 0;
+        info.editor_state.edit_dirty = false;
+        info.editor_state.revision = info.editor_state.revision.wrapping_add(1);
         let (solo, mute, mix, note_length) = slot
             .as_ref()
             .map_or((info.solo, info.mute, info.mix, info.note_length), |p| {
@@ -1049,18 +1195,28 @@ impl Rack {
             view.applied_seq = view.applied_seq.max(ui_seq);
             p.modified = true;
             self.set_param_with_seq(part, scope, addr, physical, ui_seq);
-        } else if let Some(set) = view.tap(widget, value) {
+        } else if let Some((macro_id, value)) = view.apply_direct_macro(widget, value) {
+            view.applied_seq = view.applied_seq.max(ui_seq);
+            p.modified = true;
+            self.send(Command::SetMacro {
+                part,
+                generation,
+                ui_seq,
+                macro_id,
+                value,
+            });
+        } else if let Some(set) = view.tap_writes(widget, value) {
             p.modified |= set
                 .iter()
-                .any(|&(slot, id, _)| saves(&p.script.vars, slot, id));
-            for (slot, id, value) in set {
+                .any(|&(slot, id, _, _)| saves(&p.script.vars, slot, id));
+            for (slot, id, cell, value) in set {
                 self.send(Command::Control {
                     part,
                     generation,
                     ui_seq,
                     slot,
                     id,
-                    cell: 0,
+                    cell,
                     value,
                     keys,
                 });
@@ -1088,6 +1244,112 @@ impl Rack {
                 value,
                 keys,
             });
+        }
+    }
+
+    pub fn double_tap_with_seq(
+        &mut self,
+        part: usize,
+        widget: usize,
+        position: [f64; 2],
+        keys: kontra_ui_model::UiModifiers,
+        ui_seq: u64,
+    ) {
+        let Some(p) = self.part_mut(part) else {
+            return;
+        };
+        let generation = p.script.generation;
+        let Some(view) = p.view.as_mut() else {
+            return;
+        };
+        let Some(set) = view.double_tap(widget, position, keys) else {
+            return;
+        };
+        if set.is_empty() {
+            return;
+        }
+        p.named.touch();
+        p.script.mark_dirty();
+        p.modified |= set
+            .iter()
+            .any(|&(slot, id, _, _)| saves(&p.script.vars, slot, id));
+        for (slot, id, cell, value) in set {
+            self.send(Command::Control {
+                part,
+                generation,
+                ui_seq,
+                slot,
+                id,
+                cell,
+                value,
+                keys,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn drag_with_seq(
+        &mut self,
+        part: usize,
+        widget: usize,
+        phase: kontra_lua::nui::DragPhase,
+        position: [f64; 2],
+        start_position: [f64; 2],
+        delta: [f64; 2],
+        keys: kontra_ui_model::UiModifiers,
+        ui_seq: u64,
+    ) {
+        let Some(p) = self.part_mut(part) else {
+            return;
+        };
+        let generation = p.script.generation;
+        let Some(view) = p.view.as_mut() else {
+            return;
+        };
+        let Some(set) = view.drag(widget, phase, position, start_position, delta, keys) else {
+            return;
+        };
+        if set.is_empty() {
+            return;
+        }
+        p.named.touch();
+        p.script.mark_dirty();
+        p.modified |= set
+            .iter()
+            .any(|&(slot, id, _, _)| saves(&p.script.vars, slot, id));
+        for (slot, id, cell, value) in set {
+            self.send(Command::Control {
+                part,
+                generation,
+                ui_seq,
+                slot,
+                id,
+                cell,
+                value,
+                keys,
+            });
+        }
+    }
+
+    /// Feeds live part + bus audio peaks into any active `native_ui` page meters.
+    pub fn update_nui_meters(&mut self, meters: &Meters) {
+        for (slot, p) in self.parts.iter_mut().enumerate() {
+            let Some(p) = p.as_mut() else {
+                continue;
+            };
+            let Some(view) = p.view.as_mut() else {
+                continue;
+            };
+            if !view.has_nui_meters() {
+                continue;
+            }
+            let out = meters.parts.get(slot).copied().unwrap_or_default();
+            let buses = meters.buses.get(slot).into_iter().flatten().copied();
+            let levels: Vec<[f64; 2]> = std::iter::once(out)
+                .chain(buses)
+                .map(|[l, r]| [f64::from(l), f64::from(r)])
+                .collect();
+            let _ = view.set_meters(&levels, p.path.as_deref());
         }
     }
 
@@ -1554,6 +1816,7 @@ impl Rack {
         self.files();
         self.native_ready();
         self.script_requests();
+        self.pump_edit_frames();
         while let Some(frame) = self.channels.looks.recv() {
             let Some(p) = self.part_mut(frame.part) else {
                 continue;
@@ -1562,8 +1825,15 @@ impl Rack {
                 continue;
             };
             if p.script.generation == frame.generation {
-                p.script.ui_epoch_seen = p.script.ui_epoch_seen.max(frame.ui_epoch);
-                view.refresh(&p.faces, p.path.as_deref(), frame);
+                let whole = frame.is_whole();
+                let ui_epoch = frame.ui_epoch;
+                let resync = view.refresh(&p.faces, p.path.as_deref(), frame);
+                if whole {
+                    p.script.ui_epoch_seen = p.script.ui_epoch_seen.max(ui_epoch);
+                }
+                if !whole || resync {
+                    p.script.look_needed = true;
+                }
                 p.named.look(view.tree());
             } else if view.frame.is_none() {
                 view.frame = Some(frame);
@@ -1705,6 +1975,7 @@ mod tests {
             links: Vec::new(),
             container: None,
             player: false,
+            midi_channel: None,
         };
         rack.install_multi_scripts(Some(path), vec![script]);
         let notices = rack.take_notices();

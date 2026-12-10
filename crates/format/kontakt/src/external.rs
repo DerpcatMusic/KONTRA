@@ -130,7 +130,8 @@ pub(crate) fn external(
             ModSource::RandomUnipolar => Some(ir::Source::Random { bipolar: false }),
             ModSource::RandomBipolar => Some(ir::Source::Random { bipolar: true }),
             ModSource::ZoneEnvelope => u8::try_from(ext_idx).ok().map(ir::Source::ZoneEnvelope),
-            ModSource::PolyExpression(_) | ModSource::Unassigned => None,
+            ModSource::PolyExpression(code) => poly_expression_source(code),
+            ModSource::Unassigned => None,
         };
         for (target, t) in p.targets.iter().enumerate() {
             if matches!(t.param.as_str(), "loopStart" | "loopLength") && out.stream.is_some() {
@@ -386,7 +387,7 @@ pub(crate) fn common_route(
             result?
         }
         (param, Some(insert)) => crate::drive::route(source, insert, param, intensity)?,
-        _ => return None,
+        (param, None) => crate::modulation::bus_route(source, param, intensity)?,
     };
     if tau_ms > 0.0
         || matches!(
@@ -399,7 +400,7 @@ pub(crate) fn common_route(
     Some(route.smooth(tau_ms))
 }
 
-/// A route to another modulator's knob (`frequency` or `intensity`).
+/// A route to another modulator's knob (`frequency`, `intensity`, or `startPhase`).
 pub(crate) fn modulator_route(
     source: ir::Source,
     param: &str,
@@ -412,6 +413,19 @@ pub(crate) fn modulator_route(
     match (param, *of) {
         ("frequency", ir::Source::Lfo(lfo)) => {
             Some(laws::lfo_rate(source, lfo, t.signed_intensity()).smooth(tau_ms))
+        }
+        ("startPhase", ir::Source::Lfo(lfo)) if !matches!(source, ir::Source::HeldTime { .. }) => {
+            Some(
+                ir::ModRoute::new(
+                    source,
+                    ir::ParamAddr::LfoParam {
+                        lfo,
+                        param: ir::LfoParam::Phase,
+                    },
+                    t.signed_intensity(),
+                )
+                .smooth(tau_ms),
+            )
         }
         ("intensity", of) if t.unknown_flags & 4 == 0 => Some(
             ir::ModRoute::new(
@@ -454,18 +468,7 @@ fn ahdsr_route(
 
 /// Whether a Kontakt target reads its source signed (-1..=1).
 pub(crate) fn signed_route(param: &str) -> bool {
-    !matches!(
-        param,
-        "volume"
-            | "ahdsr_attack"
-            | "ahdsr_hold"
-            | "ahdsr_decay"
-            | "ahdsr_sustain"
-            | "ahdsr_release"
-            | "intensity"
-            | "filterQ"
-            | "distortionIntensity"
-    )
+    crate::modulation::is_signed(param)
 }
 
 /// `source` through a modulation shaper, sampled at 128 even steps.
@@ -507,6 +510,20 @@ pub(crate) fn record_lag(group: usize, route: usize, target: usize, lag: i16, ta
         input: format!("lag_ms={lag}"),
         output: format!("{tau:?}"),
     });
+}
+
+/// Kontakt 8 polyphonic expression source codes (`13..=18`):
+/// 13 = Poly Pitch Bend, 14 = Poly Volume, 15 = Poly Pan,
+/// 16 = Poly Expression, 17 = Poly Timbre, 18 = Poly Brightness.
+fn poly_expression_source(code: u8) -> Option<ir::Source> {
+    match code {
+        13 => Some(ir::Source::NoteExpr(ir::NoteExpr::Tune)),
+        14 => Some(ir::Source::NoteExpr(ir::NoteExpr::Gain)),
+        15 => Some(ir::Source::NoteExpr(ir::NoteExpr::Pan)),
+        16 => Some(ir::Source::NoteExpr(ir::NoteExpr::Expression)),
+        17 | 18 => Some(ir::Source::NoteExpr(ir::NoteExpr::Brightness)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -791,5 +808,25 @@ mod tests {
             lfo_route.smooth_ms > 0.0,
             "KT-14: expected smooth_ms > 0 for LFO frequency"
         );
+    }
+
+    #[test]
+    fn poly_expression_sources_map_to_note_expr() {
+        let expected = [
+            (13u8, ir::NoteExpr::Tune),
+            (14, ir::NoteExpr::Gain),
+            (15, ir::NoteExpr::Pan),
+            (16, ir::NoteExpr::Expression),
+            (17, ir::NoteExpr::Brightness),
+            (18, ir::NoteExpr::Brightness),
+        ];
+        for (code, expr) in expected {
+            assert_eq!(
+                poly_expression_source(code),
+                Some(ir::Source::NoteExpr(expr)),
+                "code {code}"
+            );
+        }
+        assert_eq!(poly_expression_source(99), None);
     }
 }

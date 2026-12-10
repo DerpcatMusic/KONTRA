@@ -15,6 +15,9 @@ impl Engine {
     pub fn set_bus_gain(&mut self, bus: usize, gain: f32) {
         if let Some(b) = self.buses.get_mut(bus) {
             b.gain = gain;
+            if self.running.context.is_none() {
+                self.fire_ui_update();
+            }
         }
     }
 
@@ -24,6 +27,11 @@ impl Engine {
             *held = muted;
         } else if let Some(b) = self.buses.get_mut(bus) {
             b.muted = muted;
+        } else {
+            return;
+        }
+        if self.running.context.is_none() {
+            self.fire_ui_update();
         }
     }
 

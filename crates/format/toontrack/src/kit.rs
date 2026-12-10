@@ -43,6 +43,10 @@ pub struct KitPosition {
     pub code: String,
     /// Drum take id (`"KD01"`).
     pub drum: String,
+    /// Source library ID when this position came from a cross-library X-drum.
+    pub soundlib: Option<String>,
+    /// X-pad index when this position came from an `instbox`/`xpad`.
+    pub xpad_index: Option<u32>,
     pub close: Vec<String>,
     /// Takes kept per layer, soft/main/hard (the preset's `laylims`).
     pub laylim: Option<Vec<i32>>,
@@ -121,7 +125,14 @@ pub struct Kit {
     pub close_mics: Vec<String>,
     /// Internal notes driven by a controller (`n 132 132 CC1`).
     pub controlled: Vec<(u16, u8)>,
+    /// `(pad_name, soundsource)` redirects declared in `padconf` (e.g. `TailMute`
+    /// tail pads whose audio comes from a muted cymbal pad).
+    pub pad_sources: Vec<(String, String)>,
     pub instrument_groups: Vec<InstGroup>,
+    /// Hi-hat splash trigger (`HatsSplash <on> <sensitivity>`).
+    pub hats_splash: Option<(bool, f64)>,
+    /// Hi-hat pedal mode (`HatsPedalMode`).
+    pub hats_pedal_mode: Option<String>,
     /// Kit entries that name nothing in the library, for diagnostics.
     pub missing: Vec<String>,
     pub unknown: Unknowns,
@@ -172,6 +183,7 @@ fn lookup<'a>(table: &'a [(String, String)], name: Option<&str>) -> Option<&'a s
 
 /// One filled position before its pads are laid out.
 struct Filled<'a> {
+    lib: &'a LibraryConf,
     position: &'a Position,
     code: String,
     drum: String,
@@ -181,29 +193,139 @@ struct Filled<'a> {
     pads: Vec<(String, PadLaws)>,
     aliases: Vec<(String, Vec<u16>)>,
     laylim: Option<Vec<i32>>,
+    /// X-pad index when this position came from an `instbox`/`xpad`.
+    xpad_index: Option<u32>,
+    /// Source library ID when from an `instbox`/`xpad`.
+    soundlib: Option<String>,
+    /// `reverse` flag on the `uberconf` drum entry.
+    reverse_drum: bool,
+    /// Mic remappings (`source_mic -> target_mic`) for cross-library X-drums.
+    mic_remap: BTreeMap<String, String>,
+    /// `stack` / `stacku` / `istack` links originating from this box.
+    stacks: Vec<config::StackLink>,
+}
+
+/// Resolves a box's `micmap` / `mastermics` into a `source -> target` mic name
+/// table against the main library's `mics`.
+#[must_use]
+pub fn resolve_mic_remap(b: &InstBox, main_mics: &[Mic]) -> BTreeMap<String, String> {
+    let mut remap = BTreeMap::new();
+    for m in &b.micmap {
+        if let Some(target) = &m.target_name {
+            if !target.is_empty() {
+                remap.insert(m.source.clone(), target.clone());
+                if m.stereo {
+                    remap.insert(format!("{}R", m.source), format!("{target}R"));
+                }
+            }
+        } else if let Some(idx) = m.target_index
+            && idx >= 0
+        {
+            let target = b
+                .mastermics
+                .iter()
+                .find(|mm| mm.index == idx)
+                .map(|mm| mm.mic.as_str())
+                .or_else(|| main_mics.get(idx as usize).map(|mc| mc.name.as_str()));
+            if let Some(target) = target {
+                remap.insert(m.source.clone(), target.to_owned());
+                if m.stereo {
+                    remap.insert(format!("{}R", m.source), format!("{target}R"));
+                }
+            }
+        }
+    }
+    remap
+}
+
+fn remap_mic(name: &str, remap: &BTreeMap<String, String>) -> String {
+    if let Some(target) = remap.get(name) {
+        return target.clone();
+    }
+    if let Some(base) = name.strip_suffix('R')
+        && let Some(target) = remap.get(base)
+    {
+        return format!("{target}R");
+    }
+    name.to_owned()
+}
+
+fn remap_pad_laws(laws: &mut PadLaws, remap: &BTreeMap<String, String>) {
+    if remap.is_empty() {
+        return;
+    }
+    for list in [
+        &mut laws.usemic,
+        &mut laws.closemic,
+        &mut laws.mutemic,
+        &mut laws.phasemic,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for m in list.iter_mut() {
+            *m = remap_mic(m, remap);
+        }
+    }
+    for (m, _) in &mut laws.leakvolume {
+        *m = remap_mic(m, remap);
+    }
 }
 
 /// Builds the kit `preset` plays from `lib`.
 #[must_use]
 pub fn build(lib: &LibraryConf, preset: &Preset) -> Kit {
+    build_with_libraries(lib, &BTreeMap::new(), preset)
+}
+
+/// Builds the kit `preset` plays from `main` plus any extra libraries keyed by
+/// library ID (case-insensitive) for cross-library `instbox` / `xpad` drums.
+#[must_use]
+pub fn build_with_libraries(
+    main: &LibraryConf,
+    extras: &BTreeMap<String, &LibraryConf>,
+    preset: &Preset,
+) -> Kit {
     let mut kit = Kit {
         soundlib: preset.soundlib.clone(),
-        mastervol: preset.mastervol.or(lib.padconf.mastervolume),
-        groups: lib.padconf.groups.clone(),
-        mics: lib.mics.clone(),
+        mastervol: preset.mastervol.or(main.padconf.mastervolume),
+        groups: main.padconf.groups.clone(),
+        mics: main.mics.clone(),
         mixer: preset.mixer.clone(),
-        close_mics: lib
+        close_mics: main
             .uber
             .positions
             .iter()
             .flat_map(|p| p.close.iter().cloned())
             .collect(),
-        instrument_groups: lib.instrument_groups.clone(),
-        unknown: lib.unknown.clone(),
+        pad_sources: main
+            .padconf
+            .pads
+            .iter()
+            .filter_map(|(name, laws)| {
+                laws.soundsource
+                    .as_ref()
+                    .map(|src| (name.clone(), src.clone()))
+            })
+            .collect(),
+        instrument_groups: main.instrument_groups.clone(),
+        hats_splash: preset.hats_splash,
+        hats_pedal_mode: preset.hats_pedal_mode.clone(),
+        unknown: main.unknown.clone(),
         ..Kit::default()
     };
-    kit.close_mics.sort();
-    kit.close_mics.dedup();
+    let lookup_lib = |id: Option<&str>| -> &LibraryConf {
+        let Some(id) = id else {
+            return main;
+        };
+        if id.is_empty() || id.eq_ignore_ascii_case(&preset.soundlib) {
+            return main;
+        }
+        extras
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(id))
+            .map_or(main, |(_, v)| *v)
+    };
     for (internal, ins) in &preset.midi {
         for i in ins {
             if let NoteIn::Controller(cc) = i {
@@ -211,10 +333,10 @@ pub fn build(lib: &LibraryConf, preset: &Preset) -> Kit {
             }
         }
     }
-    let uber = &lib.uber;
     let mut filled: Vec<Filled<'_>> = Vec::new();
     for (pos, code) in &preset.kit.drums {
-        let Some(p) = uber
+        let Some(p) = main
+            .uber
             .positions
             .iter()
             .find(|p| p.name.eq_ignore_ascii_case(pos))
@@ -237,30 +359,38 @@ pub fn build(lib: &LibraryConf, preset: &Preset) -> Kit {
             .find(|(n, _)| n.eq_ignore_ascii_case(pos))
             .map(|(_, v)| v.clone());
         filled.push(Filled {
+            lib: main,
             position: p,
             code: d.code.clone(),
             drum: d.id.clone(),
             tool,
             pads: preset.pads.clone(),
-            aliases: lib.padconf.aliases.clone(),
+            aliases: main.padconf.aliases.clone(),
             laylim,
+            xpad_index: None,
+            soundlib: None,
+            reverse_drum: d.flags.iter().any(|f| f.eq_ignore_ascii_case("reverse")),
+            mic_remap: BTreeMap::new(),
+            stacks: Vec::new(),
         });
     }
-    let position = |name: &str| {
-        uber.positions
-            .iter()
-            .find(|p| p.name.eq_ignore_ascii_case(name))
-    };
     // The tool another box of the same kind (kick or sticks) is played with.
     let box_tool = |kick: bool| {
         preset.boxes.iter().find_map(|b| {
             let (_, tool) = b.drum.as_ref()?;
-            let p = position(&b.position)?;
+            let box_lib = lookup_lib(b.soundlib.as_deref());
+            let p = box_lib
+                .uber
+                .positions
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(&b.position))?;
             (p.kicktool == kick && !tool.is_empty()).then(|| tool.clone())
         })
     };
     for b in &preset.boxes {
-        let Some(p) = uber
+        let box_lib = lookup_lib(b.soundlib.as_deref());
+        let Some(p) = box_lib
+            .uber
             .positions
             .iter()
             .find(|p| p.name.eq_ignore_ascii_case(&b.position))
@@ -271,19 +401,40 @@ pub fn build(lib: &LibraryConf, preset: &Preset) -> Kit {
         let Some((drum, tool)) = &b.drum else {
             continue;
         };
+        let mic_remap = resolve_mic_remap(b, &main.mics);
+        // Any unmapped mic from an extra library gets its own X-mic channel so
+        // the translator creates a bus for it.
+        if !std::ptr::eq(box_lib, main) {
+            for mic in &box_lib.mics {
+                let target = remap_mic(&mic.name, &mic_remap);
+                if !kit.mics.iter().any(|m| m.name == target) {
+                    let mut m = mic.clone();
+                    m.name = target;
+                    kit.mics.push(m);
+                }
+            }
+            for c in &p.close {
+                kit.close_mics.push(remap_mic(c, &mic_remap));
+            }
+        }
         let laylim = b.laylims.first().map(|(_, v)| v.clone());
-        let mut aliases = lib.padconf.aliases.clone();
+        let mut aliases = box_lib.padconf.aliases.clone();
         aliases.retain(|(pad, _)| !b.aliases.iter().any(|(p, _)| p == pad));
         aliases.extend(b.aliases.iter().cloned());
         let matched = p
             .drums
             .iter()
             .find(|d| d.id.eq_ignore_ascii_case(drum) || d.code.eq_ignore_ascii_case(drum));
-        let (code, drum_id) = match matched {
-            Some(d) => (d.code.clone(), d.id.clone()),
-            None => (drum.clone(), drum.clone()),
+        let (code, drum_id, reverse_drum) = match matched {
+            Some(d) => (
+                d.code.clone(),
+                d.id.clone(),
+                d.flags.iter().any(|f| f.eq_ignore_ascii_case("reverse")),
+            ),
+            None => (drum.clone(), drum.clone(), false),
         };
         filled.push(Filled {
+            lib: box_lib,
             position: p,
             code,
             drum: drum_id,
@@ -295,10 +446,23 @@ pub fn build(lib: &LibraryConf, preset: &Preset) -> Kit {
             pads: b.pads.clone(),
             aliases,
             laylim,
+            xpad_index: b.xpad_index,
+            soundlib: b.soundlib.clone(),
+            reverse_drum,
+            mic_remap,
+            stacks: b.stacks.clone(),
         });
     }
+    kit.close_mics.sort();
+    kit.close_mics.dedup();
+
+    // Track (xpad_index, pad_idx) for `stack` and `midinode` resolution.
+    let mut pad_xpad: Vec<Option<u32>> = Vec::new();
+    let mut all_stacks: Vec<(Option<u32>, config::StackLink)> = Vec::new();
+
     for f in filled {
         let Filled {
+            lib,
             position: p,
             code,
             drum,
@@ -306,25 +470,40 @@ pub fn build(lib: &LibraryConf, preset: &Preset) -> Kit {
             pads: preset_pads,
             aliases,
             laylim,
+            xpad_index,
+            soundlib,
+            reverse_drum,
+            mic_remap,
+            stacks,
         } = f;
+        for s in stacks {
+            all_stacks.push((xpad_index, s));
+        }
         let index = kit.positions.len();
-        let usage = preset
-            .usage
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(&p.name))
-            .map(|(_, u)| u.clone());
+        let usage = if xpad_index.is_none() {
+            preset
+                .usage
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(&p.name))
+                .map(|(_, u)| u.clone())
+        } else {
+            None
+        };
+        let close: Vec<String> = p.close.iter().map(|c| remap_mic(c, &mic_remap)).collect();
         kit.positions.push(KitPosition {
             name: p.name.clone(),
             code,
             drum: drum.clone(),
-            close: p.close.clone(),
+            soundlib,
+            xpad_index,
+            close,
             laylim,
             usage,
         });
         let table = if p.kicktool {
-            &uber.kicktools
+            &lib.uber.kicktools
         } else {
-            &uber.sticks
+            &lib.uber.sticks
         };
         let kit_tool = p
             .tool
@@ -336,14 +515,18 @@ pub fn build(lib: &LibraryConf, preset: &Preset) -> Kit {
         } else {
             drum.clone()
         };
-        let bleed = preset
-            .bleed
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(&p.name))
-            .map(|(_, levels)| PadLaws {
-                leakvolume: levels.clone(),
-                ..PadLaws::default()
-            });
+        let bleed = if xpad_index.is_none() {
+            preset
+                .bleed
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(&p.name))
+                .map(|(_, levels)| PadLaws {
+                    leakvolume: levels.clone(),
+                    ..PadLaws::default()
+                })
+        } else {
+            None
+        };
         for pd in &p.pads {
             let mut laws = lib.padconf.laws(&pd.name);
             if let Some(bleed) = &bleed {
@@ -352,6 +535,10 @@ pub fn build(lib: &LibraryConf, preset: &Preset) -> Kit {
             if let Some((_, own)) = preset_pads.iter().find(|(n, _)| *n == pd.name) {
                 config::overlay(&mut laws, own);
             }
+            if reverse_drum && laws.reverse.is_none() {
+                laws.reverse = Some(true);
+            }
+            remap_pad_laws(&mut laws, &mic_remap);
             let tool = pd.tool.as_deref().unwrap_or(&kit_tool);
             let hit = pd.art.as_ref().map(|art| format!("{base}_{tool}_{art}"));
             let internal: Vec<u16> = aliases
@@ -368,8 +555,59 @@ pub fn build(lib: &LibraryConf, preset: &Preset) -> Kit {
                 notes,
                 internal,
             });
+            pad_xpad.push(xpad_index);
         }
     }
+
+    // Apply SD3 `stack` / `stacku` / `istack` links: stacked pads inherit the
+    // host pad's MIDI trigger notes so they sound together on the host key.
+    for (_, link) in &all_stacks {
+        let host_notes: Vec<u8> = kit
+            .pads
+            .iter()
+            .zip(&pad_xpad)
+            .find(|(p, x)| p.name == link.host_pad && (**x == Some(link.host_xpad) || x.is_none()))
+            .map(|(p, _)| p.notes.clone())
+            .unwrap_or_default();
+        if host_notes.is_empty() {
+            continue;
+        }
+        for (p, x) in kit.pads.iter_mut().zip(&pad_xpad) {
+            if p.name == link.target_pad && (*x == Some(link.target_xpad) || x.is_none()) {
+                for &n in &host_notes {
+                    if !p.notes.contains(&n) {
+                        p.notes.push(n);
+                    }
+                }
+                p.notes.sort_unstable();
+            }
+        }
+    }
+
+    // Apply SD2 `midinode` routing (`CombinedPresets`): `m "<name>" <note>`
+    // triggers every target (`n <internal>` on main kit or `x <idx> n <internal>`).
+    for node in &preset.midinodes {
+        if node.triggers.is_empty() {
+            continue;
+        }
+        for target in &node.targets {
+            for (p, x) in kit.pads.iter_mut().zip(&pad_xpad) {
+                let x_match = match target.xpad {
+                    None => x.is_none(),
+                    Some(idx) => *x == Some(idx),
+                };
+                if x_match && p.internal.contains(&target.internal) {
+                    for &note in &node.triggers {
+                        if !p.notes.contains(&note) {
+                            p.notes.push(note);
+                        }
+                    }
+                    p.notes.sort_unstable();
+                }
+            }
+        }
+    }
+
     kit
 }
 

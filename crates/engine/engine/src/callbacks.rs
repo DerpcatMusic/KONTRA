@@ -11,7 +11,9 @@ use kontra_voice::FadeTarget;
 
 use crate::ledger::{NoteRef, Releases};
 use crate::queue::{Due, Exit, Work};
-use crate::script::{CallbackContext, CallbackFrame, Kind, Running, ScriptPlan};
+use crate::script::{
+    CallbackContext, CallbackFrame, EngineHost, Kind, MultiBridge, Running, ScriptPlan,
+};
 use crate::{BLOCK_SCRIPT_TURNS, Engine, ReleaseZones, Trigger};
 
 impl Engine {
@@ -51,6 +53,8 @@ impl Engine {
 
     /// Clears the typed callback frame once `co` finishes or is cancelled.
     pub(crate) fn clear_frame(&mut self, slot: u8, co: kontra_vm::CoId) {
+        self.tick_waits
+            .retain(|tw| !(tw.slot == slot && tw.co == co));
         if let Some(cell) = self
             .co_frames
             .get_mut(usize::from(slot))
@@ -58,6 +62,13 @@ impl Engine {
             && cell.is_some_and(|f| f.generation == co.generation())
         {
             *cell = None;
+        }
+        if let Some(streak) = self
+            .co_wait_streak
+            .get_mut(usize::from(slot))
+            .and_then(|streaks| streaks.get_mut(usize::from(co.index())))
+        {
+            *streak = 0;
         }
     }
 
@@ -101,13 +112,30 @@ impl Engine {
 
     /// Runs slot `slot`'s callback at `entry` now.
     pub(crate) fn run_callback(&mut self, slot: u8, entry: u32, running: Running) -> Running {
-        self.run_with(slot, running, |vm, context| vm.start(entry, context))
+        self.run_with_opts_bridge(slot, running, false, None, |vm, context| {
+            vm.start(entry, context)
+        })
+    }
+
+    /// Runs slot `slot`'s callback at `entry` now with an optional rack [`MultiBridge`].
+    pub(crate) fn run_callback_with_bridge<'b>(
+        &mut self,
+        slot: u8,
+        entry: u32,
+        running: Running,
+        bridge: Option<&mut (dyn MultiBridge + 'b)>,
+    ) -> Running {
+        self.run_with_opts_bridge(slot, running, false, bridge, |vm, context| {
+            vm.start(entry, context)
+        })
     }
 
     /// Runs slot `slot`'s callback at `entry`, deferring voice refresh flushing
     /// to the caller's batch boundary.
     fn run_callback_deferred(&mut self, slot: u8, entry: u32, running: Running) -> Running {
-        self.run_with_opts(slot, running, true, |vm, context| vm.start(entry, context))
+        self.run_with_opts_bridge(slot, running, true, None, |vm, context| {
+            vm.start(entry, context)
+        })
     }
 
     fn run_with(
@@ -116,28 +144,59 @@ impl Engine {
         running: Running,
         start: impl FnOnce(&mut Vm, u64) -> Option<kontra_vm::CoId>,
     ) -> Running {
-        self.run_with_opts(slot, running, false, start)
+        self.run_with_opts_bridge(slot, running, false, None, start)
     }
 
     fn run_with_opts(
         &mut self,
         slot: u8,
-        mut running: Running,
+        running: Running,
         defer_flush: bool,
         start: impl FnOnce(&mut Vm, u64) -> Option<kontra_vm::CoId>,
     ) -> Running {
+        self.run_with_opts_bridge(slot, running, defer_flush, None, start)
+    }
+
+    fn run_with_opts_bridge<'b>(
+        &mut self,
+        slot: u8,
+        mut running: Running,
+        defer_flush: bool,
+        bridge: Option<&mut (dyn MultiBridge + 'b)>,
+        start: impl FnOnce(&mut Vm, u64) -> Option<kontra_vm::CoId>,
+    ) -> Running {
+        if self
+            .script_bypassed
+            .get(usize::from(slot))
+            .copied()
+            .unwrap_or(false)
+        {
+            return running;
+        }
         self.ids.callbacks = (self.ids.callbacks + 1) & 0xF_FFFF;
         running.callback_id = self.ids.callbacks;
         running.slot = slot;
+        // Fresh non-event callbacks start with all groups allowed (`allow_group` / `disallow_group`
+        // inside `on controller`, `on listener`, `on ui_control`, `on pgs_changed` mutates `cb_mask_slot`).
+        if running.event().is_none() {
+            self.masks.reset(self.cb_mask_slot);
+        }
         let outer = std::mem::replace(&mut self.running, running);
         let mark = self.forward.len();
         if let Some(mut vm) = self.take_vm(slot) {
             if let Some(co) = start(&mut vm, running.vm_context()) {
                 self.stats.script_starts += 1;
+                if let Some(streak) = self
+                    .co_wait_streak
+                    .get_mut(usize::from(slot))
+                    .and_then(|streaks| streaks.get_mut(usize::from(co.index())))
+                {
+                    *streak = 0;
+                }
                 self.save_running_frame(slot, co);
                 #[cfg(feature = "trace")]
                 self.trace_callback(slot, running, false);
-                self.step_script(slot, &mut vm, co, Due::at(self.now));
+                self.step_script_with_bridge(slot, &mut vm, co, Due::at(self.now), bridge);
             }
             self.put_vm(slot, vm);
         }
@@ -145,8 +204,33 @@ impl Engine {
         self.finish_turn(mark);
         if !defer_flush && outer.context.is_none() {
             self.flush_all_refreshes();
+            if !self.in_dispatch {
+                self.flush_deferred_refreshes();
+            }
         }
         ran
+    }
+
+    /// Fires `on ui_update` on every script slot that defines it (used when host
+    /// automation or external parameter changes mutate engine state).
+    pub(crate) fn fire_ui_update(&mut self) {
+        if self.building || self.running.context.is_some() {
+            return;
+        }
+        let plan = Arc::clone(&self.plan);
+        for (slot, script) in (0u8..).zip(&plan.scripts) {
+            if let Some(entry) = script.callbacks.ui_update {
+                self.run_callback_deferred(
+                    slot,
+                    entry,
+                    Running::new(CallbackContext::UiUpdate { id: -1 }),
+                );
+            }
+        }
+        self.flush_all_refreshes();
+        if !self.in_dispatch {
+            self.flush_deferred_refreshes();
+        }
     }
 
     /// The editor moved widget `n` of script `slot`'s own (Lua) page to `value`.
@@ -294,6 +378,9 @@ impl Engine {
         }
         if self.running.context.is_none() {
             self.flush_all_refreshes();
+            if !self.in_dispatch {
+                self.flush_deferred_refreshes();
+            }
         }
     }
 
@@ -337,10 +424,46 @@ impl Engine {
         {
             self.run_callback(slot, entry, Running::new(CallbackContext::AsyncComplete));
         }
+        // Dispatch completion to any other script slots subscribed via `subscribe_async`.
+        let mut notify_mask: u32 = 0;
+        for &(sub_id, sub_slot, mode) in &self.async_subs {
+            if mode != 0
+                && (sub_id == id || sub_id <= 0)
+                && let Ok(target) = u8::try_from(sub_slot)
+                && target != slot
+                && usize::from(target) < 32
+            {
+                notify_mask |= 1u32 << target;
+            }
+        }
+        for target in 0..self.plan.scripts.len().min(32) {
+            if notify_mask & (1u32 << target) != 0
+                && let Some(entry) = self
+                    .plan
+                    .scripts
+                    .get(target)
+                    .and_then(|s| s.callbacks.async_complete)
+            {
+                self.ids.async_exit = exit;
+                self.ids.async_done = id;
+                self.run_callback(
+                    target as u8,
+                    entry,
+                    Running::new(CallbackContext::AsyncComplete),
+                );
+            }
+        }
     }
 
     /// A waiting callback's time, `due`, has come.
-    pub(crate) fn resume(&mut self, slot: u8, co: kontra_vm::CoId, wait: u32, due: Due) {
+    pub(crate) fn resume_with_bridge<'b>(
+        &mut self,
+        slot: u8,
+        co: kontra_vm::CoId,
+        wait: u32,
+        due: Due,
+        bridge: Option<&mut (dyn MultiBridge + 'b)>,
+    ) {
         let mark = self.forward.len();
         if let Some(mut vm) = self.take_vm(slot) {
             if vm.wait_epoch(co) != Some(wait) {
@@ -370,13 +493,16 @@ impl Engine {
             #[cfg(feature = "trace")]
             self.trace_callback(slot, self.running, true);
             let turns = self.stats.script_turns;
-            self.step_script(slot, &mut vm, co, due);
+            self.step_script_with_bridge(slot, &mut vm, co, due, bridge);
             self.block_turns += self.stats.script_turns - turns;
             self.put_vm(slot, vm);
         }
         self.running = Running::IDLE;
         self.finish_turn(mark);
         self.flush_all_refreshes();
+        if !self.in_dispatch {
+            self.flush_deferred_refreshes();
+        }
     }
 
     pub(crate) fn stop_wait(&mut self, id: i32, rest: bool) -> HostValue {
@@ -401,12 +527,17 @@ impl Engine {
         while let Some(i) = self.stop_waits.iter().position(|s| s.0 == slot) {
             let (_, id, rest) = self.stop_waits.swap_remove(i);
             let matches = |context| Running::callback_id_of(context) == id & 0xF_FFFF;
-            if let Some((co, wait)) = vm.stop_wait(matches, rest)
-                && !self.queue.push(self.now, Work::Resume(slot, co, wait))
-            {
-                self.stats.events_refused += 1;
-                vm.cancel(co);
-                self.clear_frame(slot, co);
+            if let Some((co, wait)) = vm.stop_wait(matches, rest) {
+                for tw in &mut self.tick_waits {
+                    if tw.slot == slot && tw.co == co {
+                        tw.stopped = true;
+                    }
+                }
+                if !self.queue.push(self.now, Work::Resume(slot, co, wait)) {
+                    self.stats.events_refused += 1;
+                    vm.cancel(co);
+                    self.clear_frame(slot, co);
+                }
             }
         }
         if let Some(cell) = self.vms.get_mut(usize::from(slot)) {
@@ -415,13 +546,28 @@ impl Engine {
     }
 
     /// Runs `co` from time `now` until it ends or waits.
-    fn step_script(&mut self, slot: u8, vm: &mut Vm, co: kontra_vm::CoId, now: Due) {
+    fn step_script_with_bridge<'b>(
+        &mut self,
+        slot: u8,
+        vm: &mut Vm,
+        co: kontra_vm::CoId,
+        now: Due,
+        bridge: Option<&mut (dyn MultiBridge + 'b)>,
+    ) {
         let plan = Arc::clone(&self.plan);
         let Some(script) = plan.scripts.get(usize::from(slot)) else {
             return;
         };
         vm.set_fuel(std::mem::take(&mut self.fuel));
-        let step = vm.run(&script.program, co, self);
+        let prev_co = self.running_co.replace(co);
+        let step = {
+            let mut host = EngineHost {
+                engine: self,
+                bridge,
+            };
+            vm.run(&script.program, co, &mut host)
+        };
+        self.running_co = prev_co;
         self.stats.script_turns += u64::from(vm.last_turns());
         match step {
             Step::Wait(micros) => {
@@ -444,15 +590,66 @@ impl Engine {
     }
 
     fn wake(&mut self, slot: u8, vm: &mut Vm, co: kontra_vm::CoId, micros: u64, from: Due) {
+        /// Consecutive sub-span `wait(micros)` threshold before a polling loop
+        /// is coalesced onto the control-rate span grid (above 10,000 so finite
+        /// 10 ms sub-frame chains keep exact microsecond timing).
+        const SUB_SPAN_SPIN_LIMIT: u32 = 12_000;
+        /// Consecutive zero-microsecond `wait(0)` threshold before coalescing
+        /// an infinite zero-wait loop onto the control-rate span grid.
+        const ZERO_WAIT_SPIN_LIMIT: u32 = 64;
+
+        let span_us = crate::MAX_SPAN.saturating_mul(1_000_000) / u64::from(self.rate).max(1);
+        let coalesce = if let Some(streak) = self
+            .co_wait_streak
+            .get_mut(usize::from(slot))
+            .and_then(|streaks| streaks.get_mut(usize::from(co.index())))
+        {
+            if micros < span_us {
+                *streak = streak.saturating_add(1);
+                (micros == 0 && *streak >= ZERO_WAIT_SPIN_LIMIT) || *streak >= SUB_SPAN_SPIN_LIMIT
+            } else {
+                *streak = 0;
+                false
+            }
+        } else {
+            false
+        };
+        if coalesce {
+            let base = from.frame.0.max(self.now.0);
+            let next_grid = SampleTime((base / crate::MAX_SPAN + 1) * crate::MAX_SPAN);
+            self.schedule_resume(slot, vm, co, Due::at(next_grid));
+            return;
+        }
         let frame = u128::from(Due::FRAME);
         let at = u128::from(from.part) + u128::from(micros) * u128::from(self.rate);
-        let at = if micros == 0 { at + frame } else { at };
         let frames = u64::try_from(at / frame).unwrap_or(u64::MAX);
         let due = Due {
             frame: SampleTime(from.frame.0.saturating_add(frames)),
             part: u32::try_from(at % frame).unwrap_or(0),
         };
         self.schedule_resume(slot, vm, co, due);
+    }
+
+    /// Re-schedules active `wait_ticks` coroutines whenever host tempo changes.
+    pub(crate) fn reschedule_tick_waits(&mut self) {
+        let bpm = f64::from(self.tempo).max(1.0);
+        let rate = f64::from(self.rate);
+        for i in 0..self.tick_waits.len() {
+            let Some(tw) = self.tick_waits.get(i).copied() else {
+                continue;
+            };
+            let rem_ticks = (tw.target_ticks - self.tick_pos).max(0.0);
+            let rem_frames = (rem_ticks / 960.0 * (60.0 / bpm) * rate).round() as u64;
+            let wait_epoch = self
+                .vms
+                .get(usize::from(tw.slot))
+                .and_then(|v| v.as_ref())
+                .and_then(|vm| vm.wait_epoch(tw.co));
+            if let Some(wait) = wait_epoch {
+                let due = Due::at(SampleTime(self.now.0.saturating_add(rem_frames)));
+                let _ = self.queue.push_due(due, Work::Resume(tw.slot, tw.co, wait));
+            }
+        }
     }
 
     fn forward_from(&mut self, mark: usize) {
@@ -468,6 +665,7 @@ impl Engine {
         let mut queued = false;
         while let Some(n) = self.notes.get_mut(note).filter(|n| !n.ignored) {
             let slot = n.pass;
+            let channel = n.host.port_channel();
             let Some(entry) = self
                 .plan
                 .scripts
@@ -481,7 +679,7 @@ impl Engine {
                 self.queue_start(note);
                 queued = true;
             }
-            if let Some(entry) = entry {
+            if let Some(entry) = entry.filter(|_| self.script_allows_channel(slot, channel)) {
                 self.run_callback_deferred(
                     slot,
                     entry,
@@ -511,6 +709,7 @@ impl Engine {
     }
 
     pub(crate) fn release_callbacks(&mut self, note: NoteRef) -> Option<u8> {
+        let channel = self.notes.get(note).map_or(0, |n| n.host.port_channel());
         let first = self.notes.get(note).map_or(0, |n| {
             let player = n.first.checked_sub(1);
             let hears = !n.noted_off
@@ -524,7 +723,12 @@ impl Engine {
             let Ok(slot) = u8::try_from(idx) else {
                 break;
             };
-            if let Some(entry) = self.plan.scripts.get(idx).and_then(|s| s.callbacks.release)
+            if let Some(entry) = self
+                .plan
+                .scripts
+                .get(idx)
+                .and_then(|s| s.callbacks.release)
+                .filter(|_| self.script_allows_channel(slot, channel))
                 && self
                     .run_callback_deferred(
                         slot,
@@ -590,6 +794,9 @@ impl Engine {
     }
 }
 
+/// Maximum simultaneously tracked in-flight async IDs (`wait_async`, zero-alloc).
+pub(crate) const MAX_RUNNING_ASYNC: usize = 256;
+
 /// Ids the script host hands out.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Ids {
@@ -597,7 +804,7 @@ pub(crate) struct Ids {
     pub(crate) async_last: i32,
     pub(crate) async_done: i32,
     pub(crate) async_exit: Exit,
-    pub(crate) running: [i32; 32],
+    pub(crate) running: [i32; MAX_RUNNING_ASYNC],
 }
 
 impl Ids {
@@ -606,7 +813,7 @@ impl Ids {
         async_last: 0,
         async_done: 0,
         async_exit: Exit::Done,
-        running: [0; 32],
+        running: [0; MAX_RUNNING_ASYNC],
     };
 }
 
@@ -615,6 +822,8 @@ impl Ids {
 pub(crate) struct Timer {
     every: u32,
     generation: u16,
+    part: u32,
+    frac: f64,
     armed: bool,
 }
 
@@ -650,6 +859,8 @@ impl Engine {
         *timer = (par > 0).then_some(Timer {
             every,
             generation,
+            part: 0,
+            frac: 0.0,
             armed: false,
         });
         self.arm(slot, signal);
@@ -664,12 +875,32 @@ impl Engine {
         let Some(timer) = self.timer(slot, signal) else {
             return;
         };
-        let seconds = if signal == TIMER_MS {
-            f64::from(timer.every) / 1e6
+        let (frames, next_part, next_frac) = if signal == TIMER_MS {
+            let frame = u128::from(Due::FRAME);
+            let at = u128::from(timer.part) + u128::from(timer.every) * u128::from(self.rate);
+            let frames = u64::try_from(at / frame).unwrap_or(u64::MAX).max(1);
+            let next_part = u32::try_from(at % frame).unwrap_or(0);
+            (frames, next_part, 0.0)
         } else {
-            60.0 / f64::from(self.tempo.max(1.0)) / f64::from(timer.every.max(1))
+            // Exact f64 fractional BPM (no `as u64` truncation) + DAW transport beat-grid phase lock.
+            let bpm = f64::from(self.tempo).max(1.0);
+            let divs = f64::from(timer.every.max(1));
+            let frames_per_sub = (60.0 / bpm / divs) * f64::from(self.rate);
+            if let Some(ticks) = self.transport_running_ticks() {
+                let sub_pos = (ticks / 960.0) * divs;
+                let mut rem = 1.0 - sub_pos.rem_euclid(1.0);
+                if rem < 1e-6 {
+                    rem = 1.0;
+                }
+                let frames = (rem * frames_per_sub).round().max(1.0) as u64;
+                (frames, 0, 0.0)
+            } else {
+                let exact = timer.frac + frames_per_sub;
+                let frames = (exact.floor() as u64).max(1);
+                let next_frac = (exact - frames as f64).clamp(0.0, 1.0);
+                (frames, 0, next_frac)
+            }
         };
-        let frames = ((seconds * f64::from(self.rate)).round() as u64).max(1);
         let work = Work::Listen {
             slot,
             signal,
@@ -678,6 +909,23 @@ impl Engine {
         let armed = self.queue.push(SampleTime(self.now.0 + frames), work);
         if let Some(Some(timer)) = self.timer_slot_mut(slot, signal) {
             timer.armed = armed;
+            timer.part = next_part;
+            timer.frac = next_frac;
+        }
+    }
+
+    /// Re-arms active `$NI_SIGNAL_TIMER_BEAT` listeners on tempo or transport grid change.
+    pub(crate) fn rearm_beat_timers(&mut self) {
+        for slot in 0..self.timers.len() {
+            let Ok(slot) = u8::try_from(slot) else {
+                return;
+            };
+            if let Some(Some(t)) = self.timer_slot_mut(slot, TIMER_BEAT) {
+                t.generation = t.generation.wrapping_add(1);
+                t.frac = 0.0;
+                t.armed = false;
+                self.arm(slot, TIMER_BEAT);
+            }
         }
     }
 
@@ -694,14 +942,20 @@ impl Engine {
         }
     }
 
-    pub(crate) fn listen(&mut self, slot: u8, signal: u8, generation: u16) {
+    pub(crate) fn listen_with_bridge<'b>(
+        &mut self,
+        slot: u8,
+        signal: u8,
+        generation: u16,
+        bridge: Option<&mut (dyn MultiBridge + 'b)>,
+    ) {
         if self
             .timer(slot, signal)
             .is_none_or(|t| t.generation != generation)
         {
             return;
         }
-        self.run_listener(slot, signal);
+        self.run_listener_with_bridge(slot, signal, bridge);
         if self
             .timer(slot, signal)
             .is_some_and(|t| t.generation == generation)
@@ -711,16 +965,26 @@ impl Engine {
     }
 
     pub(crate) fn run_listener(&mut self, slot: u8, signal: u8) {
+        self.run_listener_with_bridge(slot, signal, None);
+    }
+
+    pub(crate) fn run_listener_with_bridge<'b>(
+        &mut self,
+        slot: u8,
+        signal: u8,
+        bridge: Option<&mut (dyn MultiBridge + 'b)>,
+    ) {
         if let Some(entry) = self
             .plan
             .scripts
             .get(usize::from(slot))
             .and_then(|s| s.callbacks.listener)
         {
-            self.run_callback(
+            self.run_callback_with_bridge(
                 slot,
                 entry,
                 Running::new(CallbackContext::Listener { signal }),
+                bridge,
             );
         }
     }

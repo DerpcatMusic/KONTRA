@@ -14,7 +14,9 @@
 
 use std::sync::Arc;
 
+use kontra_design::place_at;
 use kontra_ui_model as model;
+use kontra_ui_pictures::Image;
 use morf::prelude::*;
 
 /// The frame's inset, in points: a stock cursor's centre travels from it
@@ -121,10 +123,13 @@ pub(super) fn draw(
     };
     let px = |v: f64| (v * s).round();
     let fill = |x: f64, y: f64, w: f64, h: f64, c: u32| {
-        block(px(x + w) - px(x), px(y + h) - px(y))
-            .radius(0.)
-            .fill(super::color(model::Rgba::rgb(c)))
-            .at(px(x), px(y))
+        place_at(
+            block(px(x + w) - px(x), px(y + h) - px(y))
+                .radius(0.)
+                .fill(super::color(model::Rgba::rgb(c))),
+            px(x) as f32,
+            px(y) as f32,
+        )
     };
     let mut parts = Vec::new();
     if field {
@@ -154,12 +159,13 @@ pub(super) fn draw(
             continue;
         };
         match pictured {
-            Some((Some((off, lit)), _)) => parts.push(
-                block(px(x + cw) - px(x), px(y + ch) - px(y))
-                    .radius(0.)
-                    .fill(Fill::Image(if i == on { lit } else { off }, Fit::Fill))
-                    .at(px(x), px(y)),
-            ),
+            Some((Some((off, lit)), _)) => parts.push(place_at(
+                image(if i == on { lit.morf() } else { off.morf() })
+                    .w(px(x + cw) - px(x))
+                    .h(px(y + ch) - px(y)),
+                px(x) as f32,
+                px(y) as f32,
+            )),
             // Its picture still decoding (or failed): nothing, where the
             // pointer still finds it.
             Some((None, _)) => {}

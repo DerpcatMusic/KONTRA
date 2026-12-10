@@ -25,55 +25,10 @@ pub struct VoiceObservation {
     pub last_peak: f32,
 }
 
-/// A live EQ route, sampled from the same source and law used by the engine.
-#[derive(Clone, Debug)]
-pub struct EqRouteObservation {
-    pub voice_slot: usize,
-    pub zone: usize,
-    pub name: String,
-    pub insert: u8,
-    pub band: u8,
-    pub source: Option<f32>,
-    pub contribution_db: Option<f32>,
-    pub band_gain_db: Option<f32>,
-}
-
-/// An active voice's route and the current input observed between spans.
-#[derive(Clone, Debug)]
-pub struct RouteObservation {
-    pub voice_slot: usize,
-    pub zone: usize,
-    pub name: String,
-    pub route: kontra_ir::ModRoute,
-    pub source: Option<f32>,
-    pub routed: Option<f32>,
-}
-
-/// One bus route's last applied amount.
-#[derive(Clone, Copy, Debug)]
-pub struct BusRouteObservation {
-    pub bus: usize,
-    pub route: kontra_ir::ModRoute,
-    pub amount: f32,
-}
-
-/// Target parameters for one per-voice effect, sampled between spans.
-#[derive(Clone, Debug)]
-pub struct VoiceEffectObservation {
-    pub voice_slot: usize,
-    pub zone: usize,
-    pub insert: u8,
-    pub target: kontra_ir::EffectKind,
-}
-
-/// An instrument, main, send or bus effect after its last route update.
-#[derive(Clone, Debug)]
-pub struct SharedEffectObservation {
-    pub scope: &'static str,
-    pub owner: usize,
-    pub slot: usize,
-    pub effect: Option<kontra_ir::Effect>,
-}
+pub use kontra_plan::edit::{
+    BusRouteObservation, EqRouteObservation, RouteObservation, SharedEffectObservation,
+    VoiceEffectObservation,
+};
 
 fn ranked_desc<K: Copy>(items: impl Iterator<Item = (K, u32)>) -> Vec<(K, u32)> {
     let mut out: Vec<_> = items.filter(|&(_, n)| n > 0).collect();

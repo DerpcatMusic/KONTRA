@@ -307,7 +307,7 @@ impl Engine {
         };
         match parent {
             Some(p) => self.masks.copy(p.slot(), r.slot()),
-            None => self.masks.reset(r.slot()),
+            None => self.masks.copy(self.cb_mask_slot, r.slot()),
         }
         self.hear(r, key);
         if duration > 0 {
@@ -409,6 +409,13 @@ impl Engine {
             event::MIDI_CHANNEL => i32::from(n.host.port_channel()),
             event::ZONE_SLOT => n.zone_slot,
             event::START_OFFSET => i32::try_from(n.offset).unwrap_or(i32::MAX),
+            event::MPE_PITCH => (n.expression_tune * 100_000.0).round() as i32,
+            event::MPE_PRESSURE => {
+                (n.expression_pressure.unwrap_or(0.0) * 1_000_000.0).round() as i32
+            }
+            event::MPE_SLIDE => {
+                (n.expression_brightness.unwrap_or(0.0) * 1_000_000.0).round() as i32
+            }
             event::SOURCE => match n.origin {
                 Origin::Host => -1,
                 Origin::Child(_) | Origin::Script => i32::from(n.first) - 1,
@@ -439,6 +446,15 @@ impl Engine {
             event::NOTE if !n.started => n.key = value.clamp(0, 127) as u8,
             event::ZONE_SLOT if !n.started => n.zone_slot = value,
             event::START_OFFSET if !n.started => n.offset = value.max(0).unsigned_abs(),
+            event::MPE_PITCH => {
+                n.expression_tune = f64::from(value.clamp(-12_000_000, 12_000_000)) / 100_000.0;
+            }
+            event::MPE_PRESSURE => {
+                n.expression_pressure = Some(value.clamp(0, 1_000_000) as f32 / 1e6);
+            }
+            event::MPE_SLIDE => {
+                n.expression_brightness = Some(value.clamp(0, 1_000_000) as f32 / 1e6);
+            }
             event::REL_VELOCITY => n.release_velocity = value.clamp(0, 127) as f32 / 127.0,
             event::VELOCITY if !n.started => {
                 n.velocity_byte = value.clamp(1, 127) as u8;
@@ -470,9 +486,73 @@ impl Engine {
             .any(|n| n.origin == Origin::Host && i32::from(n.host.key) == key && !n.is_up())
     }
 
+    fn key_down_oct(&self, pc: i32) -> bool {
+        (0..12).contains(&pc)
+            && self
+                .notes
+                .any(|n| n.origin == Origin::Host && !n.is_up() && i32::from(n.host.key) % 12 == pc)
+    }
+
+    fn pitch_bend_int(&self) -> i32 {
+        (self.behaviour.bend(self.behaviour.channel) * 8192.0)
+            .round()
+            .clamp(-8192.0, 8191.0) as i32
+    }
+
+    fn send_rpn(&mut self, nrpn: bool, address: i32, value: i32) {
+        let (addr, val) = (
+            address.clamp(0, 16_383) as u16,
+            value.clamp(0, 16_383) as u16,
+        );
+        let (hi, lo) = if nrpn { (99u8, 98u8) } else { (101u8, 100u8) };
+        let ch = self.behaviour.channel;
+        let msgs = [
+            (hi, ((addr >> 7) & 0x7F) as u8),
+            (lo, (addr & 0x7F) as u8),
+            (6u8, ((val >> 7) & 0x7F) as u8),
+            (38u8, (val & 0x7F) as u8),
+        ];
+        if let Some(ccs) = self.cc_values.get_mut(usize::from(ch)) {
+            for (cc, v) in msgs {
+                if let Some(slot) = ccs.get_mut(usize::from(cc)) {
+                    *slot = v;
+                }
+            }
+        }
+        if let Some(active) = self.rpn_nrpn.get_mut(usize::from(ch)) {
+            *active = Some(nrpn);
+        }
+        for (cc, v) in msgs {
+            self.set_midi([0xB0, ch.min(63), cc, v]);
+        }
+    }
+
     /// The value sent every event for "from script" modulator `index`; 0 until sent.
     pub(crate) fn script_mod(&self, index: u16) -> i32 {
         crate::ledger::ramp_at(&self.script_mods, index, self.now).unwrap_or(0)
+    }
+
+    /// Sets a program macro modulation channel (`ir::Source::Macro(macro_id)`) immediately
+    /// on the audio thread (zero allocations).
+    pub fn set_macro(&mut self, macro_id: u16, value: f32) {
+        let Some(index) = crate::ir::Source::Macro(macro_id).script_channel() else {
+            return;
+        };
+        let scaled = (f64::from(value) * 1_000_000.0)
+            .round()
+            .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+        let now = self.now;
+        let from = self.script_mod(index);
+        crate::ledger::set_ramp(&mut self.script_mods, index, scaled, now, 0, from);
+    }
+
+    /// Current physical value of program macro `macro_id` (`0.0` until set).
+    #[must_use]
+    pub fn macro_value(&self, macro_id: u16) -> f32 {
+        let Some(index) = crate::ir::Source::Macro(macro_id).script_channel() else {
+            return 0.0;
+        };
+        self.script_mod(index) as f32 / 1_000_000.0
     }
 
     fn random(&mut self, low: i32, high: i32) -> i32 {
@@ -601,8 +681,8 @@ impl Engine {
     }
 }
 
-impl HostApi for Engine {
-    fn groups(&self) -> i64 {
+impl Engine {
+    pub(crate) fn groups_fast(&self) -> i64 {
         #[cfg(feature = "trace")]
         if self.trace.is_some() {
             return -1;
@@ -610,10 +690,40 @@ impl HostApi for Engine {
         self.masks.groups as i64
     }
 
+    /// Reads `get_event_par_arr(event_id, parameter, index)` with live-note and bounds checks.
+    pub(crate) fn get_event_par_arr(&self, event_id: i32, par: i32, index: i32) -> i32 {
+        match par {
+            event::ALLOW_GROUP => {
+                let live =
+                    NoteRef::from_event_id(event_id).filter(|&r| self.notes.get(r).is_some());
+                let group = usize::try_from(index)
+                    .ok()
+                    .filter(|&g| g < self.masks.groups);
+                i32::from(
+                    live.zip(group)
+                        .is_some_and(|(r, g)| self.masks.allows(r.slot(), g as u32)),
+                )
+            }
+            event::CUSTOM => {
+                let note = NoteRef::from_event_id(event_id).and_then(|r| self.notes.get(r));
+                note.zip(usize::try_from(index).ok())
+                    .map_or(0, |(n, i)| n.custom.get(i).copied().unwrap_or(0))
+            }
+            event::MOD_VALUE | event::MOD_VALUE_EX => {
+                let note = NoteRef::from_event_id(event_id).and_then(|r| self.notes.get(r));
+                note.zip(u16::try_from(index).ok()).map_or(0, |(n, i)| {
+                    n.mod_value(i, self.now)
+                        .unwrap_or_else(|| self.script_mod(i))
+                })
+            }
+            _ => 0,
+        }
+    }
+
     /// Hot zero-side-effect integer queries answered directly without
     /// `Text::EMPTY` stack-zeroing, `HostCall` setup, or the 5 sub-handlers.
     /// A traced engine records every call, so it takes the general path.
-    fn query(&mut self, action: Action, ints: &[i64]) -> Option<i32> {
+    pub(crate) fn query_fast(&mut self, action: Action, ints: &[i64]) -> Option<i32> {
         #[cfg(feature = "trace")]
         if self.trace.is_some() {
             return None;
@@ -653,11 +763,7 @@ impl HostApi for Engine {
             Action::CcTouched => i32::from(
                 self.running.is(Kind::Controller) && int(0) == i32::from(self.running.controller()),
             ),
-            Action::Cc if int(0) == i32::from(crate::midi::VCC_PITCH_BEND) => {
-                (self.behaviour.bend(self.behaviour.channel) * 8192.0)
-                    .round()
-                    .clamp(-8192.0, 8191.0) as i32
-            }
+            Action::Cc if int(0) == i32::from(crate::midi::VCC_PITCH_BEND) => self.pitch_bend_int(),
             Action::Cc => i32::from(
                 usize::try_from(int(0))
                     .ok()
@@ -679,22 +785,7 @@ impl HostApi for Engine {
                     self.event_par(int(0), int(1))
                 }
             }
-            Action::GetEventParArr if int(1) == event::CUSTOM => {
-                let note = NoteRef::from_event_id(int(0)).and_then(|r| self.notes.get(r));
-                note.zip(usize::try_from(int(2)).ok())
-                    .map_or(0, |(n, i)| n.custom.get(i).copied().unwrap_or(0))
-            }
-            Action::GetEventParArr if int(1) == event::ALLOW_GROUP => {
-                let slot = NoteRef::from_event_id(int(0)).map(NoteRef::slot);
-                i32::from(slot.is_some_and(|s| self.masks.allows(s, int(2).max(0) as u32)))
-            }
-            Action::GetEventParArr if matches!(int(1), event::MOD_VALUE | event::MOD_VALUE_EX) => {
-                let note = NoteRef::from_event_id(int(0)).and_then(|r| self.notes.get(r));
-                note.zip(u16::try_from(int(2)).ok()).map_or(0, |(n, i)| {
-                    n.mod_value(i, self.now)
-                        .unwrap_or_else(|| self.script_mod(i))
-                })
-            }
+            Action::GetEventParArr => self.get_event_par_arr(int(0), int(1), int(2)),
             Action::GetEventMark => {
                 let marks = NoteRef::from_event_id(int(0))
                     .and_then(|r| self.notes.get(r))
@@ -723,8 +814,157 @@ impl HostApi for Engine {
         }
         Some(value)
     }
+}
 
-    fn call(&mut self, mut call: HostCall<'_>) -> HostValue {
+/// Rack-level bridge for `.nkm` multi-script `*_m` engine parameter commands.
+/// Routes `set_engine_par_m` / `get_engine_par_m` / `get_engine_par_disp_m`
+/// directly to real rack parts, buses, and auxes with zero allocations.
+pub trait MultiBridge {
+    fn set_engine_par_m(
+        &mut self,
+        script: Option<&crate::ScriptPlan>,
+        par: crate::EnginePar,
+        value: i32,
+        slot: i32,
+        generic: i32,
+        target: i32,
+    ) -> bool;
+
+    fn get_engine_par_m(
+        &mut self,
+        script: Option<&crate::ScriptPlan>,
+        par: crate::EnginePar,
+        slot: i32,
+        generic: i32,
+        target: i32,
+    ) -> Option<i32>;
+
+    fn get_engine_par_disp_m(
+        &mut self,
+        script: Option<&crate::ScriptPlan>,
+        par: crate::EnginePar,
+        slot: i32,
+        generic: i32,
+        target: i32,
+        out: &mut Text,
+    ) -> bool;
+}
+
+/// Safe scoped [`HostApi`] adapter pairing an [`Engine`] with an optional [`MultiBridge`].
+pub(crate) struct EngineHost<'a, 'b, 'c> {
+    pub(crate) engine: &'a mut Engine,
+    pub(crate) bridge: Option<&'b mut (dyn MultiBridge + 'c)>,
+}
+
+impl HostApi for EngineHost<'_, '_, '_> {
+    fn groups(&self) -> i64 {
+        self.engine.groups_fast()
+    }
+
+    fn query(&mut self, action: Action, ints: &[i64]) -> Option<i32> {
+        self.engine.query_fast(action, ints)
+    }
+
+    fn call(&mut self, call: HostCall<'_>) -> HostValue {
+        self.engine
+            .call_with_bridge(call, self.bridge.as_deref_mut())
+    }
+}
+
+impl Engine {
+    /// Active group-mask row: the running note's slot, or the current non-note
+    /// callback's dedicated mask row (`cb_mask_slot`).
+    #[inline]
+    pub(crate) fn active_mask_slot(&self) -> usize {
+        self.running
+            .event()
+            .map_or(self.cb_mask_slot, NoteRef::slot)
+    }
+
+    /// Dense count of allowed groups for `num_elements(%GROUPS_AFFECTED)`.
+    pub(crate) fn affected_group_count(&self) -> i32 {
+        let slot = self.active_mask_slot();
+        (0..self.masks.groups)
+            .filter(|&g| self.masks.allows(slot, g as u32))
+            .count() as i32
+    }
+
+    /// Dense `index`-th allowed group ID for `%GROUPS_AFFECTED[index]`.
+    pub(crate) fn affected_group_at(&self, index: i32) -> i32 {
+        let Ok(idx) = usize::try_from(index) else {
+            return 0;
+        };
+        let slot = self.active_mask_slot();
+        (0..self.masks.groups)
+            .filter(|&g| self.masks.allows(slot, g as u32))
+            .nth(idx)
+            .map_or(0, |g| g as i32)
+    }
+
+    /// Active global scale bitmask rotated by `set_global_key` and selected by `set_global_scale`.
+    #[must_use]
+    pub fn active_global_scale_bits(&self) -> u16 {
+        let idx = usize::try_from(self.global_scale).unwrap_or(0);
+        let base = crate::runtime::scale_bits(idx);
+        crate::runtime::rotate_scale_bits(base, self.global_key)
+    }
+
+    /// Whether MIDI note `key` belongs to the active global key/scale.
+    #[must_use]
+    pub fn note_in_global_scale(&self, key: u8) -> bool {
+        let pc = key % 12;
+        (self.active_global_scale_bits() >> pc) & 1 != 0
+    }
+
+    /// Dynamic BPM-aware `wait_ticks(ticks)` handler.
+    fn handle_wait_ticks(&mut self, ticks: i32) -> HostValue {
+        if ticks <= 0 {
+            return HostValue::Nothing;
+        }
+        let Some(co) = self.running_co else {
+            // Fallback when invoked outside a coroutine.
+            let quarter_us = 60_000_000.0 / f64::from(self.tempo).max(1.0);
+            let us = (f64::from(ticks) / 960.0 * quarter_us).round().max(1.0) as u64;
+            return HostValue::Wait(us);
+        };
+        let slot = self.running.slot;
+        if let Some(pos) = self
+            .tick_waits
+            .iter()
+            .position(|tw| tw.slot == slot && tw.co == co)
+        {
+            let tw = self.tick_waits.get(pos).copied();
+            let Some(tw) = tw else {
+                return HostValue::Nothing;
+            };
+            if tw.stopped || self.tick_pos + 1e-4 >= tw.target_ticks {
+                self.tick_waits.swap_remove(pos);
+                return HostValue::Nothing;
+            }
+            let rem_ticks = (tw.target_ticks - self.tick_pos).max(0.0);
+            let quarter_us = 60_000_000.0 / f64::from(self.tempo).max(1.0);
+            let us = (rem_ticks / 960.0 * quarter_us).round().max(1.0) as u64;
+            return HostValue::Wait(us);
+        }
+        let target_ticks = self.tick_pos + f64::from(ticks);
+        if self.tick_waits.len() < self.tick_waits.capacity() {
+            self.tick_waits.push(crate::TickWait {
+                slot,
+                co,
+                target_ticks,
+                stopped: false,
+            });
+        }
+        let quarter_us = 60_000_000.0 / f64::from(self.tempo).max(1.0);
+        let us = (f64::from(ticks) / 960.0 * quarter_us).round().max(1.0) as u64;
+        HostValue::Wait(us)
+    }
+
+    pub(crate) fn call_with_bridge<'b>(
+        &mut self,
+        mut call: HostCall<'_>,
+        bridge: Option<&mut (dyn MultiBridge + 'b)>,
+    ) -> HostValue {
         #[cfg(feature = "trace")]
         if let Some(trace) = &mut self.trace {
             let mut args = [0i64; 8];
@@ -796,12 +1036,13 @@ impl HostApi for Engine {
             Action::CcTouched => {
                 self.running.is(Kind::Controller) && int(0) == i32::from(self.running.controller())
             },
-            // `%CC[128]` is the bend, -8192..8191, on the last channel heard.
-            Action::Cc if int(0) == i32::from(crate::midi::VCC_PITCH_BEND) => {
-                (self.behaviour.bend(self.behaviour.channel) * 8192.0)
-                    .round()
-                    .clamp(-8192.0, 8191.0) as i32
-            },
+            // `%CC[128]` and `$PITCH_BEND` read the bend, -8192..8191, on the last channel heard.
+            Action::PitchBend => self.pitch_bend_int(),
+            Action::Cc if int(0) == i32::from(crate::midi::VCC_PITCH_BEND) => self.pitch_bend_int(),
+            Action::KeyDownOct => self.key_down_oct(int(0)),
+            Action::GroupsAffected => self.affected_group_at(int(0)),
+            Action::NumGroupsAffected => self.affected_group_count(),
+            Action::WaitTicks => self.handle_wait_ticks(int(0)),
             Action::Cc => usize::try_from(int(0))
                 .ok()
                 .and_then(|i| {
@@ -859,6 +1100,9 @@ impl HostApi for Engine {
             },
             Action::SetNoteController => {
                 self.note_controller(self.running.slot, int(0), int(1), int(2))
+            },
+            Action::SetRpn | Action::SetNrpn => {
+                self.send_rpn(call.action == Action::SetNrpn, int(0), int(1))
             },
             // In `on midi_in` the message's own fields (accepting `$EVENT_ID` or 0).
             Action::SetEventPar if in_midi_par() => {
@@ -919,11 +1163,6 @@ impl HostApi for Engine {
                     });
                 }
             },
-            Action::GetEventParArr if int(1) == event::CUSTOM => {
-                let note = NoteRef::from_event_id(int(0)).and_then(|r| self.notes.get(r));
-                note.zip(usize::try_from(int(2)).ok())
-                    .map_or(0, |(n, i)| n.custom.get(i).copied().unwrap_or(0))
-            },
             Action::SetEventParArr if matches!(int(1), event::MOD_VALUE | event::MOD_VALUE_EX) => {
                 if let Ok(index) = u16::try_from(int(3)) {
                     let value = if int(1) == event::MOD_VALUE {
@@ -952,22 +1191,11 @@ impl HostApi for Engine {
                     self.each(int(0), |n| n.set_mod_value(index, value, now, frames, from));
                 }
             },
-            Action::GetEventParArr if matches!(int(1), event::MOD_VALUE | event::MOD_VALUE_EX) => {
-                let note = NoteRef::from_event_id(int(0)).and_then(|r| self.notes.get(r));
-                note.zip(u16::try_from(int(2)).ok()).map_or(0, |(n, i)| {
-                    n.mod_value(i, self.now)
-                        .unwrap_or_else(|| self.script_mod(i))
-                })
-            },
-            Action::GetEventParArr if int(1) == event::ALLOW_GROUP => {
-                let slot = NoteRef::from_event_id(int(0)).map(NoteRef::slot);
-                slot.is_some_and(|s| self.masks.allows(s, int(2).max(0) as u32))
-            },
+            Action::GetEventParArr => self.get_event_par_arr(int(0), int(1), int(2)),
             Action::AllowGroup | Action::DisallowGroup => {
-                if let Some(event) = running {
-                    self.masks
-                        .set(event.slot(), int(0), call.action == Action::AllowGroup);
-                }
+                let mask_slot = self.active_mask_slot();
+                self.masks
+                    .set(mask_slot, int(0), call.action == Action::AllowGroup);
             },
             Action::SetEventMark | Action::DeleteEventMark => {
                 let (mark, set) = (int(1) as u32, call.action == Action::SetEventMark);
@@ -982,15 +1210,10 @@ impl HostApi for Engine {
                 marks & int(1) as u32 != 0
             },
             Action::ByMarks => event::BY_MARKS | (int(0) & !event::BY_MARKS),
-            Action::GetControlPar => self.control_par(call.cells, int(0), int(1)),
-            Action::GetControlParArr => self.control_par_at(call.cells, int(0), int(1), int(2)),
-            Action::SetControlParArr => {
-                self.set_control_par_at(call.cells, int(0), int(1), int(2), int(3))
-            },
-            Action::SetControlPar => self.set_control_par(call.cells, int(0), int(1), int(2)),
             Action::SignalType => self.running.signal(),
             Action::SetListener | Action::ChangeListenerPar => self.set_listener(int(0), int(1)),
             Action::CurrentScriptSlot => self.running.slot,
+            Action::SampleRate => self.rate,
             Action::MidiChannel if self.running.is(Kind::MidiIn) => self.running.midi()[1],
             Action::MidiChannel => current.map_or(0, |n| n.host.port_channel()),
             Action::NoteHeld => current.is_some_and(|n| !n.is_up()),
@@ -1097,6 +1320,71 @@ impl HostApi for Engine {
                     self.count_unhandled(Action::GetEnginePar);
                     HostValue::Nothing
                 }
+            },
+            Action::GetEngineParM => {
+                if let Some(bridge) = bridge
+                    && let Some(par) = self.engine_par(int(0))
+                    && let Some(val) =
+                        bridge.get_engine_par_m(self.script(), par, int(1), int(2), int(3))
+                {
+                    return HostValue::Int(val);
+                }
+                if let Some(par) = self.engine_par(int(0))
+                    && let Some(&(_, _, v, ..)) = self
+                        .pending_multi_pars
+                        .iter()
+                        .rev()
+                        .find(|&&(_, p, _, s, g, t)| p == par && s == int(1) && g == int(2) && t == int(3))
+                {
+                    return HostValue::Int(v);
+                }
+                let g = if int(3) >= 0 { crate::params::BUS_OFFSET + int(3) } else { int(2) };
+                self.get_engine_par(int(0), -1, int(1), g).unwrap_or(0)
+            },
+            Action::GetEngineParDispM => {
+                if let Some(bridge) = bridge
+                    && let Some(par) = self.engine_par(int(0))
+                    && bridge.get_engine_par_disp_m(
+                        self.script(),
+                        par,
+                        int(1),
+                        int(2),
+                        int(3),
+                        call.text_out,
+                    )
+                {
+                    return HostValue::Text;
+                }
+                let g = if int(3) >= 0 { crate::params::BUS_OFFSET + int(3) } else { int(2) };
+                let (par, slot) = (int(0), int(1));
+                let _ = self.par_text(
+                    false,
+                    |i| [par, -1, slot, g].get(i).copied().unwrap_or(g),
+                    call.text_out,
+                );
+                HostValue::Text
+            },
+            Action::SetEngineParM => {
+                if let Some(par) = self.engine_par(int(0)) {
+                    if let Some(bridge) = bridge {
+                        let _ = bridge.set_engine_par_m(
+                            self.script(),
+                            par,
+                            int(1),
+                            int(2),
+                            int(3),
+                            int(4),
+                        );
+                        return HostValue::Int(-1);
+                    }
+                    if self.pending_multi_pars.len() < self.pending_multi_pars.capacity() {
+                        self.pending_multi_pars
+                            .push((self.running.slot, par, int(1), int(2), int(3), int(4)));
+                    }
+                }
+                let g = if int(4) >= 0 { crate::params::BUS_OFFSET + int(4) } else { int(3) };
+                let _ = self.set_engine_par(int(0), int(1), -1, int(2), g);
+                -1i32
             },
             action @ (Action::GetEngineParDisp | Action::GetEngineParDispExt)
                 if self.par_text(action == Action::GetEngineParDispExt, int, call.text_out) =>
@@ -1213,7 +1501,36 @@ impl HostApi for Engine {
                     None => self.start_async(Exit::Failed),
                 }
             },
-            Action::LoadArray | Action::SaveArray if int(2) <= 1 => {
+            action @ (Action::LoadArray | Action::SaveArray) if int(2) == 1 => {
+                // Mode 1: direct NKI / Data folder load/save using the array's own name (`<name>.nka`).
+                let save = action == Action::SaveArray;
+                let (slot, at) = (self.running.slot, (int(0) as u32, int(1) as u32));
+                let kind = i64::from(int(3));
+                let is_text = kind == 2;
+                let script = self.script();
+                let name = script
+                    .and_then(|s| {
+                        s.arrays
+                            .iter()
+                            .find(|(cell, txt, _)| *cell == at.0 && *txt == is_text)
+                            .map(|(_, _, n)| n.as_ref())
+                    })
+                    .map(|arr_name| {
+                        let mut t = Text::EMPTY;
+                        t.push_fmt(format_args!("{arr_name}.nka"));
+                        t
+                    })
+                    .unwrap_or(Text::EMPTY);
+                let request = script.map(|s| s.file_request(slot, name, at, kind, save));
+                if let Some(request) = request.filter(|_| save || !self.building) {
+                    self.request_file(request)
+                } else {
+                    let cells = (call.cells, call.text_cells);
+                    let loaded = script.zip(request).is_some_and(|(s, r)| s.load(&r, cells));
+                    self.start_async(Exit::from(loaded))
+                }
+            },
+            Action::LoadArray | Action::SaveArray if int(2) < 1 => {
                 self.start_async(Exit::Failed)
             },
             Action::LoadArray if int(2) == 2 && int(3) != 2 => {
@@ -1258,6 +1575,7 @@ impl HostApi for Engine {
             Action::SetSnapshotType => {
                 self.recall = kontra_plan::Recall::of_type(i64::from(int(0)));
             },
+            Action::LoadKompleteUi | Action::LoadNativeUi => (),
             Action::EventStatus => {
                 let id = int(0);
                 if self.running.is(Kind::MidiIn) && self.running.midi_id() == Some(id) {
@@ -1287,6 +1605,20 @@ impl HostApi for Engine {
                 }
             },
         })
+    }
+}
+
+impl HostApi for Engine {
+    fn groups(&self) -> i64 {
+        self.groups_fast()
+    }
+
+    fn query(&mut self, action: Action, ints: &[i64]) -> Option<i32> {
+        self.query_fast(action, ints)
+    }
+
+    fn call(&mut self, call: HostCall<'_>) -> HostValue {
+        self.call_with_bridge(call, None)
     }
 }
 

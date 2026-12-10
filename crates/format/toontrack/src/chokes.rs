@@ -1,17 +1,21 @@
-//! Chokes from a padconf's groups, as IR voice groups.
+//! Chokes from a padconf's groups, as IR voice groups and `off_by` lists.
 //!
-//! A `MUTE` or `TRANSMUTE` group, or a `DISTRIBUTION` marked `transmute`,
-//! lists sides (pads, or groups of pads): a pad starting fades the voices of
-//! the pads on the group's other sides. Other kinds (`SENDER`, `RELEASER`,
-//! `BUNDLE`, `KEEPER`, …) only gather pads.
+//! A pad's start climbs from the pad to each group that lists it, and on
+//! through that group's own parents. `RECEIVER` and `KEEPER` groups do not
+//! pass a start up (their members only receive), and a `MUTE` (or `BEAT`)
+//! group acts without passing it on. A `MUTE` group fades its other members;
+//! a `TRANSMUTE` group, or a `DISTRIBUTION` marked `transmute`, transmutes
+//! them (here: fades over its crossfade) and passes the start on. The action
+//! walks down into member groups: a `SENDER` takes neither action (its
+//! members only send), and `KEEPER`, `COLLECTOR` and nested `TRANSMUTE` or
+//! `DISTRIBUTION` groups keep their members from a transmute. Other kinds
+//! (`BUNDLE`, `RELEASER`, plain groups) pass both ways. An `inactive` group
+//! does nothing (B15) `[ref]`.
 //!
-//! The IR gives each group one voice group, and a voice group one exclusive
-//! set: starting a voice fades the voices of the set's other voice groups.
-//! So pads that choke each other are split into classes (pads with the same
-//! choke partners never choke each other), each class a voice group, each
-//! connected set of pads one exclusive set. Where the library's graph is not
-//! that shape, more pairs choke than it says; [`Chokes::extra_pairs`] counts
-//! them and the translator reports it.
+//! So a choke is directed: pad `a` chokes pad `b` without `b` choking `a`.
+//! Each pad in a choke gets its own voice group (fading over the longest
+//! choke it receives), and each receiving pad's groups list the voice groups
+//! of every pad that chokes it in [`ir::Group::off_by`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,8 +23,9 @@ use kontra_ir as ir;
 
 use crate::config::PadGroup;
 
-/// Fade of a choke whose group names none, seconds.
-pub const DEFAULT_FADE: f64 = 0.02;
+/// Fade of a choke whose group names none, seconds: SD's default `MUTE`
+/// fade and `TRANSMUTE` crossfade (B15) `[ref]`.
+pub const DEFAULT_FADE: f64 = 0.003;
 
 /// The voice groups chokes need.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -28,8 +33,8 @@ pub struct Chokes {
     pub voice_groups: Vec<ir::VoiceGroup>,
     /// Pad → index into [`Self::voice_groups`].
     pub of_pad: BTreeMap<String, usize>,
-    /// Pad pairs that choke here but not in the library.
-    pub extra_pairs: usize,
+    /// Receiving pad → the voice groups whose starts choke it, sorted.
+    pub off_by: BTreeMap<String, Vec<usize>>,
 }
 
 /// The pads `name` stands for (a pad of `pads`, or a group's members), in order.
@@ -51,7 +56,7 @@ fn resolve_into(
         if !out.iter().any(|p| p == name) {
             out.push(name.to_owned());
         }
-    } else if depth < 16
+    } else if depth < MAX_DEPTH
         && let Some(g) = groups.iter().find(|g| g.name == name)
     {
         for m in &g.members {
@@ -60,101 +65,154 @@ fn resolve_into(
     }
 }
 
-/// Whether `g` chokes across its sides.
-// verify vs RE facts: which group kinds choke.
-#[must_use]
-pub fn chokes(g: &PadGroup) -> bool {
-    match g.kind.as_deref() {
-        Some("MUTE" | "TRANSMUTE") => true,
-        Some("DISTRIBUTION") => g.other.iter().any(|n| n.key() == "transmute"),
-        _ => false,
+/// Nesting deeper than this is taken as a cycle.
+const MAX_DEPTH: usize = 16;
+
+/// What a group does to its other members when one of them starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Mute,
+    Transmute,
+}
+
+fn kind(g: &PadGroup) -> &str {
+    g.kind.as_deref().unwrap_or("")
+}
+
+fn inactive(g: &PadGroup) -> bool {
+    g.other.iter().any(|n| n.key() == "inactive")
+}
+
+/// The action `g` takes when a member starts, if any.
+fn action(g: &PadGroup) -> Option<Action> {
+    match kind(g) {
+        "MUTE" => Some(Action::Mute),
+        "TRANSMUTE" => Some(Action::Transmute),
+        "DISTRIBUTION" if g.distribution_meta.transmute => Some(Action::Transmute),
+        _ => None,
     }
 }
 
-/// Builds the voice groups for the chokes among `pads`.
+/// Whether a member's start goes on from `g` to `g`'s own parents.
+fn passes_up(g: &PadGroup) -> bool {
+    !matches!(kind(g), "RECEIVER" | "KEEPER" | "MUTE" | "BEAT")
+}
+
+/// Whether `action` reaches the members of `g`, a member of the acting group.
+fn passes_down(g: &PadGroup, action: Action) -> bool {
+    match action {
+        Action::Mute => kind(g) != "SENDER",
+        Action::Transmute => !matches!(
+            kind(g),
+            "SENDER" | "KEEPER" | "COLLECTOR" | "TRANSMUTE" | "DISTRIBUTION"
+        ),
+    }
+}
+
+/// Directed chokes: (sender, receiver) → the longest fade, seconds.
 #[must_use]
-pub fn build(groups: &[PadGroup], pads: &BTreeSet<String>) -> Chokes {
-    // Edges between pads, with the longest fade any group gives them.
-    let mut edges: BTreeMap<(String, String), f64> = BTreeMap::new();
-    for g in groups.iter().filter(|g| chokes(g)) {
-        let fade = g.fade.or(g.crossfade).unwrap_or(DEFAULT_FADE);
-        let sides: Vec<Vec<String>> = g
-            .members
-            .iter()
-            .map(|m| resolve(m, groups, pads))
-            .filter(|s| !s.is_empty())
+pub fn edges(groups: &[PadGroup], pads: &BTreeSet<String>) -> BTreeMap<(String, String), f64> {
+    let by_name: BTreeMap<&str, &PadGroup> = groups.iter().map(|g| (g.name.as_str(), g)).collect();
+    let mut parents: BTreeMap<&str, Vec<&PadGroup>> = BTreeMap::new();
+    for g in groups.iter().filter(|g| !inactive(g)) {
+        for m in g.members.iter().filter(|m| **m != g.name) {
+            parents.entry(m.as_str()).or_default().push(g);
+        }
+    }
+    let mut out: BTreeMap<(String, String), f64> = BTreeMap::new();
+    for pad in pads {
+        // (child, group it climbs into, depth)
+        let mut climb: Vec<(&str, &PadGroup, usize)> = (parents.get(pad.as_str()))
+            .into_iter()
+            .flatten()
+            .map(|&g| (pad.as_str(), g, 0))
             .collect();
-        for (i, a) in sides.iter().enumerate() {
-            for b in sides.iter().skip(i + 1) {
-                for x in a {
-                    for y in b.iter().filter(|y| *y != x) {
-                        let key = if x < y {
-                            (x.clone(), y.clone())
-                        } else {
-                            (y.clone(), x.clone())
-                        };
-                        let e = edges.entry(key).or_insert(fade);
-                        *e = e.max(fade);
-                    }
+        let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
+        while let Some((child, g, depth)) = climb.pop() {
+            if depth > MAX_DEPTH || !seen.insert((child, g.name.as_str())) {
+                continue;
+            }
+            if let Some(act) = action(g) {
+                let fade = g.fade.or(g.crossfade).unwrap_or(DEFAULT_FADE);
+                let mut receivers = BTreeSet::new();
+                for m in g.members.iter().filter(|m| **m != child) {
+                    reach(m, act, &by_name, pads, &mut receivers, 0);
+                }
+                for r in receivers.into_iter().filter(|r| r != pad) {
+                    let e = out.entry((pad.clone(), r)).or_insert(fade);
+                    *e = e.max(fade);
                 }
             }
-        }
-    }
-    let mut partners: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for (a, b) in edges.keys() {
-        partners.entry(a).or_default().insert(b);
-        partners.entry(b).or_default().insert(a);
-    }
-    // Connected sets, by flood fill over partners.
-    let mut set_of: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut sets = 0usize;
-    for &start in partners.keys() {
-        if set_of.contains_key(start) {
-            continue;
-        }
-        let mut stack = vec![start];
-        while let Some(p) = stack.pop() {
-            if set_of.insert(p, sets).is_none() {
-                stack.extend(partners.get(p).into_iter().flatten().copied());
+            if passes_up(g) {
+                climb.extend(
+                    (parents.get(g.name.as_str()))
+                        .into_iter()
+                        .flatten()
+                        .map(|&p| (g.name.as_str(), p, depth + 1)),
+                );
             }
         }
-        sets += 1;
     }
-    // Classes: same set, same partners.
-    let mut class_of: BTreeMap<(usize, Vec<&str>), usize> = BTreeMap::new();
+    out
+}
+
+/// The pads `action` on member `name` reaches.
+fn reach(
+    name: &str,
+    action: Action,
+    by_name: &BTreeMap<&str, &PadGroup>,
+    pads: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    if pads.contains(name) {
+        out.insert(name.to_owned());
+    } else if depth < MAX_DEPTH
+        && let Some(g) = by_name.get(name)
+        && !inactive(g)
+        && passes_down(g, action)
+    {
+        for m in g.members.iter().filter(|m| **m != g.name) {
+            reach(m, action, by_name, pads, out, depth + 1);
+        }
+    }
+}
+
+/// Builds the voice groups and `off_by` lists for the chokes among `pads`.
+#[must_use]
+pub fn build(groups: &[PadGroup], pads: &BTreeSet<String>) -> Chokes {
+    let edges = edges(groups, pads);
     let mut out = Chokes::default();
-    for (&pad, ps) in &partners {
-        let set = set_of.get(pad).copied().unwrap_or(0);
-        let key = (set, ps.iter().copied().collect::<Vec<_>>());
-        let next = class_of.len();
-        let class = *class_of.entry(key).or_insert(next);
-        if class == out.voice_groups.len() {
-            out.voice_groups.push(ir::VoiceGroup {
-                exclusive: u8::try_from(set).ok(),
-                fade_ms: 0.0,
-                ..ir::VoiceGroup::DEFAULT
-            });
+    let mut fade_in: BTreeMap<&str, f64> = BTreeMap::new();
+    for ((a, b), &fade) in &edges {
+        for p in [a, b] {
+            if !out.of_pad.contains_key(p) {
+                out.of_pad.insert(p.clone(), out.voice_groups.len());
+                out.voice_groups.push(ir::VoiceGroup {
+                    fade_ms: 0.0,
+                    ..ir::VoiceGroup::DEFAULT
+                });
+            }
         }
-        let fade = ps
-            .iter()
-            .filter_map(|q| {
-                let key = if pad < *q { (pad, *q) } else { (*q, pad) };
-                edges.get(&(key.0.to_owned(), key.1.to_owned()))
-            })
-            .fold(0.0f64, |a, &b| a.max(b));
-        if let Some(vg) = out.voice_groups.get_mut(class) {
-            vg.fade_ms = vg.fade_ms.max((fade * 1000.0) as f32);
-        }
-        out.of_pad.insert(pad.to_owned(), class);
+        let f = fade_in.entry(b.as_str()).or_insert(0.0);
+        *f = f.max(fade);
     }
-    // Pairs that now choke (same set, different class) without an edge.
-    let pads_in: Vec<&str> = partners.keys().copied().collect();
-    for (i, a) in pads_in.iter().enumerate() {
-        for b in pads_in.iter().skip(i + 1) {
-            let same_set = set_of.get(a) == set_of.get(b);
-            let differ = out.of_pad.get(*a) != out.of_pad.get(*b);
-            let edge = partners.get(a).is_some_and(|p| p.contains(b));
-            out.extra_pairs += usize::from(same_set && differ && !edge);
+    for (a, b) in edges.keys() {
+        if let Some(&vg) = out.of_pad.get(a) {
+            out.off_by.entry(b.clone()).or_default().push(vg);
+        }
+    }
+    for list in out.off_by.values_mut() {
+        list.sort_unstable();
+        list.dedup();
+    }
+    for (pad, fade) in fade_in {
+        if let Some(vg) = out
+            .of_pad
+            .get(pad)
+            .and_then(|&i| out.voice_groups.get_mut(i))
+        {
+            vg.fade_ms = (fade * 1000.0) as f32;
         }
     }
     out
@@ -174,11 +232,32 @@ mod tests {
         names.iter().map(|s| (*s).to_owned()).collect()
     }
 
-    /// Two pads choke exactly when the library gives them an edge (oracle:
-    /// the group sides, checked pair by pair against the voice groups the
-    /// engine will use: same exclusive set, different voice group).
+    /// The pairs that choke as the engine plays them: `b` lists `a`'s
+    /// voice group in its `off_by`.
+    fn choking(c: &Chokes, all: &BTreeSet<String>) -> BTreeSet<(String, String)> {
+        let mut out = BTreeSet::new();
+        for a in all {
+            for b in all {
+                if let (Some(vg), Some(list)) = (c.of_pad.get(a), c.off_by.get(b))
+                    && list.contains(vg)
+                {
+                    out.insert((a.clone(), b.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> BTreeSet<(String, String)> {
+        list.iter()
+            .map(|&(a, b)| (a.to_owned(), b.to_owned()))
+            .collect()
+    }
+
+    /// Plain sides choke both ways; the oracle is the pair list written out
+    /// from the group text, not derived by the walk.
     #[test]
-    fn choking_pairs_match_the_sides_when_the_graph_is_multipartite() {
+    fn plain_sides_choke_each_other_both_ways() {
         let g = groups(
             "group BUNDLE open {\nmember R\nmember FO\n}\ngroup BUNDLE closed {\nmember MR\n}\n\
              group TRANSMUTE t {\ncrossfade 0.1\nmember open\nmember closed\n}\n\
@@ -186,53 +265,85 @@ mod tests {
         );
         let all = pads(&["R", "FO", "MR", "C", "CM", "K"]);
         let c = build(&g, &all);
-        let choke = |a: &str, b: &str| {
-            let (Some(&x), Some(&y)) = (c.of_pad.get(a), c.of_pad.get(b)) else {
-                return false;
-            };
-            x != y && c.voice_groups[x].exclusive == c.voice_groups[y].exclusive
-        };
-        let want = [("R", "MR"), ("FO", "MR"), ("C", "CM")];
-        for a in &all {
-            for b in &all {
-                let edge = want
-                    .iter()
-                    .any(|&(x, y)| (x == a && y == b) || (x == b && y == a));
-                assert_eq!(choke(a, b), edge, "{a} {b}");
-            }
-        }
-        assert_eq!(c.extra_pairs, 0);
+        let want = pairs(&[
+            ("R", "MR"),
+            ("MR", "R"),
+            ("FO", "MR"),
+            ("MR", "FO"),
+            ("C", "CM"),
+            ("CM", "C"),
+        ]);
+        assert_eq!(choking(&c, &all), want);
         assert!(!c.of_pad.contains_key("K"));
         assert_eq!(c.voice_groups[c.of_pad["MR"]].fade_ms, 100.0);
         assert_eq!(c.voice_groups[c.of_pad["C"]].fade_ms, 180.0);
     }
 
+    /// Directed kinds, each pair written out from its rule: a `SENDER`
+    /// member chokes but is not choked, a `RECEIVER` member is choked but
+    /// does not choke, a `KEEPER` member neither sends nor takes a transmute
+    /// (but takes a mute), and a `RELEASER` passes both ways.
     #[test]
-    fn a_non_multipartite_graph_over_chokes_and_counts_it() {
-        // A path A–B–C–D: every pad has its own partners, so all four are
-        // classes of one set and A–C, A–D, B–D choke too.
+    fn senders_receivers_and_keepers_choke_one_way() {
         let g = groups(
-            "group MUTE x {\nmember A\nmember B\n}\ngroup MUTE y {\nmember B\nmember C\n}\n\
-             group MUTE z {\nmember C\nmember D\n}\n",
+            "group SENDER s {\nmember S\n}\ngroup RECEIVER r {\nmember R\n}\n\
+             group KEEPER k {\nmember K\n}\ngroup RELEASER l {\nmember L\n}\n\
+             group TRANSMUTE t {\nmember s\nmember r\nmember k\nmember l\nmember P\n}\n\
+             group KEEPER k2 {\nmember K2\n}\ngroup MUTE m {\nmember M\nmember k2\n}\n",
         );
-        let c = build(&g, &pads(&["A", "B", "C", "D"]));
-        let classes: BTreeSet<usize> = c.of_pad.values().copied().collect();
-        assert_eq!(classes.len(), 4);
-        assert_eq!(c.extra_pairs, 3);
-        // A star (B against A and C) is multipartite: A and C share a class.
-        let star = groups(
-            "group MUTE x {\nmember A\nmember B\n}\ngroup MUTE y {\nmember B\nmember C\n}\n",
+        let all = pads(&["S", "R", "K", "L", "P", "K2", "M"]);
+        let c = build(&g, &all);
+        let want = pairs(&[
+            ("S", "R"),
+            ("S", "L"),
+            ("S", "P"),
+            ("L", "R"),
+            ("L", "P"),
+            ("P", "R"),
+            ("P", "L"),
+            ("M", "K2"),
+        ]);
+        assert_eq!(choking(&c, &all), want);
+        // A group naming no fade fades over SD's 3 ms default.
+        assert!((c.voice_groups[c.of_pad["R"]].fade_ms - 3.0).abs() < 1e-4);
+    }
+
+    /// A pad in a `RELEASER` of a transmute with one partner chokes only
+    /// that partner, not the other pads of the releaser, although they all
+    /// share partners elsewhere (the shape of a hi-hat bell inside a pedal
+    /// releaser that the old exclusive sets over-choked).
+    #[test]
+    fn a_shared_releaser_does_not_choke_its_own_members() {
+        let g = groups(
+            "group RELEASER rel {\nmember B\nmember CL\nmember O\n}\n\
+             group TRANSMUTE ped {\nmember rel\nmember PL\n}\n\
+             group DISTRIBUTION d {\ntransmute\nmember CL\nmember O\n}\n",
         );
-        let s = build(&star, &pads(&["A", "B", "C"]));
-        assert_eq!(s.of_pad["A"], s.of_pad["C"]);
-        assert_eq!(s.extra_pairs, 0);
+        let all = pads(&["B", "CL", "O", "PL"]);
+        let c = build(&g, &all);
+        let got = choking(&c, &all);
+        for x in ["CL", "O"] {
+            assert!(
+                !got.contains(&("B".to_owned(), x.to_owned())),
+                "B chokes {x}"
+            );
+            assert!(
+                !got.contains(&(x.to_owned(), "B".to_owned())),
+                "{x} chokes B"
+            );
+        }
+        assert!(got.contains(&("CL".to_owned(), "O".to_owned())));
+        assert!(got.contains(&("PL".to_owned(), "B".to_owned())));
+        assert!(got.contains(&("B".to_owned(), "PL".to_owned())));
     }
 
     #[test]
-    fn a_plain_distribution_does_not_choke() {
+    fn a_plain_distribution_or_inactive_group_does_not_choke() {
         let g = groups("group DISTRIBUTION d {\nmember A\nmember B\n}\n");
         assert!(build(&g, &pads(&["A", "B"])).of_pad.is_empty());
         let g = groups("group DISTRIBUTION d {\ntransmute\nmember A\nmember B\n}\n");
         assert_eq!(build(&g, &pads(&["A", "B"])).of_pad.len(), 2);
+        let g = groups("group MUTE m {\ninactive\nmember A\nmember B\n}\n");
+        assert!(build(&g, &pads(&["A", "B"])).of_pad.is_empty());
     }
 }

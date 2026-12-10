@@ -25,6 +25,7 @@ fn sharing(name: &str, source: &str) -> kontra_engine::ir::Instrument {
             links: Vec::new(),
             container: None,
             player: false,
+            midi_channel: None,
         }],
         ..ir::Instrument::DEFAULT
     }

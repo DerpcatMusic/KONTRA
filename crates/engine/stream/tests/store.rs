@@ -508,3 +508,51 @@ fn a_loader_handle_loads_into_the_store_and_its_drop_keeps_the_io_thread() {
     ));
     assert_eq!(out[0][0], value(first));
 }
+
+/// A request wakes the I/O thread at once: an idle scheduler must not sleep
+/// out a timer before serving a page the audio thread asked for. The median
+/// time from `prefetch` to resident (a memory source, so no disk) stays far
+/// below a 1 ms polling period.
+#[test]
+fn a_request_wakes_the_idle_io_thread_at_once() {
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let client = store.client();
+    let pages = 96u64;
+    let (key, source) = ramp(pages * PAGE_FRAMES);
+    let sample = store.load(&key, source, pages * PAGE_FRAMES, &[]).unwrap();
+    let mut out = vec![[0.0; 2]; 16];
+    let mut waits = Vec::new();
+    for page in 0..pages {
+        let first = page * PAGE_FRAMES;
+        // Let the I/O thread go idle again.
+        std::thread::sleep(Duration::from_millis(3));
+        let start = Instant::now();
+        sample.prefetch(&client, first, 16, 0, 1.0, false);
+        let mut spins = 0u64;
+        while sample.read(&client, first, &mut out).missing != 0 {
+            spins += 1;
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "page {page} never landed"
+            );
+            if spins < 16 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        let _ = spins;
+        waits.push(start.elapsed());
+    }
+    waits.sort();
+    let median = waits[waits.len() / 2];
+    eprintln!(
+        "prefetch->resident: median {median:?}, p90 {:?}, max {:?}",
+        waits[waits.len() * 9 / 10],
+        waits[waits.len() - 1]
+    );
+    assert!(
+        median < Duration::from_micros(150),
+        "median wake latency {median:?}"
+    );
+}

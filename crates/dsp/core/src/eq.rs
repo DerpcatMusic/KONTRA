@@ -42,23 +42,6 @@ impl Biquad {
     }
 }
 
-#[inline(always)]
-fn step_biquad_f64(c: crate::Coeffs<f64>, st: &mut [[f64; 2]; 2], xl: f64, xr: f64) -> (f64, f64) {
-    let yl = c.b0.algebraic_mul(xl).algebraic_add(st[0][0]);
-    let yr = c.b0.algebraic_mul(xr).algebraic_add(st[1][0]);
-    st[0][0] =
-        c.b1.algebraic_mul(xl)
-            .algebraic_sub(c.a1.algebraic_mul(yl))
-            .algebraic_add(st[0][1]);
-    st[1][0] =
-        c.b1.algebraic_mul(xr)
-            .algebraic_sub(c.a1.algebraic_mul(yr))
-            .algebraic_add(st[1][1]);
-    st[0][1] = c.b2.algebraic_mul(xl).algebraic_sub(c.a2.algebraic_mul(yl));
-    st[1][1] = c.b2.algebraic_mul(xr).algebraic_sub(c.a2.algebraic_mul(yr));
-    (yl, yr)
-}
-
 /// Processes stereo `io` through a series cascade of EQ bands, skipping flat
 /// 0 dB bands and fusing 2..=4 active bands into a single pass over `io`.
 #[inline]
@@ -90,36 +73,112 @@ pub fn process_cascade(bands: &mut [Biquad], io: &mut [[f32; 2]]) {
             }
         }
         2..=4 => {
-            let mut cs = [crate::Coeffs {
-                b0: 1.0,
-                b1: 0.0,
-                b2: 0.0,
-                a1: 0.0,
-                a2: 0.0,
-            }; 4];
+            let mut cs = [[1.0f64, 0.0, 0.0, 0.0, 0.0]; 4];
             let mut sts = [[[0.0f64; 2]; 2]; 4];
             for ((idx, dst_c), dst_s) in active.iter().take(count).zip(&mut cs).zip(&mut sts) {
                 if let Some(b) = bands.get(*idx) {
-                    *dst_c = b.c;
+                    *dst_c = [b.c.b0, b.c.b1, b.c.b2, b.c.a1, b.c.a2];
                     *dst_s = b.state;
                 }
             }
-            for frame in io.iter_mut() {
-                let mut xl = f64::from(frame[0]);
-                let mut xr = f64::from(frame[1]);
-                for (c, st) in cs.iter().take(count).zip(sts.iter_mut()) {
-                    (xl, xr) = step_biquad_f64(*c, st, xl, xr);
-                }
-                *frame = [xl as f32, xr as f32];
+            if let (Some(c_sl), Some(s_sl)) = (cs.get(..count), sts.get_mut(..count)) {
+                crate::simd::fx::biquad_cascade_stereo_block(c_sl, s_sl, io);
             }
             for (&idx, st) in active.iter().take(count).zip(sts.iter()) {
                 if let Some(b) = bands.get_mut(idx) {
                     b.state = *st;
-                    crate::flush(b.state.as_flattened_mut());
                 }
             }
         }
         _ => {}
+    }
+}
+
+/// Processes 4 stereo voices in lockstep through 4-band EQ cascades using
+/// AVX2/AVX-512 `f64` SoA vectorization, skipping any band that is flat across
+/// all 4 voices.
+#[inline]
+pub fn process_cascade_batch_4(mut bands: [&mut [Biquad; 4]; 4], io: [&mut [[f32; 2]]; 4]) {
+    let mut active = [0usize; 4];
+    let mut count = 0usize;
+    for i in 0..4 {
+        if bands.iter().any(|b| b.get(i).is_some_and(|q| !q.is_flat()))
+            && let Some(slot) = active.get_mut(count)
+        {
+            *slot = i;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return;
+    }
+    let mut cs = [[[1.0f64, 0.0, 0.0, 0.0, 0.0]; 4]; 4];
+    let mut sts = [[[[0.0f64; 2]; 2]; 4]; 4];
+    for (slot_idx, &band_idx) in active.iter().take(count).enumerate() {
+        if let (Some(dst_c), Some(dst_s)) = (cs.get_mut(slot_idx), sts.get_mut(slot_idx)) {
+            for ((v_c, v_s), vb) in dst_c.iter_mut().zip(dst_s.iter_mut()).zip(bands.iter()) {
+                if let Some(q) = vb.get(band_idx) {
+                    *v_c = [q.c.b0, q.c.b1, q.c.b2, q.c.a1, q.c.a2];
+                    *v_s = q.state;
+                }
+            }
+        }
+    }
+    if let (Some(c_sl), Some(s_sl)) = (cs.get(..count), sts.get_mut(..count)) {
+        crate::simd::fx::biquad_cascade_4voice_block(c_sl, s_sl, io);
+    }
+    for (slot_idx, &band_idx) in active.iter().take(count).enumerate() {
+        if let Some(src_s) = sts.get(slot_idx) {
+            for (v_s, vb) in src_s.iter().zip(bands.iter_mut()) {
+                if let Some(q) = vb.get_mut(band_idx) {
+                    q.state = *v_s;
+                }
+            }
+        }
+    }
+}
+
+/// Processes 8 stereo voices in lockstep through 4-band EQ cascades using
+/// 2× AVX-512 `__m512d` interleaved `f64` SoA (16 lanes = 8 stereo voices),
+/// skipping any band that is flat across all 8 voices.
+#[inline]
+pub fn process_cascade_batch_8(mut bands: [&mut [Biquad; 4]; 8], io: [&mut [[f32; 2]]; 8]) {
+    let mut active = [0usize; 4];
+    let mut count = 0usize;
+    for i in 0..4 {
+        if bands.iter().any(|b| b.get(i).is_some_and(|q| !q.is_flat()))
+            && let Some(slot) = active.get_mut(count)
+        {
+            *slot = i;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return;
+    }
+    let mut cs = [[[1.0f64, 0.0, 0.0, 0.0, 0.0]; 8]; 4];
+    let mut sts = [[[[0.0f64; 2]; 2]; 8]; 4];
+    for (slot_idx, &band_idx) in active.iter().take(count).enumerate() {
+        if let (Some(dst_c), Some(dst_s)) = (cs.get_mut(slot_idx), sts.get_mut(slot_idx)) {
+            for ((v_c, v_s), vb) in dst_c.iter_mut().zip(dst_s.iter_mut()).zip(bands.iter()) {
+                if let Some(q) = vb.get(band_idx) {
+                    *v_c = [q.c.b0, q.c.b1, q.c.b2, q.c.a1, q.c.a2];
+                    *v_s = q.state;
+                }
+            }
+        }
+    }
+    if let (Some(c_sl), Some(s_sl)) = (cs.get(..count), sts.get_mut(..count)) {
+        crate::simd::fx::biquad_cascade_8voice_block(c_sl, s_sl, io);
+    }
+    for (slot_idx, &band_idx) in active.iter().take(count).enumerate() {
+        if let Some(src_s) = sts.get(slot_idx) {
+            for (v_s, vb) in src_s.iter().zip(bands.iter_mut()) {
+                if let Some(q) = vb.get_mut(band_idx) {
+                    q.state = *v_s;
+                }
+            }
+        }
     }
 }
 
@@ -225,5 +284,92 @@ mod tests {
             .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
             .fold(0.0f32, f32::max);
         assert!(max_err < 1e-6, "SIMD EQ cascade differed by {max_err:e}");
+    }
+
+    #[test]
+    fn eq_cascade_batch_4_and_8_match_f64_scalar_oracle() {
+        let make_bands = |v: usize| -> [Biquad; 4] {
+            [
+                bell(
+                    Bell {
+                        hz: 110.0 + v as f32 * 25.0,
+                        q: 0.9,
+                        gain_db: 3.5 + v as f32 * 0.4,
+                    },
+                    48_000,
+                ),
+                bell(
+                    Bell {
+                        hz: 800.0,
+                        q: 1.0,
+                        gain_db: 0.0, // flat across all voices -> skipped
+                    },
+                    48_000,
+                ),
+                bell(
+                    Bell {
+                        hz: 2400.0 + v as f32 * 180.0,
+                        q: 1.3,
+                        gain_db: -5.0 + v as f32 * 0.3,
+                    },
+                    48_000,
+                ),
+                shelf(7500.0 + v as f32 * 200.0, 2.5, 0.75, Side::High, 48_000),
+            ]
+        };
+        let mut scalar: [[Biquad; 4]; 8] = std::array::from_fn(make_bands);
+        let mut batch4: [[Biquad; 4]; 4] = std::array::from_fn(make_bands);
+        let mut batch8 = scalar.clone();
+
+        let src: Vec<Vec<[f32; 2]>> = (0..8)
+            .map(|v| {
+                (0..256)
+                    .map(|i| {
+                        let t = (i as f32 + v as f32 * 3.0) * 0.085;
+                        [t.sin() * 0.65, (t * 1.43).cos() * 0.55]
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let mut ref_io = src.clone();
+        for (bands, io) in scalar.iter_mut().zip(&mut ref_io) {
+            for b in bands {
+                b.process(io);
+            }
+        }
+
+        let mut io4: Vec<Vec<[f32; 2]>> = src.iter().take(4).cloned().collect();
+        {
+            let [e0, e1, e2, e3] = &mut batch4;
+            if let [b0, b1, b2, b3] = io4.as_mut_slice() {
+                process_cascade_batch_4([e0, e1, e2, e3], [b0, b1, b2, b3]);
+            }
+        }
+        let err4 = io4
+            .iter()
+            .zip(&ref_io)
+            .flat_map(|(a, b)| a.iter().zip(b))
+            .map(|(x, y)| (x[0] - y[0]).abs().max((x[1] - y[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(err4 < 1e-6, "EQ 4v batch max_err={err4:e}");
+
+        let mut io8 = src;
+        {
+            let [e0, e1, e2, e3, e4, e5, e6, e7] = &mut batch8;
+            if let [b0, b1, b2, b3, b4, b5, b6, b7] = io8.as_mut_slice() {
+                process_cascade_batch_8(
+                    [e0, e1, e2, e3, e4, e5, e6, e7],
+                    [b0, b1, b2, b3, b4, b5, b6, b7],
+                );
+            }
+        }
+        let err8 = io8
+            .iter()
+            .zip(&ref_io)
+            .flat_map(|(a, b)| a.iter().zip(b))
+            .map(|(x, y)| (x[0] - y[0]).abs().max((x[1] - y[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(err8 < 1e-6, "EQ 8v batch max_err={err8:e}");
     }
 }

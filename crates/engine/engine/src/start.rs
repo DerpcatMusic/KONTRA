@@ -61,6 +61,7 @@ impl Engine {
             let Some(zone) = plan.zones.get(index) else {
                 continue;
             };
+            let vg = self.zone_voice_group(zone);
             let selected = accept(zone.trigger)
                 && self.masks.allows(note.slot(), zone.group)
                 && self
@@ -70,7 +71,7 @@ impl Engine {
                 && zone.keys.contains(&n.key)
                 && zone.velocities.contains(&n.velocity_byte)
                 && (n.zone_slot < 0 || n.zone_slot == i32::from(zone.slot))
-                && (self.only_voice_group).is_none_or(|v| zone.voice_group == Some(v))
+                && (self.only_voice_group).is_none_or(|v| vg == Some(v))
                 && self
                     .buses
                     .get(plan::bus(&self.groups, zone))
@@ -87,16 +88,16 @@ impl Engine {
             }
             // Before the limits steal the note it may slide from.
             let slide = self.slide_for(zone.group, note, n.key);
-            if let Some(vg) = zone.voice_group
+            if let Some(vg) = vg
                 && self.mono_line(vg, note, slide)
             {
                 continue;
             }
-            if let Some(vg) = zone.voice_group {
+            if let Some(vg) = vg {
                 self.choke_by(vg, note);
             }
             self.limit_group(zone.group);
-            if let Some(vg) = zone.voice_group {
+            if let Some(vg) = vg {
                 self.limit_voice_group(vg, note);
             }
             let factor = if zone.trigger == Trigger::Release {
@@ -272,6 +273,18 @@ impl Engine {
                 }
             }
             self.behaviour.started(zone.group, now_us);
+            let prev_ph = self
+                .voices
+                .iter()
+                .find(|s| {
+                    s.voice.is_active()
+                        && self
+                            .plan
+                            .zones
+                            .get(s.zone)
+                            .is_some_and(|z| z.group == zone.group)
+                })
+                .map(|s| kontra_behaviour::source_mode::voice_phase(&s.voice));
             let Some(slot) = self.voices.get_mut(i) else {
                 std::hint::cold_path();
                 self.lfo_phase_scratch = lfo_phase;
@@ -294,6 +307,21 @@ impl Engine {
                 });
             }
             slot.voice.start(start);
+            let rate_ratio = if zone.sample_rate == self.rate {
+                1.0
+            } else {
+                f64::from(zone.sample_rate) / f64::from(self.rate)
+            };
+            slot.voice.set_rate_ratio(rate_ratio);
+            if let Some(g) = self.groups.get(zone.group as usize) {
+                kontra_behaviour::source_mode::attach_group_mode(
+                    &mut slot.voice,
+                    self.rate,
+                    zone.region.end.saturating_sub(zone.region.start),
+                    &g.held,
+                    prev_ph,
+                );
+            }
             slot.note = Some(note);
             slot.zone = index;
             slot.started = now;

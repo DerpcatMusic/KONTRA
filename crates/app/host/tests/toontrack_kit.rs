@@ -439,13 +439,14 @@ fn a_user_preset_keeps_drum_swaps() {
 #[test]
 fn real_avatar_drum_swap_timing_and_mixer_preservation() {
     let _guard = IO_METER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let preset = Path::new(
-        "/data/main/Libraries/Superior Drummer/EZDrummer/SL-Avatar/SampleProjs/EZDrummer.s20",
-    );
-    if !preset.is_file() {
+    let Some(preset) = kontra_format_toontrack::format::installed_library("SL-Avatar")
+        .map(|dir| dir.join("SampleProjs/EZDrummer.s20"))
+        .filter(|p| p.is_file())
+    else {
         // silent-skip-ok: installed SL-Avatar SDX library is not in CI
         return;
-    }
+    };
+    let preset = preset.as_path();
 
     let store = Store::new(StoreConfig::DEFAULT).unwrap();
     let (mut rack, _audio) = Rack::new(48_000, store, 512);
@@ -534,4 +535,65 @@ fn real_avatar_drum_swap_timing_and_mixer_preservation() {
         swap1_bytes as f64 / (1024.0 * 1024.0),
         swap2_bytes as f64 / (1024.0 * 1024.0),
     );
+}
+
+#[test]
+fn external_toontrack_preset_threads_configured_library_roots_end_to_end() {
+    let root = std::env::temp_dir().join(format!("kontra-host-sdx-roots-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let libs_dir = root.join("SettingsLibraries");
+    let _lib_preset = write_synthetic_sdx(&libs_dir);
+
+    // Move the preset outside the library directory tree (user preset folder).
+    let external_dir = root.join("ExternalPresets");
+    std::fs::create_dir_all(&external_dir).unwrap();
+    let external_preset = external_dir.join("ExternalKit.s3p");
+    std::fs::write(
+        &external_preset,
+        "#V 2.0\nHQ {\nsoundlib \"SL-SWAPTEST\"\n}\ndrums {\nsticks \"Drumsticks\"\n\"Kick\" \"22K\"\n\"Snare\" \"S1\"\n}\n",
+    )
+    .unwrap();
+
+    // Without configured roots, loading fails with NotFound.
+    let err = kontra_host::instrument::read_saved_with_roots(
+        &external_preset,
+        &[],
+        &[],
+        &[],
+        &Default::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("SL-SWAPTEST"),
+        "expected missing SL-SWAPTEST error without roots, got {err}"
+    );
+
+    // With configured roots threaded into LoadCx::with_library_roots, load succeeds!
+    let inst = kontra_host::instrument::read_saved_with_roots(
+        &external_preset,
+        &[],
+        &[],
+        std::slice::from_ref(&libs_dir),
+        &Default::default(),
+    )
+    .expect("external preset resolves through configured library roots");
+    assert_eq!(inst.samples.len(), 2);
+
+    // And Rack::know(browser) threads Browser settings roots into Rack::load + kit face.
+    let mut browser = kontra_host::browser::Browser::open(None, None);
+    browser.add_root(libs_dir.clone());
+    let store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let (mut rack, _audio) = Rack::new(48_000, store, 512);
+    rack.know(&browser);
+    rack.load(0, &external_preset)
+        .expect("Rack::load resolves external preset via browser roots");
+    let part = rack.parts()[0].as_ref().unwrap();
+    let tree = part
+        .view
+        .as_ref()
+        .expect("Toontrack kit view attached")
+        .tree();
+    assert_eq!(tree.source, ui::Source::Kit);
+
+    std::fs::remove_dir_all(&root).unwrap();
 }

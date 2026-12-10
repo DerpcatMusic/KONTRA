@@ -25,3 +25,9 @@ test(=tests::auto_align_reports_the_latest_part_and_holds_the_other)
 | test(=instrument::tests::a_projects_saved_state_picks_the_samples_a_program_loads)
 """
 priority = 100
+
+# Wall-clock thread-wakeup latency test (<150 us median): run exclusively so
+# concurrent CPU-bound nextest workers do not starve the idle I/O thread wakeup.
+[[profile.default.overrides]]
+filter = "test(=a_request_wakes_the_idle_io_thread_at_once)"
+threads-required = "num-test-threads"

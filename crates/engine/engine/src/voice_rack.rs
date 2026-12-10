@@ -30,25 +30,55 @@ fn bells_close(a: &[ir::Bell; 4], b: &[ir::Bell; 4]) -> bool {
 }
 
 #[inline]
-fn rack_mods(group: &Group) -> impl Iterator<Item = &ir::Mod> {
-    let slice: &[ir::Mod] = if group.has_mod(mod_bits::VOICE_RACK) {
-        &group.mods
+pub(crate) fn resolve_filter(
+    f: ir::Filter,
+    offset_hz: f32,
+    octaves: f32,
+    q: f32,
+    resonance: f32,
+) -> (f32, [f32; 3]) {
+    let hz = if octaves == 0.0 {
+        f.hz
     } else {
-        &[]
+        f.hz * kontra_dsp::core::math::fast_exp2_f32(f.octaves * octaves)
     };
-    slice.iter().filter(|m| !m.bypass)
+    let hz = if offset_hz == 0.0 {
+        hz
+    } else {
+        (hz + offset_hz).max(1.0)
+    };
+    let q_scale = if q == 0.0 {
+        1.0
+    } else {
+        kontra_dsp::core::math::fast_exp2_f32(-f.q_octaves * q)
+    };
+    (
+        hz,
+        f.damping
+            .map(|k| ((2.0 - (2.0 - k) * resonance) * q_scale).max(MIN_DAMPING)),
+    )
+}
+
+#[inline]
+pub(crate) fn resolve_comb(c: ir::Comb, octaves: f32, resonance: f32) -> (f32, f32) {
+    let hz = if octaves == 0.0 {
+        c.hz
+    } else {
+        c.hz * kontra_dsp::core::math::fast_exp2_f32(c.octaves * octaves)
+    };
+    (
+        hz.clamp(ir::COMB_LOWEST_HZ, 20_000.0),
+        (c.feedback * resonance).clamp(0.0, 0.999),
+    )
 }
 
 impl Engine {
     #[inline]
     fn group_insert(&self, zone: &Zone, insert: u8) -> Option<(&Group, &ir::Effect)> {
         let group = self.groups.get(zone.group as usize)?;
-        let effect = group.inserts.get(usize::from(insert))?.as_ref()?;
-        Some((group, effect))
+        Some((group, group.inserts.get(usize::from(insert))?.as_ref()?))
     }
 
-    /// Every group's per-voice units, and room for the largest in each
-    /// voice. Not real-time.
     pub(crate) fn build_voice_racks(&mut self) {
         let rate = self.rate;
         self.voice_units = self.groups.iter().map(|g| template(g, rate)).collect();
@@ -57,24 +87,23 @@ impl Engine {
         for slot in &mut self.voices {
             slot.rack = Vec::with_capacity(most);
             slot.comb_lines = vec![[0.0; 2]; lines];
-            // A note an init callback started gets its units too; the next
-            // refresh tunes them.
-            let group = self.plan.zones.get(slot.zone).map(|z| z.group as usize);
             if slot.voice.is_active()
-                && let Some(units) = group.and_then(|g| self.voice_units.get(g))
+                && let Some(units) = self
+                    .plan
+                    .zones
+                    .get(slot.zone)
+                    .and_then(|z| self.voice_units.get(z.group as usize))
             {
                 slot.rack.extend_from_slice(units);
             }
         }
     }
 
-    /// Gives voice `i` its group's units, tuned for this note at `age`.
     pub(crate) fn start_rack(&mut self, i: usize, zone: &Zone, note: &Note, age: Age) {
         let template = self.voice_units.get(zone.group as usize).cloned();
         let seed = self.now.0 as u32 ^ (i as u32).wrapping_mul(0x9e37_79b9);
         if let Some(slot) = self.voices.get_mut(i) {
             slot.rack.clear();
-            // Within the capacity reserved at build: no allocation.
             slot.rack
                 .extend_from_slice(template.as_deref().unwrap_or_default());
             for u in &mut slot.rack {
@@ -87,149 +116,281 @@ impl Engine {
         self.retune_rack(i, zone, note, age);
     }
 
-    /// Moves voice `i`'s routed units to this note's settings at `age`;
-    /// their state carries on.
     pub(crate) fn retune_rack(&mut self, i: usize, zone: &Zone, note: &Note, age: Age) {
-        let rate = self.rate;
-        let count = self.voices.get(i).map_or(0, |s| s.rack.len());
+        self.retune_rack_cached(i, zone, note, age, None, false);
+    }
+
+    pub(crate) fn retune_rack_cached(
+        &mut self,
+        i: usize,
+        zone: &Zone,
+        note: &Note,
+        age: Age,
+        cache: Option<&crate::voice_gain::GroupModCache>,
+        timed_only: bool,
+    ) {
+        let (rate, count) = (self.rate, self.voices.get(i).map_or(0, |s| s.rack.len()));
         for n in 0..count {
             let Some(u) = self.voices.get(i).and_then(|s| s.rack.get(n)) else {
                 continue;
             };
+            let insert = u.insert;
+            let Some((_, base_eff)) = self.group_insert(zone, insert) else {
+                continue;
+            };
+            if base_eff.bypass {
+                continue;
+            }
+            let filter_template = match base_eff.kind {
+                ir::EffectKind::Filter(f) => Some(f),
+                _ => None,
+            };
             let mut ramp = None;
+            let bit = if usize::from(insert) < crate::voice_gain::RACK_CACHE_SLOTS {
+                1u8 << insert
+            } else {
+                0
+            };
+            let ec_no_route = cache.is_some_and(|c| {
+                bit != 0 && (c.effect_valid & bit) != 0 && (c.effect_any_route & bit) == 0
+            });
             let effect = match u.kind {
                 Kind::Filter(_) | Kind::Eq(_) | Kind::Comb(_) | Kind::Clocked(_) | Kind::Matrix => {
                     None
                 }
-                _ => self.voice_effect(zone, u.insert, note, age),
+                _ => {
+                    if ec_no_route {
+                        if timed_only {
+                            continue;
+                        }
+                        Some(base_eff.kind.clone())
+                    } else {
+                        self.voice_effect(zone, insert, note, age)
+                    }
+                }
             };
-            let insert = u.insert;
             let tune = match u.kind {
                 Kind::Matrix => None,
                 Kind::Filter(_) => self
-                    .voice_filter(zone, insert, note, age)
+                    .voice_filter_cached(zone, insert, note, age, cache)
                     .map(|(hz, k)| Tune::Filter(hz, k)),
                 Kind::Eq(_) => self.voice_eq_tune(zone, insert, note, age),
                 Kind::Comb(_) => self
-                    .voice_comb(zone, insert, note, age)
+                    .voice_comb_cached(zone, insert, note, age, cache)
                     .map(|(hz, g)| Tune::Comb(hz, g)),
                 Kind::Clocked(_) => self
-                    .voice_clocked(zone, insert, note, age)
+                    .voice_clocked_cached(zone, insert, note, age, cache)
                     .map(Tune::Clocked),
-                Kind::Formant(_)
-                | Kind::Wah(_)
-                | Kind::SpectralMorph(_)
-                | Kind::Overdrive(_)
-                | Kind::ColorSat(_) => effect.as_ref().map(Tune::Effect),
                 Kind::Shaper(_) | Kind::Strip(..) | Kind::Crush(_) => {
-                    // The next refresh, on the grid.
-                    let len = (crate::MAX_SPAN - self.now.0 % crate::MAX_SPAN) as u32;
-                    let dt = len as f32 / rate as f32;
-                    let later = Age {
-                        held: age.held + dt,
-                        now: age.now + dt,
-                        ..age
-                    };
-                    let next = self.voice_effect(zone, insert, note, later);
-                    if let (Some(from), Some(to)) = (&effect, next)
-                        && *from != to
-                    {
-                        ramp = Some(Ramp {
-                            from: from.clone(),
-                            to,
-                            at: 0,
-                            len,
-                        });
+                    if !ec_no_route {
+                        let len = (crate::MAX_SPAN - self.now.0 % crate::MAX_SPAN) as u32;
+                        let dt = len as f32 / rate as f32;
+                        let next = self.voice_effect(
+                            zone,
+                            insert,
+                            note,
+                            Age {
+                                held: age.held + dt,
+                                now: age.now + dt,
+                                ..age
+                            },
+                        );
+                        if let (Some(from), Some(to)) = (&effect, next)
+                            && *from != to
+                        {
+                            ramp = Some(Ramp {
+                                from: from.clone(),
+                                to,
+                                at: 0,
+                                len,
+                            });
+                        }
                     }
                     effect.as_ref().map(Tune::Effect)
                 }
+                _ => effect.as_ref().map(Tune::Effect),
             };
-            let filter_template = match &tune {
-                Some(Tune::Filter(..)) => {
-                    self.group_insert(zone, insert)
-                        .and_then(|(_, e)| match e.kind {
-                            ir::EffectKind::Filter(f) => Some(f),
-                            _ => None,
-                        })
-                }
-                _ => None,
+            let Some((u, t)) = self
+                .voices
+                .get_mut(i)
+                .and_then(|s| s.rack.get_mut(n))
+                .zip(tune)
+            else {
+                continue;
             };
-            if let (Some(u), Some(t)) =
-                (self.voices.get_mut(i).and_then(|s| s.rack.get_mut(n)), tune)
-            {
-                // Skip expensive SVF/Ladder/Clocked/Comb/EQ coefficient recalculations
-                // (`tanf`/`sinf`/`cosf`) when modulated values changed by <= 1e-6.
-                let unchanged = match (&u.tuned, &t) {
-                    (Some(ir::EffectKind::Filter(prev)), Tune::Filter(hz, k)) => {
-                        (prev.hz - *hz).abs() <= 1e-6 * hz.max(1.0)
-                            && prev
-                                .damping
-                                .iter()
-                                .zip(k)
-                                .all(|(a, b)| (a - b).abs() <= 1e-6)
-                    }
-                    (Some(ir::EffectKind::Clocked(prev)), Tune::Clocked([cut, res])) => {
-                        (prev.cutoff - *cut).abs() <= 1e-6 && (prev.resonance - *res).abs() <= 1e-6
-                    }
-                    (Some(ir::EffectKind::Comb(prev)), Tune::Comb(hz, fb)) => {
-                        (prev.hz - *hz).abs() <= 1e-6 * hz.max(1.0)
-                            && (prev.feedback - *fb).abs() <= 1e-6
-                    }
-                    (Some(ir::EffectKind::Eq(prev)), Tune::Eq(bells)) => bells_close(prev, bells),
-                    (
-                        Some(ir::EffectKind::EqPass {
-                            bands: prev,
-                            hp_hz: ph,
-                            lp_hz: pl,
-                        }),
-                        Tune::EqPass(bells, hp_hz, lp_hz),
-                    ) => {
-                        bells_close(prev, bells)
-                            && opt_hz_close(*ph, *hp_hz)
-                            && opt_hz_close(*pl, *lp_hz)
-                    }
-                    _ => false,
-                };
-                if unchanged {
-                    continue;
+            let unchanged = match (&u.tuned, &t) {
+                (Some(ir::EffectKind::Filter(p)), Tune::Filter(hz, k)) => {
+                    (p.hz - *hz).abs() <= 1e-6 * hz.max(1.0)
+                        && p.damping.iter().zip(k).all(|(a, b)| (a - b).abs() <= 1e-6)
                 }
-                let next_cache = match &t {
-                    Tune::Filter(hz, k) => filter_template.map(|mut f| {
-                        f.hz = *hz;
-                        f.damping = *k;
-                        ir::EffectKind::Filter(f)
+                (Some(ir::EffectKind::Clocked(p)), Tune::Clocked([cutoff, resonance])) => {
+                    (p.cutoff - *cutoff).abs() <= 1e-6 && (p.resonance - *resonance).abs() <= 1e-6
+                }
+                (Some(ir::EffectKind::Comb(p)), Tune::Comb(hz, feedback)) => {
+                    (p.hz - *hz).abs() <= 1e-6 * hz.max(1.0)
+                        && (p.feedback - *feedback).abs() <= 1e-6
+                }
+                (Some(ir::EffectKind::Eq(p)), Tune::Eq(q)) => bells_close(p, q),
+                (
+                    Some(ir::EffectKind::EqPass {
+                        bands: p,
+                        hp_hz: ph,
+                        lp_hz: pl,
                     }),
-                    Tune::Clocked([cutoff, resonance]) => {
-                        Some(ir::EffectKind::Clocked(ir::Clocked {
-                            shape: ir::ClockedShape::Allpass,
-                            cutoff: *cutoff,
-                            resonance: *resonance,
-                        }))
+                    Tune::EqPass(q, qh, ql),
+                ) => bells_close(p, q) && opt_hz_close(*ph, *qh) && opt_hz_close(*pl, *ql),
+                _ => false,
+            };
+            if unchanged {
+                continue;
+            }
+            let update_tuned = |tuned: &mut Option<ir::EffectKind>, t: &Tune<'_>| match (tuned, t) {
+                (Some(ir::EffectKind::Filter(p)), Tune::Filter(hz, k)) => {
+                    (p.hz, p.damping) = (*hz, *k);
+                }
+                (Some(ir::EffectKind::Clocked(p)), Tune::Clocked([c, r])) => {
+                    (p.cutoff, p.resonance) = (*c, *r);
+                }
+                (Some(ir::EffectKind::Comb(p)), Tune::Comb(hz, fb)) => {
+                    (p.hz, p.feedback) = (*hz, *fb);
+                }
+                (Some(ir::EffectKind::Eq(p)), Tune::Eq(b)) => *p = *b,
+                (
+                    Some(ir::EffectKind::EqPass {
+                        bands: p,
+                        hp_hz: ph,
+                        lp_hz: pl,
+                    }),
+                    Tune::EqPass(b, hp, lp),
+                ) => (*p, *ph, *pl) = (*b, *hp, *lp),
+                (slot, Tune::Filter(hz, k)) => {
+                    if let Some(mut f) = filter_template {
+                        (f.hz, f.damping) = (*hz, *k);
+                        *slot = Some(ir::EffectKind::Filter(f));
                     }
-                    Tune::Comb(hz, feedback) => Some(ir::EffectKind::Comb(ir::Comb {
+                }
+                (slot, Tune::Clocked([cutoff, resonance])) => {
+                    *slot = Some(ir::EffectKind::Clocked(ir::Clocked {
+                        shape: ir::ClockedShape::Allpass,
+                        cutoff: *cutoff,
+                        resonance: *resonance,
+                    }));
+                }
+                (slot, Tune::Comb(hz, feedback)) => {
+                    *slot = Some(ir::EffectKind::Comb(ir::Comb {
                         hz: *hz,
                         feedback: *feedback,
                         octaves: 0.0,
                         forward: false,
-                    })),
-                    Tune::Eq(bells) => Some(ir::EffectKind::Eq(*bells)),
-                    Tune::EqPass(bells, hp_hz, lp_hz) => Some(ir::EffectKind::EqPass {
-                        bands: *bells,
+                    }));
+                }
+                (slot, Tune::Eq(b)) => *slot = Some(ir::EffectKind::Eq(*b)),
+                (slot, Tune::EqPass(b, hp_hz, lp_hz)) => {
+                    *slot = Some(ir::EffectKind::EqPass {
+                        bands: *b,
                         hp_hz: *hp_hz,
                         lp_hz: *lp_hz,
-                    }),
-                    Tune::Effect(_) => None,
-                };
-                tune_unit(u, t, ramp, rate);
-                if let Some(cached) = next_cache {
-                    u.tuned = Some(cached);
+                    });
                 }
-            }
+                (_, Tune::Effect(_)) => {}
+            };
+            update_tuned(&mut u.tuned, &t);
+            tune_unit(u, t, ramp, rate);
         }
     }
 
-    /// The cutoff in Hz and damping of the filter in `insert` of `zone`'s
-    /// group, moved by its routes for this note at `age`.
+    pub(crate) fn voice_filter_cached(
+        &self,
+        zone: &Zone,
+        insert: u8,
+        note: &Note,
+        age: Age,
+        cache: Option<&crate::voice_gain::GroupModCache>,
+    ) -> Option<(f32, [f32; 3])> {
+        let cached = cache.and_then(|c| match c.inserts.get(usize::from(insert)) {
+            Some(&crate::voice_gain::InsertCache::Filter(hv, acc, res)) => Some((hv, acc, res)),
+            _ => None,
+        });
+        if let Some((false, _, res)) = cached {
+            return Some(res);
+        }
+        let (group, effect) = self.group_insert(zone, insert)?;
+        let ir::EffectKind::Filter(f) = effect.kind else {
+            return None;
+        };
+        let (use_cache, [mut offset_hz, mut octaves, mut q, mut resonance]) = match cached {
+            Some((_, acc, _)) => (true, acc),
+            None => (false, [0.0, 0.0, 0.0, 1.0]),
+        };
+        let free = cache.map_or(0, |c| c.free_lfo_mask);
+        let tracing = !use_cache && self.is_tracing();
+        self.for_each_bucket_mod(
+            zone.group as usize,
+            group,
+            mod_bits::VOICE_RACK,
+            |idx| idx.rack_insert_mods(insert),
+            |idx_m, m, mod_idx| {
+                let r = m.route;
+                let skip = use_cache
+                    && crate::voice_gain::route_shared(group, mod_idx, idx_m, r.source, free);
+                match (r.target, r.law) {
+                    (ir::ParamAddr::FilterCutoff { insert: i }, ir::RouteLaw::Linear)
+                        if i == insert && !skip && (tracing || r.depth != 0.0) =>
+                    {
+                        let input = self.routed(zone, r.source, note, age);
+                        let v = input.unwrap_or(0.0) * r.depth;
+                        #[cfg(feature = "trace")]
+                        if !use_cache {
+                            self.trace_route(zone, m, input, v, crate::RouteUnit::CutoffDepth);
+                        }
+                        octaves += v;
+                    }
+                    (ir::ParamAddr::FilterCutoff { insert: i }, ir::RouteLaw::Range([lo, hi]))
+                        if i == insert && !skip =>
+                    {
+                        offset_hz += self.range_cutoff_delta(zone, r.source, note, age, lo, hi);
+                    }
+                    (ir::ParamAddr::FilterResonance { insert: i }, _)
+                        if i == insert && !skip && (tracing || r.depth != 0.0) =>
+                    {
+                        if f.ladder.is_some() {
+                            let d = r.depth * self.scale(zone, r.source, note, age);
+                            let x = self.unit(zone, r.source, note, age);
+                            let v = x.map_or(1.0, |x| ir::Curve::Signed.gain(d, x));
+                            #[cfg(feature = "trace")]
+                            if !use_cache {
+                                self.trace_route(
+                                    zone,
+                                    m,
+                                    x,
+                                    v,
+                                    crate::RouteUnit::ResonanceMultiplier,
+                                );
+                            }
+                            resonance *= v;
+                        } else {
+                            let input = self.routed(zone, r.source, note, age);
+                            let v = input.unwrap_or(0.0) * r.depth;
+                            #[cfg(feature = "trace")]
+                            if !use_cache {
+                                self.trace_route(
+                                    zone,
+                                    m,
+                                    input,
+                                    v,
+                                    crate::RouteUnit::ResonanceDepth,
+                                );
+                            }
+                            q += v;
+                        }
+                    }
+                    _ => {}
+                }
+            },
+        );
+        Some(resolve_filter(f, offset_hz, octaves, q, resonance))
+    }
+
     pub(crate) fn voice_filter(
         &self,
         zone: &Zone,
@@ -237,159 +398,124 @@ impl Engine {
         note: &Note,
         age: Age,
     ) -> Option<(f32, [f32; 3])> {
-        let (group, effect) = self.group_insert(zone, insert)?;
-        let ir::EffectKind::Filter(f) = effect.kind else {
-            return None;
-        };
-        let (mut offset_hz, mut octaves, mut q, mut resonance) = (0.0f32, 0.0f32, 0.0f32, 1.0f32);
-        for m in rack_mods(group) {
-            let ir::ModRoute {
-                source,
-                target,
-                depth,
-                law,
-                ..
-            } = m.route;
-            match (target, law) {
-                (ir::ParamAddr::FilterCutoff { insert: i }, ir::RouteLaw::Linear)
-                    if i == insert =>
-                {
-                    let input = self.routed(zone, source, note, age);
-                    let value = input.unwrap_or(0.0) * depth;
-                    #[cfg(feature = "trace")]
-                    self.trace_route(zone, m, input, value, crate::RouteUnit::CutoffDepth);
-                    octaves += value;
-                }
-                (
-                    ir::ParamAddr::FilterCutoff { insert: i },
-                    ir::RouteLaw::Range([min_hz, max_hz]),
-                ) if i == insert => {
-                    if let Some(x) = self.unit(zone, source, note, age) {
-                        let x = if !source.is_bipolar() && source.script_channel().is_some() {
-                            (x + 1.0) * 0.5
-                        } else {
-                            x
-                        };
-                        let delta = min_hz + (max_hz - min_hz) * x.clamp(0.0, 1.0);
-                        offset_hz += delta * self.scale(zone, source, note, age);
-                    }
-                }
-                (ir::ParamAddr::FilterResonance { insert: i }, _) if i == insert => {
-                    if f.ladder.is_some() {
-                        let depth = depth * self.scale(zone, source, note, age);
-                        let x = self.unit(zone, source, note, age);
-                        let value = x.map_or(1.0, |x| ir::Curve::Signed.gain(depth, x));
-                        #[cfg(feature = "trace")]
-                        self.trace_route(zone, m, x, value, crate::RouteUnit::ResonanceMultiplier);
-                        resonance *= value;
-                    } else {
-                        let input = self.routed(zone, source, note, age);
-                        let value = input.unwrap_or(0.0) * depth;
-                        #[cfg(feature = "trace")]
-                        self.trace_route(zone, m, input, value, crate::RouteUnit::ResonanceDepth);
-                        q += value;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let hz = if octaves == 0.0 {
-            f.hz
-        } else {
-            f.hz * kontra_dsp::core::math::fast_exp2_f32(f.octaves * octaves)
-        };
-        let hz = if offset_hz == 0.0 {
-            hz
-        } else {
-            (hz + offset_hz).max(1.0)
-        };
-        let q_scale = if q == 0.0 {
-            1.0
-        } else {
-            kontra_dsp::core::math::fast_exp2_f32(-f.q_octaves * q)
-        };
-        let damping = f
-            .damping
-            .map(|k| ((2.0 - (2.0 - k) * resonance) * q_scale).max(MIN_DAMPING));
-        Some((hz, damping))
+        self.voice_filter_cached(zone, insert, note, age, None)
     }
 
-    /// The cutoff and resonance of the clocked filter in `insert` of `zone`'s
-    /// group, moved by its routes for this note at `age`.
-    pub(crate) fn voice_clocked(
+    pub(crate) fn voice_clocked_cached(
         &self,
         zone: &Zone,
         insert: u8,
         note: &Note,
         age: Age,
+        cache: Option<&crate::voice_gain::GroupModCache>,
     ) -> Option<[f32; 2]> {
-        let (group, effect) = self.group_insert(zone, insert)?;
-        let ir::EffectKind::Clocked(c) = effect.kind else {
-            return None;
-        };
-        let (mut cut, mut res) = (c.cutoff, c.resonance);
-        for m in rack_mods(group) {
-            let r = m.route;
-            match r.target {
-                ir::ParamAddr::FilterCutoff { insert: i } if i == insert => {
-                    cut += self.routed(zone, r.source, note, age).unwrap_or(0.0) * r.depth;
-                }
-                ir::ParamAddr::FilterResonance { insert: i } if i == insert => {
-                    res += self.routed(zone, r.source, note, age).unwrap_or(0.0) * r.depth;
-                }
-                _ => {}
-            }
+        let cached = cache.and_then(|c| match c.inserts.get(usize::from(insert)) {
+            Some(&crate::voice_gain::InsertCache::Clocked(hv, cut, res)) => Some((hv, cut, res)),
+            _ => None,
+        });
+        if let Some((false, cut, res)) = cached {
+            return Some([cut.clamp(0.0, 1.0), res.clamp(0.0, 1.0)]);
         }
+        let (group, effect) = self.group_insert(zone, insert)?;
+        let (use_cache, mut cut, mut res) = match cached {
+            Some((_, cut, res)) => (true, cut, res),
+            None => match effect.kind {
+                ir::EffectKind::Clocked(c) => (false, c.cutoff, c.resonance),
+                _ => return None,
+            },
+        };
+        let free = cache.map_or(0, |c| c.free_lfo_mask);
+        self.for_each_bucket_mod(
+            zone.group as usize,
+            group,
+            mod_bits::VOICE_RACK,
+            |idx| idx.rack_insert_mods(insert),
+            |idx_m, m, mod_idx| {
+                let r = m.route;
+                if r.depth == 0.0
+                    || (use_cache
+                        && crate::voice_gain::route_shared(group, mod_idx, idx_m, r.source, free))
+                {
+                    return;
+                }
+                match r.target {
+                    ir::ParamAddr::FilterCutoff { insert: i } if i == insert => {
+                        cut += self.routed(zone, r.source, note, age).unwrap_or(0.0) * r.depth;
+                    }
+                    ir::ParamAddr::FilterResonance { insert: i } if i == insert => {
+                        res += self.routed(zone, r.source, note, age).unwrap_or(0.0) * r.depth;
+                    }
+                    _ => {}
+                }
+            },
+        );
         Some([cut.clamp(0.0, 1.0), res.clamp(0.0, 1.0)])
     }
 
-    /// The pitch in Hz and feedback of the comb in `insert` of `zone`'s group,
-    /// its cutoff routes applied for this note at `age`.
-    pub(crate) fn voice_comb(
+    pub(crate) fn voice_comb_cached(
         &self,
         zone: &Zone,
         insert: u8,
         note: &Note,
         age: Age,
+        cache: Option<&crate::voice_gain::GroupModCache>,
     ) -> Option<(f32, f32)> {
+        let cached = cache.and_then(|c| match c.inserts.get(usize::from(insert)) {
+            Some(&crate::voice_gain::InsertCache::Comb(hv, acc, res)) => Some((hv, acc, res)),
+            _ => None,
+        });
+        if let Some((false, _, res)) = cached {
+            return Some(res);
+        }
         let (group, effect) = self.group_insert(zone, insert)?;
         let ir::EffectKind::Comb(c) = effect.kind else {
             return None;
         };
-        let (mut octaves, mut resonance) = (0.0f32, 1.0f32);
-        for m in rack_mods(group) {
-            let r = m.route;
-            match (r.target, r.law) {
-                (ir::ParamAddr::FilterCutoff { insert: i }, ir::RouteLaw::Linear)
-                    if i == insert =>
-                {
-                    let input = self.routed(zone, r.source, note, age);
-                    let value = input.unwrap_or(0.0) * r.depth;
-                    #[cfg(feature = "trace")]
-                    self.trace_route(zone, m, input, value, crate::RouteUnit::CutoffDepth);
-                    octaves += value;
-                }
-                // `Q` is the loop gain: scaled as a ladder's resonance is.
-                (ir::ParamAddr::FilterResonance { insert: i }, _) if i == insert => {
-                    let depth = r.depth * self.scale(zone, r.source, note, age);
-                    let x = self.unit(zone, r.source, note, age);
-                    resonance *= x.map_or(1.0, |x| ir::Curve::Signed.gain(depth, x));
-                }
-                _ => {}
-            }
-        }
-        let hz_raw = if octaves == 0.0 {
-            c.hz
-        } else {
-            c.hz * kontra_dsp::core::math::fast_exp2_f32(c.octaves * octaves)
+        let (use_cache, [mut octaves, mut resonance]) = match cached {
+            Some((_, acc, _)) => (true, acc),
+            None => (false, [0.0, 1.0]),
         };
-        let hz = hz_raw.clamp(ir::COMB_LOWEST_HZ, 20_000.0);
-        Some((hz, (c.feedback * resonance).clamp(0.0, 0.999)))
+        let free = cache.map_or(0, |c| c.free_lfo_mask);
+        let tracing = !use_cache && self.is_tracing();
+        self.for_each_bucket_mod(
+            zone.group as usize,
+            group,
+            mod_bits::VOICE_RACK,
+            |idx| idx.rack_insert_mods(insert),
+            |idx_m, m, mod_idx| {
+                let r = m.route;
+                if (!tracing && r.depth == 0.0)
+                    || (use_cache
+                        && crate::voice_gain::route_shared(group, mod_idx, idx_m, r.source, free))
+                {
+                    return;
+                }
+                match (r.target, r.law) {
+                    (ir::ParamAddr::FilterCutoff { insert: i }, ir::RouteLaw::Linear)
+                        if i == insert =>
+                    {
+                        let input = self.routed(zone, r.source, note, age);
+                        let v = input.unwrap_or(0.0) * r.depth;
+                        #[cfg(feature = "trace")]
+                        if !use_cache {
+                            self.trace_route(zone, m, input, v, crate::RouteUnit::CutoffDepth);
+                        }
+                        octaves += v;
+                    }
+                    (ir::ParamAddr::FilterResonance { insert: i }, _) if i == insert => {
+                        let d = r.depth * self.scale(zone, r.source, note, age);
+                        let x = self.unit(zone, r.source, note, age);
+                        resonance *= x.map_or(1.0, |x| ir::Curve::Signed.gain(d, x));
+                    }
+                    _ => {}
+                }
+            },
+        );
+        Some(resolve_comb(c, octaves, resonance))
     }
 
     /// The effect in `insert` of `zone`'s group, its controls moved by their
-    /// routes for this note at `age` (a script's change to its base follows
-    /// too).
+    /// routes for this note at `age`.
     pub(crate) fn voice_effect(
         &self,
         zone: &Zone,
@@ -399,29 +525,31 @@ impl Engine {
     ) -> Option<ir::EffectKind> {
         let (group, effect) = self.group_insert(zone, insert)?;
         let mut kind = effect.kind.clone();
-        for m in rack_mods(group) {
-            let r = m.route;
-            if let ir::ParamAddr::EffectParam { insert: i, param } = r.target
-                && i == insert
-            {
-                let input = self.source(zone, r.source, note, age);
-                let x = input.unwrap_or(0.0);
-                let x = if r.law == ir::RouteLaw::Unipolar && r.source.is_bipolar() {
-                    (x + 1.0) * 0.5
-                } else {
-                    x
-                };
-                let amount = x * r.depth * self.scale(zone, r.source, note, age);
-                #[cfg(feature = "trace")]
-                self.trace_route(zone, m, input, amount, crate::RouteUnit::EffectAmount);
-                param.add(&mut kind, amount);
-            }
-        }
+        let tracing = self.is_tracing();
+        self.for_each_bucket_mod(
+            zone.group as usize,
+            group,
+            mod_bits::VOICE_RACK,
+            |idx| idx.rack_insert_mods(insert),
+            |_, m, _| {
+                let r = m.route;
+                if let ir::ParamAddr::EffectParam { insert: i, param } = r.target
+                    && i == insert
+                    && (tracing || r.depth != 0.0)
+                {
+                    let (input, amount) =
+                        self.effect_param_delta(zone, r.source, r.law, r.depth, note, age);
+                    #[cfg(feature = "trace")]
+                    self.trace_route(zone, m, input, amount, crate::RouteUnit::EffectAmount);
+                    #[cfg(not(feature = "trace"))]
+                    let _ = input;
+                    param.add(&mut kind, amount);
+                }
+            },
+        );
         Some(kind)
     }
 
-    /// The bands (and optional console pass filters) of the EQ in `insert` of
-    /// `zone`'s group, each gain moved by its routes for this note at `age`.
     pub(crate) fn voice_eq_tune(
         &self,
         zone: &Zone,
@@ -439,48 +567,47 @@ impl Engine {
             } => (bands, Some((hp_hz, lp_hz))),
             _ => return None,
         };
-        let (mut shift, mut limit) = ([0.0f32; 4], [f32::INFINITY; 4]);
-        let mut has_effect_param = false;
-        for m in rack_mods(group) {
-            let r = m.route;
-            match r.target {
-                ir::ParamAddr::EqBandGain { insert: i, band } if i == insert => {
-                    let limit_db = match r.law {
-                        ir::RouteLaw::Clamp(l) => l,
-                        _ => f32::INFINITY,
-                    };
-                    let input = self.routed(zone, r.source, note, age);
-                    let amount = input.unwrap_or(0.0) * r.depth;
-                    #[cfg(feature = "trace")]
-                    self.trace_route(zone, m, input, amount, crate::RouteUnit::EqDecibels);
-                    if let (Some(s), Some(l)) = (
-                        shift.get_mut(usize::from(band)),
-                        limit.get_mut(usize::from(band)),
-                    ) {
-                        *s += amount;
-                        *l = l.min(limit_db.abs());
+        let (mut shift, mut limit, mut has_ep) = ([0.0f32; 4], [f32::INFINITY; 4], false);
+        self.for_each_bucket_mod(
+            zone.group as usize,
+            group,
+            mod_bits::VOICE_RACK,
+            |idx| idx.rack_insert_mods(insert),
+            |_, m, _| {
+                let r = m.route;
+                match r.target {
+                    ir::ParamAddr::EqBandGain { insert: i, band } if i == insert => {
+                        let lim = match r.law {
+                            ir::RouteLaw::Clamp(l) => l.abs(),
+                            _ => f32::INFINITY,
+                        };
+                        let input = self.routed(zone, r.source, note, age);
+                        let amount = input.unwrap_or(0.0) * r.depth;
+                        #[cfg(feature = "trace")]
+                        self.trace_route(zone, m, input, amount, crate::RouteUnit::EqDecibels);
+                        if let (Some(s), Some(l)) = (
+                            shift.get_mut(usize::from(band)),
+                            limit.get_mut(usize::from(band)),
+                        ) {
+                            (*s, *l) = (*s + amount, l.min(lim));
+                        }
                     }
+                    ir::ParamAddr::EffectParam { insert: i, .. } if i == insert => has_ep = true,
+                    _ => {}
                 }
-                ir::ParamAddr::EffectParam { insert: i, .. } if i == insert => {
-                    has_effect_param = true;
-                }
-                _ => {}
-            }
-        }
+            },
+        );
         for ((b, s), l) in bells.iter_mut().zip(shift).zip(limit) {
-            // min/max, not clamp: a NaN limit must not panic on the audio thread.
             b.gain_db = (b.gain_db + s).min(l).max(-l);
         }
-        if has_effect_param
+        if has_ep
             && let Some(ir::EffectKind::Eq(moved) | ir::EffectKind::EqPass { bands: moved, .. }) =
                 self.voice_effect(zone, insert, note, age)
         {
-            for (b, m) in bells.iter_mut().zip(moved) {
-                b.hz = m.hz;
-            }
+            bells.iter_mut().zip(moved).for_each(|(b, m)| b.hz = m.hz);
         }
         Some(match pass {
-            Some((hp_hz, lp_hz)) => Tune::EqPass(bells, hp_hz, lp_hz),
+            Some((hp, lp)) => Tune::EqPass(bells, hp, lp),
             None => Tune::Eq(bells),
         })
     }
@@ -498,14 +625,11 @@ impl Engine {
         }
     }
 
-    /// Groups with a filter that runs per voice, and each sounding voice's
-    /// first such cutoff.
     pub(crate) fn voice_cutoffs(&self) -> (usize, Vec<f32>) {
-        let is_filter = |u: &Unit| matches!(u.kind, Kind::Filter(_));
         let groups = self
             .voice_units
             .iter()
-            .filter(|u| u.iter().any(is_filter))
+            .filter(|u| u.iter().any(|u| matches!(u.kind, Kind::Filter(_))))
             .count();
         let cutoffs = self
             .voices

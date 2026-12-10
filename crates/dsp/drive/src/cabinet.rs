@@ -28,7 +28,7 @@ pub struct CabinetSettings {
 /// Speaker enclosure acoustic profiles:
 /// `[low_cut_hz, body_hz, body_db, body_q, cone_hz, cone_db, cone_q, high_cut_hz, trim_db]`.
 const PROFILES: [[f32; 9]; 12] = [
-    [68.0, 235.0, 4.2, 1.1, 3600.0, 3.8, 1.3, 4650.0, -5.8],
+    [68.0, 235.0, 5.25, 1.1, 3600.0, 3.2, 1.3, 4870.0, -6.9],
     [65.0, 190.0, 4.5, 1.2, 2700.0, 4.2, 1.5, 4900.0, -4.5],
     [60.0, 225.0, 5.2, 1.2, 3400.0, 3.2, 1.3, 3750.0, -2.5],
     [58.0, 145.0, 4.5, 1.4, 2800.0, 4.5, 1.8, 5200.0, -3.5],
@@ -212,5 +212,62 @@ mod tests {
         // Early reflection tail should be non-zero past 10 ms (~480 frames).
         let tail: f32 = io[400..1600].iter().map(|[l, r]| l.abs() + r.abs()).sum();
         assert!(tail > 0.05, "expected cabinet air reflections, got {tail}");
+    }
+
+    #[test]
+    fn type0_and_type9_match_measured_spectral_targets() {
+        let measure_db = |s: CabinetSettings, hz: f64| -> f64 {
+            let mut cab = Cabinet::new(s, 48_000);
+            let n = 24_000usize;
+            let mut io: Vec<[f32; 2]> = (0..n)
+                .map(|i| [0.2 * (std::f64::consts::TAU * hz * i as f64 / 48_000.0).sin() as f32; 2])
+                .collect();
+            let in_pow: f64 = io[n / 2..].iter().map(|f| f64::from(f[0]).powi(2)).sum();
+            cab.process(&mut io);
+            let out_pow: f64 = io[n / 2..].iter().map(|f| f64::from(f[0]).powi(2)).sum();
+            10.0 * (out_pow / in_pow.max(1e-30)).log10()
+        };
+        let t0 = CabinetSettings {
+            model: 0,
+            size: 0.5,
+            air: 0.0,
+            bass_db: 0.0,
+            treble_db: 0.0,
+        };
+        let g250 = measure_db(t0, 250.0);
+        let g1k = measure_db(t0, 1000.0);
+        let g8k = measure_db(t0, 8000.0);
+        assert!((g250 - (-1.77)).abs() < 0.35, "g250={g250:.2}");
+        assert!((g1k - (-6.45)).abs() < 0.35, "g1k={g1k:.2}");
+        assert!((g8k - (-23.29)).abs() < 0.5, "g8k={g8k:.2}");
+
+        let t9 = CabinetSettings {
+            model: 9,
+            size: 0.5,
+            air: 0.0,
+            bass_db: 0.0,
+            treble_db: 0.0,
+        };
+        let t9_2k = measure_db(t9, 2000.0);
+        let t9_12k = measure_db(t9, 12_000.0);
+        assert!((t9_2k - (-21.0)).abs() < 1.0, "t9_2k={t9_2k:.2}");
+        assert!((t9_12k - 8.6).abs() < 1.0, "t9_12k={t9_12k:.2}");
+
+        let bass_up = measure_db(
+            CabinetSettings {
+                bass_db: 18.0,
+                ..t0
+            },
+            100.0,
+        ) - measure_db(t0, 100.0);
+        let treb_up = measure_db(
+            CabinetSettings {
+                treble_db: 18.0,
+                ..t0
+            },
+            4000.0,
+        ) - measure_db(t0, 4000.0);
+        assert!((bass_up - 16.0).abs() < 1.5, "bass_up={bass_up:.2}");
+        assert!((treb_up - 15.0).abs() < 1.5, "treb_up={treb_up:.2}");
     }
 }

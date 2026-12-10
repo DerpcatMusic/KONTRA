@@ -85,7 +85,9 @@ impl<L: Library> Translator<'_, '_, L> {
     }
 
     fn lua_node(&self, node: Node, links: &HashMap<NodeId, usize>, out: &mut String) {
-        out.push_str("{params={");
+        out.push_str("{kind=");
+        out.push_str(&lua_string(node.tag_name().name()));
+        out.push_str(",params={");
         for a in node.attributes() {
             out.push_str(&format!(
                 "[{}]={},",

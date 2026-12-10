@@ -1,15 +1,26 @@
-//! AVX2+FMA stereo SIMD kernels for nonlinear filters (SallenKey, Huovilainen, Ladder, Cascade).
-//!
-//! Each kernel processes L+R stereo simultaneously in packed `__m128` (`[L, R, 0, 0]`)
-//! registers using hardware FMA, single-instruction `vmovq` stereo load/store,
-//! algebraically shortened critical paths (1D-reduced SallenKey Newton, fused
-//! `p = a*v + (1-a)*s` Ladder poles, `1/9 + (8/3)/(u²+3)` Padé tanh), and portable
-//! fallbacks for non-AVX2 hosts. State is stored as exact `f32` values widened to
-//! `f64` at block boundaries (`f64::from(x) as f32 == x` bit-exact) to guarantee
-//! block-size invariance.
+//! AVX2+FMA stereo & 4-voice SIMD filter kernels (SallenKey, Huovilainen, Ladder, Cascade, Rotary, SVF).
+
+#[cfg(target_arch = "x86_64")]
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::*;
 use crate::Halfband;
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx512() -> bool {
+    static AVX512: AtomicU8 = AtomicU8::new(0);
+    let c = AVX512.load(Ordering::Relaxed);
+    if c != 0 {
+        return c == 2;
+    }
+    let ok = std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512vl")
+        && std::arch::is_x86_feature_detected!("avx512dq")
+        && std::arch::is_x86_feature_detected!("avx512bw");
+    AVX512.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+    ok
+}
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -58,6 +69,26 @@ pub fn sallen_key_block(
     sallen_key_block_scalar(io, state, morph, curve, t, k, gain);
 }
 
+#[inline(always)]
+fn sallen_key_coeffs(p: SallenKeyVoiceParams) -> [f32; 11] {
+    let (g, c64, [a, b]) = (p.gain.max(1e-6), 1.0 + 0.5 * p.t, p.curve);
+    let (tc64, htc64) = (p.t / c64, 0.5 * p.t / c64);
+    let beta64 = p.t * (1.0 - htc64) / (2.0 * c64);
+    [
+        (p.morph * g) as f32,
+        ((p.morph - 1.0) * g) as f32,
+        (0.5 / g) as f32,
+        tc64 as f32,
+        htc64 as f32,
+        (tc64 / beta64.max(1e-12)) as f32,
+        (b * p.k * b * p.k / 3.0) as f32,
+        (beta64 * 8.0 * a * b * p.k / 9.0) as f32,
+        (1.0 - beta64 * p.k * (1.0 + a * b / 9.0)) as f32,
+        (1.0 - beta64 * p.k) as f32,
+        (beta64 * p.k * a * b / 9.0) as f32,
+    ]
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
@@ -65,175 +96,289 @@ fn sallen_key_block_avx2(
     io: &mut [[f32; 2]],
     state: &mut [[f64; 6]; 2],
     morph: f64,
-    [a, b]: [f64; 2],
+    curve: [f64; 2],
     t: f64,
     k: f64,
     gain: f64,
 ) {
     use std::arch::x86_64::*;
 
-    let m_lo = (morph * gain) as f32;
-    let m_hi = ((morph - 1.0) * gain) as f32;
-    let inv_2gain = (0.5 / gain) as f32;
-    let c64 = 1.0 + 0.5 * t;
-    let tc64 = t / c64;
-    let half = _mm_set1_ps(0.5);
-    let vm_lo = _mm_set1_ps(m_lo);
-    let vm_hi = _mm_set1_ps(m_hi);
-    let vinv_2g = _mm_set1_ps(inv_2gain);
+    let c = sallen_key_coeffs(SallenKeyVoiceParams {
+        morph,
+        curve,
+        t,
+        k,
+        gain,
+    })
+    .map(|v| _mm_set1_ps(v));
+    let (half, v1, v2c, v4) = (
+        _mm_set1_ps(0.5),
+        _mm_set1_ps(1.0),
+        _mm_set1_ps(2.0),
+        _mm_set1_ps(4.0),
+    );
+    let (sign_mask, eps1, eps2) = (_mm_set1_ps(-0.0), _mm_set1_ps(2e-3), _mm_set1_ps(1e-4));
+    let [mut y1, mut y2, mut s1, mut s2, mut p1, mut p2] = std::array::from_fn(|i| unsafe {
+        load_stereo_ps([state[0][i] as f32, state[1][i] as f32])
+    });
 
-    let [sl, sr] = *state;
-    let mut y1 = unsafe { load_stereo_ps([sl[0] as f32, sr[0] as f32]) };
-    let mut y2 = unsafe { load_stereo_ps([sl[1] as f32, sr[1] as f32]) };
-    let mut s1 = unsafe { load_stereo_ps([sl[2] as f32, sr[2] as f32]) };
-    let mut s2 = unsafe { load_stereo_ps([sl[3] as f32, sr[3] as f32]) };
-    let mut p1 = unsafe { load_stereo_ps([sl[4] as f32, sr[4] as f32]) };
-    let mut p2 = unsafe { load_stereo_ps([sl[5] as f32, sr[5] as f32]) };
+    macro_rules! solve2 {
+        ($u1:expr, $base2:expr) => {{
+            let u1_m_s1 = _mm_sub_ps($u1, s1);
+            let r = _mm_fmadd_ps(
+                c[4],
+                _mm_fmadd_ps(c[4], u1_m_s1, _mm_sub_ps(s1, $base2)),
+                $base2,
+            );
+            let mut v2 = _mm_fmadd_ps(half, y2, $base2);
+            for iter in 0..9 {
+                let q1 = _mm_fmadd_ps(c[6], _mm_mul_ps(v2, v2), v1);
+                let r0 = _mm_rcp_ps(q1);
+                let inv_q1 = _mm_mul_ps(r0, _mm_fnmadd_ps(q1, r0, v2c));
+                let g = _mm_fmsub_ps(_mm_fnmadd_ps(c[7], inv_q1, c[8]), v2, r);
+                let tl3 = _mm_fnmadd_ps(v4, inv_q1, v1);
+                let df = _mm_fnmadd_ps(c[10], _mm_mul_ps(tl3, tl3), c[9]);
+                let dv = _mm_mul_ps(g, _mm_rcp_ps(df));
+                v2 = _mm_sub_ps(v2, dv);
+                let tol = if iter == 0 { eps1 } else { eps2 };
+                if (_mm_movemask_ps(_mm_cmplt_ps(_mm_andnot_ps(sign_mask, dv), tol)) & 0b11) == 0b11
+                {
+                    break;
+                }
+            }
+            let dy = _mm_sub_ps(v2, $base2);
+            y2 = _mm_add_ps(dy, dy);
+            y1 = _mm_fnmadd_ps(c[5], _mm_sub_ps(v2, r), _mm_mul_ps(c[3], u1_m_s1));
+            (s1, s2) = (_mm_add_ps(s1, y1), _mm_add_ps(s2, y2));
+            v2
+        }};
+    }
 
     if k == 0.0 {
-        let tc = _mm_set1_ps(tc64 as f32);
         for frame in io.iter_mut() {
             let x = unsafe { load_stereo_ps(*frame) };
-            let (in1, in2) = (_mm_mul_ps(vm_lo, x), _mm_mul_ps(vm_hi, x));
+            let (in1, in2) = (_mm_mul_ps(c[0], x), _mm_mul_ps(c[1], x));
             let (u1, u2) = (
                 _mm_mul_ps(half, _mm_add_ps(p1, in1)),
                 _mm_mul_ps(half, _mm_add_ps(p2, in2)),
             );
-            let ny1 = _mm_mul_ps(tc, _mm_sub_ps(u1, s1));
+            let ny1 = _mm_mul_ps(c[3], _mm_sub_ps(u1, s1));
             let ny2 = _mm_mul_ps(
-                tc,
+                c[3],
                 _mm_sub_ps(_mm_sub_ps(_mm_fmadd_ps(half, ny1, s1), u2), s2),
             );
-            let mut out = _mm_add_ps(u2, _mm_fmadd_ps(half, ny2, s2));
-            s1 = _mm_add_ps(s1, ny1);
-            s2 = _mm_add_ps(s2, ny2);
-            let ny1 = _mm_mul_ps(tc, _mm_sub_ps(in1, s1));
-            let ny2 = _mm_mul_ps(
-                tc,
-                _mm_sub_ps(_mm_sub_ps(_mm_fmadd_ps(half, ny1, s1), in2), s2),
+            let o1 = _mm_add_ps(u2, _mm_fmadd_ps(half, ny2, s2));
+            (s1, s2) = (_mm_add_ps(s1, ny1), _mm_add_ps(s2, ny2));
+            y1 = _mm_mul_ps(c[3], _mm_sub_ps(in1, s1));
+            y2 = _mm_mul_ps(
+                c[3],
+                _mm_sub_ps(_mm_sub_ps(_mm_fmadd_ps(half, y1, s1), in2), s2),
             );
-            out = _mm_add_ps(out, _mm_add_ps(in2, _mm_fmadd_ps(half, ny2, s2)));
-            s1 = _mm_add_ps(s1, ny1);
-            s2 = _mm_add_ps(s2, ny2);
-            (y1, y2, p1, p2) = (ny1, ny2, in1, in2);
-            *frame = unsafe { store_stereo_ps(_mm_mul_ps(out, vinv_2g)) };
+            let o2 = _mm_add_ps(in2, _mm_fmadd_ps(half, y2, s2));
+            (s1, s2, p1, p2) = (_mm_add_ps(s1, y1), _mm_add_ps(s2, y2), in1, in2);
+            *frame = unsafe { store_stereo_ps(_mm_mul_ps(_mm_add_ps(o1, o2), c[2])) };
         }
     } else {
-        // Normalized 1D Newton in `v2 = base2 + 0.5*y2`, dividing by `2*c`:
-        //   `G(v2)  = (c_lin - b_nl3 / q1) * v2 - r = 0`, `q1 = (bk^2/3)*v2^2 + 1`
-        //   `G'(v2) = d_const - d_quad9 * (1 - 4/q1)^2`
-        // At the root, `nl(v2) = (v2 - r) / beta`, so `y1` needs no saved `nl`.
-        let htc64 = 0.5 * tc64;
-        let alpha64 = t * (1.0 - htc64);
-        let beta64 = alpha64 / (2.0 * c64);
-        let vtc = _mm_set1_ps(tc64 as f32);
-        let vhtc = _mm_set1_ps(htc64 as f32);
-        let vtc_inv_b = _mm_set1_ps((tc64 / beta64.max(1e-12)) as f32);
-        let vbk2_div3 = _mm_set1_ps((b * k * b * k / 3.0) as f32);
-        let vb_nl3 = _mm_set1_ps((beta64 * 8.0 * a * b * k / 9.0) as f32);
-        let vc_lin = _mm_set1_ps((1.0 - beta64 * k * (1.0 + a * b / 9.0)) as f32);
-        let vd_const = _mm_set1_ps((1.0 - beta64 * k) as f32);
-        let vd_quad9 = _mm_set1_ps((beta64 * k * a * b / 9.0) as f32);
-        let v1 = _mm_set1_ps(1.0);
-        let v4 = _mm_set1_ps(4.0);
-        let sign_mask = _mm_set1_ps(-0.0);
-        let eps1 = _mm_set1_ps(4e-3);
-        let eps2 = _mm_set1_ps(2.5e-4);
-
-        macro_rules! newton_step {
-            ($v2:expr, $r:expr) => {{
-                let inv_q1 = _mm_rcp_ps(_mm_fmadd_ps(vbk2_div3, _mm_mul_ps($v2, $v2), v1));
-                let g = _mm_fmsub_ps(_mm_fnmadd_ps(vb_nl3, inv_q1, vc_lin), $v2, $r);
-                let tl3 = _mm_fnmadd_ps(v4, inv_q1, v1);
-                let df = _mm_fnmadd_ps(vd_quad9, _mm_mul_ps(tl3, tl3), vd_const);
-                let dv = _mm_mul_ps(g, _mm_rcp_ps(df));
-                $v2 = _mm_sub_ps($v2, dv);
-                dv
-            }};
-        }
-
-        macro_rules! solve_substep {
-            ($u1:expr, $base2:expr) => {{
-                let u1_m_s1 = _mm_sub_ps($u1, s1);
-                let r = _mm_fmadd_ps(
-                    vhtc,
-                    _mm_fmadd_ps(vhtc, u1_m_s1, _mm_sub_ps(s1, $base2)),
-                    $base2,
-                );
-                let mut v2 = _mm_fmadd_ps(half, y2, $base2);
-                let dv = newton_step!(v2, r);
-                if (_mm_movemask_ps(_mm_cmplt_ps(_mm_andnot_ps(sign_mask, dv), eps1)) & 0b11)
-                    != 0b11
-                {
-                    for _ in 0..8 {
-                        let ndv = newton_step!(v2, r);
-                        if (_mm_movemask_ps(_mm_cmplt_ps(_mm_andnot_ps(sign_mask, ndv), eps2))
-                            & 0b11)
-                            == 0b11
-                        {
-                            break;
-                        }
-                    }
-                }
-                let dy = _mm_sub_ps(v2, $base2);
-                y2 = _mm_add_ps(dy, dy);
-                y1 = _mm_fnmadd_ps(vtc_inv_b, _mm_sub_ps(v2, r), _mm_mul_ps(vtc, u1_m_s1));
-                s1 = _mm_add_ps(s1, y1);
-                s2 = _mm_add_ps(s2, y2);
-                v2
-            }};
-        }
-
-        if m_hi == 0.0 {
-            for frame in io.iter_mut() {
-                let in1 = _mm_mul_ps(vm_lo, unsafe { load_stereo_ps(*frame) });
-                let o1 = solve_substep!(_mm_mul_ps(half, _mm_add_ps(p1, in1)), s2);
-                let o2 = solve_substep!(in1, s2);
+        let is_lp = morph == 1.0;
+        for frame in io.iter_mut() {
+            let x = unsafe { load_stereo_ps(*frame) };
+            let in1 = _mm_mul_ps(c[0], x);
+            let (o1, o2) = if is_lp {
+                let o1 = solve2!(_mm_mul_ps(half, _mm_add_ps(p1, in1)), s2);
+                let o2 = solve2!(in1, s2);
                 p1 = in1;
-                *frame = unsafe { store_stereo_ps(_mm_mul_ps(_mm_add_ps(o1, o2), vinv_2g)) };
-            }
-            p2 = _mm_setzero_ps();
-        } else {
-            for frame in io.iter_mut() {
-                let x = unsafe { load_stereo_ps(*frame) };
-                let (in1, in2) = (_mm_mul_ps(vm_lo, x), _mm_mul_ps(vm_hi, x));
-                let u1 = _mm_mul_ps(half, _mm_add_ps(p1, in1));
-                let u2 = _mm_mul_ps(half, _mm_add_ps(p2, in2));
-                let o1 = solve_substep!(u1, _mm_add_ps(u2, s2));
-                let o2 = solve_substep!(in1, _mm_add_ps(in2, s2));
+                (o1, o2)
+            } else {
+                let in2 = _mm_mul_ps(c[1], x);
+                let o1 = solve2!(
+                    _mm_mul_ps(half, _mm_add_ps(p1, in1)),
+                    _mm_add_ps(_mm_mul_ps(half, _mm_add_ps(p2, in2)), s2)
+                );
+                let o2 = solve2!(in1, _mm_add_ps(in2, s2));
                 (p1, p2) = (in1, in2);
-                *frame = unsafe { store_stereo_ps(_mm_mul_ps(_mm_add_ps(o1, o2), vinv_2g)) };
-            }
+                (o1, o2)
+            };
+            *frame = unsafe { store_stereo_ps(_mm_mul_ps(_mm_add_ps(o1, o2), c[2])) };
+        }
+        if is_lp {
+            p2 = _mm_setzero_ps();
         }
     }
-    let (y1a, y2a, s1a, s2a, p1a, p2a) = unsafe {
-        (
-            store_stereo_ps(y1),
-            store_stereo_ps(y2),
-            store_stereo_ps(s1),
-            store_stereo_ps(s2),
-            store_stereo_ps(p1),
-            store_stereo_ps(p2),
-        )
+    let cols = [y1, y2, s1, s2, p1, p2].map(|r| unsafe { store_stereo_ps(r) });
+    *state = std::array::from_fn(|ch| std::array::from_fn(|idx| f64::from(cols[idx][ch])));
+}
+
+/// Per-voice parameters for 4-voice batched [`sallen_key_4voice_block`].
+#[derive(Clone, Copy, Debug)]
+pub struct SallenKeyVoiceParams {
+    pub morph: f64,
+    pub curve: [f64; 2],
+    pub t: f64,
+    pub k: f64,
+    pub gain: f64,
+}
+
+/// Runs 4 stereo Sallen-Key filters in lockstep using 8-wide AVX2+FMA (`__m256`).
+#[inline]
+pub fn sallen_key_4voice_block(
+    io: [&mut [[f32; 2]]; 4],
+    states: [&mut [[f64; 6]; 2]; 4],
+    params: [SallenKeyVoiceParams; 4],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if detect_tier() >= 2 {
+        // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
+        unsafe { sallen_key_4voice_block_avx2(io, states, params) };
+        return;
+    }
+    for ((buf, st), p) in io.into_iter().zip(states).zip(params) {
+        sallen_key_block_scalar(buf, st, p.morph, p.curve, p.t, p.k, p.gain.max(1e-6));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn sallen_key_4voice_block_avx2(
+    mut io: [&mut [[f32; 2]]; 4],
+    states: [&mut [[f64; 6]; 2]; 4],
+    params: [SallenKeyVoiceParams; 4],
+) {
+    use std::arch::x86_64::*;
+
+    let n = io.iter().map(|b| b.len()).min().unwrap_or(0);
+    let [b0, b1, b2, b3] = &mut io;
+    let (Some(io0), Some(io1), Some(io2), Some(io3)) = (
+        b0.get_mut(..n),
+        b1.get_mut(..n),
+        b2.get_mut(..n),
+        b3.get_mut(..n),
+    ) else {
+        return;
     };
-    *state = [
-        [
-            f64::from(y1a[0]),
-            f64::from(y2a[0]),
-            f64::from(s1a[0]),
-            f64::from(s2a[0]),
-            f64::from(p1a[0]),
-            f64::from(p2a[0]),
-        ],
-        [
-            f64::from(y1a[1]),
-            f64::from(y2a[1]),
-            f64::from(s1a[1]),
-            f64::from(s2a[1]),
-            f64::from(p1a[1]),
-            f64::from(p2a[1]),
-        ],
-    ];
+    if n == 0 {
+        return;
+    }
+    let c4 = params.map(sallen_key_coeffs);
+    let all_lp = c4.iter().all(|c| c[1] == 0.0);
+    let c: [__m256; 11] = std::array::from_fn(|k| unsafe {
+        std::mem::transmute(std::array::from_fn::<f32, 8, _>(|lane| c4[lane / 2][k]))
+    });
+    let [mut y1, mut y2, mut s1, mut s2, mut p1, mut p2]: [__m256; 6] =
+        std::array::from_fn(|idx| unsafe {
+            std::mem::transmute(std::array::from_fn::<f32, 8, _>(|lane| {
+                states[lane / 2][lane & 1][idx] as f32
+            }))
+        });
+    let (half, v1, v2c, v4) = (
+        _mm256_set1_ps(0.5),
+        _mm256_set1_ps(1.0),
+        _mm256_set1_ps(2.0),
+        _mm256_set1_ps(4.0),
+    );
+    let (sign_mask, eps1, eps2) = (
+        _mm256_set1_ps(-0.0),
+        _mm256_set1_ps(2e-3),
+        _mm256_set1_ps(1e-4),
+    );
+    let all_linear = params.iter().all(|p| p.k == 0.0);
+
+    macro_rules! solve8 {
+        ($u1:expr, $base2:expr) => {{
+            let u1_m_s1 = _mm256_sub_ps($u1, s1);
+            let r = _mm256_fmadd_ps(
+                c[4],
+                _mm256_fmadd_ps(c[4], u1_m_s1, _mm256_sub_ps(s1, $base2)),
+                $base2,
+            );
+            let mut v2 = _mm256_fmadd_ps(half, y2, $base2);
+            for iter in 0..9 {
+                let q1 = _mm256_fmadd_ps(c[6], _mm256_mul_ps(v2, v2), v1);
+                let r0 = _mm256_rcp_ps(q1);
+                let inv_q1 = _mm256_mul_ps(r0, _mm256_fnmadd_ps(q1, r0, v2c));
+                let g = _mm256_fmsub_ps(_mm256_fnmadd_ps(c[7], inv_q1, c[8]), v2, r);
+                let tl3 = _mm256_fnmadd_ps(v4, inv_q1, v1);
+                let df = _mm256_fnmadd_ps(c[10], _mm256_mul_ps(tl3, tl3), c[9]);
+                let dv = _mm256_mul_ps(g, _mm256_rcp_ps(df));
+                v2 = _mm256_sub_ps(v2, dv);
+                let tol = if iter == 0 { eps1 } else { eps2 };
+                if _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(
+                    _mm256_andnot_ps(sign_mask, dv),
+                    tol,
+                )) == 0xFF
+                {
+                    break;
+                }
+            }
+            let dy = _mm256_sub_ps(v2, $base2);
+            y2 = _mm256_add_ps(dy, dy);
+            y1 = _mm256_fnmadd_ps(c[5], _mm256_sub_ps(v2, r), _mm256_mul_ps(c[3], u1_m_s1));
+            (s1, s2) = (_mm256_add_ps(s1, y1), _mm256_add_ps(s2, y2));
+            v2
+        }};
+    }
+
+    if all_linear {
+        for (((f0, f1), f2), f3) in io0.iter_mut().zip(io1).zip(io2).zip(io3) {
+            let x: __m256 = unsafe {
+                std::mem::transmute([f0[0], f0[1], f1[0], f1[1], f2[0], f2[1], f3[0], f3[1]])
+            };
+            let (in1, in2) = (_mm256_mul_ps(c[0], x), _mm256_mul_ps(c[1], x));
+            let (u1, u2) = (
+                _mm256_mul_ps(half, _mm256_add_ps(p1, in1)),
+                _mm256_mul_ps(half, _mm256_add_ps(p2, in2)),
+            );
+            let ny1 = _mm256_mul_ps(c[3], _mm256_sub_ps(u1, s1));
+            let ny2 = _mm256_mul_ps(
+                c[3],
+                _mm256_sub_ps(_mm256_sub_ps(_mm256_fmadd_ps(half, ny1, s1), u2), s2),
+            );
+            let o1 = _mm256_add_ps(u2, _mm256_fmadd_ps(half, ny2, s2));
+            (s1, s2) = (_mm256_add_ps(s1, ny1), _mm256_add_ps(s2, ny2));
+            y1 = _mm256_mul_ps(c[3], _mm256_sub_ps(in1, s1));
+            y2 = _mm256_mul_ps(
+                c[3],
+                _mm256_sub_ps(_mm256_sub_ps(_mm256_fmadd_ps(half, y1, s1), in2), s2),
+            );
+            let o2 = _mm256_add_ps(in2, _mm256_fmadd_ps(half, y2, s2));
+            (s1, s2, p1, p2) = (_mm256_add_ps(s1, y1), _mm256_add_ps(s2, y2), in1, in2);
+            let o: [f32; 8] =
+                unsafe { std::mem::transmute(_mm256_mul_ps(_mm256_add_ps(o1, o2), c[2])) };
+            (*f0, *f1, *f2, *f3) = ([o[0], o[1]], [o[2], o[3]], [o[4], o[5]], [o[6], o[7]]);
+        }
+    } else {
+        for (((f0, f1), f2), f3) in io0.iter_mut().zip(io1).zip(io2).zip(io3) {
+            let x: __m256 = unsafe {
+                std::mem::transmute([f0[0], f0[1], f1[0], f1[1], f2[0], f2[1], f3[0], f3[1]])
+            };
+            let in1 = _mm256_mul_ps(c[0], x);
+            let (o1, o2) = if all_lp {
+                let o1 = solve8!(_mm256_mul_ps(half, _mm256_add_ps(p1, in1)), s2);
+                let o2 = solve8!(in1, s2);
+                p1 = in1;
+                (o1, o2)
+            } else {
+                let in2 = _mm256_mul_ps(c[1], x);
+                let o1 = solve8!(
+                    _mm256_mul_ps(half, _mm256_add_ps(p1, in1)),
+                    _mm256_add_ps(_mm256_mul_ps(half, _mm256_add_ps(p2, in2)), s2)
+                );
+                let o2 = solve8!(in1, _mm256_add_ps(in2, s2));
+                (p1, p2) = (in1, in2);
+                (o1, o2)
+            };
+            let o: [f32; 8] =
+                unsafe { std::mem::transmute(_mm256_mul_ps(_mm256_add_ps(o1, o2), c[2])) };
+            (*f0, *f1, *f2, *f3) = ([o[0], o[1]], [o[2], o[3]], [o[4], o[5]], [o[6], o[7]]);
+        }
+        if all_lp {
+            p2 = _mm256_setzero_ps();
+        }
+    }
+    let regs: [[f32; 8]; 6] = [y1, y2, s1, s2, p1, p2].map(|r| unsafe { std::mem::transmute(r) });
+    for v in 0..4 {
+        *states[v] =
+            std::array::from_fn(|ch| std::array::from_fn(|i| f64::from(regs[i][v * 2 + ch])));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -246,151 +391,71 @@ fn sallen_key_block_scalar(
     k: f64,
     gain: f64,
 ) {
-    let m_lo = morph * gain;
-    let m_hi = (morph - 1.0) * gain;
-    let inv_2gain = 0.5 / gain;
-    let c = 1.0 + 0.5 * t;
-    let [
-        [mut ly1, mut ly2, mut ls1, mut ls2, mut lp1, mut lp2],
-        [mut ry1, mut ry2, mut rs1, mut rs2, mut rp1, mut rp2],
-    ] = *state;
-
+    let (m_lo, m_hi, inv_2gain, c) = (
+        morph * gain,
+        (morph - 1.0) * gain,
+        0.5 / gain,
+        1.0 + 0.5 * t,
+    );
     if k == 0.0 {
         let tc = t / c;
         for frame in io {
-            let (xl, xr) = (f64::from(frame[0]), f64::from(frame[1]));
-            let (in1_l, in2_l) = (m_lo.algebraic_mul(xl), m_hi.algebraic_mul(xl));
-            let (in1_r, in2_r) = (m_lo.algebraic_mul(xr), m_hi.algebraic_mul(xr));
-            let (u1_l, u2_l) = (0.5 * (lp1 + in1_l), 0.5 * (lp2 + in2_l));
-            let (u1_r, u2_r) = (0.5 * (rp1 + in1_r), 0.5 * (rp2 + in2_r));
-            let (ny1_l, ny1_r) = (tc.algebraic_mul(u1_l - ls1), tc.algebraic_mul(u1_r - rs1));
-            let v1_l = 0.5f64.algebraic_mul(ny1_l).algebraic_add(ls1);
-            let v1_r = 0.5f64.algebraic_mul(ny1_r).algebraic_add(rs1);
-            let ny2_l = tc.algebraic_mul(v1_l - u2_l - ls2);
-            let ny2_r = tc.algebraic_mul(v1_r - u2_r - rs2);
-            let mut out_l = u2_l + 0.5f64.algebraic_mul(ny2_l).algebraic_add(ls2);
-            let mut out_r = u2_r + 0.5f64.algebraic_mul(ny2_r).algebraic_add(rs2);
-            ls1 += ny1_l;
-            ls2 += ny2_l;
-            rs1 += ny1_r;
-            rs2 += ny2_r;
-            let (ny1_l, ny1_r) = (tc.algebraic_mul(in1_l - ls1), tc.algebraic_mul(in1_r - rs1));
-            let v1_l = 0.5f64.algebraic_mul(ny1_l).algebraic_add(ls1);
-            let v1_r = 0.5f64.algebraic_mul(ny1_r).algebraic_add(rs1);
-            let ny2_l = tc.algebraic_mul(v1_l - in2_l - ls2);
-            let ny2_r = tc.algebraic_mul(v1_r - in2_r - rs2);
-            out_l += in2_l + 0.5f64.algebraic_mul(ny2_l).algebraic_add(ls2);
-            out_r += in2_r + 0.5f64.algebraic_mul(ny2_r).algebraic_add(rs2);
-            ls1 += ny1_l;
-            ls2 += ny2_l;
-            rs1 += ny1_r;
-            rs2 += ny2_r;
-            (ly1, ly2, lp1, lp2) = (ny1_l, ny2_l, in1_l, in2_l);
-            (ry1, ry2, rp1, rp2) = (ny1_r, ny2_r, in1_r, in2_r);
-            frame[0] = (out_l * inv_2gain) as f32;
-            frame[1] = (out_r * inv_2gain) as f32;
+            for ch in 0..2 {
+                let x = f64::from(frame[ch]);
+                let (in1, in2) = (m_lo * x, m_hi * x);
+                let [_, _, ref mut s1, ref mut s2, ref mut p1, ref mut p2] = state[ch];
+                let (u1, u2) = (0.5 * (*p1 + in1), 0.5 * (*p2 + in2));
+                let ny1a = tc * (u1 - *s1);
+                let ny2a = tc * (0.5 * ny1a + *s1 - u2 - *s2);
+                let out1 = u2 + 0.5 * ny2a + *s2;
+                (*s1, *s2) = (*s1 + ny1a, *s2 + ny2a);
+                let ny1b = tc * (in1 - *s1);
+                let ny2b = tc * (0.5 * ny1b + *s1 - in2 - *s2);
+                let out2 = in2 + 0.5 * ny2b + *s2;
+                (*s1, *s2, *p1, *p2) = (*s1 + ny1b, *s2 + ny2b, in1, in2);
+                (state[ch][0], state[ch][1]) = (ny1b, ny2b);
+                frame[ch] = ((out1 + out2) * inv_2gain) as f32;
+            }
         }
-        *state = [
-            [ly1, ly2, ls1, ls2, lp1, lp2],
-            [ry1, ry2, rs1, rs2, rp1, rp2],
-        ];
         return;
     }
-
-    let bk = b * k;
-    let a_div_3 = a * (1.0 / 3.0);
-    let t_half_k = t * 0.5 * k;
+    let (bk, a_div_3, t_half_k, c2, ht) = (b * k, a / 3.0, t * 0.5 * k, c * c, 0.5 * t);
     let t_half_k_ab = t_half_k * a * b;
-    let c2 = c * c;
-    let ht = 0.5 * t;
-    let mut y1 = [ly1, ry1];
-    let mut y2 = [ly2, ry2];
-    let mut s1 = [ls1, rs1];
-    let mut s2 = [ls2, rs2];
-    let solve = |u1: [f64; 2],
-                 u2: [f64; 2],
-                 y1: &mut [f64; 2],
-                 y2: &mut [f64; 2],
-                 s1: &mut [f64; 2],
-                 s2: &mut [f64; 2]|
-     -> [f64; 2] {
-        let base2 = [u2[0] + s2[0], u2[1] + s2[1]];
-        let u1_m_s1 = [u1[0] - s1[0], u1[1] - s1[1]];
-        let s1_m_b2 = [s1[0] - base2[0], s1[1] - base2[1]];
+    let solve = |st: &mut [f64; 6], u1: f64, u2: f64| -> f64 {
+        let (base2, u1_m_s1) = (u2 + st[3], u1 - st[2]);
+        let s1_m_b2 = st[2] - base2;
         for _ in 0..20 {
-            let mut max_err = 0.0f64;
-            for ch in 0..2 {
-                let sum2 = 0.5f64.algebraic_mul(y2[ch]).algebraic_add(base2[ch]);
-                let u = bk.algebraic_mul(sum2);
-                let u2v = u.algebraic_mul(u);
-                let inv_p = 1.0 / 3.0f64.algebraic_mul(u2v).algebraic_add(9.0);
-                let sh = a_div_3
-                    .algebraic_mul(u)
-                    .algebraic_mul(u2v + 27.0)
-                    .algebraic_mul(inv_p);
-                let tl = (u2v - 9.0).algebraic_mul(inv_p);
-                let nl = k.algebraic_mul(sum2).algebraic_add(sh);
-                let j12 = t_half_k_ab
-                    .algebraic_mul(tl.algebraic_mul(tl))
-                    .algebraic_add(t_half_k);
-                let f1 = c
-                    .algebraic_mul(y1[ch])
-                    .algebraic_add(t.algebraic_mul(nl - u1_m_s1[ch]));
-                let f2 = c.algebraic_mul(y2[ch])
-                    - t.algebraic_mul(
-                        nl.algebraic_add(0.5f64.algebraic_mul(y1[ch]).algebraic_add(s1_m_b2[ch])),
-                    );
-                let inv_det = 1.0 / (c2 - j12);
-                let d1 = (f1.algebraic_mul(c - j12) - f2.algebraic_mul(j12)).algebraic_mul(inv_det);
-                let d2 = f2
-                    .algebraic_mul(c)
-                    .algebraic_add(f1.algebraic_mul(ht))
-                    .algebraic_mul(inv_det);
-                y1[ch] -= d1;
-                y2[ch] -= d2;
-                max_err = max_err.max(d1.abs().max(d2.abs()));
-            }
-            if max_err < 1e-6 {
+            let sum2 = 0.5 * st[1] + base2;
+            let u = bk * sum2;
+            let u2v = u * u;
+            let inv_p = 1.0 / (3.0 * u2v + 9.0);
+            let nl = k * sum2 + a_div_3 * u * (u2v + 27.0) * inv_p;
+            let tl = (u2v - 9.0) * inv_p;
+            let j12 = t_half_k_ab * tl * tl + t_half_k;
+            let f1 = c * st[0] + t * (nl - u1_m_s1);
+            let f2 = c * st[1] - t * (nl + 0.5 * st[0] + s1_m_b2);
+            let inv_det = 1.0 / (c2 - j12);
+            let d1 = (f1 * (c - j12) - f2 * j12) * inv_det;
+            let d2 = (f2 * c + f1 * ht) * inv_det;
+            (st[0], st[1]) = (st[0] - d1, st[1] - d2);
+            if d1.abs().max(d2.abs()) < 1e-6 {
                 break;
             }
         }
-        s1[0] += y1[0];
-        s1[1] += y1[1];
-        s2[0] += y2[0];
-        s2[1] += y2[1];
-        [
-            0.5f64.algebraic_mul(y2[0]).algebraic_add(base2[0]),
-            0.5f64.algebraic_mul(y2[1]).algebraic_add(base2[1]),
-        ]
+        (st[2], st[3]) = (st[2] + st[0], st[3] + st[1]);
+        0.5 * st[1] + base2
     };
     for frame in io {
-        let (xl, xr) = (f64::from(frame[0]), f64::from(frame[1]));
-        let (in1_l, in2_l) = (m_lo.algebraic_mul(xl), m_hi.algebraic_mul(xl));
-        let (in1_r, in2_r) = (m_lo.algebraic_mul(xr), m_hi.algebraic_mul(xr));
-        let o1 = solve(
-            [0.5 * (lp1 + in1_l), 0.5 * (rp1 + in1_r)],
-            [0.5 * (lp2 + in2_l), 0.5 * (rp2 + in2_r)],
-            &mut y1,
-            &mut y2,
-            &mut s1,
-            &mut s2,
-        );
-        let o2 = solve(
-            [in1_l, in1_r],
-            [in2_l, in2_r],
-            &mut y1,
-            &mut y2,
-            &mut s1,
-            &mut s2,
-        );
-        (lp1, lp2, rp1, rp2) = (in1_l, in2_l, in1_r, in2_r);
-        frame[0] = ((o1[0] + o2[0]) * inv_2gain) as f32;
-        frame[1] = ((o1[1] + o2[1]) * inv_2gain) as f32;
+        for ch in 0..2 {
+            let x = f64::from(frame[ch]);
+            let (in1, in2) = (m_lo * x, m_hi * x);
+            let (u1, u2) = (0.5 * (state[ch][4] + in1), 0.5 * (state[ch][5] + in2));
+            let o1 = solve(&mut state[ch], u1, u2);
+            let o2 = solve(&mut state[ch], in1, in2);
+            (state[ch][4], state[ch][5]) = (in1, in2);
+            frame[ch] = ((o1 + o2) * inv_2gain) as f32;
+        }
     }
-    *state = [
-        [y1[0], y2[0], s1[0], s2[0], lp1, lp2],
-        [y1[1], y2[1], s1[1], s2[1], rp1, rp2],
-    ];
 }
 
 // ---------------------------------------------------------------------------
@@ -456,37 +521,26 @@ fn huovilainen_block_avx2(
     let v_8thirds = _mm_set1_ps(8.0 / 3.0);
     let vw4 = _mm_set1_ps(w[4]);
 
-    let [sl, sr] = *state;
-    let mut s0 = unsafe { load_stereo_ps([sl[0] as f32, sr[0] as f32]) };
-    let mut s1 = unsafe { load_stereo_ps([sl[1] as f32, sr[1] as f32]) };
-    let mut s2 = unsafe { load_stereo_ps([sl[2] as f32, sr[2] as f32]) };
-    let mut s3 = unsafe { load_stereo_ps([sl[3] as f32, sr[3] as f32]) };
-    let mut s4 = unsafe { load_stereo_ps([sl[4] as f32, sr[4] as f32]) };
+    let [mut s0, mut s1, mut s2, mut s3, mut s4] = std::array::from_fn(|i| unsafe {
+        load_stereo_ps([state[0][i] as f32, state[1][i] as f32])
+    });
 
     macro_rules! run_steps {
         ($lp4:expr) => {{
             let mut step = |frame: [f32; 2]| -> [f32; 2] {
                 let x = unsafe { load_stereo_ps(frame) };
                 let u = _mm_fmsub_ps(vlift, x, _mm_mul_ps(vk, s4));
-                let u2 = _mm_mul_ps(u, u);
-                // `(u²+27)/(9u²+27) = 1/9 + (8/3)/(u²+3)` saves 2 serial ops per oversampled sample.
-                let inv_q = _mm_rcp_ps(_mm_add_ps(u2, v3));
+                let inv_q = _mm_rcp_ps(_mm_add_ps(_mm_mul_ps(u, u), v3));
                 let t = _mm_mul_ps(u, _mm_fmadd_ps(v_8thirds, inv_q, v_ninth));
-
                 let y0 = _mm_fmadd_ps(t, vg1, s0);
                 s0 = _mm_fmadd_ps(vh, y0, _mm_mul_ps(t, vg2));
-
                 let y1 = _mm_fmadd_ps(y0, vg1, s1);
                 s1 = _mm_fmadd_ps(vh, y1, _mm_mul_ps(y0, vg2));
-
                 let y2 = _mm_fmadd_ps(y1, vg1, s2);
                 s2 = _mm_fmadd_ps(vh, y2, _mm_mul_ps(y1, vg2));
-
                 let y3 = _mm_fmadd_ps(y2, vg1, s3);
                 s3 = _mm_fmadd_ps(vh, y3, _mm_mul_ps(y2, vg2));
-
                 s4 = y3;
-
                 let out = if $lp4 {
                     _mm_mul_ps(vw4, y3)
                 } else {
@@ -523,27 +577,8 @@ fn huovilainen_block_avx2(
         run_steps!(false);
     }
 
-    let a0 = unsafe { store_stereo_ps(s0) };
-    let a1 = unsafe { store_stereo_ps(s1) };
-    let a2 = unsafe { store_stereo_ps(s2) };
-    let a3 = unsafe { store_stereo_ps(s3) };
-    let a4 = unsafe { store_stereo_ps(s4) };
-    *state = [
-        [
-            f64::from(a0[0]),
-            f64::from(a1[0]),
-            f64::from(a2[0]),
-            f64::from(a3[0]),
-            f64::from(a4[0]),
-        ],
-        [
-            f64::from(a0[1]),
-            f64::from(a1[1]),
-            f64::from(a2[1]),
-            f64::from(a3[1]),
-            f64::from(a4[1]),
-        ],
-    ];
+    let a = [s0, s1, s2, s3, s4].map(|v| unsafe { store_stereo_ps(v) });
+    *state = std::array::from_fn(|ch| std::array::from_fn(|i| f64::from(a[i][ch])));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -557,56 +592,34 @@ fn huovilainen_block_scalar(
     weights: [f64; 5],
     gain: f64,
 ) {
-    let (g1, g2, h) = (g / 1.3, 0.3 * g / 1.3, 1.0 - g);
-    let k = 4.0 * feedback;
+    let (g1, g2, h, k) = (g / 1.3, 0.3 * g / 1.3, 1.0 - g, 4.0 * feedback);
     let lift_in = (1.0 + k * fat) * gain;
     let makeup = 1.0 / huovilainen_saturate_scalar(gain).max(1e-9);
-    let [w0, w1, w2, w3, w4] = weights.map(|w| w * makeup);
-    let [mut s_l, mut s_r] = *state;
+    let w = weights.map(|v| v * makeup);
+    let mut st = *state;
     let mut run = |frame: [f32; 2]| {
-        let tl = huovilainen_saturate_scalar(
-            lift_in.algebraic_mul(f64::from(frame[0])) - k.algebraic_mul(s_l[4]),
-        );
-        let tr = huovilainen_saturate_scalar(
-            lift_in.algebraic_mul(f64::from(frame[1])) - k.algebraic_mul(s_r[4]),
-        );
-        let yl0 = tl.algebraic_mul(g1).algebraic_add(s_l[0]);
-        let yr0 = tr.algebraic_mul(g1).algebraic_add(s_r[0]);
-        s_l[0] = h.algebraic_mul(yl0).algebraic_add(tl.algebraic_mul(g2));
-        s_r[0] = h.algebraic_mul(yr0).algebraic_add(tr.algebraic_mul(g2));
-        let yl1 = yl0.algebraic_mul(g1).algebraic_add(s_l[1]);
-        let yr1 = yr0.algebraic_mul(g1).algebraic_add(s_r[1]);
-        s_l[1] = h.algebraic_mul(yl1).algebraic_add(yl0.algebraic_mul(g2));
-        s_r[1] = h.algebraic_mul(yr1).algebraic_add(yr0.algebraic_mul(g2));
-        let yl2 = yl1.algebraic_mul(g1).algebraic_add(s_l[2]);
-        let yr2 = yr1.algebraic_mul(g1).algebraic_add(s_r[2]);
-        s_l[2] = h.algebraic_mul(yl2).algebraic_add(yl1.algebraic_mul(g2));
-        s_r[2] = h.algebraic_mul(yr2).algebraic_add(yr1.algebraic_mul(g2));
-        let yl3 = yl2.algebraic_mul(g1).algebraic_add(s_l[3]);
-        let yr3 = yr2.algebraic_mul(g1).algebraic_add(s_r[3]);
-        s_l[3] = h.algebraic_mul(yl3).algebraic_add(yl2.algebraic_mul(g2));
-        s_r[3] = h.algebraic_mul(yr3).algebraic_add(yr2.algebraic_mul(g2));
-        s_l[4] = yl3;
-        s_r[4] = yr3;
-        let ml = w0
-            .algebraic_mul(tl)
-            .algebraic_add(w1.algebraic_mul(yl0))
-            .algebraic_add(w2.algebraic_mul(yl1))
-            .algebraic_add(w3.algebraic_mul(yl2))
-            .algebraic_add(w4.algebraic_mul(yl3));
-        let mr = w0
-            .algebraic_mul(tr)
-            .algebraic_add(w1.algebraic_mul(yr0))
-            .algebraic_add(w2.algebraic_mul(yr1))
-            .algebraic_add(w3.algebraic_mul(yr2))
-            .algebraic_add(w4.algebraic_mul(yr3));
-        [ml as f32, mr as f32]
+        std::array::from_fn(|ch| {
+            let s = &mut st[ch];
+            let t = huovilainen_saturate_scalar(
+                lift_in.algebraic_mul(f64::from(frame[ch])) - k.algebraic_mul(s[4]),
+            );
+            let mut y = t;
+            let mut acc = w[0].algebraic_mul(t);
+            for i in 0..4 {
+                let prev = y;
+                y = prev.algebraic_mul(g1).algebraic_add(s[i]);
+                s[i] = h.algebraic_mul(y).algebraic_add(prev.algebraic_mul(g2));
+                acc = acc.algebraic_add(w[i + 1].algebraic_mul(y));
+            }
+            s[4] = y;
+            acc as f32
+        })
     };
     match halfband {
         Some(hb) => hb.process(io, &mut run),
         None => io.iter_mut().for_each(|frame| *frame = run(*frame)),
     }
-    *state = [s_l, s_r];
+    *state = st;
 }
 
 // ---------------------------------------------------------------------------
@@ -691,12 +704,9 @@ fn ladder_block_avx2(
     let sign_mask = _mm_set1_ps(-0.0);
     let vw4 = _mm_set1_ps(w[4]);
 
-    let [sl, sr] = *state;
-    let mut s0 = unsafe { load_stereo_ps([sl[0] as f32, sr[0] as f32]) };
-    let mut s1 = unsafe { load_stereo_ps([sl[1] as f32, sr[1] as f32]) };
-    let mut s2 = unsafe { load_stereo_ps([sl[2] as f32, sr[2] as f32]) };
-    let mut s3 = unsafe { load_stereo_ps([sl[3] as f32, sr[3] as f32]) };
-    let mut sc = unsafe { load_stereo_ps([sl[4] as f32, sr[4] as f32]) };
+    let [mut s0, mut s1, mut s2, mut s3, mut sc] = std::array::from_fn(|i| unsafe {
+        load_stereo_ps([state[0][i] as f32, state[1][i] as f32])
+    });
 
     macro_rules! run_loop {
         ($lp4:expr) => {
@@ -756,27 +766,8 @@ fn ladder_block_avx2(
         run_loop!(false);
     }
 
-    let a0 = unsafe { store_stereo_ps(s0) };
-    let a1 = unsafe { store_stereo_ps(s1) };
-    let a2 = unsafe { store_stereo_ps(s2) };
-    let a3 = unsafe { store_stereo_ps(s3) };
-    let ac = unsafe { store_stereo_ps(sc) };
-    *state = [
-        [
-            f64::from(a0[0]),
-            f64::from(a1[0]),
-            f64::from(a2[0]),
-            f64::from(a3[0]),
-            f64::from(ac[0]),
-        ],
-        [
-            f64::from(a0[1]),
-            f64::from(a1[1]),
-            f64::from(a2[1]),
-            f64::from(a3[1]),
-            f64::from(ac[1]),
-        ],
-    ];
+    let a = [s0, s1, s2, s3, sc].map(|v| unsafe { store_stereo_ps(v) });
+    *state = std::array::from_fn(|ch| std::array::from_fn(|i| f64::from(a[i][ch])));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -789,72 +780,40 @@ fn ladder_block_scalar(
     inv_1pgc: f64,
     gcm1: f64,
     gc_r2m1: f64,
-    [w0, w1, w2, w3, w4]: [f64; 5],
+    w: [f64; 5],
     gain: f64,
 ) {
     const INV_48: f64 = 1.0 / 48.0;
-    let clip = |v: f64| {
-        let vc = v.clamp(-24.0, 24.0);
-        vc.algebraic_mul(1.0 - vc.abs().algebraic_mul(INV_48))
-    };
-    let [
-        [mut l0, mut l1, mut l2, mut l3, mut lc],
-        [mut r0, mut r1, mut r2, mut r3, mut rc],
-    ] = *state;
+    let mut st = *state;
     for frame in io {
-        let held_l = a
-            .algebraic_mul(
-                a.algebraic_mul(a.algebraic_mul(l0).algebraic_add(l1))
-                    .algebraic_add(l2),
-            )
-            .algebraic_add(l3);
-        let held_r = a
-            .algebraic_mul(
-                a.algebraic_mul(a.algebraic_mul(r0).algebraic_add(r1))
-                    .algebraic_add(r2),
-            )
-            .algebraic_add(r3);
-        let in_l = gain.algebraic_mul(f64::from(frame[0]));
-        let in_r = gain.algebraic_mul(f64::from(frame[1]));
-        let fb_l0 = k_in
-            .algebraic_mul(in_l)
-            .algebraic_add(k_held.algebraic_mul(held_l));
-        let fb_r0 = k_in
-            .algebraic_mul(in_r)
-            .algebraic_add(k_held.algebraic_mul(held_r));
-        let low_l = (fb_l0 - lc.algebraic_mul(gcm1)).algebraic_mul(inv_1pgc);
-        let low_r = (fb_r0 - rc.algebraic_mul(gcm1)).algebraic_mul(inv_1pgc);
-        let fb_l = (lc + low_l).algebraic_mul(gc_r2m1).algebraic_add(fb_l0);
-        let fb_r = (rc + low_r).algebraic_mul(gc_r2m1).algebraic_add(fb_r0);
-        lc = low_l;
-        rc = low_r;
-        let (vl, vr) = (clip(in_l - fb_l), clip(in_r - fb_r));
-        let (dl0, dr0) = (a.algebraic_mul(vl - l0), a.algebraic_mul(vr - r0));
-        let (pl0, pr0) = (dl0 + l0, dr0 + r0);
-        (l0, r0) = (pl0 + dl0, pr0 + dr0);
-        let (dl1, dr1) = (a.algebraic_mul(pl0 - l1), a.algebraic_mul(pr0 - r1));
-        let (pl1, pr1) = (dl1 + l1, dr1 + r1);
-        (l1, r1) = (pl1 + dl1, pr1 + dr1);
-        let (dl2, dr2) = (a.algebraic_mul(pl1 - l2), a.algebraic_mul(pr1 - r2));
-        let (pl2, pr2) = (dl2 + l2, dr2 + r2);
-        (l2, r2) = (pl2 + dl2, pr2 + dr2);
-        let (dl3, dr3) = (a.algebraic_mul(pl2 - l3), a.algebraic_mul(pr2 - r3));
-        let (pl3, pr3) = (dl3 + l3, dr3 + r3);
-        (l3, r3) = (pl3 + dl3, pr3 + dr3);
-        frame[0] = w0
-            .algebraic_mul(vl)
-            .algebraic_add(w1.algebraic_mul(pl0))
-            .algebraic_add(w2.algebraic_mul(pl1))
-            .algebraic_add(w3.algebraic_mul(pl2))
-            .algebraic_add(w4.algebraic_mul(pl3)) as f32;
-        frame[1] = w0
-            .algebraic_mul(vr)
-            .algebraic_add(w1.algebraic_mul(pr0))
-            .algebraic_add(w2.algebraic_mul(pr1))
-            .algebraic_add(w3.algebraic_mul(pr2))
-            .algebraic_add(w4.algebraic_mul(pr3)) as f32;
+        for ch in 0..2 {
+            let s = &mut st[ch];
+            let held = a
+                .algebraic_mul(
+                    a.algebraic_mul(a.algebraic_mul(s[0]).algebraic_add(s[1]))
+                        .algebraic_add(s[2]),
+                )
+                .algebraic_add(s[3]);
+            let inp = gain.algebraic_mul(f64::from(frame[ch]));
+            let fb0 = k_in
+                .algebraic_mul(inp)
+                .algebraic_add(k_held.algebraic_mul(held));
+            let low = (fb0 - s[4].algebraic_mul(gcm1)).algebraic_mul(inv_1pgc);
+            let fb = (s[4] + low).algebraic_mul(gc_r2m1).algebraic_add(fb0);
+            s[4] = low;
+            let vc = (inp - fb).clamp(-24.0, 24.0);
+            let mut p = vc.algebraic_mul(1.0 - vc.abs().algebraic_mul(INV_48));
+            let mut acc = w[0].algebraic_mul(p);
+            for i in 0..4 {
+                let d = a.algebraic_mul(p - s[i]);
+                p = d + s[i];
+                s[i] = p + d;
+                acc = acc.algebraic_add(w[i + 1].algebraic_mul(p));
+            }
+            frame[ch] = acc as f32;
+        }
     }
-    *state = [[l0, l1, l2, l3, lc], [r0, r1, r2, r3, rc]];
+    *state = st;
 }
 
 // ---------------------------------------------------------------------------
@@ -913,12 +872,10 @@ fn cascade_block_avx2(
     let knee_c = _mm_set1_ps(0.0075);
     let sign_mask = _mm_set1_ps(-0.0);
 
-    let mut b0 = unsafe { load_stereo_ps([sl[0][0], sr[0][0]]) };
-    let mut l0 = unsafe { load_stereo_ps([sl[0][1], sr[0][1]]) };
-    let mut b1 = unsafe { load_stereo_ps([sl[1][0], sr[1][0]]) };
-    let mut l1 = unsafe { load_stereo_ps([sl[1][1], sr[1][1]]) };
-    let mut b2 = unsafe { load_stereo_ps([sl[2][0], sr[2][0]]) };
-    let mut l2 = unsafe { load_stereo_ps([sl[2][1], sr[2][1]]) };
+    let [mut b0, mut b1, mut b2] =
+        std::array::from_fn(|i| unsafe { load_stereo_ps([sl[i][0], sr[i][0]]) });
+    let [mut l0, mut l1, mut l2] =
+        std::array::from_fn(|i| unsafe { load_stereo_ps([sl[i][1], sr[i][1]]) });
 
     macro_rules! stage_step {
         ($y:expr, $b:expr, $l:expr, $c:expr) => {{
@@ -969,14 +926,10 @@ fn cascade_block_avx2(
         (*gl, *gr) = (ga[0], ga[1]);
     }
 
-    let b0a = unsafe { store_stereo_ps(b0) };
-    let l0a = unsafe { store_stereo_ps(l0) };
-    let b1a = unsafe { store_stereo_ps(b1) };
-    let l1a = unsafe { store_stereo_ps(l1) };
-    let b2a = unsafe { store_stereo_ps(b2) };
-    let l2a = unsafe { store_stereo_ps(l2) };
-    *sl = [[b0a[0], l0a[0]], [b1a[0], l1a[0]], [b2a[0], l2a[0]]];
-    *sr = [[b0a[1], l0a[1]], [b1a[1], l1a[1]], [b2a[1], l2a[1]]];
+    for (i, (b, l)) in [b0, b1, b2].into_iter().zip([l0, l1, l2]).enumerate() {
+        let (ba, la) = unsafe { (store_stereo_ps(b), store_stereo_ps(l)) };
+        (sl[i], sr[i]) = ([ba[0], la[0]], [ba[1], la[1]]);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -986,7 +939,7 @@ fn cascade_block_scalar(
     sr: &mut [[f32; 2]; 3],
     gl: &mut f32,
     gr: &mut f32,
-    [c0, c1, c2]: [CascadeCoeffs; 3],
+    cs: [CascadeCoeffs; 3],
     gain: f32,
     glide: f32,
     settled: bool,
@@ -1008,39 +961,18 @@ fn cascade_block_scalar(
             .algebraic_add(l.algebraic_mul(w[0]));
         y.algebraic_add((mode - y).algebraic_mul(wet))
     }
-    if settled {
-        let (gl_v, gr_v) = (*gl, *gr);
-        for frame in io.iter_mut() {
-            let yl = step_stage(
-                step_stage(step_stage(frame[0], &mut sl[0], c0), &mut sl[1], c1),
-                &mut sl[2],
-                c2,
-            );
-            let yr = step_stage(
-                step_stage(step_stage(frame[1], &mut sr[0], c0), &mut sr[1], c1),
-                &mut sr[2],
-                c2,
-            );
-            frame[0] = gl_v * yl;
-            frame[1] = gr_v * yr;
+    for frame in io.iter_mut() {
+        let mut yl = frame[0];
+        let mut yr = frame[1];
+        for i in 0..3 {
+            yl = step_stage(yl, &mut sl[i], cs[i]);
+            yr = step_stage(yr, &mut sr[i], cs[i]);
         }
-    } else {
-        for frame in io.iter_mut() {
-            let yl = step_stage(
-                step_stage(step_stage(frame[0], &mut sl[0], c0), &mut sl[1], c1),
-                &mut sl[2],
-                c2,
-            );
-            let yr = step_stage(
-                step_stage(step_stage(frame[1], &mut sr[0], c0), &mut sr[1], c1),
-                &mut sr[2],
-                c2,
-            );
+        if !settled {
             *gl += (gain - *gl) * glide;
             *gr += (gain - *gr) * glide;
-            frame[0] = *gl * yl;
-            frame[1] = *gr * yr;
         }
+        *frame = [*gl * yl, *gr * yr];
     }
 }
 
@@ -1116,6 +1048,38 @@ pub fn rotary_settled_block(
     )
 }
 
+#[inline(always)]
+fn rotary_read_lin(buf: &[f32], w: usize, mask: usize, max_d: f32, d: f32) -> f32 {
+    let d = d.clamp(0.0, max_d);
+    let i = d as usize;
+    let a = buf
+        .get(w.wrapping_sub(1 + i) & mask)
+        .copied()
+        .unwrap_or(0.0);
+    let b = buf
+        .get(w.wrapping_sub(2 + i) & mask)
+        .copied()
+        .unwrap_or(0.0);
+    a.algebraic_add((b.algebraic_sub(a)).algebraic_mul(d - i as f32))
+}
+
+#[inline(always)]
+fn rotary_xover_lp(x: f32, st: &mut [f32; 4], xa1: f32, xa2: f32, xa3: f32) -> f32 {
+    let mut y = x;
+    for pair in st.as_chunks_mut::<2>().0 {
+        let v3 = y.algebraic_sub(pair[1]);
+        let v1 = xa1
+            .algebraic_mul(pair[0])
+            .algebraic_add(xa2.algebraic_mul(v3));
+        y = pair[1]
+            .algebraic_add(xa2.algebraic_mul(pair[0]))
+            .algebraic_add(xa3.algebraic_mul(v3));
+        pair[0] = v1.algebraic_add(v1).algebraic_sub(pair[0]);
+        pair[1] = y.algebraic_add(y).algebraic_sub(pair[1]);
+    }
+    y
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
@@ -1135,81 +1099,31 @@ fn rotary_settled_avx2(
 
     const CHUNK: usize = 64;
     let max_d = (mask.saturating_sub(1)) as f32;
-    let (hs_sin_d, hs_cos_d) = (std::f64::consts::TAU * p.h_step).sin_cos();
-    let (ds_sin_d, ds_cos_d) = (std::f64::consts::TAU * p.d_step).sin_cos();
-    let (hs_sin, hs_cos) = (hs_sin_d as f32, hs_cos_d as f32);
-    let (ds_sin, ds_cos) = (ds_sin_d as f32, ds_cos_d as f32);
-
-    let [mut a1_ic1, mut a1_ic2, mut b1_ic1, mut b1_ic2] = *xover_st;
-    let (xa1, xa2, xa3) = (p.xover_a1, p.xover_a2, p.xover_a3);
+    let ((hs_sin, hs_cos), (ds_sin, ds_cos)) = {
+        let (a, b) = (std::f64::consts::TAU * p.h_step).sin_cos();
+        let (c, d) = (std::f64::consts::TAU * p.d_step).sin_cos();
+        ((a as f32, b as f32), (c as f32, d as f32))
+    };
+    let mut xo = *xover_st;
     let mut hlp = unsafe { load_stereo_ps(*horn_lp_ref) };
-    let v_lp_base = _mm_set1_ps(0.61);
-    let v_lp_mod = _mm_set1_ps(0.36);
-    let v_h_base = _mm_set1_ps(p.h_am_base);
-    let v_h_mod = _mm_set1_ps(p.h_am_mod);
-    let v_d_base = _mm_set1_ps(p.d_am_base);
-    let v_d_mod = _mm_set1_ps(p.d_am_mod);
-    let v_mix = _mm_set1_ps(p.mix);
-    let full_wet = p.mix == 1.0;
-
-    let mut w = *delay_write;
-    let mut peak = 0.0f32;
-
-    // Power-of-two capacity check: guarantees `(idx & mask) < len` for all `idx`.
-    let len = mask + 1;
-    if horn_buf.len() < len || drum_buf.len() < len {
+    let (v_lp_base, v_lp_mod) = (_mm_set1_ps(0.61), _mm_set1_ps(0.36));
+    let (v_h_base, v_h_mod) = (_mm_set1_ps(p.h_am_base), _mm_set1_ps(p.h_am_mod));
+    let (v_d_base, v_d_mod) = (_mm_set1_ps(p.d_am_base), _mm_set1_ps(p.d_am_mod));
+    let (v_mix, full_wet) = (_mm_set1_ps(p.mix), p.mix == 1.0);
+    let (mut w, mut peak) = (*delay_write, 0.0f32);
+    if horn_buf.len() <= mask || drum_buf.len() <= mask {
         return 0.0;
     }
 
-    #[inline(always)]
-    fn read_lin(buf: &[f32], w: usize, mask: usize, max_d: f32, d: f32) -> f32 {
-        let d = d.max(0.0).min(max_d);
-        let i = d as usize;
-        let f = d - i as f32;
-        let a = buf
-            .get(w.wrapping_sub(1 + i) & mask)
-            .copied()
-            .unwrap_or(0.0);
-        let b = buf
-            .get(w.wrapping_sub(2 + i) & mask)
-            .copied()
-            .unwrap_or(0.0);
-        a.algebraic_add((b.algebraic_sub(a)).algebraic_mul(f))
-    }
-
-    let mut h_taps = [[0.0f32; 2]; CHUNK];
-    let mut d_taps = [[0.0f32; 2]; CHUNK];
-    let mut h_sins = [[0.0f32; 2]; CHUNK];
-    let mut d_sins = [[0.0f32; 2]; CHUNK];
+    let (mut h_taps, mut d_taps) = ([[0.0f32; 2]; CHUNK], [[0.0f32; 2]; CHUNK]);
+    let (mut h_sins, mut d_sins) = ([[0.0f32; 2]; CHUNK], [[0.0f32; 2]; CHUNK]);
 
     for chunk in io.chunks_mut(CHUNK) {
-        let n = chunk.len();
-        let w0 = w;
-
-        // Pass 1: Tight crossover SVF + ring writes (decoupled from Doppler reads).
+        let (n, w0) = (chunk.len(), w);
         for frame in chunk.iter() {
             let mono = 0.5f32.algebraic_mul(frame[0].algebraic_add(frame[1]));
             peak = peak.max(mono.abs());
-            let v3a = mono.algebraic_sub(a1_ic2);
-            let v1a = xa1
-                .algebraic_mul(a1_ic1)
-                .algebraic_add(xa2.algebraic_mul(v3a));
-            let lp1 = a1_ic2
-                .algebraic_add(xa2.algebraic_mul(a1_ic1))
-                .algebraic_add(xa3.algebraic_mul(v3a));
-            a1_ic1 = v1a.algebraic_add(v1a).algebraic_sub(a1_ic1);
-            a1_ic2 = lp1.algebraic_add(lp1).algebraic_sub(a1_ic2);
-
-            let v3b = lp1.algebraic_sub(b1_ic2);
-            let v1b = xa1
-                .algebraic_mul(b1_ic1)
-                .algebraic_add(xa2.algebraic_mul(v3b));
-            let low = b1_ic2
-                .algebraic_add(xa2.algebraic_mul(b1_ic1))
-                .algebraic_add(xa3.algebraic_mul(v3b));
-            b1_ic1 = v1b.algebraic_add(v1b).algebraic_sub(b1_ic1);
-            b1_ic2 = low.algebraic_add(low).algebraic_sub(b1_ic2);
-
+            let low = rotary_xover_lp(mono, &mut xo, p.xover_a1, p.xover_a2, p.xover_a3);
             if let Some(s) = horn_buf.get_mut(w) {
                 *s = mono.algebraic_sub(low);
             }
@@ -1219,11 +1133,10 @@ fn rotary_settled_avx2(
             w = w.wrapping_add(1) & mask;
         }
 
-        // Pass 2: Phasor + Doppler reads (independent across all 64 frames -> full OoO ILP).
         let (h0_s, h0_c) = (std::f64::consts::TAU * (*horn_phase + p.h_step)).sin_cos();
         let (d0_s, d0_c) = (std::f64::consts::TAU * (*drum_phase + p.d_step)).sin_cos();
-        let (mut hs, mut hc) = (h0_s as f32, h0_c as f32);
-        let (mut ds, mut dc) = (d0_s as f32, d0_c as f32);
+        let ((mut hs, mut hc), (mut ds, mut dc)) =
+            ((h0_s as f32, h0_c as f32), (d0_s as f32, d0_c as f32));
         let mut wr = w0;
         let (Some(ht_s), Some(dt_s), Some(hs_arr), Some(ds_arr)) = (
             h_taps.get_mut(..n),
@@ -1235,11 +1148,12 @@ fn rotary_settled_avx2(
         };
         for (((ht, dt), hso), dso) in ht_s
             .iter_mut()
-            .zip(dt_s.iter_mut())
-            .zip(hs_arr.iter_mut())
-            .zip(ds_arr.iter_mut())
+            .zip(&mut *dt_s)
+            .zip(&mut *hs_arr)
+            .zip(&mut *ds_arr)
         {
             wr = wr.wrapping_add(1) & mask;
+            let tap = |buf: &[f32], d| rotary_read_lin(buf, wr, mask, max_d, d);
             let (hc_c, hs_s) = (hc.algebraic_mul(p.st_cos), hs.algebraic_mul(p.st_sin));
             let (hs_c, hc_s) = (hs.algebraic_mul(p.st_cos), hc.algebraic_mul(p.st_sin));
             let (dc_c, ds_s) = (dc.algebraic_mul(p.st_cos), ds.algebraic_mul(p.st_sin));
@@ -1247,58 +1161,17 @@ fn rotary_settled_avx2(
             *hso = [hs_c.algebraic_sub(hc_s), hs_c.algebraic_add(hc_s)];
             *dso = [ds_c.algebraic_add(dc_s), ds_c.algebraic_sub(dc_s)];
             *ht = [
-                read_lin(
-                    horn_buf,
-                    wr,
-                    mask,
-                    max_d,
-                    p.base_frames
-                        .algebraic_add(p.h_depth.algebraic_mul(hc_c.algebraic_add(hs_s))),
-                ),
-                read_lin(
-                    horn_buf,
-                    wr,
-                    mask,
-                    max_d,
-                    p.base_frames
-                        .algebraic_add(p.h_depth.algebraic_mul(hc_c.algebraic_sub(hs_s))),
-                ),
+                tap(horn_buf, p.base_frames + p.h_depth * (hc_c + hs_s)),
+                tap(horn_buf, p.base_frames + p.h_depth * (hc_c - hs_s)),
             ];
             *dt = [
-                read_lin(
-                    drum_buf,
-                    wr,
-                    mask,
-                    max_d,
-                    p.base_frames
-                        .algebraic_add(p.d_depth.algebraic_mul(dc_c.algebraic_sub(ds_s))),
-                ),
-                read_lin(
-                    drum_buf,
-                    wr,
-                    mask,
-                    max_d,
-                    p.base_frames
-                        .algebraic_add(p.d_depth.algebraic_mul(dc_c.algebraic_add(ds_s))),
-                ),
+                tap(drum_buf, p.base_frames + p.d_depth * (dc_c - ds_s)),
+                tap(drum_buf, p.base_frames + p.d_depth * (dc_c + ds_s)),
             ];
-            let nhs = hs
-                .algebraic_mul(hs_cos)
-                .algebraic_add(hc.algebraic_mul(hs_sin));
-            let nhc = hc
-                .algebraic_mul(hs_cos)
-                .algebraic_sub(hs.algebraic_mul(hs_sin));
-            (hs, hc) = (nhs, nhc);
-            let nds = ds
-                .algebraic_mul(ds_cos)
-                .algebraic_add(dc.algebraic_mul(ds_sin));
-            let ndc = dc
-                .algebraic_mul(ds_cos)
-                .algebraic_sub(ds.algebraic_mul(ds_sin));
-            (ds, dc) = (nds, ndc);
+            (hs, hc) = (hs * hs_cos + hc * hs_sin, hc * hs_cos - hs * hs_sin);
+            (ds, dc) = (ds * ds_cos + dc * ds_sin, dc * ds_cos - ds * ds_sin);
         }
 
-        // Pass 3: Stereo __m128 FMA horn LP + AM + output mix.
         for ((((frame, &ht), &dt), &hsi), &dsi) in chunk
             .iter_mut()
             .zip(ht_s.iter())
@@ -1306,10 +1179,8 @@ fn rotary_settled_avx2(
             .zip(hs_arr.iter())
             .zip(ds_arr.iter())
         {
-            let h_in = unsafe { load_stereo_ps(ht) };
-            let d_in = unsafe { load_stereo_ps(dt) };
-            let hs_v = unsafe { load_stereo_ps(hsi) };
-            let ds_v = unsafe { load_stereo_ps(dsi) };
+            let (h_in, d_in) = unsafe { (load_stereo_ps(ht), load_stereo_ps(dt)) };
+            let (hs_v, ds_v) = unsafe { (load_stereo_ps(hsi), load_stereo_ps(dsi)) };
             let lp_g = _mm_fmadd_ps(v_lp_mod, hs_v, v_lp_base);
             hlp = _mm_fmadd_ps(_mm_sub_ps(h_in, hlp), lp_g, hlp);
             let h_am = _mm_fmadd_ps(v_h_mod, hs_v, v_h_base);
@@ -1329,12 +1200,7 @@ fn rotary_settled_avx2(
         *drum_phase = (*drum_phase + p.d_step * nf).rem_euclid(1.0);
     }
 
-    *xover_st = [
-        crate::flush_f32(a1_ic1),
-        crate::flush_f32(a1_ic2),
-        crate::flush_f32(b1_ic1),
-        crate::flush_f32(b1_ic2),
-    ];
+    *xover_st = xo.map(crate::flush_f32);
     *horn_lp_ref = unsafe { store_stereo_ps(hlp) };
     *delay_write = w;
     peak
@@ -1354,46 +1220,22 @@ fn rotary_settled_scalar(
     p: &RotaryBlockParams,
 ) -> f32 {
     let max_d = (mask.saturating_sub(1)) as f32;
-    let ((hs_s, hs_c), (ds_s, ds_c)) = (
-        (std::f64::consts::TAU * p.h_step).sin_cos(),
-        (std::f64::consts::TAU * p.d_step).sin_cos(),
-    );
-    let ((hs_sin, hs_cos), (ds_sin, ds_cos)) =
-        ((hs_s as f32, hs_c as f32), (ds_s as f32, ds_c as f32));
-    let [mut a1_ic1, mut a1_ic2, mut b1_ic1, mut b1_ic2] = *xover_st;
-    let (xa1, xa2, xa3) = (p.xover_a1, p.xover_a2, p.xover_a3);
-    let [mut hlp_l, mut hlp_r] = *horn_lp;
-    let (mut w, mut peak) = (*delay_write, 0.0f32);
-    let read_lin = |buf: &[f32], wr: usize, d: f32| {
-        let d = d.clamp(0.0, max_d);
-        let i = d as usize;
-        let a = buf
-            .get(wr.wrapping_sub(1 + i) & mask)
-            .copied()
-            .unwrap_or(0.0);
-        let b = buf
-            .get(wr.wrapping_sub(2 + i) & mask)
-            .copied()
-            .unwrap_or(0.0);
-        a + (b - a) * (d - i as f32)
+    let ((hs_sin, hs_cos), (ds_sin, ds_cos)) = {
+        let (a, b) = (std::f64::consts::TAU * p.h_step).sin_cos();
+        let (c, d) = (std::f64::consts::TAU * p.d_step).sin_cos();
+        ((a as f32, b as f32), (c as f32, d as f32))
     };
+    let (mut xo, mut hlp, mut w, mut peak) = (*xover_st, *horn_lp, *delay_write, 0.0f32);
     for chunk in io.chunks_mut(256) {
-        let ((h0_s, h0_c), (d0_s, d0_c)) = (
-            (std::f64::consts::TAU * (*horn_phase + p.h_step)).sin_cos(),
-            (std::f64::consts::TAU * (*drum_phase + p.d_step)).sin_cos(),
-        );
+        let (h0_s, h0_c) = (std::f64::consts::TAU * (*horn_phase + p.h_step)).sin_cos();
+        let (d0_s, d0_c) = (std::f64::consts::TAU * (*drum_phase + p.d_step)).sin_cos();
         let ((mut hs, mut hc), (mut ds, mut dc)) =
             ((h0_s as f32, h0_c as f32), (d0_s as f32, d0_c as f32));
         for frame in chunk.iter_mut() {
             let [dry_l, dry_r] = *frame;
             let mono = 0.5 * (dry_l + dry_r);
             peak = peak.max(mono.abs());
-            let v3a = mono - a1_ic2;
-            let (v1a, lp1) = (xa1 * a1_ic1 + xa2 * v3a, a1_ic2 + xa2 * a1_ic1 + xa3 * v3a);
-            (a1_ic1, a1_ic2) = (2.0 * v1a - a1_ic1, 2.0 * lp1 - a1_ic2);
-            let v3b = lp1 - b1_ic2;
-            let (v1b, low) = (xa1 * b1_ic1 + xa2 * v3b, b1_ic2 + xa2 * b1_ic1 + xa3 * v3b);
-            (b1_ic1, b1_ic2) = (2.0 * v1b - b1_ic1, 2.0 * low - b1_ic2);
+            let low = rotary_xover_lp(mono, &mut xo, p.xover_a1, p.xover_a2, p.xover_a3);
             if let Some(s) = horn_buf.get_mut(w) {
                 *s = mono - low;
             }
@@ -1401,50 +1243,45 @@ fn rotary_settled_scalar(
                 *s = low;
             }
             w = w.wrapping_add(1) & mask;
-            let (h_sin_l, h_sin_r) = (hs * p.st_cos - hc * p.st_sin, hs * p.st_cos + hc * p.st_sin);
-            let (d_sin_l, d_sin_r) = (ds * p.st_cos + dc * p.st_sin, ds * p.st_cos - dc * p.st_sin);
-            let hl = read_lin(
-                horn_buf,
-                w,
-                p.base_frames + p.h_depth * (hc * p.st_cos + hs * p.st_sin),
-            );
-            let hr = read_lin(
-                horn_buf,
-                w,
-                p.base_frames + p.h_depth * (hc * p.st_cos - hs * p.st_sin),
-            );
-            let dl = read_lin(
-                drum_buf,
-                w,
-                p.base_frames + p.d_depth * (dc * p.st_cos - ds * p.st_sin),
-            );
-            let dr = read_lin(
-                drum_buf,
-                w,
-                p.base_frames + p.d_depth * (dc * p.st_cos + ds * p.st_sin),
-            );
-            hlp_l += (hl - hlp_l) * (0.61 + 0.36 * h_sin_l);
-            hlp_r += (hr - hlp_r) * (0.61 + 0.36 * h_sin_r);
-            let wl = hlp_l * (p.h_am_base + p.h_am_mod * h_sin_l)
-                + dl * (p.d_am_base + p.d_am_mod * d_sin_l);
-            let wr = hlp_r * (p.h_am_base + p.h_am_mod * h_sin_r)
-                + dr * (p.d_am_base + p.d_am_mod * d_sin_r);
-            *frame = [dry_l + (wl - dry_l) * p.mix, dry_r + (wr - dry_r) * p.mix];
+            let tap = |buf: &[f32], d| rotary_read_lin(buf, w, mask, max_d, d);
+            let h_sin = [hs * p.st_cos - hc * p.st_sin, hs * p.st_cos + hc * p.st_sin];
+            let d_sin = [ds * p.st_cos + dc * p.st_sin, ds * p.st_cos - dc * p.st_sin];
+            let h = [
+                tap(
+                    horn_buf,
+                    p.base_frames + p.h_depth * (hc * p.st_cos + hs * p.st_sin),
+                ),
+                tap(
+                    horn_buf,
+                    p.base_frames + p.h_depth * (hc * p.st_cos - hs * p.st_sin),
+                ),
+            ];
+            let d = [
+                tap(
+                    drum_buf,
+                    p.base_frames + p.d_depth * (dc * p.st_cos - ds * p.st_sin),
+                ),
+                tap(
+                    drum_buf,
+                    p.base_frames + p.d_depth * (dc * p.st_cos + ds * p.st_sin),
+                ),
+            ];
+            for ch in 0..2 {
+                hlp[ch] += (h[ch] - hlp[ch]) * (0.61 + 0.36 * h_sin[ch]);
+                let wet = hlp[ch] * (p.h_am_base + p.h_am_mod * h_sin[ch])
+                    + d[ch] * (p.d_am_base + p.d_am_mod * d_sin[ch]);
+                frame[ch] = frame[ch] + (wet - frame[ch]) * p.mix;
+            }
             (hs, hc) = (hs * hs_cos + hc * hs_sin, hc * hs_cos - hs * hs_sin);
             (ds, dc) = (ds * ds_cos + dc * ds_sin, dc * ds_cos - ds * ds_sin);
         }
-        (hlp_l, hlp_r) = (crate::flush_f32(hlp_l), crate::flush_f32(hlp_r));
+        hlp = hlp.map(crate::flush_f32);
         let n = chunk.len() as f64;
         *horn_phase = (*horn_phase + p.h_step * n).rem_euclid(1.0);
         *drum_phase = (*drum_phase + p.d_step * n).rem_euclid(1.0);
     }
-    *xover_st = [
-        crate::flush_f32(a1_ic1),
-        crate::flush_f32(a1_ic2),
-        crate::flush_f32(b1_ic1),
-        crate::flush_f32(b1_ic2),
-    ];
-    *horn_lp = [hlp_l, hlp_r];
+    *xover_st = xo.map(crate::flush_f32);
+    *horn_lp = hlp;
     *delay_write = w;
     peak
 }
@@ -1549,43 +1386,39 @@ pub fn cytomic_svf_coeffs(mode: Svf4Mode, hz: f32, k: f32, rate: f32) -> [f32; 6
 }
 
 impl Svf4FullState {
-    /// Sets voice `v` (`0..4`) targets; snaps on first call, smoothly interpolates per sample thereafter.
+    #[inline]
+    fn coeff_pairs_mut(&mut self) -> [(&mut [f32; 8], &mut [f32; 8]); 6] {
+        [
+            (&mut self.a1, &mut self.tgt_a1),
+            (&mut self.a2, &mut self.tgt_a2),
+            (&mut self.a3, &mut self.tgt_a3),
+            (&mut self.m0, &mut self.tgt_m0),
+            (&mut self.m1, &mut self.tgt_m1),
+            (&mut self.m2, &mut self.tgt_m2),
+        ]
+    }
+
+    /// Sets voice `v` (`0..4`) targets; snaps on first call, smoothly interpolates thereafter.
     pub fn set_voice(&mut self, v: usize, mode: Svf4Mode, hz: f32, k: f32, rate: f32) {
         if v >= 4 {
             return;
         }
-        let [a1, a2, a3, m0, m1, m2] = cytomic_svf_coeffs(mode, hz, k, rate);
-        let base = v * 2;
-        let snap = !self.initialized.get(v).copied().unwrap_or(false);
-        if let Some(slot) = self.initialized.get_mut(v) {
-            *slot = true;
-        }
-        let fill2 = |dst: &mut [f32; 8], val: f32| {
-            if let Some(s) = dst.get_mut(base..base + 2) {
-                s.fill(val);
+        let (c, base, snap) = (
+            cytomic_svf_coeffs(mode, hz, k, rate),
+            v * 2,
+            !self.initialized[v],
+        );
+        self.initialized[v] = true;
+        let mut moved = false;
+        for ((cur, t), val) in self.coeff_pairs_mut().into_iter().zip(c) {
+            t[base..base + 2].fill(val);
+            if snap {
+                cur[base..base + 2].fill(val);
+            } else if (cur[base] - val).abs() > 1e-7 {
+                moved = true;
             }
-        };
-        fill2(&mut self.tgt_a1, a1);
-        fill2(&mut self.tgt_a2, a2);
-        fill2(&mut self.tgt_a3, a3);
-        fill2(&mut self.tgt_m0, m0);
-        fill2(&mut self.tgt_m1, m1);
-        fill2(&mut self.tgt_m2, m2);
-        if snap {
-            fill2(&mut self.a1, a1);
-            fill2(&mut self.a2, a2);
-            fill2(&mut self.a3, a3);
-            fill2(&mut self.m0, m0);
-            fill2(&mut self.m1, m1);
-            fill2(&mut self.m2, m2);
-        } else if (self.a1.get(base).copied().unwrap_or(a1) - a1).abs() > 1e-7
-            || (self.a2.get(base).copied().unwrap_or(a2) - a2).abs() > 1e-7
-            || (self.m0.get(base).copied().unwrap_or(m0) - m0).abs() > 1e-7
-            || (self.m1.get(base).copied().unwrap_or(m1) - m1).abs() > 1e-7
-            || (self.m2.get(base).copied().unwrap_or(m2) - m2).abs() > 1e-7
-        {
-            self.modulating = true;
         }
+        self.modulating |= moved;
     }
 
     /// Sets voice `v` (`0..4`) directly from precomputed `(cur, tgt)` `[a1, a2, a3, m0, m1, m2]`.
@@ -1595,29 +1428,16 @@ impl Svf4FullState {
             return;
         }
         let base = v * 2;
-        if let Some(slot) = self.initialized.get_mut(v) {
-            *slot = true;
+        self.initialized[v] = true;
+        for ((c_dst, t_dst), (cv, tv)) in self
+            .coeff_pairs_mut()
+            .into_iter()
+            .zip(cur.into_iter().zip(tgt))
+        {
+            c_dst[base..base + 2].fill(cv);
+            t_dst[base..base + 2].fill(tv);
         }
-        let fill2 = |dst: &mut [f32; 8], val: f32| {
-            if let Some(s) = dst.get_mut(base..base + 2) {
-                s.fill(val);
-            }
-        };
-        fill2(&mut self.a1, cur[0]);
-        fill2(&mut self.a2, cur[1]);
-        fill2(&mut self.a3, cur[2]);
-        fill2(&mut self.m0, cur[3]);
-        fill2(&mut self.m1, cur[4]);
-        fill2(&mut self.m2, cur[5]);
-        fill2(&mut self.tgt_a1, tgt[0]);
-        fill2(&mut self.tgt_a2, tgt[1]);
-        fill2(&mut self.tgt_a3, tgt[2]);
-        fill2(&mut self.tgt_m0, tgt[3]);
-        fill2(&mut self.tgt_m1, tgt[4]);
-        fill2(&mut self.tgt_m2, tgt[5]);
-        if ramp {
-            self.modulating = true;
-        }
+        self.modulating |= ramp;
     }
 
     pub fn reset(&mut self) {
@@ -1704,81 +1524,54 @@ fn svf_4voice_full_avx2<const TWO_STAGE: bool>(
         }};
     }
 
-    if !state.modulating {
-        for (((f0, f1), f2), f3) in s0
-            .iter_mut()
-            .zip(s1.iter_mut())
-            .zip(s2.iter_mut())
-            .zip(s3.iter_mut())
-        {
-            let vin: __m256 = unsafe {
-                std::mem::transmute([f0[0], f0[1], f1[0], f1[1], f2[0], f2[1], f3[0], f3[1]])
-            };
-            let mut y = svf_step!(vin, ic1, ic2);
-            if TWO_STAGE {
-                y = svf_step!(y, ic1_b, ic2_b);
+    macro_rules! run_loop {
+        ($ramp:expr, $da1:expr, $da2:expr, $da3:expr, $dm0:expr, $dm1:expr, $dm2:expr) => {
+            for (((f0, f1), f2), f3) in s0
+                .iter_mut()
+                .zip(s1.iter_mut())
+                .zip(s2.iter_mut())
+                .zip(s3.iter_mut())
+            {
+                if $ramp {
+                    a1 = _mm256_add_ps(a1, $da1);
+                    a2 = _mm256_add_ps(a2, $da2);
+                    a3 = _mm256_add_ps(a3, $da3);
+                    m0 = _mm256_add_ps(m0, $dm0);
+                    m1 = _mm256_add_ps(m1, $dm1);
+                    m2 = _mm256_add_ps(m2, $dm2);
+                }
+                let vin: __m256 = unsafe {
+                    std::mem::transmute([f0[0], f0[1], f1[0], f1[1], f2[0], f2[1], f3[0], f3[1]])
+                };
+                let mut y = svf_step!(vin, ic1, ic2);
+                if TWO_STAGE {
+                    y = svf_step!(y, ic1_b, ic2_b);
+                }
+                let o: [f32; 8] = unsafe { std::mem::transmute(y) };
+                (*f0, *f1, *f2, *f3) = ([o[0], o[1]], [o[2], o[3]], [o[4], o[5]], [o[6], o[7]]);
             }
-            let out: [f32; 8] = unsafe { std::mem::transmute(y) };
-            (*f0, *f1, *f2, *f3) = (
-                [out[0], out[1]],
-                [out[2], out[3]],
-                [out[4], out[5]],
-                [out[6], out[7]],
-            );
-        }
+        };
+    }
+
+    if !state.modulating {
+        let z = _mm256_setzero_ps();
+        run_loop!(false, z, z, z, z, z, z);
     } else {
         let inv_n = _mm256_set1_ps(1.0 / n as f32);
-        let da1 = _mm256_mul_ps(
-            _mm256_sub_ps(unsafe { std::mem::transmute(state.tgt_a1) }, a1),
-            inv_n,
+        let step_v = |t: [f32; 8], c: __m256| {
+            _mm256_mul_ps(_mm256_sub_ps(unsafe { std::mem::transmute(t) }, c), inv_n)
+        };
+        let (da1, da2, da3) = (
+            step_v(state.tgt_a1, a1),
+            step_v(state.tgt_a2, a2),
+            step_v(state.tgt_a3, a3),
         );
-        let da2 = _mm256_mul_ps(
-            _mm256_sub_ps(unsafe { std::mem::transmute(state.tgt_a2) }, a2),
-            inv_n,
+        let (dm0, dm1, dm2) = (
+            step_v(state.tgt_m0, m0),
+            step_v(state.tgt_m1, m1),
+            step_v(state.tgt_m2, m2),
         );
-        let da3 = _mm256_mul_ps(
-            _mm256_sub_ps(unsafe { std::mem::transmute(state.tgt_a3) }, a3),
-            inv_n,
-        );
-        let dm0 = _mm256_mul_ps(
-            _mm256_sub_ps(unsafe { std::mem::transmute(state.tgt_m0) }, m0),
-            inv_n,
-        );
-        let dm1 = _mm256_mul_ps(
-            _mm256_sub_ps(unsafe { std::mem::transmute(state.tgt_m1) }, m1),
-            inv_n,
-        );
-        let dm2 = _mm256_mul_ps(
-            _mm256_sub_ps(unsafe { std::mem::transmute(state.tgt_m2) }, m2),
-            inv_n,
-        );
-        for (((f0, f1), f2), f3) in s0
-            .iter_mut()
-            .zip(s1.iter_mut())
-            .zip(s2.iter_mut())
-            .zip(s3.iter_mut())
-        {
-            a1 = _mm256_add_ps(a1, da1);
-            a2 = _mm256_add_ps(a2, da2);
-            a3 = _mm256_add_ps(a3, da3);
-            m0 = _mm256_add_ps(m0, dm0);
-            m1 = _mm256_add_ps(m1, dm1);
-            m2 = _mm256_add_ps(m2, dm2);
-            let vin: __m256 = unsafe {
-                std::mem::transmute([f0[0], f0[1], f1[0], f1[1], f2[0], f2[1], f3[0], f3[1]])
-            };
-            let mut y = svf_step!(vin, ic1, ic2);
-            if TWO_STAGE {
-                y = svf_step!(y, ic1_b, ic2_b);
-            }
-            let out: [f32; 8] = unsafe { std::mem::transmute(y) };
-            (*f0, *f1, *f2, *f3) = (
-                [out[0], out[1]],
-                [out[2], out[3]],
-                [out[4], out[5]],
-                [out[6], out[7]],
-            );
-        }
+        run_loop!(true, da1, da2, da3, dm0, dm1, dm2);
         (state.a1, state.a2, state.a3) = (state.tgt_a1, state.tgt_a2, state.tgt_a3);
         (state.m0, state.m1, state.m2) = (state.tgt_m0, state.tgt_m1, state.tgt_m2);
         state.modulating = false;
@@ -1811,52 +1604,74 @@ fn svf_4voice_full_scalar<const TWO_STAGE: bool>(
     }
     let inv_n = 1.0 / n as f32;
     let modulating = state.modulating;
-    let diff8 = |t: [f32; 8], c: [f32; 8]| -> [f32; 8] {
-        let mut d = [0.0f32; 8];
-        for ((o, tv), cv) in d.iter_mut().zip(t).zip(c) {
-            *o = (tv - cv) * inv_n;
-        }
-        d
-    };
-    let (da1, da2, da3) = (
+    let diff8 =
+        |t: [f32; 8], c: [f32; 8]| std::array::from_fn::<f32, 8, _>(|i| (t[i] - c[i]) * inv_n);
+    let d = [
         diff8(state.tgt_a1, state.a1),
         diff8(state.tgt_a2, state.a2),
         diff8(state.tgt_a3, state.a3),
-    );
-    let (dm0, dm1, dm2) = (
         diff8(state.tgt_m0, state.m0),
         diff8(state.tgt_m1, state.m1),
         diff8(state.tgt_m2, state.m2),
-    );
-    for (((f0, f1), f2), f3) in s0
-        .iter_mut()
-        .zip(s1.iter_mut())
-        .zip(s2.iter_mut())
-        .zip(s3.iter_mut())
-    {
+    ];
+    let step = |x: f32,
+                i1: &mut f32,
+                i2: &mut f32,
+                a1: f32,
+                a2: f32,
+                a3: f32,
+                m0: f32,
+                m1: f32,
+                m2: f32| {
+        let v3 = x - *i2;
+        let v1 = a1 * *i1 + a2 * v3;
+        let v2 = *i2 + a2 * *i1 + a3 * v3;
+        (*i1, *i2) = (2.0 * v1 - *i1, 2.0 * v2 - *i2);
+        m0 * x + m1 * v1 + m2 * v2
+    };
+    for (((f0, f1), f2), f3) in s0.iter_mut().zip(s1).zip(s2).zip(s3) {
         let inp = [f0[0], f0[1], f1[0], f1[1], f2[0], f2[1], f3[0], f3[1]];
         let mut out = [0.0f32; 8];
         for i in 0..8 {
             if modulating {
-                state.a1[i] += da1[i];
-                state.a2[i] += da2[i];
-                state.a3[i] += da3[i];
-                state.m0[i] += dm0[i];
-                state.m1[i] += dm1[i];
-                state.m2[i] += dm2[i];
+                state.a1[i] += d[0][i];
+                state.a2[i] += d[1][i];
+                state.a3[i] += d[2][i];
+                state.m0[i] += d[3][i];
+                state.m1[i] += d[4][i];
+                state.m2[i] += d[5][i];
             }
-            let v3 = inp[i] - state.ic2[i];
-            let v1 = state.a1[i] * state.ic1[i] + state.a2[i] * v3;
-            let v2 = state.ic2[i] + state.a2[i] * state.ic1[i] + state.a3[i] * v3;
-            (state.ic1[i], state.ic2[i]) = (2.0 * v1 - state.ic1[i], 2.0 * v2 - state.ic2[i]);
-            let mut y = state.m0[i] * inp[i] + state.m1[i] * v1 + state.m2[i] * v2;
+            let (a1, a2, a3, m0, m1, m2) = (
+                state.a1[i],
+                state.a2[i],
+                state.a3[i],
+                state.m0[i],
+                state.m1[i],
+                state.m2[i],
+            );
+            let mut y = step(
+                inp[i],
+                &mut state.ic1[i],
+                &mut state.ic2[i],
+                a1,
+                a2,
+                a3,
+                m0,
+                m1,
+                m2,
+            );
             if TWO_STAGE {
-                let v3b = y - state.ic2_b[i];
-                let v1b = state.a1[i] * state.ic1_b[i] + state.a2[i] * v3b;
-                let v2b = state.ic2_b[i] + state.a2[i] * state.ic1_b[i] + state.a3[i] * v3b;
-                (state.ic1_b[i], state.ic2_b[i]) =
-                    (2.0 * v1b - state.ic1_b[i], 2.0 * v2b - state.ic2_b[i]);
-                y = state.m0[i] * y + state.m1[i] * v1b + state.m2[i] * v2b;
+                y = step(
+                    y,
+                    &mut state.ic1_b[i],
+                    &mut state.ic2_b[i],
+                    a1,
+                    a2,
+                    a3,
+                    m0,
+                    m1,
+                    m2,
+                );
             }
             out[i] = y;
         }
@@ -1871,6 +1686,532 @@ fn svf_4voice_full_scalar<const TWO_STAGE: bool>(
         (state.a1, state.a2, state.a3) = (state.tgt_a1, state.tgt_a2, state.tgt_a3);
         (state.m0, state.m1, state.m2) = (state.tgt_m0, state.tgt_m1, state.tgt_m2);
         state.modulating = false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. 8-Voice AVX-512 16-Lane SoA Kernels (SallenKey, SVF LP2, SVF Full)
+// ---------------------------------------------------------------------------
+
+/// Runs 8 stereo Sallen-Key filters in lockstep using 16-lane AVX-512 (`__m512`)
+/// when available, else 2x 4-voice AVX2.
+#[inline]
+pub fn sallen_key_8voice_block(
+    io: [&mut [[f32; 2]]; 8],
+    states: [&mut [[f64; 6]; 2]; 8],
+    params: [SallenKeyVoiceParams; 8],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512() {
+        // SAFETY: `has_avx512()` verified avx512f/vl/dq/bw at runtime.
+        unsafe { sallen_key_8voice_block_avx512(io, states, params) };
+        return;
+    }
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = io;
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = states;
+    sallen_key_4voice_block(
+        [b0, b1, b2, b3],
+        [s0, s1, s2, s3],
+        [params[0], params[1], params[2], params[3]],
+    );
+    sallen_key_4voice_block(
+        [b4, b5, b6, b7],
+        [s4, s5, s6, s7],
+        [params[4], params[5], params[6], params[7]],
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
+fn sallen_key_8voice_block_avx512(
+    mut io: [&mut [[f32; 2]]; 8],
+    states: [&mut [[f64; 6]; 2]; 8],
+    params: [SallenKeyVoiceParams; 8],
+) {
+    use std::arch::x86_64::*;
+
+    let n = io.iter().map(|b| b.len()).min().unwrap_or(0);
+    if n == 0 {
+        return;
+    }
+    let c8 = params.map(sallen_key_coeffs);
+    let all_lp = c8.iter().all(|c| c[1] == 0.0);
+    let c: [__m512; 11] = std::array::from_fn(|k| unsafe {
+        std::mem::transmute(std::array::from_fn::<f32, 16, _>(|lane| c8[lane / 2][k]))
+    });
+    let [mut y1, mut y2, mut s1, mut s2, mut p1, mut p2]: [__m512; 6] =
+        std::array::from_fn(|idx| unsafe {
+            std::mem::transmute(std::array::from_fn::<f32, 16, _>(|lane| {
+                states[lane / 2][lane & 1][idx] as f32
+            }))
+        });
+    let (half, v1, v4) = (
+        _mm512_set1_ps(0.5),
+        _mm512_set1_ps(1.0),
+        _mm512_set1_ps(4.0),
+    );
+    let (eps1, eps2) = (_mm512_set1_ps(2e-3), _mm512_set1_ps(1e-4));
+    let all_linear = params.iter().all(|p| p.k == 0.0);
+
+    macro_rules! solve16 {
+        ($u1:expr, $base2:expr) => {{
+            let u1_m_s1 = _mm512_sub_ps($u1, s1);
+            let r = _mm512_fmadd_ps(
+                c[4],
+                _mm512_fmadd_ps(c[4], u1_m_s1, _mm512_sub_ps(s1, $base2)),
+                $base2,
+            );
+            let mut v2 = _mm512_fmadd_ps(half, y2, $base2);
+            for iter in 0..9 {
+                let q1 = _mm512_fmadd_ps(c[6], _mm512_mul_ps(v2, v2), v1);
+                let inv_q1 = _mm512_rcp14_ps(q1);
+                let g = _mm512_fmsub_ps(_mm512_fnmadd_ps(c[7], inv_q1, c[8]), v2, r);
+                let tl3 = _mm512_fnmadd_ps(v4, inv_q1, v1);
+                let df = _mm512_fnmadd_ps(c[10], _mm512_mul_ps(tl3, tl3), c[9]);
+                let dv = _mm512_mul_ps(g, _mm512_rcp14_ps(df));
+                v2 = _mm512_sub_ps(v2, dv);
+                let tol = if iter == 0 { eps1 } else { eps2 };
+                if _mm512_cmp_ps_mask::<_CMP_LT_OQ>(_mm512_abs_ps(dv), tol) == 0xFFFF {
+                    break;
+                }
+            }
+            let dy = _mm512_sub_ps(v2, $base2);
+            y2 = _mm512_add_ps(dy, dy);
+            y1 = _mm512_fnmadd_ps(c[5], _mm512_sub_ps(v2, r), _mm512_mul_ps(c[3], u1_m_s1));
+            (s1, s2) = (_mm512_add_ps(s1, y1), _mm512_add_ps(s2, y2));
+            v2
+        }};
+    }
+
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = &mut io;
+    if all_linear {
+        for i in 0..n {
+            let x: __m512 = unsafe {
+                std::mem::transmute([
+                    b0[i][0], b0[i][1], b1[i][0], b1[i][1], b2[i][0], b2[i][1], b3[i][0], b3[i][1],
+                    b4[i][0], b4[i][1], b5[i][0], b5[i][1], b6[i][0], b6[i][1], b7[i][0], b7[i][1],
+                ])
+            };
+            let (in1, in2) = (_mm512_mul_ps(c[0], x), _mm512_mul_ps(c[1], x));
+            let (u1, u2) = (
+                _mm512_mul_ps(half, _mm512_add_ps(p1, in1)),
+                _mm512_mul_ps(half, _mm512_add_ps(p2, in2)),
+            );
+            let ny1 = _mm512_mul_ps(c[3], _mm512_sub_ps(u1, s1));
+            let ny2 = _mm512_mul_ps(
+                c[3],
+                _mm512_sub_ps(_mm512_sub_ps(_mm512_fmadd_ps(half, ny1, s1), u2), s2),
+            );
+            let o1 = _mm512_add_ps(u2, _mm512_fmadd_ps(half, ny2, s2));
+            (s1, s2) = (_mm512_add_ps(s1, ny1), _mm512_add_ps(s2, ny2));
+            y1 = _mm512_mul_ps(c[3], _mm512_sub_ps(in1, s1));
+            y2 = _mm512_mul_ps(
+                c[3],
+                _mm512_sub_ps(_mm512_sub_ps(_mm512_fmadd_ps(half, y1, s1), in2), s2),
+            );
+            let o2 = _mm512_add_ps(in2, _mm512_fmadd_ps(half, y2, s2));
+            (s1, s2, p1, p2) = (_mm512_add_ps(s1, y1), _mm512_add_ps(s2, y2), in1, in2);
+            let o: [f32; 16] =
+                unsafe { std::mem::transmute(_mm512_mul_ps(_mm512_add_ps(o1, o2), c[2])) };
+            b0[i] = [o[0], o[1]];
+            b1[i] = [o[2], o[3]];
+            b2[i] = [o[4], o[5]];
+            b3[i] = [o[6], o[7]];
+            b4[i] = [o[8], o[9]];
+            b5[i] = [o[10], o[11]];
+            b6[i] = [o[12], o[13]];
+            b7[i] = [o[14], o[15]];
+        }
+    } else {
+        for i in 0..n {
+            let x: __m512 = unsafe {
+                std::mem::transmute([
+                    b0[i][0], b0[i][1], b1[i][0], b1[i][1], b2[i][0], b2[i][1], b3[i][0], b3[i][1],
+                    b4[i][0], b4[i][1], b5[i][0], b5[i][1], b6[i][0], b6[i][1], b7[i][0], b7[i][1],
+                ])
+            };
+            let in1 = _mm512_mul_ps(c[0], x);
+            let (o1, o2) = if all_lp {
+                let o1 = solve16!(_mm512_mul_ps(half, _mm512_add_ps(p1, in1)), s2);
+                let o2 = solve16!(in1, s2);
+                p1 = in1;
+                (o1, o2)
+            } else {
+                let in2 = _mm512_mul_ps(c[1], x);
+                let o1 = solve16!(
+                    _mm512_mul_ps(half, _mm512_add_ps(p1, in1)),
+                    _mm512_add_ps(_mm512_mul_ps(half, _mm512_add_ps(p2, in2)), s2)
+                );
+                let o2 = solve16!(in1, _mm512_add_ps(in2, s2));
+                (p1, p2) = (in1, in2);
+                (o1, o2)
+            };
+            let o: [f32; 16] =
+                unsafe { std::mem::transmute(_mm512_mul_ps(_mm512_add_ps(o1, o2), c[2])) };
+            b0[i] = [o[0], o[1]];
+            b1[i] = [o[2], o[3]];
+            b2[i] = [o[4], o[5]];
+            b3[i] = [o[6], o[7]];
+            b4[i] = [o[8], o[9]];
+            b5[i] = [o[10], o[11]];
+            b6[i] = [o[12], o[13]];
+            b7[i] = [o[14], o[15]];
+        }
+        if all_lp {
+            p2 = _mm512_setzero_ps();
+        }
+    }
+
+    let out_vecs = [y1, y2, s1, s2, p1, p2];
+    for (idx, v) in out_vecs.into_iter().enumerate() {
+        let arr: [f32; 16] = unsafe { std::mem::transmute(v) };
+        for lane in 0..16 {
+            states[lane / 2][lane & 1][idx] = f64::from(arr[lane]);
+        }
+    }
+}
+
+/// 8-voice stereo 2-pole TPT SVF lowpass state (16 lanes).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Svf8State {
+    pub ic1: [f32; 16],
+    pub ic2: [f32; 16],
+    pub a1: [f32; 16],
+    pub a2: [f32; 16],
+    pub a3: [f32; 16],
+}
+
+/// Processes 8 stereo voice buffers in parallel through a 2-pole TPT SVF
+/// lowpass using 16-lane AVX-512 (`__m512`) when available, else 2x 4-voice AVX2.
+#[inline]
+pub fn svf_8voice_lp2_block(state: &mut Svf8State, io: [&mut [[f32; 2]]; 8]) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512() {
+        // SAFETY: `has_avx512()` verified avx512f/vl/dq/bw at runtime.
+        unsafe { svf_8voice_lp2_avx512(state, io) };
+        return;
+    }
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = io;
+    let mut lo = Svf4State {
+        ic1: std::array::from_fn(|i| state.ic1[i]),
+        ic2: std::array::from_fn(|i| state.ic2[i]),
+        a1: std::array::from_fn(|i| state.a1[i]),
+        a2: std::array::from_fn(|i| state.a2[i]),
+        a3: std::array::from_fn(|i| state.a3[i]),
+    };
+    let mut hi = Svf4State {
+        ic1: std::array::from_fn(|i| state.ic1[i + 8]),
+        ic2: std::array::from_fn(|i| state.ic2[i + 8]),
+        a1: std::array::from_fn(|i| state.a1[i + 8]),
+        a2: std::array::from_fn(|i| state.a2[i + 8]),
+        a3: std::array::from_fn(|i| state.a3[i + 8]),
+    };
+    svf_4voice_lp2_block(&mut lo, [b0, b1, b2, b3]);
+    svf_4voice_lp2_block(&mut hi, [b4, b5, b6, b7]);
+    state.ic1[..8].copy_from_slice(&lo.ic1);
+    state.ic1[8..].copy_from_slice(&hi.ic1);
+    state.ic2[..8].copy_from_slice(&lo.ic2);
+    state.ic2[8..].copy_from_slice(&hi.ic2);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
+fn svf_8voice_lp2_avx512(state: &mut Svf8State, mut io: [&mut [[f32; 2]]; 8]) {
+    use std::arch::x86_64::{__m512, _mm512_add_ps, _mm512_fmadd_ps, _mm512_mul_ps, _mm512_sub_ps};
+
+    let n = io.iter().map(|b| b.len()).min().unwrap_or(0);
+    if n == 0 {
+        return;
+    }
+    let mut ic1: __m512 = unsafe { std::mem::transmute(state.ic1) };
+    let mut ic2: __m512 = unsafe { std::mem::transmute(state.ic2) };
+    let a1: __m512 = unsafe { std::mem::transmute(state.a1) };
+    let a2: __m512 = unsafe { std::mem::transmute(state.a2) };
+    let a3: __m512 = unsafe { std::mem::transmute(state.a3) };
+
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = &mut io;
+    for i in 0..n {
+        let vin: __m512 = unsafe {
+            std::mem::transmute([
+                b0[i][0], b0[i][1], b1[i][0], b1[i][1], b2[i][0], b2[i][1], b3[i][0], b3[i][1],
+                b4[i][0], b4[i][1], b5[i][0], b5[i][1], b6[i][0], b6[i][1], b7[i][0], b7[i][1],
+            ])
+        };
+        let v3 = _mm512_sub_ps(vin, ic2);
+        let v1 = _mm512_fmadd_ps(a1, ic1, _mm512_mul_ps(a2, v3));
+        let v2 = _mm512_fmadd_ps(a2, ic1, _mm512_fmadd_ps(a3, v3, ic2));
+        ic1 = _mm512_sub_ps(_mm512_add_ps(v1, v1), ic1);
+        ic2 = _mm512_sub_ps(_mm512_add_ps(v2, v2), ic2);
+        let o: [f32; 16] = unsafe { std::mem::transmute(v2) };
+        b0[i] = [o[0], o[1]];
+        b1[i] = [o[2], o[3]];
+        b2[i] = [o[4], o[5]];
+        b3[i] = [o[6], o[7]];
+        b4[i] = [o[8], o[9]];
+        b5[i] = [o[10], o[11]];
+        b6[i] = [o[12], o[13]];
+        b7[i] = [o[14], o[15]];
+    }
+    state.ic1 = unsafe { std::mem::transmute(ic1) };
+    state.ic2 = unsafe { std::mem::transmute(ic2) };
+}
+
+/// 8-voice stereo full-mode Cytomic SVF state (16 lanes) supporting all modes
+/// (`Low`, `High`, `Band`, `Notch`), 1-stage or 2-stage, and click-free ramping.
+#[derive(Clone, Copy, Debug)]
+pub struct Svf8FullState {
+    pub ic1: [f32; 16],
+    pub ic2: [f32; 16],
+    pub ic1_b: [f32; 16],
+    pub ic2_b: [f32; 16],
+    pub a1: [f32; 16],
+    pub a2: [f32; 16],
+    pub a3: [f32; 16],
+    pub m0: [f32; 16],
+    pub m1: [f32; 16],
+    pub m2: [f32; 16],
+    tgt_a1: [f32; 16],
+    tgt_a2: [f32; 16],
+    tgt_a3: [f32; 16],
+    tgt_m0: [f32; 16],
+    tgt_m1: [f32; 16],
+    tgt_m2: [f32; 16],
+    modulating: bool,
+}
+
+impl Default for Svf8FullState {
+    fn default() -> Self {
+        Self {
+            ic1: [0.0; 16],
+            ic2: [0.0; 16],
+            ic1_b: [0.0; 16],
+            ic2_b: [0.0; 16],
+            a1: [0.0; 16],
+            a2: [0.0; 16],
+            a3: [0.0; 16],
+            m0: [0.0; 16],
+            m1: [0.0; 16],
+            m2: [1.0; 16],
+            tgt_a1: [0.0; 16],
+            tgt_a2: [0.0; 16],
+            tgt_a3: [0.0; 16],
+            tgt_m0: [0.0; 16],
+            tgt_m1: [0.0; 16],
+            tgt_m2: [1.0; 16],
+            modulating: false,
+        }
+    }
+}
+
+impl Svf8FullState {
+    #[inline]
+    pub fn set_voice_raw(&mut self, v: usize, cur: [f32; 6], tgt: [f32; 6], ramp: bool) {
+        if v >= 8 {
+            return;
+        }
+        let base = v * 2;
+        self.a1[base..base + 2].fill(cur[0]);
+        self.a2[base..base + 2].fill(cur[1]);
+        self.a3[base..base + 2].fill(cur[2]);
+        self.m0[base..base + 2].fill(cur[3]);
+        self.m1[base..base + 2].fill(cur[4]);
+        self.m2[base..base + 2].fill(cur[5]);
+        self.tgt_a1[base..base + 2].fill(tgt[0]);
+        self.tgt_a2[base..base + 2].fill(tgt[1]);
+        self.tgt_a3[base..base + 2].fill(tgt[2]);
+        self.tgt_m0[base..base + 2].fill(tgt[3]);
+        self.tgt_m1[base..base + 2].fill(tgt[4]);
+        self.tgt_m2[base..base + 2].fill(tgt[5]);
+        self.modulating |= ramp;
+    }
+}
+
+/// Processes 8 stereo voice buffers in parallel through a 1-stage or 2-stage
+/// full-mode Cytomic SVF using 16-lane AVX-512 when available, else 2x 4-voice AVX2.
+#[inline]
+pub fn svf_8voice_full_block<const TWO_STAGE: bool>(
+    state: &mut Svf8FullState,
+    io: [&mut [[f32; 2]]; 8],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512() {
+        // SAFETY: `has_avx512()` verified avx512f/vl/dq/bw at runtime.
+        unsafe { svf_8voice_full_avx512::<TWO_STAGE>(state, io) };
+        return;
+    }
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = io;
+    let mut lo = Svf4FullState::default();
+    let mut hi = Svf4FullState::default();
+    lo.ic1.copy_from_slice(&state.ic1[..8]);
+    lo.ic2.copy_from_slice(&state.ic2[..8]);
+    lo.ic1_b.copy_from_slice(&state.ic1_b[..8]);
+    lo.ic2_b.copy_from_slice(&state.ic2_b[..8]);
+    hi.ic1.copy_from_slice(&state.ic1[8..]);
+    hi.ic2.copy_from_slice(&state.ic2[8..]);
+    hi.ic1_b.copy_from_slice(&state.ic1_b[8..]);
+    hi.ic2_b.copy_from_slice(&state.ic2_b[8..]);
+    for v in 0..4 {
+        let base = v * 2;
+        lo.set_voice_raw(
+            v,
+            [
+                state.a1[base],
+                state.a2[base],
+                state.a3[base],
+                state.m0[base],
+                state.m1[base],
+                state.m2[base],
+            ],
+            [
+                state.tgt_a1[base],
+                state.tgt_a2[base],
+                state.tgt_a3[base],
+                state.tgt_m0[base],
+                state.tgt_m1[base],
+                state.tgt_m2[base],
+            ],
+            state.modulating,
+        );
+        let b2 = (v + 4) * 2;
+        hi.set_voice_raw(
+            v,
+            [
+                state.a1[b2],
+                state.a2[b2],
+                state.a3[b2],
+                state.m0[b2],
+                state.m1[b2],
+                state.m2[b2],
+            ],
+            [
+                state.tgt_a1[b2],
+                state.tgt_a2[b2],
+                state.tgt_a3[b2],
+                state.tgt_m0[b2],
+                state.tgt_m1[b2],
+                state.tgt_m2[b2],
+            ],
+            state.modulating,
+        );
+    }
+    svf_4voice_full_block::<TWO_STAGE>(&mut lo, [b0, b1, b2, b3]);
+    svf_4voice_full_block::<TWO_STAGE>(&mut hi, [b4, b5, b6, b7]);
+    state.ic1[..8].copy_from_slice(&lo.ic1);
+    state.ic1[8..].copy_from_slice(&hi.ic1);
+    state.ic2[..8].copy_from_slice(&lo.ic2);
+    state.ic2[8..].copy_from_slice(&hi.ic2);
+    if TWO_STAGE {
+        state.ic1_b[..8].copy_from_slice(&lo.ic1_b);
+        state.ic1_b[8..].copy_from_slice(&hi.ic1_b);
+        state.ic2_b[..8].copy_from_slice(&lo.ic2_b);
+        state.ic2_b[8..].copy_from_slice(&hi.ic2_b);
+    }
+    if state.modulating {
+        (state.a1, state.a2, state.a3) = (state.tgt_a1, state.tgt_a2, state.tgt_a3);
+        (state.m0, state.m1, state.m2) = (state.tgt_m0, state.tgt_m1, state.tgt_m2);
+        state.modulating = false;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
+fn svf_8voice_full_avx512<const TWO_STAGE: bool>(
+    state: &mut Svf8FullState,
+    mut io: [&mut [[f32; 2]]; 8],
+) {
+    use std::arch::x86_64::*;
+
+    let n = io.iter().map(|b| b.len()).min().unwrap_or(0);
+    if n == 0 {
+        return;
+    }
+    let mut ic1: __m512 = unsafe { std::mem::transmute(state.ic1) };
+    let mut ic2: __m512 = unsafe { std::mem::transmute(state.ic2) };
+    let mut ic1_b: __m512 = unsafe { std::mem::transmute(state.ic1_b) };
+    let mut ic2_b: __m512 = unsafe { std::mem::transmute(state.ic2_b) };
+    let mut a1: __m512 = unsafe { std::mem::transmute(state.a1) };
+    let mut a2: __m512 = unsafe { std::mem::transmute(state.a2) };
+    let mut a3: __m512 = unsafe { std::mem::transmute(state.a3) };
+    let mut m0: __m512 = unsafe { std::mem::transmute(state.m0) };
+    let mut m1: __m512 = unsafe { std::mem::transmute(state.m1) };
+    let mut m2: __m512 = unsafe { std::mem::transmute(state.m2) };
+
+    macro_rules! svf_step16 {
+        ($vin:expr, $c1:expr, $c2:expr) => {{
+            let v3 = _mm512_sub_ps($vin, $c2);
+            let v1 = _mm512_fmadd_ps(a1, $c1, _mm512_mul_ps(a2, v3));
+            let v2 = _mm512_fmadd_ps(a2, $c1, _mm512_fmadd_ps(a3, v3, $c2));
+            $c1 = _mm512_sub_ps(_mm512_add_ps(v1, v1), $c1);
+            $c2 = _mm512_sub_ps(_mm512_add_ps(v2, v2), $c2);
+            _mm512_fmadd_ps(m0, $vin, _mm512_fmadd_ps(m1, v1, _mm512_mul_ps(m2, v2)))
+        }};
+    }
+
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = &mut io;
+    macro_rules! run_loop16 {
+        ($ramp:expr, $da1:expr, $da2:expr, $da3:expr, $dm0:expr, $dm1:expr, $dm2:expr) => {
+            for i in 0..n {
+                if $ramp {
+                    a1 = _mm512_add_ps(a1, $da1);
+                    a2 = _mm512_add_ps(a2, $da2);
+                    a3 = _mm512_add_ps(a3, $da3);
+                    m0 = _mm512_add_ps(m0, $dm0);
+                    m1 = _mm512_add_ps(m1, $dm1);
+                    m2 = _mm512_add_ps(m2, $dm2);
+                }
+                let vin: __m512 = unsafe {
+                    std::mem::transmute([
+                        b0[i][0], b0[i][1], b1[i][0], b1[i][1], b2[i][0], b2[i][1], b3[i][0],
+                        b3[i][1], b4[i][0], b4[i][1], b5[i][0], b5[i][1], b6[i][0], b6[i][1],
+                        b7[i][0], b7[i][1],
+                    ])
+                };
+                let mut y = svf_step16!(vin, ic1, ic2);
+                if TWO_STAGE {
+                    y = svf_step16!(y, ic1_b, ic2_b);
+                }
+                let o: [f32; 16] = unsafe { std::mem::transmute(y) };
+                b0[i] = [o[0], o[1]];
+                b1[i] = [o[2], o[3]];
+                b2[i] = [o[4], o[5]];
+                b3[i] = [o[6], o[7]];
+                b4[i] = [o[8], o[9]];
+                b5[i] = [o[10], o[11]];
+                b6[i] = [o[12], o[13]];
+                b7[i] = [o[14], o[15]];
+            }
+        };
+    }
+
+    if !state.modulating {
+        let z = _mm512_setzero_ps();
+        run_loop16!(false, z, z, z, z, z, z);
+    } else {
+        let inv_n = _mm512_set1_ps(1.0 / n as f32);
+        let step_v = |t: [f32; 16], c: __m512| {
+            _mm512_mul_ps(_mm512_sub_ps(unsafe { std::mem::transmute(t) }, c), inv_n)
+        };
+        let (da1, da2, da3) = (
+            step_v(state.tgt_a1, a1),
+            step_v(state.tgt_a2, a2),
+            step_v(state.tgt_a3, a3),
+        );
+        let (dm0, dm1, dm2) = (
+            step_v(state.tgt_m0, m0),
+            step_v(state.tgt_m1, m1),
+            step_v(state.tgt_m2, m2),
+        );
+        run_loop16!(true, da1, da2, da3, dm0, dm1, dm2);
+        (state.a1, state.a2, state.a3) = (state.tgt_a1, state.tgt_a2, state.tgt_a3);
+        (state.m0, state.m1, state.m2) = (state.tgt_m0, state.tgt_m1, state.tgt_m2);
+        state.modulating = false;
+    }
+
+    state.ic1 = unsafe { std::mem::transmute(ic1) };
+    state.ic2 = unsafe { std::mem::transmute(ic2) };
+    if TWO_STAGE {
+        state.ic1_b = unsafe { std::mem::transmute(ic1_b) };
+        state.ic2_b = unsafe { std::mem::transmute(ic2_b) };
     }
 }
 
@@ -1946,5 +2287,170 @@ mod tests {
             );
         }
         assert!(b0.iter().flatten().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn svf8_lp2_full_and_sallen_key_8voice_match_scalar_oracle() {
+        // 1. 8-voice LP2 vs 2x 4-voice scalar oracle
+        let mut s8 = Svf8State::default();
+        let mut s4a = Svf4State::default();
+        let mut s4b = Svf4State::default();
+        for v in 0..8 {
+            let hz = 400.0 + v as f32 * 550.0;
+            let k = 0.25 + v as f32 * 0.2;
+            let g = (std::f32::consts::PI * (hz / 48_000.0)).tan();
+            let a1 = 1.0 / (1.0 + g * (g + k));
+            let a2 = g * a1;
+            let a3 = g * a2;
+            s8.a1[v * 2..v * 2 + 2].fill(a1);
+            s8.a2[v * 2..v * 2 + 2].fill(a2);
+            s8.a3[v * 2..v * 2 + 2].fill(a3);
+            if v < 4 {
+                s4a.set_voice(v, hz, k, 48_000.0);
+            } else {
+                s4b.set_voice(v - 4, hz, k, 48_000.0);
+            }
+        }
+        let mut bufs8: Vec<Vec<[f32; 2]>> = (0..8)
+            .map(|v| {
+                (0..128)
+                    .map(|i| {
+                        let t = (i as f32 + v as f32 * 7.0) * 0.17;
+                        [0.6 * t.sin(), 0.5 * (t * 1.31).cos()]
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut bufs4 = bufs8.clone();
+        {
+            let [b0, b1, b2, b3, b4, b5, b6, b7] = bufs8.as_mut_slice() else {
+                return;
+            };
+            svf_8voice_lp2_block(&mut s8, [b0, b1, b2, b3, b4, b5, b6, b7]);
+        }
+        {
+            let [b0, b1, b2, b3, b4, b5, b6, b7] = bufs4.as_mut_slice() else {
+                return;
+            };
+            svf_4voice_lp2_scalar(&mut s4a, [b0, b1, b2, b3]);
+            svf_4voice_lp2_scalar(&mut s4b, [b4, b5, b6, b7]);
+        }
+        let lp2_err = bufs8
+            .iter()
+            .zip(&bufs4)
+            .flat_map(|(a, b)| a.iter().zip(b))
+            .map(|(x, y)| (x[0] - y[0]).abs().max((x[1] - y[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(lp2_err < 1e-5, "svf_8voice_lp2 max_err={lp2_err:e}");
+
+        // 2. 8-voice full SVF (mixed Low/High/Band/Notch, steady + ramped, 2-stage) vs scalar oracle
+        let modes = [
+            Svf4Mode::Low,
+            Svf4Mode::High,
+            Svf4Mode::Band,
+            Svf4Mode::Notch,
+            Svf4Mode::Low,
+            Svf4Mode::Notch,
+            Svf4Mode::Band,
+            Svf4Mode::High,
+        ];
+        let mut f8 = Svf8FullState::default();
+        let mut f4a = Svf4FullState::default();
+        let mut f4b = Svf4FullState::default();
+        for (v, &m) in modes.iter().enumerate() {
+            let c0 =
+                cytomic_svf_coeffs(m, 500.0 + v as f32 * 300.0, 0.5 + v as f32 * 0.15, 48_000.0);
+            let c1 =
+                cytomic_svf_coeffs(m, 900.0 + v as f32 * 350.0, 0.4 + v as f32 * 0.1, 48_000.0);
+            f8.set_voice_raw(v, c0, c1, true);
+            if v < 4 {
+                f4a.set_voice_raw(v, c0, c1, true);
+            } else {
+                f4b.set_voice_raw(v - 4, c0, c1, true);
+            }
+        }
+        let mut full8: Vec<Vec<[f32; 2]>> = (0..8)
+            .map(|v| {
+                (0..128)
+                    .map(|i| {
+                        let t = (i as f32 + v as f32 * 5.0) * 0.13;
+                        [0.5 * t.sin(), 0.45 * (t * 1.19).cos()]
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut full4 = full8.clone();
+        {
+            let [b0, b1, b2, b3, b4, b5, b6, b7] = full8.as_mut_slice() else {
+                return;
+            };
+            svf_8voice_full_block::<true>(&mut f8, [b0, b1, b2, b3, b4, b5, b6, b7]);
+        }
+        {
+            let [b0, b1, b2, b3, b4, b5, b6, b7] = full4.as_mut_slice() else {
+                return;
+            };
+            svf_4voice_full_scalar::<true>(&mut f4a, [b0, b1, b2, b3]);
+            svf_4voice_full_scalar::<true>(&mut f4b, [b4, b5, b6, b7]);
+        }
+        let full_err = full8
+            .iter()
+            .zip(&full4)
+            .flat_map(|(a, b)| a.iter().zip(b))
+            .map(|(x, y)| (x[0] - y[0]).abs().max((x[1] - y[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(full_err < 1e-4, "svf_8voice_full max_err={full_err:e}");
+
+        // 3. 8-voice Sallen-Key (nonlinear & linear) vs scalar f64 oracle
+        for nonlinear in [false, true] {
+            let params: [SallenKeyVoiceParams; 8] = std::array::from_fn(|v| SallenKeyVoiceParams {
+                morph: if v % 2 == 0 { 1.0 } else { 0.65 },
+                curve: [2.065_561, 1.749_079],
+                t: std::f64::consts::PI * (400.0 + v as f64 * 450.0) / 48_000.0,
+                k: if nonlinear {
+                    0.2 + v as f64 * 0.04
+                } else {
+                    0.0
+                },
+                gain: 1.0 + v as f64 * 0.1,
+            });
+            let mut st8 = [[[0.0f64; 6]; 2]; 8];
+            let mut st_sc = st8;
+            let mut sk8: Vec<Vec<[f32; 2]>> = (0..8)
+                .map(|v| {
+                    (0..128)
+                        .map(|i| {
+                            let t = (i as f32 + v as f32 * 3.0) * 0.11;
+                            [0.4 * t.sin(), 0.35 * (t * 1.27).cos()]
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut sk_sc = sk8.clone();
+            {
+                let [b0, b1, b2, b3, b4, b5, b6, b7] = sk8.as_mut_slice() else {
+                    return;
+                };
+                let [s0, s1, s2, s3, s4, s5, s6, s7] = &mut st8;
+                sallen_key_8voice_block(
+                    [b0, b1, b2, b3, b4, b5, b6, b7],
+                    [s0, s1, s2, s3, s4, s5, s6, s7],
+                    params,
+                );
+            }
+            for ((buf, st), p) in sk_sc.iter_mut().zip(&mut st_sc).zip(params) {
+                sallen_key_block_scalar(buf, st, p.morph, p.curve, p.t, p.k, p.gain);
+            }
+            let sk_err = sk8
+                .iter()
+                .zip(&sk_sc)
+                .flat_map(|(a, b)| a.iter().zip(b))
+                .map(|(x, y)| (x[0] - y[0]).abs().max((x[1] - y[1]).abs()))
+                .fold(0.0f32, f32::max);
+            assert!(
+                sk_err < 1e-4,
+                "sallen_key_8voice(nonlinear={nonlinear}) max_err={sk_err:e}"
+            );
+        }
     }
 }

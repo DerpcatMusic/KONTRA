@@ -44,6 +44,7 @@ impl Engine {
 
     fn run_heard(
         &mut self,
+        channel: u8,
         context: CallbackContext,
         entry_of: impl Fn(&ScriptPlan) -> Option<u32>,
     ) -> Heard {
@@ -52,6 +53,9 @@ impl Engine {
             let Ok(slot) = u8::try_from(idx) else {
                 break;
             };
+            if !self.script_allows_channel(slot, channel) {
+                continue;
+            }
             let Some(entry) = self.plan.scripts.get(idx).and_then(&entry_of) else {
                 continue;
             };
@@ -102,8 +106,40 @@ impl Engine {
                     }
                     Heard::Replaced => {}
                     Heard::Passed => {
+                        let before_pressure =
+                            (self.behaviour.pressure(channel) * 127.0).round() as u8;
                         self.behaviour.set_pressure(channel, value);
                         self.refresh_channel_voices(channel, None);
+                        // Channel pressure grabs every key of the channel and fires pressure relays.
+                        let mut hits = std::mem::take(&mut self.hits);
+                        self.notes
+                            .select(&mut hits, |n| n.host.port_channel() == channel);
+                        let mut relay_keys = 0u128;
+                        for &nr in &hits {
+                            if let Some(n) = self.notes.get(nr)
+                                && n.key < 128
+                            {
+                                relay_keys |= 1u128 << n.key;
+                            }
+                        }
+                        for s in self.voices.iter().take(self.live_end) {
+                            if s.voice.is_active()
+                                && !s.voice.is_ending()
+                                && let Some(nr) = s.note
+                                && let Some(n) = self.notes.get(nr)
+                                && n.host.port_channel() == channel
+                                && n.key < 128
+                            {
+                                relay_keys |= 1u128 << n.key;
+                            }
+                        }
+                        self.pressure_stops(&hits, u128::MAX, Some(channel), value);
+                        self.hits = hits;
+                        while relay_keys != 0 {
+                            let key = relay_keys.trailing_zeros() as u8;
+                            relay_keys &= relay_keys - 1;
+                            self.pressure_relays(channel, key, before_pressure, value);
+                        }
                     }
                 }
             }
@@ -146,6 +182,30 @@ impl Engine {
             return;
         }
         self.behaviour.set_cc(channel, controller, value);
+        if controller == self.behaviour.sd3.hat.cc {
+            let (shaped_cc, delta_closed, pedal_action) = self
+                .behaviour
+                .sd3
+                .process_hat_cc(value, self.now.0, self.rate);
+            if shaped_cc != value {
+                self.behaviour.set_cc(channel, controller, shaped_cc);
+            }
+            if delta_closed > 0.005 && self.behaviour.sd3.hat.transmute_enabled {
+                self.apply_hat_transmute(channel, shaped_cc, delta_closed);
+            }
+            match pedal_action {
+                kontra_behaviour::sd3::PedalAction::Chick { key, velocity }
+                | kontra_behaviour::sd3::PedalAction::Splash { key, velocity }
+                    if !self.in_relay =>
+                {
+                    let has_zone = self.zone_index.listed(key).is_some_and(|l| !l.is_empty());
+                    if has_zone {
+                        self.trigger_pedal_hit(channel, key, velocity);
+                    }
+                }
+                _ => {}
+            }
+        }
         self.output_controller(controller, value);
         let mut hits = std::mem::take(&mut self.hits);
         match controller {
@@ -292,9 +352,11 @@ impl Engine {
     }
 
     fn run_controllers(&mut self, cc: u8) -> Heard {
-        self.run_heard(CallbackContext::Controller { cc }, |s| {
-            s.callbacks.controller
-        })
+        self.run_heard(
+            self.behaviour.channel,
+            CallbackContext::Controller { cc },
+            |s| s.callbacks.controller,
+        )
     }
 
     fn run_rpns(&mut self, channel: u8, nrpn: bool) {
@@ -377,7 +439,10 @@ impl Engine {
                 }
             }
             Heard::Replaced => {}
-            Heard::Passed => self.set_poly_at(channel, key, value),
+            Heard::Passed => {
+                self.set_poly_at(channel, key, value);
+                self.pressure_relays(channel, key, before.unwrap_or(0), value);
+            }
         }
     }
 
@@ -404,7 +469,11 @@ impl Engine {
     }
 
     pub(crate) fn run_poly_at(&mut self, key: u8) -> Heard {
-        self.run_heard(CallbackContext::PolyAt { key }, |s| s.callbacks.poly_at)
+        self.run_heard(
+            self.behaviour.channel,
+            CallbackContext::PolyAt { key },
+            |s| s.callbacks.poly_at,
+        )
     }
 }
 

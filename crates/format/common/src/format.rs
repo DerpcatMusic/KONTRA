@@ -167,6 +167,7 @@ define_formats! {
     Sf2 => ("sf2", "SoundFont 2"),
     DecentSampler => ("decentsampler", "Decent Sampler"),
     Toontrack => ("toontrack", "Toontrack"),
+    Ample => ("ample", "Ample Sound"),
     Native => ("native", "KONTRA Native"),
 }
 
@@ -446,12 +447,32 @@ pub struct LoadOptions {
 pub struct LoadCx<'a> {
     pub diag: &'a mut Notes,
     pub options: &'a LoadOptions,
+    /// User-registered library search roots (e.g. from Settings) for formats
+    /// whose presets reference external sound libraries (such as SDX/EZX).
+    pub library_roots: Vec<PathBuf>,
 }
 
 impl<'a> LoadCx<'a> {
     #[must_use]
     pub fn new(diag: &'a mut Notes, options: &'a LoadOptions) -> Self {
-        Self { diag, options }
+        Self {
+            diag,
+            options,
+            library_roots: Vec::new(),
+        }
+    }
+
+    /// Attaches user-configured library search roots to this load context.
+    #[must_use]
+    pub fn with_library_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.library_roots = roots;
+        self
+    }
+
+    /// Returns the user-configured library search roots.
+    #[must_use]
+    pub fn library_roots(&self) -> &[PathBuf] {
+        &self.library_roots
     }
 }
 

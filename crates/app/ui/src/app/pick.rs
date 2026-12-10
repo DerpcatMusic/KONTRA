@@ -9,7 +9,7 @@ use crate::kit::{self, button, list_row};
 use crate::theme::{CONTROL, HAIR, SPACE, secondary};
 
 /// The rows the list shows at once; more scroll.
-const ROWS: f64 = 8.;
+const ROWS: f32 = 8.;
 
 /// The sheet for `pick`: the names saved so far, and, to save, a name to
 /// type (a saved one clicked fills it). Open takes a name clicked.
@@ -39,7 +39,7 @@ pub(super) fn sheet(ui: &mut Ui, app: &mut App, pick: FilePick, out: &mut Vec<Ac
         false => (col(rows).gap(HAIR).w(Len::Pct(100.)))
             .scroll()
             .id("pick-list")
-            .h(ROWS * (CONTROL + 1.))
+            .h(ROWS * (CONTROL + HAIR))
             .w(Len::Pct(100.))
             .min_h(0),
     };
@@ -48,7 +48,7 @@ pub(super) fn sheet(ui: &mut Ui, app: &mut App, pick: FilePick, out: &mut Vec<Ac
     let mut submitted = false;
     if pick.save {
         let field = kit::field(ui, "pick-name", "Name", &mut app.view.pick_name);
-        submitted = field.changed.submitted;
+        submitted = kit::text_submitted(ui, "pick-name");
         items.push(field.el);
     }
     let go = button(ui, "pick-go", verb, false);

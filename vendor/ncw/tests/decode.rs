@@ -506,6 +506,76 @@ fn edited_public_reader_fields_are_revalidated() {
 
 /// Decode speed over real files, and a checksum of the samples to compare
 /// builds: `NCW_BENCH=<folder of .ncw> cargo test --release -p ncw --test
+#[test]
+fn extra_aligned_padding_after_block_table_is_accepted() {
+    let block = synth::block(10, 2, 0, &synth::pack(&vec![0; 512], 2));
+    let mut file = synth::file(1, 16, 512, &[block]);
+    // Insert 16 bytes of metadata/padding between sentinel (offset 128) and data_offset.
+    file.splice(128..128, [0xAA; 16]);
+    file[24..28].copy_from_slice(&144u32.to_le_bytes()); // data_offset = 128 + 16
+    let (_, samples) = decode(file).unwrap();
+    assert_eq!(samples.len(), 512);
+    assert!(samples.iter().all(|&s| s == 10));
+}
+
+#[test]
+fn multichannel_paired_mid_side_decodes_and_odd_channel_mid_side_fails() {
+    let m0 = ramp(100);
+    let s0 = ramp(-50);
+    let m1 = ramp(200);
+    let s1 = ramp(25);
+    let group = [
+        synth::block(0, -16, synth::MID_SIDE, &synth::pack(&m0, 16)),
+        synth::block(0, -16, synth::MID_SIDE, &synth::pack(&s0, 16)),
+        synth::block(0, -16, synth::MID_SIDE, &synth::pack(&m1, 16)),
+        synth::block(0, -16, synth::MID_SIDE, &synth::pack(&s1, 16)),
+    ]
+    .concat();
+    let (_, samples) = decode(synth::file(4, 16, 512, &[group])).unwrap();
+    assert_eq!(samples.len(), 4 * 512);
+    for i in 0..512 {
+        assert_eq!(samples[4 * i], m0[i] + s0[i]);
+        assert_eq!(samples[4 * i + 1], m0[i] - s0[i]);
+        assert_eq!(samples[4 * i + 2], m1[i] + s1[i]);
+        assert_eq!(samples[4 * i + 3], m1[i] - s1[i]);
+    }
+
+    // Odd 3-channel mid/side must still be rejected.
+    let odd_group = [
+        synth::block(0, -16, synth::MID_SIDE, &synth::pack(&m0, 16)),
+        synth::block(0, -16, 0, &synth::pack(&s0, 16)),
+        synth::block(0, -16, 0, &synth::pack(&m1, 16)),
+    ]
+    .concat();
+    assert!(decode(synth::file(3, 16, 512, &[odd_group])).is_err());
+}
+
+#[test]
+fn decode_group_fixed_handles_bits_zero_matching_reader() {
+    let values = ramp(-250);
+    let body: Vec<u8> = values
+        .iter()
+        .flat_map(|v| v.to_le_bytes()[..2].to_vec())
+        .collect();
+    let block = synth::block(0, 0, 0, &body);
+    let file = synth::file(1, 16, 512, &[block]);
+    let mut reader = NcwReader::read(std::io::Cursor::new(&file)).unwrap();
+    let expected = reader.decode_block(0).unwrap()[0].clone();
+    let start = reader.header.data_offset as usize;
+    let end = start + reader.header.data_size as usize;
+    let mut out = [[0i32; 512]; 2];
+    let frames = ncw::decode_group_fixed(
+        &file[start..end],
+        &reader.header,
+        reader.sample_format,
+        0,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(frames, 512);
+    assert_eq!(&out[0][..frames], expected.as_slice());
+}
+
 /// decode bench -- --ignored --nocapture` (at most 64 files, from memory).
 #[test]
 #[ignore = "benchmark"]

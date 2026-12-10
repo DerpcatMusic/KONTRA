@@ -9,10 +9,17 @@
 //! `(220, 7)` so semi-transparent drop shadows are excluded from click hits.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::SystemTime;
+
+use kontra_format::io::ReadAt;
 
 use crate::config::Unknowns;
 use crate::text::{self, Node, TextError};
+use crate::ttfs;
 
 /// Default `EdgeDetection` values (`threshold`, `step`) per B18.
 pub const DEFAULT_EDGE_THRESHOLD: u8 = 220;
@@ -347,23 +354,34 @@ pub struct GraphicsIndex {
     by_base: HashMap<String, Vec<String>>,
 }
 
+const GRAPHICS_FOLDERS: [&str; 3] = ["GraphicsV3", "GraphicsV2", "Graphics"];
+
 impl GraphicsIndex {
-    /// Scans `<lib_dir>/GraphicsV3` (or `Graphics` fallback) for PNG files.
+    /// Scans `<lib_dir>/{GraphicsV3,GraphicsV2,Graphics}` (directory or packed
+    /// `ttfs` archive) for PNG files.
     #[must_use]
     pub fn scan(lib_dir: &Path) -> Option<Self> {
-        let (prefix, root) = if lib_dir.join("GraphicsV3").is_dir() {
-            ("GraphicsV3".to_owned(), lib_dir.join("GraphicsV3"))
-        } else if lib_dir.join("Graphics").is_dir() {
-            ("Graphics".to_owned(), lib_dir.join("Graphics"))
-        } else {
-            return None;
-        };
+        for folder in GRAPHICS_FOLDERS {
+            let candidate = lib_dir.join(folder);
+            if candidate.is_dir() {
+                return Some(Self::scan_dir(folder, &candidate));
+            }
+            if candidate.is_file()
+                && let Some(idx) = Self::scan_ttfs(folder, &candidate)
+            {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn scan_dir(prefix: &str, root: &Path) -> Self {
         let mut index = Self {
-            prefix,
+            prefix: prefix.to_owned(),
             by_rel: HashMap::new(),
             by_base: HashMap::new(),
         };
-        let mut stack = vec![root.clone()];
+        let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
@@ -377,27 +395,52 @@ impl GraphicsIndex {
                     .extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-                    && let Ok(rel) = p.strip_prefix(&root)
+                    && let Ok(rel) = p.strip_prefix(root)
                 {
                     let rel_str = rel.to_string_lossy().replace('\\', "/");
-                    let stem = rel_str
-                        .strip_suffix(".png")
-                        .or_else(|| rel_str.strip_suffix(".PNG"))
-                        .unwrap_or(&rel_str);
-                    let lib_rel = format!("{}/{rel_str}", index.prefix);
-                    let key = stem.to_ascii_lowercase();
-                    index.by_rel.insert(key.clone(), lib_rel.clone());
-                    if let Some(base) = key.rsplit('/').next() {
-                        index
-                            .by_base
-                            .entry(base.to_owned())
-                            .or_default()
-                            .push(lib_rel);
-                    }
+                    index.insert_entry(&rel_str);
                 }
             }
         }
-        Some(index)
+        index
+    }
+
+    fn scan_ttfs(prefix: &str, archive: &Path) -> Option<Self> {
+        let f = File::open(archive).ok()?;
+        let len = f.metadata().ok()?.len();
+        let members = ttfs::index(&f, len).ok()?;
+        let mut index = Self {
+            prefix: prefix.to_owned(),
+            by_rel: HashMap::new(),
+            by_base: HashMap::new(),
+        };
+        for m in members {
+            let norm = m.path.replace('\\', "/");
+            if norm
+                .rsplit('.')
+                .next()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+            {
+                index.insert_entry(&norm);
+            }
+        }
+        (!index.by_rel.is_empty()).then_some(index)
+    }
+
+    fn insert_entry(&mut self, rel_str: &str) {
+        let stem = rel_str
+            .strip_suffix(".png")
+            .or_else(|| rel_str.strip_suffix(".PNG"))
+            .unwrap_or(rel_str);
+        let lib_rel = format!("{}/{rel_str}", self.prefix);
+        let key = stem.to_ascii_lowercase();
+        self.by_rel.insert(key.clone(), lib_rel.clone());
+        if let Some(base) = key.rsplit('/').next() {
+            self.by_base
+                .entry(base.to_owned())
+                .or_default()
+                .push(lib_rel);
+        }
     }
 
     /// Builds an index directly from a list of library-relative PNG paths
@@ -480,19 +523,139 @@ impl GraphicsIndex {
         }
         None
     }
+
+    /// Resolves a stand picture for `name` at `angle`, falling back to
+    /// position-named stands (`<pos_name>-Stativ`, `<pos_name>Stand`) when an
+    /// authored stand stem is absent from disk (e.g. `SL-Avatar` Cowbell's
+    /// `PercussionStand_C` -> `Stand/Cowbell-Stativ.png`).
+    #[must_use]
+    pub fn resolve_stand(&self, name: &str, angle: u8, pos_name: &str) -> Option<&str> {
+        if let Some(hit) = self.resolve(name, angle, Some("Stand")) {
+            return Some(hit);
+        }
+        let pos = pos_name.trim();
+        if name.trim().is_empty() || pos.is_empty() {
+            return None;
+        }
+        for fallback in [format!("{pos}-Stativ"), format!("{pos}Stand")] {
+            if let Some(hit) = self.resolve(&fallback, angle, Some("Stand")) {
+                return Some(hit);
+            }
+        }
+        None
+    }
 }
 
-/// Reads and parses `<lib_dir>/GraphicsV3/KitLayout` (or `Graphics/KitLayout`).
+type TtfsEntryMap = HashMap<String, (u64, u64)>;
+
+struct CachedTtfsIndex {
+    stamp: (Option<SystemTime>, u64),
+    entries: Arc<TtfsEntryMap>,
+}
+
+static TTFS_INDEX_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedTtfsIndex>>> =
+    LazyLock::new(Mutex::default);
+
+fn cached_ttfs_index(archive: &Path) -> Option<Arc<TtfsEntryMap>> {
+    let meta = std::fs::metadata(archive).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let stamp = (meta.modified().ok(), meta.len());
+    {
+        let guard = TTFS_INDEX_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(hit) = guard.get(archive)
+            && hit.stamp == stamp
+        {
+            return Some(Arc::clone(&hit.entries));
+        }
+    }
+    let f = File::open(archive).ok()?;
+    let members = ttfs::index(&f, stamp.1).ok()?;
+    let mut map = HashMap::with_capacity(members.len());
+    for m in members {
+        let key = m.path.replace('\\', "/").to_ascii_lowercase();
+        map.insert(key, (m.offset, m.size));
+    }
+    let entries = Arc::new(map);
+    let mut guard = TTFS_INDEX_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if guard.len() >= 16 {
+        guard.clear();
+    }
+    guard.insert(
+        archive.to_path_buf(),
+        CachedTtfsIndex {
+            stamp,
+            entries: Arc::clone(&entries),
+        },
+    );
+    Some(entries)
+}
+
+/// Reads and parses `<lib_dir>/{GraphicsV3,GraphicsV2,Graphics}/KitLayout`
+/// (loose directory file or packed inside a `ttfs` graphics archive).
 #[must_use]
 pub fn read_layout(lib_dir: &Path) -> Option<KitLayout> {
-    let path = [
-        lib_dir.join("GraphicsV3/KitLayout"),
-        lib_dir.join("Graphics/KitLayout"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())?;
-    let bytes = std::fs::read(path).ok()?;
-    parse_bytes(&bytes).ok()
+    for folder in GRAPHICS_FOLDERS {
+        let loose = lib_dir.join(folder).join("KitLayout");
+        if loose.is_file()
+            && let Ok(bytes) = std::fs::read(loose)
+            && let Ok(layout) = parse_bytes(&bytes)
+        {
+            return Some(layout);
+        }
+        if let Some(bytes) = read_ttfs_slice(&lib_dir.join(folder), "KitLayout", None)
+            && let Ok(layout) = parse_bytes(&bytes)
+        {
+            return Some(layout);
+        }
+    }
+    None
+}
+
+/// Reads bytes of a library-relative graphics asset (`"GraphicsV3/..."`, etc.),
+/// supporting both unpacked files and packed `ttfs` graphics archives.
+#[must_use]
+pub fn read_asset_bytes(lib_dir: &Path, lib_rel: &str) -> Option<Vec<u8>> {
+    let direct = lib_dir.join(lib_rel);
+    if direct.is_file() {
+        return std::fs::read(direct).ok();
+    }
+    let norm = lib_rel.replace('\\', "/");
+    let (folder, inner) = norm.split_once('/')?;
+    read_ttfs_slice(&lib_dir.join(folder), inner, None)
+}
+
+/// Reads at most `max_bytes` from the start of a library-relative graphics
+/// asset (loose file or packed `ttfs` archive) without reading the full file.
+#[must_use]
+pub fn read_asset_prefix(lib_dir: &Path, lib_rel: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let direct = lib_dir.join(lib_rel);
+    if direct.is_file() {
+        let f = File::open(direct).ok()?;
+        let mut buf = Vec::with_capacity(max_bytes.min(4096));
+        f.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+        return Some(buf);
+    }
+    let norm = lib_rel.replace('\\', "/");
+    let (folder, inner) = norm.split_once('/')?;
+    read_ttfs_slice(&lib_dir.join(folder), inner, Some(max_bytes))
+}
+
+fn read_ttfs_slice(archive: &Path, member_path: &str, limit: Option<usize>) -> Option<Vec<u8>> {
+    let entries = cached_ttfs_index(archive)?;
+    let key = member_path.replace('\\', "/").to_ascii_lowercase();
+    let &(offset, raw_size) = entries.get(&key)?;
+    let full = usize::try_from(raw_size).ok()?;
+    let size = limit.map_or(full, |max| full.min(max));
+    let f = File::open(archive).ok()?;
+    let mut buf = vec![0u8; size];
+    f.read_exact_at(offset, &mut buf).ok()?;
+    Some(buf)
 }
 
 /// Number of vertical frames in an animation strip PNG.
@@ -631,12 +794,70 @@ EZXId SL-TEST
     }
 
     #[test]
+    fn stand_fallback_resolves_missing_percussion_stand_without_hijacking_valid_stands() {
+        let index = GraphicsIndex::from_paths(
+            "GraphicsV3",
+            [
+                "GraphicsV3/Stand/SnareStand.png",
+                "GraphicsV3/Stand/Cowbell-Stativ.png",
+                "GraphicsV3/Stand/Cowbell-Stativ_L.png",
+            ],
+        );
+        // Exact match wins untouched.
+        assert_eq!(
+            index.resolve_stand("SnareStand", 3, "Snare"),
+            Some("GraphicsV3/Stand/SnareStand.png")
+        );
+        // Missing `PercussionStand_C` falls back to `Cowbell-Stativ.png` for Cowbell.
+        assert_eq!(
+            index.resolve_stand("PercussionStand_C", 2, "Cowbell"),
+            Some("GraphicsV3/Stand/Cowbell-Stativ.png")
+        );
+        // Empty stand name never invents a stand.
+        assert_eq!(index.resolve_stand("", 2, "Cowbell"), None);
+    }
+
+    #[test]
+    fn packed_ttfs_graphics_read_prefix_and_full_bytes_via_cached_index() {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(488u32.to_be_bytes());
+        png.extend(402u32.to_be_bytes());
+        png.extend([8, 6, 0, 0, 0]);
+        png.extend(vec![0xAA; 128]);
+        let members: [(&str, &[u8]); 2] = [
+            ("KitLayout", b"EZXId SL-TTFS-TEST\n"),
+            ("Kick/1822GMS_R.png", &png),
+        ];
+        let dir = std::env::temp_dir().join(format!("kontra-layout-ttfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("GraphicsV3"), ttfs::write(&members)).unwrap();
+
+        let gfx = GraphicsIndex::scan(&dir).expect("packed GraphicsV3 scans");
+        assert_eq!(
+            gfx.resolve("1822GMS", 3, Some("Kick")),
+            Some("GraphicsV3/Kick/1822GMS_R.png")
+        );
+        assert_eq!(
+            read_layout(&dir).and_then(|l| l.ezx_id),
+            Some("SL-TTFS-TEST".to_owned())
+        );
+        let prefix = read_asset_prefix(&dir, "GraphicsV3/Kick/1822GMS_R.png", 24).unwrap();
+        assert_eq!(prefix.len(), 24);
+        assert_eq!(&prefix[..24], &png[..24]);
+        let full = read_asset_bytes(&dir, "GraphicsV3/Kick/1822GMS_R.png").unwrap();
+        assert_eq!(full, png);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn parses_real_avatar_kit_layout_when_installed() {
-        let dir = Path::new("/data/main/Libraries/Superior Drummer/EZDrummer/SL-Avatar");
-        if !dir.join("GraphicsV3/KitLayout").is_file() {
+        let Some(dir) = crate::format::installed_library("SL-Avatar") else {
             // silent-skip-ok: installed SL-Avatar SDX library is not in CI
             return;
-        }
+        };
+        let dir = dir.as_path();
         let layout = read_layout(dir).expect("Avatar KitLayout parses");
         assert!(layout.unknown.0.is_empty(), "{:?}", layout.unknown);
         assert!(!layout.positions.is_empty());

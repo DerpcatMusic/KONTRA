@@ -22,6 +22,7 @@ pub(crate) struct Cache {
 /// Words a read copies to the stack at a time (4 KiB).
 const CHUNK_WORDS: usize = 512;
 
+#[repr(align(128))]
 struct Slot {
     /// Odd while the I/O thread writes the slot.
     generation: AtomicU32,
@@ -231,5 +232,18 @@ mod tests {
         }
         writer.join().unwrap();
         assert!(good > 0 || cache.read(0, tag(1, 0), FMT, 0, &mut out, None));
+    }
+
+    /// The audio thread sets `touched` on one slot while the I/O thread
+    /// rewrites a neighbour: no two slots may share a coherence unit (128 B:
+    /// Apple's line, and x86's adjacent-line prefetch pair).
+    #[test]
+    fn no_two_slots_share_a_cache_line_pair() {
+        assert!(std::mem::align_of::<Slot>() >= 128);
+        let cache = Cache::new(4, 8);
+        let a = std::ptr::from_ref(&cache.slots[0]) as usize;
+        let b = std::ptr::from_ref(&cache.slots[1]) as usize;
+        assert_eq!(a % 128, 0);
+        assert!(b - a >= 128, "slots {} bytes apart", b - a);
     }
 }

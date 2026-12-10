@@ -98,7 +98,7 @@ static FIXED: [(ir::Stage, ir::Section); 2] = [
     ),
 ];
 
-/// The record's knobs, each 0..=1, as the engine's waveshaper.
+/// The record's knobs, each 0..=1, as the engine's waveshaper (stereo).
 pub fn dstortion(
     volume: f32,
     tone: f32,
@@ -106,6 +106,19 @@ pub fn dstortion(
     bass: f32,
     mid: f32,
     treble: f32,
+) -> ir::EffectKind {
+    dstortion_mono(volume, tone, drive, bass, mid, treble, false)
+}
+
+/// The record's knobs plus mono switch (`$ENGINE_PAR_DS_MONO`).
+pub fn dstortion_mono(
+    volume: f32,
+    tone: f32,
+    drive: f32,
+    bass: f32,
+    mid: f32,
+    treble: f32,
+    mono: bool,
 ) -> ir::EffectKind {
     let [volume, tone, drive, bass, mid, treble] =
         [volume, tone, drive, bass, mid, treble].map(|x| x.clamp(0.0, 1.0));
@@ -137,12 +150,20 @@ pub fn dstortion(
         bright * both[2],
     ]
     .map(|v| v * gain * slope);
-    ir::EffectKind::Shaper(ir::Shaper {
-        pre_lowpass_hz: None,
-        curve: ir::DriveCurve::Table {
+    let curve = if mono {
+        ir::DriveCurve::MonoTable {
             drive: 2.0 * gain / 127.0,
             points: std::borrow::Cow::Borrowed(&POINTS),
-        },
+        }
+    } else {
+        ir::DriveCurve::Table {
+            drive: 2.0 * gain / 127.0,
+            points: std::borrow::Cow::Borrowed(&POINTS),
+        }
+    };
+    ir::EffectKind::Shaper(ir::Shaper {
+        pre_lowpass_hz: None,
+        curve,
         lowpass_hz: None,
         highpass_hz: None,
         sections: ir::Sections::new(
@@ -166,18 +187,29 @@ pub static MODULE: crate::module::Module = crate::module::Module {
     name: "Distortion",
     script_type: 36,
     mix: crate::module::MixMode::InPlace,
-    knobs: crate::module::KNOBS.split_at(6).0,
-    build: |p| {
-        let [volume, tone, drive, bass, mid, treble] = *p else {
-            return None;
-        };
-        Some(dstortion(volume, tone, drive, bass, mid, treble))
+    knobs: crate::module::KNOBS.split_at(7).0,
+    build: |p| match *p {
+        [volume, tone, drive, bass, mid, treble] => Some(dstortion_mono(
+            volume, tone, drive, bass, mid, treble, false,
+        )),
+        [volume, tone, drive, bass, mid, treble, mono] => Some(dstortion_mono(
+            volume,
+            tone,
+            drive,
+            bass,
+            mid,
+            treble,
+            mono >= 0.5,
+        )),
+        _ => None,
     },
 };
 
 pub fn model(public: &[u8]) -> Option<ir::KnobModel> {
-    let saved: [f32; 6] = crate::module::Cursor::new(public).f32_array()?;
-    Some(MODULE.knob_model(&saved))
+    let [volume, tone, drive, bass, mid, treble]: [f32; 6] =
+        crate::module::Cursor::new(public).f32_array()?;
+    let mono_f = crate::module::bool_f(mono(public));
+    Some(MODULE.knob_model(&[volume, tone, drive, bass, mid, treble, mono_f]))
 }
 
 /// Whether the record's mono switch is on (not carried).
@@ -187,11 +219,12 @@ pub fn mono(public: &[u8]) -> bool {
 }
 
 /// The KSP names of [`model`]'s knobs.
-pub fn rows() -> [(&'static str, ir::KnobTarget, ir::Law); 6] {
+pub fn rows() -> [(&'static str, ir::KnobTarget, ir::Law); 7] {
     crate::knob_rows!(
         "DS_";
         0 => VOLUME: unit, 1 => TONE: unit, 2 => DRIVE: unit,
         3 => BASS: unit, 4 => MID: unit, 5 => TREBLE: unit,
+        6 => MONO: raw,
     )
 }
 

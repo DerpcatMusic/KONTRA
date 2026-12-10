@@ -51,6 +51,7 @@ pub fn registry() -> &'static Registry {
             .register(kontra_format_decentsampler::DecentSampler)
             .register(kontra_format_sf2::Sf2)
             .register(kontra_format_toontrack::Toontrack)
+            .register(kontra_format_ample::Ample)
             .register(kontra_format_uvi::Uvi)
             .register(kontra_format_kontakt::Kontakt);
         reg
@@ -76,6 +77,8 @@ pub struct Loaded {
     pub pages: Vec<Option<kontra_lua::Ui>>,
     pub persist: Vec<crate::persist::Vars>,
     pub symbols: Vec<Box<[Box<str>]>>,
+    /// Per-compiled script slot metadata `(name, language, source)` for Editor Mode.
+    pub script_meta: Vec<(String, String, String)>,
     pub lua_runtimes: Vec<(Arc<kontra_lua::RuntimeChannel>, String)>,
     pub lua_slot_samples: HashMap<(u32, u16), (PathBuf, u64)>,
 }
@@ -108,6 +111,16 @@ pub fn read_saved_with_options(
     known: &[PathBuf],
     overrides: &BTreeMap<String, String>,
 ) -> Result<ir::Instrument, Error> {
+    read_saved_with_roots(path, saved, known, &[], overrides)
+}
+
+pub fn read_saved_with_roots(
+    path: &Path,
+    saved: &[Vec<String>],
+    known: &[PathBuf],
+    roots: &[PathBuf],
+    overrides: &BTreeMap<String, String>,
+) -> Result<ir::Instrument, Error> {
     if let Some(user) = crate::presets::read(path) {
         let saved = if saved.is_empty() {
             &user.scripts
@@ -117,7 +130,7 @@ pub fn read_saved_with_options(
         // The preset's own load options, with the caller's over them.
         let mut options = user.load_overrides.clone();
         options.extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
-        let mut out = read_saved_with_options(&user.base, saved, known, &options)?;
+        let mut out = read_saved_with_roots(&user.base, saved, known, roots, &options)?;
         for (script, saved) in out.scripts.iter_mut().zip(saved) {
             script.saved.clone_from(saved);
         }
@@ -126,13 +139,13 @@ pub fn read_saved_with_options(
         }
         return Ok(out);
     }
-    let Some(key) = read_key_with_options(path, saved, known, overrides) else {
-        return read_file(path, saved, known, overrides);
+    let Some(key) = read_key_with_roots(path, saved, known, roots, overrides) else {
+        return read_file(path, saved, known, roots, overrides);
     };
     if let Some(hit) = recalled(&key) {
         return Ok(hit);
     }
-    let out = read_file(path, saved, known, overrides)?;
+    let out = read_file(path, saved, known, roots, overrides)?;
     remember(key, &out);
     Ok(out)
 }
@@ -142,6 +155,7 @@ pub(crate) type ReadKey = (
     Option<std::time::SystemTime>,
     u64,
     Vec<Vec<String>>,
+    Vec<PathBuf>,
     Vec<PathBuf>,
     BTreeMap<String, String>,
     u64,
@@ -156,13 +170,14 @@ pub fn reads_translated() -> u64 {
 }
 
 pub(crate) fn read_key(path: &Path, saved: &[Vec<String>], known: &[PathBuf]) -> Option<ReadKey> {
-    read_key_with_options(path, saved, known, &BTreeMap::new())
+    read_key_with_roots(path, saved, known, &[], &BTreeMap::new())
 }
 
-pub(crate) fn read_key_with_options(
+pub(crate) fn read_key_with_roots(
     path: &Path,
     saved: &[Vec<String>],
     known: &[PathBuf],
+    roots: &[PathBuf],
     overrides: &BTreeMap<String, String>,
 ) -> Option<ReadKey> {
     let meta = path.ancestors().find_map(|p| std::fs::metadata(p).ok())?;
@@ -172,6 +187,7 @@ pub(crate) fn read_key_with_options(
         meta.len(),
         saved.to_vec(),
         known.to_vec(),
+        roots.to_vec(),
         overrides.clone(),
         kontra_format::moved_generation(),
     ))
@@ -190,6 +206,7 @@ fn read_file(
     path: &Path,
     saved: &[Vec<String>],
     known: &[PathBuf],
+    roots: &[PathBuf],
     overrides: &BTreeMap<String, String>,
 ) -> Result<ir::Instrument, Error> {
     if let Some((multi, slot)) = multi_slot(path) {
@@ -228,7 +245,8 @@ fn read_file(
                 known_instruments: known.to_vec(),
                 overrides: overrides.clone(),
             };
-            Ok(fmt.load(&EntryRef::new(path), &mut LoadCx::new(&mut notes, &options))?)
+            let mut cx = LoadCx::new(&mut notes, &options).with_library_roots(roots.to_vec());
+            Ok(fmt.load(&EntryRef::new(path), &mut cx)?)
         }
         None => {
             Err(FormatError::unsupported(path, "no registered format recognizes this file").into())
@@ -352,6 +370,7 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
     let scripts_start = Instant::now();
     let (mut faces_time, mut faces, mut pages) = (Duration::ZERO, Vec::new(), Vec::new());
     let (mut persist, mut symbols, mut lua_runtimes) = (Vec::new(), Vec::new(), Vec::new());
+    let mut script_meta = Vec::new();
     diagnostics.extend(instrument.diagnostics);
     plan.knob_blends = instrument.knob_blends.clone();
     plan.knob_lfos = instrument.knob_lfos.clone();
@@ -362,7 +381,9 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
             COMPILES.fetch_add(1, Ordering::Relaxed);
             match kontra_lua::compile(&script.source, &lua_modules(script), &script.saved) {
                 Ok(mut compiled) => {
-                    lua_runtimes.push((compiled.enable_runtime(), lua_script_dir(script)));
+                    let runtime = compiled.enable_runtime();
+                    runtime.set_sample_rate(rate);
+                    lua_runtimes.push((runtime, lua_script_dir(script)));
                     persist.push(crate::persist::Vars::lua(n, &compiled.ui));
                     pages.push(Some(std::mem::take(&mut compiled.ui)));
                     let slot = u8::try_from(plan.scripts.len()).unwrap_or(u8::MAX);
@@ -385,7 +406,18 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                             });
                         }
                     }
-                    plan.scripts.push(crate::script::lua_plan(compiled));
+                    let mut planned = crate::script::lua_plan(compiled);
+                    planned.midi_channel = script.midi_channel;
+                    plan.scripts.push(planned);
+                    script_meta.push((
+                        if script.name.is_empty() {
+                            format!("Slot {}", n + 1)
+                        } else {
+                            script.name.clone()
+                        },
+                        "Luau".to_owned(),
+                        script.source.clone(),
+                    ));
                     symbols.push(Box::default());
                     faces.push(None);
                 }
@@ -412,6 +444,7 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
             Ok(compiled) => {
                 conditions.clone_from(&compiled.conditions);
                 let mut planned = crate::script::plan(&compiled, &script.saved, &script.data);
+                planned.midi_channel = script.midi_channel;
                 planned.source_folder =
                     crate::script::source_folder(instrument.source_path.as_deref());
                 planned.library_folder = crate::script::folder(instrument.library_path.as_deref());
@@ -458,6 +491,15 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                     }
                 }
                 plan.scripts.push(planned);
+                script_meta.push((
+                    if script.name.is_empty() {
+                        format!("Slot {}", n + 1)
+                    } else {
+                        script.name.clone()
+                    },
+                    "KSP".to_owned(),
+                    script.source.clone(),
+                ));
                 symbols.push(compiled.symbols.clone().into_boxed_slice());
                 let start = Instant::now();
                 let mut face = crate::ui::Face::of(&compiled, &script.data);
@@ -515,6 +557,7 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
         pages,
         persist,
         symbols,
+        script_meta,
         lua_runtimes,
         lua_slot_samples,
     }
@@ -601,6 +644,7 @@ mod tests {
             links: Vec::new(),
             container: None,
             player: false,
+            midi_channel: None,
         };
         let set = "on init\nSET_CONDITION(NO_SYS_SCRIPT_PEDAL)\nSET_CONDITION(NO_SYS_SCRIPT_RLS_TRIG)\nend on";
         let reset = "on init\nRESET_CONDITION(NO_SYS_SCRIPT_PEDAL)\nend on";

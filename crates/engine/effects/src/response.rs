@@ -21,6 +21,7 @@ pub fn response(sample: &ir::Sample, impulse: &ir::Impulse, rate: u32) -> Result
         let at = impulse
             .cuts
             .and_then(|c| c.crossover)
+            .or(impulse.er_lr_boundary)
             .unwrap_or_else(|| kontra_dsp::reverb::shape::split([&left, &right], from));
         let at = ((left.len() as f32 * at.clamp(0.0, 1.0)) as usize).min(left.len());
         let [early, late] = impulse.size;
@@ -37,9 +38,13 @@ pub fn response(sample: &ir::Sample, impulse: &ir::Impulse, rate: u32) -> Result
             early: c.early,
             late: c.late,
             // None: where the response's decay turns diffuse.
-            crossover: boundary.or(c.crossover).or_else(|| {
-                (c.early != c.late).then(|| kontra_dsp::reverb::shape::split([&left, &right], from))
-            }),
+            crossover: boundary
+                .or(c.crossover)
+                .or(impulse.er_lr_boundary)
+                .or_else(|| {
+                    (c.early != c.late)
+                        .then(|| kontra_dsp::reverb::shape::split([&left, &right], from))
+                }),
         };
         left = kontra_dsp::reverb::shape::cut(&left, from, &c);
         right = kontra_dsp::reverb::shape::cut(&right, from, &c);
@@ -61,7 +66,14 @@ pub fn response(sample: &ir::Sample, impulse: &ir::Impulse, rate: u32) -> Result
     for c in [&mut left, &mut right] {
         c.splice(0..0, std::iter::repeat_n(0.0, delay));
     }
-    Ok(resample(left, right, from, rate, impulse.normalize))
+    Ok(resample_with_divisor(
+        left,
+        right,
+        from,
+        rate,
+        impulse.rate_divisor,
+        impulse.normalize,
+    ))
 }
 
 /// The first `max(2, length·frames)` frames of each channel, faded to
@@ -93,11 +105,12 @@ pub struct Response {
     pub right: Vec<f32>,
 }
 
-fn resample(
+fn resample_with_divisor(
     mut left: Vec<f32>,
     mut right: Vec<f32>,
     from: u32,
     to: u32,
+    rate_divisor: f32,
     normal: Option<ir::Normalize>,
 ) -> Response {
     if let Some(n) = normal.filter(|n| !n.after_resample) {
@@ -106,10 +119,30 @@ fn resample(
     let most = MAX_RESPONSE as usize;
     let mut left = kontra_dsp::reverb::shape::resample(&left, from, to, most);
     let mut right = kontra_dsp::reverb::shape::resample(&right, from, to, most);
+    if rate_divisor.is_finite() && rate_divisor > 1.01 {
+        let sub_rate = ((to as f32 / rate_divisor).round() as u32).clamp(4_000, to.max(4_000));
+        if sub_rate < to {
+            left = kontra_dsp::reverb::shape::resample(&left, to, sub_rate, most);
+            left = kontra_dsp::reverb::shape::resample(&left, sub_rate, to, most);
+            right = kontra_dsp::reverb::shape::resample(&right, to, sub_rate, most);
+            right = kontra_dsp::reverb::shape::resample(&right, sub_rate, to, most);
+        }
+    }
     if let Some(n) = normal.filter(|n| n.after_resample) {
         normalize(&mut left, &mut right, n);
     }
     Response { left, right }
+}
+
+#[cfg(test)]
+fn resample(
+    left: Vec<f32>,
+    right: Vec<f32>,
+    from: u32,
+    to: u32,
+    normal: Option<ir::Normalize>,
+) -> Response {
+    resample_with_divisor(left, right, from, to, 1.0, normal)
 }
 
 fn normalize(left: &mut [f32], right: &mut [f32], n: ir::Normalize) {

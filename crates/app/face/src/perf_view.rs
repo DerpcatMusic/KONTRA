@@ -102,6 +102,7 @@ fn walk(controls: &Json, path: &str, parent: Option<&str>, view: &mut View) {
         let sigil = match kind {
             ControlKind::Table => '%',
             ControlKind::TextEdit => '@',
+            ControlKind::Xy => '?',
             _ => '$',
         };
         let name = format!("{sigil}{path}");
@@ -112,13 +113,12 @@ fn walk(controls: &Json, path: &str, parent: Option<&str>, view: &mut View) {
     }
 }
 
-/// `index` values seen in Creator Tools files.
-// ponytail: 2 and the waveform/xy/file selector types have not been seen in
-// an installed library yet; they are skipped and reported until one is.
+/// `index` values in Creator Tools `.nckp` files (0 = Panel, 1..15 = controls).
 fn kind(index: i64) -> Option<ControlKind> {
     Some(match index {
         0 => ControlKind::Panel,
         1 => ControlKind::Button,
+        2 => ControlKind::FileSelector,
         3 => ControlKind::Knob,
         4 => ControlKind::Label,
         5 => ControlKind::LevelMeter,
@@ -128,6 +128,10 @@ fn kind(index: i64) -> Option<ControlKind> {
         9 => ControlKind::Table,
         10 => ControlKind::TextEdit,
         11 => ControlKind::ValueEdit,
+        12 => ControlKind::Waveform,
+        13 => ControlKind::Wavetable,
+        14 => ControlKind::Xy,
+        15 => ControlKind::MouseArea,
         _ => return None,
     })
 }

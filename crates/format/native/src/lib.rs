@@ -14,6 +14,8 @@ pub mod schema;
 
 use std::path::Path;
 
+use schema::{RelayOnSpec, RelaySpec};
+
 use kontra_format::builder::SamplePool;
 use kontra_format::{
     Confidence, EntryRef, Format, FormatError, FormatId, LoadCx, Notes, ProtectionStatus,
@@ -345,6 +347,7 @@ pub fn to_ir(spec: &InstrumentSpec, base: &Path) -> Result<ir::Instrument, Error
                 decay: g.envelope.decay.max(0.0),
                 sustain: g.envelope.sustain.clamp(0.0, 1.0),
                 release: g.envelope.release.max(0.0),
+                release_delay: 0.0,
                 attack_shape: g.envelope.attack_shape,
                 decay_shape: g.envelope.decay_shape,
                 release_shape: g.envelope.release_shape,
@@ -361,12 +364,26 @@ pub fn to_ir(spec: &InstrumentSpec, base: &Path) -> Result<ir::Instrument, Error
             start,
             polyphony: g.polyphony,
             voice_group: g.voice_group,
-            off_by: g.off_by,
+            off_by: g.off_by.clone(),
             bus: g.bus,
             generator: g
                 .generator
                 .as_ref()
                 .map(|gen_spec| map_generator(gen_spec, base, &mut pool, &mut notes)),
+            relays: g
+                .relays
+                .iter()
+                .map(|r| ir::Relay {
+                    on: match r.on {
+                        RelayOnSpec::NoteOff => ir::RelayOn::NoteOff,
+                        RelayOnSpec::Aftertouch { threshold } => {
+                            ir::RelayOn::Aftertouch { threshold }
+                        }
+                    },
+                    key: r.key,
+                    velocity: r.velocity,
+                })
+                .collect(),
             zones,
             ..ir::Group::DEFAULT
         });
@@ -520,9 +537,23 @@ pub fn from_ir_with_report(
             one_shot: g.one_shot,
             pressure_stop: g.pressure_stop,
             release_group: g.release_group,
+            relays: g
+                .relays
+                .iter()
+                .map(|r| RelaySpec {
+                    on: match r.on {
+                        ir::RelayOn::NoteOff => RelayOnSpec::NoteOff,
+                        ir::RelayOn::Aftertouch { threshold } => {
+                            RelayOnSpec::Aftertouch { threshold }
+                        }
+                    },
+                    key: r.key,
+                    velocity: r.velocity,
+                })
+                .collect(),
             polyphony: g.polyphony,
             voice_group: g.voice_group,
-            off_by: g.off_by,
+            off_by: g.off_by.clone(),
             bus: g.bus,
             generator,
             envelope: EnvelopeSpec {

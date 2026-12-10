@@ -428,6 +428,7 @@ fn solo_keeps_the_soloed_bus_aux_return_open() {
         bus: 3,
         level: 0.5,
         post_fader: true,
+        ..ir::BusSend::DEFAULT
     }];
     let inst = ir::Instrument {
         name: "SoloAux".into(),
@@ -670,6 +671,7 @@ fn removing_a_reverb_send_nulls_against_the_instrument_without_it() {
             bus: 2,
             level: 0.5,
             post_fader: true,
+            ..ir::BusSend::DEFAULT
         }];
         let mut aux = ir::Bus::new("Plate");
         aux.inserts = vec![with.then(reverb)];

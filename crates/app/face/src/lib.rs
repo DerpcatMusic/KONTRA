@@ -10,6 +10,7 @@ use crate::perf_view::{View, ViewControl};
 
 pub mod perf_view;
 
+pub mod ample;
 mod keybed;
 mod looks;
 pub mod lua;
@@ -71,6 +72,7 @@ pub struct Face {
     symbols: Vec<Box<str>>,
     view: Option<View>,
     native: Option<nui::Native>,
+    wallpaper: Option<String>,
     pub player: bool,
 }
 
@@ -97,6 +99,11 @@ impl Face {
                 }
             })
             .collect();
+        let wallpaper = data
+            .iter()
+            .find(|(n, _)| n == "program.wallpaper")
+            .map(|(_, bytes)| String::from_utf8_lossy(bytes).trim().to_owned())
+            .filter(|s| !s.is_empty());
         Self {
             controls,
             shows: script.shows.clone(),
@@ -104,6 +111,7 @@ impl Face {
             symbols,
             view: perf_view::find(data).map(|(_, view)| view),
             native: nui::Native::of(data),
+            wallpaper,
             player: false,
         }
     }
@@ -182,6 +190,8 @@ const MAPPED: &[&str] = &[
     "$CONTROL_PAR_MAX_VALUE",
     "$CONTROL_PAR_POS_X",
     "$CONTROL_PAR_POS_Y",
+    "pos_x_px",
+    "pos_y_px",
     "$CONTROL_PAR_WIDTH",
     "$CONTROL_PAR_HEIGHT",
     "$CONTROL_PAR_HIDE",
@@ -249,6 +259,27 @@ const STATE_FONTS: [&str; 6] = [
     "$CONTROL_PAR_FONT_TYPE_ON_HOVER",
 ];
 
+fn is_nks_param(par: &str) -> bool {
+    par.get(.."$CONTROL_PAR_NKS_".len())
+        .is_some_and(|p| p.eq_ignore_ascii_case("$CONTROL_PAR_NKS_"))
+}
+
+fn collect_nks(props: &Props<'_>) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    for (&par, &val) in &props.ints {
+        if is_nks_param(par) {
+            entries.push((par.to_owned(), val.to_string()));
+        }
+    }
+    for (&par, &val) in &props.texts {
+        if is_nks_param(par) {
+            entries.push((par.to_owned(), val.to_owned()));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
 /// Whether KSP parameter `par` is carried or intentionally ignored (case-insensitive).
 pub fn mapped(par: &str) -> bool {
     let has = |list: &[&str]| list.iter().any(|p| p.eq_ignore_ascii_case(par));
@@ -256,9 +287,7 @@ pub fn mapped(par: &str) -> bool {
         || has(CARRIED)
         || has(&STATE_FONTS)
         || COLORS.iter().any(|(c, _)| c.eq_ignore_ascii_case(par))
-        || par
-            .get(.."$CONTROL_PAR_NKS_".len())
-            .is_some_and(|p| p.eq_ignore_ascii_case("$CONTROL_PAR_NKS_"))
+        || is_nks_param(par)
 }
 
 struct Props<'a> {
@@ -314,7 +343,42 @@ impl Builder<'_> {
     }
 
     fn asset(&mut self, name: &str) -> Option<ui::AssetRef> {
-        (!name.is_empty()).then(|| self.file_asset(picture_path(name)))
+        if name.is_empty() {
+            return None;
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".png")
+            || lower.ends_with(".tga")
+            || lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+        {
+            let clean = name.replace('\\', "/");
+            let clean = clean.trim_start_matches('/');
+            let path = if clean
+                .get(.."resources/".len())
+                .is_some_and(|p| p.eq_ignore_ascii_case("resources/"))
+            {
+                clean.to_owned()
+            } else if let Some(rest) = clean
+                .get(.."pictures/".len())
+                .filter(|p| p.eq_ignore_ascii_case("pictures/"))
+                .and_then(|_| clean.get("pictures/".len()..))
+            {
+                format!("Resources/pictures/{rest}")
+            } else {
+                format!("Resources/pictures/{clean}")
+            };
+            return Some(self.file_asset(path));
+        }
+        let png = picture_path(name);
+        if self.assets.contains_key(&png) || (self.picture)(&png).is_some() {
+            return Some(self.file_asset(png));
+        }
+        let tga = format!("Resources/pictures/{name}.tga");
+        if self.assets.contains_key(&tga) || (self.picture)(&tga).is_some() {
+            return Some(self.file_asset(tga));
+        }
+        Some(self.file_asset(png))
     }
 
     fn file_asset(&mut self, path: String) -> ui::AssetRef {
@@ -511,6 +575,11 @@ pub struct Live {
     assets: HashMap<String, ui::AssetRef>,
     styles: HashMap<(i32, i32), ui::StyleRef>,
     native: Option<nui::Shown>,
+    by_id: HashMap<i32, usize>,
+    own_layer: Vec<bool>,
+    base_z: Vec<i32>,
+    auto_grid: Vec<Option<(u32, u32)>>,
+    nks: HashMap<usize, Vec<(String, String)>>,
 }
 
 /// Script `slot`'s performance view as `on init` left it.
@@ -557,7 +626,8 @@ impl Live {
             picture,
             nui: Vec::new(),
         };
-        let native = build(&mut bld, face, slot, engine, &decls)?;
+        let (native, by_id, own_layer, base_z, auto_grid, nks) =
+            build(&mut bld, face, slot, engine, &decls)?;
         bld.ui.keybed = keybed::keybed(engine.keys());
         bld.ui.key_names = keybed::names(engine.keys());
         bld.ui.key_pressed = keybed::pressed(engine.keys(), engine.pressed_support());
@@ -570,7 +640,18 @@ impl Live {
             assets: bld.assets,
             styles: bld.styles,
             native,
+            by_id,
+            own_layer,
+            base_z,
+            auto_grid,
+            nks,
         })
+    }
+
+    /// Stored `$CONTROL_PAR_NKS_*` metadata for `widget`, sorted by parameter name.
+    #[must_use]
+    pub fn nks_metadata(&self, widget: ui::WidgetRef) -> &[(String, String)] {
+        self.nks.get(&widget.0).map_or(&[], Vec::as_slice)
     }
 
     /// Rebuilds only the widgets and page that changed since the last call.
@@ -627,18 +708,107 @@ impl Live {
         if let Some(page) = page {
             bld.ui.pages.clear();
             if let Some(page) = page {
-                page_of(&mut bld, &page, face.view.as_ref());
+                page_of(
+                    &mut bld,
+                    &page,
+                    face.view.as_ref(),
+                    face.wallpaper.as_deref(),
+                    face.native.is_some(),
+                );
             }
         }
         let mut out = Vec::with_capacity(changed.len());
+        let mut hierarchy_changed = false;
         for (n, d) in &changed {
             let props = props(face, d);
             let mut w = widget(&mut bld, slot, d, &props, engine);
+            let new_own_layer = props.int("$CONTROL_PAR_Z_LAYER").is_some();
+            let new_base_z = w.z;
+            let resolved_parent = match props.int("$CONTROL_PAR_PARENT_PANEL") {
+                Some(0) => Some(None),
+                Some(parent_id) => match self.by_id.get(&parent_id).copied() {
+                    Some(p)
+                        if p != *n
+                            && bld
+                                .ui
+                                .widgets
+                                .get(p)
+                                .is_some_and(|pw| matches!(pw.kind, ui::Kind::Panel)) =>
+                    {
+                        Some(Some(ui::WidgetRef(p)))
+                    }
+                    _ => None,
+                },
+                None => None,
+            };
+            let nks_entries = collect_nks(&props);
+            if nks_entries.is_empty() {
+                self.nks.remove(n);
+            } else {
+                self.nks.insert(*n, nks_entries);
+            }
             if let Some(old) = bld.ui.widgets.get_mut(*n) {
-                (w.parent, w.shows, w.spells) = (old.parent, old.shows, old.spells);
+                let next_parent = resolved_parent.unwrap_or(old.parent);
+                if next_parent != old.parent
+                    || self.own_layer.get(*n).copied() != Some(new_own_layer)
+                    || self.base_z.get(*n).copied() != Some(new_base_z)
+                {
+                    hierarchy_changed = true;
+                }
+                if let Some(slot_own) = self.own_layer.get_mut(*n) {
+                    *slot_own = new_own_layer;
+                }
+                if let Some(slot_z) = self.base_z.get_mut(*n) {
+                    *slot_z = new_base_z;
+                }
+                (w.parent, w.shows, w.spells) = (next_parent, old.shows, old.spells);
+                apply_placement(&mut w, d, &props, self.auto_grid.get(*n).copied().flatten());
                 w.hidden = w.hidden || self.native.is_some();
                 *old = w;
                 out.push(ui::WidgetRef(*n));
+            }
+        }
+        if hierarchy_changed {
+            if let Err(ui::Error::ParentCycle(at)) = bld.ui.validate()
+                && let Some(w) = bld.ui.widgets.get_mut(at.0)
+            {
+                w.parent = None;
+            }
+            let count = self.own_layer.len().min(bld.ui.widgets.len());
+            let tree_z: Vec<(Option<ui::WidgetRef>, i32)> = bld
+                .ui
+                .widgets
+                .iter()
+                .zip(self.base_z.iter())
+                .take(count)
+                .map(|(w, &z)| (w.parent, z))
+                .collect();
+            for (i, w) in bld.ui.widgets.iter_mut().enumerate().take(count) {
+                let eff_z = effective_z(&tree_z, &self.own_layer, i);
+                if w.z != eff_z {
+                    w.z = eff_z;
+                    let wref = ui::WidgetRef(i);
+                    if !out.contains(&wref) {
+                        out.push(wref);
+                    }
+                }
+            }
+        } else {
+            // Preserve inherited panel Z_LAYER on rebuilt children even when
+            // no parent/layer metadata changed.
+            let count = self.own_layer.len().min(bld.ui.widgets.len());
+            let tree_z: Vec<(Option<ui::WidgetRef>, i32)> = bld
+                .ui
+                .widgets
+                .iter()
+                .zip(self.base_z.iter())
+                .take(count)
+                .map(|(w, &z)| (w.parent, z))
+                .collect();
+            for &(n, _) in &changed {
+                if let Some(w) = bld.ui.widgets.get_mut(n) {
+                    w.z = effective_z(&tree_z, &self.own_layer, n);
+                }
             }
         }
         if let Some(native) = &mut self.native {
@@ -690,15 +860,84 @@ impl Changes {
     }
 }
 
+type Built = (
+    Option<nui::Shown>,
+    HashMap<i32, usize>,
+    Vec<bool>,
+    Vec<i32>,
+    Vec<Option<(u32, u32)>>,
+    HashMap<usize, Vec<(String, String)>>,
+);
+
+/// Effective Z-layer of widget `i`: an ancestor panel's explicit `Z_LAYER`
+/// overrides its descendants (measured in Kontakt 8, `host/tests/ui.rs`).
+fn effective_z(tree_z: &[(Option<ui::WidgetRef>, i32)], own_layer: &[bool], i: usize) -> i32 {
+    let Some(&(mut at, mut eff_z)) = tree_z.get(i) else {
+        return 0;
+    };
+    for _ in 0..tree_z.len() {
+        let Some(&(parent, z)) = at.and_then(|p| tree_z.get(p.0)) else {
+            break;
+        };
+        if at.is_some_and(|p| own_layer.get(p.0) == Some(&true)) {
+            eff_z = z;
+        }
+        at = parent;
+    }
+    eff_z
+}
+
+/// Applies mixed single-axis grid/pixel margins and auto-grid fallback once
+/// `w.parent` is resolved.
+fn apply_placement(
+    w: &mut ui::Widget,
+    d: &Decl<'_>,
+    props: &Props<'_>,
+    auto_cell: Option<(u32, u32)>,
+) {
+    let has_pos = props.int("$CONTROL_PAR_POS_X").is_some()
+        || props.int("$CONTROL_PAR_POS_Y").is_some()
+        || props.int("$CONTROL_PAR_GRID_X").is_some()
+        || props.int("$CONTROL_PAR_GRID_Y").is_some();
+    if !has_pos {
+        if w.parent.is_none()
+            && d.view.is_none()
+            && d.kind != ControlKind::Panel
+            && let Some((column, row)) = auto_cell
+        {
+            w.placement = ui::Placement::Grid { column, row };
+        }
+        return;
+    }
+    if w.placement == ui::Placement::Pixels && w.parent.is_none() {
+        if props.int("$CONTROL_PAR_GRID_X").is_some_and(|c| c >= 1)
+            && props.int("pos_x_px") == Some(0)
+        {
+            w.rect.x += 66.0;
+        }
+        if props.int("$CONTROL_PAR_GRID_Y").is_some_and(|r| r >= 1)
+            && props.int("pos_y_px") == Some(0)
+        {
+            w.rect.y += 2.0;
+        }
+    }
+}
+
 fn build(
     bld: &mut Builder<'_>,
     face: &Face,
     slot: u8,
     engine: &dyn Looks,
     decls: &[Decl<'_>],
-) -> Result<Option<nui::Shown>, ui::Error> {
+) -> Result<Built, ui::Error> {
     if let Some(page) = engine.page(slot) {
-        page_of(bld, page, face.view.as_ref());
+        page_of(
+            bld,
+            page,
+            face.view.as_ref(),
+            face.wallpaper.as_deref(),
+            face.native.is_some(),
+        );
     }
     let by_id: HashMap<i32, usize> = decls.iter().enumerate().map(|(i, d)| (d.id, i)).collect();
     let by_name: HashMap<String, i32> = decls
@@ -706,10 +945,19 @@ fn build(
         .map(|d| (d.name.to_ascii_lowercase(), d.id))
         .collect();
     let mut own_layer = Vec::with_capacity(decls.len());
+    let mut base_z = Vec::with_capacity(decls.len());
+    let mut auto_grid = Vec::with_capacity(decls.len());
+    let mut auto_slot: u32 = 0;
+    let mut nks = HashMap::new();
     for (i, d) in decls.iter().enumerate() {
         let props = props(face, d);
         own_layer.push(props.int("$CONTROL_PAR_Z_LAYER").is_some());
         let mut w = widget(bld, slot, d, &props, engine);
+        base_z.push(w.z);
+        let nks_entries = collect_nks(&props);
+        if !nks_entries.is_empty() {
+            nks.insert(i, nks_entries);
+        }
         let parent = props.int("$CONTROL_PAR_PARENT_PANEL").or_else(|| {
             let name = d.view?.parent.as_deref()?;
             by_name.get(&name.to_ascii_lowercase()).copied()
@@ -724,6 +972,22 @@ fn build(
                 _ => bld.unsupported(Some(i), "$CONTROL_PAR_PARENT_PANEL", parent.to_string()),
             }
         }
+        let unplaced_top = w.parent.is_none()
+            && d.view.is_none()
+            && d.kind != ControlKind::Panel
+            && props.int("$CONTROL_PAR_POS_X").is_none()
+            && props.int("$CONTROL_PAR_POS_Y").is_none()
+            && props.int("$CONTROL_PAR_GRID_X").is_none()
+            && props.int("$CONTROL_PAR_GRID_Y").is_none();
+        let auto_cell = if unplaced_top {
+            let cell = ((auto_slot % 6) + 1, (auto_slot / 6) + 1);
+            auto_slot += 1;
+            Some(cell)
+        } else {
+            None
+        };
+        auto_grid.push(auto_cell);
+        apply_placement(&mut w, d, &props, auto_cell);
         for (&par, &value) in &props.ints {
             if !mapped(par) {
                 bld.unsupported(Some(i), par, value.to_string());
@@ -746,19 +1010,15 @@ fn build(
             format!("cycle via {:?}", parent.map(|p| p.0)),
         );
     }
-    let tree: Vec<(Option<ui::WidgetRef>, i32)> =
-        bld.ui.widgets.iter().map(|w| (w.parent, w.z)).collect();
+    let tree_z: Vec<(Option<ui::WidgetRef>, i32)> = bld
+        .ui
+        .widgets
+        .iter()
+        .zip(base_z.iter())
+        .map(|(w, &z)| (w.parent, z))
+        .collect();
     for (i, w) in bld.ui.widgets.iter_mut().enumerate().take(decls.len()) {
-        let mut at = tree.get(i).and_then(|t| t.0);
-        for _ in 0..decls.len() {
-            let Some(&(parent, z)) = at.and_then(|p| tree.get(p.0)) else {
-                break;
-            };
-            if at.is_some_and(|p| own_layer.get(p.0) == Some(&true)) {
-                w.z = z;
-            }
-            at = parent;
-        }
+        w.z = effective_z(&tree_z, &own_layer, i);
     }
     let at = |v: u32| by_id.get(&(FIRST_UI_ID + i32::try_from(v).ok()?)).copied();
     let links = face
@@ -787,27 +1047,38 @@ fn build(
         bld.unsupported(None, "performance view control", skipped.clone());
     }
     bld.ui.validate()?;
-    Ok(native)
+    Ok((native, by_id, own_layer, base_z, auto_grid, nks))
 }
 
-fn page_of(bld: &mut Builder<'_>, page: &Page, view: Option<&View>) {
-    bld.ui.performance = page.performance || view.is_some();
+fn page_of(
+    bld: &mut Builder<'_>,
+    page: &Page,
+    view: Option<&View>,
+    face_wallpaper: Option<&str>,
+    has_native: bool,
+) {
+    bld.ui.performance = page.performance || view.is_some() || has_native;
     let or_view = |set: &str, view: Option<&String>| {
         (!set.is_empty())
             .then(|| set.to_owned())
             .or_else(|| view.cloned())
             .unwrap_or_default()
     };
-    let wallpaper = or_view(
+    let mut wallpaper = or_view(
         page.wallpaper.as_str(),
         view.and_then(|v| v.wallpaper.as_ref()),
     );
+    if wallpaper.is_empty()
+        && let Some(wp) = face_wallpaper
+    {
+        wallpaper = wp.to_owned();
+    }
     let icon = or_view(page.icon.as_str(), view.and_then(|v| v.icon.as_ref()));
     let background = ui::Background {
         image: bld.asset(&wallpaper),
         offset_y: page.skin_offset,
-        origin_y: HEADER,
-        above: 4,
+        origin_y: if has_native { 0 } else { HEADER },
+        above: if has_native || view.is_some() { 0 } else { 4 },
         color: page
             .color
             .or(view.and_then(|v| v.color))
@@ -827,12 +1098,20 @@ fn page_of(bld: &mut Builder<'_>, page: &Page, view: Option<&View>) {
     let height = match (height_px, height_rows) {
         (Some(px), _) => px.max(1) as u32,
         (None, Some(_)) => 0,
-        (None, None) => 100,
+        (None, None) => {
+            if has_native {
+                600
+            } else {
+                100
+            }
+        }
     };
     let width = page
         .width_px
         .or(view.and_then(|v| v.width))
-        .map_or(DEFAULT_WIDTH, |w| w.max(1) as u32);
+        .map_or(if has_native { 970 } else { DEFAULT_WIDTH }, |w| {
+            w.max(1) as u32
+        });
     bld.ui.pages.push(ui::Page {
         name: page.title.as_str().into(),
         size: ui::Size {
@@ -877,5 +1156,302 @@ fn props<'a>(face: &'a Face, d: &'a Decl<'a>) -> Props<'a> {
             })
             .collect(),
         face,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockLooks {
+        page: Page,
+        pars: HashMap<i32, Vec<(i32, i32)>>,
+        texts: HashMap<i32, Vec<(i32, kontra_engine::Text)>>,
+        values: HashMap<i32, i64>,
+        gens: HashMap<i32, u32>,
+    }
+
+    impl Default for MockLooks {
+        fn default() -> Self {
+            Self {
+                page: Page {
+                    skin_offset: 0,
+                    color: None,
+                    height_rows: None,
+                    height_px: None,
+                    width_px: None,
+                    performance: true,
+                    title: kontra_engine::Text::EMPTY,
+                    wallpaper: kontra_engine::Text::EMPTY,
+                    wallpaper_frame: 0,
+                    icon: kontra_engine::Text::EMPTY,
+                    icon_hide: 0,
+                },
+                pars: HashMap::new(),
+                texts: HashMap::new(),
+                values: HashMap::new(),
+                gens: HashMap::new(),
+            }
+        }
+    }
+
+    impl MockLooks {
+        fn set(&mut self, id: i32, par: i32, value: i32) {
+            let list = self.pars.entry(id).or_default();
+            if let Some((_, cur)) = list.iter_mut().find(|(p, _)| *p == par) {
+                *cur = value;
+            } else {
+                list.push((par, value));
+            }
+            *self.gens.entry(id).or_default() += 1;
+        }
+
+        fn set_text(&mut self, id: i32, par: i32, text: &str) {
+            let list = self.texts.entry(id).or_default();
+            let val = kontra_engine::Text::from_str_cut(text).0;
+            if let Some((_, cur)) = list.iter_mut().find(|(p, _)| *p == par) {
+                *cur = val;
+            } else {
+                list.push((par, val));
+            }
+            *self.gens.entry(id).or_default() += 1;
+        }
+
+        fn set_value(&mut self, id: i32, v: i64) {
+            self.values.insert(id, v);
+        }
+    }
+
+    impl Looks for MockLooks {
+        fn control_look(&self, _slot: u8, id: i32) -> Option<ControlLook<'_>> {
+            Some(ControlLook {
+                value: self.values.get(&id).copied(),
+                pars: self.pars.get(&id).map_or(&[], Vec::as_slice),
+                texts: self.texts.get(&id).map_or(&[], Vec::as_slice),
+                menu: &[],
+                generation: self.gens.get(&id).copied().unwrap_or(0),
+            })
+        }
+        fn script_cell_in(&self, _slot: u8, _n: usize) -> Option<i64> {
+            None
+        }
+        fn script_text_in(&self, _slot: u8, _n: usize) -> Option<&str> {
+            None
+        }
+        fn page(&self, _slot: u8) -> Option<&Page> {
+            Some(&self.page)
+        }
+        fn font(&self, _slot: u8, _id: i32) -> Option<&str> {
+            None
+        }
+        fn keys(&self) -> &[kontra_engine::Key] {
+            &[]
+        }
+        fn pressed_support(&self) -> bool {
+            false
+        }
+        fn message(&self) -> &str {
+            ""
+        }
+    }
+
+    fn par_id(face: &Face, name: &str) -> i32 {
+        if let Some(v) = kontra_ksp::constant(name) {
+            return v;
+        }
+        if let Some(i) = face
+            .symbols
+            .iter()
+            .position(|s| s.eq_ignore_ascii_case(name))
+        {
+            return SYMBOL_BASE + i as i32;
+        }
+        let k = LOOK
+            .iter()
+            .position(|l| l.eq_ignore_ascii_case(name))
+            .expect("par in LOOK");
+        SYMBOL_BASE + (face.symbols.len() + k) as i32
+    }
+
+    #[test]
+    fn move_control_px_zero_stays_at_pixel_origin_and_declared_grid_sizes_apply() {
+        let script = kontra_ksp::compile(
+            "on init
+                declare ui_label $lbl(6, 2)
+                declare ui_table %tbl[4](4, 3, 100)
+                declare ui_waveform $wf(5, 4)
+            end on",
+            &[],
+        )
+        .unwrap();
+        let face = Face::of(&script, &[]);
+        let mut engine = MockLooks::default();
+        let lbl = face.control_id("$lbl").unwrap();
+        // Simulate move_control($lbl, 1, 1) followed by move_control_px($lbl, 0, 0).
+        engine.set(lbl, par_id(&face, "$CONTROL_PAR_GRID_X"), 1);
+        engine.set(lbl, par_id(&face, "$CONTROL_PAR_GRID_Y"), 1);
+        engine.set(lbl, par_id(&face, "$CONTROL_PAR_POS_X"), 0);
+        engine.set(lbl, par_id(&face, "$CONTROL_PAR_POS_Y"), 0);
+        engine.set(lbl, par_id(&face, "pos_x_px"), 1);
+        engine.set(lbl, par_id(&face, "pos_y_px"), 1);
+
+        let live = Live::new(&face, 0, &engine, &|_| None).unwrap();
+        let w_lbl = live.tree.widgets.iter().find(|w| w.name == "$lbl").unwrap();
+        assert_eq!(w_lbl.placement, ui::Placement::Pixels);
+        assert_eq!((w_lbl.rect.x, w_lbl.rect.y), (0., 0.));
+        assert_eq!((w_lbl.rect.width, w_lbl.rect.height), (552., 42.));
+        let w_tbl = live.tree.widgets.iter().find(|w| w.name == "%tbl").unwrap();
+        assert_eq!((w_tbl.rect.width, w_tbl.rect.height), (368., 63.));
+        // Unmoved top-level controls auto-place sequentially on the 6-column grid.
+        assert_eq!(w_tbl.placement, ui::Placement::Grid { column: 1, row: 1 });
+        let w_wf = live.tree.widgets.iter().find(|w| w.name == "$wf").unwrap();
+        assert_eq!((w_wf.rect.width, w_wf.rect.height), (460., 84.));
+        assert_eq!(w_wf.placement, ui::Placement::Grid { column: 2, row: 1 });
+    }
+
+    #[test]
+    fn live_refresh_preserves_panel_z_layer_when_child_value_updates() {
+        let script = kontra_ksp::compile(
+            "on init
+                declare ui_panel $p
+                declare ui_button $b
+                set_control_par(get_ui_id($p), $CONTROL_PAR_Z_LAYER, 1)
+                set_control_par(get_ui_id($b), $CONTROL_PAR_PARENT_PANEL, get_ui_id($p))
+            end on",
+            &[],
+        )
+        .unwrap();
+        let face = Face::of(&script, &[]);
+        let mut engine = MockLooks::default();
+        let p = face.control_id("$p").unwrap();
+        let b = face.control_id("$b").unwrap();
+        engine.set(p, par_id(&face, "$CONTROL_PAR_Z_LAYER"), 1);
+        engine.set(b, par_id(&face, "$CONTROL_PAR_PARENT_PANEL"), p);
+        engine.set_value(b, 0);
+
+        let mut live = Live::new(&face, 0, &engine, &|_| None).unwrap();
+        let idx = live
+            .tree
+            .widgets
+            .iter()
+            .position(|w| w.name == "$b")
+            .unwrap();
+        assert_eq!(live.tree.widgets[idx].z, 1);
+
+        // User clicks $b: only its value changes (hierarchy_changed == false).
+        engine.set_value(b, 1);
+        let changes = live.refresh(&face, 0, &engine, &|_| None);
+        assert!(changes.widgets.contains(&ui::WidgetRef(idx)));
+        assert_eq!(
+            live.tree.widgets[idx].z, 1,
+            "child inside z-layered panel must retain panel z on value refresh"
+        );
+    }
+
+    #[test]
+    fn tga_fallback_and_program_wallpaper_and_nui_rows_height() {
+        let script = kontra_ksp::compile(
+            "on init
+                declare ui_label $pic(1, 1)
+            end on",
+            &[],
+        )
+        .unwrap();
+        let face = Face::of(
+            &script,
+            &[("program.wallpaper".into(), b"old_skin.tga".to_vec())],
+        );
+        let mut engine = MockLooks::default();
+        let pic = face.control_id("$pic").unwrap();
+        engine.set_text(pic, par_id(&face, "$CONTROL_PAR_PICTURE"), "legacy_knob");
+        let meta = |path: &str| {
+            path.ends_with(".tga").then_some(ui::ImageMeta {
+                size: Some(ui::Size {
+                    width: 48.,
+                    height: 48.,
+                }),
+                ..Default::default()
+            })
+        };
+        let live = Live::new(&face, 0, &engine, &meta).unwrap();
+        let bg = live.tree.pages[0]
+            .background
+            .image
+            .expect("program wallpaper");
+        assert_eq!(
+            live.tree.assets[bg.0].path,
+            "Resources/pictures/old_skin.tga"
+        );
+        let w = live.tree.widgets.iter().find(|w| w.name == "$pic").unwrap();
+        assert_eq!(
+            live.tree.assets[w.images[0].asset.0].path,
+            "Resources/pictures/legacy_knob.tga"
+        );
+
+        // NUI with set_ui_height(4) resolves 4 * 68 = 272 instead of collapsing to 0,
+        // and sets above = 0, origin_y = 0.
+        let nui_src = br#"local ui = require "native_ui"
+            local kontakt = require "kontakt"
+            local function Child()
+                local k = kontakt.connect_parameter("k")
+                return @ui.Rectangle { color = ui.Color.red }
+                    .on_tap_gesture(complete = function() k:set_value(1) end)
+            end
+            return function()
+                return @Child {}
+            end"#;
+        let script2 = kontra_ksp::compile(
+            "on init
+                declare ui_knob $k(0, 100, 1)
+            end on",
+            &[],
+        )
+        .unwrap();
+        let face2 = Face::of(
+            &script2,
+            &[
+                ("native_ui.entry".into(), b"main".to_vec()),
+                ("native_ui/main.nui".into(), nui_src.to_vec()),
+            ],
+        );
+        let mut engine2 = MockLooks::default();
+        engine2.page.height_rows = Some(4);
+        let k = face2.control_id("$k").unwrap();
+        engine2.set_value(k, 0);
+        let mut live2 = Live::new(&face2, 0, &engine2, &|_| None).unwrap();
+        assert_eq!(live2.tree.pages[0].size.height, 272.);
+        assert_eq!(live2.tree.pages[0].background.above, 0);
+        assert_eq!(live2.tree.pages[0].background.origin_y, 0);
+        let rect = live2
+            .tree
+            .widgets
+            .iter()
+            .find(|w| w.name == "Rectangle")
+            .unwrap();
+        assert_eq!(rect.rect.height, 272.);
+
+        // Verify prelude.lua recycles callback IDs across 100 incremental updates.
+        for step in 1..=100i64 {
+            engine2.set_value(k, step);
+            live2.refresh(&face2, 0, &engine2, &|_| None);
+        }
+        let tap = live2
+            .tree
+            .widgets
+            .iter()
+            .find(|w| w.name.starts_with(nui::TAP))
+            .expect("tap area present");
+        let max_cb: u32 = tap
+            .name
+            .strip_prefix(nui::TAP)
+            .unwrap()
+            .split_whitespace()
+            .filter_map(|s| s.parse::<u32>().ok())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_cb <= 4,
+            "callback IDs must be recycled across 100 updates, got {max_cb}"
+        );
     }
 }
