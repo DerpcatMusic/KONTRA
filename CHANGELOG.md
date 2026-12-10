@@ -17,6 +17,13 @@ How a change gets from a pull request into the notes:
 The hand-written notes of the 0.3 series (the previous engine) are kept in
 [docs/history/CHANGELOG-0.3.md](https://github.com/Matari-Audio/dsp-research/blob/main/plugins/kontra/docs/history/CHANGELOG-0.3.md).
 
+## 0.7.1 — 2026-12-11
+
+- monorepo: MORF 1 and MORF 2 resolve from one MORF URL (branches v1/v2) (#811)
+- monorepo: unified release system (Preview/Stable, per-plugin envs, public mirrors) (#797)
+- index identifier tokens in parity-board.py (46.8s -> 9.3s, 5.0x faster) (#801)
+- buffr, morf-next: full BUFFR 1.1 overhaul — MORF 2 UI, all-VRAM GPU spectrogram pyramid, Waterfall & 4-OS docking, OKLCH themes, SuperFlux transients & P0 safety (#704)
+
 ## 0.7.0 — 2026-12-08
 
 - **Edit Tab Pro**: non-destructive live instrument editing with group/zone mapping, modulation routing, A/B comparison, undo/redo history, and pipelined `ReadEdit` state synchronization (#777)
