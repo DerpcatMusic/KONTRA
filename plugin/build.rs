@@ -16,23 +16,36 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
-    let revision = git(&["rev-parse", "--short=9", "HEAD"])
-        .or_else(|| {
-            std::env::var("GITHUB_SHA")
-                .ok()?
-                .get(..9)
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "unknown".to_owned());
+    let is_release = std::env::var("PROFILE").as_deref() == Ok("release")
+        || std::env::var_os("GITHUB_ACTIONS").is_some()
+        || std::env::var_os("SOURCE_DATE_EPOCH").is_some();
+    let revision = if is_release {
+        git(&["rev-parse", "--short=9", "HEAD"])
+            .or_else(|| {
+                std::env::var("GITHUB_SHA")
+                    .ok()?
+                    .get(..9)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "unknown".to_owned())
+    } else {
+        "dev".to_owned()
+    };
     println!("cargo:rustc-env=KONTRA_REVISION={revision}");
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
-    let secs = std::env::var("SOURCE_DATE_EPOCH")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .or_else(|| Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs()))
-        .unwrap_or(0);
-    println!("cargo:rustc-env=KONTRA_BUILT={}", utc(secs));
+    println!("cargo:rerun-if-env-changed=GITHUB_ACTIONS");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    let built = if is_release {
+        let secs = std::env::var("SOURCE_DATE_EPOCH")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .or_else(|| Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs()))
+            .unwrap_or(0);
+        utc(secs)
+    } else {
+        "dev".to_owned()
+    };
+    println!("cargo:rustc-env=KONTRA_BUILT={built}");
     println!(
         "cargo:rustc-env=KONTRA_TARGET={}",
         std::env::var("TARGET").unwrap_or_default()
@@ -49,15 +62,19 @@ fn main() {
     .map(|(_, name)| name)
     .collect();
     println!("cargo:rustc-env=KONTRA_FORMATS={}", formats.join(" · "));
-    // An edit to the plugin or its crates is a new build: stamp its time.
-    for dir in ["src", "../crates", "../CHANGELOG.md"] {
-        println!("cargo:rerun-if-changed={dir}");
-    }
-    // A commit or a checkout appends to HEAD's log.
-    for path in ["HEAD", "logs/HEAD"] {
-        if let Some(p) = git(&["rev-parse", "--git-path", path]) {
-            println!("cargo:rerun-if-changed={p}");
+    // In release/CI, restamp on source/HEAD changes; in local dev, avoid relinking the cdylib
+    // on every commit, jj rebase, or unrelated workspace crate edit.
+    if is_release {
+        for dir in ["src", "../crates", "../CHANGELOG.md"] {
+            println!("cargo:rerun-if-changed={dir}");
         }
+        for path in ["HEAD", "logs/HEAD"] {
+            if let Some(p) = git(&["rev-parse", "--git-path", path]) {
+                println!("cargo:rerun-if-changed={p}");
+            }
+        }
+    } else {
+        println!("cargo:rerun-if-changed=build.rs");
     }
 }
 

@@ -1,6 +1,6 @@
 [profile.release]
 panic = "unwind"
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
@@ -11,11 +11,12 @@ inherits = "release"
 strip = "none"
 
 [profile.dev]
+opt-level = 1
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
+opt-level = 2
 debug = false
-
 [profile.debugging]
 inherits = "dev"
 debug = 2
@@ -23,10 +24,9 @@ debug = 2
 [profile.debugging.package."*"]
 debug = 2
 
+# Kept as alias of `dev` (now opt-level = 1) so clippy and tests share ONE compiled graph.
 [profile.dsp-dev]
 inherits = "dev"
-opt-level = 1
-
 # Explicit ThinLTO profile for comparisons with maxperf.
 [profile.thin]
 inherits = "release"
