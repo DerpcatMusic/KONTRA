@@ -347,7 +347,7 @@ pub fn knob(
         .style(KnobStyle {
             arc: Tone::Accent,
             captions: false,
-            ..KnobStyle::kontra()
+            ..KnobStyle::graphite()
         })
         .el()
         .cursor(Cursor::NsResize)

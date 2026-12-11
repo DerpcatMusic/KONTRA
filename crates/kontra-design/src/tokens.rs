@@ -692,7 +692,7 @@ fn part_hue(slot: usize) -> f32 {
     ((AMBER.1 + t) % 360.0) as f32
 }
 
-/// The kit's tokens in KONTRA's live look: flat `Family::Kontra` chrome,
+/// The kit's tokens in KONTRA's live look: flat `Family::Graphite` chrome,
 /// Graphite palette, body face and control sizes.
 #[must_use]
 pub fn kit() -> morf_kit::Tokens {
@@ -707,7 +707,7 @@ pub fn kit() -> morf_kit::Tokens {
         return hit;
     }
     let p = palette(LookSet::Kontra);
-    let mut t = morf_kit::Tokens::kontra();
+    let mut t = morf_kit::Tokens::graphite();
     t.color = morf_kit::Palette {
         canvas: p.ground,
         surface: p.surface,
