@@ -14,15 +14,26 @@ About box shows this file, embedded when the plugin is built.
 
 How a change gets from a pull request into the notes:
 [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-commits-and-releases).
-The hand-written notes of the 0.3 series (the previous engine) are kept in
-[docs/history/CHANGELOG-0.3.md](https://github.com/Matari-Audio/dsp-research/blob/main/plugins/kontra/docs/history/CHANGELOG-0.3.md).
+The hand-written notes of the 0.3 series (the previous engine) live in git history (`docs/history/CHANGELOG-0.3.md`).
+
+## 0.7.2 — 2026-12-11
+
+- monorepo: retire frameworks/morf v1 and strip v1 Copybara/CI/patch plumbing
+- compact overview layout, refresh support copy, and update Patreon links (#841)
+- plugins: migrate volt, asymmetry-rider, diffuse, and pitch-tracker to MORF 2
+- moose: vendor moose-baseview + xim-rs locally and remove MORF v1 moose-morf crate
+- morf-next: port xdg-portal DialogService to morf-native-dialog v2 and drop v1 refs in buffr-io, kontra, smooth
+- monorepo: feature-gate morf-kit-data drafting, backport parked flight-recorder writer, and remove dead stubs
+- bump CI/release workflows to Rust 1.100.1 and scrub public docs/CHANGELOG leaks (#836)
+- fix(kontra): remove Matari Audio copyright from NOTICE and add mirror isolation gate (#829)
+- morf-next, morf-kits: neutralize Family enum (Studio/Graphite/Obsidian), scrub proprietary refs, and publish MORF 2.0.0 README & CHANGELOG
+- tools: unify compile flags, atomic refinery cleanup, and mesh/jj awareness (#833)
 
 ## 0.7.1 — 2026-12-11
 
-- monorepo: MORF 1 and MORF 2 resolve from one MORF URL (branches v1/v2) (#811)
-- monorepo: unified release system (Preview/Stable, per-plugin envs, public mirrors) (#797)
-- index identifier tokens in parity-board.py (46.8s -> 9.3s, 5.0x faster) (#801)
-- buffr, morf-next: full BUFFR 1.1 overhaul — MORF 2 UI, all-VRAM GPU spectrogram pyramid, Waterfall & 4-OS docking, OKLCH themes, SuperFlux transients & P0 safety (#704)
+- Unified MORF 1 and MORF 2 dependency resolution onto the single `Matari-Audio/MORF` repository (`v1`/`v2` branches)
+- Faster parity-board identifier indexing (46.8s -> 9.3s, 5.0x speedup)
+- Updated release and verification workflows to Rust 1.100.1 for MORF 2 compatibility
 
 ## 0.7.0 — 2026-12-08
 
@@ -64,7 +75,6 @@ The hand-written notes of the 0.3 series (the previous engine) are kept in
 - Toontrack playback laws (layers, take choice, bleed, fades, chokes, effects) (#465)
 - mixer edits save with the part and come back on reload (Unit 6) (#461)
 - Toontrack playback laws from the binary (B10-B18) (#462)
-- kurv: resynth granular on moose-grain (#424)
 - Toontrack config parser, bank index and library reader (#445)
 - mixer bus outputs, one plugin port per bus stem (Unit 5) (#450)
 - ttpw decodes stereo and difference-coded Toontrack samples right (#447)

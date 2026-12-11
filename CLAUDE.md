@@ -19,16 +19,16 @@ Before designing or changing anything in v3, read
   modulation, sample accuracy, efficiency);
 - the five-question design test every PR answers.
 
-How to build: inside the Matari monorepo follow root `AGENTS.md` (`matari fast kontra`, `matari check --project kontra`, `matari build kontra --clap --vst3` under root `rust-toolchain.toml` + `build-slot`; standalone mirror builds use `cargo` directly), [docs/architecture-v3/README.md](docs/architecture-v3/README.md)
+How to build: in a multi-workspace checkout follow root `AGENTS.md` (`matari fast kontra`, `matari check --project kontra`, `matari build kontra --clap --vst3` under root `rust-toolchain.toml` + `build-slot`; standalone builds use `cargo` directly), [docs/architecture-v3/README.md](docs/architecture-v3/README.md)
 (the ten rules), and [docs/ENGINE.md](docs/ENGINE.md) (one engine, KISS and
 YAGNI). How to work on a task: [12-WORKFLOW.md](docs/architecture-v3/12-WORKFLOW.md)
 and the `v3-task` skill.
 
 ## Reading the reference binaries
 
-Kontakt is decompiled once, into a private cache outside the repo
-(`/data/dev/workspace/re-cache/<binary>-<version>-<sha8>/`). Read it with
-`re-lookup` (`tools/re/re-lookup` in the monorepo) before you run `kuna`, Ghidra
+Kontakt is decompiled once, into a local cache outside the repo
+(`$KONTRA_RE_CACHE/<binary>-<version>-<sha8>/`). Read it with
+`re-lookup` before you run `kuna`, Ghidra
 or the `rea` MCP on Kontakt:
 
 - `re-lookup fn <addr|name>`: the pseudocode. A miss decompiles that one
@@ -44,7 +44,7 @@ publicly. Disassembly, decompiler output (`FUN_`/`DAT_`/`LAB_` names,
 `undefinedN`, `iVarN`, pointer-cast pseudocode), vtable/RTTI dumps, binary
 image addresses (`0x14…`), citations of decompiled `.c` files and
 line-by-line paraphrases of vendor functions live only in the private RE store
-(`/data/dev/workspace/re-cache/`; moved KONTRA notes keep their relative paths
+(`$KONTRA_RE_CACHE/`; moved KONTRA notes keep their relative paths
 under `kontra-notes/`). Public docs and comments state the behaviour in our own words
 and maths ("cutoff = 20·2^(x·10) Hz, measured") plus oracle measurements; a
 citation into the private store is written `[ref]`. Scripts that drive the

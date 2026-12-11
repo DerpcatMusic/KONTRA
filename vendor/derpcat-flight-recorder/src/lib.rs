@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,7 +19,6 @@ const MAX_DETAIL_BYTES: usize = 384;
 const MAX_FILE_BYTES: usize = 96;
 const MAX_CODE_BYTES: usize = 48;
 const MAX_USER_LINE_BYTES: usize = 160;
-const WORKER_POLL: Duration = Duration::from_millis(10);
 const PERIODIC_SYNC: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -119,9 +118,7 @@ pub enum ThreadRole {
     CrashReporter,
     Export,
     Audio,
-    /// A named BUFFR worker thread: capture, storage, paging or the wall-clock drain. These are
-    /// not the GUI, and calling them GUI is what sent the first pass of the #226/#227/#233
-    /// investigation down the wrong path — every system-audio event in those logs read `[gui]`.
+    /// A named background worker thread (capture, storage, paging, or wall-clock drain; not GUI).
     Background,
     #[default]
     HostOrUnknown,
@@ -133,14 +130,14 @@ impl ThreadRole {
         match name {
             Some("audio") => Self::Audio,
             Some("derpcat-flight-recorder") => Self::RecorderWriter,
-            Some("buffr-crash-reporter" | "buffr-support-report") => Self::CrashReporter,
+            Some("kontra-crash-reporter" | "kontra-support-report" | "crash-reporter" | "support-report") => Self::CrashReporter,
             Some("main") => Self::Gui,
-            Some(name) if name.starts_with("buffr-drag") || name.contains("drag-render") => {
+            Some(name) if name.starts_with("kontra-drag") || name.contains("drag-render") => {
                 Self::Export
             }
             // The editor runs on a thread the host owns and does not name `main`, so a
-            // BUFFR-named thread is never the GUI.
-            Some(name) if name.starts_with("buffr-") => Self::Background,
+            // plugin-named worker thread is never the GUI.
+            Some(name) if name.starts_with("kontra-") => Self::Background,
             _ => Self::HostOrUnknown,
         }
     }
@@ -309,6 +306,8 @@ pub struct Emit<'a> {
 pub struct Sink {
     event_sender: mpsc::SyncSender<Event>,
     control_sender: mpsc::Sender<Control>,
+    /// The writer thread. It parks until a sender unparks it, so an idle recorder never wakes.
+    writer: std::thread::Thread,
     sequence: Arc<AtomicU64>,
     correlation: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
@@ -351,9 +350,17 @@ impl Sink {
             None => std::panic::Location::caller(),
         };
         let event = self.make_event(&emit, location);
-        if self.event_sender.try_send(event).is_err() {
+        if self.event_sender.try_send(event).is_ok() {
+            self.writer.unpark();
+        } else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn send_control(&self, control: Control) -> bool {
+        let sent = self.control_sender.send(control).is_ok();
+        self.writer.unpark();
+        sent
     }
 
     #[track_caller]
@@ -384,9 +391,7 @@ impl Sink {
             std::panic::Location::caller(),
         );
         let (acknowledge, acknowledged) = mpsc::sync_channel(1);
-        self.control_sender
-            .send(Control::Durable(event, acknowledge))
-            .is_ok()
+        self.send_control(Control::Durable(event, acknowledge))
             && acknowledged
                 .recv_timeout(timeout)
                 .is_ok_and(|success| success)
@@ -506,6 +511,7 @@ pub mod rt_code {
 
 pub struct RtWriter {
     producer: Producer<RtEnvelope>,
+    writer: std::thread::Thread,
     sequence: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
     instance_id: u64,
@@ -519,7 +525,11 @@ impl RtWriter {
             instance_id: self.instance_id,
             event,
         };
-        if self.producer.push(envelope).is_err() {
+        // `unpark` is one atomic swap plus a futex wake when the writer sleeps: no lock, no
+        // allocation. RT events are rare (process start, shape change, a missed deadline).
+        if self.producer.push(envelope).is_ok() {
+            self.writer.unpark();
+        } else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -534,7 +544,6 @@ struct RtEnvelope {
 
 pub struct Recorder {
     sink: Sink,
-    control_sender: mpsc::Sender<Control>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -550,14 +559,7 @@ impl Recorder {
         let (control_sender, control_receiver) = mpsc::channel();
         let sequence = Arc::new(AtomicU64::new(1));
         let dropped = Arc::new(AtomicU64::new(0));
-        let sink = Sink {
-            event_sender,
-            control_sender: control_sender.clone(),
-            sequence: Arc::clone(&sequence),
-            correlation: Arc::new(AtomicU64::new(1)),
-            dropped: Arc::clone(&dropped),
-            started: Instant::now(),
-        };
+        let started = Instant::now();
         let worker_sequence = Arc::clone(&sequence);
         let worker_dropped = Arc::clone(&dropped);
         let worker = std::thread::Builder::new()
@@ -572,9 +574,17 @@ impl Recorder {
                     worker_dropped,
                 );
             })?;
+        let sink = Sink {
+            event_sender,
+            control_sender,
+            writer: worker.thread().clone(),
+            sequence,
+            correlation: Arc::new(AtomicU64::new(1)),
+            dropped,
+            started,
+        };
         Ok(Self {
             sink,
-            control_sender,
             worker: Mutex::new(Some(worker)),
         })
     }
@@ -586,9 +596,10 @@ impl Recorder {
 
     pub fn register_rt_lane(&self, instance_id: u64, capacity: usize) -> RtWriter {
         let (producer, consumer) = RingBuffer::new(capacity.max(1));
-        let _ = self.control_sender.send(Control::AddRt(consumer));
+        let _ = self.sink.send_control(Control::AddRt(consumer));
         RtWriter {
             producer,
+            writer: self.sink.writer.clone(),
             sequence: Arc::clone(&self.sink.sequence),
             dropped: Arc::clone(&self.sink.dropped),
             instance_id,
@@ -597,9 +608,12 @@ impl Recorder {
 
     pub fn rotate(&self, path: impl Into<PathBuf>, timeout: Duration) -> std::io::Result<()> {
         let (acknowledge, acknowledged) = mpsc::sync_channel(1);
-        self.control_sender
-            .send(Control::Rotate(path.into(), acknowledge))
-            .map_err(|_| std::io::Error::other("flight recorder worker stopped"))?;
+        if !self
+            .sink
+            .send_control(Control::Rotate(path.into(), acknowledge))
+        {
+            return Err(std::io::Error::other("flight recorder worker stopped"));
+        }
         acknowledged
             .recv_timeout(timeout)
             .map_err(|_| std::io::Error::other("flight recorder rotate timed out"))?
@@ -608,9 +622,7 @@ impl Recorder {
 
     pub fn flush(&self, timeout: Duration) -> bool {
         let (acknowledge, acknowledged) = mpsc::sync_channel(1);
-        self.control_sender
-            .send(Control::Flush(acknowledge))
-            .is_ok()
+        self.sink.send_control(Control::Flush(acknowledge))
             && acknowledged
                 .recv_timeout(timeout)
                 .is_ok_and(|success| success)
@@ -618,9 +630,7 @@ impl Recorder {
 
     pub fn suspend(&self, timeout: Duration) -> bool {
         let (acknowledge, acknowledged) = mpsc::sync_channel(1);
-        self.control_sender
-            .send(Control::Suspend(acknowledge))
-            .is_ok()
+        self.sink.send_control(Control::Suspend(acknowledge))
             && acknowledged
                 .recv_timeout(timeout)
                 .is_ok_and(|success| success)
@@ -628,10 +638,7 @@ impl Recorder {
 
     pub fn shutdown(&self, timeout: Duration) -> bool {
         let (acknowledge, acknowledged) = mpsc::sync_channel(1);
-        let persisted = self
-            .control_sender
-            .send(Control::Shutdown(acknowledge))
-            .is_ok()
+        let persisted = self.sink.send_control(Control::Shutdown(acknowledge))
             && acknowledged
                 .recv_timeout(timeout)
                 .is_ok_and(|success| success);
@@ -740,7 +747,7 @@ fn writer_worker(
         }
 
         io_ok &= drain_rt(&mut rt_consumers, &mut journal, started, &mut dirty);
-        match event_receiver.recv_timeout(WORKER_POLL) {
+        match event_receiver.try_recv() {
             Ok(event) => {
                 if let Some(journal) = journal.as_mut() {
                     io_ok &= journal.write(&event.into_record()).is_ok();
@@ -748,8 +755,8 @@ fn writer_worker(
                 }
                 io_ok &= drain_events(&event_receiver, &mut journal, &mut dirty);
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => return,
         }
         if dirty && last_sync.elapsed() >= PERIODIC_SYNC {
             if let Some(journal) = journal.as_mut() {
@@ -759,6 +766,14 @@ fn writer_worker(
             }
             dirty = false;
             last_sync = Instant::now();
+        }
+        // Every sender unparks this thread after it sends, and an unpark that lands before the
+        // park makes it return at once, so no message waits here. A dirty journal wakes once
+        // more, when its sync is due; a clean one sleeps until the next message.
+        if dirty {
+            std::thread::park_timeout(PERIODIC_SYNC.saturating_sub(last_sync.elapsed()));
+        } else {
+            std::thread::park();
         }
     }
 }
@@ -903,17 +918,6 @@ impl fmt::Debug for Sink {
 #[must_use]
 pub fn read_journal(path: impl AsRef<Path>, limit: usize) -> Vec<Record> {
     journal::read(path.as_ref(), limit).unwrap_or_default()
-}
-
-pub use journal::JournalCapture;
-
-pub fn capture_journal(
-    path: impl AsRef<Path>,
-    head: usize,
-    tail: usize,
-    stopping: &std::sync::atomic::AtomicBool,
-) -> std::io::Result<JournalCapture> {
-    journal::capture(path.as_ref(), head, tail, stopping)
 }
 
 fn bounded(value: String, max_bytes: usize) -> String {
@@ -1066,10 +1070,12 @@ mod tests {
         let path = temp_journal("joined-shutdown");
         let recorder = Recorder::start(&path, 32, 64 * 1024).expect("start recorder");
         let (blocked_acknowledge, blocked) = mpsc::sync_channel(0);
-        recorder
-            .control_sender
-            .send(Control::Durable(oversized_event(), blocked_acknowledge))
-            .expect("queue blocking acknowledgement");
+        assert!(
+            recorder
+                .sink
+                .send_control(Control::Durable(oversized_event(), blocked_acknowledge)),
+            "queue blocking acknowledgement"
+        );
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
             drop(blocked);
@@ -1080,11 +1086,13 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(50));
 
         release.join().expect("release blocked writer");
-        assert!(recorder
-            .worker
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .is_none());
+        assert!(
+            recorder
+                .worker
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .is_none()
+        );
         drop(recorder);
         let _ = fs::remove_file(path);
     }
@@ -1185,5 +1193,68 @@ mod tests {
         assert!(record.file.is_empty());
         assert_eq!(record.line, 0);
         assert!(record.is_evidence());
+    }
+
+    /// Context switches of this process's writer thread, read from `/proc` (independent of the
+    /// recorder's own bookkeeping). Each wake from a park is one voluntary switch.
+    #[cfg(target_os = "linux")]
+    fn writer_switches() -> u64 {
+        let tasks = fs::read_dir("/proc/self/task").expect("tasks");
+        let task = tasks
+            .flatten()
+            .find(|task| {
+                fs::read_to_string(task.path().join("comm"))
+                    .is_ok_and(|comm| comm.starts_with("derpcat-flight"))
+            })
+            .expect("writer thread");
+        let status = fs::read_to_string(task.path().join("status")).expect("status");
+        status
+            .lines()
+            .filter(|line| line.contains("ctxt_switches"))
+            .filter_map(|line| line.split_whitespace().last()?.parse::<u64>().ok())
+            .sum()
+    }
+
+    /// An idle writer sleeps (the old loop woke every 10 ms: ~30 times here), and both kinds
+    /// of sender wake it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_idle_writer_sleeps_until_a_sender_wakes_it() {
+        let path = temp_journal("idle-writer");
+        let recorder = Recorder::start(&path, 32, 64 * 1024).expect("start recorder");
+        let mut rt = recorder.register_rt_lane(7, 4);
+        assert!(recorder.flush(Duration::from_secs(1)));
+        let settle = Duration::from_millis(300);
+        let before = writer_switches();
+        std::thread::sleep(settle);
+        let idle = writer_switches() - before;
+        assert!(idle <= 2, "idle writer woke {idle} times in {settle:?}");
+
+        for wake in 0..2 {
+            let before = writer_switches();
+            if wake == 0 {
+                emit_here(&recorder.sink());
+            } else {
+                rt.try_record(RtEvent {
+                    event_code: rt_code::DEADLINE_MISSED,
+                    ..RtEvent::default()
+                });
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                writer_switches() > before,
+                "sender {wake} did not wake the writer"
+            );
+        }
+
+        assert!(recorder.shutdown(Duration::from_secs(1)));
+        let records = read_journal(&path, 64);
+        assert!(records.iter().any(|r| r.action == "plugin_initialize"));
+        assert!(
+            records
+                .iter()
+                .any(|r| r.action == rt_action(rt_code::DEADLINE_MISSED))
+        );
+        let _ = fs::remove_file(path);
     }
 }
