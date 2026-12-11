@@ -572,11 +572,17 @@ fn clean_drop_zero_thread_leaks_across_10_pools() {
         let pool = Engine::new_rt_pool_handle_with_workers(4);
         assert_eq!(Engine::rt_pool_workers(&*pool), 4);
         #[cfg(target_os = "linux")]
-        assert_eq!(
-            kontra_rt_thread_count(),
-            before + 4,
-            "expected exactly 4 live kontra-rt-* OS threads in round {round}"
-        );
+        {
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while kontra_rt_thread_count() != before + 4 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(
+                kontra_rt_thread_count(),
+                before + 4,
+                "expected exactly 4 live kontra-rt-* OS threads in round {round}"
+            );
+        }
         let sum = AtomicUsize::new(0);
         Engine::rt_pool_parallel_for(&*pool, 32, 2, |i| {
             sum.fetch_add(i + 1, Ordering::Relaxed);
@@ -588,11 +594,19 @@ fn clean_drop_zero_thread_leaks_across_10_pools() {
         );
         drop(pool);
         #[cfg(target_os = "linux")]
-        assert_eq!(
-            kontra_rt_thread_count(),
-            before,
-            "pool drop leaked OS threads in round {round}"
-        );
+        {
+            // Linux `pthread_join` returns on `CLEAR_CHILD_TID` slightly before the kernel
+            // removes `/proc/self/task/<tid>`, so allow brief procfs reap latency.
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while kontra_rt_thread_count() != before && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(
+                kontra_rt_thread_count(),
+                before,
+                "pool drop leaked OS threads in round {round}"
+            );
+        }
     }
 }
 
