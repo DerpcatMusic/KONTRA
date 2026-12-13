@@ -187,12 +187,67 @@ impl Granular {
             GrainEnvelope::Hann => {
                 moose_grain::render_cloud(pool, sched, &mut src, Hann, out, spawn)
             }
-            GrainEnvelope::Shaped(shape) => {
-                moose_grain::render_cloud(pool, sched, &mut src, shape, out, spawn)
-            }
+            self.spawn_accum += spawn_rate;
         }
-    }
-}
+
+        // Normalize by sqrt(expected concurrent grains) for consistent loudness across densities.
+        let expected_overlap = (self.spec.density * self.spec.grain_ms * 0.001).max(1.0);
+        let norm = 1.0 / expected_overlap.sqrt();
+        let max_pos = (end_f - 1) as f64;
+        let min_pos = start_f as f64;
+        // The voice's own interpolators: Hermite at or below the recorded
+        // rate, the band-limited sinc bank above it, so a grain pitched up
+        // does not fold back. A chunk's window holds their taps either side.
+        let bank = crate::SincBank::of(grain_step);
+        let (before, after) = bank.map_or((1, 2), |b| (b.half, b.half + 1));
+        let fit = ((scratch_win.len().saturating_sub(before + after + 4) as f64 / grain_step)
+            .floor() as usize)
+            .max(1);
+        let mut missing = 0u32;
+
+        for grain in &mut self.grains {
+            if !grain.active {
+                continue;
+            }
+            let mut block_pos = grain.delay as usize;
+            grain.delay = 0;
+
+            while block_pos < out.len() && grain.age < grain.len {
+                let remain_out = out.len() - block_pos;
+                let remain_grain = (grain.len - grain.age) as usize;
+                // A chunk ends where the grain wraps to the region's start,
+                // so its window holds one stretch of the source.
+                let to_wrap = (((max_pos - grain.pos) / grain_step).ceil() as usize).max(1);
+                let count = remain_out.min(remain_grain).min(fit).min(to_wrap);
+                let first = grain.pos.floor() as i64 - before as i64;
+                let last =
+                    (grain.pos + (count - 1) as f64 * grain_step).floor() as i64 + after as i64 + 1;
+                let span = usize::try_from(last - first + 1)
+                    .unwrap_or(0)
+                    .min(scratch_win.len());
+                let Some(win) = scratch_win.get_mut(..span) else {
+                    break;
+                };
+                missing += fill_source(region, client, mix, decoded, (start_f, end_f), first, win);
+
+                // Incremental double-precision complex phasor for Hann window:
+                // zero per-sample `cos()` calls, exact to < 1e-12 across the chunk.
+                let d_angle = std::f64::consts::TAU / f64::from(grain.len);
+                let (sin_d, cos_d) = d_angle.sin_cos();
+                let (mut sin_p, mut cos_p) = (f64::from(grain.age) * d_angle).sin_cos();
+                let gain_l = 0.5 * norm * grain.pan_l;
+                let gain_r = 0.5 * norm * grain.pan_r;
+                let origin = first as f64;
+                let dst_slice = out
+                    .get_mut(block_pos..block_pos + count)
+                    .unwrap_or_default();
+                for dst in dst_slice {
+                    let [sl, sr] = read_at(win, grain.pos - origin, bank);
+
+                    // Hann window: 0.5 * (1 - cos(2*pi*age/len)), pre-scaled by norm * pan.
+                    let hann = 1.0 - cos_p as f32;
+                    dst[0] += sl * (hann * gain_l);
+                    dst[1] += sr * (hann * gain_r);
 
 /// The voice's reader for one region: fills a window of source frames per
 /// chunk, then interpolates within it. Grains wrap inside the region.
@@ -206,56 +261,14 @@ struct PageReader<'a> {
     end: u64,
 }
 
-impl GrainSource<()> for PageReader<'_> {
-    fn read(&mut self, grain: &mut Grain<()>, out: &mut [[f32; 2]]) -> u32 {
-        let step = grain.step;
-        let abs = step.abs();
-        let min_pos = self.start as f64;
-        let max_pos = (self.end - 1) as f64;
-        let region_len = (self.end - self.start) as f64;
-        // Hermite at or below the recorded rate, the band-limited sinc bank
-        // above it, so a grain pitched up does not fold back. A chunk's
-        // window holds their taps either side.
-        let bank = crate::resample::SincBank::of(abs);
-        // The bank reads `padded_frames` taps from `half` before the centre.
-        let (before, after) = bank.map_or((1, 2), |b| (b.half, b.padded_frames - b.half));
-        let fit = ((self.win.len().saturating_sub(before + after + 4) as f64 / abs).floor()
-            as usize)
-            .max(1);
-        let mut missing = 0;
-        let mut done = 0;
-        while done < out.len() {
-            // A chunk ends where the grain wraps, so its window holds one
-            // stretch of the source.
-            let room = if step >= 0.0 {
-                max_pos - grain.pos
-            } else {
-                grain.pos - min_pos
-            };
-            let to_wrap = ((room / abs).ceil() as usize).max(1);
-            let count = (out.len() - done).min(fit).min(to_wrap);
-            let far = grain.pos + (count - 1) as f64 * step;
-            let first = grain.pos.min(far).floor() as i64 - before as i64;
-            let last = grain.pos.max(far).floor() as i64 + after as i64 + 1;
-            let span = usize::try_from(last - first + 1)
-                .unwrap_or(0)
-                .min(self.win.len());
-            let Some(win) = self.win.get_mut(..span) else {
-                break;
-            };
-            missing += fill_source(
-                self.region,
-                self.client,
-                self.mix,
-                self.decoded,
-                (self.start, self.end),
-                first,
-                win,
-            );
-            let origin = first as f64;
-            for o in out.get_mut(done..done + count).unwrap_or_default() {
-                *o = read_at(win, grain.pos - origin, bank);
-                grain.pos += step;
+                    grain.pos += grain_step;
+                    grain.age += 1;
+                }
+                if grain.pos >= max_pos {
+                    // Wrap cleanly inside the region window so sustained clouds never stall.
+                    grain.pos = min_pos + (grain.pos - min_pos) % (region_len as f64);
+                }
+                block_pos += count;
             }
             // Wrap inside the region so sustained clouds never stall.
             if grain.pos >= max_pos {
@@ -327,6 +340,69 @@ fn read_at(win: &[[f32; 2]], x: f64, bank: Option<&crate::resample::SincBank>) -
         Some(&[y0, y1, y2, y3]) => [
             crate::resample::hermite(y0[0], y1[0], y2[0], y3[0], t),
             crate::resample::hermite(y0[1], y1[1], y2[1], y3[1], t),
+        ],
+        _ => [0.0; 2],
+    }
+}
+
+/// Fills `win` with the source frames from `first` on (it may start before
+/// the sample): the region's frames, silence outside `start..end`. Returns
+/// the frames not in memory.
+fn fill_source(
+    region: &Region,
+    client: &StreamClient,
+    mix: Option<&Mix>,
+    decoded: &mut Decoded,
+    (start, end): (u64, u64),
+    first: i64,
+    win: &mut [[f32; 2]],
+) -> u32 {
+    let len = win.len();
+    let at = |frame: u64| {
+        usize::try_from(
+            i64::try_from(frame)
+                .unwrap_or(i64::MAX)
+                .saturating_sub(first),
+        )
+        .unwrap_or(0)
+        .min(len)
+    };
+    let (from, to) = (at(start), at(end));
+    let (head, rest) = win.split_at_mut(from);
+    head.fill([0.0; 2]);
+    let (body, tail) = rest.split_at_mut(to.saturating_sub(from));
+    tail.fill([0.0; 2]);
+    if body.is_empty() {
+        return 0;
+    }
+    let source = u64::try_from(first.saturating_add(from as i64)).unwrap_or(0);
+    region
+        .sample
+        .read_cached(client, source, body, mix, Some(decoded))
+        .missing
+}
+
+/// The frame at window position `x`: through the sinc `bank`'s kernel when
+/// there is one, Hermite otherwise; silence where the window ends.
+#[inline]
+fn read_at(win: &[[f32; 2]], x: f64, bank: Option<&crate::SincBank>) -> [f32; 2] {
+    if let Some(bank) = bank {
+        let centre = x.round();
+        return usize::try_from(centre as i64 - bank.half as i64)
+            .ok()
+            .and_then(|from| win.get(from..from + 2 * bank.half + 1))
+            .and_then(|taps| bank.read(taps, x - centre))
+            .unwrap_or([0.0; 2]);
+    }
+    let b = x.floor();
+    let t = (x - b) as f32;
+    match usize::try_from(b as i64 - 1)
+        .ok()
+        .and_then(|from| win.get(from..from + 4))
+    {
+        Some(&[y0, y1, y2, y3]) => [
+            crate::hermite(y0[0], y1[0], y2[0], y3[0], t),
+            crate::hermite(y0[1], y1[1], y2[1], y3[1], t),
         ],
         _ => [0.0; 2],
     }
@@ -420,7 +496,6 @@ mod tests {
                 position: 0.3,
                 pitch_semitones: 12.0,
                 spread: 0.0,
-                ..GranularSpec::default()
             },
             RATE,
         );
