@@ -2,10 +2,12 @@
 
 use std::f32::consts::TAU;
 
+use crate::synth_cores::{SynthCore, SynthWorkBuf, render_synth_core};
+
 /// Cursor units per oscillator cycle (`step / OSC_PERIOD == freq_hz / output_rate`).
 pub const OSC_PERIOD: f64 = 64.0;
 
-/// Real-time oscillator waveform.
+/// Real-time oscillator waveform or synthesis core specification.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum OscWave {
     Sine,
@@ -14,6 +16,7 @@ pub enum OscWave {
     Square { width: f32 },
     Triangle,
     Noise,
+    Synth(SynthCore),
 }
 
 /// Per-voice inline synth oscillator state (zero heap allocations).
@@ -82,7 +85,7 @@ fn poly_blep_inv(t: f32, dt: f32, inv_dt: f32) -> f32 {
 }
 
 #[inline(always)]
-fn poly_blep(t: f32, dt: f32) -> f32 {
+pub(crate) fn poly_blep(t: f32, dt: f32) -> f32 {
     poly_blep_inv(t, dt, if dt > 0.0 { 1.0 / dt } else { 0.0 })
 }
 
@@ -159,6 +162,42 @@ impl Oscillator {
                 }
                 self.phase = (self.phase + dt * out.len() as f64).rem_euclid(1.0);
             }
+            _ => {
+                self.phase = kontra_dsp_core::simd::osc_sine_const(self.phase, dt, out);
+            }
+        }
+    }
+
+    /// Renders `out.len()` stereo frames with pre-allocated [`SynthWorkBuf`] state
+    /// and host sample rate `sr` (zero heap allocations).
+    #[inline]
+    pub fn render_const_with_work(
+        &mut self,
+        work: &mut SynthWorkBuf,
+        sr: f32,
+        step: f64,
+        out: &mut [[f32; 2]],
+    ) {
+        if let OscWave::Synth(core) = self.wave {
+            render_synth_core(core, work, |_| step, sr, out);
+        } else {
+            self.render_const(step, out);
+        }
+    }
+
+    /// Renders `out.len()` stereo frames with per-frame `step_at(i)`, pre-allocated
+    /// [`SynthWorkBuf`] state, and host sample rate `sr` (zero heap allocations).
+    pub fn render_with_work(
+        &mut self,
+        work: &mut SynthWorkBuf,
+        sr: f32,
+        step_at: impl Fn(u64) -> f64,
+        out: &mut [[f32; 2]],
+    ) {
+        if let OscWave::Synth(core) = self.wave {
+            render_synth_core(core, work, step_at, sr, out);
+        } else {
+            self.render(step_at, out);
         }
     }
 
@@ -188,6 +227,7 @@ impl Oscillator {
                 self.tri_state = tri;
             }
             OscWave::Noise => render_loop(&mut phase, step_at, out, |_, _| self.next_noise()),
+            _ => render_loop(&mut phase, step_at, out, |t, _| fast_sin_unit(t)),
         }
         self.phase = phase;
     }

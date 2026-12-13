@@ -42,6 +42,10 @@ pub struct Bus {
 }
 
 impl Bus {
+    /// Output stem sentinel routing directly past the instrument insert rack
+    /// into the main mix (before main effects and instrument output fader).
+    pub const BYPASS_INSERTS: u8 = 0xFE;
+
     /// A bus at unity on the main output, with no effects or sends.
     pub fn new(name: impl Into<String>) -> Self {
         Self {

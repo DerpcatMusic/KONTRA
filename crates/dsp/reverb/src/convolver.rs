@@ -1,44 +1,20 @@
 //! Zero-latency convolution: direct SIMD FIR for short responses (`<= 256` taps),
-//! and a 128-tap direct FIR head plus non-uniformly partitioned FFT stages for
-//! longer responses (Gardner 1995). A stage of block `B` delays by `B`, so it
-//! may start no earlier than `B` into the response.
-
-use std::sync::Arc;
-
 use realfft::num_complex::Complex;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
-
-/// Head length, in frames, for partitioned responses (`> 256` taps).
+use std::sync::Arc;
 const HEAD: usize = 128;
-/// Frames processed per internal chunk.
 const CHUNK: usize = 128;
-/// Each stage's block size and where its stretch of the response ends;
-/// it starts where the one before ends. The last runs to the end.
-/// Starting at `block = 128` halves early-stage FFT churn vs `block = 64`
-/// while staying zero-latency behind the 128-tap SIMD FIR head.
 const STAGES: [(usize, usize); 4] = [(128, 1024), (512, 4096), (2048, 16_384), (8192, usize::MAX)];
-/// Maximum number of partitions accumulated in a single stack batch.
 const BATCH_CAP: usize = 16;
-/// A response ends where both channels stay under its peak by this much (−120 dB).
 const FLOOR: f32 = 1e-6;
-/// Inputs below this magnitude count as silence.
 const SILENT: f32 = 1e-10;
-
 type Spectrum = Vec<Complex<f32>>;
-
-/// Single-allocation split (SoA) complex spectrum (`re` followed by `im`),
-/// zero-padded to a multiple of 16 bins so AVX-512 (16-lane), AVX2 (8-lane),
-/// and AArch64 NEON (4-lane) CMAC runs with zero scalar tail loops.
 #[derive(Clone)]
 struct Split {
-    /// Contiguous `[re[0..stride], im[0..stride]]`.
     data: Vec<f32>,
-    /// Active complex bin count (`block + 1`).
     bins: usize,
-    /// Padded bin stride (`(bins + 15) & !15`).
     stride: usize,
 }
-
 impl Split {
     fn zeros(bins: usize) -> Self {
         let stride = (bins + 15) & !15;
@@ -48,7 +24,6 @@ impl Split {
             stride,
         }
     }
-
     fn of_scaled(spec: &[Complex<f32>], scale: f32) -> Self {
         let mut s = Self::zeros(spec.len());
         let (re, im) = s.split_mut();
@@ -58,22 +33,18 @@ impl Split {
         }
         s
     }
-
     #[inline]
     fn re(&self) -> &[f32] {
         self.data.get(..self.stride).unwrap_or_default()
     }
-
     #[inline]
     fn im(&self) -> &[f32] {
         self.data.get(self.stride..).unwrap_or_default()
     }
-
     #[inline]
     fn split_mut(&mut self) -> (&mut [f32], &mut [f32]) {
         self.data.split_at_mut(self.stride)
     }
-
     fn set(&mut self, spec: &[Complex<f32>]) {
         let bins = self.bins;
         let (re, im) = self.split_mut();
@@ -88,13 +59,11 @@ impl Split {
             pad_im.fill(0.0);
         }
     }
-
     fn copy_to_spec(&self, spec: &mut [Complex<f32>]) {
         let (re, im) = (self.re(), self.im());
         for ((c, &r), &i) in spec.iter_mut().zip(re).zip(im) {
             *c = Complex::new(r, i);
         }
-        // DC and Nyquist are real for a real signal; drop rounding residue so the inverse is clean.
         if let Some(c) = spec.first_mut() {
             c.im = 0.0;
         }
@@ -102,22 +71,17 @@ impl Split {
             c.im = 0.0;
         }
     }
-
     fn clear(&mut self) {
         self.data.fill(0.0);
     }
-
     #[inline]
     fn bins(&self) -> usize {
         self.bins
     }
-
     #[inline]
     fn stride(&self) -> usize {
         self.stride
     }
-
-    /// Adds `h · x` over the bins in `r`.
     fn mac(&mut self, h: &Self, x: &Self, r: std::ops::Range<usize>) {
         let (ar_all, ai_all) = self.split_mut();
         let (Some(ar), Some(ai), Some(hr), Some(hi), Some(xr), Some(xi)) = (
@@ -133,8 +97,6 @@ impl Split {
         kontra_dsp_core::simd::reverb::cmac_add_split(ar, ai, hr, hi, xr, xi);
     }
 }
-
-/// Adds `h · xl` into `al` and `h · xr` into `ar` loading `h` once.
 fn mac_dual(
     al: &mut Split,
     ar: &mut Split,
@@ -175,13 +137,10 @@ fn mac_dual(
         alr, ali, arr, ari, hr, hi, xlr, xli, xrr, xri,
     );
 }
-
 #[inline]
 fn ring_back(next: usize, p: usize, n: usize) -> usize {
     if next >= p { next - p } else { next + n - p }
 }
-
-/// Builds pre-scaled non-zero IR partition spectra for `ir[from..to]`.
 fn build_parts(
     ir: &[f32],
     block: usize,
@@ -203,7 +162,6 @@ fn build_parts(
             *d = *s;
         }
         let mut spec = fwd.make_output_vec();
-        // Lengths are fixed by the plan, so this cannot fail.
         let _ = fwd.process_with_scratch(fft_in, &mut spec, scratch);
         if spec.iter().any(|c| c.norm_sqr() > 0.0) {
             parts.push((p, Split::of_scaled(&spec, scale)));
@@ -211,28 +169,18 @@ fn build_parts(
     }
     if parts.is_empty() { None } else { Some(parts) }
 }
-
-/// One uniformly partitioned stretch of the response, block `block`.
 struct Stage {
     block: usize,
-    /// `[previous block, current block]`; the current block fills from `block`.
     buf: Vec<f32>,
     fill: usize,
-    /// Output for the current block, computed when the previous block completed.
     tail: Vec<f32>,
-    /// Non-zero partitions as `(age in blocks, pre-scaled spectrum)`.
     parts: Vec<(usize, Split)>,
-    /// Spectra of the last `slots.len()` input blocks, newest at `slot`.
     slots: Vec<Split>,
-    /// Whether each slot holds a non-zero input block spectrum.
     slot_nonzero: Vec<bool>,
     slot: usize,
     acc: Split,
     acc_nonzero: bool,
-    /// Bins of `acc` (16-bin aligned) that already hold the older partitions'
-    /// products: those need no newer input, so they are summed as the block fills.
     summed: usize,
-    /// The transforms' side of `acc` and the slots.
     spec: Spectrum,
     fft_in: Vec<f32>,
     fwd: Arc<dyn RealToComplex<f32>>,
@@ -240,9 +188,7 @@ struct Stage {
     fwd_scratch: Spectrum,
     inv_scratch: Spectrum,
 }
-
 impl Stage {
-    /// The stage for `ir[from..to]`, `from` a multiple of `block` and at least `block`.
     fn new(
         ir: &[f32],
         block: usize,
@@ -277,8 +223,6 @@ impl Stage {
             inv,
         })
     }
-
-    /// Adds this stage's output for the frames `x` to `y`.
     fn process(&mut self, x: &[f32], y: &mut [f32]) {
         let mut done = 0;
         while done < x.len() {
@@ -307,9 +251,6 @@ impl Stage {
             }
         }
     }
-
-    /// Sums all older active partitions over `self.summed..upto` in a single
-    /// register-resident multi-partition SIMD pass.
     fn sum_to(&mut self, upto: usize) {
         if upto <= self.summed {
             return;
@@ -317,14 +258,12 @@ impl Stage {
         let range = self.summed..upto;
         let n = self.slots.len();
         let next = if self.slot + 1 == n { 0 } else { self.slot + 1 };
-
         let (ar_all, ai_all) = self.acc.split_mut();
         let (Some(ar), Some(ai)) = (ar_all.get_mut(range.clone()), ai_all.get_mut(range.clone()))
         else {
             self.summed = upto;
             return;
         };
-
         let mut pairs: [kontra_dsp_core::simd::reverb::SplitCmacPair<'_>; BATCH_CAP] =
             [(&[], &[], &[], &[]); BATCH_CAP];
         let mut count = 0usize;
@@ -365,13 +304,10 @@ impl Stage {
         }
         self.summed = upto;
     }
-
-    /// Turns the completed block into the output for the next block.
     fn block_done(&mut self) {
         self.sum_to(self.acc.stride());
         let n = self.slots.len();
         self.slot = if self.slot + 1 == n { 0 } else { self.slot + 1 };
-
         let buf_nonzero = self.buf.iter().any(|&v| v != 0.0);
         if let Some(flag) = self.slot_nonzero.get_mut(self.slot) {
             *flag = buf_nonzero;
@@ -394,7 +330,6 @@ impl Stage {
                 self.acc_nonzero = true;
             }
         }
-
         if self.acc_nonzero {
             self.acc.copy_to_spec(&mut self.spec);
             let _ = self.inv.process_with_scratch(
@@ -402,7 +337,6 @@ impl Stage {
                 &mut self.fft_in,
                 &mut self.inv_scratch,
             );
-            // IR partitions were pre-scaled by `1 / (2 * block)` at build time.
             if let Some(valid) = self.fft_in.get(self.block..2 * self.block) {
                 self.tail.copy_from_slice(valid);
             }
@@ -411,11 +345,9 @@ impl Stage {
         } else {
             self.tail.fill(0.0);
         }
-
         self.summed = 0;
         self.buf.copy_within(self.block..2 * self.block, 0);
     }
-
     fn reset(&mut self) {
         self.fill = 0;
         self.slot = 0;
@@ -427,9 +359,6 @@ impl Stage {
         self.slot_nonzero.fill(false);
     }
 }
-
-/// Stereo shared-IR stage: holds one copy of `parts` for identical left/right
-/// responses, halving IR memory bandwidth via dual-channel multi-partition CMAC.
 struct DualStage {
     block: usize,
     buf_l: Vec<f32>,
@@ -455,7 +384,6 @@ struct DualStage {
     fwd_scratch: Spectrum,
     inv_scratch: Spectrum,
 }
-
 impl DualStage {
     fn new(
         ir: &[f32],
@@ -497,7 +425,6 @@ impl DualStage {
             inv,
         })
     }
-
     fn process(&mut self, xl: &[f32], xr: &[f32], yl: &mut [f32], yr: &mut [f32]) {
         let mut done = 0;
         let total = xl.len().min(xr.len());
@@ -540,7 +467,6 @@ impl DualStage {
             }
         }
     }
-
     fn sum_to(&mut self, upto: usize) {
         if upto <= self.summed {
             return;
@@ -548,7 +474,6 @@ impl DualStage {
         let range = self.summed..upto;
         let n = self.slots_l.len();
         let next = if self.slot + 1 == n { 0 } else { self.slot + 1 };
-
         let (alr_all, ali_all) = self.acc_l.split_mut();
         let (arr_all, ari_all) = self.acc_r.split_mut();
         let (Some(alr), Some(ali), Some(arr), Some(ari)) = (
@@ -560,11 +485,9 @@ impl DualStage {
             self.summed = upto;
             return;
         };
-
         let mut both: [kontra_dsp_core::simd::reverb::SplitCmacDual<'_>; BATCH_CAP] =
             [(&[], &[], &[], &[], &[], &[]); BATCH_CAP];
         let mut both_count = 0usize;
-
         for (p, h) in &self.parts {
             if *p == 0 {
                 continue;
@@ -639,12 +562,10 @@ impl DualStage {
         }
         self.summed = upto;
     }
-
     fn block_done(&mut self) {
         self.sum_to(self.acc_l.stride());
         let n = self.slots_l.len();
         self.slot = if self.slot + 1 == n { 0 } else { self.slot + 1 };
-
         let nz_l = self.buf_l.iter().any(|&v| v != 0.0);
         let nz_r = self.buf_r.iter().any(|&v| v != 0.0);
         if let Some(flag) = self.slot_nz_l.get_mut(self.slot) {
@@ -653,7 +574,6 @@ impl DualStage {
         if let Some(flag) = self.slot_nz_r.get_mut(self.slot) {
             *flag = nz_r;
         }
-
         if nz_l {
             self.fft_in.copy_from_slice(&self.buf_l);
             let _ = self.fwd.process_with_scratch(
@@ -676,7 +596,6 @@ impl DualStage {
                 x.set(&self.spec);
             }
         }
-
         let stride = self.acc_l.stride();
         if let Some((0, h)) = self.parts.first() {
             match (nz_l, nz_r) {
@@ -704,7 +623,6 @@ impl DualStage {
                 (false, false) => {}
             }
         }
-
         if self.acc_nz_l {
             self.acc_l.copy_to_spec(&mut self.spec);
             let _ = self.inv.process_with_scratch(
@@ -720,7 +638,6 @@ impl DualStage {
         } else {
             self.tail_l.fill(0.0);
         }
-
         if self.acc_nz_r {
             self.acc_r.copy_to_spec(&mut self.spec);
             let _ = self.inv.process_with_scratch(
@@ -736,12 +653,10 @@ impl DualStage {
         } else {
             self.tail_r.fill(0.0);
         }
-
         self.summed = 0;
         self.buf_l.copy_within(self.block..2 * self.block, 0);
         self.buf_r.copy_within(self.block..2 * self.block, 0);
     }
-
     fn reset(&mut self) {
         self.fill = 0;
         self.slot = 0;
@@ -758,16 +673,11 @@ impl DualStage {
         self.slot_nz_r.fill(false);
     }
 }
-
-/// One channel: a 128-tap direct FIR head, and the partitioned stages for the rest.
 struct Mono {
-    /// The head taps, last first, so a window of `line` dots with them.
     head: [f32; HEAD],
-    /// The last `HEAD − 1` inputs, then the chunk being convolved.
     line: [f32; HEAD - 1 + CHUNK],
     stages: Vec<Stage>,
 }
-
 impl Mono {
     fn new(ir: &[f32], planner: &mut RealFftPlanner<f32>) -> Self {
         let mut head = [0.0; HEAD];
@@ -786,8 +696,6 @@ impl Mono {
             stages,
         }
     }
-
-    /// Convolves `io`, at most [`CHUNK`] frames, in place.
     fn process(&mut self, io: &mut [f32]) {
         let n = io.len().min(CHUNK);
         let Some(fresh) = self.line.get_mut(HEAD - 1..HEAD - 1 + n) else {
@@ -803,7 +711,6 @@ impl Mono {
         io.get_mut(..n).unwrap_or_default().copy_from_slice(out);
         self.line.copy_within(n..n + HEAD - 1, 0);
     }
-
     fn reset(&mut self) {
         self.line.fill(0.0);
         for s in &mut self.stages {
@@ -811,15 +718,12 @@ impl Mono {
         }
     }
 }
-
-/// Stereo pair sharing an identical impulse response (`left == right`).
 struct DualMono {
     head: [f32; HEAD],
     line_l: [f32; HEAD - 1 + CHUNK],
     line_r: [f32; HEAD - 1 + CHUNK],
     stages: Vec<DualStage>,
 }
-
 impl DualMono {
     fn new(ir: &[f32], planner: &mut RealFftPlanner<f32>) -> Self {
         let mut head = [0.0; HEAD];
@@ -839,7 +743,6 @@ impl DualMono {
             stages,
         }
     }
-
     fn process(&mut self, io_l: &mut [f32], io_r: &mut [f32]) {
         let n = io_l.len().min(io_r.len()).min(CHUNK);
         let (Some(fresh_l), Some(fresh_r)) = (
@@ -864,7 +767,6 @@ impl DualMono {
         self.line_l.copy_within(n..n + HEAD - 1, 0);
         self.line_r.copy_within(n..n + HEAD - 1, 0);
     }
-
     fn reset(&mut self) {
         self.line_l.fill(0.0);
         self.line_r.fill(0.0);
@@ -873,16 +775,12 @@ impl DualMono {
         }
     }
 }
-
-/// Direct stereo FIR for short responses (`<= 64`, `<= 128`, or `<= 256` taps),
-/// avoiding all FFT transforms and ring buffers.
 struct DirectFir<const N: usize> {
     head_l: [f32; N],
     head_r: [f32; N],
     line_l: Vec<f32>,
     line_r: Vec<f32>,
 }
-
 impl<const N: usize> DirectFir<N> {
     fn new(left: &[f32], right: &[f32]) -> Self {
         let mut head_l = [0.0; N];
@@ -900,13 +798,11 @@ impl<const N: usize> DirectFir<N> {
             line_r: vec![0.0; N - 1 + CHUNK],
         }
     }
-
     fn reset(&mut self) {
         self.line_l.fill(0.0);
         self.line_r.fill(0.0);
     }
 }
-
 impl DirectFir<64> {
     fn process(&mut self, io_l: &mut [f32], io_r: &mut [f32]) {
         let n = io_l.len().min(io_r.len()).min(CHUNK);
@@ -932,7 +828,6 @@ impl DirectFir<64> {
         self.line_r.copy_within(n..n + 63, 0);
     }
 }
-
 impl DirectFir<128> {
     fn process(&mut self, io_l: &mut [f32], io_r: &mut [f32]) {
         let n = io_l.len().min(io_r.len()).min(CHUNK);
@@ -958,7 +853,6 @@ impl DirectFir<128> {
         self.line_r.copy_within(n..n + 127, 0);
     }
 }
-
 impl DirectFir<256> {
     fn process(&mut self, io_l: &mut [f32], io_r: &mut [f32]) {
         let n = io_l.len().min(io_r.len()).min(CHUNK);
@@ -984,10 +878,6 @@ impl DirectFir<256> {
         self.line_r.copy_within(n..n + 255, 0);
     }
 }
-
-/// Sixteen running sums: four vector registers of independent chains, so the
-/// adds overlap instead of waiting on each other (float addition order keeps
-/// the compiler from splitting one sum itself).
 pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     let (a16, a_rest) = a.as_chunks::<16>();
     let (b16, b_rest) = b.as_chunks::<16>();
@@ -998,7 +888,6 @@ pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
         }
     }
     let rest: f32 = a_rest.iter().zip(b_rest).map(|(x, y)| x * y).sum();
-    // Halves added as vectors: a short tree, not sixteen scalar adds in a row.
     let (lo, hi) = lanes.split_at(8);
     let mut s8 = [0.0f32; 8];
     for ((s, x), y) in s8.iter_mut().zip(lo).zip(hi) {
@@ -1012,22 +901,14 @@ pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     let [a, b, c, d] = s4;
     (a + c) + (b + d) + rest
 }
-
 enum Channels {
-    /// Empty (all-zero) impulse response.
     Empty,
-    /// Direct 64-tap stereo FIR (`taps <= 64`, zero FFTs).
     Fir64(Box<DirectFir<64>>),
-    /// Direct 128-tap stereo FIR (`65..=128` taps, zero FFTs).
     Fir128(Box<DirectFir<128>>),
-    /// Direct 256-tap stereo FIR (`129..=256` taps, zero FFTs).
     Fir256(Box<DirectFir<256>>),
-    /// Independent stereo partitioned IRs (`left != right`, `taps > 256`).
     Stereo { left: Box<Mono>, right: Box<Mono> },
-    /// Identical partitioned IR on both channels (`left == right`, `taps > 256`).
     Shared(Box<DualMono>),
 }
-
 impl Channels {
     fn reset(&mut self) {
         match self {
@@ -1043,25 +924,197 @@ impl Channels {
         }
     }
 }
+/// ER/LR split crossover, independent ER/LR gains & sizes, and IR envelope
+/// shaping parameters for [`Convolver::from_er_lr`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ErLrConfig {
+    /// Early/late split boundary (`Auto`, `Fraction`, or `Ms`).
+    pub boundary: crate::shape::ErLrBoundary,
+    /// Linear gain applied to the early-reflection region (`0.0..=4.0`).
+    pub er_gain: f32,
+    /// Linear gain applied to the late-reverb tail (`0.0..=4.0`).
+    pub lr_gain: f32,
+    /// Early-reflection time-stretch factor (`0.5..=1.5`, `1.0` unchanged).
+    pub er_size: f32,
+    /// Late-reverb time-stretch factor (`0.5..=1.5`, `1.0` unchanged).
+    pub lr_size: f32,
+    /// Early-reflection `[high_pass_hz, low_pass_hz]` filter bounds.
+    pub er_cuts: [f32; 2],
+    /// Late-reverb `[high_pass_hz, low_pass_hz]` filter bounds.
+    pub lr_cuts: [f32; 2],
+    /// IR amplitude envelope (`attack_ms`, `hold_ms`, `decay_ms`, fades, knots).
+    pub envelope: crate::shape::IrEnvelope,
+    /// Predelay in milliseconds (`>= 0.0`).
+    pub predelay_ms: f32,
+    /// Reverse the impulse response before ER/LR shaping.
+    pub reverse: bool,
+}
 
-/// Stereo convolver: input L is convolved with `left`, input R with `right`.
+impl Default for ErLrConfig {
+    fn default() -> Self {
+        Self {
+            boundary: crate::shape::ErLrBoundary::Auto,
+            er_gain: 1.0,
+            lr_gain: 1.0,
+            er_size: 1.0,
+            lr_size: 1.0,
+            er_cuts: [20.0, f32::INFINITY],
+            lr_cuts: [20.0, f32::INFINITY],
+            envelope: crate::shape::IrEnvelope::default(),
+            predelay_ms: 0.0,
+            reverse: false,
+        }
+    }
+}
+
+/// Applies ER/LR crossover split, independent ER/LR time-stretch, independent
+/// ER/LR EQ cuts, smooth cosine-crossfaded ER/LR gain balance, IR attack/decay
+/// envelope, and predelay off the audio thread.
+#[must_use]
+pub fn shape_er_lr_ir(
+    left: &[f32],
+    right: &[f32],
+    rate: u32,
+    cfg: &ErLrConfig,
+    max_frames: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut l = left.to_vec();
+    let mut r = right.to_vec();
+    if cfg.reverse {
+        l.reverse();
+        r.reverse();
+    }
+    let er_size = if cfg.er_size.is_finite() {
+        cfg.er_size.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let lr_size = if cfg.lr_size.is_finite() {
+        cfg.lr_size.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let er_g = if cfg.er_gain.is_finite() {
+        cfg.er_gain.clamp(0.0, 4.0)
+    } else {
+        1.0
+    };
+    let lr_g = if cfg.lr_gain.is_finite() {
+        cfg.lr_gain.clamp(0.0, 4.0)
+    } else {
+        1.0
+    };
+    let needs_stretch = (er_size - 1.0).abs() > 1e-4 || (lr_size - 1.0).abs() > 1e-4;
+    let needs_gain = (er_g - 1.0).abs() > 1e-5 || (lr_g - 1.0).abs() > 1e-5;
+    let cut_active = |c: [f32; 2]| {
+        c[0] > 20.0 || (c[1].is_finite() && c[1] > 0.0 && c[1] <= rate.max(1) as f32 * 0.45)
+    };
+    let needs_cut = cut_active(cfg.er_cuts) || cut_active(cfg.lr_cuts);
+    let cuts_differ = cfg.er_cuts != cfg.lr_cuts;
+    let mut split_frac = if needs_stretch || (needs_cut && cuts_differ) || needs_gain {
+        crate::shape::resolve_boundary([&l, &r], rate, cfg.boundary)
+    } else {
+        0.0
+    };
+    if needs_stretch {
+        let at = ((l.len() as f32 * split_frac).round() as usize).min(l.len());
+        for c in [&mut l, &mut r] {
+            let (a, b) = c.split_at(at.min(c.len()));
+            let mut out = crate::shape::stretch(a, er_size);
+            out.extend(crate::shape::stretch(b, lr_size));
+            *c = out;
+        }
+        split_frac = (at as f32 * er_size / l.len().max(1) as f32).clamp(0.0, 1.0);
+    }
+
+    // Apply independent ER / LR high-pass and low-pass cuts across the crossover.
+    if needs_cut {
+        let crossover = cuts_differ.then_some(split_frac);
+        l = crate::shape::cut_with_boundary(&l, rate, cfg.er_cuts, cfg.lr_cuts, crossover);
+        r = crate::shape::cut_with_boundary(&r, rate, cfg.er_cuts, cfg.lr_cuts, crossover);
+    }
+
+    // Apply independent ER / LR gains with a smooth raised-cosine transition across the split.
+    // Boundary endpoints `0` (all LR) and `len` (all ER) skip the crossfade so sample 0 or the
+    // final tail is never erroneously attenuated.
+    if needs_gain {
+        let len = l.len().max(r.len());
+        let split_idx = ((len as f32 * split_frac).round() as usize).min(len);
+        if split_idx == 0 {
+            for c in [&mut l, &mut r] {
+                for s in c.iter_mut() {
+                    *s *= lr_g;
+                }
+            }
+        } else if split_idx >= len {
+            for c in [&mut l, &mut r] {
+                for s in c.iter_mut() {
+                    *s *= er_g;
+                }
+            }
+        } else {
+            let xfade = ((rate.max(1) as usize) / 250).clamp(8, 256); // ~4 ms cosine crossover
+            let lo = split_idx.saturating_sub(xfade / 2);
+            let hi = split_idx.saturating_add(xfade / 2).min(len);
+            let span = hi.saturating_sub(lo).max(1) as f32;
+            for c in [&mut l, &mut r] {
+                for (i, s) in c.iter_mut().enumerate() {
+                    let g = if i < lo {
+                        er_g
+                    } else if i >= hi {
+                        lr_g
+                    } else {
+                        let t = (i - lo) as f32 / span;
+                        let w = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+                        er_g + (lr_g - er_g) * w
+                    };
+                    *s *= g;
+                }
+            }
+        }
+    }
+
+    // Apply IR attack/hold/decay/fade/knot envelope.
+    crate::shape::apply_envelope([&mut l, &mut r], rate, &cfg.envelope);
+
+    // Apply predelay and clamp to `max_frames` using overflow-safe arithmetic.
+    let pre_ms = if cfg.predelay_ms.is_nan() {
+        0.0
+    } else {
+        cfg.predelay_ms.clamp(0.0, 10_000.0)
+    };
+    let pre =
+        ((f64::from(pre_ms) * 0.001 * f64::from(rate.max(1))).round() as usize).min(max_frames);
+    if pre > 0 {
+        let target_l = pre.saturating_add(l.len()).min(max_frames);
+        let target_r = pre.saturating_add(r.len()).min(max_frames);
+        let mut pl = vec![0.0; target_l];
+        let mut pr = vec![0.0; target_r];
+        let copy_l = l.len().min(target_l.saturating_sub(pre));
+        let copy_r = r.len().min(target_r.saturating_sub(pre));
+        if let (Some(dst), Some(src)) = (pl.get_mut(pre..pre + copy_l), l.get(..copy_l)) {
+            dst.copy_from_slice(src);
+        }
+        if let (Some(dst), Some(src)) = (pr.get_mut(pre..pre + copy_r), r.get(..copy_r)) {
+            dst.copy_from_slice(src);
+        }
+        return (pl, pr);
+    }
+    l.truncate(max_frames);
+    r.truncate(max_frames);
+    (l, r)
+}
+
 pub struct Convolver {
     channels: Channels,
     taps: usize,
-    /// Consecutive frames whose input was silent.
     quiet: usize,
-    /// True when all internal buffers and tails are exact zero and can be
-    /// bypassed on exact-zero input chunks.
     asleep: bool,
-    /// Optional runtime `S.Rate` downsampling divider (`<= 1.0`, default `1.0`).
     srate: f32,
     srate_accum: f32,
     srate_hold: [f32; 2],
 }
-
 impl Convolver {
-    /// Builds the convolver from one impulse response per channel, each cut
-    /// where both fall under [`FLOOR`] of the peak. Allocates; not real-time.
     pub fn new(left: &[f32], right: &[f32]) -> Self {
         let peak = left.iter().chain(right).fold(0.0f32, |m, x| m.max(x.abs()));
         let end = |c: &[f32]| {
@@ -1104,9 +1157,6 @@ impl Convolver {
             srate_hold: [0.0; 2],
         }
     }
-
-    /// Builds a [`Convolver`] after offline shaping with [`crate::shape::IrShapeParams`]
-    /// (`S.Rate`, `IRC_ER_LR_BOUNDARY`, early/late cuts, envelope, reverse, predelay).
     #[must_use]
     pub fn from_shaped(
         left: &[f32],
@@ -1118,13 +1168,20 @@ impl Convolver {
         let (l, r) = crate::shape::shape_stereo_ir(left, right, rate, params, max_frames);
         Self::new(&l, &r)
     }
-
-    /// Sets an optional runtime `S.Rate` downsampling divider (`0.05..=1.0`, `1.0` = native).
+    #[must_use]
+    pub fn from_er_lr(
+        left: &[f32],
+        right: &[f32],
+        rate: u32,
+        cfg: &ErLrConfig,
+        max_frames: usize,
+    ) -> Self {
+        let (l, r) = shape_er_lr_ir(left, right, rate, cfg, max_frames);
+        Self::new(&l, &r)
+    }
     pub fn set_srate(&mut self, srate: f32) {
         self.srate = srate.clamp(0.05, 1.0);
     }
-
-    /// Convolves `io` in place with zero latency. Real-time safe.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         for chunk in io.chunks_mut(CHUNK) {
             let n = chunk.len();
@@ -1140,7 +1197,6 @@ impl Convolver {
             if !any_loud {
                 self.quiet = self.quiet.saturating_add(n);
             } else {
-                // Count trailing silent frames after the last audible frame.
                 let trailing = chunk
                     .iter()
                     .rev()
@@ -1201,19 +1257,13 @@ impl Convolver {
             }
         }
     }
-
-    /// The longest response's length, frames: how long silent input still rings.
     #[must_use]
     pub fn taps(&self) -> usize {
         self.taps
     }
-
-    /// True once the input has been silent for at least the IR length, so no tail is left.
     pub fn is_silent(&self) -> bool {
         self.quiet >= self.taps
     }
-
-    /// Clears all history and tails.
     pub fn reset(&mut self) {
         self.channels.reset();
         self.quiet = 0;
@@ -1370,6 +1420,138 @@ mod tests {
                     got[1]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn er_lr_split_and_ir_envelope_measurably_shape_convolved_response() {
+        let rate = 48_000u32;
+        let len = 4800usize; // 100 ms flat IR
+        let ir = vec![0.5f32; len];
+
+        let cfg_er_only = ErLrConfig {
+            boundary: crate::shape::ErLrBoundary::Ms(30.0),
+            er_gain: 1.0,
+            lr_gain: 0.05,
+            envelope: crate::shape::IrEnvelope {
+                attack_ms: 8.0,
+                hold_ms: 0.0,
+                decay_ms: 0.0,
+                fade_in_ms: 0.0,
+                fade_out_ms: 0.0,
+                knots: None,
+            },
+            ..ErLrConfig::default()
+        };
+        let cfg_lr_only = ErLrConfig {
+            boundary: crate::shape::ErLrBoundary::Ms(30.0),
+            er_gain: 0.05,
+            lr_gain: 1.0,
+            ..ErLrConfig::default()
+        };
+        let cfg_decay = ErLrConfig {
+            boundary: crate::shape::ErLrBoundary::Ms(30.0),
+            er_gain: 1.0,
+            lr_gain: 1.0,
+            envelope: crate::shape::IrEnvelope {
+                attack_ms: 0.0,
+                hold_ms: 20.0,
+                decay_ms: 40.0,
+                fade_in_ms: 0.0,
+                fade_out_ms: 0.0,
+                knots: None,
+            },
+            ..ErLrConfig::default()
+        };
+
+        let run_imp = |cfg: &ErLrConfig| -> Vec<[f32; 2]> {
+            let mut conv = Convolver::from_er_lr(&ir, &ir, rate, cfg, 16_000);
+            let mut io = vec![[0.0f32; 2]; len];
+            io[0] = [1.0, 1.0];
+            conv.process(&mut io);
+            io
+        };
+
+        let out_er = run_imp(&cfg_er_only);
+        let out_lr = run_imp(&cfg_lr_only);
+        let out_decay = run_imp(&cfg_decay);
+
+        let rms = |s: &[[f32; 2]]| -> f32 {
+            (s.iter().map(|f| f[0] * f[0]).sum::<f32>() / s.len().max(1) as f32).sqrt()
+        };
+        // Attack envelope attenuates sample 0..96 (<2 ms) relative to 10..25 ms in ER-only mode.
+        assert!(rms(&out_er[..96]) < rms(&out_er[480..1200]) * 0.35);
+        // ER gain boost vs LR cut makes 10..25 ms >> 50..90 ms in ER-only mode, and vice versa in LR-only.
+        let er_ratio = rms(&out_er[480..1200]) / rms(&out_er[2400..4400]).max(1e-6);
+        let lr_ratio = rms(&out_lr[480..1200]) / rms(&out_lr[2400..4400]).max(1e-6);
+        assert!(
+            er_ratio > 8.0 && lr_ratio < 0.2,
+            "expected distinct ER/LR energy balance: er_ratio={er_ratio:.2} lr_ratio={lr_ratio:.2}"
+        );
+        // Decay envelope strongly attenuates late tail past hold+decay (60..90 ms) vs unshaped LR.
+        assert!(
+            rms(&out_decay[2880..4400]) < rms(&out_lr[2880..4400]) * 0.05,
+            "expected >26 dB tail decay: decay={} flat={}",
+            rms(&out_decay[2880..4400]),
+            rms(&out_lr[2880..4400])
+        );
+    }
+
+    #[test]
+    fn er_lr_boundary_endpoints_and_huge_predelay_are_safe() {
+        let rate = 48_000;
+        let mut ir = vec![0.0f32; 2048];
+        ir[0] = 1.0;
+        ir[2047] = 1.0;
+
+        let (l0, _) = shape_er_lr_ir(
+            &ir,
+            &ir,
+            rate,
+            &ErLrConfig {
+                boundary: crate::shape::ErLrBoundary::Fraction(0.0),
+                er_gain: 0.0,
+                lr_gain: 1.0,
+                ..Default::default()
+            },
+            4096,
+        );
+        assert!(
+            (l0[0] - 1.0).abs() < 1e-5,
+            "Boundary 0.0 must not attenuate sample 0 impulse: l0[0]={}",
+            l0[0]
+        );
+
+        let (l1, _) = shape_er_lr_ir(
+            &ir,
+            &ir,
+            rate,
+            &ErLrConfig {
+                boundary: crate::shape::ErLrBoundary::Fraction(1.0),
+                er_gain: 1.0,
+                lr_gain: 0.0,
+                ..Default::default()
+            },
+            4096,
+        );
+        assert!(
+            (l1[2047] - 1.0).abs() < 1e-5,
+            "Boundary 1.0 must not attenuate tail sample: l1[2047]={}",
+            l1[2047]
+        );
+
+        for bad_pre in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1e12] {
+            let (lp, rp) = shape_er_lr_ir(
+                &ir,
+                &ir,
+                rate,
+                &ErLrConfig {
+                    predelay_ms: bad_pre,
+                    ..Default::default()
+                },
+                4096,
+            );
+            assert!(lp.len() <= 4096 && rp.len() <= 4096);
         }
     }
 }

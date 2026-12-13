@@ -175,6 +175,7 @@ pub enum AmpVoicing {
     LeadHighGain,
     HardClipPedal,
     BassTube,
+    BassInvader,
     MidOverdrive(u8),
 }
 
@@ -200,6 +201,35 @@ copy_struct! {
     }
 }
 
+/// Dual-stage distortion routing topology for [`DirtConfig`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirtRouting {
+    AToB,
+    BToA,
+    Parallel,
+}
+
+/// One independent distortion stage (A or B) inside [`DirtConfig`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirtStage {
+    pub mode: u8,
+    pub drive: f32,
+    pub amount: f32,
+    pub bias: f32,
+    pub tilt: f32,
+    pub safety: bool,
+}
+
+/// Dual-stage A/B distortion configuration carried on [`ColorSat`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirtConfig {
+    pub a: DirtStage,
+    pub b: DirtStage,
+    pub routing: DirtRouting,
+    pub blend: f32,
+    pub mix: f32,
+}
+
 copy_struct! {
     /// Ten-character harmonic saturator with bass-preserving crossover and 3-band parametric EQ.
     pub struct ColorSat {
@@ -209,6 +239,73 @@ copy_struct! {
             drive, boost_db, bass_saver, lpf_hz, hpf_hz,
             bass_db, mid_db, mid_hz, mid_q, treble_db, mix,
         ];
+    }
+}
+
+impl ColorSat {
+    /// Encodes a dual-stage A/B [`DirtConfig`] cleanly into [`ColorSat`] (`character >= 128`).
+    #[must_use]
+    pub fn dirt(cfg: DirtConfig) -> Self {
+        let r = match cfg.routing {
+            DirtRouting::AToB => 0u8,
+            DirtRouting::BToA => 1,
+            DirtRouting::Parallel => 2,
+        };
+        let ma = cfg.a.mode.min(2);
+        let mb = cfg.b.mode.min(2);
+        let sa = u8::from(cfg.a.safety);
+        let sb = u8::from(cfg.b.safety);
+        Self {
+            character: 128 + ((r * 9 + ma * 3 + mb) * 4 + sa * 2 + sb),
+            boost: cfg.a.safety || cfg.b.safety,
+            drive: cfg.a.drive.clamp(0.0, 1.0),
+            boost_db: cfg.a.amount.clamp(0.0, 1.0),
+            bass_saver: cfg.a.bias.clamp(0.0, 1.0),
+            lpf_hz: cfg.a.tilt.clamp(0.0, 1.0),
+            hpf_hz: cfg.b.drive.clamp(0.0, 1.0),
+            bass_db: cfg.b.amount.clamp(0.0, 1.0),
+            mid_db: cfg.b.bias.clamp(0.0, 1.0),
+            mid_hz: cfg.b.tilt.clamp(0.0, 1.0),
+            mid_q: cfg.blend.clamp(0.0, 1.0),
+            treble_db: 0.0,
+            mix: cfg.mix.clamp(0.0, 1.0),
+        }
+    }
+
+    /// Decodes [`DirtConfig`] when this [`ColorSat`] represents dual-stage distortion.
+    #[must_use]
+    pub fn as_dirt(&self) -> Option<DirtConfig> {
+        let code = self.character.checked_sub(128)?;
+        let sb = (code & 1) != 0;
+        let sa = ((code >> 1) & 1) != 0;
+        let tri = code >> 2;
+        let routing = match tri / 9 {
+            1 => DirtRouting::BToA,
+            2 => DirtRouting::Parallel,
+            _ => DirtRouting::AToB,
+        };
+        let rem = tri % 9;
+        Some(DirtConfig {
+            a: DirtStage {
+                mode: rem / 3,
+                drive: self.drive.clamp(0.0, 1.0),
+                amount: self.boost_db.clamp(0.0, 1.0),
+                bias: self.bass_saver.clamp(0.0, 1.0),
+                tilt: self.lpf_hz.clamp(0.0, 1.0),
+                safety: sa,
+            },
+            b: DirtStage {
+                mode: rem % 3,
+                drive: self.hpf_hz.clamp(0.0, 1.0),
+                amount: self.bass_db.clamp(0.0, 1.0),
+                bias: self.mid_db.clamp(0.0, 1.0),
+                tilt: self.mid_hz.clamp(0.0, 1.0),
+                safety: sb,
+            },
+            routing,
+            blend: self.mid_q.clamp(0.0, 1.0),
+            mix: self.mix.clamp(0.0, 1.0),
+        })
     }
 }
 
@@ -350,7 +447,8 @@ define_effect_params! {
         ClockedCutoff, ClockedResonance,
         DelayMs, DelayDampingHz, DelayLowCutHz, DelayShelfHz, DelayShelfDb,
         Output, Dry,
-        SecondaryCutoffHz, SecondaryResonance, FilterBandwidth,
+        SecondaryCutoffHz, SecondaryResonance, PrimaryResonance, FilterBandwidth,
+        FilterFm, FilterFeedbackType, FilterFeedback,
         EqPassHpHz, EqPassLpHz,
         StereoWidth, StereoPan,
         SurroundX, SurroundY, SurroundDistance, SurroundAzimuth,
@@ -479,9 +577,26 @@ impl EffectParam {
                     crate::Ladder::DualSkf { hp_res, .. } => hp_res,
                     _ => return None,
                 },
+                Self::PrimaryResonance => match f.ladder.as_mut() {
+                    Some(crate::Ladder::DualSkf { lp_res, .. }) => lp_res,
+                    _ => f.damping.get_mut(usize::from(f.stages.checked_sub(1)?))?,
+                },
                 Self::FilterBandwidth => match f.ladder.as_mut() {
                     Some(crate::Ladder::SvDual { bandwidth, .. }) => bandwidth,
                     None => f.damping.get_mut(usize::from(f.stages.checked_sub(1)?))?,
+                    _ => return None,
+                },
+                Self::FilterFm => match f.ladder.as_mut()? {
+                    crate::Ladder::Monark { fm, .. } => fm,
+                    crate::Ladder::DualSkf { drive, .. } => drive,
+                    _ => return None,
+                },
+                Self::FilterFeedbackType => match f.ladder.as_mut()? {
+                    crate::Ladder::Monark { feedback_type, .. } => feedback_type,
+                    _ => return None,
+                },
+                Self::FilterFeedback => match f.ladder.as_mut()? {
+                    crate::Ladder::Monark { feedback, .. } => feedback,
                     _ => return None,
                 },
                 _ => return None,
@@ -853,6 +968,187 @@ impl SlotShape {
             && let Some(d) = filter.damping.get_mut(n)
         {
             *d = k;
+        }
+    }
+}
+
+impl Shaper {
+    /// Builds a basic curve waveshaper with optional post-LP/HP filters.
+    #[must_use]
+    pub fn simple(curve: DriveCurve, lowpass_hz: Option<f32>, highpass_hz: Option<f32>) -> Self {
+        Self {
+            pre_lowpass_hz: None,
+            curve,
+            lowpass_hz,
+            highpass_hz,
+            sections: crate::Sections::NONE,
+        }
+    }
+}
+
+impl Clipper {
+    /// Builds a diode clipper stage in physical units.
+    #[must_use]
+    pub fn diode(
+        drive: f32,
+        limit: f32,
+        tone_hz: f32,
+        coupling_hz: f32,
+        saturation: f32,
+        slope: f32,
+        asymmetry: f32,
+    ) -> Self {
+        Self {
+            drive,
+            limit,
+            tone_hz,
+            coupling_hz,
+            saturation,
+            slope,
+            asymmetry,
+            dc_hz: 15.0,
+            mono: false,
+        }
+    }
+}
+
+impl Crush {
+    /// Builds a 2x-oversampled vintage converter / decimation / quantizer stage.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn converter(
+        clock_hz: f32,
+        bits: f32,
+        jitter: f32,
+        dither: f32,
+        pre_hz: f32,
+        post_hz: f32,
+        mu: f32,
+        midrise: bool,
+        drive: f32,
+        mix: f32,
+    ) -> Self {
+        let m = mix.clamp(0.0, 1.0);
+        let b = bits.clamp(1.0, 24.0);
+        let step = if b >= 23.5 {
+            0.0
+        } else {
+            2.0_f32.powf(1.0 - b)
+        };
+        let d_in = 1.0 + drive.clamp(0.0, 1.0) * 6.0;
+        Self {
+            rate: (clock_hz / 48_000.0).clamp(0.001, 1.0),
+            bits: b,
+            noise: dither.clamp(0.0, 1.0),
+            noise_tone: 0.5,
+            converter: Some(Converter {
+                clock_hz: clock_hz.clamp(100.0, 48_000.0),
+                jitter: jitter.clamp(0.0, 1.0),
+                pre_hz: pre_hz.clamp(200.0, 22_000.0),
+                post_hz: post_hz.clamp(200.0, 22_000.0),
+                highpass_hz: 10.0,
+                step,
+                mu: mu.clamp(0.0, 255.0),
+                midrise,
+                dither: dither.clamp(0.0, 1.0) * step,
+                drive_in: d_in,
+                drive_out: 1.0 / d_in.sqrt(),
+                soft: if drive > 0.01 { 0.5 } else { 0.0 },
+                trim: 1.0,
+                wet: m,
+                dry: 1.0 - m,
+            }),
+        }
+    }
+}
+
+impl RingMod {
+    /// Builds a ring modulator or quadrature single-sideband frequency shifter.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn carrier(
+        hz: f32,
+        spread: f32,
+        quadrature: f32,
+        drive: f32,
+        highpass_hz: f32,
+        wet: f32,
+        dry: f32,
+        source: RingSource,
+    ) -> Self {
+        Self {
+            hz,
+            spread,
+            bias: 0.0,
+            quadrature,
+            drive,
+            highpass_hz,
+            feedback: 0.0,
+            wet,
+            dry,
+            gate: false,
+            source,
+        }
+    }
+}
+
+impl AmpStack {
+    /// Builds a guitar amplifier head with 3-band tone stack.
+    #[must_use]
+    pub fn head(
+        voicing: AmpVoicing,
+        preamp_gain: f32,
+        drive: f32,
+        master: f32,
+        bass_db: f32,
+        mid_db: f32,
+        treble_db: f32,
+    ) -> Self {
+        Self {
+            voicing,
+            preamp_gain: preamp_gain.clamp(0.0, 1.0),
+            alt_preamp_gain: 0.5,
+            drive: drive.clamp(0.0, 1.0),
+            master: master.clamp(0.0, 2.0),
+            bass_db,
+            mid_db,
+            mid_hz: 650.0,
+            treble_db,
+            presence_db: 0.0,
+            resonance_db: 0.0,
+            tone_cut_hz: 8000.0,
+            tremolo_hz: 0.0,
+            tremolo_depth: 0.0,
+            geq_gain_db: 0.0,
+            high_gain: preamp_gain > 0.5,
+            bright: false,
+            low_boost: false,
+            high_boost: false,
+            geq_enabled: false,
+            mono: false,
+            geq_db: [0.0; 9],
+        }
+    }
+}
+
+impl ColorSat {
+    /// Builds a high-frequency harmonic exciter with bass preservation.
+    #[must_use]
+    pub fn exciter(character: u8, drive: f32, amount: f32, mix: f32) -> Self {
+        Self {
+            character: character.min(9),
+            boost: amount > 0.5,
+            drive: drive.clamp(0.0, 1.0),
+            boost_db: 6.0,
+            bass_saver: 1.0,
+            lpf_hz: 18_000.0,
+            hpf_hz: 2400.0,
+            bass_db: 0.0,
+            mid_db: 0.0,
+            mid_hz: 1000.0,
+            mid_q: 1.0,
+            treble_db: amount.clamp(0.0, 1.0) * 6.0,
+            mix: mix.clamp(0.0, 1.0),
         }
     }
 }

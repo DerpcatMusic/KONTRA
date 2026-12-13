@@ -23,7 +23,8 @@ impl Reshaped {
         Self {
             intensity: (routes.clone())
                 .filter_map(|(i, m)| match m.route.target {
-                    ir::ParamAddr::RouteIntensity { of } => Some((of, i)),
+                    ir::ParamAddr::RouteIntensity { of }
+                    | ir::ParamAddr::LegacyAddIntensity { of } => Some((of, i)),
                     _ => None,
                 })
                 .collect(),
@@ -31,7 +32,10 @@ impl Reshaped {
                 .filter_map(|(i, m)| match m.route.target {
                     ir::ParamAddr::EnvelopeStage {
                         envelope: Some(n), ..
-                    } => Some((n, i)),
+                    }
+                    | ir::ParamAddr::FlexStageLevel { envelope: n, .. }
+                    | ir::ParamAddr::FlexStageTime { envelope: n, .. }
+                    | ir::ParamAddr::FlexStageSlope { envelope: n, .. } => Some((n, i)),
                     _ => None,
                 })
                 .collect(),
@@ -39,7 +43,7 @@ impl Reshaped {
                 .filter_map(|(i, m)| match m.route.target {
                     ir::ParamAddr::LfoParam {
                         lfo,
-                        param: ir::LfoParam::Phase | ir::LfoParam::Rate,
+                        param: ir::LfoParam::Phase | ir::LfoParam::Rate | ir::LfoParam::PulseWidth,
                     } => Some((lfo, i)),
                     _ => None,
                 })

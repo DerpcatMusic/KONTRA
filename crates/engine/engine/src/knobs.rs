@@ -185,9 +185,13 @@ impl Engine {
         let Some(effect) = self.effect_mut(group, slot, generic) else {
             return Some(false);
         };
-        let Some(built) = params.get(..n).and_then(|p| model.build_effect(p, effect)) else {
+        let Some(mut built) = params.get(..n).and_then(|p| model.build_effect(p, effect)) else {
             return Some(false);
         };
+        // Send FX slots are strictly wet-only in Kontakt (dry = 0.0).
+        if matches!(at, ir::RackAt::Sends) {
+            built.dry = 0.0;
+        }
         *effect = built;
         self.refresh_all(None);
         Some(true)

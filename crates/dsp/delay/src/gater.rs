@@ -89,7 +89,12 @@ impl Gater {
 
     #[inline]
     fn effective_hz(&self) -> f64 {
-        let base = f64::from(self.s.rate_hz.clamp(0.1, 100.0));
+        let base = f64::from(kontra_dsp_core::finite_clamp(
+            self.s.rate_hz,
+            0.1,
+            100.0,
+            4.0,
+        ));
         if self.s.stutter { base * 2.0 } else { base }
     }
 
@@ -105,9 +110,9 @@ impl Gater {
         let inv_rate = 1.0 / f64::from(self.rate);
         let env_coeff = self.env_coeff;
         let step_hz = self.effective_hz();
-        let shape_t = self.s.shape.clamp(0.0, 1.0);
-        let noise_t = self.s.noise.clamp(0.0, 1.0);
-        let mix_t = self.s.mix.clamp(0.0, 1.0);
+        let shape_t = kontra_dsp_core::finite_clamp(self.s.shape, 0.0, 1.0, 0.5);
+        let noise_t = kontra_dsp_core::finite_clamp(self.s.noise, 0.0, 1.0, 0.0);
+        let mix_t = kontra_dsp_core::finite_clamp(self.s.mix, 0.0, 1.0, 1.0);
         let in_t = if self.s.mute_input { 0.0 } else { 1.0 };
         let act_t = if self.s.active { 1.0 } else { 0.0 };
 

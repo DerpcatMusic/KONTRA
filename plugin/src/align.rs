@@ -21,7 +21,7 @@ const PROBE_KEYS: [u8; 5] = [60, 48, 72, 36, 84];
 pub fn update(on: bool, rack: &mut Rack) -> u32 {
     let rate = f64::from(rack.rate());
     // None: an empty part.
-    let mut timings: [Option<Timing>; MAX_PARTS] = Default::default();
+    let mut timings: Vec<Option<Timing>> = (0..MAX_PARTS).map(|_| None).collect();
     for (n, timing) in timings.iter_mut().enumerate() {
         let Some(Some(part)) = rack.parts().get(n) else {
             continue;

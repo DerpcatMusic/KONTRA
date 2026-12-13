@@ -131,7 +131,18 @@ impl Rotary {
     }
 
     /// Updates target settings without allocation. Real-time.
-    pub fn set(&mut self, s: RotarySettings) {
+    pub fn set(&mut self, mut s: RotarySettings) {
+        use kontra_dsp_core::finite_clamp as fc;
+        s.horn_slow_hz = fc(s.horn_slow_hz, 0.0, 20.0, 0.8);
+        s.horn_fast_hz = fc(s.horn_fast_hz, 0.0, 20.0, 6.8);
+        s.drum_slow_hz = fc(s.drum_slow_hz, 0.0, 20.0, 0.6);
+        s.drum_fast_hz = fc(s.drum_fast_hz, 0.0, 20.0, 5.8);
+        s.accel_hi = fc(s.accel_hi, 0.0, 1.0, 0.5);
+        s.accel_lo = fc(s.accel_lo, 0.0, 1.0, 0.5);
+        s.crossover_hz = fc(s.crossover_hz, 80.0, 8000.0, 800.0);
+        s.balance = fc(s.balance, 0.0, 1.0, 0.5);
+        s.distance = fc(s.distance, 0.0, 1.0, 0.3);
+        s.mix = fc(s.mix, 0.0, 1.0, 1.0);
         if (s.crossover_hz - self.s.crossover_hz).abs() > 0.5 {
             self.xover_coeffs = xover_svf(s.crossover_hz, self.rate);
         }

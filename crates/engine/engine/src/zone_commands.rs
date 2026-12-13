@@ -190,13 +190,22 @@ impl Engine {
                 .and_then(|i| self.plan.user_zone_ids().nth(i))
                 .and_then(|id| i32::try_from(id).ok())
                 .unwrap_or(-1),
-            // The Mapping Editor selects nothing here: the list is just its end mark.
             GetSelZonesIdx => {
-                if let Some(cell) = usize::try_from(int(0))
-                    .ok()
-                    .and_then(|b| call.cells.get_mut(b))
-                {
-                    *cell = -1;
+                let base = usize::try_from(int(0)).unwrap_or(usize::MAX);
+                let len = usize::try_from(int(1)).unwrap_or(0);
+                if let Some(cells) = call.cells.get_mut(base..) {
+                    let active = self.voices.iter().take(self.live_end).filter_map(|s| {
+                        s.voice
+                            .is_active()
+                            .then(|| self.plan.zones.get(s.zone).map(|z| i64::from(z.id)))
+                            .flatten()
+                    });
+                    kontra_behaviour::script_state::fill_selected_zones(
+                        &self.extras.selected_zones,
+                        active,
+                        cells,
+                        len,
+                    );
                 }
             },
             DetectKey | DetectPitch | DetectLoudness | DetectPeak | DetectRms | DetectTempo
@@ -240,26 +249,25 @@ impl Engine {
                 }
             },
             RedirectOutput => {
-                // $OUTPUT_TYPE_MASTER_OUT (1) -> main bus 0
-                // $OUTPUT_TYPE_AUX_OUT    (2) -> aux channel `int(2)` tagged with AUX_REDIRECT_BIT
-                // $OUTPUT_TYPE_BUS_OUT    (3) -> plan bus `int(2) + 1`
-                // $OUTPUT_TYPE_DEFAULT    (0) -> clear redirect (None)
-                let buses = self.buses.len();
-                let to: Option<u8> = match int(1) {
-                    3 => usize::try_from(int(2))
+                // 1=MASTER_OUT (main bus 0), 2=AUX_OUT (AUX_REDIRECT_BIT|idx), 3=BUS_OUT (idx+1), 0=DEFAULT.
+                let (buses, kind, idx) = (self.buses.len(), int(1), int(2));
+                let (to, out_type, out_index) = match kind {
+                    3 => usize::try_from(idx)
                         .ok()
-                        .map(|n| n + 1)
-                        .filter(|&b| b < buses)
-                        .and_then(|b| u8::try_from(b).ok()),
-                    2 => usize::try_from(int(2))
+                        .and_then(|n| u8::try_from(n + 1).ok())
+                        .filter(|&b| usize::from(b) < buses)
+                        .map_or((None, 0, 0), |b| (Some(b), 3, idx)),
+                    2 => usize::try_from(idx)
                         .ok()
                         .filter(|&a| a < crate::AUX_CHANNELS)
-                        .map(|a| crate::AUX_REDIRECT_BIT | (a as u8)),
-                    1 => Some(0),
-                    _ => None,
+                        .map_or((None, 0, 0), |a| (Some(crate::AUX_REDIRECT_BIT | a as u8), 2, idx)),
+                    1 => (Some(0), 1, idx.max(0)),
+                    _ => (None, 0, 0),
                 };
                 self.each(int(0), |n| {
                     n.redirect = to;
+                    n.output_type = out_type;
+                    n.output_index = out_index;
                 });
             },
         })

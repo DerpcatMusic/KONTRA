@@ -6,6 +6,7 @@
 //! to their parent panel.
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::fmt;
 
 pub use kontra_ir as ir;
@@ -133,6 +134,8 @@ pub struct Interface {
     pub widgets: Vec<Widget>,
     pub paint_order: Option<Vec<WidgetRef>>,
     pub assets: Vec<Asset>,
+    /// Optional per-asset [`ImageFit`] overrides (non-breaking side table).
+    pub image_fits: HashMap<AssetRef, ImageFit>,
     pub styles: Vec<TextStyle>,
     pub icon: Option<AssetRef>,
     pub icon_hidden: bool,
@@ -569,6 +572,7 @@ define_widget! {
             style: Option<StyleRef>,
             state_styles: [Option<StyleRef>; 6],
             images: Vec<ImageUse>,
+            image_fit: ImageFit,
             components: Vec<ControlId>,
             initial_value: f64,
             opacity: f32 = 1.0,
@@ -1024,6 +1028,24 @@ fn global_paint_rank(kind: &Kind) -> u8 {
 }
 
 impl Interface {
+    /// Records an explicit [`ImageFit`] override for `asset`.
+    pub fn set_image_fit(&mut self, asset: AssetRef, fit: ImageFit) {
+        self.image_fits.insert(asset, fit);
+    }
+
+    /// Resolves the effective [`ImageFit`] for `widget` drawing `asset`.
+    #[must_use]
+    pub fn image_fit(&self, widget: &Widget, asset: AssetRef) -> ImageFit {
+        if widget.image_fit != ImageFit::Fill {
+            widget.image_fit
+        } else {
+            self.image_fits
+                .get(&asset)
+                .copied()
+                .unwrap_or(ImageFit::Fill)
+        }
+    }
+
     /// Which assets `presentation` draws, indexed like [`Self::assets`].
     pub fn needed_assets(&self, presentation: Presentation) -> Vec<bool> {
         let mut keep = vec![false; self.assets.len()];

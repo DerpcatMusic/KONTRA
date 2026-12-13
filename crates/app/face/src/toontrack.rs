@@ -417,7 +417,7 @@ pub fn build_with_extras(
         };
         bld.ui.widgets.push(drum_w);
 
-        // Kick pedal / animation frame 0 overlay (when a drum has both Background and Animation).
+        // Kick pedal / animation overlay (animated strip when multi-frame).
         if let Some((anim_path, aw, ah, frames)) = &loaded.pedal_overlay {
             let fh = *ah / (*frames).max(1);
             let ax = origin_x + f64::from(rp.coords[0] + drum.animation_coords[0])
@@ -430,6 +430,20 @@ pub fn build_with_extras(
                 drum.animation_coords[1],
             );
             let asset = bld.image_asset(anim_path, *frames, Some((*aw, fh)));
+            let animated = *frames > 1;
+            let kind = if animated {
+                ui::Kind::Slider {
+                    range: ui::Range {
+                        min: 0.0,
+                        max: 1.0,
+                        default: 0.0,
+                        step: None,
+                    },
+                    orientation: ui::Orientation::Vertical,
+                }
+            } else {
+                ui::Kind::Image
+            };
             let mut pedal = ui::Widget::new(
                 format!("pedal_{}", rp.widget_suffix),
                 page,
@@ -439,24 +453,45 @@ pub fn build_with_extras(
                     width: f64::from(*aw),
                     height: f64::from(fh),
                 },
-                ui::Kind::Image,
+                kind,
             );
             pedal.z = bg_z + 1;
             pedal.opacity = pos_opacity;
             pedal.intercepts_mouse = false;
-            pedal.images.push(ui::ImageUse {
-                asset,
-                role: ui::Role::Background,
-                frame: Some(0),
-                part: 0,
-                inset: [0.0, 0.0],
-                strip_mode: ui::StripMode::Fixed(0),
-                hit_shape: ui::HitShape::Rect,
-            });
+            pedal.source_id = loaded.primary_key.map(i32::from);
+            if animated {
+                pedal.hide = ui::Parts {
+                    background: true,
+                    value: true,
+                    title: true,
+                    unit: true,
+                };
+                pedal.initial_value = 0.0;
+                pedal.value = Some(ui::Value::Real(0.0));
+                pedal.images.push(ui::ImageUse {
+                    asset,
+                    role: ui::Role::Strip,
+                    frame: None,
+                    part: 0,
+                    inset: [0.0, 0.0],
+                    strip_mode: ui::StripMode::Value,
+                    hit_shape: ui::HitShape::Rect,
+                });
+            } else {
+                pedal.images.push(ui::ImageUse {
+                    asset,
+                    role: ui::Role::Background,
+                    frame: Some(0),
+                    part: 0,
+                    inset: [0.0, 0.0],
+                    strip_mode: ui::StripMode::Fixed(0),
+                    hit_shape: ui::HitShape::Rect,
+                });
+            }
             bld.ui.widgets.push(pedal);
         }
 
-        // StateAnimation overlay frame 0 (e.g., hi-hat footboard pedal, snare throw-off).
+        // StateAnimation overlay (e.g., hi-hat footboard pedal, snare throw-off).
         // `StateAnimCoords` uses the same top-edge Y convention as `StandCoords`.
         if let Some((st_path, sw, sh, frames)) = &loaded.state_overlay {
             let fh = *sh / (*frames).max(1);
@@ -464,6 +499,20 @@ pub fn build_with_extras(
                 - f64::from(*sw) / 2.0;
             let sy = drum_y + f64::from(drum.state_anim_coords[1]);
             let asset = bld.image_asset(st_path, *frames, Some((*sw, fh)));
+            let animated = *frames > 1;
+            let kind = if animated {
+                ui::Kind::Slider {
+                    range: ui::Range {
+                        min: 0.0,
+                        max: 1.0,
+                        default: 0.0,
+                        step: None,
+                    },
+                    orientation: ui::Orientation::Vertical,
+                }
+            } else {
+                ui::Kind::Image
+            };
             let mut state_w = ui::Widget::new(
                 format!("state_{}", rp.widget_suffix),
                 page,
@@ -473,20 +522,41 @@ pub fn build_with_extras(
                     width: f64::from(*sw),
                     height: f64::from(fh),
                 },
-                ui::Kind::Image,
+                kind,
             );
             state_w.z = bg_z + 1;
             state_w.opacity = pos_opacity;
             state_w.intercepts_mouse = false;
-            state_w.images.push(ui::ImageUse {
-                asset,
-                role: ui::Role::Background,
-                frame: Some(0),
-                part: 0,
-                inset: [0.0, 0.0],
-                strip_mode: ui::StripMode::Fixed(0),
-                hit_shape: ui::HitShape::Rect,
-            });
+            state_w.source_id = loaded.primary_key.map(i32::from);
+            if animated {
+                state_w.hide = ui::Parts {
+                    background: true,
+                    value: true,
+                    title: true,
+                    unit: true,
+                };
+                state_w.initial_value = 0.0;
+                state_w.value = Some(ui::Value::Real(0.0));
+                state_w.images.push(ui::ImageUse {
+                    asset,
+                    role: ui::Role::Strip,
+                    frame: None,
+                    part: 0,
+                    inset: [0.0, 0.0],
+                    strip_mode: ui::StripMode::Value,
+                    hit_shape: ui::HitShape::Rect,
+                });
+            } else {
+                state_w.images.push(ui::ImageUse {
+                    asset,
+                    role: ui::Role::Background,
+                    frame: Some(0),
+                    part: 0,
+                    inset: [0.0, 0.0],
+                    strip_mode: ui::StripMode::Fixed(0),
+                    hit_shape: ui::HitShape::Rect,
+                });
+            }
             bld.ui.widgets.push(state_w);
         }
 
@@ -532,7 +602,7 @@ pub fn build_with_extras(
             bld.ui.widgets.push(zone);
         }
 
-        // Hidden per-articulation audition buttons for the tray articulation inspector.
+        // Per-articulation audition buttons linked to the swap tray entry via `context_menu`.
         for art_prev in &loaded.art_previews {
             let mut prev = ui::Widget::new(
                 format!("preview_{}_{}", rp.widget_suffix, art_prev.pad),
@@ -542,6 +612,7 @@ pub fn build_with_extras(
             );
             prev.hidden = true;
             prev.intercepts_mouse = false;
+            prev.context_menu = menu_ref;
             prev.text = art_prev.label.clone();
             prev.binding = ui::Binding::Note {
                 key: art_prev.key,
@@ -551,7 +622,7 @@ pub fn build_with_extras(
             bld.ui.widgets.push(prev);
         }
 
-        // Hidden mic & bleed indicator widgets for inspector/tray badges.
+        // Mic & bleed indicator widgets linked to the swap tray entry via `context_menu`.
         let mut mic_ind = ui::Widget::new(
             format!("mic_ind_{}", rp.widget_suffix),
             page,
@@ -560,7 +631,9 @@ pub fn build_with_extras(
         );
         mic_ind.hidden = true;
         mic_ind.intercepts_mouse = false;
+        mic_ind.context_menu = menu_ref;
         mic_ind.text = loaded.pos_label.clone();
+        mic_ind.value = Some(ui::Value::Integer(loaded.close_mics.len() as i32));
         mic_ind.value_text = Some(format!(
             "{} close · {} bleed",
             loaded.close_mics.len(),
@@ -581,6 +654,7 @@ pub fn build_with_extras(
         );
         bleed_ind.hidden = true;
         bleed_ind.intercepts_mouse = false;
+        bleed_ind.context_menu = menu_ref;
         let has_bleed = !loaded.bleed_mics.is_empty();
         bleed_ind.text = format!("{} Bleed", loaded.pos_label);
         bleed_ind.value = Some(ui::Value::Integer(i32::from(has_bleed)));
@@ -665,7 +739,15 @@ fn push_swap_menu(
         value: current_code.to_owned(),
     };
     menu.rebuild_values = rebuild_values;
-    menu.tooltip = format!("{label_with_lib}: {active_title}");
+    menu.tooltip = match preview_info {
+        Some(loaded) => format!(
+            "{label_with_lib}: {active_title} · {} close · {} bleed · {} arts",
+            loaded.close_mics.len(),
+            loaded.bleed_mics.len(),
+            loaded.art_previews.len()
+        ),
+        None => format!("{label_with_lib}: {active_title}"),
+    };
     if let Some(loaded) = preview_info {
         let preview_asset = bld.image_asset(
             &loaded.main_path,
@@ -686,6 +768,130 @@ fn push_swap_menu(
     let menu_ref = ui::WidgetRef(bld.ui.widgets.len());
     bld.ui.widgets.push(menu);
     menu_ref
+}
+
+/// Aggregated metadata for one SD3 swap tray slot so the UI swap tray can
+/// render thumbnails (`preview_asset`), per-articulation preview triggers
+/// (`preview_*`), and mic/bleed badges (`mic_ind_*`, `bleed_ind_*`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwapTraySlot {
+    pub menu: ui::WidgetRef,
+    pub preview_asset: Option<ui::AssetRef>,
+    pub previews: Vec<ui::WidgetRef>,
+    pub mic_indicator: Option<ui::WidgetRef>,
+    pub bleed_indicator: Option<ui::WidgetRef>,
+}
+
+/// Collects all swap-tray slots and their linked preview/mic/bleed widgets from
+/// a Toontrack kit [`ui::Interface`].
+#[must_use]
+pub fn swap_tray_slots(iface: &ui::Interface) -> Vec<SwapTraySlot> {
+    let mut slots = Vec::new();
+    for (idx, w) in iface.widgets.iter().enumerate() {
+        if !matches!(w.kind, ui::Kind::Menu { .. })
+            || !matches!(w.binding, ui::Binding::Rebuild { .. })
+        {
+            continue;
+        }
+        let menu_ref = ui::WidgetRef(idx);
+        let preview_asset = w.image(ui::Role::Background);
+        let mut previews = Vec::new();
+        let mut mic_indicator = None;
+        let mut bleed_indicator = None;
+        for (c_idx, cw) in iface.widgets.iter().enumerate() {
+            if cw.context_menu != Some(menu_ref) {
+                continue;
+            }
+            if cw.name.starts_with("preview_") {
+                previews.push(ui::WidgetRef(c_idx));
+            } else if cw.name.starts_with("mic_ind_") {
+                mic_indicator = Some(ui::WidgetRef(c_idx));
+            } else if cw.name.starts_with("bleed_ind_") {
+                bleed_indicator = Some(ui::WidgetRef(c_idx));
+            }
+        }
+        slots.push(SwapTraySlot {
+            menu: menu_ref,
+            preview_asset,
+            previews,
+            mic_indicator,
+            bleed_indicator,
+        });
+    }
+    slots
+}
+
+/// Drives SD3 animated filmstrip overlays (`pedal_*` from active MIDI hit notes
+/// and `state_*` from continuous controller state such as CC4 hi-hat openness).
+/// Returns widget indices whose strip value changed.
+pub fn animate_kit(
+    iface: &mut ui::Interface,
+    active_notes: &[u8],
+    cc4_openness: Option<f64>,
+) -> Vec<usize> {
+    if iface.source != ui::Source::Kit {
+        return Vec::new();
+    }
+    let mut changed = Vec::new();
+    for (idx, w) in iface.widgets.iter_mut().enumerate() {
+        let is_strip = w
+            .images
+            .iter()
+            .any(|i| i.role == ui::Role::Strip && i.strip_mode == ui::StripMode::Value);
+        if !is_strip {
+            continue;
+        }
+        if w.name.starts_with("pedal_") {
+            let hit = w
+                .source_id
+                .and_then(|id| u8::try_from(id).ok())
+                .is_some_and(|key| active_notes.contains(&key));
+            let target = if hit { 1.0 } else { 0.0 };
+            if w.value != Some(ui::Value::Real(target)) {
+                w.value = Some(ui::Value::Real(target));
+                changed.push(idx);
+            }
+        } else if let Some(suffix) = w.name.strip_prefix("state_")
+            && {
+                let low = suffix.to_ascii_lowercase();
+                low.contains("hat") || low.contains("hh") || low.contains("pedal")
+            }
+            && let Some(openness) = cc4_openness
+        {
+            let target = openness.clamp(0.0, 1.0);
+            let prev = match w.value {
+                Some(ui::Value::Real(v)) => v,
+                _ => w.initial_value,
+            };
+            if (prev - target).abs() > 1e-4 {
+                w.value = Some(ui::Value::Real(target));
+                changed.push(idx);
+            }
+        }
+    }
+    changed
+}
+
+/// Sets a smooth hit-decay envelope (`0.0..=1.0`) on a named SD3 `pedal_*`
+/// animated strip widget, returning its widget index if updated.
+pub fn set_hit_envelope(
+    iface: &mut ui::Interface,
+    widget_suffix: &str,
+    amount: f64,
+) -> Option<usize> {
+    let target_name = format!("pedal_{widget_suffix}");
+    let idx = iface.widgets.iter().position(|w| w.name == target_name)?;
+    let w = iface.widgets.get_mut(idx)?;
+    let clamped = amount.clamp(0.0, 1.0);
+    let prev = match w.value {
+        Some(ui::Value::Real(v)) => v,
+        _ => w.initial_value,
+    };
+    if (prev - clamped).abs() <= 1e-4 {
+        return None;
+    }
+    w.value = Some(ui::Value::Real(clamped));
+    Some(idx)
 }
 
 fn velocity_from(vel: f32) -> ui::VelocityFrom {
@@ -2209,5 +2415,46 @@ Position "Cowbell" 18 {
             .expect("Cowbell fallback stand must be emitted");
         assert_eq!(cowbell_stand.rect.width, 75.0);
         assert_eq!(cowbell_stand.rect.height, 108.0);
+
+        // Multi-frame pedal_Kick and state_Hats must animate via StripMode::Value & Role::Strip.
+        let pedal = tree
+            .widgets
+            .iter()
+            .find(|w| w.name == "pedal_Kick")
+            .expect("pedal_Kick");
+        assert_eq!(pedal.images[0].role, ui::Role::Strip);
+        assert_eq!(pedal.images[0].strip_mode, ui::StripMode::Value);
+        assert_eq!(pedal.images[0].frame, None);
+        assert_eq!(state.images[0].role, ui::Role::Strip);
+        assert_eq!(state.images[0].strip_mode, ui::StripMode::Value);
+        assert_eq!(state.images[0].frame, None);
+
+        // Driving animate_kit & set_hit_envelope updates strip values cleanly.
+        let mut animated = tree.clone();
+        let state_dirty = animate_kit(&mut animated, &[], Some(0.75));
+        assert!(!state_dirty.is_empty());
+        let st_after = animated
+            .widgets
+            .iter()
+            .find(|w| w.name == "state_Hats")
+            .unwrap();
+        assert_eq!(st_after.value, Some(ui::Value::Real(0.75)));
+        assert!(set_hit_envelope(&mut animated, "Kick", 0.5).is_some());
+        let pedal_after = animated
+            .widgets
+            .iter()
+            .find(|w| w.name == "pedal_Kick")
+            .unwrap();
+        assert_eq!(pedal_after.value, Some(ui::Value::Real(0.5)));
+
+        // Swap tray slots aggregate preview_asset, previews, mic_ind, and bleed_ind cleanly.
+        let slots = swap_tray_slots(&animated);
+        assert!(!slots.is_empty());
+        assert!(
+            slots.iter().any(|s| s.preview_asset.is_some()
+                && s.mic_indicator.is_some()
+                && s.bleed_indicator.is_some()),
+            "swap tray slots must surface preview_asset, mic_ind, and bleed_ind"
+        );
     }
 }

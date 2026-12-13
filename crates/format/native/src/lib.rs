@@ -239,6 +239,7 @@ pub fn to_ir(spec: &InstrumentSpec, base: &Path) -> Result<ir::Instrument, Error
                 end,
                 start_mod: z.start_mod,
                 loops,
+                one_shot: false,
                 reverse: z.reverse,
                 mix: Vec::new(),
                 slot: 0,
@@ -848,6 +849,10 @@ fn unmap_generator(
         ir::Generator::Wavetable(_) => Err(Error::UnsupportedExport(
             "wavetable generator export is not supported in .kontra".into(),
         )),
+        ref other => Err(Error::UnsupportedExport(format!(
+            "synthesis generator {:?} export is not supported in .kontra",
+            std::mem::discriminant(other)
+        ))),
     }
 }
 

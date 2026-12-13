@@ -67,26 +67,7 @@ impl Engine {
     }
 
     fn effect_at_mut(&mut self, at: ir::RackAt, slot: u8) -> Option<&mut ir::Effect> {
-        let idx = usize::from(slot);
-        match at {
-            ir::RackAt::Group(g) => self
-                .groups
-                .get_mut(g as usize)?
-                .inserts
-                .get_mut(idx)?
-                .as_mut(),
-            ir::RackAt::Inserts => self.rack.slots.get_mut(idx)?.as_mut(),
-            ir::RackAt::Sends => self.sends.get_mut(idx)?.slots.first_mut()?.as_mut(),
-            ir::RackAt::Main => self.main.slots.get_mut(idx)?.as_mut(),
-            ir::RackAt::MainBus => self.buses.first_mut()?.rack.slots.get_mut(idx)?.as_mut(),
-            ir::RackAt::Bus(b) => self
-                .buses
-                .get_mut(usize::from(b).checked_add(1)?)?
-                .rack
-                .slots
-                .get_mut(idx)?
-                .as_mut(),
-        }
+        self.slot_at_mut(at, i32::from(slot))?.as_mut()
     }
 
     pub fn apply_live_edit(&mut self, edit: LiveEdit) -> bool {
@@ -96,6 +77,12 @@ impl Engine {
             self.group_written(g);
             self.refresh_all(None);
         } else if !changed {
+            let mut push = |s: ExternalSync| {
+                if let Some(slot) = syncs.get_mut(sn) {
+                    *slot = Some(s);
+                    sn += 1;
+                }
+            };
             changed = match edit {
                 LiveEdit::InstrumentMix { gain, pan, tune } => {
                     self.instrument = crate::Level {
@@ -107,29 +94,26 @@ impl Engine {
                     true
                 }
                 LiveEdit::BusMix { bus, gain, pan } => self.buses.get_mut(bus).is_some_and(|b| {
-                    b.gain = gain.max(0.0);
-                    b.pan = pan.clamp(-1.0, 1.0);
-                    syncs[0] = Some(ExternalSync::Bus {
+                    (b.gain, b.pan) = (gain.max(0.0), pan.clamp(-1.0, 1.0));
+                    push(ExternalSync::Bus {
                         bus,
                         kind: 0,
                         value: f64::from(b.gain),
                     });
-                    syncs[1] = Some(ExternalSync::Bus {
+                    push(ExternalSync::Bus {
                         bus,
                         kind: 1,
                         value: f64::from(b.pan),
                     });
-                    sn = 2;
                     true
                 }),
                 LiveEdit::BusMute { bus, muted } => self.buses.get_mut(bus).is_some_and(|b| {
                     b.muted = muted;
-                    syncs[0] = Some(ExternalSync::Bus {
+                    push(ExternalSync::Bus {
                         bus,
                         kind: 2,
-                        value: if muted { 1.0 } else { 0.0 },
+                        value: f64::from(u8::from(muted)),
                     });
-                    sn = 1;
                     true
                 }),
                 LiveEdit::BusSend { bus, send, level } => self
@@ -140,54 +124,44 @@ impl Engine {
                         s.level = level.max(0.0);
                         true
                     }),
-                LiveEdit::EffectBypass { at, slot, bypassed } => {
-                    let ok = self.effect_at_mut(at, slot).is_some_and(|e| {
-                        e.bypass = bypassed;
-                        true
-                    });
-                    if ok {
-                        let (rack, owner) = rack_at_code(at);
-                        syncs[0] = Some(ExternalSync::EffectBypass {
-                            rack,
-                            owner,
-                            slot,
-                            bypassed,
-                        });
-                        sn = 1;
+                LiveEdit::EffectBypass { at, slot, .. }
+                | LiveEdit::EffectParam { at, slot, .. } => {
+                    let sync = match edit {
+                        LiveEdit::EffectBypass { bypassed, .. } => {
+                            self.effect_at_mut(at, slot).map(|e| {
+                                e.bypass = bypassed;
+                                let (rack, owner) = rack_at_code(at);
+                                ExternalSync::EffectBypass {
+                                    rack,
+                                    owner,
+                                    slot,
+                                    bypassed,
+                                }
+                            })
+                        }
+                        LiveEdit::EffectParam { param, norm, .. } => self
+                            .effect_at_mut(at, slot)
+                            .and_then(|e| apply_effect_param_norm(e, param, norm))
+                            .map(|phys| {
+                                let (rack, owner) = rack_at_code(at);
+                                ExternalSync::EffectParam {
+                                    rack,
+                                    owner,
+                                    slot,
+                                    param,
+                                    value: f64::from(phys),
+                                }
+                            }),
+                        _ => None,
+                    };
+                    if let Some(s) = sync {
+                        push(s);
                         if let ir::RackAt::Group(g) = at {
                             self.group_written(g as usize);
                         }
                         self.refresh_all(None);
                     }
-                    ok
-                }
-                LiveEdit::EffectParam {
-                    at,
-                    slot,
-                    param,
-                    norm,
-                } => {
-                    let phys = self
-                        .effect_at_mut(at, slot)
-                        .and_then(|e| apply_effect_param_norm(e, param, norm));
-                    if let Some(phys) = phys {
-                        let (rack, owner) = rack_at_code(at);
-                        syncs[0] = Some(ExternalSync::EffectParam {
-                            rack,
-                            owner,
-                            slot,
-                            param,
-                            value: f64::from(phys),
-                        });
-                        sn = 1;
-                        if let ir::RackAt::Group(g) = at {
-                            self.group_written(g as usize);
-                        }
-                        self.refresh_all(None);
-                        true
-                    } else {
-                        false
-                    }
+                    sync.is_some()
                 }
                 LiveEdit::ScriptBypass { slot, bypassed } => {
                     self.set_script_bypass(slot, bypassed);
@@ -216,10 +190,7 @@ impl Engine {
             self.instrument.tune as f32,
         ];
         frame.buses.clear();
-        for b in &self.buses {
-            if frame.buses.len() == frame.buses.capacity() {
-                break;
-            }
+        for b in self.buses.iter().take(frame.buses.capacity()) {
             let mut sends = [0.0; MAX_BUS_SENDS];
             let count = b.sends.len().min(MAX_BUS_SENDS);
             for (d, s) in sends.iter_mut().zip(b.sends.iter().take(count)) {
@@ -234,37 +205,28 @@ impl Engine {
             });
         }
         frame.groups.clear();
-        for (gi, g) in self.groups.iter().enumerate() {
-            if frame.groups.len() == frame.groups.capacity() {
-                break;
+        for g in self.groups.iter().take(frame.groups.capacity()) {
+            frame.groups.push(snapshot_group_live(g, 0, self.tempo));
+        }
+        // Single O(V) pass to count active voices per group (avoids O(G × V) RT scan).
+        for v in self.voices.iter().take(self.live_end) {
+            if v.voice.is_active()
+                && let Some(z) = self.plan.zones.get(v.zone)
+                && let Some(gl) = frame.groups.get_mut(z.group as usize)
+            {
+                gl.active_voices = gl.active_voices.saturating_add(1);
             }
-            let active = self
-                .voices
-                .iter()
-                .take(self.live_end)
-                .filter(|v| {
-                    v.voice.is_active()
-                        && self
-                            .plan
-                            .zones
-                            .get(v.zone)
-                            .is_some_and(|z| z.group as usize == gi)
-                })
-                .count()
-                .min(usize::from(u16::MAX)) as u16;
-            frame
-                .groups
-                .push(snapshot_group_live(g, active, self.tempo));
         }
         frame.effects.clear();
-        for (gi, g) in self.groups.iter().enumerate() {
-            for (s, e) in g.inserts.iter().enumerate().take(8) {
-                push_effect_slot(frame, ir::RackAt::Group(gi as u32), s as u8, e.as_ref());
+        let push_rack = |frame: &mut EditFrame, at: ir::RackAt, slots: &[Option<ir::Effect>]| {
+            for (s, e) in slots.iter().enumerate().take(8) {
+                push_effect_slot(frame, at, s as u8, e.as_ref());
             }
+        };
+        for (gi, g) in self.groups.iter().enumerate() {
+            push_rack(frame, ir::RackAt::Group(gi as u32), &g.inserts);
         }
-        for (s, e) in self.rack.slots.iter().enumerate().take(8) {
-            push_effect_slot(frame, ir::RackAt::Inserts, s as u8, e.as_ref());
-        }
+        push_rack(frame, ir::RackAt::Inserts, &self.rack.slots);
         for (s, sr) in self.sends.iter().enumerate().take(8) {
             push_effect_slot(
                 frame,
@@ -273,18 +235,14 @@ impl Engine {
                 sr.slots.first().and_then(Option::as_ref),
             );
         }
-        for (s, e) in self.main.slots.iter().enumerate().take(8) {
-            push_effect_slot(frame, ir::RackAt::Main, s as u8, e.as_ref());
-        }
+        push_rack(frame, ir::RackAt::Main, &self.main.slots);
         for (bi, b) in self.buses.iter().enumerate() {
             let at = if bi == 0 {
                 ir::RackAt::MainBus
             } else {
                 ir::RackAt::Bus((bi - 1) as u8)
             };
-            for (s, e) in b.rack.slots.iter().enumerate().take(8) {
-                push_effect_slot(frame, at, s as u8, e.as_ref());
-            }
+            push_rack(frame, at, &b.rack.slots);
         }
         frame.mod_routes.clear();
         for (gi, g) in self.groups.iter().enumerate() {
@@ -301,10 +259,7 @@ impl Engine {
             }
         }
         frame.scripts.clear();
-        for (si, vm) in self.vms.iter().enumerate() {
-            if frame.scripts.len() == frame.scripts.capacity() {
-                break;
-            }
+        for (si, vm) in self.vms.iter().enumerate().take(frame.scripts.capacity()) {
             let (runs, faults) = vm.as_ref().map_or((0, 0), |v| {
                 let f = v.faults();
                 let c = f.divide_by_zero
@@ -318,7 +273,7 @@ impl Engine {
             });
             frame.scripts.push(EditScriptLive {
                 slot: si as u8,
-                bypassed: self.script_bypassed.get(si).copied().unwrap_or(false),
+                bypassed: self.is_script_bypassed(si as u8),
                 runs,
                 faults,
                 last_message: self.last_message,

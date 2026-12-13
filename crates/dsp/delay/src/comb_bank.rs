@@ -1,101 +1,39 @@
 //! A bank of [`COMB_VOICES`] stereo combs on one input. Each voice is a
-//! delay line fed the input plus its own soft-clipped, rotated feedback
-//! through a linear-phase smoother, read by three heads: a swept main head
-//! (heard and fed back), its mirror swept the other way (heard through the
-//! width), and a still head further back (heard through zero). A triangle
-//! LFO sweeps the heads, or moves a window that fades between the voices.
-//! Physical settings in [`CombSettings`]; the reference binary's addresses
-//! are in the comments.
-//!
-//! ponytail: it runs at the host rate. The reference runs at twice 44.1 or
-//! 48 kHz behind a resampler whose kernel is unread; delays and the
-//! smoother's taps here are in host samples, which keeps the loop length and
-//! the smoother's response at those rates. Above 88.2 kHz the reference's
-//! smoother zero sits at a quarter of the rate, here at half.
-
 use std::f32::consts::{FRAC_PI_4, PI, SQRT_2};
-
-/// The voices in a bank.
 pub const COMB_VOICES: usize = 4;
 const VOICES: f32 = COMB_VOICES as f32;
-/// The heads' floor, samples: the cubic read needs a newer frame.
 const FLOOR: f32 = 3.0;
-/// The loop smoother's delay, samples: its centre tap (4 at twice the rate,
-/// [ref]).
 const SMOOTHER_DELAY: f32 = 2.0;
-/// The one-pole that rounds the LFO ([ref](+0x3c0, 4.0)`), run
-/// per sample on the triangle before it moves the heads. The reference engine through a
-/// steady 500 Hz sine swings 0.185 / 0.366 / 0.747 / 0.956 of the range at
-/// Rate 100 / 90 / 75 / 50 %; this pole gives 0.184 / 0.375 / 0.741 / 0.948.
 const LFO_SMOOTH_HZ: f32 = 4.0;
-/// The one-pole on each voice's scan level ([ref] = -2pi*80).
 const SCAN_SMOOTH_HZ: f32 = 80.0;
-/// How long a settings change glides ([ref], 15 ms).
-/// ponytail: the reference ramps the knobs (chord ratios over 10 ms) and
-/// re-runs its laws per sample; this glides the physical settings.
 const GLIDE_S: f32 = 0.015;
-/// The input shelf's damping `k`, Q sqrt(1/2).
 const SHELF_K: f32 = SQRT_2;
-/// The scan window's half-width, voices: 1/2.9 of a third.
 const SCAN_REACH: f32 = 3.0 / 2.9;
-
-/// What moves the scan window round the voices, from the LFO's phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScanShape {
-    /// From the first voice to the last and back.
     Triangle,
-    /// Once round all the voices, rising.
     SawUp,
-    /// Once round, falling.
     SawDown,
 }
-
-/// A comb bank in physical units: what its voices share once, and per
-/// voice only its interval and detune; [`CombBank`] expands the rest.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CombSettings {
-    /// The first voice's pitch before its interval and detune, Hz.
     pub root_hz: f32,
-    /// Each voice's interval over the root (it also sets the voice's loop
-    /// gain) and its detune factor: voice `v` loops at
-    /// `root_hz*ratio[v]*detune[v]`.
     pub ratio: [f32; COMB_VOICES],
     pub detune: [f32; COMB_VOICES],
-    /// The root's loop gain a pass, before the soft clip: a voice `r` above
-    /// takes `feedback^(1/r)`, so all decay alike per second
-    /// ([ref]; the detune is not made up).
     pub feedback: f32,
-    /// 0..=3: the voices after the first, fading in one by one at equal
-    /// power; where the scan window rests (voice 0 at 0).
     pub voices: f32,
-    /// 0..=1/4: the loop smoother `(d + (1 - 2d)z^-1 + dz^-2)^2`'s outer tap
-    /// `d`; 1/4 is a zero at Nyquist.
     pub damping: f32,
-    /// 0..=1: the heads' swing either side of rest, a share of the rest
-    /// above the floor.
     pub depth: f32,
     pub lfo_hz: f32,
-    /// How much further back the still head reads than the main head's rest.
     pub offset: f32,
-    /// +/-1: the main head's sign, out and round the loop.
     pub polarity: f32,
-    /// 0..=1: the still head and the input folded into each voice.
     pub thru_zero: f32,
-    /// 0..=1: the scan window's levels instead of the voices' fade; it
-    /// stills the heads.
     pub scan: f32,
-    /// The share of its [`ScanShape`] the LFO moves the window.
     pub scan_depth: f32,
     pub scan_shape: ScanShape,
-    /// 0..=1: the heads turned apart, up to +/-45 deg (the mirror head in over
-    /// the first tenth), and the feedback turned +/-2.25 deg ([ref]
-    /// case 4).
     pub width: f32,
-    /// The wet share; the input makes up the rest.
     pub mix: f32,
 }
-
-/// `a` to `b` at `t`, the shape as `b`.
 fn lerp(a: &CombSettings, b: &CombSettings, t: f32) -> CombSettings {
     let l = |x: f32, y: f32| x + (y - x) * t;
     let v = |mut x: [f32; COMB_VOICES], y: [f32; COMB_VOICES]| {
@@ -121,42 +59,46 @@ fn lerp(a: &CombSettings, b: &CombSettings, t: f32) -> CombSettings {
         scan_shape: b.scan_shape,
     }
 }
-
-/// The settings as the sample loop uses them.
 #[derive(Clone, Copy, Debug)]
 struct Derived {
     s: CombSettings,
-    /// Each main head's rest and the still head, samples.
     base: [f32; COMB_VOICES],
     still: [f32; COMB_VOICES],
-    /// Each voice's loop gain and level outside a scan.
     feedback: [f32; COMB_VOICES],
     level: [f32; COMB_VOICES],
-    /// The shelved input into every loop.
     input: f32,
-    /// The swing, the scan's stilling applied.
     depth: f32,
-    /// `(cos, sin)` of the heads' and the feedback's turns.
     pan: [f32; 2],
     cross: [f32; 2],
-    /// The mirror head's share.
     mirror: f32,
-    /// The smoother's taps: outer, next, centre.
     fir: [f32; 3],
-    /// The shelf's `g`, `a`, low-pass and band-pass gains.
     shelf: [f32; 4],
-    /// The wet sum's gain before the level normalisation.
     wet: f32,
     step: f64,
 }
-
 impl Derived {
-    fn new(s: CombSettings, rate: f32, longest: f32) -> Self {
+    fn new(mut s: CombSettings, rate: f32, longest: f32) -> Self {
+        use kontra_dsp_core::finite_clamp as fc;
+        s.root_hz = fc(s.root_hz, 1.0, (0.45 * rate).max(1.0), 220.0);
+        s.feedback = fc(s.feedback, 0.0, 0.999, 0.0);
+        s.voices = fc(s.voices, 1.0, VOICES, 1.0);
+        s.damping = fc(s.damping, 0.0, 1.0, 0.0);
+        s.depth = fc(s.depth, 0.0, 1.0, 0.0);
+        s.lfo_hz = fc(s.lfo_hz, 0.0, 100.0, 0.5);
+        s.offset = fc(s.offset, -0.99, 4.0, 0.0);
+        s.polarity = fc(s.polarity, -1.0, 1.0, 1.0);
+        s.thru_zero = fc(s.thru_zero, 0.0, 1.0, 0.0);
+        s.scan = fc(s.scan, 0.0, 1.0, 0.0);
+        s.scan_depth = fc(s.scan_depth, 0.0, 1.0, 0.0);
+        s.width = fc(s.width, 0.0, 1.0, 0.5);
+        s.mix = fc(s.mix, 0.0, 1.0, 0.5);
+        s.ratio = s.ratio.map(|r| fc(r, 0.05, 32.0, 1.0));
+        s.detune = s.detune.map(|d| fc(d, 0.25, 4.0, 1.0));
         let mut base = [FLOOR; COMB_VOICES];
         let mut feedback = [0.0; COMB_VOICES];
         let per_voice = s.ratio.into_iter().zip(s.detune);
         for ((b, f), (ratio, detune)) in base.iter_mut().zip(&mut feedback).zip(per_voice) {
-            let hz = s.root_hz * ratio * detune;
+            let hz = (s.root_hz * ratio * detune).max(1.0);
             *b = (rate / hz - SMOOTHER_DELAY).max(FLOOR).min(longest);
             *f = s.feedback.max(0.0).powf(1.0 / ratio);
         }
@@ -199,8 +141,6 @@ impl Derived {
         }
     }
 }
-
-/// Where the window sits, voices from the first, at LFO phase `phase`.
 fn sweep(s: &CombSettings, phase: f32) -> f32 {
     let shape = match s.scan_shape {
         ScanShape::Triangle => (VOICES - 1.0) * (1.0 - (1.0 - 2.0 * phase).abs()),
@@ -209,10 +149,6 @@ fn sweep(s: &CombSettings, phase: f32) -> f32 {
     };
     s.voices + s.scan_depth * shape
 }
-
-/// Each voice's level with the window at `at`: a triangle [`SCAN_REACH`]
-/// either side of the voice on a circle of all the voices, under a square
-/// root ([ref]; its wrapped centres are the circle's).
 fn window(at: f32) -> [f32; COMB_VOICES] {
     let at = at.rem_euclid(VOICES);
     let mut out = [0.0; COMB_VOICES];
@@ -224,14 +160,10 @@ fn window(at: f32) -> [f32; COMB_VOICES] {
     }
     out
 }
-
-/// `fb/sqrt(1 + fb^2/4)`: the feedback into the line, within +/-2.
 #[inline(always)]
 fn soft_clip(x: f32) -> f32 {
     x / (1.0f32.algebraic_add(0.25f32.algebraic_mul(x.algebraic_mul(x)))).sqrt()
 }
-
-/// `[[c, -s], [s, c]]*x`.
 #[inline(always)]
 fn rotate([c, s]: [f32; 2], x: [f32; 2]) -> [f32; 2] {
     [
@@ -239,23 +171,15 @@ fn rotate([c, s]: [f32; 2], x: [f32; 2]) -> [f32; 2] {
         s.algebraic_mul(x[0]).algebraic_add(c.algebraic_mul(x[1])),
     ]
 }
-
-/// `a + b`, per channel.
 #[inline(always)]
 fn add(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
     [a[0].algebraic_add(b[0]), a[1].algebraic_add(b[1])]
 }
-
-/// `k*a`, per channel.
 #[inline(always)]
 fn scale(k: f32, a: [f32; 2]) -> [f32; 2] {
     [k.algebraic_mul(a[0]), k.algebraic_mul(a[1])]
 }
-
 use kontra_dsp_core::flush_f32 as flush;
-
-/// 4-point Catmull-Rom read from a single contiguous power-of-two voice line.
-/// Caller guarantees `mask < line.len()`.
 #[inline(always)]
 fn read_line(line: &[[f32; 2]], at: usize, mask: usize, max_back: f32, back: f32) -> [f32; 2] {
     let back = back.max(1.0).min(max_back);
@@ -306,9 +230,6 @@ fn read_line(line: &[[f32; 2]], at: usize, mask: usize, max_back: f32, back: f32
             .algebraic_add(y0[1]),
     ]
 }
-
-/// The LFO and what follows it: its phase, its rounded triangle and the
-/// voices' smoothed scan levels.
 #[derive(Clone, Copy, Debug)]
 struct Clock {
     phase: f64,
@@ -317,9 +238,7 @@ struct Clock {
     lfo_pole: f32,
     scan_pole: f32,
 }
-
 impl Clock {
-    /// Moves one frame on; the rounded triangle, -1..=1.
     #[inline(always)]
     fn tick(&mut self, d: &Derived) -> f32 {
         let phase = self.phase as f32;
@@ -336,42 +255,29 @@ impl Clock {
         self.lfo
     }
 }
-
-/// One voice's state: its last feedback and its smoother's last 5 inputs.
 #[derive(Clone, Copy, Debug)]
 struct Voice {
     feedback: [f32; 2],
     smoother: [[f32; 2]; 5],
 }
-
-/// See the module docs and [`CombSettings`].
 #[derive(Debug)]
 pub struct CombBank {
     rate: f32,
-    /// The longest main-head rest the ring holds, samples.
     longest: f32,
-    /// A glide from `from` to `to` with `left` of `glide` frames to go.
     from: CombSettings,
     to: CombSettings,
     left: u32,
     glide: u32,
     now: Derived,
-    /// Every voice's contiguous delay line (SoA by voice), each of length `ring_len`.
     ring: [Box<[[f32; 2]]>; COMB_VOICES],
     ring_len: usize,
-    /// The newest frame.
     at: usize,
     voices: [Voice; COMB_VOICES],
-    /// The shelf's two states, per channel.
     shelf: [[f32; 2]; 2],
     clock: Clock,
     written: f32,
 }
-
 impl CombBank {
-    /// Lines for a voice down to `lowest_hz` at the full swing: the main
-    /// head reaches twice the rest, the still head less. The LFO starts at
-    /// phase 0. Not real-time: allocates.
     #[must_use]
     pub fn new(s: CombSettings, rate: u32, lowest_hz: f32) -> Self {
         let rate = rate as f32;
@@ -407,8 +313,6 @@ impl CombBank {
             written: 0.0,
         }
     }
-
-    /// Glides to `s` from where it is; never allocates.
     pub fn set(&mut self, s: CombSettings) {
         if s == self.to {
             return;
@@ -417,8 +321,6 @@ impl CombBank {
         self.to = s;
         self.left = self.glide;
     }
-
-    /// One frame of the glide.
     fn glide(&mut self) {
         if self.left == 0 {
             return;
@@ -427,22 +329,14 @@ impl CombBank {
         let t = 1.0 - self.left as f32 / self.glide as f32;
         self.now = Derived::new(lerp(&self.from, &self.to, t), self.rate, self.longest);
     }
-
-    /// The ring's length, frames: how long silent input can still echo.
     #[must_use]
     pub fn memory(&self) -> usize {
         self.ring_len
     }
-
-    /// The loudest value the last [`Self::process`] left in its lines,
-    /// loops and filters.
     #[must_use]
     pub fn written(&self) -> f32 {
         self.written
     }
-
-    /// Lets `frames` silent frames pass: the glide, the LFO and its
-    /// smoothers move on frame by frame as [`Self::process`] moves them.
     pub fn idle(&mut self, frames: usize) {
         for _ in 0..frames {
             self.glide();
@@ -451,8 +345,6 @@ impl CombBank {
         let mask = self.ring_len.saturating_sub(1);
         self.at = self.at.wrapping_add(frames) & mask;
     }
-
-    /// The input shelf on `x` ([ref], a trapezoidal SVF).
     #[inline(always)]
     fn shelve(&mut self, x: [f32; 2]) -> [f32; 2] {
         let [g, a, low, band] = self.now.shelf;
@@ -466,9 +358,6 @@ impl CombBank {
         self.shelf[1] = [flush(s2l + 2.0 * g * v1l), flush(s2r + 2.0 * g * v1r)];
         [x[0] + low * lpl + band * v1l, x[1] + low * lpr + band * v1r]
     }
-
-    /// Steady-state block processor (`self.left == 0`, `scan == 0.0`) running all
-    /// 4 stereo voices in parallel in one 8-lane `__m256` AVX2+FMA register pack.
     #[allow(
         clippy::indexing_slicing,
         reason = "hot DSP loop over fixed-size per-channel/per-line arrays and span-sized buffers"
@@ -492,7 +381,6 @@ impl CombBank {
         let pan_b = [pc * d.mirror, ps * d.mirror];
         let total: f32 = d.level.iter().sum();
         let fixed_gain = d.wet / total.max(1e-12).sqrt();
-
         let base_m1 = d.base.map(|b| b - 1.0);
         let swing_scale = d.base.map(|b| d.depth * (b - FLOOR));
         let still_m1 = d.still.map(|st| st - 1.0);
@@ -501,7 +389,6 @@ impl CombBank {
             let fg = s.polarity * d.feedback[v] * sin;
             if v % 2 == 0 { -fg } else { fg }
         });
-
         let mut feedback = [
             self.voices[0].feedback,
             self.voices[1].feedback,
@@ -512,7 +399,6 @@ impl CombBank {
             let [h0, h1, h2, h3, _] = self.voices[v].smoother;
             [h0, h1, h2, h3]
         });
-
         let [r0, r1, r2, r3] = &mut self.ring;
         let mut state = kontra_dsp_core::simd::fx::CombBankBlockState {
             ring0: r0,
@@ -547,15 +433,12 @@ impl CombBank {
         let w =
             kontra_dsp_core::simd::fx::comb_bank_4voice_block::<HAS_MIRROR, HAS_TZ>(&mut state, io);
         *written = (*written).max(w);
-
         for v in 0..COMB_VOICES {
             self.voices[v].feedback = feedback[v];
             let [h0, h1, h2, h3] = smoother[v];
             self.voices[v].smoother = [h0, h1, h2, h3, [0.0; 2]];
         }
     }
-
-    /// Steady-state block processor when `scan > 0.0`.
     #[inline(always)]
     fn process_steady_scan<const HAS_MIRROR: bool, const HAS_TZ: bool>(
         &mut self,
@@ -579,7 +462,6 @@ impl CombBank {
         let one_minus_scan = 1.0 - s.scan;
         let dry = 1.0 - s.mix;
         let mut local_written = *written;
-
         for frame in io {
             let lfo = self.clock.tick(&d);
             let x = *frame;
@@ -589,7 +471,6 @@ impl CombBank {
             let at = self.at;
             let levels = self.clock.levels;
             let (mut sum, mut total) = ([0.0f32; 2], 0.0f32);
-
             let per_voice = d
                 .base
                 .iter()
@@ -619,7 +500,6 @@ impl CombBank {
                 if let Some(slot) = line.get_mut(at) {
                     *slot = [yl, yr];
                 }
-
                 let level = s.scan * scan + one_minus_scan * d_level;
                 let swing = d.depth * lfo * (base - FLOOR);
                 let a = read_line(line, at, mask, max_back, base + swing - 1.0);
@@ -647,19 +527,15 @@ impl CombBank {
                 sum = add(sum, scale(level, y));
                 total += level;
             }
-
             let gain = d.wet / total.max(1e-12).sqrt();
             *frame = [gain * sum[0] + dry * x[0], gain * sum[1] + dry * x[1]];
         }
         *written = local_written;
     }
-
-    /// Gliding block processor (`self.left > 0`).
     fn process_gliding(&mut self, io: &mut [[f32; 2]], written: &mut f32) {
         let mask = self.ring_len.saturating_sub(1);
         let max_back = self.ring_len.saturating_sub(3) as f32;
         let mut local_written = *written;
-
         for frame in io {
             self.glide();
             let lfo = self.clock.tick(&self.now);
@@ -679,7 +555,6 @@ impl CombBank {
             let [pc, ps] = d.pan;
             let one_minus_mirror = 1.0 - d.mirror;
             let one_minus_scan = 1.0 - s.scan;
-
             let per_voice = d
                 .base
                 .iter()
@@ -709,7 +584,6 @@ impl CombBank {
                 if let Some(slot) = line.get_mut(at) {
                     *slot = [yl, yr];
                 }
-
                 let level = s.scan * scan + one_minus_scan * d_level;
                 let swing = d.depth * lfo * (base - FLOOR);
                 let a = read_line(line, at, mask, max_back, base + swing - 1.0);
@@ -737,15 +611,12 @@ impl CombBank {
                 sum = add(sum, scale(level, y));
                 total += level;
             }
-
             let gain = d.wet / total.max(1e-12).sqrt();
             let dry = 1.0 - s.mix;
             *frame = [gain * sum[0] + dry * x[0], gain * sum[1] + dry * x[1]];
         }
         *written = local_written;
     }
-
-    /// Replaces `io` with the output: the wet sum and the input's share.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         let mut written = 0.0f32;
         let rest = if self.left > 0 {
@@ -756,7 +627,6 @@ impl CombBank {
         } else {
             io
         };
-
         if !rest.is_empty() {
             let has_mirror = self.now.mirror != 0.0;
             let has_tz = self.now.s.thru_zero != 0.0;
@@ -778,7 +648,6 @@ impl CombBank {
                 }
             }
         }
-
         let held = self
             .voices
             .iter()

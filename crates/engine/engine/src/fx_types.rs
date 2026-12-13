@@ -27,6 +27,7 @@ pub struct EffectRequest {
 pub struct Prepared {
     request: EffectRequest,
     dsp: Dsp,
+    aux_dsp: Option<Dsp>,
     response: Option<(String, ir::Impulse, Response)>,
 }
 
@@ -37,14 +38,19 @@ impl Prepared {
             let (name, sample) = plan?.responses.get(usize::from(index))?;
             Some((name.clone(), law, crate::response(sample, &law, rate).ok()?))
         });
-        let dsp = match (&response, request.response) {
+        let build_dsp = || match (&response, request.response) {
             (Some((_, _, r)), _) => racks::convolver(r),
             (None, Some(_)) => Dsp::None,
             (None, None) => racks::processor(request.effect.as_ref(), rate, &Responses(&[], &[])),
         };
+        let dsp = build_dsp();
+        let aux_dsp = (request.at == ir::RackAt::Sends
+            && usize::from(request.slot) < crate::AUX_CHANNELS)
+            .then(build_dsp);
         Self {
             request,
             dsp,
+            aux_dsp,
             response,
         }
     }
@@ -212,12 +218,14 @@ impl Engine {
         let Prepared {
             request: mut r,
             dsp,
+            mut aux_dsp,
             mut response,
         } = prepared;
         if r.id != 0 && r.epoch != self.recall_epoch {
             return Prepared {
                 request: r,
                 dsp,
+                aux_dsp,
                 response,
             };
         }
@@ -226,7 +234,15 @@ impl Engine {
             Some(_) => self.retarget(r.at, r.slot, &mut response).map(Some),
         };
         let swapped = match (effect, self.rack_slot(r.at, r.slot)) {
-            (Some(effect), Some((rack, n))) => rack.install(n, effect, dsp),
+            (Some(effect), Some((rack, n))) => {
+                if let (Some(aux), Some(adsp)) = (rack.aux.as_deref_mut(), aux_dsp.take()) {
+                    aux_dsp = Some(
+                        aux.install(n, effect.clone(), adsp)
+                            .map_or_else(|e| e, |(_, o)| o),
+                    );
+                }
+                rack.install(n, effect, dsp)
+            }
             (effect, _) => {
                 r.effect = effect.flatten();
                 Err(dsp)
@@ -241,6 +257,7 @@ impl Engine {
         Prepared {
             request: EffectRequest { effect, ..r },
             dsp,
+            aux_dsp,
             response,
         }
     }

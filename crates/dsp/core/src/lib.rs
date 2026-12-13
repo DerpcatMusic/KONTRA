@@ -109,15 +109,32 @@ impl Biquad {
     }
 }
 
+#[inline]
+#[must_use]
+pub fn finite_clamp(x: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    (if x.is_finite() { x } else { fallback }).clamp(lo, hi)
+}
+
+#[inline]
+#[must_use]
+pub fn finite_clamp_f64(x: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    (if x.is_finite() { x } else { fallback }).clamp(lo, hi)
+}
+
+#[inline]
+fn clamp_hz(hz: f32, rate: f64, fallback: f64) -> f64 {
+    let hi = (0.49 * rate).max(1.0);
+    finite_clamp_f64(f64::from(hz), 1.0_f64.min(hi), hi, fallback.min(hi))
+}
+
 /// A shelf: `gain_db` on `side` of `hz`, its knee set by `slope` (the
 /// cookbook's S, held to 0.01..=1 so the knee never peaks).
 #[must_use]
 pub fn shelf(hz: f32, gain_db: f32, slope: f32, side: Side, rate: u32) -> Biquad {
     let rate = f64::from(rate.max(1));
-    let hz = f64::from(hz).max(1.0).min(0.49 * rate);
-    let w = std::f64::consts::TAU * hz / rate;
-    let a = 10f64.powf(f64::from(gain_db) / 40.0);
-    let s = f64::from(slope).clamp(0.01, 1.0);
+    let w = std::f64::consts::TAU * clamp_hz(hz, rate, 1000.0) / rate;
+    let a = 10f64.powf(finite_clamp_f64(f64::from(gain_db), -96.0, 96.0, 0.0) / 40.0);
+    let s = finite_clamp_f64(f64::from(slope), 0.01, 1.0, 0.707);
     let alpha = w.sin() / 2.0 * ((a + 1.0 / a) * (1.0 / s - 1.0) + 2.0).sqrt();
     cookbook::shelf(w.cos(), alpha, a, side).into()
 }
@@ -126,10 +143,9 @@ pub fn shelf(hz: f32, gain_db: f32, slope: f32, side: Side, rate: u32) -> Biquad
 #[must_use]
 pub fn peak(hz: f32, q: f32, gain_db: f32, rate: u32) -> Biquad {
     let rate = f64::from(rate.max(1));
-    let f = f64::from(hz).max(1.0).min(0.49 * rate);
-    let w = std::f64::consts::TAU * f / rate;
-    let a = 10f64.powf(f64::from(gain_db) / 40.0);
-    let alpha = w.sin() / (2.0 * f64::from(q).max(1e-3));
+    let w = std::f64::consts::TAU * clamp_hz(hz, rate, 1000.0) / rate;
+    let a = 10f64.powf(finite_clamp_f64(f64::from(gain_db), -96.0, 96.0, 0.0) / 40.0);
+    let alpha = w.sin() / (2.0 * finite_clamp_f64(f64::from(q), 1e-3, 100.0, 0.707));
     cookbook::bell(w.cos(), alpha, a).into()
 }
 
@@ -137,9 +153,9 @@ pub fn peak(hz: f32, q: f32, gain_db: f32, rate: u32) -> Biquad {
 #[must_use]
 pub fn low_pass(hz: f32, q: f32, rate: u32) -> Biquad {
     let rate = f64::from(rate.max(1));
-    let f = f64::from(hz).max(1.0).min(0.49 * rate);
-    let w = std::f64::consts::TAU * f / rate;
-    cookbook::low_pass(w.cos(), w.sin() / (2.0 * f64::from(q).max(1e-3))).into()
+    let w = std::f64::consts::TAU * clamp_hz(hz, rate, 1000.0) / rate;
+    let q = finite_clamp_f64(f64::from(q), 1e-3, 100.0, 0.707);
+    cookbook::low_pass(w.cos(), w.sin() / (2.0 * q)).into()
 }
 
 /// The cookbook second-order high-pass at `hz`, resonance `q` (½ two
@@ -147,16 +163,16 @@ pub fn low_pass(hz: f32, q: f32, rate: u32) -> Biquad {
 #[must_use]
 pub fn high_pass(hz: f32, q: f32, rate: u32) -> Biquad {
     let rate = f64::from(rate.max(1));
-    let w = std::f64::consts::TAU * f64::from(hz).max(1.0).min(0.49 * rate) / rate;
-    cookbook::high_pass(w.cos(), w.sin() / (2.0 * f64::from(q).max(1e-3))).into()
+    let w = std::f64::consts::TAU * clamp_hz(hz, rate, 1000.0) / rate;
+    let q = finite_clamp_f64(f64::from(q), 1e-3, 100.0, 0.707);
+    cookbook::high_pass(w.cos(), w.sin() / (2.0 * q)).into()
 }
 
 /// Bilinear first-order high-pass at `hz`, pre-warped at the corner.
 #[must_use]
 pub fn first_order_hp(hz: f32, rate: u32) -> Biquad {
     let fs = f64::from(rate.max(1));
-    let fc = f64::from(hz).clamp(1.0_f64.min(0.49 * fs), 0.49 * fs);
-    let k = (std::f64::consts::PI * fc / fs).tan();
+    let k = (std::f64::consts::PI * clamp_hz(hz, fs, 20.0) / fs).tan();
     Biquad::new([1.0, -1.0, 0.0, 1.0 + k, k - 1.0, 0.0])
 }
 
@@ -164,10 +180,8 @@ pub fn first_order_hp(hz: f32, rate: u32) -> Biquad {
 #[must_use]
 pub fn second_order_hp(hz: f32, q: f64, rate: u32) -> Biquad {
     let fs = f64::from(rate.max(1));
-    let fc = f64::from(hz).clamp(1.0_f64.min(0.49 * fs), 0.49 * fs);
-    let k = (std::f64::consts::PI * fc / fs).tan();
-    let k2 = k * k;
-    let q = q.max(1e-3);
+    let k = (std::f64::consts::PI * clamp_hz(hz, fs, 20.0) / fs).tan();
+    let (k2, q) = (k * k, finite_clamp_f64(q, 1e-3, 100.0, 0.707));
     Biquad::new([
         1.0,
         -2.0,
@@ -183,8 +197,10 @@ pub fn second_order_hp(hz: f32, q: f64, rate: u32) -> Biquad {
 #[must_use]
 pub fn vicanek_lp(hz: f32, q: f64, rate: u32) -> Biquad {
     let fs = f64::from(rate.max(1));
-    let fc = f64::from(hz).clamp(1.0_f64.min(0.49 * fs), 0.49 * fs);
-    let q = q.max(1e-3);
+    let (fc, q) = (
+        clamp_hz(hz, fs, 1000.0),
+        finite_clamp_f64(q, 1e-3, 100.0, 0.707),
+    );
     let w0 = std::f64::consts::TAU * fc / fs;
     let inv_2q = 0.5 / q;
     let r = (-inv_2q * w0).exp();

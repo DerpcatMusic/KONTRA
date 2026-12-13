@@ -130,6 +130,16 @@ impl Engine {
         &mut self,
         event: Event,
         apply: &mut dyn FnMut(&mut Self, Event),
+        bridge: Option<&mut (dyn MultiBridge + 'b)>,
+    ) -> Option<Event> {
+        self.through_midi_in_from(0, event, apply, bridge)
+    }
+
+    fn through_midi_in_from<'b>(
+        &mut self,
+        start_slot: u8,
+        event: Event,
+        apply: &mut dyn FnMut(&mut Self, Event),
         mut bridge: Option<&mut (dyn MultiBridge + 'b)>,
     ) -> Option<Event> {
         let Some(mut m) = Self::midi_bytes(&event) else {
@@ -140,7 +150,7 @@ impl Engine {
         self.next_midi_id = self.next_midi_id.wrapping_add(1).max(1);
         let plan = std::sync::Arc::clone(&self.plan);
         let mut ignored = false;
-        for (slot, script) in (0u8..).zip(&plan.scripts) {
+        for (slot, script) in (0u8..).zip(&plan.scripts).skip(usize::from(start_slot)) {
             if !self.script_allows_channel(slot, m[1]) {
                 continue;
             }
@@ -162,7 +172,16 @@ impl Engine {
             }
             self.midi_made.0 = base;
             for &bytes in batch.iter().take(count) {
-                apply(self, Self::rebuilt(bytes, heard, &event));
+                let generated = Self::rebuilt(bytes, heard, &event);
+                if usize::from(slot) + 1 < plan.scripts.len() {
+                    if let Some(forwarded) =
+                        self.through_midi_in_from(slot + 1, generated, apply, bridge.as_deref_mut())
+                    {
+                        apply(self, forwarded);
+                    }
+                } else {
+                    apply(self, generated);
+                }
             }
             if ignored {
                 return None;
@@ -246,18 +265,18 @@ impl Engine {
     }
 
     /// `set_note_controller(controller, note, value)` from script slot `from`:
-    /// every other slot's `on note_controller` runs with `$NC_NUM`,
-    /// `$NC_NOTE` and `$NC_VALUE`. (Kontakt receives no MIDI 2.0 from outside;
-    /// the manual's only source is another script slot.)
+    /// downstream slots (`slot > from`) run `on note_controller` with `$NC_NUM`,
+    /// `$NC_NOTE` and `$NC_VALUE`. Supports Registered (`0..=255`), Assignable
+    /// (`256..=511`), and `$VNC_PITCH_BEND` (`512`).
     pub(crate) fn note_controller(&mut self, from: u8, controller: i32, note: i32, value: i32) {
         let plan = std::sync::Arc::clone(&self.plan);
         let context = CallbackContext::NoteController {
-            cc: controller.clamp(0, 255) as u8,
+            cc: controller.clamp(0, 512) as u16,
             note: note.clamp(0, 127) as u8,
             value,
         };
         for (slot, script) in (0u8..).zip(&plan.scripts) {
-            let Some(entry) = script.callbacks.note_controller.filter(|_| slot != from) else {
+            let Some(entry) = script.callbacks.note_controller.filter(|_| slot > from) else {
                 continue;
             };
             self.run_callback(slot, entry, Running::new(context));

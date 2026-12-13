@@ -50,6 +50,11 @@ impl Engine {
             let changed = (self.tempo - bpm).abs() > 1e-6;
             self.tempo = bpm;
             if changed {
+                for slot in &mut self.voices {
+                    if slot.voice.is_active() {
+                        slot.voice.set_tempo_bpm(f64::from(bpm));
+                    }
+                }
                 self.reschedule_tick_waits();
                 self.rearm_beat_timers();
             }
@@ -84,6 +89,7 @@ impl Engine {
             return;
         }
         self.transport.playing = playing;
+        self.behaviour.transport_playing = playing;
         if playing {
             self.rearm_beat_timers();
         }
@@ -149,6 +155,10 @@ impl Engine {
             Action::DistanceBarStart => {
                 let bar_ticks = PPQ * 4.0 * f64::from(num) / f64::from(denom);
                 int(t.ticks.rem_euclid(bar_ticks) / PPQ * quarter)
+            }
+            Action::BarStartPosition => {
+                let bar_ticks = PPQ * 4.0 * f64::from(num) / f64::from(denom);
+                int((t.ticks / bar_ticks).floor() * bar_ticks)
             }
             Action::DurationQuarter => int(quarter),
             Action::DurationEighth => int(quarter / 2.0),

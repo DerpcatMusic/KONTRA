@@ -210,7 +210,19 @@ impl Engine {
         let mut hits = std::mem::take(&mut self.hits);
         match controller {
             64 => {
-                let down = value >= 64 && self.plan.sustain_pedal == SustainPedal::Holds;
+                let raw = value >= 64;
+                let was_raw = self.pedal_raw.get(ch).copied().unwrap_or(false);
+                if let Some(pr) = self.pedal_raw.get_mut(ch) {
+                    *pr = raw;
+                }
+                let down = match self.plan.sustain_pedal {
+                    SustainPedal::Holds | SustainPedal::SustainNoRetrigger => raw,
+                    SustainPedal::Hold => {
+                        let cur = self.pedal.get(ch).copied().unwrap_or(false);
+                        if !was_raw && raw { !cur } else { cur }
+                    }
+                    SustainPedal::ToScripts | SustainPedal::CcOnly | _ => false,
+                };
                 if let Some(p) = self.pedal.get_mut(ch) {
                     *p = down;
                 }
@@ -268,6 +280,10 @@ impl Engine {
                 }
             }
             120 => {
+                if !self.plan.accept_all_notes_off {
+                    self.hits = hits;
+                    return;
+                }
                 let fast_fade = (0.002 * f64::from(self.rate)).round().max(2.0) as u32;
                 self.notes
                     .select(&mut hits, |n| n.host.port_channel() == channel);
@@ -304,6 +320,9 @@ impl Engine {
                 if let Some(p) = self.pedal.get_mut(ch) {
                     *p = false;
                 }
+                if let Some(p) = self.pedal_raw.get_mut(ch) {
+                    *p = false;
+                }
                 if let Some(s) = self.sostenuto.get_mut(ch) {
                     *s = false;
                 }
@@ -328,6 +347,10 @@ impl Engine {
                 return;
             }
             123 => {
+                if !self.plan.accept_all_notes_off {
+                    self.hits = hits;
+                    return;
+                }
                 let sustain_down = self.pedal.get(ch) == Some(&true);
                 self.notes.select(&mut hits, |n| {
                     !n.released && n.host.port_channel() == channel

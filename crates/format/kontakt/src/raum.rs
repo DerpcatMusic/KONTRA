@@ -34,9 +34,6 @@ pub(crate) fn high_cut_hz(x: f32) -> f32 {
 
 /// Raum post-loop low-shelf moving corner frequency (`Kontakt8.exe` [ref]):
 /// `(200 + 200·max(0, x − 0.5)) / A^(1/4)` Hz, where `A = 10^(−24x / 20)`.
-// Note: `ir::Reverb` currently fixes the shelf corner at 200 Hz; keep this
-// binary-verified law ready to wire once `ir::Reverb` carries a shelf corner.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn low_shelf_hz(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
     let a = 10f32.powf(-24.0 * x / 20.0);
@@ -66,17 +63,21 @@ pub(crate) fn feedback_gain(feedback: f32, predelay_ms: f32) -> f32 {
     }
 }
 
-fn effective_predelay_ms(predelay: f32, sync_unit: f32) -> f32 {
+fn effective_predelay(predelay: f32, sync_unit: f32) -> (ir::DelayTime, f32) {
     if let Some(beats) = crate::psyche::sync_unit_beats(sync_unit.round() as i32) {
-        // Synced predelay at 120 BPM reference (500 ms/beat); saved count or knob count.
         let count = if predelay > 1.0 {
             predelay.clamp(1.0, 16.0)
         } else {
             (1.0 + 7.0 * predelay.clamp(0.0, 1.0)).round().max(1.0)
         };
-        (count * beats * 500.0).min(2000.0)
+        let total_beats = count * beats;
+        (
+            ir::DelayTime::Beats(total_beats),
+            (total_beats * 500.0).min(2000.0),
+        )
     } else {
-        predelay_ms(predelay)
+        let ms = predelay_ms(predelay);
+        (ir::DelayTime::Ms(ms), ms)
     }
 }
 
@@ -115,32 +116,31 @@ pub(crate) fn raum(p: [f32; 15]) -> ir::Reverb {
     .map(|x| x.clamp(0.0, 1.0));
     let frozen = freeze >= 0.5;
     let is_sparse = sparse >= 0.5;
-    let base = BASE
-        .get(kind.round().clamp(0.0, 2.0) as usize)
-        .copied()
-        .unwrap_or(1.0);
-    let pd_ms = effective_predelay_ms(predelay, sync_unit);
+    let mode_idx = kind.round().clamp(0.0, 2.0) as usize;
+    let mode = match mode_idx {
+        1 => ir::RaumMode::Airy,
+        2 => ir::RaumMode::Cosmic,
+        _ => ir::RaumMode::Grounded,
+    };
+    let base = BASE.get(mode_idx).copied().unwrap_or(1.0);
+    let (pd_time, pd_ms) = effective_predelay(predelay, sync_unit);
     let fb = feedback_gain(feedback, pd_ms);
-    let mut seconds = 0.2 * 100f32.powf(decay) * (1.0 + 2.5 * fb);
-    let mut damp = damping;
-    let mut diff = diffusion;
-    let mut room_size = base * 4f32.powf(size - 0.5);
-    let mut mod_ms = 2.0 * modulation;
-    if is_sparse {
-        diff *= 0.35;
-        room_size = (room_size * 1.35).min(4.0);
-    }
-    if frozen {
-        seconds = 1000.0;
-        damp = 0.0;
-        mod_ms *= 0.25;
-    }
+    let seconds = 0.2 * 100f32.powf(decay);
+    let room_size = base * 4f32.powf(size - 0.5);
+    let mod_ms = 2.0 * modulation;
     ir::Reverb {
         seconds,
         size: room_size,
-        network: None,
-        damping: damp,
-        diffusion: diff,
+        network: Some(ir::Network::Raum(ir::Raum {
+            mode,
+            predelay: pd_time,
+            predelay_feedback: fb,
+            low_shelf_hz: low_shelf_hz(low_shelf),
+            freeze: frozen,
+            sparse: is_sparse,
+        })),
+        damping,
+        diffusion,
         predelay_ms: pd_ms,
         high_cut_hz: high_cut_hz(high_cut),
         low_shelf_db: -24.0 * low_shelf,
@@ -207,8 +207,15 @@ pub(crate) fn saved(version: u16, public: &[u8]) -> Option<([f32; 15], f32, Vec<
 }
 
 /// Custom [`ir::EffectModel`] so live `$ENGINE_PAR_RAUM_REVERB` updates the
-/// slot's dry/wet mix using Kontakt's exact [`mix_gains`] law.
-struct RaumModel;
+/// Model ID for Raum inside `RackAt::Sends` (wet-only, `dry = 0.0`).
+pub(crate) const SEND_MODEL_ID: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 65);
+
+/// Stateful [`ir::EffectModel`] for Raum (`0x65`): rebuilds [`ir::Reverb`] and
+/// updates the slot's dry/wet mix using Kontakt's exact [`mix_gains`] law
+/// (or forces wet-only `dry = 0.0` in Send FX slots).
+struct RaumModel {
+    send: bool,
+}
 
 impl ir::EffectModel for RaumModel {
     fn build(&self, params: &[f32]) -> Option<ir::EffectKind> {
@@ -218,6 +225,19 @@ impl ir::EffectModel for RaumModel {
     fn build_effect(&self, params: &[f32], current: &ir::Effect) -> Option<ir::Effect> {
         let arr: [f32; 15] = params.try_into().ok()?;
         let kind = ir::EffectKind::Reverb(raum(arr));
+        if self.send {
+            let scale = if current.output > 1e-6 {
+                current.output
+            } else {
+                1.0
+            };
+            return Some(ir::Effect {
+                kind,
+                bypass: current.bypass,
+                output: scale,
+                dry: 0.0,
+            });
+        }
         let (dry, wet) = mix_gains(arr[13]);
         // Preserve the slot's output-gain scaling factor relative to max(dry, wet).
         let scale = current.output.max(current.dry);
@@ -231,7 +251,14 @@ impl ir::EffectModel for RaumModel {
     }
 }
 
-static EFFECT_MODEL: RaumModel = RaumModel;
+static EFFECT_MODEL: RaumModel = RaumModel { send: false };
+static SEND_EFFECT_MODEL: RaumModel = RaumModel { send: true };
+
+/// Registers and returns the wet-only Send FX model ID for Raum.
+pub(crate) fn send_model_id() -> ir::ModelId {
+    ir::register_model(SEND_MODEL_ID, &SEND_EFFECT_MODEL);
+    SEND_MODEL_ID
+}
 
 /// Single-encoding module descriptor for Raum (`0x65`).
 pub(crate) static MODULE: kontra_kontakt_effects::module::Module =
@@ -368,30 +395,42 @@ mod tests {
             assert!((wet - want_wet).abs() < 1e-5, "wet({m}): {wet}");
         }
 
-        // Feedback: gated off below 0.1 ms, else 0.5 * sqrt(F), and audibly lengthens tail.
+        // Feedback: gated off below 0.1 ms, else 0.5 * sqrt(F), carried as real predelay feedback.
         assert_eq!(feedback_gain(1.0, 0.05), 0.0);
         assert!((feedback_gain(0.25, 80.0) - 0.25).abs() < 1e-6);
         assert!((feedback_gain(1.0, 80.0) - 0.5).abs() < 1e-6);
         let mut p_fb = INIT;
         p_fb[5] = 0.5;
-        let base_s = raum(p_fb).seconds;
         p_fb[10] = 0.8;
-        assert!(raum(p_fb).seconds > base_s * 1.5);
+        let Some(ir::Network::Raum(rc_fb)) = raum(p_fb).network else {
+            panic!("expected Raum network");
+        };
+        assert!((rc_fb.predelay_feedback - 0.5 * 0.8f32.sqrt()).abs() < 1e-5);
 
         // Freeze, sparse, synced predelay, and live mix all act.
         let mut p_freeze = INIT;
         p_freeze[11] = 1.0;
-        let frz = raum(p_freeze);
-        assert!(frz.seconds >= 999.0 && frz.damping == 0.0);
+        let Some(ir::Network::Raum(rc_frz)) = raum(p_freeze).network else {
+            panic!("expected Raum network");
+        };
+        assert!(rc_frz.freeze);
 
         let mut p_sparse = INIT;
         p_sparse[12] = 1.0;
-        assert!(raum(p_sparse).diffusion < raum(INIT).diffusion);
+        let Some(ir::Network::Raum(rc_sp)) = raum(p_sparse).network else {
+            panic!("expected Raum network");
+        };
+        assert!(rc_sp.sparse);
 
         let mut p_sync = INIT;
         p_sync[5] = 0.0;
-        p_sync[14] = 12.0; // 1/8 note = 0.5 beat -> 250 ms at 120 BPM
-        assert!((raum(p_sync).predelay_ms - 250.0).abs() < 1e-3);
+        p_sync[14] = 12.0; // 1/8 note = 0.5 beat -> DelayTime::Beats(0.5)
+        let synced = raum(p_sync);
+        assert!((synced.predelay_ms - 250.0).abs() < 1e-3);
+        let Some(ir::Network::Raum(rc_sync)) = synced.network else {
+            panic!("expected Raum network");
+        };
+        assert_eq!(rc_sync.predelay, ir::DelayTime::Beats(0.5));
 
         // Saved record decode: carries feedback, freeze, sparse, sync, mix with zero lost.
         let mut raw = [0u8; 67];

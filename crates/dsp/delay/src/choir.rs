@@ -1,38 +1,13 @@
 //! [`CHOIR_VOICES`] swept stereo delay lines that feed back into one
-//! another. Per frame: every line's input is the input plus a circulant mix
-//! of the last reads; each voice's tap (its last read plus its input) turns
-//! in the stereo field onto a bus, which a filter shapes; then each line
-//! filters its input, writes it, and reads it back at a delay its sweep
-//! sets: a bent triangle, plus an optional cosine, rounded by a one-pole.
-//! Physical settings in [`ChoirSettings`].
-//!
-//! Every per-voice quantity is a row over the voices, so a frame's voice
-//! loops run straight over `[f32; 7]` fields.
-
+use crate::{fract, sine};
 use kontra_dsp_core::{Biquad, Section, bilinear};
 use moose_dsp::time::coeff;
-
-use crate::{fract, sine};
-
-/// The voices.
 pub const CHOIR_VOICES: usize = 7;
 const V: usize = CHOIR_VOICES;
-/// The longest delay a line holds, s.
 pub const CHOIR_MAX_S: f32 = 0.5;
-/// How long a rest delay glides to a new length.
-/// ponytail: the reference ramps its knobs and re-runs its laws; this
-/// glides what a knob moves (rest delays, sweep depth, bus levels and gain,
-/// and the loop's mix) by one exponential, not the laws.
 const GLIDE_S: f32 = 0.015;
-/// Glides of the loop's mix after which it stands at its setting: 12 time
-/// constants leave 6·10⁻⁶ of the step.
 const SETTLE: f32 = 12.0;
-
 type Row = [f32; V];
-
-/// What glides to its setting: the rest delays and the sweep's depth
-/// (frames), the bus rotation's cosine and sine rows times the levels, and
-/// the gain out.
 #[derive(Debug, Clone, Copy)]
 struct Live {
     rest: Row,
@@ -40,10 +15,7 @@ struct Live {
     turn: [Row; 2],
     gain: f32,
 }
-
 impl Live {
-    /// Returns `true` when every field is bit-identical to `other` and free of `-0.0`
-    /// (so `now + (aim - now) * glide` is guaranteed bit-identical to `now`).
     #[inline]
     fn settled_at(&self, other: &Self) -> bool {
         let eq_f32 =
@@ -56,20 +28,14 @@ impl Live {
             && eq_f32(self.gain, other.gain)
     }
 }
-
-/// Voice `v` of `r`.
 #[inline(always)]
 fn at(r: &Row, v: usize) -> f32 {
     r.get(v).copied().unwrap_or(0.0)
 }
-
-/// `f` per voice.
 #[inline(always)]
 fn row(f: impl FnMut(usize) -> f32) -> Row {
     std::array::from_fn(f)
 }
-
-/// Computes `Live` target from settings and sample rate.
 fn compute_aim(s: &ChoirSettings, rate: f32) -> Live {
     Live {
         rest: s.delay_s.map(|d| d * rate),
@@ -78,82 +44,50 @@ fn compute_aim(s: &ChoirSettings, rate: f32) -> Live {
         gain: s.gain,
     }
 }
-
-/// A choir in physical units, a field per row.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChoirSettings {
-    /// Each line's delay at the sweep's low point, and how far the sweep's
-    /// full travel moves it, s.
     pub delay_s: Row,
     pub swing_s: Row,
-    /// The triangle LFO's rate and offset (cycles); it bends `u ∈ 0..1` to
-    /// `(1 − b)·u + b·u²`.
     pub lfo_hz: Row,
     pub start: Row,
     pub bend: Row,
-    /// A cosine LFO from its low point, adding `depth·(1 + ½·cos)` swings;
-    /// depth 0 for none.
     pub wobble_hz: Row,
     pub wobble: Row,
-    /// The one-pole on the sweep, Hz (infinite for none).
     pub smooth_hz: Row,
-    /// Each line's input filter.
     pub filter: [Section; V],
-    /// Each line's gain on what comes back to it.
     pub loop_gain: Row,
-    /// The circulant's first row: line `i` takes
-    /// `loop_gain[i]·Σₖ scatter[(k − i) mod 7]·read_k`.
     pub scatter: Row,
-    /// The reads' sign, in the loop and on the bus.
     pub sign: f32,
-    /// The input into the lines.
     pub input: f32,
-    /// Each tap's level on the bus and its turn (radians, a rotation).
     pub level: Row,
     pub angle: Row,
-    /// The bus's filter and its gain out.
     pub bus: Section,
     pub gain: f32,
 }
-
-/// See [`ChoirSettings`].
 #[derive(Debug)]
 pub struct Choir {
     s: ChoirSettings,
     rate: f32,
-    /// [`V`] lines of `len` frames (a power of two), line `v` from `v·len`.
     ring: Box<[[f32; 2]]>,
     len: usize,
-    /// Where the next frame goes.
     at: usize,
-    /// `None` until the first frame, which starts at the settings.
     live: Option<Live>,
-    /// Cached target `Live` computed in [`Self::set`].
     aim: Live,
     glide: f32,
-    /// The loop: the circulant times the loop gains and the sign, gliding
-    /// to its setting for `mix_left` more frames.
     mix: [Row; V],
     mix_aim: [Row; V],
     mix_left: u32,
     alpha: Row,
-    /// Both LFOs' steps and phases, cycles.
     step: [[f64; V]; 2],
     cycle: [[f64; V]; 2],
-    /// The rounded sweep, 0..1 (more with the cosine).
     sweep: Row,
-    /// The last reads, per channel.
     read: [Row; 2],
-    /// The line filters, transposed direct form II with `a0 = 1`:
-    /// `b0, b1, b2, a1, a2`, and per channel two states.
     c: [Row; 5],
     z: [[Row; 2]; 2],
     bus: Biquad,
     written: f32,
 }
-
 impl Choir {
-    /// Lines of [`CHOIR_MAX_S`]. Not real-time: allocates.
     #[must_use]
     pub fn new(s: ChoirSettings, rate: u32) -> Self {
         let len = ((CHOIR_MAX_S * rate as f32) as usize + 8).next_power_of_two();
@@ -184,8 +118,6 @@ impl Choir {
         c.set(s);
         c
     }
-
-    /// Changes the settings while it plays; never allocates.
     pub fn set(&mut self, s: ChoirSettings) {
         self.s = s;
         let rate = self.rate as u32;
@@ -193,7 +125,6 @@ impl Choir {
         self.mix_aim = std::array::from_fn(|i| {
             row(|k| s.sign * at(&s.loop_gain, i) * at(&s.scatter, (k + V - i) % V))
         });
-        // Before the first frame it starts at the settings; after, it glides.
         match self.live {
             None => (self.mix, self.mix_left) = (self.mix_aim, 0),
             Some(_) => self.mix_left = (SETTLE * GLIDE_S * self.rate) as u32,
@@ -204,7 +135,6 @@ impl Choir {
         self.step = [s.lfo_hz, s.wobble_hz].map(|r| r.map(|hz| f64::from(hz / self.rate)));
         let filters = s.filter.map(|f| bilinear(f, rate));
         self.c = std::array::from_fn(|k| {
-            // b0, b1, b2 then a1, a2, each over a0.
             let k = if k < 3 { k } else { k + 1 };
             row(|v| {
                 let f = filters.get(v).copied().unwrap_or_default();
@@ -213,22 +143,14 @@ impl Choir {
         });
         self.bus.retune(&Biquad::analog(s.bus, rate));
     }
-
-    /// Each line's length, frames: how long silent input can still echo.
     #[must_use]
     pub fn memory(&self) -> usize {
         self.len
     }
-
-    /// The loudest value the last [`Self::process`] wrote into the lines.
     #[must_use]
     pub fn written(&self) -> f32 {
         self.written
     }
-
-    /// Lets `frames` silent frames pass: the clocks and the write point
-    /// move on, and whatever glides or rounds arrives (it sleeps for at
-    /// least [`Self::memory`] frames).
     pub fn idle(&mut self, frames: usize) {
         self.live = Some(self.aim);
         (self.mix, self.mix_left) = (self.mix_aim, 0);
@@ -240,8 +162,6 @@ impl Choir {
         }
         self.sweep = self.shape();
     }
-
-    /// Each sweep before its rounding, at the clocks' phases.
     #[inline(always)]
     fn shape(&self) -> Row {
         let s = &self.s;
@@ -261,9 +181,6 @@ impl Choir {
             (1.0 - bend) * u + bend * u * u + cos
         })
     }
-
-    /// Replaces `io` with the wet signal using the 8-lane AVX2+FMA kernel
-    /// (`kontra_dsp_core::simd::fx::choir_voices_block`, with portable fallback).
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         let s = self.s;
         let aim = self.aim;

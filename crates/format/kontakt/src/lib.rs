@@ -27,7 +27,8 @@ mod links;
 mod modulation;
 mod multi;
 pub use multi::{
-    Multi, Slot, is_multi, load as multi_load, scripts as multi_scripts, slots as multi,
+    Multi, OutputStrip, Slot, is_multi, load as multi_load, scripts as multi_scripts,
+    slots as multi,
 };
 #[cfg(test)]
 mod fit;
@@ -56,6 +57,7 @@ mod wowflutter;
 
 pub use container::chunks;
 pub use engine_pars::{accepts, engine_pars, held, lfo_units, owner};
+pub use modulation::target_route;
 /// No resource a script loads, or array file it names, is larger (bytes).
 pub use resources::LIMIT as RESOURCE_LIMIT;
 pub use resources::Resources;
@@ -197,12 +199,187 @@ pub fn load_known(path: &Path, known: &[std::path::PathBuf]) -> Result<ir::Instr
     {
         return snapshot::load(path, known);
     }
-    let (chunks, monolith, encrypted) =
-        kontra_format::timing::measure(kontra_format::timing::Stage::Read, || {
-            container::opened(path)
-        })?;
-    kontra_format::timing::measure(kontra_format::timing::Stage::Translate, || {
-        instrument_of(path, &chunks, monolith, encrypted)
+    let opened = kontra_format::timing::measure(kontra_format::timing::Stage::Read, || {
+        container::opened_or_xml(path)
+    })?;
+    kontra_format::timing::measure(kontra_format::timing::Stage::Translate, || match opened {
+        container::OpenedPreset::Chunks(chunks, monolith, encrypted) => {
+            instrument_of(path, &chunks, monolith, encrypted)
+        }
+        container::OpenedPreset::Xml(preset, monolith) => {
+            translate_xml_preset(path, preset, monolith)
+        }
+    })
+}
+
+/// Translates a parsed Kontakt 1–4.1 XML preset (`<K2_Program>` / `<Program>` /
+/// first program of `<K2_Bank>` or `<K2_Multi>`) into [`ir::Instrument`].
+fn translate_xml_preset(
+    path: &Path,
+    preset: ni_file::kontakt::schemas::XmlPreset,
+    monolith: Option<ni_file::file_container::NIFileContainer>,
+) -> Result<ir::Instrument, Error> {
+    let Some(program) = preset.programs.into_iter().next() else {
+        return Err(Error::new(
+            path,
+            "XML preset",
+            "Kontakt XML preset contains no program",
+        ));
+    };
+    let name = if !program.name.is_empty() {
+        program.name
+    } else if !preset.name.is_empty() {
+        preset.name
+    } else {
+        path.file_stem().map_or_else(
+            || "Kontakt XML".into(),
+            |s| s.to_string_lossy().into_owned(),
+        )
+    };
+    let mut resolver =
+        samples::Resolver::new(path, monolith).map_err(|e| Error::new(path, "XML samples", e))?;
+    let mut diagnostics = Vec::new();
+    let mut groups: Vec<ir::Group> = program
+        .groups
+        .into_iter()
+        .map(|g| {
+            let mut group = ir::Group {
+                name: if g.name.is_empty() {
+                    "Group 1".into()
+                } else {
+                    g.name
+                },
+                ..ir::Group::DEFAULT
+            };
+            if let Some(v) = g.volume
+                && v.is_finite()
+                && v > 0.0
+            {
+                group.volume_db = 20.0 * v.log10();
+            }
+            if let Some(p) = g.pan
+                && p.is_finite()
+            {
+                group.pan = p.clamp(-1.0, 1.0);
+            }
+            if let Some(t) = g.tune
+                && t.is_finite()
+            {
+                group.tune = f64::from(t);
+            }
+            group
+        })
+        .collect();
+    if groups.is_empty() {
+        groups.push(ir::Group {
+            name: "Group 1".into(),
+            ..ir::Group::DEFAULT
+        });
+    }
+    let mut samples_out = Vec::new();
+    for (zone_idx, z) in program.zones.into_iter().enumerate() {
+        let group_idx = z.group_index.filter(|&idx| idx < groups.len()).unwrap_or(0);
+        let sample_idx = samples_out.len();
+        let sample = match resolver.resolve(&z.sample_file) {
+            Ok(Some(loc)) => ir::Sample {
+                name: z.sample_file.clone(),
+                file: loc.file,
+                offset: loc.offset,
+                len: loc.size,
+                channels: 2,
+                frames: 0,
+                rate: 44_100,
+                keystream: loc.keystream,
+                raw: None,
+            },
+            Ok(None) => {
+                diagnostics.push(ir::Diagnostic {
+                    impact: ir::Impact::Audible,
+                    feature: "xml_missing_sample".into(),
+                    detail: format!("XML zone sample not found: {}", z.sample_file),
+                });
+                ir::Sample {
+                    name: z.sample_file.clone(),
+                    file: path
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(&z.sample_file),
+                    offset: 0,
+                    len: None,
+                    channels: 2,
+                    frames: 0,
+                    rate: 44_100,
+                    keystream: None,
+                    raw: None,
+                }
+            }
+            Err(err) => {
+                diagnostics.push(ir::Diagnostic {
+                    impact: ir::Impact::Audible,
+                    feature: "xml_sample_error".into(),
+                    detail: format!("XML zone sample error ({}): {err}", z.sample_file),
+                });
+                ir::Sample {
+                    name: z.sample_file.clone(),
+                    file: PathBuf::from(&z.sample_file),
+                    offset: 0,
+                    len: None,
+                    channels: 2,
+                    frames: 0,
+                    rate: 44_100,
+                    keystream: None,
+                    raw: None,
+                }
+            }
+        };
+        samples_out.push(sample);
+        let root = z.root_key.unwrap_or(60).min(127);
+        let low_key = z.low_key.unwrap_or(0).min(127);
+        let high_key = z.high_key.unwrap_or(127).min(127).max(low_key);
+        let low_vel = z.low_vel.unwrap_or(1).clamp(1, 127);
+        let high_vel = z.high_vel.unwrap_or(127).clamp(low_vel, 127);
+        let volume_db = z
+            .volume
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(0.0, |v| 20.0 * v.log10());
+        let pan = z
+            .pan
+            .filter(|p| p.is_finite())
+            .map_or(0.0, |p| p.clamp(-1.0, 1.0));
+        let tune = z.tune.filter(|t| t.is_finite()).map_or(0.0, f64::from);
+        let zone = ir::Zone {
+            id: zone_idx as u32,
+            sample: sample_idx,
+            keys: low_key..=high_key,
+            velocities: low_vel..=high_vel,
+            velocity_fade: (0, 0),
+            key_fade: (0, 0),
+            crossfades: Vec::new(),
+            root,
+            tune,
+            volume_db,
+            pan,
+            start: 0,
+            end: 0,
+            start_mod: 0,
+            loops: Vec::new(),
+            one_shot: false,
+            reverse: false,
+            mix: Vec::new(),
+            slot: 0,
+            envelopes: Vec::new(),
+        };
+        if let Some(g) = groups.get_mut(group_idx) {
+            g.zones.push(zone);
+        }
+    }
+    Ok(ir::Instrument {
+        name,
+        source_path: Some(path.to_path_buf()),
+        samples: samples_out,
+        groups,
+        diagnostics,
+        ..ir::Instrument::DEFAULT
     })
 }
 
@@ -351,5 +528,61 @@ fn emit_scan_file(path: &Path, out: &mut dyn ScanSink) {
             protection,
         }),
         Err(err) => out.issue(path, err.to_string(), err.protection),
+    }
+}
+
+#[cfg(test)]
+mod xml_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_xml_nki_parses_k2_program_groups_and_zones() {
+        let dir = std::env::temp_dir().join(format!("kontra-xml-nki-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Samples")).unwrap();
+        let wav = dir.join("Samples/Pad_C3.wav");
+        std::fs::write(&wav, b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
+
+        let xml_body = br#"<?xml version="1.0" encoding="ISO-8859-1"?>
+<K2_Program name="Legacy K2 Pad">
+  <Groups>
+    <Group name="Strings">
+      <Value name="volume" value="0.5"/>
+      <Value name="pan" value="-0.25"/>
+      <Value name="tune" value="2.0"/>
+    </Group>
+  </Groups>
+  <Zones>
+    <Zone groupIdx="0">
+      <Sample file="Samples/Pad_C3.wav"/>
+      <Value name="rootKey" value="60"/>
+      <Value name="lowKey" value="48"/>
+      <Value name="highKey" value="72"/>
+      <Value name="lowVelocity" value="10"/>
+      <Value name="highVelocity" value="120"/>
+    </Zone>
+  </Zones>
+</K2_Program>"#;
+
+        let nki = dir.join("LegacyPad.nki");
+        std::fs::write(&nki, xml_body).unwrap();
+        let inst = load(&nki).expect("K1-4.1 XML .nki must load instead of hard-rejecting");
+        assert_eq!(inst.name, "Legacy K2 Pad");
+        assert_eq!(inst.groups.len(), 1);
+        assert_eq!(inst.groups[0].name, "Strings");
+        assert!((inst.groups[0].pan + 0.25).abs() < 1e-5);
+        assert!((inst.groups[0].tune - 2.0).abs() < 1e-5);
+        assert_eq!(inst.groups[0].zones.len(), 1);
+        let z = &inst.groups[0].zones[0];
+        assert_eq!(z.root, 60);
+        assert_eq!(z.keys, 48..=72);
+        assert_eq!(z.velocities, 10..=120);
+        assert_eq!(inst.samples.len(), 1);
+        assert_eq!(
+            inst.samples[0].file.canonicalize().unwrap(),
+            wav.canonicalize().unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

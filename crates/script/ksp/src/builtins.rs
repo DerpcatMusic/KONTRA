@@ -120,8 +120,8 @@ builtins! {
         GetUiId "get_ui_id" [V] 0 Int;
         MakePersistent "make_persistent" [V] 0 Void;
         MakeInstrPersistent "make_instr_persistent" [V] 0 Void;
-        WatchVar "watch_var" [V] 0 Void;
-        WatchArrayIdx "watch_array_idx" [A I] 0 Void;
+        Pers "pers" [V] 0 Void;
+        Instpers "instpers" [V] 0 Void;
         NumElements "num_elements" [A] 0 Int;
     }
     actions {
@@ -193,7 +193,7 @@ builtins! {
         SetRpn "set_rpn" [I I] 0 Void;
         SetNrpn "set_nrpn" [I I] 0 Void;
         ResetRlsTrigCounter "reset_rls_trig_counter" [I] 0 Void;
-        WillNeverTerminate "will_never_terminate" [I] 0 Void;
+        WillNeverTerminate "will_never_terminate" [I] 1 Void;
         // KSP manual, `redirect_output()`: `redirect_output(<event-id>,
         // <output-type>, <index>)`. `<index>` is documented as having no effect
         // for `$OUTPUT_TYPE_DEFAULT`, and the manual's own example always
@@ -446,6 +446,7 @@ builtins! {
         PlayedVoicesTotal "$PLAYED_VOICES_TOTAL" [] 0 Int;
         PlayedVoicesInst "$PLAYED_VOICES_INST" [] 0 Int;
         DistanceBarStart "$DISTANCE_BAR_START" [] 0 Int;
+        BarStartPosition "$NI_BAR_START_POSITION" [] 0 Int;
         NumGroups "$NUM_GROUPS" [] 0 Int;
         NumZones "$NUM_ZONES" [] 0 Int;
         NumOutputChannels "$NUM_OUTPUT_CHANNELS" [] 0 Int;
@@ -458,6 +459,13 @@ builtins! {
         TimeHour "$NI_TIME_HOUR" [] 0 Int;
         TimeMinute "$NI_TIME_MINUTE" [] 0 Int;
         TimeSecond "$NI_TIME_SECOND" [] 0 Int;
+        WatchVar "watch_var" [V] 0 Void;
+        WatchArrayIdx "watch_array_idx" [A I] 0 Void;
+        InstPerfviewId "$INST_PERFVIEW_ID" [] 0 Int;
+        AsyncStrValue "$NI_ASYNC_STR_VALUE" [] 0 Text;
+        Db3DatabaseDir "$NI_DB3_DATABASE_DIR" [] 0 Text;
+        RootPanel "$NI_ROOT_PANEL" [] 0 Int;
+        SqlitePath "$NI_SQLITE_PATH" [] 0 Text;
         // System arrays: the index is the argument.
         KeyDown "%KEY_DOWN" [I] 0 Int;
         Cc "%CC" [I] 0 Int;

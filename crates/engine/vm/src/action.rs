@@ -56,6 +56,10 @@ pub mod event {
     pub const MPE_PRESSURE: i32 = 36;
     /// Per-note MPE slide / timbre (`0..=1_000_000`).
     pub const MPE_SLIDE: i32 = 37;
+    /// Redirected output type (`$OUTPUT_TYPE_*`, read-only).
+    pub const OUTPUT_TYPE: i32 = 38;
+    /// Redirected output channel/bus/aux index (read-only).
+    pub const OUTPUT_INDEX: i32 = 39;
     /// `$EVENT_PAR_CUSTOM` with `*_arr`: custom parameters 0..=15.
     pub const CUSTOM: i32 = 28;
     /// Before the note starts: only zones in this slot start; -1 (the
@@ -70,6 +74,14 @@ pub mod event {
     /// at, as `play_note`'s offset (not a KSP parameter: UVI's
     /// `setSampleOffset` after `playNote`).
     pub const START_OFFSET: i32 = 4096;
+}
+
+/// Dedicated control parameter IDs handled directly by the engine runtime.
+pub mod control {
+    /// `$CONTROL_PAR_KEY`: MIDI key (`0..=127`) bound to trigger/activate a UI control.
+    pub const KEY: i32 = 0x0200_0001;
+    /// `$CONTROL_PAR_WAVETABLE`: group index bound to a wavetable UI control.
+    pub const WAVETABLE: i32 = 0x0200_0002;
 }
 
 macro_rules! actions {
@@ -377,6 +389,13 @@ actions! {
         // Diagnostics.
         Message,
         DisableLogging,
+        WatchVar,
+        WatchArrayIdx,
+        InstPerfviewId,
+        AsyncStrValue,
+        Db3DatabaseDir,
+        RootPanel,
+        SqlitePath,
         // Program global storage, shared by every script slot.
         PgsCreateKey,
         PgsKeyExists,
@@ -428,6 +447,7 @@ actions! {
         PlayedVoicesTotal,
         PlayedVoicesInst,
         DistanceBarStart,
+        BarStartPosition,
         NumGroups,
         NumZones,
         NumOutputChannels,

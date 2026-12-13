@@ -143,18 +143,25 @@ pub(super) fn draw(
     files: model::Files,
     tops: &[u32],
     lay: Layout,
+    colors: &model::Colors,
     (width, height, s): (f64, f64, f64),
 ) -> El {
     let px = |v: f64| (v * s).round();
-    let fill = |x: f64, y: f64, w: f64, h: f64, c: u32| {
+    let fill_rgba = |x: f64, y: f64, w: f64, h: f64, c: model::Rgba| {
         place_at(
             block(px(x + w) - px(x), px(y + h) - px(y))
                 .radius(0.)
-                .fill(super::color(model::Rgba::rgb(c))),
+                .fill(super::color(c)),
             px(x) as f32,
             px(y) as f32,
         )
     };
+    let fill = |x: f64, y: f64, w: f64, h: f64, c: u32| fill_rgba(x, y, w, h, model::Rgba::rgb(c));
+    let highlight = colors.on.unwrap_or(model::Rgba::rgb(0xF6_F6F0));
+    let arrow_col = colors.arrow.unwrap_or(model::Rgba::rgb(0xF6_F6F0));
+    let sb_bg = colors.background.unwrap_or(model::Rgba::rgb(0xBF_BEB5));
+    let sb_track = colors.off.unwrap_or(model::Rgba::rgb(0x84_847D));
+    let sb_thumb = colors.bar.unwrap_or(model::Rgba::rgb(0xF3_F2EB));
     let mut parts = Vec::new();
     for (c, col) in cols.iter().enumerate() {
         let x0 = c as f64 * lay.pitch - lay.shift;
@@ -166,7 +173,7 @@ pub(super) fn draw(
             let y = r as f64 * ROW;
             let at = top + r;
             if col.picked == Some(at) {
-                parts.push(fill(x0, y, list, ROW - 1., 0xF6_F6F0));
+                parts.push(fill_rgba(x0, y, list, ROW - 1., highlight));
             }
             parts.push(fill(x0, y + ROW - 1., list, 1., 0xA6_A69E));
             let Some(e) = col.entries.get(at) else {
@@ -187,12 +194,12 @@ pub(super) fn draw(
                 // ▸ at the right, 3 points across.
                 for k in 0..3 {
                     let k = f64::from(k);
-                    parts.push(fill(
+                    parts.push(fill_rgba(
                         x0 + list - 9. + k,
                         y + 5. + k,
                         1.,
                         5. - 2. * k,
-                        0xF6_F6F0,
+                        arrow_col,
                     ));
                 }
             }
@@ -200,15 +207,16 @@ pub(super) fn draw(
         if barred {
             let bx = x0 + list;
             let h = lay.rows as f64 * ROW;
-            parts.push(fill(bx - 1., 0., 1., h, 0xBF_BEB5));
-            parts.push(fill(bx + BAR - 1., 0., 1., h, 0x84_847D));
-            parts.push(fill(bx, h - 1., BAR - 1., 1., 0xBF_BEB5));
+            parts.push(fill_rgba(bx, 0., BAR, h, sb_bg));
+            parts.push(fill_rgba(bx - 1., 0., 1., h, sb_bg));
+            parts.push(fill_rgba(bx + BAR - 1., 0., 1., h, sb_track));
+            parts.push(fill_rgba(bx, h - 1., BAR - 1., 1., sb_bg));
             let t = h * top as f64 / len as f64;
             let th = (h * lay.rows as f64 / len as f64).max(8.);
             parts.push(fill(bx - 1., t, BAR + 1., th, 0x98_9790));
-            parts.push(fill(bx, t + 1., BAR - 1., th - 2., 0xF3_F2EB));
+            parts.push(fill_rgba(bx, t + 1., BAR - 1., th - 2., sb_thumb));
             parts.push(fill(bx + BAR - 1., t, 1., th, 0x69_6963));
-            parts.push(fill(bx, t + th - 1., BAR - 1., 1., 0xBF_BEB5));
+            parts.push(fill_rgba(bx, t + th - 1., BAR - 1., 1., sb_bg));
         } else {
             parts.push(fill(
                 x0 + list - 1.,

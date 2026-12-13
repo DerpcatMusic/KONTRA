@@ -48,11 +48,17 @@ pub fn build_effect_by_type(effect_type: &str) -> Option<(ir::Effect, Option<ir:
     ))
 }
 
-/// The knob index of UVI attribute `name` in model `id`'s saved values.
+/// The knob index of UVI attribute `name` in `model`'s saved values, honoring
+/// family variant discriminators and `model.knobs.len()` bounds.
+#[must_use]
+pub fn attr_index_for(model: &ir::KnobModel, name: &str) -> Option<usize> {
+    program::models::attr_index_for(model, name)
+}
+
+/// The knob index of UVI attribute `name` in single-module `id`'s saved values.
 #[must_use]
 pub fn attr_index(id: ir::ModelId, name: &str) -> Option<usize> {
-    let m = program::models::ALL.iter().find(|m| m.id == id)?;
-    m.attrs.iter().position(|a| a.name == name)
+    program::models::attr_index(id, name)
 }
 
 /// UVI format implementation for [`kontra_format::Registry`].
@@ -210,6 +216,12 @@ fn load_with_read_error<E: From<Error>>(
             &bytes,
             &uvi_file::access::Namespaces::native().program,
         )
+        .or_else(|e| {
+            String::from_utf8(bytes.clone())
+                .ok()
+                .filter(|s| s.trim_start().starts_with('<'))
+                .ok_or(e)
+        })
         .map_err(|e| Error::new(path, "program", format!("{e:#}")))?;
         let disk = bank::DiskLibrary::new(path);
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -255,27 +267,67 @@ fn translate_program<L: program::Library>(
     let doc = uvi_file::parse_program_xml(text)
         .map_err(|e| Error::new(path, "program XML", format!("{e:#}")))?;
     let root = doc.root_element();
-    if let Some(multi_node) = if root.has_tag_name("Multi") {
+    let engine_node = if root.has_tag_name("Engine") {
         Some(root)
     } else {
-        root.children().find(|n| n.has_tag_name("Multi"))
-    } {
-        return multi::translate_multi(path, multi_node, folder, library, swaps, resolve_program);
-    }
-    let root = if root.has_tag_name("Program") {
-        root
-    } else {
-        root.children()
-            .find(|n| n.has_tag_name("Program"))
-            .ok_or_else(|| Error::new(path, "program XML", "no Program or Multi element"))?
+        root.children().find(|n| n.has_tag_name("Engine"))
     };
-    let unfinished =
-        program::unfinished(root, folder, library).map_err(|e| Error::new(path, "program", e))?;
+    let search_root = engine_node.unwrap_or(root);
+    let mut inst = if let Some(multi_node) = if search_root.has_tag_name("Multi") {
+        Some(search_root)
+    } else {
+        search_root
+            .children()
+            .find(|n| n.has_tag_name("Multi"))
+            .or_else(|| root.children().find(|n| n.has_tag_name("Multi")))
+    } {
+        multi::translate_multi(path, multi_node, folder, library, swaps, resolve_program)?
+    } else {
+        let prog = if search_root.has_tag_name("Program") {
+            search_root
+        } else {
+            search_root
+                .children()
+                .find(|n| n.has_tag_name("Program"))
+                .or_else(|| root.children().find(|n| n.has_tag_name("Program")))
+                .ok_or_else(|| Error::new(path, "program XML", "no Program or Multi element"))?
+        };
+        let unfinished = program::unfinished(prog, folder, library)
+            .map_err(|e| Error::new(path, "program", e))?;
+        ir::Instrument {
+            source_path: std::path::absolute(path).ok(),
+            ..unfinished.finish(swaps)
+        }
+    };
+    if let Some(eng) = engine_node {
+        apply_engine_attrs(eng, &mut inst);
+    }
     drop(doc);
-    Ok(ir::Instrument {
-        source_path: std::path::absolute(path).ok(),
-        ..unfinished.finish(swaps)
-    })
+    Ok(inst)
+}
+
+/// Applies root `<Engine>` settings (`GlobalTune`, `Bypass`, `Tempo`, meter,
+/// transport flags) onto a translated instrument.
+fn apply_engine_attrs(eng: roxmltree::Node<'_, '_>, inst: &mut ir::Instrument) {
+    let parse_f64 = |attr: &str| {
+        eng.attribute(attr)
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+    };
+    if let Some(tune_hz) = parse_f64("GlobalTune")
+        && tune_hz > 0.0
+        && (tune_hz - 440.0).abs() > 1e-4
+    {
+        let shift_st = 12.0 * (tune_hz / 440.0).log2();
+        for g in &mut inst.groups {
+            for z in &mut g.zones {
+                z.tune += shift_st;
+            }
+        }
+    }
+    if eng.attribute("Bypass").is_some_and(|v| v.trim() == "1") {
+        inst.output.volume_db = f32::NEG_INFINITY;
+    }
 }
 
 enum ResourceBacking {
@@ -341,19 +393,39 @@ pub fn cover(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// Splits a virtual bank-member path into `(bank_path, member)`.
+/// Handles both native separators and Windows `\\?\` verbatim paths with mixed
+/// slashes so bank-member paths resolve reliably across all platforms.
 fn split(path: &Path) -> Option<(PathBuf, String)> {
     if is_standalone_uvi(path) && path.is_file() {
         return None;
     }
-    let bank = path
+    if let Some(bank) = path
         .ancestors()
-        .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ufs")) && !p.is_dir())?;
-    let member = path
-        .strip_prefix(bank)
-        .ok()?
-        .to_string_lossy()
-        .replace('\\', "/");
-    Some((bank.to_path_buf(), member))
+        .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ufs")) && !p.is_dir())
+    {
+        let member = path
+            .strip_prefix(bank)
+            .ok()?
+            .to_string_lossy()
+            .replace('\\', "/");
+        return Some((bank.to_path_buf(), member));
+    }
+    let raw = path.to_str()?;
+    let lower = raw.to_ascii_lowercase();
+    let mut search = 0;
+    while let Some(rel) = lower.get(search..)?.find(".ufs") {
+        let end = search + rel + 4;
+        let tail = raw.get(end..).unwrap_or_default();
+        if tail.is_empty() || tail.starts_with(['/', '\\']) {
+            let bank = Path::new(raw.get(..end)?);
+            if !bank.is_dir() {
+                let member = tail.trim_start_matches(['/', '\\']).replace('\\', "/");
+                return Some((bank.to_path_buf(), member));
+            }
+        }
+        search = end;
+    }
+    None
 }
 
 impl Format for Uvi {
@@ -378,7 +450,7 @@ impl Format for Uvi {
                 return Confidence::Exact;
             }
             let trimmed = head_text(head).trim_start();
-            return if ["<?xml", "<UVI4", "<Program", "<Multi"]
+            return if ["<?xml", "<UVI4", "<Engine", "<Program", "<Multi"]
                 .iter()
                 .any(|p| trimmed.starts_with(p))
             {
@@ -459,9 +531,13 @@ fn scan_file(path: &Path, out: &mut dyn ScanSink) {
             Ok((list, protection)) => {
                 for member in list {
                     let name = stem(Path::new(&member));
+                    let joined = member
+                        .split(['/', '\\'])
+                        .filter(|s| !s.is_empty())
+                        .fold(path.to_path_buf(), |acc, seg| acc.join(seg));
                     out.entry(ScanEntry {
                         format: FormatId::Uvi,
-                        path: path.join(member),
+                        path: joined,
                         name,
                         protection: protection.clone(),
                     });
@@ -938,6 +1014,83 @@ mod tests {
         assert_eq!((page.controls[1].min, page.controls[1].max), (-1.0, 1.0));
         assert!(page.controls[1].rect[0] > 0.0 && page.controls[1].rect[2] > 0.0);
         assert_eq!(page.controls[2].style, MacroStyle::Label);
+    }
+
+    #[test]
+    fn parse_macro_page_resolves_infopage_nested_containers_layer_macros_and_deduplicates() {
+        let xml = r##"<UVI4>
+            <Program Name="Synth">
+                <ControlSignalSources>
+                    <ConstantModulation Name="Macro 1" DisplayName="Cutoff" Public="1" Value="0.6" Unit="Hertz"/>
+                    <ConstantModulation Name="Internal" DisplayName="Unexposed" Public="0" Value="0.2" X="10" Y="10"/>
+                </ControlSignalSources>
+                <Modulators>
+                    <ConstantModulation Name="Macro 2" DisplayName="Reso" Public="1" Value="0.3"/>
+                </Modulators>
+                <Layers>
+                    <Layer Name="Layer 1">
+                        <ControlSignalSources>
+                            <ConstantModulation Name="LayerTone" DisplayName="Tone" Public="1" Value="0.8"/>
+                        </ControlSignalSources>
+                    </Layer>
+                </Layers>
+                <InfoPage Width="640" Height="400">
+                    <Group X="20" Y="30">
+                        <Panel X="10" Y="5">
+                            <Knob Name="CutoffKnob" Connection="Macro 1" X="12" Y="14" Width="64" Height="64"
+                                CustomImage="$/Art/knob_strip.png" NumFrames="32" RectanglePlacement="768"/>
+                        </Panel>
+                        <Tab X="100" Y="0">
+                            <Slider Name="LayerSlider" Target="LayerTone" X="8" Y="10" Width="28" Height="100"/>
+                        </Tab>
+                    </Group>
+                </InfoPage>
+            </Program>
+        </UVI4>"##;
+
+        let page = parse_macro_page(xml).expect("macro page");
+        // Non-Public "Internal" macro must NOT be exposed on scriptless program.
+        assert!(
+            !page.controls.iter().any(|c| c.name == "Internal"),
+            "non-Public macro on scriptless program must not be exposed"
+        );
+        // "Macro 1" is bound by InfoPage CutoffKnob, so auto-grid Macro 1 must be deduplicated.
+        assert_eq!(
+            page.controls.iter().filter(|c| c.index == 0).count(),
+            1,
+            "Macro 1 must not be duplicated between ConstantModulation and InfoPage"
+        );
+        // "Macro 2" lives in <Modulators> after 2 elements in <ControlSignalSources>, so slot_idx = 2 (NOT reset to 0).
+        let macro2 = page
+            .controls
+            .iter()
+            .find(|c| c.name == "Macro 2")
+            .expect("Macro 2");
+        assert_eq!(
+            macro2.index, 2,
+            "slot_idx must not reset across ControlSignalSources/Modulators"
+        );
+
+        // Nested InfoPage CutoffKnob gets live macro ID 0, accumulated offsets, frames=32, placement=768.
+        let cutoff = page
+            .controls
+            .iter()
+            .find(|c| c.name == "CutoffKnob")
+            .expect("nested CutoffKnob");
+        assert_eq!(cutoff.index, 0);
+        assert_eq!(cutoff.rect, [42.0, 49.0, 64.0, 64.0]);
+        assert_eq!(cutoff.frames, 32);
+        assert_eq!(cutoff.placement, Some(768));
+        assert!(
+            (cutoff.value - 0.6).abs() < 1e-6,
+            "inherits value from Macro 1"
+        );
+
+        // Nested Tab LayerSlider resolves layer 0 slot 0 -> macro ID 128*(1+0)+0 = 128, deduplicated!
+        let layer_ctrl: Vec<_> = page.controls.iter().filter(|c| c.index == 128).collect();
+        assert_eq!(layer_ctrl.len(), 1, "layer macro must be deduplicated");
+        assert_eq!(layer_ctrl[0].name, "LayerSlider");
+        assert_eq!(layer_ctrl[0].rect, [128.0, 40.0, 28.0, 100.0]);
     }
 
     #[test]

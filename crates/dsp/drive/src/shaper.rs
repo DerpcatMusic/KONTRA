@@ -1,92 +1,44 @@
 //! The waveshaper: base-rate filters (an optional one-pole low-pass and
-//! [`Stage::In`] sections), then at twice the rate [`Stage::Pre`] sections,
-//! a memoryless curve and [`Stage::Post`] sections, then base-rate filters
-//! again (an optional one-pole low-pass, a second-order Butterworth
-//! high-pass, [`Stage::Out`] sections). The curves are ported from v2
-//! sampler-core dsp/color/{shaping,distortion}.rs and checked against v1's
-//! measured transfer vectors (tests/drive.rs), except Tube, which is
-//! reference measured tube curves (`tube.rs`); the format translators
-//! carry their provenance and knob laws.
-//!
-//! Twice the rate because it is audible and cheap: a full-scale 1.76 kHz
-//! tone through `Tube(1.0)` at 48 kHz aliases at −30 dB under its
-//! harmonics, and at −42 dB at 2x (`Soft(1.0)`: −34 and −60 dB), for one
-//! halfband pair of 8 allpasses each way.
-//!
-//! The shaper is two parts so a voice rack can hold it: the oversampled
-//! [`Core`] lives in the rack's unit enum, the base-rate [`Outer`] beside it.
-
-use std::borrow::Cow;
-
 use kontra_dsp_core::simd::drive::Halfband2x;
 use kontra_dsp_core::{Biquad, Biquad32, Section, Sections, Stage};
-
-/// A transfer curve and its amount.
+use std::borrow::Cow;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Curve {
-    /// −1..=1: above 0 a soft clip `2|x| − x²` blended in (fully at 0.25,
-    /// with gain up to 4 beyond); below 0 a cubic expansion `(x² + q)x/(1 + q)`.
     Soft(f32),
-    /// 0..=1: a power law on small signals (|x| < 0.25) that thins the
-    /// negative half and thickens the positive one.
     Power(f32),
-    /// The drive `d`: `sin(d·x)`.
     Sine(f32),
-    /// The drive `d`: `asin(sin(d·x))`, a triangle fold.
     Fold(f32),
-    /// The drive `d`: `tanh(d·x)`.
     Tanh(f32),
-    /// The drive `d`: `atan(d·x)`.
     Atan(f32),
-    /// The drive `d`: `x / √(1 + (d·x)²)`, unity gain on small signals and
-    /// a ceiling of `1/d`.
     Saturate(f32),
-    /// An odd curve from `points` spread evenly over 0..=1, read at `d·|x|`
-    /// (held at the last point beyond 1) with linear interpolation, scaled
-    /// by `1 / (d·slope at 0)` so small signals pass at unity.
     Table {
         drive: f32,
         points: Cow<'static, [f32]>,
     },
-    /// Two measured odd curves, `rows` the lower then the upper (half its
-    /// points each), each spread evenly over inputs 0..=1 (held beyond), `t`
-    /// of the way from lower to upper, read at `d·|x|` and scaled back by `1/d`.
     Blend {
         drive: f32,
         rows: Cow<'static, [f32]>,
         t: f32,
     },
-    /// Two asymmetric bipolar curves, `rows` the lower then the upper (half its
-    /// points each), each spread evenly over inputs −1..=1 (held beyond),
-    /// blended linearly by `t` in 0..=1.
-    AsymBlend { rows: Cow<'static, [f32]>, t: f32 },
+    AsymBlend {
+        rows: Cow<'static, [f32]>,
+        t: f32,
+    },
 }
-
 impl Curve {
-    /// `x` through the curve (at the base rate, no filters).
     #[must_use]
     pub fn transfer(self, x: f32) -> f32 {
         Prepared::new(self).apply(x)
     }
 }
-
-/// The filters around the curve.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tone {
-    /// A one-pole low-pass before the curve, pole `e^(−2π·hz/rate)`.
     pub pre_lowpass_hz: Option<f32>,
-    /// A one-pole low-pass (bilinear, zero at Nyquist), its corner in Hz.
     pub lowpass_hz: Option<f32>,
-    /// A second-order Butterworth high-pass, its corner in Hz.
     pub highpass_hz: Option<f32>,
-    /// Linear sections at their stages; past a stage's room
-    /// ([`Outer`]: 2 in, 3 out; [`Core`]: 6 oversampled) the rest are left
-    /// out.
     pub sections: Sections,
 }
-
 impl Tone {
-    /// No filters.
     pub const NONE: Self = Self {
         pre_lowpass_hz: None,
         lowpass_hz: None,
@@ -94,8 +46,6 @@ impl Tone {
         sections: Sections::NONE,
     };
 }
-
-/// A curve with its constants worked out once per change.
 #[derive(Clone, Debug, PartialEq)]
 enum Prepared {
     Identity,
@@ -122,21 +72,17 @@ enum Prepared {
     Atan(f32),
     Saturate(f32),
     Table {
-        /// The drive times the spans between points.
         scale: f32,
         makeup: f32,
         points: Cow<'static, [f32]>,
     },
     Blend {
-        /// The drive times the spans between points.
         scale: f32,
         inverse: f32,
         rows: Cow<'static, [f32]>,
         t: f32,
     },
 }
-
-/// `points` (evenly over 0..=1) at `at` spans in, held at the last.
 #[inline(always)]
 fn read(points: &[f32], at: f32) -> f32 {
     let at = at.min(points.len().saturating_sub(1) as f32);
@@ -145,7 +91,6 @@ fn read(points: &[f32], at: f32) -> f32 {
     let b = points.get(i + 1).copied().unwrap_or(a);
     (b - a) * (at - i as f32) + a
 }
-
 impl Prepared {
     fn new(curve: Curve) -> Self {
         match curve {
@@ -204,7 +149,6 @@ impl Prepared {
             }
         }
     }
-
     #[inline(always)]
     fn apply(&self, x: f32) -> f32 {
         match self {
@@ -280,21 +224,12 @@ impl Prepared {
         }
     }
 }
-
-/// Base-rate sections before the core.
 const IN: usize = 2;
-/// Base-rate sections after the core.
 const OUT: usize = 3;
-/// Oversampled sections around the curve.
 const INNER: usize = 6;
-
-/// A section that passes its input.
 fn identity() -> Biquad {
     Biquad::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
 }
-
-/// `items` into `room`'s slots in order, and how many went in; the rest are
-/// left out.
 fn fill<T>(room: &mut [T], items: impl Iterator<Item = T>) -> u8 {
     let mut n = 0;
     for (slot, item) in room.iter_mut().zip(items) {
@@ -303,17 +238,13 @@ fn fill<T>(room: &mut [T], items: impl Iterator<Item = T>) -> u8 {
     }
     n
 }
-
-/// The shaper's base-rate filters, before and after its [`Core`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outer {
     before: [Biquad; IN],
     after: [Biquad; OUT],
     counts: [u8; 2],
 }
-
 impl Outer {
-    /// No filters.
     #[must_use]
     pub fn empty() -> Self {
         Self {
@@ -322,7 +253,6 @@ impl Outer {
             counts: [0; 2],
         }
     }
-
     fn new(tone: Tone, rate: u32) -> Self {
         let r = f64::from(rate.max(1));
         let warp = |hz: f32| (std::f64::consts::PI * f64::from(hz).clamp(1.0, 0.49 * r) / r).tan();
@@ -332,12 +262,10 @@ impl Outer {
                 .filter(move |(s, _)| *s == stage)
                 .map(move |(_, s)| Biquad::analog(s, rate))
         };
-        // A one-pole without a zero at Nyquist: pole `e^(−2π·hz/rate)`.
         let pre = tone.pre_lowpass_hz.filter(|hz| !hz.is_nan()).map(|hz| {
             let pole = (-std::f64::consts::TAU * f64::from(hz.max(0.0)) / r).exp();
             Biquad::new([1.0 - pole, 0.0, 0.0, 1.0, -pole, 0.0])
         });
-        // One pole, bilinear (a zero at Nyquist).
         let lowpass = tone.lowpass_hz.filter(|hz| !hz.is_nan()).map(|hz| {
             let g = warp(hz);
             let pole = (1.0 - g) / (1.0 + g);
@@ -368,22 +296,16 @@ impl Outer {
         ];
         o
     }
-
-    /// The filters before the core, on `io`.
     pub fn before(&mut self, io: &mut [[f32; 2]]) {
         for f in self.before.iter_mut().take(usize::from(self.counts[0])) {
             f.process(io);
         }
     }
-
-    /// The filters after the core, on `io`.
     pub fn after(&mut self, io: &mut [[f32; 2]]) {
         for f in self.after.iter_mut().take(usize::from(self.counts[1])) {
             f.process(io);
         }
     }
-
-    /// Takes `new`'s filters; a slot in use in both keeps its state.
     pub fn retune(&mut self, new: &Self) {
         let [b, a] = self.counts;
         for (n, (o, f)) in self.before.iter_mut().zip(&new.before).enumerate() {
@@ -402,18 +324,15 @@ impl Outer {
         }
         self.counts = new.counts;
     }
-
     pub fn reset(&mut self) {
         for f in self.before.iter_mut().chain(&mut self.after) {
             f.reset();
         }
     }
-
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.counts == [0, 0]
     }
-
     #[must_use]
     pub fn is_silent(&self) -> bool {
         self.before
@@ -427,22 +346,13 @@ impl Outer {
                 .all(Biquad::is_silent)
     }
 }
-
-/// The shaper's oversampled part: sections, the curve, sections.
-///
-/// ponytail: the sections run one after another, a frame at a time (a
-/// Tape Saturator's eleven cost 35 µs per 512-frame block at 48 kHz over
-/// the bare shaper's 10); pairing sections across SIMD lanes is the upgrade
-/// if per-voice shapers show in a profile.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Core {
     curve: Prepared,
     halfband: Halfband2x,
     inner: [Biquad32; INNER],
-    /// Sections before the curve, then after it.
     counts: [u8; 2],
 }
-
 impl Core {
     fn new(curve: Curve, tone: Tone, rate: u32) -> Self {
         let twice = rate.max(1).saturating_mul(2);
@@ -463,10 +373,6 @@ impl Core {
             counts: [pre, post],
         }
     }
-
-    /// Returns a compact homogeneous batch tag when this `Core` has no inner
-    /// oversampled sections and uses a SIMD-batched curve (`1`=Identity,
-    /// `2`=Clip, `3`=Tanh; `0`=ineligible).
     #[must_use]
     #[inline]
     pub fn simd_batch_tag(&self) -> u8 {
@@ -480,8 +386,6 @@ impl Core {
             _ => 0,
         }
     }
-
-    /// Processes 4 homogeneous `Core` instances in lockstep using AVX2+FMA SoA.
     #[inline]
     pub fn process_batch_4(mut cores: [&mut Self; 4], mut io: [&mut [[f32; 2]]; 4]) {
         let tag = cores[0].simd_batch_tag();
@@ -545,9 +449,6 @@ impl Core {
             }
         }
     }
-
-    /// Processes 8 homogeneous `Core` instances in lockstep using AVX-512 SoA
-    /// when available (else 2x 4-voice AVX2).
     #[inline]
     pub fn process_batch_8(mut cores: [&mut Self; 8], mut io: [&mut [[f32; 2]]; 8]) {
         let tag = cores[0].simd_batch_tag();
@@ -623,8 +524,6 @@ impl Core {
             }
         }
     }
-
-    /// Shapes `io` in place.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         if io.is_empty() {
             return;
@@ -752,9 +651,6 @@ impl Core {
             s.settle();
         }
     }
-
-    /// Takes `new`'s curve and sections; a slot in use in both keeps its
-    /// state, and the halfband carries on.
     pub fn retune(&mut self, new: &Self) {
         let used = usize::from(self.counts[0] + self.counts[1]);
         for (n, (o, f)) in self.inner.iter_mut().zip(&new.inner).enumerate() {
@@ -763,19 +659,15 @@ impl Core {
         self.counts = new.counts;
         self.curve.clone_from(&new.curve);
     }
-
-    /// Moves the curve's amount; filter states carry on.
     pub fn set_curve(&mut self, curve: Curve) {
         self.curve = Prepared::new(curve);
     }
-
     pub fn reset(&mut self) {
         self.halfband.reset();
         for s in &mut self.inner {
             s.reset();
         }
     }
-
     #[must_use]
     pub fn is_silent(&self) -> bool {
         let used = usize::from(self.counts[0] + self.counts[1]);
@@ -784,17 +676,12 @@ impl Core {
             && self.curve.apply(0.0) == 0.0
     }
 }
-
-/// A stereo waveshaper with its oversampling and filter state.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shaper {
     pub outer: Outer,
     pub core: Core,
 }
-
 impl Shaper {
-    /// A shaper at `rate`; each corner is held within 1 Hz..=0.49 of the
-    /// rate it runs at, and a NaN corner leaves its filter out.
     #[must_use]
     pub fn new(curve: Curve, tone: Tone, rate: u32) -> Self {
         Self {
@@ -802,22 +689,14 @@ impl Shaper {
             core: Core::new(curve, tone, rate),
         }
     }
-
-    /// Moves the curve and every filter to `curve` and `tone`; the halfband
-    /// and filter states carry on (a filter that appears starts from rest).
-    /// Never allocates.
     pub fn retune(&mut self, curve: Curve, tone: Tone, rate: u32) {
         let new = Self::new(curve, tone, rate);
         self.outer.retune(&new.outer);
         self.core.retune(&new.core);
     }
-
-    /// Moves the curve's amount; filter states carry on.
     pub fn set_curve(&mut self, curve: Curve) {
         self.core.set_curve(curve);
     }
-
-    /// Shapes `io` (frames of `[left, right]`) in place.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         if io.is_empty() {
             return;
@@ -832,8 +711,6 @@ impl Shaper {
         self.core.process(io);
         self.outer.after(io);
     }
-
-    /// Clears the halfband and filter state; the curve and tone stay.
     pub fn reset(&mut self) {
         self.outer.reset();
         self.core.reset();

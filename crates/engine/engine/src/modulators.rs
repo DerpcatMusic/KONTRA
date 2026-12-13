@@ -11,7 +11,7 @@ use crate::{Engine, MAX_SPAN, mod_bits};
 
 pub(crate) use kontra_plan::modulation::{
     Age, CHAOS_START, Chaos, EnvScale, GroupSpanCache, Memo, MemoKind, chaos_step, lfo,
-    smoothed_shared, stretched,
+    smoothed_shared,
 };
 
 #[derive(Default)]
@@ -20,6 +20,7 @@ pub(crate) struct Timed {
     pub(crate) lfo_phase: Box<[f32]>,
     pub(crate) chaos: Box<[Chaos]>,
     pub(crate) stretch: Box<[EnvScale]>,
+    pub(crate) follower_vals: Box<[f32]>,
 }
 
 impl Timed {
@@ -29,6 +30,7 @@ impl Timed {
             lfo_phase: &self.lfo_phase,
             chaos: &self.chaos,
             stretch: &self.stretch,
+            followers: &self.follower_vals,
             ..timing
         }
     }
@@ -44,6 +46,7 @@ impl Engine {
             lfo_phase: std::mem::take(&mut s.lfo_phase),
             chaos: std::mem::take(&mut s.chaos),
             stretch: std::mem::take(&mut s.stretch),
+            follower_vals: std::mem::take(&mut s.follower_vals),
         }
     }
 
@@ -64,6 +67,7 @@ impl Engine {
             lfo_phase: &slot.lfo_phase,
             chaos: &slot.chaos,
             stretch: &slot.stretch,
+            followers: &slot.follower_vals,
             ..self.slot_timing(slot)
         }
     }
@@ -246,6 +250,9 @@ impl Engine {
             let read = do_read
                 .then(|| self.voice_read_cached(zone, &n, age, cached))
                 .flatten();
+            let source_deltas = ((target_bits & mod_bits::SOURCE_PARAM) != 0)
+                .then(|| self.source_mod_deltas(zone, &n, age))
+                .flatten();
             if do_rack {
                 self.retune_rack_cached(i, zone, &n, age, cached, true);
             }
@@ -256,6 +263,8 @@ impl Engine {
             if let Some(trace) = &self.trace {
                 trace.routes.end();
             }
+            let rate_now = self.rate;
+            let tempo_now = f64::from(self.tempo);
             if let Some(slot) = self.voices.get_mut(i) {
                 if let Some((gain, lag, pan, to)) = gain_update {
                     slot.voice.set_gain(gain);
@@ -268,11 +277,55 @@ impl Engine {
                 if let Some(read) = read {
                     slot.voice.set_read(read);
                 }
+                let no_machine = slot
+                    .note
+                    .is_some_and(|nr| self.extras.is_no_machine_event(nr.event_id()));
+                if !no_machine
+                    && let Some(mut deltas) = source_deltas
+                    && let Some(g) = self.groups.get(zone.group as usize)
+                {
+                    let unit = self
+                        .extras
+                        .group_speed_unit
+                        .get(zone.group as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    kontra_behaviour::source_mode::apply_speed_unit(
+                        &mut deltas,
+                        unit,
+                        tempo_now,
+                        zone.region.end.saturating_sub(zone.region.start),
+                        rate_now,
+                    );
+                    kontra_behaviour::source_mode::attach_group_mode_with_mods(
+                        &mut slot.voice,
+                        rate_now,
+                        zone.region.start,
+                        zone.region.end,
+                        &g.held,
+                        None,
+                        tempo_now,
+                        true,
+                        zone.region.reverse,
+                        deltas,
+                    );
+                }
                 if do_warp {
                     self.warp_scratch = std::mem::replace(&mut timed.warp, next);
                 }
-                (slot.warp, slot.lfo_phase, slot.chaos, slot.stretch) =
-                    (timed.warp, timed.lfo_phase, timed.chaos, timed.stretch);
+                (
+                    slot.warp,
+                    slot.lfo_phase,
+                    slot.chaos,
+                    slot.stretch,
+                    slot.follower_vals,
+                ) = (
+                    timed.warp,
+                    timed.lfo_phase,
+                    timed.chaos,
+                    timed.stretch,
+                    timed.follower_vals,
+                );
                 if let Some((step, bend)) = step_update {
                     let mut at = 0.0;
                     for (b, (st, tau_ms)) in slot.bend.iter_mut().zip(bend.lagging) {
@@ -285,7 +338,7 @@ impl Engine {
                         slot.voice.set_step(target);
                         self.set_pitch(i, step, bend.instant + at);
                     } else {
-                        slot.voice.ramp_step_to(target, 32);
+                        slot.voice.ramp_step_to(target, crate::MAX_SPAN as u32);
                     }
                 }
             }
@@ -306,6 +359,12 @@ impl Engine {
         let mod_idx = self.group_mod_index(group_idx, g);
         let onset = Age::at_start(age.start_frame);
         for (n, (w, lfo)) in out.iter_mut().zip(&g.lfos).enumerate() {
+            let Some(_active) = u8::try_from(n).ok().and_then(|idx| {
+                self.evaluation
+                    .enter(crate::voice_gain::Dependency::LfoMotion, idx)
+            }) else {
+                continue;
+            };
             let (mut hz, mut range, mut places) = (0.0, None, 0.0f32);
             let mut rated = [kontra_plan::modulation::hz(lfo, self.tempo); 2];
             let mut step_mod = |m: &ir::Mod| {
@@ -321,9 +380,7 @@ impl Engine {
                         places +=
                             self.source(zone, r.source, note, age).unwrap_or(0.0) * r.depth * 29.0;
                     }
-                    (ir::LfoParam::Rate, ir::RouteLaw::Range([lo, hi]))
-                        if !matches!(r.source, ir::Source::Lfo(_)) =>
-                    {
+                    (ir::LfoParam::Rate, ir::RouteLaw::Range([lo, hi])) => {
                         let fixed = r.source.fixed_for_note();
                         for (live, (rv, at)) in [false, true]
                             .into_iter()
@@ -368,9 +425,16 @@ impl Engine {
                     step_mod(m);
                 }
             }
-            *w = (*w + (rated[1] - rated[0]) * span).rem_euclid(1.0);
+            let wrap = |v: f32| {
+                if lfo.clock.is_oneshot() {
+                    v.clamp(-1.0, 1.0)
+                } else {
+                    v.rem_euclid(1.0)
+                }
+            };
+            *w = wrap(*w + (rated[1] - rated[0]) * span);
             if let (Some([lo, hi]), ir::Rate::Hz(f)) = (range, lfo.rate) {
-                *w = (*w + ((f + hz).clamp(lo, hi) - f) * span).rem_euclid(1.0);
+                *w = wrap(*w + ((f + hz).clamp(lo, hi) - f) * span);
             }
             if places != 0.0
                 && let ir::Rate::Beats(b) = lfo.rate
@@ -381,7 +445,7 @@ impl Engine {
                 };
                 let extra = kontra_plan::modulation::hz(&moved, self.tempo)
                     - kontra_plan::modulation::hz(lfo, self.tempo);
-                *w = (*w + extra * span).rem_euclid(1.0);
+                *w = wrap(*w + extra * span);
             }
         }
     }
@@ -831,6 +895,7 @@ mod tests {
             lfo_phase: &[],
             chaos: &[],
             stretch: &[],
+            followers: &[],
         };
         let end_age = Age {
             held: age.held + span,

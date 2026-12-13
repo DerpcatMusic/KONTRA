@@ -528,6 +528,9 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
     if declares("NO_SYS_SCRIPT_PEDAL") {
         plan.sustain_pedal = kontra_engine::SustainPedal::ToScripts;
     }
+    if declares("NO_SYS_SCRIPT_GROUP_START") {
+        plan.group_start = kontra_engine::GroupStart::Scripted;
+    }
     let mut lua_slot_samples = HashMap::new();
     if !lua_runtimes.is_empty() {
         for (g, group) in instrument.groups.iter().enumerate() {
@@ -646,8 +649,8 @@ mod tests {
             player: false,
             midi_channel: None,
         };
-        let set = "on init\nSET_CONDITION(NO_SYS_SCRIPT_PEDAL)\nSET_CONDITION(NO_SYS_SCRIPT_RLS_TRIG)\nend on";
-        let reset = "on init\nRESET_CONDITION(NO_SYS_SCRIPT_PEDAL)\nend on";
+        let set = "on init\nSET_CONDITION(NO_SYS_SCRIPT_PEDAL)\nSET_CONDITION(NO_SYS_SCRIPT_RLS_TRIG)\nSET_CONDITION(NO_SYS_SCRIPT_GROUP_START)\nend on";
+        let reset = "on init\nRESET_CONDITION(NO_SYS_SCRIPT_PEDAL)\nRESET_CONDITION(NO_SYS_SCRIPT_GROUP_START)\nend on";
         let plan = |scripts| {
             let mut store = kontra_stream::Store::new(kontra_stream::StoreConfig::DEFAULT).unwrap();
             let instrument = super::ir::Instrument {
@@ -659,9 +662,11 @@ mod tests {
         let first = plan(vec![ksp(0, set), ksp(1, "on init\nend on")]);
         assert_eq!(first.sustain_pedal, SustainPedal::ToScripts);
         assert_eq!(first.release_zones, ReleaseZones::WithNote);
+        assert_eq!(first.group_start, kontra_engine::GroupStart::Scripted);
         let undone = plan(vec![ksp(0, set), ksp(1, reset)]);
         assert_eq!(undone.sustain_pedal, SustainPedal::Holds);
         assert_eq!(undone.release_zones, ReleaseZones::WithNote);
+        assert_eq!(undone.group_start, kontra_engine::GroupStart::System);
         // A folded multi player (its own container folder) keeps its
         // conditions: the synth after it holds the pedal as before.
         let mut player = ksp(0, set);
@@ -669,6 +674,7 @@ mod tests {
         let folded = plan(vec![player, ksp(1, "on init\nend on")]);
         assert_eq!(folded.sustain_pedal, SustainPedal::Holds);
         assert_eq!(folded.release_zones, ReleaseZones::AtRelease);
+        assert_eq!(folded.group_start, kontra_engine::GroupStart::System);
     }
 
     /// A second read of an unchanged file translates nothing; an edit to it
@@ -716,10 +722,13 @@ mod tests {
     /// (`loadedLayer`): a project's state, not the program's, picks the
     /// samples the load pass puts on the oscillators.
     #[test]
+    #[ignore = "requires local UVI Augmented Orchestra fixture via KONTRA_AUGMENTED_ORCHESTRA_UVIP"]
     fn a_projects_saved_state_picks_the_samples_a_program_loads() {
-        let path = Path::new(
-            "/data/main/Libraries/UVI/UVI - Augmented Orchestra v1.1.2-R2R/Augmented Orchestra.ufs/Presets/00 Orchestra/01 Strings/V Strings Bartok.uvip",
-        );
+        let Some(raw) = std::env::var_os("KONTRA_AUGMENTED_ORCHESTRA_UVIP") else {
+            eprintln!("skipped: set KONTRA_AUGMENTED_ORCHESTRA_UVIP to run local UVI preset test");
+            return;
+        };
+        let path = Path::new(&raw);
         if !path.ancestors().any(Path::is_file) {
             eprintln!("skipped: no {}", path.display());
             return;

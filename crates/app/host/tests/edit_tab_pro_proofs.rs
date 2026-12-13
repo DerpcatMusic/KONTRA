@@ -242,6 +242,7 @@ fn generic_patch_edit_tab_dsp_params_fx_swap_zone_and_undo_audibly_work() {
     let plan = Arc::new(plan);
     let engine = Box::new(Engine::new(Arc::clone(&plan), store.client(), RATE));
     let (mut rack, mut audio) = Rack::new(RATE, store, BLOCK);
+    rack.set_edit_open(true);
     rack.install(0, engine, test_part("Generic Saw", plan, vec![]));
     pump(&mut rack, &mut audio, 3);
 
@@ -421,6 +422,7 @@ end on
     let plan = Arc::new(plan);
     let engine = Box::new(Engine::new(Arc::clone(&plan), store.client(), RATE));
     let (mut rack, mut audio) = Rack::new(RATE, store, BLOCK);
+    rack.set_edit_open(true);
     rack.install(
         0,
         engine,
@@ -569,6 +571,7 @@ end
     let plan = Arc::new(plan);
     let engine = Box::new(Engine::new(Arc::clone(&plan), store.client(), RATE));
     let (mut rack, mut audio) = Rack::new(RATE, store, BLOCK);
+    rack.set_edit_open(true);
     rack.install(
         0,
         engine,
@@ -639,6 +642,7 @@ fn modulation_matrix_add_route_and_depth_edit_audibly_modulates_audio() {
     let plan = Arc::new(plan);
     let engine = Box::new(Engine::new(Arc::clone(&plan), store.client(), RATE));
     let (mut rack, mut audio) = Rack::new(RATE, store, BLOCK);
+    rack.set_edit_open(true);
     rack.install(0, engine, test_part("Mod Patch", plan, vec![]));
     pump(&mut rack, &mut audio, 3);
 

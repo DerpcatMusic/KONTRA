@@ -178,6 +178,13 @@ impl Rack {
             .as_ref()
             .map(|(p, _)| p.load_overrides.clone())
             .unwrap_or_default();
+        // Async `Rack::load` of a standalone instrument clears any previous `.nkb` bank on this part.
+        if let Some(slot_bank) = self.banks.get_mut(job.part) {
+            *slot_bank = None;
+        }
+        if let Some(flag) = self.channels.has_bank.get(job.part) {
+            flag.store(false, std::sync::atomic::Ordering::Release);
+        }
         self.install_built(job.part, built?, Some(job.path), &slots, overrides)?;
         if let (Some(base), Some(slot)) = (job.snapshot, self.snapshot_bases.get_mut(job.part)) {
             *slot = Some(base);

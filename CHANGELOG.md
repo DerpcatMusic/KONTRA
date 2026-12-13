@@ -4,8 +4,8 @@ Newest first. Every release, with its full notes, is also on the
 [releases page](https://github.com/DerpcatMusic/KONTRA/releases). The editor's
 About box shows this file, embedded when the plugin is built.
 
-- **Versions** are `0.MINOR.PATCH` while KONTRA is pre-1.0 (`tools/version.py`).
-  Every release raises PATCH; MINOR rises only for a major feature. "v3" names
+- **Versions** follow SemVer (`MAJOR.MINOR.PATCH`, managed by `tools/version.py`).
+  Every release raises PATCH; MINOR rises for major features; MAJOR marks milestone releases. "v3" names
   the engine architecture, not the version.
 - **A release is cut once a day** when KONTRA changed: `tools/version.py cut`
   raises the version in `plugin/Cargo.toml` and writes its section here in
@@ -16,18 +16,41 @@ How a change gets from a pull request into the notes:
 [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-commits-and-releases).
 The hand-written notes of the 0.3 series (the previous engine) live in git history (`docs/history/CHANGELOG-0.3.md`).
 
+## 1.0.0 — 2026-12-13
+
+- **Kontakt 8.13 Full-Stack Parity (Zero Real L0 Gaps across 1,487 Registered ABI Symbols)**:
+  - feat: Kontakt 8 host runtimes — NKS2 hardware navigation (`set_nks_nav_name`, `set_nks_nav_par`, `reset_nks_nav`, live `$CONTROL_PAR_NKS_*` parameter metadata), Komplete UI `.kscript` parser and sandboxed live session (`load_komplete_ui`, `load_native_ui`), MIDI Tools (`Chords`, `Arp`, `Transpose/Quantize`) + Leap `.nkl` kit/performance FX runtime, and Master Editor Scala `.scl`/`.kbm` microtuning
+  - feat: wired all 82 remaining modulation targets (source-mode grain/formant/play-direction, per-bus sidechain triggers, and full filter/FX modulation addresses), 43 `$ENGINE_PAR_*` parameters, `$EVENT_PAR_*` / `$CONTROL_PAR_*` parameters (including `CONTROL_PAR_IDENTIFIER` live lookup), MIDI 2.0 per-note controllers, and KSP runtime commands (`set_voice_limit`, `set_global_key`/`scale`, `dont_use_machine_mode`, `will_never_terminate`, `subscribe_async`, `show_library_tab`)
+  - feat: real Kontakt DSP engines replacing legacy approximations — `Raum` (Grounded/Airy/Cosmic + Freeze), `Replika Delay` (Modern/Vintage/Analogue/Tape/Diffusion), `Dirt`, `Wow/Flutter`, `Reverb Delight`, `AC Box`, `Bass Pro`, `Bass Invader`, `Superfast 100`, `Cat`, `Chainsaw`, `EP Preamps`, `Fuzz`/`Big Fuzz`, `Hot Solo`, `Jump`, `Twang`, `Van51`, `Skreamer Deluxe`, `Kolor`, `Beat Masher`, `Gater`, `Beat Slicer`, `Reverse Grain`, `Transpose Stretch`, 256-tap FIR `Cabinet`, `Convolution` ER/LR controls, `AET` ERB spectral morphing, and `Group Send Levels` routing
+  - feat: full sampler source modes (`Beat Machine`, `Time Machine II/Pro`, `Tone Machine`, `Vintage S1200/MP60`), HQI resampling tiers, pedal sustain/sostenuto/half-pedaling, polyphonic vs. channel aftertouch isolation, per-group amp modulation, and Bus `-2` direct bypass routing
+  - feat: `.nkb` bank program-change switching (128 programs per part, background prepare + click-free swap), 64-part `.nkm` multi support, 512 host automation slots, interactive MIDI CC Learn menus, `.nksn` snapshot recall, Kontakt 1–4.1 XML `.nki` & Kontakt 8 `Kon8` container schemas, legacy `.bmp` skin artwork decoding, and `ui_label` MIDI drag-out export
+  - fix: KSP semantic fixes including invalid group index isolation (no longer aliasing `$ALL_GROUPS`), Send FX dry-bleed elimination, runtime `$ENGINE_PAR_EFFECT_SUBTYPE` Monark switching, and `O(1)` flat polyphonic lookup tables
+  - improvement: machine-attested `L0`–`L4` proof ledger (`docs/parity/PARITY-LEDGER.md`) with real-`Engine` L2 audio oracle suites covering all 78 Kontakt DSP/modulator modules (`Kontakt L0: 175 -> 2 unregistered-only`, `L2: 887/1489`)
+- **UVI Workstation 4.0.9 & Falcon 3 Parity (Zero L0 Gaps across 467 Official ABI Symbols)**:
+  - feat: all 12 synthesis oscillators (`Additive`, `HyperSaw`, `BuchlaOscillator`, `PdOscillator`, `FmExplorerOscillator`, `VosimOscillator`, `PluckOscillator` with exact waveguide phase-delay pitch compensation, `BowedStringOscillatorModal`, `HarmonicResonatorsOscillator`, `OmegaOscillator`, `SuperVPScrub`, `TextureOscillator`) plus `<Synth>` and `<Part>` multi-part container translation
+  - feat: all 90 remaining UVI FX, Legacy FX, Analyzer, `Diffusion`, and `<Engine>` XML elements (`122` registered UVI DSP modules, `182/182` official ABI elements covered with zero fabricated attributes)
+  - feat: closed all 67 UVI Lua API gaps — `onProgramChange`, `polyAfterTouch`, `enable_nrpn_as_cc`/`enable_rpn_as_cc`/`enable_data_entry_as_cc`, `setPlaybackOptions`, `fadein`/`fadeout`, `sendScriptModulation`, `beat2ms`/`getBeatTime`/`getBarDuration`, `waitForRelease`, `FileSelector`, layer/group string resolution, and live widget color syncing (`UVI L0: 211 -> 0`, `L2: 324/467`)
+- **Universal Cross-Platform UVI Library Scanning & `.ufs` Loading**:
+  - fix: decode XML-escaped JUCE `UVIWorkstation.settings`/`Falcon.settings` search paths, UTF-16LE BOM Windows config files, and macOS binary `bplist00` preferences (`plutil`) so UVI libraries auto-discover reliably on Windows, macOS, and Linux
+  - fix: scan all standard per-OS `UVISoundBanks` locations, split multi-bank directories cleanly without locked banks poisoning sibling `.ufs` archives, and support `.uvim` and `.m5p` presets
+  - fix: fresh-machine `.ufs` mode-2 deferred WAV/AIFF and `<UVI4>`/`<UVI_SOUNDBANK_D` key recovery without requiring pre-cached local keys
+  - fix: resolve Windows `\\?\` verbatim path mismatches, preserve broad root folders containing stray top-level presets, replace destructive Windows `remove_file` fallback with rollback-safe atomic backup swap, prevent `scan.lock` truncation, and re-check protected banks on incremental scans
+- **Click-Free Real-Time Audio Engine & Performance**:
+  - fix: eliminated audio clicks and pops across batched AVX-512/AVX2 LP2/LP4 SVF transitions (per-block coefficient ramping and `prev_g`/`prev_damping` sync), `BusSend` gain ramping, voice-steal fade-outs, patch switches, `Wow/Flutter` and `Kolor` DC bias offsets, `Raum` Fade/Cosmic Freeze continuity, `Replika` ring-buffer flush, and `DualTexture` Nyquist SVF stability
+  - optimization: eliminated `RtPool` priority inversion, futex unpark syscalls, and unbounded RT-thread spinning on `SCHED_OTHER` workers; zero audio-thread heap allocations, locks, or stack blowups across all new synthesis cores, source modes, and Kontakt 8 runtimes
+- **Newer Format UIs, Interactivity & Viewport Performance**:
+  - feat: DecentSampler `<ui>` parser & native face (tabs, knobs, controls, multi-state buttons, menus, strip slicing, keybed colors), Falcon `InfoPage`, Ample Sound & Superior Drummer 3 UI interactivity, SFZ `Binding::Cc`, live MIDI meters, and NUI scroll-wheel support
+  - improvement: interactive 2D scrollbars with wheel chaining/coalescing, post-layout scroll clamping, overlay-bleed prevention, `ImageFit::Linear` & `Pictures` LRU off-lock trimming, target-change hover gating, and memoized editor rects for responsive, zero-lag UI rendering
+
+## 0.7.3 — 2026-12-13
+
+- monorepo: global neon-rigor plugin, parallel lease unblock, mirror/release & changelog hygiene (#866)
+
 ## 0.7.2 — 2026-12-11
 
-- monorepo: retire frameworks/morf v1 and strip v1 Copybara/CI/patch plumbing
-- compact overview layout, refresh support copy, and update Patreon links (#841)
-- plugins: migrate volt, asymmetry-rider, diffuse, and pitch-tracker to MORF 2
-- moose: vendor moose-baseview + xim-rs locally and remove MORF v1 moose-morf crate
-- morf-next: port xdg-portal DialogService to morf-native-dialog v2 and drop v1 refs in buffr-io, kontra, smooth
-- monorepo: feature-gate morf-kit-data drafting, backport parked flight-recorder writer, and remove dead stubs
-- bump CI/release workflows to Rust 1.100.1 and scrub public docs/CHANGELOG leaks (#836)
-- fix(kontra): remove Matari Audio copyright from NOTICE and add mirror isolation gate (#829)
-- morf-next, morf-kits: neutralize Family enum (Studio/Graphite/Obsidian), scrub proprietary refs, and publish MORF 2.0.0 README & CHANGELOG
-- tools: unify compile flags, atomic refinery cleanup, and mesh/jj awareness (#833)
+- improvement: Compact overview layout, refreshed support copy, and updated community links (#841).
+- improvement: Native Linux file dialog integration via XDG desktop portals.
+- fix: Cleaned up license attribution and public release hygiene (#829, #836).
 
 ## 0.7.1 — 2026-12-11
 

@@ -64,7 +64,7 @@ define_callbacks! {
     Rpn { address: u16, value: u16 } => 10,
     Nrpn { address: u16, value: u16 } => 11,
     PolyAt { key: u8 } => 4,
-    NoteController { cc: u8, note: u8, value: i32 } => kontra_vm::midi::CB_NOTE_CONTROLLER,
+    NoteController { cc: u16, note: u8, value: i32 } => kontra_vm::midi::CB_NOTE_CONTROLLER,
     MidiIn { bytes: [u8; 4], id: i32 } => kontra_vm::midi::CB_MIDI_IN,
     Listener { signal: u8 } => 12,
     Pgs => 8,
@@ -98,6 +98,8 @@ pub struct Running {
     pub callback_id: u32,
     /// The script slot running it.
     pub slot: u8,
+    /// Dedicated non-note group-mask row for this coroutine (`usize::MAX` falls back).
+    pub mask_slot: usize,
 }
 
 /// Marks a non-note payload in the low bits of the VM `u64` context so
@@ -112,6 +114,7 @@ impl Running {
         set_own: false,
         callback_id: 0,
         slot: 0,
+        mask_slot: usize::MAX,
     };
 
     #[must_use]
@@ -173,9 +176,8 @@ impl Running {
     #[must_use]
     pub const fn controller(&self) -> u8 {
         match self.context {
-            Some(
-                CallbackContext::Controller { cc } | CallbackContext::NoteController { cc, .. },
-            ) => cc,
+            Some(CallbackContext::Controller { cc }) => cc,
+            Some(CallbackContext::NoteController { cc, .. }) => cc as u8,
             Some(CallbackContext::PolyAt { key }) => key,
             _ => 0,
         }
@@ -226,7 +228,7 @@ impl Running {
     }
 
     #[must_use]
-    pub const fn note_controller(&self) -> Option<(u8, u8, i32)> {
+    pub const fn note_controller(&self) -> Option<(u16, u8, i32)> {
         match self.context {
             Some(CallbackContext::NoteController { cc, note, value }) => Some((cc, note, value)),
             _ => None,
@@ -250,7 +252,7 @@ impl Running {
     pub fn vm_context(&self) -> u64 {
         let low = match self.event() {
             Some(n) => n.event_id() as u32,
-            None => (self.ui() as u32) | NON_EVENT_BIT,
+            None => (self.callback_id & 0xF_FFFF) | NON_EVENT_BIT,
         };
         u64::from(low)
             | u64::from(self.callback_type()) << 32

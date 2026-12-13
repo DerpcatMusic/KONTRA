@@ -256,16 +256,24 @@ pub fn group(hits: &[Hit], starts: &[PathBuf]) -> Vec<Root> {
 /// `roots` without those already covered by `others` or another of `roots`.
 #[must_use]
 pub fn nest(roots: Vec<Root>, others: &[Root]) -> Vec<Root> {
-    let covers = |r: &Root, p: &Path| !r.single && p != r.path && p.starts_with(&r.path);
-    roots
+    let other_ids: Vec<(bool, PathBuf)> = others
         .iter()
-        .filter(|r| {
-            !others
-                .iter()
-                .any(|o| o.path == r.path || covers(o, &r.path))
-                && !roots.iter().any(|o| covers(o, &r.path))
+        .map(|o| (o.single, crate::path_identity(&o.path)))
+        .collect();
+    let root_ids: Vec<(bool, PathBuf)> = roots
+        .iter()
+        .map(|r| (r.single, crate::path_identity(&r.path)))
+        .collect();
+    let covers =
+        |(single, base): &(bool, PathBuf), p: &Path| !single && p != base && p.starts_with(base);
+    roots
+        .into_iter()
+        .zip(&root_ids)
+        .filter(|(_, (_, id))| {
+            !other_ids.iter().any(|o| o.1 == *id || covers(o, id))
+                && !root_ids.iter().any(|o| covers(o, id))
         })
-        .cloned()
+        .map(|(r, _)| r)
         .collect()
 }
 
@@ -354,6 +362,17 @@ pub fn registered() -> Vec<PathBuf> {
             if let Some(text) = run("reg", &["query", &key, "/s", "/v", "ContentDir"]) {
                 out.extend(reg_query(&text).into_iter().map(PathBuf::from));
             }
+            for (sub, val) in [
+                (r"SOFTWARE\com.uvisoundsource", "SoundBanksFolders"),
+                (r"SOFTWARE\UVI", "SoundBanksFolders"),
+                (r"SOFTWARE\UVI", "SoundBankPath"),
+            ] {
+                let uvi_key = format!(r"{hive}\{sub}");
+                if let Some(text) = run("reg", &["query", &uvi_key, "/s", "/v", val]) {
+                    out.extend(uvi_soundbank_folders(&text).into_iter().map(PathBuf::from));
+                    out.extend(reg_query_value(&text, val).into_iter().map(PathBuf::from));
+                }
+            }
         }
         let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
         for common in [env("CommonProgramFiles"), env("CommonProgramFiles(x86)")]
@@ -368,32 +387,38 @@ pub fn registered() -> Vec<PathBuf> {
         }
         let public = env("PUBLIC").unwrap_or_else(|| r"C:\Users\Public".into());
         let program = env("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
+        let program_data = env("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into());
         out.extend([
             public.join(r"Documents\Native Instruments"),
             public.join(r"Documents\UVISoundBanks"),
+            public.join(r"Documents\UVI Soundbanks"),
             program.join("Native Instruments"),
             program.join("UVISoundBanks"),
+            program.join("UVI Soundbanks"),
+            program.join(r"UVI\Soundbanks"),
+            program_data.join("UVISoundBanks"),
+            program_data.join("UVI Soundbanks"),
+            program_data.join("Toontrack"),
             home.join(r"Documents\Native Instruments"),
             home.join(r"Documents\UVISoundBanks"),
-            env("ProgramData")
-                .unwrap_or_else(|| r"C:\ProgramData".into())
-                .join("Toontrack"),
+            home.join(r"Documents\UVI Soundbanks"),
             home.join(r"Documents\Toontrack"),
         ]);
-        if let Some(app) = env("APPDATA") {
-            out.extend(uvi_pref_dirs(&app.join("UVI"), None));
+        if let Some(docs) = dirs::document_dir() {
+            out.extend([
+                docs.join("Native Instruments"),
+                docs.join("UVISoundBanks"),
+                docs.join("UVI Soundbanks"),
+                docs.join("Toontrack"),
+            ]);
         }
-        if let Some(text) = run(
-            "reg",
-            &[
-                "query",
-                r"HKCU\SOFTWARE\com.uvisoundsource",
-                "/s",
-                "/v",
-                "SoundBanksFolders",
-            ],
-        ) {
-            out.extend(uvi_soundbank_folders(&text).into_iter().map(PathBuf::from));
+        for base in [env("APPDATA"), env("LOCALAPPDATA"), Some(program_data)]
+            .into_iter()
+            .flatten()
+        {
+            for sub in ["UVI", "UVIWorkstation", "UVI Portal"] {
+                out.extend(uvi_pref_dirs(&base.join(sub), None));
+            }
         }
     }
     #[cfg(target_os = "macos")]
@@ -412,32 +437,60 @@ pub fn registered() -> Vec<PathBuf> {
                     out.extend(plist_dirs(&xml).iter().flat_map(|d| hfs_path(d)));
                 }
             }
+            for plist in files(&prefs, |n| {
+                (n.starts_with("com.uvisoundsource.") || n.starts_with("com.uvi."))
+                    && n.ends_with(".plist")
+            }) {
+                let path = plist.to_string_lossy().into_owned();
+                if let Some(xml) = run("plutil", &["-convert", "xml1", "-o", "-", &path]) {
+                    out.extend(
+                        uvi_soundbank_folders(&xml)
+                            .into_iter()
+                            .flat_map(|d| hfs_path(&d)),
+                    );
+                }
+            }
         }
         out.extend([
             PathBuf::from("/Users/Shared"),
             "/Library/Application Support/Native Instruments".into(),
             "/Library/Application Support/UVISoundBanks".into(),
+            "/Library/Application Support/UVI Soundbanks".into(),
             "/Library/Application Support/Toontrack".into(),
+            home.join("Library/Application Support/UVISoundBanks"),
+            home.join("Library/Application Support/UVI Soundbanks"),
             home.join("Documents/Toontrack"),
             home.join("Documents/Native Instruments"),
+            home.join("Documents/UVISoundBanks"),
             home.join("Documents/UVI Soundbanks"),
+            home.join("Music/UVISoundBanks"),
             home.join("Music/UVI Soundbanks"),
         ]);
-        out.extend(uvi_pref_dirs(
-            &home.join("Library/Application Support/UVI"),
-            None,
-        ));
+        for base in [
+            home.join("Library/Application Support"),
+            PathBuf::from("/Library/Application Support"),
+        ] {
+            for sub in ["UVI", "UVIWorkstation", "UVI Portal"] {
+                out.extend(uvi_pref_dirs(&base.join(sub), None));
+            }
+        }
         out.extend(uvi_pref_dirs(&home.join("Library/Preferences"), None));
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         out.extend([
             home.join("Documents/Native Instruments"),
+            home.join("Documents/UVISoundBanks"),
             home.join("Documents/UVI Soundbanks"),
             home.join("UVI Soundbanks"),
             home.join("UVISoundBanks"),
+            home.join("Music/UVISoundBanks"),
+            home.join("Music/UVI Soundbanks"),
             home.join("Documents/Toontrack"),
         ]);
+        if let Some(docs) = dirs::document_dir() {
+            out.extend([docs.join("UVISoundBanks"), docs.join("UVI Soundbanks")]);
+        }
         for prefix in wine_prefixes(&home) {
             out.extend(in_prefix(&prefix));
         }
@@ -533,25 +586,95 @@ pub fn in_prefix(prefix: &Path) -> Vec<PathBuf> {
     out.extend([
         c.join("users/Public/Documents/Native Instruments"),
         c.join("users/Public/Documents/UVISoundBanks"),
+        c.join("users/Public/Documents/UVI Soundbanks"),
         c.join("Program Files/Native Instruments"),
         c.join("Program Files/UVISoundBanks"),
+        c.join("Program Files/UVI Soundbanks"),
+        c.join("ProgramData/UVISoundBanks"),
+        c.join("ProgramData/UVI Soundbanks"),
         c.join("ProgramData/Toontrack"),
     ]);
+    out.extend(uvi_pref_dirs(&c.join("ProgramData/UVI"), Some(prefix)));
     for user in children(&c.join("users")) {
         out.push(user.join("Documents/Native Instruments"));
         out.push(user.join("Documents/UVISoundBanks"));
-        out.extend(uvi_pref_dirs(
-            &user.join("AppData/Roaming/UVI"),
-            Some(prefix),
-        ));
+        out.push(user.join("Documents/UVI Soundbanks"));
+        for sub in [
+            "AppData/Roaming/UVI",
+            "AppData/Roaming/UVIWorkstation",
+            "AppData/Roaming/UVI Portal",
+            "AppData/Local/UVI",
+            "AppData/Local/UVIWorkstation",
+        ] {
+            out.extend(uvi_pref_dirs(&user.join(sub), Some(prefix)));
+        }
     }
     out.retain(|p| p.is_dir());
     out
 }
 
+/// Decodes UTF-8 or UTF-16LE/BE (BOM-prefixed) preference/settings file bytes.
+fn decode_text(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let words: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        return String::from_utf16_lossy(&words);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let words: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes)
+            .collect();
+        return String::from_utf16_lossy(&words);
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn is_uvi_pref_dir(dir: &Path) -> bool {
+    dir.file_name().is_some_and(|n| {
+        let lower = n.to_string_lossy().to_ascii_lowercase();
+        lower == "uvi" || lower.contains("uvi") || lower.contains("falcon")
+    })
+}
+
+fn has_ufs_within(dir: &Path, depth: usize) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_file() && name.ends_with(".ufs") {
+            return true;
+        }
+        if meta.is_dir() && depth > 0 {
+            subdirs.push(entry.path());
+        }
+    }
+    depth > 0
+        && subdirs
+            .into_iter()
+            .take(64)
+            .any(|d| has_ufs_within(&d, depth - 1))
+}
+
 /// Soundbank folders scraped from UVI Workstation/Falcon preference files.
 fn uvi_pref_dirs(dir: &Path, prefix: Option<&Path>) -> Vec<PathBuf> {
     let mut texts = Vec::new();
+    let in_uvi_dir = is_uvi_pref_dir(dir);
     let mut stack = vec![(dir.to_path_buf(), 0)];
     while let Some((d, depth)) = stack.pop() {
         for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
@@ -561,26 +684,50 @@ fn uvi_pref_dirs(dir: &Path, prefix: Option<&Path>) -> Vec<PathBuf> {
             if meta.is_dir() && depth < 3 {
                 stack.push((path, depth + 1));
             } else if meta.is_file()
-                && meta.len() < 512 * 1024
-                && (dir.ends_with("UVI") || name.contains("uvi"))
+                && meta.len() < 2 * 1024 * 1024
+                && (in_uvi_dir || name.contains("uvi") || name.contains("falcon"))
             {
-                texts.extend(std::fs::read(&path).ok());
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                #[cfg(target_os = "macos")]
+                if bytes.starts_with(b"bplist")
+                    && let Some(p) = path.to_str()
+                    && let Some(xml) = run("plutil", &["-convert", "xml1", "-o", "-", p])
+                {
+                    texts.push(xml);
+                    continue;
+                }
+                texts.push(decode_text(&bytes));
             }
         }
     }
-    texts
-        .iter()
-        .flat_map(|b| paths_in(&String::from_utf8_lossy(b)))
-        .map(|p| match prefix {
-            Some(prefix) if !p.starts_with('/') => wine_path(prefix, &p),
-            _ => PathBuf::from(p),
-        })
-        .filter(|p| {
-            let name = p.to_string_lossy().to_lowercase();
-            p.is_dir()
-                && (name.contains("soundbank") || !files(p, |n| n.ends_with(".ufs")).is_empty())
-        })
-        .collect()
+    let resolve = |raw: String| -> PathBuf {
+        match prefix {
+            Some(prefix) if !raw.starts_with('/') => wine_path(prefix, &raw),
+            _ => PathBuf::from(raw),
+        }
+    };
+    let mut out = Vec::new();
+    for text in &texts {
+        // Explicit UVI soundbank settings tags are trusted directly when the folder exists.
+        for folder in uvi_soundbank_folders(text) {
+            let path = resolve(folder);
+            if path.is_dir() {
+                out.push(path);
+            }
+        }
+        // Free-text fallback for non-standard configs: require soundbank naming or a `.ufs` bank nearby.
+        let unescaped = unescape_xml_deep(text);
+        for candidate in paths_in(&unescaped) {
+            let path = resolve(candidate);
+            let lower = path.to_string_lossy().to_lowercase();
+            if path.is_dir() && (lower.contains("soundbank") || has_ufs_within(&path, 1)) {
+                out.push(path);
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -589,13 +736,33 @@ fn uvi_pref_dirs(dir: &Path, prefix: Option<&Path>) -> Vec<PathBuf> {
 /// `ContentDir` values from `reg query … /s /v ContentDir` output.
 #[must_use]
 pub fn reg_query(text: &str) -> Vec<String> {
-    text.lines()
-        .filter_map(|l| {
-            let rest = l.trim().strip_prefix("ContentDir")?.trim_start();
-            let value = rest.strip_prefix("REG_SZ")?.trim();
-            (!value.is_empty()).then(|| value.to_owned())
-        })
-        .collect()
+    reg_query_value(text, "ContentDir")
+}
+
+fn reg_query_value(text: &str, name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for l in text.lines() {
+        let Some(rest) = l.trim().strip_prefix(name).map(str::trim_start) else {
+            continue;
+        };
+        let Some(value) = rest
+            .strip_prefix("REG_SZ")
+            .or_else(|| rest.strip_prefix("REG_EXPAND_SZ"))
+            .map(str::trim)
+        else {
+            continue;
+        };
+        if value.is_empty() || value.starts_with('<') {
+            continue;
+        }
+        for part in value.split(';') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out
 }
 
 fn reg_section_values<'a>(text: &'a str, section: &str, prefix: &str) -> Vec<&'a str> {
@@ -638,10 +805,153 @@ fn xml_extract(text: &str, open: &str, close: &str) -> Vec<String> {
         .collect()
 }
 
-/// The `path` of each `<folder>` in a UVI `SoundBanksFolders` value.
+fn unescape_xml_deep(s: &str) -> String {
+    let step = |input: &str| {
+        unescape_xml(input)
+            .replace("&#10;", "\n")
+            .replace("&#13;", "\r")
+            .replace("&#9;", "\t")
+            .replace("&#34;", "\"")
+            .replace("&#39;", "'")
+            .replace("&#38;", "&")
+    };
+    let once = step(s);
+    if once.contains("&lt;") || once.contains("&quot;") || once.contains("&amp;") {
+        step(&once)
+    } else {
+        once
+    }
+}
+
+fn extract_attr(tag_body: &str, attr: &str) -> Option<String> {
+    let lower = tag_body.to_ascii_lowercase();
+    let mut at = 0;
+    while let Some(pos) = lower.get(at..)?.find(attr) {
+        let start = at + pos;
+        let boundary = start == 0
+            || tag_body
+                .as_bytes()
+                .get(start - 1)
+                .is_some_and(|b| b.is_ascii_whitespace());
+        let after = start + attr.len();
+        if boundary
+            && let Some(rest) = tag_body.get(after..)
+            && let Some(after_eq) = rest.trim_start().strip_prefix('=')
+        {
+            let after_eq = after_eq.trim_start();
+            let (quote, tail) = if let Some(t) = after_eq.strip_prefix('"') {
+                ('"', t)
+            } else if let Some(t) = after_eq.strip_prefix('\'') {
+                ('\'', t)
+            } else {
+                at = after;
+                continue;
+            };
+            let (val, _) = tail.split_once(quote)?;
+            let cleaned = unescape_xml(val.trim());
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+        at = after;
+    }
+    None
+}
+
+fn looks_like_dir_path(s: &str) -> bool {
+    (s.starts_with('/') && s.len() > 1)
+        || matches!(s.as_bytes(), [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic())
+        || s.starts_with(r"\\")
+}
+
+/// Soundbank folder paths from UVI `SoundBanksFolders` registry values,
+/// `UVIWorkstation.settings` / `Falcon.settings` XML (including XML-escaped
+/// nested `<SearchPaths>`), or macOS XML plists.
 #[must_use]
 pub fn uvi_soundbank_folders(text: &str) -> Vec<String> {
-    xml_extract(text, "<folder path=\"", "\"")
+    let mut out = Vec::new();
+    let mut push = |raw: String| {
+        for part in raw.split(';') {
+            let trimmed = part.trim().trim_end_matches(['/', '\\']);
+            // Keep drive roots like `C:` as `C:\`.
+            let normalized = if matches!(trimmed.as_bytes(), [d, b':'] if d.is_ascii_alphabetic()) {
+                format!("{trimmed}\\")
+            } else {
+                trimmed.to_owned()
+            };
+            if !normalized.is_empty()
+                && looks_like_dir_path(&normalized)
+                && !out.contains(&normalized)
+            {
+                out.push(normalized);
+            }
+        }
+    };
+    let expanded = unescape_xml_deep(text);
+    for source in [text, expanded.as_str()] {
+        // `<folder ... path="..." .../>` (any attribute order, single or double quotes)
+        for chunk in source.split("<folder").skip(1) {
+            if let Some((tag, _)) = chunk.split_once('>')
+                && let Some(path) = extract_attr(tag, "path")
+            {
+                push(path);
+            }
+        }
+        // `<Folder ... path="..."/>`
+        for chunk in source.split("<Folder").skip(1) {
+            if let Some((tag, _)) = chunk.split_once('>')
+                && let Some(path) = extract_attr(tag, "path")
+            {
+                push(path);
+            }
+        }
+        // `<SoundBankPath>...</SoundBankPath>`, `<SoundBanks>...</SoundBanks>`, `<Directory>...</Directory>`
+        for (open, close) in [
+            ("<SoundBankPath>", "</SoundBankPath>"),
+            ("<SoundBanks>", "</SoundBanks>"),
+            ("<SoundBank>", "</SoundBank>"),
+            ("<Directory>", "</Directory>"),
+        ] {
+            for val in xml_extract(source, open, close) {
+                if looks_like_dir_path(&val) {
+                    push(val);
+                }
+            }
+        }
+        // JUCE `<VALUE name="SoundBanksFolders" val="..."/>` plain path / semicolon list
+        for chunk in source.split("<VALUE").skip(1) {
+            if let Some((tag, _)) = chunk.split_once('>')
+                && let Some(name) = extract_attr(tag, "name")
+                && name.to_ascii_lowercase().contains("soundbank")
+                && let Some(val) = extract_attr(tag, "val")
+                && !val.trim_start().starts_with('<')
+                && looks_like_dir_path(&val)
+            {
+                push(val);
+            }
+        }
+        // macOS plist `<key>SoundBanksFolders</key><string>…</string>` or `<array><string>…</string></array>`
+        for chunk in source.split("<key>SoundBanksFolders</key>").skip(1) {
+            let trimmed = chunk.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("<string>")
+                && let Some((val, _)) = rest.split_once("</string>")
+            {
+                let val = unescape_xml(val.trim());
+                if !val.starts_with('<') && looks_like_dir_path(&val) {
+                    push(val);
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("<array>")
+                && let Some((arr, _)) = rest.split_once("</array>")
+            {
+                for val in xml_extract(arr, "<string>", "</string>") {
+                    if looks_like_dir_path(&val) {
+                        push(val);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Every `<ContentDir>` value in a Service Center XML.
@@ -791,9 +1101,10 @@ pub fn machine(progress: &Progress) -> Vec<Root> {
 /// Merges `user` and non-hidden `auto` roots, deduplicated by canonical path.
 #[must_use]
 pub fn merge(user: &[Root], auto: &[Root], hidden: &[PathBuf]) -> Vec<Root> {
+    let hidden_ids: HashSet<PathBuf> = hidden.iter().map(|p| crate::path_identity(p)).collect();
     let auto: Vec<Root> = auto
         .iter()
-        .filter(|r| !hidden.contains(&r.path))
+        .filter(|r| !hidden_ids.contains(&crate::path_identity(&r.path)))
         .map(|r| Root {
             auto: true,
             ..r.clone()

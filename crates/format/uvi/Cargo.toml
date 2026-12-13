@@ -17,3 +17,7 @@ kontra-law = { path = "../../base/law" }
 roxmltree = "=0.21.1"
 thiserror.workspace = true
 uvi-file = { path = "../../../vendor/uvi-file" }
+
+[dev-dependencies]
+kontra-engine = { path = "../../engine/engine" }
+kontra-stream = { path = "../../engine/stream" }

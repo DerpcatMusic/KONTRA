@@ -127,8 +127,60 @@ pub enum EnginePar {
     FollowerRelease,
     /// Audio-rate envelope follower input gain boost (`0..=24` dB).
     FollowerGainBoost,
+    /// Audio-rate envelope follower adaption threshold (`-54..=-6` dB / adaption time).
+    FollowerAdaption,
     /// Group pitch key tracking switch (`0` off, nonzero on).
     KeyTracking,
+    /// Live sampler source-mode / Time / Beat / Tone / Vintage DSP parameter.
+    Source(SourcePar),
+    /// Live group start criteria rule parameter (`slot` 0..4).
+    StartCriteria(StartCriteriaPar),
+    /// Live group voice-group assignment (`-1` none, `0..` index).
+    VoiceGroup,
+    /// Live group pre/post-amp insert FX split index (`0..=8`).
+    PostFxSlot,
+    /// Live per-group (or script-slot when `group < 0`) MIDI channel filter (`-1` omni, `0..64`).
+    MidiChannel,
+    /// Instrument/bus aux send level (`0..4`).
+    AuxLevel(u8),
+    /// Group Time/Beat Machine speed tempo-sync unit (`0` free, `5..=21` note values).
+    SpeedUnit,
+    /// Group velocity-to-volume dynamics depth (`0..=1_000_000`).
+    GroupDynamics,
+}
+
+/// Live sampler source-mode parameter addressed by [`EnginePar::Source`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourcePar {
+    Mode,
+    HqiMode,
+    TmLegato,
+    TmProKeepFormants,
+    Smooth,
+    Formant,
+    GrainLength,
+    EnvelopeOrder,
+    FormantShift,
+    SliceAttack,
+    SliceRelease,
+    S1200FilterMode,
+    TransientSize,
+}
+
+/// Live group start-criteria parameter addressed by [`EnginePar::StartCriteria`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartCriteriaPar {
+    Mode,
+    NextCrit,
+    KeyMin,
+    KeyMax,
+    Controller,
+    CcMin,
+    CcMax,
+    CycleClass,
+    ZoneIdx,
+    SliceIdx,
+    SeqOnly,
 }
 
 /// What a set keeps of a held group control ([`EnginePar::GroupHeld`]).
@@ -267,7 +319,16 @@ impl EnginePar {
             | Self::FollowerAttack
             | Self::FollowerRelease
             | Self::FollowerGainBoost
-            | Self::KeyTracking => ParRole::Active,
+            | Self::FollowerAdaption
+            | Self::KeyTracking
+            | Self::Source(_)
+            | Self::StartCriteria(_)
+            | Self::VoiceGroup
+            | Self::PostFxSlot
+            | Self::MidiChannel
+            | Self::AuxLevel(_)
+            | Self::SpeedUnit
+            | Self::GroupDynamics => ParRole::Active,
         }
     }
 

@@ -143,6 +143,13 @@ pub struct Note {
     pub marks: u32,
     /// The plan bus a script redirected the note to (`redirect_output`).
     pub redirect: Option<u8>,
+    /// Redirect output type (`$OUTPUT_TYPE_*`, 0 = default) for `$EVENT_PAR_OUTPUT_TYPE`.
+    pub output_type: u8,
+    /// Redirect output channel/bus/aux index for `$EVENT_PAR_OUTPUT_INDEX`.
+    pub output_index: i32,
+    /// Generation counter for scheduled note-off/duration releases so `note_off`
+    /// cancels any earlier `play_note` duration timer or delayed `note_off`.
+    pub end_epoch: u32,
     /// Seconds the key had been held when the note's zones last started:
     /// the release-trigger counter's input.
     pub held: f32,
@@ -193,6 +200,9 @@ impl Note {
             pass: 0,
             marks: 0,
             redirect: None,
+            output_type: 0,
+            output_index: 0,
+            end_epoch: 0,
             held: 0.0,
         }
     }

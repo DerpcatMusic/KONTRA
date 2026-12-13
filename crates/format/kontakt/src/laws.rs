@@ -138,6 +138,8 @@ pub(crate) fn source_power(source: ir::Source) -> u8 {
             | ir::Source::PitchBend
             | ir::Source::ZoneEnvelope(_)
             | ir::Source::Pressure
+            | ir::Source::PolyPressure
+            | ir::Source::ChannelPressure
     ) {
         kontra_law::kontakt::CONTROLLER_VOLUME_POWER
     } else {
@@ -357,10 +359,16 @@ pub(crate) fn flex(e: &EnvelopeFlex) -> ir::Breakpoints {
             curve: FLEX_SHAPE.eval_unclamped(p.curve),
         })
         .collect();
-    let sustain = usize::try_from(e.sustain)
-        .ok()
-        .filter(|&s| s < points.len());
-    let looped = e.unknown_version_word().is_some_and(|w| w & 0xFF != 0);
+    let version_word = e.unknown_version_word();
+    let oneshot = version_word.is_some_and(|w| (w >> 8) & 0xFF != 0);
+    let sustain = if oneshot {
+        None
+    } else {
+        usize::try_from(e.sustain)
+            .ok()
+            .filter(|&s| s < points.len())
+    };
+    let looped = !oneshot && version_word.is_some_and(|w| w & 0xFF != 0);
     let loop_from = usize::try_from(e.unknown_index)
         .ok()
         .filter(|&from| looped && sustain.is_some_and(|s| from <= s));
@@ -371,6 +379,12 @@ pub(crate) fn flex(e: &EnvelopeFlex) -> ir::Breakpoints {
         points,
         stages: false,
     }
+}
+
+/// Whether a Flexible Envelope's timing metadata indicates tempo-synced mode.
+pub(crate) fn flex_tempo_synced(e: &EnvelopeFlex) -> bool {
+    e.timing_record()
+        .is_ok_and(|r| r.values[0].is_finite() && r.values[0] >= 0.0)
 }
 
 /// The amplitude envelope of a group whose volume a flex envelope shapes and
@@ -455,7 +469,20 @@ pub(crate) fn lfo(l: &Lfo, clock: ir::Clock) -> Option<ir::Lfo> {
             count: hz,
         }
     };
-    (fade.values[0] == FREE).then_some(ir::Lfo {
+    let fade_note = fade.values[0];
+    let fade_ms = if !fade_ms.is_finite() {
+        0.0
+    } else if fade_note == FREE {
+        fade_ms.max(0.0)
+    } else if fade_note.is_finite() && fade_note >= 0.0 {
+        // Tempo-synced fade-in: `fade_note` quarter-note beats per step times
+        // `fade_ms` step count, converted to ms at 120 BPM (500 ms/beat) so
+        // synced-fade LFOs are preserved instead of dropped.
+        (fade_note * fade_ms.max(0.0) * 500.0).clamp(0.0, 60_000.0)
+    } else {
+        return None;
+    };
+    Some(ir::Lfo {
         wave,
         rate,
         phase,
@@ -530,6 +557,39 @@ pub(crate) fn step_mod_lfo(s: &StepMod, clock: ir::Clock) -> Option<ir::Lfo> {
         }
     } else {
         return None;
+    };
+    Some(ir::Lfo {
+        wave: ir::Wave::Ramp,
+        rate,
+        phase: 0.0,
+        fade_ms: 0.0,
+        clock,
+    })
+}
+
+/// One-shot (`single_trigger`) Step Modulator clock as a clamped rising ramp LFO,
+/// supporting both tempo-synced (`note > 0`) and free-running (`note == -1.0`) modes
+/// as well as per-voice and free clocks.
+pub(crate) fn step_mod_lfo_oneshot(s: &StepMod, clock: ir::Clock) -> Option<ir::Lfo> {
+    const FREE: f32 = -1.0;
+    if !s.single_trigger || !(s.frequency.is_finite() && s.frequency > 0.0) {
+        return None;
+    }
+    let n = step_mod_active(s)?.len() as f32;
+    let note = step_mod_note(s)?;
+    let rate = if note == FREE {
+        ir::Rate::Hz(s.frequency / n)
+    } else if note > 0.0 {
+        ir::Rate::Steps {
+            beats: note * n,
+            count: s.frequency,
+        }
+    } else {
+        return None;
+    };
+    let clock = match clock {
+        ir::Clock::Voice | ir::Clock::VoiceOneShot => ir::Clock::VoiceOneShot,
+        ir::Clock::Free | ir::Clock::FreeOneShot => ir::Clock::FreeOneShot,
     };
     Some(ir::Lfo {
         wave: ir::Wave::Ramp,
@@ -666,6 +726,11 @@ pub(crate) fn filter_shapes() -> Vec<ir::SlotShape> {
     .collect()
 }
 
+/// Kontakt's `100u + 20` MIDI note filter cutoff law in Hz.
+pub(crate) fn filter_note_hz(u: f32) -> f32 {
+    FILTER_NOTE_HZ.eval_unclamped(100.0 * u.clamp(0.0, 1.0) + 20.0)
+}
+
 fn filter_at(kind: i32, cutoff: f32, resonance: f32, gain: f32) -> Option<ir::Filter> {
     use ir::Pass::{Band, High, Low, Notch};
     let (pass, stages) = match kind {
@@ -685,7 +750,7 @@ fn filter_at(kind: i32, cutoff: f32, resonance: f32, gain: f32) -> Option<ir::Fi
         61 => (High, 3),
         62 => (Notch, 3),
         // SV Par LP/HP (63), SV Par BP/BP (64), SV Ser LP/HP (65): dual-band SVF.
-        63 => (if gain > 0.5 { High } else { Low }, 1),
+        63 => (Low, 1),
         64 => (Band, 1),
         65 => (Band, 2),
         // Simple LP/HP (120): cutoff = LP, resonance = HP.
@@ -704,20 +769,22 @@ fn filter_at(kind: i32, cutoff: f32, resonance: f32, gain: f32) -> Option<ir::Fi
         u8::try_from(kind - 29).ok().map(ir::Ladder::ZeroDelay)
     } else {
         match kind {
+            // PRO-53 (16) and Legacy Ladder (17) are 4-pole nonlinear resonant ladders.
+            16 | 17 => Some(ir::Ladder::ZeroDelay(4)),
             63 => Some(ir::Ladder::SvDual {
                 mode: ir::SvDualMode::ParLpHp,
-                bandwidth: 0.5,
-                morph: g_clamped,
+                bandwidth: g_clamped * 6.0,
+                morph: 0.5,
             }),
             64 => Some(ir::Ladder::SvDual {
                 mode: ir::SvDualMode::ParBpBp,
-                bandwidth: 0.5,
-                morph: g_clamped,
+                bandwidth: g_clamped * 6.0,
+                morph: 0.5,
             }),
             65 => Some(ir::Ladder::SvDual {
                 mode: ir::SvDualMode::SerLpHp,
-                bandwidth: 0.5,
-                morph: g_clamped,
+                bandwidth: g_clamped * 6.0,
+                morph: 0.5,
             }),
             70 | 71 => Some(ir::Ladder::Daft),
             100..=108 => {
@@ -747,10 +814,30 @@ fn filter_at(kind: i32, cutoff: f32, resonance: f32, gain: f32) -> Option<ir::Fi
                 drive: g_clamped,
                 parallel: false,
             }),
-            140 => Some(ir::Ladder::Monark(ir::MonarkMode::Lp1)),
-            141 => Some(ir::Ladder::Monark(ir::MonarkMode::Lp2)),
-            142 => Some(ir::Ladder::Monark(ir::MonarkMode::Lp4)),
-            143 => Some(ir::Ladder::Monark(ir::MonarkMode::Bp)),
+            140 => Some(ir::Ladder::Monark {
+                mode: ir::MonarkMode::Lp1,
+                fm: 0.0,
+                feedback_type: 0.0,
+                feedback: 0.0,
+            }),
+            141 => Some(ir::Ladder::Monark {
+                mode: ir::MonarkMode::Lp2,
+                fm: 0.0,
+                feedback_type: 0.0,
+                feedback: 0.0,
+            }),
+            142 => Some(ir::Ladder::Monark {
+                mode: ir::MonarkMode::Lp4,
+                fm: 0.0,
+                feedback_type: 0.0,
+                feedback: 0.0,
+            }),
+            143 => Some(ir::Ladder::Monark {
+                mode: ir::MonarkMode::Bp,
+                fm: 0.0,
+                feedback_type: 0.0,
+                feedback: 0.0,
+            }),
             _ => None,
         }
     };
@@ -1477,17 +1564,141 @@ mod tests {
 
     #[test]
     fn sv_dual_filters_63_to_65_translate_through_svf_law() {
-        let lp = filter(63, 0.5, 0.25, 0.0).expect("SV_PAR_LPHP low");
+        let lp = filter(63, 0.5, 0.25, 0.0).expect("SV_PAR_LPHP narrow");
         assert_eq!((lp.pass, lp.stages), (ir::Pass::Low, 1));
         assert!(lp.hz > 100.0 && lp.hz < 20000.0);
+        assert_eq!(
+            lp.ladder,
+            Some(ir::Ladder::SvDual {
+                mode: ir::SvDualMode::ParLpHp,
+                bandwidth: 0.0,
+                morph: 0.5,
+            })
+        );
 
-        let hp = filter(63, 0.5, 0.25, 1.0).expect("SV_PAR_LPHP high");
-        assert_eq!((hp.pass, hp.stages), (ir::Pass::High, 1));
+        let wide = filter(63, 0.5, 0.25, 1.0).expect("SV_PAR_LPHP wide");
+        assert_eq!(
+            wide.ladder,
+            Some(ir::Ladder::SvDual {
+                mode: ir::SvDualMode::ParLpHp,
+                bandwidth: 6.0,
+                morph: 0.5,
+            })
+        );
 
         let bp = filter(64, 0.5, 0.25, 0.5).expect("SV_PAR_BPBP");
         assert_eq!((bp.pass, bp.stages), (ir::Pass::Band, 1));
+        assert_eq!(
+            bp.ladder,
+            Some(ir::Ladder::SvDual {
+                mode: ir::SvDualMode::ParBpBp,
+                bandwidth: 3.0,
+                morph: 0.5,
+            })
+        );
 
         let ser = filter(65, 0.5, 0.25, 0.5).expect("SV_SER_LPHP");
         assert_eq!((ser.pass, ser.stages), (ir::Pass::Band, 2));
+        assert_eq!(
+            ser.ladder,
+            Some(ir::Ladder::SvDual {
+                mode: ir::SvDualMode::SerLpHp,
+                bandwidth: 3.0,
+                morph: 0.5,
+            })
+        );
+    }
+
+    #[test]
+    fn pro53_and_legacy_ladder_route_to_nonlinear_ladder() {
+        for kind in [16, 17] {
+            let f = filter(kind, 0.5, 0.7, 0.0).expect("filter");
+            assert_eq!(
+                f.ladder,
+                Some(ir::Ladder::ZeroDelay(4)),
+                "kind {kind} must route to nonlinear 4-pole ladder, not linear SVF"
+            );
+        }
+    }
+
+    #[test]
+    fn tempo_synced_lfo_fade_in_is_preserved_not_dropped() {
+        use ni_file::kontakt::objects::LfoRecord;
+        let record = |v| LfoRecord {
+            flag: false,
+            values: [v, 0.0, 0.0],
+        };
+        let saved = Lfo {
+            structured: false,
+            version: 0x73,
+            waveform: 0,
+            // fade count = 2.0, rate = 1.0 Hz
+            initial_values: [2.0, 1.0, 0.5, 0.0],
+            // rate = free (-1.0), fade = quarter note (1.0 beat) -> 2 * 1 * 500 ms = 1000 ms
+            records: [record(-1.0), record(1.0)],
+            trailing_flag: false,
+            trailing_values: None,
+            additional_flag: None,
+        };
+        let got = lfo(&saved, ir::Clock::Voice).expect("synced-fade LFO must not be dropped");
+        assert!(
+            (got.fade_ms - 1000.0).abs() < 1e-3,
+            "expected 1000 ms, got {}",
+            got.fade_ms
+        );
+    }
+
+    #[test]
+    fn flex_oneshot_and_tempo_sync_and_step_mod_oneshot_translate() {
+        use ni_file::kontakt::objects::{FlexPoint, PackedRecord};
+
+        let mut tail = Vec::new();
+        tail.extend_from_slice(&0x0100u16.to_le_bytes()); // high byte = oneshot
+        tail.extend_from_slice(&1.0f32.to_le_bytes()); // tempo-synced (>= 0.0)
+        tail.extend_from_slice(&0.0f32.to_le_bytes());
+        tail.extend_from_slice(&0.0f32.to_le_bytes());
+        tail.push(0);
+        let env = EnvelopeFlex {
+            points: vec![
+                FlexPoint {
+                    time_ms: 100.0,
+                    level: 1.0,
+                    curve: 0.5,
+                },
+                FlexPoint {
+                    time_ms: 200.0,
+                    level: 0.0,
+                    curve: 0.5,
+                },
+            ],
+            sustain: 0,
+            unknown_index: 0,
+            unknown_tail: tail,
+        };
+        let bp = flex(&env);
+        assert_eq!(bp.sustain, None);
+        assert_eq!(bp.loop_from, None);
+        assert!(flex_tempo_synced(&env));
+
+        let synced_step = StepMod {
+            version: 0x81,
+            snap_to_12: false,
+            num_steps: 4,
+            single_trigger: true,
+            steps: vec![0.0, 0.25, 0.5, 1.0],
+            frequency: 2.0,
+            legacy_note_value: None,
+            frequency_sync: Some(PackedRecord {
+                values: [0.5, 0.0, 0.0],
+                flag: 0,
+            }),
+        };
+        let lfo_v = step_mod_lfo_oneshot(&synced_step, ir::Clock::Voice)
+            .expect("synced voice one-shot step mod");
+        assert_eq!(lfo_v.clock, ir::Clock::VoiceOneShot);
+        assert!(matches!(lfo_v.rate, ir::Rate::Steps { .. }));
+        let lfo_f = step_mod_lfo_oneshot(&synced_step, ir::Clock::Free)
+            .expect("synced free one-shot step mod");
+        assert_eq!(lfo_f.clock, ir::Clock::FreeOneShot);
     }
 }

@@ -327,6 +327,8 @@ mod tests {
         root.children[1] = encryption(encoded(&chunk(&[])), false);
         assert!(root.extract_kontakt_preset().unwrap().is_err()); // missing Program
         root.children[0] = header(b"Kon8");
+        assert!(root.extract_kontakt_preset().unwrap().is_err()); // missing Program (Kon8 now decoded)
+        root.children[0] = header(b"Kon9");
         assert!(matches!(
             root.extract_kontakt_preset().unwrap().unwrap().preset,
             KontaktPreset::Unsupported(_)

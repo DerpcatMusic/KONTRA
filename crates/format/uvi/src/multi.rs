@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use kontra_format::Notes;
 use kontra_ir as ir;
 use roxmltree::Node;
 
@@ -18,7 +19,13 @@ struct PartTransform {
     pan: f32,
     transpose: f64,
     keys: (u8, u8),
+    key_fade: (u8, u8),
+    velocities: (u8, u8),
+    velocity_fade: (u8, u8),
+    midi_channel: Option<u8>,
+    bypass_insert_fx: bool,
     silent: bool,
+    solo: bool,
 }
 
 impl PartTransform {
@@ -34,19 +41,50 @@ impl PartTransform {
             num(name, f64::from(default)).round().clamp(0.0, 127.0) as u8
         };
         let gain = num("Gain", 1.0).max(1e-6);
-        let volume_db = kontra_law::common::DB_GAIN.inverse_f64(gain).unwrap_or(0.0) as f32;
+        let pan_law_db = match num("PanLaw", 0.0) as i32 {
+            1 => -3.0,
+            2 => -4.5,
+            3 => -6.0,
+            _ => 0.0,
+        };
+        let volume_db =
+            kontra_law::common::DB_GAIN.inverse_f64(gain).unwrap_or(0.0) as f32 + pan_law_db;
+        let restrict_key = part.attribute("RestrictKeyRange").is_none() || flag("RestrictKeyRange");
+        let restrict_vel =
+            part.attribute("RestrictVelocityRange").is_none() || flag("RestrictVelocityRange");
+        let midi_ch = part
+            .attribute("MidiChannel")
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .and_then(|c| (1..=16).contains(&c).then_some((c - 1) as u8));
         Self {
             volume_db,
             pan: num("Pan", 0.0).clamp(-1.0, 1.0) as f32,
-            transpose: num("TransposeOctaves", 0.0) * 12.0 + num("TransposeSemiTones", 0.0),
-            keys: (midi("LowKey", 0), midi("HighKey", 127)),
-            silent: flag("Mute") || flag("Bypass"),
+            transpose: num("TransposeOctaves", 0.0) * 12.0
+                + num("TransposeSemiTones", 0.0)
+                + num("CoarseTune", 0.0)
+                + num("FineTune", 0.0) / 100.0,
+            keys: if restrict_key {
+                (midi("LowKey", 0), midi("HighKey", 127))
+            } else {
+                (0, 127)
+            },
+            key_fade: (midi("LowKeyFade", 0), midi("HighKeyFade", 0)),
+            velocities: if restrict_vel {
+                (midi("LowVelocity", 0), midi("HighVelocity", 127))
+            } else {
+                (0, 127)
+            },
+            velocity_fade: (midi("LowVelocityFade", 0), midi("HighVelocityFade", 0)),
+            midi_channel: midi_ch,
+            bypass_insert_fx: flag("BypassInsertFX"),
+            silent: flag("Mute") || flag("Bypass") || flag("MidiMute"),
+            solo: flag("Solo"),
         }
     }
 }
 
-/// Translates a `<Multi>` element (containing `<Parts><Part>...</Part></Parts>` or
-/// direct `<Program>` children) into a combined [`ir::Instrument`].
+/// Translates a `<Multi>` element (containing `<Parts><Part>...</Part></Parts>`,
+/// optional `<Synth>` wrapper, or direct `<Program>` children) into a combined [`ir::Instrument`].
 pub(crate) fn translate_multi<L: Library>(
     path: &Path,
     multi: Node,
@@ -55,12 +93,19 @@ pub(crate) fn translate_multi<L: Library>(
     swaps: &dyn Fn(&ir::Script) -> Vec<Swap>,
     resolve_program: &ProgramResolver<'_>,
 ) -> Result<ir::Instrument, Error> {
+    let synth_node = multi.children().find(|n| n.has_tag_name("Synth"));
+    let container = synth_node.unwrap_or(multi);
+    let mut wrapper_notes = Notes::default();
+    if let Some(synth) = synth_node {
+        program::ignored::report_element(synth, &mut wrapper_notes);
+    }
     let mut part_entries: Vec<(Option<PartTransform>, Option<Node>, Option<String>)> = Vec::new();
-    for parts_container in multi.children().filter(|n| n.has_tag_name("Parts")) {
+    for parts_container in container.children().filter(|n| n.has_tag_name("Parts")) {
         for part in parts_container
             .children()
             .filter(|n| n.has_tag_name("Part"))
         {
+            program::ignored::report_element(part, &mut wrapper_notes);
             let xform = PartTransform::from_node(part);
             if let Some(prog) = part.children().find(|n| n.has_tag_name("Program")) {
                 part_entries.push((Some(xform), Some(prog), None));
@@ -74,7 +119,8 @@ pub(crate) fn translate_multi<L: Library>(
         }
     }
     if part_entries.is_empty() {
-        for part in multi.children().filter(|n| n.has_tag_name("Part")) {
+        for part in container.children().filter(|n| n.has_tag_name("Part")) {
+            program::ignored::report_element(part, &mut wrapper_notes);
             let xform = PartTransform::from_node(part);
             if let Some(prog) = part.children().find(|n| n.has_tag_name("Program")) {
                 part_entries.push((Some(xform), Some(prog), None));
@@ -88,7 +134,7 @@ pub(crate) fn translate_multi<L: Library>(
         }
     }
     if part_entries.is_empty() {
-        for prog in multi.children().filter(|n| n.has_tag_name("Program")) {
+        for prog in container.children().filter(|n| n.has_tag_name("Program")) {
             part_entries.push((None, Some(prog), None));
         }
     }
@@ -100,6 +146,9 @@ pub(crate) fn translate_multi<L: Library>(
         ));
     }
 
+    let any_solo = part_entries
+        .iter()
+        .any(|(xf, _, _)| xf.is_some_and(|x| x.solo));
     let mut translated_parts = Vec::with_capacity(part_entries.len());
     for (xform, inline_prog, ext_path) in part_entries {
         let mut inst = if let Some(prog_node) = inline_prog {
@@ -127,7 +176,10 @@ pub(crate) fn translate_multi<L: Library>(
         } else {
             continue;
         };
-        if let Some(xform) = xform {
+        if let Some(mut xform) = xform {
+            if any_solo && !xform.solo {
+                xform.silent = true;
+            }
             apply_part_transform(&mut inst, xform);
         }
         translated_parts.push(inst);
@@ -148,6 +200,10 @@ pub(crate) fn translate_multi<L: Library>(
     } else {
         merge_parts(translated_parts)
     };
+    if let Some(synth) = synth_node {
+        apply_part_transform(&mut merged, PartTransform::from_node(synth));
+    }
+    merged.diagnostics.extend(wrapper_notes.finish());
     if let Some(name) = multi_name {
         merged.name = name;
     }
@@ -186,13 +242,36 @@ fn apply_part_transform(inst: &mut ir::Instrument, xform: PartTransform) {
             g.tune += xform.transpose;
         }
     }
-    if xform.keys != (0, 127) {
+    if xform.bypass_insert_fx {
+        inst.inserts.clear();
+    }
+    if let Some(ch) = xform.midi_channel {
+        for g in &mut inst.groups {
+            g.set_midi_channel(Some(ch));
+        }
+    }
+    if xform.keys != (0, 127)
+        || xform.velocities != (0, 127)
+        || xform.key_fade != (0, 0)
+        || xform.velocity_fade != (0, 0)
+    {
         for g in &mut inst.groups {
             g.zones.retain_mut(|z| {
                 let lo = (*z.keys.start()).max(xform.keys.0);
                 let hi = (*z.keys.end()).min(xform.keys.1);
-                if lo <= hi {
+                let vlo = (*z.velocities.start()).max(xform.velocities.0);
+                let vhi = (*z.velocities.end()).min(xform.velocities.1);
+                if lo <= hi && vlo <= vhi {
                     z.keys = lo..=hi;
+                    z.velocities = vlo..=vhi;
+                    z.key_fade = (
+                        z.key_fade.0.max(xform.key_fade.0),
+                        z.key_fade.1.max(xform.key_fade.1),
+                    );
+                    z.velocity_fade = (
+                        z.velocity_fade.0.max(xform.velocity_fade.0),
+                        z.velocity_fade.1.max(xform.velocity_fade.1),
+                    );
                     true
                 } else {
                     false
@@ -297,6 +376,13 @@ fn merge_parts(parts: Vec<ir::Instrument>) -> ir::Instrument {
             }
             for z in &mut g.zones {
                 z.sample += sample_offset;
+            }
+            if let Some(s) = g
+                .generator
+                .as_mut()
+                .and_then(ir::Generator::sample_index_mut)
+            {
+                *s += sample_offset;
             }
             merged.groups.push(g);
         }

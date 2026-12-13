@@ -20,6 +20,7 @@ pub(crate) fn wet(kind: &ir::EffectKind) -> bool {
     matches!(
         kind,
         ir::EffectKind::Reverb(_)
+            | ir::EffectKind::Sends(_)
             | ir::EffectKind::Convolution { .. }
             | ir::EffectKind::Delay(_)
             | ir::EffectKind::Scanner(_)

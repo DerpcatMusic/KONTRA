@@ -13,7 +13,10 @@ use kontra_protocol::{
 };
 
 use super::hold::{Held, Hold};
-use super::{Channels, Command, Control, Event, HostPattern, MACROS, MacroTarget, Mix, OUTPUTS};
+use super::{
+    CcRoute, Channels, Command, Control, Event, HostPattern, MACROS, MAX_CC_ROUTES, MacroTarget,
+    Mix, OUTPUTS,
+};
 use crate::persist::Capture;
 
 struct Playing {
@@ -31,9 +34,10 @@ struct Playing {
     last_ui_fp: u64,
     ui_epoch: u64,
     persist_epoch: u64,
-    /// Replaced engines fading out under this one so installs never click.
-    outgoing: [Option<Fading>; FADING],
     audible: bool,
+    /// Set by async plan/zone replies (`Command::Zones`) so the post-process
+    /// script state (e.g. Lua `onSave()`) is guaranteed to trigger persistence capture.
+    persist_after_process: bool,
     /// Pending [`Command::Recall`] fading this part smoothly to silence.
     recalling: Option<PendingRecall>,
 }
@@ -45,7 +49,6 @@ impl Playing {
         generation: u64,
         last_script_fp: u64,
         epoch: u64,
-        outgoing: [Option<Fading>; FADING],
     ) -> Self {
         let last_ui_fp = ui_state_fingerprint(&engine);
         let (cur_l, cur_r) = if mix.silent {
@@ -66,8 +69,8 @@ impl Playing {
             last_ui_fp,
             ui_epoch: epoch,
             persist_epoch: epoch,
-            outgoing,
             audible: false,
+            persist_after_process: false,
             recalling: None,
         }
     }
@@ -79,16 +82,22 @@ struct PendingRecall {
     total: u32,
 }
 
-struct Fading {
+/// An outgoing engine (from `Command::Install` or `Command::Remove` / `Rack::restore`)
+/// fading smoothly to zero in the rack-level pre-allocated pool with its own frozen
+/// stereo gains, output pair, and multi-stem count.
+struct FadingOut {
     engine: Box<Engine>,
+    cur_l: f32,
+    cur_r: f32,
+    output: u8,
+    stems: usize,
     left: u32,
-    gain: f32,
+    total: u32,
 }
 
 /// Pre-allocated per-part scratch buffers for lock-free, zero-alloc multi-part parallel rendering.
 struct PartScratch {
     scratch: Box<[[f32; 2]]>,
-    tail: Box<[[f32; 2]]>,
     event_range: (usize, usize),
     had_events: bool,
     eng_ns: u64,
@@ -99,7 +108,6 @@ impl PartScratch {
     fn new(block: usize) -> Self {
         Self {
             scratch: vec![[0.0; 2]; block].into_boxed_slice(),
-            tail: vec![[0.0; 2]; block].into_boxed_slice(),
             event_range: (0, 0),
             had_events: false,
             eng_ns: 0,
@@ -108,9 +116,15 @@ impl PartScratch {
     }
 }
 
-const FADING: usize = 2;
+/// Pre-allocated rack-level fading-engine pool capacity (zero RT allocation).
+const FADING_POOL: usize = 16;
+/// Normal fade-out duration for replaced or removed engines (20 ms).
 const FADE: f64 = 0.02;
-const RETIRES: usize = 1 + FADING;
+/// Accelerated fade-out duration applied to the quietest slot under pool pressure (2.5 ms).
+const EMERGENCY_FADE: f64 = 0.0025;
+/// Sample-rate-invariant mixer smoothing time constant (~6 ms) for Mute/Solo/Pan/Vol/Master.
+const MIX_SMOOTH_S: f64 = 0.006;
+const RETIRES: usize = 1;
 const CAPTURE_CELLS: usize = 128;
 const PLAYED: usize = 64;
 const PANIC: [Event; 2] = [Event::Choke(wildcard(true)), Event::Choke(wildcard(false))];
@@ -189,49 +203,61 @@ fn fade_buf(buf: &mut [[f32; 2]], start_left: u32, total: f32) -> u32 {
     left
 }
 
-/// Accumulates fading `tail` into `main_buf` with linear gain `gain * left / fade`.
+/// Per-sample one-pole smoothing coefficient for [`MIX_SMOOTH_S`] at `rate` Hz.
 #[inline]
-fn mix_fade_tail(
-    main_buf: &mut [[f32; 2]],
-    tail: &[[f32; 2]],
-    gain: f32,
-    left: &mut u32,
-    fade: u32,
+fn mix_smooth_coef(rate: f64) -> f32 {
+    let tau = MIX_SMOOTH_S * rate.max(1.0);
+    if tau > 1.0 {
+        (1.0 - (-1.0 / tau).exp()) as f32
+    } else {
+        1.0
+    }
+}
+
+/// Advances a one-pole smoother across `frames` samples (bit-exact with per-sample mixing).
+#[inline]
+fn advance_smooth(mut cur: f32, tgt: f32, alpha: f32, frames: usize) -> f32 {
+    if (cur - tgt).abs() <= 1e-6 {
+        return tgt;
+    }
+    for _ in 0..frames {
+        cur += (tgt - cur) * alpha;
+    }
+    if (cur - tgt).abs() <= 1e-6 { tgt } else { cur }
+}
+
+/// Accumulates a fading outgoing engine's rendered stem `src` into `out` at its
+/// frozen stereo gains `(cur_l, cur_r)`, smoothed master `(m0 -> tgt_m)`, and
+/// linear fade envelope `(start_left.. -> 0) / total`.
+#[inline]
+fn mix_fading_out(
+    out: &mut [[f32; 2]],
+    src: &[[f32; 2]],
+    (cur_l, cur_r): (f32, f32),
+    (m0, tgt_m): (f32, f32),
+    alpha: f32,
+    start_left: u32,
+    total: f32,
 ) {
-    let rem_left = *left;
-    if rem_left == 0 || gain == 0.0 {
-        *left = rem_left.saturating_sub(main_buf.len().min(tail.len()) as u32);
+    if start_left == 0 || (cur_l == 0.0 && cur_r == 0.0) {
         return;
     }
-    let step = gain / fade as f32;
-    let n = main_buf.len().min(tail.len()).min(rem_left as usize);
-    let mut cur = rem_left;
-    if let (Some(dst), Some(src)) = (main_buf.get_mut(..n), tail.get(..n)) {
-        let (d_chunks, d_rem) = dst.as_chunks_mut::<4>();
-        let (s_chunks, s_rem) = src.as_chunks::<4>();
-        for (dc, sc) in d_chunks.iter_mut().zip(s_chunks.iter()) {
-            let g0 = (cur as f32).algebraic_mul(step);
-            let g1 = ((cur - 1) as f32).algebraic_mul(step);
-            let g2 = ((cur - 2) as f32).algebraic_mul(step);
-            let g3 = ((cur - 3) as f32).algebraic_mul(step);
-            dc[0][0] = dc[0][0].algebraic_add(sc[0][0].algebraic_mul(g0));
-            dc[0][1] = dc[0][1].algebraic_add(sc[0][1].algebraic_mul(g0));
-            dc[1][0] = dc[1][0].algebraic_add(sc[1][0].algebraic_mul(g1));
-            dc[1][1] = dc[1][1].algebraic_add(sc[1][1].algebraic_mul(g1));
-            dc[2][0] = dc[2][0].algebraic_add(sc[2][0].algebraic_mul(g2));
-            dc[2][1] = dc[2][1].algebraic_add(sc[2][1].algebraic_mul(g2));
-            dc[3][0] = dc[3][0].algebraic_add(sc[3][0].algebraic_mul(g3));
-            dc[3][1] = dc[3][1].algebraic_add(sc[3][1].algebraic_mul(g3));
-            cur -= 4;
+    let n = out.len().min(src.len()).min(start_left as usize);
+    let inv_total = 1.0 / total.max(1.0);
+    let step_l = cur_l * inv_total;
+    let step_r = cur_r * inv_total;
+    let mut rem = start_left;
+    let master_settled = (m0 - tgt_m).abs() <= 1e-6;
+    let mut m = if master_settled { tgt_m } else { m0 };
+    for (o, s) in out.iter_mut().take(n).zip(src.iter()) {
+        if !master_settled {
+            m += (tgt_m - m) * alpha;
         }
-        for (d, s) in d_rem.iter_mut().zip(s_rem.iter()) {
-            let g = (cur as f32).algebraic_mul(step);
-            cur -= 1;
-            d[0] = d[0].algebraic_add(s[0].algebraic_mul(g));
-            d[1] = d[1].algebraic_add(s[1].algebraic_mul(g));
-        }
+        let f = rem as f32;
+        rem -= 1;
+        o[0] = o[0].algebraic_add(s[0].algebraic_mul(f.algebraic_mul(step_l)).algebraic_mul(m));
+        o[1] = o[1].algebraic_add(s[1].algebraic_mul(f.algebraic_mul(step_r)).algebraic_mul(m));
     }
-    *left = cur;
 }
 
 /// Peak absolute sample across stereo `buf`.
@@ -278,7 +304,9 @@ fn stereo_peak(buf: &[[f32; 2]], peak: &mut [f32; 2]) {
     *peak = [l, r];
 }
 
-/// Linearly ramps stereo part gains and master across `out` to eliminate mute/pan/volume clicks.
+/// Smoothly glides stereo part gains and master across `out` using a fixed-time
+/// sample-rate-invariant one-pole smoother (~6 ms), invariant to block size and
+/// 1-sample automation chunk splits. Returns the final `(l, r)` gain values.
 #[inline]
 fn mix_into_ramped(
     out: &mut [[f32; 2]],
@@ -286,20 +314,19 @@ fn mix_into_ramped(
     (l0, l1): (f32, f32),
     (r0, r1): (f32, f32),
     (m0, m1): (f32, f32),
+    alpha: f32,
     peak: &mut [f32; 2],
-) {
+) -> (f32, f32) {
     let n = out.len().min(src.len());
     if n == 0 {
-        return;
+        return (l0, r0);
     }
-    let inv = 1.0 / n as f32;
-    let (dl, dr, dm) = ((l1 - l0) * inv, (r1 - r0) * inv, (m1 - m0) * inv);
     let (mut l, mut r, mut m) = (l0, r0, m0);
     let (mut max_l, mut max_r) = (peak[0], peak[1]);
     for (o, s) in out.iter_mut().take(n).zip(src.iter()) {
-        l += dl;
-        r += dr;
-        m += dm;
+        l += (l1 - l) * alpha;
+        r += (r1 - r) * alpha;
+        m += (m1 - m) * alpha;
         let a = s[0].algebraic_mul(l);
         let b = s[1].algebraic_mul(r);
         max_l = max_l.max(a.abs());
@@ -308,6 +335,9 @@ fn mix_into_ramped(
         o[1] = o[1].algebraic_add(b.algebraic_mul(m));
     }
     *peak = [max_l, max_r];
+    let end_l = if (l - l1).abs() <= 1e-6 { l1 } else { l };
+    let end_r = if (r - r1).abs() <= 1e-6 { r1 } else { r };
+    (end_l, end_r)
 }
 
 /// Accumulates panned `src` into `out` scaled by `master`, updating stereo `peak`.
@@ -401,8 +431,8 @@ struct RackMultiBridge<'a> {
 impl RackMultiBridge<'_> {
     fn part_mut(&mut self, target: i32) -> Option<&mut Playing> {
         let idx = usize::try_from(target).unwrap_or(0);
-        if let Some(p) = self.parts.get_mut(idx).and_then(Option::as_mut) {
-            return Some(p);
+        if self.parts.get(idx).and_then(Option::as_ref).is_some() {
+            return self.parts.get_mut(idx).and_then(Option::as_mut);
         }
         self.parts.first_mut().and_then(Option::as_mut)
     }
@@ -533,11 +563,16 @@ pub struct RackAudio {
     channels: Arc<Channels>,
     stream: kontra_stream::StreamClient,
     parts: Vec<Option<Playing>>,
+    /// Pre-allocated rack-level fading pool for replaced (`Install`) and removed
+    /// (`Remove` / `Rack::restore`) engines (zero RT allocations).
+    fading: [Option<FadingOut>; FADING_POOL],
     outputs: Vec<Box<[[f32; 2]]>>,
     scratch: Box<[[f32; 2]]>,
     stem_scratch: Vec<Box<[[f32; 2]]>>,
     tail: Box<[[f32; 2]]>,
     fade: u32,
+    emergency_fade: u32,
+    mix_smooth: f32,
     events: Vec<Timed<Event>>,
     multi: Option<Box<Engine>>,
     routed: Vec<(u32, Event)>,
@@ -555,7 +590,15 @@ pub struct RackAudio {
     capturing: Box<[Option<Box<Capture>>]>,
     capture_turn: usize,
     mode: RenderMode,
-    macros: [Option<MacroTarget>; MACROS],
+    macros: Box<[Option<MacroTarget>]>,
+    /// Pre-allocated RT-safe MIDI CC Learn routes (`len == MAX_CC_ROUTES`).
+    cc_routes: Box<[Option<CcRoute>]>,
+    /// Count of active entries in `cc_routes` for O(1) fast-path skip.
+    active_cc_routes: usize,
+    /// Per-output-pair linear gain trims from a loaded `.nkm` output configuration.
+    output_gains: [f32; OUTPUTS],
+    /// Optional 64-entry MIDI port/channel remap table (`0..64 -> 0..64`) from a loaded `.nkm`.
+    midi_ports: Option<[u8; 64]>,
     ui_scripts_ns: u64,
     stalled: Vec<Command>,
     stalled_next: Vec<Command>,
@@ -585,22 +628,26 @@ impl RackAudio {
     ) -> Self {
         let block = max_block.max(1);
         let (outputs, scratch, stem_scratch, tail) = alloc_buffers(block);
+        let rate_f = f64::from(rate.max(1));
         Self {
             channels,
             stream,
             parts: (0..MAX_PARTS).map(|_| None).collect(),
+            fading: std::array::from_fn(|_| None),
             outputs,
             scratch,
             stem_scratch,
             tail,
-            fade: (FADE * f64::from(rate)).max(1.0) as u32,
+            fade: (FADE * rate_f).max(1.0) as u32,
+            emergency_fade: (EMERGENCY_FADE * rate_f).max(1.0) as u32,
+            mix_smooth: mix_smooth_coef(rate_f),
             events: Vec::with_capacity(4096),
             multi: None,
             routed: Vec::with_capacity(4096),
             master: 1.0,
             cur_master: 1.0,
             tempo: None,
-            rate: f64::from(rate.max(1)),
+            rate: rate_f,
             transport: None,
             panic: false,
             played: Vec::with_capacity(PLAYED),
@@ -611,7 +658,11 @@ impl RackAudio {
             capturing: (0..MAX_PARTS).map(|_| None).collect(),
             capture_turn: 0,
             mode: RenderMode::Live,
-            macros: [None; MACROS],
+            macros: vec![None; MACROS].into_boxed_slice(),
+            cc_routes: vec![None; MAX_CC_ROUTES].into_boxed_slice(),
+            active_cc_routes: 0,
+            output_gains: [1.0; OUTPUTS],
+            midi_ports: None,
             ui_scripts_ns: 0,
             stalled: Vec::with_capacity(256),
             stalled_next: Vec::with_capacity(256),
@@ -646,18 +697,20 @@ impl RackAudio {
     /// Active voices across all parts (plus fading outgoing engines), RT-safe.
     #[must_use]
     pub fn active_voices(&self) -> usize {
-        self.parts
+        let live: usize = self
+            .parts
             .iter()
             .flatten()
-            .map(|p| {
-                p.engine.active_voices()
-                    + p.outgoing
-                        .iter()
-                        .flatten()
-                        .map(|f| f.engine.active_voices().max(1))
-                        .sum::<usize>()
-            })
-            .sum()
+            .map(|p| p.engine.active_voices())
+            .sum();
+        let fading: usize = self
+            .fading
+            .iter()
+            .flatten()
+            .filter(|f| f.left > 0)
+            .map(|f| f.engine.active_voices().max(1))
+            .sum();
+        live + fading
     }
 
     fn alloc_epoch(&mut self) -> u64 {
@@ -734,9 +787,9 @@ impl RackAudio {
         self.mode = mode;
         for p in self.parts.iter_mut().flatten() {
             p.engine.set_render_mode(mode);
-            for f in p.outgoing.iter_mut().flatten() {
-                f.engine.set_render_mode(mode);
-            }
+        }
+        for f in self.fading.iter_mut().flatten() {
+            f.engine.set_render_mode(mode);
         }
     }
 
@@ -746,6 +799,10 @@ impl RackAudio {
         let Some(Some(t)) = self.macros.get(n).copied() else {
             return false;
         };
+        self.apply_macro_target(t, normalized)
+    }
+
+    fn apply_macro_target(&mut self, t: MacroTarget, normalized: f64) -> bool {
         let profiling = self.perf_profiling();
         let Some(p) = self.live_part_mut(t.part, t.generation) else {
             return false;
@@ -753,21 +810,75 @@ impl RackAudio {
         let start = profiling.then(std::time::Instant::now);
         let plain = t.plain(normalized);
         match t.control {
-            Control::Integer(id) | Control::Real(id) => {
-                let value = match t.control {
-                    Control::Real(_) => plain.to_bits() as i64,
-                    _ => plain.round() as i64,
-                };
+            Control::Integer(id) => {
                 p.engine.set_click(t.slot, id, [false; 3], 0);
-                p.engine.set_control(t.slot, id, value);
+                p.engine.set_control(t.slot, id, plain.round() as i64);
+            }
+            Control::Real(id) => {
+                p.engine.set_click(t.slot, id, [false; 3], 0);
+                p.engine.set_control(t.slot, id, plain.to_bits() as i64);
+            }
+            Control::RealCell(id, cell) => {
+                p.engine.set_click(t.slot, id, [false; 3], u32::from(cell));
+                p.engine.set_control(t.slot, id, plain.to_bits() as i64);
             }
             Control::Widget(n) => p.engine.set_widget(t.slot, n, plain, None),
+            Control::WidgetCell(n, cell) => {
+                p.engine.set_widget(t.slot, n, plain, Some(u32::from(cell)));
+            }
         }
         if let Some(start) = start {
             self.ui_scripts_ns += ns_since(start);
         }
         self.mark_part_dirty(t.part);
         true
+    }
+
+    fn handle_midi_cc(&mut self, input: &[(u32, Event)]) {
+        let armed = self.channels.cc_learn_armed.load(Ordering::Relaxed);
+        if !armed && self.active_cc_routes == 0 {
+            return;
+        }
+        for &(_, e) in input {
+            let Some((ch, cc, val)) = midi_control_change(&e) else {
+                continue;
+            };
+            if self.channels.cc_learn_armed.load(Ordering::Relaxed)
+                && self.channels.cc_learn_armed.swap(false, Ordering::AcqRel)
+            {
+                send_return(
+                    &self.channels.cc_learned,
+                    &self.channels.wake_tick,
+                    &mut self.dropped,
+                    (cc, ch),
+                );
+            }
+            if self.active_cc_routes == 0 {
+                continue;
+            }
+            let normalized = f64::from(val) / 127.0;
+            let midi_ports = self.midi_ports;
+            for idx in 0..self.cc_routes.len() {
+                let Some(route) = self.cc_routes.get(idx).copied().flatten() else {
+                    continue;
+                };
+                if route.cc != cc {
+                    continue;
+                }
+                if let Some(filter_ch) = route.channel
+                    && filter_ch != ch
+                {
+                    continue;
+                }
+                if route.channel.is_none()
+                    && let Some(Some(p)) = self.parts.get(route.target.part)
+                    && !listens_mapped(p.mix.channel, &e, midi_ports.as_ref())
+                {
+                    continue;
+                }
+                let _ = self.apply_macro_target(route.target, normalized);
+            }
+        }
     }
 
     /// Waits until pending sample pages are read (offline bounce only).
@@ -919,6 +1030,7 @@ impl RackAudio {
                 ns_since_opt(t_multi),
             );
         }
+        self.handle_midi_cc(input);
         let mut parallel_mask = 0u64;
         if Engine::rt_pool_workers(&*self.rt_pool) > 0 {
             for (n, slot) in self.parts.iter().enumerate().take(MAX_PARTS) {
@@ -977,8 +1089,35 @@ impl RackAudio {
                 }
                 let room = self.events.capacity() - self.events.len();
                 if p.recalling.is_none() {
+                    let midi_ports = self.midi_ports.as_ref();
+                    let has_bank = self
+                        .channels
+                        .has_bank
+                        .get(n)
+                        .is_some_and(|b| b.load(Ordering::Relaxed));
+                    if has_bank {
+                        let mut last_pc = None;
+                        for &(_, e) in input {
+                            if listens_mapped(channel, &e, midi_ports)
+                                && let Some(prog) = midi_program_change(&e)
+                            {
+                                last_pc = Some(prog);
+                            }
+                        }
+                        if let Some(prog) = last_pc {
+                            send_return(
+                                &self.channels.program_changes,
+                                &self.channels.wake_tick,
+                                &mut self.dropped,
+                                (n, prog),
+                            );
+                        }
+                    }
                     let played = self.played.iter().map(|&body| (0, body));
-                    let filtered = input.iter().copied().filter(|(_, e)| listens(channel, e));
+                    let filtered = input
+                        .iter()
+                        .copied()
+                        .filter(|(_, e)| listens_mapped(channel, e, midi_ports));
                     self.events
                         .extend(played.chain(filtered).take(room).map(|(at, body)| Timed {
                             at: SampleTime(p.held.due(now.0 + u64::from(at), &body)),
@@ -1008,7 +1147,6 @@ impl RackAudio {
                 }
             }
             let events_slice = self.events.as_slice();
-            let fade = self.fade;
             Engine::rt_pool_parallel_for_mask_mut_zip(
                 &*self.rt_pool,
                 &mut self.parts,
@@ -1029,12 +1167,6 @@ impl RackAudio {
                     p.engine.process(scratch, evs);
                     ps.eng_ns = ns_since_opt(t_eng);
                     let t_out_fx = profiling.then(std::time::Instant::now);
-                    for f in p.outgoing.iter_mut().flatten() {
-                        if let Some(tail) = ps.tail.get_mut(..frames) {
-                            f.engine.process(tail, &[]);
-                            mix_fade_tail(scratch, tail, f.gain, &mut f.left, fade);
-                        }
-                    }
                     if let Some(pending) = p.recalling.as_mut() {
                         let (total, start_left) = (pending.total.max(1) as f32, pending.left);
                         pending.left = fade_buf(scratch, start_left, total);
@@ -1044,28 +1176,14 @@ impl RackAudio {
                 },
             );
         }
+        let master_start = self.cur_master;
+        let master_tgt = self.master;
         for (n, slot) in self.parts.iter_mut().enumerate() {
             let Some(p) = slot else {
                 continue;
             };
             let was_parallel = n < MAX_PARTS && (parallel_mask & (1u64 << n)) != 0;
             let (stems, multi_stem, eng_ns, tail_ns, had_events) = if was_parallel {
-                for out_slot in &mut p.outgoing {
-                    if out_slot.as_ref().is_some_and(|f| f.left == 0)
-                        && let Some(f) = out_slot.take()
-                    {
-                        match self.channels.retired.send(f.engine) {
-                            Ok(()) => self.channels.wake_tick.store(true, Ordering::Release),
-                            Err(engine) => {
-                                *out_slot = Some(Fading {
-                                    engine,
-                                    left: 0,
-                                    gain: 0.0,
-                                });
-                            }
-                        }
-                    }
-                }
                 let ps = self.part_scratch.get(n);
                 (
                     1,
@@ -1095,8 +1213,35 @@ impl RackAudio {
                 }
                 let room = self.events.capacity() - self.events.len();
                 if p.recalling.is_none() {
+                    let midi_ports = self.midi_ports.as_ref();
+                    let has_bank = self
+                        .channels
+                        .has_bank
+                        .get(n)
+                        .is_some_and(|b| b.load(Ordering::Relaxed));
+                    if has_bank {
+                        let mut last_pc = None;
+                        for &(_, e) in input {
+                            if listens_mapped(channel, &e, midi_ports)
+                                && let Some(prog) = midi_program_change(&e)
+                            {
+                                last_pc = Some(prog);
+                            }
+                        }
+                        if let Some(prog) = last_pc {
+                            send_return(
+                                &self.channels.program_changes,
+                                &self.channels.wake_tick,
+                                &mut self.dropped,
+                                (n, prog),
+                            );
+                        }
+                    }
                     let played = self.played.iter().map(|&body| (0, body));
-                    let filtered = input.iter().copied().filter(|(_, e)| listens(channel, e));
+                    let filtered = input
+                        .iter()
+                        .copied()
+                        .filter(|(_, e)| listens_mapped(channel, e, midi_ports));
                     self.events
                         .extend(played.chain(filtered).take(room).map(|(at, body)| Timed {
                             at: SampleTime(p.held.due(now.0 + u64::from(at), &body)),
@@ -1145,36 +1290,6 @@ impl RackAudio {
                 }
                 let eng_ns = ns_since_opt(t_eng);
                 let t_out_fx = profiling.then(std::time::Instant::now);
-                let main_buf = if multi_stem {
-                    self.stem_scratch
-                        .first_mut()
-                        .and_then(|b| b.get_mut(..frames))
-                } else {
-                    self.scratch.get_mut(..frames)
-                };
-                if let Some(main_buf) = main_buf {
-                    for out_slot in &mut p.outgoing {
-                        let Some(f) = out_slot else { continue };
-                        if let Some(tail) = self.tail.get_mut(..frames) {
-                            f.engine.process(tail, &[]);
-                            mix_fade_tail(main_buf, tail, f.gain, &mut f.left, self.fade);
-                        }
-                        if f.left == 0
-                            && let Some(f) = out_slot.take()
-                        {
-                            match self.channels.retired.send(f.engine) {
-                                Ok(()) => self.channels.wake_tick.store(true, Ordering::Release),
-                                Err(engine) => {
-                                    *out_slot = Some(Fading {
-                                        engine,
-                                        left: 0,
-                                        gain: 0.0,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
                 if let Some(pending) = p.recalling.as_mut() {
                     let (total, start_left) = (pending.total.max(1) as f32, pending.left);
                     if multi_stem {
@@ -1223,11 +1338,7 @@ impl RackAudio {
                 } else {
                     add_stage(&mut stage_ns, PerfStage::VoiceRender, eng_ns);
                 }
-                if p.outgoing.iter().any(Option::is_some) {
-                    add_stage(&mut stage_ns, PerfStage::VoiceFxFilters, tail_ns);
-                } else {
-                    add_stage(&mut stage_ns, PerfStage::HostMixOutput, tail_ns);
-                }
+                add_stage(&mut stage_ns, PerfStage::HostMixOutput, tail_ns);
             }
             let t_drain = profiling.then(std::time::Instant::now);
             let (generation, mut wake) = (p.generation, false);
@@ -1252,14 +1363,39 @@ impl RackAudio {
             drain_ok!(drain_unpurges, self.channels.unpurges);
             drain_ok!(drain_files, self.channels.files);
             let fp = script_fingerprint(&p.engine);
-            if had_events || fp != p.last_script_fp {
+            let script_ran = fp != p.last_script_fp;
+            if script_ran {
                 p.last_script_fp = fp;
-                let ui_fp = ui_state_fingerprint(&p.engine);
-                let ui_changed = ui_fp != p.last_ui_fp;
-                if ui_changed {
-                    p.last_ui_fp = ui_fp;
+            }
+            let ui_visible = self.channels.interfaces_shown.load(Ordering::Relaxed);
+            let edit_open = self.channels.edit_open.load(Ordering::Relaxed);
+            let force_persist = std::mem::take(&mut p.persist_after_process);
+            if had_events || force_persist {
+                // Skip `ui_state_fingerprint` on MIDI event blocks; only wake/bump
+                // `ui_epochs` when UI or Edit tab is open, and only bump `persist_epochs`
+                // when a script callback actually executed or an async zone reply landed.
+                if script_ran || force_persist || ui_visible || edit_open {
+                    let epoch = self.next_epoch;
+                    self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
+                    if ui_visible || edit_open {
+                        p.ui_epoch = epoch;
+                        if let Some(cell) = self.channels.ui_epochs.get(n) {
+                            cell.store(epoch, Ordering::Release);
+                        }
+                        wake = true;
+                    }
+                    if script_ran || force_persist {
+                        p.persist_epoch = epoch;
+                        if let Some(cell) = self.channels.persist_epochs.get(n) {
+                            cell.store(epoch, Ordering::Release);
+                        }
+                        wake = true;
+                    }
                 }
-                if ui_changed || had_events {
+            } else if script_ran {
+                let ui_fp = ui_state_fingerprint(&p.engine);
+                if ui_fp != p.last_ui_fp {
+                    p.last_ui_fp = ui_fp;
                     let epoch = self.next_epoch;
                     self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
                     (p.ui_epoch, p.persist_epoch) = (epoch, epoch);
@@ -1289,6 +1425,12 @@ impl RackAudio {
             stats.notes_refused += s.notes_refused;
             stats.events_refused += s.events_refused;
             stats.missing_frames += s.missing_frames;
+            if let Some(mask) = self.meters.active_notes.get_mut(n) {
+                *mask = p.held.active_mask();
+            }
+            if let Some(cc4) = self.meters.cc4.get_mut(n) {
+                *cc4 = p.engine.controller(4).unwrap_or(0);
+            }
             if let Some(buses) = self.meters.buses.get_mut(n) {
                 for (b, peak) in buses.iter_mut().enumerate() {
                     let [l, r] = p.engine.take_bus_peak(b);
@@ -1306,9 +1448,12 @@ impl RackAudio {
                 pan_gains(p.mix.gain, p.mix.pan)
             };
             let (l0, r0) = (p.cur_l, p.cur_r);
-            let (m0, m1) = (self.cur_master, self.master);
-            let settled = l0 == tgt_l && r0 == tgt_r && m0 == m1;
+            let (m0, m1) = (master_start, master_tgt);
+            let alpha = self.mix_smooth;
+            let settled =
+                (l0 - tgt_l).abs() <= 1e-6 && (r0 - tgt_r).abs() <= 1e-6 && (m0 - m1).abs() <= 1e-6;
             let active_gain = l0 != 0.0 || r0 != 0.0 || tgt_l != 0.0 || tgt_r != 0.0;
+            let mut end_lr = None;
             if active_gain {
                 let base_out = usize::from(p.mix.output);
                 let single_src = if was_parallel {
@@ -1329,8 +1474,17 @@ impl RackAudio {
                         ) {
                             if settled {
                                 mix_into(out, src, tgt_l, tgt_r, m1, peak);
+                                end_lr = Some((tgt_l, tgt_r));
                             } else {
-                                mix_into_ramped(out, src, (l0, tgt_l), (r0, tgt_r), (m0, m1), peak);
+                                end_lr = Some(mix_into_ramped(
+                                    out,
+                                    src,
+                                    (l0, tgt_l),
+                                    (r0, tgt_r),
+                                    (m0, m1),
+                                    alpha,
+                                    peak,
+                                ));
                             }
                             if out_idx < OUTPUTS {
                                 written_outputs |= 1u16 << out_idx;
@@ -1345,15 +1499,29 @@ impl RackAudio {
                 ) {
                     if settled {
                         mix_into(out, src, tgt_l, tgt_r, m1, peak);
+                        end_lr = Some((tgt_l, tgt_r));
                     } else {
-                        mix_into_ramped(out, src, (l0, tgt_l), (r0, tgt_r), (m0, m1), peak);
+                        end_lr = Some(mix_into_ramped(
+                            out,
+                            src,
+                            (l0, tgt_l),
+                            (r0, tgt_r),
+                            (m0, m1),
+                            alpha,
+                            peak,
+                        ));
                     }
                     if base_out < OUTPUTS {
                         written_outputs |= 1u16 << base_out;
                     }
                 }
             }
-            (p.cur_l, p.cur_r) = (tgt_l, tgt_r);
+            (p.cur_l, p.cur_r) = end_lr.unwrap_or_else(|| {
+                (
+                    advance_smooth(l0, tgt_l, alpha, frames),
+                    advance_smooth(r0, tgt_r, alpha, frames),
+                )
+            });
             if profiling {
                 add_stage(&mut stage_ns, PerfStage::HostMixOutput, ns_since_opt(t_mix));
             }
@@ -1364,14 +1532,6 @@ impl RackAudio {
                 && let Some(mut pending) = finished.recalling.take()
             {
                 pending.recalling.engine = Some(finished.engine);
-                for f in finished.outgoing.into_iter().flatten() {
-                    send_return(
-                        &self.channels.retired,
-                        &self.channels.wake_tick,
-                        &mut self.dropped,
-                        f.engine,
-                    );
-                }
                 send_return(
                     &self.channels.recalled,
                     &self.channels.wake_tick,
@@ -1380,13 +1540,111 @@ impl RackAudio {
                 );
             }
         }
+        // Render rack-level fading outgoing engines (from both `Command::Install`
+        // and `Command::Remove` / `Rack::restore`) across all their frozen stems
+        // at their frozen `(cur_l, cur_r)` gains and output pairs.
+        let t_fade_pool = profiling.then(std::time::Instant::now);
+        let alpha = self.mix_smooth;
+        for f_slot in &mut self.fading {
+            let Some(f) = f_slot.as_mut() else { continue };
+            if f.left == 0 {
+                if let Some(done) = f_slot.take() {
+                    match self.channels.retired.send(done.engine) {
+                        Ok(()) => self.channels.wake_tick.store(true, Ordering::Release),
+                        Err(engine) => {
+                            *f_slot = Some(FadingOut { engine, ..done });
+                        }
+                    }
+                }
+                continue;
+            }
+            let stems = f.stems.clamp(1, OUTPUTS);
+            let start_left = f.left;
+            let total = f.total.max(1) as f32;
+            let base_out = usize::from(f.output);
+            if stems > 1 {
+                let mut stem_slices: [&mut [[f32; 2]]; OUTPUTS] =
+                    std::array::from_fn(|_| &mut [][..]);
+                for (dst, buf) in stem_slices
+                    .iter_mut()
+                    .zip(self.stem_scratch.iter_mut().take(stems))
+                {
+                    if let Some(slice) = buf.get_mut(..frames) {
+                        *dst = slice;
+                    }
+                }
+                if let Some(active) = stem_slices.get_mut(..stems) {
+                    f.engine.process_multi(active, &[]);
+                }
+                for (idx, stem_buf) in self.stem_scratch.iter().take(stems).enumerate() {
+                    let out_idx = base_out + idx;
+                    if let (Some(out), Some(src)) = (
+                        self.outputs
+                            .get_mut(out_idx)
+                            .and_then(|o| o.get_mut(..frames)),
+                        stem_buf.get(..frames),
+                    ) {
+                        mix_fading_out(
+                            out,
+                            src,
+                            (f.cur_l, f.cur_r),
+                            (master_start, master_tgt),
+                            alpha,
+                            start_left,
+                            total,
+                        );
+                        if out_idx < OUTPUTS {
+                            written_outputs |= 1u16 << out_idx;
+                        }
+                    }
+                }
+            } else if let Some(tail) = self.tail.get_mut(..frames) {
+                f.engine.process(tail, &[]);
+                if let Some(out) = self
+                    .outputs
+                    .get_mut(base_out)
+                    .and_then(|o| o.get_mut(..frames))
+                {
+                    mix_fading_out(
+                        out,
+                        tail,
+                        (f.cur_l, f.cur_r),
+                        (master_start, master_tgt),
+                        alpha,
+                        start_left,
+                        total,
+                    );
+                    if base_out < OUTPUTS {
+                        written_outputs |= 1u16 << base_out;
+                    }
+                }
+            }
+            f.left = start_left.saturating_sub(frames as u32);
+            if f.left == 0
+                && let Some(done) = f_slot.take()
+            {
+                match self.channels.retired.send(done.engine) {
+                    Ok(()) => self.channels.wake_tick.store(true, Ordering::Release),
+                    Err(engine) => {
+                        *f_slot = Some(FadingOut { engine, ..done });
+                    }
+                }
+            }
+        }
+        if profiling {
+            add_stage(
+                &mut stage_ns,
+                PerfStage::VoiceFxFilters,
+                ns_since_opt(t_fade_pool),
+            );
+        }
         self.routed = routed;
         self.panic = false;
         self.played.clear();
         if let (Some((Play::Running, quarters, _)), Some(bpm)) = (&mut self.transport, self.tempo) {
             *quarters += frames as f64 / self.rate * f64::from(bpm) / 60.0;
         }
-        self.cur_master = self.master;
+        self.cur_master = advance_smooth(master_start, master_tgt, self.mix_smooth, frames);
         self.dirty_outputs = written_outputs;
         let mut mark = written_outputs;
         while mark != 0 {
@@ -1401,7 +1659,14 @@ impl RackAudio {
         while peak_mask != 0 {
             let idx = peak_mask.trailing_zeros() as usize;
             peak_mask &= peak_mask - 1;
-            if let Some(o) = self.outputs.get(idx).and_then(|o| o.get(..frames)) {
+            let gain = self.output_gains.get(idx).copied().unwrap_or(1.0);
+            if let Some(o) = self.outputs.get_mut(idx).and_then(|o| o.get_mut(..frames)) {
+                if (gain - 1.0).abs() > 1e-6 {
+                    for s in o.iter_mut() {
+                        s[0] *= gain;
+                        s[1] *= gain;
+                    }
+                }
                 stereo_peak(o, &mut self.meters.master);
             }
         }
@@ -1432,7 +1697,7 @@ impl RackAudio {
         stats.perf = *self.perf.snapshot();
         self.channels.meters.publish(&self.meters);
         self.channels.stats.publish(&stats);
-        self.meters = Meters::default();
+        self.meters.clear();
     }
 
     /// Returns the part index if `cmd` mutates a part's state and must stay
@@ -1470,7 +1735,11 @@ impl RackAudio {
             | Command::Play(_)
             | Command::Capture(_)
             | Command::Look(_)
-            | Command::ReadEdit(_) => None,
+            | Command::ReadEdit(_)
+            | Command::OutputGains(_)
+            | Command::MidiPorts(_)
+            | Command::CcRoute { .. }
+            | Command::ClearCcRoutes => None,
         }
     }
 
@@ -1516,7 +1785,11 @@ impl RackAudio {
             | Command::Panic
             | Command::Play(_)
             | Command::Macro { .. }
-            | Command::Unpurged { .. } => true,
+            | Command::Unpurged { .. }
+            | Command::OutputGains(_)
+            | Command::MidiPorts(_)
+            | Command::CcRoute { .. }
+            | Command::ClearCcRoutes => true,
         }
     }
 
@@ -1570,53 +1843,28 @@ impl RackAudio {
             } => {
                 let fp = script_fingerprint(&engine);
                 let epoch = self.alloc_epoch();
-                if let Some(slot) = self.parts.get_mut(part) {
+                if part < self.parts.len() {
                     if let Some(bpm) = self.tempo {
                         engine.set_tempo(bpm);
                     }
-                    let (mut outgoing, mut gone, mut superseded_recall) =
-                        ([None, None], None, None);
-                    if let Some(mut old) = slot.take() {
-                        superseded_recall = old.recalling.take();
-                        let level = superseded_recall
+                    let old = self.parts.get_mut(part).and_then(Option::take);
+                    engine.set_render_mode(self.mode);
+                    if let Some(slot) = self.parts.get_mut(part) {
+                        *slot = Some(Playing::new(engine, mix, generation, fp, epoch));
+                    }
+                    self.publish_epochs(part, epoch);
+                    if let Some(mut old) = old {
+                        let superseded_recall = old.recalling.take();
+                        let scale = superseded_recall
                             .as_ref()
                             .map_or(1.0, |r| r.left as f32 / r.total.max(1) as f32);
-                        old.engine.reset();
-                        let [mut a, mut b] = old.outgoing;
-                        for f in [&mut a, &mut b].into_iter().flatten() {
-                            f.gain *= level;
+                        self.enqueue_fading(old, scale);
+                        if let Some(pending) = superseded_recall {
+                            ret!(self.channels.recalled, pending.recalling);
                         }
-                        let mut all = [
-                            Some(Fading {
-                                engine: old.engine,
-                                left: self.fade,
-                                gain: level,
-                            }),
-                            a,
-                            b,
-                        ];
-                        all.sort_by_key(|f| std::cmp::Reverse(f.as_ref().map_or(0, |f| f.left)));
-                        let [a, b, c] = all;
-                        (outgoing, gone) = ([a, b], c);
-                    }
-                    engine.set_render_mode(self.mode);
-                    *slot = Some(Playing::new(engine, mix, generation, fp, epoch, outgoing));
-                    self.publish_epochs(part, epoch);
-                    if let Some(pending) = superseded_recall {
-                        ret!(self.channels.recalled, pending.recalling);
-                    }
-                    if let Some(gone) = gone {
-                        ret!(self.channels.retired, gone.engine);
                     }
                 } else {
-                    self.retire(Some(Playing::new(
-                        engine,
-                        mix,
-                        generation,
-                        fp,
-                        epoch,
-                        [None, None],
-                    )));
+                    self.retire(Some(Playing::new(engine, mix, generation, fp, epoch)));
                 }
             }
             Command::Zones {
@@ -1629,6 +1877,7 @@ impl RackAudio {
                     if let Some(racks) = &mut swap.racks {
                         p.engine.swap_racks(racks);
                     }
+                    p.persist_after_process = true;
                 }
                 ret!(self.channels.zones.done, swap);
             }
@@ -1661,10 +1910,8 @@ impl RackAudio {
                         let old = std::mem::replace(&mut prev.recalling, recalling);
                         p.recalling = Some(prev);
                         ret!(self.channels.recalled, old);
-                    } else if !p.mix.silent
-                        && (p.audible
-                            || p.engine.active_voices() > 0
-                            || p.outgoing.iter().any(Option::is_some))
+                    } else if (!p.mix.silent || p.cur_l != 0.0 || p.cur_r != 0.0)
+                        && (p.audible || p.engine.active_voices() > 0)
                     {
                         p.recalling = Some(PendingRecall {
                             recalling,
@@ -1674,9 +1921,6 @@ impl RackAudio {
                     } else {
                         if let Some(p) = self.parts.get_mut(part).and_then(Option::take) {
                             recalling.engine = Some(p.engine);
-                            for f in p.outgoing.into_iter().flatten() {
-                                ret!(self.channels.retired, f.engine);
-                            }
                         }
                         ret!(self.channels.recalled, recalling);
                     }
@@ -1696,12 +1940,21 @@ impl RackAudio {
                 ret!(self.channels.filed, (part, generation, reply));
             }
             Command::Remove { part, generation } => {
-                let old = self
+                if let Some(mut old) = self
                     .parts
                     .get_mut(part)
                     .filter(|slot| slot.as_ref().is_some_and(|p| p.generation == generation))
-                    .and_then(Option::take);
-                self.retire(old);
+                    .and_then(Option::take)
+                {
+                    let superseded_recall = old.recalling.take();
+                    let scale = superseded_recall
+                        .as_ref()
+                        .map_or(1.0, |r| r.left as f32 / r.total.max(1) as f32);
+                    self.enqueue_fading(old, scale);
+                    if let Some(pending) = superseded_recall {
+                        ret!(self.channels.recalled, pending.recalling);
+                    }
+                }
             }
             Command::Multi(engine) => {
                 if let Some(old) = std::mem::replace(&mut self.multi, engine) {
@@ -1739,6 +1992,34 @@ impl RackAudio {
                 }
             }
             Command::Master(gain) => self.master = gain,
+            Command::OutputGains(gains) => {
+                for (dst, g) in self.output_gains.iter_mut().zip(gains) {
+                    *dst = if g.is_finite() {
+                        g.clamp(0.0, 16.0)
+                    } else {
+                        1.0
+                    };
+                }
+            }
+            Command::MidiPorts(map) => self.midi_ports = map,
+            Command::CcRoute { idx, route } => {
+                if let Some(slot) = self.cc_routes.get_mut(idx) {
+                    let was = slot.is_some();
+                    let now = route.is_some();
+                    *slot = route;
+                    match (was, now) {
+                        (false, true) => self.active_cc_routes += 1,
+                        (true, false) => {
+                            self.active_cc_routes = self.active_cc_routes.saturating_sub(1)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Command::ClearCcRoutes => {
+                self.cc_routes.fill(None);
+                self.active_cc_routes = 0;
+            }
             Command::Tempo(bpm) => self.set_tempo(bpm),
             Command::Panic => self.panic(),
             Command::Play(event) => {
@@ -1815,17 +2096,24 @@ impl RackAudio {
                 cell,
                 text,
             } => {
-                self.run_ui_cmd(part, generation, Some(ui_seq), true, |p| {
-                    match cell {
-                        Some(cell) => {
-                            if let Some(vm) = p.engine.vm_mut(slot) {
-                                vm.set_text(cell as usize, *text);
-                            }
+                self.run_ui_cmd(part, generation, Some(ui_seq), true, |p| match cell {
+                    Some(cell) => {
+                        if let Some(vm) = p.engine.vm_mut(slot) {
+                            vm.set_text(cell as usize, *text);
                         }
-                        None => p.engine.set_picked(slot, id, *text),
+                        p.engine.set_click(slot, id, [false; 3], 0);
+                        p.engine.set_control(slot, id, 0);
                     }
-                    p.engine.set_click(slot, id, [false; 3], 0);
-                    p.engine.set_control(slot, id, 0);
+                    None => {
+                        if let Ok(n) = u32::try_from(id)
+                            && p.engine.set_widget_text(slot, n, text.as_str())
+                        {
+                        } else {
+                            p.engine.set_picked(slot, id, *text);
+                            p.engine.set_click(slot, id, [false; 3], 0);
+                            p.engine.set_control(slot, id, 0);
+                        }
+                    }
                 });
                 ret!(self.channels.typed, text);
             }
@@ -1981,6 +2269,118 @@ impl RackAudio {
         }
     }
 
+    /// Moves a replaced or removed engine into the pre-allocated rack-level
+    /// fading pool so all its stems fade out smoothly at its frozen stereo gains.
+    fn enqueue_fading(&mut self, old: Playing, extra_scale: f32) {
+        let scale = extra_scale.clamp(0.0, 1.0);
+        let (cur_l, cur_r) = (old.cur_l * scale, old.cur_r * scale);
+        if (cur_l == 0.0 && cur_r == 0.0) || (!old.audible && old.engine.active_voices() == 0) {
+            // Check silent early-return *before* flushing completed `fading` slots so
+            // `can_execute`'s `retired.room() >= 1` guarantee is never consumed first.
+            match self.channels.retired.send(old.engine) {
+                Ok(()) => self.channels.wake_tick.store(true, Ordering::Release),
+                Err(engine) => {
+                    if let Some(empty) = self.fading.iter_mut().find(|s| s.is_none()) {
+                        *empty = Some(FadingOut {
+                            engine,
+                            cur_l: 0.0,
+                            cur_r: 0.0,
+                            output: old.mix.output,
+                            stems: 1,
+                            left: 0,
+                            total: 1,
+                        });
+                    } else {
+                        self.dropped += 1;
+                        drop(engine);
+                    }
+                }
+            }
+            return;
+        }
+        // Flush already-completed fading slots only while keeping >= 1 slot spare.
+        for f_slot in &mut self.fading {
+            if self.channels.retired.room() <= 1 {
+                break;
+            }
+            if f_slot.as_ref().is_some_and(|f| f.left == 0)
+                && let Some(done) = f_slot.take()
+            {
+                match self.channels.retired.send(done.engine) {
+                    Ok(()) => self.channels.wake_tick.store(true, Ordering::Release),
+                    Err(engine) => *f_slot = Some(FadingOut { engine, ..done }),
+                }
+            }
+        }
+        let stems = old.engine.output_count().clamp(1, OUTPUTS);
+        let mut engine = old.engine;
+        engine.reset();
+        let entry = FadingOut {
+            engine,
+            cur_l,
+            cur_r,
+            output: old.mix.output,
+            stems,
+            left: self.fade,
+            total: self.fade.max(1),
+        };
+        let used = self.fading.iter().filter(|s| s.is_some()).count();
+        // Under rapid-switch pressure, smoothly accelerate the quietest/oldest
+        // active tail so slots clear before hard-eviction is ever needed.
+        if used >= FADING_POOL.saturating_sub(4) {
+            let mut best_idx = None;
+            let mut best_score = f32::INFINITY;
+            for (idx, slot) in self.fading.iter().enumerate() {
+                if let Some(f) = slot
+                    && f.left > self.emergency_fade
+                {
+                    let frac = f.left as f32 / f.total.max(1) as f32;
+                    let score = frac * f.cur_l.abs().max(f.cur_r.abs());
+                    if score < best_score {
+                        best_score = score;
+                        best_idx = Some(idx);
+                    }
+                }
+            }
+            if let Some(idx) = best_idx
+                && let Some(f) = self.fading.get_mut(idx).and_then(Option::as_mut)
+            {
+                let frac = f.left as f32 / f.total.max(1) as f32;
+                f.cur_l *= frac;
+                f.cur_r *= frac;
+                f.left = self.emergency_fade;
+                f.total = self.emergency_fade.max(1);
+            }
+        }
+        if let Some(free) = self.fading.iter_mut().find(|s| s.is_none()) {
+            *free = Some(entry);
+            return;
+        }
+        // Pool completely full (16+ simultaneous switches): evict quietest/shortest tail.
+        let mut victim_idx = 0usize;
+        let mut victim_score = f32::INFINITY;
+        for (idx, slot) in self.fading.iter().enumerate() {
+            if let Some(f) = slot {
+                let frac = f.left as f32 / f.total.max(1) as f32;
+                let score = frac * f.cur_l.abs().max(f.cur_r.abs());
+                if score < victim_score {
+                    victim_score = score;
+                    victim_idx = idx;
+                }
+            }
+        }
+        if let Some(slot) = self.fading.get_mut(victim_idx)
+            && let Some(evicted) = slot.replace(entry)
+        {
+            send_return(
+                &self.channels.retired,
+                &self.channels.wake_tick,
+                &mut self.dropped,
+                evicted.engine,
+            );
+        }
+    }
+
     fn retire(&mut self, old: Option<Playing>) {
         if let Some(mut p) = old {
             if let Some(pending) = p.recalling.take() {
@@ -1997,14 +2397,6 @@ impl RackAudio {
                 &mut self.dropped,
                 p.engine,
             );
-            for f in p.outgoing.into_iter().flatten() {
-                send_return(
-                    &self.channels.retired,
-                    &self.channels.wake_tick,
-                    &mut self.dropped,
-                    f.engine,
-                );
-            }
         }
     }
 }
@@ -2175,6 +2567,56 @@ fn listens(channel: u8, e: &Event) -> bool {
     }
 }
 
+fn listens_mapped(channel: u8, e: &Event, midi_ports: Option<&[u8; 64]>) -> bool {
+    let Some(map) = midi_ports else {
+        return listens(channel, e);
+    };
+    match (channel, e.channel()) {
+        (0, _) | (_, None) => true,
+        (_, Some(c)) if e.port().is_none() => {
+            let mapped = map.get(usize::from(c)).copied().unwrap_or(c);
+            (channel - 1) % 16 == mapped % 16
+        }
+        _ => e.port_channel().is_some_and(|pc| {
+            let mapped = map.get(usize::from(pc)).copied().unwrap_or(pc);
+            mapped + 1 == channel
+        }),
+    }
+}
+
+fn midi_program_change(e: &Event) -> Option<u8> {
+    let Event::Ump([w0, w1]) = *e else {
+        return None;
+    };
+    match w0 >> 28 {
+        2 if ((w0 >> 20) & 0xF) == 0xC => Some(((w0 >> 8) & 0x7F) as u8),
+        4 if ((w0 >> 20) & 0xF) == 0xC => Some(((w1 >> 24) & 0x7F) as u8),
+        _ => None,
+    }
+}
+
+/// Extracts `(channel, cc_number, cc_value_7bit)` from a MIDI 1.0 or MIDI 2.0 CC UMP.
+fn midi_control_change(e: &Event) -> Option<(u8, u8, u8)> {
+    let Event::Ump([w0, w1]) = *e else {
+        return None;
+    };
+    match w0 >> 28 {
+        2 if ((w0 >> 20) & 0xF) == 0xB => {
+            let ch = ((w0 >> 16) & 0xF) as u8;
+            let cc = ((w0 >> 8) & 0x7F) as u8;
+            let val = (w0 & 0x7F) as u8;
+            Some((ch, cc, val))
+        }
+        4 if ((w0 >> 20) & 0xF) == 0xB => {
+            let ch = ((w0 >> 16) & 0xF) as u8;
+            let cc = ((w0 >> 8) & 0x7F) as u8;
+            let val = ((w1 >> 25) & 0x7F) as u8;
+            Some((ch, cc, val))
+        }
+        _ => None,
+    }
+}
+
 /// Applies a mixer's slot edit in place: bypass, or one send level of a
 /// send-levels slot. Allocates nothing; an empty or absent slot is left.
 fn edit_slot(
@@ -2291,7 +2733,7 @@ mod perf_gate_tests {
         let mut plan = kontra_engine::Plan::new(vec![z], 16);
         plan.groups = vec![kontra_engine::Group::standard()];
         let engine = Box::new(Engine::new(Arc::new(plan), rack.store.client(), rate));
-        audio.parts[0] = Some(Playing::new(engine, Mix::DEFAULT, 1, 0, 1, [None, None]));
+        audio.parts[0] = Some(Playing::new(engine, Mix::DEFAULT, 1, 0, 1));
 
         // Block 1 (256 frames): note on -> writes non-zero audio to output 0.
         let note_on = Event::NoteOn {
@@ -2410,14 +2852,7 @@ mod perf_gate_tests {
         };
 
         // 1. Baseline: Part 0 without multi-script attenuation.
-        audio.parts[0] = Some(Playing::new(
-            part0_loud,
-            Mix::DEFAULT,
-            1,
-            0,
-            1,
-            [None, None],
-        ));
+        audio.parts[0] = Some(Playing::new(part0_loud, Mix::DEFAULT, 1, 0, 1));
         let note = Event::NoteOn {
             note: HostNote {
                 port: 0,
@@ -2450,14 +2885,7 @@ on midi_in
 end on
 "#;
         rack.set_multi_ksp(&[multi_src]);
-        audio.parts[0] = Some(Playing::new(
-            part0_muted,
-            Mix::DEFAULT,
-            2,
-            0,
-            2,
-            [None, None],
-        ));
+        audio.parts[0] = Some(Playing::new(part0_muted, Mix::DEFAULT, 2, 0, 2));
         audio.process(256, &[(0, note)]);
         let mut quiet_rms = rms_of(&audio, 256);
         for _ in 0..4 {
@@ -2592,14 +3020,7 @@ end on
         };
 
         // 1. Baseline: filter wide open (16 kHz) passes 2.4 kHz + 4.8 kHz cleanly.
-        audio.parts[0] = Some(Playing::new(
-            part_bright,
-            Mix::DEFAULT,
-            1,
-            0,
-            1,
-            [None, None],
-        ));
+        audio.parts[0] = Some(Playing::new(part_bright, Mix::DEFAULT, 1, 0, 1));
         audio.process(256, &[(0, note)]);
         let mut bright_rms = 0.0f32;
         for _ in 0..16 {
@@ -2619,7 +3040,7 @@ on midi_in
 end on
 "#;
         rack.set_multi_ksp(&[multi_src]);
-        audio.parts[0] = Some(Playing::new(part_dark, Mix::DEFAULT, 2, 0, 2, [None, None]));
+        audio.parts[0] = Some(Playing::new(part_dark, Mix::DEFAULT, 2, 0, 2));
         audio.process(256, &[(0, note)]);
         let mut dark_rms = 0.0f32;
         for _ in 0..16 {
@@ -2745,7 +3166,6 @@ end on
                     (p_idx + 1) as u64,
                     0,
                     (p_idx + 1) as u64,
-                    [None, None],
                 ));
             }
             (rack, audio)

@@ -1184,3 +1184,73 @@ fn rapid_retrigger_preserves_envelope_continuity_without_step_click() {
         second[31][0]
     );
 }
+
+#[test]
+fn dfd_missing_frames_recovery_fades_in_without_step_click_n3() {
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let frames = 16_384u64;
+    let bytes: Vec<u8> = (0..frames)
+        .flat_map(|_| [0.8f32.to_le_bytes(), 0.8f32.to_le_bytes()])
+        .flatten()
+        .collect();
+    let key = BlobKey {
+        file: "dfd_missing_declick".into(),
+        offset: 0,
+        fmt: FMT,
+    };
+    // Load with ZERO pinned ranges so initial read misses and outputs zeros!
+    let sample = store
+        .load(&key, Arc::new(MemSource::new(FMT, bytes)), frames, &[])
+        .unwrap();
+    let region = Region {
+        mix: None,
+        table: None,
+        sample: Arc::clone(&sample),
+        start: 0,
+        end: frames,
+        loops: Default::default(),
+        reverse: false,
+    };
+    let client = store.client();
+    let mut voice = Voice::allocate();
+    voice.set_sample_rate(48_000);
+    let mut scratch = Scratch::allocate();
+    voice.start(start(region, 1.0, Ahdsr::GATE));
+
+    // Render first 64 frames before DFD page is resident -> missing_frames > 0, audio = 0.0.
+    let mut out = Vec::new();
+    let mut blk = [[0.0f32; 2]; 64];
+    voice.render(&mut scratch, &client, 0, &mut blk);
+    out.extend_from_slice(&blk);
+    assert!(
+        voice.missing_frames() > 0,
+        "expected unresident DFD page to report missing frames"
+    );
+
+    // Wait for the background DFD scheduler to stream the requested page in,
+    // then render until audio recovers to full level (0.8).
+    let mut recovered = false;
+    for b in 1..200u64 {
+        if !recovered {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        blk.fill([0.0; 2]);
+        voice.render(&mut scratch, &client, b * 64, &mut blk);
+        out.extend_from_slice(&blk);
+        if blk[63][0] > 0.75 {
+            recovered = true;
+            break;
+        }
+    }
+    assert!(recovered, "expected DFD page to become resident and play");
+    // Verify smooth half-cosine recovery: max sample-to-sample step must be tiny
+    // (nowhere near the 0.8 full-scale snap click!).
+    let max_step = out
+        .windows(2)
+        .map(|w| (w[1][0] - w[0][0]).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_step < 0.03,
+        "DFD missing->resident recovery snapped with click: max_step={max_step}"
+    );
+}

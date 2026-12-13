@@ -16,6 +16,9 @@ pub enum Library {
         dir: PathBuf,
         extras: BTreeMap<String, PathBuf>,
     },
+    DecentSampler {
+        dir: PathBuf,
+    },
 }
 
 impl Library {
@@ -42,6 +45,14 @@ impl Library {
             Self::Toontrack {
                 dir: path.to_path_buf(),
                 extras: BTreeMap::new(),
+            }
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dspreset"))
+        {
+            Self::DecentSampler {
+                dir: path.parent().unwrap_or(path).to_path_buf(),
             }
         } else {
             Self::Kontakt(Resources::open(path))
@@ -72,6 +83,29 @@ impl Library {
                     return kontra_format_toontrack::layout::read_asset_bytes(edir, inner);
                 }
                 kontra_format_toontrack::layout::read_asset_bytes(dir, path)
+            }
+            Self::DecentSampler { dir } => {
+                let rel = Path::new(path);
+                if path.is_empty()
+                    || rel.is_absolute()
+                    || rel.components().any(|c| {
+                        matches!(
+                            c,
+                            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                        )
+                    })
+                {
+                    return None;
+                }
+                let root = std::fs::canonicalize(&*dir).ok()?;
+                let full = std::fs::canonicalize(dir.join(rel)).ok()?;
+                if !full.starts_with(&root) {
+                    return None;
+                }
+                if !std::fs::metadata(&full).ok()?.is_file() {
+                    return None;
+                }
+                std::fs::read(&full).ok()
             }
         }
     }

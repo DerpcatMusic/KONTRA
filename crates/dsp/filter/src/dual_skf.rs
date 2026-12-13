@@ -75,8 +75,9 @@ impl DualSkf {
     #[must_use]
     pub fn new(settings: DualSkfSettings, rate: u32) -> Self {
         let rate_f = rate.max(1) as f32;
-        let hp_hz = settings.hp_hz.clamp(10.0, 0.48 * rate_f);
-        let lp_hz = settings.lp_hz.clamp(10.0, 0.48 * rate_f);
+        let max_hz = (0.48 * rate_f).max(10.0);
+        let hp_hz = settings.hp_hz.clamp(10.0, max_hz);
+        let lp_hz = settings.lp_hz.clamp(10.0, max_hz);
         let hp_res = settings.hp_res.clamp(0.0, 1.0);
         let lp_res = settings.lp_res.clamp(0.0, 1.0);
         let drive = settings.drive.max(0.05);
@@ -124,9 +125,10 @@ impl DualSkf {
             self.mix.set_tau(SMOOTH_TAU_S, rate_f);
             self.gain.set_tau(SMOOTH_TAU_S, rate_f);
         }
+        let max_hz = (0.48 * rate_f).max(10.0);
         self.settings = DualSkfSettings {
-            hp_hz: settings.hp_hz.clamp(10.0, 0.48 * rate_f),
-            lp_hz: settings.lp_hz.clamp(10.0, 0.48 * rate_f),
+            hp_hz: settings.hp_hz.clamp(10.0, max_hz),
+            lp_hz: settings.lp_hz.clamp(10.0, max_hz),
             hp_res: settings.hp_res.clamp(0.0, 1.0),
             lp_res: settings.lp_res.clamp(0.0, 1.0),
             drive: settings.drive.max(0.05),

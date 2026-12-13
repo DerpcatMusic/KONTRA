@@ -67,6 +67,24 @@ pub enum SustainPedal {
     Holds,
     /// Nothing: the scripts hold notes themselves.
     ToScripts,
+    /// Holds released notes and suppresses retriggering keys already held by the pedal.
+    SustainNoRetrigger,
+    /// Toggle/latch mode: each rising edge of CC #64 toggles hold state on or off.
+    Hold,
+    /// Controller only: CC #64 drives modulation without holding notes.
+    CcOnly,
+}
+
+/// Who evaluates group start options (round robin, cycle random, key/CC gates).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GroupStart {
+    /// Kontakt's built-in group start criteria run on every note.
+    #[default]
+    System,
+    /// `SET_CONDITION(NO_SYS_SCRIPT_GROUP_START)`: scripts govern groups via
+    /// `allow_group`/`disallow_group`, bypassing group start criteria.
+    Scripted,
 }
 
 /// Which counter a round robin steps.
@@ -114,6 +132,8 @@ pub enum Atom {
         group: u32,
         ms: u32,
     },
+    /// Only triggers while the host transport is playing.
+    SequencerOnly,
 }
 
 /// What a crossfade or a range reads.
@@ -211,6 +231,9 @@ pub mod mod_bits {
     pub const ZONE_MIX: u32 = 1 << 9;
     pub const LFO_PARAM: u32 = 1 << 10;
     pub const ROUTE_INTENSITY: u32 = 1 << 11;
+    pub const SOURCE_PARAM: u32 = 1 << 12;
+    pub const STEP_MOD: u32 = 1 << 13;
+    pub const SIDECHAIN: u32 = 1 << 14;
 }
 
 /// Computes the [`mod_bits`] summary mask for a slice of group modulation routes.
@@ -225,7 +248,10 @@ pub fn compute_mod_mask(mods: &[ir::Mod]) -> u32 {
             ir::ParamAddr::Pan => mod_bits::PAN,
             ir::ParamAddr::SampleStart => mod_bits::SAMPLE_START,
             ir::ParamAddr::LoopShift { .. } => mod_bits::LOOP_SHIFT,
-            ir::ParamAddr::EnvelopeStage { .. } => mod_bits::ENV_STAGE,
+            ir::ParamAddr::EnvelopeStage { .. }
+            | ir::ParamAddr::FlexStageLevel { .. }
+            | ir::ParamAddr::FlexStageTime { .. }
+            | ir::ParamAddr::FlexStageSlope { .. } => mod_bits::ENV_STAGE,
             ir::ParamAddr::FilterCutoff { .. }
             | ir::ParamAddr::FilterResonance { .. }
             | ir::ParamAddr::EqBandGain { .. }
@@ -234,7 +260,12 @@ pub fn compute_mod_mask(mods: &[ir::Mod]) -> u32 {
             ir::ParamAddr::AmpEnvelope => mod_bits::AMP_ENV,
             ir::ParamAddr::ZoneMix { .. } => mod_bits::ZONE_MIX,
             ir::ParamAddr::LfoParam { .. } => mod_bits::LFO_PARAM,
-            ir::ParamAddr::RouteIntensity { .. } => mod_bits::ROUTE_INTENSITY,
+            ir::ParamAddr::RouteIntensity { .. } | ir::ParamAddr::LegacyAddIntensity { .. } => {
+                mod_bits::ROUTE_INTENSITY
+            }
+            ir::ParamAddr::SourceParam(_) => mod_bits::SOURCE_PARAM,
+            ir::ParamAddr::StepModStepAmp { .. } => mod_bits::STEP_MOD,
+            ir::ParamAddr::SidechainLevel { .. } => mod_bits::SIDECHAIN,
             ir::ParamAddr::BusSend { .. } => 0,
         }
     })
@@ -297,6 +328,19 @@ pub struct Group {
     /// Pitch key tracking (`1` follows the key, `0` none); a script's
     /// tracking set moves it live.
     pub keytrack: f64,
+    /// Optional 0-based MIDI channel filter (`None` = omni).
+    pub midi_channel: Option<u8>,
+    /// Group amplifier polarity inversion (`-1.0`).
+    pub phase_invert: bool,
+    /// Group amplifier stereo L/R channel swap.
+    pub swap_lr: bool,
+    /// Optional direct output stem override (`Some(0)` = main bypassing insert rack,
+    /// `Some(n)` = direct stem `n`, `None` = normal bus routing).
+    pub direct_out: Option<u8>,
+    /// Bitmask of tempo-synced breakpoint envelopes (`bit i` = `envelopes[i]`).
+    pub env_tempo_sync_mask: u32,
+    /// Bitmask of one-shot LFOs (`bit i` = `lfos[i]`).
+    pub lfo_oneshot_mask: u32,
     /// What it gives each of its zones.
     pub zones: ZoneRules,
 }
@@ -364,6 +408,490 @@ pub fn bus(groups: &[Group], zone: &Zone) -> usize {
 }
 
 impl Group {
+    /// Reference `(root_key, sample_rate)` for oscillator zones so `step / OSC_PERIOD == freq_hz / host_rate`.
+    pub const OSC_PITCH: (u8, u32) = (69, (440.0 * kontra_voice::OSC_PERIOD) as u32);
+
+    /// Maps an [`ir::Generator`] into its prepared voice oscillator or granular
+    /// specification (single source of truth for prepare and engine tests).
+    #[allow(clippy::type_complexity)]
+    #[must_use]
+    pub fn voice_from_ir(
+        g_spec: &ir::Generator,
+    ) -> (
+        Option<(kontra_voice::Oscillator, f64)>,
+        Option<(Option<usize>, kontra_voice::GranularSpec)>,
+    ) {
+        use kontra_voice::{GranularMode, GranularSpec, OscWave, Oscillator, SynthCore, SynthKind};
+        let finite = |x: f32| if x.is_finite() { f64::from(x) } else { 0.0 };
+        let synth = |kind: SynthKind, p: [f32; 36], u: [u8; 8], tune: f32, phase: f32| {
+            (
+                Some((
+                    Oscillator::new(OscWave::Synth(SynthCore { kind, p, u }), phase),
+                    finite(tune),
+                )),
+                None,
+            )
+        };
+        let mut p = [0.0f32; 36];
+        let mut u = [0u8; 8];
+        match *g_spec {
+            ir::Generator::Oscillator {
+                wave,
+                tune_semitones,
+                phase,
+            } => {
+                let ow = match wave {
+                    ir::Wave::Sine => OscWave::Sine,
+                    ir::Wave::Saw => OscWave::Saw,
+                    ir::Wave::Ramp => OscWave::Ramp,
+                    ir::Wave::Square { width } => OscWave::Square { width },
+                    ir::Wave::Triangle => OscWave::Triangle,
+                    ir::Wave::Random => OscWave::Noise,
+                    ir::Wave::Multi { .. } | ir::Wave::Chaos { .. } => OscWave::Sine,
+                };
+                (
+                    Some((Oscillator::new(ow, phase), finite(tune_semitones))),
+                    None,
+                )
+            }
+            ir::Generator::Granular {
+                sample,
+                grain_ms,
+                density,
+                position,
+                pitch_semitones,
+                spread,
+            } => (
+                None,
+                Some((
+                    Some(sample),
+                    GranularSpec {
+                        grain_ms,
+                        density,
+                        position,
+                        pitch_semitones,
+                        spread,
+                        ..GranularSpec::default()
+                    },
+                )),
+            ),
+            ir::Generator::Additive {
+                max_harmonics,
+                even_odd,
+                slope,
+                dissonance,
+                beating,
+                comb_freq,
+                comb_depth,
+                cutoff_hz,
+                filter_q,
+                filter_type,
+                filter_order,
+                harm_shift,
+                freq_shift,
+                stretch,
+                phase_spread,
+                start_phase,
+                detune,
+                voices,
+                safe_bass,
+                tune_semitones,
+            } => {
+                p[..14].copy_from_slice(&[
+                    even_odd,
+                    slope,
+                    dissonance,
+                    beating,
+                    comb_freq,
+                    comb_depth,
+                    cutoff_hz,
+                    filter_q,
+                    harm_shift,
+                    freq_shift,
+                    stretch,
+                    phase_spread,
+                    start_phase,
+                    detune,
+                ]);
+                u[..5].copy_from_slice(&[
+                    max_harmonics.clamp(1, 64) as u8,
+                    filter_type,
+                    filter_order,
+                    voices,
+                    u8::from(safe_bass),
+                ]);
+                synth(SynthKind::Additive, p, u, tune_semitones, start_phase)
+            }
+            ir::Generator::UnisonSaw {
+                num_oscs,
+                detune,
+                detune_curve,
+                detune_keytrack,
+                blend,
+                pan_spread,
+                phase_spread,
+                mod_depth,
+                mod_speed,
+                osc_mode,
+                stack_mode,
+                tune_semitones,
+            } => {
+                p[..8].copy_from_slice(&[
+                    detune,
+                    detune_curve,
+                    detune_keytrack,
+                    blend,
+                    pan_spread,
+                    phase_spread,
+                    mod_depth,
+                    mod_speed,
+                ]);
+                u[..3].copy_from_slice(&[num_oscs, osc_mode, stack_mode]);
+                synth(SynthKind::UnisonSaw, p, u, tune_semitones, 0.0)
+            }
+            ir::Generator::Wavefolder {
+                harmonic,
+                timbre,
+                symmetry,
+                rounding,
+                order,
+                freq_mod,
+                depth_mod,
+                phase_mod,
+                wav_mod,
+                type_mod,
+                ratio,
+                sine_type,
+                filter_mode,
+                gate,
+                auto_gate,
+                resonance,
+                tune_semitones,
+            } => {
+                p[..10].copy_from_slice(&[
+                    harmonic, timbre, symmetry, rounding, freq_mod, depth_mod, phase_mod, ratio,
+                    gate, resonance,
+                ]);
+                u[..6].copy_from_slice(&[
+                    order,
+                    wav_mod,
+                    type_mod,
+                    sine_type,
+                    filter_mode,
+                    u8::from(auto_gate),
+                ]);
+                synth(SynthKind::Wavefolder, p, u, tune_semitones, 0.0)
+            }
+            ir::Generator::PhaseDistortion {
+                depth,
+                inflexion,
+                shape,
+                symmetry,
+                swing,
+                scale,
+                fuzz,
+                random,
+                oversampling,
+                tune_semitones,
+            } => {
+                p[..7].copy_from_slice(&[depth, inflexion, symmetry, swing, scale, fuzz, random]);
+                u[..2].copy_from_slice(&[shape, oversampling]);
+                synth(SynthKind::PhaseDistortion, p, u, tune_semitones, 0.0)
+            }
+            ir::Generator::Fm3Op {
+                morph,
+                depth,
+                balance,
+                feedback_b,
+                feedback_c,
+                shift_b,
+                shift_c,
+                warp_b,
+                warp_c,
+                ring_mod,
+                transient,
+                shape,
+                oversampling,
+                tune_semitones,
+            } => {
+                p[..11].copy_from_slice(&[
+                    morph, depth, balance, feedback_b, feedback_c, shift_b, shift_c, warp_b,
+                    warp_c, ring_mod, transient,
+                ]);
+                u[..2].copy_from_slice(&[shape, oversampling]);
+                synth(SynthKind::Fm3Op, p, u, tune_semitones, 0.0)
+            }
+            ir::Generator::FormantPulse {
+                formant,
+                formant_shift,
+                num_formants,
+                pulse_width,
+                resonance,
+                mode,
+                phoneme,
+                mod_type,
+                mod_depth,
+                mod_rate,
+                morph_time,
+                tune_semitones,
+            } => {
+                p[..8].copy_from_slice(&[
+                    formant,
+                    formant_shift,
+                    pulse_width,
+                    resonance,
+                    phoneme,
+                    mod_depth,
+                    mod_rate,
+                    morph_time,
+                ]);
+                u[..3].copy_from_slice(&[num_formants, mode, mod_type]);
+                synth(SynthKind::FormantPulse, p, u, tune_semitones, 0.0)
+            }
+            ir::Generator::PluckedString {
+                decay,
+                brightness,
+                excitation_brightness,
+                excitation_cutoff,
+                noise_volume,
+                pick_position,
+                pick_depth,
+                coupling,
+                detune,
+                num_strings,
+                inharmonicity,
+                harmonic_damp,
+                hf_bridge_loss,
+                stereo,
+                sustained,
+                tune_semitones,
+            } => {
+                p[..13].copy_from_slice(&[
+                    decay,
+                    brightness,
+                    excitation_brightness,
+                    excitation_cutoff,
+                    noise_volume,
+                    pick_position,
+                    pick_depth,
+                    coupling,
+                    detune,
+                    inharmonicity,
+                    harmonic_damp,
+                    hf_bridge_loss,
+                    stereo,
+                ]);
+                u[..2].copy_from_slice(&[num_strings, u8::from(sustained)]);
+                synth(SynthKind::PluckedString, p, u, tune_semitones, 0.0)
+            }
+            ir::Generator::BowedModal {
+                bow_force,
+                bow_velocity,
+                bow_position,
+                bow_volume,
+                bridge_volume,
+                absorption,
+                air_absorption,
+                decay,
+                dynamic_friction,
+                hysteresis,
+                inharmonicity,
+                tension_mult,
+                instrument,
+                stroke_freq,
+                tune_semitones,
+            } => {
+                p[..13].copy_from_slice(&[
+                    bow_force,
+                    bow_velocity,
+                    bow_position,
+                    bow_volume,
+                    bridge_volume,
+                    absorption,
+                    air_absorption,
+                    decay,
+                    dynamic_friction,
+                    hysteresis,
+                    inharmonicity,
+                    tension_mult,
+                    stroke_freq,
+                ]);
+                u[0] = instrument;
+                synth(SynthKind::BowedModal, p, u, tune_semitones, 0.0)
+            }
+            ir::Generator::HarmonicResonator {
+                band_coarse,
+                band_fine,
+                band_gain,
+                band_coupling,
+                band_enable,
+                attack_time,
+                decay_time,
+                decay_scaling,
+                gain_noise,
+                gain_transient,
+                gain_texture,
+                noise_cutoff,
+                noise_on,
+                tone,
+                tilt,
+                mix,
+                width,
+                tune_semitones,
+            } => {
+                p[0..6].copy_from_slice(&band_coarse);
+                p[6..12].copy_from_slice(&band_fine);
+                p[12..18].copy_from_slice(&band_gain);
+                p[18..24].copy_from_slice(&band_coupling);
+                p[24..35].copy_from_slice(&[
+                    attack_time,
+                    decay_time,
+                    decay_scaling,
+                    gain_noise,
+                    gain_transient,
+                    gain_texture,
+                    noise_cutoff,
+                    tone,
+                    tilt,
+                    mix,
+                    width,
+                ]);
+                for (dst, &en) in u[..6].iter_mut().zip(&band_enable) {
+                    *dst = u8::from(en);
+                }
+                u[6] = u8::from(noise_on);
+                synth(SynthKind::HarmonicResonator, p, u, tune_semitones, 0.0)
+            }
+            ir::Generator::AdaptiveStretch {
+                sample,
+                sample_start,
+                sample_start_ms,
+                window_ms,
+                tempo_mult,
+                pitch_semitones,
+                transient_sens,
+                legato,
+            } => (
+                None,
+                Some((
+                    sample,
+                    GranularSpec {
+                        pitch_semitones,
+                        mode: GranularMode::AdaptiveStretch([
+                            sample_start,
+                            sample_start_ms,
+                            window_ms,
+                            tempo_mult,
+                            transient_sens,
+                            f32::from(u8::from(legato)),
+                        ]),
+                        ..GranularSpec::default()
+                    },
+                )),
+            ),
+            ir::Generator::SpectralScrub {
+                sample,
+                position,
+                direction,
+                speed,
+                pitch_semitones,
+                noise_mix,
+                sin_mix,
+                transient_mix,
+                envelope_preserve,
+                preserve_stereo,
+                window_ms,
+                window_overlap,
+            } => (
+                None,
+                Some((
+                    sample,
+                    GranularSpec {
+                        position,
+                        pitch_semitones,
+                        mode: GranularMode::SpectralScrub([
+                            direction,
+                            speed,
+                            noise_mix,
+                            sin_mix,
+                            transient_mix,
+                            envelope_preserve,
+                            f32::from(u8::from(preserve_stereo)),
+                            window_ms,
+                            window_overlap,
+                        ]),
+                        ..GranularSpec::default()
+                    },
+                )),
+            ),
+            ir::Generator::DualTexture {
+                sample,
+                gain1,
+                gain2,
+                pan1,
+                pan2,
+                pitch1,
+                pitch2,
+                highpass_hz,
+                lowpass_hz,
+                bandpass_hz,
+                bandwidth,
+                bp_on,
+                peak_on,
+                peak_freq_hz,
+                peak_gain_db,
+                peak_q,
+                mix,
+                width,
+                sample_start,
+                random_start,
+                legato,
+                tune_semitones,
+            } => (
+                None,
+                Some((
+                    sample,
+                    GranularSpec {
+                        pitch_semitones: tune_semitones,
+                        mode: GranularMode::DualTexture([
+                            gain1,
+                            gain2,
+                            pan1,
+                            pan2,
+                            pitch1,
+                            pitch2,
+                            highpass_hz,
+                            lowpass_hz,
+                            bandpass_hz,
+                            bandwidth,
+                            f32::from(u8::from(bp_on)),
+                            f32::from(u8::from(peak_on)),
+                            peak_freq_hz,
+                            peak_gain_db,
+                            peak_q,
+                            mix,
+                            width,
+                            sample_start,
+                            random_start,
+                            f32::from(u8::from(legato)),
+                        ]),
+                        ..GranularSpec::default()
+                    },
+                )),
+            ),
+            ir::Generator::Pcm { .. } | ir::Generator::Wavetable(_) => (None, None),
+        }
+    }
+
+    /// Configures `self.oscillator` and `self.granular` from an [`ir::Generator`],
+    /// returning the oscillator semitone offset when an oscillator core is active.
+    pub fn apply_ir_generator(&mut self, g_spec: &ir::Generator) -> Option<f64> {
+        let (osc, gran) = Self::voice_from_ir(g_spec);
+        self.oscillator = osc.map(|(o, _)| o);
+        self.granular = gran.map(|(_, s)| s);
+        osc.map(|(_, t)| t)
+    }
+
     /// Recomputes [`Self::mod_mask`] from [`Self::mods`].
     pub fn refresh_mod_mask(&mut self) {
         self.mod_mask = compute_mod_mask(&self.mods);
@@ -435,6 +963,21 @@ impl Group {
                 ir::ParamAddr::LfoParam { lfo, .. } if target_source == ir::Source::Lfo(lfo) => {
                     self.reads(m.route.source, cc)
                 }
+                ir::ParamAddr::LegacyAddIntensity { of } if of == target_source => {
+                    self.reads(m.route.source, cc)
+                }
+                ir::ParamAddr::FlexStageLevel { envelope, .. }
+                | ir::ParamAddr::FlexStageTime { envelope, .. }
+                | ir::ParamAddr::FlexStageSlope { envelope, .. }
+                    if target_source == ir::Source::Envelope(envelope) =>
+                {
+                    self.reads(m.route.source, cc)
+                }
+                ir::ParamAddr::StepModStepAmp { shaper, .. }
+                    if matches!(source, ir::Source::Shaped(n) if shaper.is_none_or(|s| s == n)) =>
+                {
+                    self.reads(m.route.source, cc)
+                }
                 _ => false,
             })
     }
@@ -475,6 +1018,12 @@ impl Group {
             glide: None,
             mod_sync: ModSync::default(),
             keytrack: 1.0,
+            midi_channel: None,
+            phase_invert: false,
+            swap_lr: false,
+            direct_out: None,
+            env_tempo_sync_mask: 0,
+            lfo_oneshot_mask: 0,
             zones: ZoneRules::PLAIN,
         }
     }
@@ -855,6 +1404,10 @@ pub struct Plan {
     pub release_zones: ReleaseZones,
     /// What the sustain pedal does; [`SustainPedal::Holds`] unless a script takes it over.
     pub sustain_pedal: SustainPedal,
+    /// Whether CC #120 (All Sounds Off) and CC #123 (All Notes Off) are honored.
+    pub accept_all_notes_off: bool,
+    /// Who evaluates group start options; [`GroupStart::System`] unless `NO_SYS_SCRIPT_GROUP_START`.
+    pub group_start: GroupStart,
     /// Convolution responses at the engine's rate, by [`ir::Instrument::impulses`]
     /// index; `None` when unreadable.
     pub impulses: Vec<Option<Response>>,
@@ -964,6 +1517,7 @@ impl Plan {
     /// The engine takes it only while it builds: a stem is graph shape.
     pub fn route_bus(&mut self, value: i32, generic: i32) -> bool {
         let stem = match value {
+            -2 => Some(ir::Bus::BYPASS_INSERTS),
             -1 => Some(0),
             v => u8::try_from(v).ok().filter(|&s| s < Self::STEMS),
         };
@@ -973,18 +1527,20 @@ impl Plan {
         ) {
             (Some(stem), Some(bus)) => {
                 bus.output = stem;
+                bus.to_main = stem != ir::Bus::BYPASS_INSERTS;
                 true
             }
             _ => false,
         }
     }
 
-    /// The stem the bus `generic` addresses plays on, -1 for the main.
+    /// The stem the bus `generic` addresses plays on, -1 for the main, -2 for bypass insert FX.
     #[must_use]
     pub fn bus_output_par(&self, generic: i32) -> Option<i32> {
         let bus = self.buses.get(Self::bus_at(generic)?)?;
         Some(match bus.output {
             0 => -1,
+            ir::Bus::BYPASS_INSERTS => -2,
             n => i32::from(n),
         })
     }
@@ -1042,6 +1598,8 @@ impl Plan {
             recalled: false,
             release_zones: ReleaseZones::AtRelease,
             sustain_pedal: SustainPedal::Holds,
+            accept_all_notes_off: true,
+            group_start: GroupStart::System,
             impulses: Vec::new(),
             impulse_laws: Vec::new(),
             responses: Vec::new(),

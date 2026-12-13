@@ -30,7 +30,7 @@ impl KontaktPatch {
             KontaktPreset::KontaktV42(p) => Some(p.program),
             KontaktPreset::Kon5(p) => Some(p.program),
             KontaktPreset::Kon6(p) => Some(p.program),
-            KontaktPreset::Kon7(p) => Some(p.program),
+            KontaktPreset::Kon7(p) | KontaktPreset::Kon8(p) => Some(p.program),
             KontaktPreset::NKM(_) => None,
             KontaktPreset::Unsupported(_) => None,
         })

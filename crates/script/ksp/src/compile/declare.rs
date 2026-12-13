@@ -275,7 +275,22 @@ impl<'a> Compiler<'a> {
             }
         }
         match home {
-            Home::Const(_) | Home::Poly(_) => {}
+            Home::Const(_) => {}
+            Home::Poly(n) => {
+                if d.list {
+                    return Err(Error::new(d.span, "a scalar takes one value"));
+                }
+                if let Some(init) = d.init.first() {
+                    if ty == Ty::Text {
+                        return Err(Error::new(
+                            init.span,
+                            "a string is declared without a value",
+                        ));
+                    }
+                    self.expr_as(init, ty)?;
+                    self.emit(Op::StorePolyDefault(n));
+                }
+            }
             Home::Cell(_) | Home::Text(_) => {
                 if d.list {
                     return Err(Error::new(d.span, "a scalar takes one value"));

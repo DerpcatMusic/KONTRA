@@ -1,24 +1,11 @@
 //! Offline shaping of a convolution response before it plays: low and high
-//! cuts for its early and late parts with a crossfade between them, and a
-//! volume envelope. Every step is linear and time-invariant, so shaping the
-//! response equals shaping the wet path. The filters are second-order
-//! Butterworths run once forward; the crossfade is cos² over 50 ms.
-
-/// Low and high cut Hz of the early and late parts, and where (a fraction
-/// of the length) the late part takes over; `None` filters it all as late.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cuts {
     pub early: [f32; 2],
     pub late: [f32; 2],
     pub crossover: Option<f32>,
 }
-
-/// A low cut at or below this is open.
 const OPEN_LOW_HZ: f32 = 20.0;
-
-/// A bilinear Butterworth low- or high-pass over `x`; a low-pass above
-/// 0.45 of the rate or a high-pass at or below 20 Hz (the open setting)
-/// passes, as does a corner that is not a positive number.
 fn butterworth(x: &mut [f32], rate: u32, hz: f32, high_pass: bool) {
     let w = hz / rate.max(1) as f32;
     if !w.is_finite() || w <= 0.0 || (!high_pass && w > 0.45) || (high_pass && hz <= OPEN_LOW_HZ) {
@@ -43,16 +30,12 @@ fn butterworth(x: &mut [f32], rate: u32, hz: f32, high_pass: bool) {
         *v = if y.abs() < 1e-20 { 0.0 } else { y };
     }
 }
-
-/// `x` through one part's `[low cut, high cut]`.
 fn pass(x: &[f32], rate: u32, [low, high]: [f32; 2]) -> Vec<f32> {
     let mut y = x.to_vec();
     butterworth(&mut y, rate, high, false);
     butterworth(&mut y, rate, low, true);
     y
 }
-
-/// One channel through its early and late cuts.
 #[must_use]
 pub fn cut(x: &[f32], rate: u32, c: &Cuts) -> Vec<f32> {
     let Some(at) = c.crossover.filter(|_| c.early != c.late) else {
@@ -61,7 +44,6 @@ pub fn cut(x: &[f32], rate: u32, c: &Cuts) -> Vec<f32> {
     let (early, late) = (pass(x, rate, c.early), pass(x, rate, c.late));
     let len = x.len();
     let at = ((len as f32 * at.clamp(0.0, 1.0)) + 0.5) as usize;
-    // Early before the fade, late after it, cos² across 50 ms around `at`.
     let width = (rate as f32 * 0.05 + 0.5).floor().max(1.0);
     let start = at as f32 - width / 2.0;
     early
@@ -81,12 +63,6 @@ pub fn cut(x: &[f32], rate: u32, c: &Cuts) -> Vec<f32> {
         })
         .collect()
 }
-
-/// Where a response's early part ends, as a fraction of its length, as
-/// measured natively: blocks of 2 ms and windows of 0.3 s over the energy
-/// of the mono sum, and the split falls where the windows' spread (their
-/// energies' second moment over the squared mean) settles below its mean
-/// over the first 30 dB of decay. Not real-time: allocates.
 #[must_use]
 pub fn split(channels: [&[f32]; 2], rate: u32) -> f32 {
     let [l, r] = channels;
@@ -97,7 +73,6 @@ pub fn split(channels: [&[f32]; 2], rate: u32) -> f32 {
         .iter()
         .map(|&v| ((f64::from(v) - mean) / 2.0).abs())
         .collect();
-    // From a frame before the first sound to the last.
     let onset = d
         .iter()
         .position(|&v| v != 0.0)
@@ -118,7 +93,6 @@ pub fn split(channels: [&[f32]; 2], rate: u32) -> f32 {
     let (hop, window) = (rate * 0.002, rate * 0.3);
     let (hop_n, window_n) = (hop as usize, window as usize);
     let scan = ((span - window) / hop).max(0.0) as usize;
-    // Energy decay: what remains from each block on, over the whole.
     let mut decay: Vec<f64> = if y.len() < hop_n || hop_n == 0 {
         vec![y.iter().sum()]
     } else {
@@ -139,7 +113,6 @@ pub fn split(channels: [&[f32]; 2], rate: u32) -> f32 {
             .get(i)
             .map_or(0.0, |v| if whole > 0.0 { v / whole } else { *v })
     };
-    // Each window's energies' second moment over their squared mean.
     let mut sums = vec![(0.0, 0.0)];
     for v in &y {
         let (a, b) = sums.last().copied().unwrap_or_default();
@@ -172,7 +145,6 @@ pub fn split(channels: [&[f32]; 2], rate: u32) -> f32 {
     let i60 = to(1e-6, i30);
     let mean = (0..i30).map(stat).sum::<f64>() / i30.max(1) as f64;
     let settled = (0..i60).find(|&i| stat(i) <= mean).unwrap_or(i60);
-    // Back from -60 dB while the windows stay below the mean.
     let mut tail = i60;
     while tail > 0 && stat(tail) < mean {
         tail -= 1;
@@ -191,10 +163,6 @@ pub fn split(channels: [&[f32]; 2], rate: u32) -> f32 {
     };
     (at + onset) as f32 / len.max(1) as f32
 }
-
-/// Scales `channels` by eight knots `[time fraction, dB]`, interpolated in
-/// amplitude between neighbours in time; frames outside the knots keep
-/// their level.
 pub fn envelope(channels: [&mut [f32]; 2], knots: [[f32; 2]; 8]) {
     let mut knots = knots.map(|[x, db]| (x.clamp(0.0, 1.0), 10f32.powf(db / 20.0)));
     knots.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -217,28 +185,16 @@ pub fn envelope(channels: [&mut [f32]; 2], knots: [[f32; 2]; 8]) {
         }
     }
 }
-
-/// Taps either side of an output frame, counted at the lower rate.
 const HALF: usize = 32;
-/// Kernel phases per input frame; a tap reads between two of them.
 const PHASES: usize = 512;
-/// The passband edge as a share of the lower Nyquist.
 const CUTOFF: f64 = 0.97;
-/// Kaiser β: stopband about 80 dB down.
 const BETA: f64 = 8.0;
-/// The most phases a rational ratio may need for its exact polyphase
-/// filter (44.1 to 48 kHz needs 160); past it, the tabled kernel.
 const MOST_PHASES: usize = 4096;
-
-/// `c` at rate `from` to rate `to`, at most `max` frames, through a
-/// Kaiser-windowed sinc that passes up to [`CUTOFF`] of the lower Nyquist.
-/// Not real-time: allocates.
 #[must_use]
 pub fn resample(c: &[f32], from: u32, to: u32, max: usize) -> Vec<f32> {
     if from == to || from == 0 || to == 0 {
         return c.iter().copied().take(max).collect();
     }
-    // Input frames per output frame; the cutoff follows the lower rate.
     let ratio = f64::from(from) / f64::from(to);
     let scale = ratio.recip().min(1.0);
     let band = CUTOFF * scale;
@@ -257,8 +213,6 @@ pub fn resample(c: &[f32], from: u32, to: u32, max: usize) -> Vec<f32> {
     let g = gcd(from, to);
     let (up, down) = ((to / g) as usize, (from / g) as usize);
     if up <= MOST_PHASES {
-        // Output n sits `(n·down mod up)/up` past input `n·down div up`: one
-        // exact row of taps per phase, each output a single dot.
         let reach = width.ceil() as usize;
         let len = 2 * reach + 1;
         let rows: Vec<f32> = (0..up)
@@ -307,15 +261,9 @@ pub fn resample(c: &[f32], from: u32, to: u32, max: usize) -> Vec<f32> {
         })
         .collect()
 }
-
 fn gcd(a: u32, b: u32) -> u32 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
-
-/// `x` at `ratio` times its length, pitch kept: Hann grains of 1024 frames
-/// read at `1/ratio` of where they are written, overlap-added every 256 and
-/// divided by the windows' sum. A response's tail is noise, so grains need
-/// no alignment. Not real-time: allocates.
 #[must_use]
 pub fn stretch(x: &[f32], ratio: f32) -> Vec<f32> {
     const GRAIN: usize = 1024;
@@ -334,7 +282,6 @@ pub fn stretch(x: &[f32], ratio: f32) -> Vec<f32> {
     let mut sum = vec![0.0f32; len];
     let mut at = 0usize;
     while at < len + GRAIN {
-        // The grain written from `at − GRAIN/2` reads around `at / ratio`.
         let centre = (at as f64 / f64::from(ratio)) as i64;
         for (i, w) in window.iter().enumerate() {
             let o = at as i64 + i as i64 - (GRAIN / 2) as i64;
@@ -356,20 +303,13 @@ pub fn stretch(x: &[f32], ratio: f32) -> Vec<f32> {
     }
     out
 }
-
-/// Early/Late reflection crossover boundary (`IRC_ER_LR_BOUNDARY`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum ErLrBoundary {
-    /// Automatically estimate the ER/LR boundary via energy moment [`split`].
     #[default]
     Auto,
-    /// Explicit normalized fraction of the IR length (`0.0..=1.0`).
     Fraction(f32),
-    /// Explicit time offset from the start of the IR in milliseconds.
     Ms(f32),
 }
-
-/// Resolves an [`ErLrBoundary`] into a normalized `0.0..=1.0` split fraction.
 #[must_use]
 pub fn resolve_boundary(channels: [&[f32]; 2], rate: u32, boundary: ErLrBoundary) -> f32 {
     match boundary {
@@ -382,9 +322,6 @@ pub fn resolve_boundary(channels: [&[f32]; 2], rate: u32, boundary: ErLrBoundary
         }
     }
 }
-
-/// Filters `x` with separate early `[low_hz, high_hz]` and late `[low_hz, high_hz]`
-/// cuts across an explicit boundary fraction (`None` applies `late` globally).
 #[must_use]
 pub fn cut_with_boundary(
     x: &[f32],
@@ -403,9 +340,6 @@ pub fn cut_with_boundary(
         },
     )
 }
-
-/// Resamples `c` by `S.Rate` factor `srate` (`0.1..=4.0`; `< 1.0` lowers rate / lengthens,
-/// `> 1.0` raises rate / shortens) using Kaiser-windowed sinc anti-aliasing. Not RT-safe.
 #[must_use]
 pub fn resample_ratio(c: &[f32], srate: f32, max: usize) -> Vec<f32> {
     if (srate - 1.0).abs() < 1e-4 || !srate.is_finite() || srate <= 0.0 {
@@ -415,24 +349,15 @@ pub fn resample_ratio(c: &[f32], srate: f32, max: usize) -> Vec<f32> {
     let from = (BASE * srate.clamp(0.1, 4.0)).round().max(100.0) as u32;
     resample(c, from, BASE as u32, max)
 }
-
-/// Parametric IR amplitude envelope (`attack/hold/decay`, fade-in/out, optional 8-knot dB curve).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IrEnvelope {
-    /// Linear ramp-in time in milliseconds (`0.0` = instant).
     pub attack_ms: f32,
-    /// Full-level hold plateau after attack, in milliseconds (`0.0` = none).
     pub hold_ms: f32,
-    /// Exponential decay time to -60 dB after hold, in milliseconds (`0.0` = infinite/off).
     pub decay_ms: f32,
-    /// Cosine fade-in window in milliseconds (`0.0` = none).
     pub fade_in_ms: f32,
-    /// Cosine fade-out window at the end of the IR in milliseconds (`0.0` = none).
     pub fade_out_ms: f32,
-    /// Optional 8-knot `[fraction, dB]` amplitude envelope applied after AHDSR.
     pub knots: Option<[[f32; 2]; 8]>,
 }
-
 impl Default for IrEnvelope {
     fn default() -> Self {
         Self {
@@ -445,8 +370,6 @@ impl Default for IrEnvelope {
         }
     }
 }
-
-/// Applies [`IrEnvelope`] in place to stereo IR buffers at `rate` Hz.
 pub fn apply_envelope(channels: [&mut [f32]; 2], rate: u32, env: &IrEnvelope) {
     let rate_f = rate.max(1) as f32;
     let att_n = (env.attack_ms.max(0.0) * 0.001 * rate_f).round() as usize;
@@ -459,7 +382,6 @@ pub fn apply_envelope(channels: [&mut [f32]; 2], rate: u32, env: &IrEnvelope) {
     } else {
         0.0
     };
-
     let [c0, c1] = channels;
     for ch in [c0 as &mut [f32], c1 as &mut [f32]] {
         let len = ch.len();
@@ -489,28 +411,17 @@ pub fn apply_envelope(channels: [&mut [f32]; 2], rate: u32, env: &IrEnvelope) {
         envelope([c0, c1], knots);
     }
 }
-
-/// Complete offline IR shaping specification (`S.Rate`, `IRC_ER_LR_BOUNDARY`, cuts, envelope, time).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IrShapeParams {
-    /// Sample-rate scaling (`S.Rate`, `1.0` = native).
     pub srate: f32,
-    /// ER/LR crossover boundary.
     pub boundary: ErLrBoundary,
-    /// Early `[low_cut_hz, high_cut_hz]`.
     pub early_cuts: [f32; 2],
-    /// Late `[low_cut_hz, high_cut_hz]`.
     pub late_cuts: [f32; 2],
-    /// IR amplitude envelope.
     pub envelope: IrEnvelope,
-    /// Optional pre-delay in milliseconds (`0.0` = none).
     pub predelay_ms: f32,
-    /// Time-stretch factor (`1.0` = unity).
     pub stretch: f32,
-    /// Reverse the IR before playback.
     pub reverse: bool,
 }
-
 impl Default for IrShapeParams {
     fn default() -> Self {
         Self {
@@ -525,9 +436,6 @@ impl Default for IrShapeParams {
         }
     }
 }
-
-/// Applies `S.Rate`, time stretch, reverse, ER/LR boundary filtering, envelope, and pre-delay
-/// to a stereo IR offline. Not RT-safe.
 #[must_use]
 pub fn shape_stereo_ir(
     left: &[f32],
@@ -550,7 +458,6 @@ pub fn shape_stereo_ir(
     l = cut_with_boundary(&l, rate, params.early_cuts, params.late_cuts, Some(frac));
     r = cut_with_boundary(&r, rate, params.early_cuts, params.late_cuts, Some(frac));
     apply_envelope([&mut l, &mut r], rate, &params.envelope);
-
     let pre = (params.predelay_ms.max(0.0) * 0.001 * rate.max(1) as f32).round() as usize;
     if pre > 0 {
         let mut pl = vec![0.0; (pre + l.len()).min(max_frames)];

@@ -26,6 +26,27 @@ pub enum EnvStage {
     Decay,
     Sustain,
     Release,
+    /// DBD (Decay-Break-Decay) envelope first decay time.
+    Decay1,
+    /// DBD envelope break level.
+    Break,
+    /// DBD envelope second decay time.
+    Decay2,
+}
+
+/// Source-mode parameter addressed by [`ParamAddr::SourceParam`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SourceParam {
+    /// Tone/Time Machine Pro formant shift (`formantShift`).
+    FormantShift,
+    /// Time/Tone Machine grain overlap / smoothing (`overlap`).
+    Overlap,
+    /// Time Machine grain size (`grainSize`).
+    GrainSize,
+    /// Time/Beat Machine playback speed (`grainSpeed`).
+    GrainSpeed,
+    /// Sample playback direction (`playDirection`, >= 0.5 toggles reverse).
+    PlayDirection,
 }
 
 /// LFO parameter addressed by [`ParamAddr::LfoParam`].
@@ -44,6 +65,8 @@ pub enum LfoParam {
     /// A tempo-synced rate moved `source × depth × 29` places along
     /// [`NOTE_LADDER`](crate::NOTE_LADDER) (rounded, held on it), live.
     Division,
+    /// Square/Multi-LFO pulse width modulated live by `source × depth` (`0.01..=0.99`).
+    PulseWidth,
 }
 
 /// The parameter a [`ModRoute`] moves.
@@ -111,6 +134,24 @@ pub enum ParamAddr {
     /// The level of send `send` (its index in [`Bus::sends`](crate::Bus::sends))
     /// scaled by the live `source`; a bus route.
     BusSend { send: u8 },
+    /// Live source-mode modulation (`formantShift`, `overlap`, `grainSize`,
+    /// `grainSpeed`, `playDirection`).
+    SourceParam(SourceParam),
+    /// Live StepMod step amplitude modulation (`step` in `0..32`; `shaper: None`
+    /// applies to every stepped StepMod shaper on the group).
+    StepModStepAmp { shaper: Option<u8>, step: u8 },
+    /// Live FlexEnv / FM7 stage level modulation (`stage` in `0..8`).
+    FlexStageLevel { envelope: u8, stage: u8 },
+    /// Live FlexEnv / FM7 stage duration modulation (`stage` in `0..8`).
+    FlexStageTime { envelope: u8, stage: u8 },
+    /// Live FlexEnv / FM7 stage slope/curve modulation (`stage` in `0..8`).
+    FlexStageSlope { envelope: u8, stage: u8 },
+    /// Legacy additive modulation intensity scaling on timed source `of`:
+    /// adds `x × depth` on top of the route intensity multiplier.
+    LegacyAddIntensity { of: Source },
+    /// Sidechain detector input gain modulation: `bus: Some(0..16)` for bus
+    /// sidechain `scLevelB00..15`, `bus: None` for program sidechain `scLevelPGM`.
+    SidechainLevel { bus: Option<u8> },
 }
 
 /// How a route turns `source × depth` into a move of its target.

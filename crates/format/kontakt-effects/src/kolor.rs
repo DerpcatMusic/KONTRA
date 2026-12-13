@@ -90,28 +90,31 @@ pub mod dirt {
 
     #[must_use]
     pub fn color_sat(d: Dirt) -> ir::ColorSat {
-        let blend = unit(d.blend);
-        let drive = unit(d.drive_a) * (1.0 - blend) + unit(d.drive_b) * blend;
-        let amount = unit(d.amount_a) * (1.0 - blend) + unit(d.amount_b) * blend;
-        let tilt = unit(d.tilt_a) * (1.0 - blend) + unit(d.tilt_b) * blend;
-        let bias = unit(d.bias_a) * (1.0 - blend) + unit(d.bias_b) * blend;
-        let safety = d.safety_a || d.safety_b;
-        let character =
-            ((d.mode_a.clamp(0, 2) * 3 + d.mode_b.clamp(0, 2) + d.routing.clamp(0, 2)) as u8) % 10;
-        ir::ColorSat {
-            character,
-            drive: (drive * (0.25 + 0.75 * amount)).clamp(0.0, 1.0),
-            boost: amount > 0.65,
-            boost_db: amount * 12.0,
-            bass_saver: if safety { 0.35 } else { 0.0 },
-            lpf_hz: exp_range(0.5 + 0.5 * tilt, 1_200.0, 20_000.0),
-            hpf_hz: if safety { 45.0 } else { 20.0 },
-            bass_db: eq_db(1.0 - tilt, 8.0),
-            mid_db: eq_db(bias, 6.0),
-            mid_hz: exp_range(blend, 600.0, 2_400.0),
-            mid_q: 1.0,
-            treble_db: eq_db(tilt, 8.0),
+        let routing = match d.routing.clamp(0, 2) {
+            1 => ir::DirtRouting::BToA,
+            2 => ir::DirtRouting::Parallel,
+            _ => ir::DirtRouting::AToB,
+        };
+        ir::ColorSat::dirt(ir::DirtConfig {
+            a: ir::DirtStage {
+                mode: d.mode_a.clamp(0, 2) as u8,
+                drive: unit(d.drive_a),
+                amount: unit(d.amount_a),
+                bias: unit(d.bias_a),
+                tilt: unit(d.tilt_a),
+                safety: d.safety_a,
+            },
+            b: ir::DirtStage {
+                mode: d.mode_b.clamp(0, 2) as u8,
+                drive: unit(d.drive_b),
+                amount: unit(d.amount_b),
+                bias: unit(d.bias_b),
+                tilt: unit(d.tilt_b),
+                safety: d.safety_b,
+            },
+            routing,
+            blend: unit(d.blend),
             mix: unit(d.mix),
-        }
+        })
     }
 }

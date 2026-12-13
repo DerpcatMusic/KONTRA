@@ -182,7 +182,8 @@ pub fn matrix(e: &ir::Effect) -> Gain {
             | ir::EffectKind::Stereo { .. } => IDENTITY,
         }
     };
-    let (o, d) = (e.output, e.dry);
+    let o = if e.output.is_finite() { e.output } else { 1.0 };
+    let d = if e.dry.is_finite() { e.dry } else { 0.0 };
     [
         [m[0][0] * o + d, m[0][1] * o],
         [m[1][0] * o, m[1][1] * o + d],

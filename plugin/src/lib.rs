@@ -77,7 +77,7 @@ pub struct KontraParams {
     /// free one ([`macros`]). Slot n is host id 2 + n, so sessions saved
     /// with the earlier eight macros keep theirs.
     #[param(id = 2, name = "#{i:03}", range = "linear(0, 1)", default = 0.0)]
-    pub slots: [FloatParam; 128],
+    pub slots: [FloatParam; 512],
     /// The rack as JSON ([`Saved`]): parts, presets, mix.
     #[persist = "rack"]
     pub saved: RwLock<String>,
@@ -213,6 +213,8 @@ pub struct Shared {
     shown: AtomicBool,
     /// The editor's Report tab is open: enables detailed per-stage audio profiling.
     report_open: AtomicBool,
+    /// The editor's Edit tab is open on at least one part: enables `Command::ReadEdit` readbacks.
+    edit_open: AtomicBool,
     /// Last `(part generation, view revision)` + macro/restore state at which
     /// `macros::release` / `macros::declare` ran, avoiding 20 Hz heap churn.
     macro_decl_rev: Mutex<Option<MacroDeclKey>>,
@@ -836,6 +838,8 @@ impl BackgroundTask for Tick {
         let latency = align::update(p.align.value(), rack);
         p.shared.latency.store(latency, Ordering::Relaxed);
         rack.show_interfaces(interfaces);
+        let want_edit = open_epoch.is_some() && p.shared.edit_open.load(Ordering::Acquire);
+        rack.set_edit_open(want_edit);
         // The host's automation of a macro moves its control, as the
         // player's move does. Only re-scan widgets when a part's generation,
         // view revision, or macro/restore state changed.
@@ -877,12 +881,13 @@ impl BackgroundTask for Tick {
             }
         }
         macros::send_targets(p, rack);
-        for (part, name, value) in macros::moved(p) {
+        for (part, name, cell, value) in macros::moved(p) {
             let tree = rack.parts().get(part).and_then(Option::as_ref);
             let tree = tree.and_then(|p| p.view.as_ref()).map(|v| v.tree());
             let widget = tree.and_then(|t| t.widgets.iter().position(|w| w.name == name));
             if let Some(widget) = widget {
-                rack.control(part, widget, None, value, Default::default());
+                let cell = cell.and_then(|c| u32::try_from(c).ok());
+                rack.control(part, widget, cell, value, Default::default());
             }
         }
         // The looks the scripts sent (a native_ui rebuild among them).
@@ -893,6 +898,9 @@ impl BackgroundTask for Tick {
             .store(browser.scanning(), Ordering::Release);
         let mut view = lock(&p.shared.view);
         view.applied = p.shared.ui_applied.load(Ordering::Acquire);
+        if let Some(exported) = rack.take_exported_midi() {
+            view.exported_midi = Some(exported);
+        }
         // A closed editor's copy only keeps the report; it catches up on
         // the first tick after the editor opens.
         let refreshed = match open_epoch {
@@ -1033,13 +1041,14 @@ impl Plugin for Kontra {
             t.position_beats,
             (t.time_sig_num, t.time_sig_den),
         );
+        let max_off = frames.saturating_sub(1) as u32;
         for e in events.lossless_iter() {
             let e = match e {
                 LosslessEventRef::Typed(e) => e,
                 LosslessEventRef::Exact(x) => {
                     if let Some(event) = input::exact(x) {
                         if s.input.len() < s.input.capacity() {
-                            s.input.push((x.sample_offset(), event));
+                            s.input.push((x.sample_offset().min(max_off), event));
                         }
                         continue;
                     }
@@ -1062,12 +1071,20 @@ impl Plugin for Kontra {
             } else if let Some(event) = input::event(e)
                 && s.input.len() < s.input.capacity()
             {
-                s.input.push((e.sample_offset, event));
+                s.input.push((e.sample_offset.min(max_off), event));
             }
         }
-        // The master ramps from the last block's gain to this one's.
+        // Sample-rate-invariant ~6 ms master gain smoother (invariant to DAW block
+        // size and macro/transport sub-chunk splits).
         let target = db_to_linear(p.volume.value());
-        let step = (target - s.gain) / frames.max(1) as f32;
+        let gain_alpha = {
+            let tau_frames = 0.006 * s.rate.max(1.0);
+            if tau_frames > 1.0 {
+                (1.0 - (-1.0 / tau_frames).exp()) as f32
+            } else {
+                1.0
+            }
+        };
         let mut peak = 0.0f32;
         for ch in 0..b.num_output_channels() {
             b.output(ch).fill(0.0);
@@ -1134,20 +1151,54 @@ impl Plugin for Kontra {
                 }
                 return ProcessStatus::Normal;
             }
+            let chunk_gain_start = s.gain;
+            let settled = (chunk_gain_start - target).abs() <= 1e-6;
+            let mut chunk_gain_end = target;
             for ch in 0..b.num_output_channels() {
                 let pair = audio.output(ch / 2, len);
                 let Some(out) = b.output(ch).get_mut(start..start + len) else {
                     continue;
                 };
-                for (n, (o, frame)) in out.iter_mut().zip(pair).enumerate() {
-                    let x = frame.get(ch % 2).copied().unwrap_or(0.0);
-                    *o = x * (s.gain + step * (start + n) as f32);
-                    peak = peak.max(o.abs());
+                if settled {
+                    for (o, frame) in out.iter_mut().zip(pair) {
+                        let x = frame.get(ch % 2).copied().unwrap_or(0.0);
+                        *o = x * target;
+                        peak = peak.max(o.abs());
+                    }
+                } else {
+                    let mut g = chunk_gain_start;
+                    for (o, frame) in out.iter_mut().zip(pair) {
+                        g += (target - g) * gain_alpha;
+                        let x = frame.get(ch % 2).copied().unwrap_or(0.0);
+                        *o = x * g;
+                        peak = peak.max(o.abs());
+                    }
+                    chunk_gain_end = if (g - target).abs() <= 1e-6 {
+                        target
+                    } else {
+                        g
+                    };
                 }
+            }
+            if !settled {
+                s.gain = if b.num_output_channels() == 0 {
+                    let mut g = chunk_gain_start;
+                    for _ in 0..len {
+                        g += (target - g) * gain_alpha;
+                    }
+                    if (g - target).abs() <= 1e-6 {
+                        target
+                    } else {
+                        g
+                    }
+                } else {
+                    chunk_gain_end
+                };
+            } else {
+                s.gain = target;
             }
             start += len;
         }
-        s.gain = target;
         cx.set_meter(&p.level, peak.min(1.0));
         // Event-driven wake: whenever audio returned a LookFrame/Capture/
         // request or advanced a part's UI/persist epoch, wake `Tick`
@@ -1405,6 +1456,83 @@ mod headless_restore_tests {
             blocks_to_first_active_tick <= 12,
             "idle->active transition must wake within ~50 ms (<=12 blocks), took {blocks_to_first_active_tick}"
         );
+    }
+
+    #[test]
+    fn process_clamps_boundary_sample_offset_and_smooths_master_gain_p2_3_c11() {
+        let dir = std::env::temp_dir().join(format!(
+            "kontra-p2-3-c11-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sfz = dir.join("tone.sfz");
+        std::fs::write(&sfz, "<region> sample=*sine key=60 ampeg_release=0.01\n").unwrap();
+        let saved = Saved::new(vec![SavedPart::new(
+            0,
+            sfz,
+            kontra_host::rack::Mix::DEFAULT,
+        )])
+        .write();
+
+        let params = KontraParams::default();
+        let init_cx = InitContext::new(None);
+        let mut dsp =
+            <Kontra as Plugin>::activate(&params, &AudioConfig::new(RATE, BLOCK), &init_cx)
+                .expect("activate");
+        *params.saved.write().unwrap() = saved;
+        params.restore();
+        Tick.run(&params);
+
+        // Start note 60 and let it sound.
+        let loud = block(&params, &mut dsp, &[note_on(60)]);
+        assert!(loud.iter().any(|&s| s.abs() > 0.05), "note must sound");
+
+        // C11: drop master volume by -40 dB and render a tiny 32-sample block;
+        // gain must still be smoothing smoothly (NOT snapped to 0.01 in 32 samples!).
+        params.volume.set_value(-40.0);
+        let mut out_l = vec![0.0f32; 32];
+        let mut out_r = vec![0.0f32; 32];
+        let mut outs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+        let mut buf = AudioBuffer::from_slices_checked(&[], &mut outs, 32);
+        let evs = EventList::with_capacity(4);
+        let transport = TransportInfo::default();
+        let mut out_evs = EventList::with_capacity(4);
+        let mut cx = ProcessContext::new(&transport, RATE, 32, &mut out_evs);
+        let _ = <Kontra as Plugin>::process(&mut dsp, &params, &mut buf, &evs, &mut cx);
+        assert!(
+            dsp.gain > 0.5,
+            "master gain must smooth over ~6 ms across 32-sample block, got {}",
+            dsp.gain
+        );
+
+        // Restore volume and verify Host P2-3: NoteOff at sample_offset == BLOCK (out-of-range!)
+        // is clamped to BLOCK - 1 instead of dropped!
+        params.volume.set_value(0.0);
+        for _ in 0..8 {
+            let _ = block(&params, &mut dsp, &[]);
+        }
+        let boundary_off = moose::prelude::Event::new(
+            BLOCK as u32,
+            EventBody::NoteOff {
+                group: 0,
+                channel: 0,
+                note: 60,
+                velocity: 0,
+            },
+        );
+        let _ = block(&params, &mut dsp, &[boundary_off]);
+        let mut tail = Vec::new();
+        for _ in 0..16 {
+            tail = block(&params, &mut dsp, &[]);
+        }
+        let tail_peak = tail.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(
+            tail_peak < 1e-3,
+            "boundary NoteOff at sample_offset==frames was dropped (Host P2-3): tail_peak={tail_peak}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -1,6 +1,6 @@
 //! True parallel and serial dual state-variable filters (`SV Par. LP/HP`, `SV Par. BP/BP`, `SV Ser. LP/HP`).
 
-use kontra_dsp_core::{Smoother, flush, flush_f32};
+use kontra_dsp_core::{Smoother, finite_clamp, flush, flush_f32};
 
 const SMOOTH_TAU_S: f32 = 0.005;
 
@@ -127,16 +127,22 @@ impl SvDual {
     #[must_use]
     pub fn new(settings: SvDualSettings, rate: u32) -> Self {
         let rate_f = rate.max(8_000) as f32;
-        let (f1, f2) = compute_cutoffs(settings.mode, settings.hz, settings.bandwidth, rate_f);
+        let hz = finite_clamp(settings.hz, 10.0, 0.48 * rate_f, 1000.0);
+        let bandwidth = finite_clamp(settings.bandwidth, -6.0, 8.0, 1.0);
+        let res = finite_clamp(settings.resonance, 0.0, 1.0, 0.0);
+        let morph = finite_clamp(settings.morph, 0.0, 1.0, 0.5);
+        let gain = finite_clamp(settings.gain, 0.0, 16.0, 1.0);
+        let (f1, f2) = compute_cutoffs(settings.mode, hz, bandwidth, rate_f);
         let g1 = cutoff_to_g(f1, rate_f);
         let g2 = cutoff_to_g(f2, rate_f);
-        let k = res_to_k(settings.resonance);
-        let morph = settings.morph.clamp(0.0, 1.0);
-        let gain = settings.gain;
+        let k = res_to_k(res);
         Self {
             settings: SvDualSettings {
-                resonance: settings.resonance.clamp(0.0, 1.0),
+                hz,
+                bandwidth,
+                resonance: res,
                 morph,
+                gain,
                 ..settings
             },
             rate: rate_f,
@@ -166,29 +172,37 @@ impl SvDual {
             self.morph.set_tau(SMOOTH_TAU_S, rate_f);
             self.gain.set_tau(SMOOTH_TAU_S, rate_f);
         }
-        let morph = settings.morph.clamp(0.0, 1.0);
-        let res = settings.resonance.clamp(0.0, 1.0);
+        let hz = finite_clamp(settings.hz, 10.0, 0.48 * self.rate, 1000.0);
+        let bandwidth = finite_clamp(settings.bandwidth, 0.0, 8.0, 1.0);
+        let morph = finite_clamp(settings.morph, 0.0, 1.0, 0.5);
+        let res = finite_clamp(settings.resonance, 0.0, 1.0, 0.0);
+        let gain = finite_clamp(settings.gain, 0.0, 16.0, 1.0);
         self.settings = SvDualSettings {
+            hz,
+            bandwidth,
             resonance: res,
             morph,
+            gain,
             ..settings
         };
         self.explicit_cutoffs = None;
-        let (f1, f2) = compute_cutoffs(settings.mode, settings.hz, settings.bandwidth, self.rate);
+        let (f1, f2) = compute_cutoffs(settings.mode, hz, bandwidth, self.rate);
         self.g1_target = cutoff_to_g(f1, self.rate);
         self.g2_target = cutoff_to_g(f2, self.rate);
         self.k_target = res_to_k(res);
         self.morph_target = morph;
-        self.gain_target = settings.gain;
+        self.gain_target = gain;
     }
 
     /// Directly specifies both filter cutoffs (`filter1_hz`, `filter2_hz`) in Hz.
     pub fn set_cutoffs(&mut self, filter1_hz: f32, filter2_hz: f32, rate: u32) {
         let rate_f = rate.max(8_000) as f32;
+        let f1 = finite_clamp(filter1_hz, 10.0, 0.48 * rate_f, 1000.0);
+        let f2 = finite_clamp(filter2_hz, 10.0, 0.48 * rate_f, 1000.0);
         self.rate = rate_f;
-        self.explicit_cutoffs = Some([filter1_hz, filter2_hz]);
-        self.g1_target = cutoff_to_g(filter1_hz, rate_f);
-        self.g2_target = cutoff_to_g(filter2_hz, rate_f);
+        self.explicit_cutoffs = Some([f1, f2]);
+        self.g1_target = cutoff_to_g(f1, rate_f);
+        self.g2_target = cutoff_to_g(f2, rate_f);
     }
 
     /// Sets the center cutoff frequency in Hz.
@@ -207,14 +221,14 @@ impl SvDual {
 
     /// Sets normalized resonance (`0.0..=1.0`).
     pub fn set_resonance(&mut self, resonance: f32) {
-        let res = resonance.clamp(0.0, 1.0);
+        let res = finite_clamp(resonance, 0.0, 1.0, 0.0);
         self.settings.resonance = res;
         self.k_target = res_to_k(res);
     }
 
     /// Sets the parallel blend (`0.0` = filter 1, `1.0` = filter 2).
     pub fn set_morph(&mut self, morph: f32) {
-        let m = morph.clamp(0.0, 1.0);
+        let m = finite_clamp(morph, 0.0, 1.0, 0.5);
         self.settings.morph = m;
         self.morph_target = m;
     }
@@ -253,7 +267,7 @@ impl SvDual {
             let gain = f64::from(self.gain.tick(self.gain_target));
 
             for (x, st) in frame.iter_mut().zip(self.state.iter_mut()) {
-                let inp = f64::from(*x);
+                let inp = if x.is_finite() { f64::from(*x) } else { 0.0 };
                 let mut s1 = [st[0], st[1]];
                 let mut s2 = [st[2], st[3]];
                 let y = match mode {

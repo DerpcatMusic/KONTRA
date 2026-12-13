@@ -28,7 +28,7 @@ pub fn all() -> &'static [Kind] {
         let table = kontra_format_kontakt::slot_types()
             .into_iter()
             .filter_map(|t| t.effect);
-        for effect in table.chain(own()) {
+        for effect in own().into_iter().chain(table) {
             // A send tap, a response-less convolution and an unknown unit
             // do nothing on their own in a slot.
             if matches!(

@@ -421,8 +421,8 @@ pub(super) fn discrete(connection: Node) -> bool {
     mapper_node(connection).is_some_and(|m| flag(m, "Discrete"))
 }
 
-/// The [`ir::Source::Macro`] id for a script-controlled leaf macro (`128·owner + n`).
-pub(super) fn live_macro(program: Node, node: Node) -> Option<u16> {
+/// The [`ir::Source::Macro`] id for a script-controlled or public leaf macro (`128·owner + n`).
+pub(crate) fn live_macro(program: Node, node: Node) -> Option<u16> {
     if !is_leaf_macro(node) {
         return None;
     }
@@ -441,15 +441,21 @@ pub(super) fn live_macro(program: Node, node: Node) -> Option<u16> {
             .filter(Node::is_element)
     };
     let owner = node.parent()?.parent()?;
-    let exposed_program_macro = owner == program && flag(node, "Public");
-    (scripted(program) || layers().any(scripted) || exposed_program_macro).then_some(())?;
-    let owner = if owner == program {
+    let owner_idx = if owner == program {
         0
     } else {
         1 + layers().position(|l| l == owner)?
     };
-    let n = node.prev_siblings().filter(Node::is_element).count();
-    (n < 128 && owner < 256).then(|| 128 * owner as u16 + n as u16)
+    let exposed_macro = flag(node, "Public");
+    (scripted(program) || layers().any(scripted) || exposed_macro).then_some(())?;
+    let n = owner
+        .children()
+        .filter(|c| c.has_tag_name("ControlSignalSources") || c.has_tag_name("Modulators"))
+        .flat_map(|c| c.children())
+        .filter(Node::is_element)
+        .take_while(|&sib| sib != node)
+        .count();
+    (n < 128 && owner_idx < 256).then(|| 128 * owner_idx as u16 + n as u16)
 }
 
 fn inputs<'a, 'input>(source: Node<'a, 'input>) -> impl Iterator<Item = Node<'a, 'input>> {

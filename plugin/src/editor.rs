@@ -84,6 +84,10 @@ struct PartView {
         Option<(u64, usize)>,
         Option<Arc<kontra_protocol::edit::EditorSnapshot>>,
     ),
+    bank_program: Option<u8>,
+    bank_programs: Arc<Vec<(u8, String)>>,
+    cc_learn_armed: Option<(String, Option<usize>)>,
+    cc_bindings: Arc<Vec<(String, Option<usize>, u8)>>,
 }
 
 impl PartView {
@@ -278,6 +282,8 @@ impl Mine {
 #[derive(Debug, Default)]
 pub struct Snapshot {
     parts: Vec<PartView>,
+    /// Exported temp `.mid` path ready to hand to `ui.drag_files(...)`.
+    pub(crate) exported_midi: Option<PathBuf>,
     /// The opening that needs a new copy and the one this copy is ready for.
     pub(crate) open_epoch: u64,
     pub(crate) ready_epoch: u64,
@@ -303,6 +309,8 @@ pub struct Snapshot {
     pub(crate) applied: u64,
     /// Whether live Report-tab profiling was active when this snapshot ran.
     perf_profiling: bool,
+    /// Monotonic sequence incremented whenever snapshot content changes.
+    snapshot_seq: u64,
 }
 
 impl Snapshot {
@@ -484,6 +492,23 @@ impl Snapshot {
                     diag_visible,
                     diag_latent,
                     editor,
+                    bank_program: rack.bank(slot).map(|b| b.active),
+                    bank_programs: Arc::new(
+                        rack.bank(slot)
+                            .map(kontra_host::rack::Bank::entries)
+                            .unwrap_or_default(),
+                    ),
+                    cc_learn_armed: rack
+                        .cc_learn_armed()
+                        .filter(|(p, _, _)| *p == slot)
+                        .map(|(_, w, c)| (w.to_owned(), c)),
+                    cc_bindings: Arc::new(
+                        rack.cc_bindings()
+                            .iter()
+                            .filter(|b| b.part == slot)
+                            .map(|b| (b.widget.clone(), b.cell, b.cc))
+                            .collect(),
+                    ),
                 })
             })
             .collect();
@@ -502,7 +527,11 @@ impl Snapshot {
         }
         self.perf_profiling = rack.perf_profiling();
         self.readout.sample(&self.stats, rack);
-        self.report(report) | editor_changed | (self.shown_hash() != before)
+        let changed = self.report(report) | editor_changed | (self.shown_hash() != before);
+        if changed || self.snapshot_seq == 0 {
+            self.snapshot_seq = self.snapshot_seq.wrapping_add(1).max(1);
+        }
+        changed
     }
 
     /// Adds this tick's `report`; whether it held anything.
@@ -511,6 +540,9 @@ impl Snapshot {
         self.report.extend(report);
         let over = self.report.len().saturating_sub(REPORT);
         self.report.drain(..over);
+        if reported {
+            self.snapshot_seq = self.snapshot_seq.wrapping_add(1).max(1);
+        }
         reported
     }
 
@@ -533,6 +565,13 @@ impl Snapshot {
             p.generation.hash(&mut h);
             p.revision.hash(&mut h);
             p.applied_seq.hash(&mut h);
+            p.bank_program.hash(&mut h);
+            p.bank_programs.len().hash(&mut h);
+            p.cc_learn_armed.hash(&mut h);
+            p.cc_bindings.hash(&mut h);
+            p.sounds.0.hash(&mut h);
+            p.keys.0.as_ref().map(|w| w.as_ptr() as usize).hash(&mut h);
+            p.editor.0.hash(&mut h);
             p.mixer.0.hash(&mut h);
             p.diag_count.hash(&mut h);
             p.name.hash(&mut h);
@@ -556,6 +595,7 @@ impl Snapshot {
         meter_bin(self.level).hash(&mut h);
         self.readout.shown().hash(&mut h);
         self.stats.voices.hash(&mut h);
+        self.perf_profiling.hash(&mut h);
         if self.perf_profiling {
             self.stats.perf.blocks.hash(&mut h);
         }
@@ -600,7 +640,33 @@ impl Snapshot {
         mine: &Mine,
         released: &[(usize, usize)],
         wake: Option<&Arc<dyn Fn() + Send + Sync>>,
-    ) {
+    ) -> bool {
+        let snap_hash = self.shown_hash();
+        let needs_editor_hydrate = app.parts.iter().enumerate().any(|(i, part)| {
+            part.tab == app::PartTab::Editor
+                && part.editor.is_none()
+                && self.parts.get(i).is_some_and(|pv| pv.editor.1.is_some())
+        });
+        // Fast path: when Snapshot did not change since the last frame and no
+        // held edit was released or Editor tab needs hydration, skip rebuilding
+        // all `HashMap`/`Vec` state and cloning `report`/`pick`/`scan`.
+        if shown.last_seq == Some(self.snapshot_seq)
+            && shown.last_hash == snap_hash
+            && shown.last_applied == self.applied
+            && shown.browser == self.libraries.0
+            && shown.last_report_len == self.report.len()
+            && released.is_empty()
+            && !needs_editor_hydrate
+            && app.parts.len() == self.parts.len()
+        {
+            for pictures in [&mut app.covers, &mut app.banners].into_iter().flatten() {
+                pictures.poll();
+            }
+            for face in app.parts.iter_mut().filter_map(|p| p.face.as_mut()) {
+                face.pictures.poll();
+            }
+            return false;
+        }
         let sent = &mine.sent;
         if shown.browser != self.libraries.0 {
             let fresh = self.libraries.1.as_ref();
@@ -784,6 +850,10 @@ impl Snapshot {
                 mixer,
                 mixer_expanded,
                 editor,
+                bank_program: p.bank_program,
+                bank_programs: p.bank_programs.as_ref().clone(),
+                cc_learn_armed: p.cc_learn_armed.clone(),
+                cc_bindings: p.cc_bindings.as_ref().clone(),
                 ..Part::default()
             }
         });
@@ -845,6 +915,11 @@ impl Snapshot {
         );
         app.pick.clone_from(&self.pick);
         app.scan.clone_from(&self.scan);
+        shown.last_seq = Some(self.snapshot_seq);
+        shown.last_hash = snap_hash;
+        shown.last_applied = self.applied;
+        shown.last_report_len = self.report.len();
+        true
     }
 }
 
@@ -872,6 +947,11 @@ struct Shown {
     /// By rack slot: its load generation and editor snapshot revision (when populated).
     editors: HashMap<usize, (u64, Option<(u64, usize)>)>,
     browser: u64,
+    /// Snapshot sequence & content hash last copied into `app`.
+    last_seq: Option<u64>,
+    last_hash: u64,
+    last_applied: u64,
+    last_report_len: usize,
 }
 
 /// Quantises a linear peak meter level into visible dB bins (`0..=200`, matching
@@ -1243,8 +1323,10 @@ pub fn apply(rack: &mut Rack, edit: Edit) {
         .and_then(|s| Some((s, rack.parts().get(s)?.as_ref()?)));
     let mix = |(slot, p): (usize, &kontra_host::rack::Part)| (slot, p.mix, p.solo, p.mute);
     let Some((slot, mut m, solo, mute)) = part.map(mix) else {
-        if edit.action == Action::Panic {
-            rack.panic();
+        match edit.action {
+            Action::Panic => rack.panic(),
+            Action::CcLearnCancel => rack.cancel_cc_learn(),
+            _ => {}
         }
         return;
     };
@@ -1257,6 +1339,39 @@ pub fn apply(rack: &mut Rack, edit: Edit) {
         Action::Solo(_, on) => return rack.set_solo_mute(slot, on, mute),
         Action::Mute(_, on) => return rack.set_solo_mute(slot, solo, on),
         Action::NoteLength(_, on) => return rack.set_note_length(slot, on),
+        Action::BankProgram { program, .. } => {
+            let _ = rack.select_bank_program(slot, program);
+            return;
+        }
+        Action::CcLearnArm { widget, cell, .. } => {
+            let _ = rack.arm_cc_learn(slot, widget, cell);
+            return;
+        }
+        Action::CcLearnCancel => {
+            rack.cancel_cc_learn();
+            return;
+        }
+        Action::CcUnlearn { widget, cell, .. } => {
+            let name = rack
+                .parts()
+                .get(slot)
+                .and_then(Option::as_ref)
+                .and_then(|p| p.view.as_ref())
+                .and_then(|v| v.tree().widgets.get(widget))
+                .map(|w| w.name.clone());
+            if let Some(name) = name {
+                let _ = rack.unlearn_cc(slot, &name, cell);
+            }
+            return;
+        }
+        Action::CcClearAll(_) => {
+            rack.clear_cc_bindings(Some(slot));
+            return;
+        }
+        Action::MidiExportDrag { area_idx, .. } => {
+            let _ = rack.request_midi_export(slot, area_idx);
+            return;
+        }
         Action::BusVolume { bus, db, .. } => {
             return rack.set_param_with_seq(
                 slot,
@@ -1428,6 +1543,11 @@ fn part_of(action: &Action) -> Option<usize> {
         | Action::Solo(n, _)
         | Action::Mute(n, _)
         | Action::NoteLength(n, _)
+        | Action::BankProgram { part: n, .. }
+        | Action::CcLearnArm { part: n, .. }
+        | Action::CcUnlearn { part: n, .. }
+        | Action::CcClearAll(n)
+        | Action::MidiExportDrag { part: n, .. }
         | Action::BusVolume { part: n, .. }
         | Action::BusPan { part: n, .. }
         | Action::BusSolo { part: n, .. }
@@ -1597,6 +1717,8 @@ pub(crate) struct KontraView {
     gestures: Gestures,
     /// Whether KONTRA's typeface is on the Ui yet.
     font_set: bool,
+    /// Whether `self.look` should be recomputed and persisted after `build()`.
+    look_dirty: bool,
 }
 
 impl KontraView {
@@ -1626,6 +1748,7 @@ impl KontraView {
             picture_wake,
             gestures: Gestures::default(),
             font_set: false,
+            look_dirty: true,
         }
     }
 
@@ -1709,13 +1832,14 @@ impl morf::host::View for KontraView {
         let Kept {
             app, shown, mine, ..
         } = &mut self.kept;
-        let (slots, slot_gens): (Vec<usize>, Vec<(usize, u64)>) = {
-            let view = lock(&p.shared.view);
+        let (slots, slot_gens, snapshot_changed, exported_midi) = {
+            let mut view = lock(&p.shared.view);
             // An older tick may still publish while the editor reopens.
             // Build no interactive rows until a tick for this opening finishes.
             if !p.shared.shown.load(Ordering::Acquire) || !view.ready() {
                 return kontra_design::empty_state("Refreshing rack…", "");
             }
+            let exported = view.exported_midi.take();
             // A control pressed on a face keeps its move for as long as the
             // press lasts, keyed by each part's own rack slot (never Vec index).
             for (part, &slot) in app.parts.iter().zip(&shown.slots) {
@@ -1727,12 +1851,20 @@ impl morf::host::View for KontraView {
             }
             let now = Instant::now();
             let released = mine.prune(&view.parts, view.applied, now);
-            view.fill_with(app, shown, mine, &released, Some(&self.picture_wake));
+            let changed = view.fill_with(app, shown, mine, &released, Some(&self.picture_wake));
             (
-                view.parts.iter().map(|v| v.slot).collect(),
-                view.parts.iter().map(|v| (v.slot, v.generation)).collect(),
+                view.parts.iter().map(|v| v.slot).collect::<Vec<_>>(),
+                view.parts
+                    .iter()
+                    .map(|v| (v.slot, v.generation))
+                    .collect::<Vec<_>>(),
+                changed,
+                exported,
             )
         };
+        if let Some(midi_path) = exported_midi {
+            ui.drag_files([midi_path]);
+        }
         crate::look::parts(app, &slots, &mut self.waiting);
         app.master = f64::from(p.volume.value());
         app.loading = p.shared.loading().then_some(self.target);
@@ -1749,11 +1881,22 @@ impl morf::host::View for KontraView {
         if p.shared.report_open.swap(report_open, Ordering::AcqRel) != report_open {
             p.shared.wake_tick();
         }
+        // Enable `Command::ReadEdit` snapshots only while at least one part's Edit tab is open.
+        let edit_open = app.view.tab == app::Tab::Rack
+            && app
+                .parts
+                .iter()
+                .any(|part| part.tab == app::PartTab::Editor);
+        if p.shared.edit_open.swap(edit_open, Ordering::AcqRel) != edit_open {
+            p.shared.wake_tick();
+        }
         // A frame reads its input as it builds, so what a press or release
         // changes (a switch applied to the face, a row selected) shows in
         // the frame after it: ask for that one, or it waits for more input.
         let held = ui.last_buttons();
-        if self.buttons.replace(held) != Some(held) || !response.changed.is_empty() {
+        let buttons_changed = self.buttons.replace(held) != Some(held);
+        let actions_non_empty = !response.changed.is_empty();
+        if buttons_changed || actions_non_empty {
             p.shared.wake_editor();
         }
         for action in response.changed {
@@ -1926,7 +2069,7 @@ impl morf::host::View for KontraView {
                     part,
                     widget,
                     value,
-                    cell: None,
+                    cell,
                     ..
                 },
                 Some(slot),
@@ -1936,8 +2079,19 @@ impl morf::host::View for KontraView {
                 let title = shown.map_or("", |s| s.name.as_str());
                 let face = shown.and_then(|p| p.face.as_ref());
                 let w = face.and_then(|f| f.tree.widgets.get(*widget));
-                if let Some((id, value)) =
-                    w.and_then(|w| crate::macros::touch(&p, slot, title, w, *value))
+                let allow_cell = cell.is_none()
+                    || w.is_some_and(|w| matches!(w.kind, kontra_ui_model::Kind::Xy { .. }));
+                if allow_cell
+                    && let Some((id, value)) = w.and_then(|w| {
+                        crate::macros::touch_cell(
+                            &p,
+                            slot,
+                            title,
+                            w,
+                            cell.map(|c| c as usize),
+                            *value,
+                        )
+                    })
                 {
                     self.gestures.drag(&self.ctx, id, value);
                     self.dragging = Some((id, value));
@@ -1963,12 +2117,23 @@ impl morf::host::View for KontraView {
             _ => self.dragging = None,
         }
         self.gestures.finish(&self.ctx);
-        // Parts not loaded yet keep how they were saved.
-        let mut now = crate::look::saved(app, &slots);
-        now.parts.extend_from_slice(&self.waiting);
-        if now != self.look {
-            *p.look.write().unwrap_or_else(PoisonError::into_inner) = now.write();
-            self.look = now;
+        // Parts not loaded yet keep how they were saved. Skip allocating a fresh
+        // `SavedView` on pure hover frames when nothing interactive or structural changed.
+        let need_look = self.look_dirty
+            || snapshot_changed
+            || actions_non_empty
+            || buttons_changed
+            || !held.is_empty()
+            || !ui.keys().is_empty()
+            || !self.waiting.is_empty();
+        if need_look {
+            self.look_dirty = false;
+            let mut now = crate::look::saved(app, &slots);
+            now.parts.extend_from_slice(&self.waiting);
+            if now != self.look {
+                *p.look.write().unwrap_or_else(PoisonError::into_inner) = now.write();
+                self.look = now;
+            }
         }
         response.el
     }
@@ -1979,10 +2144,37 @@ impl morf::host::View for KontraView {
         self.p.shared.dirty.swap(false, Ordering::AcqRel) | kontra_ui::pictures::arrived()
     }
 
-    // Suppress pure hover rebuilds while the editor snapshot is not yet ready;
-    // once active, hover drives card elevation, resize edges, tooltips, and alpha-hit drums.
+    // When hidden, skip all pure pointer hover completely.
     fn still(&self, _ui: &morf::Ui) -> bool {
         !self.p.shared.shown.load(Ordering::Acquire)
+    }
+
+    // When open & idle, skip redundant intra-widget `PointerMove` rebuilds while still waking
+    // whenever the hovered widget, scrollbar, OS cursor, or tooltip target changes. Disabled
+    // while an open menu, drag, file drop, text focus, or hover-reactive face is active.
+    fn hover_only_on_target_change(&self, ui: &morf::Ui) -> bool {
+        if !self.p.shared.shown.load(Ordering::Acquire) {
+            return true;
+        }
+        let app = &self.kept.app;
+        if app.view.menu.is_some()
+            || ui.files().is_some()
+            || self.dragging.is_some()
+            || !ui.last_buttons().is_empty()
+            || ui.focus_is_text()
+        {
+            return false;
+        }
+        let has_hover_face = app.view.tab == app::Tab::Rack
+            && app.parts.iter().any(|part| {
+                part.open
+                    && part.tab == app::PartTab::Interface
+                    && part
+                        .face
+                        .as_ref()
+                        .is_some_and(|face| face_needs_hover(&face.tree))
+            });
+        !has_hover_face
     }
 
     fn cancel(&mut self, _ui: &mut morf::Ui) {
@@ -2045,6 +2237,28 @@ fn idle_poll(
 }
 
 /// KONTRA's moose editor: a [`moose_morf::PluginEditor`] running
+fn face_needs_hover(tree: &kontra_ui_model::Interface) -> bool {
+    tree.widgets.iter().any(|w| {
+        !w.hidden
+            && (kontra_ui::view::hovers(w)
+                || kontra_ui::view::has_alpha_hit(w)
+                || matches!(
+                    w.kind,
+                    kontra_ui_model::Kind::MouseArea { .. }
+                        | kontra_ui_model::Kind::ValueEdit { arrows: true, .. }
+                )
+                || w.highlight_boost > 0
+                || w.images.iter().any(|i| {
+                    matches!(
+                        i.role,
+                        kontra_ui_model::Role::Hover
+                            | kontra_ui_model::Role::HoverPressed
+                            | kontra_ui_model::Role::Highlight
+                    )
+                }))
+    })
+}
+
 /// [`KontraView`], plus what the window's life means to the plugin (the
 /// folder picker's parent, the wake handle, the idle poll).
 pub(crate) struct KontraEditor {
@@ -2436,6 +2650,10 @@ mod tests {
             needs: Arc::default(),
             diag_visible: Arc::default(),
             diag_latent: Arc::default(),
+            bank_program: None,
+            bank_programs: Arc::default(),
+            cc_learn_armed: None,
+            cc_bindings: Arc::default(),
         };
         let mut view = Snapshot {
             parts: vec![part(1.)],
@@ -2498,6 +2716,10 @@ mod tests {
             needs: Arc::default(),
             diag_visible: Arc::default(),
             diag_latent: Arc::default(),
+            bank_program: None,
+            bank_programs: Arc::default(),
+            cc_learn_armed: None,
+            cc_bindings: Arc::default(),
         }]
     }
 
@@ -2753,6 +2975,10 @@ mod tests {
                 needs: Arc::default(),
                 diag_visible: Arc::default(),
                 diag_latent: Arc::default(),
+                bank_program: None,
+                bank_programs: Arc::default(),
+                cc_learn_armed: None,
+                cc_bindings: Arc::default(),
             }
         };
         let mut snap = Snapshot {
@@ -3017,6 +3243,7 @@ mod tests {
                 end: 128,
                 start_mod: 0,
                 loops: Vec::new(),
+                one_shot: false,
                 reverse: false,
                 mix: Vec::new(),
                 slot: 0,
@@ -3133,5 +3360,153 @@ mod tests {
 
         let small = kontra_ui::pictures::Image::rgba(320, 180, vec![128u8; 320 * 180 * 4]).unwrap();
         assert!(cover_thumb(&small).is_none());
+    }
+
+    #[test]
+    fn fill_with_skips_unchanged_snapshot_and_still_enables_idle_hover_skip() {
+        use morf::host::View as _;
+
+        // 1. Snapshot::fill_with() returns true on first/changed frame, false on identical frames.
+        let mut snap = Snapshot {
+            parts: vec![PartView {
+                slot: 0,
+                generation: 1,
+                path: None,
+                source: None,
+                tree: None,
+                patches: Vec::new(),
+                revision: 1,
+                applied_seq: 0,
+                name: "Test".into(),
+                library: "Lib".into(),
+                preset: None,
+                modified: false,
+                keys: Default::default(),
+                sounds: (0, Arc::default()),
+                mixer: (0, Arc::default()),
+                mix: kontra_host::rack::Mix {
+                    channel: 0,
+                    output: 0,
+                    gain: 1.,
+                    pan: 0.,
+                    silent: false,
+                },
+                solo: false,
+                mute: false,
+                note_length: false,
+                level: Vec::new(),
+                diag_count: 0,
+                needs: Arc::default(),
+                diag_visible: Arc::default(),
+                diag_latent: Arc::default(),
+                editor: Default::default(),
+                bank_program: None,
+                bank_programs: Arc::default(),
+                cc_learn_armed: None,
+                cc_bindings: Arc::default(),
+            }],
+            report: vec!["line 1".into()],
+            snapshot_seq: 1,
+            ..Snapshot::default()
+        };
+        let (mut app, mut shown, mine) = (App::default(), Shown::default(), Mine::default());
+        assert!(
+            snap.fill_with(&mut app, &mut shown, &mine, &[], None),
+            "initial fill_with must populate app"
+        );
+        assert!(
+            !snap.fill_with(&mut app, &mut shown, &mine, &[], None),
+            "unchanged subsequent fill_with must hit fast-path without rebuilding"
+        );
+        snap.report(vec!["line 2".into()]);
+        assert!(
+            snap.fill_with(&mut app, &mut shown, &mine, &[], None),
+            "new report line must bump snapshot_seq and trigger fill_with"
+        );
+
+        snap.parts[0].sounds.0 = 1;
+        assert!(
+            snap.fill_with(&mut app, &mut shown, &mine, &[], None),
+            "sounds revision bump must invalidate shown_hash and trigger fill_with"
+        );
+        snap.perf_profiling = true;
+        assert!(
+            snap.fill_with(&mut app, &mut shown, &mine, &[], None),
+            "perf_profiling toggle must invalidate shown_hash and trigger fill_with"
+        );
+
+        // 2. When open & idle, `still()` stays false (preserving tooltips/cursors/card hover),
+        //    while `hover_only_on_target_change()` returns true to skip intra-widget churn,
+        //    and drops to false for open menus or hover-reactive faces.
+        let params = Arc::new(KontraParams::new());
+        params.shared.shown.store(true, Ordering::Release);
+        let store: Arc<dyn moose::params::Params> = Arc::clone(&params) as _;
+        let ctx = PluginContext::from_closures(
+            moose::core::editor::ClosureBridge {
+                begin_edit: Box::new(|_| {}),
+                set_param: Box::new(|_, _| {}),
+                end_edit: Box::new(|_| {}),
+                request_resize: Box::new(|_, _| false),
+                get_param: Box::new(|_| 0.),
+                get_param_plain: Box::new(|_| 0.),
+                format_param: Box::new(|_| String::new()),
+                get_meter: Box::new(|_| 0.),
+                get_state: Box::new(Vec::new),
+                set_state: Box::new(|_| {}),
+                transport: Box::new(|| None),
+            },
+            store,
+        );
+        let zoom = Arc::new(AtomicU32::new(100));
+        let mut view = KontraView::new(&params, ctx, zoom);
+        let ui = kontra_ui::ui();
+        assert!(
+            !view.still(&ui),
+            "open KontraView must keep still() == false so tooltips/cursors/card hover stay alive"
+        );
+        assert!(
+            view.hover_only_on_target_change(&ui),
+            "open idle KontraView must enable MORF target-change hover gating"
+        );
+        view.kept.app.view.menu = Some("part-0-preset".into());
+        assert!(
+            !view.hover_only_on_target_change(&ui),
+            "open popup menu must disable target-change hover gating"
+        );
+        view.kept.app.view.menu = None;
+        assert!(view.hover_only_on_target_change(&ui));
+
+        // Open face with an alpha-hit drum widget needs hover -> still() returns false.
+        let mut tree = Interface::default();
+        let mut drum = kontra_ui_model::Widget::new(
+            "drum",
+            kontra_ui_model::PageRef(0),
+            kontra_ui_model::Rect::new(0, 0, 50, 50),
+            kontra_ui_model::Kind::Button { momentary: true },
+        );
+        drum.images.push(
+            kontra_ui_model::ImageUse::new(
+                kontra_ui_model::AssetRef(0),
+                kontra_ui_model::Role::Background,
+            )
+            .with_hit_shape(kontra_ui_model::HitShape::Alpha { threshold: 10 }),
+        );
+        tree.widgets.push(drum);
+        assert!(face_needs_hover(&tree));
+        view.kept.app.parts.push(Part {
+            open: true,
+            tab: app::PartTab::Interface,
+            face: Some(app::Face {
+                tree,
+                pictures: Pictures::new(Box::new(|_| None)),
+                gesture: Default::default(),
+                meters: Default::default(),
+            }),
+            ..Part::default()
+        });
+        assert!(
+            !view.hover_only_on_target_change(&ui),
+            "open alpha-hit face must disable target-change hover gating so live drum hover works"
+        );
     }
 }

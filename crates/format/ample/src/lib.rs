@@ -222,6 +222,7 @@ fn load_standalone_ascf(path: &Path) -> Result<ir::Instrument, Error> {
             end: u64::from(block.frames),
             start_mod: 0,
             loops: Vec::new(),
+            one_shot: false,
             reverse: false,
             mix: Vec::new(),
             slot: 0,

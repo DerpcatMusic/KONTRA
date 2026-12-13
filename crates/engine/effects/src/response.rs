@@ -10,50 +10,32 @@ const MAX_RESPONSE: u64 = 20 * 192_000;
 pub fn response(sample: &ir::Sample, impulse: &ir::Impulse, rate: u32) -> Result<Response, String> {
     let (from, frames) =
         kontra_stream::decode(sample, MAX_RESPONSE).map_err(|e| format!("{}: {e}", sample.name))?;
-    let (mut left, mut right): (Vec<f32>, Vec<f32>) = frames.iter().map(|f| (f[0], f[1])).unzip();
-    if impulse.reverse {
-        left.reverse();
-        right.reverse();
-    }
-    // Where the early part ends, as a fraction, once stretched.
-    let mut boundary = None;
-    if impulse.size != [1.0, 1.0] {
-        let at = impulse
-            .cuts
-            .and_then(|c| c.crossover)
-            .or(impulse.er_lr_boundary)
-            .unwrap_or_else(|| kontra_dsp::reverb::shape::split([&left, &right], from));
-        let at = ((left.len() as f32 * at.clamp(0.0, 1.0)) as usize).min(left.len());
-        let [early, late] = impulse.size;
-        for c in [&mut left, &mut right] {
-            let (a, b) = c.split_at(at.min(c.len()));
-            let mut out = kontra_dsp::reverb::shape::stretch(a, early);
-            out.extend(kontra_dsp::reverb::shape::stretch(b, late));
-            *c = out;
-        }
-        boundary = Some(stretched_at(at, left.len(), early));
-    }
-    if let Some(c) = impulse.cuts {
-        let c = kontra_dsp::reverb::shape::Cuts {
-            early: c.early,
-            late: c.late,
-            // None: where the response's decay turns diffuse.
-            crossover: boundary
-                .or(c.crossover)
-                .or(impulse.er_lr_boundary)
-                .or_else(|| {
-                    (c.early != c.late)
-                        .then(|| kontra_dsp::reverb::shape::split([&left, &right], from))
-                }),
-        };
-        left = kontra_dsp::reverb::shape::cut(&left, from, &c);
-        right = kontra_dsp::reverb::shape::cut(&right, from, &c);
-    }
+    let (left, right): (Vec<f32>, Vec<f32>) = frames.iter().map(|f| (f[0], f[1])).unzip();
+    let (er_cuts, lr_cuts) = impulse
+        .cuts
+        .map_or(([20.0, f32::INFINITY], [20.0, f32::INFINITY]), |c| {
+            (c.early, c.late)
+        });
+    let boundary = impulse.effective_er_lr_boundary().map_or(
+        kontra_dsp::reverb::shape::ErLrBoundary::Auto,
+        kontra_dsp::reverb::shape::ErLrBoundary::Fraction,
+    );
+    let er_lr = kontra_dsp::reverb::ErLrConfig {
+        boundary,
+        er_size: impulse.size[0],
+        lr_size: impulse.size[1],
+        er_cuts,
+        lr_cuts,
+        reverse: impulse.reverse,
+        ..Default::default()
+    };
+    let (mut left, mut right) =
+        kontra_dsp::reverb::shape_er_lr_ir(&left, &right, from, &er_lr, usize::MAX);
     if impulse.length < 1.0 || impulse.window_whole {
         window([&mut left, &mut right], impulse.length);
     }
     if let Some(knots) = impulse.envelope {
-        kontra_dsp::reverb::shape::envelope([&mut left, &mut right], knots);
+        apply_clamped_knots([&mut left, &mut right], knots);
     }
     if let Some([l, r]) = impulse.mix {
         for (a, b) in left.iter_mut().zip(&mut right) {
@@ -76,6 +58,34 @@ pub fn response(sample: &ir::Sample, impulse: &ir::Impulse, rate: u32) -> Result
     ))
 }
 
+/// Applies 8-knot `[time_frac, db]` amplitude shaping across the entire
+/// response, holding the boundary gains outside `[first_knot, last_knot]`.
+fn apply_clamped_knots(channels: [&mut Vec<f32>; 2], knots: [[f32; 2]; 8]) {
+    let mut sorted = knots.map(|[x, db]| {
+        (
+            x.clamp(0.0, 1.0),
+            10.0f32.powf(db.clamp(-96.0, 24.0) / 20.0),
+        )
+    });
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (first_x, first_g) = sorted[0];
+    let (last_x, last_g) = sorted[7];
+    let [l, r] = channels;
+    let len = l.len().max(r.len());
+    let first_at = ((len as f32 * first_x) + 0.5) as usize;
+    let last_at = ((len as f32 * last_x) + 0.5) as usize;
+    kontra_dsp::reverb::shape::envelope([l.as_mut_slice(), r.as_mut_slice()], knots);
+    for c in [l, r] {
+        let n = c.len();
+        for v in c.iter_mut().take(first_at.min(n)) {
+            *v *= first_g;
+        }
+        for v in c.iter_mut().skip(last_at.min(n)) {
+            *v *= last_g;
+        }
+    }
+}
+
 /// The first `max(2, length·frames)` frames of each channel, faded to
 /// silence by `(1 + cos(π·i/(n + 1)))/2`; gains under 1e-10 are silence.
 fn window(channels: [&mut Vec<f32>; 2], length: f32) {
@@ -90,12 +100,6 @@ fn window(channels: [&mut Vec<f32>; 2], length: f32) {
             *x *= if w >= 1e-10 { w } else { 0.0 };
         }
     }
-}
-
-/// The early part's share of the stretched response: `at` frames of the
-/// original, stretched by `early`, over the new length `len`.
-fn stretched_at(at: usize, len: usize, early: f32) -> f32 {
-    (at as f32 * early / len.max(1) as f32).clamp(0.0, 1.0)
 }
 
 /// A prepared impulse response.

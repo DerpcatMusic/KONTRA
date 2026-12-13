@@ -395,19 +395,7 @@ fn scale_matrix(m: &mut [[f32; 2]; 2], s: f32) {
 pub(crate) fn delay(r: Replika) -> Option<ir::Delay> {
     let (body, loop_gain) = body(r)?;
     let (depth_ms, lfo_hz, triangle_s) = modulation(r);
-    let accent_scale = 1.0 + 0.25 * (r.accent.clamp(0.0, 1.0) - 0.5);
-    let g = (loop_gain * r.feedback.clamp(0.0, 1.0) * accent_scale).clamp(0.0, 1.18);
-    let duck_scale = 1.0
-        - 0.65
-            * r.ducking_amount.clamp(0.0, 1.0)
-            * (0.25 + 0.75 * r.ducking_sense.clamp(0.0, 1.0))
-            * (0.7 + 0.3 * r.ducking_release.clamp(0.0, 1.0));
-    let groove_spread = 12.5 * r.shuffle.clamp(0.0, 1.0) + 10.0 * (r.feel.clamp(0.0, 1.0) - 0.5);
-    let diffuse_spread = if r.mode == 4 {
-        20.0 * r.size.clamp(0.0, 1.0) * (0.5 + 0.5 * r.amount.clamp(0.0, 1.0))
-    } else {
-        0.0
-    };
+    let g = (loop_gain * r.feedback.clamp(0.0, 1.0)).clamp(0.0, 1.18);
     let (input, feedback, spread_ms) = if r.pingpong {
         if r.flip {
             ([[0.0, 0.0], [0.5, 0.5]], [[0.0, 1.0], [g, 0.0]], 0.0)
@@ -420,18 +408,17 @@ pub(crate) fn delay(r: Replika) -> Option<ir::Delay> {
         (
             [[1.0, 0.0], [0.0, 1.0]],
             [[g, 0.0], [0.0, g]],
-            12.5 * r.offset + groove_spread + diffuse_spread,
+            12.5 * r.offset,
         )
     };
     let (p, w) = (r.pan.clamp(0.0, 1.0), r.width.clamp(0.0, 1.0));
-    let (l, rr) = (2.0 * (1.0 - p) * duck_scale, 2.0 * p * duck_scale);
+    let (l, rr) = (2.0 * (1.0 - p), 2.0 * p);
     let x = r.high_cut.clamp(0.0, 1.0);
-    let time_scale = 1.0 + 0.15 * (r.feel.clamp(0.0, 1.0) - 0.5) + 0.10 * r.shuffle.clamp(0.0, 1.0);
-    Some(ir::Delay {
+    let mut d = ir::Delay {
         direct: 0.0,
         time: match r.beats {
-            Some(beats) => ir::DelayTime::Beats((r.ms.max(0.0) * beats * time_scale).max(0.0)),
-            None => ir::DelayTime::Ms((r.ms.max(0.0) * time_scale).max(0.0)),
+            Some(beats) => ir::DelayTime::Beats((r.ms.max(0.0) * beats).max(0.0)),
+            None => ir::DelayTime::Ms(r.ms.max(0.0)),
         },
         depth_ms,
         second_head: r.mode == 4 && r.dense,
@@ -465,7 +452,20 @@ pub(crate) fn delay(r: Replika) -> Option<ir::Delay> {
         spread_ms,
         rate: ir::Rate::Hz(lfo_hz),
         phase: 0.0,
-    })
+    };
+    d.set_replika_ext(ir::ReplikaExt {
+        duck_amount: r.ducking_amount.clamp(0.0, 1.0),
+        duck_sense: r.ducking_sense.clamp(0.0, 1.0),
+        duck_release: r.ducking_release.clamp(0.0, 1.0),
+        shuffle: r.shuffle.clamp(0.0, 1.0),
+        feel: r.feel.clamp(0.0, 1.0),
+        accent: r.accent.clamp(0.0, 1.0),
+        diffuse: r.mode == 4,
+        diffuse_size: r.size.clamp(0.0, 1.0),
+        diffuse_amount: r.amount.clamp(0.0, 1.0),
+        diffuse_dense: r.dense,
+    });
+    Some(d)
 }
 
 pub(crate) static MODULE: Module = Module {
@@ -494,6 +494,12 @@ impl ir::EffectModel for ReplikaModel {
             d.high_shelf = cur.high_shelf;
             if r.mode != 2 {
                 d.rate = cur.rate;
+            }
+            if let (Some(cur_ext), Some(mut new_ext)) = (cur.replika_ext(), d.replika_ext()) {
+                new_ext.duck_amount = cur_ext.duck_amount;
+                new_ext.duck_sense = cur_ext.duck_sense;
+                new_ext.duck_release = cur_ext.duck_release;
+                d.set_replika_ext(new_ext);
             }
             let cur_in_scale = (cur.input[0][0] + cur.input[0][1])
                 .max(cur.input[1][0] + cur.input[1][1])
@@ -906,7 +912,13 @@ mod tests {
         let d = delay(synced).unwrap();
         assert_eq!(d.time, ir::DelayTime::Beats(1.0));
         assert!(!d.shape.is_empty());
-        assert!(d.output[0][0] < 1.0, "ducking attenuates wet output");
+        let ext = d.replika_ext().expect("replika sidechain ext");
+        assert!(
+            (ext.duck_amount - 0.5).abs() < 1e-2
+                && (ext.duck_sense - 0.8).abs() < 1e-2
+                && (ext.duck_release - 0.4).abs() < 1e-2,
+            "sidechain ducker params carried cleanly: {ext:?}"
+        );
         assert!(lost(synced).next().is_none());
 
         let extra = extra_knobs(INIT);
@@ -942,12 +954,13 @@ mod tests {
             panic!("expected Delay");
         };
         assert!(
-            matches!(d.time, ir::DelayTime::Ms(ms) if (ms - 54.0).abs() < 1e-4),
-            "expected Ms(54.0), got {:?}",
+            matches!(d.time, ir::DelayTime::Ms(ms) if (ms - 50.0).abs() < 1e-4),
+            "expected Ms(50.0), got {:?}",
             d.time
         );
+        assert!((d.replika_ext().expect("ext").shuffle - 0.8).abs() < 1e-5);
 
-        // Render an impulse at 48 kHz and confirm echoes land at 54 ms (~2592) and 108 ms (~5184).
+        // Render an impulse at 48 kHz and confirm alternating A/B echoes land at 64 ms (~3072) and 100 ms (~4800).
         let render_peaks = |kind: ir::EffectKind| -> (usize, usize) {
             let slot = ir::Effect {
                 kind,
@@ -968,17 +981,17 @@ mod tests {
                     .max_by(|&a, &b| io[a][0].abs().total_cmp(&io[b][0].abs()))
                     .unwrap()
             };
-            (peak_in(2000, 3200), peak_in(4200, 6200))
+            (peak_in(2500, 3600), peak_in(4200, 5600))
         };
         let (e1, e2) = render_peaks(built);
         assert!(
-            (e1 as isize - 2592).abs() <= 4 && (e2 as isize - 5184).abs() <= 8,
-            "saved shuffle=0.8 echoes expected near 2592/5184 (54/108 ms), got {e1}/{e2}"
+            (e1 as isize - 3072).abs() <= 8 && (e2 as isize - 4800).abs() <= 12,
+            "saved shuffle=0.8 alternating A/B echoes expected near 3072/4800, got {e1}/{e2}"
         );
 
         // 2. Live KSP sequence: start unshuffled (ms=50, shuffle=0), write shuffle=0.8
         //    (Knob(3)), write LOWCUT=0.5 (extra Knob(27)), then write feedback=0.6 (Knob(2)).
-        //    Shuffle timing (54/108 ms) AND lowcut (100 Hz) must both survive the feedback write!
+        //    Shuffle timing (3072/4800) AND lowcut (100 Hz) must both survive the feedback write!
         let base = Replika {
             ms: 50.0,
             feedback: 0.5,
@@ -1013,16 +1026,17 @@ mod tests {
             panic!("expected Delay");
         };
         assert!(
-            matches!(after.time, ir::DelayTime::Ms(ms) if (ms - 54.0).abs() < 1e-4),
-            "expected Ms(54.0), got {:?}",
+            matches!(after.time, ir::DelayTime::Ms(ms) if (ms - 50.0).abs() < 1e-4),
+            "expected Ms(50.0), got {:?}",
             after.time
         );
+        assert!((after.replika_ext().expect("ext").shuffle - 0.8).abs() < 1e-5);
         assert!((after.low_cut_hz - 100.0).abs() < 1.0);
         assert!((after.feedback[0][0] - 0.72).abs() < 1e-5);
         let (l1, l2) = render_peaks(eff.kind);
         assert!(
-            (l1 as isize - 2592).abs() <= 4 && (l2 as isize - 5184).abs() <= 8,
-            "live shuffle+feedback echoes expected near 2592/5184, got {l1}/{l2}"
+            (l1 as isize - 3072).abs() <= 8 && (l2 as isize - 4800).abs() <= 12,
+            "live shuffle+feedback alternating echoes expected near 3072/4800, got {l1}/{l2}"
         );
     }
 }

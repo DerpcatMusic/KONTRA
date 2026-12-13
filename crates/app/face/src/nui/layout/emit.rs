@@ -257,15 +257,30 @@ pub(super) fn dragged(bld: &Builder<'_>) -> Option<ui::Widget> {
     None
 }
 
-/// Invisible gesture area for drag, tap, or hover modifiers.
+/// Invisible gesture area for drag, tap, hover, or wheel modifiers.
 pub(super) fn gesture(bld: &mut Builder<'_>, m: &str, args: &[Prop], r: ui::Rect) {
     let hover = m == "on_hover_gesture";
+    let wheel = m == "on_wheel_gesture";
     let cb = |k: &str| match arg(args, k) {
         Some(Prop::Callback(n)) => *n,
         _ => 0,
     };
     let (start, update, complete, double) = if hover {
         (cb("enter"), 0, cb("exit"), 0)
+    } else if wheel {
+        let first_cb = args
+            .iter()
+            .find_map(|p| match p {
+                Prop::Callback(n) => Some(*n),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let upd = cb("update")
+            .max(cb("change"))
+            .max(cb("changed"))
+            .max(cb("scroll"))
+            .max(first_cb);
+        (cb("start"), upd, cb("complete"), 0)
     } else {
         (
             cb("start"),
@@ -275,16 +290,23 @@ pub(super) fn gesture(bld: &mut Builder<'_>, m: &str, args: &[Prop], r: ui::Rect
         )
     };
     let w = match m {
-        "on_drag_gesture" => dragged(bld).map(|w| rebind_widget(w, r)).or_else(|| {
-            (start + update + complete > 0).then(|| {
-                ui::Widget::new(
-                    format!("{} {start} {update} {complete}", super::super::DRAG),
-                    ui::PageRef(0),
-                    r,
-                    ui::Kind::Button { momentary: true },
-                )
+        "on_drag_gesture" | "on_wheel_gesture" => {
+            let tag = if m == "on_wheel_gesture" {
+                super::super::WHEEL
+            } else {
+                super::super::DRAG
+            };
+            dragged(bld).map(|w| rebind_widget(w, r)).or_else(|| {
+                (start + update + complete > 0).then(|| {
+                    ui::Widget::new(
+                        format!("{tag} {start} {update} {complete}"),
+                        ui::PageRef(0),
+                        r,
+                        ui::Kind::Button { momentary: true },
+                    )
+                })
             })
-        }),
+        }
         _ if start + complete + double > 0 => {
             let name = if double > 0 {
                 format!("{} {start} {complete} {double}", super::super::TAP)
@@ -309,6 +331,33 @@ pub(super) fn gesture(bld: &mut Builder<'_>, m: &str, args: &[Prop], r: ui::Rect
     }
 }
 
+/// Emits a clipping viewport [`ui::Kind::Panel`] at `r` and re-parents every
+/// top-level widget emitted by `f` into `r`'s local coordinate space.
+pub(super) fn wrap_clipped(
+    bld: &mut Builder<'_>,
+    r: ui::Rect,
+    viewport: [i32; 2],
+    f: impl FnOnce(&mut Builder<'_>),
+) {
+    if r.width <= 0. || r.height <= 0. {
+        return;
+    }
+    let panel_ref = ui::WidgetRef(bld.ui.widgets.len());
+    let mut panel = ui::Widget::new("native_ui clip", ui::PageRef(0), r, ui::Kind::Panel);
+    panel.viewport = Some(viewport);
+    panel.intercepts_mouse = false;
+    bld.ui.widgets.push(panel);
+    let first_child = bld.ui.widgets.len();
+    f(bld);
+    for w in bld.ui.widgets.iter_mut().skip(first_child) {
+        if w.parent.is_none() {
+            w.parent = Some(panel_ref);
+            w.rect.x -= r.x;
+            w.rect.y -= r.y;
+        }
+    }
+}
+
 pub(super) fn or_room((w, h): Size, r: ui::Rect) -> Size {
     (
         if w > 0. { w } else { r.width },
@@ -322,7 +371,8 @@ pub(super) fn image(bld: &mut Builder<'_>, n: &Node) -> Option<(ui::AssetRef, Op
     let ui::AssetKind::Image(meta) = &mut bld.ui.assets.get_mut(asset.0)?.kind else {
         return None;
     };
-    meta.stretch = [true; 2];
+    // Keep intrinsic size metadata intact; caller decides whether to stretch
+    // based on `ImageFit` and whether intrinsic dimensions are known.
     Some((asset, meta.size.map(|s| (s.width, s.height))))
 }
 
@@ -339,8 +389,11 @@ pub(super) fn rgba(c: [f64; 4], opacity: f64) -> ui::Rgba {
 /// Places a primitive: a stack's children, or one leaf widget.
 pub(super) fn primitive(n: &Node, r: ui::Rect, env: Env, bld: &mut Builder<'_>) {
     let kind = match n.kind.as_str() {
-        "Rectangle" => ui::Kind::Shape(ui::Shape::Rect {
+        "Rectangle" | "RoundedRectangle" => ui::Kind::Shape(ui::Shape::Rect {
             radius: num(n.prop("corner_radius")).unwrap_or(0.),
+        }),
+        "Circle" => ui::Kind::Shape(ui::Shape::Rect {
+            radius: r.width.min(r.height) * 0.5,
         }),
         "Ring" => {
             let sweep = num(n.prop("angle")).unwrap_or(360.);
@@ -357,6 +410,59 @@ pub(super) fn primitive(n: &Node, r: ui::Rect, env: Env, bld: &mut Builder<'_>) 
         "TextInput" => ui::Kind::TextEdit,
         "Image" => ui::Kind::Image,
         "Canvas" => ui::Kind::Canvas(Vec::new()),
+        "ScrollView" => {
+            let horiz = text(n.prop("axes"))
+                .or_else(|| text(n.prop("axis")))
+                .is_some_and(|a| a.eq_ignore_ascii_case("horizontal"));
+            let vx = num(n.prop("scroll_x"))
+                .or_else(|| num(n.prop("offset_x")))
+                .unwrap_or(0.0)
+                .round() as i32;
+            let vy = num(n.prop("scroll_y"))
+                .or_else(|| num(n.prop("offset_y")))
+                .unwrap_or(0.0)
+                .round() as i32;
+            let a = alignment(text(n.prop("alignment")));
+            let kids = children(n);
+            wrap_clipped(bld, r, [vx, vy], |bld| {
+                let mut at = 0.0;
+                for c in kids {
+                    let avail = if horiz {
+                        (0.0, r.height)
+                    } else {
+                        (r.width, 0.0)
+                    };
+                    let measured = measure(bld, c, c.mods.len(), avail, env);
+                    let child_size = (
+                        if measured.0 > 0. { measured.0 } else { r.width },
+                        if measured.1 > 0. {
+                            measured.1
+                        } else {
+                            r.height
+                        },
+                    );
+                    let slot = if horiz {
+                        ui::Rect {
+                            x: r.x + at,
+                            y: r.y,
+                            width: child_size.0,
+                            height: r.height,
+                        }
+                    } else {
+                        ui::Rect {
+                            x: r.x,
+                            y: r.y + at,
+                            width: r.width,
+                            height: child_size.1,
+                        }
+                    };
+                    let placed = aligned(slot, child_size, a);
+                    place(c, c.mods.len(), placed, env, bld);
+                    at += if horiz { child_size.0 } else { child_size.1 };
+                }
+            });
+            return;
+        }
         "ZStack" | "ForEach" => {
             let a = alignment(text(n.prop("alignment")));
             for c in children(n) {
@@ -452,10 +558,23 @@ pub(super) fn primitive(n: &Node, r: ui::Rect, env: Env, bld: &mut Builder<'_>) 
             let Some((asset, intrinsic)) = image(bld, n) else {
                 return;
             };
-            let fitted = if !image_is_resizable(n, env) {
+            let fit_mode = image_fit_mode(n, env);
+            let resizable = image_is_resizable(n, env);
+            let should_stretch = resizable
+                && (matches!(fit_mode, ImageFit::Stretch)
+                    || intrinsic.is_some()
+                    || matches!(fit_mode, ImageFit::Fit(Some(_)) | ImageFit::Fill(Some(_))));
+            if let Some(ui::Asset {
+                kind: ui::AssetKind::Image(meta),
+                ..
+            }) = bld.ui.assets.get_mut(asset.0)
+            {
+                meta.stretch = [should_stretch; 2];
+            }
+            let fitted = if !resizable {
                 intrinsic.map_or(r, |sz| aligned(r, sz, (0.5, 0.5)))
             } else {
-                let sz = match (image_fit_mode(n, env), intrinsic) {
+                let sz = match (fit_mode, intrinsic) {
                     (ImageFit::Stretch, _) => (r.width, r.height),
                     (fit, Some(int)) => fit_image(int, (r.width, r.height), fit),
                     (fit @ (ImageFit::Fit(Some(ratio)) | ImageFit::Fill(Some(ratio))), None) => {
@@ -465,6 +584,20 @@ pub(super) fn primitive(n: &Node, r: ui::Rect, env: Env, bld: &mut Builder<'_>) 
                 };
                 aligned(r, sz, (0.5, 0.5))
             };
+            let overflows = matches!(fit_mode, ImageFit::Fill(_))
+                && (fitted.width > r.width + 0.5 || fitted.height > r.height + 0.5);
+            if overflows {
+                wrap_clipped(bld, r, [0, 0], |bld| {
+                    let mut img =
+                        ui::Widget::new(n.kind.clone(), ui::PageRef(0), fitted, ui::Kind::Image);
+                    img.opacity = effective_opacity(env) as f32;
+                    img.intercepts_mouse = false;
+                    img.images
+                        .push(ui::ImageUse::new(asset, ui::Role::Background));
+                    bld.ui.widgets.push(img);
+                });
+                return;
+            }
             (fitted, Some(asset))
         }
         _ => (r, None),
@@ -479,8 +612,17 @@ pub(super) fn primitive(n: &Node, r: ui::Rect, env: Env, bld: &mut Builder<'_>) 
     w.opacity = effective_opacity(env) as f32;
     w.colors.background = match n.prop("color") {
         Some(Prop::Color(c)) => Some(rgba(apply_tint(*c, env.tint), 1.)),
+        _ if matches!(n.kind.as_str(), "Circle" | "RoundedRectangle") && env.color[3] > 0.0 => {
+            Some(rgba(apply_tint(env.color, env.tint), 1.))
+        }
         _ => None,
     };
+    if matches!(
+        n.kind.as_str(),
+        "Rectangle" | "RoundedRectangle" | "Circle" | "Ring" | "Text" | "Image" | "Canvas"
+    ) {
+        w.intercepts_mouse = false;
+    }
     match n.kind.as_str() {
         "Text" => {
             w.text = text_lines.map_or_else(|| words(n), |lines| lines.join("\n"));

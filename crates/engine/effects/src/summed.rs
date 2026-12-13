@@ -11,36 +11,20 @@ use kontra_ir as ir;
 pub fn sections(rack: &[Option<ir::Effect>]) -> Vec<ir::EffectKind> {
     rack.iter()
         .flatten()
-        .filter(|e| !e.bypass)
-        .filter_map(|e| match &e.kind {
-            ir::EffectKind::Eq(bands) => bands.iter().any(ir::Bell::sounds).then(|| e.kind.clone()),
-            ir::EffectKind::EqPass {
-                bands,
-                hp_hz,
-                lp_hz,
-            } => (hp_hz.is_some() || lp_hz.is_some() || bands.iter().any(ir::Bell::sounds))
-                .then(|| e.kind.clone()),
-            kind @ (ir::EffectKind::Filter(_) | ir::EffectKind::Formant(_)) => Some(kind.clone()),
-            _ => None,
-        })
+        .filter(|e| sounds(e) && summed(e))
+        .map(|e| e.kind.clone())
         .collect()
 }
 
 /// One EQ band as its biquad at `rate`.
 fn band(b: &ir::Bell, rate: u32) -> Biquad {
+    let (hz, q, g) = (b.hz, b.q, b.gain_db);
     match b.shape {
-        ir::Shape::Peak => {
-            let band = Bell {
-                hz: b.hz,
-                q: b.q,
-                gain_db: b.gain_db,
-            };
-            kontra_dsp::eq::bell(band, rate)
-        }
-        ir::Shape::LowShelf => kontra_dsp::eq::shelf(b.hz, b.gain_db, b.q, Side::Low, rate),
-        ir::Shape::HighShelf => kontra_dsp::eq::shelf(b.hz, b.gain_db, b.q, Side::High, rate),
-        ir::Shape::HighPass => kontra_dsp::core::high_pass(b.hz, b.q, rate),
-        ir::Shape::LowPass => kontra_dsp::core::low_pass(b.hz, b.q, rate),
+        ir::Shape::Peak => kontra_dsp::eq::bell(Bell { hz, q, gain_db: g }, rate),
+        ir::Shape::LowShelf => kontra_dsp::eq::shelf(hz, g, q, Side::Low, rate),
+        ir::Shape::HighShelf => kontra_dsp::eq::shelf(hz, g, q, Side::High, rate),
+        ir::Shape::HighPass => kontra_dsp::core::high_pass(hz, q, rate),
+        ir::Shape::LowPass => kontra_dsp::core::low_pass(hz, q, rate),
     }
 }
 
@@ -53,9 +37,7 @@ fn pass_settings(hp_hz: Option<f32>, lp_hz: Option<f32>) -> PassBankSettings {
     }
 }
 
-/// A group's EQ run on one voice or bus: its four bands plus optional console
-/// pass-filter bank (18 dB/oct HP, 12 dB/oct LP). Bands that do not sound ([`ir::Bell::sounds`])
-/// with settled filter state are skipped bit-identically.
+/// A group's EQ run on one voice or bus (4 bands + optional HP/LP pass bank).
 #[derive(Clone)]
 pub struct VoiceEq {
     biquads: [Biquad; 4],
@@ -70,13 +52,8 @@ impl VoiceEq {
         Self::with_pass(bells, None, None, rate)
     }
 
-    pub fn with_pass(
-        bells: [ir::Bell; 4],
-        hp_hz: Option<f32>,
-        lp_hz: Option<f32>,
-        rate: u32,
-    ) -> Self {
-        let pass_cfg = pass_settings(hp_hz, lp_hz);
+    pub fn with_pass(bells: [ir::Bell; 4], hp: Option<f32>, lp: Option<f32>, rate: u32) -> Self {
+        let pass_cfg = pass_settings(hp, lp);
         Self {
             biquads: bells.map(|b| band(&b, rate)),
             bells,
@@ -95,11 +72,11 @@ impl VoiceEq {
     pub fn retune_pass(
         &mut self,
         bells: [ir::Bell; 4],
-        hp_hz: Option<f32>,
-        lp_hz: Option<f32>,
+        hp: Option<f32>,
+        lp: Option<f32>,
         rate: u32,
     ) {
-        let next_pass = pass_settings(hp_hz, lp_hz);
+        let next_pass = pass_settings(hp, lp);
         if self.bells == bells && self.pass_cfg == next_pass && self.rate == rate {
             return;
         }
@@ -164,41 +141,48 @@ impl Stage {
     }
 }
 
-/// One insert as a stage that follows its settings in place, as a voice's
-/// unit does: a filter as its state-variable form (equal to [`stages`]' at a
-/// fixed cutoff), an EQ as its four bands, a formant; `None` for other kinds.
+fn monark_mode(mode: ir::MonarkMode) -> MonarkMode {
+    match mode {
+        ir::MonarkMode::Lp1 => MonarkMode::Lp1,
+        ir::MonarkMode::Lp2 => MonarkMode::Lp2,
+        ir::MonarkMode::Lp4 => MonarkMode::Lp4,
+        ir::MonarkMode::Bp => MonarkMode::Bp,
+    }
+}
+
+/// One insert as a live stage following settings in place (`None` for other kinds).
 pub fn live_stage(kind: &ir::EffectKind, rate: u32) -> Option<Stage> {
+    use ir::EffectKind as K;
     Some(match kind {
-        ir::EffectKind::Filter(f) => {
+        K::Filter(f) => {
             let mut svf = Svf::new(shape(f));
             svf.set_cutoff(f.hz, rate);
-            // A later switch into an explicit ladder takes this box.
             svf.keep_spare();
             Stage::Running(Box::new(svf))
         }
-        ir::EffectKind::Eq(bells) => Stage::Eq(Box::new(VoiceEq::new(*bells, rate))),
-        ir::EffectKind::EqPass {
+        K::Eq(bells) => Stage::Eq(Box::new(VoiceEq::new(*bells, rate))),
+        K::EqPass {
             bands,
             hp_hz,
             lp_hz,
         } => Stage::Eq(Box::new(VoiceEq::with_pass(*bands, *hp_hz, *lp_hz, rate))),
-        ir::EffectKind::Formant(f) => Stage::Formant(Box::new(Formant::new(vowels(*f), rate))),
+        K::Formant(f) => Stage::Formant(Box::new(Formant::new(vowels(*f), rate))),
         _ => return None,
     })
 }
 
-/// Moves a [`live_stage`] to `kind`'s settings, keeping its state; false
-/// when `kind` is another type than the stage runs.
+/// Moves a [`live_stage`] to `kind`'s settings, keeping its state.
 pub fn retune(stage: &mut Stage, kind: &ir::EffectKind, rate: u32) -> bool {
+    use ir::EffectKind as K;
     match (stage, kind) {
-        (Stage::Running(s), ir::EffectKind::Filter(f)) => s.retune(shape(f), rate),
-        (Stage::Eq(q), ir::EffectKind::Eq(bells)) => {
+        (Stage::Running(s), K::Filter(f)) => s.retune(shape(f), rate),
+        (Stage::Eq(q), K::Eq(bells)) => {
             q.retune(*bells, rate);
             true
         }
         (
             Stage::Eq(q),
-            ir::EffectKind::EqPass {
+            K::EqPass {
                 bands,
                 hp_hz,
                 lp_hz,
@@ -207,7 +191,7 @@ pub fn retune(stage: &mut Stage, kind: &ir::EffectKind, rate: u32) -> bool {
             q.retune_pass(*bands, *hp_hz, *lp_hz, rate);
             true
         }
-        (Stage::Formant(v), ir::EffectKind::Formant(f)) => {
+        (Stage::Formant(v), K::Formant(f)) => {
             v.set(vowels(*f), rate);
             true
         }
@@ -217,22 +201,20 @@ pub fn retune(stage: &mut Stage, kind: &ir::EffectKind, rate: u32) -> bool {
 
 /// Whether an insert runs as a summed stage at all.
 pub fn summed(e: &ir::Effect) -> bool {
+    use ir::EffectKind as K;
     matches!(
         e.kind,
-        ir::EffectKind::Eq(_)
-            | ir::EffectKind::EqPass { .. }
-            | ir::EffectKind::Filter(_)
-            | ir::EffectKind::Formant(_)
+        K::Eq(_) | K::EqPass { .. } | K::Filter(_) | K::Formant(_)
     )
 }
 
-/// Whether a summed insert is heard: not bypassed, and an EQ only while a
-/// band cuts or boosts (or a pass filter is active).
+/// Whether a summed insert is heard: not bypassed, and an EQ only while active.
 pub fn sounds(e: &ir::Effect) -> bool {
+    use ir::EffectKind as K;
     !e.bypass
         && match e.kind {
-            ir::EffectKind::Eq(bands) => bands.iter().any(ir::Bell::sounds),
-            ir::EffectKind::EqPass {
+            K::Eq(bands) => bands.iter().any(ir::Bell::sounds),
+            K::EqPass {
                 bands,
                 hp_hz,
                 lp_hz,
@@ -242,14 +224,15 @@ pub fn sounds(e: &ir::Effect) -> bool {
 }
 
 pub fn vowels(f: ir::Formant) -> Vowels {
+    let set = match f.set {
+        ir::VowelSet::First => VowelSet::First,
+        ir::VowelSet::Second => VowelSet::Second,
+    };
     Vowels {
         talk: f.talk,
         sharp: f.sharp,
         size: f.size,
-        set: match f.set {
-            ir::VowelSet::First => VowelSet::First,
-            ir::VowelSet::Second => VowelSet::Second,
-        },
+        set,
     }
 }
 
@@ -265,102 +248,95 @@ pub fn stages(sections: &[ir::EffectKind], rate: u32) -> Box<[Stage]> {
                         .map(|b| Stage::Biquad(band(b, rate))),
                 );
             }
-            ir::EffectKind::EqPass {
-                bands,
-                hp_hz,
-                lp_hz,
-            } => {
-                out.push(Stage::Eq(Box::new(VoiceEq::with_pass(
-                    *bands, *hp_hz, *lp_hz, rate,
-                ))));
-            }
-            ir::EffectKind::Filter(f) => {
-                let shape = shape(f);
-                if shape.ladder.is_some() {
-                    let mut svf = Svf::new(shape);
-                    svf.set_cutoff(shape.hz, rate);
-                    out.push(Stage::Running(Box::new(svf)));
-                    continue;
-                }
+            ir::EffectKind::Filter(f) if f.ladder.is_none() => {
                 out.extend(
-                    kontra_dsp::filter::sections(&shape, rate)
+                    kontra_dsp::filter::sections(&shape(f), rate)
                         .into_iter()
                         .map(Stage::Biquad),
                 );
             }
-            ir::EffectKind::Formant(f) => {
-                out.push(Stage::Formant(Box::new(Formant::new(vowels(*f), rate))))
+            other => {
+                if let Some(stage) = live_stage(other, rate) {
+                    out.push(stage);
+                }
             }
-            _ => {}
         }
     }
     out.into()
 }
 
 pub fn shape(f: &ir::Filter) -> Shape {
+    use LadderKind as K;
+    use ir::Ladder as L;
     let pass = match f.pass {
         ir::Pass::Low => Pass::Low,
         ir::Pass::High => Pass::High,
         ir::Pass::Band => Pass::Band,
         ir::Pass::Notch => Pass::Notch,
     };
+    let ladder = f.ladder.map(|l| match l {
+        L::OnePole => K::OnePole,
+        L::ZeroDelay(taps) => K::ZeroDelay(taps),
+        L::Explicit { taps, fat } => K::Explicit { taps, fat },
+        L::SallenKey { morph, curve } => K::SallenKey { morph, curve },
+        L::Monark {
+            mode,
+            fm,
+            feedback_type,
+            feedback,
+        } => K::Monark {
+            mode: monark_mode(mode),
+            fm: fm.clamp(0.0, 1.0),
+            feedback_type: feedback_type.round().clamp(0.0, 2.0) as u8,
+            feedback: feedback.clamp(0.0, 1.0),
+        },
+        L::Ar {
+            mode,
+            pole_morph,
+            curve,
+        } => K::Ar {
+            mode: match mode {
+                ir::ArMode::Low => ArMode::Low,
+                ir::ArMode::Band => ArMode::Band,
+                ir::ArMode::High => ArMode::High,
+            },
+            pole_morph,
+            curve,
+        },
+        L::Daft => K::Daft,
+        L::SimpleLpHp { hp_hz } => K::SimpleLpHp { hp_hz },
+        L::DualSkf {
+            hp_hz,
+            hp_res,
+            lp_res,
+            drive,
+            parallel,
+        } => K::DualSkf {
+            hp_hz,
+            hp_res,
+            lp_res,
+            drive: 1.0 + drive.clamp(0.0, 1.0) * 7.0,
+            parallel,
+        },
+        L::SvDual {
+            mode,
+            bandwidth,
+            morph,
+        } => K::SvDual {
+            mode: match mode {
+                ir::SvDualMode::ParLpHp => SvDualMode::ParLpHp,
+                ir::SvDualMode::ParBpBp => SvDualMode::ParBpBp,
+                ir::SvDualMode::SerLpHp => SvDualMode::SerLpHp,
+            },
+            bandwidth,
+            morph,
+        },
+    });
     Shape {
         pass,
         hz: f.hz,
         stages: f.stages,
-        ladder: f.ladder.map(|l| match l {
-            ir::Ladder::OnePole => LadderKind::OnePole,
-            ir::Ladder::ZeroDelay(taps) => LadderKind::ZeroDelay(taps),
-            ir::Ladder::Explicit { taps, fat } => LadderKind::Explicit { taps, fat },
-            ir::Ladder::SallenKey { morph, curve } => LadderKind::SallenKey { morph, curve },
-            ir::Ladder::Monark(m) => LadderKind::Monark(match m {
-                ir::MonarkMode::Lp1 => MonarkMode::Lp1,
-                ir::MonarkMode::Lp2 => MonarkMode::Lp2,
-                ir::MonarkMode::Lp4 => MonarkMode::Lp4,
-                ir::MonarkMode::Bp => MonarkMode::Bp,
-            }),
-            ir::Ladder::Ar {
-                mode,
-                pole_morph,
-                curve,
-            } => LadderKind::Ar {
-                mode: match mode {
-                    ir::ArMode::Low => ArMode::Low,
-                    ir::ArMode::Band => ArMode::Band,
-                    ir::ArMode::High => ArMode::High,
-                },
-                pole_morph,
-                curve,
-            },
-            ir::Ladder::Daft => LadderKind::Daft,
-            ir::Ladder::SimpleLpHp { hp_hz } => LadderKind::SimpleLpHp { hp_hz },
-            ir::Ladder::DualSkf {
-                hp_hz,
-                hp_res,
-                lp_res,
-                drive,
-                parallel,
-            } => LadderKind::DualSkf {
-                hp_hz,
-                hp_res,
-                lp_res,
-                drive,
-                parallel,
-            },
-            ir::Ladder::SvDual {
-                mode,
-                bandwidth,
-                morph,
-            } => LadderKind::SvDual {
-                mode: match mode {
-                    ir::SvDualMode::ParLpHp => SvDualMode::ParLpHp,
-                    ir::SvDualMode::ParBpBp => SvDualMode::ParBpBp,
-                    ir::SvDualMode::SerLpHp => SvDualMode::SerLpHp,
-                },
-                bandwidth,
-                morph,
-            },
-        }),
+        ladder,
         damping: f.damping,
         gain: f.gain,
     }

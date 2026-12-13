@@ -123,7 +123,7 @@ pub mod ids {
         40 => DYX,             41 => CORE_CELL,       42 => BASS_INVADER,    43 => DIRT,
         44 => SUPERFAST_100,   45 => CHAINSAW,        46 => EP_PREAMPS,      47 => FUZZ,
         48 => BIG_FUZZ,        49 => REVERB_DELIGHT,  50 => SURROUND_PANNER,
-        51 => LEGACY_DELAY,
+        51 => LEGACY_DELAY,    64 => LEGACY_PHASER,
     }
 }
 
@@ -144,6 +144,7 @@ pub static ALL: &[&Module] = &[
     &crate::delays::DELAY,
     &crate::delays::CHORUS,
     &crate::delays::FLANGER,
+    &crate::delays::PHASER,
     &crate::rotator::MODULE,
     &crate::mangling::beat_masher::MODULE,
     &crate::mangling::gater::MODULE,
@@ -302,7 +303,11 @@ pub const fn bool_f(b: bool) -> f32 {
 #[must_use]
 #[inline]
 pub fn unit(x: f32) -> f32 {
-    x.clamp(0.0, 1.0)
+    if x.is_finite() {
+        x.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 #[must_use]
@@ -642,7 +647,7 @@ mod tests {
         for ver in [0x51u32, 0x52] {
             let bi = super::lookup_ver(0x54, ver).expect("Bass Invader 0x54 v0x51/52");
             assert_eq!(bi.id, super::ids::BASS_INVADER);
-            assert_eq!(bi.script_type, 20);
+            assert_eq!(bi.script_type, 48);
         }
         assert!(super::lookup_ver(0x54, 0x50).is_none());
 

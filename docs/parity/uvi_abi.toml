@@ -4,7 +4,7 @@
 [meta]
 schema_version = 1
 target = "UVI Workstation 4.0.9"
-re_cache_used = true
+re_cache_used = false
 
 [meta.counts]
 lua_callbacks = 14
@@ -23,35 +23,35 @@ classes = ["uvi::AHD", "uvi::ARP4023", "uvi::ARP4023::State", "uvi::AddEventComm
 [[lua_callbacks]]
 name = "onAfterTouch"
 official = true
-in_re_binary = true
+in_re_binary = false
 params = ["e"]
 source = "https://lua.uvi.net/group___event_callbacks.html"
 
 [[lua_callbacks]]
 name = "onController"
 official = true
-in_re_binary = true
+in_re_binary = false
 params = ["e"]
 source = "https://lua.uvi.net/group___event_callbacks.html"
 
 [[lua_callbacks]]
 name = "onEvent"
 official = true
-in_re_binary = true
+in_re_binary = false
 params = ["e"]
 source = "https://lua.uvi.net/group___event_callbacks.html"
 
 [[lua_callbacks]]
 name = "onInit"
 official = true
-in_re_binary = true
+in_re_binary = false
 params = []
 source = "https://lua.uvi.net/group___event_callbacks.html"
 
 [[lua_callbacks]]
 name = "onLoad"
 official = true
-in_re_binary = true
+in_re_binary = false
 params = ["str"]
 source = "https://lua.uvi.net/group___event_callbacks.html"
 
@@ -65,7 +65,7 @@ source = "re:uviworkstation-4.0.9"
 [[lua_callbacks]]
 name = "onNote"
 official = true
-in_re_binary = true
+in_re_binary = false
 params = ["e"]
 source = "https://lua.uvi.net/group___event_callbacks.html"
 
@@ -79,42 +79,42 @@ source = "re:uviworkstation-4.0.9"
 [[lua_callbacks]]
 name = "onPitchBend"
 official = true
-in_re_binary = true
+in_re_binary = false
 params = ["e"]
 source = "https://lua.uvi.net/group___event_callbacks.html"
 
 [[lua_callbacks]]
 name = "onPolyAfterTouch"
 official = true
-in_re_binary = true
+in_re_binary = false
 params = ["e"]
 source = "https://lua.uvi.net/group___event_callbacks.html"
 
 [[lua_callbacks]]
 name = "onProgramChange"
 official = true
-in_re_binary = true
+in_re_binary = false
 params = ["e"]
 source = "https://lua.uvi.net/group___event_callbacks.html"
 
 [[lua_callbacks]]
 name = "onRelease"
 official = true
-in_re_binary = true
+in_re_binary = false
 params = ["e"]
 source = "https://lua.uvi.net/group___event_callbacks.html"
 
 [[lua_callbacks]]
 name = "onSave"
 official = true
-in_re_binary = true
+in_re_binary = false
 params = []
 source = "https://lua.uvi.net/group___event_callbacks.html"
 
 [[lua_callbacks]]
 name = "onTransport"
 official = true
-in_re_binary = true
+in_re_binary = false
 params = ["playing"]
 source = "https://lua.uvi.net/group___event_callbacks.html"
 
@@ -251,7 +251,7 @@ name = "getBarDuration"
 group = "Context"
 official = true
 params = []
-signature_verified = true
+signature_verified = false
 source = "https://lua.uvi.net/group___context.html"
 
 [[lua_globals]]
@@ -259,7 +259,7 @@ name = "getBeatDuration"
 group = "Context"
 official = true
 params = []
-signature_verified = true
+signature_verified = false
 source = "https://lua.uvi.net/group___context.html"
 
 [[lua_globals]]
@@ -267,7 +267,7 @@ name = "getBeatTime"
 group = "Context"
 official = true
 params = []
-signature_verified = true
+signature_verified = false
 source = "https://lua.uvi.net/group___context.html"
 
 [[lua_globals]]
@@ -291,7 +291,7 @@ name = "getRunningBeatTime"
 group = "Context"
 official = true
 params = []
-signature_verified = true
+signature_verified = false
 source = "https://lua.uvi.net/group___context.html"
 
 [[lua_globals]]
@@ -299,7 +299,7 @@ name = "getSamplingRate"
 group = "Context"
 official = true
 params = []
-signature_verified = true
+signature_verified = false
 source = "https://lua.uvi.net/group___context.html"
 
 [[lua_globals]]
@@ -307,7 +307,7 @@ name = "getTempo"
 group = "Context"
 official = true
 params = []
-signature_verified = true
+signature_verified = false
 source = "https://lua.uvi.net/group___context.html"
 
 [[lua_globals]]
@@ -315,7 +315,7 @@ name = "getTime"
 group = "Context"
 official = true
 params = []
-signature_verified = true
+signature_verified = false
 source = "https://lua.uvi.net/group___context.html"
 
 [[lua_globals]]
@@ -323,7 +323,7 @@ name = "getTimeSignature"
 group = "Context"
 official = true
 params = []
-signature_verified = true
+signature_verified = false
 source = "https://lua.uvi.net/group___context.html"
 
 [[lua_globals]]
@@ -339,7 +339,7 @@ name = "isNoteHeld"
 group = "Context"
 official = true
 params = []
-signature_verified = true
+signature_verified = false
 source = "https://lua.uvi.net/group___context.html"
 
 [[lua_globals]]
@@ -683,7 +683,7 @@ name = "waitForRelease"
 group = "Time"
 official = true
 params = []
-signature_verified = true
+signature_verified = false
 source = "https://lua.uvi.net/group___time.html"
 
 [[lua_classes]]

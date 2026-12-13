@@ -265,15 +265,33 @@ static TRANSIENT_EFFECT_MODEL: FnEffectModel = FnEffectModel {
 static FILTER_EFFECT_MODEL: FnEffectModel = FnEffectModel {
     build_fn: FILTER_MODULE.build,
     effect_fn: |params, current| {
-        let &[lp_cutoff, _hp_cutoff, _hq, kind_f, resonance, gain] = params else {
+        let &[lp_cutoff, hp_cutoff, hq, kind_f, resonance, gain] = params else {
             return None;
         };
+        let kind_i = kind_f.round() as i32;
         let mut kind = current.kind.clone();
-        if let ir::EffectKind::Filter(f) = &mut kind
-            && let Some(updated) =
-                crate::laws::filter(kind_f.round() as i32, lp_cutoff, resonance, gain)
-        {
-            f.hz = updated.hz;
+        if let ir::EffectKind::Filter(f) = &mut kind {
+            if let Some(updated) = crate::laws::filter(kind_i, lp_cutoff, resonance, gain) {
+                f.hz = updated.hz;
+            }
+            let hp_val = crate::laws::filter_note_hz(hp_cutoff);
+            if let Some(ir::Ladder::SimpleLpHp { hp_hz } | ir::Ladder::DualSkf { hp_hz, .. }) =
+                &mut f.ladder
+            {
+                *hp_hz = hp_val;
+            }
+            if matches!(kind_i, 16 | 17 | 30..=41) {
+                let taps = if (30..=41).contains(&kind_i) {
+                    u8::try_from(kind_i - 29).unwrap_or(4)
+                } else {
+                    4
+                };
+                f.ladder = if hq >= 0.5 {
+                    Some(ir::Ladder::ZeroDelay(taps))
+                } else {
+                    None
+                };
+            }
         }
         Some(ir::Effect { kind, ..*current })
     },
@@ -316,10 +334,10 @@ pub(crate) fn live_rows() -> Vec<(&'static str, ir::KnobTarget, ir::Law)> {
 #[rustfmt::skip]
 const MODULES: &[Fx] = &[
     model(&crate::delays::DELAY, "Delay (legacy)", true, |s| crate::delays::saved(s.version, s.public).map(crate::delays::delay_model)),
-    model(&crate::delays::CHORUS, "Chorus (legacy)", true, |s| crate::delays::saved(s.version, s.public).map(|p: [f32; 4]| crate::delays::CHORUS.knob_model(&p))),
-    model(&crate::delays::FLANGER, "Flanger (legacy)", true, |s| crate::delays::saved(s.version, s.public).map(|p: [f32; 6]| crate::delays::FLANGER.knob_model(&p))),
+    model(&crate::delays::CHORUS, "Chorus (legacy)", true, |s| crate::delays::saved(s.version, s.public).map(crate::delays::chorus_model)),
+    model(&crate::delays::FLANGER, "Flanger (legacy)", true, |s| crate::delays::saved(s.version, s.public).map(crate::delays::flanger_model)),
     model(&crate::effects::GAINER_MODULE, "Gainer", false, |s| gainer_model(s)),
-    fx(0x14, "Phaser (legacy)", 14, true, Read(legacy_delay)),
+    model(&crate::delays::PHASER, "Phaser (legacy)", true, |s| crate::delays::saved(s.version, s.public).map(crate::delays::phaser_model)),
     fx(0x15, "Reverb (legacy)", 17, true, Read(legacy_reverb)),
     model(&crate::effects::CONVOLUTION_MODULE, "Convolution", true, |s| convolution_model(s)),
     fx(0x17, "Send Levels", 11, false, Read(|s| sends(s.public))),
@@ -465,6 +483,12 @@ fn rack(
             );
             if let (Some((rack_at, laws)), Ok(slot)) = (laws.as_mut(), u8::try_from(slot)) {
                 (laws.held).extend(held.into_iter().map(|(k, v)| (*rack_at, slot, k, v)));
+                if matches!(rack_at, ir::RackAt::Sends)
+                    && let Some(m) = model.as_mut()
+                    && m.id == crate::raum::MODULE.id
+                {
+                    m.id = crate::raum::send_model_id();
+                }
                 laws.models.extend(model.map(|m| (*rack_at, slot, m)));
                 laws.laws
                     .extend(knobs.into_iter().map(|(knob, field, law)| ir::SlotLaw {
@@ -498,7 +522,12 @@ fn rack(
                     format!("{at} slot {slot}"),
                 );
             }
-            let (effect, module, _, kind) = effect?;
+            let is_send = matches!(laws.as_ref().map(|(at, _)| at), Some(ir::RackAt::Sends));
+            let (mut effect, module, _, kind) = effect?;
+            // Send FX slots in Kontakt are strictly wet-only (dry = 0.0).
+            if is_send {
+                effect.dry = 0.0;
+            }
             // Filter type 0 (`$FILTER_TYPE_NONE`) is an empty/unset filter slot.
             if module == 0x18 && kind == 0 {
                 return None;
@@ -559,8 +588,8 @@ fn group_wet(out: &[Option<ir::Effect>], at: &str, notes: &mut Notes) {
             continue;
         };
         let lost = match &e.kind {
-            ir::EffectKind::Sends(_) => Some("group send levels"),
             _ if last_drive.is_none_or(|d| slot > d) => None,
+            ir::EffectKind::Sends(_) => Some("group send levels before a drive"),
             ir::EffectKind::Convolution { .. } => Some("group convolution before a drive"),
             ir::EffectKind::Reverb(_) => Some("group reverb before a drive"),
             ir::EffectKind::Compressor(_) => Some("group compressor before a drive"),
@@ -789,14 +818,26 @@ fn filter_model(s: &mut Slot) -> Option<ir::KnobModel> {
     };
     let (lp, hp, res, gain) = if kind == 120 {
         (f(0).unwrap_or(1.0), f(4).unwrap_or(0.0), 0.0, 0.0)
+    } else if kind == 130 {
+        (
+            f(0).unwrap_or(0.5),
+            f(8).unwrap_or(0.0),
+            f(4).unwrap_or(0.0),
+            f(16).unwrap_or(0.0),
+        )
     } else {
         (f(0).unwrap_or(0.5), 0.0, f(4).unwrap_or(0.0), 0.0)
+    };
+    let hq = if matches!(kind, 16 | 17 | 30..=41) {
+        1.0
+    } else {
+        0.0
     };
     ir::register_model(ID_FILTER, &FILTER_EFFECT_MODEL);
     Some(ir::KnobModel {
         id: ID_FILTER,
         knobs: FILTER_MODULE.knobs.into(),
-        saved: vec![lp, hp, 0.0, kind as f32, res, gain].into(),
+        saved: vec![lp, hp, hq, kind as f32, res, gain].into(),
     })
 }
 
@@ -817,6 +858,75 @@ pub(crate) fn distortion_init_model(kind: i32, drive: f32, damping: f32) -> ir::
         id: ID_DISTORTION,
         knobs: DISTORTION_MODULE.knobs.into(),
         saved: vec![kind as f32, drive, damping].into(),
+    }
+}
+
+/// Stereo Modeller (`0x1f`) as an [`ir::KnobModel`] carrying `$ENGINE_PAR_STEREO_PSEUDO`.
+pub(crate) fn stereo_init_model(width: f32, pan: f32, pseudo: bool) -> ir::KnobModel {
+    ir::register_model(ID_STEREO, &STEREO_EFFECT_MODEL);
+    ir::KnobModel {
+        id: ID_STEREO,
+        knobs: STEREO_MODULE.knobs.into(),
+        saved: vec![f32::from(u8::from(pseudo)), width, pan].into(),
+    }
+}
+
+/// Limiter (`0x1c`) as an [`ir::KnobModel`]: `in_gain_db`, `release_ms`.
+pub(crate) fn limiter_init_model(gain_db: f32, release_ms: f32) -> ir::KnobModel {
+    LIMITER_MODULE.knob_model(&[gain_db, release_ms])
+}
+
+/// Transparent / Hilbert Limiter (`0x5f`) as an [`ir::KnobModel`]: `threshold`, `release`, `ceiling`.
+pub(crate) fn transparent_limiter_init_model(
+    threshold: f32,
+    release: f32,
+    ceiling: f32,
+) -> ir::KnobModel {
+    HILBERT_LIMITER_MODULE.knob_model(&[threshold, release, ceiling])
+}
+
+/// Inverter (`0x1a`) as an [`ir::KnobModel`]: `phase_invert`, `lr_swap`.
+pub(crate) fn inverter_init_model(phase: bool, swap: bool) -> ir::KnobModel {
+    INVERTER_MODULE.knob_model(&[f32::from(u8::from(phase)), f32::from(u8::from(swap))])
+}
+
+/// Gainer (`0x13`) as an [`ir::KnobModel`]: linear gain.
+pub(crate) fn gainer_init_model(gain: f32) -> ir::KnobModel {
+    GAINER_MODULE.knob_model(&[gain])
+}
+
+/// Saturation (`0x1d`) as an [`ir::KnobModel`]: `algorithm`, `shape`.
+pub(crate) fn saturation_init_model(algorithm: i32, shape: f32) -> ir::KnobModel {
+    ir::register_model(ID_SATURATION, &SATURATION_EFFECT_MODEL);
+    ir::KnobModel {
+        id: ID_SATURATION,
+        knobs: SATURATION_MODULE.knobs.into(),
+        saved: vec![algorithm as f32, shape].into(),
+    }
+}
+
+/// Lo-Fi (`0x20`) as an [`ir::KnobModel`]: `noise`, `color`, `bits`, `frequency`.
+pub(crate) fn lofi_init_model(bits: f32, freq: f32, noise: f32, color: f32) -> ir::KnobModel {
+    ir::register_model(ID_LOFI, &LOFI_EFFECT_MODEL);
+    ir::KnobModel {
+        id: ID_LOFI,
+        knobs: LOFI_MODULE.knobs.into(),
+        saved: vec![noise, color, bits, freq].into(),
+    }
+}
+
+/// Transient Master (`0x43`) as an [`ir::KnobModel`]: `smooth`, `attack`, `sustain`, `gain`.
+pub(crate) fn transient_init_model(
+    attack: f32,
+    sustain: f32,
+    gain: f32,
+    clip: bool,
+) -> ir::KnobModel {
+    ir::register_model(ID_TRANSIENT, &TRANSIENT_EFFECT_MODEL);
+    ir::KnobModel {
+        id: ID_TRANSIENT,
+        knobs: TRANSIENT_MODULE.knobs.into(),
+        saved: vec![f32::from(u8::from(clip)), attack, sustain, gain].into(),
     }
 }
 
@@ -976,14 +1086,6 @@ fn reverb(s: &mut Slot) -> Option<ir::EffectKind> {
         .collect::<Option<Vec<_>>>()
         .and_then(|v| v.try_into().ok())?;
     Some(ir::EffectKind::Reverb(crate::reverb::reverb(s.kind_id?, v)))
-}
-
-/// Delay and Phaser (legacy); the Delay's knobs move.
-fn legacy_delay(s: &mut Slot) -> Option<ir::EffectKind> {
-    if let Some(saved) = crate::delays::saved(s.version, s.public).filter(|_| s.id == 0x10) {
-        *s.knobs = crate::script_knobs::delay_knobs(saved);
-    }
-    crate::delays::legacy(s.id, s.version, s.public)
 }
 
 fn legacy_reverb(s: &mut Slot) -> Option<ir::EffectKind> {
@@ -1156,15 +1258,29 @@ fn filter(
         *knobs = crate::versatile::knobs();
         return Some(ir::EffectKind::Cascade(crate::versatile::cascade(saved)));
     }
+    let mut dual_skf_second: Option<(f32, f32)> = None;
+    let mut monark_extras: Option<(f32, f32, f32)> = None;
     let (gain, cutoff, resonance) = if kind == 120 {
         (0.0, f(0)?, f(4)?)
     } else if kind == 130 {
         // Dual SKF (`filt-multi-versatile.md`): 5 floats (cut/res pair 1, pair 2, drive).
-        let (c, r, drv) = (f(0)?, f(4)?, f(16).unwrap_or(0.0));
-        (drv, c, r)
+        let (c1, r1) = (f(0)?, f(4)?);
+        let c2 = f(8).unwrap_or(c1);
+        let r2 = f(12).unwrap_or(r1);
+        let drv = f(16).unwrap_or(0.0);
+        dual_skf_second = Some((c2, r2));
+        (drv, c1, r1)
     } else if matches!(kind, 140..=143) {
-        // Monark (`filt-ladder-monark.md`): i32 variant at 0, then cutoff, resonance, gain, mod, fb.
+        // Monark (`filt-ladder-monark.md`): i32 variant at 0, then cutoff, resonance, gain, fm, fb.
         if rest.len() >= 24 {
+            let fm = f(16).unwrap_or(0.0).clamp(0.0, 1.0);
+            let fb = f(20).unwrap_or(0.0).clamp(0.0, 1.0);
+            let fb_type = rest
+                .get(24..28)
+                .and_then(|b| b.try_into().ok())
+                .map(i32::from_le_bytes)
+                .map_or(if fb > 0.0 { 1.0 } else { 0.0 }, |t| (t.clamp(0, 2)) as f32);
+            monark_extras = Some((fm, fb_type, fb));
             (f(12)?, f(4)?, f(8)?)
         } else {
             (0.0, f(0)?, f(4)?)
@@ -1174,7 +1290,29 @@ fn filter(
     } else {
         (0.0, f(0)?, f(4)?)
     };
-    let result = crate::laws::filter(kind, cutoff, resonance, gain);
+    let mut result = crate::laws::filter(kind, cutoff, resonance, gain);
+    if let Some(filter) = result.as_mut() {
+        if let (Some((c2, r2)), Some(ir::Ladder::DualSkf { hp_hz, hp_res, .. })) =
+            (dual_skf_second, filter.ladder.as_mut())
+        {
+            *hp_hz = crate::laws::filter_note_hz(c2);
+            *hp_res = r2.clamp(0.0, 1.0);
+        }
+        if let (
+            Some((fm_v, fb_ty, fb_v)),
+            Some(ir::Ladder::Monark {
+                fm,
+                feedback_type,
+                feedback,
+                ..
+            }),
+        ) = (monark_extras, filter.ladder.as_mut())
+        {
+            *fm = fm_v;
+            *feedback_type = fb_ty;
+            *feedback = fb_v;
+        }
+    }
     kontra_law::record(|| kontra_law::Application {
         id: kontra_law::LawId("kontakt.filter.v1"),
         location: format!("{at}/filter"),
@@ -1306,11 +1444,16 @@ pub(crate) fn program(program: &Program, impulses: &mut Impulses, notes: &mut No
                 let (mut phase_invert, mut swap_lr) = (false, false);
                 let output = params
                     .as_ref()
-                    .and_then(|p| u8::try_from(p.output).ok())
-                    .filter(|&o| o < 16)
+                    .and_then(|p| {
+                        if p.output == -2 {
+                            Some(ir::Bus::BYPASS_INSERTS)
+                        } else {
+                            u8::try_from(p.output).ok().filter(|&o| o < 16)
+                        }
+                    })
                     .unwrap_or(0);
                 if let Some(p) = &params {
-                    if p.output != -1 && output == 0 {
+                    if !matches!(p.output, -1 | -2) && output == 0 {
                         notes.add(
                             ir::Impact::Audible,
                             "instrument bus output routing",
@@ -1495,7 +1638,7 @@ mod tests {
         )
         .expect("bass invader v0x51");
         assert!(matches!(e.kind, ir::EffectKind::AmpStack(_)));
-        assert_eq!(effect_type(id, ver), Some(20));
+        assert_eq!(effect_type(id, ver), Some(48));
         assert_eq!(
             model.as_ref().map(|m| m.id),
             Some(kontra_kontakt_effects::module::ids::BASS_INVADER)
@@ -1514,7 +1657,7 @@ mod tests {
         )
         .expect("bass invader v0x52");
         assert!(matches!(e.kind, ir::EffectKind::AmpStack(a) if a.mono));
-        assert_eq!(effect_type(id, ver), Some(20));
+        assert_eq!(effect_type(id, ver), Some(48));
 
         // 0x54 unknown v0x50 -> must not misdispatch to Hot Solo or Bass Invader.
         assert!(lookup_ver(0x54, 0x50).is_none());
@@ -2461,6 +2604,211 @@ mod tests {
         assert!(matches!(
             sp.map(|(e, ..)| e.kind),
             Some(ir::EffectKind::SurroundPanner { .. })
+        ));
+    }
+
+    #[test]
+    fn send_fx_rack_enforces_dry_zero_including_raum_and_live_updates() {
+        let mut resolver = crate::samples::Resolver::new(std::path::Path::new("."), None).unwrap();
+        let mut impulses = Impulses::new(
+            std::collections::HashMap::new(),
+            &mut resolver,
+            std::path::Path::new("."),
+            None,
+            None,
+        );
+        let mut notes = Notes::default();
+
+        // Build a Raum (0x65 v0x10) chunk with mix = 0.5 (normally dry = 1.0 in inserts).
+        let mut raum_pub = [0u8; 67];
+        raum_pub[20..24].copy_from_slice(&0.5f32.to_le_bytes());
+        let raum_chunk = fx_slot(51, false, 1.0, 0.8, 0x65, 0x10, raum_pub.to_vec());
+
+        // Build a Legacy Delay (0x10 v0x50) chunk with dry_level = 0.9.
+        let mut delay_pub = Vec::new();
+        for v in [250.0f32, 0.4, 0.5, 0.2, -1.0] {
+            delay_pub.extend(v.to_le_bytes());
+        }
+        let delay_chunk = fx_slot(18, false, 0.7, 0.9, 0x10, 0x50, delay_pub);
+
+        let arr = BParamArrayBParFX8 {
+            version: 0x10,
+            items: vec![
+                Some(raum_chunk),
+                Some(delay_chunk),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+        };
+        let mut slots = Slots::default();
+        let effects = rack(
+            &arr,
+            "sends",
+            &mut impulses,
+            &mut notes,
+            Some((ir::RackAt::Sends, &mut slots)),
+        );
+        let raum_fx = effects[0].as_ref().expect("raum send fx");
+        let delay_fx = effects[1].as_ref().expect("delay send fx");
+        assert_eq!(raum_fx.dry, 0.0, "Send FX Raum must have dry = 0.0 on load");
+        assert!(raum_fx.output > 0.0);
+        assert_eq!(
+            delay_fx.dry, 0.0,
+            "Send FX Delay must have dry = 0.0 on load"
+        );
+
+        // Live RaumModel update on the send slot must keep dry = 0.0!
+        let (_, _, raum_model) = slots
+            .models
+            .iter()
+            .find(|(at, slot, _)| *at == ir::RackAt::Sends && *slot == 0)
+            .expect("raum send model");
+        let mut live = raum_model.saved.to_vec();
+        live[1] = 0.9; // move decay
+        live[13] = 0.25; // mix < 0.5 would bleed dry=1.0 in inserts
+        let updated = raum_model
+            .build_effect(&live, raum_fx)
+            .expect("send raum build_effect");
+        assert_eq!(
+            updated.dry, 0.0,
+            "RaumModel::build_effect in Send slot must never re-introduce dry bleed"
+        );
+        assert!(updated.output > 0.0);
+    }
+
+    #[test]
+    fn dual_skf_reads_second_cutoff_res_and_monark_reads_fm_fb_and_filter_model_wires_hp_hq() {
+        let mut resolver = crate::samples::Resolver::new(std::path::Path::new("."), None).unwrap();
+        let mut impulses = Impulses::new(
+            std::collections::HashMap::new(),
+            &mut resolver,
+            std::path::Path::new("."),
+            None,
+            None,
+        );
+        let mut notes = Notes::default();
+        let mut knobs = Vec::new();
+        let mut held = Vec::new();
+
+        // Dual SKF (kind 130): f(0)=lp_cut=0.8, f(4)=lp_res=0.2, f(8)=hp_cut=0.1, f(12)=hp_res=0.75, f(16)=drive=0.6
+        let mut skf_pub = 130i32.to_le_bytes().to_vec();
+        for v in [0.8f32, 0.2, 0.1, 0.75, 0.6] {
+            skf_pub.extend(v.to_le_bytes());
+        }
+        let mut model = None;
+        let (skf_fx, ..) = slot_effect(
+            &fx_slot(7, false, 1.0, 0.0, 0x18, 0x10, skf_pub),
+            &mut impulses,
+            "skf",
+            &mut notes,
+            (&mut knobs, &mut model, &mut held),
+        )
+        .expect("dual skf");
+        match skf_fx.kind {
+            ir::EffectKind::Filter(f) => {
+                let want_hp = crate::laws::filter_note_hz(0.1);
+                match f.ladder {
+                    Some(ir::Ladder::DualSkf {
+                        hp_hz,
+                        hp_res,
+                        lp_res,
+                        drive,
+                        ..
+                    }) => {
+                        assert!(
+                            (hp_hz - want_hp).abs() < 0.1,
+                            "hp_hz={hp_hz} want={want_hp}"
+                        );
+                        assert!((hp_res - 0.75).abs() < 1e-5, "hp_res={hp_res}");
+                        assert!((lp_res - 0.2).abs() < 1e-5, "lp_res={lp_res}");
+                        assert!((drive - 0.6).abs() < 1e-5, "drive={drive}");
+                    }
+                    other => panic!("expected DualSkf, got {other:?}"),
+                }
+            }
+            other => panic!("expected Filter, got {other:?}"),
+        }
+
+        // FILTER_EFFECT_MODEL updates hp_cutoff on DualSkf/SimpleLpHp AND hq on Ladder!
+        let skf_model = model.expect("skf model");
+        let moved_hp = skf_model
+            .build_effect(&[0.8, 0.65, 0.0, 130.0, 0.2, 0.6], &skf_fx)
+            .expect("hp_cutoff update");
+        let want_hp2 = crate::laws::filter_note_hz(0.65);
+        assert!(matches!(
+            moved_hp.kind,
+            ir::EffectKind::Filter(ir::Filter {
+                ladder: Some(ir::Ladder::DualSkf { hp_hz, .. }),
+                ..
+            }) if (hp_hz - want_hp2).abs() < 0.1
+        ));
+
+        // Ladder LP4 (kind 33) HQ toggle via FILTER_EFFECT_MODEL
+        let mut ldr_pub = 33i32.to_le_bytes().to_vec();
+        for v in [0.0f32, 0.5, 0.4] {
+            ldr_pub.extend(v.to_le_bytes());
+        }
+        let mut ldr_model = None;
+        let (ldr_fx, ..) = slot_effect(
+            &fx_slot(7, false, 1.0, 0.0, 0x18, 0x10, ldr_pub),
+            &mut impulses,
+            "ldr",
+            &mut notes,
+            (&mut knobs, &mut ldr_model, &mut held),
+        )
+        .expect("ladder");
+        let ldr_m = ldr_model.expect("ladder model");
+        let hq_off = ldr_m
+            .build_effect(&[0.5, 0.0, 0.0, 33.0, 0.4, 0.0], &ldr_fx)
+            .expect("hq off");
+        assert!(matches!(
+            hq_off.kind,
+            ir::EffectKind::Filter(ir::Filter { ladder: None, .. })
+        ));
+        let hq_on = ldr_m
+            .build_effect(&[0.5, 0.0, 1.0, 33.0, 0.4, 0.0], &hq_off)
+            .expect("hq on");
+        assert!(matches!(
+            hq_on.kind,
+            ir::EffectKind::Filter(ir::Filter {
+                ladder: Some(ir::Ladder::ZeroDelay(4)),
+                ..
+            })
+        ));
+
+        // Monark LP4 (kind 142): i32 variant at 0, f(4)=cut, f(8)=res, f(12)=gain, f(16)=fm, f(20)=fb, i32(24)=fb_type
+        let mut mon_pub = 142i32.to_le_bytes().to_vec();
+        mon_pub.extend(0i32.to_le_bytes()); // variant
+        for v in [0.6f32, 0.5, 0.25, 0.45, 0.7] {
+            mon_pub.extend(v.to_le_bytes());
+        }
+        mon_pub.extend(2i32.to_le_bytes()); // Type B
+        let mut mon_model = None;
+        let (mon_fx, ..) = slot_effect(
+            &fx_slot(7, false, 1.0, 0.0, 0x18, 0x10, mon_pub),
+            &mut impulses,
+            "monark",
+            &mut notes,
+            (&mut knobs, &mut mon_model, &mut held),
+        )
+        .expect("monark");
+        assert!(matches!(
+            mon_fx.kind,
+            ir::EffectKind::Filter(ir::Filter {
+                ladder: Some(ir::Ladder::Monark {
+                    mode: ir::MonarkMode::Lp4,
+                    fm,
+                    feedback_type,
+                    feedback,
+                }),
+                ..
+            }) if (fm - 0.45).abs() < 1e-5
+                && (feedback_type - 2.0).abs() < 1e-5
+                && (feedback - 0.7).abs() < 1e-5
         ));
     }
 }

@@ -54,8 +54,8 @@ pub enum Work {
     Input(Event),
     /// A waiting callback of a script slot continues, if still that wait.
     Resume(u8, CoId, u32),
-    /// A script note's duration is up.
-    Release(NoteRef),
+    /// A script note's duration or delayed `note_off` is up (matched by `end_epoch`).
+    Release(NoteRef, u32),
     /// The note a `play_note(.., -1)` child was played for is released: its
     /// release callbacks may hold it back.
     ParentUp(NoteRef),

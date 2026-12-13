@@ -15,9 +15,9 @@ pub mod shape;
 mod space;
 
 pub use combs::Combs;
-pub use convolver::Convolver;
+pub use convolver::{Convolver, ErLrConfig, shape_er_lr_ir};
 pub use delight::{DelightType, ReverbDelight, ReverbDelightSettings};
-pub use fdn::{Fdn, Settings};
+pub use fdn::{Fdn, RaumMode, RaumSettings, Settings};
 pub use hadamard::Hadamard;
 pub use network::Network;
 pub use plate::Plate;

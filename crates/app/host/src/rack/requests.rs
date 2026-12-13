@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use kontra_engine::{Engine, Loop, Prepared, PreparedRacks, Region, Zone, ZoneEdit, ir};
 #[allow(unused_imports)]
@@ -36,6 +37,7 @@ pub(super) struct PartLuaRuntime {
     sample_cache: HashMap<(PathBuf, u64), CachedSample>,
     slot_sample: HashMap<(u32, u16), (PathBuf, u64)>,
     pending_replies: Vec<(usize, RuntimeReply)>,
+    midi_flags: Option<Arc<AtomicU8>>,
 }
 
 impl PartLuaRuntime {
@@ -46,17 +48,74 @@ impl PartLuaRuntime {
         self.sample_cache.clear();
         self.slot_sample.clear();
         self.pending_replies.clear();
+        if let Some(flags) = &self.midi_flags {
+            flags.store(0, Ordering::Release);
+        }
+    }
+
+    pub(super) fn refresh_midi_flags(&self) {
+        let Some(flags) = &self.midi_flags else {
+            return;
+        };
+        if self.channels.is_empty() {
+            flags.store(0, Ordering::Release);
+            return;
+        }
+        let mut combined = 0u8;
+        for (ch, _) in &self.channels {
+            combined |= ch.midi_flags().encode_active();
+        }
+        flags.store(combined, Ordering::Release);
     }
 
     pub(super) fn attach(
         &mut self,
         channels: Vec<(Arc<RuntimeChannel>, String)>,
         slot_samples: HashMap<(u32, u16), (PathBuf, u64)>,
+        midi_flags: Arc<AtomicU8>,
     ) {
         self.reset();
-        channels.iter().for_each(|(ch, _)| ch.connect());
+        let single = channels.len() == 1;
+        for (ch, _) in &channels {
+            ch.connect();
+            if single {
+                ch.attach_midi_flags_sink(Arc::clone(&midi_flags));
+            }
+        }
+        self.midi_flags = Some(midi_flags);
         self.channels = channels;
         self.slot_sample = slot_samples;
+        self.refresh_midi_flags();
+    }
+
+    pub(super) fn replace_slot_channel(
+        &mut self,
+        slot: usize,
+        channel: Arc<RuntimeChannel>,
+        midi_flags: Arc<AtomicU8>,
+    ) {
+        channel.connect();
+        self.midi_flags = Some(Arc::clone(&midi_flags));
+        if let Some((old, _dir)) = self.channels.get_mut(slot) {
+            old.disconnect();
+            *old = channel;
+        } else {
+            self.channels.push((channel, String::new()));
+        }
+        if self.channels.len() == 1
+            && let Some((ch, _)) = self.channels.first()
+        {
+            ch.attach_midi_flags_sink(midi_flags);
+        }
+        self.refresh_midi_flags();
+    }
+
+    pub(super) fn remove_slot_channel(&mut self, slot: usize) {
+        if slot < self.channels.len() {
+            let (old, _) = self.channels.remove(slot);
+            old.disconnect();
+        }
+        self.refresh_midi_flags();
     }
 
     fn script_dir(&self, rt_idx: usize) -> &str {
@@ -227,6 +286,7 @@ impl Rack {
     fn service_lua_part(&mut self, part: usize) {
         let mut drained: Vec<(usize, RuntimeRequest)> = Vec::new();
         if let Some(rt) = self.lua_runtime.get(part) {
+            rt.refresh_midi_flags();
             for (rt_idx, (ch, _)) in rt.channels.iter().enumerate() {
                 while let Some(req) = ch.pop_request() {
                     drained.push((rt_idx, req));
@@ -256,10 +316,25 @@ impl Rack {
             rt.library = kontra_format_uvi::RuntimeLibrary::open(path);
         }
 
+        // Record explicit async task cancellations in a tick-local set so skipped tasks
+        // never mutate the plan or leak unboundedly across ticks.
+        let mut cancelled_ids: HashSet<(usize, u32)> = HashSet::new();
+        for &(rt_idx, ref req) in &drained {
+            if let RuntimeRequest::CancelTask { id } = *req {
+                cancelled_ids.insert((rt_idx, id));
+                rt.pending_replies
+                    .retain(|&(idx, r)| !(idx == rt_idx && r.id == id));
+            }
+        }
+
         // Deduplicate repeated LoadSample calls to the same (group, slot) in one tick.
         let mut last_sample_idx: HashMap<(u32, u16), usize> = HashMap::new();
-        for (i, (_, req)) in drained.iter().enumerate() {
-            if let RuntimeRequest::LoadSample { group, slot, .. } = *req {
+        for (i, (rt_idx, req)) in drained.iter().enumerate() {
+            if let RuntimeRequest::LoadSample {
+                id, group, slot, ..
+            } = *req
+                && !cancelled_ids.contains(&(*rt_idx, id))
+            {
                 last_sample_idx.insert((group, slot), i);
             }
         }
@@ -352,6 +427,9 @@ impl Rack {
                     fine_tune,
                     gain,
                 } => {
+                    if cancelled_ids.contains(&(rt_idx, id)) {
+                        continue;
+                    }
                     if last_sample_idx.get(&(group, slot)) != Some(&i) {
                         superseded.push((rt_idx, id, group, slot));
                         continue;
@@ -378,10 +456,13 @@ impl Rack {
                         &sample_key,
                         opts,
                     ) {
-                        let slices = rt
-                            .sample_cache
-                            .get(&sample_key)
-                            .map_or(&[][..], |c| c.slices.as_slice());
+                        let probed;
+                        let slices = if let Some(c) = rt.sample_cache.get(&sample_key) {
+                            c.slices.as_slice()
+                        } else {
+                            probed = probe_wav_cues(&rs.sample);
+                            probed.as_slice()
+                        };
                         replies.push((
                             rt_idx,
                             make_reply(id, true, rs.sample.frames, rs.sample.rate, 1, slices),
@@ -415,6 +496,9 @@ impl Rack {
                     slot,
                     path,
                 } => {
+                    if cancelled_ids.contains(&(rt_idx, id)) {
+                        continue;
+                    }
                     let dir = rt.script_dir(rt_idx).to_owned();
                     let mapped = resolve_mapping(rt.library.as_ref(), &dir, path.as_str());
                     let mut missing = Vec::new();
@@ -483,6 +567,9 @@ impl Rack {
                     loop_mode,
                     reverse,
                 } => {
+                    if cancelled_ids.contains(&(rt_idx, id)) {
+                        continue;
+                    }
                     let plan = edited_plan.get_or_insert_with(|| (*base_plan).clone());
                     let (ok, frames, rate) = apply_playback_options(
                         plan,
@@ -520,6 +607,7 @@ impl Rack {
                         );
                     }
                 }
+                RuntimeRequest::CancelTask { .. } => {}
             }
         }
 

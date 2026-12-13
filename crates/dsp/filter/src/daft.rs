@@ -1,6 +1,6 @@
 //! Nonlinear 2-pole Daft resonant filter (`Daft LP`, `Daft HP`) with feedback saturation.
 
-use kontra_dsp_core::{Halfband, Smoother, flush, flush_f32};
+use kontra_dsp_core::{Halfband, Smoother, finite_clamp, finite_clamp_f64, flush, flush_f32};
 
 const SMOOTH_TAU_S: f32 = 0.005;
 
@@ -43,6 +43,7 @@ impl Default for DaftSettings {
 
 #[inline]
 fn daft_step(st: &mut [f64; 2], x: f64, g: f64, k: f64, drive: f64, mode: DaftMode) -> f64 {
+    let x = if x.is_finite() { x } else { 0.0 };
     let xd = crate::sallen_key::fast_tanh_f64(x * drive);
     let a1 = 1.0 / (1.0 + g * (g + k));
     let a2 = g * a1;
@@ -53,6 +54,10 @@ fn daft_step(st: &mut [f64; 2], x: f64, g: f64, k: f64, drive: f64, mode: DaftMo
     let v2 = st[1] + a2 * st[0] + a3 * v3;
     st[0] = 2.0 * v1_nl - st[0];
     st[1] = 2.0 * v2 - st[1];
+    if !st[0].is_finite() || !st[1].is_finite() {
+        *st = [0.0; 2];
+        return 0.0;
+    }
     let raw = match mode {
         DaftMode::Low => v2,
         DaftMode::High => xd - k * v1_nl - v2,
@@ -77,6 +82,17 @@ pub struct DaftFilter {
     state: [[f64; 2]; 2],
 }
 
+#[inline]
+fn sanitize_daft(mut s: DaftSettings, inner: f64) -> DaftSettings {
+    use kontra_dsp_core::finite_clamp as fc;
+    let hi = ((0.45 * inner) as f32).max(5.0);
+    s.hz = fc(s.hz, 5.0, hi, 1000.0);
+    s.resonance = fc(s.resonance, 0.0, 1.0, 0.35);
+    s.drive = fc(s.drive, 0.05, 64.0, 1.5);
+    s.gain = fc(s.gain, 0.0, 16.0, 1.0);
+    s
+}
+
 impl DaftFilter {
     /// Creates a new [`DaftFilter`] initialized at `rate` Hz.
     #[must_use]
@@ -89,28 +105,20 @@ impl DaftFilter {
         } else {
             f64::from(rate_f)
         };
-        let g_target = compute_g(settings.hz, inner);
-        let res = settings.resonance.clamp(0.0, 1.0);
-        let k_target = compute_k(res);
-        let drive_target = settings.drive.max(0.05);
-        let gain_target = settings.gain;
-
+        let s = sanitize_daft(settings, inner);
+        let (g_target, k_target) = (compute_g(s.hz, inner), compute_k(s.resonance));
         Self {
-            settings: DaftSettings {
-                resonance: res,
-                drive: drive_target,
-                ..settings
-            },
+            settings: s,
             rate: rate_f,
             halfband,
             g: Smoother::new(g_target, SMOOTH_TAU_S, rate_f),
             k: Smoother::new(k_target, SMOOTH_TAU_S, rate_f),
-            drive: Smoother::new(drive_target, SMOOTH_TAU_S, rate_f),
-            gain: Smoother::new(gain_target, SMOOTH_TAU_S, rate_f),
+            drive: Smoother::new(s.drive, SMOOTH_TAU_S, rate_f),
+            gain: Smoother::new(s.gain, SMOOTH_TAU_S, rate_f),
             g_target,
             k_target,
-            drive_target,
-            gain_target,
+            drive_target: s.drive,
+            gain_target: s.gain,
             state: [[0.0; 2]; 2],
         }
     }
@@ -126,27 +134,28 @@ impl DaftFilter {
             } else if self.halfband.is_none() {
                 self.halfband = Some(Halfband::new(rate_u));
             }
-            self.g.set_tau(SMOOTH_TAU_S, rate_f);
-            self.k.set_tau(SMOOTH_TAU_S, rate_f);
-            self.drive.set_tau(SMOOTH_TAU_S, rate_f);
-            self.gain.set_tau(SMOOTH_TAU_S, rate_f);
+            for sm in [&mut self.g, &mut self.k, &mut self.drive, &mut self.gain] {
+                sm.set_tau(SMOOTH_TAU_S, rate_f);
+            }
         }
         let inner = if self.halfband.is_some() {
             2.0 * f64::from(self.rate)
         } else {
             f64::from(self.rate)
         };
-        let res = settings.resonance.clamp(0.0, 1.0);
-        let drive = settings.drive.max(0.05);
-        self.settings = DaftSettings {
-            resonance: res,
-            drive,
-            ..settings
-        };
-        self.g_target = compute_g(settings.hz, inner);
-        self.k_target = compute_k(res);
-        self.drive_target = drive;
-        self.gain_target = settings.gain;
+        let s = sanitize_daft(settings, inner);
+        self.settings = s;
+        (
+            self.g_target,
+            self.k_target,
+            self.drive_target,
+            self.gain_target,
+        ) = (
+            compute_g(s.hz, inner),
+            compute_k(s.resonance),
+            s.drive,
+            s.gain,
+        );
     }
 
     /// Sets cutoff frequency in Hz.
@@ -158,14 +167,14 @@ impl DaftFilter {
 
     /// Sets resonance (`0.0..=1.0`).
     pub fn set_resonance(&mut self, resonance: f32) {
-        let res = resonance.clamp(0.0, 1.0);
+        let res = finite_clamp(resonance, 0.0, 1.0, 0.35);
         self.settings.resonance = res;
         self.k_target = compute_k(res);
     }
 
     /// Sets drive (`>= 0.05`).
     pub fn set_drive(&mut self, drive: f32) {
-        let d = drive.max(0.05);
+        let d = finite_clamp(drive, 0.05, 64.0, 1.5);
         self.settings.drive = d;
         self.drive_target = d;
     }
@@ -271,13 +280,15 @@ impl DaftFilter {
 
 #[inline]
 fn compute_g(hz: f32, inner_rate: f64) -> f32 {
-    let fc = f64::from(hz).clamp(5.0, 0.45 * inner_rate);
+    let hi = (0.45 * inner_rate).max(5.0);
+    let fc = finite_clamp_f64(f64::from(hz), 5.0_f64.min(hi), hi, 1000.0_f64.min(hi));
     (std::f64::consts::PI * fc / inner_rate).tan() as f32
 }
 
 #[inline]
 fn compute_k(res: f32) -> f32 {
-    (std::f64::consts::SQRT_2 * (1.0 - 0.96 * f64::from(res.clamp(0.0, 1.0)))).max(0.04) as f32
+    let r = finite_clamp(res, 0.0, 1.0, 0.35);
+    (std::f64::consts::SQRT_2 * (1.0 - 0.96 * f64::from(r))).max(0.04) as f32
 }
 
 #[cfg(test)]

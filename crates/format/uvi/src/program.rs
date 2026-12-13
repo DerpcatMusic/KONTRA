@@ -19,10 +19,10 @@ mod fade;
 pub(crate) mod files;
 mod filters;
 mod gains;
-mod ignored;
+pub(crate) mod ignored;
 mod lfo_routes;
 mod load;
-mod matrix;
+pub(crate) mod matrix;
 pub(crate) mod models;
 mod modulation;
 mod multi_peak;
@@ -147,6 +147,26 @@ pub(crate) fn unfinished<'a, L: Library>(
     t.script_words = quoted_words(&t.out.scripts);
     t.effects();
     t.buses()?;
+    if let Some(synth) = program.descendants().find(|n| n.has_tag_name("Synth")) {
+        if flag(synth, "Bypass") {
+            t.base.volume_db = SILENT_OSC_DB;
+        } else {
+            t.base.volume_db += db(num(synth, "Gain", 1.0)?);
+            t.base.pan = (t.base.pan + num(synth, "Pan", 0.0)? as f32).clamp(-1.0, 1.0);
+            t.base.volume_db += match num(synth, "PanLaw", 0.0)? as i32 {
+                1 => -3.0,
+                2 => -4.5,
+                3 => -6.0,
+                _ => 0.0,
+            };
+        }
+        if flag(synth, "BypassInsertFX") {
+            t.out.inserts.clear();
+            if let Some(pb) = t.out.buses.iter_mut().find(|b| b.name == "ProgramInserts") {
+                pb.inserts.clear();
+            }
+        }
+    }
     for layer in program.descendants().filter(|n| n.has_tag_name("Layer")) {
         t.layer(layer)?;
     }
@@ -882,6 +902,7 @@ impl<L: Library> Translator<'_, '_, L> {
                 end: zone_end,
                 start_mod: 0,
                 loops: zone_loops,
+                one_shot: false,
                 reverse: playback.reverse,
                 slot,
                 envelopes: Vec::new(),

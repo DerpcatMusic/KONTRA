@@ -3,6 +3,7 @@
 //! Group racks fold into each voice's matrix instead (voice_gain.rs).
 
 use kontra_dsp::core::Levels;
+use kontra_effects::MAX_SPAN;
 use kontra_effects::matrix as effects;
 use kontra_effects::summed as filters;
 use kontra_ir as ir;
@@ -54,7 +55,14 @@ pub struct Rack {
     send_live_mask: u64,
     /// True if any live `BusSend` route targets a send index `>= 64`.
     has_high_send_live: bool,
+    /// External/group-modulated sidechain bus gain multipliers (`scLevelB00..15`), default `1.0`.
+    sc_bus_gains: [f32; 16],
+    /// External/group-modulated program sidechain gain multiplier (`scLevelPGM`), default `1.0`.
+    sc_pgm_gain: f32,
     rate: u32,
+    /// Optional dedicated secondary DSP lane for direct `$OUTPUT_TYPE_AUX_OUT`
+    /// aux stems so main send taps and aux stems never double-process shared state.
+    pub aux: Option<Box<Rack>>,
 }
 
 /// Whether `source` reads an oscillator, directly or in its blend.
@@ -265,7 +273,10 @@ impl Rack {
             has_high_effect_mods,
             send_live_mask,
             has_high_send_live,
+            sc_bus_gains: [1.0; 16],
+            sc_pgm_gain: 1.0,
             rate,
+            aux: None,
         }
     }
 
@@ -297,7 +308,21 @@ impl Rack {
             std::mem::take(&mut self.blends),
             std::mem::take(&mut self.lfos),
         );
+        let had_aux = self.aux.is_some();
         *self = Self::routed(&self.slots, rate, impulses, &mods, &blends).with_lfos(&lfos);
+        if had_aux {
+            self.ensure_aux_lane(rate, impulses);
+        }
+    }
+
+    /// Builds or rebuilds a dedicated secondary DSP lane with identical slot
+    /// descriptors for direct `$OUTPUT_TYPE_AUX_OUT` aux stems so main send taps
+    /// and aux stems never double-process shared DSP state. Not real-time.
+    pub fn ensure_aux_lane(&mut self, rate: u32, impulses: Responses<'_>) {
+        self.aux = Some(Box::new(
+            Self::routed(&self.slots, rate, impulses, &self.mods, &self.blends)
+                .with_lfos(&self.lfos),
+        ));
     }
 
     /// Puts `effect` and its processor in slot `n`; the old pair comes back.
@@ -314,6 +339,17 @@ impl Rack {
             *cached = None;
         }
         Ok((std::mem::replace(slot, effect), std::mem::replace(old, dsp)))
+    }
+
+    /// Mirrors this rack's descriptor slots onto its secondary `aux` DSP lane
+    /// (zero allocations; `ir::Effect` is stack-only) so KSP `set_engine_par`
+    /// and live edits apply identically to `$OUTPUT_TYPE_AUX_OUT` stems.
+    pub fn sync_aux_slots(&mut self) {
+        if let Some(aux) = self.aux.as_deref_mut() {
+            for (dst, src) in aux.slots.iter_mut().zip(self.slots.iter()) {
+                *dst = src.clone();
+            }
+        }
     }
 
     /// Reads its routes' sources for the next span.
@@ -409,9 +445,50 @@ impl Rack {
                     source,
                     ..
                 } => read_cached(source).unwrap_or(1.0),
+                ir::ModRoute {
+                    target: ir::ParamAddr::SidechainLevel { .. },
+                    source,
+                    depth,
+                    law,
+                    ..
+                } => {
+                    let mut x = read_cached(source).unwrap_or(0.0);
+                    if law == ir::RouteLaw::Unipolar && source.is_bipolar() {
+                        x = (x + 1.0) * 0.5;
+                    }
+                    (1.0 + x * depth).clamp(0.0, 4.0)
+                }
                 _ => continue,
             };
         }
+    }
+
+    /// Updates externally computed sidechain gain overrides (e.g. from group-level
+    /// `ParamAddr::SidechainLevel` routes targeting `scLevelB00..15` or `scLevelPGM`).
+    pub fn set_sidechain_gains(&mut self, bus_gains: [f32; 16], pgm_gain: f32) {
+        self.sc_bus_gains = bus_gains;
+        self.sc_pgm_gain = pgm_gain;
+    }
+
+    /// Effective sidechain input gain multiplier for `bus` (`Some(0..16)`) or program (`None`).
+    #[must_use]
+    pub fn sidechain_scale(&self, bus: Option<u8>) -> f32 {
+        let mut scale = match bus {
+            Some(b) => self
+                .sc_bus_gains
+                .get(usize::from(b))
+                .copied()
+                .unwrap_or(1.0),
+            None => self.sc_pgm_gain,
+        };
+        for (m, &amt) in self.mods.iter().zip(self.amounts.iter()) {
+            if let ir::ParamAddr::SidechainLevel { bus: target_bus } = m.target
+                && target_bus == bus
+            {
+                scale *= amt;
+            }
+        }
+        scale.clamp(0.0, 8.0)
     }
 
     fn clock(&self, offset: f32) -> Clock<'_> {
@@ -877,7 +954,7 @@ impl Rack {
             return;
         }
         let len = io.len();
-        let bus_key = |slots: &[Option<ir::Effect>], n: usize| {
+        let bus_key = |slots: &[Option<ir::Effect>], n: usize| -> Option<(u16, &[[f32; 2]])> {
             let e = slots.get(n).and_then(Option::as_ref)?;
             let bus = match &e.kind {
                 ir::EffectKind::Compressor(c) => c.sidechain_bus?,
@@ -885,8 +962,24 @@ impl Rack {
                 ir::EffectKind::MultibandComp(m) => m.sidechain_bus?,
                 _ => return None,
             };
-            earlier_buses.get(usize::from(bus))?.mix.get(..len)
+            earlier_buses
+                .get(usize::from(bus))?
+                .mix
+                .get(..len)
+                .map(|m| (bus, m))
         };
+        let is_dynamics = |slots: &[Option<ir::Effect>], n: usize| -> bool {
+            slots.get(n).and_then(Option::as_ref).is_some_and(|e| {
+                matches!(
+                    e.kind,
+                    ir::EffectKind::Compressor(_)
+                        | ir::EffectKind::Gate(_)
+                        | ir::EffectKind::MultibandComp(_)
+                )
+            })
+        };
+        let mut sc_buf = [[0.0f32; 2]; MAX_SPAN as usize];
+        let pgm_scale = self.sidechain_scale(None);
         if self.slots.len() <= 64 {
             let mut mask = self.active_mask_low();
             if mask == 0 {
@@ -899,7 +992,7 @@ impl Rack {
                 while m != 0 {
                     let n = m.trailing_zeros() as usize;
                     m &= m - 1;
-                    if bus_key(&self.slots, n).is_some_and(|k| !is_silent(k)) {
+                    if bus_key(&self.slots, n).is_some_and(|(_, k)| !is_silent(k)) {
                         sc_active = true;
                         break;
                     }
@@ -912,7 +1005,25 @@ impl Rack {
             while mask != 0 {
                 let n = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
-                let sc = bus_key(&self.slots, n);
+                let sc_len = len.min(sc_buf.len());
+                let sc: Option<&[[f32; 2]]> = if let Some((bus, key)) = bus_key(&self.slots, n) {
+                    let g = self.sidechain_scale(u8::try_from(bus).ok());
+                    if (g - 1.0).abs() > 1e-6 {
+                        for (dst, &[l, r]) in sc_buf.iter_mut().take(sc_len).zip(key.iter()) {
+                            *dst = [l * g, r * g];
+                        }
+                        sc_buf.get(..sc_len)
+                    } else {
+                        Some(key)
+                    }
+                } else if (pgm_scale - 1.0).abs() > 1e-6 && is_dynamics(&self.slots, n) {
+                    for (dst, &[l, r]) in sc_buf.iter_mut().take(sc_len).zip(io.iter()) {
+                        *dst = [l * pgm_scale, r * pgm_scale];
+                    }
+                    sc_buf.get(..sc_len)
+                } else {
+                    None
+                };
                 io_silent = self.process_slot(n, io, sc, taps, tempo, io_silent);
             }
         } else {
@@ -923,7 +1034,7 @@ impl Rack {
                         .get(n)
                         .and_then(Option::as_ref)
                         .is_some_and(|e| !e.bypass)
-                        && bus_key(&self.slots, n).is_some_and(|k| !is_silent(k))
+                        && bus_key(&self.slots, n).is_some_and(|(_, k)| !is_silent(k))
                 });
                 if !sc_active {
                     self.tick_asleep(len);
@@ -937,7 +1048,26 @@ impl Rack {
                     .and_then(Option::as_ref)
                     .is_some_and(|e| !e.bypass)
                 {
-                    let sc = bus_key(&self.slots, n);
+                    let sc_len = len.min(sc_buf.len());
+                    let sc: Option<&[[f32; 2]]> = if let Some((bus, key)) = bus_key(&self.slots, n)
+                    {
+                        let g = self.sidechain_scale(u8::try_from(bus).ok());
+                        if (g - 1.0).abs() > 1e-6 {
+                            for (dst, &[l, r]) in sc_buf.iter_mut().take(sc_len).zip(key.iter()) {
+                                *dst = [l * g, r * g];
+                            }
+                            sc_buf.get(..sc_len)
+                        } else {
+                            Some(key)
+                        }
+                    } else if (pgm_scale - 1.0).abs() > 1e-6 && is_dynamics(&self.slots, n) {
+                        for (dst, &[l, r]) in sc_buf.iter_mut().take(sc_len).zip(io.iter()) {
+                            *dst = [l * pgm_scale, r * pgm_scale];
+                        }
+                        sc_buf.get(..sc_len)
+                    } else {
+                        None
+                    };
                     io_silent = self.process_slot(n, io, sc, taps, tempo, io_silent);
                 }
             }
@@ -955,6 +1085,19 @@ impl Rack {
         if io.is_empty() || self.slots.is_empty() {
             return;
         }
+        let pgm_scale = self.sidechain_scale(None);
+        let scale_active = (pgm_scale - 1.0).abs() > 1e-6;
+        let mut sc_buf = [[0.0f32; 2]; MAX_SPAN as usize];
+        let is_dynamics = |slots: &[Option<ir::Effect>], n: usize| -> bool {
+            slots.get(n).and_then(Option::as_ref).is_some_and(|e| {
+                matches!(
+                    e.kind,
+                    ir::EffectKind::Compressor(_)
+                        | ir::EffectKind::Gate(_)
+                        | ir::EffectKind::MultibandComp(_)
+                )
+            })
+        };
         if self.slots.len() <= 64 {
             let mut mask = self.active_mask_low();
             if mask == 0 {
@@ -968,7 +1111,17 @@ impl Rack {
             while mask != 0 {
                 let n = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
-                io_silent = self.process_slot(n, io, sidechain, taps, tempo, io_silent);
+                let sc: Option<&[[f32; 2]]> = if scale_active && is_dynamics(&self.slots, n) {
+                    let src = sidechain.unwrap_or(&*io);
+                    let sc_len = src.len().min(sc_buf.len());
+                    for (dst, &[l, r]) in sc_buf.iter_mut().take(sc_len).zip(src.iter()) {
+                        *dst = [l * pgm_scale, r * pgm_scale];
+                    }
+                    sc_buf.get(..sc_len)
+                } else {
+                    sidechain
+                };
+                io_silent = self.process_slot(n, io, sc, taps, tempo, io_silent);
             }
         } else {
             let mut io_silent = is_silent(io);
@@ -983,7 +1136,17 @@ impl Rack {
                     .and_then(Option::as_ref)
                     .is_some_and(|e| !e.bypass)
                 {
-                    io_silent = self.process_slot(n, io, sidechain, taps, tempo, io_silent);
+                    let sc: Option<&[[f32; 2]]> = if scale_active && is_dynamics(&self.slots, n) {
+                        let src = sidechain.unwrap_or(&*io);
+                        let sc_len = src.len().min(sc_buf.len());
+                        for (dst, &[l, r]) in sc_buf.iter_mut().take(sc_len).zip(src.iter()) {
+                            *dst = [l * pgm_scale, r * pgm_scale];
+                        }
+                        sc_buf.get(..sc_len)
+                    } else {
+                        sidechain
+                    };
+                    io_silent = self.process_slot(n, io, sc, taps, tempo, io_silent);
                 }
             }
         }

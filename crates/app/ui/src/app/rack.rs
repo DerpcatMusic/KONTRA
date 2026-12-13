@@ -147,7 +147,13 @@ fn band(content: El, art: Option<Arc<kontra_ui_pictures::Image>>, rows: u8) -> E
     let mut layers = Vec::new();
     if let Some(img) = art {
         // v2's light wash over the dimmed banner, fading out quickly.
-        layers.push(image(img.morf()).fit(Fit::Cover).w(BANNER).h(ROW * 2.));
+        layers.push(
+            image(img.morf())
+                .fit(Fit::Cover)
+                .filter(ImageFilter::Linear)
+                .w(BANNER)
+                .h(ROW * 2.),
+        );
         layers.push(
             kontra_design::banner_wash()
                 .w(BANNER * 0.75)
@@ -262,17 +268,98 @@ pub(super) fn output(
     d.el
 }
 
+#[derive(Default)]
+struct RackPresetCache {
+    key: u64,
+    title: String,
+    family: Vec<usize>,
+    listed: Vec<String>,
+    named: Option<String>,
+    picked: Option<usize>,
+    edits: &'static [&'static str],
+}
+
+fn midi_channels() -> &'static [String] {
+    static CHANNELS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        std::iter::once("Omni".to_owned())
+            .chain((0..64u8).map(|c| format!("{}{}", char::from(b'A' + c / 16), c % 16 + 1)))
+            .collect()
+    });
+    CHANNELS.as_slice()
+}
+
 fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
+    use std::hash::{Hash, Hasher};
+
     let id = |what: &str| format!("part-{n}-{what}");
-    let (presets, recalls): (Vec<String>, Vec<usize>) = app
-        .parts
-        .get(n)
-        .and_then(|p| app.libraries.iter().find(|l| l.name == p.library))
-        .map(|l| (l.presets.clone(), l.recalls.clone()))
-        .unwrap_or_default();
     let output = output(ui, app, n, id("output"), out);
     let loading = app.loading == Some(super::Loading::Part(n));
     let progress = app.load_progress;
+
+    // Borrow library slices without cloning `Vec<String>` / `Vec<usize>`, and
+    // memoize preset names + family projection per part keyed on O(1) state.
+    let (title, family, listed, named, picked, edits) = {
+        let Some(p) = app.parts.get(n) else {
+            return spacer();
+        };
+        let lib = app.libraries.iter().find(|l| l.name == p.library);
+        let presets: &[String] = lib.map_or(&[], |l| l.presets.as_slice());
+        let recalls: &[usize] = lib.map_or(&[], |l| l.recalls.as_slice());
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (
+            p.library.as_str(),
+            p.name.as_str(),
+            p.preset,
+            presets.len(),
+            presets.as_ptr() as usize,
+            presets.first().map(String::as_str),
+            presets.last().map(String::as_str),
+            p.preset.and_then(|c| presets.get(c)).map(String::as_str),
+            recalls.len(),
+            recalls.as_ptr() as usize,
+            recalls.first().copied(),
+            recalls.last().copied(),
+        )
+            .hash(&mut h);
+        let cache_key = h.finish();
+        let cache = ui.local::<RackPresetCache>(id("preset-cache"));
+        if cache.key != cache_key {
+            let names = super::preset::names(presets);
+            let title = match p.preset.and_then(|c| names.get(c)) {
+                Some(preset) if same_name(&p.name, preset) => p.library.clone(),
+                _ => p.name.clone(),
+            };
+            let family =
+                kontra_ui_model::displayed_preset_family("".as_ref(), presets, recalls, p.preset);
+            let listed: Vec<String> = family
+                .iter()
+                .filter_map(|&idx| names.get(idx).cloned())
+                .collect();
+            let current = p.preset.filter(|&idx| idx < names.len());
+            let named = current.and_then(|c| names.get(c)).cloned();
+            let picked = current.and_then(|c| family.iter().position(|&idx| idx == c));
+            let playing = current.and_then(|c| presets.get(c)).map(String::as_str);
+            let edits = super::preset::edits(playing);
+            *cache = RackPresetCache {
+                key: cache_key,
+                title,
+                family,
+                listed,
+                named,
+                picked,
+                edits,
+            };
+        }
+        (
+            cache.title.clone(),
+            cache.family.clone(),
+            cache.listed.clone(),
+            cache.named.clone(),
+            cache.picked,
+            cache.edits,
+        )
+    };
+
     let menu = &mut app.view.menu;
     let Some(p) = app.parts.get_mut(n) else {
         return spacer();
@@ -287,14 +374,6 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
     if fold.changed {
         p.open = !p.open;
     }
-    // The preset field beside it names the same thing more often than not
-    // (Areia's "01 Areia - 16 Violins - Core..." twice): then the title is
-    // the library's, and the preset field alone carries the name.
-    let names = super::preset::names(&presets);
-    let title = match p.preset.and_then(|c| names.get(c)) {
-        Some(preset) if same_name(&p.name, preset) => p.library.clone(),
-        _ => p.name.clone(),
-    };
     let name = body(title)
         .text_size(TEXT + HAIR)
         .fill(ink())
@@ -312,18 +391,11 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
             .min_w(0),
         false => name,
     };
-    // Kontakt's instrument header: the instrument and its snapshots.
-    let family =
-        kontra_ui_model::displayed_preset_family("".as_ref(), &presets, &recalls, p.preset);
-    let listed: Vec<&str> = (family.iter())
-        .filter_map(|&n| names.get(n).map(String::as_str))
-        .collect();
-    let current = p.preset.filter(|&n| n < names.len());
+    let listed_refs: Vec<&str> = listed.iter().map(String::as_str).collect();
     // v2's preset field beside the name: what plays, or what to pick; a
     // star once the player changed it, as UVI marks an edited preset.
-    let named = current.and_then(|c| names.get(c)).map(String::as_str);
     let starred;
-    let shown = match (named, p.modified) {
+    let shown = match (named.as_deref(), p.modified) {
         (Some(name), true) => {
             starred = format!("{name} *");
             starred.as_str()
@@ -331,21 +403,18 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         (Some(name), false) => name,
         (None, _) => "Select preset…",
     };
-    let picked = current.and_then(|c| family.iter().position(|&n| n == c));
     let preset = kit::dropdown(
         ui,
         menu,
         &id("preset"),
         (None, shown, &format!("Preset: {shown}")),
-        &listed,
+        &listed_refs,
         picked,
     );
     if let Some(preset) = preset.changed.and_then(|k| family.get(k).copied()) {
         out.push(Action::Switch { part: n, preset });
     }
     // The player's own presets: save, rename, delete, in the More menu.
-    let playing = current.and_then(|c| presets.get(c)).map(String::as_str);
-    let edits = super::preset::edits(playing);
     let mut edit = None;
     let prev = icon_button(ui, id("prev"), Icon::Left, "Previous preset", false);
     let next = icon_button(ui, id("next"), Icon::Right, "Next preset", false);
@@ -355,9 +424,7 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         }
     }
     // Kontakt's channels across its ports: Omni, then A1..A16 to D16.
-    let channels: Vec<String> = std::iter::once("Omni".to_owned())
-        .chain((0..64u8).map(|c| format!("{}{}", char::from(b'A' + c / 16), c % 16 + 1)))
-        .collect();
+    let channels = midi_channels();
     let refs: Vec<&str> = channels.iter().map(String::as_str).collect();
     let ch = kit::dropdown(
         ui,
@@ -436,12 +503,63 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
     if close.changed {
         out.push(Action::Remove(n));
     }
+    let bank_selector = (!p.bank_programs.is_empty()).then(|| {
+        let labels: Vec<String> = p
+            .bank_programs
+            .iter()
+            .map(|(prog, name)| format!("P{:03} · {name}", usize::from(*prog) + 1))
+            .collect();
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let active_idx = p
+            .bank_program
+            .and_then(|cur| p.bank_programs.iter().position(|(prog, _)| *prog == cur));
+        let active_label = active_idx
+            .and_then(|i| refs.get(i).copied())
+            .unwrap_or("Bank");
+        let drop = kit::dropdown(
+            ui,
+            menu,
+            &id("bank-program"),
+            (None, active_label, "Instrument Bank Program"),
+            &refs,
+            active_idx,
+        );
+        if let Some((prog, _)) = drop
+            .changed
+            .and_then(|idx| p.bank_programs.get(idx).cloned())
+        {
+            p.bank_program = Some(prog);
+            out.push(Action::BankProgram {
+                part: n,
+                program: prog,
+            });
+        }
+        drop.el
+    });
     let mut items = vec![
         fold.el,
         name,
         preset.el.w(TEXT * 16.).min_w(CONTROL * 4.).shrink(1),
         prev.el,
         next.el,
+    ];
+    if let Some(bank_el) = bank_selector {
+        items.push(bank_el.w(TEXT * 12.).min_w(CONTROL * 3.).shrink(1));
+    }
+    if let Some((ref armed_widget, _)) = p.cc_learn_armed {
+        let learn_btn = latch(
+            ui,
+            id("cc-learn-cancel"),
+            &format!("MIDI Learn ({armed_widget})"),
+            "Click to cancel MIDI CC Learn",
+            true,
+        );
+        if learn_btn.changed {
+            out.push(Action::CcLearnCancel);
+        }
+        items.push(learn_btn.el);
+    }
+    items.extend([
         ch.el,
         output,
         pan.el,
@@ -454,18 +572,19 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         dot,
         more.el,
         close.el,
-    ];
+    ]);
     if kit::toggle(ui, menu, &id("more"), more.changed) {
-        let more: Vec<&str> = edits
-            .iter()
-            .chain(&["Duplicate", "Remove"])
-            .copied()
-            .collect();
+        let mut more: Vec<&str> = edits.to_vec();
+        if !p.cc_bindings.is_empty() {
+            more.push("Clear MIDI CCs");
+        }
+        more.extend(["Duplicate", "Remove"]);
         let m = kit::menu(ui, &id("more"), &more, 1, None);
         match m.changed.and_then(|i| more.get(i)).copied() {
+            Some("Clear MIDI CCs") => out.push(Action::CcClearAll(n)),
             Some("Duplicate") => out.push(Action::Duplicate(n)),
             Some("Remove") => out.push(Action::Remove(n)),
-            Some(pick) => edit = Some((pick, named.unwrap_or(&p.name).to_owned())),
+            Some(pick) => edit = Some((pick, named.as_deref().unwrap_or(&p.name).to_owned())),
             None => {}
         }
         if m.changed.is_some() {

@@ -14,6 +14,17 @@ impl Engine {
             std::hint::cold_path();
             return;
         };
+        if !self.extras.microtuning.is_key_mapped(n.key) {
+            return;
+        }
+        let micro_semi = self.extras.microtuning.semitone_offset(n.key)
+            + self.extras.leap.active_pitch_semitones();
+        if attack && self.only_voice_group.is_none() && micro_semi != 0.0 {
+            n.tune += micro_semi;
+            if let Some(live) = self.notes.get_mut(note) {
+                live.tune = n.tune;
+            }
+        }
         let plan = self.plan.clone();
         let key = usize::from(n.key);
         // Kontakt's system script restarts the key's release-trigger counter
@@ -64,10 +75,17 @@ impl Engine {
             let vg = self.zone_voice_group(zone);
             let selected = accept(zone.trigger)
                 && self.masks.allows(note.slot(), zone.group)
-                && self
-                    .groups
-                    .get(zone.group as usize)
-                    .is_none_or(|g| !g.purged && !g.muted)
+                && self.groups.get(zone.group as usize).is_none_or(|g| {
+                    !g.purged
+                        && !g.muted
+                        && g.midi_channel.is_none_or(|ch| {
+                            if ch < 16 {
+                                (n.host.port_channel() & 0x0f) == ch
+                            } else {
+                                n.host.port_channel() == ch
+                            }
+                        })
+                })
                 && zone.keys.contains(&n.key)
                 && zone.velocities.contains(&n.velocity_byte)
                 && (n.zone_slot < 0 || n.zone_slot == i32::from(zone.slot))
@@ -76,14 +94,33 @@ impl Engine {
                     .buses
                     .get(plan::bus(&self.groups, zone))
                     .is_some_and(|b| b.enabled);
-            if !selected
-                || !self.behaviour.starts(
-                    zone,
+            let starts_ok = if self.plan.group_start != GroupStart::System {
+                true
+            } else if let Some((criteria, true)) =
+                self.extras.group_start_criteria.get(zone.group as usize)
+            {
+                let rr_length = self.extras.max_rr_length();
+                kontra_behaviour::start_criteria::eval_group_criteria(
+                    &mut self.behaviour,
+                    criteria,
+                    zone.group,
+                    index,
+                    self.plan.zone_num_slices(zone.id),
+                    rr_length,
                     (n.host.port_channel(), n.key, now_us),
                     n.draw,
                     step,
+                    |lo, hi| {
+                        self.notes
+                            .live()
+                            .any(|(_, ln)| !ln.released && (lo..=hi).contains(&ln.key))
+                    },
                 )
-            {
+            } else {
+                self.behaviour
+                    .starts(zone, (n.host.port_channel(), n.key, now_us), n.draw, step)
+            };
+            if !selected || !starts_ok {
                 continue;
             }
             // Before the limits steal the note it may slide from.
@@ -285,6 +322,8 @@ impl Engine {
                             .is_some_and(|z| z.group == zone.group)
                 })
                 .map(|s| kontra_behaviour::source_mode::voice_phase(&s.voice));
+            let source_deltas = self.source_mod_deltas(zone, &n, onset).unwrap_or_default();
+            let base_reverse = zone.region.reverse;
             let Some(slot) = self.voices.get_mut(i) else {
                 std::hint::cold_path();
                 self.lfo_phase_scratch = lfo_phase;
@@ -314,13 +353,46 @@ impl Engine {
             };
             slot.voice.set_rate_ratio(rate_ratio);
             if let Some(g) = self.groups.get(zone.group as usize) {
-                kontra_behaviour::source_mode::attach_group_mode(
-                    &mut slot.voice,
-                    self.rate,
-                    zone.region.end.saturating_sub(zone.region.start),
-                    &g.held,
-                    prev_ph,
-                );
+                if !self.extras.is_no_machine_event(note.event_id()) {
+                    let mut deltas = source_deltas;
+                    let unit = self
+                        .extras
+                        .group_speed_unit
+                        .get(zone.group as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    kontra_behaviour::source_mode::apply_speed_unit(
+                        &mut deltas,
+                        unit,
+                        f64::from(self.tempo),
+                        zone.region.end.saturating_sub(zone.region.start),
+                        self.rate,
+                    );
+                    kontra_behaviour::source_mode::attach_group_mode_with_mods(
+                        &mut slot.voice,
+                        self.rate,
+                        zone.region.start,
+                        zone.region.end,
+                        &g.held,
+                        prev_ph,
+                        f64::from(self.tempo),
+                        false,
+                        base_reverse,
+                        deltas,
+                    );
+                }
+                for (ef, spec) in slot.followers.iter_mut().zip(&g.followers) {
+                    *ef = kontra_dsp::dynamics::EnvelopeFollower::new(
+                        kontra_dsp::dynamics::EnvelopeFollowerSettings {
+                            attack_ms: spec.attack_ms,
+                            release_ms: spec.release_ms,
+                            adaption_ms: spec.adaption_ms,
+                            gain_db: spec.gain_db,
+                        },
+                        self.rate.max(1),
+                    );
+                }
+                slot.follower_vals.fill(0.0);
             }
             slot.note = Some(note);
             slot.zone = index;

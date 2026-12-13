@@ -203,9 +203,11 @@ fn spectral_centroid_hz(x: &[f32], rate: u32) -> f64 {
         let mut im = 0.0;
         let w = std::f64::consts::TAU * k as f64 / n as f64;
         for (i, &v) in x.iter().take(n).enumerate() {
+            let hann = 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / n as f64).cos();
+            let sample = f64::from(v) * hann;
             let (s, c) = (w * i as f64).sin_cos();
-            re += f64::from(v) * c;
-            im -= f64::from(v) * s;
+            re += sample * c;
+            im -= sample * s;
         }
         let mag = (re * re + im * im).sqrt();
         let hz = k as f64 * f64::from(rate) / n as f64;

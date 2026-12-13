@@ -122,31 +122,40 @@ pub(super) fn draw(
         return stack(Vec::<El>::new());
     };
     let px = |v: f64| (v * s).round();
-    let fill = |x: f64, y: f64, w: f64, h: f64, c: u32| {
+    let fill_rgba = |x: f64, y: f64, w: f64, h: f64, c: model::Rgba| {
         place_at(
             block(px(x + w) - px(x), px(y + h) - px(y))
                 .radius(0.)
-                .fill(super::color(model::Rgba::rgb(c))),
+                .fill(super::color(c)),
             px(x) as f32,
             px(y) as f32,
         )
     };
+    let fill = |x: f64, y: f64, w: f64, h: f64, c: u32| fill_rgba(x, y, w, h, model::Rgba::rgb(c));
     let mut parts = Vec::new();
     if field {
         let f = FRAME;
-        parts.push(fill(0., 0., width, height, 0x2C_2C2C));
+        let rim = w.colors.outline.unwrap_or(model::Rgba::rgb(0x2C_2C2C));
+        let bg = w.colors.background.unwrap_or(model::Rgba::rgb(0x3F_3F3F));
+        parts.push(fill_rgba(0., 0., width, height, rim));
         parts.push(fill(1., 1., width - 2., height - 2., 0x39_3939));
-        parts.push(fill(2., 2., width - 4., height - 4., 0x3F_3F3F));
+        parts.push(fill_rgba(2., 2., width - 4., height - 4., bg));
         parts.push(fill(f, f, width - 2. * f, height - 2. * f, 0xA6_A6A6));
-        parts.push(fill(
+        parts.push(fill_rgba(
             f + 1.,
             f + 1.,
             width - 2. * f - 2.,
             height - 2. * f - 2.,
-            0x3F_3F3F,
+            bg,
         ));
     }
-    // `HIDE_PART_CURSOR` (32) set in `on init` leaves them drawn (probe/xy3.ksp).
+    // `HIDE_PART_CURSOR` (32) set in `on init` leaves cursors drawn (probe/xy3.ksp);
+    // post-init `HIDE_PART_CURSOR` sets `w.hide.unit` and suppresses cursor drawing.
+    if w.hide.unit {
+        return stack(parts).w(width * s).h(height * s);
+    }
+    let handle_fill = w.colors.bar.unwrap_or(model::Rgba::rgb(0x78_7878));
+    let handle_edge = w.colors.bar.unwrap_or(model::Rgba::rgb(0xFF_FFFF));
     let on = active(w);
     for i in 0..cursors {
         let pictured = art(i);
@@ -171,7 +180,13 @@ pub(super) fn draw(
             Some((None, _)) => {}
             None if i == on => {
                 parts.push(fill(x, y, CURSOR, CURSOR, 0xFF_FFFF));
-                parts.push(fill(x + 1., y + 1., CURSOR - 2., CURSOR - 2., 0x78_7878));
+                parts.push(fill_rgba(
+                    x + 1.,
+                    y + 1.,
+                    CURSOR - 2.,
+                    CURSOR - 2.,
+                    handle_fill,
+                ));
             }
             None => {
                 // Hollow: the edge alone, the pad showing through.
@@ -182,7 +197,7 @@ pub(super) fn draw(
                     (x, y, 1., CURSOR),
                     (x + far, y, 1., CURSOR),
                 ] {
-                    parts.push(fill(ex, ey, ew, eh, 0xFF_FFFF));
+                    parts.push(fill_rgba(ex, ey, ew, eh, handle_edge));
                 }
             }
         }

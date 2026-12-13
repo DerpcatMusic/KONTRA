@@ -82,6 +82,27 @@ pub(crate) fn script_knobs() -> Vec<(&'static str, ir::KnobTarget, ir::Law)> {
         (
             "$ENGINE_PAR_BANDWIDTH",
             Effect(E::FilterBandwidth),
+            lin(0.0, 6.0),
+        ),
+        (
+            "$ENGINE_PAR_HP_RESONANCE",
+            Effect(E::SecondaryResonance),
+            lin(0.0, 1.0),
+        ),
+        (
+            "$ENGINE_PAR_LP_RESONANCE",
+            Effect(E::PrimaryResonance),
+            lin(0.0, 1.0),
+        ),
+        ("$ENGINE_PAR_FILTER_FM", Effect(E::FilterFm), lin(0.0, 1.0)),
+        (
+            "$ENGINE_PAR_FILTER_FEEDBACK_TYPE",
+            Effect(E::FilterFeedbackType),
+            lin(0.0, 1e6),
+        ),
+        (
+            "$ENGINE_PAR_FILTER_FEEDBACK",
+            Effect(E::FilterFeedback),
             lin(0.0, 1.0),
         ),
         (
@@ -118,18 +139,6 @@ pub(crate) fn script_knobs() -> Vec<(&'static str, ir::KnobTarget, ir::Law)> {
             "$ENGINE_PAR_RATIO",
             Effect(E::CompressorRatio),
             exp(1.0, 25.0),
-        ),
-        ("$ENGINE_PAR_PH_SPEED", Effect(E::ModRate), exp(0.05, 8.0)),
-        ("$ENGINE_PAR_PH_PHASE", Effect(E::ModPhase), lin(0.0, 0.25)),
-        (
-            "$ENGINE_PAR_PH_DEPTH",
-            Effect(E::PhaserExponent),
-            lin(0.0, 3.0),
-        ),
-        (
-            "$ENGINE_PAR_PH_FEEDBACK",
-            Effect(E::PhaserFeedback),
-            lin(0.0, 0.85),
         ),
         (
             "$ENGINE_PAR_TR_ATTACK",
@@ -480,17 +489,21 @@ pub fn slot_types() -> Vec<ir::SlotType> {
             [].into(),
         )
     });
-    types.push(ty(
-        9,
-        false,
-        0,
-        Some(unit(ir::EffectKind::Stereo {
-            width: 0.5,
-            pan: 0.0,
-        })),
-        [].into(),
-    ));
-    let geq = crate::solid_knobs::solid_model([0.5; 10], [false; 2]);
+    types.push(ir::SlotType {
+        model: Some(crate::effects::stereo_init_model(0.5, 0.0, false)),
+        ..ty(
+            9,
+            false,
+            0,
+            Some(unit(ir::EffectKind::Stereo {
+                width: 0.5,
+                pan: 0.0,
+            })),
+            [].into(),
+        )
+    });
+    let geq =
+        crate::solid_knobs::solid_model_v11([0.5; 10], [false; 2], [0.0, 1.0], [false, false]);
     types.push(ir::SlotType {
         effect: geq.build(&geq.saved).map(unit),
         model: Some(geq),
@@ -541,6 +554,115 @@ pub fn slot_types() -> Vec<ir::SlotType> {
         crate::delays::DELAY
             .slot_type_model(crate::delays::delay_model([250.0, 0.3, 0.0, 0.0, -1.0])),
     );
+
+    // Appended dynamic-load effects & filter/EQ subtypes (indices after DELAY).
+    let push_init_model = |types: &mut Vec<ir::SlotType>, id: i32, model: ir::KnobModel| {
+        let effect = model.build(&model.saved).map(unit);
+        types.push(ir::SlotType {
+            model: Some(model),
+            ..ty(id, false, 0, effect, [].into())
+        });
+    };
+    push_init_model(
+        &mut types,
+        3,
+        crate::effects::limiter_init_model(0.0, 100.0),
+    );
+    push_init_model(
+        &mut types,
+        4,
+        crate::effects::inverter_init_model(false, false),
+    );
+    push_init_model(&mut types, 6, crate::effects::saturation_init_model(0, 0.0));
+    push_init_model(
+        &mut types,
+        8,
+        crate::effects::lofi_init_model(0.0, 0.0, 0.0, 0.5),
+    );
+    types.push(
+        crate::delays::PHASER
+            .slot_type_model(crate::delays::phaser_model([0.5, 0.5, 0.5, 0.0, -1.0])),
+    );
+    types.push(
+        crate::delays::FLANGER.slot_type_model(crate::delays::flanger_model([
+            0.5, 0.5, 0.5, 0.0, 2.0, -1.0,
+        ])),
+    );
+    types.push(
+        crate::delays::CHORUS.slot_type_model(crate::delays::chorus_model([0.5, 0.5, 0.0, -1.0])),
+    );
+    let legacy_rv_init = (0.0, [0.5, 0.5, 0.5, 0.5]);
+    types.push(ty(
+        17,
+        false,
+        0,
+        Some(ir::Effect {
+            dry: 1.0,
+            ..unit(ir::EffectKind::Reverb(crate::legacy_reverb::reverb(
+                legacy_rv_init.0,
+                legacy_rv_init.1,
+            )))
+        }),
+        legacy_reverb_knobs(legacy_rv_init).into(),
+    ));
+    push_init_model(&mut types, 20, crate::effects::gainer_init_model(1.0));
+    types.push(
+        crate::skreamer::MODULE
+            .slot_type_model(crate::skreamer::MODULE.knob_model(&[0.5, 0.5, 0.5, 0.5, 0.5])),
+    );
+    push_init_model(
+        &mut types,
+        27,
+        crate::effects::transient_init_model(0.5, 0.5, 0.5, false),
+    );
+    types.push(crate::dynamics::FEEDBACK_MODULE.slot_type_model(
+        crate::dynamics::FEEDBACK_MODULE.knob_model(&[0.0, 0.5, 0.5, 0.5, 0.5, 1.0, 1.0, 0.0]),
+    ));
+    push_init_model(
+        &mut types,
+        45,
+        crate::effects::transparent_limiter_init_model(0.0, 0.5, 1.0),
+    );
+
+    // Missing EQ 1-Band (22), EQ 2-Band (23), Formant I/II (90/91), and all Legacy filters.
+    for (id, n_bands) in [(22, 1usize), (23, 2usize)] {
+        let mut eq_bands = [ir::Bell::FLAT; 4];
+        for (dst, &[hz, octaves, db]) in eq_bands.iter_mut().zip(saved.iter().take(n_bands)) {
+            *dst = crate::laws::eq_band(hz, octaves, db).unwrap_or(ir::Bell::FLAT);
+        }
+        types.push(ty(
+            id,
+            true,
+            id,
+            Some(unit(ir::EffectKind::Eq(eq_bands))),
+            eq_knobs(saved.get(..n_bands).unwrap_or(&[])).into(),
+        ));
+    }
+    for (id, set) in [(90, ir::VowelSet::First), (91, ir::VowelSet::Second)] {
+        types.push(ty(
+            id,
+            true,
+            id,
+            Some(unit(ir::EffectKind::Formant(ir::Formant {
+                talk: 0.5,
+                sharp: 0.5,
+                size: 0.5,
+                set,
+            }))),
+            [].into(),
+        ));
+    }
+    for legacy_id in [2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 16, 17] {
+        if let Some(f) = crate::laws::filter(legacy_id, 0.5, 0.0, 0.0) {
+            types.push(ty(
+                legacy_id,
+                true,
+                legacy_id,
+                Some(unit(ir::EffectKind::Filter(f))),
+                shape_laws(legacy_id),
+            ));
+        }
+    }
     types
 }
 
@@ -583,9 +705,11 @@ pub(crate) fn legacy_reverb_knobs((predelay_ms, saved): (f32, [f32; 4])) -> Vec<
 }
 
 /// Legacy Delay saved ms curve (5..2900 ms).
+#[cfg(test)]
 const DELAY_MS: [(f32, f32, f32); 2] = [(0.0, 5.0, 6.027), (1.0, 2900.0, 0.0)];
 
 /// The legacy Delay's time, feedback, pan and damping knobs through [`crate::delays::delay`].
+#[cfg(test)]
 pub(crate) fn delay_knobs(saved: [f32; 5]) -> Vec<SlotKnob> {
     use ir::EffectParam as E;
     use ir::SlotKnob as K;
@@ -864,8 +988,8 @@ mod tests {
             (69, false),
             (70, false),
             (25, false),
-            // Bass Invader (20), Dirt (53).
-            (20, false),
+            // Bass Invader (48), Dirt (53).
+            (48, false),
             (53, false),
             // SuperFast 100 (67), Chainsaw (68), EP Preamps (58),
             // Fuzz (59), Big Fuzz (60), Reverb Delight (71), Surround Panner (5).
@@ -889,6 +1013,40 @@ mod tests {
             (143, true),
             // Legacy Delay (18).
             (18, false),
+            // Dynamic-load effects: Limiter (3), Inverter (4), Saturation (6), Lo-Fi (8),
+            // Phaser (14), Flanger (15), Chorus (16), Legacy Reverb (17), Gainer (20),
+            // Skreamer (21), Transient Master (27), Feedback Compressor (30),
+            // Transparent Limiter (45).
+            (3, false),
+            (4, false),
+            (6, false),
+            (8, false),
+            (14, false),
+            (15, false),
+            (16, false),
+            (17, false),
+            (20, false),
+            (21, false),
+            (27, false),
+            (30, false),
+            (45, false),
+            // Dynamic-load EQ 1/2-band (22, 23), Formant I/II (90, 91), and Legacy filters.
+            (22, true),
+            (23, true),
+            (90, true),
+            (91, true),
+            (2, true),
+            (3, true),
+            (4, true),
+            (6, true),
+            (7, true),
+            (8, true),
+            (9, true),
+            (10, true),
+            (11, true),
+            (12, true),
+            (16, true),
+            (17, true),
         ];
         let types: Vec<_> = slot_types().iter().map(|t| (t.id, t.subtype)).collect();
         assert_eq!(types, PINNED);
@@ -903,7 +1061,7 @@ mod tests {
             (36, true),
             (46, true),
             (10, true),
-            (9, false),
+            (9, true),
             (28, true),
             (19, false),
             (49, true),

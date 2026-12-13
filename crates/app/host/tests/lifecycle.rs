@@ -224,7 +224,7 @@ fn lifecycle_full_looks_and_captured_rings_do_not_block_control_or_panic() {
 
     // Fill `looks` ring completely to capacity using distinct LookFrames.
     let mut filler_frames = Vec::new();
-    for _ in 0..32 {
+    for _ in 0..(2 * kontra_protocol::MAX_PARTS) {
         let tmp_store = Store::new(StoreConfig::DEFAULT).unwrap();
         let (mut tmp_rack, mut tmp_audio) = Rack::new(48_000, tmp_store, 64);
         let tmp_inst = ksp_instrument(

@@ -3363,8 +3363,12 @@ fn non_sample_oscillators_and_unknown_broken_diagnostic_translate_cleanly() {
     assert_eq!(out.groups[6].zones.len(), 2);
     // BassDrumOscillator attaches pitch envelope.
     assert!(!out.groups[7].envelopes.is_empty());
-    // Unknown active PluckOscillator explicitly logs Impact::Broken.
-    assert!(out.diagnostics.iter().any(|d| {
+    // PluckOscillator now translates natively into Generator::PluckedString (zero Impact::Broken).
+    assert!(matches!(
+        out.groups[8].generator,
+        Some(ir::Generator::PluckedString { .. })
+    ));
+    assert!(!out.diagnostics.iter().any(|d| {
         d.impact == ir::Impact::Broken
             && d.feature == "unsupported oscillator"
             && d.detail.contains("PluckOscillator")

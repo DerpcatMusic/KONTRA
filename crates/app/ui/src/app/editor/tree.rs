@@ -16,6 +16,7 @@ use crate::theme::{
 use kontra_design::{a11y_button, activated};
 
 const TREE_WIDTH: f32 = SIDEBAR * 0.86;
+const TREE_MAX_H: f32 = 560.0;
 
 /// Renders the persistent left Structure Tree sidebar.
 pub(super) fn view(
@@ -60,14 +61,14 @@ pub(super) fn view(
     items.push(section("Structure"));
     items.push(inst_row);
 
-    // 2. Buses & Auxes (show up to 6 so Groups & Scripts remain visible above the fold)
+    // 2. Buses & Auxes (all buses accessible inside scrollable structure tree)
     if !snap.buses.is_empty() {
         items.push(
             caption(format!("BUSES ({})", snap.buses.len()))
                 .fill(secondary())
                 .pad(edges(SPACE, 0., 0., NOTCH)),
         );
-        for b in snap.buses.iter().take(6) {
+        for b in &snap.buses {
             let is_sel = matches!(selection.scope, EditScope::Bus { bus, .. } if bus == b.index);
             let badge = format!("{:+.1} dB", b.volume_db);
             let (row_el, clicked, mute_opt, solo_opt) = tree_row(
@@ -107,16 +108,6 @@ pub(super) fn view(
             }
             items.push(row_el);
         }
-        if snap.buses.len() > 6 {
-            items.push(
-                caption(format!(
-                    "+{} more buses (FX & Buses tab)",
-                    snap.buses.len() - 6
-                ))
-                .fill(secondary())
-                .pad(edges(0., 0., 0., SPACE)),
-            );
-        }
     }
 
     // 3. Groups / Layers
@@ -137,7 +128,7 @@ pub(super) fn view(
     if snap.groups.is_empty() {
         items.push(caption("No groups loaded.").fill(secondary()));
     } else {
-        for g in snap.groups.iter().take(8) {
+        for g in &snap.groups {
             let is_sel = matches!(
                 selection.scope,
                 EditScope::Group { group, .. } | EditScope::Zone { group, .. } if group == g.index
@@ -187,13 +178,6 @@ pub(super) fn view(
                 });
             }
             items.push(row_el);
-        }
-        if snap.groups.len() > 8 {
-            items.push(
-                caption(format!("+{} more groups", snap.groups.len() - 8))
-                    .fill(secondary())
-                    .pad(edges(0., 0., 0., SPACE)),
-            );
         }
     }
 
@@ -268,7 +252,10 @@ pub(super) fn view(
         .gap(TIGHT)
         .pad(SPACE)
         .w(TREE_WIDTH)
+        .max_h(TREE_MAX_H)
         .shrink(0)
         .fill(surface())
         .stroke(hairline(), HAIR)
+        .scroll_y()
+        .id(format!("ed-{part}-tree-scroll"))
 }

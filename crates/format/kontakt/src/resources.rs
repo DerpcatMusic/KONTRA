@@ -60,6 +60,15 @@ impl Resources {
         preferred: Option<&str>,
         shared: &mut dyn FnMut(&Path) -> Option<(File, Archive)>,
     ) -> Self {
+        Self::open_sharing_with_fallbacks(path, preferred, shared, &kontakt_fallback_dirs())
+    }
+
+    fn open_sharing_with_fallbacks(
+        path: &Path,
+        preferred: Option<&str>,
+        shared: &mut dyn FnMut(&Path) -> Option<(File, Archive)>,
+        fallbacks: &[PathBuf],
+    ) -> Self {
         let instrument = std::path::absolute(path).unwrap_or_else(|_| path.into());
         let path = path
             .canonicalize()
@@ -67,7 +76,8 @@ impl Resources {
             .unwrap_or_else(|_| path.into());
         let root = root(&path);
         let root_canon = root.canonicalize().unwrap_or_else(|_| root.clone());
-        let mut sources = Vec::new();
+        let mut loose_sources = Vec::new();
+        let mut archive_sources = Vec::new();
         let mut unreadable = Vec::new();
         let mut seen = std::collections::HashSet::new();
 
@@ -87,7 +97,10 @@ impl Resources {
                 .map(|(f, index)| Source::Nkr(f, index, p.to_path_buf()))
         };
 
-        // 1. Honor the instrument's explicit `resource_container_filename` first.
+        // 1. Resolve the instrument's explicit `resource_container_filename`.
+        //    Loose `Resources/` directories ALWAYS take precedence over `.nkr`
+        //    archives in Kontakt, so preferred directories lead `loose_sources`
+        //    and preferred `.nkr` archives lead `archive_sources`.
         let preferred_name = preferred
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -97,12 +110,12 @@ impl Resources {
                     let canon = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
                     if seen.insert(canon.clone()) {
                         if canon.is_dir() {
-                            sources.push(Source::Loose(canon));
+                            loose_sources.push(Source::Loose(canon));
                         } else if canon
                             .extension()
                             .is_some_and(|e| e.eq_ignore_ascii_case("nkr"))
                         {
-                            sources.extend(open_nkr(&canon, shared, &mut unreadable));
+                            archive_sources.extend(open_nkr(&canon, shared, &mut unreadable));
                         }
                     }
                 }
@@ -127,23 +140,24 @@ impl Resources {
                     .map(str::to_ascii_lowercase);
                 if named(&p, "Resources") && p.is_dir() {
                     if seen.insert(canon) {
-                        sources.push(Source::Loose(p));
+                        loose_sources.push(Source::Loose(p));
                     }
                 } else if ext.as_deref() == Some("nkr") {
                     if seen.insert(canon) {
-                        sources.extend(open_nkr(&p, shared, &mut unreadable));
+                        archive_sources.extend(open_nkr(&p, shared, &mut unreadable));
                     }
                 } else if ext.as_deref() == Some("nicnt") && seen.insert(canon) {
-                    sources.extend(nicnt_table(&p));
+                    archive_sources.extend(nicnt_table(&p));
                 }
             }
         }
 
         // If `preferred` wasn't directly resolved by relative path (e.g. stored
-        // with a foreign OS prefix), promote the matching `.nkr` by filename.
+        // with a foreign OS prefix), promote the matching `.nkr` ahead of other
+        // archives, while keeping loose `Resources/` folders first overall.
         if let Some(want_name) = preferred_name
             && !want_name.is_empty()
-            && let Some(pos) = sources.iter().position(|s| match s {
+            && let Some(pos) = archive_sources.iter().position(|s| match s {
                 Source::Nkr(_, _, p) => p
                     .file_name()
                     .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&want_name)),
@@ -151,8 +165,19 @@ impl Resources {
             })
             && pos > 0
         {
-            let preferred_src = sources.remove(pos);
-            sources.insert(0, preferred_src);
+            let preferred_src = archive_sources.remove(pos);
+            archive_sources.insert(0, preferred_src);
+        }
+
+        let mut sources = loose_sources;
+        sources.extend(archive_sources);
+        for fallback in fallbacks {
+            if fallback.is_dir() {
+                let canon = fallback.canonicalize().unwrap_or_else(|_| fallback.clone());
+                if seen.insert(canon) {
+                    sources.push(Source::Loose(fallback.clone()));
+                }
+            }
         }
 
         Self {
@@ -575,8 +600,58 @@ fn loose_path(root: &Path, normalized: &str) -> Option<PathBuf> {
     Path::new(normalized)
         .components()
         .all(|part| matches!(part, std::path::Component::Normal(_)))
-        .then(|| kontra_format::paths::resolve_case_insensitive(root, normalized, None))
+        .then(|| {
+            kontra_format::paths::resolve_case_insensitive(root, normalized, None).or_else(|| {
+                // When `root` is itself a `pictures` directory (e.g.
+                // `Documents/Native Instruments/Kontakt 8/pictures`), also
+                // resolve lookups prefixed with `pictures/`.
+                let stripped = normalized
+                    .strip_prefix("pictures/")
+                    .or_else(|| normalized.strip_prefix("Pictures/"))?;
+                kontra_format::paths::resolve_case_insensitive(root, stripped, None)
+            })
+        })
         .flatten()
+}
+
+/// Official Kontakt user (`Documents/Native Instruments/Kontakt 8/pictures`)
+/// and factory resource fallback directories, searched after library `Resources/`
+/// and `.nkr`/`.nicnt` containers.
+fn kontakt_fallback_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(custom) = std::env::var_os("KONTRA_KONTAKT_PICTURES_DIR") {
+        let p = PathBuf::from(custom);
+        if !p.as_os_str().is_empty() {
+            dirs.push(p);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    {
+        let docs = home.join("Documents").join("Native Instruments");
+        for ver in ["Kontakt 8", "Kontakt 7", "Kontakt"] {
+            dirs.push(docs.join(ver).join("pictures"));
+            dirs.push(docs.join(ver));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let factory = PathBuf::from("/Library/Application Support/Native Instruments");
+        for ver in ["Kontakt 8", "Kontakt 7", "Kontakt"] {
+            dirs.push(factory.join(ver).join("pictures"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(common) = std::env::var_os("CommonProgramFiles") {
+            let factory = PathBuf::from(common).join("Native Instruments");
+            for ver in ["Kontakt 8", "Kontakt 7", "Kontakt"] {
+                dirs.push(factory.join(ver).join("pictures"));
+            }
+        }
+    }
+    dirs
 }
 
 fn named(path: &Path, name: &str) -> bool {
@@ -839,4 +914,77 @@ fn locate_resolves_source_nkr_members_directly() {
     assert_eq!(got, ir_payload);
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn loose_resources_folder_outranks_nkr_archive_even_when_preferred() {
+    let dir = std::env::temp_dir().join(format!("kontra-loose-beats-nkr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Instruments")).unwrap();
+    std::fs::create_dir_all(dir.join("Resources/scripts")).unwrap();
+    let inst = dir.join("Instruments/Patch.nki");
+    std::fs::write(&inst, b"").unwrap();
+    std::fs::write(
+        dir.join("Resources/scripts/main.txt"),
+        b"FROM_LOOSE_RESOURCES",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("Library.nkr"),
+        make_plain_nkr_nested(&["Resources", "scripts", "main.txt"], b"FROM_NKR_ARCHIVE"),
+    )
+    .unwrap();
+
+    // Even when `preferred` explicitly names `Library.nkr`, loose `Resources/` wins.
+    let mut res = Resources::open_preferring(&inst, Some("Library.nkr"));
+    assert_eq!(
+        res.read("scripts/main.txt").as_deref(),
+        Some(&b"FROM_LOOSE_RESOURCES"[..])
+    );
+
+    // Same for foreign-path preferred filename promotion.
+    let mut res_foreign = Resources::open_preferring(&inst, Some(r"C:\Studio\Pack\Library.nkr"));
+    assert_eq!(
+        res_foreign.read("scripts/main.txt").as_deref(),
+        Some(&b"FROM_LOOSE_RESOURCES"[..])
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn documents_fallback_resolves_pictures_after_library_sources() {
+    let base = std::env::temp_dir().join(format!("kontra-docs-fallback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let lib = base.join("MyLib");
+    let docs_pics = base.join("Kontakt8Pics");
+    std::fs::create_dir_all(lib.join("Instruments")).unwrap();
+    std::fs::create_dir_all(lib.join("Resources/pictures")).unwrap();
+    std::fs::create_dir_all(&docs_pics).unwrap();
+    let inst = lib.join("Instruments/Patch.nki");
+    std::fs::write(&inst, b"").unwrap();
+    std::fs::write(lib.join("Resources/pictures/local.png"), b"LOCAL_PIC").unwrap();
+    std::fs::write(docs_pics.join("local.png"), b"FALLBACK_SHADOWED").unwrap();
+    std::fs::write(docs_pics.join("shared_skin.png"), b"FROM_DOCS_FALLBACK").unwrap();
+
+    let mut res = Resources::open_sharing_with_fallbacks(
+        &inst,
+        None,
+        &mut |_| None,
+        std::slice::from_ref(&docs_pics),
+    );
+    assert_eq!(
+        res.read("pictures/local.png").as_deref(),
+        Some(&b"LOCAL_PIC"[..]),
+        "library loose Resources/ must win over Documents fallback"
+    );
+    assert_eq!(
+        res.read("pictures/shared_skin.png").as_deref(),
+        Some(&b"FROM_DOCS_FALLBACK"[..]),
+        "Documents/Factory fallback must resolve missing pictures"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
 }

@@ -10,7 +10,10 @@ mod fade;
 mod granular;
 mod mod_waves;
 mod oscillator;
+mod physical;
 mod resample;
+mod source_modes;
+mod synth_cores;
 mod wavetable;
 mod window;
 mod zone;
@@ -22,8 +25,14 @@ use window::{
 use kontra_stream::{Mix, Sample, StreamClient};
 
 pub use envelope::{Ahdsr, Envelope};
-pub use granular::{GrainEnvelope, Granular, GranularSpec, MAX_GRAINS};
+pub use granular::{GrainEnvelope, Granular, GranularMode, GranularSpec, MAX_GRAINS};
 pub use oscillator::{OSC_PERIOD, OscWave, Oscillator};
+pub use source_modes::{
+    BeatMachineSpec, BeatSlice, MAX_BEAT_SLICES, ModeRenderCtx, SourceModeEngine, SourceModeSpec,
+    TimeMachine1Spec, TimeMachine2Spec, TimeMachineProSpec, ToneMachineSpec, VintageDacSpec,
+    VintageModel,
+};
+pub use synth_cores::{SynthCore, SynthKind, SynthWorkBuf};
 pub use wavetable::{
     CYCLE, Inharmonic, LEVELS, ModOsc, ModOscKind, Osc, PERIOD, Quality, Read, SIZE, Shape, Shaper,
     Side, TOP, Table, Unit, Warp, shape, warp,
@@ -109,6 +118,8 @@ pub const MAX_STEP: f64 = 64.0;
 pub const LOOKAHEAD: f64 = 8192.0;
 /// One-pole gain smoothing time constant (ms), rate-invariant across host rates.
 const GAIN_SMOOTH_MS: f32 = 1.0;
+/// Micro-declick fade-in duration (ms) after DFD missing frames become resident.
+const MISSING_DECLICK_MS: f32 = 3.0;
 /// Default sample rate assumed by [`Voice::allocate`] until [`Voice::set_sample_rate`] is called.
 const DEFAULT_RATE: u32 = 48_000;
 /// The fastest a stretching voice plays (the stretch law's top).
@@ -119,6 +130,14 @@ const HALF_GRAIN: u64 = GRAIN / 2;
 /// Silence tail threshold (-120 dBFS) and consecutive frames before culling a releasing voice.
 const TAIL_SILENCE: f32 = 1e-6;
 const TAIL_FRAMES: u32 = 512;
+
+/// Number of frames in the [`MISSING_DECLICK_MS`] fade-in at `rate` Hz (minimum 16 frames).
+#[must_use]
+fn missing_declick_frames(rate: u32) -> u32 {
+    (MISSING_DECLICK_MS * rate.max(1) as f32 / 1000.0)
+        .round()
+        .max(16.0) as u32
+}
 
 /// Per-frame one-pole gain smoothing coefficient for [`GAIN_SMOOTH_MS`] at `rate` Hz.
 #[must_use]
@@ -279,12 +298,20 @@ pub struct Voice {
     ahead_retry: i64,
     /// Its last chunk was culled ([`CULL`]).
     culled: bool,
+    /// True after a DFD cache miss / unresident deferred head produced zeros,
+    /// arming a short half-cosine declick fade-in when resident audio resumes.
+    was_missing: bool,
+    missing_declick_left: u32,
+    missing_declick_total: u32,
     /// Cached `Region::has_tuned_loop(&self.loops)` computed once in `start`.
     has_tuned_loop: bool,
     /// Cursor position and release state at the last DFD prefetch walk.
     last_prefetch_pos: i64,
     last_prefetch_released: Option<u64>,
     source_hook: Option<(SourceHookFn, HookState)>,
+    source_engine: Box<SourceModeEngine>,
+    synth_work: Box<SynthWorkBuf>,
+    sample_rate: f32,
 }
 
 /// The buffers a voice renders through, one set for every voice an engine
@@ -434,9 +461,15 @@ impl Voice {
             ahead_key: None,
             ahead_retry: i64::MIN,
             culled: false,
+            was_missing: false,
+            missing_declick_left: 0,
+            missing_declick_total: missing_declick_frames(DEFAULT_RATE),
             has_tuned_loop: false,
             last_prefetch_pos: i64::MIN,
             source_hook: None,
+            source_engine: SourceModeEngine::allocate(),
+            synth_work: SynthWorkBuf::allocate(),
+            sample_rate: DEFAULT_RATE as f32,
             last_prefetch_released: None,
             offline_wait_timeouts: 0,
         }
@@ -444,7 +477,9 @@ impl Voice {
 
     /// Configures host sample rate for rate-invariant gain smoothing.
     pub fn set_sample_rate(&mut self, rate: u32) {
+        self.sample_rate = rate.max(1) as f32;
         self.gain_smooth = gain_smooth_coef(rate);
+        self.missing_declick_total = missing_declick_frames(rate);
     }
 
     /// Starts playing. No allocation. The previous region's sample reference is
@@ -453,6 +488,8 @@ impl Voice {
         self.ahead_len = 0;
         self.ahead_retry = i64::MIN;
         self.culled = false;
+        self.was_missing = false;
+        self.missing_declick_left = 0;
         self.last_prefetch_pos = i64::MIN;
         self.last_prefetch_released = None;
         self.loops.clear();
@@ -473,6 +510,11 @@ impl Voice {
         self.mix = start.mix.or_else(|| start.region.mix.as_deref().copied());
         self.table = start.region.table.as_deref().cloned();
         self.osc = start.oscillator;
+        if let Some(osc) = self.osc {
+            let seed =
+                osc.phase.to_bits() ^ start.step.to_bits().rotate_left(19) ^ 0x9E37_79B9_7F4A_7C15;
+            self.synth_work.reset(seed);
+        }
         self.granular = start.granular;
         if let (Some(read), Some(table)) = (start.read, self.table.as_mut()) {
             table.read = read;
@@ -509,6 +551,7 @@ impl Voice {
         self.heads = [0.0; 2];
         self.grain = 0;
         self.source_hook = None;
+        self.source_engine.deactivate();
         #[cfg(feature = "trace")]
         {
             self.last_peak = 0.0;
@@ -631,6 +674,30 @@ impl Voice {
         };
     }
 
+    /// Toggles sample playback direction (`playDirection` modulation).
+    /// When flipping mid-note on a non-looped region, mirrors `anchor` inside
+    /// the region span so playback immediately reverses from the current frame.
+    pub fn set_reverse(&mut self, reverse: bool) {
+        let Some(region) = self.region.as_mut() else {
+            return;
+        };
+        if region.reverse == reverse {
+            return;
+        }
+        let span = region.end.saturating_sub(region.start) as f64;
+        if span > 1.0 && self.anchor > 0.0 && self.anchor < span {
+            self.anchor = (span - 1.0 - self.anchor).clamp(0.0, span - 1.0);
+        }
+        region.reverse = reverse;
+        self.last_prefetch_pos = i64::MIN;
+    }
+
+    /// Whether the active region currently plays in reverse.
+    #[must_use]
+    pub fn is_reversed(&self) -> bool {
+        self.region.as_ref().is_some_and(|r| r.reverse)
+    }
+
     pub fn set_rate_ratio(&mut self, ratio: f64) {
         self.rate_ratio = if ratio.is_finite() && ratio > 0.0 {
             ratio.clamp(0.05, 16.0)
@@ -649,6 +716,57 @@ impl Voice {
 
     pub fn source_hook_mut(&mut self) -> Option<&mut HookState> {
         self.source_hook.as_mut().map(|(_, s)| s)
+    }
+
+    /// Configures or deactivates the voice's pre-allocated specialized sampler
+    /// source-mode DSP engine in place (zero allocation or deallocation on RT).
+    pub fn configure_source_mode(&mut self, spec: Option<&SourceModeSpec>) {
+        self.source_engine.configure(spec);
+    }
+
+    /// Updates live parameters of an active source-mode engine in place without
+    /// resetting cursor/phase if the mode matches; otherwise reconfigures.
+    pub fn update_source_mode(&mut self, spec: Option<&SourceModeSpec>) {
+        self.source_engine.update_params(spec);
+    }
+
+    /// Configures Beat Machine in place from a borrowed spec (zero allocation).
+    pub fn configure_beat_machine(&mut self, spec: &BeatMachineSpec) {
+        self.source_engine.configure_beat_machine(spec);
+    }
+
+    /// Updates live Beat Machine parameters in place without resetting playback cursor.
+    pub fn update_beat_machine(&mut self, spec: &BeatMachineSpec) {
+        self.source_engine.update_beat_machine(spec);
+    }
+
+    /// Normalized grain/window phase (`0.0..1.0`) of an active source-mode engine.
+    #[must_use]
+    pub fn source_mode_phase(&self) -> f64 {
+        self.source_engine.grain_phase()
+    }
+
+    /// Seeds normalized grain/window phase (`0.0..1.0`) for legato handoff.
+    pub fn set_source_mode_phase(&mut self, phase: f64) {
+        self.source_engine.set_grain_phase(phase);
+    }
+
+    /// Returns `true` if a specialized source-mode engine is currently active.
+    #[must_use]
+    pub fn is_source_mode_active(&self) -> bool {
+        self.source_engine.is_active()
+    }
+
+    /// Mutable access to the active specialized source-mode engine, if any.
+    pub fn source_mode_engine_mut(&mut self) -> Option<&mut SourceModeEngine> {
+        self.source_engine
+            .is_active()
+            .then_some(&mut *self.source_engine)
+    }
+
+    /// Updates host tempo (BPM) for tempo-synced Beat Machine slice playback.
+    pub fn set_tempo_bpm(&mut self, bpm: f64) {
+        self.source_engine.set_tempo_bpm(bpm);
     }
 
     #[must_use]
@@ -859,6 +977,41 @@ impl Voice {
         self.missing
     }
 
+    /// Whether this voice's last chunk was culled below [`CULL`].
+    #[must_use]
+    #[inline]
+    pub fn is_culled(&self) -> bool {
+        self.culled
+    }
+
+    /// Applies a ~3 ms half-cosine fade-in when recovering from unresident DFD
+    /// frames (`missing_frames` zero-fill -> resident PCM) so deferred-head
+    /// playback or disk misses never snap `0.0 -> ±full-scale` in 1 sample.
+    #[inline]
+    fn apply_missing_declick(&mut self, buf: &mut [[f32; 2]], chunk_missing: bool) {
+        let total = self.missing_declick_total.max(1);
+        let inv_total = 1.0 / total as f32;
+        for frame in buf.iter_mut() {
+            if chunk_missing && frame[0] == 0.0 && frame[1] == 0.0 {
+                self.was_missing = true;
+                self.missing_declick_left = total;
+                continue;
+            }
+            if self.was_missing {
+                self.was_missing = false;
+                self.missing_declick_left = total;
+            }
+            if self.missing_declick_left > 0 {
+                let pos = total - self.missing_declick_left;
+                let t = pos as f32 * inv_total;
+                let gain = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+                frame[0] *= gain;
+                frame[1] *= gain;
+                self.missing_declick_left -= 1;
+            }
+        }
+    }
+
     /// Source frames per output frame at the current pitch (including active loop tuning).
     #[must_use]
     pub fn step(&self) -> f64 {
@@ -975,6 +1128,7 @@ impl Voice {
             && self.osc.is_none()
             && self.granular.is_none()
             && self.source_hook.is_none()
+            && !self.source_engine.is_active()
             && self.speed == 1.0
             && !self.has_tuned_loop
             && self.ramp.per_frame == 0.0
@@ -984,6 +1138,8 @@ impl Voice {
             && self.mix.is_none()
             && self.mode == RenderMode::Live
             && !self.culled
+            && !self.was_missing
+            && self.missing_declick_left == 0
             && self.released.is_none()
             && !self.is_ending()
             && let Some(held) = self.env.held()
@@ -1062,7 +1218,7 @@ impl Voice {
         let sample = &region.sample;
         let released = self.released;
         let stretched = self.speed != 1.0;
-        let custom_mode = self.source_hook.is_some()
+        let custom_mode = (self.source_hook.is_some() || self.source_engine.is_active())
             && self.table.is_none()
             && self.osc.is_none()
             && self.granular.is_none();
@@ -1194,12 +1350,23 @@ impl Voice {
                 window_frames(scratch, n, cursor, ramp)
             } else if let Some(mut osc) = self.osc.take() {
                 let raw = scratch.raw.get_mut(..n).unwrap_or_default();
+                let sr = self.sample_rate;
                 if self.ramp.per_frame == 0.0 {
-                    osc.render_const(self.step * self.loop_tune, raw);
+                    osc.render_const_with_work(
+                        &mut self.synth_work,
+                        sr,
+                        self.step * self.loop_tune,
+                        raw,
+                    );
                 } else {
                     let (base_step, elapsed, ramp, loop_tune) =
                         (self.step, self.elapsed, self.ramp, self.loop_tune);
-                    osc.render(|i| ramp.step_at(base_step, elapsed + i) * loop_tune, raw);
+                    osc.render_with_work(
+                        &mut self.synth_work,
+                        sr,
+                        |i| ramp.step_at(base_step, elapsed + i) * loop_tune,
+                        raw,
+                    );
                 }
                 self.osc = Some(osc);
                 raw.len()
@@ -1251,6 +1418,34 @@ impl Voice {
                 }
                 self.table = Some(tbl);
                 raw.len()
+            } else if self.source_engine.is_active() {
+                let raw = scratch.raw.get_mut(..n).unwrap_or_default();
+                let inc = if self.ramp.per_frame == 0.0 || self.elapsed >= self.ramp.frames {
+                    0.0
+                } else {
+                    self.ramp.per_frame * self.loop_tune
+                };
+                let step = self.step();
+                let released = self.released.is_some();
+                let [decoded, _] = &mut self.decoded;
+                let win = &mut *scratch.window;
+                let mut ctx = ModeRenderCtx {
+                    region: &region,
+                    loops: &self.loops,
+                    released,
+                    client,
+                    mix: self.mix.as_ref(),
+                    decoded,
+                    win,
+                    step,
+                    step_inc: inc,
+                    speed: self.speed,
+                    rate_ratio: self.rate_ratio,
+                };
+                let (miss, written, finished) = self.source_engine.render(&mut ctx, raw);
+                self.missing += u64::from(miss);
+                alive &= !finished;
+                written
             } else if let Some((func, mut st)) = self.source_hook.take() {
                 let raw = scratch.raw.get_mut(..n).unwrap_or_default();
                 let inc = if self.ramp.per_frame == 0.0 || self.elapsed >= self.ramp.frames {
@@ -1311,6 +1506,19 @@ impl Voice {
             };
             let chunk_missing = self.missing != missing_before;
             let limit = filled.min(out.len().saturating_sub(done));
+            if limit > 0
+                && !silent
+                && (chunk_missing || self.was_missing || self.missing_declick_left > 0)
+            {
+                let buf = if let Some((WindowBuf::Scratch, off)) = unity_src {
+                    scratch.window.get_mut(off..off + limit)
+                } else {
+                    scratch.raw.get_mut(..limit)
+                };
+                if let Some(buf) = buf {
+                    self.apply_missing_declick(buf, chunk_missing);
+                }
+            }
             if !PLAIN && limit > 0 && !silent {
                 let raw = scratch.raw.get_mut(..limit).unwrap_or_default();
                 insert(VoiceStage::PreAmp, raw);

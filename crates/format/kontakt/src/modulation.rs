@@ -33,14 +33,11 @@ pub(crate) enum TargetKind {
     },
     /// Live `distortionIntensity` unipolar shaper route.
     UnipolarShaper,
-    /// Group/bus send level (`sendLevel0..7`).
+    /// Group/bus send level (`sendLevel0..7`) or sidechain level (`scLevelB00..15`, `scLevelPGM`).
     Send {
         index: u8,
+        sidechain: bool,
     },
-    /// Sidechain bus or program level (`scLevelB00..15`, `scLevelPGM`).
-    Sidechain,
-    /// Target whose exact DSP/IR parameter requires a Wave 3 `model/ir` addition.
-    NeedsIr(&'static str),
 }
 
 /// Static descriptor for one Kontakt modulation target.
@@ -83,81 +80,81 @@ targets! {
     (14, "wavetableInharmonic", true, Wavetable),
     (15, "wavetableModAmount", true, Wavetable),
     (16, "wavetableModFrequency", true, Wavetable),
-    (17, "formantShift", true, NeedsIr("ToneMachine formant shift")),
-    (18, "overlap", true, NeedsIr("Time/Tone grain overlap")),
-    (19, "grainSize", true, NeedsIr("TimeMachine Pro/Legacy grain size")),
-    (21, "grainSpeed", true, NeedsIr("Time/Beat grain speed")),
+    (17, "formantShift", true, Voice),
+    (18, "overlap", true, Voice),
+    (19, "grainSize", true, Voice),
+    (21, "grainSpeed", true, Voice),
     (176, "playPos", true, Voice),
-    (177, "playDirection", false, NeedsIr("sample playback direction")),
+    (177, "playDirection", false, Voice),
     (180, "startPhase", false, Voice),
     // Modulators (AHDSR, DBD, FM7, LFO, StepMod)
     (25, "intensity", false, Modulator),
     (26, "frequency", true, Modulator),
-    (27, "pulseWidth", true, NeedsIr("LFO pulse width modulation")),
+    (27, "pulseWidth", true, Modulator),
     (184, "ahdsr_attack", false, Modulator),
     (185, "ahdsr_hold", false, Modulator),
     (186, "ahdsr_decay", false, Modulator),
     (187, "ahdsr_release", false, Modulator),
     (189, "ahdsr_sustain", false, Modulator),
-    (191, "dbd_decay1", false, NeedsIr("DBD envelope decay 1 modulation")),
-    (192, "dbd_decay2", false, NeedsIr("DBD envelope decay 2 modulation")),
-    (194, "dbd_break", true, NeedsIr("DBD envelope break level modulation")),
-    (196, "fm7_level1", false, NeedsIr("Flex/FM7 stage 1 level modulation")),
-    (197, "fm7_level2", false, NeedsIr("Flex/FM7 stage 2 level modulation")),
-    (198, "fm7_level3", false, NeedsIr("Flex/FM7 stage 3 level modulation")),
-    (199, "fm7_level4", false, NeedsIr("Flex/FM7 stage 4 level modulation")),
-    (200, "fm7_level5", false, NeedsIr("Flex/FM7 stage 5 level modulation")),
-    (201, "fm7_level6", false, NeedsIr("Flex/FM7 stage 6 level modulation")),
-    (202, "fm7_level7", false, NeedsIr("Flex/FM7 stage 7 level modulation")),
-    (203, "fm7_level8", false, NeedsIr("Flex/FM7 stage 8 level modulation")),
-    (206, "fm7_time1", false, NeedsIr("Flex/FM7 stage 1 time modulation")),
-    (207, "fm7_time2", false, NeedsIr("Flex/FM7 stage 2 time modulation")),
-    (208, "fm7_time3", false, NeedsIr("Flex/FM7 stage 3 time modulation")),
-    (209, "fm7_time4", false, NeedsIr("Flex/FM7 stage 4 time modulation")),
-    (210, "fm7_time5", false, NeedsIr("Flex/FM7 stage 5 time modulation")),
-    (211, "fm7_time6", false, NeedsIr("Flex/FM7 stage 6 time modulation")),
-    (212, "fm7_time7", false, NeedsIr("Flex/FM7 stage 7 time modulation")),
-    (213, "fm7_time8", false, NeedsIr("Flex/FM7 stage 8 time modulation")),
-    (216, "fm7_slope1", true, NeedsIr("Flex/FM7 stage 1 slope modulation")),
-    (217, "fm7_slope2", true, NeedsIr("Flex/FM7 stage 2 slope modulation")),
-    (218, "fm7_slope3", true, NeedsIr("Flex/FM7 stage 3 slope modulation")),
-    (219, "fm7_slope4", true, NeedsIr("Flex/FM7 stage 4 slope modulation")),
-    (220, "fm7_slope5", true, NeedsIr("Flex/FM7 stage 5 slope modulation")),
-    (221, "fm7_slope6", true, NeedsIr("Flex/FM7 stage 6 slope modulation")),
-    (222, "fm7_slope7", true, NeedsIr("Flex/FM7 stage 7 slope modulation")),
-    (223, "fm7_slope8", true, NeedsIr("Flex/FM7 stage 8 slope modulation")),
-    (141, "arp32step_v1", true, NeedsIr("StepMod step 1 amplitude modulation")),
-    (142, "arp32step_v2", true, NeedsIr("StepMod step 2 amplitude modulation")),
-    (143, "arp32step_v3", true, NeedsIr("StepMod step 3 amplitude modulation")),
-    (144, "arp32step_v4", true, NeedsIr("StepMod step 4 amplitude modulation")),
-    (145, "arp32step_v5", true, NeedsIr("StepMod step 5 amplitude modulation")),
-    (146, "arp32step_v6", true, NeedsIr("StepMod step 6 amplitude modulation")),
-    (147, "arp32step_v7", true, NeedsIr("StepMod step 7 amplitude modulation")),
-    (148, "arp32step_v8", true, NeedsIr("StepMod step 8 amplitude modulation")),
-    (149, "arp32step_v9", true, NeedsIr("StepMod step 9 amplitude modulation")),
-    (150, "arp32step_v10", true, NeedsIr("StepMod step 10 amplitude modulation")),
-    (151, "arp32step_v11", true, NeedsIr("StepMod step 11 amplitude modulation")),
-    (152, "arp32step_v12", true, NeedsIr("StepMod step 12 amplitude modulation")),
-    (153, "arp32step_v13", true, NeedsIr("StepMod step 13 amplitude modulation")),
-    (154, "arp32step_v14", true, NeedsIr("StepMod step 14 amplitude modulation")),
-    (155, "arp32step_v15", true, NeedsIr("StepMod step 15 amplitude modulation")),
-    (156, "arp32step_v16", true, NeedsIr("StepMod step 16 amplitude modulation")),
-    (157, "arp32step_v17", true, NeedsIr("StepMod step 17 amplitude modulation")),
-    (158, "arp32step_v18", true, NeedsIr("StepMod step 18 amplitude modulation")),
-    (159, "arp32step_v19", true, NeedsIr("StepMod step 19 amplitude modulation")),
-    (160, "arp32step_v20", true, NeedsIr("StepMod step 20 amplitude modulation")),
-    (161, "arp32step_v21", true, NeedsIr("StepMod step 21 amplitude modulation")),
-    (162, "arp32step_v22", true, NeedsIr("StepMod step 22 amplitude modulation")),
-    (163, "arp32step_v23", true, NeedsIr("StepMod step 23 amplitude modulation")),
-    (164, "arp32step_v24", true, NeedsIr("StepMod step 24 amplitude modulation")),
-    (165, "arp32step_v25", true, NeedsIr("StepMod step 25 amplitude modulation")),
-    (166, "arp32step_v26", true, NeedsIr("StepMod step 26 amplitude modulation")),
-    (167, "arp32step_v27", true, NeedsIr("StepMod step 27 amplitude modulation")),
-    (168, "arp32step_v28", true, NeedsIr("StepMod step 28 amplitude modulation")),
-    (169, "arp32step_v29", true, NeedsIr("StepMod step 29 amplitude modulation")),
-    (170, "arp32step_v30", true, NeedsIr("StepMod step 30 amplitude modulation")),
-    (171, "arp32step_v31", true, NeedsIr("StepMod step 31 amplitude modulation")),
-    (244, "legacyAddIntensity", false, NeedsIr("legacy additive intensity")),
+    (191, "dbd_decay1", false, Modulator),
+    (192, "dbd_decay2", false, Modulator),
+    (194, "dbd_break", true, Modulator),
+    (196, "fm7_level1", false, Modulator),
+    (197, "fm7_level2", false, Modulator),
+    (198, "fm7_level3", false, Modulator),
+    (199, "fm7_level4", false, Modulator),
+    (200, "fm7_level5", false, Modulator),
+    (201, "fm7_level6", false, Modulator),
+    (202, "fm7_level7", false, Modulator),
+    (203, "fm7_level8", false, Modulator),
+    (206, "fm7_time1", false, Modulator),
+    (207, "fm7_time2", false, Modulator),
+    (208, "fm7_time3", false, Modulator),
+    (209, "fm7_time4", false, Modulator),
+    (210, "fm7_time5", false, Modulator),
+    (211, "fm7_time6", false, Modulator),
+    (212, "fm7_time7", false, Modulator),
+    (213, "fm7_time8", false, Modulator),
+    (216, "fm7_slope1", true, Modulator),
+    (217, "fm7_slope2", true, Modulator),
+    (218, "fm7_slope3", true, Modulator),
+    (219, "fm7_slope4", true, Modulator),
+    (220, "fm7_slope5", true, Modulator),
+    (221, "fm7_slope6", true, Modulator),
+    (222, "fm7_slope7", true, Modulator),
+    (223, "fm7_slope8", true, Modulator),
+    (141, "arp32step_v1", true, Modulator),
+    (142, "arp32step_v2", true, Modulator),
+    (143, "arp32step_v3", true, Modulator),
+    (144, "arp32step_v4", true, Modulator),
+    (145, "arp32step_v5", true, Modulator),
+    (146, "arp32step_v6", true, Modulator),
+    (147, "arp32step_v7", true, Modulator),
+    (148, "arp32step_v8", true, Modulator),
+    (149, "arp32step_v9", true, Modulator),
+    (150, "arp32step_v10", true, Modulator),
+    (151, "arp32step_v11", true, Modulator),
+    (152, "arp32step_v12", true, Modulator),
+    (153, "arp32step_v13", true, Modulator),
+    (154, "arp32step_v14", true, Modulator),
+    (155, "arp32step_v15", true, Modulator),
+    (156, "arp32step_v16", true, Modulator),
+    (157, "arp32step_v17", true, Modulator),
+    (158, "arp32step_v18", true, Modulator),
+    (159, "arp32step_v19", true, Modulator),
+    (160, "arp32step_v20", true, Modulator),
+    (161, "arp32step_v21", true, Modulator),
+    (162, "arp32step_v22", true, Modulator),
+    (163, "arp32step_v23", true, Modulator),
+    (164, "arp32step_v24", true, Modulator),
+    (165, "arp32step_v25", true, Modulator),
+    (166, "arp32step_v26", true, Modulator),
+    (167, "arp32step_v27", true, Modulator),
+    (168, "arp32step_v28", true, Modulator),
+    (169, "arp32step_v29", true, Modulator),
+    (170, "arp32step_v30", true, Modulator),
+    (171, "arp32step_v31", true, Modulator),
+    (244, "legacyAddIntensity", false, Modulator),
     // Filter & Vowel/Formant targets (`filterQ` stays unipolar for existing IR/engine behavior)
     (31, "filterCutoff", true, FilterCutoff),
     (32, "filterQ", false, FilterResonance),
@@ -220,31 +217,31 @@ targets! {
     (109, "off_x", true, Effect { param: EP::SurroundX, scale: 1.0 }),
     (110, "off_y", true, Effect { param: EP::SurroundY, scale: 1.0 }),
     // Sends & Sidechain inputs
-    (113, "sendLevel0", false, Send { index: 0 }),
-    (114, "sendLevel1", false, Send { index: 1 }),
-    (115, "sendLevel2", false, Send { index: 2 }),
-    (116, "sendLevel3", false, Send { index: 3 }),
-    (117, "sendLevel4", false, Send { index: 4 }),
-    (118, "sendLevel5", false, Send { index: 5 }),
-    (119, "sendLevel6", false, Send { index: 6 }),
-    (120, "sendLevel7", false, Send { index: 7 }),
-    (121, "scLevelB00", false, Sidechain),
-    (122, "scLevelB01", false, Sidechain),
-    (123, "scLevelB02", false, Sidechain),
-    (124, "scLevelB03", false, Sidechain),
-    (125, "scLevelB04", false, Sidechain),
-    (126, "scLevelB05", false, Sidechain),
-    (127, "scLevelB06", false, Sidechain),
-    (128, "scLevelB07", false, Sidechain),
-    (129, "scLevelB08", false, Sidechain),
-    (130, "scLevelB09", false, Sidechain),
-    (131, "scLevelB10", false, Sidechain),
-    (132, "scLevelB11", false, Sidechain),
-    (133, "scLevelB12", false, Sidechain),
-    (134, "scLevelB13", false, Sidechain),
-    (135, "scLevelB14", false, Sidechain),
-    (136, "scLevelB15", false, Sidechain),
-    (137, "scLevelPGM", false, Sidechain),
+    (113, "sendLevel0", false, Send { index: 0, sidechain: false }),
+    (114, "sendLevel1", false, Send { index: 1, sidechain: false }),
+    (115, "sendLevel2", false, Send { index: 2, sidechain: false }),
+    (116, "sendLevel3", false, Send { index: 3, sidechain: false }),
+    (117, "sendLevel4", false, Send { index: 4, sidechain: false }),
+    (118, "sendLevel5", false, Send { index: 5, sidechain: false }),
+    (119, "sendLevel6", false, Send { index: 6, sidechain: false }),
+    (120, "sendLevel7", false, Send { index: 7, sidechain: false }),
+    (121, "scLevelB00", false, Send { index: 0, sidechain: true }),
+    (122, "scLevelB01", false, Send { index: 1, sidechain: true }),
+    (123, "scLevelB02", false, Send { index: 2, sidechain: true }),
+    (124, "scLevelB03", false, Send { index: 3, sidechain: true }),
+    (125, "scLevelB04", false, Send { index: 4, sidechain: true }),
+    (126, "scLevelB05", false, Send { index: 5, sidechain: true }),
+    (127, "scLevelB06", false, Send { index: 6, sidechain: true }),
+    (128, "scLevelB07", false, Send { index: 7, sidechain: true }),
+    (129, "scLevelB08", false, Send { index: 8, sidechain: true }),
+    (130, "scLevelB09", false, Send { index: 9, sidechain: true }),
+    (131, "scLevelB10", false, Send { index: 10, sidechain: true }),
+    (132, "scLevelB11", false, Send { index: 11, sidechain: true }),
+    (133, "scLevelB12", false, Send { index: 12, sidechain: true }),
+    (134, "scLevelB13", false, Send { index: 13, sidechain: true }),
+    (135, "scLevelB14", false, Send { index: 14, sidechain: true }),
+    (136, "scLevelB15", false, Send { index: 15, sidechain: true }),
+    (137, "scLevelPGM", false, Send { index: 255, sidechain: true }),
 }
 
 /// Looks up a Kontakt modulation target descriptor by its parameter name.
@@ -315,25 +312,182 @@ pub(crate) fn slot_route(
             .span(1.0)
             .law(ir::RouteLaw::Unipolar),
         ),
+        TargetKind::Send {
+            index,
+            sidechain: true,
+        } => Some(
+            ir::ModRoute::new(
+                source,
+                ir::ParamAddr::SidechainLevel {
+                    bus: (index < 16).then_some(index),
+                },
+                intensity,
+            )
+            .law(ir::RouteLaw::Unipolar),
+        ),
         TargetKind::Voice
         | TargetKind::Wavetable
         | TargetKind::Modulator
-        | TargetKind::Send { .. }
-        | TargetKind::Sidechain
-        | TargetKind::NeedsIr(_) => None,
+        | TargetKind::Send {
+            sidechain: false, ..
+        } => None,
     }
 }
 
-/// Routes a slotless target covered by `modulation::TARGETS` (such as `sendLevel0..7`).
+/// Maps source-mode modulation parameter names to [`ir::SourceParam`].
+pub(crate) fn source_param(param: &str) -> Option<ir::SourceParam> {
+    Some(match param {
+        "formantShift" => ir::SourceParam::FormantShift,
+        "overlap" => ir::SourceParam::Overlap,
+        "grainSize" => ir::SourceParam::GrainSize,
+        "grainSpeed" => ir::SourceParam::GrainSpeed,
+        "playDirection" => ir::SourceParam::PlayDirection,
+        _ => return None,
+    })
+}
+
+/// Parses `arp32step_v1..32` into 0-based step index `0..32`.
+pub(crate) fn step_mod_step(param: &str) -> Option<u8> {
+    let n: u8 = param.strip_prefix("arp32step_v")?.parse().ok()?;
+    (1..=32).contains(&n).then_some(n - 1)
+}
+
+/// Parses `fm7_level1..8`, `fm7_time1..8`, `fm7_slope1..8` into a Flex stage [`ir::ParamAddr`].
+pub(crate) fn flex_stage_addr(param: &str, envelope: u8) -> Option<ir::ParamAddr> {
+    if let Some(rest) = param.strip_prefix("fm7_level") {
+        let n: u8 = rest.parse().ok()?;
+        return (1..=8)
+            .contains(&n)
+            .then_some(ir::ParamAddr::FlexStageLevel {
+                envelope,
+                stage: n - 1,
+            });
+    }
+    if let Some(rest) = param.strip_prefix("fm7_time") {
+        let n: u8 = rest.parse().ok()?;
+        return (1..=8)
+            .contains(&n)
+            .then_some(ir::ParamAddr::FlexStageTime {
+                envelope,
+                stage: n - 1,
+            });
+    }
+    if let Some(rest) = param.strip_prefix("fm7_slope") {
+        let n: u8 = rest.parse().ok()?;
+        return (1..=8)
+            .contains(&n)
+            .then_some(ir::ParamAddr::FlexStageSlope {
+                envelope,
+                stage: n - 1,
+            });
+    }
+    None
+}
+
+/// Parses `dbd_decay1`, `dbd_decay2`, `dbd_break` into a DBD [`ir::EnvStage`].
+pub(crate) fn dbd_stage(param: &str) -> Option<ir::EnvStage> {
+    Some(match param {
+        "dbd_decay1" => ir::EnvStage::Decay1,
+        "dbd_decay2" => ir::EnvStage::Decay2,
+        "dbd_break" => ir::EnvStage::Break,
+        _ => return None,
+    })
+}
+
+/// Routes a slotless target covered by `modulation::TARGETS` (sends, sidechain,
+/// source-mode params, and direct modulator targets).
 pub(crate) fn bus_route(source: ir::Source, param: &str, intensity: f32) -> Option<ir::ModRoute> {
     if matches!(source, ir::Source::HeldTime { .. }) {
         return None;
     }
+    if let Some(sp) = source_param(param) {
+        let law = if sp == ir::SourceParam::PlayDirection {
+            ir::RouteLaw::Unipolar
+        } else {
+            ir::RouteLaw::Linear
+        };
+        return Some(ir::ModRoute::new(source, ir::ParamAddr::SourceParam(sp), intensity).law(law));
+    }
+    if let Some(step) = step_mod_step(param) {
+        return Some(ir::ModRoute::new(
+            source,
+            ir::ParamAddr::StepModStepAmp { shaper: None, step },
+            intensity,
+        ));
+    }
     match describe(param)?.kind {
-        TargetKind::Send { index } => Some(
+        TargetKind::Send {
+            index,
+            sidechain: false,
+        } => Some(
             ir::ModRoute::new(source, ir::ParamAddr::BusSend { send: index }, intensity)
                 .law(ir::RouteLaw::Unipolar),
         ),
+        TargetKind::Send {
+            index,
+            sidechain: true,
+        } => Some(
+            ir::ModRoute::new(
+                source,
+                ir::ParamAddr::SidechainLevel {
+                    bus: (index < 16).then_some(index),
+                },
+                intensity,
+            )
+            .law(ir::RouteLaw::Unipolar),
+        ),
+        _ => None,
+    }
+}
+
+/// Resolves any Kontakt 8.13 modulation target name (`modulation-targets.tsv`)
+/// into a concrete [`ir::ModRoute`] for `source`, optional target `slot` (insert
+/// or modulator index `0..`), and `intensity`.
+#[must_use]
+pub fn target_route(
+    source: ir::Source,
+    param: &str,
+    slot: Option<u8>,
+    intensity: f32,
+) -> Option<ir::ModRoute> {
+    if let Some(ins) = slot
+        && let Some(r) = slot_route(source, ins, param, intensity)
+    {
+        return Some(r);
+    }
+    if let Some(r) = bus_route(source, param, intensity) {
+        return Some(r);
+    }
+    let idx = slot.unwrap_or(0);
+    if let Some(addr) = flex_stage_addr(param, idx) {
+        return Some(ir::ModRoute::new(source, addr, intensity));
+    }
+    if let Some(stage) = dbd_stage(param) {
+        return Some(ir::ModRoute::new(
+            source,
+            ir::ParamAddr::EnvelopeStage {
+                envelope: Some(idx),
+                stage,
+            },
+            intensity,
+        ));
+    }
+    match param {
+        "pulseWidth" => Some(ir::ModRoute::new(
+            source,
+            ir::ParamAddr::LfoParam {
+                lfo: idx,
+                param: ir::LfoParam::PulseWidth,
+            },
+            intensity,
+        )),
+        "legacyAddIntensity" => Some(ir::ModRoute::new(
+            source,
+            ir::ParamAddr::LegacyAddIntensity {
+                of: ir::Source::Lfo(idx),
+            },
+            intensity,
+        )),
         _ => None,
     }
 }

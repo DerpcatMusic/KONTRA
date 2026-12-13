@@ -31,6 +31,7 @@ fn osc_zone(id: u32, slot: u16) -> ir::Zone {
         end: 0,
         start_mod: 0,
         loops: Vec::new(),
+        one_shot: false,
         reverse: false,
         mix: Vec::new(),
         slot,

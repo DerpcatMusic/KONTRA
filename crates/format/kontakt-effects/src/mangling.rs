@@ -4,7 +4,7 @@
 
 use kontra_ir as ir;
 
-use crate::module::{MixMode, ids};
+use crate::module::{MixMode, ids, unit};
 
 /// Returns all 5 mangling [`ir::SlotType`] entries for live KSP `$ENGINE_PAR_EFFECT_TYPE`.
 #[must_use]
@@ -63,9 +63,9 @@ pub mod beat_masher {
         let idx = usize::try_from(p.length.clamp(0, 8)).unwrap_or(4);
         ir::BeatMasher {
             length_beats: LENGTH_BEATS.get(idx).copied().unwrap_or(1.0),
-            rotate: p.rotate.clamp(0.0, 1.0),
-            gate: (p.gate.clamp(0.0, 1.0) - 0.5) * 2.0,
-            mix: p.mix.clamp(0.0, 1.0),
+            rotate: unit(p.rotate),
+            gate: (unit(p.gate) - 0.5) * 2.0,
+            mix: unit(p.mix),
             reverse: p.reverse,
             wrap: p.wrap,
             mash: p.mash,
@@ -104,7 +104,7 @@ pub mod gater {
 
     #[must_use]
     pub fn ir_effect(p: Gater) -> ir::Gater {
-        let x = p.rate.clamp(0.0, 1.0);
+        let x = unit(p.rate);
         let rate = if p.rate_sync {
             let idx =
                 ((x * (SYNC_BEATS.len() - 1) as f32).round() as usize).min(SYNC_BEATS.len() - 1);
@@ -114,9 +114,9 @@ pub mod gater {
         };
         ir::Gater {
             rate,
-            shape: p.shape.clamp(0.0, 1.0),
-            noise: p.noise.clamp(0.0, 1.0),
-            mix: p.mix.clamp(0.0, 1.0),
+            shape: unit(p.shape),
+            noise: unit(p.noise),
+            mix: unit(p.mix),
             stutter: p.stutter,
             mute_input: p.mute_input,
             active: p.gate,
@@ -156,10 +156,10 @@ pub mod beat_slicer {
             bars: if p.twobars { 2 } else { 1 },
             pattern: u8::try_from(p.pattern.clamp(0, 4)).unwrap_or(0),
             style: u8::try_from(p.style.clamp(0, 4)).unwrap_or(0),
-            buzz: p.buzz.clamp(0.0, 1.0),
+            buzz: unit(p.buzz),
             gate: p.gate,
             slice: p.slice,
-            mix: p.mix.clamp(0.0, 1.0),
+            mix: unit(p.mix),
         }
     }
 }
@@ -193,10 +193,10 @@ pub mod reverse_grain {
     #[must_use]
     pub fn ir_effect(p: ReverseGrain) -> ir::ReverseGrain {
         ir::ReverseGrain {
-            speed: p.speed.clamp(0.0, 1.0),
-            grain_ms: 20.0 * 20.0f32.powf(p.grain.clamp(0.0, 1.0)),
-            pitch_ratio: (2.0 * p.pitch.clamp(0.0, 1.0) - 1.0).exp2(),
-            mix: p.mix.clamp(0.0, 1.0),
+            speed: unit(p.speed),
+            grain_ms: 20.0 * 20.0f32.powf(unit(p.grain)),
+            pitch_ratio: (2.0 * unit(p.pitch) - 1.0).exp2(),
+            mix: unit(p.mix),
             forward: p.forward,
             invert_grains: p.invert_grains,
             reverse: p.reverse,
@@ -233,10 +233,10 @@ pub mod transpose_stretch {
     #[must_use]
     pub fn ir_effect(p: TransposeStretch) -> ir::TransposeStretch {
         ir::TransposeStretch {
-            semitones: kontra_law::FormulaId::TransStretchKey.eval(p.key.clamp(0.0, 1.0)),
-            amount: p.amount.clamp(0.0, 1.0),
-            grain_ms: 20.0 + 180.0 * p.size.clamp(0.0, 1.0),
-            mix: p.mix.clamp(0.0, 1.0),
+            semitones: kontra_law::FormulaId::TransStretchKey.eval(unit(p.key)),
+            amount: unit(p.amount),
+            grain_ms: 20.0 + 180.0 * unit(p.size),
+            mix: unit(p.mix),
             stretch: p.stretch,
             grain_mode: p.grain,
             bars: if p.twobars { 2 } else { 1 },

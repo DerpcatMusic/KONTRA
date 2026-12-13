@@ -12,6 +12,20 @@ pub enum HitShape {
     Alpha { threshold: u8 },
 }
 
+/// How an image scales within its drawn bounding rectangle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImageFit {
+    /// Stretch non-uniformly to fill the target rectangle.
+    #[default]
+    Fill,
+    /// Scale uniformly to fit inside the target rectangle, preserving aspect ratio.
+    Contain,
+    /// Scale uniformly to cover the target rectangle, preserving aspect ratio.
+    Cover,
+    /// Draw at intrinsic pixel size without scaling.
+    Intrinsic,
+}
+
 /// A bitmap a widget is drawn with, and what it is for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImageUse {
@@ -416,6 +430,10 @@ pub enum Binding {
     Rebuild {
         option: String,
         value: String,
+    },
+    /// Emits a MIDI 1.0 Control Change message (`0..=127`) when moved.
+    Cc {
+        cc: u8,
     },
 }
 

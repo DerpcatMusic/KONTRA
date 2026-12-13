@@ -8,7 +8,7 @@
 //!   from early impulse response (`blend = 0.0`) to algorithmic tail (`blend = 1.0`).
 
 use crate::fdn::{MAX_PREDELAY_MS, MAX_SIZE};
-use crate::{Combs, Convolver, Fdn, Hadamard, Network, Plate, Settings};
+use crate::{Combs, Convolver, Fdn, Hadamard, Network, Plate, RaumSettings, Settings};
 use kontra_dsp_core::{DelayLine, flush_f32};
 
 /// Mutually prime stereo allpass delay times (ms) at `size = 1.0`.
@@ -154,6 +154,17 @@ impl Space {
         network => Network(law: &kontra_law::ReverbNetwork, s: Settings, rate: u32),
         plate => Plate(s: Settings, rate: u32),
         diffuser => Diffuser(s: Settings, rate: u32),
+    }
+
+    #[must_use]
+    pub fn raum(s: Settings, cfg: RaumSettings, rate: u32) -> Self {
+        Self::Fdn(Box::new(Fdn::new_raum(s, cfg, rate)))
+    }
+
+    pub fn set_raum(&mut self, s: Settings, cfg: RaumSettings) {
+        if let Self::Fdn(u) = self {
+            u.set_raum(s, cfg);
+        }
     }
 
     #[must_use]

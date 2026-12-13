@@ -54,6 +54,11 @@ fn rate(speed: f32, unit: f32) -> ir::Rate {
     }
 }
 
+/// Resolves a live module's `(speed, unit_code)` into beats or Hz.
+fn synced_mod_unit(unit_code: f32) -> f32 {
+    crate::module::sync_beats(unit_code.round() as i32).unwrap_or(-1.0)
+}
+
 /// The corner of a one-pole `y += (x − y)·c` at 48 kHz.
 fn corner(c: f32) -> f32 {
     if c >= 1.0 {
@@ -135,13 +140,9 @@ pub static DELAY: crate::module::Module = crate::module::Module {
         let &[time_x, feedback, pan, damping, unit_code] = p else {
             return None;
         };
-        let beats = crate::module::sync_beats(unit_code.round() as i32);
-        let (time, unit) = if let Some(b) = beats {
-            // Synced: time_x selects 1..=16 note counts (or 1 when near 0).
-            let count = (1.0 + 15.0 * time_x.clamp(0.0, 1.0)).round().max(1.0);
-            (count, b)
-        } else {
-            (delay_ms_from_unit(time_x), -1.0)
+        let (time, unit) = match crate::module::sync_beats(unit_code.round() as i32) {
+            Some(b) => ((1.0 + 15.0 * time_x.clamp(0.0, 1.0)).round().max(1.0), b),
+            None => (delay_ms_from_unit(time_x), -1.0),
         };
         Some(ir::EffectKind::Delay(delay(
             time, feedback, pan, damping, unit,
@@ -151,19 +152,27 @@ pub static DELAY: crate::module::Module = crate::module::Module {
 
 /// Knob model for a saved legacy Delay (`0x10`) record.
 #[must_use]
-pub fn delay_model(saved: [f32; 5]) -> ir::KnobModel {
-    let [time, feedback, pan, damping, unit] = saved;
+pub fn delay_model([time, feedback, pan, damping, unit]: [f32; 5]) -> ir::KnobModel {
     let (time_x, unit_code) = if unit > SYNC {
-        let code = crate::module::sync_unit(unit) as f32;
-        let x = ((time.max(1.0) - 1.0) / 15.0).clamp(0.0, 1.0);
-        (x, code)
+        (
+            ((time.max(1.0) - 1.0) / 15.0).clamp(0.0, 1.0),
+            crate::module::sync_unit(unit) as f32,
+        )
     } else {
         (delay_unit_from_ms(time), 0.0)
     };
     DELAY.knob_model(&[time_x, feedback, pan, damping, unit_code])
 }
 
-/// The legacy Chorus (`$EFFECT_TYPE_CHORUS`): depth, speed, phase and unit.
+fn saved_unit_code(unit: f32) -> f32 {
+    if unit > SYNC {
+        crate::module::sync_unit(unit) as f32
+    } else {
+        0.0
+    }
+}
+
+/// The legacy Chorus (`$EFFECT_TYPE_CHORUS`): depth, speed, phase and sync unit.
 pub static CHORUS: crate::module::Module = crate::module::Module {
     id: crate::module::ids::LEGACY_CHORUS,
     module_id: 0x11,
@@ -173,12 +182,23 @@ pub static CHORUS: crate::module::Module = crate::module::Module {
     mix: crate::module::MixMode::WetDry,
     knobs: crate::module::KNOBS.split_at(4).0,
     build: |p| {
-        let [depth, speed, phase, unit] = p.try_into().ok()?;
-        Some(ir::EffectKind::Delay(chorus(depth, speed, phase, unit)))
+        let [depth, speed, phase, u] = p.try_into().ok()?;
+        Some(ir::EffectKind::Delay(chorus(
+            depth,
+            speed,
+            phase,
+            synced_mod_unit(u),
+        )))
     },
 };
 
-/// The legacy Flanger (`$EFFECT_TYPE_FLANGER`): depth, feedback, speed, phase, colour and unit.
+/// Knob model for a saved legacy Chorus (`0x11`) record.
+#[must_use]
+pub fn chorus_model([depth, speed, phase, unit]: [f32; 4]) -> ir::KnobModel {
+    CHORUS.knob_model(&[depth, speed, phase, saved_unit_code(unit)])
+}
+
+/// The legacy Flanger (`$EFFECT_TYPE_FLANGER`): depth, feedback, speed, phase, colour and sync unit.
 pub static FLANGER: crate::module::Module = crate::module::Module {
     id: crate::module::ids::LEGACY_FLANGER,
     module_id: 0x12,
@@ -188,26 +208,71 @@ pub static FLANGER: crate::module::Module = crate::module::Module {
     mix: crate::module::MixMode::WetDry,
     knobs: crate::module::KNOBS.split_at(6).0,
     build: |p| {
-        let [depth, feedback, speed, phase, colour, unit] = p.try_into().ok()?;
+        let [depth, fb, speed, phase, colour, u] = p.try_into().ok()?;
         Some(ir::EffectKind::Delay(flanger(
-            depth, feedback, speed, phase, colour, unit,
+            depth,
+            fb,
+            speed,
+            phase,
+            colour,
+            synced_mod_unit(u),
         )))
     },
 };
 
-/// The KSP names of [`CHORUS`]'s and [`FLANGER`]'s knobs.
-pub fn rows() -> [(&'static str, ir::KnobTarget, ir::Law); 8] {
+/// Knob model for a saved legacy Flanger (`0x12`) record.
+#[must_use]
+pub fn flanger_model([depth, fb, speed, phase, colour, unit]: [f32; 6]) -> ir::KnobModel {
+    FLANGER.knob_model(&[depth, fb, speed, phase, colour, saved_unit_code(unit)])
+}
+
+/// The legacy Phaser (`$EFFECT_TYPE_PHASER`): depth, feedback, speed, phase and sync unit.
+pub static PHASER: crate::module::Module = crate::module::Module {
+    id: crate::module::ids::LEGACY_PHASER,
+    module_id: 0x14,
+    versions: (0x50, 0x51),
+    name: "Phaser (legacy)",
+    script_type: 14,
+    mix: crate::module::MixMode::WetDry,
+    knobs: crate::module::KNOBS.split_at(5).0,
+    build: |p| {
+        let [depth, fb, speed, phase, u] = p.try_into().ok()?;
+        Some(ir::EffectKind::Phaser(phaser(
+            depth,
+            fb,
+            speed,
+            phase,
+            synced_mod_unit(u),
+        )))
+    },
+};
+
+/// Knob model for a saved legacy Phaser (`0x14`) record.
+#[must_use]
+pub fn phaser_model([depth, fb, speed, phase, unit]: [f32; 5]) -> ir::KnobModel {
+    PHASER.knob_model(&[depth, fb, speed, phase, saved_unit_code(unit)])
+}
+
+/// The KSP names of [`CHORUS`]'s, [`FLANGER`]'s and [`PHASER`]'s knobs (including sync units).
+pub fn rows() -> [(&'static str, ir::KnobTarget, ir::Law); 15] {
     const HZ: ir::Law = ir::Law::Exp { lo: 0.05, hi: 8.0 };
     crate::knob_rows!(
         "";
         0 => CH_DEPTH: unit,
         1 => CH_SPEED: HZ,
         2 => CH_PHASE: unit,
+        3 => CH_SPEED_UNIT: raw,
         0 => FL_DEPTH: unit,
         1 => FL_FEEDBACK: unit,
         2 => FL_SPEED: HZ,
         3 => FL_PHASE: unit,
         4 => FL_COLOR: (ir::Law::Linear { lo: 0.0, hi: 5.0 }),
+        5 => FL_SPEED_UNIT: raw,
+        0 => PH_DEPTH: unit,
+        1 => PH_FEEDBACK: unit,
+        2 => PH_SPEED: HZ,
+        3 => PH_PHASE: unit,
+        4 => PH_SPEED_UNIT: raw,
     )
 }
 

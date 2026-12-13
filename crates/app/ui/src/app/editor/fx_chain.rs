@@ -11,8 +11,6 @@ use super::{drag_tx_id, studio_knob};
 use crate::kit::{button, edges, latch, section, select, tab};
 use crate::theme::{HAIR, NOTCH, SPACE, TIGHT, hairline, raised, secondary, surface, well};
 
-const MAX_VISIBLE_SLOTS: usize = 8;
-
 /// Converts an [`EditorRack`] to its [`EditScope`] for `EditOp` emission.
 pub(super) fn rack_scope(part: u8, rack: EditorRack) -> EditScope {
     match rack {
@@ -39,15 +37,16 @@ pub(super) fn rack_module(
     let part_u8 = u8::try_from(part).unwrap_or(0);
     let scope = rack_scope(part_u8, rack);
 
-    let rack_slots: Vec<&EditorEffectSlot> = snap
-        .effects
-        .iter()
-        .filter(|e| e.rack == rack)
-        .take(MAX_VISIBLE_SLOTS)
-        .collect();
+    let rack_slots: Vec<&EditorEffectSlot> =
+        snap.effects.iter().filter(|e| e.rack == rack).collect();
 
-    let slot_count = rack_slots.len().clamp(1, MAX_VISIBLE_SLOTS);
-    let shown_slots = (slot_count + 1).min(MAX_VISIBLE_SLOTS);
+    let highest_slot = rack_slots
+        .iter()
+        .map(|e| usize::from(e.slot) + 1)
+        .max()
+        .unwrap_or(1)
+        .max(rack_slots.len());
+    let shown_slots = (highest_slot + 1).min(usize::from(u8::MAX));
     if usize::from(*active_slot) >= shown_slots {
         *active_slot = 0;
     }
@@ -169,9 +168,10 @@ pub(super) fn rack_module(
 
     let strip = row(slot_tabs)
         .gap(TIGHT)
-        .wrap()
         .pad(edges(NOTCH, 0., NOTCH, 0.))
-        .w(Len::Pct(100.));
+        .w(Len::Pct(100.))
+        .scroll_x()
+        .id(format!("{id_prefix}-slots-scroll"));
 
     // Live DSP parameter knobs for the selected slot
     let body_el = match current.filter(|e| !e.empty) {
@@ -251,7 +251,7 @@ pub(super) fn shared_scope_bar(
         }
         tabs.push(r.el);
     }
-    for b in snap.buses.iter().take(8) {
+    for b in &snap.buses {
         let rack = EditorRack::Bus(b.index);
         let label = if b.index == 0 && b.name.eq_ignore_ascii_case("Main") {
             "Main Bus"
@@ -269,7 +269,11 @@ pub(super) fn shared_scope_bar(
         }
         tabs.push(r.el);
     }
-    row(tabs).gap(TIGHT).wrap().w(Len::Pct(100.))
+    row(tabs)
+        .gap(TIGHT)
+        .w(Len::Pct(100.))
+        .scroll_x()
+        .id(format!("{id_prefix}-buses-scroll"))
 }
 
 /// Full `FX & Buses` console pillar: Instrument Master + Bus Mix & Sends +

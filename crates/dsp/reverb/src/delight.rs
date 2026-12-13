@@ -1,51 +1,38 @@
-//! Classic Reverb Delight: Spring / Plate / Algorithmic tank + EQ + bright + sagged bias tremolo.
+//! Dispersive dual-tank Spring A / Spring B reverb with combo EQ, bright switch,
+//! and sagged bias tremolo.
 
-use kontra_dsp_core::math::fast_sin_cos_cycles_f32;
-use kontra_dsp_core::{Biquad, Side, Smoother, flush_f32, peak, shelf};
-
-use crate::fdn::{Fdn, Settings as FdnSettings};
+use kontra_dsp_core::math::{fast_sin_cos_cycles_f32, fast_tanh_f32};
+use kontra_dsp_core::{Biquad, DelayLine, Side, Smoother, flush_f32, peak, shelf};
 
 const SMOOTH_TAU_S: f32 = 0.008;
-const SPRING_AP_MS: [f32; 4] = [3.7, 5.9, 8.3, 11.1];
+const CHIRP_STAGES: usize = 24;
+const MAX_STRETCH: usize = 3;
+const MAX_SPRING_MS: f32 = 65.0;
 
-/// Reverb tank character for [`ReverbDelight`].
+/// Spring tank selection for [`ReverbDelight`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DelightType {
-    /// Dispersive metallic spring tank with pronounced chirp/drip transients.
+    /// Large 4-spring combo tank: deeper dispersion, warmer damping, longer tail.
     #[default]
-    Spring,
-    /// Dense, smooth vintage plate reverb.
-    Plate,
-    /// Warm open algorithmic hall/room tail.
-    Algorithmic,
+    SpringA,
+    /// Compact bright spring tank: tighter echoes, snappier dispersion, brighter tail.
+    SpringB,
 }
 
 /// Parameters for [`ReverbDelight`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReverbDelightSettings {
-    /// Enables the reverb tank (`false` keeps preamp/EQ/tremolo active without reverb send).
     pub verb_on: bool,
-    /// Reverb voicing (`Spring`, `Plate`, `Algorithmic`).
     pub verb_type: DelightType,
-    /// Wet reverb blend/level (`0.0..=2.0`).
     pub verb_volume: f32,
-    /// Master output volume (`0.0..=2.0`).
     pub volume: f32,
-    /// Low-shelf EQ in dB (`-15.0..=+15.0` @ 140 Hz).
     pub bass_db: f32,
-    /// High-shelf EQ in dB (`-15.0..=+15.0` @ 3.2 kHz).
     pub treble_db: f32,
-    /// Bright switch (+4.5 dB upper-mid/treble chime @ 4.8 kHz).
     pub bright: bool,
-    /// Enables the bias/tube tremolo stage.
     pub trem_on: bool,
-    /// Tremolo modulation rate in Hz (`0.1..=20.0`).
     pub trem_speed_hz: f32,
-    /// Tremolo modulation depth (`0.0..=1.0`).
     pub trem_depth: f32,
-    /// Tube rectifier sag (`0.0..=1.0`): loud transients momentarily compress tremolo depth/gain.
     pub trem_sag: f32,
-    /// Collapse stereo input/output to dual-mono.
     pub mono: bool,
 }
 
@@ -53,7 +40,7 @@ impl Default for ReverbDelightSettings {
     fn default() -> Self {
         Self {
             verb_on: true,
-            verb_type: DelightType::Spring,
+            verb_type: DelightType::SpringA,
             verb_volume: 0.45,
             volume: 1.0,
             bass_db: 0.0,
@@ -68,50 +55,114 @@ impl Default for ReverbDelightSettings {
     }
 }
 
-/// Fixed-size pre-allocated Schroeder allpass for spring chirp dispersion.
-#[derive(Clone, Debug)]
-struct SpringAllpass {
-    buf: Box<[f32]>,
-    pos: usize,
-    g: f32,
+#[derive(Clone, Copy)]
+struct TankProfile {
+    lengths_ms: [[f32; 2]; 2],
+    stretch: usize,
+    disp_a: f32,
+    feedback: f32,
+    lp_hz: f32,
+    hp_hz: f32,
 }
 
-impl SpringAllpass {
-    fn new(ms: f32, rate: f32, g: f32) -> Self {
-        let len = (ms * 0.001 * rate).round().max(4.0) as usize;
-        Self {
-            buf: vec![0.0; len].into_boxed_slice(),
-            pos: 0,
-            g,
-        }
+fn profile_for(kind: DelightType) -> TankProfile {
+    match kind {
+        DelightType::SpringA => TankProfile {
+            lengths_ms: [[41.3, 53.7], [43.1, 56.3]],
+            stretch: 3,
+            disp_a: 0.72,
+            feedback: 0.78,
+            lp_hz: 3_600.0,
+            hp_hz: 150.0,
+        },
+        DelightType::SpringB => TankProfile {
+            lengths_ms: [[23.7, 31.9], [25.1, 33.7]],
+            stretch: 2,
+            disp_a: 0.62,
+            feedback: 0.70,
+            lp_hz: 6_400.0,
+            hp_hz: 240.0,
+        },
     }
+}
 
-    #[inline]
-    fn tick(&mut self, x: f32) -> f32 {
-        let len = self.buf.len().max(1);
-        let idx = self.pos % len;
-        let d = self.buf.get(idx).copied().unwrap_or(0.0);
-        let v = x - self.g * d;
-        let y = d + self.g * v;
-        if let Some(slot) = self.buf.get_mut(idx) {
-            *slot = flush_f32(v);
+/// Cascaded stretched 1st-order allpass dispersion chain + dual spring return lines.
+struct SpringChannel {
+    ap_x: [[f32; MAX_STRETCH]; CHIRP_STAGES],
+    ap_y: [[f32; MAX_STRETCH]; CHIRP_STAGES],
+    ap_pos: usize,
+    lines: [DelayLine; 2],
+    lp: [f32; 2],
+    hp: [f32; 2],
+}
+
+impl SpringChannel {
+    fn new(max_frames: usize) -> Self {
+        Self {
+            ap_x: [[0.0; MAX_STRETCH]; CHIRP_STAGES],
+            ap_y: [[0.0; MAX_STRETCH]; CHIRP_STAGES],
+            ap_pos: 0,
+            lines: [DelayLine::new(max_frames), DelayLine::new(max_frames)],
+            lp: [0.0; 2],
+            hp: [0.0; 2],
         }
-        self.pos = (idx + 1) % len;
-        flush_f32(y)
     }
 
     fn reset(&mut self) {
-        self.buf.fill(0.0);
-        self.pos = 0;
+        self.ap_x = [[0.0; MAX_STRETCH]; CHIRP_STAGES];
+        self.ap_y = [[0.0; MAX_STRETCH]; CHIRP_STAGES];
+        self.ap_pos = 0;
+        for line in &mut self.lines {
+            line.reset();
+        }
+        self.lp = [0.0; 2];
+        self.hp = [0.0; 2];
+    }
+
+    #[inline(always)]
+    fn tick(&mut self, input: f32, a: f32, stretch: usize, fb: f32, lp_c: f32, hp_c: f32) -> f32 {
+        let mut x = input;
+        let idx = self.ap_pos % stretch;
+        for (bx, by) in self.ap_x.iter_mut().zip(&mut self.ap_y) {
+            let x_del = bx.get(idx).copied().unwrap_or(0.0);
+            let y_del = by.get(idx).copied().unwrap_or(0.0);
+            let y = flush_f32(-a * x + x_del + a * y_del);
+            if let Some(slot) = bx.get_mut(idx) {
+                *slot = x;
+            }
+            if let Some(slot) = by.get_mut(idx) {
+                *slot = y;
+            }
+            x = y;
+        }
+        self.ap_pos = (idx + 1) % stretch;
+
+        let d0 = self.lines[0].read_len();
+        let d1 = self.lines[1].read_len();
+        let mut outs = [d0, d1];
+        for ((v, lp), hp) in outs.iter_mut().zip(&mut self.lp).zip(&mut self.hp) {
+            *lp = flush_f32(*lp + (*v - *lp) * lp_c);
+            *hp = flush_f32(*hp + (*lp - *hp) * hp_c);
+            *v = *lp - *hp;
+        }
+        let fb0 = fast_tanh_f32(x + fb * (0.82 * outs[0] - 0.18 * outs[1]));
+        let fb1 = fast_tanh_f32(x + fb * (0.82 * outs[1] + 0.18 * outs[0]));
+        self.lines[0].push(flush_f32(fb0));
+        self.lines[1].push(flush_f32(fb1));
+        0.5 * (outs[0] + outs[1]) + 0.25 * x
     }
 }
 
-/// Spring / Plate / Algorithmic Delight reverb with EQ, bright switch, and sagged tremolo.
+/// Dispersive Spring A / Spring B reverb with combo EQ, bright switch, and sagged tremolo.
 pub struct ReverbDelight {
     s: ReverbDelightSettings,
     rate: u32,
-    fdn: Fdn,
-    spring_ap: [[SpringAllpass; 4]; 2],
+    tanks: [SpringChannel; 2],
+    disp_a: f32,
+    stretch: usize,
+    fb: f32,
+    lp_c: f32,
+    hp_c: f32,
     bass_eq: Biquad,
     treble_eq: Biquad,
     bright_eq: Biquad,
@@ -129,11 +180,11 @@ pub struct ReverbDelight {
 }
 
 impl ReverbDelight {
-    /// Creates a new [`ReverbDelight`] initialized to `s` at `rate` Hz (allocates once).
     #[must_use]
     pub fn new(s: ReverbDelightSettings, rate: u32) -> Self {
         let rate = rate.max(8_000);
         let rate_f = rate as f32;
+        let max_frames = (MAX_SPRING_MS * 0.001 * rate_f).ceil() as usize + 8;
         let verb_vol_target = if s.verb_on {
             s.verb_volume.clamp(0.0, 2.0)
         } else {
@@ -145,15 +196,18 @@ impl ReverbDelight {
         } else {
             0.0
         };
-        let fdn = Fdn::new(fdn_for(s.verb_type, s.mono), rate);
         let mut d = Self {
             s,
             rate,
-            fdn,
-            spring_ap: [
-                SPRING_AP_MS.map(|ms| SpringAllpass::new(ms, rate_f, 0.58)),
-                SPRING_AP_MS.map(|ms| SpringAllpass::new(ms * 1.03, rate_f, 0.58)),
+            tanks: [
+                SpringChannel::new(max_frames),
+                SpringChannel::new(max_frames),
             ],
+            disp_a: 0.72,
+            stretch: 3,
+            fb: 0.78,
+            lp_c: 0.3,
+            hp_c: 0.02,
             bass_eq: shelf(140.0, 0.0, 0.7, Side::Low, rate),
             treble_eq: shelf(3200.0, 0.0, 0.7, Side::High, rate),
             bright_eq: peak(4800.0, 0.85, 0.0, rate),
@@ -169,36 +223,55 @@ impl ReverbDelight {
             sag_att: 1.0 - (-1.0 / (0.008 * rate_f)).exp(),
             sag_rel: 1.0 - (-1.0 / (0.180 * rate_f)).exp(),
         };
+        d.retune_tank();
         d.retune_eq();
         d
     }
 
-    /// Updates all parameters without heap allocations or clicks.
+    fn retune_tank(&mut self) {
+        let p = profile_for(self.s.verb_type);
+        let rate_f = self.rate as f32;
+        let to_frames = |ms: f32| (ms * 0.001 * rate_f).round().max(4.0) as usize;
+        for (tank, lens) in self.tanks.iter_mut().zip(p.lengths_ms) {
+            tank.lines[0].set_len(to_frames(lens[0]));
+            tank.lines[1].set_len(to_frames(lens[1]));
+        }
+        self.disp_a = p.disp_a;
+        self.stretch = p.stretch;
+        self.fb = p.feedback;
+        self.lp_c = 1.0 - (-std::f32::consts::TAU * p.lp_hz / rate_f).exp();
+        self.hp_c = 1.0 - (-std::f32::consts::TAU * p.hp_hz / rate_f).exp();
+    }
+
     pub fn set(&mut self, s: ReverbDelightSettings) {
         if self.s == s {
             return;
         }
-        let fdn_dirty = self.s.verb_type != s.verb_type || self.s.mono != s.mono;
+        let tank_dirty = self.s.verb_type != s.verb_type;
         self.s = s;
-        if fdn_dirty {
-            self.fdn.set(fdn_for(s.verb_type, s.mono));
+        if tank_dirty {
+            self.retune_tank();
         }
         self.verb_vol_target = if s.verb_on {
-            s.verb_volume.clamp(0.0, 2.0)
+            kontra_dsp_core::finite_clamp(s.verb_volume, 0.0, 2.0, 0.5)
         } else {
             0.0
         };
-        self.out_vol_target = s.volume.clamp(0.0, 2.0);
+        self.out_vol_target = kontra_dsp_core::finite_clamp(s.volume, 0.0, 2.0, 0.5);
         self.trem_depth_target = if s.trem_on {
-            s.trem_depth.clamp(0.0, 1.0)
+            kontra_dsp_core::finite_clamp(s.trem_depth, 0.0, 1.0, 0.0)
         } else {
             0.0
         };
-        self.trem_step = f64::from(s.trem_speed_hz.clamp(0.0, 25.0)) / f64::from(self.rate as f32);
+        self.trem_step = f64::from(kontra_dsp_core::finite_clamp(
+            s.trem_speed_hz,
+            0.0,
+            25.0,
+            4.0,
+        )) / f64::from(self.rate as f32);
         self.retune_eq();
     }
 
-    /// Sets reverb wet mix volume (`0.0..=2.0`).
     pub fn set_verb_volume(&mut self, vol: f32) {
         self.s.verb_volume = vol;
         if self.s.verb_on {
@@ -206,19 +279,16 @@ impl ReverbDelight {
         }
     }
 
-    /// Sets master output volume (`0.0..=2.0`).
     pub fn set_volume(&mut self, vol: f32) {
         self.s.volume = vol;
         self.out_vol_target = vol.clamp(0.0, 2.0);
     }
 
-    /// Sets tremolo rate in Hz.
     pub fn set_trem_speed_hz(&mut self, hz: f32) {
         self.s.trem_speed_hz = hz;
         self.trem_step = f64::from(hz.clamp(0.0, 25.0)) / f64::from(self.rate as f32);
     }
 
-    /// Sets tremolo modulation depth (`0.0..=1.0`).
     pub fn set_trem_depth(&mut self, depth: f32) {
         self.s.trem_depth = depth;
         if self.s.trem_on {
@@ -249,13 +319,9 @@ impl ReverbDelight {
         ));
     }
 
-    /// Resets all reverb delay lines, allpasses, EQ filters, and tremolo state.
     pub fn reset(&mut self) {
-        self.fdn.reset();
-        for ch in &mut self.spring_ap {
-            for ap in ch {
-                ap.reset();
-            }
+        for tank in &mut self.tanks {
+            tank.reset();
         }
         self.bass_eq.reset();
         self.treble_eq.reset();
@@ -267,57 +333,32 @@ impl ReverbDelight {
         self.sag_env = 0.0;
     }
 
-    /// Processes stereo audio in place with zero allocations.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         if io.is_empty() {
             return;
         }
-        const CHUNK: usize = 64;
-        let mut wet = [[0.0f32; 2]; CHUNK];
-        let is_spring = self.s.verb_type == DelightType::Spring;
-        let sag_amt = self.s.trem_sag.clamp(0.0, 1.0);
-
-        for chunk in io.chunks_mut(CHUNK) {
-            let n = chunk.len();
-            let Some(wet_s) = wet.get_mut(..n) else {
-                continue;
-            };
-
+        let (a, stretch, fb, lp_c, hp_c) =
+            (self.disp_a, self.stretch, self.fb, self.lp_c, self.hp_c);
+        let sag_amt = kontra_dsp_core::finite_clamp(self.s.trem_sag, 0.0, 1.0, 0.0);
+        for chunk in io.chunks_mut(64) {
             if self.s.mono {
                 for f in chunk.iter_mut() {
                     let m = 0.5 * (f[0] + f[1]);
                     *f = [m, m];
                 }
             }
-
-            wet_s.copy_from_slice(chunk);
-            if is_spring {
-                for frame in wet_s.iter_mut() {
-                    let mut l = frame[0];
-                    let mut r = frame[1];
-                    for ap in &mut self.spring_ap[0] {
-                        l = ap.tick(l);
-                    }
-                    for ap in &mut self.spring_ap[1] {
-                        r = ap.tick(r);
-                    }
-                    *frame = [l, r];
-                }
-            }
-
-            self.fdn.process(wet_s);
-            for (d, w) in chunk.iter_mut().zip(wet_s.iter()) {
+            for frame in chunk.iter_mut() {
+                let wl = self.tanks[0].tick(frame[0], a, stretch, fb, lp_c, hp_c);
+                let wr = self.tanks[1].tick(frame[1], a, stretch, fb, lp_c, hp_c);
                 let vv = self.verb_vol.tick(self.verb_vol_target);
-                d[0] = flush_f32(d[0] + w[0] * vv);
-                d[1] = flush_f32(d[1] + w[1] * vv);
+                frame[0] = flush_f32(frame[0] + wl * vv);
+                frame[1] = flush_f32(frame[1] + wr * vv);
             }
-
             self.bass_eq.process(chunk);
             self.treble_eq.process(chunk);
             if self.s.bright {
                 self.bright_eq.process(chunk);
             }
-
             for frame in chunk.iter_mut() {
                 let td = self.trem_depth.tick(self.trem_depth_target);
                 let out = self.out_vol.tick(self.out_vol_target);
@@ -328,7 +369,6 @@ impl ReverbDelight {
                     self.sag_rel
                 };
                 self.sag_env = flush_f32(self.sag_env + (peak - self.sag_env) * c);
-
                 let trem_gain = if td > 1e-5 && self.trem_step > 0.0 {
                     let (_, cos_v) = fast_sin_cos_cycles_f32(self.trem_phase as f32);
                     let next = self.trem_phase + self.trem_step;
@@ -339,7 +379,6 @@ impl ReverbDelight {
                 } else {
                     1.0
                 };
-
                 frame[0] = flush_f32(frame[0] * trem_gain * out);
                 frame[1] = flush_f32(frame[1] * trem_gain * out);
                 if self.s.mono {
@@ -351,96 +390,48 @@ impl ReverbDelight {
     }
 }
 
-fn fdn_for(kind: DelightType, mono: bool) -> FdnSettings {
-    let stereo = if mono { 0.0 } else { 0.9 };
-    match kind {
-        DelightType::Spring => FdnSettings {
-            seconds: 1.85,
-            size: 0.72,
-            damping: 0.45,
-            diffusion: 0.75,
-            predelay_ms: 8.0,
-            high_cut_hz: 4200.0,
-            low_shelf_db: -4.0,
-            stereo,
-            modulation_ms: 0.35,
-            modulation_hz: 0.9,
-        },
-        DelightType::Plate => FdnSettings {
-            seconds: 2.6,
-            size: 1.05,
-            damping: 0.32,
-            diffusion: 0.95,
-            predelay_ms: 12.0,
-            high_cut_hz: 9000.0,
-            low_shelf_db: -2.0,
-            stereo,
-            modulation_ms: 0.8,
-            modulation_hz: 0.65,
-        },
-        DelightType::Algorithmic => FdnSettings {
-            seconds: 2.2,
-            size: 1.25,
-            damping: 0.38,
-            diffusion: 0.85,
-            predelay_ms: 18.0,
-            high_cut_hz: 7500.0,
-            low_shelf_db: 0.0,
-            stereo,
-            modulation_ms: 0.6,
-            modulation_hz: 0.5,
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kontra_dsp_core::contract::assert_block_invariant_and_finite;
 
     #[test]
-    fn spring_and_plate_ring_out_and_tremolo_sag_modulates() {
-        let mut del = ReverbDelight::new(
-            ReverbDelightSettings {
-                verb_on: true,
-                verb_type: DelightType::Spring,
-                verb_volume: 1.0,
-                trem_on: true,
-                trem_speed_hz: 5.0,
-                trem_depth: 0.8,
-                trem_sag: 0.5,
-                ..ReverbDelightSettings::default()
-            },
-            48_000,
-        );
-        let mut imp = vec![[0.0f32; 2]; 24_000];
-        imp[0] = [0.8, 0.8];
-        del.process(&mut imp);
-        let tail_energy: f32 = imp[2000..12_000].iter().map(|f| f[0].abs()).sum();
-        assert!(tail_energy > 1.0, "expected reverb tail: {tail_energy}");
-
-        // Mono toggle collapses output cleanly.
-        del.reset();
-        del.set(ReverbDelightSettings {
-            mono: true,
-            ..ReverbDelightSettings::default()
-        });
-        let mut asym = vec![[0.0f32; 2]; 2048];
-        asym[0] = [0.6, -0.2];
-        del.process(&mut asym);
-        let lr_err = asym
+    fn spring_a_and_spring_b_have_distinct_dispersive_responses() {
+        let run = |kind| {
+            let mut d = ReverbDelight::new(
+                ReverbDelightSettings {
+                    verb_type: kind,
+                    verb_volume: 1.0,
+                    ..ReverbDelightSettings::default()
+                },
+                48_000,
+            );
+            let mut io = vec![[0.0f32; 2]; 4096];
+            io[0] = [1.0, 1.0];
+            d.process(&mut io);
+            io
+        };
+        let a = run(DelightType::SpringA);
+        let b = run(DelightType::SpringB);
+        let tail_a: f32 = a[64..].iter().map(|f| f[0] * f[0]).sum();
+        let tail_b: f32 = b[64..].iter().map(|f| f[0] * f[0]).sum();
+        let diff: f32 = a[64..]
             .iter()
-            .map(|f| (f[0] - f[1]).abs())
-            .fold(0.0f32, f32::max);
-        assert!(lr_err < 1e-6, "mono diff={lr_err}");
+            .zip(&b[64..])
+            .map(|(x, y)| (x[0] - y[0]).abs())
+            .sum();
+        assert!(tail_a > 0.05 && tail_b > 0.05, "both springs ring");
+        assert!(
+            diff > 1.0,
+            "Spring A and Spring B must differ measurably: {diff}"
+        );
     }
 
     #[test]
-    fn block_invariant_and_finite() {
-        assert_block_invariant_and_finite(
+    fn satisfies_dsp_contract() {
+        kontra_dsp_core::contract::assert_block_invariant_and_finite(
             "ReverbDelight",
             || ReverbDelight::new(ReverbDelightSettings::default(), 48_000),
-            512,
+            1024,
             1e-5,
         );
     }

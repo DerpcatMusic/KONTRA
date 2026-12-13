@@ -163,6 +163,7 @@ pub fn takes_input(w: &model::Widget) -> bool {
                 | Kind::Xy { .. }
                 | Kind::TextEdit
                 | Kind::FileSelector { .. }
+                | Kind::Label if !matches!(w.kind, Kind::Label) || w.active_index.is_some()
         )
 }
 
@@ -532,12 +533,19 @@ pub fn page_at_device_scale(
                 .iter()
                 .map(|(img, tw, th, ty)| (img.id(), tw.to_bits(), th.to_bits(), ty.to_bits()))
                 .collect();
+            let wp_fit = tree
+                .image_fits
+                .get(&a)
+                .copied()
+                .unwrap_or(model::ImageFit::Fill);
             let wp_id = hash_u64((0x4B4F_4E54_5241_0002u64, face, page.0));
-            let wp_key = hash_u64((deps, w.to_bits(), h.to_bits()));
+            let wp_key = hash_u64((deps, wp_fit, w.to_bits(), h.to_bits()));
             let wp = ui.memo(wp_id, wp_key, |_| {
                 let tile_els: Vec<El> = tiles
                     .iter()
-                    .map(|(img, tw, th, ty)| place_at(image(img, *tw, *th), 0.0, *ty))
+                    .map(|(img, tw, th, ty)| {
+                        place_at(image_with_fit(img, *tw, *th, wp_fit), 0.0, *ty)
+                    })
                     .collect();
                 stack(tile_els).w(w).h(h)
             });
@@ -749,6 +757,14 @@ pub fn page_at_device_scale(
             .picture
             .as_ref()
             .map_or([0.0f32, 0.0], |p| p.use_.inset);
+        let pic_fit = item
+            .picture
+            .as_ref()
+            .map_or(model::ImageFit::Fill, |p| tree.image_fit(wd, p.use_.asset));
+        let hl_fit = item
+            .highlight
+            .as_ref()
+            .map_or(model::ImageFit::Fill, |p| tree.image_fit(wd, p.use_.asset));
         let table_style = wd.table_style.unwrap_or(tree.table_style);
 
         let uvi_key = {
@@ -802,15 +818,7 @@ pub fn page_at_device_scale(
         };
         let (x, y) = if let Some(host_ref) = host {
             let rel = tree.rect_in_ancestor(n, host_ref);
-            let vx = tree
-                .widgets
-                .get(host_ref.0)
-                .and_then(|pw| pw.viewport)
-                .map_or(0, |[vx, _]| vx);
-            (
-                ((rel.x - f64::from(vx)) * scale).round(),
-                (rel.y * scale).round(),
-            )
+            ((rel.x * scale).round(), (rel.y * scale).round())
         } else {
             (r.x, r.y)
         };
@@ -983,6 +991,8 @@ pub fn page_at_device_scale(
             ),
             (
                 wd.rotation.to_bits(),
+                pic_fit,
+                hl_fit,
                 [shift_x, shift_y, box_w, box_h].map(f64::to_bits),
             ),
         );
@@ -1007,11 +1017,11 @@ pub fn page_at_device_scale(
             } else if let (Some((img, meta)), Some(a)) = (&picture, art) {
                 let [ix, iy] = pic_inset.map(|v| f64::from(v) * scale);
                 let pic = place_at(
-                    sliced(pictures, img, meta, (a.width, a.height), scale),
+                    sliced(pictures, img, meta, (a.width, a.height), scale, pic_fit),
                     ix as f32,
                     iy as f32,
                 );
-                parts.push(if ix > 0. || iy > 0. {
+                parts.push(if ix > 0. || iy > 0. || pic_fit == model::ImageFit::Cover {
                     clipped(vec![pic], w, h)
                 } else {
                     pic
@@ -1023,7 +1033,14 @@ pub fn page_at_device_scale(
             }
             if let Some((img, meta, size, inset, alpha)) = &highlight {
                 let [ix, iy] = inset.map(|v| f64::from(v) * scale);
-                let hl = sliced(pictures, img, meta, (size.width, size.height), scale);
+                let hl = sliced(
+                    pictures,
+                    img,
+                    meta,
+                    (size.width, size.height),
+                    scale,
+                    hl_fit,
+                );
                 let hl = if (*alpha - 1.0).abs() > 1e-4 {
                     hl.opacity(alpha.clamp(0.0, 1.0))
                 } else {
@@ -1048,7 +1065,14 @@ pub fn page_at_device_scale(
                     model::Orientation::Horizontal => (t * (w - a.width), (h - a.height) * 0.5),
                 };
                 parts.push(place_at(
-                    sliced(pictures, img, meta, (a.width, a.height), scale),
+                    sliced(
+                        pictures,
+                        img,
+                        meta,
+                        (a.width, a.height),
+                        scale,
+                        model::ImageFit::Fill,
+                    ),
                     x as f32,
                     y as f32,
                 ));
@@ -1117,6 +1141,7 @@ pub fn page_at_device_scale(
                     *listed,
                     tops,
                     *lay,
+                    &wd.colors,
                     (w / scale, h / scale, scale),
                 ));
             }
@@ -1234,7 +1259,11 @@ pub fn page_at_device_scale(
             el
         };
         let el = if hovers(wd) || matches!(wd.kind, Kind::MouseArea { .. }) {
-            block(MARK, MARK).id(id)
+            let anchor = place_at(block(MARK, MARK).id(id), shift_x as f32, shift_y as f32);
+            stack![el.pass_through(), anchor]
+                .w(box_w)
+                .h(box_h)
+                .pass_through()
         } else if has_alpha_hit(wd) {
             el
         } else if takes_input(wd) {
@@ -1266,18 +1295,31 @@ pub fn page_at_device_scale(
             let size = tree.content(v);
             let content = stack(children).w(size.width * scale).h(size.height * scale);
             let scroll_id = format!("kontra-v-{face}-{}", v.0);
-            if let Some([_, vy]) = tree.widgets.get(v.0).and_then(|pw| pw.viewport) {
-                let tracked = ui.local::<Option<i32>>(format!("kontra-vp-{face}-{}", v.0));
-                let sync = match *tracked {
-                    Some(prev) => prev != vy,
-                    None => vy != 0,
+            if let Some([vx, vy]) = tree.widgets.get(v.0).and_then(|pw| pw.viewport) {
+                let scale_bits = (scale as f32).to_bits();
+                let tracked =
+                    ui.local::<Option<([i32; 2], u32)>>(format!("kontra-vp-{face}-{}", v.0));
+                let (sync_x, sync_y) = match *tracked {
+                    Some(([px, py], ps)) => {
+                        let rescaled = ps != scale_bits;
+                        (
+                            px != vx || (rescaled && vx != 0),
+                            py != vy || (rescaled && vy != 0),
+                        )
+                    }
+                    None => (vx != 0, vy != 0),
                 };
-                if sync {
-                    *tracked = Some(vy);
+                if sync_x || sync_y || tracked.is_none_or(|(_, ps)| ps != scale_bits) {
+                    *tracked = Some(([vx, vy], scale_bits));
+                }
+                if sync_x {
+                    ui.set_scroll_x(scroll_id.clone(), (f64::from(vx) * scale).max(0.0) as f32);
+                }
+                if sync_y {
                     ui.set_scroll_y(scroll_id.clone(), (f64::from(vy) * scale).max(0.0) as f32);
                 }
             }
-            col![content].scroll().w(w).h(h).id(scroll_id)
+            col![content].scroll_both().w(w).h(h).id(scroll_id)
         } else {
             clipped(children, w, h)
         };
@@ -1642,9 +1684,10 @@ fn sliced(
     meta: &model::ImageMeta,
     (w, h): (f64, f64),
     scale: f64,
+    fit: model::ImageFit,
 ) -> El {
     match plan::slices(meta, (img.width, img.height), (w, h), scale) {
-        plan::Slices::Whole => image(img, w, h),
+        plan::Slices::Whole => image_with_fit(img, w, h, fit),
         plan::Slices::Pieces(slices) => {
             let pieces: Vec<El> = slices
                 .into_iter()
@@ -1688,8 +1731,28 @@ fn bitmap_words(
     clipped(layers, width, height)
 }
 
+fn image_with_fit(
+    img: &Arc<kontra_ui_pictures::Image>,
+    w: f64,
+    h: f64,
+    fit: model::ImageFit,
+) -> El {
+    let morf_fit = match fit {
+        // `plan::drawn_for()` already sizes `Intrinsic` boxes to `(own.width * scale, own.height * scale)`,
+        // so `Fit::Fill` scales HiDPI/@2x and zoomed bitmaps cleanly to the computed intrinsic box.
+        model::ImageFit::Fill | model::ImageFit::Intrinsic => Fit::Fill,
+        model::ImageFit::Contain => Fit::Contain,
+        model::ImageFit::Cover => Fit::Cover,
+    };
+    morf::prelude::image(img.morf())
+        .fit(morf_fit)
+        .filter(ImageFilter::Linear)
+        .w(w)
+        .h(h)
+}
+
 fn image(img: &Arc<kontra_ui_pictures::Image>, w: f64, h: f64) -> El {
-    morf::prelude::image(img.morf()).w(w).h(h)
+    image_with_fit(img, w, h, model::ImageFit::Fill)
 }
 
 /// Computes a content hash for [`Kind::Shape`] and [`Kind::Canvas`] fields so
@@ -2241,8 +2304,24 @@ mod lifecycle_memo_tests {
             },
             ..Default::default()
         });
+        // Asset 0: stretched control strip (authored rect wins under PreserveAuthoredRect).
         tree.assets.push(model::Asset {
             path: "btn.png".into(),
+            kind: model::AssetKind::Image(model::ImageMeta {
+                frames: 2,
+                axis: model::Orientation::Vertical,
+                alpha: true,
+                size: Some(model::Size {
+                    width: 200.0,
+                    height: 100.0,
+                }),
+                stretch: [true, true],
+                margins: model::Margins::default(),
+            }),
+        });
+        // Asset 1: unstretched / DoNotResize artwork (keeps intrinsic 200×100).
+        tree.assets.push(model::Asset {
+            path: "panel.png".into(),
             kind: model::AssetKind::Image(model::ImageMeta {
                 frames: 2,
                 axis: model::Orientation::Vertical,
@@ -2255,7 +2334,7 @@ mod lifecycle_memo_tests {
                 margins: model::Margins::default(),
             }),
         });
-        // Non-panel button: must draw & hit-test at authored (80×40) with inset (4, 2).
+        // Non-panel stretched button: draws & hit-tests at authored (80×40) with inset (4, 2).
         let mut btn = model::Widget::new(
             "drum",
             PageRef(0),
@@ -2279,8 +2358,20 @@ mod lifecycle_memo_tests {
         );
         panel
             .images
-            .push(model::ImageUse::new(model::AssetRef(0), Role::Background));
+            .push(model::ImageUse::new(model::AssetRef(1), Role::Background));
         tree.widgets.push(panel);
+
+        // Unstretched non-panel widget (DoNotResize) also preserves intrinsic 200×100.
+        let mut unstretched_btn = model::Widget::new(
+            "badge",
+            PageRef(0),
+            model::Rect::new(10, 120, 80, 40),
+            Kind::Button { momentary: false },
+        );
+        unstretched_btn
+            .images
+            .push(model::ImageUse::new(model::AssetRef(1), Role::Background));
+        tree.widgets.push(unstretched_btn);
 
         let planned = plan::page(&tree, PageRef(0), false, 1.0, (&[], &[])).expect("plan");
         assert_eq!(
@@ -2289,7 +2380,7 @@ mod lifecycle_memo_tests {
                 width: 80.0,
                 height: 40.0
             }),
-            "PreserveAuthoredRect must draw non-panel widget at authored rect, not meta.size"
+            "PreserveAuthoredRect draws stretched non-panel widget at authored rect"
         );
         assert_eq!(
             planned.widgets[1].picture.as_ref().map(|p| p.size),
@@ -2298,6 +2389,14 @@ mod lifecycle_memo_tests {
                 height: 100.0
             }),
             "unstretched Panel background preserves intrinsic size"
+        );
+        assert_eq!(
+            planned.widgets[2].picture.as_ref().map(|p| p.size),
+            Some(model::Size {
+                width: 200.0,
+                height: 100.0
+            }),
+            "unstretched non-panel widget preserves intrinsic size under PreserveAuthoredRect"
         );
 
         // Decode both strip frames.
@@ -2587,6 +2686,187 @@ mod lifecycle_memo_tests {
             (child_rect.y - (-20.0)).abs() < 1e-3,
             "child inside viewport(vy=40) must NOT be double-offset (expected -20, got {})",
             child_rect.y
+        );
+    }
+
+    #[test]
+    fn image_fit_linear_filter_dnd_pass_through_and_2d_viewport_scroll() {
+        let red_png = encode_png(16, 8, &[255, 0, 0, 255].repeat(16 * 8));
+        let mut pics = Pictures::new(Box::new(move |_| Some(red_png.clone())));
+
+        let mut tree = Interface {
+            picture_sizing: model::PictureSizing::PreserveAuthoredRect,
+            ..Interface::default()
+        };
+        tree.pages.push(model::Page {
+            size: model::Size {
+                width: 240.0,
+                height: 200.0,
+            },
+            ..Default::default()
+        });
+        tree.assets.push(model::Asset {
+            path: "art.png".into(),
+            kind: model::AssetKind::Image(model::ImageMeta {
+                size: Some(model::Size {
+                    width: 16.0,
+                    height: 8.0,
+                }),
+                stretch: [true, true],
+                ..Default::default()
+            }),
+        });
+        tree.set_image_fit(model::AssetRef(0), model::ImageFit::Contain);
+
+        // Widget 0: Panel with ImageFit::Contain via side-table.
+        let mut panel = model::Widget::new(
+            "img_contain",
+            PageRef(0),
+            model::Rect::new(0, 0, 64, 64),
+            Kind::Panel,
+        );
+        panel
+            .images
+            .push(model::ImageUse::new(model::AssetRef(0), Role::Background));
+        tree.widgets.push(panel);
+
+        // Widget 1: Underlying interactive button at (10, 80, 60, 30).
+        let under = model::Widget::new(
+            "under_btn",
+            PageRef(0),
+            model::Rect::new(10, 80, 60, 30),
+            Kind::Button { momentary: false },
+        );
+        tree.widgets.push(under);
+
+        // Widget 2: DnDArea / MouseArea covering the button WITH artwork — must preserve
+        // visuals via `.pass_through()` AND keep non-blocking 0.01×0.01 origin anchor.
+        let mut dnd = model::Widget::new(
+            "dnd_zone",
+            PageRef(0),
+            model::Rect::new(10, 80, 60, 30),
+            Kind::MouseArea {
+                takes: [1, 0, 0],
+                drag: true,
+            },
+        );
+        dnd.image_fit = model::ImageFit::Cover;
+        dnd.images
+            .push(model::ImageUse::new(model::AssetRef(0), Role::Background));
+        tree.widgets.push(dnd);
+
+        // Widget 3: 2D Viewport with scripted vx=30, vy=40 and child at (50, 60).
+        let mut vp = model::Widget::new(
+            "vp2d",
+            PageRef(0),
+            model::Rect::new(100, 0, 80, 80),
+            Kind::Panel,
+        );
+        vp.viewport = Some([30, 40]);
+        tree.widgets.push(vp);
+        let mut vp_child = model::Widget::new(
+            "vp_item",
+            PageRef(0),
+            model::Rect::new(50, 60, 150, 140),
+            Kind::Button { momentary: false },
+        );
+        vp_child.parent = Some(model::WidgetRef(3));
+        tree.widgets.push(vp_child);
+
+        let mut ui = crate::ui();
+        let _ = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (1.0, &[]));
+        wait_pictures(&mut pics);
+        let (el, _) = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (1.0, &[]));
+
+        // Inspect emitted image fit & linear filter across the element tree (including memos).
+        fn collect_image_props(el: &El, out: &mut Vec<(Option<Fit>, Option<ImageFilter>)>) {
+            if matches!(el.kind, morf::prelude::ElKind::Image(_)) {
+                let extra = el.style.extra.as_deref();
+                out.push((
+                    extra.and_then(|e| e.image_fit),
+                    extra.and_then(|e| e.image_filter),
+                ));
+            }
+            for c in &el.children {
+                collect_image_props(c, out);
+            }
+        }
+        // Also verify direct image_with_fit emits explicit Fit + ImageFilter::Linear.
+        let model::AssetKind::Image(meta) = tree.assets[0].kind else {
+            panic!("image asset")
+        };
+        let img = pics
+            .frame(model::AssetRef(0), "art.png", meta, 0, 1.0)
+            .expect("decoded");
+        let mut props = Vec::new();
+        for (fit, expected) in [
+            (model::ImageFit::Fill, Fit::Fill),
+            (model::ImageFit::Contain, Fit::Contain),
+            (model::ImageFit::Cover, Fit::Cover),
+            // Intrinsic uses Fit::Fill because `plan::drawn_for()` already scales the box
+            // to `(own.width * scale, own.height * scale)` (preserving HiDPI/@2x and zoom).
+            (model::ImageFit::Intrinsic, Fit::Fill),
+        ] {
+            let node = image_with_fit(&img, 32.0, 32.0, fit);
+            props.clear();
+            collect_image_props(&node, &mut props);
+            assert_eq!(
+                props,
+                vec![(Some(expected), Some(ImageFilter::Linear))],
+                "image_with_fit({fit:?}) must set Fit::{expected:?} and ImageFilter::Linear"
+            );
+        }
+
+        // Frame the page and verify:
+        // (1) DnDArea anchor stays at (10, 80) with non-blocking MARK size (0.01×0.01),
+        //     and clicks at (40, 95) pass through to underlying button `under_btn`!
+        let _ = ui
+            .frame(
+                el,
+                Some(morf::prelude::Size::new(240.0, 200.0)),
+                Input::default(),
+                1.0 / 60.0,
+            )
+            .unwrap();
+        let dnd_rect = ui.rect(surface(0, 2)).expect("dnd origin anchor rect");
+        assert!((dnd_rect.x - 10.0).abs() < 1e-2 && (dnd_rect.y - 80.0).abs() < 1e-2);
+        assert!(
+            dnd_rect.w < 1.0 && dnd_rect.h < 1.0,
+            "DnDArea anchor must stay non-blocking (0.01x0.01), got {}x{}",
+            dnd_rect.w,
+            dnd_rect.h
+        );
+        // Hover/click at center of under_btn (40, 95): must hit under_btn, NOT blocked by DnDArea.
+        let (el2, _) = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (1.0, &[]));
+        let _ = ui
+            .frame(
+                el2,
+                Some(morf::prelude::Size::new(240.0, 200.0)),
+                Input {
+                    pointer: morf::prelude::PointerInput {
+                        pos: Some(Vec2::new(40.0, 95.0)),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                1.0 / 60.0,
+            )
+            .unwrap();
+        assert!(
+            ui.hovered(surface(0, 1)),
+            "pointer over DnDArea must pass through to underlying button"
+        );
+
+        // (2) 2D viewport synced BOTH scroll_x=30 and scroll_y=40 without double-offsetting!
+        assert!((ui.scroll_x("kontra-v-0-3") - 30.0).abs() < 1e-3);
+        assert!((ui.scroll_y("kontra-v-0-3") - 40.0).abs() < 1e-3);
+        let vp_child_rect = ui.rect(surface(0, 4)).expect("vp child rect");
+        // Viewport is at x=100, y=0; child is at rel (50, 60); scroll is (30, 40) -> (120, 20).
+        assert!(
+            (vp_child_rect.x - 120.0).abs() < 1e-2 && (vp_child_rect.y - 20.0).abs() < 1e-2,
+            "2D viewport child must land at (120, 20) without double-offsetting vx/vy, got ({}, {})",
+            vp_child_rect.x,
+            vp_child_rect.y
         );
     }
 }

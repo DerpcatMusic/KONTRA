@@ -52,6 +52,7 @@ pub(super) fn widget(
     d: &Decl<'_>,
     p: &Props<'_>,
     engine: &dyn Looks,
+    post_init: bool,
 ) -> ui::Widget {
     let Decl {
         kind: control_kind,
@@ -256,7 +257,16 @@ pub(super) fn widget(
     w.auto_size = explicit_w.is_none() || explicit_h.is_none();
     w.default_axes = [explicit_w.is_none(), explicit_h.is_none()];
     w.source_id = (id >= 0).then_some(id);
-    w.active_index = p.int("$CONTROL_PAR_ACTIVE_INDEX");
+    w.active_index = if kind == ControlKind::Label && p.int("$CONTROL_PAR_DND_BEHAVIOUR") == Some(1)
+    {
+        Some(
+            p.int("$CONTROL_PAR_MIDI_EXPORT_AREA_IDX")
+                .unwrap_or(0)
+                .clamp(0, 511),
+        )
+    } else {
+        p.int("$CONTROL_PAR_ACTIVE_INDEX")
+    };
     // A meter shows 0 to 1000000 unless the script narrows or inverts it.
     let range = ["$CONTROL_PAR_RANGE_MIN", "$CONTROL_PAR_RANGE_MAX"].map(|n| p.int(n));
     w.meter_range = (range != [None; 2]).then(|| {
@@ -344,7 +354,13 @@ pub(super) fn widget(
         background: hide & HIDE_PART_BG != 0,
         value: hide & HIDE_PART_VALUE != 0,
         title: hide & HIDE_PART_TITLE != 0,
-        unit: false,
+        // `unit` carries `HIDE_PART_MOD_LIGHT` (8) for knobs/controls, and
+        // post-init `HIDE_PART_CURSOR` (32) for `ui_xy` (init-time `HIDE_PART_CURSOR`
+        // leaves XY cursors drawn per Kontakt oracle `probe/xy3.ksp`).
+        unit: match kind {
+            ControlKind::Xy => post_init && (hide & HIDE_PART_CURSOR != 0),
+            _ => hide & HIDE_PART_MOD_LIGHT != 0,
+        },
     };
     w.text_y = p.int("$CONTROL_PAR_TEXTPOS_Y");
     w.text_shift_on_press = p.int("$CONTROL_PAR_DISABLE_TEXT_SHIFTING") != Some(1);
@@ -430,7 +446,7 @@ pub(super) fn widget(
     w.automation = ui::Automation {
         name: p.text("$CONTROL_PAR_AUTOMATION_NAME").map(Into::into),
         short_name: p.text("$CONTROL_PAR_SHORT_NAME").map(Into::into),
-        allowed: p.int("$CONTROL_PAR_ALLOW_AUTOMATION") != Some(0),
+        allowed: kind != ControlKind::Button && p.int("$CONTROL_PAR_ALLOW_AUTOMATION") != Some(0),
         id: p
             .int("$CONTROL_PAR_AUTOMATION_ID")
             .and_then(|n| u32::try_from(n).ok()),

@@ -1,65 +1,60 @@
 //! The algorithmic reverb: one 8-line feedback delay network (Hadamard
-//! feedback, a one-pole damping filter per line) behind a predelay and four
-//! input allpasses. Formats load their own laws into [`Settings`].
-
 use crate::fade::{Fade, flush};
+use kontra_dsp_core::math::fast_tanh_f32;
 use kontra_dsp_core::simd::reverb::{FdnBlockParams, FdnBlockState, fdn_process_block};
 use moose_dsp::time::coeff;
-
-/// What a reverb sounds like, in physical units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RaumMode {
+    Grounded,
+    Airy,
+    Cosmic,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RaumSettings {
+    pub mode: RaumMode,
+    pub predelay_feedback: f32,
+    pub low_shelf_hz: f32,
+    pub freeze: bool,
+    pub sparse: bool,
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
-    /// Time for the tail to fall 60 dB.
     pub seconds: f32,
-    /// Room size: scales the delay lines, 1 is a mid-size room.
     pub size: f32,
-    /// 0..=1: how much faster the highs die than the lows.
     pub damping: f32,
-    /// 0..=1: input allpass gain over 0.7, the tail's early density.
     pub diffusion: f32,
     pub predelay_ms: f32,
-    /// Output low-pass corner.
     pub high_cut_hz: f32,
-    /// Output gain below 200 Hz.
     pub low_shelf_db: f32,
-    /// 0 mono, 1 full width.
     pub stereo: f32,
-    /// How far the lines' lengths swing (all but the first, half of them a
-    /// quarter cycle apart), and how fast.
     pub modulation_ms: f32,
     pub modulation_hz: f32,
 }
-
-/// Mutually prime line lengths at size 1, ms.
 const LINES_MS: [f32; 8] = [29.7, 37.1, 41.1, 43.7, 53.0, 59.9, 67.1, 79.3];
+const LINES_GROUNDED_MS: [f32; 8] = [17.3, 21.1, 24.7, 29.3, 33.7, 38.9, 43.1, 48.7];
+const LINES_AIRY_MS: [f32; 8] = [31.1, 39.7, 47.3, 55.7, 64.1, 73.3, 81.7, 89.3];
+const LINES_COSMIC_MS: [f32; 8] = [53.3, 67.7, 83.9, 97.1, 113.3, 127.7, 141.1, 157.3];
+const LOOP_AP_MS: [f32; 8] = [5.3, 7.1, 9.7, 11.9, 14.3, 17.1, 19.7, 23.1];
+const ER_TAPS_MS: [f32; 6] = [3.1, 6.7, 11.3, 15.7, 20.9, 26.3];
+const SPARSE_TAPS_MS: [f32; 3] = [19.0, 41.0, 67.0];
 const DIFFUSERS_MS: [f32; 4] = [4.7, 3.6, 12.7, 9.3];
 const SHELF_HZ: f32 = 200.0;
-/// The largest size and predelay [`Fdn::set`] accepts; the lines are allocated for them.
 pub(crate) const MAX_SIZE: f32 = 4.0;
 pub(crate) const MAX_PREDELAY_MS: f32 = 2000.0;
-/// The widest line swing [`Fdn::set`] accepts; the lines have room for it.
 const MAX_MODULATION_MS: f32 = 5.0;
-/// Gains, shelf and width glide over about this long.
 const GLIDE_S: f32 = 0.01;
-
-/// Delay samples for `ms` at `rate`, at least one.
 fn samples(ms: f32, rate: f32) -> usize {
     (ms * 0.001 * rate).round().max(1.0) as usize
 }
-
-/// One-pole low-pass coefficient for `hz` at `rate`.
 fn pole(hz: f32, rate: f32) -> f32 {
     (-std::f32::consts::TAU * hz.clamp(1.0, 0.49 * rate) / rate).exp()
 }
-
-/// Power-of-two ring buffer exposing its raw slice to the SIMD FDN kernel.
 struct FdnLine {
     buf: Box<[f32]>,
     mask: usize,
     write: usize,
     len: usize,
 }
-
 impl FdnLine {
     fn new(min_frames: usize) -> Self {
         let max = min_frames.max(1);
@@ -71,19 +66,16 @@ impl FdnLine {
             len: max,
         }
     }
-
     fn set_len(&mut self, len: usize) -> bool {
         let next = len.min(self.buf.len().saturating_sub(2));
         let grew = next > self.len;
         self.len = next;
         grew
     }
-
     fn reset(&mut self) {
         self.buf.fill(0.0);
         self.write = 0;
     }
-
     #[inline]
     fn read_len_at(&self, w: usize) -> f32 {
         self.buf
@@ -91,7 +83,6 @@ impl FdnLine {
             .copied()
             .unwrap_or(0.0)
     }
-
     #[inline]
     fn read_late_at(&self, w: usize, offset: f32) -> f32 {
         let max_back = self.buf.len().saturating_sub(2) as f32;
@@ -104,7 +95,6 @@ impl FdnLine {
         let b = self.buf.get(i1).copied().unwrap_or(0.0);
         a + t * (b - a)
     }
-
     #[inline]
     fn push(&mut self, sample: f32) {
         if let Some(slot) = self.buf.get_mut(self.write & self.mask) {
@@ -112,7 +102,6 @@ impl FdnLine {
         }
         self.write = (self.write + 1) & self.mask;
     }
-
     #[inline]
     fn write_at(&mut self, w: usize, sample: f32) {
         if let Some(slot) = self.buf.get_mut(w & self.mask) {
@@ -120,7 +109,16 @@ impl FdnLine {
         }
     }
 }
-
+struct RaumState {
+    cfg: RaumSettings,
+    freeze_in: f32,
+    freeze_ease: f32,
+    pre_fb_lp: f32,
+    loop_ap: [FdnLine; 8],
+    er_line: FdnLine,
+    er_taps: [usize; 6],
+    sparse_taps: [usize; 3],
+}
 pub struct Fdn {
     rate: f32,
     fade: Fade,
@@ -129,50 +127,62 @@ pub struct Fdn {
     diffusion: f32,
     lines: [FdnLine; 8],
     line_w: usize,
-    /// Per line: feedback gain for the decay, and its damping filter state.
     gains: [f32; 8],
     damp: f32,
     lows: [f32; 8],
     high_cut: f32,
-    /// Line swing in samples (peak to peak), its phase in cycles and step.
     swing: f32,
     cycle: f64,
     cycle_step: f64,
     shelf: f32,
     shelf_gain: f32,
-    /// Output filter states, per channel: high cut, shelf.
     out: [[f32; 2]; 2],
     stereo: f32,
-    /// Where the line gains, shelf gain and width glide to: a change that
-    /// keeps the line lengths moves them over about one fade, not at once.
     to: Glide,
     ease: f32,
-    /// Silence-sleep tracking: starts asleep (all lines zero); re-enters sleep
-    /// once both input and internal lines stay below -140 dB for the full
-    /// maximum active delay length.
     asleep: bool,
     quiet_frames: usize,
+    raum: Option<RaumState>,
 }
-
 #[derive(Clone, Copy)]
 struct Glide {
     gains: [f32; 8],
     shelf_gain: f32,
     stereo: f32,
 }
-
 impl Fdn {
-    /// Not real-time: allocates the delay lines for the largest size and predelay.
     #[must_use]
     pub fn new(s: Settings, rate: u32) -> Self {
+        Self::build(s, None, rate)
+    }
+    #[must_use]
+    pub fn new_raum(s: Settings, cfg: RaumSettings, rate: u32) -> Self {
+        Self::build(s, Some(cfg), rate)
+    }
+    fn build(s: Settings, raum_cfg: Option<RaumSettings>, rate: u32) -> Self {
         let rate = rate.max(1) as f32;
+        let line_tbl = if raum_cfg.is_some() {
+            LINES_COSMIC_MS.map(|ms| ms * 1.3)
+        } else {
+            LINES_MS
+        };
+        let raum = raum_cfg.map(|cfg| RaumState {
+            cfg,
+            freeze_in: if cfg.freeze { 0.0 } else { 1.0 },
+            freeze_ease: coeff(0.004 * rate),
+            pre_fb_lp: 0.0,
+            loop_ap: LOOP_AP_MS.map(|ms| FdnLine::new(samples(ms, rate))),
+            er_line: FdnLine::new(samples(80.0, rate)),
+            er_taps: ER_TAPS_MS.map(|ms| samples(ms, rate)),
+            sparse_taps: SPARSE_TAPS_MS.map(|ms| samples(ms, rate)),
+        });
         let mut fdn = Self {
             rate,
             fade: Fade::new(s, rate),
             predelay: FdnLine::new(samples(MAX_PREDELAY_MS, rate)),
             diffusers: DIFFUSERS_MS.map(|ms| FdnLine::new(samples(ms, rate))),
             diffusion: 0.0,
-            lines: LINES_MS
+            lines: line_tbl
                 .map(|ms| FdnLine::new(samples(ms * MAX_SIZE + 2.0 * MAX_MODULATION_MS, rate))),
             line_w: 0,
             gains: [0.0; 8],
@@ -194,6 +204,7 @@ impl Fdn {
             ease: coeff(GLIDE_S * rate),
             asleep: true,
             quiet_frames: 0,
+            raum,
         };
         fdn.apply(s);
         fdn.asleep = true;
@@ -201,15 +212,33 @@ impl Fdn {
         (fdn.gains, fdn.shelf_gain, fdn.stereo) = (fdn.to.gains, fdn.to.shelf_gain, fdn.to.stereo);
         fdn
     }
-
-    /// Changes every setting while it plays, by the [`Fade`] rule. Never allocates.
+    pub fn set_raum(&mut self, s: Settings, cfg: RaumSettings) {
+        let mut changed = false;
+        let mut lengths_changed = false;
+        let mut freezing = false;
+        if let Some(r) = &mut self.raum {
+            changed = r.cfg != cfg;
+            lengths_changed = r.cfg.mode != cfg.mode
+                || (cfg.mode == RaumMode::Cosmic && r.cfg.sparse != cfg.sparse);
+            freezing = !r.cfg.freeze && cfg.freeze;
+            r.cfg = cfg;
+        }
+        if lengths_changed {
+            self.fade.trigger_fade(s);
+        } else if let Some(s) = self.fade.set(s) {
+            self.apply(s);
+        } else if changed && self.fade.is_settled() {
+            self.apply(s);
+        }
+        if freezing && self.fade.is_settled() {
+            (self.gains, self.to.gains, self.damp) = ([1.0; 8], [1.0; 8], 0.0);
+        }
+    }
     pub fn set(&mut self, s: Settings) {
         if let Some(s) = self.fade.set(s) {
             self.apply(s);
         }
     }
-
-    /// Clears all delay lines, damping/output states, and fades back to silence.
     pub fn reset(&mut self) {
         self.fade.reset();
         self.predelay.reset();
@@ -227,39 +256,84 @@ impl Fdn {
             (self.to.gains, self.to.shelf_gain, self.to.stereo);
         self.asleep = true;
         self.quiet_frames = 0;
-    }
-
-    /// Writes `s` into the lines and coefficients. Never allocates.
-    fn apply(&mut self, s: Settings) {
-        let rate = self.rate;
-        let size = s.size.clamp(0.25, MAX_SIZE);
-        let seconds = s.seconds.max(0.05);
-        let mut grew = false;
-        for ((line, &ms), g) in self.lines.iter_mut().zip(&LINES_MS).zip(&mut self.to.gains) {
-            let len = samples(ms * size, rate);
-            grew |= line.set_len(len);
-            *g = 10f32.powf(-3.0 * len as f32 / (seconds * rate));
+        if let Some(r) = &mut self.raum {
+            r.freeze_in = if r.cfg.freeze { 0.0 } else { 1.0 };
+            r.pre_fb_lp = 0.0;
+            for ap in &mut r.loop_ap {
+                ap.reset();
+            }
+            r.er_line.reset();
         }
-        grew |= self
-            .predelay
-            .set_len(samples(s.predelay_ms.clamp(0.0, MAX_PREDELAY_MS), rate));
+    }
+    fn apply(&mut self, s: Settings) {
+        use kontra_dsp_core::finite_clamp;
+        let rate = self.rate;
+        let size = finite_clamp(s.size, 0.25, MAX_SIZE, 1.0);
+        let seconds = finite_clamp(s.seconds, 0.05, 120.0, 2.0);
+        let (base_ms, size_mul, damp_scale, mod_scale, shelf_hz, frozen, sparse) = match &self.raum
+        {
+            Some(r) => {
+                let (tbl, sm, ds, ms) = match r.cfg.mode {
+                    RaumMode::Grounded => (&LINES_GROUNDED_MS, 1.0, 1.0, 0.75),
+                    RaumMode::Airy => (&LINES_AIRY_MS, 1.0, 0.70, 1.25),
+                    RaumMode::Cosmic => (
+                        &LINES_COSMIC_MS,
+                        if r.cfg.sparse { 1.25 } else { 1.0 },
+                        0.65,
+                        1.35,
+                    ),
+                };
+                (
+                    tbl,
+                    sm,
+                    ds,
+                    ms,
+                    finite_clamp(r.cfg.low_shelf_hz, 20.0, 4_000.0, SHELF_HZ),
+                    r.cfg.freeze,
+                    r.cfg.sparse,
+                )
+            }
+            None => (&LINES_MS, 1.0, 1.0, 1.0, SHELF_HZ, false, false),
+        };
+        let mut grew = false;
+        for ((line, &ms), g) in self.lines.iter_mut().zip(base_ms).zip(&mut self.to.gains) {
+            let len = samples(ms * size * size_mul, rate);
+            grew |= line.set_len(len);
+            *g = if frozen {
+                1.0
+            } else {
+                10f32.powf(-3.0 * len as f32 / (seconds * rate))
+            };
+        }
+        grew |= self.predelay.set_len(samples(
+            finite_clamp(s.predelay_ms, 0.0, MAX_PREDELAY_MS, 0.0),
+            rate,
+        ));
         if grew {
-            // A longer delay window may expose earlier non-zero buffer slots: wake to flush naturally.
             self.asleep = false;
             self.quiet_frames = 0;
         }
-        self.diffusion = 0.7 * s.diffusion.clamp(0.0, 1.0);
-        self.damp = 0.85 * s.damping.clamp(0.0, 1.0);
-        self.high_cut = pole(s.high_cut_hz, rate);
-        self.swing = 2.0 * s.modulation_ms.clamp(0.0, MAX_MODULATION_MS) * 0.001 * rate;
-        self.cycle_step = f64::from(s.modulation_hz.max(0.0) / rate);
-        self.shelf = pole(SHELF_HZ, rate);
-        self.to.shelf_gain = 10f32.powf(s.low_shelf_db / 20.0) - 1.0;
-        self.to.stereo = s.stereo.clamp(0.0, 1.0);
+        self.diffusion =
+            (if sparse { 0.0 } else { 0.7 }) * finite_clamp(s.diffusion, 0.0, 1.0, 0.7);
+        self.damp = if frozen {
+            0.0
+        } else {
+            0.85 * damp_scale * finite_clamp(s.damping, 0.0, 1.0, 0.5)
+        };
+        self.high_cut = pole(finite_clamp(s.high_cut_hz, 100.0, 24_000.0, 20_000.0), rate);
+        let mod_raw = finite_clamp(s.modulation_ms, 0.0, MAX_MODULATION_MS, 0.0);
+        let mod_ms = if frozen {
+            mod_raw * 0.25
+        } else {
+            mod_raw * mod_scale
+        };
+        self.swing = 2.0 * mod_ms.clamp(0.0, MAX_MODULATION_MS) * 0.001 * rate;
+        self.cycle_step = f64::from(finite_clamp(s.modulation_hz, 0.0, 20.0, 0.0) / rate);
+        self.shelf = pole(shelf_hz, rate);
+        self.to.shelf_gain =
+            10f32.powf(finite_clamp(s.low_shelf_db, -48.0, 24.0, 0.0) / 20.0) - 1.0;
+        self.to.stereo = finite_clamp(s.stereo, 0.0, 1.0, 1.0);
     }
-
-    /// This frame's wet gain. At the bottom of a fade-out the pending settings
-    /// apply, then the gain climbs back.
     fn duck(&mut self) -> f32 {
         let (g, pending) = self.fade.tick();
         if let Some(s) = pending {
@@ -267,7 +341,6 @@ impl Fdn {
         }
         g
     }
-
     #[inline]
     fn glides_settled(&self) -> bool {
         let k = self.ease;
@@ -280,8 +353,6 @@ impl Fdn {
                 .zip(self.to.gains)
                 .all(|(&g, to)| still(g, to))
     }
-
-    /// Replaces `io` with the reverb of its mono sum (the wet path only).
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         if io.is_empty() {
             return;
@@ -307,7 +378,6 @@ impl Fdn {
             return;
         }
         self.asleep = false;
-
         let settled = self.fade.is_settled() && self.glides_settled();
         let fixed_wet = self.fade.gain();
         let modulated = self.swing > 0.0;
@@ -321,8 +391,7 @@ impl Fdn {
         } else {
             (0.0, 1.0)
         };
-
-        let block_peak = if settled {
+        let block_peak = if settled && self.raum.is_none() {
             let params = FdnBlockParams {
                 wet_half: fixed_wet * 0.5,
                 diffusion: self.diffusion,
@@ -390,15 +459,66 @@ impl Fdn {
                 }
                 self.shelf_gain += (self.to.shelf_gain - self.shelf_gain) * k;
                 self.stereo += (self.to.stereo - self.stereo) * k;
-
-                let [l, r] = *frame;
-                let mut x = self.predelay.read_len_at(self.predelay.write);
-                self.predelay.push(0.5 * (l + r));
+                let [l, r_in] = *frame;
+                let (mut x, er_l, er_r) = if let Some(r) = &mut self.raum {
+                    let tgt = if r.cfg.freeze { 0.0 } else { 1.0 };
+                    r.freeze_in += (tgt - r.freeze_in) * r.freeze_ease;
+                    let pre_out = self.predelay.read_len_at(self.predelay.write);
+                    let fb = r.cfg.predelay_feedback.clamp(0.0, 0.85);
+                    let pre_lp_c = 1.0 - (-std::f32::consts::TAU * 8_000.0 / self.rate).exp();
+                    r.pre_fb_lp = flush(r.pre_fb_lp + (pre_out - r.pre_fb_lp) * pre_lp_c);
+                    let mono = 0.5 * (l + r_in) * r.freeze_in;
+                    let pre_in = if fb > 1e-5 {
+                        fast_tanh_f32(mono + r.pre_fb_lp * fb)
+                    } else {
+                        mono
+                    };
+                    self.predelay.push(pre_in);
+                    let gated = pre_out * r.freeze_in;
+                    r.er_line.push(gated);
+                    let ew = r.er_line.write;
+                    let (mut el, mut er) = (0.0f32, 0.0f32);
+                    if r.cfg.mode == RaumMode::Grounded {
+                        for (idx, &tap) in r.er_taps.iter().enumerate() {
+                            let s = r
+                                .er_line
+                                .buf
+                                .get(ew.wrapping_sub(tap) & r.er_line.mask)
+                                .copied()
+                                .unwrap_or(0.0)
+                                * (0.28 / (1.0 + 0.35 * idx as f32));
+                            if idx & 1 == 0 {
+                                el += s;
+                            } else {
+                                er += s;
+                            }
+                        }
+                    } else if r.cfg.sparse {
+                        for (idx, &tap) in r.sparse_taps.iter().enumerate() {
+                            let s = r
+                                .er_line
+                                .buf
+                                .get(ew.wrapping_sub(tap) & r.er_line.mask)
+                                .copied()
+                                .unwrap_or(0.0)
+                                * (0.45 / (1.0 + 0.4 * idx as f32));
+                            el += if idx & 1 == 0 { s } else { 0.5 * s };
+                            er += if idx & 1 == 1 { s } else { 0.5 * s };
+                        }
+                    }
+                    (gated, el, er)
+                } else {
+                    let pre_out = self.predelay.read_len_at(self.predelay.write);
+                    self.predelay.push(0.5 * (l + r_in));
+                    (pre_out, 0.0, 0.0)
+                };
                 let diff = self.diffusion;
-                for d in &mut self.diffusers {
-                    let y = d.read_len_at(d.write) - diff * x;
-                    d.push(x + diff * y);
-                    x = y;
+                if diff > 1e-5 {
+                    for d in &mut self.diffusers {
+                        let y = d.read_len_at(d.write) - diff * x;
+                        d.push(x + diff * y);
+                        x = y;
+                    }
                 }
                 let mut y = [0.0f32; 8];
                 let damp = self.damp;
@@ -437,11 +557,22 @@ impl Fdn {
                     }
                 }
                 let [a, b, c, d, e, f, g, h] = y;
-                let (left, right) = (a - c + e - g, b - d + f - h);
+                let (left, right) = (a - c + e - g + er_l, b - d + f - h + er_r);
                 hadamard(&mut y);
+                if let Some(r) = &mut self.raum
+                    && r.cfg.mode == RaumMode::Cosmic
+                {
+                    let ap_g = if r.cfg.sparse { 0.18 } else { 0.45 };
+                    for (v, ap) in y.iter_mut().zip(&mut r.loop_ap) {
+                        let d_out = ap.read_len_at(ap.write);
+                        let ap_y = d_out - ap_g * *v;
+                        ap.push(*v + ap_g * ap_y);
+                        *v = ap_y;
+                    }
+                }
                 const SIGNS: [f32; 8] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0];
                 for ((line, v), sign) in self.lines.iter_mut().zip(y).zip(SIGNS) {
-                    let w = flush(v + sign * x);
+                    let w = flush((v + sign * x).clamp(-4.0, 4.0));
                     peak = peak.max(w.abs());
                     line.write_at(lw, w);
                 }
@@ -466,7 +597,6 @@ impl Fdn {
             }
             peak
         };
-
         self.cycle = (self.cycle + self.cycle_step * io.len() as f64).fract();
         for s in self.lows.iter_mut().chain(self.out.as_flattened_mut()) {
             if s.abs() < 1e-20 {
@@ -490,8 +620,6 @@ impl Fdn {
         }
     }
 }
-
-/// The orthonormal 8-point Walsh–Hadamard transform, in place (unrolled 3-stage butterfly).
 #[inline(always)]
 fn hadamard(v: &mut [f32; 8]) {
     let [a0, a1, a2, a3, a4, a5, a6, a7] = *v;
@@ -499,12 +627,10 @@ fn hadamard(v: &mut [f32; 8]) {
     let (b2, b3) = (a2 + a3, a2 - a3);
     let (b4, b5) = (a4 + a5, a4 - a5);
     let (b6, b7) = (a6 + a7, a6 - a7);
-
     let (c0, c2) = (b0 + b2, b0 - b2);
     let (c1, c3) = (b1 + b3, b1 - b3);
     let (c4, c6) = (b4 + b6, b4 - b6);
     let (c5, c7) = (b5 + b7, b5 - b7);
-
     const SCALE: f32 = std::f32::consts::FRAC_1_SQRT_2 * 0.5;
     *v = [
         (c0 + c4) * SCALE,

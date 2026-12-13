@@ -79,6 +79,12 @@ impl Held {
         }
     }
 
+    /// 128-key bitmask of notes currently held down across all MIDI channels.
+    #[must_use]
+    pub fn active_mask(&self) -> u128 {
+        self.down.iter().fold(0u128, |acc, &m| acc | m)
+    }
+
     /// Whether the transport runs for the block of `frames` at sample `now`,
     /// the host's `host`: a start or stop is heard a hold later, in the
     /// block it comes due in, so a note held as long still hears it first.

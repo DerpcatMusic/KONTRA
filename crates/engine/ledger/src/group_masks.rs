@@ -35,16 +35,20 @@ impl GroupMasks {
         }
     }
 
-    /// A group past the last addresses every group.
+    /// Only `$ALL_GROUPS` (`-1`) addresses every group; other negative values
+    /// (e.g. `$NI_NOT_FOUND`) and out-of-range indices are a no-op.
     pub fn set(&mut self, slot: usize, group: i32, allowed: bool) {
-        let all = usize::try_from(group).map_or(true, |g| g >= self.groups);
-        let row = self.row(slot);
-        if all {
-            row.fill(if allowed { u64::MAX } else { 0 });
+        if group == kontra_vm::event::ALL_GROUPS {
+            self.row(slot).fill(if allowed { u64::MAX } else { 0 });
             return;
         }
-        let g = group as usize;
-        if let Some(word) = row.get_mut(g / 64) {
+        let Ok(g) = usize::try_from(group) else {
+            return;
+        };
+        if g >= self.groups {
+            return;
+        }
+        if let Some(word) = self.row(slot).get_mut(g / 64) {
             let bit = 1u64 << (g % 64);
             if allowed {
                 *word |= bit;

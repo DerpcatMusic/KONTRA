@@ -204,7 +204,7 @@ pub(crate) fn timed(
                 &result,
             );
             let (Some(lfo), Ok(n)) = (result, u8::try_from(out.lfos.len())) else {
-                return report(notes, "LFO (synced fade or unknown wave)");
+                return report(notes, "LFO (unknown wave)");
             };
             out.lfos.push(lfo);
             (Some(ir::Source::Lfo(n)), "LFO", laws::PITCH_SEMITONES)
@@ -287,7 +287,8 @@ pub(crate) fn timed(
         .any(|m| m.route.target == ir::ParamAddr::AmpEnvelope);
     let bypassed = p.unknown_flags.get(BYPASS).is_some_and(|&f| f != 0);
     for (target, t) in p.targets.iter().enumerate() {
-        if skip_target == Some(target) || knob_route(t) {
+        if skip_target == Some(target) || knob_route(t) || crate::translate::is_ahdsr_knob_route(t)
+        {
             continue;
         }
         let loc = RouteLoc {
@@ -344,9 +345,16 @@ pub(crate) fn timed(
     Some(raw_source)
 }
 
-/// Whether a target is another modulator's `intensity`, `frequency`, or `startPhase`.
+/// Whether a target is another modulator's knob (`intensity`, `frequency`, `startPhase`,
+/// `pulseWidth`, `legacyAddIntensity`, DBD stages, Flex/FM7 stages, or StepMod step amps).
 pub(crate) fn knob_route(t: &ni_file::kontakt::objects::ModTarget) -> bool {
-    matches!(t.param.as_str(), "intensity" | "frequency" | "startPhase") && t.slot.is_some()
+    t.slot.is_some()
+        && (matches!(
+            t.param.as_str(),
+            "intensity" | "frequency" | "startPhase" | "pulseWidth" | "legacyAddIntensity"
+        ) || crate::modulation::dbd_stage(&t.param).is_some()
+            || crate::modulation::flex_stage_addr(&t.param, 0).is_some()
+            || crate::modulation::step_mod_step(&t.param).is_some())
 }
 
 /// Each slot's routes to another modulator's knob, now that every slot's source is known.
@@ -392,6 +400,28 @@ pub(crate) fn knob_routes(
             }
         }
     }
+}
+
+/// Computes the effective playback speed ratio for a Beat Machine or Time Machine
+/// group given its saved `speed_ratio`, `tempo_sync` flag, `sync_beats`, sample
+/// loop frames, sample rate, and current host BPM.
+#[allow(dead_code)]
+pub(crate) fn tempo_synced_speed(
+    speed_ratio: f32,
+    tempo_sync: bool,
+    sync_beats: f32,
+    loop_frames: u64,
+    sample_rate: u32,
+    host_bpm: f64,
+) -> f64 {
+    let base = f64::from(speed_ratio.clamp(0.05, 8.0));
+    if !tempo_sync || loop_frames == 0 || sample_rate == 0 {
+        return base;
+    }
+    let beats = f64::from(sync_beats.max(0.0625));
+    let target_sec = beats * (60.0 / host_bpm.clamp(20.0, 300.0));
+    let source_sec = loop_frames as f64 / f64::from(sample_rate);
+    (source_sec / target_sec.max(1e-4) * base).clamp(0.05, 8.0)
 }
 
 #[cfg(test)]
@@ -914,5 +944,18 @@ mod tests {
             group.mods[1].route.target,
             ir::ParamAddr::FilterCutoff { insert: 0 }
         );
+    }
+
+    #[test]
+    fn tempo_synced_speed_scales_linearly_with_host_bpm() {
+        // 1-second loop (48k frames @ 48 kHz) synced to 2 beats (= 120 BPM unity).
+        let s120 = tempo_synced_speed(1.0, true, 2.0, 48_000, 48_000, 120.0);
+        let s180 = tempo_synced_speed(1.0, true, 2.0, 48_000, 48_000, 180.0);
+        let s90 = tempo_synced_speed(1.0, true, 2.0, 48_000, 48_000, 90.0);
+        assert!((s120 - 1.0).abs() < 1e-6);
+        assert!((s180 - 1.5).abs() < 1e-6);
+        assert!((s90 - 0.75).abs() < 1e-6);
+        // Unsynced returns saved speed directly.
+        assert!((tempo_synced_speed(0.65, false, 2.0, 48_000, 48_000, 180.0) - 0.65).abs() < 1e-6);
     }
 }

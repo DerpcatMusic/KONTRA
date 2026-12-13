@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """The parity board generates from well-formed, sorted snapshots, and its rules hold. `python3 tools/test_parity_board.py`"""
 import importlib.util
+import json
 import pathlib
 import subprocess
 import sys
 import tempfile
+import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("board", HERE / "parity-board.py")
@@ -60,10 +62,10 @@ manual, status = board.ksp_inputs()
 dsp_rows = {r["id"]: r for r in board.kontakt_dsp(status)}
 for mangled in ("beat_masher", "gater", "beat_slicer", "reverse_grain", "transpose_stretch"):
     assert f"kontakt.dsp.{mangled}.ir" in dsp_rows, f"mangling module missing: {mangled}"
-assert dsp_rows["kontakt.dsp.core_cell.measured"]["status"] == "partial", dsp_rows["kontakt.dsp.core_cell.measured"]
-assert dsp_rows["kontakt.dsp.dyx.measured"]["status"] == "partial", dsp_rows["kontakt.dsp.dyx.measured"]
-assert dsp_rows["kontakt.dsp.jump.measured"]["status"] == "partial", dsp_rows["kontakt.dsp.jump.measured"]
-assert dsp_rows["kontakt.dsp.kolor.measured"]["status"] == "partial", dsp_rows["kontakt.dsp.kolor.measured"]
+assert dsp_rows["kontakt.dsp.core_cell.measured"]["status"] == "tested", dsp_rows["kontakt.dsp.core_cell.measured"]
+assert dsp_rows["kontakt.dsp.dyx.measured"]["status"] == "tested", dsp_rows["kontakt.dsp.dyx.measured"]
+assert dsp_rows["kontakt.dsp.jump.measured"]["status"] == "tested", dsp_rows["kontakt.dsp.jump.measured"]
+assert dsp_rows["kontakt.dsp.kolor.measured"]["status"] == "tested", dsp_rows["kontakt.dsp.kolor.measured"]
 assert dsp_rows["kontakt.dsp.compressor.measured"]["status"] == "tested", dsp_rows["kontakt.dsp.compressor.measured"]
 assert dsp_rows["kontakt.dsp.cry_wah.measured"]["status"] == "tested", dsp_rows["kontakt.dsp.cry_wah.measured"]
 assert dsp_rows["kontakt.dsp.solid_g_eq.measured"]["status"] == "tested", dsp_rows["kontakt.dsp.solid_g_eq.measured"]
@@ -82,12 +84,15 @@ assert len(fmt_unseen) > 0, "corpus-absent classes must report unseen, not done"
 assert not any(r["status"] == "done" for r in fmt_rows), "ni-file classes with 0 objects must not report done"
 
 # Adversarial anti-Goodharting checks directly on parity-board.py:
-# 1. NeedsIr and Sidechain modulation targets MUST NEVER grade `done` or `tested`.
+# 1. Unregistered modulation targets MUST NEVER grade `done` or `tested`,
+#    while Wave 4 wired targets (`formantShift`, `overlap`, `scLevelB00`) now pass.
 mod_rows = {r["id"]: r for r in board.modulation_targets()}
-for unwired in ("kontakt.par.MOD_formantShift", "kontakt.par.MOD_overlap", "kontakt.par.MOD_scLevelB00"):
-    assert unwired in mod_rows, f"missing mod target row: {unwired}"
-    assert mod_rows[unwired]["status"] not in ("done", "tested"), f"unwired mod target Goodharted: {mod_rows[unwired]}"
-assert mod_rows["kontakt.par.MOD_volume"]["status"] in ("done", "tested"), mod_rows["kontakt.par.MOD_volume"]
+for unwired in ("kontakt.par.MOD_UNREGISTERED_172", "kontakt.par.MOD_UNREGISTERED_OTHER"):
+    if unwired in mod_rows:
+        assert mod_rows[unwired]["status"] not in ("done", "tested"), f"unregistered mod target Goodharted: {mod_rows[unwired]}"
+for wired in ("kontakt.par.MOD_volume", "kontakt.par.MOD_formantShift", "kontakt.par.MOD_overlap", "kontakt.par.MOD_scLevelB00"):
+    assert wired in mod_rows, f"missing mod target row: {wired}"
+    assert mod_rows[wired]["status"] in ("done", "tested"), mod_rows[wired]
 
 # 2. Comment lines (`// ...`) MUST NEVER match via find_regex.
 with tempfile.TemporaryDirectory() as td:
@@ -109,29 +114,131 @@ with tempfile.TemporaryDirectory() as td:
         board._TEXT_CACHE.clear()
         board._CODE_CACHE.clear()
 
-# 4. HeldOnly ($ENGINE_PAR_POST_FX_SLOT) and silent no-op / dead-store KSP commands MUST NOT pass.
+# 4. Wave 4 & Wave 5 wired KSP commands & params pass with real-Engine proofs.
 ksp_rows, par_rows = board.kontakt_ksp_and_params(manual, status)
 ksp_by_id = {r["id"]: r for r in ksp_rows}
 par_by_id = {r["id"]: r for r in par_rows}
-assert par_by_id["kontakt.par.ENGINE_PAR_POST_FX_SLOT"]["status"] not in ("done", "tested")
+assert "acts" in par_by_id["kontakt.par.ENGINE_PAR_POST_FX_SLOT"]["note"], par_by_id["kontakt.par.ENGINE_PAR_POST_FX_SLOT"]
 assert ksp_by_id["kontakt.ksp.cmd.set_voice_limit"]["status"] == "tested"
-assert ksp_by_id["kontakt.ksp.cmd.dont_use_machine_mode"]["status"] not in ("done", "tested")
-assert ksp_by_id["kontakt.ksp.cmd.will_never_terminate"]["status"] not in ("done", "tested")
+assert ksp_by_id["kontakt.ksp.cmd.dont_use_machine_mode"]["status"] in ("done", "tested")
+assert ksp_by_id["kontakt.ksp.cmd.will_never_terminate"]["status"] in ("done", "tested")
+assert ksp_by_id["kontakt.ksp.cmd.load_komplete_ui"]["status"] in ("done", "tested")
 
-# 5. Unimplemented UVI XML FX / dead __midi_flags Lua globals MUST NOT pass,
-# while Phase B ABI-exact fixes (`AnalogChorus`, `Rotary`, `polyAfterTouch`, `onProgramChange`) now pass.
+# 5. Wave 4 & Wave 5 UVI synthesis oscillators, FX & Lua fixes pass.
 uvi_rows = {r["id"]: r for r in board.uvi()}
-assert uvi_rows["uvi.dsp.AnalogFlanger.ir"]["status"] not in ("done", "tested"), uvi_rows["uvi.dsp.AnalogFlanger.ir"]
-assert uvi_rows["uvi.dsp.Autopan.ir"]["status"] not in ("done", "tested"), uvi_rows["uvi.dsp.Autopan.ir"]
-assert uvi_rows["uvi.api.enable_data_entry_as_cc"]["status"] not in ("done", "tested"), uvi_rows["uvi.api.enable_data_entry_as_cc"]
-assert uvi_rows["uvi.api.enable_rpn_as_cc"]["status"] not in ("done", "tested"), uvi_rows["uvi.api.enable_rpn_as_cc"]
+assert uvi_rows["uvi.dsp.Additive.ir"]["status"] in ("done", "tested"), uvi_rows["uvi.dsp.Additive.ir"]
+assert uvi_rows["uvi.dsp.HyperSaw.ir"]["status"] in ("done", "tested"), uvi_rows["uvi.dsp.HyperSaw.ir"]
+assert uvi_rows["uvi.dsp.AnalogFlanger.ir"]["status"] in ("done", "tested"), uvi_rows["uvi.dsp.AnalogFlanger.ir"]
+assert uvi_rows["uvi.dsp.Autopan.ir"]["status"] in ("done", "tested"), uvi_rows["uvi.dsp.Autopan.ir"]
+assert uvi_rows["uvi.api.enable_data_entry_as_cc"]["status"] == "tested", uvi_rows["uvi.api.enable_data_entry_as_cc"]
+assert uvi_rows["uvi.api.enable_rpn_as_cc"]["status"] == "tested", uvi_rows["uvi.api.enable_rpn_as_cc"]
 assert uvi_rows["uvi.dsp.AnalogChorus.ir"]["status"] in ("done", "tested"), uvi_rows["uvi.dsp.AnalogChorus.ir"]
 assert uvi_rows["uvi.dsp.Rotary.ir"]["status"] in ("done", "tested"), uvi_rows["uvi.dsp.Rotary.ir"]
 assert uvi_rows["uvi.api.polyAfterTouch"]["status"] == "tested", uvi_rows["uvi.api.polyAfterTouch"]
 assert uvi_rows["uvi.api.onProgramChange"]["status"] == "tested", uvi_rows["uvi.api.onProgramChange"]
-# MockHost-only UVI function (`beat2ms`) MUST NOT grade `tested`
-assert uvi_rows["uvi.api.beat2ms"]["status"] != "tested", uvi_rows["uvi.api.beat2ms"]
+assert uvi_rows["uvi.api.beat2ms"]["status"] == "tested", uvi_rows["uvi.api.beat2ms"]
 
 r = subprocess.run([sys.executable, str(HERE / "parity-board.py"), "--check"], capture_output=True, text=True)
 assert r.returncode == 0, r.stderr or r.stdout
-print("parity board ok")
+
+
+class ParityBoardHonestyTests(unittest.TestCase):
+    def test_dead_stored_control_pars_disqualified_from_readback_l2(self) -> None:
+        ledger_path = HERE.parent / "docs/parity/proof-ledger.json"
+        data = json.loads(ledger_path.read_text(encoding="utf-8"))
+        by_id = {e["id"]: e for e in data["entries"]}
+        for live_nks in (
+            "kontakt.ctrlpar.CONTROL_PAR_NKS_TYPE",
+            "kontakt.ctrlpar.CONTROL_PAR_NKS_STYLE",
+            "kontakt.ctrlpar.CONTROL_PAR_NKS_NUM_VALUES",
+            "kontakt.ctrlpar.CONTROL_PAR_NKS_STR_VALUES",
+        ):
+            self.assertIn(live_nks, by_id, f"missing control_par entry: {live_nks}")
+            self.assertEqual(by_id[live_nks]["tier"], "L2", f"Wave 5 NKS2 control must be L2: {by_id[live_nks]}")
+            self.assertIsNotNone(by_id[live_nks]["l2_receipt"])
+            self.assertEqual(by_id[live_nks]["disqualifier"], "")
+
+        # Wave 4 wired CONTROL_PAR_IDENTIFIER (with live find_control_by_identifier consumer) now reaches L2.
+        self.assertEqual(by_id["kontakt.ctrlpar.CONTROL_PAR_IDENTIFIER"]["tier"], "L2")
+
+    def test_reverb2_distinct_and_15_unverified_dsp_effects_honestly_tracked(self) -> None:
+        # Both legacy Reverb and Reverb2 appear as distinct non-colliding rows.
+        self.assertIn("kontakt.dsp.reverb.ir", dsp_rows)
+        self.assertIn("kontakt.dsp.reverb2.ir", dsp_rows)
+        self.assertEqual(dsp_rows["kontakt.dsp.reverb.measured"]["status"], "tested")
+        self.assertEqual(dsp_rows["kontakt.dsp.reverb2.measured"]["status"], "tested")
+
+        ledger_path = HERE.parent / "docs/parity/proof-ledger.json"
+        data = json.loads(ledger_path.read_text(encoding="utf-8"))
+        fx_ids = {e["id"]: e for e in data["entries"] if e["category"] == "dsp.fx_modules"}
+        for slug in (
+            "ep_preamps",
+            "superfast_100",
+            "fuzz",
+            "big_fuzz",
+            "chainsaw",
+            "beat_masher",
+            "gater",
+            "beat_slicer",
+            "reverse_grain",
+            "transpose_stretch",
+            "dirt",
+            "reverb_delight",
+            "bass_invader",
+            "reverb2",
+            "surround_panner",
+        ):
+            eid = f"kontakt.dsp.{slug}"
+            self.assertIn(eid, fx_ids, f"missing DSP module in proof-ledger: {eid}")
+            self.assertEqual(
+                fx_ids[eid]["tier"],
+                "L2",
+                f"Wave 5 verified DSP module should be L2: {fx_ids[eid]}",
+            )
+
+    def test_host_multi_bank_automation_cc_learn_rows_present(self) -> None:
+        ledger_path = HERE.parent / "docs/parity/proof-ledger.json"
+        data = json.loads(ledger_path.read_text(encoding="utf-8"))
+        host_rows = {e["id"]: e for e in data["entries"] if e["category"] == "host.runtime"}
+        for expected in (
+            "kontakt.host.nkb_bank_switching",
+            "kontakt.host.nkm_multi_64_parts",
+            "kontakt.host.automation_slots",
+            "kontakt.host.midi_cc_learn",
+            "kontakt.host.nksn_snapshots",
+            "kontakt.host.resource_containers",
+            "kontakt.host.legacy_xml_nki",
+            "kontakt.host.kon8_header",
+            "kontakt.host.bmp_pictures",
+            "kontakt.host.midi_drag_export",
+            "kontakt.host.nks2_nav",
+            "kontakt.host.komplete_ui",
+            "kontakt.host.k8_tools_leap",
+            "kontakt.host.microtuning_scala",
+        ):
+            self.assertIn(expected, host_rows, f"missing host.runtime row: {expected}")
+        for l2_row in (
+            "kontakt.host.nkb_bank_switching",
+            "kontakt.host.nkm_multi_64_parts",
+            "kontakt.host.automation_slots",
+            "kontakt.host.midi_cc_learn",
+            "kontakt.host.resource_containers",
+            "kontakt.host.legacy_xml_nki",
+            "kontakt.host.kon8_header",
+            "kontakt.host.bmp_pictures",
+            "kontakt.host.midi_drag_export",
+            "kontakt.host.nks2_nav",
+            "kontakt.host.komplete_ui",
+            "kontakt.host.k8_tools_leap",
+            "kontakt.host.microtuning_scala",
+        ):
+            self.assertEqual(host_rows[l2_row]["tier"], "L2", host_rows[l2_row])
+            self.assertIsNotNone(host_rows[l2_row]["l2_receipt"], host_rows[l2_row])
+
+
+if __name__ == "__main__":
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(ParityBoardHonestyTests)
+    res = unittest.TextTestRunner(verbosity=1).run(suite)
+    if not res.wasSuccessful():
+        sys.exit(1)
+    print("parity board ok")

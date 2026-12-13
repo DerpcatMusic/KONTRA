@@ -1103,6 +1103,7 @@ impl<'a> Builder<'a, '_> {
                     end: frames,
                     start_mod: 0,
                     loops: Vec::new(),
+                    one_shot: false,
                     reverse: laws.reverse == Some(true),
                     mix: Vec::new(),
                     slot: u16::try_from(slot).unwrap_or(u16::MAX),

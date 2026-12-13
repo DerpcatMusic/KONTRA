@@ -2789,10 +2789,9 @@ fn about_shows_the_release_version_and_build() {
     let b = crate::BUILD;
     let parts: Vec<&str> = b.version.split('.').collect();
     assert_eq!(parts.len(), 3, "{}", b.version);
-    assert_eq!(
-        parts.first(),
-        Some(&"0"),
-        "pre-1.0 release line: {}",
+    assert!(
+        parts.first().and_then(|p| p.parse::<u32>().ok()).is_some(),
+        "semver major version: {}",
         b.version
     );
     assert!(

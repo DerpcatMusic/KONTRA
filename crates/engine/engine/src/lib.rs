@@ -67,6 +67,11 @@ pub use inspect::{
     BusRouteObservation, EqRouteObservation, RouteObservation, SharedEffectObservation,
     VoiceEffectObservation, VoiceObservation,
 };
+pub use kontra_behaviour::{
+    ArpDirection, ArpStep, ArpTool, ChordMode, ChordsTool, LeapFxKey, LeapLoopSlot, LeapPerfFx,
+    LeapRuntime, MAX_NKS_PAGES, MAX_NKS_SLOTS, MicrotuningTable, MidiToolKind, NksNavPage,
+    NksNavSlot, NksNavState, ScalaError, ScalaMapping, ScalaScale, ToolSlot, ToolsChain,
+};
 pub use kontra_effects::response;
 pub use kontra_effects::stem;
 pub use kontra_events::{Event, HostNote, HostPattern, NoteExpression};
@@ -85,8 +90,8 @@ pub use kontra_voice::{Ahdsr, Envelope, Loop, Region, RenderMode};
 pub use ledger::NoteRef;
 pub use pgs::PgsBudget;
 pub use plan::{
-    Atom, Bus, Control, Crossfade, Dormant, Group, Level, ModSync, Plan, ReleaseZones, Response,
-    RoundRobin, RrCounter, SustainPedal, Trigger, Zone, compute_mod_mask, mod_bits,
+    Atom, Bus, Control, Crossfade, Dormant, Group, GroupStart, Level, ModSync, Plan, ReleaseZones,
+    Response, RoundRobin, RrCounter, SustainPedal, Trigger, Zone, compute_mod_mask, mod_bits,
 };
 pub use queue::Timed;
 pub use racks::PreparedRacks;
@@ -200,6 +205,10 @@ struct Slot {
     slide: Option<glide::Slide>,
     /// Starting sample frame (or reverse distance from zone end) for zone envelopes.
     start_frame: f64,
+    /// Per-voice envelope followers (polyphonic tracking, zero RT allocation).
+    followers: Box<[kontra_dsp::dynamics::EnvelopeFollower]>,
+    /// Cached per-voice envelope follower output levels (`0..=1`).
+    follower_vals: Box<[f32]>,
     #[cfg(feature = "trace")]
     pending_trace_cc: std::cell::Cell<u128>,
 }
@@ -263,8 +272,10 @@ pub struct Engine {
     /// The buffers every voice renders through, in turn.
     voice_scratch: Scratch,
     buses: Vec<BusState>,
-    /// Sustain pedal down, per port and channel.
+    /// Sustain pedal down (logical hold state), per port and channel.
     pedal: [bool; kontra_behaviour::CHANNELS],
+    /// Raw physical CC #64 >= 64 state per port and channel (for edge-triggered Hold toggle).
+    pedal_raw: [bool; kontra_behaviour::CHANNELS],
     /// Sostenuto pedal (CC 66) down, per port and channel.
     sostenuto: [bool; kontra_behaviour::CHANNELS],
     /// Scratch for ledger queries, capacity = note table size.
@@ -301,10 +312,11 @@ pub struct Engine {
     /// `stop_wait` calls not yet applied: (slot, callback id, skip later waits).
     stop_waits: Vec<(u8, u32, bool)>,
     masks: GroupMasks,
-    /// Dedicated group-mask row for non-note callbacks (`on controller`, `on listener`,
-    /// `on ui_control`, `on pgs_changed`, etc.) so `allow_group`/`disallow_group` before
-    /// `play_note` is respected.
+    /// Fallback group-mask row for non-note callbacks without a coroutine slot.
     cb_mask_slot: usize,
+    /// Starting row in `masks` for each script slot's per-coroutine non-note group masks,
+    /// so concurrent waiting non-note callbacks keep independent group masks across `wait()`.
+    co_mask_base: Box<[usize]>,
     /// Per-group selection state for `%GROUPS_SELECTED` (all selected by default).
     selected_groups: Box<[bool]>,
     /// Scratch for script event targets (an action may run inside a ledger query).
@@ -398,12 +410,20 @@ pub struct Engine {
     /// the order asked.
     /// The plan's groups as scripts have changed them.
     groups: Box<[Group]>,
-    /// Pre-allocated per-group envelope followers, indexed by `[group][idx]`.
-    followers: Box<[Box<[kontra_dsp::dynamics::EnvelopeFollower]>]>,
     /// True if any group has at least one envelope follower.
     has_followers: bool,
-    /// Pre-allocated scratch buffer for tapping voice audio into group followers.
+    /// Pre-allocated scratch buffer for tapping voice audio into per-voice followers.
     follower_scratch: Box<[[f32; 2]]>,
+    /// Pre-allocated scratch buffer for groups routed directly past the instrument insert rack.
+    direct_bypass_mix: Box<[[f32; 2]]>,
+    /// Active frame length written into `direct_bypass_mix` this span.
+    direct_bypass_dirty: usize,
+    /// Pre-allocated scratch buffers for groups routed directly to output stems `1..16`.
+    direct_stem_mix: Box<[Box<[[f32; 2]]>]>,
+    /// Active frame length written into each `direct_stem_mix` lane this span.
+    direct_stem_dirty: Box<[usize]>,
+    /// True if any group uses direct output routing.
+    has_direct_out: bool,
     /// Pre-allocated 4-voice scratch buffers for SIMD LP2/LP4 batching (zero RT stack memset).
     lp_batch_bufs: Vec<[[f32; 2]; MAX_SPAN as usize]>,
     /// Pre-allocated per-worker voice scratch and bus/chain/group accumulation buffers for `RtPool`.
@@ -499,6 +519,8 @@ pub struct Engine {
     /// Multi-script `set_engine_par_m` writes issued before a `MultiBridge` is attached
     /// (e.g. during `on init`), drained into the rack bridge on the first process block.
     pending_multi_pars: Vec<(u8, EnginePar, i32, i32, i32, i32)>,
+    /// Consolidated auxiliary state (group start criteria, aux levels, control bindings, flags).
+    pub(crate) extras: kontra_behaviour::ScriptExtras,
 }
 
 impl Engine {
@@ -542,10 +564,111 @@ impl Engine {
         self.global_scale
     }
 
-    /// Async subscriptions registered via `subscribe_async`.
+    /// Auxiliary script/runtime state (flags, watch log, control bindings, selected zones).
     #[must_use]
-    pub fn async_subscriptions(&self) -> &[(i32, i32, i32)] {
-        &self.async_subs
+    pub fn extras(&self) -> &kontra_behaviour::ScriptExtras {
+        &self.extras
+    }
+
+    /// Mutable auxiliary script/runtime state.
+    pub fn extras_mut(&mut self) -> &mut kontra_behaviour::ScriptExtras {
+        &mut self.extras
+    }
+
+    /// Live NKS2 navigation state (pages, banks, slots).
+    #[must_use]
+    pub fn nks_nav(&self) -> &NksNavState {
+        &self.extras.nks_nav
+    }
+
+    /// Mutable NKS2 navigation state (for hardware page stepping).
+    pub fn nks_nav_mut(&mut self) -> &mut NksNavState {
+        &mut self.extras.nks_nav
+    }
+
+    /// Last `.kscript` / Komplete UI path requested via `load_komplete_ui`, if non-empty.
+    #[must_use]
+    pub fn komplete_ui_request(&self) -> Option<&str> {
+        let s = self.extras.komplete_ui_request.as_str();
+        (!s.is_empty()).then_some(s)
+    }
+
+    /// Monotonic counter incremented on every `load_komplete_ui` call.
+    #[must_use]
+    pub fn komplete_ui_generation(&self) -> u32 {
+        self.extras.komplete_ui_generation
+    }
+
+    /// Last Native UI entry path requested via `load_native_ui`, if non-empty.
+    #[must_use]
+    pub fn native_ui_request(&self) -> Option<&str> {
+        let s = self.extras.native_ui_request.as_str();
+        (!s.is_empty()).then_some(s)
+    }
+
+    /// Monotonic counter incremented on every `load_native_ui` call.
+    #[must_use]
+    pub fn native_ui_generation(&self) -> u32 {
+        self.extras.native_ui_generation
+    }
+
+    /// Installs a compiled Scala `.scl`/`.kbm` microtuning table (zero audio-thread alloc).
+    pub fn set_microtuning(&mut self, table: MicrotuningTable) {
+        self.extras.microtuning = table;
+    }
+
+    /// Resets microtuning back to standard 12-TET (A4 = 440 Hz).
+    pub fn clear_microtuning(&mut self) {
+        self.extras.microtuning.clear();
+    }
+
+    /// Active microtuning table.
+    #[must_use]
+    pub fn microtuning(&self) -> &MicrotuningTable {
+        &self.extras.microtuning
+    }
+
+    /// Applies 5-limit Just Intonation anchored to the current `global_key` (`set_global_key`).
+    pub fn apply_global_scale_just_intonation(&mut self) {
+        let a4 = f64::from(self.extras.microtuning.reference_a4_hz).max(1.0);
+        self.extras.microtuning = MicrotuningTable::just_intonation_for_key(self.global_key, a4);
+    }
+
+    /// MIDI Tools chain (Chords, Phrases/Arp, Transpose/Quantize).
+    #[must_use]
+    pub fn tools_chain(&self) -> &ToolsChain {
+        &self.extras.tools_chain
+    }
+
+    /// Mutable MIDI Tools chain.
+    pub fn tools_chain_mut(&mut self) -> &mut ToolsChain {
+        &mut self.extras.tools_chain
+    }
+
+    /// Leap (`.nkl`) loop-kit & performance FX runtime.
+    #[must_use]
+    pub fn leap(&self) -> &LeapRuntime {
+        &self.extras.leap
+    }
+
+    /// Mutable Leap runtime.
+    pub fn leap_mut(&mut self) -> &mut LeapRuntime {
+        &mut self.extras.leap
+    }
+
+    /// Completes an async subscription matching `id` with string `payload`.
+    pub fn dispatch_async_subscription(&mut self, id: i32, payload: &str) -> bool {
+        let Some(&(_, sub_slot, _)) = self
+            .async_subs
+            .iter()
+            .find(|s| s.2 != 0 && (s.0 == id || s.0 <= 0))
+        else {
+            return false;
+        };
+        self.extras.async_str_value.set(payload);
+        let slot = u8::try_from(sub_slot.max(0)).unwrap_or(0);
+        self.async_complete(slot, id, crate::queue::Exit::Done);
+        true
     }
 
     /// Marks `group` selected/unselected for `%GROUPS_SELECTED`.
@@ -675,10 +798,26 @@ impl Engine {
         let lfos = plan.groups.iter().map(|g| g.lfos.len()).max().unwrap_or(0);
         let envelopes = plan.groups.iter().map(|g| g.envelopes.len());
         let envelopes = envelopes.max().unwrap_or(0);
+        let max_followers = plan
+            .groups
+            .iter()
+            .map(|g| g.followers.len())
+            .max()
+            .unwrap_or(0);
+        let default_ef = kontra_dsp::dynamics::EnvelopeFollowerSettings {
+            attack_ms: 10.0,
+            release_ms: 100.0,
+            adaption_ms: 0.0,
+            gain_db: 0.0,
+        };
         let voices = (0..pool)
             .map(|_| {
                 let mut voice = Voice::allocate();
                 voice.set_sample_rate(rate);
+                let followers = (0..max_followers)
+                    .map(|_| kontra_dsp::dynamics::EnvelopeFollower::new(default_ef, rate.max(1)))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
                 Slot {
                     voice,
                     note: None,
@@ -696,6 +835,8 @@ impl Engine {
                     release_base: 0,
                     slide: None,
                     start_frame: 0.0,
+                    followers,
+                    follower_vals: vec![0.0f32; max_followers].into_boxed_slice(),
                     #[cfg(feature = "trace")]
                     pending_trace_cc: std::cell::Cell::new(0),
                 }
@@ -740,6 +881,15 @@ impl Engine {
             .iter()
             .map(|f| vec![0u32; f.len()].into_boxed_slice())
             .collect();
+        let mut total_mask_slots = capacity + 1;
+        let co_mask_base: Box<[usize]> = co_frames
+            .iter()
+            .map(|f| {
+                let base = total_mask_slots;
+                total_mask_slots += f.len();
+                base
+            })
+            .collect();
         let linked_cap = 64usize.max(
             plan.scripts
                 .iter()
@@ -778,28 +928,20 @@ impl Engine {
         let dirty_groups = Vec::with_capacity(group_mix.len());
         let bus_dirty_len: Box<[usize]> = vec![0; plan.buses.len()].into_boxed_slice();
         let dirty_buses = Vec::with_capacity(plan.buses.len());
-        let followers: Box<[Box<[kontra_dsp::dynamics::EnvelopeFollower]>]> = shared
-            .iter()
-            .map(|g| {
-                g.followers
-                    .iter()
-                    .map(|f| {
-                        kontra_dsp::dynamics::EnvelopeFollower::new(
-                            kontra_dsp::dynamics::EnvelopeFollowerSettings {
-                                attack_ms: f.attack_ms,
-                                release_ms: f.release_ms,
-                                adaption_ms: f.adaption_ms,
-                                gain_db: f.gain_db,
-                            },
-                            rate.max(1),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice()
-            })
-            .collect();
-        let has_followers = followers.iter().any(|fs| !fs.is_empty());
+        let has_followers = max_followers > 0;
         let follower_scratch = vec![[0.0; 2]; MAX_SPAN as usize].into_boxed_slice();
+        let has_direct_out = shared.iter().any(|g| g.direct_out.is_some());
+        let direct_bypass_mix = vec![[0.0; 2]; MAX_SPAN as usize].into_boxed_slice();
+        let max_direct_stem = shared
+            .iter()
+            .filter_map(|g| g.direct_out)
+            .filter(|&s| s > 0 && s < Plan::STEMS)
+            .max()
+            .map_or(0, usize::from);
+        let direct_stem_mix: Box<[Box<[[f32; 2]]>]> = (0..max_direct_stem)
+            .map(|_| vec![[0.0; 2]; MAX_SPAN as usize].into_boxed_slice())
+            .collect();
+        let direct_stem_dirty = vec![0usize; max_direct_stem].into_boxed_slice();
         let lp_batch_bufs = vec![[[0.0f32; 2]; MAX_SPAN as usize]; 4];
         zone_edits::init_empty_sample();
         let group_evicted = vec![false; plan.groups.len()].into_boxed_slice();
@@ -809,6 +951,7 @@ impl Engine {
                 *dst = Some(ch);
             }
         }
+        let extras = kontra_behaviour::ScriptExtras::new(groups, &plan.groups);
         let voice_pool_scratch =
             racks::pool::VoicePoolScratch::new(buses.len().max(1), MAX_SPAN as usize);
         let mut engine = Self {
@@ -848,6 +991,7 @@ impl Engine {
             voice_scratch: Scratch::allocate(),
             buses,
             pedal: [false; kontra_behaviour::CHANNELS],
+            pedal_raw: [false; kontra_behaviour::CHANNELS],
             sostenuto: [false; kontra_behaviour::CHANNELS],
             stats: Stats::default(),
             vms,
@@ -865,9 +1009,13 @@ impl Engine {
                 .map(kontra_plan::modulation::GroupModIndex::of)
                 .collect(),
             groups: shared,
-            followers,
             has_followers,
             follower_scratch,
+            direct_bypass_mix,
+            direct_bypass_dirty: 0,
+            direct_stem_mix,
+            direct_stem_dirty,
+            has_direct_out,
             lp_batch_bufs,
             voice_pool_scratch,
             glides: [glide::Latest::default(); glide::SCOPES],
@@ -884,8 +1032,9 @@ impl Engine {
             pgs: pgs::Pgs::new(),
             timers,
             stop_waits: Vec::with_capacity(16),
-            masks: GroupMasks::new(capacity + 1, groups),
+            masks: GroupMasks::new(total_mask_slots, groups),
             cb_mask_slot: capacity,
+            co_mask_base,
             selected_groups: vec![true; groups].into(),
             targets_scratch: Vec::with_capacity(capacity),
             warp_scratch: vec![0.0; lfos].into(),
@@ -965,7 +1114,11 @@ impl Engine {
             tick_waits: Vec::with_capacity(128),
             running_co: None,
             pending_multi_pars: Vec::with_capacity(64),
+            extras,
         };
+        for g in &mut engine.groups {
+            g.held.reserve(16);
+        }
         for ch in engine.cc_values.iter_mut() {
             ch[7] = 100;
             ch[11] = 127;
@@ -982,7 +1135,7 @@ impl Engine {
         // their state see its values land again and their callback run once
         // more (a script that restarts was just started on them).
         // ponytail: `on init` reads the preset's values, not the base's own.
-        if plan.recalled && engine.recall == Recall::Keep {
+        if plan.recalled && engine.recall.keeps_state() {
             for (slot, script) in (0u8..).zip(&plan.scripts) {
                 engine.write_saved(slot, &script.restore, &script.restore_texts);
                 engine.persistence_changed(slot);
@@ -1107,7 +1260,9 @@ impl Engine {
     /// [`ir::AudioGraph`] (1 when running the standard stereo bus path).
     #[must_use]
     pub fn output_count(&self) -> usize {
-        self.graph.output_count()
+        self.graph
+            .output_count()
+            .max(1 + self.direct_stem_mix.len())
     }
 
     /// Renders multi-output stereo stems (up to 16 buses: `outputs[0]` is Main Out,
@@ -1135,9 +1290,13 @@ impl Engine {
         }
         let t_script = timing.then(std::time::Instant::now);
         self.ended.clear();
-        for e in input {
-            if !self.queue.push(e.at, Work::Input(e.body)) {
-                self.stats.events_refused += 1;
+        if self.extras.tools_or_leap_active() {
+            self.enqueue_with_k8_tools(input, frames);
+        } else {
+            for e in input {
+                if !self.queue.push(e.at, Work::Input(e.body)) {
+                    self.stats.events_refused += 1;
+                }
             }
         }
         let start = self.now;
@@ -1208,6 +1367,13 @@ impl Engine {
             self.now = until;
         }
         Reroute::finish(&mut self.reroute, &mut self.graph, &mut self.buses);
+        if self.extras.leap.has_active_audio_fx()
+            && let Some(main_out) = outputs.first_mut().and_then(|o| o.get_mut(..frames))
+        {
+            self.extras
+                .leap
+                .process_fx_block(main_out, self.rate as f32, self.tempo);
+        }
         let t_end = timing.then(std::time::Instant::now);
         self.end_silent_notes();
         if let Some(t) = t_end {
@@ -1230,7 +1396,12 @@ impl Engine {
             Work::Resume(slot, co, wait) => {
                 return self.resume_with_bridge(slot, co, wait, due, bridge);
             }
-            Work::Release(note) => return self.end_note(note),
+            Work::Release(note, epoch) => {
+                if self.notes.get(note).is_some_and(|n| n.end_epoch == epoch) {
+                    self.end_note(note);
+                }
+                return;
+            }
             Work::ParentUp(note) => return self.parent_up(note),
             Work::PgsChanged => return self.run_pgs_changed(),
             Work::Controller { controller, value } => {
@@ -1286,8 +1457,31 @@ impl Engine {
     }
 
     fn note_on(&mut self, host: HostNote, velocity: f64, tune: f64) {
+        let ch = usize::from(host.port_channel());
+        if self.plan.sustain_pedal == SustainPedal::SustainNoRetrigger
+            && self.pedal.get(ch) == Some(&true)
+        {
+            let mut hits = std::mem::take(&mut self.hits);
+            self.notes.select(&mut hits, |n| {
+                !n.released && n.host.port_channel() == host.port_channel() && n.key == host.key
+            });
+            let suppressed = !hits.is_empty();
+            for &nr in &hits {
+                if let Some(n) = self.notes.get_mut(nr) {
+                    n.host.id = host.id;
+                    n.host.clap = host.clap;
+                    n.key_up = false;
+                    n.pedal_held = false;
+                }
+            }
+            self.hits = hits;
+            if suppressed {
+                return;
+            }
+        }
         if !self.in_relay {
             self.behaviour.sd3.record_note_on(host.key, self.now.0);
+            self.extras.trigger_control_key(host.key);
             if let Some(v) = self.last_key_velocity.get_mut(usize::from(host.key)) {
                 *v = (velocity.clamp(0.0, 1.0) * 127.0).round().clamp(1.0, 127.0) as u8;
             }
@@ -1548,11 +1742,20 @@ impl Engine {
         }
     }
 
-    /// Ends `note` at the current time, after the running callback returns.
-    pub(crate) fn queue_end(&mut self, note: NoteRef) {
-        if !self.queue.push(self.now, Work::Release(note)) {
+    /// Schedules `note` to end at `at`, superseding any earlier scheduled release.
+    pub(crate) fn queue_end_at(&mut self, note: NoteRef, at: SampleTime) {
+        let Some(n) = self.notes.get_mut(note) else {
+            return;
+        };
+        let next_epoch = n.end_epoch.wrapping_add(1);
+        if self.queue.push(at, Work::Release(note, next_epoch)) {
+            n.end_epoch = next_epoch;
+        } else {
             self.stats.events_refused += 1;
-            self.release(note);
+            if at <= self.now {
+                n.end_epoch = next_epoch;
+                self.release(note);
+            }
         }
     }
 

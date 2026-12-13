@@ -16,10 +16,7 @@ fn opaque_engine_pars_reduced_to_three_ir_pending_controls() {
         })
         .map(|p| p.name)
         .collect();
-    let expected: BTreeSet<&'static str> =
-        ["$ENGINE_PAR_ENVF_ADAPTION", "$ENGINE_PAR_TRANSIENT_SIZE"]
-            .into_iter()
-            .collect();
+    let expected: BTreeSet<&'static str> = BTreeSet::new();
     assert_eq!(opaque, expected, "unexpected opaque pars: {opaque:?}");
 }
 

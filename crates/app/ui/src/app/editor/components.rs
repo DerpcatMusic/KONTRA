@@ -62,7 +62,6 @@ pub(super) fn view(
         .zones
         .iter()
         .filter(|z| z.group == selected_group)
-        .take(64)
         .collect();
     let group_color = part_color(selected_group);
 
@@ -369,9 +368,9 @@ pub(super) fn view(
         detail_items.push(inspector);
     }
 
-    // Compact zone list below
-    let mut list_rows = Vec::new();
-    for z in group_zones.iter().take(16) {
+    // Scrollable zone list below (all zones in the selected group accessible)
+    let mut list_rows = Vec::with_capacity(group_zones.len());
+    for z in &group_zones {
         let z_sel = selected_zone_idx == Some(z.index);
         let row_id = format!("ed-{part}-zone-row-{}", z.index);
         if activated(ui, &row_id) {
@@ -407,7 +406,17 @@ pub(super) fn view(
             .a11y(a11y_button(format!("Select zone {}", z.sample_name))),
         );
     }
-    detail_items.push(col(list_rows).gap(NOTCH).w(Len::Pct(100.)));
+    const ZONE_LIST_MAX_H: f32 = 320.0;
+
+    detail_items.push(
+        col(list_rows)
+            .gap(NOTCH)
+            .w(Len::Pct(100.))
+            .max_h(ZONE_LIST_MAX_H)
+            .scroll_y()
+            .scroll_key((part, selected_group))
+            .id(format!("ed-{part}-zone-list-scroll")),
+    );
 
     col(detail_items)
         .gap(SPACE)

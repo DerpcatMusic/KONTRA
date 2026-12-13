@@ -118,7 +118,22 @@ local function hook_key()
 end
 
 local ui = { Color = ColorType, no_style = {} }
-for _, name in ipairs({ "ZStack", "HStack", "VStack", "Text", "Rectangle", "Image", "Spacer", "Ring", "ForEach", "Canvas", "TextInput" }) do
+for _, name in ipairs({
+	"ZStack",
+	"HStack",
+	"VStack",
+	"ScrollView",
+	"Text",
+	"Rectangle",
+	"RoundedRectangle",
+	"Circle",
+	"Image",
+	"Spacer",
+	"Ring",
+	"ForEach",
+	"Canvas",
+	"TextInput",
+}) do
 	ui[name] = { __primitive = name }
 end
 function ui.create_state(initial)

@@ -27,19 +27,16 @@ pub(super) enum Fx {
     Instrument(usize),
 }
 
-const PER_VOICE: [&str; 12] = [
-    "Gain",
-    "GainMatrix",
-    "ThreeBandShelves",
-    "DigitalEq",
-    "WaveShaper",
-    "DiodeClipper",
-    "Drive",
-    "CompExp",
-    "Compressor",
-    "Redux",
-    "BitCrusher",
-    "AutoWah",
+#[rustfmt::skip]
+const PER_VOICE: &[&str] = &[
+    "Gain", "GainMatrix", "ThreeBandShelves", "DigitalEq", "WaveShaper", "DiodeClipper", "Drive",
+    "CompExp", "Compressor", "Redux", "BitCrusher", "AutoWah", "BiquadFilter",
+    "ParametricEQ", "MoogFilter", "IIRLFOFilter", "UviFilter", "MoogLadder", "ARP4023",
+    "MS20Dual", "SKF", "SVF", "Steiner", "DigitalFilter", "BrickwallFilter", "CrossOverFilter",
+    "HighpassFilterRL", "FxFilter", "VowelFilter", "Vowels", "FormantCrusher", "WahWah", "Pultec",
+    "Tilt", "BigMuffTone", "ToneStack", "ThreeBandEq", "TwoBandEq", "LA2A", "FETCompressor",
+    "FeedbackCompressor", "FeedforwardCompressor", "SmoothOverdrive", "Exciter", "TSDrive",
+    "DoubleDrive", "UviDrive", "Redux2", "Retro", "WavefolderFX", "TalkBox", "Rez",
 ];
 const BUS_DIRECT_TAGS: [&str; 5] = [
     "Gain",

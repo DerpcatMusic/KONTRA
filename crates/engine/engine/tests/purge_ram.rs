@@ -229,23 +229,40 @@ fn purge_group_on_audio_thread_evicts_and_unpurge_reloads_with_zero_rt_alloc_or_
     );
 
     // Trigger purge_group(0, 0) via CC1=0 on the audio thread: zero allocs and zero deallocs!
+    // While the group's active voice is still completing its 10 ms fade, drain_purges defers
+    // eviction so the voice never hard-cuts mid-fade (C4).
     let cc0 = Timed {
         at: SampleTime(0),
         body: Event::Ump([(0x20u32 << 24) | (0xB0u32 << 16) | (1 << 8), 0]),
     };
     COUNT.with(|c| c.set(Some(0)));
     engine.process(&mut out, &[cc0]);
-    let mut first_purge = None;
+    let mut deferred = None;
     engine.drain_purges(|p| {
-        first_purge = Some(p);
+        deferred = Some(p);
         true
     });
+    assert!(
+        deferred.is_none(),
+        "drain_purges must defer while group 0 voice is still fading out"
+    );
+    let mut first_purge = None;
+    for _ in 0..16 {
+        engine.process(&mut out, &[]);
+        engine.drain_purges(|p| {
+            first_purge = Some(p);
+            true
+        });
+        if first_purge.is_some() {
+            break;
+        }
+    }
     let rt_ops = COUNT.with(|c| c.replace(None)).unwrap();
     assert_eq!(
         rt_ops, 0,
-        "audio-thread purge + drain must not allocate or free"
+        "audio-thread purge + fade + drain must not allocate or free"
     );
-    let p = first_purge.expect("purge_group(0, 0) must enqueue a Purge request");
+    let p = first_purge.expect("purge_group(0, 0) must drain once fade completes");
 
     // Off audio thread: build evicted plan, complete purge, and drop the old plan off-thread!
     let mut evicted_plan = (**engine.plan()).clone();

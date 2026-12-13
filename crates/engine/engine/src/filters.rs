@@ -122,6 +122,14 @@ pub(crate) fn build_chains_for(
             if !sections.iter().any(|(_, e)| sounds(e)) && split.is_none() {
                 return None;
             }
+            let direct_out = groups.get(g).and_then(|g| g.direct_out);
+            if let Some(direct) = direct_out {
+                let mut chain = Chain::new(usize::MAX, sections, make_group_rack(g), rate);
+                chain.graph_group = Some(g);
+                chain.direct_out = Some(direct);
+                chains.push(chain);
+                return u16::try_from(chains.len() - 1).ok();
+            }
             if has_graph {
                 let mut chain = Chain::new(usize::MAX, sections, make_group_rack(g), rate);
                 (chain.graph_group, chain.to_graph_group) = (Some(g), true);
@@ -140,17 +148,19 @@ pub(crate) fn build_chains_for(
         })
         .collect();
     for n in 0..chains.len() {
-        let Some((sections, own, graph_group)) = chains
+        let Some((sections, own, graph_group, direct_out)) = chains
             .get(n)
-            .map(|c| (c.sections.clone(), c.owner(), c.graph_group))
+            .map(|c| (c.sections.clone(), c.owner(), c.graph_group, c.direct_out))
         else {
             continue;
         };
+        if direct_out.is_some() {
+            continue;
+        }
         for bus in 0..bus_count {
-            if !chains
-                .iter()
-                .any(|c| c.bus == bus && c.sections == sections && c.owner() == own)
-            {
+            if !chains.iter().any(|c| {
+                c.bus == bus && c.sections == sections && c.owner() == own && c.direct_out.is_none()
+            }) {
                 let mut twin =
                     Chain::new(bus, sections.clone(), own.and_then(make_group_rack), rate);
                 twin.graph_group = graph_group;
@@ -202,6 +212,18 @@ macro_rules! mix_buf {
                     *d = (*d).max($len);
                 }
                 $e.aux_mix.get_mut($idx).and_then(|b| b.get_mut(..$len))
+            }
+            4 => {
+                $e.direct_bypass_dirty = $e.direct_bypass_dirty.max($len);
+                $e.direct_bypass_mix.get_mut(..$len)
+            }
+            5 => {
+                if let Some(d) = $e.direct_stem_dirty.get_mut($idx) {
+                    *d = (*d).max($len);
+                }
+                $e.direct_stem_mix
+                    .get_mut($idx)
+                    .and_then(|b| b.get_mut(..$len))
             }
             _ => {
                 mark_dirty(
@@ -444,7 +466,11 @@ impl Engine {
         can_batch: bool,
     ) -> bool {
         use crate::racks::pool::{self, VOICE_PARALLEL_THRESHOLD};
-        if !can_batch || self.has_followers || live_end < VOICE_PARALLEL_THRESHOLD {
+        if !can_batch
+            || self.has_followers
+            || self.has_direct_out
+            || live_end < VOICE_PARALLEL_THRESHOLD
+        {
             return false;
         }
         #[cfg(feature = "trace")]
@@ -629,7 +655,12 @@ impl Engine {
     #[inline]
     fn classify_voice_batch(&self, index: usize, zone_idx: usize) -> Option<VoiceBatchPlan> {
         let g = self.plan.zones.get(zone_idx).map(|z| z.group as usize)?;
-        if self.has_followers && self.followers.get(g).is_some_and(|fs| !fs.is_empty()) {
+        if self.has_followers
+            && self
+                .groups
+                .get(g)
+                .is_some_and(|gr| !gr.followers.is_empty())
+        {
             return None;
         }
         #[cfg(feature = "trace")]
@@ -927,8 +958,8 @@ impl Engine {
         let group = self.plan.zones.get(zone_idx).map(|z| z.group as usize);
         let has_followers = self.has_followers
             && group
-                .and_then(|g| self.followers.get(g))
-                .is_some_and(|fs| !fs.is_empty());
+                .and_then(|g| self.groups.get(g))
+                .is_some_and(|gr| !gr.followers.is_empty());
         let Some((target_kind, chain_or_bus)) = self.voice_mix_target(zone_idx, note, has_graph)
         else {
             return;
@@ -992,12 +1023,17 @@ impl Engine {
         }
         if has_followers
             && let Some(g) = group
+            && let Some(n_ef) = self.groups.get(g).map(|gr| gr.followers.len())
             && let Some(tap) = self.follower_scratch.get(..len)
         {
-            if let Some(fs) = self.followers.get_mut(g) {
-                for ef in fs.iter_mut() {
-                    ef.process(tap);
-                }
+            for (ef, val) in slot
+                .followers
+                .iter_mut()
+                .zip(slot.follower_vals.iter_mut())
+                .take(n_ef)
+            {
+                ef.process(tap);
+                *val = ef.value();
             }
             kontra_dsp::core::simd::mix_scaled_stereo(mix, tap, 1.0, 1.0);
         }
@@ -1022,6 +1058,13 @@ impl Engine {
     }
 
     pub(crate) fn mix_chains(&mut self, len: usize) {
+        for (tap, send) in self.taps.iter_mut().zip(self.sends.iter()) {
+            if send.active()
+                && let Some(slice) = tap.get_mut(..len)
+            {
+                slice.fill([0.0; 2]);
+            }
+        }
         let (tempo, has_graph) = (self.tempo, self.graph_groups());
         for chain in &mut self.chains {
             if !chain.live && !chain.ringing {
@@ -1042,9 +1085,25 @@ impl Engine {
                 continue;
             };
             if let Some((_, rack)) = &mut chain.group {
-                rack.process(mix, &mut [], tempo);
+                rack.process(mix, &mut self.taps, tempo);
             }
-            if has_graph && to_graph_group {
+            if let Some(direct) = chain.direct_out {
+                if direct > 0
+                    && let Some(stem) = usize::from(direct - 1).checked_sub(0)
+                    && let Some(out) = self
+                        .direct_stem_mix
+                        .get_mut(stem)
+                        .and_then(|b| b.get_mut(..len))
+                {
+                    if let Some(d) = self.direct_stem_dirty.get_mut(stem) {
+                        *d = (*d).max(len);
+                    }
+                    kontra_dsp::core::simd::mix_scaled_stereo(out, mix, 1.0, 1.0);
+                } else if let Some(out) = self.direct_bypass_mix.get_mut(..len) {
+                    self.direct_bypass_dirty = self.direct_bypass_dirty.max(len);
+                    kontra_dsp::core::simd::mix_scaled_stereo(out, mix, 1.0, 1.0);
+                }
+            } else if has_graph && to_graph_group {
                 if let Some(g) = owner
                     && let Some(out) = self.group_mix.get_mut(g).and_then(|m| m.get_mut(..len))
                 {
@@ -1369,16 +1428,13 @@ fn classify_voice_batch_slot(
             crate::voice_rack::Kind::Filter(svf) => match svf.lp_simd_stages() {
                 1 => StageTag::Lp2,
                 2 => StageTag::Lp4,
-                _ if svf.is_full_simd_eligible() => {
-                    if matches!(e.kind, ir::EffectKind::Filter(ir::Filter { stages: 2, .. })) {
-                        StageTag::SvfFull2
-                    } else {
-                        StageTag::SvfFull1
-                    }
-                }
-                _ if svf.is_sallen_key_simd_eligible() => StageTag::SallenKey,
-                _ if svf.is_ar_lp_simd_eligible() => StageTag::ArLp,
-                _ => return None,
+                _ => match svf.full_simd_stages() {
+                    1 => StageTag::SvfFull1,
+                    2 => StageTag::SvfFull2,
+                    _ if svf.is_sallen_key_simd_eligible() => StageTag::SallenKey,
+                    _ if svf.is_ar_lp_simd_eligible() => StageTag::ArLp,
+                    _ => return None,
+                },
             },
             crate::voice_rack::Kind::Eq(_) => StageTag::Eq,
             crate::voice_rack::Kind::Overdrive(od) => {
@@ -1424,7 +1480,7 @@ fn classify_voice_batch_slot(
     let mode = if any_post {
         BatchMode::PostOrCommuted
     } else {
-        if tracing || slot.voice.is_ending() {
+        if tracing || slot.voice.is_ending() || slot.voice.is_culled() {
             return None;
         }
         let cur = slot.voice.current_gain();
@@ -1475,8 +1531,23 @@ fn resolve_voice_target(
         ));
     }
     let redirect = raw_redirect.map(usize::from).filter(|&b| b < buses_len);
-    let bus = redirect.unwrap_or_else(|| zone.map_or(0, |z| crate::plan::bus(groups, z)));
     let grp_chain = group.and_then(|g| group_chain.get(g).copied().flatten());
+    if redirect.is_none()
+        && let Some(direct) = group.and_then(|g| groups.get(g)).and_then(|g| g.direct_out)
+    {
+        if let Some(c) = grp_chain
+            && chains
+                .get(usize::from(c))
+                .is_some_and(|ch| ch.direct_out == Some(direct))
+        {
+            return Some((0, usize::from(c), usize::MAX, false));
+        }
+        if direct == 0 || usize::from(direct - 1) >= usize::from(crate::Plan::STEMS) {
+            return Some((4, 0, usize::MAX, false));
+        }
+        return Some((5, usize::from(direct - 1), usize::MAX, false));
+    }
+    let bus = redirect.unwrap_or_else(|| zone.map_or(0, |z| crate::plan::bus(groups, z)));
     if has_graph {
         if let Some(target_bus) = redirect {
             match grp_chain.and_then(|c| on_bus(chains, usize::from(c), target_bus)) {

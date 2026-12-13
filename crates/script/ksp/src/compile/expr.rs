@@ -222,6 +222,7 @@ impl<'a> Compiler<'a> {
                 Bin::Sub => (Op::FSub, Ty::Real),
                 Bin::Mul => (Op::FMul, Ty::Real),
                 Bin::Div => (Op::FDiv, Ty::Real),
+                Bin::Mod => (Op::FMod, Ty::Real),
                 _ => (Op::FCmp(cmp_op(op).ok_or_else(mismatch)?), Ty::Bool),
             },
             _ => return Err(mismatch()),
@@ -399,10 +400,13 @@ impl<'a> Compiler<'a> {
                 self.emit(Op::Int(ui_id(v)));
                 return Ok(Some(Ty::Int));
             }
-            Builtin::MakePersistent | Builtin::MakeInstrPersistent => {
+            Builtin::MakePersistent
+            | Builtin::MakeInstrPersistent
+            | Builtin::Pers
+            | Builtin::Instpers => {
                 let (v, _) = self.named(arg(0)?)?;
                 if let Some(var) = self.vars.get_mut(v) {
-                    var.persistence = if b == Builtin::MakePersistent {
+                    var.persistence = if matches!(b, Builtin::MakePersistent | Builtin::Pers) {
                         Persistence::Snapshot
                     } else {
                         Persistence::Instrument
@@ -410,7 +414,30 @@ impl<'a> Compiler<'a> {
                 }
                 return Ok(None);
             }
-            Builtin::WatchVar | Builtin::WatchArrayIdx => return Ok(None),
+            Builtin::WatchVar => {
+                let (v, _) = self.named(arg(0)?)?;
+                let home = self.var(v)?.home;
+                match home {
+                    Home::Cell(cell) => {
+                        self.emit(Op::Int(cell as i32));
+                        self.emit(Op::Load(cell));
+                    }
+                    _ => {
+                        self.emit(Op::Int(v as i32));
+                        self.emit(Op::Int(0));
+                    }
+                }
+                self.host(Action::WatchVar, 2, 0, Returns::Nothing);
+                return Ok(None);
+            }
+            Builtin::WatchArrayIdx => {
+                let (v, _) = self.named(arg(0)?)?;
+                let (base, len) = self.var(v)?.array().unwrap_or((0, 0));
+                self.emit_all([Op::Int(base as i32), Op::Int(len as i32)]);
+                self.expr_as(arg(1)?, Ty::Int)?;
+                self.host(Action::WatchArrayIdx, 3, 0, Returns::Nothing);
+                return Ok(None);
+            }
             Builtin::NumElements => return self.num_elements(arg(0)?),
             Builtin::ReadPersistentVar => {
                 let (v, _) = self.named(arg(0)?)?;

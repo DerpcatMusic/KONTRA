@@ -273,6 +273,7 @@ def _collect_real_engine_tests(repo_root: pathlib.Path) -> tuple[list[rust_scan.
         repo_root / "crates/app/host/tests",
         repo_root / "crates/engine/engine/tests",
         repo_root / "crates/format/kontakt/tests",
+        repo_root / "crates/format/uvi/tests",
     ]
     for r in roots:
         if not r.is_dir():
@@ -368,6 +369,90 @@ def _detect_kontakt_disqualifiers(repo_root: pathlib.Path) -> dict[str, str]:
             ):
                 bad["kontakt.ksp.cmd.watch_var"] = "0-op compiler no-op"
                 bad["kontakt.ksp.cmd.watch_array_idx"] = "0-op compiler no-op"
+
+    # 7. Dead-stored / readback-only $CONTROL_PAR_* controls: any CONTROL_PAR listed
+    #    only in face/src/lib.rs CARRIED (without a real consumer in widget.rs,
+    #    script-ui, ui-view, ui, or plugin) or NKS_* metadata-only controls MUST NOT
+    #    receive L2 from readback-only `control_pars_*.kspp` probes.
+    bad.update(_detect_dead_stored_control_pars(repo_root))
+
+    return bad
+
+
+# KSP query/state control parameters computed directly by `crates/engine/script-ui/src/`
+# via numeric IDs rather than string names.
+_SCRIPT_UI_COMPUTED_CONTROL_PARS = frozenset(
+    {
+        "CONTROL_PAR_CUSTOM_ID",
+        "CONTROL_PAR_NUM_ITEMS",
+        "CONTROL_PAR_SELECTED_ITEM_IDX",
+        "CONTROL_PAR_KEY_SHIFT",
+        "CONTROL_PAR_KEY_ALT",
+        "CONTROL_PAR_KEY_CONTROL",
+        "CONTROL_PAR_TEXTLINE",
+        "CONTROL_PAR_TYPE",
+    }
+)
+
+
+def _is_readback_only_control_probe(rel_path: str) -> bool:
+    """True when `rel_path` is a readback-only `control_pars_*.kspp` probe that
+    tests `set_control_par`/`get_control_par` storage without UI/host execution."""
+    return rel_path.startswith("tools/kontakt-oracle/probes/ksp/control_par")
+
+
+def _detect_dead_stored_control_pars(repo_root: pathlib.Path) -> dict[str, str]:
+    """Detect `$CONTROL_PAR_*` symbols that are dead-stored/no-op (no live UI/host consumer)."""
+    bad: dict[str, str] = {}
+    face_lib = repo_root / "crates/app/face/src/lib.rs"
+    if not face_lib.is_file():
+        return bad
+    face_txt = rust_scan.strip_rust_comments(face_lib.read_text(encoding="utf-8", errors="ignore"))
+
+    # Collect active runtime consumers (excluding face/src/lib.rs allow-lists & host/src/script.rs law table).
+    consumer_chunks: list[str] = []
+    for d in (
+        "crates/app/face/src",
+        "crates/app/ui-view/src",
+        "crates/app/ui/src",
+        "crates/engine/script-ui/src",
+        "crates/engine/behaviour/src",
+        "crates/engine/engine/src",
+        "plugin/src",
+    ):
+        base = repo_root / d
+        if not base.is_dir():
+            continue
+        for p in sorted(base.rglob("*.rs")):
+            if p.name == "tests.rs":
+                continue
+            rel = p.relative_to(repo_root).as_posix()
+            txt = rust_scan.strip_rust_comments(p.read_text(encoding="utf-8", errors="ignore"))
+            if rel == "crates/app/face/src/lib.rs":
+                # Strip the passive CARRIED/MAPPED allow-list arrays; keep COLORS, STATE_FONTS, and logic.
+                txt = re.sub(r"const\s+(?:CARRIED|MAPPED)\s*:\s*&\[&str\]\s*=\s*&\[.*?\];", "", txt, flags=re.S)
+            consumer_chunks.append(txt)
+    consumers = "\n".join(consumer_chunks)
+
+    # Check every entry in face/src/lib.rs CARRIED: if neither script-ui computed nor consumed, disqualify.
+    m_carried = re.search(r"const\s+CARRIED\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];", face_txt, re.S)
+    if m_carried:
+        for bare in re.findall(r'"\$(CONTROL_PAR_[A-Z0-9_]+)"', m_carried.group(1)):
+            if bare in _SCRIPT_UI_COMPUTED_CONTROL_PARS:
+                continue
+            if bare == "CONTROL_PAR_IDENTIFIER" and "find_control_by_identifier" in consumers:
+                continue
+            if bare == "CONTROL_PAR_NONE" and "ParRead::Unset" in consumers:
+                continue
+            if bare not in consumers:
+                bad[f"kontakt.ctrlpar.{bare}"] = (
+                    "dead-stored/no-op control_par (no live UI/host consumer; readback-only .kspp probe disqualified)"
+                )
+
+    # Check NKS control parameters: stored as passive metadata without NKS2 runtime behavior.
+    for bare in ("CONTROL_PAR_NKS_TYPE", "CONTROL_PAR_NKS_STYLE", "CONTROL_PAR_NKS_NUM_VALUES", "CONTROL_PAR_NKS_STR_VALUES"):
+        if bare not in consumers:
+            bad[f"kontakt.ctrlpar.{bare}"] = "passive NKS2 metadata only (no NKS2 host/browser runtime)"
 
     return bad
 
@@ -567,8 +652,9 @@ def compute_ledger(
                 tbl,
             ):
                 if m.group(4) != "Unread":
-                    words = [w for w in re.findall(r"[a-z0-9]+", m.group(3).lower()) if w != "legacy"]
-                    eff_ir_ok.add("_".join(words))
+                    fx_name = m.group(3)
+                    words = [w for w in re.findall(r"[a-z0-9]+", fx_name.lower()) if w != "legacy"]
+                    eff_ir_ok.add("reverb2" if fx_name == "Reverb" else "_".join(words))
 
     # Kontakt callbacks wired in plan/src/script.rs
     plan_script_path = repo_root / "crates/engine/plan/src/script.rs"
@@ -581,11 +667,23 @@ def compute_ledger(
     # Kontakt UI control pars & event pars handled in real non-comment Rust code
     ui_text = "\n".join(
         rust_scan.strip_rust_comments(p.read_text(encoding="utf-8", errors="ignore"))
-        for d in ("crates/app/face/src", "crates/app/ui/src", "crates/engine/script-ui/src", "crates/app/host/src")
+        for d in (
+            "crates/app/face/src",
+            "crates/app/ui/src",
+            "crates/engine/script-ui/src",
+            "crates/engine/engine/src",
+            "crates/app/host/src",
+        )
         if (repo_root / d).is_dir()
         for p in sorted((repo_root / d).rglob("*.rs"))
     )
     handled_ctrl_pars = set(re.findall(r'"\$((?:CONTROL_PAR|UI_WF_PROP|UI_WAVEFORM|NI_MOUSE)[A-Z0-9_]*)"', ui_text))
+    for c_const, c_par in (
+        ("control::KEY", "CONTROL_PAR_KEY"),
+        ("control::WAVETABLE", "CONTROL_PAR_WAVETABLE"),
+    ):
+        if c_const in ui_text:
+            handled_ctrl_pars.add(c_par)
 
     ev_src = "\n".join(
         rust_scan.strip_rust_comments((repo_root / rel).read_text(encoding="utf-8", errors="ignore"))
@@ -597,7 +695,7 @@ def compute_ledger(
         if (repo_root / rel).is_file()
     )
     event_const_map = {
-        "VOLUME": ("EVENT_PAR_VOLUME",),
+        "VOLUME": ("EVENT_PAR_VOLUME", "EVENT_PAR_VOL"),
         "PAN": ("EVENT_PAR_PAN",),
         "TUNE": ("EVENT_PAR_TUNE",),
         "NOTE": ("EVENT_PAR_NOTE",),
@@ -608,19 +706,24 @@ def compute_ledger(
         "MOD_VALUE": ("EVENT_PAR_MOD_VALUE_ID",),
         "MOD_VALUE_EX": ("EVENT_PAR_MOD_VALUE_EX_ID",),
         "CUSTOM": ("EVENT_PAR_CUSTOM",),
-        "CUSTOM_LAST": ("EVENT_PAR_0", "EVENT_PAR_1", "EVENT_PAR_2", "EVENT_PAR_3"),
+        "CUSTOM_LAST": ("EVENT_PAR_0", "EVENT_PAR_1", "EVENT_PAR_2", "EVENT_PAR_3", "EVENT_PAR_#"),
         "ZONE_SLOT": ("EVENT_PAR_ZONE_SLOT",),
         "PLAY_POS": ("EVENT_PAR_PLAY_POS",),
         "ZONE_ID": ("EVENT_PAR_ZONE_ID",),
-        "MIDI_CHANNEL": ("EVENT_PAR_MIDI_CHANNEL",),
+        "MIDI_CHANNEL": ("EVENT_PAR_MIDI_CHANNEL", "EVENT_PAR_MIDI_CHANNNEL"),
         "MIDI_COMMAND": ("EVENT_PAR_MIDI_COMMAND",),
         "MIDI_BYTE_1": ("EVENT_PAR_MIDI_BYTE_1",),
-        "MIDI_BYTE_2": ("EVENT_PAR_MIDI_BYTE_2",),
+        "MIDI_BYTE_2": ("EVENT_PAR_MIDI_BYTE_2", "EVENT_PAR_MIDI_BYTE_#"),
         "POS": ("EVENT_PAR_POS",),
         "TRACK_NR": ("EVENT_PAR_TRACK_NR",),
         "NOTE_LENGTH": ("EVENT_PAR_NOTE_LENGTH",),
         "ID": ("EVENT_PAR_ID",),
         "START_OFFSET": ("EVENT_PAR_START_OFFSET",),
+        "OUTPUT_INDEX": ("EVENT_PAR_OUTPUT_INDEX",),
+        "OUTPUT_TYPE": ("EVENT_PAR_OUTPUT_TYPE",),
+        "MPE_PITCH": ("EVENT_PAR_MPE_PITCH",),
+        "MPE_PRESSURE": ("EVENT_PAR_MPE_PRESSURE",),
+        "MPE_SLIDE": ("EVENT_PAR_MPE_SLIDE",),
     }
     handled_ev_pars: set[str] = set()
     for c in re.findall(r"\bevent::([A-Z0-9_]+)\b", ev_src):
@@ -651,7 +754,11 @@ def compute_ledger(
         for p in sorted((repo_root / "crates/format/uvi/src").rglob("*.rs"))
         if p.name != "tests.rs"
     )
-    uvi_elements_tsv = {r["name"]: r.get("coverage", "") for r in _read_tsv(repo_root / "docs/parity/snapshots/uvi-elements.tsv")}
+    uvi_elements_tsv = {
+        r["name"]: r.get("coverage", "")
+        for r in _read_tsv(repo_root / "docs/parity/snapshots/uvi-elements.tsv")
+        if r.get("kind") == "element"
+    }
 
     # Corpus cleanliness for L4 (currently 0/11 Kontakt and 0/660 UVI unless corpus-census proves 100%)
     corpus_clean_fmt: dict[str, bool] = {"kontakt": False, "uvi": False}
@@ -792,21 +899,26 @@ def compute_ledger(
         add_entry(sid, "kontakt", "ksp.event_pars", name, wired, l2, "", "kontakt.event_pars", name)
 
     # 6. $CONTROL_PAR_* (94)
+    # Dead-stored/no-op controls are disqualified from L2 even if readback-only
+    # `control_pars_*.kspp` probes match them.
     for item in k_abi["control_pars"]:
         bare = item["bare"]
         name = item["name"]
         sid = f"kontakt.ctrlpar.{bare}"
-        wired = bare in handled_ctrl_pars
+        disq = k_disq.get(sid, "")
+        wired = (bare in handled_ctrl_pars) and not disq
         l2 = None
-        if wired:
+        if wired and not disq:
             rx = re.compile(rf"\${re.escape(bare)}\b", re.I)
             for prel, ptxt, psha in measured_probes:
                 if rx.search(ptxt):
+                    if _is_readback_only_control_probe(prel) and disq:
+                        continue
                     l2 = {"test_id": f"crates/app/host/tests/oracle_probes.rs::{prel}", "source_sha256": psha}
                     break
             if not l2:
                 l2 = _find_matching_test(ksp_tests, test_hashes, rx)
-        add_entry(sid, "kontakt", "ksp.control_pars", name, wired, l2, "", "kontakt.control_pars", name)
+        add_entry(sid, "kontakt", "ksp.control_pars", name, wired, l2, disq, "kontakt.control_pars", name)
 
     # 7. $ZONE_PAR_* (19)
     for item in k_abi["zone_pars"]:
@@ -899,6 +1011,10 @@ def compute_ledger(
             tpath = hit["test_name"].split("::", 1)[0]
             l2 = {"test_id": hit["test_name"], "source_sha256": _sha256_file(repo_root / tpath)}
         add_entry(sid, "kontakt", "dsp.fx_modules", name, wired, l2)
+
+    # 12. Kontakt Host / Multi / Bank / Automation / MIDI-Learn / Snapshot / Resource / Format rows
+    for h_sid, h_name, h_wired, h_l2, h_disq in _evaluate_kontakt_host_rows(repo_root):
+        add_entry(h_sid, "kontakt", "host.runtime", h_name, h_wired, h_l2, h_disq)
 
     # ---------------- UVI ----------------
     # 1. UVI Lua Callbacks (14)
@@ -1000,6 +1116,247 @@ def compute_ledger(
         },
         "entries": entries,
     }
+
+
+def _find_rust_unit_test_receipt(
+    repo_root: pathlib.Path,
+    rel_paths: tuple[str, ...],
+    fn_pattern: str,
+) -> dict[str, str] | None:
+    """Find a non-ignored Rust `#[test]` matching `fn_pattern` in `rel_paths`."""
+    rx = re.compile(fn_pattern)
+    for rel in rel_paths:
+        p = repo_root / rel
+        if not p.is_file():
+            continue
+        src = p.read_text(encoding="utf-8", errors="ignore")
+        for fn in rust_scan.extract_rust_test_functions(src, rel):
+            if rx.search(fn.fn_name):
+                return {"test_id": f"{rel}::{fn.fn_name}", "source_sha256": _sha256_file(p)}
+    return None
+
+
+def _evaluate_kontakt_host_rows(
+    repo_root: pathlib.Path,
+) -> list[tuple[str, str, bool, dict[str, str] | None, str]]:
+    """Evaluate Host / Multi / Bank / Automation / MIDI-Learn / Snapshot / Resource / Format parity rows."""
+    def _has(rel: str, needle: str) -> bool:
+        p = repo_root / rel
+        return p.is_file() and needle in rust_scan.strip_rust_comments(p.read_text(encoding="utf-8", errors="ignore"))
+
+    rows: list[tuple[str, str, bool, dict[str, str] | None, str]] = []
+
+    # 1. .nkb Bank Program Change Switching
+    nkb_wired = _has("crates/app/host/src/rack.rs", "select_bank_program") and _has(
+        "crates/app/host/src/rack/audio.rs", "midi_program_change"
+    )
+    nkb_l2 = (
+        _find_rust_unit_test_receipt(
+            repo_root,
+            ("crates/app/host/tests/rack.rs", "crates/app/host/src/rack.rs"),
+            r"bank_program_change|nkb_bank",
+        )
+        if nkb_wired
+        else None
+    )
+    rows.append(("kontakt.host.nkb_bank_switching", ".nkb Bank Program Change Switching", nkb_wired, nkb_l2, ""))
+
+    # 2. .nkm Multi 64-Part Cap + Aux/Output Strips + MIDI Ports A-D
+    nkm_wired = (
+        _has("crates/model/protocol/src/lib.rs", "MAX_PARTS: usize = 64")
+        and _has("crates/app/host/src/rack.rs", "apply_multi_metadata")
+        and _has("crates/app/host/src/rack/audio.rs", "listens_mapped")
+    )
+    nkm_l2 = (
+        _find_rust_unit_test_receipt(
+            repo_root,
+            ("crates/app/host/tests/rack.rs", "crates/app/host/src/rack.rs"),
+            r"multi_64_parts|nkm_port_and_aux",
+        )
+        if nkm_wired
+        else None
+    )
+    rows.append(("kontakt.host.nkm_multi_64_parts", ".nkm Multi 64-Part Cap, Aux Strips & MIDI Ports", nkm_wired, nkm_l2, ""))
+
+    # 3. Host Automation Pool (>= 512) + ui_xy + exclude latching ui_button
+    auto_wired = (
+        _has("crates/app/host/src/rack/macros.rs", "MACROS: usize = 512")
+        and _has("plugin/src/macros.rs", "Kind::Xy")
+        and _has("plugin/src/macros.rs", "Kind::Button { .. } => None")
+    )
+    auto_l2 = (
+        _find_rust_unit_test_receipt(
+            repo_root,
+            ("plugin/src/macros.rs", "plugin/src/tests.rs"),
+            r"xy_axes_and_excludes_latching_button|automation_ids_take_their_slots",
+        )
+        if auto_wired
+        else None
+    )
+    rows.append(("kontakt.host.automation_slots", "Host Automation Pool (>=512), ui_xy & ui_button Guard", auto_wired, auto_l2, ""))
+
+    # 4. MIDI CC Learn (Arm -> Bind -> Drive -> Save/Restore -> Unlearn)
+    cc_wired = (
+        _has("crates/app/host/src/rack.rs", "arm_cc_learn")
+        and _has("crates/app/host/src/rack/audio.rs", "handle_midi_cc")
+        and _has("crates/app/host/src/state.rs", "cc_bindings")
+    )
+    cc_l2 = (
+        _find_rust_unit_test_receipt(
+            repo_root,
+            ("crates/app/host/tests/rack.rs", "crates/app/host/src/rack.rs"),
+            r"midi_cc_learn",
+        )
+        if cc_wired
+        else None
+    )
+    rows.append(("kontakt.host.midi_cc_learn", "MIDI CC Learn (Arm, Bind, Drive, Save/Restore, Unlearn)", cc_wired, cc_l2, ""))
+
+    # 5. .nksn Snapshots & Persistence (recall + save; set_snapshot_type 2|3 save scope still partial)
+    snap_wired = _has("crates/format/kontakt/src/snapshot.rs", "pub fn save") and _has(
+        "crates/engine/engine/src/recall.rs", "Recall"
+    )
+    rows.append(("kontakt.host.nksn_snapshots", ".nksn Snapshots & Persistence Recall", snap_wired, None, ""))
+
+    # 6. Resource Containers (Loose Resources/ precedence + Documents/Factory fallback)
+    res_wired = _has("crates/format/kontakt/src/resources.rs", "kontakt_fallback_dirs") and _has(
+        "crates/format/kontakt/src/resources.rs", "loose_sources"
+    )
+    res_l2 = (
+        _find_rust_unit_test_receipt(
+            repo_root,
+            ("crates/format/kontakt/src/resources.rs",),
+            r"documents_fallback|loose_resources_precedence|fallback",
+        )
+        if res_wired
+        else None
+    )
+    rows.append(("kontakt.host.resource_containers", "Resource Containers (Loose Precedence & Documents Fallback)", res_wired, res_l2, ""))
+
+    # 7. Legacy Kontakt 1-4.1 XML .nki Loading
+    xml_wired = _has("crates/format/kontakt/src/container.rs", "opened_or_xml") and _has(
+        "crates/format/kontakt/src/lib.rs", "translate_xml_preset"
+    )
+    xml_l2 = (
+        _find_rust_unit_test_receipt(
+            repo_root,
+            ("crates/format/kontakt/src/lib.rs", "crates/format/kontakt/src/container.rs"),
+            r"legacy_xml_nki",
+        )
+        if xml_wired
+        else None
+    )
+    rows.append(("kontakt.host.legacy_xml_nki", "Kontakt 1-4.1 Legacy XML .nki Loader", xml_wired, xml_l2, ""))
+
+    # 8. Kontakt 8 "Kon8" Container Header
+    kon8_wired = _has("vendor/ni-file/src/kontakt/schemas/preset.rs", '"Kon8"')
+    kon8_l2 = (
+        _find_rust_unit_test_receipt(
+            repo_root,
+            ("vendor/ni-file/src/kontakt/schemas/preset.rs",),
+            r"nis_readers_known_instrument_schemas",
+        )
+        if kon8_wired
+        else None
+    )
+    rows.append(("kontakt.host.kon8_header", 'Kontakt 8 "Kon8" Container Schema', kon8_wired, kon8_l2, ""))
+
+    # 9. BMP Artwork Decoder
+    bmp_wired = _has("crates/app/ui-pictures/src/lib.rs", "fn bmp(")
+    bmp_l2 = (
+        _find_rust_unit_test_receipt(
+            repo_root,
+            ("crates/app/ui-pictures/src/lib.rs",),
+            r"bmp",
+        )
+        if bmp_wired
+        else None
+    )
+    rows.append(("kontakt.host.bmp_pictures", "BMP Artwork Decoder (Legacy Skins)", bmp_wired, bmp_l2, ""))
+
+    # 10. ui_label MIDI Drag-Out Export
+    dnd_wired = (
+        _has("crates/app/face/src/widget.rs", "CONTROL_PAR_DND_BEHAVIOUR")
+        and _has("crates/app/host/src/rack.rs", "request_midi_export")
+        and _has("plugin/src/editor.rs", "ui.drag_files")
+    )
+    dnd_l2 = (
+        _find_rust_unit_test_receipt(
+            repo_root,
+            ("crates/app/host/tests/rack.rs", "crates/app/face/src/lib.rs"),
+            r"midi_drag_out|midi_export",
+        )
+        if dnd_wired
+        else None
+    )
+    rows.append(("kontakt.host.midi_drag_export", "ui_label MIDI Drag-Out Export", dnd_wired, dnd_l2, ""))
+
+    # 11. Kontakt 8 NKS2 Navigation Runtime
+    nks_wired = (
+        _has("crates/engine/behaviour/src/nks_nav.rs", "struct NksNavState")
+        and _has("crates/app/face/src/nks.rs", "struct NksNavSnapshot")
+        and _has("crates/engine/engine/src/runtime.rs", "SetNksNavPar")
+    )
+    nks_l2 = (
+        _find_rust_unit_test_receipt(
+            repo_root,
+            ("crates/app/host/tests/w5_kontakt8_host_runtimes.rs",),
+            r"nks2_nav_ksp_and_control_par_live_mapping",
+        )
+        if nks_wired
+        else None
+    )
+    rows.append(("kontakt.host.nks2_nav", "Kontakt 8 NKS2 Navigation", nks_wired, nks_l2, ""))
+
+    # 12. Kontakt 8 Komplete UI (.kscript) Runtime
+    kui_wired = (
+        _has("crates/app/face/src/komplete_ui.rs", "parse_kscript")
+        and _has("crates/app/host/src/komplete_ui.rs", "struct KompleteUiSession")
+    )
+    kui_l2 = (
+        _find_rust_unit_test_receipt(
+            repo_root,
+            ("crates/app/host/tests/w5_kontakt8_host_runtimes.rs",),
+            r"komplete_ui_kscript_and_native_ui_live_session",
+        )
+        if kui_wired
+        else None
+    )
+    rows.append(("kontakt.host.komplete_ui", "Kontakt 8 Komplete UI (.kscript)", kui_wired, kui_l2, ""))
+
+    # 13. Kontakt 8 Tools & Leap (.nkl) Runtime
+    k8t_wired = (
+        _has("crates/engine/behaviour/src/k8_tools.rs", "struct ToolsChain")
+        and _has("crates/app/host/src/k8_tools.rs", "fn load_nkl_bytes")
+    )
+    k8t_l2 = (
+        _find_rust_unit_test_receipt(
+            repo_root,
+            ("crates/app/host/tests/w5_kontakt8_host_runtimes.rs",),
+            r"k8_midi_tools_chords_and_arp_render_richer_audio|k8_leap_nkl_kit_loads_and_renders_distinct_fx_audio",
+        )
+        if k8t_wired
+        else None
+    )
+    rows.append(("kontakt.host.k8_tools_leap", "Kontakt 8 Tools & Leap (.nkl)", k8t_wired, k8t_l2, ""))
+
+    # 14. Master Editor Microtuning / Scala (.scl / .kbm)
+    scl_wired = (
+        _has("crates/engine/behaviour/src/microtuning.rs", "struct MicrotuningTable")
+        and _has("crates/app/host/src/microtuning.rs", "fn load_scala_str")
+    )
+    scl_l2 = (
+        _find_rust_unit_test_receipt(
+            repo_root,
+            ("crates/app/host/tests/w5_kontakt8_host_runtimes.rs",),
+            r"microtuning_scala_19tet_and_just_intonation_shift_audio_pitch",
+        )
+        if scl_wired
+        else None
+    )
+    rows.append(("kontakt.host.microtuning_scala", "Master Editor Microtuning / Scala", scl_wired, scl_l2, ""))
+
+    return rows
 
 
 def render_ledger_markdown(ledger_data: dict[str, Any]) -> str:

@@ -347,19 +347,21 @@ impl BigFuzz {
 
     /// Updates all settings without clearing filter state.
     pub fn set(&mut self, s: BigFuzzSettings) {
+        use kontra_dsp_core::finite_clamp;
         if self.s == s {
             return;
         }
         let bass_changed = self.s.bass_boost != s.bass_boost || self.s.bass_db != s.bass_db;
         let treble_changed = self.s.treble_db != s.treble_db;
         self.s = s;
-        self.sustain_target = 2.2 * fast_exp2_f32(5.4 * s.sustain.clamp(0.0, 1.0));
-        self.tone_target = s.tone.clamp(0.0, 1.0);
-        self.level_target = s.level.clamp(0.0, 2.0);
-        self.mix_target = s.mix.clamp(0.0, 1.0);
+        self.sustain_target = 2.2 * fast_exp2_f32(5.4 * finite_clamp(s.sustain, 0.0, 1.0, 0.75));
+        self.tone_target = finite_clamp(s.tone, 0.0, 1.0, 0.5);
+        self.level_target = finite_clamp(s.level, 0.0, 2.0, 1.0);
+        self.mix_target = finite_clamp(s.mix, 0.0, 1.0, 1.0);
         if bass_changed {
-            let total_bass_db =
-                (s.bass_db + if s.bass_boost { 3.5 } else { 0.0 }).clamp(-18.0, 18.0);
+            let total_bass_db = (finite_clamp(s.bass_db, -18.0, 18.0, 0.0)
+                + if s.bass_boost { 3.5 } else { 0.0 })
+            .clamp(-18.0, 18.0);
             let hpf_hz = if total_bass_db > 0.0 {
                 (52.0 - 2.0 * total_bass_db).clamp(24.0, 52.0)
             } else {
@@ -372,7 +374,7 @@ impl BigFuzz {
         if treble_changed {
             self.treble_shelf.retune(&shelf(
                 3600.0,
-                s.treble_db.clamp(-18.0, 18.0),
+                finite_clamp(s.treble_db, -18.0, 18.0, 0.0),
                 0.707,
                 Side::High,
                 self.rate,

@@ -307,14 +307,12 @@ impl Engine {
         };
         match parent {
             Some(p) => self.masks.copy(p.slot(), r.slot()),
-            None => self.masks.copy(self.cb_mask_slot, r.slot()),
+            None => self.masks.copy(self.active_mask_slot(), r.slot()),
         }
         self.hear(r, key);
         if duration > 0 {
             let at = SampleTime(self.now.0 + micros_to_frames(i64::from(duration), self.rate));
-            if !self.queue.push(at, Work::Release(r)) {
-                self.stats.events_refused += 1;
-            }
+            self.queue_end_at(r, at);
         }
         // Only the slots after this one see the note.
         let first = self.running.slot.saturating_add(1);
@@ -351,15 +349,21 @@ impl Engine {
         });
     }
 
-    fn script_note_off(&mut self, id: i32) {
+    fn script_note_off(&mut self, id: i32, time_offset_us: i32) {
         let player = self.running.slot + 1;
         let from_release = self.running.is(Kind::Release);
+        let delay = if time_offset_us > 0 {
+            micros_to_frames(i64::from(time_offset_us), self.rate)
+        } else {
+            0
+        };
+        let at = SampleTime(self.now.0.saturating_add(delay));
         if id != event::ALL && !(id > 0 && id & event::BY_MARKS != 0) {
             if let Some(note) = NoteRef::from_event_id(id)
                 && let Some(n) = self.notes.get_mut(note)
             {
                 n.noted_off |= from_release && n.first == player;
-                self.queue_end(note);
+                self.queue_end_at(note, at);
             }
             return;
         }
@@ -369,7 +373,7 @@ impl Engine {
             if let Some(n) = self.notes.get_mut(note) {
                 n.noted_off |= from_release && n.first == player;
             }
-            self.queue_end(note);
+            self.queue_end_at(note, at);
         }
         self.targets_scratch = hits;
     }
@@ -416,6 +420,8 @@ impl Engine {
             event::MPE_SLIDE => {
                 (n.expression_brightness.unwrap_or(0.0) * 1_000_000.0).round() as i32
             }
+            event::OUTPUT_TYPE => i32::from(n.output_type),
+            event::OUTPUT_INDEX => n.output_index,
             event::SOURCE => match n.origin {
                 Origin::Host => -1,
                 Origin::Child(_) | Origin::Script => i32::from(n.first) - 1,
@@ -454,6 +460,11 @@ impl Engine {
             }
             event::MPE_SLIDE => {
                 n.expression_brightness = Some(value.clamp(0, 1_000_000) as f32 / 1e6);
+            }
+            event::MIDI_CHANNEL => {
+                let ch = value.clamp(0, 63) as u8;
+                n.host.port = ch / 16;
+                n.host.channel = ch % 16;
             }
             event::REL_VELOCITY => n.release_velocity = value.clamp(0, 127) as f32 / 127.0,
             event::VELOCITY if !n.started => {
@@ -873,12 +884,19 @@ impl HostApi for EngineHost<'_, '_, '_> {
 
 impl Engine {
     /// Active group-mask row: the running note's slot, or the current non-note
-    /// callback's dedicated mask row (`cb_mask_slot`).
+    /// callback's per-coroutine mask row (falling back to `cb_mask_slot`).
     #[inline]
     pub(crate) fn active_mask_slot(&self) -> usize {
-        self.running
-            .event()
-            .map_or(self.cb_mask_slot, NoteRef::slot)
+        self.running.event().map_or_else(
+            || {
+                if self.running.mask_slot != usize::MAX {
+                    self.running.mask_slot
+                } else {
+                    self.cb_mask_slot
+                }
+            },
+            NoteRef::slot,
+        )
     }
 
     /// Dense count of allowed groups for `num_elements(%GROUPS_AFFECTED)`.
@@ -1099,7 +1117,9 @@ impl Engine {
                 self.set_midi([byte(1) & 0xF0, byte(0).min(63), byte(2) & 0x7F, byte(3) & 0x7F]);
             },
             Action::SetNoteController => {
-                self.note_controller(self.running.slot, int(0), int(1), int(2))
+                if !self.running.is(Kind::Init) {
+                    self.note_controller(self.running.slot, int(0), int(1), int(2));
+                }
             },
             Action::SetRpn | Action::SetNrpn => {
                 self.send_rpn(call.action == Action::SetNrpn, int(0), int(1))
@@ -1119,7 +1139,7 @@ impl Engine {
                 .unwrap_or(0),
             Action::IgnoreEvent => self.ignore_event(int(0)),
             Action::PlayNote => self.play_note(int(0), int(1), int(2), int(3)),
-            Action::NoteOff => self.script_note_off(int(0)),
+            Action::NoteOff => self.script_note_off(int(0), int(1)),
             Action::FadeOut | Action::FadeIn => {
                 let (target, curve) = match call.action {
                     Action::FadeIn => (FadeTarget::In, int(2)),

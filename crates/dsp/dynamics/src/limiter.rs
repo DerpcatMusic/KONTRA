@@ -93,34 +93,30 @@ impl Limiter {
 
     /// Changes the settings while it plays. Only a new lookahead allocates.
     pub fn set(&mut self, s: Settings, rate: u32) {
-        let frames = |ms: f32| ms.max(0.0) * 0.001 * rate as f32;
-        // Covers all but a third of a step in `n` frames; 0 is at once.
-        let third = |n: f32| {
-            if n > 0.0 { (-3f32.ln() / n).exp() } else { 0.0 }
-        };
-        self.input = gain(s.input_db);
-        // A NaN ceiling would make `clamp` panic: full scale instead.
-        self.ceiling_db = if s.ceiling_db.is_nan() {
-            0.0
-        } else {
-            s.ceiling_db
-        };
+        use kontra_dsp_core::finite_clamp as fc;
+        let frames = |ms: f32| ms.max(0.0) * 0.001 * rate.max(1) as f32;
+        let third = |n: f32| if n > 0.0 { (-3f32.ln() / n).exp() } else { 0.0 };
+        self.input = gain(fc(s.input_db, -96.0, 96.0, 0.0));
+        self.ceiling_db = fc(s.ceiling_db, -96.0, 24.0, 0.0);
         self.ceiling = gain(self.ceiling_db);
-        self.knee = s.knee_db.max(0.0);
+        self.knee = fc(s.knee_db, 0.0, 48.0, 0.0);
         self.knee_floor = db_to_gain_f32(self.ceiling_db - self.knee);
         self.clip = s.clip;
-        let release = frames(s.release_ms);
+        let release = frames(fc(s.release_ms, 0.0, 10_000.0, 0.0));
         self.step = if release > 0.0 {
             20.0 * std::f32::consts::LOG10_2 / release.max(1.0)
         } else {
             f32::INFINITY
         };
-        self.attack = third(frames(s.attack_ms));
-        self.fast = third(frames(s.smooth_ms));
-        self.slow = third(100.0 * frames(s.smooth_ms));
-        self.blend = s.slow.clamp(0.0, 1.0);
+        let smooth_f = frames(fc(s.smooth_ms, 0.0, 10_000.0, 0.0));
+        (self.attack, self.fast, self.slow) = (
+            third(frames(fc(s.attack_ms, 0.0, 10_000.0, 0.0))),
+            third(smooth_f),
+            third(100.0 * smooth_f),
+        );
+        self.blend = fc(s.slow, 0.0, 1.0, 0.0);
         // Even, matching the reference maximizer rounding.
-        let window = 2 * (frames(s.lookahead_ms) * 0.5) as usize;
+        let window = 2 * (frames(fc(s.lookahead_ms, 0.0, 250.0, 0.0)) * 0.5) as usize;
         if window != self.delay.len() {
             self.delay = vec![[0.0; 2]; window];
             self.delay_pos = 0;

@@ -319,7 +319,10 @@ fn reports_unsupported_features_and_missing_samples_without_silent_drops() {
         .iter()
         .map(|d| d.feature.as_str())
         .collect();
-    assert!(features.contains(&"element <ui>"), "{features:?}");
+    assert!(
+        !features.contains(&"element <ui>"),
+        "parsed <ui> must not be dropped as cosmetic: {features:?}"
+    );
     assert!(
         features.contains(&"element <mysterySection>"),
         "{features:?}"
@@ -759,4 +762,81 @@ fn effect_bindings_move_voice_eq_crusher_and_folder_controls() {
     let fx = |i: usize| g.inserts[i].clone().unwrap().kind;
     assert!(matches!(fx(0), ir::EffectKind::Crush(c) if c.bits == 1.0));
     assert!(matches!(fx(2), ir::EffectKind::Eq(b) if b[0].gain_db == -6.0));
+}
+
+#[test]
+fn parses_decentsampler_ui_tabs_controls_keyboard_and_bindings() {
+    let xml = r##"
+<DecentSampler>
+  <ui width="812" height="375" bgImage="Images/bg.png" bgColor="FF182028">
+    <tab name="Main">
+      <labeled-knob x="40" y="60" width="90" height="100" label="Cutoff"
+        minValue="0.0" maxValue="1.0" value="0.7" textColor="FFFFFFFF"
+        customSkinImage="Images/knob.png" customSkinNumFrames="64">
+        <binding type="effect" level="instrument" position="0"
+          parameter="FX_FILTER_FREQUENCY" translation="linear"
+          translationOutputMin="60" translationOutputMax="18000"/>
+      </labeled-knob>
+      <control x="160" y="60" width="32" height="120" label="Reverb"
+        style="linear_vertical" minValue="0" maxValue="1" value="0.25">
+        <binding type="effect" level="instrument" effectIndex="1"
+          parameter="FX_REVERB_WET_LEVEL" translationOutputMin="0" translationOutputMax="1"/>
+      </control>
+      <button x="220" y="60" width="80" height="30" mainImage="Images/btn.png" value="0">
+        <state name="Off"><binding type="amp" level="group" position="0" parameter="AMP_VOLUME" translation="fixed_value" translationValue="0"/></state>
+        <state name="On"><binding type="amp" level="group" position="0" parameter="AMP_VOLUME" translation="fixed_value" translationValue="1"/></state>
+      </button>
+      <menu x="320" y="60" width="120" height="28" value="1">
+        <option name="Warm"/>
+        <option name="Bright"/>
+      </menu>
+      <label x="40" y="16" width="200" height="24" text="Felt Piano" textSize="16" hAlign="left"/>
+      <image x="700" y="16" width="64" height="64" path="Images/logo.png"/>
+    </tab>
+    <keyboard>
+      <color loNote="36" hiNote="84" color="FF4C9AFF"/>
+    </keyboard>
+  </ui>
+  <groups/>
+</DecentSampler>"##;
+
+    let spec = kontra_format_decentsampler::parse_ui_xml(xml)
+        .unwrap()
+        .expect("parsed <ui>");
+    assert_eq!((spec.width, spec.height), (812.0, 375.0));
+    assert_eq!(spec.bg_image.as_deref(), Some("Images/bg.png"));
+    assert_eq!(spec.tabs.len(), 1);
+    assert_eq!(spec.tabs[0].controls.len(), 6);
+    assert_eq!(spec.keyboard.len(), 1);
+    assert_eq!(
+        (spec.keyboard[0].lo_note, spec.keyboard[0].hi_note),
+        (36, 84)
+    );
+
+    let cutoff = &spec.tabs[0].controls[0];
+    assert_eq!(cutoff.skin_frames, 64);
+    let resolved = cutoff.bindings[0]
+        .resolved
+        .expect("resolved cutoff binding");
+    assert_eq!(resolved.addr, ir::ParamAddr::FilterCutoff { insert: 0 });
+    assert_eq!(
+        resolved.map,
+        kontra_format_decentsampler::ui::BindingMap::Exponential {
+            min: 60.0,
+            max: 18000.0
+        }
+    );
+
+    let reverb = &spec.tabs[0].controls[1];
+    assert!(matches!(
+        reverb.kind,
+        kontra_format_decentsampler::ui::ControlKind::Slider { vertical: true }
+    ));
+    assert_eq!(
+        reverb.bindings[0].resolved.expect("reverb binding").addr,
+        ir::ParamAddr::EffectParam {
+            insert: 1,
+            param: ir::EffectParam::Output
+        }
+    );
 }

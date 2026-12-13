@@ -78,12 +78,12 @@ impl Rack {
         p.path = path.map(Path::to_owned);
         p.modified = false;
         p.named.settle();
-        if let Some(path) = path.filter(|_| preset.effects) {
+        if let Some(path) = path.filter(|_| preset.effects && !p.recall.ksp_only()) {
             self.recall_native(part, plan, path, (saved, loaded));
             return true;
         }
         match p.recall {
-            Recall::Keep => {
+            Recall::Keep | Recall::KeepKspOnly => {
                 p.script.loaded = loaded;
                 p.script.latest = None;
                 let generation = p.script.generation;
@@ -94,7 +94,7 @@ impl Rack {
                     engine: None,
                 })));
             }
-            Recall::Restart => self.restart(part, &plan, saved, loaded),
+            Recall::Restart | Recall::RestartKspOnly => self.restart(part, &plan, saved, loaded),
         }
         true
     }

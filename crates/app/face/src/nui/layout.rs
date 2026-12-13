@@ -627,6 +627,7 @@ fn primitive_size(bld: &mut Builder<'_>, n: &Node, room: Size, env: Env) -> Size
             let fit = image_fit_mode(n, env);
             match (fit, intrinsic) {
                 (ImageFit::Stretch, _) => (0., 0.),
+                (ImageFit::Fill(_), _) if room.0 > 0. && room.1 > 0. => room,
                 (fit, Some(size)) if room.0 > 0. || room.1 > 0. => fit_image(size, room, fit),
                 (ImageFit::Fit(Some(r)) | ImageFit::Fill(Some(r)), None)
                     if room.0 > 0. || room.1 > 0. =>
@@ -637,7 +638,7 @@ fn primitive_size(bld: &mut Builder<'_>, n: &Node, room: Size, env: Env) -> Size
                 (_, None) => (0., 0.),
             }
         }
-        "ZStack" | "ForEach" => {
+        "ZStack" | "ForEach" | "ScrollView" => {
             let mut flex = false;
             let size = children(n).iter().fold((0f64, 0f64), |(w, h), c| {
                 let (cw, ch) = measure(bld, c, c.mods.len(), room, env);
@@ -1035,7 +1036,17 @@ fn place_layer(n: &Node, k: usize, r: ui::Rect, env: Env, bld: &mut Builder<'_>)
             popover(bld, args, anchor, env);
             return;
         }
-        "on_drag_gesture" | "on_tap_gesture" | "on_hover_gesture" => {
+        "clipped" => {
+            if matches!(args.first(), Some(Prop::Bool(false))) {
+                place_layer(n, k - 1, r, inner_env, bld);
+            } else {
+                wrap_clipped(bld, r, [0, 0], |bld| {
+                    place_layer(n, k - 1, r, inner_env, bld);
+                });
+            }
+            return;
+        }
+        "on_drag_gesture" | "on_tap_gesture" | "on_hover_gesture" | "on_wheel_gesture" => {
             if !inner_env.disabled {
                 gesture(bld, m, args, r);
             }
@@ -1651,7 +1662,11 @@ mod tests {
                 },
                 &mut bld,
             );
-            bld.ui.widgets.first().map(|w| w.rect)
+            bld.ui
+                .widgets
+                .iter()
+                .find(|w| matches!(w.kind, ui::Kind::Image))
+                .map(|w| w.rect)
         };
         // Non-resizable keeps intrinsic 200x100 centered inside 100x100.
         let non_res = run(Vec::new(), false);
@@ -2229,6 +2244,209 @@ mod tests {
             text_w.rect.x + text_w.rect.width <= 128.,
             "wrapped text should stay near HStack room width: {:?}",
             text_w.rect
+        );
+    }
+
+    #[test]
+    fn nui_scrollview_circle_clipped_wheel_gesture_and_image_fill_clipping() {
+        let picture = |path: &str| {
+            path.ends_with("wide.png").then(|| ui::ImageMeta {
+                size: Some(ui::Size {
+                    width: 200.,
+                    height: 100.,
+                }),
+                ..ui::ImageMeta::default()
+            })
+        };
+        let mut bld = Builder {
+            ui: ui::Interface::default(),
+            assets: std::collections::HashMap::new(),
+            styles: std::collections::HashMap::new(),
+            picture: &picture,
+            nui: Vec::new(),
+        };
+
+        // 1. Circle primitive produces full-radius rounded rect shape using foreground_color.
+        let circle = node(
+            "Circle",
+            vec![
+                ("foreground_color", vec![Prop::Color([255., 128., 0., 1.])]),
+                (
+                    "frame",
+                    vec![Prop::Table(vec![
+                        ("width".into(), Prop::Number(40.)),
+                        ("height".into(), Prop::Number(40.)),
+                    ])],
+                ),
+            ],
+            Vec::new(),
+        );
+        // 2. ScrollView emits a clipping viewport Panel with child items parented to it.
+        let mut item1 = node("Text", Vec::new(), Vec::new());
+        item1.props = vec![("text".into(), Prop::Text("Row 1".into()))];
+        let mut scroll = node(
+            "ScrollView",
+            vec![(
+                "frame",
+                vec![Prop::Table(vec![
+                    ("width".into(), Prop::Number(120.)),
+                    ("height".into(), Prop::Number(60.)),
+                ])],
+            )],
+            vec![item1],
+        );
+        scroll.props = vec![("scroll_y".into(), Prop::Number(12.))];
+        // 3. `clipped` modifier wraps its child inside a clipping viewport Panel.
+        let clipped_rect = node(
+            "Rectangle",
+            vec![
+                ("clipped", Vec::new()),
+                (
+                    "frame",
+                    vec![Prop::Table(vec![
+                        ("width".into(), Prop::Number(50.)),
+                        ("height".into(), Prop::Number(50.)),
+                    ])],
+                ),
+            ],
+            Vec::new(),
+        );
+        // 4. `on_wheel_gesture` emits an interactive gesture area.
+        let wheel_box = node(
+            "Rectangle",
+            vec![
+                (
+                    "on_wheel_gesture",
+                    vec![Prop::Table(vec![("update".into(), Prop::Callback(7))])],
+                ),
+                (
+                    "frame",
+                    vec![Prop::Table(vec![
+                        ("width".into(), Prop::Number(60.)),
+                        ("height".into(), Prop::Number(60.)),
+                    ])],
+                ),
+            ],
+            Vec::new(),
+        );
+        // 5. Image with scaled_to_fill wraps overflowing image in a clipping Panel.
+        let mut fill_img = node(
+            "Image",
+            vec![
+                ("resizable", Vec::new()),
+                ("scaled_to_fill", Vec::new()),
+                (
+                    "frame",
+                    vec![Prop::Table(vec![
+                        ("width".into(), Prop::Number(100.)),
+                        ("height".into(), Prop::Number(100.)),
+                    ])],
+                ),
+            ],
+            Vec::new(),
+        );
+        fill_img.props = vec![("file".into(), Prop::Text("wide.png".into()))];
+
+        // 6. Image with scaled_to_fit and unknown intrinsic dimensions does NOT force stretch.
+        let mut fit_unknown = node(
+            "Image",
+            vec![
+                ("resizable", Vec::new()),
+                ("scaled_to_fit", Vec::new()),
+                (
+                    "frame",
+                    vec![Prop::Table(vec![
+                        ("width".into(), Prop::Number(80.)),
+                        ("height".into(), Prop::Number(80.)),
+                    ])],
+                ),
+            ],
+            Vec::new(),
+        );
+        fit_unknown.props = vec![("file".into(), Prop::Text("unknown.png".into()))];
+
+        let root = node(
+            "ZStack",
+            Vec::new(),
+            vec![
+                circle,
+                scroll,
+                clipped_rect,
+                wheel_box,
+                fill_img,
+                fit_unknown,
+            ],
+        );
+        lower(
+            &root,
+            ui::Size {
+                width: 400.,
+                height: 300.,
+            },
+            &mut bld,
+        );
+
+        assert!(bld.ui.widgets.iter().any(|w| {
+            matches!(w.kind, ui::Kind::Shape(ui::Shape::Rect { radius }) if (radius - 20.0).abs() < 1e-6)
+        }));
+        assert!(
+            bld.ui
+                .widgets
+                .iter()
+                .any(|w| { matches!(w.kind, ui::Kind::Panel) && w.viewport == Some([0, 12]) })
+        );
+        assert!(
+            bld.ui
+                .widgets
+                .iter()
+                .any(|w| { w.name.starts_with(super::super::WHEEL) && w.name.contains(" 7 ") })
+        );
+        // Overflowing ImageFit::Fill image is parented to a clipping viewport Panel.
+        let fill_w = bld
+            .ui
+            .widgets
+            .iter()
+            .find(|w| matches!(w.kind, ui::Kind::Image) && (w.rect.width - 200.0).abs() < 1e-6)
+            .expect("filled image");
+        let clip_parent = fill_w
+            .parent
+            .expect("ImageFit::Fill must have clipping parent");
+        assert!(matches!(
+            bld.ui.widgets[clip_parent.0].kind,
+            ui::Kind::Panel
+        ));
+        assert_eq!(bld.ui.widgets[clip_parent.0].viewport, Some([0, 0]));
+
+        // ImageFit::Fit with unknown intrinsic size must not set stretch = [true, true].
+        let unknown_asset = bld
+            .ui
+            .assets
+            .iter()
+            .find(|a| a.path.ends_with("unknown.png"))
+            .expect("unknown.png asset");
+        let ui::AssetKind::Image(unknown_meta) = unknown_asset.kind else {
+            panic!("image asset");
+        };
+        assert_eq!(unknown_meta.stretch, [false, false]);
+
+        // `nui::order()` places interactive gesture widgets above decorative overlays at z=0.
+        let ordered = super::super::order(&bld, 0);
+        let drag_pos = ordered
+            .iter()
+            .position(|r| bld.ui.widgets[r.0].name.starts_with(super::super::WHEEL))
+            .expect("wheel gesture in paint order");
+        let last_visual_pos = ordered
+            .iter()
+            .rposition(|r| {
+                matches!(
+                    bld.ui.widgets[r.0].kind,
+                    ui::Kind::Image | ui::Kind::Shape(_)
+                )
+            })
+            .expect("visual layer in paint order");
+        assert!(
+            drag_pos > last_visual_pos,
+            "interactive gesture ({drag_pos}) must sit above decorative overlays ({last_visual_pos})"
         );
     }
 }

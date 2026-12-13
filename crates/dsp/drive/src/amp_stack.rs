@@ -1,22 +1,65 @@
 //! Multi-stage amplifier and distortion/overdrive pedal processor.
-//!
-//! Pre-allocated, allocation-free on the audio thread, denormal-safe, and
-//! smoothed across parameter changes.
-
+use crate::overdrive::{Overdrive, Voicing};
 use crate::stage::{DcBlocker, ToneStack3};
 use kontra_dsp_core::math::{
     db_to_gain_f32 as db_to_lin, fast_powf_pos_f32, fast_sin_cos_cycles_f32, fast_tanh_f32,
 };
 use kontra_dsp_core::{
-    Biquad, Halfband, Side, flush_f32 as flush32, high_pass, low_pass, peak, shelf,
+    Biquad, Halfband, Side, finite_clamp, flush_f32 as flush32, high_pass, low_pass, peak, shelf,
 };
-
-/// Graphic EQ band center frequencies (Hz) for 9-band bass amplifiers.
+use std::borrow::Cow;
+#[allow(clippy::indexing_slicing)]
+const fn build_od_curve(ceiling: f32, asym: f32) -> [f32; 256] {
+    const fn pade_tanh(v: f32) -> f32 {
+        let c = if v > 3.0 {
+            3.0
+        } else if v < -3.0 {
+            -3.0
+        } else {
+            v
+        };
+        let c2 = c * c;
+        c * (27.0 + c2) / (27.0 + 9.0 * c2)
+    }
+    let mut out = [0.0f32; 256];
+    let mut i = 0;
+    let base = pade_tanh(asym);
+    while i < 256 {
+        let u = (i as f32 - 128.0) / 32.0;
+        out[i] = (pade_tanh(u / ceiling + asym) - base) * ceiling;
+        i += 1;
+    }
+    out
+}
+static OD_CURVES: [[f32; 256]; 3] = [
+    build_od_curve(0.120, 0.03),
+    build_od_curve(0.095, 0.03),
+    build_od_curve(0.090, 0.04),
+];
+fn overdrive_voicing(s: AmpStackSettings, mode: u8) -> Voicing {
+    let g = s.preamp_gain.clamp(0.05, 64.0);
+    let (clean_mix, bright_hz, curve_idx) = match mode {
+        1 => (0.12, 6_500.0, 1),
+        2 => (0.14, 5_500.0, 2),
+        _ => (0.28, 4_200.0, 0),
+    };
+    let sat = (g - clean_mix).max(0.05);
+    Voicing {
+        split_hz: [120.0, 20.6, 4.6],
+        smooth_hz: [8.0, bright_hz, s.tone_cut_hz.clamp(1_200.0, 18_000.0)],
+        drive: (sat * 34.0).clamp(1.0, 2000.0),
+        mix: clean_mix,
+        level: 1.0,
+        curve: Cow::Borrowed(
+            OD_CURVES
+                .get(curve_idx)
+                .map_or(&OD_CURVES[0], |c| c.as_slice()),
+        ),
+    }
+}
 pub const GEQ_BANDS_HZ: [f32; 9] = [
     40.0, 90.0, 180.0, 300.0, 500.0, 1000.0, 2000.0, 4000.0, 10_000.0,
 ];
-
-/// Nonlinear circuit voicing topology.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AmpVoicing {
     CleanCombo,
@@ -26,10 +69,9 @@ pub enum AmpVoicing {
     LeadHighGain,
     HardClipPedal,
     BassTube,
+    BassInvader,
     MidOverdrive(u8),
 }
-
-/// Base filter corners `[hp_hz, pre_mid_hz, bright_hz, bass_hz, treble_hz]` per voicing.
 fn voicing_corners(v: AmpVoicing) -> [f32; 5] {
     match v {
         AmpVoicing::CleanCombo => [35.0, 2200.0, 2200.0, 180.0, 1600.0],
@@ -38,12 +80,10 @@ fn voicing_corners(v: AmpVoicing) -> [f32; 5] {
         AmpVoicing::ClassACombo => [40.0, 1200.0, 2000.0, 140.0, 1800.0],
         AmpVoicing::LeadHighGain => [80.0, 1500.0, 1800.0, 130.0, 2000.0],
         AmpVoicing::HardClipPedal => [165.0, 1000.0, 1800.0, 130.0, 2000.0],
-        AmpVoicing::BassTube => [55.0, 240.0, 1600.0, 100.0, 2200.0],
+        AmpVoicing::BassTube | AmpVoicing::BassInvader => [55.0, 240.0, 1600.0, 100.0, 2200.0],
         AmpVoicing::MidOverdrive(_) => [135.0, 720.0, 1600.0, 120.0, 1800.0],
     }
 }
-
-/// Physical settings for [`AmpStack`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AmpStackSettings {
     pub voicing: AmpVoicing,
@@ -68,8 +108,6 @@ pub struct AmpStackSettings {
     pub geq_gain_db: f32,
     pub mono: bool,
 }
-
-/// Precomputed soft-stage parameters hoisted outside the 2x oversampled loop.
 #[derive(Clone, Copy)]
 struct SoftStageCoeffs {
     sat_gain: f32,
@@ -78,7 +116,6 @@ struct SoftStageCoeffs {
     inv_ceiling: f32,
     asym: f32,
 }
-
 impl SoftStageCoeffs {
     #[inline(always)]
     fn eval(self, x: f32, env: f32) -> f32 {
@@ -100,8 +137,6 @@ impl SoftStageCoeffs {
         }
     }
 }
-
-/// Computes hoisted stage parameters for any non-diode voicing.
 #[inline(always)]
 fn resolve_soft(s: &AmpStackSettings, preamp: f32, drive: f32) -> SoftStageCoeffs {
     let g = preamp.clamp(0.0, 256.0);
@@ -134,7 +169,7 @@ fn resolve_soft(s: &AmpStackSettings, preamp: f32, drive: f32) -> SoftStageCoeff
             };
             (g * boost, 0.0, 0.62, a)
         }
-        AmpVoicing::BassTube => {
+        AmpVoicing::BassTube | AmpVoicing::BassInvader => {
             let drive_pre = 1.0 + 0.38 * (d - 0.5);
             let ceiling = (0.76 - 0.58 * (d - 0.5).max(0.0)).max(0.35);
             (g * drive_pre, 0.0, ceiling, 0.08)
@@ -158,7 +193,6 @@ fn resolve_soft(s: &AmpStackSettings, preamp: f32, drive: f32) -> SoftStageCoeff
         asym,
     }
 }
-
 #[inline(always)]
 fn diode_clip(x: f32, threshold: f32, inv_threshold: f32) -> f32 {
     let u = x.algebraic_mul(inv_threshold);
@@ -166,8 +200,6 @@ fn diode_clip(x: f32, threshold: f32, inv_threshold: f32) -> f32 {
     let u6 = u2.algebraic_mul(u2).algebraic_mul(u2);
     (u / fast_powf_pos_f32(1.0 + u6, 1.0 / 6.0)).algebraic_mul(threshold)
 }
-
-/// Multi-stage amplifier / overdrive / distortion processor.
 #[derive(Clone, Debug)]
 pub struct AmpStack {
     s: AmpStackSettings,
@@ -182,6 +214,8 @@ pub struct AmpStack {
     geq: [Biquad; 9],
     dc: DcBlocker,
     bias_env: [f32; 2],
+    slew_y: [f32; 2],
+    overdrive: Option<Overdrive>,
     preamp_cur: f32,
     drive_cur: f32,
     master_cur: f32,
@@ -193,13 +227,18 @@ pub struct AmpStack {
     trem_phase: f64,
     oversample: Halfband,
 }
-
 impl AmpStack {
     #[must_use]
     pub fn new(s: AmpStackSettings, rate: u32) -> Self {
         let rate = rate.max(8_000);
         let os_rate = 2.0 * rate as f32;
         let pole = |sec: f32, r: f32| 1.0 - (-1.0 / (sec * r)).exp();
+        let overdrive = match s.voicing {
+            AmpVoicing::MidOverdrive(mode) => {
+                Some(Overdrive::new(overdrive_voicing(s, mode), rate))
+            }
+            _ => None,
+        };
         let mut amp = Self {
             s,
             rate,
@@ -213,6 +252,8 @@ impl AmpStack {
             geq: GEQ_BANDS_HZ.map(|hz| peak(hz, 1.4, 0.0, rate)),
             dc: DcBlocker::new(0.998),
             bias_env: [0.0; 2],
+            slew_y: [0.0; 2],
+            overdrive,
             preamp_cur: 0.0,
             drive_cur: 0.0,
             master_cur: 0.0,
@@ -228,16 +269,12 @@ impl AmpStack {
         amp.retune_filters(s);
         amp
     }
-
     fn snap_targets(&mut self) {
-        self.preamp_cur = self.s.preamp_gain.max(0.0);
-        self.drive_cur = self.s.drive.max(0.0);
-        self.master_cur = self.s.master.max(0.0);
-        self.trem_depth_cur = self.s.tremolo_depth.clamp(0.0, 1.0);
+        self.preamp_cur = finite_clamp(self.s.preamp_gain, 0.0, 256.0, 1.0);
+        self.drive_cur = finite_clamp(self.s.drive, 0.0, 24.0, 0.5);
+        self.master_cur = finite_clamp(self.s.master, 0.0, 16.0, 1.0);
+        self.trem_depth_cur = finite_clamp(self.s.tremolo_depth, 0.0, 1.0, 0.0);
     }
-
-    /// Updates settings without allocating; filter states and gain smoothers
-    /// carry across seamlessly.
     pub fn set(&mut self, s: AmpStackSettings) {
         if self.s == s {
             return;
@@ -245,8 +282,6 @@ impl AmpStack {
         self.s = s;
         self.retune_filters(s);
     }
-
-    /// Clears all filter, oversampler, DC-blocker, and envelope states.
     pub fn reset(&mut self) {
         for f in [
             &mut self.pre_hp,
@@ -264,17 +299,20 @@ impl AmpStack {
         self.tone.reset();
         self.dc.reset();
         self.bias_env = [0.0; 2];
+        self.slew_y = [0.0; 2];
+        if let AmpVoicing::MidOverdrive(mode) = self.s.voicing {
+            self.overdrive = Some(Overdrive::new(overdrive_voicing(self.s, mode), self.rate));
+        }
         self.snap_targets();
         self.trem_phase = 0.0;
         self.oversample.reset();
     }
-
     fn retune_filters(&mut self, s: AmpStackSettings) {
         let rate = self.rate;
         let [hp_hz, pre_mid_hz, bright_hz, bass_hz, treble_hz] = voicing_corners(s.voicing);
         let pre_mid_db = match s.voicing {
             AmpVoicing::CleanCombo => 2.1,
-            AmpVoicing::BassTube if s.low_boost => -3.0,
+            AmpVoicing::BassTube | AmpVoicing::BassInvader if s.low_boost => -3.0,
             _ => 0.0,
         };
         let bright_db = match s.voicing {
@@ -316,7 +354,7 @@ impl AmpStack {
                     -5.8
                 }
             }
-            AmpVoicing::BassTube => {
+            AmpVoicing::BassTube | AmpVoicing::BassInvader => {
                 5.9 + if s.low_boost { 3.5 } else { 0.0 }
                     + if s.high_boost { 3.8 } else { 0.0 }
                     + if s.bright { 4.0 } else { 0.0 }
@@ -331,14 +369,13 @@ impl AmpStack {
         };
         let low_extra = if s.low_boost {
             match s.voicing {
-                AmpVoicing::BassTube => 0.0,
+                AmpVoicing::BassTube | AmpVoicing::BassInvader => 0.0,
                 AmpVoicing::ModernHighGain => 2.5,
                 _ => 3.5,
             }
         } else {
             0.0
         };
-
         self.pre_hp.retune(&high_pass(hp_hz, 0.707, rate));
         self.bright_shelf
             .retune(&shelf(bright_hz, bright_db, 0.7, Side::High, rate));
@@ -354,13 +391,21 @@ impl AmpStack {
             s.treble_db.clamp(-20.0, 20.0),
             rate,
         );
-        self.presence.retune(&shelf(
-            4200.0,
-            s.presence_db.clamp(-14.0, 14.0),
-            0.7,
-            Side::High,
-            rate,
-        ));
+        if matches!(s.voicing, AmpVoicing::BassInvader) {
+            self.presence
+                .retune(&peak(1050.0, 1.0, s.presence_db.clamp(-14.0, 14.0), rate));
+        } else {
+            self.presence.retune(&shelf(
+                4200.0,
+                s.presence_db.clamp(-14.0, 14.0),
+                0.7,
+                Side::High,
+                rate,
+            ));
+        }
+        if let (Some(od), AmpVoicing::MidOverdrive(mode)) = (&mut self.overdrive, s.voicing) {
+            od.set(overdrive_voicing(s, mode), rate);
+        }
         self.resonance.retune(&shelf(
             105.0,
             s.resonance_db.clamp(-14.0, 14.0),
@@ -379,38 +424,51 @@ impl AmpStack {
             }
         }
     }
-
-    /// Processes stereo audio in place with zero allocations.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         if io.is_empty() {
             return;
         }
         let geq_on = self.s.geq_enabled;
         let geq_gain = if geq_on {
-            db_to_lin(self.s.geq_gain_db.clamp(-24.0, 24.0))
+            db_to_lin(finite_clamp(self.s.geq_gain_db, -24.0, 24.0, 0.0))
         } else {
             1.0
         };
-        let use_cut = self.s.tone_cut_hz < 19_500.0;
-        let trem_step = f64::from(self.s.tremolo_hz.clamp(0.0, 25.0)) / f64::from(self.rate);
+        let use_cut = self.s.tone_cut_hz.is_finite() && self.s.tone_cut_hz < 19_500.0;
+        let trem_step =
+            f64::from(finite_clamp(self.s.tremolo_hz, 0.0, 25.0, 0.0)) / f64::from(self.rate);
         let (preamp_tgt, drive_tgt, master_tgt, trem_tgt) = (
-            self.s.preamp_gain.max(0.0),
-            self.s.drive.max(0.0),
-            self.s.master.max(0.0),
-            self.s.tremolo_depth.clamp(0.0, 1.0),
+            finite_clamp(self.s.preamp_gain, 0.0, 256.0, 1.0),
+            finite_clamp(self.s.drive, 0.0, 24.0, 0.5),
+            finite_clamp(self.s.master, 0.0, 16.0, 1.0),
+            finite_clamp(self.s.tremolo_depth, 0.0, 1.0, 0.0),
         );
         let smooth = self.smooth;
-
         if self.s.mono {
             for frame in io.iter_mut() {
                 let m = 0.5 * (frame[0] + frame[1]);
                 *frame = [m, m];
             }
         }
+        if let Some(od) = &mut self.overdrive {
+            self.bright_shelf.process(io);
+            od.process(io);
+            self.tone.process(io);
+            if use_cut {
+                self.tone_cut.process(io);
+            }
+            let out_tgt = master_tgt.clamp(0.0, 4.0);
+            for frame in io.iter_mut() {
+                self.master_cur += (out_tgt - self.master_cur) * smooth;
+                let g = self.master_cur.clamp(0.0, 4.0);
+                frame[0] = flush32(frame[0] * g);
+                frame[1] = flush32(frame[1] * g);
+            }
+            return;
+        }
         self.pre_hp.process(io);
         self.bright_shelf.process(io);
         self.pre_mid.process(io);
-
         let (smooth_os, env_att, env_rel, s) = (self.smooth_os, self.env_att, self.env_rel, self.s);
         let still = |a: f32, b: f32, k: f32| (a + (b - a) * k).to_bits() == a.to_bits();
         let os_settled = still(self.preamp_cur, preamp_tgt, smooth_os)
@@ -421,7 +479,6 @@ impl AmpStack {
             &mut self.dc,
             &mut self.bias_env,
         );
-
         #[inline(always)]
         fn step_soft(
             [l, r]: [f32; 2],
@@ -442,27 +499,32 @@ impl AmpStack {
                 dc.tick_ch(1, coeffs.eval(r, er)),
             ]
         }
-
         if matches!(s.voicing, AmpVoicing::HardClipPedal) {
             const THRESH: f32 = 0.025;
             const INV_THRESH: f32 = 1.0 / THRESH;
+            let rate_scale = 48_000.0 / self.rate as f32;
+            let slew_y = &mut self.slew_y;
+            let mut step_cat = |[l, r]: [f32; 2], preamp: f32, drv: f32| {
+                let d = drv.clamp(0.0, 1.0);
+                let g = preamp.clamp(0.0, 256.0);
+                let max_slew = 0.012 * rate_scale * (1.0 - 0.72 * d);
+                let tl = l * g;
+                let tr = r * g;
+                slew_y[0] = flush32(slew_y[0] + (tl - slew_y[0]).clamp(-max_slew, max_slew));
+                slew_y[1] = flush32(slew_y[1] + (tr - slew_y[1]).clamp(-max_slew, max_slew));
+                [
+                    dc.tick_ch(0, diode_clip(slew_y[0], THRESH, INV_THRESH)),
+                    dc.tick_ch(1, diode_clip(slew_y[1], THRESH, INV_THRESH)),
+                ]
+            };
             if os_settled {
-                let g = preamp_cur.clamp(0.0, 256.0);
-                self.oversample.process(io, |[l, r]| {
-                    [
-                        dc.tick_ch(0, diode_clip(l * g, THRESH, INV_THRESH)),
-                        dc.tick_ch(1, diode_clip(r * g, THRESH, INV_THRESH)),
-                    ]
-                });
+                let (p, d) = (*preamp_cur, *drive_cur);
+                self.oversample.process(io, |x| step_cat(x, p, d));
             } else {
-                self.oversample.process(io, |[l, r]| {
+                self.oversample.process(io, |x| {
                     *preamp_cur += (preamp_tgt - *preamp_cur) * smooth_os;
                     *drive_cur += (drive_tgt - *drive_cur) * smooth_os;
-                    let g = preamp_cur.clamp(0.0, 256.0);
-                    [
-                        dc.tick_ch(0, diode_clip(l * g, THRESH, INV_THRESH)),
-                        dc.tick_ch(1, diode_clip(r * g, THRESH, INV_THRESH)),
-                    ]
+                    step_cat(x, *preamp_cur, *drive_cur)
                 });
             }
         } else if os_settled {
@@ -485,7 +547,6 @@ impl AmpStack {
             });
             *bias_env = [flush32(bias_env[0]), flush32(bias_env[1])];
         }
-
         self.tone.process(io);
         self.presence.process(io);
         self.resonance.process(io);
@@ -497,7 +558,6 @@ impl AmpStack {
                 band.process(io);
             }
         }
-
         let out_settled = still(self.master_cur, master_tgt, smooth)
             && still(self.trem_depth_cur, trem_tgt, smooth);
         if out_settled && (self.trem_depth_cur <= 1e-5 || trem_step == 0.0) {

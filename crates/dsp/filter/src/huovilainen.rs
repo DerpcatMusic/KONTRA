@@ -55,6 +55,15 @@ impl Huovilainen {
         self.feedback = r.clamp(0.0, 1.0) * (1.0029 + 0.0526 * w - 0.0926 * w2 + 0.0218 * w3);
     }
 
+    /// Updates tap selector (1..=12) and `fat` bass compensation in place without clearing state.
+    pub fn set_params(&mut self, taps: u8, fat: f32) {
+        self.weights = WEIGHTS
+            .get(usize::from(taps.clamp(1, 12) - 1))
+            .copied()
+            .unwrap_or_default();
+        self.fat = f64::from(fat);
+    }
+
     pub fn process(&mut self, io: &mut [[f32; 2]], gain: f64) {
         if io.is_empty() {
             return;

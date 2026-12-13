@@ -25,41 +25,44 @@ use moose::prelude::*;
 
 use crate::KontraParams;
 
-/// Host parameters in the pool: `KontraParams::slots`. Kontakt has 2048;
-/// the libraries' scripts use ids below 80.
+/// Host parameters in the pool: `KontraParams::slots`.
+/// Expanded to 512 (Kontakt 5/6 host automation count, keeping `KontraParams`
+/// well inside the workspace 64 KiB stack-frame budget).
 pub const COUNT: usize = kontra_host::rack::MACROS;
 
-/// One `T` per slot.
-pub struct PerSlot<T>([T; COUNT]);
+/// One `T` per slot, heap-boxed to keep stack frames well under 64 KiB.
+pub struct PerSlot<T>(Box<[T]>);
 
 impl<T: Default> Default for PerSlot<T> {
     fn default() -> Self {
-        Self(std::array::from_fn(|_| T::default()))
+        Self((0..COUNT).map(|_| T::default()).collect())
     }
 }
 
 impl<T> std::ops::Deref for PerSlot<T> {
-    type Target = [T; COUNT];
-    fn deref(&self) -> &[T; COUNT] {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
         &self.0
     }
 }
 
 impl<T> std::ops::DerefMut for PerSlot<T> {
-    fn deref_mut(&mut self) -> &mut [T; COUNT] {
+    fn deref_mut(&mut self) -> &mut [T] {
         &mut self.0
     }
 }
 
-fn none() -> [Option<Macro>; COUNT] {
-    std::array::from_fn(|_| None)
+fn none() -> Vec<Option<Macro>> {
+    vec![None; COUNT]
 }
 
-/// A macro's control: a rack part's widget by name, and its range.
+/// A macro's control: a rack part's widget by name, optional cell/axis index
+/// (e.g., `ui_xy` cursor X/Y axes), and its range.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Macro {
     pub part: usize,
     pub widget: String,
+    pub cell: Option<usize>,
     pub min: f64,
     pub max: f64,
     /// A menu's item values: the control takes the nearest. Empty for a
@@ -92,15 +95,23 @@ impl Macro {
 }
 
 /// The range a host macro can drive `w` across: a knob's, slider's or value
-/// edit's, a menu's item values, a switch's or latching button's 0..1.
+/// edit's, a menu's item values, a switch's 0..1, or a `ui_xy` cursor axis's
+/// 0..1. Latching `ui_button` controls are explicitly excluded (matching Kontakt).
+#[cfg(test)]
 #[must_use]
 pub fn range(w: &Widget) -> Option<(f64, f64)> {
-    let (min, max, _) = span(w)?;
+    range_for(w, None)
+}
+
+/// Like [`range`], targeting `cell` (for multi-axis widgets like `ui_xy`).
+#[must_use]
+pub fn range_for(w: &Widget, cell: Option<usize>) -> Option<(f64, f64)> {
+    let (min, max, _) = span_for(w, cell)?;
     Some((min, max))
 }
 
-/// [`range`] and a menu's item values.
-fn span(w: &Widget) -> Option<(f64, f64, Vec<f64>)> {
+/// [`range_for`] and a menu's item values.
+fn span_for(w: &Widget, cell: Option<usize>) -> Option<(f64, f64, Vec<f64>)> {
     match &w.kind {
         Kind::Knob { range, .. } | Kind::Slider { range, .. } | Kind::ValueEdit { range, .. } => {
             Some((range.min, range.max, Vec::new()))
@@ -111,14 +122,20 @@ fn span(w: &Widget) -> Option<(f64, f64, Vec<f64>)> {
                 (values.iter()).fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
             (lo < hi).then_some((lo, hi, values))
         }
-        Kind::Switch | Kind::Button { momentary: false } => Some((0.0, 1.0, Vec::new())),
+        Kind::Switch => Some((0.0, 1.0, Vec::new())),
+        Kind::Xy { cursors, .. } => {
+            let axes = ((*cursors).max(1) as usize) * 2;
+            let idx = cell.unwrap_or(0);
+            (idx < axes).then_some((0.0, 1.0, Vec::new()))
+        }
+        Kind::Button { .. } => None,
         _ => None,
     }
 }
 
 /// The assignments `text` saved, by macro.
 #[must_use]
-pub fn read(text: &str) -> [Option<Macro>; COUNT] {
+pub fn read(text: &str) -> Vec<Option<Macro>> {
     let mut out = none();
     for line in text.lines() {
         let mut f = line.split('\t');
@@ -133,10 +150,12 @@ pub fn read(text: &str) -> [Option<Macro>; COUNT] {
         };
         let path = f.next().unwrap_or_default().to_owned();
         let label = f.next().unwrap_or_default().to_owned();
+        let cell = f.next().and_then(|s| s.parse::<usize>().ok());
         if let Some(slot) = out.get_mut(n as usize) {
             *slot = Some(Macro {
                 part: part as usize,
                 widget: widget.to_owned(),
+                cell,
                 min,
                 max,
                 steps,
@@ -150,13 +169,14 @@ pub fn read(text: &str) -> [Option<Macro>; COUNT] {
 
 /// `macros` as saved.
 #[must_use]
-pub fn write(macros: &[Option<Macro>; COUNT]) -> String {
+pub fn write(macros: &[Option<Macro>]) -> String {
     let mut out = String::new();
     for (n, m) in macros.iter().enumerate() {
         if let Some(m) = m {
             let steps: Vec<String> = m.steps.iter().map(f64::to_string).collect();
+            let cell = m.cell.map_or_else(String::new, |c| format!("\t{c}"));
             out.push_str(&format!(
-                "{n}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{n}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{cell}\n",
                 m.part,
                 m.min,
                 m.max,
@@ -174,6 +194,7 @@ pub fn write(macros: &[Option<Macro>; COUNT]) -> String {
 /// now if it had none and one is free, and its host value. None for a
 /// control no macro can drive, or when every macro is taken. `title` is
 /// the part's, for the macro's host name.
+#[cfg(test)]
 pub fn touch(
     p: &KontraParams,
     part: usize,
@@ -181,10 +202,26 @@ pub fn touch(
     w: &Widget,
     plain: f64,
 ) -> Option<(u32, f64)> {
+    touch_cell(p, part, title, w, None, plain)
+}
+
+/// Like [`touch`], targeting `cell` (for multi-axis controls such as `ui_xy`).
+pub fn touch_cell(
+    p: &KontraParams,
+    part: usize,
+    title: &str,
+    w: &Widget,
+    cell: Option<usize>,
+    plain: f64,
+) -> Option<(u32, f64)> {
     if !w.automation.allowed {
         return None;
     }
-    let (min, max, steps) = span(w)?;
+    let cell = match &w.kind {
+        Kind::Xy { .. } => Some(cell.unwrap_or(0)),
+        _ => None,
+    };
+    let (min, max, steps) = span_for(w, cell)?;
     let mut text = p
         .macros
         .write()
@@ -192,7 +229,7 @@ pub fn touch(
     let mut macros = read(&text);
     let mine = |m: &Option<Macro>| {
         m.as_ref()
-            .is_some_and(|m| m.part == part && m.widget == w.name)
+            .is_some_and(|m| m.part == part && m.widget == w.name && m.cell == cell)
     };
     let n = match macros.iter().position(mine) {
         Some(n) => {
@@ -210,11 +247,12 @@ pub fn touch(
             let taken = Macro {
                 part,
                 widget: w.name.clone(),
+                cell,
                 min,
                 max,
                 steps,
                 path: String::new(),
-                label: label(title, &w.name),
+                label: cell_label(title, &w.name, cell),
             };
             *macros.get_mut(n)? = Some(taken);
             *text = write(&macros);
@@ -310,13 +348,20 @@ fn target(rack: &Rack, m: &Macro) -> Option<MacroTarget> {
     let w = view.tree().widgets.get(widget)?;
     // A native_ui tap area's set comes from its page, which lives on the
     // control side: it stays on the tick.
-    range(w)?;
+    range_for(w, m.cell)?;
     let (slot, control) = match view.widget(widget) {
-        Some((slot, n)) => (slot, Control::Widget(n)),
+        Some((slot, n)) => match m.cell.and_then(|c| u8::try_from(c).ok()) {
+            Some(cell) => (slot, Control::WidgetCell(n, cell)),
+            None => (slot, Control::Widget(n)),
+        },
         None => {
             let (slot, id, _) = view.control(widget, m.min)?;
-            match w.value {
-                Some(kontra_ui_model::Value::Real(_)) => (slot, Control::Real(id)),
+            match (&w.kind, &w.value) {
+                (Kind::Xy { .. }, _) => {
+                    let cell = u8::try_from(m.cell.unwrap_or(0)).ok()?;
+                    (slot, Control::RealCell(id, cell))
+                }
+                (_, Some(kontra_ui_model::Value::Real(_))) => (slot, Control::Real(id)),
                 _ => (slot, Control::Integer(id)),
             }
         }
@@ -389,34 +434,51 @@ pub fn declare<'a>(
             let (Some(id), true) = (w.automation.id, w.automation.allowed) else {
                 continue;
             };
-            let Some((min, max, steps)) = span(w) else {
-                continue;
+            let cells: Vec<Option<usize>> = match &w.kind {
+                Kind::Xy { cursors, .. } => {
+                    (0..((*cursors).max(1) as usize) * 2).map(Some).collect()
+                }
+                _ => vec![None],
             };
-            let mine = |m: &Option<Macro>| {
-                m.as_ref()
-                    .is_some_and(|m| m.part == part && m.widget == w.name)
-            };
-            if macros.iter().any(mine) {
-                continue;
+            for (offset, cell) in cells.into_iter().enumerate() {
+                let Some((min, max, steps)) = span_for(w, cell) else {
+                    continue;
+                };
+                let mine = |m: &Option<Macro>| {
+                    m.as_ref()
+                        .is_some_and(|m| m.part == part && m.widget == w.name && m.cell == cell)
+                };
+                if macros.iter().any(mine) {
+                    continue;
+                }
+                let wanted = usize::try_from(id)
+                    .ok()
+                    .and_then(|n| n.checked_add(offset))
+                    .filter(|&n| n < COUNT);
+                let free = wanted
+                    .filter(|&n| macros.get(n).is_some_and(Option::is_none))
+                    .or_else(|| macros.iter().position(Option::is_none));
+                let Some(slot) = free.and_then(|n| macros.get_mut(n)) else {
+                    continue;
+                };
+                let name = w.automation.name.as_deref().filter(|n| !n.is_empty());
+                let host_label = match (name, cell) {
+                    (Some(n), Some(c)) => clean(&format!("{n} ({})", xy_axis_tag(c))),
+                    (Some(n), None) => clean(n),
+                    (None, cell) => cell_label(title, &w.name, cell),
+                };
+                *slot = Some(Macro {
+                    part,
+                    widget: w.name.clone(),
+                    cell,
+                    min,
+                    max,
+                    steps,
+                    path: path.clone(),
+                    label: host_label,
+                });
+                changed = true;
             }
-            let wanted = usize::try_from(id).ok().filter(|&n| n < COUNT);
-            let free = wanted
-                .filter(|&n| macros.get(n).is_some_and(Option::is_none))
-                .or_else(|| macros.iter().position(Option::is_none));
-            let Some(slot) = free.and_then(|n| macros.get_mut(n)) else {
-                continue;
-            };
-            let name = w.automation.name.as_deref().filter(|n| !n.is_empty());
-            *slot = Some(Macro {
-                part,
-                widget: w.name.clone(),
-                min,
-                max,
-                steps,
-                path: path.clone(),
-                label: name.map_or_else(|| label(title, &w.name), clean),
-            });
-            changed = true;
         }
     }
     if changed {
@@ -429,6 +491,21 @@ pub fn declare<'a>(
 /// next macro move.
 pub fn renamed(p: &KontraParams) {
     p.shared.macro_names.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Formats a `ui_xy` cell index (`0 -> X1`, `1 -> Y1`, `2 -> X2`, ...).
+fn xy_axis_tag(cell: usize) -> String {
+    let cursor = cell / 2 + 1;
+    let axis = if cell.is_multiple_of(2) { "X" } else { "Y" };
+    format!("{axis}{cursor}")
+}
+
+fn cell_label(title: &str, widget: &str, cell: Option<usize>) -> String {
+    let base = label(title, widget);
+    match cell {
+        Some(c) => clean(&format!("{base} ({})", xy_axis_tag(c))),
+        None => base,
+    }
 }
 
 /// "Part: Control", the control's script name without its type sigil.
@@ -458,9 +535,9 @@ pub fn instrument(path: Option<&Path>) -> String {
 }
 
 /// The controls the host moved since the last call, as (rack part, widget
-/// name, the control's value): each macro whose host value is not the one
-/// last applied.
-pub fn moved(p: &KontraParams) -> Vec<(usize, String, f64)> {
+/// name, optional cell index, control value): each macro whose host value is
+/// not the one last applied.
+pub fn moved(p: &KontraParams) -> Vec<(usize, String, Option<usize>, f64)> {
     let macros = read(
         &p.macros
             .read()
@@ -474,7 +551,7 @@ pub fn moved(p: &KontraParams) -> Vec<(usize, String, f64)> {
         let now = f64::from(param.value());
         if (now - f64::from_bits(last.load(Ordering::Relaxed))).abs() > 1e-6 {
             last.store(now.to_bits(), Ordering::Relaxed);
-            out.push((m.part, m.widget.clone(), m.plain(now)));
+            out.push((m.part, m.widget.clone(), m.cell, m.plain(now)));
         }
     }
     out
@@ -490,6 +567,7 @@ mod tests {
         macros[2] = Some(Macro {
             part: 1,
             widget: "$reverb amount".into(),
+            cell: None,
             min: -3.0,
             max: 1000.0,
             steps: Vec::new(),
@@ -503,6 +581,7 @@ mod tests {
         macros[4] = Some(Macro {
             part: 0,
             widget: "mode menu".into(),
+            cell: None,
             min: 0.0,
             max: 10.0,
             steps: vec![0.0, 1.0, 10.0],
@@ -541,7 +620,8 @@ mod tests {
         let p = KontraParams::new();
         let a = [
             knob("$dyn", Some(10), Some("Dynamics")),
-            knob("$vib", Some(200), None),
+            knob("$mid", Some(300), Some("Mid Slot")),
+            knob("$vib", Some(COUNT as u32 + 50), None),
             knob("$free", None, None),
         ];
         let b = [knob("$dyn", Some(10), Some("Dynamics"))];
@@ -558,14 +638,15 @@ mod tests {
             m[n].as_ref()
                 .map(|m| (m.part, m.widget.as_str(), m.label.as_str()))
         };
-        // Kontakt's slot and name; the second instrument's same id and the
-        // id past the pool unwind to the free ones.
+        // Kontakt's slot and name (including high slots >= 128 in the 512 pool);
+        // the second instrument's same id and the id past the pool unwind to free ones.
         assert_eq!(at(10), Some((0, "$dyn", "Dynamics")));
+        assert_eq!(at(300), Some((0, "$mid", "Mid Slot")));
         assert_eq!(at(0), Some((0, "$vib", "Areia: vib")));
         assert_eq!(at(1), Some((1, "$dyn", "Dynamics")));
         assert_eq!(
             m.iter().flatten().count(),
-            3,
+            4,
             "a control without an id waits for a touch"
         );
         // Declared again on the next tick: nothing moves.
@@ -581,5 +662,85 @@ mod tests {
         let mut kept = knob("$kept", None, None);
         kept.automation.allowed = false;
         assert_eq!(touch(&p, 0, "Areia", &kept, 1.0), None);
+    }
+
+    #[test]
+    fn automation_pool_supports_512_slots_xy_axes_and_excludes_latching_button() {
+        use kontra_ui_model::{PageRef, Rect};
+        const { assert!(COUNT >= 512, "host automation pool must be >= 512") };
+        let p = KontraParams::new();
+
+        // Latching ui_button is excluded from scalar host automation (matching Kontakt).
+        let mut latch_btn = Widget::new(
+            "$btn",
+            PageRef(0),
+            Rect::new(0, 0, 40, 20),
+            Kind::Button { momentary: false },
+        );
+        latch_btn.automation.id = Some(5);
+        assert_eq!(range(&latch_btn), None);
+        assert_eq!(touch(&p, 0, "Synth", &latch_btn, 1.0), None);
+
+        // ui_switch remains automatable.
+        let mut sw = Widget::new("$sw", PageRef(0), Rect::new(0, 0, 40, 20), Kind::Switch);
+        sw.automation.id = Some(400);
+        assert_eq!(range(&sw), Some((0.0, 1.0)));
+
+        // ui_xy exposes independent X/Y axes (cursor 1 -> X1/Y1, cursor 2 -> X2/Y2).
+        let mut xy = Widget::new(
+            "?pad",
+            PageRef(0),
+            Rect::new(0, 0, 100, 100),
+            Kind::Xy {
+                cursors: 2,
+                sensitivity: [None, None],
+                mouse_mode: None,
+            },
+        );
+        xy.automation.id = Some(450);
+        xy.automation.name = Some("Morph".into());
+
+        let widgets = [latch_btn, sw, xy.clone()];
+        declare(&p, [(0, "Synth", "/s.nki".to_owned(), &widgets[..])]);
+        let saved = p.macros.read().unwrap().clone();
+        let parsed = read(&saved);
+        // Latching button must not claim slot 5.
+        assert!(
+            parsed[5].is_none(),
+            "latching ui_button must not claim slot 5"
+        );
+        // Switch claims slot 400 (>= 128).
+        assert_eq!(parsed[400].as_ref().map(|m| m.widget.as_str()), Some("$sw"));
+        // XY claims 450..=453 for X1, Y1, X2, Y2.
+        assert_eq!(
+            parsed[450]
+                .as_ref()
+                .map(|m| (m.widget.as_str(), m.cell, m.label.as_str())),
+            Some(("?pad", Some(0), "Morph (X1)"))
+        );
+        assert_eq!(
+            parsed[451]
+                .as_ref()
+                .map(|m| (m.widget.as_str(), m.cell, m.label.as_str())),
+            Some(("?pad", Some(1), "Morph (Y1)"))
+        );
+        assert_eq!(
+            parsed[452]
+                .as_ref()
+                .map(|m| (m.widget.as_str(), m.cell, m.label.as_str())),
+            Some(("?pad", Some(2), "Morph (X2)"))
+        );
+        assert_eq!(
+            parsed[453]
+                .as_ref()
+                .map(|m| (m.widget.as_str(), m.cell, m.label.as_str())),
+            Some(("?pad", Some(3), "Morph (Y2)"))
+        );
+
+        // Touching Y1 moves slot 451 and round-trips cell index via write/read.
+        let (host_id, norm) = touch_cell(&p, 0, "Synth", &xy, Some(1), 0.75).expect("touch Y1");
+        assert_eq!(host_id, id(451));
+        assert!((norm - 0.75).abs() < 1e-9);
+        assert_eq!(read(&write(&parsed)), parsed);
     }
 }

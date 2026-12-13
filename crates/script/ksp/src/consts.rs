@@ -15,6 +15,10 @@ pub fn int(name: &str) -> Option<i32> {
         "$EVENT_PAR_MPE_PITCH" => return Some(kontra_vm::event::MPE_PITCH),
         "$EVENT_PAR_MPE_PRESSURE" => return Some(kontra_vm::event::MPE_PRESSURE),
         "$EVENT_PAR_MPE_SLIDE" => return Some(kontra_vm::event::MPE_SLIDE),
+        "$EVENT_PAR_VOL" => return Some(kontra_vm::event::VOLUME),
+        "$EVENT_PAR_MIDI_CHANNNEL" => return Some(kontra_vm::event::MIDI_CHANNEL),
+        "$CONTROL_PAR_KEY" => return Some(kontra_vm::control::KEY),
+        "$CONTROL_PAR_WAVETABLE" => return Some(kontra_vm::control::WAVETABLE),
         _ => {}
     }
     static TABLE: OnceLock<HashMap<&'static str, i32>> = OnceLock::new();
@@ -48,6 +52,9 @@ pub fn real(name: &str) -> Option<f64> {
 /// Whether `name` is in Kontakt's catalog of predefined names. Digit runs
 /// match `#`, so numbered families (`$ENGINE_PAR_SENDLEVEL_3`) match one entry.
 pub fn is_catalog(name: &str) -> bool {
+    if matches!(name, "$CONTROL_PAR_KEY" | "$CONTROL_PAR_WAVETABLE") {
+        return true;
+    }
     static CATALOG: OnceLock<HashSet<&'static str>> = OnceLock::new();
     let catalog = CATALOG.get_or_init(|| {
         include_str!("../data/vendor_constants.txt")

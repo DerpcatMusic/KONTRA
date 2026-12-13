@@ -20,20 +20,30 @@ use roxmltree::Node;
 
 use super::{flag, num};
 
+mod creative;
 mod delay;
+mod drives;
+mod dynamics;
 mod extra;
+mod filters;
 mod reverb;
 mod shaper;
 mod sweep;
+mod time;
 
+pub use creative::*;
 pub use delay::DUAL_DELAY;
+pub use drives::*;
+pub use dynamics::*;
 pub use extra::{
     ANALOG_CHORUS, AUTO_WAH, BIQUAD_FILTER, BIT_CRUSHER, BUZZ, CHORUS, COMP_EXP, COMPRESSOR,
     DELAY_BBD, REDUX, RING_MODULATOR, ROTARY, SIMPLE_DELAY, WHITE_CHORUS,
 };
+pub use filters::*;
 pub use reverb::SPARK_VERB;
 pub use shaper::{DIODE_CLIPPER, WAVE_SHAPER};
 pub use sweep::{FLANGER, PHASOR};
+pub use time::*;
 
 /// Standard `Knob(0..MAX)` table for [`ir::KnobModel`].
 #[rustfmt::skip]
@@ -79,6 +89,17 @@ impl Attr {
             scripted: true,
         }
     }
+
+    /// A 0/1 flag, on (`1.0`) when absent.
+    #[must_use]
+    pub const fn flag_on(name: &'static str) -> Self {
+        Self {
+            name,
+            default: 1.0,
+            flag: true,
+            scripted: true,
+        }
+    }
 }
 
 /// Declarative single-encoding descriptor for one UVI insert effect.
@@ -99,10 +120,15 @@ pub struct UviModule {
 }
 
 impl UviModule {
-    /// Registers this module in `kontra-ir`'s wait-free model table (idempotent).
+    /// Registers this module (or its shared [`FamilyModel`]) in `kontra-ir`'s
+    /// wait-free model table (idempotent).
     #[inline]
     pub fn register(&'static self) {
-        ir::register_model(self.id, self);
+        if let Some((fam, _)) = family_of(self.tag) {
+            ir::register_model(fam.id, fam);
+        } else {
+            ir::register_model(self.id, self);
+        }
     }
 
     /// The saved values of [`Self::attrs`] at `node`, in knob order.
@@ -153,6 +179,19 @@ impl UviModule {
     #[must_use]
     pub fn knob_model(&'static self, knob_count: usize, saved: &[f32]) -> ir::KnobModel {
         self.register();
+        if let Some((_, variant)) = family_of(self.tag) {
+            let max_p = ir::KnobModel::MAX - 1;
+            let k = knob_count.min(saved.len()).min(max_p);
+            let mut buf = Vec::with_capacity(k + 1);
+            buf.extend_from_slice(saved.get(..k).unwrap_or_default());
+            buf.push(f32::from(variant));
+            let knobs = KNOBS.get(..k).unwrap_or_default();
+            return ir::KnobModel {
+                id: self.id,
+                knobs: knobs.into(),
+                saved: buf.into(),
+            };
+        }
         let knobs = KNOBS
             .get(..knob_count.min(ir::KnobModel::MAX))
             .unwrap_or_default();
@@ -214,6 +253,157 @@ pub mod ids {
     pub const COMB_FILTER: ModelId = ModelId(B + 29);
     pub const COMP_EXP: ModelId = ModelId(B + 30);
     pub const COMPRESSOR: ModelId = ModelId(B + 31);
+    // Dedicated IDs for modules with >23 parameters.
+    pub const PARAMETRIC_EQ: ModelId = ModelId(B + 32);
+    pub const THREE_BAND_COMP: ModelId = ModelId(B + 33);
+    pub const DUAL_DELAY_X: ModelId = ModelId(B + 34);
+    pub const ROTARY2: ModelId = ModelId(B + 35);
+    pub const HARMONIC_RESONATORS: ModelId = ModelId(B + 36);
+    // Family-dispatched IDs (zero attr_index collisions within each family).
+    pub const F_LADDER: ModelId = ModelId(B + 37);
+    pub const F_ANALOG_FILT: ModelId = ModelId(B + 38);
+    pub const F_COMPLEX_FILT: ModelId = ModelId(B + 39);
+    pub const F_LP_HP: ModelId = ModelId(B + 40);
+    pub const F_VOWEL: ModelId = ModelId(B + 41);
+    pub const F_EQ_A: ModelId = ModelId(B + 42);
+    pub const F_EQ_B: ModelId = ModelId(B + 43);
+    pub const F_COMP_A: ModelId = ModelId(B + 44);
+    pub const F_COMP_B: ModelId = ModelId(B + 45);
+    pub const F_LIMITER: ModelId = ModelId(B + 46);
+    pub const F_ANALYZER: ModelId = ModelId(B + 47);
+    pub const F_FUZZ: ModelId = ModelId(B + 48);
+    pub const F_AMP: ModelId = ModelId(B + 49);
+    pub const F_LOFI: ModelId = ModelId(B + 50);
+    pub const F_REVERB_A: ModelId = ModelId(B + 51);
+    pub const F_REVERB_B: ModelId = ModelId(B + 52);
+    pub const F_DELAY_A: ModelId = ModelId(B + 53);
+    pub const F_DELAY_B: ModelId = ModelId(B + 54);
+    pub const F_MOD_A: ModelId = ModelId(B + 55);
+    pub const F_PHASER: ModelId = ModelId(B + 56);
+    pub const F_ROTARY_TREM: ModelId = ModelId(B + 57);
+    pub const F_PITCH: ModelId = ModelId(B + 58);
+    pub const F_CREATIVE: ModelId = ModelId(B + 59);
+}
+
+/// Shared family dispatcher for related UVI modules sharing one [`ir::ModelId`].
+struct FamilyModel {
+    id: ir::ModelId,
+    members: &'static [&'static UviModule],
+}
+
+impl ir::EffectModel for FamilyModel {
+    #[inline]
+    fn build(&self, params: &[f32]) -> Option<ir::EffectKind> {
+        let (&tag, rest) = params.split_last()?;
+        self.members.get(tag.round() as usize)?.build(rest)
+    }
+
+    #[inline]
+    fn build_effect(&self, params: &[f32], current: &ir::Effect) -> Option<ir::Effect> {
+        let (&tag, rest) = params.split_last()?;
+        self.members
+            .get(tag.round() as usize)?
+            .build_effect(rest, current)
+    }
+}
+
+#[inline]
+pub(super) fn p(v: &[f32], i: usize, def: f32) -> f32 {
+    v.get(i).copied().unwrap_or(def)
+}
+
+#[inline]
+pub(super) fn db_lin(db: f32) -> f32 {
+    10.0_f32.powf(db / 20.0)
+}
+
+pub(super) fn mk_filter(
+    pass: ir::Pass,
+    hz: f32,
+    stages: u8,
+    ladder: Option<ir::Ladder>,
+    damp: f32,
+    gain: f32,
+) -> ir::Filter {
+    ir::Filter {
+        pass,
+        hz: hz.clamp(20.0, 20_000.0),
+        stages,
+        ladder,
+        damping: [damp; 3],
+        gain,
+        octaves: FREQ_OCTAVES,
+        q_octaves: 2.0,
+    }
+}
+
+pub(super) fn mk_bell(shape: ir::Shape, hz: f32, q: f32, gain_db: f32) -> ir::Bell {
+    ir::Bell {
+        shape,
+        hz: hz.clamp(20.0, 20_000.0),
+        q: q.clamp(0.1, 24.0),
+        gain_db,
+    }
+}
+
+static ENSEMBLE_VOICES: ir::EnsembleVoices = ir::EnsembleVoices {
+    delay: [0.004, 0.006, 0.008, 0.010, 0.012, 0.014, 0.016],
+    rate: [0.9, 1.1, 0.85, 1.15, 0.95, 1.05, 1.0],
+    start: [0.0, 0.14, 0.28, 0.42, 0.56, 0.70, 0.85],
+    bend: [0.0; ir::ENSEMBLE_VOICES],
+    wobble_rate: [0.0; ir::ENSEMBLE_VOICES],
+    wobble: [0.0; ir::ENSEMBLE_VOICES],
+    smooth_hz: [20_000.0; ir::ENSEMBLE_VOICES],
+    filter: [ir::Section::IDENTITY; ir::ENSEMBLE_VOICES],
+};
+
+pub(super) fn mk_ensemble(
+    rate_hz: f32,
+    depth: f32,
+    delay_ms: f32,
+    fb: f32,
+    mix: f32,
+    spread: f32,
+    cur: &ir::Effect,
+) -> ir::Effect {
+    let m = mix.clamp(0.0, 1.0);
+    let ens = ir::Ensemble {
+        voices: ir::Shared::borrowed(&ENSEMBLE_VOICES),
+        span: (delay_ms / 1000.0).clamp(0.001, 0.05),
+        hz: rate_hz.clamp(0.01, 20.0),
+        sweep: depth.clamp(0.0, 1.0),
+        levels: [spread.clamp(0.0, 1.0); ir::ENSEMBLE_VOICES],
+        angles: [-0.8, 0.8, -0.5, 0.5, -0.25, 0.25, 0.0],
+        scatter: [0.0; ir::ENSEMBLE_VOICES],
+        feedback: fb.clamp(-0.9, 0.9),
+        polarity: ir::Polarity::Normal,
+        input: 1.0,
+        wet: m,
+        direct: 1.0 - m,
+        shelf: ir::Section::IDENTITY,
+    };
+    eff(ir::EffectKind::Ensemble(ens), cur, 1.0, 0.0)
+}
+
+/// Honest report for modules with unmodelled optional modifiers (`KeyTracking` on bus,
+/// `Oversampling`). Emits zero diagnostics when unset/default, and an honest `Audible`
+/// diagnostic whenever a patch enables an unmodelled modifier.
+pub(super) fn report_uvi_modifiers(node: Node, notes: &mut Notes) -> Result<(), String> {
+    let tag = node.tag_name().name();
+    if flag(node, "KeyTracking") {
+        notes.add(ir::Impact::Audible, &format!("{tag} KeyTracking"), "");
+    }
+    if num(node, "Oversampling", 0.0)? > 0.0 {
+        notes.add(ir::Impact::Audible, &format!("{tag} Oversampling"), "");
+    }
+    Ok(())
+}
+
+/// Honest report for unity pass-through metering/analysis modules (`LoudnessMeter`,
+/// `PhaseMeter`, `SpectrumAnalyzer`, `SpectrogramAnalyzer`, `Tuner`), which are
+/// intentionally transparent to audio.
+pub(super) fn report_analyzer(_node: Node, _notes: &mut Notes) -> Result<(), String> {
+    Ok(())
 }
 
 /// SampledReverb un-normalized wet scaling (−20 dB).
@@ -811,40 +1001,99 @@ pub static COMB_FILTER: UviModule = UviModule {
     },
 };
 
-/// All UVI effect modules.
+#[rustfmt::skip]
+static FAMILIES: &[FamilyModel] = &[
+    FamilyModel { id: ids::F_LADDER, members: &[&MOOG_FILTER, &IIR_LFO_FILTER, &UVI_FILTER, &MOOG_LADDER] },
+    FamilyModel { id: ids::F_ANALOG_FILT, members: &[&ARP4023, &MS20_DUAL, &SKF, &SVF] },
+    FamilyModel { id: ids::F_COMPLEX_FILT, members: &[&STEINER, &DIGITAL_FILTER, &PHASOR_FILTER] },
+    FamilyModel { id: ids::F_LP_HP, members: &[&BRICKWALL_FILTER, &CROSSOVER_FILTER, &HIGHPASS_FILTER_RL, &FX_FILTER, &LOWPASS_GATE_FX] },
+    FamilyModel { id: ids::F_VOWEL, members: &[&VOWEL_FILTER, &VOWELS, &FORMANT_CRUSHER, &WAH_WAH] },
+    FamilyModel { id: ids::F_EQ_A, members: &[&PULTEC, &TILT, &BIG_MUFF_TONE] },
+    FamilyModel { id: ids::F_EQ_B, members: &[&TONE_STACK, &THREE_BAND_EQ, &TWO_BAND_EQ] },
+    FamilyModel { id: ids::F_COMP_A, members: &[&LA2A, &FET_COMPRESSOR, &FEEDBACK_COMPRESSOR] },
+    FamilyModel { id: ids::F_COMP_B, members: &[&FEEDFORWARD_COMPRESSOR, &GATE] },
+    FamilyModel { id: ids::F_LIMITER, members: &[&BRICKWALL_LIMITER, &LIMITER, &THREE_BAND_LIMITER, &UVI_MASTERING] },
+    FamilyModel { id: ids::F_ANALYZER, members: &[&LOUDNESS_METER, &PHASE_METER, &SPECTRUM_ANALYZER, &SPECTROGRAM_ANALYZER, &TUNER] },
+    FamilyModel { id: ids::F_FUZZ, members: &[&GARAGE_FUZZ, &SMOOTH_OVERDRIVE, &STRAIGHT_FUZZ, &EXCITER] },
+    FamilyModel { id: ids::F_AMP, members: &[&JCM_AMP, &TS_DRIVE, &BOX_MODELER, &DOUBLE_DRIVE, &UVI_DRIVE] },
+    FamilyModel { id: ids::F_LOFI, members: &[&REDUX2, &RETRO, &VINYL, &WAVEFOLDER_FX] },
+    FamilyModel { id: ids::F_REVERB_A, members: &[&BLOOM, &DIFFUSION] },
+    FamilyModel { id: ids::F_REVERB_B, members: &[&PLAIN_REVERB, &FILTERED_REVERB, &DELAYED_REVERB, &GATE_REVERB] },
+    FamilyModel { id: ids::F_DELAY_A, members: &[&DIFFUSE_DELAY, &DIFFUSE_DELAY_NESTED, &FAT_DELAY] },
+    FamilyModel { id: ids::F_DELAY_B, members: &[&FX_DELAY, &PING_PONG_DELAY, &STEREO_DELAY, &TAPE_ECHO] },
+    FamilyModel { id: ids::F_MOD_A, members: &[&ANALOG_FLANGER, &CHORUS_BBD, &ENSEMBLE, &WIDENER] },
+    FamilyModel { id: ids::F_PHASER, members: &[&CROSS_PHASER, &PHASER, &DISPERSOR] },
+    FamilyModel { id: ids::F_ROTARY_TREM, members: &[&ONE_WAY_ROTARY_SPEAKER, &TWO_WAY_ROTARY_SPEAKER, &AUTOPAN, &TREMOLO] },
+    FamilyModel { id: ids::F_PITCH, members: &[&FREQ_SHIFTER, &HARMONIZER, &SHIFTER, &GRANULIZER] },
+    FamilyModel { id: ids::F_CREATIVE, members: &[&BEAT_REPEAT, &ROBOTIZER, &TALK_BOX, &REZ] },
+];
+
+fn family_of(tag: &str) -> Option<(&'static FamilyModel, u8)> {
+    for fam in FAMILIES {
+        if let Some(pos) = fam.members.iter().position(|m| m.tag == tag) {
+            return Some((fam, pos as u8));
+        }
+    }
+    None
+}
+
+/// Resolves an attribute name to its knob index for a specific [`ir::KnobModel`].
+///
+/// For [`FamilyModel`] entries, inspects ONLY the active variant encoded in the
+/// trailing discriminator slot (`model.saved.last()`) and guarantees the returned
+/// index is strictly `< model.knobs.len()`, preventing discriminator overwrites or
+/// cross-variant parameter corruption.
+#[must_use]
+pub fn attr_index_for(model: &ir::KnobModel, name: &str) -> Option<usize> {
+    let idx = if let Some(fam) = FAMILIES.iter().find(|f| f.id == model.id) {
+        let variant = model.saved.last()?.round() as usize;
+        let member = fam.members.get(variant)?;
+        member.attrs.iter().position(|a| a.name == name)?
+    } else {
+        let m = ALL.iter().find(|m| m.id == model.id)?;
+        m.attrs.iter().position(|a| a.name == name)?
+    };
+    (idx < model.knobs.len()).then_some(idx)
+}
+
+/// Resolves an attribute name to its knob index for single-module `id`.
+#[must_use]
+pub fn attr_index(id: ir::ModelId, name: &str) -> Option<usize> {
+    if FAMILIES.iter().any(|f| f.id == id) {
+        return None;
+    }
+    let m = ALL.iter().find(|m| m.id == id)?;
+    m.attrs.iter().position(|a| a.name == name)
+}
+
+/// All UVI effect modules (122 elements).
+#[rustfmt::skip]
 pub static ALL: &[&UviModule] = &[
-    &THREE_BAND_SHELVES,
-    &DIGITAL_EQ,
-    &SPARK_VERB,
-    &MAXIMIZER,
-    &WAVE_SHAPER,
-    &FLANGER,
-    &PHASOR,
-    &DIODE_CLIPPER,
-    &XPANDER_FILTER,
-    &DRIVE,
-    &DUAL_DELAY,
-    &CONVOLVER,
-    &SAMPLED_REVERB,
-    &CHORUS,
-    &WHITE_CHORUS,
-    &ANALOG_CHORUS,
-    &SIMPLE_DELAY,
-    &BUZZ,
-    &DELAY_BBD,
-    &ROTARY,
-    &REDUX,
-    &BIT_CRUSHER,
-    &AUTO_WAH,
-    &RING_MODULATOR,
-    &BIQUAD_FILTER,
-    &TRACK_DELAY,
-    &GAIN_MATRIX,
-    &ONE_POLE,
-    &MS20,
-    &COMB_FILTER,
-    &COMP_EXP,
-    &COMPRESSOR,
+    &THREE_BAND_SHELVES, &DIGITAL_EQ, &SPARK_VERB, &MAXIMIZER, &WAVE_SHAPER, &FLANGER, &PHASOR,
+    &DIODE_CLIPPER, &XPANDER_FILTER, &DRIVE, &DUAL_DELAY, &CONVOLVER, &SAMPLED_REVERB, &CHORUS,
+    &WHITE_CHORUS, &ANALOG_CHORUS, &SIMPLE_DELAY, &BUZZ, &DELAY_BBD, &ROTARY, &REDUX, &BIT_CRUSHER,
+    &AUTO_WAH, &RING_MODULATOR, &BIQUAD_FILTER, &TRACK_DELAY, &GAIN_MATRIX, &ONE_POLE, &MS20,
+    &COMB_FILTER, &COMP_EXP, &COMPRESSOR,
+    // Filters & EQs (27)
+    &PARAMETRIC_EQ, &MOOG_FILTER, &IIR_LFO_FILTER, &UVI_FILTER, &MOOG_LADDER, &ARP4023, &MS20_DUAL,
+    &SKF, &SVF, &STEINER, &DIGITAL_FILTER, &PHASOR_FILTER, &BRICKWALL_FILTER, &CROSSOVER_FILTER,
+    &HIGHPASS_FILTER_RL, &FX_FILTER, &LOWPASS_GATE_FX, &VOWEL_FILTER, &VOWELS, &FORMANT_CRUSHER,
+    &WAH_WAH, &PULTEC, &TILT, &BIG_MUFF_TONE, &TONE_STACK, &THREE_BAND_EQ, &TWO_BAND_EQ,
+    // Dynamics, Mastering & Analyzers (15)
+    &THREE_BAND_COMP, &LA2A, &FET_COMPRESSOR, &FEEDBACK_COMPRESSOR, &FEEDFORWARD_COMPRESSOR, &GATE,
+    &BRICKWALL_LIMITER, &LIMITER, &THREE_BAND_LIMITER, &UVI_MASTERING, &LOUDNESS_METER,
+    &PHASE_METER, &SPECTRUM_ANALYZER, &SPECTROGRAM_ANALYZER, &TUNER,
+    // Drives, Amps & Lo-Fi (13)
+    &GARAGE_FUZZ, &SMOOTH_OVERDRIVE, &STRAIGHT_FUZZ, &EXCITER, &JCM_AMP, &TS_DRIVE, &BOX_MODELER,
+    &DOUBLE_DRIVE, &UVI_DRIVE, &REDUX2, &RETRO, &VINYL, &WAVEFOLDER_FX,
+    // Delays, Reverbs, Modulation & Spatial (26)
+    &DUAL_DELAY_X, &ROTARY2, &BLOOM, &DIFFUSION, &PLAIN_REVERB, &FILTERED_REVERB, &DELAYED_REVERB,
+    &GATE_REVERB, &DIFFUSE_DELAY, &DIFFUSE_DELAY_NESTED, &FAT_DELAY, &FX_DELAY, &PING_PONG_DELAY,
+    &STEREO_DELAY, &TAPE_ECHO, &ANALOG_FLANGER, &CHORUS_BBD, &ENSEMBLE, &WIDENER, &CROSS_PHASER,
+    &PHASER, &DISPERSOR, &ONE_WAY_ROTARY_SPEAKER, &TWO_WAY_ROTARY_SPEAKER, &AUTOPAN, &TREMOLO,
+    // Pitch, Resonator & Creative (9)
+    &HARMONIC_RESONATORS, &FREQ_SHIFTER, &HARMONIZER, &SHIFTER, &GRANULIZER, &BEAT_REPEAT,
+    &ROBOTIZER, &TALK_BOX, &REZ,
 ];
 
 /// [`UviModule::load`] for a test: the effect at `node`, which must load.
@@ -861,6 +1110,9 @@ pub fn by_tag(tag: &str) -> Option<&'static UviModule> {
 
 /// Registers every UVI effect module in `kontra-ir`'s wait-free model table.
 pub fn register_all() {
+    for fam in FAMILIES {
+        ir::register_model(fam.id, fam);
+    }
     for module in ALL {
         module.register();
     }
@@ -978,16 +1230,21 @@ mod tests {
     #[test]
     fn all_uvi_modules_have_unique_ids_in_uvi_band_and_register() {
         register_all();
-        let mut seen = HashSet::new();
+        let mut seen_tags = HashSet::new();
+        let mut seen_single_ids = HashSet::new();
+        let fam_ids: HashSet<ir::ModelId> = FAMILIES.iter().map(|f| f.id).collect();
         for m in ALL {
+            assert!(seen_tags.insert(m.tag), "duplicate UVI tag {}", m.tag);
+            if family_of(m.tag).is_none() {
+                assert!(
+                    seen_single_ids.insert(m.id) && !fam_ids.contains(&m.id),
+                    "duplicate dedicated UVI ModelId {:?} on {}",
+                    m.id,
+                    m.tag
+                );
+            }
             assert!(
-                seen.insert(m.id),
-                "duplicate UVI ModelId {:?} on {}",
-                m.id,
-                m.tag
-            );
-            assert!(
-                m.id.0 >= ir::ModelId::UVI_BASE && m.id.0 < 128,
+                m.id.0 >= ir::ModelId::UVI_BASE && m.id.0 < ir::ModelId::TEST_BASE,
                 "UVI module {} ID {:?} outside UVI band",
                 m.tag,
                 m.id
@@ -998,8 +1255,49 @@ mod tests {
                 m.tag
             );
             assert_eq!(by_tag(m.tag).map(|x| x.id), Some(m.id));
+            if !m.attrs.is_empty() {
+                let defaults: Vec<f32> = m.attrs.iter().map(|a| a.default).collect();
+                let built = m
+                    .build_fresh(&defaults)
+                    .unwrap_or_else(|| panic!("{} failed build_fresh", m.tag));
+                let km = m.knob_model(defaults.len(), &defaults);
+                let base = ir::Effect {
+                    kind: ir::EffectKind::Other,
+                    bypass: false,
+                    output: 1.0,
+                    dry: 0.0,
+                };
+                assert!(
+                    ir::eval_model_effect(km.id, &km.saved, &base).is_some(),
+                    "{} failed eval_model_effect roundtrip",
+                    m.tag
+                );
+                if m.tag != "Convolver" && m.tag != "SampledReverb" {
+                    assert!(
+                        !matches!(built.kind, ir::EffectKind::Other),
+                        "{} built EffectKind::Other",
+                        m.tag
+                    );
+                }
+            }
         }
-        assert_eq!(ALL.len(), 32);
+        // Verify zero attr_index collisions inside every family.
+        for fam in FAMILIES {
+            let mut idx_map = std::collections::HashMap::new();
+            for m in fam.members {
+                for (i, a) in m.attrs.iter().enumerate() {
+                    if let Some(&prev) = idx_map.get(a.name) {
+                        assert_eq!(
+                            prev, i,
+                            "attr_index collision on {}.{} ({} vs {})",
+                            m.tag, a.name, prev, i
+                        );
+                    }
+                    idx_map.insert(a.name, i);
+                }
+            }
+        }
+        assert_eq!(ALL.len(), 122);
     }
 
     #[test]

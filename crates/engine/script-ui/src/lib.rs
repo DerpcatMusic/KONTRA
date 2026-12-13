@@ -527,7 +527,6 @@ impl Store {
                 };
                 out(Text::from_str_cut(shown).0)
             }
-            Action::ShowLibraryTab => HostValue::Nothing,
             Action::OutputChannelName => {
                 let mut name = Text::EMPTY;
                 if (0..2).contains(&int(0)) {

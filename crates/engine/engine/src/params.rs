@@ -71,7 +71,9 @@ impl Engine {
             Some((_, H::Level)) => {
                 group < 0 && generic >= BUS_OFFSET && self.bus_mut(group, generic).is_none()
             }
-            Some((p, H::Group)) => group < 0 && !matches!(p, EnginePar::Knob(_)),
+            Some((p, H::Group)) => {
+                group < 0 && !matches!(p, EnginePar::Knob(_) | EnginePar::MidiChannel)
+            }
             None => false,
         }
     }
@@ -86,27 +88,16 @@ impl Engine {
         self.slot_mut(group, slot, generic)?.as_mut()
     }
 
-    /// The addressed slot, empty or not, resolved through [`RackScheme::DEFAULT`].
-    pub(crate) fn slot_mut(
+    pub(crate) fn slot_at_mut(
         &mut self,
-        group: i32,
+        at: ir::RackAt,
         slot: i32,
-        generic: i32,
     ) -> Option<&mut Option<ir::Effect>> {
-        let rack = match RackScheme::DEFAULT.rack_at(group, generic)? {
-            ir::RackAt::Group(g) => {
-                let g = g as usize;
-                self.group_written(g);
-                &mut self.groups.get_mut(g)?.inserts[..]
-            }
+        let idx = usize::try_from(slot).ok()?;
+        let rack = match at {
+            ir::RackAt::Group(g) => &mut self.groups.get_mut(g as usize)?.inserts[..],
             ir::RackAt::Inserts => &mut self.rack.slots[..],
-            ir::RackAt::Sends => {
-                return self
-                    .sends
-                    .get_mut(usize::try_from(slot).ok()?)?
-                    .slots
-                    .first_mut();
-            }
+            ir::RackAt::Sends => return self.sends.get_mut(idx)?.slots.first_mut(),
             ir::RackAt::Main => &mut self.main.slots[..],
             ir::RackAt::MainBus => &mut self.buses.first_mut()?.rack.slots[..],
             ir::RackAt::Bus(b) => {
@@ -117,7 +108,21 @@ impl Engine {
                     .slots[..]
             }
         };
-        rack.get_mut(usize::try_from(slot).ok()?)
+        rack.get_mut(idx)
+    }
+
+    /// The addressed slot, empty or not, resolved through [`RackScheme::DEFAULT`].
+    pub(crate) fn slot_mut(
+        &mut self,
+        group: i32,
+        slot: i32,
+        generic: i32,
+    ) -> Option<&mut Option<ir::Effect>> {
+        let at = RackScheme::DEFAULT.rack_at(group, generic)?;
+        if let ir::RackAt::Group(g) = at {
+            self.group_written(g as usize);
+        }
+        self.slot_at_mut(at, slot)
     }
 
     /// Keeps `value` for held control `name` ([`ir::held_key`]) of the addressed slot.
@@ -391,6 +396,89 @@ impl Engine {
                 let held = &self.group_mut(group)?.held;
                 return Some(group_held(held, key, slot).map_or(0, |h| h.2));
             }
+            EnginePar::Source(sp) => {
+                return Some(kontra_behaviour::source_mode::source_par_get(
+                    &self.group_mut(group)?.held,
+                    sp,
+                ));
+            }
+            EnginePar::StartCriteria(sc) => {
+                let g = usize::try_from(group).ok()?;
+                return self.extras.get_start_criterion(
+                    g,
+                    slot,
+                    sc,
+                    self.groups.get(g).map(|gr| gr.held.as_slice()),
+                );
+            }
+            EnginePar::VoiceGroup => {
+                let g = usize::try_from(group).ok()?;
+                if let Some(vg) = self.group_voice_group.get(g).copied().flatten() {
+                    return Some(vg);
+                }
+                let key = kontra_behaviour::source_mode::KEY_VOICE_GROUP;
+                if let Some(h) = self
+                    .groups
+                    .get(g)
+                    .and_then(|gr| group_held(&gr.held, key, slot))
+                {
+                    return Some(h.2);
+                }
+                return Some(
+                    self.plan
+                        .zones
+                        .iter()
+                        .find(|z| z.group as usize == g)
+                        .and_then(|z| z.voice_group.map(|v| v as i32))
+                        .unwrap_or(-1),
+                );
+            }
+            EnginePar::PostFxSlot => {
+                let g = self.group_mut(group)?;
+                let key = kontra_behaviour::source_mode::KEY_POST_FX_SLOT;
+                return Some(group_held(&g.held, key, slot).map_or_else(
+                    || {
+                        if g.amp_split == u8::MAX {
+                            0
+                        } else {
+                            i32::from(g.amp_split)
+                        }
+                    },
+                    |h| h.2,
+                ));
+            }
+            EnginePar::MidiChannel => {
+                if let Some(g) = usize::try_from(group)
+                    .ok()
+                    .and_then(|gi| self.groups.get(gi))
+                {
+                    return Some(g.midi_channel.map_or(-1, i32::from));
+                }
+                let s = u8::try_from(slot).unwrap_or(self.running.slot);
+                return Some(self.script_channel(s).map_or(-1, i32::from));
+            }
+            EnginePar::AuxLevel(ch) => {
+                let g = self.extras.aux_levels.get(usize::from(ch)).copied()?;
+                let x = kontra_plan::par_laws::cube_root(g).clamp(0.0, 1.0);
+                return Some((x * 1e6).round() as i32);
+            }
+            EnginePar::SpeedUnit => {
+                let g = usize::try_from(group).ok()?;
+                return Some(i32::from(
+                    self.extras.group_speed_unit.get(g).copied().unwrap_or(0),
+                ));
+            }
+            EnginePar::GroupDynamics => {
+                let g = usize::try_from(group).ok()?;
+                let d = self
+                    .extras
+                    .group_dynamics
+                    .get(g)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(0.0);
+                return Some((d.clamp(0.0, 1.0) * 1e6).round() as i32);
+            }
             EnginePar::OutputChannel => return self.output_channel(group, generic),
             EnginePar::Knob(n) => {
                 return active_script.and_then(|s| self.knob_with(s, n, group, slot, generic));
@@ -612,14 +700,157 @@ impl Engine {
                                 kontra_behaviour::source_mode::attach_group_mode(
                                     &mut s.voice,
                                     self.rate,
-                                    z.region.end.saturating_sub(z.region.start),
+                                    z.region.start,
+                                    z.region.end,
                                     &g.held,
                                     None,
+                                    f64::from(self.tempo),
+                                    true,
                                 );
                             }
                         }
                     }
                 }
+                return true;
+            }
+            EnginePar::Source(sp) => {
+                let Ok(gi) = usize::try_from(group) else {
+                    return false;
+                };
+                let Some(g) = self.groups.get_mut(gi) else {
+                    return false;
+                };
+                let orig = self
+                    .plan
+                    .groups
+                    .get(gi)
+                    .map_or(&[][..], |pg| pg.held.as_slice());
+                kontra_behaviour::source_mode::source_par_set(&mut g.held, orig, sp, value);
+                if let Some(g) = self.groups.get(gi) {
+                    let unit = self.extras.group_speed_unit.get(gi).copied().unwrap_or(0);
+                    for s in self.voices.iter_mut().filter(|s| {
+                        s.voice.is_active()
+                            && !s
+                                .note
+                                .is_some_and(|nr| self.extras.is_no_machine_event(nr.event_id()))
+                    }) {
+                        if let Some(z) = self
+                            .plan
+                            .zones
+                            .get(s.zone)
+                            .filter(|z| z.group as usize == gi)
+                        {
+                            let mut deltas =
+                                kontra_behaviour::source_mode::SourceModDeltas::default();
+                            kontra_behaviour::source_mode::apply_speed_unit(
+                                &mut deltas,
+                                unit,
+                                f64::from(self.tempo),
+                                z.region.end.saturating_sub(z.region.start),
+                                self.rate,
+                            );
+                            kontra_behaviour::source_mode::attach_group_mode_with_mods(
+                                &mut s.voice,
+                                self.rate,
+                                z.region.start,
+                                z.region.end,
+                                &g.held,
+                                None,
+                                f64::from(self.tempo),
+                                true,
+                                z.region.reverse,
+                                deltas,
+                            );
+                        }
+                    }
+                }
+                return true;
+            }
+            EnginePar::StartCriteria(sc) => {
+                let Ok(gi) = usize::try_from(group) else {
+                    return false;
+                };
+                let orig = self.groups.get(gi).map_or(&[][..], |g| g.held.as_slice());
+                return self.extras.set_start_criterion(gi, slot, sc, value, orig);
+            }
+            EnginePar::VoiceGroup => {
+                let Some(v) = usize::try_from(group)
+                    .ok()
+                    .and_then(|g| self.group_voice_group.get_mut(g))
+                else {
+                    return false;
+                };
+                *v = Some(value);
+                return true;
+            }
+            EnginePar::PostFxSlot => {
+                let Some(g) = self.group_mut(group) else {
+                    return false;
+                };
+                if group_held(
+                    &g.held,
+                    kontra_behaviour::source_mode::KEY_POST_FX_SLOT,
+                    slot,
+                )
+                .is_some()
+                {
+                    return true;
+                }
+                g.amp_split = value.clamp(0, 8) as u8;
+                self.refresh_all(None);
+                return true;
+            }
+            EnginePar::MidiChannel => {
+                if let Some(g) = usize::try_from(group)
+                    .ok()
+                    .and_then(|gi| self.groups.get_mut(gi))
+                {
+                    g.midi_channel = u8::try_from(value).ok().filter(|&c| c < 64);
+                } else {
+                    let s = u8::try_from(slot).unwrap_or(self.running.slot);
+                    self.set_script_channel(s, u8::try_from(value).ok().filter(|&c| c < 64));
+                }
+                return true;
+            }
+            EnginePar::AuxLevel(ch) => {
+                let idx = usize::from(ch);
+                let (Some(lv), Some(flag)) = (
+                    self.extras.aux_levels.get_mut(idx),
+                    self.extras.aux_level_set.get_mut(idx),
+                ) else {
+                    return false;
+                };
+                let x = f64::from(value.clamp(0, 1_000_000)) * 1e-6;
+                *lv = kontra_plan::par_laws::CUBE.eval_f64(x) as f32;
+                *flag = true;
+                return true;
+            }
+            EnginePar::SpeedUnit => {
+                let Some(gi) = usize::try_from(group).ok() else {
+                    return false;
+                };
+                let Some(u) = self.extras.group_speed_unit.get_mut(gi) else {
+                    return false;
+                };
+                *u = value.clamp(0, 22) as u8;
+                if let Some(d) = self.extras.group_speed_unit_dirty.get_mut(gi) {
+                    *d = true;
+                }
+                self.refresh_all(None);
+                if let Some(d) = self.extras.group_speed_unit_dirty.get_mut(gi) {
+                    *d = false;
+                }
+                return true;
+            }
+            EnginePar::GroupDynamics => {
+                let Some(d) = usize::try_from(group)
+                    .ok()
+                    .and_then(|gi| self.extras.group_dynamics.get_mut(gi))
+                else {
+                    return false;
+                };
+                *d = Some((value.clamp(0, 1_000_000) as f32) * 1e-6);
+                self.refresh_all(None);
                 return true;
             }
             EnginePar::OutputChannel => return self.set_output_channel(value, group, generic),
@@ -752,7 +983,10 @@ impl Engine {
         let (rate, tempo) = (self.rate, self.tempo);
         if matches!(
             par,
-            EnginePar::FollowerAttack | EnginePar::FollowerRelease | EnginePar::FollowerGainBoost
+            EnginePar::FollowerAttack
+                | EnginePar::FollowerRelease
+                | EnginePar::FollowerGainBoost
+                | EnginePar::FollowerAdaption
         ) {
             let Ok(g_idx) = usize::try_from(group) else {
                 return false;
@@ -770,13 +1004,23 @@ impl Engine {
                 return false;
             }
             let u = *f;
-            if let Some(live) = self.followers.get_mut(g_idx).and_then(|fs| fs.get_mut(idx)) {
-                live.set(kontra_dsp::dynamics::EnvelopeFollowerSettings {
-                    attack_ms: u.attack_ms,
-                    release_ms: u.release_ms,
-                    adaption_ms: u.adaption_ms,
-                    gain_db: u.gain_db,
-                });
+            let settings = kontra_dsp::dynamics::EnvelopeFollowerSettings {
+                attack_ms: u.attack_ms,
+                release_ms: u.release_ms,
+                adaption_ms: u.adaption_ms,
+                gain_db: u.gain_db,
+            };
+            for slot in self.voices.iter_mut().take(self.live_end) {
+                if slot.voice.is_active()
+                    && self
+                        .plan
+                        .zones
+                        .get(slot.zone)
+                        .is_some_and(|z| z.group as usize == g_idx)
+                    && let Some(live) = slot.followers.get_mut(idx)
+                {
+                    live.set(settings);
+                }
             }
             return true;
         }

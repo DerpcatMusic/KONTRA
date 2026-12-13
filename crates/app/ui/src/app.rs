@@ -160,6 +160,14 @@ pub struct Part {
     pub tab: PartTab,
     pub look: Option<Presentation>,
     pub editor: Option<kontra_protocol::edit::EditorSnapshot>,
+    /// Active MIDI program number (`0..=127`) when this part holds an `.nkb` bank.
+    pub bank_program: Option<u8>,
+    /// Sorted `(program_number, name)` entries when this part holds an `.nkb` bank.
+    pub bank_programs: Vec<(u8, String)>,
+    /// Armed MIDI CC Learn widget name & optional cell on this part, if any.
+    pub cc_learn_armed: Option<(String, Option<usize>)>,
+    /// Bound MIDI CC assignments `(widget_name, cell, cc_number)` on this part.
+    pub cc_bindings: Vec<(String, Option<usize>, u8)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -551,6 +559,33 @@ pub enum Action {
     Redo(usize),
     ToggleAB(usize),
     SaveDelta(usize),
+    /// Selects program `program` (`0..=127`) on a part holding an `.nkb` instrument bank.
+    BankProgram {
+        part: usize,
+        program: u8,
+    },
+    /// Arms MIDI CC Learn for `widget` (and optional `cell` axis) of `part`.
+    CcLearnArm {
+        part: usize,
+        widget: usize,
+        cell: Option<usize>,
+    },
+    /// Cancels any active MIDI CC Learn armed mode.
+    CcLearnCancel,
+    /// Removes the MIDI CC Learn binding on `widget` (and optional `cell`) of `part`.
+    CcUnlearn {
+        part: usize,
+        widget: usize,
+        cell: Option<usize>,
+    },
+    /// Clears all MIDI CC Learn bindings on `part`.
+    CcClearAll(usize),
+    /// User initiated a MIDI drag-out export from a `ui_label` (`$CONTROL_PAR_DND_BEHAVIOUR = 1`).
+    MidiExportDrag {
+        part: usize,
+        widget: usize,
+        area_idx: i32,
+    },
 }
 
 /// The editor for `app`, and what the user did.

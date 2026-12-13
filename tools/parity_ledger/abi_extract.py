@@ -29,8 +29,10 @@ else:
 
 KONTRA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 
-# 5 KSP commands present in SYMBOLS.tsv / Kontakt 8.13 manual beyond builtins.rs
-_EXTRA_KSP_COMMANDS = ("get_num_menu_items", "instpers", "max", "min", "pers")
+# 2 Kontakt 8 declaration keywords beyond builtins.rs
+# (`get_num_menu_items`, `max`, `min` are NOT valid Kontakt 8.13 KSP builtins —
+# verified `compiled: false` in `tools/ksp-conformance/golden.json`)
+_EXTRA_KSP_COMMANDS = ("instpers", "pers")
 
 # 5 Kontakt 8.13 built-in system variables beyond builtins.rs
 _EXTRA_KSP_VARS = (
@@ -322,7 +324,7 @@ def extract_kontakt_abi(
             ):
                 name = m.group(3)
                 words = [w for w in re.findall(r"[a-z0-9]+", name.lower()) if w != "legacy"]
-                slug = "_".join(words)
+                slug = "reverb2" if name == "Reverb" else "_".join(words)
                 bkey = binding_alias.get(name, _key_of(name))
                 fx_modules.append(
                     {

@@ -28,8 +28,8 @@ mod save;
 mod ui;
 
 pub use runtime::{
-    EffectOp, EffectTarget, KeygroupParamKind, MAX_INLINE_SLICES, OscParamKind, RuntimeChannel,
-    RuntimeReply, RuntimeRequest,
+    EffectOp, EffectTarget, KeygroupParamKind, MAX_INLINE_SLICES, MidiFlags, OscParamKind,
+    RuntimeChannel, RuntimeReply, RuntimeRequest,
 };
 pub use ui::{Ui, UiRevisions, Widget};
 
@@ -84,6 +84,11 @@ pub fn dropped_params_total() -> u64 {
 /// spawned tasks take the [`kontra_vm::TASKS`] slots after them.
 const COROUTINES: usize = 256;
 
+/// Sentinel widget index passed through `Engine::set_widget` to invoke UVI's
+/// `onLoadIntoSlot(slotIndex)` callback with a live [`HostApi`] when a program
+/// is installed into a rack slot.
+pub const LOAD_INTO_SLOT_WIDGET: u32 = u32::MAX;
+
 /// Which UVI callbacks a script defines, by the engine's entry number.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Callbacks {
@@ -97,6 +102,10 @@ pub struct Callbacks {
     pub poly_at: bool,
     /// `onProgramChange` / `onEvent` via engine `midi_in` (0xC0).
     pub midi_in: bool,
+    /// `onLoadIntoSlot(slotIndex)`.
+    pub load_into_slot: bool,
+    /// `onNoteDepressed(e)`.
+    pub note_depressed: bool,
 }
 
 impl Callbacks {
@@ -112,6 +121,8 @@ impl Callbacks {
     pub const POLY_AT: u32 = 6;
     /// Raw MIDI-in (used for `onProgramChange` 0xC0 dispatch).
     pub const MIDI_IN: u32 = 7;
+    /// Host installed the program into a rack slot (`onLoadIntoSlot`).
+    pub const LOAD_INTO_SLOT: u32 = 8;
 }
 
 /// A script that loaded once: its source, the modules `require` finds, and
@@ -126,6 +137,8 @@ pub struct Compiled {
     controls: Vec<String>,
     /// The interface the script built as it loaded.
     pub ui: Ui,
+    /// Initial UVI MIDI routing flags read from `__midi_flags` after load.
+    midi_flags: MidiFlags,
     /// Optional lock-free runtime swap channel attached by the host.
     runtime: Option<Arc<RuntimeChannel>>,
     /// The state that load built, for the first machine (a big program's
@@ -160,6 +173,7 @@ pub fn compile(
         note: defined("onNote") || defined("onEvent"),
         release: defined("onRelease")
             || defined("onEvent")
+            || defined("onNoteDepressed")
             || source.contains("waitForRelease")
             || modules.values().any(|m| m.contains("waitForRelease")),
         // Pitch bend, channel pressure, and program change reach scripts as controllers.
@@ -175,6 +189,8 @@ pub fn compile(
         transport: defined("onTransport"),
         poly_at: defined("onPolyAfterTouch") || defined("onEvent"),
         midi_in: defined("onProgramChange") || defined("onEvent"),
+        load_into_slot: defined("onLoadIntoSlot"),
+        note_depressed: defined("onNoteDepressed"),
     };
     let controls = lua
         .globals()
@@ -186,6 +202,15 @@ pub fn compile(
                 .collect()
         })
         .unwrap_or_default();
+    let midi_flags =
+        lua.globals()
+            .get::<Table>("__midi_flags")
+            .ok()
+            .map_or_else(MidiFlags::default, |t| MidiFlags {
+                data_entry_as_cc: t.raw_get::<bool>("data_entry_as_cc").unwrap_or(false),
+                nrpn_as_cc: t.raw_get::<bool>("nrpn_as_cc").unwrap_or(false),
+                rpn_as_cc: t.raw_get::<bool>("rpn_as_cc").unwrap_or(false),
+            });
     let ui = ui::read(&lua);
     Ok(Compiled {
         source: source.into(),
@@ -194,6 +219,7 @@ pub fn compile(
         callbacks,
         controls,
         ui,
+        midi_flags,
         runtime: None,
         built: Mutex::new(Some((lua, checkpoints, arena))),
     })
@@ -290,7 +316,19 @@ impl Compiled {
     /// `setPlaybackOptions`, dynamic effect mutations, and live parameter edits
     /// off the audio thread.
     pub fn enable_runtime(&mut self) -> Arc<RuntimeChannel> {
-        Arc::clone(self.runtime.get_or_insert_with(RuntimeChannel::new))
+        let rt = self.runtime.get_or_insert_with(RuntimeChannel::new);
+        rt.set_midi_flags(self.midi_flags);
+        rt.set_wants_midi_in(self.callbacks.midi_in);
+        Arc::clone(rt)
+    }
+
+    /// Latest UVI MIDI routing flags (`enable_data_entry_as_cc`,
+    /// `enable_nrpn_as_cc`, `enable_rpn_as_cc`).
+    #[must_use]
+    pub fn midi_flags(&self) -> MidiFlags {
+        self.runtime
+            .as_ref()
+            .map_or(self.midi_flags, |rt| rt.midi_flags())
     }
 
     /// Builds a concrete [`LuaMachine`] for callers that inspect Lua-specific
@@ -360,7 +398,7 @@ impl Compiled {
             })
             .ok()
         };
-        let machine = LuaMachine {
+        let mut machine = LuaMachine {
             reads: ui::Reads::new(&lua),
             lua: Some(lua),
             checkpoints,
@@ -368,15 +406,19 @@ impl Compiled {
             entries,
             host,
             lend,
+            runtime: self.runtime.clone(),
+            midi_flags: self.midi_flags,
             spawned: VecDeque::with_capacity(kontra_vm::TASKS),
             faults: Faults::default(),
             runs: 0,
             gc_steps_left: 0,
             init_co: None,
             widget_run: false,
+            load_into_slot_run: false,
             block_left: SLICE,
             arena,
         };
+        machine.sync_midi_flags();
         drop(load);
         if let Some(lua) = &machine.lua {
             let live = lua.used_memory();
@@ -608,6 +650,9 @@ fn register_runtime(lua: &Lua, rt: &Arc<RuntimeChannel>) -> mlua::Result<()> {
     bind_rt!("__runtime_sample_rate", (), |rt, ()| {
         Ok(rt.sample_rate())
     });
+    bind_rt!("__runtime_cancel_task", u32, |rt, id| {
+        Ok(id > 0 && rt.push_request(RuntimeRequest::CancelTask { id }))
+    });
     Ok(())
 }
 
@@ -820,8 +865,8 @@ enum First {
 /// The functions a start resets a resident coroutine to, looked up once.
 #[derive(Default)]
 struct Entries {
-    /// `__entries[0..=MIDI_IN]`, by entry number.
-    callbacks: [Option<Function>; Callbacks::MIDI_IN as usize + 1],
+    /// `__entries[0..=LOAD_INTO_SLOT]`, by entry number.
+    callbacks: [Option<Function>; Callbacks::LOAD_INTO_SLOT as usize + 1],
     control: Option<Function>,
     control_mod: Option<Function>,
     route_scopes: Option<Table>,
@@ -829,6 +874,11 @@ struct Entries {
     globals: Option<Table>,
     spawned: Option<Table>,
     sync_external: Option<Function>,
+    midi_flags: Option<Table>,
+    key_data_entry: Option<mlua::LuaString>,
+    key_nrpn: Option<mlua::LuaString>,
+    key_rpn: Option<mlua::LuaString>,
+    key_load_into_slot: Option<mlua::LuaString>,
 }
 
 impl Entries {
@@ -843,6 +893,11 @@ impl Entries {
             controls: g.get("__controls").ok(),
             spawned: g.get("__spawned").ok(),
             sync_external: g.get("__sync_external").ok(),
+            midi_flags: g.get("__midi_flags").ok(),
+            key_data_entry: lua.create_string("data_entry_as_cc").ok(),
+            key_nrpn: lua.create_string("nrpn_as_cc").ok(),
+            key_rpn: lua.create_string("rpn_as_cc").ok(),
+            key_load_into_slot: lua.create_string("__load_into_slot").ok(),
             globals: Some(g),
         }
     }
@@ -860,6 +915,10 @@ pub struct LuaMachine {
     /// `__host`, made once, and where it finds the host during a resume.
     host: Option<Function>,
     lend: bridge::Lend,
+    /// Optional lock-free runtime channel for async swaps and live MIDI flags.
+    runtime: Option<Arc<RuntimeChannel>>,
+    /// Latest synced UVI MIDI routing flags (`enable_*_as_cc`).
+    midi_flags: MidiFlags,
     spawned: VecDeque<(CoId, Option<u64>)>,
     faults: Faults,
     /// Runs of a callback or task, each resume one ([`Machine::runs`]).
@@ -871,6 +930,8 @@ pub struct LuaMachine {
     init_co: Option<CoId>,
     /// The next start is a widget the editor moved.
     widget_run: bool,
+    /// The next widget start dispatches `onLoadIntoSlot(slotIndex)`.
+    load_into_slot_run: bool,
     /// What editor runs may still use of this block: [`SLICE`] for all of them.
     block_left: std::time::Duration,
     /// The state's arena; declared last, so it is given back after the state.
@@ -887,14 +948,52 @@ impl LuaMachine {
             entries: Entries::default(),
             host: None,
             lend: bridge::Lend::default(),
+            runtime: None,
+            midi_flags: MidiFlags::default(),
             spawned: VecDeque::new(),
             faults: Faults::default(),
             runs: 0,
             gc_steps_left: 0,
             init_co: None,
             widget_run: false,
+            load_into_slot_run: false,
             block_left: SLICE,
             arena,
+        }
+    }
+
+    /// Latest UVI MIDI controller routing flags synced from Lua's `__midi_flags`.
+    #[must_use]
+    pub const fn midi_flags(&self) -> MidiFlags {
+        self.midi_flags
+    }
+
+    /// Stages `onLoadIntoSlot(slot_index + 1)` for the next `Callbacks::WIDGET` start.
+    pub fn stage_load_into_slot(&mut self, slot_index: usize) {
+        self.stage_widget(LOAD_INTO_SLOT_WIDGET, (slot_index + 1) as f64, None);
+    }
+
+    /// Reads Lua's `__midi_flags` table using pre-interned keys (zero allocations)
+    /// and publishes changes into the attached [`RuntimeChannel`].
+    fn sync_midi_flags(&mut self) {
+        let (Some(tbl), Some(k_de), Some(k_nrpn), Some(k_rpn)) = (
+            &self.entries.midi_flags,
+            &self.entries.key_data_entry,
+            &self.entries.key_nrpn,
+            &self.entries.key_rpn,
+        ) else {
+            return;
+        };
+        let next = MidiFlags {
+            data_entry_as_cc: tbl.raw_get::<bool>(k_de).unwrap_or(false),
+            nrpn_as_cc: tbl.raw_get::<bool>(k_nrpn).unwrap_or(false),
+            rpn_as_cc: tbl.raw_get::<bool>(k_rpn).unwrap_or(false),
+        };
+        if next != self.midi_flags {
+            self.midi_flags = next;
+            if let Some(rt) = &self.runtime {
+                rt.set_midi_flags(next);
+            }
         }
     }
 
@@ -1035,10 +1134,16 @@ impl Machine for LuaMachine {
         let _run = probe::Run::start();
         let _arena = self.arena.audio();
         self.lua.as_ref()?;
+        let effective_entry =
+            if entry == Callbacks::WIDGET && std::mem::take(&mut self.load_into_slot_run) {
+                Callbacks::LOAD_INTO_SLOT
+            } else {
+                entry
+            };
         let callback = self
             .entries
             .callbacks
-            .get(usize::try_from(entry).ok()?)?
+            .get(usize::try_from(effective_entry).ok()?)?
             .clone();
         let ui = std::mem::take(&mut self.widget_run);
         let co = self.begin(callback, First::Nothing, context, ui);
@@ -1114,6 +1219,7 @@ impl Machine for LuaMachine {
         }
         DEADLINE.with(|d| d.set(None));
         let sliced = SLICED.with(std::cell::Cell::take);
+        self.sync_midi_flags();
         self.collect_spawned(context, ui);
         let step = match (resumed, thread.status()) {
             (Ok(Value::Nil), ThreadStatus::Resumable) if sliced => {
@@ -1263,11 +1369,31 @@ impl Machine for LuaMachine {
         let _arena = self.arena.audio();
         self.widget_run = true;
         self.gc_steps_left = 4;
+        if n == LOAD_INTO_SLOT_WIDGET {
+            self.load_into_slot_run = true;
+            if let (Some(g), Some(key)) = (&self.entries.globals, &self.entries.key_load_into_slot)
+            {
+                let _ = g.raw_set(key, value);
+            }
+            return;
+        }
+        self.load_into_slot_run = false;
         if let Some(lua) = &self.lua {
             let g = lua.globals();
             let _ = g.raw_set("__widget", i64::from(n) + 1);
             let _ = g.raw_set("__widget_value", value);
             let _ = g.raw_set("__widget_cell", cell.map(|c| i64::from(c) + 1));
+        }
+    }
+
+    fn stage_widget_text(&mut self, n: u32, text: &str) {
+        let _arena = self.arena.audio();
+        self.widget_run = true;
+        self.gc_steps_left = 4;
+        if let Some(lua) = &self.lua {
+            let g = lua.globals();
+            let _ = g.raw_set("__widget", i64::from(n) + 1);
+            let _ = g.raw_set("__widget_text", text);
         }
     }
 

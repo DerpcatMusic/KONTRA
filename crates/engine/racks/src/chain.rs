@@ -34,6 +34,9 @@ pub struct Chain {
     /// True when this chain outputs into `Engine::group_mix[owner]` (graph mode)
     /// rather than `Engine::buses[self.bus]`.
     pub to_graph_group: bool,
+    /// When `Some(direct)`, flushes into direct-out (`0` = bypass main, `1..` = stem `direct - 1`)
+    /// after running Group Insert FX instead of routing into a bus.
+    pub direct_out: Option<u8>,
     pub mix: Box<[[f32; 2]]>,
     pub live: bool,
     /// Its filters still ring: they last ran and were not silent after.
@@ -70,6 +73,7 @@ impl Chain {
             group,
             graph_group: None,
             to_graph_group: false,
+            direct_out: None,
             mix: vec![[0.0; 2]; MAX_SPAN as usize].into(),
             live: false,
             ringing: false,

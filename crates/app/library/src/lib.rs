@@ -285,7 +285,7 @@ impl BankError {
 pub type BankInspector<'a> = &'a dyn Fn(&Path) -> Result<BankListing, BankError>;
 
 pub(crate) const PRESETS: &[&str] = &[
-    "nki", "nkm", "nkb", "nksn", "uvip", "sfz", "dspreset", "kontra", "s20", "sd3p",
+    "nki", "nkm", "nkb", "nksn", "uvip", "uvim", "m5p", "sfz", "dspreset", "kontra", "s20", "sd3p",
 ];
 /// Toontrack preset extensions, among [`PRESETS`].
 const TOONTRACK_PRESETS: &[&str] = &["s20", "sd3p"];
@@ -327,11 +327,44 @@ pub(crate) fn write_atomic(path: &Path, suffix: &str, bytes: &[u8]) -> std::io::
     }
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("{suffix}.{}.{seq}", std::process::id()));
-    let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    let written = std::fs::write(&tmp, bytes).and_then(|()| replace_file(&tmp, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     written
+}
+
+fn replace_file(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    match std::fs::rename(tmp, target) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(first_err) => {
+            for _ in 0..3 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                if std::fs::rename(tmp, target).is_ok() {
+                    return Ok(());
+                }
+            }
+            if !target.exists() {
+                return Err(first_err);
+            }
+            let bak = target.with_extension(format!("bak.{}", std::process::id()));
+            let _ = std::fs::remove_file(&bak);
+            std::fs::rename(target, &bak)?;
+            match std::fs::rename(tmp, target) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&bak);
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = std::fs::rename(&bak, target);
+                    Err(err)
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        Err(err) => Err(err),
+    }
 }
 
 pub(crate) fn unescape_xml(s: &str) -> String {
@@ -387,7 +420,7 @@ pub fn scan_incremental(
 ) -> Option<Catalog> {
     let mut issues = Vec::new();
     let mut libraries = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut seen: HashMap<PathBuf, bool> = HashMap::new();
     let mut statuses = Vec::new();
     let counted = |p: &Progress| {
         (
@@ -403,12 +436,19 @@ pub fn scan_incremental(
         let founds = detect(root, progress, &mut issues, previous);
         let dirs: BTreeSet<PathBuf> = founds.iter().map(|f| path_identity(&f.dir)).collect();
         for found in founds {
-            if !seen.insert(path_identity(&found.dir)) {
-                duplicates += 1;
+            let key = path_identity(&found.dir);
+            if let Some(&was_library) = seen.get(&key) {
+                if was_library {
+                    duplicates += 1;
+                }
                 continue;
             }
             let same = previous.iter().find(|l| {
-                l.dir == found.dir && !l.stamps.is_empty() && index::unchanged(&l.stamps)
+                l.dir == found.dir
+                    && !l.protection.is_protected()
+                    && !l.presets.is_empty()
+                    && !l.stamps.is_empty()
+                    && index::unchanged(&l.stamps)
             });
             let library = match same {
                 Some(same) => Some(Library {
@@ -420,6 +460,7 @@ pub fn scan_incremental(
             if progress.canceled() {
                 return None;
             }
+            seen.insert(key, library.is_some());
             if let Some(library) = library {
                 progress.catalogued(&library);
                 libraries.push(library);
@@ -476,7 +517,7 @@ fn recognized(libraries: &[Library]) -> Vec<(&'static str, usize)> {
     for preset in libraries.iter().flat_map(|l| &l.presets) {
         let format = match ext(preset).as_str() {
             "nki" | "nkm" | "nkb" | "nksn" => "Kontakt",
-            "uvip" => "UVI",
+            "uvip" | "uvim" | "m5p" => "UVI",
             "sfz" => "SFZ",
             "sf2p" => "SoundFont",
             "dspreset" => "DecentSampler",
@@ -807,14 +848,35 @@ fn search(
         progress.folders.fetch_add(1, Ordering::Relaxed);
         let mut found_issues = Vec::new();
         let l = list(&v.dir, &mut found_issues);
-        let presets = l.presets - if v.depth == 0 { l.banks.len() } else { 0 };
+        let non_bank_presets = l.presets.saturating_sub(l.banks.len());
         let sdx = l.sdx_hint == (true, true) && toontrack_title(&v.dir).is_some();
-        let strong =
-            sdx || l.nicnt.is_some() || l.instruments || (presets > 0 && (l.samples || l.monolith));
+        let strong = sdx
+            || l.nicnt.is_some()
+            || l.instruments
+            || (non_bank_presets > 0 && (l.samples || l.monolith));
+        let dir_name = file_name(&v.dir);
+        let dir_lower = dir_name.to_lowercase();
+        let has_non_skip_subdirs = l
+            .folders
+            .iter()
+            .any(|f| !SKIP.contains(&file_name(f).to_lowercase().as_str()));
+        let emit_banks = !v.within
+            && !strong
+            && !l.banks.is_empty()
+            && ((v.depth == 0 && (non_bank_presets == 0 || has_non_skip_subdirs))
+                || (non_bank_presets == 0
+                    && (l.banks.len() > 1
+                        || is_bank_container(&dir_lower)
+                        || has_non_skip_subdirs)));
         let library = if v.within {
             l.nicnt.is_some()
+        } else if emit_banks {
+            false
         } else {
-            strong || (v.depth > 0 && l.presets > 0)
+            strong
+                || (non_bank_presets > 0
+                    && (v.depth > 0 || (!has_non_skip_subdirs && l.banks.is_empty())))
+                || (v.depth > 0 && !l.banks.is_empty())
         };
         {
             let mut s = lock(&shared);
@@ -826,16 +888,23 @@ fn search(
                     vendor: v.vendor.clone(),
                 };
                 s.found(canonical, (through_symlink, v.depth), candidate, progress);
-            } else if v.depth == 0 {
+            } else if emit_banks {
+                let bank_vendor = if v.depth == 0 {
+                    None
+                } else {
+                    v.vendor.clone().or_else(|| {
+                        (!is_bank_container(&dir_lower)).then(|| clean_name(&dir_name).0)
+                    })
+                };
                 for bank in &l.banks {
                     let candidate = Found {
                         dir: bank.clone(),
                         nicnt: None,
-                        vendor: None,
+                        vendor: bank_vendor.clone(),
                     };
                     s.found(
                         path_identity(bank),
-                        (is_symlink(bank), 0),
+                        (through_symlink || is_symlink(bank), v.depth),
                         candidate,
                         progress,
                     );
@@ -886,10 +955,20 @@ fn search(
 fn unchanged_libraries<'a>(dir: &Path, previous: &'a [Library]) -> Option<Vec<&'a Library>> {
     let inside: Vec<&Library> = previous.iter().filter(|l| l.dir.starts_with(dir)).collect();
     let known = inside.iter().any(|l| l.dir == dir)
-        && inside
-            .iter()
-            .all(|l| !l.stamps.is_empty() && index::unchanged(&l.stamps));
+        && inside.iter().all(|l| {
+            !l.protection.is_protected()
+                && !l.presets.is_empty()
+                && !l.stamps.is_empty()
+                && index::unchanged(&l.stamps)
+        });
     known.then_some(inside)
+}
+
+fn is_bank_container(lower: &str) -> bool {
+    matches!(
+        lower,
+        "uvisoundbanks" | "uvi soundbanks" | "uvi" | "soundbanks" | "soundbank"
+    )
 }
 
 fn file_name(path: &Path) -> String {
@@ -945,7 +1024,10 @@ fn catalog(
         walk(&found.dir, &mut state, &mut presets, &mut art);
         art.sort_by_cached_key(|p| (art_rank(p), p.clone()));
     }
-    let multis = presets.iter().filter(|p| ext(p) == "nkm").count();
+    let multis = presets
+        .iter()
+        .filter(|p| matches!(ext(p).as_str(), "nkm" | "uvim"))
+        .count();
     if presets.is_empty() && !protection.is_protected() {
         return None;
     }
@@ -995,7 +1077,10 @@ fn catalog(
     .unwrap_or_default();
     let uvi_bank = (bank && ext(&found.dir) == "ufs")
         || (presets.is_empty() && art.iter().any(|p| ext(p) == "ufs"));
-    let uvi = presets.iter().filter(|p| ext(p) == "uvip").count();
+    let uvi = presets
+        .iter()
+        .filter(|p| matches!(ext(p).as_str(), "uvip" | "uvim" | "m5p"))
+        .count();
     let id = identity(&found.dir, product.as_deref(), &presets);
     Some(Library {
         id,
@@ -1166,12 +1251,11 @@ fn bank_presets(
     };
     match cache.bank_listing(bank, inspect) {
         Ok(listing) => {
-            presets.extend(
-                listing
-                    .presets
-                    .iter()
-                    .map(|m| bank.join(m.replace('\\', "/"))),
-            );
+            presets.extend(listing.presets.iter().map(|m| {
+                m.split(['/', '\\'])
+                    .filter(|s| !s.is_empty())
+                    .fold(bank.to_path_buf(), |acc, seg| acc.join(seg))
+            }));
             if listing.protection.is_protected() {
                 let reason = listing.protection.to_string();
                 record(&listing.protection, reason, issues, library_protection);

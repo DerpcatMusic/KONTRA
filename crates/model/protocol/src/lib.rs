@@ -57,7 +57,7 @@ impl<T> Ring<T> {
 }
 
 /// Parts a rack holds at most; publications carry one entry each.
-pub const MAX_PARTS: usize = 16;
+pub const MAX_PARTS: usize = 64;
 
 /// IR buses a part's meters can read: bus 0 (Main) plus Kontakt's 16
 /// instrument buses, in the `Scope::Bus` index space.
@@ -65,11 +65,41 @@ pub const BUSES: usize = 17;
 
 /// Peak levels since the last publication, 0..1 (above 1 clips): the
 /// master's, each part's output's and each part's instrument buses'.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Meters {
     pub master: [f32; 2],
     pub parts: [[f32; 2]; MAX_PARTS],
-    pub buses: [[[f32; 2]; BUSES]; MAX_PARTS],
+    /// Heap-allocated per-part bus peaks (`len == MAX_PARTS`) to keep stack frames small.
+    pub buses: Box<[[[f32; 2]; BUSES]]>,
+    /// Per-part 128-key bitmask of currently held MIDI notes (zero allocation).
+    pub active_notes: [u128; MAX_PARTS],
+    /// Per-part latest MIDI CC4 (foot/hi-hat pedal) value (`0..=127`).
+    pub cc4: [u8; MAX_PARTS],
+}
+
+impl Default for Meters {
+    fn default() -> Self {
+        Self {
+            master: [0.0; 2],
+            parts: [[0.0; 2]; MAX_PARTS],
+            buses: vec![[[0.0; 2]; BUSES]; MAX_PARTS].into_boxed_slice(),
+            active_notes: [0; MAX_PARTS],
+            cc4: [0; MAX_PARTS],
+        }
+    }
+}
+
+impl Meters {
+    /// Resets all peak levels and MIDI state in place without allocating (RT-safe).
+    pub fn clear(&mut self) {
+        self.master = [0.0; 2];
+        self.parts.fill([0.0; 2]);
+        for part_buses in &mut *self.buses {
+            part_buses.fill([0.0; 2]);
+        }
+        self.active_notes.fill(0);
+        self.cc4.fill(0);
+    }
 }
 
 /// Number of profiled audio-thread pipeline stages.
@@ -574,11 +604,30 @@ const MAX_PER_FRAME: u64 = (1 << 48) - 1;
 /// The audio thread's [`Meters`] for the UI: each level is the highest
 /// published since the UI last took it. Plain atomics, so publishing never
 /// waits on a reader, however it is scheduled.
-#[derive(Default)]
 pub struct MeterCells {
     master: [AtomicU32; 2],
     parts: [[AtomicU32; 2]; MAX_PARTS],
-    buses: [[[AtomicU32; 2]; BUSES]; MAX_PARTS],
+    /// Heap-allocated per-part atomic bus cells (`len == MAX_PARTS`) to keep stack frames small.
+    buses: Box<[[[AtomicU32; 2]; BUSES]]>,
+    active_notes_lo: [AtomicU64; MAX_PARTS],
+    active_notes_hi: [AtomicU64; MAX_PARTS],
+    cc4: [AtomicU32; MAX_PARTS],
+}
+
+impl Default for MeterCells {
+    fn default() -> Self {
+        let buses: Vec<[[AtomicU32; 2]; BUSES]> = (0..MAX_PARTS)
+            .map(|_| std::array::from_fn(|_| [AtomicU32::new(0), AtomicU32::new(0)]))
+            .collect();
+        Self {
+            master: [AtomicU32::new(0), AtomicU32::new(0)],
+            parts: std::array::from_fn(|_| [AtomicU32::new(0), AtomicU32::new(0)]),
+            buses: buses.into_boxed_slice(),
+            active_notes_lo: std::array::from_fn(|_| AtomicU64::new(0)),
+            active_notes_hi: std::array::from_fn(|_| AtomicU64::new(0)),
+            cc4: std::array::from_fn(|_| AtomicU32::new(0)),
+        }
+    }
 }
 
 impl MeterCells {
@@ -593,6 +642,18 @@ impl MeterCells {
                 cell.fetch_max(level.max(0.0).to_bits(), Ordering::Relaxed);
             }
         }
+        for ((lo, hi), &mask) in self
+            .active_notes_lo
+            .iter()
+            .zip(&self.active_notes_hi)
+            .zip(&m.active_notes)
+        {
+            lo.store(mask as u64, Ordering::Relaxed);
+            hi.store((mask >> 64) as u64, Ordering::Relaxed);
+        }
+        for (cell, &v) in self.cc4.iter().zip(&m.cc4) {
+            cell.store(u32::from(v), Ordering::Relaxed);
+        }
     }
 
     /// The levels since the last take, and starts again from silence.
@@ -601,10 +662,27 @@ impl MeterCells {
             c.each_ref()
                 .map(|c| f32::from_bits(c.swap(0, Ordering::Relaxed)))
         };
+        let mut active_notes = [0u128; MAX_PARTS];
+        for ((dst, lo), hi) in active_notes
+            .iter_mut()
+            .zip(&self.active_notes_lo)
+            .zip(&self.active_notes_hi)
+        {
+            *dst = u128::from(lo.load(Ordering::Relaxed))
+                | (u128::from(hi.load(Ordering::Relaxed)) << 64);
+        }
+        let cc4 = self
+            .cc4
+            .each_ref()
+            .map(|c| c.load(Ordering::Relaxed).min(127) as u8);
+        let buses: Vec<[[f32; 2]; BUSES]> =
+            self.buses.iter().map(|b| b.each_ref().map(pair)).collect();
         Meters {
             master: pair(&self.master),
             parts: self.parts.each_ref().map(pair),
-            buses: self.buses.each_ref().map(|b| b.each_ref().map(pair)),
+            buses: buses.into_boxed_slice(),
+            active_notes,
+            cc4,
         }
     }
 }

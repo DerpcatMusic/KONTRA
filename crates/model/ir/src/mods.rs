@@ -302,6 +302,12 @@ pub enum Source {
     /// aftertouch on its key) once it has one, else its channel's (an MPE
     /// member channel's is its one note's).
     Pressure,
+    /// Strict per-key / per-note polyphonic aftertouch (0..=1); never falls
+    /// back to channel aftertouch.
+    PolyPressure,
+    /// Strict channel (monophonic) aftertouch (0..=1); never overridden by
+    /// polyphonic aftertouch.
+    ChannelPressure,
     /// A per-note expression dimension (CLAP/VST3/MPE), falling back to the
     /// matching channel controller when no per-note value was sent.
     NoteExpr(NoteExpr),

@@ -360,6 +360,7 @@ fn translate_layer(
                 end,
                 start_mod,
                 loops,
+                one_shot: false,
                 reverse: false,
                 mix: Vec::new(),
                 slot: 0,

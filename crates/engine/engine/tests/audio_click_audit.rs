@@ -475,3 +475,323 @@ fn group_shared_cc1_filter_sweep_is_click_free() {
         "group-shared CC1 filter sweep clicked: max_delta={max_delta} max_d2={max_d2} peak={peak}"
     );
 }
+
+fn saw_region(store: &mut Store, name: &str, hz: f64, frames: u64) -> Region {
+    let fmt = SampleFmt {
+        encoding: Encoding::F32,
+        channels: 2,
+    };
+    let mut bytes = Vec::with_capacity(frames as usize * 8);
+    for n in 0..frames {
+        // Band-limited-ish multi-harmonic rich waveform so LP4 cutoff sweeps are strongly audible.
+        let t = n as f64 / f64::from(RATE);
+        let mut s = 0.0f64;
+        for h in 1..=8 {
+            s += (TAU * hz * f64::from(h) * t).sin() / f64::from(h);
+        }
+        let s = (s * 0.25) as f32;
+        bytes.extend_from_slice(&s.to_le_bytes());
+        bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    let key = BlobKey {
+        file: name.into(),
+        offset: 0,
+        fmt,
+    };
+    let sample = store
+        .load(
+            &key,
+            Arc::new(MemSource::new(fmt, bytes)),
+            frames,
+            std::slice::from_ref(&(0..frames)),
+        )
+        .expect("load saw sample");
+    Region {
+        sample,
+        start: 0,
+        end: frames,
+        loops: None,
+        mix: None,
+        table: None,
+        reverse: false,
+    }
+}
+
+/// Regression proof for C1 + C5:
+/// 4->3 and 8->7 voice transitions during a live resonant LP4 cutoff sweep with
+/// unaligned 1-sample MIDI splits must produce ZERO snap-back pop!
+#[test]
+fn polyphony_4_to_3_and_8_to_7_live_resonant_lp4_sweep_has_no_snapback_pop() {
+    for &voices in &[4usize, 8usize] {
+        let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let region = saw_region(
+            &mut store,
+            &format!("c1_lp4_sweep_{voices}v"),
+            220.0,
+            24_000,
+        );
+        let mut grp = Group::standard();
+        grp.envelope = Ahdsr {
+            attack: 64,
+            decay: 1,
+            sustain: 1.0,
+            release: 480,
+            ..Ahdsr::GATE
+        };
+        grp.inserts = vec![Some(ir::Effect {
+            kind: ir::EffectKind::Filter(ir::Filter {
+                pass: ir::Pass::Low,
+                hz: 120.0,
+                stages: 2,
+                ladder: None,
+                damping: [0.35, 0.35, 1.0],
+                gain: 1.0,
+                octaves: 7.0,
+                q_octaves: 0.0,
+            }),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        })];
+        grp.mods = vec![ir::Mod {
+            name: "cc1_cut".into(),
+            slot: 0,
+            target: 0,
+            bypass: false,
+            route: ir::ModRoute::new(
+                ir::Source::Controller(1),
+                ir::ParamAddr::FilterCutoff { insert: 0 },
+                1.0,
+            ),
+        }];
+        grp.refresh_mod_mask();
+
+        let mut zone = Zone::new(region, 60, RATE);
+        zone.gain = 0.12;
+        zone.group = 0;
+        let mut plan = Plan::new(vec![zone], 32);
+        plan.groups = vec![grp];
+
+        let mut engine = Engine::new(Arc::new(plan), store.client(), RATE);
+        let mut events = Vec::new();
+        for v in 0..voices {
+            events.push(note_on(0, 56 + v as u8, 0.9));
+        }
+        // Sweep CC1 from 0 -> 127 on intentionally unaligned (1-sample offset!) timestamps
+        // to stress BOTH C1 (batched LP4 prev_g staleness) and C5 (1-sample event splits).
+        for step in 0..32u64 {
+            let at = 257 + step * 97;
+            events.push(cc(at, 1, ((step * 4).min(127)) as u8));
+        }
+        // Drop one voice (4->3 or 8->7) right after the sweep has opened the filter wide,
+        // forcing the remaining 3 or 7 voices out of the 4v/8v batch into scalar / 4v+scalar!
+        events.push(note_off(2200, 56));
+        events.sort_by_key(|e| e.at.0);
+
+        let out = render(&mut engine, &events, 4800);
+        // Inspect the entire post-attack window (especially around drop at 2200..3000)
+        // for any snap-back pop (2nd-difference spike).
+        let window = &out[200..];
+        let peak = window
+            .iter()
+            .map(|f| f[0].abs().max(f[1].abs()))
+            .fold(0.0f32, f32::max);
+        let max_d2 = window
+            .windows(3)
+            .map(|w| {
+                (w[2][0] - 2.0 * w[1][0] + w[0][0])
+                    .abs()
+                    .max((w[2][1] - 2.0 * w[1][1] + w[0][1]).abs())
+            })
+            .fold(0.0f32, f32::max);
+        assert!(
+            peak > 0.1,
+            "{voices}v: expected audible output, peak={peak}"
+        );
+        assert!(
+            max_d2 < 0.08 * peak + 0.02,
+            "{voices}v->{0}v LP4 sweep snapped/popped: max_d2={max_d2} peak={peak}",
+            voices - 1
+        );
+    }
+}
+
+/// Regression proof for C2 + N4:
+/// `mix_out_multi` with `$OUTPUT_TYPE_AUX_OUT` + active send delay FX must NOT
+/// double-process `self.sends[aux]` AND must keep the aux stem tail ringing
+/// smoothly after `aux_dirty[aux]` drops to 0.
+#[test]
+fn mix_out_multi_aux_out_no_double_process_and_smooth_tail_c2_n4() {
+    use kontra_engine::{Callbacks, Controls, EnginePars, LookPars, ScriptPlan};
+    use kontra_ksp::{CallbackKind, FIRST_UI_ID, SYMBOL_BASE};
+
+    let src = r#"
+on note
+    redirect_output($EVENT_ID, $OUTPUT_TYPE_AUX_OUT, 0)
+end on
+"#;
+    let compiled = kontra_ksp::compile(src, &[]).expect("compile aux redirect script");
+    let entry = |kind| compiled.callback(kind, None);
+    let script_plan = ScriptPlan {
+        program: compiled.program.clone(),
+        callbacks: Callbacks {
+            init: entry(CallbackKind::Init),
+            note: entry(CallbackKind::Note),
+            release: entry(CallbackKind::Release),
+            controller: entry(CallbackKind::Controller),
+            rpn: entry(CallbackKind::Rpn),
+            nrpn: entry(CallbackKind::Nrpn),
+            poly_at: entry(CallbackKind::PolyAt),
+            note_controller: entry(CallbackKind::NoteController),
+            midi_in: entry(CallbackKind::MidiIn),
+            persistence_changed: entry(CallbackKind::PersistenceChanged),
+            listener: entry(CallbackKind::Listener),
+            pgs_changed: entry(CallbackKind::PgsChanged),
+            ui_controls: entry(CallbackKind::UiControls),
+            ui_update: entry(CallbackKind::UiUpdate),
+            async_complete: entry(CallbackKind::AsyncComplete),
+            ui_control: vec![],
+            widget: None,
+        },
+        coroutines: 32,
+        hears_own_releases: true,
+        held_release_ends_children: true,
+        controls: Controls {
+            first: FIRST_UI_ID,
+            look: LookPars::default(),
+            ..Controls::default()
+        },
+        module_pars: EnginePars {
+            first: SYMBOL_BASE,
+            by_id: vec![None; compiled.symbols.len()].into(),
+            readouts: vec![None; compiled.symbols.len()].into(),
+            owners: vec![None; compiled.symbols.len()].into(),
+            accepts: vec![None; compiled.symbols.len()].into(),
+        },
+        view: None,
+        links: vec![],
+        reverb_laws: ir::ReverbControls::from_fn(|_| ir::Law::Linear { lo: 0.0, hi: 1.0 }),
+        reverb_networks: vec![],
+        lfo_units: vec![],
+        warp_modes: vec![],
+        mod_kinds: vec![],
+        knobs: vec![],
+        foreign: None,
+        files: None,
+        arrays: vec![],
+        data: vec![],
+        text_data: vec![],
+        source_folder: None,
+        library_folder: None,
+        rc_folder: None,
+        factory_folder: None,
+        restore: vec![],
+        restore_texts: vec![],
+        midi_channel: None,
+    };
+
+    let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
+    let region = sine_region(&mut store, "c2_aux_tail", 440.0, 24_000);
+    let mut grp = Group::standard();
+    grp.envelope = Ahdsr {
+        attack: 16,
+        decay: 1,
+        sustain: 1.0,
+        release: 64,
+        ..Ahdsr::GATE
+    };
+    let mut zone = Zone::new(region, 60, RATE);
+    zone.gain = 0.8;
+    zone.group = 0;
+
+    let mut plan = Plan::new(vec![zone], 16);
+    plan.groups = vec![grp];
+    plan.scripts = vec![script_plan];
+    // Configure Send 0 with a 25 ms (1200-sample @ 48 kHz) delay with 0.5 feedback.
+    let diag = |g| [[g, 0.0], [0.0, g]];
+    plan.sends = vec![Some(ir::Effect {
+        kind: ir::EffectKind::Delay(ir::Delay {
+            direct: 0.0,
+            time: ir::DelayTime::Ms(25.0),
+            depth_ms: 0.0,
+            second_head: false,
+            input: diag(1.0),
+            feedback: diag(0.5),
+            output: diag(1.0),
+            damping_hz: 20_000.0,
+            low_cut_hz: 0.0,
+            steep_low_cut: false,
+            body: std::borrow::Cow::Borrowed(&[]),
+            triangle_s: None,
+            shape: std::borrow::Cow::Borrowed(&[]),
+            noise: [0.0; 2],
+            high_shelf: None,
+            spread_ms: 0.0,
+            rate: ir::Rate::Hz(0.0),
+            phase: 0.0,
+        }),
+        bypass: false,
+        output: 1.0,
+        dry: 1.0,
+    })];
+
+    let mut engine = Engine::new(Arc::new(plan), store.client(), RATE);
+    let total = 4800usize;
+    let mut main_out = vec![[0.0f32; 2]; total];
+    let mut aux0_out = vec![[0.0f32; 2]; total];
+
+    // Play a short 256-sample note on AUX 0 (note-off at 256, release = 64 -> voice silent by ~350).
+    let evs = [note_on(0, 60, 1.0), note_off(256, 60)];
+    let mut pos = 0usize;
+    while pos < total {
+        let len = 64.min(total - pos);
+        let end = pos + len;
+        let slice_evs: Vec<Timed<Event>> = evs
+            .iter()
+            .copied()
+            .filter(|e| (pos as u64..end as u64).contains(&e.at.0))
+            .collect();
+        engine.process_multi(
+            &mut [&mut main_out[pos..end], &mut aux0_out[pos..end]],
+            &slice_evs,
+        );
+        pos = end;
+    }
+
+    // 1. Main bus must stay completely silent (no tail leaked from `self.sends[0]` into `main_span`!).
+    let main_peak = main_out
+        .iter()
+        .map(|f| f[0].abs().max(f[1].abs()))
+        .fold(0.0f32, f32::max);
+    assert!(
+        main_peak < 1e-6,
+        "aux-redirected send FX leaked into main_span (C2): main_peak={main_peak}"
+    );
+
+    // 2. Delay echo MUST arrive at ~1200 samples (25 ms, NOT 600 samples from 2x double-processing!)
+    //    AND MUST ring smoothly on `aux0_out` long after the voice stopped (`aux_dirty[0] == 0` -> N4!).
+    let early_gap_peak = aux0_out[500..900]
+        .iter()
+        .map(|f| f[0].abs())
+        .fold(0.0f32, f32::max);
+    let first_echo_peak = aux0_out[1150..1600]
+        .iter()
+        .map(|f| f[0].abs())
+        .fold(0.0f32, f32::max);
+    let second_echo_peak = aux0_out[2350..2800]
+        .iter()
+        .map(|f| f[0].abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        early_gap_peak < 0.05,
+        "delay echo arrived at half-time (double-processed C2!): early_gap_peak={early_gap_peak}"
+    );
+    assert!(
+        first_echo_peak > 0.2,
+        "aux send delay tail was hard-cut after aux_dirty==0 (N4!): first_echo_peak={first_echo_peak}"
+    );
+    assert!(
+        second_echo_peak > 0.08 && second_echo_peak < first_echo_peak,
+        "second echo must decay smoothly on aux stem: first={first_echo_peak} second={second_echo_peak}"
+    );
+}

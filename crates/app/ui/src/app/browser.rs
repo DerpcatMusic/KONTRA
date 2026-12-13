@@ -22,7 +22,7 @@ use crate::theme::{
 };
 use kontra_design::{
     LookSet, a11y_button, a11y_role, activated, card_fallback, card_scrim, fade, fade_color,
-    palette, place_at,
+    palette,
 };
 
 const SPLIT: f64 = 0.55;
@@ -33,11 +33,6 @@ const CARD: f64 = 4.;
 const TILE: f64 = 2.;
 const GRID_PAD: f32 = NOTCH;
 const GRID_GAP: f32 = HAIR;
-const POP_SELECTED: f64 = 3.5;
-const POP_HOVERED: f64 = 3.0;
-const POP_SELECTED_HOVERED: f64 = 4.0;
-const POP_SELECTED_IDLE_UNDER_HOVER: f64 = 1.8;
-const POP_EPSILON: f64 = 0.05;
 
 const SORTS: [LibrarySort; 4] = [
     LibrarySort::NameAsc,
@@ -754,37 +749,8 @@ fn match_library<'a>(
     })
 }
 
-fn tile_elevation(
-    chosen: bool,
-    hovered: bool,
-    any_hovered: bool,
-    any_selected: bool,
-) -> (f64, f64) {
-    let pop = match (chosen, hovered, any_hovered) {
-        (true, true, _) => POP_SELECTED_HOVERED,
-        (true, false, false) => POP_SELECTED,
-        (true, false, true) => POP_SELECTED_IDLE_UNDER_HOVER,
-        (false, true, _) => POP_HOVERED,
-        (false, false, _) => 0.,
-    };
-    let dim = if any_hovered {
-        if hovered {
-            0.
-        } else if chosen {
-            0.18
-        } else {
-            0.42
-        }
-    } else if any_selected && !chosen {
-        0.32
-    } else {
-        0.
-    };
-    (pop, dim)
-}
-
 fn libraries_grid(ui: &mut Ui, app: &mut App) -> El {
-    let Some(content) = library_grid_content(ui, app, false) else {
+    let Some((content, order_key)) = library_grid_content(ui, app, false) else {
         let msg = if app.libraries.is_empty() {
             "No libraries yet"
         } else {
@@ -794,6 +760,7 @@ fn libraries_grid(ui: &mut Ui, app: &mut App) -> El {
     };
     col![content]
         .scroll()
+        .scroll_key(order_key)
         .id("library-list")
         .min_h(0)
         .w(Len::Pct(100.))
@@ -810,7 +777,12 @@ fn favorites_view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         };
         return empty_libraries(ui, app, msg);
     }
-    let mut parts: Vec<El> = libs.into_iter().collect();
+    let scroll_key = libs
+        .as_ref()
+        .map_or(0u64, |(_, k)| *k)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (fav_presets.len() as u64);
+    let mut parts: Vec<El> = libs.into_iter().map(|(el, _)| el).collect();
     if !fav_presets.is_empty() {
         if !parts.is_empty() {
             parts.push(rule());
@@ -820,12 +792,13 @@ fn favorites_view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     col(parts)
         .gap(HAIR)
         .scroll()
+        .scroll_key(scroll_key)
         .id("library-list")
         .min_h(0)
         .w(Len::Pct(100.))
 }
 
-fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Option<El> {
+fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Option<(El, u64)> {
     let show_format_badge =
         app.view.library_view == LibraryView::Unified && has_multiple_formats(&app.libraries);
     let query = app.view.search.trim().to_owned();
@@ -921,13 +894,16 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
     let height = (cell_w / ratio).max(f64::from(CONTROL) * 2.5);
 
     // Virtualize library grid: only build cards and request cover decodes for
-    // rows intersecting the scroll viewport (+2 rows overscan).
+    // rows intersecting the scroll viewport (+2 rows overscan). Clamp scroll_y
+    // to `(total_h - view_h).max(0.0)` so filtering/shrinking never blanks rows.
     let total_rows = ordered.len().div_ceil(per_row);
     let row_stride = height + gap;
-    let scroll_y = f64::from(ui.scroll_y("library-list")).max(0.0);
+    let total_h = (total_rows as f64 * row_stride - gap).max(0.0) + 2.0 * pad;
     let view_h = ui
         .rect("library-list")
         .map_or(600.0, |r| f64::from(r.h).max(height * 2.0));
+    let max_scroll_y = (total_h - view_h).max(0.0);
+    let scroll_y = f64::from(ui.scroll_y("library-list")).clamp(0.0, max_scroll_y);
     let first_row = (((scroll_y - pad).max(0.0)) / row_stride).floor() as usize;
     let start_row = first_row.saturating_sub(2);
     let visible_rows = (view_h / row_stride).ceil() as usize + 5;
@@ -936,12 +912,6 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
     let end_idx = (end_row * per_row).min(ordered.len());
 
     let visible = ordered.get(start_idx..end_idx).unwrap_or(&[]);
-    let hovered_lib = visible.iter().find_map(|&(idx, _)| {
-        let id = format!("library-{idx}");
-        ui.hovered(id.as_str()).then_some(idx)
-    });
-    let any_hovered = hovered_lib.is_some();
-    let any_selected = chosen_lib.is_some_and(|c| ordered.iter().any(|&(idx, _)| idx == c));
 
     let mut picked = None;
     let mut focus = (if ui.focused("search") { ui.keys() } else { &[] })
@@ -952,7 +922,6 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
     let mut into_presets = false;
     let mut covers = app.covers.as_mut();
     let mut grid_cells = Vec::with_capacity(visible.len());
-    let mut elevated_overlays: Vec<(u8, El)> = Vec::new();
 
     for (k, &(n, preset_hits)) in visible
         .iter()
@@ -988,16 +957,15 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
         typed.push_str(&typed_on(ui, id.as_str()));
 
         let chosen = chosen_lib == Some(n);
-        let hovered = hovered_lib == Some(n);
-        let (pop, dim) = tile_elevation(chosen, hovered, any_hovered, any_selected);
+        let hovered = ui.hovered(id.as_str());
         let image = covers.as_deref_mut().and_then(|c| cover(c, n, &l.art));
         let count =
             preset_hits.map_or_else(|| l.presets.len().to_string(), |h| format!("{h} found"));
         let name = tidy::library(&l.name);
         let format_badge = show_format_badge.then(|| format_tag(l.format));
-        let popped = pop > POP_EPSILON;
-        let tile_h = if popped { height + 2. * pop } else { height };
-        let card_w = if popped { cell_w + 2. * pop } else { cell_w };
+        // Card interior memo stays invariant across hover changes on this or
+        // sibling cards; local hover/selection highlight wraps outside the memo
+        // in-place without structurally moving nodes out of `grid_cells`.
         let card_key = {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (
@@ -1005,56 +973,48 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
                 count.as_str(),
                 format_badge,
                 l.protection.is_protected(),
-                image.as_ref().map(|img| Arc::as_ptr(img) as usize),
+                image.as_ref().map(|img| img.id()),
                 chosen,
-                hovered,
-            )
-                .hash(&mut h);
-            (
-                tile_h.to_bits(),
-                card_w.to_bits(),
-                popped,
-                (if popped { pop } else { 0. }).to_bits(),
-                dim.to_bits(),
+                height.to_bits(),
+                cell_w.to_bits(),
                 query.as_str(),
             )
                 .hash(&mut h);
             h.finish()
         };
         let memo_slot = browser_memo_id("library-card", n);
-        let el = ui.memo(memo_slot, card_key, |_| {
-            let c = card(
+        let mut el = ui.memo(memo_slot, card_key, |_| {
+            card(
                 &id,
                 (name, &count),
                 &l.protection,
                 format_badge,
                 image,
-                CardState {
-                    chosen,
-                    hovered,
-                    height: tile_h,
-                    pop: if popped { pop } else { 0. },
-                    dim,
-                },
+                CardState { chosen, height },
                 &query,
-            );
-            if popped {
-                c.w(card_w).h(tile_h)
-            } else {
-                c.w(cell_w).shrink(0)
-            }
+            )
+            .w(cell_w)
+            .shrink(0)
         });
-        if popped {
-            grid_cells.push(block(cell_w, height).shrink(0));
-            let cell_x = pad + (k % per_row) as f64 * (cell_w + gap);
-            let cell_y = pad + (k / per_row) as f64 * (height + gap);
-            let x = (cell_x - pop).clamp(0.5, (list_w - card_w - 0.5).max(0.5));
-            let y = (cell_y - pop).max(0.5);
-            let z_rank = if hovered { 2 } else { u8::from(chosen) };
-            elevated_overlays.push((z_rank, place_at(el, x as f32, y as f32)));
-        } else {
-            grid_cells.push(el);
+        if chosen || hovered {
+            let rim = if chosen && hovered {
+                0.28
+            } else if chosen {
+                0.22
+            } else {
+                0.16
+            };
+            el = el
+                .shadow(
+                    0.,
+                    2.,
+                    4.,
+                    0.5,
+                    fade_color(palette(LookSet::Kontra).scrim, 0.55),
+                )
+                .stroke(fade(Role::Ink, rim), HAIR);
         }
+        grid_cells.push(el);
     }
 
     let v = &mut app.view;
@@ -1095,16 +1055,14 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
         rows.push(block(HAIR, bot_h).shrink(0));
     }
 
-    elevated_overlays.sort_by_key(|(z, _)| *z);
-    let mut layers = vec![
+    Some((
         col(rows)
             .gap(GRID_GAP)
             .pad(GRID_PAD)
             .w(Len::Pct(100.))
             .shrink(0),
-    ];
-    layers.extend(elevated_overlays.into_iter().map(|(_, el)| el));
-    Some(stack(layers).w(Len::Pct(100.)).shrink(0))
+        order_key,
+    ))
 }
 
 fn favorites(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Vec<El> {

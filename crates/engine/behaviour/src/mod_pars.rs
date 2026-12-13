@@ -155,6 +155,7 @@ pub fn get_follower_par(f: &ir::EnvelopeFollower, par: EnginePar) -> Option<i32>
         EnginePar::FollowerAttack => stage_setting(&ENVF_ATTACK_MS, f64::from(f.attack_ms)),
         EnginePar::FollowerRelease => stage_setting(&ENVF_RELEASE_MS, f64::from(f.release_ms)),
         EnginePar::FollowerGainBoost => (f64::from(f.gain_db) / 24.0).clamp(0.0, 1.0),
+        EnginePar::FollowerAdaption => (f64::from(f.adaption_ms) / 5_000.0).clamp(0.0, 1.0),
         _ => return None,
     };
     Some((x * 1e6).round() as i32)
@@ -172,6 +173,10 @@ pub fn set_follower_par(f: &mut ir::EnvelopeFollower, par: EnginePar, x: f64) ->
         }
         EnginePar::FollowerGainBoost => {
             f.gain_db = (x * 24.0) as f32;
+            true
+        }
+        EnginePar::FollowerAdaption => {
+            f.adaption_ms = (x.clamp(0.0, 1.0) * 5_000.0) as f32;
             true
         }
         _ => false,
@@ -286,7 +291,10 @@ pub fn get_mod_par(g: &Group, par: EnginePar, slot: i32, generic: i32) -> Option
                     }),
             })
         }
-        EnginePar::FollowerAttack | EnginePar::FollowerRelease | EnginePar::FollowerGainBoost => {
+        EnginePar::FollowerAttack
+        | EnginePar::FollowerRelease
+        | EnginePar::FollowerGainBoost
+        | EnginePar::FollowerAdaption => {
             get_follower_par(g.followers.get(g.follower_index(slot)?)?, par)
         }
         _ => None,
@@ -581,10 +589,21 @@ pub fn step_seq_par(
         }
         EnginePar::StepSeqOneshot => {
             sync.step_oneshot = value != 0;
-            if sync.step_oneshot
-                && let Some(l) = g.lfos.get_mut(lfo_idx)
-            {
-                l.clock = ir::Clock::Voice;
+            if let Some(l) = g.lfos.get_mut(lfo_idx) {
+                let free = l.clock.is_free();
+                l.clock = match (free, sync.step_oneshot) {
+                    (true, true) => ir::Clock::FreeOneShot,
+                    (true, false) => ir::Clock::Free,
+                    (false, true) => ir::Clock::VoiceOneShot,
+                    (false, false) => ir::Clock::Voice,
+                };
+            }
+            if lfo_idx < 32 {
+                if sync.step_oneshot {
+                    g.lfo_oneshot_mask |= 1u32 << lfo_idx;
+                } else {
+                    g.lfo_oneshot_mask &= !(1u32 << lfo_idx);
+                }
             }
         }
         _ => {

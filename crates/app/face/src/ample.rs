@@ -86,11 +86,16 @@ pub fn interface(inst: &ir::Instrument, overrides: &BTreeMap<String, String>) ->
     };
 
     build_header(&mut ui_iface, page, inst, string_count);
-    build_fretboard(&mut ui_iface, page, string_count, capo);
-    build_keyswitch_bar(&mut ui_iface, page, &keyswitches, inst.default_keyswitch);
-    build_perspective_mixer(&mut ui_iface, page, inst);
-    build_capo_and_mode_card(&mut ui_iface, page, capo, post_attack);
-    build_fx_rack_card(&mut ui_iface, page, inst);
+    build_fretboard(&mut ui_iface, page, string_count, capo, &[]);
+    let ks_extra_y = build_keyswitch_bar(&mut ui_iface, page, &keyswitches, inst.default_keyswitch);
+    let card_y = 268.0 + ks_extra_y;
+    build_perspective_mixer(&mut ui_iface, page, inst, card_y);
+    build_capo_and_mode_card(&mut ui_iface, page, capo, post_attack, card_y);
+    let fx_extra_y = build_fx_rack_card(&mut ui_iface, page, inst, card_y);
+    let needed_h = (PAGE_H + ks_extra_y + fx_extra_y).max(PAGE_H);
+    if let Some(p) = ui_iface.pages.get_mut(0) {
+        p.size.height = needed_h;
+    }
     populate_keybed(&mut ui_iface, inst, &keyswitches);
 
     ui_iface
@@ -355,15 +360,56 @@ fn rect_path(x: f64, y: f64, w: f64, h: f64) -> Vec<Seg> {
     ]
 }
 
-fn build_fretboard(iface: &mut Interface, page: PageRef, string_count: usize, capo: i8) {
-    let rect = Rect {
-        x: PAD,
-        y: 62.0,
-        width: PAGE_W - PAD * 2.0,
-        height: 140.0,
-    };
-    let w = rect.width;
-    let h = rect.height;
+fn circle_path(cx: f64, cy: f64, r: f64) -> Vec<Seg> {
+    let k = r * 0.5523;
+    vec![
+        Seg::Move([cx + r, cy]),
+        Seg::Cubic([cx + r, cy + k, cx + k, cy + r, cx, cy + r]),
+        Seg::Cubic([cx - k, cy + r, cx - r, cy + k, cx - r, cy]),
+        Seg::Cubic([cx - r, cy - k, cx - k, cy - r, cx, cy - r]),
+        Seg::Cubic([cx + k, cy - r, cx + r, cy - k, cx + r, cy]),
+        Seg::Close,
+    ]
+}
+
+/// Standard open-string MIDI pitches (high string 1 at index 0 -> low string N).
+fn open_string_pitches(string_count: usize) -> &'static [u8] {
+    match string_count {
+        4 => &[43, 38, 33, 28],                     // 4-string bass: G2 D2 A1 E1
+        5 => &[43, 38, 33, 28, 23],                 // 5-string bass: G2 D2 A1 E1 B0
+        7 => &[64, 59, 55, 50, 45, 40, 35],         // 7-string guitar
+        8 => &[64, 59, 55, 50, 45, 40, 35, 30],     // 8-string guitar
+        9 => &[64, 59, 55, 50, 45, 40, 35, 30, 25], // 9-string guitar
+        _ => &[64, 59, 55, 50, 45, 40],             // 6-string guitar: E4 B3 G3 D3 A2 E2
+    }
+}
+
+/// Maps a MIDI note onto `(string_index, fret)` for a guitar/bass fretboard,
+/// preferring the lowest playable fret at or above `capo`.
+fn note_to_string_fret(note: u8, string_count: usize, capo: i8) -> Option<(usize, usize)> {
+    let min_fret = usize::try_from(capo.max(0)).unwrap_or(0).min(FRET_COUNT);
+    let tuning = open_string_pitches(string_count);
+    let mut best: Option<(usize, usize)> = None;
+    for (s_idx, &open) in tuning.iter().enumerate() {
+        let open_eff = i16::from(open) + i16::from(capo.min(0));
+        let diff = i16::from(note) - open_eff;
+        if diff < min_fret as i16 || diff > FRET_COUNT as i16 {
+            continue;
+        }
+        let fret = diff as usize;
+        if best.is_none_or(|(_, best_f)| fret < best_f) {
+            best = Some((s_idx, fret));
+        }
+    }
+    best
+}
+
+/// Builds the full vector paint list for the Ample fretboard canvas, including
+/// glowing active note markers for `active_notes`.
+#[must_use]
+pub fn fretboard_paints(string_count: usize, capo: i8, active_notes: &[u8]) -> Vec<Paint> {
+    let w = PAGE_W - PAD * 2.0;
+    let h = 140.0;
     let nut_x = 24.0;
     let span_w = w - nut_x - 16.0;
 
@@ -437,13 +483,21 @@ fn build_fretboard(iface: &mut Interface, page: PageRef, string_count: usize, ca
     let top_pad = 14.0;
     let bot_pad = 14.0;
     let usable_h = h - top_pad - bot_pad;
+    let string_y = |s: usize| {
+        let frac = if count > 1 {
+            (s as f64) / ((count - 1) as f64)
+        } else {
+            0.5
+        };
+        top_pad + frac * usable_h
+    };
     for s in 0..count {
         let frac = if count > 1 {
             (s as f64) / ((count - 1) as f64)
         } else {
             0.5
         };
-        let sy = top_pad + frac * usable_h;
+        let sy = string_y(s);
         let gauge = 1.0 + frac * 1.8;
         paints.push(Paint {
             path: vec![Seg::Move([4.0, sy]), Seg::Line([w - 4.0, sy])],
@@ -452,7 +506,78 @@ fn build_fretboard(iface: &mut Interface, page: PageRef, string_count: usize, ca
         });
     }
 
+    // Live active MIDI note markers on the fretboard
+    let mut drawn = BTreeSet::new();
+    for &note in active_notes {
+        let Some((s_idx, fret)) = note_to_string_fret(note, count, capo) else {
+            continue;
+        };
+        if !drawn.insert((s_idx, fret)) {
+            continue;
+        }
+        let cx = if fret == 0 {
+            nut_x - 1.0
+        } else {
+            let x0 = fret_x(fret - 1, nut_x, span_w);
+            let x1 = fret_x(fret, nut_x, span_w);
+            0.5 * (x0 + x1)
+        };
+        let cy = string_y(s_idx);
+        paints.push(Paint {
+            path: circle_path(cx, cy, 7.0),
+            fill: Some(ACCENT_AMBER),
+            stroke: Some((TEXT_PRIMARY, 1.5)),
+        });
+    }
+
+    paints
+}
+
+/// Updates an Ample face's `"ample_fretboard"` canvas widget with live active
+/// MIDI notes, returning `Some(widget_index)` when the canvas changed.
+pub fn update_fretboard(iface: &mut Interface, active_notes: &[u8]) -> Option<usize> {
+    let idx = iface
+        .widgets
+        .iter()
+        .position(|w| w.name == "ample_fretboard")?;
+    let w = iface.widgets.get_mut(idx)?;
+    let (string_count, capo) = match w.value.as_ref() {
+        Some(ui::Value::Integers(meta)) => match meta.as_slice() {
+            [strings, capo, ..] => (
+                (*strings).clamp(4, 9) as usize,
+                (*capo).clamp(-12, 24) as i8,
+            ),
+            _ => (6, 0),
+        },
+        _ => (6, 0),
+    };
+    let next = fretboard_paints(string_count, capo, active_notes);
+    if matches!(&w.kind, Kind::Canvas(prev) if *prev == next) {
+        return None;
+    }
+    w.kind = Kind::Canvas(next);
+    Some(idx)
+}
+
+fn build_fretboard(
+    iface: &mut Interface,
+    page: PageRef,
+    string_count: usize,
+    capo: i8,
+    active_notes: &[u8],
+) {
+    let rect = Rect {
+        x: PAD,
+        y: 62.0,
+        width: PAGE_W - PAD * 2.0,
+        height: 140.0,
+    };
+    let paints = fretboard_paints(string_count, capo, active_notes);
     let mut canvas = Widget::new("ample_fretboard", page, rect, Kind::Canvas(paints));
+    canvas.value = Some(ui::Value::Integers(vec![
+        string_count.clamp(4, 9) as i32,
+        i32::from(capo),
+    ]));
     canvas.intercepts_mouse = false;
     iface.widgets.push(canvas);
 }
@@ -462,7 +587,7 @@ fn build_keyswitch_bar(
     page: PageRef,
     keyswitches: &[(u8, String)],
     default_ks: Option<u8>,
-) {
+) -> f64 {
     let y = 212.0;
     let h = 46.0;
     let total_w = PAGE_W - PAD * 2.0;
@@ -480,48 +605,60 @@ fn build_keyswitch_bar(
             "Single-articulation instrument (no keyswitches)",
             TEXT_MUTED,
         ));
-        return;
+        return 0.0;
     }
 
     let gap = 8.0;
-    let count = keyswitches.len().min(12);
-    let btn_w = ((total_w - gap * ((count - 1) as f64)) / (count as f64)).max(56.0);
-    for (idx, (key, label)) in keyswitches.iter().take(count).enumerate() {
-        let x = PAD + (idx as f64) * (btn_w + gap);
-        let mut btn = Widget::new(
-            format!("ample_ks_{idx}"),
-            page,
-            Rect {
-                x,
-                y,
-                width: btn_w,
-                height: h,
-            },
-            Kind::Button { momentary: false },
-        );
-        btn.text = format!("{label}\n{}", midi_note_name(*key));
-        btn.binding = Binding::Note {
-            key: *key,
-            velocity: VelocityFrom::Fixed(100),
-        };
-        if default_ks == Some(*key) {
-            btn.initial_value = 1.0;
+    let per_row = 12usize;
+    let rows = keyswitches.len().div_ceil(per_row);
+    for (row_idx, chunk) in keyswitches.chunks(per_row).enumerate() {
+        let count = chunk.len();
+        let btn_w = ((total_w - gap * ((count - 1) as f64)) / (count as f64)).max(56.0);
+        let row_y = y + (row_idx as f64) * (h + gap);
+        for (col_idx, (key, label)) in chunk.iter().enumerate() {
+            let idx = row_idx * per_row + col_idx;
+            let x = PAD + (col_idx as f64) * (btn_w + gap);
+            let mut btn = Widget::new(
+                format!("ample_ks_{idx}"),
+                page,
+                Rect {
+                    x,
+                    y: row_y,
+                    width: btn_w,
+                    height: h,
+                },
+                Kind::Button { momentary: false },
+            );
+            btn.text = format!("{label}\n{}", midi_note_name(*key));
+            btn.binding = Binding::Note {
+                key: *key,
+                velocity: VelocityFrom::Fixed(100),
+            };
+            let active = default_ks == Some(*key);
+            btn.initial_value = if active { 1.0 } else { 0.0 };
+            btn.value = Some(ui::Value::Integer(i32::from(active)));
+            btn.colors = Colors {
+                background: Some(BG_CARD),
+                on: Some(ACCENT_AMBER),
+                off: Some(TEXT_MUTED),
+                outline: Some(BORDER_CARD),
+                ..Colors::default()
+            };
+            iface.widgets.push(btn);
         }
-        btn.colors = Colors {
-            background: Some(BG_CARD),
-            on: Some(ACCENT_AMBER),
-            off: Some(TEXT_MUTED),
-            outline: Some(BORDER_CARD),
-            ..Colors::default()
-        };
-        iface.widgets.push(btn);
     }
+    ((rows.saturating_sub(1)) as f64) * (h + gap)
 }
 
-fn build_perspective_mixer(iface: &mut Interface, page: PageRef, inst: &ir::Instrument) {
+fn build_perspective_mixer(
+    iface: &mut Interface,
+    page: PageRef,
+    inst: &ir::Instrument,
+    card_y: f64,
+) {
     let card_rect = Rect {
         x: PAD,
-        y: 268.0,
+        y: card_y,
         width: 316.0,
         height: 156.0,
     };
@@ -602,10 +739,16 @@ fn build_perspective_mixer(iface: &mut Interface, page: PageRef, inst: &ir::Inst
     }
 }
 
-fn build_capo_and_mode_card(iface: &mut Interface, page: PageRef, capo: i8, post_attack: bool) {
+fn build_capo_and_mode_card(
+    iface: &mut Interface,
+    page: PageRef,
+    capo: i8,
+    post_attack: bool,
+    card_y: f64,
+) {
     let card_rect = Rect {
         x: 344.0,
-        y: 268.0,
+        y: card_y,
         width: 212.0,
         height: 156.0,
     };
@@ -625,40 +768,100 @@ fn build_capo_and_mode_card(iface: &mut Interface, page: PageRef, capo: i8, post
         TEXT_MUTED,
     ));
 
-    let presets = [0i8, 2, 4, 5, 7];
     let gap = 6.0;
     let inner_w = card_rect.width - 24.0;
-    let btn_w = (inner_w - gap * ((presets.len() - 1) as f64)) / (presets.len() as f64);
-    for (idx, fret) in presets.iter().enumerate() {
-        let x = card_rect.x + 12.0 + (idx as f64) * (btn_w + gap);
-        let mut btn = Widget::new(
-            format!("ample_capo_{fret}"),
-            page,
-            Rect {
-                x,
-                y: card_rect.y + 34.0,
-                width: btn_w,
-                height: 36.0,
+    let clamped_capo = capo.clamp(0, 12);
+    let step_w = 34.0;
+    let menu_w = (inner_w - step_w * 2.0 - gap * 2.0).max(60.0);
+
+    // Continuous capo 0..=12: `-` stepper, full 0..=12 selector menu, `+` stepper.
+    let mut dec = Widget::new(
+        "ample_capo_dec",
+        page,
+        Rect {
+            x: card_rect.x + 12.0,
+            y: card_rect.y + 34.0,
+            width: step_w,
+            height: 36.0,
+        },
+        Kind::Button { momentary: true },
+    );
+    dec.text = "-".to_owned();
+    dec.binding = Binding::Rebuild {
+        option: "capo".to_owned(),
+        value: (clamped_capo - 1).max(0).to_string(),
+    };
+    dec.colors = Colors {
+        on: Some(ACCENT_AMBER),
+        off: Some(TEXT_MUTED),
+        ..Colors::default()
+    };
+    iface.widgets.push(dec);
+
+    let items: Vec<ui::MenuItem> = (0..=12i32)
+        .map(|fret| ui::MenuItem {
+            text: if fret == 0 {
+                "Capo Off".to_owned()
+            } else {
+                format!("Capo +{fret}")
             },
-            Kind::Button { momentary: false },
-        );
-        btn.text = if *fret == 0 {
-            "Off".to_owned()
-        } else {
-            format!("+{fret}")
-        };
-        btn.initial_value = if capo == *fret { 1.0 } else { 0.0 };
-        btn.binding = Binding::Rebuild {
-            option: "capo".to_owned(),
-            value: fret.to_string(),
-        };
-        btn.colors = Colors {
-            on: Some(ACCENT_AMBER),
-            off: Some(TEXT_MUTED),
-            ..Colors::default()
-        };
-        iface.widgets.push(btn);
-    }
+            value: fret,
+            visible: true,
+        })
+        .collect();
+    let rebuild_values: Vec<String> = (0..=12).map(|f| f.to_string()).collect();
+    let mut capo_menu = Widget::new(
+        "ample_capo",
+        page,
+        Rect {
+            x: card_rect.x + 12.0 + step_w + gap,
+            y: card_rect.y + 34.0,
+            width: menu_w,
+            height: 36.0,
+        },
+        Kind::Menu { items },
+    );
+    capo_menu.text = if clamped_capo == 0 {
+        "Capo Off".to_owned()
+    } else {
+        format!("Capo +{clamped_capo}")
+    };
+    capo_menu.initial_value = f64::from(clamped_capo);
+    capo_menu.value = Some(ui::Value::Integer(i32::from(clamped_capo)));
+    capo_menu.binding = Binding::Rebuild {
+        option: "capo".to_owned(),
+        value: clamped_capo.to_string(),
+    };
+    capo_menu.rebuild_values = rebuild_values;
+    capo_menu.colors = Colors {
+        on: Some(ACCENT_AMBER),
+        off: Some(TEXT_MUTED),
+        ..Colors::default()
+    };
+    iface.widgets.push(capo_menu);
+
+    let mut inc = Widget::new(
+        "ample_capo_inc",
+        page,
+        Rect {
+            x: card_rect.x + 12.0 + step_w + gap + menu_w + gap,
+            y: card_rect.y + 34.0,
+            width: step_w,
+            height: 36.0,
+        },
+        Kind::Button { momentary: true },
+    );
+    inc.text = "+".to_owned();
+    inc.binding = Binding::Rebuild {
+        option: "capo".to_owned(),
+        value: (clamped_capo + 1).min(12).to_string(),
+    };
+    inc.colors = Colors {
+        on: Some(ACCENT_AMBER),
+        off: Some(TEXT_MUTED),
+        ..Colors::default()
+    };
+    iface.widgets.push(inc);
 
     let mode_w = (inner_w - gap) * 0.5;
     for (idx, (label, val, active)) in [
@@ -694,29 +897,12 @@ fn build_capo_and_mode_card(iface: &mut Interface, page: PageRef, capo: i8, post
     }
 }
 
-fn build_fx_rack_card(iface: &mut Interface, page: PageRef, inst: &ir::Instrument) {
-    let card_rect = Rect {
-        x: 568.0,
-        y: 268.0,
-        width: 316.0,
-        height: 156.0,
-    };
-    iface
-        .widgets
-        .push(make_card("ample_fx_card", page, card_rect));
-    iface.widgets.push(make_label(
-        "ample_fx_title",
-        page,
-        Rect {
-            x: card_rect.x + 12.0,
-            y: card_rect.y + 8.0,
-            width: card_rect.width - 24.0,
-            height: 18.0,
-        },
-        "AMP / CAB / FX RACK",
-        TEXT_MUTED,
-    ));
-
+fn build_fx_rack_card(
+    iface: &mut Interface,
+    page: PageRef,
+    inst: &ir::Instrument,
+    card_y: f64,
+) -> f64 {
     let mut fx_slots: Vec<(u8, String, ir::EffectParam, Range, String, f64)> = Vec::new();
     for (slot_idx, slot) in inst.inserts.iter().enumerate() {
         let Some(fx) = slot else { continue };
@@ -828,6 +1014,33 @@ fn build_fx_rack_card(iface: &mut Interface, page: PageRef, inst: &ir::Instrumen
         }
     }
 
+    let per_row = 4usize;
+    let rows = fx_slots.len().max(1).div_ceil(per_row);
+    let knob_h = 108.0;
+    let row_gap = 8.0;
+    let extra_h = ((rows.saturating_sub(1)) as f64) * (knob_h + row_gap);
+    let card_rect = Rect {
+        x: 568.0,
+        y: card_y,
+        width: 316.0,
+        height: 156.0 + extra_h,
+    };
+    iface
+        .widgets
+        .push(make_card("ample_fx_card", page, card_rect));
+    iface.widgets.push(make_label(
+        "ample_fx_title",
+        page,
+        Rect {
+            x: card_rect.x + 12.0,
+            y: card_rect.y + 8.0,
+            width: card_rect.width - 24.0,
+            height: 18.0,
+        },
+        "AMP / CAB / FX RACK",
+        TEXT_MUTED,
+    ));
+
     if fx_slots.is_empty() {
         iface.widgets.push(make_label(
             "ample_fx_empty",
@@ -841,49 +1054,54 @@ fn build_fx_rack_card(iface: &mut Interface, page: PageRef, inst: &ir::Instrumen
             "Clean / Dry Signal\nLoad an .acpf or .aspreset for Amp & FX",
             TEXT_MUTED,
         ));
-        return;
+        return 0.0;
     }
 
-    let count = fx_slots.len().min(4);
     let inner_w = card_rect.width - 24.0;
     let gap = 8.0;
-    let slot_w = (inner_w - gap * ((count - 1) as f64)) / (count as f64);
-
-    for (idx, (insert, label, param, range, unit, init)) in
-        fx_slots.into_iter().take(count).enumerate()
-    {
-        let x = card_rect.x + 12.0 + (idx as f64) * (slot_w + gap);
-        let mut knob = Widget::new(
-            format!("ample_fx_slot_{idx}"),
-            page,
-            Rect {
-                x,
-                y: card_rect.y + 34.0,
-                width: slot_w,
-                height: 108.0,
-            },
-            Kind::Knob {
-                range,
-                display: Display {
-                    ratio: 1.0,
-                    unit,
-                    format: ValueFormat::CompactTrimmed,
+    for (row_idx, chunk) in fx_slots.chunks(per_row).enumerate() {
+        let count = chunk.len();
+        let slot_w = (inner_w - gap * ((count - 1) as f64)) / (count as f64);
+        let row_y = card_rect.y + 34.0 + (row_idx as f64) * (knob_h + row_gap);
+        for (col_idx, (insert, label, param, range, unit, init)) in chunk.iter().enumerate() {
+            let idx = row_idx * per_row + col_idx;
+            let x = card_rect.x + 12.0 + (col_idx as f64) * (slot_w + gap);
+            let mut knob = Widget::new(
+                format!("ample_fx_slot_{idx}"),
+                page,
+                Rect {
+                    x,
+                    y: row_y,
+                    width: slot_w,
+                    height: knob_h,
                 },
-            },
-        );
-        knob.text = label;
-        knob.initial_value = init;
-        knob.binding = Binding::Param(ParamBinding::with_map(
-            ir::Scope::Instrument,
-            ir::ParamAddr::EffectParam { insert, param },
-            ParamMap::Direct,
-        ));
-        knob.colors = Colors {
-            on: Some(ACCENT_GREEN),
-            ..Colors::default()
-        };
-        iface.widgets.push(knob);
+                Kind::Knob {
+                    range: *range,
+                    display: Display {
+                        ratio: 1.0,
+                        unit: unit.clone(),
+                        format: ValueFormat::CompactTrimmed,
+                    },
+                },
+            );
+            knob.text.clone_from(label);
+            knob.initial_value = *init;
+            knob.binding = Binding::Param(ParamBinding::with_map(
+                ir::Scope::Instrument,
+                ir::ParamAddr::EffectParam {
+                    insert: *insert,
+                    param: *param,
+                },
+                ParamMap::Direct,
+            ));
+            knob.colors = Colors {
+                on: Some(ACCENT_GREEN),
+                ..Colors::default()
+            };
+            iface.widgets.push(knob);
+        }
     }
+    extra_h
 }
 
 fn populate_keybed(iface: &mut Interface, inst: &ir::Instrument, keyswitches: &[(u8, String)]) {
@@ -1019,6 +1237,7 @@ mod tests {
             end: 0,
             start_mod: 0,
             loops: Vec::new(),
+            one_shot: false,
             reverse: false,
             mix: Vec::new(),
             slot: 0,
@@ -1162,5 +1381,86 @@ mod tests {
         };
         // 1 body + 1 nut + 22 frets + 10 inlays (9 frets, 12th double) + 1 capo + 6 strings = 41
         assert_eq!(paints.len(), 41);
+    }
+
+    #[test]
+    fn ample_supports_over_12_keyswitches_continuous_capo_0_to_12_live_fretboard_and_over_4_fx() {
+        let mut inst = synthetic_ample_instrument();
+        // Add 15 distinct keyswitches (>12 cap removed).
+        inst.groups.clear();
+        for i in 0..15u8 {
+            inst.groups.push(ir::Group {
+                name: format!("AGMCm:Art{i}"),
+                keytrack: 1.0,
+                bus: 0,
+                start: vec![(
+                    ir::Join::And,
+                    ir::StartRule::Keyswitch {
+                        range: (12 + i)..=(12 + i),
+                    },
+                )],
+                ..ir::Group::DEFAULT
+            });
+        }
+        // Add 6 inserts (>4 cap removed).
+        let base_fx = inst.inserts[1].clone();
+        inst.inserts = vec![base_fx; 6];
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert("capo".to_owned(), "9".to_owned());
+        let mut ui_iface = interface(&inst, &overrides);
+        ui_iface.validate().expect("Ample UI must validate");
+
+        let ks_count = ui_iface
+            .widgets
+            .iter()
+            .filter(|w| w.name.starts_with("ample_ks_"))
+            .count();
+        assert_eq!(ks_count, 15, "all 15 keyswitches must be emitted");
+
+        let fx_count = ui_iface
+            .widgets
+            .iter()
+            .filter(|w| w.name.starts_with("ample_fx_slot_"))
+            .count();
+        assert_eq!(fx_count, 6, "all 6 FX slots must be emitted");
+
+        // Continuous capo 0..=12 menu has all 13 frets.
+        let capo_menu = ui_iface
+            .widgets
+            .iter()
+            .find(|w| w.name == "ample_capo")
+            .expect("ample_capo menu");
+        let Kind::Menu { items } = &capo_menu.kind else {
+            panic!("ample_capo must be Kind::Menu");
+        };
+        assert_eq!(items.len(), 13);
+        assert_eq!(capo_menu.rebuild_values.len(), 13);
+        assert_eq!(capo_menu.value, Some(ui::Value::Integer(9)));
+
+        // Live active notes paint extra note dots on the fretboard canvas.
+        let fb_before = ui_iface
+            .widgets
+            .iter()
+            .find(|w| w.name == "ample_fretboard")
+            .map(|w| match &w.kind {
+                Kind::Canvas(p) => p.len(),
+                _ => 0,
+            })
+            .unwrap();
+        assert!(update_fretboard(&mut ui_iface, &[60, 64, 67]).is_some());
+        let fb_after = ui_iface
+            .widgets
+            .iter()
+            .find(|w| w.name == "ample_fretboard")
+            .map(|w| match &w.kind {
+                Kind::Canvas(p) => p.len(),
+                _ => 0,
+            })
+            .unwrap();
+        assert!(
+            fb_after > fb_before,
+            "active MIDI notes must add fretboard dot paints ({fb_after} vs {fb_before})"
+        );
     }
 }

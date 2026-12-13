@@ -163,10 +163,13 @@ impl ScriptPlan {
             | EnginePar::IntModSubtype
             | EnginePar::FollowerAttack
             | EnginePar::FollowerRelease
-            | EnginePar::FollowerGainBoost => Holder::Mod,
-            EnginePar::Volume | EnginePar::Pan | EnginePar::Tune | EnginePar::OutputChannel => {
-                Holder::Level
-            }
+            | EnginePar::FollowerGainBoost
+            | EnginePar::FollowerAdaption => Holder::Mod,
+            EnginePar::Volume
+            | EnginePar::Pan
+            | EnginePar::Tune
+            | EnginePar::OutputChannel
+            | EnginePar::AuxLevel(_) => Holder::Level,
             _ => Holder::Group,
         }
     }
@@ -268,27 +271,56 @@ pub struct Callbacks {
 }
 
 /// What recalling saved values (a preset of the loaded instrument) does to
-/// its scripts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// its scripts (KSP `set_snapshot_type(0..=3)`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Recall {
-    /// `init` runs again on a fresh state, then the values land, then the
-    /// persistence-changed callback runs.
+    /// Type 0: `init` runs again on a fresh state, then values land, then
+    /// `on persistence_changed` runs; saves/recalls full instrument + KSP state.
+    #[default]
     Restart,
-    /// The scripts keep their state: the values land, then the
-    /// persistence-changed callback runs.
+    /// Type 1: scripts keep their state (`on init` skipped), values land, then
+    /// `on persistence_changed` runs; saves/recalls full instrument + KSP state.
     Keep,
+    /// Type 2: `init` runs again; KSP persistent variables only (engine state untouched).
+    RestartKspOnly,
+    /// Type 3: scripts keep their state (`on init` skipped); KSP persistent variables only.
+    KeepKspOnly,
 }
 
 impl Recall {
-    /// The law a script's snapshot type picks: even types run `init` again,
-    /// odd ones keep the state (KSP manual, `set_snapshot_type`).
+    /// Maps a KSP `set_snapshot_type` value (`0..=3`) while preserving the
+    /// KSP-only distinction for types 2 and 3.
     #[must_use]
     pub fn of_type(kind: i64) -> Self {
-        if kind & 1 == 0 {
-            Self::Restart
-        } else {
-            Self::Keep
+        match kind {
+            1 => Self::Keep,
+            2 => Self::RestartKspOnly,
+            3 => Self::KeepKspOnly,
+            _ => Self::Restart,
         }
+    }
+
+    /// The KSP snapshot type number (`0..=3`).
+    #[must_use]
+    pub const fn snapshot_type(self) -> i32 {
+        match self {
+            Self::Restart => 0,
+            Self::Keep => 1,
+            Self::RestartKspOnly => 2,
+            Self::KeepKspOnly => 3,
+        }
+    }
+
+    /// Whether recall keeps script state (skips `on init`): types 1 and 3.
+    #[must_use]
+    pub const fn keeps_state(self) -> bool {
+        matches!(self, Self::Keep | Self::KeepKspOnly)
+    }
+
+    /// Whether recall is KSP-only (does not overwrite engine/FX parameters): types 2 and 3.
+    #[must_use]
+    pub const fn ksp_only(self) -> bool {
+        matches!(self, Self::RestartKspOnly | Self::KeepKspOnly)
     }
 }
 

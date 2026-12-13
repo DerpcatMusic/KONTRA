@@ -32,5 +32,6 @@ pub fn spectral_morph(d: Dyx) -> ir::SpectralMorph {
         amount: unit(d.amount),
         bank: d.bank.clamp(0, 3) as u8,
         tracking: d.tracking,
+        fingerprints: None,
     }
 }

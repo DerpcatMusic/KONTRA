@@ -473,12 +473,57 @@ def find_in_dir(rel, needle):
 UI_TYPE = re.compile(r"declare\s+(ui_[a-z_]+)\s+[$%?@!]?(\w+)")
 
 
+def _dead_stored_control_pars():
+    """Return `$CONTROL_PAR_*` bare names that are only listed in `face/src/lib.rs`
+    `CARRIED` (or passive NKS2 metadata) without any live UI/host consumer."""
+    computed = {
+        "CONTROL_PAR_CUSTOM_ID",
+        "CONTROL_PAR_NUM_ITEMS",
+        "CONTROL_PAR_SELECTED_ITEM_IDX",
+        "CONTROL_PAR_KEY_SHIFT",
+        "CONTROL_PAR_KEY_ALT",
+        "CONTROL_PAR_KEY_CONTROL",
+        "CONTROL_PAR_TEXTLINE",
+        "CONTROL_PAR_TYPE",
+    }
+    face_lib = ROOT / "crates/app/face/src/lib.rs"
+    if not face_lib.is_file():
+        return set()
+    face_txt = read_code("crates/app/face/src/lib.rs")
+    chunks = []
+    for d in ("crates/app/face/src", "crates/app/ui-view/src", "crates/app/ui/src", "crates/engine/script-ui/src", "plugin/src"):
+        base = ROOT / d
+        if not base.is_dir():
+            continue
+        for p in sorted(base.rglob("*.rs")):
+            if p.name == "tests.rs":
+                continue
+            rel = p.relative_to(ROOT).as_posix()
+            txt = read_code(rel)
+            if rel == "crates/app/face/src/lib.rs":
+                txt = re.sub(r"const\s+(?:CARRIED|MAPPED)\s*:\s*&\[&str\]\s*=\s*&\[.*?\];", "", txt, flags=re.S)
+            chunks.append(txt)
+    consumers = "\n".join(chunks)
+    dead = set()
+    m = re.search(r"const\s+CARRIED\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];", face_txt, re.S)
+    if m:
+        for bare in re.findall(r'"\$(CONTROL_PAR_[A-Z0-9_]+)"', m.group(1)):
+            if bare not in computed and bare not in consumers:
+                dead.add(bare)
+    for bare in ("CONTROL_PAR_NKS_TYPE", "CONTROL_PAR_NKS_STYLE", "CONTROL_PAR_NKS_NUM_VALUES", "CONTROL_PAR_NKS_STR_VALUES"):
+        if bare not in consumers:
+            dead.add(bare)
+    return dead
+
+
 def kontakt_ui(manual):
     """Each control type x each $CONTROL_PAR it reads or writes: what the manual says applies, plus every
-    pair a probe exercises. tested: an oracle probe KONTRA replays (oracle_probes.rs) measures it; done: a
+    pair a probe exercises. tested: an oracle probe KONTRA replays (oracle_probes.rs) measures it (excluding
+    dead-stored/no-op controls where readback-only .kspp probes do not prove UI/host behavior); done: a
     KSP UI probe page Kontakt was measured on uses it; partial: a probe page uses it, unmeasured."""
     pairs = {}  # (type, PAR) -> (status, evidence path)
     rank = {s: i for i, s in enumerate(STATUSES)}
+    dead_pars = _dead_stored_control_pars()
     probes = [(p, "tested") for p in files("tools/kontakt-oracle/probes/ksp/*.kspp") if p.with_suffix(".measured").is_file()]
     probes += [(p, "done" if p.with_suffix(".measured").is_file() else "partial") for p in files("tools/ksp-ui/probes/*.ksp")]
     for path, st in probes:
@@ -490,9 +535,10 @@ def kontakt_ui(manual):
             t = types.get(m[1].lower()) if m else ids.get(target.lstrip("$%?@!").lower())
             if not t:
                 continue
+            eff_st = "partial" if (st == "tested" and par in dead_pars) else st
             key = (t, par)
-            if key not in pairs or rank[st] < rank[pairs[key][0]]:
-                pairs[key] = (st, path.relative_to(ROOT).as_posix())
+            if key not in pairs or rank[eff_st] < rank[pairs[key][0]]:
+                pairs[key] = (eff_st, path.relative_to(ROOT).as_posix())
     for item in manual:
         if item["kind"] == "uipar" and item.get("applies"):
             for t in item["applies"].split(","):
@@ -665,7 +711,7 @@ def kontakt_dsp(status):
     for m in re.finditer(r'(fx|model)\((0x[0-9a-f]+|&crate::[\w:]+), "([^"]+)", [^\n]*?(Read|Unread|\|s\|)', table):
         kind, name = m[1], m[3]
         words = [w for w in re.findall(r"[a-z0-9]+", name.lower()) if w not in ("legacy",)]
-        slug = "_".join(words)
+        slug = "reverb2" if name == "Reverb" else "_".join(words)
         t = ptype(name)
         ir_ok = m[4] != "Unread"
         ev = ("crates/format/kontakt/src/effects.rs", name)

@@ -178,6 +178,8 @@ pub struct View {
     pub(crate) frame: Option<Box<LookFrame>>,
     library: Option<Library>,
     pub(crate) waves: Waves,
+    last_notes_mask: u128,
+    last_cc4: Option<u8>,
 }
 
 enum Shown {
@@ -252,11 +254,177 @@ impl View {
         let library = path.map(|p| RefCell::new(Library::open(p)));
         let meta = |p: &str| library.as_ref()?.borrow_mut().meta(p);
         let count = faces.len().max(pages.len());
-        let mut view = candidates(count, |slot| rank(faces, pages, engine, slot))
+        if let Some(mut view) = candidates(count, |slot| rank(faces, pages, engine, slot))
             .into_iter()
-            .find_map(|slot| Self::at_slot(slot, faces, pages, engine, &meta))?;
-        view.library = library.map(RefCell::into_inner);
-        Some(view)
+            .find_map(|slot| Self::at_slot(slot, faces, pages, engine, &meta))
+        {
+            view.library = library.map(RefCell::into_inner);
+            return Some(view);
+        }
+        Self::direct_for_format(path?, &meta)
+    }
+
+    /// Builds a direct format-owned [`View`] for formats without KSP/Lua scripts
+    /// (DecentSampler `<ui>` and SFZ `<control>` CC racks).
+    fn direct_for_format(
+        path: &Path,
+        meta: &dyn Fn(&str) -> Option<model::ImageMeta>,
+    ) -> Option<Self> {
+        if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            return None;
+        }
+        if kontra_format_decentsampler::is_dspreset(path)
+            && let Ok(Some(spec)) = kontra_format_decentsampler::load_ui(path)
+        {
+            let tree = Self::decentsampler_interface(&spec, meta);
+            return Some(Self::direct(tree));
+        }
+        if kontra_format_sfz::is_sfz(path)
+            && let Ok(controls) = kontra_format_sfz::load_controls(path)
+            && !controls.is_empty()
+        {
+            let title = path
+                .file_stem()
+                .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+            let tree = Self::sfz_interface(&title, &controls);
+            return Some(Self::direct(tree));
+        }
+        None
+    }
+
+    /// Synthesizes a compact interactive CC control rack [`model::Interface`]
+    /// from parsed SFZ `<control>` opcodes (`label_ccN` / `set_ccN`).
+    #[must_use]
+    pub fn sfz_interface(
+        title: &str,
+        controls: &[kontra_format_sfz::ControlSpec],
+    ) -> model::Interface {
+        let face_controls: Vec<kontra_face::sfz::SfzControl> = controls
+            .iter()
+            .map(|c| kontra_face::sfz::SfzControl {
+                cc: c.cc,
+                label: c.label.clone(),
+                initial: c.initial,
+            })
+            .collect();
+        kontra_face::sfz::build(title, &face_controls)
+    }
+
+    /// Converts a parsed DecentSampler `<ui>` specification into a [`model::Interface`].
+    #[must_use]
+    pub fn decentsampler_interface(
+        spec: &kontra_format_decentsampler::ui::UiSpec,
+        meta: &dyn Fn(&str) -> Option<model::ImageMeta>,
+    ) -> model::Interface {
+        use kontra_face::decentsampler as ds_face;
+        use kontra_format_decentsampler::ui as ds_ui;
+
+        let map_binding = |bindings: &[ds_ui::UiBinding]| -> Option<model::ParamBinding> {
+            let resolved = bindings.iter().find_map(|b| b.resolved)?;
+            let map = match resolved.map {
+                ds_ui::BindingMap::Direct => model::ParamMap::Direct,
+                ds_ui::BindingMap::Linear { min, max } => model::ParamMap::Linear { min, max },
+                ds_ui::BindingMap::Exponential { min, max } => {
+                    model::ParamMap::Exponential { min, max }
+                }
+            };
+            Some(model::ParamBinding::with_map(
+                resolved.scope,
+                resolved.addr,
+                map,
+            ))
+        };
+
+        let face_spec = ds_face::FaceSpec {
+            width: spec.width,
+            height: spec.height,
+            bg_image: spec.bg_image.clone(),
+            bg_color: spec.bg_color.clone(),
+            tabs: spec
+                .tabs
+                .iter()
+                .map(|tab| ds_face::FaceTab {
+                    name: tab.name.clone(),
+                    bg_image: tab.bg_image.clone(),
+                    bg_color: tab.bg_color.clone(),
+                    controls: tab
+                        .controls
+                        .iter()
+                        .map(|c| {
+                            let (kind, fallback_binding) = match &c.kind {
+                                ds_ui::ControlKind::LabeledKnob => {
+                                    (ds_face::FaceKind::LabeledKnob, None)
+                                }
+                                ds_ui::ControlKind::Knob => (ds_face::FaceKind::Knob, None),
+                                ds_ui::ControlKind::Slider { vertical } => (
+                                    ds_face::FaceKind::Slider {
+                                        vertical: *vertical,
+                                    },
+                                    None,
+                                ),
+                                ds_ui::ControlKind::Button { states } => {
+                                    let fb = states.iter().find_map(|s| map_binding(&s.bindings));
+                                    let f_states = states
+                                        .iter()
+                                        .map(|s| ds_face::FaceButtonState {
+                                            name: s.name.clone(),
+                                            main_image: s.main_image.clone(),
+                                            hover_image: s.hover_image.clone(),
+                                            click_image: s.click_image.clone(),
+                                        })
+                                        .collect();
+                                    (ds_face::FaceKind::Button { states: f_states }, fb)
+                                }
+                                ds_ui::ControlKind::Menu { options } => {
+                                    let fb = options.iter().find_map(|o| map_binding(&o.bindings));
+                                    let names = options.iter().map(|o| o.name.clone()).collect();
+                                    (ds_face::FaceKind::Menu { options: names }, fb)
+                                }
+                                ds_ui::ControlKind::Label => (ds_face::FaceKind::Label, None),
+                                ds_ui::ControlKind::Image => (ds_face::FaceKind::Image, None),
+                            };
+                            let unit = match c.value_type {
+                                ds_ui::ValueType::Percent => "Percent".to_owned(),
+                                ds_ui::ValueType::Note => "MidiKey".to_owned(),
+                                _ => String::new(),
+                            };
+                            ds_face::FaceControl {
+                                id: c.id.clone(),
+                                label: c.label.clone(),
+                                kind,
+                                rect: c.rect,
+                                min: c.min,
+                                max: c.max,
+                                value: c.value,
+                                integer: c.value_type == ds_ui::ValueType::Integer,
+                                unit,
+                                text_color: c.text_color.clone(),
+                                text_size: c.text_size,
+                                h_align: c.h_align.clone(),
+                                track_fg: c.track_fg.clone(),
+                                track_bg: c.track_bg.clone(),
+                                image: c.image.clone(),
+                                hover_image: c.hover_image.clone(),
+                                click_image: c.click_image.clone(),
+                                skin_frames: c.skin_frames,
+                                skin_horizontal: c.skin_horizontal,
+                                binding: map_binding(&c.bindings).or(fallback_binding),
+                            }
+                        })
+                        .collect(),
+                })
+                .collect(),
+            keyboard: spec
+                .keyboard
+                .iter()
+                .map(|k| ds_face::FaceKeyColor {
+                    lo_note: k.lo_note,
+                    hi_note: k.hi_note,
+                    color: k.color.clone(),
+                })
+                .collect(),
+        };
+        ds_face::build(&face_spec, meta)
     }
 
     #[must_use]
@@ -313,6 +481,8 @@ impl View {
             frame,
             library: None,
             waves: Waves::default(),
+            last_notes_mask: 0,
+            last_cc4: None,
         }
     }
 
@@ -563,6 +733,118 @@ impl View {
         matches!(&self.shown, Shown::Ksp(live) if live.has_meters())
     }
 
+    /// Feeds live active MIDI notes into direct faces that visualize note state
+    /// (Ample Sound fretboard canvas and Toontrack/SD3 pedal strips), pushing an
+    /// incremental patch whenever any widget changes.
+    pub fn sync_active_notes(&mut self, notes: &[u8]) -> bool {
+        let mut changed = false;
+        let next_pressed = Some(notes.to_vec());
+        if self.tree().key_pressed != next_pressed {
+            self.tree_mut().key_pressed = next_pressed;
+            changed = true;
+        }
+        let mut dirty_widgets = Vec::new();
+        if let Some(idx) = kontra_face::ample::update_fretboard(self.tree_mut(), notes) {
+            dirty_widgets.push(idx);
+        }
+        dirty_widgets.extend(kontra_face::toontrack::animate_kit(
+            self.tree_mut(),
+            notes,
+            None,
+        ));
+        if !dirty_widgets.is_empty() {
+            let from = self.revision;
+            self.revision += 1;
+            let updates = dirty_widgets
+                .into_iter()
+                .filter_map(|i| Some((i, self.tree().widgets.get(i)?.clone())))
+                .collect();
+            let keys = changed.then(|| KeyState::from_tree(self.tree()));
+            self.push_patch(TreePatch {
+                from_revision: from,
+                to_revision: self.revision,
+                page: None,
+                paint_order: None,
+                keys,
+                assets: Vec::new(),
+                styles: Vec::new(),
+                widgets: WidgetPatch::InPlace(updates),
+            });
+            return true;
+        }
+        if changed {
+            let from = self.revision;
+            self.revision += 1;
+            let keys = KeyState::from_tree(self.tree());
+            self.push_patch(TreePatch {
+                from_revision: from,
+                to_revision: self.revision,
+                page: None,
+                paint_order: None,
+                keys: Some(keys),
+                assets: Vec::new(),
+                styles: Vec::new(),
+                widgets: WidgetPatch::InPlace(Vec::new()),
+            });
+        }
+        changed
+    }
+
+    /// Syncs live held MIDI note mask + CC4 from audio [`Meters`] onto direct faces
+    /// (Ample fretboard + SD3 pedal/hi-hat strips), skipping all work when unchanged.
+    pub fn sync_live_midi(&mut self, notes_mask: u128, cc4: u8) -> bool {
+        if !matches!(self.shown, Shown::Direct(_)) {
+            return false;
+        }
+        let mut dirty = false;
+        if notes_mask != self.last_notes_mask {
+            self.last_notes_mask = notes_mask;
+            let mut notes = [0u8; 128];
+            let mut len = 0usize;
+            let mut m = notes_mask;
+            while m != 0 {
+                let bit = m.trailing_zeros() as u8;
+                if let Some(slot) = notes.get_mut(len) {
+                    *slot = bit;
+                    len += 1;
+                }
+                m &= m - 1;
+            }
+            dirty |= self.sync_active_notes(notes.get(..len).unwrap_or(&[]));
+        }
+        if self.last_cc4 != Some(cc4) {
+            self.last_cc4 = Some(cc4);
+            dirty |= self.set_kit_state(f64::from(cc4) / 127.0);
+        }
+        dirty
+    }
+
+    /// Drives continuous state-animation strips on a Toontrack/SD3 kit view
+    /// (e.g. hi-hat CC4 openness in `0.0..=1.0`), pushing an incremental patch.
+    pub fn set_kit_state(&mut self, cc4_openness: f64) -> bool {
+        let dirty = kontra_face::toontrack::animate_kit(self.tree_mut(), &[], Some(cc4_openness));
+        if dirty.is_empty() {
+            return false;
+        }
+        let from = self.revision;
+        self.revision += 1;
+        let updates = dirty
+            .into_iter()
+            .filter_map(|i| Some((i, self.tree().widgets.get(i)?.clone())))
+            .collect();
+        self.push_patch(TreePatch {
+            from_revision: from,
+            to_revision: self.revision,
+            page: None,
+            paint_order: None,
+            keys: None,
+            assets: Vec::new(),
+            styles: Vec::new(),
+            widgets: WidgetPatch::InPlace(updates),
+        });
+        true
+    }
+
     /// Feeds live `[L, R]` audio peak levels (index 0 = Main, 1.. = buses) into a
     /// `native_ui` page, pushing an incremental [`TreePatch`] only if any widget changed.
     pub fn set_meters(&mut self, levels: &[[f64; 2]], path: Option<&Path>) -> bool {
@@ -638,14 +920,27 @@ impl View {
         widget: usize,
         value: f64,
     ) -> Option<(kontra_engine::ir::Scope, kontra_engine::ir::ParamAddr, f32)> {
-        let (next, value) = match self.tree().widgets.get(widget)?.value {
-            Some(model::Value::Integer(_)) => {
-                let v = value.round() as i32;
-                (model::Value::Integer(v), f64::from(v))
-            }
-            _ => (model::Value::Real(value), value),
+        let (next, param_val) = {
+            let w = self.tree().widgets.get(widget)?;
+            let next = match w.value {
+                Some(model::Value::Integer(_)) => model::Value::Integer(value.round() as i32),
+                _ => model::Value::Real(value),
+            };
+            // Normalize multi-item `Kind::Menu` / multi-state `<button>` indices across
+            // `0..=(len - 1)` instead of letting `ParamBinding::to_physical` clamp `1..N` onto `1.0`.
+            let pv = match &w.kind {
+                model::Kind::Menu { items } if items.len() > 1 => {
+                    let max_idx = (items.len() - 1) as f64;
+                    (value / max_idx).clamp(0.0, 1.0)
+                }
+                _ => match next {
+                    model::Value::Integer(v) => f64::from(v),
+                    _ => value,
+                },
+            };
+            (next, pv)
         };
-        let param = self.param(widget, value)?;
+        let param = self.param(widget, param_val)?;
         let updated = {
             let w = self.tree_mut().widgets.get_mut(widget)?;
             (w.value.as_ref() != Some(&next)).then(|| {
@@ -670,7 +965,7 @@ impl View {
             let w = self.tree().widgets.get(widget)?;
             let macro_id = u16::try_from(w.source_id?).ok()?;
             match &w.kind {
-                model::Kind::Button { .. } => {
+                model::Kind::Button { .. } | model::Kind::Switch => {
                     let on = value > 0.5;
                     (
                         macro_id,
@@ -682,7 +977,9 @@ impl View {
                     let v = value.round() as i32;
                     (macro_id, model::Value::Integer(v), f64::from(v))
                 }
-                model::Kind::Knob { range, .. } | model::Kind::Slider { range, .. } => {
+                model::Kind::Knob { range, .. }
+                | model::Kind::Slider { range, .. }
+                | model::Kind::ValueEdit { range, .. } => {
                     let v = value.clamp(range.min, range.max);
                     (macro_id, model::Value::Real(v), v)
                 }
@@ -702,8 +999,103 @@ impl View {
         Some((macro_id, out_val as f32))
     }
 
+    /// Switches active tab panels on a multi-tab DecentSampler direct face (`ds_tab_btn_{i}`).
+    pub(crate) fn apply_direct_tab_switch(&mut self, widget: usize) -> bool {
+        if !matches!(self.shown, Shown::Direct(_)) {
+            return false;
+        }
+        let Some(tab_idx) = self
+            .tree()
+            .widgets
+            .get(widget)
+            .and_then(|w| w.name.strip_prefix("ds_tab_btn_"))
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            return false;
+        };
+        let mut updates = Vec::new();
+        for (idx, w) in self.tree_mut().widgets.iter_mut().enumerate() {
+            if let Some(p_idx) = w
+                .name
+                .strip_prefix("ds_tab_panel_")
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                let hide = p_idx != tab_idx;
+                if w.hidden != hide {
+                    w.hidden = hide;
+                    updates.push((idx, w.clone()));
+                }
+            } else if let Some(b_idx) = w
+                .name
+                .strip_prefix("ds_tab_btn_")
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                let active = b_idx == tab_idx;
+                let next_val = Some(model::Value::Integer(i32::from(active)));
+                let next_bg = Some(if active {
+                    model::Rgba::rgb(0x004a_7ca8)
+                } else {
+                    model::Rgba::rgb(0x0028_2c34)
+                });
+                if w.value != next_val || w.colors.background != next_bg {
+                    w.value = next_val;
+                    w.colors.background = next_bg;
+                    updates.push((idx, w.clone()));
+                }
+            }
+        }
+        if !updates.is_empty() {
+            let from = self.revision;
+            self.revision += 1;
+            self.push_patch(TreePatch {
+                from_revision: from,
+                to_revision: self.revision,
+                page: None,
+                paint_order: None,
+                keys: None,
+                assets: Vec::new(),
+                styles: Vec::new(),
+                widgets: WidgetPatch::InPlace(updates),
+            });
+        }
+        true
+    }
+
+    /// Updates a `Binding::Cc` widget (e.g. SFZ `<control>` knob) and returns `(cc, value_0_127)`.
+    pub(crate) fn apply_cc_value(&mut self, widget: usize, value: f64) -> Option<(u8, u8)> {
+        let (cc, clamped, cc_val) = {
+            let w = self.tree().widgets.get(widget)?;
+            let model::Binding::Cc { cc } = w.binding else {
+                return None;
+            };
+            let (lo, hi) = w.range().map_or((0.0, 127.0), |r| (r.min, r.max));
+            let c = value.clamp(lo.min(hi), lo.max(hi));
+            let norm = if (hi - lo).abs() > 1e-9 {
+                ((c - lo) / (hi - lo)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (cc, c, (norm * 127.0).round().clamp(0.0, 127.0) as u8)
+        };
+        let next = model::Value::Real(clamped);
+        let updated = {
+            let w = self.tree_mut().widgets.get_mut(widget)?;
+            (w.value.as_ref() != Some(&next)).then(|| {
+                w.value = Some(next);
+                w.clone()
+            })
+        };
+        if let Some(w) = updated {
+            self.bump_single_widget(widget, w);
+        }
+        Some((cc, cc_val))
+    }
+
     #[must_use]
     pub fn control(&self, widget: usize, value: f64) -> Option<(u8, i32, i64)> {
+        if matches!(self.shown, Shown::Direct(_)) {
+            return None;
+        }
         let w = self.tree().widgets.get(widget)?;
         let id = w.source_id?;
         let value = match w.value {
@@ -865,6 +1257,13 @@ impl LookFrame {
                 .filter_map(|(n, w)| match &w.kind {
                     model::Kind::Table { cells, .. } => {
                         Some((n, false, cells.clone().into_boxed_slice()))
+                    }
+                    model::Kind::Xy { cursors, .. } => {
+                        let init = match &w.value {
+                            Some(model::Value::Reals(v)) if !v.is_empty() => v.clone(),
+                            _ => vec![0.5; ((*cursors).max(1) as usize) * 2],
+                        };
+                        Some((n, false, init.into_boxed_slice()))
                     }
                     _ => None,
                 })
@@ -1179,7 +1578,11 @@ impl LookFrame {
 fn worded(kind: &model::Kind) -> bool {
     matches!(
         kind,
-        model::Kind::Label | model::Kind::ValueEdit { .. } | model::Kind::Knob { .. }
+        model::Kind::Label
+            | model::Kind::ValueEdit { .. }
+            | model::Kind::Knob { .. }
+            | model::Kind::FileSelector { .. }
+            | model::Kind::TextEdit
     )
 }
 
@@ -1509,5 +1912,107 @@ mod tests {
         assert_eq!(view.apply_direct_macro(0, 0.75), Some((0, 0.75)));
         assert_eq!(view.tree().widgets[0].value, Some(model::Value::Real(0.75)));
         assert!(view.revision > rev_before);
+    }
+
+    #[test]
+    fn falcon_infopage_nested_and_layer_macros_route_through_apply_direct_macro() {
+        let xml = r#"<Program Name="Pad">
+            <ControlSignalSources>
+                <ConstantModulation Name="Macro 1" DisplayName="Cutoff" Public="1" Value="0.25"/>
+            </ControlSignalSources>
+            <Layers>
+                <Layer Name="L1">
+                    <ControlSignalSources>
+                        <ConstantModulation Name="LayerTone" DisplayName="Tone" Public="1" Value="0.4"/>
+                    </ControlSignalSources>
+                </Layer>
+            </Layers>
+            <InfoPage Width="640" Height="360">
+                <Group X="10" Y="10">
+                    <Knob Name="CutoffKnob" Connection="Macro 1" X="10" Y="10" Width="64" Height="64"/>
+                    <Knob Name="ToneKnob" Connection="LayerTone" X="90" Y="10" Width="64" Height="64"/>
+                </Group>
+            </InfoPage>
+        </Program>"#;
+        let mp = kontra_format_uvi::parse_macro_page(xml).unwrap();
+        let tree = crate::ui::lua::macro_page(&mp, &|_| None);
+        let mut view = View::direct(tree);
+        assert_eq!(view.tree().widgets.len(), 2);
+        assert_eq!(view.apply_direct_macro(0, 0.8), Some((0, 0.8)));
+        assert_eq!(view.apply_direct_macro(1, 0.9), Some((128, 0.9)));
+    }
+
+    #[test]
+    fn decentsampler_and_sfz_direct_views_load_via_view_of_and_route_params() {
+        let dir = std::env::temp_dir().join(format!("kontra_view_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ds_path = dir.join("Felt.dspreset");
+        std::fs::write(
+            &ds_path,
+            r#"<DecentSampler>
+                <ui width="812" height="375">
+                    <tab name="Main">
+                        <labeled-knob x="40" y="60" width="80" height="96" label="Cutoff"
+                            minValue="0" maxValue="1" value="0.5">
+                            <binding type="effect" level="group" position="0" effectIndex="0"
+                                parameter="FX_FILTER_FREQUENCY"
+                                translationOutputMin="100" translationOutputMax="10000"/>
+                        </labeled-knob>
+                    </tab>
+                </ui>
+                <groups/>
+            </DecentSampler>"#,
+        )
+        .unwrap();
+
+        let sfz_path = dir.join("Strings.sfz");
+        std::fs::write(
+            &sfz_path,
+            "<control>\nlabel_cc1=Dynamics\nset_cc1=80\nlabel_cc11=Expression\nset_cc11=100\n<region> sample=a.wav\n",
+        )
+        .unwrap();
+
+        let mut store = kontra_stream::Store::new(kontra_stream::StoreConfig::DEFAULT).unwrap();
+        let (plan, _) = kontra_prepare::prepare(
+            &kontra_engine::ir::Instrument::DEFAULT,
+            48_000,
+            &mut store,
+            &|_| Err(std::io::Error::other("unused")),
+        );
+        let engine = Engine::new(Arc::new(plan), store.client(), 48_000);
+
+        let mut ds_view =
+            View::of(&[], &[], &engine, Some(&ds_path)).expect("DecentSampler View::direct");
+        assert!(ds_view.tree().performance);
+        assert_eq!(ds_view.tree().widgets.len(), 1);
+        let (scope, addr, hz) = ds_view
+            .apply_param_value(0, 1.0)
+            .expect("DecentSampler knob routes to ParamAddr");
+        assert_eq!(scope, kontra_engine::ir::Scope::Group(0));
+        assert_eq!(
+            addr,
+            kontra_engine::ir::ParamAddr::FilterCutoff { insert: 0 }
+        );
+        assert!((hz - 10_000.0).abs() < 1.0);
+
+        let sfz_view = View::of(&[], &[], &engine, Some(&sfz_path)).expect("SFZ View::direct");
+        assert!(sfz_view.tree().performance);
+        assert!(
+            sfz_view
+                .tree()
+                .widgets
+                .iter()
+                .any(|w| w.name == "sfz_cc_1" && w.text == "Dynamics")
+        );
+        assert!(
+            sfz_view
+                .tree()
+                .widgets
+                .iter()
+                .any(|w| w.name == "sfz_cc_11" && w.text == "Expression")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

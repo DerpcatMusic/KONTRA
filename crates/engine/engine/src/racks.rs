@@ -324,6 +324,9 @@ impl Engine {
         {
             rack.rebuild(rate, resp);
         }
+        for send in self.sends.iter_mut().take(crate::AUX_CHANNELS) {
+            send.ensure_aux_lane(rate, resp);
+        }
         self.graph.rebuild(rate, resp);
     }
 
@@ -334,6 +337,7 @@ impl Engine {
         from: usize,
         len: usize,
     ) {
+        self.apply_sidechain_mods();
         let graph = &mut self.graph;
         const MAX_STEMS: usize = 16;
         let count = outputs.len().min(MAX_STEMS);
@@ -357,13 +361,6 @@ impl Engine {
                         graph.add_bus_audio(bi, slice);
                     }
                 }
-            }
-        }
-        for (tap, send) in self.taps.iter_mut().zip(self.sends.iter()) {
-            if send.active()
-                && let Some(slice) = tap.get_mut(..len)
-            {
-                slice.fill([0.0; 2]);
             }
         }
         let live = Live {
@@ -459,12 +456,23 @@ impl Engine {
         if let Some(main_span) = stems.first_mut() {
             let is_silent = |buf: &[[f32; 2]]| buf.iter().all(|&f| f == [0.0; 2]);
             let main_silent = is_silent(main_span);
+            let direct_dirty = std::mem::take(&mut self.direct_bypass_dirty).min(len);
+            let has_bypass_bus = self.plan.buses.iter().enumerate().any(|(bi, pb)| {
+                pb.output == ir::Bus::BYPASS_INSERTS
+                    && self
+                        .buses
+                        .get(bi)
+                        .and_then(|b| b.mix.get(..len))
+                        .is_some_and(|m| !is_silent(m))
+            });
+            let bypass_silent = direct_dirty == 0 && !has_bypass_bus;
             let taps_silent = self
                 .sends
                 .iter()
                 .zip(&self.taps)
                 .all(|(s, t)| !s.active() || t.get(..len).is_none_or(is_silent));
             let racks_asleep = main_silent
+                && bypass_silent
                 && taps_silent
                 && self.rack.is_asleep()
                 && self.sends.iter().all(Rack::is_asleep)
@@ -495,46 +503,109 @@ impl Engine {
                     .filter(|s| s.active())
                     .for_each(|s| s.tick_asleep(len));
                 self.main.tick_asleep(len);
-            } else if self.rack.active()
-                || self.sends.iter().any(Rack::active)
-                || self.main.active()
-            {
-                run_rack(&mut self.rack, main_span, &mut self.taps, main_silent);
-                for (send, tap) in self.sends.iter_mut().zip(&mut self.taps) {
-                    if let Some(tap) = tap.get_mut(..len).filter(|_| send.active()) {
-                        let s = is_silent(tap);
-                        if run_rack(send, tap, &mut [], s) {
-                            kontra_dsp::core::simd::mix_scaled_stereo(main_span, tap, 1.0, 1.0);
+            } else {
+                if self.rack.active() || self.sends.iter().any(Rack::active) {
+                    run_rack(&mut self.rack, main_span, &mut self.taps, main_silent);
+                    for (send, tap) in self.sends.iter_mut().zip(&mut self.taps) {
+                        if let Some(tap) = tap.get_mut(..len).filter(|_| send.active()) {
+                            let s = is_silent(tap);
+                            if run_rack(send, tap, &mut [], s) {
+                                kontra_dsp::core::simd::mix_scaled_stereo(main_span, tap, 1.0, 1.0);
+                            }
                         }
                     }
                 }
-                let ms = is_silent(main_span);
-                run_rack(&mut self.main, main_span, &mut [], ms);
+                // Buses routed to BYPASS_INSERTS (-2) and direct-out groups skip Instrument Insert FX
+                // and join the main mix directly before Main FX and the Instrument Output fader.
+                for (bi, pb) in self.plan.buses.iter().enumerate() {
+                    if pb.output == ir::Bus::BYPASS_INSERTS
+                        && let Some(src) = self.buses.get(bi).and_then(|b| b.mix.get(..len))
+                    {
+                        kontra_dsp::core::simd::mix_scaled_stereo(main_span, src, 1.0, 1.0);
+                    }
+                }
+                if direct_dirty > 0
+                    && let Some(src) = self.direct_bypass_mix.get_mut(..direct_dirty)
+                {
+                    if let Some(dst) = main_span.get_mut(..direct_dirty) {
+                        kontra_dsp::core::simd::mix_scaled_stereo(dst, src, 1.0, 1.0);
+                    }
+                    src.fill([0.0; 2]);
+                }
+                if self.main.active() {
+                    let ms = is_silent(main_span);
+                    run_rack(&mut self.main, main_span, &mut [], ms);
+                }
             }
             let (gain, pan) = (self.instrument.gain * self.expression, self.instrument.pan);
             self.output
                 .process(main_span, gain, self.balance.gains(pan));
         }
-        for aux in 0..crate::AUX_CHANNELS {
-            let dirty = self.aux_dirty.get_mut(aux).map_or(0, std::mem::take);
+        for (stem_idx, dirty_slot) in self.direct_stem_dirty.iter_mut().enumerate() {
+            let dirty = std::mem::take(dirty_slot).min(len);
             if dirty == 0 {
                 continue;
             }
-            let active_len = dirty.min(len);
+            if let Some(src) = self
+                .direct_stem_mix
+                .get_mut(stem_idx)
+                .and_then(|b| b.get_mut(..dirty))
+            {
+                if let Some(dst) = stems.get_mut(1 + stem_idx).and_then(|s| s.get_mut(..dirty)) {
+                    kontra_dsp::core::simd::mix_scaled_stereo(dst, src, 1.0, 1.0);
+                }
+                src.fill([0.0; 2]);
+            }
+        }
+        for aux in 0..crate::AUX_CHANNELS {
+            let mut dirty = self.aux_dirty.get_mut(aux).map_or(0, std::mem::take);
+            let aux_gain = self.extras.aux_levels.get(aux).copied().unwrap_or(1.0);
+            let aux_set = self.extras.aux_level_set.get(aux).copied().unwrap_or(false);
+            if aux_set
+                && aux_gain > 0.0
+                && dirty == 0
+                && let Some(main_src) = stems.first().and_then(|m| m.get(..len))
+                && !main_src.iter().all(|&f| f == [0.0; 2])
+                && let Some(dst) = self.aux_mix.get_mut(aux).and_then(|b| b.get_mut(..len))
+            {
+                kontra_dsp::core::simd::mix_scaled_stereo(dst, main_src, 1.0, 1.0);
+                dirty = len;
+            }
+            if let Some(send) = self.sends.get_mut(aux) {
+                send.sync_aux_slots();
+            }
+            let aux_send = self.sends.get_mut(aux).and_then(|s| s.aux.as_deref_mut());
+            let has_active_send = aux_send.as_deref().is_some_and(Rack::active);
+            let send_awake = aux_send
+                .as_deref()
+                .is_some_and(|s| s.active() && !s.is_asleep());
+            if dirty == 0 && !send_awake {
+                if has_active_send && let Some(send) = aux_send {
+                    send.tick_asleep(len);
+                }
+                continue;
+            }
+            let active_len = if has_active_send { len } else { dirty.min(len) };
             if let Some(src) = self
                 .aux_mix
                 .get_mut(aux)
                 .and_then(|b| b.get_mut(..active_len))
             {
+                if (aux_gain - 1.0).abs() > 1e-6 {
+                    for frame in src.iter_mut() {
+                        frame[0] *= aux_gain;
+                        frame[1] *= aux_gain;
+                    }
+                }
+                if let Some(send) = aux_send.filter(|s| s.active()) {
+                    send.process(src, &mut [], self.tempo);
+                }
                 let mut peak = self.aux_peaks.get(aux).copied().unwrap_or([0.0; 2]);
                 for &[l, r] in src.iter() {
                     (peak[0], peak[1]) = (peak[0].max(l.abs()), peak[1].max(r.abs()));
                 }
                 if let Some(slot) = self.aux_peaks.get_mut(aux) {
                     *slot = peak;
-                }
-                if let Some(send) = self.sends.get_mut(aux).filter(|s| s.active()) {
-                    send.process(src, &mut [], self.tempo);
                 }
                 if let Some(dst) = stems.get_mut(1 + aux).and_then(|s| s.get_mut(..active_len)) {
                     kontra_dsp::core::simd::mix_scaled_stereo(dst, src, 1.0, 1.0);

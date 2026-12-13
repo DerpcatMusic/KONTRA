@@ -848,8 +848,9 @@ fn the_wheel_over_a_scrolling_region_never_scrolls_the_rack() {
     };
     let mut pictures = pictures(Vec::new(), Vec::new());
     let mut ui = Ui::default();
-    // Far past the region's end: what is left over stays with it.
-    for n in 0..12 {
+    // While the inner region still has room to scroll (180 < max 200), it consumes
+    // the wheel and the outer rack stays at 0.0.
+    for n in 0..5 {
         let (el, _) = page(&mut ui, 0, &tree, PageRef(0), &mut pictures, (1., &[]));
         let rack = col![col![el, block(200., 600.)].scroll().h(200.).id("rack")];
         let input = Input {
@@ -865,8 +866,39 @@ fn the_wheel_over_a_scrolling_region_never_scrolls_the_rack() {
                 .is_ok()
         );
     }
-    assert!(ui.scroll_y("kontra-v-0-0") > 0., "the region scrolls");
-    assert_eq!(ui.scroll_y("rack"), 0., "the rack does not");
+    assert!(
+        (ui.scroll_y("kontra-v-0-0") - 180.).abs() < 1e-3,
+        "the inner region consumes wheel while it has scroll room"
+    );
+    assert_eq!(
+        ui.scroll_y("rack"),
+        0.,
+        "the rack does not scroll while the inner region can still scroll"
+    );
+
+    // Once the inner region hits its bottom (200), remaining wheel delta chains
+    // cleanly to the outer rack (P0-7 nested wheel chaining).
+    for _ in 0..4 {
+        let (el, _) = page(&mut ui, 0, &tree, PageRef(0), &mut pictures, (1., &[]));
+        let rack = col![col![el, block(200., 600.)].scroll().h(200.).id("rack")];
+        let input = Input {
+            pointer: morf::prelude::PointerInput {
+                pos: Some(Vec2::new(50., 50.)),
+                ..Default::default()
+            },
+            wheel: Vec2::new(0., 60.),
+            ..Default::default()
+        };
+        assert!(
+            ui.frame(rack, Some(ViewSize::new(200., 200.)), input, 1. / 60.)
+                .is_ok()
+        );
+    }
+    assert!((ui.scroll_y("kontra-v-0-0") - 200.).abs() < 1e-3);
+    assert!(
+        ui.scroll_y("rack") > 0.,
+        "overflow wheel past inner region end chains to the outer rack"
+    );
 }
 
 /// A widget in a scrolling region sits where the script put it in that

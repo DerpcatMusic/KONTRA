@@ -11,26 +11,40 @@ use crate::perf_view::{View, ViewControl};
 pub mod perf_view;
 
 pub mod ample;
+pub mod decentsampler;
 mod keybed;
+pub mod komplete_ui;
 mod looks;
 pub mod lua;
+pub mod nks;
 mod nui;
 mod picture;
+pub mod sfz;
 pub mod toontrack;
 mod waves;
 mod widget;
+pub use komplete_ui::{KompleteUiError, KuiNode, KuiValue, build_komplete_ui, parse_komplete_ui};
 use kontra_ui_model as ui;
 pub use looks::{LOOK, Looks};
+pub use nks::{
+    NksControlMeta, NksNavPageView, NksNavSlotView, NksNavSnapshot, NksParamStyle, NksParamType,
+};
 pub use picture::{Library, meta as picture_meta};
 pub use waves::Waves;
 use widget::{Decl, widget};
 
 const DEFAULT_WIDTH: u32 = 633;
+const MAX_KONTAKT_WIDTH: u32 = 1000;
+const MIN_KONTAKT_HEIGHT: u32 = 50;
+const MAX_KONTAKT_HEIGHT: u32 = 750;
+const MAX_KONTAKT_ROWS: i32 = 8;
 const HEADER: u32 = 68;
 const HIDE_PART_BG: i32 = 1;
 const HIDE_PART_TITLE: i32 = 2;
 const HIDE_PART_VALUE: i32 = 4;
+const HIDE_PART_MOD_LIGHT: i32 = 8;
 const HIDE_WHOLE_CONTROL: i32 = 16;
+const HIDE_PART_CURSOR: i32 = 32;
 
 /// Kontakt's 27 factory fonts: `(rgb, size, weight)`.
 const FACTORY_FONTS: [(u32, f32, Option<f32>); 27] = [
@@ -138,6 +152,18 @@ impl Face {
         })
     }
 
+    /// Returns `(control_name, ui_id)` pairs for all declared KSP UI controls on this face.
+    #[must_use]
+    pub fn control_ids(&self) -> Vec<(String, i32)> {
+        self.controls
+            .iter()
+            .filter_map(|(ctrl, name, _)| {
+                let id = FIRST_UI_ID + i32::try_from(ctrl.variable).ok()?;
+                Some((name.to_string(), id))
+            })
+            .collect()
+    }
+
     fn par_name(&self, par: i32) -> Option<&str> {
         let n = usize::try_from(par.checked_sub(SYMBOL_BASE)?).ok()?;
         self.symbols
@@ -172,8 +198,6 @@ const CARRIED: &[&str] = &[
     "$CONTROL_PAR_KEY_ALT",
     "$CONTROL_PAR_KEY_CONTROL",
     "$CONTROL_PAR_TEXTLINE",
-    "$CONTROL_PAR_DND_BEHAVIOUR",
-    "$CONTROL_PAR_MIDI_EXPORT_AREA_IDX",
     "$CONTROL_PAR_IDENTIFIER",
     "$CONTROL_PAR_TYPE",
     "$CONTROL_PAR_NONE",
@@ -239,6 +263,8 @@ const MAPPED: &[&str] = &[
     "$CONTROL_PAR_DND_ACCEPT_AUDIO",
     "$CONTROL_PAR_DND_ACCEPT_MIDI",
     "$CONTROL_PAR_DND_ACCEPT_ARRAY",
+    "$CONTROL_PAR_DND_BEHAVIOUR",
+    "$CONTROL_PAR_MIDI_EXPORT_AREA_IDX",
     "$CONTROL_PAR_RECEIVE_DRAG_EVENTS",
     "table_steps_shown",
     "level_meter",
@@ -259,27 +285,6 @@ const STATE_FONTS: [&str; 6] = [
     "$CONTROL_PAR_FONT_TYPE_ON_HOVER",
 ];
 
-fn is_nks_param(par: &str) -> bool {
-    par.get(.."$CONTROL_PAR_NKS_".len())
-        .is_some_and(|p| p.eq_ignore_ascii_case("$CONTROL_PAR_NKS_"))
-}
-
-fn collect_nks(props: &Props<'_>) -> Vec<(String, String)> {
-    let mut entries = Vec::new();
-    for (&par, &val) in &props.ints {
-        if is_nks_param(par) {
-            entries.push((par.to_owned(), val.to_string()));
-        }
-    }
-    for (&par, &val) in &props.texts {
-        if is_nks_param(par) {
-            entries.push((par.to_owned(), val.to_owned()));
-        }
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    entries
-}
-
 /// Whether KSP parameter `par` is carried or intentionally ignored (case-insensitive).
 pub fn mapped(par: &str) -> bool {
     let has = |list: &[&str]| list.iter().any(|p| p.eq_ignore_ascii_case(par));
@@ -287,7 +292,7 @@ pub fn mapped(par: &str) -> bool {
         || has(CARRIED)
         || has(&STATE_FONTS)
         || COLORS.iter().any(|(c, _)| c.eq_ignore_ascii_case(par))
-        || is_nks_param(par)
+        || nks::is_nks_param(par)
 }
 
 struct Props<'a> {
@@ -579,7 +584,7 @@ pub struct Live {
     own_layer: Vec<bool>,
     base_z: Vec<i32>,
     auto_grid: Vec<Option<(u32, u32)>>,
-    nks: HashMap<usize, Vec<(String, String)>>,
+    nks: HashMap<usize, NksControlMeta>,
 }
 
 /// Script `slot`'s performance view as `on init` left it.
@@ -651,7 +656,38 @@ impl Live {
     /// Stored `$CONTROL_PAR_NKS_*` metadata for `widget`, sorted by parameter name.
     #[must_use]
     pub fn nks_metadata(&self, widget: ui::WidgetRef) -> &[(String, String)] {
-        self.nks.get(&widget.0).map_or(&[], Vec::as_slice)
+        self.nks
+            .get(&widget.0)
+            .map_or(&[], |m| m.raw_entries.as_slice())
+    }
+
+    /// Typed live NKS2 control descriptor (`$CONTROL_PAR_NKS_TYPE`, `_STYLE`,
+    /// `_NUM_VALUES`, `_STR_VALUES`) for `widget`.
+    #[must_use]
+    pub fn nks_control(&self, widget: ui::WidgetRef) -> Option<&NksControlMeta> {
+        self.nks.get(&widget.0)
+    }
+
+    /// Typed live NKS2 control descriptor looked up by KSP `control_id` (`get_ui_id`).
+    #[must_use]
+    pub fn nks_control_by_id(&self, control_id: i32) -> Option<&NksControlMeta> {
+        let &idx = self.by_id.get(&control_id)?;
+        self.nks.get(&idx)
+    }
+
+    /// All live NKS2-annotated controls on this interface.
+    pub fn nks_controls(&self) -> impl Iterator<Item = &NksControlMeta> {
+        self.nks.values()
+    }
+
+    /// Builds a complete NKS2 navigation & parameter-mapping snapshot by joining
+    /// the engine's live [`kontra_engine::NksNavState`] with this face's
+    /// [`NksControlMeta`] descriptors.
+    #[must_use]
+    pub fn nks_nav_snapshot(&self, nav: &kontra_engine::NksNavState) -> NksNavSnapshot {
+        let by_id: HashMap<i32, &NksControlMeta> =
+            self.nks.values().map(|m| (m.control_id, m)).collect();
+        NksNavSnapshot::build(nav, &by_id)
     }
 
     /// Rebuilds only the widgets and page that changed since the last call.
@@ -721,7 +757,7 @@ impl Live {
         let mut hierarchy_changed = false;
         for (n, d) in &changed {
             let props = props(face, d);
-            let mut w = widget(&mut bld, slot, d, &props, engine);
+            let mut w = widget(&mut bld, slot, d, &props, engine, true);
             let new_own_layer = props.int("$CONTROL_PAR_Z_LAYER").is_some();
             let new_base_z = w.z;
             let resolved_parent = match props.int("$CONTROL_PAR_PARENT_PANEL") {
@@ -741,11 +777,18 @@ impl Live {
                 },
                 None => None,
             };
-            let nks_entries = collect_nks(&props);
-            if nks_entries.is_empty() {
-                self.nks.remove(n);
+            let display_name = w
+                .automation
+                .name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(d.name);
+            if let Some(meta) =
+                nks::extract_nks_control(ui::WidgetRef(*n), d.id, display_name, &props)
+            {
+                self.nks.insert(*n, meta);
             } else {
-                self.nks.insert(*n, nks_entries);
+                self.nks.remove(n);
             }
             if let Some(old) = bld.ui.widgets.get_mut(*n) {
                 let next_parent = resolved_parent.unwrap_or(old.parent);
@@ -866,7 +909,7 @@ type Built = (
     Vec<bool>,
     Vec<i32>,
     Vec<Option<(u32, u32)>>,
-    HashMap<usize, Vec<(String, String)>>,
+    HashMap<usize, NksControlMeta>,
 );
 
 /// Effective Z-layer of widget `i`: an ancestor panel's explicit `Z_LAYER`
@@ -952,11 +995,16 @@ fn build(
     for (i, d) in decls.iter().enumerate() {
         let props = props(face, d);
         own_layer.push(props.int("$CONTROL_PAR_Z_LAYER").is_some());
-        let mut w = widget(bld, slot, d, &props, engine);
+        let mut w = widget(bld, slot, d, &props, engine, false);
         base_z.push(w.z);
-        let nks_entries = collect_nks(&props);
-        if !nks_entries.is_empty() {
-            nks.insert(i, nks_entries);
+        let display_name = w
+            .automation
+            .name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(d.name);
+        if let Some(meta) = nks::extract_nks_control(ui::WidgetRef(i), d.id, display_name, &props) {
+            nks.insert(i, meta);
         }
         let parent = props.int("$CONTROL_PAR_PARENT_PANEL").or_else(|| {
             let name = d.view?.parent.as_deref()?;
@@ -1093,10 +1141,24 @@ fn page_of(
         .filter(|_| page.height_rows.is_none()));
     let height_rows = height_px
         .is_none()
-        .then(|| page.height_rows.map(|r| r.max(1) as u32))
+        .then(|| {
+            page.height_rows.map(|r| {
+                if has_native {
+                    r.max(1) as u32
+                } else {
+                    r.clamp(1, MAX_KONTAKT_ROWS) as u32
+                }
+            })
+        })
         .flatten();
     let height = match (height_px, height_rows) {
-        (Some(px), _) => px.max(1) as u32,
+        (Some(px), _) => {
+            if has_native {
+                px.max(1) as u32
+            } else {
+                px.clamp(MIN_KONTAKT_HEIGHT as i32, MAX_KONTAKT_HEIGHT as i32) as u32
+            }
+        }
         (None, Some(_)) => 0,
         (None, None) => {
             if has_native {
@@ -1106,12 +1168,16 @@ fn page_of(
             }
         }
     };
-    let width = page
-        .width_px
-        .or(view.and_then(|v| v.width))
-        .map_or(if has_native { 970 } else { DEFAULT_WIDTH }, |w| {
-            w.max(1) as u32
-        });
+    let width = page.width_px.or(view.and_then(|v| v.width)).map_or(
+        if has_native { 970 } else { DEFAULT_WIDTH },
+        |w| {
+            if has_native {
+                w.max(1) as u32
+            } else {
+                w.clamp(DEFAULT_WIDTH as i32, MAX_KONTAKT_WIDTH as i32) as u32
+            }
+        },
+    );
     bld.ui.pages.push(ui::Page {
         name: page.title.as_str().into(),
         size: ui::Size {
@@ -1452,6 +1518,80 @@ mod tests {
         assert!(
             max_cb <= 4,
             "callback IDs must be recycled across 100 updates, got {max_cb}"
+        );
+    }
+
+    #[test]
+    fn hide_part_mod_light_post_init_cursor_clamping_and_midi_drag_label() {
+        let src = r#"
+on init
+    make_perfview
+    set_ui_width_px(200)
+    set_ui_height_px(1200)
+    declare ui_knob $k (0, 100, 1)
+    declare ui_xy ?pad[2]
+    declare ui_label $drag (1, 1)
+    declare ui_button $btn
+end on
+"#;
+        let script = kontra_ksp::compile(src, &[]).expect("compile KSP");
+        let face = Face::of(&script, &[]);
+        let mut engine = MockLooks::default();
+        engine.page.performance = true;
+        engine.page.width_px = Some(200);
+        engine.page.height_px = Some(1200);
+
+        let k_id = face.control_id("$k").unwrap();
+        let pad_id = face.control_id("?pad").unwrap();
+        let drag_id = face.control_id("$drag").unwrap();
+        let hide_par = par_id(&face, "$CONTROL_PAR_HIDE");
+        let dnd_par = par_id(&face, "$CONTROL_PAR_DND_BEHAVIOUR");
+        let area_par = par_id(&face, "$CONTROL_PAR_MIDI_EXPORT_AREA_IDX");
+
+        engine.set(k_id, hide_par, HIDE_PART_MOD_LIGHT);
+        engine.set(pad_id, hide_par, HIDE_PART_CURSOR);
+        engine.set(drag_id, dnd_par, 1);
+        engine.set(drag_id, area_par, 3);
+
+        let mut live = Live::new(&face, 0, &engine, &|_| None).expect("Live::new");
+        // Width clamped to 633..=1000, height clamped to 50..=750.
+        assert_eq!(live.tree.pages[0].size.width, 633.0);
+        assert_eq!(live.tree.pages[0].size.height, 750.0);
+
+        // HIDE_PART_MOD_LIGHT (8) sets hide.unit on knob.
+        let kw = live.tree.widgets.iter().find(|w| w.name == "$k").unwrap();
+        assert!(kw.hide.unit, "HIDE_PART_MOD_LIGHT must set hide.unit");
+
+        // On init, HIDE_PART_CURSOR leaves cursors drawn (hide.unit == false).
+        let pad = live.tree.widgets.iter().find(|w| w.name == "?pad").unwrap();
+        assert!(
+            !pad.hide.unit,
+            "init-time HIDE_PART_CURSOR keeps cursors visible"
+        );
+
+        // Latching ui_button forbids automation by default.
+        let btn = live.tree.widgets.iter().find(|w| w.name == "$btn").unwrap();
+        assert!(
+            !btn.automation.allowed,
+            "ui_button must disallow automation"
+        );
+
+        // ui_label MIDI drag-out exposes export area index 3.
+        let drag = live
+            .tree
+            .widgets
+            .iter()
+            .find(|w| w.name == "$drag")
+            .unwrap();
+        assert_eq!(drag.active_index, Some(3));
+
+        // Post-init refresh with HIDE_PART_CURSOR hides XY cursors.
+        engine.set(pad_id, hide_par, HIDE_PART_CURSOR);
+        live.refresh(&face, 0, &engine, &|_| None);
+        let pad_after = live.tree.widgets.iter().find(|w| w.name == "?pad").unwrap();
+        assert!(
+            pad_after.hide.unit,
+            "post-init HIDE_PART_CURSOR must suppress XY cursor drawing"
         );
     }
 }

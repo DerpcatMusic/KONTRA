@@ -2,7 +2,11 @@
 //! macro drives, and how the host's 0..1 maps onto the control's value.
 
 /// Host macros the audio side keeps a target for.
-pub const MACROS: usize = 128;
+/// Raised from 128 to 512 (Kontakt 5/6 host automation count, fitting cleanly
+/// under the workspace 64 KiB stack-frame budget with Moose's parameter array).
+pub const MACROS: usize = 512;
+/// Maximum live MIDI CC Learn routes mirrored to the audio thread (zero RT allocation).
+pub const MAX_CC_ROUTES: usize = 256;
 /// Menu item values a target keeps; a bigger menu stays on the tick.
 pub const STEPS: usize = 16;
 
@@ -25,8 +29,44 @@ pub enum Control {
     Integer(i32),
     /// A KSP real control by UI id, its value the script's real bits.
     Real(i32),
+    /// One real cell (e.g., `ui_xy` cursor X/Y axis) of a KSP array control.
+    RealCell(i32, u8),
     /// A Lua widget by number, its value as is.
     Widget(u32),
+    /// One cell of a Lua array/XY widget by number.
+    WidgetCell(u32, u8),
+}
+
+/// One persisted MIDI CC Learn assignment mapping CC `0..=127` to a rack part control.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CcBinding {
+    /// MIDI CC number (`0..=127`).
+    pub cc: u8,
+    /// Optional 0-based MIDI channel filter (`0..=15`); `None` follows the part's channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u8>,
+    /// Rack part slot (`0..MAX_PARTS`).
+    pub part: usize,
+    /// Target widget name in the part's UI tree.
+    pub widget: String,
+    /// Optional cell/axis index (e.g., `ui_xy` cursor X/Y axis).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell: Option<usize>,
+    /// Plain control minimum.
+    pub min: f64,
+    /// Plain control maximum.
+    pub max: f64,
+    /// Menu item values for stepped controls; empty for continuous controls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<i32>,
+}
+
+/// Audio-thread RT-safe mirror of a [`CcBinding`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CcRoute {
+    pub cc: u8,
+    pub channel: Option<u8>,
+    pub target: MacroTarget,
 }
 
 /// How a macro's 0..1 spans the control's values.

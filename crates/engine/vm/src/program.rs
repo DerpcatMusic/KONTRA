@@ -77,6 +77,8 @@ pub enum Op {
     /// Per-callback (polyphonic) cell `n` of the running coroutine.
     LoadPoly(u16),
     StorePoly(u16),
+    /// Sets the default initial value of polyphonic cell `n` (from `declare polyphonic $x := init`).
+    StorePolyDefault(u16),
 
     TLoad(u32),
     TStore(u32),
@@ -116,6 +118,7 @@ pub enum Op {
     FSub,
     FMul,
     FDiv,
+    FMod,
     FNeg,
     ICmp(Cmp),
     FCmp(Cmp),

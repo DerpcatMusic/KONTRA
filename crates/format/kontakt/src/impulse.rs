@@ -89,10 +89,10 @@ impl<'a> Impulses<'a> {
             _ => return None,
         };
         let name = self.file(index)?;
-        let floats = |n: usize| match fields.get(n).map(|f| &f.value) {
-            Some(EffectValue::Floats(v)) => <[f32; 8]>::try_from(v.as_slice())
-                .ok()
-                .filter(|v| v.iter().all(|x| x.is_finite())),
+        let float_vec = |n: usize| match fields.get(n).map(|f| &f.value) {
+            Some(EffectValue::Floats(v)) if v.len() >= 2 && v.iter().all(|x| x.is_finite()) => {
+                Some(v.as_slice())
+            }
             _ => None,
         };
         // The size setter [ref] keeps only sizes in 0.5..=1.5.
@@ -119,11 +119,15 @@ impl<'a> Impulses<'a> {
         let (early, late) = (cut(4, 5), cut(7, 8));
         // A negative crossover keeps CConvolver's own split ([ref],
         // run on every response it loads): left as None, the engine finds it.
-        let crossover = float(9);
-        if early != late && crossover.is_none() {
+        // Non-negative crossover carries the explicit ER/LR boundary into both
+        // `cuts.crossover` and `Impulse::er_lr_boundary`.
+        let raw_crossover = float(9);
+        if early != late && raw_crossover.is_none() {
             lost("impulse response early/late crossover");
         }
-        let crossover = crossover.filter(|x| *x >= 0.0);
+        let crossover = raw_crossover
+            .filter(|x| *x >= 0.0)
+            .map(|x| x.clamp(0.0, 1.0));
         // Library defaults: 20 Hz and 20 kHz (Una Corda stores 19999.992).
         let open = |[low, high]: [f32; 2]| low <= 20.0 && high >= 19_999.0;
         let cuts = (!(open(early) && open(late))).then_some(ir::ImpulseCuts {
@@ -132,14 +136,9 @@ impl<'a> Impulses<'a> {
             crossover,
         });
         let envelope = if flag(14) {
-            let knots = floats(15).zip(floats(16)).map(|(x, db)| {
-                std::array::from_fn(|i| {
-                    [
-                        x.get(i).copied().unwrap_or(0.0),
-                        db.get(i).copied().unwrap_or(0.0),
-                    ]
-                })
-            });
+            let knots = float_vec(15)
+                .zip(float_vec(16))
+                .map(|(x, db)| pack_envelope_knots(x, db));
             if knots.is_none() {
                 lost("impulse response envelope");
             }
@@ -172,7 +171,7 @@ impl<'a> Impulses<'a> {
             length: 1.0,
             window_whole: false,
             rate_divisor,
-            er_lr_boundary: None,
+            er_lr_boundary: crossover,
         });
         u16::try_from(self.out.len() - 1).ok()
     }
@@ -330,6 +329,38 @@ pub(crate) fn script_knobs() -> [(&'static str, ir::KnobTarget, ir::Law); 10] {
     ]
 }
 
+/// Packs arbitrary-length `(x, db)` IR envelope vectors (2..=N points) into 8
+/// sorted `[time_frac, db]` knots for [`ir::Impulse::envelope`].
+pub(crate) fn pack_envelope_knots(x: &[f32], db: &[f32]) -> [[f32; 2]; 8] {
+    let mut pairs: Vec<[f32; 2]> = x
+        .iter()
+        .zip(db)
+        .map(|(&xi, &di)| [xi.clamp(0.0, 1.0), di.clamp(-96.0, 24.0)])
+        .collect();
+    if pairs.is_empty() {
+        return [[0.0, 0.0]; 8];
+    }
+    pairs.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    if let Ok(exact) = <[[f32; 2]; 8]>::try_from(pairs.as_slice()) {
+        return exact;
+    }
+    let last = (pairs.len() - 1) as f32;
+    let fallback = pairs.last().copied().unwrap_or([1.0, 0.0]);
+    std::array::from_fn(|i| {
+        if pairs.len() < 8 {
+            pairs.get(i).copied().unwrap_or(fallback)
+        } else {
+            let pos = i as f32 / 7.0 * last;
+            let lo = (pos.floor() as usize).min(pairs.len() - 1);
+            let hi = (lo + 1).min(pairs.len() - 1);
+            let t = pos - lo as f32;
+            let a = pairs.get(lo).copied().unwrap_or(fallback);
+            let b = pairs.get(hi).copied().unwrap_or(a);
+            [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+        }
+    })
+}
+
 fn resources_relative(path: &str) -> &str {
     path.match_indices('/')
         .rev()
@@ -343,14 +374,29 @@ fn resources_relative(path: &str) -> &str {
 }
 
 #[cfg(test)]
-#[test]
-fn resource_suffix_keeps_components_that_only_end_in_resources() {
-    assert_eq!(
-        resources_relative("prefix/ReSoUrCeS/IRs/customresources/Hall.wav"),
-        "IRs/customresources/Hall.wav"
-    );
-    assert_eq!(
-        resources_relative("customresources/Hall.wav"),
-        "customresources/Hall.wav"
-    );
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_suffix_keeps_components_that_only_end_in_resources() {
+        assert_eq!(
+            resources_relative("prefix/ReSoUrCeS/IRs/customresources/Hall.wav"),
+            "IRs/customresources/Hall.wav"
+        );
+        assert_eq!(
+            resources_relative("customresources/Hall.wav"),
+            "customresources/Hall.wav"
+        );
+    }
+
+    #[test]
+    fn pack_envelope_knots_preserves_and_resamples_variable_length_curves() {
+        let knots = pack_envelope_knots(&[0.0, 0.2, 1.0], &[-40.0, 0.0, -24.0]);
+        assert!((knots[0][0] - 0.0).abs() < 1e-6);
+        assert!((knots[0][1] - (-40.0)).abs() < 1e-6);
+        assert!((knots[1][0] - 0.2).abs() < 1e-6);
+        assert!((knots[1][1] - 0.0).abs() < 1e-6);
+        assert!((knots[7][0] - 1.0).abs() < 1e-6);
+        assert!((knots[7][1] - (-24.0)).abs() < 1e-6);
+    }
 }

@@ -75,13 +75,16 @@ const MAPPED: &[&str] = &[
 ];
 
 const XF_CC_PREFIXES: [&str; 4] = ["xfin_locc", "xfin_hicc", "xfout_locc", "xfout_hicc"];
-const CC_PREFIXES: [&str; 6] = [
+const CC_PREFIXES: [&str; 9] = [
     "locc",
     "hicc",
     "xfin_locc",
     "xfin_hicc",
     "xfout_locc",
     "xfout_hicc",
+    "label_cc",
+    "set_cc",
+    "set_hdcc",
 ];
 
 fn mapped(name: &str) -> bool {
@@ -94,6 +97,39 @@ fn cc_number(name: &str, prefix: &str) -> Option<u8> {
         .parse()
         .ok()
         .filter(|cc: &u8| *cc <= 127)
+}
+
+/// Extracts `<control>` CC labels (`label_ccN`) and initial values (`set_ccN` /
+/// `set_hdccN`) sorted by CC number.
+pub(crate) fn controls(doc: &Document) -> Vec<crate::ControlSpec> {
+    let mut by_cc: BTreeMap<u8, (Option<String>, Option<f64>)> = BTreeMap::new();
+    for (k, v) in &doc.control {
+        if let Some(cc) = cc_number(k, "label_cc") {
+            let label = v.trim();
+            if !label.is_empty() {
+                by_cc.entry(cc).or_default().0 = Some(label.to_owned());
+            }
+        } else if let Some(cc) = cc_number(k, "set_cc") {
+            if let Ok(val) = v.trim().parse::<f64>()
+                && val.is_finite()
+            {
+                by_cc.entry(cc).or_default().1 = Some(val.clamp(0.0, 127.0));
+            }
+        } else if let Some(cc) = cc_number(k, "set_hdcc")
+            && let Ok(val) = v.trim().parse::<f64>()
+            && val.is_finite()
+        {
+            by_cc.entry(cc).or_default().1 = Some((val.clamp(0.0, 1.0) * 127.0).clamp(0.0, 127.0));
+        }
+    }
+    by_cc
+        .into_iter()
+        .map(|(cc, (label, initial))| crate::ControlSpec {
+            cc,
+            label: label.unwrap_or_else(|| format!("CC {cc}")),
+            initial: initial.unwrap_or(0.0),
+        })
+        .collect()
 }
 
 /// Reads the parsed document into an instrument. Sample paths resolve from
@@ -372,6 +408,7 @@ impl Build {
             end,
             start_mod: 0,
             loops,
+            one_shot: false,
             reverse: raw(ops, &["direction"]) == Some("reverse"),
             slot: 0,
             envelopes: Vec::new(),
@@ -800,6 +837,7 @@ mod tests {
             end: 1000,
             start_mod: 0,
             loops: Vec::new(),
+            one_shot: false,
             reverse: false,
             mix: Vec::new(),
             slot: 0,

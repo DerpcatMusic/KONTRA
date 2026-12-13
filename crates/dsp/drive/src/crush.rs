@@ -65,25 +65,13 @@ impl Crush {
             (Some(unit), Some(c)) => unit.set(c, r.rate),
             (unit, c) => *unit = c.map(|c| Unit::new(c, r.rate)),
         }
-        self.hold = if r.hold.is_nan() {
-            1.0
-        } else {
-            r.hold.max(1.0)
-        };
+        self.hold = kontra_dsp_core::finite_clamp(r.hold, 1.0, 1_000_000.0, 1.0);
         self.step = r.bits.filter(|b| b.is_finite()).map(|b| {
             let q = b.clamp(1.0, 24.0).exp2();
             (q, 1.0 / q)
         });
-        self.noise = if r.noise.is_nan() {
-            0.0
-        } else {
-            r.noise.max(0.0)
-        };
-        self.tone = if r.noise_tone.is_nan() {
-            1.0
-        } else {
-            r.noise_tone.clamp(0.0, 1.0)
-        };
+        self.noise = kontra_dsp_core::finite_clamp(r.noise, 0.0, 2.0, 0.0);
+        self.tone = kontra_dsp_core::finite_clamp(r.noise_tone, 0.0, 1.0, 1.0);
     }
 
     /// Reduces `io` (frames of `[left, right]`) in place.

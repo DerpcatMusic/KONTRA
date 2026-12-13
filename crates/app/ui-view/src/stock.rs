@@ -169,7 +169,14 @@ impl Look {
                             },
                             ..Default::default()
                         };
-                        parts.push(super::sliced(pictures, button, &meta, (w, h), scale));
+                        parts.push(super::sliced(
+                            pictures,
+                            button,
+                            &meta,
+                            (w, h),
+                            scale,
+                            model::ImageFit::Fill,
+                        ));
                     } else if *on {
                         let fill = Fill::from(rgb(0xef_efef));
                         parts.push(boxed(w, h, scale, fill, 0x2d_2d2d));
@@ -269,6 +276,14 @@ impl Look {
                 let mut parts = Vec::new();
                 if bg && !pictured {
                     parts.push(dark_box(w, h, scale));
+                    if let Some(outline) = wd.colors.outline {
+                        parts.push(
+                            block(w, h)
+                                .radius(0.)
+                                .fill(srgba(0., 0., 0., 0.))
+                                .stroke(super::color(outline), scale.max(1.)),
+                        );
+                    }
                 }
                 let text_ink = ink(0xfe_fefe);
                 parts.push(render_caption(
@@ -287,7 +302,8 @@ impl Look {
                     None,
                 ));
                 if wd.menu_arrow && !pictured {
-                    parts.extend(arrow(text_ink, w, h, scale));
+                    let arrow_ink = wd.colors.arrow.map_or(text_ink, super::color);
+                    parts.extend(arrow(arrow_ink, w, h, scale));
                 }
                 parts
             }
@@ -312,7 +328,10 @@ impl Look {
                         block(side - stroke, side - stroke)
                             .pill()
                             .fill(srgba(0., 0., 0., 0.))
-                            .stroke(rgb(0xc8_c8c3), stroke),
+                            .stroke(
+                                wd.colors.outline.map_or(rgb(0xc8_c8c3), super::color),
+                                stroke,
+                            ),
                         (x + stroke / 2.) as f32,
                         (y + stroke / 2.) as f32,
                     ),
@@ -614,25 +633,29 @@ fn bitmap_knob(
     [base, cap, light]: &[Arc<Image>; 3],
     glyphs: Option<&kontra_ui_pictures::Glyphs>,
 ) -> Vec<El> {
-    vec![
+    let mut layers = vec![
         super::image(base, 87. * s, 39. * s),
         place_at(
             super::image(cap, 25. * s, 29. * s),
             (7. * s) as f32,
             (7. * s) as f32,
         ),
-        super::image(light, 39. * s, 39. * s),
-        place_at(
-            stock_words(title, s, glyphs),
-            (42. * s) as f32,
-            (wd.text_y.map_or(2., f64::from) * s) as f32,
-        ),
-        place_at(
-            stock_words(value, s, glyphs),
-            (42. * s) as f32,
-            (wd.value_y.map_or(22., f64::from) * s) as f32,
-        ),
-    ]
+    ];
+    // `hide.unit` carries `$HIDE_PART_MOD_LIGHT` (bit 8) from `kontra-face`.
+    if !wd.hide.unit {
+        layers.push(super::image(light, 39. * s, 39. * s));
+    }
+    layers.push(place_at(
+        stock_words(title, s, glyphs),
+        (42. * s) as f32,
+        (wd.text_y.map_or(2., f64::from) * s) as f32,
+    ));
+    layers.push(place_at(
+        stock_words(value, s, glyphs),
+        (42. * s) as f32,
+        (wd.value_y.map_or(22., f64::from) * s) as f32,
+    ));
+    layers
 }
 
 fn stock_words(text: &str, scale: f64, glyphs: Option<&kontra_ui_pictures::Glyphs>) -> El {
@@ -1191,6 +1214,13 @@ pub(super) fn table(
             };
             if bh > 0. {
                 layers.push(put(x, top, cw, bh, ink.clone()));
+            }
+        }
+        if edges && let Some(edge_color) = w.table_inner_edge.and_then(|e| e.color) {
+            let edge_fill = Fill::from(super::color(edge_color));
+            for n in 1..shown {
+                let x = ix + n as f64 * bw - 1.;
+                layers.push(put(x, iy, 1., ih, edge_fill.clone()));
             }
         }
         if style.draw_zero_line && is_bipolar {

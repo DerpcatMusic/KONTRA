@@ -28,6 +28,9 @@ pub struct Saved {
     /// that moved. A state saved before has none, and loads by path.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ids: Vec<SavedId>,
+    /// MIDI CC Learn bindings saved with the plugin state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cc_bindings: Vec<crate::rack::CcBinding>,
 }
 
 /// A file a state names, by its library's identity
@@ -260,6 +263,7 @@ impl Saved {
             parts,
             multi: None,
             ids: Vec::new(),
+            cc_bindings: Vec::new(),
         }
     }
 
@@ -310,8 +314,16 @@ impl Saved {
             if p.channel > 64 {
                 p.channel = 0;
             }
-            p.output = p.output.min(MAX_PARTS as u8 - 1);
+            p.output = p.output.min(crate::rack::OUTPUTS as u8 - 1);
         }
+        saved.cc_bindings.retain(|b| {
+            b.cc <= 127
+                && b.channel.is_none_or(|c| c < 16)
+                && b.part < MAX_PARTS
+                && !b.widget.is_empty()
+                && b.min.is_finite()
+                && b.max.is_finite()
+        });
         Ok(saved)
     }
 
@@ -360,6 +372,7 @@ impl Rack {
             .collect();
         let mut saved = Saved {
             multi: self.multi().map(std::path::Path::to_owned),
+            cc_bindings: self.cc_bindings().to_vec(),
             ..Saved::new(parts)
         };
         let named = (saved.parts.iter())
@@ -444,6 +457,7 @@ impl Rack {
             self.remove(part);
         }
         self.set_multi(saved.multi.as_deref());
+        self.restore_cc_bindings(saved.cc_bindings.clone());
         let mut failed = Vec::new();
         for p in saved.parts.iter().filter(|p| !kept.contains(&p.part)) {
             if let Err(e) = self.restore_part(p, &saved.ids) {

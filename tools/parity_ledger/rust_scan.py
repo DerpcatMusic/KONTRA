@@ -695,8 +695,19 @@ def extract_uvi_lua_from_rust_test(body: str) -> str:
 
 def extract_uvi_xml_from_rust_test(body: str) -> str:
     """Return UVI XML string literals embedded in non-assert string literals of a Rust test."""
+    has_xml_harness = any(
+        tok in body for tok in ("<UVI4", "<Program", "verify_insert_xml", "load_uvip_xml")
+    )
     return "\n".join(
-        s for s in extract_rust_string_literals(body) if ("<UVI4" in s or "<Program" in s or "<Keygroup" in s or "<Layer" in s)
+        s
+        for s in extract_rust_string_literals(body)
+        if (
+            "<UVI4" in s
+            or "<Program" in s
+            or "<Keygroup" in s
+            or "<Layer" in s
+            or (has_xml_harness and re.search(r"<[A-Z][A-Za-z0-9_]+\b[^>]*>", s))
+        )
     )
 
 

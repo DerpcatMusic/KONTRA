@@ -219,8 +219,23 @@ fn a_cold_instrument_under_dense_input_starts_every_note_on_its_frame() {
         .iter()
         .position(|f| f[1] != 0.0)
         .expect("data never came");
-    // In place, not late: once there it is the warm layer, frame for frame.
-    for (n, f) in open.iter().enumerate().skip(arrived) {
+    // In place, not late: deferred DFD arrival applies a ~3 ms (144-frame @ 48 kHz)
+    // micro-declick fade-in, then matches the warm layer frame-for-frame.
+    let fade_done = (arrived + 160).min(open.len());
+    let mut prev_ratio = 0.0f32;
+    for (n, f) in open.iter().enumerate().take(fade_done).skip(arrived) {
+        if f[0].abs() > 1e-3 {
+            let ratio = f[1] / f[0];
+            assert!(
+                (-1e-4..=1.001).contains(&ratio) && ratio >= prev_ratio - 1e-3,
+                "frame {n}: non-monotonic declick fade-in ratio {ratio} (prev {prev_ratio}, warm={}, late={})",
+                f[0],
+                f[1]
+            );
+            prev_ratio = ratio.max(prev_ratio);
+        }
+    }
+    for (n, f) in open.iter().enumerate().skip(fade_done) {
         assert!(
             (f[0] - f[1]).abs() < 1e-6,
             "frame {n}: late data played {} where the note is at {}",

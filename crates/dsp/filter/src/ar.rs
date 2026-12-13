@@ -1,6 +1,6 @@
 //! Nonlinear Sallen-Key AR filter (`AR LP2/LP4/LP24`, `AR BP2/BP4/BP24`, `AR HP2/HP4/HP24`).
 
-use kontra_dsp_core::{Smoother, flush, flush_f32};
+use kontra_dsp_core::{Smoother, finite_clamp, flush, flush_f32};
 
 use crate::sallen_key::SallenKey;
 
@@ -74,36 +74,32 @@ impl Default for ArSettings {
     }
 }
 
-/// Nonlinear 2-pole Sallen-Key band-pass stage (1-pole HP + 1-pole LP with tanh feedback).
 #[inline]
-fn step_bp2(st: &mut [f64; 2], x: f64, g: f64, k: f64, drive: f64) -> f64 {
-    let inp = x * drive;
-    // Standard 2-pole TPT SVF with soft tanh saturation in the bandpass feedback node.
+fn step_svf2(st: &mut [f64; 2], x: f64, g: f64, k: f64, drive: f64) -> Option<(f64, f64, f64)> {
+    let inp = if x.is_finite() { x * drive } else { 0.0 };
     let a1 = 1.0 / (1.0 + g * (g + k));
-    let a2 = g * a1;
-    let a3 = g * a2;
+    let (a2, a3) = (g * a1, g * g * a1);
     let v3 = inp - st[1];
     let v1 = fast_tanh_f64(a1 * st[0] + a2 * v3);
     let v2 = st[1] + a2 * st[0] + a3 * v3;
-    st[0] = 2.0 * v1 - st[0];
-    st[1] = 2.0 * v2 - st[1];
-    // Unity peak at resonance=0 (k=2 -> 2 * v1 = 1.0 at center frequency).
-    (v1 * k.max(0.1)) / drive.max(1e-6)
+    (st[0], st[1]) = (2.0 * v1 - st[0], 2.0 * v2 - st[1]);
+    if !st[0].is_finite() || !st[1].is_finite() {
+        *st = [0.0; 2];
+        return None;
+    }
+    Some((inp, v1, v2))
+}
+
+/// Nonlinear 2-pole Sallen-Key band-pass stage (1-pole HP + 1-pole LP with tanh feedback).
+#[inline]
+fn step_bp2(st: &mut [f64; 2], x: f64, g: f64, k: f64, drive: f64) -> f64 {
+    step_svf2(st, x, g, k, drive).map_or(0.0, |(_, v1, _)| (v1 * k.max(0.1)) / drive.max(1e-6))
 }
 
 /// Nonlinear 2-pole Sallen-Key high-pass stage (true 12 dB/oct ZDF HP with tanh feedback).
 #[inline]
 fn step_hp2(st: &mut [f64; 2], x: f64, g: f64, k: f64, drive: f64) -> f64 {
-    let inp = x * drive;
-    let a1 = 1.0 / (1.0 + g * (g + k));
-    let a2 = g * a1;
-    let a3 = g * a2;
-    let v3 = inp - st[1];
-    let v1 = fast_tanh_f64(a1 * st[0] + a2 * v3);
-    let v2 = st[1] + a2 * st[0] + a3 * v3;
-    st[0] = 2.0 * v1 - st[0];
-    st[1] = 2.0 * v2 - st[1];
-    (inp - k * v1 - v2) / drive.max(1e-6)
+    step_svf2(st, x, g, k, drive).map_or(0.0, |(inp, v1, v2)| (inp - k * v1 - v2) / drive.max(1e-6))
 }
 
 /// Nonlinear AR Sallen-Key 2/4-pole morphing filter (`AR LP/BP/HP 2/4/24`).
@@ -122,44 +118,47 @@ pub struct ArFilter {
     gain: Smoother,
 }
 
+#[inline]
+fn sanitize_ar(mut s: ArSettings, rate_f: f32) -> ArSettings {
+    use kontra_dsp_core::finite_clamp as fc;
+    let hi = (0.48 * rate_f).max(10.0);
+    s.hz = fc(s.hz, 10.0, hi, 1000.0);
+    s.resonance = fc(s.resonance, 0.0, 1.0, 0.0);
+    s.pole_morph = fc(s.pole_morph, 0.0, 1.0, 0.0);
+    s.drive = fc(s.drive, 0.05, 64.0, 1.0);
+    s.gain = fc(s.gain, 0.0, 16.0, 1.0);
+    s.curve = [
+        fc(s.curve[0], 0.01, 10.0, DEFAULT_CURVE[0]),
+        fc(s.curve[1], 0.01, 10.0, DEFAULT_CURVE[1]),
+    ];
+    s
+}
+
 impl ArFilter {
     /// Creates a new [`ArFilter`] tuned to `settings` at `rate` Hz.
     #[must_use]
     pub fn new(settings: ArSettings, rate: u32) -> Self {
         let rate_f = rate.max(1) as f32;
-        let hz = settings.hz.clamp(10.0, 0.48 * rate_f);
-        let res = settings.resonance.clamp(0.0, 1.0);
-        let morph = settings.pole_morph.clamp(0.0, 1.0);
-        let drive = settings.drive.max(0.05);
-        let gain = settings.gain;
-
+        let s = sanitize_ar(settings, rate_f);
         let mut f = Self {
-            settings: ArSettings {
-                hz,
-                resonance: res,
-                pole_morph: morph,
-                drive,
-                ..settings
-            },
+            settings: s,
             rate: rate_f,
-            stage1_lp: SallenKey::new(1.0, settings.curve),
-            stage2_lp: SallenKey::new(1.0, settings.curve),
+            stage1_lp: SallenKey::new(1.0, s.curve),
+            stage2_lp: SallenKey::new(1.0, s.curve),
             hp2_state: [[[0.0; 2]; 2]; 2],
             bp2_state: [[0.0; 2]; 2],
-            hz: Smoother::new(hz, SMOOTH_TAU_S, rate_f),
-            res: Smoother::new(res, SMOOTH_TAU_S, rate_f),
-            morph: Smoother::new(morph, SMOOTH_TAU_S, rate_f),
-            drive: Smoother::new(drive, SMOOTH_TAU_S, rate_f),
-            gain: Smoother::new(gain, SMOOTH_TAU_S, rate_f),
+            hz: Smoother::new(s.hz, SMOOTH_TAU_S, rate_f),
+            res: Smoother::new(s.resonance, SMOOTH_TAU_S, rate_f),
+            morph: Smoother::new(s.pole_morph, SMOOTH_TAU_S, rate_f),
+            drive: Smoother::new(s.drive, SMOOTH_TAU_S, rate_f),
+            gain: Smoother::new(s.gain, SMOOTH_TAU_S, rate_f),
         };
-        f.tune_stages(hz, res);
+        f.tune_stages(s.hz, s.resonance);
         f
     }
 
     fn tune_stages(&mut self, hz: f32, res: f32) {
-        let hz64 = f64::from(hz);
-        let rate64 = f64::from(self.rate);
-        let q = f64::from(res);
+        let (hz64, rate64, q) = (f64::from(hz), f64::from(self.rate), f64::from(res));
         self.stage1_lp.tune(hz64, rate64, q);
         self.stage2_lp.tune(hz64, rate64, q * 0.85);
     }
@@ -169,23 +168,35 @@ impl ArFilter {
         let rate_f = rate.max(1) as f32;
         if (rate_f - self.rate).abs() > 0.5 {
             self.rate = rate_f;
-            self.hz.set_tau(SMOOTH_TAU_S, rate_f);
-            self.res.set_tau(SMOOTH_TAU_S, rate_f);
-            self.morph.set_tau(SMOOTH_TAU_S, rate_f);
-            self.drive.set_tau(SMOOTH_TAU_S, rate_f);
-            self.gain.set_tau(SMOOTH_TAU_S, rate_f);
+            for sm in [
+                &mut self.hz,
+                &mut self.res,
+                &mut self.morph,
+                &mut self.drive,
+                &mut self.gain,
+            ] {
+                sm.set_tau(SMOOTH_TAU_S, rate_f);
+            }
         }
-        if settings.curve != self.settings.curve {
-            self.stage1_lp = SallenKey::new(1.0, settings.curve);
-            self.stage2_lp = SallenKey::new(1.0, settings.curve);
+        let s = sanitize_ar(settings, self.rate);
+        if s.curve != self.settings.curve {
+            self.stage1_lp.set_params(1.0, s.curve);
+            self.stage2_lp.set_params(1.0, s.curve);
         }
-        self.settings = ArSettings {
-            hz: settings.hz.clamp(10.0, 0.48 * self.rate),
-            resonance: settings.resonance.clamp(0.0, 1.0),
-            pole_morph: settings.pole_morph.clamp(0.0, 1.0),
-            drive: settings.drive.max(0.05),
-            ..settings
-        };
+        self.settings = s;
+    }
+
+    /// Updates the feedback curve `[a, b]` in place without clearing filter state.
+    pub fn set_curve(&mut self, curve: [f32; 2]) {
+        let curve = [
+            finite_clamp(curve[0], 0.01, 10.0, DEFAULT_CURVE[0]),
+            finite_clamp(curve[1], 0.01, 10.0, DEFAULT_CURVE[1]),
+        ];
+        if curve != self.settings.curve {
+            self.settings.curve = curve;
+            self.stage1_lp.set_params(1.0, curve);
+            self.stage2_lp.set_params(1.0, curve);
+        }
     }
 
     /// Sets cutoff frequency in Hz.
@@ -197,12 +208,12 @@ impl ArFilter {
 
     /// Sets resonance (`0.0..=1.0`).
     pub fn set_resonance(&mut self, resonance: f32) {
-        self.settings.resonance = resonance.clamp(0.0, 1.0);
+        self.settings.resonance = finite_clamp(resonance, 0.0, 1.0, 0.0);
     }
 
     /// Sets the 2-pole (`0.0`) to 4-pole (`1.0`) morph amount.
     pub fn set_pole_morph(&mut self, pole_morph: f32) {
-        self.settings.pole_morph = pole_morph.clamp(0.0, 1.0);
+        self.settings.pole_morph = finite_clamp(pole_morph, 0.0, 1.0, 0.0);
     }
 
     /// Sets the pass mode (`Low`, `Band`, `High`).

@@ -174,15 +174,16 @@ impl Superfast100 {
     }
 
     fn retune_gains(&mut self) {
-        let g = self.s.gain.clamp(0.0, 1.0);
+        use kontra_dsp_core::finite_clamp;
+        let g = finite_clamp(self.s.gain, 0.0, 1.0, 0.55);
         let ch_scale = match self.s.channel {
             SuperfastChannel::Normal => 1.1 * (1.0 + 4.0 * g * g),
             SuperfastChannel::Crunch => 2.4 * (1.0 + 8.0 * g * g),
             SuperfastChannel::Overdrive => 4.2 * (1.0 + 18.0 * g * g),
         };
         self.gain_target = ch_scale;
-        self.master_target =
-            self.s.master.clamp(0.0, 2.0) * db_to_gain_f32(self.s.output_db.clamp(-40.0, 24.0));
+        self.master_target = finite_clamp(self.s.master, 0.0, 2.0, 0.85)
+            * db_to_gain_f32(finite_clamp(self.s.output_db, -40.0, 24.0, 0.0));
     }
 
     fn retune(&mut self, s: Superfast100Settings) {

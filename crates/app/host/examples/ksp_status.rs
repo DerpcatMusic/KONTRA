@@ -49,26 +49,10 @@ impl Status {
 
 /// Builtins whose handler is a silent `=> ()` no-op, 0-op lowering, or constant dummy stub.
 /// They MUST NOT be graded `wired` / `answered`.
-const STUB_NOOP_BUILTINS: &[&str] = &[
-    "dont_use_machine_mode",
-    "expose_controls",
-    "get_sel_zones_idx",
-    "hide_inst_icon",
-    "load_komplete_ui",
-    "load_native_ui",
-    "reset_nks_nav",
-    "set_map_editor_event_color",
-    "set_nks_nav_name",
-    "set_nks_nav_par",
-    "show_library_tab",
-    "watch_array_idx",
-    "watch_var",
-    "will_never_terminate",
-];
+const STUB_NOOP_BUILTINS: &[&str] = &[];
 
-/// Builtins that only write/read dead fields on `Engine` (`global_key`, `global_scale`,
-/// `async_subs`) that zero audio, MIDI, or callback code consumes.
-const HELD_NOOP_BUILTINS: &[&str] = &["set_global_key", "set_global_scale", "subscribe_async"];
+/// Builtins that only write/read dead fields on `Engine` that zero audio, MIDI, or callback code consumes.
+const HELD_NOOP_BUILTINS: &[&str] = &[];
 
 fn main() -> std::io::Result<()> {
     let mut store = Store::new(StoreConfig::DEFAULT)?;

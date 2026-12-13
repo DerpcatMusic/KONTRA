@@ -121,7 +121,7 @@ pub fn dstortion_mono(
     mono: bool,
 ) -> ir::EffectKind {
     let [volume, tone, drive, bass, mid, treble] =
-        [volume, tone, drive, bass, mid, treble].map(|x| x.clamp(0.0, 1.0));
+        [volume, tone, drive, bass, mid, treble].map(crate::module::unit);
     // 1. The shelf: 2·((1 + k)·x − k·(x − hp(x))) = 2·(x + k·hp(x)).
     let k = index_hz(1_170.102_7) - 1.0;
     let c = (index_hz(400.0 * mid + 1_581.881_6) * (k + 2.0) * 0.5 * W / RATE)

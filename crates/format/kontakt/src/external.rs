@@ -249,8 +249,14 @@ pub(crate) fn external(
                         _ => None,
                     })
                 }
-                (Some(source), param @ ("frequency" | "intensity"), Some(at))
-                    if !matches!(source, ir::Source::HeldTime { .. }) =>
+                (Some(source), param, Some(at))
+                    if !matches!(source, ir::Source::HeldTime { .. })
+                        && (matches!(
+                            param,
+                            "frequency" | "intensity" | "pulseWidth" | "legacyAddIntensity"
+                        ) || crate::modulation::dbd_stage(param).is_some()
+                            || crate::modulation::flex_stage_addr(param, 0).is_some()
+                            || crate::modulation::step_mod_step(param).is_some()) =>
                 {
                     let result = modulator_route(source, param, at, t, timed_slots);
                     kontra_law::record(|| kontra_law::Application {
@@ -414,6 +420,17 @@ pub(crate) fn modulator_route(
         ("frequency", ir::Source::Lfo(lfo)) => {
             Some(laws::lfo_rate(source, lfo, t.signed_intensity()).smooth(tau_ms))
         }
+        ("pulseWidth", ir::Source::Lfo(lfo)) => Some(
+            ir::ModRoute::new(
+                source,
+                ir::ParamAddr::LfoParam {
+                    lfo,
+                    param: ir::LfoParam::PulseWidth,
+                },
+                t.signed_intensity(),
+            )
+            .smooth(tau_ms),
+        ),
         ("startPhase", ir::Source::Lfo(lfo)) if !matches!(source, ir::Source::HeldTime { .. }) => {
             Some(
                 ir::ModRoute::new(
@@ -435,6 +452,64 @@ pub(crate) fn modulator_route(
             )
             .smooth(tau_ms),
         ),
+        ("legacyAddIntensity", of) => Some(
+            ir::ModRoute::new(
+                source,
+                ir::ParamAddr::LegacyAddIntensity { of },
+                t.signed_intensity(),
+            )
+            .smooth(tau_ms),
+        ),
+        (param, ir::Source::Envelope(env)) if crate::modulation::dbd_stage(param).is_some() => {
+            let stage = crate::modulation::dbd_stage(param)?;
+            let law = if stage == ir::EnvStage::Break {
+                ir::RouteLaw::Linear
+            } else {
+                ir::RouteLaw::Time(laws::time_scale(source, false))
+            };
+            Some(
+                ir::ModRoute::new(
+                    source,
+                    ir::ParamAddr::EnvelopeStage {
+                        envelope: Some(env),
+                        stage,
+                    },
+                    t.signed_intensity(),
+                )
+                .law(law)
+                .smooth(tau_ms),
+            )
+        }
+        (param, ir::Source::Envelope(env))
+            if crate::modulation::flex_stage_addr(param, env).is_some() =>
+        {
+            let addr = crate::modulation::flex_stage_addr(param, env)?;
+            let law = if matches!(addr, ir::ParamAddr::FlexStageTime { .. }) {
+                ir::RouteLaw::Time(laws::time_scale(source, false))
+            } else {
+                ir::RouteLaw::Linear
+            };
+            Some(
+                ir::ModRoute::new(source, addr, t.signed_intensity())
+                    .law(law)
+                    .smooth(tau_ms),
+            )
+        }
+        (param, of) if crate::modulation::step_mod_step(param).is_some() => {
+            let step = crate::modulation::step_mod_step(param)?;
+            let shaper = match of {
+                ir::Source::Shaped(s) => Some(s),
+                _ => None,
+            };
+            Some(
+                ir::ModRoute::new(
+                    source,
+                    ir::ParamAddr::StepModStepAmp { shaper, step },
+                    t.signed_intensity(),
+                )
+                .smooth(tau_ms),
+            )
+        }
         _ => None,
     }
 }

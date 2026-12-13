@@ -58,6 +58,7 @@ pub(super) fn picture(art: Option<Arc<kontra_ui_pictures::Image>>, height: f64, 
         return stack![
             image(img.morf())
                 .fit(Fit::Cover)
+                .filter(ImageFilter::Linear)
                 .w(Len::Pct(100.))
                 .h(height)
         ]
@@ -69,13 +70,10 @@ pub(super) fn picture(art: Option<Arc<kontra_ui_pictures::Image>>, height: f64, 
 
 pub(super) struct CardState {
     pub(super) chosen: bool,
-    pub(super) hovered: bool,
     pub(super) height: f64,
-    pub(super) pop: f64,
-    pub(super) dim: f64,
 }
 
-/// A library tile with cover, scrim, name/count, optional badges, and elevation shadow.
+/// A library tile with cover, scrim, name/count, and optional badges.
 pub(super) fn card(
     id: &str,
     (name, count): (&str, &str),
@@ -85,13 +83,7 @@ pub(super) fn card(
     state: CardState,
     query: &str,
 ) -> El {
-    let CardState {
-        chosen,
-        hovered,
-        height,
-        pop,
-        dim,
-    } = state;
+    let CardState { chosen, height } = state;
     let small = height < f64::from(CONTROL) * 3.;
     let (size, pad) = if small {
         (TEXT, TIGHT * 1.5)
@@ -160,16 +152,9 @@ pub(super) fn card(
         }
     };
 
-    let mut layers = vec![picture(image, height, name), scrim(0.84), label];
-    if dim > 0.005 {
-        layers.push(
-            block(Len::Pct(100.), Len::Pct(100.))
-                .fill(fade_color(palette(LookSet::Kontra).scrim, dim as f32)),
-        );
-    }
+    let layers = vec![picture(image, height, name), scrim(0.84), label];
     let content = stack(layers).w(Len::Pct(100.)).h(Len::Pct(100.)).clip();
-    let lift_t = (pop / POP_SELECTED).clamp(0., 1.);
-    let mut card_box = stack![content]
+    stack![content]
         .w(Len::Pct(100.))
         .h(height)
         .cursor(Cursor::Pointer)
@@ -177,28 +162,36 @@ pub(super) fn card(
         .focusable()
         .a11y(a11y_button(a11y_name))
         .id(id.to_owned())
-        .shrink(0);
+        .shrink(0)
+}
 
-    if lift_t > 0.01 {
-        let rim = if chosen {
-            0.22
-        } else if hovered {
-            0.16
-        } else {
-            0.08
-        };
-        card_box = card_box
-            // MORF2-GAP: one shadow per element; the closer of v2's two layers.
-            .shadow(
-                0.,
-                (2. * lift_t) as f32,
-                (4. * lift_t) as f32,
-                (0.5 * lift_t) as f32,
-                fade_color(palette(LookSet::Kontra).scrim, (0.62 * lift_t) as f32),
-            )
-            .stroke(fade(Role::Ink, (rim * lift_t) as f32), HAIR);
-    }
-    card_box
+#[derive(Default)]
+struct TidyPresetCache {
+    key: u64,
+    shown: Arc<Vec<tidy::Shown>>,
+}
+
+type SubfolderCounts = Arc<Vec<(String, usize)>>;
+
+#[derive(Default)]
+struct PresetFilterCache {
+    key: u64,
+    subfolders: SubfolderCounts,
+    hits: Arc<Vec<usize>>,
+}
+
+fn tidy_cache_key(lib: usize, name: &str, presets: &[String]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (
+        lib,
+        name,
+        presets.len(),
+        presets.as_ptr() as usize,
+        presets.first().map(String::as_str),
+        presets.last().map(String::as_str),
+    )
+        .hash(&mut h);
+    h.finish()
 }
 
 pub(super) fn recent(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
@@ -310,7 +303,15 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         }
         own => own.to_owned(),
     };
-    let shown = tidy::presets(&l.name, &l.presets);
+    let tidy_key = tidy_cache_key(lib, &l.name, &l.presets);
+    let shown: Arc<Vec<tidy::Shown>> = {
+        let cache = ui.local::<TidyPresetCache>("preset-tidy-cache");
+        if cache.key != tidy_key {
+            cache.key = tidy_key;
+            cache.shown = Arc::new(tidy::presets(&l.name, &l.presets));
+        }
+        Arc::clone(&cache.shown)
+    };
     let loaded: Vec<&str> = app.parts.iter().map(|p| p.name.as_str()).collect();
 
     if v.reveal
@@ -318,32 +319,57 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     {
         v.folder.clone_from(&s.crumbs);
     }
-    if !shown.iter().any(|s| s.crumbs.starts_with(&v.folder)) {
+    if !v.folder.is_empty() && !shown.iter().any(|s| s.crumbs.starts_with(&v.folder)) {
         v.folder.clear();
     }
     let depth = v.folder.len();
-    let mut subfolders: Vec<(&str, usize)> = Vec::new();
-    let mut hits: Vec<(usize, &tidy::Shown)> = Vec::new();
-    for (n, s) in shown.iter().enumerate() {
-        if !query.is_empty() {
-            let mut texts: Vec<&str> = s.crumbs.iter().map(String::as_str).collect();
-            texts.push(&s.name);
-            if found(&texts, &query) {
-                hits.push((n, s));
+    let filter_key = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (tidy_key, &v.folder, query.as_str()).hash(&mut h);
+        h.finish()
+    };
+    let (subfolders, hits): (SubfolderCounts, Arc<Vec<usize>>) = {
+        let cache = ui.local::<PresetFilterCache>("preset-filter-cache");
+        if cache.key != filter_key {
+            let mut sub_index: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            let mut subfolders: Vec<(String, usize)> = Vec::new();
+            let mut hits: Vec<usize> = Vec::new();
+            let mut scratch: Vec<&str> = Vec::new();
+            for (n, s) in shown.iter().enumerate() {
+                if !query.is_empty() {
+                    scratch.clear();
+                    scratch.extend(s.crumbs.iter().map(String::as_str));
+                    scratch.push(&s.name);
+                    if found(&scratch, &query) {
+                        hits.push(n);
+                    }
+                    continue;
+                }
+                if !s.crumbs.starts_with(&v.folder) {
+                    continue;
+                }
+                match s.crumbs.get(depth) {
+                    Some(sub) => {
+                        if let Some(&idx) = sub_index.get(sub.as_str()) {
+                            if let Some(entry) = subfolders.get_mut(idx) {
+                                entry.1 += 1;
+                            }
+                        } else {
+                            let idx = subfolders.len();
+                            sub_index.insert(sub.as_str(), idx);
+                            subfolders.push((sub.clone(), 1));
+                        }
+                    }
+                    None => hits.push(n),
+                }
             }
-            continue;
+            cache.key = filter_key;
+            cache.subfolders = Arc::new(subfolders);
+            cache.hits = Arc::new(hits);
         }
-        if !s.crumbs.starts_with(&v.folder) {
-            continue;
-        }
-        match s.crumbs.get(depth) {
-            Some(sub) => match subfolders.iter_mut().find(|f| f.0 == sub) {
-                Some(f) => f.1 += 1,
-                None => subfolders.push((sub, 1)),
-            },
-            None => hits.push((n, s)),
-        }
-    }
+        (Arc::clone(&cache.subfolders), Arc::clone(&cache.hits))
+    };
 
     let matched = hits.len();
     let has_back = depth > 0 && query.is_empty();
@@ -353,10 +379,11 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let total_h =
         (usize::from(has_back) + subfolders.len()) as f64 * folder_h + hits.len() as f64 * preset_h;
 
-    let scroll_y = f64::from(ui.scroll_y("preset-list")).max(0.0);
     let view_h = ui
         .rect("preset-list")
         .map_or(480.0, |r| f64::from(r.h).max(preset_h * 6.0));
+    let max_scroll_y = (total_h - view_h).max(0.0);
+    let scroll_y = f64::from(ui.scroll_y("preset-list")).clamp(0.0, max_scroll_y);
     let overscan = preset_h * 3.0;
     let vis_top = (scroll_y - overscan).max(0.0);
     let vis_bot = scroll_y + view_h + overscan;
@@ -383,17 +410,17 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         y += folder_h;
         item_idx += 1;
     }
-    for &(name, count) in &subfolders {
+    for (name, count) in subfolders.iter() {
         if y + folder_h >= vis_top && y <= vis_bot {
             first_vis_y.get_or_insert(y);
             last_vis_end_y = y + folder_h;
             let mut path = v.folder.clone();
-            path.push(name.to_owned());
+            path.push(name.clone());
             let id = format!("folder-{}", path.join("/"));
             if activated(ui, id.as_str()) {
                 open = Some(path.clone());
             }
-            rows.push(folder_row(&id, name, &path, count));
+            rows.push(folder_row(&id, name, &path, *count));
             visible_order.push((item_idx, id, None, y, folder_h));
         }
         y += folder_h;
@@ -401,7 +428,10 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     }
     let presets_start_y = y;
     let mut starred = None;
-    for &(n, s) in &hits {
+    for &n in hits.iter() {
+        let Some(s) = shown.get(n) else {
+            continue;
+        };
         if y + preset_h >= vis_top && y <= vis_bot {
             first_vis_y.get_or_insert(y);
             last_vis_end_y = y + preset_h;
@@ -516,8 +546,8 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         } else if k < sub_end {
             let sub_i = k - back_count;
             let mut path = v.folder.clone();
-            if let Some(&(name, _)) = subfolders.get(sub_i) {
-                path.push(name.to_owned());
+            if let Some((name, _)) = subfolders.get(sub_i) {
+                path.push(name.clone());
             }
             (
                 format!("folder-{}", path.join("/")),
@@ -527,7 +557,7 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             )
         } else {
             let hit_i = k - sub_end;
-            let n = hits.get(hit_i).map(|&(n, _)| n).unwrap_or(0);
+            let n = hits.get(hit_i).copied().unwrap_or(0);
             (
                 format!("preset-{n}"),
                 Some(n),
@@ -547,7 +577,7 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     }
     if v.reveal && ui.rect("browser-column").is_some() {
         let want = v.picked.filter(|p| p.0 == lib).map(|p| p.1);
-        if let Some(hit_i) = want.and_then(|w| hits.iter().position(|&(n, _)| n == w)) {
+        if let Some(hit_i) = want.and_then(|w| hits.iter().position(|&n| n == w)) {
             let top = presets_start_y + hit_i as f64 * preset_h;
             ui.set_scroll_y("preset-list", (top - preset_h * 3.).max(0.) as f32);
         }
@@ -654,7 +684,12 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             }
             col(empty).gap(SPACE).align(Align::Start).pad(SPACE * 2.)
         }
-        (false, _) => col(rows).scroll().id("preset-list").min_h(0).grow(1),
+        (false, _) => col(rows)
+            .scroll()
+            .scroll_key(filter_key)
+            .id("preset-list")
+            .min_h(0)
+            .grow(1),
     };
     col![header, search_el, list]
 }

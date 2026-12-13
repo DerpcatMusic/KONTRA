@@ -15,8 +15,8 @@ use kontra_stream::{
     StreamClient,
 };
 use kontra_voice::{
-    Ahdsr, GranularSpec, Loop, OSC_PERIOD, OscWave, Oscillator, PERIOD, Read, Region, Shape,
-    Shaper, Side, Warp,
+    Ahdsr, GranularSpec, Loop, OSC_PERIOD, Oscillator, PERIOD, Read, Region, Shape, Shaper, Side,
+    Warp,
 };
 
 use kontra_engine::{
@@ -74,10 +74,12 @@ pub fn prepare(
     let mut diagnostics = ir::validate(instrument);
     let loaded = load_samples(instrument, store, open, &mut diagnostics);
     keep_heads(instrument, &loaded);
-    let has_osc = instrument
-        .groups
-        .iter()
-        .any(|g| !g.purged && matches!(g.generator, Some(ir::Generator::Oscillator { .. })));
+    let has_osc = instrument.groups.iter().any(|g| {
+        !g.purged
+            && g.generator
+                .as_ref()
+                .is_some_and(ir::Generator::is_synth_without_sample)
+    });
     let osc_sentinel: Option<Arc<Sample>> = has_osc.then(|| load_osc_sentinel(store)).flatten();
     let shared: Arc<[Arc<ir::Sample>]> = instrument
         .samples
@@ -143,7 +145,32 @@ pub fn prepare(
                 }
                 continue;
             }
-            let sample_idx = granular_info.map_or(z.sample, |(s, _)| s);
+            if let Some((None, _)) = granular_info {
+                let name = if group.name.is_empty() {
+                    "<texture>"
+                } else {
+                    group.name.as_str()
+                };
+                zone_table.push_saved(saved_zone_desc(
+                    z,
+                    group_id,
+                    rate,
+                    z.tune as f32,
+                    None,
+                    Some(name),
+                ));
+                if !group.purged
+                    && let Some(sentinel) = &osc_sentinel
+                {
+                    let mut out = osc_zone((group, group_id, &rules), z, sentinel, 0.0);
+                    out.root = z.root;
+                    out.sample_rate = rate;
+                    out.member = member;
+                    zones.push(out);
+                }
+                continue;
+            }
+            let sample_idx = granular_info.and_then(|(s, _)| s).unwrap_or(z.sample);
             let Some(source) = instrument.samples.get(sample_idx) else {
                 continue;
             };
@@ -232,6 +259,12 @@ pub fn prepare(
                 glide: g.glide,
                 mod_sync,
                 keytrack: g.keytrack,
+                midi_channel: g.midi_channel(),
+                phase_invert: g.phase_invert(),
+                swap_lr: g.swap_lr(),
+                direct_out: g.direct_out(),
+                env_tempo_sync_mask: g.envelope_tempo_sync_mask(),
+                lfo_oneshot_mask: g.lfo_oneshot_mask(),
                 zones,
             }
         })
@@ -246,7 +279,7 @@ pub fn prepare(
                 pan: b.pan,
                 inserts: Vec::new(),
                 sends: b.sends.clone(),
-                to_main: b.to_main,
+                to_main: b.to_main && b.output != ir::Bus::BYPASS_INSERTS,
                 output: b.output,
                 muted: b.muted,
                 solo: b.solo,
@@ -280,6 +313,13 @@ pub fn prepare(
     relays.dedup();
     plan.relays = relays;
     plan.output = instrument.output;
+    plan.sustain_pedal = match instrument.sustain_mode() {
+        ir::SustainMode::Standard => kontra_engine::SustainPedal::Holds,
+        ir::SustainMode::NoRetrigger => kontra_engine::SustainPedal::SustainNoRetrigger,
+        ir::SustainMode::Hold => kontra_engine::SustainPedal::Hold,
+        ir::SustainMode::CcOnly => kontra_engine::SustainPedal::CcOnly,
+    };
+    plan.accept_all_notes_off = instrument.accept_all_notes_off();
     plan.route_pitch = instrument.route_pitch;
     plan.steal_whole_groups = instrument.steal_whole_groups;
     plan.recalled = instrument.recalled;
@@ -421,24 +461,39 @@ pub fn wake(
         0
     } else {
         let granular_info = granular_of(source);
-        let loaded = load_samples(&instrument, store, open, &mut diagnostics);
-        let client = store.client();
-        for (member, z) in source.zones.iter().enumerate() {
-            let sample_idx = granular_info.map_or(z.sample, |(s, _)| s);
-            let (Some(from), Some(Some(sample))) =
-                (instrument.samples.get(sample_idx), loaded.get(sample_idx))
-            else {
-                continue;
-            };
-            let mut z_eff = z.clone();
-            if granular_info.is_some() && z_eff.end == 0 {
-                z_eff.end = from.frames;
+        if let Some((None, spec)) = granular_info {
+            let sentinel = load_osc_sentinel(store)?;
+            if let Some(g) = out.groups.get_mut(group as usize) {
+                g.granular = Some(spec);
             }
-            let mut built = zone((source, group, &rules), &z_eff, from, sample, &client);
-            built.member = u16::try_from(member).unwrap_or(u16::MAX);
-            out.zones.push(built);
+            for (member, z) in source.zones.iter().enumerate() {
+                let mut built = osc_zone((source, group, &rules), z, &sentinel, 0.0);
+                built.root = z.root;
+                built.sample_rate = 48_000;
+                built.member = u16::try_from(member).unwrap_or(u16::MAX);
+                out.zones.push(built);
+            }
+            0
+        } else {
+            let loaded = load_samples(&instrument, store, open, &mut diagnostics);
+            let client = store.client();
+            for (member, z) in source.zones.iter().enumerate() {
+                let sample_idx = granular_info.and_then(|(s, _)| s).unwrap_or(z.sample);
+                let (Some(from), Some(Some(sample))) =
+                    (instrument.samples.get(sample_idx), loaded.get(sample_idx))
+                else {
+                    continue;
+                };
+                let mut z_eff = z.clone();
+                if granular_info.is_some() && z_eff.end == 0 {
+                    z_eff.end = from.frames;
+                }
+                let mut built = zone((source, group, &rules), &z_eff, from, sample, &client);
+                built.member = u16::try_from(member).unwrap_or(u16::MAX);
+                out.zones.push(built);
+            }
+            loaded.iter().flatten().count()
         }
-        loaded.iter().flatten().count()
     };
     out.dormant = Arc::new(
         plan.dormant
@@ -491,6 +546,7 @@ pub fn user_zones(
             end: f.end,
             start_mod: 0,
             loops: Vec::new(),
+            one_shot: false,
             reverse: false,
             mix: Vec::new(),
             slot: 0,
@@ -629,12 +685,18 @@ fn load_samples(
     diagnostics: &mut Vec<ir::Diagnostic>,
 ) -> Vec<Option<Arc<Sample>>> {
     let mut used: HashMap<usize, Vec<(&ir::Zone, Option<ir::Stream>)>> = HashMap::new();
-    for group in instrument
-        .groups
-        .iter()
-        .filter(|g| !g.purged && !matches!(g.generator, Some(ir::Generator::Oscillator { .. })))
-    {
-        if let Some(ir::Generator::Granular { sample, .. }) = group.generator {
+    for group in instrument.groups.iter().filter(|g| {
+        !g.purged
+            && !g
+                .generator
+                .as_ref()
+                .is_some_and(ir::Generator::is_synth_without_sample)
+    }) {
+        if let Some(sample) = group
+            .generator
+            .as_ref()
+            .and_then(ir::Generator::sample_index)
+        {
             group
                 .zones
                 .iter()
@@ -953,61 +1015,21 @@ fn oscillator_of(
     group: &ir::Group,
     diagnostics: &mut Vec<ir::Diagnostic>,
 ) -> Option<(Oscillator, f64)> {
-    let ir::Generator::Oscillator {
-        wave,
-        tune_semitones,
-        phase,
-    } = group.generator.as_ref()?
-    else {
-        return None;
-    };
-    let osc_wave = match *wave {
-        ir::Wave::Sine => OscWave::Sine,
-        ir::Wave::Saw => OscWave::Saw,
-        ir::Wave::Ramp => OscWave::Ramp,
-        ir::Wave::Square { width } => OscWave::Square { width },
-        ir::Wave::Triangle => OscWave::Triangle,
-        ir::Wave::Random => OscWave::Noise,
-        ir::Wave::Multi { .. } | ir::Wave::Chaos { .. } => {
-            diagnostics.push(ir::Diagnostic {
-                impact: ir::Impact::Audible,
-                feature: "generator.oscillator.wave".into(),
-                detail: format!("unsupported oscillator waveform {:?}; using sine", wave),
-            });
-            OscWave::Sine
-        }
-    };
-    let tune = if tune_semitones.is_finite() {
-        f64::from(*tune_semitones)
-    } else {
-        0.0
-    };
-    Some((Oscillator::new(osc_wave, *phase), tune))
+    let g_spec = group.generator.as_ref()?;
+    if let ir::Generator::Oscillator { wave, .. } = g_spec
+        && matches!(wave, ir::Wave::Multi { .. } | ir::Wave::Chaos { .. })
+    {
+        diagnostics.push(ir::Diagnostic {
+            impact: ir::Impact::Audible,
+            feature: "generator.oscillator.wave".into(),
+            detail: format!("unsupported oscillator waveform {:?}; using sine", wave),
+        });
+    }
+    Group::voice_from_ir(g_spec).0
 }
 
-fn granular_of(group: &ir::Group) -> Option<(usize, GranularSpec)> {
-    let ir::Generator::Granular {
-        sample,
-        grain_ms,
-        density,
-        position,
-        pitch_semitones,
-        spread,
-    } = *group.generator.as_ref()?
-    else {
-        return None;
-    };
-    Some((
-        sample,
-        GranularSpec {
-            grain_ms,
-            density,
-            position,
-            pitch_semitones,
-            spread,
-            ..GranularSpec::default()
-        },
-    ))
+fn granular_of(group: &ir::Group) -> Option<(Option<usize>, GranularSpec)> {
+    Group::voice_from_ir(group.generator.as_ref()?).1
 }
 
 fn load_osc_sentinel(store: &mut Store) -> Option<Arc<Sample>> {
@@ -1074,6 +1096,7 @@ fn build_zone(
         }));
     out.group = group_id;
     rules.apply(&mut out);
+    out.one_shot |= z.one_shot;
     out.tune = z.tune + tune_offset;
     out.gain = gain(z.volume_db);
     out.pan = z.pan;
@@ -1166,7 +1189,7 @@ fn rules(group: &ir::Group, switches: &[RangeInclusive<u8>]) -> ZoneRules {
     slots.dedup();
     let trigger =
         map_enum!(group.trigger, ir::Trigger => Trigger { Attack, Release, First, Legato });
-    let start = group
+    let mut start: Vec<_> = group
         .start
         .iter()
         .filter_map(|(join, rule)| {
@@ -1207,6 +1230,9 @@ fn rules(group: &ir::Group, switches: &[RangeInclusive<u8>]) -> ZoneRules {
             Some((*join, atom))
         })
         .collect();
+    if group.sequencer_only() {
+        start.push((ir::Join::And, Atom::SequencerOnly));
+    }
     ZoneRules {
         start,
         slots,
@@ -1323,6 +1349,7 @@ mod tests {
             end: 1_000_000,
             start_mod,
             loops: Default::default(),
+            one_shot: false,
             reverse: false,
             slot: 0,
             envelopes: Vec::new(),

@@ -14,9 +14,8 @@ use crate::{Effect, EffectKind};
 /// by a format crate.
 ///
 /// ID bands:
-/// - `0..64`: Kontakt effect modules
-/// - `64..128`: UVI effect modules
-/// - `128..192`: reserved for future formats
+/// - `0..128`: Kontakt effect modules
+/// - `128..192`: UVI effect modules
 /// - `192..256`: tests and synthetic fixtures
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ModelId(pub u16);
@@ -24,10 +23,10 @@ pub struct ModelId(pub u16);
 impl ModelId {
     /// Total number of slots in the wait-free model table.
     pub const MAX_MODELS: usize = 256;
-    /// Base ID for Kontakt effect modules (`0..64`).
+    /// Base ID for Kontakt effect modules (`0..128`).
     pub const KONTAKT_BASE: u16 = 0;
-    /// Base ID for UVI effect modules (`64..128`).
-    pub const UVI_BASE: u16 = 64;
+    /// Base ID for UVI effect modules (`128..192`).
+    pub const UVI_BASE: u16 = 128;
     /// Base ID for test/synthetic models (`192..256`).
     pub const TEST_BASE: u16 = 192;
 }

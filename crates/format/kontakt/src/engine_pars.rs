@@ -40,21 +40,8 @@ pub fn engine_pars() -> Vec<ir::ScriptPar> {
     let knobs = script_knobs()
         .into_iter()
         .map(|(name, target, law)| (name, ir::Drives::Knob(target, law)));
-    let group = CRITERIA
-        .iter()
-        .map(|&name| (name, ir::HeldSet::Drop))
-        .chain(GROUP_HELD.iter().copied())
-        .chain(crate::source_pars::SOURCE.iter().copied())
-        .map(|(name, set)| {
-            let key = ir::held_key(name);
-            (
-                name,
-                ir::Drives::Engine(ir::EnginePar::GroupHeld { key, set }),
-            )
-        });
     let mut pars: Vec<_> = fixed
         .chain(knobs)
-        .chain(group)
         .map(|(name, drives)| ir::ScriptPar {
             name,
             drives,
@@ -66,11 +53,6 @@ pub fn engine_pars() -> Vec<ir::ScriptPar> {
         texts
             .into_iter()
             .filter(|(n, _)| held(n))
-            .chain(
-                UNPLAYED_HELD
-                    .iter()
-                    .map(|(name, law, form)| (*name, make_readout(law.clone(), *form))),
-            )
             .map(|(name, r)| ir::ScriptPar {
                 name,
                 drives: ir::Drives::Engine(ir::EnginePar::Opaque(ir::held_key(name))),
@@ -196,17 +178,12 @@ pub(crate) const CRITERIA: [&str; 11] = ep_list![
     START_CRITERIA_SEQ_ONLY,
 ];
 
-/// Other held group/engine special controls, and what a set keeps.
-const GROUP_HELD: [(&str, ir::HeldSet); 3] = [
-    ("$ENGINE_PAR_VOICE_GROUP", ir::HeldSet::Keep),
-    ("$ENGINE_PAR_POST_FX_SLOT", ir::HeldSet::Drop),
-    ("$ENGINE_PAR_MIDI_CHANNEL", ir::HeldSet::Keep),
-];
-
 /// The names with an engine parameter of their own.
 const FIXED: &[(&str, ir::EnginePar)] = {
     use ir::EnginePar as P;
     use ir::ReverbPar as R;
+    use ir::SourcePar as SP;
+    use ir::StartCriteriaPar as SC;
     use ir::ZonePar as Z;
     macro_rules! fixed {
         (
@@ -225,6 +202,7 @@ const FIXED: &[(&str, ir::EnginePar)] = {
             DECAY => P::Decay,                      SUSTAIN => P::Sustain,
             RELEASE => P::Release,                  ATK_CURVE => P::AttackCurve,
             MOD_TARGET_INTENSITY => P::RouteIntensity,
+            EXTMOD_INTENSITY => P::RouteIntensity,
             MOD_TARGET_MP_INTENSITY => P::RouteDepth,
             INTMOD_INTENSITY => P::RouteDepth,      INTMOD_BYPASS => P::ModBypass,
             LFO_DELAY => P::LfoFade,                LFO_DELAY_UNIT => P::LfoDelayUnit,
@@ -244,7 +222,41 @@ const FIXED: &[(&str, ir::EnginePar)] = {
             STEPSEQ_STEP_VALUE => P::StepSeqStepValue,
             GLIDE_COEF => P::GlideCoef,             GLIDE_COEF_UNIT => P::GlideCoefUnit,
             ENVF_ATTACK => P::FollowerAttack,       ENVF_RELEASE => P::FollowerRelease,
-            ENVF_GAIN_BOOST => P::FollowerGainBoost, TRACKING => P::KeyTracking,
+            ENVF_GAIN_BOOST => P::FollowerGainBoost, ENVF_ADAPTION => P::FollowerAdaption,
+            TRACKING => P::KeyTracking,
+            SOURCE_MODE => P::Source(SP::Mode),
+            HQI_MODE => P::Source(SP::HqiMode),
+            TM_LEGATO => P::Source(SP::TmLegato),
+            TMPRO_KEEP_FORMANTS => P::Source(SP::TmProKeepFormants),
+            SMOOTH => P::Source(SP::Smooth),
+            FORMANT => P::Source(SP::Formant),
+            GRAIN_LENGTH => P::Source(SP::GrainLength),
+            ENVELOPE_ORDER => P::Source(SP::EnvelopeOrder),
+            FORMANT_SHIFT => P::Source(SP::FormantShift),
+            SLICE_ATTACK => P::Source(SP::SliceAttack),
+            SLICE_RELEASE => P::Source(SP::SliceRelease),
+            S1200_FILTER_MODE => P::Source(SP::S1200FilterMode),
+            TRANSIENT_SIZE => P::Source(SP::TransientSize),
+            START_CRITERIA_MODE => P::StartCriteria(SC::Mode),
+            START_CRITERIA_NEXT_CRIT => P::StartCriteria(SC::NextCrit),
+            START_CRITERIA_KEY_MIN => P::StartCriteria(SC::KeyMin),
+            START_CRITERIA_KEY_MAX => P::StartCriteria(SC::KeyMax),
+            START_CRITERIA_CONTROLLER => P::StartCriteria(SC::Controller),
+            START_CRITERIA_CC_MIN => P::StartCriteria(SC::CcMin),
+            START_CRITERIA_CC_MAX => P::StartCriteria(SC::CcMax),
+            START_CRITERIA_CYCLE_CLASS => P::StartCriteria(SC::CycleClass),
+            START_CRITERIA_ZONE_IDX => P::StartCriteria(SC::ZoneIdx),
+            START_CRITERIA_SLICE_IDX => P::StartCriteria(SC::SliceIdx),
+            START_CRITERIA_SEQ_ONLY => P::StartCriteria(SC::SeqOnly),
+            VOICE_GROUP => P::VoiceGroup,
+            POST_FX_SLOT => P::PostFxSlot,
+            MIDI_CHANNEL => P::MidiChannel,
+            AUX_LEVEL_0 => P::AuxLevel(0),
+            AUX_LEVEL_1 => P::AuxLevel(1),
+            AUX_LEVEL_2 => P::AuxLevel(2),
+            AUX_LEVEL_3 => P::AuxLevel(3),
+            SPEED_UNIT => P::SpeedUnit,
+            GROUP_DYNAMICS => P::GroupDynamics,
             WT_POSITION => P::Wavetable(ir::TableValue::Position),
             WT_FORM => P::Wavetable(ir::TableValue::Warp(0)),
             WT_FORM_MODE => P::WarpMode(0),         WT_FORM2_MODE => P::WarpMode(1),
@@ -355,6 +367,19 @@ const MOD_NUMERIC_READOUTS: &[(&str, ir::Law, ir::Form)] = &[
         ir::Law::Linear { lo: 0.0, hi: 24.0 },
         ir::Form::Padded,
     ),
+    (
+        "$ENGINE_PAR_ENVF_ADAPTION",
+        ir::Law::Linear {
+            lo: -54.0,
+            hi: -6.0,
+        },
+        ir::Form::Padded,
+    ),
+    (
+        "$ENGINE_PAR_TRANSIENT_SIZE",
+        shifted_exp(100.0, 5_000.0),
+        ir::Form::Padded,
+    ),
 ];
 
 const MOD_BLANK_READOUTS: &[&str] = &ep_list![
@@ -384,23 +409,7 @@ const MOD_BLANK_READOUTS: &[&str] = &ep_list![
     INTMOD_SUBTYPE,
 ];
 
-/// Controls whose processor the engine does not play (stored as `EnginePar::Opaque`).
-const UNPLAYED_HELD: &[(&str, ir::Law, ir::Form)] = &[
-    (
-        "$ENGINE_PAR_TRANSIENT_SIZE",
-        shifted_exp(100.0, 5_000.0),
-        ir::Form::Padded,
-    ),
-    (
-        "$ENGINE_PAR_ENVF_ADAPTION",
-        ir::Law::Linear {
-            lo: -54.0,
-            hi: -6.0,
-        },
-        ir::Form::Padded,
-    ),
-];
-
+/// Active display laws are in `MOD_NUMERIC_READOUTS` and `readouts.rs`.
 fn mod_readout(name: &str) -> Option<ir::Readout> {
     if let Some((_, law, form)) = MOD_NUMERIC_READOUTS.iter().find(|(n, ..)| *n == name) {
         return Some(make_readout(law.clone(), *form));
@@ -469,19 +478,17 @@ mod tests {
         }
         // MIDI_CHANNEL is registered and routes via set_special_par.
         let _ = find("$ENGINE_PAR_MIDI_CHANNEL");
-        // All 11 START_CRITERIA_* match Kontakt 8.13's empirical read-only HeldSet::Drop.
+        // All 11 START_CRITERIA_* are promoted to active `EnginePar::StartCriteria(_)`.
         for name in super::CRITERIA {
             let par = find(name);
             assert!(
                 matches!(
                     par.drives,
-                    kontra_ir::Drives::Engine(kontra_ir::EnginePar::GroupHeld {
-                        set: kontra_ir::HeldSet::Drop,
-                        ..
-                    })
+                    kontra_ir::Drives::Engine(kontra_ir::EnginePar::StartCriteria(_))
                 ),
-                "{name} must use HeldSet::Drop per Kontakt 8.13 engine_par_clamp.tsv"
+                "{name} must be active EnginePar::StartCriteria"
             );
+            assert_eq!(par.drives.role(), kontra_ir::ParRole::Active);
         }
     }
 }

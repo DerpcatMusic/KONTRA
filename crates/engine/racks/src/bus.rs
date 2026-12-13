@@ -125,6 +125,9 @@ pub struct BusState {
     pub fader: kontra_dsp::core::Fader,
     /// Later buses it feeds, and their levels.
     pub sends: Box<[ir::BusSend]>,
+    /// Per-send smoothed levels (`None` snaps to the initial effective level on first use).
+    send_levels: Box<[Option<f32>]>,
+    send_smooth: f32,
     pub to_main: bool,
     pub mix: Box<[[f32; 2]]>,
     /// A send's scale at each frame of the span, where an oscillator moves it.
@@ -141,6 +144,68 @@ pub struct BusState {
 /// Longer than either fader takes to land (the 3.7 ms volume one-pole
 /// reaches its fixed point, the balance moves at most 1 per 50 ms).
 const SETTLE_S: f32 = 0.25;
+
+/// Sample-rate-invariant linear ramp rate for `BusSend` levels (2.5 ms full-scale:
+/// click-free on live `BusSend` edits while settling within 120 frames @ 48 kHz).
+const BUS_SEND_RAMP_S: f32 = 0.0025;
+
+fn bus_send_smooth_coef(rate: u32) -> f32 {
+    1.0 / (BUS_SEND_RAMP_S * rate.max(1) as f32).max(1.0)
+}
+
+/// Mixes `src` into `dst` with a per-sample smoothed send level (zero clicks on
+/// `LiveEdit::BusSend` or non-LFO modulated send changes).
+#[inline]
+fn mix_bus_send_smoothed(
+    dst: &mut [[f32; 2]],
+    src: &[[f32; 2]],
+    state: Option<&mut Option<f32>>,
+    target: f32,
+    alpha: f32,
+    pl: f32,
+    pr: f32,
+) {
+    let Some(slot) = state else {
+        let (gl, gr) = (target * pl, target * pr);
+        for (o, m) in dst.iter_mut().zip(src.iter()) {
+            o[0] += m[0] * gl;
+            o[1] += m[1] * gr;
+        }
+        return;
+    };
+    let level = match slot {
+        Some(cur) => cur,
+        None => {
+            *slot = Some(target);
+            let (gl, gr) = (target * pl, target * pr);
+            for (o, m) in dst.iter_mut().zip(src.iter()) {
+                o[0] += m[0] * gl;
+                o[1] += m[1] * gr;
+            }
+            return;
+        }
+    };
+    if (*level - target).abs() <= 1e-6 {
+        *level = target;
+        let (gl, gr) = (target * pl, target * pr);
+        for (o, m) in dst.iter_mut().zip(src.iter()) {
+            o[0] += m[0] * gl;
+            o[1] += m[1] * gr;
+        }
+        return;
+    }
+    let mut cur = *level;
+    for (o, m) in dst.iter_mut().zip(src.iter()) {
+        let delta = target - cur;
+        cur += delta.clamp(-alpha, alpha);
+        o[0] += m[0] * cur * pl;
+        o[1] += m[1] * cur * pr;
+    }
+    if (cur - target).abs() <= 1e-6 {
+        cur = target;
+    }
+    *level = cur;
+}
 
 impl BusState {
     /// Every bus of `plan`, each starting muted when the plan silences it
@@ -174,6 +239,8 @@ impl BusState {
             pan: b.pan,
             balance: kontra_dsp::core::Fader::new(rate, 0.0, 50.0),
             fader: kontra_dsp::core::Fader::new(rate, 3.7, 0.0),
+            send_levels: vec![None; b.sends.len()].into(),
+            send_smooth: bus_send_smooth_coef(rate),
             sends: b.sends.clone().into(),
             to_main: b.to_main,
             mix: vec![[0.0; 2]; MAX_SPAN as usize].into(),
@@ -195,7 +262,16 @@ impl BusState {
         let mix = self.mix.get(..len).unwrap_or_default();
         let effective_gain = if self.muted { 0.0 } else { self.gain };
         let aim = [effective_gain, self.pan];
-        if aim != self.aim {
+        if aim != self.aim
+            || self
+                .send_levels
+                .iter()
+                .zip(self.sends.iter())
+                .enumerate()
+                .any(|(n, (&cur, s))| {
+                    cur.is_some_and(|c| (c - s.level * self.rack.send_scale(n)).abs() > 1e-6)
+                })
+        {
             (self.aim, self.still) = (aim, 0);
         }
         let resting = self.still >= self.settle;
@@ -244,12 +320,20 @@ pub fn run(
                         o[0] += m[0] * level * pl;
                         o[1] += m[1] * level * pr;
                     }
-                } else {
-                    let level = send.level * bus.rack.send_scale(n);
-                    for (o, m) in to.mix.iter_mut().zip(mix.iter()) {
-                        o[0] += m[0] * level * pl;
-                        o[1] += m[1] * level * pr;
+                    if let (Some(slot), Some(&last)) = (bus.send_levels.get_mut(n), sc.last()) {
+                        *slot = Some(send.level * last);
                     }
+                } else {
+                    let target = send.level * bus.rack.send_scale(n);
+                    mix_bus_send_smoothed(
+                        to.mix.get_mut(..len).unwrap_or_default(),
+                        mix,
+                        bus.send_levels.get_mut(n),
+                        target,
+                        bus.send_smooth,
+                        pl,
+                        pr,
+                    );
                 }
             }
         }
@@ -289,14 +373,21 @@ pub fn run(
                     o[0] += m[0] * level * pl;
                     o[1] += m[1] * level * pr;
                 }
+                if let (Some(slot), Some(&last)) = (bus.send_levels.get_mut(n), scales.last()) {
+                    *slot = Some(send.level * last);
+                }
                 continue;
             }
-            // ponytail: other moved levels step once a span; ramp if a ride zippers.
-            let level = send.level * bus.rack.send_scale(n);
-            for (o, m) in to.mix.iter_mut().zip(mix.iter()) {
-                o[0] += m[0] * level * pl;
-                o[1] += m[1] * level * pr;
-            }
+            let target = send.level * bus.rack.send_scale(n);
+            mix_bus_send_smoothed(
+                to.mix.get_mut(..len).unwrap_or_default(),
+                mix,
+                bus.send_levels.get_mut(n),
+                target,
+                bus.send_smooth,
+                pl,
+                pr,
+            );
         }
     }
     let [[l, _], [_, r]] = balance(bus.pan);
@@ -327,5 +418,65 @@ mod tests {
         bus.mix.fill([0.0; 2]);
         bus.gain = 0.5;
         assert!(!bus.idle(len), "a moved fader glides first");
+    }
+
+    #[test]
+    fn bus_send_level_change_smooths_without_step_click_c12() {
+        let mut plan = plan::Plan::new(Vec::new(), 1);
+        let second = plan.buses[0].clone();
+        plan.buses.push(second);
+        plan.buses[0].sends.push(ir::BusSend {
+            bus: 1,
+            level: 0.0,
+            pan: 0.0,
+            pre_fx: false,
+            post_fader: true,
+        });
+        let rate = 48_000;
+        let mut buses = BusState::all(&plan, rate);
+        let behaviour = kontra_behaviour::Behaviour::new(&plan);
+        let live = Live {
+            behaviour: &behaviour,
+            scripts: &[],
+            now: kontra_time::SampleTime(0),
+            seconds: 0.0,
+            tempo: 120.0,
+        };
+        let len = MAX_SPAN as usize;
+        // Settle fader at 1.0 while send level is 0.0.
+        for _ in 0..40 {
+            buses[0].mix[..len].fill([0.8, 0.8]);
+            buses[1].mix[..len].fill([0.0, 0.0]);
+            run(&mut buses, 0, &live, &mut [], rate, len);
+        }
+        assert!(buses[1].mix[len - 1][0].abs() < 1e-5);
+
+        // Jump BusSend level 0.0 -> 1.0 mid-tone: must glide smoothly, not step to 0.8!
+        buses[0].sends[0].level = 1.0;
+        let mut collected = Vec::new();
+        for _ in 0..25 {
+            buses[0].mix[..len].fill([0.8, 0.8]);
+            buses[1].mix[..len].fill([0.0, 0.0]);
+            run(&mut buses, 0, &live, &mut [], rate, len);
+            collected.extend_from_slice(&buses[1].mix[..len]);
+        }
+        let max_step = collected
+            .windows(2)
+            .map(|w| (w[1][0] - w[0][0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            collected[0][0] < 0.05,
+            "BusSend stepped on frame 0: {}",
+            collected[0][0]
+        );
+        assert!(
+            max_step < 0.02,
+            "BusSend level change clicked: max_step={max_step}"
+        );
+        assert!(
+            (*collected.last().unwrap())[0] > 0.75,
+            "BusSend must converge to target level: {}",
+            collected.last().unwrap()[0]
+        );
     }
 }

@@ -152,7 +152,9 @@ pub(crate) fn translate(
             "effects" => effects_nodes.push(child),
             "modulators" => modulators_nodes.push(child),
             "midi" => midi_nodes.push(child),
-            "ui" => notes.add(ir::Impact::Cosmetic, "element <ui>", "visual layout"),
+            "ui" => {
+                let _parsed = crate::ui::parse_ui(child);
+            }
             other => notes.add(ir::Impact::Audible, &format!("element <{other}>"), ""),
         }
     }

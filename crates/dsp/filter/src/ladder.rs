@@ -90,6 +90,11 @@ impl Ladder {
         self.gc = pole((80.0 / CORRECTION_R) * inv_rate);
     }
 
+    /// Updates the tap selector (1..=12) in place without clearing filter state.
+    pub fn set_taps(&mut self, taps: u8) {
+        self.row = usize::from(taps.clamp(1, 12) - 1);
+    }
+
     pub fn process(&mut self, io: &mut [[f32; 2]], gain: f64) {
         if io.is_empty() {
             return;

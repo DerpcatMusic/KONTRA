@@ -3,12 +3,26 @@
 
 pub mod detect;
 pub mod engine_pars;
+pub mod k8_tools;
 pub mod meters;
+pub mod microtuning;
 pub mod mir;
 pub mod mod_pars;
+pub mod nks_nav;
+pub mod pool;
+pub mod script_state;
 pub mod sd3;
 pub mod source_mode;
+pub mod start_criteria;
+pub use k8_tools::{
+    ArpDirection, ArpStep, ArpTool, ChordMode, ChordsTool, LeapFxKey, LeapLoopSlot, LeapPerfFx,
+    LeapRuntime, MidiToolKind, ToolEmitBuf, ToolMidiEvent, ToolSlot, ToolsChain,
+};
+pub use microtuning::{MicrotuningTable, ScalaError, ScalaMapping, ScalaScale};
+pub use nks_nav::{MAX_NKS_PAGES, MAX_NKS_SLOTS, NksNavPage, NksNavSlot, NksNavState};
+pub use script_state::ScriptExtras;
 pub use source_mode::{HqiMode, SourceConfig, SourceMode, VintageFilter};
+pub use start_criteria::StartCriterion;
 
 use kontra_ir::Join;
 use kontra_plan::{Atom, Control, Plan, RoundRobin, RrCounter, Zone};
@@ -125,6 +139,8 @@ pub struct Behaviour {
     pub meters: meters::FxMeters,
     /// Drum playback law state (10 ms choke debounce, hi-hat pedal curve/transmute).
     pub sd3: sd3::DrumLaws,
+    /// Whether the host transport is currently playing (for [`Atom::SequencerOnly`]).
+    pub transport_playing: bool,
 }
 
 /// A [`kontra_ir::KnobModel`]'s live positions.
@@ -170,6 +186,7 @@ impl Behaviour {
             held: Vec::with_capacity(HELD + plan.slot_shapes.held.len()),
             meters: meters::FxMeters::new(),
             sd3: sd3::DrumLaws::new(),
+            transport_playing: false,
         };
         behaviour.held.extend_from_slice(&plan.slot_shapes.held);
         if let Some(hat) = plan.hat_control {
@@ -254,7 +271,26 @@ impl Behaviour {
         draw: RrDraw,
         step: Step,
     ) -> bool {
-        let atoms = zone.start.as_slice();
+        self.starts_with_atoms(
+            zone.group,
+            zone.start.as_slice(),
+            (channel, key, now),
+            draw,
+            step,
+        )
+    }
+
+    /// Evaluates an explicit slice of `(Join, Atom)` start rules for `group`
+    /// without allocating (used for both saved zone rules and live-mutated
+    /// group start criteria).
+    pub fn starts_with_atoms(
+        &mut self,
+        group: u32,
+        atoms: &[(Join, Atom)],
+        (channel, key, now): (u8, u8, u64),
+        draw: RrDraw,
+        step: Step,
+    ) -> bool {
         // A leading `or` follows an empty term, which holds.
         let mut any = atoms.first().is_none_or(|(join, _)| *join == Join::Or);
         let mut i = 0;
@@ -265,7 +301,7 @@ impl Behaviour {
             let term = atoms.get(i..end).unwrap_or_default();
             let (mut falses, mut failed) = (0u32, usize::MAX);
             for (k, (join, atom)) in term.iter().enumerate() {
-                let value = self.holds(atom, zone.group, (channel, key, now), draw, step);
+                let value = self.holds(atom, group, (channel, key, now), draw, step);
                 if value == (*join == Join::AndNot) {
                     falses += 1;
                     failed = k;
@@ -276,7 +312,7 @@ impl Behaviour {
                     if let Atom::RoundRobin(rr) = atom
                         && (falses == 0 || (falses == 1 && failed == k))
                     {
-                        self.mark(rr, zone.group, key, draw);
+                        self.mark(rr, group, key, draw);
                     }
                 }
             }
@@ -306,6 +342,7 @@ impl Behaviour {
                 p >= *lo && p < *hi
             }
             Atom::Recent { group, ms } => self.recent(*group, now, *ms),
+            Atom::SequencerOnly => self.transport_playing,
         }
     }
 

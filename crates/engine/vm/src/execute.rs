@@ -8,11 +8,13 @@ use crate::{
     Program, Returns, Src, Step, Text, pure,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute(
     program: &Program,
     cells: &mut [i64],
     texts: &mut [Text],
     poly: &mut [i64],
+    poly_defaults: &mut [i64],
     c: &mut Coroutine,
     faults: &mut Faults,
     host: &mut dyn HostApi,
@@ -273,6 +275,15 @@ pub(crate) fn execute(
                     *cell = v;
                 }
             }
+            Op::StorePolyDefault(n) => {
+                let v = pop!();
+                if let Some(default) = poly_defaults.get_mut(usize::from(n)) {
+                    *default = v;
+                }
+                if let Some(cell) = poly.get_mut(usize::from(n)) {
+                    *cell = v;
+                }
+            }
             Op::TLoad(n) => push_text!(texts.get(n as usize).copied().unwrap_or(Text::EMPTY)),
             Op::TStore(n) => {
                 let t = pop_text!();
@@ -352,7 +363,7 @@ pub(crate) fn execute(
             }
             Op::INeg => replace_tos!(i64::from((tos as i32).wrapping_neg())),
             Op::IBitNot => replace_tos!(i64::from(!(tos as i32))),
-            Op::FAdd | Op::FSub | Op::FMul | Op::FDiv => {
+            Op::FAdd | Op::FSub | Op::FMul | Op::FDiv | Op::FMod => {
                 let b = pop_real!();
                 if sp == 0 {
                     trap_bad_code!();
@@ -362,7 +373,8 @@ pub(crate) fn execute(
                     Op::FAdd => a + b,
                     Op::FSub => a - b,
                     Op::FMul => a * b,
-                    _ => a / b,
+                    Op::FDiv => a / b,
+                    _ => a % b,
                 };
                 tos = from_real(v);
             }

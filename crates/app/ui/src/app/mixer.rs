@@ -206,7 +206,7 @@ fn view(ui: &mut Ui, app: &mut App, (fader_h, fx_h): (f32, f32), out: &mut Vec<A
             .align(Align::Start)
             .grow(1)
             .min_w(0)
-            .scroll()
+            .scroll_x()
             .id("mixer-strip-scroll")
     };
     let master = row![master_channel(

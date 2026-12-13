@@ -144,14 +144,16 @@ impl EpPreamps {
 
     /// Updates all parameters without clearing audio state.
     pub fn set(&mut self, s: EpPreampsSettings) {
+        use kontra_dsp_core::finite_clamp;
         if self.s == s {
             return;
         }
         self.s = s;
-        self.drive_target = calc_drive(s.model, s.drive);
-        self.depth_target = s.trem_depth.clamp(0.0, 1.0);
-        self.output_target = db_to_gain_f32(s.output_db.clamp(-40.0, 24.0));
-        self.phase_step = f64::from(s.trem_rate_hz.clamp(0.0, 25.0)) / f64::from(self.rate as f32);
+        self.drive_target = calc_drive(s.model, finite_clamp(s.drive, 0.0, 1.0, 0.4));
+        self.depth_target = finite_clamp(s.trem_depth, 0.0, 1.0, 0.0);
+        self.output_target = db_to_gain_f32(finite_clamp(s.output_db, -40.0, 24.0, 0.0));
+        self.phase_step =
+            f64::from(finite_clamp(s.trem_rate_hz, 0.0, 25.0, 4.0)) / f64::from(self.rate as f32);
         self.retune_filters();
     }
 

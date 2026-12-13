@@ -16,6 +16,10 @@ use kontra_engine::files::{self, ArrayKind, FileReply, FileRequest};
 
 use super::{Command, Rack};
 
+/// Internal sentinel path used by [`Rack::request_midi_export`] to write a temp
+/// `.mid` file for `ui_label` outbound drag-and-drop without firing KSP `on async_complete`.
+pub(super) const MIDI_DND_EXPORT_TAG: &str = "__kontra_dnd_export__.mid";
+
 /// Reads the array files a script names: what it saved under `saves`,
 /// else the library's, relative to its resource container folder `rc`
 /// without case ([`read`]).
@@ -125,6 +129,24 @@ impl Rack {
             let live = self.parts.get(part).and_then(Option::as_ref);
             let live = live.is_some_and(|p| p.script.generation == generation);
             if reply.request.save && reply.written.is_none() && live {
+                if reply.request.path.as_str() == MIDI_DND_EXPORT_TAG {
+                    if let Some(smf) = reply.midi.as_ref()
+                        && let Some(bytes) = kontra_engine::midi_file::write(smf)
+                    {
+                        let area = reply.request.midi.map_or(0, |a| a[2]).clamp(0, 511);
+                        let dir = std::env::temp_dir().join("kontra-midi-export");
+                        let file = dir.join(format!(
+                            "kontra-pid{}-part{part}-area{area}.mid",
+                            std::process::id()
+                        ));
+                        if std::fs::create_dir_all(&dir).is_ok()
+                            && std::fs::write(&file, bytes).is_ok()
+                        {
+                            self.exported_midi.push_back(file);
+                        }
+                    }
+                    continue;
+                }
                 reply.written = Some(write(self.saves.as_deref(), &reply));
                 self.send(Command::File {
                     part,

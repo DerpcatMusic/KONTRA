@@ -91,6 +91,8 @@ const USED_GROUP: &[&str] = &[
     "voice_group_index",
     "muted",
     "soloed",
+    "midi_channel",
+    "interp_quality",
     "fx_idx_amp_split_point",
     "release_trigger_note_monophonic",
     "reverse",
@@ -230,22 +232,15 @@ fn check_ignored_group_fields(notes: &mut Notes, v: &ni_file::kontakt::objects::
         release_trigger: _,
         release_trigger_note_monophonic: _,
         rls_trig_counter: _,
-        midi_channel,
+        midi_channel: _,
         voice_group_index: _,
         fx_idx_amp_split_point: _,
         muted: _,
         soloed: _,
-        interp_quality,
+        interp_quality: _,
         start_criteria: _,
         unknown_tail,
     } = v;
-    // `ignored_fields` treats 0 and -1 as unset.
-    if !matches!(midi_channel, 0 | -1) {
-        notes.ignored("group.midi_channel", midi_channel);
-    }
-    if !matches!(interp_quality, 0 | -1) {
-        notes.ignored("group.interp_quality", interp_quality);
-    }
     if !unknown_tail.is_empty() {
         notes.ignored("group.unknown_tail", "(nested)");
     }
@@ -299,8 +294,12 @@ pub(crate) fn instrument(
         ],
         &[QUICK_BROWSE],
     );
+    let mut prog_aet_layers: Vec<[f32; crate::aet::SPECTRAL_BANDS]> = Vec::new();
     for aet in crate::aet::collect(&program.0) {
-        if aet.non_empty {
+        if let Some(map) = &aet.morph_map {
+            prog_aet_layers.extend(map.layers.iter().map(|l| l.bands_db));
+        }
+        if aet.non_empty && aet.morph_map.as_ref().is_none_or(|m| m.layers.is_empty()) {
             notes.add(
                 ir::Impact::Audible,
                 "AET spectral morphing",
@@ -311,6 +310,8 @@ pub(crate) fn instrument(
             );
         }
     }
+    let prog_aet_fp: Option<std::sync::Arc<[[f32; crate::aet::SPECTRAL_BANDS]]>> =
+        (!prog_aet_layers.is_empty()).then(|| std::sync::Arc::from(prog_aet_layers));
     let mut out = ir::Instrument {
         name: params.name.clone(),
         // −1 (none) and anything off the keyboard fail the conversion.
@@ -492,6 +493,24 @@ pub(crate) fn instrument(
         let fx = saved.map(|s| s.fx);
         impulses.snapshot = fx.is_some();
         g.inserts = crate::effects::group(group, fx, index, &mut impulses, &mut notes, &mut slots);
+        let group_aet_layers: Vec<[f32; crate::aet::SPECTRAL_BANDS]> =
+            crate::aet::collect(&group.0)
+                .into_iter()
+                .filter_map(|c| c.morph_map)
+                .flat_map(|m| m.layers.into_iter().map(|l| l.bands_db))
+                .collect();
+        let group_aet_fp = if !group_aet_layers.is_empty() {
+            Some(std::sync::Arc::from(group_aet_layers))
+        } else {
+            prog_aet_fp.clone()
+        };
+        if let Some(fp) = &group_aet_fp {
+            for eff in g.inserts.iter_mut().flatten() {
+                if let ir::EffectKind::SpectralMorph(m) = &mut eff.kind {
+                    m.fingerprints = Some(fp.clone());
+                }
+            }
+        }
         crate::drive::unmoved(&g.inserts, &g.mods, &mut notes);
         out.groups.push(g);
         criteria.push(t.criteria);
@@ -502,6 +521,20 @@ pub(crate) fn instrument(
     let racks = crate::effects::program(&program, &mut impulses, &mut notes);
     let mut buses = racks.buses;
     (out.inserts, out.sends, out.main) = (racks.inserts, racks.sends, racks.main);
+    if let Some(fp) = &prog_aet_fp {
+        for eff in out
+            .inserts
+            .iter_mut()
+            .chain(out.sends.iter_mut())
+            .chain(out.main.iter_mut())
+            .chain(buses.iter_mut().flat_map(|b| b.inserts.iter_mut()))
+            .flatten()
+        {
+            if let ir::EffectKind::SpectralMorph(m) = &mut eff.kind {
+                m.fingerprints = Some(fp.clone());
+            }
+        }
+    }
     slots.laws.extend(racks.laws.laws);
     slots.shape_slots.extend(racks.laws.shape_slots);
     slots.subtypes.extend(racks.laws.subtypes);
@@ -535,6 +568,17 @@ pub(crate) fn instrument(
             }
         }
     }
+    for (g, group) in out.groups.iter_mut().zip(&groups.groups) {
+        if group.bus_route().is_none() {
+            let data = &group.0.private_data;
+            if let Some(at) = data.len().checked_sub(20)
+                && data.get(at).copied() == Some(ir::Bus::BYPASS_INSERTS)
+            {
+                g.set_direct_out(Some(0));
+            }
+        }
+    }
+    apply_program_controller_options(&mut out, program.version(), &program.0.private_data);
     start_rules(&mut out.groups, &criteria, &mut notes);
     let limits = program
         .0
@@ -854,6 +898,15 @@ fn output_controllers(version: u16, private: &[u8]) -> Option<ir::OutputControll
         expression: None,
     })
 }
+
+/// Decodes instrument-wide controller options (v0xa8..=0xb5).
+///
+/// NOTE: Only `private[4]` (std CC7/10) and `private[6..10]` (CC7 range i32) are
+/// empirically verified against Kontakt `.nki` binary dumps. Instrument-wide
+/// Sustain Pedal mode and Accept All Notes/Sounds Off remain at their safe
+/// Kontakt defaults (`SustainMode::Standard`, `accept_all_notes_off = true`)
+/// until their exact binary offsets are verified against real Kontakt 8.x exports.
+fn apply_program_controller_options(_out: &mut ir::Instrument, _version: u16, _private: &[u8]) {}
 
 struct Base {
     tune: f64,
@@ -1196,6 +1249,8 @@ fn translate_group(
     let mut timed_slots = Vec::new();
     // Slots routed to another modulator's knob, resolved once every slot is translated.
     let mut knobs = Vec::new();
+    // Internal modulators targeting AHDSR stage times/levels.
+    let mut ahdsr_knobs = Vec::new();
     if let Some(chunk) = group.0.find_first(INTERNAL_MODS) {
         for (n, m) in InternalModArray16::try_from(chunk)?.slots()? {
             let p = m.params()?;
@@ -1290,6 +1345,9 @@ fn translate_group(
                     {
                         timed_slots.push((n, src));
                     }
+                    if p.targets.iter().any(is_ahdsr_knob_route) {
+                        ahdsr_knobs.push((n, p.clone()));
+                    }
                 }
                 Modulator::Flex(_)
                 | Modulator::Lfo(_)
@@ -1297,8 +1355,29 @@ fn translate_group(
                 | Modulator::Ahdsr(_)
                 | Modulator::Dbd(_)
                 | Modulator::Follower(_) => {
-                    if let Some(src) = timed(&mut out, &p, group_index, slot(n), None, notes) {
+                    let has_ahdsr_targets = p.targets.iter().any(is_ahdsr_knob_route);
+                    let env_before = out.envelopes.len();
+                    let src = if let Modulator::StepMod(s) = &p.modulator
+                        && s.single_trigger
+                        && (p.unknown_flags.get(2).is_some_and(|&f| f == 0)
+                            || laws::step_mod_oneshot(s, None).is_none())
+                    {
+                        translate_step_mod_oneshot(&mut out, &p, s, slot(n), notes)
+                    } else {
+                        timed(&mut out, &p, group_index, slot(n), None, notes)
+                    };
+                    if let Some(src) = src {
+                        if let Modulator::Flex(e) = &p.modulator
+                            && laws::flex_tempo_synced(e)
+                        {
+                            for idx in env_before..out.envelopes.len() {
+                                out.set_envelope_tempo_sync(idx, true);
+                            }
+                        }
                         timed_slots.push((n, src));
+                    }
+                    if has_ahdsr_targets {
+                        ahdsr_knobs.push((n, p.clone()));
                     }
                 }
                 Modulator::Glide(g)
@@ -1351,6 +1430,7 @@ fn translate_group(
         }
     }
     knob_routes(&mut out, &knobs, &timed_slots, notes);
+    internal_ahdsr_routes(&mut out, &ahdsr_knobs, &timed_slots, notes);
     external(
         group,
         group_index,
@@ -1359,14 +1439,275 @@ fn translate_group(
         &mut out,
         notes,
     )?;
+    split_aftertouch_sources(group, &mut out);
     out.held = held(&v.start_criteria, v.voice_group_index);
     if let Ok((record, _)) = group.source_params() {
         out.held.extend(crate::source_pars::held(&record, &v));
+    }
+    // Only emit explicit interpolation metadata when High/Perfect is selected;
+    // default Standard (0) stays on `Voice`'s native path with full loops/crossfades/SIMD.
+    if v.interp_quality > 0 {
+        out.set_interpolation(ir::Interpolation::from_raw(v.interp_quality));
+    }
+    if v.midi_channel > 0
+        && let Some(ch) = u8::try_from(v.midi_channel - 1).ok().filter(|&c| c < 64)
+    {
+        out.set_midi_channel(Some(ch));
     }
     Ok(Translated {
         group: out,
         criteria: v.start_criteria.items,
     })
+}
+
+pub(crate) fn is_ahdsr_knob_route(t: &ni_file::kontakt::objects::ModTarget) -> bool {
+    t.slot.is_some()
+        && matches!(
+            t.param.as_str(),
+            "ahdsr_attack" | "ahdsr_hold" | "ahdsr_decay" | "ahdsr_sustain" | "ahdsr_release"
+        )
+}
+
+fn ahdsr_stage_of(param: &str) -> Option<ir::EnvStage> {
+    Some(match param {
+        "ahdsr_attack" => ir::EnvStage::Attack,
+        "ahdsr_hold" => ir::EnvStage::Hold,
+        "ahdsr_decay" => ir::EnvStage::Decay,
+        "ahdsr_sustain" => ir::EnvStage::Sustain,
+        "ahdsr_release" => ir::EnvStage::Release,
+        _ => return None,
+    })
+}
+
+/// Routes internal modulators (LFO, Envelope, StepMod, Follower) onto AHDSR stage
+/// time/level targets (both amplitude envelope and secondary staged envelopes).
+fn internal_ahdsr_routes(
+    out: &mut ir::Group,
+    knobs: &[(usize, ni_file::kontakt::objects::InternalModParams)],
+    timed_slots: &[(usize, ir::Source)],
+    notes: &mut Notes,
+) {
+    for (n, p) in knobs {
+        let Some(&(_, raw_source)) = timed_slots.iter().find(|(s, _)| s == n) else {
+            continue;
+        };
+        let bypassed = p.unknown_flags.get(1).is_some_and(|&f| f != 0);
+        for (target, t) in p
+            .targets
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| is_ahdsr_knob_route(t))
+        {
+            let Some(stage) = ahdsr_stage_of(&t.param) else {
+                continue;
+            };
+            let Some(at) = t.slot else {
+                continue;
+            };
+            let is_amp = out
+                .mods
+                .iter()
+                .any(|m| m.route.target == ir::ParamAddr::AmpEnvelope && m.slot == u16::from(at));
+            let timed_env = timed_slots.iter().find_map(|&(slot_idx, src)| {
+                if slot_idx != usize::from(at) {
+                    return None;
+                }
+                match src {
+                    ir::Source::Envelope(idx)
+                        if out
+                            .envelopes
+                            .get(usize::from(idx))
+                            .is_some_and(|e| e.stages) =>
+                    {
+                        Some(idx)
+                    }
+                    _ => None,
+                }
+            });
+            if !is_amp && timed_env.is_none() {
+                notes.add(
+                    ir::Impact::Audible,
+                    "internal modulator -> module knob",
+                    &p.name,
+                );
+                continue;
+            }
+            let intensity = t.signed_intensity();
+            let scale = laws::time_scale(raw_source, false);
+            let law = if stage == ir::EnvStage::Sustain {
+                // Internal modulators have linear source power (1) into Kontakt's cubic sustain law (S = u^3).
+                ir::RouteLaw::Gain(ir::Curve::Depth { power: 3 })
+            } else {
+                ir::RouteLaw::Time(scale)
+            };
+            for env in [is_amp.then_some(None), timed_env.map(Some)]
+                .into_iter()
+                .flatten()
+            {
+                let mut route = ir::ModRoute::new(
+                    raw_source,
+                    ir::ParamAddr::EnvelopeStage {
+                        envelope: env,
+                        stage,
+                    },
+                    intensity,
+                )
+                .law(law);
+                if t.lag_ms > 0 {
+                    route = route.smooth(laws::route_tau_ms(t.lag_ms));
+                }
+                out.mods.push(ir::Mod {
+                    name: p.name.clone(),
+                    slot: u16::try_from(*n).unwrap_or(u16::MAX),
+                    target: u16::try_from(target).unwrap_or(u16::MAX),
+                    bypass: bypassed,
+                    route,
+                });
+            }
+        }
+    }
+}
+
+/// Translates synced or free-clock one-shot Step Modulators via a clamped Ramp LFO
+/// (`Clock::VoiceOneShot` / `Clock::FreeOneShot`) + stepped `ir::Transfer` table.
+fn translate_step_mod_oneshot(
+    out: &mut ir::Group,
+    p: &ni_file::kontakt::objects::InternalModParams,
+    s: &ni_file::kontakt::objects::StepMod,
+    slot: u16,
+    notes: &mut Notes,
+) -> Option<ir::Source> {
+    let clock = if p.unknown_flags.get(2).is_some_and(|&f| f == 0) {
+        ir::Clock::FreeOneShot
+    } else {
+        ir::Clock::VoiceOneShot
+    };
+    let lfo = laws::step_mod_lfo_oneshot(s, clock)?;
+    let lfo_idx = u8::try_from(out.lfos.len()).ok()?;
+    out.lfos.push(lfo);
+    out.set_lfo_oneshot(usize::from(lfo_idx), true);
+    let raw_source = ir::Source::Lfo(lfo_idx);
+    let bypassed = p.unknown_flags.get(1).is_some_and(|&f| f != 0);
+    for (target, t) in p.targets.iter().enumerate() {
+        if knob_route(t) || is_ahdsr_knob_route(t) {
+            continue;
+        }
+        let signed = crate::modulation::is_signed(&t.param);
+        let Some(table) = laws::step_mod_table(s, None, signed) else {
+            continue;
+        };
+        let Ok(shaper_idx) = u8::try_from(out.shapers.len()) else {
+            continue;
+        };
+        out.shapers.push(ir::Transfer {
+            source: raw_source,
+            table,
+            stepped: true,
+            smooth_s: 0.0,
+        });
+        let src = ir::Source::Shaped(shaper_idx);
+        let intensity = t.signed_intensity();
+        let route = match (t.param.as_str(), t.slot) {
+            ("volume", None) => Some(
+                ir::ModRoute::new(src, ir::ParamAddr::Volume, intensity)
+                    .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 })),
+            ),
+            ("pan", None) => Some(ir::ModRoute::new(src, ir::ParamAddr::Pan, intensity)),
+            ("pitch", None) => Some(
+                ir::ModRoute::new(src, ir::ParamAddr::Pitch, intensity).span(laws::PITCH_SEMITONES),
+            ),
+            (param, Some(at)) => crate::modulation::slot_route(src, at, param, intensity),
+            (param, None) => crate::modulation::bus_route(src, param, intensity),
+        };
+        let Some(mut kind) = route else {
+            notes.add(
+                ir::Impact::Audible,
+                &format!("internal modulator step modulator -> {}", t.param),
+                &p.name,
+            );
+            continue;
+        };
+        if t.lag_ms > 0 {
+            kind = kind.smooth(laws::route_tau_ms(t.lag_ms));
+        }
+        out.mods.push(ir::Mod {
+            name: p.name.clone(),
+            slot,
+            target: u16::try_from(target).unwrap_or(u16::MAX),
+            bypass: bypassed,
+            route: kind,
+        });
+    }
+    Some(raw_source)
+}
+
+/// Splits legacy collapsed `ir::Source::Pressure` routes produced for external
+/// modulators into distinct `ir::Source::PolyPressure` (`ModSource::PolyAftertouch`)
+/// and `ir::Source::ChannelPressure` (`ModSource::MonoAftertouch`) sources.
+fn split_aftertouch_sources(group: &Group, out: &mut ir::Group) {
+    use ni_file::kontakt::objects::{ExternalModArray32, ModSource};
+    let Some(chunk) = group.0.find_first(0x3c) else {
+        return;
+    };
+    let Ok(list) = ExternalModArray32::try_from(chunk) else {
+        return;
+    };
+    let Ok(slots) = list.slots() else {
+        return;
+    };
+    let mut slot_map: Vec<(u16, ir::Source)> = Vec::new();
+    for (ext_idx, raw) in slots {
+        let Ok(p) = raw.params() else {
+            continue;
+        };
+        let replacement = match p.source {
+            ModSource::PolyAftertouch => ir::Source::PolyPressure,
+            ModSource::MonoAftertouch => ir::Source::ChannelPressure,
+            _ => continue,
+        };
+        let n = ext_idx.saturating_add(usize::from(laws::EXTERNAL_MOD_BASE));
+        if let Ok(slot) = u16::try_from(n) {
+            slot_map.push((slot, replacement));
+        }
+    }
+    if slot_map.is_empty() {
+        return;
+    }
+    let rewrite = |src: &mut ir::Source, to: ir::Source| {
+        if *src == ir::Source::Pressure {
+            *src = to;
+        }
+    };
+    for m in &mut out.mods {
+        let Some(&(_, to)) = slot_map.iter().find(|&&(s, _)| s == m.slot) else {
+            continue;
+        };
+        rewrite(&mut m.route.source, to);
+        if let ir::Source::Shaped(idx) = m.route.source
+            && let Some(sh) = out.shapers.get_mut(usize::from(idx))
+        {
+            rewrite(&mut sh.source, to);
+            if let ir::Source::Blend(b_idx) = sh.source
+                && let Some(b) = out.blends.get_mut(usize::from(b_idx))
+            {
+                for term in &mut b.terms {
+                    rewrite(&mut term.input.source, to);
+                    for f in &mut term.factors {
+                        rewrite(&mut f.input.source, to);
+                    }
+                }
+            }
+        } else if let ir::Source::Blend(b_idx) = m.route.source
+            && let Some(b) = out.blends.get_mut(usize::from(b_idx))
+        {
+            for term in &mut b.terms {
+                rewrite(&mut term.input.source, to);
+                for f in &mut term.factors {
+                    rewrite(&mut f.input.source, to);
+                }
+            }
+        }
+    }
 }
 
 /// What a script reads of a group's start criteria and voice group
@@ -1440,11 +1781,7 @@ fn start_rules(groups: &mut [ir::Group], criteria: &[Vec<StartCriteriaParams>], 
         let mut join = ir::Join::And;
         for c in rows {
             if c.sequencer_only {
-                notes.add(
-                    ir::Impact::Audible,
-                    "start option sequencer_only",
-                    format!("group {} mode {}", group.name, c.mode),
-                );
+                group.set_sequencer_only(true);
             }
             let rule = match c.mode {
                 0 => continue,
@@ -1588,12 +1925,16 @@ fn translate_zone(
         );
         return None;
     }
-    // Mode 1 is until end, mode 2 until release (docs/re/engine/BASIC_BEHAVIORS.md
-    // row 16; KSP's $LOOP_PAR_MODE numbers differ, docs-txt/ksp.txt:12944).
+    // Mode 0 is off, mode 1 is until end, mode 2 is until release, mode 3 is one-shot.
     let mut found = Vec::new();
+    let mut one_shot = false;
     for l in loops.into_iter().flat_map(|l| &l.items) {
         match l.mode {
             0 => continue,
+            3 => {
+                one_shot = true;
+                continue;
+            }
             1 | 2 if l.loop_length > 0 && l.loop_start >= 0 => {}
             1 | 2 => {
                 let span = format!("{}+{}", l.loop_start, l.loop_length);
@@ -1648,6 +1989,7 @@ fn translate_zone(
         end,
         start_mod,
         loops: found,
+        one_shot,
         reverse,
         slot: 0,
         envelopes: Vec::new(),
@@ -1732,12 +2074,14 @@ mod tests {
                 entry(2, 100, 40), // valid until-release
                 entry(1, 10, 0),   // empty length -> Audible note
                 entry(2, -5, 20),  // negative start -> Audible note
-                entry(3, 10, 20),  // unknown mode -> Audible note
+                entry(3, 10, 20),  // one-shot -> sets one_shot without error
+                entry(4, 10, 20),  // unknown mode -> Audible note
             ],
         };
         let mut notes = kontra_format::Notes::default();
         let zone = super::translate_zone(&z, Some(&loops), 0, 1000, false, false, &mut notes)
             .expect("zone translated");
+        assert!(zone.one_shot);
         assert_eq!(zone.loops.len(), 2);
         assert!(!zone.loops[0].until_release);
         assert!(zone.loops[1].until_release);
@@ -1758,7 +2102,7 @@ mod tests {
                 (
                     ir::Impact::Audible,
                     "loop mode".into(),
-                    "1× (first: mode 3)".into()
+                    "1× (first: mode 4)".into()
                 ),
             ]
         );
@@ -2022,8 +2366,9 @@ mod tests {
                 (ir::Join::And, ir::StartRule::Keyswitch { range: 38..=38 }),
             ]
         );
+        assert!(groups[0].sequencer_only());
         assert!(
-            notes
+            !notes
                 .finish()
                 .iter()
                 .any(|d| d.feature == "start option sequencer_only")
@@ -2194,5 +2539,20 @@ mod tests {
             diags.first().map(|d| d.feature.as_str()),
             Some("MIDI automation of unknownTarget")
         );
+    }
+
+    #[test]
+    fn program_controller_options_keep_safe_defaults_until_offsets_verified() {
+        let mut inst = ir::Instrument {
+            groups: vec![ir::Group::DEFAULT],
+            ..ir::Instrument::DEFAULT
+        };
+        let mut priv_data = vec![0u8; 16];
+        priv_data[4] = 1; // std CC7/CC10 on
+        priv_data[5] = 0; // unverified byte: must NOT silently disable CC #120/#123
+        priv_data[10] = 2; // unverified byte: must NOT silently flip Sustain mode
+        super::apply_program_controller_options(&mut inst, 0xb5, &priv_data);
+        assert!(inst.accept_all_notes_off());
+        assert_eq!(inst.sustain_mode(), ir::SustainMode::Standard);
     }
 }

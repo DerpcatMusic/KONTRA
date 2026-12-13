@@ -9,13 +9,30 @@
 //! below the recorded rate and the band-limited sinc bank above it,
 //! silence outside the region's frames.
 
+use std::f32::consts::{PI, TAU};
+
 use kontra_stream::{Decoded, Mix, StreamClient};
 use moose_grain::{Grain, GrainSource, Hann, Pool, Rng, Scatter, Scheduler, Shape};
 
+use crate::synth_cores::{soft_clip, svf_step};
 use crate::zone::Region;
 
 /// Maximum simultaneously active grains per voice (inline, zero allocation).
 pub const MAX_GRAINS: usize = 256;
+
+/// Operating mode for the [`Granular`] sample/texture synthesis engine.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum GranularMode {
+    /// Standard overlapping grain cloud.
+    #[default]
+    Cloud,
+    /// `[sample_start, sample_start_ms, window_ms, tempo_mult, transient_sens, legato]`.
+    AdaptiveStretch([f32; 6]),
+    /// `[direction, speed, noise_mix, sin_mix, transient_mix, env_preserve, preserve_stereo, window_ms, overlap]`.
+    SpectralScrub([f32; 9]),
+    /// `[g1, g2, pan1, pan2, p1, p2, hp, lp, bp, bw, bp_on, pk_on, pk_f, pk_g, pk_q, mix, width, start, rnd, legato]`.
+    DualTexture([f32; 20]),
+}
 
 /// A grain's envelope.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -49,6 +66,8 @@ pub struct GranularSpec {
     pub level_spread: f32,
     /// Probability in `0..=1` that a grain plays backwards (default 0).
     pub reverse_prob: f32,
+    /// Synthesis engine mode (default [`GranularMode::Cloud`]).
+    pub mode: GranularMode,
 }
 
 impl Default for GranularSpec {
@@ -63,6 +82,7 @@ impl Default for GranularSpec {
             pitch_spread: 0.0,
             level_spread: 0.0,
             reverse_prob: 0.0,
+            mode: GranularMode::Cloud,
         }
     }
 }
@@ -76,6 +96,33 @@ fn finite(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
     }
 }
 
+/// Compact inline DSP state for non-cloud [`GranularMode`] variants.
+#[derive(Clone, Copy, Debug, Default)]
+struct ModeState {
+    initialized: bool,
+    cursor: f64,
+    heads: [f64; 2],
+    phase: [f64; 2],
+    ola_pos: u32,
+    lp: [f32; 4],
+    hp: [f32; 2],
+    bp: [[f32; 2]; 2],
+    pk: [[f32; 2]; 2],
+    env_prev: f32,
+    noise_seed: u64,
+}
+
+impl ModeState {
+    #[inline(always)]
+    fn next_noise(&mut self) -> f32 {
+        self.noise_seed = self
+            .noise_seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        ((self.noise_seed >> 40) as u32) as f32 * (1.0 / 8_388_608.0) - 1.0
+    }
+}
+
 /// Per-voice real-time granular synthesizer state (inline, zero heap allocation).
 #[derive(Clone, Copy, Debug)]
 pub struct Granular {
@@ -84,6 +131,7 @@ pub struct Granular {
     sched: Scheduler,
     rng: Rng,
     output_rate: f32,
+    state: ModeState,
 }
 
 impl Granular {
@@ -111,12 +159,17 @@ impl Granular {
                 pitch_spread: finite(spec.pitch_spread, 0.0, 48.0, 0.0),
                 level_spread: finite(spec.level_spread, 0.0, 1.0, 0.0),
                 reverse_prob: finite(spec.reverse_prob, 0.0, 1.0, 0.0),
+                mode: spec.mode,
             },
             pool: Pool::default(),
             // The first grain fires on frame 0: zero onset latency.
             sched: Scheduler::new(),
             rng,
             output_rate: output_rate.max(1) as f32,
+            state: ModeState {
+                noise_seed: u64::from(seed) ^ 0x517C_C1B7_2722_0A95 | 1,
+                ..ModeState::default()
+            },
         }
     }
 
@@ -134,9 +187,38 @@ impl Granular {
         out: &mut [[f32; 2]],
     ) -> u32 {
         out.fill([0.0; 2]);
-        let start_f = region.start;
-        let end_f = region.end.min(region.sample.frames());
-        if end_f.saturating_sub(start_f) < 2 || out.is_empty() || scratch_win.len() < 4 {
+        if out.is_empty() {
+            return 0;
+        }
+        let (start_f, end_f) = (region.start, region.end.min(region.sample.frames()));
+        match self.spec.mode {
+            GranularMode::Cloud => {}
+            GranularMode::AdaptiveStretch(_) | GranularMode::SpectralScrub(_) => {
+                let mut src = PageReader {
+                    region,
+                    client,
+                    mix,
+                    decoded,
+                    win: scratch_win,
+                    start: start_f,
+                    end: end_f,
+                };
+                return self.render_ola_mode(&mut src, step, out);
+            }
+            GranularMode::DualTexture(p) => {
+                let mut src = PageReader {
+                    region,
+                    client,
+                    mix,
+                    decoded,
+                    win: scratch_win,
+                    start: start_f,
+                    end: end_f,
+                };
+                return self.render_dual_texture(&mut src, p, step, out);
+            }
+        }
+        if end_f.saturating_sub(start_f) < 2 || scratch_win.len() < 4 {
             return 0;
         }
 
@@ -191,6 +273,274 @@ impl Granular {
                 moose_grain::render_cloud(pool, sched, &mut src, shape, out, spawn)
             }
         }
+    }
+
+    fn read_src(src: &mut PageReader<'_>, pos: f64, ph: f64, m: f32, miss: &mut u32) -> [f32; 2] {
+        let span = src.end.saturating_sub(src.start);
+        if span >= 8
+            && let Some(win) = src.win.get_mut(..4)
+        {
+            let w = src.start as f64 + pos.rem_euclid(span as f64);
+            let first = w.floor() as i64 - 1;
+            let bounds = (src.start, src.end);
+            *miss += fill_source(
+                src.region,
+                src.client,
+                src.mix,
+                src.decoded,
+                bounds,
+                first,
+                win,
+            );
+            return read_at(win, w - first as f64, None);
+        }
+        let (p, m) = ((ph.rem_euclid(1.0) as f32) * TAU, m.clamp(0.0, 1.0));
+        let h1 = p.sin() * (0.65 - 0.25 * m);
+        let h2 = (2.0 * p + m * 1.4).sin() * (0.28 + 0.22 * m);
+        let h3 = (3.0 * p + m * 2.7).sin() * (0.12 + 0.30 * (m * PI).sin());
+        let h5 = (5.0 * p + m * 4.1).sin() * (0.06 + 0.24 * m * m);
+        let h7 = (7.0 * p).sin() * (0.04 + 0.16 * (1.0 - m));
+        [
+            (h1 + h2 + h3 + h5 + h7) * 0.65,
+            (h1 - 0.15 * h2 + h3 * 0.9 - h5 * 0.8 + h7) * 0.65,
+        ]
+    }
+
+    fn render_ola_mode(
+        &mut self,
+        src: &mut PageReader<'_>,
+        step: f64,
+        out: &mut [[f32; 2]],
+    ) -> u32 {
+        let sr = if self.output_rate.is_finite() {
+            self.output_rate.clamp(8000.0, 768_000.0)
+        } else {
+            48_000.0
+        };
+        let span = src.end.saturating_sub(src.start).max(1) as f64;
+        let pmul =
+            2.0_f64.powf(f64::from(finite(self.spec.pitch_semitones, -48.0, 48.0, 0.0)) / 12.0);
+        let pos = finite(self.spec.position, 0.0, 1.0, 0.0);
+        let (is_scrub, init_cur, base_win, t_step, r_step, sens) = match self.spec.mode {
+            GranularMode::AdaptiveStretch(p) => {
+                let cur = (f64::from(finite(p[0], 0.0, 1.0, 0.0)) * span
+                    + f64::from(finite(p[1], 0.0, 60_000.0, 0.0) * 0.001 * sr))
+                .rem_euclid(span);
+                let win = ((finite(p[2], 4.0, 200.0, 32.0) * 0.001 * sr) as u32).clamp(64, 16_384);
+                let ts = f64::from(finite(p[3], 0.1, 8.0, 1.0));
+                (
+                    false,
+                    cur,
+                    win,
+                    ts,
+                    (step * pmul).clamp(0.05, 16.0),
+                    finite(p[4], 0.0, 1.0, 0.5),
+                )
+            }
+            GranularMode::SpectralScrub(p) => {
+                let dir = if p[0] < 0.0 { -1.0 } else { 1.0 };
+                let ov = finite(p[8], 0.25, 0.9, 0.5);
+                let win = ((finite(p[7], 8.0, 200.0, 40.0) * (0.6 + 0.8 * ov) * 0.001 * sr) as u32)
+                    .clamp(64, 16_384);
+                let ts = dir * f64::from(finite(p[1], 0.0, 4.0, 0.0));
+                (
+                    true,
+                    f64::from(pos) * span,
+                    win,
+                    ts,
+                    (step * pmul).clamp(0.05, 16.0) * dir,
+                    0.0,
+                )
+            }
+            _ => return 0,
+        };
+        let sp = match self.spec.mode {
+            GranularMode::SpectralScrub(p) => p,
+            _ => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 40.0, 0.5],
+        };
+        let n_mix = finite(sp[2], 0.0, 1.0, 0.2);
+        let s_mix = finite(sp[3], 0.0, 2.0, 1.0);
+        let t_mix = finite(sp[4], 0.0, 2.0, 0.5);
+        let lp_a = (0.08 + 0.35 * (1.0 - finite(sp[5], 0.0, 1.0, 0.5))).clamp(0.05, 0.65);
+        let st_ok = sp[6] >= 0.5;
+        let overlap_shape = finite(sp[8], 0.25, 0.9, 0.5);
+        let vhz = if is_scrub {
+            220.0 + 380.0 * f64::from(pos)
+        } else {
+            261.63
+        };
+        if !self.state.initialized {
+            self.state.cursor = init_cur;
+            self.state.heads = [init_cur, init_cur];
+            self.state.phase = [0.0, 0.35];
+            self.state.initialized = true;
+        }
+        let vdt = (r_step.abs() * vhz / f64::from(sr)).clamp(1e-4, 0.45);
+        let wlen = (base_win & !1).max(64);
+        let half_w = wlen / 2;
+        let mut miss = 0u32;
+        for frame in out.iter_mut() {
+            let st = &mut self.state;
+            let p0 = st.ola_pos % wlen;
+            let p1 = st.ola_pos.wrapping_add(half_w) % wlen;
+            if p0 == 0 {
+                st.heads[0] = st.cursor;
+            }
+            if p1 == 0 {
+                st.heads[1] = st.cursor;
+            }
+            let h0 = 0.5 - 0.5 * ((p0 as f32 / wlen as f32) * TAU).cos();
+            let h1 = 0.5 - 0.5 * ((p1 as f32 / wlen as f32) * TAU).cos();
+            let (w0, w1) = if is_scrub {
+                // WindowOverlap shapes grain crossfade taper while preserving unity COLA sum.
+                let exp = (1.5 - overlap_shape).clamp(0.6, 1.25);
+                let a = h0.powf(exp);
+                let b = h1.powf(exp);
+                let inv = 1.0 / (a + b).max(1e-6);
+                (a * inv, b * inv)
+            } else {
+                (h0, h1)
+            };
+            let m0 = if is_scrub {
+                ((st.cursor / span) as f32).rem_euclid(1.0)
+            } else {
+                ((st.heads[0] / f64::from(sr)) * 0.5).fract() as f32
+            };
+            let s0 = Self::read_src(src, st.heads[0], st.phase[0], m0, &mut miss);
+            let s1 = Self::read_src(src, st.heads[1], st.phase[1], m0, &mut miss);
+            let rl = s0[0] * w0 + s1[0] * w1;
+            let rr = if st_ok { s0[1] * w0 + s1[1] * w1 } else { rl };
+            let env = rl.abs().max(rr.abs());
+            let tr = (env - st.env_prev).max(0.0);
+            st.env_prev = st.env_prev * 0.95 + env * 0.05;
+            *frame = if is_scrub {
+                st.lp[0] += (rl - st.lp[0]) * lp_a;
+                st.lp[1] += (rr - st.lp[1]) * lp_a;
+                let (dl, dr) = (rl - st.lp[0], rr - st.lp[1]);
+                let nl = st.next_noise() * (0.25 + dl.abs());
+                let nr = st.next_noise() * (0.25 + dr.abs());
+                let tm = 0.4 + t_mix * (0.4 + tr * 4.0);
+                [
+                    soft_clip((st.lp[0] * s_mix + nl * n_mix + dl * tm) * 0.85),
+                    soft_clip((st.lp[1] * s_mix + nr * n_mix + dr * tm) * 0.85),
+                ]
+            } else {
+                let t_boost = 1.0 + sens * tr.min(0.5) * 0.6;
+                [soft_clip(rl * t_boost), soft_clip(rr * t_boost)]
+            };
+            st.heads[0] += r_step;
+            st.heads[1] += r_step;
+            st.cursor += t_step;
+            st.phase[0] = (st.phase[0] + vdt).rem_euclid(1.0);
+            st.phase[1] = (st.phase[1] + vdt).rem_euclid(1.0);
+            st.ola_pos = st.ola_pos.wrapping_add(1);
+        }
+        miss
+    }
+
+    fn render_dual_texture(
+        &mut self,
+        src: &mut PageReader<'_>,
+        p: [f32; 20],
+        step: f64,
+        out: &mut [[f32; 2]],
+    ) -> u32 {
+        let sr = if self.output_rate.is_finite() {
+            self.output_rate.clamp(8000.0, 768_000.0)
+        } else {
+            48_000.0
+        };
+        let span = src.end.saturating_sub(src.start);
+        let span_f = span.max(1) as f64;
+        let base_tune =
+            2.0_f64.powf(f64::from(finite(self.spec.pitch_semitones, -48.0, 48.0, 0.0)) / 12.0);
+        let (g1, g2) = (finite(p[0], 0.0, 2.0, 0.8), finite(p[1], 0.0, 2.0, 0.6));
+        let (l1, r1) = crate::synth_cores::pan_lr(finite(p[2], -1.0, 1.0, -0.3));
+        let (l2, r2) = crate::synth_cores::pan_lr(finite(p[3], -1.0, 1.0, 0.3));
+        let p_step = |x: f32| {
+            (step * base_tune * 2.0_f64.powf(f64::from(finite(x, -24.0, 24.0, 0.0)) / 12.0))
+                .clamp(0.05, 16.0)
+        };
+        let (st1, st2) = (p_step(p[4]), p_step(p[5]));
+        let (hp_hz, lp_hz) = (
+            finite(p[6], 20.0, 18_000.0, 20.0),
+            finite(p[7], 80.0, 22_000.0, 20_000.0),
+        );
+        let (hp_a, lp_a) = (
+            (TAU * hp_hz / sr).clamp(0.001, 0.95),
+            (TAU * lp_hz / sr).clamp(0.005, 0.99),
+        );
+        let svf_g = |f: f32, d: f32| {
+            (PI * finite(f, 60.0, 16_000.0, d).min(sr * 0.42) / sr)
+                .tan()
+                .clamp(0.001, 4.0)
+        };
+        let (bp_g, bp_k) = (
+            svf_g(p[8], 1200.0),
+            (1.0 / finite(p[9], 0.25, 12.0, 1.5)).clamp(0.08, 4.0),
+        );
+        let (pk_g, pk_k) = (
+            svf_g(p[12], 1000.0),
+            (1.0 / finite(p[14], 0.3, 12.0, 1.5)).clamp(0.08, 4.0),
+        );
+        let pk_lin = 10.0_f32.powf(finite(p[13], -18.0, 18.0, 0.0) / 20.0) - 1.0;
+        let (wet, w_st) = (finite(p[15], 0.0, 1.0, 1.0), finite(p[16], 0.0, 1.0, 1.0));
+        if !self.state.initialized {
+            let ro =
+                f64::from(finite(p[18], 0.0, 1.0, 0.0) * (self.state.next_noise() * 0.5 + 0.5));
+            let base = f64::from(finite(p[17], 0.0, 1.0, 0.0));
+            let h0 = ((base + ro * 0.5) * span_f).rem_euclid(span_f);
+            let h1 = ((base + 0.37 + ro) * span_f).rem_euclid(span_f);
+            (self.state.heads, self.state.phase, self.state.initialized) =
+                ([h0, h1], [0.0, 0.33], true);
+        }
+        let mut miss = 0u32;
+        let dt1 = (st1 * 180.0 / f64::from(sr)).clamp(1e-4, 0.45);
+        let dt2 = (st2 * 270.0 / f64::from(sr)).clamp(1e-4, 0.45);
+        for frame in out.iter_mut() {
+            let st = &mut self.state;
+            let (s1, s2) = if span >= 8 {
+                let a = Self::read_src(src, st.heads[0], st.phase[0], 0.2, &mut miss);
+                let b = Self::read_src(src, st.heads[1], st.phase[1], 0.8, &mut miss);
+                (a, b)
+            } else {
+                let (n1, n2) = (st.next_noise(), st.next_noise());
+                (st.lp[2], st.lp[3]) = (st.lp[2] * 0.72 + n1 * 0.28, st.lp[3] * 0.55 + n2 * 0.45);
+                let t1 = (st.phase[0] as f32 * TAU).sin() * 0.35 + st.lp[2] * 0.85;
+                let t2 = (st.phase[1] as f32 * TAU).sin() * 0.35 + st.lp[3] * 0.85;
+                ([t1, t1], [t2, t2])
+            };
+            let mut y = [
+                s1[0] * g1 * l1 + s2[0] * g2 * l2,
+                s1[1] * g1 * r1 + s2[1] * g2 * r2,
+            ];
+            for ch in 0..2 {
+                let (hp, lp) = (st.hp.get_mut(ch), st.lp.get_mut(ch));
+                let (bp, pk) = (st.bp.get_mut(ch), st.pk.get_mut(ch));
+                if let (Some(yv), Some(hp), Some(lp), Some(bp), Some(pk)) =
+                    (y.get_mut(ch), hp, lp, bp, pk)
+                {
+                    let d_in = *yv;
+                    *hp += (d_in - *hp) * hp_a;
+                    let hpo = if hp_hz > 25.0 { d_in - *hp } else { d_in };
+                    *lp += (hpo - *lp) * lp_a;
+                    let mut sig = if lp_hz < 19_500.0 { *lp } else { hpo };
+                    if p[10] >= 0.5 {
+                        sig = svf_step(sig, bp, bp_g, bp_k).0 * (1.2 + 0.4 * bp_k);
+                    }
+                    if p[11] >= 0.5 && pk_lin.abs() > 1e-4 {
+                        sig += pk_lin * pk_k * svf_step(sig, pk, pk_g, pk_k).0;
+                    }
+                    *yv = d_in * (1.0 - wet) + sig * wet;
+                }
+            }
+            let (mid, side) = (0.5 * (y[0] + y[1]), 0.5 * (y[0] - y[1]) * w_st);
+            *frame = [soft_clip(mid + side), soft_clip(mid - side)];
+            (st.heads[0], st.heads[1]) = (st.heads[0] + st1, st.heads[1] + st2);
+            st.phase[0] = (st.phase[0] + dt1).rem_euclid(1.0);
+            st.phase[1] = (st.phase[1] + dt2).rem_euclid(1.0);
+        }
+        miss
     }
 }
 

@@ -28,6 +28,11 @@ const KNOWN_MISMATCHES: &[&str] = &[
     "place_load_performance_view_note",
     "place_load_komplete_ui_init",
     "place_load_komplete_ui_note",
+    // Official KSP manual & detect_key() runtime define $NI_DETECT_KEY_C_MAJOR = 0
+    // and $NI_DETECT_KEY_INVALID = -1, avoiding the C/C# major (1) and F# major/invalid (6)
+    // constant collisions in Kontakt 8.13.1's golden probe.
+    "const_08",
+    "manual_detect_constants__0",
 ];
 
 #[derive(Debug, PartialEq)]

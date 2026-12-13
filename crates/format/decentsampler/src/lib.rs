@@ -7,6 +7,7 @@
 mod effects;
 mod modulators;
 mod translate;
+pub mod ui;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -82,6 +83,44 @@ pub fn translate_xml(
         return Err(Error::MissingRoot);
     }
     Ok(translate::translate(root, base_dir, probe))
+}
+
+/// Parses the `<ui>` element of a `.dspreset` XML document, if present.
+///
+/// # Errors
+/// Returns [`Error::Xml`] on malformed XML or [`Error::MissingRoot`] if the
+/// document root is not `<DecentSampler>`.
+pub fn parse_ui_xml(xml: &str) -> Result<Option<ui::UiSpec>, Error> {
+    let doc = roxmltree::Document::parse(xml)?;
+    let root = doc.root_element();
+    if !root.has_tag_name("DecentSampler") {
+        return Err(Error::MissingRoot);
+    }
+    Ok(root
+        .children()
+        .find(|n| n.is_element() && n.has_tag_name("ui"))
+        .map(ui::parse_ui))
+}
+
+/// Reads a `.dspreset` file from disk and parses its `<ui>` element, if present.
+///
+/// # Errors
+/// Returns [`Error::Io`] if the file cannot be read, [`Error::Xml`] if the XML
+/// is malformed, or [`Error::MissingRoot`] if `<DecentSampler>` is absent.
+pub fn load_ui(path: &Path) -> Result<Option<ui::UiSpec>, Error> {
+    let bytes = std::fs::read(path).map_err(|source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let stripped = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let xml = String::from_utf8_lossy(stripped);
+    parse_ui_xml(&xml)
+}
+
+/// Returns `true` if `path` has the `.dspreset` extension.
+#[must_use]
+pub fn is_dspreset(path: &Path) -> bool {
+    is_dspreset_extension(path)
 }
 
 fn is_dspreset_extension(path: &Path) -> bool {

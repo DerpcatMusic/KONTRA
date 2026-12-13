@@ -256,11 +256,12 @@ pub(super) fn picture_size(
     scale: f64,
 ) -> model::Size {
     // A handle keeps its own size to ride its track; an unstretched highlight
-    // keeps its own overlay size. Otherwise honor `tree.picture_sizing`.
+    // keeps its own overlay size. Otherwise honor `tree.picture_sizing` and `ImageFit`.
+    let fit = tree.image_fit(w, use_.asset);
     let size = match (use_.role, meta.size) {
         (Role::Handle, Some(own)) => own,
         (Role::Highlight, Some(own)) if !meta.stretch[0] && !meta.stretch[1] => own,
-        _ => drawn_for(tree.picture_sizing, w, use_.role, raw, meta),
+        _ => drawn_for(tree.picture_sizing, raw, meta, fit),
     };
     let edges = snapped(raw.x, raw.y + above, raw.width, raw.height, scale);
     let fills = |own: f64, of: f64| (own - of).abs() < 1e-9;
@@ -279,29 +280,39 @@ pub(super) fn picture_size(
     }
 }
 
-/// A picture's 1x drawn size: under `IntrinsicWhenUnstretched` (Kontakt) it
-/// takes its frame's own size along each axis it does not stretch; under
-/// `PreserveAuthoredRect` (UVI/Toontrack) it fills the widget's authored rect
-/// (except unstretched panel backgrounds, which keep their natural top-left size).
+/// A picture's 1x drawn size: honors explicit [`model::ImageFit`], keeps
+/// intrinsic size when `m.stretch == [false, false]` (including under
+/// `PreserveAuthoredRect` for unstretched / `DoNotResize` widgets), and
+/// otherwise sizes along each axis according to `sizing` and `m.stretch`.
 fn drawn_for(
     sizing: model::PictureSizing,
-    w: &model::Widget,
-    role: Role,
     r: model::Rect,
     m: model::ImageMeta,
+    fit: model::ImageFit,
 ) -> model::Size {
-    let keep_panel_intrinsic =
-        matches!(w.kind, Kind::Panel) && role == Role::Background && !m.stretch[0] && !m.stretch[1];
-    if sizing == model::PictureSizing::PreserveAuthoredRect && !keep_panel_intrinsic {
+    let own = m.size.unwrap_or(model::Size {
+        width: r.width,
+        height: r.height,
+    });
+    match fit {
+        model::ImageFit::Intrinsic => return own,
+        model::ImageFit::Contain | model::ImageFit::Cover => {
+            return model::Size {
+                width: r.width,
+                height: r.height,
+            };
+        }
+        model::ImageFit::Fill => {}
+    }
+    if sizing == model::PictureSizing::PreserveAuthoredRect {
+        if !m.stretch[0] && !m.stretch[1] {
+            return own;
+        }
         return model::Size {
             width: r.width,
             height: r.height,
         };
     }
-    let own = m.size.unwrap_or(model::Size {
-        width: r.width,
-        height: r.height,
-    });
     model::Size {
         width: if m.stretch[0] { r.width } else { own.width },
         height: if m.stretch[1] { r.height } else { own.height },

@@ -214,15 +214,16 @@ impl Plate {
             return;
         }
         self.last = Some(s);
+        use kontra_dsp_core::finite_clamp;
         let rate = self.rate;
-        let t60 = s.seconds.clamp(0.1, 30.0);
+        let t60 = finite_clamp(s.seconds, 0.1, 30.0, 2.0);
         let inv_t60 = -3.0 / t60;
         // Low shelf gain below 160 Hz (clamped <= 0 dB per pass so feedback stays bounded).
-        let low_db = s.low_shelf_db.clamp(-30.0, 6.0);
+        let low_db = finite_clamp(s.low_shelf_db, -30.0, 6.0, 0.0);
         // Per-pass shelf scaling derived from low shelf and high damping controls.
         let low_per_s = (low_db / 4.2).clamp(-6.5, 0.4);
-        let hd = s.damping.clamp(0.0, 1.0);
-        let damp_hz = s.high_cut_hz.clamp(1000.0, 0.48 * rate);
+        let hd = finite_clamp(s.damping, 0.0, 1.0, 0.5);
+        let damp_hz = finite_clamp(s.high_cut_hz, 1000.0, (0.48 * rate).max(1000.0), 8000.0);
         let damp_gain = fast_pow10_f32((1.0 - hd) * 0.2 - 0.2).clamp(0.2, 1.0);
         let (hb0, hb1, ha1) = design_shelf(damp_hz, rate, 1.0, damp_gain);
         self.high.b0.fill(hb0);
@@ -251,7 +252,7 @@ impl Plate {
         }
 
         // Four-group constant-power stereo panning law.
-        let st = s.stereo.clamp(0.0, 1.0);
+        let st = finite_clamp(s.stereo, 0.0, 1.0, 1.0);
         let angles = [
             ((1.0 - 2.0 * st) * FRAC_PI_4).max(0.0),
             (1.0 - st) * FRAC_PI_4,
@@ -265,8 +266,8 @@ impl Plate {
         }
 
         let max_pre = self.predelay.len().saturating_sub(2) as f32;
-        self.pre_frames =
-            (s.predelay_ms.clamp(0.0, MAX_PREDELAY_MS) * 0.001 * rate).clamp(0.0, max_pre.max(0.0));
+        self.pre_frames = (finite_clamp(s.predelay_ms, 0.0, MAX_PREDELAY_MS, 0.0) * 0.001 * rate)
+            .clamp(0.0, max_pre.max(0.0));
     }
 
     /// Clears all delay lines and filter states.

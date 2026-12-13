@@ -136,6 +136,8 @@ impl Vm {
         #[must_use] code fn last_turns(&self) -> u32 = 0;
         /// Current wait epoch of coroutine `co`.
         #[must_use] both fn wait_epoch(&self, co: CoId) -> Option<u32>;
+        /// Advances wait epoch of coroutine `co` to invalidate earlier queued resumes.
+        both fn bump_wait_epoch(&mut self, co: CoId) -> Option<u32>;
         #[must_use] code fn cell(&self, n: usize) -> Option<i64> = None;
         code fn set_cell(&mut self, n: usize, value: i64);
         code fn set_text(&mut self, n: usize, value: Text);
@@ -150,6 +152,8 @@ impl Vm {
         foreign fn spawned(&mut self) -> Option<(CoId, Option<u64>)> = None;
         /// As [`Machine::stage_widget`]; the interpreter has no own widgets.
         foreign fn stage_widget(&mut self, n: u32, value: f64, cell: Option<u32>);
+        /// As [`Machine::stage_widget_text`]; the interpreter has no own widgets.
+        foreign fn stage_widget_text(&mut self, n: u32, text: &str);
         #[must_use] foreign fn widget(&self, n: u32) -> Option<WidgetLook> = None;
         /// Copy an own widget's array cells into preallocated storage.
         foreign fn widget_cells(&self, n: u32, out: &mut [f64]) -> bool = false;

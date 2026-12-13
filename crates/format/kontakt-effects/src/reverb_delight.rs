@@ -1,18 +1,9 @@
 //! Reverb Delight (module `0x7a`, saved v`0x10`, `$EFFECT_TYPE_REVERBDELIGHT` = 71).
-//!
-//! Field order (`fx_raum_delight_psyche_vibrato_phasis_replika.tsv:103-117` +
-//! native schema): `0: volume, 1: treble, 2: bass, 3: bright, 4: trem_speed,
-//! 5: trem_depth, 6: trem_sag, 7: trem_on, 8: verb_type (0|1), 9: verb_volume,
-//! 10: verb_on, 11: mono, 12..15: trem_speed_unit_beats, trem_speed_free,
-//! trem_sync_unk, trem_sync_flag`.
-
-use kontra_ir as ir;
-
 use crate::module::{
     Cursor, KNOBS, MixMode, Module, RAW_LAW, UNIT_LAW, exp_range, ids, knob_row, unit,
 };
+use kontra_ir as ir;
 
-/// Saved state of Reverb Delight (`0x7a`, 49 bytes).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReverbDelight {
     pub volume: f32,
@@ -83,9 +74,8 @@ pub fn saved(version: u16, public: &[u8]) -> Option<ReverbDelight> {
 #[must_use]
 pub fn effect(d: ReverbDelight) -> ir::EffectKind {
     let verb_type = match d.verb_type {
-        1 => ir::DelightType::Plate,
-        2 => ir::DelightType::Algorithmic,
-        _ => ir::DelightType::Spring,
+        1 => ir::DelightType::SpringB,
+        _ => ir::DelightType::SpringA,
     };
     let trem_rate = if d.trem_sync_flag && d.trem_speed_unit_beats > 0.0 {
         ir::Rate::Beats(d.trem_speed_unit_beats)
@@ -157,7 +147,6 @@ pub static MODULE: Module = Module {
     },
 };
 
-/// Knob model for a decoded `Reverb Delight` state.
 #[must_use]
 pub fn model(d: ReverbDelight) -> ir::KnobModel {
     let unit_val = if d.trem_sync_flag {
@@ -182,28 +171,30 @@ pub fn model(d: ReverbDelight) -> ir::KnobModel {
     ])
 }
 
-/// Fresh [`ir::SlotType`] for script loading.
 #[must_use]
 pub fn slot_type() -> ir::SlotType {
     MODULE.slot_type_model(model(INIT))
 }
 
-/// KSP `$ENGINE_PAR_REVERBDELIGHT_*` knob laws covering all 13 Reverb Delight parameters.
 #[must_use]
 pub fn rows() -> Vec<(&'static str, ir::KnobTarget, ir::Law)> {
-    vec![
-        knob_row("$ENGINE_PAR_REVERBDELIGHT_VOLUME", 0, UNIT_LAW),
-        knob_row("$ENGINE_PAR_REVERBDELIGHT_TREBLE", 1, UNIT_LAW),
-        knob_row("$ENGINE_PAR_REVERBDELIGHT_BASS", 2, UNIT_LAW),
-        knob_row("$ENGINE_PAR_REVERBDELIGHT_BRIGHT", 3, RAW_LAW),
-        knob_row("$ENGINE_PAR_REVERBDELIGHT_TREM_SPEED", 4, UNIT_LAW),
-        knob_row("$ENGINE_PAR_REVERBDELIGHT_TREM_DEPTH", 5, UNIT_LAW),
-        knob_row("$ENGINE_PAR_REVERBDELIGHT_TREM_SAG", 6, UNIT_LAW),
-        knob_row("$ENGINE_PAR_REVERBDELIGHT_TREM_ON", 7, RAW_LAW),
-        knob_row("$ENGINE_PAR_REVERBDELIGHT_VERB_TYPE", 8, RAW_LAW),
-        knob_row("$ENGINE_PAR_REVERBDELIGHT_VERB_VOLUME", 9, UNIT_LAW),
-        knob_row("$ENGINE_PAR_REVERBDELIGHT_VERB_ON", 10, RAW_LAW),
-        knob_row("$ENGINE_PAR_REVERBDELIGHT_MONO", 11, RAW_LAW),
-        knob_row("$ENGINE_PAR_REVERBDELIGHT_TREM_SPEED_UNIT", 12, RAW_LAW),
-    ]
+    const SPECS: &[(&str, u8, bool)] = &[
+        ("$ENGINE_PAR_REVERBDELIGHT_VOLUME", 0, false),
+        ("$ENGINE_PAR_REVERBDELIGHT_TREBLE", 1, false),
+        ("$ENGINE_PAR_REVERBDELIGHT_BASS", 2, false),
+        ("$ENGINE_PAR_REVERBDELIGHT_BRIGHT", 3, true),
+        ("$ENGINE_PAR_REVERBDELIGHT_TREM_SPEED", 4, false),
+        ("$ENGINE_PAR_REVERBDELIGHT_TREM_DEPTH", 5, false),
+        ("$ENGINE_PAR_REVERBDELIGHT_TREM_SAG", 6, false),
+        ("$ENGINE_PAR_REVERBDELIGHT_TREM_ON", 7, true),
+        ("$ENGINE_PAR_REVERBDELIGHT_VERB_TYPE", 8, true),
+        ("$ENGINE_PAR_REVERBDELIGHT_VERB_VOLUME", 9, false),
+        ("$ENGINE_PAR_REVERBDELIGHT_VERB_ON", 10, true),
+        ("$ENGINE_PAR_REVERBDELIGHT_MONO", 11, true),
+        ("$ENGINE_PAR_REVERBDELIGHT_TREM_SPEED_UNIT", 12, true),
+    ];
+    SPECS
+        .iter()
+        .map(|&(n, i, raw)| knob_row(n, i, if raw { RAW_LAW } else { UNIT_LAW }))
+        .collect()
 }

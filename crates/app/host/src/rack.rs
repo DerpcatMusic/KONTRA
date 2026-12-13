@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 use kontra_engine::{EffectRequest, Engine, Prepared};
@@ -36,16 +36,208 @@ mod picks;
 mod recall;
 mod requests;
 mod trim;
+
+const TRIM_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Schedules `malloc_trim(0)` off the rack lock on a rate-limited background
+/// worker thread so unloading/swapping instruments never stalls UI snapshot
+/// refreshes or rack lock acquisition.
+fn schedule_memory_trim() {
+    use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
+    use std::time::Instant;
+
+    struct TrimState {
+        pending: bool,
+        last_trim: Option<Instant>,
+    }
+
+    static WORKER: LazyLock<Arc<(Mutex<TrimState>, Condvar)>> = LazyLock::new(|| {
+        let state = Arc::new((
+            Mutex::new(TrimState {
+                pending: false,
+                last_trim: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("kontra-trim".into())
+            .spawn(move || {
+                let (lock, cv) = &*worker_state;
+                loop {
+                    let wait = {
+                        let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        while !st.pending {
+                            st = cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+                        }
+                        if let Some(last) = st.last_trim {
+                            let elapsed = last.elapsed();
+                            if elapsed < TRIM_COOLDOWN {
+                                Some(TRIM_COOLDOWN - elapsed)
+                            } else {
+                                st.pending = false;
+                                st.last_trim = Some(Instant::now());
+                                None
+                            }
+                        } else {
+                            st.pending = false;
+                            st.last_trim = Some(Instant::now());
+                            None
+                        }
+                    };
+                    if let Some(rem) = wait {
+                        let st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        let _ = cv.wait_timeout(st, rem);
+                        continue;
+                    }
+                    trim::release_freed_memory();
+                }
+            });
+        state
+    });
+
+    let (lock, cv) = &**WORKER;
+    let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    if !st.pending {
+        st.pending = true;
+        cv.notify_one();
+    }
+}
 pub use audio::RackAudio;
 pub use command::Command;
 pub use hold::{HOLD_STEPS, Hold};
-pub use macros::{Control, MACROS, MacroTarget, STEPS, Scale};
+pub use macros::{CcBinding, CcRoute, Control, MACROS, MAX_CC_ROUTES, MacroTarget, STEPS, Scale};
 
 /// A part's attack delays as auto-align measured them, by velocity range.
 pub type Delays = Vec<(u8, Option<f32>, Option<f32>)>;
 
-/// Stereo outputs a rack renders: one pair per part at most.
-pub const OUTPUTS: usize = MAX_PARTS;
+/// Stereo outputs a rack renders: 16 stereo pairs (32 channels, matching
+/// Kontakt's default multi-out layout and AU's 32-channel flat ceiling) while
+/// up to [`MAX_PARTS`] (64) parts route across them.
+pub const OUTPUTS: usize = 16;
+
+/// One armed MIDI CC Learn control awaiting the next incoming MIDI CC.
+#[derive(Clone, Debug)]
+struct CcLearnTarget {
+    part: usize,
+    widget: String,
+    cell: Option<usize>,
+    min: f64,
+    max: f64,
+    steps: Vec<i32>,
+}
+
+/// Returns `(min, max, steps)` if `w` can be learned via MIDI CC (matching
+/// Kontakt's automatable control set: knobs, sliders, value edits, menus,
+/// switches, and `ui_xy` cursor axes — explicitly excluding `ui_button`).
+fn cc_widget_span(
+    w: &kontra_ui_model::Widget,
+    cell: Option<usize>,
+) -> Option<(f64, f64, Vec<i32>)> {
+    use kontra_ui_model::Kind;
+    if !w.automation.allowed {
+        return None;
+    }
+    match &w.kind {
+        Kind::Knob { range, .. } | Kind::Slider { range, .. } | Kind::ValueEdit { range, .. } => {
+            Some((range.min, range.max, Vec::new()))
+        }
+        Kind::Menu { items } => {
+            let values: Vec<i32> = items.iter().map(|i| i.value).collect();
+            let (lo, hi) =
+                (values.iter()).fold((i32::MAX, i32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            (lo < hi).then_some((f64::from(lo), f64::from(hi), values))
+        }
+        Kind::Switch => Some((0.0, 1.0, Vec::new())),
+        Kind::Xy { cursors, .. } => {
+            let axes = ((*cursors).max(1) as usize) * 2;
+            let idx = cell.unwrap_or(0);
+            (idx < axes).then_some((0.0, 1.0, Vec::new()))
+        }
+        Kind::Button { .. } => None,
+        _ => None,
+    }
+}
+
+/// One program stored in a loaded `.nkb` instrument bank on a rack part.
+#[derive(Clone, Debug)]
+pub struct BankEntry {
+    pub program: u8,
+    pub name: String,
+    pub instrument: Arc<ir::Instrument>,
+    pub source_path: Option<PathBuf>,
+}
+
+/// An `.nkb` instrument bank attached to a rack part (up to 128 programs,
+/// switched via MIDI Program Change `0xC0 | ch, program` or UI selector).
+#[derive(Clone, Debug)]
+pub struct Bank {
+    pub active: u8,
+    pub programs: BTreeMap<u8, BankEntry>,
+}
+
+impl Bank {
+    /// Sorted list of `(program_number, name)` pairs for UI readout/selection.
+    #[must_use]
+    pub fn entries(&self) -> Vec<(u8, String)> {
+        self.programs
+            .values()
+            .map(|e| (e.program, e.name.clone()))
+            .collect()
+    }
+}
+
+/// One output or Aux mixer strip decoded from a loaded `.nkm` multi.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultiOutputStrip {
+    pub index: usize,
+    pub name: String,
+    pub channels: u16,
+    /// `-1` on main output strips; 0-based aux index (`0..=3`) on aux strips.
+    pub routing: i16,
+    pub level: f32,
+    pub fx: Vec<Option<ir::Effect>>,
+}
+
+/// Encodes Kontakt's 4-port × 16-channel MIDI port maps into a 64-entry
+/// lookup table mapping incoming `(port * 16 + ch)` to logical port/channel `0..64`.
+///
+/// Kontakt `< 0x77` `.nkm` files store port-local `0..16` indices in each of the
+/// 4 port maps (e.g. identity is `[0..16]` on all 4 ports), whereas `>= 0x77`
+/// stores flat `0..64` logical channels. When ports `1..4` contain only `0..16`
+/// entries, normalize each entry by adding `port * 16`.
+fn encode_midi_port_table(ports: &[Vec<u32>; 4]) -> [u8; 64] {
+    let mut table: [u8; 64] = std::array::from_fn(|i| i as u8);
+    let port_local = ports.get(1..).is_some_and(|rest| {
+        let mut any = false;
+        for chs in rest {
+            for &v in chs.iter().take(16) {
+                any = true;
+                if v >= 16 {
+                    return false;
+                }
+            }
+        }
+        any
+    });
+    for (port, channels) in ports.iter().enumerate() {
+        for (ch, &mapped) in channels.iter().take(16).enumerate() {
+            let src = port * 16 + ch;
+            let normalized = if port_local {
+                mapped.saturating_add((port as u32) * 16)
+            } else {
+                mapped
+            };
+            if let Some(slot) = table.get_mut(src)
+                && let Ok(dst) = u8::try_from(normalized)
+                && dst < 64
+            {
+                *slot = dst;
+            }
+        }
+    }
+    table
+}
 
 /// How a part sounds in the rack.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -89,6 +281,16 @@ pub struct Channels {
     pub edit_frames: Ring<Box<kontra_engine::edit::EditFrame>>,
     pub retired_groups: Ring<Box<command::GroupSwap>>,
     pub retired_scripts: Ring<Box<command::ScriptSwap>>,
+    /// Audio-thread MIDI Program Change notifications `(part, program)` for `.nkb` banks.
+    pub program_changes: Ring<(usize, u8)>,
+    /// Per-part lock-free flag telling `RackAudio` whether a part holds an `.nkb` bank.
+    pub has_bank: [AtomicBool; MAX_PARTS],
+    /// Per-part lock-free UVI Lua MIDI CC filter flags (`enable_*_as_cc`, active bit 3).
+    pub lua_midi_flags: [Arc<AtomicU8>; MAX_PARTS],
+    /// Lock-free flag armed by UI/control thread to capture the next incoming MIDI CC.
+    pub cc_learn_armed: AtomicBool,
+    /// Audio-thread MIDI CC Learn notifications `(cc, channel)` when armed.
+    pub cc_learned: Ring<(u8, u8)>,
     pub meters: MeterCells,
     pub stats: StatCells,
     pub ui_epochs: [AtomicU64; MAX_PARTS],
@@ -97,6 +299,10 @@ pub struct Channels {
     /// Opt-in diagnostic flag gating audio-thread `Instant::now()` stage timing
     /// and click scanning (default `false` in production; perf audit P0-1).
     pub perf_profiling: AtomicBool,
+    /// Whether the plugin editor / interfaces are currently visible (`Interfaces::Shown`).
+    pub interfaces_shown: AtomicBool,
+    /// Whether the Edit tab is open and actively needs `Command::ReadEdit` snapshots.
+    pub edit_open: AtomicBool,
 }
 
 /// A loaded part as the control thread knows it.
@@ -276,11 +482,19 @@ pub struct Rack {
     saves: Option<PathBuf>,
     picks: VecDeque<picks::Parked>,
     interfaces: Interfaces,
+    edit_open: bool,
     native: Vec<native::Native>,
     snapshot_bases: Vec<Option<Arc<kontra_format_kontakt::SnapshotBase>>>,
     lua_runtime: Vec<requests::PartLuaRuntime>,
     known: (u64, Arc<Vec<PathBuf>>),
     multi: Option<PathBuf>,
+    banks: Vec<Option<Bank>>,
+    multi_outputs: Vec<MultiOutputStrip>,
+    multi_midi_ports: Option<[Vec<u32>; 4]>,
+    cc_bindings: Vec<CcBinding>,
+    cc_learn_target: Option<CcLearnTarget>,
+    cc_routes_sent: Vec<Option<CcRoute>>,
+    exported_midi: VecDeque<PathBuf>,
     moved: Vec<(PathBuf, PathBuf)>,
     roots: Arc<Vec<PathBuf>>,
     pub(crate) libraries: Vec<(String, PathBuf, bool)>,
@@ -294,6 +508,7 @@ pub struct Rack {
     loads: loader::Loads,
     looks_sent: u64,
     captures_sent: u64,
+    edit_reads_sent: u64,
 }
 
 /// An instrument read and prepared, ready to install ([`Rack::build_part`]).
@@ -371,6 +586,11 @@ impl Rack {
             edit_frames: Ring::new(2 * MAX_PARTS),
             retired_groups: Ring::new(4 * MAX_PARTS),
             retired_scripts: Ring::new(4 * MAX_PARTS),
+            program_changes: Ring::new(2 * MAX_PARTS),
+            has_bank: std::array::from_fn(|_| AtomicBool::new(false)),
+            lua_midi_flags: std::array::from_fn(|_| Arc::new(AtomicU8::new(0))),
+            cc_learn_armed: AtomicBool::new(false),
+            cc_learned: Ring::new(16),
             typed: Ring::new(16),
             meters: MeterCells::default(),
             stats: StatCells::default(),
@@ -380,6 +600,8 @@ impl Rack {
             perf_profiling: AtomicBool::new(
                 std::env::var_os("KONTRA_PERF_AUDIT").is_some_and(|v| v == "1"),
             ),
+            interfaces_shown: AtomicBool::new(true),
+            edit_open: AtomicBool::new(false),
         });
         let audio = RackAudio::new(Arc::clone(&channels), store.client(), rate, max_block);
         let rack = Self {
@@ -391,6 +613,7 @@ impl Rack {
             picks: VecDeque::new(),
             pending: VecDeque::new(),
             interfaces: Interfaces::Shown,
+            edit_open: false,
             generation: 0,
             native: Vec::new(),
             snapshot_bases: (0..MAX_PARTS).map(|_| None).collect(),
@@ -401,7 +624,15 @@ impl Rack {
             loads: loader::Loads::default(),
             looks_sent: 0,
             captures_sent: 0,
+            edit_reads_sent: 0,
             multi: None,
+            banks: (0..MAX_PARTS).map(|_| None).collect(),
+            multi_outputs: Vec::new(),
+            multi_midi_ports: None,
+            cc_bindings: Vec::new(),
+            cc_learn_target: None,
+            cc_routes_sent: vec![None; MAX_CC_ROUTES],
+            exported_midi: VecDeque::new(),
             moved: Vec::new(),
             roots: Arc::default(),
             libraries: Vec::new(),
@@ -474,6 +705,27 @@ impl Rack {
     #[must_use]
     pub fn captures_sent(&self) -> u64 {
         self.captures_sent
+    }
+
+    #[must_use]
+    pub fn edit_reads_sent(&self) -> u64 {
+        self.edit_reads_sent
+    }
+
+    /// Gates `Command::ReadEdit` readbacks to when the Edit tab / editor actually needs them.
+    pub fn set_edit_open(&mut self, open: bool) {
+        if !self.edit_open && open {
+            for p in self.parts.iter_mut().flatten() {
+                p.editor_state.edit_dirty = true;
+            }
+        }
+        self.edit_open = open;
+        self.channels.edit_open.store(open, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn edit_open(&self) -> bool {
+        self.edit_open
     }
 
     #[must_use]
@@ -551,6 +803,11 @@ impl Rack {
             slot.instrument.name = name.to_string_lossy().into_owned();
         }
         self.install_multi_scripts(Some(path), loaded.scripts);
+        self.apply_multi_metadata(&loaded.outputs, loaded.midi_ports);
+        let main_strips: Vec<&kontra_format_kontakt::OutputStrip> =
+            loaded.outputs.iter().filter(|o| o.routing < 0).collect();
+        let aux_strips: Vec<&kontra_format_kontakt::OutputStrip> =
+            loaded.outputs.iter().filter(|o| o.routing >= 0).collect();
         self.notices.extend(
             loaded
                 .failed
@@ -558,15 +815,95 @@ impl Rack {
                 .map(|f| format!("{}: {f}", path.display())),
         );
         for (at, slot) in (part..MAX_PARTS).zip(loaded.slots) {
-            let mut instrument = slot.instrument;
             let own = path.join(slot.index.to_string());
+            let apply_strip_fx = |inst: &mut ir::Instrument, out_slot: u16| {
+                if let Some(strip) = main_strips
+                    .iter()
+                    .find(|s| s.index == usize::from(out_slot))
+                    .or_else(|| main_strips.get(usize::from(out_slot)))
+                {
+                    for fx in strip.fx.iter().flatten() {
+                        inst.main.push(Some(fx.clone()));
+                    }
+                }
+                for aux in &aux_strips {
+                    let Ok(aux_idx) = usize::try_from(aux.routing) else {
+                        continue;
+                    };
+                    if aux_idx >= 8 {
+                        continue;
+                    }
+                    if let Some(first_fx) = aux.fx.iter().flatten().next() {
+                        if inst.sends.len() <= aux_idx {
+                            inst.sends.resize(aux_idx + 1, None);
+                        }
+                        if let Some(slot_ref) = inst.sends.get_mut(aux_idx)
+                            && slot_ref.is_none()
+                        {
+                            *slot_ref = Some(first_fx.clone());
+                        }
+                    }
+                }
+            };
+            let mut instrument = slot.instrument;
             instrument.source_path = Some(own.clone());
+            apply_strip_fx(&mut instrument, slot.output);
+            let initial_prog = u8::try_from(slot.program).unwrap_or(0).min(127);
+            let bank = if !slot.bank.is_empty() {
+                let mut programs = BTreeMap::new();
+                programs.insert(
+                    initial_prog,
+                    BankEntry {
+                        program: initial_prog,
+                        name: instrument.name.clone(),
+                        instrument: Arc::new(instrument.clone()),
+                        source_path: Some(own.clone()),
+                    },
+                );
+                for (prog_id, mut bank_inst) in slot.bank {
+                    if let Ok(prog) = u8::try_from(prog_id)
+                        && prog <= 127
+                    {
+                        let prog_path = own.join(format!("p{prog}"));
+                        bank_inst.source_path = Some(prog_path.clone());
+                        apply_strip_fx(&mut bank_inst, slot.output);
+                        programs.insert(
+                            prog,
+                            BankEntry {
+                                program: prog,
+                                name: bank_inst.name.clone(),
+                                instrument: Arc::new(bank_inst),
+                                source_path: Some(prog_path),
+                            },
+                        );
+                    }
+                }
+                Some(Bank {
+                    active: initial_prog,
+                    programs,
+                })
+            } else {
+                None
+            };
             self.load_ir(at, instrument, Some(own))?;
+            if let Some(slot_bank) = self.banks.get_mut(at) {
+                *slot_bank = bank;
+            }
+            if let Some(flag) = self.channels.has_bank.get(at) {
+                flag.store(
+                    self.banks.get(at).is_some_and(Option::is_some),
+                    Ordering::Release,
+                );
+            }
             let channel = u8::try_from(slot.channel)
                 .ok()
                 .filter(|&c| c <= 64)
                 .unwrap_or(0);
-            let output = u8::try_from(usize::from(slot.output).min(OUTPUTS - 1)).unwrap_or(0);
+            let resolved_out = main_strips
+                .iter()
+                .position(|s| s.index == usize::from(slot.output))
+                .unwrap_or(usize::from(slot.output));
+            let output = u8::try_from(resolved_out.min(OUTPUTS - 1)).unwrap_or(0);
             if let Some(mix) = self.part(at).map(|p| p.mix) {
                 self.set_mix(
                     at,
@@ -579,6 +916,413 @@ impl Rack {
             }
         }
         Ok(())
+    }
+
+    fn apply_multi_metadata(
+        &mut self,
+        outputs: &[kontra_format_kontakt::OutputStrip],
+        midi_ports: Option<[Vec<u32>; 4]>,
+    ) {
+        self.multi_outputs = outputs
+            .iter()
+            .map(|o| MultiOutputStrip {
+                index: o.index,
+                name: o.name.clone(),
+                channels: o.channels,
+                routing: o.routing,
+                level: o.level,
+                fx: o.fx.clone(),
+            })
+            .collect();
+        let mut gains = [1.0f32; OUTPUTS];
+        for (i, strip) in outputs
+            .iter()
+            .filter(|o| o.routing < 0)
+            .take(OUTPUTS)
+            .enumerate()
+        {
+            if let Some(g) = gains.get_mut(i)
+                && strip.level.is_finite()
+                && strip.level >= 0.0
+            {
+                *g = strip.level;
+            }
+        }
+        self.send(Command::OutputGains(gains));
+        let port_table = midi_ports.as_ref().map(encode_midi_port_table);
+        self.multi_midi_ports = midi_ports;
+        self.send(Command::MidiPorts(port_table));
+    }
+
+    /// Output and Aux strips from the most recently loaded `.nkm` multi.
+    #[must_use]
+    pub fn multi_outputs(&self) -> &[MultiOutputStrip] {
+        &self.multi_outputs
+    }
+
+    /// Port A–D MIDI channel maps from the most recently loaded `.nkm` multi.
+    #[must_use]
+    pub fn multi_midi_ports(&self) -> Option<&[Vec<u32>; 4]> {
+        self.multi_midi_ports.as_ref()
+    }
+
+    /// Applies multi output strips and MIDI port mappings directly (used by `.nkm` loads and tests).
+    pub fn set_multi_routing(
+        &mut self,
+        outputs: &[kontra_format_kontakt::OutputStrip],
+        midi_ports: Option<[Vec<u32>; 4]>,
+    ) {
+        self.apply_multi_metadata(outputs, midi_ports);
+    }
+
+    /// The `.nkb` instrument bank attached to `part`, if any.
+    #[must_use]
+    pub fn bank(&self, part: usize) -> Option<&Bank> {
+        self.banks.get(part).and_then(Option::as_ref)
+    }
+
+    /// Loads an `.nkb`-style bank of `(program, instrument)` entries into `part`
+    /// and activates `initial` (or the first available program).
+    ///
+    /// # Errors
+    /// When `part` is out of range or `entries` is empty.
+    pub fn load_bank(
+        &mut self,
+        part: usize,
+        entries: Vec<(u8, ir::Instrument)>,
+        initial: u8,
+        path: Option<PathBuf>,
+    ) -> Result<(), crate::Error> {
+        check_part(part)?;
+        let mut programs = BTreeMap::new();
+        for (prog, inst) in entries {
+            if prog <= 127 {
+                programs.insert(
+                    prog,
+                    BankEntry {
+                        program: prog,
+                        name: inst.name.clone(),
+                        instrument: Arc::new(inst),
+                        source_path: path.as_ref().map(|p| p.join(format!("p{prog}"))),
+                    },
+                );
+            }
+        }
+        let active = if programs.contains_key(&initial) {
+            initial
+        } else if let Some(&first) = programs.keys().next() {
+            first
+        } else {
+            return Err(crate::Error::Multi(
+                "instrument bank has no programs".into(),
+            ));
+        };
+        let Some(entry) = programs.get(&active).cloned() else {
+            return Ok(());
+        };
+        self.load_ir(part, (*entry.instrument).clone(), entry.source_path)?;
+        if let Some(slot_bank) = self.banks.get_mut(part) {
+            *slot_bank = Some(Bank { active, programs });
+        }
+        if let Some(flag) = self.channels.has_bank.get(part) {
+            flag.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Switches `part` to bank program `program` (0..=127), rebuilding the
+    /// engine on the control thread and click-free crossfading on audio.
+    /// Returns `Ok(true)` when switched, `Ok(false)` when `part` has no bank,
+    /// lacks `program`, or is already on `program`.
+    ///
+    /// # Errors
+    /// When `part` is out of range.
+    pub fn select_bank_program(&mut self, part: usize, program: u8) -> Result<bool, crate::Error> {
+        check_part(part)?;
+        let program = program & 0x7F;
+        let entry = {
+            let Some(bank) = self.banks.get(part).and_then(Option::as_ref) else {
+                return Ok(false);
+            };
+            if bank.active == program {
+                return Ok(false);
+            }
+            let Some(entry) = bank.programs.get(&program) else {
+                return Ok(false);
+            };
+            entry.clone()
+        };
+        let built = Self::build_part(
+            (*entry.instrument).clone(),
+            self.rate,
+            &mut self.store,
+            &self.moved,
+            self.saves.as_deref(),
+            &BTreeMap::new(),
+        );
+        self.install_built(
+            part,
+            built,
+            entry.source_path,
+            &crate::state::LiveSlots::default(),
+            BTreeMap::new(),
+        )?;
+        if let Some(Some(bank)) = self.banks.get_mut(part) {
+            bank.active = program;
+        }
+        Ok(true)
+    }
+
+    /// Arms MIDI CC Learn for `widget` (and optional `cell` axis on `ui_xy`) of `part`.
+    /// Returns `false` if the widget is missing, forbids automation, or is a non-automatable kind (e.g. `ui_button`).
+    pub fn arm_cc_learn(&mut self, part: usize, widget: usize, cell: Option<usize>) -> bool {
+        let Some(p) = self.part(part) else {
+            return false;
+        };
+        let Some(view) = p.view.as_ref() else {
+            return false;
+        };
+        let Some(w) = view.tree().widgets.get(widget) else {
+            return false;
+        };
+        let Some((min, max, steps)) = cc_widget_span(w, cell) else {
+            return false;
+        };
+        while self.channels.cc_learned.recv().is_some() {}
+        self.cc_learn_target = Some(CcLearnTarget {
+            part,
+            widget: w.name.clone(),
+            cell,
+            min,
+            max,
+            steps,
+        });
+        self.channels.cc_learn_armed.store(true, Ordering::Release);
+        true
+    }
+
+    /// Cancels any active MIDI CC Learn armed state.
+    pub fn cancel_cc_learn(&mut self) {
+        self.cc_learn_target = None;
+        self.channels.cc_learn_armed.store(false, Ordering::Release);
+        while self.channels.cc_learned.recv().is_some() {}
+    }
+
+    /// Currently armed MIDI CC Learn target `(part, widget_name, cell)`, if any.
+    #[must_use]
+    pub fn cc_learn_armed(&self) -> Option<(usize, &str, Option<usize>)> {
+        self.cc_learn_target
+            .as_ref()
+            .map(|t| (t.part, t.widget.as_str(), t.cell))
+    }
+
+    /// Binds MIDI CC `binding.cc` (`0..=127`) to a part widget, replacing any
+    /// previous binding for the same `(part, widget, cell)`.
+    pub fn bind_cc(&mut self, mut binding: CcBinding) {
+        binding.cc &= 0x7F;
+        self.cc_bindings.retain(|b| {
+            !(b.part == binding.part && b.widget == binding.widget && b.cell == binding.cell)
+        });
+        self.cc_bindings.push(binding);
+        self.sync_cc_routes();
+    }
+
+    /// Removes any MIDI CC Learn binding targeting `(part, widget, cell)`.
+    pub fn unlearn_cc(&mut self, part: usize, widget: &str, cell: Option<usize>) -> bool {
+        let before = self.cc_bindings.len();
+        self.cc_bindings
+            .retain(|b| !(b.part == part && b.widget == widget && b.cell == cell));
+        let removed = self.cc_bindings.len() != before;
+        if removed {
+            self.sync_cc_routes();
+        }
+        removed
+    }
+
+    /// Removes MIDI CC Learn bindings for one `part`, or all parts when `None`.
+    pub fn clear_cc_bindings(&mut self, part: Option<usize>) {
+        match part {
+            Some(p) => self.cc_bindings.retain(|b| b.part != p),
+            None => self.cc_bindings.clear(),
+        }
+        self.sync_cc_routes();
+    }
+
+    /// Active MIDI CC Learn bindings.
+    #[must_use]
+    pub fn cc_bindings(&self) -> &[CcBinding] {
+        &self.cc_bindings
+    }
+
+    /// Bound MIDI CC number for `(part, widget, cell)`, if any.
+    #[must_use]
+    pub fn cc_binding_for(&self, part: usize, widget: &str, cell: Option<usize>) -> Option<u8> {
+        self.cc_bindings
+            .iter()
+            .find(|b| b.part == part && b.widget == widget && b.cell == cell)
+            .map(|b| b.cc)
+    }
+
+    pub(crate) fn restore_cc_bindings(&mut self, bindings: Vec<CcBinding>) {
+        self.cancel_cc_learn();
+        self.cc_bindings = bindings;
+        self.sync_cc_routes();
+    }
+
+    fn complete_cc_learn(&mut self, cc: u8) {
+        let Some(target) = self.cc_learn_target.take() else {
+            return;
+        };
+        self.channels.cc_learn_armed.store(false, Ordering::Release);
+        self.bind_cc(CcBinding {
+            cc: cc & 0x7F,
+            channel: None,
+            part: target.part,
+            widget: target.widget,
+            cell: target.cell,
+            min: target.min,
+            max: target.max,
+            steps: target.steps,
+        });
+    }
+
+    fn sync_cc_routes(&mut self) {
+        let mut desired: Vec<Option<CcRoute>> = vec![None; MAX_CC_ROUTES];
+        let mut next = 0usize;
+        for b in &self.cc_bindings {
+            let Some(slot) = desired.get_mut(next) else {
+                break;
+            };
+            if let Some(target) = self.cc_target_for(b) {
+                *slot = Some(CcRoute {
+                    cc: b.cc,
+                    channel: b.channel,
+                    target,
+                });
+                next += 1;
+            }
+        }
+        if desired.iter().all(Option::is_none) && self.cc_routes_sent.iter().any(Option::is_some) {
+            self.cc_routes_sent.fill(None);
+            self.send(Command::ClearCcRoutes);
+            return;
+        }
+        let mut diffs = Vec::new();
+        for (idx, (&want, sent)) in desired
+            .iter()
+            .zip(self.cc_routes_sent.iter_mut())
+            .enumerate()
+        {
+            if want != *sent {
+                *sent = want;
+                diffs.push((idx, want));
+            }
+        }
+        for (idx, route) in diffs {
+            self.send(Command::CcRoute { idx, route });
+        }
+    }
+
+    fn cc_target_for(&self, b: &CcBinding) -> Option<MacroTarget> {
+        let part = self.part(b.part)?;
+        let generation = part.script.generation();
+        let view = part.view.as_ref()?;
+        let widget = view
+            .tree()
+            .widgets
+            .iter()
+            .position(|w| w.name == b.widget)?;
+        let w = view.tree().widgets.get(widget)?;
+        cc_widget_span(w, b.cell)?;
+        let (slot, control) = match view.widget(widget) {
+            Some((slot, n)) => match b.cell.and_then(|c| u8::try_from(c).ok()) {
+                Some(cell) => (slot, Control::WidgetCell(n, cell)),
+                None => (slot, Control::Widget(n)),
+            },
+            None => {
+                let (slot, id, _) = view.control(widget, b.min)?;
+                match (&w.kind, &w.value) {
+                    (kontra_ui_model::Kind::Xy { .. }, _) => {
+                        let cell = u8::try_from(b.cell.unwrap_or(0)).ok()?;
+                        (slot, Control::RealCell(id, cell))
+                    }
+                    (_, Some(kontra_ui_model::Value::Real(_))) => (slot, Control::Real(id)),
+                    _ => (slot, Control::Integer(id)),
+                }
+            }
+        };
+        let scale = if b.steps.is_empty() || b.steps.len() > STEPS {
+            Scale::Range {
+                min: b.min,
+                max: b.max,
+            }
+        } else {
+            let len = u8::try_from(b.steps.len()).ok()?;
+            let mut values = [0; STEPS];
+            for (v, &s) in values.iter_mut().zip(&b.steps) {
+                *v = s;
+            }
+            Scale::Steps { values, len }
+        };
+        Some(MacroTarget {
+            part: b.part,
+            generation,
+            slot,
+            control,
+            scale,
+        })
+    }
+
+    /// Requests an RT-safe MIDI drag-out export of `part`'s MIDI object export
+    /// area `area_idx` (`$CONTROL_PAR_MIDI_EXPORT_AREA_IDX`, `0..=511`).
+    /// Once the audio thread populates the pre-allocated SMF buffer and
+    /// [`Rack::tick`] writes the temp `.mid` file, retrieve its path with
+    /// [`Self::take_exported_midi`].
+    pub fn request_midi_export(&mut self, part: usize, area_idx: i32) -> bool {
+        let Some(p) = self.part(part) else {
+            return false;
+        };
+        let generation = p.script.generation;
+        let area = area_idx.clamp(0, 511);
+        let request = kontra_engine::files::FileRequest {
+            slot: 0,
+            id: 0,
+            base: 0,
+            len: 4096,
+            kind: kontra_engine::files::ArrayKind::Int,
+            path: kontra_engine::Text::from_str_cut(files::MIDI_DND_EXPORT_TAG).0,
+            name: kontra_engine::Text::EMPTY,
+            save: true,
+            midi: Some([0, -1, area]),
+            detect: None,
+            navigate: None,
+        };
+        let reply = Box::new(kontra_engine::files::FileReply {
+            request,
+            loaded: None,
+            ints: Vec::new(),
+            texts: Vec::new(),
+            written: None,
+            midi: Some(kontra_engine::midi_file::Smf {
+                events: Vec::with_capacity(4096),
+                division: 0,
+                tracks: 0,
+                area: kontra_engine::midi_file::Area::WHOLE,
+            }),
+            detected: None,
+        });
+        self.send(Command::File {
+            part,
+            generation,
+            reply,
+        });
+        true
+    }
+
+    /// Takes the next temporary `.mid` file produced by [`Self::request_midi_export`]
+    /// for OS outbound drag-and-drop.
+    pub fn take_exported_midi(&mut self) -> Option<PathBuf> {
+        self.exported_midi.pop_front()
     }
 
     #[must_use]
@@ -758,6 +1502,12 @@ impl Rack {
         instrument: ir::Instrument,
         path: Option<PathBuf>,
     ) -> Result<(), crate::Error> {
+        if let Some(slot_bank) = self.banks.get_mut(part) {
+            *slot_bank = None;
+        }
+        if let Some(flag) = self.channels.has_bank.get(part) {
+            flag.store(false, Ordering::Release);
+        }
         self.load_built(part, instrument, path, &crate::state::LiveSlots::default())
     }
 
@@ -863,7 +1613,7 @@ impl Rack {
             && source.as_deref().is_some_and(is_ample_source))
         .then(|| crate::ui::ample::interface(&instrument, overrides));
         let mut loaded = crate::instrument::build(instrument, rate, store);
-        trim::release_freed_memory();
+        schedule_memory_trim();
         if let Some(heads) = store.take_heads() {
             let lanes = std::thread::available_parallelism().map_or(4, |n| n.get() * 3);
             let _ = std::thread::Builder::new()
@@ -873,11 +1623,20 @@ impl Rack {
         if let Some(progress) = store.progress() {
             progress.set_stage(kontra_protocol::LoadStage::Interface as u8);
         }
-        for s in loaded.plan.scripts.iter_mut().filter(|s| s.files.is_some()) {
-            s.files = Some(Arc::new(DiskFiles {
-                saves: saves.map(Path::to_owned),
-                rc: s.rc_folder,
-            }));
+        let mut lua_rt_iter = loaded.lua_runtimes.iter();
+        for s in &mut loaded.plan.scripts {
+            if s.foreign.is_some()
+                && let Some((ch, _)) = lua_rt_iter.next()
+                && ch.wants_midi_in()
+            {
+                s.callbacks.midi_in = Some(kontra_lua::Callbacks::MIDI_IN);
+            }
+            if s.files.is_some() {
+                s.files = Some(Arc::new(DiskFiles {
+                    saves: saves.map(Path::to_owned),
+                    rc: s.rc_folder,
+                }));
+            }
         }
         Built {
             loaded,
@@ -948,9 +1707,7 @@ impl Rack {
                 let preset = near.filter(|p| kontra_format_uvi::is_uvi(p))?;
                 let mp = kontra_format_uvi::load_macro_page(preset)?;
                 for ctrl in &mp.controls {
-                    if let Ok(id) = u16::try_from(ctrl.index)
-                        && id < 128
-                    {
+                    if let Ok(id) = u16::try_from(ctrl.index) {
                         engine.set_macro(id, ctrl.value as f32);
                     }
                 }
@@ -998,15 +1755,35 @@ impl Rack {
                 ..ScriptState::default()
             },
         };
-        self.install(part, Box::new(engine), part_info);
-        if let Some(rt) = self.lua_runtime.get_mut(part) {
-            rt.attach(lua_runtimes, lua_slot_samples);
-        }
+        self.install_with_lua(
+            part,
+            Box::new(engine),
+            part_info,
+            lua_runtimes,
+            lua_slot_samples,
+        );
         Ok(())
     }
 
     /// Hands a built engine to `part`; `info` is what the rack keeps of it.
-    pub fn install(&mut self, part: usize, mut engine: Box<Engine>, mut info: Part) {
+    pub fn install(&mut self, part: usize, engine: Box<Engine>, info: Part) {
+        self.install_with_lua(
+            part,
+            engine,
+            info,
+            Vec::new(),
+            std::collections::HashMap::new(),
+        );
+    }
+
+    fn install_with_lua(
+        &mut self,
+        part: usize,
+        mut engine: Box<Engine>,
+        mut info: Part,
+        lua_runtimes: Vec<(Arc<kontra_lua::RuntimeChannel>, String)>,
+        lua_slot_samples: std::collections::HashMap<(u32, u16), (PathBuf, u64)>,
+    ) {
         let Some(slot) = self.parts.get_mut(part) else {
             return;
         };
@@ -1025,7 +1802,11 @@ impl Rack {
             *cached = None;
         }
         if let Some(rt) = self.lua_runtime.get_mut(part) {
-            rt.reset();
+            if lua_runtimes.is_empty() {
+                rt.reset();
+            } else if let Some(flags) = self.channels.lua_midi_flags.get(part) {
+                rt.attach(lua_runtimes, lua_slot_samples, Arc::clone(flags));
+            }
         }
         self.generation += 1;
         info.script.generation = self.generation;
@@ -1042,6 +1823,24 @@ impl Rack {
             info.editor_state
                 .group_solos
                 .resize(engine.plan().groups.len(), false);
+        }
+        let script_count = engine.plan().scripts.len();
+        for script_slot in 0..script_count {
+            if let Ok(s) = u8::try_from(script_slot)
+                && engine
+                    .plan()
+                    .scripts
+                    .get(script_slot)
+                    .is_some_and(|sp| sp.foreign.is_some())
+            {
+                engine.set_widget(
+                    s,
+                    kontra_lua::LOAD_INTO_SLOT_WIDGET,
+                    (part + 1) as f64,
+                    None,
+                );
+                info.script.look_needed = true;
+            }
         }
         let mut initial_frame = Box::new(kontra_engine::edit::EditFrame::for_plan(
             part,
@@ -1096,6 +1895,7 @@ impl Rack {
             });
         }
         self.resend_mix();
+        self.sync_cc_routes();
     }
 
     pub fn remove(&mut self, part: usize) {
@@ -1106,6 +1906,15 @@ impl Rack {
             if let Some(base) = self.snapshot_bases.get_mut(part) {
                 *base = None;
             }
+            if let Some(slot_bank) = self.banks.get_mut(part) {
+                *slot_bank = None;
+            }
+            if let Some(flag) = self.channels.has_bank.get(part) {
+                flag.store(false, Ordering::Release);
+            }
+            if let Some(flags) = self.channels.lua_midi_flags.get(part) {
+                flags.store(0, Ordering::Release);
+            }
             if let Some(rt) = self.lua_runtime.get_mut(part) {
                 rt.reset();
             }
@@ -1113,6 +1922,15 @@ impl Rack {
                 self.send(Command::Remove { part, generation });
             }
             self.resend_mix();
+            self.cc_bindings.retain(|b| b.part != part);
+            if self
+                .cc_learn_target
+                .as_ref()
+                .is_some_and(|t| t.part == part)
+            {
+                self.cancel_cc_learn();
+            }
+            self.sync_cc_routes();
         }
     }
 
@@ -1191,7 +2009,14 @@ impl Rack {
         }
         p.named.touch();
         p.script.mark_dirty();
-        if let Some((scope, addr, physical)) = view.apply_param_value(widget, value) {
+        if view.apply_direct_tab_switch(widget) {
+            view.applied_seq = view.applied_seq.max(ui_seq);
+        } else if let Some((cc, cc_val)) = view.apply_cc_value(widget, value) {
+            view.applied_seq = view.applied_seq.max(ui_seq);
+            p.modified = true;
+            let ch = p.mix.channel.saturating_sub(1).min(15);
+            self.send(Command::Play(Event::midi1(0xB0 | ch, cc, cc_val)));
+        } else if let Some((scope, addr, physical)) = view.apply_param_value(widget, value) {
             view.applied_seq = view.applied_seq.max(ui_seq);
             p.modified = true;
             self.set_param_with_seq(part, scope, addr, physical, ui_seq);
@@ -1340,6 +2165,9 @@ impl Rack {
             let Some(view) = p.view.as_mut() else {
                 continue;
             };
+            let notes_mask = meters.active_notes.get(slot).copied().unwrap_or(0);
+            let cc4 = meters.cc4.get(slot).copied().unwrap_or(0);
+            let _ = view.sync_live_midi(notes_mask, cc4);
             if !view.has_nui_meters() {
                 continue;
             }
@@ -1368,6 +2196,19 @@ impl Rack {
         let Some(view) = p.view.as_ref() else {
             return;
         };
+        if let Some((slot, n)) = view.widget(widget) {
+            let id = i32::try_from(n).unwrap_or(i32::MAX);
+            self.send(Command::ControlText {
+                part,
+                generation,
+                ui_seq,
+                slot,
+                id,
+                cell: None,
+                text: Box::new(kontra_engine::Text::from_str_cut(text).0),
+            });
+            return;
+        }
         let Some((slot, id, _)) = view.control(widget, 0.) else {
             return;
         };
@@ -1789,16 +2630,20 @@ impl Rack {
             }
         }
         self.interfaces = interfaces;
+        self.channels
+            .interfaces_shown
+            .store(interfaces == Interfaces::Shown, Ordering::Release);
     }
 
     /// Frees what the audio thread let go of and resends refused commands.
     pub fn tick(&mut self) {
-        let mut dropped = false;
-        while self.channels.retired.recv().is_some() {
-            dropped = true;
+        let mut dropped_engines = 0usize;
+        while let Some(retired) = self.channels.retired.recv() {
+            drop(retired);
+            dropped_engines += 1;
         }
-        if dropped {
-            trim::release_freed_memory();
+        if dropped_engines > 0 {
+            schedule_memory_trim();
         }
         macro_rules! drain_drop {
             ($($ring:expr),+ $(,)?) => {
@@ -1812,6 +2657,12 @@ impl Rack {
         );
         while let Some(recalling) = self.channels.recalled.recv() {
             self.recalled(*recalling);
+        }
+        while let Some((part, program)) = self.channels.program_changes.recv() {
+            let _ = self.select_bank_program(part, program);
+        }
+        while let Some((cc, _ch)) = self.channels.cc_learned.recv() {
+            self.complete_cc_learn(cc);
         }
         self.files();
         self.native_ready();
@@ -1997,5 +2848,33 @@ mod tests {
         rack.load(0, &nki).unwrap();
         assert!(rack.snapshot_base_for(1, &nki).is_none());
         assert!(rack.snapshot_base_for(0, &nki).is_none());
+    }
+
+    #[test]
+    fn encode_midi_port_table_handles_port_local_and_flat_64_maps() {
+        // Kontakt < 0x77: each of the 4 ports carries local 0..16 indices.
+        let local_identity: [Vec<u32>; 4] = std::array::from_fn(|_| (0..16).collect());
+        let encoded = super::encode_midi_port_table(&local_identity);
+        let expected: [u8; 64] = std::array::from_fn(|i| i as u8);
+        assert_eq!(encoded, expected);
+
+        // Port-local remap inside Port B (swapping ch 0 <-> ch 1) stays inside Port B (16..32).
+        let mut local_remap: [Vec<u32>; 4] = std::array::from_fn(|_| (0..16).collect());
+        local_remap[1][0] = 1;
+        local_remap[1][1] = 0;
+        let encoded_remap = super::encode_midi_port_table(&local_remap);
+        assert_eq!(encoded_remap[16], 17);
+        assert_eq!(encoded_remap[17], 16);
+        assert_eq!(encoded_remap[48], 48);
+
+        // Kontakt >= 0x77: flat 0..64 cross-port routing preserved verbatim.
+        let mut flat: [Vec<u32>; 4] =
+            std::array::from_fn(|p| (0..16).map(|c| (p * 16 + c) as u32).collect());
+        flat[1][0] = 48; // Port B ch 1 -> Port D ch 1
+        flat[3][15] = 2; // Port D ch 16 -> Port A ch 3
+        let encoded_flat = super::encode_midi_port_table(&flat);
+        assert_eq!(encoded_flat[16], 48);
+        assert_eq!(encoded_flat[63], 2);
+        assert_eq!(encoded_flat[0], 0);
     }
 }

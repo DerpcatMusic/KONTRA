@@ -17,6 +17,13 @@ use crate::script::{
 use crate::{BLOCK_SCRIPT_TURNS, Engine, ReleaseZones, Trigger};
 
 impl Engine {
+    #[inline]
+    fn co_mask_slot(&self, slot: u8, co: kontra_vm::CoId) -> usize {
+        self.co_mask_base
+            .get(usize::from(slot))
+            .map_or(self.cb_mask_slot, |&base| base + usize::from(co.index()))
+    }
+
     /// Stores the typed callback frame for coroutine `co` in script `slot`.
     pub(crate) fn store_frame(&mut self, slot: u8, co: kontra_vm::CoId, frame: CallbackFrame) {
         if let Some(cell) = self
@@ -176,16 +183,16 @@ impl Engine {
         self.ids.callbacks = (self.ids.callbacks + 1) & 0xF_FFFF;
         running.callback_id = self.ids.callbacks;
         running.slot = slot;
-        // Fresh non-event callbacks start with all groups allowed (`allow_group` / `disallow_group`
-        // inside `on controller`, `on listener`, `on ui_control`, `on pgs_changed` mutates `cb_mask_slot`).
-        if running.event().is_none() {
-            self.masks.reset(self.cb_mask_slot);
-        }
         let outer = std::mem::replace(&mut self.running, running);
         let mark = self.forward.len();
         if let Some(mut vm) = self.take_vm(slot) {
             if let Some(co) = start(&mut vm, running.vm_context()) {
                 self.stats.script_starts += 1;
+                if self.running.event().is_none() {
+                    let s = self.co_mask_slot(slot, co);
+                    self.running.mask_slot = s;
+                    self.masks.reset(s);
+                }
                 if let Some(streak) = self
                     .co_wait_streak
                     .get_mut(usize::from(slot))
@@ -233,18 +240,27 @@ impl Engine {
         }
     }
 
-    /// The editor moved widget `n` of script `slot`'s own (Lua) page to `value`.
-    pub fn set_widget(&mut self, slot: u8, n: u32, value: f64, cell: Option<u32>) {
+    fn run_widget(&mut self, slot: u8, n: u32, stage: impl FnOnce(&mut kontra_vm::Vm)) -> bool {
         let entry = self
             .plan
             .scripts
             .get(usize::from(slot))
             .and_then(|s| s.callbacks.widget);
         if let (Some(entry), Some(vm)) = (entry, self.vm_mut(slot)) {
-            vm.stage_widget(n, value, cell);
+            stage(vm);
             let id = i32::try_from(n).unwrap_or(i32::MAX);
             self.run_callback(slot, entry, Running::new(CallbackContext::UiControl { id }));
+            return true;
         }
+        false
+    }
+
+    pub fn set_widget(&mut self, slot: u8, n: u32, value: f64, cell: Option<u32>) {
+        self.run_widget(slot, n, |vm| vm.stage_widget(n, value, cell));
+    }
+
+    pub fn set_widget_text(&mut self, slot: u8, n: u32, text: &str) -> bool {
+        self.run_widget(slot, n, |vm| vm.stage_widget_text(n, text))
     }
 
     /// Reads each route onto a script knob at control rate, moving changed knobs.
@@ -484,9 +500,16 @@ impl Engine {
             }
             self.stats.script_resumes += 1;
             self.running = match frame {
-                Some(frame) => Running::from_frame(slot, frame),
+                Some(frame) => {
+                    let mut r = Running::from_frame(slot, frame);
+                    if r.event().is_none() {
+                        r.mask_slot = self.co_mask_slot(slot, co);
+                    }
+                    r
+                }
                 None => Running {
                     slot,
+                    mask_slot: self.co_mask_slot(slot, co),
                     ..Running::IDLE
                 },
             };
@@ -578,7 +601,10 @@ impl Engine {
                 self.save_running_frame(slot, co);
                 self.schedule_resume(slot, vm, co, Due::at(self.block_end));
             }
-            Step::Done => self.clear_frame(slot, co),
+            Step::Done => {
+                self.extras.clear_non_terminating(co.raw());
+                self.clear_frame(slot, co);
+            }
         }
         while let Some((spawned, waited)) = vm.spawned() {
             self.save_running_frame(slot, spawned);
@@ -599,7 +625,10 @@ impl Engine {
         const ZERO_WAIT_SPIN_LIMIT: u32 = 64;
 
         let span_us = crate::MAX_SPAN.saturating_mul(1_000_000) / u64::from(self.rate).max(1);
-        let coalesce = if let Some(streak) = self
+        let non_terminating = self.extras.is_non_terminating(co.raw());
+        let coalesce = if non_terminating {
+            false
+        } else if let Some(streak) = self
             .co_wait_streak
             .get_mut(usize::from(slot))
             .and_then(|streaks| streaks.get_mut(usize::from(co.index())))
@@ -642,9 +671,9 @@ impl Engine {
             let rem_frames = (rem_ticks / 960.0 * (60.0 / bpm) * rate).round() as u64;
             let wait_epoch = self
                 .vms
-                .get(usize::from(tw.slot))
-                .and_then(|v| v.as_ref())
-                .and_then(|vm| vm.wait_epoch(tw.co));
+                .get_mut(usize::from(tw.slot))
+                .and_then(|v| v.as_mut())
+                .and_then(|vm| vm.bump_wait_epoch(tw.co));
             if let Some(wait) = wait_epoch {
                 let due = Due::at(SampleTime(self.now.0.saturating_add(rem_frames)));
                 let _ = self.queue.push_due(due, Work::Resume(tw.slot, tw.co, wait));

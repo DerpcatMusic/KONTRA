@@ -1,12 +1,10 @@
-//! Each slot's processor from its IR effect: static-dispatch [`DspUnit`]
-//! (zero trait-object dispatch) and summed EQ/filter stages.
-
+//! Slot DSP processors: static-dispatch [`DspUnit`] and summed EQ/filter stages.
 use kontra_dsp::delay::{
     BeatMasher, BeatMasherSettings, BeatSlicer, BeatSlicerSettings, CombBank, CombSettings,
     DUAL_MAX_MS, DualDelay, DualDelaySettings, Gater, GaterSettings, MAX_MS, ModDelay, Phaser,
-    PhaserSettings, ReverseGrain, ReverseGrainSettings, Scanner, ScannerSettings, Shifter,
-    ShifterSettings, TransposeStretch, TransposeStretchSettings, Tremolo, TremoloSettings,
-    TremoloShape,
+    PhaserSettings, ReplikaSettings, ReverseGrain, ReverseGrainSettings, Scanner, ScannerSettings,
+    Shifter, ShifterSettings, TransposeStretch, TransposeStretchSettings, Tremolo, TremoloSettings,
+    TremoloShape, WowFlutter, WowFlutterSettings,
 };
 use kontra_dsp::drive::{
     self, AmpStack, AmpStackSettings, AmpVoicing, BigFuzz, BigFuzzSettings, Cabinet,
@@ -24,7 +22,8 @@ use kontra_dsp::filter::{
     WahSettings,
 };
 use kontra_dsp::reverb::{
-    Convolver, DelightType, ReverbDelight, ReverbDelightSettings, Settings, Space,
+    Convolver, DelightType, RaumMode, RaumSettings, ReverbDelight, ReverbDelightSettings, Settings,
+    Space,
 };
 use kontra_dsp::spatial::{
     Ring, RingMod, RingSource, Rotary, RotarySettings, StereoDetune, StereoDetuneSettings,
@@ -85,6 +84,7 @@ pub enum DspUnit {
     Wah(Box<Wah>),
     SpectralMorph(Box<SpectralMorph>),
     ModDelay(Box<ModDelay>),
+    WowFlutter(Box<WowFlutter>),
     DualDelay(Box<DualDelay>),
     Scanner(Box<Scanner>),
     Shifter(Box<Shifter>),
@@ -148,36 +148,12 @@ impl DspUnit {
                 }
             };
         }
-        run!(
-            Space,
-            Dynamics,
-            Drive,
-            Cascade,
-            Clocked,
-            Notches,
-            Wah,
-            SpectralMorph,
-            ModDelay,
-            DualDelay,
-            Scanner,
-            Shifter,
-            Phaser,
-            Ensemble,
-            CombBank,
-            Rotary,
-            StereoDetune,
-            Gater,
-            BeatMasher,
-            BeatSlicer,
-            ReverseGrain,
-            TransposeStretch,
-            ReverbDelight,
-            Superfast100,
-            Chainsaw,
-            EpPreamps,
-            Fuzz,
-            BigFuzz,
-        );
+        run! {
+            Space, Dynamics, Drive, Cascade, Clocked, Notches, Wah, SpectralMorph, ModDelay,
+            WowFlutter, DualDelay, Scanner, Shifter, Phaser, Ensemble, CombBank, Rotary,
+            StereoDetune, Gater, BeatMasher, BeatSlicer, ReverseGrain, TransposeStretch,
+            ReverbDelight, Superfast100, Chainsaw, EpPreamps, Fuzz, BigFuzz
+        };
     }
 
     pub fn process_sidechain(&mut self, io: &mut [[f32; 2]], key: &[[f32; 2]]) {
@@ -209,7 +185,13 @@ impl DspUnit {
                 tempo: [ $($Vt:ident / $Kt:ident => $ft:ident),* $(,)? ]
             ) => {
                 match (self, kind) {
-                    (Self::Space(u), K::Reverb(r)) => u.set(settings(r)),
+                    (Self::Space(u), K::Reverb(r)) => match &r.network {
+                        Some(ir::Network::Raum(rc)) => {
+                            let (s, cfg) = raum_settings(r, *rc, tempo);
+                            u.set_raum(s, cfg);
+                        }
+                        _ => u.set(settings(r)),
+                    },
                     (Self::Dynamics(Dynamics::Compressor(c, rate)), K::Compressor(k)) => c.set(compressor(*k), *rate),
                     (Self::CompressorSum(c, rate, mode), K::Compressor(k)) => {
                         *mode = k.link_mode;
@@ -256,7 +238,19 @@ impl DspUnit {
                         s.retune(curve(&sk.curve), tone(sk), *rate);
                     }
                     (Self::Clocked(u), K::Clocked(k)) => u.set([k.cutoff, k.resonance]),
-                    (Self::ModDelay(u), K::Delay(k)) => u.set(delay(k, tempo)),
+                    (Self::ModDelay(u), K::Delay(k)) => match k.replika_ext() {
+                        Some(ext) => u.set_replika(delay(k, tempo), replika_settings(ext)),
+                        None => u.set(delay(k, tempo)),
+                    },
+                    (Self::WowFlutter(u), K::Delay(k)) => {
+                        if let Some(ext) = k.wow_flutter_ext() {
+                            u.set(wow_flutter_settings(ext));
+                        }
+                    }
+                    (Self::SpectralMorph(u), K::SpectralMorph(k)) => {
+                        u.set(spectral_morph(k));
+                        u.set_shared_fingerprints(k.fingerprints.clone());
+                    }
                     (Self::Ensemble(u), kind @ K::Ensemble(_)) => u.set(kind, tempo),
                     (Self::Ring(u, rate), K::RingMod(k)) => u.set(ring(*k, tempo), *rate),
                     $( (Self::$Vp(u), K::$Kp(k)) => u.set($fp(*k)), )*
@@ -269,7 +263,6 @@ impl DspUnit {
             plain: [
                 Cascade / Cascade => cascade,
                 Wah / Wah => wah,
-                SpectralMorph / SpectralMorph => spectral_morph,
                 Scanner / Scanner => scanner,
                 Rotary / Rotary => rotary,
                 StereoDetune / StereoDetune => stereo_detune,
@@ -298,18 +291,10 @@ impl DspUnit {
             $(Self::$V(u) => Some(u.memory()),)*
             _ => None,
         } }; }
-        mem!(
-            Notches,
-            ModDelay,
-            DualDelay,
-            Shifter,
-            CombBank,
-            Rotary,
-            BeatMasher,
-            BeatSlicer,
-            ReverseGrain,
-            TransposeStretch
-        )
+        mem! {
+            Notches, ModDelay, WowFlutter, DualDelay, Shifter, CombBank, Rotary, BeatMasher,
+            BeatSlicer, ReverseGrain, TransposeStretch
+        }
     }
 
     #[must_use]
@@ -322,6 +307,7 @@ impl DspUnit {
             Space,
             Notches,
             ModDelay,
+            WowFlutter,
             DualDelay,
             Shifter,
             Ensemble,
@@ -347,6 +333,7 @@ impl DspUnit {
         idl!(
             Notches,
             ModDelay,
+            WowFlutter,
             DualDelay,
             CombBank,
             Rotary,
@@ -497,7 +484,7 @@ pub fn wah(w: ir::Wah) -> WahSettings {
 pub fn amp_stack(a: ir::AmpStack) -> AmpStackSettings {
     let voicing = map_enum!(a.voicing, ir::AmpVoicing => AmpVoicing {
         CleanCombo, BritishHighGain, ModernHighGain, ClassACombo,
-        LeadHighGain, HardClipPedal, BassTube, MidOverdrive(mode),
+        LeadHighGain, HardClipPedal, BassTube, BassInvader, MidOverdrive(mode),
     });
     map_fields!(a => AmpStackSettings {
         voicing: voicing;
@@ -518,8 +505,13 @@ pub fn color_sat(c: ir::ColorSat) -> ColorSatSettings {
     })
 }
 
-pub fn spectral_morph(m: ir::SpectralMorph) -> SpectralMorphSettings {
-    map_fields!(m => SpectralMorphSettings { morph, amount, bank, tracking })
+pub fn spectral_morph(m: &ir::SpectralMorph) -> SpectralMorphSettings {
+    SpectralMorphSettings {
+        morph: m.morph,
+        amount: m.amount,
+        bank: m.bank,
+        tracking: m.tracking,
+    }
 }
 
 /// The clipper circuit for `c`.
@@ -653,8 +645,7 @@ fn multiband_comp(m: ir::MultibandComp) -> MultibandSettings {
 }
 
 fn reverb_delight(r: ir::ReverbDelight, tempo: f32) -> ReverbDelightSettings {
-    let verb_type =
-        map_enum!(r.verb_type, ir::DelightType => DelightType { Spring, Plate, Algorithmic });
+    let verb_type = map_enum!(r.verb_type, ir::DelightType => DelightType { SpringA, SpringB });
     map_fields!(r => ReverbDelightSettings {
         verb_type: verb_type,
         trem_speed_hz: hz(r.trem_rate, tempo);
@@ -718,7 +709,21 @@ fn shifter(s: ir::Shifter, tempo: f32) -> ShifterSettings {
     map_fields!(s => ShifterSettings { ms: [ms, ms * s.right]; speed, feedback, cross })
 }
 
+fn replika_settings(e: ir::ReplikaExt) -> ReplikaSettings {
+    map_fields!(e => ReplikaSettings {
+        duck_amount, duck_sense, duck_release, shuffle, feel, accent,
+        diffuse, diffuse_size, diffuse_amount, diffuse_dense
+    })
+}
+
+fn wow_flutter_settings(e: ir::WowFlutterExt) -> WowFlutterSettings {
+    map_fields!(e => WowFlutterSettings {
+        wow, flutter, scrape, speed, stereo, age, saturation, gate
+    })
+}
+
 fn delay(d: &ir::Delay, tempo: f32) -> kontra_dsp::delay::Settings {
+    let is_rep = d.replika_ext().is_some();
     map_fields!(d => kontra_dsp::delay::Settings {
         ms: delay_ms(d.time, tempo).clamp(0.0, MAX_MS),
         body: d.body.clone(),
@@ -728,9 +733,12 @@ fn delay(d: &ir::Delay, tempo: f32) -> kontra_dsp::delay::Settings {
             gain_db: b.gain_db,
             slope: b.q,
         }),
-        lfo_hz: hz(d.rate, tempo);
-        depth_ms, second_head, input, feedback, output, damping_hz, low_cut_hz, steep_low_cut,
-        triangle_s, noise, spread_ms, phase, direct
+        lfo_hz: hz(d.rate, tempo),
+        damping_hz: if is_rep { f32::INFINITY } else { d.damping_hz },
+        phase: if is_rep { 0.0 } else { d.phase },
+        direct: if is_rep { 0.0 } else { d.direct };
+        depth_ms, second_head, input, feedback, output, low_cut_hz, steep_low_cut,
+        triangle_s, noise, spread_ms
     })
 }
 
@@ -779,6 +787,22 @@ fn settings(r: &ir::Reverb) -> Settings {
     })
 }
 
+fn raum_settings(r: &ir::Reverb, rc: ir::Raum, tempo: f32) -> (Settings, RaumSettings) {
+    let mut s = settings(r);
+    s.predelay_ms = kontra_dsp::core::finite_clamp(delay_ms(rc.predelay, tempo), 0.0, 2000.0, 0.0);
+    let mode = map_enum!(rc.mode, ir::RaumMode => RaumMode { Grounded, Airy, Cosmic });
+    (
+        s,
+        RaumSettings {
+            mode,
+            predelay_feedback: kontra_dsp::core::finite_clamp(rc.predelay_feedback, 0.0, 0.99, 0.0),
+            low_shelf_hz: kontra_dsp::core::finite_clamp(rc.low_shelf_hz, 20.0, 4_000.0, 250.0),
+            freeze: rc.freeze,
+            sparse: rc.sparse,
+        },
+    )
+}
+
 /// The processor slot `slot` runs. Not real-time.
 pub fn processor(slot: Option<&ir::Effect>, rate: u32, impulses: &Responses<'_>) -> Dsp {
     use ir::EffectKind as K;
@@ -809,6 +833,10 @@ pub fn processor(slot: Option<&ir::Effect>, rate: u32, impulses: &Responses<'_>)
                     Some(ir::Network::Combs(law)) => Space::combs(law, settings(r), rate),
                     Some(ir::Network::Hadamard(law)) => Space::hadamard(*law, settings(r), rate),
                     Some(ir::Network::Plate) => Space::plate(settings(r), rate),
+                    Some(ir::Network::Raum(rc)) => {
+                        let (s, cfg) = raum_settings(r, *rc, 120.0);
+                        Space::raum(s, cfg, rate)
+                    }
                     None => Space::fdn(settings(r), rate),
                 })),
                 Some(K::Compressor(c)) => wet(DspUnit::CompressorSum(
@@ -819,8 +847,14 @@ pub fn processor(slot: Option<&ir::Effect>, rate: u32, impulses: &Responses<'_>)
                 Some(K::Limiter(l)) => wet(DspUnit::Dynamics(Dynamics::Limiter(Box::new(Limiter::new(limiter(*l), rate)), rate))),
                 Some(K::Transient(t)) => wet(DspUnit::Dynamics(Dynamics::Transient(Box::new(Transient::new(transient(*t), rate))))),
                 Some(K::Delay(d)) => {
-                    let max_ms = match d.time { ir::DelayTime::Ms(ms) if d.depth_ms > 0.0 => ms, _ => MAX_MS };
-                    wet(DspUnit::ModDelay(Box::new(ModDelay::new(delay(d, 120.0), rate, max_ms))))
+                    if let Some(wf) = d.wow_flutter_ext() {
+                        wet(DspUnit::WowFlutter(Box::new(WowFlutter::new(wow_flutter_settings(wf), rate))))
+                    } else if let Some(rep) = d.replika_ext() {
+                        wet(DspUnit::ModDelay(Box::new(ModDelay::new_replika(delay(d, 120.0), replika_settings(rep), rate, MAX_MS))))
+                    } else {
+                        let max_ms = match d.time { ir::DelayTime::Ms(ms) if d.depth_ms > 0.0 => ms, _ => MAX_MS };
+                        wet(DspUnit::ModDelay(Box::new(ModDelay::new(delay(d, 120.0), rate, max_ms))))
+                    }
                 }
                 Some(K::Ensemble(e)) => wet(DspUnit::Ensemble(Box::new(Ensemble::new(e, rate)))),
                 Some(K::CombBank(c)) => wet(DspUnit::CombBank(Box::new(CombBank::new(comb_bank(*c, 120.0), rate, c.lowest_hz)))),
@@ -850,6 +884,13 @@ pub fn processor(slot: Option<&ir::Effect>, rate: u32, impulses: &Responses<'_>)
                 Some(K::EpPreamps(e)) => wet(DspUnit::EpPreamps(Box::new(EpPreamps::new(ep_preamps(*e, 120.0), rate)))),
                 Some(K::Fuzz(f)) => wet(DspUnit::Fuzz(Box::new(Fuzz::new(fuzz(*f), rate)))),
                 Some(K::BigFuzz(f)) => wet(DspUnit::BigFuzz(Box::new(BigFuzz::new(big_fuzz(*f), rate)))),
+                Some(K::SpectralMorph(m)) => {
+                    let mut u = SpectralMorph::new(spectral_morph(m), rate);
+                    if let Some(fp) = &m.fingerprints {
+                        u.set_shared_fingerprints(Some(fp.clone()));
+                    }
+                    wet(DspUnit::SpectralMorph(Box::new(u)))
+                }
                 $( Some(K::$Vp(x)) => wet(DspUnit::$Vp(Box::new($Vp::new($fp(*x), rate)))), )*
                 $( Some(K::$Vt(x)) => wet(DspUnit::$Vt(Box::new($Vt::new($ft(*x, 120.0), rate)))), )*
                 $( Some(K::$Vd(x)) => wet(DspUnit::Drive(Drive::$Vd(Box::new($Vd::new($fd(*x), rate))))), )*
@@ -860,7 +901,7 @@ pub fn processor(slot: Option<&ir::Effect>, rate: u32, impulses: &Responses<'_>)
     make_wet! {
         plain: [
             Scanner => scanner, Cascade => cascade, Rotary => rotary, ReverseGrain => reverse_grain,
-            StereoDetune => stereo_detune, Wah => wah, SpectralMorph => spectral_morph,
+            StereoDetune => stereo_detune, Wah => wah,
         ]
         tempo: [
             Shifter => shifter, Phaser => phaser, Notches => notches, Gater => gater,

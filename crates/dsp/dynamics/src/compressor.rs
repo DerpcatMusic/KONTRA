@@ -186,6 +186,26 @@ impl Compressor {
                 d.slow_db = 0.0;
             }
         }
+        use kontra_dsp_core::finite_clamp as fc;
+        let mut s = s;
+        s.threshold_db = fc(s.threshold_db, -96.0, 24.0, 0.0);
+        s.ratio = if s.ratio.is_nan() {
+            1.0
+        } else if s.ratio.is_infinite() {
+            if s.ratio.is_sign_positive() {
+                f32::INFINITY
+            } else {
+                1.0
+            }
+        } else {
+            s.ratio.max(1.0)
+        };
+        s.knee_db = fc(s.knee_db, 0.0, 48.0, 0.0);
+        s.makeup_db = fc(s.makeup_db, -48.0, 48.0, 0.0);
+        s.attack_ms = fc(s.attack_ms, 0.0, 5_000.0, 10.0);
+        s.release_ms = fc(s.release_ms, 0.0, 10_000.0, 100.0);
+        s.mix = fc(s.mix, 0.0, 1.0, 1.0);
+        s.sidechain_hz = s.sidechain_hz.filter(|z| z.is_finite() && *z > 0.0);
         self.s = s;
         self.attack = pole(s.attack_ms, rate);
         self.release = pole(s.release_ms, rate);

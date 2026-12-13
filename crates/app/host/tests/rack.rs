@@ -1854,12 +1854,17 @@ fn a_note_before_its_heads_load_stays_in_phase_without_stalling() {
     assert_eq!(a, 0, "preloaded note sounds at frame 0");
     assert!(b > 0, "deferred head starts silent until the page arrives");
     // A voice never stalls for storage (02-ENGINE.md §5): once the page arrives
-    // at frame `b`, its cursor is already at frame `b`, staying phase-aligned
-    // with any preloaded layer rather than skewing back to frame 0.
-    for (x, y) in loaded[b..b + 300].iter().zip(&waited[b..b + 300]) {
+    // at frame `b`, it applies a ~3 ms (144-frame @ 48 kHz) half-cosine micro-declick
+    // fade-in (N3) and joins phase-aligned with any preloaded layer rather than
+    // skewing back to frame 0 or snapping 0 -> full-scale in 1 sample.
+    let settled = b + 160;
+    for (x, y) in loaded[settled..settled + 300]
+        .iter()
+        .zip(&waited[settled..settled + 300])
+    {
         assert!(
             (x - y).abs() < 1e-3,
-            "deferred voice must join in phase at frame {b}: {x} vs {y}"
+            "deferred voice must join in phase after micro-declick at frame {settled}: {x} vs {y}"
         );
     }
 }
@@ -2916,5 +2921,347 @@ fn note_length_switches_live_persists_in_saved_state_and_survives_reinstall() {
     assert!(
         render_block(&mut audio, &[(0, note_off)], nl_fade * 2).abs() < 1e-6,
         "note_length must survive reinstall/swap"
+    );
+}
+
+#[test]
+fn nkb_bank_program_change_switches_across_programs_0_1_2() {
+    use kontra_host::rack::ir;
+    let (mut rack, mut audio) = rack();
+    let make_prog = |name: &str| ir::Instrument {
+        name: name.into(),
+        ..ir::Instrument::DEFAULT
+    };
+    rack.load_bank(
+        0,
+        vec![
+            (0, make_prog("Bank Prog Zero")),
+            (1, make_prog("Bank Prog One")),
+            (2, make_prog("Bank Prog Two")),
+        ],
+        0,
+        Some(std::path::PathBuf::from("test.nkb")),
+    )
+    .expect("load_bank");
+    assert_eq!(rack.bank(0).map(|b| b.active), Some(0));
+    assert_eq!(
+        rack.parts()[0].as_ref().map(|p| p.name.as_str()),
+        Some("Bank Prog Zero")
+    );
+
+    // Send MIDI Program Change 0xC0 -> program 1 on the audio thread.
+    let pc = |prog: u8| Event::midi1(0xC0, prog, 0);
+    audio.process(64, &[(0, pc(1))]);
+    rack.tick();
+    assert_eq!(rack.bank(0).map(|b| b.active), Some(1));
+    assert_eq!(
+        rack.parts()[0].as_ref().map(|p| p.name.as_str()),
+        Some("Bank Prog One")
+    );
+
+    // Program Change -> program 2.
+    audio.process(64, &[(0, pc(2))]);
+    rack.tick();
+    assert_eq!(rack.bank(0).map(|b| b.active), Some(2));
+    assert_eq!(
+        rack.parts()[0].as_ref().map(|p| p.name.as_str()),
+        Some("Bank Prog Two")
+    );
+
+    // Direct UI selector switches back to program 0.
+    assert!(rack.select_bank_program(0, 0).expect("select prog 0"));
+    assert_eq!(rack.bank(0).map(|b| b.active), Some(0));
+    assert_eq!(
+        rack.parts()[0].as_ref().map(|p| p.name.as_str()),
+        Some("Bank Prog Zero")
+    );
+}
+
+#[test]
+fn nkm_multi_64_parts_and_port_aux_routing() {
+    use kontra_host::rack::ir;
+    assert_eq!(kontra_protocol::MAX_PARTS, 64);
+    let (mut rack, mut audio) = rack();
+    assert_eq!(rack.parts().len(), 64);
+
+    // Load an instrument into slot 63 (the 64th part, previously out-of-range at 16).
+    rack.load_ir(
+        63,
+        ir::Instrument {
+            name: "Part 64 Brass".into(),
+            ..ir::Instrument::DEFAULT
+        },
+        None,
+    )
+    .expect("slot 63 must load when MAX_PARTS == 64");
+    assert_eq!(
+        rack.parts()[63].as_ref().map(|p| p.name.as_str()),
+        Some("Part 64 Brass")
+    );
+
+    // Wire .nkm output + aux strips and 4-port MIDI channel map.
+    let strips = vec![
+        kontra_format_kontakt::OutputStrip {
+            index: 0,
+            name: "st. 1".into(),
+            channels: 2,
+            routing: -1,
+            level: 0.5,
+            fx: Vec::new(),
+        },
+        kontra_format_kontakt::OutputStrip {
+            index: 1,
+            name: "aux 1".into(),
+            channels: 2,
+            routing: 0,
+            level: 1.0,
+            fx: Vec::new(),
+        },
+    ];
+    let mut ports: [Vec<u32>; 4] =
+        std::array::from_fn(|p| (0..16).map(|c| (p * 16 + c) as u32).collect());
+    // Remap Port A ch 0 -> Port B ch 0 (logical channel 16).
+    ports[0][0] = 16;
+    rack.set_multi_routing(&strips, Some(ports));
+    assert_eq!(rack.multi_outputs().len(), 2);
+    assert_eq!(rack.multi_outputs()[1].routing, 0);
+    assert!(rack.multi_midi_ports().is_some());
+
+    audio.process(64, &[]);
+}
+
+#[test]
+fn midi_cc_learn_arm_bind_drive_save_restore_unlearn() {
+    use kontra_host::rack::ir;
+    use kontra_host::state::Saved;
+    let (mut rack, mut audio) = rack();
+    let script = r#"
+on init
+    make_perfview
+    declare ui_knob $cutoff (0, 1000, 1)
+    declare ui_button $latch_btn
+    $cutoff := 100
+end on
+"#;
+    let inst = ir::Instrument {
+        name: "Learn Synth".into(),
+        scripts: vec![ir::Script {
+            name: "s".into(),
+            slot: 0,
+            dialect: ir::Dialect::Ksp,
+            source: script.into(),
+            saved: Vec::new(),
+            data: Vec::new(),
+            links: Vec::new(),
+            container: None,
+            player: false,
+            midi_channel: None,
+        }],
+        ..ir::Instrument::DEFAULT
+    };
+    rack.load_ir(0, inst, Some(std::path::PathBuf::from("learn.nki")))
+        .expect("load_ir");
+
+    let (knob_idx, btn_idx) = {
+        let tree = rack.parts()[0]
+            .as_ref()
+            .unwrap()
+            .view
+            .as_ref()
+            .unwrap()
+            .tree();
+        let k = tree
+            .widgets
+            .iter()
+            .position(|w| w.name == "$cutoff")
+            .unwrap();
+        let b = tree
+            .widgets
+            .iter()
+            .position(|w| w.name == "$latch_btn")
+            .unwrap();
+        (k, b)
+    };
+
+    // Latching ui_button must NOT be armable for MIDI CC Learn.
+    assert!(
+        !rack.arm_cc_learn(0, btn_idx, None),
+        "ui_button must be excluded from MIDI CC Learn"
+    );
+    assert!(rack.cc_learn_armed().is_none());
+
+    // Arm the knob -> send incoming CC #74 on audio -> poll binds CC #74.
+    assert!(rack.arm_cc_learn(0, knob_idx, None));
+    assert_eq!(rack.cc_learn_armed(), Some((0, "$cutoff", None)));
+
+    let cc74_mid = Event::midi1(0xB0, 74, 64);
+    audio.process(64, &[(0, cc74_mid)]);
+    rack.tick();
+    assert!(
+        rack.cc_learn_armed().is_none(),
+        "learning disarms on first CC"
+    );
+    assert_eq!(rack.cc_binding_for(0, "$cutoff", None), Some(74));
+
+    // Incoming CC #74 at 127 drives $cutoff live to 1000.
+    audio.process(64, &[(0, Event::midi1(0xB0, 74, 127))]);
+    rack.tick();
+    audio.process(64, &[]);
+    rack.tick();
+    let val = rack.parts()[0]
+        .as_ref()
+        .unwrap()
+        .view
+        .as_ref()
+        .unwrap()
+        .tree()
+        .widgets[knob_idx]
+        .number();
+    assert!(
+        (val - 1000.0).abs() < 1.0,
+        "expected CC 74=127 -> 1000, got {val}"
+    );
+
+    // Save/Restore JSON preserves CC bindings.
+    let saved_json = rack.save().write();
+    let parsed = Saved::parse(&saved_json).expect("parse saved state");
+    assert_eq!(parsed.cc_bindings.len(), 1);
+    assert_eq!(parsed.cc_bindings[0].cc, 74);
+    assert_eq!(parsed.cc_bindings[0].widget, "$cutoff");
+
+    // Unlearn removes the binding and stops CC #74 from driving the knob.
+    assert!(rack.unlearn_cc(0, "$cutoff", None));
+    assert_eq!(rack.cc_binding_for(0, "$cutoff", None), None);
+    audio.process(64, &[(0, Event::midi1(0xB0, 74, 0))]);
+    rack.tick();
+    audio.process(64, &[]);
+    rack.tick();
+    let val_after = rack.parts()[0]
+        .as_ref()
+        .unwrap()
+        .view
+        .as_ref()
+        .unwrap()
+        .tree()
+        .widgets[knob_idx]
+        .number();
+    assert!(
+        (val_after - 1000.0).abs() < 1.0,
+        "after unlearn, CC 74=0 must not move $cutoff, got {val_after}"
+    );
+}
+
+#[test]
+fn ui_label_midi_drag_out_exports_temp_mid_file() {
+    use kontra_host::rack::ir;
+    let (mut rack, mut audio) = rack();
+    let script = r#"
+on init
+    make_perfview
+    declare ui_label $drag (1, 1)
+    set_control_par(get_ui_id($drag), $CONTROL_PAR_DND_BEHAVIOUR, 1)
+    set_control_par(get_ui_id($drag), $CONTROL_PAR_MIDI_EXPORT_AREA_IDX, 0)
+    mf_insert_event(0, 0, $MIDI_COMMAND_NOTE_ON, 60, 100)
+    mf_insert_event(0, 480, $MIDI_COMMAND_NOTE_OFF, 60, 0)
+end on
+"#;
+    let inst = ir::Instrument {
+        name: "Midi Drag".into(),
+        scripts: vec![ir::Script {
+            name: "s".into(),
+            slot: 0,
+            dialect: ir::Dialect::Ksp,
+            source: script.into(),
+            saved: Vec::new(),
+            data: Vec::new(),
+            links: Vec::new(),
+            container: None,
+            player: false,
+            midi_channel: None,
+        }],
+        ..ir::Instrument::DEFAULT
+    };
+    rack.load_ir(0, inst, None).expect("load_ir");
+    let tree = rack.parts()[0]
+        .as_ref()
+        .unwrap()
+        .view
+        .as_ref()
+        .unwrap()
+        .tree();
+    let label = tree.widgets.iter().find(|w| w.name == "$drag").unwrap();
+    assert_eq!(label.active_index, Some(0));
+
+    assert!(rack.request_midi_export(0, 0));
+    audio.process(64, &[]);
+    rack.tick();
+    let exported = rack
+        .take_exported_midi()
+        .expect("MIDI drag-out export must produce a temp .mid file");
+    let bytes = std::fs::read(&exported).expect("read exported .mid");
+    assert_eq!(bytes.get(..4), Some(&b"MThd"[..]));
+    let _ = std::fs::remove_file(&exported);
+}
+
+#[test]
+fn midi_cc_learn_routes_menus_with_more_than_16_items() {
+    use kontra_host::rack::ir;
+    let (mut rack, mut audio) = rack();
+    let mut script = String::from("on init\n  make_perfview\n  declare ui_menu $big\n");
+    for i in 0..24 {
+        script.push_str(&format!("  add_menu_item($big, \"Item {i}\", {i})\n"));
+    }
+    script.push_str("end on\n");
+    let inst = ir::Instrument {
+        name: "BigMenuCC".into(),
+        scripts: vec![ir::Script {
+            name: "s".into(),
+            slot: 0,
+            dialect: ir::Dialect::Ksp,
+            source: script,
+            saved: Vec::new(),
+            data: Vec::new(),
+            links: Vec::new(),
+            container: None,
+            player: false,
+            midi_channel: None,
+        }],
+        ..ir::Instrument::DEFAULT
+    };
+    rack.load_ir(0, inst, None).expect("load_ir");
+    let w_idx = rack.parts()[0]
+        .as_ref()
+        .unwrap()
+        .view
+        .as_ref()
+        .unwrap()
+        .tree()
+        .widgets
+        .iter()
+        .position(|w| w.name == "$big")
+        .expect("find $big menu");
+
+    assert!(rack.arm_cc_learn(0, w_idx, None));
+    audio.process(64, &[(0, Event::midi1(0xB0, 21, 127))]);
+    rack.tick();
+    assert_eq!(rack.cc_bindings().len(), 1);
+
+    // Send CC 21 = 127 after binding: menu must actually move to max item (23) rather than dropping silently.
+    audio.process(64, &[(0, Event::midi1(0xB0, 21, 127))]);
+    rack.tick();
+    audio.process(64, &[]);
+    rack.tick();
+    let val = rack.parts()[0]
+        .as_ref()
+        .unwrap()
+        .view
+        .as_ref()
+        .unwrap()
+        .tree()
+        .widgets[w_idx]
+        .number();
+    assert!(
+        (val - 23.0).abs() < 1e-3,
+        "learned >16-item menu must respond to MIDI CC 21=127 -> 23, got {val}"
     );
 }

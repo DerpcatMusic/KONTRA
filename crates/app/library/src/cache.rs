@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{BankError, BankInspector, BankListing};
 
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 enum Metadata {
@@ -140,28 +140,56 @@ impl Cache {
         bank: &Path,
         inspect: BankInspector<'_>,
     ) -> Result<BankListing, BankError> {
-        match self.memo(bank, || match inspect(bank) {
-            Ok(listing) => Metadata::Programs {
-                members: listing.presets,
-                protection: listing.protection,
-            },
-            Err(err) => Metadata::Failed {
-                reason: err.reason,
-                protection: err.protection,
-            },
-        }) {
-            Metadata::Programs {
-                members,
-                protection,
-            } => Ok(BankListing {
-                presets: members,
-                protection,
-            }),
-            Metadata::Failed { reason, protection } => Err(BankError { reason, protection }),
-            Metadata::Product(..) | Metadata::NoProduct => Err(BankError {
-                reason: "not a bank".to_owned(),
-                protection: ProtectionStatus::Open,
-            }),
+        self.seen.insert(bank.to_path_buf());
+        let now = stamp(bank);
+        if let Some(now) = now
+            && let Some(entry) = self.entries.get(bank).filter(|e| e.stamp == now)
+        {
+            return match &entry.metadata {
+                Metadata::Programs {
+                    members,
+                    protection,
+                } => Ok(BankListing {
+                    presets: members.clone(),
+                    protection: protection.clone(),
+                }),
+                Metadata::Failed { reason, protection } if protection.is_protected() => {
+                    Err(BankError {
+                        reason: reason.clone(),
+                        protection: protection.clone(),
+                    })
+                }
+                _ => inspect(bank),
+            };
         }
+        self.reads += 1;
+        let result = inspect(bank);
+        if let Some(now) = now {
+            let cacheable = match &result {
+                Ok(listing) => Some(Metadata::Programs {
+                    members: listing.presets.clone(),
+                    protection: listing.protection.clone(),
+                }),
+                // Only cache genuine DRM protection failures; transient I/O or
+                // parse errors are re-checked on the next scan rather than
+                // permanently hiding a valid bank.
+                Err(err) if err.protection.is_protected() => Some(Metadata::Failed {
+                    reason: err.reason.clone(),
+                    protection: err.protection.clone(),
+                }),
+                Err(_) => None,
+            };
+            if let Some(metadata) = cacheable {
+                self.entries.insert(
+                    bank.to_path_buf(),
+                    Entry {
+                        stamp: now,
+                        metadata,
+                    },
+                );
+                self.dirty = true;
+            }
+        }
+        result
     }
 }

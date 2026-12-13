@@ -1,16 +1,10 @@
 //! Beat-synced slicing, mashing, reverse granular, and WSOLA pitch-stretch
-//! processors — all built on the shared RT-safe [`CaptureRing`], [`BeatClock`],
-//! [`Smoother`], and [`CrossfadeReader`] primitives in [`crate::slice_buf`].
-
-use std::f32::consts::PI;
-
 use crate::slice_buf::{
     BeatClock, CAPTURE_MAX_S, CaptureRing, CrossfadeReader, Smoother, beats_to_frames, flush,
 };
-
+use kontra_dsp_core::finite_clamp;
+use std::f32::consts::PI;
 const SMOOTH_S: f32 = 0.012;
-
-/// Raised-cosine de-click envelope near both ends of a `[0, 1)` loop/slice phase.
 #[inline]
 fn edge_fade(phase: f32, edge: f32) -> f32 {
     let e = edge.clamp(1e-4, 0.45);
@@ -22,12 +16,10 @@ fn edge_fade(phase: f32, edge: f32) -> f32 {
         1.0
     }
 }
-
 #[inline]
 fn sm(init: f32, rate: f32) -> Smoother {
     Smoother::new(init, SMOOTH_S, rate)
 }
-
 #[inline]
 fn mix_frame(dry: [f32; 2], wet: [f32; 2], mix: f32) -> [f32; 2] {
     [
@@ -35,7 +27,6 @@ fn mix_frame(dry: [f32; 2], wet: [f32; 2], mix: f32) -> [f32; 2] {
         flush(dry[1] + (wet[1] - dry[1]) * mix),
     ]
 }
-
 #[inline]
 fn blend_frame(dry: [f32; 2], wet: [f32; 2], blend: f32, mix: f32) -> [f32; 2] {
     let b = [
@@ -44,44 +35,33 @@ fn blend_frame(dry: [f32; 2], wet: [f32; 2], blend: f32, mix: f32) -> [f32; 2] {
     ];
     mix_frame(dry, b, mix)
 }
-
-/// Shared non-DSP lifecycle methods for [`CaptureRing`]-backed processors.
 macro_rules! capture_common {
     ($ty:ident, $settings:ty) => {
         impl $ty {
-            /// Updates settings without allocation. Real-time.
             pub fn set(&mut self, s: $settings) {
                 self.s = s;
             }
-
-            /// Capture buffer capacity in frames.
             #[must_use]
             pub fn memory(&self) -> usize {
                 self.ring.capacity()
             }
-
-            /// Loudest sample written during the last block.
             #[must_use]
             pub fn written(&self) -> f32 {
                 self.written
             }
-
-            /// Advances state on silence. Real-time.
             pub fn idle(&mut self, frames: usize) {
-                for _ in 0..frames {
-                    self.ring.push([0.0; 2]);
+                if frames >= self.ring.capacity() {
+                    self.ring.advance_silence(frames);
+                } else {
+                    for _ in 0..frames {
+                        self.ring.push([0.0; 2]);
+                    }
                 }
                 self.written = 0.0;
             }
         }
     };
 }
-
-// ---------------------------------------------------------------------------
-// 1. Beat Masher
-// ---------------------------------------------------------------------------
-
-/// Settings for [`BeatMasher`] in physical units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BeatMasherSettings {
     pub tempo_bpm: f32,
@@ -93,8 +73,6 @@ pub struct BeatMasherSettings {
     pub wrap: bool,
     pub mash: bool,
 }
-
-/// Real-time beat-synced capture and stutter/loop masher.
 #[derive(Debug)]
 pub struct BeatMasher {
     s: BeatMasherSettings,
@@ -109,11 +87,8 @@ pub struct BeatMasher {
     rotate: Smoother,
     written: f32,
 }
-
 capture_common!(BeatMasher, BeatMasherSettings);
-
 impl BeatMasher {
-    /// Allocates the capture buffer. Not real-time.
     #[must_use]
     pub fn new(s: BeatMasherSettings, rate: u32) -> Self {
         let rate_f = rate.max(1) as f32;
@@ -124,31 +99,28 @@ impl BeatMasher {
             anchor: 0,
             was_mashing: false,
             loop_pos: 0.0,
-            mix: sm(s.mix.clamp(0.0, 1.0), rate_f),
+            mix: sm(finite_clamp(s.mix, 0.0, 1.0, 1.0), rate_f),
             mash_blend: sm(f32::from(u8::from(s.mash)), rate_f),
-            gate: sm(s.gate.clamp(-1.0, 1.0), rate_f),
-            rotate: sm(s.rotate.clamp(0.0, 1.0), rate_f),
+            gate: sm(finite_clamp(s.gate, -1.0, 1.0, 0.0), rate_f),
+            rotate: sm(finite_clamp(s.rotate, 0.0, 1.0, 0.0), rate_f),
             written: 0.0,
         }
     }
-
-    /// Processes stereo audio in place. Zero allocations, real-time safe.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         let max_buf = self.ring.capacity().saturating_sub(16) as f64;
         let bar_frames = beats_to_frames(4.0, self.s.tempo_bpm, self.rate).min(max_buf);
         let len_frames = beats_to_frames(self.s.length_beats, self.s.tempo_bpm, self.rate)
             .clamp(32.0, bar_frames);
-
-        let (mix_t, mash_t) = (self.s.mix.clamp(0.0, 1.0), f32::from(u8::from(self.s.mash)));
-        let (gate_t, rot_t) = (self.s.gate.clamp(-1.0, 1.0), self.s.rotate.clamp(0.0, 1.0));
-
+        let mix_t = finite_clamp(self.s.mix, 0.0, 1.0, 1.0);
+        let mash_t = f32::from(u8::from(self.s.mash));
+        let gate_t = finite_clamp(self.s.gate, -1.0, 1.0, 0.0);
+        let rot_t = finite_clamp(self.s.rotate, 0.0, 1.0, 0.0);
         if self.s.mash && !self.was_mashing {
             let have = self.ring.total() as i64;
             self.anchor = have - (len_frames.round() as i64).min(have);
             self.loop_pos = 0.0;
         }
         self.was_mashing = self.s.mash;
-
         let mut peak = 0.0f32;
         for frame in io {
             let dry = *frame;
@@ -156,12 +128,10 @@ impl BeatMasher {
                 self.ring.push(dry);
                 peak = peak.max(dry[0].abs()).max(dry[1].abs());
             }
-
             let mix = self.mix.tick(mix_t);
             let blend = self.mash_blend.tick(mash_t);
             let gate = self.gate.tick(gate_t);
             let rot = self.rotate.tick(rot_t);
-
             let phase = (self.loop_pos / len_frames).clamp(0.0, 1.0) as f32;
             let offset_in_bar = f64::from(rot) * bar_frames;
             let raw_local = if self.s.reverse {
@@ -175,7 +145,6 @@ impl BeatMasher {
                 (offset_in_bar + raw_local).clamp(0.0, bar_frames - 1.0)
             };
             let captured = self.ring.read_abs(self.anchor as f64 + rel);
-
             let gate_env = if gate.abs() < 1e-3 {
                 1.0
             } else if gate < 0.0 {
@@ -194,7 +163,6 @@ impl BeatMasher {
                 }
             };
             let env = edge_fade(phase, 0.02) * gate_env;
-
             self.loop_pos += 1.0;
             if self.loop_pos >= len_frames {
                 self.loop_pos -= len_frames;
@@ -204,12 +172,6 @@ impl BeatMasher {
         self.written = peak;
     }
 }
-
-// ---------------------------------------------------------------------------
-// 2. Beat Slicer
-// ---------------------------------------------------------------------------
-
-/// Five distinct 8-slice rhythmic permutation patterns.
 const SLICER_PATTERNS: [[usize; 8]; 5] = [
     [0, 1, 2, 3, 4, 5, 6, 7],
     [0, 0, 2, 1, 4, 4, 6, 5],
@@ -217,8 +179,6 @@ const SLICER_PATTERNS: [[usize; 8]; 5] = [
     [7, 6, 5, 4, 3, 2, 1, 0],
     [0, 3, 2, 1, 4, 7, 6, 3],
 ];
-
-/// Settings for [`BeatSlicer`] in physical units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BeatSlicerSettings {
     pub tempo_bpm: f32,
@@ -230,8 +190,6 @@ pub struct BeatSlicerSettings {
     pub slice: bool,
     pub mix: f32,
 }
-
-/// Real-time beat-synced capture and slice-reordering processor.
 #[derive(Debug)]
 pub struct BeatSlicer {
     s: BeatSlicerSettings,
@@ -245,11 +203,8 @@ pub struct BeatSlicer {
     buzz: Smoother,
     written: f32,
 }
-
 capture_common!(BeatSlicer, BeatSlicerSettings);
-
 impl BeatSlicer {
-    /// Allocates the capture buffer. Not real-time.
     #[must_use]
     pub fn new(s: BeatSlicerSettings, rate: u32) -> Self {
         let rate_f = rate.max(1) as f32;
@@ -260,14 +215,12 @@ impl BeatSlicer {
             clock: BeatClock::new(),
             anchor: 0,
             was_slicing: false,
-            mix: sm(s.mix.clamp(0.0, 1.0), rate_f),
+            mix: sm(finite_clamp(s.mix, 0.0, 1.0, 1.0), rate_f),
             slice_blend: sm(f32::from(u8::from(s.slice)), rate_f),
-            buzz: sm(s.buzz.clamp(0.0, 1.0), rate_f),
+            buzz: sm(finite_clamp(s.buzz, 0.0, 1.0, 0.0), rate_f),
             written: 0.0,
         }
     }
-
-    /// Processes stereo audio in place. Zero allocations, real-time safe.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         let max_buf = self.ring.capacity().saturating_sub(16) as f64;
         let beats = if self.s.bars >= 2 { 8.0 } else { 4.0 };
@@ -275,26 +228,22 @@ impl BeatSlicer {
         let slice_frames = (total_frames / 8.0).max(32.0);
         let cycle_hz = f64::from(self.rate) / total_frames;
         let inv_rate = 1.0 / f64::from(self.rate);
-
         let pattern = SLICER_PATTERNS
             .get(usize::from(self.s.pattern.min(4)))
             .copied()
             .unwrap_or(SLICER_PATTERNS[0]);
         let style = self.s.style.min(4);
-
         if self.s.slice && !self.was_slicing {
             let have = self.ring.total() as i64;
             self.anchor = have - (total_frames.round() as i64).min(have);
             self.clock.reset();
         }
         self.was_slicing = self.s.slice;
-
         let (mix_t, slice_t, buzz_t) = (
-            self.s.mix.clamp(0.0, 1.0),
+            finite_clamp(self.s.mix, 0.0, 1.0, 1.0),
             f32::from(u8::from(self.s.slice)),
-            self.s.buzz.clamp(0.0, 1.0),
+            finite_clamp(self.s.buzz, 0.0, 1.0, 0.0),
         );
-
         let mut peak = 0.0f32;
         for frame in io {
             let dry = *frame;
@@ -302,18 +251,15 @@ impl BeatSlicer {
                 self.ring.push(dry);
                 peak = peak.max(dry[0].abs()).max(dry[1].abs());
             }
-
             let (bar_phase, _) = self.clock.tick(cycle_hz, inv_rate);
             let mix = self.mix.tick(mix_t);
             let blend = self.slice_blend.tick(slice_t);
             let buzz = self.buzz.tick(buzz_t);
-
             let pos8 = bar_phase * 8.0;
             let step = (pos8.floor() as usize).min(7);
             let local_phase = (pos8 - pos8.floor()) as f32;
             let src_slice = pattern.get(step).copied().unwrap_or(step);
             let sub_phase = (local_phase * (1.0 + (buzz * 7.0).floor())).fract();
-
             let (read_phase, style_env) = match style {
                 1 if step % 2 == 1 => (1.0 - sub_phase, 1.0),
                 2 => (sub_phase * 0.5, 1.0),
@@ -330,7 +276,6 @@ impl BeatSlicer {
             } else {
                 edge_fade(sub_phase, 0.04)
             };
-
             let read_pos =
                 self.anchor as f64 + (src_slice as f64 + f64::from(read_phase)) * slice_frames;
             let captured = self.ring.read_abs(read_pos);
@@ -340,12 +285,6 @@ impl BeatSlicer {
         self.written = peak;
     }
 }
-
-// ---------------------------------------------------------------------------
-// 3. Reverse Grain
-// ---------------------------------------------------------------------------
-
-/// Settings for [`ReverseGrain`] in physical units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReverseGrainSettings {
     pub speed: f32,
@@ -356,8 +295,6 @@ pub struct ReverseGrainSettings {
     pub invert_grains: bool,
     pub reverse: bool,
 }
-
-/// Dual-window Hann raised-cosine reverse granular engine.
 #[derive(Debug)]
 pub struct ReverseGrain {
     s: ReverseGrainSettings,
@@ -372,59 +309,50 @@ pub struct ReverseGrain {
     speed: Smoother,
     written: f32,
 }
-
 capture_common!(ReverseGrain, ReverseGrainSettings);
-
 impl ReverseGrain {
-    /// Allocates the circular capture buffer. Not real-time.
     #[must_use]
     pub fn new(s: ReverseGrainSettings, rate: u32) -> Self {
         let rate_f = rate.max(1) as f32;
-        let grain = s.grain_ms.clamp(15.0, 500.0);
+        let grain = finite_clamp(s.grain_ms, 15.0, 500.0, 100.0);
         Self {
             s,
             rate: rate_f,
             ring: CaptureRing::for_seconds(CAPTURE_MAX_S, rate),
             reader: CrossfadeReader::new(),
             cursor_delay: f64::from(grain) * f64::from(rate_f) * 0.001,
-            mix: sm(s.mix.clamp(0.0, 1.0), rate_f),
+            mix: sm(finite_clamp(s.mix, 0.0, 1.0, 1.0), rate_f),
             active_blend: sm(f32::from(u8::from(s.reverse || s.forward)), rate_f),
             grain_ms: sm(grain, rate_f),
-            pitch: sm(s.pitch_ratio.clamp(0.25, 4.0), rate_f),
-            speed: sm(s.speed.clamp(0.0, 1.0), rate_f),
+            pitch: sm(finite_clamp(s.pitch_ratio, 0.25, 4.0, 1.0), rate_f),
+            speed: sm(finite_clamp(s.speed, 0.0, 1.0, 0.5), rate_f),
             written: 0.0,
         }
     }
-
-    /// Processes stereo audio in place. Zero allocations, real-time safe.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         let max_delay = (self.ring.capacity() as f64) * 0.75;
         let active = self.s.reverse || self.s.forward;
-        let (act_t, mix_t) = (f32::from(u8::from(active)), self.s.mix.clamp(0.0, 1.0));
-        let (grain_t, pitch_t, speed_t) = (
-            self.s.grain_ms.clamp(15.0, 500.0),
-            self.s.pitch_ratio.clamp(0.25, 4.0),
-            self.s.speed.clamp(0.0, 1.0),
-        );
+        let act_t = f32::from(u8::from(active));
+        let mix_t = finite_clamp(self.s.mix, 0.0, 1.0, 1.0);
+        let grain_t = finite_clamp(self.s.grain_ms, 15.0, 500.0, 80.0);
+        let pitch_t = finite_clamp(self.s.pitch_ratio, 0.25, 4.0, 1.0);
+        let speed_t = finite_clamp(self.s.speed, 0.0, 1.0, 0.5);
         let base_reverse = self.s.reverse || !self.s.forward;
         let grain_dir: f64 = if base_reverse ^ self.s.invert_grains {
             -1.0
         } else {
             1.0
         };
-
         let mut peak = 0.0f32;
         for frame in io {
             let dry = *frame;
             self.ring.push(dry);
             peak = peak.max(dry[0].abs()).max(dry[1].abs());
-
             let mix = self.mix.tick(mix_t);
             let blend = self.active_blend.tick(act_t);
             let grain_ms = self.grain_ms.tick(grain_t);
             let pitch = self.pitch.tick(pitch_t);
             let speed = self.speed.tick(speed_t);
-
             let grain_frames = (f64::from(grain_ms) * f64::from(self.rate) * 0.001).max(64.0);
             let min_lag = (grain_frames * f64::from(pitch).max(1.0) + 16.0).min(max_delay);
             let drift_scale = if self.s.forward && !self.s.reverse {
@@ -438,7 +366,6 @@ impl ReverseGrain {
             } else {
                 min_lag
             };
-
             let newest = self.ring.total().saturating_sub(1) as f64;
             let spawn_pos = if grain_dir < 0.0 {
                 newest - 2.0 - (self.cursor_delay - min_lag)
@@ -457,12 +384,6 @@ impl ReverseGrain {
         self.written = peak;
     }
 }
-
-// ---------------------------------------------------------------------------
-// 4. Transpose Stretch
-// ---------------------------------------------------------------------------
-
-/// Settings for [`TransposeStretch`] in physical units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransposeStretchSettings {
     pub tempo_bpm: f32,
@@ -474,8 +395,6 @@ pub struct TransposeStretchSettings {
     pub grain_mode: bool,
     pub bars: u8,
 }
-
-/// Real-time WSOLA / overlap-add granular pitch-shift and time-stretch processor.
 #[derive(Debug)]
 pub struct TransposeStretch {
     s: TransposeStretchSettings,
@@ -491,11 +410,8 @@ pub struct TransposeStretch {
     amount: Smoother,
     written: f32,
 }
-
 capture_common!(TransposeStretch, TransposeStretchSettings);
-
 impl TransposeStretch {
-    /// Allocates the circular capture buffer. Not real-time.
     #[must_use]
     pub fn new(s: TransposeStretchSettings, rate: u32) -> Self {
         let rate_f = rate.max(1) as f32;
@@ -507,34 +423,27 @@ impl TransposeStretch {
             anchor: 0.0,
             stretch_offset: 0.0,
             was_stretching: false,
-            mix: sm(s.mix.clamp(0.0, 1.0), rate_f),
-            semitones: sm(s.semitones.clamp(-60.0, 12.0), rate_f),
-            grain_ms: sm(s.grain_ms.clamp(15.0, 250.0), rate_f),
-            amount: sm(s.amount.clamp(0.0, 1.0), rate_f),
+            mix: sm(finite_clamp(s.mix, 0.0, 1.0, 1.0), rate_f),
+            semitones: sm(finite_clamp(s.semitones, -60.0, 12.0, 0.0), rate_f),
+            grain_ms: sm(finite_clamp(s.grain_ms, 15.0, 250.0, 80.0), rate_f),
+            amount: sm(finite_clamp(s.amount, 0.0, 1.0, 0.0), rate_f),
             written: 0.0,
         }
     }
-
-    /// Processes stereo audio in place. Zero allocations, real-time safe.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         let max_buf = self.ring.capacity().saturating_sub(32) as f64;
         let beats = if self.s.bars >= 2 { 8.0 } else { 4.0 };
         let bar_frames = beats_to_frames(beats, self.s.tempo_bpm, self.rate).min(max_buf);
-
         if self.s.stretch && !self.was_stretching {
             let have = self.ring.total() as f64;
             self.anchor = have - bar_frames.min(have);
             self.stretch_offset = 0.0;
         }
         self.was_stretching = self.s.stretch;
-
-        let (mix_t, semi_t, grain_t, amount_t) = (
-            self.s.mix.clamp(0.0, 1.0),
-            self.s.semitones.clamp(-60.0, 12.0),
-            self.s.grain_ms.clamp(15.0, 250.0),
-            self.s.amount.clamp(0.0, 1.0),
-        );
-
+        let mix_t = finite_clamp(self.s.mix, 0.0, 1.0, 1.0);
+        let semi_t = finite_clamp(self.s.semitones, -60.0, 12.0, 0.0);
+        let grain_t = finite_clamp(self.s.grain_ms, 15.0, 250.0, 60.0);
+        let amount_t = finite_clamp(self.s.amount, 0.0, 1.0, 0.5);
         let mut peak = 0.0f32;
         for frame in io {
             let dry = *frame;
@@ -542,15 +451,12 @@ impl TransposeStretch {
                 self.ring.push(dry);
                 peak = peak.max(dry[0].abs()).max(dry[1].abs());
             }
-
             let mix = self.mix.tick(mix_t);
             let semis = self.semitones.tick(semi_t);
             let grain_ms = self.grain_ms.tick(grain_t);
             let amount = self.amount.tick(amount_t);
-
             let ratio = f64::from((semis / 12.0).exp2()).clamp(0.031_25, 2.0);
             let grain_frames = (f64::from(grain_ms) * f64::from(self.rate) * 0.001).max(64.0);
-
             let spawn_pos = if self.s.stretch {
                 let travel = if self.s.grain_mode {
                     (1.0 - f64::from(amount)) * 0.25
@@ -569,7 +475,6 @@ impl TransposeStretch {
                 };
                 newest - headroom
             };
-
             let wsola_radius = if self.s.grain_mode { 0 } else { 48 };
             let wet = self
                 .reader

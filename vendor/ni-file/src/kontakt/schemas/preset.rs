@@ -19,6 +19,7 @@ pub enum KontaktPreset {
     Kon5(Kon5),
     Kon6(Kon6),
     Kon7(Kon7),
+    Kon8(Kon7),
     NKM(KontaktMulti),
     /// Raw chunks with no supported application/patch schema; not a decoded instrument.
     Unsupported(KontaktChunks),
@@ -39,6 +40,7 @@ impl KontaktPreset {
                 "Kon5" => Self::Kon5(chunks.try_into()?),
                 "Kon6" => Self::Kon6(chunks.try_into()?),
                 "Kon7" => Self::Kon7(chunks.try_into()?),
+                "Kon8" => Self::Kon8(chunks.try_into()?),
                 _ => Self::Unsupported(chunks),
             },
             _ => Self::Unsupported(chunks),
@@ -80,7 +82,7 @@ mod tests {
         let mut bytes = Vec::new();
         chunks.write(&mut bytes).unwrap();
         for (id, patch_type) in [
-            ("Kon8", PatchType::NKI),
+            ("Kon9", PatchType::NKI),
             ("other", PatchType::NKI),
             ("Kon7", PatchType::NKM),
             ("Kon4", PatchType::NKB),
@@ -112,7 +114,7 @@ mod tests {
         let mut program = vec![1]; // structured Program with empty sections
         program.extend(0x80u16.to_le_bytes());
         program.extend([0; 12]); // private, public, child lengths
-        for id in ["Kon4", "Kon5", "Kon6", "Kon7"] {
+        for id in ["Kon4", "Kon5", "Kon6", "Kon7", "Kon8"] {
             let table = if id == "Kon4" {
                 Chunk {
                     id: 0x3d,
@@ -140,6 +142,7 @@ mod tests {
                     | ("Kon5", KontaktPreset::Kon5(_))
                     | ("Kon6", KontaktPreset::Kon6(_))
                     | ("Kon7", KontaktPreset::Kon7(_))
+                    | ("Kon8", KontaktPreset::Kon8(_))
             ));
             assert!(
                 KontaktPreset::read(Cursor::new(vec![]), id, &PatchType::NKI, &version()).is_err()

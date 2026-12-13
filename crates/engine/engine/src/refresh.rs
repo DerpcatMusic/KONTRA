@@ -113,6 +113,7 @@ impl Engine {
             );
             let mix = self.voice_mix(zone, &n, age);
             let read = self.voice_read_cached(zone, &n, age, cached);
+            let source_deltas = self.source_mod_deltas(zone, &n, age);
             let law = self.plan.route_pitch;
             if !slot.rack.is_empty() {
                 self.retune_rack_cached(i, zone, &n, age, cached, false);
@@ -122,9 +123,22 @@ impl Engine {
             if let Some(trace) = &self.trace {
                 trace.routes.end();
             }
+            let rate_now = self.rate;
+            let tempo_now = f64::from(self.tempo);
             if let Some(slot) = self.voices.get_mut(i) {
-                (slot.warp, slot.lfo_phase, slot.chaos, slot.stretch) =
-                    (timed.warp, timed.lfo_phase, timed.chaos, timed.stretch);
+                (
+                    slot.warp,
+                    slot.lfo_phase,
+                    slot.chaos,
+                    slot.stretch,
+                    slot.follower_vals,
+                ) = (
+                    timed.warp,
+                    timed.lfo_phase,
+                    timed.chaos,
+                    timed.stretch,
+                    timed.follower_vals,
+                );
                 slot.pan = pan;
                 if let Some((gain, lag)) = gain_opt {
                     slot.voice.set_gain(gain);
@@ -135,6 +149,45 @@ impl Engine {
                 }
                 if let Some(read) = read {
                     slot.voice.set_read(read);
+                }
+                let gi = zone.group as usize;
+                let unit = self.extras.group_speed_unit.get(gi).copied().unwrap_or(0);
+                let unit_dirty = self
+                    .extras
+                    .group_speed_unit_dirty
+                    .get(gi)
+                    .copied()
+                    .unwrap_or(false);
+                let no_machine = slot
+                    .note
+                    .is_some_and(|nr| self.extras.is_no_machine_event(nr.event_id()));
+                if !no_machine
+                    && (source_deltas.is_some() || unit >= 5 || unit_dirty)
+                    && let Some(g) = self.groups.get(gi)
+                {
+                    let mut deltas = source_deltas.unwrap_or_default();
+                    if unit_dirty {
+                        deltas.has_grain_speed = true;
+                    }
+                    kontra_behaviour::source_mode::apply_speed_unit(
+                        &mut deltas,
+                        unit,
+                        tempo_now,
+                        zone.region.end.saturating_sub(zone.region.start),
+                        rate_now,
+                    );
+                    kontra_behaviour::source_mode::attach_group_mode_with_mods(
+                        &mut slot.voice,
+                        rate_now,
+                        zone.region.start,
+                        zone.region.end,
+                        &g.held,
+                        None,
+                        tempo_now,
+                        true,
+                        zone.region.reverse,
+                        deltas,
+                    );
                 }
                 if pitch && let Some((step, bend)) = step_opt {
                     for (b, (st, _)) in slot.bend.iter_mut().zip(bend.lagging) {

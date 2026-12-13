@@ -10,6 +10,7 @@ use ni_file::NIFile;
 use ni_file::file_container::NIFileContainer;
 use ni_file::kontakt::KontaktChunks;
 use ni_file::kontakt::objects::BPatchHeader;
+use ni_file::kontakt::schemas::{XMLDocument, XmlPreset};
 use ni_file::nis::schema::{NISObject, PresetChunkItem, Repository};
 use ni_file::nis::{AppSpecificProperties, ItemContainer, ItemType};
 
@@ -65,14 +66,7 @@ fn encrypted_reader<R: Read + Seek>(
     }
     let container = NIFile::read(&mut *reader).map_err(|e| Error::new(path, "container", e))?;
     match container {
-        NIFile::NKSContainer(nks) => match &nks.header {
-            BPatchHeader::BPatchHeaderV42(_) => Ok(false),
-            _ => Err(Error::new(
-                path,
-                "NKS preset",
-                "legacy XML instruments are not read",
-            )),
-        },
+        NIFile::NKSContainer(_) => Ok(false),
         NIFile::NISoundContainer(nis) => nis_encrypted(nis, path, 0),
         NIFile::Monolith(container) => {
             let preset = monolith_preset(&container, path)?;
@@ -127,6 +121,122 @@ fn monolith_preset<'a>(
         ));
     };
     Ok(preset)
+}
+
+/// Either a binary Kontakt 4.2–8 chunk stream or a parsed Kontakt 1–4.1 XML preset.
+pub(crate) enum OpenedPreset {
+    Chunks(KontaktChunks, Option<NIFileContainer>, Option<bool>),
+    Xml(XmlPreset, Option<NIFileContainer>),
+}
+
+/// Opens a Kontakt preset file, decoding either Kontakt 4.2–8 binary chunks or
+/// legacy Kontakt 1–4.1 XML NKS/raw presets.
+pub(crate) fn opened_or_xml(path: &Path) -> Result<OpenedPreset, Error> {
+    let mut file = std::fs::File::open(path).map_err(|e| Error::new(path, "open", e))?;
+    let mut monolith = None;
+    let mut encrypted = None;
+    match payload_or_xml(&mut file, path, 0, &mut monolith, &mut encrypted)? {
+        RawPayload::Binary(bytes) => {
+            let chunks = KontaktChunks::read(Cursor::new(bytes))
+                .map_err(|e| Error::new(path, "Kontakt chunks", e))?;
+            Ok(OpenedPreset::Chunks(chunks, monolith, encrypted))
+        }
+        RawPayload::Xml(preset) => Ok(OpenedPreset::Xml(preset, monolith)),
+    }
+}
+
+enum RawPayload {
+    Binary(Vec<u8>),
+    Xml(XmlPreset),
+}
+
+fn payload_or_xml<R: Read + Seek>(
+    reader: &mut R,
+    path: &Path,
+    depth: usize,
+    monolith: &mut Option<NIFileContainer>,
+    encrypted: &mut Option<bool>,
+) -> Result<RawPayload, Error> {
+    if depth > 3 {
+        return Err(Error::new(path, "container", "nested too deep"));
+    }
+    let start = reader
+        .stream_position()
+        .map_err(|e| Error::new(path, "container", e))?;
+    let mut sniff = [0u8; 64];
+    let n = reader
+        .read(&mut sniff)
+        .map_err(|e| Error::new(path, "container", e))?;
+    reader
+        .seek(std::io::SeekFrom::Start(start))
+        .map_err(|e| Error::new(path, "container", e))?;
+    if looks_like_xml(sniff.get(..n).unwrap_or_default()) {
+        let mut raw = Vec::new();
+        reader
+            .take(MAX_PRESET as u64)
+            .read_to_end(&mut raw)
+            .map_err(|e| Error::new(path, "XML preset", e))?;
+        let preset = XMLDocument::from_bytes(&raw)
+            .parse_preset()
+            .ok_or_else(|| Error::new(path, "XML preset", "unrecognized Kontakt XML document"))?;
+        return Ok(RawPayload::Xml(preset));
+    }
+    let container = NIFile::read(&mut *reader).map_err(|e| Error::new(path, "container", e))?;
+    match container {
+        NIFile::NKSContainer(nks) => match &nks.header {
+            BPatchHeader::BPatchHeaderV42(h) => {
+                let expected = h.decompressed_length as usize;
+                if expected > MAX_PRESET {
+                    return Err(Error::new(path, "NKS preset", "too large"));
+                }
+                let bytes = kontra_fastlz::expand(&nks.compressed_data, expected)
+                    .map_err(|e| Error::new(path, "NKS preset", e))?;
+                Ok(RawPayload::Binary(bytes))
+            }
+            BPatchHeader::BPatchHeaderV1(_) | BPatchHeader::BPatchHeaderV2(_) => {
+                let bytes = nks
+                    .decompressed_preset()
+                    .map_err(|e| Error::new(path, "NKS XML preset", e))?;
+                let preset = XMLDocument::from_bytes(&bytes)
+                    .parse_preset()
+                    .ok_or_else(|| {
+                        Error::new(path, "NKS XML preset", "unrecognized Kontakt XML document")
+                    })?;
+                Ok(RawPayload::Xml(preset))
+            }
+        },
+        NIFile::NISoundContainer(nis) => {
+            Ok(RawPayload::Binary(nis_payload(nis, path, 0, encrypted)?))
+        }
+        NIFile::Monolith(container) => {
+            let preset = monolith_preset(&container, path)?;
+            let bytes = container
+                .read_item(reader, preset, MAX_PRESET as u64)
+                .map_err(|e| Error::new(path, "monolith preset", e))?;
+            if depth == 0 {
+                *monolith = Some(container);
+            }
+            payload_or_xml(
+                &mut Cursor::new(bytes),
+                path,
+                depth + 1,
+                &mut None,
+                encrypted,
+            )
+        }
+        _ => Err(Error::new(path, "container", "not an instrument")),
+    }
+}
+
+fn looks_like_xml(head: &[u8]) -> bool {
+    let trimmed = head
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .and_then(|i| head.get(i..))
+        .unwrap_or_default();
+    trimmed.starts_with(b"<?xml")
+        || trimmed.starts_with(b"<K2_")
+        || trimmed.starts_with(b"<Program")
 }
 
 /// [`chunks`], and the file's own monolith table when it is one: the file

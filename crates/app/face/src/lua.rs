@@ -64,14 +64,22 @@ fn normalize_path(path: &str) -> String {
 /// Stretch flags for a widget's artwork: honors JUCE `RectanglePlacement` when
 /// explicitly set, otherwise preserves UVI's default (panels keep native size;
 /// controls stretch to their authored rect).
+///
+/// JUCE bitmask reference:
+/// - `stretchToFit = 64` -> non-uniform stretch `[true, true]`
+/// - `fillDestination = 128` -> aspect-preserving fill (not non-uniform stretch)
+/// - `doNotResize = 768` (`onlyReduceInSize = 256 | onlyIncreaseInSize = 512`) -> `[false, false]`
+fn stretch_from_placement(flags: u32) -> [bool; 2] {
+    if (flags & 768) == 768 {
+        return [false, false];
+    }
+    let stretch_to_fit = (flags & 64) != 0;
+    [stretch_to_fit, stretch_to_fit]
+}
+
 fn stretch_for(w: &Widget) -> [bool; 2] {
     if let Some(flags) = prop(w, "rectanglePlacement").and_then(|s| s.parse::<u32>().ok()) {
-        // RectanglePlacement: StretchToFit = 64, FillDestination = 128, DoNotResize = 768.
-        if (flags & 768) == 768 {
-            return [false, false];
-        }
-        let stretch = (flags & (64 | 128)) != 0;
-        return [stretch, stretch];
+        return stretch_from_placement(flags);
     }
     [w.kind != "Panel"; 2]
 }
@@ -151,8 +159,16 @@ pub fn tree(page: &Ui, picture: &dyn Fn(&str) -> Option<ui::ImageMeta>) -> ui::I
             ..Default::default()
         },
     });
+    let grid_zero_based = [
+        page.widgets
+            .iter()
+            .any(|w| prop(w, "gridColumn").and_then(|s| s.parse::<u32>().ok()) == Some(0)),
+        page.widgets
+            .iter()
+            .any(|w| prop(w, "gridRow").and_then(|s| s.parse::<u32>().ok()) == Some(0)),
+    ];
     for (n, w) in page.widgets.iter().enumerate() {
-        let mut out = widget(w, n, script_dir);
+        let mut out = widget(w, n, script_dir, grid_zero_based);
         // Pictures by role: the first is the one drawn (see `swap`).
         let roles = [
             (
@@ -275,8 +291,15 @@ pub fn tree(page: &Ui, picture: &dyn Fn(&str) -> Option<ui::ImageMeta>) -> ui::I
         }
         // State-specific text colours (`[off, on, off_pressed, on_pressed, off_hover, on_hover]`).
         let state_colour_props: [(usize, &[&str]); 6] = [
-            (0, &["textColourOff"]),
-            (1, &["textColourOn"]),
+            (0, &["textColourOff", "popupTextColour"]),
+            (
+                1,
+                &[
+                    "textColourOn",
+                    "textColourWhenEditing",
+                    "popupHighlightedTextColour",
+                ],
+            ),
             (2, &["textColourOffPressed"]),
             (3, &["textColourOnPressed", "textColourOverPressed"]),
             (4, &["textColourOver", "textColourOffHover"]),
@@ -309,7 +332,12 @@ pub fn tree(page: &Ui, picture: &dyn Fn(&str) -> Option<ui::ImageMeta>) -> ui::I
 }
 
 /// The model widget for `w`, number `n`, without its pictures.
-fn widget(w: &Widget, n: usize, script_dir: Option<&str>) -> ui::Widget {
+fn widget(
+    w: &Widget,
+    n: usize,
+    script_dir: Option<&str>,
+    grid_zero_based: [bool; 2],
+) -> ui::Widget {
     let range = ui::Range {
         min: w.min,
         max: w.max,
@@ -356,13 +384,26 @@ fn widget(w: &Widget, n: usize, script_dir: Option<&str>) -> ui::Widget {
                 })
                 .collect(),
         },
-        "Table" | "MultiSlider" | "ModulationEditor" => ui::Kind::Table {
-            columns: w.cells.len().max(usize::from(w.kind == "MultiSlider")) as u32,
-            range,
-            bipolar: w.min < 0. && w.max > 0.,
-            cells: w.cells.clone(),
-            steps_shown: None,
-        },
+        "Table" | "MultiSlider" | "ModulationEditor" | "StepModulation" => {
+            let steps_shown = prop(w, "numSteps")
+                .or_else(|| prop(w, "steps"))
+                .and_then(|s| s.parse::<u32>().ok());
+            let columns = w
+                .cells
+                .len()
+                .max(steps_shown.unwrap_or(0) as usize)
+                .max(usize::from(matches!(
+                    w.kind.as_str(),
+                    "MultiSlider" | "StepModulation"
+                ))) as u32;
+            ui::Kind::Table {
+                columns,
+                range,
+                bipolar: w.min < 0. && w.max > 0.,
+                cells: w.cells.clone(),
+                steps_shown,
+            }
+        }
         "Label" if prop(w, "editable") == Some("true") => ui::Kind::TextEdit,
         "TextEditor" => ui::Kind::TextEdit,
         "Label" => ui::Kind::Label,
@@ -373,20 +414,36 @@ fn widget(w: &Widget, n: usize, script_dir: Option<&str>) -> ui::Widget {
                 prop(w, "sensitivityX").and_then(|s| s.parse().ok()),
                 prop(w, "sensitivityY").and_then(|s| s.parse().ok()),
             ],
-            mouse_mode: prop(w, "mouseMode").and_then(|s| s.parse().ok()),
+            mouse_mode: prop(w, "mouseMode")
+                .and_then(|s| s.parse().ok())
+                .or_else(|| match prop(w, "canOnlyDragHandle") {
+                    Some("true") => Some(0),
+                    Some("false") => Some(1),
+                    _ => None,
+                }),
         },
         "WaveView" | "Waveform" => ui::Kind::Waveform,
-        "DnDArea" => ui::Kind::MouseArea {
-            takes: [0; 3],
-            drag: true,
-        },
+        "DnDArea" => {
+            let takes = dnd_takes(w);
+            ui::Kind::MouseArea { takes, drag: true }
+        }
         "Template" | "Group" => ui::Kind::Panel,
-        "FileSelector" => ui::Kind::FileSelector {
-            base_path: prop(w, "basepath").map(str::to_owned),
-            files: ui::Files::default(),
-            column_width: prop(w, "columnWidth").and_then(|s| s.parse().ok()),
-            tops: Vec::new(),
-        },
+        "FileSelector" => {
+            let raw_base = prop(w, "basepath").or_else(|| prop(w, "basePath"));
+            let base_path = raw_base.map(|p| {
+                if p.starts_with('/') || script_dir.is_none() {
+                    p.to_owned()
+                } else {
+                    resolve_asset_path(script_dir, p)
+                }
+            });
+            ui::Kind::FileSelector {
+                base_path,
+                files: file_selector_kind(w),
+                column_width: prop(w, "columnWidth").and_then(|s| s.parse().ok()),
+                tops: Vec::new(),
+            }
+        }
         "AudioMeter" => ui::Kind::LevelMeter {
             orientation: if prop(w, "isVertical") == Some("false") {
                 ui::Orientation::Horizontal
@@ -416,6 +473,14 @@ fn widget(w: &Widget, n: usize, script_dir: Option<&str>) -> ui::Widget {
     out.parent = w.parent.map(ui::WidgetRef);
     out.z = w.z;
     out.tooltip.clone_from(&w.tooltip);
+    if matches!(w.kind.as_str(), "Menu" | "ParamMenu")
+        && !w.sized[1]
+        && let Some(mh) = prop(w, "menuHeight")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|h| h.is_finite() && *h > 0.0)
+    {
+        out.rect.height = mh;
+    }
     out.opacity = w.alpha.clamp(0., 1.) as f32;
     out.menu_cycle = w.kind == "MultiStateButton";
     out.menu_arrow = prop(w, "displayArrow") != Some("false");
@@ -436,13 +501,23 @@ fn widget(w: &Widget, n: usize, script_dir: Option<&str>) -> ui::Widget {
         prop(w, "gridColumn").and_then(|s| s.parse::<u32>().ok()),
         prop(w, "gridRow").and_then(|s| s.parse::<u32>().ok()),
     ) {
-        // Resolve UVI grid coordinates directly to non-negative pixel coordinates
-        // (1-based `moveControl(w, col, row)` or 0-based `gridColumn`/`gridRow`)
-        // instead of delegating to Kontakt's 1-based `(92, 21, 66, 2)` KSP formula.
+        // Resolve UVI grid coordinates directly to non-negative pixel coordinates,
+        // detecting whether this page uses 0-based `gridColumn`/`gridRow` or
+        // 1-based `moveControl(w, col, row)` so column/row 0 and 1 never collide.
         const UVI_GRID_COL_PITCH: f64 = 120.0;
         const UVI_GRID_ROW_PITCH: f64 = 52.0;
-        out.rect.x = f64::from(col.saturating_sub(1)) * UVI_GRID_COL_PITCH;
-        out.rect.y = f64::from(row.saturating_sub(1)) * UVI_GRID_ROW_PITCH;
+        let gx = if grid_zero_based[0] {
+            col
+        } else {
+            col.saturating_sub(1)
+        };
+        let gy = if grid_zero_based[1] {
+            row
+        } else {
+            row.saturating_sub(1)
+        };
+        out.rect.x = f64::from(gx) * UVI_GRID_COL_PITCH;
+        out.rect.y = f64::from(gy) * UVI_GRID_ROW_PITCH;
         out.placement = ui::Placement::Pixels;
     }
     let exported = prop(w, "exported") == Some("true");
@@ -476,9 +551,18 @@ fn widget(w: &Widget, n: usize, script_dir: Option<&str>) -> ui::Widget {
     out.colors.background = w.colours[0]
         .as_deref()
         .or_else(|| prop(w, "trackColour"))
+        .or_else(|| prop(w, "scrollBarBackgroundColour"))
         .and_then(colour);
-    out.colors.on = prop(w, "backgroundColourOn").and_then(colour);
-    out.colors.off = prop(w, "backgroundColourOff").and_then(colour);
+    out.colors.on = prop(w, "backgroundColourOn")
+        .or_else(|| prop(w, "droppingColour"))
+        .or_else(|| prop(w, "highlightColour"))
+        .or_else(|| prop(w, "backgroundColourWhenEditing"))
+        .or_else(|| prop(w, "popupHighlightedBackgroundColour"))
+        .and_then(colour);
+    out.colors.off = prop(w, "backgroundColourOff")
+        .or_else(|| prop(w, "popupBackgroundColour"))
+        .or_else(|| prop(w, "scrollBarTrackColour"))
+        .and_then(colour);
     out.colors.outline = prop(w, "outlineColour").and_then(colour);
     out.colors.arrow = prop(w, "arrowColour").and_then(colour);
     out.colors.peak = prop(w, "0dBColour")
@@ -486,8 +570,12 @@ fn widget(w: &Widget, n: usize, script_dir: Option<&str>) -> ui::Widget {
         .and_then(colour);
     out.colors.overload = prop(w, "10dBColour")
         .or_else(|| prop(w, "overloadColour"))
+        .or_else(|| prop(w, "overColour"))
         .and_then(colour);
-    out.colors.bar = prop(w, "thumbColour")
+    out.colors.bar = prop(w, "foregroundColour")
+        .or_else(|| prop(w, "handleColour"))
+        .or_else(|| prop(w, "thumbColour"))
+        .or_else(|| prop(w, "scrollBarThumbColour"))
         .or(w.slider_colour.as_deref())
         .or(w.colours[2].as_deref())
         .and_then(colour);
@@ -534,19 +622,41 @@ fn widget(w: &Widget, n: usize, script_dir: Option<&str>) -> ui::Widget {
             Some(s) => ui::UviWaveViewSample::Manual(s.to_owned()),
             None => ui::UviWaveViewSample::Unspecified,
         };
+        let show_peak = prop(w, "showPeak") != Some("false");
+        let show_rms = prop(w, "showRms") == Some("true");
         let colors = ui::UviWaveViewColors {
             playback_cursor: prop(w, "playbackCursorColour").and_then(colour),
-            high_wave: prop(w, "hiWaveColour").and_then(colour),
-            low_wave: prop(w, "lowWaveColour").and_then(colour),
+            high_wave: show_peak
+                .then(|| prop(w, "hiWaveColour").and_then(colour))
+                .flatten(),
+            low_wave: show_rms
+                .then(|| prop(w, "lowWaveColour").and_then(colour))
+                .flatten(),
             axis: prop(w, "axisColour").and_then(colour),
             channel_separator: prop(w, "channelSeparatorColour").and_then(colour),
             sample_name: prop(w, "sampleNameColour").and_then(colour),
             sample_name_background: prop(w, "sampleNameBackgroundColour").and_then(colour),
         };
-        out.colors.wave = out.colors.wave.or(colors.high_wave).or(colors.low_wave);
-        out.colors.wave_end = out.colors.wave_end.or(colors.low_wave);
+        if show_peak {
+            out.colors.wave = out.colors.wave.or(colors.high_wave).or(colors.low_wave);
+        } else if show_rms {
+            out.colors.wave = out.colors.wave.or(colors.low_wave);
+        } else {
+            out.colors.wave = Some(ui::Rgba {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            });
+        }
+        out.colors.wave_end = if show_rms {
+            out.colors.wave_end.or(colors.low_wave)
+        } else {
+            None
+        };
         out.colors.wave_cursor = out.colors.wave_cursor.or(colors.playback_cursor);
         out.colors.zero_line = out.colors.zero_line.or(colors.axis);
+        out.colors.slice_markers = out.colors.slice_markers.or(colors.channel_separator);
         out.colors.background = out.colors.background.or(colors.sample_name_background);
         out.uvi_wave_view_request = Some(ui::UviWaveViewRequest {
             sample,
@@ -557,13 +667,29 @@ fn widget(w: &Widget, n: usize, script_dir: Option<&str>) -> ui::Widget {
     }
     if matches!(
         out.kind,
-        ui::Kind::Label | ui::Kind::TextEdit | ui::Kind::Button { .. }
+        ui::Kind::Label
+            | ui::Kind::TextEdit
+            | ui::Kind::Button { .. }
+            | ui::Kind::FileSelector { .. }
     ) || matches!(w.kind.as_str(), "Group" | "Template")
     {
-        out.text.clone_from(&w.text);
+        if !w.text.is_empty() {
+            out.text.clone_from(&w.text);
+        } else if let Some(sel) = prop(w, "selectedFile").filter(|s| !s.is_empty()) {
+            out.text = sel.to_owned();
+        } else if let Some(first) = w.items.first().filter(|s| !s.is_empty())
+            && matches!(out.kind, ui::Kind::FileSelector { .. })
+        {
+            out.text.clone_from(first);
+        }
     }
     out.value = match out.kind {
         ui::Kind::Table { .. } => Some(ui::Value::Reals(w.cells.clone())),
+        ui::Kind::Xy { .. } => {
+            let x = w.cells.first().copied().unwrap_or(0.5);
+            let y = w.cells.get(1).copied().unwrap_or(0.5);
+            Some(ui::Value::Reals(vec![x, y]))
+        }
         _ => value_of(&out.kind, w.value),
     };
     out.initial_value = w.value;
@@ -842,6 +968,27 @@ pub fn apply_widget(tree: &mut ui::Interface, n: usize, src: &Widget) -> bool {
                 changed = true;
             }
         }
+        ui::Kind::Xy { mouse_mode, .. } => {
+            let new_mode =
+                prop(src, "mouseMode")
+                    .and_then(|s| s.parse().ok())
+                    .or_else(|| match prop(src, "canOnlyDragHandle") {
+                        Some("true") => Some(0),
+                        Some("false") => Some(1),
+                        _ => None,
+                    });
+            if *mouse_mode != new_mode {
+                *mouse_mode = new_mode;
+                changed = true;
+            }
+            let x = src.cells.first().copied().unwrap_or(0.5);
+            let y = src.cells.get(1).copied().unwrap_or(0.5);
+            let new_val = Some(ui::Value::Reals(vec![x, y]));
+            if w.value != new_val {
+                w.value = new_val;
+                changed = true;
+            }
+        }
         ui::Kind::Knob { range, .. }
         | ui::Kind::Slider { range, .. }
         | ui::Kind::ValueEdit { range, .. } => {
@@ -873,15 +1020,30 @@ pub fn apply_widget(tree: &mut ui::Interface, n: usize, src: &Widget) -> bool {
         changed = true;
     }
 
+    let new_intercepts = prop(src, "interceptsMouseClicks") != Some("false");
+    if w.intercepts_mouse != new_intercepts {
+        w.intercepts_mouse = new_intercepts;
+        changed = true;
+    }
+    let new_press = prop(src, "triggeredOnMouseDown") == Some("true");
+    if w.activate_on_press != new_press {
+        w.activate_on_press = new_press;
+        changed = true;
+    }
+
     let new_bg = src.colours[0]
         .as_deref()
         .or_else(|| prop(src, "trackColour"))
+        .or_else(|| prop(src, "scrollBarBackgroundColour"))
         .and_then(colour);
     if w.colors.background != new_bg {
         w.colors.background = new_bg;
         changed = true;
     }
-    let new_bar = prop(src, "thumbColour")
+    let new_bar = prop(src, "foregroundColour")
+        .or_else(|| prop(src, "handleColour"))
+        .or_else(|| prop(src, "thumbColour"))
+        .or_else(|| prop(src, "scrollBarThumbColour"))
         .or(src.slider_colour.as_deref())
         .or(src.colours[2].as_deref())
         .and_then(colour);
@@ -889,12 +1051,20 @@ pub fn apply_widget(tree: &mut ui::Interface, n: usize, src: &Widget) -> bool {
         w.colors.bar = new_bar;
         changed = true;
     }
-    let new_on = prop(src, "backgroundColourOn").and_then(colour);
+    let new_on = prop(src, "backgroundColourOn")
+        .or_else(|| prop(src, "droppingColour"))
+        .or_else(|| prop(src, "highlightColour"))
+        .or_else(|| prop(src, "backgroundColourWhenEditing"))
+        .or_else(|| prop(src, "popupHighlightedBackgroundColour"))
+        .and_then(colour);
     if w.colors.on != new_on {
         w.colors.on = new_on;
         changed = true;
     }
-    let new_off = prop(src, "backgroundColourOff").and_then(colour);
+    let new_off = prop(src, "backgroundColourOff")
+        .or_else(|| prop(src, "popupBackgroundColour"))
+        .or_else(|| prop(src, "scrollBarTrackColour"))
+        .and_then(colour);
     if w.colors.off != new_off {
         w.colors.off = new_off;
         changed = true;
@@ -904,7 +1074,96 @@ pub fn apply_widget(tree: &mut ui::Interface, n: usize, src: &Widget) -> bool {
         w.colors.outline = new_outline;
         changed = true;
     }
+    let new_arrow = prop(src, "arrowColour").and_then(colour);
+    if w.colors.arrow != new_arrow {
+        w.colors.arrow = new_arrow;
+        changed = true;
+    }
+    let new_overload = prop(src, "10dBColour")
+        .or_else(|| prop(src, "overloadColour"))
+        .or_else(|| prop(src, "overColour"))
+        .and_then(colour);
+    if w.colors.overload != new_overload {
+        w.colors.overload = new_overload;
+        changed = true;
+    }
+    if src.inner_edge.is_some() || prop(src, "innerEdgeColour").is_some() {
+        let next_edge = Some(ui::TableInnerEdge {
+            visible: src.inner_edge.unwrap_or(true),
+            color: prop(src, "innerEdgeColour").and_then(colour),
+        });
+        if w.table_inner_edge != next_edge {
+            w.table_inner_edge = next_edge;
+            changed = true;
+        }
+    }
 
+    if matches!(src.kind.as_str(), "Menu" | "ParamMenu")
+        && !src.sized[1]
+        && let Some(mh) = prop(src, "menuHeight")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|h| h.is_finite() && *h > 0.0)
+        && (w.rect.height - mh).abs() > 1e-6
+    {
+        w.rect.height = mh;
+        changed = true;
+    }
+    if src.kind == "WaveView" {
+        let show_peak = prop(src, "showPeak") != Some("false");
+        let show_rms = prop(src, "showRms") == Some("true");
+        let colors = ui::UviWaveViewColors {
+            playback_cursor: prop(src, "playbackCursorColour").and_then(colour),
+            high_wave: show_peak
+                .then(|| prop(src, "hiWaveColour").and_then(colour))
+                .flatten(),
+            low_wave: show_rms
+                .then(|| prop(src, "lowWaveColour").and_then(colour))
+                .flatten(),
+            axis: prop(src, "axisColour").and_then(colour),
+            channel_separator: prop(src, "channelSeparatorColour").and_then(colour),
+            sample_name: prop(src, "sampleNameColour").and_then(colour),
+            sample_name_background: prop(src, "sampleNameBackgroundColour").and_then(colour),
+        };
+        let next_wave = if show_peak {
+            colors.high_wave.or(colors.low_wave)
+        } else if show_rms {
+            colors.low_wave
+        } else {
+            Some(ui::Rgba {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            })
+        };
+        if w.colors.wave != next_wave {
+            w.colors.wave = next_wave;
+            changed = true;
+        }
+        let next_end = show_rms.then_some(colors.low_wave).flatten();
+        if w.colors.wave_end != next_end {
+            w.colors.wave_end = next_end;
+            changed = true;
+        }
+        if w.colors.wave_cursor != colors.playback_cursor {
+            w.colors.wave_cursor = colors.playback_cursor;
+            changed = true;
+        }
+        if w.colors.zero_line != colors.axis {
+            w.colors.zero_line = colors.axis;
+            changed = true;
+        }
+        if w.colors.slice_markers != colors.channel_separator {
+            w.colors.slice_markers = colors.channel_separator;
+            changed = true;
+        }
+        if let Some(req) = w.uvi_wave_view_request.as_mut()
+            && req.colors != colors
+        {
+            req.colors = colors;
+            changed = true;
+        }
+    }
     let new_value_text = prop(src, "displayText")
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
@@ -1010,6 +1269,102 @@ pub fn apply_page(
     (changed, page_changed)
 }
 
+/// Infers filmstrip `(frames, horizontal)` for a Falcon XML macro-page control:
+/// prefers explicit XML `Frames`, then sidecar `ImageMeta::frames`, then integer
+/// strip aspect ratio for interactive controls (e.g. `64x2048` -> 32 vertical frames).
+fn infer_macro_strip(
+    ctrl: &kontra_format_uvi::MacroControl,
+    probe: Option<ui::ImageMeta>,
+    interactive: bool,
+) -> (u32, bool) {
+    if ctrl.frames > 1 {
+        return (ctrl.frames, ctrl.horizontal);
+    }
+    if let Some(meta) = probe {
+        if meta.frames > 1 {
+            return (
+                meta.frames,
+                ctrl.horizontal || meta.axis == ui::Orientation::Horizontal,
+            );
+        }
+        if interactive && let Some(sz) = meta.size {
+            let (w, h) = (sz.width.round() as u32, sz.height.round() as u32);
+            if w > 0 && h > 0 {
+                if !ctrl.horizontal && h >= w.saturating_mul(2) && h % w == 0 {
+                    return (h / w, false);
+                }
+                if w >= h.saturating_mul(2) && w % h == 0 {
+                    return (w / h, true);
+                }
+            }
+        }
+    }
+    (1, ctrl.horizontal)
+}
+
+/// Infers [`ui::Files`] category for a Falcon `FileSelector` from its authored
+/// `fileType` / `extension` / `filter` / `wildcard` properties.
+fn file_selector_kind(w: &Widget) -> ui::Files {
+    if let Some(code) = prop(w, "fileType").and_then(|s| s.parse::<i32>().ok()) {
+        return ui::Files::of_type(code);
+    }
+    let raw = prop(w, "fileType")
+        .or_else(|| prop(w, "extension"))
+        .or_else(|| prop(w, "filter"))
+        .or_else(|| prop(w, "wildcard"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if raw.contains("wav")
+        || raw.contains("aif")
+        || raw.contains("flac")
+        || raw.contains("ogg")
+        || raw.contains("audio")
+        || raw.contains("sample")
+    {
+        ui::Files::Audio
+    } else if raw.contains("mid") {
+        ui::Files::Midi
+    } else if raw.contains("nka") || raw.contains("data") || raw.contains("preset") {
+        ui::Files::Data
+    } else {
+        ui::Files::Any
+    }
+}
+
+/// Computes `Kind::MouseArea::takes` (`[audio, midi, data/preset]`) for a Falcon
+/// `DnDArea`. Defaults to accepting audio, MIDI, and preset/data drops (single or
+/// multiple files) unless the widget explicitly restricts accepted file types.
+fn dnd_takes(w: &Widget) -> [u16; 3] {
+    let raw = prop(w, "acceptedTypes")
+        .or_else(|| prop(w, "fileTypes"))
+        .or_else(|| prop(w, "dropType"))
+        .or_else(|| prop(w, "accept"));
+    let Some(spec) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return [2, 2, 2];
+    };
+    let lower = spec.to_ascii_lowercase();
+    let audio = lower.contains("audio")
+        || lower.contains("wav")
+        || lower.contains("aif")
+        || lower.contains("flac")
+        || lower.contains("sample");
+    let midi = lower.contains("midi") || lower.contains("mid");
+    let data = lower.contains("preset")
+        || lower.contains("uvip")
+        || lower.contains("m5p")
+        || lower.contains("nka")
+        || lower.contains("data")
+        || lower.contains("xml");
+    if !audio && !midi && !data {
+        return [2, 2, 2];
+    }
+    [
+        if audio { 2 } else { 0 },
+        if midi { 2 } else { 0 },
+        if data { 2 } else { 0 },
+    ]
+}
+
 /// Builds a [`ui::Interface`] for a Falcon XML Info/Macro page (programs without
 /// a Lua `<ScriptProcessor>` performance view).
 #[must_use]
@@ -1030,18 +1385,43 @@ pub fn macro_page(
         table_style: ui::TableStyle::UVI,
         ..Default::default()
     };
-    let mut asset = |tree: &mut ui::Interface, raw_path: &str, stretch: [bool; 2]| {
+    let mut asset = |tree: &mut ui::Interface,
+                     raw_path: &str,
+                     frames: u32,
+                     horizontal: bool,
+                     stretch: [bool; 2]| {
         let path = resolve_asset_path(None, raw_path);
-        let at = *assets.entry((path.clone(), stretch)).or_insert_with(|| {
-            let mut meta = picture_meta(&path).unwrap_or_default();
-            meta.frames = meta.frames.max(1);
-            meta.stretch = stretch;
-            tree.assets.push(ui::Asset {
-                path,
-                kind: ui::AssetKind::Image(meta),
+        let frames = frames.max(1);
+        let at = *assets
+            .entry((path.clone(), frames, horizontal, stretch))
+            .or_insert_with(|| {
+                let mut meta = picture_meta(&path).unwrap_or_default();
+                let axis = if horizontal {
+                    ui::Orientation::Horizontal
+                } else {
+                    ui::Orientation::Vertical
+                };
+                if frames > 1 && meta.frames <= 1 {
+                    meta.size = meta.size.map(|s| match axis {
+                        ui::Orientation::Horizontal => ui::Size {
+                            width: (s.width / f64::from(frames)).floor(),
+                            height: s.height,
+                        },
+                        ui::Orientation::Vertical => ui::Size {
+                            width: s.width,
+                            height: (s.height / f64::from(frames)).floor(),
+                        },
+                    });
+                }
+                meta.frames = frames;
+                meta.axis = axis;
+                meta.stretch = stretch;
+                tree.assets.push(ui::Asset {
+                    path,
+                    kind: ui::AssetKind::Image(meta),
+                });
+                tree.assets.len() - 1
             });
-            tree.assets.len() - 1
-        });
         let size = match tree.assets.get(at).map(|a| &a.kind) {
             Some(ui::AssetKind::Image(m)) => m.size,
             _ => None,
@@ -1051,7 +1431,7 @@ pub fn macro_page(
     let background = page
         .background
         .as_deref()
-        .map(|p| asset(&mut tree, p, [true; 2]).0);
+        .map(|p| asset(&mut tree, p, 1, false, [true; 2]).0);
     tree.pages.push(ui::Page {
         name: page.name.clone(),
         size: ui::Size {
@@ -1124,7 +1504,21 @@ pub fn macro_page(
         w.initial_value = ctrl.value;
         w.value = value_of(&w.kind, ctrl.value);
         if let Some(img_path) = ctrl.image.as_deref() {
-            let (at, size) = asset(&mut tree, img_path, [true; 2]);
+            let resolved = resolve_asset_path(None, img_path);
+            let probe = picture_meta(&resolved);
+            let interactive_strip = matches!(
+                ctrl.style,
+                MacroStyle::Knob
+                    | MacroStyle::Slider
+                    | MacroStyle::Button
+                    | MacroStyle::OnOffButton
+            );
+            let (frames, horizontal) = infer_macro_strip(ctrl, probe, interactive_strip);
+            let stretch = ctrl
+                .placement
+                .map(stretch_from_placement)
+                .unwrap_or([!interactive_strip; 2]);
+            let (at, size) = asset(&mut tree, img_path, frames, horizontal, stretch);
             if let Some(size) = size {
                 if !ctrl.sized[0] {
                     w.rect.width = size.width;
@@ -1132,8 +1526,26 @@ pub fn macro_page(
                 if !ctrl.sized[1] {
                     w.rect.height = size.height;
                 }
+            } else {
+                if !ctrl.sized[0] && w.rect.width <= 0.0 {
+                    w.rect.width = 72.0;
+                }
+                if !ctrl.sized[1] && w.rect.height <= 0.0 {
+                    w.rect.height = 72.0;
+                }
             }
-            w.images.push(ui::ImageUse::new(at, ui::Role::Background));
+            if interactive_strip && frames > 1 {
+                let mut use_ = ui::ImageUse::new(at, ui::Role::Strip);
+                use_.strip_mode = match ctrl.style {
+                    MacroStyle::Button | MacroStyle::OnOffButton if frames == 2 => {
+                        ui::StripMode::TwoStateToggle
+                    }
+                    _ => ui::StripMode::Value,
+                };
+                w.images.push(use_);
+            } else {
+                w.images.push(ui::ImageUse::new(at, ui::Role::Background));
+            }
         }
         tree.widgets.push(w);
     }
@@ -1716,5 +2128,172 @@ mod tests {
             ui_tree.widgets[1].kind,
             ui::Kind::Button { momentary: false }
         ));
+    }
+
+    #[test]
+    fn macro_page_slices_filmstrips_maps_juce_placement_and_preserves_infopage_ids() {
+        let xml = r#"<UVI4>
+            <Program Name="Lead">
+                <ControlSignalSources>
+                    <ConstantModulation Name="Macro 1" DisplayName="Cutoff" Public="1" Value="0.5"/>
+                </ControlSignalSources>
+                <InfoPage Width="640" Height="360">
+                    <Knob Name="CutoffKnob" Connection="Macro 1" X="20" Y="30" Width="64" Height="64"
+                        CustomImage="$/strip.png" NumFrames="32" RectanglePlacement="128"/>
+                    <Image Name="Logo" X="100" Y="30" Width="80" Height="40"
+                        CustomImage="$/logo.png" RectanglePlacement="64"/>
+                </InfoPage>
+            </Program>
+        </UVI4>"#;
+        let parsed = kontra_format_uvi::parse_macro_page(xml).unwrap();
+        let ui_tree = macro_page(&parsed, &|p| {
+            if p.ends_with("strip.png") {
+                Some(ui::ImageMeta {
+                    size: Some(ui::Size {
+                        width: 64.0,
+                        height: 64.0 * 32.0,
+                    }),
+                    ..Default::default()
+                })
+            } else {
+                None
+            }
+        });
+        ui_tree.validate().unwrap();
+        let knob = &ui_tree.widgets[0];
+        assert_eq!(knob.source_id, Some(0));
+        assert_eq!(knob.images[0].role, ui::Role::Strip);
+        assert_eq!(knob.images[0].strip_mode, ui::StripMode::Value);
+        let ui::AssetKind::Image(strip_meta) = &ui_tree.assets[knob.images[0].asset.0].kind else {
+            panic!("strip image asset");
+        };
+        assert_eq!(strip_meta.frames, 32);
+        assert_eq!(
+            strip_meta.stretch,
+            [false, false],
+            "FillDestination (128) must not non-uniformly stretch"
+        );
+        assert_eq!(
+            strip_meta.size,
+            Some(ui::Size {
+                width: 64.0,
+                height: 64.0
+            })
+        );
+
+        let logo = &ui_tree.widgets[1];
+        let ui::AssetKind::Image(logo_meta) = &ui_tree.assets[logo.images[0].asset.0].kind else {
+            panic!("logo image asset");
+        };
+        assert_eq!(
+            logo_meta.stretch,
+            [true, true],
+            "StretchToFit (64) stretches"
+        );
+    }
+
+    #[test]
+    fn falcon_lua_dnd_takes_xy_reals_step_mod_and_zero_based_grid_do_not_collide() {
+        let mut page = Ui {
+            width: 600.0,
+            height: 400.0,
+            ..Default::default()
+        };
+        page.widgets.push(Widget {
+            kind: "DnDArea".into(),
+            name: "drop".into(),
+            rect: [0.0, 0.0, 100.0, 100.0],
+            visible: true,
+            enabled: true,
+            alpha: 1.0,
+            ..Default::default()
+        });
+        page.widgets.push(Widget {
+            kind: "XY".into(),
+            name: "pad".into(),
+            rect: [10.0, 10.0, 80.0, 80.0],
+            cells: vec![0.25, 0.75],
+            visible: true,
+            enabled: true,
+            alpha: 1.0,
+            ..Default::default()
+        });
+        page.widgets.push(Widget {
+            kind: "StepModulation".into(),
+            name: "steps".into(),
+            rect: [100.0, 10.0, 160.0, 60.0],
+            cells: vec![0.1, 0.5, 0.9, 0.3],
+            min: 0.0,
+            max: 1.0,
+            visible: true,
+            enabled: true,
+            alpha: 1.0,
+            ..Default::default()
+        });
+        page.widgets.push(Widget {
+            kind: "Knob".into(),
+            name: "g0".into(),
+            rect: [0.0, 0.0, 60.0, 40.0],
+            props: vec![
+                ("gridColumn".into(), "0".into()),
+                ("gridRow".into(), "0".into()),
+            ],
+            visible: true,
+            enabled: true,
+            alpha: 1.0,
+            ..Default::default()
+        });
+        page.widgets.push(Widget {
+            kind: "Knob".into(),
+            name: "g1".into(),
+            rect: [0.0, 0.0, 60.0, 40.0],
+            props: vec![
+                ("gridColumn".into(), "1".into()),
+                ("gridRow".into(), "0".into()),
+            ],
+            visible: true,
+            enabled: true,
+            alpha: 1.0,
+            ..Default::default()
+        });
+        page.widgets.push(Widget {
+            kind: "FileSelector".into(),
+            name: "fs".into(),
+            rect: [0.0, 120.0, 180.0, 28.0],
+            props: vec![("filter".into(), "*.wav".into())],
+            items: vec!["kick.wav".into()],
+            visible: true,
+            enabled: true,
+            alpha: 1.0,
+            ..Default::default()
+        });
+
+        let ui_tree = tree(&page, &|_| None);
+        assert!(matches!(
+            ui_tree.widgets[0].kind,
+            ui::Kind::MouseArea {
+                takes: [2, 2, 2],
+                drag: true
+            }
+        ));
+        assert_eq!(
+            ui_tree.widgets[1].value,
+            Some(ui::Value::Reals(vec![0.25, 0.75]))
+        );
+        assert!(matches!(
+            ui_tree.widgets[2].kind,
+            ui::Kind::Table { columns: 4, .. }
+        ));
+        // 0-based gridColumn 0 -> x=0, gridColumn 1 -> x=120 (no collision!).
+        assert_eq!(ui_tree.widgets[3].rect.x, 0.0);
+        assert_eq!(ui_tree.widgets[4].rect.x, 120.0);
+        assert!(matches!(
+            ui_tree.widgets[5].kind,
+            ui::Kind::FileSelector {
+                files: ui::Files::Audio,
+                ..
+            }
+        ));
+        assert_eq!(ui_tree.widgets[5].text, "kick.wav");
     }
 }

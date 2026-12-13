@@ -260,6 +260,7 @@ impl ZoneBuilder {
                 end: frames,
                 start_mod: 0,
                 loops: Vec::new(),
+                one_shot: false,
                 reverse: false,
                 mix: Vec::new(),
                 slot: 0,

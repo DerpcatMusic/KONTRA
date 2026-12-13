@@ -3,7 +3,7 @@
 use kontra_engine::{Engine, Event, Prepared, ir};
 use kontra_ui_model::UiModifiers;
 
-use super::{Hold, MacroTarget, Mix, requests};
+use super::{CcRoute, Hold, MacroTarget, Mix, OUTPUTS, requests};
 use crate::persist::Capture;
 
 /// What the control thread asks of the audio thread.
@@ -159,6 +159,17 @@ pub enum Command {
     },
     /// Pre-allocated live readback frame sent to audio thread to fill and return.
     ReadEdit(Box<kontra_engine::edit::EditFrame>),
+    /// Per-output-pair linear gain trims from a loaded `.nkm` output configuration.
+    OutputGains([f32; OUTPUTS]),
+    /// Optional 64-entry MIDI port/channel remap table (`0..64 -> 0..64`) from a loaded `.nkm`.
+    MidiPorts(Option<[u8; 64]>),
+    /// Updates one RT-safe MIDI CC Learn route slot on the audio thread.
+    CcRoute {
+        idx: usize,
+        route: Option<CcRoute>,
+    },
+    /// Clears all RT-safe MIDI CC Learn routes on the audio thread.
+    ClearCcRoutes,
     /// Atomic structural swap of one group's live state (mod routes / inserts).
     SwapGroup(Box<GroupSwap>),
     /// Atomic structural swap of one recompiled script slot VM + updated Plan.

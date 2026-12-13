@@ -182,7 +182,8 @@ impl FxMeters {
             gr_db: 0.0,
             level_lin: 0.0,
         };
-        if let Some(slot) = self.entries.iter_mut().find(|e| !e.active) {
+        if let Some(i) = self.entries.iter().position(|e| !e.active) {
+            let slot = self.entries.get_mut(i)?;
             *slot = fresh;
             return Some(slot);
         }

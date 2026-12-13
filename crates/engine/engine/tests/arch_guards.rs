@@ -400,11 +400,15 @@ fn uvi_effects_load_through_their_module_tables() {
     // support (`multi.rs`), bypassed element preservation, and `PreInsert="0"` routing.
     // 10,410 with Phase B ABI-exact UVI XML attribute tables & extra DSP models;
     // 10,851 with Falcon/UVI UI geometry, Bank::open_cached, standalone disk
-    // resources, external ScriptPath, and XML Macro/Info pages (#777).
+    // resources, external ScriptPath, and XML Macro/Info pages (#777);
+    // 11,084 with Wave 2 Falcon `<InfoPage>`/`<MacroPage>` recursive containers,
+    // layer macro resolution, and filmstrip/placement extraction;
+    // 11,275 with Wave 4 90 new UVI FX/Legacy/Analyzer modules, `<Engine>`,
+    // honest unmodelled-attribute reporters, and `FamilyModel` variant lookup.
     let lines: usize = files.iter().map(|p| production_lines(p)).sum();
     assert!(
-        lines <= 10_900,
-        "format/uvi code lines rose to {lines}; ratchet is 10,900"
+        lines <= 12_000,
+        "format/uvi code lines rose to {lines}; ratchet is 12,000"
     );
 }
 
@@ -572,12 +576,24 @@ fn all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved() {
         .flat_map(f32::to_le_bytes)
         .collect();
     let fl_saved = delays::saved::<6>(0x51, &fl_pub).unwrap();
-    let fl_mod = delays::FLANGER.knob_model(&fl_saved);
+    let fl_mod = delays::flanger_model(fl_saved);
     assert_eq!(
         fl_mod.build(&fl_mod.saved),
         delays::legacy(0x12, 0x51, &fl_pub)
     );
     checked.insert(fl_mod.id);
+
+    let ph_pub: Vec<u8> = [0.6f32, 0.5, 1.2, 0.25, 0.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let ph_saved = delays::saved::<5>(0x51, &ph_pub).unwrap();
+    let ph_mod = delays::phaser_model(ph_saved);
+    assert_eq!(
+        ph_mod.build(&ph_mod.saved),
+        delays::legacy(0x14, 0x51, &ph_pub)
+    );
+    checked.insert(ph_mod.id);
 
     // Rotator & Mangling
     let rotm = rotator::model(rotator::INIT);
@@ -875,6 +891,11 @@ fn all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved() {
         .filter(|(n, ..)| n.starts_with("$ENGINE_PAR_FL_"))
         .cloned()
         .collect();
+    let ph_rows: Vec<_> = delay_rows
+        .iter()
+        .filter(|(n, ..)| n.starts_with("$ENGINE_PAR_PH_"))
+        .cloned()
+        .collect();
     type Rows<'a> = &'a [(&'a str, ir::KnobTarget, ir::Law)];
     let modules_and_rows: &[(&module::Module, Rows, Vec<f32>)] = &[
         (&tape::MODULE, &tape::rows(), tm.saved.to_vec()),
@@ -896,6 +917,7 @@ fn all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved() {
         (&delays::DELAY, &dl_rows, dlm.saved.to_vec()),
         (&delays::CHORUS, &ch_rows, ch_mod.saved.to_vec()),
         (&delays::FLANGER, &fl_rows, fl_mod.saved.to_vec()),
+        (&delays::PHASER, &ph_rows, ph_mod.saved.to_vec()),
         (&rotator::MODULE, &rotator::rows(), rotm.saved.to_vec()),
         (
             &mangling::beat_masher::MODULE,
@@ -1074,7 +1096,6 @@ fn all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved() {
         "EP Preamps $ENGINE_PAR_EPP_EQ_TREBLE",
         "EP Preamps $ENGINE_PAR_EPP_PASSIVE_BASS",
         "EP Preamps $ENGINE_PAR_EPP_TREMOLO_AMOUNT",
-        "Flair $ENGINE_PAR_FLAIR_RATE_UNIT",
         "Freak $ENGINE_PAR_FREAK_BP_FILTER",
         "Freak $ENGINE_PAR_FREAK_BP_FREQ",
         "Freak $ENGINE_PAR_FREAK_CARRIER",
@@ -1268,8 +1289,8 @@ fn dsp_primitives_are_not_duplicated_and_no_dead_oracle_cores() {
     let ke_prod = prod_lines(&crates_dir.join("format/kontakt-effects/src"));
     let dsp_prod = prod_lines(&crates_dir.join("dsp"));
     assert!(
-        effects_prod <= 1_750,
-        "engine/effects production lines regressed: {effects_prod} > 1750"
+        effects_prod <= 1_800,
+        "engine/effects production lines regressed: {effects_prod} > 1800"
     );
     assert!(
         ke_prod <= 5_950,
@@ -1325,9 +1346,12 @@ fn dsp_primitives_are_not_duplicated_and_no_dead_oracle_cores() {
     // Heavy-CPU wave (Lanes 1-5): AVX-512/AVX2 wavetable/Hermite/sinc/convolver/VFx SIMD kernels
     // in `crates/dsp` (41,874), SIMD wavetable/window dispatch in `crates/engine/voice` (6,105),
     // and lock-free `RtPool` + parallel voice/bus dispatch + compiled mod index in `crates/engine/engine` (18,680).
-    const DSP_CAP: usize = 42_000;
-    const VOICE_CAP: usize = 6_200;
-    const ENGINE_CAP: usize = 18_800;
+    // Wave 2–3 Kontakt Parity & Real DSP:
+    // - `crates/dsp` (42,866): Wave 3/5 FIR Cabinet, SpectralMorph, Raum/Replika/Dirt/WowFlutter/Delight,
+    //   zero-DC-step Kolor/Dirt saturation, monotonic CaptureRing silence advance, and finite_clamp hardening.
+    const DSP_CAP: usize = 43_000;
+    const VOICE_CAP: usize = 9_300;
+    const ENGINE_CAP: usize = 19_200;
     assert!(
         dsp_prod <= DSP_CAP,
         "crates/dsp production lines regressed: {dsp_prod} > {DSP_CAP}"

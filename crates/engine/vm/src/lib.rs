@@ -19,11 +19,11 @@ mod pure;
 mod text;
 pub mod universal;
 
-pub use action::{Action, event};
+pub use action::{Action, control, event};
 pub use fuse::fuse;
 pub use host::{HostApi, HostCall, HostValue};
 pub use machine::Vm;
-use poly::{POLY_EVENTS, Poly, free_poly, take_poly};
+use poly::PolyTable;
 pub use program::{Bin, Cmp, Op, Program, Returns, Src};
 pub use text::{TEXT_CAPACITY, Text};
 
@@ -56,6 +56,11 @@ pub trait Machine: Send {
     fn wait_epoch(&self, _co: CoId) -> Option<u32> {
         Some(0)
     }
+    /// Advances and returns the wait epoch of coroutine `co` to invalidate any
+    /// previously queued resume entry.
+    fn bump_wait_epoch(&mut self, co: CoId) -> Option<u32> {
+        self.wait_epoch(co)
+    }
     /// Ends the current wait of the callback whose context `matches`, returning
     /// its handle and updated wait epoch.
     fn stop_wait(&mut self, _matches: &dyn Fn(u64) -> bool, _rest: bool) -> Option<(CoId, u32)> {
@@ -85,6 +90,8 @@ pub trait Machine: Send {
     /// builds itself, not from controls) to `value`: the next start of its
     /// widget entry applies it.
     fn stage_widget(&mut self, _n: u32, _value: f64, _cell: Option<u32>) {}
+    /// Stages a text edit/selection for own widget `n` before the widget callback runs.
+    fn stage_widget_text(&mut self, _n: u32, _text: &str) {}
     /// Widget `n` of the front end's own interface as it stands now.
     fn widget(&self, _n: u32) -> Option<WidgetLook> {
         None
@@ -342,6 +349,11 @@ impl CoId {
     }
 
     #[must_use]
+    pub const fn raw(self) -> u32 {
+        ((self.generation as u32) << 16) | (self.index as u32)
+    }
+
+    #[must_use]
     pub fn generation(self) -> u16 {
         self.generation
     }
@@ -378,7 +390,8 @@ pub struct Instance {
     cells: Box<[i64]>,
     texts: Box<[Text]>,
     coroutines: Vec<Coroutine>,
-    polys: Box<[Poly]>,
+    polys: PolyTable,
+    poly_defaults: Box<[i64]>,
     starts: u64,
     faults: Faults,
     /// Counts what may have written a cell (a run, a host's write),
@@ -413,24 +426,13 @@ impl Instance {
                 no_wait: false,
             })
             .collect();
-        let events = if program.poly_cells == 0 {
-            0
-        } else {
-            POLY_EVENTS
-        };
-        let polys = (0..events)
-            .map(|_| Poly {
-                event: 0,
-                cells: vec![0; program.poly_cells].into(),
-                users: 0,
-                used: 0,
-            })
-            .collect();
+        let polys = PolyTable::new(program.poly_cells);
         Self {
             cells: vec![0; program.cells].into(),
             texts: vec![Text::EMPTY; program.text_cells].into(),
             coroutines,
             polys,
+            poly_defaults: vec![0; program.poly_cells].into(),
             starts: 0,
             faults: Faults::default(),
             changes: 0,
@@ -495,7 +497,9 @@ impl Instance {
             return None;
         };
         let index = u16::try_from(i).ok()?;
-        co.poly = take_poly(&mut self.polys, context as u32, &mut self.starts);
+        co.poly = self
+            .polys
+            .take(context as u32, &mut self.starts, &self.poly_defaults);
         co.busy = true;
         co.generation = co.generation.wrapping_add(1);
         co.pc = entry;
@@ -521,7 +525,7 @@ impl Instance {
             .filter(|c| c.generation == co.generation)
         {
             if c.busy {
-                free_poly(&mut self.polys, c.poly);
+                self.polys.free(c.poly);
             }
             c.busy = false;
         }
@@ -531,6 +535,17 @@ impl Instance {
     #[must_use]
     pub fn wait_epoch(&self, co: CoId) -> Option<u32> {
         self.live(co).map(|c| c.waits)
+    }
+
+    /// Advances the wait epoch of a busy callback so earlier queued resumes
+    /// are dropped as stale (used when `wait_ticks` is rescheduled on tempo change).
+    pub fn bump_wait_epoch(&mut self, co: CoId) -> Option<u32> {
+        let c = self
+            .coroutines
+            .get_mut(usize::from(co.index))
+            .filter(|c| c.busy && c.generation == co.generation)?;
+        c.waits = c.waits.wrapping_add(1);
+        Some(c.waits)
     }
 
     /// The busy callback whose context `matches`.
@@ -583,6 +598,7 @@ impl Instance {
             texts,
             coroutines,
             polys,
+            poly_defaults,
             faults,
             changes,
             last_turns,
@@ -596,16 +612,14 @@ impl Instance {
             return Step::Done;
         };
         *changes = changes.wrapping_add(1);
-        let poly = polys
-            .get_mut(c.poly)
-            .map_or(&mut [][..], |p| &mut p.cells[..]);
+        let poly = polys.cells_mut(c.poly);
         c.turns = 0;
         c.fuel = std::mem::take(fuel);
-        let step = execute::execute(program, cells, texts, poly, c, faults, host);
+        let step = execute::execute(program, cells, texts, poly, poly_defaults, c, faults, host);
         *last_turns = c.turns;
         if step == Step::Done {
             c.busy = false;
-            free_poly(polys, c.poly);
+            polys.free(c.poly);
         }
         step
     }

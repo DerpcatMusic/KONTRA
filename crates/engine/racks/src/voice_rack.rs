@@ -324,7 +324,11 @@ fn unit(kind: &ir::EffectKind, rate: u32) -> Option<(Kind, Outer)> {
         ir::EffectKind::Formant(f) => Kind::Formant(Formant::new(vowels(*f), rate)),
         ir::EffectKind::Wah(w) => Kind::Wah(Wah::new(wah(*w), rate)),
         ir::EffectKind::SpectralMorph(m) => {
-            Kind::SpectralMorph(SpectralMorph::new(spectral_morph(*m), rate))
+            let mut sm = SpectralMorph::new(spectral_morph(m), rate);
+            if let Some(fp) = &m.fingerprints {
+                sm.set_shared_fingerprints(Some(fp.clone()));
+            }
+            Kind::SpectralMorph(sm)
         }
         ir::EffectKind::Crush(c) => Kind::Crush(Crush::new(reduction(*c, rate), 1)),
         ir::EffectKind::Overdrive(o) => Kind::Overdrive(Overdrive::new(voicing(o), rate)),
@@ -695,7 +699,8 @@ fn tune(kind: &mut Kind, outer: &mut Outer, t: Tune<'_>, rate: u32) {
         (Kind::Formant(f), Tune::Effect(ir::EffectKind::Formant(v))) => f.set(vowels(*v), rate),
         (Kind::Wah(w), Tune::Effect(ir::EffectKind::Wah(v))) => w.set(wah(*v)),
         (Kind::SpectralMorph(m), Tune::Effect(ir::EffectKind::SpectralMorph(v))) => {
-            m.set(spectral_morph(*v))
+            m.set(spectral_morph(v));
+            m.set_shared_fingerprints(v.fingerprints.clone());
         }
         (Kind::Shaper(s), Tune::Effect(ir::EffectKind::Shaper(v))) => {
             let new = shaper(v, rate);
@@ -914,6 +919,7 @@ mod tests {
                     amount: 0.8,
                     bank: 0,
                     tracking: false,
+                    fingerprints: None,
                 }),
                 bypass: false,
                 output: 1.0,

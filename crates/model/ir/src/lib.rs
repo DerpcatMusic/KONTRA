@@ -21,24 +21,25 @@ mod readout;
 mod reverb;
 mod validate;
 mod wavetable;
-pub use address::{EnvStage, LfoParam, ModRoute, ParamAddr, RouteLaw, Scope};
+pub use address::{EnvStage, LfoParam, ModRoute, ParamAddr, RouteLaw, Scope, SourceParam};
 pub use bus::{Bus, BusSend};
 pub use drive::{
     AmpStack, AmpVoicing, BigFuzz, Cabinet, Chainsaw, Clipper, ColorSat, Converter, Crush,
-    DriveCurve, EffectParam, EpPreampModel, EpPreamps, Fuzz, KnobModel, KnobTarget, Overdrive,
-    RackAt, RingMod, RingSource, Shaper, SlotKnob, SlotLaw, SlotShape, SlotShapes, SlotType,
-    Superfast100, SuperfastChannel,
+    DirtConfig, DirtRouting, DirtStage, DriveCurve, EffectParam, EpPreampModel, EpPreamps, Fuzz,
+    KnobModel, KnobTarget, Overdrive, RackAt, RingMod, RingSource, Shaper, SlotKnob, SlotLaw,
+    SlotShape, SlotShapes, SlotType, Superfast100, SuperfastChannel,
 };
 pub use effects::{
     AutoWah, AutoWahMode, COMB_LOWEST_HZ, Cascade, CascadeStage, Clocked, ClockedShape, Comb,
     CombBank, CombMode, CompLinkMode, Compressor, Delay, DelayTime, DelightType, Detector,
     DualDelay, ENSEMBLE_VOICES, Ensemble, EnsembleVoices, Formant, Gate, IDENTITY, ImpulseCuts,
-    ImpulseKnob, Limiter, Matrix, MultibandBand, MultibandComp, Notches, Phaser, Polarity, Reverb,
-    ReverbDelight, ScanShape, Scanner, Shifter, SpectralMorph, StereoDetune, Strip, SurroundPanner,
-    Transient, Tremolo, TremoloShape, VowelSet, Wah,
+    ImpulseKnob, Limiter, Matrix, MultibandBand, MultibandComp, Notches, Phaser, Polarity,
+    ReplikaExt, Reverb, ReverbDelight, ScanShape, Scanner, Shifter, SpectralMorph, StereoDetune,
+    Strip, SurroundPanner, Transient, Tremolo, TremoloShape, VowelSet, Wah, WowFlutterExt,
 };
 pub use engine_par::{
-    Drives, EnginePar, HeldSet, ParRole, ScriptPar, ZonePar, held_key, unit_read,
+    Drives, EnginePar, HeldSet, ParRole, ScriptPar, SourcePar, StartCriteriaPar, ZonePar, held_key,
+    unit_read,
 };
 pub use generator::Generator;
 pub use graph::{AudioGraph, ChannelLayout, EffectId, GraphEdge, GraphNode, GraphNodeKind, NodeId};
@@ -54,8 +55,8 @@ pub use mods::{
 pub use output::{Balance, Output, OutputControllers};
 pub use readout::{Form, Readout};
 pub use reverb::{
-    CombNetwork, HadamardNetwork, Law, NETWORK_LINES, Network, ReverbControls, ReverbNetwork,
-    ReverbPar,
+    CombNetwork, HadamardNetwork, Law, NETWORK_LINES, Network, Raum, RaumMode, ReverbControls,
+    ReverbNetwork, ReverbPar,
 };
 pub use validate::validate;
 pub use wavetable::{
@@ -552,6 +553,262 @@ impl Group {
             _ => self.wavetable.as_ref(),
         }
     }
+
+    fn set_meta(&mut self, slot: i8, key: u32, val: i32) {
+        if let Some(entry) = self.held.iter_mut().find(|h| h.0 == slot && h.1 == key) {
+            entry.2 = val;
+        } else {
+            self.held.push((slot, key, val));
+        }
+    }
+
+    fn meta(&self, slot: i8, key: u32) -> Option<i32> {
+        self.held
+            .iter()
+            .rev()
+            .find(|h| h.0 == slot && h.1 == key)
+            .map(|h| h.2)
+    }
+
+    /// Sets the group's sampler/streaming interpolation quality.
+    pub fn set_interpolation(&mut self, quality: Interpolation) {
+        self.set_meta(-1, META_INTERP_KEY, quality.as_raw());
+    }
+
+    /// Configured interpolation quality, when explicitly specified.
+    #[must_use]
+    pub fn interpolation(&self) -> Option<Interpolation> {
+        self.meta(-1, META_INTERP_KEY).map(Interpolation::from_raw)
+    }
+
+    /// Restricts this group to a 0-based MIDI channel (`0..=63`), or `None` for omni.
+    pub fn set_midi_channel(&mut self, channel: Option<u8>) {
+        self.set_meta(-2, META_GROUP_MIDI_CH, channel.map_or(-1, i32::from));
+    }
+
+    /// Per-group 0-based MIDI channel filter (`None` = omni).
+    #[must_use]
+    pub fn midi_channel(&self) -> Option<u8> {
+        self.meta(-2, META_GROUP_MIDI_CH)
+            .and_then(|v| u8::try_from(v).ok())
+    }
+
+    /// Enables or disables group amplifier polarity inversion (`-1.0`).
+    pub fn set_phase_invert(&mut self, invert: bool) {
+        self.set_meta(-2, META_GROUP_PHASE_INVERT, i32::from(invert));
+    }
+
+    /// Whether the group amplifier inverts signal polarity.
+    #[must_use]
+    pub fn phase_invert(&self) -> bool {
+        self.meta(-2, META_GROUP_PHASE_INVERT)
+            .is_some_and(|v| v != 0)
+    }
+
+    /// Enables or disables group amplifier stereo L/R channel swap.
+    pub fn set_swap_lr(&mut self, swap: bool) {
+        self.set_meta(-2, META_GROUP_SWAP_LR, i32::from(swap));
+    }
+
+    /// Whether the group amplifier swaps left and right stereo channels.
+    #[must_use]
+    pub fn swap_lr(&self) -> bool {
+        self.meta(-2, META_GROUP_SWAP_LR).is_some_and(|v| v != 0)
+    }
+
+    /// Routes this group directly to an output stem (`Some(0)` = main bypassing
+    /// instrument insert rack; `Some(n)` = direct stem `n`; `None` = normal bus route).
+    pub fn set_direct_out(&mut self, stem: Option<u8>) {
+        self.set_meta(-2, META_GROUP_DIRECT_OUT, stem.map_or(-1, i32::from));
+    }
+
+    /// Direct output stem override, when configured.
+    #[must_use]
+    pub fn direct_out(&self) -> Option<u8> {
+        self.meta(-2, META_GROUP_DIRECT_OUT)
+            .and_then(|v| u8::try_from(v).ok())
+    }
+
+    /// Restricts this group to trigger only while host transport is playing.
+    pub fn set_sequencer_only(&mut self, seq_only: bool) {
+        self.set_meta(-2, META_GROUP_SEQ_ONLY, i32::from(seq_only));
+    }
+
+    /// Whether this group triggers only while host transport is playing.
+    #[must_use]
+    pub fn sequencer_only(&self) -> bool {
+        self.meta(-2, META_GROUP_SEQ_ONLY).is_some_and(|v| v != 0)
+    }
+
+    /// Marks breakpoint envelope `env_index` (`0..32`) as tempo-synced (durations scale with host tempo).
+    pub fn set_envelope_tempo_sync(&mut self, env_index: usize, synced: bool) {
+        if env_index >= 32 {
+            return;
+        }
+        let mut mask = self.meta(-3, META_ENV_SYNC_MASK).unwrap_or(0) as u32;
+        if synced {
+            mask |= 1u32 << env_index;
+        } else {
+            mask &= !(1u32 << env_index);
+        }
+        self.set_meta(-3, META_ENV_SYNC_MASK, mask as i32);
+    }
+
+    /// Bitmask of tempo-synced breakpoint envelopes (bit `i` = `envelopes[i]`).
+    #[must_use]
+    pub fn envelope_tempo_sync_mask(&self) -> u32 {
+        self.meta(-3, META_ENV_SYNC_MASK).unwrap_or(0) as u32
+    }
+
+    /// Marks LFO `lfo_index` (`0..32`) as one-shot (clamps after one cycle instead of wrapping).
+    pub fn set_lfo_oneshot(&mut self, lfo_index: usize, oneshot: bool) {
+        if lfo_index >= 32 {
+            return;
+        }
+        let mut mask = self.meta(-3, META_LFO_ONESHOT_MASK).unwrap_or(0) as u32;
+        if oneshot {
+            mask |= 1u32 << lfo_index;
+        } else {
+            mask &= !(1u32 << lfo_index);
+        }
+        self.set_meta(-3, META_LFO_ONESHOT_MASK, mask as i32);
+    }
+
+    /// Bitmask of one-shot LFOs (bit `i` = `lfos[i]`).
+    #[must_use]
+    pub fn lfo_oneshot_mask(&self) -> u32 {
+        self.meta(-3, META_LFO_ONESHOT_MASK).unwrap_or(0) as u32
+    }
+}
+
+/// Resampling quality for sample playback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Interpolation {
+    /// Fast linear interpolation (2-point).
+    #[default]
+    Standard,
+    /// Cubic Hermite interpolation (4-point).
+    High,
+    /// Windowed sinc interpolation (8-point).
+    Perfect,
+}
+
+impl Interpolation {
+    #[must_use]
+    pub const fn from_raw(raw: i32) -> Self {
+        match raw {
+            0 => Self::Standard,
+            1 => Self::High,
+            2 => Self::Perfect,
+            _ if raw > 750_000 => Self::Perfect,
+            _ if raw > 250_000 => Self::High,
+            _ => Self::Standard,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_raw(self) -> i32 {
+        match self {
+            Self::Standard => 0,
+            Self::High => 1,
+            Self::Perfect => 2,
+        }
+    }
+}
+
+/// Instrument-wide CC #64 sustain pedal mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SustainMode {
+    /// Standard sustain: pedal down holds released notes and allows retriggering.
+    #[default]
+    Standard,
+    /// Sustain without retrigger: pedal holds notes and suppresses retriggering keys already held.
+    NoRetrigger,
+    /// Latch/hold toggle: pressing the pedal toggles sustain hold on/off.
+    Hold,
+    /// Controller only: CC #64 drives modulation without holding notes.
+    CcOnly,
+}
+
+impl SustainMode {
+    #[must_use]
+    pub const fn from_raw(raw: i32) -> Self {
+        match raw {
+            1 => Self::NoRetrigger,
+            2 => Self::Hold,
+            3 => Self::CcOnly,
+            _ => Self::Standard,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_raw(self) -> i32 {
+        match self {
+            Self::Standard => 0,
+            Self::NoRetrigger => 1,
+            Self::Hold => 2,
+            Self::CcOnly => 3,
+        }
+    }
+}
+
+const fn meta_hash(mut parts: &[&[u8]]) -> u32 {
+    let mut h = 0x811c_9dc5u32;
+    while let Some((&part, rest_parts)) = parts.split_first() {
+        let mut bytes = part;
+        while let Some((&b, rest)) = bytes.split_first() {
+            h ^= b.to_ascii_uppercase() as u32;
+            h = h.wrapping_mul(0x0100_0193);
+            bytes = rest;
+        }
+        parts = rest_parts;
+    }
+    h
+}
+
+const META_INTERP_KEY: u32 = meta_hash(&[b"$ENG", b"INE_", b"PAR_HQI_MODE"]);
+const META_GROUP_MIDI_CH: u32 = meta_hash(&[b"GROUP_MIDI_CHANNEL"]);
+const META_GROUP_PHASE_INVERT: u32 = meta_hash(&[b"GROUP_PHASE_INVERT"]);
+const META_GROUP_SWAP_LR: u32 = meta_hash(&[b"GROUP_SWAP_LR"]);
+const META_GROUP_DIRECT_OUT: u32 = meta_hash(&[b"GROUP_DIRECT_OUT"]);
+const META_GROUP_SEQ_ONLY: u32 = meta_hash(&[b"GROUP_SEQUENCER_ONLY"]);
+const META_ENV_SYNC_MASK: u32 = meta_hash(&[b"GROUP_ENV_TEMPO_SYNC_MASK"]);
+const META_LFO_ONESHOT_MASK: u32 = meta_hash(&[b"GROUP_LFO_ONESHOT_MASK"]);
+const META_INST_SUSTAIN_MODE: u32 = meta_hash(&[b"INST_SUSTAIN_MODE"]);
+const META_INST_ALL_NOTES_OFF: u32 = meta_hash(&[b"INST_ACCEPT_ALL_NOTES_OFF"]);
+
+impl Instrument {
+    /// Sets the instrument's CC #64 sustain pedal mode (persisted in metadata).
+    pub fn set_sustain_mode(&mut self, mode: SustainMode) {
+        if let Some(g) = self.groups.first_mut() {
+            g.set_meta(-2, META_INST_SUSTAIN_MODE, mode.as_raw());
+        }
+    }
+
+    /// Configured CC #64 sustain pedal mode (defaults to [`SustainMode::Standard`]).
+    #[must_use]
+    pub fn sustain_mode(&self) -> SustainMode {
+        self.groups
+            .first()
+            .and_then(|g| g.meta(-2, META_INST_SUSTAIN_MODE))
+            .map_or(SustainMode::Standard, SustainMode::from_raw)
+    }
+
+    /// Sets whether CC #120 (All Sounds Off) and CC #123 (All Notes Off) are honored.
+    pub fn set_accept_all_notes_off(&mut self, accept: bool) {
+        if let Some(g) = self.groups.first_mut() {
+            g.set_meta(-2, META_INST_ALL_NOTES_OFF, i32::from(accept));
+        }
+    }
+
+    /// Whether CC #120 / CC #123 are honored (defaults to `true`).
+    #[must_use]
+    pub fn accept_all_notes_off(&self) -> bool {
+        self.groups
+            .first()
+            .and_then(|g| g.meta(-2, META_INST_ALL_NOTES_OFF))
+            .is_none_or(|v| v != 0)
+    }
 }
 
 const _: () = {
@@ -603,6 +860,22 @@ pub enum Clock {
     Voice,
     /// Runs from the engine's start, shared by every voice.
     Free,
+    /// Restarts at each voice and holds its final value after one cycle.
+    VoiceOneShot,
+    /// Runs from the engine's start and holds its final value after one cycle.
+    FreeOneShot,
+}
+
+impl Clock {
+    #[must_use]
+    pub const fn is_free(self) -> bool {
+        matches!(self, Self::Free | Self::FreeOneShot)
+    }
+
+    #[must_use]
+    pub const fn is_oneshot(self) -> bool {
+        matches!(self, Self::VoiceOneShot | Self::FreeOneShot)
+    }
 }
 
 /// Beats per cycle of a tempo-synced rate knob's 30 places, slowest first
@@ -978,6 +1251,9 @@ pub struct Zone {
     pub start_mod: u64,
     /// Loops in play order. Each is entered when the playhead reaches its end.
     pub loops: Vec<Loop>,
+    /// Per-zone one-shot playback (Kontakt loop mode 3): ignores note-off without
+    /// forcing sibling zones in the same group into one-shot mode.
+    pub one_shot: bool,
     pub reverse: bool,
     /// Each sample channel's left and right gain; empty plays mono on both
     /// sides and the first two channels as left and right.
@@ -1292,8 +1568,14 @@ pub enum Ladder {
     Explicit { taps: u8, fat: f32 },
     /// A two-pole Sallen-Key, low (`morph` 1) to high (0), its feedback curve `[a, b]`.
     SallenKey { morph: f32, curve: [f32; 2] },
-    /// Nonlinear 4-pole transistor ladder filter.
-    Monark(MonarkMode),
+    /// Nonlinear 4-pole transistor ladder filter with FM and Type A/B feedback.
+    Monark {
+        mode: MonarkMode,
+        fm: f32,
+        /// `0` = Off, `1` = Type A, `2` = Type B.
+        feedback_type: f32,
+        feedback: f32,
+    },
     /// Nonlinear 2/4-pole morphing Sallen-Key AR filter.
     Ar {
         mode: ArMode,

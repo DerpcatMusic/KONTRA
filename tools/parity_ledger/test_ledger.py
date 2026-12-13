@@ -222,8 +222,8 @@ class TestAbiManifestsAndLiveLedger(unittest.TestCase):
     def test_kontakt_abi_manifest_counts_and_separation(self) -> None:
         k_abi = toml_io.load_toml(KONTRA_ROOT / "docs/parity/kontakt_abi.toml")
         c = k_abi["meta"]["counts"]
-        self.assertEqual(c["commands"], 267)
-        self.assertEqual(c["vars"], 71)
+        self.assertEqual(c["commands"], 264)
+        self.assertEqual(c["vars"], 72)
         self.assertEqual(c["callbacks"], 16)
         self.assertEqual(c["engine_pars"], 708)
         self.assertEqual(c["event_pars"], 34)
@@ -258,46 +258,55 @@ class TestAbiManifestsAndLiveLedger(unittest.TestCase):
         data = ledger.compute_ledger(KONTRA_ROOT)
         by_id = {e["id"]: e for e in data["entries"]}
 
-        # 1. NeedsIr & Sidechain modulation targets MUST be L0
-        self.assertEqual(by_id["kontakt.mod.formantShift"]["tier"], "L0")
-        self.assertEqual(by_id["kontakt.mod.scLevelB00"]["tier"], "L0")
-        # 2. Dead-store & silent no-op KSP commands MUST be L0
+        # 1. Unregistered Kontakt mod targets MUST stay L0; Wave 4 wired targets now >= L1
+        self.assertEqual(by_id["kontakt.mod.UNREGISTERED_172"]["tier"], "L0")
+        self.assertIn(by_id["kontakt.mod.formantShift"]["tier"], ("L1", "L2", "L3", "L4"))
+        self.assertIn(by_id["kontakt.mod.scLevelB00"]["tier"], ("L1", "L2", "L3", "L4"))
+        # 2. Wave 4 & Wave 5 NKS2 / Komplete UI commands now wired with real-Engine L2 proofs
         for sym in (
+            "kontakt.ksp.cmd.set_nks_nav_name",
+            "kontakt.ksp.cmd.set_nks_nav_par",
+            "kontakt.ksp.cmd.reset_nks_nav",
+            "kontakt.ksp.cmd.load_komplete_ui",
+            "kontakt.ksp.cmd.load_native_ui",
+        ):
+            self.assertEqual(by_id[sym]["tier"], "L2", f"Wave 5 wired {sym} should be L2")
+        for sym in (
+            "kontakt.ksp.cmd.set_voice_limit",
             "kontakt.ksp.cmd.set_global_key",
             "kontakt.ksp.cmd.set_global_scale",
             "kontakt.ksp.cmd.subscribe_async",
-            "kontakt.ksp.cmd.set_nks_nav_name",
             "kontakt.ksp.cmd.show_library_tab",
         ):
-            self.assertEqual(by_id[sym]["tier"], "L0", f"{sym} must be L0 (disqualified)")
-        # 2b. Live voice-limit enforcement (admit.rs) + real-Engine proof -> L2
-        self.assertEqual(by_id["kontakt.ksp.cmd.set_voice_limit"]["tier"], "L2")
+            self.assertEqual(by_id[sym]["tier"], "L2", f"Wave 4 wired {sym} should be L2")
         # 3. Phase B fixed %GROUPS_AFFECTED / %GROUPS_SELECTED to dense group index lists (>= L1)
         self.assertIn(by_id["kontakt.ksp.var.GROUPS_AFFECTED"]["tier"], ("L1", "L2", "L3", "L4"))
         self.assertIn(by_id["kontakt.ksp.var.GROUPS_SELECTED"]["tier"], ("L1", "L2", "L3", "L4"))
-        # 4. HeldOnly $ENGINE_PAR_* MUST be L0
-        self.assertEqual(by_id["kontakt.par.ENGINE_PAR_POST_FX_SLOT"]["tier"], "L0")
-        self.assertEqual(by_id["kontakt.par.ENGINE_PAR_START_CRITERIA_MODE"]["tier"], "L0")
-        self.assertEqual(by_id["kontakt.par.ENGINE_PAR_ENVF_ADAPTION"]["tier"], "L0")
+        # 4. Wave 4 promoted $ENGINE_PAR_* (POST_FX_SLOT, START_CRITERIA_MODE, ENVF_ADAPTION) now L2
+        self.assertEqual(by_id["kontakt.par.ENGINE_PAR_POST_FX_SLOT"]["tier"], "L2")
+        self.assertEqual(by_id["kontakt.par.ENGINE_PAR_START_CRITERIA_MODE"]["tier"], "L2")
+        self.assertEqual(by_id["kontakt.par.ENGINE_PAR_ENVF_ADAPTION"]["tier"], "L2")
         # 5. Fixed MIR detect_* commands MUST NOT be missing (must be >= L1)
         self.assertIn(by_id["kontakt.ksp.cmd.detect_sample_type"]["tier"], ("L1", "L2", "L3", "L4"))
-        # 6. Dead __midi_flags MUST stay L0; Phase B ABI-exact UVI Lua fixes now >= L1 (L2 with real-Engine proofs)
-        self.assertEqual(by_id["uvi.lua.fn.enable_nrpn_as_cc"]["tier"], "L0")
-        self.assertEqual(by_id["uvi.lua.fn.enable_rpn_as_cc"]["tier"], "L0")
-        self.assertEqual(by_id["uvi.lua.fn.enable_data_entry_as_cc"]["tier"], "L0")
+        # 6. Wave 4 wired UVI Lua MIDI flags & helpers now L2 with real-Engine proofs
         for sym in (
+            "uvi.lua.fn.enable_nrpn_as_cc",
+            "uvi.lua.fn.enable_rpn_as_cc",
+            "uvi.lua.fn.enable_data_entry_as_cc",
             "uvi.lua.cb.onProgramChange",
             "uvi.lua.fn.polyAfterTouch",
             "uvi.lua.fn.setPlaybackOptions",
             "uvi.lua.fn.fadeout",
+            "uvi.lua.fn.sendScriptModulation",
+            "uvi.lua.fn.beat2ms",
+            "uvi.lua.fn.getBeatTime",
+            "uvi.lua.fn.getBarDuration",
         ):
-            self.assertEqual(by_id[sym]["tier"], "L2", f"{sym} should be L2 after Phase B real-Engine proof")
+            self.assertEqual(by_id[sym]["tier"], "L2", f"{sym} should be L2 after Wave 4 real-Engine proof")
         self.assertIn(by_id["uvi.lua.fn.fadein"]["tier"], ("L1", "L2", "L3", "L4"))
-        # 7. Real-Engine proved UVI function (e.g. playNote? Wait: releaseVoice / sendScriptModulation)
-        self.assertEqual(by_id["uvi.lua.fn.sendScriptModulation"]["tier"], "L2")
-        # 8. MockHost-only UVI functions (only in uvi_api_parity.rs) MUST stay L1, NEVER L2
-        for sym in ("uvi.lua.fn.beat2ms", "uvi.lua.fn.getBeatTime", "uvi.lua.fn.getBarDuration"):
-            self.assertEqual(by_id[sym]["tier"], "L1", f"MockHost-only {sym} must stay L1, not L2")
+        # 7. Wave 5 UVI synthesis oscillators now wired with real-Engine L2 proofs
+        self.assertEqual(by_id["uvi.xml.elem.Additive"]["tier"], "L2")
+        self.assertEqual(by_id["uvi.xml.elem.HyperSaw"]["tier"], "L2")
 
     def test_l3_signed_receipt_promotion_and_rejection(self) -> None:
         head_sha = ledger._git_head_sha(KONTRA_ROOT, full=True)
@@ -318,7 +327,7 @@ class TestAbiManifestsAndLiveLedger(unittest.TestCase):
                 patch="micro_vol.nki",
                 symbols_exercised=[
                     "kontakt.par.ENGINE_PAR_VOLUME",
-                    "kontakt.par.ENGINE_PAR_POST_FX_SLOT",
+                    "kontakt.mod.UNREGISTERED_172",
                 ],
                 audio_metrics=valid_audio,
                 passed=True,
@@ -346,8 +355,8 @@ class TestAbiManifestsAndLiveLedger(unittest.TestCase):
             data = ledger.compute_ledger(KONTRA_ROOT, receipts_dir=rdir)
             by_id = {e["id"]: e for e in data["entries"]}
             self.assertEqual(by_id["kontakt.par.ENGINE_PAR_VOLUME"]["tier"], "L3")
-            # Disqualified HeldOnly symbol MUST stay L0 even if cited in a valid L3 receipt!
-            self.assertEqual(by_id["kontakt.par.ENGINE_PAR_POST_FX_SLOT"]["tier"], "L0")
+            # Unwired/L0 symbol MUST stay L0 even if cited in a valid L3 receipt!
+            self.assertEqual(by_id["kontakt.mod.UNREGISTERED_172"]["tier"], "L0")
             # Failing receipt MUST NOT grant L3
             self.assertNotEqual(by_id["kontakt.par.ENGINE_PAR_PAN"]["tier"], "L3")
 
@@ -418,6 +427,21 @@ class TestCorpusHarvester(unittest.TestCase):
             uxml = {r["symbol"]: r for r in u_res["usage"]["xml_elements"]}
             self.assertEqual(uxml["SamplePlayer"]["calls"], 1)
             self.assertEqual(uxml["FeedbackMachine"]["calls"], 1)
+
+    def test_dead_stored_control_pars_and_host_rows_in_live_ledger(self) -> None:
+        data = ledger.compute_ledger()
+        by_id = {e["id"]: e for e in data["entries"]}
+        self.assertEqual(by_id["kontakt.ctrlpar.CONTROL_PAR_NKS_TYPE"]["tier"], "L2")
+        self.assertEqual(by_id["kontakt.ctrlpar.CONTROL_PAR_NKS_STYLE"]["tier"], "L2")
+        self.assertEqual(by_id["kontakt.ctrlpar.CONTROL_PAR_IDENTIFIER"]["tier"], "L2")
+        self.assertEqual(by_id["kontakt.dsp.reverb"]["tier"], "L2")
+        self.assertEqual(by_id["kontakt.dsp.reverb2"]["tier"], "L2")
+        self.assertEqual(by_id["kontakt.host.nkb_bank_switching"]["tier"], "L2")
+        self.assertEqual(by_id["kontakt.host.midi_cc_learn"]["tier"], "L2")
+        self.assertEqual(by_id["kontakt.host.nks2_nav"]["tier"], "L2")
+        self.assertEqual(by_id["kontakt.host.komplete_ui"]["tier"], "L2")
+        self.assertEqual(by_id["kontakt.host.k8_tools_leap"]["tier"], "L2")
+        self.assertEqual(by_id["kontakt.host.microtuning_scala"]["tier"], "L2")
 
 
 if __name__ == "__main__":

@@ -248,7 +248,11 @@ impl Bank {
         };
         let (mut by_path, mut by_name) = (HashMap::new(), HashMap::<String, Vec<usize>>::new());
         for (index, member) in directory.files.iter().enumerate() {
-            if let Some(p) = &member.path {
+            if let Some(p) = member
+                .path
+                .as_deref()
+                .or((!member.name.is_empty()).then_some(member.name.as_str()))
+            {
                 by_path.entry(p.to_ascii_lowercase()).or_insert(index);
             }
             by_name
@@ -269,7 +273,7 @@ impl Bank {
     pub(crate) fn inspect_protection(path: &Path) -> std::result::Result<ProtectionStatus, Error> {
         let ufs = Ufs::open(path).map_err(|e| Error::new(path, "bank", format!("{e:#}")))?;
         match open_directory(path, &ufs) {
-            Ok(dir) => Ok(directory_protection(path, &dir.files)),
+            Ok(dir) => Ok(directory_protection(path, &ufs, &dir.files)),
             Err(err) if err.protection.is_protected() => Ok(err.protection),
             Err(err) => Err(err),
         }
@@ -309,23 +313,16 @@ impl Bank {
         inspect: bool,
     ) -> std::result::Result<(Vec<String>, ProtectionStatus), Error> {
         let ufs = Ufs::open(path).map_err(|e| Error::new(path, "bank", format!("{e:#}")))?;
-        let namespace = &Namespaces::native().metadata;
-        let files = match ufs.list_members(namespace, |n| !is_audio(n)) {
-            Ok(files) => files,
-            Err(_) => {
-                ufs.decode_directory(namespace)
-                    .map_err(|e| classify_directory_error(path, e))?
-                    .files
-            }
-        };
+        let dir = open_directory(path, &ufs)?;
         let protection = if inspect {
-            directory_protection(path, &files)
+            directory_protection(path, &ufs, &dir.files)
         } else {
             ProtectionStatus::Open
         };
-        let mut paths: Vec<String> = files
+        let mut paths: Vec<String> = dir
+            .files
             .into_iter()
-            .filter_map(|m| m.path)
+            .filter_map(|m| m.path.or_else(|| (!m.name.is_empty()).then_some(m.name)))
             .filter(|p| is_program_path(p))
             .collect();
         paths.sort();
@@ -510,7 +507,10 @@ impl Bank {
 }
 
 fn classify_directory_error(path: &Path, err: anyhow::Error) -> Error {
-    if err.chain().any(|c| c.is::<NeedsMetadataNamespace>()) {
+    let msg = format!("{err:#}");
+    if err.chain().any(|c| c.is::<NeedsMetadataNamespace>())
+        || msg.contains("encrypted metadata names require legacy key material")
+    {
         Error::protected(
             path,
             "bank",
@@ -520,11 +520,11 @@ fn classify_directory_error(path: &Path, err: anyhow::Error) -> Error {
             ),
         )
     } else {
-        Error::new(path, "bank", format!("{err:#}"))
+        Error::new(path, "bank", msg)
     }
 }
 
-fn directory_protection(path: &Path, files: &[Member]) -> ProtectionStatus {
+fn directory_protection(path: &Path, ufs: &Ufs, files: &[Member]) -> ProtectionStatus {
     if let Some(Protection::Unknown(mode)) = files
         .iter()
         .map(|m| m.mode)
@@ -540,7 +540,7 @@ fn directory_protection(path: &Path, files: &[Member]) -> ProtectionStatus {
     if !files.iter().any(|m| m.mode == Protection::Content) || Bank::has_cached_key(path) {
         return ProtectionStatus::Open;
     }
-    if uvi_file::access::has_verifiable_content(files) {
+    if uvi_file::access::has_verifiable_content_in(ufs, files) {
         ProtectionStatus::Open
     } else {
         ProtectionStatus::protected(
@@ -838,8 +838,16 @@ impl Library for DiskLibrary {
         let Ok(root) = self.root.canonicalize() else {
             return Vec::new();
         };
-        let dir = root.join(normalize_virtual_path(folder));
-        if !dir.starts_with(&root) || dir.canonicalize().ok().as_deref() != Some(dir.as_path()) {
+        let mut cache = self.dir_cache.borrow_mut();
+        let Some(resolved) =
+            resolve_case_insensitive_bounded(&self.root, &self.root, folder, Some(&mut cache))
+        else {
+            return Vec::new();
+        };
+        let Ok(dir) = resolved.canonicalize() else {
+            return Vec::new();
+        };
+        if !dir.starts_with(&root) || !dir.is_dir() {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -884,7 +892,13 @@ fn programs(directory: &Directory) -> Vec<usize> {
         .files
         .iter()
         .enumerate()
-        .filter_map(|(i, m)| Some((m.path.as_deref()?, i)))
+        .filter_map(|(i, m)| {
+            let p = m
+                .path
+                .as_deref()
+                .or((!m.name.is_empty()).then_some(m.name.as_str()))?;
+            Some((p, i))
+        })
         .filter(|(p, _)| is_program_path(p))
         .collect();
     found.sort();
@@ -1032,7 +1046,7 @@ mod tests {
             assert_eq!(listed, programs, "{}", bank.display());
             assert_eq!(
                 protection,
-                super::directory_protection(&bank, &whole.files),
+                super::directory_protection(&bank, &ufs, &whole.files),
                 "{}",
                 bank.display()
             );

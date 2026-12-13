@@ -6,8 +6,8 @@ use kontra_ir as ir;
 
 use crate::{Group, Level, mod_bits};
 
-/// Per-voice envelope stage time multipliers and sustain scale, latched at
-/// note-on (and release at note-off) for breakpoint envelopes.
+/// Per-voice envelope stage time multipliers and sustain/break scales, latched at
+/// note-on (and release at note-off) for breakpoint envelopes (AHDSR & DBD).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EnvScale {
     pub attack: f32,
@@ -15,6 +15,12 @@ pub struct EnvScale {
     pub decay: f32,
     pub release: f32,
     pub sustain: f32,
+    /// DBD first decay time multiplier (`dbd_decay1`).
+    pub decay1: f32,
+    /// DBD second decay time multiplier (`dbd_decay2`).
+    pub decay2: f32,
+    /// DBD break level additive offset (`dbd_break`, `-1..=1`).
+    pub break_offset: f32,
 }
 
 impl EnvScale {
@@ -24,7 +30,96 @@ impl EnvScale {
         decay: 1.0,
         release: 1.0,
         sustain: 1.0,
+        decay1: 1.0,
+        decay2: 1.0,
+        break_offset: 0.0,
     };
+}
+
+/// Live per-stage modulation deltas for 8-stage FlexEnv / FM7 envelopes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlexMod {
+    /// Additive stage level offset (`fm7_level1..8`).
+    pub level: [f32; 8],
+    /// Multiplicative stage time scale (`fm7_time1..8`, `1.0` = unity).
+    pub time: [f32; 8],
+    /// Additive stage slope/curve offset (`fm7_slope1..8`).
+    pub slope: [f32; 8],
+}
+
+impl FlexMod {
+    pub const IDENTITY: Self = Self {
+        level: [0.0; 8],
+        time: [1.0; 8],
+        slope: [0.0; 8],
+    };
+
+    /// Applies one FlexEnv stage route (`FlexStageLevel`/`Time`/`Slope`).
+    pub fn apply_route(
+        &mut self,
+        r: ir::ModRoute,
+        mut eval_unit: impl FnMut(ir::Source) -> Option<f32>,
+        mut eval_source: impl FnMut(ir::Source) -> Option<f32>,
+        time_fn: impl FnOnce(f32, f32, f32, ir::TimeScale) -> f32,
+    ) {
+        match r.target {
+            ir::ParamAddr::FlexStageLevel { stage, .. } => {
+                if let Some(dst) = self.level.get_mut(usize::from(stage))
+                    && let Some(x) = eval_unit(r.source)
+                {
+                    *dst += x * r.depth;
+                }
+            }
+            ir::ParamAddr::FlexStageTime { stage, .. } => {
+                if let Some(dst) = self.time.get_mut(usize::from(stage))
+                    && let Some(x) = eval_unit(r.source)
+                {
+                    let s = match r.law {
+                        ir::RouteLaw::Time(ts) => time_fn(1000.0, x, r.depth, ts) / 1000.0,
+                        _ => (1.0 + x * r.depth).max(0.05),
+                    };
+                    *dst *= s;
+                }
+            }
+            ir::ParamAddr::FlexStageSlope { stage, .. } => {
+                if let Some(dst) = self.slope.get_mut(usize::from(stage))
+                    && let Some(x) = eval_source(r.source)
+                {
+                    *dst += x * r.depth * 4.0;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Computes the additive step-amplitude delta for a stepped transfer table (`StepModStepAmp`).
+pub fn fold_step_mod_amp(
+    mods: &[ir::Mod],
+    shaper_idx: Option<u8>,
+    x: f32,
+    table_len: usize,
+    mut eval: impl FnMut(ir::Source) -> Option<f32>,
+) -> f32 {
+    if table_len == 0 {
+        return 0.0;
+    }
+    let step_idx = ((x.clamp(0.0, 1.0) * table_len as f32).floor() as usize).min(table_len - 1);
+    let mut delta = 0.0f32;
+    for m in mods.iter().filter(|m| !m.bypass) {
+        let r = m.route;
+        if let ir::ParamAddr::StepModStepAmp {
+            shaper: target_shaper,
+            step,
+        } = r.target
+            && usize::from(step) == step_idx
+            && (target_shaper.is_none() || target_shaper == shaper_idx)
+            && let Some(src_val) = eval(r.source)
+        {
+            delta += src_val * r.depth;
+        }
+    }
+    delta
 }
 
 /// When a voice is being read, in seconds.
@@ -56,6 +151,8 @@ pub struct Age<'a> {
     pub sample_pos: f64,
     /// Voice start frame + output frames elapsed, for unpitched zone envelopes.
     pub unpitched_pos: f64,
+    /// Per-voice envelope follower readings (`0..=1`), indexed by follower slot.
+    pub followers: &'a [f32],
 }
 
 impl Age<'static> {
@@ -70,6 +167,7 @@ impl Age<'static> {
         start_frame: 0.0,
         sample_pos: 0.0,
         unpitched_pos: 0.0,
+        followers: &[],
     };
 
     /// Note-on timing at the voice's initial sample position.
@@ -120,8 +218,8 @@ pub const CHAOS_START: Chaos = [1.0, 1.0, 1.0, 0.0];
 /// The time the LFO's clock reads at `age`.
 fn clock_time(l: &ir::Lfo, age: Age) -> f32 {
     match l.clock {
-        ir::Clock::Voice => age.held,
-        ir::Clock::Free => age.now,
+        ir::Clock::Voice | ir::Clock::VoiceOneShot => age.held,
+        ir::Clock::Free | ir::Clock::FreeOneShot => age.now,
     }
 }
 
@@ -233,6 +331,161 @@ pub fn stretched(e: &ir::Breakpoints, age: Age, scale: EnvScale) -> f32 {
     walk_scaled(start_level, after, age.held - released, |_| rel, |_, l| l).0
 }
 
+/// Like [`breakpoints_scaled`], additionally scaling segment times inversely
+/// with live host `tempo` relative to 120 BPM when `tempo_sync` is `true`.
+#[must_use]
+pub fn breakpoints_scaled_tempo(
+    e: &ir::Breakpoints,
+    age: Age,
+    scale: EnvScale,
+    tempo_sync: bool,
+    tempo: f32,
+) -> f32 {
+    breakpoints_scaled_tempo_flex(e, age, scale, &FlexMod::IDENTITY, tempo_sync, tempo)
+}
+
+/// Evaluates `e` with AHDSR/DBD [`EnvScale`], live 8-stage [`FlexMod`] deltas,
+/// and optional host tempo sync.
+#[must_use]
+pub fn breakpoints_scaled_tempo_flex(
+    e: &ir::Breakpoints,
+    age: Age,
+    scale: EnvScale,
+    flex: &FlexMod,
+    tempo_sync: bool,
+    tempo: f32,
+) -> f32 {
+    let tempo_factor = if tempo_sync {
+        let bpm = if tempo.is_finite() {
+            tempo.clamp(1.0, 999.0)
+        } else {
+            120.0
+        };
+        120.0 / bpm
+    } else {
+        1.0
+    };
+    let is_dbd = !e.stages && e.sustain.is_none() && e.points.len() == 2;
+    let held_time_scale = |i: usize| -> f32 {
+        let base = if is_dbd {
+            match i {
+                0 => scale.attack.max(0.0) * scale.decay1.max(0.0),
+                1 => scale.decay2.max(0.0),
+                _ => 1.0,
+            }
+        } else {
+            match (e.stages, i) {
+                (_, 0) => scale.attack.max(0.0),
+                (true, 1) => scale.hold.max(0.0),
+                (true, 2) => scale.decay.max(0.0),
+                _ => 1.0,
+            }
+        };
+        let fm = flex.time.get(i).copied().unwrap_or(1.0).max(0.0);
+        base * fm * tempo_factor
+    };
+    let held_level = |i: usize, level: f32| -> f32 {
+        let l = if e.stages && i == 2 {
+            (level * scale.sustain).clamp(0.0, 1.0)
+        } else if is_dbd && i == 0 && scale.break_offset != 0.0 {
+            (level + scale.break_offset).clamp(-3.0, 3.0)
+        } else {
+            level
+        };
+        let dl = flex.level.get(i).copied().unwrap_or(0.0);
+        if dl != 0.0 {
+            (l + dl).clamp(-1.0, 1.0)
+        } else {
+            l
+        }
+    };
+    let held_curve = |i: usize, curve: f32| -> f32 {
+        let dc = flex.slope.get(i).copied().unwrap_or(0.0);
+        curve + dc
+    };
+    let Some((sustain, released)) = e.sustain.zip(age.released) else {
+        return held_scaled_tempo(
+            e,
+            age.held,
+            held_time_scale,
+            held_level,
+            held_curve,
+            tempo_factor,
+        );
+    };
+    let start_level = held_scaled_tempo(
+        e,
+        released,
+        held_time_scale,
+        held_level,
+        held_curve,
+        tempo_factor,
+    );
+    let after = e.points.get(sustain + 1..).unwrap_or_default();
+    let rel_base = sustain + 1;
+    let rel = scale.release.max(0.0) * tempo_factor;
+    walk_scaled_curved(
+        start_level,
+        after,
+        age.held - released,
+        |i| rel * flex.time.get(rel_base + i).copied().unwrap_or(1.0).max(0.0),
+        |i, l| {
+            let dl = flex.level.get(rel_base + i).copied().unwrap_or(0.0);
+            if dl != 0.0 {
+                (l + dl).clamp(-1.0, 1.0)
+            } else {
+                l
+            }
+        },
+        |i, c| c + flex.slope.get(rel_base + i).copied().unwrap_or(0.0),
+    )
+    .0
+}
+
+fn held_scaled_tempo(
+    e: &ir::Breakpoints,
+    t: f32,
+    time_scale: impl Fn(usize) -> f32,
+    level_of: impl Fn(usize, f32) -> f32,
+    curve_of: impl Fn(usize, f32) -> f32,
+    tempo_factor: f32,
+) -> f32 {
+    let Some(sustain) = e.sustain else {
+        return walk_scaled_curved(e.start, &e.points, t, time_scale, level_of, curve_of).0;
+    };
+    let (level, left) = walk_scaled_curved(
+        e.start,
+        e.points.get(..=sustain).unwrap_or(&e.points),
+        t,
+        &time_scale,
+        &level_of,
+        &curve_of,
+    );
+    let cycle = e.loop_from.and_then(|from| e.points.get(from..=sustain));
+    let (Some(left), Some(cycle), Some(from)) = (left, cycle, e.loop_from) else {
+        return level;
+    };
+    let period: f32 = cycle
+        .iter()
+        .enumerate()
+        .map(|(k, p)| p.ms.max(0.0) * time_scale(from + k) / 1000.0)
+        .sum();
+    if period > 0.0 {
+        walk_scaled_curved(
+            level,
+            cycle,
+            left % period,
+            |k| time_scale(from + k).max(0.0),
+            |k, l| level_of(from + k, l),
+            |k, c| curve_of(from + k, c),
+        )
+        .0
+    } else {
+        let _ = tempo_factor;
+        level
+    }
+}
+
 /// The level `t` seconds after the start with the key down: through the
 /// points to the sustain point, then holding there or cycling its loop.
 fn held_scaled(
@@ -266,17 +519,28 @@ fn held_scaled(
 /// From `level`, through `points` for `t` seconds: the level reached, and the
 /// time left over once past the last point.
 fn walk_scaled(
+    level: f32,
+    points: &[ir::Breakpoint],
+    t: f32,
+    time_scale: impl Fn(usize) -> f32,
+    level_of: impl Fn(usize, f32) -> f32,
+) -> (f32, Option<f32>) {
+    walk_scaled_curved(level, points, t, time_scale, level_of, |_, c| c)
+}
+
+fn walk_scaled_curved(
     mut level: f32,
     points: &[ir::Breakpoint],
     mut t: f32,
     time_scale: impl Fn(usize) -> f32,
     level_of: impl Fn(usize, f32) -> f32,
+    curve_of: impl Fn(usize, f32) -> f32,
 ) -> (f32, Option<f32>) {
     for (i, p) in points.iter().enumerate() {
         let span = p.ms.max(0.0) * time_scale(i) / 1000.0;
         let to = level_of(i, p.level);
         if t < span {
-            return (segment(level, to, t / span, p.curve), None);
+            return (segment(level, to, t / span, curve_of(i, p.curve)), None);
         }
         t -= span;
         level = to;
@@ -355,9 +619,16 @@ pub fn lfo(l: &ir::Lfo, age: Age, seed: u32, tempo: f32) -> f32 {
     let t = clock_time(l, age);
     let hz = hz(l, tempo);
     let cycles = f64::from(l.phase) + f64::from(hz) * f64::from(t);
-    // The fraction, exact and without libm's fmod: truncating is flooring for
-    // a positive count.
-    let fraction = if (0.0..4.0e18).contains(&cycles) {
+    // One-shot oscillators clamp at the end of their first cycle instead of wrapping.
+    let fraction = if l.clock.is_oneshot() {
+        if !cycles.is_finite() || cycles <= 0.0 {
+            0.0
+        } else if cycles >= 1.0 {
+            1.0 - 1e-6
+        } else {
+            cycles
+        }
+    } else if (0.0..4.0e18).contains(&cycles) {
         cycles - (cycles as i64) as f64
     } else {
         cycles.rem_euclid(1.0)
@@ -432,7 +703,10 @@ pub const LIVE_TARGETS: u32 = mod_bits::VOLUME
     | mod_bits::VOICE_RACK
     | mod_bits::WAVETABLE
     | mod_bits::ZONE_MIX
-    | mod_bits::LFO_PARAM;
+    | mod_bits::LFO_PARAM
+    | mod_bits::SOURCE_PARAM
+    | mod_bits::STEP_MOD
+    | mod_bits::SIDECHAIN;
 
 #[inline]
 fn target_bit(target: ir::ParamAddr) -> u32 {
@@ -447,6 +721,9 @@ fn target_bit(target: ir::ParamAddr) -> u32 {
         ir::ParamAddr::Wavetable(_) => mod_bits::WAVETABLE,
         ir::ParamAddr::ZoneMix { .. } => mod_bits::ZONE_MIX,
         ir::ParamAddr::LfoParam { .. } => mod_bits::LFO_PARAM,
+        ir::ParamAddr::SourceParam(_) => mod_bits::SOURCE_PARAM,
+        ir::ParamAddr::StepModStepAmp { .. } => mod_bits::STEP_MOD,
+        ir::ParamAddr::SidechainLevel { .. } => mod_bits::SIDECHAIN,
         _ => 0,
     }
 }
@@ -537,7 +814,6 @@ pub const fn is_group_shared_scalar_leaf(source: ir::Source) -> bool {
         ir::Source::Controller(_)
             | ir::Source::ControllerFrom { .. }
             | ir::Source::Constant
-            | ir::Source::EnvelopeFollower(_)
             | ir::Source::Script(_)
             | ir::Source::ScriptBipolar(_)
             | ir::Source::Macro(_)
@@ -760,13 +1036,23 @@ impl GroupModIndex {
                         | ir::ParamAddr::EffectParam { .. }
                         | ir::ParamAddr::ZoneMix { .. }
                         | ir::ParamAddr::RouteIntensity { .. }
+                        | ir::ParamAddr::LegacyAddIntensity { .. }
+                        | ir::ParamAddr::LfoParam { .. }
+                        | ir::ParamAddr::SourceParam(_)
+                        | ir::ParamAddr::StepModStepAmp { .. }
+                        | ir::ParamAddr::FlexStageLevel { .. }
+                        | ir::ParamAddr::FlexStageTime { .. }
+                        | ir::ParamAddr::FlexStageSlope { .. }
+                        | ir::ParamAddr::SidechainLevel { .. }
                         | ir::ParamAddr::Wavetable(_)
                 ) {
                     cc_follows |= cc_mask;
                 }
                 if matches!(
                     r.target,
-                    ir::ParamAddr::Pitch | ir::ParamAddr::RouteIntensity { .. }
+                    ir::ParamAddr::Pitch
+                        | ir::ParamAddr::RouteIntensity { .. }
+                        | ir::ParamAddr::LegacyAddIntensity { .. }
                 ) {
                     cc_pitch_follows |= cc_mask;
                 }
@@ -790,23 +1076,27 @@ impl GroupModIndex {
                 ir::ParamAddr::ZoneMix { .. } => zone_mix.push(idx),
                 ir::ParamAddr::LoopShift { .. } => loop_shift.push(idx),
                 ir::ParamAddr::SampleStart => sample_start.push(idx),
-                ir::ParamAddr::RouteIntensity { of } => match of {
-                    ir::Source::Lfo(n) => {
-                        if let Some(b) = intensity_lfo.get_mut(usize::from(n)) {
-                            b.push(idx);
-                        } else {
+                ir::ParamAddr::RouteIntensity { of } | ir::ParamAddr::LegacyAddIntensity { of } => {
+                    match of {
+                        ir::Source::Lfo(n) => {
+                            if let Some(b) = intensity_lfo.get_mut(usize::from(n)) {
+                                b.push(idx);
+                            } else {
+                                intensity_overflow.push(idx);
+                            }
+                        }
+                        ir::Source::Envelope(n) => {
+                            if let Some(b) = intensity_env.get_mut(usize::from(n)) {
+                                b.push(idx);
+                            } else {
+                                intensity_overflow.push(idx);
+                            }
+                        }
+                        _ => {
                             intensity_overflow.push(idx);
                         }
                     }
-                    ir::Source::Envelope(n) => {
-                        if let Some(b) = intensity_env.get_mut(usize::from(n)) {
-                            b.push(idx);
-                        } else {
-                            intensity_overflow.push(idx);
-                        }
-                    }
-                    _ => {}
-                },
+                }
                 ir::ParamAddr::LfoParam { lfo, .. } => {
                     if let Some(b) = lfo_param.get_mut(usize::from(lfo)) {
                         b.push(idx);
@@ -815,6 +1105,12 @@ impl GroupModIndex {
                     }
                 }
                 ir::ParamAddr::EnvelopeStage { .. }
+                | ir::ParamAddr::FlexStageLevel { .. }
+                | ir::ParamAddr::FlexStageTime { .. }
+                | ir::ParamAddr::FlexStageSlope { .. }
+                | ir::ParamAddr::StepModStepAmp { .. }
+                | ir::ParamAddr::SourceParam(_)
+                | ir::ParamAddr::SidechainLevel { .. }
                 | ir::ParamAddr::AmpEnvelope
                 | ir::ParamAddr::BusSend { .. } => {}
             }
@@ -1014,7 +1310,9 @@ impl GroupModIndex {
                                 m.route.target,
                                 ir::ParamAddr::LfoParam {
                                     lfo: l,
-                                    param: ir::LfoParam::Phase | ir::LfoParam::Rate,
+                                    param: ir::LfoParam::Phase
+                                        | ir::LfoParam::Rate
+                                        | ir::LfoParam::PulseWidth,
                                 } if exact || usize::from(l) == n
                             )
                     })
@@ -1030,10 +1328,12 @@ impl GroupModIndex {
                         !m.bypass
                             && m.route.depth != 0.0
                             && (exact
-                                || m.route.target
-                                    == ir::ParamAddr::RouteIntensity {
-                                        of: ir::Source::Lfo(n as u8),
-                                    })
+                                || matches!(
+                                    m.route.target,
+                                    ir::ParamAddr::RouteIntensity { of }
+                                        | ir::ParamAddr::LegacyAddIntensity { of }
+                                        if of == ir::Source::Lfo(n as u8)
+                                ))
                             && !is_group_shared_scalar_leaf(m.route.source)
                     })
                 });
@@ -1111,9 +1411,10 @@ pub fn source_is_group_shared(g: &Group, source: ir::Source) -> bool {
                 && match m.route.target {
                     ir::ParamAddr::LfoParam {
                         lfo: l,
-                        param: ir::LfoParam::Phase | ir::LfoParam::Rate,
+                        param: ir::LfoParam::Phase | ir::LfoParam::Rate | ir::LfoParam::PulseWidth,
                     } => usize::from(l) == n,
-                    ir::ParamAddr::RouteIntensity { of } => {
+                    ir::ParamAddr::RouteIntensity { of }
+                    | ir::ParamAddr::LegacyAddIntensity { of } => {
                         of == target_lfo && !is_group_shared_scalar_leaf(m.route.source)
                     }
                     _ => false,
@@ -1146,13 +1447,23 @@ pub fn group_cc_masks(g: &Group) -> (u128, u128) {
                 | ir::ParamAddr::EffectParam { .. }
                 | ir::ParamAddr::ZoneMix { .. }
                 | ir::ParamAddr::RouteIntensity { .. }
+                | ir::ParamAddr::LegacyAddIntensity { .. }
+                | ir::ParamAddr::LfoParam { .. }
+                | ir::ParamAddr::SourceParam(_)
+                | ir::ParamAddr::StepModStepAmp { .. }
+                | ir::ParamAddr::FlexStageLevel { .. }
+                | ir::ParamAddr::FlexStageTime { .. }
+                | ir::ParamAddr::FlexStageSlope { .. }
+                | ir::ParamAddr::SidechainLevel { .. }
                 | ir::ParamAddr::Wavetable(_)
         ) {
             follows |= mask;
         }
         if matches!(
             m.route.target,
-            ir::ParamAddr::Pitch | ir::ParamAddr::RouteIntensity { .. }
+            ir::ParamAddr::Pitch
+                | ir::ParamAddr::RouteIntensity { .. }
+                | ir::ParamAddr::LegacyAddIntensity { .. }
         ) {
             pitch |= mask;
         }

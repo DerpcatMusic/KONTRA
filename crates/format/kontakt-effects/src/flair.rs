@@ -67,7 +67,7 @@ pub fn flair(p: [f32; 15]) -> ir::EffectKind {
         chord,
         invert,
         rate,
-        _unit,
+        unit,
         feedback,
         amount,
         width,
@@ -128,8 +128,13 @@ pub fn flair(p: [f32; 15]) -> ir::EffectKind {
         damping: 0.25 * damping.powi(3),
         // Amount: the swing `p²`, the scan's depth `p`.
         depth: amount * amount,
-        // Rate `440·2^(11.5p − 16.25)` Hz ([ref]/e4, case 1).
-        rate: ir::Rate::Hz(440.0 * (11.5 * rate - 16.25).exp2()),
+        // Rate: tempo-synced (`$ENGINE_PAR_FLAIR_RATE_UNIT` > 0) or free Hz `440·2^(11.5p − 16.25)`.
+        rate: if let Some(beats) = crate::module::sync_beats(unit.round() as i32) {
+            let count = (1.0 + 15.0 * rate).round().max(1.0);
+            ir::Rate::Beats(beats * count)
+        } else {
+            ir::Rate::Hz(440.0 * (11.5 * rate - 16.25).exp2())
+        },
         // Offset: the still head `0.2·p` further back.
         offset: 0.2 * offset,
         polarity: if invert >= 0.5 {
@@ -178,7 +183,7 @@ pub fn saved(version: u16, public: &[u8]) -> Option<[f32; 15]> {
     if !(0..=2).contains(&mode) || !(0..=2).contains(&scan_mode) || !(0..=23).contains(&chord) {
         return None;
     }
-    let unit = crate::module::bool_f(cur.f32()? > 1e-9);
+    let unit = crate::module::sync_unit(cur.f32()?) as f32;
     Some([
         mode as f32,
         chord as f32,

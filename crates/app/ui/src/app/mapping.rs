@@ -104,6 +104,12 @@ fn holding(p: &Part, zones: &[usize], (key, vel): (u8, u8)) -> Vec<usize> {
         .collect()
 }
 
+#[derive(Default)]
+struct GridInteractState {
+    prev_buttons: bool,
+    epoch: u64,
+}
+
 fn grid(
     ui: &mut Ui,
     p: &Part,
@@ -112,59 +118,99 @@ fn grid(
     v: &mut View,
     out: &mut Vec<Action>,
 ) -> El {
-    let visible: Vec<&Zone> = shown.iter().filter_map(|&z| p.zones.get(z)).collect();
-    let (lo, hi) = span(&visible);
+    use std::hash::{Hash, Hasher};
+
     let id = format!("part-{n}-map");
     let height = TEXT * 16.0;
-    let boxes: Vec<(ZoneBox, Color)> = shown
-        .iter()
-        .filter_map(|&z| {
-            let zone = p.zones.get(z)?;
-            Some((
-                ZoneBox {
-                    index: z,
-                    key_lo: zone.keys.0,
-                    key_hi: zone.keys.1,
-                    vel_lo: zone.velocities.0,
-                    vel_hi: zone.velocities.1,
-                },
-                part_color(zone.group),
-            ))
-        })
-        .collect();
-    let (map, picked) = mapping_grid_ranged(ui, &id, &boxes, (lo, hi), v.mapping_zone, height);
-    if let Some(zone) = picked {
-        v.mapping_zone = Some(zone);
-        if let Some(z) = p.zones.get(zone) {
-            v.mapping_cell = Some((z.keys.0, z.velocities.1));
+    let buttons_now = !ui.last_buttons().is_empty();
+    let other_input = ui.clicked(id.as_str()) || ui.active(id.as_str()) || !ui.keys().is_empty();
+    let interact_gen = {
+        let st = ui.local::<GridInteractState>(format!("part-{n}-map-interact"));
+        let active_input = buttons_now || st.prev_buttons || other_input;
+        st.prev_buttons = buttons_now;
+        if active_input {
+            st.epoch = st.epoch.wrapping_add(1);
         }
-        out.push(Action::Audition { part: n, zone });
-    }
-    col![
-        row![
-            caption(format!(
-                "{} zones · {} groups",
-                p.zones.len(),
-                p.groups.len()
-            ))
-            .fill(secondary()),
-            spacer(),
-            caption(format!("{}–{}", note_name(lo), note_name(hi))).fill(secondary()),
-        ],
-        row![
-            col![
-                caption("127").fill(secondary()),
+        st.epoch
+    };
+    let memo_slot = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (0x4B4F_4E54_5241_AA01u64, "mapping-grid", n).hash(&mut h);
+        h.finish()
+    };
+    let grid_key = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let rect_bits = ui.rect(id.as_str()).map(|r| (r.w.to_bits(), r.h.to_bits()));
+        (
+            n,
+            p.zones.len(),
+            p.zones.as_ptr() as usize,
+            p.groups.len(),
+            shown.len(),
+            shown.first().copied(),
+            shown.last().copied(),
+            v.mapping_zone,
+            v.mapping_group,
+            rect_bits,
+            interact_gen,
+        )
+            .hash(&mut h);
+        h.finish()
+    };
+
+    ui.memo(memo_slot, grid_key, |ui| {
+        let visible: Vec<&Zone> = shown.iter().filter_map(|&z| p.zones.get(z)).collect();
+        let (lo, hi) = span(&visible);
+        let boxes: Vec<(ZoneBox, Color)> = shown
+            .iter()
+            .filter_map(|&z| {
+                let zone = p.zones.get(z)?;
+                Some((
+                    ZoneBox {
+                        index: z,
+                        key_lo: zone.keys.0,
+                        key_hi: zone.keys.1,
+                        vel_lo: zone.velocities.0,
+                        vel_hi: zone.velocities.1,
+                    },
+                    part_color(zone.group),
+                ))
+            })
+            .collect();
+        let (map, picked) = mapping_grid_ranged(ui, &id, &boxes, (lo, hi), v.mapping_zone, height);
+        if let Some(zone) = picked {
+            v.mapping_zone = Some(zone);
+            if let Some(z) = p.zones.get(zone) {
+                v.mapping_cell = Some((z.keys.0, z.velocities.1));
+            }
+            out.push(Action::Audition { part: n, zone });
+        }
+        col![
+            row![
+                caption(format!(
+                    "{} zones · {} groups",
+                    p.zones.len(),
+                    p.groups.len()
+                ))
+                .fill(secondary()),
                 spacer(),
-                caption("1").fill(secondary())
+                caption(format!("{}–{}", note_name(lo), note_name(hi))).fill(secondary()),
+            ],
+            row![
+                col![
+                    caption("127").fill(secondary()),
+                    spacer(),
+                    caption("1").fill(secondary())
+                ]
+                .h(height)
+                .align(Align::End),
+                map.tip("Click a zone to select and audition"),
             ]
-            .h(height)
-            .align(Align::End),
-            map.tip("Click a zone to select and audition"),
+            .gap(TIGHT),
         ]
-        .gap(TIGHT),
-    ]
-    .gap(TIGHT)
-    .w(Len::Pct(100.))
+        .gap(TIGHT)
+        .w(Len::Pct(100.))
+    })
 }
 
 fn under(ui: &mut Ui, p: &Part, n: usize, v: &mut View) -> El {

@@ -188,7 +188,7 @@ fn set_model_param(
     value: f32,
     effect: &mut ir::Effect,
 ) -> bool {
-    let Some(idx) = kontra_format_uvi::attr_index(model.id, name) else {
+    let Some(idx) = kontra_format_uvi::attr_index_for(model, name) else {
         return false;
     };
     let mut saved = model.saved.to_vec();

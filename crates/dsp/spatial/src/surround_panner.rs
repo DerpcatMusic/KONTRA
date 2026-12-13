@@ -47,16 +47,20 @@ impl Default for SurroundPannerSettings {
 /// Computes discrete 5.1 speaker gains `[FL, FR, C, LFE, SL, SR]` from panner settings.
 #[must_use]
 pub fn compute_5_1_gains(s: SurroundPannerSettings) -> [f32; 6] {
+    use kontra_dsp_core::finite_clamp;
+    let dist = finite_clamp(s.distance, 0.0, 1.0, 1.0);
+    let az = finite_clamp(s.azimuth, -1.0, 1.0, 0.0);
+    let ox = finite_clamp(s.offset_x, -1.0, 1.0, 0.0);
+    let oy = finite_clamp(s.offset_y, -1.0, 1.0, 1.0);
+    let div = finite_clamp(s.divergence, 0.0, 1.0, 0.0);
+    let size = finite_clamp(s.size, 0.0, 1.0, 0.5);
+    let gain = finite_clamp(s.gain, 0.0, 16.0, 1.0);
+    let lfe_db = finite_clamp(s.lfe_db, -96.0, 36.0, -96.0);
     let (px, py) = if s.polar {
-        let d = s.distance.clamp(0.0, 1.0);
-        let rad = s.azimuth.clamp(-1.0, 1.0) * std::f32::consts::PI;
-        (d * rad.sin(), d * rad.cos())
+        let rad = az * std::f32::consts::PI;
+        (dist * rad.sin(), dist * rad.cos())
     } else {
-        let scale = s.distance.clamp(0.0, 1.0);
-        (
-            (s.offset_x * scale).clamp(-1.0, 1.0),
-            (s.offset_y * scale).clamp(-1.0, 1.0),
-        )
+        ((ox * dist).clamp(-1.0, 1.0), (oy * dist).clamp(-1.0, 1.0))
     };
 
     // Map (px, py) in [-1, 1]^2 onto front/rear and L/R constant-power axes.
@@ -68,9 +72,7 @@ pub fn compute_5_1_gains(s: SurroundPannerSettings) -> [f32; 6] {
     let w_front = fb.clamp(0.0, 1.0).sqrt();
     let w_rear = (1.0 - fb).clamp(0.0, 1.0).sqrt();
 
-    let center_focus = (1.0 - s.divergence.clamp(0.0, 1.0))
-        * (1.0 - s.size.clamp(0.0, 1.0))
-        * (1.0 - px.abs()).max(0.0);
+    let center_focus = (1.0 - div) * (1.0 - size) * (1.0 - px.abs()).max(0.0);
     let fl_raw = pan_l * w_front * (1.0 - 0.5 * center_focus);
     let fr_raw = pan_r * w_front * (1.0 - 0.5 * center_focus);
     let c_raw = std::f32::consts::FRAC_1_SQRT_2 * w_front * center_focus;
@@ -78,8 +80,7 @@ pub fn compute_5_1_gains(s: SurroundPannerSettings) -> [f32; 6] {
     let sr_raw = pan_r * w_rear;
 
     // Divergence & size smear energy evenly across the 5 main speakers.
-    let spread =
-        (0.35 * s.divergence.clamp(0.0, 1.0) + 0.35 * s.size.clamp(0.0, 1.0)).clamp(0.0, 0.9);
+    let spread = (0.35 * div + 0.35 * size).clamp(0.0, 0.9);
     let omni = spread / 5.0_f32.sqrt();
     let keep = (1.0 - spread * spread).max(0.0).sqrt();
 
@@ -93,11 +94,11 @@ pub fn compute_5_1_gains(s: SurroundPannerSettings) -> [f32; 6] {
     let energy = (fl * fl + fr * fr + c * c + sl * sl + sr * sr)
         .sqrt()
         .max(1e-6);
-    let norm = s.gain / energy;
-    let lfe = if s.lfe_db <= -95.0 {
+    let norm = gain / energy;
+    let lfe = if lfe_db <= -95.0 {
         0.0
     } else {
-        db_to_gain_f32(s.lfe_db.clamp(-95.0, 36.0)) * s.gain
+        db_to_gain_f32(lfe_db.clamp(-95.0, 36.0)) * gain
     };
 
     [fl * norm, fr * norm, c * norm, lfe, sl * norm, sr * norm]

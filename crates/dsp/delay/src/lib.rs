@@ -1,13 +1,8 @@
 //! One modulated delay line (an echo, a chorus, a flanger) and one phaser;
-//! design in docs/architecture-v3/03-DSP.md. Formats load their laws into
-//! [`Settings`] and [`PhaserSettings`]. Both put out the wet signal only.
-
+use kontra_dsp_core::{Biquad, DelayLine, Side, high_pass, shelf};
 use moose_dsp::time::coeff;
 use std::borrow::Cow;
 use std::f64::consts::TAU;
-
-use kontra_dsp_core::{Biquad, Side, high_pass, shelf};
-
 mod choir;
 mod comb;
 mod comb_bank;
@@ -18,6 +13,7 @@ mod scanner;
 mod shifter;
 pub mod slice_buf;
 mod tremolo;
+mod wow_flutter;
 pub use choir::{CHOIR_MAX_S, CHOIR_VOICES, Choir, ChoirSettings};
 pub use comb::{Comb, line_frames};
 pub use comb_bank::{COMB_VOICES, CombBank, CombSettings, ScanShape};
@@ -30,79 +26,56 @@ pub use mangling::{
 pub use scanner::{SCANNER_SECTIONS, SCANNER_TAPS, Scanner, ScannerSettings};
 pub use shifter::{SHIFTER_MAX_MS, Shifter, ShifterSettings};
 pub use tremolo::{Tremolo, TremoloSettings, TremoloShape};
-
-/// The longest line [`ModDelay::new`] allocates, ms.
+pub use wow_flutter::{WowFlutter, WowFlutterSettings};
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReplikaSettings {
+    pub duck_amount: f32,
+    pub duck_sense: f32,
+    pub duck_release: f32,
+    pub shuffle: f32,
+    pub feel: f32,
+    pub accent: f32,
+    pub diffuse: bool,
+    pub diffuse_size: f32,
+    pub diffuse_amount: f32,
+    pub diffuse_dense: bool,
+}
+const DIFF_L_MS: [f32; 4] = [3.7, 7.1, 13.3, 21.7];
+const DIFF_R_MS: [f32; 4] = [4.3, 8.3, 14.9, 23.9];
 pub const MAX_MS: f32 = 6000.0;
-/// The time a line takes to glide to a new length, so a change never clicks.
 const GLIDE_S: f32 = 0.02;
-/// The most frames [`ModDelay`] runs as one span.
 const SPAN: usize = 64;
-/// How far the second head's LFO runs ahead, cycles.
 const SECOND_AHEAD: f64 = 0.015;
-
-/// A delay line in physical units.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
-    /// The head's delay at the LFO's centre.
     pub ms: f32,
-    /// The LFO's swing either side of `ms`.
     pub depth_ms: f32,
-    /// A second head at half the delay, its LFO slightly ahead.
     pub second_head: bool,
-    /// The input channels into the lines; row `j` feeds line `j`.
     pub input: [[f32; 2]; 2],
-    /// The heads back into the lines.
     pub feedback: [[f32; 2]; 2],
-    /// The heads to the output.
     pub output: [[f32; 2]; 2],
-    /// A one-pole low-pass on each head; `f32::INFINITY` for none.
     pub damping_hz: f32,
-    /// A one-pole high-pass on each head; 0 for none.
     pub low_cut_hz: f32,
-    /// The low cut is a second-order high-pass, Q ½, not the one-pole.
     pub steep_low_cut: bool,
-    /// Sections on the heads' sum, inside the loop after the low cut and
-    /// the shelf (a mode's own body: a tape's or a bucket brigade's tone);
-    /// the first four run.
     pub body: Cow<'static, [kontra_law::Section]>,
-    /// A triangle LFO averaged over this many seconds (0: sharp corners)
-    /// instead of the sine; it falls first as the sine does.
     pub triangle_s: Option<f32>,
-    /// A curve on what is written into the lines: points evenly over
-    /// −1..=1, held beyond; empty for none.
     pub shape: Cow<'static, [f32]>,
-    /// Noise written into the lines with what is shaped: white, its rms
-    /// `level·rms^power` of the line's input (rms over 10 ms); level 0 for
-    /// none (a bucket brigade's or tape's noise, heard only under sound).
     pub noise: [f32; 2],
-    /// A high shelf on the heads, inside the loop.
     pub high_shelf: Option<Shelf>,
-    /// How much shorter the left line runs and longer the right, ms.
     pub spread_ms: f32,
-    /// The LFO's speed.
     pub lfo_hz: f32,
-    /// Cycles the right LFO runs ahead of the left.
     pub phase: f32,
-    /// The input straight to the output, with the heads.
     pub direct: f32,
 }
-
-/// A high shelf: `gain_db` above `hz`, its knee the cookbook's S.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shelf {
     pub hz: f32,
     pub gain_db: f32,
     pub slope: f32,
 }
-
-/// The LFO at `cycles`: a sine that falls first.
 fn lfo(cycles: f64) -> f32 {
     -sine(cycles) as f32
 }
-
-/// `sin(2π·cycles)` from an odd polynomial on the quarter wave (Taylor to
-/// x¹¹, error under 1e-7): a few multiplies where libm's `sin` is the
-/// largest cost of a modulated delay.
 #[must_use]
 pub fn sine(cycles: f64) -> f64 {
     let mut t = cycles - round(cycles);
@@ -119,30 +92,19 @@ pub fn sine(cycles: f64) -> f64 {
     let p = p * x2 - 1.0 / 6.0;
     x * (p * x2 + 1.0)
 }
-
-/// Every f64 from here up is whole.
 const WHOLE: f64 = 4_503_599_627_370_496.0;
-
-/// [`f64::trunc`], exactly, without its libm call (baseline x86-64 has no
-/// rounding instruction, and a call spills every register).
 fn trunc(x: f64) -> f64 {
-    // NaN and the infinities fail the test and pass through, as in libm.
     if x.abs() < WHOLE {
         (x as i64 as f64).copysign(x)
     } else {
         x
     }
 }
-
-/// [`f64::fract`], exactly.
 fn fract(x: f64) -> f64 {
     x - trunc(x)
 }
-
-/// [`f64::round`] (half away from zero), exactly.
 fn round(x: f64) -> f64 {
     let whole = trunc(x);
-    // Exact: `x` and `whole` share their high bits.
     let rest = x - whole;
     if rest >= 0.5 {
         whole + 1.0
@@ -152,20 +114,13 @@ fn round(x: f64) -> f64 {
         whole
     }
 }
-
-/// A triangle at `cycles` that falls first, as [`lfo`].
 fn triangle(cycles: f64) -> f32 {
     (4.0 * ((cycles + 0.25).rem_euclid(1.0) - 0.5).abs() - 1.0) as f32
 }
-
-/// [`triangle`] averaged over `window` cycles centred on `cycles`: the
-/// difference of its integral across the window, over the window.
 fn averaged_triangle(cycles: f64, window: f64) -> f32 {
     if window < 1e-9 {
         return triangle(cycles);
     }
-    // The integral of the triangle from where it crosses 0 falling, one
-    // period long and back to 0 at its end (the triangle averages 0).
     let integral = |c: f64| {
         let u = (c + 0.25).rem_euclid(1.0);
         if u <= 0.5 {
@@ -176,54 +131,148 @@ fn averaged_triangle(cycles: f64, window: f64) -> f32 {
     };
     ((integral(cycles + 0.5 * window) - integral(cycles - 0.5 * window)) / window) as f32
 }
-
 use kontra_dsp_core::flush_f32 as flush;
-
-/// One-pole coefficient for a corner at `hz`; 1 passes everything.
 fn one_pole(hz: f32, rate: f32) -> f32 {
     1.0 - (-std::f32::consts::TAU * hz.max(0.0) / rate).exp()
 }
-
-/// `m·x`.
 fn apply(m: [[f32; 2]; 2], x: [f32; 2]) -> [f32; 2] {
     m.map(|[a, b]| a * x[0] + b * x[1])
 }
-
-/// A stereo delay line with one or two LFO-swept heads whose filtered sum
-/// matrices mix back into the lines and out; see [`Settings`].
+#[derive(Debug)]
+struct ReplikaState {
+    cfg: ReplikaSettings,
+    duck_env: f32,
+    duck_att: f32,
+    duck_rel: f32,
+    ring_b: Box<[[f32; 2]]>,
+    at_b: usize,
+    delay_b: Option<f32>,
+    diff_l: [DelayLine; 4],
+    diff_r: [DelayLine; 4],
+    diff_g: f32,
+}
+impl ReplikaState {
+    fn new(cfg: ReplikaSettings, rate: f32, frames: usize) -> Self {
+        let f = |ms: f32| (ms * 0.001 * rate).round().max(1.0) as usize;
+        let mut st = Self {
+            cfg,
+            duck_env: 0.0,
+            duck_att: 1.0 - (-1.0 / (0.003 * rate)).exp(),
+            duck_rel: 0.0,
+            ring_b: vec![[0.0; 2]; frames].into(),
+            at_b: 0,
+            delay_b: None,
+            diff_l: DIFF_L_MS.map(|ms| DelayLine::new(f(ms * 2.2))),
+            diff_r: DIFF_R_MS.map(|ms| DelayLine::new(f(ms * 2.2))),
+            diff_g: 0.0,
+        };
+        st.retune(cfg, rate);
+        st
+    }
+    fn retune(&mut self, cfg: ReplikaSettings, rate: f32) {
+        self.cfg = cfg;
+        let rel_s = 0.015 * 40.0f32.powf(cfg.duck_release.clamp(0.0, 1.0));
+        self.duck_rel = 1.0 - (-1.0 / (rel_s * rate)).exp();
+        let sz = 0.35 + 1.65 * cfg.diffuse_size.clamp(0.0, 1.0);
+        let f = |ms: f32| (ms * 0.001 * rate).round().max(1.0) as usize;
+        for (line, ms) in self.diff_l.iter_mut().zip(DIFF_L_MS) {
+            line.set_len(f(ms * sz));
+        }
+        for (line, ms) in self.diff_r.iter_mut().zip(DIFF_R_MS) {
+            line.set_len(f(ms * sz));
+        }
+        let base_g = 0.32 + 0.44 * cfg.diffuse_amount.clamp(0.0, 1.0);
+        self.diff_g = if cfg.diffuse_dense {
+            base_g
+        } else {
+            base_g * 0.78
+        };
+    }
+    #[inline(always)]
+    fn duck_gain(&mut self, dry: [f32; 2]) -> f32 {
+        let amt = self.cfg.duck_amount.clamp(0.0, 1.0);
+        if amt <= 1e-4 {
+            return 1.0;
+        }
+        let peak = dry[0].abs().max(dry[1].abs());
+        let c = if peak > self.duck_env {
+            self.duck_att
+        } else {
+            self.duck_rel
+        };
+        self.duck_env = flush(self.duck_env + (peak - self.duck_env) * c);
+        let thresh = 0.015 + 0.35 * (1.0 - self.cfg.duck_sense.clamp(0.0, 1.0));
+        if self.duck_env <= thresh {
+            1.0
+        } else {
+            let excess = (self.duck_env - thresh) / (thresh + 0.05);
+            1.0 - amt * 0.94 * (excess / (1.0 + excess))
+        }
+    }
+    #[inline(always)]
+    fn diffuse_frame(&mut self, mut x: [f32; 2]) -> [f32; 2] {
+        if !self.cfg.diffuse {
+            return x;
+        }
+        let g = self.diff_g;
+        for (l, r) in self.diff_l.iter_mut().zip(&mut self.diff_r) {
+            let dl = l.read_len();
+            let yl = flush(dl - g * x[0]);
+            l.push(flush(x[0] + g * yl));
+            x[0] = yl;
+            let dr = r.read_len();
+            let yr = flush(dr - g * x[1]);
+            r.push(flush(x[1] + g * yr));
+            x[1] = yr;
+        }
+        if self.cfg.diffuse_dense {
+            let (l, r) = (x[0], x[1]);
+            x = [0.85 * l + 0.15 * r, 0.85 * r + 0.15 * l];
+        }
+        x
+    }
+    #[inline(always)]
+    fn read_b(&self, at: usize, c: usize, d: f32) -> f32 {
+        let n = self.ring_b.len();
+        let d = d.max(2.0).min(n.saturating_sub(3) as f32);
+        let whole = d as usize;
+        let t = d - whole as f32;
+        let get = |back: usize| {
+            let i = (at + n - back) % n;
+            self.ring_b
+                .get(i)
+                .map_or(0.0, |f| if c == 0 { f[0] } else { f[1] })
+        };
+        let (ym1, y0, y1, y2) = (get(whole - 1), get(whole), get(whole + 1), get(whole + 2));
+        let a = -0.5 * ym1 + 1.5 * y0 - 1.5 * y1 + 0.5 * y2;
+        let b = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
+        let k = -0.5 * ym1 + 0.5 * y1;
+        ((a * t + b) * t + k) * t + y0
+    }
+}
 #[derive(Debug)]
 pub struct ModDelay {
     s: Settings,
     rate: f32,
     ring: Box<[[f32; 2]]>,
-    /// Where the next frame goes.
     at: usize,
-    /// The head's delay as it glides, frames; `None` until the first frame.
     delay: Option<f32>,
     glide: f32,
     damping: f32,
     low_cut: f32,
-    /// The left LFO's phase, cycles.
     cycle: f64,
-    /// Each head's low-pass state, per channel.
     lp: [[f32; 2]; 2],
-    /// Each head's high-pass (its own low-pass) state, per channel.
     hp: [[f32; 2]; 2],
-    /// The steep low cut and the shelf, on the heads' sum.
     cut: Option<Biquad>,
     shelf: Option<Biquad>,
     body: [Option<Biquad>; 4],
-    /// The loudest value the last [`Self::process`] wrote into the ring.
     written: f32,
-    /// Each line input's mean square (over 10 ms) and the noise's state.
     power: [f32; 2],
     seed: u32,
     smooth: f32,
+    replika: Option<ReplikaState>,
 }
-
 impl ModDelay {
-    /// Room for `max_ms` of delay plus the swing (at most [`MAX_MS`]). Not
-    /// real-time: allocates.
     #[must_use]
     pub fn new(s: Settings, rate: u32, max_ms: f32) -> Self {
         let rate = rate as f32;
@@ -248,13 +297,23 @@ impl ModDelay {
             power: [0.0; 2],
             seed: 0x9e37_79b9,
             smooth: coeff(0.01 * rate),
+            replika: None,
         };
         d.set(s);
         d
     }
-
-    /// Changes the settings while it plays; never allocates. The delay
-    /// glides to its new length.
+    #[must_use]
+    pub fn new_replika(s: Settings, ext: ReplikaSettings, rate: u32, max_ms: f32) -> Self {
+        let mut d = Self::new(s, rate, max_ms);
+        d.replika = Some(ReplikaState::new(ext, d.rate, d.ring.len()));
+        d
+    }
+    pub fn set_replika(&mut self, s: Settings, ext: ReplikaSettings) {
+        self.set(s);
+        if let Some(r) = &mut self.replika {
+            r.retune(ext, self.rate);
+        }
+    }
     pub fn set(&mut self, s: Settings) {
         self.damping = one_pole(s.damping_hz, self.rate).clamp(0.0, 1.0);
         let rate = self.rate as u32;
@@ -268,7 +327,6 @@ impl ModDelay {
         let mut sections = s.body.iter().map(|&b| Biquad::analog(b, rate));
         let body: [Option<Biquad>; 4] = std::array::from_fn(|_| sections.next());
         self.s = s;
-        // A moved filter keeps its state, so a sweep never clicks.
         let filters = [&mut self.cut, &mut self.shelf]
             .into_iter()
             .zip([cut, tone]);
@@ -279,13 +337,9 @@ impl ModDelay {
             }
         }
     }
-
-    /// The sample `d` frames (at least 2) before write point `at` (below
-    /// the ring's length), 4-point cubic.
     #[inline(always)]
     fn read(&self, at: usize, c: usize, d: f32) -> f32 {
         let n = self.ring.len();
-        // `max` maps NaN to the floor, so the index never underflows.
         let d = d.max(2.0).min(n.saturating_sub(3) as f32);
         let whole = d as usize;
         let t = d - whole as f32;
@@ -318,34 +372,23 @@ impl ModDelay {
                 at_back(whole + 2),
             ]
         };
-        // Catmull-Rom from y0 (t = 0) to y1 (t = 1).
         let a = -0.5 * ym1 + 1.5 * y0 - 1.5 * y1 + 0.5 * y2;
         let b = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
         let k = -0.5 * ym1 + 0.5 * y1;
         ((a * t + b) * t + k) * t + y0
     }
-
-    /// Whether every input gain is 0: the input never reaches the ring.
     #[must_use]
     pub fn deaf(&self) -> bool {
         self.s.input == [[0.0; 2]; 2] && self.s.direct == 0.0
     }
-
-    /// The ring's length, frames: how long silent input can still echo.
     #[must_use]
     pub fn memory(&self) -> usize {
         self.ring.len()
     }
-
-    /// Lets `frames` silent frames pass without reading the ring: the LFO,
-    /// the head's glide and the write point move on as [`Self::process`]
-    /// would move them.
     pub fn idle(&mut self, frames: usize) {
         let longest = self.ring.len().saturating_sub(3) as f32;
         let per_ms = 0.001 * self.rate;
         let target = (self.s.ms * per_ms).max(0.0).min(longest);
-        // The glide's own f32 steps, not its closed form: they stall a
-        // little short of the target, and a modulated head hears that.
         let mut delay = self.delay.unwrap_or(target);
         for _ in 0..frames {
             let next = delay + (target - delay) * self.glide;
@@ -355,18 +398,26 @@ impl ModDelay {
             delay = next;
         }
         self.delay = Some(delay);
-        self.at = (self.at + frames) % self.ring.len().max(1);
+        let ring_len = self.ring.len().max(1);
+        self.at = (self.at + frames) % ring_len;
+        if let Some(r) = &mut self.replika {
+            r.at_b = (r.at_b + frames) % r.ring_b.len().max(1);
+            r.delay_b = Some(delay);
+            let rel_s = 0.015 * 40.0f32.powf(r.cfg.duck_release.clamp(0.0, 1.0));
+            r.duck_env = flush(r.duck_env * (-(frames as f32) / (rel_s * self.rate)).exp());
+        }
         let step = f64::from(self.s.lfo_hz / self.rate);
         self.cycle = fract(self.cycle + step * frames as f64);
     }
-
-    /// Replaces `io` with the wet signal.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
-        let written = match self.s.second_head {
-            true => self.run::<2>(io),
-            false => self.run::<1>(io),
+        let written = if self.replika.is_some() {
+            self.run_replika(io)
+        } else {
+            match self.s.second_head {
+                true => self.run::<2>(io),
+                false => self.run::<1>(io),
+            }
         };
-        // The heads' filters hold state too, heard or not.
         let held = self.lp.iter().chain(&self.hp).flatten();
         let filters = [&self.cut, &self.shelf]
             .into_iter()
@@ -378,9 +429,6 @@ impl ModDelay {
             false => held.fold(written, |m, v| m.max(v.abs())),
         };
     }
-
-    /// [`Self::process`] with `H` heads, a span at a time; the loudest
-    /// value written.
     fn run<const H: usize>(&mut self, io: &mut [[f32; 2]]) -> f32 {
         let mut written = 0.0f32;
         for span in io.chunks_mut(SPAN) {
@@ -388,12 +436,6 @@ impl ModDelay {
         }
         written
     }
-
-    /// Up to [`SPAN`] frames: every head's read point first (they follow
-    /// the glide and the LFO, never the sound); then, when every read
-    /// reaches back before the span, every read; then the filters, mixes
-    /// and writes in order. Each value comes from the same operations as
-    /// frame by frame.
     #[allow(
         clippy::indexing_slicing,
         reason = "hot DSP loop over fixed-size per-channel/per-line arrays and span-sized buffers"
@@ -416,7 +458,6 @@ impl ModDelay {
         let mut d = [[[0f32; SPAN]; 2]; H];
         let mut nearest = f32::INFINITY;
         let mut cycle = self.cycle;
-
         if swing == 0.0 {
             for f in 0..n {
                 delay += (target - delay) * self.glide;
@@ -432,7 +473,6 @@ impl ModDelay {
                 cycle = fract(cycle + step);
             }
         } else if window.is_none() && H == 2 {
-            // Compute all 4 `(head, channel)` sine LFOs in one bit-exact AVX2 `__m256d` pass!
             for f in 0..n {
                 delay += (target - delay) * self.glide;
                 let s4 = kontra_dsp_core::simd::fx::sine_4_f64([
@@ -482,8 +522,6 @@ impl ModDelay {
         }
         self.cycle = cycle;
         self.delay = Some(delay);
-
-        // Reads at least `n + 1` back see no frame written in the span.
         let ahead = nearest >= (n + 1) as f32;
         let mut x = [[[0f32; SPAN]; 2]; H];
         if ahead {
@@ -498,22 +536,17 @@ impl ModDelay {
                 }
             }
         }
-
         let mut lp = self.lp;
         let mut hp = self.hp;
         let damping = self.damping;
         let low_cut = self.low_cut;
         let has_filters =
             self.cut.is_some() || self.shelf.is_some() || self.body.iter().any(Option::is_some);
-        let has_shape = self.s.shape.len() > 1;
-        let [noise_level, noise_power] = self.s.noise;
-        let has_noise = noise_level > 0.0;
         let inp_m = self.s.input;
         let fb_m = self.s.feedback;
         let out_m = self.s.output;
         let direct = self.s.direct;
         let mut at_idx = self.at;
-
         for (f, frame) in io.iter_mut().enumerate().take(n) {
             let mut y = [0.0f32; 2];
             for h in 0..H {
@@ -537,37 +570,12 @@ impl ModDelay {
                 y[1] += l1 - h1;
             }
             if has_filters {
-                if let Some(filt) = &mut self.cut {
-                    filt.process(std::slice::from_mut(&mut y));
-                }
-                if let Some(filt) = &mut self.shelf {
-                    filt.process(std::slice::from_mut(&mut y));
-                }
-                for filt in self.body.iter_mut().flatten() {
-                    filt.process(std::slice::from_mut(&mut y));
-                }
+                self.filter_head(&mut y);
             }
             let [a, b] = apply(inp_m, *frame);
             let [c, d_fb] = apply(fb_m, y);
             let mut line = [a + c, b + d_fb];
-            if has_shape || has_noise {
-                for (v, p) in line.iter_mut().zip(&mut self.power) {
-                    if has_shape {
-                        *v = shaped(&self.s.shape, *v);
-                    }
-                    if has_noise {
-                        *p = flush(*p + (*v * *v - *p) * self.smooth);
-                        self.seed ^= self.seed << 13;
-                        self.seed ^= self.seed >> 17;
-                        self.seed ^= self.seed << 5;
-                        let white = self.seed as f32 * (2.0 / u32::MAX as f32) - 1.0;
-                        *v += white * 3f32.sqrt() * noise_level * p.powf(0.5 * noise_power);
-                    }
-                    *v = flush(*v);
-                }
-            } else {
-                line = [flush(line[0]), flush(line[1])];
-            }
+            self.shape_and_noise(&mut line);
             written = written.max(line[0].abs()).max(line[1].abs());
             if let Some(slot) = self.ring.get_mut(at_idx) {
                 *slot = line;
@@ -584,18 +592,176 @@ impl ModDelay {
         self.hp = hp;
         written
     }
-
-    /// The loudest value the last [`Self::process`] left in the ring and
-    /// the heads' filters (infinite while a filter rings): what may still
-    /// sound whether or not the output matrix lets it through now.
+    #[inline(always)]
+    fn filter_head(&mut self, y: &mut [f32; 2]) {
+        if let Some(filt) = &mut self.cut {
+            filt.process(std::slice::from_mut(y));
+        }
+        if let Some(filt) = &mut self.shelf {
+            filt.process(std::slice::from_mut(y));
+        }
+        for filt in self.body.iter_mut().flatten() {
+            filt.process(std::slice::from_mut(y));
+        }
+    }
+    #[inline(always)]
+    fn shape_and_noise(&mut self, line: &mut [f32; 2]) {
+        let has_shape = self.s.shape.len() > 1;
+        let [noise_level, noise_power] = self.s.noise;
+        if has_shape || noise_level > 0.0 {
+            for (v, p) in line.iter_mut().zip(&mut self.power) {
+                if has_shape {
+                    *v = shaped(&self.s.shape, *v);
+                }
+                if noise_level > 0.0 {
+                    *p = flush(*p + (*v * *v - *p) * self.smooth);
+                    self.seed ^= self.seed << 13;
+                    self.seed ^= self.seed >> 17;
+                    self.seed ^= self.seed << 5;
+                    let white = self.seed as f32 * (2.0 / u32::MAX as f32) - 1.0;
+                    *v += white * 3f32.sqrt() * noise_level * p.powf(0.5 * noise_power);
+                }
+                *v = flush(*v);
+            }
+        } else {
+            *line = [flush(line[0]), flush(line[1])];
+        }
+    }
+    fn run_replika(&mut self, io: &mut [[f32; 2]]) -> f32 {
+        let Some(cfg) = self.replika.as_ref().map(|r| r.cfg) else {
+            return 0.0;
+        };
+        let len = self.ring.len();
+        let longest = len.saturating_sub(3) as f32;
+        let per_ms = 0.001 * self.rate;
+        let (swing, spread) = (
+            self.s.depth_ms * per_ms,
+            [-self.s.spread_ms * per_ms, self.s.spread_ms * per_ms],
+        );
+        let (step, phase_r) = (
+            f64::from(self.s.lfo_hz / self.rate),
+            f64::from(self.s.phase),
+        );
+        let window = self
+            .s
+            .triangle_s
+            .map(|s| f64::from((s * self.s.lfo_hz).min(0.5)));
+        let groove = cfg.shuffle.abs() > 1e-4
+            || (cfg.feel - 0.5).abs() > 1e-4
+            || (cfg.accent - 0.5).abs() > 1e-4;
+        let (feel_s, sw_r) = (
+            0.20 * (cfg.feel.clamp(0.0, 1.0) - 0.5),
+            0.35 * cfg.shuffle.clamp(0.0, 1.0),
+        );
+        let base_f = (self.s.ms * per_ms).max(0.0);
+        let target_a = (base_f * (1.0 + feel_s + sw_r)).clamp(2.0, longest);
+        let target_b = (base_f * (1.0 + feel_s - sw_r)).clamp(2.0, longest);
+        let gain_a = (1.0 + 0.70 * (cfg.accent.clamp(0.0, 1.0) - 0.5)).max(0.25);
+        let gain_b = (1.0 - 0.70 * (cfg.accent.clamp(0.0, 1.0) - 0.5)).max(0.25);
+        let mut delay_a = self.delay.unwrap_or(target_a);
+        let mut delay_b = self
+            .replika
+            .as_ref()
+            .and_then(|r| r.delay_b)
+            .unwrap_or(target_b);
+        let (mut cycle, mut lp, mut hp) = (self.cycle, self.lp, self.hp);
+        let (damping, low_cut) = (self.damping, self.low_cut);
+        let (inp_m, fb_m, out_m, direct) =
+            (self.s.input, self.s.feedback, self.s.output, self.s.direct);
+        let mut at_a = self.at;
+        let mut at_b = self.replika.as_ref().map_or(0, |r| r.at_b);
+        let mut written = 0.0f32;
+        let lfo_at = |c: f64| {
+            if swing != 0.0 {
+                swing * window.map_or_else(|| lfo(c), |w| averaged_triangle(c, w))
+            } else {
+                0.0
+            }
+        };
+        for frame in io.iter_mut() {
+            let dry = *frame;
+            delay_a += (target_a - delay_a) * self.glide;
+            delay_b += (target_b - delay_b) * self.glide;
+            let (sway_l, sway_r) = (lfo_at(cycle), lfo_at(cycle + phase_r));
+            cycle = fract(cycle + step);
+            let xl = self.read(at_a, 0, (delay_a + spread[0] - sway_l).clamp(2.0, longest));
+            let xr = self.read(at_a, 1, (delay_a + spread[1] - sway_r).clamp(2.0, longest));
+            lp[0] = [
+                flush(lp[0][0] + (xl - lp[0][0]) * damping),
+                flush(lp[0][1] + (xr - lp[0][1]) * damping),
+            ];
+            hp[0] = [
+                flush(hp[0][0] + (lp[0][0] - hp[0][0]) * low_cut),
+                flush(hp[0][1] + (lp[0][1] - hp[0][1]) * low_cut),
+            ];
+            let mut ya = [lp[0][0] - hp[0][0], lp[0][1] - hp[0][1]];
+            self.filter_head(&mut ya);
+            let db_l = (delay_b + spread[0] - sway_l).clamp(2.0, longest);
+            let db_r = (delay_b + spread[1] - sway_r).clamp(2.0, longest);
+            let (bl, br) = self.replika.as_ref().map_or((0.0, 0.0), |r| {
+                (r.read_b(at_b, 0, db_l), r.read_b(at_b, 1, db_r))
+            });
+            lp[1] = [
+                flush(lp[1][0] + (bl - lp[1][0]) * damping),
+                flush(lp[1][1] + (br - lp[1][1]) * damping),
+            ];
+            hp[1] = [
+                flush(hp[1][0] + (lp[1][0] - hp[1][0]) * low_cut),
+                flush(hp[1][1] + (lp[1][1] - hp[1][1]) * low_cut),
+            ];
+            let yb = [lp[1][0] - hp[1][0], lp[1][1] - hp[1][1]];
+            let feed_back = if groove {
+                apply(fb_m, yb)
+            } else {
+                apply(fb_m, ya)
+            };
+            let [in_a, in_b] = apply(inp_m, dry);
+            let mut line_a = [in_a + feed_back[0], in_b + feed_back[1]];
+            self.shape_and_noise(&mut line_a);
+            written = written.max(line_a[0].abs()).max(line_a[1].abs());
+            if let Some(slot) = self.ring.get_mut(at_a) {
+                *slot = line_a;
+            }
+            at_a = if at_a + 1 >= len { 0 } else { at_a + 1 };
+            let lb = if groove {
+                let f = apply(fb_m, ya);
+                [flush(f[0]), flush(f[1])]
+            } else {
+                [0.0; 2]
+            };
+            written = written.max(lb[0].abs()).max(lb[1].abs());
+            if let Some(r) = &mut self.replika
+                && let Some(slot) = r.ring_b.get_mut(at_b)
+            {
+                *slot = lb;
+            }
+            at_b = if at_b + 1 >= len { 0 } else { at_b + 1 };
+            let combined = if groove {
+                [
+                    ya[0] * gain_a + yb[0] * gain_b,
+                    ya[1] * gain_a + yb[1] * gain_b,
+                ]
+            } else {
+                [ya[0] + yb[0], ya[1] + yb[1]]
+            };
+            let (diffused, duck) = match &mut self.replika {
+                Some(r) => (r.diffuse_frame(combined), r.duck_gain(dry)),
+                None => (combined, 1.0),
+            };
+            let [ol, or] = apply(out_m, diffused);
+            *frame = [ol * duck + direct * dry[0], or * duck + direct * dry[1]];
+        }
+        (self.at, self.delay, self.cycle, self.lp, self.hp) = (at_a, Some(delay_a), cycle, lp, hp);
+        if let Some(r) = &mut self.replika {
+            (r.at_b, r.delay_b) = (at_b, Some(delay_b));
+        }
+        written
+    }
     #[must_use]
     pub fn written(&self) -> f32 {
         self.written
     }
 }
-
-/// `x` through `points` spread evenly over −1..=1 (held beyond); `x` itself
-/// when there are fewer than two.
 fn shaped(points: &[f32], x: f32) -> f32 {
     let spans = points.len().saturating_sub(1);
     if spans == 0 {
@@ -607,47 +773,27 @@ fn shaped(points: &[f32], x: f32) -> f32 {
     let b = points.get(i + 1).copied().unwrap_or(a);
     a + (b - a) * (at - i as f32)
 }
-
-/// The most allpasses a [`Phaser`] runs.
 pub const MAX_STAGES: usize = 24;
-
-/// A phaser in physical units: `stages` first-order allpasses whose corner
-/// the LFO sweeps, `hz + spread_hz·(e^(exponent·lfo) − 1)`, around a feedback
-/// loop.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PhaserSettings {
-    /// 1..=[`MAX_STAGES`].
     pub stages: u8,
-    /// A triangle LFO instead of the sine (both fall first).
     pub triangle: bool,
-    /// The allpasses' corner with the LFO at its centre.
     pub hz: f32,
-    /// How far the corner moves for an exponent's worth of LFO.
     pub spread_hz: f32,
-    /// The sweep's curvature: the LFO is scaled by it inside `e^x`.
     pub exponent: f32,
-    /// The last stage's output back into the first.
     pub feedback: f32,
-    /// The LFO's speed.
     pub lfo_hz: f32,
-    /// Cycles the right LFO runs ahead of the left.
     pub phase: f32,
 }
-
-/// LFO-swept first-order allpasses around a feedback loop; see
-/// [`PhaserSettings`].
 #[derive(Clone, Debug)]
 pub struct Phaser {
     s: PhaserSettings,
     rate: f32,
     cycle: f64,
-    /// Each stage's last input and output, per channel.
     x: [[f32; MAX_STAGES]; 2],
     y: [[f32; MAX_STAGES]; 2],
 }
-
 impl Phaser {
-    /// A phaser at `rate` Hz; it never allocates.
     #[must_use]
     pub fn new(s: PhaserSettings, rate: u32) -> Self {
         Self {
@@ -658,13 +804,9 @@ impl Phaser {
             y: [[0.0; MAX_STAGES]; 2],
         }
     }
-
-    /// Changes the settings while it plays.
     pub fn set(&mut self, s: PhaserSettings) {
         self.s = s;
     }
-
-    /// Replaces `io` with the wet signal.
     #[allow(
         clippy::indexing_slicing,
         reason = "hot DSP loop over fixed-size per-channel/per-line arrays and span-sized buffers"
@@ -726,7 +868,6 @@ impl Phaser {
                     cycle = fract(cycle + step);
                 }
             } else {
-                // Compute 4 LFO sine values at a time in bit-exact AVX2 `__m256d`.
                 let mut i = 0usize;
                 while i + 4 <= n {
                     let c0 = cycle;

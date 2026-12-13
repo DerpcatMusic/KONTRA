@@ -215,10 +215,27 @@ impl Engine {
         id
     }
 
+    /// Returns whether any voice belonging to `group` is still active or fading.
+    fn has_active_group_voices(&self, group: u32) -> bool {
+        self.voices.iter().take(self.live_end).any(|s| {
+            s.voice.is_active()
+                && self
+                    .plan
+                    .zones
+                    .get(s.zone)
+                    .is_some_and(|z| z.group == group)
+        })
+    }
+
     /// Hands each waiting [`Purge`] to `f` between audio blocks (zero allocation).
+    /// Defers draining while any voice in `p.group` is still active/fading so the
+    /// 10 ms purge fade finishes click-free before `complete_purge` swaps the plan.
     pub fn drain_purges(&mut self, mut f: impl FnMut(Purge) -> bool) {
         let mut waiting = std::mem::take(&mut self.purges);
         waiting.retain(|&p| {
+            if self.has_active_group_voices(p.group) {
+                return true;
+            }
             if f(p) {
                 return false;
             }

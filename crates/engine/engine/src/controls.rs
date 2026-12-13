@@ -61,6 +61,65 @@ impl Engine {
         &mut self,
         call: &mut kontra_vm::HostCall<'_>,
     ) -> Option<kontra_vm::HostValue> {
+        use kontra_vm::{Action, HostValue, Text, control};
+        let int = |i: usize| call.ints.get(i).map_or(0, |&v| v as i32);
+        let slot = self.running.slot;
+        match call.action {
+            Action::ShowLibraryTab => {
+                self.extras.library_tab_requested = true;
+                return Some(HostValue::Nothing);
+            }
+            Action::SetControlPar if int(1) == control::KEY => {
+                self.extras.set_control_key(slot, int(0), int(2));
+                return Some(HostValue::Nothing);
+            }
+            Action::GetControlPar if int(1) == control::KEY => {
+                return Some(HostValue::Int(
+                    self.extras.control_key(slot, int(0)).unwrap_or(-1),
+                ));
+            }
+            Action::SetControlPar if int(1) == control::WAVETABLE => {
+                self.extras.set_control_wavetable(slot, int(0), int(2));
+                return Some(HostValue::Nothing);
+            }
+            Action::GetControlPar if int(1) == control::WAVETABLE => {
+                return Some(HostValue::Int(
+                    self.extras
+                        .control_wavetable_group(slot, int(0))
+                        .unwrap_or(-1),
+                ));
+            }
+            Action::SetControlPar | Action::GetControlPar => {
+                let par = int(1);
+                if self.plan.scripts.get(usize::from(slot)).is_some_and(|s| {
+                    s.controls.laws.iter().any(|l| {
+                        l.par == par
+                            && l.kind == 0
+                            && l.unset == 0
+                            && l.read == kontra_script_ui::ParRead::Unset
+                    })
+                }) {
+                    return Some(if call.action == Action::SetControlPar {
+                        HostValue::Nothing
+                    } else {
+                        HostValue::Int(0)
+                    });
+                }
+            }
+            Action::SetControlParStr => {
+                let (id, par) = (int(0), int(1));
+                if self
+                    .plan
+                    .scripts
+                    .get(usize::from(slot))
+                    .is_some_and(|s| s.controls.named.iter().any(|&(p, k)| p == par && k == 0))
+                {
+                    let ident = call.texts.first().map_or("", Text::as_str);
+                    self.extras.set_control_identifier(slot, id, ident);
+                }
+            }
+            _ => {}
+        }
         match self.controls() {
             Some((c, ui, slot)) => ui.ui_call(c, slot, call),
             None => self.ui.call(self.running.slot, None, None, call),

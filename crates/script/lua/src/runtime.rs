@@ -5,11 +5,75 @@
 //! enqueueing requests and polling replies on the audio thread never allocates
 //! on the Rust heap and never blocks.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crossbeam_queue::ArrayQueue;
 use kontra_vm::Text;
+
+/// UVI MIDI controller routing flags (`enable_data_entry_as_cc`,
+/// `enable_nrpn_as_cc`, `enable_rpn_as_cc`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MidiFlags {
+    pub data_entry_as_cc: bool,
+    pub nrpn_as_cc: bool,
+    pub rpn_as_cc: bool,
+}
+
+impl MidiFlags {
+    const BIT_DATA_ENTRY: u8 = 1 << 0;
+    const BIT_NRPN: u8 = 1 << 1;
+    const BIT_RPN: u8 = 1 << 2;
+    const BIT_ACTIVE: u8 = 1 << 3;
+
+    /// Packs the three boolean flags into bits `0..=2`.
+    #[must_use]
+    pub const fn to_bits(self) -> u8 {
+        (if self.data_entry_as_cc {
+            Self::BIT_DATA_ENTRY
+        } else {
+            0
+        }) | (if self.nrpn_as_cc { Self::BIT_NRPN } else { 0 })
+            | (if self.rpn_as_cc { Self::BIT_RPN } else { 0 })
+    }
+
+    /// Packs the flags together with the active-filter bit for `RackAudio`.
+    #[must_use]
+    pub const fn encode_active(self) -> u8 {
+        self.to_bits() | Self::BIT_ACTIVE
+    }
+
+    /// Unpacks bits `0..=2` into [`Self`].
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Self {
+        Self {
+            data_entry_as_cc: (bits & Self::BIT_DATA_ENTRY) != 0,
+            nrpn_as_cc: (bits & Self::BIT_NRPN) != 0,
+            rpn_as_cc: (bits & Self::BIT_RPN) != 0,
+        }
+    }
+
+    /// Decodes an active-bit-tagged `u8`; returns `None` when no UVI Lua filter is active.
+    #[must_use]
+    pub const fn decode_active(bits: u8) -> Option<Self> {
+        if (bits & Self::BIT_ACTIVE) != 0 {
+            Some(Self::from_bits(bits))
+        } else {
+            None
+        }
+    }
+
+    /// Whether MIDI CC `cc` is forwarded as a plain CC under these flags.
+    #[must_use]
+    pub const fn allows_cc(self, cc: u8) -> bool {
+        match cc {
+            6 | 38 => self.data_entry_as_cc,
+            98 | 99 => self.nrpn_as_cc,
+            100 | 101 => self.rpn_as_cc,
+            _ => true,
+        }
+    }
+}
 
 /// Ring capacity for runtime swap requests and replies: sized well above a
 /// full 4-layer Augmented Orchestra swap burst (~7,000 oscillators) so zero
@@ -180,6 +244,10 @@ pub enum RuntimeRequest {
         name: Text,
         value: f64,
     },
+    /// Cancels a pending async swap task by request ID so the host drops it.
+    CancelTask {
+        id: u32,
+    },
 }
 
 /// Completion reply pushed by the control thread after the updated `Plan` or
@@ -215,6 +283,9 @@ impl RuntimeReply {
 /// audio thread to the host control thread (`Rack`).
 pub struct RuntimeChannel {
     connected: AtomicBool,
+    wants_midi_in: AtomicBool,
+    midi_flags: AtomicU8,
+    midi_flags_sink: OnceLock<Arc<AtomicU8>>,
     sample_rate: AtomicU32,
     next_id: AtomicU32,
     requests: ArrayQueue<RuntimeRequest>,
@@ -225,6 +296,7 @@ impl std::fmt::Debug for RuntimeChannel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RuntimeChannel")
             .field("connected", &self.is_connected())
+            .field("midi_flags", &self.midi_flags())
             .field("sample_rate", &self.sample_rate())
             .finish()
     }
@@ -236,11 +308,47 @@ impl RuntimeChannel {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             connected: AtomicBool::new(false),
+            wants_midi_in: AtomicBool::new(false),
+            midi_flags: AtomicU8::new(0),
+            midi_flags_sink: OnceLock::new(),
             sample_rate: AtomicU32::new(0),
             next_id: AtomicU32::new(1),
             requests: ArrayQueue::new(RUNTIME_RING_CAP),
             replies: ArrayQueue::new(RUNTIME_RING_CAP),
         })
+    }
+
+    /// Publishes the latest UVI Lua [`MidiFlags`] snapshot (RT-safe, wait-free).
+    pub fn set_midi_flags(&self, flags: MidiFlags) {
+        self.midi_flags.store(flags.to_bits(), Ordering::Release);
+        if let Some(sink) = self.midi_flags_sink.get() {
+            sink.store(flags.encode_active(), Ordering::Release);
+        }
+    }
+
+    /// Latest UVI Lua [`MidiFlags`] snapshot (RT-safe, wait-free).
+    #[must_use]
+    pub fn midi_flags(&self) -> MidiFlags {
+        MidiFlags::from_bits(self.midi_flags.load(Ordering::Acquire))
+    }
+
+    /// Binds a host `RackAudio` per-part atomic sink so audio-thread Lua updates
+    /// to `__midi_flags` become visible on the next block with zero control-thread lag.
+    pub fn attach_midi_flags_sink(&self, sink: Arc<AtomicU8>) {
+        let bits = self.midi_flags().encode_active();
+        sink.store(bits, Ordering::Release);
+        let _ = self.midi_flags_sink.set(sink);
+    }
+
+    /// Records whether this Lua script defines `onProgramChange` / `onEvent` (`midi_in`).
+    pub fn set_wants_midi_in(&self, wants: bool) {
+        self.wants_midi_in.store(wants, Ordering::Release);
+    }
+
+    /// Whether this Lua script expects raw `midi_in` dispatch (`onProgramChange` / `onEvent`).
+    #[must_use]
+    pub fn wants_midi_in(&self) -> bool {
+        self.wants_midi_in.load(Ordering::Acquire)
     }
 
     /// Publishes the engine's live sample rate (Hz) so `getSamplingRate()` reads it dynamically.

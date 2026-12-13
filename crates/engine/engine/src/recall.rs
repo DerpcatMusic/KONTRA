@@ -54,6 +54,7 @@ impl Engine {
         self.steal_where(self.fade_frames(), |_| true);
         self.notes.release_all();
         self.pedal.fill(false);
+        self.pedal_raw.fill(false);
         self.sostenuto.fill(false);
         self.lines.fill(crate::mono::Line::default());
         let mut queue = std::mem::replace(&mut self.queue, EventQueue::new(0));

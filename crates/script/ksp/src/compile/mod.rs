@@ -432,6 +432,7 @@ impl<'a> Compiler<'a> {
             Op::Pop
             | Op::Store(_)
             | Op::StorePoly(_)
+            | Op::StorePolyDefault(_)
             | Op::JumpIfZero(_)
             | Op::Wait
             | Op::IAdd
@@ -448,6 +449,7 @@ impl<'a> Compiler<'a> {
             | Op::FSub
             | Op::FMul
             | Op::FDiv
+            | Op::FMod
             | Op::ICmp(_)
             | Op::FCmp(_) => (-1, 0),
             Op::StoreAt { .. } => (-2, 0),

@@ -110,10 +110,14 @@ impl Shifter {
     }
 
     /// New settings; heads keep their place until they restart. Real-time.
-    pub fn set(&mut self, s: ShifterSettings) {
+    pub fn set(&mut self, mut s: ShifterSettings) {
+        use kontra_dsp_core::finite_clamp as fc;
+        s.ms = s.ms.map(|m| fc(m, 1.0, SHIFTER_MAX_MS, 250.0));
+        s.speed = s.speed.map(|sp| fc(sp, -8.0, 8.0, 1.0));
+        s.feedback = fc(s.feedback, -0.999, 0.999, 0.0);
+        s.cross = fc(s.cross, 0.0, 1.0, 0.0);
         self.s = s;
         for (side, (&ms, &speed)) in self.sides.iter_mut().zip(s.ms.iter().zip(&s.speed)) {
-            let ms = ms.clamp(1.0, SHIFTER_MAX_MS);
             let motion = 1.0 - speed;
             let travel = motion.abs() * TRAVEL_MS;
             let q = (travel / ms).max(0.5);

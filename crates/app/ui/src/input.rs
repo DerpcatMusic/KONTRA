@@ -57,6 +57,25 @@ pub enum Set {
         option: String,
         value: String,
     },
+    /// User dragged out of a `ui_label` configured with `$CONTROL_PAR_DND_BEHAVIOUR = 1`.
+    MidiExportDrag {
+        area_idx: i32,
+    },
+}
+
+/// Whether `w` supports MIDI CC Learn (knobs, sliders, value edits, menus, switches, and XY pads).
+#[must_use]
+pub fn cc_learnable(w: &model::Widget) -> bool {
+    w.automation.allowed
+        && matches!(
+            w.kind,
+            Kind::Knob { .. }
+                | Kind::Slider { .. }
+                | Kind::ValueEdit { .. }
+                | Kind::Menu { .. }
+                | Kind::Switch
+                | Kind::Xy { .. }
+        )
 }
 
 /// Files dragged over the window.
@@ -74,6 +93,10 @@ pub struct Gesture {
     tap: Option<(usize, Ident)>,
     nui_drag: Option<NuiDrag>,
     pub menu: Option<usize>,
+    /// Active MIDI CC Learn right-click popover `(widget_index, local_xy)` on this face.
+    pub learn_menu: Option<(usize, [f64; 2])>,
+    pub learn_menu_just_opened: bool,
+    learn_menu_of: Option<Ident>,
     entry: Option<Entry>,
     arrow: Option<(usize, f64, f64)>,
     xy: Option<(usize, u32, (f64, f64))>,
@@ -83,6 +106,7 @@ pub struct Gesture {
     dragged_over: Option<WidgetRef>,
     menu_of: Option<Ident>,
     note_down: Option<(usize, u8)>,
+    midi_drag_sent: Option<usize>,
     hit_flash: Option<(WidgetRef, f64)>,
     pub latest: Option<Vec2>,
 }
@@ -245,6 +269,17 @@ impl Gesture {
         self.xy = None;
         self.dragged_over = None;
         self.note_down = None;
+        self.midi_drag_sent = None;
+        self.learn_menu = None;
+        self.learn_menu_just_opened = false;
+        self.learn_menu_of = None;
+    }
+
+    /// Closes the active MIDI CC Learn popover and clears its widget identity.
+    pub fn close_learn_menu(&mut self) {
+        self.learn_menu = None;
+        self.learn_menu_just_opened = false;
+        self.learn_menu_of = None;
     }
 
     /// Returns the widget currently flashing from a recent hit, clearing it once expired.
@@ -287,6 +322,22 @@ impl Gesture {
             }
         } else {
             self.menu_of = None;
+        }
+        self.learn_menu_just_opened = false;
+        if let Some((lm, pos)) = self.learn_menu {
+            let of = self
+                .learn_menu_of
+                .take()
+                .or_else(|| tree.widgets.get(lm).map(|w| ident(tree, WidgetRef(lm), w)));
+            let next = of.as_ref().and_then(|of| {
+                let idx = find(tree, lm, of)?;
+                tree.widgets.get(idx).filter(|w| cc_learnable(w))?;
+                Some(idx)
+            });
+            self.learn_menu = next.map(|idx| (idx, pos));
+            self.learn_menu_of = of.filter(|_| self.learn_menu.is_some());
+        } else {
+            self.learn_menu_of = None;
         }
         self.entry = self.entry.take().and_then(|mut e| {
             e.n = find(tree, e.n, &e.of)?;
@@ -595,6 +646,9 @@ pub fn read_with_pictures(
     }
     let down = ui.last_buttons().primary;
     g.follow(tree);
+    if !down {
+        g.midi_drag_sent = None;
+    }
     if !down && let Some((n, key)) = g.note_down.take() {
         edits.push(plain_edit(
             WidgetRef(n),
@@ -632,9 +686,17 @@ pub fn read_with_pictures(
                     g.menu = Some(m.0);
                     g.menu_of = tree.widgets.get(m.0).map(|mw| ident(tree, m, mw));
                     g.branch.clear();
+                    g.learn_menu = None;
+                    g.learn_menu_of = None;
                     opened_menu = true;
+                } else if cc_learnable(w) {
+                    g.learn_menu = Some((hit.0, [f64::from(local.x), f64::from(local.y)]));
+                    g.learn_menu_just_opened = true;
+                    g.learn_menu_of = Some(ident(tree, hit, w));
                 }
             } else if pr.pressed {
+                g.learn_menu = None;
+                g.learn_menu_of = None;
                 match &w.binding {
                     model::Binding::Note { key, velocity } => {
                         let vel = velocity.velocity(u, v);
@@ -713,7 +775,26 @@ pub fn read_with_pictures(
             })
             .map_or(n.0, |m| m.0);
         let id = surface(face, grip);
+        if ui.clicked_with(&id, Button::Secondary) {
+            if w.context_menu.is_none() && cc_learnable(w) {
+                let rect = tree.page_rect(n);
+                let at = [
+                    (rect.x + rect.width * 0.5) * scale,
+                    (rect.y + rect.height) * scale,
+                ];
+                g.learn_menu = Some((n.0, at));
+                g.learn_menu_just_opened = true;
+                g.learn_menu_of = Some(ident(tree, n, w));
+                continue;
+            }
+            g.learn_menu = None;
+            g.learn_menu_of = None;
+        }
         let r = hit(ui, id.clone());
+        if r.pressed && g.learn_menu.is_some() {
+            g.learn_menu = None;
+            g.learn_menu_of = None;
+        }
         let keys = match w.kind {
             Kind::Menu { .. } | Kind::ValueEdit { .. } => model::UiModifiers::default(),
             _ => model::UiModifiers {
@@ -753,6 +834,16 @@ pub fn read_with_pictures(
             Kind::FileSelector { .. } => {
                 edits.extend(browse(ui, &id, &r, (w, n.0), scale, g, &edit))
             }
+            Kind::Label => {
+                if let Some(area_idx) = w.active_index
+                    && r.held
+                    && (r.drag_total.x * r.drag_total.x + r.drag_total.y * r.drag_total.y) > 16.0
+                    && g.midi_drag_sent != Some(n.0)
+                {
+                    g.midi_drag_sent = Some(n.0);
+                    edits.push(edit(Set::MidiExportDrag { area_idx }));
+                }
+            }
             Kind::Button { momentary: true } => {
                 let nui_local = |ptr: Option<Vec2>| -> [f64; 2] {
                     let inv = 1.0 / scale.max(1e-6);
@@ -767,7 +858,17 @@ pub fn read_with_pictures(
                         [w.rect.width * 0.5, w.rect.height * 0.5]
                     }
                 };
-                if w.name.starts_with("native_ui drag") {
+                if w.name.starts_with("native_ui wheel") {
+                    if let Some(wheel) = wheel_at(ui, &id) {
+                        let pos = nui_local(pointer.or(latest));
+                        edits.push(edit(Set::Drag {
+                            phase: DragPhase::Update,
+                            position: pos,
+                            start_position: pos,
+                            delta: [f64::from(wheel.x), f64::from(wheel.y)],
+                        }));
+                    }
+                } else if w.name.starts_with("native_ui drag") {
                     if r.pressed {
                         let pos = nui_local(pointer.or(latest));
                         g.nui_drag = Some(NuiDrag {
@@ -860,20 +961,67 @@ pub fn read_with_pictures(
                     r.clicked
                 };
                 if hit || r.key_activated {
-                    if let model::Binding::Rebuild { option, value } = &w.binding {
-                        edits.push(edit(Set::Rebuild {
-                            option: option.clone(),
-                            value: value.clone(),
-                        }));
-                    } else {
-                        edits.push(edit(Set::Value(if now != 0. { 0. } else { 1. })));
+                    match &w.binding {
+                        model::Binding::Rebuild { option, value } => {
+                            edits.push(edit(Set::Rebuild {
+                                option: option.clone(),
+                                value: value.clone(),
+                            }));
+                        }
+                        model::Binding::Note { key, velocity } => {
+                            let (u, v) = ui
+                                .local_pos(id.as_str())
+                                .zip(surface_frame(ui, &id).map(|(_, s)| s))
+                                .filter(|(_, s)| s.width > 0. && s.height > 0.)
+                                .map_or((0.5, 0.5), |(p, s)| {
+                                    (f64::from(p.x) / s.width, f64::from(p.y) / s.height)
+                                });
+                            edits.push(edit(Set::Note {
+                                key: *key,
+                                velocity: velocity.velocity(u, v),
+                                on: true,
+                            }));
+                            edits.push(edit(Set::Note {
+                                key: *key,
+                                velocity: 0,
+                                on: false,
+                            }));
+                        }
+                        _ => {
+                            edits.push(edit(Set::Value(if now != 0. { 0. } else { 1. })));
+                        }
                     }
                 }
             }
-            Kind::Menu { .. } if r.clicked || r.key_activated => {
-                g.menu = (g.menu != Some(n.0)).then_some(n.0);
-                g.menu_of = g.menu.map(|_| ident(tree, n, w));
-                g.branch.clear();
+            Kind::Menu { items } if r.clicked || r.key_activated => {
+                if w.menu_cycle {
+                    let shown: Vec<&model::MenuItem> = items.iter().filter(|i| i.visible).collect();
+                    if !shown.is_empty() {
+                        let cur = shown
+                            .iter()
+                            .position(|i| i.value == w.number().round() as i32);
+                        let next = cur.map_or(0, |idx| (idx + 1) % shown.len());
+                        if let Some(item) = shown.get(next) {
+                            if let model::Binding::Rebuild { option, .. } = &w.binding {
+                                let value = usize::try_from(item.value)
+                                    .ok()
+                                    .and_then(|i| w.rebuild_values.get(i))
+                                    .cloned()
+                                    .unwrap_or_else(|| item.text.clone());
+                                edits.push(edit(Set::Rebuild {
+                                    option: option.clone(),
+                                    value,
+                                }));
+                            } else {
+                                edits.push(edit(Set::Value(f64::from(item.value))));
+                            }
+                        }
+                    }
+                } else {
+                    g.menu = (g.menu != Some(n.0)).then_some(n.0);
+                    g.menu_of = g.menu.map(|_| ident(tree, n, w));
+                    g.branch.clear();
+                }
             }
             Kind::TextEdit if ui.double_click(id.as_str()) => {
                 let size = surface_frame(ui, &id).map(|(_, s)| s);
@@ -1007,9 +1155,9 @@ fn taken(paths: &[String], takes: [u16; 3]) -> Vec<(u8, String)> {
         .to_ascii_lowercase()
         .as_str()
     {
-        "wav" | "aif" | "aiff" | "ncw" => Some(0u8),
+        "wav" | "aif" | "aiff" | "ncw" | "flac" | "ogg" | "mp3" => Some(0u8),
         "mid" | "midi" => Some(1),
-        "nka" => Some(2),
+        "nka" | "uvip" | "m5p" | "uviws" | "dspreset" | "sfz" | "xml" | "json" => Some(2),
         _ => None,
     };
     let kinds: Vec<(u8, String)> = paths
@@ -1478,13 +1626,37 @@ fn entry(
 /// Shows `edits` in `tree` at once, before the host's next refresh.
 pub fn apply(tree: &mut Interface, edits: &[Edit]) {
     for e in edits {
+        if let Set::Note { on: true, .. } = &e.to
+            && let Some(target) = tree.widgets.get(e.widget.0)
+            && matches!(target.kind, Kind::Button { momentary: false })
+            && matches!(target.binding, model::Binding::Note { .. })
+        {
+            let page = target.page;
+            for (idx, other) in tree.widgets.iter_mut().enumerate() {
+                if other.page == page
+                    && matches!(other.kind, Kind::Button { momentary: false })
+                    && matches!(other.binding, model::Binding::Note { .. })
+                {
+                    let active = idx == e.widget.0;
+                    other.initial_value = if active { 1.0 } else { 0.0 };
+                    other.value = Some(model::Value::Integer(i32::from(active)));
+                }
+            }
+            continue;
+        }
         let Some(w) = tree.widgets.get_mut(e.widget.0) else {
             continue;
         };
         match (&e.to, &mut w.value) {
             (Set::Text(text), _) => w.text.clone_from(text),
-            (Set::Drop { .. } | Set::Drag { .. } | Set::DoubleTap { .. } | Set::Note { .. }, _) => {
-            }
+            (
+                Set::Drop { .. }
+                | Set::Drag { .. }
+                | Set::DoubleTap { .. }
+                | Set::Note { .. }
+                | Set::MidiExportDrag { .. },
+                _,
+            ) => {}
             (Set::Rebuild { value, .. }, _) => {
                 if let Some(idx) = w.rebuild_values.iter().position(|v| v == value) {
                     w.value = Some(model::Value::Integer(idx as i32));
@@ -1690,5 +1862,193 @@ mod tests {
         assert_eq!(wheel_value(&edit, edit_range, 64., -20., false), 65.);
         assert_eq!(wheel_value(&edit, edit_range, 64., -200., false), 65.);
         assert_eq!(wheel_value(&edit, edit_range, 64., 200., false), 63.);
+    }
+
+    #[test]
+    fn non_momentary_note_keyswitches_emit_note_pulse_and_radio_exclusivity() {
+        let mut tree = Interface::default();
+        tree.pages.push(kontra_ui_model::Page {
+            size: model::Size {
+                width: 240.,
+                height: 60.,
+            },
+            ..Default::default()
+        });
+        for (idx, (key, active)) in [(24u8, true), (26u8, false)].into_iter().enumerate() {
+            let mut btn = model::Widget::new(
+                format!("ample_ks_{idx}"),
+                PageRef(0),
+                model::Rect::new((idx as i32) * 100, 0, 90, 40),
+                Kind::Button { momentary: false },
+            );
+            btn.binding = model::Binding::Note {
+                key,
+                velocity: model::VelocityFrom::Fixed(100),
+            };
+            btn.initial_value = if active { 1.0 } else { 0.0 };
+            btn.value = Some(model::Value::Integer(i32::from(active)));
+            tree.widgets.push(btn);
+        }
+
+        let (mut ui, mut g) = (crate::ui(), Gesture::default());
+        let mut pictures = crate::Pictures::new(Box::new(|_| None));
+        let mut frame = |at: Vec2, down: bool, tree: &mut Interface| {
+            let was_down = ui.last_buttons().primary;
+            let pressed = (!was_down && down).then_some(Button::Primary);
+            let released = (was_down && !down).then_some(Button::Primary);
+            let buttons = if down {
+                Buttons::PRIMARY
+            } else {
+                Buttons::default()
+            };
+            let input = Input {
+                pointer: PointerInput {
+                    pos: Some(at),
+                    down: buttons,
+                    pressed,
+                    released,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            ui.begin_frame(input, Size::new(240., 60.), 1. / 60.);
+            g.latest = Some(at);
+            let (edits, _) = read(&mut ui, 0, tree, PageRef(0), 1., &mut g);
+            apply(tree, &edits);
+            let (page, _) =
+                crate::view::page(&mut ui, 0, tree, PageRef(0), &mut pictures, (1., &[]));
+            let _ = ui.end_frame(page);
+            edits
+        };
+
+        let click_at = Vec2::new(140., 20.);
+        frame(click_at, false, &mut tree);
+        frame(click_at, true, &mut tree);
+        let edits = frame(click_at, false, &mut tree);
+
+        assert_eq!(
+            edits.iter().map(|e| &e.to).collect::<Vec<_>>(),
+            vec![
+                &Set::Note {
+                    key: 26,
+                    velocity: 100,
+                    on: true,
+                },
+                &Set::Note {
+                    key: 26,
+                    velocity: 0,
+                    on: false,
+                },
+            ]
+        );
+        assert_eq!(tree.widgets[0].value, Some(model::Value::Integer(0)));
+        assert_eq!(tree.widgets[1].value, Some(model::Value::Integer(1)));
+    }
+
+    #[test]
+    fn menu_cycle_steps_to_next_visible_item_and_wraps_modulo_len() {
+        let mut tree = Interface::default();
+        tree.pages.push(kontra_ui_model::Page {
+            size: model::Size {
+                width: 120.,
+                height: 40.,
+            },
+            ..Default::default()
+        });
+        let mut btn = model::Widget::new(
+            "mode_cycle",
+            PageRef(0),
+            model::Rect::new(0, 0, 100, 32),
+            Kind::Menu {
+                items: vec![
+                    model::MenuItem {
+                        text: "A".into(),
+                        value: 1,
+                        visible: true,
+                    },
+                    model::MenuItem {
+                        text: "Hidden".into(),
+                        value: 2,
+                        visible: false,
+                    },
+                    model::MenuItem {
+                        text: "B".into(),
+                        value: 3,
+                        visible: true,
+                    },
+                ],
+            },
+        );
+        btn.menu_cycle = true;
+        btn.initial_value = 1.0;
+        btn.value = Some(model::Value::Integer(1));
+        tree.widgets.push(btn);
+
+        let (mut ui, mut g) = (crate::ui(), Gesture::default());
+        let mut pictures = crate::Pictures::new(Box::new(|_| None));
+        let pos = Vec2::new(50., 16.);
+
+        let mut click = |tree: &mut Interface| -> Vec<Edit> {
+            let mut step = |down: bool, tree: &mut Interface| {
+                let was_down = ui.last_buttons().primary;
+                let pressed = (!was_down && down).then_some(Button::Primary);
+                let released = (was_down && !down).then_some(Button::Primary);
+                let buttons = if down {
+                    Buttons::PRIMARY
+                } else {
+                    Buttons::default()
+                };
+                let input = Input {
+                    pointer: PointerInput {
+                        pos: Some(pos),
+                        down: buttons,
+                        pressed,
+                        released,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                ui.begin_frame(input, Size::new(120., 40.), 1. / 60.);
+                g.latest = Some(pos);
+                let (edits, _) = read(&mut ui, 0, tree, PageRef(0), 1., &mut g);
+                apply(tree, &edits);
+                let (page, _) =
+                    crate::view::page(&mut ui, 0, tree, PageRef(0), &mut pictures, (1., &[]));
+                let _ = ui.end_frame(page);
+                edits
+            };
+            step(false, tree);
+            step(true, tree);
+            let edits = step(false, tree);
+            assert_eq!(
+                g.menu, None,
+                "menu_cycle must step directly without opening popup"
+            );
+            edits
+        };
+
+        let first = click(&mut tree);
+        assert_eq!(
+            first[0].to,
+            Set::Value(3.0),
+            "skips hidden item 2 -> selects 3"
+        );
+        let second = click(&mut tree);
+        assert_eq!(second[0].to, Set::Value(1.0), "wraps around to item 1");
+    }
+
+    #[test]
+    fn dnd_taken_accepts_audio_midi_and_preset_files_when_takes_populated() {
+        let paths = vec![
+            "/lib/kick.flac".to_owned(),
+            "/lib/groove.mid".to_owned(),
+            "/lib/patch.uvip".to_owned(),
+        ];
+        assert!(taken(&paths, [0, 0, 0]).is_empty());
+        let accepted = taken(&paths, [2, 2, 2]);
+        assert_eq!(accepted.len(), 3);
+        assert_eq!(accepted[0].0, 0);
+        assert_eq!(accepted[1].0, 1);
+        assert_eq!(accepted[2].0, 2);
     }
 }

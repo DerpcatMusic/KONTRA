@@ -1,57 +1,31 @@
 //! Shared RT-safe primitives for tempo-synced slicing, gating, and granular
-//! time/pitch processors:
-//! - [`Smoother`]: per-sample one-pole parameter smoothing (no zipper noise).
-//! - [`BeatClock`]: tempo-synced or free-running phase accumulator `[0, 1)`.
-//! - [`CaptureRing`]: pre-allocated power-of-two stereo ring buffer with
-//!   panic-free fractional read interpolation and capture-anchor addressing.
-//! - [`CrossfadeReader`]: dual overlapping Hann-windowed fractional read heads
-//!   with constant unity sum (`hann(p) + hann(p + 0.5) == 1.0`) and optional
-//!   lightweight WSOLA local cross-correlation alignment on grain reset.
-
 use std::f32::consts::TAU;
-
-/// Default capture capacity in seconds (supports 2 bars down to ~60 BPM).
 pub const CAPTURE_MAX_S: f32 = 8.5;
-
 pub use kontra_dsp_core::flush_f32 as flush;
-
-/// Raised-cosine (Hann) window on `phase` in `0..=1`: `0.5 * (1 - cos(2*pi*p))`.
-/// Satisfies `hann(p) + hann((p + 0.5) % 1.0) == 1.0` identically.
 #[inline]
 #[must_use]
 pub fn hann(phase: f32) -> f32 {
     0.5 * (1.0 - (TAU * phase.clamp(0.0, 1.0)).cos())
 }
-
 pub use kontra_dsp_core::Smoother;
-
-/// Tempo-synced or free-running `[0.0, 1.0)` phase clock.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BeatClock {
     phase: f64,
 }
-
 impl BeatClock {
-    /// Creates a new clock at phase 0.
     #[must_use]
     pub const fn new() -> Self {
         Self { phase: 0.0 }
     }
-
-    /// Resets phase to 0.
     #[inline]
     pub fn reset(&mut self) {
         self.phase = 0.0;
     }
-
-    /// Current phase in `[0.0, 1.0)`.
     #[inline]
     #[must_use]
     pub fn phase(self) -> f64 {
         self.phase
     }
-
-    /// Advances by one sample at `cycles_per_sec` Hz. Returns `(phase_before, wrapped)`.
     #[inline]
     pub fn tick(&mut self, cycles_per_sec: f64, inv_rate: f64) -> (f64, bool) {
         let before = self.phase;
@@ -64,36 +38,26 @@ impl BeatClock {
             (before, false)
         }
     }
-
-    /// Advances by `frames` silent samples.
     #[inline]
     pub fn advance(&mut self, frames: usize, cycles_per_sec: f64, inv_rate: f64) {
         let step = (cycles_per_sec * inv_rate).max(0.0);
         self.phase = (self.phase + step * frames as f64).rem_euclid(1.0);
     }
 }
-
-/// Converts a beat count at `tempo_bpm` into frames, clamped to at least 1 frame.
 #[inline]
 #[must_use]
 pub fn beats_to_frames(beats: f32, tempo_bpm: f32, rate: f32) -> f64 {
-    let bpm = f64::from(tempo_bpm.clamp(20.0, 400.0));
-    let frames = f64::from(beats.max(1e-4)) * (60.0 / bpm) * f64::from(rate.max(1.0));
-    frames.max(1.0)
+    use kontra_dsp_core::finite_clamp as fc;
+    let bpm = f64::from(fc(tempo_bpm, 20.0, 400.0, 120.0));
+    (f64::from(fc(beats, 1e-4, 64.0, 1.0)) * (60.0 / bpm) * f64::from(rate.max(1.0))).max(1.0)
 }
-
-/// Pre-allocated power-of-two stereo ring buffer with absolute frame counter
-/// and panic-free fractional Catmull-Rom / linear interpolation.
 #[derive(Debug)]
 pub struct CaptureRing {
     buf: Box<[[f32; 2]]>,
     mask: usize,
-    /// Monotonic total frames pushed so far.
     total: u64,
 }
-
 impl CaptureRing {
-    /// Allocates a power-of-two ring buffer holding at least `min_frames`. Not real-time.
     #[must_use]
     pub fn new(min_frames: usize) -> Self {
         let len = min_frames.max(64).next_power_of_two();
@@ -103,29 +67,21 @@ impl CaptureRing {
             total: 0,
         }
     }
-
-    /// Allocates capacity for `seconds` at `rate` Hz. Not real-time.
     #[must_use]
     pub fn for_seconds(seconds: f32, rate: u32) -> Self {
         let frames = (seconds.max(0.1) * rate.max(1) as f32).ceil() as usize;
         Self::new(frames + 16)
     }
-
-    /// Ring capacity in frames.
     #[inline]
     #[must_use]
     pub fn capacity(&self) -> usize {
         self.buf.len()
     }
-
-    /// Monotonic frame count pushed so far (the newest frame is at `total - 1`).
     #[inline]
     #[must_use]
     pub fn total(&self) -> u64 {
         self.total
     }
-
-    /// Pushes one stereo frame into the ring. Real-time, zero allocations.
     #[inline]
     pub fn push(&mut self, frame: [f32; 2]) {
         let idx = (self.total as usize) & self.mask;
@@ -134,31 +90,40 @@ impl CaptureRing {
         }
         self.total = self.total.wrapping_add(1);
     }
-
-    /// Reads an integer frame at monotonic index `abs_pos` (wrapping cleanly).
+    #[inline]
+    pub fn advance_silence(&mut self, frames: usize) {
+        self.buf.fill([0.0; 2]);
+        self.total = self.total.wrapping_add(frames as u64);
+    }
     #[inline]
     #[must_use]
     pub fn read_int(&self, abs_pos: i64) -> [f32; 2] {
-        let idx = (abs_pos as usize) & self.mask;
-        self.buf.get(idx).copied().unwrap_or([0.0; 2])
+        let pos = abs_pos as u64;
+        if abs_pos < 0 || pos >= self.total || self.total - pos > self.buf.len() as u64 {
+            return [0.0; 2];
+        }
+        self.buf
+            .get((pos as usize) & self.mask)
+            .copied()
+            .unwrap_or([0.0; 2])
     }
-
-    /// Reads a stereo frame `delay_frames` behind the newest pushed frame using
-    /// linear interpolation.
     #[inline]
     #[must_use]
     pub fn read_back(&self, delay_frames: f64) -> [f32; 2] {
+        if !delay_frames.is_finite() || self.total == 0 {
+            return [0.0; 2];
+        }
         let max_d = self.buf.len().saturating_sub(2) as f64;
         let d = delay_frames.clamp(0.0, max_d);
         let newest = self.total.saturating_sub(1) as f64;
         self.read_abs(newest - d)
     }
-
-    /// Reads a stereo frame at fractional monotonic index `abs_pos` using
-    /// 4-point cubic (Hermite) interpolation for clean pitch-shifted audio.
     #[inline]
     #[must_use]
     pub fn read_abs(&self, abs_pos: f64) -> [f32; 2] {
+        if !abs_pos.is_finite() {
+            return [0.0; 2];
+        }
         let base = abs_pos.floor() as i64;
         let frac = (abs_pos - base as f64) as f32;
         let ym1 = self.read_int(base - 1);
@@ -170,17 +135,12 @@ impl CaptureRing {
             hermite(ym1[1], y0[1], y1[1], y2[1], frac),
         ]
     }
-
-    /// Lightweight WSOLA search around `nominal_pos` (in `[-radius, +radius]`)
-    /// to maximize correlation with the waveform around `ref_pos`.
-    /// Uses small decimated strides so cost is negligible and strictly bounded.
     #[must_use]
     pub fn best_wsola_offset(&self, ref_pos: i64, nominal_pos: i64, radius: i64) -> i64 {
         let r = radius.clamp(0, 128);
         if r < 4 {
             return 0;
         }
-        // 8-tap sparse correlation template over 32 frames.
         const TAPS: [i64; 8] = [0, 4, 8, 12, 16, 20, 24, 28];
         let mut ref_sig = [0.0f32; 8];
         let mut ref_energy = 0.0f32;
@@ -193,7 +153,6 @@ impl CaptureRing {
         if ref_energy < 1e-10 {
             return 0;
         }
-
         let mut best_off = 0i64;
         let mut best_score = f32::NEG_INFINITY;
         let step = (r / 16).max(2);
@@ -218,29 +177,19 @@ impl CaptureRing {
         best_off
     }
 }
-
 use kontra_dsp_core::hermite;
-
-/// Dual overlapping Hann-windowed grain reader (phases 0.5 apart so
-/// `hann(p0) + hann(p1) == 1.0`). Shared by Reverse Grain and Transpose Stretch.
 #[derive(Clone, Copy, Debug)]
 pub struct CrossfadeReader {
-    /// Window phase of head 0 in `[0.0, 1.0)`; head 1 is always `(phase + 0.5) % 1.0`.
     phase: f64,
-    /// Monotonic read positions for the two overlapping heads.
     pos: [f64; 2],
-    /// Whether each head has been initialized.
     initialized: [bool; 2],
 }
-
 impl Default for CrossfadeReader {
     fn default() -> Self {
         Self::new()
     }
 }
-
 impl CrossfadeReader {
-    /// Creates an uninitialized dual-head reader.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -249,20 +198,11 @@ impl CrossfadeReader {
             initialized: [false; 2],
         }
     }
-
-    /// Resets both heads so they re-anchor on the next sample.
     #[inline]
     pub fn reset(&mut self) {
         self.phase = 0.0;
         self.initialized = [false; 2];
     }
-
-    /// Reads one overlap-added stereo frame from `ring`.
-    /// - `grain_frames`: duration of one full Hann grain in frames (`>= 32`).
-    /// - `read_speed`: frames advanced per output sample (can be negative for reverse).
-    /// - `spawn_pos`: monotonic ring position where a newly resetting head starts.
-    /// - `wsola_radius`: if `> 0`, searches `±wsola_radius` around `spawn_pos` for
-    ///   best correlation with the continuing head's current position.
     #[inline]
     pub fn tick(
         &mut self,
@@ -278,8 +218,6 @@ impl CrossfadeReader {
         let wrap0 = next >= 1.0;
         let wrap1 = prev < 0.5 && next >= 0.5;
         self.phase = if wrap0 { next - next.floor() } else { next };
-
-        // Reset head 0 at phase 0.0 (where hann(0) == 0 -> click-free).
         if !self.initialized[0] || wrap0 {
             let off = if self.initialized[1] && wsola_radius > 0 {
                 ring.best_wsola_offset(
@@ -293,7 +231,6 @@ impl CrossfadeReader {
             self.pos[0] = spawn_pos + off as f64;
             self.initialized[0] = true;
         }
-        // Reset head 1 at phase 0.5 (where hann(0) for head 1 == 0 -> click-free).
         if !self.initialized[1] || wrap1 {
             let off = if self.initialized[0] && wsola_radius > 0 {
                 ring.best_wsola_offset(
@@ -307,18 +244,14 @@ impl CrossfadeReader {
             self.pos[1] = spawn_pos + off as f64;
             self.initialized[1] = true;
         }
-
         let p0 = self.phase as f32;
         let p1 = if p0 >= 0.5 { p0 - 0.5 } else { p0 + 0.5 };
         let w0 = hann(p0);
         let w1 = hann(p1);
-
         let s0 = ring.read_abs(self.pos[0]);
         let s1 = ring.read_abs(self.pos[1]);
-
         self.pos[0] += read_speed;
         self.pos[1] += read_speed;
-
         [w0 * s0[0] + w1 * s1[0], w0 * s0[1] + w1 * s1[1]]
     }
 }

@@ -2,12 +2,15 @@
 //! curve: two trapezoidal integrators `y1`, `y2` (outputs `v = S + y/2`)
 //! solved together by Newton each half sample.
 
-use kontra_dsp_core::flush;
+use kontra_dsp_core::{finite_clamp, finite_clamp_f64, flush};
 
 /// Branchless Estrin [9/8] Padé rational `tanh(x)` (`max_err < 1e-5` / `-100 dB`,
 /// strictly monotonic on `[-6.2, 6.2]`, zero `libm` calls).
 #[inline(always)]
 pub(crate) fn fast_tanh_f64(x: f64) -> f64 {
+    if x.is_nan() {
+        return 0.0;
+    }
     let xc = x.clamp(-6.2, 6.2);
     let x2 = xc * xc;
     let x4 = x2 * x2;
@@ -34,19 +37,33 @@ impl SallenKey {
     /// A filter mixing low (`morph` 1) to high (0), its feedback curve `[a, b]`.
     #[must_use]
     pub fn new(morph: f32, curve: [f32; 2]) -> Self {
-        Self {
-            morph: f64::from(morph.clamp(0.0, 1.0)),
-            curve: curve.map(f64::from),
+        let mut f = Self {
+            morph: 1.0,
+            curve: [2.0, 1.7],
             t: 0.0,
             k: 0.0,
             state: [[0.0; 6]; 2],
-        }
+        };
+        f.set_params(morph, curve);
+        f
     }
 
     /// Moves the cutoff to `hz` at `rate` and the resonance to `q` (0..=1).
     pub fn tune(&mut self, hz: f64, rate: f64, q: f64) {
-        self.t = std::f64::consts::PI * hz.min(rate / 2.0) / rate.max(1.0);
-        self.k = DIVIDER * q.clamp(0.0, 1.0);
+        let fs = rate.max(1.0);
+        let hi = (0.48 * fs).max(1.0);
+        let fc = finite_clamp_f64(hz, 1.0_f64.min(hi), hi, 1000.0_f64.min(hi));
+        self.t = std::f64::consts::PI * fc / fs;
+        self.k = DIVIDER * finite_clamp_f64(q, 0.0, 1.0, 0.0);
+    }
+
+    /// Updates `morph` and feedback `curve` in place without clearing integrator state.
+    pub fn set_params(&mut self, morph: f32, curve: [f32; 2]) {
+        self.morph = f64::from(finite_clamp(morph, 0.0, 1.0, 1.0));
+        self.curve = [
+            f64::from(finite_clamp(curve[0], 0.01, 10.0, 2.0)),
+            f64::from(finite_clamp(curve[1], 0.01, 10.0, 1.7)),
+        ];
     }
 
     /// Filters `io` in place, driving the circuit with `gain` (made up after).

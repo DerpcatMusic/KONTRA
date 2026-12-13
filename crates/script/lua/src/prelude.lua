@@ -824,6 +824,8 @@ widget = function(kind, name, value, ...)
 	local w = setmetatable({
 		kind = kind,
 		name = name,
+		interceptsMouseClicks = true,
+		persistent = true,
 		__alpha = 1,
 		__enabled = true,
 		__visible = true,
@@ -896,8 +898,17 @@ widget = function(kind, name, value, ...)
 	if type(fields.size) == "table" then
 		place(w, "size", fields.size)
 	end
-	if kind == "Table" then
+	if kind == "Table" or kind == "StepModulation" then
+		if kind == "StepModulation" and tonumber(fields[2]) == nil then
+			fields[2] = tonumber(fields.numSteps) or tonumber(fields.steps) or 16
+		end
 		return table_widget(w, name, fields)
+	end
+	if kind == "XY" then
+		if name ~= nil then
+			table.insert(__controls, w)
+		end
+		return w
 	end
 	-- A script's setValue runs `changed` only when the value changes, as
 	-- JUCE's controls under UVI do: W Strings Harmonic's linked arpeggiator
@@ -1534,13 +1545,37 @@ function Element.getParameterConnections(self, name)
 end
 
 -- Async task handle classes: every async operation returns a task table whose
--- `:cancel()` marks it cancelled so deferred callbacks skip cleanly.
+-- `:cancel()` marks it cancelled, notifies the host runtime channel if it owns
+-- an in-flight swap ID, and suppresses any deferred completion callback.
+local pending_swaps = {}
+local pending_swap_count = 0
+
+local function cancel_task(self)
+	if type(self) ~= "table" then
+		return
+	end
+	self.cancelled = true
+	local swap_id = self.__swap_id
+	if swap_id then
+		self.__swap_id = nil
+		local entry = pending_swaps[swap_id]
+		if entry then
+			pending_swaps[swap_id] = nil
+			pending_swap_count = math.max(0, pending_swap_count - 1)
+			if type(entry.target) == "userdata" then
+				local f = fields_of(entry.target)
+				f.loadingStatus = math.max(0, (f.loadingStatus or 1) - 1)
+			end
+		end
+		if __runtime_cancel_task then
+			__runtime_cancel_task(swap_id)
+		end
+	end
+end
+
 local function task_class()
 	local cls = {}
 	cls.__index = cls
-	function cls:cancel()
-		self.cancelled = true
-	end
 	return cls
 end
 
@@ -1550,6 +1585,25 @@ AsyncDataLoadTask = task_class()
 AsyncDataSaveTask = task_class()
 AsyncListFilesTask = task_class()
 AsyncMidiFileLoadTask = task_class()
+
+function AsyncTask:cancel()
+	cancel_task(self)
+end
+function AsyncBrowseForFileTask:cancel()
+	cancel_task(self)
+end
+function AsyncDataLoadTask:cancel()
+	cancel_task(self)
+end
+function AsyncDataSaveTask:cancel()
+	cancel_task(self)
+end
+function AsyncListFilesTask:cancel()
+	cancel_task(self)
+end
+function AsyncMidiFileLoadTask:cancel()
+	cancel_task(self)
+end
 
 local function make_task(cls, fields)
 	local t = fields or {}
@@ -1650,21 +1704,39 @@ end
 
 function Element.getSliceInfo(self)
 	local fields = fields_of(self)
+	local p = fields.params or EMPTY
+	local base_key = math.floor(tonumber(p.BaseNote) or 60)
+	local tempo = tonumber(p.Tempo) or getTempo()
 	if fields.slices and #fields.slices > 0 then
 		local out = {}
 		for i, s in ipairs(fields.slices) do
-			out[i] = { index = i, start = s.start, length = s.length }
+			local st = s.start or 0
+			local len = s.length or 0
+			out[i] = {
+				index = i,
+				start = st,
+				endPos = st + len,
+				length = len,
+				key = base_key + i - 1,
+				tempo = tempo,
+			}
 		end
 		return out
 	end
-	local p = fields.params or EMPTY
 	local count = math.max(0, math.floor(tonumber(p.NumSlices) or 0))
 	local frames = math.max(0, math.floor(tonumber(fields.sampleFrames or p.SampleLength) or 0))
 	local slices = {}
 	for i = 1, count do
 		local start = count > 0 and math.floor((i - 1) * frames / count) or 0
 		local stop = count > 0 and math.floor(i * frames / count) or 0
-		slices[i] = { index = i, start = start, length = math.max(0, stop - start) }
+		slices[i] = {
+			index = i,
+			start = start,
+			endPos = stop,
+			length = math.max(0, stop - start),
+			key = base_key + i - 1,
+			tempo = tempo,
+		}
 	end
 	return slices
 end
@@ -1687,8 +1759,6 @@ end
 
 -- Pending async runtime swaps (loadSample / loadMapping / setPlaybackOptions),
 -- pumped by one shared coroutine so burst reloads never exhaust task slots.
-local pending_swaps = {}
-local pending_swap_count = 0
 local swap_pumper_active = false
 local poll_slices = {}
 
@@ -1727,6 +1797,7 @@ local function finish_swap(id, ok, frames, rate, num_zones, num_slices)
 		end
 	end
 	local task = entry.task
+	task.__swap_id = nil
 	task.success = ok == true
 	if not task.cancelled and type(entry.done) == "function" then
 		entry.done(task)
@@ -1752,7 +1823,7 @@ local function pump_swaps()
 end
 
 local function register_swap(id, target, kind, done)
-	local task = make_task(AsyncTask, { success = false })
+	local task = make_task(AsyncTask, { success = false, __swap_id = id })
 	pending_swaps[id] = { task = task, done = done, target = target, kind = kind }
 	pending_swap_count = pending_swap_count + 1
 	if not swap_pumper_active then
@@ -2304,9 +2375,17 @@ function findLayer(name)
 	return nil
 end
 
--- Engine groups a `layer` (index or layer) plays.
+-- Engine groups a `layer` (index, string name, or layer userdata) plays.
 local function layer_groups(layer)
-	local l = type(layer) == "userdata" and layer or Program.layers[layer]
+	local l
+	if type(layer) == "userdata" then
+		l = layer
+	elseif type(layer) == "string" then
+		local idx = findLayer(layer)
+		l = idx and Program.layers[idx] or nil
+	elseif type(layer) == "number" then
+		l = Program.layers[math.floor(layer)]
+	end
 	local groups = {}
 	for _, kg in ipairs(l and l.keygroups or {}) do
 		if kg.group then
@@ -2486,6 +2565,8 @@ local function resolve_slice_offset_us(layer, oscIndex, slice)
 end
 
 local voice_layer = {}
+local inactive_layers = {}
+local has_inactive_layers = false
 local function resolve_layer_index(layer)
 	if layer == nil or layer == -1 or layer == 0 then
 		return nil
@@ -2508,6 +2589,42 @@ local function resolve_layer_index(layer)
 		return findLayer(layer)
 	end
 	return nil
+end
+
+local function refresh_inactive_flag()
+	has_inactive_layers = next(inactive_layers) ~= nil
+end
+
+function addLayerToActiveIds(layerOrId)
+	local li = resolve_layer_index(layerOrId)
+	if li ~= nil then
+		inactive_layers[li] = nil
+		refresh_inactive_flag()
+	end
+end
+
+-- Removes a layer from a running voice's active groups (2-arg UVI 4.0.9 form
+-- `removeLayerFromActiveIds(voiceId, layer)`) or excludes a layer from the
+-- active layer set used by `playNote` (1-arg form `removeLayerFromActiveIds(layerOrId)`).
+function removeLayerFromActiveIds(voiceId, layer)
+	if layer ~= nil then
+		local vid = tonumber(voiceId)
+		if vid and vid > 0 then
+			for _, g in ipairs(layer_groups(layer)) do
+				host_call("SetEventParArr", vid, ALLOW_GROUP, 0, g)
+			end
+			local li = resolve_layer_index(layer)
+			if li ~= nil and voice_layer[vid] == li then
+				voice_layer[vid] = nil
+			end
+		end
+		return
+	end
+	local li = resolve_layer_index(voiceId)
+	if li ~= nil then
+		inactive_layers[li] = true
+		refresh_inactive_flag()
+	end
 end
 
 function playNote(note, velocity, duration, layer, channel, input, vol, pan, tune, slice, oscIndex)
@@ -2541,9 +2658,18 @@ function playNote(note, velocity, duration, layer, channel, input, vol, pan, tun
 		host_call("SetEventPar", id, ZONE_SLOT, oscIndex)
 	end
 	if layer ~= nil and layer ~= -1 and layer ~= 0 then
+		local li = resolve_layer_index(layer)
 		host_call("SetEventParArr", id, ALLOW_GROUP, 0, ALL_GROUPS)
-		for _, g in ipairs(layer_groups(layer)) do
-			host_call("SetEventParArr", id, ALLOW_GROUP, 1, g)
+		if not (li ~= nil and inactive_layers[li]) then
+			for _, g in ipairs(layer_groups(layer)) do
+				host_call("SetEventParArr", id, ALLOW_GROUP, 1, g)
+			end
+		end
+	elseif has_inactive_layers then
+		for li in pairs(inactive_layers) do
+			for _, g in ipairs(layer_groups(li)) do
+				host_call("SetEventParArr", id, ALLOW_GROUP, 0, g)
+			end
 		end
 	end
 	if vol and vol ~= 1 then
@@ -2928,8 +3054,11 @@ __entries = {
 	end,
 	[2] = function()
 		local e = event(Event.NoteOff)
-		host_call("IgnoreEvent", e.id)
+		local handler = onRelease or onEvent
 		local waiters = waiting_release[e.id]
+		if handler or waiters then
+			host_call("IgnoreEvent", e.id)
+		end
 		if waiters then
 			waiting_release[e.id] = nil
 			for _, cb in ipairs(waiters) do
@@ -2937,7 +3066,9 @@ __entries = {
 			end
 		end
 		voice_layer[e.id] = nil
-		local handler = onRelease or onEvent
+		if type(onNoteDepressed) == "function" then
+			onNoteDepressed(e, e.id)
+		end
 		if handler then
 			handler(e)
 		end
@@ -2951,8 +3082,12 @@ __entries = {
 			__widget_mods = nil
 			return
 		end
-		if w.kind == "Label" and rawget(w, "editable") == true and type(__widget_text) == "string" then
+		if ((w.kind == "Label" and rawget(w, "editable") == true) or w.kind == "FileSelector" or w.kind == "TextEditor") and type(__widget_text) == "string" then
 			rawset(w, "text", __widget_text)
+			if w.kind == "FileSelector" then
+				rawset(w, "__text", __widget_text)
+				rawset(w, "selectedFile", __widget_text)
+			end
 			__widget_text = nil
 			if type(rawget(w, "changed")) == "function" then
 				w:changed()
@@ -2964,14 +3099,14 @@ __entries = {
 			__widget_mods = nil
 			return
 		end
-		if w.kind == "Table" then
-			-- A table moves one cell; a move that names none changes nothing.
+		if w.kind == "Table" or w.kind == "StepModulation" or w.kind == "XY" then
+			-- A table, step modulator, or XY pad moves one cell/axis; a move that names none changes nothing.
 			local index = __widget_cell
 			if index == nil then
 				__widget_mods = nil
 				return
 			end
-			if w.integer then v = math.floor(v + 0.5) end
+			if w.kind ~= "XY" and w.integer then v = math.floor(v + 0.5) end
 			-- `w:setValue(index, v)` already invokes `run_changed(w, index)` once.
 			w:setValue(index, v)
 			__widget_mods = nil
@@ -3011,6 +3146,15 @@ __entries = {
 			local prog = host_call("Cc", 130) or 0
 			hear(onProgramChange or onEvent, { type = Event.ProgramChange, program = prog, value = prog, channel = 1, input = 1 })
 		else
+			if (cc == 6 or cc == 38) and not __midi_flags.data_entry_as_cc then
+				return
+			end
+			if (cc == 98 or cc == 99) and not __midi_flags.nrpn_as_cc then
+				return
+			end
+			if (cc == 100 or cc == 101) and not __midi_flags.rpn_as_cc then
+				return
+			end
 			hear(onController or onEvent, { type = Event.ControlChange, controller = cc, value = host_call("Cc", cc), channel = 1, input = 1 })
 		end
 	end,
@@ -3029,6 +3173,12 @@ __entries = {
 				channel = ch,
 				input = inp,
 			})
+		end
+	end,
+	-- Rack installed this program into a slot (entry 8): invokes `onLoadIntoSlot(slotIndex)`.
+	[8] = function()
+		if type(onLoadIntoSlot) == "function" then
+			onLoadIntoSlot(__load_into_slot or 1)
 		end
 	end,
 }
@@ -3223,6 +3373,10 @@ Oscillator = {
 		NoteTracking = "NoteTracking", Bypass = "Bypass", BaseNote = "BaseNote",
 	},
 }
+function Oscillator:getSliceInfo()
+	return Element.getSliceInfo(self)
+end
+
 SampleBasedOscillator = {
 	Parameters = {
 		SamplePath = "SamplePath", BaseNote = "BaseNote", CoarseTune = "CoarseTune", FineTune = "FineTune",
@@ -3230,17 +3384,46 @@ SampleBasedOscillator = {
 		LoopStart = "LoopStart", LoopEnd = "LoopEnd",
 	},
 }
+function SampleBasedOscillator:getSliceInfo()
+	return Element.getSliceInfo(self)
+end
+
 SampleMappingOscillator = {
 	Parameters = {
 		SamplePath = "SamplePath", Gain = "Gain", Pitch = "Pitch", Bypass = "Bypass", SampleStart = "SampleStart",
 	},
 }
+function SampleMappingOscillator:getSliceInfo()
+	return Element.getSliceInfo(self)
+end
+function SampleMappingOscillator:getLoadingStatus()
+	return Element.getLoadingStatus(self)
+end
+function SampleMappingOscillator:getNumZones()
+	return Element.getNumZones(self)
+end
+function SampleMappingOscillator:loadMapping(path, done)
+	return Element.loadMapping(self, path, done)
+end
+function SampleMappingOscillator:purgeZones(zones)
+	return Element.purgeZones(self, zones)
+end
+function SampleMappingOscillator:unpurgeZones(zones)
+	return Element.unpurgeZones(self, zones)
+end
+function SampleMappingOscillator:waitForLoading()
+	return Element.waitForLoading(self)
+end
+
 SamplePlayer = {
 	Parameters = {
 		SamplePath = "SamplePath", BaseNote = "BaseNote", CoarseTune = "CoarseTune", FineTune = "FineTune",
 		Gain = "Gain", Reverse = "Reverse", NoteTracking = "NoteTracking", Bypass = "Bypass", SampleStart = "SampleStart",
 	},
 }
+function SamplePlayer:getSliceInfo()
+	return Element.getSliceInfo(self)
+end
 SampledReverb = {
 	loadImpulse = loadImpulse,
 }
@@ -3782,11 +3965,44 @@ function loadState(path, done)
 	return task
 end
 
--- UVI's own: `setVoiceParameter(SampleStartMillisecond, id, ms)` (its
--- embedded api, "offset in milliseconds in the sample"). It acts on a note
--- before its voices start, as `playNote` returns in the same callback.
+-- UVI voice parameter constants and `setVoiceParameter(paramId, voiceId, value, relative, immediate)`.
+SampleStartMillisecond = "SampleStartMillisecond"
+VoiceParameter = {
+	SampleStartMillisecond = "SampleStartMillisecond",
+	Volume = "Volume",
+	VolumedB = "VolumedB",
+	Tune = "Tune",
+	Detune = "Detune",
+	Pan = "Pan",
+	FadeIn = "FadeIn",
+	FadeOut = "FadeOut",
+}
+
 function setSampleOffset(id, ms)
 	host_call("SetEventPar", id, START_OFFSET, math.floor(math.max(0, ms or 0) * 1000))
+end
+
+function setVoiceParameter(paramId, voiceId, value, relative, immediate)
+	if voiceId == nil then
+		return
+	end
+	local key = type(paramId) == "string" and string.lower(paramId) or paramId
+	local val = tonumber(value) or 0
+	if key == "samplestartmillisecond" or key == "sampleoffset" or key == "samplestart" or key == 0 then
+		setSampleOffset(voiceId, val)
+	elseif key == "volume" or key == "gain" or key == 1 then
+		changeVolume(voiceId, val, relative, immediate)
+	elseif key == "volumedb" or key == "gaindb" or key == 2 then
+		changeVolumedB(voiceId, val, relative, immediate)
+	elseif key == "tune" or key == "detune" or key == "pitch" or key == 3 then
+		changeTune(voiceId, val, relative, immediate)
+	elseif key == "pan" or key == 4 then
+		changePan(voiceId, val, relative, immediate)
+	elseif key == "fadein" or key == 5 then
+		fadein(voiceId, val)
+	elseif key == "fadeout" or key == 6 then
+		fadeout(voiceId, val)
+	end
 end
 
 -- UVI's keyboard colours (`setKeyColour`): the key's ARGB goes to the host

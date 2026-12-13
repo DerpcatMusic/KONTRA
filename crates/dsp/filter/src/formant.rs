@@ -3,7 +3,7 @@
 //! `size` and `sharp`. Each band is `g(1 − z⁻²)/((1 + g) − 2cos(ω)z⁻¹ + (1 − g)z⁻²)`
 //! with `g = sin(ω)(1 − r)`.
 
-use kontra_dsp_core::flush;
+use kontra_dsp_core::{finite_clamp, flush};
 
 #[rustfmt::skip]
 const HZ: [[f32; 3]; 10] = [
@@ -88,7 +88,7 @@ impl Band {
 }
 
 fn targets(v: Vowels, rate: u32) -> Bands {
-    let [talk, sharp, size] = [v.talk, v.sharp, v.size].map(|x| x.clamp(0.0, 1.0));
+    let [talk, sharp, size] = [v.talk, v.sharp, v.size].map(|x| finite_clamp(x, 0.0, 1.0, 0.5));
     let at = (match v.set {
         VowelSet::First => 0.0,
         VowelSet::Second => 5.0,
@@ -109,8 +109,8 @@ fn targets(v: Vowels, rate: u32) -> Bands {
     let level = (1.0 + sharpness * sharpness) * 5.0;
     let scale = std::f32::consts::TAU / rate.max(1) as f32 * (size + size.max(0.5));
     [0, 1, 2].map(|band| {
-        let w = f64::from(read(&HZ, band) * scale).min(0.99 * std::f64::consts::PI);
-        let r = f64::from(read(&RADII, band) * radius);
+        let w = f64::from(read(&HZ, band) * scale).clamp(0.0, 0.99 * std::f64::consts::PI);
+        let r = f64::from(read(&RADII, band) * radius).clamp(0.0, 0.9995);
         [w, r, f64::from(read(&LEVELS, band) * level)]
     })
 }
@@ -197,7 +197,8 @@ impl Formant {
         let [[mut z1_1l, mut z1_2l], [mut z1_1r, mut z1_2r]] = b1.z;
         let [[mut z2_1l, mut z2_2l], [mut z2_1r, mut z2_2r]] = b2.z;
         for frame in io {
-            let (xl, xr) = (f64::from(frame[0]), f64::from(frame[1]));
+            let xl = f64::from(kontra_dsp_core::flush_f32(frame[0]));
+            let xr = f64::from(kontra_dsp_core::flush_f32(frame[1]));
 
             let b0xl = c0_b0.algebraic_mul(xl);
             let b0xr = c0_b0.algebraic_mul(xr);

@@ -105,9 +105,41 @@ pub fn validate(instrument: &Instrument) -> Vec<Diagnostic> {
                 );
             }
             Some(Generator::Wavetable(_)) | None => {}
+            Some(
+                g_spec @ (Generator::Additive { .. }
+                | Generator::UnisonSaw { .. }
+                | Generator::Wavefolder { .. }
+                | Generator::PhaseDistortion { .. }
+                | Generator::Fm3Op { .. }
+                | Generator::FormantPulse { .. }
+                | Generator::PluckedString { .. }
+                | Generator::BowedModal { .. }
+                | Generator::HarmonicResonator { .. }
+                | Generator::AdaptiveStretch { .. }
+                | Generator::SpectralScrub { .. }
+                | Generator::DualTexture { .. }),
+            ) => {
+                if let Some(sample) = g_spec.sample_index() {
+                    check!(
+                        out,
+                        sample >= sample_count,
+                        "ir.generator.sample_out_of_bounds",
+                        "group {gi} synth generator references sample {sample} (samples: {sample_count})"
+                    );
+                }
+                check!(
+                    out,
+                    !g_spec.all_params_finite(),
+                    "ir.generator.non_finite_param",
+                    "group {gi} synth generator has non-finite parameter"
+                );
+            }
         }
 
-        let is_oscillator = matches!(g.generator, Some(Generator::Oscillator { .. }));
+        let is_oscillator = g
+            .generator
+            .as_ref()
+            .is_some_and(Generator::is_synth_without_sample);
         for (zi, z) in g.zones.iter().enumerate() {
             check!(
                 out,
@@ -484,6 +516,7 @@ mod tests {
             end: 1000,
             start_mod: 0,
             loops: Vec::new(),
+            one_shot: false,
             reverse: false,
             mix: Vec::new(),
             slot: 0,

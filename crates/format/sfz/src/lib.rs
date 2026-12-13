@@ -65,9 +65,40 @@ fn load_with_error<E>(
     Ok(instrument)
 }
 
+/// A `<control>` CC declaration (`label_ccN` / `set_ccN` / `set_hdccN`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ControlSpec {
+    pub cc: u8,
+    pub label: String,
+    /// Initial MIDI CC value in `0.0..=127.0`.
+    pub initial: f64,
+}
+
 /// Reads SFZ `text`; sample paths resolve from `base_dir`.
 pub fn parse(text: &str, base_dir: &Path) -> ir::Instrument {
     translate::instrument(&parse::document(text, base_dir), base_dir)
+}
+
+/// Extracts `<control>` CC controls (`label_ccN`, `set_ccN`, `set_hdccN`) from SFZ `text`.
+#[must_use]
+pub fn parse_controls(text: &str, base_dir: &Path) -> Vec<ControlSpec> {
+    translate::controls(&parse::document(text, base_dir))
+}
+
+/// Reads an SFZ file from disk and extracts its `<control>` CC controls.
+///
+/// # Errors
+/// Returns [`Error`] if the file cannot be read.
+pub fn load_controls(path: &Path) -> Result<Vec<ControlSpec>, Error> {
+    let text = parse::read(path).map_err(|err| Error::new(path, "read", err))?;
+    let base = path.parent().unwrap_or(Path::new("."));
+    Ok(parse_controls(&text, base))
+}
+
+/// Returns `true` if `path` has the `.sfz` extension.
+#[must_use]
+pub fn is_sfz(path: &Path) -> bool {
+    is_sfz_extension(path)
 }
 
 fn is_sfz_extension(path: &Path) -> bool {
@@ -226,5 +257,41 @@ mod format_tests {
         assert!(matches!(missing_err, FormatError::NotFound { .. }));
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn parses_sfz_control_labels_and_initial_values_without_unmapped_notes() {
+        let text = "\
+<control>
+label_cc1=Dynamics
+set_cc1=90
+label_cc74=Brightness
+set_hdcc74=0.5
+set_cc11=100
+<region> sample=a.wav key=60
+";
+        let controls = parse_controls(text, Path::new("."));
+        assert_eq!(controls.len(), 3);
+        assert_eq!(controls[0].cc, 1);
+        assert_eq!(controls[0].label, "Dynamics");
+        assert!((controls[0].initial - 90.0).abs() < 1e-6);
+        assert_eq!(controls[1].cc, 11);
+        assert_eq!(controls[1].label, "CC 11");
+        assert!((controls[1].initial - 100.0).abs() < 1e-6);
+        assert_eq!(controls[2].cc, 74);
+        assert_eq!(controls[2].label, "Brightness");
+        assert!((controls[2].initial - 63.5).abs() < 1e-6);
+
+        let inst = parse(text, Path::new("."));
+        assert!(
+            !inst
+                .diagnostics
+                .iter()
+                .any(|d| d.feature.contains("label_cc")
+                    || d.feature.contains("set_cc")
+                    || d.feature.contains("set_hdcc")),
+            "control CC opcodes must not produce unmapped diagnostics: {:?}",
+            inst.diagnostics
+        );
     }
 }

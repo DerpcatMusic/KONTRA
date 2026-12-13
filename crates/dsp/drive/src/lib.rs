@@ -18,7 +18,7 @@ mod stage;
 mod superfast100;
 
 pub use amp_stack::{AmpStack, AmpStackSettings, AmpVoicing, GEQ_BANDS_HZ};
-pub use cabinet::{Cabinet, CabinetSettings};
+pub use cabinet::{CABINET_FIR_TAPS, Cabinet, CabinetSettings};
 pub use chainsaw::{Chainsaw, ChainsawSettings};
 pub use clipper::{Circuit, Clipper};
 pub use color_sat::{ColorSat, ColorSatSettings};

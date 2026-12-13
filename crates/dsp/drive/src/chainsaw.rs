@@ -105,13 +105,14 @@ impl Chainsaw {
 
     /// Updates all settings without clearing filter state.
     pub fn set(&mut self, s: ChainsawSettings) {
+        use kontra_dsp_core::finite_clamp;
         if self.s == s {
             return;
         }
         self.s = s;
-        self.drive_target = calc_drive(s.drive);
-        self.level_target = s.level.clamp(0.0, 2.0);
-        self.mix_target = s.mix.clamp(0.0, 1.0);
+        self.drive_target = calc_drive(finite_clamp(s.drive, 0.0, 1.0, 0.75));
+        self.level_target = finite_clamp(s.level, 0.0, 2.0, 1.0);
+        self.mix_target = finite_clamp(s.mix, 0.0, 1.0, 1.0);
         self.retune_eq();
     }
 
@@ -134,8 +135,8 @@ impl Chainsaw {
     }
 
     fn retune_eq(&mut self) {
-        let low_db = self.s.low.clamp(-1.0, 1.0) * 16.0;
-        let high = self.s.high.clamp(-1.0, 1.0);
+        let low_db = kontra_dsp_core::finite_clamp(self.s.low, -1.0, 1.0, 0.0) * 16.0;
+        let high = kontra_dsp_core::finite_clamp(self.s.high, -1.0, 1.0, 0.0);
         self.eq_low.retune(&peak(88.0, 1.1, low_db, self.rate));
         self.eq_mid1
             .retune(&peak(1150.0, 2.0, high * 15.0, self.rate));

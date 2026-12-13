@@ -18,55 +18,6 @@ use kontra_ir as ir;
 /// speed, stereo, age, saturation, gate, mix.
 pub(crate) const INIT: [f32; 9] = [0.5, 0.3, 0.0, 0.5, 0.5, 0.3, 0.0, 0.0, 1.0];
 
-/// Precomputed symmetric odd soft-saturation curves over `-1..=1` (33 points)
-/// at five drive strengths (`0.2, 0.4, 0.6, 0.8, 1.0`), allocation-free on the
-/// audio thread.
-const fn tanh_approx(x: f32) -> f32 {
-    // Accurate Padé / rational soft-clip for const table generation.
-    let a = if x < 0.0 { -x } else { x };
-    x / (1.0 + a + 0.28 * x * x)
-}
-
-#[allow(clippy::indexing_slicing)]
-const fn sat_curve(drive: f32) -> [f32; 33] {
-    let mut out = [0.0f32; 33];
-    let norm = tanh_approx(drive);
-    let mut i = 0;
-    while i < 33 {
-        let x = -1.0 + (i as f32) / 16.0;
-        out[i] = if norm > 1e-6 {
-            tanh_approx(drive * x) / norm
-        } else {
-            x
-        };
-        i += 1;
-    }
-    out
-}
-
-static SAT_TABLES: [[f32; 33]; 5] = [
-    sat_curve(1.0),
-    sat_curve(2.2),
-    sat_curve(4.0),
-    sat_curve(6.5),
-    sat_curve(10.0),
-];
-
-fn saturation_shape(sat: f32) -> &'static [f32] {
-    let s = sat.clamp(0.0, 1.0);
-    if s < 0.05 {
-        return &[];
-    }
-    let [t0, t1, t2, t3, t4] = &SAT_TABLES;
-    match (s * 5.0 - 0.5).floor() as usize {
-        0 => t0,
-        1 => t1,
-        2 => t2,
-        3 => t3,
-        _ => t4,
-    }
-}
-
 /// The delay at knob positions `p` (see [`INIT`]).
 pub(crate) fn wow_flutter(p: [f32; 9]) -> ir::Delay {
     let [
@@ -107,7 +58,7 @@ pub(crate) fn wow_flutter(p: [f32; 9]) -> ir::Delay {
     } else {
         [0.0; 2]
     };
-    ir::Delay {
+    let mut d = ir::Delay {
         direct: 0.0,
         time: ir::DelayTime::Ms(5.0),
         depth_ms,
@@ -120,13 +71,24 @@ pub(crate) fn wow_flutter(p: [f32; 9]) -> ir::Delay {
         steep_low_cut: false,
         body: std::borrow::Cow::Borrowed(&[]),
         triangle_s: None,
-        shape: std::borrow::Cow::Borrowed(saturation_shape(saturation)),
+        shape: std::borrow::Cow::Borrowed(&[]),
         noise,
         high_shelf: None,
         spread_ms: 0.0,
         rate: ir::Rate::Hz(hz),
         phase: 0.25 * stereo,
-    }
+    };
+    d.set_wow_flutter_ext(ir::WowFlutterExt {
+        wow,
+        flutter,
+        scrape,
+        speed,
+        stereo,
+        age,
+        saturation,
+        gate: gate >= 0.5,
+    });
+    d
 }
 
 /// Decode a saved `BParFXWowFlutter` (`0x6a`, v0x10, 33 bytes) into [`INIT`]'s
@@ -286,21 +248,20 @@ mod tests {
     fn kt24_scrape_saturation_gate_and_mix_are_live() {
         let mut p = INIT;
         let base = wow_flutter(p);
-        assert!(base.shape.is_empty());
+        assert_eq!(base.wow_flutter_ext().expect("ext").saturation, 0.0);
 
         p[6] = 0.8; // saturation
         let sat = wow_flutter(p);
-        assert!(!sat.shape.is_empty());
+        assert!((sat.wow_flutter_ext().expect("ext").saturation - 0.8).abs() < 1e-6);
 
         p[2] = 0.7; // scrape
         let scraped = wow_flutter(p);
-        assert!(scraped.second_head);
-        assert!(scraped.noise[0] > base.noise[0]);
-        assert_eq!(scraped.noise[1], 0.0);
+        assert!((scraped.wow_flutter_ext().expect("ext").scrape - 0.7).abs() < 1e-6);
+        assert!(!scraped.wow_flutter_ext().expect("ext").gate);
 
         p[7] = 1.0; // gate on
         let gated = wow_flutter(p);
-        assert_eq!(gated.noise[1], 1.0);
+        assert!(gated.wow_flutter_ext().expect("ext").gate);
 
         // Live mix updates output/dry via EffectModel::build_effect.
         let m = model();

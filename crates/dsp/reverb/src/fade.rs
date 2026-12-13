@@ -49,6 +49,15 @@ impl Fade {
         None
     }
 
+    /// Forces a wet fade-out before applying `s` (for external topology/length changes).
+    pub(crate) fn trigger_fade(&mut self, s: Settings) {
+        self.requested = s;
+        self.pending = Some(s);
+        if self.step == 0.0 {
+            self.step = -self.fade_step;
+        }
+    }
+
     /// Whether no fade or pending setting change is in flight.
     #[inline]
     pub(crate) fn is_settled(&self) -> bool {

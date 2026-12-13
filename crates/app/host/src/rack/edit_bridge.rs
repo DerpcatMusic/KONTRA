@@ -1190,16 +1190,23 @@ impl Rack {
             (lang, source, plan)
         };
 
+        let mut compiled_lua_runtime: Option<Arc<kontra_lua::RuntimeChannel>> = None;
         let compiled_result: Result<(kontra_engine::ScriptPlan, Vm), Vec<(u32, String)>> =
             if lang.eq_ignore_ascii_case("Luau") || lang.eq_ignore_ascii_case("Lua") {
                 match kontra_lua::compile(&source, &[], &[]) {
-                    Ok(compiled) => {
-                        let planned = crate::script::lua_plan(compiled);
+                    Ok(mut compiled) => {
+                        let rt_ch = compiled.enable_runtime();
+                        let wants_midi_in = compiled.callbacks.midi_in;
+                        let mut planned = crate::script::lua_plan(compiled);
+                        if wants_midi_in {
+                            planned.callbacks.midi_in = Some(kontra_lua::Callbacks::MIDI_IN);
+                        }
                         let vm = Vm::new(
                             &planned.program,
                             planned.coroutines,
                             planned.foreign.as_ref(),
                         );
+                        compiled_lua_runtime = Some(rt_ch);
                         Ok((planned, vm))
                     }
                     Err(e) => Err(vec![(1, e.to_string())]),
@@ -1239,13 +1246,41 @@ impl Rack {
                     }
                     p.editor_state.revision = p.editor_state.revision.wrapping_add(1);
                 }
-                self.send(Command::SwapScript(Box::new(ScriptSwap {
-                    part,
-                    generation,
-                    slot,
-                    plan: plan_arc,
-                    vm: Some(vm),
-                })));
+                if let Some(rt_ch) = compiled_lua_runtime {
+                    if let (Some(rt), Some(flags)) = (
+                        self.lua_runtime.get_mut(part),
+                        self.channels.lua_midi_flags.get(part),
+                    ) {
+                        rt.replace_slot_channel(usize::from(slot), rt_ch, Arc::clone(flags));
+                    }
+                    self.send(Command::SwapScript(Box::new(ScriptSwap {
+                        part,
+                        generation,
+                        slot,
+                        plan: plan_arc,
+                        vm: Some(vm),
+                    })));
+                    self.send(Command::Widget {
+                        part,
+                        generation,
+                        ui_seq: 0,
+                        slot,
+                        n: kontra_lua::LOAD_INTO_SLOT_WIDGET,
+                        value: (part + 1) as f64,
+                        cell: None,
+                    });
+                } else {
+                    if let Some(rt) = self.lua_runtime.get_mut(part) {
+                        rt.remove_slot_channel(usize::from(slot));
+                    }
+                    self.send(Command::SwapScript(Box::new(ScriptSwap {
+                        part,
+                        generation,
+                        slot,
+                        plan: plan_arc,
+                        vm: Some(vm),
+                    })));
+                }
             }
             Err(diags) => {
                 if let Some(Some(p)) = self.parts.get_mut(part) {
@@ -1268,6 +1303,7 @@ impl Rack {
         frame.part = part;
         frame.generation = p.script.generation;
         frame.filled = false;
+        self.edit_reads_sent += 1;
         self.send(Command::ReadEdit(frame));
     }
 
@@ -1297,6 +1333,9 @@ impl Rack {
                     p.editor_state.edit_spare = Some(frame);
                 }
             }
+        }
+        if !self.edit_open || self.interfaces == crate::view::Interfaces::Hidden {
+            return;
         }
         let mut to_read = Vec::new();
         for (part, slot) in self.parts.iter().enumerate() {

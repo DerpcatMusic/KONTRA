@@ -1,7 +1,4 @@
 //! A translator's reverb network ([`ReverbNetwork`]): 31 prime-length lines
-//! in a circulant feedback matrix, damped on the read, tapped into two
-//! allpass-unit chains, then a low shelf, a high cut and the width.
-
 use crate::Settings;
 use crate::fade::flush;
 use crate::fdn::{MAX_PREDELAY_MS, MAX_SIZE};
@@ -9,26 +6,18 @@ use crate::resample::{BLOCK, Pair};
 use kontra_dsp_core::DelayLine;
 use kontra_law::{NETWORK_LINES as LINES, ReverbNetwork};
 use std::f64::consts::PI;
-
 mod span;
-
 struct Line {
     ring: DelayLine,
-    /// Read delay before modulation, and the swing; `sin` picks the
-    /// phasor's sine over its cosine.
     base: f32,
     depth: f32,
     sin: bool,
-    /// Damping `v = a·read + b·v`, and `v`.
     a: f32,
     b: f32,
     v: f32,
-    /// The input channel it takes, and the gain.
     right: bool,
     inject: f32,
 }
-
-/// Three delays coupled by a fixed matrix: an allpass of gain `p`.
 struct Unit {
     rings: [DelayLine; 3],
     d: [usize; 3],
@@ -38,9 +27,7 @@ struct Unit {
     q: f32,
     r: f32,
 }
-
 impl Unit {
-    /// One frame; `written` keeps the loudest value it stored.
     fn tick(&mut self, w: usize, x: f32, written: &mut f32) -> f32 {
         let [z0, z1, z2] = self.z;
         let y = x * self.q + z0 * self.r;
@@ -57,10 +44,6 @@ impl Unit {
         y
     }
 }
-
-/// The controls that glide, by index: wet level, decay seconds, damping,
-/// modulation depth (frames), unit gain, predelay (frames), the left
-/// predelay's line offset (frames), high cut (Hz), low shelf (dB), width.
 const WET: usize = 0;
 const SECONDS: usize = 1;
 const DAMPING: usize = 2;
@@ -72,9 +55,6 @@ const CUT: usize = 7;
 const SHELF: usize = 8;
 const WIDTH: usize = 9;
 const CONTROLS: usize = 10;
-
-/// Values gliding linearly to a target over a fixed number of frames; a new
-/// target starts again from where they are.
 struct Glide<const N: usize> {
     now: [f32; N],
     start: [f32; N],
@@ -82,7 +62,6 @@ struct Glide<const N: usize> {
     phase: f32,
     step: f32,
 }
-
 impl<const N: usize> Glide<N> {
     fn new(v: [f32; N], frames: f32) -> Self {
         Self {
@@ -93,22 +72,16 @@ impl<const N: usize> Glide<N> {
             step: 1.0 / frames.max(1.0),
         }
     }
-
     fn to(&mut self, target: [f32; N]) {
         (self.start, self.target) = (self.now, target);
         self.phase = if target == self.now { 1.0 } else { 0.0 };
     }
-
     fn moving(&self) -> bool {
         self.phase < 1.0
     }
-
-    /// Whether value `i` is on its way.
     fn moves(&self, i: usize) -> bool {
         self.moving() && self.start.get(i) != self.target.get(i)
     }
-
-    /// One frame on; `true` on the frame it arrives.
     fn tick(&mut self) -> bool {
         if !self.moving() {
             return false;
@@ -124,21 +97,15 @@ impl<const N: usize> Glide<N> {
         false
     }
 }
-
 pub struct Network {
     law: Box<ReverbNetwork>,
     requested: Settings,
     controls: Glide<CONTROLS>,
     lengths: Glide<LINES>,
-    /// Frames since the network started, for the coarser recomputes.
     ticks: u32,
-    /// Above the law's highest rate, the network runs between this pair.
     pair: Option<Pair>,
-    /// Prime table up to the longest line.
     primes: Box<[u32]>,
     lines: Box<[Line]>,
-    /// Feedback through a 32-point Walsh–Hadamard: `col` places line `j`,
-    /// `row` reads line `i`; `u = mean·Σv + half·H(v)`.
     row: [u8; LINES],
     col: [u8; LINES],
     mean: f32,
@@ -159,19 +126,15 @@ pub struct Network {
     phasor: (f64, f64),
     rot: (f64, f64),
     w: usize,
-    /// The loudest value the last [`Self::process`] left in its state.
     written: f32,
 }
-
 impl Network {
-    /// Not real-time: allocates the lines for the largest size and predelay.
     #[must_use]
     pub fn new(law: &ReverbNetwork, s: Settings, rate: u32) -> Self {
         let rate = rate.max(1);
         let n = (rate as f32 * (1.0 / law.rate)) as u32;
         let pair = (rate as f32 > law.max_rate && n > 1 && rate.is_multiple_of(n))
             .then(|| Pair::new(n as usize));
-        // The rate the lines run at.
         let host = if pair.is_some() { rate / n } else { rate } as f32;
         let primes = primes(law, MAX_SIZE);
         let longest = lengths(law, &primes, MAX_SIZE);
@@ -201,12 +164,11 @@ impl Network {
             r: 0.0,
         };
         let (row, col) = hadamard_maps(law.sequence);
-        // ±1 entries scaled to an orthogonal matrix: `a` where the sequence
-        // is 0, `b` where it is 1.
         let d = 2.0 / 32f64.sqrt();
         let a = (16.0 * d - 1.0) / 31.0;
         let (a, b) = (a as f32, (a - d) as f32);
-        let w = std::f64::consts::TAU * f64::from(s.modulation_hz.max(0.0)) / f64::from(host);
+        let mod_hz = kontra_dsp_core::finite_clamp(s.modulation_hz, 0.0, 20.0, 0.0);
+        let w = std::f64::consts::TAU * f64::from(mod_hz) / f64::from(host);
         let [glide, glide_lines] = law.glide_s.map(|t| t * host);
         let mut n = Self {
             law: Box::new(*law),
@@ -260,9 +222,6 @@ impl Network {
         n.arrive();
         n
     }
-
-    /// Changes every setting while it plays: the input point and the output
-    /// taps at once, the rest by the law's glides. Never allocates.
     pub fn set(&mut self, s: Settings) {
         if s == self.requested {
             return;
@@ -272,21 +231,17 @@ impl Network {
         self.controls.to(controls);
         self.lengths.to(lengths);
     }
-
-    /// The glide targets for `s`; sets the input point and the output taps.
     fn targets(&mut self, s: Settings) -> ([f32; CONTROLS], [f32; LINES]) {
+        use kontra_dsp_core::finite_clamp;
         let law = &*self.law;
         let rate = law.rate;
-        let len = lengths(law, &self.primes, s.size.clamp(0.0, MAX_SIZE));
+        let size = finite_clamp(s.size, 0.0, MAX_SIZE, 0.5);
+        let len = lengths(law, &self.primes, size);
         let [len0, len1] = [len[0], len[1]];
-        // ponytail: the input point moves at once, as the native's integer
-        // lengths do (+0x6a90); the lines glide behind it.
         self.inject_offset = len0.saturating_sub(law.inject_lead) as usize;
-        let t = s.seconds.max(0.01);
-        let g = s.diffusion.clamp(0.0, 1.0) * 0.5;
+        let t = finite_clamp(s.seconds, 0.01, 120.0, 2.0);
+        let g = finite_clamp(s.diffusion, 0.0, 1.0, 0.5) * 0.5;
         let w = g + g;
-        // ponytail: the taps take a new diffusion at once; the native blends
-        // them only in its full recompute, not while it ramps.
         for (out, taps) in self.taps.iter_mut().zip(law.taps) {
             *out = taps.map(|(i, near, far)| {
                 (
@@ -301,22 +256,18 @@ impl Network {
         }
         let [l0, l1] = law.level;
         let mut c = [0.0; CONTROLS];
-        c[WET] = (1.0 - 10f32.powf(-l0 / t)).sqrt() * l1;
+        c[WET] = (1.0 - 10f32.powf(-l0 / t)).max(0.0).sqrt() * l1;
         c[SECONDS] = t;
-        c[DAMPING] = s.damping.clamp(0.0, 1.0);
-        c[DEPTH] = s.modulation_ms.max(0.0) * 0.001 * rate;
+        c[DAMPING] = finite_clamp(s.damping, 0.0, 1.0, 0.5);
+        c[DEPTH] = finite_clamp(s.modulation_ms, 0.0, 20.0, 0.0) * 0.001 * rate;
         c[GAIN] = g;
-        c[PREDELAY] = s.predelay_ms.clamp(0.0, MAX_PREDELAY_MS) * 0.001 * rate;
+        c[PREDELAY] = finite_clamp(s.predelay_ms, 0.0, MAX_PREDELAY_MS, 0.0) * 0.001 * rate;
         c[OFFSET] = (i64::from(len1) - i64::from(len0)) as f32;
-        c[CUT] = s.high_cut_hz;
-        c[SHELF] = s.low_shelf_db;
-        c[WIDTH] = s.stereo.clamp(0.0, 1.0);
+        c[CUT] = finite_clamp(s.high_cut_hz, 100.0, (0.48 * rate).max(100.0), 20_000.0);
+        c[SHELF] = finite_clamp(s.low_shelf_db, -48.0, 24.0, 0.0);
+        c[WIDTH] = finite_clamp(s.stereo, 0.0, 1.0, 1.0);
         (c, len.map(|l| l as f32))
     }
-
-    /// The glides one frame on, and what follows them, as the native
-    /// ramping kernel does: the filters every frame, the units
-    /// every 8 and the line decay every 32 frames while theirs move.
     fn glide(&mut self) {
         let k = self.ticks;
         self.ticks = k.wrapping_add(1);
@@ -340,17 +291,12 @@ impl Network {
         }
         self.follow();
     }
-
-    /// Everything at the glides' current values.
     fn arrive(&mut self) {
         self.filters();
         self.units();
         self.decay();
         self.follow();
     }
-
-    /// Each line's damping one-pole and loop gain: 60 dB in the decay
-    /// seconds (frames at the law's rate), the highs in `t_hf`.
     fn decay(&mut self) {
         let law = &*self.law;
         let c = self.controls.now;
@@ -365,7 +311,6 @@ impl Network {
         for (line, f) in self.lines.iter_mut().zip(self.lengths.now) {
             let p = ratio.powf(f);
             let r = 1.0 / (p * p);
-            // The one-pole whose highs fall `r` times the lows per pass.
             let a = if r == 1.0 {
                 0.0
             } else {
@@ -374,8 +319,6 @@ impl Network {
             (line.a, line.b) = ((1.0 - a) * base.powf(f), a);
         }
     }
-
-    /// The allpass units at the current gain.
     fn units(&mut self) {
         let g = self.controls.now[GAIN];
         let c = self.law.unit_feedback;
@@ -388,8 +331,6 @@ impl Network {
             }
         }
     }
-
-    /// The low shelf and the high cut at their current settings.
     fn filters(&mut self) {
         let c = self.controls.now;
         let rate = f64::from(self.law.rate);
@@ -397,9 +338,6 @@ impl Network {
         (self.shelf_m, self.shelf_a) = shelf(c[SHELF], f);
         self.cut = (f64::from(c[CUT] * -2.0) * (PI / rate)).exp() as f32;
     }
-
-    /// The per-frame values: line lengths, modulation depth, predelay,
-    /// width and level.
     fn follow(&mut self) {
         let c = self.controls.now;
         for (i, (line, f)) in self.lines.iter_mut().zip(self.lengths.now).enumerate() {
@@ -410,8 +348,6 @@ impl Network {
         self.width = c[WIDTH];
         self.wet = c[WET];
     }
-
-    /// Replaces `io` with the reverb (the wet path only).
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         self.written = 0.0;
         match self.pair.take() {
@@ -423,21 +359,13 @@ impl Network {
             }
             None => self.run(io),
         }
-        // The output filters hold state too, heard or not.
         let held = self.shelf.iter().flatten().chain(&self.cuts);
         self.written = held.fold(self.written, |m, v| m.max(v.abs()));
     }
-
-    /// The loudest value the last [`Self::process`] wrote into its lines,
-    /// units and filters: what may still ring whether or not it is heard
-    /// (a closed high cut or a zero wet level hides it, not ends it).
     #[must_use]
     pub fn written(&self) -> f32 {
         self.written
     }
-
-    /// Host frames after which silent input leaves only silence: the
-    /// predelay, the longest line and the allpass units, at the host rate.
     #[must_use]
     pub fn memory(&self) -> usize {
         let len = DelayLine::capacity;
@@ -449,11 +377,6 @@ impl Network {
         let factor = self.pair.as_ref().map_or(1, Pair::factor);
         (pre + line + units) * factor
     }
-
-    /// Lets `silence.len()` silent frames pass without reading a line: the
-    /// glides, the modulation and the write point move on as [`Self::process`]
-    /// would move them, so what plays next lines up with an unskipped run.
-    /// `silence` is scratch.
     pub fn idle(&mut self, silence: &mut [[f32; 2]]) {
         silence.fill([0.0; 2]);
         match self.pair.take() {
@@ -466,8 +389,6 @@ impl Network {
             None => self.tick(silence.len()),
         }
     }
-
-    /// The clocks of [`Self::frame`] alone, `frames` on; the output stays silent.
     fn tick(&mut self, frames: usize) {
         for _ in 0..frames {
             if self.controls.moving() || self.lengths.moving() {
@@ -479,8 +400,6 @@ impl Network {
             self.phasor = (c * cw - sw * s, c * sw + s * cw);
         }
     }
-
-    /// Frame by frame while a glide moves; otherwise in spans.
     fn run(&mut self, io: &mut [[f32; 2]]) {
         let mut rest = io;
         while !rest.is_empty() {
@@ -505,7 +424,6 @@ impl Network {
             rest = next;
         }
     }
-
     fn frame(&mut self, input: [f32; 2]) -> [f32; 2] {
         let w = self.w;
         self.w = w.wrapping_add(1);
@@ -522,7 +440,6 @@ impl Network {
             ring.write_at(w, v);
             *x = ring.read_linear_at(w, d.max(0.0));
         }
-        // Read and damp every line, then feed the matrix back.
         let mut t = [0f32; 32];
         let mut sum = 0.0;
         for (line, &col) in self.lines.iter_mut().zip(&self.col) {
@@ -541,7 +458,6 @@ impl Network {
         let mut written = self.written;
         for (line, &row) in self.lines.iter_mut().zip(&self.row) {
             let u = flush(m + self.half * t.get(usize::from(row) & 31).copied().unwrap_or(0.0));
-            // Finite: `flush` passes no NaN on.
             if u.abs() > written {
                 written = u.abs();
             }
@@ -564,8 +480,6 @@ impl Network {
         }
         self.post(o)
     }
-
-    /// AVX2+FMA accelerated span processor (equivalent to [`Self::run_span`]).
     #[allow(
         clippy::indexing_slicing,
         clippy::needless_range_loop,
@@ -604,9 +518,7 @@ impl Network {
             }
         }
         self.phasor = (c, s);
-
         let at = w0.wrapping_sub(self.inject_offset);
-        // 32 rows (31 lines + 1 dummy zero lane) so damping runs in 4x8-wide AVX2 batches.
         let mut v = [[0f32; MAX]; 32];
         for (line, read) in self.lines.iter_mut().zip(v.iter_mut()) {
             let sw_arr = &swing[usize::from(line.sin)];
@@ -639,8 +551,6 @@ impl Network {
                 }
             }
         }
-
-        // 8-line parallel AVX2+FMA damping (4 batches of 8 lines)
         for batch in 0..4 {
             let start = batch * 8;
             let mut held = [0.0f32; 8];
@@ -664,7 +574,6 @@ impl Network {
                 }
             }
         }
-
         let mut t = [[0f32; MAX]; 32];
         let mut sum = [0f32; MAX];
         for (out, &col) in v.iter().zip(&self.col) {
@@ -674,7 +583,6 @@ impl Network {
             network_taps_accum(&mut sum, out, 1.0, n);
         }
         hadamard32_span(&mut t, n);
-
         let mut written = self.written;
         let mut u = [0f32; MAX];
         for (line, &row) in self.lines.iter_mut().zip(&self.row) {
@@ -683,7 +591,6 @@ impl Network {
             written = written.max(peak);
             line.ring.write_slice_at(w0, u.get(..n).unwrap_or_default());
         }
-
         let mut o = [[0f32; MAX]; 2];
         for (acc, taps) in o.iter_mut().zip(self.taps) {
             for (i, gain) in taps {
@@ -704,8 +611,6 @@ impl Network {
             *frame = self.post([l, r]);
         }
     }
-
-    /// Low shelf, high cut, width and level.
     fn post(&mut self, mut o: [f32; 2]) -> [f32; 2] {
         let (m, a) = (self.shelf_m, self.shelf_a);
         for ((o, st), cut) in o.iter_mut().zip(&mut self.shelf).zip(&mut self.cuts) {
@@ -722,8 +627,6 @@ impl Network {
         o.map(|v| ((v - mid) * self.width + mid) * self.wet)
     }
 }
-
-/// The first primes, enough for every line at `size`. Not real-time.
 fn primes(law: &ReverbNetwork, size: f32) -> Box<[u32]> {
     let n = law
         .growth
@@ -746,8 +649,6 @@ fn primes(law: &ReverbNetwork, size: f32) -> Box<[u32]> {
     }
     out.into()
 }
-
-/// Line lengths in frames at `size`.
 fn lengths(law: &ReverbNetwork, primes: &[u32], size: f32) -> [u32; LINES] {
     std::array::from_fn(|i| {
         let (g, o) = (
@@ -758,10 +659,6 @@ fn lengths(law: &ReverbNetwork, primes: &[u32], size: f32) -> [u32; LINES] {
         primes.get(at).or(primes.last()).copied().unwrap_or(2)
     })
 }
-
-/// Index maps turning `S[i][j] = (−1)^c[(j−i) mod 31]` into a 32-point
-/// Walsh–Hadamard transform: `S[i][j] = (−1)^popcount(row[i] & col[j])`.
-/// A sequence that is not an m-sequence finds no row and reads slot 0.
 fn hadamard_maps(c: [u8; LINES]) -> ([u8; LINES], [u8; LINES]) {
     let at = |k: usize| c.get(k % LINES).copied().unwrap_or(0);
     let col: [u8; LINES] = std::array::from_fn(|j| (0..5).map(|k| at(j + k) << k).sum());
@@ -776,14 +673,9 @@ fn hadamard_maps(c: [u8; LINES]) -> ([u8; LINES], [u8; LINES]) {
     });
     (row, col)
 }
-
-/// In-place unnormalised 32-point Walsh–Hadamard transform.
 fn hadamard(x: &mut [f32; 32]) {
     kontra_dsp_core::simd::reverb::fwht_inplace(x);
 }
-
-/// The trapezoidal state-variable low shelf at `db`, Q 1, `f = π·fc/rate`:
-/// output mix `m` and coefficients `a`.
 fn shelf(db: f32, f: f32) -> ([f32; 3], [f32; 3]) {
     let gain = 10f32.powf(db * 0.025);
     let f3 = f * f * f;
@@ -792,7 +684,6 @@ fn shelf(db: f32, f: f32) -> ([f32; 3], [f32; 3]) {
     let a2 = g * a1;
     ([1.0, gain - 1.0, gain * gain - 1.0], [a1, a2, g * a2])
 }
-
 fn copy_run_simd(buf: &[f32], at: usize, out: &mut [f32]) {
     let start = at & buf.len().wrapping_sub(1);
     let (wrapped, from) = buf.split_at(start.min(buf.len()));
@@ -800,7 +691,6 @@ fn copy_run_simd(buf: &[f32], at: usize, out: &mut [f32]) {
     head.copy_from_slice(from.get(..head.len()).unwrap_or_default());
     tail.copy_from_slice(wrapped.get(..tail.len()).unwrap_or_default());
 }
-
 fn read_line_simd(line: &Line, w0: usize, n: usize, swing: &[f32; 64], out: &mut [f32; 64]) {
     let (depth, base, mask) = (line.depth, line.base, line.ring.reach());
     let buf = line.ring.as_slice();
@@ -824,7 +714,6 @@ fn read_line_simd(line: &Line, w0: usize, n: usize, swing: &[f32; 64], out: &mut
     }
     kontra_dsp_core::simd::reverb::network_lerp_span(&d, &i, &x0, &x1, out, n);
 }
-
 #[allow(clippy::type_complexity)]
 fn run_unit_simd(
     unit: &mut Unit,

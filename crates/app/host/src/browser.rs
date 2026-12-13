@@ -438,6 +438,8 @@ impl Browser {
         let was_protected = self
             .find(path)
             .and_then(|(l, _)| self.catalog.libraries.get(l))
+            .or_else(|| self.catalog.of(path))
+            .or_else(|| self.catalog.libraries.iter().find(|l| l.dir == path))
             .is_some_and(|l| l.protection.is_protected());
         self.prefs.loaded(path);
         self.changed();
@@ -667,8 +669,44 @@ fn save(path: &Path, value: &impl serde::Serialize) {
         .and_then(|n| n.to_str())
         .unwrap_or("prefs.json");
     let tmp = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
-    if std::fs::write(&tmp, json).is_err() || std::fs::rename(&tmp, path).is_err() {
+    let ok = std::fs::write(&tmp, json)
+        .and_then(|()| replace_file(&tmp, path))
+        .is_ok();
+    if !ok {
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn replace_file(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    match std::fs::rename(tmp, target) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(first_err) => {
+            for _ in 0..3 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                if std::fs::rename(tmp, target).is_ok() {
+                    return Ok(());
+                }
+            }
+            if !target.exists() {
+                return Err(first_err);
+            }
+            let bak = target.with_extension(format!("bak.{}", std::process::id()));
+            let _ = std::fs::remove_file(&bak);
+            std::fs::rename(target, &bak)?;
+            match std::fs::rename(tmp, target) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&bak);
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = std::fs::rename(&bak, target);
+                    Err(err)
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        Err(err) => Err(err),
     }
 }
 
@@ -683,7 +721,13 @@ fn save_index(saved: &Mutex<(u64, bool)>, at: (u64, bool), path: &Path, librarie
 fn turn(index: &Path) -> Option<std::fs::File> {
     let path = index.with_file_name("scan.lock");
     let _ = path.parent().map(std::fs::create_dir_all);
-    let file = std::fs::File::create(path).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .ok()?;
     file.lock().ok()?;
     Some(file)
 }

@@ -17,9 +17,12 @@ mod scripting;
 mod signal_flow;
 mod tree;
 
+use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
+
 use kontra_protocol::edit::{
     EditScope, EditorEffectSlot, EditorGroup, EditorModRoute, EditorPillar, EditorRack,
-    EditorScriptSlot, EditorSnapshot, EditorZone,
+    EditorScriptSlot, EditorSelection, EditorSnapshot, EditorZone,
 };
 use morf::prelude::*;
 
@@ -60,9 +63,9 @@ pub(super) fn drag_tx_id(part: usize, kind: u64, a: usize, b: usize) -> u64 {
     ((part as u64 + 1) << 48) | (kind << 32) | (((a as u64) & 0xFFFF) << 16) | ((b as u64) & 0xFFFF)
 }
 
-fn project_snapshot(p: &Part, part_idx: usize) -> EditorSnapshot {
+fn project_snapshot(p: &Part, part_idx: usize) -> Cow<'_, EditorSnapshot> {
     if let Some(snap) = &p.editor {
-        return snap.clone();
+        return Cow::Borrowed(snap);
     }
     let groups: Vec<EditorGroup> = p
         .groups
@@ -135,7 +138,7 @@ fn project_snapshot(p: &Part, part_idx: usize) -> EditorSnapshot {
             ..EditorScriptSlot::default()
         })
         .collect();
-    EditorSnapshot {
+    Cow::Owned(EditorSnapshot {
         part: u8::try_from(part_idx).unwrap_or(0),
         library_name: p.name.clone(),
         format_tag: "Instrument".to_owned(),
@@ -145,7 +148,55 @@ fn project_snapshot(p: &Part, part_idx: usize) -> EditorSnapshot {
         mod_routes,
         scripts,
         ..EditorSnapshot::default()
-    }
+    })
+}
+
+#[derive(Default)]
+struct EditorInteractState {
+    prev_buttons: bool,
+    epoch: u64,
+}
+
+fn editor_memo_id(tag: &str, part: usize) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (0x4B4F_4E54_5241_ED01u64, tag, part).hash(&mut h);
+    h.finish()
+}
+
+fn selection_key(sel: &EditorSelection) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    sel.scope.hash(&mut h);
+    sel.pillar.hash(&mut h);
+    sel.active_rack.hash(&mut h);
+    sel.group_fx_slot.hash(&mut h);
+    sel.rack_fx_slot.hash(&mut h);
+    sel.edit_all_groups.hash(&mut h);
+    sel.script_slot.hash(&mut h);
+    h.finish()
+}
+
+fn snapshot_memo_key(p: &Part, snap: &EditorSnapshot) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (
+        p.editor.is_some(),
+        snap.part,
+        snap.revision,
+        snap.library_name.as_str(),
+        snap.format_tag.as_str(),
+        snap.delta_count,
+        snap.ab_original,
+    )
+        .hash(&mut h);
+    (
+        snap.buses.len(),
+        snap.groups.len(),
+        snap.zones.len(),
+        snap.effects.len(),
+        snap.mod_routes.len(),
+        snap.scripts.len(),
+    )
+        .hash(&mut h);
+    h.finish()
 }
 
 /// Renders the unified Pro Instrument Editor for part `n`.
@@ -259,20 +310,86 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
     .stroke(hairline(), HAIR)
     .w(Len::Pct(100.));
 
-    let tree_pane = tree::view(ui, &snap, n, &mut v.editor_selection, out);
-    let main_pane = match v.editor_selection.pillar {
-        EditorPillar::SignalFlow => {
-            signal_flow::view(ui, &mut v.menu, &snap, n, &mut v.editor_selection, out)
+    // Memoize Structure Tree and active Pillar workspace keyed on snapshot
+    // revision + selection + menu + interaction transitions, isolating live
+    // voice badges in `toolbar` outside both memos so passive mouse moves and
+    // voice ticks hit `ui.memo` in O(1) while clicks/drags/keys always run.
+    let buttons_now = !ui.last_buttons().is_empty();
+    let wheel = ui.wheel();
+    let wheel_now = wheel.x.abs() > 1e-4 || wheel.y.abs() > 1e-4;
+    let other_input = !ui.keys().is_empty() || ui.focus_is_text() || v.menu.is_some() || wheel_now;
+    let interact_gen = {
+        let st = ui.local::<EditorInteractState>(format!("ed-{n}-interact"));
+        let active_input = buttons_now || st.prev_buttons || other_input;
+        st.prev_buttons = buttons_now;
+        if active_input {
+            st.epoch = st.epoch.wrapping_add(1);
         }
-        EditorPillar::Components => components::view(ui, &snap, n, &mut v.editor_selection, out),
-        EditorPillar::Processing => {
-            fx_chain::console_view(ui, &mut v.menu, &snap, n, &mut v.editor_selection, out)
-        }
-        EditorPillar::Modulation => {
-            modulation::view(ui, &mut v.menu, &snap, n, &v.editor_selection, out)
-        }
-        EditorPillar::Scripting => scripting::view(ui, &snap, n, &mut v.editor_selection, out),
+        st.epoch
     };
+    let snap_key = snapshot_memo_key(p, &snap);
+    let tree_voices_key = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for g in &snap.groups {
+            g.active_voices.hash(&mut h);
+        }
+        h.finish()
+    };
+    let sel_key = selection_key(&v.editor_selection);
+    let menu_key = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        v.menu.as_deref().hash(&mut h);
+        h.finish()
+    };
+    let tree_key = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (snap_key, tree_voices_key, sel_key, interact_gen).hash(&mut h);
+        h.finish()
+    };
+    let tree_pane = ui.memo(editor_memo_id("tree", n), tree_key, |ui| {
+        tree::view(ui, &snap, n, &mut v.editor_selection, out)
+    });
+    // Re-hash selection after tree clicks so main pane tracks any scope change
+    // on the same frame, and include the active mapping canvas rect so open/resize
+    // never freezes `mapping_canvas` at its fallback width.
+    let sel_key_after = selection_key(&v.editor_selection);
+    let map_rect_key = (v.editor_selection.pillar == EditorPillar::Components).then(|| {
+        let g_idx = match v.editor_selection.scope {
+            EditScope::Group { group, .. } | EditScope::Zone { group, .. } => group,
+            _ => 0,
+        };
+        ui.rect(format!("ed-{n}-map-{g_idx}"))
+            .map(|r| (r.w.to_bits(), r.h.to_bits()))
+    });
+    let main_key = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (
+            snap_key,
+            sel_key_after,
+            menu_key,
+            interact_gen,
+            map_rect_key,
+        )
+            .hash(&mut h);
+        h.finish()
+    };
+    let main_pane = ui.memo(editor_memo_id("main", n), main_key, |ui| {
+        match v.editor_selection.pillar {
+            EditorPillar::SignalFlow => {
+                signal_flow::view(ui, &mut v.menu, &snap, n, &mut v.editor_selection, out)
+            }
+            EditorPillar::Components => {
+                components::view(ui, &snap, n, &mut v.editor_selection, out)
+            }
+            EditorPillar::Processing => {
+                fx_chain::console_view(ui, &mut v.menu, &snap, n, &mut v.editor_selection, out)
+            }
+            EditorPillar::Modulation => {
+                modulation::view(ui, &mut v.menu, &snap, n, &v.editor_selection, out)
+            }
+            EditorPillar::Scripting => scripting::view(ui, &snap, n, &mut v.editor_selection, out),
+        }
+    });
 
     let workspace = row![tree_pane, main_pane.grow(1.).min_w(0)]
         .gap(SPACE)

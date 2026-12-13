@@ -45,6 +45,10 @@ pub(super) const TAP: &str = "native_ui tap";
 /// `complete` callbacks' numbers (0 for none).
 pub(super) const DRAG: &str = "native_ui drag";
 
+/// The name a Lua wheel gesture area's widget carries, then its `start`,
+/// `update`, and `complete` callbacks' numbers (0 for none).
+pub(super) const WHEEL: &str = "native_ui wheel";
+
 /// The name a canvas's widget carries, then its `paint` callback's number.
 pub(super) const CANVAS: &str = "native_ui canvas";
 
@@ -332,7 +336,11 @@ impl Shown {
             let mut words = rest.split_whitespace();
             let (start, complete) = (words.next(), words.next());
             (if value > 0. { start } else { complete }).and_then(|s| s.parse::<u32>().ok())
-        } else if let Some(rest) = w.name.strip_prefix(DRAG) {
+        } else if let Some(rest) = w
+            .name
+            .strip_prefix(DRAG)
+            .or_else(|| w.name.strip_prefix(WHEEL))
+        {
             let mut words = rest.split_whitespace();
             let (start, _update, complete) = (words.next(), words.next(), words.next());
             (if value > 0. { start } else { complete }).and_then(|s| s.parse::<u32>().ok())
@@ -404,6 +412,7 @@ impl Shown {
         let mut words = w
             .name
             .strip_prefix(DRAG)
+            .or_else(|| w.name.strip_prefix(WHEEL))
             .unwrap_or_default()
             .split_whitespace();
         let (start, update, complete) = (words.next(), words.next(), words.next());
@@ -550,11 +559,34 @@ impl Shown {
     }
 }
 
-/// The page's widgets from `first` on, back to front: in place order, an
-/// open popover's (`z` 1) over the rest.
+/// Interactive priority within a `z` layer: decorative visual primitives stay
+/// behind interactive gesture areas and controls so non-interactive overlays
+/// never steal pointer events, while stable sort preserves nested child
+/// gestures above their enclosing parent gestures.
+fn interactive_layer(w: &ui::Widget) -> u8 {
+    let decorative = !w.intercepts_mouse
+        || matches!(
+            w.kind,
+            ui::Kind::Panel
+                | ui::Kind::Label
+                | ui::Kind::Image
+                | ui::Kind::Shape(_)
+                | ui::Kind::Canvas(_)
+        );
+    u8::from(!decorative)
+}
+
+/// The page's widgets from `first` on, back to front: in place order, with
+/// interactive gesture/control layers above decorative overlays at the same
+/// `z`, and open popovers (`z` 1) over the rest.
 fn order(bld: &Builder<'_>, first: usize) -> Vec<ui::WidgetRef> {
     let mut all: Vec<_> = (first..bld.ui.widgets.len()).map(ui::WidgetRef).collect();
-    all.sort_by_key(|w| bld.ui.widgets.get(w.0).map_or(0, |w| w.z));
+    all.sort_by_key(|w| {
+        bld.ui
+            .widgets
+            .get(w.0)
+            .map_or((0, 0), |w| (w.z, interactive_layer(w)))
+    });
     all
 }
 
@@ -569,11 +601,9 @@ impl super::Live {
     /// page's tap or drag area: the controls the page set, as (UI id, value);
     /// `None` for any other widget.
     pub fn tap(&mut self, widget: usize, value: f64) -> Option<Vec<(i32, i64)>> {
-        let w = self
-            .tree
-            .widgets
-            .get_mut(widget)
-            .filter(|w| w.name.starts_with(TAP) || w.name.starts_with(DRAG))?;
+        let w = self.tree.widgets.get_mut(widget).filter(|w| {
+            w.name.starts_with(TAP) || w.name.starts_with(DRAG) || w.name.starts_with(WHEEL)
+        })?;
         // Held while pressed, as a momentary button is: its release is a
         // change the editor reports.
         w.initial_value = value;
@@ -583,11 +613,9 @@ impl super::Live {
     /// Like [`Self::tap`], preserving 0-based table cell indices for `ui_table`
     /// writes (`(UI id, cell index, raw value)`).
     pub fn tap_writes(&mut self, widget: usize, value: f64) -> Option<Vec<(i32, u32, i64)>> {
-        let w = self
-            .tree
-            .widgets
-            .get_mut(widget)
-            .filter(|w| w.name.starts_with(TAP) || w.name.starts_with(DRAG))?;
+        let w = self.tree.widgets.get_mut(widget).filter(|w| {
+            w.name.starts_with(TAP) || w.name.starts_with(DRAG) || w.name.starts_with(WHEEL)
+        })?;
         w.initial_value = value;
         Some(self.native.as_mut()?.tap_writes(w, value))
     }
@@ -623,7 +651,7 @@ impl super::Live {
             .tree
             .widgets
             .get(widget)
-            .filter(|w| w.name.starts_with(DRAG))?;
+            .filter(|w| w.name.starts_with(DRAG) || w.name.starts_with(WHEEL))?;
         let event = nui::Event {
             position,
             start_position,

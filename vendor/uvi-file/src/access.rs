@@ -150,17 +150,25 @@ fn is_xml_candidate(m: &Member) -> bool {
             || lower.ends_with(".xml"))
 }
 
+fn is_wav_name(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".wav")
+}
+
+fn is_aiff_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".aif") || lower.ends_with(".aiff")
+}
+
 fn is_wav_candidate(m: &Member) -> bool {
     m.mode == Protection::Content
         && (44..=u64::from(u32::MAX)).contains(&m.size)
-        && m.name.to_ascii_lowercase().ends_with(".wav")
+        && is_wav_name(&m.name)
 }
 
 fn is_aiff_candidate(m: &Member) -> bool {
-    let lower = m.name.to_ascii_lowercase();
     m.mode == Protection::Content
         && (54..=u64::from(u32::MAX)).contains(&m.size)
-        && (lower.ends_with(".aif") || lower.ends_with(".aiff"))
+        && is_aiff_name(&m.name)
 }
 
 /// Whether `files` contains at least one mode-2 member with a verifiable
@@ -169,6 +177,31 @@ pub fn has_verifiable_content(files: &[Member]) -> bool {
     files.iter().any(|m| {
         is_png_candidate(m) || is_xml_candidate(m) || is_wav_candidate(m) || is_aiff_candidate(m)
     })
+}
+
+/// Like [`has_verifiable_content`], but also probes a bounded number of deferred
+/// (`offset == 0`) WAV/AIFF members from a lazy directory tree so audio-only
+/// verifiable mode-2 banks are not misclassified as locked.
+pub fn has_verifiable_content_in(bank: &Ufs, files: &[Member]) -> bool {
+    if has_verifiable_content(files) {
+        return true;
+    }
+    let mut probed = 0usize;
+    for member in files {
+        if member.offset != 0 || !(is_wav_name(&member.name) || is_aiff_name(&member.name)) {
+            continue;
+        }
+        probed += 1;
+        if let Ok(resolved) = bank.resolve_member(member)
+            && (is_wav_candidate(&resolved) || is_aiff_candidate(&resolved))
+        {
+            return true;
+        }
+        if probed >= 4 {
+            break;
+        }
+    }
+    false
 }
 
 fn read_member_slice(
@@ -313,14 +346,79 @@ fn select_candidates<'a>(
     found
 }
 
+fn select_audio_candidates(
+    bank: &Ufs,
+    directory: &Directory,
+    pred: impl Fn(&Member) -> bool,
+    name_pred: impl Fn(&str) -> bool,
+) -> Vec<Member> {
+    let mut found: Vec<Member> = directory
+        .files
+        .iter()
+        .filter(|m| m.offset != 0 && pred(m))
+        .cloned()
+        .collect();
+    if found.len() < 8 {
+        let mut probed = 0usize;
+        for m in &directory.files {
+            if m.offset != 0 || !name_pred(&m.name) {
+                continue;
+            }
+            probed += 1;
+            if let Ok(resolved) = bank.resolve_member(m)
+                && pred(&resolved)
+            {
+                found.push(resolved);
+                if found.len() >= 8 {
+                    break;
+                }
+            }
+            if probed >= 16 {
+                break;
+            }
+        }
+    }
+    found.sort_by_key(|m| m.size);
+    found.truncate(8);
+    found
+}
+
+fn xml_header_patterns(name: &str) -> &'static [&'static [u8; 16]] {
+    let lower = name.to_ascii_lowercase();
+    if lower == "description.xml" {
+        &[b"<UVI_SOUNDBANK_D", b"<?xml version=\"1"]
+    } else if lower.ends_with(".uvim") {
+        &[
+            b"<?xml version=\"1",
+            b"<UVI4>\n    <Mult",
+            b"<UVI4>\r\n    <Mul",
+            b"<UVI4><Multi Nam",
+        ]
+    } else if lower.ends_with(".xml") {
+        &[
+            b"<?xml version=\"1",
+            b"<UVI4>\n    <Scri",
+            b"<UVI_SOUNDBANK_D",
+            b"<UVI4>\n    <Prog",
+        ]
+    } else {
+        &[
+            b"<?xml version=\"1",
+            b"<UVI4>\n    <Prog",
+            b"<UVI4>\r\n    <Pro",
+            b"<UVI4><Program N",
+        ]
+    }
+}
+
 /// Recover a v3 mode-2 content key from verified standard headers (PNG, XML/UVIP/UVIM,
 /// WAV, or AIFF) and structurally validate the decrypted member before accepting it.
 /// At most eight candidate members per kind are examined.
 pub fn recover_content_key(path: &Path, bank: &Ufs, directory: &Directory) -> Result<u64> {
     let pngs = select_candidates(directory, is_png_candidate);
     let xmls = select_candidates(directory, is_xml_candidate);
-    let wavs = select_candidates(directory, is_wav_candidate);
-    let aiffs = select_candidates(directory, is_aiff_candidate);
+    let wavs = select_audio_candidates(bank, directory, is_wav_candidate, is_wav_name);
+    let aiffs = select_audio_candidates(bank, directory, is_aiff_candidate, is_aiff_name);
     ensure!(
         !pngs.is_empty() || !xmls.is_empty() || !wavs.is_empty() || !aiffs.is_empty(),
         "This UVI bank has no supported mode-2 PNG, XML, WAV, or AIFF member for automatic local setup"
@@ -353,18 +451,34 @@ pub fn recover_content_key(path: &Path, bank: &Ufs, directory: &Directory) -> Re
             return Ok(key);
         }
     }
-    for member in xmls {
-        let cipher = read_head(&mut file, member)?;
-        let plain = *b"<?xml version=\"1";
-        if let Ok(key) = crypto::recover_key(&cipher, &plain, member.offset)
+    let try_xml = |file: &mut File, member: &Member, plain: &[u8; 16]| -> Result<Option<u64>> {
+        let cipher = read_head(file, member)?;
+        if let Ok(key) = crypto::recover_key(&cipher, plain, member.offset)
             && let Ok(bytes) = bank.read_member(member, directory.metadata_key, Some(key))
             && let Ok(text) = std::str::from_utf8(&bytes)
             && crate::parse_program_xml(text).is_ok()
         {
+            return Ok(Some(key));
+        }
+        Ok(None)
+    };
+    // First pass: check `description.xml` and standard `<?xml` / first pattern on up to 4 candidates.
+    for member in xmls.iter().take(4) {
+        if let Some(first) = xml_header_patterns(&member.name).first()
+            && let Some(key) = try_xml(&mut file, member, first)?
+        {
             return Ok(key);
         }
     }
-    for member in wavs {
+    // Second pass: check UVI4 XML variants (`<UVI4>\n    <Program...`, etc.) on up to 2 candidates.
+    for member in xmls.iter().take(2) {
+        for plain in xml_header_patterns(&member.name).iter().skip(1) {
+            if let Some(key) = try_xml(&mut file, member, plain)? {
+                return Ok(key);
+            }
+        }
+    }
+    for member in &wavs {
         let cipher = read_head(&mut file, member)?;
         let mut plain = [0u8; 16];
         plain[..4].copy_from_slice(b"RIFF");
@@ -376,7 +490,7 @@ pub fn recover_content_key(path: &Path, bank: &Ufs, directory: &Directory) -> Re
             return Ok(key);
         }
     }
-    for member in aiffs {
+    for member in &aiffs {
         let cipher = read_head(&mut file, member)?;
         let mut plain = [0u8; 16];
         plain[..4].copy_from_slice(b"FORM");

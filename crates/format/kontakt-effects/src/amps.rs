@@ -393,7 +393,7 @@ pub mod bass_invader {
         module_id: 0x54,
         versions: (0x51, 0x52),
         name: "Bass Invader",
-        script_type: 20,
+        script_type: 48,
         mix: MixMode::InPlace,
         build: |s| ir::EffectKind::AmpStack(amp(s)),
         fields: [
@@ -436,7 +436,6 @@ pub mod bass_invader {
     pub fn amp(s: BassInvader) -> ir::AmpStack {
         let vol = unit(s.volume);
         let boost = unit(s.boost);
-        let mid_mix = 0.5 * (unit(s.lo_mid) + unit(s.hi_mid));
         ir::AmpStack {
             preamp_gain: 2.2 * 6.0f32.powf(vol - 0.5),
             drive: (0.25 + 0.75 * boost).clamp(0.0, 1.0),
@@ -445,11 +444,12 @@ pub mod bass_invader {
             low_boost: !s.lo_cut,
             high_boost: s.hi_boost,
             bass_db: eq_db(s.bass, 10.0) - if s.lo_cut { 4.0 } else { 0.0 },
-            mid_db: eq_db(mid_mix, 10.0) - if s.mid_contour { 5.0 } else { 0.0 },
-            mid_hz: 620.0,
+            mid_db: eq_db(s.lo_mid, 10.0) - if s.mid_contour { 4.0 } else { 0.0 },
+            mid_hz: 250.0,
+            presence_db: eq_db(s.hi_mid, 10.0) - if s.mid_contour { 3.0 } else { 0.0 },
             treble_db: eq_db(s.treble, 10.0),
             mono: s.mono,
-            ..base_amp(ir::AmpVoicing::BassTube)
+            ..base_amp(ir::AmpVoicing::BassInvader)
         }
     }
 }
@@ -513,32 +513,6 @@ pub mod superfast_100 {
             output_db: 0.0,
             bright: s.bright,
             mono: s.mono,
-        }
-    }
-
-    /// Physical IR settings for `s`.
-    #[must_use]
-    pub fn amp(s: SuperFast100) -> ir::AmpStack {
-        let drive = unit(if s.overdrive {
-            s.od_gain
-        } else {
-            s.normal_gain
-        });
-        let crunch_gain = if s.crunch { 1.4 } else { 1.0 };
-        ir::AmpStack {
-            preamp_gain: 2.3 * crunch_gain * 5.0f32.powf(drive - 0.5),
-            drive,
-            master: 2.0 * unit(s.master),
-            bright: s.bright,
-            high_gain: s.overdrive || s.crunch,
-            bass_db: eq_db(s.bass, 10.0),
-            mid_db: eq_db(s.mid, 10.0),
-            mid_hz: 750.0,
-            treble_db: eq_db(s.treble, 10.0) + if s.bright { 3.0 } else { 0.0 },
-            presence_db: eq_db(s.presence, 8.0),
-            resonance_db: eq_db(s.depth, 8.0),
-            mono: s.mono,
-            ..base_amp(ir::AmpVoicing::LeadHighGain)
         }
     }
 }

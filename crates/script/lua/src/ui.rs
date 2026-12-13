@@ -853,4 +853,60 @@ mod tests {
         assert!(m.widget_revision(1) > b_rev0);
         assert!(m.widget_dirty_since(1, rev0.rev));
     }
+
+    #[test]
+    fn xy_pad_step_modulation_and_file_selector_work_end_to_end() {
+        use kontra_vm::Machine as _;
+        let compiled = compile(
+            r#"
+            makePerformanceView()
+            local kx = Knob{"X", 25, 0, 100}
+            local ky = Knob{"Y", 0.5, 0, 1}
+            local xy = XY{kx, ky, bounds = {10, 10, 100, 100}}
+            local sm = StepModulation{"Steps", 8, 0.25, 0, 1}
+            local fs = FileSelector{"Files", basepath = "audio", files = {"a.wav", "b.wav", "c.wav"}}
+            fs:setFiles({"a.wav", "b.wav", "c.wav"})
+            fs:next()
+            fs:next()
+            fs:prev()
+            "#,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let mut m = compiled.build_lua_machine();
+        let page = *m
+            .own_page()
+            .expect("ui page")
+            .downcast::<super::Ui>()
+            .expect("Ui");
+        // XY initialized normalized values from kx (25/100 = 0.25) and ky (0.5).
+        assert_eq!(page.widgets[2].kind, "XY");
+        assert_eq!(page.widgets[2].cells, vec![0.25, 0.5]);
+        // StepModulation initialized 8 cells at 0.25.
+        assert_eq!(page.widgets[3].kind, "StepModulation");
+        assert_eq!(page.widgets[3].cells.len(), 8);
+        assert!((page.widgets[3].cells[0] - 0.25).abs() < 1e-6);
+        // FileSelector prev/next stepped 1 -> 2 -> 3 -> 2 ("b.wav").
+        assert_eq!(page.widgets[4].kind, "FileSelector");
+        assert_eq!(page.widgets[4].text, "b.wav");
+
+        // Write cell 0 (X) and cell 1 (Y) via stage_widget -> updates kx and ky!
+        m.stage_widget(2, 0.8, Some(0));
+        let co = m.start(Callbacks::WIDGET, 0).expect("xy x");
+        assert_eq!(m.run(co, &mut Quiet), Step::Done);
+        m.stage_widget(2, 0.2, Some(1));
+        let co = m.start(Callbacks::WIDGET, 0).expect("xy y");
+        assert_eq!(m.run(co, &mut Quiet), Step::Done);
+        assert!((m.widget(0).unwrap().value - 80.0).abs() < 1e-6);
+        assert!((m.widget(1).unwrap().value - 0.2).abs() < 1e-6);
+
+        // Write StepModulation cell 2 -> updates cell 2!
+        m.stage_widget(3, 0.9, Some(2));
+        let co = m.start(Callbacks::WIDGET, 0).expect("step");
+        assert_eq!(m.run(co, &mut Quiet), Step::Done);
+        let mut cells = [0.0_f64; 8];
+        assert!(m.widget_cells(3, &mut cells));
+        assert!((cells[2] - 0.9).abs() < 1e-6);
+    }
 }

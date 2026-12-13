@@ -436,7 +436,8 @@ pub(super) fn mod_matrix_module(
                 .pad(TIGHT),
         );
     } else {
-        for r in routes.iter().take(max_rows) {
+        let mut route_rows = Vec::with_capacity(routes.len());
+        for r in &routes {
             let mut depth = f64::from(r.depth.clamp(-1.0, 1.0));
             let sld = slider(
                 ui,
@@ -501,7 +502,7 @@ pub(super) fn mod_matrix_module(
             }
             let pct_txt = format!("{:+.0}%", r.depth * 100.0);
             let origin = if r.script_driven { " · Script" } else { "" };
-            rows.push(
+            route_rows.push(
                 row![
                     caption(format!("{} -> {}{origin}", r.source, r.target))
                         .lines(1)
@@ -524,15 +525,16 @@ pub(super) fn mod_matrix_module(
                 .w(Len::Pct(100.)),
             );
         }
-        if routes.len() > max_rows {
-            rows.push(
-                caption(format!(
-                    "+{} more routes (open Modulation tab for full matrix)",
-                    routes.len() - max_rows
-                ))
-                .fill(secondary()),
-            );
-        }
+        let max_list_h = if max_rows <= 6 { 240.0 } else { 420.0 };
+        rows.push(
+            col(route_rows)
+                .gap(TIGHT)
+                .w(Len::Pct(100.))
+                .max_h(max_list_h)
+                .scroll_y()
+                .scroll_key((part, selected_group))
+                .id(format!("{id_prefix}-routes-scroll")),
+        );
     }
 
     col(rows)
