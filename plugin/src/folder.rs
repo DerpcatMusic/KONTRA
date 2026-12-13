@@ -88,6 +88,10 @@ impl Dialog {
         self.x11_parent.store(xid.unwrap_or(0), Ordering::Release);
     }
 
+    /// No-op on non-Linux platforms where X11 parent handles are unused.
+    #[cfg(not(target_os = "linux"))]
+    pub fn set_x11_parent(&self, _xid: Option<u32>) {}
+
     /// Opens the picker at `from` for a folder or save target `wanted`, unless
     /// one is already open.
     pub fn ask(&self, wanted: Wanted, from: Option<PathBuf>) {

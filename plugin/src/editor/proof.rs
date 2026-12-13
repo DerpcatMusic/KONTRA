@@ -258,10 +258,9 @@ impl Harness {
 }
 
 fn shots() -> std::path::PathBuf {
-    let root = std::env::var_os("MATARI_ARTIFACTS").map_or_else(
-        || "/data/dev/workspace/PluginArtifacts".into(),
-        std::path::PathBuf::from,
-    );
+    let root = std::env::var_os("MATARI_ARTIFACTS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
     let dir = root.join("kontra/morf2-shots");
     std::fs::create_dir_all(&dir).expect("the shots directory");
     dir
