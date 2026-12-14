@@ -1669,7 +1669,7 @@ dependencies = [
 
 [[package]]
 name = "kontra-plugin"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "clap-sys",
  "dirs",
@@ -2361,6 +2361,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "morf-hal-d3d11"
+version = "2.0.0"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#2106f016c1804b44545fd7f11990e1fa62b915ce"
+dependencies = [
+ "morf-core",
+ "morf-gpu",
+ "morf-hal-core",
+]
+
+[[package]]
 name = "morf-hal-d3d12"
 version = "2.0.0"
 source = "git+https://github.com/Matari-Audio/MORF?branch=v2#2106f016c1804b44545fd7f11990e1fa62b915ce"
@@ -2388,6 +2398,7 @@ dependencies = [
  "morf-core",
  "morf-gpu",
  "morf-hal-core",
+ "morf-hal-d3d11",
  "morf-hal-d3d12",
  "morf-hal-metal",
 ]

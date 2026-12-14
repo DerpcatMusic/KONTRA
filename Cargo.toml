@@ -61,7 +61,7 @@ edition = "2024"
 # Versions match Cargo.lock today. Later v3 tasks depend on these with `workspace = true`.
 [workspace.dependencies]
 morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
-moose-morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2", features = ["vulkan-ffi"] }
+moose-morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2", features = ["vulkan-ffi", "d3d11-ffi"] }
 morf-kit = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
 morf-kit-controls = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
 morf-kit-data = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }

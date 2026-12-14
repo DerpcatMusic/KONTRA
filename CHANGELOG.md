@@ -16,6 +16,11 @@ How a change gets from a pull request into the notes:
 [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-commits-and-releases).
 The hand-written notes of the 0.3 series (the previous engine) live in git history (`docs/history/CHANGELOG-0.3.md`).
 
+## 1.0.1 — 2026-12-14
+
+- fix: **Native Direct3D 11 Windows GPU rendering & DAW stability** — Switched Windows GPU rendering to Direct3D 11 with host-thread editor timers and improved DPI/resize handling, fixing editor freezes and crashes in Bitwig Studio and other Windows DAWs.
+- improvement: **Improved crash & freeze diagnostics** — Added lightweight host-safe lifecycle and crash diagnostics to catch UI freezes and unexpected errors across DAW hosts.
+
 ## 1.0.0 — 2026-12-13
 
 - **Kontakt 8.13 Full-Stack Parity (Zero Real L0 Gaps across 1,487 Registered ABI Symbols)**:
