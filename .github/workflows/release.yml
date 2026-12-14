@@ -105,13 +105,18 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$RUNNER_OS" = macOS ]; then
-            cargo moose build --clap --vst3 --au2 -p kontra-plugin --target ${{ matrix.target }}
+            cargo moose build --clap --vst3 --au2 -p kontra-plugin --target ${{ matrix.target }} --target-cpu baseline
           else
-            cargo moose build --clap --vst3 -p kontra-plugin --target ${{ matrix.target }}
+            cargo moose build --clap --vst3 -p kontra-plugin --target ${{ matrix.target }} --target-cpu baseline
           fi
           # KONTRA as an app of its own, beside the Linux and Windows bundles.
           if [ "$RUNNER_OS" != macOS ]; then
-            cargo build --release --locked -p kontra-plugin --features standalone --bin kontra-standalone --target ${{ matrix.target }}
+            if [ "$RUNNER_OS" = Windows ]; then
+              CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS='-C target-feature=+crt-static' \
+                cargo build --release --locked -p kontra-plugin --features standalone --bin kontra-standalone --target ${{ matrix.target }}
+            else
+              cargo build --release --locked -p kontra-plugin --features standalone --bin kontra-standalone --target ${{ matrix.target }}
+            fi
             exe=kontra-standalone; [ "$RUNNER_OS" = Windows ] && exe=kontra-standalone.exe
             cp "target/${{ matrix.target }}/release/$exe" "target/bundles/${{ matrix.target }}/"
           fi
