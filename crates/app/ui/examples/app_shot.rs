@@ -276,6 +276,9 @@ fn specimen() -> App {
             formats: "CLAP · VST3 · Standalone",
             changelog: include_str!("../../../../CHANGELOG.md"),
         },
+        master_level: [0.62, 0.58],
+        console: sample_console(),
+        channel_levels: sample_channel_levels(),
         // Real cover pictures to judge the tiles by: `KONTRA_SHOT_ART` lists
         // PNG paths (`:`-separated), handed out one per library in turn.
         covers: (!art.is_empty()).then(|| {
@@ -287,6 +290,226 @@ fn specimen() -> App {
         l.art = vec![a.clone()];
     }
     app
+}
+
+fn sample_channel_levels() -> [[f64; 2]; kontra_protocol::MIXER_CHANNELS] {
+    let mut levels = [[0.0; 2]; kontra_protocol::MIXER_CHANNELS];
+    levels[0] = [0.64, 0.59];
+    levels[1] = [0.42, 0.48];
+    levels
+}
+
+fn sample_console() -> kontra_protocol::mixer::ConsoleMixer {
+    use kontra_protocol::mixer::{
+        ChannelRoute, ConsoleChannel, ConsoleMixer, FxParam, InsertSlot, SlotChoice,
+    };
+    let kinds = [
+        "Compressor",
+        "EQ",
+        "Filter",
+        "Reverb",
+        "Delay",
+        "Limiter",
+        "Saturator",
+        "Chorus",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, name)| SlotChoice {
+        ty: i as u16,
+        name: name.to_owned(),
+        empty: false,
+    })
+    .collect();
+    let comp_params = vec![
+        FxParam {
+            id: 0,
+            name: "Threshold".into(),
+            norm: 0.65,
+            default_norm: 0.75,
+            display: "-18.0 dB".into(),
+        },
+        FxParam {
+            id: 1,
+            name: "Ratio".into(),
+            norm: 0.42,
+            default_norm: 0.25,
+            display: "4.0:1".into(),
+        },
+        FxParam {
+            id: 2,
+            name: "Attack".into(),
+            norm: 0.28,
+            default_norm: 0.2,
+            display: "8.5 ms".into(),
+        },
+        FxParam {
+            id: 3,
+            name: "Release".into(),
+            norm: 0.48,
+            default_norm: 0.35,
+            display: "120 ms".into(),
+        },
+        FxParam {
+            id: 4,
+            name: "Knee".into(),
+            norm: 0.35,
+            default_norm: 0.25,
+            display: "4.0 dB".into(),
+        },
+        FxParam {
+            id: 5,
+            name: "Makeup".into(),
+            norm: 0.52,
+            default_norm: 0.33,
+            display: "+2.5 dB".into(),
+        },
+        FxParam {
+            id: 6,
+            name: "Mix".into(),
+            norm: 0.85,
+            default_norm: 1.0,
+            display: "85%".into(),
+        },
+        FxParam {
+            id: 7,
+            name: "Output".into(),
+            norm: 0.75,
+            default_norm: 0.75,
+            display: "0.0 dB".into(),
+        },
+    ];
+    ConsoleMixer {
+        channels: vec![
+            ConsoleChannel {
+                index: 0,
+                name: "Ch 1".into(),
+                visible: true,
+                volume_db: -1.5,
+                pan: 0.0,
+                route: ChannelRoute::Master,
+                inserts: vec![
+                    InsertSlot {
+                        slot: 0,
+                        name: "Compressor".into(),
+                        empty: false,
+                        bypassed: false,
+                        rack: None,
+                        from: String::new(),
+                        params: comp_params,
+                    },
+                    InsertSlot {
+                        slot: 1,
+                        name: "EQ".into(),
+                        empty: false,
+                        bypassed: false,
+                        rack: None,
+                        from: String::new(),
+                        params: vec![
+                            FxParam {
+                                id: 0,
+                                name: "Low Freq".into(),
+                                norm: 0.22,
+                                default_norm: 0.2,
+                                display: "110 Hz".into(),
+                            },
+                            FxParam {
+                                id: 1,
+                                name: "Low Gain".into(),
+                                norm: 0.58,
+                                default_norm: 0.5,
+                                display: "+2.5 dB".into(),
+                            },
+                        ],
+                    },
+                    InsertSlot {
+                        slot: 2,
+                        empty: true,
+                        ..InsertSlot::default()
+                    },
+                ],
+                ..ConsoleChannel::default()
+            },
+            ConsoleChannel {
+                index: 1,
+                name: "Ch 2".into(),
+                visible: true,
+                volume_db: -3.0,
+                pan: 0.25,
+                route: ChannelRoute::Master,
+                inserts: vec![
+                    InsertSlot {
+                        slot: 0,
+                        name: "Reverb".into(),
+                        empty: false,
+                        bypassed: false,
+                        rack: None,
+                        from: String::new(),
+                        params: vec![FxParam {
+                            id: 0,
+                            name: "Decay".into(),
+                            norm: 0.52,
+                            default_norm: 0.45,
+                            display: "2.40 s".into(),
+                        }],
+                    },
+                    InsertSlot {
+                        slot: 1,
+                        empty: true,
+                        ..InsertSlot::default()
+                    },
+                ],
+                ..ConsoleChannel::default()
+            },
+            ConsoleChannel {
+                index: 2,
+                name: "Ch 3".into(),
+                visible: false,
+                route: ChannelRoute::Direct,
+                ..ConsoleChannel::default()
+            },
+        ],
+        master: ConsoleChannel {
+            index: 0,
+            name: "Master".into(),
+            visible: true,
+            volume_db: 0.0,
+            route: ChannelRoute::Master,
+            inserts: vec![
+                InsertSlot {
+                    slot: 0,
+                    name: "Limiter".into(),
+                    empty: false,
+                    bypassed: false,
+                    rack: None,
+                    from: String::new(),
+                    params: vec![
+                        FxParam {
+                            id: 0,
+                            name: "Input".into(),
+                            norm: 0.55,
+                            default_norm: 0.5,
+                            display: "+3.0 dB".into(),
+                        },
+                        FxParam {
+                            id: 1,
+                            name: "Ceiling".into(),
+                            norm: 0.96,
+                            default_norm: 0.96,
+                            display: "-0.3 dB".into(),
+                        },
+                    ],
+                },
+                InsertSlot {
+                    slot: 1,
+                    empty: true,
+                    ..InsertSlot::default()
+                },
+            ],
+            ..ConsoleChannel::default()
+        },
+        kinds,
+    }
 }
 
 fn parts() -> Vec<Part> {
@@ -720,6 +943,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             );
         }
         s.save("mixer")?;
+        s.click("mix-ch-0-fx-0-ui")?;
+        s.save("mixer-fx")?;
+        s.click("fx-micro-close")?;
         s.click("mix-0-expand")?;
         s.save("mixer-patch")?;
         s.click("mix-0-expand")?;

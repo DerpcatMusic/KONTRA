@@ -167,6 +167,17 @@ fn put_one(plan: &mut Plan, edit: &MixerEdit) -> bool {
                 .is_some(),
             _ => false,
         },
+        E::SlotParam {
+            rack,
+            slot,
+            param,
+            norm,
+        } => match plan.slot_mut(crate::state::live(rack), slot) {
+            Some(Some(effect)) => {
+                kontra_engine::edit::apply_effect_param_norm(effect, param, norm).is_some()
+            }
+            _ => false,
+        },
         E::Empty { rack, slot } => plan
             .slot_mut(crate::state::live(rack), slot)
             .map(|s| *s = None)
@@ -252,6 +263,21 @@ fn show(model: &mut MixerModel, edit: &MixerEdit) {
                     rack,
                     slot,
                     &SlotNote::Edit(SlotEdit::Send { send, level }),
+                );
+            }
+        }
+        E::SlotParam {
+            rack,
+            slot,
+            param,
+            norm,
+        } => {
+            if let Some(rack) = slot_at(rack) {
+                apply_slot(
+                    model,
+                    rack,
+                    slot,
+                    &SlotNote::Edit(SlotEdit::Param { param, norm }),
                 );
             }
         }
@@ -441,6 +467,16 @@ impl Mixer {
                     send,
                     level,
                 },
+                SlotEdit::Param { param, norm } => MixerEdit::SlotParam {
+                    rack: saved,
+                    slot,
+                    param,
+                    norm: if norm.is_finite() {
+                        norm.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
+                },
             });
         }
         apply_slot(&mut self.model, rack, slot, &SlotNote::Edit(edit));
@@ -472,6 +508,24 @@ impl Mixer {
             });
         }
         apply_slot(&mut self.model, rack, slot, &SlotNote::Kind(kind));
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Updates the reflected parameters shown for one insert slot after a live knob edit.
+    pub fn refresh_slot_params(
+        &mut self,
+        rack: MixerRack,
+        slot: u8,
+        params: Vec<kontra_protocol::mixer::FxParam>,
+    ) {
+        for strip in &mut self.model.strips {
+            let own = strip.rack;
+            for insert in &mut strip.inserts {
+                if insert.slot == slot && insert.rack.or(own) == Some(rack) {
+                    insert.params = params.clone();
+                }
+            }
+        }
         self.revision = self.revision.saturating_add(1);
     }
 
@@ -554,7 +608,19 @@ fn apply_slot(model: &mut MixerModel, rack: MixerRack, slot: u8, note: &SlotNote
         };
         match note {
             SlotNote::Edit(SlotEdit::Bypass(on)) => insert.bypassed = *on,
+            SlotNote::Edit(SlotEdit::Param { param, norm }) => {
+                if let Some(p) = insert.params.iter_mut().find(|p| p.id == *param) {
+                    p.norm = norm.clamp(0.0, 1.0);
+                }
+            }
             SlotNote::Kind(kind) => {
+                let params = kind
+                    .as_deref()
+                    .and_then(|k| {
+                        crate::kinds::unit(k, rack_at(rack).unwrap_or(ir::RackAt::MainBus))
+                    })
+                    .map(|e| crate::channel_mixer::reflect_slot_params(&e))
+                    .unwrap_or_default();
                 *insert = InsertSlot {
                     slot,
                     name: kind.clone().unwrap_or_default(),
@@ -562,6 +628,7 @@ fn apply_slot(model: &mut MixerModel, rack: MixerRack, slot: u8, note: &SlotNote
                     bypassed: false,
                     rack: insert.rack,
                     from: std::mem::take(&mut insert.from),
+                    params,
                 };
                 // A tap names a send effect and the slot that feeds it.
                 strip.sends.retain(|s| {
@@ -831,6 +898,7 @@ fn slots(effects: &[Option<ir::Effect>]) -> Vec<InsertSlot> {
                     slot,
                     name: effect_name(&e.kind).to_owned(),
                     bypassed: e.bypass,
+                    params: crate::channel_mixer::reflect_slot_params(e),
                     ..InsertSlot::default()
                 },
                 None => InsertSlot {

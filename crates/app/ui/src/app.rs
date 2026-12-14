@@ -61,6 +61,12 @@ pub struct App {
     pub stats: Stats,
     pub master: f64,
     pub level: f64,
+    /// True stereo Master peak meter `[L, R]` (`0.0..=1.0`).
+    pub master_level: [f64; 2],
+    /// Rack-level console mixer channels (`Ch 1`..`Ch 16`) + Master inserts.
+    pub console: kontra_protocol::mixer::ConsoleMixer,
+    /// Per-channel stereo peak meters (`Ch 1`..`Ch 16`, `0.0..=1.0`).
+    pub channel_levels: [[f64; 2]; kontra_protocol::MIXER_CHANNELS],
     pub report: Vec<String>,
     pub report_latent: Vec<String>,
     pub midi_thru: bool,
@@ -324,6 +330,11 @@ pub struct View {
     /// The docked mixer's height, dragged at its top edge; 0 is content-derived.
     pub mixer_height: f64,
     pub mixer_wide: bool,
+    /// Which mixer insert slot currently has the compact Small FX UI open.
+    pub open_fx: Option<OpenFx>,
+    /// Set for one frame when [`View::dismiss`] consumed Escape on a menu or sheet,
+    /// preventing double-dismissing the floating FX popup in the same keypress.
+    pub esc_consumed: bool,
     pub report_search: String,
     pub report_open: Option<usize>,
     pub report_developer: bool,
@@ -352,10 +363,28 @@ pub struct View {
 }
 
 impl View {
-    /// Escape: closes the open menu, else the open sheet.
+    /// Escape: closes the open menu, else the open sheet, else the open small FX UI.
     pub fn dismiss(&mut self) -> bool {
-        self.menu.take().is_some() || self.sheet.take().is_some()
+        if self.menu.take().is_some() || self.sheet.take().is_some() {
+            self.esc_consumed = true;
+            return true;
+        }
+        self.open_fx.take().is_some()
     }
+}
+
+/// Which mixer insert slot currently has the Studio One-style Small FX UI open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OpenFx {
+    Console {
+        target: kontra_protocol::mixer::ConsoleTarget,
+        slot: u8,
+    },
+    Patch {
+        part: usize,
+        rack: kontra_protocol::mixer::MixerRack,
+        slot: u8,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -453,6 +482,46 @@ pub enum Action {
         rack: kontra_protocol::mixer::MixerRack,
         slot: u8,
         ty: Option<u16>,
+    },
+    /// Add/reveal the next rack mixer channel (`Ch 2`..`Ch 16`).
+    ConsoleAddChannel,
+    /// Remove/reset rack mixer channel `channel` (`channel > 0`).
+    ConsoleRemoveChannel(u8),
+    ConsoleVolume {
+        channel: u8,
+        db: f64,
+    },
+    ConsolePan {
+        channel: u8,
+        pan: f64,
+    },
+    ConsoleMute {
+        channel: u8,
+        mute: bool,
+    },
+    ConsoleSolo {
+        channel: u8,
+        solo: bool,
+    },
+    ConsoleRoute {
+        channel: u8,
+        route: kontra_protocol::mixer::ChannelRoute,
+    },
+    ConsoleFxSwap {
+        target: kontra_protocol::mixer::ConsoleTarget,
+        slot: u8,
+        ty: Option<u16>,
+    },
+    ConsoleFxBypass {
+        target: kontra_protocol::mixer::ConsoleTarget,
+        slot: u8,
+        bypassed: bool,
+    },
+    ConsoleFxParam {
+        target: kontra_protocol::mixer::ConsoleTarget,
+        slot: u8,
+        param: u16,
+        norm: f32,
     },
     Channel(usize, u8),
     Output(usize, u8),
@@ -622,6 +691,8 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
         middle.push(edge(ui));
     }
     let modal = app.pick.is_some() || app.view.sheet.is_some();
+    let prev_open_fx = app.view.open_fx;
+    let had_menu = app.view.menu.is_some() || std::mem::take(&mut app.view.esc_consumed);
     let rack_w = app.width - width;
     let work = main(ui, app, &mut out).grow(1).min_w(0).min_h(0);
     let mut column = vec![work];
@@ -629,6 +700,12 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
         column.push(edge);
         column.push(dock);
     }
+    let fx_just_opened = app.view.open_fx.is_some() && app.view.open_fx != prev_open_fx;
+    let fx_floating = if modal {
+        None
+    } else {
+        mixer::fx_popup(ui, app, fx_just_opened, had_menu, &mut out)
+    };
     let keyboard = keys(ui, app, rack_w, &mut out);
     column.push(rule());
     column.push(keyboard.shrink(0).fill(surface()).id("keyboard-bar"));
@@ -678,7 +755,13 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
             };
             stack![base, scrim].w(Len::Pct(100.)).h(Len::Pct(100.))
         }
-        None => base,
+        None => match fx_floating {
+            Some((fx_card, Some(swap_pop))) => stack![base, fx_card, swap_pop]
+                .w(Len::Pct(100.))
+                .h(Len::Pct(100.)),
+            Some((fx_card, None)) => stack![base, fx_card].w(Len::Pct(100.)).h(Len::Pct(100.)),
+            None => base,
+        },
     };
     Response {
         el: stack![el]

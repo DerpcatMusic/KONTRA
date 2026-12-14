@@ -174,6 +174,35 @@ pub enum Command {
     SwapGroup(Box<GroupSwap>),
     /// Atomic structural swap of one recompiled script slot VM + updated Plan.
     SwapScript(Box<ScriptSwap>),
+    /// Updates one rack mixer channel's smoothed gain, pan, mute/solo silence, and route.
+    ConsoleMix {
+        channel: u8,
+        gain: f32,
+        pan: f32,
+        silent: bool,
+        route: kontra_protocol::mixer::ChannelRoute,
+    },
+    /// Swaps the insert FX rack on a rack mixer channel or Master (old rack retired off-thread).
+    ConsoleFxSwap {
+        target: kontra_protocol::mixer::ConsoleTarget,
+        rack: Option<Box<kontra_engine::EffectRack>>,
+    },
+    /// Toggles bypass on one insert slot of a rack mixer channel or Master (zero alloc).
+    ConsoleFxBypass {
+        target: kontra_protocol::mixer::ConsoleTarget,
+        slot: u8,
+        bypassed: bool,
+    },
+    /// Writes a normalized parameter value (`0..=1`) to one insert slot of a mixer channel or Master (zero alloc).
+    ConsoleFxParam {
+        target: kontra_protocol::mixer::ConsoleTarget,
+        slot: u8,
+        param: u16,
+        norm: f32,
+    },
+    /// Bitmask of host-active stereo output pairs (`bit i` = `st.(i+1)` active).
+    /// Channels targeting an inactive output pair fold cleanly into Master.
+    ActiveOutputs(u16),
 }
 
 pub struct GroupSwap {

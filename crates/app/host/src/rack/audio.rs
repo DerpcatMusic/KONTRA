@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use kontra_engine::{
-    Engine, EnginePar, MultiBridge, Play, RenderMode, SampleTime, Text, Timed, ir,
+    EffectRack, Engine, EnginePar, MultiBridge, Play, RenderMode, SampleTime, Text, Timed, ir,
 };
+use kontra_protocol::mixer::{ChannelRoute, ConsoleTarget};
 use kontra_protocol::{
     MAX_PARTS, Meters, PERF_STAGES, PerfCollector, PerfStage, Ring, Slowest, Stats,
 };
@@ -558,6 +559,35 @@ impl MultiBridge for RackMultiBridge<'_> {
     }
 }
 
+/// Audio-thread state for one rack-level stereo mixer channel (`Ch 1`..`Ch 16`).
+struct ConsoleChannelDsp {
+    gain: f32,
+    pan: f32,
+    silent: bool,
+    route: ChannelRoute,
+    cur_l: f32,
+    cur_r: f32,
+    fx: Option<Box<EffectRack>>,
+}
+
+impl ConsoleChannelDsp {
+    fn new(index: usize) -> Self {
+        Self {
+            gain: 1.0,
+            pan: 0.0,
+            silent: false,
+            route: if index == 0 {
+                ChannelRoute::Master
+            } else {
+                ChannelRoute::Direct
+            },
+            cur_l: 1.0,
+            cur_r: 1.0,
+            fx: None,
+        }
+    }
+}
+
 /// The audio side: renders every part into its output pair.
 pub struct RackAudio {
     channels: Arc<Channels>,
@@ -612,6 +642,15 @@ pub struct RackAudio {
     rt_pool: Box<dyn Any + Send + Sync>,
     /// Pre-allocated per-part stereo scratch buffers for multi-part parallel rendering.
     part_scratch: Vec<PartScratch>,
+    /// Rack-level stereo mixer channels (`Ch 1`..`Ch 16`) with live insert FX racks.
+    console_channels: [ConsoleChannelDsp; OUTPUTS],
+    /// Master bus insert FX rack (runs pre-master-fader on `master_buf`).
+    master_fx: Option<Box<EffectRack>>,
+    /// Pre-allocated Master bus summation buffer (`len == scratch.len()`).
+    master_buf: Box<[[f32; 2]]>,
+    /// Bitmask of host-active stereo output pairs (`bit i` = `st.(i+1)` active).
+    /// Direct channels whose bit is 0 fold cleanly into Master.
+    active_outputs_mask: u16,
 }
 
 const _: () = assert!(
@@ -672,7 +711,28 @@ impl RackAudio {
             dirty_frames: [0; OUTPUTS],
             rt_pool: Engine::new_rt_pool_handle(),
             part_scratch: (0..MAX_PARTS).map(|_| PartScratch::new(block)).collect(),
+            console_channels: std::array::from_fn(ConsoleChannelDsp::new),
+            master_fx: None,
+            master_buf: vec![[0.0; 2]; block].into_boxed_slice(),
+            active_outputs_mask: u16::MAX,
         }
+    }
+
+    /// Sets the bitmask of stereo output pairs currently active in the host
+    /// (`bit i` = `st.(i+1)` active). Channels targeting an inactive pair fold
+    /// cleanly into Master before Master FX and Master gain.
+    pub fn set_active_outputs(&mut self, mask: u16) {
+        self.active_outputs_mask = mask | 1;
+    }
+
+    /// True while any rack mixer channel FX or Master FX has an active audio tail.
+    #[must_use]
+    pub fn has_ringing_fx(&self) -> bool {
+        self.master_fx.as_ref().is_some_and(|r| !r.is_asleep())
+            || self
+                .console_channels
+                .iter()
+                .any(|c| c.fx.as_ref().is_some_and(|r| !r.is_asleep()))
     }
 
     /// Consumes the sticky audio→control wake flag (non-blocking, RT-safe).
@@ -919,6 +979,7 @@ impl RackAudio {
         if block > self.scratch.len() {
             (self.outputs, self.scratch, self.stem_scratch, self.tail) = alloc_buffers(block);
             self.part_scratch = (0..MAX_PARTS).map(|_| PartScratch::new(block)).collect();
+            self.master_buf = vec![[0.0; 2]; block].into_boxed_slice();
             self.dirty_outputs = 0;
             self.dirty_frames = [0; OUTPUTS];
         }
@@ -1448,10 +1509,8 @@ impl RackAudio {
                 pan_gains(p.mix.gain, p.mix.pan)
             };
             let (l0, r0) = (p.cur_l, p.cur_r);
-            let (m0, m1) = (master_start, master_tgt);
             let alpha = self.mix_smooth;
-            let settled =
-                (l0 - tgt_l).abs() <= 1e-6 && (r0 - tgt_r).abs() <= 1e-6 && (m0 - m1).abs() <= 1e-6;
+            let settled = (l0 - tgt_l).abs() <= 1e-6 && (r0 - tgt_r).abs() <= 1e-6;
             let active_gain = l0 != 0.0 || r0 != 0.0 || tgt_l != 0.0 || tgt_r != 0.0;
             let mut end_lr = None;
             if active_gain {
@@ -1473,7 +1532,7 @@ impl RackAudio {
                             stem_buf.get(..frames),
                         ) {
                             if settled {
-                                mix_into(out, src, tgt_l, tgt_r, m1, peak);
+                                mix_into(out, src, tgt_l, tgt_r, 1.0, peak);
                                 end_lr = Some((tgt_l, tgt_r));
                             } else {
                                 end_lr = Some(mix_into_ramped(
@@ -1481,7 +1540,7 @@ impl RackAudio {
                                     src,
                                     (l0, tgt_l),
                                     (r0, tgt_r),
-                                    (m0, m1),
+                                    (1.0, 1.0),
                                     alpha,
                                     peak,
                                 ));
@@ -1498,7 +1557,7 @@ impl RackAudio {
                     single_src,
                 ) {
                     if settled {
-                        mix_into(out, src, tgt_l, tgt_r, m1, peak);
+                        mix_into(out, src, tgt_l, tgt_r, 1.0, peak);
                         end_lr = Some((tgt_l, tgt_r));
                     } else {
                         end_lr = Some(mix_into_ramped(
@@ -1506,7 +1565,7 @@ impl RackAudio {
                             src,
                             (l0, tgt_l),
                             (r0, tgt_r),
-                            (m0, m1),
+                            (1.0, 1.0),
                             alpha,
                             peak,
                         ));
@@ -1588,7 +1647,7 @@ impl RackAudio {
                             out,
                             src,
                             (f.cur_l, f.cur_r),
-                            (master_start, master_tgt),
+                            (1.0, 1.0),
                             alpha,
                             start_left,
                             total,
@@ -1609,7 +1668,7 @@ impl RackAudio {
                         out,
                         tail,
                         (f.cur_l, f.cur_r),
-                        (master_start, master_tgt),
+                        (1.0, 1.0),
                         alpha,
                         start_left,
                         total,
@@ -1644,30 +1703,153 @@ impl RackAudio {
         if let (Some((Play::Running, quarters, _)), Some(bpm)) = (&mut self.transport, self.tempo) {
             *quarters += frames as f64 / self.rate * f64::from(bpm) / 60.0;
         }
+        let t_master = profiling.then(std::time::Instant::now);
+        let tempo_bpm = self.tempo.unwrap_or(120.0);
+        let mut master_written = false;
+        let mut final_outputs: u16 = 0;
+        let master_settled = (master_start - master_tgt).abs() <= 1e-6;
+        let master_unity = master_settled && (master_tgt - 1.0).abs() <= 1e-6;
+        for idx in 0..OUTPUTS {
+            let has_in = (written_outputs & (1u16 << idx)) != 0;
+            let Some(ch) = self.console_channels.get_mut(idx) else {
+                continue;
+            };
+            let fx_awake = ch.fx.as_ref().is_some_and(|r| !r.is_asleep());
+            let ext_gain = self.output_gains.get(idx).copied().unwrap_or(1.0);
+            let (tgt_l, tgt_r) = if ch.silent {
+                (0.0, 0.0)
+            } else {
+                pan_gains(ch.gain * ext_gain, ch.pan)
+            };
+            if !has_in && !fx_awake {
+                ch.cur_l = advance_smooth(ch.cur_l, tgt_l, alpha, frames);
+                ch.cur_r = advance_smooth(ch.cur_r, tgt_r, alpha, frames);
+                continue;
+            }
+            let Some(buf) = self.outputs.get_mut(idx).and_then(|o| o.get_mut(..frames)) else {
+                continue;
+            };
+            if !has_in {
+                buf.fill([0.0; 2]);
+            }
+            if let Some(rack) = ch.fx.as_mut() {
+                rack.process_chunked(buf, tempo_bpm);
+            }
+            let (l0, r0) = (ch.cur_l, ch.cur_r);
+            let ch_settled = (l0 - tgt_l).abs() <= 1e-6 && (r0 - tgt_r).abs() <= 1e-6;
+            if ch_settled {
+                if (tgt_l - 1.0).abs() > 1e-6 || (tgt_r - 1.0).abs() > 1e-6 {
+                    for s in buf.iter_mut() {
+                        s[0] *= tgt_l;
+                        s[1] *= tgt_r;
+                    }
+                }
+                ch.cur_l = tgt_l;
+                ch.cur_r = tgt_r;
+            } else {
+                let mut gl = l0;
+                let mut gr = r0;
+                for s in buf.iter_mut() {
+                    gl += (tgt_l - gl) * alpha;
+                    gr += (tgt_r - gr) * alpha;
+                    s[0] *= gl;
+                    s[1] *= gr;
+                }
+                ch.cur_l = if (gl - tgt_l).abs() <= 1e-6 {
+                    tgt_l
+                } else {
+                    gl
+                };
+                ch.cur_r = if (gr - tgt_r).abs() <= 1e-6 {
+                    tgt_r
+                } else {
+                    gr
+                };
+            }
+            if let Some(ch_peak) = self.meters.channels.get_mut(idx) {
+                stereo_peak(buf, ch_peak);
+            }
+            let to_master = idx == 0
+                || ch.route == ChannelRoute::Master
+                || (self.active_outputs_mask & (1u16 << idx)) == 0;
+            if to_master {
+                if let Some(mbuf) = self.master_buf.get_mut(..frames) {
+                    if !master_written {
+                        mbuf.copy_from_slice(buf);
+                        master_written = true;
+                    } else {
+                        for (dst, src) in mbuf.iter_mut().zip(buf.iter()) {
+                            dst[0] += src[0];
+                            dst[1] += src[1];
+                        }
+                    }
+                }
+                if idx > 0 {
+                    buf.fill([0.0; 2]);
+                }
+            } else {
+                if !master_unity {
+                    if master_settled {
+                        for s in buf.iter_mut() {
+                            s[0] *= master_tgt;
+                            s[1] *= master_tgt;
+                        }
+                    } else {
+                        let mut mg = master_start;
+                        for s in buf.iter_mut() {
+                            mg += (master_tgt - mg) * alpha;
+                            s[0] *= mg;
+                            s[1] *= mg;
+                        }
+                    }
+                }
+                stereo_peak(buf, &mut self.meters.master);
+                final_outputs |= 1u16 << idx;
+            }
+        }
+        let master_fx_awake = self.master_fx.as_ref().is_some_and(|r| !r.is_asleep());
+        if master_written || master_fx_awake {
+            if let Some(mbuf) = self.master_buf.get_mut(..frames) {
+                if !master_written {
+                    mbuf.fill([0.0; 2]);
+                }
+                if let Some(rack) = self.master_fx.as_mut() {
+                    rack.process_chunked(mbuf, tempo_bpm);
+                }
+                if !master_unity {
+                    if master_settled {
+                        for s in mbuf.iter_mut() {
+                            s[0] *= master_tgt;
+                            s[1] *= master_tgt;
+                        }
+                    } else {
+                        let mut mg = master_start;
+                        for s in mbuf.iter_mut() {
+                            mg += (master_tgt - mg) * alpha;
+                            s[0] *= mg;
+                            s[1] *= mg;
+                        }
+                    }
+                }
+                if let Some(out0) = self.outputs.first_mut().and_then(|o| o.get_mut(..frames)) {
+                    out0.copy_from_slice(mbuf);
+                    stereo_peak(out0, &mut self.meters.master);
+                }
+            }
+            final_outputs |= 1u16;
+        } else if (written_outputs & 1) != 0
+            && let Some(out0) = self.outputs.first_mut().and_then(|o| o.get_mut(..frames))
+        {
+            out0.fill([0.0; 2]);
+        }
         self.cur_master = advance_smooth(master_start, master_tgt, self.mix_smooth, frames);
-        self.dirty_outputs = written_outputs;
-        let mut mark = written_outputs;
+        self.dirty_outputs = final_outputs;
+        let mut mark = final_outputs;
         while mark != 0 {
             let idx = mark.trailing_zeros() as usize;
             mark &= mark - 1;
             if let Some(slot) = self.dirty_frames.get_mut(idx) {
                 *slot = frames;
-            }
-        }
-        let t_master = profiling.then(std::time::Instant::now);
-        let mut peak_mask = written_outputs;
-        while peak_mask != 0 {
-            let idx = peak_mask.trailing_zeros() as usize;
-            peak_mask &= peak_mask - 1;
-            let gain = self.output_gains.get(idx).copied().unwrap_or(1.0);
-            if let Some(o) = self.outputs.get_mut(idx).and_then(|o| o.get_mut(..frames)) {
-                if (gain - 1.0).abs() > 1e-6 {
-                    for s in o.iter_mut() {
-                        s[0] *= gain;
-                        s[1] *= gain;
-                    }
-                }
-                stereo_peak(o, &mut self.meters.master);
             }
         }
         if profiling && let Some(master) = self.outputs.first().and_then(|o| o.get(..frames)) {
@@ -1739,14 +1921,43 @@ impl RackAudio {
             | Command::OutputGains(_)
             | Command::MidiPorts(_)
             | Command::CcRoute { .. }
-            | Command::ClearCcRoutes => None,
+            | Command::ClearCcRoutes
+            | Command::ConsoleMix { .. }
+            | Command::ConsoleFxSwap { .. }
+            | Command::ConsoleFxBypass { .. }
+            | Command::ConsoleFxParam { .. }
+            | Command::ActiveOutputs(_) => None,
+        }
+    }
+
+    /// Bitmask bit for commands mutating a console channel (`bit idx`) or Master (`bit OUTPUTS`).
+    fn console_bit(cmd: &Command) -> Option<u32> {
+        match *cmd {
+            Command::ConsoleMix { channel, .. } => Some(1u32 << usize::from(channel).min(OUTPUTS)),
+            Command::ConsoleFxSwap { target, .. }
+            | Command::ConsoleFxBypass { target, .. }
+            | Command::ConsoleFxParam { target, .. } => Some(match target {
+                ConsoleTarget::Channel(idx) => 1u32 << usize::from(idx).min(OUTPUTS),
+                ConsoleTarget::Master => 1u32 << OUTPUTS,
+            }),
+            _ => None,
         }
     }
 
     /// Per-command room check: only requires space in the return ring(s) `cmd` writes to.
-    fn can_execute(&self, cmd: &Command, blocked: &[bool; MAX_PARTS]) -> bool {
+    fn can_execute(
+        &self,
+        cmd: &Command,
+        blocked: &[bool; MAX_PARTS],
+        console_blocked: u32,
+    ) -> bool {
         if let Some(part) = Self::mutated_part(cmd)
             && blocked.get(part).copied().unwrap_or(false)
+        {
+            return false;
+        }
+        if let Some(bit) = Self::console_bit(cmd)
+            && (console_blocked & bit) != 0
         {
             return false;
         }
@@ -1767,6 +1978,7 @@ impl RackAudio {
             Command::ReadEdit(_) => !ch.edit_frames.is_full(),
             Command::SwapGroup(_) => !ch.retired_groups.is_full(),
             Command::SwapScript(_) => !ch.retired_scripts.is_full(),
+            Command::ConsoleFxSwap { .. } => !ch.retired_racks.is_full(),
             Command::Sound { .. } => !ch.sounds.is_full(),
             Command::ControlText { .. } | Command::DropItem { .. } => !ch.typed.is_full(),
             Command::Control { .. }
@@ -1789,7 +2001,11 @@ impl RackAudio {
             | Command::OutputGains(_)
             | Command::MidiPorts(_)
             | Command::CcRoute { .. }
-            | Command::ClearCcRoutes => true,
+            | Command::ClearCcRoutes
+            | Command::ConsoleMix { .. }
+            | Command::ConsoleFxBypass { .. }
+            | Command::ConsoleFxParam { .. }
+            | Command::ActiveOutputs(_) => true,
         }
     }
 
@@ -1797,9 +2013,10 @@ impl RackAudio {
         &mut self,
         command: Command,
         blocked: &mut [bool; MAX_PARTS],
+        console_blocked: &mut u32,
         next: &mut Vec<Command>,
     ) {
-        if self.can_execute(&command, blocked) {
+        if self.can_execute(&command, blocked, *console_blocked) {
             self.execute_command(command);
         } else {
             if let Some(part) = Self::mutated_part(&command)
@@ -1807,23 +2024,27 @@ impl RackAudio {
             {
                 *b = true;
             }
+            if let Some(bit) = Self::console_bit(&command) {
+                *console_blocked |= bit;
+            }
             next.push(command);
         }
     }
 
     fn apply_commands(&mut self) {
         let mut blocked = [false; MAX_PARTS];
+        let mut console_blocked = 0u32;
         let mut prev = std::mem::take(&mut self.stalled);
         let mut next = std::mem::take(&mut self.stalled_next);
         next.clear();
         for command in prev.drain(..) {
-            self.dispatch_or_defer(command, &mut blocked, &mut next);
+            self.dispatch_or_defer(command, &mut blocked, &mut console_blocked, &mut next);
         }
         while next.len() < next.capacity() {
             let Some(command) = self.channels.commands.recv() else {
                 break;
             };
-            self.dispatch_or_defer(command, &mut blocked, &mut next);
+            self.dispatch_or_defer(command, &mut blocked, &mut console_blocked, &mut next);
         }
         (self.stalled, self.stalled_next) = (next, prev);
     }
@@ -2019,6 +2240,94 @@ impl RackAudio {
             Command::ClearCcRoutes => {
                 self.cc_routes.fill(None);
                 self.active_cc_routes = 0;
+            }
+            Command::ConsoleMix {
+                channel,
+                gain,
+                pan,
+                silent,
+                route,
+            } => {
+                if let Some(ch) = self.console_channels.get_mut(usize::from(channel)) {
+                    ch.gain = if gain.is_finite() {
+                        gain.clamp(0.0, 16.0)
+                    } else {
+                        1.0
+                    };
+                    ch.pan = if pan.is_finite() {
+                        pan.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    ch.silent = silent;
+                    ch.route = if channel == 0 {
+                        ChannelRoute::Master
+                    } else {
+                        route
+                    };
+                }
+            }
+            Command::ConsoleFxSwap { target, rack } => {
+                let slot = match target {
+                    ConsoleTarget::Channel(idx) => self
+                        .console_channels
+                        .get_mut(usize::from(idx))
+                        .map(|c| &mut c.fx),
+                    ConsoleTarget::Master => Some(&mut self.master_fx),
+                };
+                if let Some(slot) = slot {
+                    if let Some(old) = std::mem::replace(slot, rack) {
+                        send_return(
+                            &self.channels.retired_racks,
+                            &self.channels.wake_tick,
+                            &mut self.dropped,
+                            old,
+                        );
+                    }
+                } else if let Some(unused) = rack {
+                    send_return(
+                        &self.channels.retired_racks,
+                        &self.channels.wake_tick,
+                        &mut self.dropped,
+                        unused,
+                    );
+                }
+            }
+            Command::ConsoleFxBypass {
+                target,
+                slot,
+                bypassed,
+            } => {
+                let fx = match target {
+                    ConsoleTarget::Channel(idx) => self
+                        .console_channels
+                        .get_mut(usize::from(idx))
+                        .and_then(|c| c.fx.as_mut()),
+                    ConsoleTarget::Master => self.master_fx.as_mut(),
+                };
+                if let Some(rack) = fx {
+                    rack.set_slot_bypass(usize::from(slot), bypassed);
+                }
+            }
+            Command::ConsoleFxParam {
+                target,
+                slot,
+                param,
+                norm,
+            } => {
+                let fx = match target {
+                    ConsoleTarget::Channel(idx) => self
+                        .console_channels
+                        .get_mut(usize::from(idx))
+                        .and_then(|c| c.fx.as_mut()),
+                    ConsoleTarget::Master => self.master_fx.as_mut(),
+                };
+                if let Some(rack) = fx {
+                    rack.set_slot_param(usize::from(slot), param, norm);
+                }
+            }
+            Command::ActiveOutputs(mask) => {
+                self.set_active_outputs(mask);
             }
             Command::Tempo(bpm) => self.set_tempo(bpm),
             Command::Panic => self.panic(),
@@ -2640,6 +2949,9 @@ fn edit_slot(
             }
         }
         (SlotEdit::Send { .. }, _) => {}
+        (SlotEdit::Param { param, norm }, _) => {
+            let _ = kontra_engine::edit::apply_effect_param_norm(effect, param, norm);
+        }
     }
 }
 

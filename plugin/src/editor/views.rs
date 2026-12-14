@@ -44,6 +44,9 @@ pub(crate) fn rack() -> String {
             preset: None,
             modified: false,
             note_length: false,
+            sound_edits: Vec::new(),
+            editor_ops: Vec::new(),
+            direct_controls: Vec::new(),
         })
         .collect();
     Saved::new(parts).write()

@@ -279,6 +279,7 @@ impl Rack {
         let revision = info.sounds.revision + 1;
         info.sounds = crate::sound::Sounds::new(self.rate, engine.group_sounds());
         info.sounds.revision = revision;
+        info.editor_state.clear_for_recall();
         let mixer_rev = info.mixer.revision + 1;
         // The recalled plan holds what the part loaded with: the player's
         // mixer edits since go over it again.
@@ -322,6 +323,7 @@ impl Rack {
         // Its waveform displays keep the zone samples they show.
         let waves = old.view.as_mut().map(|v| std::mem::take(&mut v.waves));
         let view = view.map(|v| v.with_waves(waves.unwrap_or_default()));
+        old.editor_state.clear_for_recall();
         let info = Part {
             recall: engine.recall_law(),
             sounds: crate::sound::Sounds::new(self.rate, engine.group_sounds()),

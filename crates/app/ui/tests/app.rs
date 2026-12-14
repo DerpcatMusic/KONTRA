@@ -2129,3 +2129,342 @@ fn a_strip_output_menu_reroutes_its_bus_and_its_labels_tip_on_hover() {
         "a read-only strip has no output menu"
     );
 }
+
+#[test]
+fn console_mixer_channels_and_small_fx_ui_knobs_emit_actions_and_pass_audit() {
+    use kontra_protocol::mixer::{
+        ChannelRoute, ConsoleChannel, ConsoleMixer, ConsoleTarget, FxParam, InsertSlot, SlotChoice,
+    };
+
+    let kinds = vec![
+        SlotChoice {
+            ty: 0,
+            name: "Compressor".into(),
+            empty: false,
+        },
+        SlotChoice {
+            ty: 1,
+            name: "Limiter".into(),
+            empty: false,
+        },
+        SlotChoice {
+            ty: 2,
+            name: "Reverb".into(),
+            empty: false,
+        },
+    ];
+    let comp_params = vec![
+        FxParam {
+            id: 0,
+            name: "Threshold".into(),
+            norm: 0.65,
+            default_norm: 0.75,
+            display: "-18.0 dB".into(),
+        },
+        FxParam {
+            id: 1,
+            name: "Ratio".into(),
+            norm: 0.4,
+            default_norm: 0.25,
+            display: "4.0:1".into(),
+        },
+        FxParam {
+            id: 2,
+            name: "Attack".into(),
+            norm: 0.25,
+            default_norm: 0.2,
+            display: "8.0 ms".into(),
+        },
+        FxParam {
+            id: 3,
+            name: "Release".into(),
+            norm: 0.45,
+            default_norm: 0.35,
+            display: "120 ms".into(),
+        },
+        FxParam {
+            id: 4,
+            name: "Makeup".into(),
+            norm: 0.55,
+            default_norm: 0.33,
+            display: "+2.5 dB".into(),
+        },
+        FxParam {
+            id: 5,
+            name: "Mix".into(),
+            norm: 1.0,
+            default_norm: 1.0,
+            display: "100%".into(),
+        },
+    ];
+
+    let mut ui = kontra_ui::ui();
+    let mut app = App {
+        parts: vec![Part {
+            name: "Piano".into(),
+            output: 1,
+            ..Part::default()
+        }],
+        console: ConsoleMixer {
+            channels: vec![
+                ConsoleChannel {
+                    index: 0,
+                    name: "Ch 1".into(),
+                    visible: true,
+                    route: ChannelRoute::Master,
+                    inserts: vec![
+                        InsertSlot {
+                            slot: 0,
+                            name: "Compressor".into(),
+                            empty: false,
+                            bypassed: false,
+                            rack: None,
+                            from: String::new(),
+                            params: comp_params,
+                        },
+                        InsertSlot {
+                            slot: 1,
+                            empty: true,
+                            ..InsertSlot::default()
+                        },
+                    ],
+                    ..ConsoleChannel::default()
+                },
+                ConsoleChannel {
+                    index: 1,
+                    name: "Ch 2".into(),
+                    visible: true,
+                    route: ChannelRoute::Direct,
+                    inserts: vec![InsertSlot {
+                        slot: 0,
+                        empty: true,
+                        ..InsertSlot::default()
+                    }],
+                    ..ConsoleChannel::default()
+                },
+                ConsoleChannel {
+                    index: 2,
+                    name: "Ch 3".into(),
+                    visible: false,
+                    route: ChannelRoute::Direct,
+                    ..ConsoleChannel::default()
+                },
+            ],
+            master: ConsoleChannel {
+                index: 0,
+                name: "Master".into(),
+                visible: true,
+                route: ChannelRoute::Master,
+                inserts: vec![
+                    InsertSlot {
+                        slot: 0,
+                        name: "Limiter".into(),
+                        empty: false,
+                        bypassed: false,
+                        rack: None,
+                        from: String::new(),
+                        params: vec![FxParam {
+                            id: 0,
+                            name: "Ceiling".into(),
+                            norm: 0.9,
+                            default_norm: 0.95,
+                            display: "-0.3 dB".into(),
+                        }],
+                    },
+                    InsertSlot {
+                        slot: 1,
+                        empty: true,
+                        ..InsertSlot::default()
+                    },
+                ],
+                ..ConsoleChannel::default()
+            },
+            kinds,
+        },
+        view: app::View {
+            mixer_open: true,
+            open_fx: Some(app::OpenFx::Console {
+                target: ConsoleTarget::Channel(0),
+                slot: 0,
+            }),
+            ..app::View::default()
+        },
+        ..App::default()
+    };
+
+    // 1. Floating popup invariants across min, default, and wide sizes:
+    //    - Opening the Small FX UI does NOT shift Master or shrink the strip row.
+    //    - The popup floats above its anchor insert pill and stays inside the viewport.
+    for size in [
+        Size::new(940., 600.),
+        Size::new(1180., 780.),
+        Size::new(2124., 1404.),
+    ] {
+        app.view.open_fx = None;
+        frame_at(&mut ui, &mut app, size, Input::default(), 1. / 60.);
+        frame_at(&mut ui, &mut app, size, Input::default(), 1. / 60.);
+        let master_closed = ui.rect("mix-master").expect("mix-master drawn");
+        let scroll_closed = ui.rect("mixer-strip-scroll").expect("strip scroll drawn");
+        assert!(ui.rect("fx-micro-panel").is_none());
+
+        app.view.open_fx = Some(app::OpenFx::Console {
+            target: ConsoleTarget::Channel(0),
+            slot: 0,
+        });
+        frame_at(&mut ui, &mut app, size, Input::default(), 1. / 60.);
+        frame_at(&mut ui, &mut app, size, Input::default(), 1. / 60.);
+        let master_open = ui.rect("mix-master").expect("mix-master drawn");
+        let scroll_open = ui.rect("mixer-strip-scroll").expect("strip scroll drawn");
+        assert!(
+            (master_open.x - master_closed.x).abs() < 0.5
+                && (scroll_open.w - scroll_closed.w).abs() < 0.5,
+            "floating FX popup must not shift mixer strips or Master at {size:?}: closed=({scroll_closed:?}, {master_closed:?}) open=({scroll_open:?}, {master_open:?})"
+        );
+        let anchor = ui.rect("mix-ch-0-fx-0-ui").expect("anchor pill drawn");
+        let fx_panel = ui.rect("fx-micro-panel").expect("fx-micro-panel drawn");
+        assert!(
+            fx_panel.x >= -0.5
+                && fx_panel.y >= -0.5
+                && fx_panel.x + fx_panel.w <= size.w + 0.5
+                && fx_panel.y + fx_panel.h <= size.h + 0.5,
+            "floating FX popup fits cleanly inside viewport {size:?}: fx={fx_panel:?}"
+        );
+        assert!(
+            fx_panel.y + fx_panel.h <= anchor.y + 1.0,
+            "floating FX popup sits above anchor insert pill at {size:?}: fx={fx_panel:?} anchor={anchor:?}"
+        );
+        assert!(
+            ui.rect("fx-micro-p-0").is_some(),
+            "knob 0 rendered in floating FX popup at {size:?}"
+        );
+    }
+
+    // 2. Every fader (part, console channels, Master) lines up horizontally.
+    // Two frames at default size (900x600) so `app.width` and `Pin` settle after 2124x1404.
+    frame(&mut ui, &mut app, Input::default());
+    settle(&mut ui, &mut app);
+    let tops: Vec<f32> = [
+        "mix-0-volume",
+        "mix-ch-0-volume",
+        "mix-ch-1-volume",
+        "mix-master-volume",
+    ]
+    .iter()
+    .map(|id| surface(&ui, id).unwrap_or_else(|| panic!("{id} drawn")).1)
+    .collect();
+    assert!(
+        tops.iter().all(|y| (y - tops[0]).abs() < 0.5),
+        "console faders must align: {tops:?}"
+    );
+
+    // 3. Double-clicking a Small FX UI knob resets to default, emits ConsoleFxParam, and keeps popup open.
+    let moved = clicks(&mut ui, &mut app, "fx-micro-p-0", 2);
+    assert!(
+        moved.iter().any(|a| matches!(
+            a,
+            Action::ConsoleFxParam {
+                target: ConsoleTarget::Channel(0),
+                slot: 0,
+                param: 0,
+                ..
+            }
+        )),
+        "expected ConsoleFxParam on knob double-click: {moved:?}"
+    );
+    assert!(
+        app.view.open_fx.is_some(),
+        "knob interaction must keep floating FX popup open"
+    );
+
+    // 4. 1-click power LED toggles bypass on the insert pill without closing its popup.
+    let byp = click(&mut ui, &mut app, "mix-ch-0-fx-0-byp");
+    assert!(
+        byp.contains(&Action::ConsoleFxBypass {
+            target: ConsoleTarget::Channel(0),
+            slot: 0,
+            bypassed: true,
+        }),
+        "power LED must emit ConsoleFxBypass: {byp:?}"
+    );
+    assert!(
+        app.view.open_fx.is_some(),
+        "bypass LED on the open insert should keep its popup open"
+    );
+
+    // 5. Hoisted swap dropdown opens inside floating popup; Escape closes only the
+    //    swap menu on the first press and closes the FX popup on the second press.
+    click(&mut ui, &mut app, "fx-micro-swap");
+    assert_eq!(app.view.menu.as_deref(), Some("fx-micro-swap"));
+    assert!(
+        ui.rect("fx-micro-swap/list").is_some(),
+        "hoisted swap menu must paint above floating FX popup"
+    );
+    let esc_input = || Input {
+        keys: vec![KeyPress {
+            key: Key::Escape,
+            mods: Mods::default(),
+        }],
+        ..Default::default()
+    };
+    let _ = frame(&mut ui, &mut app, esc_input());
+    assert!(app.view.menu.is_none(), "first Escape closes swap dropdown");
+    assert!(
+        app.view.open_fx.is_some(),
+        "first Escape must NOT double-dismiss the floating FX popup"
+    );
+    let _ = frame(&mut ui, &mut app, esc_input());
+    assert!(
+        app.view.open_fx.is_none(),
+        "second Escape dismisses the floating FX popup"
+    );
+
+    // 6. Clicking Ch 2 route toggles Direct -> Master; clicking + Channel adds a channel.
+    let routed = click(&mut ui, &mut app, "mix-ch-1-route");
+    assert!(
+        routed.contains(&Action::ConsoleRoute {
+            channel: 1,
+            route: ChannelRoute::Master,
+        }),
+        "route chip must emit ConsoleRoute: {routed:?}"
+    );
+    let added = click(&mut ui, &mut app, "mixer-add-channel");
+    assert!(
+        added.contains(&Action::ConsoleAddChannel),
+        "+ Channel must emit ConsoleAddChannel: {added:?}"
+    );
+
+    // 7. Clicking Master insert pill opens Master's floating FX popup; clicking
+    //    close removes the popup on the exact click frame; clicking outside also dismisses.
+    click(&mut ui, &mut app, "mix-master-fx-0-ui");
+    settle(&mut ui, &mut app);
+    assert_eq!(
+        app.view.open_fx,
+        Some(app::OpenFx::Console {
+            target: ConsoleTarget::Master,
+            slot: 0,
+        })
+    );
+    assert!(ui.rect("fx-micro-panel").is_some());
+    // Click outside on the top work area to dismiss the floating popup.
+    let _ = frame(
+        &mut ui,
+        &mut app,
+        Input {
+            pointer: PointerInput {
+                pos: Some(pt(120., 120.)),
+                down: Buttons::PRIMARY,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let _ = frame(&mut ui, &mut app, Input::default());
+    assert!(
+        app.view.open_fx.is_none(),
+        "clicking outside floating FX popup must dismiss it"
+    );
+    assert!(
+        ui.rect("fx-micro-panel").is_none(),
+        "dismissed popup disappears immediately"
+    );
+}

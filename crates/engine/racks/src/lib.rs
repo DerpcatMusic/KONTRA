@@ -8,3 +8,6 @@ pub mod graph;
 pub mod group_racks;
 pub mod rack;
 pub mod voice_rack;
+
+/// Maximum inner span processed by [`rack::Rack`] per chunk.
+pub const MAX_SPAN: usize = kontra_effects::MAX_SPAN as usize;

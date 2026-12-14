@@ -176,6 +176,9 @@ struct Held {
 pub(crate) struct Mine {
     /// By rack slot: the last edit sent ([`crate::Shared::request_ui`]).
     sent: HashMap<usize, u64>,
+    /// Last rack-level console mixer edit sequence sent (`Action::Console*`),
+    /// preventing stale snapshots from snapping a mid-drag fader/knob back.
+    console_sent: u64,
     /// By `(rack slot, load generation)`: the library controls the player moved.
     /// Scoped by generation so a previous load's tweaks never stamp onto a
     /// newly loaded preset.
@@ -299,6 +302,9 @@ pub struct Snapshot {
     /// [`kontra_library::Prefs::next_channel`] and `own_output`.
     new_parts: (bool, bool),
     level: f32,
+    master_level: [f32; 2],
+    channel_levels: [[f32; 2]; kontra_protocol::MIXER_CHANNELS],
+    console: (u64, Arc<kontra_protocol::mixer::ConsoleMixer>),
     stats: Stats,
     readout: Readout,
     report: Vec<String>,
@@ -521,6 +527,12 @@ impl Snapshot {
             })
         });
         self.level = meters.master[0].max(meters.master[1]);
+        self.master_level = meters.master;
+        self.channel_levels = meters.channels;
+        let console_rev = rack.console_revision();
+        if self.console.0 != console_rev {
+            self.console = (console_rev, Arc::new(rack.console_mixer()));
+        }
         if let Some(s) = rack.stats() {
             self.readout.peak(&s, rack.rate());
             self.stats = s;
@@ -593,6 +605,13 @@ impl Snapshot {
             }
         }
         meter_bin(self.level).hash(&mut h);
+        meter_bin(self.master_level[0]).hash(&mut h);
+        meter_bin(self.master_level[1]).hash(&mut h);
+        for l in &self.channel_levels {
+            meter_bin(l[0]).hash(&mut h);
+            meter_bin(l[1]).hash(&mut h);
+        }
+        self.console.0.hash(&mut h);
         self.readout.shown().hash(&mut h);
         self.stats.voices.hash(&mut h);
         self.perf_profiling.hash(&mut h);
@@ -650,10 +669,13 @@ impl Snapshot {
         // Fast path: when Snapshot did not change since the last frame and no
         // held edit was released or Editor tab needs hydration, skip rebuilding
         // all `HashMap`/`Vec` state and cloning `report`/`pick`/`scan`.
+        let console_ready =
+            shown.console_rev != self.console.0 && mine.console_sent <= self.applied;
         if shown.last_seq == Some(self.snapshot_seq)
             && shown.last_hash == snap_hash
             && shown.last_applied == self.applied
             && shown.browser == self.libraries.0
+            && !console_ready
             && shown.last_report_len == self.report.len()
             && released.is_empty()
             && !needs_editor_hydrate
@@ -889,6 +911,17 @@ impl Snapshot {
             })
             .collect();
         app.level = f64::from(self.level);
+        app.master_level = [
+            f64::from(self.master_level[0]),
+            f64::from(self.master_level[1]),
+        ];
+        for (dst, src) in app.channel_levels.iter_mut().zip(&self.channel_levels) {
+            *dst = [f64::from(src[0]), f64::from(src[1])];
+        }
+        if shown.console_rev != self.console.0 && mine.console_sent <= self.applied {
+            app.console = (*self.console.1).clone();
+            shown.console_rev = self.console.0;
+        }
         let r = &self.readout;
         app.stats = app::Stats {
             cpu: r.cpu,
@@ -947,6 +980,7 @@ struct Shown {
     /// By rack slot: its load generation and editor snapshot revision (when populated).
     editors: HashMap<usize, (u64, Option<(u64, usize)>)>,
     browser: u64,
+    console_rev: u64,
     /// Snapshot sequence & content hash last copied into `app`.
     last_seq: Option<u64>,
     last_hash: u64,
@@ -1326,6 +1360,27 @@ pub fn apply(rack: &mut Rack, edit: Edit) {
         match edit.action {
             Action::Panic => rack.panic(),
             Action::CcLearnCancel => rack.cancel_cc_learn(),
+            Action::ConsoleAddChannel => {
+                let _ = rack.add_console_channel();
+            }
+            Action::ConsoleRemoveChannel(ch) => rack.remove_console_channel(ch),
+            Action::ConsoleVolume { channel, db } => rack.set_console_volume(channel, db as f32),
+            Action::ConsolePan { channel, pan } => rack.set_console_pan(channel, pan as f32),
+            Action::ConsoleMute { channel, mute } => rack.set_console_mute(channel, mute),
+            Action::ConsoleSolo { channel, solo } => rack.set_console_solo(channel, solo),
+            Action::ConsoleRoute { channel, route } => rack.set_console_route(channel, route),
+            Action::ConsoleFxSwap { target, slot, ty } => rack.swap_console_fx(target, slot, ty),
+            Action::ConsoleFxBypass {
+                target,
+                slot,
+                bypassed,
+            } => rack.set_console_fx_bypass(target, slot, bypassed),
+            Action::ConsoleFxParam {
+                target,
+                slot,
+                param,
+                norm,
+            } => rack.set_console_fx_param(target, slot, param, norm),
             _ => {}
         }
         return;
@@ -2097,12 +2152,28 @@ impl morf::host::View for KontraView {
                     self.dragging = Some((id, value));
                 }
             }
+            let is_console = matches!(
+                action,
+                Action::ConsoleAddChannel
+                    | Action::ConsoleRemoveChannel(_)
+                    | Action::ConsoleVolume { .. }
+                    | Action::ConsolePan { .. }
+                    | Action::ConsoleMute { .. }
+                    | Action::ConsoleSolo { .. }
+                    | Action::ConsoleRoute { .. }
+                    | Action::ConsoleFxSwap { .. }
+                    | Action::ConsoleFxBypass { .. }
+                    | Action::ConsoleFxParam { .. }
+            );
             let noted = slot.map(|s| (s, action.clone()));
             let seq = p.shared.request_ui(Edit {
                 slot,
                 action,
                 seq: 0,
             });
+            if is_console {
+                mine.console_sent = mine.console_sent.max(seq);
+            }
             if let Some((slot, action)) = noted {
                 let generation = slot_gens
                     .iter()

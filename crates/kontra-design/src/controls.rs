@@ -12,10 +12,10 @@ use morf_kit_entry::{EntryOpts, EntryState};
 use crate::icons::{Icon, glyph};
 use crate::layout::{Response, a11y_button, a11y_role, activated, place_at, pointer_local};
 use crate::tokens::{
-    CONTROL, HAIR, LookSet, NOTCH, RADIUS_NONE, RADIUS_SMALL, SMALL, SPACE, TEXT, TIGHT,
-    WEIGHT_SEMIBOLD, accent, color_to_hsv, edges, fade, hairline, hex, hsv_hue_bar, hsv_sv_square,
-    hsv_to_srgb, ink, kit, kit_for_nudge, lift, on_color, palette, parse_hex, raised, secondary,
-    slider_lit_color, slider_thumb_color, srgb, warning, well,
+    CONTROL, HAIR, LookSet, MIXER_FX_KNOB_SIZE, NOTCH, RADIUS_NONE, RADIUS_SMALL, SMALL, SPACE,
+    TEXT, TIGHT, WEIGHT_SEMIBOLD, accent, color_to_hsv, edges, fade, hairline, hex, hsv_hue_bar,
+    hsv_sv_square, hsv_to_srgb, ink, kit, kit_for_nudge, lift, on_color, palette, parse_hex,
+    raised, secondary, slider_lit_color, slider_thumb_color, srgb, warning, well,
 };
 
 /// Top of KONTRA's wedge fader scale (+6 dB).
@@ -342,6 +342,37 @@ pub fn knob(
     default: f64,
 ) -> Response {
     let t = kit();
+    let mut v = Num::new(id, label, value, range, (default, readout));
+    let el = morf_kit_controls::knob(ui, &t, &mut v)
+        .style(KnobStyle {
+            arc: Tone::Accent,
+            captions: false,
+            ..KnobStyle::graphite()
+        })
+        .el()
+        .cursor(Cursor::NsResize)
+        .tip(format!("{label}: {readout}"))
+        .shrink(0);
+    Response {
+        changed: v.changed,
+        el,
+    }
+}
+
+/// Compact Studio One-style rotary FX knob with custom category accent sweep,
+/// radial pointer, and double-click reset for the Small FX UI.
+pub fn fx_knob(
+    ui: &mut Ui,
+    id: impl Into<Id>,
+    (label, readout): (&str, &str),
+    value: &mut f64,
+    range: RangeInclusive<f64>,
+    default: f64,
+    accent_color: Color,
+) -> Response {
+    let mut t = kit();
+    t.size.knob = MIXER_FX_KNOB_SIZE;
+    t.color.accent = accent_color;
     let mut v = Num::new(id, label, value, range, (default, readout));
     let el = morf_kit_controls::knob(ui, &t, &mut v)
         .style(KnobStyle {

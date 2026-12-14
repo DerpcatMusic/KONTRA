@@ -28,7 +28,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, TryLockErr
 use kontra_host::rack::{Event, Rack, RackAudio, RenderMode, Store, StoreConfig};
 use kontra_host::state::Saved;
 use kontra_host::view::Interfaces;
-use moose::core::LosslessEventRef;
+use moose::core::{BusActivation, BusRouting, LosslessEventRef};
 use moose::prelude::*;
 
 /// The build as About shows it (stamped by build.rs), with the changelog.
@@ -43,6 +43,70 @@ pub const BUILD: kontra_ui::app::Build = kontra_ui::app::Build {
 
 /// Stereo outputs the plugin offers: one per rack part.
 pub const OUTPUTS: usize = kontra_host::rack::OUTPUTS;
+
+/// Default `bus_layouts()` index for the standalone desktop executable:
+/// Stereo (`st.1`, 2 channels) so standard stereo audio devices open cleanly
+/// without a 32-channel mismatch warning while all mixer channels fold into Master.
+pub const STANDALONE_BUS_LAYOUT: usize = 1;
+
+#[derive(Clone, Copy)]
+struct OutputGain {
+    start: f32,
+    target: f32,
+    alpha: f32,
+    settled: bool,
+}
+
+fn copy_output_channel(
+    out: &mut [f32],
+    pair: &[[f32; 2]],
+    side: usize,
+    gain: OutputGain,
+    peak: &mut f32,
+) -> f32 {
+    if gain.settled {
+        for (o, frame) in out.iter_mut().zip(pair) {
+            let x = frame.get(side).copied().unwrap_or(0.0);
+            *o = x * gain.target;
+            *peak = peak.max(o.abs());
+        }
+        gain.target
+    } else {
+        let mut g = gain.start;
+        for (o, frame) in out.iter_mut().zip(pair) {
+            g += (gain.target - g) * gain.alpha;
+            let x = frame.get(side).copied().unwrap_or(0.0);
+            *o = x * g;
+            *peak = peak.max(o.abs());
+        }
+        if (g - gain.target).abs() <= 1e-6 {
+            gain.target
+        } else {
+            g
+        }
+    }
+}
+
+fn active_outputs_mask(routing: &BusRouting, total_channels: usize) -> u16 {
+    if routing.output_count() > 0 {
+        let mut mask = 1u16;
+        for (i, route) in routing.outputs().take(OUTPUTS).enumerate() {
+            let active = route.channel_count() >= 2
+                && route.channel_start() + 2 <= total_channels
+                && route.activation() != BusActivation::Inactive;
+            if active {
+                mask |= 1u16 << i;
+            }
+        }
+        return mask;
+    }
+    let pairs = (total_channels / 2).clamp(1, OUTPUTS);
+    if pairs >= OUTPUTS {
+        u16::MAX
+    } else {
+        (1u16 << pairs) - 1
+    }
+}
 
 /// Host events one block takes; more in one block are dropped and counted.
 const EVENTS: usize = 4096;
@@ -106,7 +170,7 @@ struct RackGate {
 
 #[derive(Default)]
 struct GateState {
-    busy: bool,
+    busy: usize,
     holding: bool,
 }
 
@@ -115,16 +179,22 @@ struct GateGuard<'a>(&'a RackGate);
 impl Drop for GateGuard<'_> {
     fn drop(&mut self) {
         let mut s = lock(&self.0.state);
-        s.busy = false;
-        s.holding = false;
-        self.0.cv.notify_all();
+        s.busy = s.busy.saturating_sub(1);
+        if s.busy == 0 {
+            s.holding = false;
+            self.0.cv.notify_all();
+        }
     }
 }
 
 impl RackGate {
     fn enter(&self) -> GateGuard<'_> {
-        lock(&self.state).busy = true;
+        lock(&self.state).busy += 1;
         GateGuard(self)
+    }
+
+    fn is_holding(&self) -> bool {
+        lock(&self.state).holding
     }
 
     fn set_holding(&self, holding: bool) {
@@ -139,7 +209,7 @@ impl RackGate {
     /// restore is holding the rack (caller should keep the pre-load state).
     fn wait_for_rack(&self) -> bool {
         let mut s = lock(&self.state);
-        while s.busy && !s.holding {
+        while s.busy > 0 && !s.holding {
             s = self.cv.wait(s).unwrap_or_else(PoisonError::into_inner);
         }
         !s.holding
@@ -435,17 +505,18 @@ impl KontraParams {
         if waiting {
             return;
         }
-        // A drop not loaded yet is saved too: load it now.
+        // A drop not loaded yet is saved too — unless a slow load is already
+        // holding the rack (never stall the DAW host thread).
         let loading = lock(&self.shared.requests)
             .iter()
             .any(|r| matches!(r, Request::Load { .. }));
-        if loading {
+        if loading && !self.shared.gate.is_holding() {
             Tick.run(self);
         }
         // A load holds the rack for seconds: the host's thread does not
         // wait for it, and keeps the state the tick saved just before it.
         // Any other tick is over in milliseconds and notifies `gate.cv`.
-        let rack = loop {
+        let mut rack = loop {
             match self.shared.rack.try_lock() {
                 Ok(rack) => break rack,
                 Err(TryLockError::Poisoned(e)) => break e.into_inner(),
@@ -456,7 +527,43 @@ impl KontraParams {
                 }
             }
         };
-        if let Some(rack) = rack.as_ref() {
+        if let Some(rack) = rack.as_mut() {
+            // Drain any pending non-blocking UI/Editor edits directly into `rack`
+            // under the lock without re-entering `Tick::run`, so DAW `getState`
+            // never captures stale pre-drag state and never stalls behind a load.
+            let mut deferred = Vec::new();
+            let pending = std::mem::take(&mut *lock(&self.shared.requests));
+            for req in pending {
+                match req {
+                    Request::Ui(edit) => {
+                        let seq = edit.seq;
+                        editor::apply(rack, edit);
+                        if seq > 0 {
+                            self.shared.ui_applied.fetch_max(seq, Ordering::AcqRel);
+                        }
+                    }
+                    Request::Edit { part, tx_id, op } => {
+                        let inverse = op.clone();
+                        let _ = rack.apply_edit(part, tx_id, op, inverse);
+                    }
+                    Request::UndoEdit(part) => {
+                        let _ = rack.undo_edit(part);
+                    }
+                    Request::RedoEdit(part) => {
+                        let _ = rack.redo_edit(part);
+                    }
+                    Request::ToggleAb(part) => {
+                        let _ = rack.toggle_ab(part);
+                    }
+                    other => deferred.push(other),
+                }
+            }
+            if !deferred.is_empty() {
+                let mut reqs = lock(&self.shared.requests);
+                deferred.append(&mut *reqs);
+                *reqs = deferred;
+            }
+            rack.drain_captures();
             *self.saved.write().unwrap_or_else(PoisonError::into_inner) = rack.save().write();
         }
     }
@@ -656,6 +763,78 @@ pub(crate) fn coalesce_requests(requests: Vec<Request>, rack: &Rack) -> Vec<Requ
                     ..
                 }),
             ) => (s1, b1) == (s2, b2),
+            (
+                Some(Request::Ui(editor::Edit {
+                    slot: None,
+                    action: Action::ConsoleVolume { channel: c1, .. },
+                    ..
+                })),
+                Request::Ui(editor::Edit {
+                    slot: None,
+                    action: Action::ConsoleVolume { channel: c2, .. },
+                    ..
+                }),
+            )
+            | (
+                Some(Request::Ui(editor::Edit {
+                    slot: None,
+                    action: Action::ConsolePan { channel: c1, .. },
+                    ..
+                })),
+                Request::Ui(editor::Edit {
+                    slot: None,
+                    action: Action::ConsolePan { channel: c2, .. },
+                    ..
+                }),
+            ) => c1 == c2,
+            (
+                Some(Request::Ui(editor::Edit {
+                    slot: None,
+                    action:
+                        Action::ConsoleFxParam {
+                            target: t1,
+                            slot: sl1,
+                            param: p1,
+                            ..
+                        },
+                    ..
+                })),
+                Request::Ui(editor::Edit {
+                    slot: None,
+                    action:
+                        Action::ConsoleFxParam {
+                            target: t2,
+                            slot: sl2,
+                            param: p2,
+                            ..
+                        },
+                    ..
+                }),
+            ) => (t1, sl1, p1) == (t2, sl2, p2),
+            (
+                Some(Request::Ui(editor::Edit {
+                    slot: Some(s1),
+                    action:
+                        Action::SlotEdit {
+                            rack: r1,
+                            slot: sl1,
+                            edit: kontra_protocol::mixer::SlotEdit::Param { param: p1, .. },
+                            ..
+                        },
+                    ..
+                })),
+                Request::Ui(editor::Edit {
+                    slot: Some(s2),
+                    action:
+                        Action::SlotEdit {
+                            rack: r2,
+                            slot: sl2,
+                            edit: kontra_protocol::mixer::SlotEdit::Param { param: p2, .. },
+                            ..
+                        },
+                    ..
+                }),
+            ) => (s1, r1, sl1, p1) == (s2, r2, sl2, p2),
             _ => false,
         };
         if same_continuous && let Some(last) = out.last_mut() {
@@ -943,9 +1122,22 @@ impl Plugin for Kontra {
             "st.1", "st.2", "st.3", "st.4", "st.5", "st.6", "st.7", "st.8", "st.9", "st.10",
             "st.11", "st.12", "st.13", "st.14", "st.15", "st.16",
         ];
-        vec![NAMES.into_iter().fold(BusLayout::new(), |l, name| {
-            l.with_output(name, ChannelConfig::Stereo)
-        })]
+        let build = |enabled_pairs: usize, label: &'static str| {
+            let mut layout = NAMES
+                .into_iter()
+                .fold(BusLayout::new(), |l, name| {
+                    l.with_output(name, ChannelConfig::Stereo)
+                })
+                .with_name(label);
+            for (i, bus) in layout.outputs.iter_mut().enumerate() {
+                bus.enabled = i < enabled_pairs;
+            }
+            layout
+        };
+        vec![
+            build(OUTPUTS, "Multi-Out (16 Stereo)"),
+            build(1, "Stereo (st.1)"),
+        ]
     }
 
     fn main_thread(_: &Arc<KontraParams>) {}
@@ -1026,6 +1218,10 @@ impl Plugin for Kontra {
             return ProcessStatus::Normal;
         };
         s.latency = p.shared.latency.load(Ordering::Relaxed);
+        audio.set_active_outputs(active_outputs_mask(
+            &cx.bus_routing,
+            b.num_output_channels(),
+        ));
         s.input.clear();
         s.moves.clear();
         audio.set_render_mode(if cx.process_mode.is_offline() {
@@ -1154,34 +1350,60 @@ impl Plugin for Kontra {
             let chunk_gain_start = s.gain;
             let settled = (chunk_gain_start - target).abs() <= 1e-6;
             let mut chunk_gain_end = target;
-            for ch in 0..b.num_output_channels() {
-                let pair = audio.output(ch / 2, len);
-                let Some(out) = b.output(ch).get_mut(start..start + len) else {
-                    continue;
-                };
-                if settled {
-                    for (o, frame) in out.iter_mut().zip(pair) {
-                        let x = frame.get(ch % 2).copied().unwrap_or(0.0);
-                        *o = x * target;
-                        peak = peak.max(o.abs());
+            let mut copied_any = false;
+            if cx.bus_routing.output_count() > 0 {
+                let total_ch = b.num_output_channels();
+                for (bus_idx, route) in cx.bus_routing.outputs().take(OUTPUTS).enumerate() {
+                    if route.channel_count() < 2
+                        || route.channel_start() + 2 > total_ch
+                        || route.activation() == BusActivation::Inactive
+                    {
+                        continue;
                     }
-                } else {
-                    let mut g = chunk_gain_start;
-                    for (o, frame) in out.iter_mut().zip(pair) {
-                        g += (target - g) * gain_alpha;
-                        let x = frame.get(ch % 2).copied().unwrap_or(0.0);
-                        *o = x * g;
-                        peak = peak.max(o.abs());
+                    let pair = audio.output(bus_idx, len);
+                    for side in 0..2 {
+                        let ch = route.channel_start() + side;
+                        let Some(out) = b.output(ch).get_mut(start..start + len) else {
+                            continue;
+                        };
+                        chunk_gain_end = copy_output_channel(
+                            out,
+                            pair,
+                            side,
+                            OutputGain {
+                                start: chunk_gain_start,
+                                target,
+                                alpha: gain_alpha,
+                                settled,
+                            },
+                            &mut peak,
+                        );
+                        copied_any = true;
                     }
-                    chunk_gain_end = if (g - target).abs() <= 1e-6 {
-                        target
-                    } else {
-                        g
+                }
+            } else {
+                for ch in 0..b.num_output_channels() {
+                    let pair = audio.output(ch / 2, len);
+                    let Some(out) = b.output(ch).get_mut(start..start + len) else {
+                        continue;
                     };
+                    chunk_gain_end = copy_output_channel(
+                        out,
+                        pair,
+                        ch % 2,
+                        OutputGain {
+                            start: chunk_gain_start,
+                            target,
+                            alpha: gain_alpha,
+                            settled,
+                        },
+                        &mut peak,
+                    );
+                    copied_any = true;
                 }
             }
             if !settled {
-                s.gain = if b.num_output_channels() == 0 {
+                s.gain = if !copied_any {
                     let mut g = chunk_gain_start;
                     for _ in 0..len {
                         g += (target - g) * gain_alpha;
@@ -1208,7 +1430,7 @@ impl Plugin for Kontra {
         // housekeeping tick so CPU/Peak decay cleanly and track live idle load;
         // when the editor is closed and idle, spawn 0 ticks.
         let shown = p.shared.shown.load(Ordering::Relaxed);
-        let active = peak > 1e-6 || audio.active_voices() > 0;
+        let active = peak > 1e-6 || audio.active_voices() > 0 || audio.has_ringing_fx();
         let urgent = audio.take_wake() || p.shared.pending_tick.load(Ordering::Acquire);
         let spawn = should_spawn_tick(
             shown,

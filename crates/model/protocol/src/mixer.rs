@@ -34,8 +34,23 @@ pub enum MixerRack {
     Group(u32),
 }
 
+/// One reflected DSP parameter of an insert effect for the compact mixer FX UI.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FxParam {
+    /// Stable parameter index within the effect kind.
+    pub id: u16,
+    /// Short knob label (`Cutoff`, `Threshold`, `Decay`, ...).
+    pub name: String,
+    /// Normalized knob position `0.0..=1.0`.
+    pub norm: f32,
+    /// Default normalized knob position for double-click reset.
+    pub default_norm: f32,
+    /// Formatted physical readout (`1.20 kHz`, `-14.0 dB`, `4.0:1`, `45%`).
+    pub display: String,
+}
+
 /// One insert slot on a mixer strip (occupied or empty).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct InsertSlot {
     /// 0-based slot index within its rack.
     pub slot: u8,
@@ -50,6 +65,9 @@ pub struct InsertSlot {
     pub rack: Option<MixerRack>,
     /// What runs it when it is not the strip's own rack (the group's name).
     pub from: String,
+    /// Reflected live parameters for the compact mixer FX knob UI.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<FxParam>,
 }
 
 /// How a send routes signal from a strip (supports both IR send mechanisms
@@ -139,6 +157,76 @@ pub enum SlotEdit {
         send: u8,
         level: f32,
     },
+    /// Normalized knob parameter write (`0.0..=1.0`) on an insert effect.
+    Param {
+        param: u16,
+        norm: f32,
+    },
+}
+
+/// Where a rack-level mixer channel sends its post-FX, post-fader stereo audio.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ChannelRoute {
+    /// Route to the channel's hardware/DAW stereo pair (`st.(index + 1)`).
+    /// When the host only activates stereo (`st.1`), channels past the active
+    /// output mask automatically fold into Master before Master FX.
+    #[default]
+    Direct,
+    /// Sum post-fader, post-FX into the Master bus (and through Master FX).
+    Master,
+}
+
+/// Identifies a rack-level console strip (`Channel(0..16)` or `Master`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ConsoleTarget {
+    Channel(u8),
+    Master,
+}
+
+/// One rack-level stereo mixer channel strip (`Ch 1`..`Ch 16` or `Master`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConsoleChannel {
+    /// 0-based channel index (`0..16`); ignored for the Master strip.
+    pub index: u8,
+    /// Display name (`Ch 1`, `Drums`, `Master`, ...).
+    pub name: String,
+    /// Whether this channel strip is visible in the docked console.
+    pub visible: bool,
+    /// Fader level in dB (`-60.0..=12.0`).
+    pub volume_db: f32,
+    /// Stereo balance `-1.0..=1.0`.
+    pub pan: f32,
+    pub mute: bool,
+    pub solo: bool,
+    /// Output routing (`Master` vs `Direct` to `st.(index + 1)`).
+    pub route: ChannelRoute,
+    /// Insert FX slots (occupied slots + trailing empty slot when under 8).
+    pub inserts: Vec<InsertSlot>,
+}
+
+impl Default for ConsoleChannel {
+    fn default() -> Self {
+        Self {
+            index: 0,
+            name: String::new(),
+            visible: false,
+            volume_db: 0.0,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            route: ChannelRoute::Direct,
+            inserts: Vec::new(),
+        }
+    }
+}
+
+/// Complete rack-level console snapshot published from `kontra-host` to `kontra-ui`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ConsoleMixer {
+    pub channels: Vec<ConsoleChannel>,
+    pub master: ConsoleChannel,
+    /// Neutral effect choices available on any channel or Master insert slot.
+    pub kinds: Vec<SlotChoice>,
 }
 
 impl MixerModel {

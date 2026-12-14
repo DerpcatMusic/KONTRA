@@ -80,6 +80,8 @@ pub use kontra_plan::{
     EnginePar, EnginePars, LoopPar, NoteRelay, Recall, Saved, SavedZoneDesc, UserZone, ZoneRules,
     ZoneTable, files, midi_file, user_loops, zone_name,
 };
+pub use kontra_racks::MAX_SPAN as EFFECT_SPAN;
+pub use kontra_racks::rack::Rack as EffectRack;
 pub use kontra_script_ui::{ControlLook, Key, KeyRange, MenuItem, Page};
 pub use kontra_script_ui::{ENTRY, FIRST_FONT};
 pub use kontra_time::SampleTime;

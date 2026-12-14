@@ -31,6 +31,46 @@ pub struct Saved {
     /// MIDI CC Learn bindings saved with the plugin state.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cc_bindings: Vec<crate::rack::CcBinding>,
+    /// Non-default rack mixer channels (`Ch 1`..`Ch 16`) and their FX inserts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub console_channels: Vec<SavedConsoleChannel>,
+    /// Master channel FX inserts (when non-default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_channel: Option<SavedConsoleChannel>,
+}
+
+/// One saved insert slot on a rack mixer channel or Master channel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedConsoleSlot {
+    pub slot: u8,
+    pub kind: String,
+    #[serde(default)]
+    pub bypassed: bool,
+    /// Saved `(param_id, norm)` values (`0.0..=1.0`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<(u16, f32)>,
+}
+
+/// One saved rack mixer channel (`Ch 1`..`Ch 16`) or Master channel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedConsoleChannel {
+    pub index: u8,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub visible: bool,
+    #[serde(default)]
+    pub volume_db: f32,
+    #[serde(default)]
+    pub pan: f32,
+    #[serde(default)]
+    pub mute: bool,
+    #[serde(default)]
+    pub solo: bool,
+    #[serde(default)]
+    pub route: kontra_protocol::mixer::ChannelRoute,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<SavedConsoleSlot>,
 }
 
 /// A file a state names, by its library's identity
@@ -41,6 +81,31 @@ pub struct SavedId {
     pub path: PathBuf,
     pub library: String,
     pub relative: PathBuf,
+}
+
+/// One Sound-tab parameter edit (`Attack`/`Hold`/`Decay`/`Sustain`/`Release`
+/// or filter/EQ band `Hz`/`Q`/`Gain`) saved per part.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedSoundEdit {
+    /// `None` applies to every group in the part; `Some(g)` targets group `g`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<usize>,
+    pub param: crate::sound::Param,
+    pub value: f64,
+}
+
+/// One touched direct-bound face widget (`Binding::Param` / `Cc` / `Macro`,
+/// e.g. DecentSampler, SFZ, UVI macro pages) saved per part.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedDirectControl {
+    /// Stable widget name (preferred lookup on restore).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub widget: String,
+    /// Fallback widget index when the widget has no name.
+    #[serde(default)]
+    pub index: usize,
+    /// UI control value passed to [`Rack::control_with_seq`].
+    pub value: f64,
 }
 
 /// One part: where it sits, the instrument it plays and how it sounds.
@@ -88,6 +153,15 @@ pub struct SavedPart {
     /// Play only for the MIDI note length (force a click-free 0 release).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub note_length: bool,
+    /// Sound-tab envelope and filter/EQ edits made by the player.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sound_edits: Vec<SavedSoundEdit>,
+    /// Instrument Editor Mode operations (`EditOp`) active on this part.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub editor_ops: Vec<kontra_protocol::edit::EditOp>,
+    /// Touched direct-bound face controls (`Binding::Param` / `Cc` / `Macro`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_controls: Vec<SavedDirectControl>,
 }
 
 impl SavedPart {
@@ -112,6 +186,9 @@ impl SavedPart {
             preset: None,
             modified: false,
             note_length: false,
+            sound_edits: Vec::new(),
+            editor_ops: Vec::new(),
+            direct_controls: Vec::new(),
         }
     }
 }
@@ -264,6 +341,8 @@ impl Saved {
             multi: None,
             ids: Vec::new(),
             cc_bindings: Vec::new(),
+            console_channels: Vec::new(),
+            master_channel: None,
         }
     }
 
@@ -315,6 +394,8 @@ impl Saved {
                 p.channel = 0;
             }
             p.output = p.output.min(crate::rack::OUTPUTS as u8 - 1);
+            p.sound_edits.retain(|e| e.value.is_finite());
+            p.direct_controls.retain(|c| c.value.is_finite());
         }
         saved.cc_bindings.retain(|b| {
             b.cc <= 127
@@ -324,6 +405,35 @@ impl Saved {
                 && b.min.is_finite()
                 && b.max.is_finite()
         });
+        let sanitize_ch = |c: &mut SavedConsoleChannel| {
+            c.volume_db = if c.volume_db.is_finite() {
+                c.volume_db.clamp(-60.0, 12.0)
+            } else {
+                0.0
+            };
+            c.pan = if c.pan.is_finite() {
+                c.pan.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            c.slots
+                .retain(|s| usize::from(s.slot) < crate::mixer::MAX_INSERTS);
+            for s in &mut c.slots {
+                s.params.retain(|&(_, v)| v.is_finite());
+                for (_, v) in &mut s.params {
+                    *v = v.clamp(0.0, 1.0);
+                }
+            }
+        };
+        saved
+            .console_channels
+            .retain(|c| usize::from(c.index) < kontra_protocol::MIXER_CHANNELS);
+        for c in &mut saved.console_channels {
+            sanitize_ch(c);
+        }
+        if let Some(m) = saved.master_channel.as_mut() {
+            sanitize_ch(m);
+        }
         Ok(saved)
     }
 
@@ -364,15 +474,21 @@ impl Rack {
                     load_overrides: p.load_overrides.clone(),
                     modified: p.modified,
                     note_length: p.note_length,
+                    sound_edits: p.editor_state.sound_edits.clone(),
+                    editor_ops: p.editor_state.history.active_ops(),
+                    direct_controls: p.editor_state.direct_controls.clone(),
                 })
             })
             // A part still loading saves as what it loads.
             .filter(|p: &SavedPart| !self.running().any(|r| r.part == p.part))
             .chain(self.running().cloned())
             .collect();
+        let (console_channels, master_channel) = self.save_console();
         let mut saved = Saved {
             multi: self.multi().map(std::path::Path::to_owned),
             cc_bindings: self.cc_bindings().to_vec(),
+            console_channels,
+            master_channel,
             ..Saved::new(parts)
         };
         let named = (saved.parts.iter())
@@ -458,6 +574,7 @@ impl Rack {
         }
         self.set_multi(saved.multi.as_deref());
         self.restore_cc_bindings(saved.cc_bindings.clone());
+        self.restore_console(&saved.console_channels, saved.master_channel.as_ref());
         let mut failed = Vec::new();
         for p in saved.parts.iter().filter(|p| !kept.contains(&p.part)) {
             if let Err(e) = self.restore_part(p, &saved.ids) {
@@ -501,6 +618,44 @@ impl Rack {
         self.set_note_length(p.part, p.note_length);
         if let Some(delays) = p.delays.clone() {
             self.set_delays(p.part, delays);
+        }
+        // Replay order: direct face controls -> Editor Mode ops -> Sound-tab edits.
+        // Editor Mode `SetGroupEnvelope` prunes older group Sound edits, and Face
+        // envelope writes also record into `sound_edits`, so the newest edit wins
+        // across all three views.
+        for c in &p.direct_controls {
+            let idx = self
+                .parts()
+                .get(p.part)
+                .and_then(Option::as_ref)
+                .and_then(|part| part.view.as_ref())
+                .and_then(|view| {
+                    let widgets = &view.tree().widgets;
+                    if !c.widget.is_empty() {
+                        widgets
+                            .iter()
+                            .position(|w| w.name == c.widget)
+                            .or_else(|| (c.index < widgets.len()).then_some(c.index))
+                    } else {
+                        (c.index < widgets.len()).then_some(c.index)
+                    }
+                });
+            if let Some(idx) = idx {
+                self.control_with_seq(
+                    p.part,
+                    idx,
+                    None,
+                    c.value,
+                    kontra_ui_model::UiModifiers::default(),
+                    0,
+                );
+            }
+        }
+        for op in &p.editor_ops {
+            let _ = self.apply_edit(p.part, 0, op.clone(), op.clone());
+        }
+        for edit in &p.sound_edits {
+            self.set_sound(p.part, edit.group, edit.param, edit.value);
         }
         match &p.preset {
             Some(preset) if preset.is_file() => self.set_preset(p.part, preset),

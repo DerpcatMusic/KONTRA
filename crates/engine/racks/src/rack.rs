@@ -831,6 +831,30 @@ impl Rack {
         self.process_with_sidechain(io, None, taps, tempo);
     }
 
+    /// Processes an arbitrary-length stereo buffer in [`MAX_SPAN`] chunks with no send taps.
+    pub fn process_chunked(&mut self, io: &mut [[f32; 2]], tempo: f32) {
+        for chunk in io.chunks_mut(MAX_SPAN as usize) {
+            self.process(chunk, &mut [], tempo);
+        }
+    }
+
+    /// Toggles bypass on `slot` in place (RT-safe, zero allocation).
+    pub fn set_slot_bypass(&mut self, slot: usize, bypassed: bool) -> bool {
+        let Some(Some(effect)) = self.slots.get_mut(slot) else {
+            return false;
+        };
+        effect.bypass = bypassed;
+        true
+    }
+
+    /// Applies a normalized parameter value (`0..=1`) to `slot` in place (RT-safe, zero allocation).
+    pub fn set_slot_param(&mut self, slot: usize, param: u16, norm: f32) -> bool {
+        let Some(Some(effect)) = self.slots.get_mut(slot) else {
+            return false;
+        };
+        kontra_plan::edit::apply_effect_param_norm(effect, param, norm).is_some()
+    }
+
     /// Bitmask of non-empty, non-bypassed slots in `0..64`.
     #[inline]
     fn active_mask_low(&self) -> u64 {
@@ -1188,10 +1212,25 @@ impl Rack {
             return io_silent;
         };
         match (dsp, &e.kind) {
-            (Dsp::Eq(f), _) => {
+            (Dsp::Eq(f), kind) => {
                 if io_silent && f.iter().all(filters::Stage::is_silent) {
                     levels.idle_matrix(effects::matrix(e), io.len());
                     return true;
+                }
+                if let Some(cached) = self.last_wet.get_mut(n) {
+                    let unchanged = cached
+                        .as_ref()
+                        .is_some_and(|(prev_kind, _)| prev_kind == kind);
+                    if !unchanged {
+                        for stage in f.iter_mut() {
+                            filters::retune(stage, kind, self.rate);
+                        }
+                        *cached = Some((kind.clone(), 0));
+                    }
+                } else {
+                    for stage in f.iter_mut() {
+                        filters::retune(stage, kind, self.rate);
+                    }
                 }
                 filters::run(f, io);
                 io_silent = is_silent(io);

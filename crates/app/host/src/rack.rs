@@ -281,6 +281,7 @@ pub struct Channels {
     pub edit_frames: Ring<Box<kontra_engine::edit::EditFrame>>,
     pub retired_groups: Ring<Box<command::GroupSwap>>,
     pub retired_scripts: Ring<Box<command::ScriptSwap>>,
+    pub retired_racks: Ring<Box<kontra_engine::EffectRack>>,
     /// Audio-thread MIDI Program Change notifications `(part, program)` for `.nkb` banks.
     pub program_changes: Ring<(usize, u8)>,
     /// Per-part lock-free flag telling `RackAudio` whether a part holds an `.nkb` bank.
@@ -509,6 +510,7 @@ pub struct Rack {
     looks_sent: u64,
     captures_sent: u64,
     edit_reads_sent: u64,
+    console: crate::channel_mixer::ConsoleState,
 }
 
 /// An instrument read and prepared, ready to install ([`Rack::build_part`]).
@@ -586,6 +588,7 @@ impl Rack {
             edit_frames: Ring::new(2 * MAX_PARTS),
             retired_groups: Ring::new(4 * MAX_PARTS),
             retired_scripts: Ring::new(4 * MAX_PARTS),
+            retired_racks: Ring::new(64),
             program_changes: Ring::new(2 * MAX_PARTS),
             has_bank: std::array::from_fn(|_| AtomicBool::new(false)),
             lua_midi_flags: std::array::from_fn(|_| Arc::new(AtomicU8::new(0))),
@@ -640,6 +643,7 @@ impl Rack {
             offers: Vec::new(),
             notices: Vec::new(),
             woken: mpsc::channel(),
+            console: crate::channel_mixer::ConsoleState::new(),
         };
         (rack, audio)
     }
@@ -1937,6 +1941,7 @@ impl Rack {
     pub fn set_mix(&mut self, part: usize, mix: Mix) {
         if let Some(p) = self.part_mut(part) {
             p.mix = mix;
+            self.console.ensure_visible(mix.output);
             self.resend_mix();
         }
     }
@@ -2009,26 +2014,39 @@ impl Rack {
         }
         p.named.touch();
         p.script.mark_dirty();
+        let widget_name = view
+            .tree()
+            .widgets
+            .get(widget)
+            .map(|w| w.name.clone())
+            .unwrap_or_default();
         if view.apply_direct_tab_switch(widget) {
             view.applied_seq = view.applied_seq.max(ui_seq);
         } else if let Some((cc, cc_val)) = view.apply_cc_value(widget, value) {
             view.applied_seq = view.applied_seq.max(ui_seq);
             p.modified = true;
+            p.editor_state
+                .record_direct_control(widget_name, widget, value);
             let ch = p.mix.channel.saturating_sub(1).min(15);
             self.send(Command::Play(Event::midi1(0xB0 | ch, cc, cc_val)));
         } else if let Some((scope, addr, physical)) = view.apply_param_value(widget, value) {
             view.applied_seq = view.applied_seq.max(ui_seq);
             p.modified = true;
+            p.editor_state
+                .record_direct_control(widget_name, widget, value);
+            sync_param_to_sounds(&mut p.sounds, &mut p.editor_state, scope, addr, physical);
             self.set_param_with_seq(part, scope, addr, physical, ui_seq);
-        } else if let Some((macro_id, value)) = view.apply_direct_macro(widget, value) {
+        } else if let Some((macro_id, macro_val)) = view.apply_direct_macro(widget, value) {
             view.applied_seq = view.applied_seq.max(ui_seq);
             p.modified = true;
+            p.editor_state
+                .record_direct_control(widget_name, widget, value);
             self.send(Command::SetMacro {
                 part,
                 generation,
                 ui_seq,
                 macro_id,
-                value,
+                value: macro_val,
             });
         } else if let Some(set) = view.tap_writes(widget, value) {
             p.modified |= set
@@ -2290,6 +2308,9 @@ impl Rack {
         param: crate::sound::Param,
         value: f64,
     ) {
+        if !value.is_finite() {
+            return;
+        }
         let Some(p) = self.part_mut(part) else {
             return;
         };
@@ -2298,6 +2319,10 @@ impl Rack {
         let edits: Vec<_> = groups
             .filter_map(|g| Some((g, p.sounds.set(g, param, value)?)))
             .collect();
+        if !edits.is_empty() {
+            p.modified = true;
+            p.editor_state.record_sound_edit(group, param, value);
+        }
         for (group, (envelope, insert)) in edits {
             self.send(Command::Sound {
                 part,
@@ -2410,6 +2435,17 @@ impl Rack {
         };
         if let Some(Some(p)) = self.parts.get_mut(part) {
             p.mixer.edit_slot(rack, slot, edit);
+            if let kontra_protocol::mixer::SlotEdit::Param { param, norm } = edit
+                && let Some(plan_arc) = p.plan.as_mut()
+            {
+                let plan = Arc::make_mut(plan_arc);
+                if let Some(Some(effect)) = plan.slot_mut(at, slot)
+                    && kontra_engine::edit::apply_effect_param_norm(effect, param, norm).is_some()
+                {
+                    let params = crate::channel_mixer::reflect_slot_params(effect);
+                    p.mixer.refresh_slot_params(rack, slot, params);
+                }
+            }
             p.modified = true;
         }
         if let ir::RackAt::Group(g) = at {
@@ -2589,6 +2625,194 @@ impl Rack {
         self.send(Command::Master(gain));
     }
 
+    /// Monotonic revision of the rack console mixer (`Ch 1`..`Ch 16` + `Master`).
+    #[must_use]
+    pub fn console_revision(&self) -> u64 {
+        self.console.revision
+    }
+
+    /// Snapshot of the rack console mixer for the UI.
+    #[must_use]
+    pub fn console_mixer(&self) -> kontra_protocol::mixer::ConsoleMixer {
+        self.console.snapshot()
+    }
+
+    /// Reveals the next hidden mixer channel (`Ch 2`..`Ch 16`), returning its 0-based index.
+    pub fn add_console_channel(&mut self) -> Option<u8> {
+        self.console.add_channel()
+    }
+
+    /// Hides and resets mixer channel `channel` (`channel > 0`).
+    pub fn remove_console_channel(&mut self, channel: u8) {
+        if let Some((updates, rack)) = self.console.remove_channel(channel) {
+            for u in updates {
+                self.send(Command::ConsoleMix {
+                    channel: u.channel,
+                    gain: u.gain,
+                    pan: u.pan,
+                    silent: u.silent,
+                    route: u.route,
+                });
+            }
+            self.send(Command::ConsoleFxSwap {
+                target: kontra_protocol::mixer::ConsoleTarget::Channel(channel),
+                rack,
+            });
+        }
+    }
+
+    /// Sets volume (dB) on rack mixer channel `channel`.
+    pub fn set_console_volume(&mut self, channel: u8, db: f32) {
+        if let Some(u) = self.console.set_volume(channel, db) {
+            self.send(Command::ConsoleMix {
+                channel: u.channel,
+                gain: u.gain,
+                pan: u.pan,
+                silent: u.silent,
+                route: u.route,
+            });
+        }
+    }
+
+    /// Sets stereo pan (`-1..=1`) on rack mixer channel `channel`.
+    pub fn set_console_pan(&mut self, channel: u8, pan: f32) {
+        if let Some(u) = self.console.set_pan(channel, pan) {
+            self.send(Command::ConsoleMix {
+                channel: u.channel,
+                gain: u.gain,
+                pan: u.pan,
+                silent: u.silent,
+                route: u.route,
+            });
+        }
+    }
+
+    /// Sets mute on rack mixer channel `channel`.
+    pub fn set_console_mute(&mut self, channel: u8, mute: bool) {
+        for u in self.console.set_mute(channel, mute) {
+            self.send(Command::ConsoleMix {
+                channel: u.channel,
+                gain: u.gain,
+                pan: u.pan,
+                silent: u.silent,
+                route: u.route,
+            });
+        }
+    }
+
+    /// Sets solo on rack mixer channel `channel` (resolving solo-in-place across channels).
+    pub fn set_console_solo(&mut self, channel: u8, solo: bool) {
+        for u in self.console.set_solo(channel, solo) {
+            self.send(Command::ConsoleMix {
+                channel: u.channel,
+                gain: u.gain,
+                pan: u.pan,
+                silent: u.silent,
+                route: u.route,
+            });
+        }
+    }
+
+    /// Sets routing destination (`Direct` vs `Master`) on rack mixer channel `channel`.
+    pub fn set_console_route(&mut self, channel: u8, route: kontra_protocol::mixer::ChannelRoute) {
+        if let Some(u) = self.console.set_route(channel, route) {
+            self.send(Command::ConsoleMix {
+                channel: u.channel,
+                gain: u.gain,
+                pan: u.pan,
+                silent: u.silent,
+                route: u.route,
+            });
+        }
+    }
+
+    /// Inserts, replaces, or removes (`ty == None`) an FX slot on a console channel or Master.
+    pub fn swap_console_fx(
+        &mut self,
+        target: kontra_protocol::mixer::ConsoleTarget,
+        slot: u8,
+        ty: Option<u16>,
+    ) {
+        let rate = self.rate;
+        if let Some(rack) = self.console.swap_fx(target, slot, ty, rate) {
+            self.send(Command::ConsoleFxSwap { target, rack });
+        }
+    }
+
+    /// Toggles bypass on an FX slot of a console channel or Master (zero audio-thread alloc).
+    pub fn set_console_fx_bypass(
+        &mut self,
+        target: kontra_protocol::mixer::ConsoleTarget,
+        slot: u8,
+        bypassed: bool,
+    ) {
+        if self.console.set_fx_bypass(target, slot, bypassed) {
+            self.send(Command::ConsoleFxBypass {
+                target,
+                slot,
+                bypassed,
+            });
+        }
+    }
+
+    /// Sets a normalized DSP parameter (`0..=1`) on an FX slot of a console channel or Master.
+    pub fn set_console_fx_param(
+        &mut self,
+        target: kontra_protocol::mixer::ConsoleTarget,
+        slot: u8,
+        param: u16,
+        norm: f32,
+    ) {
+        if self.console.set_fx_param(target, slot, param, norm) {
+            self.send(Command::ConsoleFxParam {
+                target,
+                slot,
+                param,
+                norm,
+            });
+        }
+    }
+
+    /// Sets the host-active output stereo pair bitmask (`bit i` = `st.(i+1)` active).
+    pub fn set_active_outputs(&mut self, mask: u16) {
+        self.send(Command::ActiveOutputs(mask));
+    }
+
+    pub(crate) fn save_console(
+        &self,
+    ) -> (
+        Vec<crate::state::SavedConsoleChannel>,
+        Option<crate::state::SavedConsoleChannel>,
+    ) {
+        self.console.to_saved()
+    }
+
+    pub(crate) fn restore_console(
+        &mut self,
+        channels: &[crate::state::SavedConsoleChannel],
+        master: Option<&crate::state::SavedConsoleChannel>,
+    ) {
+        self.console.restore(channels, master);
+        let rate = self.rate;
+        for u in self.console.all_mix_updates() {
+            self.send(Command::ConsoleMix {
+                channel: u.channel,
+                gain: u.gain,
+                pan: u.pan,
+                silent: u.silent,
+                route: u.route,
+            });
+        }
+        for i in 0..OUTPUTS {
+            let target = kontra_protocol::mixer::ConsoleTarget::Channel(i as u8);
+            let rack = self.console.build_rack(target, rate);
+            self.send(Command::ConsoleFxSwap { target, rack });
+        }
+        let target = kontra_protocol::mixer::ConsoleTarget::Master;
+        let rack = self.console.build_rack(target, rate);
+        self.send(Command::ConsoleFxSwap { target, rack });
+    }
+
     pub fn set_tempo(&mut self, bpm: f32) {
         self.send(Command::Tempo(bpm));
     }
@@ -2711,26 +2935,7 @@ impl Rack {
             self.looks_sent += 1;
             self.send(Command::Look(frame));
         }
-        while let Some(mut c) = self.channels.captured.recv() {
-            if let Some(Some(p)) = self.parts.get_mut(c.part)
-                && p.script.generation == c.generation
-            {
-                p.script.persist_epoch_seen = p.script.persist_epoch_seen.max(c.persist_epoch);
-                let failed = picks::write_script_files(
-                    self.saves.as_deref(),
-                    p.source.as_deref(),
-                    c.take_files(),
-                );
-                p.diagnostics
-                    .extend(failed.into_iter().map(|detail| ir::Diagnostic {
-                        impact: ir::Impact::Cosmetic,
-                        feature: "preset".into(),
-                        detail,
-                    }));
-                p.script.asked = false;
-                crate::persist::landed(c, &mut p.script.latest, &mut p.script.spare);
-            }
-        }
+        self.drain_captures();
         for n in 0..self.parts.len() {
             let Some(Some(p)) = self.parts.get_mut(n) else {
                 continue;
@@ -2758,6 +2963,76 @@ impl Rack {
             }
         }
         self.flush_lua_replies();
+    }
+
+    /// Drains any script persistence captures already returned by the audio
+    /// thread so [`Self::save`] always reads the latest captured script state.
+    pub fn drain_captures(&mut self) {
+        while let Some(mut c) = self.channels.captured.recv() {
+            if let Some(Some(p)) = self.parts.get_mut(c.part)
+                && p.script.generation == c.generation
+            {
+                p.script.persist_epoch_seen = p.script.persist_epoch_seen.max(c.persist_epoch);
+                let failed = picks::write_script_files(
+                    self.saves.as_deref(),
+                    p.source.as_deref(),
+                    c.take_files(),
+                );
+                p.diagnostics
+                    .extend(failed.into_iter().map(|detail| ir::Diagnostic {
+                        impact: ir::Impact::Cosmetic,
+                        feature: "preset".into(),
+                        detail,
+                    }));
+                p.script.asked = false;
+                crate::persist::landed(c, &mut p.script.latest, &mut p.script.spare);
+            }
+        }
+    }
+}
+
+/// Keeps `Part.sounds` and `PartEditorState::sound_edits` in sync when a
+/// direct-bound face knob (`Binding::Param`) writes an amplitude envelope stage.
+fn sync_param_to_sounds(
+    sounds: &mut crate::sound::Sounds,
+    editor_state: &mut crate::edit::PartEditorState,
+    scope: ir::Scope,
+    addr: ir::ParamAddr,
+    value: f32,
+) {
+    let ir::ParamAddr::EnvelopeStage {
+        envelope: None,
+        stage,
+    } = addr
+    else {
+        return;
+    };
+    let param = match stage {
+        ir::EnvStage::Attack => crate::sound::Param::Attack,
+        ir::EnvStage::Hold => crate::sound::Param::Hold,
+        ir::EnvStage::Decay => crate::sound::Param::Decay,
+        ir::EnvStage::Sustain => crate::sound::Param::Sustain,
+        ir::EnvStage::Release => crate::sound::Param::Release,
+        _ => return,
+    };
+    let val = f64::from(value);
+    match scope {
+        ir::Scope::Group(g) => {
+            let gi = usize::from(g);
+            if sounds.set(gi, param, val).is_some() {
+                editor_state.record_sound_edit(Some(gi), param, val);
+            }
+        }
+        ir::Scope::Instrument => {
+            let mut any = false;
+            for g in 0..sounds.len() {
+                any |= sounds.set(g, param, val).is_some();
+            }
+            if any {
+                editor_state.record_sound_edit(None, param, val);
+            }
+        }
+        _ => {}
     }
 }
 

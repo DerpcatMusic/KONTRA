@@ -1,7 +1,7 @@
 //! Format-neutral, real-time safe live parameter addressing via
 //! [`kontra_ir::Scope`] and [`kontra_ir::ParamAddr`].
 
-use kontra_ir::{EffectKind, ParamAddr, Scope};
+use kontra_ir::{EffectKind, EnvStage, ParamAddr, RackAt, Scope};
 
 use crate::Engine;
 
@@ -125,6 +125,60 @@ impl Engine {
                 }
                 ok
             }
+            (
+                Scope::Group(g),
+                ParamAddr::EnvelopeStage {
+                    envelope: None,
+                    stage,
+                },
+            ) => {
+                let rate = f64::from(self.rate.max(1));
+                let ok = self
+                    .groups
+                    .get_mut(usize::from(g))
+                    .is_some_and(|gr| set_amp_stage(&mut gr.envelope, stage, value, rate));
+                if ok {
+                    self.refresh_all(None);
+                }
+                ok
+            }
+            (
+                Scope::Instrument,
+                ParamAddr::EnvelopeStage {
+                    envelope: None,
+                    stage,
+                },
+            ) => {
+                let rate = f64::from(self.rate.max(1));
+                let mut ok = false;
+                for gr in &mut self.groups {
+                    ok |= set_amp_stage(&mut gr.envelope, stage, value, rate);
+                }
+                if ok {
+                    self.refresh_all(None);
+                }
+                ok
+            }
+            (scope, ParamAddr::EffectParam { insert, param }) => {
+                let at = match scope {
+                    Scope::Group(g) => Some(RackAt::Group(u32::from(g))),
+                    Scope::Instrument => Some(RackAt::Inserts),
+                    Scope::Bus(0) => Some(RackAt::MainBus),
+                    Scope::Bus(b) => u8::try_from(b - 1).ok().map(RackAt::Bus),
+                    _ => None,
+                };
+                let ok = at
+                    .and_then(|at| self.slot_at_mut(at, i32::from(insert)))
+                    .and_then(Option::as_mut)
+                    .is_some_and(|e| param.set(e, value));
+                if ok {
+                    if let Scope::Group(g) = scope {
+                        self.group_written(usize::from(g));
+                    }
+                    self.refresh_all(None);
+                }
+                ok
+            }
             _ => false,
         };
         if changed && self.running.context.is_none() {
@@ -192,7 +246,56 @@ impl Engine {
                 EffectKind::Eq(bands) => bands.get(usize::from(band)).map(|b| b.gain_db),
                 _ => None,
             },
+            (
+                Scope::Group(g),
+                ParamAddr::EnvelopeStage {
+                    envelope: None,
+                    stage,
+                },
+            ) => {
+                let rate = f64::from(self.rate.max(1));
+                self.groups
+                    .get(usize::from(g))
+                    .and_then(|gr| get_amp_stage(&gr.envelope, stage, rate))
+            }
+            (
+                Scope::Instrument,
+                ParamAddr::EnvelopeStage {
+                    envelope: None,
+                    stage,
+                },
+            ) => {
+                let rate = f64::from(self.rate.max(1));
+                self.groups
+                    .first()
+                    .and_then(|gr| get_amp_stage(&gr.envelope, stage, rate))
+            }
             _ => None,
         }
+    }
+}
+
+fn set_amp_stage(env: &mut kontra_voice::Ahdsr, stage: EnvStage, value: f32, rate: f64) -> bool {
+    let frames = |secs: f32| (f64::from(secs.max(0.0)) * rate).round() as u32;
+    match stage {
+        EnvStage::Attack => env.attack = frames(value),
+        EnvStage::Hold => env.hold = frames(value),
+        EnvStage::Decay => env.decay = frames(value),
+        EnvStage::Sustain => env.sustain = value.clamp(0.0, 1.0),
+        EnvStage::Release => env.release = frames(value),
+        _ => return false,
+    }
+    true
+}
+
+fn get_amp_stage(env: &kontra_voice::Ahdsr, stage: EnvStage, rate: f64) -> Option<f32> {
+    let secs = |frames: u32| (f64::from(frames) / rate) as f32;
+    match stage {
+        EnvStage::Attack => Some(secs(env.attack)),
+        EnvStage::Hold => Some(secs(env.hold)),
+        EnvStage::Decay => Some(secs(env.decay)),
+        EnvStage::Sustain => Some(env.sustain),
+        EnvStage::Release => Some(secs(env.release)),
+        _ => None,
     }
 }

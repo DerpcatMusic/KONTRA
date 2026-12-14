@@ -192,6 +192,9 @@ fn recall(path: PathBuf) -> Result<String, String> {
         preset: None,
         modified: false,
         note_length: false,
+        sound_edits: Vec::new(),
+        editor_ops: Vec::new(),
+        direct_controls: Vec::new(),
     }]);
     let t = std::time::Instant::now();
     let (live, mut live_dsp) = activate(&saved.write());
@@ -340,6 +343,9 @@ fn auto_align_reports_the_latest_part_and_holds_the_other() {
         preset: None,
         modified: false,
         note_length: false,
+        sound_edits: Vec::new(),
+        editor_ops: Vec::new(),
+        direct_controls: Vec::new(),
     };
     let saved = Saved::new(vec![part(0, a), part(1, b)]);
     let (params, mut dsp) = activate(&saved.write());
@@ -428,6 +434,9 @@ fn a_library_control_moved_in_the_editor_reaches_its_script_and_shows() {
         preset: None,
         modified: false,
         note_length: false,
+        sound_edits: Vec::new(),
+        editor_ops: Vec::new(),
+        direct_controls: Vec::new(),
     }]);
     let (params, mut dsp) = activate(&saved.write());
     settle(&params, &mut dsp);
@@ -1026,6 +1035,9 @@ fn shreddage_eq() -> Option<(KontraParams, Dsp, f32)> {
         preset: None,
         modified: false,
         note_length: false,
+        sound_edits: Vec::new(),
+        editor_ops: Vec::new(),
+        direct_controls: Vec::new(),
     }]);
     let (params, mut dsp) = activate(&saved.write());
     settle(&params, &mut dsp);
@@ -1257,6 +1269,9 @@ fn the_same_state_restored_again_loads_nothing_twice() {
         preset: None,
         modified: false,
         note_length: false,
+        sound_edits: Vec::new(),
+        editor_ops: Vec::new(),
+        direct_controls: Vec::new(),
     }]);
     let (params, mut dsp) = activate(&saved.write());
     settle(&params, &mut dsp);
@@ -1371,6 +1386,9 @@ fn uvi_knob_moves_the_sound_and_survives_reload(program: &str, knob: &str, to: f
         preset: None,
         modified: false,
         note_length: false,
+        sound_edits: Vec::new(),
+        editor_ops: Vec::new(),
+        direct_controls: Vec::new(),
     };
     let (params, mut dsp) = activate(&Saved::new(vec![part(path)]).write());
     settle(&params, &mut dsp);
@@ -1526,6 +1544,9 @@ fn a_script_timer_runs_with_the_transport_stopped_and_no_block_stalls() {
         preset: None,
         modified: false,
         note_length: false,
+        sound_edits: Vec::new(),
+        editor_ops: Vec::new(),
+        direct_controls: Vec::new(),
     }]);
     let (params, mut dsp) = activate(&saved.write());
     let panel = |params: &KontraParams| {
@@ -1637,6 +1658,9 @@ fn one_part(path: &Path) -> String {
         preset: None,
         modified: false,
         note_length: false,
+        sound_edits: Vec::new(),
+        editor_ops: Vec::new(),
+        direct_controls: Vec::new(),
     }])
     .write()
 }
@@ -1729,6 +1753,9 @@ fn a_snapshot_recalls_its_effects_without_holding_the_rack() {
             preset: None,
             modified: false,
             note_length: false,
+            sound_edits: Vec::new(),
+            editor_ops: Vec::new(),
+            direct_controls: Vec::new(),
         }]);
         let (params, mut dsp) = activate(&saved.write());
         settle(&params, &mut dsp);
@@ -1876,6 +1903,9 @@ fn conflux_edit_tab_switches_the_page() {
         preset: None,
         modified: false,
         note_length: false,
+        sound_edits: Vec::new(),
+        editor_ops: Vec::new(),
+        direct_controls: Vec::new(),
     }]);
     let (params, mut dsp) = activate(&saved.write());
     settle(&params, &mut dsp);
@@ -1982,6 +2012,9 @@ fn a_panic_in_the_render_is_one_silent_block_and_the_next_plays() {
         preset: None,
         modified: false,
         note_length: false,
+        sound_edits: Vec::new(),
+        editor_ops: Vec::new(),
+        direct_controls: Vec::new(),
     }]);
     let (params, mut dsp) = activate(&saved.write());
     let peak = |audio: &[f32]| audio.iter().fold(0.0f32, |m, x| m.max(x.abs()));
@@ -2047,6 +2080,9 @@ fn a_host_macro_learns_a_touched_control_and_drives_it() {
         preset: None,
         modified: false,
         note_length: false,
+        sound_edits: Vec::new(),
+        editor_ops: Vec::new(),
+        direct_controls: Vec::new(),
     }]);
     let (params, mut dsp) = activate(&saved.write());
     settle(&params, &mut dsp);
@@ -2376,6 +2412,9 @@ fn a_project_with_a_kontakt_and_a_uvi_part_reopens_as_it_was_saved() {
         preset,
         modified: false,
         note_length: false,
+        sound_edits: Vec::new(),
+        editor_ops: Vec::new(),
+        direct_controls: Vec::new(),
     };
     let saved = Saved::new(vec![part(0, kontakt, None), part(1, uvi, None)]);
     let (params, mut dsp) = activate(&saved.write());
@@ -3400,4 +3439,254 @@ fn kit_click_sustains_while_held_and_stops_on_release_with_note_length_on() {
         after[(nl_fade + 4) * 2..].iter().all(|s| s.abs() < 1e-5),
         "released kit click must stop within {nl_fade} frames when note_length is on"
     );
+}
+
+#[test]
+fn bus_layouts_expose_multi_out_and_standalone_stereo_with_consistent_topology() {
+    use moose::core::{BusActivation, BusKind, BusRouting, bus_routing::bus_layouts_fit_routing};
+
+    let layouts = Kontra::bus_layouts();
+    assert_eq!(layouts.len(), 2, "multi-out + stereo standalone layouts");
+    assert!(bus_layouts_fit_routing(&layouts));
+
+    // Layout 0: 16 stereo outputs = 32 channels (default for DAWs).
+    let multi = &layouts[0];
+    assert_eq!(multi.total_input_channels(), 0);
+    assert_eq!(multi.total_output_channels(), (crate::OUTPUTS * 2) as u32);
+    assert!(multi.outputs.iter().all(|b| b.enabled));
+
+    // Layout 1 (`STANDALONE_BUS_LAYOUT`): Stereo (st.1) = 2 channels, st.2..=st.16 disabled.
+    let stereo = &layouts[crate::STANDALONE_BUS_LAYOUT];
+    assert_eq!(stereo.total_input_channels(), 0);
+    assert_eq!(stereo.total_output_channels(), 2);
+    assert!(stereo.outputs[0].enabled);
+    assert!(stereo.outputs[1..].iter().all(|b| !b.enabled));
+
+    // VST3 topology consistency: identical bus count and Main/Sidechain kinds across all layouts.
+    let kinds = |l: &BusLayout| l.outputs.iter().map(|b| b.kind).collect::<Vec<BusKind>>();
+    assert_eq!(kinds(multi), kinds(stereo));
+    assert_eq!(kinds(multi)[0], BusKind::Main);
+    assert!(kinds(multi)[1..].iter().all(|&k| k == BusKind::Sidechain));
+
+    // Active output mask folds inactive VST3 aux buses and stereo standalone cleanly.
+    let mut stereo_routing = BusRouting::new();
+    assert!(stereo_routing.push_output(2, BusActivation::Active));
+    for _ in 1..crate::OUTPUTS {
+        assert!(stereo_routing.push_output(0, BusActivation::Inactive));
+    }
+    assert_eq!(crate::active_outputs_mask(&stereo_routing, 2), 0b1);
+
+    let mut vst3_partial = BusRouting::new();
+    assert!(vst3_partial.push_output(2, BusActivation::Active));
+    assert!(vst3_partial.push_output(2, BusActivation::Inactive));
+    assert!(vst3_partial.push_output(2, BusActivation::Active));
+    assert_eq!(crate::active_outputs_mask(&vst3_partial, 32), 0b101);
+
+    // Fallback when routing metadata is absent (unit test / minimal host).
+    let empty = BusRouting::new();
+    assert_eq!(crate::active_outputs_mask(&empty, 2), 0b1);
+    assert_eq!(crate::active_outputs_mask(&empty, 32), u16::MAX);
+
+    // Non-contiguous active output routing: st.1 active (ch 0..2), st.2 omitted (0 ch, Inactive),
+    // st.3 active (ch 2..4). A part on Ch 3 routed Direct to st.3 must land on host ch 2..4.
+    let (params, mut dsp) = activate("");
+    {
+        let mut rack_guard = crate::lock(&params.shared.rack);
+        let rack = rack_guard.as_mut().unwrap();
+        let inst = kontra_host::rack::ir::Instrument {
+            name: "Saw".into(),
+            buses: vec![kontra_host::rack::ir::Bus::new("Main")],
+            groups: vec![kontra_host::rack::ir::Group {
+                name: "Main".into(),
+                bus: 0,
+                generator: Some(kontra_host::rack::ir::Generator::Oscillator {
+                    wave: kontra_host::rack::ir::Wave::Saw,
+                    tune_semitones: 0.0,
+                    phase: 0.0,
+                }),
+                envelope: kontra_host::rack::ir::Envelope::GATE,
+                zones: vec![kontra_host::rack::ir::Zone {
+                    id: 0,
+                    sample: 0,
+                    keys: 0..=127,
+                    velocities: 1..=127,
+                    velocity_fade: (0, 0),
+                    key_fade: (0, 0),
+                    crossfades: Vec::new(),
+                    root: 60,
+                    tune: 0.0,
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    start: 0,
+                    end: 0,
+                    start_mod: 0,
+                    loops: Vec::new(),
+                    one_shot: false,
+                    reverse: false,
+                    mix: Vec::new(),
+                    slot: 0,
+                    envelopes: Vec::new(),
+                }],
+                ..kontra_host::rack::ir::Group::DEFAULT
+            }],
+            ..kontra_host::rack::ir::Instrument::DEFAULT
+        };
+        rack.load_ir(0, inst, None).unwrap();
+        rack.set_mix(
+            0,
+            kontra_host::rack::Mix {
+                channel: 0,
+                output: 2, // Ch 3 -> st.3
+                gain: 1.0,
+                pan: 0.0,
+                silent: false,
+            },
+        );
+        rack.set_console_route(2, kontra_protocol::mixer::ChannelRoute::Direct);
+    }
+    let mut non_contig = BusRouting::new();
+    assert!(non_contig.push_output(2, BusActivation::Active));
+    assert!(non_contig.push_output(0, BusActivation::Inactive));
+    assert!(non_contig.push_output(2, BusActivation::Active));
+    assert_eq!(crate::active_outputs_mask(&non_contig, 4), 0b101);
+
+    let mut channels = vec![vec![0.0f32; BLOCK]; 4];
+    {
+        let mut outs: Vec<&mut [f32]> = channels.iter_mut().map(Vec::as_mut_slice).collect();
+        let mut buf = AudioBuffer::from_slices_checked(&[], &mut outs, BLOCK);
+        let mut events = EventList::with_capacity(4);
+        events.push(note(true, 60));
+        let transport = TransportInfo::default();
+        let mut out_events = EventList::with_capacity(4);
+        let mut cx = ProcessContext::new(&transport, RATE, BLOCK, &mut out_events)
+            .with_process_mode(ProcessMode::Offline);
+        cx.bus_routing = non_contig;
+        <Kontra as Plugin>::process(&mut dsp, &params, &mut buf, &events, &mut cx);
+    }
+    let st1_peak = channels[0]
+        .iter()
+        .chain(&channels[1])
+        .fold(0.0f32, |m, &s| m.max(s.abs()));
+    let st3_peak = channels[2]
+        .iter()
+        .chain(&channels[3])
+        .fold(0.0f32, |m, &s| m.max(s.abs()));
+    assert!(
+        st1_peak < 1e-6,
+        "st.1 (ch 0..2) must stay silent when part routes Direct to active st.3: {st1_peak}"
+    );
+    assert!(
+        st3_peak > 0.1,
+        "non-contiguous active st.3 must land in host ch 2..4 (got {st3_peak})"
+    );
+}
+
+/// Regression: when a DAW (e.g. REAPER) calls `save_state` / `capture()`
+/// immediately after the user tweaks an envelope in the Sound tab or Editor
+/// Mode before the next audio-driven `Tick` runs, `capture()` must flush
+/// pending `Request::Ui` / `Request::Edit` into the rack before serializing.
+#[test]
+fn capture_flushes_pending_envelope_and_edit_requests_before_saving() {
+    let dir = std::env::temp_dir().join(format!(
+        "kontra_capture_flush_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav_path = dir.join("tone.wav");
+    let frames = 4800usize;
+    let data_bytes = (frames * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&96_000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..frames {
+        let s = (((i as f32 * 220.0 / 48_000.0) % 1.0 * 2.0 - 1.0) * 12_000.0) as i16;
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(&wav_path, wav).unwrap();
+    let ds_path = dir.join("EnvFlush.dspreset");
+    std::fs::write(
+        &ds_path,
+        r#"<DecentSampler minVersion="1.0.0">
+  <groups attack="0.05" decay="0.1" sustain="1.0" release="1.5">
+    <group name="Main" attack="0.05" decay="0.1" sustain="1.0" release="1.5">
+      <sample path="tone.wav" rootNote="60" loNote="0" hiNote="127"/>
+    </group>
+  </groups>
+</DecentSampler>"#,
+    )
+    .unwrap();
+
+    let (params, _dsp) = activate("");
+    {
+        let mut reqs = crate::lock(&params.shared.requests);
+        reqs.push(crate::Request::Load {
+            part: Some(0),
+            path: ds_path.clone(),
+        });
+    }
+    Tick.run(&params);
+
+    // Queue envelope edits WITHOUT calling `Tick.run` first, then invoke `capture()`.
+    {
+        let mut reqs = crate::lock(&params.shared.requests);
+        reqs.push(crate::Request::Ui(crate::editor::Edit {
+            slot: Some(0),
+            seq: 1,
+            action: kontra_ui::app::Action::Sound {
+                part: 0,
+                group: None,
+                param: kontra_ui::app::Param::Attack,
+                value: 0.008,
+            },
+        }));
+        reqs.push(crate::Request::Ui(crate::editor::Edit {
+            slot: Some(0),
+            seq: 2,
+            action: kontra_ui::app::Action::Sound {
+                part: 0,
+                group: None,
+                param: kontra_ui::app::Param::Release,
+                value: 0.12,
+            },
+        }));
+    }
+    params.capture();
+
+    let json = params.saved.read().unwrap().clone();
+    let parsed = Saved::parse(&json).expect("saved state parses");
+    assert_eq!(
+        parsed.parts[0].sound_edits.len(),
+        2,
+        "capture() must flush pending Sound envelope edits before saving: {:?}",
+        parsed.parts[0].sound_edits
+    );
+
+    // Restore into a fresh plugin instance and verify 8ms attack / 120ms release survive!
+    let (params2, _dsp2) = activate(&json);
+    let rack2 = crate::lock(&params2.shared.rack);
+    let env = rack2.as_ref().unwrap().parts()[0]
+        .as_ref()
+        .unwrap()
+        .sounds
+        .envelope(0)
+        .unwrap();
+    assert!(
+        (env[0] - 0.008).abs() < 0.002 && (env[4] - 0.12).abs() < 0.002,
+        "reopened plugin must preserve 8ms attack / 120ms release (not 50ms / 1.5s): {env:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

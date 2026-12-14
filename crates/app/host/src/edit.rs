@@ -354,6 +354,10 @@ pub struct PartEditorState {
     pub edit_epoch_seen: u64,
     /// Set when an edit landed and a fresh readback should be requested.
     pub edit_dirty: bool,
+    /// Sound-tab envelope & filter/EQ edits recorded for session persistence.
+    pub sound_edits: Vec<crate::state::SavedSoundEdit>,
+    /// Touched direct-bound face controls (`Binding::Param` / `Cc` / `Macro`) for session persistence.
+    pub direct_controls: Vec<crate::state::SavedDirectControl>,
 }
 
 impl Default for PartEditorState {
@@ -377,11 +381,71 @@ impl Default for PartEditorState {
             edit_spare: None,
             edit_epoch_seen: 0,
             edit_dirty: false,
+            sound_edits: Vec::new(),
+            direct_controls: Vec::new(),
         }
     }
 }
 
 impl PartEditorState {
+    /// Records and coalesces a Sound-tab edit by `(group, param)`, always
+    /// moving the newest edit to the back so mixed `Some(g)` / `None` replay
+    /// preserves exact chronological precedence.
+    pub fn record_sound_edit(
+        &mut self,
+        group: Option<usize>,
+        param: crate::sound::Param,
+        value: f64,
+    ) {
+        if !value.is_finite() {
+            return;
+        }
+        self.sound_edits
+            .retain(|e| !(e.param == param && (group.is_none() || e.group == group)));
+        self.sound_edits.push(crate::state::SavedSoundEdit {
+            group,
+            param,
+            value,
+        });
+    }
+
+    /// Removes earlier Sound-tab envelope edits superseded by an Editor Mode
+    /// `SetGroupEnvelope` on `group`.
+    pub fn clear_group_envelope_sound_edits(&mut self, group: usize) {
+        use crate::sound::Param as P;
+        self.sound_edits.retain(|e| {
+            let is_env = matches!(
+                e.param,
+                P::Attack | P::Hold | P::Decay | P::Sustain | P::Release
+            );
+            !(is_env && e.group == Some(group))
+        });
+    }
+
+    /// Clears persisted per-part edits when a preset recall/restart replaces the part.
+    pub fn clear_for_recall(&mut self) {
+        self.sound_edits.clear();
+        self.direct_controls.clear();
+        self.history = EditHistory::default();
+    }
+
+    /// Records and coalesces a direct-bound face widget edit (`Binding::Param` / `Cc` / `Macro`).
+    pub fn record_direct_control(&mut self, widget: String, index: usize, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
+        if !widget.is_empty() {
+            self.direct_controls.retain(|c| c.widget != widget);
+        } else {
+            self.direct_controls
+                .retain(|c| !(c.widget.is_empty() && c.index == index));
+        }
+        self.direct_controls.push(crate::state::SavedDirectControl {
+            widget,
+            index,
+            value,
+        });
+    }
     /// Initializes group/script metadata when a part loads.
     pub fn init_for_load(
         &mut self,

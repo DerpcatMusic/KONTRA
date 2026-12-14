@@ -82,6 +82,13 @@ pub enum MixerEdit {
         send: u8,
         level: f32,
     },
+    /// Normalized knob parameter value (`0..=1`) on an insert slot.
+    SlotParam {
+        rack: SavedRack,
+        slot: u8,
+        param: u16,
+        norm: f32,
+    },
     /// The slot holds no effect.
     Empty {
         rack: SavedRack,
@@ -103,6 +110,7 @@ impl MixerEdit {
         match *self {
             Self::Bypass { rack, slot, .. }
             | Self::SlotSend { rack, slot, .. }
+            | Self::SlotParam { rack, slot, .. }
             | Self::Empty { rack, slot }
             | Self::Kind { rack, slot, .. } => Some((rack, slot)),
             _ => None,
@@ -128,6 +136,9 @@ impl MixerEdit {
                 },
             ) => (a, x) == (b, y),
             (E::SlotSend { send: x, .. }, E::SlotSend { send: y, .. }) => {
+                self.slot() == other.slot() && x == y
+            }
+            (E::SlotParam { param: x, .. }, E::SlotParam { param: y, .. }) => {
                 self.slot() == other.slot() && x == y
             }
             (E::Bypass { .. }, E::Bypass { .. })

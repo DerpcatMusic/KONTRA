@@ -63,11 +63,15 @@ pub const MAX_PARTS: usize = 64;
 /// instrument buses, in the `Scope::Bus` index space.
 pub const BUSES: usize = 17;
 
+/// Stereo mixer channels in the rack console (`Ch 1`..`Ch 16`).
+pub const MIXER_CHANNELS: usize = 16;
+
 /// Peak levels since the last publication, 0..1 (above 1 clips): the
-/// master's, each part's output's and each part's instrument buses'.
+/// master's, each mixer channel's, each part's output's and each part's instrument buses'.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Meters {
     pub master: [f32; 2],
+    pub channels: [[f32; 2]; MIXER_CHANNELS],
     pub parts: [[f32; 2]; MAX_PARTS],
     /// Heap-allocated per-part bus peaks (`len == MAX_PARTS`) to keep stack frames small.
     pub buses: Box<[[[f32; 2]; BUSES]]>,
@@ -81,6 +85,7 @@ impl Default for Meters {
     fn default() -> Self {
         Self {
             master: [0.0; 2],
+            channels: [[0.0; 2]; MIXER_CHANNELS],
             parts: [[0.0; 2]; MAX_PARTS],
             buses: vec![[[0.0; 2]; BUSES]; MAX_PARTS].into_boxed_slice(),
             active_notes: [0; MAX_PARTS],
@@ -93,6 +98,7 @@ impl Meters {
     /// Resets all peak levels and MIDI state in place without allocating (RT-safe).
     pub fn clear(&mut self) {
         self.master = [0.0; 2];
+        self.channels.fill([0.0; 2]);
         self.parts.fill([0.0; 2]);
         for part_buses in &mut *self.buses {
             part_buses.fill([0.0; 2]);
@@ -606,6 +612,7 @@ const MAX_PER_FRAME: u64 = (1 << 48) - 1;
 /// waits on a reader, however it is scheduled.
 pub struct MeterCells {
     master: [AtomicU32; 2],
+    channels: [[AtomicU32; 2]; MIXER_CHANNELS],
     parts: [[AtomicU32; 2]; MAX_PARTS],
     /// Heap-allocated per-part atomic bus cells (`len == MAX_PARTS`) to keep stack frames small.
     buses: Box<[[[AtomicU32; 2]; BUSES]]>,
@@ -621,6 +628,7 @@ impl Default for MeterCells {
             .collect();
         Self {
             master: [AtomicU32::new(0), AtomicU32::new(0)],
+            channels: std::array::from_fn(|_| [AtomicU32::new(0), AtomicU32::new(0)]),
             parts: std::array::from_fn(|_| [AtomicU32::new(0), AtomicU32::new(0)]),
             buses: buses.into_boxed_slice(),
             active_notes_lo: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -635,6 +643,7 @@ impl MeterCells {
     /// a non-negative `f32` orders as its bits do.
     pub fn publish(&self, m: &Meters) {
         let pairs = std::iter::once((&self.master, &m.master))
+            .chain(self.channels.iter().zip(&m.channels))
             .chain(self.parts.iter().zip(&m.parts))
             .chain(self.buses.iter().flatten().zip(m.buses.iter().flatten()));
         for (cells, levels) in pairs {
@@ -679,6 +688,7 @@ impl MeterCells {
             self.buses.iter().map(|b| b.each_ref().map(pair)).collect();
         Meters {
             master: pair(&self.master),
+            channels: self.channels.each_ref().map(pair),
             parts: self.parts.each_ref().map(pair),
             buses: buses.into_boxed_slice(),
             active_notes,

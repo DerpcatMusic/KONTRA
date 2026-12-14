@@ -5,10 +5,11 @@
 //! note.
 
 use kontra_engine::{Ahdsr, ir};
+use serde::{Deserialize, Serialize};
 
 /// A value of a group's sound: an envelope stage (seconds; sustain 0..=1),
 /// or band n's frequency, Q or gain (dB).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Param {
     Attack,
     Hold,
@@ -157,6 +158,15 @@ impl Sounds {
         }
         self.revision += 1;
         Some((*e, changed))
+    }
+
+    /// Mirrors an externally applied `Ahdsr` envelope (e.g. from Editor Mode)
+    /// into group `g` so the Sound tab stays in sync.
+    pub fn set_envelope(&mut self, g: usize, envelope: Ahdsr) {
+        if let Some((e, _)) = self.groups.get_mut(g) {
+            *e = envelope;
+            self.revision += 1;
+        }
     }
 }
 

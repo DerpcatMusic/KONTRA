@@ -459,6 +459,9 @@ impl LibraryMatcher {
                             note_length: false,
                             preset: None,
                             modified: false,
+                            sound_edits: Vec::new(),
+                            editor_ops: Vec::new(),
+                            direct_controls: Vec::new(),
                         });
                     }
                     slot_reports.push(SlotReport {

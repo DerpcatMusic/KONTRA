@@ -725,6 +725,10 @@ impl Rack {
                     release: to_frames(release_ms),
                     ..Ahdsr::GATE
                 };
+                if let Some(Some(p)) = self.parts.get_mut(part) {
+                    p.sounds.set_envelope(group, envelope);
+                    p.editor_state.clear_group_envelope_sound_edits(group);
+                }
                 self.send(Command::LiveEdit {
                     part,
                     generation,
@@ -1312,6 +1316,7 @@ impl Rack {
     pub(super) fn pump_edit_frames(&mut self) {
         while self.channels.retired_groups.recv().is_some() {}
         while self.channels.retired_scripts.recv().is_some() {}
+        while self.channels.retired_racks.recv().is_some() {}
         while let Some(frame) = self.channels.edit_frames.recv() {
             let part = frame.part;
             if let Some(Some(p)) = self.parts.get_mut(part) {

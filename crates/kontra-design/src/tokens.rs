@@ -88,6 +88,12 @@ pub const EDITOR_MOD_TARGET_W: f32 = 112.0;
 pub const EDITOR_MOD_SOURCE_W: f32 = 118.0;
 /// FX slot effect-type picker width.
 pub const EDITOR_FX_PICKER_W: f32 = 148.0;
+/// Compact Studio One-style Small FX UI drawer width inside the docked mixer.
+pub const MIXER_FX_PANEL_W: f32 = TEXT * 20.0;
+/// Compact rotary knob cell width inside the Small FX UI.
+pub const MIXER_FX_KNOB_CELL_W: f32 = TEXT * 4.5;
+/// Compact rotary knob diameter inside the Small FX UI.
+pub const MIXER_FX_KNOB_SIZE: f32 = TEXT * 2.25;
 
 /// Padding on all four edges `(top, right, bottom, left)`.
 #[must_use]
@@ -690,6 +696,42 @@ fn part_hue(slot: usize) -> f32 {
     let arc = 360.0 - (AMBER.1 - AMBER.0);
     let t = (145.0 + slot as f64 * 137.507_764) % arc;
     ((AMBER.1 + t) % 360.0) as f32
+}
+
+/// Category accent colour for a mixer FX module (Studio One-style visual coding:
+/// EQ/Filter cyan, Dynamics amber, Time/Reverb violet, Modulation teal, Drive coral, Utility slate).
+#[must_use]
+pub fn fx_category_color(name: &str) -> Color {
+    match name {
+        "EQ" | "Console EQ" | "Filter" | "Cascade Filter" | "Clocked Filter" | "Formant"
+        | "Wah" | "Auto-Wah" | "Spectral Morph" => Color::oklch(0.70, 0.13, 215.0),
+        "Compressor" | "Limiter" | "Multiband Comp" | "Gate" | "Gater" | "Transient"
+        | "Channel Strip" => Color::oklch(0.72, 0.14, 70.0),
+        "Reverb" | "Combo Reverb" | "Convolution" | "Delay" | "Dual Delay" | "Pitch Delay"
+        | "Reverse Grain" | "Pitch Stretch" => Color::oklch(0.68, 0.14, 290.0),
+        "Chorus" | "Flanger" | "Phaser" | "Rotary" | "Tremolo" | "Vibrato" | "Detune"
+        | "Ring Mod" => Color::oklch(0.70, 0.13, 165.0),
+        "Shaper" | "Saturator" | "Clipper" | "Overdrive" | "Lo-Fi" | "Amp" | "High-Gain Amp"
+        | "Cabinet" | "EP Preamp" | "Fuzz" | "Big Fuzz" | "Chainsaw" => {
+            Color::oklch(0.66, 0.17, 28.0)
+        }
+        _ => Color::oklch(0.66, 0.06, 235.0),
+    }
+}
+
+/// Soft category-tinted border fill for the Studio One-style Small FX UI faceplate.
+#[must_use]
+pub fn fx_category_border(name: &str) -> Fill {
+    Fill::from(fx_category_color(name).with_alpha(0.45))
+}
+
+/// Distinct console channel colour (`Ch 1`..`Ch 16`): cool studio bus palette
+/// separated visually from warm instrument part strips.
+#[must_use]
+pub fn channel_color(index: usize) -> Color {
+    const HUES: [f32; 8] = [205.0, 185.0, 225.0, 165.0, 245.0, 195.0, 265.0, 150.0];
+    let hue = HUES.get(index % HUES.len()).copied().unwrap_or(205.0);
+    Color::oklch(0.66, 0.11, hue)
 }
 
 /// The kit's tokens in KONTRA's live look: flat `Family::Graphite` chrome,
