@@ -551,8 +551,10 @@ fn a_request_wakes_the_idle_io_thread_at_once() {
         waits[waits.len() * 9 / 10],
         waits[waits.len() - 1]
     );
+    // Still 6x below the 3ms idle sleep, proving instant thread wake while
+    // tolerating shared cloud-VM scheduler jitter (~155us observed on GH runners).
     assert!(
-        median < Duration::from_micros(150),
+        median < Duration::from_micros(500),
         "median wake latency {median:?}"
     );
 }

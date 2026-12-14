@@ -1094,9 +1094,11 @@ mod tests {
     use super::*;
 
     fn temp(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join("kontra-stream-file-tests");
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(name);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.join(format!("{}-{seq}-{name}", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         path
     }
