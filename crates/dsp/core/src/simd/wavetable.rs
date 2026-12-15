@@ -2966,10 +2966,11 @@ fn warp8_avx2(
     let a = _mm256_min_ps(_mm256_max_ps(va, v0), v1);
     match shape {
         WT_WARP_SYNC => {
+            // Keep mul + add unfused to match scalar `((a * a * a * 15.0 + 1.0) * p) % 1.0`
+            // without 1-ULP FMA drift across the 16x phase wrap boundary.
             let t = _mm256_mul_ps(
-                _mm256_fmadd_ps(
-                    _mm256_mul_ps(_mm256_mul_ps(a, a), a),
-                    _mm256_set1_ps(15.0),
+                _mm256_add_ps(
+                    _mm256_mul_ps(_mm256_mul_ps(_mm256_mul_ps(a, a), a), _mm256_set1_ps(15.0)),
                     v1,
                 ),
                 p,
@@ -3227,10 +3228,11 @@ fn warp16_avx512(
     let abs_mask = _mm512_set1_epi32(0x7fff_ffff);
     match shape {
         WT_WARP_SYNC => {
+            // Keep mul + add unfused to match scalar `((a * a * a * 15.0 + 1.0) * p) % 1.0`
+            // without 1-ULP FMA drift across the 16x phase wrap boundary.
             let t = _mm512_mul_ps(
-                _mm512_fmadd_ps(
-                    _mm512_mul_ps(_mm512_mul_ps(a, a), a),
-                    _mm512_set1_ps(15.0),
+                _mm512_add_ps(
+                    _mm512_mul_ps(_mm512_mul_ps(_mm512_mul_ps(a, a), a), _mm512_set1_ps(15.0)),
                     v1,
                 ),
                 p,
