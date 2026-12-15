@@ -16,6 +16,14 @@ How a change gets from a pull request into the notes:
 [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-commits-and-releases).
 The hand-written notes of the 0.3 series (the previous engine) live in git history (`docs/history/CHANGELOG-0.3.md`).
 
+## 1.0.3 (2026-12-15)
+
+<!-- Categories: feat: | fix: | improvement: | optimization: -->
+- fix: **Windows 10 & 11 GPU rendering, standalone DPI scaling, and keyboard focus** — Fixed embedded window presentation and blank/frozen standalone rendering on Windows 10/11, forwarded standalone Win32 DPI scaling cleanly, restored reliable VST3/Win32 keyboard focus, and fixed Windows 10 opaque backdrop and dark titlebar handling.
+- optimization: **Display-synced frame pacing across Windows, macOS, and Linux** — Switched editor refresh to monitor-synced VBlank pacing on Windows, ProMotion-aware DisplayLink pacing on macOS, and Wayland frame callbacks on Linux for smoother UI interaction and lower CPU usage.
+- improvement: **Sharper UI typography** — Added cross-platform pixel-grid font hinting for crisper small instrument labels and controls on standard and HiDPI displays.
+- improvement: **Expanded graphics & stability diagnostics** — Crash, freeze, and software-fallback diagnostics now capture GPU adapter, graphics API, driver, and display details across all platforms.
+
 ## 1.0.2 — 2026-12-15
 
 - fix parallel temp file race and cloud-VM wake latency flake in kontra-stream tests (#919)
