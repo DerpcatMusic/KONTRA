@@ -2332,21 +2332,39 @@ fn face_needs_hover(tree: &kontra_ui_model::Interface) -> bool {
 
 /// [`KontraView`], plus what the window's life means to the plugin (the
 /// folder picker's parent, the wake handle, the idle poll).
-pub(crate) struct KontraEditor {
-    inner: moose_morf::PluginEditor,
+pub(crate) struct KontraEditor<E: Editor = moose_morf::PluginEditor> {
+    inner: E,
     params: Arc<KontraParams>,
     poll: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
 }
 
-impl Editor for KontraEditor {
+impl<E: Editor> Editor for KontraEditor<E> {
+    fn has_ui(&self) -> bool {
+        self.inner.has_ui()
+    }
     fn size(&self) -> (u32, u32) {
         self.inner.size()
     }
     fn can_resize(&self) -> bool {
         true
     }
+    fn can_maximize(&self) -> bool {
+        self.inner.can_maximize()
+    }
     fn min_size(&self) -> (u32, u32) {
         MIN
+    }
+    fn max_size(&self) -> (u32, u32) {
+        self.inner.max_size()
+    }
+    fn size_increment(&self) -> Option<(u32, u32)> {
+        self.inner.size_increment()
+    }
+    fn aspect_ratio(&self) -> Option<(u32, u32)> {
+        self.inner.aspect_ratio()
+    }
+    fn prefers_pow2(&self) -> bool {
+        self.inner.prefers_pow2()
     }
     fn set_size(&mut self, w: u32, h: u32) -> bool {
         self.inner.set_size(w, h)
@@ -2354,8 +2372,87 @@ impl Editor for KontraEditor {
     fn set_scale_factor(&mut self, scale: f64) {
         self.inner.set_scale_factor(scale);
     }
+    fn window_scale(&self) -> Option<f64> {
+        self.inner.window_scale()
+    }
+    fn set_uses_system_scale(&mut self, yes: bool) {
+        self.inner.set_uses_system_scale(yes);
+    }
     fn is_open(&self) -> bool {
         self.inner.is_open()
+    }
+    fn supports_floating_x11(&self) -> bool {
+        self.inner.supports_floating_x11()
+    }
+    fn open_floating_x11(
+        &mut self,
+        context: PluginContext,
+        title: &str,
+        closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        let opened = self.inner.open_floating_x11(context, title, closed);
+        if opened && self.poll.is_none() {
+            self.poll = idle_poll(Arc::clone(&self.params));
+        }
+        opened
+    }
+    fn supports_floating_wayland(&self) -> bool {
+        self.inner.supports_floating_wayland()
+    }
+    fn open_floating_wayland(
+        &mut self,
+        context: PluginContext,
+        title: &str,
+        closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        let opened = self.inner.open_floating_wayland(context, title, closed);
+        if opened && self.poll.is_none() {
+            self.poll = idle_poll(Arc::clone(&self.params));
+        }
+        opened
+    }
+    fn set_floating_title(&mut self, title: &str) {
+        self.inner.set_floating_title(title);
+    }
+    fn supports_wayland_embedding(&self) -> bool {
+        self.inner.supports_wayland_embedding()
+    }
+    #[cfg(unix)]
+    fn event_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.inner.event_fd()
+    }
+    fn on_fd(&mut self) {
+        self.inner.on_fd();
+    }
+    fn wants_write(&self) -> bool {
+        self.inner.wants_write()
+    }
+    fn set_wayland_sync(&mut self, sync: bool) {
+        self.inner.set_wayland_sync(sync);
+    }
+    fn set_wayland_transient(&mut self, handle: &str) -> bool {
+        self.inner.set_wayland_transient(handle)
+    }
+    fn set_wayland_activation_token(&mut self, token: &str) -> bool {
+        self.inner.set_wayland_activation_token(token)
+    }
+    fn on_timer(&mut self) {
+        self.inner.on_timer();
+    }
+    fn on_host_key(&mut self, event: moose::core::HostKeyEvent) -> bool {
+        self.inner.on_host_key(event)
+    }
+    fn idle(&mut self) {
+        self.inner.idle();
+    }
+    fn state_changed(&mut self) {
+        self.inner.state_changed();
+    }
+    fn param_at(&self, x: i32, y: i32) -> Option<u32> {
+        self.inner.param_at(x, y)
+    }
+    fn screenshot(&mut self, params: Arc<dyn Params>) -> Option<(Vec<u8>, u32, u32)> {
+        self.inner.screenshot(params)
     }
 
     fn open(&mut self, parent: RawWindowHandle, context: PluginContext) {
@@ -2394,7 +2491,7 @@ impl Editor for KontraEditor {
     }
 }
 
-impl Drop for KontraEditor {
+impl<E: Editor> Drop for KontraEditor<E> {
     fn drop(&mut self) {
         self.close();
     }
@@ -3579,5 +3676,225 @@ mod tests {
             !view.hover_only_on_target_change(&ui),
             "open alpha-hit face must disable target-change hover gating so live drum hover works"
         );
+    }
+
+    #[test]
+    fn kontra_editor_forwards_timer_idle_and_host_lifecycle_methods_to_inner() {
+        #[derive(Default)]
+        struct SpyEditor {
+            open: bool,
+            timers: usize,
+            idles: usize,
+            fds: usize,
+            state_changes: usize,
+            floating_x11_opens: usize,
+            floating_wayland_opens: usize,
+            floating_title: Option<String>,
+            wayland_sync: Option<bool>,
+            wayland_transient: Option<String>,
+            wayland_token: Option<String>,
+            uses_system_scale: Option<bool>,
+            screenshots: usize,
+        }
+
+        impl Editor for SpyEditor {
+            fn has_ui(&self) -> bool {
+                false
+            }
+            fn size(&self) -> (u32, u32) {
+                (900, 600)
+            }
+            fn open(&mut self, _parent: RawWindowHandle, _context: PluginContext) {
+                self.open = true;
+            }
+            fn is_open(&self) -> bool {
+                self.open
+            }
+            fn supports_floating_x11(&self) -> bool {
+                true
+            }
+            fn open_floating_x11(
+                &mut self,
+                _context: PluginContext,
+                title: &str,
+                _closed: Arc<dyn Fn() + Send + Sync>,
+            ) -> bool {
+                self.open = true;
+                self.floating_x11_opens += 1;
+                self.floating_title = Some(title.to_owned());
+                true
+            }
+            fn supports_floating_wayland(&self) -> bool {
+                true
+            }
+            fn open_floating_wayland(
+                &mut self,
+                _context: PluginContext,
+                title: &str,
+                _closed: Arc<dyn Fn() + Send + Sync>,
+            ) -> bool {
+                self.open = true;
+                self.floating_wayland_opens += 1;
+                self.floating_title = Some(title.to_owned());
+                true
+            }
+            fn set_floating_title(&mut self, title: &str) {
+                self.floating_title = Some(title.to_owned());
+            }
+            fn supports_wayland_embedding(&self) -> bool {
+                true
+            }
+            #[cfg(unix)]
+            fn event_fd(&self) -> Option<std::os::fd::RawFd> {
+                Some(42)
+            }
+            fn on_fd(&mut self) {
+                self.fds += 1;
+            }
+            fn wants_write(&self) -> bool {
+                true
+            }
+            fn set_wayland_sync(&mut self, sync: bool) {
+                self.wayland_sync = Some(sync);
+            }
+            fn set_wayland_transient(&mut self, handle: &str) -> bool {
+                self.wayland_transient = Some(handle.to_owned());
+                true
+            }
+            fn set_wayland_activation_token(&mut self, token: &str) -> bool {
+                self.wayland_token = Some(token.to_owned());
+                true
+            }
+            fn on_timer(&mut self) {
+                self.timers += 1;
+            }
+            fn close(&mut self) {
+                self.open = false;
+            }
+            fn idle(&mut self) {
+                self.idles += 1;
+            }
+            fn can_maximize(&self) -> bool {
+                true
+            }
+            fn max_size(&self) -> (u32, u32) {
+                (2400, 1600)
+            }
+            fn size_increment(&self) -> Option<(u32, u32)> {
+                Some((8, 8))
+            }
+            fn aspect_ratio(&self) -> Option<(u32, u32)> {
+                Some((16, 10))
+            }
+            fn prefers_pow2(&self) -> bool {
+                true
+            }
+            fn window_scale(&self) -> Option<f64> {
+                Some(1.5)
+            }
+            fn set_uses_system_scale(&mut self, yes: bool) {
+                self.uses_system_scale = Some(yes);
+            }
+            fn state_changed(&mut self) {
+                self.state_changes += 1;
+            }
+            fn param_at(&self, x: i32, y: i32) -> Option<u32> {
+                Some((x as u32) + (y as u32))
+            }
+            fn screenshot(&mut self, _params: Arc<dyn Params>) -> Option<(Vec<u8>, u32, u32)> {
+                self.screenshots += 1;
+                Some((vec![255, 0, 0, 255], 1, 1))
+            }
+        }
+
+        let params = Arc::new(KontraParams::new());
+        let store: Arc<dyn Params> = Arc::clone(&params) as _;
+        let test_ctx = || {
+            PluginContext::from_closures(
+                moose::core::editor::ClosureBridge {
+                    begin_edit: Box::new(|_| {}),
+                    set_param: Box::new(|_, _| {}),
+                    end_edit: Box::new(|_| {}),
+                    request_resize: Box::new(|_, _| false),
+                    get_param: Box::new(|_| 0.),
+                    get_param_plain: Box::new(|_| 0.),
+                    format_param: Box::new(|_| String::new()),
+                    get_meter: Box::new(|_| 0.),
+                    get_state: Box::new(Vec::new),
+                    set_state: Box::new(|_| {}),
+                    transport: Box::new(|| None),
+                },
+                Arc::clone(&store),
+            )
+        };
+
+        let mut editor = KontraEditor {
+            inner: SpyEditor::default(),
+            params: Arc::clone(&params),
+            poll: None,
+        };
+        {
+            let dyn_ed: &mut dyn Editor = &mut editor;
+            assert!(!dyn_ed.has_ui());
+            assert_eq!(dyn_ed.size(), (900, 600));
+            assert!(dyn_ed.can_resize());
+            assert!(dyn_ed.can_maximize());
+            assert_eq!(dyn_ed.min_size(), MIN);
+            assert_eq!(dyn_ed.max_size(), (2400, 1600));
+            assert_eq!(dyn_ed.size_increment(), Some((8, 8)));
+            assert_eq!(dyn_ed.aspect_ratio(), Some((16, 10)));
+            assert!(dyn_ed.prefers_pow2());
+            assert_eq!(dyn_ed.window_scale(), Some(1.5));
+            dyn_ed.set_uses_system_scale(true);
+            assert!(dyn_ed.supports_floating_x11());
+            assert!(dyn_ed.open_floating_x11(test_ctx(), "x11-title", Arc::new(|| {})));
+            assert!(dyn_ed.supports_floating_wayland());
+            assert!(dyn_ed.open_floating_wayland(test_ctx(), "wl-title", Arc::new(|| {})));
+            dyn_ed.set_floating_title("updated-title");
+            assert!(dyn_ed.supports_wayland_embedding());
+            #[cfg(unix)]
+            assert_eq!(dyn_ed.event_fd(), Some(42));
+            dyn_ed.on_fd();
+            assert!(dyn_ed.wants_write());
+            dyn_ed.set_wayland_sync(true);
+            assert!(dyn_ed.set_wayland_transient("transient-handle"));
+            assert!(dyn_ed.set_wayland_activation_token("activation-token"));
+            dyn_ed.on_timer();
+            dyn_ed.on_timer();
+            dyn_ed.idle();
+            dyn_ed.state_changed();
+            assert_eq!(dyn_ed.param_at(10, 20), Some(30));
+            assert_eq!(
+                dyn_ed.screenshot(Arc::clone(&store)),
+                Some((vec![255, 0, 0, 255], 1, 1))
+            );
+            dyn_ed.close();
+        }
+
+        assert_eq!(
+            editor.inner.timers, 2,
+            "KontraEditor must forward on_timer()"
+        );
+        assert_eq!(editor.inner.idles, 1, "KontraEditor must forward idle()");
+        assert_eq!(editor.inner.fds, 1, "KontraEditor must forward on_fd()");
+        assert_eq!(editor.inner.state_changes, 1);
+        assert_eq!(editor.inner.floating_x11_opens, 1);
+        assert_eq!(editor.inner.floating_wayland_opens, 1);
+        assert_eq!(
+            editor.inner.floating_title.as_deref(),
+            Some("updated-title")
+        );
+        assert_eq!(editor.inner.wayland_sync, Some(true));
+        assert_eq!(
+            editor.inner.wayland_transient.as_deref(),
+            Some("transient-handle")
+        );
+        assert_eq!(
+            editor.inner.wayland_token.as_deref(),
+            Some("activation-token")
+        );
+        assert_eq!(editor.inner.uses_system_scale, Some(true));
+        assert_eq!(editor.inner.screenshots, 1);
+        assert!(!editor.inner.open);
     }
 }

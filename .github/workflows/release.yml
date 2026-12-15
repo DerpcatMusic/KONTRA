@@ -58,6 +58,8 @@ jobs:
   bundle:
     needs: [check, licenses]
     if: needs.check.outputs.released == 'false'
+    env:
+      MOOSE_DEFAULT_DIAGNOSTICS_ENDPOINT: https://matari-audio.com/api/support/mui
     strategy:
       fail-fast: false
       matrix:
