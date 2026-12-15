@@ -66,7 +66,9 @@ jobs:
         include:
           - {os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, name: linux-x86_64}
           - {os: windows-2025, target: x86_64-pc-windows-msvc, name: windows-x86_64}
-          - {os: macos-15, target: aarch64-apple-darwin, name: macos-arm64}
+          # Cross-compile macOS arm64 on macos-15-intel so public-repo releases
+          # are not stalled by GitHub free-tier macOS arm64 runner capacity.
+          - {os: macos-15-intel, target: aarch64-apple-darwin, name: macos-arm64}
           - {os: macos-15-intel, target: x86_64-apple-darwin, name: macos-x86_64}
     runs-on: ${{ matrix.os }}
     steps:
@@ -194,7 +196,7 @@ jobs:
 
   macos-universal:
     needs: [bundle, licenses]
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -341,7 +343,7 @@ jobs:
 
   validate-macos:
     needs: freeze-release
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
