@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Create per-kit KONTRA standalone configs and launcher entries.
+# Safe to rerun; existing JSON configs are kept unless --force-config is passed.
+set -euo pipefail
+force=0
+[ "${1:-}" = "--force-config" ] && force=1
+
+apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/kontra-v3"
+bin_dir="$HOME/.local/bin"
+
+if [ -z "${KONTRA_BIN:-}" ]; then
+  for cand in \
+    "$HOME/.local/bin/kontra" \
+    "$HOME/kontra-investigation/kontra-build/KONTRA-linux-x86_64/KONTRA" \
+    "$HOME/kontra-investigation/fedora/stage/KONTRA"; do
+    if [ -x "$cand" ]; then KONTRA_BIN="$cand"; break; fi
+  done
+fi
+if [ -z "${KONTRA_BIN:-}" ]; then KONTRA_BIN=$(command -v kontra || true); fi
+if [ -z "${KONTRA_BIN:-}" ] || [ ! -x "$KONTRA_BIN" ]; then
+  echo "ERROR: KONTRA binary not found; pass KONTRA_BIN=/path/to/KONTRA" >&2
+  exit 1
+fi
+KONTRA_BIN=$(readlink -f -- "$KONTRA_BIN")
+mkdir -p "$apps" "$config_dir" "$bin_dir"
+
+icon="audio-x-generic"
+icon_src="${GGD_ICON:-$HOME/Pictures/GGD Thumbnail.png}"
+if [ -f "$icon_src" ]; then
+  icon_dir="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/512x512/apps"
+  mkdir -p "$icon_dir"
+  cp -f -- "$icon_src" "$icon_dir/ggd-kontra.png"
+  icon="$icon_dir/ggd-kontra.png"
+fi
+
+docs="$HOME/.wine/drive_c/users/Public/Documents"
+
+write_kit() {
+  local slug=$1 name=$2 instrument=$3 library=$4 cfg wrapper desktop
+  cfg="$config_dir/$slug.json"
+  if [ "$force" -eq 1 ] || [ ! -e "$cfg" ]; then
+    cat > "$cfg" <<JSON
+{
+  "name": "$name",
+  "instrument": "$instrument",
+  "library": "$library"
+}
+JSON
+  fi
+  wrapper="$bin_dir/kontra-$slug"
+  cat > "$wrapper" <<EOF
+#!/bin/sh
+exec "$KONTRA_BIN" --single "$cfg" "\$@"
+EOF
+  chmod +x "$wrapper"
+  desktop="$apps/ggd-$slug.desktop"
+  cat > "$desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=$name
+Comment=Open $name in KONTRA single-library mode
+Exec=$wrapper
+Icon=$icon
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+StartupNotify=true
+EOF
+  echo "wrote $desktop"
+}
+
+write_kit \
+  modern-massive "GGD Modern & Massive" \
+  "$docs/GGD Modern and Massive/Instruments/Modern & Massive Drums.nki" \
+  "$docs/GGD Modern and Massive"
+write_kit \
+  nu-metal "GGD Nu Metal" \
+  "$docs/One Kit Wonder - Nu Metal/Instruments/One Kit Wonder - Nu Metal.nki" \
+  "$docs/One Kit Wonder - Nu Metal"
+
+cat > "$apps/kontra.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=KONTRA
+Comment=KONTRA sampler and browser
+Exec=$KONTRA_BIN
+Icon=$icon
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+StartupNotify=true
+EOF
+echo "wrote $apps/kontra.desktop"
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "$apps" >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -f "$icon" ]; then
+  gtk-update-icon-cache -q "$(dirname -- "$(dirname -- "$icon")")" >/dev/null 2>&1 || true
+fi
