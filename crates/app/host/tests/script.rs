@@ -5994,7 +5994,9 @@ fn a_midi_file_loads_in_init_and_the_marker_walks_its_events() {
     let zones = vec![zone(&mut store, 0.5, 0)];
     let mut e = engine_with_files(&store, zones, &source);
     level(&mut e, &[]);
-    assert_eq!(e.last_message(), "2 2 10 0 7 t.mid");
+    // The 480-PPQ file is normalized to Kontakt's 960 ticks per quarter: the
+    // CC at tick 10 lands at 20.
+    assert_eq!(e.last_message(), "2 2 20 0 7 t.mid");
     assert!(
         e.unhandled_actions().is_empty(),
         "{:?}",

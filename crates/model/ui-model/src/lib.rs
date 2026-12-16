@@ -1009,7 +1009,6 @@ impl Presentation {
 fn global_paint_rank(kind: &Kind) -> u8 {
     match kind {
         Kind::Panel => 0,
-        Kind::FileSelector { .. } => 1,
         Kind::Waveform => 2,
         Kind::Wavetable { .. } => 3,
         Kind::LevelMeter { .. } => 4,
@@ -1022,6 +1021,9 @@ fn global_paint_rank(kind: &Kind) -> u8 {
         Kind::Menu { .. } => 11,
         Kind::Table { .. } => 12,
         Kind::Xy { .. } => 13,
+        // File selectors sit above full-page background labels/pictures (GGD
+        // Modern & Massive puts its Groove Player browser under one).
+        Kind::FileSelector { .. } => 14,
         Kind::TextEdit => 14,
         Kind::MouseArea { .. } => 15,
     }
@@ -1634,6 +1636,26 @@ mod tests {
                 WidgetRef(4)
             ]
         );
+    }
+
+    #[test]
+    fn file_selector_draws_above_background_labels() {
+        let mut ui = sample();
+        ui.widgets.push(Widget::new(
+            "browser",
+            PageRef(0),
+            Rect::new(0, 0, 20, 20),
+            Kind::FileSelector {
+                base_path: None,
+                files: Files::Midi,
+                column_width: None,
+                tops: Vec::new(),
+            },
+        ));
+        let order = ui.draw_order(PageRef(0));
+        let browser = order.iter().position(|w| w.0 == 3).unwrap();
+        let label = order.iter().position(|w| w.0 == 2).unwrap();
+        assert!(browser > label, "file selector is above background labels: {order:?}");
     }
 
     #[test]
