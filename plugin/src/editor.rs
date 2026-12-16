@@ -1674,6 +1674,9 @@ impl Drop for Kept {
 const SIZE: (u32, u32) = (1180, 780);
 /// The smallest window, in logical points: the chrome still fits at 100 %.
 const MIN: (u32, u32) = (940, 600);
+/// Single-kit mode hides the browser/rack chrome, so its window may shrink
+/// further while the instrument face scales down to fit.
+const SINGLE_MIN: (u32, u32) = (720, 460);
 
 /// The interface scale in percent: one of [`app::SCALES`], 0 or another
 /// value is 100.
@@ -2283,7 +2286,12 @@ impl morf::host::View for KontraView {
     }
 
     fn min_size(&self) -> morf::Size {
-        morf::Size::new(MIN.0 as f32, MIN.1 as f32)
+        let (w, h) = if crate::single::active().is_some() {
+            SINGLE_MIN
+        } else {
+            MIN
+        };
+        morf::Size::new(w as f32, h as f32)
     }
 }
 
@@ -2354,6 +2362,7 @@ pub(crate) struct KontraEditor<E: Editor = moose_morf::PluginEditor> {
     inner: E,
     params: Arc<KontraParams>,
     poll: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
+    min: (u32, u32),
 }
 
 impl<E: Editor> Editor for KontraEditor<E> {
@@ -2370,7 +2379,7 @@ impl<E: Editor> Editor for KontraEditor<E> {
         self.inner.can_maximize()
     }
     fn min_size(&self) -> (u32, u32) {
-        MIN
+        self.min
     }
     fn max_size(&self) -> (u32, u32) {
         self.inner.max_size()
@@ -2526,7 +2535,12 @@ pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
     let zoom = Arc::new(AtomicU32::new(pct));
     let view_params = Arc::clone(&params);
     let wake_params = Arc::clone(&params);
-    let inner = moose_morf::PluginEditor::new("KONTRA", initial_size, MIN, move |ctx| {
+    let min = if crate::single::active().is_some() {
+        SINGLE_MIN
+    } else {
+        MIN
+    };
+    let inner = moose_morf::PluginEditor::new("KONTRA", initial_size, min, move |ctx| {
         KontraView::new(&view_params, ctx, Arc::clone(&zoom))
     })
     // Interactive edits, script responses and decoded pictures wake the
@@ -2536,6 +2550,7 @@ pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
         inner,
         params,
         poll: None,
+        min,
     })
 }
 
@@ -3850,6 +3865,7 @@ mod tests {
             inner: SpyEditor::default(),
             params: Arc::clone(&params),
             poll: None,
+            min: MIN,
         };
         {
             let dyn_ed: &mut dyn Editor = &mut editor;

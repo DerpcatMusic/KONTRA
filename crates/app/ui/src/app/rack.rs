@@ -103,7 +103,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
                 .id(id),
         );
         if open && let Some(p) = app.parts.get_mut(n) {
-            strips.push(part::view(ui, p, n, (room, height), &mut app.view, out));
+            strips.push(part::view(ui, p, n, (room, height), app.single, &mut app.view, out));
         }
         strips.push(rule());
     }
