@@ -30,6 +30,19 @@ fn dropped_on_rack(ui: &mut Ui, out: &mut Vec<Action>) {
 
 pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     if app.parts.is_empty() && app.loading != Some(super::Loading::New) {
+        if app.single {
+            return col![
+                spacer(),
+                title(&app.title),
+                caption("Loading the configured instrument…").fill(secondary()),
+                spacer(),
+            ]
+            .gap(SPACE)
+            .align(Align::Center)
+            .w(Len::Pct(100.))
+            .h(Len::Pct(100.))
+            .id("rack");
+        }
         dropped_on_rack(ui, out);
         return col![
             spacer(),
@@ -95,7 +108,9 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         strips.push(band(row, None, 1));
         strips.push(rule());
     }
-    strips.push(foot(ui, app));
+    if !app.single {
+        strips.push(foot(ui, app));
+    }
     col(strips).scroll().min_h(0).w(Len::Pct(100.)).id("rack")
 }
 
@@ -570,10 +585,12 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         tune.el,
         solo_mute,
         dot,
-        more.el,
-        close.el,
     ]);
-    if kit::toggle(ui, menu, &id("more"), more.changed) {
+    if !app.single {
+        items.push(more.el);
+        items.push(close.el);
+    }
+    if !app.single && kit::toggle(ui, menu, &id("more"), more.changed) {
         let mut more: Vec<&str> = edits.to_vec();
         if !p.cc_bindings.is_empty() {
             more.push("Clear MIDI CCs");

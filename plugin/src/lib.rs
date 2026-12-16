@@ -19,6 +19,7 @@ mod macros;
 #[cfg(test)]
 mod playtest;
 mod readout;
+mod single;
 #[cfg(test)]
 mod tests;
 
@@ -243,6 +244,8 @@ pub struct Shared {
     /// Opened on the first tick, so a plugin made and dropped by a host
     /// scanning plug-ins never scans libraries.
     browser: Mutex<Option<kontra_host::browser::Browser>>,
+    /// The single-library startup load has been requested (or host state won).
+    single_seeded: AtomicBool,
     /// The editor's copy of the rack, refreshed by [`Tick`].
     view: Mutex<editor::Snapshot>,
     dirty: AtomicBool,
@@ -629,9 +632,16 @@ fn browse(shared: &Shared) -> kontra_host::browser::Browser {
     let mut browser = kontra_host::browser::Browser::open(config.as_deref(), cache.as_deref());
     let tasks = Arc::clone(&shared.tasks);
     browser.set_on_ready(move || wake(&tasks));
-    // Library folders found on their own (not in tests): NI/UVI
-    // registrations, default folders, a brief walk of home and the drives.
-    if config.is_some() {
+    if let Some(single) = crate::single::active() {
+        // Single-library mode: list only the configured library's snapshots.
+        if let Some(library) = &single.library
+            && library.is_dir()
+        {
+            browser.add_root(library.clone());
+        }
+    } else if config.is_some() {
+        // Library folders found on their own (not in tests): NI/UVI
+        // registrations, default folders, a brief walk of home and the drives.
         browser.discover();
     }
     // The player's own presets, listed with their libraries' (not in tests).
@@ -879,6 +889,9 @@ impl BackgroundTask for Tick {
         // concurrently after this point still triggers a follow-up tick.
         p.shared.pending_tick.store(false, Ordering::Release);
         let raw_requests = std::mem::take(&mut *lock(&p.shared.requests));
+        let restore_has_parts = raw_requests
+            .iter()
+            .any(|r| matches!(r, Request::Restore(saved) if !saved.parts.is_empty()));
         let changed = !raw_requests.is_empty();
         let requests = coalesce_requests(raw_requests, rack);
         let mut report = Vec::new();
@@ -980,6 +993,21 @@ impl BackgroundTask for Tick {
                 .store(rack.in_flight(), Ordering::Release);
             if loads {
                 p.shared.done.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        // Single-library mode: a fresh instance loads its configured
+        // instrument by itself; host project state with parts wins instead.
+        if restore_has_parts {
+            p.shared.single_seeded.store(true, Ordering::Release);
+        } else if let Some(single) = crate::single::active()
+            && !p.shared.single_seeded.load(Ordering::Acquire)
+            && rack.parts().iter().all(Option::is_none)
+            && rack.in_flight() == 0
+            && !p.shared.loading()
+        {
+            p.shared.single_seeded.store(true, Ordering::Release);
+            if let Err(e) = rack.load(0, &single.instrument) {
+                report.push(format!("{}: {e}", single.instrument.display()));
             }
         }
         // The loads that finished on the loader thread go in now.

@@ -85,6 +85,11 @@ pub struct App {
     pub loading: Option<Loading>,
     pub load_progress: kontra_protocol::LoadSnapshot,
     pub perf: kontra_protocol::PerfSnapshot,
+    /// Dedicated single-library presentation: no browser, Rack/Report tabs,
+    /// or add-instrument footer.
+    pub single: bool,
+    /// Display title for single-library mode.
+    pub title: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -673,10 +678,14 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
         }
         None => ui.request_frame(),
     }
+    if app.single {
+        app.view.tab = Tab::Rack;
+    }
     let header = header(ui, app, &mut out);
+    let browser_hidden = app.view.browser_hidden || app.single;
     let shown = ui.tween(
         "browser-shown",
-        if app.view.browser_hidden { 0. } else { 1. },
+        if browser_hidden { 0. } else { 1. },
     );
     let width = f64::from(shown) * browser_edge(ui, app);
     let mut middle = Vec::new();
@@ -830,6 +839,11 @@ fn loading_bar(app: &App) -> El {
 }
 
 fn main(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
+    if app.single {
+        return rack::view(ui, app, out)
+            .w(Len::Pct(100.))
+            .h(Len::Pct(100.));
+    }
     let mut tabs = vec![block(SPACE, HAIR).shrink(0)];
     for (which, label) in [(Tab::Rack, "Rack"), (Tab::Report, "Report")] {
         let t = tab(ui, format!("tab-{label}"), label, app.view.tab == which);
@@ -856,9 +870,9 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         "browser",
         Icon::Sidebar,
         "Browser",
-        !app.view.browser_hidden,
+        !app.view.browser_hidden && !app.single,
     );
-    if side.changed {
+    if side.changed && !app.single {
         app.view.browser_hidden = !app.view.browser_hidden;
     }
     let s = app.stats;
@@ -986,9 +1000,14 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     if panic.changed {
         out.push(Action::Panic);
     }
+    let brand = if app.single && !app.title.is_empty() {
+        app.title.as_str()
+    } else {
+        "KONTRA"
+    };
     let mut items = vec![
-        side.el,
-        body("KONTRA")
+        if app.single { spacer().w(0.).shrink(0) } else { side.el },
+        body(brand.to_owned())
             .text_size(TEXT + HAIR)
             .fill(ink())
             .axes(&[("wght", kontra_design::WEIGHT_SEMIBOLD)])

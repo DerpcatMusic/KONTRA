@@ -1927,6 +1927,13 @@ impl morf::host::View for KontraView {
         crate::frames::note("fill", start.elapsed());
         app.view.files = files;
         app.view.pointer = ui.last_pointer();
+        if let Some(single) = crate::single::active() {
+            app.single = true;
+            app.title.clone_from(&single.name);
+        } else {
+            app.single = false;
+            app.title.clear();
+        }
         let response = crate::frames::time("view", || kontra_ui::app::view(ui, app));
         app.view.files = None;
         app.view.pointer = None;

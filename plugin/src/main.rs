@@ -18,9 +18,26 @@ fn standalone_args(
     args
 }
 
+fn take_single_arg(args: Vec<String>) -> (Vec<String>, Option<String>) {
+    let mut out = Vec::with_capacity(args.len());
+    let mut single = None;
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--single" {
+            single = iter.next();
+        } else if let Some(value) = arg.strip_prefix("--single=") {
+            single = Some(value.to_owned());
+        } else {
+            out.push(arg);
+        }
+    }
+    (out, single)
+}
+
 fn main() {
     let env_bus_layout_set = std::env::var_os("MOOSE_STANDALONE_BUS_LAYOUT").is_some();
-    let args = standalone_args(std::env::args(), env_bus_layout_set);
+    let (args, _single) = take_single_arg(std::env::args().collect());
+    let args = standalone_args(args, env_bus_layout_set);
     moose_standalone::run_with_args::<kontra_plugin::PluginShell, _>(
         moose_standalone::Defaults::default(),
         args,
@@ -58,6 +75,21 @@ mod tests {
 
         let eq = standalone_args(["kontra".to_owned(), "--bus-layout=0".to_owned()], false);
         assert_eq!(eq, vec!["kontra", "--bus-layout=0"]);
+    }
+
+    #[test]
+    fn extracts_single_option_before_moose_args() {
+        let (args, single) = take_single_arg(vec![
+            "kontra".to_owned(),
+            "--single".to_owned(),
+            "/libs/Kit.nki".to_owned(),
+            "--headless".to_owned(),
+        ]);
+        assert_eq!(args, vec!["kontra", "--headless"]);
+        assert_eq!(single.as_deref(), Some("/libs/Kit.nki"));
+        let (args, single) = take_single_arg(vec!["kontra".to_owned(), "--single=cfg.json".to_owned()]);
+        assert_eq!(args, vec!["kontra"]);
+        assert_eq!(single.as_deref(), Some("cfg.json"));
     }
 
     #[test]
