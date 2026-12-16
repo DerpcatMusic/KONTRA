@@ -10,6 +10,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cargo moose build --clap --vst3 -p kontra-plugin
 cargo moose build --clap --vst3 -p kontra-plugin-modern-massive
 cargo moose build --clap --vst3 -p kontra-plugin-nu-metal
+cargo moose build --clap --vst3 -p kontra-plugin-aggressive-rock
 cargo build --release --locked -p kontra-plugin --features standalone --bin kontra-standalone
 cp target/release/kontra-standalone target/bundles/kontra-standalone
 python3 .github/scripts/stage_nightly.py \

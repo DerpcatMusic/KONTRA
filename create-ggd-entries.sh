@@ -78,6 +78,10 @@ write_kit \
   nu-metal "GGD Nu Metal" \
   "$docs/One Kit Wonder - Nu Metal/Instruments/One Kit Wonder - Nu Metal.nki" \
   "$docs/One Kit Wonder - Nu Metal"
+write_kit \
+  aggressive-rock "GGD Aggressive Rock" \
+  "$docs/One Kit Wonder - Aggressive Rock/Instruments/One Kit Wonder - Aggressive Rock.nki" \
+  "$docs/One Kit Wonder - Aggressive Rock"
 
 cat > "$apps/kontra.desktop" <<EOF
 [Desktop Entry]

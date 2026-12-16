@@ -44,3 +44,16 @@ midi_input = true
 midi_input_ports = 4
 midi2 = true
 midi_output = false
+
+[[plugin]]
+name = "GGD Aggressive Rock"
+bundle_id = "ggd-aggressive-rock"
+crate = "kontra-plugin-aggressive-rock"
+category = "instrument"
+fourcc = "GaR1"
+vst3_subcategory = "Sampler"
+
+midi_input = true
+midi_input_ports = 4
+midi2 = true
+midi_output = false
