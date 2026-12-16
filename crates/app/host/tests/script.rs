@@ -722,8 +722,8 @@ fn a_saved_text_array_reads_back_mid_init_and_fonts_get_ids() {
     plan.scripts = vec![kontra_host::script::plan(&script, &saved, &[])];
     let mut e = Engine::new(Arc::new(plan), store.client(), RATE);
     level(&mut e, &[on(60)]);
-    assert_eq!(e.last_message(), "Sustained 26 27 26 7");
-    assert_eq!(e.font(0, 27), Some("font_b"));
+    assert_eq!(e.last_message(), "Sustained 6789 6790 6789 7");
+    assert_eq!(e.font(0, 6790), Some("font_b"));
 }
 
 /// `set_control_par_arr` writes a table's step and `get_control_par_arr`

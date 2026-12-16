@@ -21,8 +21,11 @@ const KEYS: usize = 128;
 
 /// Most files one drop hands a script; more are left out.
 pub const DROPPED: usize = 32;
-/// The first font id a picture gets; ids below are built-in fonts.
-pub const FIRST_FONT: i32 = 26;
+/// The first font id a picture gets: Kontakt numbers dynamic picture fonts
+/// from 6789 (`tools/ksp-ui` oracle: `get_font_id(25)` answers 6789), which
+/// libraries also persist in bundled NKA data (`UI___init_font.nka`) and hand
+/// back to `$CONTROL_PAR_FONT_TYPE`. Ids below are built-in stock fonts.
+pub const FIRST_FONT: i32 = 6789;
 /// The stride of [`entry_par`]: above every parameter id (symbols start at `1 << 24`).
 pub const ENTRY: i32 = 1 << 26;
 

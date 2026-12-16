@@ -2350,7 +2350,7 @@ impl RackAudio {
                         frame.applied_seq = p.last_ui_seq;
                         frame.ui_epoch = p.ui_epoch;
                         frame.fill(&p.engine);
-                        overflowed = !frame.is_whole() || look_frame_overflowed(&frame, &p.engine);
+                        overflowed = !frame.is_whole();
                     }
                     _ => frame.unfilled(),
                 }
@@ -2808,33 +2808,6 @@ fn ui_state_fingerprint(engine: &Engine) -> u64 {
         }
     }
     h
-}
-
-/// Allocation-free check whether [`LookFrame::fill`] overflowed any KSP control
-/// or key buffer capacity so [`RackAudio`] keeps `ui_epochs` ahead until the
-/// grown frame lands.
-fn look_frame_overflowed(frame: &crate::view::LookFrame, engine: &Engine) -> bool {
-    use crate::ui::Looks as _;
-    if frame.keys().len() != engine.keys().len() {
-        return true;
-    }
-    let plan = engine.plan();
-    for (s, script) in plan.scripts.iter().enumerate() {
-        let Ok(slot) = u8::try_from(s) else { break };
-        let controls = &script.controls;
-        for n in 0..controls.cells.len() {
-            let id = controls.first.wrapping_add(n as i32);
-            if let (Some(got), Some(want)) =
-                (frame.control_look(slot, id), engine.control_look(slot, id))
-                && (got.pars.len() != want.pars.len()
-                    || got.texts.len() != want.texts.len()
-                    || got.menu.len() != want.menu.len())
-            {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 const fn wildcard(clap: bool) -> HostPattern {
