@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Build KONTRA, the dedicated GGD plugin entries and the standalone app.
+# Each plugin is built in its own cargo invocations: the thin GGD entries
+# depend on kontra-plugin as a library (default-features = false), and
+# building all workspace plugins at once would unify clap/vst3 features into
+# that dependency and duplicate its export symbols.
+set -euo pipefail
+cd "$(dirname -- "${BASH_SOURCE[0]}")"
+cargo moose build --clap --vst3 -p kontra-plugin
+cargo moose build --clap --vst3 -p kontra-plugin-modern-massive
+cargo moose build --clap --vst3 -p kontra-plugin-nu-metal
+cargo build --release --locked -p kontra-plugin --features standalone --bin kontra-standalone
+cp target/release/kontra-standalone target/bundles/kontra-standalone
+python3 .github/scripts/stage_nightly.py \
+  --platform linux-x86_64 \
+  --stage "${1:-../kontra-build/KONTRA-linux-x86_64-new}" \
+  --bundles target/bundles
