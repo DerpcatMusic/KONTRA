@@ -7,10 +7,10 @@
 set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")"
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo moose build --clap --vst3 -p kontra-plugin
-cargo moose build --clap --vst3 -p kontra-plugin-modern-massive
-cargo moose build --clap --vst3 -p kontra-plugin-nu-metal
-cargo moose build --clap --vst3 -p kontra-plugin-aggressive-rock
+plugins="${GGD_PLUGINS:-kontra-plugin kontra-plugin-modern-massive kontra-plugin-nu-metal kontra-plugin-aggressive-rock}"
+for plugin in $plugins; do
+  cargo moose build --clap --vst3 -p "$plugin"
+done
 cargo build --release --locked -p kontra-plugin --features standalone --bin kontra-standalone
 cp target/release/kontra-standalone target/bundles/kontra-standalone
 python3 .github/scripts/stage_nightly.py \

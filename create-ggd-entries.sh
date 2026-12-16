@@ -3,7 +3,22 @@
 # Safe to rerun; existing JSON configs are kept unless --force-config is passed.
 set -euo pipefail
 force=0
-[ "${1:-}" = "--force-config" ] && force=1
+kits=()
+for arg in "$@"; do
+  case "$arg" in
+    --force-config) force=1 ;;
+    modern-massive|nu-metal|aggressive-rock) kits+=("$arg") ;;
+    *) echo "Unknown argument: $arg" >&2; exit 2 ;;
+  esac
+done
+if [ "${#kits[@]}" -eq 0 ]; then
+  kits=(modern-massive nu-metal aggressive-rock)
+fi
+want_kit() {
+  local want=$1 k
+  for k in "${kits[@]}"; do [ "$k" = "$want" ] && return 0; done
+  return 1
+}
 
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/kontra-v3"
@@ -70,18 +85,24 @@ EOF
   echo "wrote $desktop"
 }
 
-write_kit \
-  modern-massive "GGD Modern & Massive" \
-  "$docs/GGD Modern and Massive/Instruments/Modern & Massive Drums.nki" \
-  "$docs/GGD Modern and Massive"
-write_kit \
-  nu-metal "GGD Nu Metal" \
-  "$docs/One Kit Wonder - Nu Metal/Instruments/One Kit Wonder - Nu Metal.nki" \
-  "$docs/One Kit Wonder - Nu Metal"
-write_kit \
-  aggressive-rock "GGD Aggressive Rock" \
-  "$docs/One Kit Wonder - Aggressive Rock/Instruments/One Kit Wonder - Aggressive Rock.nki" \
-  "$docs/One Kit Wonder - Aggressive Rock"
+if want_kit modern-massive; then
+  write_kit \
+    modern-massive "GGD Modern & Massive" \
+    "$docs/GGD Modern and Massive/Instruments/Modern & Massive Drums.nki" \
+    "$docs/GGD Modern and Massive"
+fi
+if want_kit nu-metal; then
+  write_kit \
+    nu-metal "GGD Nu Metal" \
+    "$docs/One Kit Wonder - Nu Metal/Instruments/One Kit Wonder - Nu Metal.nki" \
+    "$docs/One Kit Wonder - Nu Metal"
+fi
+if want_kit aggressive-rock; then
+  write_kit \
+    aggressive-rock "GGD Aggressive Rock" \
+    "$docs/One Kit Wonder - Aggressive Rock/Instruments/One Kit Wonder - Aggressive Rock.nki" \
+    "$docs/One Kit Wonder - Aggressive Rock"
+fi
 
 cat > "$apps/kontra.desktop" <<EOF
 [Desktop Entry]
