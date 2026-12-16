@@ -156,7 +156,14 @@ impl Engine {
             // sounds there): nothing of a dormant group is loaded yet, so
             // the host still loads it, once; no script waits on that.
             let asked = self.unpurges.iter().any(|u| u.group == group);
-            if dormant && !asked && self.unpurges.len() < self.unpurges.capacity() {
+            // A load can unpurge many groups at once (Modern & Massive's
+            // `on persistence_changed` wakes every selected drum and mic).
+            // The 16-slot limit is only for the real-time path; during build
+            // we are on the control thread and may grow the list.
+            if dormant
+                && !asked
+                && (self.building || self.unpurges.len() < self.unpurges.capacity())
+            {
                 self.unpurges.push(Unpurge {
                     group,
                     waiter: None,
@@ -197,8 +204,20 @@ impl Engine {
         self.unpurges
             .retain(|u| u.group != group || u.waiter.is_some());
         if self.building {
-            evict_group_from_plan(Arc::make_mut(&mut self.plan), group);
-            self.set_group_evicted(group, true);
+            // Scripts that select a kit in `on persistence_changed` commonly
+            // purge every group and then unpurge the selected ones. A resident
+            // group has no dormant source to reload from, so keep its zones in
+            // the plan during the build when this callback purges it; unpurging
+            // it in the same build simply clears the flag again. Originally
+            // purged groups still record the eviction so the host wakes them.
+            let in_dormant = self.plan.dormant.iter().any(|d| d.group == group);
+            let selecting = self.running.context.is_some_and(|c| {
+                c.kind() == crate::script::Kind::PersistenceChanged
+            });
+            if !(selecting && !in_dormant && !self.is_group_evicted(group)) {
+                evict_group_from_plan(Arc::make_mut(&mut self.plan), group);
+                self.set_group_evicted(group, true);
+            }
             return self.start_async(Exit::Done);
         }
         if self.is_group_evicted(group) {
