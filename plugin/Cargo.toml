@@ -50,6 +50,7 @@ moose-standalone = { workspace = true, features = ["gui"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 morf-native-dialog = { workspace = true, features = ["xdg-portal"] }
+libc = "0.2"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rfd = { version = "0.17", default-features = false }

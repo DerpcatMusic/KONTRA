@@ -50,6 +50,35 @@ pub const OUTPUTS: usize = kontra_host::rack::OUTPUTS;
 /// without a 32-channel mismatch warning while all mixer channels fold into Master.
 pub const STANDALONE_BUS_LAYOUT: usize = 1;
 
+/// The standalone's CPAL/ALSA callback runs on an ordinary thread (TS, nice
+/// 19); desktop load can then miss the 11 ms deadline and print
+/// `Buffer underrun/overrun occurred`. Raise that audio thread to SCHED_FIFO
+/// once when `ulimit -r` permits it (DAW builds leave host scheduling alone).
+#[cfg(all(feature = "standalone", target_os = "linux"))]
+fn raise_standalone_audio_priority() {
+    if std::env::var("KONTRA_STANDALONE_RT_PRIO").is_ok_and(|v| v == "off" || v == "0") {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let prio = std::env::var("KONTRA_STANDALONE_RT_PRIO")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|&p| (1..=98).contains(&p))
+            .unwrap_or(80);
+        // SAFETY: pid 0 and sched_setscheduler only change the calling audio
+        // thread; failure is ignored and audio keeps running normally.
+        #[allow(unsafe_code)]
+        unsafe {
+            let param = libc::sched_param { sched_priority: prio };
+            let _ = libc::sched_setscheduler(0, libc::SCHED_FIFO, &param);
+        }
+    });
+}
+
+#[cfg(not(all(feature = "standalone", target_os = "linux")))]
+fn raise_standalone_audio_priority() {}
+
 #[derive(Clone, Copy)]
 struct OutputGain {
     start: f32,
@@ -1238,6 +1267,7 @@ impl Plugin for Kontra {
         events: &EventList,
         cx: &mut ProcessContext,
     ) -> ProcessStatus {
+        raise_standalone_audio_priority();
         let frames = b.num_samples();
         let Some(audio) = s.audio.as_mut() else {
             for ch in 0..b.num_output_channels() {

@@ -1692,6 +1692,7 @@ dependencies = [
  "kontra-stream",
  "kontra-ui",
  "kontra-ui-model",
+ "libc",
  "moose",
  "moose-au",
  "moose-clap",
