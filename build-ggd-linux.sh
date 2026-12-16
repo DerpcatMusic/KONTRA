@@ -6,6 +6,7 @@
 # that dependency and duplicate its export symbols.
 set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")"
+export PATH="$HOME/.cargo/bin:$PATH"
 cargo moose build --clap --vst3 -p kontra-plugin
 cargo moose build --clap --vst3 -p kontra-plugin-modern-massive
 cargo moose build --clap --vst3 -p kontra-plugin-nu-metal
