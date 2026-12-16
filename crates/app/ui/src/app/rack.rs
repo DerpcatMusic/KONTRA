@@ -63,7 +63,12 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     // Fit one open face inside the rack viewport with its two header rows,
     // its rule and the foot below it, so the rack itself never scrolls.
     let height = ui.rect("rack").map_or(0., |r| {
-        (f64::from(r.h) - 2. * f64::from(ROW) - f64::from(TIGHT + SPACE + FOOT) - 2.).max(0.)
+        let h = f64::from(r.h);
+        if app.single {
+            (h - f64::from(ROW) - f64::from(HAIR)).max(0.)
+        } else {
+            (h - 2. * f64::from(ROW) - f64::from(TIGHT + SPACE + FOOT) - 2.).max(0.)
+        }
     });
     let mut strips = Vec::new();
     for n in 0..app.parts.len() {
@@ -82,7 +87,8 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         // One header, one or two rows: a single colour edge and artwork
         // behind both, the tabs under the name, no seam between them.
         let head = header(ui, app, n, out).h(ROW).shrink(1).min_w(0);
-        let head = if open {
+        let shows_tabs = open && !app.single;
+        let head = if shows_tabs {
             col![head, tabs(ui, app, n, out).h(ROW).shrink(1).min_w(0)]
         } else {
             head
@@ -90,7 +96,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         let edge = block(MARK, Len::Pct(100.))
             .fill(Fill::from(part_color(n)))
             .shrink(0);
-        let rows = if open { 2 } else { 1 };
+        let rows = if shows_tabs { 2 } else { 1 };
         strips.push(
             band(row![edge, head.grow(1).min_w(0)].gap(TIGHT), art, rows)
                 .when(over, |e| e.stroke(ink(), HAIR))
@@ -552,7 +558,11 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         drop.el
     });
     let mut items = vec![
-        fold.el,
+        if app.single {
+            spacer().w(0.).shrink(0)
+        } else {
+            fold.el
+        },
         name,
         preset.el.w(TEXT * 16.).min_w(CONTROL * 4.).shrink(1),
         prev.el,
@@ -574,17 +584,15 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         }
         items.push(learn_btn.el);
     }
+    if !app.single {
+        items.extend([ch.el, pan.el, tune.el, solo_mute, dot]);
+    }
     items.extend([
-        ch.el,
         output,
-        pan.el,
         row![vol.el, readout]
             .gap(TIGHT)
             .align(Align::Center)
             .shrink(0),
-        tune.el,
-        solo_mute,
-        dot,
     ]);
     if !app.single {
         items.push(more.el);

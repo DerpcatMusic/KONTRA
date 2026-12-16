@@ -680,8 +680,12 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     }
     if app.single {
         app.view.tab = Tab::Rack;
+        for p in &mut app.parts {
+            p.open = true;
+            p.tab = PartTab::Interface;
+        }
     }
-    let header = header(ui, app, &mut out);
+    let header = (!app.single).then(|| header(ui, app, &mut out));
     let browser_hidden = app.view.browser_hidden || app.single;
     let shown = ui.tween(
         "browser-shown",
@@ -715,9 +719,11 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     } else {
         mixer::fx_popup(ui, app, fx_just_opened, had_menu, &mut out)
     };
-    let keyboard = keys(ui, app, rack_w, &mut out);
-    column.push(rule());
-    column.push(keyboard.shrink(0).fill(surface()).id("keyboard-bar"));
+    if !app.single {
+        let keyboard = keys(ui, app, rack_w, &mut out);
+        column.push(rule());
+        column.push(keyboard.shrink(0).fill(surface()).id("keyboard-bar"));
+    }
     middle.push(
         col(column)
             .align(Align::Stretch)
@@ -726,11 +732,18 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
             .min_h(0)
             .id("work-column"),
     );
-    let base = col![
-        header.shrink(0).fill(surface()),
-        loading_bar(app),
-        row(middle).grow(1).min_h(0).align(Align::Stretch),
-    ]
+    let base = if let Some(header) = header {
+        col![
+            header.shrink(0).fill(surface()),
+            loading_bar(app),
+            row(middle).grow(1).min_h(0).align(Align::Stretch),
+        ]
+    } else {
+        col![
+            loading_bar(app),
+            row(middle).grow(1).min_h(0).align(Align::Stretch),
+        ]
+    }
     .align(Align::Stretch)
     .w(Len::Pct(100.))
     .h(Len::Pct(100.))
@@ -779,6 +792,27 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
             .id("kontra-root"),
         changed: out,
     }
+}
+
+/// The window size single-library mode asks the host for: the face page at
+/// 100 % plus KONTRA's slim header, part row, rules and padding — no
+/// browser, Rack/Report tabs, or keyboard.
+#[must_use]
+pub fn single_window_size(app: &App) -> Option<(u32, u32)> {
+    let part = app.parts.first()?;
+    let face = part.face.as_ref()?;
+    let page = face.tree.pages.first()?;
+    let row = f64::from(CONTROL + 2. * TIGHT);
+    let width = page.size.width + 4. * f64::from(SPACE);
+    let height = page.shown_height()
+        + row
+        + 2. * f64::from(HAIR)
+        + f64::from(TIGHT)
+        + f64::from(SPACE);
+    Some((
+        width.ceil().max(1.) as u32,
+        height.ceil().max(1.) as u32,
+    ))
 }
 
 /// The browser's width clamped between `SIDEBAR` and half the window.

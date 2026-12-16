@@ -1774,6 +1774,8 @@ pub(crate) struct KontraView {
     font_set: bool,
     /// Whether `self.look` should be recomputed and persisted after `build()`.
     look_dirty: bool,
+    /// The single-library window size last asked of the host.
+    single_resized: Option<(u32, u32)>,
 }
 
 impl KontraView {
@@ -1804,6 +1806,7 @@ impl KontraView {
             gestures: Gestures::default(),
             font_set: false,
             look_dirty: true,
+            single_resized: None,
         }
     }
 
@@ -1882,6 +1885,14 @@ impl morf::host::View for KontraView {
             self.look = SavedView::read(&p.look.read().unwrap_or_else(PoisonError::into_inner));
             crate::look::apply(&mut self.kept.app, &self.look);
             self.waiting.clone_from(&self.look.parts);
+        }
+        if crate::single::active().is_some()
+            && self.kept.app.single
+            && let Some(size) = kontra_ui::app::single_window_size(&self.kept.app)
+            && self.single_resized != Some(size)
+        {
+            self.single_resized = Some(size);
+            let _ = self.ctx.request_resize(size.0, size.1);
         }
         let files = self.files(ui);
         let Kept {

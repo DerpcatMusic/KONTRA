@@ -532,7 +532,8 @@ impl Store {
             }
             Action::OutputChannelName => {
                 let mut name = Text::EMPTY;
-                if (0..2).contains(&int(0)) {
+                // KONTRA's host has 16 stereo output stems (Main + 15 aux).
+                if (0..16).contains(&int(0)) {
                     name.push_fmt(format_args!("Out {}", int(0) + 1));
                 }
                 out(name)

@@ -934,12 +934,9 @@ impl Engine {
         let follower_scratch = vec![[0.0; 2]; MAX_SPAN as usize].into_boxed_slice();
         let has_direct_out = shared.iter().any(|g| g.direct_out.is_some());
         let direct_bypass_mix = vec![[0.0; 2]; MAX_SPAN as usize].into_boxed_slice();
-        let max_direct_stem = shared
-            .iter()
-            .filter_map(|g| g.direct_out)
-            .filter(|&s| s > 0 && s < Plan::STEMS)
-            .max()
-            .map_or(0, usize::from);
+        // Scripts may route a group to any output stem after init (`Out 2`…
+        // `Out 16`), so keep every direct-output lane preallocated.
+        let max_direct_stem = usize::from(Plan::STEMS) - 1;
         let direct_stem_mix: Box<[Box<[[f32; 2]]>]> = (0..max_direct_stem)
             .map(|_| vec![[0.0; 2]; MAX_SPAN as usize].into_boxed_slice())
             .collect();
@@ -1262,9 +1259,12 @@ impl Engine {
     /// [`ir::AudioGraph`] (1 when running the standard stereo bus path).
     #[must_use]
     pub fn output_count(&self) -> usize {
-        self.graph
-            .output_count()
-            .max(1 + self.direct_stem_mix.len())
+        let graph = self.graph.output_count().max(1);
+        if self.has_direct_out {
+            graph.max(1 + self.direct_stem_mix.len())
+        } else {
+            graph
+        }
     }
 
     /// Renders multi-output stereo stems (up to 16 buses: `outputs[0]` is Main Out,

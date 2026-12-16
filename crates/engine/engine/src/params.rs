@@ -942,7 +942,11 @@ impl Engine {
         let Ok(g) = usize::try_from(group) else {
             return self.plan.bus_output_par(generic);
         };
-        match self.groups.get(g)?.bus {
+        let group = self.groups.get(g)?;
+        if let Some(direct) = group.direct_out.filter(|&d| d > 0) {
+            return Some(i32::from(direct));
+        }
+        match group.bus {
             0 => Some(-1),
             bus => i32::try_from(bus).ok()?.checked_add(BUS_OFFSET - 1),
         }
@@ -953,20 +957,42 @@ impl Engine {
             v if v >= BUS_OFFSET => usize::try_from(v - (BUS_OFFSET - 1))
                 .ok()
                 .filter(|&b| b < self.buses.len()),
-            -1.. => Some(0),
+            -1 => Some(0),
             _ => None,
         };
         let Ok(g) = usize::try_from(group) else {
             return self.building
                 && std::sync::Arc::make_mut(&mut self.plan).route_bus(value, generic);
         };
-        match (bus, self.groups.get_mut(g)) {
-            (Some(bus), Some(g)) => {
-                g.bus = bus;
-                true
-            }
-            _ => false,
+        if let Some(bus) = bus {
+            return match self.groups.get_mut(g) {
+                Some(g) => {
+                    g.bus = bus;
+                    g.direct_out = None;
+                    true
+                }
+                None => false,
+            };
         }
+        // Group output channel n (1..15) is output stem n (Kontakt "Out 2"…):
+        // route the group directly to that stereo stem. 0 is the main output.
+        if value == 0 {
+            if let Some(g) = self.groups.get_mut(g) {
+                g.bus = 0;
+                g.direct_out = None;
+                return true;
+            }
+            return false;
+        }
+        if value > 0 && value < i32::from(crate::Plan::STEMS) {
+            if let Some(g) = self.groups.get_mut(g) {
+                g.direct_out = u8::try_from(value).ok();
+                g.bus = 0;
+                self.has_direct_out = true;
+                return true;
+            }
+        }
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
