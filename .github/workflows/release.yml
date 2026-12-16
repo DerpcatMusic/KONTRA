@@ -25,7 +25,7 @@ env:
 jobs:
   check:
     if: '!github.event.repository.private'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     outputs:
       released: ${{ steps.check.outputs.released }}
     steps:
@@ -160,7 +160,7 @@ jobs:
   licenses:
     needs: check
     if: needs.check.outputs.released == 'false'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -258,7 +258,7 @@ jobs:
   # change their local copies, but publication downloads these immutable IDs.
   freeze-release:
     needs: [bundle, macos-universal, licenses]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     permissions:
       actions: read
     outputs:
@@ -368,7 +368,7 @@ jobs:
   publish:
     needs: [verify, freeze-release, validate-pc, validate-macos]
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     permissions:
       contents: write
       pull-requests: read

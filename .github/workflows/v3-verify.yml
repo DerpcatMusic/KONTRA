@@ -13,7 +13,7 @@ env:
 jobs:
   tests:
     name: v3 tests (${{ matrix.layer }})
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
