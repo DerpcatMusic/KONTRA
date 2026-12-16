@@ -1518,6 +1518,77 @@ impl Plugin for Kontra {
     }
 }
 
+/// A dedicated single-library plugin identity: same engine/editor as
+/// [`Kontra`], but its own DAW metadata and profile-specific default config
+/// (`~/.config/kontra-v3/<CONFIG>`).
+pub trait SingleProfile: 'static {
+    const CONFIG: &'static str;
+}
+
+pub struct SinglePlugin<P>(std::marker::PhantomData<P>);
+
+impl<P: SingleProfile> Plugin for SinglePlugin<P> {
+    type Shared = KontraParams;
+    type MainThread = ();
+    type Processor = Dsp;
+
+    fn bus_layouts() -> Vec<BusLayout> {
+        Kontra::bus_layouts()
+    }
+
+    fn main_thread(shared: &Arc<KontraParams>) {
+        single::set_profile(P::CONFIG);
+        Kontra::main_thread(shared);
+    }
+
+    fn activate(
+        p: &KontraParams,
+        c: &AudioConfig,
+        cx: &InitContext,
+    ) -> Result<Dsp, PreparationError> {
+        single::set_profile(P::CONFIG);
+        Kontra::activate(p, c, cx)
+    }
+
+    fn deactivate(s: Dsp) {
+        Kontra::deactivate(s);
+    }
+
+    fn reset(s: &mut Dsp, p: &KontraParams) {
+        Kontra::reset(s, p);
+    }
+
+    fn process(
+        s: &mut Dsp,
+        p: &KontraParams,
+        b: &mut AudioBuffer,
+        events: &EventList,
+        cx: &mut ProcessContext,
+    ) -> ProcessStatus {
+        Kontra::process(s, p, b, events, cx)
+    }
+
+    fn latency(s: &Dsp) -> u32 {
+        Kontra::latency(s)
+    }
+
+    fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
+        single::set_profile(P::CONFIG);
+        Kontra::editor(params)
+    }
+}
+
+// The format exports live in this crate's own plugin builds; when another
+// plugin crate reuses `Kontra` as a library (default-features = false) this
+// macro must not also emit global export symbols.
+#[cfg(any(
+    feature = "clap",
+    feature = "vst3",
+    feature = "au",
+    feature = "aax",
+    feature = "standalone",
+    test
+))]
 moose::plugin! { plugin: Kontra, params: KontraParams, tasks: [Tick] }
 
 /// Build a fresh rack and its audio side for `c` (allocates; main thread);

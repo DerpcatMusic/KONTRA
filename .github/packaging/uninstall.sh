@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 : "${HOME:?HOME is required}"
-rm -f -- "$HOME/.clap/KONTRA.clap"
-rm -rf -- "$HOME/.vst3/KONTRA.vst3"
-printf '%s\n' 'Removed installed KONTRA files. Libraries, settings and logs remain.'
+for base in 'KONTRA' 'GGD Modern & Massive' 'GGD Nu Metal'; do
+  rm -f -- "$HOME/.clap/$base.clap"
+  rm -rf -- "$HOME/.vst3/$base.vst3"
+done
+printf '%s\n' 'Removed installed KONTRA plugin files. Libraries, settings and logs remain.'

@@ -18,3 +18,29 @@ midi_input_ports = 4
 # MIDI 2.0 voice packets (CLAP_NOTE_DIALECT_MIDI2) reach the engine at full resolution.
 midi2 = true
 midi_output = false
+
+[[plugin]]
+name = "GGD Modern & Massive"
+bundle_id = "ggd-modern-massive"
+crate = "kontra-plugin-modern-massive"
+category = "instrument"
+fourcc = "GmM1"
+vst3_subcategory = "Sampler"
+
+midi_input = true
+midi_input_ports = 4
+midi2 = true
+midi_output = false
+
+[[plugin]]
+name = "GGD Nu Metal"
+bundle_id = "ggd-nu-metal"
+crate = "kontra-plugin-nu-metal"
+category = "instrument"
+fourcc = "GnM1"
+vst3_subcategory = "Sampler"
+
+midi_input = true
+midi_input_ports = 4
+midi2 = true
+midi_output = false

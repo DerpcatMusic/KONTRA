@@ -11,12 +11,14 @@ def stage(platform, output, bundles):
     if platform not in ('linux-x86_64', 'windows-x86_64'):
         raise ValueError('Unsupported platform')
     output.mkdir(parents=True, exist_ok=False)
-    for name in ('KONTRA.clap', 'KONTRA.vst3'):
-        source = bundles / name
+    sources = sorted(bundles.glob('*.clap')) + sorted(bundles.glob('*.vst3'))
+    if not any(p.name == 'KONTRA.clap' for p in sources):
+        raise SystemExit('missing KONTRA.clap in bundles')
+    for source in sources:
         if source.is_dir():
-            shutil.copytree(source, output / name)
+            shutil.copytree(source, output / source.name)
         else:
-            shutil.copy2(source, output / name)
+            shutil.copy2(source, output / source.name)
     windows = platform.startswith('windows')
     app = 'kontra-standalone.exe' if windows else 'kontra-standalone'
     if (bundles / app).is_file():

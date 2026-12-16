@@ -20,6 +20,12 @@ pub struct SingleConfig {
 }
 
 static ACTIVE: OnceLock<Option<SingleConfig>> = OnceLock::new();
+static PROFILE: OnceLock<&'static str> = OnceLock::new();
+
+/// A dedicated plugin identity's own config file under the config directory.
+pub fn set_profile(file: &'static str) {
+    let _ = PROFILE.set(file);
+}
 
 /// The process's single-library configuration, if any.
 pub fn active() -> Option<&'static SingleConfig> {
@@ -57,7 +63,12 @@ fn discover() -> Option<SingleConfig> {
     if cfg!(test) {
         return None;
     }
-    let path = dirs::config_dir()?.join("kontra-v3").join("single.json");
+    let dir = dirs::config_dir()?.join("kontra-v3");
+    if let Some(file) = PROFILE.get() {
+        let path = dir.join(file);
+        return path.is_file().then(|| load(&path)).flatten();
+    }
+    let path = dir.join("single.json");
     if path.is_file() { load(&path) } else { None }
 }
 

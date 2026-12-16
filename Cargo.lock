@@ -1708,6 +1708,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "kontra-plugin-modern-massive"
+version = "1.0.3"
+dependencies = [
+ "clap-sys",
+ "kontra-plugin",
+ "moose",
+ "moose-clap",
+ "moose-vst3",
+]
+
+[[package]]
+name = "kontra-plugin-nu-metal"
+version = "1.0.3"
+dependencies = [
+ "clap-sys",
+ "kontra-plugin",
+ "moose",
+ "moose-clap",
+ "moose-vst3",
+]
+
+[[package]]
 name = "kontra-prepare"
 version = "0.0.0"
 dependencies = [
