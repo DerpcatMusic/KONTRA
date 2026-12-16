@@ -1114,6 +1114,72 @@ fn a_snapshot_recalls_into_the_loaded_instrument_as_its_type_asks() {
     }
 }
 
+/// A native recall (a snapshot with effects) restarts from the base plan:
+/// base instrument-persistent values the snapshot does not save must stay
+/// (GGD Modern & Massive keeps its page/view state that way; losing it hid
+/// the whole drum page after picking a snapshot).
+#[test]
+fn a_native_recall_keeps_base_instrument_persistent_values() {
+    use kontra_engine::ir;
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../tools/kontakt-reference/scenarios/cutoff_mod.nki"
+    );
+    let fixture = std::path::Path::new(fixture);
+    let source = "on init
+            set_snapshot_type(1)
+            declare $view := 1
+            make_instr_persistent($view)
+            declare $knob := 1
+            make_persistent($knob)
+        end on
+        on persistence_changed
+        end on";
+    let inst = ir::Instrument {
+        source_path: Some("a.nki".into()),
+        scripts: vec![ir::Script {
+            name: "s".into(),
+            slot: 0,
+            dialect: ir::Dialect::Ksp,
+            source: source.into(),
+            saved: vec!["$view 3".into(), "$knob 1".into()],
+            data: Vec::new(),
+            links: Vec::new(),
+            container: None,
+            player: false,
+            midi_channel: None,
+        }],
+        ..ir::Instrument::DEFAULT
+    };
+    let (mut rack, mut audio) = self::rack();
+    rack.load_ir(0, inst, Some("a.nki".into())).unwrap();
+    audio.process(BLOCK, &[]);
+    let generation = rack.parts()[0].as_ref().unwrap().script.generation();
+    let preset = kontra_host::instrument::Preset {
+        name: "b".into(),
+        base: "a.nki".into(),
+        // The snapshot saves only its own persistent variable; `$view` is
+        // instrument-persistent in the base.
+        saved: vec![vec!["$knob 42".into()]],
+        effects: true,
+    };
+    assert!(rack.recall(0, &preset, Some(fixture)));
+    let mut landed = false;
+    for _ in 0..200 {
+        rack.tick();
+        audio.process(BLOCK, &[]);
+        if rack.parts()[0].as_ref().unwrap().script.generation() != generation {
+            landed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(landed, "native recall installs");
+    let saved = saved_now(&mut rack, &mut audio);
+    assert!(saved.contains(&"$knob 42".to_owned()), "{saved:?}");
+    assert!(saved.contains(&"$view 3".to_owned()), "base persistent value kept: {saved:?}");
+}
+
 /// A snapshot that saves effects is rebuilt off the rack and installed
 /// with them (here an instrument in the repo stands in for its file: its
 /// effects are what a recall reads), and any later recall supersedes one

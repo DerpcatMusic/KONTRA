@@ -51,6 +51,11 @@ impl Rack {
         // Every recall is newer than a snapshot's still being made: that
         // one never lands (a load moves the part's generation instead).
         self.native.retain(|n| n.part != part);
+        // Values a snapshot does not save (e.g. `make_instr_persistent` view
+        // state) keep the part's saved values: a native recall starts a fresh
+        // engine from the base plan, so those must be carried with the
+        // snapshot's persistent values rather than lost.
+        let base_saved = self.saved_scripts(part);
         let Some(Some(p)) = self.parts.get_mut(part) else {
             return false;
         };
@@ -66,20 +71,28 @@ impl Rack {
         let Some(plan) = p.plan.clone().filter(|_| same && ksp && complete) else {
             return false;
         };
-        let saved: Vec<Saved> = (s.vars.iter())
+        let merged: Vec<Vec<String>> = (s.loaded.iter().enumerate())
+            .map(|(n, _old)| {
+                let base = base_saved.get(n).map_or(&[][..], Vec::as_slice);
+                merge_saved(base, of(n).map_or(&[][..], Vec::as_slice))
+            })
+            .collect();
+        let saved_in_place: Vec<Saved> = (s.vars.iter())
             .map(|v| v.recall(of(v.script).map_or(&[], Vec::as_slice)))
             .collect();
-        // What a save writes: the preset's values, the loaded ones where it
-        // has none (scripts with nothing to save).
-        let loaded: Vec<Vec<String>> = (s.loaded.iter().enumerate())
-            .map(|(n, old)| of(n).unwrap_or(old).clone())
+        let saved_native: Vec<Saved> = (s.vars.iter())
+            .enumerate()
+            .map(|(n, v)| v.recall(&merged[n]))
             .collect();
+        // What a save writes: the snapshot's values over the loaded ones (the
+        // base's own persisted values where the snapshot has none).
+        let loaded = merged;
         p.name.clone_from(&preset.name);
         p.path = path.map(Path::to_owned);
         p.modified = false;
         p.named.settle();
         if let Some(path) = path.filter(|_| preset.effects && !p.recall.ksp_only()) {
-            self.recall_native(part, plan, path, (saved, loaded));
+            self.recall_native(part, plan, path, (saved_native, loaded));
             return true;
         }
         match p.recall {
@@ -90,11 +103,11 @@ impl Rack {
                 self.send(Command::Recall(Box::new(Recalling {
                     part,
                     generation,
-                    saved: saved.into_boxed_slice(),
+                    saved: saved_in_place.into_boxed_slice(),
                     engine: None,
                 })));
             }
-            Recall::Restart | Recall::RestartKspOnly => self.restart(part, &plan, saved, loaded),
+            Recall::Restart | Recall::RestartKspOnly => self.restart(part, &plan, saved_native, loaded),
         }
         true
     }
@@ -384,6 +397,25 @@ pub(super) fn started(
         diagnostics: Vec::new(),
         snapshot_base: None,
     }
+}
+
+/// `base`'s saved values with `snapshot`'s entries replacing the matching
+/// variable names (ignoring a variable's sigil and case, as Kontakt does).
+fn merge_saved(base: &[String], snapshot: &[String]) -> Vec<String> {
+    fn key(v: &str) -> (&str, &str) {
+        let name = v.split_once(' ').map_or(v, |(n, _)| n);
+        (name, name.trim_start_matches(['$', '%', '~', '?', '@', '!']))
+    }
+    let matches = |a: &str, b: &str| {
+        let (ka, ba) = key(a);
+        let (kb, bb) = key(b);
+        ka.eq_ignore_ascii_case(kb) || ba.eq_ignore_ascii_case(bb)
+    };
+    base.iter()
+        .filter(|v| !snapshot.iter().any(|s| matches(s, v)))
+        .cloned()
+        .chain(snapshot.iter().cloned())
+        .collect()
 }
 
 /// A part's name when it plays the file at `path`: the file's name.
