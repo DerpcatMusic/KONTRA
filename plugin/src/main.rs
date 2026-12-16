@@ -34,7 +34,32 @@ fn take_single_arg(args: Vec<String>) -> (Vec<String>, Option<String>) {
     (out, single)
 }
 
+/// moose-baseview pins its image by looking up the loader's `dli_fname`;
+/// when the app is launched by bare command name from `PATH` that is just
+/// `kontra`, which cannot be stat'ed from the current directory and fails
+/// with "Could not pin X11 editor image". Re-exec once through the resolved
+/// absolute executable path so the loader sees a real file.
+#[cfg(unix)]
+fn ensure_absolute_argv0() {
+    use std::os::unix::process::CommandExt;
+    let Some(arg0) = std::env::args_os().next() else {
+        return;
+    };
+    if std::path::Path::new(&arg0).is_absolute() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(&exe)
+            .args(std::env::args_os().skip(1))
+            .exec();
+    }
+}
+
+#[cfg(not(unix))]
+fn ensure_absolute_argv0() {}
+
 fn main() {
+    ensure_absolute_argv0();
     let env_bus_layout_set = std::env::var_os("MOOSE_STANDALONE_BUS_LAYOUT").is_some();
     let (args, _single) = take_single_arg(std::env::args().collect());
     let args = standalone_args(args, env_bus_layout_set);
