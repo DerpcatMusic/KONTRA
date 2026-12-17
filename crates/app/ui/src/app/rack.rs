@@ -603,19 +603,28 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
     }
     if let Some(tempo_el) = tempo_el {
         items.push(tempo_el);
+        items.extend([
+            output,
+            row![vol.el, readout]
+                .gap(TIGHT)
+                .align(Align::Center)
+                .shrink(0),
+        ]);
     } else {
-        items.extend([ch.el, pan.el, tune.el, solo_mute, dot]);
-    }
-    items.extend([
-        output,
-        row![vol.el, readout]
-            .gap(TIGHT)
-            .align(Align::Center)
-            .shrink(0),
-    ]);
-    if !app.single {
-        items.push(more.el);
-        items.push(close.el);
+        items.extend([
+            ch.el,
+            output,
+            pan.el,
+            row![vol.el, readout]
+                .gap(TIGHT)
+                .align(Align::Center)
+                .shrink(0),
+            tune.el,
+            solo_mute,
+            dot,
+            more.el,
+            close.el,
+        ]);
     }
     if !app.single && kit::toggle(ui, menu, &id("more"), more.changed) {
         let mut more: Vec<&str> = edits.to_vec();

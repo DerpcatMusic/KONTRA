@@ -2042,6 +2042,7 @@ impl morf::host::View for KontraView {
             if let Action::Bpm(bpm) = action {
                 if p.shared.standalone.load(Ordering::Relaxed) {
                     p.shared.set_manual_bpm(bpm as f32);
+                    crate::save_manual_bpm(bpm as f32);
                 }
                 continue;
             }

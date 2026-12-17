@@ -944,6 +944,38 @@ pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>)
     }
     let mut response = kit::entry(ui, entry_id.as_str(), "120", &mut app.bpm_text);
     let submitted = kit::text_submitted(ui, entry_id.as_str());
+    let step = if focused {
+        let key_step = ui
+            .keys()
+            .iter()
+            .map(|k| match k.key {
+                Key::Up => 1i64,
+                Key::Down => -1,
+                _ => 0,
+            })
+            .sum::<i64>();
+        if key_step != 0 {
+            key_step
+        } else {
+            let wheel = ui.wheel_over(entry_id.as_str()).y;
+            if wheel < -0.5 {
+                1
+            } else if wheel > 0.5 {
+                -1
+            } else {
+                0
+            }
+        }
+    } else {
+        let wheel = ui.wheel_over(entry_id.as_str()).y;
+        if wheel < -0.5 {
+            1
+        } else if wheel > 0.5 {
+            -1
+        } else {
+            0
+        }
+    };
     if submitted {
         let parsed = app
             .bpm_text
@@ -958,6 +990,13 @@ pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>)
             out.push(Action::Bpm(bpm));
         } else {
             app.bpm_text = format!("{:.0}", app.bpm);
+        }
+    } else if step != 0 {
+        let bpm = (app.bpm + step as f64).clamp(30.0, 300.0).round();
+        if (bpm - app.bpm).abs() > 0.5 {
+            app.bpm = bpm;
+            app.bpm_text = format!("{bpm:.0}");
+            out.push(Action::Bpm(bpm));
         }
     } else if response.changed {
         ui.request_frame();

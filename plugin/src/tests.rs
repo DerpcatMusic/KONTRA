@@ -3705,4 +3705,9 @@ fn standalone_tempo_override_drives_groove_time_without_changing_daw_tempo() {
     assert_eq!(shared.host_bpm(), 128.0);
     shared.set_manual_bpm(96.0);
     assert_eq!(shared.effective_tempo(128.0), 96.0);
+    // Without a manual override the standalone follows its transport (--bpm).
+    let fresh = crate::Shared::default();
+    fresh.standalone.store(true, Ordering::Relaxed);
+    assert_eq!(fresh.effective_tempo(140.0), 140.0);
+    assert_eq!(fresh.manual_bpm(), 140.0);
 }

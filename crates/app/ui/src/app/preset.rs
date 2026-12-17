@@ -6,7 +6,7 @@ use morf::prelude::*;
 
 use super::{Action, App, Sheet};
 use crate::kit::{self, button};
-use crate::theme::{SPACE, secondary};
+use crate::theme::{SPACE, TIGHT, secondary};
 
 /// The folder the player's own presets are listed in, by each library's.
 pub const USER: &str = "User/";
@@ -123,6 +123,16 @@ pub(super) fn sheet(
     };
     let library =
         (app.parts.get(part)).and_then(|p| app.libraries.iter().find(|l| l.name == p.library));
+    let playing_user = if matches!(which, Sheet::SavePreset(_)) {
+        app.parts
+            .get(part)
+            .and_then(|p| p.preset)
+            .and_then(|idx| library.and_then(|l| l.presets.get(idx)))
+            .and_then(|path| path.strip_prefix(USER))
+            .map(str::to_owned)
+    } else {
+        None
+    };
     let taken = library.is_some_and(|l| taken(&l.presets, &app.view.preset_name));
     let mut items = Vec::new();
     // Enter in the name field does what the button does.
@@ -157,6 +167,26 @@ pub(super) fn sheet(
         app.view.sheet = None;
     }
     items.push(go.el);
+    if let Some(current) = playing_user {
+        let rename = button(ui, "preset-rename", "Rename…", false);
+        let delete = button(ui, "preset-delete", "Delete…", false);
+        if rename.changed {
+            app.view.sheet = Some(Sheet::RenamePreset(part));
+            app.view.preset_name = current.clone();
+            app.view.select_name = true;
+            ui.focus("preset-name");
+        } else if delete.changed {
+            app.view.sheet = Some(Sheet::DeletePreset(part));
+            app.view.preset_name = current;
+            app.view.select_name = false;
+        }
+        items.push(
+            row![rename.el, delete.el]
+                .gap(TIGHT)
+                .align(Align::Center)
+                .justify(Justify::End),
+        );
+    }
     (title, col(items).gap(SPACE).align(Align::Stretch))
 }
 

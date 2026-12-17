@@ -13,7 +13,9 @@ for plugin in $plugins; do
 done
 cargo build --release --locked -p kontra-plugin --features standalone --bin kontra-standalone
 cp target/release/kontra-standalone target/bundles/kontra-standalone
+stage="${1:-../kontra-build/KONTRA-linux-x86_64-new}"
+rm -rf -- "$stage"
 python3 .github/scripts/stage_nightly.py \
   --platform linux-x86_64 \
-  --stage "${1:-../kontra-build/KONTRA-linux-x86_64-new}" \
+  --stage "$stage" \
   --bundles target/bundles

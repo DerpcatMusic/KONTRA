@@ -344,7 +344,12 @@ pub struct Shared {
 impl Shared {
     pub(crate) fn manual_bpm(&self) -> f32 {
         let raw = f32::from_bits(self.manual_bpm.load(Ordering::Relaxed));
-        if raw.is_finite() && raw > 0.0 { raw } else { 120.0 }
+        if raw.is_finite() && raw > 0.0 {
+            raw
+        } else {
+            // No manual override yet: follow the runner's transport (`--bpm`).
+            self.host_bpm()
+        }
     }
 
     pub(crate) fn set_manual_bpm(&self, bpm: f32) {
@@ -369,6 +374,34 @@ impl Shared {
         } else {
             120.0
         }
+    }
+}
+
+/// Standalone tempo remembered across launches.
+fn manual_bpm_file() -> Option<std::path::PathBuf> {
+    Some(dirs::config_dir()?.join("kontra-v3").join("tempo.txt"))
+}
+
+fn read_manual_bpm() -> Option<f32> {
+    let text = std::fs::read_to_string(manual_bpm_file()?).ok()?;
+    let bpm: f32 = text.trim().parse().ok()?;
+    (bpm.is_finite() && (30.0..=300.0).contains(&bpm)).then_some(bpm)
+}
+
+pub(crate) fn save_manual_bpm(bpm: f32) {
+    if cfg!(test) || !bpm.is_finite() {
+        return;
+    }
+    let bpm = bpm.clamp(30.0, 300.0);
+    let Some(path) = manual_bpm_file() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&temp, format!("{bpm:.0}\n")).is_ok()
+        && std::fs::rename(&temp, &path).is_err()
+    {
+        let _ = std::fs::remove_file(&temp);
     }
 }
 
@@ -1257,6 +1290,11 @@ impl Plugin for Kontra {
             .host()
             .is_some_and(|h| h.format == moose::core::info::HostFormat::Standalone);
         p.shared.standalone.store(standalone, Ordering::Relaxed);
+        if standalone && p.shared.manual_bpm.load(Ordering::Relaxed) == 0
+            && let Some(bpm) = read_manual_bpm()
+        {
+            p.shared.set_manual_bpm(bpm);
+        }
         // The tick runs without an editor or an audio block (a load landing).
         p.shared.set_tasks(cx.tasks::<Tick>());
         let parked = lock(&p.shared.parked).take();
