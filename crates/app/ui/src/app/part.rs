@@ -198,29 +198,21 @@ pub(super) fn view(
                 &[]
             };
             let flashed = face.gesture.active_flash(now_s);
-            let (page, _) = if single {
-                view::page_as_flashed_exact(
-                    ui,
-                    n,
-                    &face.tree,
-                    PageRef(0),
-                    &mut face.pictures,
-                    (scale, shown),
-                    look,
-                    flashed,
-                )
-            } else {
-                view::page_as_flashed(
-                    ui,
-                    n,
-                    &face.tree,
-                    PageRef(0),
-                    &mut face.pictures,
-                    (scale, shown),
-                    look,
-                    flashed,
-                )
-            };
+            // Keep one affine source-to-view mapping for every script picture:
+            // snapping each widget independently shifts opaque overlay patches
+            // (One Kit Wonder's kick pedal, reflections and shadows) away from
+            // the kit background they update. This matters in the full rack too,
+            // where faces scale at fractional factors.
+            let (page, _) = view::page_as_flashed_exact(
+                ui,
+                n,
+                &face.tree,
+                PageRef(0),
+                &mut face.pictures,
+                (scale, shown),
+                look,
+                flashed,
+            );
             let learn_popup = build_cc_learn_menu(
                 ui,
                 n,
