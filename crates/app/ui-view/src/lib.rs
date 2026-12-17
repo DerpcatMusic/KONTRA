@@ -118,7 +118,7 @@ pub fn hit_test_alpha(
         };
         let raw = tree.page_rect(idx);
         let edges = plan::snapped(raw.x, raw.y + above, raw.width, raw.height, scale);
-        let pic_size = plan::picture_size(tree, w, raw, hit_img, meta, above, scale);
+        let pic_size = plan::picture_size(tree, w, raw, hit_img, meta, above, scale, true);
         let rx = edges.x + f64::from(hit_img.inset[0]) * scale;
         let ry = edges.y + f64::from(hit_img.inset[1]) * scale;
         let (rw, rh) = (pic_size.width, pic_size.height);
@@ -420,7 +420,7 @@ pub fn page_as_flashed(
     look: Presentation,
     flashed: Option<model::WidgetRef>,
 ) -> (El, usize) {
-    page_at_device_scale(
+    page_at_device_scale_impl(
         ui,
         face,
         tree,
@@ -430,6 +430,34 @@ pub fn page_as_flashed(
         device_scale(),
         look,
         flashed,
+        true,
+    )
+}
+
+/// Single-kit resizable pages keep subpixel geometry so independent drum
+/// pieces and baked animation patches share one affine scale mapping.
+#[allow(clippy::too_many_arguments)]
+pub fn page_as_flashed_exact(
+    ui: &mut Ui,
+    face: usize,
+    tree: &Interface,
+    page: PageRef,
+    pictures: &mut Pictures,
+    at: (f64, &[[Shown; 2]]),
+    look: Presentation,
+    flashed: Option<model::WidgetRef>,
+) -> (El, usize) {
+    page_at_device_scale_impl(
+        ui,
+        face,
+        tree,
+        page,
+        pictures,
+        at,
+        device_scale(),
+        look,
+        flashed,
+        false,
     )
 }
 
@@ -441,10 +469,37 @@ pub fn page_at_device_scale(
     tree: &Interface,
     page: PageRef,
     pictures: &mut Pictures,
+    at: (f64, &[[Shown; 2]]),
+    device_pixel_ratio: f64,
+    look: Presentation,
+    flashed: Option<model::WidgetRef>,
+) -> (El, usize) {
+    page_at_device_scale_impl(
+        ui,
+        face,
+        tree,
+        page,
+        pictures,
+        at,
+        device_pixel_ratio,
+        look,
+        flashed,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn page_at_device_scale_impl(
+    ui: &mut Ui,
+    face: usize,
+    tree: &Interface,
+    page: PageRef,
+    pictures: &mut Pictures,
     (scale, level): (f64, &[[Shown; 2]]),
     device_pixel_ratio: f64,
     look: Presentation,
     flashed: Option<model::WidgetRef>,
+    snap: bool,
 ) -> (El, usize) {
     let bare = look == Presentation::Kontra;
     let any_alpha = tree
@@ -453,7 +508,11 @@ pub fn page_at_device_scale(
         .any(|w| w.page == page && has_alpha_hit(w));
     let (pressed, hovered, hovered_alpha) =
         pointer_states(ui, face, tree, page, scale, pictures, flashed);
-    let Some(plan) = plan::page(tree, page, bare, scale, (&pressed, &hovered)) else {
+    let Some(plan) = (if snap {
+        plan::page(tree, page, bare, scale, (&pressed, &hovered))
+    } else {
+        plan::page_exact(tree, page, bare, scale, (&pressed, &hovered))
+    }) else {
         return (block(0., 0.), 0);
     };
     let p = plan.source;
