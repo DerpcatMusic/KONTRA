@@ -962,6 +962,39 @@ fn a_drag_moves_each_control_as_far_as_kontakt_did() {
     }
 }
 
+#[test]
+fn a_zero_mouse_behaviour_tall_slider_is_a_vertical_slider_with_default_drag() {
+    let ui = tree(
+        "on init
+            declare ui_slider $fader (0, 1000000)
+            set_control_par(get_ui_id($fader), $CONTROL_PAR_POS_X, 10)
+            set_control_par(get_ui_id($fader), $CONTROL_PAR_POS_Y, 10)
+            set_control_par(get_ui_id($fader), $CONTROL_PAR_WIDTH, 30)
+            set_control_par(get_ui_id($fader), $CONTROL_PAR_HEIGHT, 93)
+            set_control_par(get_ui_id($fader), $CONTROL_PAR_MOUSE_BEHAVIOUR, 0)
+        end on",
+    );
+    let w = widget(&ui, "$fader");
+    assert!(
+        matches!(
+            w.kind,
+            ui::Kind::Slider {
+                orientation: ui::Orientation::Vertical,
+                ..
+            }
+        ),
+        "tall fader with MOUSE_BEHAVIOUR 0 must drag vertically: {:?}",
+        w.kind
+    );
+    let drag = w.drag.expect("slider drag");
+    assert_eq!(drag.axis, ui::Orientation::Vertical);
+    assert!(
+        matches!(drag.sweep, ui::Sweep::Points(p) if (p - 172. / 1.5).abs() < 1e-6),
+        "MOUSE_BEHAVIOUR 0 keeps the stock slider sweep: {:?}",
+        drag.sweep
+    );
+}
+
 /// Who hears a click where two controls overlap, as Kontakt 8.13 answered
 /// on the `tools/ksp-ui` layers page (`probes/layers.measured`): the later
 /// declaration on top, a front layer over an earlier one, a back layer

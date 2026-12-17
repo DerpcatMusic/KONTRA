@@ -351,6 +351,12 @@ const REPEAT_STEP: f64 = 0.15;
 const WHEEL_LINE_PX: f64 = 20.0;
 const WHEEL_SWEEP_PX: f64 = 200.0;
 const WHEEL_MAX_STEP: f64 = 0.10;
+/// One physical wheel notch (40 logical points in MORF) moves a slider by
+/// 0.25% of its range: about 0.1 dB on a library's 38 dB fader. Knobs keep
+/// the coarser 10% cap; sliders are often huge integer ranges whose 10% is
+/// unusable.
+const WHEEL_SLIDER_STEP: f64 = 0.0025;
+const WHEEL_NOTCH_PX: f64 = 40.0;
 const WHEEL_STEP_MIN_PX: f64 = 4.0;
 
 const MAPPERS: &[(&str, f64)] = &[
@@ -459,8 +465,13 @@ fn wheel_value(w: &model::Widget, range: model::Range, now: f64, wheel_y: f64, f
             moved
         };
     }
-    let max_by = WHEEL_MAX_STEP * scale;
-    let by = (-wheel_y / WHEEL_SWEEP_PX * scale).clamp(-max_by, max_by);
+    let by = if matches!(w.kind, Kind::Slider { .. }) {
+        let step = WHEEL_SLIDER_STEP * scale;
+        (-wheel_y / WHEEL_NOTCH_PX * step).clamp(-step, step)
+    } else {
+        let max_by = WHEEL_MAX_STEP * scale;
+        (-wheel_y / WHEEL_SWEEP_PX * scale).clamp(-max_by, max_by)
+    };
     let moved = snap(range, slide(w, range, now, by));
     if moved == now && wheel_y.abs() >= WHEEL_STEP_MIN_PX && range.step.is_some() {
         let min_step = range
@@ -1821,6 +1832,38 @@ mod tests {
         // Zero and non-finite deltas are no-ops.
         assert_eq!(wheel_value(&knob, range, 50., 0., false), 50.);
         assert_eq!(wheel_value(&knob, range, 50., f64::NAN, false), 50.);
+        // A slider wheel notch moves 0.25% of its range, not 10%.
+        let slider_range = model::Range {
+            min: 0.,
+            max: 1000. * 100.,
+            default: 50_000.,
+            step: Some(1.),
+        };
+        let slider = model::Widget::new(
+            "$slider",
+            PageRef(0),
+            model::Rect::new(0, 0, 36, 198),
+            Kind::Slider {
+                range: slider_range,
+                orientation: model::Orientation::Vertical,
+            },
+        );
+        assert_eq!(
+            wheel_value(&slider, slider_range, 50_000., 40., false),
+            49_750.
+        );
+        assert_eq!(
+            wheel_value(&slider, slider_range, 50_000., 20., false),
+            49_875.
+        );
+        assert_eq!(
+            wheel_value(&slider, slider_range, 50_000., -200., false),
+            50_250.
+        );
+        assert_eq!(
+            wheel_value(&slider, slider_range, 50_000., 40., true),
+            49_975.
+        );
 
         // Coarse stepped knob (0..=4, step 1) never stalls on a wheel notch.
         let stepped = model::Range {

@@ -187,6 +187,20 @@ fn parts_listen_on_their_port_and_channel_a1_to_d16() {
     assert!(l1 > 0.1, "B1 silent: {l1}");
     let [l0, _] = play(&mut audio, &[(0, on_port(0))]);
     assert!(l0 > 0.05, "A1 silent on port A: {l0}");
+    // Omni listens to every channel of port A, not to ports B-D; otherwise a
+    // CLAP host that fans a track's MIDI out to all four note ports triggers
+    // the same note four times.
+    rack.set_mix(
+        0,
+        Mix {
+            channel: 0,
+            output: 0,
+            ..Mix::DEFAULT
+        },
+    );
+    let [l0, l1] = play(&mut audio, &[(0, on_port(1))]);
+    assert!(l0.abs() < 1e-4, "Omni heard port B: {l0}");
+    assert!(l1 > 0.1, "B1 silent on port B: {l1}");
     let cc = Event::midi1(0xB0, 7, 100);
     let Event::Ump([word, extra]) = cc else {
         panic!("a MIDI 1 controller is a UMP: {cc:?}")

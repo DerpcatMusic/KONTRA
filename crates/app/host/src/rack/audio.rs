@@ -2843,7 +2843,11 @@ fn pan_gains(gain: f32, pan: f32) -> (f32, f32) {
 
 fn listens(channel: u8, e: &Event) -> bool {
     match (channel, e.channel()) {
-        (0, _) | (_, None) => true,
+        // An Omni part listens to every channel on port A. REAPER's CLAP
+        // host copies a track's MIDI to every advertised note port (A-D);
+        // treating Omni as all ports played one note four times there.
+        (0, _) => e.port().unwrap_or(0) == 0,
+        (_, None) => true,
         (_, Some(c)) if e.port().is_none() => (channel - 1) % 16 == c,
         _ => e.port_channel().is_some_and(|c| c + 1 == channel),
     }
@@ -2854,7 +2858,8 @@ fn listens_mapped(channel: u8, e: &Event, midi_ports: Option<&[u8; 64]>) -> bool
         return listens(channel, e);
     };
     match (channel, e.channel()) {
-        (0, _) | (_, None) => true,
+        (0, _) => e.port().unwrap_or(0) == 0,
+        (_, None) => true,
         (_, Some(c)) if e.port().is_none() => {
             let mapped = map.get(usize::from(c)).copied().unwrap_or(c);
             (channel - 1) % 16 == mapped % 16

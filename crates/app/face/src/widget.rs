@@ -86,7 +86,8 @@ pub(super) fn widget(
         Cells::Int { base, len } | Cells::Real { base, len } if len > 1 => Some((base, len)),
         _ => None,
     };
-    let vertical = p.int("$CONTROL_PAR_MOUSE_BEHAVIOUR").is_some_and(|m| m < 0);
+    let behaviour = p.int("$CONTROL_PAR_MOUSE_BEHAVIOUR");
+    let vertical_hint = behaviour.is_some_and(|m| m < 0);
     let ui_kind = match kind {
         ControlKind::Panel => ui::Kind::Panel,
         ControlKind::Knob => ui::Kind::Knob {
@@ -95,7 +96,7 @@ pub(super) fn widget(
         },
         ControlKind::Slider => ui::Kind::Slider {
             range: declared(),
-            orientation: if vertical {
+            orientation: if vertical_hint {
                 ui::Orientation::Vertical
             } else {
                 ui::Orientation::Horizontal
@@ -253,6 +254,22 @@ pub(super) fn widget(
         width.map_or(0, |v| v.max(0) as u32),
         height.map_or(0, |v| v.max(0) as u32),
     );
+    // A slider's axis follows a nonzero MOUSE_BEHAVIOUR sign, but a script
+    // that leaves it 0 (or unset) still lays vertical faders out as tall
+    // rectangles; keep those draggable along their long side.
+    let vertical = match behaviour {
+        Some(m) if m < 0 => true,
+        Some(m) if m > 0 => false,
+        _ => rect.height > rect.width,
+    };
+    let mut ui_kind = ui_kind;
+    if let ui::Kind::Slider { orientation, .. } = &mut ui_kind {
+        *orientation = if vertical {
+            ui::Orientation::Vertical
+        } else {
+            ui::Orientation::Horizontal
+        };
+    }
     let mut w = ui::Widget::new(name, ui::PageRef(0), rect, ui_kind);
     w.auto_size = explicit_w.is_none() || explicit_h.is_none();
     w.default_axes = [explicit_w.is_none(), explicit_h.is_none()];
@@ -376,12 +393,10 @@ pub(super) fn widget(
     // ponytail: 172 measured on the stock skin only; a picture may scale it.
     // A slider set to 0 sweeps in no travel at all: any move takes it to
     // an end (the same page: a drag of 30 took 0 to its top, 100).
-    let behaviour = p.int("$CONTROL_PAR_MOUSE_BEHAVIOUR");
     let sweep = match kind {
         ControlKind::Knob => Some(ui::Sweep::Points(KNOB_SWEEP)),
         ControlKind::Slider => Some(match behaviour {
-            None => ui::Sweep::Points(SLIDER_SWEEP),
-            Some(0) => ui::Sweep::Points(0.),
+            None | Some(0) => ui::Sweep::Points(SLIDER_SWEEP),
             Some(m) => ui::Sweep::Lengths(BEHAVIOUR_PER_LENGTH / f64::from(m.unsigned_abs())),
         }),
         ControlKind::ValueEdit => Some(ui::Sweep::Points(VALUE_EDIT_SWEEP)),
