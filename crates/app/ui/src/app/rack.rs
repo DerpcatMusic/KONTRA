@@ -318,6 +318,9 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
     use std::hash::{Hash, Hasher};
 
     let id = |what: &str| format!("part-{n}-{what}");
+    let tempo_el = app
+        .single
+        .then(|| super::tempo(ui, app, &id("tempo"), out));
     let output = output(ui, app, n, id("output"), out);
     let loading = app.loading == Some(super::Loading::Part(n));
     let progress = app.load_progress;
@@ -589,7 +592,9 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         }
         items.push(learn_btn.el);
     }
-    if !app.single {
+    if let Some(tempo_el) = tempo_el {
+        items.push(tempo_el);
+    } else {
         items.extend([ch.el, pan.el, tune.el, solo_mute, dot]);
     }
     items.extend([

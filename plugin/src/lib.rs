@@ -330,9 +330,46 @@ pub struct Shared {
     /// Piano-roll note names of the loaded single kit, and the host's
     /// notifier for when they change.
     host_names: host_notes::Channel,
+    /// Whether the runner is moose-standalone (owns its playback tempo).
+    standalone: AtomicBool,
+    /// Standalone MIDI-groove BPM, as f32 bits (0 means default 120).
+    manual_bpm: AtomicU32,
+    /// Last host transport tempo, as f32 bits (0 means default 120).
+    host_bpm: AtomicU32,
     /// Tests only: the next render panics, as a bug in it would.
     #[cfg(test)]
     inject_panic: AtomicBool,
+}
+
+impl Shared {
+    pub(crate) fn manual_bpm(&self) -> f32 {
+        let raw = f32::from_bits(self.manual_bpm.load(Ordering::Relaxed));
+        if raw.is_finite() && raw > 0.0 { raw } else { 120.0 }
+    }
+
+    pub(crate) fn set_manual_bpm(&self, bpm: f32) {
+        if bpm.is_finite() && bpm > 0.0 {
+            self.manual_bpm.store(bpm.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn host_bpm(&self) -> f32 {
+        let raw = f32::from_bits(self.host_bpm.load(Ordering::Relaxed));
+        if raw.is_finite() && raw > 0.0 { raw } else { 120.0 }
+    }
+
+    fn effective_tempo(&self, host: f32) -> f32 {
+        if host.is_finite() && host > 0.0 {
+            self.host_bpm.store(host.to_bits(), Ordering::Relaxed);
+        }
+        if self.standalone.load(Ordering::Relaxed) {
+            self.manual_bpm()
+        } else if host.is_finite() && host > 0.0 {
+            host
+        } else {
+            120.0
+        }
+    }
 }
 
 /// Fingerprint of rack part script/view revisions for gating `macros::declare`.
@@ -1216,6 +1253,10 @@ impl Plugin for Kontra {
         c: &AudioConfig,
         cx: &InitContext,
     ) -> Result<Dsp, PreparationError> {
+        let standalone = cx
+            .host()
+            .is_some_and(|h| h.format == moose::core::info::HostFormat::Standalone);
+        p.shared.standalone.store(standalone, Ordering::Relaxed);
         // The tick runs without an editor or an audio block (a load landing).
         p.shared.set_tasks(cx.tasks::<Tick>());
         let parked = lock(&p.shared.parked).take();
@@ -1295,7 +1336,8 @@ impl Plugin for Kontra {
             RenderMode::Live
         });
         // VST3 hosts give the tempo only here; CLAP may also send events.
-        audio.set_tempo(cx.transport.tempo as f32);
+        // Standalone owns its groove tempo (UI BPM field); DAW hosts stay in sync.
+        audio.set_tempo(p.shared.effective_tempo(cx.transport.tempo as f32));
         let t = cx.transport;
         audio.set_transport(
             t.playing,
@@ -1371,7 +1413,7 @@ impl Plugin for Kontra {
                         }
                     }
                     Change::Transport(t) => {
-                        audio.set_tempo(t.tempo as f32);
+                        audio.set_tempo(p.shared.effective_tempo(t.tempo as f32));
                         let signature = (t.time_sig_num, t.time_sig_den);
                         audio.set_transport(t.playing, t.position_beats, signature);
                     }

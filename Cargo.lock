@@ -1699,7 +1699,7 @@ dependencies = [
  "moose-morf",
  "moose-standalone",
  "moose-test",
- "moose-vst3",
+ "moose-vst3 7.1.0",
  "morf",
  "morf-native-dialog",
  "png",
@@ -1715,7 +1715,7 @@ dependencies = [
  "kontra-plugin",
  "moose",
  "moose-clap",
- "moose-vst3",
+ "moose-vst3 7.1.0",
 ]
 
 [[package]]
@@ -1726,7 +1726,7 @@ dependencies = [
  "kontra-plugin",
  "moose",
  "moose-clap",
- "moose-vst3",
+ "moose-vst3 7.1.0",
 ]
 
 [[package]]
@@ -1737,7 +1737,7 @@ dependencies = [
  "kontra-plugin",
  "moose",
  "moose-clap",
- "moose-vst3",
+ "moose-vst3 7.1.0",
 ]
 
 [[package]]
@@ -2110,7 +2110,7 @@ dependencies = [
  "moose-params",
  "moose-plugin",
  "moose-simd",
- "moose-vst3",
+ "moose-vst3 7.1.0 (git+https://github.com/Matari-Audio/moose)",
 ]
 
 [[package]]
@@ -2334,6 +2334,17 @@ dependencies = [
 name = "moose-utils"
 version = "7.1.0"
 source = "git+https://github.com/Matari-Audio/moose#cbf97d1d57d6f8efadaf8439d6edcce50a31d8e3"
+
+[[package]]
+name = "moose-vst3"
+version = "7.1.0"
+dependencies = [
+ "crossbeam-queue",
+ "libc",
+ "moose-core",
+ "moose-params",
+ "vst3",
+]
 
 [[package]]
 name = "moose-vst3"

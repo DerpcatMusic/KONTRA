@@ -1936,6 +1936,12 @@ impl morf::host::View for KontraView {
         }
         crate::look::parts(app, &slots, &mut self.waiting);
         app.master = f64::from(p.volume.value());
+        app.bpm_editable = p.shared.standalone.load(Ordering::Relaxed);
+        app.bpm = f64::from(if app.bpm_editable {
+            p.shared.manual_bpm()
+        } else {
+            p.shared.host_bpm()
+        });
         app.loading = p.shared.loading().then_some(self.target);
         app.load_progress = p.shared.progress.snapshot();
         crate::frames::note("fill", start.elapsed());
@@ -2006,6 +2012,12 @@ impl morf::host::View for KontraView {
             }
             if let Action::Master(db) = action {
                 self.gestures.drag(&self.ctx, P::Volume, db);
+                continue;
+            }
+            if let Action::Bpm(bpm) = action {
+                if p.shared.standalone.load(Ordering::Relaxed) {
+                    p.shared.set_manual_bpm(bpm as f32);
+                }
                 continue;
             }
             if action == Action::AddFolder {

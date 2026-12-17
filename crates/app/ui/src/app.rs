@@ -90,6 +90,13 @@ pub struct App {
     pub single: bool,
     /// Display title for single-library mode.
     pub title: String,
+    /// Playback tempo shown in the header/part row (host BPM in a DAW, the
+    /// standalone app's own tempo in standalone).
+    pub bpm: f64,
+    /// Editable text of the tempo field while the user types it.
+    pub bpm_text: String,
+    /// Whether this instance owns its tempo (standalone runner).
+    pub bpm_editable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -601,6 +608,8 @@ pub enum Action {
     Remove(usize),
     Picked(Option<String>),
     Master(f64),
+    /// Standalone playback tempo changed (BPM).
+    Bpm(f64),
     Note(u8, bool),
     Pitch(f64),
     Modulation(f64),
@@ -898,6 +907,63 @@ fn main(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     .h(Len::Pct(100.))
 }
 
+/// The playback-tempo readout/field: editable in the standalone runner, a
+/// read-only host tempo in a DAW.
+pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>) -> El {
+    if !app.bpm_editable {
+        return row![
+            kit::glyph(Icon::Clock, TEXT, secondary()),
+            caption(format!("{:.0} BPM", app.bpm))
+                .fill(ink())
+                .lines(1)
+                .reserve("000 BPM")
+                .shrink(0),
+        ]
+        .gap(TIGHT)
+        .align(Align::Center)
+        .shrink(0)
+        .tip(format!("Host tempo: {:.0} BPM", app.bpm));
+    }
+    let entry_id = format!("{id}-value");
+    let focused = ui.focused(entry_id.as_str());
+    if !focused {
+        let text = format!("{:.0}", app.bpm);
+        if app.bpm_text != text {
+            app.bpm_text = text;
+        }
+    }
+    let mut response = kit::entry(ui, entry_id.as_str(), "120", &mut app.bpm_text);
+    let submitted = kit::text_submitted(ui, entry_id.as_str());
+    if submitted {
+        let parsed = app
+            .bpm_text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(30.0, 300.0).round());
+        if let Some(bpm) = parsed {
+            app.bpm = bpm;
+            app.bpm_text = format!("{bpm:.0}");
+            out.push(Action::Bpm(bpm));
+        } else {
+            app.bpm_text = format!("{:.0}", app.bpm);
+        }
+    } else if response.changed {
+        ui.request_frame();
+    }
+    response.el = response.el.w(TEXT * 4.5).h(CONTROL * 0.85).shrink(0);
+    row![
+        kit::glyph(Icon::Clock, TEXT, secondary()),
+        response.el,
+        caption("BPM").fill(secondary()).lines(1).shrink(0),
+    ]
+    .gap(TIGHT)
+    .align(Align::Center)
+    .shrink(0)
+    .tip("MIDI groove playback tempo — type a BPM and press Enter")
+}
+
 fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let side = icon_button(
         ui,
@@ -1048,6 +1114,8 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             .lines(1)
             .shrink(0),
         load,
+        vrule().h(CONTROL * 0.6),
+        tempo(ui, app, "tempo", out),
         vrule().h(CONTROL * 0.6),
         section("Master").shrink(0),
         gain.el,

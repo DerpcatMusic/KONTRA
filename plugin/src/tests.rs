@@ -3690,3 +3690,19 @@ fn capture_flushes_pending_envelope_and_edit_requests_before_saving() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn standalone_tempo_override_drives_groove_time_without_changing_daw_tempo() {
+    let shared = crate::Shared::default();
+    // A DAW host's tempo wins while the runner is a host plug-in.
+    shared.standalone.store(false, Ordering::Relaxed);
+    shared.set_manual_bpm(150.0);
+    assert_eq!(shared.effective_tempo(128.0), 128.0);
+    assert_eq!(shared.host_bpm(), 128.0);
+    // In the standalone runner the UI BPM is what scripts' ticks_to_ms/wait see.
+    shared.standalone.store(true, Ordering::Relaxed);
+    assert_eq!(shared.effective_tempo(128.0), 150.0);
+    assert_eq!(shared.host_bpm(), 128.0);
+    shared.set_manual_bpm(96.0);
+    assert_eq!(shared.effective_tempo(128.0), 96.0);
+}

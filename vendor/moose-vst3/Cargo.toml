@@ -1,0 +1,22 @@
+[package]
+name = "moose-vst3"
+version = "7.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+description = "VST3 format wrapper for moose, on the official VST3 SDK bindings (KONTRA patch: IUnitInfo pitch names)"
+
+[workspace]
+
+[dependencies]
+moose-core = { git = "https://github.com/Matari-Audio/moose", version = "7.1.0" }
+moose-params = { git = "https://github.com/Matari-Audio/moose", version = "7.1.0" }
+# Wait-free bounded queue for the host/editor → audio state-load
+# handoff so the audio thread is the only one that ever holds
+# `&mut Plugin`.
+crossbeam-queue = "0.3"
+vst3 = "0.3.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
