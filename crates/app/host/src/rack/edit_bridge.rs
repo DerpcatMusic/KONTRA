@@ -1272,6 +1272,7 @@ impl Rack {
                         n: kontra_lua::LOAD_INTO_SLOT_WIDGET,
                         value: (part + 1) as f64,
                         cell: None,
+                        mouse: 0,
                     });
                 } else {
                     if let Some(rt) = self.lua_runtime.get_mut(part) {

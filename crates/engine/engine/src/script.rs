@@ -1241,11 +1241,15 @@ impl Engine {
             Action::CallbackType => self.running.callback_type(),
             Action::UiIdVar => self.running.ui(),
             Action::ControlParIdx => self.ui.last_cell(self.running.slot),
-            // $NI_MOUSE_EVENT_TYPE_DROP 4, _DRAG 3 (Kontakt 8 oracle); 0 if no drag ran.
-            Action::MouseEventType => self
-                .ui
-                .dragged(self.running.slot)
-                .map_or(0, |(drop, _)| if drop { 4 } else { 3 }),
+            // During a `ui_xy` callback the pointer event type (1 down, 2 up,
+            // 3 drag); otherwise the file drag type (drop 4, drag 3, else 0).
+            Action::MouseEventType => if self.mouse_event_type != 0 {
+                self.mouse_event_type
+            } else {
+                self.ui
+                    .dragged(self.running.slot)
+                    .map_or(0, |(drop, _)| if drop { 4 } else { 3 })
+            },
             Action::MouseOverControl => self
                 .ui
                 .dragged(self.running.slot)
@@ -1536,8 +1540,11 @@ impl Engine {
                             .map(|(_, _, n)| n.as_ref())
                     })
                     .map(|arr_name| {
+                        // The file is named without the variable's type sigil
+                        // (`%StoreKit` -> `StoreKit.nka`), its first line with it.
+                        let stem = arr_name.trim_start_matches(['%', '?', '!', '~', '@', '$']);
                         let mut t = Text::EMPTY;
-                        t.push_fmt(format_args!("{arr_name}.nka"));
+                        t.push_fmt(format_args!("{stem}.nka"));
                         t
                     })
                     .unwrap_or(Text::EMPTY);

@@ -1351,7 +1351,8 @@ fn dsp_primitives_are_not_duplicated_and_no_dead_oracle_cores() {
     //   zero-DC-step Kolor/Dirt saturation, monotonic CaptureRing silence advance, and finite_clamp hardening.
     const DSP_CAP: usize = 43_000;
     const VOICE_CAP: usize = 9_300;
-    const ENGINE_CAP: usize = 19_200;
+    // +42 for UI XY mouse event phase propagation and mode-1 array file names.
+    const ENGINE_CAP: usize = 19_245;
     assert!(
         dsp_prod <= DSP_CAP,
         "crates/dsp production lines regressed: {dsp_prod} > {DSP_CAP}"

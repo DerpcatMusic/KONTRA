@@ -2391,10 +2391,11 @@ impl RackAudio {
                 cell,
                 value,
                 keys,
+                mouse,
             } => self.run_ui_cmd(part, generation, Some(ui_seq), true, |p| {
                 let held = [keys.shift, keys.alt, keys.ctrl || keys.cmd];
                 p.engine.set_click(slot, id, held, cell);
-                p.engine.set_control(slot, id, value);
+                p.engine.set_control_mouse(slot, id, value, mouse);
             }),
             Command::ControlText {
                 part,
@@ -2458,8 +2459,9 @@ impl RackAudio {
                 n,
                 value,
                 cell,
+                mouse,
             } => self.run_ui_cmd(part, generation, Some(ui_seq), true, |p| {
-                p.engine.set_widget(slot, n, value, cell);
+                p.engine.set_widget_mouse(slot, n, value, cell, mouse);
             }),
             Command::SetParam {
                 part,

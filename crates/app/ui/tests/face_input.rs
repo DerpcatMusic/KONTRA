@@ -428,6 +428,44 @@ fn a_knob_under_its_own_tap_area_turns_and_still_taps() {
     assert_eq!(taps, [&Set::Value(1.), &Set::Value(0.)]);
 }
 
+#[test]
+fn an_xy_pad_drag_reports_down_drag_up_and_both_cells() {
+    let mut f = Face::new();
+    let mut pad = Widget::new(
+        "?pad",
+        PageRef(0),
+        Rect::new(220, 150, 100, 100),
+        Kind::Xy {
+            cursors: 1,
+            sensitivity: [None; 2],
+            mouse_mode: Some(2),
+        },
+    );
+    pad.value = Some(model::Value::Reals(vec![0.5, 0.5]));
+    pad.reports_release = true;
+    f.tree.widgets.push(pad);
+    let n = f.tree.widgets.len() - 1;
+    f.frame(Input::default());
+    let id = input::surface(0, n);
+    let start = f.at(&id);
+    let mut events = Vec::new();
+    let mut record = |f: &mut Face, p: Vec2, down: bool| {
+        for e in f.pointer(p, down, Mods::default()) {
+            if let Set::MouseCell(cell, value, event) = e.to {
+                events.push((cell, value, event));
+            }
+        }
+    };
+    let left = pt(start.x - 30., start.y + 20.);
+    record(&mut f, left, true);
+    record(&mut f, pt(start.x - 30., start.y), true);
+    record(&mut f, pt(start.x - 30., start.y), false);
+    assert!(events.iter().any(|&(_, _, e)| e == 1), "down: {events:?}");
+    assert!(events.iter().any(|&(_, _, e)| e == 3), "drag: {events:?}");
+    assert!(events.iter().any(|&(_, _, e)| e == 2), "up: {events:?}");
+    assert!(events.iter().any(|&(cell, _, _)| cell == 1), "y cell: {events:?}");
+}
+
 /// A pad runs its callback once on the press and once on the release, not
 /// once per cell it holds: a press and release that do not move send two
 /// edits (Kontakt 8 oracle, probe gate.ksp).

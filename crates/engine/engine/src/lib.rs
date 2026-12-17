@@ -222,6 +222,7 @@ pub struct Engine {
     rate: u32,
     /// Host tempo, quarter notes per minute (tempo-synced LFOs).
     tempo: f32,
+    mouse_event_type: u8,
     transport: transport::Transport,
     /// Script modulation values sent to every event, read by notes not sent
     /// their own; while one ramps (until `ramping_until`) voices re-read routes.
@@ -959,6 +960,7 @@ impl Engine {
             now: SampleTime(0),
             rate: rate.max(1),
             tempo: 120.0,
+            mouse_event_type: 0,
             transport: transport::Transport::new(plan.scripts.len()),
             script_mods: ledger::script_ramps(&plan),
             ramping_until: 0,

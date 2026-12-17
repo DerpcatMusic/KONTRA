@@ -260,6 +260,14 @@ pub(super) fn view(
                         value,
                         keys,
                     },
+                    input::Set::MouseCell(k, value, event) => Action::ControlMouse {
+                        part: n,
+                        widget,
+                        cell: k,
+                        value,
+                        keys,
+                        event,
+                    },
                     input::Set::Text(text) => Action::ControlText {
                         part: n,
                         widget,

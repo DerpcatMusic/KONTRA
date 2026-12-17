@@ -32,6 +32,9 @@ pub enum DragPhase {
 pub enum Set {
     Value(f64),
     Cell(u32, f64),
+    /// One `ui_xy` cell moved by a mouse event: 1 button down, 2 button up,
+    /// 3 drag (KSP `$NI_MOUSE_EVENT_TYPE`).
+    MouseCell(u32, f64, u8),
     Text(String),
     Browse(String, Vec<u32>),
     Drop {
@@ -1296,7 +1299,7 @@ fn pad(
         if cursor.is_none() && w.reports_release {
             return w
                 .cell(2 * active)
-                .map(|v| edit(Set::Cell(2 * active, v)))
+                .map(|v| edit(Set::MouseCell(2 * active, v, 1)))
                 .into_iter()
                 .collect();
         }
@@ -1304,14 +1307,21 @@ fn pad(
     let Some((_, c, start)) = g.xy.filter(|(p, ..)| *p == n.0) else {
         return Vec::new();
     };
-    let stands = || w.cell(2 * c).map(|v| edit(Set::Cell(2 * c, v)));
-    let mut out: Vec<Edit> = stands()
+    let event = if r.pressed {
+        1
+    } else if r.released || !r.held {
+        2
+    } else {
+        3
+    };
+    let stands = |event| w.cell(2 * c).map(|v| edit(Set::MouseCell(2 * c, v, event)));
+    let mut out: Vec<Edit> = stands(1)
         .filter(|_| r.pressed && w.reports_release)
         .into_iter()
         .collect();
     if r.released || !r.held {
         g.xy = None;
-        out.extend(stands().filter(|_| r.released && w.reports_release));
+        out.extend(stands(2).filter(|_| r.released && w.reports_release));
         return out;
     }
     let [_, _, cw, ch] = rect(c).unwrap_or([0., 0., xy::CURSOR, xy::CURSOR]);
@@ -1336,7 +1346,7 @@ fn pad(
         [(2 * c, x), (2 * c + 1, y)]
             .into_iter()
             .filter(|&(cell, v)| w.cell(cell).is_some_and(|now| (now - v).abs() > 1e-9))
-            .map(|(cell, v)| edit(Set::Cell(cell, v))),
+            .map(|(cell, v)| edit(Set::MouseCell(cell, v, event))),
     );
     out
 }
@@ -1679,17 +1689,19 @@ pub fn apply(tree: &mut Interface, edits: &[Edit]) {
                     tops.clone_from(shown);
                 }
             }
-            (&Set::Cell(k, v), Some(model::Value::Integers(cells))) => {
+            (&Set::Cell(k, v), Some(model::Value::Integers(cells)))
+            | (&Set::MouseCell(k, v, _), Some(model::Value::Integers(cells))) => {
                 if let Some(c) = cells.get_mut(k as usize) {
                     *c = v.round() as i32;
                 }
             }
-            (&Set::Cell(k, v), Some(model::Value::Reals(cells))) => {
+            (&Set::Cell(k, v), Some(model::Value::Reals(cells)))
+            | (&Set::MouseCell(k, v, _), Some(model::Value::Reals(cells))) => {
                 if let Some(c) = cells.get_mut(k as usize) {
                     *c = v;
                 }
             }
-            (Set::Cell(..), _) => {}
+            (Set::Cell(..) | Set::MouseCell(..), _) => {}
             (&Set::Value(v), Some(model::Value::Real(_))) => w.value = Some(model::Value::Real(v)),
             (&Set::Value(v), None) if matches!(w.binding, model::Binding::Param(_)) => {
                 w.value = Some(model::Value::Real(v));

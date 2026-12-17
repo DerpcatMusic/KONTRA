@@ -197,6 +197,12 @@ impl Mine {
                 ..
             } => (*widget, Set::Cell(*k, *value)),
             Action::Control { widget, value, .. } => (*widget, Set::Value(*value)),
+            Action::ControlMouse {
+                widget,
+                cell,
+                value,
+                ..
+            } => (*widget, Set::Cell(*cell, *value)),
             Action::ControlText { widget, text, .. } => (*widget, Set::Text(text.clone())),
             _ => return,
         };
@@ -1483,6 +1489,24 @@ pub fn apply(rack: &mut Rack, edit: Edit) {
             keys,
             ..
         } => return rack.control_with_seq(slot, widget, cell, value, keys, seq),
+        Action::ControlMouse {
+            widget,
+            cell,
+            value,
+            keys,
+            event,
+            ..
+        } => {
+            return rack.control_mouse_with_seq(
+                slot,
+                widget,
+                Some(cell),
+                value,
+                keys,
+                seq,
+                event,
+            );
+        }
         Action::ControlText { widget, text, .. } => {
             return rack.control_text_with_seq(slot, widget, &text, seq);
         }
@@ -1613,6 +1637,7 @@ fn part_of(action: &Action) -> Option<usize> {
         | Action::SlotSwap { part: n, .. }
         | Action::Remove(n)
         | Action::Control { part: n, .. }
+        | Action::ControlMouse { part: n, .. }
         | Action::ControlText { part: n, .. }
         | Action::ControlDrop { part: n, .. }
         | Action::ControlDrag { part: n, .. }

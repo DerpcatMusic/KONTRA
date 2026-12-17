@@ -1611,6 +1611,7 @@ impl Rack {
         }
         let saved = instrument.scripts.iter().map(|s| s.saved.clone()).collect();
         let source = instrument.source_path.clone();
+        let data = files::data_folder(source.as_deref());
         let slots = instrument.scripts.iter().map(|s| s.slot).collect();
         let waves = crate::ui::Waves::of(&instrument);
         let ample_face = (instrument.scripts.is_empty()
@@ -1639,6 +1640,7 @@ impl Rack {
                 s.files = Some(Arc::new(DiskFiles {
                     saves: saves.map(Path::to_owned),
                     rc: s.rc_folder,
+                    data: data.clone(),
                 }));
             }
         }
@@ -1996,6 +1998,22 @@ impl Rack {
         keys: UiModifiers,
         ui_seq: u64,
     ) {
+        self.control_mouse_with_seq(part, widget, cell, value, keys, ui_seq, 0);
+    }
+
+    /// A `ui_xy` control moved by the mouse, carrying the KSP
+    /// `$NI_MOUSE_EVENT_TYPE` (1 down, 2 up, 3 drag) its callback reads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn control_mouse_with_seq(
+        &mut self,
+        part: usize,
+        widget: usize,
+        cell: Option<u32>,
+        value: f64,
+        keys: UiModifiers,
+        ui_seq: u64,
+        mouse: u8,
+    ) {
         let Some(p) = self.part_mut(part) else {
             return;
         };
@@ -2062,6 +2080,7 @@ impl Rack {
                     cell,
                     value,
                     keys,
+                    mouse: 0,
                 });
             }
         } else if let Some((slot, n)) = view.widget(widget) {
@@ -2074,6 +2093,7 @@ impl Rack {
                 n,
                 value,
                 cell,
+                mouse,
             });
         } else if let Some((slot, id, value)) = view.control(widget, value) {
             p.modified |= saves(&p.script.vars, slot, id);
@@ -2086,6 +2106,7 @@ impl Rack {
                 cell: cell.unwrap_or(0),
                 value,
                 keys,
+                mouse,
             });
         }
     }
@@ -2126,6 +2147,7 @@ impl Rack {
                 cell,
                 value,
                 keys,
+                mouse: 0,
             });
         }
     }
@@ -2170,6 +2192,7 @@ impl Rack {
                 cell,
                 value,
                 keys,
+                mouse: 0,
             });
         }
     }
@@ -2840,6 +2863,7 @@ impl Rack {
             cell: 0,
             value,
             keys: UiModifiers::default(),
+            mouse: 0,
         });
     }
 
@@ -2943,8 +2967,9 @@ impl Rack {
             let s = &mut p.script;
             let needed = s.capture_needed
                 || epoch_advanced(&self.channels.persist_epochs, n, s.persist_epoch_seen);
-            let nothing =
-                |v: &crate::persist::Vars| v.vars.is_empty() && v.widgets.is_empty() && !v.state;
+            let nothing = |v: &crate::persist::Vars| {
+                v.vars.is_empty() && v.keep.is_empty() && v.widgets.is_empty() && !v.state
+            };
             if !needed || s.asked || s.vars.iter().all(nothing) {
                 continue;
             }

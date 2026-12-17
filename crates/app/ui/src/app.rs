@@ -553,6 +553,16 @@ pub enum Action {
         velocity: u8,
         on: bool,
     },
+    /// A `ui_xy` cell moved by the mouse (1 down, 2 up, 3 drag). Carries the
+    /// event type scripts read as `$NI_MOUSE_EVENT_TYPE` during the callback.
+    ControlMouse {
+        part: usize,
+        widget: usize,
+        cell: u32,
+        value: f64,
+        keys: kontra_ui_model::UiModifiers,
+        event: u8,
+    },
     /// A load-time translator option changed by a widget with [`kontra_ui_model::Binding::Rebuild`].
     Rebuild {
         part: usize,

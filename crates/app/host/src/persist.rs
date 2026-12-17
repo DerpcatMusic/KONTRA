@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use kontra_engine::{Engine, Text};
+use kontra_engine::{Engine, Saved, Text};
 use kontra_ksp::{Cells, FIRST_UI_ID, Persistence, Script};
 
 use crate::ui::lua::Page as _;
@@ -12,6 +12,10 @@ use crate::ui::lua::Page as _;
 pub struct Vars {
     pub script: usize,
     pub vars: Vec<Var>,
+    /// Scalar variables no snapshot saves (`Persistence::None`), kept across
+    /// a type-1 snapshot recall so the rebuilt engine sees the same runtime
+    /// state (GGD's `$KitLock`, for one).
+    pub keep: Vec<Var>,
     pub widgets: Vec<(Box<str>, u32)>,
     pub state: bool,
 }
@@ -35,32 +39,38 @@ impl Vars {
             compiled.controls.iter().find(|c| c.variable == n)?;
             Some(FIRST_UI_ID + i32::try_from(n).ok()?)
         };
-        let vars = compiled
-            .variables
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| v.persistence != Persistence::None)
-            .filter_map(|(n, v)| {
-                let (real, text, base, len) = match v.cells {
-                    Cells::Int { base, len } => (false, false, base, len),
-                    Cells::Real { base, len } => (true, false, base, len),
-                    Cells::Text { base, len } => (false, true, base, len),
-                    _ => return None,
-                };
-                Some(Var {
-                    name: v.name.clone(),
-                    real,
-                    text,
-                    base,
-                    len,
-                    control: control(n),
-                    instrument: v.persistence == Persistence::Instrument,
-                })
+        let map = |n: usize, v: &kontra_ksp::Variable| {
+            let (real, text, base, len) = match v.cells {
+                Cells::Int { base, len } => (false, false, base, len),
+                Cells::Real { base, len } => (true, false, base, len),
+                Cells::Text { base, len } => (false, true, base, len),
+                _ => return None,
+            };
+            Some(Var {
+                name: v.name.clone(),
+                real,
+                text,
+                base,
+                len,
+                control: control(n),
+                instrument: v.persistence == Persistence::Instrument,
             })
-            .collect();
+        };
+        let mut vars = Vec::new();
+        let mut keep = Vec::new();
+        for (n, v) in compiled.variables.iter().enumerate() {
+            if v.persistence != Persistence::None {
+                if let Some(var) = map(n, v) {
+                    vars.push(var);
+                }
+            } else if let Some(var) = map(n, v).filter(|var| var.len == 1) {
+                keep.push(var);
+            }
+        }
         Self {
             script,
             vars,
+            keep,
             ..Self::default()
         }
     }
@@ -205,7 +215,12 @@ impl Capture {
         let build_spans = |text: bool| -> Box<[Span]> {
             let mut to = 0;
             slotted()
-                .flat_map(|(slot, v)| v.vars.iter().map(move |var| (slot, var)))
+                .flat_map(|(slot, v)| {
+                    v.vars
+                        .iter()
+                        .chain(v.keep.iter())
+                        .map(move |var| (slot, var))
+                })
                 .filter(|(_, var)| var.text == text)
                 .filter_map(|(slot, var)| {
                     let (base, len) = (
@@ -508,6 +523,58 @@ pub fn saved(loaded: &[Vec<String>], slots: &[Vars], capture: &Capture) -> Vec<V
     out
 }
 
+/// The kept non-snapshot scalar values in `capture`, by script slot, as
+/// cell writes the rebuilt type-1 recall engine receives with its snapshot
+/// values.
+#[must_use]
+pub fn transient_saved(slots: &[Vars], capture: &Capture) -> Vec<Saved> {
+    let spans: HashMap<(u8, usize, bool), Span> = capture
+        .spans
+        .iter()
+        .map(|s| ((s.slot, s.base, false), *s))
+        .chain(
+            capture
+                .text_spans
+                .iter()
+                .map(|s| ((s.slot, s.base, true), *s)),
+        )
+        .collect();
+    let mut out = vec![Saved::default(); slots.len()];
+    for (slot, vars) in slots.iter().enumerate() {
+        let (Ok(at), Some(dst)) = (u8::try_from(slot), out.get_mut(slot)) else {
+            continue;
+        };
+        for var in &vars.keep {
+            let Some(base) = usize::try_from(var.base).ok() else {
+                continue;
+            };
+            let Some(span) = spans
+                .get(&(at, base, var.text))
+                .filter(|s| s.read && usize::try_from(var.len).ok() == Some(s.len))
+            else {
+                continue;
+            };
+            let range = span.to..span.to + span.len;
+            if var.text {
+                for (n, text) in capture.texts.get(range).unwrap_or(&[]).iter().enumerate() {
+                    if let Ok(cell) = u32::try_from(base + n) {
+                        dst.texts.push((cell, *text));
+                    }
+                }
+            } else {
+                for (n, &value) in capture.values.get(range).unwrap_or(&[]).iter().enumerate() {
+                    if let Ok(cell) = u32::try_from(base + n) {
+                        dst.ints.push((cell, value));
+                    }
+                }
+            }
+        }
+        dst.ints.sort_by_key(|&(cell, _)| cell);
+        dst.texts.sort_by_key(|&(cell, _)| cell);
+    }
+    out
+}
+
 fn numbers_entry(name: &str, cells: &[i64], real: bool) -> String {
     use std::fmt::Write as _;
     let mut entry = String::with_capacity(name.len() + cells.len() * 4);
@@ -589,6 +656,50 @@ mod tests {
         let out = saved(&loaded, std::slice::from_ref(&vars), &capture);
         let state = r#"__state={["ccVel"]=100,}"#;
         assert_eq!(out, [vec!["Air=100", "Other=3", "Hold=1", state]]);
+    }
+
+    /// Non-snapshot scalar runtime state is captured for a type-1 native
+    /// recall rebuild but never written into a preset or project.
+    #[test]
+    fn scalar_runtime_state_is_kept_for_recall_but_not_saved() {
+        let script = kontra_ksp::compile(
+            "on init
+                declare $kept
+                make_persistent($kept)
+                declare $runtime
+            end on",
+            &[],
+        )
+        .unwrap();
+        let vars = Vars::of(0, &script);
+        let names: Vec<_> = vars.vars.iter().map(|v| &*v.name).collect();
+        let kept: Vec<_> = vars.keep.iter().map(|v| &*v.name).collect();
+        assert_eq!(names, ["$kept"]);
+        assert_eq!(kept, ["$runtime"]);
+        let mut capture = Capture::new(0, 0, std::slice::from_ref(&vars));
+        capture.spans.iter_mut().for_each(|s| s.read = true);
+        let base = |name: &str| {
+            vars.vars
+                .iter()
+                .chain(&vars.keep)
+                .find(|v| &*v.name == name)
+                .unwrap()
+                .base
+        };
+        for (name, value) in [("$kept", 7), ("$runtime", 42)] {
+            let span = capture
+                .spans
+                .iter()
+                .find(|s| (s.base..s.base + s.len).contains(&(base(name) as usize)))
+                .unwrap();
+            let at = span.to + base(name) as usize - span.base;
+            capture.values[at] = value;
+        }
+        let loaded = vec![vec!["$kept 1".to_owned()]];
+        let out = saved(&loaded, std::slice::from_ref(&vars), &capture);
+        assert_eq!(out, [vec!["$kept 7"]]);
+        let runtime = transient_saved(std::slice::from_ref(&vars), &capture);
+        assert_eq!(runtime[0].ints, [(base("$runtime"), 42)]);
     }
 
     #[test]

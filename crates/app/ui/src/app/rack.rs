@@ -7,7 +7,7 @@ use morf::prelude::*;
 
 use super::browser::Carried;
 use super::{Action, App, Part, PartTab, Presentation, db, part};
-use crate::kit::{self, Icon, Response, icon_button, knob, latch, nudge, rule, tab};
+use crate::kit::{self, Icon, Response, button, icon_button, knob, latch, nudge, rule, tab};
 use crate::theme::{
     CONTROL, HAIR, MARK, SMALL, SPACE, TEXT, TIGHT, ink, lift, part_color, secondary, surface,
 };
@@ -452,6 +452,8 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
             out.push(Action::Step { part: n, by });
         }
     }
+    let save = button(ui, id("save-preset"), "Save…", false);
+    let save_name = named.as_deref().unwrap_or(&p.name).to_owned();
     // Kontakt's channels across its ports: Omni, then A1..A16 to D16.
     let channels = midi_channels();
     let refs: Vec<&str> = channels.iter().map(String::as_str).collect();
@@ -576,6 +578,7 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         prev.el,
         next.el,
     ];
+    items.push(save.el);
     if let Some(bank_el) = bank_selector {
         items.push(bank_el.w(TEXT * 12.).min_w(CONTROL * 3.).shrink(1));
     }
@@ -626,6 +629,9 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
             *menu = None;
         }
         items.push(m.el);
+    }
+    if save.changed && edit.is_none() {
+        edit = Some(("Save preset as…", save_name));
     }
     if let Some((pick, name)) = edit {
         super::preset::picked(app, n, &name, pick, out);

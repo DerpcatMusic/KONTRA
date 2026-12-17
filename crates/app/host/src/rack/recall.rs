@@ -80,10 +80,23 @@ impl Rack {
         let saved_in_place: Vec<Saved> = (s.vars.iter())
             .map(|v| v.recall(of(v.script).map_or(&[], Vec::as_slice)))
             .collect();
-        let saved_native: Vec<Saved> = (s.vars.iter())
+        let mut saved_native: Vec<Saved> = (s.vars.iter())
             .enumerate()
             .map(|(n, v)| v.recall(&merged[n]))
             .collect();
+        // Type 1 keeps the script's runtime state; a rebuilt engine runs init
+        // again, so put the non-snapshot scalars (GGD's `$KitLock`) back too.
+        if p.recall.keeps_state()
+            && let Some(capture) = p.script.latest.as_deref()
+        {
+            let kept = crate::persist::transient_saved(&p.script.vars, capture);
+            for (dst, src) in saved_native.iter_mut().zip(kept) {
+                dst.ints.extend(src.ints);
+                dst.texts.extend(src.texts);
+                dst.ints.sort_by_key(|&(cell, _)| cell);
+                dst.texts.sort_by_key(|&(cell, _)| cell);
+            }
+        }
         // What a save writes: the snapshot's values over the loaded ones (the
         // base's own persisted values where the snapshot has none).
         let loaded = merged;
