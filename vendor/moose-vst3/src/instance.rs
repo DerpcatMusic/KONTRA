@@ -46,76 +46,9 @@ pub(crate) const K_LATENCY_CHANGED: i32 = 8;
 /// VST3 `RestartFlags::kKeyswitchChanged`.
 pub(crate) const K_KEYSWITCH_CHANGED: i32 = 1024;
 
-/// Shared DPI scale state between [`Vst3Instance`] and [`crate::gui::Vst3Host`],
-/// so editor callbacks read/write scales without raw instance pointers.
-#[derive(Default)]
-pub(crate) struct EditorScaleState {
-    /// Host content scale (`setContentScaleFactor`; ignored on macOS)
-    /// versus the open editor's window scale, in the one moose precedence.
-    pub(crate) order: moose_core::editor::EditorScale,
-    /// Last content scale actually applied to the editor via `set_scale_factor`
-    /// (`0` = none applied yet). Tracked separately from the host scale so
-    /// scale changes reported while the GUI guard is held are applied after
-    /// release.
-    pub(crate) last_applied: AtomicU64,
-}
-
-impl EditorScaleState {
-    /// The scale between the host's physical pixels and the editor's logical
-    /// size: the host's content scale, else the open editor's window scale,
-    /// else `1.0`. Never both multiplied.
-    pub(crate) fn host_scale(&self) -> f64 {
-        self.order.effective()
-    }
-
-    /// Scale factor between VST3 `ViewRect` coordinates and editor logical
-    /// points: always `1.0` on macOS (VST3/AppKit `ViewRect` is in logical
-    /// points even on Retina displays where `window_scale` is `2.0`), and
-    /// [`Self::host_scale`] on Windows/Linux.
-    pub(crate) fn view_rect_scale(&self) -> f64 {
-        self.view_rect_scale_on(cfg!(target_os = "macos"))
-    }
-
-    /// [`Self::view_rect_scale`] for a chosen platform, so the macOS rule is
-    /// testable everywhere.
-    pub(crate) fn view_rect_scale_on(&self, macos: bool) -> f64 {
-        if macos { 1.0 } else { self.host_scale() }
-    }
-
-    /// An editor-logical point in host `ViewRect` coordinates (context menus).
-    pub(crate) fn logical_to_view_point(&self, x: i32, y: i32, macos: bool) -> (i32, i32) {
-        let scale = self.view_rect_scale_on(macos);
-        #[allow(clippy::cast_possible_truncation)]
-        let to_view = |v: i32| (f64::from(v) * scale).round() as i32;
-        (to_view(x), to_view(y))
-    }
-
-    /// The last content scale the host sent, if it ever did.
-    pub(crate) fn reported_host_scale(&self) -> Option<f64> {
-        self.order.host()
-    }
-
-    /// The last host content scale actually applied to the editor.
-    pub(crate) fn applied_host_scale(&self) -> Option<f64> {
-        match self.last_applied.load(Ordering::Relaxed) {
-            0 => None,
-            bits => Some(f64::from_bits(bits)),
-        }
-    }
-
-    /// Cache `editor`'s window scale for [`Self::host_scale`].
-    pub(crate) fn note_window_scale(&self, editor: &dyn Editor) {
-        self.order.note_window(editor);
-    }
-
-    pub(crate) fn set_host_scale(&self, scale: f64) {
-        self.order.set_host(scale);
-    }
-
-    pub(crate) fn set_applied_host_scale(&self, scale: f64) {
-        self.last_applied.store(scale.to_bits(), Ordering::Relaxed);
-    }
-}
+/// Shared viewport & DPI scale coordinator between [`Vst3Instance`] and
+/// [`crate::gui::Vst3Host`], backed by [`moose_core::editor::EditorViewportCoordinator`].
+pub(crate) type EditorScaleState = moose_core::editor::EditorViewportCoordinator;
 
 pub(crate) struct Vst3Instance<P: PluginExport> {
     /// Wrapper format and host name; the name may arrive late, from
@@ -171,18 +104,32 @@ pub(crate) struct Vst3Instance<P: PluginExport> {
     pub(crate) midi_proxy_ids: Vec<u32>,
     /// Last-seen values of the hidden MIDI proxy params (f64 bits).
     pub(crate) midi_proxy_values: Vec<AtomicU64>,
-    /// Shared host / window DPI scale state.
+    /// Shared viewport & DPI scale coordinator.
     pub(crate) scale: Arc<EditorScaleState>,
-    /// Deferred physical resize `(w << 32) | h` stashed while `gui` cell is busy.
+    /// Legacy slot retained for struct-literal compatibility in `lifecycle.rs`;
+    /// deferred physical resizes are coordinated via `self.scale`.
+    #[allow(
+        dead_code,
+        reason = "retained for struct-literal compatibility in lifecycle.rs; coordinated via self.scale"
+    )]
     pub(crate) pending_resize: AtomicU64,
-    /// Last known physical editor size `(w << 32) | h` (`0` until queried or opened).
+    /// Legacy slot retained for struct-literal compatibility in `lifecycle.rs`;
+    /// last known physical size is coordinated via `self.scale`.
+    #[allow(
+        dead_code,
+        reason = "retained for struct-literal compatibility in lifecycle.rs; coordinated via self.scale"
+    )]
     pub(crate) last_phys_size: AtomicU64,
     /// Audio + lifecycle-owned per-block scratch.
     pub(crate) audio: PluginCell<Vst3Scratch<P>>,
     /// Main/UI-thread-owned editor state.
     pub(crate) gui: PluginCell<Vst3Gui>,
-    /// Cached `editor.can_resize()` answered lock-free when a host synchronously
-    /// re-enters `canResize()` while `gui` is already held on the UI thread.
+    /// Legacy slot retained for struct-literal compatibility in `lifecycle.rs`;
+    /// lock-free `can_resize` caching is coordinated via `self.scale`.
+    #[allow(
+        dead_code,
+        reason = "retained for struct-literal compatibility in lifecycle.rs; coordinated via self.scale"
+    )]
     pub(crate) can_resize: AtomicBool,
     /// Per-instance main-thread mailbox for signals and context-menu requests.
     pub(crate) host_queue: Arc<HostQueue>,
@@ -228,27 +175,19 @@ impl<P: PluginExport> Vst3Instance<P> {
 
     /// Cache the most recently computed non-zero physical editor size.
     pub(crate) fn store_phys_size(&self, w: u32, h: u32) {
-        if w > 0 && h > 0 {
-            self.last_phys_size
-                .store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn host_scale(&self) -> f64 {
-        self.scale.host_scale()
+        self.scale.store_last_phys_size(w, h);
     }
 
     pub(crate) fn reported_host_scale(&self) -> Option<f64> {
-        self.scale.reported_host_scale()
+        self.scale.host()
     }
 
     pub(crate) fn note_window_scale(&self, editor: &dyn Editor) {
-        self.scale.note_window_scale(editor);
+        self.scale.note_window(editor);
     }
 
     pub(crate) fn set_host_scale(&self, scale: f64) {
-        self.scale.set_host_scale(scale);
+        self.scale.set_host(scale);
     }
 }
 

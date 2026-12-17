@@ -1713,20 +1713,40 @@ fn percent(scale: u32) -> u32 {
     }
 }
 
+fn host_bounds() -> morf::HostBounds {
+    let min = if crate::single::active().is_some() {
+        SINGLE_MIN
+    } else {
+        MIN
+    };
+    morf::HostBounds::new(SIZE, min).with_policy(morf::ResizePolicy::Reflow)
+}
+
+fn scaled_min(pct: u32) -> (u32, u32) {
+    let s = f64::from(percent(pct)) / 100.;
+    (
+        ((f64::from(MIN.0) * s).ceil() as u32).max(MIN.0),
+        ((f64::from(MIN.1) * s).ceil() as u32).max(MIN.1),
+    )
+}
+
+fn saved_scale_percent(params: &KontraParams) -> u32 {
+    let saved = SavedView::read(&params.look.read().unwrap_or_else(PoisonError::into_inner));
+    percent(crate::look::scale_of(saved.scale))
+}
+
 /// A new interface scale: the text and controls take it at once and the
 /// layout reflows into the window. The window, last laid out at `logical`
-/// points, is asked to grow or shrink by the same ratio so what fitted
-/// still fits (a host may refuse; the layout reflows either way).
-fn rescale(
-    zoom: &AtomicU32,
-    percent: u32,
-    logical: (f64, f64),
-    resize: impl FnOnce(u32, u32) -> bool,
-) {
-    let before = zoom.swap(percent, Ordering::AcqRel);
-    if before != percent && logical.0 > 0. && logical.1 > 0. {
-        let by = |v: f64, min: u32| ((v * f64::from(percent) / 100.).round() as u32).max(min);
-        let _ = resize(by(logical.0, MIN.0), by(logical.1, MIN.1));
+/// points (already scaled at `before`%), is asked to grow or shrink by
+/// `percent / before` so custom aspect/reflow expansion holds.
+fn rescale(zoom: &AtomicU32, pct: u32, logical: (f64, f64), resize: impl FnOnce(u32, u32) -> bool) {
+    let pct = percent(pct);
+    let before = percent(zoom.swap(pct, Ordering::AcqRel));
+    if before != pct && logical.0 > 0. && logical.1 > 0. {
+        let ratio = f64::from(pct) / f64::from(before);
+        let floor = scaled_min(pct);
+        let by = |v: f64, min: u32| ((v * ratio).round() as u32).max(min);
+        let _ = resize(by(logical.0, floor.0), by(logical.1, floor.1));
     }
 }
 
@@ -1793,9 +1813,9 @@ pub(crate) struct KontraView {
     // Host input cancellation (focus loss, a modal dialog): clears any
     // in-flight library-face gesture and macro drag.
     cancelled: bool,
-    // The interface scale in percent, and the window it last laid out in.
+    // The interface scale in percent, and shared host bounds handle.
     zoom: Arc<AtomicU32>,
-    window: std::cell::Cell<(f64, f64)>,
+    bounds: moose_morf::EditorBoundsHandle,
     picture_wake: Arc<dyn Fn() + Send + Sync>,
     gestures: Gestures,
     /// Whether KONTRA's typeface is on the Ui yet.
@@ -1816,6 +1836,9 @@ impl KontraView {
             let p = Arc::clone(params);
             Arc::new(move || p.shared.wake_editor())
         };
+        let pct = percent(zoom.load(Ordering::Acquire));
+        let bounds = moose_morf::EditorBoundsHandle::with_min_size(MIN);
+        bounds.set_user_scale_override(Some(pct as f32 / 100.));
         Self {
             p: Arc::clone(params),
             ctx,
@@ -1829,13 +1852,18 @@ impl KontraView {
             last: None,
             cancelled: false,
             zoom,
-            window: std::cell::Cell::new((0., 0.)),
+            bounds,
             picture_wake,
             gestures: Gestures::default(),
             font_set: false,
             look_dirty: true,
             single_resized: None,
         }
+    }
+
+    fn with_bounds_handle(mut self, bounds: moose_morf::EditorBoundsHandle) -> Self {
+        self.bounds = bounds;
+        self
     }
 
     /// Files dragged over or dropped on the window this frame: the browser's
@@ -1909,10 +1937,19 @@ impl morf::host::View for KontraView {
         // On opening, and whenever the host loads a state: its view.
         let now = p.shared.restored.load(Ordering::Acquire);
         if self.restored != Some(now) {
-            self.restored = Some(now);
+            let had_prior = self.restored.replace(now).is_some();
             self.look = SavedView::read(&p.look.read().unwrap_or_else(PoisonError::into_inner));
             crate::look::apply(&mut self.kept.app, &self.look);
             self.waiting.clone_from(&self.look.parts);
+            if had_prior && self.look.scale != 0 {
+                let pct = percent(crate::look::scale_of(self.look.scale));
+                self.bounds.set_user_scale_override(Some(pct as f32 / 100.));
+                let (hw, hh) = ui.viewport().host_logical;
+                let ctx = &self.ctx;
+                rescale(&self.zoom, pct, (f64::from(hw), f64::from(hh)), |w, h| {
+                    ctx.request_resize(w, h)
+                });
+            }
         }
         if crate::single::active().is_some()
             && self.kept.app.single
@@ -2031,8 +2068,11 @@ impl morf::host::View for KontraView {
                 p.shared.wake_editor();
             }
             if let Action::Scale(scale) = action {
+                let pct = percent(scale);
+                self.bounds.set_user_scale_override(Some(pct as f32 / 100.));
+                let (hw, hh) = ui.viewport().host_logical;
                 let ctx = &self.ctx;
-                rescale(&self.zoom, percent(scale), self.window.get(), |w, h| {
+                rescale(&self.zoom, pct, (f64::from(hw), f64::from(hh)), |w, h| {
                     ctx.request_resize(w, h)
                 });
                 continue;
@@ -2316,22 +2356,16 @@ impl morf::host::View for KontraView {
 
     // A resized window reflows: the browser and rack share the room, and
     // text and controls keep the interface scale.
-    fn zoom(&self, window: morf::Size) -> f64 {
-        self.window.set((f64::from(window.w), f64::from(window.h)));
-        f64::from(self.zoom.load(Ordering::Acquire)) / 100.
+    fn host_bounds(&self) -> Option<morf::HostBounds> {
+        Some(host_bounds())
+    }
+
+    fn user_scale_override(&self) -> Option<f32> {
+        Some(percent(self.zoom.load(Ordering::Acquire)) as f32 / 100.)
     }
 
     fn request_resize(&mut self, width: u32, height: u32) -> bool {
         self.ctx.request_resize(width, height)
-    }
-
-    fn min_size(&self) -> morf::Size {
-        let (w, h) = if crate::single::active().is_some() {
-            SINGLE_MIN
-        } else {
-            MIN
-        };
-        morf::Size::new(w as f32, h as f32)
     }
 }
 
@@ -2401,8 +2435,18 @@ fn face_needs_hover(tree: &kontra_ui_model::Interface) -> bool {
 pub(crate) struct KontraEditor<E: Editor = moose_morf::PluginEditor> {
     inner: E,
     params: Arc<KontraParams>,
+    bounds: Option<moose_morf::EditorBoundsHandle>,
     poll: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
     min: (u32, u32),
+}
+
+impl<E: Editor> KontraEditor<E> {
+    fn ensure_poll(&mut self, opened: bool) -> bool {
+        if opened && self.poll.is_none() {
+            self.poll = idle_poll(Arc::clone(&self.params));
+        }
+        opened
+    }
 }
 
 impl<E: Editor> Editor for KontraEditor<E> {
@@ -2419,7 +2463,12 @@ impl<E: Editor> Editor for KontraEditor<E> {
         self.inner.can_maximize()
     }
     fn min_size(&self) -> (u32, u32) {
-        self.min
+        let (iw, ih) = self.inner.min_size();
+        let (bw, bh) = self
+            .bounds
+            .as_ref()
+            .map_or(self.min, moose_morf::EditorBoundsHandle::effective_min_size);
+        (iw.max(bw).max(self.min.0), ih.max(bh).max(self.min.1))
     }
     fn max_size(&self) -> (u32, u32) {
         self.inner.max_size()
@@ -2458,10 +2507,7 @@ impl<E: Editor> Editor for KontraEditor<E> {
         closed: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
         let opened = self.inner.open_floating_x11(context, title, closed);
-        if opened && self.poll.is_none() {
-            self.poll = idle_poll(Arc::clone(&self.params));
-        }
-        opened
+        self.ensure_poll(opened)
     }
     fn supports_floating_wayland(&self) -> bool {
         self.inner.supports_floating_wayland()
@@ -2473,10 +2519,7 @@ impl<E: Editor> Editor for KontraEditor<E> {
         closed: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
         let opened = self.inner.open_floating_wayland(context, title, closed);
-        if opened && self.poll.is_none() {
-            self.poll = idle_poll(Arc::clone(&self.params));
-        }
-        opened
+        self.ensure_poll(opened)
     }
     fn set_floating_title(&mut self, title: &str) {
         self.inner.set_floating_title(title);
@@ -2513,6 +2556,10 @@ impl<E: Editor> Editor for KontraEditor<E> {
         self.inner.idle();
     }
     fn state_changed(&mut self) {
+        if let Some(bounds) = &self.bounds {
+            let pct = saved_scale_percent(&self.params);
+            bounds.set_user_scale_override(Some(pct as f32 / 100.));
+        }
         self.inner.state_changed();
     }
     fn param_at(&self, x: i32, y: i32) -> Option<u32> {
@@ -2526,7 +2573,7 @@ impl<E: Editor> Editor for KontraEditor<E> {
         // Add folder's picker is owned by the host's window.
         match parent {
             RawWindowHandle::X11(xid) => self.params.shared.folder.set_x11_parent(Some(xid as u32)),
-            RawWindowHandle::Win32(hwnd) => {
+            RawWindowHandle::Win32(hwnd) if !hwnd.is_null() => {
                 self.params
                     .shared
                     .folder
@@ -2535,9 +2582,7 @@ impl<E: Editor> Editor for KontraEditor<E> {
             _ => {}
         }
         self.inner.open(parent, context);
-        if self.inner.is_open() {
-            self.poll = idle_poll(Arc::clone(&self.params));
-        }
+        self.ensure_poll(self.inner.is_open());
     }
 
     fn close(&mut self) {
@@ -2567,11 +2612,7 @@ impl<E: Editor> Drop for KontraEditor<E> {
 pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
     // The interface scale: text and controls at this percent of their size,
     // laid out into whatever window the host gives (not zoomed to fit it).
-    let pct = {
-        let saved = SavedView::read(&params.look.read().unwrap_or_else(PoisonError::into_inner));
-        percent(crate::look::scale_of(saved.scale))
-    };
-    let initial_size = (SIZE.0 * pct / 100, SIZE.1 * pct / 100);
+    let pct = saved_scale_percent(&params);
     let zoom = Arc::new(AtomicU32::new(pct));
     let view_params = Arc::clone(&params);
     let wake_params = Arc::clone(&params);
@@ -2580,15 +2621,21 @@ pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
     } else {
         MIN
     };
-    let inner = moose_morf::PluginEditor::new("KONTRA", initial_size, min, move |ctx| {
+    let bounds_handle = moose_morf::EditorBoundsHandle::with_min_size(min);
+    bounds_handle.set_user_scale_override(Some(pct as f32 / 100.));
+    let view_bounds = bounds_handle.clone();
+    let mut inner = moose_morf::PluginEditor::from_bounds("KONTRA", host_bounds(), move |ctx| {
         KontraView::new(&view_params, ctx, Arc::clone(&zoom))
+            .with_bounds_handle(view_bounds.clone())
     })
-    // Interactive edits, script responses and decoded pictures wake the
-    // window at once through this handle.
+    .with_bounds_handle(bounds_handle.clone())
     .on_wake(move |w| wake_params.shared.set_waker(w));
+    let initial_size = (SIZE.0 * pct / 100, SIZE.1 * pct / 100);
+    let _ = inner.set_size(initial_size.0, initial_size.1);
     Box::new(KontraEditor {
         inner,
         params,
+        bounds: Some(bounds_handle),
         poll: None,
         min,
     })
@@ -2851,6 +2898,36 @@ mod tests {
             true
         });
         assert!(!again, "the same scale asks for no resize");
+
+        // Regression (Defect 4): scaling from an already-scaled 150% window (1770x1170)
+        // down to 125% must scale by 125/150 -> (1475, 975), NOT double-scale to (2213, 1463).
+        let zoom_150 = AtomicU32::new(150);
+        let mut from_150 = None;
+        rescale(&zoom_150, 125, (1770., 1170.), |w, h| {
+            from_150 = Some((w, h));
+            true
+        });
+        assert_eq!(
+            (zoom_150.load(Ordering::Acquire), from_150),
+            (125, Some((1475, 975)))
+        );
+
+        // Custom user reflow expansion (1400x900 unscaled -> 2100x1350 at 150%) is preserved
+        // across 150% -> 125% (1750x1125) -> 100% (1400x900).
+        let custom = AtomicU32::new(150);
+        let mut step_125 = None;
+        rescale(&custom, 125, (2100., 1350.), |w, h| {
+            step_125 = Some((w, h));
+            true
+        });
+        assert_eq!(step_125, Some((1750, 1125)));
+        let mut step_100 = None;
+        rescale(&custom, 100, (1750., 1125.), |w, h| {
+            step_100 = Some((w, h));
+            true
+        });
+        assert_eq!(step_100, Some((1400, 900)));
+
         assert_eq!((percent(0), percent(67), percent(7)), (100, 67, 100));
     }
 
@@ -3699,7 +3776,15 @@ mod tests {
             store,
         );
         let zoom = Arc::new(AtomicU32::new(100));
-        let mut view = KontraView::new(&params, ctx, zoom);
+        let mut view = KontraView::new(&params, ctx, Arc::clone(&zoom));
+        assert_eq!(
+            view.host_bounds(),
+            Some(morf::HostBounds::new(SIZE, MIN).with_policy(morf::ResizePolicy::Reflow))
+        );
+        assert_eq!(view.user_scale_override(), Some(1.0));
+        zoom.store(150, Ordering::Release);
+        assert_eq!(view.user_scale_override(), Some(1.5));
+        zoom.store(100, Ordering::Release);
         let ui = kontra_ui::ui();
         assert!(
             !view.still(&ui),
@@ -3901,9 +3986,11 @@ mod tests {
             )
         };
 
+        let bounds = moose_morf::EditorBoundsHandle::with_min_size(MIN);
         let mut editor = KontraEditor {
             inner: SpyEditor::default(),
             params: Arc::clone(&params),
+            bounds: Some(bounds.clone()),
             poll: None,
             min: MIN,
         };
@@ -3914,6 +4001,15 @@ mod tests {
             assert!(dyn_ed.can_resize());
             assert!(dyn_ed.can_maximize());
             assert_eq!(dyn_ed.min_size(), MIN);
+            bounds.set_user_scale_override(Some(1.5));
+            assert_eq!(dyn_ed.min_size(), (1410, 900));
+            bounds.set_user_scale_override(Some(2.0));
+            assert_eq!(dyn_ed.min_size(), (1880, 1200));
+            bounds.set_user_scale_override(Some(1.0));
+            assert_eq!(dyn_ed.min_size(), MIN);
+            dyn_ed.open(RawWindowHandle::Win32(std::ptr::null_mut()), test_ctx());
+            assert!(dyn_ed.is_open());
+            dyn_ed.close();
             assert_eq!(dyn_ed.max_size(), (2400, 1600));
             assert_eq!(dyn_ed.size_increment(), Some((8, 8)));
             assert_eq!(dyn_ed.aspect_ratio(), Some((16, 10)));

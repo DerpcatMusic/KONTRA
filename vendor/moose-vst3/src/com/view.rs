@@ -568,7 +568,11 @@ impl IPlugViewContentScaleSupportTrait for View {
                 if self.is_wayland_attached() {
                     return kResultFalse;
                 }
-                self.host.backend().gui_set_content_scale(f64::from(factor));
+                let factor = f64::from(factor);
+                if !factor.is_finite() || factor <= 0.0 {
+                    return kInvalidArgument;
+                }
+                self.host.backend().gui_set_content_scale(factor);
                 kResultOk
             },
         )

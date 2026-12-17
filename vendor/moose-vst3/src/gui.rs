@@ -23,7 +23,6 @@ use moose_core::wrapper::{custom_state_view, run_extern_callback_with};
 use moose_params::Params;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 // ---------------------------------------------------------------------------
 // HostContext (100% safe Rust — zero raw instance pointers)
@@ -158,7 +157,7 @@ impl<P: PluginExport> HostContext for Vst3Host<P> {
 
     fn window_rescaled(&self, scale: f64) {
         if scale.is_finite() && scale > 0.0 {
-            self.scale.order.set_window(scale);
+            self.scale.set_window(scale);
         }
     }
 
@@ -230,18 +229,16 @@ impl<P: PluginExport> Vst3Instance<P> {
                     self.scale.set_applied_host_scale(scale);
                 }
                 if let Some(ref editor) = gui.editor {
-                    self.can_resize
-                        .store(editor.can_resize(), Ordering::Release);
+                    self.scale.set_can_resize(editor.can_resize());
                     let (pw, ph) = editor_phys_size(self, editor.as_ref());
                     self.store_phys_size(pw, ph);
                 }
             }
             if let Some(ref editor) = gui.editor {
-                self.can_resize
-                    .store(editor.can_resize(), Ordering::Release);
+                self.scale.set_can_resize(editor.can_resize());
                 true
             } else {
-                self.can_resize.store(false, Ordering::Release);
+                self.scale.set_can_resize(false);
                 false
             }
         })
@@ -250,24 +247,14 @@ impl<P: PluginExport> Vst3Instance<P> {
     pub(crate) fn gui_get_size_impl(&self) -> (u32, u32) {
         run_extern_callback_with::<P, (u32, u32)>("vst3", "gui_get_size", (0, 0), || {
             let Some(mut gui) = self.gui.try_enter() else {
-                let mut packed = self.pending_resize.load(Ordering::Relaxed);
-                if packed == 0 {
-                    packed = self.last_phys_size.load(Ordering::Relaxed);
-                }
-                if packed != 0 {
-                    #[allow(clippy::cast_possible_truncation)]
-                    return ((packed >> 32) as u32, packed as u32);
-                }
-                return (0, 0);
+                return self.scale.busy_phys_size().unwrap_or((0, 0));
             };
-            let packed = self.pending_resize.swap(0, Ordering::Relaxed);
+            let pending = self.scale.take_pending_resize();
             let mut deferred_resize = None;
             if let Some(editor) = gui.editor.as_mut() {
                 deferred_resize = sync_pending_host_scale(self, editor.as_mut());
                 self.note_window_scale(editor.as_ref());
-                if packed != 0 {
-                    #[allow(clippy::cast_possible_truncation)]
-                    let (pw, ph) = ((packed >> 32) as u32, packed as u32);
+                if let Some((pw, ph)) = pending {
                     apply_physical_resize(editor.as_mut(), pw, ph, self.scale.view_rect_scale());
                 }
             }
@@ -290,18 +277,11 @@ impl<P: PluginExport> Vst3Instance<P> {
         run_extern_callback_with::<P, Option<u32>>("vst3", "gui_param_at", None, || {
             let gui = self.gui.try_enter()?;
             let editor = gui.editor.as_deref()?;
-            #[cfg(target_os = "macos")]
-            let (lx, ly) = (x, y);
             #[cfg(not(target_os = "macos"))]
-            let (lx, ly) = {
-                self.note_window_scale(editor);
-                let scale = self.host_scale();
-                #[allow(clippy::cast_possible_truncation)]
-                (
-                    (f64::from(x) / scale).round() as i32,
-                    (f64::from(y) / scale).round() as i32,
-                )
-            };
+            self.note_window_scale(editor);
+            let (lx, ly) = self
+                .scale
+                .view_point_to_logical(x, y, cfg!(target_os = "macos"));
             editor.param_at(lx, ly)
         })
     }
@@ -311,14 +291,17 @@ impl<P: PluginExport> Vst3Instance<P> {
             if cfg!(target_os = "macos") || !scale.is_finite() || scale <= 0.0 {
                 return;
             }
-            let scale = scale.clamp(0.25, 8.0);
+            let scale = scale.clamp(
+                moose_core::editor::MIN_EDITOR_SCALE,
+                moose_core::editor::MAX_EDITOR_SCALE,
+            );
             self.set_host_scale(scale);
             self.apply_pending_content_scale();
         });
     }
 
     pub(crate) fn apply_pending_content_scale(&self) {
-        if self.reported_host_scale() == self.scale.applied_host_scale() {
+        if !self.scale.has_pending_host_scale() && self.scale.peek_pending_resize().is_none() {
             return;
         }
         let Some(mut gui) = self.gui.try_enter() else {
@@ -329,8 +312,16 @@ impl<P: PluginExport> Vst3Instance<P> {
             return;
         };
         let resize = sync_pending_host_scale(self, editor.as_mut());
+        self.note_window_scale(editor.as_ref());
+        let mut drained_resize = false;
+        if let Some((pw, ph)) = self.scale.take_pending_resize() {
+            apply_physical_resize(editor.as_mut(), pw, ph, self.scale.view_rect_scale());
+            let (nw, nh) = editor_phys_size(self, editor.as_ref());
+            self.store_phys_size(nw, nh);
+            drained_resize = true;
+        }
         drop(gui);
-        if let Some((pw, ph)) = resize {
+        if !drained_resize && let Some((pw, ph)) = resize {
             let _ = com::request_resize(self.com_host(), pw, ph);
         }
     }
@@ -339,10 +330,10 @@ impl<P: PluginExport> Vst3Instance<P> {
         run_extern_callback_with::<P, bool>("vst3", "gui_can_resize", false, || {
             if let Some(gui) = self.gui.try_enter() {
                 let can = gui.editor.as_ref().is_some_and(|e| e.can_resize());
-                self.can_resize.store(can, Ordering::Release);
+                self.scale.set_can_resize(can);
                 can
             } else {
-                self.can_resize.load(Ordering::Acquire)
+                self.scale.can_resize()
             }
         })
     }
@@ -384,23 +375,20 @@ impl<P: PluginExport> Vst3Instance<P> {
             if w == 0 || h == 0 {
                 return;
             }
-            match self.gui.try_enter() {
-                Some(mut gui) => {
-                    self.pending_resize.store(0, Ordering::Relaxed);
-                    if let Some(editor) = gui.editor.as_mut() {
-                        // The host's explicit size supersedes any resize the
-                        // pending scale would request, so none is sent.
-                        let _ = sync_pending_host_scale(self, editor.as_mut());
-                        self.note_window_scale(editor.as_ref());
-                        apply_physical_resize(editor.as_mut(), w, h, self.scale.view_rect_scale());
-                        let (pw, ph) = editor_phys_size(self, editor.as_ref());
-                        self.store_phys_size(pw, ph);
-                    }
+            if let Some(mut gui) = self.gui.try_enter() {
+                self.scale.clear_pending_resize();
+                if let Some(editor) = gui.editor.as_mut() {
+                    // The host's explicit size supersedes any resize the
+                    // pending scale would request, so none is sent.
+                    let _ = sync_pending_host_scale(self, editor.as_mut());
+                    self.note_window_scale(editor.as_ref());
+                    apply_physical_resize(editor.as_mut(), w, h, self.scale.view_rect_scale());
+                    let (pw, ph) = editor_phys_size(self, editor.as_ref());
+                    self.store_phys_size(pw, ph);
                 }
-                None => {
-                    self.pending_resize
-                        .store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
-                }
+            } else {
+                self.scale.stash_pending_resize(w, h);
+                self.host_queue.signal(HostSignal::EDITOR_WAKE);
             }
         });
     }
@@ -468,35 +456,50 @@ impl<P: PluginExport> Vst3Instance<P> {
     pub(crate) fn gui_open_with(&self, handle: RawWindowHandle) -> bool {
         run_extern_callback_with::<P, bool>("vst3", "gui_open", false, || {
             let mut gui = self.gui.enter();
-            if let Some(ref mut editor) = gui.editor {
-                if let Some(scale) = self.reported_host_scale() {
-                    editor.set_scale_factor(scale);
-                    self.scale.set_applied_host_scale(scale);
-                }
-                let (pw, ph) = editor_phys_size(self, editor.as_ref());
-                self.store_phys_size(pw, ph);
-                let context = editor_context(self);
-                let diag = self.diagnostics.handle();
-                self.diagnostics
-                    .milestone(moose_core::diagnostics::Milestone::EditorOpenEnter, "vst3");
-                moose_core::diagnostics::with_active_session(&diag, || {
-                    editor.open(handle, context);
-                });
-                self.can_resize
-                    .store(editor.can_resize(), Ordering::Release);
-                if let Some(scale) = self.reported_host_scale()
-                    && self.scale.applied_host_scale() == Some(scale)
-                {
-                    editor.set_scale_factor(scale);
-                    self.scale.set_applied_host_scale(scale);
-                }
-                self.note_window_scale(editor.as_ref());
-                let (pw, ph) = editor_phys_size(self, editor.as_ref());
-                self.store_phys_size(pw, ph);
-                editor.is_open()
-            } else {
-                false
+            let Some(ref mut editor) = gui.editor else {
+                return false;
+            };
+            if let Some(scale) = self.reported_host_scale() {
+                editor.set_scale_factor(scale);
+                self.scale.set_applied_host_scale(scale);
             }
+            let (pw, ph) = editor_phys_size(self, editor.as_ref());
+            self.store_phys_size(pw, ph);
+            let context = editor_context(self);
+            let diag = self.diagnostics.handle();
+            self.diagnostics
+                .milestone(moose_core::diagnostics::Milestone::EditorOpenEnter, "vst3");
+            moose_core::diagnostics::with_active_session(&diag, || {
+                editor.open(handle, context);
+            });
+            self.scale.set_can_resize(editor.can_resize());
+            if let Some(scale) = self.reported_host_scale() {
+                editor.set_scale_factor(scale);
+                self.scale.set_applied_host_scale(scale);
+            }
+            let first_window_dpi = self.scale.note_window_first_dpi(editor.as_ref());
+            let mut drained_pending_resize = false;
+            if let Some((pw, ph)) = self.scale.take_pending_resize() {
+                apply_physical_resize(editor.as_mut(), pw, ph, self.scale.view_rect_scale());
+                drained_pending_resize = true;
+            }
+            let (pw, ph) = editor_phys_size(self, editor.as_ref());
+            self.store_phys_size(pw, ph);
+            let is_open = editor.is_open();
+            drop(gui);
+            // If `note_window` just transitioned `window` from `None` to
+            // `Some(dpi)` (`dpi != 1.0`) while the host sent no content scale,
+            // ask the host to resize its VST3 frame to physical pixels.
+            if is_open
+                && !drained_pending_resize
+                && !cfg!(target_os = "macos")
+                && first_window_dpi.is_some()
+                && pw > 0
+                && ph > 0
+            {
+                let _ = com::request_resize(self.com_host(), pw, ph);
+            }
+            is_open
         })
     }
 
@@ -582,25 +585,11 @@ impl<P: PluginExport> Vst3Instance<P> {
 }
 
 pub(crate) fn phys_to_logical(pw: u32, ph: u32, host_scale: f64) -> (u32, u32) {
-    if host_scale <= 0.0 || (host_scale - 1.0).abs() < f64::EPSILON {
-        return (pw, ph);
-    }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let lw = (f64::from(pw) / host_scale).round() as u32;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let lh = (f64::from(ph) / host_scale).round() as u32;
-    (lw.max(1), lh.max(1))
+    moose_core::editor::phys_to_logical(pw, ph, host_scale)
 }
 
 pub(crate) fn logical_to_phys(lw: u32, lh: u32, host_scale: f64) -> (u32, u32) {
-    if host_scale <= 0.0 || (host_scale - 1.0).abs() < f64::EPSILON {
-        return (lw, lh);
-    }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let pw = (f64::from(lw) * host_scale).round() as u32;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let ph = (f64::from(lh) * host_scale).round() as u32;
-    (pw.max(1), ph.max(1))
+    moose_core::editor::logical_to_phys(lw, lh, host_scale)
 }
 
 pub(crate) fn apply_physical_resize(editor: &mut dyn Editor, w: u32, h: u32, host_scale: f64) {
@@ -738,13 +727,51 @@ mod tests {
 
         let held = inst.gui.enter();
         inst.gui_set_size_impl(900, 700);
-        assert_ne!(inst.pending_resize.load(Ordering::Relaxed), 0);
+        assert_eq!(inst.scale.peek_pending_resize(), Some((900, 700)));
         drop(held);
 
         inst.gui_set_size_impl(640, 480);
-        assert_eq!(inst.pending_resize.load(Ordering::Relaxed), 0);
+        assert_eq!(inst.scale.peek_pending_resize(), None);
 
         assert_eq!(inst.gui_get_size_impl(), (640, 480));
+    }
+
+    #[test]
+    fn editor_wake_drains_stashed_pending_resize() {
+        let inst =
+            Vst3Instance::<TestPlugin>::create(crate::lifecycle::vst3_test_host()).expect("create");
+        inst.gui.enter().editor = Some(Box::new(RecordingEditor {
+            size: (400, 300),
+            open: true,
+            scales: Arc::default(),
+        }));
+
+        let held = inst.gui.enter();
+        inst.gui_set_size_impl(720, 540);
+        assert_eq!(inst.scale.peek_pending_resize(), Some((720, 540)));
+        drop(held);
+
+        inst.drain_host_queue_impl();
+        assert_eq!(inst.scale.peek_pending_resize(), None);
+        assert_eq!(inst.scale.last_phys_size(), Some((720, 540)));
+        assert_eq!(inst.gui.enter().editor.as_ref().unwrap().size(), (720, 540));
+    }
+
+    #[test]
+    fn gui_open_with_drains_stashed_pending_resize() {
+        let inst =
+            Vst3Instance::<TestPlugin>::create(crate::lifecycle::vst3_test_host()).expect("create");
+        inst.gui.enter().editor = Some(Box::new(RecordingEditor {
+            size: (400, 300),
+            open: false,
+            scales: Arc::default(),
+        }));
+        inst.scale.stash_pending_resize(880, 660);
+
+        assert!(inst.gui_open_with(RawWindowHandle::X11(1)));
+        assert_eq!(inst.scale.peek_pending_resize(), None);
+        assert_eq!(inst.scale.last_phys_size(), Some((880, 660)));
+        assert_eq!(inst.gui.enter().editor.as_ref().unwrap().size(), (880, 660));
     }
 
     #[test]

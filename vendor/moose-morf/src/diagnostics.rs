@@ -29,7 +29,9 @@ pub fn gpu_forced_cpu() -> bool {
 
 pub(crate) fn parse_truthy_env(value: Option<&std::ffi::OsStr>) -> bool {
     let Some(raw) = value else { return false };
-    let Some(s) = raw.to_str() else { return !raw.is_empty() };
+    let Some(s) = raw.to_str() else {
+        return !raw.is_empty();
+    };
     let trimmed = s.trim();
     !trimmed.is_empty()
         && !trimmed.eq_ignore_ascii_case("0")
@@ -67,7 +69,10 @@ fn default_log_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
         if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            return PathBuf::from(home).join("Library").join("Logs").join(APP_DIR_NAME);
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Logs")
+                .join(APP_DIR_NAME);
         }
         std::env::temp_dir().join(APP_DIR_NAME).join("logs")
     }
@@ -80,7 +85,11 @@ fn default_log_dir() -> PathBuf {
             return PathBuf::from(cache).join(APP_DIR_NAME).join("logs");
         }
         if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            return PathBuf::from(home).join(".local").join("state").join(APP_DIR_NAME).join("logs");
+            return PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join(APP_DIR_NAME)
+                .join("logs");
         }
         std::env::temp_dir().join(APP_DIR_NAME).join("logs")
     }
@@ -97,7 +106,11 @@ fn default_sentinel_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
         if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            return PathBuf::from(home).join("Library").join("Caches").join(APP_DIR_NAME).join("sentinel");
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join(APP_DIR_NAME)
+                .join("sentinel");
         }
         std::env::temp_dir().join(APP_DIR_NAME).join("sentinel")
     }
@@ -110,7 +123,11 @@ fn default_sentinel_dir() -> PathBuf {
             return PathBuf::from(cache).join(APP_DIR_NAME).join("sentinel");
         }
         if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            return PathBuf::from(home).join(".local").join("state").join(APP_DIR_NAME).join("sentinel");
+            return PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join(APP_DIR_NAME)
+                .join("sentinel");
         }
         std::env::temp_dir().join(APP_DIR_NAME).join("sentinel")
     }
@@ -130,7 +147,9 @@ pub(crate) fn append_event_in(
     max_bytes: u64,
     max_rotated: usize,
 ) -> std::io::Result<()> {
-    let _guard = LOG_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = LOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     fs::create_dir_all(dir)?;
     let path = dir.join(LOG_FILE_NAME);
     if max_bytes > 0
@@ -139,7 +158,9 @@ pub(crate) fn append_event_in(
     {
         rotate_files(&path, max_rotated);
     }
-    let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
     let pid = std::process::id();
     let mut line = String::with_capacity(96 + event.len() + detail.len());
     line.push_str("{\"ts_ms\":");
@@ -221,15 +242,31 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("morf_diag_rot_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         for i in 0..8 {
-            append_event_in(&dir, "warn", "gpu.fallback", &format!("line \"#{i}\"\nnext"), 120, 2)
-                .expect("append diagnostics event");
+            append_event_in(
+                &dir,
+                "warn",
+                "gpu.fallback",
+                &format!("line \"#{i}\"\nnext"),
+                120,
+                2,
+            )
+            .expect("append diagnostics event");
         }
         let active = fs::read_to_string(dir.join(LOG_FILE_NAME)).expect("read active log");
         assert!(active.contains("\"event\":\"gpu.fallback\""));
         assert!(active.contains("\\\"#7\\\"\\nnext"));
-        assert!(dir.join(format!("{LOG_FILE_NAME}.1")).exists(), "first rotated backup must exist");
-        assert!(dir.join(format!("{LOG_FILE_NAME}.2")).exists(), "second rotated backup must exist");
-        assert!(!dir.join(format!("{LOG_FILE_NAME}.3")).exists(), "rotation must stay bounded to max_rotated");
+        assert!(
+            dir.join(format!("{LOG_FILE_NAME}.1")).exists(),
+            "first rotated backup must exist"
+        );
+        assert!(
+            dir.join(format!("{LOG_FILE_NAME}.2")).exists(),
+            "second rotated backup must exist"
+        );
+        assert!(
+            !dir.join(format!("{LOG_FILE_NAME}.3")).exists(),
+            "rotation must stay bounded to max_rotated"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

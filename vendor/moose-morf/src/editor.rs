@@ -683,6 +683,15 @@ impl std::fmt::Debug for XkbForward {
     }
 }
 
+/// Callback invoked when an unsolicited OS [`NativeEvent::ScaleChanged`] (`host_scale_override.is_none()`)
+/// updates the window's scale while keeping logical `(width, height)`.
+struct HostScaleChanged(Box<dyn FnMut(f64, (u32, u32))>);
+impl std::fmt::Debug for HostScaleChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HostScaleChanged")
+    }
+}
+
 #[derive(Debug)]
 pub struct MorfEditor<V: View> {
     /// Boxed: `Ui` is ~11 KB, and editors move through `Result`s and thread closures by value.
@@ -727,6 +736,8 @@ pub struct MorfEditor<V: View> {
     key_claims: morf_os::KeyClaims,
     /// Hands a Wayland key the editor passed to the host's XKB key forwarding: `[keycode, keysym, mods]`, pressed.
     xkb_forward: Option<XkbForward>,
+    /// Notifies an embedding DAW host when unsolicited OS DPI changes (`host_scale_override.is_none()`).
+    host_scale_changed: Option<HostScaleChanged>,
     last_animating: bool,
     close_requested: bool,
     width: u32,
@@ -736,6 +747,7 @@ pub struct MorfEditor<V: View> {
     declared_min: (u32, u32),
     max_size: Option<(u32, u32)>,
     scale: f64,
+    host_scale_override: Option<f64>,
     backdrop: Backdrop,
     pending_intent: Rc<RefCell<Option<UserIntent>>>,
     /// Inbound OS file-drop session state (enter payload and last hover position).
@@ -1308,6 +1320,33 @@ impl<V: View> MorfEditor<V> {
         compute: GpuComputeHandle,
         build_view: impl FnOnce(&GpuComputeHandle) -> V,
     ) -> Result<Self, WindowError> {
+        let host_override = window.host_scale_override();
+        Self::from_window_with_compute_and_host_scale(
+            window,
+            width,
+            height,
+            scale,
+            host_override,
+            backdrop,
+            compute,
+            build_view,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor forwarding optional host_scale_override alongside compute handle"
+    )]
+    pub(crate) fn from_window_with_compute_and_host_scale(
+        window: NativeWindow,
+        width: u32,
+        height: u32,
+        scale: f64,
+        host_scale_override: Option<f64>,
+        backdrop: Backdrop,
+        compute: GpuComputeHandle,
+        build_view: impl FnOnce(&GpuComputeHandle) -> V,
+    ) -> Result<Self, WindowError> {
         let force_cpu = diagnostics::gpu_forced_cpu();
         if window.raw_surface_handle().is_some() {
             let mut sentinel =
@@ -1317,6 +1356,7 @@ impl<V: View> MorfEditor<V> {
                 width,
                 height,
                 scale,
+                host_scale_override,
                 backdrop,
                 compute,
                 force_cpu,
@@ -1331,6 +1371,7 @@ impl<V: View> MorfEditor<V> {
                 width,
                 height,
                 scale,
+                host_scale_override,
                 backdrop,
                 compute,
                 force_cpu,
@@ -1350,6 +1391,7 @@ impl<V: View> MorfEditor<V> {
         width: u32,
         height: u32,
         scale: f64,
+        host_scale_override: Option<f64>,
         backdrop: Backdrop,
         compute: GpuComputeHandle,
         force_cpu: bool,
@@ -1360,37 +1402,45 @@ impl<V: View> MorfEditor<V> {
         if width == 0 || height == 0 {
             return Err(WindowError::InvalidDimensions);
         }
-        let explicit_scale = scale.is_finite() && scale > 0.0 && (scale - 1.0).abs() > f64::EPSILON;
-        let req_scale = clamp_scale(scale, 1.0);
+        let host_override = host_scale_override
+            .or_else(|| window.host_scale_override())
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(|s| s.clamp(0.25, 8.0));
+        let req_scale = host_override.unwrap_or_else(|| clamp_scale(scale, 1.0));
         let (req_phys_w, req_phys_h) = (
             physical_dim(width, req_scale),
             physical_dim(height, req_scale),
         );
         let (aw, ah) = window.size();
-        let (phys_width, phys_height) = if aw > 0 && ah > 0 {
+        let (mut phys_width, mut phys_height) = if aw > 0 && ah > 0 {
             (aw, ah)
         } else {
             (req_phys_w, req_phys_h)
         };
         let win_scale = clamp_scale(window.scale_factor(), req_scale);
-        let (win_phys_w, win_phys_h) = (
-            physical_dim(width, win_scale),
-            physical_dim(height, win_scale),
-        );
-        let dist_req = phys_width.abs_diff(req_phys_w) + phys_height.abs_diff(req_phys_h);
-        let dist_win = phys_width.abs_diff(win_phys_w) + phys_height.abs_diff(win_phys_h);
-        let adopt_window_scale =
-            !explicit_scale && (win_scale - req_scale).abs() > f64::EPSILON && dist_win < dist_req;
-        let scale = if adopt_window_scale {
+        let explicit_scale = host_override.is_some()
+            || (scale.is_finite() && scale > 0.0 && (scale - 1.0).abs() > f64::EPSILON);
+        let adopt_window_scale = !explicit_scale && (win_scale - 1.0).abs() > f64::EPSILON;
+        let scale = if let Some(h) = host_override {
+            h
+        } else if adopt_window_scale {
             win_scale
         } else {
             req_scale
         };
-        window.set_scale(scale);
-        let (width, height) = if phys_width == req_phys_w
-            && phys_height == req_phys_h
-            && (scale - req_scale).abs() <= f64::EPSILON
+        if let Some(h) = host_override {
+            window.set_host_scale_override(Some(h));
+        } else {
+            window.set_scale(scale);
+        }
+        let (width, height) = if (phys_width, phys_height) == (req_phys_w, req_phys_h)
+            && window.dock_edge().is_none()
         {
+            if (scale - req_scale).abs() > f64::EPSILON {
+                let (new_pw, new_ph) = (physical_dim(width, scale), physical_dim(height, scale));
+                window.resize(new_pw, new_ph);
+                (phys_width, phys_height) = (new_pw, new_ph);
+            }
             (width, height)
         } else {
             (
@@ -1527,12 +1577,19 @@ impl<V: View> MorfEditor<V> {
             gpu_encoder.images().reset_count(),
         );
         let view = build_view(&compute);
-        let driver = Box::new(Driver::new(
+        let mut driver = Box::new(Driver::new(
             view,
             Ui::new(Look::StudioDark),
             Size::new(width as f32, height as f32),
             scale,
         ));
+        let initial_os_dpi = if host_override.is_some() {
+            win_scale
+        } else {
+            scale
+        };
+        driver.set_os_dpi(initial_os_dpi);
+        driver.set_host_scale_override(host_override);
         let mut renderer = SoftwareRenderer::new(phys_width, phys_height);
         renderer.set_scale(driver.ui_scale() as f32);
         if backdrop >= Backdrop::Translucent {
@@ -1569,6 +1626,7 @@ impl<V: View> MorfEditor<V> {
             self_releasing_focus: false,
             key_claims: morf_os::KeyClaims::default(),
             xkb_forward: None,
+            host_scale_changed: None,
             last_animating: false,
             close_requested: false,
             width,
@@ -1578,6 +1636,7 @@ impl<V: View> MorfEditor<V> {
             declared_min: (1, 1),
             max_size: None,
             scale,
+            host_scale_override: host_override,
             backdrop,
             pending_intent: Rc::new(RefCell::new(None)),
             dnd: DragCoordinator::new(),
@@ -1709,6 +1768,16 @@ impl<V: View> MorfEditor<V> {
         self.xkb_forward = Some(XkbForward(Box::new(forward)));
     }
 
+    /// Registers a host notification callback invoked whenever an unsolicited OS
+    /// [`NativeEvent::ScaleChanged`] (`host_scale_override.is_none()`) updates the window's scale
+    /// while preserving logical `(width, height)`.
+    pub fn on_unsolicited_scale_changed(
+        &mut self,
+        callback: impl FnMut(f64, (u32, u32)) + 'static,
+    ) {
+        self.host_scale_changed = Some(HostScaleChanged(Box::new(callback)));
+    }
+
     /// Publishes the keys the editor keeps, so the window gives every other key to the host as it arrives.
     fn sync_key_claims(&mut self) {
         let claims = self.driver.key_claims();
@@ -1760,11 +1829,18 @@ impl<V: View> MorfEditor<V> {
             NativeEvent::Resize(_, _) => {}
             NativeEvent::ScaleChanged(s) if s.is_finite() && s > 0.0 => {
                 let ns = s.clamp(0.25, 8.0);
-                self.window.set_scale(ns);
-                self.sync_window_min_size(ns);
-                let (pw, ph) = (physical_dim(self.width, ns), physical_dim(self.height, ns));
-                self.window.resize(pw, ph);
-                self.apply_resize(self.width, self.height, pw, ph, ns);
+                self.driver.set_os_dpi(ns);
+                if self.host_scale_override.is_none() {
+                    let scale_changed = (ns - self.scale).abs() > f64::EPSILON;
+                    self.window.set_scale(ns);
+                    self.sync_window_min_size(ns);
+                    let (pw, ph) = (physical_dim(self.width, ns), physical_dim(self.height, ns));
+                    self.window.resize(pw, ph);
+                    self.apply_resize(self.width, self.height, pw, ph, ns);
+                    if scale_changed && let Some(on_scale) = self.host_scale_changed.as_mut() {
+                        (on_scale.0)(ns, (self.width, self.height));
+                    }
+                }
             }
             NativeEvent::ScaleChanged(_) => {}
             NativeEvent::PointerMove(x, y, mods) => {
@@ -1967,7 +2043,6 @@ impl<V: View> MorfEditor<V> {
         self.pace.answered(interval);
         let dt = dt + std::mem::take(&mut self.pace.deferred_dt);
         let needs_expose = needs_expose || std::mem::take(&mut self.pace.deferred_expose);
-        let (w, h, scale) = (self.width, self.height, self.scale);
         // With a swapchain the GPU draws and the CPU pass only diffs for damage. After a CPU-presented frame the
         // pixmap stays current with incremental renders, so a scene that keeps falling back never repaints in full.
         let gpu_draws = !self.gpu_force_cpu && self.gpu_target() && self.gpu_state.is_active();
@@ -2004,12 +2079,7 @@ impl<V: View> MorfEditor<V> {
                     }
                     animating |= hot_reload.any_reads_time(driver.ui().scene());
                 }
-                let z = driver.view().zoom(Size::new(w as f32, h as f32));
-                let eff = if z.is_finite() && z > 0.0 {
-                    scale * z
-                } else {
-                    driver.ui_scale()
-                };
+                let eff = driver.ui_scale();
                 let eff_f32 = if eff.is_finite() && eff > 0.0 {
                     eff as f32
                 } else {
@@ -2035,8 +2105,7 @@ impl<V: View> MorfEditor<V> {
                 let (nw, nh) =
                     self.clamp_logical_size((self.width.max(min_w), self.height.max(min_h)));
                 if (nw, nh) != (self.width, self.height) {
-                    (self.width, self.height) = (nw, nh);
-                    self.driver.resize(nw as f32, nh as f32, self.scale);
+                    self.resize(nw, nh, self.scale);
                 }
             }
             self.last_animating = animating;
@@ -2292,18 +2361,26 @@ impl<V: View> MorfEditor<V> {
 
     fn min_size_u32(&self) -> (u32, u32) {
         let m = self.driver.min_size();
-        (
-            if m.w.is_finite() && m.w > 0.0 {
-                m.w.ceil() as u32
+        let (mut mw, mut mh) = self.driver.viewport().min_host_size_for_floor(m);
+        if let Some(b) = self.driver.host_bounds() {
+            let scale_ov = self
+                .driver
+                .viewport()
+                .user_scale_override
+                .filter(|s| s.is_finite() && *s > 0.0);
+            let (bw, bh) = if let Some(s) = scale_ov {
+                let sf = f64::from(s);
+                (
+                    (f64::from(b.min.0.max(1)) * sf).ceil().max(1.0) as u32,
+                    (f64::from(b.min.1.max(1)) * sf).ceil().max(1.0) as u32,
+                )
             } else {
-                1
-            },
-            if m.h.is_finite() && m.h > 0.0 {
-                m.h.ceil() as u32
-            } else {
-                1
-            },
-        )
+                (b.min.0.max(1), b.min.1.max(1))
+            };
+            mw = mw.max(bw);
+            mh = mh.max(bh);
+        }
+        (mw.max(1), mh.max(1))
     }
 
     /// Logical monitor work area `(w, h)` for this editor's current scale, if known.
@@ -2364,13 +2441,8 @@ impl<V: View> MorfEditor<V> {
             return;
         }
         let scale = clamp_scale(scale, self.scale);
-        let (min_w, min_h) = self.bounded_min_size();
-        let (layout_w, layout_h, phys_changed) = (
-            logical_w.max(min_w),
-            logical_h.max(min_h),
-            phys_w != self.phys_width || phys_h != self.phys_height,
-        );
-        self.pace.owed |= (layout_w, layout_h, phys_w, phys_h)
+        let phys_changed = phys_w != self.phys_width || phys_h != self.phys_height;
+        self.pace.owed |= (logical_w, logical_h, phys_w, phys_h)
             != (self.width, self.height, self.phys_width, self.phys_height)
             || scale != self.scale;
         (
@@ -2379,8 +2451,9 @@ impl<V: View> MorfEditor<V> {
             self.phys_width,
             self.phys_height,
             self.scale,
-        ) = (layout_w, layout_h, phys_w, phys_h, scale);
-        self.driver.resize(layout_w as f32, layout_h as f32, scale);
+        ) = (logical_w, logical_h, phys_w, phys_h, scale);
+        self.driver
+            .resize(logical_w as f32, logical_h as f32, scale);
         if phys_changed {
             if self.window.dock_edge().is_some() {
                 self.gpu_force_full = true;
@@ -2517,6 +2590,16 @@ impl<V: View> MorfEditor<V> {
         self.pace.owed
     }
 
+    /// True when the editor wants a VSync-paced frame (active animation, deferred resize, or dirty/input frame).
+    #[inline]
+    #[must_use]
+    pub fn wants_frame(&self) -> bool {
+        self.last_animating
+            || self.pace.owed
+            || self.driver.ui().is_animating()
+            || self.driver.wants_frame()
+    }
+
     /// Runs the editor until `stop` is set or the window asks to close.
     pub fn run(&mut self, stop: &AtomicBool) -> Result<(), WindowError> {
         self.run_with(stop, |_, _, _| false)
@@ -2548,6 +2631,36 @@ impl<V: View> MorfEditor<V> {
     #[must_use]
     pub const fn scale(&self) -> f64 {
         self.scale
+    }
+    /// Read-only reference to the centralized [`morf::ViewportState`].
+    #[must_use]
+    pub fn viewport(&self) -> &morf::ViewportState {
+        self.driver.viewport()
+    }
+    /// Configures the declarative [`morf::ResizePolicy`] on the underlying [`morf::host::Driver`].
+    pub fn set_resize_policy(&mut self, policy: morf::ResizePolicy) {
+        self.driver.set_resize_policy(policy);
+    }
+    /// Sets an explicit Settings UI scale override (`None` = Auto / follow `ResizePolicy`).
+    pub fn set_user_scale_override(&mut self, scale: Option<f32>) {
+        self.driver.set_user_scale_override(scale);
+    }
+    /// Returns the explicit host DPI scale override, if any (`Some(1.0)` is distinct from `None`).
+    #[must_use]
+    pub const fn host_scale_override(&self) -> Option<f64> {
+        self.host_scale_override
+    }
+    /// Sets or clears an explicit host DPI scale override, updating the native window and resizing
+    /// physical buffers atomically without letting OS DPI events clobber it.
+    pub fn set_host_scale_override(&mut self, scale: Option<f64>) {
+        let clamped = scale
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(|s| s.clamp(0.25, 8.0));
+        self.host_scale_override = clamped;
+        self.driver.set_host_scale_override(clamped);
+        self.window.set_host_scale_override(clamped);
+        let eff_dpi = clamped.unwrap_or(self.driver.viewport().os_dpi);
+        self.resize(self.width, self.height, eff_dpi);
     }
     #[must_use]
     pub const fn backdrop(&self) -> Backdrop {
@@ -3811,17 +3924,23 @@ mod tests {
         assert!(min_w >= 200 && min_h >= 120);
         ed.handle_event(NativeEvent::Resize(60, 20))
             .expect("below-min resize");
+        // Immediately after NativeEvent::Resize, logical and physical remain 1:1 synced (no silent logical-only inflation).
+        assert_eq!(
+            ((ed.width, ed.height), (ed.phys_width, ed.phys_height)),
+            ((60, 20), (60, 20))
+        );
+        // On tick, grow-to-minimum resizes logical, physical, window, and pixmap atomically in lockstep.
         assert!(ed.tick(1.0 / 60.0).expect("tick after resize"));
         assert_eq!(
             (
                 (ed.width, ed.height),
                 (ed.pixmap.width(), ed.pixmap.height())
             ),
-            ((min_w, min_h), (60, 20))
+            ((min_w, min_h), (min_w, min_h))
         );
         assert_eq!(
             ed.window().headless_pixels().expect("pixels").len(),
-            60 * 20 * 4
+            (min_w * min_h * 4) as usize
         );
         ed.close();
     }
@@ -3896,7 +4015,7 @@ mod tests {
                 (ed.pixmap.width(), ed.pixmap.height()),
                 (ed.width, ed.height)
             ),
-            ((120, 40), (120, 40), (min_w, min_h))
+            ((120, 40), (120, 40), (60, 20))
         );
         for (req, expected) in [(20.0, 8.0), (0.05, 0.25)] {
             ed.handle_event(NativeEvent::ScaleChanged(req))
@@ -3908,6 +4027,30 @@ mod tests {
                     && ed.window().size() == (ed.pixmap.width(), ed.pixmap.height())
             );
         }
+        ed.close();
+    }
+
+    #[test]
+    fn bounded_min_size_is_zoom_aware_and_host_scale_override_blocks_os_dpi_clobber() {
+        let mut ed = open_ed(400, 300, 1.0, MinSizedView);
+        ed.set_resize_policy(morf::ResizePolicy::default());
+        ed.set_user_scale_override(Some(1.5));
+        assert!(ed.tick(1.0 / 60.0).expect("tick with 1.5x user scale"));
+        // MinSizedView has 200x120 layout floor -> at 1.5x zoom, bounded_min_size is 300x180.
+        let (bmw, bmh) = ed.bounded_min_size();
+        assert!(
+            bmw >= 300 && bmh >= 180,
+            "expected >= (300, 180), got ({bmw}, {bmh})"
+        );
+
+        // Explicit host_scale_override = Some(1.0) must not be clobbered by OS ScaleChanged(2.0).
+        ed.set_host_scale_override(Some(1.0));
+        assert_eq!(ed.host_scale_override(), Some(1.0));
+        ed.handle_event(NativeEvent::ScaleChanged(2.0))
+            .expect("os dpi change");
+        assert!((ed.scale() - 1.0).abs() < f64::EPSILON);
+        assert!((ed.viewport().os_dpi - 2.0).abs() < f64::EPSILON);
+        assert_eq!(ed.viewport().host_override, Some(1.0));
         ed.close();
     }
 
@@ -4292,21 +4435,30 @@ mod tests {
                 block(800.0, 500.0)
             }
         }
-        // Win32 embedded scenario: host opens 800x500 HWND at scale=1.0 on a 150% DPI monitor.
-        // `window.scale_factor()` reports 1.5, but physical client rect is 800x500 (not 1200x750).
-        // Must NOT shrink logical size to 533x333.
+        // Pre-DPI 1.0x open on a 2.0x Retina / Win32 GetDpiForWindow monitor:
+        // `window.size()` starts at (800, 500) while `window.scale_factor()` reports 2.0.
+        // Must adopt 2.0x (never clobbering `window.scale_factor()` to 1.0), preserve logical
+        // (800, 500) (avoiding 0.5x double-division to 400x250), and resize the native window
+        // to (1600, 1000) physical pixels.
         let mut win_unscaled =
-            NativeWindow::open(ParentWindow::Headless, 800, 500, "Win32Dpi").expect("open");
-        win_unscaled.set_scale(1.5);
+            NativeWindow::open(ParentWindow::Headless, 800, 500, "HidpiOpen").expect("open");
+        win_unscaled.set_scale(2.0);
         let ed = MorfEditor::from_window(win_unscaled, 800, 500, 1.0, Backdrop::Opaque, EmptyView)
             .expect("from_window");
         assert_eq!(ed.logical_size(), (800, 500));
-        assert_eq!((ed.phys_width, ed.phys_height), (800, 500));
-        assert!((ed.scale() - 1.0).abs() < 1e-6);
+        assert_eq!((ed.phys_width, ed.phys_height), (1600, 1000));
+        assert_eq!(ed.window().size(), (1600, 1000));
+        assert!((ed.scale() - 2.0).abs() < 1e-6);
+        assert!((ed.window().scale_factor() - 2.0).abs() < 1e-6);
+        assert!((ed.viewport().os_dpi - 2.0).abs() < 1e-6);
+        if !cfg!(target_os = "macos") {
+            assert_eq!(ed.window_scale(), Some(2.0));
+        }
         ed.close();
 
-        // macOS Retina / pre-scaled window scenario: window physical size is 1600x1000 at 2.0x.
-        // Caller passes scale=1.0; must adopt window's 2.0x scale and keep logical 800x500.
+        // Pre-scaled 2.0x window scenario: window physical size is ALREADY 1600x1000 at 2.0x.
+        // Caller passes scale=1.0; must adopt window's 2.0x scale and keep logical 800x500
+        // without 2x inflation to 3200x2000.
         let mut win_retina =
             NativeWindow::open(ParentWindow::Headless, 1600, 1000, "Retina").expect("open");
         win_retina.set_scale(2.0);
@@ -4315,8 +4467,75 @@ mod tests {
                 .expect("from_window");
         assert_eq!(ed_retina.logical_size(), (800, 500));
         assert_eq!((ed_retina.phys_width, ed_retina.phys_height), (1600, 1000));
+        assert_eq!(ed_retina.window().size(), (1600, 1000));
         assert!((ed_retina.scale() - 2.0).abs() < 1e-6);
+        assert!((ed_retina.window().scale_factor() - 2.0).abs() < 1e-6);
         ed_retina.close();
+
+        // Explicit host_scale_override = Some(1.0) on a 2.0x monitor must keep 1.0x physical (800, 500)
+        // while preserving viewport.os_dpi == 2.0.
+        let mut win_hosted =
+            NativeWindow::open(ParentWindow::Headless, 800, 500, "Host1x").expect("open");
+        win_hosted.set_scale(2.0);
+        let ed_hosted = MorfEditor::from_window_with_compute_and_host_scale(
+            win_hosted,
+            800,
+            500,
+            1.0,
+            Some(1.0),
+            Backdrop::Opaque,
+            GpuComputeHandle::new_unavailable(),
+            |_| EmptyView,
+        )
+        .expect("from_window hosted");
+        assert_eq!(ed_hosted.logical_size(), (800, 500));
+        assert_eq!((ed_hosted.phys_width, ed_hosted.phys_height), (800, 500));
+        assert!((ed_hosted.scale() - 1.0).abs() < 1e-6);
+        assert_eq!(ed_hosted.host_scale_override(), Some(1.0));
+        assert!((ed_hosted.viewport().os_dpi - 2.0).abs() < 1e-6);
+        ed_hosted.close();
+    }
+
+    #[test]
+    fn unsolicited_scale_changed_invokes_host_callback_and_preserves_host_committed_resize() {
+        struct EmptyView;
+        impl View for EmptyView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(640.0, 360.0)
+            }
+        }
+        let mut ed = open_ed(640, 360, 1.0, EmptyView);
+        let recorded = Rc::new(RefCell::new(Vec::<(f64, (u32, u32))>::new()));
+        let rec_cb = Rc::clone(&recorded);
+        ed.on_unsolicited_scale_changed(move |ns, sz| {
+            rec_cb.borrow_mut().push((ns, sz));
+        });
+
+        // Unsolicited ScaleChanged(2.0) when host_scale_override is None notifies host callback.
+        ed.handle_event(NativeEvent::ScaleChanged(2.0))
+            .expect("scale 2.0");
+        assert_eq!(recorded.borrow().as_slice(), &[(2.0, (640, 360))]);
+        assert_eq!(ed.window().size(), (1280, 720));
+
+        // Duplicate ScaleChanged(2.0) does not spam duplicate host callbacks.
+        ed.handle_event(NativeEvent::ScaleChanged(2.0))
+            .expect("dup scale 2.0");
+        assert_eq!(recorded.borrow().len(), 1);
+
+        // Host-committed resize preserves native window.resize(phys_w, phys_h).
+        ed.resize(800, 450, 2.0);
+        assert_eq!(ed.logical_size(), (800, 450));
+        assert_eq!(ed.window().size(), (1600, 900));
+
+        // When host_scale_override is Some(_), OS ScaleChanged updates os_dpi only and does NOT fire host callback.
+        ed.set_host_scale_override(Some(1.5));
+        ed.handle_event(NativeEvent::ScaleChanged(2.5))
+            .expect("blocked scale 2.5");
+        assert_eq!(recorded.borrow().len(), 1);
+        assert!((ed.scale() - 1.5).abs() < 1e-6);
+        assert!((ed.viewport().os_dpi - 2.5).abs() < 1e-6);
+        assert_eq!(ed.window().size(), (1200, 675));
+        ed.close();
     }
 
     #[test]

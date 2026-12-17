@@ -2,11 +2,11 @@
 //! moose glue for MORF 2 plugin editors: [`Params`] binds controls to moose params (name, range,
 //! default and value text come from the param), and [`PluginEditor`] is the whole moose `Editor`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
@@ -274,7 +274,7 @@ fn pack_size(w: u32, h: u32) -> u64 {
 fn unpack_size(v: u64) -> Option<(u32, u32)> {
     (v != 0).then_some(((v >> 32) as u32, (v & 0xFFFF_FFFF) as u32))
 }
-fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 fn phys_size(size: (u32, u32), scale: f64) -> (u32, u32) {
@@ -284,43 +284,202 @@ fn phys_size(size: (u32, u32), scale: f64) -> (u32, u32) {
     )
 }
 
-struct DynView(Box<dyn View>);
+#[derive(Debug)]
+struct DynamicBoundsState {
+    base_min: AtomicU64,
+    min_override: AtomicU64,
+    user_scale_bits: AtomicU32,
+    revision: AtomicU32,
+}
+
+/// Lock-free handle (`Clone + Default + Send + Sync + 'static`) keeping [`PluginEditor`]'s
+/// [`Editor::min_size`] and runtime `user_scale_override` synchronized across audio/UI/host threads.
+#[derive(Clone, Debug)]
+pub struct EditorBoundsHandle(Arc<DynamicBoundsState>);
+
+impl Default for EditorBoundsHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EditorBoundsHandle {
+    /// Creates a handle with base minimum `(1, 1)` and no scale override.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_min_size((1, 1))
+    }
+
+    /// Creates a handle initialized with `min` logical points as its `1.0x` base minimum size.
+    #[must_use]
+    pub fn with_min_size(min: (u32, u32)) -> Self {
+        let clamped = (min.0.max(1), min.1.max(1));
+        Self(Arc::new(DynamicBoundsState {
+            base_min: AtomicU64::new(pack_size(clamped.0, clamped.1)),
+            min_override: AtomicU64::new(0),
+            user_scale_bits: AtomicU32::new(0),
+            revision: AtomicU32::new(1),
+        }))
+    }
+
+    /// Updates the `1.0x` base minimum logical `(width, height)`.
+    pub fn set_base_min_size(&self, min: (u32, u32)) {
+        let clamped = (min.0.max(1), min.1.max(1));
+        let packed = pack_size(clamped.0, clamped.1);
+        if self.0.base_min.swap(packed, Ordering::AcqRel) != packed {
+            self.0.revision.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Current `1.0x` base minimum logical `(width, height)`.
+    #[must_use]
+    pub fn base_min_size(&self) -> (u32, u32) {
+        unpack_size(self.0.base_min.load(Ordering::Acquire)).unwrap_or((1, 1))
+    }
+
+    /// Sets or clears an explicit already-scaled minimum logical `(width, height)` override.
+    pub fn set_min_size_override(&self, min: Option<(u32, u32)>) {
+        let packed = min.map_or(0, |(w, h)| pack_size(w.max(1), h.max(1)));
+        if self.0.min_override.swap(packed, Ordering::AcqRel) != packed {
+            self.0.revision.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Current explicit minimum logical `(width, height)` override, if any.
+    #[must_use]
+    pub fn min_size_override(&self) -> Option<(u32, u32)> {
+        unpack_size(self.0.min_override.load(Ordering::Acquire))
+    }
+
+    /// Sets or clears (`None` = Auto) the runtime UI scale factor (`[0.25, 4.0]`), atomically
+    /// updating [`Self::effective_min_size`] for host `Editor::min_size()` queries.
+    pub fn set_user_scale_override(&self, scale: Option<f32>) {
+        let bits = scale
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map_or(0, |s| s.clamp(0.25, 4.0).to_bits());
+        if self.0.user_scale_bits.swap(bits, Ordering::AcqRel) != bits {
+            self.0.revision.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Current runtime UI scale override (`None` = Auto).
+    #[must_use]
+    pub fn user_scale_override(&self) -> Option<f32> {
+        let bits = self.0.user_scale_bits.load(Ordering::Acquire);
+        (bits != 0)
+            .then(|| f32::from_bits(bits))
+            .filter(|s| s.is_finite() && *s > 0.0)
+    }
+
+    /// Effective minimum logical `(width, height)` incorporating `min_size_override` or
+    /// `ceil(base_min * user_scale_override)`.
+    #[must_use]
+    pub fn effective_min_size(&self) -> (u32, u32) {
+        if let Some(ov) = self.min_size_override() {
+            return ov;
+        }
+        let base = self.base_min_size();
+        if let Some(s) = self.user_scale_override() {
+            let sf = f64::from(s);
+            (
+                (f64::from(base.0) * sf).ceil().max(1.0) as u32,
+                (f64::from(base.1) * sf).ceil().max(1.0) as u32,
+            )
+        } else {
+            base
+        }
+    }
+
+    pub(crate) fn revision(&self) -> u32 {
+        self.0.revision.load(Ordering::Acquire)
+    }
+}
+
+pub(crate) struct DynView {
+    inner: Box<dyn View>,
+    fallback_bounds: Option<morf::HostBounds>,
+    suppress_host_bounds: bool,
+    host_resize: Option<Box<dyn FnMut(u32, u32)>>,
+}
+
+impl DynView {
+    fn plain(inner: Box<dyn View>) -> Self {
+        Self {
+            inner,
+            fallback_bounds: None,
+            suppress_host_bounds: false,
+            host_resize: None,
+        }
+    }
+}
+
 impl View for DynView {
     fn build(&mut self, ui: &mut Ui) -> morf::El {
-        self.0.build(ui)
+        self.inner.build(ui)
     }
     fn changed(&mut self) -> bool {
-        self.0.changed()
+        self.inner.changed()
     }
     fn wants_frame(&self) -> bool {
-        self.0.wants_frame()
+        self.inner.wants_frame()
     }
     fn after_frame(&mut self, ui: &mut Ui) {
-        self.0.after_frame(ui);
+        self.inner.after_frame(ui);
     }
     fn cancel(&mut self, ui: &mut Ui) {
-        self.0.cancel(ui);
+        self.inner.cancel(ui);
     }
     fn zoom(&self, window: morf::Size) -> f64 {
-        self.0.zoom(window)
+        self.inner.zoom(window)
+    }
+    fn host_bounds(&self) -> Option<morf::HostBounds> {
+        if self.suppress_host_bounds {
+            None
+        } else {
+            self.inner.host_bounds().or(self.fallback_bounds)
+        }
+    }
+    fn resize_policy(&self) -> Option<morf::ResizePolicy> {
+        self.inner
+            .resize_policy()
+            .or_else(|| self.host_bounds().map(|b| b.policy))
+    }
+    fn base_size(&self) -> Option<morf::Size> {
+        self.inner.base_size().or_else(|| {
+            self.host_bounds()
+                .map(|b| morf::Size::new(b.default.0 as f32, b.default.1 as f32))
+        })
+    }
+    fn user_scale_override(&self) -> Option<f32> {
+        self.inner.user_scale_override()
     }
     fn request_resize(&mut self, w: u32, h: u32) -> bool {
-        self.0.request_resize(w, h)
+        if self.inner.request_resize(w, h) {
+            return true;
+        }
+        if let Some(cb) = self.host_resize.as_mut() {
+            cb(w, h);
+            return true;
+        }
+        false
     }
     fn rescaled(&mut self, scale: f64, logical: (u32, u32)) {
-        self.0.rescaled(scale, logical);
+        self.inner.rescaled(scale, logical);
+    }
+    fn viewport_changed(&mut self, viewport: &morf::ViewportState) {
+        self.inner.viewport_changed(viewport);
     }
     fn claims_key(&self, key: &morf::Key, mods: morf::Mods) -> bool {
-        self.0.claims_key(key, mods)
+        self.inner.claims_key(key, mods)
     }
     fn still(&self, ui: &Ui) -> bool {
-        self.0.still(ui)
+        self.inner.still(ui)
     }
     fn hover_only_on_target_change(&self, ui: &Ui) -> bool {
-        self.0.hover_only_on_target_change(ui)
+        self.inner.hover_only_on_target_change(ui)
     }
     fn min_size(&self) -> morf::Size {
-        self.0.min_size()
+        self.inner.min_size()
     }
 }
 
@@ -424,9 +583,15 @@ impl PluginWindowManager {
         let (pw, ph) = native.size();
         let lw = ((f64::from(pw) / scale).round().max(1.0)) as u32;
         let lh = ((f64::from(ph) / scale).round().max(1.0)) as u32;
-        let mut editor =
-            MorfEditor::from_window(native, lw, lh, scale, granted, DynView(Box::new(view)))
-                .map_err(|_| WindowRefused::Platform)?;
+        let mut editor = MorfEditor::from_window(
+            native,
+            lw,
+            lh,
+            scale,
+            granted,
+            DynView::plain(Box::new(view)),
+        )
+        .map_err(|_| WindowRefused::Platform)?;
         editor.set_declared_min_size(request.min_size);
         let raw = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
@@ -548,55 +713,75 @@ struct EditorWindowsInner {
     caps: WindowCaps,
     intent: Rc<RefCell<Option<UserIntent>>>,
     compute: GpuComputeHandle,
+    pending_self_resize: Rc<Cell<Option<(u32, u32)>>>,
     open_ids: Vec<WindowId>,
     ops: Vec<WindowOp>,
     events: Vec<PluginWindowEvent>,
 }
 
-/// Editor-thread handle (`!Send`) handed to a [`View`] built with [`PluginEditor::new_with_windows`].
+/// Editor-thread handle (`!Send`) handed to a [`View`] built with [`PluginEditor::new_with_windows`]
+/// or [`PluginEditor::from_bounds_with_windows`].
 #[derive(Clone)]
-pub struct EditorWindows(Rc<RefCell<EditorWindowsInner>>);
+pub struct EditorWindows {
+    inner: Rc<RefCell<EditorWindowsInner>>,
+    dock: Option<crate::dock::EditorDock>,
+}
 
 impl Debug for EditorWindows {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = self.0.borrow();
+        let s = self.inner.borrow();
         f.debug_struct("EditorWindows")
             .field("caps", &s.caps)
             .field("open", &s.open_ids.len())
+            .field("has_dock", &self.dock.is_some())
             .finish()
     }
 }
 
 impl EditorWindows {
+    #[cfg(test)]
     fn new(caps: WindowCaps) -> Self {
-        Self(Rc::new(RefCell::new(EditorWindowsInner {
-            caps,
-            intent: Rc::new(RefCell::new(None)),
-            compute: GpuComputeHandle::new_unavailable(),
-            open_ids: Vec::new(),
-            ops: Vec::new(),
-            events: Vec::new(),
-        })))
+        Self::new_with_dock(caps, None)
+    }
+    pub(crate) fn new_with_dock(caps: WindowCaps, dock: Option<crate::dock::EditorDock>) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(EditorWindowsInner {
+                caps,
+                intent: Rc::new(RefCell::new(None)),
+                compute: GpuComputeHandle::new_unavailable(),
+                pending_self_resize: Rc::new(Cell::new(None)),
+                open_ids: Vec::new(),
+                ops: Vec::new(),
+                events: Vec::new(),
+            })),
+            dock,
+        }
+    }
+    /// Opt-in desktop docking controller when [`PluginEditor::with_docking`] is configured.
+    #[inline]
+    #[must_use]
+    pub const fn dock(&self) -> Option<&crate::dock::EditorDock> {
+        self.dock.as_ref()
     }
     #[must_use]
     pub fn caps(&self) -> WindowCaps {
-        self.0.borrow().caps
+        self.inner.borrow().caps
     }
     /// Editor-thread zero-readback GPU compute handle bound to the host [`MorfEditor`]'s [`GpuPresenter`].
     #[must_use]
     pub fn compute(&self) -> GpuComputeHandle {
-        self.0.borrow().compute.clone()
+        self.inner.borrow().compute.clone()
     }
     /// Consumes the single-use [`UserIntent`] from the triggering input event, if any.
     pub fn take_intent(&self) -> Option<UserIntent> {
-        self.0.borrow().intent.borrow_mut().take()
+        self.inner.borrow().intent.borrow_mut().take()
     }
     #[must_use]
     pub fn is_open(&self, id: WindowId) -> bool {
-        self.0.borrow().open_ids.contains(&id)
+        self.inner.borrow().open_ids.contains(&id)
     }
     pub fn drain_events(&self) -> Vec<PluginWindowEvent> {
-        std::mem::take(&mut self.0.borrow_mut().events)
+        std::mem::take(&mut self.inner.borrow_mut().events)
     }
     pub fn queue_open<V: View + 'static>(
         &self,
@@ -605,7 +790,7 @@ impl EditorWindows {
         view: V,
     ) -> Rc<RefCell<Option<Result<OpenedWindow, WindowRefused>>>> {
         let reply = Rc::new(RefCell::new(None));
-        self.0.borrow_mut().ops.push(WindowOp::Open {
+        self.inner.borrow_mut().ops.push(WindowOp::Open {
             req,
             intent,
             view: Box::new(view),
@@ -614,28 +799,37 @@ impl EditorWindows {
         reply
     }
     pub fn close(&self, id: WindowId) {
-        self.0.borrow_mut().ops.push(WindowOp::Close(id));
+        self.inner.borrow_mut().ops.push(WindowOp::Close(id));
     }
     pub fn focus(&self, id: WindowId, intent: UserIntent) {
-        self.0.borrow_mut().ops.push(WindowOp::Focus(id, intent));
+        self.inner
+            .borrow_mut()
+            .ops
+            .push(WindowOp::Focus(id, intent));
     }
     pub fn set_title(&self, id: WindowId, title: impl Into<String>) {
-        self.0
+        self.inner
             .borrow_mut()
             .ops
             .push(WindowOp::SetTitle(id, title.into()));
     }
     pub fn set_backdrop(&self, id: WindowId, backdrop: Backdrop) {
-        self.0
+        self.inner
             .borrow_mut()
             .ops
             .push(WindowOp::SetBackdrop(id, backdrop));
     }
     fn intent_cell(&self) -> Rc<RefCell<Option<UserIntent>>> {
-        Rc::clone(&self.0.borrow().intent)
+        Rc::clone(&self.inner.borrow().intent)
+    }
+    fn self_resize_cell(&self) -> Rc<Cell<Option<(u32, u32)>>> {
+        Rc::clone(&self.inner.borrow().pending_self_resize)
+    }
+    fn take_pending_self_resize(&self) -> Option<(u32, u32)> {
+        self.inner.borrow().pending_self_resize.take()
     }
     fn flush_ops(&self, mgr: &mut PluginWindowManager, owner: &NativeWindow) -> bool {
-        let ops = std::mem::take(&mut self.0.borrow_mut().ops);
+        let ops = std::mem::take(&mut self.inner.borrow_mut().ops);
         let had_ops = !ops.is_empty();
         for op in ops {
             match op {
@@ -646,7 +840,7 @@ impl EditorWindows {
                     reply,
                 } => {
                     *reply.borrow_mut() =
-                        Some(mgr.open_with_view(owner, req, intent, DynView(view)));
+                        Some(mgr.open_with_view(owner, req, intent, DynView::plain(view)));
                 }
                 WindowOp::Close(id) => mgr.close(id),
                 WindowOp::Focus(id, intent) => {
@@ -663,7 +857,7 @@ impl EditorWindows {
     fn sync_events(&self, mgr: &mut PluginWindowManager) -> bool {
         let drained = mgr.drain_events();
         let had_events = !drained.is_empty();
-        let mut inner = self.0.borrow_mut();
+        let mut inner = self.inner.borrow_mut();
         inner.open_ids.clear();
         inner.open_ids.extend(mgr.windows.iter().map(|w| w.id));
         inner.events.extend(drained);
@@ -693,15 +887,20 @@ struct ColdCommands {
     activation_token: Option<String>,
     dock_thickness: Option<u32>,
     backdrop: Option<Backdrop>,
+    request_close: bool,
 }
 
 #[derive(Default)]
-struct EditorMailbox {
+pub(crate) struct EditorMailbox {
     stop: AtomicBool,
     pending_size: AtomicU64,
     pending_scale: AtomicU64,
     live_size: AtomicU64,
     live_scale: AtomicU64,
+    live_min_size: AtomicU64,
+    live_min_rev: AtomicU32,
+    applied_bounds_rev: AtomicU32,
+    bounds_handle: Option<EditorBoundsHandle>,
     host_visible: AtomicBool,
     visibility_dirty: AtomicBool,
     dock_reserved: AtomicBool,
@@ -711,9 +910,20 @@ struct EditorMailbox {
 }
 
 impl EditorMailbox {
-    fn new(size: (u32, u32)) -> Self {
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn new(size: (u32, u32)) -> Self {
+        Self::new_with_bounds(size, None)
+    }
+
+    fn new_with_bounds(size: (u32, u32), bounds_handle: Option<EditorBoundsHandle>) -> Self {
+        let init_rev = bounds_handle
+            .as_ref()
+            .map_or(0, EditorBoundsHandle::revision);
         Self {
             live_size: AtomicU64::new(pack_size(size.0, size.1)),
+            live_min_rev: AtomicU32::new(init_rev),
+            applied_bounds_rev: AtomicU32::new(init_rev),
+            bounds_handle,
             host_visible: AtomicBool::new(true),
             ..Self::default()
         }
@@ -724,23 +934,42 @@ impl EditorMailbox {
         self.live_size.store(pack_size(w, h), Ordering::Release);
         self.live_scale
             .store(ed.window_scale().map_or(0, f64::to_bits), Ordering::Release);
+        if ed.window().dock_edge().is_none() {
+            let (mw, mh) = ed.bounded_min_size();
+            self.live_min_size
+                .store(pack_size(mw, mh), Ordering::Release);
+            if let Some(bh) = &self.bounds_handle {
+                self.live_min_rev.store(bh.revision(), Ordering::Release);
+            }
+        }
         self.granted_backdrop
             .store(backdrop_to_u8(ed.backdrop()), Ordering::Release);
         self.plugin_window_count.store(win_count, Ordering::Release);
     }
 
     fn apply_to<V: View>(&self, ed: &mut MorfEditor<V>, mgr: &mut PluginWindowManager) {
+        if let Some(bh) = &self.bounds_handle {
+            let rev = bh.revision();
+            if self.applied_bounds_rev.swap(rev, Ordering::AcqRel) != rev {
+                if ed.window().dock_edge().is_none() {
+                    ed.set_declared_min_size(bh.effective_min_size());
+                }
+                ed.set_user_scale_override(bh.user_scale_override());
+            }
+        }
         let raw_size = self.pending_size.swap(0, Ordering::AcqRel);
         let raw_scale = self.pending_scale.swap(0, Ordering::AcqRel);
         let new_scale = (raw_scale != 0)
             .then(|| f64::from_bits(raw_scale))
             .filter(|s| s.is_finite() && *s > 0.0);
         match (unpack_size(raw_size), new_scale) {
-            (Some((w, h)), Some(s)) => ed.resize(w, h, s),
+            (Some((w, h)), Some(s)) => {
+                ed.set_host_scale_override(Some(s));
+                ed.resize(w, h, s);
+            }
             (Some((w, h)), None) => ed.resize(w, h, ed.scale()),
             (None, Some(s)) => {
-                let (w, h) = ed.logical_size();
-                ed.resize(w, h, s);
+                ed.set_host_scale_override(Some(s));
             }
             (None, None) => {}
         }
@@ -755,6 +984,7 @@ impl EditorMailbox {
                 g.activation_token.take(),
                 g.dock_thickness.take(),
                 g.backdrop.take(),
+                std::mem::take(&mut g.request_close),
             )
         };
         if let Some(title) = cold.0 {
@@ -773,10 +1003,13 @@ impl EditorMailbox {
             self.granted_backdrop
                 .store(backdrop_to_u8(ed.set_backdrop(backdrop)), Ordering::Release);
         }
+        if cold.5 {
+            let _ = ed.handle_event(morf_os::NativeEvent::CloseRequested);
+        }
     }
 }
 
-fn step_windows<V: View>(
+pub(crate) fn step_windows<V: View>(
     ed: &mut MorfEditor<V>,
     mgr: &mut PluginWindowManager,
     win_handle: &EditorWindows,
@@ -784,11 +1017,17 @@ fn step_windows<V: View>(
     dt: f64,
     fds: Option<&mut Vec<i32>>,
 ) -> bool {
+    let mut self_resized = false;
+    if let Some((rw, rh)) = win_handle.take_pending_self_resize() {
+        ed.resize(rw, rh, ed.scale());
+        self_resized = true;
+    }
     let opened_before = mgr.count();
     let _ = win_handle.flush_ops(mgr, ed.window());
     let (child_ticked, mut active) = mgr.tick_all_detailed(dt);
+    active |= self_resized;
     let had_events = win_handle.sync_events(mgr);
-    if child_ticked || had_events || mgr.count() != opened_before {
+    if self_resized || child_ticked || had_events || mgr.count() != opened_before {
         if let Ok(main_ticked) = ed.tick(0.0)
             && main_ticked
         {
@@ -810,49 +1049,108 @@ fn step_windows<V: View>(
     active
 }
 
-type BuiltEditorState = (
+pub(crate) type BuiltEditorState = (
     Box<MorfEditor<DynView>>,
     PluginWindowManager,
     EditorWindows,
     (u32, u32),
 );
 
-fn build_editor_state(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper plumbing editor open options, HostBounds, and docking state into MorfEditor"
+)]
+pub(crate) fn build_editor_state_full(
     win: NativeWindow,
     size: (u32, u32),
     min: (u32, u32),
     max: Option<(u32, u32)>,
     scale: f64,
+    host_scale_override: Option<f64>,
+    resize_policy: Option<morf::ResizePolicy>,
+    host_bounds: Option<morf::HostBounds>,
+    bounds_handle: Option<&EditorBoundsHandle>,
+    dock: Option<crate::dock::EditorDock>,
+    is_top_level: bool,
+    embedded_dock_stub: bool,
     context: PluginContext,
     build: &BuildView,
 ) -> Result<BuiltEditorState, WindowError> {
     let is_docked = win.dock_edge().is_some();
     let caps = win.window_caps();
-    let wa = win.work_area_for_scale(scale).map(|(_, _, w, h)| (w, h));
+    let eff_scale = host_scale_override.unwrap_or(scale);
+    let eff_min = bounds_handle.map_or(min, |bh| {
+        let dyn_min = bh.effective_min_size();
+        (min.0.max(dyn_min.0), min.1.max(dyn_min.1))
+    });
+    let eff_max = max.map(|(mw, mh)| (mw.max(eff_min.0), mh.max(eff_min.1)));
+    let wa = win
+        .work_area_for_scale(eff_scale)
+        .map(|(_, _, w, h)| (w, h));
     let init_size = if is_docked {
         size
     } else {
-        clamp_size_to_bounds(size, min, max, wa)
+        clamp_size_to_bounds(size, eff_min, eff_max, wa)
     };
-    let win_handle = EditorWindows::new(caps);
+    let win_handle = EditorWindows::new_with_dock(caps, dock.clone());
     let granted = win.granted_backdrop();
     let wh_for_build = win_handle.clone();
-    let host = context.clone();
-    let mut ed = Box::new(MorfEditor::from_window_with_compute(
+    let host_for_xkb = context.clone();
+    let host_for_scale = context.clone();
+    let host_for_resize = context.clone();
+    let self_resize_cell = win_handle.self_resize_cell();
+    let user_scale = bounds_handle.and_then(EditorBoundsHandle::user_scale_override);
+    let mut ed = Box::new(MorfEditor::from_window_with_compute_and_host_scale(
         win,
         init_size.0,
         init_size.1,
-        scale,
+        eff_scale,
+        host_scale_override,
         granted,
         win_handle.compute(),
-        move |_| DynView(build(context, wh_for_build)),
+        move |_| {
+            let built = build(context, wh_for_build);
+            let wrapped = match (embedded_dock_stub, dock) {
+                (true, Some(d)) => crate::dock::wrap_embedded_view(built, d),
+                _ => built,
+            };
+            let host_resize: Option<Box<dyn FnMut(u32, u32)>> = if is_docked {
+                None
+            } else if is_top_level {
+                Some(Box::new(move |w, h| {
+                    self_resize_cell.set(Some((w, h)));
+                }))
+            } else {
+                Some(Box::new(move |w, h| {
+                    let _ = host_for_resize.request_resize(w, h);
+                }))
+            };
+            DynView {
+                inner: wrapped,
+                fallback_bounds: host_bounds,
+                suppress_host_bounds: is_docked,
+                host_resize,
+            }
+        },
     )?);
+    if let Some(policy) = resize_policy.or_else(|| (!is_docked).then_some(host_bounds?.policy)) {
+        ed.set_resize_policy(policy);
+    }
+    if let Some(us) = user_scale {
+        ed.set_user_scale_override(Some(us));
+    }
     ed.set_intent_cell(win_handle.intent_cell());
     ed.on_passed_xkb_key(move |[keycode, keysym, mods], pressed| {
-        let _ = host.forward_xkb_key(keycode, keysym, mods, pressed);
+        let _ = host_for_xkb.forward_xkb_key(keycode, keysym, mods, pressed);
     });
-    ed.set_declared_min_size(if is_docked { (1, 1) } else { min });
-    ed.set_max_size(if is_docked { None } else { max });
+    if !is_top_level && !is_docked {
+        ed.on_unsolicited_scale_changed(move |new_scale, (lw, lh)| {
+            host_for_scale.window_rescaled(new_scale);
+            let _ = host_for_scale.request_resize(lw, lh);
+        });
+    }
+    ed.set_declared_min_size(if is_docked { (1, 1) } else { eff_min });
+    ed.set_max_size(if is_docked { None } else { eff_max });
     Ok((ed, PluginWindowManager::new(caps), win_handle, init_size))
 }
 
@@ -990,6 +1288,13 @@ struct OpenOpts {
     min: (u32, u32),
     max: Option<(u32, u32)>,
     scale: f64,
+    host_scale_override: Option<f64>,
+    resize_policy: Option<morf::ResizePolicy>,
+    host_bounds: Option<morf::HostBounds>,
+    bounds_handle: EditorBoundsHandle,
+    dock_ctrl: Option<crate::dock::EditorDock>,
+    is_top_level: bool,
+    embedded_dock_stub: bool,
     dock: Option<DockOptions>,
     backdrop: Backdrop,
     headless_work_area: Option<(i32, i32, u32, u32)>,
@@ -997,9 +1302,23 @@ struct OpenOpts {
     on_native_close: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-type BuildView = dyn Fn(PluginContext, EditorWindows) -> Box<dyn View> + Send + Sync;
+pub(crate) type BuildView = dyn Fn(PluginContext, EditorWindows) -> Box<dyn View> + Send + Sync;
 type WakeHook = dyn Fn(Option<WakeHandle>) + Send + Sync;
 type CloseSizeHook = dyn Fn((u32, u32)) + Send + Sync;
+
+#[derive(Clone)]
+pub(crate) struct DetachedSpec {
+    pub(crate) title: &'static str,
+    pub(crate) size: (u32, u32),
+    pub(crate) min: (u32, u32),
+    pub(crate) max: Option<(u32, u32)>,
+    pub(crate) aspect_ratio: Option<(u32, u32)>,
+    pub(crate) resize_policy: Option<morf::ResizePolicy>,
+    pub(crate) host_bounds: Option<morf::HostBounds>,
+    pub(crate) bounds_handle: EditorBoundsHandle,
+    pub(crate) backdrop: Backdrop,
+    pub(crate) build: Arc<BuildView>,
+}
 
 /// Bounded stack size (8 MiB) for background editor threads (Linux X11 / floating Wayland / headless).
 const EDITOR_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
@@ -1082,11 +1401,18 @@ impl ActiveEditor {
 /// Linux X11, floating Wayland, and headless tests.
 pub struct PluginEditor {
     title: &'static str,
+    base_size: (u32, u32),
     size: (u32, u32),
     min: (u32, u32),
     max: Option<(u32, u32)>,
     aspect_ratio: Option<(u32, u32)>,
     scale: f64,
+    host_scale_override: Option<f64>,
+    resize_policy: Option<morf::ResizePolicy>,
+    host_bounds: Option<morf::HostBounds>,
+    bounds_handle: EditorBoundsHandle,
+    docking: Option<crate::dock::DockAttachment>,
+    detached_dock_ctrl: Option<crate::dock::EditorDock>,
     build: Arc<BuildView>,
     on_wake: Option<Arc<WakeHook>>,
     on_close_size: Option<Arc<CloseSizeHook>>,
@@ -1101,6 +1427,7 @@ impl Debug for PluginEditor {
         f.debug_struct("PluginEditor")
             .field("title", &self.title)
             .field("size", &self.size)
+            .field("can_resize", &self.can_resize())
             .field("open", &self.is_open())
             .finish()
     }
@@ -1118,7 +1445,7 @@ impl PluginEditor {
     }
 
     /// Like [`Self::new`], also passing an editor-thread [`EditorWindows`] handle so the view can open
-    /// plugin-owned floating windows from user input events.
+    /// plugin-owned floating windows or control docking from user input events.
     pub fn new_with_windows<V: View + 'static>(
         title: &'static str,
         size: (u32, u32),
@@ -1132,11 +1459,18 @@ impl PluginEditor {
         };
         Self {
             title,
+            base_size: size,
             size,
             min,
             max: None,
             aspect_ratio: None,
             scale: 1.0,
+            host_scale_override: None,
+            resize_policy: None,
+            host_bounds: None,
+            bounds_handle: EditorBoundsHandle::with_min_size(min),
+            docking: None,
+            detached_dock_ctrl: None,
             build: Arc::new(build),
             on_wake: None,
             on_close_size: None,
@@ -1145,6 +1479,186 @@ impl PluginEditor {
             last_activation_token: None,
             active: None,
         }
+    }
+
+    /// Constructs a [`PluginEditor`] directly from a declarative [`morf::HostBounds`] contract
+    /// (wiring `min`, `default`, `max`, `policy`, auto-derived `Proportional` aspect ratio,
+    /// `can_resize()`, and the built-in MORF window resize grip).
+    pub fn from_bounds<V: View + 'static>(
+        title: &'static str,
+        bounds: morf::HostBounds,
+        view: impl Fn(PluginContext) -> V + Send + Sync + 'static,
+    ) -> Self {
+        Self::from_bounds_with_windows(title, bounds, move |ctx, _| view(ctx))
+    }
+
+    /// Like [`Self::from_bounds`], also passing an editor-thread [`EditorWindows`] handle.
+    pub fn from_bounds_with_windows<V: View + 'static>(
+        title: &'static str,
+        bounds: morf::HostBounds,
+        view: impl Fn(PluginContext, EditorWindows) -> V + Send + Sync + 'static,
+    ) -> Self {
+        Self::new_with_windows(title, bounds.default, bounds.min, view).with_bounds(bounds)
+    }
+
+    /// Applies a declarative [`morf::HostBounds`] contract (`min`, `default`, `max`, `policy`,
+    /// `effective_aspect_ratio()`, and built-in resize grip) to this [`PluginEditor`].
+    #[must_use]
+    pub fn with_bounds(mut self, bounds: morf::HostBounds) -> Self {
+        let min = (bounds.min.0.max(1), bounds.min.1.max(1));
+        let max = bounds
+            .max
+            .filter(|(w, h)| *w > 0 && *h > 0)
+            .map(|(w, h)| (w.max(min.0), h.max(min.1)));
+        let default_clamped = bounds.clamp_size(bounds.default.0 as f32, bounds.default.1 as f32);
+        self.min = min;
+        self.base_size = (bounds.default.0.max(1), bounds.default.1.max(1));
+        self.size = default_clamped;
+        self.max = max;
+        self.aspect_ratio = bounds.aspect_ratio.filter(|(w, h)| *w > 0 && *h > 0);
+        self.resize_policy = Some(bounds.policy);
+        self.host_bounds = Some(bounds);
+        self.bounds_handle.set_base_min_size(min);
+        self
+    }
+
+    /// Returns the configured [`morf::HostBounds`], if any.
+    #[inline]
+    #[must_use]
+    pub const fn bounds(&self) -> Option<morf::HostBounds> {
+        self.host_bounds
+    }
+
+    /// Binds a shared lock-free [`EditorBoundsHandle`] so runtime UI scale or dynamic `min_size`
+    /// updates stay synchronized with [`Editor::min_size`] even across editor re-creations.
+    #[must_use]
+    pub fn with_bounds_handle(mut self, handle: EditorBoundsHandle) -> Self {
+        handle.set_base_min_size(self.min);
+        self.bounds_handle = handle;
+        self
+    }
+
+    /// Returns a clone of this editor's lock-free [`EditorBoundsHandle`].
+    #[must_use]
+    pub fn bounds_handle(&self) -> EditorBoundsHandle {
+        self.bounds_handle.clone()
+    }
+
+    /// Live-updates the runtime UI scale override (`None` = Auto), keeping [`Editor::min_size`]
+    /// and any open [`MorfEditor`] synchronized lock-free.
+    pub fn set_user_scale_override(&mut self, scale: Option<f32>) {
+        self.bounds_handle.set_user_scale_override(scale);
+        self.notify_mailbox(|_| {});
+    }
+
+    /// Current runtime UI scale override (`None` = Auto).
+    #[must_use]
+    pub fn user_scale_override(&self) -> Option<f32> {
+        self.bounds_handle.user_scale_override()
+    }
+
+    /// Live-updates the `1.0x` base minimum logical `(width, height)`.
+    pub fn set_min_size(&mut self, min: (u32, u32)) {
+        let clamped = (min.0.max(1), min.1.max(1));
+        self.min = clamped;
+        if let Some(b) = &mut self.host_bounds {
+            b.min = clamped;
+        }
+        self.bounds_handle.set_base_min_size(clamped);
+        self.notify_mailbox(|_| {});
+    }
+
+    /// Opts into universal desktop edge-docking & floating window detachment backed by a
+    /// plugin-instance-lifetime [`crate::dock::DockSlot`].
+    #[must_use]
+    pub fn with_docking(mut self, config: crate::dock::DockConfig) -> Self {
+        let spec = self.detached_spec();
+        config.shared.configure(&config, spec);
+        self.docking = Some(crate::dock::DockAttachment {
+            shared: config.shared,
+        });
+        self
+    }
+
+    pub(crate) fn from_detached_spec(
+        spec: &DetachedSpec,
+        dock: crate::dock::EditorDock,
+        mode: crate::dock::EditorMode,
+        thickness_pt: u32,
+        floating_size: (u32, u32),
+    ) -> Self {
+        let (init_sz, init_min) =
+            crate::dock::detached_initial_geometry(spec, mode, thickness_pt, floating_size);
+        let is_docked = mode.is_docked();
+        Self {
+            title: spec.title,
+            base_size: spec.size,
+            size: init_sz,
+            min: init_min,
+            max: if is_docked { None } else { spec.max },
+            aspect_ratio: if is_docked { None } else { spec.aspect_ratio },
+            scale: 1.0,
+            host_scale_override: None,
+            resize_policy: if is_docked {
+                Some(morf::ResizePolicy::Reflow)
+            } else {
+                spec.resize_policy
+            },
+            host_bounds: if is_docked { None } else { spec.host_bounds },
+            bounds_handle: spec.bounds_handle.clone(),
+            docking: None,
+            detached_dock_ctrl: Some(dock),
+            build: Arc::clone(&spec.build),
+            on_wake: None,
+            on_close_size: None,
+            backdrop: spec.backdrop,
+            last_transient: None,
+            last_activation_token: None,
+            active: None,
+        }
+    }
+
+    fn detached_spec(&self) -> DetachedSpec {
+        DetachedSpec {
+            title: self.title,
+            size: self.size,
+            min: self.min,
+            max: self.max,
+            aspect_ratio: self.aspect_ratio,
+            resize_policy: self.resize_policy,
+            host_bounds: self.host_bounds,
+            bounds_handle: self.bounds_handle.clone(),
+            backdrop: self.backdrop,
+            build: Arc::clone(&self.build),
+        }
+    }
+
+    fn sync_docking_spec(&self) {
+        if let Some(d) = &self.docking {
+            d.shared.update_spec(self.detached_spec());
+        }
+    }
+
+    fn active_dock_controller(&self) -> Option<crate::dock::EditorDock> {
+        self.docking
+            .as_ref()
+            .map(crate::dock::DockAttachment::controller)
+            .or_else(|| self.detached_dock_ctrl.clone())
+    }
+
+    pub(crate) fn request_active_close(&self) {
+        if let Some(ActiveEditor::Embedded(slot)) = &self.active
+            && std::thread::current().id() == slot.owner
+        {
+            let _ = slot.with(|h| {
+                let _ = h.ed.handle_event(morf_os::NativeEvent::CloseRequested);
+                h.pump(&slot.mailbox);
+            });
+            return;
+        }
+        self.notify_mailbox(|mb| {
+            lock_unpoison(&mb.cold).request_close = true;
+        });
     }
 
     /// Called on the host thread with the open window's wake handle, and with `None` on close:
@@ -1167,6 +1681,12 @@ impl PluginEditor {
     #[must_use]
     pub fn max_size_limit(mut self, max: (u32, u32)) -> Self {
         self.max = (max.0 > 0 && max.1 > 0).then_some(max);
+        if let Some(b) = &mut self.host_bounds
+            && max.0 > 0
+            && max.1 > 0
+        {
+            *b = b.with_max(max);
+        }
         self
     }
 
@@ -1174,6 +1694,20 @@ impl PluginEditor {
     #[must_use]
     pub fn with_aspect_ratio(mut self, width: u32, height: u32) -> Self {
         self.aspect_ratio = (width > 0 && height > 0).then_some((width, height));
+        if let Some(b) = &mut self.host_bounds {
+            *b = b.with_aspect_ratio(width, height);
+        }
+        self
+    }
+
+    /// Configures a declarative [`morf::ResizePolicy`] (e.g. `ResizePolicy::default()` for
+    /// 50/50 weighted hybrid diagonal resizing, `Reflow`, or `Proportional`) on the editor.
+    #[must_use]
+    pub fn with_resize_policy(mut self, policy: morf::ResizePolicy) -> Self {
+        self.resize_policy = Some(policy);
+        if let Some(b) = &mut self.host_bounds {
+            *b = b.with_policy(policy);
+        }
         self
     }
 
@@ -1187,6 +1721,9 @@ impl PluginEditor {
     /// Live-updates the window backdrop (clamped to platform capabilities).
     pub fn set_backdrop(&mut self, backdrop: Backdrop) {
         self.backdrop = backdrop;
+        if let Some(d) = &self.docking {
+            d.shared.set_backdrop(backdrop);
+        }
         if let Some(ActiveEditor::Embedded(slot)) = &self.active
             && std::thread::current().id() == slot.owner
         {
@@ -1236,12 +1773,32 @@ impl PluginEditor {
             min: self.min,
             max: self.max,
             scale: self.scale,
+            host_scale_override: self.host_scale_override,
+            resize_policy: self.resize_policy,
+            host_bounds: self.host_bounds,
+            bounds_handle: self.bounds_handle.clone(),
+            dock_ctrl: self.active_dock_controller(),
+            is_top_level: false,
+            embedded_dock_stub: self.docking.is_some(),
             dock: None,
             backdrop: self.backdrop,
             headless_work_area: None,
             headless_caps: None,
             on_native_close: None,
         }
+    }
+
+    fn top_level_open_opts(&self, title: String) -> OpenOpts {
+        let mut opts = self.open_opts(title);
+        // Never leak DAW host_scale_override into top-level floating or docked OS windows:
+        // top-level windows adopt their target monitor's native OS DPI.
+        if self.host_scale_override.is_some() {
+            opts.scale = 1.0;
+        }
+        opts.host_scale_override = None;
+        opts.is_top_level = true;
+        opts.embedded_dock_stub = false;
+        opts
     }
 
     /// The host showed (`true`) or hid (`false`) the editor without destroying it.
@@ -1273,13 +1830,28 @@ impl PluginEditor {
         caps: Option<WindowCaps>,
     ) {
         self.close();
+        self.sync_docking_spec();
+        let ctx_for_dock = context.clone();
         let mut opts = self.open_opts(self.title.to_owned());
         (opts.headless_work_area, opts.headless_caps) = (work_area, caps);
         self.open_threaded(ParentWindow::Headless, context, opts);
+        if let (Some(dock), Some(ActiveEditor::Threaded { wake, .. })) =
+            (&self.docking, &self.active)
+        {
+            dock.shared.on_embedded_open(
+                &ctx_for_dock,
+                crate::dock::HostDisplayBackend::Headless,
+                self.size,
+                wake.clone(),
+            );
+        }
     }
 
     fn open_threaded(&mut self, parent: ParentWindow, context: PluginContext, opts: OpenOpts) {
-        let mailbox = Arc::new(EditorMailbox::new(opts.size));
+        let mailbox = Arc::new(EditorMailbox::new_with_bounds(
+            opts.size,
+            Some(opts.bounds_handle.clone()),
+        ));
         {
             let mut c = lock_unpoison(&mailbox.cold);
             c.transient = self.last_transient.clone();
@@ -1313,8 +1885,21 @@ impl PluginEditor {
                             }
                             mb.dock_reserved
                                 .store(win.is_dock_reserved(), Ordering::Release);
-                            let (mut ed, mut mgr, win_handle, _) = build_editor_state(
-                                win, opts.size, opts.min, opts.max, opts.scale, context, &*build,
+                            let (mut ed, mut mgr, win_handle, _) = build_editor_state_full(
+                                win,
+                                opts.size,
+                                opts.min,
+                                opts.max,
+                                opts.scale,
+                                opts.host_scale_override,
+                                opts.resize_policy,
+                                opts.host_bounds,
+                                Some(&opts.bounds_handle),
+                                opts.dock_ctrl.clone(),
+                                opts.is_top_level,
+                                opts.embedded_dock_stub,
+                                context,
+                                &*build,
                             )?;
                             mb.apply_to(&mut ed, &mut mgr);
                             mb.publish_live(&ed, mgr.count());
@@ -1381,27 +1966,59 @@ impl PluginEditor {
         });
     }
 
+    #[cfg(test)]
     fn open_embedded_window(
         &mut self,
         win: Result<NativeWindow, WindowError>,
         context: PluginContext,
     ) {
-        self.open_embedded_window_with_close(win, context, None);
+        self.open_embedded_window_full(
+            win,
+            context,
+            false,
+            crate::dock::HostDisplayBackend::DefaultOs,
+            None,
+        );
     }
 
-    fn open_embedded_window_with_close(
+    fn open_embedded_window_full(
         &mut self,
         win: Result<NativeWindow, WindowError>,
         context: PluginContext,
+        is_top_level: bool,
+        host_backend: crate::dock::HostDisplayBackend,
         on_native_close: Option<Arc<dyn Fn() + Send + Sync>>,
     ) {
+        if !is_top_level {
+            self.sync_docking_spec();
+        }
+        let ctx_for_dock = context.clone();
+        let eff_scale = if is_top_level && self.host_scale_override.is_some() {
+            1.0
+        } else {
+            self.scale
+        };
+        let eff_host_override = if is_top_level {
+            None
+        } else {
+            self.host_scale_override
+        };
+        let dock_ctrl = self.active_dock_controller();
+        let embedded_stub = !is_top_level && self.docking.is_some();
         let state = win.and_then(|w| {
-            build_editor_state(
+            build_editor_state_full(
                 w,
                 self.size,
                 self.min,
                 self.max,
-                self.scale,
+                eff_scale,
+                eff_host_override,
+                self.resize_policy,
+                self.host_bounds,
+                Some(&self.bounds_handle),
+                dock_ctrl,
+                is_top_level,
+                embedded_stub,
                 context,
                 &*self.build,
             )
@@ -1417,7 +2034,13 @@ impl PluginEditor {
                 return eprintln!("{} editor: {e}", self.title);
             }
         };
-        let (wake, mailbox) = (ed.wake_handle(), Arc::new(EditorMailbox::new(init_size)));
+        let (wake, mailbox) = (
+            ed.wake_handle(),
+            Arc::new(EditorMailbox::new_with_bounds(
+                init_size,
+                Some(self.bounds_handle.clone()),
+            )),
+        );
         mailbox
             .dock_reserved
             .store(ed.window().is_dock_reserved(), Ordering::Release);
@@ -1440,23 +2063,119 @@ impl PluginEditor {
             mailbox,
         );
         if let Some(hook) = &self.on_wake {
-            hook(Some(wake));
+            hook(Some(wake.clone()));
         }
         self.active = Some(ActiveEditor::Embedded(slot));
+        if !is_top_level && let Some(dock) = &self.docking {
+            dock.shared
+                .on_embedded_open(&ctx_for_dock, host_backend, self.size, wake);
+        }
     }
 
-    fn open_floating(
+    fn open_floating_parent(
         &mut self,
         parent: ParentWindow,
+        context: PluginContext,
+        title: &str,
+        work_area: Option<(i32, i32, u32, u32)>,
+        closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        self.close();
+        let mut opts = self.top_level_open_opts(title.to_owned());
+        opts.headless_work_area = work_area;
+        opts.on_native_close = Some(closed);
+        self.open_threaded(parent, context, opts);
+        self.is_open()
+    }
+
+    /// Opens a top-level floating OS window using the native backend for the current OS
+    /// (Wayland with X11 fallback on Linux, Win32 top-level window on Windows, AppKit
+    /// `NSPanel` via `ParentWindow::AppKit(0)` on macOS), never leaking DAW `host_scale_override`.
+    pub fn open_floating(
+        &mut self,
+        context: PluginContext,
+        title: &str,
+        closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+                && self.open_floating_wayland(context.clone(), title, Arc::clone(&closed))
+            {
+                return true;
+            }
+            self.open_floating_x11(context, title, closed)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.open_floating_win32(context, title, closed)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.open_floating_macos(context, title, closed)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+        {
+            self.open_floating_headless(context, title, closed)
+        }
+    }
+
+    /// Opens a top-level Win32 floating window (`ParentWindow::Win32(0)`).
+    pub fn open_floating_win32(
+        &mut self,
+        context: PluginContext,
+        title: &str,
+        closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        self.open_floating_parent(ParentWindow::Win32(0), context, title, None, closed)
+    }
+
+    /// Opens a top-level macOS AppKit floating panel (`ParentWindow::AppKit(0)`).
+    pub fn open_floating_macos(
+        &mut self,
         context: PluginContext,
         title: &str,
         closed: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
         self.close();
-        let mut opts = self.open_opts(title.to_owned());
-        opts.on_native_close = Some(closed);
-        self.open_threaded(parent, context, opts);
+        let win = NativeWindow::open_with_options(
+            ParentWindow::AppKit(0),
+            self.size.0,
+            self.size.1,
+            title,
+            WindowOpenOptions {
+                dock: None,
+                backdrop: self.backdrop,
+            },
+        );
+        self.open_embedded_window_full(
+            win,
+            context,
+            true,
+            crate::dock::HostDisplayBackend::DefaultOs,
+            Some(closed),
+        );
         self.is_open()
+    }
+
+    /// Opens a headless top-level floating editor (never inheriting DAW `host_scale_override`).
+    pub fn open_floating_headless(
+        &mut self,
+        context: PluginContext,
+        title: &str,
+        closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        self.open_floating_headless_with(context, title, None, closed)
+    }
+
+    pub(crate) fn open_floating_headless_with(
+        &mut self,
+        context: PluginContext,
+        title: &str,
+        work_area: Option<(i32, i32, u32, u32)>,
+        closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        self.open_floating_parent(ParentWindow::Headless, context, title, work_area, closed)
     }
 
     fn open_docked_parent(
@@ -1469,7 +2188,7 @@ impl PluginEditor {
         closed: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
         self.close();
-        let mut opts = self.open_opts(title.to_owned());
+        let mut opts = self.top_level_open_opts(title.to_owned());
         opts.dock = Some(dock);
         opts.headless_work_area = work_area;
         opts.on_native_close = Some(closed);
@@ -1517,7 +2236,13 @@ impl PluginEditor {
                     backdrop: self.backdrop,
                 },
             );
-            self.open_embedded_window_with_close(win, context, Some(closed));
+            self.open_embedded_window_full(
+                win,
+                context,
+                true,
+                crate::dock::HostDisplayBackend::DefaultOs,
+                Some(closed),
+            );
             self.is_open()
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
@@ -1590,10 +2315,12 @@ impl PluginEditor {
     }
 
     fn fit_size(&self, size: (u32, u32)) -> (u32, u32) {
-        if self.aspect_ratio.is_some() {
+        let min = self.min_size();
+        let max = self.max.map(|(mw, mh)| (mw.max(min.0), mh.max(min.1)));
+        if self.aspect_ratio().is_some() {
             moose_core::editor::fit_logical_size(size.0, size.1, self)
         } else {
-            clamp_size_to_bounds(size, self.min, self.max, None)
+            clamp_size_to_bounds(size, min, max, None)
         }
     }
 
@@ -1621,19 +2348,50 @@ impl Editor for PluginEditor {
             .unwrap_or(self.size)
     }
     fn can_resize(&self) -> bool {
-        true
+        let min = self.min_size();
+        let max = self.max_size();
+        min.0 < max.0 || min.1 < max.1
     }
     fn can_maximize(&self) -> bool {
-        self.can_resize() && self.max.is_none() && self.aspect_ratio.is_none()
+        self.can_resize() && self.max.is_none() && self.aspect_ratio().is_none()
     }
     fn min_size(&self) -> (u32, u32) {
-        self.min
+        let dyn_min = self.bounds_handle.effective_min_size();
+        let base_eff = (self.min.0.max(dyn_min.0), self.min.1.max(dyn_min.1));
+        let cur_rev = self.bounds_handle.revision();
+        if let Some(mb) = self.mailbox()
+            && !mb.dock_reserved.load(Ordering::Acquire)
+            && mb.live_min_rev.load(Ordering::Acquire) == cur_rev
+            && let Some((lw, lh)) = unpack_size(mb.live_min_size.load(Ordering::Acquire))
+        {
+            return (base_eff.0.max(lw), base_eff.1.max(lh));
+        }
+        base_eff
     }
     fn max_size(&self) -> (u32, u32) {
-        self.max.unwrap_or((u32::MAX, u32::MAX))
+        let min = self.min_size();
+        self.max.map_or((u32::MAX, u32::MAX), |(mw, mh)| {
+            (mw.max(min.0), mh.max(min.1))
+        })
     }
     fn aspect_ratio(&self) -> Option<(u32, u32)> {
-        self.aspect_ratio
+        if let Some((aw, ah)) = self.aspect_ratio
+            && aw > 0
+            && ah > 0
+        {
+            return Some((aw, ah));
+        }
+        if let Some(b) = &self.host_bounds {
+            return b.effective_aspect_ratio();
+        }
+        if matches!(self.resize_policy, Some(morf::ResizePolicy::Proportional))
+            && self.base_size.0 > 0
+            && self.base_size.1 > 0
+        {
+            Some(self.base_size)
+        } else {
+            None
+        }
     }
 
     fn set_size(&mut self, width: u32, height: u32) -> bool {
@@ -1642,9 +2400,18 @@ impl Editor for PluginEditor {
         }
         // Commit-time host size: clamp to [min, max] without re-fitting aspect ratio so
         // host-negotiated sizes (e.g. VST3 checkSizeConstraint 882x313) fill the frame exactly.
-        let (w, h) = clamp_size_to_bounds((width, height), self.min, self.max, None);
+        let min = self.min_size();
+        let max = self.max.map(|(mw, mh)| (mw.max(min.0), mh.max(min.1)));
+        let (w, h) = clamp_size_to_bounds((width, height), min, max, None);
         self.size = (w, h);
-        self.notify_mailbox(|mb| mb.pending_size.store(pack_size(w, h), Ordering::Release));
+        if let Some(d) = &self.docking {
+            d.shared.note_host_logical_size((w, h));
+        }
+        let packed = pack_size(w, h);
+        self.notify_mailbox(|mb| {
+            mb.live_size.store(packed, Ordering::Release);
+            mb.pending_size.store(packed, Ordering::Release);
+        });
         true
     }
 
@@ -1654,6 +2421,7 @@ impl Editor for PluginEditor {
         }
         let clamped = factor.clamp(0.25, 8.0);
         self.scale = clamped;
+        self.host_scale_override = Some(clamped);
         self.notify_mailbox(|mb| mb.pending_scale.store(clamped.to_bits(), Ordering::Release));
     }
 
@@ -1686,7 +2454,7 @@ impl Editor for PluginEditor {
         title: &str,
         closed: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
-        self.open_floating(ParentWindow::X11(0), context, title, closed)
+        self.open_floating_parent(ParentWindow::X11(0), context, title, None, closed)
     }
     fn supports_floating_wayland(&self) -> bool {
         cfg!(target_os = "linux")
@@ -1697,7 +2465,7 @@ impl Editor for PluginEditor {
         title: &str,
         closed: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
-        self.open_floating(ParentWindow::Wayland(0), context, title, closed)
+        self.open_floating_parent(ParentWindow::Wayland(0), context, title, None, closed)
     }
     fn set_floating_title(&mut self, title: &str) {
         if let Some(ActiveEditor::Threaded { mailbox, wake, .. }) = &self.active {
@@ -1771,22 +2539,40 @@ impl Editor for PluginEditor {
 
     fn open(&mut self, parent: RawWindowHandle, context: PluginContext) {
         self.close();
+        self.sync_docking_spec();
+        let host_backend = crate::dock::HostDisplayBackend::from_raw_parent(&parent);
         let (pw, ph) = phys_size(self.size, self.scale);
         if let Some(p) = embedded_parent(parent) {
-            self.open_embedded_window(NativeWindow::open(p, pw, ph, self.title), context);
+            self.open_embedded_window_full(
+                NativeWindow::open(p, pw, ph, self.title),
+                context,
+                false,
+                host_backend,
+                None,
+            );
             return;
         }
         let Some(parent) = parent_window(parent) else {
             return eprintln!("{}: unsupported parent window handle", self.title);
         };
+        let ctx_for_dock = context.clone();
         let opts = self.open_opts(self.title.to_owned());
         self.open_threaded(parent, context, opts);
+        if let (Some(dock), Some(ActiveEditor::Threaded { wake, .. })) =
+            (&self.docking, &self.active)
+        {
+            dock.shared
+                .on_embedded_open(&ctx_for_dock, host_backend, self.size, wake.clone());
+        }
     }
 
     fn close(&mut self) {
         let Some(active) = self.active.take() else {
             return;
         };
+        if let Some(dock) = &self.docking {
+            dock.shared.on_embedded_close();
+        }
         if let Some(hook) = &self.on_wake {
             hook(None);
         }
@@ -1833,10 +2619,14 @@ impl Editor for PluginEditor {
     /// Renders one frame of the view at the current logical size and scale in a headless window
     /// (what `cargo moose screenshot` and `moose_test::assert_screenshot` capture): RGBA8 at physical size.
     fn screenshot(&mut self, params: Arc<dyn moose_params::Params>) -> Option<(Vec<u8>, u32, u32)> {
-        let view = DynView((self.build)(
-            for_test_params(params),
-            EditorWindows::new(WindowCaps::default()),
-        ));
+        let wins =
+            EditorWindows::new_with_dock(WindowCaps::default(), self.active_dock_controller());
+        let view = DynView {
+            inner: (self.build)(for_test_params(params), wins),
+            fallback_bounds: self.host_bounds,
+            suppress_host_bounds: false,
+            host_resize: None,
+        };
         // `cargo moose screenshot --scale` and `*_at_scale` set the override; a headless editor never gets a host scale.
         let scale = moose_core::screenshot::override_scale().unwrap_or(self.scale);
         let mut ed = MorfEditor::open(
@@ -1848,7 +2638,16 @@ impl Editor for PluginEditor {
             view,
         )
         .ok()?;
-        ed.set_declared_min_size(self.min);
+        if let Some(policy) = self
+            .resize_policy
+            .or_else(|| self.host_bounds.map(|b| b.policy))
+        {
+            ed.set_resize_policy(policy);
+        }
+        if let Some(us) = self.bounds_handle.user_scale_override() {
+            ed.set_user_scale_override(Some(us));
+        }
+        ed.set_declared_min_size(self.min_size());
         ed.set_max_size(self.max);
         ed.tick(1.0 / 60.0).ok()?;
         let px = ed.pixmap();
@@ -2350,5 +3149,477 @@ mod child_window_tests {
             "unclaimed key must return false"
         );
         editor.close();
+    }
+
+    #[derive(Default)]
+    struct RecordingHost {
+        rescaled: Mutex<Vec<f64>>,
+        resizes: Mutex<Vec<(u32, u32)>>,
+    }
+
+    impl moose_core::editor::EditorBridge for RecordingHost {
+        fn begin_edit(&self, _id: u32) {}
+        fn set_param(&self, _id: u32, _normalized: f64) {}
+        fn end_edit(&self, _id: u32) {}
+        fn request_resize(&self, w: u32, h: u32) -> bool {
+            lock_unpoison(&self.resizes).push((w, h));
+            true
+        }
+        fn get_param(&self, _id: u32) -> f64 {
+            0.0
+        }
+        fn get_param_plain(&self, _id: u32) -> f64 {
+            0.0
+        }
+        fn format_param(&self, _id: u32) -> String {
+            String::new()
+        }
+        fn get_meter(&self, _id: u32) -> f32 {
+            0.0
+        }
+        fn get_state(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn set_state(&self, _data: Vec<u8>) {}
+        fn transport(&self) -> Option<moose_core::TransportInfo> {
+            None
+        }
+    }
+
+    impl moose_core::editor::HostContext for RecordingHost {
+        fn window_rescaled(&self, scale: f64) {
+            lock_unpoison(&self.rescaled).push(scale);
+        }
+    }
+
+    fn recording_context() -> (Arc<RecordingHost>, PluginContext) {
+        let host = Arc::new(RecordingHost::default());
+        let params: Arc<dyn moose_params::Params> =
+            Arc::new(moose_params::DynamicParams::<0>::new());
+        let ctx = PluginContext::from_host(
+            Arc::clone(&host) as Arc<dyn moose_core::editor::HostContext>,
+            params,
+        );
+        (host, ctx)
+    }
+
+    #[test]
+    fn initial_hidpi_open_and_unsolicited_scale_changed_negotiate_with_host_context() {
+        struct BoxView;
+        impl View for BoxView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(800.0, 500.0)
+            }
+        }
+
+        let (host, ctx) = recording_context();
+        let mut editor = PluginEditor::new("HidpiNegotiation", (800, 500), (400, 250), |_| BoxView);
+
+        // Pre-DPI 1.0x open on a 2.0x Retina / Win32 monitor:
+        // NativeWindow initially opens at 800x500 pixels while reporting scale_factor() == 2.0.
+        let mut win =
+            NativeWindow::open(ParentWindow::Headless, 800, 500, "HidpiNegotiation").expect("open");
+        win.set_scale(2.0);
+        editor.open_embedded_window(Ok(win), ctx.clone());
+
+        assert_eq!(
+            editor.size(),
+            (800, 500),
+            "logical size must stay 800x500 (no 0.5x double-division)"
+        );
+        if !cfg!(target_os = "macos") {
+            assert_eq!(
+                editor.window_scale(),
+                Some(2.0),
+                "window_scale must report 2.0x for note_window_first_dpi"
+            );
+        }
+        if let Some(ActiveEditor::Embedded(slot)) = &editor.active {
+            let snap = slot
+                .with(|h| (h.ed.window().size(), h.ed.window().scale_factor()))
+                .expect("embedded slot");
+            assert_eq!(snap.0, (1600, 1000));
+            assert!((snap.1 - 2.0).abs() < 1e-6);
+
+            // Simulate unsolicited OS monitor move to 1.5x DPI (host_scale_override is None).
+            slot.with(|h| {
+                h.ed.handle_event(NativeEvent::ScaleChanged(1.5))
+                    .expect("scale 1.5");
+                h.pump(&slot.mailbox);
+            });
+        } else {
+            panic!("expected Embedded active editor");
+        }
+
+        assert_eq!(lock_unpoison(&host.rescaled).as_slice(), &[1.5]);
+        assert_eq!(lock_unpoison(&host.resizes).as_slice(), &[(800, 500)]);
+
+        // Host commits set_size(900, 600): native window physical size updates to 1350x900 @ 1.5x.
+        assert!(editor.set_size(900, 600));
+        if let Some(ActiveEditor::Embedded(slot)) = &editor.active {
+            let phys = slot.with(|h| h.ed.window().size()).expect("slot");
+            assert_eq!(phys, (1350, 900));
+        }
+        editor.close();
+
+        // Top-level floating/docked windows must NEVER inherit DAW host_scale_override.
+        editor.set_scale_factor(1.75);
+        assert!(editor.open_floating_headless(ctx, "TopFloating", Arc::new(|| {})));
+        if !cfg!(target_os = "macos") {
+            assert_eq!(
+                editor.window_scale(),
+                Some(1.0),
+                "top-level floating window must not inherit DAW host_scale_override 1.75"
+            );
+        }
+        editor.close();
+    }
+
+    #[test]
+    fn host_bounds_fixed_vs_proportional_and_dynamic_scale_sync_editor_constraints() {
+        struct PlainView;
+        impl View for PlainView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(100.0, 100.0)
+            }
+        }
+
+        // Fixed HostBounds -> can_resize() == false, min == default == max.
+        let fixed =
+            PluginEditor::from_bounds("FixedEditor", morf::HostBounds::fixed((720, 440)), |_| {
+                PlainView
+            });
+        assert!(
+            !fixed.can_resize(),
+            "HostBounds::fixed must report can_resize() == false"
+        );
+        assert!(!fixed.can_maximize());
+        assert_eq!(fixed.size(), (720, 440));
+        assert_eq!(fixed.min_size(), (720, 440));
+        assert_eq!(fixed.max_size(), (720, 440));
+        assert_eq!(fixed.aspect_ratio(), None);
+
+        // Proportional HostBounds -> can_resize() == true, aspect_ratio() auto-derived from default.
+        let prop = PluginEditor::from_bounds(
+            "PropEditor",
+            morf::HostBounds::new((960, 600), (480, 300))
+                .with_policy(morf::ResizePolicy::Proportional),
+            |_| PlainView,
+        );
+        assert!(prop.can_resize());
+        assert_eq!(prop.aspect_ratio(), Some((960, 600)));
+
+        // Explicit aspect_ratio overrides Proportional default aspect ratio.
+        let prop_override =
+            PluginEditor::new("OverrideEditor", (960, 600), (480, 300), |_| PlainView).with_bounds(
+                morf::HostBounds::new((960, 600), (480, 300))
+                    .with_policy(morf::ResizePolicy::Proportional)
+                    .with_aspect_ratio(16, 9),
+            );
+        assert_eq!(prop_override.aspect_ratio(), Some((16, 9)));
+
+        // Lock-free EditorBoundsHandle keeps Editor::min_size() synced across 1.0x -> 1.5x -> 1.0x.
+        let bounds_handle = EditorBoundsHandle::new();
+        let mut scaled = PluginEditor::from_bounds(
+            "ScaledEditor",
+            morf::HostBounds::new((800, 500), (600, 400)),
+            |_| PlainView,
+        )
+        .with_bounds_handle(bounds_handle.clone());
+        assert_eq!(scaled.min_size(), (600, 400));
+
+        let (_, ctx) = recording_context();
+        scaled.open_headless(ctx);
+        bounds_handle.set_user_scale_override(Some(1.5));
+        assert_eq!(
+            scaled.min_size(),
+            (900, 600),
+            "1.5x user_scale_override must immediately raise Editor::min_size()"
+        );
+        // Host requests 700x450 while at 1.5x -> clamped up to (900, 600).
+        assert!(scaled.set_size(700, 450));
+        assert_eq!(scaled.size(), (900, 600));
+
+        // Shrinking user_scale_override back to None (1.0x) immediately lowers min_size() to (600, 400).
+        bounds_handle.set_user_scale_override(None);
+        assert_eq!(scaled.min_size(), (600, 400));
+        assert!(scaled.set_size(700, 450));
+        assert_eq!(scaled.size(), (700, 450));
+        scaled.close();
+    }
+
+    #[test]
+    fn dock_slot_survives_editor_close_and_drop_wakes_both_and_recovers_on_native_close() {
+        use crate::dock::{
+            DockConfig, DockPersistState, DockSlot, EditorDock, EditorMode, dock_return_to_host_id,
+        };
+
+        struct DockTestView {
+            renders: Arc<AtomicUsize>,
+            wake_flag: Arc<AtomicBool>,
+        }
+
+        impl View for DockTestView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                self.renders.fetch_add(1, Ordering::SeqCst);
+                block(320.0, 180.0).fill(Color::from_rgba8(30, 120, 200, 255))
+            }
+            fn changed(&mut self) -> bool {
+                self.wake_flag.swap(false, Ordering::AcqRel)
+            }
+        }
+
+        let slot = DockSlot::new();
+        assert!(!slot.is_any_open());
+        assert_eq!(slot.active_mode(), EditorMode::Embedded);
+
+        let open_transitions = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let open_transitions_cb = Arc::clone(&open_transitions);
+        slot.on_any_open_changed(move |open| {
+            lock_unpoison(&open_transitions_cb).push(open);
+        });
+
+        let persisted = Arc::new(Mutex::new(Vec::<DockPersistState>::new()));
+        let persisted_cb = Arc::clone(&persisted);
+
+        let renders = Arc::new(AtomicUsize::new(0));
+        let seen_dock = Arc::new(Mutex::new(None::<EditorDock>));
+        let wake_flag = Arc::new(AtomicBool::new(false));
+        let emb_wakes = Arc::new(Mutex::new(0usize));
+
+        let make_editor = || {
+            let r = Arc::clone(&renders);
+            let sd = Arc::clone(&seen_dock);
+            let wf = Arc::clone(&wake_flag);
+            let p_cb = Arc::clone(&persisted_cb);
+            let ew = Arc::clone(&emb_wakes);
+            PluginEditor::from_bounds_with_windows(
+                "UniversalDockTest",
+                morf::HostBounds::new((800, 500), (480, 300)),
+                move |_ctx, wins| {
+                    *lock_unpoison(&sd) = wins.dock().cloned();
+                    DockTestView {
+                        renders: Arc::clone(&r),
+                        wake_flag: Arc::clone(&wf),
+                    }
+                },
+            )
+            .with_docking(
+                DockConfig::new(&slot)
+                    .with_headless(Some((0, 0, 1920, 1080)))
+                    .with_initial_thickness_pt(240)
+                    .with_on_persist(move |st| {
+                        lock_unpoison(&p_cb).push(st.clone());
+                    }),
+            )
+            .on_wake(move |h| {
+                if h.is_some() {
+                    *lock_unpoison(&ew) += 1;
+                }
+            })
+        };
+
+        let (_, ctx) = recording_context();
+        let mut editor = make_editor();
+        let win =
+            NativeWindow::open(ParentWindow::Headless, 800, 500, "UniversalDockTest").expect("win");
+        editor.open_embedded_window(Ok(win), ctx.clone());
+        assert!(slot.is_any_open());
+        assert!(slot.is_embedded_open());
+        assert!(!slot.is_detached_open());
+        assert_eq!(*lock_unpoison(&emb_wakes), 1);
+
+        let dock_ctrl = lock_unpoison(&seen_dock)
+            .clone()
+            .expect("EditorWindows::dock() must be Some when with_docking is configured");
+        assert_eq!(dock_ctrl.mode(), EditorMode::Embedded);
+        assert_eq!(dock_ctrl.thickness_pt(), 240);
+
+        // Detach to Docked(DockEdge::Top): detached headless docked editor opens & reserves work area,
+        // while embedded DAW editor switches to the 0 Hz "Detached — Return to Host" stub.
+        dock_ctrl.set_mode(EditorMode::Docked(morf_os::DockEdge::Top));
+        assert!(slot.wait_idle(Duration::from_secs(2)));
+        assert_eq!(
+            slot.active_mode(),
+            EditorMode::Docked(morf_os::DockEdge::Top)
+        );
+        assert!(slot.is_detached_open());
+        assert!(slot.is_reserved());
+
+        // Pump embedded DAW editor once: verify it renders the "Detached — Return to Host" button
+        // and then rests at 0 Hz idle (wants_frame == false).
+        if let Some(ActiveEditor::Embedded(emb_slot)) = &editor.active {
+            emb_slot.with(|h| {
+                h.last = h
+                    .last
+                    .checked_sub(Duration::from_millis(30))
+                    .unwrap_or(h.last);
+                h.pump(&emb_slot.mailbox);
+                assert!(
+                    h.ed.driver().ui().rect(dock_return_to_host_id()).is_some(),
+                    "embedded editor must render Detached — Return to Host stub while docked"
+                );
+                assert!(
+                    !h.ed.driver().wants_frame(),
+                    "embedded stub must be 0 Hz idle"
+                );
+            });
+        }
+
+        // Composite real-time wake rings BOTH embedded and detached editors.
+        let before_renders = renders.load(Ordering::SeqCst);
+        wake_flag.store(true, Ordering::Release);
+        slot.wake();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while renders.load(Ordering::SeqCst) <= before_renders && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            renders.load(Ordering::SeqCst) > before_renders,
+            "DockSlot::wake() must wake the detached editor"
+        );
+
+        // Live thickness update without commit does NOT persist; commit = true persists.
+        let persist_count_before = lock_unpoison(&persisted).len();
+        dock_ctrl.set_thickness_pt(300, false);
+        assert_eq!(dock_ctrl.thickness_pt(), 300);
+        assert_eq!(lock_unpoison(&persisted).len(), persist_count_before);
+        dock_ctrl.set_thickness_pt(310, true);
+        assert_eq!(dock_ctrl.thickness_pt(), 310);
+        assert_eq!(lock_unpoison(&persisted).len(), persist_count_before + 1);
+
+        // DAW closes and drops PluginEditor: DockSlot MUST keep detached window open and live!
+        editor.close();
+        drop(editor);
+        assert!(!slot.is_embedded_open());
+        assert!(
+            slot.is_detached_open() && slot.is_any_open(),
+            "DockSlot must survive Editor::close() and drop(PluginEditor)"
+        );
+
+        // Re-open embedded DAW editor while still docked, then simulate native OS CloseRequested on
+        // the detached window: must atomically revert to Embedded, persist Embedded, and wake embedded UI!
+        let mut editor2 = make_editor();
+        let win2 = NativeWindow::open(ParentWindow::Headless, 800, 500, "UniversalDockTest2")
+            .expect("win2");
+        editor2.open_embedded_window(Ok(win2), ctx);
+        assert!(slot.is_embedded_open() && slot.is_detached_open());
+
+        assert!(slot.simulate_native_close());
+        let close_deadline = Instant::now() + Duration::from_secs(2);
+        while slot.is_detached_open() && Instant::now() < close_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!slot.is_detached_open());
+        assert_eq!(slot.active_mode(), EditorMode::Embedded);
+        assert_eq!(
+            lock_unpoison(&persisted).last().map(|s| s.mode),
+            Some(EditorMode::Embedded),
+            "native close on detached window must persist EditorMode::Embedded"
+        );
+
+        // Pump embedded DAW editor: stub button must disappear as real view returns to host!
+        if let Some(ActiveEditor::Embedded(emb_slot)) = &editor2.active {
+            emb_slot.with(|h| {
+                h.last = h
+                    .last
+                    .checked_sub(Duration::from_millis(30))
+                    .unwrap_or(h.last);
+                h.pump(&emb_slot.mailbox);
+                assert!(
+                    h.ed.driver().ui().rect(dock_return_to_host_id()).is_none(),
+                    "embedded editor must restore main plugin UI after detached native close"
+                );
+            });
+        }
+
+        editor2.close();
+        drop(editor2);
+        let _ = make_editor;
+        drop(persisted_cb);
+        assert!(!slot.is_any_open());
+        assert!(!dock_ctrl.is_any_open());
+        dock_ctrl.wake();
+        slot.shutdown();
+        // Verify all captured cold closures (on_persist, on_any_open_changed, build/spec) dropped on shutdown().
+        assert_eq!(
+            Arc::strong_count(&persisted),
+            1,
+            "DockSlot::shutdown() must release captured on_persist closure"
+        );
+        assert_eq!(
+            Arc::strong_count(&open_transitions),
+            1,
+            "DockSlot::shutdown() must release captured on_any_open_changed closure"
+        );
+        assert_eq!(
+            lock_unpoison(&open_transitions).as_slice(),
+            &[true, false],
+            "is_any_open must stay true across intermediate Editor::close() while detached and only turn false when both close"
+        );
+    }
+
+    #[test]
+    fn proportional_and_weighted_editors_resized_to_2x_shrink_straight_back_to_host_bounds_min() {
+        struct FloorView;
+        impl View for FloorView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(480.0, 300.0).min_w(480.0).min_h(300.0)
+            }
+        }
+
+        for policy in [
+            morf::ResizePolicy::Proportional,
+            morf::ResizePolicy::Weighted { exponent: 0.5 },
+        ] {
+            let bounds = morf::HostBounds::new((800, 500), (480, 300)).with_policy(policy);
+            let mut editor = PluginEditor::from_bounds("Shrink2xTest", bounds, |_| FloorView);
+            let (_, ctx) = recording_context();
+            let win =
+                NativeWindow::open(ParentWindow::Headless, 800, 500, "Shrink2xTest").expect("open");
+            editor.open_embedded_window(Ok(win), ctx);
+
+            // Resize up to 2x (1600x1000) and pump frame so live_min_size is published at 2x zoom.
+            assert!(editor.set_size(1600, 1000));
+            if let Some(ActiveEditor::Embedded(slot)) = &editor.active {
+                slot.with(|h| {
+                    h.last = h
+                        .last
+                        .checked_sub(Duration::from_millis(30))
+                        .unwrap_or(h.last);
+                    h.pump(&slot.mailbox);
+                    assert_eq!(
+                        h.ed.bounded_min_size(),
+                        (480, 300),
+                        "2x resize under {policy:?} must never raise bounded_min_size above HostBounds.min"
+                    );
+                });
+            }
+            assert_eq!(
+                editor.min_size(),
+                (480, 300),
+                "Editor::min_size() at 2x under {policy:?} must stay at HostBounds.min (480, 300)"
+            );
+
+            // Shrink straight back to HostBounds.min (480, 300) in a single set_size!
+            assert!(editor.set_size(480, 300));
+            assert_eq!(editor.size(), (480, 300));
+            if let Some(ActiveEditor::Embedded(slot)) = &editor.active {
+                slot.with(|h| {
+                    h.last = h
+                        .last
+                        .checked_sub(Duration::from_millis(30))
+                        .unwrap_or(h.last);
+                    h.pump(&slot.mailbox);
+                    assert_eq!(
+                        h.ed.logical_size(),
+                        (480, 300),
+                        "subsequent tick under {policy:?} must not grow window back up from HostBounds.min"
+                    );
+                });
+            }
+            assert_eq!(editor.size(), (480, 300));
+            editor.close();
+        }
     }
 }

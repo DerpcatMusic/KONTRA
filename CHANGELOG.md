@@ -16,6 +16,13 @@ How a change gets from a pull request into the notes:
 [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-commits-and-releases).
 The hand-written notes of the 0.3 series (the previous engine) live in git history (`docs/history/CHANGELOG-0.3.md`).
 
+## 1.0.4 — 2026-12-16
+
+<!-- Categories: feat: | fix: | improvement: | optimization: -->
+- fix: **Live UI scale switching & cross-platform HiDPI window resizing** — Fixed changing UI Scale in Settings double-scaling the plugin window instead of resizing smoothly to the target percentage, updated host minimum window bounds dynamically across UI scale levels, fixed Windows CLAP and HiDPI DAW hosts leaving an unscaled border during window drags, preserved initial window dimensions on Retina/HiDPI displays, and prevented XWayland double-scaling on Linux.
+- improvement: **Accurate crash & startup-freeze diagnostics** — Eliminated false startup-freeze diagnostics after normal rendering, embedded exact build commit IDs, and deduplicated GPU fallback reports to one event per session.
+- improvement: **Cross-platform release packaging & macOS arm64 cross-builds** — Cross-compile macOS arm64 releases on Intel macOS runners to avoid free-tier capacity stalls (#928), and fix Windows standalone packaging flag and `winhttp.dll` allowlist (#927).
+
 ## 1.0.3 (2026-12-15)
 
 <!-- Categories: feat: | fix: | improvement: | optimization: -->
