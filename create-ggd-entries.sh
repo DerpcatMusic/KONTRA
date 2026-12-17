@@ -83,6 +83,14 @@ Categories=AudioVideo;Audio;Music;
 StartupNotify=true
 EOF
   echo "wrote $desktop"
+  if [ -f "$cfg" ]; then
+    local inst
+    inst=$(sed -n 's/.*"instrument"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$cfg" | head -n1)
+    if [ -n "$inst" ] && [ ! -e "$inst" ]; then
+      echo "WARNING: instrument for $name does not exist: $inst" >&2
+      echo "         Edit $cfg before launching this kit." >&2
+    fi
+  fi
 }
 
 if want_kit modern-massive; then

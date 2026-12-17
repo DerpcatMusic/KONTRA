@@ -31,10 +31,15 @@ fn dropped_on_rack(ui: &mut Ui, out: &mut Vec<Action>) {
 pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     if app.parts.is_empty() && app.loading != Some(super::Loading::New) {
         if app.single {
+            let failed = app.report.iter().rev().find(|line| !line.is_empty()).cloned();
+            let detail = failed.unwrap_or_else(|| "Loading the configured instrument…".into());
             return col![
                 spacer(),
                 title(&app.title),
-                caption("Loading the configured instrument…").fill(secondary()),
+                caption(detail.clone())
+                    .fill(secondary())
+                    .lines(6)
+                    .tip(detail),
                 spacer(),
             ]
             .gap(SPACE)

@@ -93,8 +93,8 @@ pub fn load(path: &Path) -> Option<SingleConfig> {
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         return parse_json(&text, base);
     }
-    let instrument = absolute(path);
-    let library = library_root(&instrument);
+    let instrument = prefer_existing(absolute(path));
+    let library = library_root(&instrument).map(prefer_existing);
     let name = instrument
         .file_stem()
         .map_or_else(|| "KONTRA Single".into(), |s| s.to_string_lossy().into_owned());
@@ -103,6 +103,31 @@ pub fn load(path: &Path) -> Option<SingleConfig> {
         instrument,
         library,
     })
+}
+
+/// If a config copied from another machine names `/home/<old>/…`, try the
+/// same path under this machine's `$HOME` when the original doesn't exist.
+fn rebase_home(path: &Path) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let comps: Vec<_> = path.components().collect();
+    let at = comps
+        .iter()
+        .position(|c| c.as_os_str() == "home")?;
+    let rest = comps.get(at + 2..)?;
+    let mut out = home;
+    for c in rest {
+        out.push(c.as_os_str());
+    }
+    Some(out)
+}
+
+fn prefer_existing(path: PathBuf) -> PathBuf {
+    if path.exists() {
+        return path;
+    }
+    rebase_home(&path)
+        .filter(|p| p.exists())
+        .unwrap_or(path)
 }
 
 fn absolute(path: &Path) -> PathBuf {
@@ -163,9 +188,18 @@ fn library_root(instrument: &Path) -> Option<PathBuf> {
 fn parse_json(text: &str, base: &Path) -> Option<SingleConfig> {
     let field = |names: &[&str]| names.iter().find_map(|name| json_string(text, name));
     let instrument = field(&["instrument", "nki", "path"])?;
-    let instrument = resolve(&instrument, base);
-    let lib = field(&["library", "library_folder", "root"]).map(|p| resolve(&p, base));
-    let library = lib.or_else(|| library_root(&instrument));
+    let mut instrument = prefer_existing(resolve(&instrument, base));
+    let lib = field(&["library", "library_folder", "root"])
+        .map(|p| prefer_existing(resolve(&p, base)));
+    let mut library = lib.or_else(|| library_root(&instrument));
+    if !instrument.is_file()
+        && let Some(lib) = &library
+        && lib.is_dir()
+        && let Some(found) = find_instrument(lib)
+    {
+        instrument = found;
+        library = Some(lib.clone());
+    }
     let name = field(&["name", "title"]).unwrap_or_else(|| {
         instrument
             .file_stem()
