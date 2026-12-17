@@ -2838,14 +2838,18 @@ fn about_shows_the_release_version_and_build() {
         "{}",
         b.version
     );
-    // `YYYY-MM-DD HH:MM UTC`.
-    let built = b.built.as_bytes();
-    assert_eq!(built.len(), 20, "{}", b.built);
-    assert!(
-        b.built.ends_with(" UTC") && built[4] == b'-' && built[13] == b':',
-        "{}",
-        b.built
-    );
+    // `YYYY-MM-DD HH:MM UTC` in release / CI / `SOURCE_DATE_EPOCH`, or `"dev"` locally.
+    if b.built == "dev" {
+        assert_eq!(b.revision, "dev");
+    } else {
+        let built = b.built.as_bytes();
+        assert_eq!(built.len(), 20, "{}", b.built);
+        assert!(
+            b.built.ends_with(" UTC") && built[4] == b'-' && built[13] == b':',
+            "{}",
+            b.built
+        );
+    }
     assert!(!b.revision.is_empty() && !b.target.is_empty());
     assert!(b.formats.contains("CLAP"), "{}", b.formats);
     let releases = kontra_ui::app::changelog(b.changelog);
