@@ -1730,7 +1730,10 @@ pub fn quantized_scale(scale: f64) -> f32 {
 fn quarter(scale: f64) -> f32 {
     let q = (scale * 4.).ceil() / 4.;
     if q.is_finite() {
-        q.clamp(0.25, 4.) as f32
+        // Cap decoded picture density at 2x device pixels: bigger large-kit
+        // artwork fills the GPU image atlas (and slows CPU resampling without
+        // a visible gain over the GPU's own upscale).
+        q.clamp(0.25, 2.) as f32
     } else {
         1.
     }
@@ -2326,6 +2329,7 @@ mod tests {
         );
         assert_eq!(quarter(1.23), 1.25);
         assert_eq!(quarter(1.), 1.);
+        assert_eq!(quarter(4.), 2.);
         // Shrunk by half, a flat picture stays flat.
         let grey = Image::rgba(4, 4, [90u8, 90, 90, 255].repeat(16));
         let small = grey.and_then(|i| at(i, 0.5));

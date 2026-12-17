@@ -2260,7 +2260,6 @@ dependencies = [
 [[package]]
 name = "moose-morf"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#59abcb563584d70fc3091e39b9eee5c5b071e8d3"
 dependencies = [
  "moose-core",
  "moose-params",
