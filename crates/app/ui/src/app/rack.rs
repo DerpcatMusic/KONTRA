@@ -452,7 +452,11 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
             out.push(Action::Step { part: n, by });
         }
     }
-    let save = button(ui, id("save-preset"), "Save…", false);
+    // Single-library mode hides the More menu, so offer saving here; a
+    // multi-part rack keeps the menu and its header layout.
+    let save = app
+        .single
+        .then(|| button(ui, id("save-preset"), "Save…", false));
     let save_name = named.as_deref().unwrap_or(&p.name).to_owned();
     // Kontakt's channels across its ports: Omni, then A1..A16 to D16.
     let channels = midi_channels();
@@ -578,7 +582,9 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         prev.el,
         next.el,
     ];
-    items.push(save.el);
+    if let Some(save) = &save {
+        items.push(save.el.clone());
+    }
     if let Some(bank_el) = bank_selector {
         items.push(bank_el.w(TEXT * 12.).min_w(CONTROL * 3.).shrink(1));
     }
@@ -630,7 +636,7 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         }
         items.push(m.el);
     }
-    if save.changed && edit.is_none() {
+    if save.as_ref().is_some_and(|s| s.changed) && edit.is_none() {
         edit = Some(("Save preset as…", save_name));
     }
     if let Some((pick, name)) = edit {
