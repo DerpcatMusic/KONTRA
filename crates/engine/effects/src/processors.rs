@@ -926,6 +926,38 @@ pub fn shaper(s: &ir::Shaper, rate: u32) -> Shaper {
     Shaper::new(curve(&s.curve), tone(s), rate)
 }
 
+/// A shaper whose sections zero the signal anywhere at its output stage
+/// contributes silence on the wet path (for example a disabled Supercharger
+/// GT with MIX at 0), so it neither delays nor colours the slot.
+fn shaper_silent(s: &ir::Shaper) -> bool {
+    s.sections
+        .iter()
+        .any(|(stage, section)| stage == ir::Stage::Out && section.num == [0.0; 3])
+}
+
+/// Processing latency in whole frames added by a slot's effect kind.
+/// Only oversampled nonlinear stages carry latency; parallel buses are
+/// aligned by this so a saturated parallel bus does not comb-filter the dry
+/// buses (Pop Punk's Supercharger GT on its Parallel bus).
+#[must_use]
+pub fn latency(kind: &ir::EffectKind, rate: u32) -> u32 {
+    use ir::EffectKind as K;
+    let halfband2 = kontra_dsp::drive::shaper_latency(rate);
+    let halfband = kontra_dsp::drive::halfband_latency(rate);
+    match kind {
+        K::Shaper(s) => {
+            if shaper_silent(s) { 0 } else { halfband2 }
+        }
+        K::Strip(s) => {
+            if shaper_silent(&s.shaper) { 0 } else { halfband2 }
+        }
+        K::ColorSat(_) => halfband2,
+        K::AmpStack(_) | K::Superfast100(_) | K::Chainsaw(_) | K::EpPreamps(_) | K::Fuzz(_) | K::BigFuzz(_) => halfband,
+        K::Crush(c) if c.converter.is_some() && rate <= 48_000 => halfband,
+        _ => 0,
+    }
+}
+
 pub fn tone(s: &ir::Shaper) -> drive::Tone {
     map_fields!(s => drive::Tone { pre_lowpass_hz, lowpass_hz, highpass_hz, sections })
 }

@@ -139,6 +139,51 @@ pub struct BusState {
     aim: [f32; 2],
     still: u32,
     settle: u32,
+    /// Latency-compensation delay for parallel bus racks; empty when none is
+    /// needed.
+    compensate: DelayLine,
+}
+
+/// A short ring delay aligning a bus with the slowest parallel bus rack.
+struct DelayLine {
+    buf: Box<[[f32; 2]]>,
+    at: usize,
+}
+
+impl DelayLine {
+    fn new(frames: usize) -> Self {
+        Self {
+            buf: vec![[0.0; 2]; frames].into(),
+            at: 0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, io: &mut [[f32; 2]]) {
+        let len = self.buf.len();
+        if len == 0 {
+            return;
+        }
+        for frame in io {
+            let out = self.buf[self.at];
+            self.buf[self.at] = *frame;
+            *frame = out;
+            self.at += 1;
+            if self.at == len {
+                self.at = 0;
+            }
+        }
+    }
+}
+
+/// Whole-frame processing latency of a bus's active insert rack.
+fn rack_latency(inserts: &[Option<ir::Effect>], rate: u32) -> usize {
+    inserts
+        .iter()
+        .flatten()
+        .filter(|e| !e.bypass && e.output != 0.0)
+        .map(|e| kontra_effects::processors::latency(&e.kind, rate) as usize)
+        .sum()
 }
 
 /// Longer than either fader takes to land (the 3.7 ms volume one-pole
@@ -212,18 +257,29 @@ impl BusState {
     /// ([`plan::Plan::silenced_buses`]).
     #[must_use]
     pub fn all(plan: &plan::Plan, rate: u32) -> Vec<Self> {
+        let latencies: Vec<usize> = plan
+            .buses
+            .iter()
+            .map(|b| rack_latency(&b.inserts, rate))
+            .collect();
+        let max = latencies.iter().copied().max().unwrap_or(0);
         plan.buses
             .iter()
             .zip(plan.silenced_buses())
-            .map(|(b, muted)| Self {
+            .zip(latencies)
+            .map(|((b, muted), latency)| Self {
                 muted,
-                ..Self::new(b, rate)
+                ..Self::new_with_delay(b, rate, max - latency)
             })
             .collect()
     }
 
     #[must_use]
     pub fn new(b: &plan::Bus, rate: u32) -> Self {
+        Self::new_with_delay(b, rate, 0)
+    }
+
+    fn new_with_delay(b: &plan::Bus, rate: u32, delay: usize) -> Self {
         Self {
             gain: b.gain,
             muted: false,
@@ -249,6 +305,7 @@ impl BusState {
             aim: [b.gain, b.pan],
             still: 0,
             settle: (SETTLE_S * rate as f32) as u32,
+            compensate: DelayLine::new(delay),
         }
     }
 
@@ -345,6 +402,7 @@ pub fn run(
         }
         bus.rack
             .process_with_sidechain_buses(mix, earlier, taps, live.tempo);
+        bus.compensate.process(mix);
     }
     if bus.idle(len) {
         return;
@@ -479,4 +537,80 @@ mod tests {
             collected.last().unwrap()[0]
         );
     }
+    #[test]
+    fn a_parallel_bus_with_an_oversampled_shaper_is_delay_aligned() {
+        let rate = 48_000;
+        let shaper = ir::Effect {
+            kind: ir::EffectKind::Shaper(ir::Shaper {
+                pre_lowpass_hz: None,
+                curve: ir::DriveCurve::Soft(0.5),
+                lowpass_hz: None,
+                highpass_hz: None,
+                sections: ir::Sections::NONE,
+            }),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        };
+        let mut plan = plan::Plan::new(Vec::new(), 2);
+        let second = plan.buses[0].clone();
+        plan.buses.push(second);
+        plan.buses[0].inserts = Vec::new();
+        plan.buses[1].inserts = vec![Some(shaper)];
+        let latency = rack_latency(&plan.buses[1].inserts, rate);
+        assert!(latency >= 2, "the oversampler has its group delay");
+        let buses = BusState::all(&plan, rate);
+        assert_eq!(buses[0].compensate.buf.len(), latency);
+        assert_eq!(buses[1].compensate.buf.len(), 0);
+
+        // A short disabled Strip (MIX 0: its Out section is zero) does not
+        // add wet latency to the dry buses it sits on.
+        let mut silent = ir::Shaper {
+            pre_lowpass_hz: None,
+            curve: ir::DriveCurve::Soft(0.5),
+            lowpass_hz: None,
+            highpass_hz: None,
+            sections: ir::Sections::NONE,
+        };
+        silent.sections = ir::Sections::new(
+            &[],
+            [
+                Some((
+                    ir::Stage::Out,
+                    ir::Section {
+                        hz: 1000.0,
+                        num: [0.0; 3],
+                        den: [1.0, 1.0, 0.0],
+                    },
+                )),
+                None,
+                None,
+            ],
+        );
+        let strip = ir::Effect {
+            kind: ir::EffectKind::Strip(ir::Strip {
+                compressor: ir::Compressor {
+                    threshold_db: -26.5,
+                    ratio: 1.0,
+                    knee_db: 19.0,
+                    attack_ms: 1.0,
+                    release_ms: 100.0,
+                    makeup_db: 0.0,
+                    makeup_slope: 0.0,
+                    link: true,
+                    link_mode: ir::CompLinkMode::StereoMax,
+                    mix: 1.0,
+                    detector: ir::Detector::Input,
+                    sidechain_hz: None,
+                    sidechain_bus: None,
+                },
+                shaper: silent,
+            }),
+            bypass: false,
+            output: 1.0,
+            dry: 1.0,
+        };
+        assert_eq!(rack_latency(&[Some(strip)], rate), 0);
+    }
+
 }

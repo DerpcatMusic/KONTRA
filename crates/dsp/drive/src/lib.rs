@@ -29,6 +29,18 @@ pub use fuzz::{BigFuzz, BigFuzzSettings, Fuzz, FuzzSettings};
 pub use kontra_dsp_core::{Section, Sections, Stage};
 pub use overdrive::{Overdrive, Voicing};
 pub use shaper::{Core, Curve, Outer, Shaper, Tone};
+
+/// Input-to-output delay of the 2x oversampled shaper path, in whole frames.
+#[must_use]
+pub fn shaper_latency(rate: u32) -> u32 {
+    kontra_dsp_core::simd::drive::Halfband2x::latency(rate)
+}
+
+/// Input-to-output delay of the classic 2x oversampler, in whole frames.
+#[must_use]
+pub fn halfband_latency(rate: u32) -> u32 {
+    kontra_dsp_core::Halfband::latency(rate)
+}
 pub use stage::{DcBlocker, ToneStack3};
 pub use superfast100::{Superfast100, Superfast100Settings, SuperfastChannel};
 
