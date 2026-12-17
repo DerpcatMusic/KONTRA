@@ -13,6 +13,7 @@ mod editor;
 mod folder;
 mod follow;
 mod frames;
+mod host_notes;
 mod input;
 mod look;
 mod macros;
@@ -326,6 +327,9 @@ pub struct Shared {
     /// The audio thread caught a panic in the rack's render: the block went
     /// silent. The tick tells the player, once per fault.
     fault: AtomicBool,
+    /// Piano-roll note names of the loaded single kit, and the host's
+    /// notifier for when they change.
+    host_names: host_notes::Channel,
     /// Tests only: the next render panics, as a bug in it would.
     #[cfg(test)]
     inject_panic: AtomicBool,
@@ -1128,6 +1132,7 @@ impl BackgroundTask for Tick {
         }
         // The looks the scripts sent (a native_ui rebuild among them).
         frames::time("tick", || rack.tick());
+        host_notes::refresh(&p.shared.host_names, rack);
         follow::follow(rack, browser);
         p.shared
             .scanning
@@ -1171,7 +1176,7 @@ pub struct Kontra;
 
 impl Plugin for Kontra {
     type Shared = KontraParams;
-    type MainThread = ();
+    type MainThread = host_notes::Hooks;
     type Processor = Dsp;
 
     fn bus_layouts() -> Vec<BusLayout> {
@@ -1197,7 +1202,9 @@ impl Plugin for Kontra {
         ]
     }
 
-    fn main_thread(_: &Arc<KontraParams>) {}
+    fn main_thread(shared: &Arc<KontraParams>) -> host_notes::Hooks {
+        host_notes::Hooks::new(shared.shared.host_names.clone())
+    }
 
     /// The audio side at the host's rate (allocates; main thread). The one
     /// the last deactivation parked is kept whenever its sample rate matches
@@ -1529,16 +1536,16 @@ pub struct SinglePlugin<P>(std::marker::PhantomData<P>);
 
 impl<P: SingleProfile> Plugin for SinglePlugin<P> {
     type Shared = KontraParams;
-    type MainThread = ();
+    type MainThread = host_notes::Hooks;
     type Processor = Dsp;
 
     fn bus_layouts() -> Vec<BusLayout> {
         Kontra::bus_layouts()
     }
 
-    fn main_thread(shared: &Arc<KontraParams>) {
+    fn main_thread(shared: &Arc<KontraParams>) -> host_notes::Hooks {
         single::set_profile(P::CONFIG);
-        Kontra::main_thread(shared);
+        Kontra::main_thread(shared)
     }
 
     fn activate(
