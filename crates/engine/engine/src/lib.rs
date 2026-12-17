@@ -1269,6 +1269,19 @@ impl Engine {
         }
     }
 
+    /// Maximum stereo stems the engine may route into, including stems a script
+    /// can select during the next block via `$ENGINE_PAR_OUTPUT_CHANNEL`.
+    #[must_use]
+    pub fn selectable_outputs(&self) -> usize {
+        self.graph.output_count().max(1 + self.direct_stem_mix.len())
+    }
+
+    /// Whether the engine runs any instrument script that could reroute outputs.
+    #[must_use]
+    pub fn has_scripts(&self) -> bool {
+        !self.plan.scripts.is_empty()
+    }
+
     /// Renders multi-output stereo stems (up to 16 buses: `outputs[0]` is Main Out,
     /// `outputs[1..]` are aux/stem outputs driven by [`ir::GraphNodeKind::Output`]).
     /// Zero heap allocations on the audio thread.

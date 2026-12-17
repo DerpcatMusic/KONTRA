@@ -951,9 +951,9 @@ pub fn latency(kind: &ir::EffectKind, rate: u32) -> u32 {
         K::Strip(s) => {
             if shaper_silent(&s.shaper) { 0 } else { halfband2 }
         }
-        K::ColorSat(_) => halfband2,
+        K::ColorSat(c) => if c.mix <= 0.0 { 0 } else { halfband2 },
         K::AmpStack(_) | K::Superfast100(_) | K::Chainsaw(_) | K::EpPreamps(_) | K::Fuzz(_) | K::BigFuzz(_) => halfband,
-        K::Crush(c) if c.converter.is_some() && rate <= 48_000 => halfband,
+        K::Crush(c) if c.converter.is_some() => kontra_dsp::drive::converter_latency(rate),
         _ => 0,
     }
 }

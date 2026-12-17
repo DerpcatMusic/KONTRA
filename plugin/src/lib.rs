@@ -57,24 +57,36 @@ pub const STANDALONE_BUS_LAYOUT: usize = 1;
 /// once when `ulimit -r` permits it (DAW builds leave host scheduling alone).
 #[cfg(all(feature = "standalone", target_os = "linux"))]
 fn raise_standalone_audio_priority() {
-    if std::env::var("KONTRA_STANDALONE_RT_PRIO").is_ok_and(|v| v == "off" || v == "0") {
+    use std::sync::OnceLock;
+    static PRIORITY: OnceLock<Option<i32>> = OnceLock::new();
+    // Read the environment once; later audio callbacks only read this cache.
+    let Some(prio) = *PRIORITY.get_or_init(|| {
+        let raw = std::env::var("KONTRA_STANDALONE_RT_PRIO").ok();
+        match raw.as_deref() {
+            Some("off" | "0") => None,
+            other => Some(
+                other
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .filter(|&p| (1..=98).contains(&p))
+                    .unwrap_or(80),
+            ),
+        }
+    }) else {
+        return;
+    };
+    std::thread_local! {
+        static RAISED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if RAISED.replace(true) {
         return;
     }
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let prio = std::env::var("KONTRA_STANDALONE_RT_PRIO")
-            .ok()
-            .and_then(|v| v.parse::<i32>().ok())
-            .filter(|&p| (1..=98).contains(&p))
-            .unwrap_or(80);
-        // SAFETY: pid 0 and sched_setscheduler only change the calling audio
-        // thread; failure is ignored and audio keeps running normally.
-        #[allow(unsafe_code)]
-        unsafe {
-            let param = libc::sched_param { sched_priority: prio };
-            let _ = libc::sched_setscheduler(0, libc::SCHED_FIFO, &param);
-        }
-    });
+    // SAFETY: pid 0 and sched_setscheduler only change the calling audio
+    // thread; failure is ignored and audio keeps running normally.
+    #[allow(unsafe_code)]
+    unsafe {
+        let param = libc::sched_param { sched_priority: prio };
+        let _ = libc::sched_setscheduler(0, libc::SCHED_FIFO, &param);
+    }
 }
 
 #[cfg(not(all(feature = "standalone", target_os = "linux")))]
@@ -372,7 +384,7 @@ impl Shared {
         } else if host.is_finite() && host > 0.0 {
             host
         } else {
-            120.0
+            self.host_bpm()
         }
     }
 }
@@ -1100,6 +1112,9 @@ impl BackgroundTask for Tick {
         }
         // Single-library mode: a fresh instance loads its configured
         // instrument by itself; host project state with parts wins instead.
+        if let Some(error) = crate::single::error() {
+            report.push(error.to_owned());
+        }
         if restore_has_parts {
             p.shared.single_seeded.store(true, Ordering::Release);
         } else if let Some(single) = crate::single::active()
@@ -1314,6 +1329,8 @@ impl Plugin for Kontra {
         if p.shared.shown.load(Ordering::Acquire)
             || p.shared.has_pending_work()
             || p.shared.pending_tick.load(Ordering::Acquire)
+            || (crate::single::active().is_some()
+                && !p.shared.single_seeded.load(Ordering::Acquire))
         {
             p.shared.wake_tick();
         }

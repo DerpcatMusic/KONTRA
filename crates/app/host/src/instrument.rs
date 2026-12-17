@@ -525,7 +525,7 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                         script.name.clone()
                     },
                     "KSP".to_owned(),
-                    script.source.clone(),
+                    source.into_owned(),
                 ));
                 symbols.push(compiled.symbols.clone().into_boxed_slice());
                 let start = Instant::now();

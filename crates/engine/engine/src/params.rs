@@ -966,9 +966,10 @@ impl Engine {
         };
         if let Some(bus) = bus {
             return match self.groups.get_mut(g) {
-                Some(g) => {
-                    g.bus = bus;
-                    g.direct_out = None;
+                Some(group) => {
+                    group.bus = bus;
+                    group.direct_out = None;
+                    self.retarget_group_chain(g, None, bus);
                     true
                 }
                 None => false,
@@ -977,22 +978,73 @@ impl Engine {
         // Group output channel n (1..15) is output stem n (Kontakt "Out 2"…):
         // route the group directly to that stereo stem. 0 is the main output.
         if value == 0 {
-            if let Some(g) = self.groups.get_mut(g) {
-                g.bus = 0;
-                g.direct_out = None;
+            if let Some(group) = self.groups.get_mut(g) {
+                group.bus = 0;
+                group.direct_out = None;
+                self.retarget_group_chain(g, None, 0);
                 return true;
             }
             return false;
         }
         if value > 0 && value < i32::from(crate::Plan::STEMS) {
-            if let Some(g) = self.groups.get_mut(g) {
-                g.direct_out = u8::try_from(value).ok();
-                g.bus = 0;
+            if let Some(group) = self.groups.get_mut(g) {
+                group.direct_out = u8::try_from(value).ok();
+                group.bus = 0;
                 self.has_direct_out = true;
+                let direct = group.direct_out;
+                self.retarget_group_chain(g, direct, 0);
                 return true;
             }
         }
         false
+    }
+
+    /// Keeps a group's cached effect chain attached while changing its bus or
+    /// direct output. A chain shared with other groups is never repointed; the
+    /// group switches to its preallocated private twin instead (no allocation
+    /// on the audio thread).
+    fn retarget_group_chain(&mut self, group: usize, direct: Option<u8>, bus: usize) {
+        let Some(mut chain_idx) = self
+            .group_chain
+            .get(group)
+            .copied()
+            .flatten()
+            .map(usize::from)
+        else {
+            return;
+        };
+        let exclusive = self.chains.get(chain_idx).is_some_and(|chain| {
+            chain.owner() == Some(group)
+                || self
+                    .group_chain
+                    .iter()
+                    .flatten()
+                    .filter(|&&c| usize::from(c) == chain_idx)
+                    .count()
+                    == 1
+        });
+        if !exclusive
+            && let Some(private) = self
+                .group_private
+                .get(group)
+                .copied()
+                .flatten()
+                .map(usize::from)
+        {
+            chain_idx = private;
+            if let Some(slot) = self.group_chain.get_mut(group) {
+                *slot = Some(
+                    u16::try_from(private).unwrap_or(u16::MAX),
+                );
+            }
+        }
+        let graph_mode = self.graph_groups();
+        if let Some(chain) = self.chains.get_mut(chain_idx) {
+            chain.direct_out = direct;
+            chain.bus = bus;
+            chain.to_graph_group =
+                direct.is_none() && graph_mode && chain.graph_group.is_some();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

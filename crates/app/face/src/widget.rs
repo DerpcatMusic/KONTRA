@@ -256,11 +256,17 @@ pub(super) fn widget(
     );
     // A slider's axis follows a nonzero MOUSE_BEHAVIOUR sign, but a script
     // that leaves it 0 (or unset) still lays vertical faders out as tall
-    // rectangles; keep those draggable along their long side.
+    // rectangles; keep those draggable along their long side. An axis left to
+    // layout's stock size (85x18) counts as horizontal rather than 0x18.
+    let (axis_w, axis_h) = if matches!(kind, ControlKind::Slider) {
+        (width.unwrap_or(85), height.unwrap_or(18))
+    } else {
+        (width.unwrap_or(0), height.unwrap_or(0))
+    };
     let vertical = match behaviour {
         Some(m) if m < 0 => true,
         Some(m) if m > 0 => false,
-        _ => rect.height > rect.width,
+        _ => axis_h > axis_w,
     };
     let mut ui_kind = ui_kind;
     if let ui::Kind::Slider { orientation, .. } = &mut ui_kind {
@@ -391,8 +397,8 @@ pub(super) fn widget(
     // picture along the sign's axis; a value edit in 250 points (100 %), up. Each runs
     // its callback again on release.
     // ponytail: 172 measured on the stock skin only; a picture may scale it.
-    // A slider set to 0 sweeps in no travel at all: any move takes it to
-    // an end (the same page: a drag of 30 took 0 to its top, 100).
+    // An explicit 0 behaves like unset and keeps the stock slider sweep
+    // (`a_zero_mouse_behaviour_tall_slider_is_a_vertical_slider_with_default_drag`).
     let sweep = match kind {
         ControlKind::Knob => Some(ui::Sweep::Points(KNOB_SWEEP)),
         ControlKind::Slider => Some(match behaviour {

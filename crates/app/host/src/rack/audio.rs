@@ -1323,7 +1323,12 @@ impl RackAudio {
                     add_stage(&mut stage_ns, PerfStage::ModControl, ns_since_opt(t_mod));
                 }
                 let t_eng = profiling.then(std::time::Instant::now);
-                let stems = p.engine.output_count().min(OUTPUTS);
+                let stems = if p.engine.has_scripts() {
+                    p.engine.selectable_outputs()
+                } else {
+                    p.engine.output_count()
+                }
+                .min(OUTPUTS);
                 p.engine.set_stage_timing(profiling);
                 let multi_stem = stems > 1;
                 if multi_stem {

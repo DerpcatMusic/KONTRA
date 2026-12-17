@@ -81,8 +81,7 @@ impl Rack {
             .map(|v| v.recall(of(v.script).map_or(&[], Vec::as_slice)))
             .collect();
         let mut saved_native: Vec<Saved> = (s.vars.iter())
-            .enumerate()
-            .map(|(n, v)| v.recall(&merged[n]))
+            .map(|v| v.recall(merged.get(v.script).map_or(&[][..], Vec::as_slice)))
             .collect();
         // Type 1 keeps the script's runtime state; a rebuilt engine runs init
         // again, so put the non-snapshot scalars (GGD's `$KitLock`) back too.

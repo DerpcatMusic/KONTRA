@@ -1705,72 +1705,7 @@ dependencies = [
  "png",
  "raw-window-handle",
  "rfd 0.17.2",
-]
-
-[[package]]
-name = "kontra-plugin-aggressive-rock"
-version = "1.0.3"
-dependencies = [
- "clap-sys",
- "kontra-plugin",
- "moose",
- "moose-clap",
- "moose-vst3 7.1.0",
-]
-
-[[package]]
-name = "kontra-plugin-architects"
-version = "1.0.3"
-dependencies = [
- "clap-sys",
- "kontra-plugin",
- "moose",
- "moose-clap",
- "moose-vst3 7.1.0",
-]
-
-[[package]]
-name = "kontra-plugin-modern-massive"
-version = "1.0.3"
-dependencies = [
- "clap-sys",
- "kontra-plugin",
- "moose",
- "moose-clap",
- "moose-vst3 7.1.0",
-]
-
-[[package]]
-name = "kontra-plugin-nu-metal"
-version = "1.0.3"
-dependencies = [
- "clap-sys",
- "kontra-plugin",
- "moose",
- "moose-clap",
- "moose-vst3 7.1.0",
-]
-
-[[package]]
-name = "kontra-plugin-pop-punk"
-version = "1.0.3"
-dependencies = [
- "clap-sys",
- "kontra-plugin",
- "moose",
- "moose-clap",
- "moose-vst3 7.1.0",
-]
-
-[[package]]
-name = "kontra-plugin-punkbass"
-version = "1.0.3"
-dependencies = [
- "clap-sys",
- "kontra-plugin",
- "moose",
- "moose-clap",
- "moose-vst3 7.1.0",
+ "serde_json",
 ]
 
 [[package]]

@@ -3,7 +3,7 @@
 //! the texels written since the texture last held them. RGBA8 texels are copied row-wise; R8/R16 values are packed as
 //! `(hi, lo, 0, 255)` so the shader rebuilds the exact 16-bit value (`R8` v as `(v, v)` = v·257).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use morf::image::{ImageFormat, Texels};
 use morf_hal_native::{AtlasFormat, AtlasTextureId, AtlasUploadDesc, AtlasUploadRect};
 
@@ -18,7 +18,7 @@ pub const DATA_TEXTURE_SIDE: u32 = 1024;
 type SlotKey = (u64, [u32; 4]);
 
 #[derive(Debug)]
-struct Slot { key: SlotKey, shelf: usize, at: [u32; 2], size: [u32; 2], stamp: Option<u64>, last_used: u64 }
+struct Slot { key: SlotKey, shelf: usize, at: [u32; 2], size: [u32; 2], stamp: Option<u64>, last_used: u64, pinned: bool }
 
 #[derive(Debug)]
 struct Shelf { y: u32, h: u32, cursor_x: u32, free: Vec<(u32, u32)>, live: usize }
@@ -59,14 +59,23 @@ impl Shelf {
     }
 }
 
-#[derive(Debug, Default)]
-struct ShelfAtlas<const SIDE: u32> {
+#[derive(Debug)]
+struct ShelfAtlas {
+    side: u32,
     slots: Vec<Option<Slot>>, free_slots: Vec<usize>, by_key: HashMap<SlotKey, usize>,
     shelves: Vec<Shelf>, epoch: u64, evictions: u64, resets: u64,
     staging: Vec<u8>, uploads: Vec<(AtlasUploadRect, usize)>,
 }
 
-impl<const SIDE: u32> ShelfAtlas<SIDE> {
+impl ShelfAtlas {
+    fn new(side: u32) -> Self {
+        Self {
+            side: side.max(1),
+            slots: Vec::new(), free_slots: Vec::new(), by_key: HashMap::new(),
+            shelves: Vec::new(), epoch: 0, evictions: 0, resets: 0,
+            staging: Vec::new(), uploads: Vec::new(),
+        }
+    }
     fn reset(&mut self) {
         self.slots.clear(); self.free_slots.clear(); self.by_key.clear(); self.shelves.clear();
         self.resets += 1; self.sent();
@@ -114,7 +123,8 @@ impl<const SIDE: u32> ShelfAtlas<SIDE> {
             struct ShelfItem { x0: u32, x1: u32, ev: Option<(usize, u64)> }
             let mut items: Vec<ShelfItem> = self.slots.iter().enumerate()
                 .filter_map(|(idx, s)| s.as_ref().filter(|s| s.shelf == si).map(|s| ShelfItem {
-                    x0: s.at[0], x1: s.at[0] + s.size[0], ev: (s.last_used < epoch).then_some((idx, s.last_used)),
+                    x0: s.at[0], x1: s.at[0] + s.size[0],
+                    ev: (!s.pinned && s.last_used < epoch).then_some((idx, s.last_used)),
                 }))
                 .collect();
             items.sort_unstable_by_key(|it| it.x0);
@@ -124,12 +134,19 @@ impl<const SIDE: u32> ShelfAtlas<SIDE> {
             let mut eval_seg = |s0: u32, s1: u32, evs: &[(u32, u32, usize, u64)]| {
                 if s1.saturating_sub(s0) < w { return; }
                 let (mut l, mut chosen) = (0usize, None::<(u64, usize, usize)>);
+                let mut maxq: VecDeque<(usize, u64)> = VecDeque::new();
                 for r in 0..=evs.len() {
+                    if r > 0 {
+                        let age = evs[r - 1].3;
+                        while maxq.back().is_some_and(|&(_, a)| a <= age) { maxq.pop_back(); }
+                        maxq.push_back((r - 1, age));
+                    }
                     let span_end = if r < evs.len() { evs[r].0 } else { s1 };
                     while l <= r {
                         let span_start = if l > 0 { evs[l - 1].1 } else { s0 };
                         if span_end.saturating_sub(span_start) < w { break; }
-                        let max_age = evs[l..r].iter().map(|e| e.3).max().unwrap_or(0);
+                        while maxq.front().is_some_and(|&(i, _)| i < l) { maxq.pop_front(); }
+                        let max_age = maxq.front().map_or(0, |&(_, a)| a);
                         if chosen.is_none_or(|(ba, bl, br)| (max_age, r - l) < (ba, br - bl)) { chosen = Some((max_age, l, r)); }
                         l += 1;
                     }
@@ -147,11 +164,11 @@ impl<const SIDE: u32> ShelfAtlas<SIDE> {
                     None => { eval_seg(seg_start, x0, &seg_ev); seg_ev.clear(); seg_start = x1; }
                 }
             }
-            eval_seg(seg_start, SIDE, &seg_ev);
+            eval_seg(seg_start, self.side, &seg_ev);
         }
         let (_, _, si, victims) = best?;
         for idx in victims { self.evict_slot(idx); }
-        let at = self.shelves[si].alloc(w, SIDE)?;
+        let at = self.shelves[si].alloc(w, self.side)?;
         Some((si, at))
     }
 
@@ -160,19 +177,20 @@ impl<const SIDE: u32> ShelfAtlas<SIDE> {
         let epoch = self.epoch;
         let mut cut = self.shelves.len();
         let mut top_y = self.shelves.last().map_or(0, |s| s.y + s.h);
-        while cut > 0 && top_y + h > SIDE {
+        let side = self.side;
+        while cut > 0 && top_y + h > side {
             let si = cut - 1;
-            if self.slots.iter().flatten().any(|s| s.shelf == si && s.last_used == epoch) { return None; }
+            if self.slots.iter().flatten().any(|s| s.shelf == si && (s.pinned || s.last_used == epoch)) { return None; }
             top_y = self.shelves[si].y;
             cut = si;
         }
-        if top_y + h > SIDE || cut == self.shelves.len() { return None; }
+        if top_y + h > side || cut == self.shelves.len() { return None; }
         let victims: Vec<usize> = self.slots.iter().enumerate()
             .filter_map(|(i, s)| s.as_ref().filter(|s| s.shelf >= cut).map(|_| i)).collect();
         for idx in victims { self.evict_slot(idx); }
         self.trim_empty_tail_shelves();
         let y = self.shelves.last().map_or(0, |s| s.y + s.h);
-        if y + h > SIDE { return None; }
+        if y + h > side { return None; }
         let si = self.shelves.len();
         self.shelves.push(Shelf { y, h, cursor_x: w, free: Vec::new(), live: 1 });
         Some((si, [0, y]))
@@ -181,32 +199,32 @@ impl<const SIDE: u32> ShelfAtlas<SIDE> {
     fn alloc_slot(&mut self, w: u32, h: u32) -> Option<(usize, [u32; 2])> {
         // 1. Tight-height existing shelf (`h <= sh.h <= 2*h`).
         if let Some(si) = self.shelves.iter().enumerate()
-            .filter(|(_, sh)| sh.h >= h && sh.h <= h.saturating_mul(2) && (sh.cursor_x + w <= SIDE || sh.free.iter().any(|&(_, fw)| fw >= w)))
+            .filter(|(_, sh)| sh.h >= h && sh.h <= h.saturating_mul(2) && (sh.cursor_x + w <= self.side || sh.free.iter().any(|&(_, fw)| fw >= w)))
             .min_by_key(|(_, sh)| sh.h).map(|(i, _)| i)
-            && let Some(at) = self.shelves[si].alloc(w, SIDE) { return Some((si, at)); }
+            && let Some(at) = self.shelves[si].alloc(w, self.side) { return Some((si, at)); }
         // 2. Open a fresh shelf at the bottom.
         let y = self.shelves.last().map_or(0, |sh| sh.y + sh.h);
-        if y + h <= SIDE {
+        if y + h <= self.side {
             let si = self.shelves.len();
             self.shelves.push(Shelf { y, h, cursor_x: w, free: Vec::new(), live: 1 });
             return Some((si, [0, y]));
         }
         // 3. Any existing taller shelf with free space.
         if let Some(si) = self.shelves.iter().enumerate()
-            .filter(|(_, sh)| sh.h >= h && (sh.cursor_x + w <= SIDE || sh.free.iter().any(|&(_, fw)| fw >= w)))
+            .filter(|(_, sh)| sh.h >= h && (sh.cursor_x + w <= self.side || sh.free.iter().any(|&(_, fw)| fw >= w)))
             .min_by_key(|(_, sh)| sh.h).map(|(i, _)| i)
-            && let Some(at) = self.shelves[si].alloc(w, SIDE) { return Some((si, at)); }
+            && let Some(at) = self.shelves[si].alloc(w, self.side) { return Some((si, at)); }
         // 4. LRU eviction on an existing shelf, else reclaim unpinned trailing shelves.
         self.evict_for_shelf(w, h).or_else(|| self.reclaim_tail_for_new_shelf(w, h))
     }
 
     fn place_with(&mut self, key: SlotKey, stamp: u64, stage: impl FnOnce(Option<u64>, [u32; 2], &mut Vec<u8>, &mut Vec<(AtlasUploadRect, usize)>)) -> Option<[u32; 2]> {
         let [_, _, w, h] = key.1;
-        if w == 0 || h == 0 || w > SIDE || h > SIDE { return None; }
+        if w == 0 || h == 0 || w > self.side || h > self.side { return None; }
         let epoch = self.epoch;
         let idx = if let Some(&i) = self.by_key.get(&key) { i } else {
             let (shelf, at) = self.alloc_slot(w, h)?;
-            let slot = Slot { key, shelf, at, size: [w, h], stamp: None, last_used: epoch };
+            let slot = Slot { key, shelf, at, size: [w, h], stamp: None, last_used: epoch, pinned: false };
             let i = match self.free_slots.pop() {
                 Some(i) => { self.slots[i] = Some(slot); i }
                 None => { self.slots.push(Some(slot)); self.slots.len() - 1 }
@@ -223,6 +241,12 @@ impl<const SIDE: u32> ShelfAtlas<SIDE> {
         Some(s.at)
     }
 
+    fn protect_id(&mut self, id: u64, pinned: bool) {
+        for slot in self.slots.iter_mut().flatten() {
+            if slot.key.0 == id { slot.pinned = pinned; }
+        }
+    }
+
     fn uploads(&self, texture: AtlasTextureId, format: AtlasFormat) -> impl Iterator<Item = AtlasUploadDesc<'_>> {
         self.uploads.iter().map(move |&(rect, off)| AtlasUploadDesc {
             texture, format, rect, bytes_per_row: rect.width * 4, bytes: &self.staging[off..off + (rect.width * rect.height * 4) as usize],
@@ -231,11 +255,16 @@ impl<const SIDE: u32> ShelfAtlas<SIDE> {
 }
 
 macro_rules! shelf_slots {
-    ($(#[$meta:meta])* $name:ident, $side:ident, $fmt:expr) => {
+    ($(#[$meta:meta])* $name:ident, $side:expr, $fmt:expr) => {
         $(#[$meta])*
-        #[derive(Debug, Default)]
-        pub struct $name(Box<ShelfAtlas<$side>>);
+        #[derive(Debug)]
+        pub struct $name(Box<ShelfAtlas>, u32);
+        impl Default for $name {
+            fn default() -> Self { Self(Box::new(ShelfAtlas::new($side)), $side) }
+        }
         impl $name {
+            pub fn new_side(side: u32) -> Self { Self(Box::new(ShelfAtlas::new(side)), side) }
+            #[must_use] pub fn side(&self) -> u32 { self.1 }
             pub fn reset(&mut self) { self.0.reset(); }
             pub fn begin_encode(&mut self) { self.0.begin_encode(); }
             #[must_use] pub fn is_empty(&self) -> bool { self.0.is_empty() }
@@ -244,14 +273,16 @@ macro_rules! shelf_slots {
             #[must_use] pub fn pending_bytes(&self) -> usize { self.0.staging.len() }
             pub fn uploads(&self, texture: AtlasTextureId) -> impl Iterator<Item = AtlasUploadDesc<'_>> { self.0.uploads(texture, $fmt) }
             pub fn sent(&mut self) { self.0.sent(); }
+            /// Marks resident slots of `id` as protected from ordinary LRU eviction.
+            pub fn protect_id(&mut self, id: u64, pinned: bool) { self.0.protect_id(id, pinned); }
         }
     };
 }
 
 /// The image texture's slots and the uploads not yet sent.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ImageSlots {
-    atlas: ShelfAtlas<IMAGE_TEXTURE_SIDE>,
+    atlas: Box<ShelfAtlas>,
     /// Image IDs whose texels are written directly into VRAM by GPU compute (never overwritten by CPU uploads).
     gpu_managed: Vec<u64>,
     /// GPU-managed IDs touched during the current encode pass (kept alive during stale-slot reclamation).
@@ -297,18 +328,46 @@ fn stage_texel_rect(t: &Texels, [x, y, rw, rh]: [u32; 4], at: [u32; 2], staging:
     uploads.push((AtlasUploadRect { x: at[0], y: at[1], width: rw, height: rh }, off));
 }
 
+impl Default for ImageSlots {
+    fn default() -> Self { Self::new_side(IMAGE_TEXTURE_SIDE) }
+}
+
 impl ImageSlots {
+    /// Creates image slots for an atlas of `side` texels (8192 normally, or
+    /// the hardware's smaller limit when the full atlas cannot be registered).
+    #[must_use]
+    pub fn new_side(side: u32) -> Self {
+        let side = side.max(1);
+        Self {
+            atlas: Box::new(ShelfAtlas::new(side)),
+            gpu_managed: Vec::new(),
+            touched_gpu: Vec::new(),
+            pinned_gpu: Vec::new(),
+        }
+    }
+    /// Side of the image atlas in texels.
+    #[must_use] pub fn side(&self) -> u32 { self.atlas.side }
+    /// Clears all resident slots and staged uploads; pending compute pins stay
+    /// so a mid-frame fallback retry can still write its GPU targets.
     pub fn reset(&mut self) {
         self.atlas.reset();
         self.gpu_managed.clear();
         self.touched_gpu.clear();
     }
+    /// Starts a new encode epoch: slots last used before this epoch become
+    /// eligible for LRU eviction, while protected GPU-managed slots stay.
     pub fn begin_encode(&mut self) { self.atlas.begin_encode(); }
+    /// Whether no image slot is resident in the atlas.
     #[must_use] pub fn is_empty(&self) -> bool { self.atlas.is_empty() }
+    /// Total slots evicted from the image atlas since construction.
     #[must_use] pub fn evictions(&self) -> u64 { self.atlas.evictions }
+    /// Number of times the image atlas was fully reset.
     #[must_use] pub const fn reset_count(&self) -> u64 { self.atlas.resets }
+    /// Bytes of texel data staged for the next upload.
     #[must_use] pub fn pending_bytes(&self) -> usize { self.atlas.staging.len() }
+    /// Uploads staged for the image atlas since the last [`Self::sent`].
     pub fn uploads(&self, texture: AtlasTextureId) -> impl Iterator<Item = AtlasUploadDesc<'_>> { self.atlas.uploads(texture, AtlasFormat::Rgba8Unorm) }
+    /// Acknowledges that the staged uploads were submitted to the GPU.
     pub fn sent(&mut self) { self.atlas.sent(); }
 
     /// Marks the start of a new encode pass so stale resized GPU-managed slots can be reclaimed on pressure.
@@ -337,6 +396,7 @@ impl ImageSlots {
         self.gpu_managed.retain(|&g| g != id);
         self.touched_gpu.retain(|&g| g != id);
         self.pinned_gpu.retain(|&g| g != id);
+        self.atlas.protect_id(id, false);
         let _ = self.atlas.reclaim_where(|s| s == id);
     }
 
@@ -368,11 +428,16 @@ impl ImageSlots {
         if is_gpu {
             self.mark_gpu_managed(id);
             if !self.touched_gpu.contains(&id) { self.touched_gpu.push(id); }
+            self.atlas.protect_id(id, true);
             if let Some(at) = self.atlas.place_with(key, t.version(), |_, _, _, _| {}) {
+                self.atlas.protect_id(id, true);
                 return Some(at);
             }
-            if self.reclaim_stale_gpu_slots(id) {
-                return self.atlas.place_with(key, t.version(), |_, _, _, _| {});
+            if self.reclaim_stale_gpu_slots(id)
+                && let Some(at) = self.atlas.place_with(key, t.version(), |_, _, _, _| {})
+            {
+                self.atlas.protect_id(id, true);
+                return Some(at);
             }
             return None;
         }
@@ -428,10 +493,11 @@ mod tests {
         let icon = Image::blank(32, 32, ImageFormat::Rgba8);
         let icon_origin = slots.place(&icon.texels()).expect("place ui icon");
 
-        // Simulate dragging a 1900x900 GPU-managed compute surface across 50 consecutive resizes
-        // (each minting a fresh Image::blank ID).
-        for step in 0..50u32 {
-            let spec = Image::blank(1900 + step, 900, ImageFormat::R16);
+        // Simulate dragging a large GPU-managed compute surface across consecutive
+        // resizes (each minting a fresh Image::blank ID); 4000x4000 forces the
+        // stale-slot reclamation path inside the 8192 atlas.
+        for step in 0..12u32 {
+            let spec = Image::blank(5000 + step, 4000, ImageFormat::R16);
             let spec_id = spec.texels().id();
             slots.begin_pass();
             slots.set_pending_gpu_managed([spec_id]);

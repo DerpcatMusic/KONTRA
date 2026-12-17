@@ -639,6 +639,13 @@ fn fallback_fingerprint(scene: &morf::ResolvedScene, why: Fallback) -> u64 {
                 }
             }
         }
+        Fallback::Shaders => {
+            for cmd in &scene.commands {
+                if let morf::PaintCmd::Shader { shader, .. } = cmd {
+                    h = mix_u64(h, shader.id);
+                }
+            }
+        }
         Fallback::GlyphCurves => {
             for cmd in &scene.commands {
                 if let morf::PaintCmd::Text {
@@ -1037,23 +1044,43 @@ fn platform_driver_fingerprint() -> (&'static str, DriverFingerprint) {
     (backend, fp)
 }
 
-fn register_default_atlases(gpu: &mut GpuPresenter) -> Result<(), (AtlasTextureId, FfiError)> {
+fn register_default_atlases(
+    gpu: &mut GpuPresenter,
+) -> Result<u32, (AtlasTextureId, FfiError)> {
     let images_storage = gpu.supports_compute();
-    let descs = [
-        AtlasTextureDesc::glyph_curves(AtlasTextureId::GLYPH_CURVES),
-        AtlasTextureDesc::color_ramp(AtlasTextureId::COLOR_RAMP),
-        AtlasTextureDesc::images(AtlasTextureId::IMAGES, crate::images::IMAGE_TEXTURE_SIDE)
-            .with_storage(images_storage),
-        AtlasTextureDesc::shader_data(
-            AtlasTextureId::SHADER_DATA,
-            crate::images::DATA_TEXTURE_SIDE,
-        ),
-    ];
-    for desc in descs {
-        let id = desc.id;
-        gpu.register_atlas(desc).map_err(|err| (id, err))?;
+    for side in [crate::images::IMAGE_TEXTURE_SIDE, 4096] {
+        let descs = [
+            AtlasTextureDesc::images(AtlasTextureId::IMAGES, side)
+                .with_storage(images_storage),
+            AtlasTextureDesc::glyph_curves(AtlasTextureId::GLYPH_CURVES),
+            AtlasTextureDesc::color_ramp(AtlasTextureId::COLOR_RAMP),
+            AtlasTextureDesc::shader_data(
+                AtlasTextureId::SHADER_DATA,
+                crate::images::DATA_TEXTURE_SIDE,
+            ),
+        ];
+        let mut fallback = None;
+        for desc in descs {
+            let id = desc.id;
+            if let Err(err) = gpu.register_atlas(desc) {
+                if id == AtlasTextureId::IMAGES && side > 4096 {
+                    // Adapters only guaranteed to support 4096 can reject the
+                    // 8192 atlas; retry the registry at the hardware limit
+                    // instead of dropping the whole editor to CPU rendering.
+                    fallback = Some(err);
+                    break;
+                }
+                return Err((id, err));
+            }
+        }
+        if fallback.is_none() {
+            return Ok(side);
+        }
     }
-    Ok(())
+    Err((
+        AtlasTextureId::IMAGES,
+        FfiError::Backend("registered atlas exceeds device image limits".into()),
+    ))
 }
 
 #[inline(never)]
@@ -1377,20 +1404,26 @@ impl<V: View> MorfEditor<V> {
             &format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
         );
         let mut fallbacks = FallbackCounts::default();
-        if !gpu_force_cpu && let Err((atlas_id, err)) = register_default_atlases(&mut gpu) {
-            fallbacks.surface_attach_failed += 1;
-            let detail = format!(
-                "atlas {:?} ({:?}): {err}",
-                atlas_id,
-                gpu.capabilities().backend
-            );
-            diagnostics::log_event("error", "gpu.atlas_register_failed", &detail);
-            moose_core::diagnostics::record_gpu_failure("gpu.atlas_register_failed", &detail);
-            eprintln!("morf GPU atlas registration failed ({detail})");
-            if morf_hal_native::gpu_required() {
-                return Err(WindowError::PresentFailed);
+        let mut image_atlas_side = crate::images::IMAGE_TEXTURE_SIDE;
+        if !gpu_force_cpu {
+            match register_default_atlases(&mut gpu) {
+                Ok(side) => image_atlas_side = side,
+                Err((atlas_id, err)) => {
+                    fallbacks.surface_attach_failed += 1;
+                    let detail = format!(
+                        "atlas {:?} ({:?}): {err}",
+                        atlas_id,
+                        gpu.capabilities().backend
+                    );
+                    diagnostics::log_event("error", "gpu.atlas_register_failed", &detail);
+                    moose_core::diagnostics::record_gpu_failure("gpu.atlas_register_failed", &detail);
+                    eprintln!("morf GPU atlas registration failed ({detail})");
+                    if morf_hal_native::gpu_required() {
+                        return Err(WindowError::PresentFailed);
+                    }
+                    gpu_force_cpu = true;
+                }
             }
-            gpu_force_cpu = true;
         }
         let has_native_surface = window.raw_surface_handle().is_some();
         let display_hz = window.refresh_hz().round().clamp(0.0, f64::from(u32::MAX)) as u32;
@@ -1483,6 +1516,7 @@ impl<V: View> MorfEditor<V> {
             }
         }
         let mut gpu_encoder = GpuSceneEncoder::new();
+        gpu_encoder.set_image_side(image_atlas_side);
         gpu_encoder.set_persistent_records(
             !gpu_force_cpu && gpu.capabilities().backend != GpuActiveBackend::ParallelCpu,
         );

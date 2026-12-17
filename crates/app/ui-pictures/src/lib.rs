@@ -51,6 +51,9 @@ enum Done {
         Option<Arc<Image>>,
     ),
     Outline(AssetRef, Option<Font>),
+    /// A resize-superseded job that decoded nothing; remove its pending slot so
+    /// returning to that scale can enqueue a fresh decode.
+    Cancelled(AssetRef, u32, f32, Option<(u32, u32)>),
 }
 
 /// A picture font's 256 glyphs, in Windows-1252 order.
@@ -461,7 +464,7 @@ impl Pictures {
                             }
                         }
                         let result = if skip {
-                            Done::Image(job.asset, job.frame, job.scale, job.target_size, false, None)
+                            Done::Cancelled(job.asset, job.frame, job.scale, job.target_size)
                         } else {
                             run_job(job, &reader, &path_sheets, look)
                         };
@@ -570,6 +573,34 @@ impl Pictures {
         scale: f64,
         target_size: Option<(u32, u32)>,
     ) -> Option<Arc<Image>> {
+        self.frame_density_at_size_for(widget_key, asset, path, meta, n, scale, target_size)
+            .map(|(image, _)| image)
+    }
+
+    /// Like [`Self::frame`], also reporting the density of the image actually
+    /// returned when a pending decode falls back to another cached scale.
+    pub fn frame_with_density(
+        &mut self,
+        asset: AssetRef,
+        path: &str,
+        meta: ImageMeta,
+        n: usize,
+        scale: f64,
+    ) -> Option<(Arc<Image>, f32)> {
+        self.frame_density_at_size_for(None, asset, path, meta, n, scale, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn frame_density_at_size_for(
+        &mut self,
+        widget_key: Option<u64>,
+        asset: AssetRef,
+        path: &str,
+        meta: ImageMeta,
+        n: usize,
+        scale: f64,
+        target_size: Option<(u32, u32)>,
+    ) -> Option<(Arc<Image>, f32)> {
         self.bind(asset, path);
         let scale = quarter(scale);
         let sb = scale.to_bits();
@@ -591,7 +622,7 @@ impl Pictures {
                 Some(Some(image)) => {
                     let hit = Arc::clone(image);
                     self.remember_widget(widget_key, asset, sb, &hit);
-                    return Some(hit);
+                    return Some((hit, scale));
                 }
                 Some(None) => {}
                 None => {
@@ -615,7 +646,7 @@ impl Pictures {
                 }
             }
             if let Some(hit) = self.ready.get(&(asset, n, sb)).and_then(Option::as_ref) {
-                return Some(Arc::clone(hit));
+                return Some((Arc::clone(hit), scale));
             }
             return self.pending_fallback(widget_key, asset, n, sb);
         }
@@ -623,7 +654,7 @@ impl Pictures {
             Some(Some(image)) => {
                 let hit = Arc::clone(image);
                 self.remember_widget(widget_key, asset, sb, &hit);
-                return Some(hit);
+                return Some((hit, scale));
             }
             Some(None) => {}
             None => {
@@ -672,16 +703,17 @@ impl Pictures {
         asset: AssetRef,
         frame: u32,
         wanted: f32,
-    ) -> Option<Arc<Image>> {
+    ) -> Option<(Arc<Image>, f32)> {
         self.ready
             .keys()
             .filter(|(a, f, _)| *a == asset && *f == frame)
             .filter_map(|key| {
                 let img = self.ready.get(key).and_then(Option::as_ref)?;
-                Some(((f32::from_bits(key.2) - wanted).abs(), Arc::clone(img)))
+                let density = f32::from_bits(key.2);
+                Some(((density - wanted).abs(), Arc::clone(img), density))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, img)| img)
+            .map(|(_, img, density)| (img, density))
     }
 
     fn pending_fallback(
@@ -690,37 +722,39 @@ impl Pictures {
         asset: AssetRef,
         frame: u32,
         sb: u32,
-    ) -> Option<Arc<Image>> {
+    ) -> Option<(Arc<Image>, f32)> {
         let wanted = f32::from_bits(sb);
         // Prefer the same frame at any previously decoded scale, then the
         // last image seen for this asset, then a widget's last image. This
         // keeps a resize visually continuous while the new scale decodes.
-        if let Some(img) = self.nearest_scaled(asset, frame, wanted) {
-            return Some(img);
+        if let Some(hit) = self.nearest_scaled(asset, frame, wanted) {
+            return Some(hit);
         }
         if widget_key.is_none()
-            && let Some((_, img)) = self
+            && let Some((_, (img, density))) = self
                 .last
                 .iter()
                 .filter(|((a, _), _)| *a == asset)
+                .map(|(key, img)| (key, (img, f32::from_bits(key.1))))
                 .min_by(|((_, sa), _), ((_, sb), _)| {
                     (f32::from_bits(*sa) - wanted)
                         .abs()
                         .total_cmp(&(f32::from_bits(*sb) - wanted).abs())
                 })
         {
-            return Some(Arc::clone(img));
+            return Some((Arc::clone(img), density));
         }
         widget_key.and_then(|wk| {
             self.widget_last
                 .iter()
                 .filter(|((w, a, _), _)| *w == wk && *a == asset)
-                .min_by(|((_, _, sa), _), ((_, _, sb), _)| {
+                .map(|(key, img)| ((key.2), img))
+                .min_by(|(sa, _), (sb, _)| {
                     (f32::from_bits(*sa) - wanted)
                         .abs()
                         .total_cmp(&(f32::from_bits(*sb) - wanted).abs())
                 })
-                .map(|(_, img)| Arc::clone(img))
+                .map(|(sb, img)| (Arc::clone(img), f32::from_bits(sb)))
         })
     }
 
@@ -730,7 +764,7 @@ impl Pictures {
         while let Ok((path, done)) = self.done.try_recv() {
             self.pending = self.pending.saturating_sub(1);
             let asset = match &done {
-                Done::Image(a, ..) | Done::Outline(a, _) => *a,
+                Done::Image(a, ..) | Done::Outline(a, _) | Done::Cancelled(a, ..) => *a,
             };
             // A decode of the file the asset named before a swap.
             if self.paths.get(&asset).is_some_and(|p| *p != path) {
@@ -758,6 +792,14 @@ impl Pictures {
                         self.sized.insert((asset, n, sb, tw, th), image);
                     } else {
                         self.ready.insert((asset, n, sb), image);
+                    }
+                }
+                Done::Cancelled(asset, n, scale, target_size) => {
+                    let sb = scale.to_bits();
+                    if let Some((tw, th)) = target_size {
+                        self.sized.remove(&(asset, n, sb, tw, th));
+                    } else {
+                        self.ready.remove(&(asset, n, sb));
                     }
                 }
             }

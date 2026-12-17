@@ -89,74 +89,128 @@ pub fn translate_xml(
 
 /// DecentSampler accepts attributes without whitespace between them
 /// (`seqPosition="1"path="..."`, seen in Axure GMP); insert the missing space
-/// so a strict XML parser reads the same document.
+/// so a strict XML parser reads the same document. Only element start tags are
+/// touched; comments, CDATA, processing instructions and declarations are
+/// skipped so their text cannot leak quote state into later tags.
 fn relaxed_xml(xml: &str) -> Cow<'_, str> {
+    #[derive(Clone, Copy)]
+    enum Ctx {
+        Text,
+        Tag,
+        Comment,
+        Cdata,
+        Pi,
+        Decl,
+    }
     let bytes = xml.as_bytes();
-    let mut changed = false;
-    let (mut in_tag, mut quote) = (false, None::<u8>);
-    for (i, &b) in bytes.iter().enumerate() {
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
+    let mut inserts: Vec<usize> = Vec::new();
+    let (mut ctx, mut quote) = (Ctx::Text, None::<u8>);
+    let begins = |i: usize, lit: &[u8]| bytes.get(i..i + lit.len()) == Some(lit);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match ctx {
+            Ctx::Text => {
+                if begins(i, b"<!--") {
+                    ctx = Ctx::Comment;
+                    i += 4;
+                    continue;
+                }
+                if begins(i, b"<![CDATA[") {
+                    ctx = Ctx::Cdata;
+                    i += 9;
+                    continue;
+                }
+                if begins(i, b"<?") {
+                    ctx = Ctx::Pi;
+                    i += 2;
+                    continue;
+                }
+                if begins(i, b"<!") {
+                    ctx = Ctx::Decl;
+                    i += 2;
+                    continue;
+                }
+                if b == b'<' {
+                    let next = bytes.get(i + 1).copied();
+                    if next.is_some_and(|n| n.is_ascii_alphabetic() || matches!(n, b'_' | b':')) {
+                        ctx = Ctx::Tag;
+                    } else {
+                        // Closing tag or other markup: skip to its `>`.
+                        ctx = Ctx::Decl;
+                    }
+                }
+                i += 1;
             }
-            continue;
-        }
-        if !in_tag {
-            if b == b'<' {
-                in_tag = true;
+            Ctx::Tag => {
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else {
+                    match b {
+                        b'"' | b'\'' => quote = Some(b),
+                        b'>' => ctx = Ctx::Text,
+                        _ if (b.is_ascii_alphabetic() || b == b'_' || b == b':')
+                            && i > 0
+                            && matches!(bytes[i - 1], b'"' | b'\'') =>
+                        {
+                            inserts.push(i);
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
             }
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'>' => in_tag = false,
-            _ if (b.is_ascii_alphabetic() || b == b'_' || b == b':')
-                && i > 0
-                && matches!(bytes[i - 1], b'"' | b'\'') =>
-            {
-                changed = true;
+            Ctx::Comment => {
+                if begins(i, b"-->") {
+                    ctx = Ctx::Text;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
             }
-            _ => {}
+            Ctx::Cdata => {
+                if begins(i, b"]]>") {
+                    ctx = Ctx::Text;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            Ctx::Pi => {
+                if begins(i, b"?>") {
+                    ctx = Ctx::Text;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            Ctx::Decl => {
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else if matches!(b, b'"' | b'\'') {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    ctx = Ctx::Text;
+                }
+                i += 1;
+            }
         }
     }
-    if !changed {
+    if inserts.is_empty() {
         return Cow::Borrowed(xml);
     }
-    let mut out = Vec::with_capacity(bytes.len() + 16);
-    let (mut in_tag, mut quote) = (false, None::<u8>);
+    let mut out = Vec::with_capacity(bytes.len() + inserts.len());
+    let mut next = 0;
     for (i, &b) in bytes.iter().enumerate() {
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
-            out.push(b);
-            continue;
+        if inserts.get(next) == Some(&i) {
+            out.push(b' ');
+            next += 1;
         }
-        if !in_tag {
-            if b == b'<' {
-                in_tag = true;
-            }
-            out.push(b);
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => {
-                quote = Some(b);
-                out.push(b);
-            }
-            b'>' => {
-                in_tag = false;
-                out.push(b);
-            }
-            _ if (b.is_ascii_alphabetic() || b == b'_' || b == b':')
-                && i > 0
-                && matches!(bytes[i - 1], b'"' | b'\'') =>
-            {
-                out.push(b' ');
-                out.push(b);
-            }
-            _ => out.push(b),
-        }
+        out.push(b);
     }
     // Only ASCII spaces were inserted, so the bytes remain valid UTF-8.
     Cow::Owned(String::from_utf8(out).unwrap_or_else(|_| xml.to_owned()))
@@ -340,12 +394,13 @@ mod format_tests {
 
     #[test]
     fn accepts_attributes_without_whitespace_and_keeps_utf8() {
-        let xml = "<DecentSampler><groups>\u{e9}<group><sample rootNote=\"60\"path=\"caf\u{e9}.wav\"/></group></groups></DecentSampler>";
+        let xml = "<DecentSampler><!-- don't break --><groups>\u{e9}<group><sample rootNote=\"60\"path=\"caf\u{e9}.wav\" volume=\"0.5\"/></group></groups></DecentSampler>";
         let inst = translate_xml(xml, Path::new("/tmp"), &|_| {
             Err(io::Error::new(io::ErrorKind::NotFound, "missing"))
         })
         .unwrap();
         assert_eq!(inst.groups.len(), 1);
         assert_eq!(inst.groups[0].zones.len(), 1);
+        assert_eq!(inst.samples[0].file, Path::new("/tmp/caf\u{e9}.wav"));
     }
 }

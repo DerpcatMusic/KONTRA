@@ -222,7 +222,8 @@ impl MidiObject {
         if smf.events.iter().any(|e| {
             e.track.checked_add(track_by).is_none()
                 || offset(e.pos).is_none()
-                || offset(to_kontakt(e.pos).unwrap_or(i32::MAX)).is_none()
+                || to_kontakt(e.pos).is_none()
+                || to_kontakt(e.pos).and_then(offset).is_none()
                 || to_kontakt(e.length.max(0)).is_none()
         }) {
             return false;
@@ -231,7 +232,7 @@ impl MidiObject {
         let mut spans = std::mem::take(&mut self.spans);
         spans.clear();
         for e in &smf.events {
-            let pos = offset(to_kontakt(e.pos).unwrap_or(0)).unwrap_or(0);
+            let pos = to_kontakt(e.pos).and_then(offset).unwrap_or(0);
             let len = to_kontakt(e.length.max(0)).unwrap_or(0);
             let (track, from, to) = (e.track + track_by, pos, pos.saturating_add(len));
             match spans.iter_mut().find(|s| s.0 == track) {
@@ -259,7 +260,7 @@ impl MidiObject {
         for e in smf.events {
             let id = self.next_id;
             self.next_id += 1;
-            let pos = offset(to_kontakt(e.pos).unwrap_or(0)).unwrap_or(0);
+            let pos = to_kontakt(e.pos).and_then(offset).unwrap_or(0);
             let length = to_kontakt(e.length.max(0)).unwrap_or(0);
             self.events.push(Event {
                 id,

@@ -14,6 +14,7 @@ morf-hal-native = { git = "https://github.com/Matari-Audio/MORF", branch = "v2" 
 morf-os = { git = "https://github.com/Matari-Audio/MORF", branch = "v2" }
 moose-core = { git = "https://github.com/Matari-Audio/moose" }
 moose-params = { git = "https://github.com/Matari-Audio/moose" }
+morf-shade-compiler = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", optional = true }
 
 [features]
 default = ["native-gpu"]
@@ -23,4 +24,4 @@ vulkan-ffi = ["morf-hal-native/vulkan-ffi"]
 metal-ffi = ["morf-hal-native/metal-ffi"]
 d3d11-ffi = ["morf-hal-native/d3d11-ffi"]
 scene3d = ["morf-hal-native/scene3d"]
-hot-reload = []
+hot-reload = ["dep:morf-shade-compiler"]

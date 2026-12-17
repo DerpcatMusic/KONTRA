@@ -10,19 +10,14 @@ import subprocess
 
 
 def binaries(platform, bundles, installed=False):
+    vst3 = {
+        "linux-x86_64": "Contents/x86_64-linux/KONTRA.so",
+        "windows-x86_64": "Contents/x86_64-win/KONTRA.vst3",
+    }[platform]
     clap_root = bundles / "CLAP" if installed else bundles
     vst3_root = bundles / "VST3" if installed else bundles
-    out = []
-    if platform == "linux-x86_64":
-        for path in sorted(clap_root.glob("*.clap")):
-            out.append((path, "clap_entry"))
-        for directory in sorted(vst3_root.glob("*.vst3")):
-            for path in sorted((directory / "Contents" / "x86_64-linux").glob("*.so")):
-                out.append((path, "GetPluginFactory"))
-    else:
-        out.append((clap_root / "KONTRA.clap", "clap_entry"))
-        out.append((vst3_root / "KONTRA.vst3" / "Contents" / "x86_64-win" / "KONTRA.vst3", "GetPluginFactory"))
-    return out
+    return [(clap_root / "KONTRA.clap", "clap_entry"),
+            (vst3_root / "KONTRA.vst3" / vst3, "GetPluginFactory")]
 
 
 def find_dumpbin():

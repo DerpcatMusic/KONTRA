@@ -158,6 +158,11 @@ pub(super) fn view(
                 scale,
                 Some(&face.pictures),
                 &mut face.gesture,
+                if single {
+                    kontra_ui_view::GeometryMode::Exact
+                } else {
+                    kontra_ui_view::GeometryMode::Snapped
+                },
             );
             // A drum's right-click opens the menu the tray shows, as the
             // tray's dropdown: its face menu is hidden, so it has no anchor of

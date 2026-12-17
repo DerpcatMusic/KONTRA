@@ -14,6 +14,7 @@ use morf::prelude::*;
 
 pub mod files;
 mod plan;
+pub use plan::GeometryMode;
 mod shape;
 mod stock;
 pub mod theme;
@@ -88,6 +89,7 @@ pub fn hit_test_alpha(
     scale: f64,
     pictures: &Pictures,
     local: Vec2,
+    mode: plan::GeometryMode,
 ) -> Option<(model::WidgetRef, (f64, f64))> {
     if scale <= 0.0 || !scale.is_finite() {
         return None;
@@ -117,8 +119,18 @@ pub fn hit_test_alpha(
             continue;
         };
         let raw = tree.page_rect(idx);
-        let edges = plan::snapped(raw.x, raw.y + above, raw.width, raw.height, scale);
-        let pic_size = plan::picture_size(tree, w, raw, hit_img, meta, above, scale, true);
+        let edges = match mode {
+            plan::GeometryMode::Snapped => {
+                plan::snapped(raw.x, raw.y + above, raw.width, raw.height, scale)
+            }
+            plan::GeometryMode::Exact => model::Rect {
+                x: raw.x * scale,
+                y: (raw.y + above) * scale,
+                width: raw.width * scale,
+                height: raw.height * scale,
+            },
+        };
+        let pic_size = plan::picture_size(tree, w, raw, hit_img, meta, above, scale, mode);
         let rx = edges.x + f64::from(hit_img.inset[0]) * scale;
         let ry = edges.y + f64::from(hit_img.inset[1]) * scale;
         let (rw, rh) = (pic_size.width, pic_size.height);
@@ -210,6 +222,7 @@ fn pointer_states(
     scale: f64,
     pictures: &Pictures,
     flashed: Option<model::WidgetRef>,
+    mode: plan::GeometryMode,
 ) -> (
     Vec<model::WidgetRef>,
     Vec<model::WidgetRef>,
@@ -253,7 +266,7 @@ fn pointer_states(
         let active = ui.active(&pid);
         if (ui.hovered(&pid) || active)
             && let Some(local) = ui.local_pos(&pid)
-            && let Some((hit, _)) = hit_test_alpha(tree, page, scale, pictures, local)
+            && let Some((hit, _)) = hit_test_alpha(tree, page, scale, pictures, local, mode)
         {
             hovered_alpha = Some(hit);
             hovered.push(hit);
@@ -430,7 +443,7 @@ pub fn page_as_flashed(
         device_scale(),
         look,
         flashed,
-        true,
+        plan::GeometryMode::Snapped,
     )
 }
 
@@ -457,7 +470,7 @@ pub fn page_as_flashed_exact(
         device_scale(),
         look,
         flashed,
-        false,
+        plan::GeometryMode::Exact,
     )
 }
 
@@ -484,7 +497,7 @@ pub fn page_at_device_scale(
         device_pixel_ratio,
         look,
         flashed,
-        true,
+        plan::GeometryMode::Snapped,
     )
 }
 
@@ -499,7 +512,7 @@ fn page_at_device_scale_impl(
     device_pixel_ratio: f64,
     look: Presentation,
     flashed: Option<model::WidgetRef>,
-    snap: bool,
+    mode: plan::GeometryMode,
 ) -> (El, usize) {
     let bare = look == Presentation::Kontra;
     let any_alpha = tree
@@ -507,11 +520,12 @@ fn page_at_device_scale_impl(
         .iter()
         .any(|w| w.page == page && has_alpha_hit(w));
     let (pressed, hovered, hovered_alpha) =
-        pointer_states(ui, face, tree, page, scale, pictures, flashed);
-    let Some(plan) = (if snap {
-        plan::page(tree, page, bare, scale, (&pressed, &hovered))
-    } else {
-        plan::page_exact(tree, page, bare, scale, (&pressed, &hovered))
+        pointer_states(ui, face, tree, page, scale, pictures, flashed, mode);
+    let Some(plan) = (match mode {
+        plan::GeometryMode::Snapped => plan::page(tree, page, bare, scale, (&pressed, &hovered)),
+        plan::GeometryMode::Exact => {
+            plan::page_exact(tree, page, bare, scale, (&pressed, &hovered))
+        }
     }) else {
         return (block(0., 0.), 0);
     };
@@ -546,10 +560,10 @@ fn page_at_device_scale_impl(
     {
         let b = &p.background;
         let skin = (b.frame, b.top_row(), b.offset_y);
-        let decoded_scale = f64::from(kontra_ui_pictures::quantized_scale(device));
         let mut tiles: Vec<(Arc<kontra_ui_pictures::Image>, f64, f64, f32)> = Vec::new();
         for (n, y) in wallpaper(skin, meta.size.map_or(0., |s| s.height), meta.frames) {
-            if let Some(img) = pictures.frame(a, path, meta, n, device) {
+            if let Some((img, density)) = pictures.frame_with_density(a, path, meta, n, device) {
+                let decoded_scale = f64::from(density);
                 let intrinsic = meta.size.unwrap_or(model::Size {
                     width: f64::from(img.width) / decoded_scale,
                     height: f64::from(img.height) / decoded_scale,
@@ -877,7 +891,10 @@ fn page_at_device_scale_impl(
         };
         let (x, y) = if let Some(host_ref) = host {
             let rel = tree.rect_in_ancestor(n, host_ref);
-            ((rel.x * scale).round(), (rel.y * scale).round())
+            match mode {
+                plan::GeometryMode::Snapped => ((rel.x * scale).round(), (rel.y * scale).round()),
+                plan::GeometryMode::Exact => (rel.x * scale, rel.y * scale),
+            }
         } else {
             (r.x, r.y)
         };
@@ -2468,21 +2485,21 @@ mod lifecycle_memo_tests {
 
         // With value=1 (frame 1 opaque): inside inset rect (14..94, 22..62) hits; outside misses.
         assert!(
-            hit_test_alpha(&tree, PageRef(0), 1.0, &pics, Vec2::new(50.0, 40.0)).is_some(),
+            hit_test_alpha(&tree, PageRef(0), 1.0, &pics, Vec2::new(50.0, 40.0), GeometryMode::Snapped).is_some(),
             "active frame 1 must hit inside authored+inset rect"
         );
         assert!(
-            hit_test_alpha(&tree, PageRef(0), 1.0, &pics, Vec2::new(12.0, 40.0)).is_none(),
+            hit_test_alpha(&tree, PageRef(0), 1.0, &pics, Vec2::new(12.0, 40.0), GeometryMode::Snapped).is_none(),
             "inset must shift hit-test left edge from 10 to 14"
         );
         assert!(
-            hit_test_alpha(&tree, PageRef(0), 1.0, &pics, Vec2::new(120.0, 40.0)).is_none(),
+            hit_test_alpha(&tree, PageRef(0), 1.0, &pics, Vec2::new(120.0, 40.0), GeometryMode::Snapped).is_none(),
             "must NOT hit out to meta.size width 200"
         );
         // With value=0 (frame 0 transparent): StripMode selects frame 0 -> misses!
         tree.widgets[0].value = Some(model::Value::Integer(0));
         assert!(
-            hit_test_alpha(&tree, PageRef(0), 1.0, &pics, Vec2::new(50.0, 40.0)).is_none(),
+            hit_test_alpha(&tree, PageRef(0), 1.0, &pics, Vec2::new(50.0, 40.0), GeometryMode::Snapped).is_none(),
             "dynamic StripMode frame 0 is transparent and must miss"
         );
     }

@@ -41,6 +41,18 @@ pub fn shaper_latency(rate: u32) -> u32 {
 pub fn halfband_latency(rate: u32) -> u32 {
     kontra_dsp_core::Halfband::latency(rate)
 }
+
+/// Input-to-output delay of the modelled converter in whole host frames: its
+/// dry ring holds eight core frames, which is four host frames inside the 2x
+/// halfband below 48 kHz and eight frames without it above.
+#[must_use]
+pub fn converter_latency(rate: u32) -> u32 {
+    if rate <= 48_000 {
+        halfband_latency(rate) + 4
+    } else {
+        8
+    }
+}
 pub use stage::{DcBlocker, ToneStack3};
 pub use superfast100::{Superfast100, Superfast100Settings, SuperfastChannel};
 

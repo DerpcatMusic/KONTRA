@@ -635,7 +635,16 @@ pub fn read(
     scale: f64,
     g: &mut Gesture,
 ) -> (Vec<Edit>, Option<El>) {
-    read_with_pictures(ui, face, tree, page, scale, None, g)
+    read_with_pictures(
+        ui,
+        face,
+        tree,
+        page,
+        scale,
+        None,
+        g,
+        kontra_ui_view::GeometryMode::Snapped,
+    )
 }
 
 /// Like [`read`], using decoded `pictures` for alpha-threshold hit shapes (`HitShape::Alpha`).
@@ -647,6 +656,7 @@ pub fn read_with_pictures(
     scale: f64,
     pictures: Option<&crate::Pictures>,
     g: &mut Gesture,
+    mode: kontra_ui_view::GeometryMode,
 ) -> (Vec<Edit>, Option<El>) {
     let mut edits = Vec::new();
     let order = tree.draw_order(page);
@@ -686,7 +696,7 @@ pub fn read_with_pictures(
         if (pr.pressed || secondary)
             && let Some(local) = ui.local_pos(&pid)
             && let Some((hit, (u, v))) =
-                kontra_ui_view::hit_test_alpha(tree, page, scale, pics, local)
+                kontra_ui_view::hit_test_alpha(tree, page, scale, pics, local, mode)
             && let Some(w) = tree.widgets.get(hit.0)
         {
             let keys = model::UiModifiers {

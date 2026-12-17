@@ -38,6 +38,7 @@ kontra-ui = { path = "../crates/app/ui" }
 kontra-design = { path = "../crates/kontra-design" }
 kontra-ui-model = { path = "../crates/model/ui-model" }
 dirs = "5"
+serde_json = "1"
 kontra-library = { path = "../crates/app/library" }
 moose = { workspace = true }
 morf = { workspace = true }

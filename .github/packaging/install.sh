@@ -2,27 +2,19 @@
 set -euo pipefail
 : "${HOME:?HOME is required}"
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-test -e "$source_dir/KONTRA.clap" || { echo "Missing package file: KONTRA.clap" >&2; exit 1; }
-test -d "$source_dir/KONTRA.vst3" || { echo "Missing package file: KONTRA.vst3" >&2; exit 1; }
+for name in KONTRA.clap KONTRA.vst3; do
+  test -e "$source_dir/$name" || { echo "Missing package file: $name" >&2; exit 1; }
+done
 mkdir -p "$HOME/.clap" "$HOME/.vst3"
-shopt -s nullglob
-for src in "$source_dir"/*.clap; do
-  base=$(basename -- "$src")
-  install -m 755 -- "$src" "$HOME/.clap/$base"
-done
-for src in "$source_dir"/*.vst3; do
-  test -d "$src" || continue
-  base=$(basename -- "$src")
-  tmp=$(mktemp -d "$HOME/.vst3/.KONTRA-install.XXXXXX")
-  cp -R -- "$src" "$tmp/$base"
-  if test -e "$HOME/.vst3/$base" || test -L "$HOME/.vst3/$base"; then
-    mv -- "$HOME/.vst3/$base" "$tmp/previous"
-  fi
-  if ! mv -- "$tmp/$base" "$HOME/.vst3/$base"; then
-    test ! -e "$tmp/previous" || mv -- "$tmp/previous" "$HOME/.vst3/$base"
-    rm -rf -- "$tmp"
-    exit 1
-  fi
-  rm -rf -- "$tmp"
-done
-printf '%s\n' 'Installed KONTRA plugins. Rescan plugins in your DAW.'
+tmp=$(mktemp -d "$HOME/.vst3/.KONTRA-install.XXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+cp -R -- "$source_dir/KONTRA.vst3" "$tmp/KONTRA.vst3"
+if test -e "$HOME/.vst3/KONTRA.vst3" || test -L "$HOME/.vst3/KONTRA.vst3"; then
+  mv -- "$HOME/.vst3/KONTRA.vst3" "$tmp/previous"
+fi
+if ! mv -- "$tmp/KONTRA.vst3" "$HOME/.vst3/KONTRA.vst3"; then
+  test ! -e "$tmp/previous" || mv -- "$tmp/previous" "$HOME/.vst3/KONTRA.vst3"
+  exit 1
+fi
+install -m 755 -- "$source_dir/KONTRA.clap" "$HOME/.clap/KONTRA.clap"
+printf '%s\n' 'Installed KONTRA. Rescan plugins in your DAW.'

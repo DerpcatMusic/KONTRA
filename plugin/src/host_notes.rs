@@ -3,7 +3,7 @@
 //! script controls, never embedded library data.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use kontra_host::rack::Rack;
 use kontra_ui_model::Value;
@@ -18,10 +18,10 @@ type Names = Vec<(u8, String)>;
 struct State {
     names: Names,
     notifier: Option<HostNotifier>,
-    /// `(part generation, view revision)` whose mapping was last read.
-    signature: Option<(u64, u64)>,
-    /// Parsed label tables cached per part generation.
-    labels_generation: Option<u64>,
+    /// `(part generation, view revision, editor revision)` whose mapping was last read.
+    signature: Option<(u64, u64, u64)>,
+    /// Parsed label tables cached per part generation and editor revision.
+    labels_generation: Option<(u64, u64)>,
     labels: BTreeMap<usize, String>,
 }
 
@@ -31,7 +31,7 @@ struct State {
 pub(crate) struct Channel(Arc<Mutex<State>>);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
+    m.lock().expect("lock poisoned")
 }
 
 impl Channel {
@@ -112,14 +112,15 @@ pub(crate) fn refresh(channel: &Channel, rack: &Rack) {
     };
     let tree = view.tree();
     let generation = part.script.generation();
-    let signature = (generation, view.revision);
+    let editor_revision = part.editor_state.revision;
+    let signature = (generation, view.revision, editor_revision);
 
     let labels_needed = {
         let state = lock(&channel.0);
         if state.signature == Some(signature) {
             return;
         }
-        state.labels_generation != Some(generation)
+        state.labels_generation != Some((generation, editor_revision))
     };
     let fresh_labels = labels_needed.then(|| {
         let mut labels = BTreeMap::new();
@@ -143,11 +144,11 @@ pub(crate) fn refresh(channel: &Channel, rack: &Rack) {
     state.signature = Some(signature);
     if let Some(labels) = fresh_labels {
         state.labels = labels;
-        state.labels_generation = Some(generation);
+        state.labels_generation = Some((generation, editor_revision));
     }
 
     let mut by_key: BTreeMap<u8, String> = BTreeMap::new();
-    let mut mapped: Vec<(u8, usize, String)> = Vec::new();
+    let mut mapped: Vec<(u8, bool, usize, String)> = Vec::new();
     for widget in &tree.widgets {
         let Some((index, alt)) = control_index(&widget.name) else {
             continue;
@@ -166,11 +167,11 @@ pub(crate) fn refresh(channel: &Channel, rack: &Rack) {
         } else {
             label.clone()
         };
-        mapped.push((key, index, name));
+        mapped.push((key, alt, index, name));
     }
     // Prefer the primary articulation when two controls claim one key.
-    mapped.sort_by_key(|&(key, index, _)| (key, index));
-    for (key, _index, name) in mapped {
+    mapped.sort_by_key(|&(key, alt, index, _)| (key, alt, index));
+    for (key, _alt, _index, name) in mapped {
         by_key.entry(key).or_insert(name);
     }
     let names: Names = by_key.into_iter().collect();

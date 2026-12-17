@@ -23,7 +23,7 @@ use morf::image::{Image, ImageFilter, ImageFormat, ImageStyle, fit_rect, resolve
 use morf::{PaintCmd, Rect, ResolvedScene, TextAlign};
 use morf_hal_native::{GpuBackdrop, GpuEffectOp, GpuFrameEffects, GpuLayer, RecordArena, Split};
 
-use crate::images::{DATA_TEXTURE_SIDE, DataSlots, IMAGE_TEXTURE_SIDE, ImageSlots};
+use crate::images::{DATA_TEXTURE_SIDE, DataSlots, ImageSlots};
 
 /// Why a frame could not be drawn by the GPU primitives alone (the CPU pixmap is presented instead).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -36,11 +36,13 @@ pub enum Fallback {
     BlendMode,
     /// The frame's own shader data buffers do not fit the R32F data texture, even emptied.
     ShaderData,
+    /// The frame names more than 256 distinct custom fill shaders (the primitive slot is a byte).
+    Shaders,
 }
 
 impl Fallback {
     /// Every reason, in [`Self::index`] order.
-    pub const ALL: [Self; 4] = [Self::GlyphCurves, Self::Images, Self::BlendMode, Self::ShaderData];
+    pub const ALL: [Self; 5] = [Self::GlyphCurves, Self::Images, Self::BlendMode, Self::ShaderData, Self::Shaders];
     #[must_use] pub const fn index(self) -> usize { self as usize }
 }
 
@@ -159,6 +161,8 @@ struct CachedGeo {
 
 impl GpuSceneEncoder {
     #[must_use] pub fn new() -> Self { Self::default() }
+    /// Replaces the image atlas slots with `side` texels (before first use).
+    pub fn set_image_side(&mut self, side: u32) { self.images = ImageSlots::new_side(side); }
     /// Routes cached path/stroke records through the persistent `DEVICE_LOCAL` `Records` SSBO (binding 6).
     /// Callers with `true` must pass `record_arena().pending_uploads()` to `GpuPresenter::submit_frame_records`
     /// and call [`Self::records_sent`] once dispatched.
@@ -201,7 +205,21 @@ impl GpuSceneEncoder {
     #[inline] #[must_use] pub const fn images(&self) -> &ImageSlots { &self.images }
     /// Last encoded device-px screen rect `[x, y, w, h]` for `image_id`, if visible in the scene.
     #[must_use] pub fn image_screen_rect(&self, image_id: u64) -> Option<[u32; 4]> {
-        self.image_rects.iter().find(|&&(id, _)| id == image_id).map(|&(_, r)| r)
+        let mut out: Option<[u32; 4]> = None;
+        for &(id, r) in &self.image_rects {
+            if id != image_id { continue; }
+            out = Some(match out {
+                None => r,
+                Some(b) => {
+                    let x = b[0].min(r[0]);
+                    let y = b[1].min(r[1]);
+                    let x1 = b[0].saturating_add(b[2]).max(r[0].saturating_add(r[2]));
+                    let y1 = b[1].saturating_add(b[3]).max(r[1].saturating_add(r[3]));
+                    [x, y, x1 - x, y1 - y]
+                }
+            });
+        }
+        out
     }
     #[inline] #[must_use] pub const fn data_mut(&mut self) -> &mut DataSlots { &mut self.data }
     #[inline] #[must_use] pub const fn data(&self) -> &DataSlots { &self.data }
@@ -259,7 +277,8 @@ impl GpuSceneEncoder {
     pub fn encode(&mut self, scene: &ResolvedScene, scale: f32, viewport: [u32; 2], prepend_clear: Option<[f32; 4]>) {
         // Uploads no frame carried (CPU presents) that grew past a whole texture: send the visible images/data whole instead.
         let mut reset = false;
-        if self.images.pending_bytes() > (IMAGE_TEXTURE_SIDE * IMAGE_TEXTURE_SIDE * 4) as usize { self.images.reset(); reset = true; }
+        let image_side = self.images.side();
+        if self.images.pending_bytes() > (image_side * image_side * 4) as usize { self.images.reset(); reset = true; }
         if self.data.pending_bytes() > (DATA_TEXTURE_SIDE * DATA_TEXTURE_SIDE * 4) as usize { self.data.reset(); reset = true; }
         let mut clear = prepend_clear;
         if reset && self.cull_len > 0 { self.set_cull(None); clear = None; }
@@ -268,8 +287,8 @@ impl GpuSceneEncoder {
         let images_hopeless = self.images_full && (self.images_unfit || images_was_empty);
         let data_hopeless = self.data_full && (self.data_unfit || data_was_empty);
         if images_hopeless || data_hopeless {
-            if self.images_full { self.images.reset(); }
-            if self.data_full { self.data.reset(); }
+            if self.images_full { self.images.reset(); reset = true; }
+            if self.data_full { self.data.reset(); reset = true; }
             if self.fallback.is_none() {
                 self.fallback = Some(if images_hopeless { Fallback::Images } else { Fallback::ShaderData });
             }
@@ -403,8 +422,12 @@ impl GpuSceneEncoder {
                     let padded = pad_rect(sr, 1.0);
                     if sr[2] <= 0.0 || sr[3] <= 0.0 || !overlaps(padded, self.clip(vp)) || self.culled(padded) { continue; }
                     let slot = shader_slot(&mut self.shaders, shader.id, shader.spirv, shader.msl, shader.hlsl);
-                    // The slot is a byte: a frame of more than 256 distinct shaders draws the first 256.
-                    let Ok(slot) = u8::try_from(slot) else { self.shaders.pop(); continue };
+                    // The slot is a byte: a frame of more than 256 distinct shaders cannot be complete.
+                    let Ok(slot) = u8::try_from(slot) else {
+                        self.shaders.pop();
+                        self.fallback = Some(Fallback::Shaders);
+                        continue;
+                    };
                     let (mut data_rect, mut img_rect, mut ramp_info) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
                     if shader.extended {
                         if let Some(d) = data && let [dw, dh] = d.size() && dw > 0 && dh > 0 {
@@ -418,7 +441,7 @@ impl GpuSceneEncoder {
                             if t.format() == ImageFormat::Rgba8 {
                                 let [iw, ih] = t.size();
                                 if iw > 0 && ih > 0 {
-                                    if iw > IMAGE_TEXTURE_SIDE || ih > IMAGE_TEXTURE_SIDE { (self.images_full, self.images_unfit) = (true, true); }
+                                    if iw > self.images.side() || ih > self.images.side() { (self.images_full, self.images_unfit) = (true, true); }
                                     else if !self.images_full {
                                         if let Some(at) = self.images.place(&t) { img_rect = [at[0] as f32, at[1] as f32, iw as f32, ih as f32]; } else { self.images_full = true; }
                                     }
@@ -707,8 +730,11 @@ impl GpuSceneEncoder {
         let check_r = pad_rect(vis, if has_radii { 1.0 } else { 0.0 });
         if vis[2] <= 0.0 || vis[3] <= 0.0 || !overlaps(check_r, self.clip(vp)) || self.culled(check_r) { return; }
         if self.images_full { return; }
-        if w > IMAGE_TEXTURE_SIDE || h > IMAGE_TEXTURE_SIDE {
-            if ss.nine_slice.is_some() || ox != 0 || oy != 0 { (self.images_full, self.images_unfit) = (true, true); return; }
+        if w > self.images.side() || h > self.images.side() {
+            if ss.nine_slice.is_some() || ox != 0 || oy != 0 || t.is_gpu_only() {
+                (self.images_full, self.images_unfit) = (true, true);
+                return;
+            }
             self.encode_tiled_image(sr, img_r, vis, &t, image, &ss, has_radii, vp);
             return;
         }
@@ -717,9 +743,17 @@ impl GpuSceneEncoder {
         drop(t);
         let screen_r = clamp_u32_rect(vis, [vp[2] as u32, vp[3] as u32]);
         if screen_r[2] > 0 && screen_r[3] > 0 {
-            if let Some(entry) = self.image_rects.iter_mut().find(|e| e.0 == img_id) {
-                entry.1 = screen_r;
-            } else {
+            // Keep every placement of an image in the damage map. A partial
+            // encode adds placements without dropping earlier full-frame ones.
+            if self.cull_len == 0
+                && let Some(pos) = self.image_rects.iter().position(|&(id, _)| id == img_id)
+            {
+                self.image_rects.remove(pos);
+            }
+            if !self.image_rects.iter().any(|&(id, r)| id == img_id && r == screen_r) {
+                if self.image_rects.len() >= 512 {
+                    self.image_rects.retain(|&(id, _)| id == img_id);
+                }
                 self.image_rects.push((img_id, screen_r));
             }
         }
@@ -751,26 +785,29 @@ impl GpuSceneEncoder {
         self.push_prim(GpuPrimitive { rect_px: vis, kind_flags_radius: (PrimitiveKind::Image as u32) | (flags << 8), style_id: sid, clip_id: 0, payload });
     }
 
+    // Tile geometry, destination, viewport and style are all independent inputs.
     #[allow(clippy::too_many_arguments)]
     fn encode_tiled_image(&mut self, sr: [f32; 4], img_r: [f32; 4], vis: [f32; 4], t: &morf::image::Texels, image: &Image, ss: &ImageStyle, has_radii: bool, vp: [f32; 4]) {
         let ([w, h], lut) = (t.size(), t.format() != ImageFormat::Rgba8);
-        let max_tex = (IMAGE_TEXTURE_SIDE / 2).saturating_sub(4).max(1) as f32;
+        let side = self.images.side();
+        let max_tex = (side / 2).saturating_sub(4).max(1) as f32;
         let (sx, sy) = (w as f32 / img_r[2], h as f32 / img_r[3]);
-        if !sx.is_finite() || !sy.is_finite() || sx > (IMAGE_TEXTURE_SIDE - 4) as f32 || sy > (IMAGE_TEXTURE_SIDE - 4) as f32 {
+        if !sx.is_finite() || !sy.is_finite() || sx > (side - 4) as f32 || sy > (side - 4) as f32 {
             (self.images_full, self.images_unfit) = (true, true);
             return;
         }
-        let step_x = if w <= IMAGE_TEXTURE_SIDE { vis[2] } else { (max_tex / sx).floor().max(1.0) };
-        let step_y = if h <= IMAGE_TEXTURE_SIDE { vis[3] } else { (max_tex / sy).floor().max(1.0) };
+        let step_x = if w <= side { vis[2] } else { (max_tex / sx).floor().max(1.0) };
+        let step_y = if h <= side { vis[3] } else { (max_tex / sy).floor().max(1.0) };
         let pad = i64::from(ss.filter == ImageFilter::Linear);
         let row = if lut { self.bake_stops(image.ramp()) as f32 } else { 0.0 };
-        let flags = u32::from(ss.filter == ImageFilter::Linear) | 2;
+        let tm = lut.then_some(ss.tone_map).flatten();
+        let flags = u32::from(ss.filter == ImageFilter::Linear) | 2 | if tm.is_some() { 4 } else { 0 };
         let rads = if has_radii { clamp_radii(ss.radii, sr[2], sr[3], 1.0) } else { [0.0; 4] };
         let (clip, vx1, vy1) = (self.clip(vp), vis[0] + vis[2], vis[1] + vis[3]);
         let mut y0 = vis[1];
         while y0 < vy1 - 1e-4 {
-            let y1 = if h <= IMAGE_TEXTURE_SIDE { vy1 } else { let n = (y0.floor() + step_y).min(vy1); if n <= y0 + 1e-4 { vy1 } else { n } };
-            let (ay0, ay1) = if h <= IMAGE_TEXTURE_SIDE { (0, h) } else {
+            let y1 = if h <= side { vy1 } else { let n = (y0.floor() + step_y).min(vy1); if n <= y0 + 1e-4 { vy1 } else { n } };
+            let (ay0, ay1) = if h <= side { (0, h) } else {
                 let u0 = ((y0.floor() - img_r[1]) * sy).floor() as i64 - pad;
                 let u1 = ((y1.ceil() - img_r[1]) * sy).ceil() as i64 + pad;
                 let a0 = u0.clamp(0, (h - 1) as i64) as u32;
@@ -778,18 +815,18 @@ impl GpuSceneEncoder {
             };
             let mut x0 = vis[0];
             while x0 < vx1 - 1e-4 {
-                let x1 = if w <= IMAGE_TEXTURE_SIDE { vx1 } else { let n = (x0.floor() + step_x).min(vx1); if n <= x0 + 1e-4 { vx1 } else { n } };
+                let x1 = if w <= side { vx1 } else { let n = (x0.floor() + step_x).min(vx1); if n <= x0 + 1e-4 { vx1 } else { n } };
                 let tv = [x0, y0, x1 - x0, y1 - y0];
                 let ck = pad_rect(tv, if has_radii { 1.0 } else { 0.0 });
                 if overlaps(ck, clip) && !self.culled(ck) {
-                    let (ax0, ax1) = if w <= IMAGE_TEXTURE_SIDE { (0, w) } else {
+                    let (ax0, ax1) = if w <= side { (0, w) } else {
                         let u0 = ((x0.floor() - img_r[0]) * sx).floor() as i64 - pad;
                         let u1 = ((x1.ceil() - img_r[0]) * sx).ceil() as i64 + pad;
                         let a0 = u0.clamp(0, (w - 1) as i64) as u32;
                         (a0, u1.clamp((a0 + 1) as i64, w as i64) as u32)
                     };
                     let (aw, ah) = (ax1 - ax0, ay1 - ay0);
-                    if aw > IMAGE_TEXTURE_SIDE || ah > IMAGE_TEXTURE_SIDE { (self.images_full, self.images_unfit) = (true, true); return; }
+                    if aw > side || ah > side { (self.images_full, self.images_unfit) = (true, true); return; }
                     let Some(at) = self.images.place_subrect(t, [ax0, ay0, aw, ah]) else { self.images_full = true; return; };
                     let ex0 = (f64::from(img_r[0]) + (f64::from(ax0) / f64::from(w)) * f64::from(img_r[2])) as f32;
                     let ey0 = (f64::from(img_r[1]) + (f64::from(ay0) / f64::from(h)) * f64::from(img_r[3])) as f32;
@@ -800,6 +837,9 @@ impl GpuSceneEncoder {
                     let extra = self.styles.len() as u32;
                     self.styles.push(GpuStyle { fill_linear: tile_img_r, border_linear: sr, specular_linear: rads });
                     self.styles.push(GpuStyle { fill_linear: [0.0; 4], border_linear: [0.0; 4], specular_linear: [f32::from(u8::from(has_radii)), 0.0, 0.0, 0.0] });
+                    if let Some(tm) = tm {
+                        self.styles.push(GpuStyle { fill_linear: [tm.cutoff, tm.base, tm.inv_span, tm.gamma], ..GpuStyle::default() });
+                    }
                     let sid = self.push_style(GpuStyle { fill_linear: ss.tint, border_linear: [at[0] as f32, at[1] as f32, aw as f32, ah as f32], specular_linear: [0.0, 0.0, f32::from(u8::from(lut)), row] });
                     self.push_prim(GpuPrimitive { rect_px: tv, kind_flags_radius: (PrimitiveKind::Image as u32) | (flags << 8), style_id: sid, clip_id: 0, payload: f32::from_bits(extra) });
                     if has_radii { self.clip_stack.pop(); }
@@ -1089,6 +1129,7 @@ impl GpuSceneEncoder {
         (start, self.effect_ops.len() as u32 - start, tail_mat)
     }
 
+    // Backdrop rect, radius, tint, scale, viewport, ops and blur region are all distinct inputs.
     #[allow(clippy::too_many_arguments)]
     fn encode_backdrop_cmd(&mut self, rect: Rect, radius: [f32; 4], tint: morf::Color, s: f32, viewport: [u32; 2], ops: &[EffectOp], blur_sigma: Option<f32>, reach_px: f32) {
         let (sr, tint_lin) = (scaled_rect(rect, s), tint.to_linear_rgba().to_array());
@@ -1271,6 +1312,7 @@ fn same_shifted_geometry(a: &Draw, na: [f32; 2], b: &Draw, nb: [f32; 2]) -> bool
 }
 
 /// Appends each tile of `tiles` overlapping optional `clip` and `cull`: its records after the styles, then its primitive.
+// Styles, primitives, culling, shift, clip and tile records are all separate buffers/inputs.
 #[allow(clippy::too_many_arguments)]
 fn emit_tiles(styles: &mut Vec<GpuStyle>, prims: &mut Vec<GpuPrimitive>, cull: &[[f32; 4]], shift: [f32; 2], clip: Option<[f32; 4]>, records: &[GpuStyle], tiles: &[PathTile], mode: PathTileMode, sid: u32, clip_id: u32) {
     for t in tiles {
@@ -1286,6 +1328,7 @@ fn emit_tiles(styles: &mut Vec<GpuStyle>, prims: &mut Vec<GpuPrimitive>, cull: &
 #[inline] fn scaled_rect(r: Rect, s: f32) -> [f32; 4] { [r.x * s, r.y * s, r.w * s, r.h * s] }
 #[inline] fn geo_rect(r: morf::geometry::Rect, s: f32, o: [f32; 2]) -> [f32; 4] { [r.x * s + o[0], r.y * s + o[1], r.w * s, r.h * s] }
 #[inline] fn pad_rect(r: [f32; 4], p: f32) -> [f32; 4] { [r[0] - p, r[1] - p, r[2] + 2.0 * p, r[3] + 2.0 * p] }
+// Text, rect, wrapping, scale, line metrics, clip and callback are all independent inputs.
 #[allow(clippy::too_many_arguments)]
 fn for_each_text_line(text: &str, srect: [f32; 4], wrap: bool, max_lines: Option<usize>, ssz: f32, line_h: f32, single_h: Option<f32>, clip: [f32; 4], measure: impl Fn(&str) -> f32, mut f: impl FnMut(&str, f32)) {
     let wrapped = (wrap || max_lines.is_some()).then(|| wrap_lines(text, srect[2], max_lines, measure));
