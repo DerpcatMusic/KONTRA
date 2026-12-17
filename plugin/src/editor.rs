@@ -1975,9 +1975,11 @@ impl morf::host::View for KontraView {
         if let Some(single) = crate::single::active() {
             app.single = true;
             app.title.clone_from(&single.name);
+            app.single_keyboard = single.keyboard;
         } else {
             app.single = false;
             app.title.clear();
+            app.single_keyboard = false;
         }
         let response = crate::frames::time("view", || kontra_ui::app::view(ui, app));
         app.view.files = None;

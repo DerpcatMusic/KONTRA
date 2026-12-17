@@ -877,6 +877,45 @@ impl HostApi for EngineHost<'_, '_, '_> {
     }
 
     fn call(&mut self, call: HostCall<'_>) -> HostValue {
+        // Per-note group-mask updates are the hottest host calls in kit scripts
+        // (KSP `while` loops over `$NUM_GROUPS` clear the mask one group at a
+        // time). Dispatch them straight to the mask so each iteration skips the
+        // generic sub-handler chain and action match. Traced builds still take
+        // the generic path to keep their action log complete.
+        #[cfg(not(feature = "trace"))]
+        {
+            let int = |i: usize| call.ints.get(i).map_or(0, |&v| v as i32);
+            match call.action {
+                kontra_vm::Action::SetEventParArr
+                    if int(1) == kontra_vm::event::ALLOW_GROUP =>
+                {
+                    if let Some(n) = self
+                        .engine
+                        .called
+                        .get_mut(usize::from(call.action.id()))
+                    {
+                        *n += 1;
+                    }
+                    self.engine.set_group(int(0), int(3), int(2) != 0);
+                    return HostValue::Nothing;
+                }
+                kontra_vm::Action::AllowGroup | kontra_vm::Action::DisallowGroup => {
+                    if let Some(n) = self
+                        .engine
+                        .called
+                        .get_mut(usize::from(call.action.id()))
+                    {
+                        *n += 1;
+                    }
+                    let mask_slot = self.engine.active_mask_slot();
+                    self.engine
+                        .masks
+                        .set(mask_slot, int(0), call.action == kontra_vm::Action::AllowGroup);
+                    return HostValue::Nothing;
+                }
+                _ => {}
+            }
+        }
         self.engine
             .call_with_bridge(call, self.bridge.as_deref_mut())
     }

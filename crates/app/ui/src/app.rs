@@ -88,6 +88,9 @@ pub struct App {
     /// Dedicated single-library presentation: no browser, Rack/Report tabs,
     /// or add-instrument footer.
     pub single: bool,
+    /// Keep the on-screen piano keyboard pinned along the bottom in
+    /// single-library mode (set from the config's `keyboard` flag).
+    pub single_keyboard: bool,
     /// Display title for single-library mode.
     pub title: String,
     /// Playback tempo shown in the header/part row (host BPM in a DAW, the
@@ -738,8 +741,9 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     } else {
         mixer::fx_popup(ui, app, fx_just_opened, had_menu, &mut out)
     };
-    if !app.single {
-        let keyboard = keys(ui, app, rack_w, &mut out);
+    let show_keyboard = !app.single || app.single_keyboard;
+    if show_keyboard {
+        let keyboard = keys(ui, app, rack_w, &mut out, app.single && app.single_keyboard);
         column.push(rule());
         column.push(keyboard.shrink(0).fill(surface()).id("keyboard-bar"));
     }
@@ -823,11 +827,17 @@ pub fn single_window_size(app: &App) -> Option<(u32, u32)> {
     let page = face.tree.pages.first()?;
     let row = f64::from(CONTROL + 2. * TIGHT);
     let width = page.size.width + 4. * f64::from(SPACE);
+    let keyboard = if app.single_keyboard {
+        f64::from(CONTROL * 1.75 + 2. * TIGHT + HAIR)
+    } else {
+        0.
+    };
     let height = page.shown_height()
         + row
         + 2. * f64::from(HAIR)
         + f64::from(TIGHT)
-        + f64::from(SPACE);
+        + f64::from(SPACE)
+        + keyboard;
     Some((
         width.ceil().max(1.) as u32,
         height.ceil().max(1.) as u32,
@@ -1220,22 +1230,28 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         .shrink(0)
 }
 
-fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>) -> El {
+fn keys(
+    ui: &mut Ui,
+    app: &mut App,
+    width: f64,
+    out: &mut Vec<Action>,
+    pinned: bool,
+) -> El {
     let octaves = (width / (f64::from(SIDEBAR) / 2.)).round().clamp(3., 10.) as u8;
     let v = &mut app.view;
     let down = icon_button(ui, "octave-down", Icon::Left, "Octave down", false);
     let up = icon_button(ui, "octave-up", Icon::Right, "Octave up", false);
-    let fold = icon_button(ui, "keys-fold", Icon::Down, "Hide the keyboard", false);
+    let fold = (!pinned).then(|| icon_button(ui, "keys-fold", Icon::Down, "Hide the keyboard", false));
     if down.changed {
         v.octave = (v.octave - 1).max(0);
     }
     if up.changed {
         v.octave = (v.octave + 1).min(5);
     }
-    if fold.changed {
+    if fold.as_ref().is_some_and(|f| f.changed) {
         v.keyboard_hidden = true;
     }
-    if v.keyboard_hidden {
+    if !pinned && v.keyboard_hidden {
         return spacer().h(0);
     }
     let low = 12 * v.octave.clamp(0, 5) as u8;
@@ -1249,8 +1265,12 @@ fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>) -> El {
             "{span} · every part · the keys play channel 1 or Omni · click a part to focus it"
         )),
     };
+    let controls = match fold {
+        Some(fold) => row![down.el, up.el, fold.el],
+        None => row![down.el, up.el],
+    };
     let side = col![
-        row![down.el, up.el, fold.el],
+        controls,
         note.fill(secondary()).lines(1).min_w(0).id("keys-range"),
     ]
     .w(CONTROL * 3.)

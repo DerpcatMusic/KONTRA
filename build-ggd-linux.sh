@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")"
 export PATH="$HOME/.cargo/bin:$PATH"
-plugins="${GGD_PLUGINS:-kontra-plugin kontra-plugin-modern-massive kontra-plugin-nu-metal kontra-plugin-aggressive-rock}"
+plugins="${GGD_PLUGINS:-kontra-plugin kontra-plugin-modern-massive kontra-plugin-nu-metal kontra-plugin-aggressive-rock kontra-plugin-pop-punk kontra-plugin-architects kontra-plugin-punkbass}"
 for plugin in $plugins; do
   cargo moose build --clap --vst3 -p "$plugin"
 done

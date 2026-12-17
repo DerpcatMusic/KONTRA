@@ -17,6 +17,8 @@ pub struct SingleConfig {
     pub instrument: PathBuf,
     /// Library root to scan for its snapshots/presets.
     pub library: Option<PathBuf>,
+    /// Keep the on-screen piano keyboard pinned along the bottom.
+    pub keyboard: bool,
 }
 
 static ACTIVE: OnceLock<Option<SingleConfig>> = OnceLock::new();
@@ -83,6 +85,7 @@ pub fn load(path: &Path) -> Option<SingleConfig> {
             name,
             instrument,
             library: Some(path.to_path_buf()),
+            keyboard: false,
         });
     }
     if path
@@ -102,6 +105,7 @@ pub fn load(path: &Path) -> Option<SingleConfig> {
         name,
         instrument,
         library,
+        keyboard: false,
     })
 }
 
@@ -209,6 +213,7 @@ fn parse_json(text: &str, base: &Path) -> Option<SingleConfig> {
         name,
         instrument,
         library,
+        keyboard: json_bool(text, "keyboard").unwrap_or(false),
     })
 }
 
@@ -219,6 +224,29 @@ fn resolve(value: &str, base: &Path) -> PathBuf {
     } else {
         base.join(path)
     }
+}
+
+/// A JSON boolean field `key` (flat object).
+fn json_bool(text: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\"");
+    let mut from = 0;
+    while let Some(at) = text[from..].find(&needle) {
+        let after_key = from + at + needle.len();
+        let rest = text[after_key..].trim_start();
+        from = after_key;
+        let Some(rest) = rest.strip_prefix(':') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        if rest.starts_with("true") {
+            return Some(true);
+        }
+        if rest.starts_with("false") {
+            return Some(false);
+        }
+        return None;
+    }
+    None
 }
 
 /// A JSON string field `key` (flat object; escaped quotes/backslashes supported).
@@ -272,6 +300,17 @@ mod tests {
         assert_eq!(cfg.name, "My Kit");
         assert_eq!(cfg.instrument, Path::new("/libs/MyKit/Instruments/Kit.nki"));
         assert_eq!(cfg.library.as_deref(), Some(Path::new("/libs/MyKit")));
+        assert!(!cfg.keyboard);
+    }
+
+    #[test]
+    fn parses_keyboard_flag_from_json() {
+        let cfg = parse_json(
+            r#"{ "instrument": "/libs/MyKit/Instruments/Kit.nki", "keyboard": true }"#,
+            Path::new("/tmp"),
+        )
+        .unwrap();
+        assert!(cfg.keyboard);
     }
 
     #[test]

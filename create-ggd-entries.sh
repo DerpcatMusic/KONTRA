@@ -7,12 +7,12 @@ kits=()
 for arg in "$@"; do
   case "$arg" in
     --force-config) force=1 ;;
-    modern-massive|nu-metal|aggressive-rock) kits+=("$arg") ;;
+    modern-massive|nu-metal|aggressive-rock|pop-punk|architects|punkbass) kits+=("$arg") ;;
     *) echo "Unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
 if [ "${#kits[@]}" -eq 0 ]; then
-  kits=(modern-massive nu-metal aggressive-rock)
+  kits=(modern-massive nu-metal aggressive-rock pop-punk architects punkbass)
 fi
 want_kit() {
   local want=$1 k
@@ -52,14 +52,15 @@ fi
 docs="$HOME/.wine/drive_c/users/Public/Documents"
 
 write_kit() {
-  local slug=$1 name=$2 instrument=$3 library=$4 cfg wrapper desktop
+  local slug=$1 name=$2 instrument=$3 library=$4 keyboard=${5:-false} cfg wrapper desktop
   cfg="$config_dir/$slug.json"
   if [ "$force" -eq 1 ] || [ ! -e "$cfg" ]; then
     cat > "$cfg" <<JSON
 {
   "name": "$name",
   "instrument": "$instrument",
-  "library": "$library"
+  "library": "$library",
+  "keyboard": $keyboard
 }
 JSON
   fi
@@ -111,7 +112,24 @@ if want_kit aggressive-rock; then
     "$docs/One Kit Wonder - Aggressive Rock/Instruments/One Kit Wonder - Aggressive Rock.nki" \
     "$docs/One Kit Wonder - Aggressive Rock"
 fi
-
+if want_kit pop-punk; then
+  write_kit \
+    pop-punk "GGD Pop Punk" \
+    "$docs/One Kit Wonder - Pop Punk/Instruments/One Kit Wonder - Pop Punk.nki" \
+    "$docs/One Kit Wonder - Pop Punk"
+fi
+if want_kit architects; then
+  write_kit \
+    architects "GGD Architects" \
+    "$docs/One Kit Wonder - Architects/Instruments/One Kit Wonder - Architects.nki" \
+    "$docs/One Kit Wonder - Architects"
+fi
+if want_kit punkbass; then
+  write_kit \
+    punkbass "PunkBass" \
+    "$docs/PunkBass/Instruments/PunkBass.nki" \
+    "$docs/PunkBass" true
+fi
 cat > "$apps/kontra.desktop" <<EOF
 [Desktop Entry]
 Type=Application

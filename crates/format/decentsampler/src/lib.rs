@@ -9,6 +9,7 @@ mod modulators;
 mod translate;
 pub mod ui;
 
+use std::borrow::Cow;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -77,12 +78,88 @@ pub fn translate_xml(
     base_dir: &Path,
     probe: &dyn Fn(&Path) -> io::Result<AudioHeader>,
 ) -> Result<ir::Instrument, Error> {
-    let doc = roxmltree::Document::parse(xml)?;
+    let xml = relaxed_xml(xml);
+    let doc = roxmltree::Document::parse(&xml)?;
     let root = doc.root_element();
     if !root.has_tag_name("DecentSampler") {
         return Err(Error::MissingRoot);
     }
     Ok(translate::translate(root, base_dir, probe))
+}
+
+/// DecentSampler accepts attributes without whitespace between them
+/// (`seqPosition="1"path="..."`, seen in Axure GMP); insert the missing space
+/// so a strict XML parser reads the same document.
+fn relaxed_xml(xml: &str) -> Cow<'_, str> {
+    let bytes = xml.as_bytes();
+    let mut changed = false;
+    let (mut in_tag, mut quote) = (false, None::<u8>);
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        if !in_tag {
+            if b == b'<' {
+                in_tag = true;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'>' => in_tag = false,
+            _ if (b.is_ascii_alphabetic() || b == b'_' || b == b':')
+                && i > 0
+                && matches!(bytes[i - 1], b'"' | b'\'') =>
+            {
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    if !changed {
+        return Cow::Borrowed(xml);
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 16);
+    let (mut in_tag, mut quote) = (false, None::<u8>);
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            out.push(b);
+            continue;
+        }
+        if !in_tag {
+            if b == b'<' {
+                in_tag = true;
+            }
+            out.push(b);
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                quote = Some(b);
+                out.push(b);
+            }
+            b'>' => {
+                in_tag = false;
+                out.push(b);
+            }
+            _ if (b.is_ascii_alphabetic() || b == b'_' || b == b':')
+                && i > 0
+                && matches!(bytes[i - 1], b'"' | b'\'') =>
+            {
+                out.push(b' ');
+                out.push(b);
+            }
+            _ => out.push(b),
+        }
+    }
+    // Only ASCII spaces were inserted, so the bytes remain valid UTF-8.
+    Cow::Owned(String::from_utf8(out).unwrap_or_else(|_| xml.to_owned()))
 }
 
 /// Parses the `<ui>` element of a `.dspreset` XML document, if present.
@@ -91,7 +168,8 @@ pub fn translate_xml(
 /// Returns [`Error::Xml`] on malformed XML or [`Error::MissingRoot`] if the
 /// document root is not `<DecentSampler>`.
 pub fn parse_ui_xml(xml: &str) -> Result<Option<ui::UiSpec>, Error> {
-    let doc = roxmltree::Document::parse(xml)?;
+    let xml = relaxed_xml(xml);
+    let doc = roxmltree::Document::parse(&xml)?;
     let root = doc.root_element();
     if !root.has_tag_name("DecentSampler") {
         return Err(Error::MissingRoot);
@@ -258,5 +336,16 @@ mod format_tests {
         );
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn accepts_attributes_without_whitespace_and_keeps_utf8() {
+        let xml = "<DecentSampler><groups>\u{e9}<group><sample rootNote=\"60\"path=\"caf\u{e9}.wav\"/></group></groups></DecentSampler>";
+        let inst = translate_xml(xml, Path::new("/tmp"), &|_| {
+            Err(io::Error::new(io::ErrorKind::NotFound, "missing"))
+        })
+        .unwrap();
+        assert_eq!(inst.groups.len(), 1);
+        assert_eq!(inst.groups[0].zones.len(), 1);
     }
 }
