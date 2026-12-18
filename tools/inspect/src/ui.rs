@@ -229,6 +229,7 @@ fn sound(engine: &Engine) -> Vec<String> {
 }
 
 /// This thread's CPU time, ns: a block the machine preempted is not a spike of ours.
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn thread_cpu_ns() -> u64 {
     let mut t = libc::timespec {
@@ -242,6 +243,12 @@ fn thread_cpu_ns() -> u64 {
     } else {
         0
     }
+}
+
+/// Not measured off Unix.
+#[cfg(not(unix))]
+fn thread_cpu_ns() -> u64 {
+    0
 }
 
 /// Calls per script action, by name: (calls, calls left unanswered).

@@ -98,6 +98,21 @@ pub struct App {
     pub loading: Option<Loading>,
     pub load_progress: kontra_protocol::LoadSnapshot,
     pub perf: kontra_protocol::PerfSnapshot,
+    /// Dedicated single-library presentation: no browser, Rack/Report tabs,
+    /// or add-instrument footer.
+    pub single: bool,
+    /// Keep the on-screen piano keyboard pinned along the bottom in
+    /// single-library mode (set from the config's `keyboard` flag).
+    pub single_keyboard: bool,
+    /// Display title for single-library mode.
+    pub title: String,
+    /// Playback tempo shown in the header/part row (host BPM in a DAW, the
+    /// standalone app's own tempo in standalone).
+    pub bpm: f64,
+    /// Editable text of the tempo field while the user types it.
+    pub bpm_text: String,
+    /// Whether this instance owns its tempo (standalone runner).
+    pub bpm_editable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -554,6 +569,16 @@ pub enum Action {
         velocity: u8,
         on: bool,
     },
+    /// A `ui_xy` cell moved by the mouse (1 down, 2 up, 3 drag). Carries the
+    /// event type scripts read as `$NI_MOUSE_EVENT_TYPE` during the callback.
+    ControlMouse {
+        part: usize,
+        widget: usize,
+        cell: u32,
+        value: f64,
+        keys: kontra_ui_model::UiModifiers,
+        event: u8,
+    },
     /// A load-time translator option changed by a widget with [`kontra_ui_model::Binding::Rebuild`].
     Rebuild {
         part: usize,
@@ -609,6 +634,8 @@ pub enum Action {
     Remove(usize),
     Picked(Option<String>),
     Master(f64),
+    /// Standalone playback tempo changed (BPM).
+    Bpm(f64),
     Note(u8, bool),
     Pitch(f64),
     Modulation(f64),
@@ -686,11 +713,16 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
         }
         None => ui.request_frame(),
     }
-    let header = header(ui, app, &mut out);
-    let shown = ui.tween(
-        "browser-shown",
-        if app.view.browser_hidden { 0. } else { 1. },
-    );
+    if app.single {
+        app.view.tab = Tab::Rack;
+        for p in &mut app.parts {
+            p.open = true;
+            p.tab = PartTab::Interface;
+        }
+    }
+    let header = (!app.single).then(|| header(ui, app, &mut out));
+    let browser_hidden = app.view.browser_hidden || app.single;
+    let shown = ui.tween("browser-shown", if browser_hidden { 0. } else { 1. });
     let width = f64::from(shown) * browser_edge(ui, app);
     let mut middle = Vec::new();
     if width > 0.5 {
@@ -719,9 +751,12 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     } else {
         mixer::fx_popup(ui, app, fx_just_opened, had_menu, &mut out)
     };
-    let keyboard = keys(ui, app, rack_w, &mut out);
-    column.push(rule());
-    column.push(keyboard.shrink(0).fill(surface()).id("keyboard-bar"));
+    let show_keyboard = !app.single || app.single_keyboard;
+    if show_keyboard {
+        let keyboard = keys(ui, app, rack_w, &mut out, app.single && app.single_keyboard);
+        column.push(rule());
+        column.push(keyboard.shrink(0).fill(surface()).id("keyboard-bar"));
+    }
     middle.push(
         col(column)
             .align(Align::Stretch)
@@ -730,11 +765,18 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
             .min_h(0)
             .id("work-column"),
     );
-    let base = col![
-        header.shrink(0).fill(surface()),
-        loading_bar(app),
-        row(middle).grow(1).min_h(0).align(Align::Stretch),
-    ]
+    let base = if let Some(header) = header {
+        col![
+            header.shrink(0).fill(surface()),
+            loading_bar(app),
+            row(middle).grow(1).min_h(0).align(Align::Stretch),
+        ]
+    } else {
+        col![
+            loading_bar(app),
+            row(middle).grow(1).min_h(0).align(Align::Stretch),
+        ]
+    }
     .align(Align::Stretch)
     .w(Len::Pct(100.))
     .h(Len::Pct(100.))
@@ -783,6 +825,30 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
             .id("kontra-root"),
         changed: out,
     }
+}
+
+/// The window size single-library mode asks the host for: the face page at
+/// 100 % plus KONTRA's slim header, part row, rules and padding — no
+/// browser, Rack/Report tabs, or keyboard.
+#[must_use]
+pub fn single_window_size(app: &App) -> Option<(u32, u32)> {
+    let part = app.parts.first()?;
+    let face = part.face.as_ref()?;
+    let page = face.tree.pages.first()?;
+    let row = f64::from(CONTROL + 2. * TIGHT);
+    let width = page.size.width + 4. * f64::from(SPACE);
+    let keyboard = if app.single_keyboard {
+        f64::from(CONTROL * 1.75 + 2. * TIGHT + HAIR)
+    } else {
+        0.
+    };
+    let height = page.shown_height()
+        + row
+        + 2. * f64::from(HAIR)
+        + f64::from(TIGHT)
+        + f64::from(SPACE)
+        + keyboard;
+    Some((width.ceil().max(1.) as u32, height.ceil().max(1.) as u32))
 }
 
 /// The browser's width clamped between `SIDEBAR` and half the window.
@@ -843,6 +909,9 @@ fn loading_bar(app: &App) -> El {
 }
 
 fn main(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
+    if app.single {
+        return rack::view(ui, app, out).w(Len::Pct(100.)).h(Len::Pct(100.));
+    }
     let mut tabs = vec![block(SPACE, HAIR).shrink(0)];
     for (which, label) in [(Tab::Rack, "Rack"), (Tab::Report, "Report")] {
         let t = tab(ui, format!("tab-{label}"), label, app.view.tab == which);
@@ -863,15 +932,111 @@ fn main(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     .h(Len::Pct(100.))
 }
 
+/// The playback-tempo readout/field: editable in the standalone runner, a
+/// read-only host tempo in a DAW.
+pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>) -> El {
+    if !app.bpm_editable {
+        return row![
+            kit::glyph(Icon::Clock, TEXT, secondary()),
+            caption(format!("{:.0} BPM", app.bpm))
+                .fill(ink())
+                .lines(1)
+                .reserve("000 BPM")
+                .shrink(0),
+        ]
+        .gap(TIGHT)
+        .align(Align::Center)
+        .shrink(0)
+        .tip(format!("Host tempo: {:.0} BPM", app.bpm));
+    }
+    let entry_id = format!("{id}-value");
+    let focused = ui.focused(entry_id.as_str());
+    if !focused {
+        let text = format!("{:.0}", app.bpm);
+        if app.bpm_text != text {
+            app.bpm_text = text;
+        }
+    }
+    let mut response = kit::entry(ui, entry_id.as_str(), "120", &mut app.bpm_text);
+    let submitted = kit::text_submitted(ui, entry_id.as_str());
+    let step = if focused {
+        let key_step = ui
+            .keys()
+            .iter()
+            .map(|k| match k.key {
+                Key::Up => 1i64,
+                Key::Down => -1,
+                _ => 0,
+            })
+            .sum::<i64>();
+        if key_step != 0 {
+            key_step
+        } else {
+            let wheel = ui.wheel_over(entry_id.as_str()).y;
+            if wheel < -0.5 {
+                1
+            } else if wheel > 0.5 {
+                -1
+            } else {
+                0
+            }
+        }
+    } else {
+        let wheel = ui.wheel_over(entry_id.as_str()).y;
+        if wheel < -0.5 {
+            1
+        } else if wheel > 0.5 {
+            -1
+        } else {
+            0
+        }
+    };
+    if submitted {
+        let parsed = app
+            .bpm_text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(30.0, 300.0).round());
+        if let Some(bpm) = parsed {
+            app.bpm = bpm;
+            app.bpm_text = format!("{bpm:.0}");
+            out.push(Action::Bpm(bpm));
+        } else {
+            app.bpm_text = format!("{:.0}", app.bpm);
+        }
+    } else if step != 0 {
+        let bpm = (app.bpm + step as f64).clamp(30.0, 300.0).round();
+        if (bpm - app.bpm).abs() > 0.5 {
+            app.bpm = bpm;
+            app.bpm_text = format!("{bpm:.0}");
+            out.push(Action::Bpm(bpm));
+        }
+    } else if response.changed {
+        ui.request_frame();
+    }
+    response.el = response.el.w(TEXT * 4.5).h(CONTROL * 0.85).shrink(0);
+    row![
+        kit::glyph(Icon::Clock, TEXT, secondary()),
+        response.el,
+        caption("BPM").fill(secondary()).lines(1).shrink(0),
+    ]
+    .gap(TIGHT)
+    .align(Align::Center)
+    .shrink(0)
+    .tip("MIDI groove playback tempo — type a BPM and press Enter")
+}
+
 fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let side = icon_button(
         ui,
         "browser",
         Icon::Sidebar,
         "Browser",
-        !app.view.browser_hidden,
+        !app.view.browser_hidden && !app.single,
     );
-    if side.changed {
+    if side.changed && !app.single {
         app.view.browser_hidden = !app.view.browser_hidden;
     }
     let s = app.stats;
@@ -999,15 +1164,26 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     if panic.changed {
         out.push(Action::Panic);
     }
+    let brand = if app.single && !app.title.is_empty() {
+        app.title.as_str()
+    } else {
+        "KONTRA"
+    };
     let mut items = vec![
-        side.el,
-        body("KONTRA")
+        if app.single {
+            spacer().w(0.).shrink(0)
+        } else {
+            side.el
+        },
+        body(brand.to_owned())
             .text_size(TEXT + HAIR)
             .fill(ink())
             .axes(&[("wght", kontra_design::WEIGHT_SEMIBOLD)])
             .lines(1)
             .shrink(0),
         load,
+        vrule().h(CONTROL * 0.6),
+        tempo(ui, app, "tempo", out),
         vrule().h(CONTROL * 0.6),
         section("Master").shrink(0),
         gain.el,
@@ -1063,22 +1239,23 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         .shrink(0)
 }
 
-fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>) -> El {
+fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>, pinned: bool) -> El {
     let octaves = (width / (f64::from(SIDEBAR) / 2.)).round().clamp(3., 10.) as u8;
     let v = &mut app.view;
     let down = icon_button(ui, "octave-down", Icon::Left, "Octave down", false);
     let up = icon_button(ui, "octave-up", Icon::Right, "Octave up", false);
-    let fold = icon_button(ui, "keys-fold", Icon::Down, "Hide the keyboard", false);
+    let fold =
+        (!pinned).then(|| icon_button(ui, "keys-fold", Icon::Down, "Hide the keyboard", false));
     if down.changed {
         v.octave = (v.octave - 1).max(0);
     }
     if up.changed {
         v.octave = (v.octave + 1).min(5);
     }
-    if fold.changed {
+    if fold.as_ref().is_some_and(|f| f.changed) {
         v.keyboard_hidden = true;
     }
-    if v.keyboard_hidden {
+    if !pinned && v.keyboard_hidden {
         return spacer().h(0);
     }
     let low = 12 * v.octave.clamp(0, 5) as u8;
@@ -1092,8 +1269,12 @@ fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>) -> El {
             "{span} · every part · the keys play channel 1 or Omni · click a part to focus it"
         )),
     };
+    let controls = match fold {
+        Some(fold) => row![down.el, up.el, fold.el],
+        None => row![down.el, up.el],
+    };
     let side = col![
-        row![down.el, up.el, fold.el],
+        controls,
         note.fill(secondary()).lines(1).min_w(0).id("keys-range"),
     ]
     .w(CONTROL * 3.)

@@ -693,6 +693,7 @@ fn block_timing(times: &[(u64, u64, usize, [u64; 3])], block: usize) -> Value {
 }
 
 /// This thread's CPU time so far, ns (`CLOCK_THREAD_CPUTIME_ID`).
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn on_cpu() -> Option<u64> {
     let mut t = libc::timespec {
@@ -706,7 +707,14 @@ fn on_cpu() -> Option<u64> {
     })
 }
 
+/// Not measured off Unix.
+#[cfg(not(unix))]
+fn on_cpu() -> Option<u64> {
+    None
+}
+
 /// `CLOCK_MONOTONIC`, ns: the clock `perf record -k CLOCK_MONOTONIC` stamps samples with.
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn monotonic_ns() -> u64 {
     let mut t = libc::timespec {
@@ -718,7 +726,14 @@ fn monotonic_ns() -> u64 {
     u64::try_from(t.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(t.tv_nsec).unwrap_or(0)
 }
 
+/// Not measured off Unix.
+#[cfg(not(unix))]
+fn monotonic_ns() -> u64 {
+    0
+}
+
 /// This thread's (minor, major) page faults so far.
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn thread_faults() -> (i64, i64) {
     // SAFETY: an all-zero rusage is a valid value the call overwrites.
@@ -726,6 +741,12 @@ fn thread_faults() -> (i64, i64) {
     // SAFETY: `r` is a valid rusage the call fills in.
     unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut r) };
     (r.ru_minflt, r.ru_majflt)
+}
+
+/// Not measured off Unix.
+#[cfg(not(unix))]
+fn thread_faults() -> (i64, i64) {
+    (0, 0)
 }
 
 /// Each script's runtime faults; the first out-of-range array by name.

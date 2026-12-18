@@ -315,7 +315,7 @@ fn controls(script: &Script) -> Controls {
         }
         let (value, len) = match script.variables.get(c.variable as usize).map(|v| v.cells) {
             Some(Cells::Int { base, len }) => (Some(base), len),
-            Some(Cells::Real { base, .. }) => (Some(base), 0),
+            Some(Cells::Real { base, len }) => (Some(base), len),
             _ => (None, 0),
         };
         if let Some(cell) = cells.get_mut(c.variable as usize) {

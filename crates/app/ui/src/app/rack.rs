@@ -7,7 +7,7 @@ use morf::prelude::*;
 
 use super::browser::Carried;
 use super::{Action, App, Part, PartTab, Presentation, db, part};
-use crate::kit::{self, Icon, Response, icon_button, knob, latch, nudge, rule, tab};
+use crate::kit::{self, Icon, Response, button, icon_button, knob, latch, nudge, rule, tab};
 use crate::theme::{
     CONTROL, HAIR, MARK, SMALL, SPACE, TEXT, TIGHT, ink, lift, part_color, secondary, surface,
 };
@@ -30,6 +30,29 @@ fn dropped_on_rack(ui: &mut Ui, out: &mut Vec<Action>) {
 
 pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     if app.parts.is_empty() && app.loading != Some(super::Loading::New) {
+        if app.single {
+            let failed = app
+                .report
+                .iter()
+                .rev()
+                .find(|line| !line.is_empty())
+                .cloned();
+            let detail = failed.unwrap_or_else(|| "Loading the configured instrument…".into());
+            return col![
+                spacer(),
+                title(&app.title),
+                caption(detail.clone())
+                    .fill(secondary())
+                    .lines(6)
+                    .tip(detail),
+                spacer(),
+            ]
+            .gap(SPACE)
+            .align(Align::Center)
+            .w(Len::Pct(100.))
+            .h(Len::Pct(100.))
+            .id("rack");
+        }
         dropped_on_rack(ui, out);
         return col![
             spacer(),
@@ -50,7 +73,12 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     // Fit one open face inside the rack viewport with its two header rows,
     // its rule and the foot below it, so the rack itself never scrolls.
     let height = ui.rect("rack").map_or(0., |r| {
-        (f64::from(r.h) - 2. * f64::from(ROW) - f64::from(TIGHT + SPACE + FOOT) - 2.).max(0.)
+        let h = f64::from(r.h);
+        if app.single {
+            (h - f64::from(ROW) - f64::from(HAIR)).max(0.)
+        } else {
+            (h - 2. * f64::from(ROW) - f64::from(TIGHT + SPACE + FOOT) - 2.).max(0.)
+        }
     });
     let mut strips = Vec::new();
     for n in 0..app.parts.len() {
@@ -69,7 +97,8 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         // One header, one or two rows: a single colour edge and artwork
         // behind both, the tabs under the name, no seam between them.
         let head = header(ui, app, n, out).h(ROW).shrink(1).min_w(0);
-        let head = if open {
+        let shows_tabs = open && !app.single;
+        let head = if shows_tabs {
             col![head, tabs(ui, app, n, out).h(ROW).shrink(1).min_w(0)]
         } else {
             head
@@ -77,14 +106,22 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         let edge = block(MARK, Len::Pct(100.))
             .fill(Fill::from(part_color(n)))
             .shrink(0);
-        let rows = if open { 2 } else { 1 };
+        let rows = if shows_tabs { 2 } else { 1 };
         strips.push(
             band(row![edge, head.grow(1).min_w(0)].gap(TIGHT), art, rows)
                 .when(over, |e| e.stroke(ink(), HAIR))
                 .id(id),
         );
         if open && let Some(p) = app.parts.get_mut(n) {
-            strips.push(part::view(ui, p, n, (room, height), &mut app.view, out));
+            strips.push(part::view(
+                ui,
+                p,
+                n,
+                (room, height),
+                app.single,
+                &mut app.view,
+                out,
+            ));
         }
         strips.push(rule());
     }
@@ -95,7 +132,9 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         strips.push(band(row, None, 1));
         strips.push(rule());
     }
-    strips.push(foot(ui, app));
+    if !app.single {
+        strips.push(foot(ui, app));
+    }
     col(strips).scroll().min_h(0).w(Len::Pct(100.)).id("rack")
 }
 
@@ -292,6 +331,7 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
     use std::hash::{Hash, Hasher};
 
     let id = |what: &str| format!("part-{n}-{what}");
+    let tempo_el = app.single.then(|| super::tempo(ui, app, &id("tempo"), out));
     let output = output(ui, app, n, id("output"), out);
     let loading = app.loading == Some(super::Loading::Part(n));
     let progress = app.load_progress;
@@ -423,6 +463,12 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
             out.push(Action::Step { part: n, by });
         }
     }
+    // Single-library mode hides the More menu, so offer saving here; a
+    // multi-part rack keeps the menu and its header layout.
+    let save = app
+        .single
+        .then(|| button(ui, id("save-preset"), "Save…", false));
+    let save_name = named.as_deref().unwrap_or(&p.name).to_owned();
     // Kontakt's channels across its ports: Omni, then A1..A16 to D16.
     let channels = midi_channels();
     let refs: Vec<&str> = channels.iter().map(String::as_str).collect();
@@ -537,12 +583,19 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         drop.el
     });
     let mut items = vec![
-        fold.el,
+        if app.single {
+            spacer().w(0.).shrink(0)
+        } else {
+            fold.el
+        },
         name,
         preset.el.w(TEXT * 16.).min_w(CONTROL * 4.).shrink(1),
         prev.el,
         next.el,
     ];
+    if let Some(save) = &save {
+        items.push(save.el.clone());
+    }
     if let Some(bank_el) = bank_selector {
         items.push(bank_el.w(TEXT * 12.).min_w(CONTROL * 3.).shrink(1));
     }
@@ -559,21 +612,32 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         }
         items.push(learn_btn.el);
     }
-    items.extend([
-        ch.el,
-        output,
-        pan.el,
-        row![vol.el, readout]
-            .gap(TIGHT)
-            .align(Align::Center)
-            .shrink(0),
-        tune.el,
-        solo_mute,
-        dot,
-        more.el,
-        close.el,
-    ]);
-    if kit::toggle(ui, menu, &id("more"), more.changed) {
+    if let Some(tempo_el) = tempo_el {
+        items.push(tempo_el);
+        items.extend([
+            output,
+            row![vol.el, readout]
+                .gap(TIGHT)
+                .align(Align::Center)
+                .shrink(0),
+        ]);
+    } else {
+        items.extend([
+            ch.el,
+            output,
+            pan.el,
+            row![vol.el, readout]
+                .gap(TIGHT)
+                .align(Align::Center)
+                .shrink(0),
+            tune.el,
+            solo_mute,
+            dot,
+            more.el,
+            close.el,
+        ]);
+    }
+    if !app.single && kit::toggle(ui, menu, &id("more"), more.changed) {
         let mut more: Vec<&str> = edits.to_vec();
         if !p.cc_bindings.is_empty() {
             more.push("Clear MIDI CCs");
@@ -591,6 +655,9 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
             *menu = None;
         }
         items.push(m.el);
+    }
+    if save.as_ref().is_some_and(|s| s.changed) && edit.is_none() {
+        edit = Some(("Save preset as…", save_name));
     }
     if let Some((pick, name)) = edit {
         super::preset::picked(app, n, &name, pick, out);

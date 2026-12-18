@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use kontra_engine::{Engine, Text};
+use kontra_engine::{Engine, Level, Saved, Text};
 use kontra_ksp::{Cells, FIRST_UI_ID, Persistence, Script};
 
 use crate::ui::lua::Page as _;
@@ -12,6 +12,10 @@ use crate::ui::lua::Page as _;
 pub struct Vars {
     pub script: usize,
     pub vars: Vec<Var>,
+    /// Scalar variables no snapshot saves (`Persistence::None`), kept across
+    /// a type-1 snapshot recall so the rebuilt engine sees the same runtime
+    /// state (GGD's `$KitLock`, for one).
+    pub keep: Vec<Var>,
     pub widgets: Vec<(Box<str>, u32)>,
     pub state: bool,
 }
@@ -35,32 +39,38 @@ impl Vars {
             compiled.controls.iter().find(|c| c.variable == n)?;
             Some(FIRST_UI_ID + i32::try_from(n).ok()?)
         };
-        let vars = compiled
-            .variables
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| v.persistence != Persistence::None)
-            .filter_map(|(n, v)| {
-                let (real, text, base, len) = match v.cells {
-                    Cells::Int { base, len } => (false, false, base, len),
-                    Cells::Real { base, len } => (true, false, base, len),
-                    Cells::Text { base, len } => (false, true, base, len),
-                    _ => return None,
-                };
-                Some(Var {
-                    name: v.name.clone(),
-                    real,
-                    text,
-                    base,
-                    len,
-                    control: control(n),
-                    instrument: v.persistence == Persistence::Instrument,
-                })
+        let map = |n: usize, v: &kontra_ksp::Variable| {
+            let (real, text, base, len) = match v.cells {
+                Cells::Int { base, len } => (false, false, base, len),
+                Cells::Real { base, len } => (true, false, base, len),
+                Cells::Text { base, len } => (false, true, base, len),
+                _ => return None,
+            };
+            Some(Var {
+                name: v.name.clone(),
+                real,
+                text,
+                base,
+                len,
+                control: control(n),
+                instrument: v.persistence == Persistence::Instrument,
             })
-            .collect();
+        };
+        let mut vars = Vec::new();
+        let mut keep = Vec::new();
+        for (n, v) in compiled.variables.iter().enumerate() {
+            if v.persistence != Persistence::None {
+                if let Some(var) = map(n, v) {
+                    vars.push(var);
+                }
+            } else if let Some(var) = map(n, v).filter(|var| var.len == 1) {
+                keep.push(var);
+            }
+        }
         Self {
             script,
             vars,
+            keep,
             ..Self::default()
         }
     }
@@ -125,8 +135,20 @@ pub struct Capture {
     files: Box<[State]>,
     seen: Box<[Option<u32>]>,
     fresh: Box<[bool]>,
+    /// The engine's groups by whether a script purged them, as a bitset of
+    /// [`PURGE_BITS`] groups, and how many groups the engine has.
+    purged: [u64; PURGE_WORDS],
+    groups: usize,
+    /// Each group's level as the scripts set it ([`Capture::for_groups`]).
+    levels: Box<[Level]>,
+    /// Whether a script switched each group's round robin on.
+    cycles: Box<[bool]>,
     at: Cursor,
 }
+
+/// Groups whose purge state a capture can hold (Kontakt's group limit is 4096).
+const PURGE_WORDS: usize = 64;
+const PURGE_BITS: usize = PURGE_WORDS * 64;
 
 #[derive(Clone, Copy, Debug)]
 struct Span {
@@ -205,7 +227,12 @@ impl Capture {
         let build_spans = |text: bool| -> Box<[Span]> {
             let mut to = 0;
             slotted()
-                .flat_map(|(slot, v)| v.vars.iter().map(move |var| (slot, var)))
+                .flat_map(|(slot, v)| {
+                    v.vars
+                        .iter()
+                        .chain(v.keep.iter())
+                        .map(move |var| (slot, var))
+                })
                 .filter(|(_, var)| var.text == text)
                 .filter_map(|(slot, var)| {
                     let (base, len) = (
@@ -254,8 +281,21 @@ impl Capture {
             files,
             seen: vec![None; slots.len()].into(),
             fresh: vec![false; slots.len()].into(),
+            purged: [0; PURGE_WORDS],
+            groups: 0,
+            levels: Box::default(),
+            cycles: Box::default(),
             at: Cursor::Start,
         })
+    }
+
+    /// Makes room for the levels of `groups` groups: reading them, on the
+    /// audio thread, allocates nothing.
+    #[must_use]
+    pub fn for_groups(mut self: Box<Self>, groups: usize) -> Box<Self> {
+        self.levels = vec![Level::UNITY; groups].into();
+        self.cycles = vec![false; groups].into();
+        self
     }
 
     pub(crate) fn read(&mut self, engine: &mut Engine, budget: &mut usize) -> bool {
@@ -318,6 +358,22 @@ impl Capture {
     }
 
     fn begin(&mut self, engine: &mut Engine) {
+        // Which groups are purged now: Kontakt saves this with the instrument,
+        // and an instrument whose scripts purge only from controls (Piano in
+        // Blue's mics) depends on it to come back with the same mics loaded.
+        self.groups = engine.plan().groups.len();
+        self.purged = [0; PURGE_WORDS];
+        for g in engine.purged().filter(|&g| g < PURGE_BITS) {
+            if let Some(word) = self.purged.get_mut(g / 64) {
+                *word |= 1 << (g % 64);
+            }
+        }
+        for (level, now) in self.levels.iter_mut().zip(engine.group_levels()) {
+            *level = now;
+        }
+        for (cycling, now) in self.cycles.iter_mut().zip(engine.group_cycles()) {
+            *cycling = now == Some(true);
+        }
         for (slot, (seen, fresh)) in (0u8..).zip(self.seen.iter_mut().zip(self.fresh.iter_mut())) {
             let now = engine.vm(slot).map(kontra_engine::Vm::runs);
             *fresh = now.is_none() || *seen != now;
@@ -355,6 +411,41 @@ impl Capture {
                 Some((path.to_owned(), text.to_owned()))
             })
             .collect()
+    }
+
+    /// Each group's purge state when it was read, or `None` before a read or
+    /// for an engine with more groups than a capture holds.
+    #[must_use]
+    pub fn purged_groups(&self) -> Option<Vec<bool>> {
+        (self.at == Cursor::Done && self.groups > 0 && self.groups <= PURGE_BITS).then(|| {
+            (0..self.groups)
+                .map(|g| {
+                    self.purged
+                        .get(g / 64)
+                        .is_some_and(|w| w >> (g % 64) & 1 == 1)
+                })
+                .collect()
+        })
+    }
+
+    /// Each group's `[gain, pan, tune]` when it was read, or `None` before a
+    /// read or without room for every group.
+    #[must_use]
+    pub fn group_levels(&self) -> Option<Vec<[f64; 3]>> {
+        (self.at == Cursor::Done && self.groups > 0 && self.groups == self.levels.len()).then(
+            || {
+                (self.levels.iter())
+                    .map(|l| [l.gain.into(), l.pan.into(), l.tune])
+                    .collect()
+            },
+        )
+    }
+
+    /// Which groups' round robins a script had switched on when it was read;
+    /// `None` when none was.
+    #[must_use]
+    pub fn group_cycles(&self) -> Option<Vec<bool>> {
+        (self.at == Cursor::Done && self.cycles.contains(&true)).then(|| self.cycles.to_vec())
     }
 
     pub(crate) fn is_at_start(&self) -> bool {
@@ -415,7 +506,12 @@ pub(crate) fn landed(
     latest: &mut Option<Box<Capture>>,
     spare: &mut Option<Box<Capture>>,
 ) {
-    if c.at == Cursor::Done && (c.fresh.contains(&true) || latest.is_none()) {
+    // A group that loaded or purged after its script ran changes the capture
+    // with no script running since.
+    let purges_moved = latest
+        .as_deref()
+        .is_none_or(|l| (l.groups, l.purged) != (c.groups, c.purged));
+    if c.at == Cursor::Done && (c.fresh.contains(&true) || purges_moved) {
         c.keep(latest.as_deref_mut());
         *spare = latest.replace(c);
     } else {
@@ -508,6 +604,58 @@ pub fn saved(loaded: &[Vec<String>], slots: &[Vars], capture: &Capture) -> Vec<V
     out
 }
 
+/// The kept non-snapshot scalar values in `capture`, by script slot, as
+/// cell writes the rebuilt type-1 recall engine receives with its snapshot
+/// values.
+#[must_use]
+pub fn transient_saved(slots: &[Vars], capture: &Capture) -> Vec<Saved> {
+    let spans: HashMap<(u8, usize, bool), Span> = capture
+        .spans
+        .iter()
+        .map(|s| ((s.slot, s.base, false), *s))
+        .chain(
+            capture
+                .text_spans
+                .iter()
+                .map(|s| ((s.slot, s.base, true), *s)),
+        )
+        .collect();
+    let mut out = vec![Saved::default(); slots.len()];
+    for (slot, vars) in slots.iter().enumerate() {
+        let (Ok(at), Some(dst)) = (u8::try_from(slot), out.get_mut(slot)) else {
+            continue;
+        };
+        for var in &vars.keep {
+            let Some(base) = usize::try_from(var.base).ok() else {
+                continue;
+            };
+            let Some(span) = spans
+                .get(&(at, base, var.text))
+                .filter(|s| s.read && usize::try_from(var.len).ok() == Some(s.len))
+            else {
+                continue;
+            };
+            let range = span.to..span.to + span.len;
+            if var.text {
+                for (n, text) in capture.texts.get(range).unwrap_or(&[]).iter().enumerate() {
+                    if let Ok(cell) = u32::try_from(base + n) {
+                        dst.texts.push((cell, *text));
+                    }
+                }
+            } else {
+                for (n, &value) in capture.values.get(range).unwrap_or(&[]).iter().enumerate() {
+                    if let Ok(cell) = u32::try_from(base + n) {
+                        dst.ints.push((cell, value));
+                    }
+                }
+            }
+        }
+        dst.ints.sort_by_key(|&(cell, _)| cell);
+        dst.texts.sort_by_key(|&(cell, _)| cell);
+    }
+    out
+}
+
 fn numbers_entry(name: &str, cells: &[i64], real: bool) -> String {
     use std::fmt::Write as _;
     let mut entry = String::with_capacity(name.len() + cells.len() * 4);
@@ -589,6 +737,50 @@ mod tests {
         let out = saved(&loaded, std::slice::from_ref(&vars), &capture);
         let state = r#"__state={["ccVel"]=100,}"#;
         assert_eq!(out, [vec!["Air=100", "Other=3", "Hold=1", state]]);
+    }
+
+    /// Non-snapshot scalar runtime state is captured for a type-1 native
+    /// recall rebuild but never written into a preset or project.
+    #[test]
+    fn scalar_runtime_state_is_kept_for_recall_but_not_saved() {
+        let script = kontra_ksp::compile(
+            "on init
+                declare $kept
+                make_persistent($kept)
+                declare $runtime
+            end on",
+            &[],
+        )
+        .unwrap();
+        let vars = Vars::of(0, &script);
+        let names: Vec<_> = vars.vars.iter().map(|v| &*v.name).collect();
+        let kept: Vec<_> = vars.keep.iter().map(|v| &*v.name).collect();
+        assert_eq!(names, ["$kept"]);
+        assert_eq!(kept, ["$runtime"]);
+        let mut capture = Capture::new(0, 0, std::slice::from_ref(&vars));
+        capture.spans.iter_mut().for_each(|s| s.read = true);
+        let base = |name: &str| {
+            vars.vars
+                .iter()
+                .chain(&vars.keep)
+                .find(|v| &*v.name == name)
+                .unwrap()
+                .base
+        };
+        for (name, value) in [("$kept", 7), ("$runtime", 42)] {
+            let span = capture
+                .spans
+                .iter()
+                .find(|s| (s.base..s.base + s.len).contains(&(base(name) as usize)))
+                .unwrap();
+            let at = span.to + base(name) as usize - span.base;
+            capture.values[at] = value;
+        }
+        let loaded = vec![vec!["$kept 1".to_owned()]];
+        let out = saved(&loaded, std::slice::from_ref(&vars), &capture);
+        assert_eq!(out, [vec!["$kept 7"]]);
+        let runtime = transient_saved(std::slice::from_ref(&vars), &capture);
+        assert_eq!(runtime[0].ints, [(base("$runtime"), 42)]);
     }
 
     #[test]

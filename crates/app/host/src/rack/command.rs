@@ -71,6 +71,8 @@ pub enum Command {
         value: i64,
         keys: UiModifiers,
         continuous: bool,
+        /// KSP `$NI_MOUSE_EVENT_TYPE` for a `ui_xy` callback (0 otherwise).
+        mouse: u8,
     },
     ControlText {
         part: usize,
@@ -105,6 +107,8 @@ pub enum Command {
         value: f64,
         cell: Option<u32>,
         continuous: bool,
+        /// KSP `$NI_MOUSE_EVENT_TYPE` for a `ui_xy` event (0 for non-mouse moves).
+        mouse: u8,
     },
     Sound {
         part: usize,

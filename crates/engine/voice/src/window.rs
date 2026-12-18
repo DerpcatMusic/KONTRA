@@ -118,7 +118,9 @@ pub(crate) fn fill_window(
 
 /// The window read for `n` frames: its first source frame and its length,
 /// with the interpolator's margin on both sides (including up to 3 trailing
-/// padding frames for 8-wide SIMD `SincBank` rows).
+/// padding frames for 8-wide SIMD `SincBank` rows). One frame more on each
+/// side: the interpolator sums a position in another order, so one that lands
+/// on a whole frame may round to the frame beside it.
 #[inline]
 pub(crate) fn window_span_with_bank(
     n: usize,
@@ -142,9 +144,9 @@ pub(crate) fn window_span_with_bank(
     };
     let (left_pad, right_pad) = if peak > 1.0 {
         let h = bank.map_or_else(|| sinc_half_for(peak), |b| b.half) as i64 + 1;
-        (h, h + 4)
+        (h + 1, h + 5)
     } else {
-        (1, 3)
+        (2, 4)
     };
     let lo = p0.floor() as i64 - left_pad;
     let span = (p_last.floor() as i64 + right_pad - lo) as usize;
@@ -397,4 +399,43 @@ pub(crate) fn interpolate_window(
         filled += 1;
     }
     filled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The window asked for always holds every frame read from it, also where
+    /// the position lands on a whole source frame and rounds either way.
+    #[test]
+    fn a_window_holds_every_frame_it_was_read_for() {
+        let mut raw = vec![[0.0; 2]; 64];
+        let mut short = Vec::new();
+        let glide = |frames| Ramp {
+            per_frame: 1e-6,
+            frames,
+        };
+        for key in -24..=24 {
+            let step = 44_100.0 / 48_000.0 * 2f64.powf(f64::from(key) / 12.0);
+            for ramp in [Ramp::NONE, glide(64), glide(100_000)] {
+                for (base, first, n) in [(0.0, 0, 64), (0.0, 1, 64), (0.0, 33, 64), (7.0, 1, 17)] {
+                    for chunk in 0..4_000 {
+                        let cursor = (base, first + chunk * n as u64, step);
+                        let (lo, span) = window_span(n, cursor, ramp);
+                        let window = vec![[0.5; 2]; span];
+                        let got = interpolate_window(&window, &mut raw, lo, n, cursor, ramp, None);
+                        if got != n {
+                            short.push((key, ramp.frames, cursor, n, got));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            short.is_empty(),
+            "{} short, first {:?}",
+            short.len(),
+            short.first()
+        );
+    }
 }

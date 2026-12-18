@@ -49,6 +49,26 @@ impl Engine {
             .filter_map(|(n, g)| g.purged.then_some(n))
     }
 
+    /// Each group's level, pan and tune as its scripts left them.
+    pub fn group_levels(&self) -> impl Iterator<Item = crate::Level> + '_ {
+        self.groups.iter().map(|g| g.level)
+    }
+
+    /// Each group's [`crate::plan::Group::cycling`] now.
+    pub fn group_cycles(&self) -> impl Iterator<Item = Option<bool>> + '_ {
+        self.groups.iter().map(|g| g.cycling)
+    }
+
+    /// Puts back levels read by [`Engine::group_levels`]; levels for another
+    /// number of groups are ignored.
+    pub fn restore_group_levels(&mut self, levels: &[crate::Level]) {
+        if levels.len() == self.groups.len() {
+            for (group, &level) in self.groups.iter_mut().zip(levels) {
+                group.level = level;
+            }
+        }
+    }
+
     pub fn eq_chains(&self) -> (usize, usize) {
         let zones = self
             .plan

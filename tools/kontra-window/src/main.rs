@@ -51,6 +51,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             sound_edits: Vec::new(),
             editor_ops: Vec::new(),
             direct_controls: Vec::new(),
+            groups_purged: None,
+            group_levels: None,
+            group_cycles: None,
         }]);
         let params = plugin.params_arc();
         if let Ok(mut s) = params.saved.write() {

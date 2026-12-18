@@ -679,6 +679,9 @@ fn state(path: PathBuf) -> String {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     }]);
     saved.write()
 }

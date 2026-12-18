@@ -46,12 +46,16 @@ fn target(addr: ParamAddr) -> Value {
         EnvStage::Decay => "decay",
         EnvStage::Sustain => "sustain",
         EnvStage::Release => "release",
+        EnvStage::Decay1 => "decay1",
+        EnvStage::Break => "break",
+        EnvStage::Decay2 => "decay2",
     };
     let param = |p: LfoParam| match p {
         LfoParam::Phase => "phase",
         LfoParam::Rate => "rate",
         LfoParam::Hz => "hz",
         LfoParam::Division => "division",
+        LfoParam::PulseWidth => "pulse_width",
     };
     match addr {
         ParamAddr::AmpEnvelope => json!({"type":"envelope"}),
@@ -80,6 +84,25 @@ fn target(addr: ParamAddr) -> Value {
         }
         ParamAddr::RouteIntensity { of } => json!({"type":"intensity", "of":source(of)}),
         ParamAddr::BusSend { send } => json!({"type":"send", "send":send}),
+        ParamAddr::SourceParam(param) => {
+            json!({"type":"source_param", "param":format!("{param:?}")})
+        }
+        ParamAddr::StepModStepAmp { shaper, step } => {
+            json!({"type":"step_amp", "shaper":shaper, "step":step})
+        }
+        ParamAddr::FlexStageLevel { envelope, stage } => {
+            json!({"type":"flex_level", "envelope":envelope, "stage":stage})
+        }
+        ParamAddr::FlexStageTime { envelope, stage } => {
+            json!({"type":"flex_time", "envelope":envelope, "stage":stage})
+        }
+        ParamAddr::FlexStageSlope { envelope, stage } => {
+            json!({"type":"flex_slope", "envelope":envelope, "stage":stage})
+        }
+        ParamAddr::LegacyAddIntensity { of } => {
+            json!({"type":"intensity_add", "of":source(of)})
+        }
+        ParamAddr::SidechainLevel { bus } => json!({"type":"sidechain_level", "bus":bus}),
     }
 }
 

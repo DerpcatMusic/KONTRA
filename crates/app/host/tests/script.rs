@@ -723,8 +723,8 @@ fn a_saved_text_array_reads_back_mid_init_and_fonts_get_ids() {
     plan.scripts = vec![kontra_host::script::plan(&script, &saved, &[])];
     let mut e = Engine::new(Arc::new(plan), store.client(), RATE);
     level(&mut e, &[on(60)]);
-    assert_eq!(e.last_message(), "Sustained 26 27 26 7");
-    assert_eq!(e.font(0, 27), Some("font_b"));
+    assert_eq!(e.last_message(), "Sustained 6789 6790 6789 7");
+    assert_eq!(e.font(0, 6790), Some("font_b"));
 }
 
 /// `set_control_par_arr` writes a table's step and `get_control_par_arr`
@@ -1739,6 +1739,58 @@ fn a_script_routes_a_bus_to_another_output() {
             assert!(l.abs() < 1e-6, "stem {n} silent: {last:?}");
         }
     }
+}
+
+/// A group's output channel (`$ENGINE_PAR_OUTPUT_CHANNEL` 1..15) routes its
+/// voices directly to that stereo output stem, and -1 back to the main bus;
+/// Modern & Massive's per-mic output selectors use this.
+#[test]
+fn a_script_routes_a_group_to_an_output_stem() {
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let z = zone(&mut store, 0.5, 0);
+    let script = kontra_ksp::compile(
+        "on init
+            set_engine_par($ENGINE_PAR_OUTPUT_CHANNEL, 1, 0, -1, -1)
+            message(get_engine_par($ENGINE_PAR_OUTPUT_CHANNEL, 0, -1, -1))
+        end on",
+        &[],
+    )
+    .unwrap();
+    let mut plan = Plan::new(vec![z], 16);
+    plan.scripts = vec![kontra_host::script::plan(&script, &[], &[])];
+    let mut e = Engine::new(Arc::new(plan), store.client(), RATE);
+    assert_eq!(e.last_message(), "1");
+    assert_eq!(e.output_count(), 16);
+    let mut bufs = vec![vec![[0.0_f32; 2]; 4096]; 2];
+    let mut outs: Vec<&mut [[f32; 2]]> = bufs.iter_mut().map(Vec::as_mut_slice).collect();
+    e.process_multi(&mut outs, &[on(60)]);
+    let last: Vec<f32> = bufs.iter().map(|b| b.last().unwrap()[0]).collect();
+    assert!(last[0].abs() < 1e-6, "main silent: {last:?}");
+    assert!((last[1] - 0.5).abs() < 1e-3, "stem 1: {last:?}");
+}
+
+/// Moving a group's output after init (`on ui_control` on GGD's output
+/// menus) reaches the same direct output stem at once.
+#[test]
+fn a_script_moves_a_group_to_an_output_stem_after_init() {
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let z = zone(&mut store, 0.5, 0);
+    let script = kontra_ksp::compile(
+        "on note
+            set_engine_par($ENGINE_PAR_OUTPUT_CHANNEL, 1, 0, -1, -1)
+        end on",
+        &[],
+    )
+    .unwrap();
+    let mut plan = Plan::new(vec![z], 16);
+    plan.scripts = vec![kontra_host::script::plan(&script, &[], &[])];
+    let mut e = Engine::new(Arc::new(plan), store.client(), RATE);
+    let mut bufs = vec![vec![[0.0_f32; 2]; 4096]; 2];
+    let mut outs: Vec<&mut [[f32; 2]]> = bufs.iter_mut().map(Vec::as_mut_slice).collect();
+    e.process_multi(&mut outs, &[on(60)]);
+    let last: Vec<f32> = bufs.iter().map(|b| b.last().unwrap()[0]).collect();
+    assert!(last[0].abs() < 1e-6, "main silent: {last:?}");
+    assert!((last[1] - 0.5).abs() < 1e-3, "stem 1: {last:?}");
 }
 
 /// What a script reads back from its menus, texts and keys (probes/menu_readback.lua).
@@ -3160,7 +3212,7 @@ fn output_channels_and_disable_logging_are_answered() {
             message($NUM_OUTPUT_CHANNELS)
         end on",
     );
-    assert_eq!(e.last_message(), "2");
+    assert_eq!(e.last_message(), "16");
     assert_eq!(e.stats().actions_unhandled, 0);
 }
 

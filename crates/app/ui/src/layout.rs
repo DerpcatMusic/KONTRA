@@ -64,6 +64,8 @@ pub fn resolve(tree: &mut Interface, changed: impl IntoIterator<Item = usize>) {
             w.rect.y = f64::from((row as i32 - 1) * GRID.1 + oy);
             w.placement = Placement::Pixels;
         }
+        // The axes that took a stock size because the source never set one.
+        let mut stock = [false; 2];
         if w.auto_size {
             let (width, height) = default_size(&w.kind);
             let axes = if w.default_axes == [false; 2] {
@@ -73,9 +75,11 @@ pub fn resolve(tree: &mut Interface, changed: impl IntoIterator<Item = usize>) {
             };
             if axes[0] && w.rect.width == 0. {
                 w.rect.width = f64::from(width);
+                stock[0] = true;
             }
             if axes[1] && w.rect.height == 0. {
                 w.rect.height = f64::from(height);
+                stock[1] = true;
             }
             w.auto_size = false;
             w.default_axes = [false; 2];
@@ -94,14 +98,18 @@ pub fn resolve(tree: &mut Interface, changed: impl IntoIterator<Item = usize>) {
         // An XY pad keeps its own size over a smaller picture: its cursors
         // travel the whole pad (Kontakt 8 oracle, probe/xy2.ksp).
         if let Some((size, stretch)) = meta.filter(|_| !matches!(w.kind, Kind::Xy { .. })) {
-            if !stretch[0] && !explicit_axes[0] {
+            // A resizable picture stretches only over a size the script set;
+            // on a stock-sized axis the control takes the picture's frame, as
+            // Kontakt sizes a pictured slider it never sized (Piano in Blue's
+            // dials and faders are resizable 127-frame strips, drawn whole).
+            if (!stretch[0] || stock[0]) && !explicit_axes[0] {
                 w.rect.width = if matches!(w.kind, Kind::Label) && has_visible_label_text {
                     w.rect.width.max(size.width)
                 } else {
                     size.width
                 };
             }
-            if !stretch[1] && !explicit_axes[1] {
+            if (!stretch[1] || stock[1]) && !explicit_axes[1] {
                 w.rect.height = if matches!(w.kind, Kind::Label) && has_visible_label_text {
                     w.rect.height.max(size.height)
                 } else {
@@ -235,5 +243,50 @@ mod tests {
             Rect::new(0, 0, 276, 21),
             "visible label text must keep its authored width rather than shrinking to a 16px icon"
         );
+    }
+
+    #[test]
+    fn a_stock_sized_control_takes_its_resizable_pictures_frame() {
+        let mut tree = Interface {
+            pages: vec![Page::default()],
+            assets: vec![kontra_ui_model::Asset {
+                path: "Resources/pictures/dial.png".into(),
+                kind: AssetKind::Image(kontra_ui_model::ImageMeta {
+                    size: Some(kontra_ui_model::Size {
+                        width: 50.,
+                        height: 50.,
+                    }),
+                    stretch: [true, true],
+                    ..Default::default()
+                }),
+            }],
+            ..Interface::default()
+        };
+        let slider = |name: &str, rect: Rect, axes: [bool; 2]| {
+            let mut w = Widget::new(
+                name,
+                PageRef(0),
+                rect,
+                Kind::Slider {
+                    range: kontra_ui_model::Range::default(),
+                    orientation: Orientation::Vertical,
+                },
+            );
+            w.auto_size = axes != [false; 2];
+            w.default_axes = axes;
+            w.images.push(kontra_ui_model::ImageUse::new(
+                kontra_ui_model::AssetRef(0),
+                Role::Strip,
+            ));
+            w
+        };
+        // Never sized: the frame's size, not 85 by 18.
+        let bare = slider("$dial", Rect::new(10, 20, 0, 0), [true, true]);
+        // Sized by the script: the picture stretches over it.
+        let sized = slider("$wide", Rect::new(0, 0, 120, 30), [false, false]);
+        tree.widgets.extend([bare, sized]);
+        resolve(&mut tree, 0..2);
+        assert_eq!(tree.widgets[0].rect, Rect::new(10, 20, 50, 50));
+        assert_eq!(tree.widgets[1].rect, Rect::new(0, 0, 120, 30));
     }
 }

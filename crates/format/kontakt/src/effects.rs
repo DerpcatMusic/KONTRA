@@ -668,6 +668,10 @@ struct Slot<'a, 'i> {
     /// Pre-built effect for modules whose state (e.g. an impulse response or
     /// polymorphic filter/EQ slot) cannot be reconstructed from floats alone.
     built: Option<ir::EffectKind>,
+    /// A module-specific output stage multiplied after the effect (the
+    /// Solid Bus Comp v0x12 extra volume float, stored as a cubic-normalized
+    /// value with unity at 629961).
+    output_scale: f32,
 }
 
 impl Slot<'_, '_> {
@@ -734,6 +738,7 @@ fn slot_effect(
         model,
         mix: None,
         built: None,
+        output_scale: 1.0,
     };
     let kind = match lookup_ver(effect.id, object.version).map(|m| &m.map) {
         None => None,
@@ -776,7 +781,7 @@ fn slot_effect(
         } else if let Some(mix) = wow_mix {
             params.output_gain * mix
         } else {
-            params.output_gain
+            params.output_gain * slot.output_scale
         },
         dry: if let Some((dry, _)) = raum_mix {
             params.output_gain * dry
@@ -1070,8 +1075,15 @@ fn bus_compressor(s: &mut Slot) -> Option<ir::EffectKind> {
     if s.version >= 0x11 && s.byte(25) == Some(true) {
         s.lost("Solid Bus Comp side chain");
     }
-    if s.version >= 0x12 && s.f32_at(26).is_some_and(|v| v.abs() > 1e-6) {
-        s.lost("Solid Bus Comp extra parameter");
+    // v0x12 added a module output volume stored as a normalized cubic gain
+    // (unity at 629961 -> 0 dB, 4·x³ linear). One Kit Wonder - Pop Punk saves
+    // it at unity; carry other saved values on the effect output.
+    if s.version >= 0x12 {
+        let output = s
+            .f32_at(26)
+            .unwrap_or(629_961.0 / 1_000_000.0)
+            .clamp(0.0, 1.0);
+        s.output_scale = 4.0 * output * output * output;
     }
     let (saved, link) = (0..6)
         .map(|i| s.f32_at(4 * i))

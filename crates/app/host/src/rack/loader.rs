@@ -88,20 +88,57 @@ fn read(job: &mut Job, rate: u32, store: &mut super::Store) -> Result<Built, cra
             &job.path, scripts, &job.known, &job.roots, &overrides,
         )?,
     };
-    if job.restore.is_some() {
+    let mut restored = Vec::new();
+    if let Some((p, _)) = &job.restore {
         for (script, saved) in instrument.scripts.iter_mut().zip(scripts) {
             script.saved.clone_from(saved);
         }
         instrument.recalled = false;
+        // The groups the part's scripts had loaded or purged come back so,
+        // as Kontakt restores them: a script that purges only from its
+        // controls never runs that again on reopen.
+        if let Some(purged) = p
+            .groups_purged
+            .as_ref()
+            .filter(|v| v.len() == instrument.groups.len())
+        {
+            for (group, &purged) in instrument.groups.iter_mut().zip(purged) {
+                group.purged = purged;
+            }
+        }
+        if let Some(cycles) = &p.group_cycles {
+            for (group, &on) in instrument.groups.iter_mut().zip(cycles) {
+                group.cycling = group.cycling.map(|_| on);
+            }
+        }
+        if let Some(levels) = p
+            .group_levels
+            .as_ref()
+            .filter(|v| v.len() == instrument.groups.len())
+        {
+            for (group, &[gain, pan, tune]) in instrument.groups.iter_mut().zip(levels) {
+                // Silence is no number of decibels; this low it is inaudible.
+                group.volume_db = (20.0 * gain.max(1e-15).log10()) as f32;
+                group.pan = pan.clamp(-1.0, 1.0) as f32;
+                group.tune = tune;
+                restored.push(kontra_engine::Level {
+                    gain: gain.max(0.0) as f32,
+                    pan: group.pan,
+                    tune,
+                });
+            }
+        }
     }
-    Ok(Rack::build_part(
+    let mut built = Rack::build_part(
         instrument,
         rate,
         store,
         &job.moved,
         job.saves.as_deref(),
         &overrides,
-    ))
+    );
+    built.levels = restored;
+    Ok(built)
 }
 
 impl Rack {

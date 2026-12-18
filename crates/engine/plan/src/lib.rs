@@ -305,6 +305,8 @@ pub struct Group {
     pub release_trigger: bool,
     /// Its held controls ([`kontra_ir::Group::held`]).
     pub held: Vec<(i8, u32, i32)>,
+    /// A round robin a script may switch ([`kontra_ir::Group::cycling`]).
+    pub cycling: Option<bool>,
     /// The bus its voices play into, an index into [`Plan::buses`]; a
     /// script may move it while they play.
     pub bus: usize,
@@ -1010,6 +1012,7 @@ impl Group {
             routes: Vec::new(),
             release_trigger: false,
             held: Vec::new(),
+            cycling: None,
             bus: 0,
             wavetable: None,
             oscillator: None,

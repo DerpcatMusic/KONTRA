@@ -6,6 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant};
 
 use kontra_ui_model::{AssetRef, ImageMeta, Orientation};
 
@@ -50,6 +51,9 @@ enum Done {
         Option<Arc<Image>>,
     ),
     Outline(AssetRef, Option<Font>),
+    /// A resize-superseded job that decoded nothing; remove its pending slot so
+    /// returning to that scale can enqueue a fresh decode.
+    Cancelled(AssetRef, u32, f32, Option<(u32, u32)>),
 }
 
 /// A picture font's 256 glyphs, in Windows-1252 order.
@@ -338,6 +342,13 @@ pub struct Pictures {
     /// Per-widget last decoded frame keyed by `(widget_key, asset, scale_bits)`, preventing
     /// cross-widget flashing when multiple controls share one strip `AssetRef`.
     widget_last: HashMap<(u64, AssetRef, u32), Arc<Image>>,
+    /// Scale bits of the latest frame request; workers skip queued jobs for
+    /// superseded resize scales instead of decoding every quarter step.
+    scale_now: Arc<std::sync::atomic::AtomicU32>,
+    /// When the last distinct scale was requested, used to debounce decodes
+    /// until an interactive resize settles.
+    scale_changed_at: Arc<Mutex<Instant>>,
+    last_scale: f32,
     /// Brightened copies keyed by `(source_image_id, boost)` (bounded LRU).
     boosted: ImageLru<(u64, u8)>,
     /// Cropped sub-rectangles keyed by `(source_image_id, x, y, w, h)` (bounded LRU).
@@ -408,6 +419,8 @@ impl Pictures {
         let path_sheets = Arc::new(Mutex::new(PathSheetCache::default()));
         let reader = Arc::new(Mutex::new(read));
         let (outbox, done) = mpsc::channel::<(String, Done)>();
+        let scale_now = Arc::new(std::sync::atomic::AtomicU32::new(1f32.to_bits()));
+        let scale_changed_at = Arc::new(Mutex::new(Instant::now()));
         let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
         for worker_idx in 0..workers {
             let queue = Arc::clone(&queue);
@@ -415,6 +428,8 @@ impl Pictures {
             let reader = Arc::clone(&reader);
             let outbox = outbox.clone();
             let on_arrive = on_arrive.clone();
+            let scale_now = Arc::clone(&scale_now);
+            let scale_changed_at = Arc::clone(&scale_changed_at);
             let _ = std::thread::Builder::new()
                 .name(format!("kontra-pic-{worker_idx}"))
                 .spawn(move || {
@@ -434,13 +449,41 @@ impl Pictures {
                             job
                         };
                         let path = job.path.clone();
-                        let result = run_job(job, &reader, &path_sheets, look);
+                        let mut skip = job.whole.is_none()
+                            && !job.font
+                            && job.scale.to_bits() != scale_now.load(Ordering::Relaxed);
+                        if !skip && job.whole.is_none() && !job.font {
+                            // Wait briefly for a live drag to stop changing
+                            // scale; superseded jobs are skipped cheaply.
+                            let deadline = *scale_changed_at
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                + Duration::from_millis(30);
+                            loop {
+                                if job.scale.to_bits() != scale_now.load(Ordering::Relaxed) {
+                                    skip = true;
+                                    break;
+                                }
+                                let now = Instant::now();
+                                if now >= deadline {
+                                    break;
+                                }
+                                std::thread::sleep((deadline - now).min(Duration::from_millis(5)));
+                            }
+                        }
+                        let result = if skip {
+                            Done::Cancelled(job.asset, job.frame, job.scale, job.target_size)
+                        } else {
+                            run_job(job, &reader, &path_sheets, look)
+                        };
                         if outbox.send((path, result)).is_err() {
                             break;
                         }
-                        ARRIVED.store(true, Ordering::Release);
-                        if let Some(wake) = &on_arrive {
-                            wake();
+                        if !skip {
+                            ARRIVED.store(true, Ordering::Release);
+                            if let Some(wake) = &on_arrive {
+                                wake();
+                            }
                         }
                     }
                 });
@@ -454,6 +497,9 @@ impl Pictures {
             sized: HashMap::new(),
             last: HashMap::new(),
             widget_last: HashMap::new(),
+            scale_now,
+            scale_changed_at,
+            last_scale: 1.,
             boosted: ImageLru::new(BOOSTED_CAP),
             cropped: ImageLru::new(CROPPED_CAP),
             rotated: ImageLru::new(ROTATED_CAP),
@@ -535,10 +581,46 @@ impl Pictures {
         scale: f64,
         target_size: Option<(u32, u32)>,
     ) -> Option<Arc<Image>> {
+        self.frame_density_at_size_for(widget_key, asset, path, meta, n, scale, target_size)
+            .map(|(image, _)| image)
+    }
+
+    /// Like [`Self::frame`], also reporting the density of the image actually
+    /// returned when a pending decode falls back to another cached scale.
+    pub fn frame_with_density(
+        &mut self,
+        asset: AssetRef,
+        path: &str,
+        meta: ImageMeta,
+        n: usize,
+        scale: f64,
+    ) -> Option<(Arc<Image>, f32)> {
+        self.frame_density_at_size_for(None, asset, path, meta, n, scale, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn frame_density_at_size_for(
+        &mut self,
+        widget_key: Option<u64>,
+        asset: AssetRef,
+        path: &str,
+        meta: ImageMeta,
+        n: usize,
+        scale: f64,
+        target_size: Option<(u32, u32)>,
+    ) -> Option<(Arc<Image>, f32)> {
         self.bind(asset, path);
         let scale = quarter(scale);
         let sb = scale.to_bits();
         self.scale = scale;
+        if self.last_scale != scale {
+            self.last_scale = scale;
+            *self
+                .scale_changed_at
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        }
+        self.scale_now.store(sb, Ordering::Relaxed);
         let n = u32::try_from(n)
             .unwrap_or(u32::MAX)
             .min(meta.frames.saturating_sub(1));
@@ -548,7 +630,7 @@ impl Pictures {
                 Some(Some(image)) => {
                     let hit = Arc::clone(image);
                     self.remember_widget(widget_key, asset, sb, &hit);
-                    return Some(hit);
+                    return Some((hit, scale));
                 }
                 Some(None) => {}
                 None => {
@@ -572,15 +654,15 @@ impl Pictures {
                 }
             }
             if let Some(hit) = self.ready.get(&(asset, n, sb)).and_then(Option::as_ref) {
-                return Some(Arc::clone(hit));
+                return Some((Arc::clone(hit), scale));
             }
-            return self.pending_fallback(widget_key, asset, sb);
+            return self.pending_fallback(widget_key, asset, n, sb);
         }
         match self.ready.get(&(asset, n, sb)) {
             Some(Some(image)) => {
                 let hit = Arc::clone(image);
                 self.remember_widget(widget_key, asset, sb, &hit);
-                return Some(hit);
+                return Some((hit, scale));
             }
             Some(None) => {}
             None => {
@@ -603,7 +685,7 @@ impl Pictures {
                 });
             }
         }
-        self.pending_fallback(widget_key, asset, sb)
+        self.pending_fallback(widget_key, asset, n, sb)
     }
 
     fn remember_widget(
@@ -624,16 +706,64 @@ impl Pictures {
         }
     }
 
+    fn nearest_scaled(
+        &self,
+        asset: AssetRef,
+        frame: u32,
+        wanted: f32,
+    ) -> Option<(Arc<Image>, f32)> {
+        self.ready
+            .keys()
+            .filter(|(a, f, _)| *a == asset && *f == frame)
+            .filter_map(|key| {
+                let img = self.ready.get(key).and_then(Option::as_ref)?;
+                let density = f32::from_bits(key.2);
+                Some(((density - wanted).abs(), Arc::clone(img), density))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, img, density)| (img, density))
+    }
+
     fn pending_fallback(
         &self,
         widget_key: Option<u64>,
         asset: AssetRef,
+        frame: u32,
         sb: u32,
-    ) -> Option<Arc<Image>> {
-        match widget_key {
-            Some(wk) => self.widget_last.get(&(wk, asset, sb)).cloned(),
-            None => self.last.get(&(asset, sb)).cloned(),
+    ) -> Option<(Arc<Image>, f32)> {
+        let wanted = f32::from_bits(sb);
+        // Prefer the same frame at any previously decoded scale, then the
+        // last image seen for this asset, then a widget's last image. This
+        // keeps a resize visually continuous while the new scale decodes.
+        if let Some(hit) = self.nearest_scaled(asset, frame, wanted) {
+            return Some(hit);
         }
+        if widget_key.is_none()
+            && let Some((_, (img, density))) = self
+                .last
+                .iter()
+                .filter(|((a, _), _)| *a == asset)
+                .map(|(key, img)| (key, (img, f32::from_bits(key.1))))
+                .min_by(|((_, sa), _), ((_, sb), _)| {
+                    (f32::from_bits(*sa) - wanted)
+                        .abs()
+                        .total_cmp(&(f32::from_bits(*sb) - wanted).abs())
+                })
+        {
+            return Some((Arc::clone(img), density));
+        }
+        widget_key.and_then(|wk| {
+            self.widget_last
+                .iter()
+                .filter(|((w, a, _), _)| *w == wk && *a == asset)
+                .map(|(key, img)| ((key.2), img))
+                .min_by(|(sa, _), (sb, _)| {
+                    (f32::from_bits(*sa) - wanted)
+                        .abs()
+                        .total_cmp(&(f32::from_bits(*sb) - wanted).abs())
+                })
+                .map(|(sb, img)| (Arc::clone(img), f32::from_bits(sb)))
+        })
     }
 
     /// Takes what the worker finished; `true` when something arrived to redraw.
@@ -642,7 +772,7 @@ impl Pictures {
         while let Ok((path, done)) = self.done.try_recv() {
             self.pending = self.pending.saturating_sub(1);
             let asset = match &done {
-                Done::Image(a, ..) | Done::Outline(a, _) => *a,
+                Done::Image(a, ..) | Done::Outline(a, _) | Done::Cancelled(a, ..) => *a,
             };
             // A decode of the file the asset named before a swap.
             if self.paths.get(&asset).is_some_and(|p| *p != path) {
@@ -670,6 +800,14 @@ impl Pictures {
                         self.sized.insert((asset, n, sb, tw, th), image);
                     } else {
                         self.ready.insert((asset, n, sb), image);
+                    }
+                }
+                Done::Cancelled(asset, n, scale, target_size) => {
+                    let sb = scale.to_bits();
+                    if let Some((tw, th)) = target_size {
+                        self.sized.remove(&(asset, n, sb, tw, th));
+                    } else {
+                        self.ready.remove(&(asset, n, sb));
                     }
                 }
             }
@@ -1660,7 +1798,10 @@ pub fn quantized_scale(scale: f64) -> f32 {
 fn quarter(scale: f64) -> f32 {
     let q = (scale * 4.).ceil() / 4.;
     if q.is_finite() {
-        q.clamp(0.25, 4.) as f32
+        // Cap decoded picture density at 2x device pixels: bigger large-kit
+        // artwork fills the GPU image atlas (and slows CPU resampling without
+        // a visible gain over the GPU's own upscale).
+        q.clamp(0.25, 2.) as f32
     } else {
         1.
     }
@@ -1690,7 +1831,14 @@ pub fn at(image: Image, scale: f32) -> Option<Image> {
         return Some(image);
     }
     let size = |n: u32| ((f64::from(n) * f64::from(scale)).round() as u32).max(1);
-    filtered(&image, size(image.width), size(image.height), (linear, 1.))
+    let (w, h) = (size(image.width), size(image.height));
+    if scale > 1. {
+        // Catmull-Rom keeps edges and bitmap text noticeably crisper than
+        // bilinear when a 1000x636 library page is scaled up.
+        resample(&image, w, h)
+    } else {
+        filtered(&image, w, h, (linear, 1.))
+    }
 }
 
 /// The `size` pixels of `img` from `(x, y)`.
@@ -2249,6 +2397,7 @@ mod tests {
         );
         assert_eq!(quarter(1.23), 1.25);
         assert_eq!(quarter(1.), 1.);
+        assert_eq!(quarter(4.), 2.);
         // Shrunk by half, a flat picture stays flat.
         let grey = Image::rgba(4, 4, [90u8, 90, 90, 255].repeat(16));
         let small = grey.and_then(|i| at(i, 0.5));

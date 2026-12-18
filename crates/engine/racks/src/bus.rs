@@ -154,6 +154,79 @@ pub struct BusState {
     aim: [f32; 2],
     still: u32,
     settle: u32,
+    /// Latency-compensation delay for parallel bus racks; zero when none is
+    /// needed.
+    compensate: StereoDelay,
+    /// Latency target every parallel bus is aligned to.
+    latency_target: usize,
+}
+
+/// A stereo bus delay built on the shared `DelayLine` primitive, with a
+/// runtime-adjustable integer delay up to its preallocated capacity.
+struct StereoDelay {
+    left: kontra_dsp::core::DelayLine,
+    right: kontra_dsp::core::DelayLine,
+    delay: usize,
+    max: usize,
+}
+
+impl StereoDelay {
+    fn new(max_frames: usize) -> Self {
+        let left = kontra_dsp::core::DelayLine::new(max_frames);
+        let right = kontra_dsp::core::DelayLine::new(max_frames);
+        Self {
+            left,
+            right,
+            delay: 0,
+            max: max_frames,
+        }
+    }
+
+    fn set_delay(&mut self, frames: usize) {
+        self.delay = frames.min(self.max);
+        self.left.set_len(self.delay);
+        self.right.set_len(self.delay);
+    }
+
+    #[inline]
+    fn process(&mut self, io: &mut [[f32; 2]]) {
+        if self.max == 0 {
+            return;
+        }
+        if self.delay == 0 {
+            for frame in io {
+                self.left.push(frame[0]);
+                self.right.push(frame[1]);
+            }
+            return;
+        }
+        for frame in io {
+            let out = [self.left.read_len(), self.right.read_len()];
+            self.left.push(frame[0]);
+            self.right.push(frame[1]);
+            *frame = out;
+        }
+    }
+}
+
+/// Whole-frame processing latency of a bus's active insert rack.
+fn rack_latency(inserts: &[Option<ir::Effect>], rate: u32) -> usize {
+    inserts
+        .iter()
+        .flatten()
+        .filter(|e| !e.bypass && e.output != 0.0)
+        .map(|e| kontra_effects::processors::latency(&e.kind, rate) as usize)
+        .sum()
+}
+
+/// Largest latency the rack can have while live bypasses or parameter edits
+/// toggle its slots on and off.
+fn rack_max_latency(inserts: &[Option<ir::Effect>], rate: u32) -> usize {
+    inserts
+        .iter()
+        .flatten()
+        .map(|e| kontra_effects::processors::latency(&e.kind, rate) as usize)
+        .sum()
 }
 
 /// Longer than either fader takes to land (the 3.7 ms volume one-pole
@@ -227,18 +300,37 @@ impl BusState {
     /// ([`plan::Plan::silenced_buses`]).
     #[must_use]
     pub fn all(plan: &plan::Plan, rate: u32) -> Vec<Self> {
+        let latencies: Vec<usize> = plan
+            .buses
+            .iter()
+            .map(|b| rack_latency(&b.inserts, rate))
+            .collect();
+        let max = plan
+            .buses
+            .iter()
+            .map(|b| rack_max_latency(&b.inserts, rate))
+            .max()
+            .unwrap_or(0)
+            .max(latencies.iter().copied().max().unwrap_or(0));
         plan.buses
             .iter()
             .zip(plan.silenced_buses())
-            .map(|(b, muted)| Self {
+            .zip(latencies)
+            .map(|((b, muted), latency)| Self {
                 muted,
-                ..Self::new(b, rate)
+                ..Self::new_with_delay(b, rate, max - latency, max)
             })
             .collect()
     }
 
     #[must_use]
     pub fn new(b: &plan::Bus, rate: u32) -> Self {
+        Self::new_with_delay(b, rate, 0, 0)
+    }
+
+    fn new_with_delay(b: &plan::Bus, rate: u32, delay: usize, target: usize) -> Self {
+        let mut compensate = StereoDelay::new(target);
+        compensate.set_delay(delay);
         Self {
             gain: b.gain,
             muted: false,
@@ -264,6 +356,8 @@ impl BusState {
             aim: [b.gain, b.pan],
             still: 0,
             settle: (SETTLE_S * rate as f32) as u32,
+            compensate,
+            latency_target: target,
         }
     }
 
@@ -358,8 +452,23 @@ pub fn run(
         if !has_pre_fx {
             bus.rack.follow(live);
         }
+        if bus.latency_target > 0 {
+            // Live bypass / output edits change the active rack delay; keep
+            // the bus aligned to the same global target without reallocating.
+            let active = bus
+                .rack
+                .slots
+                .iter()
+                .flatten()
+                .filter(|e| !e.bypass && e.output != 0.0)
+                .map(|e| kontra_effects::processors::latency(&e.kind, rate) as usize)
+                .sum::<usize>();
+            bus.compensate
+                .set_delay(bus.latency_target.saturating_sub(active));
+        }
         bus.rack
             .process_with_sidechain_buses(mix, earlier, taps, live.tempo);
+        bus.compensate.process(mix);
     }
     if bus.idle(len) {
         return;
@@ -924,5 +1033,83 @@ mod tests {
             "BusSend must converge to target level: {}",
             collected.last().unwrap()[0]
         );
+    }
+    #[test]
+    fn a_parallel_bus_with_an_oversampled_shaper_is_delay_aligned() {
+        let rate = 48_000;
+        let shaper = ir::Effect {
+            kind: ir::EffectKind::Shaper(ir::Shaper {
+                pre_lowpass_hz: None,
+                curve: ir::DriveCurve::Soft(0.5),
+                lowpass_hz: None,
+                highpass_hz: None,
+                sections: ir::Sections::NONE,
+            }),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        };
+        let mut plan = plan::Plan::new(Vec::new(), 2);
+        let second = plan.buses[0].clone();
+        plan.buses.push(second);
+        plan.buses[0].inserts = Vec::new();
+        plan.buses[1].inserts = vec![Some(shaper)];
+        let latency = rack_latency(&plan.buses[1].inserts, rate);
+        assert!(latency >= 2, "the oversampler has its group delay");
+        let buses = BusState::all(&plan, rate);
+        assert_eq!(buses[0].compensate.delay, latency);
+        assert_eq!(buses[1].compensate.delay, 0);
+        // The bypassed/active slots can toggle; all buses keep capacity for the target.
+        assert_eq!(buses[0].latency_target, latency);
+        assert_eq!(buses[1].latency_target, latency);
+
+        // A short disabled Strip (MIX 0: its Out section is zero) does not
+        // add wet latency to the dry buses it sits on.
+        let mut silent = ir::Shaper {
+            pre_lowpass_hz: None,
+            curve: ir::DriveCurve::Soft(0.5),
+            lowpass_hz: None,
+            highpass_hz: None,
+            sections: ir::Sections::NONE,
+        };
+        silent.sections = ir::Sections::new(
+            &[],
+            [
+                Some((
+                    ir::Stage::Out,
+                    ir::Section {
+                        hz: 1000.0,
+                        num: [0.0; 3],
+                        den: [1.0, 1.0, 0.0],
+                    },
+                )),
+                None,
+                None,
+            ],
+        );
+        let strip = ir::Effect {
+            kind: ir::EffectKind::Strip(ir::Strip {
+                compressor: ir::Compressor {
+                    threshold_db: -26.5,
+                    ratio: 1.0,
+                    knee_db: 19.0,
+                    attack_ms: 1.0,
+                    release_ms: 100.0,
+                    makeup_db: 0.0,
+                    makeup_slope: 0.0,
+                    link: true,
+                    link_mode: ir::CompLinkMode::StereoMax,
+                    mix: 1.0,
+                    detector: ir::Detector::Input,
+                    sidechain_hz: None,
+                    sidechain_bus: None,
+                },
+                shaper: silent,
+            }),
+            bypass: false,
+            output: 1.0,
+            dry: 1.0,
+        };
+        assert_eq!(rack_latency(&[Some(strip)], rate), 0);
     }
 }

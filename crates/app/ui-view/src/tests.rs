@@ -256,6 +256,33 @@ fn a_page_draws_its_wallpaper_from_the_skin_offset_and_a_knob_at_its_value() {
     );
 }
 
+/// A resizable wallpaper taller than its page shows its own rows under the
+/// skin offset; squeezed into the page, red would cover the top row.
+#[test]
+fn a_resizable_wallpaper_is_not_squeezed_into_a_smaller_page() {
+    let (mut tree, wall, knob) = tree();
+    tree.picture_sizing = model::PictureSizing::IntrinsicWhenUnstretched;
+    if let Some(Asset {
+        kind: AssetKind::Image(meta),
+        ..
+    }) = tree.assets.first_mut()
+    {
+        meta.size = Some(Size {
+            width: 20.,
+            height: 14.,
+        });
+        meta.stretch = [true, true];
+    }
+    let mut ui = crate::ui();
+    let mut pictures = pictures(wall, knob);
+    settle(&mut ui, &tree, &mut pictures, 1.);
+    let (el, _) = page(&mut ui, 0, &tree, PageRef(0), &mut pictures, (1., &[]));
+    let px = paint(&mut ui, el, 20, 10);
+    for row in [0, 9] {
+        assert_eq!(px.get(row * 20 + 15), Some(&[0, 255, 0, 255]), "row {row}");
+    }
+}
+
 #[test]
 #[ignore = "MORF2-GAP: pixel parity waits on the image element and layer opacity"]
 fn a_kontra_page_draws_its_controls_on_the_wallpaper_without_their_pictures() {
@@ -347,6 +374,19 @@ fn a_skin_offset_runs_through_the_wallpaper_across_its_frames() {
     // A picture state picks the frame; a one-frame file shows only it.
     assert_eq!(wallpaper((1, 0, 0), 500., 2), [(1, 0.)]);
     assert_eq!(wallpaper((0, 68, 0), 569., 1), [(0, -68.)]);
+}
+
+#[test]
+fn a_picture_made_for_the_old_header_fills_its_page() {
+    // Fazioli: a 364-row picture behind a 320-row page.
+    assert_eq!(header_rows((68, 0), (364., 1), 320.), 44);
+    // With 4 rows shown above the page, 324 in all.
+    assert_eq!(header_rows((64, 4), (364., 1), 320.), 40);
+    // Made for today's header, as tall as the page, or a strip: as it was.
+    assert_eq!(header_rows((68, 0), (388., 1), 320.), 68);
+    assert_eq!(header_rows((68, 0), (320., 1), 320.), 68);
+    assert_eq!(header_rows((68, 0), (364., 4), 320.), 68);
+    assert_eq!(header_rows((0, 0), (364., 1), 320.), 0);
 }
 
 /// An attached level meter lights from the bottom with the part's peak; a

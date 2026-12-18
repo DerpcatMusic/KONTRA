@@ -211,27 +211,32 @@ impl MidiObject {
         self.spans.clear();
     }
 
-    /// Takes a read file in (normalized to 960 PPQ): `mode` 0 replaces every
-    /// event, 1 only those inside the span the file covers on a track, 2 merges.
+    /// Takes a read file in: `mode` 0 replaces every event, 1 only those
+    /// inside the span the file covers on a track, 2 merges. File ticks are
+    /// converted from the file's division to Kontakt's fixed 960 per quarter.
     fn insert_file(&mut self, smf: Smf, [track_by, pos_by, mode]: [i32; 3], name: Text) -> bool {
-        let smf = smf.rescaled(midi_file::PPQ);
-        let shift = |e: &Event| (e.track.checked_add(track_by), e.pos.checked_add(pos_by));
-        if smf
-            .events
-            .iter()
-            .any(|e| shift(e).0.is_none() || shift(e).1.is_none())
-        {
+        let division = i64::from(smf.division.max(1));
+        let to_kontakt = |ticks: i32| -> Option<i32> {
+            let scaled = (i64::from(ticks) * 960 + division / 2) / division;
+            i32::try_from(scaled).ok()
+        };
+        let offset = |v: i32| v.checked_add(pos_by);
+        if smf.events.iter().any(|e| {
+            e.track.checked_add(track_by).is_none()
+                || offset(e.pos).is_none()
+                || to_kontakt(e.pos).is_none()
+                || to_kontakt(e.pos).and_then(offset).is_none()
+                || to_kontakt(e.length.max(0)).is_none()
+        }) {
             return false;
         }
         // Per track the file covers: its first and last tick, shifted.
         let mut spans = std::mem::take(&mut self.spans);
         spans.clear();
         for e in &smf.events {
-            let (track, from, to) = (
-                e.track + track_by,
-                e.pos + pos_by,
-                e.pos + pos_by + e.length,
-            );
+            let pos = to_kontakt(e.pos).and_then(offset).unwrap_or(0);
+            let len = to_kontakt(e.length.max(0)).unwrap_or(0);
+            let (track, from, to) = (e.track + track_by, pos, pos.saturating_add(len));
             match spans.iter_mut().find(|s| s.0 == track) {
                 Some(s) => (s.1, s.2) = (s.1.min(from), s.2.max(to)),
                 None => spans.push((track, from, to)),
@@ -257,16 +262,19 @@ impl MidiObject {
         for e in smf.events {
             let id = self.next_id;
             self.next_id += 1;
+            let pos = to_kontakt(e.pos).and_then(offset).unwrap_or(0);
+            let length = to_kontakt(e.length.max(0)).unwrap_or(0);
             self.events.push(Event {
                 id,
                 track: e.track + track_by,
-                pos: e.pos + pos_by,
+                pos,
+                length,
                 ..e
             });
         }
         self.selected = None;
         self.filename = name;
-        self.division = smf.division;
+        self.division = 960;
         let tracks = smf.tracks.saturating_add(track_by);
         self.tracks = if mode == 0 {
             tracks

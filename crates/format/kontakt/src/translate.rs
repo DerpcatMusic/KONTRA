@@ -371,27 +371,41 @@ pub(crate) fn instrument(
                 || lower.ends_with(".jpg")
                 || lower.ends_with(".jpeg")
         };
-        [
+        // The two later references count in the table's other files. Kontakt
+        // 4.2 has neither: its wallpaper is the one picture among them.
+        let other = chunks.find_first(0x4b).or_else(|| chunks.find_first(0x3d));
+        let other = other
+            .and_then(|c| ni_file::kontakt::objects::FNTableImpl::try_from(c).ok())
+            .map(|t| t.other_filetable)
+            .unwrap_or_default();
+        let resolve_other = |id: i32| other.get(&u32::try_from(id).ok()?).cloned();
+        let only = || {
+            let mut pictures = other.values().filter(|s| is_image(s));
+            pictures.next().filter(|_| pictures.next().is_none())
+        };
+        let refs = [r.terminal_filename_ref, r.filename_ref_1];
+        let later = refs.into_iter().flatten().filter_map(resolve_other);
+        let first = refs.iter().all(Option::is_none).then(only).flatten();
+        let special = [
             r.prefix.wallpaper_filename,
             r.terminal_filename_ref,
             r.filename_ref_1,
-        ]
-        .into_iter()
-        .filter_map(&resolve_special)
-        .chain(
-            [r.tail_string_0.as_deref(), r.tail_string_1.as_deref()]
-                .into_iter()
-                .flatten()
-                .map(str::to_owned),
-        )
-        .find(|s| is_image(s))
+        ];
+        later
+            .chain(first.cloned())
+            .chain(special.into_iter().filter_map(&resolve_special))
+            .chain(
+                [r.tail_string_0.as_deref(), r.tail_string_1.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .map(str::to_owned),
+            )
+            .find(|s| is_image(s))
     });
     let mut resources = None;
     let (links, host_links) = crate::links::links(&program.0.private_data);
-    for (slot, chunk) in (program.0.children.iter().filter(|c| c.id == SCRIPT)).enumerate() {
-        let script = BParScript::try_from(chunk)
-            .and_then(|s| s.params())
-            .map_err(decode("script"))?;
+    for (slot, script) in program.scripts().into_iter().enumerate() {
+        let script = script.and_then(|s| s.params()).map_err(decode("script"))?;
         let inline = script.text.filter(|t| !t.trim().is_empty());
         let linked = if !script.bypass && inline.is_none() {
             script
@@ -580,6 +594,9 @@ pub(crate) fn instrument(
     }
     apply_program_controller_options(&mut out, program.version(), &program.0.private_data);
     start_rules(&mut out.groups, &criteria, &mut notes);
+    if out.scripts.iter().any(|s| switches_cycles(&s.source)) {
+        switched_cycles(&mut out.groups);
+    }
     let limits = program
         .0
         .find_first(VOICE_GROUPS)
@@ -1837,6 +1854,49 @@ fn start_rules(groups: &mut [ir::Group], criteria: &[Vec<StartCriteriaParams>], 
     }
 }
 
+/// Whether a script sets a group's start mode by the underscored
+/// `_set_engine_par` of Kontakt 2 and 3, where the set took effect. Kontakt 8
+/// drops it (`HeldSet::Drop`), and there the panel's "Round Robin" button
+/// these instruments carry layers its takes instead of alternating them.
+fn switches_cycles(source: &str) -> bool {
+    source.lines().any(|l| {
+        contains_ascii_ci(l, "_set_engine_par") && contains_ascii_ci(l, "START_CRITERIA_MODE")
+    })
+}
+
+/// Gives every group with no start rule, in an instrument with a round robin,
+/// the cycle's first place, off until a script switches it on.
+fn switched_cycles(groups: &mut [ir::Group]) {
+    let cycle = groups
+        .iter()
+        .flat_map(|g| &g.start)
+        .find_map(|(_, r)| match r {
+            ir::StartRule::RoundRobin {
+                random: false,
+                length,
+                ..
+            } => Some(*length),
+            _ => None,
+        });
+    let Some(length) = cycle else {
+        return;
+    };
+    for group in groups.iter_mut().filter(|g| g.start.is_empty()) {
+        group.cycling = Some(false);
+        group.start.push((
+            ir::Join::And,
+            ir::StartRule::RoundRobin {
+                scope: ir::RrScope::Global,
+                position: 0,
+                length,
+                random: false,
+                no_repeat: false,
+                release_redraws: false,
+            },
+        ));
+    }
+}
+
 /// Unmodeled `BParSrcMode` values (`docs/re/engine/k-beat-s1200-mp60.md:10-11`):
 /// `6` = S1200 Machine, `7` = MP60 Machine.
 fn unsupported_source_mode(mode: u32) -> Option<&'static str> {
@@ -2309,6 +2369,46 @@ mod tests {
             slow.ignored_fields("group", &v, super::USED_GROUP, super::COSMETIC_GROUP);
             assert_eq!(fast.finish(), slow.finish());
         }
+    }
+
+    #[test]
+    fn a_script_switched_cycle_gives_the_ruleless_group_its_first_place() {
+        assert!(super::switches_cycles(
+            "\t_set_engine_par($ENGINE_PAR_START_CRITERIA_MODE,3,0,0,-1)"
+        ));
+        // The modern name's set is dropped, as Kontakt 8 drops it.
+        assert!(!super::switches_cycles(
+            "set_engine_par($ENGINE_PAR_START_CRITERIA_MODE,3,0,0,-1)"
+        ));
+        let cycle = |position, length| {
+            (
+                ir::Join::And,
+                ir::StartRule::RoundRobin {
+                    scope: ir::RrScope::Global,
+                    position,
+                    length,
+                    random: false,
+                    no_repeat: false,
+                    release_redraws: false,
+                },
+            )
+        };
+        let mut groups = vec![ir::Group::DEFAULT; 3];
+        groups[1].start = vec![cycle(1, 3)];
+        groups[2].start = vec![cycle(2, 3)];
+        super::switched_cycles(&mut groups);
+        assert_eq!(groups[0].start, [cycle(0, 3)]);
+        assert_eq!(groups[0].cycling, Some(false));
+        assert_eq!((groups[1].cycling, groups[2].cycling), (None, None));
+
+        // Without a cycle there is nothing to switch.
+        let mut plain = vec![ir::Group::DEFAULT; 2];
+        super::switched_cycles(&mut plain);
+        assert!(
+            plain
+                .iter()
+                .all(|g| g.start.is_empty() && g.cycling.is_none())
+        );
     }
 
     #[test]

@@ -8,6 +8,14 @@ use kontra_ui_model::{
 
 use super::{image_asset, knob_name, readout, stock};
 
+/// Whether widget geometry is snapped to whole points or kept subpixel
+/// (single-kit resizable pages share one affine mapping).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeometryMode {
+    Snapped,
+    Exact,
+}
+
 /// One page, including the source page's background and its visible controls.
 pub(super) struct Page<'a> {
     pub source: &'a model::Page,
@@ -56,7 +64,44 @@ pub(super) fn page<'a>(
     page: PageRef,
     bare: bool,
     scale: f64,
+    pressed_hovered: (&[WidgetRef], &[WidgetRef]),
+) -> Option<Page<'a>> {
+    page_impl(
+        tree,
+        page,
+        bare,
+        scale,
+        pressed_hovered,
+        GeometryMode::Snapped,
+    )
+}
+
+/// Like [`page`] but keeps subpixel geometry: every widget and its picture
+/// share the same affine source-to-view mapping (single-kit resize scaling).
+pub(super) fn page_exact<'a>(
+    tree: &'a Interface,
+    page: PageRef,
+    bare: bool,
+    scale: f64,
+    pressed_hovered: (&[WidgetRef], &[WidgetRef]),
+) -> Option<Page<'a>> {
+    page_impl(
+        tree,
+        page,
+        bare,
+        scale,
+        pressed_hovered,
+        GeometryMode::Exact,
+    )
+}
+
+fn page_impl<'a>(
+    tree: &'a Interface,
+    page: PageRef,
+    bare: bool,
+    scale: f64,
     (pressed, hovered): (&[WidgetRef], &[WidgetRef]),
+    mode: GeometryMode,
 ) -> Option<Page<'a>> {
     let source = tree.pages.get(page.0)?;
     let above = f64::from(source.background.above);
@@ -98,7 +143,7 @@ pub(super) fn page<'a>(
                     path,
                     meta,
                     frame: frame(w, use_, meta.frames as usize, held, over),
-                    size: picture_size(tree, w, raw, use_, meta, above, scale),
+                    size: picture_size(tree, w, raw, use_, meta, above, scale, mode),
                 })
             };
             let mut handles = Vec::new();
@@ -164,7 +209,16 @@ pub(super) fn page<'a>(
             Some(Widget {
                 index,
                 source: w,
-                rect: snapped(raw.x, raw.y + above, raw.width, raw.height, scale),
+                rect: if mode == GeometryMode::Snapped {
+                    snapped(raw.x, raw.y + above, raw.width, raw.height, scale)
+                } else {
+                    model::Rect {
+                        x: raw.x * scale,
+                        y: (raw.y + above) * scale,
+                        width: raw.width * scale,
+                        height: raw.height * scale,
+                    }
+                },
                 picture,
                 highlight,
                 highlight_alpha,
@@ -246,6 +300,7 @@ pub(super) fn frame(
 }
 
 /// Drawn size of `use_` on `w` in scaled view points, honoring `tree.picture_sizing`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn picture_size(
     tree: &Interface,
     w: &model::Widget,
@@ -254,6 +309,7 @@ pub(super) fn picture_size(
     meta: model::ImageMeta,
     above: f64,
     scale: f64,
+    mode: GeometryMode,
 ) -> model::Size {
     // A handle keeps its own size to ride its track; an unstretched highlight
     // keeps its own overlay size. Otherwise honor `tree.picture_sizing` and `ImageFit`.
@@ -263,7 +319,16 @@ pub(super) fn picture_size(
         (Role::Highlight, Some(own)) if !meta.stretch[0] && !meta.stretch[1] => own,
         _ => drawn_for(tree.picture_sizing, raw, meta, fit),
     };
-    let edges = snapped(raw.x, raw.y + above, raw.width, raw.height, scale);
+    let edges = if mode == GeometryMode::Snapped {
+        snapped(raw.x, raw.y + above, raw.width, raw.height, scale)
+    } else {
+        model::Rect {
+            x: raw.x * scale,
+            y: (raw.y + above) * scale,
+            width: raw.width * scale,
+            height: raw.height * scale,
+        }
+    };
     let fills = |own: f64, of: f64| (own - of).abs() < 1e-9;
     let stretched = !matches!(use_.role, Role::Handle);
     model::Size {

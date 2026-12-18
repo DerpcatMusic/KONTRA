@@ -162,6 +162,20 @@ pub struct SavedPart {
     /// Touched direct-bound face controls (`Binding::Param` / `Cc` / `Macro`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub direct_controls: Vec<SavedDirectControl>,
+    /// Each group's purge state as the part's scripts left it, by group
+    /// index; `None` keeps the instrument's own. Kontakt saves it with the
+    /// instrument, so a mic a script loaded stays loaded on reopen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_purged: Option<Vec<bool>>,
+    /// Each group's `[gain, pan, tune]` as the part's scripts left it, kept
+    /// as [`Self::groups_purged`] is: a script that sets a microphone's
+    /// volume from its knob does not set it again on reopen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_levels: Option<Vec<[f64; 3]>>,
+    /// Whether each group takes its round robin place, when the part's
+    /// scripts switched one on ([`kontra_engine::ir::Group::cycling`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_cycles: Option<Vec<bool>>,
 }
 
 impl SavedPart {
@@ -189,6 +203,9 @@ impl SavedPart {
             sound_edits: Vec::new(),
             editor_ops: Vec::new(),
             direct_controls: Vec::new(),
+            groups_purged: None,
+            group_levels: None,
+            group_cycles: None,
         }
     }
 }
@@ -477,6 +494,9 @@ impl Rack {
                     sound_edits: p.editor_state.sound_edits.clone(),
                     editor_ops: p.editor_state.history.active_ops(),
                     direct_controls: p.editor_state.direct_controls.clone(),
+                    groups_purged: self.saved_purges(part),
+                    group_levels: self.saved_levels(part),
+                    group_cycles: self.saved_cycles(part),
                 })
             })
             // A part still loading saves as what it loads.
@@ -665,5 +685,34 @@ impl Rack {
         if p.modified {
             self.set_modified(p.part);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_parts_group_purges_save_and_an_older_project_reads_without_them() {
+        let mut part = SavedPart::new(0, PathBuf::from("piano.nki"), Mix::DEFAULT);
+        part.groups_purged = Some(vec![false, true, false]);
+        let saved = Saved::new(vec![part.clone()]);
+        let back = Saved::read(&saved.write());
+        assert_eq!(
+            back.parts.first().map(|p| &p.groups_purged),
+            Some(&part.groups_purged)
+        );
+        // A project saved before purges were kept leaves the instrument's own.
+        let old = saved
+            .write()
+            .replace(",\"groups_purged\":[false,true,false]", "");
+        assert!(!old.contains("groups_purged"));
+        assert_eq!(
+            Saved::read(&old)
+                .parts
+                .first()
+                .map(|p| p.groups_purged.clone()),
+            Some(None)
+        );
     }
 }

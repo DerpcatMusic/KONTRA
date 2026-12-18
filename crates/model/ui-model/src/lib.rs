@@ -1130,9 +1130,29 @@ impl Interface {
                 .filter(|(_, w)| w.page == page)
                 .map(|(n, _)| WidgetRef(n))
                 .collect();
+            let page_size = self.pages.get(page.0).map(|p| p.size);
+            let rank = |w: &Widget| -> i16 {
+                // A full-page label/image is page wallpaper: keep it behind a
+                // file selector without raising file selectors above ordinary
+                // labels and controls.
+                let covers_page = page_size.is_some_and(|size| {
+                    matches!(w.kind, Kind::Label | Kind::Image)
+                        && w.rect.x <= 0.0
+                        && w.rect.y <= 0.0
+                        && w.rect.width >= size.width
+                        && w.rect.height >= size.height
+                        && size.width > 0.0
+                        && size.height > 0.0
+                });
+                if covers_page {
+                    1
+                } else {
+                    i16::from(global_paint_rank(&w.kind)) * 2
+                }
+            };
             out.sort_by_key(|n| {
                 let w = self.widgets.get(n.0);
-                (w.map(|w| (w.z, global_paint_rank(&w.kind))), n.0)
+                (w.map(|w| (w.z, rank(w))), n.0)
             });
             return out;
         }
@@ -1633,6 +1653,47 @@ mod tests {
                 WidgetRef(0),
                 WidgetRef(4)
             ]
+        );
+    }
+
+    #[test]
+    fn file_selector_draws_above_full_page_background_labels_only() {
+        let mut ui = sample();
+        let page = ui.pages[0].size;
+        if let Some(label) = ui.widgets.get_mut(2) {
+            label.rect = Rect::new(0, 0, page.width.ceil() as u32, page.height.ceil() as u32);
+        }
+        ui.widgets.push(Widget::new(
+            "browser",
+            PageRef(0),
+            Rect::new(0, 0, 20, 20),
+            Kind::FileSelector {
+                base_path: None,
+                files: Files::Midi,
+                column_width: None,
+                tops: Vec::new(),
+            },
+        ));
+        let order = ui.draw_order(PageRef(0));
+        let browser = order.iter().position(|w| w.0 == 3).unwrap();
+        let label = order.iter().position(|w| w.0 == 2).unwrap();
+        assert!(
+            browser > label,
+            "file selector is above full-page wallpaper labels: {order:?}"
+        );
+        ui.widgets[2].rect = Rect::new(0, 0, 20, 20);
+        ui.widgets.push(Widget::new(
+            "small_label",
+            PageRef(0),
+            Rect::new(0, 0, 20, 20),
+            Kind::Label,
+        ));
+        let order = ui.draw_order(PageRef(0));
+        let browser = order.iter().position(|w| w.0 == 3).unwrap();
+        let small = order.iter().position(|w| w.0 == 4).unwrap();
+        assert!(
+            browser < small,
+            "ordinary labels keep their native priority above file selectors: {order:?}"
         );
     }
 

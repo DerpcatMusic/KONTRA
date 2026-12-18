@@ -187,6 +187,20 @@ fn parts_listen_on_their_port_and_channel_a1_to_d16() {
     assert!(l1 > 0.1, "B1 silent: {l1}");
     let [l0, _] = play(&mut audio, &[(0, on_port(0))]);
     assert!(l0 > 0.05, "A1 silent on port A: {l0}");
+    // Omni listens to every channel of port A, not to ports B-D; otherwise a
+    // CLAP host that fans a track's MIDI out to all four note ports triggers
+    // the same note four times.
+    rack.set_mix(
+        0,
+        Mix {
+            channel: 0,
+            output: 0,
+            ..Mix::DEFAULT
+        },
+    );
+    let [l0, l1] = play(&mut audio, &[(0, on_port(1))]);
+    assert!(l0.abs() < 1e-4, "Omni heard port B: {l0}");
+    assert!(l1 > 0.1, "B1 silent on port B: {l1}");
     let cc = Event::midi1(0xB0, 7, 100);
     let Event::Ump([word, extra]) = cc else {
         panic!("a MIDI 1 controller is a UMP: {cc:?}")
@@ -1113,6 +1127,75 @@ fn a_snapshot_recalls_into_the_loaded_instrument_as_its_type_asks() {
         // The next snapshot recalls as well.
         assert!(rack.recall(0, &preset, None), "type {kind}: second recall");
     }
+}
+
+/// A native recall (a snapshot with effects) restarts from the base plan:
+/// base instrument-persistent values the snapshot does not save must stay
+/// (GGD Modern & Massive keeps its page/view state that way; losing it hid
+/// the whole drum page after picking a snapshot).
+#[test]
+fn a_native_recall_keeps_base_instrument_persistent_values() {
+    use kontra_engine::ir;
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../tools/kontakt-reference/scenarios/cutoff_mod.nki"
+    );
+    let fixture = std::path::Path::new(fixture);
+    let source = "on init
+            set_snapshot_type(1)
+            declare $view := 1
+            make_instr_persistent($view)
+            declare $knob := 1
+            make_persistent($knob)
+        end on
+        on persistence_changed
+        end on";
+    let inst = ir::Instrument {
+        source_path: Some("a.nki".into()),
+        scripts: vec![ir::Script {
+            name: "s".into(),
+            slot: 0,
+            dialect: ir::Dialect::Ksp,
+            source: source.into(),
+            saved: vec!["$view 3".into(), "$knob 1".into()],
+            data: Vec::new(),
+            links: Vec::new(),
+            container: None,
+            player: false,
+            midi_channel: None,
+        }],
+        ..ir::Instrument::DEFAULT
+    };
+    let (mut rack, mut audio) = self::rack();
+    rack.load_ir(0, inst, Some("a.nki".into())).unwrap();
+    audio.process(BLOCK, &[]);
+    let generation = rack.parts()[0].as_ref().unwrap().script.generation();
+    let preset = kontra_host::instrument::Preset {
+        name: "b".into(),
+        base: "a.nki".into(),
+        // The snapshot saves only its own persistent variable; `$view` is
+        // instrument-persistent in the base.
+        saved: vec![vec!["$knob 42".into()]],
+        effects: true,
+    };
+    assert!(rack.recall(0, &preset, Some(fixture)));
+    let mut landed = false;
+    for _ in 0..200 {
+        rack.tick();
+        audio.process(BLOCK, &[]);
+        if rack.parts()[0].as_ref().unwrap().script.generation() != generation {
+            landed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(landed, "native recall installs");
+    let saved = saved_now(&mut rack, &mut audio);
+    assert!(saved.contains(&"$knob 42".to_owned()), "{saved:?}");
+    assert!(
+        saved.contains(&"$view 3".to_owned()),
+        "base persistent value kept: {saved:?}"
+    );
 }
 
 /// A snapshot that saves effects is rebuilt off the rack and installed
@@ -2609,6 +2692,154 @@ fn sfz_library(at: &std::path::Path, extra: &str) {
     std::fs::write(at.join("a.wav"), tone_wav()).unwrap();
     let sfz = format!("<region> sample=a.wav key=60\n{extra}");
     std::fs::write(at.join("x.sfz"), sfz).unwrap();
+}
+
+#[test]
+fn a_group_volume_a_knob_set_saves_and_reopens() {
+    use kontra_engine::ir;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("group-levels");
+    let _ = std::fs::remove_dir_all(&dir);
+    sfz_library(&dir, "");
+    let sfz = dir.join("x.sfz");
+    let mut instrument = kontra_host::instrument::read(&sfz).unwrap();
+    instrument.scripts = vec![ir::Script {
+        name: "s".into(),
+        slot: 0,
+        dialect: ir::Dialect::Ksp,
+        source: "on init
+            declare ui_knob $mic(0, 1000000, 1)
+            make_persistent($mic)
+            set_engine_par($ENGINE_PAR_VOLUME, 0, 0, -1, -1)
+        end on
+        on ui_control ($mic)
+            set_engine_par($ENGINE_PAR_VOLUME, $mic, 0, -1, -1)
+        end on"
+            .into(),
+        saved: Vec::new(),
+        data: Vec::new(),
+        links: Vec::new(),
+        container: None,
+        player: false,
+        midi_channel: None,
+    }];
+    let (mut rack, mut audio) = rack();
+    rack.load_ir(0, instrument, Some(sfz)).unwrap();
+    let levels = |rack: &mut Rack, audio: &mut RackAudio| {
+        for _ in 0..8 {
+            rack.tick();
+            audio.process(BLOCK, &[]);
+        }
+        rack.save().parts[0].group_levels.clone().expect("levels")
+    };
+    let before = levels(&mut rack, &mut audio);
+    rack.control(0, 0, None, 250_000.0, Default::default());
+    let set = levels(&mut rack, &mut audio);
+    assert_eq!(set.len(), before.len());
+    assert!(
+        (set[0][0] - before[0][0]).abs() > 0.01,
+        "{before:?} {set:?}"
+    );
+    assert_eq!(set[0][1..], before[0][1..], "pan and tune keep");
+
+    // Reopened, the group plays at the level the knob left.
+    for gain in [set[0][0], 0.0] {
+        let mut saved = rack.save();
+        saved.parts[0].group_levels.as_mut().unwrap()[0][0] = gain;
+        let saved = kontra_host::state::Saved::parse(&saved.write()).unwrap();
+        let (mut again, mut audio) = self::rack();
+        assert!(again.restore(&saved).is_empty());
+        let back = levels(&mut again, &mut audio);
+        assert!((back[0][0] - gain).abs() < 1e-5, "{gain}: {back:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A button whose script keeps no value of its own switches a round robin:
+/// off, the group plays on every step; on, in its turn; and it reopens so.
+#[test]
+fn a_round_robin_a_button_switched_on_saves_and_reopens() {
+    use kontra_engine::ir;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("group-cycles");
+    let _ = std::fs::remove_dir_all(&dir);
+    sfz_library(&dir, "");
+    let sfz = dir.join("x.sfz");
+    let mut instrument = kontra_host::instrument::read(&sfz).unwrap();
+    let place = |position| {
+        vec![(
+            ir::Join::And,
+            ir::StartRule::RoundRobin {
+                scope: ir::RrScope::Global,
+                position,
+                length: 2,
+                random: false,
+                no_repeat: false,
+                release_redraws: false,
+            },
+        )]
+    };
+    instrument.groups.truncate(1);
+    let mut second = instrument.groups[0].clone();
+    second.volume_db = -200.0;
+    second.start = place(1);
+    instrument.groups[0].start = place(0);
+    instrument.groups[0].cycling = Some(false);
+    instrument.groups.push(second);
+    instrument.scripts = vec![ir::Script {
+        name: "s".into(),
+        slot: 0,
+        dialect: ir::Dialect::Ksp,
+        source: "on init
+            declare ui_button $rr
+        end on
+        on ui_control ($rr)
+            _set_engine_par($ENGINE_PAR_START_CRITERIA_MODE, $rr * 3, 0, 0, -1)
+        end on"
+            .into(),
+        saved: Vec::new(),
+        data: Vec::new(),
+        links: Vec::new(),
+        container: None,
+        player: false,
+        midi_channel: None,
+    }];
+    let sounds = |rack: &mut Rack, audio: &mut RackAudio| -> Vec<bool> {
+        (0..4)
+            .map(|_| {
+                rack.tick();
+                let heard = loudest(audio) > 1e-3;
+                play(
+                    audio,
+                    &[(
+                        0,
+                        Event::NoteOff(kontra_engine::HostPattern {
+                            port: 0,
+                            channel: 0,
+                            key: 60,
+                            id: -1,
+                            clap: true,
+                        }),
+                    )],
+                );
+                heard
+            })
+            .collect()
+    };
+    let alternates = |s: &[bool]| s.windows(2).all(|w| w[0] != w[1]);
+    let (mut rack, mut audio) = rack();
+    rack.load_ir(0, instrument.clone(), Some(sfz)).unwrap();
+    assert_eq!(sounds(&mut rack, &mut audio), [true; 4]);
+    assert_eq!(rack.save().parts[0].group_cycles, None);
+
+    rack.control(0, 0, None, 1.0, Default::default());
+    let on_now = sounds(&mut rack, &mut audio);
+    assert!(alternates(&on_now), "{on_now:?}");
+    let saved = kontra_host::state::Saved::parse(&rack.save().write()).unwrap();
+    assert_eq!(saved.parts[0].group_cycles, Some(vec![true, false]));
+
+    rack.control(0, 0, None, 0.0, Default::default());
+    assert_eq!(sounds(&mut rack, &mut audio), [true; 4]);
+    assert_eq!(rack.save().parts[0].group_cycles, None);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

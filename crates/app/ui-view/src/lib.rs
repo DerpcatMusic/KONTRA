@@ -14,6 +14,7 @@ use morf::prelude::*;
 
 pub mod files;
 mod plan;
+pub use plan::GeometryMode;
 mod shape;
 mod stock;
 pub mod theme;
@@ -88,6 +89,7 @@ pub fn hit_test_alpha(
     scale: f64,
     pictures: &Pictures,
     local: Vec2,
+    mode: plan::GeometryMode,
 ) -> Option<(model::WidgetRef, (f64, f64))> {
     if scale <= 0.0 || !scale.is_finite() {
         return None;
@@ -117,8 +119,18 @@ pub fn hit_test_alpha(
             continue;
         };
         let raw = tree.page_rect(idx);
-        let edges = plan::snapped(raw.x, raw.y + above, raw.width, raw.height, scale);
-        let pic_size = plan::picture_size(tree, w, raw, hit_img, meta, above, scale);
+        let edges = match mode {
+            plan::GeometryMode::Snapped => {
+                plan::snapped(raw.x, raw.y + above, raw.width, raw.height, scale)
+            }
+            plan::GeometryMode::Exact => model::Rect {
+                x: raw.x * scale,
+                y: (raw.y + above) * scale,
+                width: raw.width * scale,
+                height: raw.height * scale,
+            },
+        };
+        let pic_size = plan::picture_size(tree, w, raw, hit_img, meta, above, scale, mode);
         let rx = edges.x + f64::from(hit_img.inset[0]) * scale;
         let ry = edges.y + f64::from(hit_img.inset[1]) * scale;
         let (rw, rh) = (pic_size.width, pic_size.height);
@@ -202,6 +214,7 @@ fn clipped(layers: Vec<El>, w: f64, h: f64) -> El {
     stack(layers).w(w).h(h).radius(0.).clip()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pointer_states(
     ui: &Ui,
     face: usize,
@@ -210,6 +223,7 @@ fn pointer_states(
     scale: f64,
     pictures: &Pictures,
     flashed: Option<model::WidgetRef>,
+    mode: plan::GeometryMode,
 ) -> (
     Vec<model::WidgetRef>,
     Vec<model::WidgetRef>,
@@ -253,7 +267,7 @@ fn pointer_states(
         let active = ui.active(&pid);
         if (ui.hovered(&pid) || active)
             && let Some(local) = ui.local_pos(&pid)
-            && let Some((hit, _)) = hit_test_alpha(tree, page, scale, pictures, local)
+            && let Some((hit, _)) = hit_test_alpha(tree, page, scale, pictures, local, mode)
         {
             hovered_alpha = Some(hit);
             hovered.push(hit);
@@ -420,7 +434,7 @@ pub fn page_as_flashed(
     look: Presentation,
     flashed: Option<model::WidgetRef>,
 ) -> (El, usize) {
-    page_at_device_scale(
+    page_at_device_scale_impl(
         ui,
         face,
         tree,
@@ -430,6 +444,34 @@ pub fn page_as_flashed(
         device_scale(),
         look,
         flashed,
+        plan::GeometryMode::Snapped,
+    )
+}
+
+/// Single-kit resizable pages keep subpixel geometry so independent drum
+/// pieces and baked animation patches share one affine scale mapping.
+#[allow(clippy::too_many_arguments)]
+pub fn page_as_flashed_exact(
+    ui: &mut Ui,
+    face: usize,
+    tree: &Interface,
+    page: PageRef,
+    pictures: &mut Pictures,
+    at: (f64, &[[Shown; 2]]),
+    look: Presentation,
+    flashed: Option<model::WidgetRef>,
+) -> (El, usize) {
+    page_at_device_scale_impl(
+        ui,
+        face,
+        tree,
+        page,
+        pictures,
+        at,
+        device_scale(),
+        look,
+        flashed,
+        plan::GeometryMode::Exact,
     )
 }
 
@@ -441,10 +483,37 @@ pub fn page_at_device_scale(
     tree: &Interface,
     page: PageRef,
     pictures: &mut Pictures,
+    at: (f64, &[[Shown; 2]]),
+    device_pixel_ratio: f64,
+    look: Presentation,
+    flashed: Option<model::WidgetRef>,
+) -> (El, usize) {
+    page_at_device_scale_impl(
+        ui,
+        face,
+        tree,
+        page,
+        pictures,
+        at,
+        device_pixel_ratio,
+        look,
+        flashed,
+        plan::GeometryMode::Snapped,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn page_at_device_scale_impl(
+    ui: &mut Ui,
+    face: usize,
+    tree: &Interface,
+    page: PageRef,
+    pictures: &mut Pictures,
     (scale, level): (f64, &[[Shown; 2]]),
     device_pixel_ratio: f64,
     look: Presentation,
     flashed: Option<model::WidgetRef>,
+    mode: plan::GeometryMode,
 ) -> (El, usize) {
     let bare = look == Presentation::Kontra;
     let any_alpha = tree
@@ -452,8 +521,13 @@ pub fn page_at_device_scale(
         .iter()
         .any(|w| w.page == page && has_alpha_hit(w));
     let (pressed, hovered, hovered_alpha) =
-        pointer_states(ui, face, tree, page, scale, pictures, flashed);
-    let Some(plan) = plan::page(tree, page, bare, scale, (&pressed, &hovered)) else {
+        pointer_states(ui, face, tree, page, scale, pictures, flashed, mode);
+    let Some(plan) = (match mode {
+        plan::GeometryMode::Snapped => plan::page(tree, page, bare, scale, (&pressed, &hovered)),
+        plan::GeometryMode::Exact => {
+            plan::page_exact(tree, page, bare, scale, (&pressed, &hovered))
+        }
+    }) else {
         return (block(0., 0.), 0);
     };
     let p = plan.source;
@@ -486,23 +560,34 @@ pub fn page_at_device_scale(
         .and_then(|a| Some((a, image_asset(tree, a)?)))
     {
         let b = &p.background;
-        let skin = (b.frame, b.top_row(), b.offset_y);
-        let decoded_scale = f64::from(kontra_ui_pictures::quantized_scale(device));
+        let tall = meta.size.map_or(0., |s| s.height);
+        let top = header_rows((b.top_row(), b.above), (tall, meta.frames), p.size.height);
+        let skin = (b.frame, top, b.offset_y);
         let mut tiles: Vec<(Arc<kontra_ui_pictures::Image>, f64, f64, f32)> = Vec::new();
-        for (n, y) in wallpaper(skin, meta.size.map_or(0., |s| s.height), meta.frames) {
-            if let Some(img) = pictures.frame(a, path, meta, n, device) {
+        for (n, y) in wallpaper(skin, tall, meta.frames) {
+            if let Some((img, density)) = pictures.frame_with_density(a, path, meta, n, device) {
+                let decoded_scale = f64::from(density);
                 let intrinsic = meta.size.unwrap_or(model::Size {
                     width: f64::from(img.width) / decoded_scale,
                     height: f64::from(img.height) / decoded_scale,
                 });
+                // A Kontakt page is a window onto its picture, which the skin
+                // offset scrolls: a resizable one grows to fill a larger page
+                // and is never squeezed into a smaller one.
+                let least = if tree.picture_sizing == model::PictureSizing::IntrinsicWhenUnstretched
+                {
+                    intrinsic
+                } else {
+                    model::Size::default()
+                };
                 let size = model::Size {
                     width: if meta.stretch[0] && p.size.width > 0.0 {
-                        p.size.width
+                        p.size.width.max(least.width)
                     } else {
                         intrinsic.width
                     },
                     height: if meta.stretch[1] && p.shown_height() > 0.0 {
-                        p.shown_height()
+                        p.shown_height().max(least.height)
                     } else {
                         intrinsic.height
                     },
@@ -818,7 +903,10 @@ pub fn page_at_device_scale(
         };
         let (x, y) = if let Some(host_ref) = host {
             let rel = tree.rect_in_ancestor(n, host_ref);
-            ((rel.x * scale).round(), (rel.y * scale).round())
+            match mode {
+                plan::GeometryMode::Snapped => ((rel.x * scale).round(), (rel.y * scale).round()),
+                plan::GeometryMode::Exact => (rel.x * scale, rel.y * scale),
+            }
         } else {
             (r.x, r.y)
         };
@@ -1434,6 +1522,21 @@ fn meter(
         })
         .collect();
     stack(parts).w(w).h(h)
+}
+
+/// The header of the Kontakt versions before the 68-row one, whose pictures
+/// are as tall as their page and it.
+const OLD_HEADER: u32 = 44;
+
+/// The rows of a picture the header covers: `top`, or the old header's for a
+/// picture drawn for that, which would end 24 rows short of its page. Both
+/// less the rows the page shows `above` its y 0.
+fn header_rows((top, above): (u32, u32), (tall, frames): (f64, u32), page: f64) -> u32 {
+    if frames <= 1 && page > 0. && tall == page + f64::from(OLD_HEADER) {
+        top.min(OLD_HEADER.saturating_sub(above))
+    } else {
+        top
+    }
 }
 
 fn wallpaper(
@@ -2409,21 +2512,53 @@ mod lifecycle_memo_tests {
 
         // With value=1 (frame 1 opaque): inside inset rect (14..94, 22..62) hits; outside misses.
         assert!(
-            hit_test_alpha(&tree, PageRef(0), 1.0, &pics, Vec2::new(50.0, 40.0)).is_some(),
+            hit_test_alpha(
+                &tree,
+                PageRef(0),
+                1.0,
+                &pics,
+                Vec2::new(50.0, 40.0),
+                GeometryMode::Snapped
+            )
+            .is_some(),
             "active frame 1 must hit inside authored+inset rect"
         );
         assert!(
-            hit_test_alpha(&tree, PageRef(0), 1.0, &pics, Vec2::new(12.0, 40.0)).is_none(),
+            hit_test_alpha(
+                &tree,
+                PageRef(0),
+                1.0,
+                &pics,
+                Vec2::new(12.0, 40.0),
+                GeometryMode::Snapped
+            )
+            .is_none(),
             "inset must shift hit-test left edge from 10 to 14"
         );
         assert!(
-            hit_test_alpha(&tree, PageRef(0), 1.0, &pics, Vec2::new(120.0, 40.0)).is_none(),
+            hit_test_alpha(
+                &tree,
+                PageRef(0),
+                1.0,
+                &pics,
+                Vec2::new(120.0, 40.0),
+                GeometryMode::Snapped
+            )
+            .is_none(),
             "must NOT hit out to meta.size width 200"
         );
         // With value=0 (frame 0 transparent): StripMode selects frame 0 -> misses!
         tree.widgets[0].value = Some(model::Value::Integer(0));
         assert!(
-            hit_test_alpha(&tree, PageRef(0), 1.0, &pics, Vec2::new(50.0, 40.0)).is_none(),
+            hit_test_alpha(
+                &tree,
+                PageRef(0),
+                1.0,
+                &pics,
+                Vec2::new(50.0, 40.0),
+                GeometryMode::Snapped
+            )
+            .is_none(),
             "dynamic StripMode frame 0 is transparent and must miss"
         );
     }
