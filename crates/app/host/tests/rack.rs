@@ -3194,8 +3194,11 @@ end on
     let label = tree.widgets.iter().find(|w| w.name == "$drag").unwrap();
     assert_eq!(label.active_index, Some(0));
 
-    for _ in 0..2 {
-        assert!(rack.request_midi_export(0, 0));
+    for iteration in 0..2 {
+        assert!(
+            rack.request_midi_export(0, 0),
+            "iteration {iteration}: request_midi_export"
+        );
         audio.process(64, &[]);
         rack.tick();
     }
@@ -3216,7 +3219,11 @@ end on
             "drag-out file keeps the export-area name"
         );
         let bytes = std::fs::read(exported).expect("read exported .mid");
-        assert_eq!(bytes.get(..4), Some(&b"MThd"[..]));
+        assert_eq!(
+            bytes.get(..4),
+            Some(&b"MThd"[..]),
+            "exported {exported:?} has an SMF header"
+        );
         if let Some(parent) = exported.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
