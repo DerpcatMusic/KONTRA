@@ -2446,11 +2446,10 @@ fn face_needs_hover(tree: &kontra_ui_model::Interface) -> bool {
 }
 
 /// [`KontraView`], plus what the window's life means to the plugin (the
-/// folder picker's parent, the wake handle, the idle poll).
+/// folder picker's parent and the idle poll).
 pub(crate) struct KontraEditor<E: Editor = moose_morf::PluginEditor> {
     inner: E,
     params: Arc<KontraParams>,
-    bounds: Option<moose_morf::EditorBoundsHandle>,
     poll: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
 }
 
@@ -2463,57 +2462,60 @@ impl<E: Editor> KontraEditor<E> {
     }
 }
 
+macro_rules! forward_editor {
+    ($( $(#[$meta:meta])* fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty; )*) => {
+        $(
+            $(#[$meta])*
+            fn $name(&self $(, $arg: $ty)*) -> $ret { self.inner.$name($($arg),*) }
+        )*
+    };
+}
+
+macro_rules! forward_editor_mut {
+    ($( fn $name:ident(&mut self $(, $arg:ident : $ty:ty)*) $(-> $ret:ty)?; )*) => {
+        $(
+            fn $name(&mut self $(, $arg: $ty)*) $(-> $ret)? { self.inner.$name($($arg),*) }
+        )*
+    };
+}
+
 impl<E: Editor> Editor for KontraEditor<E> {
-    fn has_ui(&self) -> bool {
-        self.inner.has_ui()
+    forward_editor! {
+        fn has_ui(&self) -> bool;
+        fn size(&self) -> (u32, u32);
+        fn can_resize(&self) -> bool;
+        fn can_maximize(&self) -> bool;
+        fn min_size(&self) -> (u32, u32);
+        fn max_size(&self) -> (u32, u32);
+        fn size_increment(&self) -> Option<(u32, u32)>;
+        fn aspect_ratio(&self) -> Option<(u32, u32)>;
+        fn prefers_pow2(&self) -> bool;
+        fn window_scale(&self) -> Option<f64>;
+        fn is_open(&self) -> bool;
+        fn supports_floating_x11(&self) -> bool;
+        fn supports_floating_wayland(&self) -> bool;
+        fn supports_wayland_embedding(&self) -> bool;
+        #[cfg(unix)]
+        fn event_fd(&self) -> Option<std::os::fd::RawFd>;
+        fn wants_write(&self) -> bool;
+        fn param_at(&self, x: i32, y: i32) -> Option<u32>;
     }
-    fn size(&self) -> (u32, u32) {
-        self.inner.size()
+    forward_editor_mut! {
+        fn set_size(&mut self, w: u32, h: u32) -> bool;
+        fn set_scale_factor(&mut self, scale: f64);
+        fn set_uses_system_scale(&mut self, yes: bool);
+        fn set_floating_title(&mut self, title: &str);
+        fn on_fd(&mut self);
+        fn set_wayland_sync(&mut self, sync: bool);
+        fn set_wayland_transient(&mut self, handle: &str) -> bool;
+        fn set_wayland_activation_token(&mut self, token: &str) -> bool;
+        fn on_timer(&mut self);
+        fn on_host_key(&mut self, event: moose::core::HostKeyEvent) -> bool;
+        fn idle(&mut self);
+        fn state_changed(&mut self);
+        fn screenshot(&mut self, params: Arc<dyn Params>) -> Option<(Vec<u8>, u32, u32)>;
     }
-    fn can_resize(&self) -> bool {
-        true
-    }
-    fn can_maximize(&self) -> bool {
-        self.inner.can_maximize()
-    }
-    fn min_size(&self) -> (u32, u32) {
-        let (iw, ih) = self.inner.min_size();
-        let (bw, bh) = self
-            .bounds
-            .as_ref()
-            .map_or(MIN, moose_morf::EditorBoundsHandle::effective_min_size);
-        (iw.max(bw).max(MIN.0), ih.max(bh).max(MIN.1))
-    }
-    fn max_size(&self) -> (u32, u32) {
-        self.inner.max_size()
-    }
-    fn size_increment(&self) -> Option<(u32, u32)> {
-        self.inner.size_increment()
-    }
-    fn aspect_ratio(&self) -> Option<(u32, u32)> {
-        self.inner.aspect_ratio()
-    }
-    fn prefers_pow2(&self) -> bool {
-        self.inner.prefers_pow2()
-    }
-    fn set_size(&mut self, w: u32, h: u32) -> bool {
-        self.inner.set_size(w, h)
-    }
-    fn set_scale_factor(&mut self, scale: f64) {
-        self.inner.set_scale_factor(scale);
-    }
-    fn window_scale(&self) -> Option<f64> {
-        self.inner.window_scale()
-    }
-    fn set_uses_system_scale(&mut self, yes: bool) {
-        self.inner.set_uses_system_scale(yes);
-    }
-    fn is_open(&self) -> bool {
-        self.inner.is_open()
-    }
-    fn supports_floating_x11(&self) -> bool {
-        self.inner.supports_floating_x11()
-    }
+
     fn open_floating_x11(
         &mut self,
         context: PluginContext,
@@ -2523,9 +2525,7 @@ impl<E: Editor> Editor for KontraEditor<E> {
         let opened = self.inner.open_floating_x11(context, title, closed);
         self.ensure_poll(opened)
     }
-    fn supports_floating_wayland(&self) -> bool {
-        self.inner.supports_floating_wayland()
-    }
+
     fn open_floating_wayland(
         &mut self,
         context: PluginContext,
@@ -2534,53 +2534,6 @@ impl<E: Editor> Editor for KontraEditor<E> {
     ) -> bool {
         let opened = self.inner.open_floating_wayland(context, title, closed);
         self.ensure_poll(opened)
-    }
-    fn set_floating_title(&mut self, title: &str) {
-        self.inner.set_floating_title(title);
-    }
-    fn supports_wayland_embedding(&self) -> bool {
-        self.inner.supports_wayland_embedding()
-    }
-    #[cfg(unix)]
-    fn event_fd(&self) -> Option<std::os::fd::RawFd> {
-        self.inner.event_fd()
-    }
-    fn on_fd(&mut self) {
-        self.inner.on_fd();
-    }
-    fn wants_write(&self) -> bool {
-        self.inner.wants_write()
-    }
-    fn set_wayland_sync(&mut self, sync: bool) {
-        self.inner.set_wayland_sync(sync);
-    }
-    fn set_wayland_transient(&mut self, handle: &str) -> bool {
-        self.inner.set_wayland_transient(handle)
-    }
-    fn set_wayland_activation_token(&mut self, token: &str) -> bool {
-        self.inner.set_wayland_activation_token(token)
-    }
-    fn on_timer(&mut self) {
-        self.inner.on_timer();
-    }
-    fn on_host_key(&mut self, event: moose::core::HostKeyEvent) -> bool {
-        self.inner.on_host_key(event)
-    }
-    fn idle(&mut self) {
-        self.inner.idle();
-    }
-    fn state_changed(&mut self) {
-        if let Some(bounds) = &self.bounds {
-            let pct = saved_scale_percent(&self.params);
-            bounds.set_user_scale_override(Some(pct as f32 / 100.));
-        }
-        self.inner.state_changed();
-    }
-    fn param_at(&self, x: i32, y: i32) -> Option<u32> {
-        self.inner.param_at(x, y)
-    }
-    fn screenshot(&mut self, params: Arc<dyn Params>) -> Option<(Vec<u8>, u32, u32)> {
-        self.inner.screenshot(params)
     }
 
     fn open(&mut self, parent: RawWindowHandle, context: PluginContext) {
@@ -2605,15 +2558,6 @@ impl<E: Editor> Editor for KontraEditor<E> {
             drop(thread.join());
         }
         self.inner.close();
-        let shared = &self.params.shared;
-        shared.shown.store(false, Ordering::Release);
-        if shared.report_open.swap(false, Ordering::AcqRel) {
-            shared.wake_tick();
-        }
-        #[cfg(target_os = "linux")]
-        shared.folder.cancel();
-        shared.folder.set_x11_parent(None);
-        shared.folder.set_owner(None);
     }
 }
 
@@ -2628,23 +2572,33 @@ pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
     // laid out into whatever window the host gives (not zoomed to fit it).
     let pct = saved_scale_percent(&params);
     let bounds_handle = moose_morf::EditorBoundsHandle::with_min_size(MIN);
-    bounds_handle.set_user_scale_override(Some(pct as f32 / 100.));
     let zoom = Arc::new(AtomicU32::new(pct));
     let view_params = Arc::clone(&params);
     let view_bounds = bounds_handle.clone();
-    let wake_params = Arc::clone(&params);
-    let mut inner = moose_morf::PluginEditor::from_bounds("KONTRA", host_bounds(), move |ctx| {
+    let scale_params = Arc::clone(&params);
+    let close_params = Arc::clone(&params);
+    let inner = moose_morf::PluginEditor::from_bounds("KONTRA", host_bounds(), move |ctx| {
         KontraView::new(&view_params, ctx, Arc::clone(&zoom))
             .with_bounds_handle(view_bounds.clone())
     })
-    .with_bounds_handle(bounds_handle.clone())
-    .on_wake(move |w| wake_params.shared.set_waker(w));
-    let initial_size = (SIZE.0 * pct / 100, SIZE.1 * pct / 100);
-    let _ = inner.set_size(initial_size.0, initial_size.1);
+    .with_bounds_handle(bounds_handle)
+    .with_scale_sync(move || Some(saved_scale_percent(&scale_params) as f32 / 100.))
+    .with_initial_size(SIZE.0 * pct / 100, SIZE.1 * pct / 100)
+    .with_wake_slot(params.shared.waker.clone())
+    .on_close(move || {
+        let shared = &close_params.shared;
+        shared.shown.store(false, Ordering::Release);
+        if shared.report_open.swap(false, Ordering::AcqRel) {
+            shared.wake_tick();
+        }
+        #[cfg(target_os = "linux")]
+        shared.folder.cancel();
+        shared.folder.set_x11_parent(None);
+        shared.folder.set_owner(None);
+    });
     Box::new(KontraEditor {
         inner,
         params,
-        bounds: Some(bounds_handle),
         poll: None,
     })
 }
@@ -2665,72 +2619,78 @@ pub(crate) fn write_diagnostics_report(path: &Path, contents: &str) -> std::io::
 }
 
 /// Formats a plain-text diagnostics report for [`Action::CopyDiagnostics`] and
-/// [`Action::ExportReport`]. Includes latent developer diagnostics when the
-/// Developer toggle is enabled.
+/// [`Action::ExportReport`]. Includes cross-platform redacted system info and
+/// latent developer diagnostics when the Developer toggle is enabled.
 fn format_diagnostics_report(app: &App) -> String {
+    use moose::core::diagnostics::sysinfo::{CollectOptions, collect, format_bundle};
     use std::fmt::Write;
-    let mut out = String::new();
-    let _ = writeln!(out, "KONTRA Diagnostics Report");
-    if !app.build.version.is_empty() {
-        let b = &app.build;
-        let _ = writeln!(
-            out,
-            "Build: {} · {} · built {} · {} · {}",
-            b.version, b.revision, b.built, b.target, b.formats
-        );
-    }
+
+    let b = &app.build;
+    let info = collect(&CollectOptions {
+        plugin_name: "KONTRA",
+        version: b.version,
+        git_sha: b.revision,
+        build_date: b.built,
+        format: b.formats,
+        host_daw: "",
+        gpu_renderer: "",
+    });
+    let mut extra = String::new();
     let _ = writeln!(
-        out,
+        extra,
         "Parts loaded: {} · Voices: {} · RAM: {} MB",
         app.parts.len(),
         app.stats.voices,
         app.stats.ram_mb
     );
     if !app.parts.is_empty() {
-        let _ = writeln!(out, "\nLoaded parts:");
+        let _ = writeln!(extra, "\nLoaded parts:");
         for (idx, part) in app.parts.iter().enumerate() {
-            let _ = writeln!(out, "  {}. {} ({})", idx + 1, part.name, part.library);
+            let _ = writeln!(extra, "  {}. {} ({})", idx + 1, part.name, part.library);
             for need in &part.needs {
-                let _ = writeln!(out, "     - needs: {need}");
+                let _ = writeln!(extra, "     - needs: {need}");
             }
         }
     }
-    let _ = writeln!(out, "\nDiagnostics ({}):", app.report.len());
+    let _ = writeln!(extra, "\nDiagnostics ({}):", app.report.len());
     if app.report.is_empty() {
-        let _ = writeln!(out, "  Everything loaded as written.");
+        let _ = writeln!(extra, "  Everything loaded as written.");
     } else {
         for entry in &app.report {
-            let _ = writeln!(out, "  - {entry}");
+            let _ = writeln!(extra, "  - {entry}");
         }
     }
-    let _ = writeln!(out, "\nLibrary scan ({} folders):", app.folders.len());
+    let _ = writeln!(extra, "\nLibrary scan ({} folders):", app.folders.len());
     if app.folders.is_empty() {
-        let _ = writeln!(out, "  No library folder: none added and none found.");
+        let _ = writeln!(extra, "  No library folder: none added and none found.");
     }
     for f in &app.folders {
         let auto = if f.auto { " [auto]" } else { "" };
-        let _ = writeln!(out, "  - {}{auto}: {}", f.path, f.status);
+        let _ = writeln!(extra, "  - {}{auto}: {}", f.path, f.status);
         if let Some(hint) = &f.hint {
-            let _ = writeln!(out, "      {hint}");
+            let _ = writeln!(extra, "      {hint}");
         }
     }
     if !app.scan_issues.is_empty() {
-        let _ = writeln!(out, "  Could not read ({}):", app.scan_issues.len());
+        let _ = writeln!(extra, "  Could not read ({}):", app.scan_issues.len());
         for issue in &app.scan_issues {
-            let _ = writeln!(out, "    - {issue}");
+            let _ = writeln!(extra, "    - {issue}");
         }
     }
     if app.view.report_developer && !app.report_latent.is_empty() {
         let _ = writeln!(
-            out,
+            extra,
             "\nDeveloper / Latent Diagnostics ({}):",
             app.report_latent.len()
         );
         for entry in &app.report_latent {
-            let _ = writeln!(out, "  - {entry}");
+            let _ = writeln!(extra, "  - {entry}");
         }
     }
-    out
+    format!(
+        "KONTRA Diagnostics Report\n{}",
+        format_bundle(&info, Some(&extra))
+    )
 }
 
 /// Opens KONTRA's log directory in the platform's file manager off the UI thread.
@@ -4089,8 +4049,14 @@ mod tests {
             fn idle(&mut self) {
                 self.idles += 1;
             }
+            fn can_resize(&self) -> bool {
+                true
+            }
             fn can_maximize(&self) -> bool {
                 true
+            }
+            fn min_size(&self) -> (u32, u32) {
+                MIN
             }
             fn max_size(&self) -> (u32, u32) {
                 (2400, 1600)
@@ -4143,11 +4109,9 @@ mod tests {
             )
         };
 
-        let bounds = moose_morf::EditorBoundsHandle::with_min_size(MIN);
         let mut editor = KontraEditor {
             inner: SpyEditor::default(),
             params: Arc::clone(&params),
-            bounds: Some(bounds.clone()),
             poll: None,
         };
         {
@@ -4156,12 +4120,6 @@ mod tests {
             assert_eq!(dyn_ed.size(), (900, 600));
             assert!(dyn_ed.can_resize());
             assert!(dyn_ed.can_maximize());
-            assert_eq!(dyn_ed.min_size(), MIN);
-            bounds.set_user_scale_override(Some(1.5));
-            assert_eq!(dyn_ed.min_size(), (1410, 900));
-            bounds.set_user_scale_override(Some(2.0));
-            assert_eq!(dyn_ed.min_size(), (1880, 1200));
-            bounds.set_user_scale_override(Some(1.0));
             assert_eq!(dyn_ed.min_size(), MIN);
             dyn_ed.open(RawWindowHandle::Win32(std::ptr::null_mut()), test_ctx());
             assert!(dyn_ed.is_open());

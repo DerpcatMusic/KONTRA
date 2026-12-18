@@ -246,8 +246,8 @@ pub struct Shared {
     /// The editor's copy of the rack, refreshed by [`Tick`].
     view: Mutex<editor::Snapshot>,
     dirty: AtomicBool,
-    /// Coalesced wakeup handle for the currently open editor window.
-    waker: Mutex<Option<moose_morf::WakeHandle>>,
+    /// Coalesced wakeup slot for the currently open editor window.
+    waker: moose_morf::WakeSlot,
     progress: Arc<kontra_protocol::LoadProgress>,
     /// Loads asked for and loads carried out: the editor shows one loading
     /// while the first is ahead.
@@ -398,17 +398,11 @@ impl Shared {
         self.wake_tick();
     }
 
-    pub fn set_waker(&self, waker: Option<moose_morf::WakeHandle>) {
-        *lock(&self.waker) = waker;
-    }
-
     /// Marks the editor dirty and immediately wakes any open editor window
     /// without waiting for a poll timer.
     pub fn wake_editor(&self) {
         self.dirty.store(true, Ordering::Release);
-        if let Some(waker) = lock(&self.waker).as_ref() {
-            waker.wake();
-        }
+        self.waker.wake();
     }
 
     pub fn set_tasks(&self, tasks: Option<moose::prelude::TaskSpawner<Tick>>) {
