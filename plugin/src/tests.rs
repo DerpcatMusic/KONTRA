@@ -195,6 +195,9 @@ fn recall(path: PathBuf) -> Result<String, String> {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     }]);
     let t = std::time::Instant::now();
     let (live, mut live_dsp) = activate(&saved.write());
@@ -349,6 +352,9 @@ fn auto_align_reports_the_latest_part_and_holds_the_other() {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     };
     let saved = Saved::new(vec![part(0, a), part(1, b)]);
     let (params, mut dsp) = activate(&saved.write());
@@ -440,6 +446,9 @@ fn a_library_control_moved_in_the_editor_reaches_its_script_and_shows() {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     settle(&params, &mut dsp);
@@ -1041,6 +1050,9 @@ fn shreddage_eq() -> Option<(KontraParams, Dsp, f32)> {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     settle(&params, &mut dsp);
@@ -1275,6 +1287,9 @@ fn the_same_state_restored_again_loads_nothing_twice() {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     settle(&params, &mut dsp);
@@ -1392,6 +1407,9 @@ fn uvi_knob_moves_the_sound_and_survives_reload(program: &str, knob: &str, to: f
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     };
     let (params, mut dsp) = activate(&Saved::new(vec![part(path)]).write());
     settle(&params, &mut dsp);
@@ -1550,6 +1568,9 @@ fn a_script_timer_runs_with_the_transport_stopped_and_no_block_stalls() {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     let panel = |params: &KontraParams| {
@@ -1664,6 +1685,9 @@ fn one_part(path: &Path) -> String {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     }])
     .write()
 }
@@ -1759,6 +1783,9 @@ fn a_snapshot_recalls_its_effects_without_holding_the_rack() {
             sound_edits: Vec::new(),
             editor_ops: Vec::new(),
             direct_controls: Vec::new(),
+            groups_purged: None,
+            group_levels: None,
+            group_cycles: None,
         }]);
         let (params, mut dsp) = activate(&saved.write());
         settle(&params, &mut dsp);
@@ -1909,6 +1936,9 @@ fn conflux_edit_tab_switches_the_page() {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     settle(&params, &mut dsp);
@@ -2018,6 +2048,9 @@ fn a_panic_in_the_render_is_one_silent_block_and_the_next_plays() {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     let peak = |audio: &[f32]| audio.iter().fold(0.0f32, |m, x| m.max(x.abs()));
@@ -2086,6 +2119,9 @@ fn a_host_macro_learns_a_touched_control_and_drives_it() {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     settle(&params, &mut dsp);
@@ -2418,6 +2454,9 @@ fn a_project_with_a_kontakt_and_a_uvi_part_reopens_as_it_was_saved() {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     };
     let saved = Saved::new(vec![part(0, kontakt, None), part(1, uvi, None)]);
     let (params, mut dsp) = activate(&saved.write());

@@ -522,6 +522,8 @@ pub(crate) struct Built {
     slots: Vec<usize>,
     waves: crate::ui::Waves,
     ample_face: Option<kontra_ui_model::Interface>,
+    /// A saved project's group levels; empty for a fresh load.
+    levels: Vec<kontra_engine::Level>,
 }
 
 fn is_ample_source(path: &Path) -> bool {
@@ -1969,6 +1971,57 @@ impl Rack {
         self.load_built_with_overrides(part, instrument, Some(path.to_owned()), slots, overrides)
     }
 
+    /// Each group's purge state for `part` as of the last [`Rack::tick`]; before
+    /// its scripts were first read, as its plan was built (a restored part's
+    /// saved state).
+    #[must_use]
+    pub fn saved_purges(&self, part: usize) -> Option<Vec<bool>> {
+        let p = self.part(part)?;
+        p.script
+            .latest
+            .as_deref()
+            .and_then(crate::persist::Capture::purged_groups)
+            .or_else(|| {
+                let plan = p.plan.as_deref()?;
+                Some(plan.groups.iter().map(|g| g.purged).collect())
+            })
+    }
+
+    /// Each group's `[gain, pan, tune]` for `part` as of the last
+    /// [`Rack::tick`], as [`Rack::saved_purges`] keeps its purges.
+    #[must_use]
+    pub fn saved_levels(&self, part: usize) -> Option<Vec<[f64; 3]>> {
+        let p = self.part(part)?;
+        p.script
+            .latest
+            .as_deref()
+            .and_then(crate::persist::Capture::group_levels)
+            .or_else(|| {
+                let groups = &p.plan.as_deref()?.groups;
+                let levels = groups.iter().map(|g| g.level);
+                Some(
+                    levels
+                        .map(|l| [l.gain.into(), l.pan.into(), l.tune])
+                        .collect(),
+                )
+            })
+    }
+
+    /// Which of `part`'s groups take their round robin place because a script
+    /// switched it on, as of the last [`Rack::tick`].
+    #[must_use]
+    pub fn saved_cycles(&self, part: usize) -> Option<Vec<bool>> {
+        let p = self.part(part)?;
+        match p.script.latest.as_deref() {
+            Some(read) => read.group_cycles(),
+            None => {
+                let groups = &p.plan.as_deref()?.groups;
+                let on: Vec<_> = groups.iter().map(|g| g.cycling == Some(true)).collect();
+                on.contains(&true).then_some(on)
+            }
+        }
+    }
+
     /// Saved script values for `part` as of the last [`Rack::tick`].
     #[must_use]
     pub fn saved_scripts(&self, part: usize) -> Vec<Vec<String>> {
@@ -2157,6 +2210,7 @@ impl Rack {
             slots,
             waves,
             ample_face,
+            levels: Vec::new(),
         }
     }
 
@@ -2177,6 +2231,7 @@ impl Rack {
             slots,
             waves,
             ample_face,
+            levels,
         } = built;
         self.offers.retain(|o| o.part != part);
         for (summary, first) in crate::relink::missing(&loaded.diagnostics) {
@@ -2206,6 +2261,9 @@ impl Rack {
             mixer: edits,
         } = recall::put_slots(&mut loaded.plan, edits, self.rate);
         let mut engine = Engine::new(Arc::new(loaded.plan), self.store.client(), self.rate);
+        // The scripts have initialised: one that always sets a level on load
+        // (a mic it starts silent) would otherwise undo the saved one.
+        engine.restore_group_levels(&levels);
         requests::init_tables(&mut engine, &self.store.client());
         let near = source.as_deref().or(path.as_deref());
         let view = crate::view::View::of(&loaded.faces, &loaded.pages, &engine, near)
@@ -3478,15 +3536,18 @@ impl Rack {
             let s = &mut p.script;
             let needed = s.capture_needed
                 || epoch_advanced(&self.channels.persist_epochs, n, s.persist_epoch_seen);
-            let nothing =
-                |v: &crate::persist::Vars| v.vars.is_empty() && v.widgets.is_empty() && !v.state;
-            if !needed || s.asked || s.vars.iter().all(nothing) {
+            // A script that keeps no values of its own still changes its
+            // groups (their levels, purges and round robins), saved with it.
+            if !needed || s.asked || s.vars.is_empty() {
                 continue;
             }
             s.capture_needed = false;
             s.asked = true;
             let spare = s.spare.take().filter(|c| c.generation == s.generation);
-            let mut c = spare.unwrap_or_else(|| Capture::new(n, s.generation, &s.vars));
+            let mut c = spare.unwrap_or_else(|| {
+                let groups = p.plan.as_ref().map_or(0, |plan| plan.groups.len());
+                Capture::new(n, s.generation, &s.vars).for_groups(groups)
+            });
             c.after(s.latest.as_deref());
             self.captures_sent += 1;
             self.send(Command::Capture(c));

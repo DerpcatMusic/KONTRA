@@ -765,6 +765,9 @@ impl Rack {
                 }
             }
 
+            // A group that loads changes what the part saves: read it again
+            // once the load lands (the script that asked has already run).
+            p.script.capture_needed = true;
             if let Some(grown) = grown_plan {
                 let grown = Arc::new(grown);
                 p.plan = Some(Arc::clone(&grown));
@@ -798,6 +801,9 @@ impl Rack {
             }
         }
         while let Ok(w) = self.woken.1.try_recv() {
+            if let Some(Some(p)) = self.parts.get_mut(w.part) {
+                p.script.capture_needed = true;
+            }
             for unpurge in w.unpurges {
                 self.send(Command::Unpurged {
                     part: w.part,

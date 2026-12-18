@@ -439,6 +439,9 @@ pub struct Group {
     /// them ([`crate::EnginePar::GroupHeld`]): index (−1: the whole group),
     /// [`crate::held_key`], raw value.
     pub held: Vec<(i8, u32, i32)>,
+    /// Whether it takes its round robin place, when a script may switch that;
+    /// `Some(false)` plays on every step. `None`: its rules always hold.
+    pub cycling: Option<bool>,
     /// Its notes slide in pitch from the note before (portamento).
     pub glide: Option<Glide>,
     /// Effects on this group's voices, by slot.
@@ -527,6 +530,7 @@ impl Group {
         speed: None,
         voice_group: None,
         held: Vec::new(),
+        cycling: None,
         glide: None,
         inserts: Vec::new(),
         amp_split: u8::MAX,

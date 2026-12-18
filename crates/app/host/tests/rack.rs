@@ -2612,6 +2612,154 @@ fn sfz_library(at: &std::path::Path, extra: &str) {
 }
 
 #[test]
+fn a_group_volume_a_knob_set_saves_and_reopens() {
+    use kontra_engine::ir;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("group-levels");
+    let _ = std::fs::remove_dir_all(&dir);
+    sfz_library(&dir, "");
+    let sfz = dir.join("x.sfz");
+    let mut instrument = kontra_host::instrument::read(&sfz).unwrap();
+    instrument.scripts = vec![ir::Script {
+        name: "s".into(),
+        slot: 0,
+        dialect: ir::Dialect::Ksp,
+        source: "on init
+            declare ui_knob $mic(0, 1000000, 1)
+            make_persistent($mic)
+            set_engine_par($ENGINE_PAR_VOLUME, 0, 0, -1, -1)
+        end on
+        on ui_control ($mic)
+            set_engine_par($ENGINE_PAR_VOLUME, $mic, 0, -1, -1)
+        end on"
+            .into(),
+        saved: Vec::new(),
+        data: Vec::new(),
+        links: Vec::new(),
+        container: None,
+        player: false,
+        midi_channel: None,
+    }];
+    let (mut rack, mut audio) = rack();
+    rack.load_ir(0, instrument, Some(sfz)).unwrap();
+    let levels = |rack: &mut Rack, audio: &mut RackAudio| {
+        for _ in 0..8 {
+            rack.tick();
+            audio.process(BLOCK, &[]);
+        }
+        rack.save().parts[0].group_levels.clone().expect("levels")
+    };
+    let before = levels(&mut rack, &mut audio);
+    rack.control(0, 0, None, 250_000.0, Default::default());
+    let set = levels(&mut rack, &mut audio);
+    assert_eq!(set.len(), before.len());
+    assert!(
+        (set[0][0] - before[0][0]).abs() > 0.01,
+        "{before:?} {set:?}"
+    );
+    assert_eq!(set[0][1..], before[0][1..], "pan and tune keep");
+
+    // Reopened, the group plays at the level the knob left.
+    for gain in [set[0][0], 0.0] {
+        let mut saved = rack.save();
+        saved.parts[0].group_levels.as_mut().unwrap()[0][0] = gain;
+        let saved = kontra_host::state::Saved::parse(&saved.write()).unwrap();
+        let (mut again, mut audio) = self::rack();
+        assert!(again.restore(&saved).is_empty());
+        let back = levels(&mut again, &mut audio);
+        assert!((back[0][0] - gain).abs() < 1e-5, "{gain}: {back:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A button whose script keeps no value of its own switches a round robin:
+/// off, the group plays on every step; on, in its turn; and it reopens so.
+#[test]
+fn a_round_robin_a_button_switched_on_saves_and_reopens() {
+    use kontra_engine::ir;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("group-cycles");
+    let _ = std::fs::remove_dir_all(&dir);
+    sfz_library(&dir, "");
+    let sfz = dir.join("x.sfz");
+    let mut instrument = kontra_host::instrument::read(&sfz).unwrap();
+    let place = |position| {
+        vec![(
+            ir::Join::And,
+            ir::StartRule::RoundRobin {
+                scope: ir::RrScope::Global,
+                position,
+                length: 2,
+                random: false,
+                no_repeat: false,
+                release_redraws: false,
+            },
+        )]
+    };
+    instrument.groups.truncate(1);
+    let mut second = instrument.groups[0].clone();
+    second.volume_db = -200.0;
+    second.start = place(1);
+    instrument.groups[0].start = place(0);
+    instrument.groups[0].cycling = Some(false);
+    instrument.groups.push(second);
+    instrument.scripts = vec![ir::Script {
+        name: "s".into(),
+        slot: 0,
+        dialect: ir::Dialect::Ksp,
+        source: "on init
+            declare ui_button $rr
+        end on
+        on ui_control ($rr)
+            _set_engine_par($ENGINE_PAR_START_CRITERIA_MODE, $rr * 3, 0, 0, -1)
+        end on"
+            .into(),
+        saved: Vec::new(),
+        data: Vec::new(),
+        links: Vec::new(),
+        container: None,
+        player: false,
+        midi_channel: None,
+    }];
+    let sounds = |rack: &mut Rack, audio: &mut RackAudio| -> Vec<bool> {
+        (0..4)
+            .map(|_| {
+                rack.tick();
+                let heard = loudest(audio) > 1e-3;
+                play(
+                    audio,
+                    &[(
+                        0,
+                        Event::NoteOff(kontra_engine::HostPattern {
+                            port: 0,
+                            channel: 0,
+                            key: 60,
+                            id: -1,
+                            clap: true,
+                        }),
+                    )],
+                );
+                heard
+            })
+            .collect()
+    };
+    let alternates = |s: &[bool]| s.windows(2).all(|w| w[0] != w[1]);
+    let (mut rack, mut audio) = rack();
+    rack.load_ir(0, instrument.clone(), Some(sfz)).unwrap();
+    assert_eq!(sounds(&mut rack, &mut audio), [true; 4]);
+    assert_eq!(rack.save().parts[0].group_cycles, None);
+
+    rack.control(0, 0, None, 1.0, Default::default());
+    let on_now = sounds(&mut rack, &mut audio);
+    assert!(alternates(&on_now), "{on_now:?}");
+    let saved = kontra_host::state::Saved::parse(&rack.save().write()).unwrap();
+    assert_eq!(saved.parts[0].group_cycles, Some(vec![true, false]));
+
+    rack.control(0, 0, None, 0.0, Default::default());
+    assert_eq!(sounds(&mut rack, &mut audio), [true; 4]);
+    assert_eq!(rack.save().parts[0].group_cycles, None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_saved_state_loads_from_a_moved_library() {
     use kontra_host::browser::Browser;
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("relocate-state");

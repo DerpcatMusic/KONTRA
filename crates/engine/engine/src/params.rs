@@ -18,6 +18,10 @@ use kontra_plan::route_depth::{has_depth, signed};
 use crate::plan::{Group, Holder, addressed};
 use crate::{Engine, EnginePar, Kind, Level};
 
+/// `$START_CRITERIA_CYCLE_ROUND_ROBIN`, the start mode that switches a
+/// [`Group::cycling`] group on.
+const CYCLE_ROUND_ROBIN: i32 = 3;
+
 pub(crate) use kontra_plan::par_values::{BUS_OFFSET, LevelPar, RackScheme, effect_par, level_par};
 
 impl Engine {
@@ -786,6 +790,21 @@ impl Engine {
                 let Ok(gi) = usize::try_from(group) else {
                     return false;
                 };
+                // The group keeps its own start rules: this only switches them.
+                if sc == ir::StartCriteriaPar::Mode
+                    && slot == 0
+                    && let Some(g) = self.groups.get_mut(gi).filter(|g| g.cycling.is_some())
+                {
+                    g.cycling = Some(value == CYCLE_ROUND_ROBIN);
+                    let key = kontra_behaviour::start_criteria::start_criteria_key(sc);
+                    if let Some(h) = g.held.iter_mut().find(|h| group_held_at(h, key, slot)) {
+                        h.2 = value;
+                    }
+                    if let Some(([first, ..], _)) = self.extras.group_start_criteria.get_mut(gi) {
+                        first.set(sc, value);
+                    }
+                    return true;
+                }
                 let orig = self.groups.get(gi).map_or(&[][..], |g| g.held.as_slice());
                 return self.extras.set_start_criterion(gi, slot, sc, value, orig);
             }

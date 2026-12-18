@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use kontra_engine::{Engine, Text};
+use kontra_engine::{Engine, Level, Text};
 use kontra_ksp::{Cells, FIRST_UI_ID, Persistence, Script};
 
 use crate::ui::lua::Page as _;
@@ -125,8 +125,20 @@ pub struct Capture {
     files: Box<[State]>,
     seen: Box<[Option<u32>]>,
     fresh: Box<[bool]>,
+    /// The engine's groups by whether a script purged them, as a bitset of
+    /// [`PURGE_BITS`] groups, and how many groups the engine has.
+    purged: [u64; PURGE_WORDS],
+    groups: usize,
+    /// Each group's level as the scripts set it ([`Capture::for_groups`]).
+    levels: Box<[Level]>,
+    /// Whether a script switched each group's round robin on.
+    cycles: Box<[bool]>,
     at: Cursor,
 }
+
+/// Groups whose purge state a capture can hold (Kontakt's group limit is 4096).
+const PURGE_WORDS: usize = 64;
+const PURGE_BITS: usize = PURGE_WORDS * 64;
 
 #[derive(Clone, Copy, Debug)]
 struct Span {
@@ -254,8 +266,21 @@ impl Capture {
             files,
             seen: vec![None; slots.len()].into(),
             fresh: vec![false; slots.len()].into(),
+            purged: [0; PURGE_WORDS],
+            groups: 0,
+            levels: Box::default(),
+            cycles: Box::default(),
             at: Cursor::Start,
         })
+    }
+
+    /// Makes room for the levels of `groups` groups: reading them, on the
+    /// audio thread, allocates nothing.
+    #[must_use]
+    pub fn for_groups(mut self: Box<Self>, groups: usize) -> Box<Self> {
+        self.levels = vec![Level::UNITY; groups].into();
+        self.cycles = vec![false; groups].into();
+        self
     }
 
     pub(crate) fn read(&mut self, engine: &mut Engine, budget: &mut usize) -> bool {
@@ -318,6 +343,22 @@ impl Capture {
     }
 
     fn begin(&mut self, engine: &mut Engine) {
+        // Which groups are purged now: Kontakt saves this with the instrument,
+        // and an instrument whose scripts purge only from controls (Piano in
+        // Blue's mics) depends on it to come back with the same mics loaded.
+        self.groups = engine.plan().groups.len();
+        self.purged = [0; PURGE_WORDS];
+        for g in engine.purged().filter(|&g| g < PURGE_BITS) {
+            if let Some(word) = self.purged.get_mut(g / 64) {
+                *word |= 1 << (g % 64);
+            }
+        }
+        for (level, now) in self.levels.iter_mut().zip(engine.group_levels()) {
+            *level = now;
+        }
+        for (cycling, now) in self.cycles.iter_mut().zip(engine.group_cycles()) {
+            *cycling = now == Some(true);
+        }
         for (slot, (seen, fresh)) in (0u8..).zip(self.seen.iter_mut().zip(self.fresh.iter_mut())) {
             let now = engine.vm(slot).map(kontra_engine::Vm::runs);
             *fresh = now.is_none() || *seen != now;
@@ -355,6 +396,41 @@ impl Capture {
                 Some((path.to_owned(), text.to_owned()))
             })
             .collect()
+    }
+
+    /// Each group's purge state when it was read, or `None` before a read or
+    /// for an engine with more groups than a capture holds.
+    #[must_use]
+    pub fn purged_groups(&self) -> Option<Vec<bool>> {
+        (self.at == Cursor::Done && self.groups > 0 && self.groups <= PURGE_BITS).then(|| {
+            (0..self.groups)
+                .map(|g| {
+                    self.purged
+                        .get(g / 64)
+                        .is_some_and(|w| w >> (g % 64) & 1 == 1)
+                })
+                .collect()
+        })
+    }
+
+    /// Each group's `[gain, pan, tune]` when it was read, or `None` before a
+    /// read or without room for every group.
+    #[must_use]
+    pub fn group_levels(&self) -> Option<Vec<[f64; 3]>> {
+        (self.at == Cursor::Done && self.groups > 0 && self.groups == self.levels.len()).then(
+            || {
+                (self.levels.iter())
+                    .map(|l| [l.gain.into(), l.pan.into(), l.tune])
+                    .collect()
+            },
+        )
+    }
+
+    /// Which groups' round robins a script had switched on when it was read;
+    /// `None` when none was.
+    #[must_use]
+    pub fn group_cycles(&self) -> Option<Vec<bool>> {
+        (self.at == Cursor::Done && self.cycles.contains(&true)).then(|| self.cycles.to_vec())
     }
 
     pub(crate) fn is_at_start(&self) -> bool {
@@ -415,7 +491,12 @@ pub(crate) fn landed(
     latest: &mut Option<Box<Capture>>,
     spare: &mut Option<Box<Capture>>,
 ) {
-    if c.at == Cursor::Done && (c.fresh.contains(&true) || latest.is_none()) {
+    // A group that loaded or purged after its script ran changes the capture
+    // with no script running since.
+    let purges_moved = latest
+        .as_deref()
+        .is_none_or(|l| (l.groups, l.purged) != (c.groups, c.purged));
+    if c.at == Cursor::Done && (c.fresh.contains(&true) || purges_moved) {
         c.keep(latest.as_deref_mut());
         *spare = latest.replace(c);
     } else {
