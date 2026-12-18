@@ -20,8 +20,51 @@ use super::{Command, Rack};
 /// `.mid` file for `ui_label` outbound drag-and-drop without firing KSP `on async_complete`.
 pub(super) const MIDI_DND_EXPORT_TAG: &str = "__kontra_dnd_export__.mid";
 
+/// Filesystems commonly cap a single path component at 255 bytes.
+const MAX_MIDI_EXPORT_NAME_BYTES: usize = 255;
+
+fn truncate_utf8(name: &mut String, max_bytes: usize) {
+    if name.len() <= max_bytes {
+        return;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    name.truncate(cut);
+}
+
+fn reserved_windows_stem(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
 /// Safe basename for a drag-out MIDI file: keep the user-visible name, drop
-/// any path component and unsafe characters, and ensure a `.mid` extension.
+/// any path component and unsafe characters, avoid Windows device names, fit
+/// within the filesystem's component limit, and ensure a `.mid` extension.
 fn export_file_name(raw: &str) -> String {
     let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
     let mut name: String = leaf
@@ -37,14 +80,41 @@ fn export_file_name(raw: &str) -> String {
     while name.ends_with('.') || name.ends_with(' ') {
         name.pop();
     }
-    if name.is_empty() || name == "." || name == ".." {
-        name = "midi".into();
+    let lower = name.to_ascii_lowercase();
+    let (mut stem, ext) = if lower.ends_with(".midi") {
+        (
+            name[..name.len() - 5].to_owned(),
+            name[name.len() - 5..].to_owned(),
+        )
+    } else if lower.ends_with(".mid") {
+        (
+            name[..name.len() - 4].to_owned(),
+            name[name.len() - 4..].to_owned(),
+        )
+    } else {
+        (name, ".mid".to_owned())
+    };
+    while stem.ends_with('.') || stem.ends_with(' ') {
+        stem.pop();
     }
-    if !name.to_ascii_lowercase().ends_with(".mid") && !name.to_ascii_lowercase().ends_with(".midi")
-    {
-        name.push_str(".mid");
+    if stem.is_empty() || stem == "." || stem == ".." {
+        stem = "midi".into();
     }
-    name
+    let first = stem.split('.').next().unwrap_or("");
+    if reserved_windows_stem(first) {
+        stem.insert(0, '_');
+    }
+    truncate_utf8(
+        &mut stem,
+        MAX_MIDI_EXPORT_NAME_BYTES.saturating_sub(ext.len()),
+    );
+    while stem.ends_with('.') || stem.ends_with(' ') {
+        stem.pop();
+    }
+    if stem.is_empty() {
+        stem = "midi".into();
+    }
+    format!("{stem}{ext}")
 }
 
 /// Reads the array files a script names: what it saved under `saves`,
@@ -160,21 +230,32 @@ impl Rack {
                     if let Some(smf) = reply.midi.as_ref()
                         && let Some(bytes) = kontra_engine::midi_file::write(smf)
                     {
-                        let dir = std::env::temp_dir().join("kontra-midi-export");
+                        let root = std::env::temp_dir().join("kontra-midi-export");
                         let raw = reply.request.name.as_str();
-                        let file = if raw.trim().is_empty() {
+                        let (dir, file) = if raw.trim().is_empty() {
                             let area = reply
                                 .request
                                 .midi
                                 .map_or(0, |[_, _, area]| area)
                                 .clamp(0, 512);
-                            dir.join(format!(
-                                "kontra-pid{}-part{part}-area{area}.mid",
-                                std::process::id()
-                            ))
+                            (
+                                root,
+                                format!(
+                                    "kontra-pid{}-part{part}-area{area}.mid",
+                                    std::process::id()
+                                ),
+                            )
                         } else {
-                            dir.join(export_file_name(raw))
+                            static NEXT_EXPORT: std::sync::atomic::AtomicU64 =
+                                std::sync::atomic::AtomicU64::new(0);
+                            let seq =
+                                NEXT_EXPORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            (
+                                root.join(format!("{}-{part}-{seq}", std::process::id())),
+                                export_file_name(raw),
+                            )
                         };
+                        let file = dir.join(file);
                         if std::fs::create_dir_all(&dir).is_ok()
                             && std::fs::write(&file, bytes).is_ok()
                         {
@@ -313,6 +394,8 @@ pub(super) fn answer(saves: Option<&Path>, rc: Option<&str>, request: FileReques
 
 #[cfg(test)]
 mod tests {
+    use super::export_file_name;
+
     /// Kontakt's Chords tool asks, from its container folder, for
     /// `../Library Data/Midi Files/…` and ships `MIDI Files/`: read without
     /// case, but only up to the container's library (an exact path reads
@@ -343,5 +426,26 @@ mod tests {
         assert_eq!(above, None);
         // Without a container folder only the exact path reads.
         assert!(case_blind || without.is_none());
+    }
+
+    #[test]
+    fn export_names_keep_safe_basenames_within_the_component_limit() {
+        assert_eq!(export_file_name("My Groove"), "My Groove.mid");
+        assert_eq!(export_file_name("Take 2.mid"), "Take 2.mid");
+        assert_eq!(export_file_name("Take 2.MIDI"), "Take 2.MIDI");
+        assert_eq!(export_file_name("../bad/name"), "name.mid");
+        assert_eq!(export_file_name(".."), "midi.mid");
+        assert_eq!(export_file_name("CON"), "_CON.mid");
+        assert_eq!(export_file_name("nul.mid"), "_nul.mid");
+        assert_eq!(export_file_name("COM1 take"), "COM1 take.mid");
+        assert_eq!(export_file_name("COM1.mid"), "_COM1.mid");
+        assert_eq!(export_file_name("lpt9.midi"), "_lpt9.midi");
+        let long = "é".repeat(300);
+        let name = export_file_name(&long);
+        assert_eq!(name, format!("{}.mid", "é".repeat(125)));
+        assert_eq!(name.len(), 254);
+        let midi = export_file_name(&format!("{}.midi", "a".repeat(300)));
+        assert_eq!(midi, format!("{}.midi", "a".repeat(250)));
+        assert_eq!(midi.len(), 255);
     }
 }

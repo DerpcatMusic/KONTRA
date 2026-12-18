@@ -3194,20 +3194,33 @@ end on
     let label = tree.widgets.iter().find(|w| w.name == "$drag").unwrap();
     assert_eq!(label.active_index, Some(0));
 
-    assert!(rack.request_midi_export(0, 0));
-    audio.process(64, &[]);
-    rack.tick();
-    let exported = rack
+    for _ in 0..2 {
+        assert!(rack.request_midi_export(0, 0));
+        audio.process(64, &[]);
+        rack.tick();
+    }
+    let first = rack
         .take_exported_midi()
-        .expect("MIDI drag-out export must produce a temp .mid file");
-    assert_eq!(
-        exported.file_name().and_then(|n| n.to_str()),
-        Some("My Groove.mid"),
-        "drag-out file keeps the export-area name"
+        .expect("first MIDI drag-out export must produce a temp .mid file");
+    let second = rack
+        .take_exported_midi()
+        .expect("second MIDI drag-out export must produce its own temp .mid file");
+    assert_ne!(
+        first, second,
+        "repeated named exports must not overwrite the same temp file"
     );
-    let bytes = std::fs::read(&exported).expect("read exported .mid");
-    assert_eq!(bytes.get(..4), Some(&b"MThd"[..]));
-    let _ = std::fs::remove_file(&exported);
+    for exported in [&first, &second] {
+        assert_eq!(
+            exported.file_name().and_then(|n| n.to_str()),
+            Some("My Groove.mid"),
+            "drag-out file keeps the export-area name"
+        );
+        let bytes = std::fs::read(exported).expect("read exported .mid");
+        assert_eq!(bytes.get(..4), Some(&b"MThd"[..]));
+        if let Some(parent) = exported.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
 }
 
 #[test]
