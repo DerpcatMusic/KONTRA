@@ -16,6 +16,17 @@ How a change gets from a pull request into the notes:
 [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-commits-and-releases).
 The hand-written notes of the 0.3 series (the previous engine) live in git history (`docs/history/CHANGELOG-0.3.md`).
 
+## 1.1.0 — 2026-12-18
+
+<!-- Categories: feat: | fix: | improvement: | optimization: -->
+- feat: **Hydrogen drumkits and 88.2–192 kHz** — Hydrogen drumkits load natively, and filters and effects keep their response at 88.2 to 192 kHz.
+- feat: **Older Kontakt instruments** — Kontakt 2 to 4.2 instruments now load their panels and sound, and their round robin buttons work.
+- fix: **Clicks on Linux** — Clicks and double-clicks in the editor no longer get lost on GNOME and other X11 desktops (Zorin, Ubuntu), so patches load from the browser again.
+- fix: **Projects keep what library panels set** — Microphone loads, group levels and round robin switches a library panel made are saved with the project and come back on reopen.
+- fix: **Library fixes** — GGD Modern & Massive and OKW libraries load and switch faster, large drum graphics stay on the GPU renderer, library artwork beside presets and in split libraries is found, and pictures keep their own size on panels.
+- fix: **Notes no longer crackle** at some sample start offsets, and drag-out MIDI files keep their names.
+- improvement: **Automatic problem reports** — Crashes on Linux and macOS, editor freezes, audio stalls, an editor that stops responding to the mouse, and failed preset or state loads are now reported automatically, so they can be fixed without a bug report.
+
 ## 1.0.4 — 2026-12-16
 
 <!-- Categories: feat: | fix: | improvement: | optimization: -->
