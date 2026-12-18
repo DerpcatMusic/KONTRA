@@ -7,7 +7,6 @@ use crate::resample::{
     sinc_half_for, sinc_params,
 };
 use crate::zone::{Loops, Region};
-use crate::{SCRATCH, Scratch};
 
 /// Which pre-decoded window buffer holds the source frames for the current chunk.
 #[derive(Clone, Copy)]
@@ -151,51 +150,6 @@ pub(crate) fn window_span_with_bank(
     let lo = p0.floor() as i64 - left_pad;
     let span = (p_last.floor() as i64 + right_pad - lo) as usize;
     (lo, span)
-}
-
-#[inline]
-pub(crate) fn window_span(n: usize, cursor: (f64, u64, f64), ramp: Ramp) -> (i64, usize) {
-    window_span_with_bank(n, cursor, ramp, None)
-}
-
-/// Whether the interpolator has every frame it needs at window position `x`.
-#[inline]
-pub(crate) fn reads(window: usize, x: f64, step: f64) -> bool {
-    if !x.is_finite() || x < 1.0 {
-        return false;
-    }
-    if step > 1.0 {
-        if let Some(bank) = SincBank::of(step) {
-            usize::try_from(x.round() as isize)
-                .is_ok_and(|c| c >= bank.half && c - bank.half + bank.padded_frames <= window)
-        } else {
-            let half = sinc_half_for(step);
-            usize::try_from(x.round() as isize).is_ok_and(|c| c >= half && c + half < window)
-        }
-    } else {
-        x.floor() as usize + 3 <= window
-    }
-}
-
-/// How many of `n` frames interpolation fills at this cursor, without reading
-/// the source.
-pub(crate) fn window_frames(
-    scratch: &Scratch,
-    n: usize,
-    cursor: (f64, u64, f64),
-    ramp: Ramp,
-) -> usize {
-    let (base, frames, first_step) = cursor;
-    let (lo, span) = window_span(n, cursor, ramp);
-    let Some(window) = scratch.window.get(..span.min(SCRATCH)).map(<[_]>::len) else {
-        return 0;
-    };
-    (0..n.min(scratch.raw.len()) as u64)
-        .take_while(|&i| {
-            let x = base + ramp.travel(first_step, frames + i) - lo as f64;
-            reads(window, x, ramp.step_at(first_step, frames + i))
-        })
-        .count()
 }
 
 /// Interpolates `n` frames from `window` (starting at unrolled position `lo`)
@@ -421,7 +375,7 @@ mod tests {
                 for (base, first, n) in [(0.0, 0, 64), (0.0, 1, 64), (0.0, 33, 64), (7.0, 1, 17)] {
                     for chunk in 0..4_000 {
                         let cursor = (base, first + chunk * n as u64, step);
-                        let (lo, span) = window_span(n, cursor, ramp);
+                        let (lo, span) = window_span_with_bank(n, cursor, ramp, None);
                         let window = vec![[0.5; 2]; span];
                         let got = interpolate_window(&window, &mut raw, lo, n, cursor, ramp, None);
                         if got != n {
@@ -436,6 +390,11 @@ mod tests {
             "{} short, first {:?}",
             short.len(),
             short.first()
+        );
+        // The longest chunk at the sample's own pitch fits the buffer whole.
+        let longest = crate::fit_frames(1.0);
+        assert!(
+            window_span_with_bank(longest, (0.5, 0, 1.0), Ramp::NONE, None).1 <= crate::SCRATCH
         );
     }
 }
