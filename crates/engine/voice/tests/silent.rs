@@ -182,6 +182,42 @@ fn an_envelope_rising_under_zero_gain_resumes_at_its_level() {
     same(&mut store, 0.9187, Vec::new(), envelope, 50, at).unwrap();
 }
 
+/// The same at the sample's own pitch in blocks as long as the voice reads at
+/// once: the envelope moves as many frames as the cursor, so none of it is
+/// left behind when the gain comes back.
+#[test]
+fn an_envelope_under_zero_gain_keeps_time_in_long_blocks() {
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let client = store.client();
+    let envelope = Ahdsr {
+        attack: 8000,
+        ..Ahdsr::GATE
+    };
+    let blocks = [0, 1].map(|silent| {
+        let region = region(&mut store, 20_000, 20_000, Vec::new()).unwrap();
+        let gain = if silent == 1 { ZERO } else { UNITY };
+        let mut voice = voice(region, 1.0, gain, envelope);
+        let mut scratch = Scratch::allocate();
+        let mut out = vec![[0.0f32; 2]; 512];
+        for block in 0..10 {
+            if block == 8 {
+                voice.set_gain(UNITY);
+            }
+            out.fill([0.0; 2]);
+            voice.render(&mut scratch, &client, block * 512, &mut out);
+        }
+        out
+    });
+    let [heard, muted] = &blocks;
+    let worst = heard
+        .as_flattened()
+        .iter()
+        .zip(muted.as_flattened())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max);
+    assert!(worst <= 1e-5, "off by {worst}");
+}
+
 #[test]
 fn a_silent_voice_crosses_loops_and_resumes_mid_crossfade() {
     let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
