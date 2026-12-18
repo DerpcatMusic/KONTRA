@@ -486,23 +486,34 @@ pub fn page_at_device_scale(
         .and_then(|a| Some((a, image_asset(tree, a)?)))
     {
         let b = &p.background;
-        let skin = (b.frame, b.top_row(), b.offset_y);
+        let tall = meta.size.map_or(0., |s| s.height);
+        let top = header_rows((b.top_row(), b.above), (tall, meta.frames), p.size.height);
+        let skin = (b.frame, top, b.offset_y);
         let decoded_scale = f64::from(kontra_ui_pictures::quantized_scale(device));
         let mut tiles: Vec<(Arc<kontra_ui_pictures::Image>, f64, f64, f32)> = Vec::new();
-        for (n, y) in wallpaper(skin, meta.size.map_or(0., |s| s.height), meta.frames) {
+        for (n, y) in wallpaper(skin, tall, meta.frames) {
             if let Some(img) = pictures.frame(a, path, meta, n, device) {
                 let intrinsic = meta.size.unwrap_or(model::Size {
                     width: f64::from(img.width) / decoded_scale,
                     height: f64::from(img.height) / decoded_scale,
                 });
+                // A Kontakt page is a window onto its picture, which the skin
+                // offset scrolls: a resizable one grows to fill a larger page
+                // and is never squeezed into a smaller one.
+                let least = if tree.picture_sizing == model::PictureSizing::IntrinsicWhenUnstretched
+                {
+                    intrinsic
+                } else {
+                    model::Size::default()
+                };
                 let size = model::Size {
                     width: if meta.stretch[0] && p.size.width > 0.0 {
-                        p.size.width
+                        p.size.width.max(least.width)
                     } else {
                         intrinsic.width
                     },
                     height: if meta.stretch[1] && p.shown_height() > 0.0 {
-                        p.shown_height()
+                        p.shown_height().max(least.height)
                     } else {
                         intrinsic.height
                     },
@@ -1434,6 +1445,21 @@ fn meter(
         })
         .collect();
     stack(parts).w(w).h(h)
+}
+
+/// The header of the Kontakt versions before the 68-row one, whose pictures
+/// are as tall as their page and it.
+const OLD_HEADER: u32 = 44;
+
+/// The rows of a picture the header covers: `top`, or the old header's for a
+/// picture drawn for that, which would end 24 rows short of its page. Both
+/// less the rows the page shows `above` its y 0.
+fn header_rows((top, above): (u32, u32), (tall, frames): (f64, u32), page: f64) -> u32 {
+    if frames <= 1 && page > 0. && tall == page + f64::from(OLD_HEADER) {
+        top.min(OLD_HEADER.saturating_sub(above))
+    } else {
+        top
+    }
 }
 
 fn wallpaper(
