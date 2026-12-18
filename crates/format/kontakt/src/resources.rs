@@ -176,6 +176,20 @@ impl Resources {
                 }
             }
         }
+        // A container can also sit in the `Resources` folder itself or
+        // beside the preset, deeper than the folders above.
+        let within = entries(&root)
+            .into_iter()
+            .filter(|p| p.is_dir() && named(p, "Resources"));
+        for place in within.chain(path.parent().map(Path::to_path_buf)) {
+            for p in entries(&place) {
+                if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("nkr"))
+                    && seen.insert(p.canonicalize().unwrap_or_else(|_| p.clone()))
+                {
+                    archive_sources.extend(open_nkr(&p, shared, &mut unreadable));
+                }
+            }
+        }
 
         // If `preferred` wasn't directly resolved by relative path (e.g. stored
         // with a foreign OS prefix), promote the matching `.nkr` ahead of other
@@ -284,7 +298,30 @@ impl Resources {
                 return found;
             }
         }
-        None
+        let wallpaper = self.wallpaper(normalized.strip_prefix("pictures/")?)?;
+        let mut bytes = Vec::new();
+        let file = File::open(wallpaper).ok()?;
+        file.take(LIMIT).read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    /// The picture an instrument names by its path from the preset
+    /// (`../../Skin.png`), or, for a preset moved from where it was saved,
+    /// the nearest one of its name in the folders above.
+    fn wallpaper(&self, name: &str) -> Option<PathBuf> {
+        let image = Path::new(name).extension()?.to_str()?;
+        if !["png", "tga", "jpg", "jpeg"]
+            .iter()
+            .any(|ext| ext.eq_ignore_ascii_case(image))
+            || !name.starts_with("../")
+        {
+            return None;
+        }
+        let saved = kontra_format::paths::lexical_clean(&self.instrument.parent()?.join(name));
+        let file = Path::new(name).file_name()?;
+        std::iter::once(saved)
+            .chain((self.instrument.ancestors().skip(1).take(DEPTH)).map(|dir| dir.join(file)))
+            .find(|p| p.is_file())
     }
 
     /// `Resources/<name>` (`data/x.nka`), matched without case; `None` if absent.
@@ -593,7 +630,7 @@ fn find_root(path: &Path) -> Option<PathBuf> {
                     lower.ends_with(" samples") || lower == "audio"
                 })
         });
-        if has_core || (has_instruments && has_named_samples) {
+        if has_core || (has_instruments && has_named_samples) || split_samples(&children) {
             return Some(dir.to_path_buf());
         }
         if archive_root.is_none()
@@ -610,6 +647,23 @@ fn find_root(path: &Path) -> Option<PathBuf> {
         }
     }
     archive_root
+}
+
+/// Whether a folder keeps its instruments (`Instruments`, `Kontakt 4
+/// instruments`) beside folders that each hold their own `Samples`, one per
+/// microphone: `P1 Player/samples`, `P2 Close/samples`.
+fn split_samples(children: &[PathBuf]) -> bool {
+    let instruments = |p: &Path| {
+        p.file_name().is_some_and(|n| {
+            let lower = n.to_string_lossy().to_ascii_lowercase();
+            lower == "instruments" || lower.ends_with(" instruments")
+        })
+    };
+    children.iter().any(|p| p.is_dir() && instruments(p))
+        && children
+            .iter()
+            .filter(|p| p.is_dir() && !instruments(p))
+            .any(|p| entries(p).iter().any(|s| named(s, "Samples") && s.is_dir()))
 }
 
 /// The files under `dir`, by their path from it after `prefix`.
@@ -992,6 +1046,49 @@ fn structural_library_roots_outrank_a_nearer_archive_cache() {
     assert_eq!(find_root(&preset), Some(dir.clone()));
     std::fs::remove_dir(&samples).unwrap();
     assert_eq!(find_root(&preset), Some(instruments));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn samples_split_by_microphone_outrank_an_archive_beside_the_preset() {
+    let dir = std::env::temp_dir().join(format!("kontra-kontakt-split-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let main = dir.join("Instruments/Main Instruments");
+    std::fs::create_dir_all(&main).unwrap();
+    std::fs::write(main.join("Grand.nkr"), b"").unwrap();
+    let preset = main.join("Grand.nki");
+    assert_eq!(find_root(&preset), Some(main));
+    std::fs::create_dir_all(dir.join("P1 Player/samples")).unwrap();
+    assert_eq!(find_root(&preset), Some(dir.clone()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn containers_and_wallpapers_are_found_where_the_preset_names_them() {
+    let dir = std::env::temp_dir().join(format!("kontra-kontakt-near-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let deep = dir.join("Instruments/Main");
+    for d in [&deep, &dir.join("Samples"), &dir.join("Resources")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let nkr = |name| make_plain_nkr_nested(&["Resources", "pictures", name], b"pic");
+    std::fs::write(dir.join("Resources/Pack.nkr"), nkr("Fader.PNG")).unwrap();
+    std::fs::write(deep.join("Beside.nkr"), nkr("lock.PNG")).unwrap();
+    std::fs::write(dir.join("Skin.png"), b"skin").unwrap();
+    let mut res = Resources::open(&deep.join("Patch.nki"));
+    let mut read = |name: &str| res.read(name);
+    assert_eq!(read("pictures/Fader.png").as_deref(), Some(&b"pic"[..]));
+    assert_eq!(read("pictures/lock.png").as_deref(), Some(&b"pic"[..]));
+    // By its path, then from where the preset no longer is.
+    for name in ["../../Skin.png", "../../../../Skin.png"] {
+        let bytes = read(&format!("pictures/{name}"));
+        assert_eq!(bytes.as_deref(), Some(&b"skin"[..]), "{name}");
+    }
+    // Only a wallpaper's path leaves the library's resources.
+    assert_eq!(read("pictures/Skin.png"), None);
+    assert_eq!(read("pictures/../../Skin.txt"), None);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
