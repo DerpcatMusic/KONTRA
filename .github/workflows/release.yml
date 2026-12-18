@@ -58,6 +58,10 @@ jobs:
   bundle:
     needs: [check, licenses]
     if: needs.check.outputs.released == 'false'
+    env:
+      # Official KONTRA builds report crashes, hangs and errors to Matari support.
+      # Self-built copies stay silent (no endpoint compiled in).
+      MOOSE_DEFAULT_DIAGNOSTICS_ENDPOINT: https://matari-audio.com/api/support/mui
     strategy:
       fail-fast: false
       matrix:
