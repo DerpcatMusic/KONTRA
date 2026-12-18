@@ -45,6 +45,35 @@ impl BParScript {
         }
     }
 
+    /// The five script slots Kontakt 4.2 (program v0x80) writes one after the
+    /// other in the program's private data, where later versions write child
+    /// chunks. Empty when `private` holds no such run.
+    pub fn inline_slots(private: &[u8]) -> Vec<Self> {
+        const SLOTS: usize = 5;
+        let run = |start: usize| {
+            let mut rest = private.get(start..)?;
+            let mut slots = Vec::with_capacity(SLOTS);
+            while slots.len() < SLOTS {
+                let [0, version @ (0x50 | 0x60), 0, body @ ..] = rest else {
+                    return None;
+                };
+                let version = u16::from(*version);
+                let mut reader = Cursor::new(body);
+                Self::read(&mut reader, version).ok()?;
+                let (slot, after) = body.split_at_checked(reader.position() as usize)?;
+                slots.push(Self(StructuredObject {
+                    version,
+                    public_data: slot.to_vec(),
+                    private_data: vec![],
+                    children: vec![],
+                }));
+                rest = after;
+            }
+            Some(slots)
+        };
+        (0..private.len()).find_map(run).unwrap_or_default()
+    }
+
     pub fn params(&self) -> Result<BParScriptParams, Error> {
         // Native BParScript reader [ref] accepts only v0x50 and v0x60.
         if !matches!(self.0.version, 0x50 | 0x60) {
@@ -53,8 +82,16 @@ impl BParScript {
                 self.0.version
             )));
         }
-        let mut reader = Cursor::new(&self.0.public_data);
+        let mut reader = Cursor::new(self.0.public_data.as_slice());
+        let params = Self::read(&mut reader, self.0.version)?;
+        if reader.position() as usize != self.0.public_data.len() {
+            return Err(Error::Static("Unexpected trailing bytes in BParScript"));
+        }
+        Ok(params)
+    }
 
+    /// Reads one script's fields, leaving what follows them.
+    fn read(reader: &mut Cursor<&[u8]>, version: u16) -> Result<BParScriptParams, Error> {
         let mut params = BParScriptParams {
             text: {
                 let length = reader.read_u32_le()?;
@@ -74,7 +111,7 @@ impl BParScript {
                 // In v0x50, password_hash is an optional string
                 // ([ref]: negative i32 means absent); in v0x60 it is a
                 // u32-counted byte vector.
-                if self.0.version == 0x50 && (length as i32) < 0 {
+                if version == 0x50 && (length as i32) < 0 {
                     Vec::new()
                 } else {
                     reader.read_bytes(length as usize)?
@@ -88,9 +125,8 @@ impl BParScript {
         // v0x50 and v0x60; a truncated count or entry is a parse fault.
         let mut entries = || -> Result<Vec<String>, Error> {
             let count = reader.read_u32_le()? as usize;
-            let remaining = self
-                .0
-                .public_data
+            let remaining = reader
+                .get_ref()
                 .len()
                 .saturating_sub(reader.position() as usize);
             if count > remaining / 4 {
@@ -105,9 +141,6 @@ impl BParScript {
             Ok(out)
         };
         params.persistent = entries()?;
-        if reader.position() as usize != self.0.public_data.len() {
-            return Err(Error::Static("Unexpected trailing bytes in BParScript"));
-        }
         Ok(params)
     }
 }
@@ -130,6 +163,41 @@ impl std::convert::TryFrom<&Chunk> for BParScript {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_slots_are_the_five_scripts_in_a_programs_private_data() {
+        let slot = |text: Option<&str>| {
+            let mut v = vec![0, 0x60, 0];
+            match text {
+                Some(t) => {
+                    v.extend((t.len() as u32).to_le_bytes());
+                    v.extend(t.as_bytes());
+                }
+                None => v.extend(u32::MAX.to_le_bytes()),
+            }
+            v.extend([0, 0, 0]);
+            v.extend(0u32.to_le_bytes()); // No password.
+            v.extend(u32::MAX.to_le_bytes()); // No description.
+            v.extend(u32::MAX.to_le_bytes()); // No linked name.
+            v.extend(0u32.to_le_bytes()); // Nothing saved.
+            v
+        };
+        let mut private = vec![7, 0, 0x60, 0, 1]; // What comes before.
+        for text in [Some("on init end on"), None, None, None] {
+            private.extend(slot(text));
+        }
+        assert!(BParScript::inline_slots(&private).is_empty(), "four only");
+        private.extend(slot(Some("x")));
+        private.extend([0; 16]);
+        let texts: Vec<_> = BParScript::inline_slots(&private)
+            .iter()
+            .map(|s| s.params().unwrap().text)
+            .collect();
+        assert_eq!(texts.len(), 5);
+        assert_eq!(texts[0].as_deref(), Some("on init end on"));
+        assert_eq!(texts[4].as_deref(), Some("x"));
+    }
+
     #[test]
     fn the_persistent_count_is_required_and_every_negative_length_is_absent() {
         let mut public_data = Vec::new();

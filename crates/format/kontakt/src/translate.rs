@@ -371,27 +371,41 @@ pub(crate) fn instrument(
                 || lower.ends_with(".jpg")
                 || lower.ends_with(".jpeg")
         };
-        [
+        // The two later references count in the table's other files. Kontakt
+        // 4.2 has neither: its wallpaper is the one picture among them.
+        let other = chunks.find_first(0x4b).or_else(|| chunks.find_first(0x3d));
+        let other = other
+            .and_then(|c| ni_file::kontakt::objects::FNTableImpl::try_from(c).ok())
+            .map(|t| t.other_filetable)
+            .unwrap_or_default();
+        let resolve_other = |id: i32| other.get(&u32::try_from(id).ok()?).cloned();
+        let only = || {
+            let mut pictures = other.values().filter(|s| is_image(s));
+            pictures.next().filter(|_| pictures.next().is_none())
+        };
+        let refs = [r.terminal_filename_ref, r.filename_ref_1];
+        let later = refs.into_iter().flatten().filter_map(resolve_other);
+        let first = refs.iter().all(Option::is_none).then(only).flatten();
+        let special = [
             r.prefix.wallpaper_filename,
             r.terminal_filename_ref,
             r.filename_ref_1,
-        ]
-        .into_iter()
-        .filter_map(&resolve_special)
-        .chain(
-            [r.tail_string_0.as_deref(), r.tail_string_1.as_deref()]
-                .into_iter()
-                .flatten()
-                .map(str::to_owned),
-        )
-        .find(|s| is_image(s))
+        ];
+        later
+            .chain(first.cloned())
+            .chain(special.into_iter().filter_map(&resolve_special))
+            .chain(
+                [r.tail_string_0.as_deref(), r.tail_string_1.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .map(str::to_owned),
+            )
+            .find(|s| is_image(s))
     });
     let mut resources = None;
     let (links, host_links) = crate::links::links(&program.0.private_data);
-    for (slot, chunk) in (program.0.children.iter().filter(|c| c.id == SCRIPT)).enumerate() {
-        let script = BParScript::try_from(chunk)
-            .and_then(|s| s.params())
-            .map_err(decode("script"))?;
+    for (slot, script) in program.scripts().into_iter().enumerate() {
+        let script = script.and_then(|s| s.params()).map_err(decode("script"))?;
         let inline = script.text.filter(|t| !t.trim().is_empty());
         let linked = if !script.bypass && inline.is_none() {
             script

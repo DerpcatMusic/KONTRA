@@ -258,7 +258,8 @@ pub(crate) fn external(
                             || crate::modulation::flex_stage_addr(param, 0).is_some()
                             || crate::modulation::step_mod_step(param).is_some()) =>
                 {
-                    let result = modulator_route(source, param, at, t, timed_slots);
+                    let result = modulator_route(source, param, at, t, timed_slots)
+                        .or_else(|| added_depth(out, source, param, at, t, timed_slots));
                     kontra_law::record(|| kontra_law::Application {
                         id: kontra_law::LawId("kontakt.modulator_route.v1"),
                         location: loc.path(""),
@@ -512,6 +513,37 @@ pub(crate) fn modulator_route(
         }
         _ => None,
     }
+}
+
+/// A route that adds to another modulator's depth instead of scaling it
+/// (target flag 4), where that depth rests at zero: a mod wheel that fades a
+/// vibrato in. `0 + d·x` is the modulator at depth `d` scaled by `x`. On any
+/// other resting depth the route is not carried.
+fn added_depth(
+    out: &mut ir::Group,
+    source: ir::Source,
+    param: &str,
+    at: u8,
+    t: &ModTarget,
+    timed_slots: &[(usize, ir::Source)],
+) -> Option<ir::ModRoute> {
+    let depth = t.signed_intensity();
+    if param != "intensity" || t.unknown_flags & 4 == 0 || depth < 0.0 || source.is_bipolar() {
+        return None;
+    }
+    let &(_, of) = timed_slots.iter().find(|&&(n, _)| n == usize::from(at))?;
+    let mut driven = out.mods.iter_mut().filter(|m| m.route.source == of);
+    let (Some(only), None) = (driven.next(), driven.next()) else {
+        return None;
+    };
+    if only.route.target != ir::ParamAddr::Pitch || only.route.depth != 0.0 {
+        return None;
+    }
+    only.route.depth = depth;
+    Some(
+        ir::ModRoute::new(source, ir::ParamAddr::RouteIntensity { of }, 1.0)
+            .smooth(laws::route_tau_ms(t.lag_ms)),
+    )
 }
 
 fn ahdsr_route(
@@ -883,6 +915,44 @@ mod tests {
             lfo_route.smooth_ms > 0.0,
             "KT-14: expected smooth_ms > 0 for LFO frequency"
         );
+    }
+
+    #[test]
+    fn a_wheel_that_adds_to_a_resting_vibrato_fades_it_in() {
+        let wheel = ModTarget {
+            name: String::new(),
+            param: "intensity".into(),
+            intensity: 0.49 / 12.0,
+            slot: Some(2),
+            lag_ms: 0,
+            shaper: None,
+            table_open: false,
+            unknown_i16: -1,
+            unknown_flags: 20,
+        };
+        let (cc, lfo) = (ir::Source::Controller(1), ir::Source::Lfo(0));
+        let group = |rest: f32| {
+            let mut group = ir::Group::DEFAULT;
+            group.mods.push(ir::Mod {
+                name: String::new(),
+                slot: 2,
+                target: 0,
+                bypass: false,
+                route: ir::ModRoute::new(lfo, ir::ParamAddr::Pitch, rest).span(12.0),
+            });
+            group
+        };
+        let mut resting = group(0.0);
+        let slots = [(2, lfo)];
+        assert!(modulator_route(cc, "intensity", 2, &wheel, &slots).is_none());
+        let route = added_depth(&mut resting, cc, "intensity", 2, &wheel, &slots).expect("route");
+        assert_eq!(route.target, ir::ParamAddr::RouteIntensity { of: lfo });
+        assert_eq!((route.source, route.depth), (cc, 1.0));
+        assert_eq!(resting.mods[0].route.depth, wheel.intensity);
+
+        let mut sounding = group(0.1);
+        assert!(added_depth(&mut sounding, cc, "intensity", 2, &wheel, &slots).is_none());
+        assert_eq!(sounding.mods[0].route.depth, 0.1);
     }
 
     #[test]

@@ -316,8 +316,8 @@ pub fn decode_state(bytes: &[u8], keyring: &Keyring) -> Result<KontaktSession, S
             });
 
         let mut scripts = Vec::new();
-        for chunk in program.0.children.iter().filter(|c| c.id == SCRIPT) {
-            let Ok(script) = BParScript::try_from(chunk).and_then(|s| s.params()) else {
+        for script in program.scripts() {
+            let Ok(script) = script.and_then(|s| s.params()) else {
                 continue;
             };
             if script.bypass {
