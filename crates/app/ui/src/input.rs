@@ -763,14 +763,20 @@ pub fn read_with_pictures(
         else {
             continue;
         };
-        let grip = range(&w.kind)
-            .and(order.get(i + 1))
-            .filter(|m| {
-                tree.visible(**m)
+        let is_nui_gesture = |u: &kontra_ui_model::Widget| u.name.starts_with("native_ui ");
+        let grip = order
+            .get(i + 1..)
+            .into_iter()
+            .flatten()
+            .rfind(|&&m| {
+                tree.visible(m)
                     && tree.widgets.get(m.0).is_some_and(|t| {
                         takes_input(t)
-                            && matches!(t.kind, Kind::Button { momentary: true })
+                            && !kontra_ui_view::has_alpha_hit(t)
+                            && t.parent == w.parent
                             && t.rect == w.rect
+                            && (is_nui_gesture(w) || is_nui_gesture(t))
+                            && (is_nui_gesture(t) || range(&t.kind).is_some())
                     })
             })
             .map_or(n.0, |m| m.0);
@@ -907,10 +913,31 @@ pub fn read_with_pictures(
                             }));
                         }
                     }
-                } else if w.name.starts_with("native_ui tap") && ui.double_click(id.as_str()) {
-                    let pos = nui_local(pointer.or(latest));
-                    g.tap = None;
-                    edits.push(edit(Set::DoubleTap { position: pos }));
+                } else if w.name.starts_with("native_ui tap") {
+                    let single_tap_active = {
+                        let mut nums = w
+                            .name
+                            .strip_prefix("native_ui tap")
+                            .unwrap_or("")
+                            .split_whitespace()
+                            .filter_map(|s| s.parse::<u32>().ok());
+                        let start = nums.next().unwrap_or(0);
+                        let complete = nums.next().unwrap_or(0);
+                        start > 0 || complete > 0
+                    };
+                    if ui.double_click(id.as_str()) {
+                        let pos = nui_local(pointer.or(latest));
+                        g.tap = None;
+                        edits.push(edit(Set::DoubleTap { position: pos }));
+                    } else if r.pressed && single_tap_active {
+                        if now != 1. {
+                            edits.push(edit(Set::Value(1.)));
+                        }
+                        g.tap = Some((n.0, ident(tree, n, w)));
+                    } else if !down && g.tap.as_ref().is_some_and(|t| t.0 == n.0) {
+                        g.tap = None;
+                        edits.push(edit(Set::Value(0.)));
+                    }
                 } else if r.pressed {
                     match &w.binding {
                         model::Binding::Note { key, velocity } => {

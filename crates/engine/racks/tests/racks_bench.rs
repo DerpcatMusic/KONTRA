@@ -40,6 +40,7 @@ fn heavy_slots() -> Vec<Option<ir::Effect>> {
                 ladder: None,
                 damping: [0.707; 3],
                 gain: 1.0,
+                band_2v1: false,
             }),
             bypass: false,
             output: 1.0,

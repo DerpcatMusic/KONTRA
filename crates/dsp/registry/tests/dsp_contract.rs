@@ -11,7 +11,8 @@ use kontra_dsp::drive::{
     ColorSatSettings, Curve, Overdrive, Shaper, Tone, Voicing,
 };
 use kontra_dsp::filter::{
-    PassBank, PassBankSettings, SpectralMorph, SpectralMorphSettings, Wah, WahSettings,
+    Clocked, ClockedShape, PassBank, PassBankSettings, SpectralMorph, SpectralMorphSettings, Wah,
+    WahSettings,
 };
 use kontra_dsp::reverb::{Convolver, Diffuser, Fdn, Plate, Settings, Space};
 use kontra_dsp::spatial::{StereoDetune, StereoDetuneSettings};
@@ -171,11 +172,7 @@ fn cores() -> [Core; 16] {
         Core {
             name: "Overdrive",
             tol: 1e-5,
-            // ponytail: its 1-8 kHz band falls 1.7 dB from 48 to 192 kHz.
-            // Exact one-pole corners in place of 2π·f/rate leave 1.3 dB, so
-            // most of it lies elsewhere, likely in the shaped band's loop
-            // into the next frame's split, which is one frame long.
-            same_at_every_rate: false,
+            same_at_every_rate: true,
             make: |rate| {
                 Box::new(Overdrive::new(
                     Voicing {
@@ -193,12 +190,7 @@ fn cores() -> [Core; 16] {
         Core {
             name: "AmpStack",
             tol: 1e-5,
-            // ponytail: its DC blocker's pole is a fixed 0.998 per frame of
-            // the doubled rate, a corner of 31 Hz at 48 kHz and 122 Hz at
-            // 192 kHz, so its response shortens with the rate (by half at
-            // 192 kHz). A pole that follows the rate holds 96 kHz; 192 kHz
-            // still moves 18% for a reason not yet found.
-            same_at_every_rate: false,
+            same_at_every_rate: true,
             make: |rate| {
                 Box::new(AmpStack::new(
                     AmpStackSettings {
@@ -231,11 +223,7 @@ fn cores() -> [Core; 16] {
         Core {
             name: "ColorSat",
             tol: 1e-5,
-            // ponytail: the same fixed DC blocker as AmpStack's; its response
-            // shortens 29% at 96 kHz and 40% at 192 kHz. A pole that follows
-            // the rate holds 96 kHz; 192 kHz still moves for a reason not
-            // yet found.
-            same_at_every_rate: false,
+            same_at_every_rate: true,
             make: |rate| {
                 Box::new(ColorSat::new(
                     ColorSatSettings {
@@ -283,11 +271,7 @@ fn cores() -> [Core; 16] {
         Core {
             name: "Fdn",
             tol: 1e-5,
-            // ponytail: its damping is a one-pole of fixed pole 0.85·damping
-            // per frame, a corner that rises with the rate, so the tail rings
-            // 11% longer at 192 kHz than at 48 kHz. The pole raised to
-            // 48 kHz/rate holds every rate within 0.2%.
-            same_at_every_rate: false,
+            same_at_every_rate: true,
             make: |rate| Box::new(Fdn::new(reverb_settings(), rate)),
         },
         Core {
@@ -306,8 +290,7 @@ fn cores() -> [Core; 16] {
         Core {
             name: "Space",
             tol: 1e-4,
-            // ponytail: its late half is the Fdn above.
-            same_at_every_rate: false,
+            same_at_every_rate: true,
             make: |rate| Box::new(Space::hybrid(short_ir(rate), reverb_settings(), rate, 0.5)),
         },
         Core {
@@ -518,8 +501,22 @@ impl Sound {
 
         let quiet = frames(QUIET_S, rate);
         let mut io = vec![[0.0; 2]; quiet + frames(RESPONSE_S, rate)];
-        if let Some(frame) = io.get_mut(quiet) {
-            *frame = [0.5; 2];
+        // Rate-consistent 1.0 ms Hann-windowed bandlimited pulse inside 40..8_000 Hz
+        // so nonlinear drive cores receive identical peak amplitude and continuous-time
+        // energy across 44.1..=192 kHz instead of a 1/rate Kronecker delta.
+        const PULSE_S: f64 = 0.001;
+        for i in 0..frames(PULSE_S, rate) {
+            let dt = i as f64 / f64::from(rate);
+            let win = 0.5 * (1.0 - (std::f64::consts::TAU * dt / PULSE_S).cos());
+            let s = (0.55
+                * win
+                * (0.45 * (std::f64::consts::TAU * 320.0 * dt).sin()
+                    + 0.35 * (std::f64::consts::TAU * 1_250.0 * dt).sin()
+                    + 0.20 * (std::f64::consts::TAU * 3_600.0 * dt).sin()))
+                as f32;
+            if let Some(frame) = io.get_mut(quiet + i) {
+                *frame = [s, -0.85 * s];
+            }
         }
         render(&mut make(rate), &mut io);
         let (mut moment, mut energy) = (0.0, 0.0);
@@ -589,4 +586,72 @@ fn mean_square(x: &[[f32; 2]]) -> f64 {
 
 fn db(mean_square: f64) -> f64 {
     10.0 * mean_square.max(1e-24).log10()
+}
+
+#[test]
+fn cabinet_192khz_and_clocked_allpass_satisfy_multi_rate_and_block_contracts() {
+    let cab192 = Cabinet::new(
+        CabinetSettings {
+            model: 2,
+            size: 0.5,
+            air: 0.7,
+            bass_db: 1.5,
+            treble_db: -1.0,
+        },
+        192_000,
+    );
+    let (ir_l, ir_r) = cab192.impulse_response();
+    assert_eq!(ir_l.len(), 1024);
+    let late_diff: f32 = ir_l[680..850]
+        .iter()
+        .zip(&ir_r[680..850])
+        .map(|(l, r)| (l - r).abs())
+        .sum();
+    assert!(
+        late_diff > 1e-3,
+        "192 kHz Cabinet late diffraction missing: {late_diff}"
+    );
+
+    // Clocked Allpass holds its 48 kHz corner across 44.1..=192 kHz and is block-size invariant at steady state.
+    struct ClockedCore(Clocked, u32);
+    impl DspCore for ClockedCore {
+        fn process(&mut self, io: &mut [[f32; 2]]) {
+            self.0.process(io);
+        }
+        fn reset(&mut self) {
+            self.0 = Clocked::new(ClockedShape::Allpass, [0.55, 0.65], self.1);
+        }
+    }
+    assert_same_sound_at_every_rate("Clocked(Allpass)", |rate| {
+        ClockedCore(
+            Clocked::new(ClockedShape::Allpass, [0.55, 0.65], rate),
+            rate,
+        )
+    });
+    for rate in RATES {
+        let src: Vec<[f32; 2]> = (0..257)
+            .map(|i| {
+                let t = i as f32 * 0.11;
+                [0.45 * t.sin(), -0.35 * (t * 1.23).cos()]
+            })
+            .collect();
+        let mut whole = src.clone();
+        Clocked::new(ClockedShape::Allpass, [0.55, 0.65], rate).process(&mut whole);
+        for bsz in [1usize, 7, 16, 64] {
+            let mut split = src.clone();
+            let mut c = Clocked::new(ClockedShape::Allpass, [0.55, 0.65], rate);
+            for chunk in split.chunks_mut(bsz) {
+                c.process(chunk);
+            }
+            let diff = whole
+                .iter()
+                .zip(&split)
+                .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff < 1e-6,
+                "Clocked steady-state rate={rate} bsz={bsz} diff={diff:e}"
+            );
+        }
+    }
 }

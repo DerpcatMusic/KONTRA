@@ -6,18 +6,14 @@
 //! core under emulation; the format translators carry the knob laws and
 //! the curve. It is its own class because the native core
 //! feeds the shaped band back into the input split, which `Shaper` cannot.
-
 use std::borrow::Cow;
 use std::f32::consts::TAU;
-
 /// Four lanes: one per stage of the split, or one per upsampled phase.
 type Lanes = [f32; 4];
-
 /// Cubic interpolation rows for phases 1..=3 (phase 0 is exact `a[1]`).
 const UP1: Lanes = [-0.070_312_5, 0.867_187_5, 0.226_562_5, -0.023_437_5];
 const UP2: Lanes = [-0.0625, 0.5625, 0.5625, -0.0625];
 const UP3: Lanes = [-0.023_437_5, 0.226_562_5, 0.867_187_5, -0.070_312_5];
-
 /// The decimating FIR, by delay (now, 1, 2, 3) and phase, in 512ths.
 /// Lane 3 is zero in c0, c2, c3 and `0.25` in c1.
 const C0: [f32; 3] = [-3.0 / 512.0, -8.0 / 512.0, -9.0 / 512.0];
@@ -25,14 +21,11 @@ const C1: [f32; 3] = [29.0 / 512.0, 72.0 / 512.0, 111.0 / 512.0];
 const C1_L3: f32 = 128.0 / 512.0;
 const C2: [f32; 3] = [111.0 / 512.0, 72.0 / 512.0, 29.0 / 512.0];
 const C3: [f32; 3] = [-9.0 / 512.0, -8.0 / 512.0, -3.0 / 512.0];
-
 /// Frames per gain step: gains move in 32-frame blocks.
 const BLOCK: u32 = 32;
-
 /// How long the gains take to rise after `new` or `reset`: long enough not
 /// to click.
 const RAMP_SECONDS: f32 = 0.01;
-
 /// The pedal's settings in physical terms.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Voicing {
@@ -51,7 +44,109 @@ pub struct Voicing {
     /// The clipping curve at 256 points over inputs -128..=127.
     pub curve: Cow<'static, [f32]>,
 }
-
+/// Fixed 3-pair (~78 dB, 20 kHz @ 48 kHz) HIIR allpass coefficients `[c0, c0, c1, c1]`.
+const HI_COEFS: [Lanes; 3] = [
+    [0.077_115_08, 0.077_115_08, 0.265_968_53, 0.265_968_53],
+    [0.482_070_62, 0.482_070_62, 0.685_194_5, 0.685_194_5],
+    [0.845_251_2, 0.845_251_2, 0.962_094_55, 0.962_094_55],
+];
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HiBand {
+    up: [Lanes; 3],
+    down: [Lanes; 3],
+    held_in: [f32; 2],
+    held_out: [f32; 2],
+    phase: bool,
+}
+impl HiBand {
+    const fn new() -> Self {
+        Self {
+            up: [[0.0; 4]; 3],
+            down: [[0.0; 4]; 3],
+            held_in: [0.0; 2],
+            held_out: [0.0; 2],
+            phase: false,
+        }
+    }
+    #[inline(always)]
+    fn step(mem: &mut [Lanes; 3], mut v: Lanes) -> Lanes {
+        for (c, s) in HI_COEFS.iter().zip(mem.iter_mut()) {
+            let y = [
+                c[0] * v[0] + s[0],
+                c[1] * v[1] + s[1],
+                c[2] * v[2] + s[2],
+                c[3] * v[3] + s[3],
+            ];
+            *s = [
+                kontra_dsp_core::flush_f32(v[0] - c[0] * y[0]),
+                kontra_dsp_core::flush_f32(v[1] - c[1] * y[1]),
+                kontra_dsp_core::flush_f32(v[2] - c[2] * y[2]),
+                kontra_dsp_core::flush_f32(v[3] - c[3] * y[3]),
+            ];
+            v = y;
+        }
+        v
+    }
+    fn process_down2(&mut self, io: &mut [[f32; 2]], mut core: impl FnMut(&mut [[f32; 2]])) {
+        let mut low = [[0.0f32; 2]; 32];
+        for chunk in io.chunks_mut(64) {
+            let (first_odd, mut count) = (usize::from(!self.phase), 0usize);
+            for frame in chunk.iter_mut() {
+                let x = *frame;
+                if !self.phase {
+                    (self.held_in, *frame, self.phase) = (x, self.held_out, true);
+                } else {
+                    let [a0, a1, b0, b1] = Self::step(
+                        &mut self.down,
+                        [x[0], x[1], self.held_in[0], self.held_in[1]],
+                    );
+                    if let Some(dst) = low.get_mut(count) {
+                        *dst = [0.5 * (a0 + b0), 0.5 * (a1 + b1)];
+                        count += 1;
+                    }
+                    self.phase = false;
+                }
+            }
+            if let Some(low_slice) = low.get_mut(..count)
+                && !low_slice.is_empty()
+            {
+                core(low_slice);
+                let n = chunk.len();
+                for (k, &[yl, yr]) in low_slice.iter().enumerate() {
+                    let [u0, u1, u2, u3] = Self::step(&mut self.up, [yl, yr, yl, yr]);
+                    let oi = first_odd + 2 * k;
+                    if let Some(dst) = chunk.get_mut(oi) {
+                        *dst = [u0, u1];
+                    }
+                    if let Some(dst) = chunk.get_mut(oi + 1)
+                        && oi + 1 < n
+                    {
+                        *dst = [u2, u3];
+                    } else {
+                        self.held_out = [u2, u3];
+                    }
+                }
+            }
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HiRate {
+    TwoX(HiBand),
+    FourX(HiBand, HiBand),
+}
+const fn rate_plan(rate: u32) -> (u32, Option<HiRate>) {
+    let r = if rate > 0 { rate } else { 1 };
+    if r > 96_000 {
+        let low = if r / 4 > 0 { r / 4 } else { 1 };
+        (low, Some(HiRate::FourX(HiBand::new(), HiBand::new())))
+    } else if r > 48_000 {
+        let low = if r / 2 > 0 { r / 2 } else { 1 };
+        (low, Some(HiRate::TwoX(HiBand::new())))
+    } else {
+        (r, None)
+    }
+}
 /// A stereo overdrive and its state.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Overdrive {
@@ -61,25 +156,21 @@ pub struct Overdrive {
     curve: Cow<'static, [f32]>,
     gain: Lanes,
     step: Lanes,
-    /// Gain blocks left on the ramp, frames left in this block, and the
-    /// ramp's length in blocks.
     blocks: u32,
     frames: u32,
     ramp: u32,
-    /// Per channel: input, split, dry delay, curve input history, smoothers,
-    /// three FIR delays.
     ch: [[Lanes; 8]; 2],
+    hi: Option<HiRate>,
 }
-
 fn coefficient(hz: f32, rate: u32) -> f32 {
     (TAU * hz / rate.max(1) as f32).clamp(0.0, 1.0)
 }
-
 impl Overdrive {
     /// At `v`, its gains rising from zero over about 10 ms.
     #[must_use]
     pub fn new(v: Voicing, rate: u32) -> Self {
-        let ramp = ((rate as f32 * RAMP_SECONDS / BLOCK as f32 + 0.5) as u32).max(1);
+        let (core_rate, hi) = rate_plan(rate);
+        let ramp = ((core_rate as f32 * RAMP_SECONDS / BLOCK as f32 + 0.5) as u32).max(1);
         let mut o = Self {
             split: [0.0; 4],
             smooth: [0.0; 4],
@@ -91,16 +182,30 @@ impl Overdrive {
             frames: 0,
             ramp,
             ch: [[[0.0; 4]; 8]; 2],
+            hi,
         };
         o.set(v, rate);
         o
     }
-
     /// Moves to `v`; the gains glide there over the same ramp, the state
     /// carries on.
     pub fn set(&mut self, v: Voicing, rate: u32) {
-        let [b, h1, h2] = v.split_hz.map(|hz| coefficient(hz, rate));
-        let [e, bright, tone] = v.smooth_hz.map(|hz| coefficient(hz, rate));
+        let core_rate = if rate > 96_000 {
+            if !matches!(self.hi.as_ref(), Some(HiRate::FourX(_, _))) {
+                self.hi = rate_plan(rate).1;
+            }
+            (rate / 4).max(1)
+        } else if rate > 48_000 {
+            if !matches!(self.hi.as_ref(), Some(HiRate::TwoX(_))) {
+                self.hi = rate_plan(rate).1;
+            }
+            (rate / 2).max(1)
+        } else {
+            self.hi = None;
+            rate.max(1)
+        };
+        let [b, h1, h2] = v.split_hz.map(|hz| coefficient(hz, core_rate));
+        let [e, bright, tone] = v.smooth_hz.map(|hz| coefficient(hz, core_rate));
         (self.split, self.smooth, self.curve) = ([b, h1, h2, 0.0], [e, bright, tone, 0.0], v.curve);
         let target = [v.drive, v.mix, v.level, 0.0].map(|g| if g.is_finite() { g } else { 0.0 });
         if target != self.target {
@@ -112,7 +217,6 @@ impl Overdrive {
             (self.blocks, self.frames) = (self.ramp, 0);
         }
     }
-
     fn flush_ch(&mut self) {
         // The state feeds back and there is no FTZ on the audio thread:
         // a decaying tail must not go subnormal.
@@ -122,9 +226,21 @@ impl Overdrive {
             }
         }
     }
-
     /// Drives `io` (frames of `[left, right]`) in place.
-    pub fn process(&mut self, mut io: &mut [[f32; 2]]) {
+    pub fn process(&mut self, io: &mut [[f32; 2]]) {
+        if let Some(mut hi) = self.hi.take() {
+            match &mut hi {
+                HiRate::TwoX(hb) => hb.process_down2(io, |low| self.process_core(low)),
+                HiRate::FourX(outer, inner) => outer.process_down2(io, |mid| {
+                    inner.process_down2(mid, |low| self.process_core(low));
+                }),
+            }
+            self.hi = Some(hi);
+            return;
+        }
+        self.process_core(io);
+    }
+    fn process_core(&mut self, mut io: &mut [[f32; 2]]) {
         let (split, smooth) = (self.split, self.smooth);
         while !io.is_empty() {
             if self.frames == 0 {
@@ -140,7 +256,6 @@ impl Overdrive {
             let (chunk, rest) = io.split_at_mut(n);
             io = rest;
             self.frames -= n as u32;
-
             let settled = self.blocks == 0 && self.step == [0.0; 4];
             let curve = self.curve.as_ref();
             let mut gain = self.gain;
@@ -197,15 +312,13 @@ impl Overdrive {
             }
         }
     }
-
     /// Returns `true` when the initial gain ramp has settled and the clipping
     /// curve is a standard 256-point table eligible for SoA batch processing.
     #[must_use]
     #[inline]
     pub fn is_batch_ready(&self) -> bool {
-        self.blocks == 0 && self.step == [0.0; 4] && self.curve.len() == 256
+        self.hi.is_none() && self.blocks == 0 && self.step == [0.0; 4] && self.curve.len() == 256
     }
-
     /// Returns the curve's raw data address when it is a 256-point table, for
     /// O(1) homogeneous batch grouping across voices.
     #[must_use]
@@ -217,7 +330,6 @@ impl Overdrive {
             0
         }
     }
-
     /// Drives 4 stereo voices in lockstep using 8-lane AVX2+FMA SoA batching
     /// when all 4 voices are settled and share the same 256-point curve.
     #[inline]
@@ -274,7 +386,6 @@ impl Overdrive {
             u.flush_ch();
         }
     }
-
     /// Drives 8 stereo voices in lockstep using 16-lane AVX-512 SoA batching
     /// when available (else 2x 4-voice AVX2).
     #[inline]
@@ -338,16 +449,23 @@ impl Overdrive {
             u.flush_ch();
         }
     }
-
     /// Silence, the gains ramping in again.
     pub fn reset(&mut self) {
         self.ch = [[[0.0; 4]; 8]; 2];
+        if let Some(hi) = self.hi.as_mut() {
+            match hi {
+                HiRate::TwoX(hb) => *hb = HiBand::new(),
+                HiRate::FourX(outer, inner) => {
+                    *outer = HiBand::new();
+                    *inner = HiBand::new();
+                }
+            }
+        }
         (self.gain, self.blocks, self.frames) = ([0.0; 4], self.ramp, 0);
         let frames = (self.ramp * BLOCK) as f32;
         self.step = self.target.map(|t| t / frames);
     }
 }
-
 #[inline(always)]
 fn lookup_curve(curve: &[f32], m: f32) -> f32 {
     let m = if m.is_nan() {
@@ -360,7 +478,6 @@ fn lookup_curve(curve: &[f32], m: f32) -> f32 {
     let b = curve.get(i + 1).copied().unwrap_or(a);
     a.algebraic_add((b.algebraic_sub(a)).algebraic_mul(m - i as f32))
 }
-
 #[inline(always)]
 fn cubic_phase([a0, a1, a2, a3]: Lanes, u: Lanes) -> f32 {
     a1.algebraic_mul(u[1])
@@ -368,7 +485,6 @@ fn cubic_phase([a0, a1, a2, a3]: Lanes, u: Lanes) -> f32 {
         .algebraic_add(a0.algebraic_mul(u[0]).algebraic_add(a2.algebraic_mul(u[2])))
         .algebraic_add(128.0)
 }
-
 #[inline(always)]
 fn sample_core(
     l: &mut [Lanes; 8],
@@ -395,7 +511,6 @@ fn sample_core(
     let qn1 = q[0];
     *q = [q[2], qn1, q[3], v1];
     a[0] = v0;
-
     let av = *a;
     let [a0, a1, a2, _] = av;
     let y = [
@@ -404,7 +519,6 @@ fn sample_core(
         look(cubic_phase(av, UP2)),
         look(cubic_phase(av, UP3)),
     ];
-
     let acc0 = y[0]
         .algebraic_mul(C0[0])
         .algebraic_add(h0[0].algebraic_mul(C1[0]))
@@ -422,7 +536,6 @@ fn sample_core(
         .algebraic_add(h2[2].algebraic_mul(C3[2]));
     let acc3 = h0[3].algebraic_mul(C1_L3);
     (*h2, *h1, *h0) = (*h1, *h0, y);
-
     let f = acc1
         .algebraic_add(acc3)
         .algebraic_add(acc0.algebraic_add(acc2));
@@ -436,7 +549,6 @@ fn sample_core(
     *p = [d1, d1, fed, fed];
     e2
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

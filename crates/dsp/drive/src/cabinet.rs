@@ -5,21 +5,18 @@
 //! allocations on parameter updates or audio processing), convolved with the
 //! SIMD 256-tap FIR kernel (`fir_head_256_block`) and paired with rate-invariant
 //! low-frequency enclosure shelving and stereo early-reflection room air.
-
-use std::f32::consts::{PI, TAU};
-
 use kontra_dsp_core::{
     Biquad, DelayLine, Side, finite_clamp, flush_f32 as flush32, high_pass, math::db_to_gain_f32,
     peak, shelf, simd::reverb::fir_head_256_block,
 };
-
+use std::f32::consts::{PI, TAU};
 /// Number of FIR taps in each speaker cabinet impulse response kernel.
 pub const CABINET_FIR_TAPS: usize = 256;
-
+const MAX_FIR_TAPS: usize = 1024;
+const MAX_FIR_BLOCKS: usize = MAX_FIR_TAPS / CABINET_FIR_TAPS;
 const CEPSTRUM_N: usize = 1024;
 const FIR_CHUNK: usize = 64;
 const MAX_AIR_MS: f32 = 35.0;
-
 /// Physical settings for [`Cabinet`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CabinetSettings {
@@ -34,7 +31,6 @@ pub struct CabinetSettings {
     /// High-shelf tone control in dB (`-18.0..=18.0`).
     pub treble_db: f32,
 }
-
 /// Speaker enclosure acoustic profiles:
 /// `[hp_hz, body_hz, body_db, body_q, cone_hz, cone_db, cone_q, lp_hz, trim_db,
 ///   breakup_hz, breakup_db, breakup_q]`.
@@ -76,7 +72,6 @@ const PROFILES: [[f32; 12]; 12] = [
         38.0, 90.0, 5.5, 1.3, 1250.0, 2.8, 1.5, 4100.0, -3.0, 640.0, -2.3, 3.2,
     ],
 ];
-
 /// Near-field cabinet baffle diffraction / floor-bounce reflections folded
 /// directly into the 256-tap stereo FIR kernel: `(delay_ms, [left_gain, right_gain])`.
 const BOX_DIFFRACTION: [(f32, [f32; 2]); 4] = [
@@ -85,7 +80,6 @@ const BOX_DIFFRACTION: [(f32, [f32; 2]); 4] = [
     (2.40, [0.06, -0.07]),
     (3.75, [-0.05, 0.05]),
 ];
-
 /// Room early-reflection stereo tap times (ms) and gains `[left_gain, right_gain]`.
 const AIR_TAPS: [(f32, [f32; 2]); 6] = [
     (4.3, [0.32, 0.14]),
@@ -95,7 +89,6 @@ const AIR_TAPS: [(f32, [f32; 2]); 6] = [
     (24.3, [-0.16, -0.12]),
     (31.1, [0.11, -0.14]),
 ];
-
 /// In-place radix-2 Cooley-Tukey complex FFT on fixed-size stack arrays (`N = 1024`).
 fn fft_1024(re: &mut [f32; CEPSTRUM_N], im: &mut [f32; CEPSTRUM_N], inverse: bool) {
     let mut j = 0usize;
@@ -150,7 +143,6 @@ fn fft_1024(re: &mut [f32; CEPSTRUM_N], im: &mut [f32; CEPSTRUM_N], inverse: boo
         }
     }
 }
-
 /// Squared magnitude response of a biquad `(b0, b1, b2, a1, a2)` at normalized
 /// angular frequency `w` (`0..=PI`).
 #[inline]
@@ -164,7 +156,6 @@ fn eval_biquad_mag_sq(b: [f32; 3], a: [f32; 2], cos_w: f32, cos_2w: f32) -> f32 
         1.0 + a[0] * a[0] + a[1] * a[1] + 2.0 * (a[0] + a[0] * a[1]) * cos_w + 2.0 * a[1] * cos_2w;
     (num / den.max(1e-12)).max(1e-12)
 }
-
 #[inline]
 fn coeff_lp(hz: f32, q: f32, rate: f32) -> ([f32; 3], [f32; 2]) {
     let w0 = TAU * (hz.clamp(20.0, rate * 0.45) / rate);
@@ -176,7 +167,6 @@ fn coeff_lp(hz: f32, q: f32, rate: f32) -> ([f32; 3], [f32; 2]) {
         [-2.0 * c / a0, (1.0 - alpha) / a0],
     )
 }
-
 #[inline]
 fn coeff_peak(hz: f32, q: f32, db: f32, rate: f32) -> ([f32; 3], [f32; 2]) {
     let a = db_to_gain_f32(db * 0.5);
@@ -193,7 +183,6 @@ fn coeff_peak(hz: f32, q: f32, db: f32, rate: f32) -> ([f32; 3], [f32; 2]) {
         [-2.0 * c / a0, (1.0 - alpha / a) / a0],
     )
 }
-
 #[inline]
 fn coeff_high_shelf(hz: f32, db: f32, slope: f32, rate: f32) -> ([f32; 3], [f32; 2]) {
     let a = db_to_gain_f32(db * 0.5);
@@ -214,7 +203,6 @@ fn coeff_high_shelf(hz: f32, db: f32, slope: f32, rate: f32) -> ([f32; 3], [f32;
         ],
     )
 }
-
 /// 256-tap FIR speaker cabinet simulator with room early reflections.
 #[derive(Clone, Debug)]
 pub struct Cabinet {
@@ -224,28 +212,25 @@ pub struct Cabinet {
     off_axis: f32,
     /// Rate-invariant low-frequency enclosure filters: `[hp, body_resonance, bass_shelf]`.
     low_filters: [Biquad; 3],
-    /// Causal 256-tap minimum-phase stereo speaker FIR impulse responses (for inspection).
-    ir_l: [f32; CABINET_FIR_TAPS],
-    ir_r: [f32; CABINET_FIR_TAPS],
-    /// Time-reversed 256-tap kernels for direct SIMD dot-product (`fir_head_256_block`).
-    ir_l_rev: [f32; CABINET_FIR_TAPS],
-    ir_r_rev: [f32; CABINET_FIR_TAPS],
-    /// Previous time-reversed kernels held during live FIR swap crossfade.
-    prev_ir_l_rev: [f32; CABINET_FIR_TAPS],
-    prev_ir_r_rev: [f32; CABINET_FIR_TAPS],
-    /// Remaining samples in the linear FIR crossfade (`0` when steady-state).
+    fir_len: usize,
+    fir_blocks: usize,
+    ir_l: [f32; MAX_FIR_TAPS],
+    ir_r: [f32; MAX_FIR_TAPS],
+    ir_l_rev: [[f32; CABINET_FIR_TAPS]; MAX_FIR_BLOCKS],
+    ir_r_rev: [[f32; CABINET_FIR_TAPS]; MAX_FIR_BLOCKS],
+    prev_ir_l_rev: [[f32; CABINET_FIR_TAPS]; MAX_FIR_BLOCKS],
+    prev_ir_r_rev: [[f32; CABINET_FIR_TAPS]; MAX_FIR_BLOCKS],
     xfade_left: u32,
     xfade_total: u32,
-    /// Contiguous FIR delay-line histories (`255 + FIR_CHUNK` per channel).
-    hist_l: [f32; CABINET_FIR_TAPS + FIR_CHUNK],
-    hist_r: [f32; CABINET_FIR_TAPS + FIR_CHUNK],
+    hist_l: [f32; MAX_FIR_TAPS + FIR_CHUNK],
+    hist_r: [f32; MAX_FIR_TAPS + FIR_CHUNK],
     ring: DelayLine,
     tap_offsets: [usize; 6],
     air_lp: [f32; 2],
     air_cur: f32,
+    air_damp: f32,
     smooth: f32,
 }
-
 impl Cabinet {
     #[must_use]
     pub fn new(s: CabinetSettings, rate: u32) -> Self {
@@ -253,6 +238,14 @@ impl Cabinet {
         let frames = ((MAX_AIR_MS * 0.001 * rate as f32) as usize).max(64) + 8;
         let tap_offsets =
             AIR_TAPS.map(|(ms, _)| ((ms * 0.001 * rate as f32) as usize).clamp(1, frames - 1));
+        let fir_len = ((CABINET_FIR_TAPS * rate as usize).div_ceil(48_000))
+            .clamp(CABINET_FIR_TAPS, MAX_FIR_TAPS);
+        let fir_blocks = fir_len.div_ceil(CABINET_FIR_TAPS);
+        let air_damp = if rate == 48_000 {
+            0.35
+        } else {
+            1.0 - (1.0 - 0.35f32).powf(48_000.0 / rate as f32)
+        };
         let xfade_total = ((rate as f32 * 0.0015).round() as u32).clamp(32, 128);
         let mut cab = Self {
             s,
@@ -260,20 +253,23 @@ impl Cabinet {
             mic_distance: 0.0,
             off_axis: 0.0,
             low_filters: std::array::from_fn(|_| high_pass(75.0, 0.707, rate)),
-            ir_l: [0.0; CABINET_FIR_TAPS],
-            ir_r: [0.0; CABINET_FIR_TAPS],
-            ir_l_rev: [0.0; CABINET_FIR_TAPS],
-            ir_r_rev: [0.0; CABINET_FIR_TAPS],
-            prev_ir_l_rev: [0.0; CABINET_FIR_TAPS],
-            prev_ir_r_rev: [0.0; CABINET_FIR_TAPS],
+            fir_len,
+            fir_blocks,
+            ir_l: [0.0; MAX_FIR_TAPS],
+            ir_r: [0.0; MAX_FIR_TAPS],
+            ir_l_rev: [[0.0; CABINET_FIR_TAPS]; MAX_FIR_BLOCKS],
+            ir_r_rev: [[0.0; CABINET_FIR_TAPS]; MAX_FIR_BLOCKS],
+            prev_ir_l_rev: [[0.0; CABINET_FIR_TAPS]; MAX_FIR_BLOCKS],
+            prev_ir_r_rev: [[0.0; CABINET_FIR_TAPS]; MAX_FIR_BLOCKS],
             xfade_left: 0,
             xfade_total,
-            hist_l: [0.0; CABINET_FIR_TAPS + FIR_CHUNK],
-            hist_r: [0.0; CABINET_FIR_TAPS + FIR_CHUNK],
+            hist_l: [0.0; MAX_FIR_TAPS + FIR_CHUNK],
+            hist_r: [0.0; MAX_FIR_TAPS + FIR_CHUNK],
             ring: DelayLine::new(frames),
             tap_offsets,
             air_lp: [0.0; 2],
             air_cur: finite_clamp(s.air, 0.0, 1.0, 0.25),
+            air_damp,
             smooth: 1.0 - (-1.0 / (0.010 * rate as f32)).exp(),
         };
         cab.retune_low(s);
@@ -282,7 +278,6 @@ impl Cabinet {
         cab.prev_ir_r_rev = cab.ir_r_rev;
         cab
     }
-
     pub fn set(&mut self, s: CabinetSettings) {
         let prev = self.s;
         if prev == s {
@@ -300,7 +295,6 @@ impl Cabinet {
             self.retune_fir(s, true);
         }
     }
-
     /// Sets virtual microphone distance (`0.0` = close-miked on grill, `1.0` = far room mic).
     ///
     /// Extension API for hosts/UIs exposing virtual mic placement beyond the
@@ -313,7 +307,6 @@ impl Cabinet {
             self.retune_fir(self.s, true);
         }
     }
-
     /// Sets virtual microphone off-axis angle (`0.0` = on-axis cap, `1.0` = off-axis cone edge).
     ///
     /// Extension API for hosts/UIs exposing virtual mic angle beyond the
@@ -325,13 +318,14 @@ impl Cabinet {
             self.retune_fir(self.s, true);
         }
     }
-
-    /// Returns the active 256-tap stereo FIR speaker cabinet impulse responses `(left, right)`.
+    /// Returns the active rate-scaled stereo FIR speaker cabinet impulse responses `(left, right)`.
     #[must_use]
-    pub fn impulse_response(&self) -> (&[f32; CABINET_FIR_TAPS], &[f32; CABINET_FIR_TAPS]) {
-        (&self.ir_l, &self.ir_r)
+    pub fn impulse_response(&self) -> (&[f32], &[f32]) {
+        (
+            self.ir_l.get(..self.fir_len).unwrap_or(&self.ir_l),
+            self.ir_r.get(..self.fir_len).unwrap_or(&self.ir_r),
+        )
     }
-
     pub fn reset(&mut self) {
         for f in &mut self.low_filters {
             f.reset();
@@ -345,168 +339,119 @@ impl Cabinet {
         self.prev_ir_l_rev = self.ir_l_rev;
         self.prev_ir_r_rev = self.ir_r_rev;
     }
-
     fn retune_low(&mut self, s: CabinetSettings) {
         let idx = usize::from(s.model) % PROFILES.len();
         let [hp_hz, body_hz, body_db, body_q, ..] =
             PROFILES.get(idx).copied().unwrap_or(PROFILES[0]);
-        let size = finite_clamp(s.size, 0.0, 1.0, 0.5);
-        let scale = (0.85 * (0.5 - size)).exp2();
-        let r = self.rate;
-        // Proximity effect decreases gently as mic distance increases.
-        let prox_db = -3.0 * self.mic_distance;
-        let bass_db = finite_clamp(s.bass_db, -18.0, 18.0, 0.0);
+        let scale = (0.85 * (0.5 - finite_clamp(s.size, 0.0, 1.0, 0.5))).exp2();
+        let (r, prox_db) = (self.rate, -3.0 * self.mic_distance);
+        let bass = (finite_clamp(s.bass_db, -18.0, 18.0, 0.0) + prox_db).clamp(-18.0, 18.0);
         let next_low = [
             high_pass(hp_hz * scale, 0.707, r),
             peak(body_hz * scale, body_q, body_db + prox_db * 0.5, r),
-            shelf(
-                320.0,
-                (bass_db + prox_db).clamp(-18.0, 18.0),
-                0.65,
-                Side::Low,
-                r,
-            ),
+            shelf(320.0, bass, 0.65, Side::Low, r),
         ];
         for (dst, src) in self.low_filters.iter_mut().zip(&next_low) {
             dst.retune(src);
         }
     }
-
     fn retune_fir(&mut self, s: CabinetSettings, crossfade: bool) {
         let idx = usize::from(s.model) % PROFILES.len();
-        let [
-            _,
-            _,
-            _,
-            _,
-            cone_hz,
-            cone_db,
-            cone_q,
-            lp_hz,
-            trim_db,
-            breakup_hz,
-            breakup_db,
-            breakup_q,
-        ] = PROFILES.get(idx).copied().unwrap_or(PROFILES[0]);
-
-        let size = finite_clamp(s.size, 0.0, 1.0, 0.5);
-        let scale = (0.85 * (0.5 - size)).exp2();
+        let [_, _, _, _, c_hz, c_db, c_q, lp_hz, trim_db, b_hz, b_db, b_q] =
+            PROFILES.get(idx).copied().unwrap_or(PROFILES[0]);
+        let scale = (0.85 * (0.5 - finite_clamp(s.size, 0.0, 1.0, 0.5))).exp2();
         let rf = self.rate as f32;
-
         if crossfade {
-            self.prev_ir_l_rev = self.ir_l_rev;
-            self.prev_ir_r_rev = self.ir_r_rev;
-            self.xfade_left = self.xfade_total;
+            (self.prev_ir_l_rev, self.prev_ir_r_rev, self.xfade_left) =
+                (self.ir_l_rev, self.ir_r_rev, self.xfade_total);
         }
-
-        // Off-axis and mic-distance tilt high-frequency rolloff cleanly.
         let axis_lp_scale = (1.0 - 0.42 * self.off_axis) * (1.0 - 0.18 * self.mic_distance);
         let eff_lp = (lp_hz * scale * axis_lp_scale).max(800.0);
-
-        // Spectral target sections baked into the 256-tap minimum-phase FIR kernel.
         let treble_db = finite_clamp(s.treble_db, -18.0, 18.0, 0.0);
         let sections = [
-            coeff_peak(cone_hz * scale, cone_q, cone_db, rf),
-            coeff_peak(breakup_hz * scale, breakup_q, breakup_db, rf),
+            coeff_peak(c_hz * scale, c_q, c_db, rf),
+            coeff_peak(b_hz * scale, b_q, b_db, rf),
             coeff_lp(eff_lp, 0.85, rf),
             coeff_lp(eff_lp * 1.18, 0.707, rf),
             coeff_high_shelf(5200.0, if idx == 9 { 11.2 } else { 0.0 }, 0.7, rf),
             coeff_high_shelf(1450.0, treble_db, 0.65, rf),
         ];
-        let trim_sq = {
-            let g = db_to_gain_f32(trim_db);
-            g * g
-        };
-
-        let mut re = [0.0f32; CEPSTRUM_N];
-        let mut im = [0.0f32; CEPSTRUM_N];
-        let half = CEPSTRUM_N / 2;
+        let trim_sq = db_to_gain_f32(trim_db).powi(2);
+        let (mut re, mut im, half) = ([0.0f32; CEPSTRUM_N], [0.0f32; CEPSTRUM_N], CEPSTRUM_N / 2);
         for k in 0..=half {
-            let w = TAU * k as f32 / CEPSTRUM_N as f32;
-            let cos_w = w.cos();
+            let cos_w = (TAU * k as f32 / CEPSTRUM_N as f32).cos();
             let cos_2w = 2.0 * cos_w * cos_w - 1.0;
-            let mut m2 = trim_sq;
-            for &(b, a) in &sections {
-                m2 *= eval_biquad_mag_sq(b, a, cos_w, cos_2w);
-            }
+            let m2 = sections.iter().fold(trim_sq, |acc, &(b, a)| {
+                acc * eval_biquad_mag_sq(b, a, cos_w, cos_2w)
+            });
             let lm = 0.5 * m2.max(1e-12).ln();
             if let Some(slot) = re.get_mut(k) {
                 *slot = lm;
             }
-            if k > 0
-                && k < half
+            if (1..half).contains(&k)
                 && let Some(mirror) = re.get_mut(CEPSTRUM_N - k)
             {
                 *mirror = lm;
             }
         }
-
-        // Real-cepstrum minimum-phase conversion (zero heap allocations).
         fft_1024(&mut re, &mut im, true);
         im.fill(0.0);
-        for v in re.iter_mut().take(half).skip(1) {
-            *v *= 2.0;
-        }
-        for v in re.iter_mut().skip(half + 1) {
-            *v = 0.0;
-        }
+        re.iter_mut().take(half).skip(1).for_each(|v| *v *= 2.0);
+        re.iter_mut().skip(half + 1).for_each(|v| *v = 0.0);
         fft_1024(&mut re, &mut im, false);
         for (r_bin, i_bin) in re.iter_mut().zip(im.iter_mut()) {
-            let mag = r_bin.clamp(-24.0, 24.0).exp();
-            let (s_ph, c_ph) = i_bin.sin_cos();
-            *r_bin = mag * c_ph;
-            *i_bin = mag * s_ph;
+            let (mag, (s_ph, c_ph)) = (r_bin.clamp(-24.0, 24.0).exp(), i_bin.sin_cos());
+            (*r_bin, *i_bin) = (mag * c_ph, mag * s_ph);
         }
         fft_1024(&mut re, &mut im, true);
-
-        // Extract 256-tap minimum-phase impulse with smooth tail window.
-        let mut base = [0.0f32; CABINET_FIR_TAPS];
-        if let Some(src) = re.get(..CABINET_FIR_TAPS) {
-            base.copy_from_slice(src);
+        let (cone_len, mut base) = (self.fir_len.min(512), [0.0f32; 512]);
+        let taper = (cone_len / 8).max(32);
+        if let (Some(dst), Some(src)) = (base.get_mut(..cone_len), re.get(..cone_len)) {
+            dst.copy_from_slice(src);
         }
-        const TAPER: usize = 32;
-        if let Some(tail) = base.get_mut(CABINET_FIR_TAPS - TAPER..) {
+        if let Some(tail) = base.get_mut(cone_len - taper..cone_len) {
             for (i, v) in tail.iter_mut().enumerate() {
-                let w = 0.5 * (1.0 + (PI * (i + 1) as f32 / (TAPER + 1) as f32).cos());
-                *v *= w;
+                *v *= 0.5 * (1.0 + (PI * (i + 1) as f32 / (taper + 1) as f32).cos());
             }
         }
-
-        self.ir_l = base;
-        self.ir_r = base;
-
-        // Fold subtle near-field baffle diffraction / floor reflections into stereo FIR
-        // proportional to room air and mic distance.
-        let air = finite_clamp(s.air, 0.0, 1.0, 0.25);
-        let box_mix = (0.35 * air + 0.65 * self.mic_distance).clamp(0.0, 1.0);
+        let cone = base.get(..cone_len).unwrap_or(&base);
+        for ir in [&mut self.ir_l, &mut self.ir_r] {
+            ir.fill(0.0);
+            if let Some(dst) = ir.get_mut(..cone_len) {
+                dst.copy_from_slice(cone);
+            }
+        }
+        let box_mix =
+            (0.35 * finite_clamp(s.air, 0.0, 1.0, 0.25) + 0.65 * self.mic_distance).clamp(0.0, 1.0);
         if box_mix > 1e-4 {
             for &(ms, [gl, gr]) in &BOX_DIFFRACTION {
-                let d = ((ms * 0.001 * rf).round() as usize).clamp(4, CABINET_FIR_TAPS - 2);
-                let g_l = gl * box_mix;
-                let g_r = gr * box_mix;
-                if let (Some(dst_l), Some(dst_r)) = (self.ir_l.get_mut(d..), self.ir_r.get_mut(d..))
-                {
-                    for ((dl, dr), &src) in dst_l.iter_mut().zip(dst_r.iter_mut()).zip(&base) {
-                        *dl += src * g_l;
-                        *dr += src * g_r;
+                let d = ((ms * 0.001 * rf).round() as usize).clamp(4, self.fir_len - 2);
+                if let (Some(dl_s), Some(dr_s)) = (
+                    self.ir_l.get_mut(d..self.fir_len),
+                    self.ir_r.get_mut(d..self.fir_len),
+                ) {
+                    for ((dl, dr), &src) in dl_s.iter_mut().zip(dr_s.iter_mut()).zip(cone) {
+                        *dl += src * (gl * box_mix);
+                        *dr += src * (gr * box_mix);
                     }
                 }
             }
         }
-
-        // Store time-reversed kernels for direct SIMD FIR dot product.
-        for ((rev_l, rev_r), (&src_l, &src_r)) in self
-            .ir_l_rev
-            .iter_mut()
-            .rev()
-            .zip(self.ir_r_rev.iter_mut().rev())
-            .zip(self.ir_l.iter().zip(&self.ir_r))
-        {
-            *rev_l = src_l;
-            *rev_r = src_r;
+        self.ir_l_rev = [[0.0; CABINET_FIR_TAPS]; MAX_FIR_BLOCKS];
+        self.ir_r_rev = [[0.0; CABINET_FIR_TAPS]; MAX_FIR_BLOCKS];
+        let pad_len = self.fir_blocks * CABINET_FIR_TAPS;
+        let (rev_l, rev_r) = (
+            self.ir_l_rev.as_flattened_mut(),
+            self.ir_r_rev.as_flattened_mut(),
+        );
+        for (j, (rl, rr)) in rev_l.iter_mut().zip(rev_r).take(pad_len).enumerate() {
+            let m = pad_len - 1 - j;
+            (*rl, *rr) = (
+                self.ir_l.get(m).copied().unwrap_or(0.0),
+                self.ir_r.get(m).copied().unwrap_or(0.0),
+            );
         }
     }
-
     /// Processes stereo audio in place with zero allocations.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         if io.is_empty() {
@@ -515,67 +460,70 @@ impl Cabinet {
         for f in &mut self.low_filters {
             f.process(io);
         }
-
-        let hist_pad = CABINET_FIR_TAPS - 1;
-        let air = finite_clamp(self.s.air, 0.0, 1.0, 0.25);
-        let air_tgt = (air + 0.35 * self.mic_distance).clamp(0.0, 1.0);
-        let (smooth, damp) = (self.smooth, 0.35f32);
-        let mut out_l = [0.0f32; FIR_CHUNK];
-        let mut out_r = [0.0f32; FIR_CHUNK];
-        let mut prev_l = [0.0f32; FIR_CHUNK];
-        let mut prev_r = [0.0f32; FIR_CHUNK];
-
+        let (blocks, hist_pad) = (self.fir_blocks, self.fir_blocks * CABINET_FIR_TAPS - 1);
+        let air_tgt =
+            (finite_clamp(self.s.air, 0.0, 1.0, 0.25) + 0.35 * self.mic_distance).clamp(0.0, 1.0);
+        let (smooth, damp) = (self.smooth, self.air_damp);
+        let (mut out_l, mut out_r) = ([0.0f32; FIR_CHUNK], [0.0f32; FIR_CHUNK]);
+        let (mut prev_l, mut prev_r) = ([0.0f32; FIR_CHUNK], [0.0f32; FIR_CHUNK]);
+        let eval_fir =
+            |hist: &[f32], rev: &[[f32; CABINET_FIR_TAPS]; MAX_FIR_BLOCKS], out: &mut [f32]| {
+                let (n, mut tmp) = (out.len(), [0.0f32; FIR_CHUNK]);
+                out.fill(0.0);
+                for (b, kernel) in rev.iter().take(blocks).enumerate() {
+                    let off = b * CABINET_FIR_TAPS;
+                    if let (Some(hin), Some(tout)) = (
+                        hist.get(off..off + CABINET_FIR_TAPS - 1 + n),
+                        tmp.get_mut(..n),
+                    ) {
+                        if b == 0 {
+                            fir_head_256_block(hin, kernel, out);
+                        } else {
+                            fir_head_256_block(hin, kernel, tout);
+                            out.iter_mut().zip(tout.iter()).for_each(|(d, &s)| *d += s);
+                        }
+                    }
+                }
+            };
         for chunk in io.chunks_mut(FIR_CHUNK) {
             let n = chunk.len();
-            if let (Some(dst_l), Some(dst_r)) = (
+            if let (Some(dl), Some(dr)) = (
                 self.hist_l.get_mut(hist_pad..hist_pad + n),
                 self.hist_r.get_mut(hist_pad..hist_pad + n),
             ) {
-                for ((hl, hr), frame) in dst_l.iter_mut().zip(dst_r.iter_mut()).zip(chunk.iter()) {
-                    *hl = frame[0];
-                    *hr = frame[1];
+                for ((hl, hr), &[l, r]) in dl.iter_mut().zip(dr.iter_mut()).zip(chunk.iter()) {
+                    (*hl, *hr) = (l, r);
                 }
             }
-            if let (Some(hl_in), Some(ol_out)) =
-                (self.hist_l.get(..hist_pad + n), out_l.get_mut(..n))
-            {
-                fir_head_256_block(hl_in, &self.ir_l_rev, ol_out);
-            }
-            if let (Some(hr_in), Some(or_out)) =
-                (self.hist_r.get(..hist_pad + n), out_r.get_mut(..n))
-            {
-                fir_head_256_block(hr_in, &self.ir_r_rev, or_out);
-            }
-            if self.xfade_left > 0 {
-                if let (Some(hl_in), Some(pl_out)) =
-                    (self.hist_l.get(..hist_pad + n), prev_l.get_mut(..n))
+            if let (Some(hl), Some(hr), Some(ol), Some(or)) = (
+                self.hist_l.get(..hist_pad + n),
+                self.hist_r.get(..hist_pad + n),
+                out_l.get_mut(..n),
+                out_r.get_mut(..n),
+            ) {
+                eval_fir(hl, &self.ir_l_rev, ol);
+                eval_fir(hr, &self.ir_r_rev, or);
+                if self.xfade_left > 0
+                    && let (Some(pl), Some(pr)) = (prev_l.get_mut(..n), prev_r.get_mut(..n))
                 {
-                    fir_head_256_block(hl_in, &self.prev_ir_l_rev, pl_out);
-                }
-                if let (Some(hr_in), Some(pr_out)) =
-                    (self.hist_r.get(..hist_pad + n), prev_r.get_mut(..n))
-                {
-                    fir_head_256_block(hr_in, &self.prev_ir_r_rev, pr_out);
-                }
-                let inv_total = 1.0 / self.xfade_total.max(1) as f32;
-                for (((ol, or), &pl), &pr) in out_l
-                    .iter_mut()
-                    .take(n)
-                    .zip(out_r.iter_mut().take(n))
-                    .zip(&prev_l)
-                    .zip(&prev_r)
-                {
-                    if self.xfade_left > 0 {
-                        let a = self.xfade_left as f32 * inv_total;
-                        *ol = *ol * (1.0 - a) + pl * a;
-                        *or = *or * (1.0 - a) + pr * a;
-                        self.xfade_left -= 1;
+                    eval_fir(hl, &self.prev_ir_l_rev, pl);
+                    eval_fir(hr, &self.prev_ir_r_rev, pr);
+                    let inv = 1.0 / self.xfade_total.max(1) as f32;
+                    for ((l, r), (&lp, &rp)) in ol
+                        .iter_mut()
+                        .zip(or.iter_mut())
+                        .zip(pl.iter().zip(pr.iter()))
+                    {
+                        if self.xfade_left > 0 {
+                            let a = self.xfade_left as f32 * inv;
+                            (*l, *r) = (*l * (1.0 - a) + lp * a, *r * (1.0 - a) + rp * a);
+                            self.xfade_left -= 1;
+                        }
                     }
                 }
             }
             self.hist_l.copy_within(n..n + hist_pad, 0);
             self.hist_r.copy_within(n..n + hist_pad, 0);
-
             for ((frame, &l), &r) in chunk.iter_mut().zip(&out_l).zip(&out_r) {
                 self.air_cur += (air_tgt - self.air_cur) * smooth;
                 self.ring.push(0.5 * (l + r));
@@ -603,7 +551,6 @@ impl Cabinet {
         self.air_lp = [flush32(self.air_lp[0]), flush32(self.air_lp[1])];
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,7 +692,7 @@ mod tests {
         });
         assert_eq!(
             ir_before.as_slice(),
-            cab.impulse_response().0.as_slice(),
+            cab.impulse_response().0,
             "bass_db-only update must not alter or resynthesize the 256-tap FIR"
         );
         assert_eq!(cab.xfade_left, 0);
@@ -780,5 +727,30 @@ mod tests {
             "Cabinet FIR model swap must crossfade smoothly without step click: jump={boundary_jump:.4}"
         );
         assert_eq!(cab.xfade_left, 0);
+    }
+
+    #[test]
+    fn cabinet_192khz_preserves_late_box_diffraction_taps_past_256() {
+        let cab = Cabinet::new(
+            CabinetSettings {
+                model: 2,
+                size: 0.5,
+                air: 0.8,
+                bass_db: 0.0,
+                treble_db: 0.0,
+            },
+            192_000,
+        );
+        let (ir_l, ir_r) = cab.impulse_response();
+        assert_eq!(ir_l.len(), 1024);
+        let late_stereo_diff: f32 = ir_l[680..850]
+            .iter()
+            .zip(&ir_r[680..850])
+            .map(|(l, r)| (l - r).abs())
+            .sum();
+        assert!(
+            late_stereo_diff > 1e-3,
+            "3.75 ms box diffraction (~tap 720 at 192 kHz) must not truncate at tap 254: {late_stereo_diff}"
+        );
     }
 }

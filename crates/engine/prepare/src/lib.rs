@@ -204,8 +204,58 @@ pub fn prepare(
     let mut plan = Plan::new(zones, usize::from(instrument.voices));
     plan.dormant = Arc::new(dormant);
     plan.zone_table = Arc::new(zone_table);
-    plan.groups = instrument
-        .groups
+    plan.groups = build_groups(
+        &instrument.groups,
+        group_rules,
+        group_oscs,
+        group_granulars,
+        rate,
+    );
+    if !instrument.buses.is_empty() {
+        plan.buses = build_buses(&instrument.buses);
+    }
+    plan.relays = build_relays(&instrument.groups);
+    plan.output = instrument.output;
+    plan.sustain_pedal = match instrument.sustain_mode() {
+        ir::SustainMode::Standard => kontra_engine::SustainPedal::Holds,
+        ir::SustainMode::NoRetrigger => kontra_engine::SustainPedal::SustainNoRetrigger,
+        ir::SustainMode::Hold => kontra_engine::SustainPedal::Hold,
+        ir::SustainMode::CcOnly => kontra_engine::SustainPedal::CcOnly,
+    };
+    plan.accept_all_notes_off = instrument.accept_all_notes_off();
+    plan.route_pitch = instrument.route_pitch;
+    plan.steal_whole_groups = instrument.steal_whole_groups;
+    plan.recalled = instrument.recalled;
+    plan.steal = ir::VoiceGroup {
+        steal: instrument.steal,
+        prefer_released: instrument.steal_released_first,
+        fade_ms: instrument.steal_fade_ms,
+        ..ir::VoiceGroup::DEFAULT
+    };
+    effects(&mut plan, instrument, rate, &mut diagnostics);
+    plan.polyphony = polyphony;
+    plan.voice_groups.clone_from(&instrument.voice_groups);
+    plan.default_keyswitch = instrument
+        .default_keyswitch
+        .or_else(|| switches.iter().map(|r| *r.start()).min());
+    plan.switches = switches;
+    if let Some(graph) = &instrument.graph
+        && graph.validate().is_empty()
+    {
+        plan.graph = Some(graph.clone());
+    }
+    plan.hat_control = instrument.hat_control;
+    (plan, diagnostics)
+}
+
+fn build_groups(
+    groups: &[ir::Group],
+    group_rules: Vec<ZoneRules>,
+    group_oscs: Vec<Option<Oscillator>>,
+    group_granulars: Vec<Option<GranularSpec>>,
+    rate: u32,
+) -> Vec<Group> {
+    groups
         .iter()
         .zip(group_rules)
         .zip(group_oscs)
@@ -268,31 +318,35 @@ pub fn prepare(
                 zones,
             }
         })
-        .collect();
-    if !instrument.buses.is_empty() {
-        plan.buses = instrument
-            .buses
-            .iter()
-            .map(|b| Bus {
-                name: b.name.clone(),
-                gain: gain(b.volume_db),
-                pan: b.pan,
-                inserts: Vec::new(),
-                sends: b.sends.clone(),
-                to_main: b.to_main && b.output != ir::Bus::BYPASS_INSERTS,
-                output: b.output,
-                muted: b.muted,
-                solo: b.solo,
-                solo_safe: b.solo_safe,
-                enabled: true,
-                mods: b.mods.clone(),
-                blends: b.blends.clone(),
-                lfos: b.lfos.clone(),
-            })
-            .collect();
-    }
+        .collect()
+}
+
+fn build_buses(buses: &[ir::Bus]) -> Vec<Bus> {
+    buses
+        .iter()
+        .map(|b| Bus {
+            name: b.name.clone(),
+            gain: gain(b.volume_db),
+            pan: b.pan,
+            inserts: Vec::new(),
+            sends: b.sends.clone(),
+            to_main: b.to_main
+                && !matches!(b.output, ir::Bus::BYPASS_INSERTS | ir::Bus::DIRECT_MAIN),
+            output: b.output,
+            muted: b.muted,
+            solo: b.solo,
+            solo_safe: b.solo_safe,
+            enabled: true,
+            mods: b.mods.clone(),
+            blends: b.blends.clone(),
+            lfos: b.lfos.clone(),
+        })
+        .collect()
+}
+
+fn build_relays(groups: &[ir::Group]) -> Vec<kontra_engine::NoteRelay> {
     let mut relays: Vec<kontra_engine::NoteRelay> = Vec::new();
-    for g in &instrument.groups {
+    for g in groups {
         if g.relays.is_empty() {
             continue;
         }
@@ -304,6 +358,7 @@ pub fn prepare(
                         on: r.on,
                         target_key: r.key,
                         velocity: r.velocity,
+                        velocity_scale: r.velocity_scale,
                     });
                 }
             }
@@ -311,38 +366,191 @@ pub fn prepare(
     }
     relays.sort_unstable();
     relays.dedup();
-    plan.relays = relays;
-    plan.output = instrument.output;
-    plan.sustain_pedal = match instrument.sustain_mode() {
-        ir::SustainMode::Standard => kontra_engine::SustainPedal::Holds,
-        ir::SustainMode::NoRetrigger => kontra_engine::SustainPedal::SustainNoRetrigger,
-        ir::SustainMode::Hold => kontra_engine::SustainPedal::Hold,
-        ir::SustainMode::CcOnly => kontra_engine::SustainPedal::CcOnly,
-    };
-    plan.accept_all_notes_off = instrument.accept_all_notes_off();
-    plan.route_pitch = instrument.route_pitch;
-    plan.steal_whole_groups = instrument.steal_whole_groups;
-    plan.recalled = instrument.recalled;
-    plan.steal = ir::VoiceGroup {
-        steal: instrument.steal,
-        prefer_released: instrument.steal_released_first,
-        fade_ms: instrument.steal_fade_ms,
-        ..ir::VoiceGroup::DEFAULT
-    };
-    effects(&mut plan, instrument, rate, &mut diagnostics);
-    plan.polyphony = polyphony;
-    plan.voice_groups.clone_from(&instrument.voice_groups);
-    plan.default_keyswitch = instrument
-        .default_keyswitch
-        .or_else(|| switches.iter().map(|r| *r.start()).min());
-    plan.switches = switches;
-    if let Some(graph) = &instrument.graph
-        && graph.validate().is_empty()
-    {
-        plan.graph = Some(graph.clone());
+    relays
+}
+
+/// Applies a snapshot `instrument`'s group, zone, bus, modulation, routing, and
+/// effect state onto an unmutated base `plan` without re-reading resident samples.
+pub fn apply_snapshot(
+    plan: &mut Plan,
+    instrument: &ir::Instrument,
+    rate: u32,
+    client: &StreamClient,
+    diagnostics: &mut Vec<ir::Diagnostic>,
+) {
+    if !instrument.buses.is_empty() {
+        plan.buses = build_buses(&instrument.buses);
     }
-    plan.hat_control = instrument.hat_control;
-    (plan, diagnostics)
+    if instrument.groups.len() == plan.groups.len() {
+        let mut resident: HashMap<(u32, u16), Arc<Sample>> =
+            HashMap::with_capacity(plan.zones.len());
+        let mut osc_sentinel: Option<Arc<Sample>> = None;
+        for z in &plan.zones {
+            let is_osc = plan
+                .groups
+                .get(z.group as usize)
+                .is_some_and(|g| g.oscillator.is_some() || g.granular.is_some());
+            if is_osc && osc_sentinel.is_none() {
+                osc_sentinel = Some(Arc::clone(&z.region.sample));
+            }
+            resident.insert((z.group, z.member), Arc::clone(&z.region.sample));
+        }
+        let shared: Arc<[Arc<ir::Sample>]> = instrument
+            .samples
+            .iter()
+            .cloned()
+            .map(Arc::new)
+            .collect::<Vec<_>>()
+            .into();
+        let total_zones: usize = instrument.groups.iter().map(|g| g.zones.len()).sum();
+        let mut zone_table = kontra_engine::ZoneTable::with_capacity(total_zones, shared);
+        let (mut zones, mut switches, mut polyphony) = (
+            Vec::with_capacity(plan.zones.len()),
+            Vec::<RangeInclusive<u8>>::new(),
+            Vec::new(),
+        );
+        let n_groups = instrument.groups.len();
+        let (mut group_rules, mut group_oscs, mut group_granulars) = (
+            Vec::with_capacity(n_groups),
+            Vec::with_capacity(n_groups),
+            Vec::with_capacity(n_groups),
+        );
+        for (index, group) in instrument.groups.iter().enumerate() {
+            let group_id = u32::try_from(index).unwrap_or(u32::MAX);
+            let osc_info = oscillator_of(group, diagnostics);
+            let granular_info = granular_of(group);
+            group_oscs.push(osc_info.map(|(osc, _)| osc));
+            group_granulars.push(granular_info.map(|(_, spec)| spec));
+            if let Some(voices) = group.polyphony {
+                polyphony.push((group_id, voices));
+            }
+            for (_, rule) in &group.start {
+                if let ir::StartRule::Keyswitch { range } = rule
+                    && !switches.contains(range)
+                {
+                    switches.push(range.clone());
+                }
+            }
+            let rules = rules(group, &switches);
+            for (member_idx, z) in group.zones.iter().enumerate() {
+                let member = u16::try_from(member_idx).unwrap_or(u16::MAX);
+                if let Some((_, tune_semitones)) = osc_info {
+                    let name = if group.name.is_empty() {
+                        "<oscillator>"
+                    } else {
+                        group.name.as_str()
+                    };
+                    zone_table.push_saved(saved_zone_desc(
+                        z,
+                        group_id,
+                        rate,
+                        (z.tune + tune_semitones) as f32,
+                        None,
+                        Some(name),
+                    ));
+                    if let Some(sentinel) =
+                        resident.get(&(group_id, member)).or(osc_sentinel.as_ref())
+                    {
+                        let mut out =
+                            osc_zone((group, group_id, &rules), z, sentinel, tune_semitones);
+                        out.member = member;
+                        zones.push(out);
+                    }
+                    continue;
+                }
+                if let Some((None, _)) = granular_info {
+                    let name = if group.name.is_empty() {
+                        "<texture>"
+                    } else {
+                        group.name.as_str()
+                    };
+                    zone_table.push_saved(saved_zone_desc(
+                        z,
+                        group_id,
+                        rate,
+                        z.tune as f32,
+                        None,
+                        Some(name),
+                    ));
+                    if let Some(sentinel) =
+                        resident.get(&(group_id, member)).or(osc_sentinel.as_ref())
+                    {
+                        let mut out = osc_zone((group, group_id, &rules), z, sentinel, 0.0);
+                        out.root = z.root;
+                        out.sample_rate = rate;
+                        out.member = member;
+                        zones.push(out);
+                    }
+                    continue;
+                }
+                let sample_idx = granular_info.and_then(|(s, _)| s).unwrap_or(z.sample);
+                let Some(source) = instrument.samples.get(sample_idx) else {
+                    continue;
+                };
+                zone_table.push_saved(saved_zone_desc(
+                    z,
+                    group_id,
+                    source.rate,
+                    z.tune as f32,
+                    u32::try_from(sample_idx).ok(),
+                    None,
+                ));
+                let Some(sample) = resident.get(&(group_id, member)) else {
+                    continue;
+                };
+                let mut z_eff = z.clone();
+                if granular_info.is_some() && z_eff.end == 0 {
+                    z_eff.end = source.frames;
+                }
+                let mut out = zone((group, group_id, &rules), &z_eff, source, sample, client);
+                out.member = member;
+                zones.push(out);
+            }
+            group_rules.push(rules);
+        }
+        plan.zones = zones;
+        plan.zone_table = Arc::new(zone_table);
+        plan.groups = build_groups(
+            &instrument.groups,
+            group_rules,
+            group_oscs,
+            group_granulars,
+            rate,
+        );
+        plan.relays = build_relays(&instrument.groups);
+        plan.output = instrument.output;
+        if plan.sustain_pedal != kontra_engine::SustainPedal::ToScripts {
+            plan.sustain_pedal = match instrument.sustain_mode() {
+                ir::SustainMode::Standard => kontra_engine::SustainPedal::Holds,
+                ir::SustainMode::NoRetrigger => kontra_engine::SustainPedal::SustainNoRetrigger,
+                ir::SustainMode::Hold => kontra_engine::SustainPedal::Hold,
+                ir::SustainMode::CcOnly => kontra_engine::SustainPedal::CcOnly,
+            };
+        }
+        plan.accept_all_notes_off = instrument.accept_all_notes_off();
+        plan.route_pitch = instrument.route_pitch;
+        plan.steal_whole_groups = instrument.steal_whole_groups;
+        plan.recalled = instrument.recalled;
+        plan.steal = ir::VoiceGroup {
+            steal: instrument.steal,
+            prefer_released: instrument.steal_released_first,
+            fade_ms: instrument.steal_fade_ms,
+            ..ir::VoiceGroup::DEFAULT
+        };
+        plan.polyphony = polyphony;
+        plan.voice_groups.clone_from(&instrument.voice_groups);
+        plan.default_keyswitch = instrument
+            .default_keyswitch
+            .or_else(|| switches.iter().map(|r| *r.start()).min());
+        plan.switches = switches;
+        plan.graph = instrument
+            .graph
+            .as_ref()
+            .filter(|g| g.validate().is_empty())
+            .cloned();
+        plan.hat_control = instrument.hat_control;
+    }
+    effects(plan, instrument, rate, diagnostics);
 }
 
 /// Puts `instrument`'s effects into `plan`.

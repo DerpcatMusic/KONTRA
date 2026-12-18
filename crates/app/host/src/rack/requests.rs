@@ -408,6 +408,7 @@ impl Rack {
 
         // Step 3: Apply all requests to a lazily cloned `Plan`.
         let mut edited_plan: Option<Plan> = None;
+        let mut start_changed = false;
         let (mut program_dirty, mut dirty_buses, mut dirty_groups) =
             (false, Vec::new(), Vec::new());
         let mut replies: Vec<(usize, RuntimeReply)> = Vec::new();
@@ -484,6 +485,7 @@ impl Rack {
                     };
                     let plan = edited_plan.get_or_insert_with(|| (*base_plan).clone());
                     apply_load_sample(plan, group, slot, &cached, opts);
+                    start_changed = true;
                     rt.slot_sample.insert((group, slot), sample_key);
                     replies.push((
                         rt_idx,
@@ -529,6 +531,7 @@ impl Rack {
                         let (frames, rate) = (first.frames, first.rate);
                         let plan = edited_plan.get_or_insert_with(|| (*base_plan).clone());
                         apply_load_mapping(plan, group, slot, &loaded);
+                        start_changed = true;
                         rt.slot_sample.remove(&(group, slot));
                         replies.push((rt_idx, RuntimeReply::simple(id, true, frames, rate, count)));
                     } else {
@@ -540,13 +543,23 @@ impl Rack {
                     slot,
                     param,
                     value,
-                } => apply_osc_param(
-                    edited_plan.get_or_insert_with(|| (*base_plan).clone()),
-                    group,
-                    slot,
-                    param,
-                    value,
-                ),
+                } => {
+                    if matches!(
+                        param,
+                        OscParamKind::SampleStart
+                            | OscParamKind::StartOffset
+                            | OscParamKind::Reverse
+                    ) {
+                        start_changed = true;
+                    }
+                    apply_osc_param(
+                        edited_plan.get_or_insert_with(|| (*base_plan).clone()),
+                        group,
+                        slot,
+                        param,
+                        value,
+                    );
+                }
                 RuntimeRequest::KeygroupParam {
                     group,
                     param,
@@ -581,6 +594,9 @@ impl Rack {
                         loop_mode,
                         reverse,
                     );
+                    if ok && (sample_start.is_some() || reverse.is_some()) {
+                        start_changed = true;
+                    }
                     replies.push((rt_idx, RuntimeReply::simple(id, ok, frames, rate, 1)));
                 }
                 RuntimeRequest::EffectChain { target, op } => apply_effect_chain(
@@ -653,6 +669,9 @@ impl Rack {
         }
         if let Some((plan, racks)) = next_plan {
             self.send_plan_swap(part, generation, plan, Box::default(), racks);
+            if start_changed {
+                self.invalidate_delays(part);
+            }
         }
         if plan_swapped || self.pending.is_empty() {
             self.flush_lua_replies();
@@ -801,7 +820,23 @@ impl Rack {
             }
             let here = (request.at, request.slot);
             let (asked, ty) = (request.response.is_some(), request.ty);
-            let unit = Prepared::new(request, p.plan.as_deref(), self.rate);
+            let group_plan = matches!(request.at, kontra_engine::ir::RackAt::Group(_))
+                .then(|| p.plan.as_deref().cloned())
+                .flatten()
+                .map(|mut pl| {
+                    for &(a, s, t) in &p.slot_types {
+                        if matches!(a, kontra_engine::ir::RackAt::Group(_)) {
+                            pl.load_type(a, s, t);
+                        }
+                    }
+                    crate::mixer::put(&mut pl, p.mixer.edits());
+                    pl
+                });
+            let unit = Prepared::new(
+                request,
+                group_plan.as_ref().or(p.plan.as_deref()),
+                self.rate,
+            );
             if let Some(name) = unit.response_name() {
                 p.slot_responses.retain(|&(at, slot, _)| (at, slot) != here);
                 p.slot_responses.push((here.0, here.1, name.to_owned()));
@@ -837,19 +872,35 @@ impl Rack {
             else {
                 continue;
             };
+            let mut start_changed = false;
             for (e, took) in &mut edits {
                 *took = e.apply(&mut plan);
+                if *took
+                    && matches!(
+                        e.what,
+                        kontra_engine::Edit::Par(
+                            ir::ZonePar::SampleStart | ir::ZonePar::StartRange,
+                            _
+                        ) | kontra_engine::Edit::Sample(_)
+                    )
+                {
+                    start_changed = true;
+                }
             }
             if let Some((grown, diagnostics)) =
                 kontra_prepare::user_zones(&plan, &mut self.store, &|s| kontra_stream::open(s))
             {
                 plan = grown;
                 p.diagnostics.extend(diagnostics);
+                start_changed = true;
             }
             let plan =
                 Arc::new(kontra_prepare::tables(&plan, &self.store.client()).unwrap_or(plan));
             p.plan = Some(Arc::clone(&plan));
             self.send_plan_swap(part, generation, plan, edits.into(), None);
+            if start_changed {
+                self.invalidate_delays(part);
+            }
         }
     }
 }

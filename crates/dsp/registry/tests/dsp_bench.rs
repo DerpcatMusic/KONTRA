@@ -102,6 +102,7 @@ fn dsp_kernel_suite() {
         ladder: None,
         damping: [0.707; 3],
         gain: 1.0,
+        band_2v1: false,
     });
     svf1.set_cutoff(1200.0, RATE);
     bench_kernel("filter::Svf (1-stage LP2)", 4000, |io| svf1.process(io));
@@ -127,6 +128,7 @@ fn dsp_kernel_suite() {
         ladder: None,
         damping: [0.707; 3],
         gain: 1.0,
+        band_2v1: false,
     });
     svf2.set_cutoff(1200.0, RATE);
     bench_kernel("filter::Svf (2-stage LP4)", 4000, |io| svf2.process(io));
@@ -138,6 +140,7 @@ fn dsp_kernel_suite() {
         ladder: Some(LadderKind::OnePole),
         damping: [2.0; 3],
         gain: 1.0,
+        band_2v1: false,
     });
     svf_onepole.set_cutoff(1200.0, RATE);
     bench_kernel("filter::Svf (OnePole)", 4000, |io| svf_onepole.process(io));
@@ -149,6 +152,7 @@ fn dsp_kernel_suite() {
         ladder: Some(LadderKind::ZeroDelay(4)),
         damping: [0.8; 3],
         gain: 1.0,
+        band_2v1: false,
     });
     svf_ladder.set_cutoff(1200.0, RATE);
     bench_kernel("filter::Ladder (ZeroDelay 4-pole)", 2000, |io| {
@@ -162,6 +166,7 @@ fn dsp_kernel_suite() {
         ladder: Some(LadderKind::Explicit { taps: 4, fat: 1.0 }),
         damping: [0.8; 3],
         gain: 1.0,
+        band_2v1: false,
     });
     svf_huov.set_cutoff(1200.0, RATE);
     bench_kernel("filter::Huovilainen (2x oversampled)", 1000, |io| {
@@ -178,6 +183,7 @@ fn dsp_kernel_suite() {
         }),
         damping: [0.8; 3],
         gain: 1.0,
+        band_2v1: false,
     });
     svf_sk.set_cutoff(1200.0, RATE);
     bench_kernel("filter::SallenKey (MS20 Newton)", 1000, |io| {

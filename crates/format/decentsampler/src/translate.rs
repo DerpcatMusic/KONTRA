@@ -34,6 +34,9 @@ struct Inherited {
     silencing_mode: SilencingMode,
     tags: Vec<String>,
     silenced_by_tags: Vec<String>,
+    loop_enabled: bool,
+    loop_crossfade: u64,
+    loop_crossfade_mode: LoopCrossfadeMode,
 }
 
 impl Default for Inherited {
@@ -55,8 +58,18 @@ impl Default for Inherited {
             silencing_mode: SilencingMode::Fast,
             tags: Vec::new(),
             silenced_by_tags: Vec::new(),
+            loop_enabled: false,
+            loop_crossfade: 0,
+            loop_crossfade_mode: LoopCrossfadeMode::Linear,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LoopCrossfadeMode {
+    #[default]
+    Linear,
+    EqualPower,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +84,12 @@ enum SilencingMode {
     Fast,
     Normal,
 }
+
+const LOOP_CROSSFADE_MODES: &[(&str, LoopCrossfadeMode)] = &[
+    ("linear", LoopCrossfadeMode::Linear),
+    ("equal_power", LoopCrossfadeMode::EqualPower),
+    ("power", LoopCrossfadeMode::EqualPower),
+];
 
 const SEQ_MODES: &[(&str, SeqMode)] = &[
     ("always", SeqMode::Always),
@@ -359,8 +378,18 @@ fn translate_group(
             .tune(zone_tune)
             .range(start, end);
 
-        if attr_bool(sample_node, "loopEnabled").unwrap_or(false) {
-            let crossfade = attr_parse::<u64>(sample_node, "loopCrossfade").unwrap_or(0);
+        let loop_mode =
+            parse_loop_crossfade_mode(sample_node, notes).unwrap_or(group_cfg.loop_crossfade_mode);
+        if attr_bool(sample_node, "loopEnabled").unwrap_or(group_cfg.loop_enabled) {
+            let crossfade =
+                attr_parse::<u64>(sample_node, "loopCrossfade").unwrap_or(group_cfg.loop_crossfade);
+            if crossfade > 0 && loop_mode == LoopCrossfadeMode::EqualPower {
+                notes.add(
+                    ir::Impact::Cosmetic,
+                    "loopCrossfadeMode equal_power",
+                    "carried as linear loop crossfade",
+                );
+            }
             let explicit_start = attr_parse::<u64>(sample_node, "loopStart");
             let explicit_end = attr_parse::<u64>(sample_node, "loopEnd");
             if explicit_start.is_none() && explicit_end.is_none() && !embedded_loops.is_empty() {
@@ -491,6 +520,20 @@ fn build_ir_group(
     gb.build()
 }
 
+fn parse_loop_crossfade_mode(node: Node<'_, '_>, notes: &mut Notes) -> Option<LoopCrossfadeMode> {
+    let raw = node.attribute("loopCrossfadeMode")?;
+    let key = raw.trim().to_ascii_lowercase();
+    if let Some(mode) = LOOP_CROSSFADE_MODES
+        .iter()
+        .find_map(|&(k, v)| (k == key).then_some(v))
+    {
+        Some(mode)
+    } else {
+        notes.add(ir::Impact::Audible, "loopCrossfadeMode", &key);
+        None
+    }
+}
+
 /// Applies `<groups>` or `<group>` attributes onto `cfg`.
 fn apply_inherited(cfg: &mut Inherited, node: Node<'_, '_>, notes: &mut Notes) {
     if let Some(raw) = node.attribute("volume") {
@@ -510,6 +553,15 @@ fn apply_inherited(cfg: &mut Inherited, node: Node<'_, '_>, notes: &mut Notes) {
     };
     if let Some(tuning) = group_tuning {
         cfg.tuning += tuning;
+    }
+    if let Some(loop_enabled) = attr_bool(node, "loopEnabled") {
+        cfg.loop_enabled = loop_enabled;
+    }
+    if let Some(xfade) = attr_parse::<u64>(node, "loopCrossfade") {
+        cfg.loop_crossfade = xfade;
+    }
+    if let Some(mode) = parse_loop_crossfade_mode(node, notes) {
+        cfg.loop_crossfade_mode = mode;
     }
     apply_sample_group_overrides(cfg, node, notes);
 }

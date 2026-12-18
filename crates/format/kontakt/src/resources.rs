@@ -19,10 +19,29 @@ const MARKER: &[u8] = b"/\\ NI FC MTD  /\\";
 /// The library root is at most this far above an instrument.
 pub(crate) const DEPTH: usize = 8;
 
+/// Maximum bytes scanned when searching a legacy `.nicnt` container for an embedded PNG.
+const MAX_NICNT_RAW_SCAN_BYTES: usize = 16 << 20;
+const PNG_SIG: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
+const COVER_FALLBACK_NAMES: [&str; 12] = [
+    ".LibBrowser.png",
+    "MST_artwork.png",
+    "VB_artwork.png",
+    "MST_logo.png",
+    "OSO_logo.png",
+    "wallpaper.png",
+    ".wallpaper.png",
+    "wallpaper.webp",
+    ".wallpaper.webp",
+    "wallpaper.tga",
+    ".wallpaper.tga",
+    "wallpaper.jpg",
+];
+
 enum Source {
     Loose(PathBuf),
     Nkr(File, Archive, PathBuf),
     Nicnt(File, NIFileContainer, PathBuf),
+    RawNicnt(PathBuf),
 }
 
 pub struct Resources {
@@ -138,7 +157,9 @@ impl Resources {
                     .extension()
                     .and_then(|e| e.to_str())
                     .map(str::to_ascii_lowercase);
-                if named(&p, "Resources") && p.is_dir() {
+                if (named(&p, "Resources") || named(&p, "PAResources") || named(&p, "NI Resources"))
+                    && p.is_dir()
+                {
                     if seen.insert(canon) {
                         loose_sources.push(Source::Loose(p));
                     }
@@ -147,7 +168,11 @@ impl Resources {
                         archive_sources.extend(open_nkr(&p, shared, &mut unreadable));
                     }
                 } else if ext.as_deref() == Some("nicnt") && seen.insert(canon) {
-                    archive_sources.extend(nicnt_table(&p));
+                    if let Some(src) = nicnt_table(&p) {
+                        archive_sources.push(src);
+                    } else {
+                        archive_sources.push(Source::RawNicnt(p));
+                    }
                 }
             }
         }
@@ -196,13 +221,15 @@ impl Resources {
     #[must_use]
     pub fn container_folder(&self) -> Option<PathBuf> {
         let path = match self.sources.first()? {
-            Source::Loose(p) | Source::Nkr(_, _, p) | Source::Nicnt(_, _, p) => p,
+            Source::Loose(p)
+            | Source::Nkr(_, _, p)
+            | Source::Nicnt(_, _, p)
+            | Source::RawNicnt(p) => p,
         };
         path.parent().map(Path::to_path_buf)
     }
 
-    /// `Resources/<name>` (`data/x.nka`), matched without case; `None` if absent.
-    pub fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+    fn read_direct(&mut self, name: &str) -> Option<Vec<u8>> {
         let normalized = kontra_format::paths::normalize_separators(name);
         let want = format!(
             "/{}",
@@ -213,19 +240,19 @@ impl Resources {
         };
         for i in 0..self.sources.len() {
             let found = match self.sources.get_mut(i)? {
-                Source::Loose(dir) => {
-                    let file = loose_path(dir, &normalized).and_then(|path| File::open(path).ok());
-                    file.and_then(|f| {
+                Source::Loose(dir) => loose_file_or_image_leaf(dir, &normalized)
+                    .and_then(|path| File::open(path).ok())
+                    .and_then(|f| {
                         let mut bytes = Vec::new();
                         f.take(LIMIT).read_to_end(&mut bytes).ok()?;
                         Some(bytes)
-                    })
-                }
+                    }),
                 Source::Nicnt(file, table, _) => table
                     .items
                     .iter()
                     .find(|item| matches(&item.filename))
                     .and_then(|item| table.read_item(&mut *file, item, LIMIT).ok()),
+                Source::RawNicnt(_) => None,
                 Source::Nkr(file, archive, _) => {
                     let Some(entry) = archive.members().find(|e| matches(&e.name)).cloned() else {
                         continue;
@@ -255,6 +282,58 @@ impl Resources {
             };
             if found.is_some() {
                 return found;
+            }
+        }
+        None
+    }
+
+    /// `Resources/<name>` (`data/x.nka`), matched without case; `None` if absent.
+    /// When `MST_artwork.png` is requested (container cover probe) and not directly
+    /// present, falls back through `PAResources` / `NI Resources` / root cover names
+    /// and bounded raw v1.0 `.nicnt` embedded PNG extraction.
+    pub fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+        if let Some(bytes) = self.read_direct(name) {
+            return Some(bytes);
+        }
+        let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        if leaf.eq_ignore_ascii_case("mst_artwork.png") {
+            return self.read_cover_fallback();
+        }
+        None
+    }
+
+    fn read_cover_fallback(&mut self) -> Option<Vec<u8>> {
+        let lib_root = root(&self.instrument);
+        for candidate in COVER_FALLBACK_NAMES {
+            if let Some(bytes) = self.read_direct(candidate) {
+                return Some(bytes);
+            }
+            if let Some(file) = find_loose_cover_in_root(&lib_root, candidate)
+                && let Ok(f) = File::open(file)
+            {
+                let mut bytes = Vec::new();
+                if f.take(LIMIT).read_to_end(&mut bytes).is_ok() && !bytes.is_empty() {
+                    return Some(bytes);
+                }
+            }
+        }
+        if self
+            .instrument
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("nicnt"))
+            && let Some(png) = extract_nicnt_png(&self.instrument)
+        {
+            return Some(png);
+        }
+        for src in &self.sources {
+            let nicnt_path = match src {
+                Source::RawNicnt(p) | Source::Nicnt(_, _, p) => Some(p.as_path()),
+                _ => None,
+            };
+            if let Some(p) = nicnt_path
+                && let Some(png) = extract_nicnt_png(p)
+            {
+                return Some(png);
             }
         }
         None
@@ -291,6 +370,7 @@ impl Resources {
                         keystream: None,
                     })
                 }
+                Source::RawNicnt(_) => None,
                 Source::Nicnt(_, table, path) => {
                     let Some(item) = table.items.iter().find(|item| matches(&item.filename)) else {
                         continue;
@@ -374,6 +454,7 @@ impl Resources {
                         .map(|sub| walk(&sub, ""))
                         .unwrap_or_default()
                 }
+                Source::RawNicnt(_) => Vec::new(),
                 Source::Nicnt(_, table, _) => table
                     .items
                     .iter()
@@ -398,7 +479,7 @@ impl Resources {
         let mut names = Vec::new();
         for source in &self.sources {
             match source {
-                Source::Loose(_) => {}
+                Source::Loose(_) | Source::RawNicnt(_) => {}
                 Source::Nicnt(_, table, _) => {
                     names.extend(table.items.iter().map(|i| i.filename.clone()))
                 }
@@ -482,7 +563,10 @@ fn find_root(path: &Path) -> Option<PathBuf> {
                         lower.ends_with(" samples") || lower == "audio"
                     }))
         });
-        let has_resources = children.iter().any(|p| p.is_dir() && named(p, "Resources"));
+        let has_resources = children.iter().any(|p| {
+            p.is_dir()
+                && (named(p, "Resources") || named(p, "PAResources") || named(p, "NI Resources"))
+        });
         if has_instruments && has_samples && has_resources {
             return Some(dir.to_path_buf());
         }
@@ -492,9 +576,13 @@ fn find_root(path: &Path) -> Option<PathBuf> {
     let mut archive_root = None;
     for dir in ancestors {
         let children = entries(dir);
-        let has_core = children
-            .iter()
-            .any(|p| p.is_dir() && (named(p, "Samples") || named(p, "Resources")));
+        let has_core = children.iter().any(|p| {
+            p.is_dir()
+                && (named(p, "Samples")
+                    || named(p, "Resources")
+                    || named(p, "PAResources")
+                    || named(p, "NI Resources"))
+        });
         let has_instruments = children
             .iter()
             .any(|p| p.is_dir() && (named(p, "Instruments") || named(p, "Multis")));
@@ -657,6 +745,168 @@ fn kontakt_fallback_dirs() -> Vec<PathBuf> {
 fn named(path: &Path, name: &str) -> bool {
     path.file_name()
         .is_some_and(|n| n.eq_ignore_ascii_case(name))
+}
+
+fn loose_file_or_image_leaf(dir: &Path, normalized: &str) -> Option<PathBuf> {
+    if let Some(found) = loose_path(dir, normalized) {
+        return Some(found);
+    }
+    // `PAResources/image/<library>/<leaf>` and `NI Resources/image/<library>/<leaf>`
+    // nest artwork one or two folders deep under `image/`.
+    if !normalized.contains('/')
+        && (named(dir, "PAResources") || named(dir, "NI Resources"))
+        && let Some(image_dir) = kontra_format::paths::resolve_case_insensitive(dir, "image", None)
+    {
+        return find_leaf_bounded(&image_dir, normalized, 3);
+    }
+    None
+}
+
+fn find_loose_cover_in_root(lib_root: &Path, candidate: &str) -> Option<PathBuf> {
+    if let Ok(rd) = std::fs::read_dir(lib_root) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(candidate))
+            {
+                return Some(p);
+            }
+        }
+    }
+    for res_dir in ["PAResources", "NI Resources"] {
+        if let Some(dir) = kontra_format::paths::resolve_case_insensitive(lib_root, res_dir, None)
+            && let Some(img) = kontra_format::paths::resolve_case_insensitive(&dir, "image", None)
+            && let Some(found) = find_leaf_bounded(&img, candidate, 3)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_leaf_bounded(dir: &Path, leaf: &str, max_depth: usize) -> Option<PathBuf> {
+    if max_depth == 0 {
+        return None;
+    }
+    for p in entries(dir) {
+        if p.is_file()
+            && p.file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(leaf))
+        {
+            return Some(p);
+        }
+        if p.is_dir()
+            && let Some(found) = find_leaf_bounded(&p, leaf, max_depth - 1)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Extracts the largest valid embedded PNG (`\x89PNG\r\n\x1a\n`..`IEND`) from a raw
+/// byte slice (such as a v1.0 `.nicnt` container lacking an `NI FC MTD` member table).
+#[must_use]
+pub fn extract_embedded_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    const MAX_CANDIDATES: usize = 64;
+    const MAX_CHUNKS: usize = 4096;
+
+    let haystack = bytes
+        .get(..bytes.len().min(MAX_NICNT_RAW_SCAN_BYTES))
+        .unwrap_or(bytes);
+    let mut best: Option<(u8, u64, usize, usize)> = None;
+    let mut search_from = 0usize;
+    let mut candidates = 0usize;
+
+    while search_from + PNG_SIG.len() + 25 <= haystack.len() && candidates < MAX_CANDIDATES {
+        let Some(tail) = haystack.get(search_from..) else {
+            break;
+        };
+        let Some(rel) = tail.windows(PNG_SIG.len()).position(|w| w == PNG_SIG) else {
+            break;
+        };
+        let start = search_from + rel;
+        search_from = start + PNG_SIG.len();
+        candidates += 1;
+
+        let mut pos = start + PNG_SIG.len();
+        let Some(
+            &[
+                l0,
+                l1,
+                l2,
+                l3,
+                b'I',
+                b'H',
+                b'D',
+                b'R',
+                w0,
+                w1,
+                w2,
+                w3,
+                h0,
+                h1,
+                h2,
+                h3,
+                ..,
+            ],
+        ) = haystack.get(pos..pos + 21)
+        else {
+            continue;
+        };
+        if u32::from_be_bytes([l0, l1, l2, l3]) != 13 {
+            continue;
+        }
+        let width = u32::from_be_bytes([w0, w1, w2, w3]);
+        let height = u32::from_be_bytes([h0, h1, h2, h3]);
+        if width == 0 || height == 0 || width > 8192 || height > 8192 {
+            continue;
+        }
+
+        let mut end_pos = None;
+        for _ in 0..MAX_CHUNKS {
+            let Some(&[c0, c1, c2, c3, t0, t1, t2, t3]) = haystack.get(pos..pos + 8) else {
+                break;
+            };
+            let chunk_len = u32::from_be_bytes([c0, c1, c2, c3]) as usize;
+            let chunk_type = [t0, t1, t2, t3];
+            let Some(next) = pos.checked_add(12).and_then(|p| p.checked_add(chunk_len)) else {
+                break;
+            };
+            if next > haystack.len() {
+                break;
+            }
+            pos = next;
+            if &chunk_type == b"IEND" && chunk_len == 0 {
+                end_pos = Some(pos);
+                break;
+            }
+        }
+
+        if let Some(end) = end_pos {
+            let cover_tier = u8::from(width >= 48 && height >= 32);
+            let area = u64::from(width) * u64::from(height);
+            if best.is_none_or(|(t, a, _, _)| (cover_tier, area) > (t, a)) {
+                best = Some((cover_tier, area, start, end));
+            }
+            search_from = end;
+        }
+    }
+
+    let (_, _, start, end) = best?;
+    haystack.get(start..end).map(<[u8]>::to_vec)
+}
+
+/// Reads up to 16 MiB from `path` and extracts the largest valid embedded PNG.
+#[must_use]
+pub fn extract_nicnt_png(path: &Path) -> Option<Vec<u8>> {
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_NICNT_RAW_SCAN_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    extract_embedded_png(&buf)
 }
 
 fn nicnt_table(path: &Path) -> Option<Source> {
@@ -985,6 +1235,85 @@ fn documents_fallback_resolves_pictures_after_library_sources() {
         Some(&b"FROM_DOCS_FALLBACK"[..]),
         "Documents/Factory fallback must resolve missing pictures"
     );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(test)]
+fn make_minimal_png(w: u32, h: u32) -> Vec<u8> {
+    fn chunk(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + data.len());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out
+    }
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut png = PNG_SIG.to_vec();
+    png.extend(chunk(b"IHDR", &ihdr));
+    png.extend(chunk(
+        b"IDAT",
+        &[0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01],
+    ));
+    png.extend(chunk(b"IEND", &[]));
+    png
+}
+
+#[cfg(test)]
+#[test]
+fn cover_fallback_resolves_paresources_vb_artwork_and_raw_v1_nicnt_embedded_png() {
+    let base = std::env::temp_dir().join(format!("kontra-cover-fallback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+
+    // 1. PAResources/image/<lib>/VB_artwork.png resolved via MST_artwork.png cover probe.
+    let pa_lib = base.join("StudioDrummer");
+    std::fs::create_dir_all(pa_lib.join("Instruments")).unwrap();
+    std::fs::create_dir_all(pa_lib.join("PAResources/image/Studio Drummer")).unwrap();
+    let inst = pa_lib.join("Instruments/Kit.nki");
+    std::fs::write(&inst, b"").unwrap();
+    let vb_png = make_minimal_png(134, 66);
+    std::fs::write(
+        pa_lib.join("PAResources/image/Studio Drummer/VB_artwork.png"),
+        &vb_png,
+    )
+    .unwrap();
+    let mut res_pa = Resources::open_sharing_with_fallbacks(&inst, None, &mut |_| None, &[]);
+    assert_eq!(res_pa.read("MST_artwork.png"), Some(vb_png));
+
+    // 2. Legacy v1.0 .nicnt with no `NI FC MTD` table but embedded raw PNGs (tiny icon + cover).
+    let raw_lib = base.join("PhoenixLib");
+    std::fs::create_dir_all(raw_lib.join("Instruments")).unwrap();
+    let nicnt_path = raw_lib.join("Phoenix.nicnt");
+    let tiny_icon = make_minimal_png(16, 16);
+    let cover_png = make_minimal_png(240, 96);
+    let mut raw_blob = b"/\\ NI FC TOC  /\\legacy-header\0".to_vec();
+    raw_blob.extend_from_slice(&tiny_icon);
+    raw_blob.extend_from_slice(b"<ProductHints><Name>Phoenix</Name></ProductHints>");
+    raw_blob.extend_from_slice(&cover_png);
+    raw_blob.extend_from_slice(b"trailing-footer");
+    std::fs::write(&nicnt_path, &raw_blob).unwrap();
+
+    // Append a trailing corrupt PNG header with overflowing chunk length (0xFFFF_FFF8):
+    // `extract_embedded_png` must break safely and preserve `best` (`cover_png`).
+    let mut corrupt_tail_blob = raw_blob.clone();
+    corrupt_tail_blob.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    corrupt_tail_blob.extend_from_slice(&0xFFFF_FFF8u32.to_be_bytes());
+    corrupt_tail_blob.extend_from_slice(b"IHDR");
+    corrupt_tail_blob.extend_from_slice(&[0u8; 16]);
+    assert_eq!(
+        extract_embedded_png(&corrupt_tail_blob),
+        Some(cover_png.clone()),
+        "corrupt trailing PNG chunk overflow must not discard earlier valid cover PNG"
+    );
+
+    assert_eq!(extract_embedded_png(&raw_blob), Some(cover_png.clone()));
+    let mut res_nicnt =
+        Resources::open_sharing_with_fallbacks(&nicnt_path, None, &mut |_| None, &[]);
+    assert_eq!(res_nicnt.read("MST_artwork.png"), Some(cover_png));
 
     let _ = std::fs::remove_dir_all(&base);
 }

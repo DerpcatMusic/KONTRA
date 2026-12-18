@@ -477,12 +477,14 @@ pub enum RelayOn {
 
 /// An event-driven note trigger attached to a [`Group`]: when `on` occurs on
 /// a key the group covers, trigger `key` with `velocity` (`None`: the
-/// triggering note's velocity, or 1 when unknown).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// triggering note's velocity, or 1 when unknown), optionally scaled by
+/// `velocity_scale`.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub struct Relay {
     pub on: RelayOn,
     pub key: u8,
     pub velocity: Option<u8>,
+    pub velocity_scale: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1518,12 +1520,30 @@ pub struct Filter {
     pub ladder: Option<Ladder>,
     pub damping: [f32; 3],
     pub gain: f32,
+    /// Whether cascaded band-pass stages use `(2·v₁)^N` scaling (`SV_BP2`/`SV_BP4`/`SV_BP6`).
+    pub band_2v1: bool,
     /// Octaves a [`ParamAddr::FilterCutoff`] depth of 1 moves the cutoff (the range
     /// of the format's cutoff control).
     pub octaves: f32,
     /// Octaves of Q a [`ParamAddr::FilterResonance`] depth of 1 moves the damping
     /// (the range of the format's resonance control); 0 when it has none.
     pub q_octaves: f32,
+}
+
+impl Default for Filter {
+    fn default() -> Self {
+        Self {
+            pass: Pass::Low,
+            hz: 1000.0,
+            stages: 1,
+            ladder: None,
+            damping: [std::f32::consts::SQRT_2; 3],
+            gain: 1.0,
+            band_2v1: false,
+            octaves: 8.0,
+            q_octaves: 0.0,
+        }
+    }
 }
 
 /// Pass topology for [`Ladder::Ar`].

@@ -1,9 +1,6 @@
-//! Shared drive building blocks reused across nonlinear processors
-//! (`AmpStack`, `ColorSat`, etc.): DC blocker and 3-band EQ tone stack.
-
+//! Shared drive building blocks: stereo DC blocker and 3-band EQ tone stack.
 use kontra_dsp_core::{Biquad, Side, flush_f32, peak, shelf};
 
-/// First-order stereo DC blocker (`y[n] = x[n] - x[n-1] + r * y[n-1]`).
 #[derive(Clone, Debug)]
 pub struct DcBlocker {
     st: [[f32; 2]; 2],
@@ -18,20 +15,28 @@ impl DcBlocker {
             r,
         }
     }
-
-    /// Processes a single sample on channel `ch` (`0` or `1`).
+    #[must_use]
+    pub fn pole_at_rate(r_48k: f32, rate: u32, oversample: u32) -> f32 {
+        let os = oversample.max(1) as f32;
+        if rate == 48_000 {
+            r_48k
+        } else {
+            r_48k.powf((48_000.0 * os) / ((rate.max(1) as f32) * os))
+        }
+    }
+    #[must_use]
+    pub fn at_rate(r_48k: f32, rate: u32, oversample: u32) -> Self {
+        Self::new(Self::pole_at_rate(r_48k, rate, oversample))
+    }
     #[inline(always)]
     pub fn tick_ch(&mut self, ch: usize, x: f32) -> f32 {
         let Some(st) = self.st.get_mut(ch) else {
             return x;
         };
         let y = flush_f32((x - st[0]).algebraic_add(self.r.algebraic_mul(st[1])));
-        st[0] = x;
-        st[1] = y;
+        *st = [x, y];
         y
     }
-
-    /// Processes a stereo pair without per-channel bounds checks.
     #[inline(always)]
     pub fn tick_stereo(&mut self, [xl, xr]: [f32; 2]) -> [f32; 2] {
         let r = self.r;
@@ -40,13 +45,11 @@ impl DcBlocker {
         self.st = [[xl, yl], [xr, yr]];
         [yl, yr]
     }
-
     pub fn reset(&mut self) {
         self.st = [[0.0; 2]; 2];
     }
 }
 
-/// Three-band stereo tone stack (low shelf, peaking mid, high shelf).
 #[derive(Clone, Debug)]
 pub struct ToneStack3 {
     bass: Biquad,
@@ -65,7 +68,6 @@ impl ToneStack3 {
             active: [false; 3],
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn retune(
         &mut self,
@@ -89,7 +91,6 @@ impl ToneStack3 {
             treble_db.abs() > 1e-4,
         ];
     }
-
     #[inline]
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         if self.active[0] || !self.bass.is_silent() {
@@ -102,10 +103,24 @@ impl ToneStack3 {
             self.treble.process(io);
         }
     }
-
     pub fn reset(&mut self) {
         self.bass.reset();
         self.mid.reset();
         self.treble.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dc_blocker_at_rate_preserves_48k_pole_and_corner_frequency_up_to_192k() {
+        assert_eq!(DcBlocker::pole_at_rate(0.998, 48_000, 2), 0.998);
+        for rate in [44_100u32, 88_200, 96_000, 176_400, 192_000] {
+            let p = DcBlocker::pole_at_rate(0.998, rate, 2);
+            let fc = -p.ln() * (2.0 * rate as f32) / std::f32::consts::TAU;
+            assert!((fc - 30.59).abs() < 0.05, "rate={rate} fc={fc}");
+        }
     }
 }

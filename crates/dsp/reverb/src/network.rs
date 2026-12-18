@@ -132,7 +132,7 @@ impl Network {
     #[must_use]
     pub fn new(law: &ReverbNetwork, s: Settings, rate: u32) -> Self {
         let rate = rate.max(1);
-        let n = (rate as f32 * (1.0 / law.rate)) as u32;
+        let n = ((rate as f32 / law.rate).round() as u32).max(1);
         let pair = (rate as f32 > law.max_rate && n > 1 && rate.is_multiple_of(n))
             .then(|| Pair::new(n as usize));
         let host = if pair.is_some() { rate / n } else { rate } as f32;
@@ -775,5 +775,71 @@ fn run_unit_simd(
         for ((zv, ring), &d) in unit.z.iter_mut().zip(&unit.rings).zip(&unit.d) {
             *zv = ring.read_offset_at(end, d);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_activates_resampler_pair_at_88_2khz_and_176_4khz() {
+        let mut sequence = [0u8; LINES];
+        let mut st = 1u8;
+        for bit in &mut sequence {
+            *bit = st & 1;
+            st = (st >> 1) | (((st ^ (st >> 2)) & 1) << 4);
+        }
+        let pad = |pairs: &[(u8, f32)]| {
+            std::array::from_fn(|i| pairs.get(i).copied().unwrap_or((0, 0.0)))
+        };
+        let tap = |a: u8| {
+            std::array::from_fn(|i| (a + i as u8 * 3, if i % 2 == 0 { 0.4 } else { -0.4 }, 0.3))
+        };
+        let law = ReverbNetwork {
+            growth: std::array::from_fn(|i| 20.0 + i as f32 * 3.0),
+            offset: std::array::from_fn(|i| 40.0 + i as f32 * 17.0),
+            sequence,
+            inputs: [
+                pad(&[(0, 1.0), (2, -1.0), (4, 1.0)]),
+                pad(&[(1, 1.0), (3, -1.0), (5, 1.0)]),
+            ],
+            inject_lead: 0,
+            taps: [tap(6), tap(7)],
+            units: [[29, 37, 41], [43, 47, 53], [59, 61, 67], [71, 73, 79]],
+            unit_count: 2,
+            unit_feedback: 0.9,
+            hf: [0.5, 0.95, 0.27],
+            level: [4.0, 0.5],
+            shelf_hz: 200.0,
+            rate: 48_000.0,
+            max_rate: 48_000.0,
+            glide_s: [0.05, 0.2],
+        };
+        let s = Settings {
+            seconds: 2.0,
+            size: 1.0,
+            damping: 0.35,
+            diffusion: 0.6,
+            predelay_ms: 10.0,
+            high_cut_hz: 10_000.0,
+            low_shelf_db: -2.0,
+            stereo: 1.0,
+            modulation_ms: 0.0,
+            modulation_hz: 0.0,
+        };
+        let n44 = Network::new(&law, s, 44_100);
+        let n48 = Network::new(&law, s, 48_000);
+        let n88 = Network::new(&law, s, 88_200);
+        let n96 = Network::new(&law, s, 96_000);
+        let n176 = Network::new(&law, s, 176_400);
+        let n192 = Network::new(&law, s, 192_000);
+        assert!(n44.pair.is_none() && n48.pair.is_none());
+        assert_eq!(n88.pair.as_ref().map(|p| p.factor()), Some(2));
+        assert_eq!(n96.pair.as_ref().map(|p| p.factor()), Some(2));
+        assert_eq!(n176.pair.as_ref().map(|p| p.factor()), Some(4));
+        assert_eq!(n192.pair.as_ref().map(|p| p.factor()), Some(4));
+        assert_eq!(n88.controls.step, n44.controls.step);
+        assert_eq!(n176.controls.step, n44.controls.step);
     }
 }

@@ -28,7 +28,7 @@ fn has_avx512() -> bool {
     ok
 }
 
-const HB_MAX: usize = 8;
+const HB_MAX: usize = 6;
 const HB_PAIRS: usize = HB_MAX / 2;
 
 type Lanes = [f32; 4];
@@ -39,7 +39,7 @@ type Lanes = [f32; 4];
 #[derive(Clone, Debug, PartialEq)]
 pub struct Halfband2x {
     coefs: [Lanes; HB_PAIRS],
-    pairs: usize,
+    pairs: u32,
     up: [[Lanes; 2]; HB_PAIRS],
     down: [[Lanes; 2]; HB_PAIRS],
 }
@@ -50,21 +50,22 @@ impl Halfband2x {
     #[must_use]
     pub fn new(rate: u32) -> Self {
         thread_local! {
-            static LAST: std::cell::Cell<Option<(u32, [Lanes; HB_PAIRS], usize)>> =
+            static LAST: std::cell::Cell<Option<(u32, [Lanes; HB_PAIRS], u32)>> =
                 const { std::cell::Cell::new(None) };
         }
         let (coefs, pairs) = match LAST.get() {
             Some((r, coefs, pairs)) if r == rate => (coefs, pairs),
             _ => {
-                let hz = f64::from(rate.max(1));
-                let edge = 20_000f64.min(0.45 * hz);
-                let (c, count) = design_hiir(edge / hz / 2.0, 78.0);
+                let ref_hz = f64::from(rate.clamp(1, 48_000));
+                let edge = 20_000f64.min(0.45 * ref_hz);
+                let (c, count) = design_hiir(edge / ref_hz / 2.0, 78.0);
                 let mut coefs = [[0.0; 4]; HB_PAIRS];
                 for (lanes, [c0, c1]) in coefs.iter_mut().zip(c.as_chunks::<2>().0) {
                     *lanes = [*c0, *c0, *c1, *c1];
                 }
-                LAST.set(Some((rate, coefs, count / 2)));
-                (coefs, count / 2)
+                let p = (count / 2) as u32;
+                LAST.set(Some((rate, coefs, p)));
+                (coefs, p)
             }
         };
         Self {
@@ -76,8 +77,13 @@ impl Halfband2x {
     }
 
     #[must_use]
+    pub const fn pairs(&self) -> usize {
+        self.pairs as usize
+    }
+
+    #[must_use]
     pub fn is_silent(&self) -> bool {
-        let pairs = self.pairs.min(HB_PAIRS);
+        let pairs = (self.pairs as usize).min(HB_PAIRS);
         let up = self.up.get(..pairs).unwrap_or_default();
         let down = self.down.get(..pairs).unwrap_or_default();
         up.iter()
@@ -94,7 +100,7 @@ impl Halfband2x {
 
     #[inline]
     fn flush_states(&mut self) {
-        let pairs = self.pairs.min(HB_PAIRS);
+        let pairs = (self.pairs as usize).min(HB_PAIRS);
         let up = self.up.get_mut(..pairs).unwrap_or_default();
         let down = self.down.get_mut(..pairs).unwrap_or_default();
         for v in up.iter_mut().chain(down.iter_mut()).flatten().flatten() {
@@ -114,7 +120,7 @@ impl Halfband2x {
             unsafe { self.process_generic_3pair_avx2(io, f) };
             return;
         }
-        let pairs = self.pairs.min(HB_PAIRS);
+        let pairs = (self.pairs as usize).min(HB_PAIRS);
         let coefs = self.coefs.get(..pairs).unwrap_or_default();
         let (up, down) = (
             self.up.get_mut(..pairs).unwrap_or_default(),
@@ -3112,5 +3118,25 @@ mod tests {
             .map(|(x, y)| (x[0] - y[0]).abs().max((x[1] - y[1]).abs()))
             .fold(0.0f32, f32::max);
         assert!(err8 < 1e-5, "overdrive 8v err={err8:e}");
+    }
+
+    #[test]
+    fn halfband2x_keeps_three_pairs_and_simd_active_up_to_192khz() {
+        for rate in [44_100, 48_000, 88_200, 96_000, 176_400, 192_000] {
+            let mut hb = Halfband2x::new(rate);
+            assert_eq!(hb.pairs(), 3, "rate={rate}");
+            let mut a = [[0.5f32, -0.4]; 65];
+            let mut b = a;
+            hb.process_tanh(&mut a, 2.5);
+            Halfband2x::new(rate).process(&mut b, |[l, r]| {
+                [fast_tanh_f32(2.5 * l), fast_tanh_f32(2.5 * r)]
+            });
+            let err = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| (x[0] - y[0]).abs().max((x[1] - y[1]).abs()))
+                .fold(0.0f32, f32::max);
+            assert!(err < 1e-5, "rate={rate} err={err:e}");
+        }
     }
 }

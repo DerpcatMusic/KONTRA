@@ -88,7 +88,39 @@ def _load_ksp_status(repo_root: pathlib.Path) -> dict[tuple[str, str], str]:
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _COMMIT_HEX_RE = re.compile(r"^[0-9a-f]{7,40}$")
-_VALID_TARGET_FORMATS = frozenset({"kontakt", "uvi", "sd3"})
+_NON_FORMAT_DIRS = frozenset({"common", "kontakt-effects"})
+_FORMAT_TITLES = {
+    "kontakt": "**Kontakt 8.13 Total**",
+    "uvi": "**UVI Workstation 4.0.9 Total**",
+    "toontrack": "**Toontrack SD3 / EZD Total**",
+    "ample": "**Ample Sound (.acpf / .ascf) Total**",
+    "sfz": "**SFZ v1/v2 / ARIA Total**",
+    "sf2": "**SoundFont 2 (.sf2) Total**",
+    "decentsampler": "**DecentSampler (.dspreset / .dslibrary) Total**",
+    "hydrogen": "**Hydrogen (.h2drumkit / drumkit.xml) Total**",
+    "native": "**KONTRA Native (.kontra) Total**",
+}
+_VALID_TARGET_FORMATS = frozenset(
+    {"kontakt", "uvi", "sd3", "toontrack", "ample", "sfz", "sf2", "decentsampler", "hydrogen", "native"}
+)
+
+
+def _discover_sampler_formats(repo_root: pathlib.Path) -> list[str]:
+    """Dynamically discover all built-in sampler format crates under `crates/format/*`."""
+    froot = repo_root / "crates/format"
+    discovered: list[str] = []
+    if froot.is_dir():
+        for d in sorted(froot.iterdir()):
+            if d.is_dir() and d.name not in _NON_FORMAT_DIRS and (d / "src/lib.rs").is_file():
+                discovered.append(d.name)
+    ordered: list[str] = []
+    for primary in ("kontakt", "uvi"):
+        if primary in discovered or not discovered:
+            ordered.append(primary)
+    for name in discovered:
+        if name not in ordered:
+            ordered.append(name)
+    return ordered
 _REQUIRED_AUDIO_METRIC_KEYS = frozenset({"null_db", "stft_db", "left_rms_delta_db", "right_rms_delta_db"})
 
 
@@ -250,8 +282,10 @@ def _load_corpus_usage(repo_root: pathlib.Path) -> dict[str, dict[str, dict[str,
     except Exception:
         return {}
     out: dict[str, dict[str, dict[str, int]]] = {}
-    for fmt in ("kontakt", "uvi"):
-        usage = data.get(fmt, {}).get("usage", {})
+    for fmt, fpayload in data.items():
+        if not isinstance(fpayload, dict) or not isinstance(fpayload.get("usage"), dict):
+            continue
+        usage = fpayload["usage"]
         for cat, rows in usage.items():
             key = f"{fmt}.{cat}"
             out[key] = {
@@ -272,9 +306,12 @@ def _collect_real_engine_tests(repo_root: pathlib.Path) -> tuple[list[rust_scan.
     roots = [
         repo_root / "crates/app/host/tests",
         repo_root / "crates/engine/engine/tests",
-        repo_root / "crates/format/kontakt/tests",
-        repo_root / "crates/format/uvi/tests",
     ]
+    fmt_dir = repo_root / "crates/format"
+    if fmt_dir.is_dir():
+        for d in sorted(fmt_dir.iterdir()):
+            if d.is_dir() and (d / "tests").is_dir():
+                roots.append(d / "tests")
     for r in roots:
         if not r.is_dir():
             continue
@@ -532,6 +569,294 @@ def _detect_uvi_disqualifiers(
     return bad
 
 
+
+_UVI_WIDGET_CLASSES = frozenset(
+    {
+        "AudioMeter",
+        "Button",
+        "DnDArea",
+        "FileSelector",
+        "Image",
+        "Knob",
+        "Label",
+        "Menu",
+        "MultiStateButton",
+        "NumBox",
+        "OnOffButton",
+        "Panel",
+        "ParamKnob",
+        "ParamMenu",
+        "ParamNumBox",
+        "ParamOnOffButton",
+        "ParamSlider",
+        "ParameterValue",
+        "SVG",
+        "Slider",
+        "Table",
+        "Viewport",
+        "WaveView",
+        "XY",
+    }
+)
+_UVI_BINDABLE_CLASSES = frozenset(
+    {"ParamKnob", "ParamMenu", "ParamNumBox", "ParamOnOffButton", "ParamSlider", "ParameterValue", "WaveView"}
+)
+_UVI_RANGE_CLASSES = frozenset({"Knob", "Slider", "NumBox", "ParamKnob", "ParamSlider", "Table"})
+_UVI_LOTTIE_CLASSES = frozenset(
+    {"AudioMeter", "Button", "Knob", "OnOffButton", "ParamKnob", "ParamOnOffButton", "ParamSlider", "Slider"}
+)
+_UVI_MENU_CLASSES = frozenset({"Menu", "MultiStateButton"})
+_UVI_CONSTRUCTOR_CLASSES = _UVI_WIDGET_CLASSES | frozenset({"MidiEvent", "MidiSequence"})
+_UVI_CTOR_ASSIGN_RE = re.compile(
+    r"\b(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*[:.]\s*)?"
+    r"(" + "|".join(sorted(_UVI_CONSTRUCTOR_CLASSES, key=len, reverse=True)) + r")\s*(?:\(|\{)"
+)
+_UVI_TASK_RETURN_OWNERS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
+    (re.compile(r"\b(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*browseForFile\s*\("), ("AsyncBrowseForFileTask", "AsyncTask")),
+    (re.compile(r"\b(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:loadData|loadTextData)\s*\("), ("AsyncDataLoadTask", "AsyncTask")),
+    (re.compile(r"\b(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:saveData|saveTextData|saveMidi)\s*\("), ("AsyncDataSaveTask", "AsyncTask")),
+    (re.compile(r"\b(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*listFiles\s*\("), ("AsyncListFilesTask", "AsyncTask")),
+    (re.compile(r"\b(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*loadMidi\s*\("), ("AsyncMidiFileLoadTask", "AsyncTask")),
+    (re.compile(r"\b(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*createMidiFile\s*\("), ("MidiSequence", "AsyncMidiFileLoadTask", "AsyncTask")),
+    (re.compile(r"\b(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:purge|unpurge|loadSample|setPlaybackOptions)\s*\("), ("AsyncTask",)),
+)
+
+
+def _is_uvi_class_member_wired(
+    owner: str,
+    mem: str,
+    prelude_clean: str,
+    widgets_clean: str,
+    lua_fns_defined: dict[str, list[str]],
+) -> bool:
+    """Owner-qualified L1 wiring check for `uvi.lua.classes` (`Owner.member`)."""
+    lua_clean = prelude_clean + "\n" + widgets_clean
+    if mem == owner:
+        return (
+            f'"{owner}"' in prelude_clean
+            or f"init.{owner}" in widgets_clean
+            or f"{owner}.{owner}" in lua_fns_defined
+            or bool(re.search(rf"\b{re.escape(owner)}\s*=", lua_clean))
+        )
+    if mem in ("Type", "Parameters"):
+        return bool(
+            re.search(rf"\b{re.escape(owner)}\s*\.\s*{re.escape(mem)}\s*=", prelude_clean)
+            or re.search(rf"\b{re.escape(owner)}\s*=\s*\{{[^}}]*\b{re.escape(mem)}\s*=", prelude_clean, re.S)
+        )
+    if owner.startswith("Async"):
+        if mem == "cancel":
+            return (
+                f"{owner}:cancel" in lua_fns_defined
+                or f"{owner}.cancel" in lua_fns_defined
+                or (f"{owner} = task_class()" in prelude_clean and "Task:cancel" in lua_fns_defined)
+            )
+        return bool(
+            re.search(rf"make_task\s*\(\s*{re.escape(owner)}\s*,\s*\{{[^}}]*\b{re.escape(mem)}\s*=", prelude_clean)
+        )
+    if owner == "MidiSequence":
+        return f"MidiSequence:{mem}" in lua_fns_defined or f"MidiSequence.{mem}" in lua_fns_defined
+    if owner == "SampledReverb":
+        return f"Element.{mem}" in lua_fns_defined or f"Element:{mem}" in lua_fns_defined
+    if owner in ("Element", "Keygroup", "Oscillator", "SampleBasedOscillator", "SampleMappingOscillator", "SamplePlayer"):
+        if (
+            f"{owner}.{mem}" in lua_fns_defined
+            or f"{owner}:{mem}" in lua_fns_defined
+            or f"Element.{mem}" in lua_fns_defined
+            or f"Element:{mem}" in lua_fns_defined
+        ):
+            return True
+        return bool(re.search(rf'key\s*==\s*"{re.escape(mem)}"', prelude_clean))
+    if owner == "Widget" or owner in _UVI_WIDGET_CLASSES:
+        owner_exists = owner == "Widget" or f'"{owner}"' in prelude_clean or f"init.{owner}" in widgets_clean
+        if not owner_exists:
+            return False
+        if mem == "bind":
+            return owner in _UVI_BINDABLE_CLASSES and "w.bind" in widgets_clean
+        if mem == "toString":
+            return owner == "ParameterValue" and "w.toString" in widgets_clean
+        if mem == "push":
+            return owner == "Button" and "w.push" in widgets_clean
+        if mem == "setRange":
+            return owner in _UVI_RANGE_CLASSES and "w.setRange" in lua_clean
+        if mem == "setLottieAnimation":
+            return owner in _UVI_LOTTIE_CLASSES and "w.setLottieAnimation" in widgets_clean
+        if mem in ("addItem", "setItem", "getText"):
+            return owner in _UVI_MENU_CLASSES and bool(re.search(rf"\b{re.escape(mem)}\s*=", prelude_clean))
+        if mem in ("setStripImage", "setValue", "getValue"):
+            return bool(re.search(rf"\b{re.escape(mem)}\s*=", lua_clean))
+        return bool(re.search(rf'(?:\b{re.escape(mem)}\b|"{re.escape(mem)}")', lua_clean))
+    return (
+        f"{owner}.{mem}" in lua_fns_defined
+        or f"{owner}:{mem}" in lua_fns_defined
+    )
+
+
+def _infer_uvi_lua_var_owners(lua_code: str) -> dict[str, set[str]]:
+    """Infer receiver class ownership `var_name -> {OwnerClass, ...}` in comment-stripped Lua."""
+    owners: dict[str, set[str]] = collections.defaultdict(set)
+    owners["Program"].add("Element")
+    for m in _UVI_CTOR_ASSIGN_RE.finditer(lua_code):
+        var, cls = m.group(1), m.group(2)
+        owners[var].add(cls)
+        if cls in _UVI_WIDGET_CLASSES and cls != "ParameterValue":
+            owners[var].add("Widget")
+    for rx, cls_list in _UVI_TASK_RETURN_OWNERS:
+        for m in rx.finditer(lua_code):
+            owners[m.group(1)].update(cls_list)
+    # Callback parameters on async loaders/listers
+    for m in re.finditer(r"\b(?:loadData|loadTextData)\s*\([^,]+,\s*function\s*\(\s*\w+\s*,\s*(\w+)", lua_code):
+        owners[m.group(1)].update(("AsyncDataLoadTask", "AsyncTask"))
+    for m in re.finditer(r"\blistFiles\s*\([^)]*function\s*\(\s*(\w+)", lua_code):
+        owners[m.group(1)].update(("AsyncListFilesTask", "AsyncTask"))
+    for m in re.finditer(r"\bloadMidi\s*\([^)]*function\s*\(\s*(\w+)", lua_code):
+        owners[m.group(1)].update(("AsyncMidiFileLoadTask", "AsyncTask"))
+    for m in re.finditer(r"\b(?:saveData|saveTextData|saveMidi)\s*\([^)]*function\s*\(\s*(\w+)", lua_code):
+        owners[m.group(1)].update(("AsyncDataSaveTask", "AsyncTask"))
+    # Program hierarchy assignments
+    for m in re.finditer(r"\b(?:local\s+)?(\w+)\s*=\s*[\w.\[\]]+\.layers\[[^\]]+\]", lua_code):
+        owners[m.group(1)].add("Element")
+    for m in re.finditer(r"\b(?:local\s+)?(\w+)\s*=\s*[\w.\[\]]+\.keygroups\[[^\]]+\]", lua_code):
+        owners[m.group(1)].update(("Keygroup", "Element"))
+    for m in re.finditer(
+        r"\b(?:local\s+)?(\w+)\s*=\s*[\w.\[\]]+\.(?:oscillators\[[^\]]+\]|findOscillator\([^)]*\))",
+        lua_code,
+    ):
+        v = m.group(1)
+        owners[v].update(("Element", "Oscillator", "SampleBasedOscillator", "SamplePlayer"))
+        if re.search(
+            rf"\b{re.escape(v)}\s*:\s*(?:loadMapping|getNumZones|getLoadingStatus|purgeZones|unpurgeZones|waitForLoading)\b"
+            rf"|SampleMappingOscillator\s*\.\s*\w+\s*\(\s*{re.escape(v)}\b",
+            lua_code,
+        ):
+            owners[v].add("SampleMappingOscillator")
+    for m in re.finditer(
+        r"\b(?:local\s+)?(\w+)\s*=\s*[\w.\[\]]+\.(?:inserts\[[^\]]+\]|effects\[[^\]]+\]|findFilter\([^)]*\)|findModulator\([^)]*\))",
+        lua_code,
+    ):
+        v = m.group(1)
+        owners[v].add("Element")
+        if re.search(rf"\b{re.escape(v)}\s*:\s*loadImpulse\s*\(", lua_code):
+            owners[v].add("SampledReverb")
+    return owners
+
+
+def _test_proves_uvi_class_member(
+    lua_code: str,
+    var_owners: dict[str, set[str]],
+    owner: str,
+    mem: str,
+) -> bool:
+    """Strictly owner-qualified L2 proof check for `Owner.member` (blocks cross-class false matches)."""
+    if mem == owner:
+        return bool(
+            re.search(
+                rf"(?:^|[^.\w])(?:[A-Za-z_][A-Za-z0-9_]*\s*:\s*)?{re.escape(owner)}\s*(?:\(|\{{)",
+                lua_code,
+            )
+        )
+    # 1. Explicit static / class-qualified access `Owner.mem` or `Owner:mem`
+    if re.search(rf"\b{re.escape(owner)}\s*[.:]\s*{re.escape(mem)}\b", lua_code):
+        return True
+    # 2. Constructor table field `Owner { ..., mem = ... }` (or `Widget` base field on any widget ctor)
+    ctor_classes = _UVI_WIDGET_CLASSES if owner == "Widget" else ({owner} if owner in _UVI_CONSTRUCTOR_CLASSES else set())
+    for ccls in ctor_classes:
+        for cm in re.finditer(rf"\b{re.escape(ccls)}\s*\{{([^}}]+)\}}", lua_code, re.S):
+            if re.search(rf"\b{re.escape(mem)}\s*=", cm.group(1)):
+                return True
+    # 3. Instance method / property read or write `v:mem(...)`, `v.mem = ...`, `v.mem` where `owner in var_owners[v]`
+    owned_vars = [v for v, oset in var_owners.items() if owner in oset]
+    for v in owned_vars:
+        if re.search(rf"\b{re.escape(v)}\s*[.:]\s*{re.escape(mem)}\b", lua_code):
+            return True
+    # 4. Chained Program tree expressions (`Program.layers[1]:setParameter(...)`, `...oscillators[1].sampleInfo`)
+    if owner == "Element" and re.search(rf"\bProgram(?:\.[\w\[\]]+)*\s*[.:]\s*{re.escape(mem)}\b", lua_code):
+        return True
+    if owner in ("Oscillator", "SampleBasedOscillator", "SamplePlayer") and re.search(
+        rf"\.oscillators\[[^\]]+\]\s*[.:]\s*{re.escape(mem)}\b", lua_code
+    ):
+        return True
+    return False
+
+
+_MULTI_FORMAT_TEST_RES: dict[str, re.Pattern[str]] = {
+    "toontrack": re.compile(r"crates/format/toontrack/|toontrack_kit\.rs|\bkontra_format_toontrack\b|\.sdx\b|\.ezx\b"),
+    "ample": re.compile(r"crates/format/ample/|\bkontra_format_ample\b|\.acpf\b|\.ascf\b|_DBConfig\.cf\b"),
+    "sfz": re.compile(r"crates/format/sfz/|sfz_loading\.rs|\bkontra_format_sfz\b|\.sfz\b|<region>"),
+    "sf2": re.compile(r"crates/format/sf2/|\bkontra_format_sf2\b|\ban_sf2_|\.sf2\b"),
+    "decentsampler": re.compile(r"crates/format/decentsampler/|\bkontra_format_decentsampler\b|\.dspreset\b|\.dslibrary\b|<DecentSampler\b"),
+    "hydrogen": re.compile(r"crates/format/hydrogen/|\bkontra_format_hydrogen\b|\.h2drumkit\b|drumkit\.xml\b|<drumkit_info\b"),
+    "native": re.compile(r"crates/format/native/|\bkontra_format_native\b|\bnative_kontra_|a_native_kontra_|\.kontra\b"),
+}
+
+
+def _evaluate_secondary_format_rows(
+    repo_root: pathlib.Path,
+    fmt: str,
+    real_tests: list[rust_scan.TestFunctionRef],
+    test_hashes: dict[str, str],
+) -> list[tuple[str, str, str, bool, dict[str, str] | None, str]]:
+    """Evaluate machine-attested L0-L2 parity rows for non-Kontakt/non-UVI sampler format `fmt`."""
+    crate_dir = repo_root / "crates/format" / fmt / "src"
+    if not crate_dir.is_dir():
+        return []
+    fmt_src = "\n".join(
+        rust_scan.strip_rust_comments(p.read_text(encoding="utf-8", errors="ignore"))
+        for p in sorted(crate_dir.rglob("*.rs"))
+        if p.name != "tests.rs"
+    )
+    inst_path = repo_root / "crates/app/host/src/instrument.rs"
+    inst_src = (
+        rust_scan.strip_rust_comments(inst_path.read_text(encoding="utf-8", errors="ignore"))
+        if inst_path.is_file()
+        else ""
+    )
+    crate_ident = f"kontra_format_{fmt.replace('-', '_')}::"
+    in_registry = crate_ident in inst_src
+    has_format_impl = ("impl Format for" in fmt_src) and ("fn sniff(" in fmt_src) and ("fn load(" in fmt_src)
+    has_ir_translation = ("Instrument" in fmt_src) and ("zones" in fmt_src or "Zone" in fmt_src) and ("groups" in fmt_src or "Group" in fmt_src)
+
+    rx = _MULTI_FORMAT_TEST_RES.get(
+        fmt,
+        re.compile(rf"crates/format/{re.escape(fmt)}/|\b{re.escape(crate_ident)}"),
+    )
+    l2_match: dict[str, str] | None = None
+    for t in real_tests:
+        if rx.search(t.file) or rx.search(t.body):
+            l2_match = {
+                "test_id": f"{t.file}::{t.fn_name}",
+                "source_sha256": test_hashes.get(t.file, ""),
+            }
+            break
+
+    label = fmt.capitalize()
+    return [
+        (
+            f"{fmt}.format.registry_sniff_scan",
+            "format.loader",
+            f"{label} Format Sniff, Scan & Container Loader",
+            in_registry and has_format_impl,
+            l2_match if (in_registry and has_format_impl) else None,
+            "" if (in_registry and has_format_impl) else f"{fmt} missing Format impl or host registry entry",
+        ),
+        (
+            f"{fmt}.format.ir_plan_translation",
+            "format.translation",
+            f"{label} IR Zone, Group & Envelope/DSP Translation",
+            has_ir_translation,
+            l2_match if has_ir_translation else None,
+            "" if has_ir_translation else f"{fmt} missing IR zone/group translation",
+        ),
+        (
+            f"{fmt}.host.rack_playback",
+            "host.runtime",
+            f"{label} Host Rack Real-Time Engine Playback",
+            in_registry and has_format_impl and has_ir_translation,
+            l2_match if (in_registry and has_format_impl and has_ir_translation) else None,
+            "" if (in_registry and has_format_impl and has_ir_translation) else f"{fmt} not wired into Rack::load",
+        ),
+    ]
+
+
 def _find_matching_test(
     tests: list[rust_scan.TestFunctionRef],
     file_hashes: dict[str, str],
@@ -761,7 +1086,7 @@ def compute_ledger(
     }
 
     # Corpus cleanliness for L4 (currently 0/11 Kontakt and 0/660 UVI unless corpus-census proves 100%)
-    corpus_clean_fmt: dict[str, bool] = {"kontakt": False, "uvi": False}
+    corpus_clean_fmt: dict[str, bool] = {fmt: False for fmt in _discover_sampler_formats(repo_root)}
     for r in _read_tsv(repo_root / "docs/parity/snapshots/corpus-census.tsv"):
         if r.get("check") == "clean":
             fmt = r.get("format", "").lower()
@@ -1042,23 +1367,24 @@ def compute_ledger(
             l2 = _find_matching_test(uvi_lua_tests, test_hashes, rx)
         add_entry(sid, "uvi", "lua.globals", name, wired, l2, disq, "uvi.lua_globals", name)
 
-    # 3. UVI Lua Class Members (200)
+    # 3. UVI Lua Class Members (200) — strictly owner-qualified L1 wiring & L2 receiver proofs
+    uvi_lua_test_owners = [(t, _infer_uvi_lua_var_owners(t.body)) for t in uvi_lua_tests]
     for cls in u_abi["lua_classes"]:
         owner = cls["name"]
         for mem in cls["members"]:
             full = f"{owner}.{mem}"
             sid = f"uvi.lua.class.{full}"
-            defined = (
-                mem in lua_fns_defined
-                or f"{owner}.{mem}" in lua_fns_defined
-                or f"{owner}:{mem}" in lua_fns_defined
-                or bool(re.search(rf'(?:\b{re.escape(mem)}\s*=|"{re.escape(mem)}")', lua_clean))
-            )
+            defined = _is_uvi_class_member_wired(owner, mem, prelude_clean, widgets_clean, lua_fns_defined)
             l2 = None
             if defined:
-                rx = re.compile(rf"[:.]\s*{re.escape(mem)}\s*\(")
-                l2 = _find_matching_test(uvi_lua_tests, test_hashes, rx)
-            add_entry(sid, "uvi", "lua.classes", full, defined, l2, "", "uvi.lua_members", mem)
+                for t, vowners in uvi_lua_test_owners:
+                    if _test_proves_uvi_class_member(t.body, vowners, owner, mem):
+                        l2 = {
+                            "test_id": f"{t.file}::{t.fn_name}",
+                            "source_sha256": test_hashes.get(t.file, ""),
+                        }
+                        break
+            add_entry(sid, "uvi", "lua.classes", full, defined, l2, "", "uvi.lua_members", full)
 
     # 4. UVI Official XML Elements (182)
     for item in u_abi["xml_elements"]:
@@ -1077,6 +1403,16 @@ def compute_ledger(
                 l2 = _find_matching_test(uvi_lua_tests, test_hashes, lua_rx)
         add_entry(sid, "uvi", "xml.elements", name, wired, l2, disq, "uvi.xml_elements", name)
 
+    # ---------------- DYNAMIC MULTI-FORMAT EVALUATION ----------------
+    all_formats = _discover_sampler_formats(repo_root)
+    for fmt in all_formats:
+        if fmt in ("kontakt", "uvi"):
+            continue
+        for f_sid, f_cat, f_name, f_wired, f_l2, f_disq in _evaluate_secondary_format_rows(
+            repo_root, fmt, real_tests, test_hashes
+        ):
+            add_entry(f_sid, fmt, f_cat, f_name, f_wired, f_l2, f_disq, f"{fmt}.format", f_name)
+
     # Summaries
     def summarize(subset: list[dict[str, Any]]) -> dict[str, Any]:
         c = collections.Counter(e["tier"] for e in subset)
@@ -1090,11 +1426,16 @@ def compute_ledger(
             "pct_L4": round(100.0 * c["L4"] / total, 1) if total else 0.0,
         }
 
+    active_formats = [fmt for fmt in all_formats if any(e["format"] == fmt for e in entries)]
+    for fmt in sorted({e["format"] for e in entries}):
+        if fmt not in active_formats:
+            active_formats.append(fmt)
+
     by_format = {
-        fmt: summarize([e for e in entries if e["format"] == fmt]) for fmt in ("kontakt", "uvi")
+        fmt: summarize([e for e in entries if e["format"] == fmt]) for fmt in active_formats
     }
     by_category: dict[str, dict[str, Any]] = {}
-    for fmt in ("kontakt", "uvi"):
+    for fmt in active_formats:
         cats = sorted({e["category"] for e in entries if e["format"] == fmt})
         for cat in cats:
             by_category[f"{fmt}.{cat}"] = summarize(
@@ -1394,8 +1735,9 @@ def render_ledger_markdown(ledger_data: dict[str, Any]) -> str:
             f"{s['pct_L2_plus']:.1f}% | {s['pct_L3_plus']:.1f}% |"
         )
 
-    for fmt, title in (("kontakt", "**Kontakt 8.13 Total**"), ("uvi", "**UVI Workstation 4.0.9 Total**")):
-        lines.append(fmt_row(title, summ["by_format"][fmt]))
+    for fmt, fmt_s in summ["by_format"].items():
+        title = _FORMAT_TITLES.get(fmt, f"**{fmt.capitalize()} Total**")
+        lines.append(fmt_row(title, fmt_s))
         for cat_key, cat_s in summ["by_category"].items():
             if cat_key.startswith(fmt + "."):
                 lines.append(fmt_row(f"  `{cat_key}`", cat_s))
@@ -1567,10 +1909,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     data = write_ledger(KONTRA_ROOT, receipts_dir=rdir)
-    for fmt in ("kontakt", "uvi"):
-        s = data["summary"]["by_format"][fmt]
+    for fmt, s in data["summary"]["by_format"].items():
         print(
-            f"{fmt:8s}: total={s['total']:4d}  L0={s['L0']:4d}  L1={s['L1']:4d}  L2={s['L2']:4d}  L3={s['L3']:4d}  L4={s['L4']:4d}  (L2+={s['pct_L2_plus']}%)"
+            f"{fmt:14s}: total={s['total']:4d}  L0={s['L0']:4d}  L1={s['L1']:4d}  L2={s['L2']:4d}  L3={s['L3']:4d}  L4={s['L4']:4d}  (L2+={s['pct_L2_plus']}%)"
         )
     return 0
 

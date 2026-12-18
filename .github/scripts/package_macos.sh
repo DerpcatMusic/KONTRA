@@ -27,7 +27,8 @@ PY
 for bundle in \
   Library/Audio/Plug-Ins/CLAP/KONTRA.clap \
   Library/Audio/Plug-Ins/VST3/KONTRA.vst3 \
-  Library/Audio/Plug-Ins/Components/KONTRA.component; do
+  Library/Audio/Plug-Ins/Components/KONTRA.component \
+  Applications/KONTRA.app; do
   binary="$stage/payload/$bundle/Contents/MacOS/KONTRA"
   lipo "$binary" -verify_arch arm64 x86_64
   codesign --force --sign "$APPLE_DEVELOPER_ID_APPLICATION" --keychain "$APPLE_SIGNING_KEYCHAIN" \
@@ -56,6 +57,7 @@ with open(path, 'wb') as output:
     plistlib.dump(components, output)
 PY
 pkgbuild --root "$stage/payload" --component-plist "$work/components.plist" \
+  --scripts "$(dirname "$0")/macos_installer" \
   --identifier audio.matari.kontra.installer --version "$version" --install-location / \
   --ownership recommended "$work/unsigned.pkg"
 productsign --sign "$APPLE_DEVELOPER_ID_INSTALLER" --keychain "$APPLE_SIGNING_KEYCHAIN" \
@@ -80,7 +82,8 @@ info = json.loads((stage / 'build-info.json').read_text())
 accepted = json.loads(notary.read_text())
 paths = ['Library/Audio/Plug-Ins/CLAP/KONTRA.clap/Contents/MacOS/KONTRA',
          'Library/Audio/Plug-Ins/VST3/KONTRA.vst3/Contents/MacOS/KONTRA',
-         'Library/Audio/Plug-Ins/Components/KONTRA.component/Contents/MacOS/KONTRA']
+         'Library/Audio/Plug-Ins/Components/KONTRA.component/Contents/MacOS/KONTRA',
+         'Applications/KONTRA.app/Contents/MacOS/KONTRA']
 info.update(targets=['aarch64-apple-darwin', 'x86_64-apple-darwin'], id=accepted['id'],
             status=accepted['status'], stapled=True, signatures_verified=True,
             package_sha256=hashlib.sha256(package.read_bytes()).hexdigest(),

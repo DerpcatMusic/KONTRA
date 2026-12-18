@@ -271,8 +271,47 @@ static FILTER_EFFECT_MODEL: FnEffectModel = FnEffectModel {
         let kind_i = kind_f.round() as i32;
         let mut kind = current.kind.clone();
         if let ir::EffectKind::Filter(f) = &mut kind {
+            let prev_ladder = f.ladder;
             if let Some(updated) = crate::laws::filter(kind_i, lp_cutoff, resonance, gain) {
-                f.hz = updated.hz;
+                let new_ladder = match (prev_ladder, updated.ladder) {
+                    (
+                        Some(ir::Ladder::DualSkf {
+                            hp_res, parallel, ..
+                        }),
+                        Some(ir::Ladder::DualSkf { lp_res, drive, .. }),
+                    ) => Some(ir::Ladder::DualSkf {
+                        hp_hz: crate::laws::filter_note_hz(hp_cutoff),
+                        hp_res,
+                        lp_res,
+                        drive,
+                        parallel,
+                    }),
+                    (
+                        Some(ir::Ladder::Monark {
+                            mode: old_mode,
+                            fm,
+                            feedback_type,
+                            feedback,
+                        }),
+                        upd,
+                    ) => {
+                        let mode = match upd {
+                            Some(ir::Ladder::Monark { mode: m, .. }) => m,
+                            _ => old_mode,
+                        };
+                        Some(ir::Ladder::Monark {
+                            mode,
+                            fm,
+                            feedback_type,
+                            feedback,
+                        })
+                    }
+                    (_, upd) => upd,
+                };
+                *f = ir::Filter {
+                    ladder: new_ladder,
+                    ..updated
+                };
             }
             let hp_val = crate::laws::filter_note_hz(hp_cutoff);
             if let Some(ir::Ladder::SimpleLpHp { hp_hz } | ir::Ladder::DualSkf { hp_hz, .. }) =
@@ -824,6 +863,20 @@ fn filter_model(s: &mut Slot) -> Option<ir::KnobModel> {
             f(8).unwrap_or(0.0),
             f(4).unwrap_or(0.0),
             f(16).unwrap_or(0.0),
+        )
+    } else if matches!(kind, 140..=143) && rest.len() >= 24 {
+        (
+            f(4).unwrap_or(0.5),
+            0.0,
+            f(8).unwrap_or(0.0),
+            f(12).unwrap_or(0.0),
+        )
+    } else if matches!(kind, 30..=41 | 63..=65 | 70 | 71) {
+        (
+            f(4).unwrap_or(0.5),
+            0.0,
+            f(8).unwrap_or(0.0),
+            f(0).unwrap_or(0.0),
         )
     } else {
         (f(0).unwrap_or(0.5), 0.0, f(4).unwrap_or(0.0), 0.0)
@@ -1438,28 +1491,26 @@ pub(crate) fn program(program: &Program, impulses: &mut Impulses, notes: &mut No
                 // KT-22: v0x12 carries two trailing flag bytes: phase invert
                 // (`unknown_tail[0]`) and L/R swap (`unknown_tail[1]`), applied
                 // after the bus's insert rack and before volume/pan. A bus routed
-                // to a host output (`output != -1`) skips the instrument racks.
-                // Output n > 0 is stem n, which skips them here too; output 0 is
-                // the main stem, which still runs them, so it is reported.
+                // to a direct host output (`output >= 0`) skips the instrument racks
+                // (stem `0` via `Bus::DIRECT_MAIN`, stems `1..16` directly).
                 let (mut phase_invert, mut swap_lr) = (false, false);
-                let output = params
-                    .as_ref()
-                    .and_then(|p| {
-                        if p.output == -2 {
-                            Some(ir::Bus::BYPASS_INSERTS)
-                        } else {
-                            u8::try_from(p.output).ok().filter(|&o| o < 16)
+                let (to_main, output) = match params.as_ref().map_or(-1, |p| p.output) {
+                    -2 => (false, ir::Bus::BYPASS_INSERTS),
+                    -1 => (true, 0),
+                    0 => (false, ir::Bus::DIRECT_MAIN),
+                    o => match u8::try_from(o).ok().filter(|&s| s < 16) {
+                        Some(s) => (true, s),
+                        None => {
+                            notes.add(
+                                ir::Impact::Audible,
+                                "instrument bus output routing",
+                                format!("{at} to output {o}"),
+                            );
+                            (true, 0)
                         }
-                    })
-                    .unwrap_or(0);
+                    },
+                };
                 if let Some(p) = &params {
-                    if !matches!(p.output, -1 | -2) && output == 0 {
-                        notes.add(
-                            ir::Impact::Audible,
-                            "instrument bus output routing",
-                            format!("{at} to output {}", p.output),
-                        );
-                    }
                     phase_invert = p.unknown_tail.first().is_some_and(|&b| b != 0);
                     swap_lr = p.unknown_tail.get(1).is_some_and(|&b| b != 0);
                     if let Some(rest) = p.unknown_tail.get(2..)
@@ -1481,7 +1532,7 @@ pub(crate) fn program(program: &Program, impulses: &mut Impulses, notes: &mut No
                         .as_ref()
                         .map_or(0.0, |p| crate::translate::db(p.volume)),
                     pan: params.as_ref().map_or(0.0, |p| p.pan.clamp(-1.0, 1.0)),
-                    to_main: true,
+                    to_main,
                     output,
                     ..ir::Bus::new("")
                 });
@@ -2050,14 +2101,12 @@ mod tests {
         let routed = program(&make_program(2, &[0, 0, 0, 0]), &mut impulses, &mut notes2);
         assert!(notes2.finish().is_empty());
         assert_eq!(routed.buses[0].output, 2);
-        // Output 0 is the main stem, which still runs the instrument racks.
+        // Output 0 is direct host stem 0 (`Bus::DIRECT_MAIN`), skipping instrument racks with no loss.
         let mut notes3 = Notes::default();
         let main = program(&make_program(0, &[0, 0, 0, 0]), &mut impulses, &mut notes3);
-        assert_eq!(main.buses[0].output, 0);
-        let diags = notes3.finish();
-        assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].impact, ir::Impact::Audible);
-        assert_eq!(diags[0].feature, "instrument bus output routing");
+        assert_eq!(main.buses[0].output, ir::Bus::DIRECT_MAIN);
+        assert!(!main.buses[0].to_main);
+        assert!(notes3.finish().is_empty());
     }
 
     fn render_slot(
@@ -2779,6 +2828,38 @@ mod tests {
                 ..
             })
         ));
+        // Verify filter_model saved [lp, hp, hq, kind, res, gain] in right byte order for Ladder 33
+        // (ldr_pub was [gain=0.0, cutoff=0.5, res=0.4]) and FILTER_EFFECT_MODEL updates damping & hz!
+        assert!(
+            (ldr_m.saved[0] - 0.5).abs() < 1e-5,
+            "saved lp_cutoff={}",
+            ldr_m.saved[0]
+        );
+        assert!(
+            (ldr_m.saved[4] - 0.4).abs() < 1e-5,
+            "saved resonance={}",
+            ldr_m.saved[4]
+        );
+        let res_hi = ldr_m
+            .build_effect(&[0.75, 0.0, 1.0, 33.0, 0.9, 0.2], &hq_on)
+            .expect("res & cutoff update");
+        match (&hq_on.kind, &res_hi.kind) {
+            (ir::EffectKind::Filter(f0), ir::EffectKind::Filter(f1)) => {
+                assert!(
+                    f1.hz > f0.hz * 1.5,
+                    "hz must update: {} -> {}",
+                    f0.hz,
+                    f1.hz
+                );
+                assert!(
+                    (f1.damping[0] - f0.damping[0]).abs() > 1e-3,
+                    "damping must update with resonance: {:?} vs {:?}",
+                    f0.damping,
+                    f1.damping
+                );
+            }
+            _ => panic!("expected Filter"),
+        }
 
         // Monark LP4 (kind 142): i32 variant at 0, f(4)=cut, f(8)=res, f(12)=gain, f(16)=fm, f(20)=fb, i32(24)=fb_type
         let mut mon_pub = 142i32.to_le_bytes().to_vec();

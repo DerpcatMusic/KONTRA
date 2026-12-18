@@ -1,10 +1,13 @@
 """Offline tests for change filtering, stable gate and snapshot dependencies."""
+import glob
 import itertools
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import textwrap
+import tomllib
 import unittest
 
 from ci_changes import build_relevant, changed_code
@@ -61,11 +64,34 @@ class Gates(unittest.TestCase):
             result = subprocess.run(["bash", "-e", "-c", gate], env=env)
             self.assertEqual(result.returncode == 0, checks == v3 == "success")
 
+    def test_v3_verify_covers_every_workspace_and_format_vendor_crate(self):
+        ws_toml = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
+        excludes = set(ws_toml.get("exclude", []))
+        expected = {"ni-file", "ncw", "uvi-file"}
+        for pattern in ws_toml["members"]:
+            for rel in glob.glob(str(ROOT / pattern)):
+                rel_path = Path(rel).relative_to(ROOT).as_posix()
+                if rel_path in excludes:
+                    continue
+                manifest = Path(rel) / "Cargo.toml"
+                if manifest.is_file():
+                    data = tomllib.loads(manifest.read_text())
+                    if "package" in data:
+                        expected.add(data["package"]["name"])
+
+        v3_verify = (ROOT / ".github/workflows/v3-verify.yml").read_text()
+        covered = {
+            pkg
+            for matrix_line in re.findall(r'crates:\s*"([^"]+)"', v3_verify)
+            for pkg in re.findall(r"-p\s+([A-Za-z0-9_-]+)", matrix_line)
+        }
+        self.assertEqual(expected - covered, set())
+        self.assertIn("--manifest-path vendor/ni-file/Cargo.toml -p ni-file", v3_verify)
+
     def test_release_uses_v3_verification(self):
         release = (ROOT / ".github/workflows/release.yml").read_text()
-        # A release twice a day when something merged, and on demand.
-        self.assertIn("  schedule:\n    - cron: '0 6,18 * * *'", release)
-        self.assertIn('"$pending" -lt 1', release)
+        # Triggered when plugin/Cargo.toml version changes on main, and on demand.
+        self.assertIn("on:\n  push:\n    branches: [main]\n    paths: [plugin/Cargo.toml]", release)
         self.assertIn("  workflow_dispatch:", release)
         self.assertNotIn("gh release delete", release)
         self.assertIn("uses: ./.github/workflows/v3-verify.yml", release)
@@ -77,7 +103,15 @@ class Gates(unittest.TestCase):
         self.assertIn("artifact-ids:", publish)
         self.assertNotIn("pattern: release-", publish)
         self.assertIn("cargo moose build --clap --vst3 -p kontra-plugin", release)
+        self.assertIn("--write-app-bundle \"target/bundles/${{ matrix.target }}/KONTRA.app\"", release)
+        self.assertIn('"$bundles/KONTRA.app"', release)
+        self.assertIn("compatibility/KONTRA.app", release)
+        self.assertIn("/Applications/KONTRA.app", release)
         self.assertIn("gh release create", release)
+
+        release_meta = tomllib.loads((ROOT / "release.toml").read_text())["release"]
+        self.assertEqual(release_meta["macos_formats"], ["CLAP", "VST3", "AU", "Standalone"])
+
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         self.assertIn("uses: ./.github/workflows/v3-verify.yml", ci)
         self.assertNotIn("sampler-", ci)

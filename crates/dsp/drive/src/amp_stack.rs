@@ -250,7 +250,7 @@ impl AmpStack {
             resonance: shelf(100.0, 0.0, 0.7, Side::Low, rate),
             tone_cut: low_pass(18_000.0, 0.707, rate),
             geq: GEQ_BANDS_HZ.map(|hz| peak(hz, 1.4, 0.0, rate)),
-            dc: DcBlocker::new(0.998),
+            dc: DcBlocker::at_rate(0.998, rate, 2),
             bias_env: [0.0; 2],
             slew_y: [0.0; 2],
             overdrive,

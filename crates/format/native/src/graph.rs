@@ -229,6 +229,7 @@ pub(super) fn map_graph(spec: &AudioGraphSpec) -> ir::AudioGraph {
                         gain,
                         octaves,
                         q_octaves,
+                        band_2v1: false,
                     }),
                     bypass,
                     output,

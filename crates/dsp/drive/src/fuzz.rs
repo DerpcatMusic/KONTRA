@@ -1,13 +1,9 @@
 //! Vintage germanium/silicon [`Fuzz`] and cascaded diode [`BigFuzz`] distortion DSP.
-
+use crate::stage::DcBlocker;
 use kontra_dsp_core::eq::{Side, shelf};
 use kontra_dsp_core::math::{fast_exp2_f32, fast_tanh_f32};
 use kontra_dsp_core::{Biquad, Halfband, Smoother, flush_f32 as flush32, high_pass, low_pass};
-
-use crate::stage::DcBlocker;
-
 const SMOOTH_TAU_S: f32 = 0.005;
-
 /// Parameters for [`Fuzz`] (two-transistor vintage Fuzz Face / Tone Bender topology).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FuzzSettings {
@@ -28,7 +24,6 @@ pub struct FuzzSettings {
     /// Collapse stereo input to dual-mono processing.
     pub mono: bool,
 }
-
 impl Default for FuzzSettings {
     fn default() -> Self {
         Self {
@@ -43,7 +38,6 @@ impl Default for FuzzSettings {
         }
     }
 }
-
 /// 2x-oversampled asymmetric transistor fuzz with optional voltage-starved gating.
 #[derive(Clone, Debug)]
 pub struct Fuzz {
@@ -64,7 +58,6 @@ pub struct Fuzz {
     level_target: f32,
     mix_target: f32,
 }
-
 impl Fuzz {
     /// Creates a new [`Fuzz`] pedal at `rate` Hz.
     #[must_use]
@@ -89,7 +82,7 @@ impl Fuzz {
                 Side::High,
                 rate,
             ),
-            dc: DcBlocker::new(0.996),
+            dc: DcBlocker::at_rate(0.996, rate, 2),
             gain: Smoother::new(gain_target, SMOOTH_TAU_S, rate_f),
             bias: Smoother::new(bias_target, SMOOTH_TAU_S, rate_f),
             level: Smoother::new(level_target, SMOOTH_TAU_S, rate_f),
@@ -100,7 +93,6 @@ impl Fuzz {
             mix_target,
         }
     }
-
     /// Updates all settings without clearing filter state.
     pub fn set(&mut self, s: FuzzSettings) {
         if self.s == s {
@@ -128,26 +120,22 @@ impl Fuzz {
             self.rate,
         ));
     }
-
     /// Sets fuzz gain (`0.0..=1.0`).
     pub fn set_gain(&mut self, gain: f32) {
         self.s.gain = gain;
         self.gain_target = 2.0 * fast_exp2_f32(5.5 * gain.clamp(0.0, 1.0));
     }
-
     /// Sets tone low-pass openness (`0.0..=1.0`).
     pub fn set_tone(&mut self, tone: f32) {
         self.s.tone = tone;
         self.tone_lpf
             .retune(&low_pass(tone_hz(tone), 0.707, self.rate));
     }
-
     /// Sets transistor bias/gate asymmetry (`0.0..=1.0`).
     pub fn set_bias(&mut self, bias: f32) {
         self.s.bias = bias;
         self.bias_target = bias.clamp(0.0, 1.0);
     }
-
     /// Clears internal filter and oversampler states.
     pub fn reset(&mut self) {
         self.oversample.reset();
@@ -161,7 +149,6 @@ impl Fuzz {
         self.level.snap(self.level_target);
         self.mix.snap(self.mix_target);
     }
-
     /// Processes stereo audio in place with zero allocations.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         if io.is_empty() {
@@ -169,14 +156,12 @@ impl Fuzz {
         }
         const CHUNK: usize = 64;
         let mut dry = [[0.0f32; 2]; CHUNK];
-
         for chunk in io.chunks_mut(CHUNK) {
             let n = chunk.len();
             let Some(dry_slice) = dry.get_mut(..n) else {
                 continue;
             };
             dry_slice.copy_from_slice(chunk);
-
             if self.s.mono {
                 for f in chunk.iter_mut() {
                     let m = 0.5 * (f[0] + f[1]);
@@ -184,13 +169,11 @@ impl Fuzz {
                 }
             }
             self.pre_hpf.process(chunk);
-
             let (g_t, b_t) = (self.gain_target, self.bias_target);
             let (g_s, b_s) = (&mut self.gain, &mut self.bias);
             let dc = &mut self.dc;
             let mut sub = 0usize;
             let (mut gain, mut bias) = (g_s.get(), b_s.get());
-
             self.oversample.process(chunk, |[xl, xr]| {
                 if (sub & 1) == 0 {
                     gain = g_s.tick(g_t);
@@ -212,7 +195,6 @@ impl Fuzz {
                 };
                 dc.tick_stereo([step(xl), step(xr)])
             });
-
             self.tone_lpf.process(chunk);
             if self.s.bass_db.abs() > 1e-4 {
                 self.bass_shelf.process(chunk);
@@ -230,12 +212,10 @@ impl Fuzz {
         }
     }
 }
-
 #[inline]
 fn tone_hz(tone: f32) -> f32 {
     900.0 * fast_exp2_f32(3.1 * tone.clamp(0.0, 1.0))
 }
-
 /// Parameters for [`BigFuzz`] (Big-Muff-style 4-stage diode clipper + passive mid-scoop tone stack).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BigFuzzSettings {
@@ -256,7 +236,6 @@ pub struct BigFuzzSettings {
     /// Collapse stereo input to dual-mono processing.
     pub mono: bool,
 }
-
 impl Default for BigFuzzSettings {
     fn default() -> Self {
         Self {
@@ -271,7 +250,6 @@ impl Default for BigFuzzSettings {
         }
     }
 }
-
 /// 2x-oversampled Big-Muff-style dual-stage diode fuzz with passive mid-scoop tone network.
 #[derive(Clone, Debug)]
 pub struct BigFuzz {
@@ -296,7 +274,6 @@ pub struct BigFuzz {
     inter_lp: [f32; 2],
     inter_lp_a: f32,
 }
-
 impl BigFuzz {
     /// Creates a new [`BigFuzz`] unit at `rate` Hz.
     #[must_use]
@@ -308,14 +285,12 @@ impl BigFuzz {
         let tone_target = s.tone.clamp(0.0, 1.0);
         let level_target = s.level.clamp(0.0, 2.0);
         let mix_target = s.mix.clamp(0.0, 1.0);
-
         let total_bass_db = (s.bass_db + if s.bass_boost { 3.5 } else { 0.0 }).clamp(-18.0, 18.0);
         let hpf_hz = if total_bass_db > 0.0 {
             (52.0 - 2.0 * total_bass_db).clamp(24.0, 52.0)
         } else {
             52.0
         };
-
         Self {
             s,
             rate,
@@ -331,7 +306,7 @@ impl BigFuzz {
                 Side::High,
                 rate,
             ),
-            dc: DcBlocker::new(0.996),
+            dc: DcBlocker::at_rate(0.996, rate, 2),
             sustain: Smoother::new(sustain_target, SMOOTH_TAU_S, rate_f),
             tone: Smoother::new(tone_target, SMOOTH_TAU_S, rate_f),
             level: Smoother::new(level_target, SMOOTH_TAU_S, rate_f),
@@ -344,7 +319,6 @@ impl BigFuzz {
             inter_lp_a: 1.0 - (-std::f32::consts::TAU * 2400.0 / os_rate).exp(),
         }
     }
-
     /// Updates all settings without clearing filter state.
     pub fn set(&mut self, s: BigFuzzSettings) {
         use kontra_dsp_core::finite_clamp;
@@ -381,19 +355,16 @@ impl BigFuzz {
             ));
         }
     }
-
     /// Sets sustain drive (`0.0..=1.0`).
     pub fn set_sustain(&mut self, sustain: f32) {
         self.s.sustain = sustain;
         self.sustain_target = 2.2 * fast_exp2_f32(5.4 * sustain.clamp(0.0, 1.0));
     }
-
     /// Sets passive tone-stack balance (`0.0..=1.0`; `0.5` yields classic ~850 Hz mid scoop).
     pub fn set_tone(&mut self, tone: f32) {
         self.s.tone = tone;
         self.tone_target = tone.clamp(0.0, 1.0);
     }
-
     /// Resets all filter and oversampler states.
     pub fn reset(&mut self) {
         self.oversample.reset();
@@ -409,7 +380,6 @@ impl BigFuzz {
         self.level.snap(self.level_target);
         self.mix.snap(self.mix_target);
     }
-
     /// Processes stereo audio in place with zero allocations.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         if io.is_empty() {
@@ -419,7 +389,6 @@ impl BigFuzz {
         let mut dry = [[0.0f32; 2]; CHUNK];
         let mut lp_buf = [[0.0f32; 2]; CHUNK];
         let mut hp_buf = [[0.0f32; 2]; CHUNK];
-
         for chunk in io.chunks_mut(CHUNK) {
             let n = chunk.len();
             let (Some(dry_s), Some(lp_s), Some(hp_s)) =
@@ -428,7 +397,6 @@ impl BigFuzz {
                 continue;
             };
             dry_s.copy_from_slice(chunk);
-
             if self.s.mono {
                 for f in chunk.iter_mut() {
                     let m = 0.5 * (f[0] + f[1]);
@@ -436,7 +404,6 @@ impl BigFuzz {
                 }
             }
             self.pre_hpf.process(chunk);
-
             let s_t = self.sustain_target;
             let s_sm = &mut self.sustain;
             let inter_lp = &mut self.inter_lp;
@@ -444,7 +411,6 @@ impl BigFuzz {
             let dc = &mut self.dc;
             let mut sub = 0usize;
             let mut drv = s_sm.get();
-
             self.oversample.process(chunk, |[xl, xr]| {
                 if (sub & 1) == 0 {
                     drv = s_sm.tick(s_t);
@@ -465,12 +431,10 @@ impl BigFuzz {
                 }
                 dc.tick_stereo(out)
             });
-
             lp_s.copy_from_slice(chunk);
             hp_s.copy_from_slice(chunk);
             self.tone_lp.process(lp_s);
             self.tone_hp.process(hp_s);
-
             for ((f, lp), hp) in chunk.iter_mut().zip(lp_s.iter()).zip(hp_s.iter()) {
                 let t = self.tone.tick(self.tone_target);
                 f[0] = (1.0 - t) * lp[0] + t * hp[0];
@@ -492,7 +456,6 @@ impl BigFuzz {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

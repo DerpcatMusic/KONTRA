@@ -1064,7 +1064,12 @@ impl<'a> Builder<'a, '_> {
         } else {
             None
         };
-        for (slot, stat) in layer.takes.iter().take(slots).enumerate() {
+        let seed = laws.randomseed.unwrap_or(laws::DEFAULT_SEED);
+        let order = laws::take_order(slots, pick.cycle && pick.random && split.is_none(), seed);
+        for (slot, take_idx) in order.into_iter().enumerate() {
+            let Some(stat) = layer.takes.get(take_idx) else {
+                continue;
+            };
             let Some(velocities) =
                 split.map_or(Some(velocities.clone()), |s| s.get(slot).cloned().flatten())
             else {
@@ -1370,7 +1375,11 @@ impl<'a> Builder<'a, '_> {
             voice_group,
             off_by: off_by.to_vec(),
             inserts,
-            relays: self.relays(laws),
+            relays: {
+                let raw_pad = name.split(' ').next().unwrap_or(name);
+                let pad_name = raw_pad.rsplit('→').next().unwrap_or(raw_pad);
+                self.relays(pad_name, laws)
+            },
             ..ir::Group::DEFAULT
         }
     }
@@ -1408,8 +1417,9 @@ impl<'a> Builder<'a, '_> {
     }
 
     /// Translates `aftertouchrelay` / `noteoffrelay` + `aftertoucher <pad>`
-    /// into IR [`ir::Relay`] rules (B14, B15).
-    fn relays(&self, laws: &PadLaws) -> Vec<ir::Relay> {
+    /// into IR [`ir::Relay`] rules, applying `TailMute` `TRANSMUTE` `loss` /
+    /// `velloss` velocity attenuation when configured (B14, B15).
+    fn relays(&self, pad_name: &str, laws: &PadLaws) -> Vec<ir::Relay> {
         let on_at = laws.aftertouchrelay == Some(true);
         let on_off = laws.noteoffrelay == Some(true);
         if !on_at && !on_off {
@@ -1418,9 +1428,10 @@ impl<'a> Builder<'a, '_> {
         let Some(target) = laws.aftertoucher.as_deref() else {
             return Vec::new();
         };
-        let Some(key) = self.relay_target_key(target) else {
+        let Some((key, resolved_pad)) = self.relay_target(target) else {
             return Vec::new();
         };
+        let velocity_scale = self.relay_transmute_velocity_scale(pad_name, target, resolved_pad);
         let mut out = Vec::new();
         if on_at {
             out.push(ir::Relay {
@@ -1429,6 +1440,7 @@ impl<'a> Builder<'a, '_> {
                 },
                 key,
                 velocity: None,
+                velocity_scale,
             });
         }
         if on_off {
@@ -1436,14 +1448,64 @@ impl<'a> Builder<'a, '_> {
                 on: ir::RelayOn::NoteOff,
                 key,
                 velocity: None,
+                velocity_scale,
             });
         }
         out
     }
 
-    /// Resolves an `aftertoucher` target pad name to its first MIDI key,
+    /// Finds any active `TRANSMUTE` group governing `pad_name -> target` and
+    /// computes its [`ir::Relay::velocity_scale`] multiplier from `loss` / `velloss`.
+    fn relay_transmute_velocity_scale(
+        &self,
+        pad_name: &str,
+        target: &str,
+        resolved_pad: &str,
+    ) -> Option<f32> {
+        for g in &self.kit.groups {
+            if g.kind.as_deref() != Some("TRANSMUTE")
+                || g.other.iter().any(|n| n.key() == "inactive")
+            {
+                continue;
+            }
+            if g.transmute_meta.loss.is_none() && g.transmute_meta.velloss.is_none() {
+                continue;
+            }
+            let mentions_target =
+                !target.eq_ignore_ascii_case(resolved_pad) && self.group_mentions(g, target, 0);
+            let links_pair = self.group_mentions(g, pad_name, 0)
+                && (self.group_mentions(g, target, 0) || self.group_mentions(g, resolved_pad, 0));
+            if (mentions_target || links_pair)
+                && let Some(scale) =
+                    laws::relay_velocity_scale(g.transmute_meta.loss, g.transmute_meta.velloss)
+            {
+                return Some(scale);
+            }
+        }
+        None
+    }
+
+    fn group_mentions(&self, group: &crate::config::PadGroup, want: &str, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        for m in &group.members {
+            if m.eq_ignore_ascii_case(want) {
+                return true;
+            }
+            if m != &group.name
+                && let Some(sub) = self.kit.groups.iter().find(|g| g.name == *m)
+                && self.group_mentions(sub, want, depth + 1)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Resolves an `aftertoucher` target pad name to `(first_midi_key, pad_name)`,
     /// following `soundsource` indirections (such as `TailMute` tail pads).
-    fn relay_target_key(&self, target: &str) -> Option<u8> {
+    fn relay_target<'b>(&'b self, target: &'b str) -> Option<(u8, &'b str)> {
         let mut cur = target;
         for _ in 0..4 {
             if let Some(p) = self
@@ -1453,7 +1515,7 @@ impl<'a> Builder<'a, '_> {
                 .find(|p| p.name.eq_ignore_ascii_case(cur))
                 && let Some(&key) = p.notes.first()
             {
-                return Some(key);
+                return Some((key, p.name.as_str()));
             }
             if let Some((_, src)) = self
                 .kit
@@ -1467,6 +1529,10 @@ impl<'a> Builder<'a, '_> {
             break;
         }
         None
+    }
+
+    fn relay_target_key(&self, target: &str) -> Option<u8> {
+        self.relay_target(target).map(|(k, _)| k)
     }
 
     fn report_laws(&mut self, pad: &KitPad, pick: laws::Pick, borrows: bool) {

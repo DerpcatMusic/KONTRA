@@ -5,8 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
-use std::time::SystemTime;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 
 use anyhow::{Context, Result};
 use kontra_format::header::AudioHeader;
@@ -14,12 +13,16 @@ use kontra_format::io::{ReadAt, TransformedReader};
 pub(crate) use kontra_format::paths::normalize_virtual_path as normalize;
 use kontra_format::paths::{
     DirCache, normalize_separators, normalize_virtual_path, resolve_case_insensitive_bounded,
-    suffix_match_components,
 };
 use kontra_format::{ProtectionStatus, ProtectionSystem};
 use kontra_ir as ir;
 use uvi_file::access::Namespaces;
-use uvi_file::ufs::{Directory, Member, NeedsMetadataNamespace, Protection, Ufs};
+use uvi_file::ufs::{
+    Directory, Member, NeedsMetadataNamespace, OverlayCacheStamp, OverlayDirectory, OverlayUfs,
+    Protection, Ufs,
+};
+#[cfg(test)]
+use uvi_file::ufs::{STILL, picture_rank};
 
 use crate::Error;
 use crate::program::{Library, Sampled};
@@ -38,31 +41,9 @@ fn is_audio(path: &str) -> bool {
         .is_some_and(|(_, ext)| AUDIO_EXTS.iter().any(|a| ext.eq_ignore_ascii_case(a)))
 }
 
-fn open_directory(path: &Path, ufs: &Ufs) -> std::result::Result<Directory, Error> {
-    let namespace = &Namespaces::native().metadata;
-    match ufs.decode_directory_tree_lazy(namespace, is_audio) {
-        Ok(mut dir) => {
-            // Probe one deferred audio record when no eager mode-2/iLok member was
-            // seen so audio-only mode-2 or iLok banks are classified accurately.
-            let has_protected = dir
-                .files
-                .iter()
-                .any(|m| matches!(m.mode, Protection::Content | Protection::Unknown(_)));
-            if !has_protected
-                && let Some(first_deferred) = dir.files.iter_mut().find(|m| m.offset == 0)
-                && let Ok(resolved) = ufs.resolve_member(first_deferred)
-            {
-                *first_deferred = resolved;
-            }
-            Ok(dir)
-        }
-        Err(err) if err.chain().any(|c| c.is::<NeedsMetadataNamespace>()) => {
-            Err(classify_directory_error(path, err))
-        }
-        Err(_) => ufs
-            .decode_directory(namespace)
-            .map_err(|e| classify_directory_error(path, e)),
-    }
+fn open_directory(path: &Path, ufs: &OverlayUfs) -> std::result::Result<OverlayDirectory, Error> {
+    ufs.open_directory(&Namespaces::native().metadata, is_audio)
+        .map_err(|e| classify_directory_error(path, e))
 }
 
 fn split_ref(reference: &str) -> Option<(bool, String)> {
@@ -136,7 +117,7 @@ impl ReadAt for UfsMemberReader<'_> {
     }
 }
 
-type BankCacheKey = (PathBuf, Option<SystemTime>, u64);
+type BankCacheKey = OverlayCacheStamp;
 
 const BANK_RECENT: usize = 4;
 
@@ -156,23 +137,73 @@ pub fn bank_open_count() -> usize {
 }
 
 fn bank_cache_key(path: &Path) -> Option<BankCacheKey> {
-    let meta = std::fs::metadata(path).ok()?;
-    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    Some((canon, meta.modified().ok(), meta.len()))
+    OverlayUfs::cache_stamp(path)
+}
+
+fn dir_with_hint(dir: &Directory, hint: Option<&Member>) -> Directory {
+    match hint {
+        Some(m) => Directory {
+            files: std::iter::once(m.clone())
+                .chain(dir.files.iter().filter(|f| f.offset != 0).cloned())
+                .collect(),
+            directories: Vec::new(),
+            records: Vec::new(),
+            warnings: Vec::new(),
+            metadata_key: dir.metadata_key,
+        },
+        None => dir.clone(),
+    }
+}
+
+fn recover_base_key(path: &Path, ufs: &Ufs, dir: &Directory) -> std::result::Result<u64, Error> {
+    let id = crate::keys::file_id(path)
+        .map_err(|e| Error::new(path, "bank cache metadata", format!("{e:#}")))?;
+    match crate::keys::content_key(path, ufs, dir, id) {
+        Ok(key) => Ok(key),
+        Err(e) if e.is::<io::Error>() => Err(Error::new(path, "bank", format!("{e:#}"))),
+        Err(e) => Err(Error::protected(
+            path,
+            "bank",
+            ProtectionStatus::protected(
+                ProtectionSystem::PaceIlok,
+                format!("UFS bank content is protected ({e:#})"),
+            ),
+        )),
+    }
+}
+
+fn recover_patch_key(
+    bank_path: &Path,
+    p_ufs: &Ufs,
+    p_dir: &Directory,
+    base_key: Option<u64>,
+) -> std::result::Result<u64, Error> {
+    crate::keys::file_id(p_ufs.path())
+        .and_then(|id| crate::keys::content_key(p_ufs.path(), p_ufs, p_dir, id))
+        .ok()
+        .or_else(|| base_key.filter(|&k| uvi_file::access::verify_content_key(p_ufs, p_dir, k)))
+        .ok_or_else(|| {
+            Error::protected(
+                bank_path,
+                "bank",
+                ProtectionStatus::protected(
+                    ProtectionSystem::PaceIlok,
+                    "UFS patch content is protected",
+                ),
+            )
+        })
 }
 
 pub(crate) struct Bank {
-    path: PathBuf,
-    ufs: Ufs,
-    directory: Directory,
-    content_key: Option<u64>,
-    by_path: HashMap<String, usize>,
-    by_name: HashMap<String, Vec<usize>>,
+    ufs: OverlayUfs,
+    directory: OverlayDirectory,
+    content_key: OnceLock<Option<u64>>,
+    patch_content_key: OnceLock<Option<u64>>,
 }
 
 impl Bank {
-    /// Opens `path` using the process-wide `(path, mtime, len)` cache so
-    /// consecutive `load`, `Resources::open`, `RuntimeLibrary::open`, and
+    /// Opens `path` using the process-wide `(path, mtime, len, patch_stamp)` cache
+    /// so consecutive `load`, `Resources::open`, `RuntimeLibrary::open`, and
     /// `cover` calls decrypt the UFS directory only once.
     pub(crate) fn open_cached(path: &Path) -> std::result::Result<Arc<Self>, Error> {
         let key = bank_cache_key(path);
@@ -201,14 +232,9 @@ impl Bank {
 
     pub(crate) fn open(path: &Path) -> std::result::Result<Self, Error> {
         BANK_OPENS.fetch_add(1, Ordering::Relaxed);
-        let ufs = Ufs::open(path).map_err(|e| Error::new(path, "bank", format!("{e:#}")))?;
+        let ufs = OverlayUfs::open(path).map_err(|e| classify_directory_error(path, e))?;
         let directory = open_directory(path, &ufs)?;
-        if let Some(Protection::Unknown(mode)) = directory
-            .files
-            .iter()
-            .map(|m| m.mode)
-            .find(|m| matches!(m, Protection::Unknown(_)))
-        {
+        if let Some(mode) = directory.unknown_mode() {
             return Err(Error::protected(
                 path,
                 "bank",
@@ -220,60 +246,34 @@ impl Bank {
                 ),
             ));
         }
-        let content_key = if directory
-            .files
-            .iter()
-            .any(|m| m.mode == Protection::Content)
+        let content_key = OnceLock::new();
+        if directory.base_has_content_mode() {
+            let k = recover_base_key(path, ufs.base(), &directory.base_directory)?;
+            let _ = content_key.set(Some(k));
+        }
+        let patch_content_key = OnceLock::new();
+        if directory.patch_has_content_mode()
+            && let (Some(p_ufs), Some(p_dir)) = (ufs.patch(), directory.patch_directory.as_ref())
         {
-            let id = crate::keys::file_id(path)
-                .map_err(|e| Error::new(path, "bank cache metadata", format!("{e:#}")))?;
-            match crate::keys::content_key(path, &ufs, &directory, id) {
-                Ok(key) => Some(key),
-                Err(e) if e.is::<io::Error>() => {
-                    return Err(Error::new(path, "bank", format!("{e:#}")));
-                }
-                Err(e) => {
-                    return Err(Error::protected(
-                        path,
-                        "bank",
-                        ProtectionStatus::protected(
-                            ProtectionSystem::PaceIlok,
-                            format!("UFS bank content is protected ({e:#})"),
-                        ),
-                    ));
-                }
-            }
-        } else {
-            None
-        };
-        let (mut by_path, mut by_name) = (HashMap::new(), HashMap::<String, Vec<usize>>::new());
-        for (index, member) in directory.files.iter().enumerate() {
-            if let Some(p) = member
-                .path
-                .as_deref()
-                .or((!member.name.is_empty()).then_some(member.name.as_str()))
-            {
-                by_path.entry(p.to_ascii_lowercase()).or_insert(index);
-            }
-            by_name
-                .entry(member.name.to_ascii_lowercase())
-                .or_default()
-                .push(index);
+            let pk = recover_patch_key(path, p_ufs, p_dir, content_key.get().copied().flatten())?;
+            let _ = patch_content_key.set(Some(pk));
         }
         Ok(Self {
-            path: path.to_path_buf(),
             ufs,
             directory,
             content_key,
-            by_path,
-            by_name,
+            patch_content_key,
         })
     }
 
     pub(crate) fn inspect_protection(path: &Path) -> std::result::Result<ProtectionStatus, Error> {
-        let ufs = Ufs::open(path).map_err(|e| Error::new(path, "bank", format!("{e:#}")))?;
+        let ufs = match OverlayUfs::open(path).map_err(|e| classify_directory_error(path, e)) {
+            Ok(u) => u,
+            Err(err) if err.protection.is_protected() => return Ok(err.protection),
+            Err(err) => return Err(err),
+        };
         match open_directory(path, &ufs) {
-            Ok(dir) => Ok(directory_protection(path, &ufs, &dir.files)),
+            Ok(dir) => Ok(overlay_protection(path, &ufs, &dir)),
             Err(err) if err.protection.is_protected() => Ok(err.protection),
             Err(err) => Err(err),
         }
@@ -285,12 +285,9 @@ impl Bank {
         } else {
             self.lookup(member)
         };
-        let member = self
-            .directory
-            .files
-            .get(found.context("no such program in this bank")?)
-            .context("member index")?;
-        let bytes = self.read(member)?;
+        let idx = found.context("no such program in this bank")?;
+        let member = self.directory.files.get(idx).context("member index")?;
+        let bytes = self.read(idx)?;
         let text = uvi_file::crypto::decode_program_bytes(&bytes, &Namespaces::native().program)?;
         Ok((member.path.clone().unwrap_or_default(), text))
     }
@@ -312,10 +309,10 @@ impl Bank {
         path: &Path,
         inspect: bool,
     ) -> std::result::Result<(Vec<String>, ProtectionStatus), Error> {
-        let ufs = Ufs::open(path).map_err(|e| Error::new(path, "bank", format!("{e:#}")))?;
+        let ufs = OverlayUfs::open(path).map_err(|e| classify_directory_error(path, e))?;
         let dir = open_directory(path, &ufs)?;
         let protection = if inspect {
-            directory_protection(path, &ufs, &dir.files)
+            overlay_protection(path, &ufs, &dir)
         } else {
             ProtectionStatus::Open
         };
@@ -333,184 +330,118 @@ impl Bank {
     /// resolving `$/` bank-root paths, relative paths against `script_dir`,
     /// suffix-matched nested folders, and unique filename fallback.
     pub(crate) fn resource_from(&self, script_dir: Option<&str>, path: &str) -> Option<Vec<u8>> {
-        let (rooted, cleaned) = split_ref(path)?;
-        let dir = script_dir
-            .map(str::trim)
-            .filter(|d| !d.is_empty() && *d != ".");
-        let joined = if !rooted && let Some(dir) = dir {
-            normalize_virtual_path(&format!("{dir}/{cleaned}"))
-        } else {
-            normalize_virtual_path(&cleaned)
-        };
-        let plain = normalize_virtual_path(&cleaned);
-        let found = self
-            .lookup(&joined)
-            .or_else(|| (plain != joined).then(|| self.lookup(&plain)).flatten())
-            .or_else(|| {
-                let base = joined.rsplit('/').next()?.to_ascii_lowercase();
-                self.resolve_by_name(&base, &joined).or_else(|| {
-                    match self.by_name.get(&base).map(Vec::as_slice) {
-                        Some([only]) => Some(*only),
-                        _ => None,
-                    }
-                })
-            })?;
-        self.read(self.directory.files.get(found)?).ok()
+        self.read(self.directory.resolve_resource_index(script_dir, path)?)
+            .ok()
     }
 
     pub(crate) fn cover(&self) -> Option<Vec<u8>> {
-        let mut pictures: Vec<(usize, &Member)> = self
-            .directory
-            .files
-            .iter()
-            .filter_map(|m| Some((picture_rank(m.path.as_deref()?)?, m)))
-            .collect();
-        pictures.sort_by_key(|(rank, m)| (*rank, std::cmp::Reverse(m.size)));
-        let (named, rest): (Vec<_>, Vec<_>) = pictures.into_iter().partition(|(r, _)| *r < STILL);
-        named
-            .into_iter()
-            .find_map(|(_, m)| self.read(m).ok())
-            .or_else(|| {
-                rest.into_iter()
-                    .take(8)
-                    .filter_map(|(_, m)| self.read(m).ok())
-                    .find(|b| {
-                        png_size(b).is_some_and(|(w, h)| w >= 300 && w * 3 >= h && h * 4 >= w)
-                    })
-            })
+        self.ufs.cover(
+            &self.directory,
+            self.content_key.get().copied().flatten(),
+            self.patch_content_key.get().copied().flatten(),
+        )
+    }
+
+    fn keys_for(&self, index: usize) -> (Option<u64>, Option<u64>) {
+        if let Some(m) = self.directory.files.get(index) {
+            if self.directory.is_from_patch(index) {
+                if self.patch_content_key.get().is_none()
+                    && let (Some(p_ufs), Some(p_dir)) =
+                        (self.ufs.patch(), self.directory.patch_directory.as_ref())
+                    && let Ok(res) = p_ufs.resolve_member(m)
+                    && res.mode == Protection::Content
+                {
+                    let _ = self.patch_content_key.get_or_init(|| {
+                        let hinted = dir_with_hint(p_dir, Some(&res));
+                        let bk = self.content_key.get().copied().flatten().or_else(|| {
+                            recover_base_key(
+                                self.ufs.base().path(),
+                                self.ufs.base(),
+                                &self.directory.base_directory,
+                            )
+                            .ok()
+                        });
+                        recover_patch_key(self.ufs.base().path(), p_ufs, &hinted, bk).ok()
+                    });
+                }
+            } else if self.content_key.get().is_none()
+                && let Ok(res) = self.ufs.base().resolve_member(m)
+                && res.mode == Protection::Content
+            {
+                let _ = self.content_key.get_or_init(|| {
+                    let hinted = dir_with_hint(&self.directory.base_directory, Some(&res));
+                    recover_base_key(self.ufs.base().path(), self.ufs.base(), &hinted).ok()
+                });
+            }
+        }
+        (
+            self.content_key.get().copied().flatten(),
+            self.patch_content_key.get().copied().flatten(),
+        )
     }
 
     fn programs(&self) -> Vec<usize> {
-        programs(&self.directory)
+        programs(&self.directory.files)
     }
 
     fn lookup(&self, path: &str) -> Option<usize> {
-        self.by_path
-            .get(&normalize_virtual_path(path).to_ascii_lowercase())
-            .copied()
+        self.directory.lookup(path)
     }
 
-    fn read(&self, member: &Member) -> Result<Vec<u8>> {
-        let resolved = self.ufs.resolve_member(member)?;
-        self.ufs
-            .read_member(&resolved, self.directory.metadata_key, self.content_key)
+    fn read(&self, index: usize) -> Result<Vec<u8>> {
+        let (bk, pk) = self.keys_for(index);
+        self.ufs.read_entry(&self.directory, index, bk, pk)
     }
 
     fn resolve(&self, program_dir: &str, reference: &str) -> Option<usize> {
-        let (bank_rooted, cleaned) = split_ref(reference)?;
-        let roots = if bank_rooted || program_dir.is_empty() {
-            [
-                cleaned.clone(),
-                format!("Samples/{cleaned}"),
-                if program_dir.is_empty() {
-                    cleaned.clone()
-                } else {
-                    format!("{program_dir}/{cleaned}")
-                },
-            ]
-        } else {
-            [
-                format!("{program_dir}/{cleaned}"),
-                cleaned.clone(),
-                format!("Samples/{cleaned}"),
-            ]
-        };
-        if let Some(index) = roots.iter().find_map(|p| self.lookup(p)) {
-            return Some(index);
-        }
-        if let Some(index) = roots.iter().find_map(|candidate| {
-            let norm = normalize_virtual_path(candidate);
-            let (stem, _) = norm.rsplit_once('.')?;
-            AUDIO_EXTS
-                .iter()
-                .find_map(|ext| self.lookup(&format!("{stem}.{ext}")))
-        }) {
-            return Some(index);
-        }
-        let name = normalize_virtual_path(&cleaned);
-        let base = name
-            .rsplit('/')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if let Some(index) = self.resolve_by_name(&base, &name) {
-            return Some(index);
-        }
-        let (stem, _) = base.rsplit_once('.')?;
-        AUDIO_EXTS.iter().find_map(|ext| {
-            let alt = format!("{stem}.{ext}");
-            (alt != base)
-                .then(|| self.resolve_by_name(&alt, &name))
-                .flatten()
-        })
+        self.directory
+            .resolve_audio_index(program_dir, reference, AUDIO_EXTS)
     }
 
-    fn resolve_by_name(&self, base_lower: &str, full_ref: &str) -> Option<usize> {
-        let matches = self.by_name.get(base_lower)?;
-        if let [only] = matches.as_slice() {
-            return Some(*only);
-        }
-        let ref_parts: Vec<&str> = full_ref
-            .split('/')
-            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-            .collect();
-        if ref_parts.len() < 2 {
-            return None;
-        }
-        let mut suffix_owned: Vec<String> = ref_parts
-            .get(..ref_parts.len() - 1)
-            .unwrap_or_default()
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
-        suffix_owned.push(base_lower.to_owned());
-        let suffix_refs: Vec<&str> = suffix_owned.iter().map(String::as_str).collect();
-        for n in (2..=suffix_refs.len()).rev() {
-            let Some(tail) = suffix_refs.get(suffix_refs.len() - n..) else {
-                continue;
-            };
-            let mut hits = matches.iter().copied().filter(|&idx| {
-                self.directory
-                    .files
-                    .get(idx)
-                    .and_then(|m| m.path.as_deref())
-                    .is_some_and(|p| suffix_match_components(Path::new(p), tail))
-            });
-            if let (Some(only), None) = (hits.next(), hits.next()) {
-                return Some(only);
-            }
-        }
-        None
-    }
-
-    fn open_sample(&self, member: &Member) -> Result<Sampled> {
-        let resolved = self.ufs.resolve_member(member)?;
-        let (offset, size, key) =
-            self.ufs
-                .locate(&resolved, self.directory.metadata_key, self.content_key)?;
+    fn open_sample(&self, index: usize) -> Result<Sampled> {
+        let member = self.directory.files.get(index).context("member index")?;
+        let (bk, pk) = self.keys_for(index);
+        let (ufs, file_path, offset, size, key) =
+            self.ufs.locate_entry(&self.directory, index, bk, pk)?;
         let keystream = key.map(|key| block_keystream(key, offset, BLOCK));
         let reader = TransformedReader::new(
-            UfsMemberReader {
-                ufs: &self.ufs,
-                offset,
-                size,
-            },
+            UfsMemberReader { ufs, offset, size },
             offset,
             keystream.as_ref(),
         );
         let hdr = kontra_format::header::probe_read_at(&reader, size)
             .context("sample format: unsupported or malformed audio header")?;
         let name = member.path.clone().unwrap_or_else(|| member.name.clone());
-        build_sampled(name, self.path.clone(), offset, Some(size), keystream, hdr)
-            .map_err(|msg| anyhow::anyhow!("{msg}"))
+        build_sampled(
+            name,
+            file_path.to_path_buf(),
+            offset,
+            Some(size),
+            keystream,
+            hdr,
+        )
+        .map_err(|msg| anyhow::anyhow!("{msg}"))
+    }
+}
+
+pub(crate) fn map_member_error(path: &Path, what: &'static str, err: anyhow::Error) -> Error {
+    if let Some(version) = uvi_file::legacy_encryption_version(&err) {
+        Error::unsupported(
+            path,
+            format!("UFS2 v{version} legacy encryption is not supported"),
+        )
+    } else {
+        Error::new(path, what, format!("{err:#}"))
     }
 }
 
 fn classify_directory_error(path: &Path, err: anyhow::Error) -> Error {
-    let msg = format!("{err:#}");
-    if err.chain().any(|c| c.is::<NeedsMetadataNamespace>())
-        || msg.contains("encrypted metadata names require legacy key material")
-    {
+    if let Some(version) = uvi_file::legacy_encryption_version(&err) {
+        Error::unsupported(
+            path,
+            format!("UFS2 v{version} legacy encryption is not supported"),
+        )
+    } else if err.chain().any(|c| c.is::<NeedsMetadataNamespace>()) {
         Error::protected(
             path,
             "bank",
@@ -520,8 +451,44 @@ fn classify_directory_error(path: &Path, err: anyhow::Error) -> Error {
             ),
         )
     } else {
-        Error::new(path, "bank", msg)
+        Error::new(path, "bank", format!("{err:#}"))
     }
+}
+
+fn overlay_protection(path: &Path, ufs: &OverlayUfs, dir: &OverlayDirectory) -> ProtectionStatus {
+    if let Some(mode) = dir.unknown_mode() {
+        return ProtectionStatus::protected(
+            ProtectionSystem::PaceIlok,
+            format!(
+                "PACE/iLok hardware or cloud license required (UFS protection mode {mode} is iLok-bound)"
+            ),
+        );
+    }
+    if dir.base_has_content_mode() {
+        let status = directory_protection(path, ufs.base(), &dir.base_directory.files);
+        if status.is_protected() {
+            return status;
+        }
+    }
+    if dir.patch_has_content_mode()
+        && let (Some(p_ufs), Some(p_dir)) = (ufs.patch(), dir.patch_directory.as_ref())
+    {
+        let status = directory_protection(p_ufs.path(), p_ufs, &p_dir.files);
+        if status.is_protected() {
+            let base_ok = crate::keys::file_id(path)
+                .ok()
+                .and_then(|id| {
+                    dirs::cache_dir()
+                        .map(|d| d.join("kontra").join("uvi-keys"))
+                        .and_then(|d| crate::keys::load(&d, &id.0, id.1))
+                })
+                .is_some_and(|k| uvi_file::access::verify_content_key(p_ufs, p_dir, k));
+            if !base_ok {
+                return status;
+            }
+        }
+    }
+    ProtectionStatus::Open
 }
 
 fn directory_protection(path: &Path, ufs: &Ufs, files: &[Member]) -> ProtectionStatus {
@@ -550,42 +517,15 @@ fn directory_protection(path: &Path, ufs: &Ufs, files: &[Member]) -> ProtectionS
     }
 }
 
-const STILL: usize = 4;
-
-fn picture_rank(path: &str) -> Option<usize> {
-    let file = path.rsplit('/').next()?.to_ascii_lowercase();
-    let (stem, ext) = file.rsplit_once('.')?;
-    if !matches!(ext, "png" | "jpg" | "jpeg") {
-        return None;
-    }
-    let (stem, big) = match stem.strip_suffix("@2x") {
-        Some(stem) => (stem, 0),
-        None => (stem, 1),
-    };
-    let named = if stem.contains("cover") || stem.contains("splash") {
-        0
-    } else if stem.starts_with("back") || stem.contains("background") || stem == "bg" {
-        2
-    } else {
-        STILL
-    };
-    Some(named + big * usize::from(named < STILL))
-}
-
-fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    let be = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
-    (bytes.get(..8) == Some(b"\x89PNG\r\n\x1a\n")).then_some(())?;
-    Some((be(16)?, be(20)?))
-}
-
 impl Library for Bank {
     fn modules(&self) -> Vec<(String, Vec<u8>)> {
         self.directory
             .files
             .iter()
-            .filter_map(|m| Some((m.path.clone()?, m)))
+            .enumerate()
+            .filter_map(|(i, m)| Some((m.path.clone()?, i)))
             .filter(|(path, _)| path.to_ascii_lowercase().ends_with(".lua"))
-            .filter_map(|(path, m)| Some((path, self.read(m).ok()?)))
+            .filter_map(|(path, i)| Some((path, self.read(i).ok()?)))
             .collect()
     }
 
@@ -593,7 +533,7 @@ impl Library for Bank {
         use crate::program::files::{FILE_LIMIT, TOTAL_LIMIT, may_be_data};
         let mut out = Vec::new();
         let mut left = TOTAL_LIMIT;
-        for m in &self.directory.files {
+        for (i, m) in self.directory.files.iter().enumerate() {
             let size = usize::try_from(m.size).unwrap_or(usize::MAX);
             let Some(path) = m
                 .path
@@ -603,7 +543,7 @@ impl Library for Bank {
                 continue;
             };
             let bytes = (size <= left)
-                .then(|| self.read(m).ok())
+                .then(|| self.read(i).ok())
                 .flatten()
                 .filter(|b| b.len() <= FILE_LIMIT.min(left));
             left -= bytes.as_ref().map_or(0, Vec::len);
@@ -616,12 +556,7 @@ impl Library for Bank {
         let index = self
             .resolve(program_dir, reference)
             .ok_or_else(|| format!("{reference}: not in this bank"))?;
-        let member = self
-            .directory
-            .files
-            .get(index)
-            .ok_or_else(|| format!("{reference}: member index"))?;
-        self.open_sample(member)
+        self.open_sample(index)
             .map_err(|e| format!("{reference}: {e:#}"))
     }
 
@@ -887,9 +822,8 @@ fn walk_disk(root: &Path, dir: &Path, visit: &mut impl FnMut(String, &Path)) {
     }
 }
 
-fn programs(directory: &Directory) -> Vec<usize> {
-    let mut found: Vec<(&str, usize)> = directory
-        .files
+fn programs(files: &[Member]) -> Vec<usize> {
+    let mut found: Vec<(&str, usize)> = files
         .iter()
         .enumerate()
         .filter_map(|(i, m)| {
@@ -980,16 +914,14 @@ impl RuntimeLibrary {
         let joined = join_script_ref(script_dir, reference);
         match &self.source {
             RuntimeSource::Bank(b) => {
-                let m = b
-                    .directory
-                    .files
-                    .get(b.resolve(&self.program_dir, &joined)?)?;
+                let idx = b.resolve(&self.program_dir, &joined)?;
+                let m = b.directory.files.get(idx)?;
                 let dir = m
                     .path
                     .as_deref()
                     .and_then(|p| p.rsplit_once('/'))
                     .map_or("", |(d, _)| d);
-                Some((dir.to_owned(), b.read(m).ok()?))
+                Some((dir.to_owned(), b.read(idx).ok()?))
             }
             RuntimeSource::Disk(d) => {
                 let file = d.resolve_file(&joined)?;
@@ -1039,7 +971,7 @@ mod tests {
             let whole = ufs
                 .decode_directory(&Namespaces::native().metadata)
                 .unwrap();
-            let programs: Vec<String> = super::programs(&whole)
+            let programs: Vec<String> = super::programs(&whole.files)
                 .into_iter()
                 .filter_map(|i| whole.files[i].path.clone())
                 .collect();
@@ -1186,56 +1118,18 @@ struct UfsBlockXor {
 
 impl ir::ByteTransform for UfsBlockXor {
     fn apply(&self, offset: u64, bytes: &mut [u8]) {
-        blocks(self.key, self.origin, u64::from(self.block), offset, bytes);
+        uvi_file::crypto::transform_range(
+            bytes,
+            self.key,
+            self.origin,
+            u64::from(self.block),
+            offset,
+        );
     }
 }
 
 fn block_keystream(key: u64, origin: u64, block: u32) -> ir::Keystream {
     ir::Keystream::new(Arc::new(UfsBlockXor { key, origin, block }))
-}
-
-/// The block-restarted word stream: block `n` of `origin` starts at
-/// `origin + n·block`; the stream is the one a whole-block pass would XOR.
-fn blocks(key: u64, origin: u64, block: u64, at: u64, bytes: &mut [u8]) {
-    if block == 0 {
-        return;
-    }
-    let Some(mut into) = at.checked_sub(origin) else {
-        return;
-    };
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        let start = into / block * block;
-        let skip = (into - start) as usize;
-        let n = (block as usize - skip).min(rest.len());
-        let (head, tail) = std::mem::take(&mut rest).split_at_mut(n);
-        let mask = word_stream(key, origin + start, skip + n);
-        head.iter_mut()
-            .zip(mask.get(skip..).unwrap_or_default())
-            .for_each(|(b, m)| *b ^= m);
-        rest = tail;
-        into += n as u64;
-    }
-}
-
-/// The first `len` bytes of the word stream seeded by `key` and `nonce`, a
-/// multiplicative state stepped per word (uvi-file's `transform`).
-fn word_stream(key: u64, nonce: u64, len: usize) -> Vec<u8> {
-    const MIX: u64 = 0xc6a4_a793_5bd1_e995;
-    const STEP: u64 = 0x5851_f42d_4c95_7f2d;
-    let mix = |value: u64| {
-        let value = value.wrapping_mul(MIX);
-        (value ^ (value >> 47)).wrapping_mul(MIX)
-    };
-    let mut state = (mix(nonce) ^ key).wrapping_mul(MIX);
-    let mut out = Vec::with_capacity(len + 4);
-    while out.len() < len {
-        let word = (((state >> 22) ^ state) >> (22 + (state >> 61))) as u32;
-        out.extend(word.to_le_bytes());
-        state = state.wrapping_mul(STEP);
-    }
-    out.truncate(len);
-    out
 }
 
 #[cfg(test)]

@@ -181,11 +181,12 @@ pub enum KontaktObject {
     StructuredObject(StructuredObject),
 }
 
-/// Parameters of a `BParFX*` module, or None when it is not one or the schema
-/// has no layout for its version. The version is peeked first so other chunks
-/// are not parsed twice.
+/// Parameters of a `BParFX*` module (both unstructured `0` and structured `1`
+/// object framings), or `None` when it is not one or the schema has no layout
+/// for its version. The 3-byte header is peeked first so other chunks are not
+/// parsed twice.
 fn effect_module(chunk: &Chunk) -> Result<Option<EffectParameters>, Error> {
-    let Some(&[0, lo, hi]) = chunk
+    let Some(&[0 | 1, lo, hi]) = chunk
         .data
         .get(..3)
         .and_then(|b| <&[u8; 3]>::try_from(b).ok())
@@ -326,6 +327,76 @@ mod tests {
     use std::fs::File;
 
     use super::*;
+
+    fn wrap_effect_chunk(id: u16, structured: bool, version: u16, public: &[u8]) -> Chunk {
+        let mut data = Vec::new();
+        data.push(u8::from(structured));
+        data.extend(version.to_le_bytes());
+        if structured {
+            let private = [0xAAu8, 0xBB, 0xCC, 0xDD];
+            data.extend((private.len() as u32).to_le_bytes());
+            data.extend(private);
+            data.extend((public.len() as u32).to_le_bytes());
+            data.extend(public);
+            data.extend(0u32.to_le_bytes());
+        } else {
+            data.extend(public);
+        }
+        Chunk { id, data }
+    }
+
+    #[test]
+    fn ep_preamps_0x6c_and_0x65_to_0x7a_decode_when_unstructured_or_structured() {
+        for version in [0x10u16, 0x11u16] {
+            let public = native_schema::synthesize(0x6c, version).unwrap();
+            let expected_len = if version == 0x10 { 62 } else { 66 };
+            assert_eq!(public.len(), expected_len);
+
+            for structured in [false, true] {
+                let chunk = wrap_effect_chunk(0x6c, structured, version, &public);
+                let obj = chunk.into_object().unwrap();
+                let KontaktObject::BParFXModule(fx) = obj else {
+                    panic!("expected BParFXModule for 0x6c structured={structured}, got {obj:?}");
+                };
+                assert_eq!((fx.module, fx.version), (0x6c, version));
+                assert!(!fx.fields.is_empty());
+            }
+        }
+
+        let mut checked = 0usize;
+        for info in native_schema::readers() {
+            if !(0x65..=0x7a).contains(&info.sertype)
+                || !info.class.starts_with("BParFX")
+                || info.class == "BParFX"
+            {
+                continue;
+            }
+            for &(lo, hi) in info.versions {
+                for version in lo..=hi {
+                    let public = native_schema::synthesize(info.sertype, version).unwrap();
+                    for structured in [false, true] {
+                        let chunk = wrap_effect_chunk(info.sertype, structured, version, &public);
+                        let obj = chunk.into_object().unwrap();
+                        assert!(
+                            matches!(
+                                obj,
+                                KontaktObject::BParFXModule(ref fx)
+                                    if fx.module == info.sertype && fx.version == version
+                            ),
+                            "0x{:02x} ({}) structured={structured} decoded as {obj:?}",
+                            info.sertype,
+                            info.class
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            checked >= 40,
+            "expected >= 40 modern FX module framings, got {checked}"
+        );
+    }
 
     #[test]
     #[ignore = "needs vendor/ni-file/test-data, which is not in the repository"]

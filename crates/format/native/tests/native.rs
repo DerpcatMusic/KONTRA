@@ -268,6 +268,7 @@ fn native_round_trips_granular_pcm_and_graph_filter_and_rejects_unsupported_expo
             gain: 1.0,
             octaves: 4.0,
             q_octaves: 2.0,
+            band_2v1: false,
         }),
         bypass: false,
         output: 0.9,

@@ -768,6 +768,7 @@ mod tests {
                     gain: 1.0,
                     octaves: 4.0,
                     q_octaves: 1.0,
+                    band_2v1: false,
                 }),
                 bypass: false,
                 output: 1.0,

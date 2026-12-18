@@ -386,6 +386,7 @@ fn build_filter(fx_type: &str, node: Node<'_, '_>) -> ir::Filter {
         gain: if pass == ir::Pass::Band { damping } else { 1.0 },
         octaves: FILTER_OCTAVES,
         q_octaves: 4.0,
+        band_2v1: false,
     }
 }
 

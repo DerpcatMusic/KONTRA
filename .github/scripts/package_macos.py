@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compose same-revision arm64 and Intel plugin bundles into an installer payload."""
+"""Compose same-revision arm64 and Intel plugin/app bundles into an installer payload."""
 import argparse
 import json
 import plistlib
@@ -7,9 +7,84 @@ from pathlib import Path
 import shutil
 import subprocess
 
-BUNDLES = {'clap': 'Library/Audio/Plug-Ins/CLAP/KONTRA.clap',
-           'vst3': 'Library/Audio/Plug-Ins/VST3/KONTRA.vst3',
-           'component': 'Library/Audio/Plug-Ins/Components/KONTRA.component'}
+BUNDLES = {
+    'clap': 'Library/Audio/Plug-Ins/CLAP/KONTRA.clap',
+    'vst3': 'Library/Audio/Plug-Ins/VST3/KONTRA.vst3',
+    'component': 'Library/Audio/Plug-Ins/Components/KONTRA.component',
+    'app': 'Applications/KONTRA.app',
+}
+
+
+def app_info(version: str) -> dict:
+    """Return Info.plist metadata for standalone KONTRA.app including CLAP/VST3 package UTTypes."""
+    short_version = version.split('-', 1)[0]
+    return {
+        'CFBundleDevelopmentRegion': 'en',
+        'CFBundleDisplayName': 'KONTRA',
+        'CFBundleExecutable': 'KONTRA',
+        'CFBundleIdentifier': 'audio.matari.kontra-v3.standalone',
+        'CFBundleInfoDictionaryVersion': '6.0',
+        'CFBundleName': 'KONTRA',
+        'CFBundlePackageType': 'APPL',
+        'CFBundleShortVersionString': short_version,
+        'CFBundleVersion': short_version,
+        'KONTRAVersion': version,
+        'LSMinimumSystemVersion': '11.0',
+        'NSHighResolutionCapable': True,
+        'NSMicrophoneUsageDescription': 'KONTRA uses audio input for live audio routing and sampling.',
+        'UTImportedTypeDeclarations': [
+            {
+                'UTTypeIdentifier': 'org.free-audio.clap-plugin',
+                'UTTypeDescription': 'CLAP Audio Plug-in',
+                'UTTypeConformsTo': ['com.apple.package', 'com.apple.bundle'],
+                'UTTypeTagSpecification': {
+                    'public.filename-extension': ['clap'],
+                },
+            },
+            {
+                'UTTypeIdentifier': 'com.steinberg.vst3-plugin',
+                'UTTypeDescription': 'VST3 Audio Plug-in',
+                'UTTypeConformsTo': ['com.apple.package', 'com.apple.bundle'],
+                'UTTypeTagSpecification': {
+                    'public.filename-extension': ['vst3'],
+                },
+            },
+        ],
+        'CFBundleDocumentTypes': [
+            {
+                'CFBundleTypeName': 'CLAP Audio Plug-in',
+                'CFBundleTypeRole': 'Viewer',
+                'LSHandlerRank': 'Alternate',
+                'LSTypeIsPackage': True,
+                'LSItemContentTypes': ['org.free-audio.clap-plugin'],
+                'CFBundleTypeExtensions': ['clap'],
+            },
+            {
+                'CFBundleTypeName': 'VST3 Audio Plug-in',
+                'CFBundleTypeRole': 'Viewer',
+                'LSHandlerRank': 'Alternate',
+                'LSTypeIsPackage': True,
+                'LSItemContentTypes': ['com.steinberg.vst3-plugin'],
+                'CFBundleTypeExtensions': ['vst3'],
+            },
+        ],
+    }
+
+
+def write_app_bundle(binary: Path, bundle: Path, version: str) -> None:
+    """Assemble a single-architecture macOS KONTRA.app bundle from kontra-standalone."""
+    if not binary.is_file():
+        raise ValueError(f'Missing standalone binary: {binary}')
+    if bundle.exists():
+        shutil.rmtree(bundle)
+    macos_dir = bundle / 'Contents/MacOS'
+    macos_dir.mkdir(parents=True, exist_ok=True)
+    exe = macos_dir / 'KONTRA'
+    shutil.copy2(binary, exe)
+    exe.chmod(0o755)
+    plist = bundle / 'Contents/Info.plist'
+    plist.write_bytes(plistlib.dumps(app_info(version), sort_keys=False))
+    plist.chmod(0o644)
 
 
 def compose(arm64, x86_64, stage, revision, version):
@@ -50,12 +125,31 @@ def compose(arm64, x86_64, stage, revision, version):
         path.chmod(0o755 if path.is_dir() or path.name == 'KONTRA' else 0o644)
 
 
-if __name__ == '__main__':
+def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--arm64', type=Path, required=True)
-    parser.add_argument('--x86-64', type=Path, required=True)
-    parser.add_argument('--stage', type=Path, required=True)
-    parser.add_argument('--revision', required=True)
+    parser.add_argument('--write-app-bundle', type=Path, help='Assemble single-arch KONTRA.app at this path')
+    parser.add_argument('--binary', type=Path, help='Path to kontra-standalone binary for --write-app-bundle')
+    parser.add_argument('--arm64', type=Path)
+    parser.add_argument('--x86-64', type=Path)
+    parser.add_argument('--stage', type=Path)
+    parser.add_argument('--revision')
     parser.add_argument('--version', required=True)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.write_app_bundle is not None:
+        if args.binary is None:
+            parser.error('--binary is required with --write-app-bundle')
+        write_app_bundle(args.binary, args.write_app_bundle, args.version)
+        return
+    missing = [flag for flag, val in (
+        ('--arm64', args.arm64),
+        ('--x86-64', args.x86_64),
+        ('--stage', args.stage),
+        ('--revision', args.revision),
+    ) if val is None]
+    if missing:
+        parser.error(f'missing required arguments: {", ".join(missing)}')
     compose(args.arm64, args.x86_64, args.stage, args.revision, args.version)
+
+
+if __name__ == '__main__':
+    main()

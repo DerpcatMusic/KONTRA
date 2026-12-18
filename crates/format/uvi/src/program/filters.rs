@@ -210,6 +210,7 @@ pub(super) fn effect(node: Node, slot: usize) -> ir::Effect {
         gain: 1.0,
         octaves: FREQ_OCTAVES,
         q_octaves: 0.0,
+        band_2v1: false,
     };
     if node.has_tag_name("OnePole") {
         filter.ladder = Some(ir::Ladder::OnePole);

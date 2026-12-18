@@ -29,7 +29,6 @@ static HANN_512: LazyLock<[f32; STFT_N]> = LazyLock::new(|| {
 pub(crate) fn init_tables() {
     let _ = &*HANN_512;
 }
-
 /// Maximum inline slice markers per Beat Machine voice (zero RT allocation).
 pub const MAX_BEAT_SLICES: usize = 64;
 
@@ -39,6 +38,7 @@ const STFT_BINS: usize = STFT_HALF + 1;
 const STFT_HOP: usize = 128; // 75% overlap Hann^2 COLA (gain = 1.5)
 const WSOLA_SEARCH: usize = 64;
 const WSOLA_CORR: usize = 64;
+const WSOLA_MAX_SCALE: usize = 4;
 
 /// One Beat Machine slice boundary in source frames and musical beat offset.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -224,6 +224,54 @@ fn sample_cubic(buf: &[[f32; 2]], x: f64) -> [f32; 2] {
         interp(y0[0], y1[0], y2[0], y3[0]),
         interp(y0[1], y1[1], y2[1], y3[1]),
     ]
+}
+
+#[inline]
+fn read_source_bandlimited(
+    ctx: &mut ModeRenderCtx<'_>,
+    pos: f64,
+    stride: f64,
+    out: &mut [[f32; 2]],
+) -> u32 {
+    let abs = stride.abs();
+    let Some(bank) = (abs > 1.0 + 1e-6)
+        .then(|| crate::resample::SincBank::of(abs))
+        .flatten()
+    else {
+        return read_source_at(ctx, pos, stride, out);
+    };
+    if out.is_empty() {
+        return 0;
+    }
+    let (before, after) = (bank.half, bank.padded_frames - bank.half);
+    let win_len = ctx.win.len();
+    let end_pos = pos + stride * (out.len() - 1) as f64;
+    let lo = pos.min(end_pos).floor() as i64 - before as i64;
+    let hi = pos.max(end_pos).floor() as i64 + after as i64 + 2;
+    let need = usize::try_from(hi - lo).unwrap_or(usize::MAX);
+    if need > 0
+        && need <= win_len
+        && let Some(sub) = ctx.win.get_mut(..need)
+    {
+        let miss = read_region_span(ctx.region, ctx.client, ctx.mix, ctx.decoded, lo, sub);
+        let origin = lo as f64;
+        for (k, frame) in out.iter_mut().enumerate() {
+            *frame = crate::granular::read_at(sub, pos + stride * k as f64 - origin, Some(bank));
+        }
+        return miss;
+    }
+    let span = (before + after + 3).min(win_len);
+    let mut miss = 0u32;
+    let mut p = pos;
+    for frame in out.iter_mut() {
+        let first = p.floor() as i64 - before as i64;
+        if let Some(sub) = ctx.win.get_mut(..span) {
+            miss += read_region_span(ctx.region, ctx.client, ctx.mix, ctx.decoded, first, sub);
+            *frame = crate::granular::read_at(sub, p - first as f64, Some(bank));
+        }
+        p += stride;
+    }
+    miss
 }
 
 #[inline]
@@ -570,7 +618,7 @@ impl BeatMachineState {
                 let end_f = s.end_frame.min(ctx.region.end) as f64;
                 if self.active_pos < end_f {
                     let mut one = [[0.0f32; 2]; 1];
-                    miss += read_source_at(ctx, self.active_pos, step, &mut one);
+                    miss += read_source_bandlimited(ctx, self.active_pos, step, &mut one);
                     let atk_g = if self.spec.attack_ms > 1e-4 {
                         ((self.active_elapsed as f64) / atk_frames).min(1.0) as f32
                     } else {
@@ -590,7 +638,7 @@ impl BeatMachineState {
             if self.xfade_left > 0 {
                 let mut prev = [[0.0f32; 2]; 1];
                 if self.prev_pos < self.prev_end as f64 {
-                    miss += read_source_at(ctx, self.prev_pos, step, &mut prev);
+                    miss += read_source_bandlimited(ctx, self.prev_pos, step, &mut prev);
                     self.prev_pos += step;
                 }
                 cur_s[0] += prev[0][0] * fade_out;
@@ -678,13 +726,14 @@ impl TimeMachineProState {
         // Read Frame B (pitched at `pitch_step`) centered at `read_pos`.
         let half_b = (STFT_HALF as f64) * pitch_step;
         let mut frame_b = [[0.0f32; 2]; STFT_N];
-        let mut miss = read_source_at(ctx, self.read_pos - half_b, pitch_step, &mut frame_b);
+        let mut miss =
+            read_source_bandlimited(ctx, self.read_pos - half_b, pitch_step, &mut frame_b);
 
         // Read Frame A (unpitched original spectrum) when preserving/shifting formants.
         let mut frame_a = [[0.0f32; 2]; STFT_N];
         if apply_formant {
             let half_a = (STFT_HALF as f64) * rate_ratio;
-            miss += read_source_at(ctx, self.read_pos - half_a, rate_ratio, &mut frame_a);
+            miss += read_source_bandlimited(ctx, self.read_pos - half_a, rate_ratio, &mut frame_a);
         }
 
         let phase_scale = (ana_hop / (STFT_HOP as f64 * pitch_step)).clamp(0.05, 8.0) as f32;
@@ -937,34 +986,46 @@ impl TimeMachine2State {
         cand_center: f64,
         step: f64,
     ) -> f64 {
-        let mut ref_buf = [[0.0f32; 2]; WSOLA_CORR];
-        let mut cand_buf = [[0.0f32; 2]; WSOLA_CORR + 2 * WSOLA_SEARCH];
-        let _ = read_source_at(ctx, ref_pos, step, &mut ref_buf);
-        let _ = read_source_at(
-            ctx,
-            cand_center - WSOLA_SEARCH as f64 * step,
-            step,
-            &mut cand_buf,
-        );
+        let scale = ((self.spec.out_rate.max(1) + 24_000) / 48_000).clamp(1, WSOLA_MAX_SCALE as u32)
+            as usize;
+        let (corr, search) = (WSOLA_CORR * scale, WSOLA_SEARCH * scale);
+        let mut ref_buf = [[0.0f32; 2]; WSOLA_CORR * WSOLA_MAX_SCALE];
+        let mut cand_buf = [[0.0f32; 2]; (WSOLA_CORR + 2 * WSOLA_SEARCH) * WSOLA_MAX_SCALE];
+        let (Some(ref_slice), Some(cand_slice)) = (
+            ref_buf.get_mut(..corr),
+            cand_buf.get_mut(..corr + 2 * search),
+        ) else {
+            return cand_center;
+        };
+        let _ = read_source_at(ctx, ref_pos, step, ref_slice);
+        let _ = read_source_at(ctx, cand_center - search as f64 * step, step, cand_slice);
+        let mut ref_energy = 0.0f32;
+        for rf in ref_slice.iter() {
+            let a = 0.5 * (rf[0] + rf[1]);
+            ref_energy += a * a;
+        }
+        if ref_energy <= 1e-12 {
+            return cand_center;
+        }
         let mut best_off = 0i32;
-        let mut best_score = f32::NEG_INFINITY;
+        let mut best_corr = -2.0f32;
         let mut any_energy = false;
-        for (shift, cand_win) in cand_buf.windows(WSOLA_CORR).enumerate() {
-            let mut dot = 0.0f32;
-            let mut energy = 1e-8f32;
-            for (rf, cf) in ref_buf.iter().zip(cand_win) {
+        for (shift, cand_win) in cand_slice.windows(corr).enumerate() {
+            let (mut dot, mut cand_energy) = (0.0f32, 0.0f32);
+            for (rf, cf) in ref_slice.iter().zip(cand_win) {
                 let a = 0.5 * (rf[0] + rf[1]);
                 let b = 0.5 * (cf[0] + cf[1]);
                 dot += a * b;
-                energy += b * b;
+                cand_energy += b * b;
             }
-            if energy > 1e-7 {
-                any_energy = true;
+            if cand_energy <= 1e-12 {
+                continue;
             }
-            let score = dot / energy.sqrt();
-            let off = shift as i32 - WSOLA_SEARCH as i32;
-            if score > best_score || (score == best_score && off.abs() < best_off.abs()) {
-                best_score = score;
+            any_energy = true;
+            let score = dot / (ref_energy * cand_energy).sqrt();
+            let off = shift as i32 - search as i32;
+            if score > best_corr || (score == best_corr && off.abs() < best_off.abs()) {
+                best_corr = score;
                 best_off = off;
             }
         }
@@ -1012,7 +1073,7 @@ impl TimeMachine2State {
 
             if self.transient_lock_left > 0 {
                 let mut one = [[0.0f32; 2]; 1];
-                miss += read_source_at(ctx, self.transient_pos, step, &mut one);
+                miss += read_source_bandlimited(ctx, self.transient_pos, step, &mut one);
                 *frame = one[0];
                 self.transient_pos += step;
                 if eff_speed < 0.99 {
@@ -1035,8 +1096,8 @@ impl TimeMachine2State {
             }
             let mut s0 = [[0.0f32; 2]; 1];
             let mut s1 = [[0.0f32; 2]; 1];
-            miss += read_source_at(ctx, self.grain_pos[0], step, &mut s0);
-            miss += read_source_at(ctx, self.grain_pos[1], step, &mut s1);
+            miss += read_source_bandlimited(ctx, self.grain_pos[0], step, &mut s0);
+            miss += read_source_bandlimited(ctx, self.grain_pos[1], step, &mut s1);
 
             // Transient detection via fast (1.2 ms) vs slow (30 ms) RMS envelope ratio:
             // steady sine/harmonic tones keep `fast / slow ~ 1.0` (never false-trigger),
@@ -1153,8 +1214,8 @@ impl TimeMachine1State {
             }
             let mut s0 = [[0.0f32; 2]; 1];
             let mut s1 = [[0.0f32; 2]; 1];
-            miss += read_source_at(ctx, self.grain_pos[0], step, &mut s0);
-            miss += read_source_at(ctx, self.grain_pos[1], step, &mut s1);
+            miss += read_source_bandlimited(ctx, self.grain_pos[0], step, &mut s0);
+            miss += read_source_bandlimited(ctx, self.grain_pos[1], step, &mut s1);
 
             let p0 = (self.grain_phase / grain_len) as f32;
             let tri = 1.0 - (2.0 * p0 - 1.0).abs();
@@ -1267,8 +1328,8 @@ impl ToneMachineState {
             }
             let mut s0 = [[0.0f32; 2]; 1];
             let mut s1 = [[0.0f32; 2]; 1];
-            miss += read_source_at(ctx, self.grain_pos[0], stride, &mut s0);
-            miss += read_source_at(ctx, self.grain_pos[1], stride, &mut s1);
+            miss += read_source_bandlimited(ctx, self.grain_pos[0], stride, &mut s0);
+            miss += read_source_bandlimited(ctx, self.grain_pos[1], stride, &mut s1);
 
             let p = (self.grain_phase / grain_len) as f32;
             let w0 = 0.5 - 0.5 * (TAU * p).cos();
@@ -1481,12 +1542,10 @@ impl SourceModeEngine {
     pub const fn is_active(&self) -> bool {
         !matches!(self.inner, ModeInner::None)
     }
-
     /// Deactivates any active mode in place with zero deallocation.
     pub fn deactivate(&mut self) {
         self.inner = ModeInner::None;
     }
-
     /// Reconfigures this pre-allocated engine in place with zero heap allocation
     /// or deallocation on the audio thread.
     pub fn configure(&mut self, spec: Option<&SourceModeSpec>) {

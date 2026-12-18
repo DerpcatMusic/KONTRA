@@ -84,6 +84,10 @@ impl Error {
         Self::with_status(path, what, reason.to_string(), ProtectionStatus::Open)
     }
 
+    pub(crate) fn unsupported(path: &Path, reason: impl std::fmt::Display) -> Self {
+        Self::new(path, "unsupported", reason)
+    }
+
     pub(crate) fn protected(path: &Path, what: &'static str, status: ProtectionStatus) -> Self {
         let reason = status.to_string();
         Self::with_status(path, what, reason, status)
@@ -117,6 +121,8 @@ impl From<Error> for FormatError {
     fn from(err: Error) -> Self {
         if err.protection.is_protected() {
             Self::protected(err.path, err.protection)
+        } else if err.what == "unsupported" {
+            Self::unsupported(err.path, err.reason)
         } else if err.reason.contains("no such program") {
             Self::not_found(err.path, err.reason)
         } else {
@@ -193,7 +199,7 @@ fn load_with_read_error<E: From<Error>>(
         let bank = bank::Bank::open_cached(&bank_path)?;
         let (in_bank, text) = bank
             .program_text(&member)
-            .map_err(|e| Error::new(path, "program", format!("{e:#}")))?;
+            .map_err(|e| bank::map_member_error(path, "program", e))?;
         let folder = in_bank.rsplit_once('/').map_or("", |(folder, _)| folder);
         return Ok(translate_program(
             path,
@@ -204,7 +210,7 @@ fn load_with_read_error<E: From<Error>>(
             &|ref_path| {
                 let (m_path, m_text) = bank
                     .program_text(ref_path)
-                    .map_err(|e| Error::new(path, "multi part", format!("{e:#}")))?;
+                    .map_err(|e| bank::map_member_error(path, "multi part", e))?;
                 let m_dir = m_path.rsplit_once('/').map_or("", |(d, _)| d).to_owned();
                 Ok((m_dir, m_text))
             },

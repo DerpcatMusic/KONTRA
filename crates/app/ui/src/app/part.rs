@@ -685,7 +685,7 @@ fn swap_tray(
     )
 }
 
-fn fit(chosen: f64, room: (f64, f64), size: (f64, f64)) -> f64 {
+pub(crate) fn fit(chosen: f64, room: (f64, f64), size: (f64, f64)) -> f64 {
     if chosen > 0. {
         return chosen;
     }
@@ -699,12 +699,11 @@ fn fit(chosen: f64, room: (f64, f64), size: (f64, f64)) -> f64 {
     } else {
         width
     };
-    let fit = width.min(height);
-    if fit >= 1. {
-        ((fit * 2.).floor() / 2.).min(3.)
-    } else {
-        fit
+    let raw = width.min(height);
+    if !raw.is_finite() || raw <= 0. {
+        return 1.;
     }
+    raw.clamp(0.25, 3.)
 }
 
 fn listing(title: &str, lines: &[String], empty: &str) -> El {
@@ -873,9 +872,9 @@ mod tests {
     #[test]
     fn a_library_view_fits_the_rack_or_keeps_its_chosen_scale() {
         assert!((fit(0., (900., 500.), (730., 700.)) - 500. / 700.).abs() < 1e-9);
-        // Above 1:1 it snaps down to a half step: 900 / 730 is 1.23, so 1.
-        assert_eq!(fit(0., (900., 1000.), (730., 700.)), 1.);
-        assert_eq!(fit(0., (1500., 1500.), (730., 700.)), 2.);
+        // Above 1:1 Fit scales continuously up to 3x without 0.5x jumps (#1309).
+        assert!((fit(0., (900., 1000.), (730., 700.)) - 900. / 730.).abs() < 1e-9);
+        assert!((fit(0., (1500., 1500.), (730., 700.)) - 1500. / 730.).abs() < 1e-9);
         assert_eq!(fit(0., (5000., 5000.), (730., 700.)), 3.);
         assert!((fit(0., (200., 500.), (730., 700.)) - 200. / 730.).abs() < 1e-9);
         assert_eq!(fit(0., (0., 0.), (730., 700.)), 1.);
@@ -968,5 +967,41 @@ mod tests {
             ui2.is_animating(),
             "face with a visible LevelMeter must request frames while meter decays"
         );
+    }
+
+    #[test]
+    fn smooth_fit_scales_continuously_without_half_step_snapping_or_overflow() {
+        // 633x400 Kontakt face in a 900x580 rack room scales smoothly to 900/633 (~1.4218) instead of snapping to 1.0.
+        let s_mid = super::fit(0., (900., 580.), (633., 400.));
+        assert!(
+            (s_mid - 900. / 633.).abs() < 1e-9,
+            "expected 900/633, got {s_mid}"
+        );
+        assert!(633. * s_mid <= 900. + 1e-9 && 400. * s_mid <= 580. + 1e-9);
+
+        // Tall 970x600 Conflux NUI face in a 900x450 laptop room scales down cleanly to 0.75.
+        let s_conflux = super::fit(0., (900., 450.), (970., 600.));
+        assert!(
+            (s_conflux - 0.75).abs() < 1e-9,
+            "expected 0.75, got {s_conflux}"
+        );
+        assert!(970. * s_conflux <= 900. && 600. * s_conflux <= 450.);
+
+        // Explicit chosen preset overrides Fit verbatim, and FACE_SCALES preserves legacy indices 0..=3.
+        assert_eq!(super::fit(1.25, (900., 580.), (633., 400.)), 1.25);
+        assert_eq!(
+            [
+                super::FACE_SCALES[0],
+                super::FACE_SCALES[1],
+                super::FACE_SCALES[2],
+                super::FACE_SCALES[3]
+            ],
+            [0., 1., 1.5, 2.]
+        );
+        let menu_scales: Vec<f64> = crate::app::FACE_SCALE_MENU
+            .iter()
+            .map(|&(idx, _)| super::FACE_SCALES[idx])
+            .collect();
+        assert_eq!(menu_scales, vec![0., 0.5, 0.75, 1., 1.25, 1.5, 2.]);
     }
 }

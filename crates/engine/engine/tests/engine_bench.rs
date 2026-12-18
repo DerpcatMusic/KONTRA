@@ -402,7 +402,7 @@ fn run_benchmark(
             peak_amp = peak_amp.max(frame[0].abs()).max(frame[1].abs());
             let delta = (frame[0] - prev[0]).abs().max((frame[1] - prev[1]).abs());
             let global_frame = now + i as u64;
-            if global_frame % 64 == 0 {
+            if global_frame.is_multiple_of(64) {
                 max_click_boundary = max_click_boundary.max(delta);
             } else {
                 max_click_interior = max_click_interior.max(delta);
@@ -636,6 +636,7 @@ fn scenario_2_afflatus_brass() -> BenchMetrics {
                 gain: 1.0,
                 octaves: 5.0,
                 q_octaves: 0.0,
+                band_2v1: false,
             }),
             bypass: false,
             output: 1.0,
@@ -864,6 +865,7 @@ fn scenario_3_conflux_wavetable_fx() -> BenchMetrics {
                     gain: 1.0,
                     octaves: 5.0,
                     q_octaves: 1.5,
+                    band_2v1: false,
                 }),
                 bypass: false,
                 output: 1.0,
@@ -882,6 +884,7 @@ fn scenario_3_conflux_wavetable_fx() -> BenchMetrics {
                     gain: 1.0,
                     octaves: 4.5,
                     q_octaves: 1.0,
+                    band_2v1: false,
                 }),
                 bypass: false,
                 output: 1.0,
@@ -1133,6 +1136,7 @@ fn scenario_4_burst_and_steal_stress() -> BenchMetrics {
                 gain: 1.0,
                 octaves: 5.0,
                 q_octaves: 0.0,
+                band_2v1: false,
             }),
             bypass: false,
             output: 1.0,

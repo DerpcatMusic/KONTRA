@@ -157,24 +157,30 @@ fn interface(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>, floating: &mut O
         app.view.scale = s;
         out.push(Action::Scale(s));
     }
-    let faces = ["Fit", "100%", "150%", "200%"];
+    let face_labels = super::FACE_SCALE_MENU.map(|(_, label)| label);
+    let face_at = super::FACE_SCALE_MENU
+        .iter()
+        .position(|&(idx, _)| idx == app.view.face_scale);
+    let face_current = face_at
+        .and_then(|pos| face_labels.get(pos).copied())
+        .unwrap_or("Fit");
     let (face_el, face_pop, face_changed) = kontra_design::dropdown_floating(
         ui,
         &mut app.view.menu,
         "face-scale",
         (
             None,
-            faces.get(app.view.face_scale).copied().unwrap_or("Fit"),
+            face_current,
             "How large a library's own view is drawn",
         ),
-        &faces,
-        Some(app.view.face_scale),
+        &face_labels,
+        face_at,
     );
     if face_pop.is_some() {
         *floating = face_pop;
     }
-    if let Some(n) = face_changed {
-        app.view.face_scale = n;
+    if let Some(&(idx, _)) = face_changed.and_then(|n| super::FACE_SCALE_MENU.get(n)) {
+        app.view.face_scale = idx;
     }
     let at = Presentation::ALL
         .iter()

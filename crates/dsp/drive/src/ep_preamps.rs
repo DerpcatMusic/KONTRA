@@ -128,7 +128,7 @@ impl EpPreamps {
             brilliant_shelf: shelf(7200.0, 0.0, 0.707, Side::High, rate),
             harm_lp: low_pass(550.0, 0.707, rate),
             post_lpf: low_pass(14_500.0, 0.707, rate),
-            dc: DcBlocker::new(0.996),
+            dc: DcBlocker::at_rate(0.996, rate, 2),
             drive: Smoother::new(drive_target, SMOOTH_TAU_S, rate_f),
             depth: Smoother::new(depth_target, SMOOTH_TAU_S, rate_f),
             output: Smoother::new(output_target, SMOOTH_TAU_S, rate_f),

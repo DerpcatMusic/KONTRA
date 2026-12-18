@@ -2,13 +2,23 @@
 //! balance and meter. The audio graph runs it as an
 //! [`ir::GraphNodeKind::InstrumentBus`] node.
 
-use kontra_effects::MAX_SPAN;
+use std::any::Any;
+use std::ops::Range;
+use std::sync::Arc;
+
+use kontra_behaviour::pool as rt_pool;
 use kontra_effects::matrix::balance;
+use kontra_effects::processors::Responses;
+use kontra_effects::summed::{sounds, summed};
+use kontra_effects::{MAX_SPAN, Response};
 use kontra_ir as ir;
 use kontra_plan as plan;
 
+use crate::chain::Chain;
 use crate::graph::GraphRuntime;
+use crate::group_racks;
 use crate::rack::{Live, Rack};
+use crate::voice_rack::{self, Unit};
 
 /// A bus moving to another stem: the graph its plan lowers to, built off
 /// the audio thread ([`Reroute::new`]). The bus's own fader takes it down,
@@ -32,6 +42,11 @@ const ROUTE_FADE_S: f64 = 0.03;
 impl Reroute {
     /// Builds the lowered graph for `plan` at `rate` so plan bus `bus` can
     /// move to its new stem off the audio thread. Not real-time.
+    #[must_use]
+    pub const fn bus(&self) -> usize {
+        self.bus
+    }
+
     #[must_use]
     pub fn new(plan: &plan::Plan, rate: u32, bus: usize) -> Box<Self> {
         let span = MAX_SPAN as usize;
@@ -394,6 +409,437 @@ pub fn run(
     bus.balance.process(mix, 1.0, [l, r]);
     for m in mix.iter() {
         bus.peak = [bus.peak[0].max(m[0].abs()), bus.peak[1].max(m[1].abs())];
+    }
+}
+
+const PRIVATE_CHAINS: usize = 4096;
+const FX_REQUESTS_CAP: usize = 32;
+
+pub struct BuiltChains {
+    pub group_split: Box<[Option<usize>]>,
+    pub chains: Vec<Chain>,
+    pub group_chain: Box<[Option<u16>]>,
+    pub group_private: Box<[Option<u16>]>,
+    pub group_moved: Box<[bool]>,
+}
+
+#[must_use]
+pub fn build_chains_for(
+    groups: &[plan::Group],
+    voice_units: &[Arc<[Unit]>],
+    impulses: &[Option<Response>],
+    bus_count: usize,
+    has_graph: bool,
+    rate: u32,
+) -> BuiltChains {
+    let group_split: Box<[Option<usize>]> = groups
+        .iter()
+        .zip(voice_units)
+        .map(|(g, u)| group_racks::split(g, u))
+        .collect();
+    let shared: Vec<Vec<(u8, ir::Effect)>> = groups
+        .iter()
+        .zip(voice_units)
+        .zip(&group_split)
+        .map(|((g, units), split)| {
+            g.inserts
+                .iter()
+                .enumerate()
+                .take(split.unwrap_or(usize::MAX))
+                .filter(|&(n, _)| !units.iter().any(|u| usize::from(u.insert) == n))
+                .filter_map(|(n, e)| Some((u8::try_from(n).ok()?, e.clone()?)))
+                .filter(|(_, e)| summed(e))
+                .collect()
+        })
+        .collect();
+    let make_group_rack = |g: usize| {
+        let from = group_split.get(g).copied().flatten()?;
+        Some((
+            g,
+            Rack::new(&group_racks::slots(groups.get(g)?, from), rate, impulses),
+        ))
+    };
+    let mut chains: Vec<Chain> = Vec::new();
+    let group_chain: Box<[Option<u16>]> = (0..groups.len())
+        .map(|g| {
+            let sections = shared.get(g)?.clone();
+            let split = group_split.get(g).copied().flatten();
+            if !sections.iter().any(|(_, e)| sounds(e)) && split.is_none() {
+                return None;
+            }
+            if let Some(direct) = groups.get(g).and_then(|g| g.direct_out) {
+                let mut chain = Chain::new(usize::MAX, sections, make_group_rack(g), rate);
+                chain.graph_group = Some(g);
+                chain.direct_out = Some(direct);
+                chains.push(chain);
+                return u16::try_from(chains.len() - 1).ok();
+            }
+            if has_graph {
+                let mut chain = Chain::new(usize::MAX, sections, make_group_rack(g), rate);
+                (chain.graph_group, chain.to_graph_group) = (Some(g), true);
+                chains.push(chain);
+                return u16::try_from(chains.len() - 1).ok();
+            }
+            let (bus, own) = (groups.get(g).map_or(0, |g| g.bus), split.map(|_| g));
+            let at = chains
+                .iter()
+                .position(|c| c.bus == bus && c.sections == sections && c.owner() == own)
+                .unwrap_or_else(|| {
+                    chains.push(Chain::new(bus, sections, make_group_rack(g), rate));
+                    chains.len() - 1
+                });
+            u16::try_from(at).ok()
+        })
+        .collect();
+    for n in 0..chains.len() {
+        let Some((sections, own, graph_group, direct_out)) = chains
+            .get(n)
+            .map(|c| (c.sections.clone(), c.owner(), c.graph_group, c.direct_out))
+        else {
+            continue;
+        };
+        if direct_out.is_some() {
+            continue;
+        }
+        for bus in 0..bus_count {
+            if !chains.iter().any(|c| {
+                c.bus == bus && c.sections == sections && c.owner() == own && c.direct_out.is_none()
+            }) {
+                let mut twin =
+                    Chain::new(bus, sections.clone(), own.and_then(make_group_rack), rate);
+                twin.graph_group = graph_group;
+                chains.push(twin);
+            }
+        }
+    }
+    let mut left = PRIVATE_CHAINS;
+    let group_private: Box<[Option<u16>]> = (0..groups.len())
+        .map(|g| {
+            if has_graph || group_split.get(g).copied().flatten().is_some() {
+                return None;
+            }
+            let sections = shared.get(g).filter(|s| !s.is_empty())?;
+            left = left.checked_sub(1)?;
+            let mut chain = Chain::new(
+                groups.get(g).map_or(0, |g| g.bus),
+                sections.clone(),
+                None,
+                rate,
+            );
+            chain.private = true;
+            chains.push(chain);
+            u16::try_from(chains.len() - 1).ok()
+        })
+        .collect();
+    BuiltChains {
+        group_split,
+        chains,
+        group_chain,
+        group_private,
+        group_moved: vec![false; groups.len()].into(),
+    }
+}
+
+pub struct PreparedGroupRacks {
+    pub mutated: Vec<(usize, Vec<Option<ir::Effect>>)>,
+    pub voice_units: Box<[Arc<[Unit]>]>,
+    pub built: BuiltChains,
+    pub voice_racks: Vec<Vec<Unit>>,
+    pub voice_comb_lines: Vec<Vec<[f32; 2]>>,
+    pub most_units: usize,
+    pub comb_frames: usize,
+}
+
+impl PreparedGroupRacks {
+    #[must_use]
+    pub fn build_from(
+        groups: &[plan::Group],
+        plan: &plan::Plan,
+        rate: u32,
+        mutated: Vec<(usize, Vec<Option<ir::Effect>>)>,
+    ) -> Self {
+        let rate = rate.max(1);
+        let voice_units: Box<[Arc<[Unit]>]> = groups
+            .iter()
+            .map(|g| voice_rack::template(g, rate))
+            .collect();
+        let has_graph = plan.graph.as_ref().is_some_and(|g| {
+            g.nodes
+                .iter()
+                .any(|n| matches!(n.kind, ir::GraphNodeKind::GroupInput { .. }))
+        });
+        let built = build_chains_for(
+            groups,
+            &voice_units,
+            &plan.impulses,
+            plan.buses.len(),
+            has_graph,
+            rate,
+        );
+        let most_units = voice_units.iter().map(|u| u.len()).max().unwrap_or(0);
+        let comb_frames = voice_units
+            .iter()
+            .map(|u| voice_rack::combs(u))
+            .max()
+            .unwrap_or(0)
+            * voice_rack::comb_line(rate);
+        let pool = 2 * plan.voices + 1;
+        Self {
+            mutated,
+            voice_units,
+            built,
+            voice_racks: (0..if most_units > 0 { pool } else { 0 })
+                .map(|_| Vec::with_capacity(most_units))
+                .collect(),
+            voice_comb_lines: (0..if comb_frames > 0 { pool } else { 0 })
+                .map(|_| vec![[0.0; 2]; comb_frames])
+                .collect(),
+            most_units,
+            comb_frames,
+        }
+    }
+}
+
+/// Off-thread pre-built rack replacements swapped into the live engine with zero RT allocs.
+#[derive(Default)]
+pub struct PreparedRacks {
+    pub program: Option<Rack>,
+    pub buses: Vec<(usize, Rack)>,
+    pub groups: Option<PreparedGroupRacks>,
+    pub knobs: Option<Vec<(ir::RackAt, u8, kontra_behaviour::Positions)>>,
+    pub dirty_knobs: Vec<ir::RackAt>,
+    pub route: Option<Box<Reroute>>,
+}
+
+impl PreparedRacks {
+    /// Builds replacement racks and chains from `plan` at `rate` for dirty targets. Not real-time.
+    #[must_use]
+    pub fn build(
+        plan: &plan::Plan,
+        rate: u32,
+        program: bool,
+        dirty_buses: &[usize],
+        dirty_groups: &[usize],
+    ) -> Self {
+        let (rate, impulses) = (rate.max(1), Responses(&plan.impulses, &[]));
+        let mut dirty_knobs = Vec::new();
+        let prog_rack = program.then(|| {
+            dirty_knobs.push(ir::RackAt::Inserts);
+            Rack::new(&plan.inserts, rate, &plan.impulses)
+        });
+        let mut bus_racks = Vec::new();
+        for &b in dirty_buses {
+            if !bus_racks.iter().any(|(idx, _)| *idx == b)
+                && let Some(bus) = plan.buses.get(b)
+            {
+                match b.checked_sub(1).map(u8::try_from) {
+                    None => dirty_knobs.push(ir::RackAt::MainBus),
+                    Some(Ok(s)) => dirty_knobs.push(ir::RackAt::Bus(s)),
+                    Some(Err(_)) => {}
+                }
+                bus_racks.push((
+                    b,
+                    Rack::routed(&bus.inserts, rate, impulses, &bus.mods, &bus.blends)
+                        .with_lfos(&bus.lfos),
+                ));
+            }
+        }
+        let mut mutated = Vec::new();
+        for &g in dirty_groups {
+            if !mutated.iter().any(|(idx, _)| *idx == g)
+                && let Some(group) = plan.groups.get(g)
+            {
+                if let Ok(gid) = u32::try_from(g) {
+                    dirty_knobs.push(ir::RackAt::Group(gid));
+                }
+                mutated.push((g, group.inserts.clone()));
+            }
+        }
+        let groups = (!mutated.is_empty())
+            .then(|| PreparedGroupRacks::build_from(&plan.groups, plan, rate, mutated));
+        let mut knobs = Vec::with_capacity(plan.slot_models.len() + FX_REQUESTS_CAP);
+        knobs.extend(
+            plan.slot_models
+                .iter()
+                .map(|(at, s, m)| (*at, *s, kontra_behaviour::positions(m))),
+        );
+        Self {
+            program: prog_rack,
+            buses: bus_racks,
+            groups,
+            knobs: Some(knobs),
+            dirty_knobs,
+            route: None,
+        }
+    }
+
+    #[must_use]
+    pub fn route(mut self, plan: &plan::Plan, rate: u32, bus: usize) -> Self {
+        self.route = Some(Reroute::new(plan, rate, bus));
+        self
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.program.is_none()
+            && self.buses.is_empty()
+            && self.groups.is_none()
+            && self.route.is_none()
+    }
+}
+
+#[must_use]
+pub fn independent_active_bus_mask(buses: &[BusState], len: usize) -> u64 {
+    let limit = buses.len().min(64);
+    let mut receives_send_mask = 0u64;
+    for (bi, bus) in buses.iter().enumerate().take(limit) {
+        for s in &bus.sends {
+            if s.bus > bi && s.bus < limit {
+                receives_send_mask |= 1u64 << s.bus;
+            }
+        }
+    }
+    let mut eligible_mask = 0u64;
+    for (bi, bus) in buses.iter().enumerate().take(limit) {
+        if (receives_send_mask & (1u64 << bi)) != 0
+            || !bus.rack.active()
+            || bus.sends.iter().any(|s| s.pre_fx)
+        {
+            continue;
+        }
+        let has_audio = bus
+            .mix
+            .get(..len)
+            .is_some_and(|m| m.iter().any(|&f| f != [0.0; 2]));
+        if (!has_audio && bus.rack.is_asleep()) || !rack_is_parallel_safe(&bus.rack) {
+            continue;
+        }
+        eligible_mask |= 1u64 << bi;
+    }
+    if (eligible_mask.count_ones() as usize) >= rt_pool::BUS_PARALLEL_THRESHOLD {
+        eligible_mask
+    } else {
+        0
+    }
+}
+
+fn rack_is_parallel_safe(rack: &Rack) -> bool {
+    for slot in &rack.slots {
+        let Some(effect) = slot.as_ref().filter(|e| !e.bypass) else {
+            continue;
+        };
+        match &effect.kind {
+            ir::EffectKind::Sends(_) => return false,
+            ir::EffectKind::Compressor(c) if c.sidechain_bus.is_some() => return false,
+            ir::EffectKind::Gate(g) if g.sidechain_bus.is_some() => return false,
+            ir::EffectKind::MultibandComp(m) if m.sidechain_bus.is_some() => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+#[must_use]
+pub fn rt_pool_workers(handle: &(dyn Any + Send + Sync)) -> usize {
+    handle
+        .downcast_ref::<rt_pool::RtPool>()
+        .map_or(0, rt_pool::RtPool::workers)
+}
+
+pub fn with_rt_pool<R>(handle: &(dyn Any + Send + Sync), f: impl FnOnce() -> R) -> R {
+    if let Some(p) = handle.downcast_ref::<rt_pool::RtPool>() {
+        rt_pool::with_pool(p, f)
+    } else {
+        f()
+    }
+}
+
+pub fn rt_pool_parallel_for<F: Fn(usize) + Sync>(
+    handle: &(dyn Any + Send + Sync),
+    num_tasks: usize,
+    min_tasks: usize,
+    f: F,
+) {
+    if let Some(p) = handle.downcast_ref::<rt_pool::RtPool>() {
+        p.parallel_for(num_tasks, min_tasks, f);
+    } else {
+        for idx in 0..num_tasks {
+            f(idx);
+        }
+    }
+}
+
+pub fn rt_pool_parallel_for_mut<T: Send, F: Fn(usize, &mut T) + Sync>(
+    handle: &(dyn Any + Send + Sync),
+    items: &mut [T],
+    min_items: usize,
+    f: F,
+) {
+    if let Some(p) = handle.downcast_ref::<rt_pool::RtPool>() {
+        p.parallel_for_mut(items, min_items, f);
+    } else {
+        for (idx, item) in items.iter_mut().enumerate() {
+            f(idx, item);
+        }
+    }
+}
+
+pub fn rt_pool_parallel_for_mask_mut<T: Send, F: Fn(usize, &mut T) + Sync>(
+    handle: &(dyn Any + Send + Sync),
+    items: &mut [T],
+    mask: u64,
+    min_items: usize,
+    f: F,
+) {
+    if let Some(p) = handle.downcast_ref::<rt_pool::RtPool>() {
+        p.parallel_for_mask_mut(items, mask, min_items, f);
+    } else {
+        let mut bits = mask;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if let Some(item) = items.get_mut(idx) {
+                f(idx, item);
+            }
+        }
+    }
+}
+
+pub fn rt_pool_parallel_for_mask_mut_zip<A: Send, B: Send, F: Fn(usize, &mut A, &mut B) + Sync>(
+    handle: &(dyn Any + Send + Sync),
+    a: &mut [A],
+    b: &mut [B],
+    mask: u64,
+    min_items: usize,
+    f: F,
+) {
+    if let Some(p) = handle.downcast_ref::<rt_pool::RtPool>() {
+        p.parallel_for_mask_mut_zip(a, b, mask, min_items, f);
+    } else {
+        let mut bits = mask;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if let (Some(ia), Some(ib)) = (a.get_mut(idx), b.get_mut(idx)) {
+                f(idx, ia, ib);
+            }
+        }
+    }
+}
+
+pub fn rt_pool_parallel_voice_chunks<F: Fn(usize, Range<usize>) + Sync>(
+    handle: &(dyn Any + Send + Sync),
+    count: usize,
+    min_per_worker: usize,
+    f: F,
+) -> usize {
+    if let Some(p) = handle.downcast_ref::<rt_pool::RtPool>() {
+        rt_pool::parallel_voice_chunks(p, count, min_per_worker, f)
+    } else if count == 0 {
+        0
+    } else {
+        f(0, 0..count);
+        1
     }
 }
 

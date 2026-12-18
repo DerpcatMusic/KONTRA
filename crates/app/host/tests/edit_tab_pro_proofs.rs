@@ -234,6 +234,7 @@ fn generic_patch_edit_tab_dsp_params_fx_swap_zone_and_undo_audibly_work() {
             gain: 1.0,
             octaves: 8.0,
             q_octaves: 4.0,
+            band_2v1: false,
         }),
         bypass: false,
         output: 1.0,

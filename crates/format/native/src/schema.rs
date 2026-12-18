@@ -818,13 +818,15 @@ pub enum RelayOnSpec {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RelaySpec {
     #[serde(flatten)]
     pub on: RelayOnSpec,
     pub key: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub velocity: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub velocity_scale: Option<f32>,
 }
 
 fn is_zero_u8(v: &u8) -> bool {

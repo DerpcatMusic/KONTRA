@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ni_file::access::{DiscoveryConfig, KeyStore, resolve_credentials_for_path};
 use ni_file::nis::LibraryKey;
@@ -19,8 +19,15 @@ pub(crate) struct NicntInfo {
     pub keystream: Option<Arc<[u8]>>,
 }
 
+/// Process-wide cached host OS [`KeyStore`] so keyless preset and `.nicnt`
+/// probes reuse discovered Native Access credentials without re-querying OS stores.
+fn host_keystore() -> &'static KeyStore {
+    static HOST_KEYSTORE: OnceLock<&'static KeyStore> = OnceLock::new();
+    HOST_KEYSTORE.get_or_init(ni_file::access::cached_keystore)
+}
+
 /// Reads `<SNPID>`, `<Name>`, and `<JDX>`/`<HU>` keystream from a `.nicnt` file,
-/// falling back to Native Access registration stores when `.nicnt` omits keys.
+/// falling back to cached Native Access registration stores when `.nicnt` omits keys.
 pub(crate) fn read_nicnt(path: &Path) -> Option<NicntInfo> {
     let mut bytes = Vec::new();
     File::open(path)
@@ -68,8 +75,8 @@ pub(crate) fn keystream(path: &Path) -> Result<Arc<[u8]>, String> {
 }
 
 /// Resolves the 64 KiB keystream for `path` using ancestor `.nicnt` tags first,
-/// then configured `roots` (Service Center XMLs, Wine prefixes, `.reg`/`.plist`),
-/// and finally host OS Native Access stores via [`resolve_credentials_for_path`].
+/// then configured `roots` (Service Center XMLs, NA2 `installed_products/*.json`,
+/// Wine prefixes, `.reg`/`.plist`), and finally the cached host OS [`KeyStore`].
 pub(crate) fn keystream_with_roots(path: &Path, roots: &[PathBuf]) -> Result<Arc<[u8]>, String> {
     let abs = std::path::absolute(path).map_err(|e| e.to_string())?;
     let canon = path.canonicalize().ok();
@@ -84,14 +91,12 @@ pub(crate) fn keystream_with_roots(path: &Path, roots: &[PathBuf]) -> Result<Arc
         return Ok(stream);
     }
     if !roots.is_empty() {
-        let store = KeyStore::from_config(&discovery_config_for_roots(roots));
+        let store = KeyStore::from_config(&DiscoveryConfig::from_roots(roots, false));
         if let Some(creds) = resolve_with_candidates(&store, primary, &abs) {
             return Ok(expand(creds.jdx, creds.hu));
         }
     }
-    if let Some(creds) =
-        resolve_credentials_for_path(primary).or_else(|| resolve_credentials_for_path(&abs))
-    {
+    if let Some(creds) = resolve_with_candidates(host_keystore(), primary, &abs) {
         return Ok(expand(creds.jdx, creds.hu));
     }
     Err(primary_err)
@@ -122,37 +127,6 @@ fn resolve_with_candidates(
             .then(|| store.resolve_for_path(abs))
             .flatten()
     })
-}
-
-fn discovery_config_for_roots(roots: &[PathBuf]) -> DiscoveryConfig {
-    let mut config = DiscoveryConfig::default();
-    for root in roots {
-        if root.is_file() {
-            if root
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("reg"))
-            {
-                config.reg_files.push(root.clone());
-            }
-            continue;
-        }
-        if !root.is_dir() {
-            continue;
-        }
-        if root.join("system.reg").is_file()
-            || root.join("user.reg").is_file()
-            || root.join("drive_c").is_dir()
-        {
-            config.wine_prefixes.push(root.clone());
-        }
-        let sc = root.join("Service Center");
-        if sc.is_dir() {
-            config.service_center_dirs.push(sc);
-        }
-        config.service_center_dirs.push(root.clone());
-        config.plist_dirs.push(root.clone());
-    }
-    config
 }
 
 fn keystream_for(path: &Path) -> Result<Arc<[u8]>, String> {
@@ -438,6 +412,50 @@ mod tests {
         let stream_wine =
             keystream_with_roots(&nki_wine, &[wine_prefix]).expect("Wine system.reg keystream");
         assert_eq!(stream_wine, expand([0x56; 32], [0x78; 16]));
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn cached_host_keystore_returns_stable_singleton_and_resolves_na2_installed_products_roots() {
+        assert!(
+            std::ptr::eq(host_keystore(), ni_file::access::cached_keystore()),
+            "host KeyStore must share the process-wide cached KeyStore"
+        );
+
+        let base =
+            std::env::temp_dir().join(format!("kontra-access-na2-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib_dir = base.join("Libraries/BoughtNA2");
+        let na2_root = base.join("Shared/Native Instruments/installed_products");
+        let sc_root = base.join("Shared/Service Center");
+        std::fs::create_dir_all(lib_dir.join("Instruments")).unwrap();
+        std::fs::create_dir_all(&na2_root).unwrap();
+        std::fs::create_dir_all(&sc_root).unwrap();
+
+        let patch = lib_dir.join("Instruments/Lead.nki");
+        std::fs::write(&patch, b"").unwrap();
+        std::fs::write(
+            na2_root.join("Bought NA2.json"),
+            format!(
+                "{{\"ContentDir\": \"{}\"}}",
+                lib_dir.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        let jdx = "ab".repeat(32);
+        let hu = "cd".repeat(16);
+        std::fs::write(
+            sc_root.join("Bought NA2.xml"),
+            format!(
+                "<ProductHints><Product><Name>Bought NA2</Name><JDX>{jdx}</JDX><HU>{hu}</HU></Product></ProductHints>"
+            ),
+        )
+        .unwrap();
+
+        let stream = keystream_with_roots(&patch, &[base.join("Shared")])
+            .expect("NA2 installed_products ContentDir + Service Center XML should resolve");
+        assert_eq!(stream, expand([0xab; 32], [0xcd; 16]));
 
         std::fs::remove_dir_all(&base).unwrap();
     }

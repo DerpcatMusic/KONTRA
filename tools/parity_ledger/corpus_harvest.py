@@ -437,10 +437,50 @@ def harvest_uvi_corpus(
     }
 
 
+
+_MULTI_FORMAT_EXTS: dict[str, tuple[str, ...]] = {
+    "toontrack": (".sd3p", ".ezdp", ".ttpreset"),
+    "ample": (".acpf", ".ascf"),
+    "sfz": (".sfz",),
+    "sf2": (".sf2",),
+    "decentsampler": (".dspreset", ".dslibrary"),
+    "hydrogen": (".h2drumkit", "drumkit.xml"),
+    "native": (".kontra",),
+}
+
+
+def harvest_generic_format_corpus(fmt: str, fmt_dir: pathlib.Path) -> dict[str, Any]:
+    """Harvest patch/library counts for non-Kontakt/non-UVI sampler format directories."""
+    if not fmt_dir.is_dir():
+        return {"scanned": False, "reason": "directory not found"}
+    exts = _MULTI_FORMAT_EXTS.get(fmt, ())
+    acc = _UsageAccum()
+    libs: set[str] = set()
+    patches = 0
+    for p in sorted(fmt_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        low = p.name.lower()
+        if any(low.endswith(ext) for ext in exts):
+            rel = p.relative_to(fmt_dir)
+            lib_id = rel.parts[0] if len(rel.parts) > 1 else "root"
+            libs.add(lib_id)
+            patches += 1
+            acc.add(p.suffix.lower() or p.name.lower(), 1, lib_id, rel.as_posix())
+    if patches == 0:
+        return {"scanned": False, "reason": f"no {fmt} instruments found"}
+    return {
+        "scanned": True,
+        "summary": {"libraries": len(libs), "patches_scanned": patches},
+        "usage": {"format": acc.to_ranked_list()},
+    }
+
+
 def harvest_all(
     repo_root: pathlib.Path = KONTRA_ROOT,
     kontakt_dir: pathlib.Path | None = None,
     uvi_dir: pathlib.Path | None = None,
+    extra_format_dirs: dict[str, pathlib.Path] | None = None,
     out_path: pathlib.Path | None = None,
     kontakt_scripts_bin: pathlib.Path | None = None,
     uvi_dump_bin: pathlib.Path | None = None,
@@ -479,11 +519,13 @@ def harvest_all(
         else {"scanned": False, "reason": "no --uvi-dir / KONTRA_UVI_CORPUS_DIR supplied"}
     )
 
-    payload = {
+    payload: dict[str, Any] = {
         "schema_version": 1,
         "kontakt": kontakt_res,
         "uvi": uvi_res,
     }
+    for fmt, fdir in sorted((extra_format_dirs or {}).items()):
+        payload[fmt] = harvest_generic_format_corpus(fmt, fdir)
     target = out_path or (repo_root / "docs/parity/corpus-usage.json")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")

@@ -840,3 +840,61 @@ fn parses_decentsampler_ui_tabs_controls_keyboard_and_bindings() {
         }
     );
 }
+
+#[test]
+fn group_and_groups_inherit_loop_crossfade_and_mode_with_sample_override() {
+    let xml = r#"<DecentSampler>
+  <groups loopCrossfade="256" loopCrossfadeMode="linear">
+    <group name="FromGroups">
+      <sample path="a.wav" rootNote="60" loopEnabled="true" loopStart="1000" loopEnd="8000"/>
+      <sample path="embedded_loop.wav" rootNote="62" loopEnabled="true"/>
+    </group>
+    <group name="GroupOverride" loopEnabled="true" loopCrossfade="1024" loopCrossfadeMode="equal_power">
+      <sample path="b.wav" rootNote="64" loopStart="2000" loopEnd="12000"/>
+      <sample path="c.wav" rootNote="65" loopStart="2000" loopEnd="12000" loopCrossfade="128" loopCrossfadeMode="linear"/>
+      <sample path="d.wav" rootNote="67" loopEnabled="false"/>
+    </group>
+  </groups>
+</DecentSampler>"#;
+
+    let inst = translate_xml(xml, Path::new("/lib"), &fake_probe).unwrap();
+    assert_eq!(
+        inst.groups.len(),
+        2,
+        "zone loop overrides must not split groups"
+    );
+
+    let g0 = &inst.groups[0];
+    assert_eq!(g0.zones.len(), 2);
+    assert_eq!(g0.zones[0].loops.len(), 1);
+    assert_eq!(
+        (
+            g0.zones[0].loops[0].start,
+            g0.zones[0].loops[0].end,
+            g0.zones[0].loops[0].crossfade
+        ),
+        (1000, 8000, 256)
+    );
+    assert_eq!(g0.zones[1].loops.len(), 1);
+    assert_eq!(
+        (
+            g0.zones[1].loops[0].start,
+            g0.zones[1].loops[0].end,
+            g0.zones[1].loops[0].crossfade
+        ),
+        (100, 900, 256)
+    );
+
+    let g1 = &inst.groups[1];
+    assert_eq!(g1.zones.len(), 3);
+    assert_eq!(g1.zones[0].loops[0].crossfade, 1024);
+    assert_eq!(g1.zones[1].loops[0].crossfade, 128);
+    assert!(g1.zones[2].loops.is_empty());
+    assert!(
+        inst.diagnostics.iter().any(|d| {
+            d.impact == ir::Impact::Cosmetic && d.feature == "loopCrossfadeMode equal_power"
+        }),
+        "expected equal_power diagnostic, got {:?}",
+        inst.diagnostics
+    );
+}

@@ -921,3 +921,241 @@ fn scans_kontakt_instrument_banks_nkb() {
     assert_eq!(names, ["Brass.nkb"]);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn scans_ezx_stackpack_compound_presets_presetless_sd3_configs_and_hydrogen_drumkits() {
+    let dir = tree(
+        "ezx-sd3-h2",
+        &[
+            // 1. EZX library with audio in Sounds/StackPack0 (no loose .obw) + compoundpresetconf.
+            (
+                "Toontrack/EZX_Pop/Name",
+                "\"Pop! EZX\" EZX_POP\n\"Description\" pop.pdf\n",
+            ),
+            ("Toontrack/EZX_Pop/Sounds/StackPack0", "ttfs"),
+            (
+                "Toontrack/EZX_Pop/compoundpresetconf",
+                "#Version 1.4.0\nsubmenu \"Factory\"\n\"Original Mix\" {\nversion 4\n}\n\"Punchy Rock\" {\nversion 4\n}\n",
+            ),
+            // 2. Presetless SD3 library (Name + Configs + Sounds/StackPack0, zero presets).
+            (
+                "Toontrack/SL-SD3_Electronic/Name",
+                "\"SD3 Electronic\" SL-SD3_ELECTRONIC\n",
+            ),
+            (
+                "Toontrack/SL-SD3_Electronic/Configs",
+                "ttfs\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            ),
+            ("Toontrack/SL-SD3_Electronic/Sounds/StackPack0", "ttfs"),
+            // 3. CombinedPresets pack + all new Toontrack file extensions.
+            (
+                "Toontrack/CombinedPresets/EZX_POP/ArtistPack",
+                "#Version 1.4.0\n\"Tight Pop\" {\nversion 4\n}\n",
+            ),
+            ("Toontrack/UserPresets/A.s3p", "#V 2.0\n"),
+            ("Toontrack/UserPresets/B.s3m", "#V 2.0\n"),
+            ("Toontrack/UserPresets/C.ezd", "#V 2.0\n"),
+            ("Toontrack/UserPresets/D.ezp", "#V 2.0\n"),
+            // 4. Hydrogen .h2drumkit archive and loose drumkit.xml folder.
+            ("HydrogenKits/GMRock.h2drumkit", ""),
+            (
+                "HydrogenLoose/VintageKit/drumkit.xml",
+                "<drumkit_info><name>Vintage</name></drumkit_info>",
+            ),
+        ],
+    );
+    let catalog = run(&[root(&dir)], &mut Cache::default());
+
+    let ezx = catalog
+        .libraries
+        .iter()
+        .find(|l| l.dir == dir.join("Toontrack/EZX_Pop"))
+        .expect("EZX_Pop library");
+    assert_eq!(ezx.name, "Pop! EZX");
+    assert_eq!(ezx.vendor, "Toontrack");
+    assert_eq!(ezx.format, Format::Toontrack);
+    assert_eq!(
+        ezx.presets,
+        vec![
+            dir.join("Toontrack/EZX_Pop/compoundpresetconf/Original Mix"),
+            dir.join("Toontrack/EZX_Pop/compoundpresetconf/Punchy Rock"),
+        ]
+    );
+
+    let elec = catalog
+        .libraries
+        .iter()
+        .find(|l| l.dir == dir.join("Toontrack/SL-SD3_Electronic"))
+        .expect("presetless SL-SD3_Electronic library");
+    assert_eq!(elec.name, "SD3 Electronic");
+    assert_eq!(elec.format, Format::Toontrack);
+    assert_eq!(
+        elec.presets,
+        vec![dir.join("Toontrack/SL-SD3_Electronic/Configs/SD3 Electronic")]
+    );
+
+    let combined = catalog
+        .libraries
+        .iter()
+        .find(|l| l.dir == dir.join("Toontrack/CombinedPresets/EZX_POP"))
+        .expect("CombinedPresets folder");
+    assert_eq!(combined.format, Format::Toontrack);
+    assert_eq!(
+        combined.presets,
+        vec![dir.join("Toontrack/CombinedPresets/EZX_POP/ArtistPack/Tight Pop")]
+    );
+
+    let user = catalog
+        .libraries
+        .iter()
+        .find(|l| l.dir == dir.join("Toontrack/UserPresets"))
+        .expect("UserPresets folder");
+    assert_eq!(user.format, Format::Toontrack);
+    assert_eq!(user.presets.len(), 4);
+
+    let rec = &catalog.roots[0].recognized;
+    assert_eq!(
+        rec.iter()
+            .find(|&&(f, _)| f == "Toontrack")
+            .map(|&(_, n)| n),
+        Some(8),
+        "expected 8 Toontrack presets in {rec:?}"
+    );
+    assert_eq!(
+        rec.iter().find(|&&(f, _)| f == "Hydrogen").map(|&(_, n)| n),
+        Some(2),
+        "expected 2 Hydrogen presets in {rec:?}"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ufs_patch_addition_and_in_place_updates_invalidate_cache_and_incremental_catalog_stamps() {
+    let dir = tree("ufs-patch-stamp", &[("Soundbanks/Suite.ufs", "base-ufs")]);
+    let bank = dir.join("Soundbanks/Suite.ufs");
+    let patch = dir.join("Soundbanks/Suite.ufs.patch");
+
+    let mut cache = Cache::default();
+    let inspect = |p: &Path| {
+        let mut patch_os = p.as_os_str().to_os_string();
+        patch_os.push(".patch");
+        let patch_p = std::path::PathBuf::from(patch_os);
+        let presets = if let Ok(bytes) = std::fs::read(&patch_p) {
+            vec![format!("Presets/{}.uvip", String::from_utf8_lossy(&bytes))]
+        } else {
+            vec!["Presets/BaseOnly.uvip".to_owned()]
+        };
+        Ok(kontra_library::BankListing {
+            presets,
+            protection: kontra_library::ProtectionStatus::Open,
+        })
+    };
+
+    let roots = [kontra_library::Root {
+        path: bank.clone(),
+        single: true,
+        auto: false,
+    }];
+    let cat1 =
+        kontra_library::scan_incremental(&roots, &Progress::default(), &mut cache, &inspect, &[])
+            .unwrap();
+    assert_eq!(cache.reads, 1);
+    assert_eq!(
+        cat1.libraries[0].presets,
+        vec![bank.join("Presets/BaseOnly.uvip")]
+    );
+    assert!(!kontra_library::stale(&cat1));
+
+    // Unchanged incremental scan reuses stamps without re-inspecting bank.
+    let cat_same = kontra_library::scan_incremental(
+        &roots,
+        &Progress::default(),
+        &mut cache,
+        &inspect,
+        &cat1.libraries,
+    )
+    .unwrap();
+    assert_eq!(cache.reads, 1);
+    assert_eq!(cat_same.libraries[0].presets, cat1.libraries[0].presets);
+
+    // Adding `<Bank>.ufs.patch` invalidates `stale`, `Library::stamps`, and `Cache`!
+    std::fs::write(&patch, b"HotfixV1").unwrap();
+    assert!(kontra_library::stale(&cat1));
+    let cat2 = kontra_library::scan_incremental(
+        &roots,
+        &Progress::default(),
+        &mut cache,
+        &inspect,
+        &cat1.libraries,
+    )
+    .unwrap();
+    assert_eq!(cache.reads, 2);
+    assert_eq!(
+        cat2.libraries[0].presets,
+        vec![bank.join("Presets/HotfixV1.uvip")]
+    );
+
+    // Modifying `<Bank>.ufs.patch` in-place (new length) invalidates again even inside a folder library!
+    let folder_roots = [root(&dir)];
+    let folder_cat1 = kontra_library::scan_incremental(
+        &folder_roots,
+        &Progress::default(),
+        &mut cache,
+        &inspect,
+        &[],
+    )
+    .unwrap();
+    assert!(!kontra_library::stale(&folder_cat1));
+    std::fs::write(&patch, b"HotfixV2_Extended").unwrap();
+    assert!(kontra_library::stale(&folder_cat1));
+    let folder_cat2 = kontra_library::scan_incremental(
+        &folder_roots,
+        &Progress::default(),
+        &mut cache,
+        &inspect,
+        &folder_cat1.libraries,
+    )
+    .unwrap();
+    assert_eq!(
+        folder_cat2.libraries[0].presets,
+        vec![bank.join("Presets/HotfixV2_Extended.uvip")]
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn combined_presets_ignores_png_artwork_and_loads_sd3p_as_regular_preset() {
+    let dir = tree(
+        "combined-presets-ext",
+        &[
+            (
+                "Toontrack/CombinedPresets/EZX_POP/ArtistPack",
+                "#Version 1.4.0\n\"Tight Pop\" {\nversion 4\n}\n",
+            ),
+            (
+                "Toontrack/CombinedPresets/EZX_POP/SinglePreset.sd3p",
+                "#V 2.0\n\"InnerBlockShouldNotSplit\" {\n}\n",
+            ),
+            (
+                "Toontrack/CombinedPresets/EZX_POP/Cover.png",
+                "not_a_compound_container { fake }",
+            ),
+        ],
+    );
+    let catalog = run(&[root(&dir)], &mut Cache::default());
+    let combined = catalog
+        .libraries
+        .iter()
+        .find(|l| l.dir == dir.join("Toontrack/CombinedPresets/EZX_POP"))
+        .expect("CombinedPresets library");
+    assert_eq!(
+        combined.presets,
+        vec![
+            dir.join("Toontrack/CombinedPresets/EZX_POP/ArtistPack/Tight Pop"),
+            dir.join("Toontrack/CombinedPresets/EZX_POP/SinglePreset.sd3p"),
+        ]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

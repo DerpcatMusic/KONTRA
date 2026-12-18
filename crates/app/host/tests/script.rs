@@ -542,6 +542,7 @@ fn a_script_bypass_takes_a_playing_voices_filter_out() {
             gain: 1.0,
             octaves: 1.0,
             q_octaves: 0.0,
+            band_2v1: false,
         }),
         bypass: false,
         output: 1.0,
@@ -1185,6 +1186,7 @@ fn slot_knobs_move_a_filters_fields_through_the_slots_own_laws() {
             gain: 1.0,
             octaves: 0.0,
             q_octaves: 0.0,
+            band_2v1: false,
         }),
         bypass: false,
         output: 1.0,
@@ -1283,6 +1285,7 @@ fn effect_subtype_switches_a_filter_to_its_slots_shape() {
             gain: 1.0,
             octaves: 0.0,
             q_octaves: 0.0,
+            band_2v1: false,
         }),
         bypass: false,
         output: 1.0,
@@ -1325,6 +1328,7 @@ fn effect_subtype_switches_a_filter_to_its_slots_shape() {
             gain: 1.0,
             octaves: 0.0,
             q_octaves: 0.0,
+            band_2v1: false,
         },
         laws: Vec::new().into(),
     }];
@@ -1374,6 +1378,7 @@ fn effect_subtype_keeps_the_cutoff_setting_through_the_new_law() {
         gain: 1.0,
         octaves: 0.0,
         q_octaves: 0.0,
+        band_2v1: false,
     };
     plan.groups[0].inserts = vec![Some(ir::Effect {
         kind: ir::EffectKind::Filter(filter),
@@ -2872,6 +2877,7 @@ fn a_script_loads_an_effect_type_into_a_slot() {
         gain: 1.0,
         octaves: 0.0,
         q_octaves: 0.0,
+        band_2v1: false,
     };
     let ty = |id, effect| ir::SlotType {
         id,
@@ -3636,6 +3642,7 @@ fn a_loaded_filter_follows_its_subtype() {
         gain: 1.0,
         octaves: 10.0,
         q_octaves: 0.0,
+        band_2v1: false,
     };
     let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
     let mut plan = Plan::new(vec![zone(&mut store, 0.5, 0)], 16);
@@ -5942,7 +5949,8 @@ fn a_midi_file_loads_in_init_and_the_marker_walks_its_events() {
     let zones = vec![zone(&mut store, 0.5, 0)];
     let mut e = engine_with_files(&store, zones, &source);
     level(&mut e, &[]);
-    assert_eq!(e.last_message(), "2 2 10 0 7 t.mid");
+    // `t.mid` has division 480; `mf_insert_file` rescales ticks to 960 PPQ (10 -> 20).
+    assert_eq!(e.last_message(), "2 2 20 0 7 t.mid");
     assert!(
         e.unhandled_actions().is_empty(),
         "{:?}",

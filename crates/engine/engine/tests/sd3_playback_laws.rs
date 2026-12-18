@@ -139,6 +139,7 @@ fn channel_aftertouch_routes_through_pressure_relays() {
         on: ir::RelayOn::Aftertouch { threshold: 64 },
         target_key: 50,
         velocity: Some(110),
+        velocity_scale: None,
     }];
 
     let mut engine = Engine::new(Arc::new(plan), store.client(), RATE);
@@ -202,6 +203,7 @@ fn ten_ms_post_note_on_choke_debounce_blocks_early_grab_and_allows_later_grab() 
         on: ir::RelayOn::Aftertouch { threshold: 64 },
         target_key: 50,
         velocity: Some(127),
+        velocity_scale: None,
     }];
 
     // Case 1: poly AT arrives at 5 ms (240 frames < 480 frames debounce) -> ignored.
@@ -279,6 +281,7 @@ fn held_pressure_retrigger_immediately_grabs_and_relays() {
         on: ir::RelayOn::Aftertouch { threshold: 64 },
         target_key: 50,
         velocity: Some(127),
+        velocity_scale: None,
     }];
 
     let mut engine = Engine::new(Arc::new(plan), store.client(), RATE);
@@ -440,5 +443,111 @@ fn cc4_pedal_curve_continuous_transmute_and_chick_splash() {
         engine.drum_laws().splash_count,
         1,
         "Fast close->open should trigger Splash"
+    );
+}
+
+#[test]
+fn relay_velocity_scale_scales_soft_and_hard_source_velocities_without_fixed_override() {
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let src_samp = make_sample(&mut store, "relay-src", RATE as usize / 4, |_| 0.0);
+    let soft_tail = make_sample(&mut store, "relay-soft", RATE as usize / 2, |_| -0.5);
+    let hard_tail = make_sample(&mut store, "relay-hard", RATE as usize / 2, |_| 0.75);
+
+    let mut z_src = Zone::new(
+        Region {
+            sample: src_samp,
+            start: 0,
+            end: RATE as u64 / 4,
+            loops: None,
+            mix: None,
+            table: None,
+            reverse: false,
+        },
+        49,
+        RATE,
+    );
+    z_src.keys = 49..=49;
+    z_src.one_shot = true;
+
+    let mut z_soft = Zone::new(
+        Region {
+            sample: soft_tail,
+            start: 0,
+            end: RATE as u64 / 2,
+            loops: None,
+            mix: None,
+            table: None,
+            reverse: false,
+        },
+        50,
+        RATE,
+    );
+    z_soft.keys = 50..=50;
+    z_soft.velocities = 1..=20;
+    z_soft.one_shot = true;
+
+    let mut z_hard = Zone::new(
+        Region {
+            sample: hard_tail,
+            start: 0,
+            end: RATE as u64 / 2,
+            loops: None,
+            mix: None,
+            table: None,
+            reverse: false,
+        },
+        50,
+        RATE,
+    );
+    z_hard.keys = 50..=50;
+    z_hard.velocities = 21..=127;
+    z_hard.one_shot = true;
+
+    let mut plan = Plan::new(vec![z_src, z_soft, z_hard], 16);
+    plan.groups[0].mods.clear();
+    plan.relays = vec![NoteRelay {
+        source_key: 49,
+        on: ir::RelayOn::Aftertouch { threshold: 64 },
+        target_key: 50,
+        velocity: None,
+        velocity_scale: Some(0.375),
+    }];
+    let plan = Arc::new(plan);
+
+    // Soft hit (MIDI vel 32 -> scaled round(32 * 0.375) = 12 in 1..=20 -> negative -0.5 sample).
+    let mut eng_soft = Engine::new(Arc::clone(&plan), store.client(), RATE);
+    let mut out_soft = vec![[0.0f32; 2]; 1536];
+    let soft_note = Timed {
+        at: SampleTime(0),
+        body: Event::NoteOn {
+            note: HostNote {
+                port: 0,
+                channel: 0,
+                key: 49,
+                id: -1,
+                clap: true,
+            },
+            velocity: 32.0 / 127.0,
+            tune: 0.0,
+        },
+    };
+    eng_soft.process(&mut out_soft, &[soft_note, poly_at_ev(720, 0, 49, 110)]);
+    assert!(
+        out_soft[900][0] < -0.1,
+        "soft hit vel=32 scaled by 0.375 -> vel=12 must trigger soft tail (-0.5), got {}",
+        out_soft[900][0]
+    );
+
+    // Hard hit (MIDI vel 127 -> scaled round(127 * 0.375) = 48 in 21..=127 -> positive +0.75 sample).
+    let mut eng_hard = Engine::new(plan, store.client(), RATE);
+    let mut out_hard = vec![[0.0f32; 2]; 1536];
+    eng_hard.process(
+        &mut out_hard,
+        &[note_on_ev(0, 0, 49), poly_at_ev(720, 0, 49, 110)],
+    );
+    assert!(
+        out_hard[900][0] > 0.1,
+        "hard hit vel=127 scaled by 0.375 -> vel=48 must trigger hard tail (+0.75), got {}",
+        out_hard[900][0]
     );
 }

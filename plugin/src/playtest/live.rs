@@ -132,8 +132,12 @@ fn load_live(state: &str, notes: bool) -> (KontraParams, Dsp, Played, f64, Vec<f
     *params.saved.write().unwrap() = state.to_owned();
     params.restore();
     params.align.set_value(true);
-    let mut dsp = Dsp::default();
-    <Kontra as Plugin>::reset(&mut dsp, &params);
+    let mut dsp = <Kontra as Plugin>::activate(
+        &params,
+        &AudioConfig::new(RATE, BLOCK),
+        &InitContext::default(),
+    )
+    .expect("activate");
     let mut last = Played::default();
     let (mut audio, mut downs) = (Vec::new(), Vec::new());
     let started = Instant::now();

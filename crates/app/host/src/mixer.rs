@@ -141,6 +141,7 @@ fn put_one(plan: &mut Plan, edit: &MixerEdit) -> bool {
         E::Output { bus: b, output } => match plan.buses.get_mut(usize::from(b)) {
             Some(b) if output < Plan::STEMS => {
                 b.output = output;
+                b.to_main = true;
                 true
             }
             _ => false,

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
@@ -11,15 +11,65 @@ use kontra_library::{Cache, Catalog, Library, Prefs, Progress, Root, discover, i
 
 const WATCH: Duration = Duration::from_secs(30);
 const KEEP: Duration = Duration::from_secs(10);
+const PEER_POLL: Duration = Duration::from_millis(20);
+const MAX_PEER_POLLS: usize = 1_500;
 const FOLDER: &str = "kontra-v3";
+const INDEX_VERSION: u32 = 1;
 
 fn nki(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("nki"))
 }
 
+fn open_read_shared(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        opts.share_mode(7);
+    }
+    opts.open(path)
+}
+
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    use std::io::Read as _;
+    let mut file = open_read_shared(path).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn under_dir(dir: &Path, rel: &Path) -> PathBuf {
+    if rel.as_os_str().is_empty() {
+        dir.to_path_buf()
+    } else {
+        dir.join(rel)
+    }
+}
+
+fn load_index_shared(path: &Path) -> Option<Vec<Library>> {
+    #[derive(serde::Deserialize)]
+    struct IndexFile {
+        version: u32,
+        libraries: Vec<Library>,
+    }
+    let file = read_json::<IndexFile>(path).filter(|f| f.version == INDEX_VERSION)?;
+    Some(
+        file.libraries
+            .into_iter()
+            .map(|mut l| {
+                let dir = l.dir.clone();
+                for p in l.presets.iter_mut().chain(&mut l.art) {
+                    *p = under_dir(&dir, p);
+                }
+                for (p, _) in &mut l.stamps {
+                    *p = under_dir(&dir, p);
+                }
+                l
+            })
+            .collect(),
+    )
 }
 
 /// What the scan thread does before the catalog scan.
@@ -28,6 +78,13 @@ pub enum Find {
     Nothing,
     Quick,
     Machine,
+}
+
+#[derive(Debug)]
+enum ScanTurn {
+    Guard(std::fs::File),
+    Busy,
+    Unlocked,
 }
 
 struct Scanned {
@@ -58,6 +115,7 @@ pub struct Browser {
     pub catalog: Catalog,
     pub generation: u64,
     scan: Option<Running>,
+    pending_scan: Option<Find>,
     discovering: bool,
     quick_due: bool,
     auto: Vec<Root>,
@@ -71,6 +129,8 @@ pub struct Browser {
     kept: Instant,
     scans: u64,
     saved: Arc<Mutex<(u64, bool)>>,
+    worker_gate: Arc<Mutex<()>>,
+    busy_waits: Arc<AtomicU64>,
     pub notices: Vec<String>,
     pub user: Option<PathBuf>,
     on_ready: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -83,7 +143,9 @@ impl Drop for Browser {
 }
 
 impl Browser {
-    /// Opens prefs from `config` (falling back to v2's roots on first run) and starts a scan.
+    /// Opens prefs from `config` (falling back to v2's roots on first run) and
+    /// schedules an initial scan (launched on the first [`Self::poll`] or merged
+    /// into an immediate [`Self::discover`] / [`Self::add_root`] without double-spawning).
     #[must_use]
     pub fn open(config: Option<&Path>, cache: Option<&Path>) -> Self {
         let prefs_path = config.map(|c| c.join(FOLDER).join("prefs.json"));
@@ -95,9 +157,14 @@ impl Browser {
                 ..Prefs::default()
             });
         let index_path = config.map(|c| c.join(FOLDER).join("library-index.json"));
-        let libraries = index_path.as_deref().map(index::load).unwrap_or_default();
+        let libraries = index_path
+            .as_deref()
+            .and_then(load_index_shared)
+            .unwrap_or_default();
+        let needs_initial_scan =
+            config.is_some() || !prefs.roots.is_empty() || !prefs.found.is_empty();
         let now = Instant::now();
-        let mut browser = Self {
+        Self {
             prefs,
             catalog: Catalog {
                 libraries,
@@ -105,6 +172,7 @@ impl Browser {
             },
             generation: 1,
             scan: None,
+            pending_scan: needs_initial_scan.then_some(Find::Nothing),
             discovering: false,
             quick_due: false,
             auto: Vec::new(),
@@ -118,12 +186,23 @@ impl Browser {
             kept: now,
             scans: 0,
             saved: Arc::default(),
+            worker_gate: Arc::default(),
+            busy_waits: Arc::default(),
             notices: Vec::new(),
             user: None,
             on_ready: None,
-        };
-        browser.rescan();
-        browser
+        }
+    }
+
+    /// Total background `kontra-scan` worker threads spawned by this [`Browser`].
+    #[must_use]
+    pub fn scan_spawns(&self) -> u64 {
+        self.scans
+    }
+
+    #[cfg(test)]
+    fn busy_waits(&self) -> u64 {
+        self.busy_waits.load(Ordering::Acquire)
     }
 
     pub fn set_on_ready(&mut self, ready: impl Fn() + Send + Sync + 'static) {
@@ -146,8 +225,11 @@ impl Browser {
     }
 
     pub fn cancel(&mut self) {
+        let had_pending = self.pending_scan.take().is_some();
         if let Some(running) = self.scan.take() {
             running.progress.stop();
+            self.generation += 1;
+        } else if had_pending {
             self.generation += 1;
         }
     }
@@ -215,6 +297,7 @@ impl Browser {
     }
 
     fn start(&mut self, find: Find) {
+        self.pending_scan = None;
         if let Some(running) = self.scan.take() {
             running.progress.stop();
         }
@@ -232,17 +315,85 @@ impl Browser {
         let (scanning, on_ready) = (Arc::clone(&progress), self.on_ready.clone());
         self.scans += 1;
         let (scan, saved) = (self.scans, Arc::clone(&self.saved));
+        let (worker_gate, busy_waits) =
+            (Arc::clone(&self.worker_gate), Arc::clone(&self.busy_waits));
         let spawned = std::thread::Builder::new()
             .name("kontra-scan".into())
             .spawn(move || {
-                let _turn = index_path.as_deref().and_then(turn);
                 if scanning.cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                if let Some(saved) = index_path.as_deref().map(index::load)
-                    && !saved.is_empty()
+                // Serialize this Browser's own superseded scan workers off-thread so a
+                // newly spawned rescan never mistakes its own cancelling predecessor's
+                // `scan.lock` descriptor for an external peer instance (`ScanTurn::Busy`).
+                let _own_worker = worker_gate.lock().unwrap_or_else(PoisonError::into_inner);
+                if scanning.cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let mut guard = None;
+                if let Some(path) = index_path.as_deref() {
+                    let mut busy_exhausted = false;
+                    for _ in 0..3 {
+                        if scanning.cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        match turn(path) {
+                            ScanTurn::Guard(file) => {
+                                guard = Some(file);
+                                busy_exhausted = false;
+                                break;
+                            }
+                            ScanTurn::Unlocked => {
+                                busy_exhausted = false;
+                                break;
+                            }
+                            ScanTurn::Busy => {
+                                busy_exhausted = true;
+                                busy_waits.fetch_add(1, Ordering::Release);
+                                let peer_libs = wait_for_peer_scan(path, &scanning);
+                                if scanning.cancel.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                if find != Find::Machine
+                                    && let Some(libraries) = peer_libs
+                                {
+                                    let idx_mtime =
+                                        std::fs::metadata(path).and_then(|m| m.modified()).ok();
+                                    let uncovered_newer_root = user.iter().any(|r| {
+                                        !libraries.iter().any(|l| l.dir.starts_with(&r.path))
+                                            && idx_mtime.is_some_and(|im| {
+                                                std::fs::metadata(&r.path)
+                                                    .and_then(|m| m.modified())
+                                                    .is_ok_and(|rm| rm > im)
+                                            })
+                                    });
+                                    if !uncovered_newer_root {
+                                        let _ = send.send(Scanned {
+                                            catalog: Catalog {
+                                                libraries,
+                                                ..Catalog::default()
+                                            },
+                                            auto: None,
+                                            found: None,
+                                            moved: Vec::new(),
+                                        });
+                                        if let Some(ready) = &on_ready {
+                                            ready();
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if busy_exhausted {
+                        return;
+                    }
+                }
+                if let Some(saved_libs) = index_path.as_deref().and_then(load_index_shared)
+                    && !saved_libs.is_empty()
                 {
-                    previous = saved;
+                    previous = saved_libs;
                 }
                 let (mut auto, mut found_now, mut all) = (None, None, known);
                 match find {
@@ -276,6 +427,9 @@ impl Browser {
                 ) else {
                     return;
                 };
+                if scanning.cancel.load(Ordering::Relaxed) {
+                    return;
+                }
                 let moved = index::reconcile(&previous, &mut catalog, &roots);
                 if let Some(path) = &cache_path {
                     let _ = path.parent().map(std::fs::create_dir_all);
@@ -284,6 +438,7 @@ impl Browser {
                 if let Some(path) = &index_path {
                     save_index(&saved, (scan, true), path, &catalog.libraries);
                 }
+                drop(guard);
                 let _ = send.send(Scanned {
                     catalog,
                     auto,
@@ -304,29 +459,38 @@ impl Browser {
     }
 
     pub fn poll(&mut self) -> bool {
+        if let Some(find) = self.pending_scan.take() {
+            self.start(find);
+        }
         self.watch_disk();
         let Some(running) = self.scan.as_ref() else {
             return false;
         };
-        let Ok(scanned) = running.result.try_recv() else {
-            let partial = running.progress.take_partial();
-            for library in &partial {
-                match self
-                    .catalog
-                    .libraries
-                    .iter_mut()
-                    .find(|l| l.dir == library.dir)
-                {
-                    Some(old) => *old = library.clone(),
-                    None => self.catalog.libraries.push(library.clone()),
+        let scanned = match running.result.try_recv() {
+            Ok(scanned) => scanned,
+            Err(t) => {
+                let partial = running.progress.take_partial();
+                for library in &partial {
+                    match self
+                        .catalog
+                        .libraries
+                        .iter_mut()
+                        .find(|l| l.dir == library.dir)
+                    {
+                        Some(old) => *old = library.clone(),
+                        None => self.catalog.libraries.push(library.clone()),
+                    }
                 }
+                if !partial.is_empty() && self.kept.elapsed() >= KEEP {
+                    self.kept = Instant::now();
+                    self.keep();
+                }
+                if matches!(t, mpsc::TryRecvError::Disconnected) {
+                    self.scan = None;
+                }
+                self.generation += u64::from(!partial.is_empty());
+                return !partial.is_empty();
             }
-            if !partial.is_empty() && self.kept.elapsed() >= KEEP {
-                self.kept = Instant::now();
-                self.keep();
-            }
-            self.generation += u64::from(!partial.is_empty());
-            return !partial.is_empty();
         };
         self.scan = None;
         self.watch.1 = Instant::now();
@@ -366,7 +530,15 @@ impl Browser {
         let (scan, saved) = (self.scans, Arc::clone(&self.saved));
         let _ = std::thread::Builder::new()
             .name("kontra-index".into())
-            .spawn(move || save_index(&saved, (scan, false), &path, &libraries));
+            .spawn(move || {
+                let guard = match turn(&path) {
+                    ScanTurn::Guard(file) => Some(file),
+                    ScanTurn::Unlocked => None,
+                    ScanTurn::Busy => return,
+                };
+                save_index(&saved, (scan, false), &path, &libraries);
+                drop(guard);
+            });
     }
 
     pub fn set_user(&mut self, folder: PathBuf) {
@@ -421,7 +593,7 @@ impl Browser {
 
     #[must_use]
     pub fn scanning(&self) -> bool {
-        self.scan.is_some()
+        self.scan.is_some() || self.pending_scan.is_some()
     }
 
     #[must_use]
@@ -519,7 +691,11 @@ impl Browser {
                 self.rescan();
             }
         }
-        if self.scan.is_some() || self.watch.0.is_some() || self.watch.1.elapsed() < WATCH {
+        if self.scan.is_some()
+            || self.pending_scan.is_some()
+            || self.watch.0.is_some()
+            || self.watch.1.elapsed() < WATCH
+        {
             return;
         }
         self.watch.1 = Instant::now();
@@ -718,18 +894,50 @@ fn save_index(saved: &Mutex<(u64, bool)>, at: (u64, bool), path: &Path, librarie
     }
 }
 
-fn turn(index: &Path) -> Option<std::fs::File> {
-    let path = index.with_file_name("scan.lock");
+fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
     let _ = path.parent().map(std::fs::create_dir_all);
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .ok()?;
-    file.lock().ok()?;
-    Some(file)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        opts.share_mode(7);
+    }
+    opts.open(path)
+}
+
+fn turn(index: &Path) -> ScanTurn {
+    let path = index.with_file_name("scan.lock");
+    let Ok(file) = open_lock_file(&path) else {
+        return ScanTurn::Unlocked;
+    };
+    match file.try_lock() {
+        Ok(()) => ScanTurn::Guard(file),
+        Err(std::fs::TryLockError::WouldBlock) => ScanTurn::Busy,
+        Err(std::fs::TryLockError::Error(_)) => ScanTurn::Unlocked,
+    }
+}
+
+fn wait_for_peer_scan(index: &Path, scanning: &Progress) -> Option<Vec<Library>> {
+    let lock_path = index.with_file_name("scan.lock");
+    for _ in 0..MAX_PEER_POLLS {
+        if scanning.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let Ok(file) = open_lock_file(&lock_path)
+            && file.try_lock_shared().is_ok()
+        {
+            let libraries = load_index_shared(index);
+            let _ = file.unlock();
+            return libraries;
+        }
+        std::thread::sleep(PEER_POLL);
+    }
+    if scanning.cancel.load(Ordering::Relaxed) {
+        None
+    } else {
+        load_index_shared(index)
+    }
 }
 
 fn v2_roots(config: &Path) -> Vec<Root> {
@@ -742,7 +950,14 @@ fn v2_roots(config: &Path) -> Vec<Root> {
         .map(|v| v.roots)
         .unwrap_or_default()
 }
+
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
 mod tests {
     use super::*;
 
@@ -813,8 +1028,6 @@ mod tests {
         b.add_root(gone.clone());
         assert!(b.prefs.hidden.is_empty(), "adding a folder unhides it");
         assert!(!b.roots()[0].auto);
-        // The browsers' background index writes can still be landing in the
-        // temp dir; cleanup is best effort, not what this test checks.
         drop((b, again));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -833,7 +1046,7 @@ mod tests {
                 ..Library::default()
             }]
         };
-        let landed = || index::load(&path).remove(0).name;
+        let landed = || load_index_shared(&path).unwrap().remove(0).name;
         save_index(&saved, (1, true), &path, &named("Final"));
         save_index(&saved, (1, false), &path, &named("Partial"));
         assert_eq!(landed(), "Final");
@@ -843,16 +1056,133 @@ mod tests {
     }
 
     /// One scan at a time holds the scan lock; another handle (another
-    /// instance or process) waits until it is let go.
+    /// instance or process) gets `ScanTurn::Busy` without blocking.
     #[test]
     fn one_scan_holds_the_disk_at_a_time() {
         let dir = std::env::temp_dir().join(format!("kontra-turn-{}", std::process::id()));
         let index = dir.join("library-index.json");
-        let held = turn(&index).expect("the lock");
-        let other = std::fs::File::open(dir.join("scan.lock")).unwrap();
+        let ScanTurn::Guard(held) = turn(&index) else {
+            panic!("expected exclusive ScanTurn::Guard");
+        };
+        assert!(
+            matches!(turn(&index), ScanTurn::Busy),
+            "a second scan sees Busy via try_lock instead of blocking"
+        );
+        let other = open_lock_file(&dir.join("scan.lock")).unwrap();
         assert!(other.try_lock().is_err(), "a second scan waits");
         drop(held);
-        assert!(other.try_lock().is_ok(), "its turn once the first ends");
+        assert!(
+            matches!(turn(&index), ScanTurn::Guard(_)),
+            "its turn once the first ends"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Opening the browser and calling `discover()` (as `plugin::browse` does)
+    /// spawns only a single `kontra-scan` thread instead of double-spawning;
+    /// when another instance holds `scan.lock` (`ScanTurn::Busy`), the second
+    /// browser skips walking the disk unlocked, reloads `library-index.json`
+    /// once the active scanner releases `scan.lock`, and cancels promptly.
+    #[test]
+    fn single_spawn_open_and_busy_lock_reloads_peer_index_without_unlocked_scan() {
+        let dir = std::env::temp_dir().join(format!(
+            "kontra-browser-busy-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = dir.join("cfg");
+        let disk_lib = dir.join("OnDiskShouldNotWalk");
+        std::fs::create_dir_all(&disk_lib).unwrap();
+        std::fs::write(disk_lib.join("tone.sfz"), "<region> sample=*sine key=60\n").unwrap();
+        let prefs_dir = cfg.join(FOLDER);
+        std::fs::create_dir_all(&prefs_dir).unwrap();
+        std::fs::write(
+            prefs_dir.join("prefs.json"),
+            serde_json::json!({
+                "roots": [{ "path": dir, "single": false }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 1. Single-spawn proof: open() + set_on_ready() + add_root()/rescan() spawns 1 thread total.
+        {
+            let mut single = Browser::open(Some(&cfg), None);
+            assert_eq!(single.scan_spawns(), 0, "open() defers thread spawn");
+            assert!(single.scanning(), "initial scan is pending");
+            single.rescan();
+            assert_eq!(
+                single.scan_spawns(),
+                1,
+                "open() followed by rescan()/discover() must spawn exactly 1 thread"
+            );
+            single.cancel();
+        }
+
+        // 2. ScanTurn::Busy cancellation responsiveness while peer holds lock.
+        let index_path = prefs_dir.join("library-index.json");
+        let ScanTurn::Guard(peer_lock) = turn(&index_path) else {
+            panic!("expected peer ScanTurn::Guard");
+        };
+        {
+            let mut cancelled = Browser::open(Some(&cfg), None);
+            cancelled.rescan();
+            assert_eq!(cancelled.scan_spawns(), 1);
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            while cancelled.busy_waits() == 0 && Instant::now() < wait_deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(cancelled.busy_waits(), 1, "entered ScanTurn::Busy");
+            let t0 = Instant::now();
+            cancelled.cancel();
+            assert!(
+                t0.elapsed() < Duration::from_millis(200),
+                "cancelling a Busy scan must not block on scan.lock"
+            );
+        }
+
+        // 3. ScanTurn::Busy skips unlocked disk walk and reloads peer's saved index once unlocked.
+        let mut follower = Browser::open(Some(&cfg), None);
+        follower.rescan();
+        assert_eq!(follower.scan_spawns(), 1);
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while follower.busy_waits() == 0 && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(follower.busy_waits(), 1, "follower observed ScanTurn::Busy");
+
+        let peer_libs = vec![Library {
+            id: "peer:1".into(),
+            name: "PeerIndexedLibrary".into(),
+            dir: PathBuf::from("/peer/PeerIndexedLibrary"),
+            presets: vec![PathBuf::from("/peer/PeerIndexedLibrary/Lead.sfz")],
+            ..Library::default()
+        }];
+        index::save(&index_path, &peer_libs).unwrap();
+        drop(peer_lock);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while follower.scanning() && Instant::now() < deadline {
+            follower.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        follower.poll();
+        assert!(
+            !follower.scanning(),
+            "follower scan completed after peer unlock"
+        );
+        let names: Vec<&str> = follower
+            .catalog
+            .libraries
+            .iter()
+            .map(|l| l.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["PeerIndexedLibrary"],
+            "Busy follower must adopt peer's saved index instead of running an unlocked disk scan"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -918,5 +1248,121 @@ mod tests {
         b.cancel();
         assert_eq!(b.progress(), None, "a canceled scan shows no line");
         assert!(progress.cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn busy_follower_falls_back_to_local_scan_when_peer_cancels_or_leaves_corrupt_index() {
+        let dir = std::env::temp_dir().join(format!(
+            "kontra-browser-fallback-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = dir.join("cfg");
+        let disk_lib = dir.join("FallbackScannedLib");
+        std::fs::create_dir_all(&disk_lib).unwrap();
+        std::fs::write(
+            disk_lib.join("tone.sfz"),
+            "<region> sample=*sine key=60
+",
+        )
+        .unwrap();
+        let prefs_dir = cfg.join(FOLDER);
+        std::fs::create_dir_all(&prefs_dir).unwrap();
+        std::fs::write(
+            prefs_dir.join("prefs.json"),
+            serde_json::json!({
+                "roots": [{ "path": dir, "single": false }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let index_path = prefs_dir.join("library-index.json");
+        // Simulate a peer holding scan.lock that aborts/crashes leaving a corrupt or missing index.
+        std::fs::write(&index_path, b"{corrupt-partial-json").unwrap();
+        assert!(
+            load_index_shared(&index_path).is_none(),
+            "corrupt library-index.json must return None rather than Some(vec![])"
+        );
+        let ScanTurn::Guard(peer_lock) = turn(&index_path) else {
+            panic!("expected peer ScanTurn::Guard");
+        };
+
+        let mut follower = Browser::open(Some(&cfg), None);
+        follower.catalog.libraries = vec![Library {
+            id: "seed:1".into(),
+            name: "PreExistingCatalogEntry".into(),
+            dir: PathBuf::from("/seed/PreExisting"),
+            ..Library::default()
+        }];
+        follower.rescan();
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while follower.busy_waits() == 0 && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(follower.busy_waits(), 1, "follower observed ScanTurn::Busy");
+        drop(peer_lock);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while follower.scanning() && Instant::now() < deadline {
+            follower.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        follower.poll();
+        assert!(!follower.scanning(), "follower fallback scan must finish");
+        let names: Vec<&str> = follower
+            .catalog
+            .libraries
+            .iter()
+            .map(|l| l.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["FallbackScannedLib"],
+            "follower must fall back to scanning disk when peer index is missing/corrupt instead of wiping catalog to []"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rapid_back_to_back_add_root_never_poisons_index_or_self_locks() {
+        let base = std::env::temp_dir().join(format!(
+            "kontra-browser-rapid-roots-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        for round in 0..25 {
+            let dir = base.join(format!("r{round}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            let hdd = dir.join("hdd/Strings");
+            let ssd = dir.join("ssd");
+            std::fs::create_dir_all(&hdd).unwrap();
+            std::fs::create_dir_all(&ssd).unwrap();
+            std::fs::write(hdd.join("x.sfz"), "<region> sample=*sine key=60\n").unwrap();
+
+            let mut b = Browser::open(Some(&dir.join("config")), None);
+            b.add_root(dir.join("hdd"));
+            b.add_root(dir.join("ssd"));
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while b.scanning() && Instant::now() < deadline {
+                b.poll();
+                std::thread::sleep(Duration::from_micros(250));
+            }
+            b.poll();
+            assert!(!b.scanning(), "round {round}: scan did not settle");
+            assert_eq!(
+                b.busy_waits(),
+                0,
+                "round {round}: cancelling own prior scan must not trigger ScanTurn::Busy"
+            );
+            assert_eq!(
+                b.catalog.libraries.len(),
+                1,
+                "round {round}: cancelled first scan must never save an empty library-index.json"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

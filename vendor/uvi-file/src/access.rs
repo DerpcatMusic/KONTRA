@@ -505,6 +505,100 @@ pub fn recover_content_key(path: &Path, bank: &Ufs, directory: &Directory) -> Re
     anyhow::bail!("This UVI bank could not pass automatic local content verification")
 }
 
+fn verify_one_member(bank: &Ufs, metadata_key: u64, member: &Member, key: u64) -> bool {
+    let lower = member.name.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        return (45..=16 << 20).contains(&member.size)
+            && bank
+                .read_member(member, metadata_key, Some(key))
+                .is_ok_and(|b| validate_png(&b).is_ok());
+    }
+    if lower.ends_with(".uvip")
+        || lower.ends_with(".uvim")
+        || lower.ends_with(".m5p")
+        || lower.ends_with(".xml")
+    {
+        return (16..=16 << 20).contains(&member.size)
+            && bank
+                .read_member(member, metadata_key, Some(key))
+                .ok()
+                .and_then(|b| crypto::decode_program_bytes(&b, &Namespaces::native().program).ok())
+                .is_some_and(|t| crate::parse_program_xml(&t).is_ok());
+    }
+    if lower.ends_with(".wav") {
+        return member.size >= 44 && validate_wav_member(bank, member, key).is_ok();
+    }
+    if lower.ends_with(".aif") || lower.ends_with(".aiff") {
+        return member.size >= 54 && validate_aiff_member(bank, member, key).is_ok();
+    }
+    if lower.ends_with(".flac") {
+        return member.size >= 42
+            && read_member_slice(bank, member, key, 0, 8).is_ok_and(|h| {
+                h.get(..4) == Some(b"fLaC")
+                    && (h.get(4).copied().unwrap_or(1) & 0x7f) == 0
+                    && h.get(5..8) == Some(&[0, 0, 34])
+            });
+    }
+    if lower.ends_with(".ogg") {
+        return member.size >= 27
+            && read_member_slice(bank, member, key, 0, 5)
+                .is_ok_and(|h| h.get(..5) == Some(b"OggS\0"));
+    }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        return member.size >= 4
+            && read_member_slice(bank, member, key, 0, 3)
+                .is_ok_and(|h| h.get(..3) == Some(&[0xff, 0xd8, 0xff]));
+    }
+    if lower.ends_with(".lua") {
+        return (2..=16 << 20).contains(&member.size)
+            && bank
+                .read_member(member, metadata_key, Some(key))
+                .is_ok_and(|b| {
+                    b.starts_with(b"\x1bLua")
+                        || (!b.contains(&0) && std::str::from_utf8(&b).is_ok())
+                });
+    }
+    false
+}
+
+/// Validates a candidate mode-2 `key` against mode-2 members in `directory`
+/// (resolving deferred entries if needed) before trusting a base bank's key
+/// for a companion `.ufs.patch`.
+pub fn verify_content_key(bank: &Ufs, directory: &Directory, key: u64) -> bool {
+    let mut candidates: Vec<Member> = directory
+        .files
+        .iter()
+        .filter(|m| m.offset != 0 && m.mode == Protection::Content && m.size > 0)
+        .take(4)
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        let mut probed = 0usize;
+        for m in &directory.files {
+            if m.offset != 0 {
+                continue;
+            }
+            probed += 1;
+            if let Ok(resolved) = bank.resolve_member(m)
+                && resolved.mode == Protection::Content
+                && resolved.size > 0
+            {
+                candidates.push(resolved);
+                if candidates.len() >= 4 {
+                    break;
+                }
+            }
+            if probed >= 32 {
+                break;
+            }
+        }
+    }
+    !candidates.is_empty()
+        && candidates
+            .iter()
+            .all(|m| verify_one_member(bank, directory.metadata_key, m, key))
+}
+
 /// JSON type errors can echo private field values; journal only their category.
 pub fn failure_reason(error: &anyhow::Error) -> String {
     if error.chain().any(|cause| cause.is::<serde_json::Error>()) {

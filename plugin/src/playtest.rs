@@ -363,7 +363,8 @@ fn ring_out(
     mut collect: impl FnMut(&Played),
 ) -> bool {
     let mut quiet = 0;
-    for b in 0..(at(RING_OUT_S) + at(quiet_s)).div_ceil(BLOCK) {
+    let max_ring_s = RING_OUT_S.max(3.0 * quiet_s);
+    for b in 0..(at(max_ring_s) + at(quiet_s)).div_ceil(BLOCK) {
         quiet = if last.voices == 0 && last.channel_peaks.iter().all(|&p| p < QUIET) {
             quiet + BLOCK
         } else {
@@ -382,22 +383,25 @@ fn ring_out(
 }
 
 /// How long the effects stay quiet before the next segment: [`QUIET_S`],
-/// or longer than the plan's longest delay line, whose pending echo would
-/// otherwise come out inside the next segment.
+/// or longer than the plan's longest delay tap (single, dual, or psyche delay),
+/// whose pending echo would otherwise come out inside the next segment.
 fn quiet_s(params: &KontraParams) -> f64 {
     let rack = crate::lock(&params.shared.rack);
     let plan = rack
         .as_ref()
         .and_then(|r| r.parts().first()?.as_ref()?.plan.clone());
+    let time_ms = |t: ir::DelayTime| match t {
+        ir::DelayTime::Ms(ms) => ms,
+        ir::DelayTime::Beats(beats) => beats * 60_000.0 / TEMPO_BPM,
+    };
     let delay_ms = |effects: &[Option<ir::Effect>]| {
         (effects.iter().flatten())
-            .filter(|e| !e.bypass)
+            .filter(|e| !e.bypass && e.output > 0.0)
             .filter_map(|e| match &e.kind {
-                ir::EffectKind::Delay(d) => Some(
-                    match d.time {
-                        ir::DelayTime::Ms(ms) => ms,
-                        ir::DelayTime::Beats(beats) => beats * 60_000.0 / TEMPO_BPM,
-                    } + d.depth_ms,
+                ir::EffectKind::Delay(d) => Some(time_ms(d.time) + d.depth_ms + d.spread_ms.abs()),
+                ir::EffectKind::DualDelay(d) => Some(
+                    (time_ms(d.predelay_l) + time_ms(d.time_l))
+                        .max(time_ms(d.predelay_r) + time_ms(d.time_r)),
                 ),
                 _ => None,
             })
@@ -420,10 +424,10 @@ fn quiet_s(params: &KontraParams) -> f64 {
 /// octave where both start a voice (more voices than before the note-on).
 /// A tail that never rings out leaves the scenario where it was.
 fn octave_shift(params: &KontraParams, dsp: &mut Dsp, last: &mut Played) -> i8 {
-    // The probe instance plays unaligned: a hold would delay the note past
-    // the probe's window.
+    // Ensure any alignment hold on the probe instance is released and drained.
     params.align.set_value(false);
     Tick.run(params);
+    *last = block(params, dsp, &[], last);
     let quiet = quiet_s(params);
     let mut sounds = |key: u8| {
         let before = last.voices;
@@ -686,10 +690,10 @@ fn perform(path: PathBuf) -> Report {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let state = state(path);
-    // Loaded and aligned, the wheel and expression full, as a player starts.
-    let start = || {
+    // Loaded (and aligned for the main performance), wheel and expression full.
+    let start = |aligned: bool| {
         let (params, mut dsp) = activate(&state);
-        params.align.set_value(true);
+        params.align.set_value(aligned);
         Tick.run(&params);
         let mut last = block(
             &params,
@@ -701,10 +705,11 @@ fn perform(path: PathBuf) -> Report {
             last = block(&params, &mut dsp, &[], &last);
         }
         Tick.run(&params);
+        last = block(&params, &mut dsp, &[], &last);
         (params, dsp, last)
     };
     let started = std::time::Instant::now();
-    let (params, mut dsp, mut last) = start();
+    let (params, mut dsp, mut last) = start(false);
     let load_s = started.elapsed().as_secs_f64();
     eprintln!("{name}: loaded in {load_s:.1} s");
     let by = octave_shift(&params, &mut dsp, &mut last);
@@ -712,12 +717,13 @@ fn perform(path: PathBuf) -> Report {
     // Retire that instance before activating the untouched performance.
     drop(dsp);
     drop(params);
-    let (params, mut dsp, mut last) = start();
+    let (params, mut dsp, mut last) = start(true);
     // The load's blocks are not played live.
     (last.slowest, last.commands_ns) = Default::default();
     let mut failed = Vec::new();
     let mut fail = |what: String| failed.push(format!("{name}: {what}"));
     let latency_ms = <Kontra as Plugin>::latency(&dsp) as f32 * 1000.0 / RATE as f32;
+    let hold_frames = at(f64::from(latency_ms) / 1000.0);
     let (limited, pool) = limited(&params);
     let quiet_s = quiet_s(&params);
     let mut onsets = Vec::new();
@@ -726,7 +732,7 @@ fn perform(path: PathBuf) -> Report {
     for (segment, events) in performance(by) {
         let (counted, counted_from) = (window::open(segment), blocks);
         let (stolen, refused) = (last.stolen, last.refused);
-        let end = events.iter().map(|e| e.0).max().unwrap_or(0) + 1;
+        let end = events.iter().map(|e| e.0).max().unwrap_or(0) + hold_frames + 1;
         let starts: Vec<usize> = events
             .iter()
             .filter(|e| e.1.starts())

@@ -180,6 +180,15 @@ impl super::Rack {
         }
     }
 
+    /// Clears stale auto-align attack delays and resets any active note hold
+    /// on `part` when its effective sample-start offset changes live (#1308).
+    pub fn invalidate_delays(&mut self, part: usize) {
+        if let Some(Some(p)) = self.parts.get_mut(part) {
+            p.delays = None;
+        }
+        self.set_hold(part, Hold::flat(0));
+    }
+
     /// Holds each note into `part` by its `hold` from the next block on,
     /// so it sounds in time with a later part (auto-align).
     pub fn set_hold(&mut self, part: usize, hold: Hold) {

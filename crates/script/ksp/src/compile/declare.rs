@@ -539,6 +539,7 @@ fn fold_call(name: &str, args: &[Value]) -> Option<Value> {
         (Builtin::ShRight, [Int(a), Int(n)]) => Int(a.wrapping_shr(*n as u32)),
         (Builtin::Abs, [Int(a)]) => Int(a.wrapping_abs()),
         (Builtin::IntToReal | Builtin::Real, [Int(a)]) => Real(f64::from(*a)),
+        (Builtin::IntToReal | Builtin::Real, [Value::Bool(b)]) => Real(f64::from(i32::from(*b))),
         (Builtin::RealToInt | Builtin::Int, [Real(a)]) => Int(if a.is_nan() {
             crate::builtins::NAN_INT
         } else {
@@ -553,6 +554,11 @@ fn fold_call(name: &str, args: &[Value]) -> Option<Value> {
 
 fn fold_binary(op: Bin, a: Value, b: Value) -> Option<Value> {
     use Value::{Bool, Int, Real};
+    let as_int = |v: Value| match v {
+        Int(n) => Some(n),
+        Bool(b) => Some(i32::from(b)),
+        Real(_) => None,
+    };
     Some(match (op, a, b) {
         (Bin::Add, Int(a), Int(b)) => Int(a.wrapping_add(b)),
         (Bin::Sub, Int(a), Int(b)) => Int(a.wrapping_sub(b)),
@@ -566,10 +572,11 @@ fn fold_binary(op: Bin, a: Value, b: Value) -> Option<Value> {
         (Bin::Sub, Real(a), Real(b)) => Real(a - b),
         (Bin::Mul, Real(a), Real(b)) => Real(a * b),
         (Bin::Div, Real(a), Real(b)) => Real(a / b),
+        (Bin::Mod, Real(a), Real(b)) => Real(a % b),
         (Bin::And, Bool(a), Bool(b)) => Bool(a && b),
         (Bin::Or, Bool(a), Bool(b)) => Bool(a || b),
         (Bin::Xor, Bool(a), Bool(b)) => Bool(a != b),
-        (op, Int(a), Int(b)) => Bool(match cmp_op(op)? {
+        (op, Real(a), Real(b)) => Bool(match cmp_op(op)? {
             Cmp::Eq => a == b,
             Cmp::Ne => a != b,
             Cmp::Lt => a < b,
@@ -577,7 +584,17 @@ fn fold_binary(op: Bin, a: Value, b: Value) -> Option<Value> {
             Cmp::Le => a <= b,
             Cmp::Ge => a >= b,
         }),
-        _ => return None,
+        (op, a, b) => {
+            let (a, b) = (as_int(a)?, as_int(b)?);
+            Bool(match cmp_op(op)? {
+                Cmp::Eq => a == b,
+                Cmp::Ne => a != b,
+                Cmp::Lt => a < b,
+                Cmp::Gt => a > b,
+                Cmp::Le => a <= b,
+                Cmp::Ge => a >= b,
+            })
+        }
     })
 }
 

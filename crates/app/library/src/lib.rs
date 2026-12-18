@@ -285,17 +285,45 @@ impl BankError {
 pub type BankInspector<'a> = &'a dyn Fn(&Path) -> Result<BankListing, BankError>;
 
 pub(crate) const PRESETS: &[&str] = &[
-    "nki", "nkm", "nkb", "nksn", "uvip", "uvim", "m5p", "sfz", "dspreset", "kontra", "s20", "sd3p",
+    "nki",
+    "nkm",
+    "nkb",
+    "nksn",
+    "uvip",
+    "uvim",
+    "m5p",
+    "sfz",
+    "dspreset",
+    "h2drumkit",
+    "kontra",
+    "s20",
+    "sd3p",
+    "s3p",
+    "s3m",
+    "ezd",
+    "ezp",
 ];
 /// Toontrack preset extensions, among [`PRESETS`].
-const TOONTRACK_PRESETS: &[&str] = &["s20", "sd3p"];
+const TOONTRACK_PRESETS: &[&str] = &["s20", "sd3p", "s3p", "s3m", "ezd", "ezp"];
 pub(crate) const BANKS: &[&str] = &["ufs", "sf2", "sf3"];
 pub(crate) const MONOLITHS: &[&str] = &["nkx", "nkc", "nkr"];
 pub(crate) const AUDIO: &[&str] = &["wav", "ncw", "aif", "aiff", "flac", "ogg"];
-const ART: &[&str] = &["png", "jpg", "jpeg", "nicnt", "nkr"];
+const ART: &[&str] = &["png", "jpg", "jpeg", "tga", "webp", "nicnt", "nkr"];
 const COMPANIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "nkr", "nicnt", "nkx", "nkc", "pdf", "txt", "html", "nkp",
+    "png", "jpg", "jpeg", "tga", "webp", "nkr", "nicnt", "nkx", "nkc", "pdf", "txt", "html", "nkp",
 ];
+
+fn is_dot_artwork(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        ".wallpaper.png"
+            | ".wallpaper.webp"
+            | ".wallpaper.tga"
+            | ".wallpaper.jpg"
+            | ".wallpaper.jpeg"
+            | ".libbrowser.png"
+    )
+}
 
 /// A folder with this many audio files and no presets holds samples only.
 pub(crate) const SAMPLE_ONLY: usize = 64;
@@ -418,6 +446,9 @@ pub fn scan_incremental(
     inspect: BankInspector<'_>,
     previous: &[Library],
 ) -> Option<Catalog> {
+    if progress.canceled() {
+        return None;
+    }
     let mut issues = Vec::new();
     let mut libraries = Vec::new();
     let mut seen: HashMap<PathBuf, bool> = HashMap::new();
@@ -429,11 +460,17 @@ pub fn scan_incremental(
         )
     };
     for root in roots {
+        if progress.canceled() {
+            return None;
+        }
         lock(&progress.root).clone_from(&root.path);
         let before = (issues.len(), libraries.len());
         let (files, other) = counted(progress);
         let mut duplicates = 0;
         let founds = detect(root, progress, &mut issues, previous);
+        if progress.canceled() {
+            return None;
+        }
         let dirs: BTreeSet<PathBuf> = founds.iter().map(|f| path_identity(&f.dir)).collect();
         for found in founds {
             let key = path_identity(&found.dir);
@@ -503,6 +540,9 @@ pub fn scan_incremental(
             error,
         });
     }
+    if progress.canceled() {
+        return None;
+    }
     cache.forget_unseen();
     Some(Catalog {
         libraries: unique(libraries),
@@ -515,14 +555,20 @@ pub fn scan_incremental(
 fn recognized(libraries: &[Library]) -> Vec<(&'static str, usize)> {
     let mut counts: Vec<(&'static str, usize)> = Vec::new();
     for preset in libraries.iter().flat_map(|l| &l.presets) {
-        let format = match ext(preset).as_str() {
-            "nki" | "nkm" | "nkb" | "nksn" => "Kontakt",
-            "uvip" | "uvim" | "m5p" => "UVI",
-            "sfz" => "SFZ",
-            "sf2p" => "SoundFont",
-            "dspreset" => "DecentSampler",
-            "kontra" => "KONTRA",
-            _ => "other",
+        let format = if is_toontrack_preset_path(preset) {
+            "Toontrack"
+        } else if is_hydrogen_preset_path(preset) {
+            "Hydrogen"
+        } else {
+            match ext(preset).as_str() {
+                "nki" | "nkm" | "nkb" | "nksn" => "Kontakt",
+                "uvip" | "uvim" | "m5p" => "UVI",
+                "sfz" => "SFZ",
+                "sf2p" => "SoundFont",
+                "dspreset" => "DecentSampler",
+                "kontra" => "KONTRA",
+                _ => "other",
+            }
         };
         match counts.iter_mut().find(|(f, _)| *f == format) {
             Some((_, n)) => *n += 1,
@@ -585,12 +631,222 @@ struct Listing {
     other: usize,
 }
 
-/// The title of the Toontrack (SDX) library in `dir`: a `Name` file
-/// (`"N.Y. - AVATAR" SL-AVATAR`) beside a `Sounds` folder of `.obw` banks.
+fn is_stackpack_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().starts_with("stackpack"))
+}
+
+fn has_toontrack_sounds(dir: &Path) -> bool {
+    let in_sounds = std::fs::read_dir(dir.join("Sounds"))
+        .ok()
+        .is_some_and(|mut entries| {
+            entries.any(|e| {
+                e.ok()
+                    .is_some_and(|e| ext(&e.path()) == "obw" || is_stackpack_file(&e.path()))
+            })
+        });
+    if in_sounds {
+        return true;
+    }
+    std::fs::read_dir(dir).ok().is_some_and(|mut entries| {
+        entries.any(|e| e.ok().is_some_and(|e| is_stackpack_file(&e.path())))
+    })
+}
+
+fn is_toontrack_compound_file(path: &Path) -> bool {
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("compoundpresetconf"))
+    {
+        return true;
+    }
+    path.extension().is_none()
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("CombinedPresets"))
+}
+
+fn is_toontrack_config_container(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("Configs") || n.eq_ignore_ascii_case("uberconf"))
+        && path.parent().is_some_and(|dir| dir.join("Name").is_file())
+}
+
+fn is_toontrack_virtual_preset(path: &Path) -> bool {
+    path.parent().is_some_and(|parent| {
+        is_toontrack_compound_file(parent) || is_toontrack_config_container(parent)
+    })
+}
+
+fn is_toontrack_preset_path(path: &Path) -> bool {
+    TOONTRACK_PRESETS.contains(&ext(path).as_str()) || is_toontrack_virtual_preset(path)
+}
+
+fn is_hydrogen_preset_path(path: &Path) -> bool {
+    ext(path) == "h2drumkit"
+        || path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("drumkit.xml"))
+}
+
+/// Parses block names opened at brace depth 0 (when `inside_block` is `None`,
+/// e.g. `compoundpresetconf` / `CombinedPresets`) or at brace depth 1 inside
+/// `inside_block` (e.g. `Some("drumsets")` in `uberconf`).
+fn parse_toontrack_block_names(bytes: &[u8], inside_block: Option<&str>) -> Vec<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut in_target = inside_block.is_none();
+    let mut pending_key: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut chars = line.chars().peekable();
+        let mut line_first_word: Option<String> = None;
+        while let Some(&ch) = chars.peek() {
+            if ch.is_whitespace() || ch == '\0' {
+                let _ = chars.next();
+            } else if ch == '"' {
+                let _ = chars.next();
+                let mut w = String::new();
+                for c in chars.by_ref() {
+                    if c == '"' {
+                        break;
+                    }
+                    w.push(c);
+                }
+                if line_first_word.is_none() {
+                    line_first_word = Some(w);
+                }
+            } else if ch == '{' {
+                let _ = chars.next();
+                let key = line_first_word.take().or_else(|| pending_key.take());
+                if depth == 0 {
+                    if let Some(target) = inside_block {
+                        in_target = key
+                            .as_deref()
+                            .is_some_and(|k| k.eq_ignore_ascii_case(target));
+                    } else if let Some(k) = key
+                        && !k.eq_ignore_ascii_case("submenu")
+                    {
+                        out.push(k);
+                    }
+                } else if depth == 1
+                    && inside_block.is_some()
+                    && in_target
+                    && let Some(k) = key
+                {
+                    out.push(k);
+                }
+                depth = depth.saturating_add(1);
+            } else if ch == '}' {
+                let _ = chars.next();
+                pending_key = None;
+                depth = depth.saturating_sub(1);
+                if depth == 0 && inside_block.is_some() {
+                    in_target = false;
+                }
+            } else {
+                let mut w = String::new();
+                while let Some(&c) = chars.peek() {
+                    if c.is_whitespace() || c == '\0' || c == '{' || c == '}' || c == '"' {
+                        break;
+                    }
+                    w.push(c);
+                    let _ = chars.next();
+                }
+                if line_first_word.is_none() {
+                    line_first_word = Some(w);
+                }
+            }
+        }
+        if let Some(word) = line_first_word {
+            pending_key = Some(word);
+        }
+    }
+    out
+}
+
+/// Reads a named member from a flat `ttfs` archive (`Configs`) in safe Rust.
+fn read_ttfs_member<'a>(bytes: &'a [u8], want: &str) -> Option<&'a [u8]> {
+    if bytes.get(..4) != Some(b"ttfs") {
+        return None;
+    }
+    let count = u32::from_le_bytes(bytes.get(16..20)?.try_into().ok()?) as usize;
+    let mut pos = 20usize;
+    for _ in 0..count.min(4096) {
+        let offset =
+            u32::from_le_bytes(bytes.get(pos..pos.checked_add(4)?)?.try_into().ok()?) as usize;
+        let size = u32::from_le_bytes(
+            bytes
+                .get(pos.checked_add(4)?..pos.checked_add(8)?)?
+                .try_into()
+                .ok()?,
+        ) as usize;
+        let name_start = pos.checked_add(8)?;
+        let tail = bytes.get(name_start..)?;
+        let nul_rel = tail.iter().position(|&b| b == 0)?;
+        let name = std::str::from_utf8(tail.get(..nul_rel)?).ok()?;
+        pos = name_start.checked_add(nul_rel)?.checked_add(1)?;
+        if size > 0 && name.eq_ignore_ascii_case(want) {
+            return bytes.get(offset..offset.checked_add(size)?);
+        }
+    }
+    None
+}
+
+/// Synthesizes virtual factory kit paths for a presetless Toontrack library
+/// (`SL-Perc`, `SL-SD3_Electronic`), matching `kontra_format_toontrack::format::synthesized_library_kits`.
+fn synthesized_toontrack_kits(dir: &Path, title: &str) -> Vec<PathBuf> {
+    let configs = dir.join("Configs");
+    let uber = dir.join("uberconf");
+    let (container, comp_names, kit_names) = if configs.is_file() {
+        let bytes = std::fs::read(&configs).unwrap_or_default();
+        let comp = read_ttfs_member(&bytes, "compoundpresetconf")
+            .map(|b| parse_toontrack_block_names(b, None))
+            .unwrap_or_default();
+        let kits = read_ttfs_member(&bytes, "uberconf")
+            .map(|b| parse_toontrack_block_names(b, Some("drumsets")))
+            .unwrap_or_default();
+        (configs, comp, kits)
+    } else if uber.is_file() {
+        let bytes = std::fs::read(&uber).unwrap_or_default();
+        let kits = parse_toontrack_block_names(&bytes, Some("drumsets"));
+        (uber, Vec::new(), kits)
+    } else {
+        return Vec::new();
+    };
+    if !comp_names.is_empty() {
+        return comp_names.into_iter().map(|n| container.join(n)).collect();
+    }
+    if !kit_names.is_empty() {
+        return kit_names.into_iter().map(|n| container.join(n)).collect();
+    }
+    let fallback = if title.is_empty() {
+        file_name(dir)
+    } else {
+        title.to_owned()
+    };
+    vec![container.join(fallback)]
+}
+
+/// The title of the Toontrack (SDX / EZX / SD3) library in `dir`: a `Name` file
+/// (`"N.Y. - AVATAR" SL-AVATAR`) beside `Sounds/*.obw` or `StackPack*` banks.
 #[must_use]
 pub fn toontrack_title(dir: &Path) -> Option<String> {
-    let sounds = std::fs::read_dir(dir.join("Sounds")).ok()?;
-    if !sounds.flatten().any(|e| ext(&e.path()) == "obw") {
+    if !has_toontrack_sounds(dir) {
         return None;
     }
     let text = std::fs::read(dir.join("Name")).ok()?;
@@ -607,6 +863,60 @@ pub(crate) fn ext(path: &Path) -> String {
     path.extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default()
+}
+
+pub(crate) fn companion_ufs_patch(bank_path: &Path) -> Option<PathBuf> {
+    if ext(bank_path) != "ufs" {
+        return None;
+    }
+    let mut exact_os = bank_path.as_os_str().to_os_string();
+    exact_os.push(".patch");
+    let exact = PathBuf::from(exact_os);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let parent = bank_path.parent()?;
+    let want = format!("{}.patch", bank_path.file_name()?.to_str()?);
+    std::fs::read_dir(parent)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(&want))
+                && p.is_file()
+        })
+}
+
+pub(crate) fn file_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = path.metadata().ok()?;
+    let mut len = meta.len();
+    let mut nanos = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    if let Some(patch) = companion_ufs_patch(path)
+        && let Ok(pmeta) = patch.metadata()
+    {
+        let plen = pmeta.len();
+        let pnanos = pmeta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        len = len
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(plen.wrapping_add(1));
+        nanos = nanos
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15_9e37_79b9_7f4a_7c15)
+            .wrapping_add(pnanos)
+            .wrapping_add(u128::from(plen) << 64)
+            .wrapping_add(1);
+    }
+    Some((len, nanos))
 }
 
 /// Resolves `(is_dir, is_file)` for a directory entry, following symlinks and
@@ -665,6 +975,13 @@ fn list(dir: &Path, issues: &mut Vec<Issue>) -> Listing {
         out.files += 1;
         if name == "name" {
             out.sdx_hint.0 = true;
+        }
+        if name.starts_with("stackpack") {
+            out.sdx_hint.1 = true;
+        }
+        if name == "drumkit.xml" || is_toontrack_compound_file(&path) {
+            out.presets += 1;
+            continue;
         }
         match ext(&path).as_str() {
             "nicnt" => out.nicnt = out.nicnt.take().or(Some(path)),
@@ -1002,7 +1319,7 @@ fn catalog(
             &mut protection,
         );
         art.extend(
-            ["png", "jpg", "jpeg"]
+            ["png", "jpg", "jpeg", "tga", "webp"]
                 .iter()
                 .map(|e| found.dir.with_extension(e))
                 .filter(|p| p.is_file()),
@@ -1023,6 +1340,22 @@ fn catalog(
         };
         walk(&found.dir, &mut state, &mut presets, &mut art);
         art.sort_by_cached_key(|p| (art_rank(p), p.clone()));
+    }
+    let sdx = if bank {
+        None
+    } else {
+        toontrack_title(&found.dir)
+    };
+    if presets.is_empty()
+        && let Some(ref title) = sdx
+    {
+        for cfg_name in ["Configs", "uberconf"] {
+            let p = found.dir.join(cfg_name);
+            if let Some(t) = index::mtime(&p) {
+                stamps.push((p, t));
+            }
+        }
+        presets.extend(synthesized_toontrack_kits(&found.dir, title));
     }
     let multis = presets
         .iter()
@@ -1046,14 +1379,9 @@ fn catalog(
         file_name(&found.dir)
     };
     let (folder_name, bracket) = clean_name(&stem);
-    let sdx = if bank {
-        None
-    } else {
-        toontrack_title(&found.dir)
-    };
     let toontrack = presets
         .iter()
-        .filter(|p| TOONTRACK_PRESETS.contains(&ext(p).as_str()))
+        .filter(|p| is_toontrack_preset_path(p))
         .count();
     let (name, company) = found
         .nicnt
@@ -1139,6 +1467,7 @@ fn record_best(map: &mut HashMap<PathBuf, (bool, PathBuf)>, path: PathBuf, alias
 fn walk(dir: &Path, state: &mut Walk<'_>, presets: &mut Vec<PathBuf>, art: &mut Vec<PathBuf>) {
     let mut visited: HashMap<PathBuf, bool> = HashMap::new();
     let mut files: HashMap<PathBuf, (bool, PathBuf)> = HashMap::new();
+    let mut compound_files: HashMap<PathBuf, (bool, PathBuf)> = HashMap::new();
     let mut artwork: HashMap<PathBuf, (bool, PathBuf)> = HashMap::new();
     let mut stack = vec![(dir.to_path_buf(), false)];
     while let Some((dir, through_symlink)) = stack.pop() {
@@ -1171,7 +1500,7 @@ fn walk(dir: &Path, state: &mut Walk<'_>, presets: &mut Vec<PathBuf>, art: &mut 
                 continue;
             };
             let name = entry.file_name().to_string_lossy().to_lowercase();
-            if name.starts_with('.') {
+            if name.starts_with('.') && !is_dot_artwork(&name) {
                 continue;
             }
             let path = entry.path();
@@ -1180,7 +1509,16 @@ fn walk(dir: &Path, state: &mut Walk<'_>, presets: &mut Vec<PathBuf>, art: &mut 
                 continue;
             };
             if is_dir {
-                if name != "samples" && !state.nested.contains(&path_identity(&path)) {
+                if name == "samples" {
+                    if let Ok(sample_entries) = std::fs::read_dir(&path) {
+                        for sub in sample_entries.flatten() {
+                            let sub_path = sub.path();
+                            if ext(&sub_path) == "nkr" && sub_path.is_file() {
+                                record_best(&mut artwork, sub_path, alias);
+                            }
+                        }
+                    }
+                } else if !state.nested.contains(&path_identity(&path)) {
                     stack.push((path, alias));
                 }
                 continue;
@@ -1189,6 +1527,14 @@ fn walk(dir: &Path, state: &mut Walk<'_>, presets: &mut Vec<PathBuf>, art: &mut 
                 continue;
             }
             state.progress.files.fetch_add(1, Ordering::Relaxed);
+            if name == "drumkit.xml" {
+                record_best(&mut files, path, alias);
+                continue;
+            }
+            if is_toontrack_compound_file(&path) {
+                record_best(&mut compound_files, path, alias);
+                continue;
+            }
             match ext(&path).as_str() {
                 e if PRESETS.contains(&e) || BANKS.contains(&e) => {
                     record_best(&mut files, path, alias);
@@ -1203,6 +1549,18 @@ fn walk(dir: &Path, state: &mut Walk<'_>, presets: &mut Vec<PathBuf>, art: &mut 
         }
     }
     art.extend(artwork.into_values().map(|(_, path)| path));
+    let mut compounds: Vec<PathBuf> = compound_files.into_values().map(|(_, path)| path).collect();
+    compounds.sort();
+    for comp_path in compounds {
+        state
+            .stamps
+            .extend(index::mtime(&comp_path).map(|t| (comp_path.clone(), t)));
+        if let Ok(bytes) = std::fs::read(&comp_path) {
+            for entry_name in parse_toontrack_block_names(&bytes, None) {
+                presets.push(comp_path.join(entry_name));
+            }
+        }
+    }
     let mut files: Vec<PathBuf> = files.into_values().map(|(_, path)| path).collect();
     files.sort();
     let mut banks = Vec::new();
@@ -1227,6 +1585,9 @@ fn walk(dir: &Path, state: &mut Walk<'_>, presets: &mut Vec<PathBuf>, art: &mut 
             state.protection,
         );
         if is_ufs {
+            state
+                .stamps
+                .extend(index::mtime(&path).map(|t| (path.clone(), t)));
             art.push(path);
         }
     }
@@ -1268,17 +1629,59 @@ fn bank_presets(
 /// Where a picture stands among a library's banner candidates; lower first.
 fn art_rank(path: &Path) -> usize {
     let name = file_name(path).to_ascii_lowercase();
+    let clean = name.trim_start_matches('.');
+    let in_pa_or_ni_image = {
+        let mut prev_res = false;
+        path.components().any(|c| {
+            let s = c.as_os_str().to_str().unwrap_or("");
+            let hit = prev_res && s.eq_ignore_ascii_case("image");
+            prev_res =
+                s.eq_ignore_ascii_case("paresources") || s.eq_ignore_ascii_case("ni resources");
+            hit
+        })
+    };
+    let in_pictures = path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("pictures"))
+    });
     match ext(path).as_str() {
-        _ if name == "wallpaper.png" => 0,
-        _ if name.contains("libbrowser") => 1,
+        _ if matches!(
+            clean,
+            "wallpaper.png"
+                | "wallpaper.webp"
+                | "wallpaper.tga"
+                | "wallpaper.jpg"
+                | "wallpaper.jpeg"
+        ) =>
+        {
+            0
+        }
+        _ if clean.contains("libbrowser")
+            || matches!(
+                clean,
+                "mst_artwork.png"
+                    | "mst_artwork.webp"
+                    | "mst_artwork.tga"
+                    | "vb_artwork.png"
+                    | "vb_artwork.webp"
+                    | "vb_artwork.tga"
+                    | "mst_logo.png"
+                    | "oso_logo.png"
+            )
+            || (in_pa_or_ni_image && !in_pictures) =>
+        {
+            1
+        }
         "nicnt" => 2,
         "nkr" => 3,
         "ufs" => 10,
         _ => {
-            5 + ["cover", "artwork", "banner", "logo", "background"]
+            let base = 5 + ["cover", "artwork", "banner", "logo", "background"]
                 .iter()
-                .position(|word| name.contains(word))
-                .unwrap_or(6)
+                .position(|word| clean.contains(word))
+                .unwrap_or(6);
+            if in_pictures { base + 3 } else { base }
         }
     }
 }
@@ -1301,4 +1704,37 @@ pub(crate) fn unique(mut libraries: Vec<Library>) -> Vec<Library> {
         library.name = name;
     }
     libraries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dot_wallpapers_paresources_and_samples_nkr_rank_ahead_of_skin_pictures() {
+        assert!(is_dot_artwork(".wallpaper.png"));
+        assert!(is_dot_artwork(".wallpaper.webp"));
+        assert!(is_dot_artwork(".wallpaper.tga"));
+        assert!(is_dot_artwork(".libbrowser.png"));
+        assert!(!is_dot_artwork(".ds_store"));
+        assert!(!is_dot_artwork(".git"));
+
+        let r_dot_wp = art_rank(Path::new("/lib/.wallpaper.png"));
+        let r_tga_wp = art_rank(Path::new("/lib/wallpaper.tga"));
+        let r_webp_wp = art_rank(Path::new("/lib/.wallpaper.webp"));
+        let r_pa_img = art_rank(Path::new("/lib/PAResources/image/Studio/VB_artwork.png"));
+        let r_mst_logo = art_rank(Path::new("/lib/NI Resources/image/MST_logo.png"));
+        let r_nicnt = art_rank(Path::new("/lib/Areia.nicnt"));
+        let r_nkr = art_rank(Path::new("/lib/Samples/Studio Drummer.nkr"));
+        let r_skin_logo = art_rank(Path::new("/lib/Resources/pictures/logo.png"));
+
+        assert_eq!((r_dot_wp, r_tga_wp, r_webp_wp), (0, 0, 0));
+        assert_eq!((r_pa_img, r_mst_logo), (1, 1));
+        assert_eq!(r_nicnt, 2);
+        assert_eq!(r_nkr, 3);
+        assert!(
+            r_skin_logo > r_nkr,
+            "UI skin sprites in Resources/pictures/ ({r_skin_logo}) must rank after containers ({r_nkr})"
+        );
+    }
 }

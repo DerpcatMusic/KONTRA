@@ -61,8 +61,47 @@ pub struct Smf {
     pub area: Area,
 }
 
+/// Canonical MIDI object resolution in ticks per quarter note.
+pub const PPQ: u16 = 960;
+
 /// Most events a file or the object holds (the manual's buffer limit).
 pub const MAX_EVENTS: usize = 1_000_000;
+
+impl Smf {
+    /// Rescales event positions, note lengths, and export area bounds to `target_ppq`
+    /// ticks per quarter note using rounded rational scaling while preserving adjacent
+    /// note boundaries (`end - start`).
+    #[must_use]
+    pub fn rescaled(mut self, target_ppq: u16) -> Self {
+        let (src, dst) = (i64::from(self.division), i64::from(target_ppq));
+        if src <= 0 || dst <= 0 || src == dst {
+            self.division = target_ppq;
+            return self;
+        }
+        let scale = |tick: i32| -> i32 {
+            let t = i64::from(tick);
+            let half = if t >= 0 { src / 2 } else { -(src / 2) };
+            let scaled = (t * dst + half) / src;
+            i32::try_from(scaled).unwrap_or(if scaled < 0 { i32::MIN } else { i32::MAX })
+        };
+        for e in &mut self.events {
+            let new_pos = scale(e.pos);
+            if e.length > 0 {
+                let raw_end = e.pos.saturating_add(e.length);
+                e.length = scale(raw_end).saturating_sub(new_pos).max(1);
+            }
+            e.pos = new_pos;
+        }
+        if self.area.pos.0 >= 0 {
+            self.area.pos.0 = scale(self.area.pos.0);
+        }
+        if self.area.pos.1 >= 0 {
+            self.area.pos.1 = scale(self.area.pos.1);
+        }
+        self.division = target_ppq;
+        self
+    }
+}
 
 struct Cursor<'a>(&'a [u8]);
 
@@ -359,5 +398,35 @@ mod tests {
     fn damaged_files_are_refused() {
         assert!(read(b"MThd").is_none());
         assert!(read(b"nope").is_none());
+    }
+
+    #[test]
+    fn rescaled_normalizes_positions_lengths_and_areas_to_960_ppq() {
+        let smf = Smf {
+            events: vec![
+                note(0, 0, 60, 240),
+                note(0, 240, 62, 120),
+                Event {
+                    track: 1,
+                    pos: 10,
+                    command: 0xB0,
+                    byte1: 7,
+                    byte2: 90,
+                    ..Event::default()
+                },
+            ],
+            division: 480,
+            tracks: 2,
+            area: Area {
+                pos: (240, 480),
+                tracks: (0, 1),
+            },
+        }
+        .rescaled(PPQ);
+        assert_eq!(smf.division, 960);
+        assert_eq!((smf.events[0].pos, smf.events[0].length), (0, 480));
+        assert_eq!((smf.events[1].pos, smf.events[1].length), (480, 240));
+        assert_eq!((smf.events[2].pos, smf.events[2].length), (20, 0));
+        assert_eq!(smf.area.pos, (480, 960));
     }
 }

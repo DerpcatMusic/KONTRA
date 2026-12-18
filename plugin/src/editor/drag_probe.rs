@@ -75,7 +75,8 @@ fn probe(name: &str, path: PathBuf, browser_hidden: bool) {
                 }
             }
             let now = Instant::now();
-            let released = mine.prune(&view.parts, view.applied, now);
+            let epoch = params.shared.audio_epoch.load(Ordering::Acquire);
+            let released = mine.prune(&view.parts, view.applied, epoch, now);
             view.fill_with(app, shown, mine, &released, None);
             view.parts.first().map_or(0, |p| p.generation)
         };
@@ -99,7 +100,8 @@ fn probe(name: &str, path: PathBuf, browser_hidden: bool) {
                     action: action.clone(),
                     seq: 0,
                 });
-                mine.note(0, load, seq, &action);
+                let epoch = params.shared.audio_epoch.load(Ordering::Acquire);
+                mine.note(0, load, seq, epoch, &action);
                 sent += 1;
             }
         }

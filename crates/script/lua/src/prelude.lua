@@ -324,7 +324,7 @@ local function items_changed(w)
 end
 local menu_methods = {
 	getText = function(w, i)
-		return rawget(w, "items")[i] or ""
+		return rawget(w, "items")[i or w.value] or ""
 	end,
 	setItem = function(w, i, text)
 		rawget(w, "items")[i] = text
@@ -556,7 +556,11 @@ local widget_meta = {
 			-- A bound widget mirrors its parameter; only a `ParameterValue` writes it.
 			if rawget(w, "kind") == "ParameterValue" then
 				local target = rawget(w, "__target")
-				target[1]:setParameter(target[2], v)
+				if __write_target then
+					__write_target(w, target, v, nil)
+				else
+					target[1]:setParameter(target[2], v)
+				end
 			end
 		elseif key == "value" then
 			wrote(w, v)
@@ -580,7 +584,11 @@ local widget_meta = {
 		if key == "value" or key == "selected" then
 			local target = rawget(w, "__target")
 			if target then
-				return target[1]:getParameter(target[2])
+				local raw = target[1]:getParameter(target[2])
+				if rawget(w, "kind") == "ParamMenu" and type(raw) == "boolean" then
+					return raw and 2 or 1
+				end
+				return raw
 			end
 			return rawget(w, "__value")
 		elseif key == "displayName" or key == "tooltip" then
@@ -917,8 +925,16 @@ widget = function(kind, name, value, ...)
 	-- that failed leaves the value unsettled, so setting it again (the same
 	-- preset reloaded) runs `changed` again.
 	w.setValue = function(self, v, run)
-		local target = run == __FORCE and rawget(self, "__target")
-		if target and rawget(self, "kind") ~= "ParameterValue" then
+		local target = rawget(self, "__target")
+		if target then
+			if rawget(self, "kind") == "ParameterValue" then
+				if __write_target then
+					__write_target(self, target, v, run)
+				else
+					target[1]:setParameter(target[2], v)
+				end
+				return
+			end
 			local pv = v
 			if type(target[1]:getParameter(target[2])) == "boolean" then
 				if rawget(self, "kind") == "ParamMenu" and type(v) == "number" then
@@ -927,7 +943,11 @@ widget = function(kind, name, value, ...)
 					pv = (v == true or (type(v) == "number" and v ~= 0))
 				end
 			end
-			target[1]:setParameter(target[2], pv)
+			if __write_target then
+				__write_target(self, target, pv, run)
+			else
+				target[1]:setParameter(target[2], pv)
+			end
 			return
 		end
 		local was = rawget(self, "__value")
@@ -1083,11 +1103,23 @@ end
 -- and its children by container; modulations also by name.
 -- ponytail: a definition's range is 0..max(1, value); the XML carries no
 -- ranges, and only editor widgets read them.
+local default_param_for_fields
 local function definitions(e)
-	local list = {}
+	local list, seen = {}, {}
 	for name, value in pairs(e.params) do
-		local n = type(value) == "number" and value or 0
+		seen[name] = true
+		local n = type(value) == "number" and value or (value == true and 1 or 0)
 		table.insert(list, { name = name, id = name, default = n, min = 0, max = math.max(1, n) })
+	end
+	if default_param_for_fields then
+		for _, name in ipairs(default_param_for_fields(e, nil, true)) do
+			if not seen[name] then
+				seen[name] = true
+				local dv = default_param_for_fields(e, name, false)
+				local n = type(dv) == "number" and dv or (dv == true and 1 or 0)
+				table.insert(list, { name = name, id = name, default = n, min = 0, max = math.max(1, n) })
+			end
+		end
 	end
 	return list
 end
@@ -1147,11 +1179,40 @@ end
 -- A segment curve c passes (1 - c)/2 of its way at half its time: shape
 -- 2 ln((1 + c)/(1 - c)), c within +-0.9998 (UVIWorkstation [ref]).
 local ENVELOPE_PARAMS = {
-	DelayTime = true, AttackTime = true, Attack = true, HoldTime = true, DecayTime = true, SustainLevel = true,
-	ReleaseTime = true, AttackCurve = true, DecayCurve = true, ReleaseCurve = true,
+	DelayTime = true, Delay = true,
+	AttackTime = true, Attack = true,
+	HoldTime = true, Hold = true,
+	DecayTime = true, Decay = true,
+	SustainLevel = true, Sustain = true,
+	ReleaseTime = true, Release = true,
+	AttackCurve = true, DecayCurve = true, ReleaseCurve = true,
 	Bypass = true, LoopStart = true, LoopEnd = true, LoopMode = true, Speed = true,
-	SmoothTime = true, Range = true, VelocityAmount = true, TriggerMode = true,
+	SmoothTime = true, Smooth = true, Range = true,
+	VelocityAmount = true, VelocitySens = true, TriggerMode = true,
+	Retrigger = true, NoteOffRetrigger = true, AttackDecayMode = true,
+	DynamicRange = true, InvertVelocity = true,
+	KeyToAttack = true, KeyToDecay = true,
+	ManualTrigger = true, Punch = true,
+	VelToAttack = true, VelToDecay = true,
+	Bipolar = true, NumSteps = true, SyncToHost = true, Depth = true,
 }
+local ENV_ALIAS_GROUPS = {
+	{ "DelayTime", "Delay" },
+	{ "AttackTime", "Attack" },
+	{ "HoldTime", "Hold" },
+	{ "DecayTime", "Decay" },
+	{ "SustainLevel", "Sustain" },
+	{ "ReleaseTime", "Release" },
+	{ "VelocityAmount", "VelocitySens" },
+	{ "SmoothTime", "Smooth" },
+}
+local ENV_PARAM_ALIASES = {}
+for _, grp in ipairs(ENV_ALIAS_GROUPS) do
+	for _, k in ipairs(grp) do
+		ENV_PARAM_ALIASES[k] = grp
+	end
+end
+
 local function micro(x)
 	return math.floor(x * 1e6 + 0.5)
 end
@@ -1167,22 +1228,26 @@ local function set_envelope(p, env)
 		local c = math.max(-0.9998, math.min(0.9998, tonumber(p[name]) or 0))
 		return 2 * math.log((1 + c) / (1 - c))
 	end
-	local sustain = math.max(0, math.min(1, tonumber(p.SustainLevel) or 1))
+	local raw_sustain = p.SustainLevel
+	if raw_sustain == nil then
+		raw_sustain = p.Sustain
+	end
+	local sustain = math.max(0, math.min(1, tonumber(raw_sustain) or 1))
 	local points
 	if env[1] == "AHD" or env[1] == "AttackDecayEnv" then
 		local hold_default = env[1] == "AttackDecayEnv" and 0 or 1
 		points = {
 			{ seconds("AttackTime", 0, "Attack"), 1, curve("AttackCurve") },
-			{ seconds("HoldTime", hold_default), 1, 0 },
-			{ seconds("DecayTime", 0.1), 0, curve("DecayCurve") },
+			{ seconds("HoldTime", hold_default, "Hold"), 1, 0 },
+			{ seconds("DecayTime", 0.1, "Decay"), 0, curve("DecayCurve") },
 		}
 	else
 		points = {
-			{ seconds("DelayTime", 0), 0, 0 },
+			{ seconds("DelayTime", 0, "Delay"), 0, 0 },
 			{ seconds("AttackTime", 0, "Attack"), 1, curve("AttackCurve") },
-			{ seconds("HoldTime", 0), 1, 0 },
-			{ seconds("DecayTime", 0), sustain, curve("DecayCurve") },
-			{ seconds("ReleaseTime", 0), 0, curve("ReleaseCurve") },
+			{ seconds("HoldTime", 0, "Hold"), 1, 0 },
+			{ seconds("DecayTime", 0, "Decay"), sustain, curve("DecayCurve") },
+			{ seconds("ReleaseTime", 0, "Release"), 0, curve("ReleaseCurve") },
 		}
 	end
 	for i = 2, #env do
@@ -1214,8 +1279,12 @@ end
 local LFO_PARAMS = {
 	Freq = true,
 	Rate = true,
+	Frequency = true,
+	Speed = true,
 	SyncToHost = true,
 	WaveFormType = true,
+	Waveform = true,
+	WaveForm = true,
 	Retrigger = true,
 	Invert = true,
 	Bipolar = true,
@@ -1224,7 +1293,35 @@ local LFO_PARAMS = {
 	Phase = true,
 	Smooth = true,
 	Bypass = true,
+	DelayTime = true,
+	FadeTime = true,
+	Delay = true,
+	RiseTime = true,
+	Depth = true,
+	PulseWidth = true,
+	NoiseDepth = true,
+	NormalizeOutput = true,
+	SawDepth = true,
+	SineDepth = true,
+	SquareDepth = true,
+	TriangleDepth = true,
+	Shape = true,
+	Swing = true,
+	Symmetry = true,
+	InterpolationMode = true,
 }
+local LFO_ALIAS_GROUPS = {
+	{ "Freq", "Rate", "Frequency", "Speed" },
+	{ "WaveFormType", "Waveform", "WaveForm" },
+	{ "DelayTime", "FadeTime", "Delay" },
+}
+local LFO_PARAM_ALIASES = {}
+for _, grp in ipairs(LFO_ALIAS_GROUPS) do
+	for _, k in ipairs(grp) do
+		LFO_PARAM_ALIASES[k] = grp
+	end
+end
+
 local function is_lfo_param(name)
 	return LFO_PARAMS[name] == true or (type(name) == "string" and string.match(name, "^Level%d+$") ~= nil)
 end
@@ -1243,11 +1340,15 @@ local function set_lfo(p, lfo)
 	local tag = lfo[1]
 	local wave = { -1 }
 	if tag == "LFO" and not lfo.fixed then
-		wave = LFO_WAVES[math.floor(tonumber(p.WaveFormType) or 0)] or wave
+		local raw_wave = p.WaveFormType
+		if raw_wave == nil then
+			raw_wave = p.Waveform ~= nil and p.Waveform or p.WaveForm
+		end
+		wave = LFO_WAVES[math.floor(tonumber(raw_wave) or 0)] or wave
 	end
 	local sync = p.SyncToHost == true or (tonumber(p.SyncToHost) or 0) ~= 0
 	local steps = tag == "StepEnvelope"
-	local freq = tonumber(p.Freq or p.Rate) or (steps and 0.25 or 0.5)
+	local freq = tonumber(p.Freq or p.Rate or p.Frequency or p.Speed) or (steps and 0.25 or 0.5)
 	-- A random wave draws twice a cycle; a step envelope's cycle is its steps.
 	local per = steps and (tonumber(p.NumSteps) or 16) or (wave[1] == 5 and 2 or 1)
 	local kind, speed = -1, 0
@@ -1266,12 +1367,136 @@ local function set_lfo(p, lfo)
 	end
 end
 
+local ENV_SCHEMA_DEFAULTS = {
+	DelayTime = 0, Delay = 0,
+	AttackTime = 0, Attack = 0,
+	HoldTime = 0, Hold = 0,
+	DecayTime = 0, Decay = 0,
+	SustainLevel = 1, Sustain = 1,
+	ReleaseTime = 0, Release = 0,
+	AttackCurve = 0, DecayCurve = 0, ReleaseCurve = 0,
+	Bypass = false, Speed = 1, SmoothTime = 0, Smooth = 0,
+	Range = 0, VelocityAmount = 0, VelocitySens = 0,
+	DynamicRange = 1, Depth = 1, Retrigger = true, NoteOffRetrigger = false,
+	InvertVelocity = false, KeyToAttack = 0, KeyToDecay = 0,
+	VelToAttack = 0, VelToDecay = 0, Punch = false, ManualTrigger = false,
+}
+local ENV_SCHEMA_KEYS = {
+	"DelayTime", "AttackTime", "HoldTime", "DecayTime", "SustainLevel", "ReleaseTime",
+	"AttackCurve", "DecayCurve", "ReleaseCurve", "VelocityAmount", "DynamicRange", "Bypass",
+}
+local LFO_SCHEMA_DEFAULTS = {
+	Freq = 0.5, Rate = 0.5, Frequency = 0.5, Speed = 0.5,
+	WaveFormType = 0, Waveform = 0, WaveForm = 0,
+	DelayTime = 0, FadeTime = 0, Delay = 0, RiseTime = 0,
+	Phase = 0, Depth = 1, Smooth = 0, PulseWidth = 0.5,
+	SyncToHost = false, Retrigger = true, Bipolar = true, Invert = false,
+	Bypass = false, NumSteps = 16, ManualTrigger = false,
+}
+local LFO_SCHEMA_KEYS = {
+	"Freq", "Rate", "WaveFormType", "DelayTime", "Phase", "Depth", "SyncToHost", "Retrigger", "Bipolar", "Bypass",
+}
+local BUS_SCHEMA_DEFAULTS = {
+	Gain = 1, Pan = 0, Tune = 0, CoarseTune = 0, FineTune = 0, Pitch = 0,
+	Bypass = false, Mute = false, Solo = false,
+}
+local BUS_SCHEMA_KEYS = { "Gain", "Pan", "Tune", "CoarseTune", "FineTune", "Bypass", "Mute", "Solo" }
+local KG_SCHEMA_DEFAULTS = {
+	Gain = 1, Pan = 0, Tune = 0, CoarseTune = 0, FineTune = 0, Pitch = 0,
+	LowKey = 0, HighKey = 127, LowVelocity = 1, HighVelocity = 127,
+	Polyphony = 32, ExclusiveGroup = 0, TriggerRule = 0,
+	Bypass = false, Mute = false,
+}
+local KG_SCHEMA_KEYS = {
+	"Gain", "Pan", "Tune", "CoarseTune", "FineTune", "LowKey", "HighKey", "LowVelocity", "HighVelocity", "Bypass", "Mute",
+}
+local OSC_SCHEMA_DEFAULTS = {
+	Gain = 1, Pan = 0, Pitch = 0, CoarseTune = 0, FineTune = 0, BaseNote = 60,
+	SampleStart = 0, StartOffset = 0, LoopStart = 0, LoopEnd = 0, LoopCrossfade = 0, LoopMode = 0,
+	NoteTracking = true, Reverse = false, Bypass = false, Mute = false,
+}
+local OSC_SCHEMA_KEYS = {
+	"Gain", "Pan", "Pitch", "CoarseTune", "FineTune", "BaseNote", "SampleStart", "StartOffset", "LoopMode", "Reverse", "Bypass", "Mute",
+}
+
+default_param_for_fields = function(fields, name, list_keys)
+	if type(fields) ~= "table" then
+		return list_keys and EMPTY or nil
+	end
+	if fields.env then
+		if list_keys then return ENV_SCHEMA_KEYS end
+		local tag = fields.env[1]
+		if (name == "HoldTime" or name == "Hold") and tag == "AHD" then
+			return 1
+		end
+		if (name == "DecayTime" or name == "Decay") and (tag == "AHD" or tag == "AttackDecayEnv") then
+			return 0.1
+		end
+		return ENV_SCHEMA_DEFAULTS[name]
+	end
+	if fields.lfo then
+		if list_keys then return LFO_SCHEMA_KEYS end
+		local steps = fields.lfo[1] == "StepEnvelope"
+		if steps and (name == "Freq" or name == "Rate" or name == "Frequency" or name == "Speed") then
+			return 0.25
+		end
+		if steps and name == "Retrigger" then
+			return false
+		end
+		return LFO_SCHEMA_DEFAULTS[name]
+	end
+	if fields.fx or fields.knobs then
+		if list_keys then
+			local keys = { "Bypass" }
+			for k in pairs(fields.knobs or EMPTY) do
+				table.insert(keys, k)
+			end
+			return keys
+		end
+		if name == "Bypass" then return false end
+		if fields.knobs and fields.knobs[name] ~= nil then return 0 end
+		return nil
+	end
+	if fields.group ~= nil or fields.oscillators ~= nil then
+		if list_keys then return KG_SCHEMA_KEYS end
+		return KG_SCHEMA_DEFAULTS[name]
+	end
+	local parent_f = type(fields.parent) == "userdata" and fields_of(fields.parent) or nil
+	if (parent_f and parent_f.oscillators ~= nil) or (fields.params and fields.params.SamplePath ~= nil) then
+		if list_keys then return OSC_SCHEMA_KEYS end
+		return OSC_SCHEMA_DEFAULTS[name]
+	end
+	if fields.layers ~= nil or fields.keygroups ~= nil or fields.bus ~= nil or fields.db ~= nil then
+		if list_keys then return BUS_SCHEMA_KEYS end
+		return BUS_SCHEMA_DEFAULTS[name]
+	end
+	return list_keys and EMPTY or nil
+end
+
 local Element = {}
+local function lookup_element_param(self, name)
+	local p = self.params
+	local v = p[name]
+	if v ~= nil then
+		return v
+	end
+	local fields = fields_of(self)
+	local aliases = (fields.env and ENV_PARAM_ALIASES[name]) or (fields.lfo and LFO_PARAM_ALIASES[name])
+	if aliases then
+		for _, alt in ipairs(aliases) do
+			if p[alt] ~= nil then
+				return p[alt]
+			end
+		end
+	end
+	return default_param_for_fields(fields, name, false)
+end
+
 function Element.getParameter(self, name)
-	return self.params[name]
+	return lookup_element_param(self, name)
 end
 function Element.hasParameter(self, name)
-	return self.params[name] ~= nil
+	return lookup_element_param(self, name) ~= nil
 end
 -- An insert's `Bypass`, a Gain insert's `Volume` and the numbers its format
 -- mapped (`knobs`) reach the effect the engine plays for it (`fx`: where,
@@ -1394,15 +1619,27 @@ local function effect_target_of(el)
 end
 
 function Element.setParameter(self, name, value)
-	local was = self.params[name]
+	local fields = fields_of(self)
+	local was = lookup_element_param(self, name)
 	self.params[name] = value
+	local aliases = (fields.env and ENV_PARAM_ALIASES[name]) or (fields.lfo and LFO_PARAM_ALIASES[name])
+	if aliases then
+		for _, alt in ipairs(aliases) do
+			if alt ~= name then
+				local alt_was = self.params[alt]
+				self.params[alt] = value
+				if alt_was ~= value and __watch then
+					__watch(self, alt)
+				end
+			end
+		end
+	end
 	if was ~= value and __watch then
 		__watch(self, name)
 	end
 	if name == "Name" or name == "DisplayName" then
 		return
 	end
-	local fields = fields_of(self)
 	local env = fields.env
 	if env and ENVELOPE_PARAMS[name] then
 		if tonumber(value) or type(value) == "boolean" then
@@ -2039,6 +2276,171 @@ function Element.findModulator(self, name)
 	return find_child(self.modulations, name)
 end
 
+local PATH_CONTAINERS = {
+	layers = { "layers", "Layer" },
+	layer = { "layers", "Layer" },
+	keygroups = { "keygroups", "Keygroup" },
+	keygroup = { "keygroups", "Keygroup" },
+	oscillators = { "oscillators", "Oscillator" },
+	oscillator = { "oscillators", "Oscillator" },
+	inserts = { "inserts", "Insert" },
+	effects = { "inserts", "Effect" },
+	fx = { "inserts", "Effect" },
+	auxs = { "auxs", "Aux" },
+	aux = { "auxs", "Aux" },
+	busses = { "auxs", "Bus" },
+	modulations = { "modulations", "Modulation" },
+	modulators = { "modulations", "Modulation" },
+	eventprocessors = { "eventProcessors", "EventProcessor" },
+	busrouters = { "busRouters", "BusRouter" },
+	sends = { "busRouters", "Send" },
+}
+
+local DIRECT_CHILD_LISTS = {
+	{ "layers", "Layer" },
+	{ "keygroups", "Keygroup" },
+	{ "oscillators", "Oscillator" },
+	{ "modulations", "Modulation" },
+	{ "inserts", "Insert" },
+	{ "auxs", "Aux" },
+	{ "eventProcessors", "EventProcessor" },
+	{ "busRouters", "BusRouter" },
+}
+
+local function seg_glob_pattern(seg)
+	local escaped = string.gsub(seg, "([%^%$%(%)%%%.%[%]%+%-%?%*])", function(ch)
+		if ch == "*" then return ".*" end
+		if ch == "?" then return "." end
+		return "%" .. ch
+	end)
+	return "^" .. escaped .. "$"
+end
+
+local function child_matches_seg(child, idx, label, seg, pat, idx_num)
+	if seg == "*" then
+		return true
+	end
+	if idx_num ~= nil and idx == idx_num then
+		return true
+	end
+	local f = type(child) == "userdata" and fields_of(child) or child
+	local p = type(f) == "table" and f.params or nil
+	local cname = p and p.Name
+	local dname = p and p.DisplayName
+	local kind = type(child) == "userdata" and child:getType() or nil
+	local syn1 = label and (label .. " " .. tostring(idx)) or nil
+	local syn0 = label and (label .. " " .. tostring(idx - 1)) or nil
+	local syn1c = label and (label .. tostring(idx)) or nil
+	local syn0c = label and (label .. tostring(idx - 1)) or nil
+	local idx_str = tostring(idx)
+	if pat then
+		return (type(cname) == "string" and string.match(cname, pat) ~= nil)
+			or (type(dname) == "string" and string.match(dname, pat) ~= nil)
+			or (type(kind) == "string" and string.match(kind, pat) ~= nil)
+			or (syn1 ~= nil and string.match(syn1, pat) ~= nil)
+			or (cname == nil and dname == nil and syn0 ~= nil and string.match(syn0, pat) ~= nil)
+			or (syn1c ~= nil and string.match(syn1c, pat) ~= nil)
+			or string.match(idx_str, pat) ~= nil
+	end
+	if cname == seg or dname == seg then
+		return true
+	end
+	if cname == nil and dname == nil then
+		if syn1 == seg or syn0 == seg or syn1c == seg or syn0c == seg or kind == seg then
+			return true
+		end
+	elseif syn1 == seg or kind == seg then
+		return true
+	end
+	return false
+end
+
+function __resolve_elements(path)
+	if not Program or type(path) ~= "string" then
+		return EMPTY
+	end
+	local norm = string.gsub(path, "\\", "/")
+	local parts = {}
+	for part in string.gmatch(norm, "[^/]+") do
+		if part ~= "" and part ~= "." then
+			table.insert(parts, part)
+		end
+	end
+	local start = 1
+	if parts[1] == "$Program" or parts[1] == "Program" then
+		start = 2
+	end
+	local nodes = { { kind = "el", el = Program } }
+	for s = start, #parts do
+		local seg = parts[s]
+		local bracket_idx = string.match(seg, "^%[(%d+)%]$")
+		local idx_num = tonumber(bracket_idx or (string.match(seg, "^%d+$") and seg or nil))
+		local has_glob = seg ~= "*" and (string.find(seg, "*", 1, true) ~= nil or string.find(seg, "?", 1, true) ~= nil)
+		local pat = has_glob and seg_glob_pattern(seg) or nil
+		local cinfo = PATH_CONTAINERS[string.lower(seg)]
+		local next_nodes = {}
+		for _, node in ipairs(nodes) do
+			if node.kind == "el" then
+				local el = node.el
+				if seg == ".." then
+					local parent = type(el) == "userdata" and fields_of(el).parent or nil
+					if parent then
+						table.insert(next_nodes, { kind = "el", el = parent })
+					end
+				elseif cinfo and type(el) == "userdata" then
+					local list = fields_of(el)[cinfo[1]] or EMPTY
+					table.insert(next_nodes, { kind = "list", list = list, label = cinfo[2] })
+				elseif type(el) == "userdata" then
+					local f = fields_of(el)
+					if seg == "*" then
+						local primary = f.layers or f.keygroups or f.oscillators
+						if type(primary) == "table" and #primary > 0 then
+							for _, child in ipairs(primary) do
+								table.insert(next_nodes, { kind = "el", el = child })
+							end
+						else
+							for _, pair in ipairs(DIRECT_CHILD_LISTS) do
+								for _, child in ipairs(f[pair[1]] or EMPTY) do
+									table.insert(next_nodes, { kind = "el", el = child })
+								end
+							end
+						end
+					else
+						for _, pair in ipairs(DIRECT_CHILD_LISTS) do
+							local list = f[pair[1]]
+							if type(list) == "table" then
+								for idx, child in ipairs(list) do
+									if child_matches_seg(child, idx, pair[2], seg, pat, idx_num) then
+										table.insert(next_nodes, { kind = "el", el = child })
+									end
+								end
+							end
+						end
+					end
+				end
+			elseif node.kind == "list" then
+				for idx, child in ipairs(node.list) do
+					if child_matches_seg(child, idx, node.label, seg, pat, idx_num) then
+						table.insert(next_nodes, { kind = "el", el = child })
+					end
+				end
+			end
+		end
+		nodes = next_nodes
+		if #nodes == 0 then
+			return EMPTY
+		end
+	end
+	local out, seen = {}, {}
+	for _, node in ipairs(nodes) do
+		if node.kind == "el" and node.el ~= nil and not seen[node.el] then
+			seen[node.el] = true
+			table.insert(out, node.el)
+		end
+	end
+	return out
+end
+
 __missing_element_keys = {}
 local warned_missing_keys = {}
 
@@ -2627,6 +3029,36 @@ function removeLayerFromActiveIds(voiceId, layer)
 	end
 end
 
+local voice_channel = {}
+local function norm_midi_ch(ch)
+	local n = tonumber(ch)
+	if not n then
+		return 1
+	end
+	n = math.floor(n)
+	if n < 1 then
+		return 1
+	end
+	if n > 16 then
+		return ((n - 1) % 16) + 1
+	end
+	return n
+end
+
+local function host_midi_ch_inp()
+	local ch_across = host_call("MidiChannel") or 0
+	if ch_across < 0 then
+		ch_across = 0
+	end
+	return (ch_across % 16) + 1, math.floor(ch_across / 16) + 1
+end
+
+local function record_voice_channel(id, ch)
+	if id and id > 0 then
+		voice_channel[id] = norm_midi_ch(ch)
+	end
+end
+
 function playNote(note, velocity, duration, layer, channel, input, vol, pan, tune, slice, oscIndex)
 	if type(note) == "table" then
 		local t = note
@@ -2644,8 +3076,20 @@ function playNote(note, velocity, duration, layer, channel, input, vol, pan, tun
 			offset_us = z_us
 		end
 	end
+	local raw_ch = math.max(0, host_call("MidiChannel") or 0)
 	local id = host_call("PlayNote", note, velocity or 100, offset_us, micros)
 	if id and id > 0 then
+		local cur_ch, cur_inp = (raw_ch % 16) + 1, math.floor(raw_ch / 16) + 1
+		local vch = cur_ch
+		if channel ~= nil then
+			local cn = math.floor(tonumber(channel) or cur_ch)
+			vch = cn < 1 and 1 or (cn > 16 and (((cn - 1) % 16) + 1) or cn)
+		end
+		record_voice_channel(id, vch)
+		if channel ~= nil or input ~= nil then
+			local vinp = math.max(1, math.min(4, math.floor(tonumber(input) or cur_inp)))
+			host_call("SetEventPar", id, 11, (vinp - 1) * 16 + (vch - 1))
+		end
 		local li = resolve_layer_index(layer)
 		if li ~= nil then
 			voice_layer[id] = li
@@ -2684,8 +3128,105 @@ function playNote(note, velocity, duration, layer, channel, input, vol, pan, tun
 	return id
 end
 
+local sustain_down = {}
+local sustain_deferred = {}
+local sustain_deferred_set = {}
+for ch = 1, 16 do
+	sustain_down[ch] = false
+	sustain_deferred[ch] = {}
+	sustain_deferred_set[ch] = {}
+end
+
+local function resolve_voice_ch(id, fallback_ch)
+	local vch = voice_channel[id]
+	if vch ~= nil then
+		return vch
+	end
+	if fallback_ch ~= nil then
+		return norm_midi_ch(fallback_ch)
+	end
+	local raw_ch = math.max(0, host_call("GetEventPar", id, 11) or 0)
+	return (raw_ch % 16) + 1
+end
+
+local function flush_sustain_deferred(ch)
+	local c = norm_midi_ch(ch)
+	local list, active = sustain_deferred[c], sustain_deferred_set[c]
+	local n = #list
+	if n == 0 then
+		return
+	end
+	for i = 1, n do
+		local id = list[i]
+		local was_active = active[id]
+		active[id] = nil
+		list[i] = nil
+		voice_channel[id] = nil
+		if was_active then
+			host_call("NoteOff", id)
+		end
+	end
+end
+
+local function cancel_sustain_deferred(id)
+	if not id then
+		return
+	end
+	local vch = voice_channel[id]
+	voice_channel[id] = nil
+	if vch and sustain_deferred_set[vch] then
+		sustain_deferred_set[vch][id] = nil
+	else
+		for c = 1, 16 do
+			sustain_deferred_set[c][id] = nil
+		end
+	end
+end
+
+local function defer_sustain_note_off(ch, id)
+	local c = norm_midi_ch(ch)
+	local active = sustain_deferred_set[c]
+	if id and id > 0 and not active[id] then
+		active[id] = true
+		voice_channel[id] = c
+		table.insert(sustain_deferred[c], id)
+	end
+end
+
+local function set_sustain(ch, down)
+	local c = norm_midi_ch(ch)
+	local next_down = down == true
+	if sustain_down[c] == next_down then
+		return
+	end
+	sustain_down[c] = next_down
+	if not next_down then
+		flush_sustain_deferred(c)
+	end
+end
+
+function __reset_runtime()
+	for c = 1, 16 do
+		sustain_down[c] = false
+		table.clear(sustain_deferred[c])
+		table.clear(sustain_deferred_set[c])
+	end
+	table.clear(voice_channel)
+	table.clear(voice_layer)
+	table.clear(waiting_release)
+	hearing, posted = nil, nil
+end
+
 function releaseVoice(id)
 	voice_layer[id] = nil
+	if type(id) == "number" and id > 0 then
+		local vch = resolve_voice_ch(id)
+		if sustain_down[vch] then
+			defer_sustain_note_off(vch, id)
+			return
+		end
+		voice_channel[id] = nil
+	end
 	host_call("NoteOff", id)
 end
 
@@ -2697,6 +3238,36 @@ local function send(e, delta)
 			host_call("SetController", e.controller, e.value, later, e.channel or 1, e.input or 1)
 		else
 			host_call("SetController", e.controller, e.value, later)
+		end
+		local ech = norm_midi_ch(e.channel or (host_midi_ch_inp()))
+		if e.controller == 64 then
+			local down = (tonumber(e.value) or 0) >= 64
+			if later > 0 then
+				spawn(function()
+					wait(delta)
+					set_sustain(ech, down)
+				end)
+			else
+				set_sustain(ech, down)
+			end
+		elseif e.controller == 121 then
+			if later > 0 then
+				spawn(function()
+					wait(delta)
+					set_sustain(ech, false)
+				end)
+			else
+				set_sustain(ech, false)
+			end
+		elseif e.controller == 120 or e.controller == 123 then
+			if later > 0 then
+				spawn(function()
+					wait(delta)
+					flush_sustain_deferred(ech)
+				end)
+			else
+				flush_sustain_deferred(ech)
+			end
 		end
 	elseif e.type == Event.PitchBend then
 		local pb = math.floor((e.bend or 0) * 8192 + 0.5)
@@ -2754,16 +3325,40 @@ decide = function()
 			return send(out)
 		end
 	end
+	if out.type == Event.ControlChange then
+		local och = norm_midi_ch(out.channel or (host_midi_ch_inp()))
+		if out.controller == 64 then
+			set_sustain(och, (tonumber(out.value) or 0) >= 64)
+		elseif out.controller == 121 then
+			set_sustain(och, false)
+		elseif out.controller == 120 or out.controller == 123 then
+			flush_sustain_deferred(och)
+		end
+	end
 end
 
 local function post_note_event(e)
 	if e.type == Event.NoteOn then
-		if (e.layer ~= nil and e.layer ~= -1 and e.layer ~= 0) or e.vol ~= nil or e.pan ~= nil or e.tune ~= nil or e.oscIndex ~= nil or e.slice ~= nil or e.duration ~= nil then
+		if (e.layer ~= nil and e.layer ~= -1 and e.layer ~= 0) or e.vol ~= nil or e.pan ~= nil or e.tune ~= nil or e.oscIndex ~= nil or e.slice ~= nil or e.duration ~= nil or e.channel ~= nil or e.input ~= nil then
 			return playNote(e.note, e.velocity, e.duration or -1, e.layer, e.channel, e.input, e.vol, e.pan, e.tune, e.slice, e.oscIndex)
 		end
-		return host_call("PlayNote", e.note, e.velocity, 0, -1)
+		local cur_ch = (host_midi_ch_inp())
+		local id = host_call("PlayNote", e.note, e.velocity, 0, -1)
+		if id and id > 0 then
+			record_voice_channel(id, cur_ch)
+		end
+		return id
 	elseif e.type == Event.NoteOff then
-		host_call("NoteOff", e.id)
+		local id = e.id
+		if type(id) == "number" and id > 0 then
+			local vch = resolve_voice_ch(id, e.channel)
+			if sustain_down[vch] then
+				defer_sustain_note_off(vch, id)
+				return
+			end
+			voice_channel[id] = nil
+		end
+		host_call("NoteOff", id)
 	end
 end
 
@@ -2870,6 +3465,7 @@ function fadeout(id, ms, kill, reset, layer)
 	host_call("FadeOut", id, math.floor((ms or 0) * 1000), kill and 1 or 0)
 	if kill then
 		voice_layer[id] = nil
+		cancel_sustain_deferred(id)
 	end
 end
 
@@ -2989,13 +3585,15 @@ end
 
 local function event(kind)
 	local id = host_call("EventId")
+	local ch, inp = host_midi_ch_inp()
 	return {
 		type = kind,
 		id = id,
 		note = host_call("EventNote"),
 		-- A release reports its key-up velocity ($EVENT_PAR_REL_VELOCITY, 27).
 		velocity = kind == Event.NoteOff and host_call("GetEventPar", id, 27) or host_call("EventVelocity"),
-		channel = 1,
+		channel = ch,
+		input = inp,
 		layer = 0,
 	}
 end
@@ -3056,7 +3654,7 @@ __entries = {
 		local e = event(Event.NoteOff)
 		local handler = onRelease or onEvent
 		local waiters = waiting_release[e.id]
-		if handler or waiters then
+		if handler then
 			host_call("IgnoreEvent", e.id)
 		end
 		if waiters then
@@ -3071,6 +3669,9 @@ __entries = {
 		end
 		if handler then
 			handler(e)
+		end
+		if not (sustain_deferred_set[e.channel] and sustain_deferred_set[e.channel][e.id]) then
+			voice_channel[e.id] = nil
 		end
 	end,
 	-- The editor moved widget `__widget` (its place in `__ui.widgets`) to
@@ -3123,12 +3724,13 @@ __entries = {
 	-- Polyphonic aftertouch on key `PolyAtNum`, or a note's own pressure.
 	[6] = function()
 		local note = host_call("PolyAtNum")
+		local ch, inp = host_midi_ch_inp()
 		hear(onPolyAfterTouch or onEvent, {
 			type = Event.PolyAfterTouch,
 			note = note,
 			value = host_call("PolyAt", note),
-			channel = 1,
-			input = 1,
+			channel = ch,
+			input = inp,
 		})
 	end,
 	-- The host started (signal 1) or stopped its transport.
@@ -3137,14 +3739,24 @@ __entries = {
 	end,
 	[3] = function()
 		local cc = host_call("CcNum")
+		local ch, inp = host_midi_ch_inp()
 		-- Pitch bend, channel pressure, and virtual program change come as controllers 128..130.
 		if cc == 128 then
-			hear(onPitchBend or onEvent, { type = Event.PitchBend, bend = host_call("Cc", 128) / 8192, channel = 1, input = 1 })
+			local h = onPitchBend or onEvent
+			if h then
+				hear(h, { type = Event.PitchBend, bend = host_call("Cc", 128) / 8192, channel = ch, input = inp })
+			end
 		elseif cc == 129 then
-			hear(onAfterTouch or onEvent, { type = Event.AfterTouch, value = host_call("Cc", 129), channel = 1, input = 1 })
+			local h = onAfterTouch or onEvent
+			if h then
+				hear(h, { type = Event.AfterTouch, value = host_call("Cc", 129), channel = ch, input = inp })
+			end
 		elseif cc == 130 then
-			local prog = host_call("Cc", 130) or 0
-			hear(onProgramChange or onEvent, { type = Event.ProgramChange, program = prog, value = prog, channel = 1, input = 1 })
+			local h = onProgramChange or onEvent
+			if h then
+				local prog = host_call("Cc", 130) or 0
+				hear(h, { type = Event.ProgramChange, program = prog, value = prog, channel = ch, input = inp })
+			end
 		else
 			if (cc == 6 or cc == 38) and not __midi_flags.data_entry_as_cc then
 				return
@@ -3155,7 +3767,18 @@ __entries = {
 			if (cc == 100 or cc == 101) and not __midi_flags.rpn_as_cc then
 				return
 			end
-			hear(onController or onEvent, { type = Event.ControlChange, controller = cc, value = host_call("Cc", cc), channel = 1, input = 1 })
+			local h = onController or onEvent
+			if not h then
+				if cc == 64 then
+					set_sustain(ch, (host_call("Cc", 64) or 0) >= 64)
+				elseif cc == 121 then
+					set_sustain(ch, false)
+				elseif cc == 120 or cc == 123 then
+					flush_sustain_deferred(ch)
+				end
+				return
+			end
+			hear(h, { type = Event.ControlChange, controller = cc, value = host_call("Cc", cc), channel = ch, input = inp })
 		end
 	end,
 	-- Engine `midi_in` (entry 7): dispatches 0xC0 Program Change to `onProgramChange` / `onEvent`.
@@ -3198,6 +3821,14 @@ function controlChange(cc, value, channel, input)
 		host_call("SetController", cc, value, 0, channel or 1, input or 1)
 	else
 		host_call("SetController", cc, value)
+	end
+	local ech = norm_midi_ch(channel or (host_midi_ch_inp()))
+	if cc == 64 then
+		set_sustain(ech, (tonumber(value) or 0) >= 64)
+	elseif cc == 121 then
+		set_sustain(ech, false)
+	elseif cc == 120 or cc == 123 then
+		flush_sustain_deferred(ech)
 	end
 end
 
@@ -3552,13 +4183,32 @@ end
 
 -- UVI's `_run`: the task runs at once, depth first, and the caller goes
 -- on when it ends or first waits; the rest runs after that wait.
+-- Pre-registers a distinct `CoId` / `CallbackId` before `coroutine.resume`
+-- so `waitForRelease()` inside `f` never inherits the parent's `CallbackId`.
 function run(f, ...)
 	local co = coroutine.create(f)
+	local slot_idx, slot_gen, prev_cb, cp_before
+	if __begin_run then
+		slot_idx, slot_gen, prev_cb, cp_before = __begin_run(co)
+		if slot_idx == false then
+			return
+		end
+	end
 	local ok, waited = coroutine.resume(co, ...)
+	local suspended = ok and coroutine.status(co) == "suspended"
+	local child_sliced = false
+	if slot_idx ~= nil and __end_run then
+		child_sliced = __end_run(slot_idx, slot_gen, prev_cb, cp_before or 0, suspended, ok) == true
+	end
 	if not ok then
 		error(waited, 0)
-	elseif coroutine.status(co) == "suspended" then
-		table.insert(__spawned, { co, waited or 0 })
+	elseif suspended then
+		if slot_idx ~= nil then
+			local wait_arg = (not child_sliced) and (waited or 0) or false
+			table.insert(__spawned, { slot_idx, wait_arg, slot_gen })
+		else
+			table.insert(__spawned, { co, waited or 0 })
+		end
 	end
 end
 
@@ -4110,7 +4760,44 @@ local ENV_SYNC_NAMES = {
 	[3] = { "SustainLevel", "Sustain" },
 	[4] = { "ReleaseTime", "Release" },
 }
-local LFO_SYNC_NAMES = { [0] = "WaveFormType", [1] = "Freq", [2] = "DelayTime", [3] = "Phase" }
+local LFO_SYNC_NAMES = {
+	[0] = { "WaveFormType", "Waveform", "WaveForm" },
+	[1] = { "Freq", "Rate", "Frequency", "Speed" },
+	[2] = { "DelayTime", "FadeTime", "Delay" },
+	[3] = { "Phase" },
+}
+
+local function env_matches_sync(env, group, env_idx)
+	if type(env) ~= "table" then
+		return false
+	end
+	if type(env[1]) == "number" then
+		return env[1] == group and (env[2] == nil or env[2] == env_idx or (env_idx == -1 and env[2] == 0))
+	end
+	for i = 2, #env do
+		local pair = env[i]
+		if type(pair) == "table" and pair[1] == group and pair[2] == env_idx then
+			return true
+		end
+	end
+	return false
+end
+
+local function lfo_matches_sync(lfo, group, lfo_idx)
+	if type(lfo) ~= "table" then
+		return false
+	end
+	if type(lfo[1]) == "number" then
+		return lfo[1] == group and lfo[2] == lfo_idx
+	end
+	for i = 2, #lfo do
+		local pair = lfo[i]
+		if type(pair) == "table" and pair[1] == group and pair[2] == lfo_idx then
+			return true
+		end
+	end
+	return false
+end
 
 function __sync_external(tag, a, b, c, d, val)
 	if not Program then return end
@@ -4162,37 +4849,48 @@ function __sync_external(tag, a, b, c, d, val)
 	elseif tag == 4 then
 		local names = ENV_SYNC_NAMES[b]
 		if not names then return end
+		local target_idx = c ~= nil and c or -1
 		each_el(Program, function(el)
 			local f = fields_of(el)
-			local env = f.env
-			if env and env[1] == a and (env[2] == nil or env[2] == 0) then
+			if env_matches_sync(f.env, a, target_idx) then
 				for _, pname in ipairs(names) do
-					if el.params[pname] ~= nil or pname == names[1] then
-						notify_param(el, pname, val)
-					end
+					notify_param(el, pname, val)
 				end
 			end
 		end)
 	elseif tag == 5 then
-		local name = LFO_SYNC_NAMES[c]
-		if not name then return end
+		local names = LFO_SYNC_NAMES[c]
+		if not names then return end
 		each_el(Program, function(el)
 			local f = fields_of(el)
-			local lfo = f.lfo
-			if lfo and lfo[1] == a and lfo[2] == b then
-				notify_param(el, name, val)
+			if lfo_matches_sync(f.lfo, a, b) then
+				for _, pname in ipairs(names) do
+					notify_param(el, pname, val)
+				end
 			end
 		end)
 	elseif tag == 6 then
+		local function sync_conn(conn)
+			if type(conn) == "table" and conn[4] == b then
+				if c ~= 0 then
+					conn[6] = val ~= 0
+				else
+					conn[3] = val
+				end
+			end
+		end
+		for _, conn in ipairs(tree.connections or EMPTY) do
+			sync_conn(conn)
+		end
 		each_el(Program, function(el)
 			local f = fields_of(el)
-			for _, list in pairs(f.modulations or EMPTY) do
-				for _, conn in ipairs(list) do
-					if conn[4] == b then
-						if c ~= 0 then
-							conn[6] = val ~= 0
-						else
-							conn[3] = val
+			for _, item in pairs(f.modulations or EMPTY) do
+				if type(item) == "table" then
+					if item[4] ~= nil then
+						sync_conn(item)
+					else
+						for _, conn in ipairs(item) do
+							sync_conn(conn)
 						end
 					end
 				end

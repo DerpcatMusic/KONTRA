@@ -78,6 +78,76 @@ pub fn transform_blocks(data: &mut [u8], key: u64, physical_offset: u64) {
     }
 }
 
+fn pow_step(mut exp: u64) -> u64 {
+    let mut acc = 1u64;
+    let mut base = STEP;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            acc = acc.wrapping_mul(base);
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base = base.wrapping_mul(base);
+        }
+    }
+    acc
+}
+
+fn transform_with_skip(mut data: &mut [u8], key: u64, nonce: u64, skip: u64) {
+    let mut state = (mix(nonce) ^ key)
+        .wrapping_mul(MIX)
+        .wrapping_mul(pow_step(skip / 4));
+    let rem_skip = (skip % 4) as usize;
+    if rem_skip != 0 {
+        let word = (((state >> 22) ^ state) >> (22 + (state >> 61))) as u32;
+        state = state.wrapping_mul(STEP);
+        let mask = word.to_le_bytes();
+        let head_len = (4 - rem_skip).min(data.len());
+        let (head, tail) = data.split_at_mut(head_len);
+        for (b, &m) in head.iter_mut().zip(mask.get(rem_skip..).unwrap_or(&[])) {
+            *b ^= m;
+        }
+        data = tail;
+    }
+    let (words, remainder) = data.as_chunks_mut::<4>();
+    for chunk in words {
+        let word = (((state >> 22) ^ state) >> (22 + (state >> 61))) as u32;
+        *chunk = (u32::from_le_bytes(*chunk) ^ word).to_le_bytes();
+        state = state.wrapping_mul(STEP);
+    }
+    if !remainder.is_empty() {
+        let word = (((state >> 22) ^ state) >> (22 + (state >> 61))) as u32;
+        for (byte, mask) in remainder.iter_mut().zip(word.to_le_bytes()) {
+            *byte ^= mask;
+        }
+    }
+}
+
+/// Transforms `data` at container `offset` within a member starting at `origin`,
+/// restarting the word-stream cipher every `block_size` bytes from `origin`.
+pub fn transform_range(data: &mut [u8], key: u64, origin: u64, block_size: u64, offset: u64) {
+    if block_size == 0 || data.is_empty() {
+        return;
+    }
+    let Some(mut into) = offset.checked_sub(origin) else {
+        return;
+    };
+    let mut rest = data;
+    while !rest.is_empty() {
+        let start = (into / block_size) * block_size;
+        let skip = into - start;
+        let rem_in_block = usize::try_from(block_size - (into - start)).unwrap_or(rest.len());
+        let take = rem_in_block.min(rest.len());
+        let (head, tail) = rest.split_at_mut(take);
+        transform_with_skip(head, key, origin.wrapping_add(start), skip);
+        rest = tail;
+        let Some(next_into) = into.checked_add(take as u64) else {
+            break;
+        };
+        into = next_into;
+    }
+}
+
 fn recovery_base(task: usize, first_word: u32) -> (u64, u32) {
     let mut h = 0u32;
     let mut upper = task as u64;
@@ -881,5 +951,63 @@ mod tests {
         assert_eq!(one, oracle_light_crypt(b"12345678", b"k"));
         light_crypt_transform_blocks(&mut one, b"k").unwrap();
         assert_eq!(one, b"12345678");
+    }
+
+    #[test]
+    fn transform_range_matches_transform_blocks_across_unaligned_boundaries() {
+        let plain: Vec<u8> = (0..1543u32)
+            .map(|i| (i.wrapping_mul(37) + 11) as u8)
+            .collect();
+        let key = 0xfeed_beef_1234_5678u64;
+        for origin in [328u64, 331, 4096] {
+            let mut cipher = plain.clone();
+            transform_blocks(&mut cipher, key, origin);
+            assert_ne!(cipher, plain);
+            for (from, to) in [
+                (0usize, 1543usize),
+                (0, 1),
+                (1, 2),
+                (2, 5),
+                (3, 7),
+                (7, 513),
+                (509, 515),
+                (511, 512),
+                (511, 513),
+                (512, 1024),
+                (513, 1027),
+                (100, 1100),
+                (1023, 1543),
+            ] {
+                let mut piece = cipher[from..to].to_vec();
+                transform_range(&mut piece, key, origin, 512, origin + from as u64);
+                assert_eq!(piece, plain[from..to], "origin={origin} slice={from}..{to}");
+            }
+            // Out-of-bounds (< origin) and zero block_size are safe no-ops.
+            let mut untouched = [0x5au8; 8];
+            transform_range(&mut untouched, key, origin, 512, origin - 1);
+            assert_eq!(untouched, [0x5au8; 8]);
+            transform_range(&mut untouched, key, origin, 0, origin);
+            assert_eq!(untouched, [0x5au8; 8]);
+        }
+    }
+
+    #[test]
+    fn transform_range_handles_large_u64_block_sizes_and_u64_max_boundary_without_wrap() {
+        let key = 0x0123_4567_89ab_cdef;
+        let big_block = (1u64 << 33) + 512; // > u32::MAX on 32-bit platforms
+        let skip = (1u64 << 32) + 19;
+        let origin = 320u64;
+        let mut a = *b"SixteenBytesData";
+        transform_range(&mut a, key, origin, big_block, origin + skip);
+        assert_ne!(&a, b"SixteenBytesData");
+        transform_range(&mut a, key, origin, big_block, origin + skip);
+        assert_eq!(&a, b"SixteenBytesData");
+
+        // Near u64::MAX: checked_add terminates cleanly at block boundary without wrapping.
+        let mut near_max = [0x42u8; 16];
+        transform_range(&mut near_max, key, 0, 8, u64::MAX - 7);
+        let mut roundtrip = near_max;
+        transform_range(&mut roundtrip, key, 0, 8, u64::MAX - 7);
+        assert_eq!(roundtrip, [0x42u8; 16]);
     }
 }

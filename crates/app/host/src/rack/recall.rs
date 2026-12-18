@@ -51,6 +51,11 @@ impl Rack {
         // Every recall is newer than a snapshot's still being made: that
         // one never lands (a load moves the part's generation instead).
         self.native.retain(|n| n.part != part);
+        let clean_base = self
+            .base_plans
+            .get(part)
+            .and_then(Option::as_ref)
+            .map(|(_, plan)| Arc::clone(plan));
         let Some(Some(p)) = self.parts.get_mut(part) else {
             return false;
         };
@@ -63,7 +68,10 @@ impl Rack {
             preset.saved.get(*slot).filter(|v| !v.is_empty())
         };
         let complete = (s.vars.iter()).all(|v| v.vars.is_empty() || of(v.script).is_some());
-        let Some(plan) = p.plan.clone().filter(|_| same && ksp && complete) else {
+        let Some(plan) = clean_base
+            .or_else(|| p.plan.clone())
+            .filter(|_| same && ksp && complete)
+        else {
             return false;
         };
         let saved: Vec<Saved> = (s.vars.iter())
@@ -77,6 +85,7 @@ impl Rack {
         p.name.clone_from(&preset.name);
         p.path = path.map(Path::to_owned);
         p.modified = false;
+        p.delays = None;
         p.named.settle();
         if let Some(path) = path.filter(|_| preset.effects && !p.recall.ksp_only()) {
             self.recall_native(part, plan, path, (saved, loaded));
@@ -107,12 +116,14 @@ impl Rack {
         part: usize,
         path: &Path,
     ) -> Option<Result<(), crate::Error>> {
-        let preset =
-            crate::instrument::preset(path, &self.known.1).or_else(|| self.user_preset(part, path));
-        if let Some(preset) = preset
-            && self.recall(part, &preset, Some(path))
-        {
-            return Some(Ok(()));
+        if self.parts.get(part).and_then(Option::as_ref).is_some() {
+            let preset = crate::instrument::preset(path, &self.known.1)
+                .or_else(|| self.user_preset(part, path));
+            if let Some(preset) = preset
+                && self.recall(part, &preset, Some(path))
+            {
+                return Some(Ok(()));
+            }
         }
         let user = crate::presets::read(path)?;
         let slots = crate::state::live_slots(&user.slot_types, &user.slot_responses, &user.mixer);
@@ -288,7 +299,9 @@ impl Rack {
         info.mixer.revision = mixer_rev;
         // A capture still out answers the old load: ask the new one afresh.
         info.script.asked = false;
+        info.delays = None;
         self.install(part, engine, info);
+        self.set_hold(part, super::Hold::flat(0));
     }
 
     /// `part` plays `started`, its scripts' values saved as `loaded`.
@@ -334,6 +347,7 @@ impl Rack {
             },
             view,
             plan: Some(Arc::clone(engine.plan())),
+            delays: None,
             slot_types,
             slot_responses,
             script: ScriptState {
@@ -345,13 +359,14 @@ impl Rack {
             ..old
         };
         self.install(part, engine, info);
+        self.set_hold(part, super::Hold::flat(0));
     }
 }
 
 /// A restarted part: its engine, the slots its plan took, its interface
 /// on that engine and what the restart reports.
 pub(super) struct Started {
-    engine: Box<Engine>,
+    pub(super) engine: Box<Engine>,
     slots: crate::state::LiveSlots,
     view: Option<crate::view::View>,
     pub(super) diagnostics: Vec<ir::Diagnostic>,

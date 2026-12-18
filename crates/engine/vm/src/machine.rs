@@ -172,6 +172,8 @@ impl Vm {
         foreign fn widget_item(&self, n: u32, i: u32, out: &mut Text) -> bool = false;
         /// As [`Machine::sync_external`].
         foreign fn sync_external(&mut self, sync: ExternalSync);
+        /// As [`Machine::reset_state`].
+        foreign fn reset_state(&mut self);
         /// As [`Machine::ui_revisions`].
         #[must_use] foreign fn ui_revisions(&self) -> (u64, u64, u64) = (0, 0, 0);
         /// As [`Machine::widget_geom`].

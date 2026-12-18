@@ -604,7 +604,10 @@ impl Engine {
 
     fn handle_lfo_set(&mut self, int: impl Fn(usize) -> i32) {
         use crate::ir::{Attractor, Clock, Rate, Wave};
-        let [a, b, c, step, scale] = [3, 4, 5, 6, 7].map(|i| f32::from_bits(int(i) as u32));
+        let [a, b, c, step, scale] = [3, 4, 5, 6, 7].map(|i| {
+            let v = f32::from_bits(int(i) as u32);
+            if v.is_finite() { v } else { 0.0 }
+        });
         let chaos = |attractor| Wave::Chaos {
             attractor,
             step,
@@ -806,6 +809,19 @@ impl Engine {
             Action::ByMarks => event::BY_MARKS | (int(0) & !event::BY_MARKS),
             Action::SignalType => i32::from(self.running.signal()),
             Action::CurrentScriptSlot => i32::from(self.running.slot),
+            Action::MidiChannel if self.running.is(Kind::MidiIn) => {
+                i32::from(self.running.midi().get(1).copied().unwrap_or(0))
+            }
+            Action::MidiChannel
+                if self.running.is(Kind::Controller) || self.running.is(Kind::PolyAt) =>
+            {
+                i32::from(self.behaviour.channel)
+            }
+            Action::MidiChannel => self
+                .running
+                .event()
+                .and_then(|r| self.notes.get(r))
+                .map_or(0, |n| i32::from(n.host.port_channel())),
             Action::CallbackType => i32::from(self.running.callback_type()),
             Action::UiIdVar => self.running.ui(),
             Action::CallbackId => self.running.callback_id as i32,
@@ -1091,7 +1107,9 @@ impl Engine {
             },
             Action::EffectKnob => {
                 let value = f32::from_bits(call.ints.get(4).copied().unwrap_or(0) as u32);
-                self.set_placed_knob(int(0), int(1), int(2), int(3), value);
+                if value.is_finite() {
+                    self.set_placed_knob(int(0), int(1), int(2), int(3), value);
+                }
             },
             Action::EffectGain => {
                 self.set_effect_gain(int(0), int(1), int(2), int(3) as f32 / 1e6)
@@ -1234,7 +1252,14 @@ impl Engine {
             Action::SetListener | Action::ChangeListenerPar => self.set_listener(int(0), int(1)),
             Action::CurrentScriptSlot => self.running.slot,
             Action::SampleRate => self.rate,
-            Action::MidiChannel if self.running.is(Kind::MidiIn) => self.running.midi()[1],
+            Action::MidiChannel if self.running.is(Kind::MidiIn) => {
+                self.running.midi().get(1).copied().unwrap_or(0)
+            },
+            Action::MidiChannel
+                if self.running.is(Kind::Controller) || self.running.is(Kind::PolyAt) =>
+            {
+                self.behaviour.channel
+            },
             Action::MidiChannel => current.map_or(0, |n| n.host.port_channel()),
             Action::NoteHeld => current.is_some_and(|n| !n.is_up()),
             Action::PlayedVoicesInst | Action::PlayedVoicesTotal => self.active_voices(),

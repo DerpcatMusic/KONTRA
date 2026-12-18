@@ -415,6 +415,7 @@ impl<'a> Build<'a> {
                     gain: 1.0,
                     octaves: CUTOFF_OCTAVES,
                     q_octaves: 0.0,
+                    band_2v1: false,
                 }),
                 bypass: false,
                 output: 1.0,

@@ -732,6 +732,7 @@ fn parallel_engine_64_voices_with_simd_vfx_matches_serial_and_zero_allocs() {
                 gain: 1.0,
                 octaves: 0.0,
                 q_octaves: 0.0,
+                band_2v1: false,
             }),
             bypass: false,
             output: 1.0,

@@ -70,6 +70,7 @@ pub enum Command {
         cell: u32,
         value: i64,
         keys: UiModifiers,
+        continuous: bool,
     },
     ControlText {
         part: usize,
@@ -103,6 +104,7 @@ pub enum Command {
         n: u32,
         value: f64,
         cell: Option<u32>,
+        continuous: bool,
     },
     Sound {
         part: usize,

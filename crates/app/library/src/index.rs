@@ -18,11 +18,11 @@ struct File {
     libraries: Vec<Library>,
 }
 
-/// `path`'s modification time in nanoseconds.
+/// `path`'s modification time in nanoseconds (folding companion `<Bank>.ufs.patch`
+/// size and mtime for `.ufs` banks so hotfix patches invalidate cached stamps).
 #[must_use]
 pub fn mtime(path: &Path) -> Option<u128> {
-    let time = path.metadata().ok()?.modified().ok()?;
-    Some(time.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos())
+    crate::file_stamp(path).map(|(_, nanos)| nanos)
 }
 
 /// Every stamped folder still has the time it was stamped with.

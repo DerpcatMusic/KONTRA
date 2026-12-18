@@ -37,6 +37,7 @@ fn rebuilt(
     base: &[PathBuf],
     cached_base: Option<Arc<SnapshotBase>>,
     rate: u32,
+    client: &kontra_stream::StreamClient,
 ) -> (Plan, Vec<ir::Diagnostic>, Option<Arc<SnapshotBase>>) {
     let mut plan = plan.clone();
     let is_nksn = path
@@ -70,7 +71,7 @@ fn rebuilt(
     match instrument {
         Ok(instrument) => {
             let mut diagnostics = Vec::new();
-            kontra_prepare::effects(&mut plan, &instrument, rate, &mut diagnostics);
+            kontra_prepare::apply_snapshot(&mut plan, &instrument, rate, client, &mut diagnostics);
             diagnostics.extend(instrument.diagnostics);
             (plan, diagnostics, opened_base)
         }
@@ -108,7 +109,7 @@ impl Rack {
         // The snapshot's racks are the effects: no slots a script loaded.
         std::thread::spawn(move || {
             let (plan, diagnostics, opened_base) =
-                rebuilt(&plan, &path, near.as_slice(), cached_base, rate);
+                rebuilt(&plan, &path, near.as_slice(), cached_base, rate, &client);
             let face = (faces.as_slice(), near.as_deref().or(Some(path.as_path())));
             // None waits when the part moved on (another load or recall).
             let mut started = started(plan, &Default::default(), saved, (client, rate), face);
@@ -134,9 +135,50 @@ impl Rack {
                 Err(mpsc::TryRecvError::Disconnected) => {}
             }
         }
-        for (started, n) in made {
+        for (mut started, n) in made {
             let live = self.parts.get(n.part).and_then(Option::as_ref);
             if live.is_some_and(|p| p.script.generation() == n.generation) {
+                let to_wake: Vec<u32> = started
+                    .engine
+                    .plan()
+                    .dormant
+                    .iter()
+                    .filter(|d| {
+                        started
+                            .engine
+                            .plan()
+                            .groups
+                            .get(d.group as usize)
+                            .is_some_and(|g| !g.purged)
+                    })
+                    .map(|d| d.group)
+                    .collect();
+                if !to_wake.is_empty() {
+                    let mut grown = (**started.engine.plan()).clone();
+                    let mut woke_any = false;
+                    for group in to_wake {
+                        if let Some((next, diags, _)) =
+                            kontra_prepare::wake(&grown, group, &mut self.store, &|s| {
+                                kontra_stream::open(s)
+                            })
+                        {
+                            grown = next;
+                            started.diagnostics.extend(diags);
+                            woke_any = true;
+                        }
+                    }
+                    if woke_any {
+                        if let Some(heads) = self.store.take_heads() {
+                            let lanes =
+                                std::thread::available_parallelism().map_or(4, |c| c.get() * 3);
+                            let _ = std::thread::Builder::new()
+                                .name("kontra-snap-wake".into())
+                                .spawn(move || heads.load(lanes));
+                        }
+                        let mut arc = Arc::new(grown);
+                        started.engine.swap_plan(&mut arc, &[]);
+                    }
+                }
                 self.restarted(n.part, started, n.loaded);
             }
         }

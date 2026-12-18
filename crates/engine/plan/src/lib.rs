@@ -1453,12 +1453,48 @@ pub struct Plan {
 }
 
 /// A compiled key-to-key event relay ([`ir::Group::relays`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug)]
 pub struct NoteRelay {
     pub source_key: u8,
     pub on: ir::RelayOn,
     pub target_key: u8,
     pub velocity: Option<u8>,
+    pub velocity_scale: Option<f32>,
+}
+
+impl NoteRelay {
+    fn ord_key(&self) -> (u8, ir::RelayOn, u8, Option<u8>, Option<u32>) {
+        let scale = self
+            .velocity_scale
+            .map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+        (
+            self.source_key,
+            self.on,
+            self.target_key,
+            self.velocity,
+            scale,
+        )
+    }
+}
+
+impl PartialEq for NoteRelay {
+    fn eq(&self, other: &Self) -> bool {
+        self.ord_key() == other.ord_key()
+    }
+}
+
+impl Eq for NoteRelay {}
+
+impl PartialOrd for NoteRelay {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for NoteRelay {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.ord_key().cmp(&other.ord_key())
+    }
 }
 
 /// A purged group as saved: its zones and the samples they play, kept as the
@@ -1519,6 +1555,7 @@ impl Plan {
         let stem = match value {
             -2 => Some(ir::Bus::BYPASS_INSERTS),
             -1 => Some(0),
+            0 => Some(ir::Bus::DIRECT_MAIN),
             v => u8::try_from(v).ok().filter(|&s| s < Self::STEMS),
         };
         match (
@@ -1527,20 +1564,21 @@ impl Plan {
         ) {
             (Some(stem), Some(bus)) => {
                 bus.output = stem;
-                bus.to_main = stem != ir::Bus::BYPASS_INSERTS;
+                bus.to_main = !matches!(stem, ir::Bus::BYPASS_INSERTS | ir::Bus::DIRECT_MAIN);
                 true
             }
             _ => false,
         }
     }
 
-    /// The stem the bus `generic` addresses plays on, -1 for the main, -2 for bypass insert FX.
+    /// The stem the bus `generic` addresses plays on (-1 main, -2 bypass inserts, 0 direct stem 0).
     #[must_use]
     pub fn bus_output_par(&self, generic: i32) -> Option<i32> {
         let bus = self.buses.get(Self::bus_at(generic)?)?;
         Some(match bus.output {
             0 => -1,
             ir::Bus::BYPASS_INSERTS => -2,
+            ir::Bus::DIRECT_MAIN => 0,
             n => i32::from(n),
         })
     }

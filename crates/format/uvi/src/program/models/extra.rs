@@ -172,8 +172,8 @@ fn b_auto_wah(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> {
 fn b_ring_mod(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> { let m = p(v, 1, 0.5).clamp(0.0, 1.0); Some(eff(ir::EffectKind::RingMod(ir::RingMod::carrier(p(v, 0, 100.0).clamp(0.1, 10_000.0), 0.0, 0.0, 0.0, 20.0, m, 1.0 - m, ir::RingSource::Oscillator)), c, 1.0, 0.0)) }
 #[rustfmt::skip]
 fn b_biquad(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> {
-    let pass = match p(v, 2, 0.0).round() as i32 { 1 => ir::Pass::High, 2 => ir::Pass::Band, 3 => ir::Pass::Notch, _ => ir::Pass::Low };
-    Some(eff(ir::EffectKind::Filter(mk_filter(pass, p(v, 0, 1000.0), 1, None, (1.0 / p(v, 1, 0.707).max(0.1)).clamp(0.05, 4.0), 1.0)), c, 1.0, 0.0))
+    let (pass, k) = (match p(v, 2, 0.0).round() as i32 { 1 => ir::Pass::High, 2 => ir::Pass::Band, 3 => ir::Pass::Notch, _ => ir::Pass::Low }, (1.0 / p(v, 1, 0.707).max(0.1)).clamp(0.05, 4.0));
+    Some(eff(ir::EffectKind::Filter(mk_filter(pass, p(v, 0, 1000.0), 1, None, k, if pass == ir::Pass::Band { k } else { 1.0 })), c, 1.0, 0.0))
 }
 #[rustfmt::skip]
 fn b_comp_exp(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> { Some(eff(ir::EffectKind::Compressor(ir::Compressor::physical(p(v, 0, 0.0), p(v, 1, 2.0), 2.0, p(v, 2, 0.01) * 1000.0, p(v, 3, 0.1) * 1000.0, p(v, 4, 0.0), if p(v, 6, 0.0) > 0.5 { 1.0 } else { 0.0 }, p(v, 5, 1.0), ir::CompLinkMode::StereoMax, ir::Detector::Input, None)), c, 1.0, 0.0)) }

@@ -929,6 +929,7 @@ end on
                 gain: 1.0,
                 octaves: 5.0,
                 q_octaves: 0.0,
+                band_2v1: false,
             }),
         }),
         Some(ir::Effect {
@@ -950,6 +951,7 @@ end on
                 gain: 1.0,
                 octaves: 5.0,
                 q_octaves: 0.0,
+                band_2v1: false,
             }),
         }),
     ];

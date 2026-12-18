@@ -133,7 +133,11 @@ impl Rack {
                     if let Some(smf) = reply.midi.as_ref()
                         && let Some(bytes) = kontra_engine::midi_file::write(smf)
                     {
-                        let area = reply.request.midi.map_or(0, |a| a[2]).clamp(0, 511);
+                        let area = reply
+                            .request
+                            .midi
+                            .map_or(0, |[_, _, area]| area)
+                            .clamp(0, 512);
                         let dir = std::env::temp_dir().join("kontra-midi-export");
                         let file = dir.join(format!(
                             "kontra-pid{}-part{part}-area{area}.mid",

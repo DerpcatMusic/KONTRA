@@ -48,14 +48,7 @@ pub struct Cache {
 }
 
 fn stamp(path: &Path) -> Option<(u64, u128)> {
-    let meta = path.metadata().ok()?;
-    let nanos = meta
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_nanos();
-    Some((meta.len(), nanos))
+    crate::file_stamp(path)
 }
 
 impl Cache {

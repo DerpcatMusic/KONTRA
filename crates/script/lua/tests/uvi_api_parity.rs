@@ -458,16 +458,17 @@ fn param_widget_constructors_bind_and_update_target_parameters() {
         local pb = ParamOnOffButton("pb", kg, "Bypass")
         local ps = ParamSlider("ps", kg, "Gain")
         function onInit()
+            assert(pk.bound and pm.bound and pn.bound and pb.bound and ps.bound)
             pk:setValue(0.5)
+            assert(pk.value == 0.5 and ps.value == 0.5 and kg:getParameter("Gain") == 0.5)
             pm:setValue(2)
+            assert(pm.value == 2 and pb.value == true and kg:getParameter("Bypass") == true)
             pn:setValue(7)
-            pb:setValue(true)
+            assert(pn.value == 7 and kg:getParameter("Pitch") == 7)
+            pb:setValue(false)
+            assert(pb.value == false and pm.value == 1 and kg:getParameter("Bypass") == false)
             ps:setValue(0.75)
-            assert(pk.value == 0.5)
-            assert(pm.value == 2)
-            assert(pn.value == 7)
-            assert(pb.value == true)
-            assert(ps.value == 0.75)
+            assert(ps.value == 0.75 and pk.value == 0.75 and kg:getParameter("Gain") == 0.75)
         end
     "#;
     let compiled = compile(source, &modules, &[]).unwrap();

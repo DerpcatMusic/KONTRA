@@ -339,6 +339,7 @@ pub fn shape(f: &ir::Filter) -> Shape {
         ladder,
         damping: f.damping,
         gain: f.gain,
+        band_2v1: f.band_2v1,
     }
 }
 

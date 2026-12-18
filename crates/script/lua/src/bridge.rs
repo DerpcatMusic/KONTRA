@@ -11,12 +11,20 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use kontra_vm::HostApi;
+use kontra_vm::{Faults, HostApi};
 
-/// What a resume lends: the host and the running callback's context.
+/// What a resume lends: the host, the running callback's context, and the
+/// pre-allocated coroutine slot pool so `run()` can register a child coroutine's
+/// distinct `CoId` and 20-bit `CallbackId` before its initial `coroutine.resume`.
 pub(crate) struct Lent<'a> {
     pub host: &'a mut dyn HostApi,
+    pub slots: &'a mut [crate::Slot],
+    pub faults: &'a mut Faults,
+    pub next_cb_id: &'a mut u32,
+    pub base_context: u64,
     pub context: u64,
+    pub ui: bool,
+    pub active_cb_id: u32,
 }
 
 /// Where `__host` finds the lent host: null outside [`Lend::lend`].

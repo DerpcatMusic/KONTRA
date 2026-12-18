@@ -158,22 +158,47 @@ fn format_mod_target(addr: &ir::ParamAddr) -> String {
     }
 }
 
+fn is_toontrack_virtual_path(path: &std::path::Path) -> bool {
+    if kontra_format_toontrack::format::is_preset(path) {
+        return true;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if kontra_format_toontrack::format::is_compound_file(parent) {
+        return true;
+    }
+    parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("Configs") || n.eq_ignore_ascii_case("uberconf"))
+}
+
 pub(super) fn detect_format_tag(path: Option<&std::path::Path>, plan: &Plan) -> String {
-    if let Some(ext) = path
-        .and_then(|p| p.extension())
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-    {
-        return match ext.as_str() {
-            "nki" | "nkm" | "nksn" => "Kontakt".to_owned(),
-            "ufs" | "uvip" | "uvim" => "UVI".to_owned(),
-            "sd3p" | "s3p" => "Toontrack".to_owned(),
-            "sfz" => "SFZ".to_owned(),
-            "sf2" => "SF2".to_owned(),
-            "dspreset" => "DecentSampler".to_owned(),
-            "kontra" => "KONTRA".to_owned(),
-            _ => "Instrument".to_owned(),
-        };
+    if let Some(p) = path {
+        if is_toontrack_virtual_path(p) {
+            return "Toontrack".to_owned();
+        }
+        if kontra_format_hydrogen::is_hydrogen(p) {
+            return "Hydrogen".to_owned();
+        }
+        if let Some(ext) = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+        {
+            return match ext.as_str() {
+                "nki" | "nkm" | "nkb" | "nksn" => "Kontakt".to_owned(),
+                "ufs" | "uvip" | "uvim" | "m5p" => "UVI".to_owned(),
+                "s20" | "sd3p" | "s3p" | "s3m" | "ezd" | "ezp" => "Toontrack".to_owned(),
+                "sfz" => "SFZ".to_owned(),
+                "sf2" | "sf2p" | "sf3" => "SF2".to_owned(),
+                "dspreset" => "DecentSampler".to_owned(),
+                "h2drumkit" => "Hydrogen".to_owned(),
+                "kontra" => "KONTRA".to_owned(),
+                _ => "Instrument".to_owned(),
+            };
+        }
     }
     if plan.scripts.iter().any(|s| s.foreign.is_some()) {
         "UVI".to_owned()
@@ -851,6 +876,12 @@ impl Rack {
                 route,
                 depth,
             } => {
+                let touches_start = self
+                    .part(part)
+                    .and_then(|p| p.plan.as_deref())
+                    .and_then(|pl| pl.groups.get(group))
+                    .and_then(|g| g.mods.get(route))
+                    .is_some_and(|m| m.route.target == ir::ParamAddr::SampleStart);
                 self.send(Command::LiveEdit {
                     part,
                     generation,
@@ -860,12 +891,21 @@ impl Rack {
                         depth,
                     },
                 });
+                if touches_start {
+                    self.invalidate_delays(part);
+                }
             }
             EditOp::SetModRouteBypass {
                 group,
                 route,
                 bypassed,
             } => {
+                let touches_start = self
+                    .part(part)
+                    .and_then(|p| p.plan.as_deref())
+                    .and_then(|pl| pl.groups.get(group))
+                    .and_then(|g| g.mods.get(route))
+                    .is_some_and(|m| m.route.target == ir::ParamAddr::SampleStart);
                 self.send(Command::LiveEdit {
                     part,
                     generation,
@@ -875,6 +915,9 @@ impl Rack {
                         bypassed,
                     },
                 });
+                if touches_start {
+                    self.invalidate_delays(part);
+                }
             }
             EditOp::AddModRoute {
                 group,
@@ -902,14 +945,22 @@ impl Rack {
                     });
                     g.refresh_mod_mask();
                 });
+                if addr == ir::ParamAddr::SampleStart {
+                    self.invalidate_delays(part);
+                }
             }
             EditOp::RemoveModRoute { group, route } => {
+                let mut touches_start = false;
                 self.mutate_group_structural(part, generation, group, |g| {
                     if route < g.mods.len() {
-                        g.mods.remove(route);
+                        touches_start =
+                            g.mods.remove(route).route.target == ir::ParamAddr::SampleStart;
                         g.refresh_mod_mask();
                     }
                 });
+                if touches_start {
+                    self.invalidate_delays(part);
+                }
             }
             EditOp::SetGroupName { group, name } => {
                 self.mutate_plan_structural(part, generation, |plan| {
@@ -968,6 +1019,7 @@ impl Rack {
                         z.region.end = e;
                     }
                 });
+                self.invalidate_delays(part);
             }
             EditOp::SetZoneLoop {
                 zone,
@@ -1272,6 +1324,7 @@ impl Rack {
                         n: kontra_lua::LOAD_INTO_SLOT_WIDGET,
                         value: (part + 1) as f64,
                         cell: None,
+                        continuous: false,
                     });
                 } else {
                     if let Some(rt) = self.lua_runtime.get_mut(part) {
@@ -1753,4 +1806,40 @@ fn edit_frame_changed(
             || a.faults != b.faults
             || a.last_message.as_str() != b.last_message.as_str()
     })
+}
+
+#[cfg(test)]
+mod format_tag_tests {
+    use super::detect_format_tag;
+    use std::path::Path;
+
+    #[test]
+    fn detect_format_tag_recognizes_toontrack_extensions_virtual_paths_and_hydrogen() {
+        let plan = kontra_engine::Plan::new(Vec::new(), 64);
+        for p in [
+            "Kit.s20",
+            "Kit.sd3p",
+            "Kit.s3p",
+            "Mix.s3m",
+            "Pop.ezd",
+            "Pop.ezp",
+            "SL-Avatar/compoundpresetconf/Avatar Natural",
+            "SL-Avatar/compoundpresetconf/2.0 Kit",
+            "CombinedPresets/SL-Avatar/Bulb Pack/Tight",
+            "SL-SD3_Electronic/Configs/SD3 Electronic",
+        ] {
+            assert_eq!(
+                detect_format_tag(Some(Path::new(p)), &plan),
+                "Toontrack",
+                "{p}"
+            );
+        }
+        for p in ["GMRock.h2drumkit", "LooseKit/drumkit.xml"] {
+            assert_eq!(
+                detect_format_tag(Some(Path::new(p)), &plan),
+                "Hydrogen",
+                "{p}"
+            );
+        }
+    }
 }

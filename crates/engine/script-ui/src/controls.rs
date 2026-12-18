@@ -262,6 +262,9 @@ impl Store {
         value: f64,
         at: Option<i32>,
     ) {
+        if !value.is_finite() {
+            return;
+        }
         if let Some(index) = at
             && index < 0
         {

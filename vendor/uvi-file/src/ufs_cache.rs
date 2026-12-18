@@ -9,7 +9,7 @@ use std::{
 };
 
 const MAGIC: &[u8] = b"KONTRA UFS directory metadata 1\n";
-const PARSER: &[u8] = b"ufs2-v3-linked-directory-20261204-2";
+const PARSER: &[u8] = b"ufs2-v123-linked-directory-20261217-1";
 const ENTRY_LIMIT: u64 = 64 << 20;
 const CACHE_LIMIT: u64 = 256 << 20;
 const MEMORY_LIMIT: usize = 128 << 20;
@@ -359,7 +359,7 @@ fn validate(ufs: &Ufs, d: &Directory) -> Option<()> {
     for m in &d.files {
         let r = records.get(&m.record_offset)?;
         if r.tag != Some(FILE_TAG)
-            || r.length != 289
+            || (r.length != 289 && !(ufs.header.version <= 2 && r.length == 277))
             || r.available < 277
             || m.footer.len() != r.available as usize - 277
             || !safe_name(&m.name)
@@ -381,7 +381,7 @@ fn validate(ufs: &Ufs, d: &Directory) -> Option<()> {
     for f in &d.directories {
         let r = records.get(&f.record_offset)?;
         if r.tag != Some(DIRECTORY_TAG)
-            || r.length != 272
+            || (r.length != 272 && !(ufs.header.version <= 2 && r.length == 268))
             || r.available < 268
             || f.footer.len() != r.available as usize - 268
             || !safe_name(&f.name)
@@ -763,6 +763,75 @@ mod tests {
         let changed = Ufs::open(&path).unwrap();
         assert_ne!(stamp(&changed, namespace).unwrap(), key);
         assert!(stamp(&ufs, namespace).is_none());
+    }
+    #[test]
+    fn ufs2_v2_compact_records_roundtrip_and_validate_in_directory_cache() {
+        let f = Fixture::new();
+        let path = f.0.join("WoodBoxes.ufs");
+        let root = f.0.join("cache");
+        let mut bytes = vec![0u8; HEADER_SIZE as usize];
+        bytes[..4].copy_from_slice(b"UFS2");
+        bytes[4..8].copy_from_slice(&2u32.to_le_bytes());
+        bytes[8..24].fill(0x22);
+        bytes[48..57].copy_from_slice(b"WoodBoxes");
+        bytes[304] = 0;
+
+        let push = |buf: &mut Vec<u8>, payload: &[u8]| -> u64 {
+            buf.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            let off = buf.len() as u64;
+            buf.extend_from_slice(payload);
+            off
+        };
+        let body = br#"<UVI4><Program Name="WoodBoxes"/></UVI4>"#;
+        let body_off = push(&mut bytes, body);
+
+        // Compact 277-byte UFS2 v2 file record (no 12-byte v3 footer).
+        let mut file_rec = vec![0u8; 277];
+        file_rec[..4].copy_from_slice(&0x3253_4656u32.to_le_bytes());
+        file_rec[4..18].copy_from_slice(b"WoodBoxes.uvip");
+        file_rec[260..268].copy_from_slice(&(body.len() as u64).to_le_bytes());
+        file_rec[268..276].copy_from_slice(&body_off.to_le_bytes());
+        file_rec[276] = 0;
+        let file_off = push(&mut bytes, &file_rec);
+
+        let mut tbl = vec![0u8; 24 + 264];
+        tbl[..4].copy_from_slice(&0x3253_465au32.to_le_bytes());
+        tbl[4..8].copy_from_slice(&1u32.to_le_bytes());
+        tbl[8..22].copy_from_slice(b"WoodBoxes.uvip");
+        tbl[8 + 256..8 + 264].copy_from_slice(&file_off.to_le_bytes());
+        tbl[8 + 264..8 + 272].copy_from_slice(&u64::MAX.to_le_bytes());
+        tbl[8 + 272..8 + 280].copy_from_slice(&u64::MAX.to_le_bytes());
+        let tbl_off = push(&mut bytes, &tbl);
+
+        let mut desc = vec![0u8; 28];
+        desc[..4].copy_from_slice(&0x3253_4658u32.to_le_bytes());
+        desc[12..20].copy_from_slice(&tbl_off.to_le_bytes());
+        desc[20..28].copy_from_slice(&tbl_off.to_le_bytes());
+        let desc_off = push(&mut bytes, &desc);
+
+        // Compact 268-byte UFS2 v2 directory record (no 4-byte v3 footer).
+        let mut dir_rec = vec![0u8; 268];
+        dir_rec[..4].copy_from_slice(&0x3253_4657u32.to_le_bytes());
+        dir_rec[4..8].copy_from_slice(b"Root");
+        dir_rec[260..268].copy_from_slice(&desc_off.to_le_bytes());
+        let dir_off = push(&mut bytes, &dir_rec);
+
+        let phys = bytes.len() as u64;
+        bytes[32..40].copy_from_slice(&phys.to_le_bytes());
+        bytes[40..48].copy_from_slice(&dir_off.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+
+        let ufs = Ufs::open(&path).unwrap();
+        let direct = ufs.decode_directory_window(&[], 0).unwrap();
+        assert_eq!(direct.files.len(), 1);
+        assert_eq!(direct.files[0].path.as_deref(), Some("WoodBoxes.uvip"));
+        assert!(direct.files[0].footer.is_empty());
+        assert!(direct.directories[0].footer.is_empty());
+
+        let key = stamp(&ufs, &[]).unwrap();
+        store(&root, &ufs, &[], key, &direct);
+        let cached = load(&root, &ufs, &[], key).expect("v2 compact directory cache hit");
+        assert!(cached == direct);
     }
     #[test]
     #[ignore = "requires owned bank and dev-drive test-cache directory; typed metadata only"]

@@ -239,17 +239,39 @@ pub fn lex(source: &str) -> Result<Vec<Token<'_>>, Error> {
 /// Applies `SET_CONDITION`, `RESET_CONDITION`, `USE_CODE_IF(_NOT)` and
 /// `END_USE_CODE` in source order (they ignore callback structure), starting
 /// from `conditions`. Returns the final condition set.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Directive {
+    Set,
+    Reset,
+    If,
+    IfNot,
+    End,
+}
+
+fn directive_of(word: &str) -> Option<Directive> {
+    if word.eq_ignore_ascii_case("SET_CONDITION") {
+        Some(Directive::Set)
+    } else if word.eq_ignore_ascii_case("RESET_CONDITION") {
+        Some(Directive::Reset)
+    } else if word.eq_ignore_ascii_case("USE_CODE_IF") {
+        Some(Directive::If)
+    } else if word.eq_ignore_ascii_case("USE_CODE_IF_NOT") {
+        Some(Directive::IfNot)
+    } else if word.eq_ignore_ascii_case("END_USE_CODE") {
+        Some(Directive::End)
+    } else {
+        None
+    }
+}
+
 pub fn preprocess(tokens: &mut Vec<Token<'_>>, conditions: &mut Vec<String>) -> Result<(), Error> {
     let mut regions: Vec<bool> = Vec::new();
     let mut kept = Vec::with_capacity(tokens.len());
     let mut i = 0;
     while let Some(&token) = tokens.get(i) {
         let active = regions.last().copied().unwrap_or(true);
-        let name = match token.tok {
-            Tok::Word(
-                w @ ("SET_CONDITION" | "RESET_CONDITION" | "USE_CODE_IF" | "USE_CODE_IF_NOT"
-                | "END_USE_CODE"),
-            ) => w,
+        let (name, dir) = match token.tok {
+            Tok::Word(w) if let Some(d) = directive_of(w) => (w, d),
             _ => {
                 if active || token.tok == Tok::Eof {
                     kept.push(token);
@@ -258,7 +280,7 @@ pub fn preprocess(tokens: &mut Vec<Token<'_>>, conditions: &mut Vec<String>) -> 
                 continue;
             }
         };
-        if name == "END_USE_CODE" {
+        if dir == Directive::End {
             if regions.pop().is_none() {
                 return Err(Error::new(token.span, "END_USE_CODE without USE_CODE_IF"));
             }
@@ -284,12 +306,14 @@ pub fn preprocess(tokens: &mut Vec<Token<'_>>, conditions: &mut Vec<String>) -> 
             ) => *symbol,
             _ => return Err(Error::new(token.span, format!("{name} needs (SYMBOL)"))),
         };
-        let set = conditions.iter().any(|c| c == symbol);
-        match name {
-            "SET_CONDITION" if active && !set => conditions.push(symbol.to_owned()),
-            "RESET_CONDITION" if active => conditions.retain(|c| c != symbol),
-            "USE_CODE_IF" => regions.push(active && set),
-            "USE_CODE_IF_NOT" => regions.push(active && !set),
+        let set = conditions.iter().any(|c| c.eq_ignore_ascii_case(symbol));
+        match dir {
+            Directive::Set if active && !set => conditions.push(symbol.to_owned()),
+            Directive::Reset if active => {
+                conditions.retain(|c| !c.eq_ignore_ascii_case(symbol));
+            }
+            Directive::If => regions.push(active && set),
+            Directive::IfNot => regions.push(active && !set),
             _ => {}
         }
         i += 4;
@@ -386,6 +410,17 @@ mod tests {
         preprocess(&mut tokens, &mut conditions).unwrap();
         let words: Vec<_> = tokens.iter().map(|t| t.tok).collect();
         assert_eq!(words, [Tok::Word("x"), Tok::Eof]);
+        assert!(conditions.is_empty());
+    }
+
+    #[test]
+    fn preprocessor_directives_and_symbols_are_case_insensitive() {
+        let source = "set_condition(no_sys_script_pedal) use_code_if(NO_SYS_SCRIPT_PEDAL) kept                       end_use_code use_code_if_not(No_Sys_Script_Pedal) dropped end_use_code                       reset_condition(NO_SYS_SCRIPT_PEDAL) use_code_if(no_sys_script_pedal) gone                       end_use_code";
+        let mut tokens = lex(source).unwrap();
+        let mut conditions = Vec::new();
+        preprocess(&mut tokens, &mut conditions).unwrap();
+        let words: Vec<_> = tokens.iter().map(|t| t.tok).collect();
+        assert_eq!(words, [Tok::Word("kept"), Tok::Eof]);
         assert!(conditions.is_empty());
     }
 }

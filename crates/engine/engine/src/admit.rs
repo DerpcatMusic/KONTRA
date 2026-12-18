@@ -103,7 +103,7 @@ impl Engine {
         Some(index)
     }
 
-    fn fade_voice(&mut self, index: usize, fade: u32) -> bool {
+    pub(crate) fn fade_voice(&mut self, index: usize, fade: u32) -> bool {
         self.voices
             .get_mut(index)
             .filter(|s| s.voice.is_active())

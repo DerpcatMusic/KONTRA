@@ -1,17 +1,20 @@
-//! The editor's "Add folder": the system's folder picker, off the editor's
-//! thread, so no frame waits on it. [`crate::Tick`] takes what was picked
-//! and scans it.
+//! The editor's "Add folder": the system's folder picker, so no frame blocks
+//! on Linux/Windows and AppKit's main-thread invariant holds on macOS.
+//! [`crate::Tick`] takes what was picked and scans or writes it.
 //!
 //! On Linux the picker uses the desktop portal through `morf-native-dialog`.
 //! Closing the editor cancels its request. The dialog service joins its
 //! workers at plugin teardown.
 //!
-//! On macOS rfd runs the picker on the host's main thread. On Windows the
-//! dialog disables its Win32 owner while open. A host that forcibly unloads
-//! the plugin during a Windows dialog may leave the worker running.
+//! On macOS `NSOpenPanel`/`NSSavePanel` (`rfd::FileDialog`) executes directly
+//! on the host's main thread (never on a spawned worker thread, which triggers
+//! an AppKit main-thread assertion). On Windows the dialog runs on a dedicated
+//! worker thread owned by the host's Win32 HWND.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicBool;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -53,14 +56,20 @@ impl Wanted {
 
 #[cfg(target_os = "linux")]
 type Job = morf_native_dialog::DialogJob;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 type Job = std::thread::JoinHandle<Option<PathBuf>>;
 
 enum Picker {
+    #[cfg(not(target_os = "macos"))]
     Open(Wanted, Job),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     Ready(Wanted, PathBuf),
     Failed(String),
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_main_thread() -> bool {
+    objc2::MainThreadMarker::new().is_some()
 }
 
 /// The "Add folder" picker while it is open.
@@ -69,6 +78,10 @@ pub struct Dialog {
     #[cfg(target_os = "linux")]
     service: morf_native_dialog::DialogService,
     picker: Mutex<Option<Picker>>,
+    /// Prevents re-entrant modal panel launches on macOS while leaving `picker`
+    /// unlocked so background `Tick` polls never block behind `runModal`.
+    #[cfg(target_os = "macos")]
+    in_flight: AtomicBool,
     /// The host's Win32 window the editor opened in; 0 when none.
     owner: AtomicIsize,
     /// The editor's X11 window on Linux; 0 when none or running native Wayland.
@@ -94,6 +107,7 @@ impl Dialog {
 
     /// Opens the picker at `from` for a folder or save target `wanted`, unless
     /// one is already open.
+    #[cfg(not(target_os = "macos"))]
     pub fn ask(&self, wanted: Wanted, from: Option<PathBuf>) {
         let mut picker = lock(&self.picker);
         if matches!(*picker, Some(Picker::Open(..))) {
@@ -107,6 +121,34 @@ impl Dialog {
                 Err(err) => Picker::Failed(err),
             },
         );
+    }
+
+    /// Opens the picker synchronously on the macOS main thread (required by
+    /// AppKit `NSOpenPanel`/`NSSavePanel`), storing the result without holding
+    /// the mutex across the modal Cocoa runloop.
+    #[cfg(target_os = "macos")]
+    pub fn ask(&self, wanted: Wanted, from: Option<PathBuf>) {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let outcome = self.open_macos(
+            wanted.title(),
+            wanted.save_file_name(),
+            from.or_else(dirs::home_dir),
+        );
+        let next = match outcome {
+            Ok(Some(path)) => Some(Picker::Ready(wanted, path)),
+            Ok(None) => None,
+            Err(err) => Some(Picker::Failed(err)),
+        };
+        if next.is_some() {
+            *lock(&self.picker) = next;
+        }
+        self.in_flight.store(false, Ordering::Release);
     }
 
     /// Opens a native Save dialog for exporting a diagnostics report.
@@ -139,7 +181,28 @@ impl Dialog {
         self.service.spawn(request)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    fn open_macos(
+        &self,
+        title: &'static str,
+        save_name: Option<&'static str>,
+        from: Option<PathBuf>,
+    ) -> Result<Option<PathBuf>, String> {
+        if !is_macos_main_thread() {
+            return Err("File picker on macOS must run on the host's main thread".into());
+        }
+        let mut d = rfd::FileDialog::new().set_title(title);
+        if let Some(from) = from {
+            d = d.set_directory(from);
+        }
+        Ok(if let Some(file_name) = save_name {
+            d.set_file_name(file_name).save_file()
+        } else {
+            d.pick_folder()
+        })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn open(
         &self,
         title: &'static str,
@@ -170,8 +233,9 @@ impl Dialog {
     /// Whether a picker answer or error is waiting for [`Self::picked`].
     pub fn has_result(&self) -> bool {
         match lock(&self.picker).as_ref() {
+            #[cfg(not(target_os = "macos"))]
             Some(Picker::Open(_, job)) => job.is_finished(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", test))]
             Some(Picker::Ready(..)) => true,
             Some(Picker::Failed(_)) => true,
             None => false,
@@ -183,28 +247,29 @@ impl Dialog {
     pub fn picked(&self) -> Option<Result<(Wanted, PathBuf), String>> {
         let picker = {
             let mut slot = lock(&self.picker);
+            #[cfg(not(target_os = "macos"))]
             if matches!(slot.as_ref(), Some(Picker::Open(_, job)) if !job.is_finished()) {
                 return None;
             }
             slot.take()?
         };
-        let (wanted, job) = match picker {
-            Picker::Open(wanted, job) => (wanted, job),
+        match picker {
+            #[cfg(any(target_os = "linux", target_os = "macos", test))]
+            Picker::Ready(wanted, path) => Some(Ok((wanted, path))),
+            Picker::Failed(err) => Some(Err(err)),
             #[cfg(target_os = "linux")]
-            Picker::Ready(wanted, path) => return Some(Ok((wanted, path))),
-            Picker::Failed(err) => return Some(Err(err)),
-        };
-        #[cfg(target_os = "linux")]
-        let result = job
-            .try_result()?
-            .map(|paths| paths.and_then(|paths| paths.into_iter().next()));
-        #[cfg(not(target_os = "linux"))]
-        let result = job
-            .join()
-            .map_err(|_| "Folder picker worker stopped unexpectedly".into());
-        result
-            .map(|path| path.map(|path| (wanted, path)))
-            .transpose()
+            Picker::Open(wanted, job) => job
+                .try_result()?
+                .map(|paths| paths.and_then(|paths| paths.into_iter().next()))
+                .map(|path| path.map(|path| (wanted, path)))
+                .transpose(),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            Picker::Open(wanted, job) => job
+                .join()
+                .map_err(|_| "Folder picker worker stopped unexpectedly".into())
+                .map(|path| path.map(|path| (wanted, path)))
+                .transpose(),
+        }
     }
 
     /// Cancel an in-flight portal request without waiting on the GUI thread.
@@ -241,14 +306,48 @@ impl Dialog {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use morf_native_dialog::{DialogKind, DialogRequest, Parent};
-    use std::time::{Duration, Instant};
 
     #[test]
+    fn ready_and_failed_results_roundtrip_on_all_platforms() {
+        let dialog = Dialog::default();
+        assert!(!dialog.has_result());
+        let ready_path = std::env::temp_dir().join("kontra-lib-picked");
+        *lock(&dialog.picker) = Some(Picker::Ready(Wanted::Libraries, ready_path.clone()));
+        assert!(dialog.has_result());
+        assert_eq!(dialog.picked(), Some(Ok((Wanted::Libraries, ready_path))));
+        assert!(!dialog.has_result());
+
+        dialog.record_error_for_test("dialog error");
+        assert!(dialog.has_result());
+        assert_eq!(dialog.picked(), Some(Err("dialog error".into())));
+        assert!(!dialog.has_result());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_off_main_thread_returns_clean_error_without_appkit_crash() {
+        let dialog = Dialog::default();
+        let worker = std::thread::spawn(move || {
+            dialog.ask(Wanted::Libraries, None);
+            dialog.picked()
+        });
+        let res = worker.join().expect("worker joined without panic");
+        assert!(
+            matches!(res, Some(Err(ref msg)) if msg.contains("main thread")),
+            "expected main-thread guard error, got {res:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn portal_readiness_preserves_the_result() -> Result<(), String> {
+        use morf_native_dialog::{DialogKind, DialogRequest, Parent};
+        use std::time::{Duration, Instant};
+
         let dialog = Dialog::default();
         let job = dialog.service.spawn(DialogRequest {
             // Invalid before contacting D-Bus, so this needs no desktop session.
@@ -272,10 +371,11 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn cancel_preserves_ready_and_failed_results() {
         let dialog = Dialog::default();
-        let ready_path = std::path::PathBuf::from("/tmp/kontra-lib");
+        let ready_path = std::env::temp_dir().join("kontra-lib");
         *lock(&dialog.picker) = Some(Picker::Ready(Wanted::Libraries, ready_path.clone()));
         dialog.cancel();
         assert!(dialog.has_result());

@@ -49,6 +49,7 @@ pub fn registry() -> &'static Registry {
         reg.register(kontra_format_native::Native)
             .register(kontra_format_sfz::Sfz)
             .register(kontra_format_decentsampler::DecentSampler)
+            .register(kontra_format_hydrogen::Hydrogen)
             .register(kontra_format_sf2::Sf2)
             .register(kontra_format_toontrack::Toontrack)
             .register(kontra_format_ample::Ample)
@@ -374,7 +375,10 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
     diagnostics.extend(instrument.diagnostics);
     plan.knob_blends = instrument.knob_blends.clone();
     plan.knob_lfos = instrument.knob_lfos.clone();
-    let (mut factory_folder, mut conditions, mut origin) = (None, Vec::<String>::new(), None);
+    let mut factory_folder = None;
+    let mut conditions = Vec::<String>::new();
+    let mut sys_conditions = Vec::<String>::new();
+    let mut origin: Option<(bool, Option<PathBuf>)> = None;
 
     for (n, script) in instrument.scripts.iter().enumerate() {
         if script.dialect == ir::Dialect::Lua {
@@ -429,9 +433,10 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
             }
             continue;
         }
-        if script.container != origin {
+        let scope = (script.player, script.container.clone());
+        if origin.as_ref() != Some(&scope) {
             conditions.clear();
-            origin.clone_from(&script.container);
+            origin = Some(scope);
         }
         let set: Vec<&str> = conditions.iter().map(String::as_str).collect();
         let view = crate::perf_view::find(&script.data).map(|(_, v)| v);
@@ -443,6 +448,9 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
         match compile_ksp(&script.source, &set, &view) {
             Ok(compiled) => {
                 conditions.clone_from(&compiled.conditions);
+                if !script.player && script.container.is_none() {
+                    sys_conditions.clone_from(&conditions);
+                }
                 let mut planned = crate::script::plan(&compiled, &script.saved, &script.data);
                 planned.midi_channel = script.midi_channel;
                 planned.source_folder =
@@ -521,7 +529,7 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
             }),
         }
     }
-    let declares = |part: &str| conditions.iter().any(|c| c.eq_ignore_ascii_case(part));
+    let declares = |part: &str| sys_conditions.iter().any(|c| c.eq_ignore_ascii_case(part));
     if declares("NO_SYS_SCRIPT_RLS_TRIG") {
         plan.release_zones = kontra_engine::ReleaseZones::WithNote;
     }
@@ -671,10 +679,20 @@ mod tests {
         // conditions: the synth after it holds the pedal as before.
         let mut player = ksp(0, set);
         player.container = Some("Tools/Chords/Samples".into());
-        let folded = plan(vec![player, ksp(1, "on init\nend on")]);
+        let folded = plan(vec![player.clone(), ksp(1, "on init\nend on")]);
         assert_eq!(folded.sustain_pedal, SustainPedal::Holds);
         assert_eq!(folded.release_zones, ReleaseZones::AtRelease);
         assert_eq!(folded.group_start, kontra_engine::GroupStart::System);
+        // Even when the sounding instrument has no scripts of its own (or the player shares
+        // `container: None` via `player: true`), player NO_SYS_SCRIPT_* conditions stay isolated (#1301).
+        let player_only = plan(vec![player]);
+        assert_eq!(player_only.sustain_pedal, SustainPedal::Holds);
+        let mut same_lib_player = ksp(0, set);
+        same_lib_player.player = true;
+        let same_lib = plan(vec![same_lib_player, ksp(1, "on init\nend on")]);
+        assert_eq!(same_lib.sustain_pedal, SustainPedal::Holds);
+        assert_eq!(same_lib.release_zones, ReleaseZones::AtRelease);
+        assert_eq!(same_lib.group_start, kontra_engine::GroupStart::System);
     }
 
     /// A second read of an unchanged file translates nothing; an edit to it
@@ -749,5 +767,26 @@ mod tests {
         let (b2, m2) = (names(&project, "Bartok"), names(&project, "Marcato"));
         println!("program: {b} Bartok, {m} Marcato; project: {b2} Bartok, {m2} Marcato");
         assert!(b > 0 && b2 < b && m2 > m, "{b}/{m} → {b2}/{m2}");
+    }
+
+    #[test]
+    fn registry_recognizes_hydrogen_archives_and_loose_drumkit_xml() {
+        let (fmt, conf) = super::registry()
+            .sniff(
+                std::path::Path::new("GMkit.h2drumkit"),
+                &[0x1F, 0x8B, 0x08, 0x00],
+            )
+            .expect("hydrogen archive recognized");
+        assert_eq!(fmt.id(), kontra_format::FormatId::Hydrogen);
+        assert_eq!(conf, kontra_format::Confidence::Exact);
+
+        let (fmt_xml, conf_xml) = super::registry()
+            .sniff(
+                std::path::Path::new("Kit/drumkit.xml"),
+                b"<?xml version=\"1.0\"?><drumkit_info><name>Kit</name></drumkit_info>",
+            )
+            .expect("loose drumkit.xml recognized");
+        assert_eq!(fmt_xml.id(), kontra_format::FormatId::Hydrogen);
+        assert_eq!(conf_xml, kontra_format::Confidence::Exact);
     }
 }

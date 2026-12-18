@@ -29,15 +29,28 @@ impl Engine {
         self.reset();
         self.recall_epoch = self.recall_epoch.wrapping_add(1);
         self.requests.clear();
+        self.staged_fx.clear();
+        self.bus_outputs.fill(None);
         for (slot, values) in (0u8..).zip(saved.iter()) {
             self.write_saved(slot, &values.ints, &values.texts);
         }
         let old = std::mem::replace(&mut self.recalled, saved);
+        let plan_before = std::sync::Arc::clone(&self.plan);
         self.building = true;
-        let slots = (0u8..).take(self.recalled.len());
-        slots.for_each(|slot| self.persistence_changed(slot));
+        (0u8..)
+            .take(self.recalled.len())
+            .for_each(|slot| self.persistence_changed(slot));
         self.run_load_waits();
         self.zones_moved();
+        if !std::sync::Arc::ptr_eq(&plan_before, &self.plan) && self.plan.graph.is_none() {
+            let p = &self.plan;
+            self.graph = kontra_racks::graph::GraphRuntime::lowered(
+                p,
+                self.rate,
+                crate::MAX_SPAN as usize,
+                &p.impulses,
+            );
+        }
         self.building = false;
         // What `read_persistent_var` reloaded matters to a load's init only.
         self.reloaded.clear();
@@ -69,6 +82,9 @@ impl Engine {
             _ => true,
         });
         self.queue = queue;
+        for vm in self.vms.iter_mut().flatten() {
+            vm.reset_state();
+        }
     }
 
     /// `read_persistent_var`: the saved values of the running slot in

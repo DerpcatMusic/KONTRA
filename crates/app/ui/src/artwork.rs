@@ -47,28 +47,47 @@ pub fn banner(image: &Image) -> Option<Image> {
     Image::rgba(w, h, rgba)
 }
 
-/// The middle of `image` that covers `w` x `h`, resampled to it.
-fn cover(image: &Image, w: u32, h: u32) -> Option<Image> {
-    let (sw, sh) = (f64::from(image.width), f64::from(image.height));
-    if sw == 0. || sh == 0. || w == 0 || h == 0 {
+/// Computes the source crop rectangle `(x0, y0, cw, ch)` covering `w` x `h`.
+/// Wide banners (`sw >= sh * 2`, such as 633x100 Kontakt wallpapers whose logo
+/// and title sit on the left) anchor horizontally at `x0 = 0`; square and
+/// portrait covers center-crop horizontally.
+#[must_use]
+pub fn cover_crop_rect(sw: u32, sh: u32, w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
+    if sw == 0 || sh == 0 || w == 0 || h == 0 {
         return None;
     }
-    let scale = (f64::from(w) / sw).max(f64::from(h) / sh);
-    let (cw, ch) = (
-        (f64::from(w) / scale) as usize,
-        (f64::from(h) / scale) as usize,
-    );
-    let (x0, y0) = ((sw as usize - cw) / 2, (sh as usize - ch) / 2);
+    let scale = (f64::from(w) / f64::from(sw)).max(f64::from(h) / f64::from(sh));
+    let cw = ((f64::from(w) / scale).round() as u32).clamp(1, sw);
+    let ch = ((f64::from(h) / scale).round() as u32).clamp(1, sh);
+    let x0 = if sw >= sh.saturating_mul(2) {
+        0
+    } else {
+        (sw - cw) / 2
+    };
+    let y0 = (sh - ch) / 2;
+    Some((x0, y0, cw, ch))
+}
+
+/// Crops `image` to cover `w` x `h` (left-anchoring wide `>= 2:1` banners) and resamples to `(w, h)`.
+#[must_use]
+pub fn cover_thumb(image: &Image, w: u32, h: u32) -> Option<Image> {
+    cover(image, w, h)
+}
+
+/// The region of `image` that covers `w` x `h`, resampled to it.
+fn cover(image: &Image, w: u32, h: u32) -> Option<Image> {
+    let (x0, y0, cw, ch) = cover_crop_rect(image.width, image.height, w, h)?;
+    let (x0, y0, cw, ch) = (x0 as usize, y0 as usize, cw as usize, ch as usize);
     let stride = image.width as usize * 4;
-    let mut rgba = Vec::with_capacity(cw.max(1) * ch.max(1) * 4);
-    for y in y0..y0 + ch.max(1) {
+    let mut rgba = Vec::with_capacity(cw * ch * 4);
+    for y in y0..y0 + ch {
         rgba.extend_from_slice(
             image
                 .rgba
-                .get(y * stride + x0 * 4..y * stride + (x0 + cw.max(1)) * 4)?,
+                .get(y * stride + x0 * 4..y * stride + (x0 + cw) * 4)?,
         );
     }
-    let crop = Image::rgba(cw.max(1) as u32, ch.max(1) as u32, rgba)?;
+    let crop = Image::rgba(cw as u32, ch as u32, rgba)?;
     crate::pictures::resample(&crop, w, h)
 }
 
@@ -132,5 +151,43 @@ mod tests {
         assert!(r < 140 && a == 255, "white artwork dims: {r} {a}");
         let [_, _, _, a] = px.get(b.width as usize - 1).copied().unwrap_or_default();
         assert_eq!(a, 0, "the right end shows the header through");
+    }
+
+    #[test]
+    fn wide_banner_left_anchors_crop_while_square_cover_centers() {
+        let (x_wide, y_wide, cw_wide, ch_wide) =
+            cover_crop_rect(633, 100, 200, 100).expect("633x100 crop");
+        assert_eq!(
+            (x_wide, y_wide, cw_wide, ch_wide),
+            (0, 0, 200, 100),
+            "wide >= 2:1 banner must left-anchor at x0 = 0"
+        );
+
+        let (x_sq, y_sq, cw_sq, ch_sq) = cover_crop_rect(400, 400, 200, 100).expect("400x400 crop");
+        assert_eq!((x_sq, y_sq, cw_sq, ch_sq), (0, 100, 400, 200));
+
+        let (x_std, _, cw_std, _) = cover_crop_rect(300, 200, 100, 100).expect("300x200 crop");
+        assert_eq!((x_std, cw_std), (50, 200), "< 2:1 cover must center-crop");
+
+        // Left-side red logo on a 600x100 banner must survive cover_thumb(200, 100).
+        let mut rgba = vec![0u8; 600 * 100 * 4];
+        for y in 0..100usize {
+            for x in 0..600usize {
+                let p = (y * 600 + x) * 4;
+                let c = if x < 180 {
+                    [240, 20, 20, 255]
+                } else {
+                    [10, 20, 220, 255]
+                };
+                rgba[p..p + 4].copy_from_slice(&c);
+            }
+        }
+        let wide = Image::rgba(600, 100, rgba).expect("wide image");
+        let thumb = cover_thumb(&wide, 200, 100).expect("cover_thumb");
+        assert!(
+            thumb.rgba[0] > 200 && thumb.rgba[2] < 40,
+            "left-anchored crop must preserve left-side logo pixels: {:?}",
+            &thumb.rgba[..4]
+        );
     }
 }

@@ -1,17 +1,21 @@
-//! Cross-platform Native Access library access credential (`<JDX>` / `<HU>`) discovery.
+//! Cross-platform Native Access library access credential (`<JDX>` / `<HU>`) and
+//! `ContentDir` discovery.
 //!
 //! Legitimately purchased Kontakt libraries frequently omit `<JDX>` and `<HU>` from
-//! their `.nicnt` files and instead store those user-installed access values in OS
-//! registration stores populated by Native Access / Service Center:
+//! their `.nicnt` files and instead store those user-installed access values and
+//! content paths in OS registration stores populated by Native Access / Service Center:
 //!
 //! - **Windows**: Registry (`HKLM\SOFTWARE\Native Instruments\<RegKey>`,
 //!   `HKLM\SOFTWARE\WOW6432Node\Native Instruments\<RegKey>`,
-//!   `HKCU\SOFTWARE\Native Instruments\<RegKey>`) and Service Center XMLs
-//!   (`%CommonProgramFiles%\Native Instruments\Service Center\*.xml`).
+//!   `HKCU\SOFTWARE\Native Instruments\<RegKey>`), Native Access 2 JSON records
+//!   (`%PUBLIC%\Documents\Native Instruments\installed_products\*.json`), and Service
+//!   Center XMLs (`%CommonProgramFiles%\Native Instruments\Service Center\*.xml`).
 //! - **macOS**: Property lists (`/Library/Preferences/com.native-instruments.<RegKey>.plist`,
-//!   `~/Library/Preferences/com.native-instruments.<RegKey>.plist`) and Service Center XMLs
-//!   (`/Library/Application Support/Native Instruments/Service Center/*.xml`).
-//! - **Linux (Wine / Bottles / Proton)**: `system.reg` / `user.reg` and
+//!   `~/Library/Preferences/com.native-instruments.<RegKey>.plist`), Native Access 2 JSON
+//!   records (`/Users/Shared/Native Instruments/installed_products/*.json`), and Service
+//!   Center XMLs (`/Library/Application Support/Native Instruments/Service Center/*.xml`).
+//! - **Linux (Wine / Bottles / Proton)**: `system.reg` / `user.reg`,
+//!   `drive_c/users/Public/Documents/Native Instruments/installed_products/*.json`, and
 //!   `drive_c/Program Files*/Common Files/Native Instruments/Service Center/*.xml`
 //!   inside discovered or caller-supplied Wine prefixes.
 //!
@@ -23,6 +27,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Maximum prefix of a `.nicnt` file scanned for `<ProductHints>` XML tags.
 const NICNT_SCAN_BYTES: u64 = 256 * 1024;
@@ -81,12 +86,68 @@ pub struct DiscoveryConfig {
     pub service_center_dirs: Vec<PathBuf>,
     /// Extra directories containing `com.native-instruments.*.plist` files.
     pub plist_dirs: Vec<PathBuf>,
-    /// Extra Wine / Bottles / Proton prefix roots (directories containing `system.reg`).
+    /// Extra directories containing Native Access 2 `installed_products/*.json` files.
+    pub installed_products_dirs: Vec<PathBuf>,
+    /// Extra Wine / Bottles / Proton prefix roots (directories containing `system.reg` or `drive_c`).
     pub wine_prefixes: Vec<PathBuf>,
     /// Extra standalone `.reg` files (Wine `system.reg` / `user.reg` format).
     pub reg_files: Vec<PathBuf>,
     /// Also query the current host OS's standard Native Access locations.
     pub query_os: bool,
+}
+
+impl DiscoveryConfig {
+    /// Classify caller-supplied `roots` into Service Center, `.plist`, Native Access 2
+    /// `installed_products`, Wine prefix, and standalone `.reg` paths.
+    pub fn from_roots(roots: &[PathBuf], query_os: bool) -> Self {
+        let mut config = Self {
+            query_os,
+            ..Self::default()
+        };
+        for root in roots {
+            if root.is_file() {
+                if root
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("reg"))
+                {
+                    config.reg_files.push(root.clone());
+                }
+                continue;
+            }
+            if !root.is_dir() {
+                continue;
+            }
+            if root.join("system.reg").is_file()
+                || root.join("user.reg").is_file()
+                || root.join("drive_c").is_dir()
+            {
+                config.wine_prefixes.push(root.clone());
+            }
+            let sc = root.join("Service Center");
+            if sc.is_dir() {
+                config.service_center_dirs.push(sc);
+            }
+            if root
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("installed_products"))
+            {
+                config.installed_products_dirs.push(root.clone());
+            }
+            for rel in [
+                Path::new("installed_products"),
+                Path::new("Native Instruments/installed_products"),
+                Path::new("Documents/Native Instruments/installed_products"),
+            ] {
+                let candidate = root.join(rel);
+                if candidate.is_dir() {
+                    config.installed_products_dirs.push(candidate);
+                }
+            }
+            config.service_center_dirs.push(root.clone());
+            config.plist_dirs.push(root.clone());
+        }
+        config
+    }
 }
 
 /// In-memory index of registered Native Instruments libraries and their `JDX`/`HU` keys.
@@ -109,6 +170,11 @@ impl KeyStore {
         })
     }
 
+    /// Discover registered libraries from caller-supplied `roots` plus host OS locations.
+    pub fn discover_with_roots(roots: &[PathBuf]) -> Self {
+        Self::from_config(&DiscoveryConfig::from_roots(roots, true))
+    }
+
     /// Discover registered libraries from explicit config paths (and optionally the host OS).
     pub fn from_config(config: &DiscoveryConfig) -> Self {
         let mut store = Self::new();
@@ -117,6 +183,9 @@ impl KeyStore {
         }
         for dir in &config.plist_dirs {
             store.load_plist_dir(dir);
+        }
+        for dir in &config.installed_products_dirs {
+            store.load_installed_products_dir(dir);
         }
         for prefix in &config.wine_prefixes {
             store.load_wine_prefix(prefix);
@@ -127,12 +196,14 @@ impl KeyStore {
         if config.query_os {
             store.load_os_defaults();
         }
+        store.enrich_and_link_entries();
         store
     }
 
     /// Add parsed entries directly.
     pub fn extend<I: IntoIterator<Item = RegisteredLibrary>>(&mut self, iter: I) {
         self.entries.extend(iter);
+        self.enrich_and_link_entries();
     }
 
     /// All discovered library records.
@@ -276,10 +347,33 @@ impl KeyStore {
         }) {
             let stem = file.file_stem().and_then(|s| s.to_str());
             if let Some(xml) = read_plist_as_xml(&file) {
-                if let Some(entry) = parse_plist_xml(&xml, stem) {
-                    self.entries.push(entry);
+                self.entries.extend(parse_plist_xml(&xml, stem));
+            }
+        }
+    }
+
+    /// Load all Native Access 2 `installed_products/*.json` records from `dir`.
+    pub fn load_installed_products_dir(&mut self, dir: &Path) {
+        self.load_installed_products_dir_inner(dir, None);
+    }
+
+    fn load_installed_products_dir_inner(&mut self, dir: &Path, wine_prefix: Option<&Path>) {
+        for file in sorted_files(dir, |name| name.ends_with(".json")) {
+            let Ok(bytes) = std::fs::read(&file) else {
+                continue;
+            };
+            let stem = file.file_stem().and_then(|s| s.to_str());
+            let text = String::from_utf8_lossy(&bytes);
+            let mut parsed = parse_installed_product_json(&text, stem);
+            if let Some(prefix) = wine_prefix {
+                for entry in &mut parsed {
+                    if let Some(dir) = entry.identity.content_dir.take() {
+                        let raw = dir.to_string_lossy();
+                        entry.identity.content_dir = Some(wine_host_path(prefix, &raw));
+                    }
                 }
             }
+            self.entries.extend(parsed);
         }
     }
 
@@ -309,6 +403,13 @@ impl KeyStore {
                 }
             }
         }
+        let mut seen_ip = BTreeSet::new();
+        for dir in wine_installed_products_dirs(&drive_c) {
+            let key = normalize_dir_key(&dir);
+            if seen_ip.insert(key) {
+                self.load_installed_products_dir_inner(&dir, Some(prefix));
+            }
+        }
     }
 
     /// Load Native Instruments keys from a single Wine `.reg` file.
@@ -329,6 +430,81 @@ impl KeyStore {
         self.entries.extend(parsed);
     }
 
+    /// Scan `.nicnt` / `*_info.nkx` files inside discovered `ContentDir`s and cross-link
+    /// `SNPID`, `ContentDir`, and `AccessCredentials` across matching registration records.
+    fn enrich_and_link_entries(&mut self) {
+        let mut companion_entries = Vec::new();
+        for entry in &mut self.entries {
+            let Some(dir) = entry.identity.content_dir.clone() else {
+                continue;
+            };
+            if !dir.is_dir() {
+                continue;
+            }
+            if let Some((nicnt_id, nicnt_creds)) = inspect_library_dir(&dir) {
+                if entry.identity.snpid.is_none() {
+                    entry.identity.snpid = nicnt_id.snpid.clone();
+                }
+                if entry.identity.reg_key.is_none() {
+                    entry.identity.reg_key = nicnt_id.reg_key.clone();
+                }
+                if entry.identity.name.is_none() {
+                    entry.identity.name = nicnt_id.name.clone();
+                }
+                if entry.credentials.is_none() {
+                    entry.credentials = nicnt_creds.clone();
+                }
+                let distinct_name = nicnt_id.name.as_deref().is_some_and(|n| {
+                    entry
+                        .identity
+                        .name
+                        .as_deref()
+                        .is_some_and(|en| !en.eq_ignore_ascii_case(n))
+                });
+                let distinct_reg = nicnt_id.reg_key.as_deref().is_some_and(|r| {
+                    entry
+                        .identity
+                        .reg_key
+                        .as_deref()
+                        .is_some_and(|er| !er.eq_ignore_ascii_case(r))
+                });
+                if distinct_name || distinct_reg {
+                    companion_entries.push(RegisteredLibrary {
+                        identity: LibraryIdentity {
+                            content_dir: Some(dir),
+                            ..nicnt_id
+                        },
+                        credentials: entry.credentials.clone().or(nicnt_creds),
+                    });
+                }
+            }
+        }
+        self.entries.extend(companion_entries);
+
+        // Two-pass cross-link: first propagate SNPID/ContentDir onto credentialed entries,
+        // then propagate credentials/SNPID/ContentDir onto uncredentialed ContentDir records.
+        for _ in 0..2 {
+            let snapshot = self.entries.clone();
+            for entry in &mut self.entries {
+                for donor in &snapshot {
+                    if !identities_linkable(&entry.identity, &donor.identity) {
+                        continue;
+                    }
+                    if entry.identity.snpid.is_none() && donor.identity.snpid.is_some() {
+                        entry.identity.snpid = donor.identity.snpid.clone();
+                    }
+                    if entry.identity.content_dir.is_none() && donor.identity.content_dir.is_some()
+                    {
+                        entry.identity.content_dir = donor.identity.content_dir.clone();
+                    }
+                    if entry.credentials.is_none() && donor.credentials.is_some() {
+                        entry.credentials = donor.credentials.clone();
+                    }
+                }
+            }
+        }
+    }
+
     fn load_os_defaults(&mut self) {
         #[cfg(windows)]
         {
@@ -347,6 +523,22 @@ impl KeyStore {
                     self.load_service_center_dir(&sc);
                 }
             }
+            let mut seen_ip = BTreeSet::new();
+            let mut ip_candidates = Vec::new();
+            if let Some(public_dir) = std::env::var_os("PUBLIC") {
+                ip_candidates.push(
+                    PathBuf::from(public_dir)
+                        .join(r"Documents\Native Instruments\installed_products"),
+                );
+            }
+            ip_candidates.push(PathBuf::from(
+                r"C:\Users\Public\Documents\Native Instruments\installed_products",
+            ));
+            for ip in ip_candidates {
+                if ip.is_dir() && seen_ip.insert(normalize_dir_key(&ip)) {
+                    self.load_installed_products_dir(&ip);
+                }
+            }
         }
 
         #[cfg(target_os = "macos")]
@@ -355,6 +547,9 @@ impl KeyStore {
                 "/Library/Application Support/Native Instruments/Service Center",
             ));
             self.load_plist_dir(Path::new("/Library/Preferences"));
+            self.load_installed_products_dir(Path::new(
+                "/Users/Shared/Native Instruments/installed_products",
+            ));
             if let Some(home) = home_dir() {
                 self.load_plist_dir(&home.join("Library/Preferences"));
                 self.load_service_center_dir(
@@ -374,8 +569,14 @@ impl KeyStore {
     }
 }
 
+/// Process-wide cached [`KeyStore`] discovered from standard host OS Native Access stores.
+pub fn cached_keystore() -> &'static KeyStore {
+    static OS_KEYSTORE: OnceLock<KeyStore> = OnceLock::new();
+    OS_KEYSTORE.get_or_init(KeyStore::discover)
+}
+
 /// Resolve `JDX`/`HU` credentials for `path`, checking embedded `.nicnt` keys first and
-/// only querying OS stores (`KeyStore::discover`) when `.nicnt` omits them.
+/// only querying the cached OS [`KeyStore`] when `.nicnt` omits them.
 pub fn resolve_credentials_for_path(path: &Path) -> Option<AccessCredentials> {
     let abs = std::path::absolute(path).ok();
     let canon = path.canonicalize().ok();
@@ -387,7 +588,7 @@ pub fn resolve_credentials_for_path(path: &Path) -> Option<AccessCredentials> {
             return Some(creds);
         }
     }
-    KeyStore::discover().resolve_for_path(path)
+    cached_keystore().resolve_for_path(path)
 }
 
 /// Read `<SNPID>`, `<RegKey>`, `<Name>`, and optional embedded `<JDX>`/`<HU>` from
@@ -455,8 +656,10 @@ pub fn parse_service_center_xml(text: &str) -> Vec<RegisteredLibrary> {
     out
 }
 
-/// Parse a macOS XML property list (`com.native-instruments.<RegKey>.plist`).
-pub fn parse_plist_xml(text: &str, filename_stem: Option<&str>) -> Option<RegisteredLibrary> {
+/// Parse a macOS XML property list (`com.native-instruments.<RegKey>.plist`),
+/// retaining every candidate path returned by [`macos_hfs_paths`] (both
+/// `/Volumes/<BootVolume>/...` and root `/...` for colon-delimited HFS paths).
+pub fn parse_plist_xml(text: &str, filename_stem: Option<&str>) -> Vec<RegisteredLibrary> {
     let reg_key = filename_stem.and_then(|stem| {
         let lower = stem.to_ascii_lowercase();
         if lower.starts_with("com.native-instruments.") {
@@ -469,29 +672,117 @@ pub fn parse_plist_xml(text: &str, filename_stem: Option<&str>) -> Option<Regist
 
     let snpid = plist_string_value(text, "SNPID");
     let name = plist_string_value(text, "Name");
-    let content_dir = plist_string_value(text, "ContentDir").map(|raw| {
-        macos_hfs_paths(&raw)
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| PathBuf::from(raw))
-    });
+    let raw_content_dir = plist_string_value(text, "ContentDir");
     let credentials = plist_string_value(text, "JDX")
         .zip(plist_string_value(text, "HU"))
         .and_then(|(jdx, hu)| AccessCredentials::from_hex(&jdx, &hu));
 
-    if snpid.is_none() && name.is_none() && content_dir.is_none() && credentials.is_none() {
-        return None;
+    if snpid.is_none() && name.is_none() && raw_content_dir.is_none() && credentials.is_none() {
+        return Vec::new();
     }
 
-    Some(RegisteredLibrary {
-        identity: LibraryIdentity {
-            snpid,
-            reg_key,
-            name,
-            content_dir,
-        },
-        credentials,
-    })
+    match raw_content_dir {
+        Some(raw) => {
+            let mut dirs = macos_hfs_paths(&raw);
+            if dirs.is_empty() {
+                dirs.push(PathBuf::from(raw));
+            }
+            dirs.into_iter()
+                .map(|dir| RegisteredLibrary {
+                    identity: LibraryIdentity {
+                        snpid: snpid.clone(),
+                        reg_key: reg_key.clone(),
+                        name: name.clone(),
+                        content_dir: Some(dir),
+                    },
+                    credentials: credentials.clone(),
+                })
+                .collect()
+        }
+        None => vec![RegisteredLibrary {
+            identity: LibraryIdentity {
+                snpid,
+                reg_key,
+                name,
+                content_dir: None,
+            },
+            credentials,
+        }],
+    }
+}
+
+/// Parse a Native Access 2 `installed_products/<Product>.json` file without external crates.
+pub fn parse_installed_product_json(
+    text: &str,
+    filename_stem: Option<&str>,
+) -> Vec<RegisteredLibrary> {
+    let pairs = json_string_pairs(text);
+    let lookup = |wanted: &str| -> Option<String> {
+        pairs.iter().find_map(|(k, v)| {
+            let trimmed = v.trim();
+            (k.eq_ignore_ascii_case(wanted) && !trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+    };
+
+    let raw_dir = lookup("ContentDir").map(|v| {
+        if v.contains('%') {
+            expand_windows_env(&v)
+        } else {
+            v
+        }
+    });
+    let snpid = lookup("SNPID");
+    let json_reg_key = lookup("RegKey");
+    let json_name = lookup("Name");
+    let credentials = lookup("JDX")
+        .zip(lookup("HU"))
+        .and_then(|(jdx, hu)| AccessCredentials::from_hex(&jdx, &hu));
+
+    if raw_dir.is_none() && snpid.is_none() && credentials.is_none() {
+        return Vec::new();
+    }
+
+    let stem = filename_stem
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let reg_key = json_reg_key.or_else(|| stem.clone());
+    let name = json_name.or(stem);
+
+    match raw_dir {
+        Some(raw) => {
+            let dirs = if is_macos_hfs_colon_path(&raw) {
+                let paths = macos_hfs_paths(&raw);
+                if paths.is_empty() {
+                    vec![PathBuf::from(raw)]
+                } else {
+                    paths
+                }
+            } else {
+                vec![PathBuf::from(raw)]
+            };
+            dirs.into_iter()
+                .map(|dir| RegisteredLibrary {
+                    identity: LibraryIdentity {
+                        snpid: snpid.clone(),
+                        reg_key: reg_key.clone(),
+                        name: name.clone(),
+                        content_dir: Some(dir),
+                    },
+                    credentials: credentials.clone(),
+                })
+                .collect()
+        }
+        None => vec![RegisteredLibrary {
+            identity: LibraryIdentity {
+                snpid,
+                reg_key,
+                name,
+                content_dir: None,
+            },
+            credentials,
+        }],
+    }
 }
 
 /// Parse Native Instruments library entries from a Wine `system.reg` / `user.reg` file.
@@ -705,58 +996,110 @@ pub fn macos_hfs_paths(raw: &str) -> Vec<PathBuf> {
     ]
 }
 
+fn is_macos_hfs_colon_path(raw: &str) -> bool {
+    !raw.starts_with('/')
+        && !raw.contains('\\')
+        && raw
+            .split_once(':')
+            .is_some_and(|(vol, rest)| vol.len() > 1 && !rest.starts_with('/'))
+}
+
+fn wine_installed_products_dirs(drive_c: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for users in ["users", "Users"] {
+        for public in ["Public", "public"] {
+            let candidate = drive_c
+                .join(users)
+                .join(public)
+                .join("Documents")
+                .join("Native Instruments")
+                .join("installed_products");
+            if candidate.is_dir() {
+                dirs.push(candidate);
+            }
+        }
+    }
+    dirs
+}
+
+fn identities_linkable(a: &LibraryIdentity, b: &LibraryIdentity) -> bool {
+    if let (Some(sa), Some(sb)) = (a.snpid.as_deref(), b.snpid.as_deref()) {
+        return snpid_eq(sa, sb);
+    }
+
+    let str_eq = |x: Option<&str>, y: Option<&str>| match (x, y) {
+        (Some(xs), Some(ys)) => xs.eq_ignore_ascii_case(ys),
+        _ => false,
+    };
+    if str_eq(a.reg_key.as_deref(), b.reg_key.as_deref())
+        || str_eq(a.reg_key.as_deref(), b.name.as_deref())
+        || str_eq(a.name.as_deref(), b.reg_key.as_deref())
+        || str_eq(a.name.as_deref(), b.name.as_deref())
+    {
+        return true;
+    }
+
+    match (a.content_dir.as_deref(), b.content_dir.as_deref()) {
+        (Some(da), Some(db)) => normalize_dir_key(da) == normalize_dir_key(db),
+        _ => false,
+    }
+}
+
 fn inspect_ancestors(path: &Path) -> Option<(LibraryIdentity, Option<AccessCredentials>)> {
-    for parent in path.ancestors().skip(1).take(MAX_ANCESTOR_DEPTH) {
-        let Ok(read_dir) = std::fs::read_dir(parent) else {
+    path.ancestors()
+        .skip(1)
+        .take(MAX_ANCESTOR_DEPTH)
+        .find_map(inspect_library_dir)
+}
+
+fn inspect_library_dir(parent: &Path) -> Option<(LibraryIdentity, Option<AccessCredentials>)> {
+    let read_dir = std::fs::read_dir(parent).ok()?;
+    let mut nicnts = Vec::new();
+    let mut info_nkxs = Vec::new();
+    for entry in read_dir.flatten() {
+        let p = entry.path();
+        if p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("nicnt"))
+        {
+            nicnts.push(p);
+        } else if p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with("_info.nkx"))
+        {
+            info_nkxs.push(p);
+        }
+    }
+    nicnts.sort();
+    info_nkxs.sort();
+
+    let mut fallback: Option<LibraryIdentity> = None;
+    for file in nicnts {
+        let mut bytes = Vec::new();
+        if File::open(&file)
+            .and_then(|f| f.take(NICNT_SCAN_BYTES).read_to_end(&mut bytes))
+            .is_err()
+        {
             continue;
-        };
-        let mut nicnts = Vec::new();
-        let mut info_nkxs = Vec::new();
-        for entry in read_dir.flatten() {
-            let p = entry.path();
-            if p.extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("nicnt"))
-            {
-                nicnts.push(p);
-            } else if p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.to_ascii_lowercase().ends_with("_info.nkx"))
-            {
-                info_nkxs.push(p);
-            }
         }
-        nicnts.sort();
-        info_nkxs.sort();
+        let (mut identity, creds) = parse_nicnt_metadata(&bytes);
+        identity.content_dir = Some(parent.to_path_buf());
+        if let Some(creds) = creds {
+            return Some((identity, Some(creds)));
+        }
+        if fallback.is_none() {
+            fallback = Some(identity);
+        }
+    }
+    if let Some(identity) = fallback {
+        return Some((identity, None));
+    }
 
-        let mut fallback: Option<LibraryIdentity> = None;
-        for file in nicnts {
-            let mut bytes = Vec::new();
-            if File::open(&file)
-                .and_then(|f| f.take(NICNT_SCAN_BYTES).read_to_end(&mut bytes))
-                .is_err()
-            {
-                continue;
-            }
-            let (mut identity, creds) = parse_nicnt_metadata(&bytes);
+    // Older Kontakt 4/5 Player libraries ship `<Name>_info.nkx` containing product XML.
+    for file in info_nkxs {
+        if let Some((mut identity, creds)) = inspect_info_nkx(&file) {
             identity.content_dir = Some(parent.to_path_buf());
-            if let Some(creds) = creds {
-                return Some((identity, Some(creds)));
-            }
-            if fallback.is_none() {
-                fallback = Some(identity);
-            }
-        }
-        if let Some(identity) = fallback {
-            return Some((identity, None));
-        }
-
-        // Older Kontakt 4/5 Player libraries ship `<Name>_info.nkx` containing product XML.
-        for file in info_nkxs {
-            if let Some((mut identity, creds)) = inspect_info_nkx(&file) {
-                identity.content_dir = Some(parent.to_path_buf());
-                return Some((identity, creds));
-            }
+            return Some((identity, creds));
         }
     }
     None
@@ -895,14 +1238,199 @@ fn parse_reg_kv_line(line: &str) -> Option<(String, String)> {
 }
 
 fn parse_reg_query_value(line: &str) -> Option<(String, String)> {
-    // Format: `<ValueName>    REG_SZ    <ValueData>`
-    let (name_part, rest) = line.split_once("REG_SZ")?;
+    // Format: `<ValueName>    REG_SZ    <ValueData>` or `<ValueName>    REG_EXPAND_SZ    <ValueData>`
+    let (name_part, rest, expand) = if let Some((n, r)) = line.split_once("REG_EXPAND_SZ") {
+        (n, r, true)
+    } else if let Some((n, r)) = line.split_once("REG_SZ") {
+        (n, r, false)
+    } else {
+        return None;
+    };
+    if !name_part.ends_with([' ', '\t']) || (!rest.is_empty() && !rest.starts_with([' ', '\t'])) {
+        return None;
+    }
     let key = name_part.trim();
-    let val = rest.trim();
     if key.is_empty() {
         return None;
     }
-    Some((key.to_owned(), val.to_owned()))
+    let raw_val = rest.trim();
+    let val = if expand {
+        expand_windows_env(raw_val)
+    } else {
+        raw_val.to_owned()
+    };
+    Some((key.to_owned(), val))
+}
+
+fn expand_windows_env(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find('%') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('%') else {
+            out.push('%');
+            out.push_str(after_open);
+            return out;
+        };
+        let var_name = &after_open[..close];
+        if var_name.is_empty() {
+            out.push_str("%%");
+        } else if let Some(val) = lookup_windows_env_var(var_name) {
+            out.push_str(&val);
+        } else {
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+        }
+        rest = &after_open[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn lookup_windows_env_var(name: &str) -> Option<String> {
+    if let Some(val) = std::env::var(name).ok().filter(|v| !v.is_empty()) {
+        return Some(val);
+    }
+    for (k, v) in std::env::vars() {
+        if k.eq_ignore_ascii_case(name) && !v.is_empty() {
+            return Some(v);
+        }
+    }
+    let fallback = match name.to_ascii_uppercase().as_str() {
+        "PUBLIC" => r"C:\Users\Public",
+        "USERPROFILE" => r"C:\Users\Default",
+        "PROGRAMFILES" => r"C:\Program Files",
+        "PROGRAMFILES(X86)" => r"C:\Program Files (x86)",
+        "COMMONPROGRAMFILES" => r"C:\Program Files\Common Files",
+        "COMMONPROGRAMFILES(X86)" => r"C:\Program Files (x86)\Common Files",
+        "PROGRAMDATA" | "ALLUSERSPROFILE" => r"C:\ProgramData",
+        "SYSTEMDRIVE" => "C:",
+        _ => return None,
+    };
+    Some(fallback.to_owned())
+}
+
+fn read_hex4(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<u16> {
+    let mut val = 0u16;
+    for _ in 0..4 {
+        let ch = chars.next()?;
+        if !ch.is_ascii() {
+            return None;
+        }
+        let nib = hex_nibble(ch as u8)?;
+        val = (val << 4) | u16::from(nib);
+    }
+    Some(val)
+}
+
+fn parse_json_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
+    if chars.next()? != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => {
+                let esc = chars.next()?;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000c}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let hi = read_hex4(chars)?;
+                        if (0xD800..=0xDBFF).contains(&hi) {
+                            let mut lookahead = chars.clone();
+                            if lookahead.next() == Some('\\') && lookahead.next() == Some('u') {
+                                if let Some(lo) = read_hex4(&mut lookahead)
+                                    .filter(|lo| (0xDC00..=0xDFFF).contains(lo))
+                                {
+                                    let cp = 0x10000
+                                        + (u32::from(hi - 0xD800) << 10)
+                                        + u32::from(lo - 0xDC00);
+                                    if let Some(ch) = char::from_u32(cp) {
+                                        *chars = lookahead;
+                                        out.push(ch);
+                                        continue;
+                                    }
+                                }
+                            }
+                            out.push('\u{FFFD}');
+                        } else if let Some(ch) = char::from_u32(u32::from(hi)) {
+                            out.push(ch);
+                        } else {
+                            out.push('\u{FFFD}');
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn json_string_pairs(text: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    let mut chars = text.trim_start_matches('\u{feff}').chars().peekable();
+    let mut depth = 0usize;
+    let mut array_depth = 0usize;
+    while let Some(&ch) = chars.peek() {
+        match ch {
+            '{' => {
+                depth = depth.saturating_add(1);
+                let _ = chars.next();
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                let _ = chars.next();
+            }
+            '[' => {
+                array_depth = array_depth.saturating_add(1);
+                let _ = chars.next();
+            }
+            ']' => {
+                array_depth = array_depth.saturating_sub(1);
+                let _ = chars.next();
+            }
+            '"' => {
+                let Some(key) = parse_json_string(&mut chars) else {
+                    break;
+                };
+                if depth != 1 || array_depth != 0 {
+                    continue;
+                }
+                while chars.peek().is_some_and(char::is_ascii_whitespace) {
+                    let _ = chars.next();
+                }
+                if chars.peek() != Some(&':') {
+                    continue;
+                }
+                let _ = chars.next();
+                while chars.peek().is_some_and(char::is_ascii_whitespace) {
+                    let _ = chars.next();
+                }
+                if chars.peek() == Some(&'"') {
+                    let Some(val) = parse_json_string(&mut chars) else {
+                        break;
+                    };
+                    pairs.push((key, val));
+                }
+            }
+            _ => {
+                let _ = chars.next();
+            }
+        }
+    }
+    pairs
 }
 
 fn unescape_reg_string(raw: &str) -> String {
@@ -1041,7 +1569,12 @@ fn discover_wine_prefixes(home: &Path) -> Vec<PathBuf> {
         }
     }
     let mut seen = BTreeSet::new();
-    out.retain(|p| p.join("system.reg").is_file() && seen.insert(p.clone()));
+    out.retain(|p| {
+        let valid = p.join("system.reg").is_file()
+            || p.join("user.reg").is_file()
+            || !wine_installed_products_dirs(&p.join("drive_c")).is_empty();
+        valid && seen.insert(p.clone())
+    });
     out
 }
 
@@ -1183,6 +1716,48 @@ mod tests {
     }
 
     #[test]
+    fn parse_plist_xml_retains_both_volumes_and_boot_root_hfs_paths() {
+        let jdx_hex = "cc".repeat(32);
+        let hu_hex = "dd".repeat(16);
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>ContentDir</key>
+    <string>Macintosh HD:Users:Shared:Mallet Flux:</string>
+    <key>JDX</key>
+    <string>{jdx_hex}</string>
+    <key>HU</key>
+    <string>{hu_hex}</string>
+</dict>
+</plist>"#
+        );
+        let entries = parse_plist_xml(&xml, Some("com.native-instruments.Mallet Flux"));
+        assert_eq!(entries.len(), 2);
+        let dirs: Vec<&Path> = entries
+            .iter()
+            .filter_map(|e| e.identity.content_dir.as_deref())
+            .collect();
+        assert_eq!(
+            dirs,
+            vec![
+                Path::new("/Volumes/Macintosh HD/Users/Shared/Mallet Flux"),
+                Path::new("/Users/Shared/Mallet Flux"),
+            ]
+        );
+
+        // Resolving a boot-volume `/Users/Shared/...` path directly by ContentDir works without `.nicnt`.
+        let mut store = KeyStore::new();
+        store.extend(entries);
+        let boot_patch = Path::new("/Users/Shared/Mallet Flux/Instruments/Mallet Flux Single.nki");
+        let resolved = store
+            .resolve_for_path(boot_patch)
+            .expect("boot-volume /Users/Shared ContentDir must resolve");
+        assert_eq!(resolved.jdx, [0xCC; 32]);
+        assert_eq!(resolved.hu, [0xDD; 16]);
+    }
+
+    #[test]
     fn resolves_keys_from_wine_system_reg_when_nicnt_omits_them() {
         let root = temp_dir("wine-reg");
         let lib_dir = root.join("Libraries/Nordic Piano");
@@ -1239,16 +1814,136 @@ mod tests {
     }
 
     #[test]
-    fn parses_windows_reg_query_output_and_embedded_nicnt_takes_priority() {
+    fn native_access_2_installed_products_json_scans_nicnt_and_links_wine_and_host_stores() {
+        let root = temp_dir("na2-installed-products");
+        let lib_host = root.join("Libraries/Mallet Flux");
+        let patch_host = lib_host.join("Instruments/Mallet Flux Single.nki");
+        let detached_patch = root.join("Detached/UserSave.nki");
+        let ip_dir = root.join("installed_products");
+        let sc_dir = root.join("Service Center");
+        std::fs::create_dir_all(patch_host.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(detached_patch.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&ip_dir).unwrap();
+        std::fs::create_dir_all(&sc_dir).unwrap();
+        std::fs::write(&patch_host, b"").unwrap();
+        std::fs::write(&detached_patch, b"").unwrap();
+
+        // Case A: NA2 `installed_products/Mallet Flux.json` supplies ContentDir (whose `.nicnt`
+        // holds `<SNPID>mf9</SNPID>` without keys), while Service Center XML holds `<SNPID>MF9</SNPID>`
+        // + `<JDX>`/`<HU>` without ContentDir. Removing `.nicnt` later still resolves by linked ContentDir!
+        std::fs::write(
+            lib_host.join("Mallet Flux.nicnt"),
+            b"<ProductHints><Product><SNPID>mf9</SNPID><Name>Mallet Flux</Name></Product></ProductHints>",
+        )
+        .unwrap();
+        std::fs::write(
+            ip_dir.join("Mallet Flux.json"),
+            format!(
+                "{{\n  \"ContentDir\": \"{}\",\n  \"Version\": 2\n}}\n",
+                lib_host.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        // Unrelated JSON in the same folder must be ignored cleanly.
+        std::fs::write(ip_dir.join("unrelated.json"), r#"{"foo": "bar"}"#).unwrap();
+
+        let jdx_a = "42".repeat(32);
+        let hu_a = "24".repeat(16);
+        std::fs::write(
+            sc_dir.join("NativeAccess.xml"),
+            format!(
+                "<ProductHints><Product><SNPID>MF9</SNPID><JDX>{jdx_a}</JDX><HU>{hu_a}</HU></Product></ProductHints>"
+            ),
+        )
+        .unwrap();
+
+        let store = KeyStore::from_config(&DiscoveryConfig {
+            service_center_dirs: vec![sc_dir],
+            installed_products_dirs: vec![ip_dir],
+            query_os: false,
+            ..DiscoveryConfig::default()
+        });
+        assert_eq!(store.resolve_for_path(&patch_host).unwrap().jdx, [0x42; 32]);
+        std::fs::remove_file(lib_host.join("Mallet Flux.nicnt")).unwrap();
+        assert_eq!(
+            store
+                .resolve_for_path(&patch_host)
+                .expect("linked NA2 ContentDir resolves even without .nicnt")
+                .hu,
+            [0x24; 16]
+        );
+
+        // Case B: Wine prefix `drive_c/users/Public/Documents/Native Instruments/installed_products/*.json`
+        // points via `Z:\...` to a library whose `.nicnt` carries embedded keys, making those keys
+        // discoverable by SNPID for a detached user preset outside ContentDir.
+        let prefix = root.join("wine");
+        let wine_ip =
+            prefix.join("drive_c/users/Public/Documents/Native Instruments/installed_products");
+        let lib_wine = root.join("WineLibs/Electric Keys");
+        std::fs::create_dir_all(&wine_ip).unwrap();
+        std::fs::create_dir_all(&lib_wine).unwrap();
+        let jdx_b = "9a".repeat(32);
+        let hu_b = "bc".repeat(16);
+        std::fs::write(
+            lib_wine.join("Electric Keys.nicnt"),
+            format!(
+                "<ProductHints><SNPID>ek8</SNPID><Name>Electric Keys</Name><JDX>{jdx_b}</JDX><HU>{hu_b}</HU></ProductHints>"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            detached_patch.parent().unwrap().join("DetachedRef.nicnt"),
+            b"<ProductHints><SNPID>EK8</SNPID></ProductHints>",
+        )
+        .unwrap();
+        let z_path = format!("Z:{}", lib_wine.to_string_lossy().replace('/', "\\\\"));
+        std::fs::write(
+            wine_ip.join("Electric Keys.json"),
+            format!("{{\"ContentDir\": \"{z_path}\"}}"),
+        )
+        .unwrap();
+
+        let wine_store = KeyStore::from_config(&DiscoveryConfig::from_roots(&[prefix], false));
+        let creds_b = wine_store.resolve_for_path(&detached_patch).expect(
+            "Wine NA2 installed_products should index ContentDir .nicnt keys into KeyStore",
+        );
+        assert_eq!(creds_b.jdx, [0x9A; 32]);
+        assert_eq!(creds_b.hu, [0xBC; 16]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_windows_reg_query_output_including_reg_expand_sz_and_embedded_priority() {
         let jdx_os = "22".repeat(32);
         let hu_os = "33".repeat(16);
         let query = format!(
-            "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Native Instruments\\Concert Harp\r\n    ContentDir    REG_SZ    D:\\Libraries\\Concert Harp\\\r\n    JDX    REG_SZ    {jdx_os}\r\n    HU    REG_SZ    {hu_os}\r\n    SNPID    REG_SZ    b12\r\n"
+            "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Native Instruments\\Concert Harp\r\n    ContentDir    REG_EXPAND_SZ    %PUBLIC%\\Documents\\Concert Harp\\\r\n    JDX    REG_SZ    {jdx_os}\r\n    HU    REG_SZ    {hu_os}\r\n    SNPID    REG_SZ    b12\r\n\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Native Instruments\\Studio Organ\r\n    ContentDir    REG_EXPAND_SZ    %PROGRAMFILES%\\Native Instruments\\Studio Organ\r\n    SNPID    REG_EXPAND_SZ    %USERPROFILE%\r\n"
         );
         let entries = parse_windows_reg_query(&query);
-        assert_eq!(entries.len(), 1);
+        assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].identity.reg_key.as_deref(), Some("Concert Harp"));
         assert_eq!(entries[0].identity.snpid.as_deref(), Some("b12"));
+        let expected_pub = lookup_windows_env_var("PUBLIC").unwrap();
+        assert_eq!(
+            entries[0].identity.content_dir.as_deref(),
+            Some(Path::new(&format!(
+                "{expected_pub}\\Documents\\Concert Harp\\"
+            )))
+        );
+        let expected_pf = lookup_windows_env_var("PROGRAMFILES").unwrap();
+        assert_eq!(
+            entries[1].identity.content_dir.as_deref(),
+            Some(Path::new(&format!(
+                "{expected_pf}\\Native Instruments\\Studio Organ"
+            )))
+        );
+        assert!(!entries[1]
+            .identity
+            .snpid
+            .as_deref()
+            .unwrap()
+            .contains("%USERPROFILE%"));
         assert_eq!(
             entries[0].credentials.as_ref().unwrap(),
             &AccessCredentials {
@@ -1277,5 +1972,43 @@ mod tests {
         assert_eq!(resolved.jdx, [0x77; 32]);
         assert_eq!(resolved.hu, [0x88; 16]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn json_parser_preserves_escapes_after_lone_high_surrogates_and_ignores_nested_objects() {
+        let jdx_top = "ab".repeat(32);
+        let hu_top = "cd".repeat(16);
+        let jdx_nested = "11".repeat(32);
+        let hu_nested = "22".repeat(16);
+        let json = format!(
+            "{{\n  \"Note\": \"lone-quote:\\uD800\\\"key, lone-slash:\\uD800\\\\\",\n  \"BmpAfterLone\": \"\\uD800\\u0041, pair:\\uD83D\\uDE00\",\n  \"Dependency\": {{\n    \"SNPID\": \"999\",\n    \"Name\": \"Nested Wrong\",\n    \"ContentDir\": \"/wrong/nested/path\",\n    \"JDX\": \"{jdx_nested}\",\n    \"HU\": \"{hu_nested}\"\n  }},\n  \"List\": [{{\"ContentDir\": \"/wrong/array/path\"}}],\n  \"Name\": \"Top {{Brace}} Lib\",\n  \"SNPID\": \"a7f\",\n  \"ContentDir\": \"/right/top/path\",\n  \"JDX\": \"{jdx_top}\",\n  \"HU\": \"{hu_top}\"\n}}"
+        );
+        let pairs = json_string_pairs(&json);
+        assert_eq!(
+            pairs
+                .iter()
+                .find(|(k, _)| k == "Note")
+                .map(|(_, v)| v.as_str()),
+            Some("lone-quote:\u{FFFD}\"key, lone-slash:\u{FFFD}\\")
+        );
+        assert_eq!(
+            pairs
+                .iter()
+                .find(|(k, _)| k == "BmpAfterLone")
+                .map(|(_, v)| v.as_str()),
+            Some("\u{FFFD}A, pair:\u{1F600}")
+        );
+        assert!(!pairs.iter().any(|(_, v)| v.contains("wrong")));
+
+        let parsed = parse_installed_product_json(&json, Some("Fallback"));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].identity.snpid.as_deref(), Some("a7f"));
+        assert_eq!(parsed[0].identity.name.as_deref(), Some("Top {Brace} Lib"));
+        assert_eq!(
+            parsed[0].identity.content_dir.as_deref(),
+            Some(Path::new("/right/top/path"))
+        );
+        assert_eq!(parsed[0].credentials.as_ref().unwrap().jdx, [0xAB; 32]);
+        assert_eq!(parsed[0].credentials.as_ref().unwrap().hu, [0xCD; 16]);
     }
 }

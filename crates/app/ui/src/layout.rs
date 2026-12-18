@@ -42,16 +42,18 @@ pub fn resolve(tree: &mut Interface, changed: impl IntoIterator<Item = usize>) {
         let Some(w) = tree.widgets.get_mut(n) else {
             continue;
         };
-        // A label's text keeps its authored bounds even when its picture is smaller.
-        let label_bounds =
-            if matches!(w.kind, Kind::Label) && (!w.auto_size || w.default_axes != [false; 2]) {
-                [
-                    !w.default_axes[0] && w.rect.width > 0.,
-                    !w.default_axes[1] && w.rect.height > 0.,
-                ]
-            } else {
-                [false; 2]
-            };
+        // A label's text keeps its authored bounds even when its picture is smaller;
+        // an empty picture-holder label without explicit pixel bounds sizes to its picture.
+        let has_visible_label_text =
+            !w.hide.title && !w.label_in_image() && !w.text.trim().is_empty();
+        let explicit_axes = if matches!(w.kind, Kind::Label) {
+            [
+                !w.default_axes[0] && w.rect.width > 0.,
+                !w.default_axes[1] && w.rect.height > 0.,
+            ]
+        } else {
+            [false; 2]
+        };
         if let Placement::Grid { column, row } = w.placement {
             let (ox, oy) = if w.parent.is_none() {
                 (GRID.2, GRID.3)
@@ -92,11 +94,19 @@ pub fn resolve(tree: &mut Interface, changed: impl IntoIterator<Item = usize>) {
         // An XY pad keeps its own size over a smaller picture: its cursors
         // travel the whole pad (Kontakt 8 oracle, probe/xy2.ksp).
         if let Some((size, stretch)) = meta.filter(|_| !matches!(w.kind, Kind::Xy { .. })) {
-            if !stretch[0] && !label_bounds[0] {
-                w.rect.width = size.width;
+            if !stretch[0] && !explicit_axes[0] {
+                w.rect.width = if matches!(w.kind, Kind::Label) && has_visible_label_text {
+                    w.rect.width.max(size.width)
+                } else {
+                    size.width
+                };
             }
-            if !stretch[1] && !label_bounds[1] {
-                w.rect.height = size.height;
+            if !stretch[1] && !explicit_axes[1] {
+                w.rect.height = if matches!(w.kind, Kind::Label) && has_visible_label_text {
+                    w.rect.height.max(size.height)
+                } else {
+                    size.height
+                };
             }
         }
     }
@@ -191,5 +201,39 @@ mod tests {
         resolve(&mut tree, 0..2);
         assert_eq!(tree.widgets[0].rect, Rect::new(0, 0, 552, 42));
         assert_eq!(tree.widgets[1].rect, Rect::new(0, 0, 300, 200));
+    }
+
+    #[test]
+    fn text_bearing_label_with_small_unstretched_icon_preserves_authored_text_width() {
+        let mut tree = Interface {
+            pages: vec![Page::default()],
+            assets: vec![kontra_ui_model::Asset {
+                path: "Resources/pictures/dot_badge.png".into(),
+                kind: AssetKind::Image(kontra_ui_model::ImageMeta {
+                    size: Some(kontra_ui_model::Size {
+                        width: 16.,
+                        height: 16.,
+                    }),
+                    stretch: [false, false],
+                    ..Default::default()
+                }),
+            }],
+            ..Interface::default()
+        };
+        let mut titled = Widget::new("$title", PageRef(0), Rect::new(0, 0, 276, 21), Kind::Label);
+        titled.text = "NOIRE PARTICLES".into();
+        titled.auto_size = true;
+        titled.default_axes = [true, true];
+        titled.images.push(kontra_ui_model::ImageUse::new(
+            kontra_ui_model::AssetRef(0),
+            Role::Background,
+        ));
+        tree.widgets.push(titled);
+        resolve(&mut tree, 0..1);
+        assert_eq!(
+            tree.widgets[0].rect,
+            Rect::new(0, 0, 276, 21),
+            "visible label text must keep its authored width rather than shrinking to a 16px icon"
+        );
     }
 }

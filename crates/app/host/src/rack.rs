@@ -486,6 +486,7 @@ pub struct Rack {
     edit_open: bool,
     native: Vec<native::Native>,
     snapshot_bases: Vec<Option<Arc<kontra_format_kontakt::SnapshotBase>>>,
+    base_plans: Vec<Option<(Option<PathBuf>, Arc<Plan>)>>,
     lua_runtime: Vec<requests::PartLuaRuntime>,
     known: (u64, Arc<Vec<PathBuf>>),
     multi: Option<PathBuf>,
@@ -550,6 +551,484 @@ fn is_ample_source(path: &Path) -> bool {
         .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
         .unwrap_or(0);
     kontra_format_ample::Ample.sniff(path, head.get(..n).unwrap_or(&[])) != Confidence::None
+}
+
+const MAX_PENDING_COMMANDS: usize = 1024;
+
+fn same_slot_edit_target(
+    a: &kontra_protocol::mixer::SlotEdit,
+    b: &kontra_protocol::mixer::SlotEdit,
+) -> bool {
+    use kontra_protocol::mixer::SlotEdit as S;
+    match (a, b) {
+        (S::Bypass(_), S::Bypass(_)) => true,
+        (S::Send { send: x, .. }, S::Send { send: y, .. }) => x == y,
+        (S::Param { param: x, .. }, S::Param { param: y, .. }) => x == y,
+        _ => false,
+    }
+}
+
+fn same_live_edit_target(
+    a: &kontra_engine::edit::LiveEdit,
+    b: &kontra_engine::edit::LiveEdit,
+) -> bool {
+    use kontra_engine::edit::LiveEdit as L;
+    match (a, b) {
+        (L::InstrumentMix { .. }, L::InstrumentMix { .. }) => true,
+        (L::BusMix { bus: x, .. }, L::BusMix { bus: y, .. })
+        | (L::BusMute { bus: x, .. }, L::BusMute { bus: y, .. }) => x == y,
+        (
+            L::BusSend {
+                bus: b1, send: s1, ..
+            },
+            L::BusSend {
+                bus: b2, send: s2, ..
+            },
+        ) => (b1, s1) == (b2, s2),
+        (L::GroupMute { group: x, .. }, L::GroupMute { group: y, .. })
+        | (L::GroupPurged { group: x, .. }, L::GroupPurged { group: y, .. })
+        | (L::GroupMix { group: x, .. }, L::GroupMix { group: y, .. })
+        | (L::GroupSource { group: x, .. }, L::GroupSource { group: y, .. })
+        | (L::GroupEnvelope { group: x, .. }, L::GroupEnvelope { group: y, .. }) => x == y,
+        (
+            L::GroupLfo {
+                group: g1, lfo: l1, ..
+            },
+            L::GroupLfo {
+                group: g2, lfo: l2, ..
+            },
+        ) => (g1, l1) == (g2, l2),
+        (
+            L::EffectBypass {
+                at: a1, slot: s1, ..
+            },
+            L::EffectBypass {
+                at: a2, slot: s2, ..
+            },
+        ) => (a1, s1) == (a2, s2),
+        (
+            L::EffectParam {
+                at: a1,
+                slot: s1,
+                param: p1,
+                ..
+            },
+            L::EffectParam {
+                at: a2,
+                slot: s2,
+                param: p2,
+                ..
+            },
+        ) => (a1, s1, p1) == (a2, s2, p2),
+        (
+            L::ModRouteDepth {
+                group: g1,
+                route: r1,
+                ..
+            },
+            L::ModRouteDepth {
+                group: g2,
+                route: r2,
+                ..
+            },
+        )
+        | (
+            L::ModRouteBypass {
+                group: g1,
+                route: r1,
+                ..
+            },
+            L::ModRouteBypass {
+                group: g2,
+                route: r2,
+                ..
+            },
+        ) => (g1, r1) == (g2, r2),
+        (L::ScriptBypass { slot: x, .. }, L::ScriptBypass { slot: y, .. }) => x == y,
+        _ => false,
+    }
+}
+
+fn widget_kind_is_continuous(kind: &kontra_ui_model::Kind) -> bool {
+    use kontra_ui_model::Kind;
+    matches!(
+        kind,
+        Kind::Knob { .. }
+            | Kind::Slider { .. }
+            | Kind::ValueEdit { .. }
+            | Kind::Table { .. }
+            | Kind::Xy { .. }
+    )
+}
+
+fn same_pending_target(a: &Command, b: &Command) -> bool {
+    match (a, b) {
+        (
+            Command::Control {
+                part: p1,
+                generation: g1,
+                slot: s1,
+                id: i1,
+                cell: c1,
+                keys: k1,
+                continuous: cont1,
+                ..
+            },
+            Command::Control {
+                part: p2,
+                generation: g2,
+                slot: s2,
+                id: i2,
+                cell: c2,
+                keys: k2,
+                continuous: cont2,
+                ..
+            },
+        ) => *cont1 && *cont2 && (p1, g1, s1, i1, c1, k1) == (p2, g2, s2, i2, c2, k2),
+        (
+            Command::ControlText {
+                part: p1,
+                generation: g1,
+                slot: s1,
+                id: i1,
+                cell: c1,
+                ..
+            },
+            Command::ControlText {
+                part: p2,
+                generation: g2,
+                slot: s2,
+                id: i2,
+                cell: c2,
+                ..
+            },
+        ) => (p1, g1, s1, i1, c1) == (p2, g2, s2, i2, c2),
+        (
+            Command::Widget {
+                part: p1,
+                generation: g1,
+                slot: s1,
+                n: n1,
+                cell: c1,
+                continuous: cont1,
+                ..
+            },
+            Command::Widget {
+                part: p2,
+                generation: g2,
+                slot: s2,
+                n: n2,
+                cell: c2,
+                continuous: cont2,
+                ..
+            },
+        ) => *cont1 && *cont2 && (p1, g1, s1, n1, c1) == (p2, g2, s2, n2, c2),
+        (
+            Command::SetParam {
+                part: p1,
+                generation: g1,
+                scope: s1,
+                addr: a1,
+                ..
+            },
+            Command::SetParam {
+                part: p2,
+                generation: g2,
+                scope: s2,
+                addr: a2,
+                ..
+            },
+        ) => (p1, g1, s1, a1) == (p2, g2, s2, a2),
+        (
+            Command::SetMacro {
+                part: p1,
+                generation: g1,
+                macro_id: m1,
+                ..
+            },
+            Command::SetMacro {
+                part: p2,
+                generation: g2,
+                macro_id: m2,
+                ..
+            },
+        ) => (p1, g1, m1) == (p2, g2, m2),
+        (
+            Command::SlotEdit {
+                part: p1,
+                generation: g1,
+                at: at1,
+                slot: s1,
+                edit: e1,
+                ..
+            },
+            Command::SlotEdit {
+                part: p2,
+                generation: g2,
+                at: at2,
+                slot: s2,
+                edit: e2,
+                ..
+            },
+        ) => (p1, g1, at1, s1) == (p2, g2, at2, s2) && same_slot_edit_target(e1, e2),
+        (
+            Command::BusMute {
+                part: p1,
+                generation: g1,
+                bus: b1,
+                ..
+            },
+            Command::BusMute {
+                part: p2,
+                generation: g2,
+                bus: b2,
+                ..
+            },
+        ) => (p1, g1, b1) == (p2, g2, b2),
+        (
+            Command::NoteLength {
+                part: p1,
+                generation: g1,
+                ..
+            },
+            Command::NoteLength {
+                part: p2,
+                generation: g2,
+                ..
+            },
+        )
+        | (
+            Command::Mix {
+                part: p1,
+                generation: g1,
+                ..
+            },
+            Command::Mix {
+                part: p2,
+                generation: g2,
+                ..
+            },
+        ) => (p1, g1) == (p2, g2),
+        (Command::Macro { n: x, .. }, Command::Macro { n: y, .. }) => x == y,
+        (Command::Master(_), Command::Master(_))
+        | (Command::Tempo(_), Command::Tempo(_))
+        | (Command::ActiveOutputs(_), Command::ActiveOutputs(_)) => true,
+        (Command::ConsoleMix { channel: x, .. }, Command::ConsoleMix { channel: y, .. }) => x == y,
+        (
+            Command::ConsoleFxBypass {
+                target: t1,
+                slot: s1,
+                ..
+            },
+            Command::ConsoleFxBypass {
+                target: t2,
+                slot: s2,
+                ..
+            },
+        ) => (t1, s1) == (t2, s2),
+        (
+            Command::ConsoleFxParam {
+                target: t1,
+                slot: s1,
+                param: p1,
+                ..
+            },
+            Command::ConsoleFxParam {
+                target: t2,
+                slot: s2,
+                param: p2,
+                ..
+            },
+        ) => (t1, s1, p1) == (t2, s2, p2),
+        (
+            Command::LiveEdit {
+                part: p1,
+                generation: g1,
+                edit: e1,
+            },
+            Command::LiveEdit {
+                part: p2,
+                generation: g2,
+                edit: e2,
+            },
+        ) => (p1, g1) == (p2, g2) && same_live_edit_target(e1, e2),
+        _ => false,
+    }
+}
+
+fn command_ui_seq_mut(cmd: &mut Command) -> Option<&mut u64> {
+    match cmd {
+        Command::Control { ui_seq, .. }
+        | Command::ControlText { ui_seq, .. }
+        | Command::Widget { ui_seq, .. }
+        | Command::SetParam { ui_seq, .. }
+        | Command::SetMacro { ui_seq, .. }
+        | Command::SlotEdit { ui_seq, .. }
+        | Command::BusMute { ui_seq, .. } => Some(ui_seq),
+        _ => None,
+    }
+}
+
+fn command_ui_seq(cmd: &Command) -> u64 {
+    match *cmd {
+        Command::Control { ui_seq, .. }
+        | Command::ControlText { ui_seq, .. }
+        | Command::Widget { ui_seq, .. }
+        | Command::SetParam { ui_seq, .. }
+        | Command::SetMacro { ui_seq, .. }
+        | Command::SlotEdit { ui_seq, .. }
+        | Command::BusMute { ui_seq, .. } => ui_seq,
+        _ => 0,
+    }
+}
+
+fn is_note_off_event(event: &Event) -> bool {
+    match *event {
+        Event::NoteOff(_) | Event::NoteOffVelocity(_, _) | Event::Choke(_) => true,
+        Event::Ump([word, _]) => {
+            let mt = (word >> 28) as u8;
+            let status = ((word >> 16) as u8) & 0xF0;
+            match mt {
+                0x2 => status == 0x80 || (status == 0x90 && (word & 0x7F) == 0),
+                0x4 => status == 0x80,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn is_evictable_pending(cmd: &Command) -> bool {
+    match cmd {
+        Command::Play(ev) => !is_note_off_event(ev),
+        Command::Control { .. }
+        | Command::ControlText { .. }
+        | Command::Widget { .. }
+        | Command::SetParam { .. }
+        | Command::SetMacro { .. }
+        | Command::SlotEdit { .. }
+        | Command::BusMute { .. }
+        | Command::NoteLength { .. }
+        | Command::Mix { .. }
+        | Command::LiveEdit { .. }
+        | Command::ConsoleMix { .. }
+        | Command::ConsoleFxBypass { .. }
+        | Command::ConsoleFxParam { .. }
+        | Command::Master(_)
+        | Command::Tempo(_)
+        | Command::ActiveOutputs(_) => true,
+        _ => false,
+    }
+}
+
+fn script_cmd_part(cmd: &Command) -> Option<usize> {
+    match *cmd {
+        Command::Control { part, .. }
+        | Command::ControlText { part, .. }
+        | Command::ControlDrop { part, .. }
+        | Command::DropItem { part, .. }
+        | Command::Widget { part, .. } => Some(part),
+        _ => None,
+    }
+}
+
+fn is_discrete_script_barrier(cmd: &Command, part: usize) -> bool {
+    match *cmd {
+        Command::Control {
+            part: p,
+            continuous: false,
+            ..
+        }
+        | Command::Widget {
+            part: p,
+            continuous: false,
+            ..
+        }
+        | Command::ControlText { part: p, .. }
+        | Command::ControlDrop { part: p, .. }
+        | Command::DropItem { part: p, .. } => p == part,
+        _ => false,
+    }
+}
+
+fn pending_coalesce_barrier(queued: &Command, incoming: &Command) -> bool {
+    if matches!(
+        queued,
+        Command::Install { .. }
+            | Command::Zones { .. }
+            | Command::Unpurged { .. }
+            | Command::Effect { .. }
+            | Command::Remove { .. }
+            | Command::Multi(_)
+            | Command::Panic
+            | Command::Capture(_)
+            | Command::Recall(_)
+            | Command::File { .. }
+            | Command::Sound { .. }
+            | Command::SwapGroup(_)
+            | Command::SwapScript(_)
+            | Command::ConsoleFxSwap { .. }
+            | Command::OutputGains(_)
+            | Command::MidiPorts(_)
+            | Command::ClearCcRoutes
+    ) {
+        return true;
+    }
+    if let Some(in_part) = script_cmd_part(incoming)
+        && is_discrete_script_barrier(queued, in_part)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_coalesceable_pending(cmd: &Command) -> bool {
+    match *cmd {
+        Command::Control { continuous, .. } | Command::Widget { continuous, .. } => continuous,
+        Command::ControlText { .. }
+        | Command::SetParam { .. }
+        | Command::SetMacro { .. }
+        | Command::SlotEdit { .. }
+        | Command::BusMute { .. }
+        | Command::NoteLength { .. }
+        | Command::Mix { .. }
+        | Command::Macro { .. }
+        | Command::Master(_)
+        | Command::Tempo(_)
+        | Command::ActiveOutputs(_)
+        | Command::ConsoleMix { .. }
+        | Command::ConsoleFxBypass { .. }
+        | Command::ConsoleFxParam { .. }
+        | Command::LiveEdit { .. } => true,
+        _ => false,
+    }
+}
+
+fn push_pending_coalesced(queue: &mut VecDeque<Command>, mut cmd: Command) {
+    if is_coalesceable_pending(&cmd) {
+        for queued in queue.iter_mut().rev() {
+            if same_pending_target(queued, &cmd) {
+                let prev_seq = command_ui_seq(queued);
+                if prev_seq > 0
+                    && let Some(seq) = command_ui_seq_mut(&mut cmd)
+                {
+                    *seq = (*seq).max(prev_seq);
+                }
+                *queued = cmd;
+                return;
+            }
+            if pending_coalesce_barrier(queued, &cmd) {
+                break;
+            }
+        }
+    }
+    while queue.len() >= MAX_PENDING_COMMANDS {
+        let Some(idx) = queue.iter().position(is_evictable_pending) else {
+            break;
+        };
+        let _ = queue.remove(idx);
+    }
+    queue.push_back(cmd);
 }
 
 fn check_part(part: usize) -> Result<(), crate::Error> {
@@ -620,6 +1099,7 @@ impl Rack {
             generation: 0,
             native: Vec::new(),
             snapshot_bases: (0..MAX_PARTS).map(|_| None).collect(),
+            base_plans: (0..MAX_PARTS).map(|_| None).collect(),
             lua_runtime: (0..MAX_PARTS)
                 .map(|_| requests::PartLuaRuntime::default())
                 .collect(),
@@ -694,6 +1174,34 @@ impl Rack {
     #[must_use]
     pub fn parts(&self) -> &[Option<Part>] {
         &self.parts
+    }
+
+    /// Number of commands currently buffered in `pending` waiting for the audio ring.
+    #[must_use]
+    pub fn pending_commands(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(crate) fn send_coalesced(&mut self, command: Command) {
+        if self.pending.is_empty() {
+            if let Err(c) = self.channels.commands.send(command) {
+                self.pending.push_back(c);
+            }
+        } else {
+            push_pending_coalesced(&mut self.pending, command);
+        }
+    }
+
+    pub(crate) fn coalesce_pending(&mut self) {
+        if self.pending.len() <= 1 {
+            return;
+        }
+        let old = std::mem::take(&mut self.pending);
+        let mut compacted = VecDeque::with_capacity(old.len().min(MAX_PENDING_COMMANDS));
+        for cmd in old {
+            push_pending_coalesced(&mut compacted, cmd);
+        }
+        self.pending = compacted;
     }
 
     #[must_use]
@@ -1278,7 +1786,7 @@ impl Rack {
     }
 
     /// Requests an RT-safe MIDI drag-out export of `part`'s MIDI object export
-    /// area `area_idx` (`$CONTROL_PAR_MIDI_EXPORT_AREA_IDX`, `0..=511`).
+    /// area `area_idx` (`$CONTROL_PAR_MIDI_EXPORT_AREA_IDX`, `0..=512`).
     /// Once the audio thread populates the pre-allocated SMF buffer and
     /// [`Rack::tick`] writes the temp `.mid` file, retrieve its path with
     /// [`Self::take_exported_midi`].
@@ -1287,7 +1795,7 @@ impl Rack {
             return false;
         };
         let generation = p.script.generation;
-        let area = area_idx.clamp(0, 511);
+        let area = area_idx.clamp(0, 512);
         let request = kontra_engine::files::FileRequest {
             slot: 0,
             id: 0,
@@ -1691,6 +2199,7 @@ impl Rack {
                 });
             }
         }
+        let clean_base = Arc::new(loaded.plan.clone());
         let crate::state::LiveSlots {
             types: slot_types,
             responses: slot_responses,
@@ -1759,6 +2268,7 @@ impl Rack {
                 ..ScriptState::default()
             },
         };
+        let base_source = part_info.source.clone();
         self.install_with_lua(
             part,
             Box::new(engine),
@@ -1766,6 +2276,9 @@ impl Rack {
             lua_runtimes,
             lua_slot_samples,
         );
+        if let Some(slot) = self.base_plans.get_mut(part) {
+            *slot = Some((base_source, clean_base));
+        }
         Ok(())
     }
 
@@ -1804,6 +2317,14 @@ impl Rack {
                 .is_some_and(|b| info.source.as_deref() != Some(b.path()))
         {
             *cached = None;
+        }
+        if let Some(base_slot) = self.base_plans.get_mut(part) {
+            let keep = base_slot
+                .as_ref()
+                .is_some_and(|(src, _)| *src == info.source && src.is_some());
+            if !keep {
+                *base_slot = Some((info.source.clone(), Arc::clone(engine.plan())));
+            }
         }
         if let Some(rt) = self.lua_runtime.get_mut(part) {
             if lua_runtimes.is_empty() {
@@ -1890,7 +2411,7 @@ impl Rack {
         });
         // A fresh engine plays every bus: the mixer's mutes and solos again.
         for (bus, muted) in muted {
-            self.send(Command::BusMute {
+            self.send_coalesced(Command::BusMute {
                 part,
                 generation,
                 ui_seq: 0,
@@ -1908,6 +2429,9 @@ impl Rack {
             let generation = slot.as_ref().map(|p| p.script.generation);
             *slot = None;
             if let Some(base) = self.snapshot_bases.get_mut(part) {
+                *base = None;
+            }
+            if let Some(base) = self.base_plans.get_mut(part) {
                 *base = None;
             }
             if let Some(slot_bank) = self.banks.get_mut(part) {
@@ -1943,6 +2467,7 @@ impl Rack {
             p.mix = mix;
             self.console.ensure_visible(mix.output);
             self.resend_mix();
+            self.coalesce_pending();
         }
     }
 
@@ -1950,6 +2475,7 @@ impl Rack {
         if let Some(p) = self.part_mut(part) {
             (p.solo, p.mute) = (solo, mute);
             self.resend_mix();
+            self.coalesce_pending();
         }
     }
 
@@ -1958,7 +2484,7 @@ impl Rack {
         if let Some(p) = self.part_mut(part) {
             p.note_length = on;
             let generation = p.script.generation;
-            self.send(Command::NoteLength {
+            self.send_coalesced(Command::NoteLength {
                 part,
                 generation,
                 on,
@@ -2014,12 +2540,12 @@ impl Rack {
         }
         p.named.touch();
         p.script.mark_dirty();
-        let widget_name = view
+        let (widget_name, continuous) = view
             .tree()
             .widgets
             .get(widget)
-            .map(|w| w.name.clone())
-            .unwrap_or_default();
+            .map(|w| (w.name.clone(), widget_kind_is_continuous(&w.kind)))
+            .unwrap_or((String::new(), false));
         if view.apply_direct_tab_switch(widget) {
             view.applied_seq = view.applied_seq.max(ui_seq);
         } else if let Some((cc, cc_val)) = view.apply_cc_value(widget, value) {
@@ -2041,7 +2567,7 @@ impl Rack {
             p.modified = true;
             p.editor_state
                 .record_direct_control(widget_name, widget, value);
-            self.send(Command::SetMacro {
+            self.send_coalesced(Command::SetMacro {
                 part,
                 generation,
                 ui_seq,
@@ -2053,7 +2579,7 @@ impl Rack {
                 .iter()
                 .any(|&(slot, id, _, _)| saves(&p.script.vars, slot, id));
             for (slot, id, cell, value) in set {
-                self.send(Command::Control {
+                self.send_coalesced(Command::Control {
                     part,
                     generation,
                     ui_seq,
@@ -2062,11 +2588,12 @@ impl Rack {
                     cell,
                     value,
                     keys,
+                    continuous: false,
                 });
             }
         } else if let Some((slot, n)) = view.widget(widget) {
             p.modified = true;
-            self.send(Command::Widget {
+            self.send_coalesced(Command::Widget {
                 part,
                 generation,
                 ui_seq,
@@ -2074,10 +2601,11 @@ impl Rack {
                 n,
                 value,
                 cell,
+                continuous,
             });
         } else if let Some((slot, id, value)) = view.control(widget, value) {
             p.modified |= saves(&p.script.vars, slot, id);
-            self.send(Command::Control {
+            self.send_coalesced(Command::Control {
                 part,
                 generation,
                 ui_seq,
@@ -2086,6 +2614,7 @@ impl Rack {
                 cell: cell.unwrap_or(0),
                 value,
                 keys,
+                continuous,
             });
         }
     }
@@ -2117,7 +2646,7 @@ impl Rack {
             .iter()
             .any(|&(slot, id, _, _)| saves(&p.script.vars, slot, id));
         for (slot, id, cell, value) in set {
-            self.send(Command::Control {
+            self.send_coalesced(Command::Control {
                 part,
                 generation,
                 ui_seq,
@@ -2126,6 +2655,7 @@ impl Rack {
                 cell,
                 value,
                 keys,
+                continuous: false,
             });
         }
     }
@@ -2160,8 +2690,9 @@ impl Rack {
         p.modified |= set
             .iter()
             .any(|&(slot, id, _, _)| saves(&p.script.vars, slot, id));
+        let continuous = phase == kontra_lua::nui::DragPhase::Update;
         for (slot, id, cell, value) in set {
-            self.send(Command::Control {
+            self.send_coalesced(Command::Control {
                 part,
                 generation,
                 ui_seq,
@@ -2170,6 +2701,7 @@ impl Rack {
                 cell,
                 value,
                 keys,
+                continuous,
             });
         }
     }
@@ -2195,7 +2727,8 @@ impl Rack {
                 .chain(buses)
                 .map(|[l, r]| [f64::from(l), f64::from(r)])
                 .collect();
-            let _ = view.set_meters(&levels, p.path.as_deref());
+            let near = p.source.as_deref().or(p.path.as_deref());
+            let _ = view.set_meters(&levels, near);
         }
     }
 
@@ -2216,7 +2749,7 @@ impl Rack {
         };
         if let Some((slot, n)) = view.widget(widget) {
             let id = i32::try_from(n).unwrap_or(i32::MAX);
-            self.send(Command::ControlText {
+            self.send_coalesced(Command::ControlText {
                 part,
                 generation,
                 ui_seq,
@@ -2242,7 +2775,7 @@ impl Rack {
         if cell.is_none() && !picker {
             return;
         }
-        self.send(Command::ControlText {
+        self.send_coalesced(Command::ControlText {
             part,
             generation,
             ui_seq,
@@ -2324,7 +2857,7 @@ impl Rack {
             p.editor_state.record_sound_edit(group, param, value);
         }
         for (group, (envelope, insert)) in edits {
-            self.send(Command::Sound {
+            self.send_coalesced(Command::Sound {
                 part,
                 generation,
                 group,
@@ -2354,7 +2887,7 @@ impl Rack {
         {
             p.modified = true;
         }
-        self.send(Command::SetParam {
+        self.send_coalesced(Command::SetParam {
             part,
             generation,
             ui_seq,
@@ -2381,7 +2914,7 @@ impl Rack {
                 p.mixer.set_mute(bus, muted)
             });
         for (bus, effective_mute) in updates {
-            self.send(Command::BusMute {
+            self.send_coalesced(Command::BusMute {
                 part,
                 generation,
                 ui_seq,
@@ -2408,7 +2941,7 @@ impl Rack {
                 p.mixer.set_solo(bus, solo)
             });
         for (bus, effective_mute) in updates {
-            self.send(Command::BusMute {
+            self.send_coalesced(Command::BusMute {
                 part,
                 generation,
                 ui_seq,
@@ -2452,7 +2985,7 @@ impl Rack {
             self.rebuild_group(part, g, None);
             return;
         }
-        self.send(Command::SlotEdit {
+        self.send_coalesced(Command::SlotEdit {
             part,
             generation,
             ui_seq,
@@ -2622,7 +3155,7 @@ impl Rack {
     }
 
     pub fn set_master(&mut self, gain: f32) {
-        self.send(Command::Master(gain));
+        self.send_coalesced(Command::Master(gain));
     }
 
     /// Monotonic revision of the rack console mixer (`Ch 1`..`Ch 16` + `Master`).
@@ -2646,7 +3179,7 @@ impl Rack {
     pub fn remove_console_channel(&mut self, channel: u8) {
         if let Some((updates, rack)) = self.console.remove_channel(channel) {
             for u in updates {
-                self.send(Command::ConsoleMix {
+                self.send_coalesced(Command::ConsoleMix {
                     channel: u.channel,
                     gain: u.gain,
                     pan: u.pan,
@@ -2664,7 +3197,7 @@ impl Rack {
     /// Sets volume (dB) on rack mixer channel `channel`.
     pub fn set_console_volume(&mut self, channel: u8, db: f32) {
         if let Some(u) = self.console.set_volume(channel, db) {
-            self.send(Command::ConsoleMix {
+            self.send_coalesced(Command::ConsoleMix {
                 channel: u.channel,
                 gain: u.gain,
                 pan: u.pan,
@@ -2677,7 +3210,7 @@ impl Rack {
     /// Sets stereo pan (`-1..=1`) on rack mixer channel `channel`.
     pub fn set_console_pan(&mut self, channel: u8, pan: f32) {
         if let Some(u) = self.console.set_pan(channel, pan) {
-            self.send(Command::ConsoleMix {
+            self.send_coalesced(Command::ConsoleMix {
                 channel: u.channel,
                 gain: u.gain,
                 pan: u.pan,
@@ -2690,7 +3223,7 @@ impl Rack {
     /// Sets mute on rack mixer channel `channel`.
     pub fn set_console_mute(&mut self, channel: u8, mute: bool) {
         for u in self.console.set_mute(channel, mute) {
-            self.send(Command::ConsoleMix {
+            self.send_coalesced(Command::ConsoleMix {
                 channel: u.channel,
                 gain: u.gain,
                 pan: u.pan,
@@ -2703,7 +3236,7 @@ impl Rack {
     /// Sets solo on rack mixer channel `channel` (resolving solo-in-place across channels).
     pub fn set_console_solo(&mut self, channel: u8, solo: bool) {
         for u in self.console.set_solo(channel, solo) {
-            self.send(Command::ConsoleMix {
+            self.send_coalesced(Command::ConsoleMix {
                 channel: u.channel,
                 gain: u.gain,
                 pan: u.pan,
@@ -2716,7 +3249,7 @@ impl Rack {
     /// Sets routing destination (`Direct` vs `Master`) on rack mixer channel `channel`.
     pub fn set_console_route(&mut self, channel: u8, route: kontra_protocol::mixer::ChannelRoute) {
         if let Some(u) = self.console.set_route(channel, route) {
-            self.send(Command::ConsoleMix {
+            self.send_coalesced(Command::ConsoleMix {
                 channel: u.channel,
                 gain: u.gain,
                 pan: u.pan,
@@ -2747,7 +3280,7 @@ impl Rack {
         bypassed: bool,
     ) {
         if self.console.set_fx_bypass(target, slot, bypassed) {
-            self.send(Command::ConsoleFxBypass {
+            self.send_coalesced(Command::ConsoleFxBypass {
                 target,
                 slot,
                 bypassed,
@@ -2764,7 +3297,7 @@ impl Rack {
         norm: f32,
     ) {
         if self.console.set_fx_param(target, slot, param, norm) {
-            self.send(Command::ConsoleFxParam {
+            self.send_coalesced(Command::ConsoleFxParam {
                 target,
                 slot,
                 param,
@@ -2775,7 +3308,7 @@ impl Rack {
 
     /// Sets the host-active output stereo pair bitmask (`bit i` = `st.(i+1)` active).
     pub fn set_active_outputs(&mut self, mask: u16) {
-        self.send(Command::ActiveOutputs(mask));
+        self.send_coalesced(Command::ActiveOutputs(mask));
     }
 
     pub(crate) fn save_console(
@@ -2795,7 +3328,7 @@ impl Rack {
         self.console.restore(channels, master);
         let rate = self.rate;
         for u in self.console.all_mix_updates() {
-            self.send(Command::ConsoleMix {
+            self.send_coalesced(Command::ConsoleMix {
                 channel: u.channel,
                 gain: u.gain,
                 pan: u.pan,
@@ -2814,7 +3347,7 @@ impl Rack {
     }
 
     pub fn set_tempo(&mut self, bpm: f32) {
-        self.send(Command::Tempo(bpm));
+        self.send_coalesced(Command::Tempo(bpm));
     }
 
     pub fn panic(&mut self) {
@@ -2822,7 +3355,7 @@ impl Rack {
     }
 
     pub fn play(&mut self, event: Event) {
-        self.send(Command::Play(event));
+        self.send_coalesced(Command::Play(event));
     }
 
     pub fn set_control(&mut self, part: usize, slot: u8, id: i32, value: i64) {
@@ -2831,7 +3364,7 @@ impl Rack {
         };
         let generation = p.script.generation;
         p.script.mark_dirty();
-        self.send(Command::Control {
+        self.send_coalesced(Command::Control {
             part,
             generation,
             ui_seq: 0,
@@ -2840,6 +3373,7 @@ impl Rack {
             cell: 0,
             value,
             keys: UiModifiers::default(),
+            continuous: false,
         });
     }
 
@@ -2902,7 +3436,8 @@ impl Rack {
             if p.script.generation == frame.generation {
                 let whole = frame.is_whole();
                 let ui_epoch = frame.ui_epoch;
-                let resync = view.refresh(&p.faces, p.path.as_deref(), frame);
+                let near = p.source.as_deref().or(p.path.as_deref());
+                let resync = view.refresh(&p.faces, near, frame);
                 if whole {
                     p.script.ui_epoch_seen = p.script.ui_epoch_seen.max(ui_epoch);
                 }
@@ -2956,6 +3491,7 @@ impl Rack {
             self.captures_sent += 1;
             self.send(Command::Capture(c));
         }
+        self.coalesce_pending();
         while let Some(c) = self.pending.pop_front() {
             if let Err(c) = self.channels.commands.send(c) {
                 self.pending.push_front(c);
@@ -2963,6 +3499,25 @@ impl Rack {
             }
         }
         self.flush_lua_replies();
+    }
+
+    /// Whether any loaded part has an uncaptured script state change or an
+    /// in-flight [`Capture`] command waiting on the audio thread.
+    pub fn has_captures_in_flight(&self) -> bool {
+        self.parts.iter().enumerate().any(|(n, slot)| {
+            let Some(p) = slot.as_ref() else {
+                return false;
+            };
+            let s = &p.script;
+            let has_vars = s
+                .vars
+                .iter()
+                .any(|v| !v.vars.is_empty() || !v.widgets.is_empty() || v.state);
+            has_vars
+                && (s.asked
+                    || s.capture_needed
+                    || epoch_advanced(&self.channels.persist_epochs, n, s.persist_epoch_seen))
+        })
     }
 
     /// Drains any script persistence captures already returned by the audio
@@ -3070,6 +3625,125 @@ mod tests {
     }
 
     #[test]
+    fn suspended_audio_coalesces_duplicate_pending_controls_and_bounds_queue() {
+        let store = kontra_stream::Store::new(kontra_stream::StoreConfig::DEFAULT).unwrap();
+        let (mut rack, mut audio) = super::Rack::new(48_000, store, 64);
+        let mut inst = super::ir::Instrument {
+            name: "CoalesceTest".into(),
+            ..super::ir::Instrument::DEFAULT
+        };
+        inst.scripts.push(super::ir::Script {
+            name: "main".into(),
+            slot: 0,
+            dialect: super::ir::Dialect::Ksp,
+            source: r#"on init
+                make_perfview
+                declare ui_knob $cutoff (0, 1000, 1)
+                declare ui_knob $reso (0, 1000, 1)
+                declare ui_label $hits (1, 1)
+                declare $count
+                set_text($hits, "0")
+            end on
+            on ui_control ($cutoff)
+                inc($count)
+                set_text($hits, $count)
+            end on"#
+                .into(),
+            saved: Vec::new(),
+            data: Vec::new(),
+            links: Vec::new(),
+            container: None,
+            player: false,
+            midi_channel: None,
+        });
+        rack.load_ir(0, inst, None).unwrap();
+        for _ in 0..2 {
+            rack.tick();
+            audio.process(64, &[]);
+        }
+        rack.tick();
+
+        let (cutoff_idx, reso_idx, hits_idx) = {
+            let widgets = &rack.parts()[0]
+                .as_ref()
+                .unwrap()
+                .view
+                .as_ref()
+                .unwrap()
+                .tree()
+                .widgets;
+            (
+                widgets.iter().position(|w| w.name == "$cutoff").unwrap(),
+                widgets.iter().position(|w| w.name == "$reso").unwrap(),
+                widgets.iter().position(|w| w.name == "$hits").unwrap(),
+            )
+        };
+
+        // Suspend audio (`audio.process` NOT called) and flood 2,000 drag steps:
+        // first 256 fill the lock-free SPSC ring, remaining 1,744 spill into `pending`
+        // and must coalesce down to <= 2 entries (latest `$cutoff` and latest `$reso`)!
+        for step in 1..=2_000u64 {
+            rack.control_with_seq(
+                0,
+                cutoff_idx,
+                None,
+                (step % 900 + 1) as f64,
+                Default::default(),
+                step * 2 - 1,
+            );
+            rack.control_with_seq(
+                0,
+                reso_idx,
+                None,
+                (step % 500 + 1) as f64,
+                Default::default(),
+                step * 2,
+            );
+        }
+        assert!(
+            rack.pending_commands() <= 2,
+            "duplicate suspended drag steps must coalesce in pending (got {})",
+            rack.pending_commands()
+        );
+
+        // Also flood 2,500 distinct transient Play events while suspended: pending stays <= MAX_PENDING_COMMANDS.
+        for k in 0..2_500u32 {
+            rack.play(kontra_engine::Event::midi1(
+                0xB0,
+                (k % 120) as u8,
+                (k % 127) as u8,
+            ));
+        }
+        assert!(
+            rack.pending_commands() <= super::MAX_PENDING_COMMANDS,
+            "pending queue exceeded MAX_PENDING_COMMANDS: {}",
+            rack.pending_commands()
+        );
+
+        // Re-assert final target values and resume `audio.process`: the final knob values
+        // and highest `applied_seq` land cleanly without replaying thousands of stale steps.
+        rack.control_with_seq(0, cutoff_idx, None, 777.0, Default::default(), 9_001);
+        rack.control_with_seq(0, reso_idx, None, 333.0, Default::default(), 9_002);
+        for _ in 0..8 {
+            audio.process(64, &[]);
+            rack.tick();
+        }
+        audio.process(64, &[]);
+        rack.tick();
+
+        assert_eq!(rack.pending_commands(), 0);
+        let view = rack.parts()[0].as_ref().unwrap().view.as_ref().unwrap();
+        assert_eq!(view.applied_seq, 9_002);
+        assert_eq!(view.tree().widgets[cutoff_idx].number(), 777.0);
+        assert_eq!(view.tree().widgets[reso_idx].number(), 333.0);
+        let executed_callbacks: usize = view.tree().widgets[hits_idx].text.parse().unwrap();
+        assert!(
+            executed_callbacks <= 260,
+            "expected coalesced pending callbacks (ring + 1 coalesced), got {executed_callbacks}"
+        );
+    }
+
+    #[test]
     fn a_multi_past_the_rack_is_refused_before_it_changes_anything() {
         let mut rack = rack();
         let err = rack
@@ -3151,5 +3825,165 @@ mod tests {
         assert_eq!(encoded_flat[16], 48);
         assert_eq!(encoded_flat[63], 2);
         assert_eq!(encoded_flat[0], 0);
+    }
+
+    #[test]
+    fn coalescer_preserves_momentary_taps_causal_barriers_and_midi_note_offs() {
+        let store = super::Store::new(super::StoreConfig::DEFAULT).unwrap();
+        let (mut rack, mut audio) = super::Rack::new(48_000, store, 64);
+        rack.show_interfaces(crate::view::Interfaces::Shown);
+
+        let mut inst = super::ir::Instrument {
+            name: "CoalesceSafety".into(),
+            ..super::ir::Instrument::DEFAULT
+        };
+        inst.scripts.push(super::ir::Script {
+            name: "main".into(),
+            slot: 0,
+            dialect: super::ir::Dialect::Ksp,
+            source: r#"on init
+                make_perfview
+                declare ui_button $trig
+                declare ui_switch $page
+                declare ui_knob $gain (0, 100, 1)
+                declare ui_label $taps (1, 1)
+                declare ui_label $p1_gain (1, 1)
+                declare ui_label $p2_gain (1, 1)
+                declare $tap_edges := 0
+                set_text($taps, "0")
+                set_text($p1_gain, "0")
+                set_text($p2_gain, "0")
+            end on
+            on ui_control ($trig)
+                if ($trig = 1)
+                    inc($tap_edges)
+                    set_text($taps, $tap_edges)
+                end if
+            end on
+            on ui_control ($gain)
+                if ($page = 0)
+                    set_text($p1_gain, $gain)
+                else
+                    set_text($p2_gain, $gain)
+                end if
+            end on"#
+                .into(),
+            saved: Vec::new(),
+            data: Vec::new(),
+            links: Vec::new(),
+            container: None,
+            player: false,
+            midi_channel: None,
+        });
+        rack.load_ir(0, inst, None).unwrap();
+        for _ in 0..2 {
+            rack.tick();
+            audio.process(64, &[]);
+        }
+        rack.tick();
+
+        let (trig_idx, page_idx, gain_idx, taps_idx, p1_idx, p2_idx) = {
+            let widgets = &rack.parts()[0]
+                .as_ref()
+                .unwrap()
+                .view
+                .as_ref()
+                .unwrap()
+                .tree()
+                .widgets;
+            (
+                widgets.iter().position(|w| w.name == "$trig").unwrap(),
+                widgets.iter().position(|w| w.name == "$page").unwrap(),
+                widgets.iter().position(|w| w.name == "$gain").unwrap(),
+                widgets.iter().position(|w| w.name == "$taps").unwrap(),
+                widgets.iter().position(|w| w.name == "$p1_gain").unwrap(),
+                widgets.iter().position(|w| w.name == "$p2_gain").unwrap(),
+            )
+        };
+
+        // Fill the 256-slot SPSC ring while audio is suspended so all subsequent commands enter `pending`.
+        for k in 0..260u16 {
+            rack.play(kontra_engine::Event::midi1(0xB0, 1, (k & 0x7F) as u8));
+        }
+        assert!(rack.pending_commands() > 0);
+
+        // 1. Momentary press (1.0) + release (0.0) twice in `pending`: neither 1.0 edge may be coalesced away!
+        rack.control_with_seq(0, trig_idx, None, 1.0, Default::default(), 10);
+        rack.control_with_seq(0, trig_idx, None, 0.0, Default::default(), 11);
+        rack.control_with_seq(0, trig_idx, None, 1.0, Default::default(), 12);
+        rack.control_with_seq(0, trig_idx, None, 0.0, Default::default(), 13);
+
+        // 2. Causal barrier: Page 0 ($page=0) -> $gain=20..80 -> Page 1 ($page=1) -> $gain=30..55.
+        rack.control_with_seq(0, page_idx, None, 0.0, Default::default(), 20);
+        for v in [20.0, 45.0, 80.0] {
+            rack.control_with_seq(0, gain_idx, None, v, Default::default(), 21);
+        }
+        rack.control_with_seq(0, page_idx, None, 1.0, Default::default(), 22);
+        for v in [30.0, 55.0] {
+            rack.control_with_seq(0, gain_idx, None, v, Default::default(), 23);
+        }
+
+        for _ in 0..8 {
+            audio.process(64, &[]);
+            rack.tick();
+        }
+        audio.process(64, &[]);
+        rack.tick();
+
+        let widgets = &rack.parts()[0]
+            .as_ref()
+            .unwrap()
+            .view
+            .as_ref()
+            .unwrap()
+            .tree()
+            .widgets;
+        assert_eq!(
+            widgets[taps_idx].text, "2",
+            "both momentary 1.0 presses must execute without being coalesced by trailing 0.0 releases"
+        );
+        assert_eq!(
+            widgets[p1_idx].text, "80",
+            "Page-0 continuous knob drag must execute before Page-1 switch barrier"
+        );
+        assert_eq!(
+            widgets[p2_idx].text, "55",
+            "Page-1 continuous knob drag must not coalesce backward across Page-1 switch barrier"
+        );
+
+        // 3. NoteOff non-eviction under MAX_PENDING_COMMANDS overflow (host NoteOff, MIDI 1 0x80, MIDI 1 0x90 vel 0, MIDI 2 0x80).
+        let mut q = std::collections::VecDeque::new();
+        let host_off = kontra_engine::Event::NoteOff(kontra_engine::HostPattern {
+            port: 0,
+            channel: 0,
+            key: 60,
+            id: -1,
+            clap: false,
+        });
+        let midi1_80 = kontra_engine::Event::midi1(0x80, 61, 64);
+        let midi1_90_v0 = kontra_engine::Event::midi1(0x90, 62, 0);
+        let midi2_80 = kontra_engine::Event::Ump([0x4080_3F00, 0]);
+        for ev in [host_off, midi1_80, midi1_90_v0, midi2_80] {
+            super::push_pending_coalesced(&mut q, super::Command::Play(ev));
+        }
+        for i in 0..(super::MAX_PENDING_COMMANDS + 256) {
+            super::push_pending_coalesced(
+                &mut q,
+                super::Command::Play(kontra_engine::Event::midi1(
+                    0xB0,
+                    (i % 120) as u8,
+                    (i % 127) as u8,
+                )),
+            );
+        }
+        assert_eq!(q.len(), super::MAX_PENDING_COMMANDS);
+        let kept_offs = q
+            .iter()
+            .filter(|cmd| matches!(cmd, super::Command::Play(ev) if super::is_note_off_event(ev)))
+            .count();
+        assert_eq!(
+            kept_offs, 4,
+            "pending queue overflow must never evict host or MIDI 1.0/2.0 NoteOff commands"
+        );
     }
 }

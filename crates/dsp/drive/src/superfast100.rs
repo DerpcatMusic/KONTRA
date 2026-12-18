@@ -1,14 +1,10 @@
 //! Superfast 100 high-gain tube amplifier DSP (`Normal`, `Crunch`, `Overdrive` channels).
-
+use crate::stage::{DcBlocker, ToneStack3};
 use kontra_dsp_core::math::{db_to_gain_f32, fast_tanh_f32};
 use kontra_dsp_core::{
     Biquad, Halfband, Side, Smoother, flush_f32 as flush32, high_pass, low_pass, peak, shelf,
 };
-
-use crate::stage::{DcBlocker, ToneStack3};
-
 const SMOOTH_TAU_S: f32 = 0.005;
-
 /// Channel voicing mode for [`Superfast100`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SuperfastChannel {
@@ -20,7 +16,6 @@ pub enum SuperfastChannel {
     #[default]
     Overdrive,
 }
-
 /// Parameters for [`Superfast100`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Superfast100Settings {
@@ -47,7 +42,6 @@ pub struct Superfast100Settings {
     /// Collapse stereo input to dual-mono processing.
     pub mono: bool,
 }
-
 impl Default for Superfast100Settings {
     fn default() -> Self {
         Self {
@@ -65,26 +59,22 @@ impl Default for Superfast100Settings {
         }
     }
 }
-
 #[inline(always)]
 fn triode_asym(x: f32, bias: f32) -> f32 {
     let b = fast_tanh_f32(bias);
     fast_tanh_f32(x + bias) - b
 }
-
 #[inline(always)]
 fn one_pole_lp(st: &mut f32, x: f32, a: f32) -> f32 {
     let y = flush32(*st + (x - *st) * a);
     *st = y;
     y
 }
-
 #[inline(always)]
 fn one_pole_hp(st: &mut f32, x: f32, a: f32) -> f32 {
     let lp = one_pole_lp(st, x, a);
     x - lp
 }
-
 /// 2x-oversampled SLO-style 100W high-gain tube amplifier simulator.
 #[derive(Clone, Debug)]
 pub struct Superfast100 {
@@ -110,7 +100,6 @@ pub struct Superfast100 {
     os_lp_a: f32,
     os_hp_a: f32,
 }
-
 impl Superfast100 {
     /// Creates a new [`Superfast100`] initialized to `s` at `rate` Hz.
     #[must_use]
@@ -128,7 +117,7 @@ impl Superfast100 {
             presence: shelf(3800.0, 0.0, 0.7, Side::High, rate),
             depth: shelf(90.0, 0.0, 0.7, Side::Low, rate),
             post_lpf: low_pass(9200.0, 0.707, rate),
-            dc: DcBlocker::new(0.996),
+            dc: DcBlocker::at_rate(0.996, rate, 2),
             gain_smooth: Smoother::new(1.0, SMOOTH_TAU_S, rate_f),
             master_smooth: Smoother::new(1.0, SMOOTH_TAU_S, rate_f),
             gain_target: 1.0,
@@ -145,7 +134,6 @@ impl Superfast100 {
         amp.master_smooth.snap(amp.master_target);
         amp
     }
-
     /// Updates all parameters at current sample rate without clearing filter states.
     pub fn set(&mut self, s: Superfast100Settings) {
         if self.s == s {
@@ -154,25 +142,21 @@ impl Superfast100 {
         self.s = s;
         self.retune(s);
     }
-
     /// Sets preamp gain (`0.0..=1.0`).
     pub fn set_gain(&mut self, gain: f32) {
         self.s.gain = gain;
         self.retune_gains();
     }
-
     /// Sets active channel (`Normal`, `Crunch`, `Overdrive`).
     pub fn set_channel(&mut self, channel: SuperfastChannel) {
         self.s.channel = channel;
         self.retune_gains();
     }
-
     /// Sets master level (`0.0..=2.0`).
     pub fn set_master(&mut self, master: f32) {
         self.s.master = master;
         self.retune_gains();
     }
-
     fn retune_gains(&mut self) {
         use kontra_dsp_core::finite_clamp;
         let g = finite_clamp(self.s.gain, 0.0, 1.0, 0.55);
@@ -185,7 +169,6 @@ impl Superfast100 {
         self.master_target = finite_clamp(self.s.master, 0.0, 2.0, 0.85)
             * db_to_gain_f32(finite_clamp(self.s.output_db, -40.0, 24.0, 0.0));
     }
-
     fn retune(&mut self, s: Superfast100Settings) {
         self.retune_gains();
         let bright_db = if s.bright { 4.8 } else { 0.0 };
@@ -216,7 +199,6 @@ impl Superfast100 {
             self.rate,
         ));
     }
-
     /// Clears all amp filter and oversampler states.
     pub fn reset(&mut self) {
         self.oversample.reset();
@@ -234,7 +216,6 @@ impl Superfast100 {
         self.gain_smooth.snap(self.gain_target);
         self.master_smooth.snap(self.master_target);
     }
-
     /// Processes stereo audio in place with zero allocations.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         if io.is_empty() {
@@ -250,7 +231,6 @@ impl Superfast100 {
         if self.s.bright {
             self.bright_shelf.process(io);
         }
-
         let channel = self.s.channel;
         let lp_a = self.os_lp_a;
         let hp_a = self.os_hp_a;
@@ -263,7 +243,6 @@ impl Superfast100 {
         let dc = &mut self.dc;
         let mut sub = 0usize;
         let mut drive = gain_sm.get();
-
         self.oversample.process(io, |[xl, xr]| {
             if (sub & 1) == 0 {
                 drive = gain_sm.tick(gain_tgt);
@@ -298,12 +277,10 @@ impl Superfast100 {
             }
             dc.tick_stereo(out)
         });
-
         self.tonestack.process(io);
         self.depth.process(io);
         self.presence.process(io);
         self.post_lpf.process(io);
-
         let m_tgt = self.master_target;
         for f in io {
             let m = self.master_smooth.tick(m_tgt) * 0.55;
@@ -312,7 +289,6 @@ impl Superfast100 {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

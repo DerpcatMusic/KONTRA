@@ -128,16 +128,64 @@ impl Engine {
         }
         let mut hit = false;
         for (field, law) in laws(&plan, self.own_laws(&plan, at, slot), knob, at, slot) {
-            let effect = self.effect_mut(group, slot, generic);
-            if let Some(v) = effect.and_then(|e| field.field_mut(&mut e.kind)) {
-                *v = law.eval(x);
+            if let Some(e) = self.effect_mut(group, slot, generic)
+                && field.set(e, law.eval(x))
+            {
                 hit = true;
             }
         }
         if hit {
+            self.sync_filter_knob(&plan, at, slot, knob, x);
             self.refresh_all(None);
         }
         hit
+    }
+
+    fn filter_model_live(
+        &mut self,
+        plan: &Plan,
+        at: ir::RackAt,
+        slot: i32,
+    ) -> Option<&mut kontra_behaviour::Positions> {
+        let sn = u8::try_from(slot).ok()?;
+        let m = plan.knob_model(at, sn, self.loaded_type(at, slot))?;
+        (m.saved.len() == 6
+            && m.knobs.as_ref()
+                == [
+                    ir::SlotKnob::Knob(0),
+                    ir::SlotKnob::Knob(1),
+                    ir::SlotKnob::Knob(2),
+                ])
+        .then(|| {
+            self.behaviour
+                .knobs
+                .iter_mut()
+                .find(|l| l.0 == at && l.1 == sn)
+                .map(|(.., live)| live)
+        })
+        .flatten()
+    }
+
+    fn sync_filter_knob(
+        &mut self,
+        plan: &Plan,
+        at: ir::RackAt,
+        slot: i32,
+        knob: ir::SlotKnob,
+        x: f32,
+    ) {
+        let idx = match knob {
+            ir::SlotKnob::Cutoff => 0,
+            ir::SlotKnob::Resonance => 4,
+            ir::SlotKnob::OutputGain | ir::SlotKnob::Input | ir::SlotKnob::BandGain(0) => 5,
+            _ => return,
+        };
+        if let Some(cell) = self
+            .filter_model_live(plan, at, slot)
+            .and_then(|l| l.get_mut(idx))
+        {
+            *cell = x;
+        }
     }
 
     /// The 0..=1 setting slot knob `knob` holds: its first field back
@@ -151,7 +199,7 @@ impl Engine {
             return live.get(k).copied();
         }
         let (field, law) = laws(&plan, self.own_laws(&plan, at, slot), knob, at, slot).next()?;
-        let y = *field.field_mut(&mut self.effect_mut(group, slot, generic)?.kind)?;
+        let y = field.value(self.effect_mut(group, slot, generic)?)?;
         Some(law.invert(y))
     }
 
@@ -289,6 +337,16 @@ impl Engine {
         if let Some(on) = self.behaviour.shapes.get_mut(at_slot) {
             *on = u16::try_from(n).ok();
         }
+        if let Some(live) = self.filter_model_live(&plan, at, slot) {
+            if let Some(k3) = live.get_mut(3) {
+                *k3 = id as f32;
+            }
+            if matches!(id, 16 | 17 | 30..=41)
+                && let Some(k2) = live.get_mut(2)
+            {
+                *k2 = 1.0;
+            }
+        }
         for (knob, x) in knobs.into_iter().zip(settings) {
             if let Some(x) = x {
                 self.set_slot_knob(knob, x, group, slot, generic);
@@ -306,9 +364,7 @@ impl Engine {
         generic: i32,
     ) -> Option<&mut f32> {
         match target {
-            ir::KnobTarget::Effect(p) => {
-                p.field_mut(&mut self.effect_mut(group, slot, generic)?.kind)
-            }
+            ir::KnobTarget::Effect(p) => p.slot_field_mut(self.effect_mut(group, slot, generic)?),
             ir::KnobTarget::Slot(_) | ir::KnobTarget::Impulse(_) => None,
             ir::KnobTarget::Speed => self.group_mut(group)?.speed.as_mut(),
             ir::KnobTarget::LfoRate

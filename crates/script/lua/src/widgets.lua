@@ -185,7 +185,8 @@ local function sync(w)
 	if not target then return end
 	local raw = target[1]:getParameter(target[2])
 	local is_bool = type(raw) == "boolean"
-	local value = is_bool and (raw and 1 or 0) or raw
+	local is_pmenu = rawget(w, "kind") == "ParamMenu"
+	local value = is_bool and ((is_pmenu and (raw and 2 or 1)) or (raw and 1 or 0)) or raw
 	if type(value) == "number" then
 		local was = rawget(w, "__value")
 		rawset(w, "__value", value)
@@ -226,39 +227,176 @@ local function sync(w)
 		end
 	end
 end
-local function resolve(element, name)
-	if type(element) == "string" then
-		error("bind: no element at '" .. element .. "'")
+local resolve_elements = __resolve_elements
+__resolve_elements = nil
+
+local function split_combined_path(spec)
+	local colon = string.find(spec, ":", 1, true)
+	if colon then
+		return string.sub(spec, 1, colon - 1), string.sub(spec, colon + 1)
 	end
-	if (type(element) ~= "table" and type(element) ~= "userdata") or not element.hasParameter or not element:hasParameter(name) then
+	local norm = string.gsub(spec, "\\", "/")
+	local last_slash = nil
+	local idx = 1
+	while true do
+		local found = string.find(norm, "/", idx, true)
+		if not found then break end
+		last_slash = found
+		idx = found + 1
+	end
+	if not last_slash then
+		return nil, nil
+	end
+	return string.sub(norm, 1, last_slash - 1), string.sub(norm, last_slash + 1)
+end
+
+local function resolve(element, name)
+	local elements
+	if type(element) == "string" then
+		local path = element
+		if name == nil then
+			local p, param = split_combined_path(element)
+			if not p or param == "" then
+				error("bind: missing parameter in path '" .. element .. "'")
+			end
+			path, name = p, param
+		end
+		elements = resolve_elements and resolve_elements(path) or {}
+		if #elements == 0 then
+			error("bind: no element at '" .. path .. "'")
+		end
+	elseif (type(element) == "table" or type(element) == "userdata") and element.hasParameter then
+		elements = { element }
+	else
 		error("bind: missing parameter '" .. tostring(name) .. "'")
 	end
-	return { element, name }
+	if type(name) ~= "string" or name == "" then
+		error("bind: missing parameter '" .. tostring(name) .. "'")
+	end
+	local valid = {}
+	for _, el in ipairs(elements) do
+		if el.hasParameter and el:hasParameter(name) then
+			table.insert(valid, el)
+		end
+	end
+	if #valid == 0 then
+		error("bind: missing parameter '" .. tostring(name) .. "'")
+	end
+	return { valid[1], name, valid }
 end
+
+local function targets_equal(a, b)
+	if not a or not b or a[2] ~= b[2] then
+		return false
+	end
+	local la, lb = a[3] or { a[1] }, b[3] or { b[1] }
+	if #la ~= #lb then
+		return false
+	end
+	for i = 1, #la do
+		if la[i] ~= lb[i] then
+			return false
+		end
+	end
+	return true
+end
+
+local function detach_watcher(self, target)
+	if not target then return end
+	local pname = target[2]
+	for _, el in ipairs(target[3] or { target[1] }) do
+		local by = watchers[el]
+		local list = by and by[pname]
+		if list then
+			for i = #list, 1, -1 do
+				if list[i] == self then
+					table.remove(list, i)
+				end
+			end
+		end
+	end
+end
+
+local broadcasting_widget = nil
+local broadcast_dirty = false
+local broadcast_notified = nil
+
+__write_target = function(self, target, v, run)
+	local elements = target[3] or { target[1] }
+	local pname = target[2]
+	local prev_widget, prev_dirty, prev_notified = broadcasting_widget, broadcast_dirty, broadcast_notified
+	broadcasting_widget = self
+	broadcast_dirty = false
+	broadcast_notified = {}
+	local ok, err = pcall(function()
+		for _, el in ipairs(elements) do
+			el:setParameter(pname, v)
+		end
+	end)
+	local dirty = broadcast_dirty
+	broadcasting_widget = prev_widget
+	broadcast_dirty = prev_dirty
+	broadcast_notified = prev_notified
+	if not ok then
+		error(err, 0)
+	end
+	sync(self)
+	if rawget(self, "kind") == "ParameterValue" and run ~= false and (dirty or run == __FORCE) then
+		local changed = rawget(self, "changed")
+		if type(changed) == "function" then
+			changed(self)
+		end
+	end
+end
+
 local function bindable(w, fields)
 	-- Unbound: no value until it is bound.
 	rawset(w, "__value", nil)
+	if rawget(w, "kind") == "ParamMenu" and type(fields[4]) == "table" then
+		rawset(w, "items", fields[4])
+	end
 	w.bind = function(self, element, name)
 		local target = resolve(element, name)
 		local was = rawget(self, "__target")
-		if was and was[1] == target[1] and was[2] == target[2] then
+		if targets_equal(was, target) then
 			return
 		end
+		detach_watcher(self, was)
 		rawset(self, "__target", target)
 		sync(self)
-		local by = watchers[target[1]] or {}
-		watchers[target[1]] = by
-		by[name] = by[name] or {}
-		table.insert(by[name], self)
+		local pname = target[2]
+		for _, el in ipairs(target[3]) do
+			local by = watchers[el] or {}
+			watchers[el] = by
+			by[pname] = by[pname] or {}
+			table.insert(by[pname], self)
+		end
 	end
-	local first, second = fields[1], fields[2]
-	if (type(first) == "table" or type(first) == "userdata") and type(second) == "string" then
+	local first, second, third = fields[1], fields[2], fields[3]
+	local explicit_el = fields.element or fields.path
+	local explicit_param = fields.parameter or fields.param
+	if explicit_el ~= nil then
+		w:bind(explicit_el, explicit_param or third or second)
+	elseif (type(first) == "table" or type(first) == "userdata") and type(second) == "string" then
 		w:bind(first, second)
+	elseif type(first) == "string" and (type(second) == "table" or type(second) == "userdata") and type(third) == "string" then
+		w:bind(second, third)
+	elseif type(first) == "string" and type(second) == "string" then
+		if type(third) == "string" then
+			w:bind(second, third)
+		else
+			w:bind(first, second)
+		end
+	elseif type(first) == "string" and second == nil
+		and (string.find(first, "/", 1, true) ~= nil or string.find(first, ":", 1, true) ~= nil)
+	then
+		w:bind(first)
 	end
 end
 for _, kind in ipairs({ "ParamKnob", "ParamSlider", "ParamOnOffButton", "ParamMenu", "ParamNumBox" }) do
 	init[kind] = function(w, fields)
 		bindable(w, fields)
+		normalize_props(w, kind)
 		if kind == "ParamKnob" or kind == "ParamSlider" then
 			range(w)
 			lottie(w, false)
@@ -279,22 +417,33 @@ __watch = function(element, name)
 	local list = watchers[element] and watchers[element][name]
 	for _, w in ipairs(list or {}) do
 		sync(w)
-		if rawget(w, "kind") == "ParameterValue" then
-			local changed = rawget(w, "changed")
-			if type(changed) == "function" then
-				changed(w)
+		if w == broadcasting_widget then
+			broadcast_dirty = true
+		elseif rawget(w, "kind") == "ParameterValue" then
+			if not broadcast_notified or not broadcast_notified[w] then
+				if broadcast_notified then
+					broadcast_notified[w] = true
+				end
+				local changed = rawget(w, "changed")
+				if type(changed) == "function" then
+					changed(w)
+				end
 			end
 		end
 	end
 end
--- Once when the interface is built.
+-- Once when the interface is built (deduplicated across multi-target wildcard watchers).
 __ui_built = function()
+	local seen = {}
 	for _, by in pairs(watchers) do
 		for _, list in pairs(by) do
 			for _, w in ipairs(list) do
-				local changed = rawget(w, "kind") == "ParameterValue" and rawget(w, "changed")
-				if type(changed) == "function" then
-					pcall(changed, w)
+				if not seen[w] then
+					seen[w] = true
+					local changed = rawget(w, "kind") == "ParameterValue" and rawget(w, "changed")
+					if type(changed) == "function" then
+						pcall(changed, w)
+					end
 				end
 			end
 		end

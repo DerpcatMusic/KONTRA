@@ -372,6 +372,85 @@ class TestAbiManifestsAndLiveLedger(unittest.TestCase):
         self.assertTrue(any(dropped_id in x and "dropped tier" in x for x in errs), errs)
 
 
+
+    def test_owner_qualified_uvi_lua_classes_rejects_cross_class_false_positives(self) -> None:
+        # WaveView:bind and ParameterValue:bind MUST NOT grant L2 to ParamKnob.bind or ParamMenu.bind!
+        lua_snippet = """
+            local wv = WaveView("WV")
+            wv:bind(osc)
+            local pv = ParameterValue("PV")
+            pv:bind(kg, "Gain")
+            local kn = Knob("K", 0.5, 0, 1)
+            kn.outlineColour = "#112233"
+            local fs = FileSelector("FS")
+            fs.scrollBarThumbColour = "#445566"
+            local t = purge(Program)
+            t:cancel()
+        """
+        vowners = ledger._infer_uvi_lua_var_owners(lua_snippet)
+        self.assertTrue(ledger._test_proves_uvi_class_member(lua_snippet, vowners, "WaveView", "bind"))
+        self.assertTrue(ledger._test_proves_uvi_class_member(lua_snippet, vowners, "ParameterValue", "bind"))
+        self.assertFalse(
+            ledger._test_proves_uvi_class_member(lua_snippet, vowners, "ParamKnob", "bind"),
+            "WaveView/ParameterValue :bind() MUST NOT grant L2 to ParamKnob.bind",
+        )
+        self.assertFalse(
+            ledger._test_proves_uvi_class_member(lua_snippet, vowners, "ParamMenu", "bind"),
+            "WaveView/ParameterValue :bind() MUST NOT grant L2 to ParamMenu.bind",
+        )
+        self.assertTrue(ledger._test_proves_uvi_class_member(lua_snippet, vowners, "Knob", "outlineColour"))
+        self.assertFalse(
+            ledger._test_proves_uvi_class_member(lua_snippet, vowners, "Menu", "outlineColour"),
+            "Knob.outlineColour MUST NOT grant L2 to Menu.outlineColour",
+        )
+        self.assertTrue(
+            ledger._test_proves_uvi_class_member(lua_snippet, vowners, "FileSelector", "scrollBarThumbColour")
+        )
+        self.assertFalse(
+            ledger._test_proves_uvi_class_member(lua_snippet, vowners, "Viewport", "scrollBarThumbColour"),
+            "FileSelector.scrollBarThumbColour MUST NOT grant L2 to Viewport.scrollBarThumbColour",
+        )
+        self.assertTrue(ledger._test_proves_uvi_class_member(lua_snippet, vowners, "AsyncTask", "cancel"))
+        self.assertFalse(
+            ledger._test_proves_uvi_class_member(lua_snippet, vowners, "AsyncBrowseForFileTask", "cancel"),
+            "AsyncTask:cancel() MUST NOT grant L2 to AsyncBrowseForFileTask.cancel",
+        )
+
+    def test_live_ledger_owner_qualified_uvi_classes_200_l2_and_all_9_formats(self) -> None:
+        data = ledger.compute_ledger(KONTRA_ROOT)
+        uvi_classes = data["summary"]["by_category"]["uvi.lua.classes"]
+        self.assertEqual(uvi_classes["total"], 200)
+        self.assertEqual(
+            uvi_classes["L2"] + uvi_classes["L3"] + uvi_classes["L4"],
+            200,
+            f"All 200 owner-qualified uvi.lua.classes items should have real-Engine L2+ proofs: {uvi_classes}",
+        )
+        by_fmt = data["summary"]["by_format"]
+        expected_formats = {
+            "kontakt",
+            "uvi",
+            "toontrack",
+            "ample",
+            "sfz",
+            "sf2",
+            "decentsampler",
+            "hydrogen",
+            "native",
+        }
+        self.assertTrue(expected_formats.issubset(by_fmt.keys()), f"Missing formats: {expected_formats - set(by_fmt)}")
+        for fmt in expected_formats - {"kontakt", "uvi"}:
+            self.assertEqual(
+                by_fmt[fmt]["L0"],
+                0,
+                f"Secondary format {fmt} should have 0 L0 entries: {by_fmt[fmt]}",
+            )
+            self.assertEqual(
+                by_fmt[fmt]["pct_L2_plus"],
+                100.0,
+                f"Secondary format {fmt} should be 100% L2-proved in real Engine/Rack: {by_fmt[fmt]}",
+            )
+
+
 class TestCorpusHarvester(unittest.TestCase):
     def test_synthetic_corpus_ignores_comments_and_ranks_frequencies(self) -> None:
         k_abi = toml_io.load_toml(KONTRA_ROOT / "docs/parity/kontakt_abi.toml")

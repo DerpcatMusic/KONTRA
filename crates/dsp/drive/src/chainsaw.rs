@@ -1,14 +1,10 @@
 //! Chainsaw high-gain HM-2 style dual-gyrator mid-grind distortion pedal.
-
+use crate::stage::DcBlocker;
 use kontra_dsp_core::math::{fast_exp2_f32, fast_tanh_f32};
 use kontra_dsp_core::{
     Biquad, Halfband, Side, Smoother, flush_f32 as flush32, high_pass, low_pass, peak, shelf,
 };
-
-use crate::stage::DcBlocker;
-
 const SMOOTH_TAU_S: f32 = 0.005;
-
 /// Parameters for [`Chainsaw`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChainsawSettings {
@@ -25,7 +21,6 @@ pub struct ChainsawSettings {
     /// Collapse stereo input to dual-mono processing.
     pub mono: bool,
 }
-
 impl Default for ChainsawSettings {
     fn default() -> Self {
         Self {
@@ -38,7 +33,6 @@ impl Default for ChainsawSettings {
         }
     }
 }
-
 #[inline(always)]
 fn diode_clip(x: f32) -> f32 {
     // Asymmetric op-amp + silicon clipping pair.
@@ -50,7 +44,6 @@ fn diode_clip(x: f32) -> f32 {
     let hard = pos.clamp(-0.85, 0.72);
     0.65 * pos + 0.35 * hard
 }
-
 /// 2x-oversampled HM-2 style chainsaw distortion with dual-peak gyrator EQ.
 #[derive(Clone, Debug)]
 pub struct Chainsaw {
@@ -71,7 +64,6 @@ pub struct Chainsaw {
     level_target: f32,
     mix_target: f32,
 }
-
 impl Chainsaw {
     /// Creates a new [`Chainsaw`] pedal at `rate` Hz.
     #[must_use]
@@ -91,7 +83,7 @@ impl Chainsaw {
             eq_mid1: peak(1150.0, 2.0, 0.0, rate),
             eq_mid2: shelf(2050.0, 0.0, 0.85, Side::High, rate),
             post_lpf: low_pass(6800.0, 0.75, rate),
-            dc: DcBlocker::new(0.996),
+            dc: DcBlocker::at_rate(0.996, rate, 2),
             drive: Smoother::new(drive_target, SMOOTH_TAU_S, rate_f),
             level: Smoother::new(level_target, SMOOTH_TAU_S, rate_f),
             mix: Smoother::new(mix_target, SMOOTH_TAU_S, rate_f),
@@ -102,7 +94,6 @@ impl Chainsaw {
         c.retune_eq();
         c
     }
-
     /// Updates all settings without clearing filter state.
     pub fn set(&mut self, s: ChainsawSettings) {
         use kontra_dsp_core::finite_clamp;
@@ -115,25 +106,21 @@ impl Chainsaw {
         self.mix_target = finite_clamp(s.mix, 0.0, 1.0, 1.0);
         self.retune_eq();
     }
-
     /// Sets pre-clipping drive (`0.0..=1.0`).
     pub fn set_drive(&mut self, drive: f32) {
         self.s.drive = drive;
         self.drive_target = calc_drive(drive);
     }
-
     /// Sets low gyrator EQ (`-1.0..=+1.0`).
     pub fn set_low(&mut self, low: f32) {
         self.s.low = low;
         self.retune_eq();
     }
-
     /// Sets high-mid dual-gyrator EQ (`-1.0..=+1.0`).
     pub fn set_high(&mut self, high: f32) {
         self.s.high = high;
         self.retune_eq();
     }
-
     fn retune_eq(&mut self) {
         let low_db = kontra_dsp_core::finite_clamp(self.s.low, -1.0, 1.0, 0.0) * 16.0;
         let high = kontra_dsp_core::finite_clamp(self.s.high, -1.0, 1.0, 0.0);
@@ -143,7 +130,6 @@ impl Chainsaw {
         self.eq_mid2
             .retune(&shelf(2050.0, high * 10.0, 0.85, Side::High, self.rate));
     }
-
     /// Resets all internal filters and oversampler buffers.
     pub fn reset(&mut self) {
         self.oversample.reset();
@@ -158,7 +144,6 @@ impl Chainsaw {
         self.level.snap(self.level_target);
         self.mix.snap(self.mix_target);
     }
-
     /// Processes stereo audio in place with zero allocations.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         if io.is_empty() {
@@ -166,14 +151,12 @@ impl Chainsaw {
         }
         const CHUNK: usize = 64;
         let mut dry = [[0.0f32; 2]; CHUNK];
-
         for chunk in io.chunks_mut(CHUNK) {
             let n = chunk.len();
             let Some(dry_slice) = dry.get_mut(..n) else {
                 continue;
             };
             dry_slice.copy_from_slice(chunk);
-
             if self.s.mono {
                 for f in chunk.iter_mut() {
                     let m = 0.5 * (f[0] + f[1]);
@@ -182,7 +165,6 @@ impl Chainsaw {
             }
             self.pre_hpf.process(chunk);
             self.pre_emph.process(chunk);
-
             let d_tgt = self.drive_target;
             let d_sm = &mut self.drive;
             let dc = &mut self.dc;
@@ -198,12 +180,10 @@ impl Chainsaw {
                     flush32(diode_clip(xr * drive)),
                 ])
             });
-
             self.eq_low.process(chunk);
             self.eq_mid1.process(chunk);
             self.eq_mid2.process(chunk);
             self.post_lpf.process(chunk);
-
             for (f, d) in chunk.iter_mut().zip(dry_slice.iter()) {
                 let lvl = self.level.tick(self.level_target) * 0.45;
                 let w = self.mix.tick(self.mix_target);
@@ -214,12 +194,10 @@ impl Chainsaw {
         }
     }
 }
-
 #[inline]
 fn calc_drive(drive: f32) -> f32 {
     1.8 * fast_exp2_f32(5.2 * drive.clamp(0.0, 1.0))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

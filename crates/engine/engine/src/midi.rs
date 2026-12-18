@@ -75,7 +75,7 @@ impl Engine {
         let status = (word >> 16) as u8;
         let channel = ((word >> 24) as u8 & 15).min(3) * 16 + (status & 0x0F);
         let ch = usize::from(channel);
-        if matches!(status & 0xF0, 0xB0 | 0xD0 | 0xE0) {
+        if matches!(status & 0xF0, 0xA0 | 0xB0 | 0xD0 | 0xE0) {
             self.behaviour.channel = channel;
         }
         match status & 0xF0 {

@@ -268,6 +268,7 @@ impl AudioGraph {
                     .iter()
                     .flatten()
                     .any(|e| matches!(e.kind, crate::EffectKind::Sends(_)));
+                let feed_main = bus.to_main && bus.output == 0;
                 if has_sends {
                     let bus_in = graph.push_node(GraphNodeKind::Mix {
                         gain: 1.0,
@@ -281,7 +282,7 @@ impl AudioGraph {
                         gain_db: bus.volume_db,
                         pan: bus.pan,
                         layout: ChannelLayout::Stereo,
-                        to_main: bus.to_main,
+                        to_main: feed_main,
                     });
                     graph.connect(post_fx, id, 1.0, true);
                     bus_nodes.push((bus_in, id));
@@ -293,7 +294,7 @@ impl AudioGraph {
                         gain_db: bus.volume_db,
                         pan: bus.pan,
                         layout: ChannelLayout::Stereo,
-                        to_main: bus.to_main,
+                        to_main: feed_main,
                     });
                     bus_nodes.push((id, id));
                 }
@@ -322,14 +323,17 @@ impl AudioGraph {
             }
         }
 
-        // 5. Instrument insert rack (with `EffectKind::Sends` taps), main rack, and main output.
+        // 5. Instrument insert rack (with `EffectKind::Sends` taps), main rack, and outputs.
         let insert_in = graph.push_node(GraphNodeKind::Mix {
             gain: 1.0,
             pan: 0.0,
         });
         for (bi, &(_, bnode_out)) in bus_nodes.iter().enumerate() {
-            let to_main = instrument.buses.get(bi).is_none_or(|b| b.to_main);
-            if to_main {
+            let to_insert = instrument
+                .buses
+                .get(bi)
+                .is_none_or(|b| b.to_main && b.output == 0);
+            if to_insert {
                 graph.connect(bnode_out, insert_in, 1.0, true);
             }
         }
@@ -354,6 +358,36 @@ impl AudioGraph {
             layout: ChannelLayout::Stereo,
         });
         graph.connect(main_node, out_node, 1.0, true);
+
+        let mut stem_outs: Vec<(u8, NodeId)> = vec![(0, out_node)];
+        for (bi, &(_, bnode_out)) in bus_nodes.iter().enumerate() {
+            let Some(bus) = instrument.buses.get(bi) else {
+                continue;
+            };
+            match bus.output {
+                crate::Bus::BYPASS_INSERTS => {
+                    graph.connect(bnode_out, main_node, 1.0, true);
+                }
+                crate::Bus::DIRECT_MAIN => {
+                    graph.connect(bnode_out, out_node, 1.0, true);
+                }
+                stem @ 1..16 if bus.to_main => {
+                    let dst = match stem_outs.iter().find(|&&(s, _)| s == stem) {
+                        Some(&(_, id)) => id,
+                        None => {
+                            let id = graph.push_node(GraphNodeKind::Output {
+                                bus_index: stem,
+                                layout: ChannelLayout::Stereo,
+                            });
+                            stem_outs.push((stem, id));
+                            id
+                        }
+                    };
+                    graph.connect(bnode_out, dst, 1.0, true);
+                }
+                _ => {}
+            }
+        }
 
         graph
     }

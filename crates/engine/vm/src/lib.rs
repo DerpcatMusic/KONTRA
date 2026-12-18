@@ -155,6 +155,8 @@ pub trait Machine: Send {
     /// Synchronizes an external host/editor parameter change into this foreign
     /// machine's parameter state and UI watchers without echoing back to host.
     fn sync_external(&mut self, _sync: ExternalSync) {}
+    /// Resets transient runtime state when the audio engine resets. Must not allocate.
+    fn reset_state(&mut self) {}
 }
 
 /// An external parameter update pushed from the host editor into a foreign

@@ -285,7 +285,10 @@ fn real_instruments_load_play_save_and_reload() {
     for path in instruments.iter().filter_map(|p| library(p)) {
         match recall(path) {
             Ok(line) => println!("{line}"),
-            Err(e) => failed.push(e),
+            Err(e) => {
+                println!("::error::real_instruments: {}", e.replace('\n', " // "));
+                failed.push(e);
+            }
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
@@ -3692,5 +3695,362 @@ fn capture_flushes_pending_envelope_and_edit_requests_before_saving() {
         (env[0] - 0.008).abs() < 0.002 && (env[4] - 0.12).abs() < 0.002,
         "reopened plugin must preserve 8ms attack / 120ms release (not 50ms / 1.5s): {env:?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_instance_plugins_share_one_stream_store_pool() {
+    let mut instances: Vec<(KontraParams, Dsp)> = (0..4).map(|_| activate("")).collect();
+    for (params, _) in &instances {
+        let guard = crate::lock(&params.shared.rack);
+        let rack = guard.as_ref().unwrap();
+        assert!(
+            rack.store().shared_pool_strong_count() >= 4,
+            "activated plugin instances must share StoreCore pool (got {})",
+            rack.store().shared_pool_strong_count()
+        );
+    }
+    for (_, dsp) in instances.drain(..) {
+        <Kontra as Plugin>::deactivate(dsp);
+    }
+}
+
+#[test]
+fn pre_activate_editor_initializes_rack_loads_parts_and_adopts_or_migrates_on_activate() {
+    let dir = std::env::temp_dir().join(format!(
+        "kontra_pre_activate_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sfz_path = dir.join("pre_activate_tone.sfz");
+    std::fs::write(&sfz_path, "<region> sample=*sine key=60\n").unwrap();
+
+    // Case A: Editor opens and loads a part BEFORE `Kontra::activate` at matching 48 kHz rate.
+    {
+        let params = std::sync::Arc::new(KontraParams::new());
+        assert!(!params.shared.activated.load(Ordering::Acquire));
+        params.shared.open_editor();
+        Tick.run(&params);
+
+        assert!(
+            crate::lock(&params.shared.rack).is_some()
+                && crate::lock(&params.shared.parked).is_some(),
+            "pre-activate Tick::run must lazily initialize Rack and parked RackAudio"
+        );
+        assert!(
+            crate::lock(&params.shared.view).ready(),
+            "editor Snapshot must become ready before activate()"
+        );
+
+        params.shared.request(crate::Request::Load {
+            part: Some(0),
+            path: sfz_path.clone(),
+        });
+        params.shared.request_ui(crate::editor::Edit {
+            slot: Some(0),
+            action: kontra_ui::app::Action::Volume(0, -6.0),
+            seq: 0,
+        });
+        Tick.run(&params);
+
+        {
+            let view = crate::lock(&params.shared.view);
+            assert!(view.ready());
+            let rack_guard = crate::lock(&params.shared.rack);
+            let rack = rack_guard.as_ref().unwrap();
+            assert!(rack.parts()[0].is_some(), "part loaded pre-activate");
+            let gain = rack.parts()[0].as_ref().unwrap().mix.gain;
+            assert!(
+                (gain - 0.501_187_2).abs() < 0.01,
+                "pre-activate mix applied: {gain}"
+            );
+        }
+
+        // Now host activates at 48 kHz: must adopt parked RackAudio directly without losing part 0!
+        let mut dsp = <Kontra as Plugin>::activate(
+            &params,
+            &AudioConfig::new(RATE, BLOCK),
+            &InitContext::default(),
+        )
+        .expect("activate 48k");
+        assert!(params.shared.activated.load(Ordering::Acquire));
+        assert!(
+            crate::lock(&params.shared.parked).is_none(),
+            "activate at matching rate must adopt parked RackAudio"
+        );
+        let out = block(&params, &mut dsp, &[note(true, 60)]);
+        assert!(
+            out.iter().any(|&s| s.abs() > 1e-3),
+            "adopted pre-activate part must render audio immediately on first block"
+        );
+
+        // Deactivating returns RackAudio to parked and clears `activated` so idle ticks stay live.
+        <Kontra as Plugin>::deactivate(dsp);
+        assert!(!params.shared.activated.load(Ordering::Acquire));
+        assert!(crate::lock(&params.shared.parked).is_some());
+    }
+
+    // Case B: Editor opens and loads a part pre-activate (48 kHz), then host activates at 96 kHz.
+    {
+        let params = std::sync::Arc::new(KontraParams::new());
+        params.shared.open_editor();
+        params.shared.request(crate::Request::Load {
+            part: Some(0),
+            path: sfz_path.clone(),
+        });
+        params.shared.request_ui(crate::editor::Edit {
+            slot: Some(0),
+            action: kontra_ui::app::Action::Pan(0, -0.5),
+            seq: 0,
+        });
+        Tick.run(&params);
+        assert!(crate::lock(&params.shared.rack).as_ref().unwrap().parts()[0].is_some());
+
+        let mut dsp_96k = <Kontra as Plugin>::activate(
+            &params,
+            &AudioConfig::new(96_000.0, BLOCK),
+            &InitContext::default(),
+        )
+        .expect("activate 96k");
+        assert!(params.shared.activated.load(Ordering::Acquire));
+        assert!(
+            params.shared.has_pending_work(),
+            "rate-mismatch activate must queue Restore for pre-activate parts"
+        );
+        Tick.run(&params);
+
+        {
+            let rack_guard = crate::lock(&params.shared.rack);
+            let rack = rack_guard.as_ref().unwrap();
+            assert_eq!(rack.rate(), 96_000);
+            let part0 = rack.parts()[0].as_ref().expect("part migrated to 96 kHz");
+            assert!((part0.mix.pan - (-0.5)).abs() < 1e-4);
+        }
+
+        let mut list = EventList::with_capacity(4);
+        list.push(note(true, 60));
+        let mut channels = vec![vec![0.0f32; BLOCK]; 2 * crate::OUTPUTS];
+        {
+            let mut outs: Vec<&mut [f32]> = channels.iter_mut().map(Vec::as_mut_slice).collect();
+            let mut buffer = AudioBuffer::from_slices_checked(&[], &mut outs, BLOCK);
+            let transport = TransportInfo::default();
+            let mut out_events = EventList::with_capacity(4);
+            let mut cx = ProcessContext::new(&transport, 96_000.0, BLOCK, &mut out_events)
+                .with_process_mode(ProcessMode::Offline);
+            <Kontra as Plugin>::process(&mut dsp_96k, &params, &mut buffer, &list, &mut cx);
+        }
+        assert!(
+            channels[0].iter().any(|&s| s.abs() > 1e-3),
+            "migrated 96 kHz part must produce audio"
+        );
+        <Kontra as Plugin>::deactivate(dsp_96k);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn suspended_process_retains_optimistic_mine_edits_past_300ms_and_coalesces_pending() {
+    use std::time::Instant;
+
+    let (params, mut dsp) = activate("");
+    {
+        let mut guard = crate::lock(&params.shared.rack);
+        let rack = guard.as_mut().unwrap();
+        let mut inst = kontra_host::rack::ir::Instrument {
+            name: "SuspendTest".into(),
+            ..kontra_host::rack::ir::Instrument::DEFAULT
+        };
+        inst.scripts.push(kontra_host::rack::ir::Script {
+            name: "main".into(),
+            slot: 0,
+            dialect: kontra_host::rack::ir::Dialect::Ksp,
+            source: "on init
+                make_perfview
+                declare ui_knob $cutoff (0, 1000, 1)
+            end on"
+                .into(),
+            saved: Vec::new(),
+            data: Vec::new(),
+            links: Vec::new(),
+            container: None,
+            player: false,
+            midi_channel: None,
+        });
+        rack.load_ir(0, inst, None).unwrap();
+    }
+    settle(&params, &mut dsp);
+
+    let knob_idx = {
+        let view = crate::lock(&params.shared.view);
+        let rack = crate::lock(&params.shared.rack);
+        drop(view);
+        rack.as_ref().unwrap().parts()[0]
+            .as_ref()
+            .unwrap()
+            .view
+            .as_ref()
+            .unwrap()
+            .tree()
+            .widgets
+            .iter()
+            .position(|w| w.name == "$cutoff")
+            .unwrap()
+    };
+
+    // Host now suspends `process()` (`audio_epoch` stops advancing).
+    let frozen_epoch = params.shared.audio_epoch.load(Ordering::Acquire);
+    let mut mine = crate::editor::Mine::default();
+    let t0 = Instant::now();
+
+    // Flood 600 knob drag steps across ticks while `process()` is suspended.
+    let mut last_seq = 0u64;
+    for step in 1..=600u64 {
+        let action = kontra_ui::app::Action::Control {
+            part: 0,
+            widget: knob_idx,
+            cell: None,
+            value: (step + 200) as f64,
+            keys: Default::default(),
+        };
+        last_seq = params.shared.request_ui(crate::editor::Edit {
+            slot: Some(0),
+            action: action.clone(),
+            seq: 0,
+        });
+        let generation = crate::lock(&params.shared.rack).as_ref().unwrap().parts()[0]
+            .as_ref()
+            .unwrap()
+            .script
+            .generation();
+        mine.note(0, generation, last_seq, frozen_epoch, &action);
+        if step % 150 == 0 {
+            Tick.run(&params);
+        }
+    }
+    Tick.run(&params);
+
+    {
+        let rack_guard = crate::lock(&params.shared.rack);
+        let pending = rack_guard.as_ref().unwrap().pending_commands();
+        assert!(
+            pending <= 2,
+            "suspended Rack pending queue must coalesce duplicate knob drags (got {pending})"
+        );
+    }
+
+    // 450 ms (> 250 ms HOLD) passes with `audio_epoch` still stationary: must NOT snap back!
+    {
+        let view = crate::lock(&params.shared.view);
+        let released = mine.prune(
+            &view.parts,
+            view.applied,
+            frozen_epoch,
+            t0 + Duration::from_millis(450),
+        );
+        assert!(
+            released.is_empty(),
+            "optimistic edit must not expire at 450 ms while audio_epoch is stationary"
+        );
+    }
+
+    // Resume `process()` for 2 blocks + Tick: audio thread executes coalesced move and ACKs `last_seq`.
+    settle(&params, &mut dsp);
+    let resumed_epoch = params.shared.audio_epoch.load(Ordering::Acquire);
+    assert!(resumed_epoch >= frozen_epoch + 2);
+    {
+        let view = crate::lock(&params.shared.view);
+        let released = mine.prune(
+            &view.parts,
+            view.applied,
+            resumed_epoch,
+            t0 + Duration::from_millis(500),
+        );
+        assert_eq!(
+            released,
+            [(0, knob_idx)],
+            "audio ACK releases optimistic hold"
+        );
+    }
+
+    // Also verify unacknowledged fallback timer starts ONLY after `audio_epoch` advances >= 2
+    // and prunes cleanly once 250 ms elapses after that advance.
+    let generation = crate::lock(&params.shared.rack).as_ref().unwrap().parts()[0]
+        .as_ref()
+        .unwrap()
+        .script
+        .generation();
+    let synthetic_seq = last_seq + 500;
+    mine.note(
+        0,
+        generation,
+        synthetic_seq,
+        resumed_epoch,
+        &kontra_ui::app::Action::Control {
+            part: 0,
+            widget: knob_idx,
+            cell: None,
+            value: 999.0,
+            keys: Default::default(),
+        },
+    );
+    {
+        let view = crate::lock(&params.shared.view);
+        // Stationary for 400 ms: still held.
+        assert!(
+            mine.prune(
+                &view.parts,
+                synthetic_seq,
+                resumed_epoch,
+                t0 + Duration::from_millis(900),
+            )
+            .is_empty()
+        );
+        // Advance `audio_epoch` by 2 blocks at t = +1000 ms: starts 250 ms timer.
+        let t_resumed2 = t0 + Duration::from_millis(1_000);
+        assert!(
+            mine.prune(&view.parts, synthetic_seq, resumed_epoch + 2, t_resumed2)
+                .is_empty()
+        );
+        assert!(
+            mine.prune(
+                &view.parts,
+                synthetic_seq,
+                resumed_epoch + 3,
+                t_resumed2 + Duration::from_millis(120),
+            )
+            .is_empty()
+        );
+        let pruned = mine.prune(
+            &view.parts,
+            synthetic_seq,
+            resumed_epoch + 4,
+            t_resumed2 + Duration::from_millis(260),
+        );
+        assert_eq!(
+            pruned,
+            [(0, knob_idx)],
+            "must prune once audio_epoch advanced >= 2 and 250 ms elapsed"
+        );
+    }
+
+    <Kontra as Plugin>::deactivate(dsp);
+}
+
+#[test]
+fn export_report_creates_missing_parent_directories() {
+    let dir = std::env::temp_dir().join(format!(
+        "kontra_export_report_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let report_path = dir.join("nested").join("logs").join("kontra-report.txt");
+    crate::editor::write_diagnostics_report(&report_path, "KONTRA Diagnostics Report\nOK\n")
+        .expect("creates missing parent dirs and writes report");
+    let body = std::fs::read_to_string(&report_path).unwrap();
+    assert!(body.contains("KONTRA Diagnostics Report"));
     let _ = std::fs::remove_dir_all(&dir);
 }

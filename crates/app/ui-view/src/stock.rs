@@ -403,6 +403,164 @@ fn tint_rgba(color: model::Rgba, cov: u16) -> [u8; 4] {
     ]
 }
 
+const MAX_RENDERED_LABELS: usize = 256;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct FontKey {
+    glyph_sheet_id: u64,
+    text: String,
+    color: [u8; 4],
+    text_y: i32,
+    lw: u32,
+    lh: u32,
+    dw: u32,
+    dh: u32,
+    left_bits: u64,
+    right_bits: u64,
+    space: u32,
+}
+
+type LabelCacheKey = (FontKey, model::Align);
+
+fn cached_label_image(
+    key: LabelCacheKey,
+    build: impl FnOnce() -> Option<Image>,
+) -> Option<Arc<Image>> {
+    use std::collections::VecDeque;
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    type LabelCache = VecDeque<(LabelCacheKey, Arc<Image>)>;
+    static CACHE: OnceLock<Mutex<LabelCache>> = OnceLock::new();
+    let mutex = CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_RENDERED_LABELS)));
+    {
+        let mut guard = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            let entry = guard.remove(pos)?;
+            let img = Arc::clone(&entry.1);
+            guard.push_back(entry);
+            return Some(img);
+        }
+    }
+    let built = Arc::new(build()?);
+    let mut guard = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+        return guard.get(pos).map(|(_, img)| Arc::clone(img));
+    }
+    if guard.len() >= MAX_RENDERED_LABELS {
+        guard.pop_front();
+    }
+    guard.push_back((key, Arc::clone(&built)));
+    Some(built)
+}
+
+/// Rasterizes a sprite-font label into a cached [`Arc<Image>`] keyed by `(FontKey, style.align)`.
+pub(super) fn rasterize_label_image(
+    text: &str,
+    style: &TextStyle,
+    text_y: Option<i32>,
+    (w, h, s, device): (f64, f64, f64, f64),
+    (left, right): (f64, f64),
+    (glyphs, space): (&kontra_ui_pictures::Glyphs, u32),
+) -> Option<(Arc<Image>, u32, u32)> {
+    const MAX_LABEL_DIM: u32 = 4096;
+    if !w.is_finite()
+        || !h.is_finite()
+        || !s.is_finite()
+        || !device.is_finite()
+        || w <= 0.
+        || h <= 0.
+        || s <= 0.
+        || device <= 0.
+    {
+        return None;
+    }
+    let sheet_id = glyphs.first()?.id();
+    let (lw_f, lh_f) = ((w / s).ceil(), (h / s).ceil());
+    if lw_f > f64::from(MAX_LABEL_DIM) || lh_f > f64::from(MAX_LABEL_DIM) {
+        return None;
+    }
+    let (lw, lh) = (lw_f as u32, lh_f as u32);
+    let (dw_f, dh_f) = (
+        (f64::from(lw) * device).round(),
+        (f64::from(lh) * device).round(),
+    );
+    if dw_f > f64::from(MAX_LABEL_DIM) || dh_f > f64::from(MAX_LABEL_DIM) {
+        return None;
+    }
+    let (dw, dh) = (dw_f as u32, dh_f as u32);
+    if lw == 0 || lh == 0 || dw == 0 || dh == 0 {
+        return None;
+    }
+    let top = text_y.unwrap_or(2).max(0);
+    let font_key = FontKey {
+        glyph_sheet_id: sheet_id,
+        text: text.to_owned(),
+        color: [style.color.r, style.color.g, style.color.b, style.color.a],
+        text_y: top,
+        lw,
+        lh,
+        dw,
+        dh,
+        left_bits: left.to_bits(),
+        right_bits: right.to_bits(),
+        space,
+    };
+    let image = cached_label_image((font_key, style.align), || {
+        let cells: Vec<&Arc<Image>> = text
+            .chars()
+            .map(|c| {
+                let at = kontra_ui_pictures::glyph(c);
+                (c == '?' || at != usize::from(b'?'))
+                    .then(|| glyphs.get(at))
+                    .flatten()
+            })
+            .collect::<Option<_>>()?;
+        let advance = |c: char, g: &Image| if c == ' ' { space } else { g.width };
+        let width: u32 = text.chars().zip(&cells).map(|(c, g)| advance(c, g)).sum();
+        let room = (f64::from(lw) - left - right - f64::from(width)).max(0.);
+        let mut x = (left
+            + match style.align {
+                model::Align::Left => 0.,
+                model::Align::Center => (room / 2. + 1.).min(room),
+                model::Align::Right => room,
+            }) as u32;
+        let top_u = top as u32;
+        let mut line = vec![0u8; lw as usize * lh as usize];
+        for (c, g) in text.chars().zip(&cells) {
+            for (gy, row) in g.rgba.chunks_exact(g.width as usize * 4).enumerate() {
+                for (gx, p) in row.as_chunks::<4>().0.iter().enumerate() {
+                    let (px, py) = (x as usize + gx, top_u as usize + gy);
+                    if px < lw as usize
+                        && let Some(cov) = line.get_mut(py * lw as usize + px)
+                    {
+                        *cov = p[3];
+                    }
+                }
+            }
+            x += advance(c, g);
+        }
+        let (across, down) = (area(lw, dw, device), area(lh, dh, device));
+        let line = &line;
+        let pixels: Vec<u8> = down
+            .iter()
+            .flat_map(|rows| across.iter().map(move |cols| (rows, cols)))
+            .flat_map(|(rows, cols)| {
+                let cov: f64 = rows
+                    .iter()
+                    .flat_map(|&(y, wy)| {
+                        cols.iter().map(move |&(x, wx)| {
+                            wy * wx * f64::from(line.get(y * lw as usize + x).copied().unwrap_or(0))
+                        })
+                    })
+                    .sum();
+                tint_rgba(style.color, cov.round().clamp(0., 255.) as u16)
+            })
+            .collect();
+        Image::rgba(dw, dh, pixels)
+    })?;
+    Some((image, lw, lh))
+}
+
 /// A label in a stock picture font, laid out in whole font pixels and area-scaled.
 pub(super) fn label(
     text: &str,
@@ -412,71 +570,20 @@ pub(super) fn label(
     (left, right): (f64, f64),
     (glyphs, space): (&kontra_ui_pictures::Glyphs, u32),
 ) -> Option<El> {
-    let cells: Vec<&Arc<Image>> = text
-        .chars()
-        .map(|c| {
-            let at = kontra_ui_pictures::glyph(c);
-            (c == '?' || at != usize::from(b'?'))
-                .then(|| glyphs.get(at))
-                .flatten()
-        })
-        .collect::<Option<_>>()?;
-    let advance = |c: char, g: &Image| if c == ' ' { space } else { g.width };
-    let width: u32 = text.chars().zip(&cells).map(|(c, g)| advance(c, g)).sum();
-    let (lw, lh) = ((w / s).ceil() as u32, (h / s).ceil() as u32);
-    let room = (w / s - left - right - f64::from(width)).max(0.);
-    let mut x = (left
-        + match style.align {
-            model::Align::Left => 0.,
-            model::Align::Center => (room / 2. + 1.).min(room),
-            model::Align::Right => room,
-        }) as u32;
-    let top = text_y.unwrap_or(2).max(0) as u32;
-    let mut line = vec![0u8; lw as usize * lh as usize];
-    for (c, g) in text.chars().zip(&cells) {
-        for (gy, row) in g.rgba.chunks_exact(g.width as usize * 4).enumerate() {
-            for (gx, p) in row.as_chunks::<4>().0.iter().enumerate() {
-                let (px, py) = (x as usize + gx, top as usize + gy);
-                if px < lw as usize
-                    && let Some(cov) = line.get_mut(py * lw as usize + px)
-                {
-                    *cov = p[3];
-                }
-            }
-        }
-        x += advance(c, g);
-    }
-    let (dw, dh) = (
-        (f64::from(lw) * device).round() as u32,
-        (f64::from(lh) * device).round() as u32,
-    );
-    let (across, down) = (area(lw, dw, device), area(lh, dh, device));
-    let line = &line;
-    let pixels: Vec<u8> = down
-        .iter()
-        .flat_map(|rows| across.iter().map(move |cols| (rows, cols)))
-        .flat_map(|(rows, cols)| {
-            let cov: f64 = rows
-                .iter()
-                .flat_map(|&(y, wy)| {
-                    cols.iter().map(move |&(x, wx)| {
-                        wy * wx * f64::from(line.get(y * lw as usize + x).copied().unwrap_or(0))
-                    })
-                })
-                .sum();
-            tint_rgba(style.color, cov.round().clamp(0., 255.) as u16)
-        })
-        .collect();
-    Image::rgba(dw, dh, pixels).map(|image| {
-        stack([super::image(
-            &Arc::new(image),
-            f64::from(lw) * s,
-            f64::from(lh) * s,
-        )])
-        .w(w)
-        .h(h)
-        .clip()
-    })
+    let (image, lw, lh) = rasterize_label_image(
+        text,
+        style,
+        text_y,
+        (w, h, s, device),
+        (left, right),
+        (glyphs, space),
+    )?;
+    Some(
+        stack([super::image(&image, f64::from(lw) * s, f64::from(lh) * s)])
+            .w(w)
+            .h(h)
+            .clip(),
+    )
 }
 
 /// For each of `d` screen pixels along one axis, the font pixels of `n` it covers.
@@ -1231,4 +1338,114 @@ pub(super) fn table(
         }
     }
     stack(layers).w(width).h(height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rendered_label_cache_keys_by_alignment_and_reuses_matching_entry() {
+        let glyph_px = vec![
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        ];
+        let glyph = Arc::new(Image::rgba(2, 2, glyph_px).expect("glyph"));
+        let glyphs: kontra_ui_pictures::Glyphs = (0..256).map(|_| Arc::clone(&glyph)).collect();
+
+        let make_style = |align| TextStyle {
+            font: model::Font::Stock(0),
+            size: Some(10.0),
+            weight: None,
+            inset: None,
+            color: model::Rgba::rgb(0xfe_fefe),
+            align,
+        };
+
+        let (left_a, _, _) = rasterize_label_image(
+            "HI",
+            &make_style(model::Align::Left),
+            Some(1),
+            (60.0, 14.0, 1.0, 1.0),
+            (2.0, 2.0),
+            (&glyphs, 3),
+        )
+        .expect("left label");
+        let (left_b, _, _) = rasterize_label_image(
+            "HI",
+            &make_style(model::Align::Left),
+            Some(1),
+            (60.0, 14.0, 1.0, 1.0),
+            (2.0, 2.0),
+            (&glyphs, 3),
+        )
+        .expect("left label cached");
+        let (center, _, _) = rasterize_label_image(
+            "HI",
+            &make_style(model::Align::Center),
+            Some(1),
+            (60.0, 14.0, 1.0, 1.0),
+            (2.0, 2.0),
+            (&glyphs, 3),
+        )
+        .expect("center label");
+        let (right, _, _) = rasterize_label_image(
+            "HI",
+            &make_style(model::Align::Right),
+            Some(1),
+            (60.0, 14.0, 1.0, 1.0),
+            (2.0, 2.0),
+            (&glyphs, 3),
+        )
+        .expect("right label");
+
+        assert!(
+            Arc::ptr_eq(&left_a, &left_b),
+            "identical (FontKey, Align) must reuse cached raster"
+        );
+        assert_ne!(
+            left_a.id(),
+            center.id(),
+            "Align::Left and Align::Center must not collide in rendered label cache"
+        );
+        assert_ne!(
+            center.id(),
+            right.id(),
+            "Align::Center and Align::Right must not collide in rendered label cache"
+        );
+
+        let first_lit_x = |img: &Image| -> usize {
+            img.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p[3] > 0)
+                .map(|(idx, _)| idx % img.width as usize)
+                .min()
+                .expect("lit pixel")
+        };
+        assert!(first_lit_x(&left_a) < first_lit_x(&center));
+        assert!(first_lit_x(&center) < first_lit_x(&right));
+
+        // Non-finite or oversized dimensions must return None cleanly without overflowing or allocating.
+        for bad_geom in [
+            (f64::NAN, 14.0, 1.0, 1.0),
+            (60.0, f64::INFINITY, 1.0, 1.0),
+            (20_000.0, 14.0, 1.0, 1.0),
+            (60.0, 14.0, -1.0, 1.0),
+        ] {
+            assert!(
+                rasterize_label_image(
+                    "HI",
+                    &make_style(model::Align::Left),
+                    Some(1),
+                    bad_geom,
+                    (2.0, 2.0),
+                    (&glyphs, 3),
+                )
+                .is_none(),
+                "invalid label geometry {bad_geom:?} must be rejected safely"
+            );
+        }
+    }
 }

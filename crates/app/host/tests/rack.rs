@@ -503,6 +503,7 @@ fn effect_plan(store: &mut Store, init: u16, note: u16) -> Plan {
         gain: 1.0,
         octaves: 0.0,
         q_octaves: 0.0,
+        band_2v1: false,
     };
     let ty = |id, effect| ir::SlotType {
         id,

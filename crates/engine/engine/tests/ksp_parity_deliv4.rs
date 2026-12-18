@@ -599,6 +599,7 @@ fn start_criteria_voice_group_comp_and_filter_ladder_hq_dispatch() {
                 gain: 1.0,
                 octaves: 0.0,
                 q_octaves: 0.0,
+                band_2v1: false,
             }),
         }),
     ];

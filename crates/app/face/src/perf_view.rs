@@ -187,7 +187,6 @@ fn control(name: String, kind: ControlKind, v: &Json, parent: Option<&str>) -> V
         set("HIDE", hide);
     }
     let t = v.at("text");
-    // Custom font names need the script's font registry: reported, not mapped.
     for (state, name) in [
         ("off", "FONT_TYPE"),
         ("on", "FONT_TYPE_ON"),
@@ -203,6 +202,20 @@ fn control(name: String, kind: ControlKind, v: &Json, parent: Option<&str>) -> V
         };
         if let Some(f) = int(font.at("type")) {
             set(name, f);
+        } else if let Some(s) = nonempty(font.at("type"))
+            .or_else(|| nonempty(font.at("name")))
+            .or_else(|| nonempty(font))
+        {
+            if let Ok(f) = s.trim().parse::<i32>() {
+                set(name, f);
+            } else {
+                texts.push((par(name), s.to_owned()));
+            }
+        }
+        if state == "off"
+            && let Some(a) = int(font.at("alignment"))
+        {
+            set("TEXT_ALIGNMENT", a);
         }
     }
     if let Some(shift) = t.at("shiftOnPress").as_bool() {
@@ -346,5 +359,36 @@ mod tests {
                 .contains(&("$CONTROL_PAR_TEXT".into(), String::new()))
         );
         assert_eq!(view.skipped, ["odd: control type 42"]);
+    }
+
+    #[test]
+    fn parses_nckp_string_and_numeric_font_names_across_states() {
+        let view = parse(
+            br#"{"value":{"performanceView":{"controls":[
+              {"index":1,"value":{"common":{"id":"btn"},
+                "text":{"string":"FX","font":{"type":"Noire_12","alignment":2},
+                "fonts":{"on":{"type":"Noire_12_On"},"hoverOff":{"name":"14"}}}}}
+            ]}}}"#,
+        )
+        .unwrap();
+        let [btn] = view.controls.as_slice() else {
+            panic!("{:?}", view.controls);
+        };
+        assert!(
+            btn.texts
+                .contains(&("$CONTROL_PAR_FONT_TYPE".into(), "Noire_12".into()))
+        );
+        assert!(
+            btn.texts
+                .contains(&("$CONTROL_PAR_FONT_TYPE_ON".into(), "Noire_12_On".into()))
+        );
+        assert!(
+            btn.ints
+                .contains(&("$CONTROL_PAR_FONT_TYPE_OFF_HOVER".into(), 14))
+        );
+        assert!(
+            btn.ints
+                .contains(&("$CONTROL_PAR_TEXT_ALIGNMENT".into(), 2))
+        );
     }
 }

@@ -67,19 +67,23 @@ pub struct Shape {
     pub ladder: Option<LadderKind>,
     pub damping: [f32; 3],
     pub gain: f32,
+    /// Scales cascaded band-pass stages by `2^stages` (`(2·v₁)^N` 0 dB center tap law).
+    pub band_2v1: bool,
 }
 
-/// Applies band-pass compensation for every cascaded two-pole stage after the first.
-fn cascade_gain(pass: Pass, stages: u8, damping: [f32; 3], gain: f32) -> f64 {
-    let extra = if pass == Pass::Band {
+/// Applies band-pass compensation across cascaded two-pole stages.
+fn cascade_gain(pass: Pass, stages: u8, damping: [f32; 3], gain: f32, band_2v1: bool) -> f64 {
+    let extra = if pass != Pass::Band {
+        1.0
+    } else if band_2v1 {
+        f64::from(1u32 << stages.clamp(1, 3))
+    } else {
         damping
             .iter()
             .take(usize::from(stages))
             .skip(1)
             .map(|&k| f64::from(k))
             .product()
-    } else {
-        1.0
     };
     f64::from(gain) * extra
 }
@@ -194,6 +198,7 @@ pub fn sections(shape: &Shape, rate: u32) -> Vec<Biquad> {
             shape.stages,
             shape.damping,
             shape.gain,
+            shape.band_2v1,
         ));
     }
     out
@@ -709,7 +714,13 @@ impl Svf {
         let ramping = self.is_ramping();
         let (end_g, end_damping, end_gain, next_ramp_left) = self.span_ramp_end(io.len());
         let c_end = stage_c(end_g, end_damping);
-        let end_cascade = cascade_gain(pass, self.shape.stages, end_damping, end_gain);
+        let end_cascade = cascade_gain(
+            pass,
+            self.shape.stages,
+            end_damping,
+            end_gain,
+            self.shape.band_2v1,
+        );
         macro_rules! dispatch {
             ($ramp:expr, $c0:expr, $gains:expr) => {{
                 macro_rules! arm {
@@ -731,8 +742,13 @@ impl Svf {
         }
         if ramping {
             let c0 = stage_c(self.prev_g, self.prev_damping);
-            let start_cascade =
-                cascade_gain(pass, self.shape.stages, self.prev_damping, self.prev_gain);
+            let start_cascade = cascade_gain(
+                pass,
+                self.shape.stages,
+                self.prev_damping,
+                self.prev_gain,
+                self.shape.band_2v1,
+            );
             dispatch!(true, c0, [start_cascade, end_cascade]);
         } else {
             dispatch!(false, c_end, [end_cascade, end_cascade]);
@@ -788,8 +804,46 @@ impl Svf {
                 _ => self.ladder = shape.ladder.and_then(|kind| self.kernel(kind)),
             }
         }
-        let coeff_changed =
-            shape.damping != self.shape.damping || (shape.gain - self.shape.gain).abs() > 1e-9;
+        if shape.stages > self.shape.stages
+            && let Some(hi) = self
+                .state
+                .get_mut(usize::from(self.shape.stages)..usize::from(shape.stages))
+        {
+            hi.fill([[0.0; 2]; 2]);
+        }
+        if self.shape.pass == Pass::Band
+            && shape.pass == Pass::Band
+            && shape.stages > 0
+            && shape.stages <= self.shape.stages
+            && (shape.band_2v1 != self.shape.band_2v1 || shape.stages < self.shape.stages)
+        {
+            let drop_k: f64 = self
+                .prev_damping
+                .get(usize::from(shape.stages)..usize::from(self.shape.stages))
+                .unwrap_or(&[])
+                .iter()
+                .map(|&k| f64::from(k).max(1e-6))
+                .product();
+            let old_cg = cascade_gain(
+                self.shape.pass,
+                self.shape.stages,
+                self.prev_damping,
+                self.prev_gain,
+                self.shape.band_2v1,
+            );
+            let unit_cg = cascade_gain(
+                shape.pass,
+                shape.stages,
+                self.prev_damping,
+                1.0,
+                shape.band_2v1,
+            );
+            self.prev_gain = (old_cg / (unit_cg * drop_k).max(1e-12)) as f32;
+        }
+        let coeff_changed = shape.damping != self.shape.damping
+            || (shape.gain - self.shape.gain).abs() > 1e-9
+            || shape.band_2v1 != self.shape.band_2v1
+            || shape.stages != self.shape.stages;
         self.shape = shape;
         if coeff_changed && self.g > 0.0 {
             self.ramp_left = self.ramp_frames();
@@ -800,7 +854,6 @@ impl Svf {
         }
         true
     }
-
     /// Moves the stages' damping `k` (`1/Q`) without touching the state.
     pub fn set_damping(&mut self, damping: [f32; 3]) {
         if damping != self.shape.damping {
@@ -1227,8 +1280,8 @@ impl Svf {
             filters.iter_mut().zip(io.iter_mut()).zip(ends.iter())
         {
             let s = &f.shape;
-            let prev = cascade_gain(s.pass, s.stages, f.prev_damping, f.prev_gain);
-            let tgt = cascade_gain(s.pass, s.stages, end_damping, end_gain);
+            let prev = cascade_gain(s.pass, s.stages, f.prev_damping, f.prev_gain, s.band_2v1);
+            let tgt = cascade_gain(s.pass, s.stages, end_damping, end_gain, s.band_2v1);
             let ramp = f.prev_g > 0.0 && (prev - tgt).abs() > 1e-12;
             (f.prev_g, f.prev_damping, f.prev_gain, f.ramp_left) =
                 (end_g, end_damping, end_gain, next_ramp_left);
@@ -1298,6 +1351,7 @@ mod tests {
                 ladder: Some(LadderKind::OnePole),
                 damping: [2.0; 3],
                 gain: 1.0,
+                band_2v1: false,
             });
             filter.set_cutoff(5000.0, 48_000);
             let mut samples = [[1.0, 0.0], [0.0; 2], [0.0; 2]];
@@ -1334,6 +1388,7 @@ mod tests {
             ladder: None,
             damping: [k; 3],
             gain: 1.0,
+            band_2v1: false,
         }
     }
 
@@ -1473,6 +1528,7 @@ mod tests {
                 ladder: None,
                 damping: [1.0, 2.0, 1.0],
                 gain: 1.0,
+                band_2v1: false,
             });
             f.set_cutoff(1000.0, 48_000);
             f
@@ -1604,6 +1660,7 @@ mod tests {
                 ladder: None,
                 damping: [k; 3],
                 gain,
+                band_2v1: false,
             });
             f.set_cutoff(hz, 48_000);
             assert!(f.is_lp2_simd_eligible());
@@ -1661,6 +1718,7 @@ mod tests {
                 ladder: None,
                 damping,
                 gain,
+                band_2v1: false,
             });
             f.set_cutoff(hz, 48_000);
             assert!(f.is_lp2_simd_eligible());
@@ -1720,6 +1778,7 @@ mod tests {
                     ladder: None,
                     damping,
                     gain,
+                    band_2v1: false,
                 });
                 f.set_cutoff(hz, 48_000);
                 assert!(f.is_full_simd_eligible());
@@ -1873,6 +1932,7 @@ mod tests {
                 ladder: None,
                 damping,
                 gain,
+                band_2v1: false,
             });
             f.set_cutoff(hz, 48_000);
             f
@@ -1937,6 +1997,7 @@ mod tests {
             ladder: None,
             damping: [0.35, 0.35, 1.0],
             gain: 0.25,
+            band_2v1: false,
         };
         let mut f_scalar = Svf::new(s);
         f_scalar.set_cutoff(s.hz, 48_000);
@@ -2023,6 +2084,7 @@ mod tests {
                 ladder: None,
                 damping: [0.3, 0.3, 1.0],
                 gain: 1.0,
+                band_2v1: false,
             });
             f.set_cutoff(150.0, 48_000);
             f
@@ -2145,6 +2207,7 @@ mod tests {
                 ladder: Some(before),
                 damping: [0.8, 0.8, 1.0],
                 gain: 1.0,
+                band_2v1: false,
             };
             let mut f = Svf::new(s);
             f.set_cutoff(1200.0, 96_000);
@@ -2167,6 +2230,120 @@ mod tests {
                 "{name}: retune zeroed integrators (ring_peak={ring_peak})"
             );
         }
+    }
+
+    #[test]
+    fn band_2v1_restores_unity_center_gain_and_ramps_click_free_across_splits() {
+        for stages in [1u8, 2, 3] {
+            let s = Shape {
+                damping: [2.0; 3],
+                gain: 1.0,
+                band_2v1: true,
+                ..shape(Pass::Band, stages)
+            };
+            assert!(
+                gain_db(&s, 1000.0).abs() < 0.05,
+                "stages={stages} band_2v1 center={} dB",
+                gain_db(&s, 1000.0)
+            );
+        }
+        let s0 = Shape {
+            pass: Pass::Band,
+            hz: 900.0,
+            stages: 2,
+            ladder: None,
+            damping: [2.0, 2.0, 2.0],
+            gain: 1.0,
+            band_2v1: false,
+        };
+        let s1 = Shape {
+            hz: 1200.0,
+            damping: [0.5, 0.83, 2.0],
+            gain: 0.4,
+            band_2v1: true,
+            ..s0
+        };
+        let src: Vec<[f32; 2]> = (0..128)
+            .map(|i| {
+                let v = (i as f32 * 0.13).sin() * 0.5;
+                [v, -0.7 * v]
+            })
+            .collect();
+        let mut f_whole = Svf::new(s0);
+        f_whole.set_cutoff(s0.hz, 48_000);
+        let mut warm = src.clone();
+        f_whole.process(&mut warm);
+        let last_warm = warm[127][0];
+        let mut f_split = f_whole.clone();
+        let mut f_batch = std::array::from_fn(|_| f_whole.clone());
+        let mut f_batch_split = std::array::from_fn(|_| f_whole.clone());
+
+        f_whole.retune(s1, 48_000);
+        f_split.retune(s1, 48_000);
+        for fb in &mut f_batch {
+            fb.retune(s1, 48_000);
+        }
+        for fb in &mut f_batch_split {
+            fb.retune(s1, 48_000);
+        }
+        let mut out_whole = src.clone();
+        f_whole.process(&mut out_whole);
+
+        let mut out_split = src.clone();
+        let mut b_split_bufs: [Vec<[f32; 2]>; 4] = std::array::from_fn(|_| src.clone());
+        let mut off = 0usize;
+        while off < out_split.len() {
+            let end = (off + 7).min(out_split.len());
+            f_split.process(&mut out_split[off..end]);
+            let [f0, f1, f2, f3] = &mut f_batch_split;
+            let [b0, b1, b2, b3] = &mut b_split_bufs;
+            Svf::process_4_full_batch(
+                [f0, f1, f2, f3],
+                [
+                    &mut b0[off..end],
+                    &mut b1[off..end],
+                    &mut b2[off..end],
+                    &mut b3[off..end],
+                ],
+            );
+            off = end;
+        }
+        let step0 = (out_split[0][0] - last_warm).abs();
+        assert!(
+            step0 < 0.08,
+            "band_2v1 retune snapped at frame 0 across 7-sample split: last_warm={last_warm}, out0={}, step0={step0}",
+            out_split[0][0]
+        );
+        let split_err = out_split
+            .iter()
+            .zip(&b_split_bufs[0])
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(
+            split_err < 1e-4,
+            "band_2v1 split scalar vs batch4 err={split_err:e}"
+        );
+
+        let mut b_bufs: [Vec<[f32; 2]>; 4] = std::array::from_fn(|_| src.clone());
+        {
+            let [f0, f1, f2, f3] = &mut f_batch;
+            let [b0, b1, b2, b3] = &mut b_bufs;
+            Svf::process_4_full_batch(
+                [f0, f1, f2, f3],
+                [
+                    b0.as_mut_slice(),
+                    b1.as_mut_slice(),
+                    b2.as_mut_slice(),
+                    b3.as_mut_slice(),
+                ],
+            );
+        }
+        let batch_err = out_whole
+            .iter()
+            .zip(&b_bufs[0])
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(batch_err < 1e-4, "band_2v1 batch4 err={batch_err:e}");
     }
 }
 

@@ -769,8 +769,9 @@ pub(crate) struct Slot {
     pub(super) start: usize,
     pub(super) end: usize,
     pub(super) inner: usize,
-    reads: Vec<String>,
-    open: bool,
+    pub(super) reads: Vec<String>,
+    pub(super) open: bool,
+    pub(super) rebound: bool,
     z: i32,
     parent: Option<ui::WidgetRef>,
 }
@@ -816,6 +817,7 @@ pub(super) fn place(n: &Node, k: usize, r: ui::Rect, env: Env, bld: &mut Builder
         inner: 0,
         reads: n.reads.clone(),
         open: true,
+        rebound: false,
         z: 0,
         parent: None,
     });
@@ -955,6 +957,27 @@ pub(super) fn splice(
     })
 }
 
+const MAX_SLOT_GESTURE_DEPTH: usize = 16;
+
+fn subtree_has_drag_in_slot(node: &Node, max_mod: usize, depth: usize) -> bool {
+    let mods = node.mods.get(..max_mod).unwrap_or(&node.mods);
+    for (name, args) in mods.iter().rev() {
+        match name.as_str() {
+            "disabled" if !matches!(args.first(), Some(Prop::Bool(false))) => return false,
+            "hidden" if matches!(args.first(), Some(Prop::Bool(true)) | None) => return false,
+            "on_drag_gesture" => return true,
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        return false;
+    }
+    node.children
+        .iter()
+        .filter(|c| c.instance.is_none())
+        .any(|c| subtree_has_drag_in_slot(c, c.mods.len(), depth - 1))
+}
+
 fn place_layer(n: &Node, k: usize, r: ui::Rect, env: Env, bld: &mut Builder<'_>) {
     let Some((m, args)) = k.checked_sub(1).and_then(|i| n.mods.get(i)) else {
         return primitive(n, r, env, bld);
@@ -1048,7 +1071,10 @@ fn place_layer(n: &Node, k: usize, r: ui::Rect, env: Env, bld: &mut Builder<'_>)
         }
         "on_drag_gesture" | "on_tap_gesture" | "on_hover_gesture" | "on_wheel_gesture" => {
             if !inner_env.disabled {
-                gesture(bld, m, args, r);
+                let slot_has_drag = m == "on_wheel_gesture"
+                    && (n.mods.iter().any(|(name, _)| name == "on_drag_gesture")
+                        || subtree_has_drag_in_slot(n, k - 1, MAX_SLOT_GESTURE_DEPTH));
+                gesture(bld, m, args, r, slot_has_drag);
             }
             place_layer(n, k - 1, r, inner_env, bld);
             return;
@@ -2447,6 +2473,222 @@ mod tests {
         assert!(
             drag_pos > last_visual_pos,
             "interactive gesture ({drag_pos}) must sit above decorative overlays ({last_visual_pos})"
+        );
+    }
+
+    #[test]
+    fn drag_and_wheel_on_ranged_slot_emit_one_knob_and_child_switch_never_steals_it() {
+        let mut ui = ui::Interface::default();
+        let mut cutoff = ui::Widget::new(
+            "$Cutoff",
+            ui::PageRef(0),
+            ui::Rect::new(0, 0, 50, 50),
+            ui::Kind::Knob {
+                range: ui::Range {
+                    min: 0.0,
+                    max: 100.0,
+                    step: Some(1.0),
+                    default: 0.0,
+                },
+                display: ui::Display::default(),
+            },
+        );
+        cutoff.hidden = true;
+        cutoff.source_id = Some(10);
+
+        let mut bypass = ui::Widget::new(
+            "$Bypass",
+            ui::PageRef(0),
+            ui::Rect::new(0, 0, 20, 20),
+            ui::Kind::Switch,
+        );
+        bypass.hidden = true;
+        bypass.source_id = Some(11);
+        ui.widgets.extend([cutoff, bypass]);
+
+        let frame_mod = |w: f64, h: f64| {
+            (
+                "frame",
+                vec![Prop::Table(vec![
+                    ("width".into(), Prop::Number(w)),
+                    ("height".into(), Prop::Number(h)),
+                ])],
+            )
+        };
+        let mut knob_body = node(
+            "Rectangle",
+            vec![
+                (
+                    "on_drag_gesture",
+                    vec![Prop::Table(vec![("update".into(), Prop::Callback(2))])],
+                ),
+                (
+                    "on_wheel_gesture",
+                    vec![Prop::Table(vec![("update".into(), Prop::Callback(3))])],
+                ),
+                (
+                    "on_tap_gesture",
+                    vec![Prop::Table(vec![("double".into(), Prop::Callback(4))])],
+                ),
+                frame_mod(48.0, 48.0),
+            ],
+            Vec::new(),
+        );
+        knob_body.instance = Some("0.knob".into());
+        knob_body.reads = vec!["Cutoff".into()];
+
+        // Child switch inside an outer ranged slot must NOT climb up and steal Cutoff.
+        let mut inner_switch = node(
+            "Rectangle",
+            vec![
+                (
+                    "on_drag_gesture",
+                    vec![Prop::Table(vec![("update".into(), Prop::Callback(8))])],
+                ),
+                frame_mod(24.0, 24.0),
+            ],
+            Vec::new(),
+        );
+        inner_switch.instance = Some("0.switch".into());
+        inner_switch.reads = vec!["Bypass".into()];
+
+        let mut root = node(
+            "HStack",
+            vec![frame_mod(120.0, 60.0)],
+            vec![knob_body, inner_switch],
+        );
+        root.instance = Some("0".into());
+        root.reads = vec!["Cutoff".into()];
+
+        let picture = |_: &str| None;
+        let mut bld = Builder {
+            ui,
+            assets: std::collections::HashMap::new(),
+            styles: std::collections::HashMap::new(),
+            picture: &picture,
+            nui: Vec::new(),
+        };
+        lower(
+            &root,
+            ui::Size {
+                width: 120.0,
+                height: 60.0,
+            },
+            &mut bld,
+        );
+
+        let visible_knobs: Vec<_> = bld
+            .ui
+            .widgets
+            .iter()
+            .filter(|w| !w.hidden && matches!(w.kind, ui::Kind::Knob { .. }))
+            .collect();
+        assert_eq!(
+            visible_knobs.len(),
+            1,
+            "RotarySlider with drag + wheel must emit exactly one rebound Knob, got {}",
+            visible_knobs.len()
+        );
+        assert_eq!(visible_knobs[0].source_id, Some(10));
+        assert!(
+            !bld.ui
+                .widgets
+                .iter()
+                .any(|w| w.name.starts_with(super::super::WHEEL)),
+            "ranged control with drag + wheel must not emit a duplicate blocking wheel button"
+        );
+        assert!(
+            bld.ui
+                .widgets
+                .iter()
+                .any(|w| w.name.starts_with(super::super::DRAG) && w.name.contains(" 8 ")),
+            "inner switch slot must keep its own Lua drag callback instead of stealing Cutoff"
+        );
+    }
+
+    #[test]
+    fn outer_wheel_container_does_not_steal_ranged_slot_from_inner_drag_child() {
+        let mut ui = ui::Interface::default();
+        let mut cutoff = ui::Widget::new(
+            "$Cutoff",
+            ui::PageRef(0),
+            ui::Rect::new(0, 0, 48, 48),
+            ui::Kind::Knob {
+                range: ui::Range {
+                    min: 0.0,
+                    max: 100.0,
+                    step: Some(1.0),
+                    default: 50.0,
+                },
+                display: ui::Display::default(),
+            },
+        );
+        cutoff.hidden = true;
+        cutoff.source_id = Some(10);
+        ui.widgets.push(cutoff);
+
+        let frame_mod = |w: f64, h: f64| {
+            (
+                "frame",
+                vec![Prop::Table(vec![
+                    ("width".into(), Prop::Number(w)),
+                    ("height".into(), Prop::Number(h)),
+                ])],
+            )
+        };
+        let inner_drag = node(
+            "Rectangle",
+            vec![
+                (
+                    "on_drag_gesture",
+                    vec![Prop::Table(vec![("update".into(), Prop::Callback(2))])],
+                ),
+                frame_mod(48.0, 48.0),
+            ],
+            Vec::new(),
+        );
+        let mut outer_wheel = node(
+            "VStack",
+            vec![
+                (
+                    "on_wheel_gesture",
+                    vec![Prop::Table(vec![("update".into(), Prop::Callback(1))])],
+                ),
+                frame_mod(120.0, 60.0),
+            ],
+            vec![inner_drag],
+        );
+        outer_wheel.instance = Some("0".into());
+        outer_wheel.reads = vec!["Cutoff".into()];
+
+        let picture = |_: &str| None;
+        let mut bld = Builder {
+            ui,
+            assets: std::collections::HashMap::new(),
+            styles: std::collections::HashMap::new(),
+            picture: &picture,
+            nui: Vec::new(),
+        };
+        lower(
+            &outer_wheel,
+            ui::Size {
+                width: 120.0,
+                height: 60.0,
+            },
+            &mut bld,
+        );
+
+        let visible_knobs: Vec<_> = bld
+            .ui
+            .widgets
+            .iter()
+            .filter(|w| !w.hidden && matches!(w.kind, ui::Kind::Knob { .. }))
+            .collect();
+        assert_eq!(visible_knobs.len(), 1);
+        assert_eq!(
+            (visible_knobs[0].rect.width, visible_knobs[0].rect.height),
+            (48.0, 48.0),
+            "descendant on_drag_gesture must own RangedSlot instead of outer 120x60 wheel container"
         );
     }
 }

@@ -58,7 +58,7 @@ fn b_robotizer(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> {
 #[rustfmt::skip]
 fn b_talk_box(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> { Some(eff(ir::EffectKind::Formant(ir::Formant::physical(p(v, 3, 0.0) / 4.0, p(v, 0, 2.0) / 5.0, (p(v, 1, 1000.0).clamp(20.0, 20_000.0).log2() - 6.0) / 8.0, p(v, 2, 0.0) > 0.5)), c, 1.0, 0.0)) }
 #[rustfmt::skip]
-fn b_rez(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> { let pass = match p(v, 3, 0.0).round() as i32 { 1 => ir::Pass::High, 2 => ir::Pass::Band, 3 => ir::Pass::Notch, _ => ir::Pass::Low }; Some(eff(ir::EffectKind::Filter(mk_filter(pass, p(v, 1, 1000.0), 2, None, (1.0 / p(v, 0, 2.0).max(0.2)).clamp(0.04, 2.0), 1.0)), c, 1.0, 0.0)) }
+fn b_rez(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> { let (pass, k) = (match p(v, 3, 0.0).round() as i32 { 1 => ir::Pass::High, 2 => ir::Pass::Band, 3 => ir::Pass::Notch, _ => ir::Pass::Low }, (1.0 / p(v, 0, 2.0).max(0.2)).clamp(0.04, 2.0)); Some(eff(ir::EffectKind::Filter(mk_filter(pass, p(v, 1, 1000.0), 2, None, k, if pass == ir::Pass::Band { k } else { 1.0 })), c, 1.0, 0.0)) }
 
 #[rustfmt::skip]
 pub static HARMONIC_RESONATORS: UviModule = UviModule { id: ids::HARMONIC_RESONATORS, tag: "HarmonicResonators", report: harmonic_resonators_report, build_effect: b_harmonic_resonators,

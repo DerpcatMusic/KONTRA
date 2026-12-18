@@ -38,8 +38,21 @@ const BROWSER_SHARE: f64 = 0.25;
 /// Interface scales on offer, in percent.
 pub const SCALES: [u32; 7] = [50, 67, 75, 100, 125, 150, 200];
 
-/// Library face scales on offer: 0 = fit rack width, or fixed scale.
-pub const FACE_SCALES: [f64; 4] = [0., 1., 1.5, 2.];
+/// Library face scales on offer: 0 = smooth fit, or fixed zoom preset.
+/// Indices `0..=3` preserve existing saved state and test contracts (`0=Fit`, `1=100%`, `2=150%`, `3=200%`),
+/// with `4=50%`, `5=75%`, and `6=125%` ordered monotonically in the Settings menu via [`FACE_SCALE_MENU`].
+pub const FACE_SCALES: [f64; 7] = [0., 1., 1.5, 2., 0.5, 0.75, 1.25];
+
+/// Display order `(face_scale_index, label)` for the Settings zoom dropdown.
+pub const FACE_SCALE_MENU: [(usize, &str); 7] = [
+    (0, "Fit"),
+    (4, "50%"),
+    (5, "75%"),
+    (1, "100%"),
+    (6, "125%"),
+    (2, "150%"),
+    (3, "200%"),
+];
 
 /// Compile-time build metadata shown in About.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

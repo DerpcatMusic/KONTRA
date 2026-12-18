@@ -14,6 +14,7 @@ kontra-prepare = { path = "../../engine/prepare" }
 kontra-format = { path = "../../format/common" }
 kontra-format-ample = { path = "../../format/ample" }
 kontra-format-decentsampler = { path = "../../format/decentsampler" }
+kontra-format-hydrogen = { path = "../../format/hydrogen" }
 kontra-format-kontakt = { path = "../../format/kontakt" }
 kontra-format-native = { path = "../../format/native" }
 kontra-format-sf2 = { path = "../../format/sf2" }

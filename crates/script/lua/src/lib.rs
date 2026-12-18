@@ -64,6 +64,8 @@ thread_local! {
     static DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
     /// The interrupt asked the run to yield at its deadline.
     static SLICED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Nesting depth of synchronous `run(f)` child resumes on this thread.
+    static RUN_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// What a callback the editor started (a widget moved by a user, a route or a
@@ -83,6 +85,29 @@ pub fn dropped_params_total() -> u64 {
 /// Callbacks that may run or wait at once, each on a resident coroutine;
 /// spawned tasks take the [`kontra_vm::TASKS`] slots after them.
 const COROUTINES: usize = 256;
+/// High half of the 20-bit `CallbackId` space (`0x8_0000..=0xF_FFFF`), reserved
+/// for Lua `run()` and `spawn()` child coroutines so their IDs never collide
+/// with the engine's sequential callback IDs (`1, 2, ...`).
+const TASK_CB_BASE: u32 = 0x8_0000;
+const TASK_CB_MASK: u32 = 0x7_FFFF;
+const NON_EVENT_BIT: u64 = 1 << 31;
+
+const fn next_task_cb_id(next: &mut u32) -> u32 {
+    let id = (*next & TASK_CB_MASK) | TASK_CB_BASE;
+    *next = (next.wrapping_add(1) & TASK_CB_MASK) | TASK_CB_BASE;
+    id
+}
+
+const fn replace_callback_id(base_ctx: u64, cb_id: u32) -> u64 {
+    let id20 = (cb_id & 0xF_FFFF) as u64;
+    let cleared = base_ctx & !(0xF_FFFFu64 << 40);
+    let with_high = cleared | (id20 << 40);
+    if (base_ctx & NON_EVENT_BIT) != 0 {
+        (with_high & !0xFFFF_FFFFu64) | id20 | NON_EVENT_BIT
+    } else {
+        with_high
+    }
+}
 
 /// Sentinel widget index passed through `Engine::set_widget` to invoke UVI's
 /// `onLoadIntoSlot(slotIndex)` callback with a live [`HostApi`] when a program
@@ -167,25 +192,29 @@ pub fn compile(
     drop(load);
     let (lua, checkpoints) = built?;
     let defined = |name: &str| matches!(lua.globals().get::<Value>(name), Ok(Value::Function(_)));
+    let has_note = defined("onNote") || defined("onEvent");
     let callbacks = Callbacks {
         // Always: init pushes the levels the program tree sets.
         init: true,
-        note: defined("onNote") || defined("onEvent"),
-        release: defined("onRelease")
+        note: has_note,
+        release: has_note
+            || defined("onRelease")
             || defined("onEvent")
             || defined("onNoteDepressed")
             || source.contains("waitForRelease")
             || modules.values().any(|m| m.contains("waitForRelease")),
-        // Pitch bend, channel pressure, and program change reach scripts as controllers.
-        controller: [
-            "onController",
-            "onPitchBend",
-            "onAfterTouch",
-            "onProgramChange",
-            "onEvent",
-        ]
-        .into_iter()
-        .any(defined),
+        // Pitch bend, channel pressure, and program change reach scripts as controllers;
+        // scripts with note callbacks also track downstream CC64 sustain pedal state.
+        controller: has_note
+            || [
+                "onController",
+                "onPitchBend",
+                "onAfterTouch",
+                "onProgramChange",
+                "onEvent",
+            ]
+            .into_iter()
+            .any(defined),
         transport: defined("onTransport"),
         poly_at: defined("onPolyAfterTouch") || defined("onEvent"),
         midi_in: defined("onProgramChange") || defined("onEvent"),
@@ -378,12 +407,115 @@ impl Compiled {
                 }
             }
         }
-        // `__host`'s key exists from the start ([`set_host`]).
+        let lend = bridge::Lend::default();
+        // `__host`'s key exists from the start ([`set_host`]); `__begin_run`
+        // and `__end_run` are pre-allocated once so `run()` allocates no Rust
+        // closures when assigning a child coroutine's `CoId` / `CallbackId`
+        // before its initial `coroutine.resume`.
         if let Some(g) = &entries.globals {
             let _ = g.raw_set("__host", false);
             let _ = g.raw_set("__editing", false);
+            let lend_begin = lend.clone();
+            let checkpoints_begin = Arc::clone(&checkpoints);
+            if let Ok(begin_run) = lua.create_function(move |_, thread: Thread| {
+                let out = lend_begin.with(|lent| {
+                    let residents = COROUTINES.min(lent.slots.len());
+                    let free = (residents..lent.slots.len()).find(|&i| {
+                        lent.slots
+                            .get(i)
+                            .is_some_and(|s| matches!(s.running, Running::Idle))
+                    });
+                    let Some((i, slot)) = free.and_then(|i| Some((i, lent.slots.get_mut(i)?)))
+                    else {
+                        lent.faults.no_coroutine += 1;
+                        return (Value::Boolean(false), Value::Nil, Value::Nil, Value::Nil);
+                    };
+                    let Ok(index) = u16::try_from(i) else {
+                        lent.faults.no_coroutine += 1;
+                        return (Value::Boolean(false), Value::Nil, Value::Nil, Value::Nil);
+                    };
+                    let child_cb = next_task_cb_id(lent.next_cb_id);
+                    let child_ctx = replace_callback_id(lent.base_context, child_cb);
+                    slot.generation = slot.generation.wrapping_add(1);
+                    slot.waits = 0;
+                    slot.waiting = false;
+                    slot.cb_id = child_cb;
+                    slot.first = First::Nothing;
+                    slot.running = Running::Spawned(thread);
+                    slot.context = child_ctx;
+                    slot.ui = lent.ui;
+                    slot.used = u32::from(lent.ui);
+                    let prev_cb = lent.active_cb_id;
+                    lent.active_cb_id = child_cb;
+                    lent.context = child_ctx;
+                    RUN_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+                    let cp_before = checkpoints_begin.load(Ordering::Relaxed);
+                    (
+                        Value::Number(f64::from(index)),
+                        Value::Number(f64::from(slot.generation)),
+                        Value::Number(f64::from(prev_cb)),
+                        Value::Number(f64::from(cp_before)),
+                    )
+                });
+                Ok(out.unwrap_or((Value::Nil, Value::Nil, Value::Nil, Value::Nil)))
+            }) {
+                let _ = g.raw_set("__begin_run", begin_run);
+            }
+            let lend_end = lend.clone();
+            let scopes_end = entries.route_scopes.clone();
+            let checkpoints_end = Arc::clone(&checkpoints);
+            if let Ok(end_run) = lua.create_function(
+                move |_,
+                      (slot_idx, slot_gen, prev_cb, cp_before, suspended, ok): (
+                    u16,
+                    u16,
+                    u32,
+                    u32,
+                    bool,
+                    bool,
+                )| {
+                    RUN_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+                    let raw_sliced = SLICED.with(std::cell::Cell::take);
+                    let child_sliced = suspended && raw_sliced;
+                    let _ = lend_end.with(|lent| {
+                        lent.active_cb_id = prev_cb;
+                        lent.context = if prev_cb == 0 {
+                            lent.base_context
+                        } else {
+                            replace_callback_id(lent.base_context, prev_cb)
+                        };
+                        if let Some(slot) = lent.slots.get_mut(usize::from(slot_idx)).filter(|s| {
+                            s.generation == slot_gen && !matches!(s.running, Running::Idle)
+                        }) {
+                            if suspended {
+                                if child_sliced {
+                                    let spent = checkpoints_end
+                                        .load(Ordering::Relaxed)
+                                        .saturating_sub(cp_before);
+                                    slot.waiting = false;
+                                    slot.used = slot.used.saturating_add(spent).max(1);
+                                } else {
+                                    slot.waiting = true;
+                                }
+                            } else {
+                                if !ok
+                                    && let (Some(scopes), Running::Spawned(thread)) =
+                                        (&scopes_end, &slot.running)
+                                {
+                                    LuaMachine::clear_route_scope(scopes, thread);
+                                }
+                                slot.running = Running::Idle;
+                                slot.cb_id = 0;
+                                slot.waiting = false;
+                            }
+                        }
+                    });
+                    Ok(child_sliced)
+                },
+            ) {
+                let _ = g.raw_set("__end_run", end_run);
+            }
         }
-        let lend = bridge::Lend::default();
         let host = {
             let lend = lend.clone();
             // Fixed arity, so a call allocates nothing: an action and up
@@ -393,7 +525,7 @@ impl Compiled {
                 let n = args.iter().rposition(|v| !v.is_nil()).map_or(0, |n| n + 1);
                 let args = args.get(..n).unwrap_or_default();
                 Ok(lend
-                    .with(|lent| host_call(lua, lent.host, lent.context, args))
+                    .with(|lent| host_call(lua, lent.host, lent.context, lent.active_cb_id, args))
                     .unwrap_or(Value::Nil))
             })
             .ok()
@@ -410,6 +542,7 @@ impl Compiled {
             midi_flags: self.midi_flags,
             spawned: VecDeque::with_capacity(kontra_vm::TASKS),
             faults: Faults::default(),
+            next_cb_id: TASK_CB_BASE,
             runs: 0,
             gc_steps_left: 0,
             init_co: None,
@@ -705,6 +838,13 @@ fn sandbox() -> mlua::Result<(Lua, Arc<AtomicU32>, Arc<AtomicU32>)> {
             interrupt::set_past(true);
             if interrupt::can_yield() {
                 SLICED.with(|s| s.set(true));
+                if RUN_DEPTH.with(std::cell::Cell::get) > 0 {
+                    // Give `run(f)` in `prelude.lua` enough safepoints after
+                    // `coroutine.resume` unwinds to run `__end_run` and push
+                    // onto `__spawned` before the parent is checked again.
+                    interrupt::set_stride(interrupt::STRIDE);
+                    interrupt::set_past(false);
+                }
                 return Ok(mlua::VmState::Yield);
             }
         }
@@ -823,7 +963,7 @@ impl Drop for RunMode {
 }
 
 #[derive(Default)]
-struct Slot {
+pub(crate) struct Slot {
     /// The slot's own coroutine, built with the machine. A callback start
     /// resets it to the callback (Luau's `lua_resetthread`) instead of
     /// making a thread, so starting one allocates nothing.
@@ -833,6 +973,11 @@ struct Slot {
     first: First,
     generation: u16,
     waits: u32,
+    /// Currently parked on a `Step::Wait`, eligible for `stop_wait`.
+    waiting: bool,
+    /// Distinct 20-bit task `CallbackId` (`0x8_0000..=0xF_FFFF`) for `run()` /
+    /// `spawn()` child coroutines (`0` for resident top-level callbacks).
+    cb_id: u32,
     context: u64,
     /// Started by the editor, or spawned by a coroutine that was: it has
     /// [`UI_CHECKPOINTS`], not [`CHECKPOINTS`].
@@ -874,6 +1019,7 @@ struct Entries {
     globals: Option<Table>,
     spawned: Option<Table>,
     sync_external: Option<Function>,
+    reset_runtime: Option<Function>,
     midi_flags: Option<Table>,
     key_data_entry: Option<mlua::LuaString>,
     key_nrpn: Option<mlua::LuaString>,
@@ -893,6 +1039,7 @@ impl Entries {
             controls: g.get("__controls").ok(),
             spawned: g.get("__spawned").ok(),
             sync_external: g.get("__sync_external").ok(),
+            reset_runtime: g.get("__reset_runtime").ok(),
             midi_flags: g.get("__midi_flags").ok(),
             key_data_entry: lua.create_string("data_entry_as_cc").ok(),
             key_nrpn: lua.create_string("nrpn_as_cc").ok(),
@@ -921,6 +1068,8 @@ pub struct LuaMachine {
     midi_flags: MidiFlags,
     spawned: VecDeque<(CoId, Option<u64>)>,
     faults: Faults,
+    /// Monotonic 20-bit `CallbackId` generator for `run()` / `spawn()` tasks.
+    next_cb_id: u32,
     /// Runs of a callback or task, each resume one ([`Machine::runs`]).
     runs: u32,
     /// Remaining incremental GC steps to execute on subsequent blocks after
@@ -952,6 +1101,7 @@ impl LuaMachine {
             midi_flags: MidiFlags::default(),
             spawned: VecDeque::new(),
             faults: Faults::default(),
+            next_cb_id: TASK_CB_BASE,
             runs: 0,
             gc_steps_left: 0,
             init_co: None,
@@ -1027,6 +1177,8 @@ impl LuaMachine {
         let index = u16::try_from(i).ok()?;
         slot.generation = slot.generation.wrapping_add(1);
         slot.waits = 0;
+        slot.waiting = false;
+        slot.cb_id = 0;
         slot.running = running;
         slot.context = context;
         slot.ui = false;
@@ -1089,33 +1241,82 @@ impl LuaMachine {
         f(self.lua.as_ref()?, out)
     }
 
-    /// Moves the coroutines the run queued into slots.
+    /// Moves the coroutines the run queued into slots, preserving exact FIFO
+    /// start order across deferred `spawn()` threads and pre-registered `run()`
+    /// slots suspended on their first yield.
     fn collect_spawned(&mut self, context: u64, ui: bool) {
         let Some(queued) = self.entries.spawned.clone().filter(|q| q.raw_len() > 0) else {
             return;
         };
         for n in 1..=queued.raw_len() {
-            let (thread, waited) = match queued.raw_get::<Value>(n) {
-                Ok(Value::Thread(thread)) => (thread, None),
-                Ok(Value::Table(pair)) => match (pair.raw_get(1), pair.raw_get(2)) {
-                    (Ok(thread), Ok(micros)) => (thread, Some(micros)),
-                    _ => continue,
-                },
-                _ => continue,
-            };
-            let Some(co) = self.take(Running::Spawned(thread), None, context) else {
-                continue;
-            };
-            if let Some(slot) = self.slot(co) {
-                slot.ui = ui;
-                slot.used = u32::from(ui);
-            }
-            if self.spawned.len() < self.spawned.capacity() {
-                self.spawned
-                    .push_back((co, waited.map(|m: f64| m.max(0.0) as u64)));
-            } else {
-                self.faults.no_coroutine += 1;
-                self.cancel(co);
+            match queued.raw_get::<Value>(n) {
+                Ok(Value::Thread(thread)) => {
+                    let task_cb = next_task_cb_id(&mut self.next_cb_id);
+                    let task_ctx = replace_callback_id(context, task_cb);
+                    let Some(co) = self.take(Running::Spawned(thread), None, task_ctx) else {
+                        continue;
+                    };
+                    if let Some(slot) = self.slot(co) {
+                        slot.cb_id = task_cb;
+                        slot.ui = ui;
+                        slot.used = u32::from(ui);
+                    }
+                    if self.spawned.len() < self.spawned.capacity() {
+                        self.spawned.push_back((co, None));
+                    } else {
+                        self.faults.no_coroutine += 1;
+                        self.cancel(co);
+                    }
+                }
+                Ok(Value::Table(item)) => {
+                    if let (Ok(v_idx), Ok(v_micros), Ok(v_gen)) = (
+                        item.raw_get::<Value>(1),
+                        item.raw_get::<Value>(2),
+                        item.raw_get::<Value>(3),
+                    ) && let (Some(idx_f), Some(gen_f)) = (number(&v_idx), number(&v_gen))
+                    {
+                        let wait_us = match v_micros {
+                            Value::Boolean(false) => Some(None),
+                            other => number(&other).map(|m| Some(m.max(0.0) as u64)),
+                        };
+                        if let Some(wait_us) = wait_us {
+                            let co = CoId::new(idx_f as u16, gen_f as u16);
+                            if self.slot(co).is_none() {
+                                continue;
+                            }
+                            if self.spawned.len() < self.spawned.capacity() {
+                                self.spawned.push_back((co, wait_us));
+                            } else {
+                                self.faults.no_coroutine += 1;
+                                self.cancel(co);
+                            }
+                            continue;
+                        }
+                    }
+                    let (Ok(thread), Ok(micros)) =
+                        (item.raw_get::<Thread>(1), item.raw_get::<f64>(2))
+                    else {
+                        continue;
+                    };
+                    let task_cb = next_task_cb_id(&mut self.next_cb_id);
+                    let task_ctx = replace_callback_id(context, task_cb);
+                    let Some(co) = self.take(Running::Spawned(thread), None, task_ctx) else {
+                        continue;
+                    };
+                    if let Some(slot) = self.slot(co) {
+                        slot.cb_id = task_cb;
+                        slot.waiting = true;
+                        slot.ui = ui;
+                        slot.used = u32::from(ui);
+                    }
+                    if self.spawned.len() < self.spawned.capacity() {
+                        self.spawned.push_back((co, Some(micros.max(0.0) as u64)));
+                    } else {
+                        self.faults.no_coroutine += 1;
+                        self.cancel(co);
+                    }
+                }
+                _ => {}
             }
         }
         let _ = queued.clear();
@@ -1162,7 +1363,7 @@ impl Machine for LuaMachine {
         let Some(slot) = self.slot(co) else {
             return Step::Done;
         };
-        let (context, ui, used) = (slot.context, slot.ui, slot.used);
+        let (context, ui, used, slot_cb_id) = (slot.context, slot.ui, slot.used, slot.cb_id);
         if ui && used > 0 && self.block_left.is_zero() {
             return Step::Yield;
         }
@@ -1172,6 +1373,7 @@ impl Machine for LuaMachine {
         let Some(slot) = self.slot(co) else {
             return Step::Done;
         };
+        slot.waiting = false;
         let first = std::mem::take(&mut slot.first);
         let resident = matches!(slot.running, Running::Resident);
         let thread = match &slot.running {
@@ -1193,6 +1395,7 @@ impl Machine for LuaMachine {
         };
         self.checkpoints.store(from, Ordering::Relaxed);
         SLICED.with(|s| s.set(false));
+        RUN_DEPTH.with(|d| d.set(0));
         let began = std::time::Instant::now();
         DEADLINE.with(|d| d.set(ui.then(|| began + self.block_left.max(MIN_SLICE))));
         let _mode = RunMode;
@@ -1201,7 +1404,16 @@ impl Machine for LuaMachine {
         let (Some(call), Some(globals)) = (&self.host, &self.entries.globals) else {
             return Step::Done;
         };
-        let mut lent = bridge::Lent { host, context };
+        let mut lent = bridge::Lent {
+            host,
+            slots: &mut self.slots,
+            faults: &mut self.faults,
+            next_cb_id: &mut self.next_cb_id,
+            base_context: context,
+            context,
+            ui,
+            active_cb_id: slot_cb_id,
+        };
         let resumed = self.lend.lend(&mut lent, || {
             set_host(&lua, globals, call)?;
             set_global(&lua, globals, "__editing", ui)?;
@@ -1218,6 +1430,7 @@ impl Machine for LuaMachine {
             self.block_left = self.block_left.saturating_sub(began.elapsed());
         }
         DEADLINE.with(|d| d.set(None));
+        RUN_DEPTH.with(|d| d.set(0));
         let sliced = SLICED.with(std::cell::Cell::take);
         self.sync_midi_flags();
         self.collect_spawned(context, ui);
@@ -1251,8 +1464,18 @@ impl Machine for LuaMachine {
             if resident {
                 slot.resident = Some(thread);
             }
-            if step == Step::Done && slot.generation == co.generation() {
-                slot.running = Running::Idle;
+            if slot.generation == co.generation() {
+                match step {
+                    Step::Wait(_) => {
+                        slot.waiting = true;
+                    }
+                    Step::Done => {
+                        slot.running = Running::Idle;
+                        slot.cb_id = 0;
+                        slot.waiting = false;
+                    }
+                    Step::Yield => {}
+                }
             }
         }
         if step == Step::Done && self.init_co == Some(co) {
@@ -1278,6 +1501,8 @@ impl Machine for LuaMachine {
                 Self::clear_route_scope(scopes, thread);
             }
             slot.running = Running::Idle;
+            slot.cb_id = 0;
+            slot.waiting = false;
         }
     }
 
@@ -1302,12 +1527,11 @@ impl Machine for LuaMachine {
     }
 
     fn stop_wait(&mut self, matches: &dyn Fn(u64) -> bool, _rest: bool) -> Option<(CoId, u32)> {
-        let (i, slot) = self
-            .slots
-            .iter_mut()
-            .enumerate()
-            .find(|(_, s)| !matches!(s.running, Running::Idle) && matches(s.context))?;
+        let (i, slot) = self.slots.iter_mut().enumerate().find(|(_, s)| {
+            !matches!(s.running, Running::Idle) && s.waiting && matches(s.context)
+        })?;
         let index = u16::try_from(i).ok()?;
+        slot.waiting = false;
         slot.waits = slot.waits.wrapping_add(1);
         Some((CoId::new(index, slot.generation), slot.waits))
     }
@@ -1489,7 +1713,7 @@ impl Machine for LuaMachine {
                 group,
                 stage,
                 value,
-            } => (4, group as i64, i64::from(stage), 0, 0, value),
+            } => (4, group as i64, i64::from(stage), -1, 0, value),
             kontra_vm::ExternalSync::Lfo {
                 group,
                 lfo,
@@ -1513,6 +1737,21 @@ impl Machine for LuaMachine {
         if f.call::<()>(args).is_ok() {
             self.runs = self.runs.wrapping_add(1);
             self.gc_steps_left = 4;
+        }
+    }
+
+    fn reset_state(&mut self) {
+        let _arena = self.arena.audio();
+        self.block_left = std::time::Duration::ZERO;
+        self.widget_run = false;
+        self.load_into_slot_run = false;
+        self.spawned.clear();
+        if let Some(q) = &self.entries.spawned {
+            let _ = q.clear();
+        }
+        if let Some(f) = &self.entries.reset_runtime {
+            self.checkpoints.store(0, Ordering::Relaxed);
+            let _ = f.call::<()>(());
         }
     }
 }
@@ -1562,7 +1801,13 @@ type Args = (
 );
 
 /// `__host(action, ...)`: numbers become int arguments, strings text ones.
-fn host_call(lua: &Lua, host: &mut dyn HostApi, context: u64, args: &[Value]) -> Value {
+fn host_call(
+    lua: &Lua,
+    host: &mut dyn HostApi,
+    context: u64,
+    active_cb_id: u32,
+    args: &[Value],
+) -> Value {
     let Some(action) = args
         .first()
         .and_then(number)
@@ -1570,6 +1815,9 @@ fn host_call(lua: &Lua, host: &mut dyn HostApi, context: u64, args: &[Value]) ->
     else {
         return Value::Nil;
     };
+    if action == Action::CallbackId && active_cb_id != 0 {
+        return Value::Number(f64::from(active_cb_id));
+    }
     let mut ints = [0i64; 12];
     let mut texts = [Text::EMPTY; 4];
     let (mut n_int, mut n_text) = (0, 0);
@@ -2188,12 +2436,20 @@ mod tests {
     #[test]
     fn an_endless_comparator_under_sort_ends_with_a_runaway_fault() {
         // Inside `table.sort` Luau cannot yield: past the slice only the
-        // count can end it.
+        // count can end it (if preempted before entering `table.sort`, resume into it).
         let source = "function onNote(e) table.sort({2, 1}, function() while true do end end) end";
         let mut machine = compile(source, &[], &[]).expect("compiles").machine();
         machine.stage_widget(0, 0.0, None);
         let co = machine.start(Callbacks::NOTE, 0).expect("start");
-        assert_eq!(machine.run(co, &mut Log(Vec::new())), Step::Done);
+        let mut step = Step::Yield;
+        for _ in 0..4 {
+            machine.begin_block();
+            step = machine.run(co, &mut Log(Vec::new()));
+            if step != Step::Yield {
+                break;
+            }
+        }
+        assert_eq!(step, Step::Done);
         assert_eq!(machine.faults().bad_code, 1);
         assert!(
             machine
@@ -3001,5 +3257,75 @@ mod tests {
         }
         machine.begin_block();
         assert_eq!(machine.gc_steps_left, 0);
+    }
+
+    #[test]
+    fn ui_run_child_timeslice_queues_yield_without_leaking_sliced_or_waiting() {
+        let source = r#"
+            function onNote(e)
+                run(function()
+                    local s = "a.b"
+                    for i = 1, 450000 do
+                        local x = string.sub(s, 1, string.find(s, "%.") - 1) .. tostring(i)
+                    end
+                    print("child_done")
+                end)
+                wait(25)
+                print("parent_done")
+            end
+        "#;
+        let compiled = compile(source, &[], &[]).expect("compiles");
+        let mut machine = compiled.machine();
+        machine.stage_widget(0, 0.0, None);
+        let parent = machine.start(Callbacks::NOTE, 0).expect("start parent");
+
+        machine.begin_block();
+        let mut log = Log(Vec::new());
+        // Parent called `wait(25)` after `run(f)` sliced: parent must report `Step::Wait(25_000)`,
+        // NOT a leaked `Step::Yield` from the child's deadline interrupt!
+        assert_eq!(machine.run(parent, &mut log), Step::Wait(25_000));
+
+        // Spawned child must be queued with `None` (next-block slice yield), NOT `Some(0)`!
+        let (child, wait_us) = machine.spawned().expect("time-sliced run() child queued");
+        assert_eq!(
+            wait_us, None,
+            "Time-sliced run(f) child must queue (co, None), not Some(0)"
+        );
+        assert!(machine.spawned().is_none());
+
+        // Child is time-sliced (`slot.waiting == false`), so `stop_wait` on child context must NOT match it,
+        // while `parent` IS genuinely waiting on `wait(25)`.
+        let child_ctx = machine.context(child).expect("child ctx");
+        assert_eq!(
+            machine.stop_wait(&|ctx| ctx == child_ctx, false),
+            None,
+            "Time-sliced run(f) child must have slot.waiting == false"
+        );
+
+        // Resuming `child` in the same block (budget already 0) returns `Step::Yield` without running Lua.
+        let ran_before = machine.runs();
+        assert_eq!(machine.run(child, &mut log), Step::Yield);
+        assert_eq!(machine.runs(), ran_before);
+
+        // Across subsequent blocks, `child` resumes cleanly in slices until `Step::Done`.
+        let mut slices = 0;
+        loop {
+            machine.begin_block();
+            let step = machine.run(child, &mut log);
+            slices += 1;
+            if step != Step::Yield {
+                assert_eq!(step, Step::Done);
+                break;
+            }
+        }
+        assert!(slices >= 1);
+        assert_eq!(machine.faults().bad_code, 0);
+
+        // Finally resume `parent` after its 25 ms wait and confirm both finished cleanly.
+        machine.begin_block();
+        assert_eq!(machine.run(parent, &mut log), Step::Done);
+        assert_eq!(machine.faults().bad_code, 0);
+        let msgs = log.0.iter().filter(|(a, _)| *a == Action::Message).count();
+        assert_eq!(msgs, 2);
     }
 }

@@ -315,10 +315,13 @@ impl Fdn {
         }
         self.diffusion =
             (if sparse { 0.0 } else { 0.7 }) * finite_clamp(s.diffusion, 0.0, 1.0, 0.7);
-        self.damp = if frozen {
+        let d0 = 0.85 * damp_scale * finite_clamp(s.damping, 0.0, 1.0, 0.5);
+        self.damp = if frozen || d0 <= 0.0 {
             0.0
+        } else if (rate - 48_000.0).abs() < 0.5 {
+            d0
         } else {
-            0.85 * damp_scale * finite_clamp(s.damping, 0.0, 1.0, 0.5)
+            d0.clamp(0.0, 0.9999).powf(48_000.0 / rate.max(1.0))
         };
         self.high_cut = pole(finite_clamp(s.high_cut_hz, 100.0, 24_000.0, 20_000.0), rate);
         let mod_raw = finite_clamp(s.modulation_ms, 0.0, MAX_MODULATION_MS, 0.0);

@@ -7,7 +7,7 @@ use crate::physical::{render_bowed_modal, render_harmonic_resonator, render_pluc
 
 pub const MAX_ADDITIVE_PARTIALS: usize = 64;
 pub const MAX_UNISON_VOICES: usize = 8;
-pub const DELAY_LEN: usize = 2048;
+pub const DELAY_LEN: usize = 8192;
 pub const MODAL_COUNT: usize = 8;
 pub const RESONATOR_BANDS: usize = 6;
 

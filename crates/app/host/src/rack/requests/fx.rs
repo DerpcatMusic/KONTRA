@@ -10,6 +10,7 @@ fn base_filter(ladder: ir::Ladder) -> ir::EffectKind {
         gain: 1.0,
         octaves: 9.965_784,
         q_octaves: 0.0,
+        band_2v1: false,
     })
 }
 

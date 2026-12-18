@@ -114,7 +114,8 @@ pub(crate) fn render_pluck(
         (w.sc.wpos, w.sc.init) = (p_len & DELAY_MASK, true);
     }
 
-    let damp_lp = (0.08 + 0.88 * bright * (1.0 - 0.55 * hf_loss)).clamp(0.05, 0.98);
+    let base_damp = (0.08 + 0.88 * bright * (1.0 - 0.55 * hf_loss)).clamp(0.05, 0.98);
+    let damp_lp = (1.0 - (1.0 - base_damp).powf(48_000.0 / sr)).clamp(0.01, 0.995);
     let dec_s = 0.08 + 5.5 * decay * decay;
     for (i, frame) in out.iter_mut().enumerate() {
         let dt = (step_at(i as u64) / OSC_PERIOD).clamp(1.0 / (DELAY_LEN - 8) as f64, 0.4) as f32;
@@ -173,10 +174,13 @@ pub(crate) fn render_bowed_modal(
     let (b_pos, b_vol) = (c.v(2, 0.04, 0.48, 0.14), c.v(3, 0.0, 1.0, 0.35));
     let (br_vol, absorb) = (c.v(4, 0.0, 1.0, 0.85), c.v(5, 0.0, 1.0, 0.2));
     let (air_abs, decay) = (c.v(6, 0.0, 1.0, 0.2), c.v(7, 0.0, 1.0, 0.65));
-    let (fric_s, hyst_a) = (
-        1.5 + 4.5 * c.v(8, 0.05, 1.0, 0.5),
-        1.0 - c.v(9, 0.0, 0.95, 0.25) * 0.85,
-    );
+    let fric_s = 1.5 + 4.5 * c.v(8, 0.05, 1.0, 0.5);
+    let base_hyst = (1.0 - c.v(9, 0.0, 0.95, 0.25) * 0.85).clamp(0.05, 1.0);
+    let hyst_a = if base_hyst >= 0.9999 {
+        1.0
+    } else {
+        (1.0 - (1.0 - base_hyst).powf(48_000.0 / sr)).clamp(0.01, 1.0)
+    };
     let (inharm, tension) = (c.v(10, 0.0, 1.0, 0.02), c.v(11, 0.25, 4.0, 1.0).sqrt());
     let stroke_hz = c.v(12, 0.0, 16.0, 0.0);
     let body_hz = match c.u[0] {

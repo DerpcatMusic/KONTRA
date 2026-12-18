@@ -621,10 +621,94 @@ pub const DEFAULT_SEED: u32 = 1;
 /// Steps precomputed for a fast-repeat borrowing cycle (B12).
 pub const BORROW_STEPS: u8 = 32;
 
-/// One step of the pad's 32-bit wrapping LCG (B12) `[ref]`.
+/// One step of the pad's exact vendor LCG (B12) `[ref]`:
+/// `x <- (5_108_197 * x + 7_033_231) mod 15_485_863`.
 #[must_use]
 pub const fn lcg_next(state: u32) -> u32 {
-    state.wrapping_mul(LCG_MUL).wrapping_add(LCG_ADD) % LCG_MOD
+    (((LCG_MUL as u64) * (state as u64) + (LCG_ADD as u64)) % (LCG_MOD as u64)) as u32
+}
+
+/// In-layer take pick sequence of length `len` over `0..takes` (B12) `[ref]`.
+///
+/// Cursor `c` starts at `0`; each hit plays `c`, then advances by
+/// `1 + ((x >> 3) mod (takes - 1))` (wrapped mod `takes`) when `takes > 1` and
+/// `random` is on, never repeating the take just played, or by `1` in turn when
+/// `random` is off.
+#[must_use]
+pub fn take_sequence(takes: usize, random: bool, seed: u32, len: usize) -> Vec<usize> {
+    if takes == 0 || len == 0 {
+        return Vec::new();
+    }
+    let mut state = seed % LCG_MOD;
+    let mut cursor = 0usize;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        out.push(cursor);
+        if takes > 1 {
+            let step = if random {
+                state = lcg_next(state);
+                1 + ((state >> 3) as usize) % (takes - 1)
+            } else {
+                1
+            };
+            cursor = (cursor + step) % takes;
+        }
+    }
+    out
+}
+
+/// Deterministic permutation of `0..takes` ordered by first visit in the pad's
+/// B12 vendor-LCG [`take_sequence`] (identity `0..takes` when `!random` or
+/// `takes <= 2`).
+#[must_use]
+pub fn take_order(takes: usize, random: bool, seed: u32) -> Vec<usize> {
+    if !random || takes <= 2 {
+        return (0..takes).collect();
+    }
+    let mut seen = vec![false; takes];
+    let mut order = Vec::with_capacity(takes);
+    for idx in take_sequence(takes, true, seed, takes.saturating_mul(16)) {
+        if let Some(flag) = seen.get_mut(idx)
+            && !*flag
+        {
+            *flag = true;
+            order.push(idx);
+            if order.len() == takes {
+                return order;
+            }
+        }
+    }
+    for (idx, &was_seen) in seen.iter().enumerate() {
+        if !was_seen {
+            order.push(idx);
+        }
+    }
+    order
+}
+
+/// Continuous velocity multiplier (`0.0..=1.0`) for a `TailMute` / `TRANSMUTE`
+/// transition carrying fractional `loss` and/or `velloss` (B14, B15), or `None`
+/// when no attenuation applies. Clamps monotonically at `1.0` with no cliff.
+#[must_use]
+pub fn relay_velocity_scale(loss: Option<f64>, velloss: Option<f64>) -> Option<f32> {
+    let mut scale = 1.0_f64;
+    let mut touched = false;
+    if let Some(l) = loss.filter(|&v| v.is_finite() && v > 0.0) {
+        touched = true;
+        scale *= 1.0 - l.clamp(0.0, 1.0);
+    }
+    if let Some(vl) = velloss.filter(|&v| v.is_finite() && v > 0.0) {
+        touched = true;
+        scale *= 1.0 - vl.clamp(0.0, 1.0);
+    }
+    touched.then_some(scale as f32)
+}
+
+/// Scaled full-scale (`127`) MIDI relay velocity (`1..=127`) for a `TailMute` /
+/// `TRANSMUTE` transition carrying `loss` and/or `velloss` (B14, B15).
+#[must_use]
+pub fn relay_velocity(loss: Option<f64>, velloss: Option<f64>) -> Option<u8> {
+    relay_velocity_scale(loss, velloss).map(|s| (127.0 * s).round().clamp(1.0, 127.0) as u8)
 }
 
 /// Which layer a fast repeat plays during layer borrowing (B12).
@@ -689,7 +773,7 @@ pub fn borrow_sequence(
     let own_slots = i32::try_from(own.max(1)).unwrap_or(i32::MAX);
     let base_count = own_slots + i32::from(has_lower) + i32::from(has_upper);
     let base_off = if has_lower { -1 } else { 0 };
-    let mut state = seed;
+    let mut state = seed % LCG_MOD;
     let mut prev = BorrowPick::Own;
     let mut repeated = false;
     let mut out = Vec::with_capacity(len);
@@ -1422,5 +1506,44 @@ mod tests {
         let capped = borrow_from(&r, &few, on, None, true);
         assert!(!capped[hard - 1].contains(&hard));
         assert!(capped[hard].contains(&(hard - 1)));
+    }
+
+    #[test]
+    fn vendor_lcg_uses_exact_u64_modular_arithmetic_and_non_repeating_takes() {
+        // State 1_000 overflows u32 when multiplied by 5_108_197 (5_108_197_000 > u32::MAX);
+        // verify exact 64-bit modular step.
+        let want = ((5_108_197u64 * 1_000 + 7_033_231) % 15_485_863) as u32;
+        assert_eq!(lcg_next(1_000), want);
+
+        for n in 2..=7 {
+            let seq = take_sequence(n, true, DEFAULT_SEED, 64);
+            assert_eq!(seq[0], 0);
+            assert!(seq.iter().all(|&t| t < n));
+            assert!(
+                seq.windows(2).all(|w| w[0] != w[1]),
+                "n={n}: consecutive repeat in {seq:?}"
+            );
+            let order = take_order(n, true, DEFAULT_SEED);
+            let mut sorted = order.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..n).collect::<Vec<_>>());
+        }
+        assert_ne!(take_sequence(5, true, 1, 16), take_sequence(5, true, 7, 16));
+        assert_eq!(take_sequence(4, false, 1, 6), vec![0, 1, 2, 3, 0, 1]);
+
+        assert_eq!(relay_velocity_scale(None, None), None);
+        assert_eq!(relay_velocity_scale(Some(0.5), None), Some(0.5));
+        assert_eq!(relay_velocity_scale(Some(0.5), Some(0.25)), Some(0.375));
+        // Monotonic and continuous across `loss == 1.0` and `velloss == 1.0` (no jump > 1.0).
+        let s_99 = relay_velocity_scale(Some(0.99), None).unwrap();
+        let s_100 = relay_velocity_scale(Some(1.0), None).unwrap();
+        let s_101 = relay_velocity_scale(Some(1.01), None).unwrap();
+        assert!((s_99 - 0.01).abs() < 1e-6 && s_100 == 0.0 && s_101 == 0.0);
+        let vs_100 = relay_velocity_scale(None, Some(1.0)).unwrap();
+        let vs_101 = relay_velocity_scale(None, Some(1.01)).unwrap();
+        assert!(vs_100 == 0.0 && vs_101 == 0.0);
+        assert_eq!(relay_velocity(None, None), None);
+        assert_eq!(relay_velocity(Some(0.5), None), Some(64));
+        assert_eq!(relay_velocity(Some(0.5), Some(0.25)), Some(48));
     }
 }

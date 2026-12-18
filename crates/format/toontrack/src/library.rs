@@ -53,13 +53,12 @@ pub fn banks(dir: &Path) -> Vec<PathBuf> {
     out.into_iter().map(|(_, p)| p).collect()
 }
 
-/// `StackPack*` `ttfs` archive files in `dir`, sorted by name.
+/// `StackPack*` `ttfs` archive files in `dir` or `dir/Sounds`, sorted by path.
 #[must_use]
 pub fn stack_packs(dir: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+    let mut out: Vec<PathBuf> = [dir.to_path_buf(), dir.join("Sounds")]
         .into_iter()
-        .flatten()
-        .flatten()
+        .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
         .map(|e| e.path())
         .filter(|p| {
             p.is_file()
@@ -376,6 +375,17 @@ mod tests {
         let (sp_stats_src, sp_stats_got) = read_soundstats(&sp_dir).unwrap();
         assert!(sp_stats_src.ends_with("StackPack"));
         assert_eq!(sp_stats_got, stats_bytes);
+
+        // 3. EZX / SD3 `Sounds/StackPack*` layout (no loose `.obw` files).
+        let ezx_dir = root.join("ezx");
+        std::fs::create_dir_all(ezx_dir.join("Sounds")).unwrap();
+        std::fs::write(ezx_dir.join("Name"), b"\"EZX Lib\" EZX_LIB\n").unwrap();
+        std::fs::write(ezx_dir.join("Sounds/StackPack0"), &pack).unwrap();
+        assert!(is_library(&ezx_dir));
+        assert_eq!(bank_sources(&ezx_dir).len(), 1);
+        let (ezx_src, ezx_got) = read_soundstats(&ezx_dir).unwrap();
+        assert!(ezx_src.ends_with("StackPack0"));
+        assert_eq!(ezx_got, stats_bytes);
 
         std::fs::remove_dir_all(&root).unwrap();
     }

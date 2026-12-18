@@ -1,5 +1,5 @@
 //! Ten-character harmonic saturator with bass-preserving crossover and 3-band EQ.
-use crate::stage::ToneStack3;
+use crate::stage::{DcBlocker, ToneStack3};
 use kontra_dsp_core::math::{
     db_to_gain_f32 as db_to_lin, fast_exp_f32, fast_exp2_f32, fast_powf_pos_f32,
     fast_sin_cos_cycles_f32, fast_tanh_f32,
@@ -25,9 +25,9 @@ pub struct ColorSatSettings {
     pub mix: f32,
 }
 #[inline(always)]
-fn dc_tick_stereo(st: &mut [[f32; 2]; 2], [xl, xr]: [f32; 2]) -> [f32; 2] {
-    let yl = flush32((xl - st[0][0]).algebraic_add(DC_R.algebraic_mul(st[0][1])));
-    let yr = flush32((xr - st[1][0]).algebraic_add(DC_R.algebraic_mul(st[1][1])));
+fn dc_tick_stereo(st: &mut [[f32; 2]; 2], [xl, xr]: [f32; 2], dc_r: f32) -> [f32; 2] {
+    let yl = flush32((xl - st[0][0]).algebraic_add(dc_r.algebraic_mul(st[0][1])));
+    let yr = flush32((xr - st[1][0]).algebraic_add(dc_r.algebraic_mul(st[1][1])));
     *st = [[xl, yl], [xr, yr]];
     [yl, yr]
 }
@@ -128,6 +128,7 @@ fn run_dual_stage(
     [mut xl, mut xr]: [f32; 2],
     hpf_c: f32,
     tilt_c: f32,
+    dc_r: f32,
 ) -> [f32; 2] {
     let raw = [xl, xr];
     if p.safety {
@@ -146,6 +147,7 @@ fn run_dual_stage(
             dual_shape(p.mode, tl * p.gain, p.bias),
             dual_shape(p.mode, tr * p.gain, p.bias),
         ],
+        dc_r,
     );
     let dry_g = 1.0 - p.amount;
     let out = [
@@ -182,6 +184,7 @@ pub struct ColorSat {
     rate: u32,
     stage: SatStage,
     sub_coeff: f32,
+    dc_r: f32,
     drive_cur: f32,
     mix_cur: f32,
     saver_cur: f32,
@@ -219,6 +222,7 @@ impl ColorSat {
             rate,
             stage: Self::make_stage(s.character >= 128, rate),
             sub_coeff,
+            dc_r: DcBlocker::pole_at_rate(DC_R, rate, 2),
             drive_cur: finite_clamp(s.drive, 0.0, 1.0, 0.5),
             mix_cur: finite_clamp(s.mix, 0.0, 1.0, 1.0),
             saver_cur: finite_clamp(s.bass_saver, 0.0, 1.0, 0.0),
@@ -297,8 +301,7 @@ impl ColorSat {
         saver_tgt: f32,
         boost_lin: f32,
     ) {
-        let smooth_os = self.smooth_os;
-        let sub_c = self.sub_coeff;
+        let (smooth_os, sub_c, dc_r) = (self.smooth_os, self.sub_coeff, self.dc_r);
         let drive_cur = &mut self.drive_cur;
         let saver_cur = &mut self.saver_cur;
         let SatStage::Kolor { sub_lp, dc_st, .. } = &mut self.stage else {
@@ -310,6 +313,7 @@ impl ColorSat {
             sub_lp: &mut [f32; 2],
             dc_st: &mut [[f32; 2]; 2],
             sub_c: f32,
+            dc_r: f32,
             gain: f32,
             saver: f32,
         ) -> [f32; 2] {
@@ -322,6 +326,7 @@ impl ColorSat {
                     curve::<C>(x0 - saver.algebraic_mul(sub0), gain),
                     curve::<C>(x1 - saver.algebraic_mul(sub1), gain),
                 ],
+                dc_r,
             );
             [
                 d0 + saver.algebraic_mul(sub0),
@@ -333,14 +338,18 @@ impl ColorSat {
             let gain = 1.68 * fast_exp2_f32(2.0 * drive_tgt) * boost_lin;
             if CHAR == 0 {
                 self.oversample
-                    .process_colorsat_char0(chunk, gain, saver_tgt, sub_c, sub_lp, dc_st, DC_R);
+                    .process_colorsat_char0(chunk, gain, saver_tgt, sub_c, sub_lp, dc_st, dc_r);
             } else if saver_tgt == 0.0 {
                 self.oversample.process(chunk, |[x0, x1]| {
-                    dc_tick_stereo(dc_st, [curve::<CHAR>(x0, gain), curve::<CHAR>(x1, gain)])
+                    dc_tick_stereo(
+                        dc_st,
+                        [curve::<CHAR>(x0, gain), curve::<CHAR>(x1, gain)],
+                        dc_r,
+                    )
                 });
             } else {
                 self.oversample.process(chunk, |x| {
-                    step::<CHAR>(x, sub_lp, dc_st, sub_c, gain, saver_tgt)
+                    step::<CHAR>(x, sub_lp, dc_st, sub_c, dc_r, gain, saver_tgt)
                 });
             }
         } else {
@@ -348,7 +357,7 @@ impl ColorSat {
                 *drive_cur += (drive_tgt - *drive_cur) * smooth_os;
                 *saver_cur += (saver_tgt - *saver_cur) * smooth_os;
                 let gain = 1.68 * fast_exp2_f32(2.0 * *drive_cur) * boost_lin;
-                step::<CHAR>(x, sub_lp, dc_st, sub_c, gain, *saver_cur)
+                step::<CHAR>(x, sub_lp, dc_st, sub_c, dc_r, gain, *saver_cur)
             });
         }
     }
@@ -388,7 +397,7 @@ impl ColorSat {
         );
         let blend = finite_clamp(self.s.mid_q, 0.0, 1.0, 0.5);
         let mix_tgt = finite_clamp(self.s.mix, 0.0, 1.0, 1.0);
-        let smooth = self.smooth;
+        let (smooth, dc_r) = (self.smooth, self.dc_r);
         let SatStage::Dual(dual) = &mut self.stage else {
             return;
         };
@@ -405,17 +414,17 @@ impl ColorSat {
                 let [st_a, st_b] = dual_st;
                 let (first, second) = match routing {
                     1 => {
-                        let b = run_dual_stage(st_b, pb, x, hpf_c, tilt_c);
-                        let a = run_dual_stage(st_a, pa, b, hpf_c, tilt_c);
+                        let b = run_dual_stage(st_b, pb, x, hpf_c, tilt_c, dc_r);
+                        let a = run_dual_stage(st_a, pa, b, hpf_c, tilt_c, dc_r);
                         (b, a)
                     }
                     2 => (
-                        run_dual_stage(st_a, pa, x, hpf_c, tilt_c),
-                        run_dual_stage(st_b, pb, x, hpf_c, tilt_c),
+                        run_dual_stage(st_a, pa, x, hpf_c, tilt_c, dc_r),
+                        run_dual_stage(st_b, pb, x, hpf_c, tilt_c, dc_r),
                     ),
                     _ => {
-                        let a = run_dual_stage(st_a, pa, x, hpf_c, tilt_c);
-                        let b = run_dual_stage(st_b, pb, a, hpf_c, tilt_c);
+                        let a = run_dual_stage(st_a, pa, x, hpf_c, tilt_c, dc_r);
+                        let b = run_dual_stage(st_b, pb, a, hpf_c, tilt_c, dc_r);
                         (a, b)
                     }
                 };

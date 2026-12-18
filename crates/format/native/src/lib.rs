@@ -383,6 +383,7 @@ pub fn to_ir(spec: &InstrumentSpec, base: &Path) -> Result<ir::Instrument, Error
                     },
                     key: r.key,
                     velocity: r.velocity,
+                    velocity_scale: r.velocity_scale,
                 })
                 .collect(),
             zones,
@@ -550,6 +551,7 @@ pub fn from_ir_with_report(
                     },
                     key: r.key,
                     velocity: r.velocity,
+                    velocity_scale: r.velocity_scale,
                 })
                 .collect(),
             polyphony: g.polyphony,

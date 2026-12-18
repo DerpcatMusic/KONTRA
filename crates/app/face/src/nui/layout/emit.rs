@@ -217,28 +217,42 @@ pub(super) fn apply_tint(c: [f64; 4], tint: Option<[f64; 4]>) -> [f64; 4] {
     }
 }
 
-/// The hidden ranged control widget driven by a drag gesture in the innermost open instance.
-/// Returns `None` when the innermost control-reading slot owns a `ui_table` (e.g. `Animator`)
-/// or multiple ranged controls (e.g. `Equalizer3BP`, `VelocityCurve`), letting Lua
-/// `on_drag_gesture` handle the interaction directly.
-pub(super) fn dragged(bld: &Builder<'_>) -> Option<ui::Widget> {
-    for slot in bld.nui.iter().rev().filter(|s| s.open) {
-        let mut ranged: Option<&ui::Widget> = None;
+#[derive(Clone, Copy)]
+enum RangedSlot {
+    Available(usize, usize),
+    AlreadyRebound,
+    Blocked,
+}
+
+/// Inspects the innermost control-owning open slot for a single hidden ranged control.
+/// Stops at any open slot that binds its own non-ranged KSP controls (`ui_switch`,
+/// `ui_button`, `ui_menu`, `ui_table`) or multiple ranged controls (`Equalizer3BP`,
+/// `VelocityCurve`), preventing child/sibling components from stealing an outer slot's
+/// knob and preventing duplicate ranged emissions within the same slot.
+fn inspect_ranged_slot(bld: &Builder<'_>) -> Option<RangedSlot> {
+    for (slot_idx, slot) in bld.nui.iter().enumerate().rev().filter(|(_, s)| s.open) {
+        if slot.rebound {
+            return Some(RangedSlot::AlreadyRebound);
+        }
+        let mut ranged_idx: Option<usize> = None;
         let mut ranged_count = 0usize;
         let mut reads_table = false;
+        let mut owns_control = false;
         for id in &slot.reads {
-            if let Some(w) = bld
+            if let Some((w_idx, w)) = bld
                 .ui
                 .widgets
                 .iter()
-                .find(|w| w.hidden && super::super::id(&w.name) == id)
+                .enumerate()
+                .find(|(_, w)| w.hidden && super::super::id(&w.name) == id)
             {
+                owns_control = true;
                 match w.kind {
                     ui::Kind::Knob { .. }
                     | ui::Kind::Slider { .. }
                     | ui::Kind::ValueEdit { .. } => {
-                        if ranged.is_none() {
-                            ranged = Some(w);
+                        if ranged_idx.is_none() {
+                            ranged_idx = Some(w_idx);
                         }
                         ranged_count += 1;
                     }
@@ -247,18 +261,40 @@ pub(super) fn dragged(bld: &Builder<'_>) -> Option<ui::Widget> {
                 }
             }
         }
-        if ranged_count == 1 {
-            return ranged.cloned();
+        if ranged_count == 1 && !reads_table {
+            return ranged_idx.map(|widget_idx| RangedSlot::Available(slot_idx, widget_idx));
         }
-        if ranged_count > 1 || reads_table {
-            return None;
+        if ranged_count > 1 || reads_table || owns_control {
+            return Some(RangedSlot::Blocked);
         }
     }
     None
 }
 
+fn claim_ranged_control(bld: &mut Builder<'_>) -> Option<ui::Widget> {
+    match inspect_ranged_slot(bld) {
+        Some(RangedSlot::Available(slot_idx, widget_idx)) => {
+            let w = bld.ui.widgets.get(widget_idx)?.clone();
+            if let Some(slot) = bld.nui.get_mut(slot_idx) {
+                slot.rebound = true;
+            }
+            Some(w)
+        }
+        _ => None,
+    }
+}
+
 /// Invisible gesture area for drag, tap, hover, or wheel modifiers.
-pub(super) fn gesture(bld: &mut Builder<'_>, m: &str, args: &[Prop], r: ui::Rect) {
+pub(super) fn gesture(
+    bld: &mut Builder<'_>,
+    m: &str,
+    args: &[Prop],
+    r: ui::Rect,
+    slot_has_drag: bool,
+) {
+    if r.width <= 0. || r.height <= 0. {
+        return;
+    }
     let hover = m == "on_hover_gesture";
     let wheel = m == "on_wheel_gesture";
     let cb = |k: &str| match arg(args, k) {
@@ -290,23 +326,36 @@ pub(super) fn gesture(bld: &mut Builder<'_>, m: &str, args: &[Prop], r: ui::Rect
         )
     };
     let w = match m {
-        "on_drag_gesture" | "on_wheel_gesture" => {
-            let tag = if m == "on_wheel_gesture" {
-                super::super::WHEEL
-            } else {
-                super::super::DRAG
-            };
-            dragged(bld).map(|w| rebind_widget(w, r)).or_else(|| {
+        "on_wheel_gesture" => match inspect_ranged_slot(bld) {
+            // When `on_drag_gesture` exists on this node or an inner node in the same
+            // slot (or the slot's single ranged control is already rebound), let the
+            // inner drag claim the rebound `Knob`/`Slider`/`ValueEdit` at its own rect.
+            Some(RangedSlot::AlreadyRebound) => None,
+            Some(RangedSlot::Available(..)) if slot_has_drag => None,
+            Some(RangedSlot::Available(..)) => {
+                claim_ranged_control(bld).map(|w| rebind_widget(w, r))
+            }
+            Some(RangedSlot::Blocked) | None => (start + update + complete > 0).then(|| {
+                ui::Widget::new(
+                    format!("{} {start} {update} {complete}", super::super::WHEEL),
+                    ui::PageRef(0),
+                    r,
+                    ui::Kind::Button { momentary: true },
+                )
+            }),
+        },
+        "on_drag_gesture" => claim_ranged_control(bld)
+            .map(|w| rebind_widget(w, r))
+            .or_else(|| {
                 (start + update + complete > 0).then(|| {
                     ui::Widget::new(
-                        format!("{tag} {start} {update} {complete}"),
+                        format!("{} {start} {update} {complete}", super::super::DRAG),
                         ui::PageRef(0),
                         r,
                         ui::Kind::Button { momentary: true },
                     )
                 })
-            })
-        }
+            }),
         _ if start + complete + double > 0 => {
             let name = if double > 0 {
                 format!("{} {start} {complete} {double}", super::super::TAP)
@@ -325,7 +374,7 @@ pub(super) fn gesture(bld: &mut Builder<'_>, m: &str, args: &[Prop], r: ui::Rect
         }
         _ => None,
     };
-    if let Some(mut w) = w.filter(|_| r.width > 0. && r.height > 0.) {
+    if let Some(mut w) = w {
         w.opacity = 0.;
         bld.ui.widgets.push(w);
     }

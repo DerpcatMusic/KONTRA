@@ -275,13 +275,25 @@ impl Granular {
         }
     }
 
-    fn read_src(src: &mut PageReader<'_>, pos: f64, ph: f64, m: f32, miss: &mut u32) -> [f32; 2] {
+    fn read_src(
+        src: &mut PageReader<'_>,
+        pos: f64,
+        step: f64,
+        ph: f64,
+        m: f32,
+        miss: &mut u32,
+    ) -> [f32; 2] {
         let span = src.end.saturating_sub(src.start);
+        let abs = step.abs();
+        let bank = (abs > 1.0 + 1e-6)
+            .then(|| crate::resample::SincBank::of(abs))
+            .flatten();
+        let (before, after) = bank.map_or((1, 2), |b| (b.half, b.padded_frames - b.half));
         if span >= 8
-            && let Some(win) = src.win.get_mut(..4)
+            && let Some(win) = src.win.get_mut(..before + after + 3)
         {
             let w = src.start as f64 + pos.rem_euclid(span as f64);
-            let first = w.floor() as i64 - 1;
+            let first = w.floor() as i64 - before as i64;
             let bounds = (src.start, src.end);
             *miss += fill_source(
                 src.region,
@@ -292,7 +304,7 @@ impl Granular {
                 first,
                 win,
             );
-            return read_at(win, w - first as f64, None);
+            return read_at(win, w - first as f64, bank);
         }
         let (p, m) = ((ph.rem_euclid(1.0) as f32) * TAU, m.clamp(0.0, 1.0));
         let h1 = p.sin() * (0.65 - 0.25 * m);
@@ -361,7 +373,10 @@ impl Granular {
         let n_mix = finite(sp[2], 0.0, 1.0, 0.2);
         let s_mix = finite(sp[3], 0.0, 2.0, 1.0);
         let t_mix = finite(sp[4], 0.0, 2.0, 0.5);
-        let lp_a = (0.08 + 0.35 * (1.0 - finite(sp[5], 0.0, 1.0, 0.5))).clamp(0.05, 0.65);
+        let rate_scale = 48_000.0 / sr;
+        let base_lp = (0.08 + 0.35 * (1.0 - finite(sp[5], 0.0, 1.0, 0.5))).clamp(0.05, 0.65);
+        let lp_a = (1.0 - (1.0 - base_lp).powf(rate_scale)).clamp(0.005, 0.95);
+        let env_a = (1.0 - 0.95_f32.powf(rate_scale)).clamp(0.001, 0.5);
         let st_ok = sp[6] >= 0.5;
         let overlap_shape = finite(sp[8], 0.25, 0.9, 0.5);
         let vhz = if is_scrub {
@@ -406,13 +421,13 @@ impl Granular {
             } else {
                 ((st.heads[0] / f64::from(sr)) * 0.5).fract() as f32
             };
-            let s0 = Self::read_src(src, st.heads[0], st.phase[0], m0, &mut miss);
-            let s1 = Self::read_src(src, st.heads[1], st.phase[1], m0, &mut miss);
+            let s0 = Self::read_src(src, st.heads[0], r_step, st.phase[0], m0, &mut miss);
+            let s1 = Self::read_src(src, st.heads[1], r_step, st.phase[1], m0, &mut miss);
             let rl = s0[0] * w0 + s1[0] * w1;
             let rr = if st_ok { s0[1] * w0 + s1[1] * w1 } else { rl };
             let env = rl.abs().max(rr.abs());
             let tr = (env - st.env_prev).max(0.0);
-            st.env_prev = st.env_prev * 0.95 + env * 0.05;
+            st.env_prev += (env - st.env_prev) * env_a;
             *frame = if is_scrub {
                 st.lp[0] += (rl - st.lp[0]) * lp_a;
                 st.lp[1] += (rr - st.lp[1]) * lp_a;
@@ -495,17 +510,23 @@ impl Granular {
                 ([h0, h1], [0.0, 0.33], true);
         }
         let mut miss = 0u32;
+        let rate_scale = 48_000.0 / sr;
+        let (n1_a, n2_a) = (
+            1.0 - 0.72_f32.powf(rate_scale),
+            1.0 - 0.55_f32.powf(rate_scale),
+        );
         let dt1 = (st1 * 180.0 / f64::from(sr)).clamp(1e-4, 0.45);
         let dt2 = (st2 * 270.0 / f64::from(sr)).clamp(1e-4, 0.45);
         for frame in out.iter_mut() {
             let st = &mut self.state;
             let (s1, s2) = if span >= 8 {
-                let a = Self::read_src(src, st.heads[0], st.phase[0], 0.2, &mut miss);
-                let b = Self::read_src(src, st.heads[1], st.phase[1], 0.8, &mut miss);
+                let a = Self::read_src(src, st.heads[0], st1, st.phase[0], 0.2, &mut miss);
+                let b = Self::read_src(src, st.heads[1], st2, st.phase[1], 0.8, &mut miss);
                 (a, b)
             } else {
                 let (n1, n2) = (st.next_noise(), st.next_noise());
-                (st.lp[2], st.lp[3]) = (st.lp[2] * 0.72 + n1 * 0.28, st.lp[3] * 0.55 + n2 * 0.45);
+                st.lp[2] += (n1 - st.lp[2]) * n1_a;
+                st.lp[3] += (n2 - st.lp[3]) * n2_a;
                 let t1 = (st.phase[0] as f32 * TAU).sin() * 0.35 + st.lp[2] * 0.85;
                 let t2 = (st.phase[1] as f32 * TAU).sin() * 0.35 + st.lp[3] * 0.85;
                 ([t1, t1], [t2, t2])
@@ -659,7 +680,11 @@ fn fill_source(
 /// The frame at window position `x`: through the sinc `bank`'s kernel when
 /// there is one, Hermite otherwise; silence where the window ends.
 #[inline]
-fn read_at(win: &[[f32; 2]], x: f64, bank: Option<&crate::resample::SincBank>) -> [f32; 2] {
+pub(crate) fn read_at(
+    win: &[[f32; 2]],
+    x: f64,
+    bank: Option<&crate::resample::SincBank>,
+) -> [f32; 2] {
     if let Some(bank) = bank {
         let centre = x.round();
         return usize::try_from(centre as i64 - bank.half as i64)
@@ -681,7 +706,6 @@ fn read_at(win: &[[f32; 2]], x: f64, bank: Option<&crate::resample::SincBank>) -
         _ => [0.0; 2],
     }
 }
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {

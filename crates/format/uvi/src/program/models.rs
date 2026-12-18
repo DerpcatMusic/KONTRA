@@ -334,6 +334,7 @@ pub(super) fn mk_filter(
         gain,
         octaves: FREQ_OCTAVES,
         q_octaves: 2.0,
+        band_2v1: false,
     }
 }
 
@@ -693,6 +694,7 @@ pub static XPANDER_FILTER: UviModule = UviModule {
             gain: DB_GAIN.eval_unclamped(drive_db),
             octaves: FREQ_OCTAVES,
             q_octaves: 0.0,
+            band_2v1: false,
         };
         Some(eff(ir::EffectKind::Filter(filter), current, 1.0, 0.0))
     },
@@ -892,6 +894,7 @@ pub static ONE_POLE: UviModule = UviModule {
             gain: 1.0,
             octaves: FREQ_OCTAVES,
             q_octaves: 0.0,
+            band_2v1: false,
         };
         Some(eff(ir::EffectKind::Filter(filter), current, 1.0, 0.0))
     },
@@ -931,6 +934,7 @@ pub static MS20: UviModule = UviModule {
             gain: ref_v.max(0.01),
             octaves: FREQ_OCTAVES,
             q_octaves: 0.0,
+            band_2v1: false,
         };
         Some(eff(ir::EffectKind::Filter(filter), current, 1.0, 0.0))
     },

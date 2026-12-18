@@ -54,7 +54,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use kontra_ledger::{group_masks, ledger, queue};
-use kontra_racks::group_racks;
 
 use kontra_plan as plan;
 
@@ -235,6 +234,8 @@ pub struct Engine {
     wanted: Vec<impulse_knobs::Wanted>,
     /// Effects scripts asked to load since the host last drained them.
     requests: Vec<fx_types::EffectRequest>,
+    staged_fx: Vec<fx_types::StagedFx>,
+    bus_outputs: Box<[Option<u8>]>,
     /// Bumped on every [`Self::recall`] so stale in-flight effect/response loads are rejected.
     recall_epoch: u64,
     /// `set_zone_par` calls waiting for the host (zone_edits.rs).
@@ -553,41 +554,34 @@ impl Engine {
     pub fn graph_error(&self) -> Option<&str> {
         self.graph_error.as_deref()
     }
-
     /// Current global musical key root (`0..12`, C=0..B=11) set by `set_global_key`.
     #[must_use]
     pub fn global_key(&self) -> u8 {
         self.global_key
     }
-
     /// Current global scale index set by `set_global_scale`.
     #[must_use]
     pub fn global_scale(&self) -> i32 {
         self.global_scale
     }
-
     /// Auxiliary script/runtime state (flags, watch log, control bindings, selected zones).
     #[must_use]
     pub fn extras(&self) -> &kontra_behaviour::ScriptExtras {
         &self.extras
     }
-
     /// Mutable auxiliary script/runtime state.
     pub fn extras_mut(&mut self) -> &mut kontra_behaviour::ScriptExtras {
         &mut self.extras
     }
-
     /// Live NKS2 navigation state (pages, banks, slots).
     #[must_use]
     pub fn nks_nav(&self) -> &NksNavState {
         &self.extras.nks_nav
     }
-
     /// Mutable NKS2 navigation state (for hardware page stepping).
     pub fn nks_nav_mut(&mut self) -> &mut NksNavState {
         &mut self.extras.nks_nav
     }
-
     /// Last `.kscript` / Komplete UI path requested via `load_komplete_ui`, if non-empty.
     #[must_use]
     pub fn komplete_ui_request(&self) -> Option<&str> {
@@ -600,7 +594,6 @@ impl Engine {
     pub fn komplete_ui_generation(&self) -> u32 {
         self.extras.komplete_ui_generation
     }
-
     /// Last Native UI entry path requested via `load_native_ui`, if non-empty.
     #[must_use]
     pub fn native_ui_request(&self) -> Option<&str> {
@@ -613,23 +606,19 @@ impl Engine {
     pub fn native_ui_generation(&self) -> u32 {
         self.extras.native_ui_generation
     }
-
     /// Installs a compiled Scala `.scl`/`.kbm` microtuning table (zero audio-thread alloc).
     pub fn set_microtuning(&mut self, table: MicrotuningTable) {
         self.extras.microtuning = table;
     }
-
     /// Resets microtuning back to standard 12-TET (A4 = 440 Hz).
     pub fn clear_microtuning(&mut self) {
         self.extras.microtuning.clear();
     }
-
     /// Active microtuning table.
     #[must_use]
     pub fn microtuning(&self) -> &MicrotuningTable {
         &self.extras.microtuning
     }
-
     /// Applies 5-limit Just Intonation anchored to the current `global_key` (`set_global_key`).
     pub fn apply_global_scale_just_intonation(&mut self) {
         let a4 = f64::from(self.extras.microtuning.reference_a4_hz).max(1.0);
@@ -641,23 +630,19 @@ impl Engine {
     pub fn tools_chain(&self) -> &ToolsChain {
         &self.extras.tools_chain
     }
-
     /// Mutable MIDI Tools chain.
     pub fn tools_chain_mut(&mut self) -> &mut ToolsChain {
         &mut self.extras.tools_chain
     }
-
     /// Leap (`.nkl`) loop-kit & performance FX runtime.
     #[must_use]
     pub fn leap(&self) -> &LeapRuntime {
         &self.extras.leap
     }
-
     /// Mutable Leap runtime.
     pub fn leap_mut(&mut self) -> &mut LeapRuntime {
         &mut self.extras.leap
     }
-
     /// Completes an async subscription matching `id` with string `payload`.
     pub fn dispatch_async_subscription(&mut self, id: i32, payload: &str) -> bool {
         let Some(&(_, sub_slot, _)) = self
@@ -974,6 +959,8 @@ impl Engine {
             loaded: Vec::with_capacity(fx_types::REQUESTS),
             wanted: Vec::new(),
             requests: Vec::with_capacity(fx_types::REQUESTS),
+            staged_fx: Vec::with_capacity(fx_types::REQUESTS),
+            bus_outputs: vec![None; buses.len()].into_boxed_slice(),
             recall_epoch: 0,
             zone_edits: Vec::with_capacity(zone_edits::ZONE_EDITS),
             unpurges: Vec::with_capacity(16),
@@ -1162,12 +1149,10 @@ impl Engine {
     pub fn now(&self) -> SampleTime {
         self.now
     }
-
     #[must_use]
     pub fn stats(&self) -> Stats {
         self.stats
     }
-
     /// When `true`, every note stops at note-off over [`NOTE_LENGTH_FADE_SECONDS`]
     /// (overriding one-shot, long envelope releases, and release triggers).
     pub fn set_note_length(&mut self, on: bool) {
@@ -1178,7 +1163,6 @@ impl Engine {
     pub const fn note_length(&self) -> bool {
         self.note_length
     }
-
     /// Enables or disables lightweight per-stage timing telemetry in [`Self::process_multi`].
     pub fn set_stage_timing(&mut self, enabled: bool) {
         self.stage_timing = enabled;
@@ -1194,13 +1178,11 @@ impl Engine {
     pub fn last_stage_ns(&self) -> [u64; 6] {
         self.stage_ns
     }
-
     /// Host notes that ended during the last [`Engine::process`] (CLAP note end).
     #[must_use]
     pub fn ended(&self) -> &[HostNote] {
         &self.ended
     }
-
     /// Voices sounding, fading ones included.
     #[must_use]
     pub fn active_voices(&self) -> usize {
@@ -1239,7 +1221,6 @@ impl Engine {
     pub fn keyswitch(&self) -> Option<u8> {
         self.behaviour.keyswitch
     }
-
     /// Renders `out.len()` frames from [`Engine::now`], applying each input at
     /// its sample time. Input stamped before now applies at once.
     pub fn process(&mut self, out: &mut [[f32; 2]], input: &[Timed<Event>]) {
@@ -1262,9 +1243,19 @@ impl Engine {
     /// [`ir::AudioGraph`] (1 when running the standard stereo bus path).
     #[must_use]
     pub fn output_count(&self) -> usize {
+        let live_bus = self
+            .bus_outputs
+            .iter()
+            .copied()
+            .flatten()
+            .filter(|&s| s > 0 && s < Plan::STEMS)
+            .map(|s| usize::from(s) + 1)
+            .max()
+            .unwrap_or(1);
         self.graph
             .output_count()
             .max(1 + self.direct_stem_mix.len())
+            .max(live_bus)
     }
 
     /// Renders multi-output stereo stems (up to 16 buses: `outputs[0]` is Main Out,
@@ -1503,21 +1494,21 @@ impl Engine {
             return;
         };
         self.masks.reset(note.slot());
-        // A key played again stops the voices of that key that say so.
+        // A key played again fades active non-ending voices of that key that say so.
         let live_end = self.live_end.min(self.voices.len());
         if live_end > 0 {
-            let fade = self.fade_frames();
-            let plan = self.plan.clone();
+            let (fade, plan) = (self.fade_frames(), self.plan.clone());
             for i in 0..live_end {
                 let cut = self.voices.get(i).is_some_and(|s| {
                     s.voice.is_active()
+                        && !s.voice.is_ending()
                         && (s.note.filter(|&n| n != note))
                             .and_then(|n| self.notes.get(n))
                             .is_some_and(|n| n.key == host.key)
                         && plan.zones.get(s.zone).is_some_and(|z| z.repeat_cuts)
                 });
                 if cut {
-                    self.steal(i, fade);
+                    let _ = self.fade_voice(i, fade);
                 }
             }
         }
@@ -1644,7 +1635,13 @@ impl Engine {
                 break;
             };
             if r.source_key == key && fires(r.on) {
-                let velocity = r.velocity.or(source).unwrap_or(1).clamp(1, 127);
+                let base_vel = r.velocity.or(source).unwrap_or(1);
+                let velocity = match r.velocity_scale {
+                    Some(scale) if scale.is_finite() => {
+                        (f32::from(base_vel) * scale).round().clamp(1.0, 127.0) as u8
+                    }
+                    _ => base_vel.clamp(1, 127),
+                };
                 let host = HostNote {
                     port,
                     channel: ch,
@@ -1689,7 +1686,6 @@ impl Engine {
     pub fn drum_laws(&self) -> &kontra_behaviour::sd3::DrumLaws {
         &self.behaviour.sd3
     }
-
     /// Configures hi-hat pedal curve, `TRANSMUTE` crossfade, and chick/splash parameters.
     pub fn set_hat_config(&mut self, hat: kontra_behaviour::sd3::HatConfig) {
         self.behaviour.sd3.hat = hat;
@@ -1926,7 +1922,6 @@ impl Engine {
         self.hits = hits;
     }
 }
-
 #[cfg(test)]
 extern crate self as kontra_engine;
 #[cfg(test)]

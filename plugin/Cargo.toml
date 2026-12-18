@@ -54,6 +54,9 @@ morf-native-dialog = { workspace = true, features = ["xdg-portal"] }
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rfd = { version = "0.17", default-features = false }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
 

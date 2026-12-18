@@ -1,3 +1,4 @@
+import json
 import tempfile
 import plistlib
 import unittest
@@ -7,7 +8,54 @@ import package_macos
 
 
 class PackageTests(unittest.TestCase):
+    def test_app_info_and_write_app_bundle(self):
+        info = package_macos.app_info('0.3.115-nightly.preflight')
+        # Must round-trip through JSON (consumed by macos_package_preflight.swift) and XML plist.
+        self.assertEqual(json.loads(json.dumps(info)), info)
+        self.assertEqual(info['CFBundlePackageType'], 'APPL')
+        self.assertEqual(info['CFBundleExecutable'], 'KONTRA')
+        self.assertEqual(info['CFBundleIdentifier'], 'audio.matari.kontra-v3.standalone')
+        self.assertEqual(info['CFBundleShortVersionString'], '0.3.115')
+        self.assertEqual(info['CFBundleVersion'], '0.3.115')
+        self.assertEqual(info['KONTRAVersion'], '0.3.115-nightly.preflight')
+        self.assertEqual(info['LSMinimumSystemVersion'], '11.0')
+        self.assertTrue(info['NSHighResolutionCapable'])
+
+        imported = {d['UTTypeIdentifier']: d for d in info['UTImportedTypeDeclarations']}
+        self.assertIn('org.free-audio.clap-plugin', imported)
+        self.assertIn('com.steinberg.vst3-plugin', imported)
+        for ext, uti in (('clap', 'org.free-audio.clap-plugin'), ('vst3', 'com.steinberg.vst3-plugin')):
+            decl = imported[uti]
+            self.assertIn('com.apple.package', decl['UTTypeConformsTo'])
+            self.assertEqual(decl['UTTypeTagSpecification']['public.filename-extension'], [ext])
+
+        doc_exts = {
+            ext
+            for doc in info['CFBundleDocumentTypes']
+            if doc.get('LSTypeIsPackage') is True
+            for ext in doc.get('CFBundleTypeExtensions', [])
+        }
+        self.assertEqual(doc_exts, {'clap', 'vst3'})
+
+        with tempfile.TemporaryDirectory(dir='.') as directory:
+            root = Path(directory)
+            raw_bin = root / 'kontra-standalone'
+            raw_bin.write_bytes(b'mach-o-standalone')
+            app_dir = root / 'KONTRA.app'
+            package_macos.main([
+                '--write-app-bundle', str(app_dir),
+                '--binary', str(raw_bin),
+                '--version', '1.0.3-nightly.20261217',
+            ])
+            exe = app_dir / 'Contents/MacOS/KONTRA'
+            self.assertEqual(exe.read_bytes(), b'mach-o-standalone')
+            self.assertTrue(exe.stat().st_mode & 0o111)
+            written_plist = plistlib.loads((app_dir / 'Contents/Info.plist').read_bytes())
+            self.assertEqual(written_plist['CFBundlePackageType'], 'APPL')
+            self.assertEqual(written_plist['KONTRAVersion'], '1.0.3-nightly.20261217')
+
     def test_compose_and_reject_mismatched_revision(self):
+        self.assertEqual(package_macos.BUNDLES['app'], 'Applications/KONTRA.app')
         with tempfile.TemporaryDirectory(dir='.') as directory:
             root = Path(directory)
             for arch in ('arm64', 'x86_64'):
@@ -18,7 +66,12 @@ class PackageTests(unittest.TestCase):
                     binary = source / f'KONTRA.{fmt}/Contents/MacOS/KONTRA'
                     binary.parent.mkdir(parents=True)
                     binary.write_bytes(b'binary')
-                    (binary.parent.parent / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleExecutable': 'KONTRA', 'CFBundleIdentifier': 'audio.matari.kontra'}))
+                    plist_data = (
+                        package_macos.app_info('3.0.0')
+                        if fmt == 'app'
+                        else {'CFBundleExecutable': 'KONTRA', 'CFBundleIdentifier': f'audio.matari.kontra.{fmt}'}
+                    )
+                    (binary.parent.parent / 'Info.plist').write_bytes(plistlib.dumps(plist_data))
             def output(command, **_):
                 return 'arm64\n' if '/arm64/' in str(command[-1]) else 'x86_64\n'
             def run(command, **_):
@@ -28,6 +81,10 @@ class PackageTests(unittest.TestCase):
                 package_macos.compose(root / 'arm64', root / 'x86_64', root / 'stage', 'abc', '3.0.0-nightly.20261030.1')
                 for name in package_macos.BUNDLES.values():
                     self.assertEqual((root / 'stage/payload' / name / 'Contents/MacOS/KONTRA').read_bytes(), b'universal')
+                app_plist = plistlib.loads((root / 'stage/payload/Applications/KONTRA.app/Contents/Info.plist').read_bytes())
+                self.assertEqual(app_plist['CFBundlePackageType'], 'APPL')
+                self.assertEqual(app_plist['CFBundleShortVersionString'], '3.0.0')
+                self.assertEqual(app_plist['KONTRAVersion'], '3.0.0-nightly.20261030.1')
                 intel_plist = root / 'x86_64/KONTRA.clap/Contents/Info.plist'
                 intel_plist.write_bytes(plistlib.dumps({'CFBundleExecutable': 'KONTRA', 'CFBundleIdentifier': 'wrong'}))
                 with self.assertRaisesRegex(ValueError, 'CFBundleIdentifier differs'):
@@ -38,7 +95,6 @@ class PackageTests(unittest.TestCase):
 
 class SigningTests(unittest.TestCase):
     def test_failures_never_publish_installer(self):
-        import json
         import os
         import subprocess
         with tempfile.TemporaryDirectory(dir='.') as directory:
@@ -67,6 +123,7 @@ if name == 'pkgbuild':
     else:
         components = plistlib.loads(pathlib.Path(args[args.index('--component-plist')+1]).read_bytes())
         assert not components[0]['BundleIsRelocatable'] and not components[0]['BundleIsVersionChecked']
+        assert '--scripts' in args and (pathlib.Path(args[args.index('--scripts')+1]) / 'postinstall').is_file()
         pathlib.Path(args[-1]).write_bytes(b'package')
 if name == 'productsign': pathlib.Path(args[-1]).write_bytes(pathlib.Path(args[-2]).read_bytes())
 if name == 'xcrun' and args[:2] == ['notarytool', 'submit']:
@@ -92,7 +149,11 @@ if name == 'xcrun' and args[:2] == ['notarytool', 'wait']:
                         capture_output=True, text=True)
                     self.assertEqual(result.returncode == 0, case == 'success', result.stderr)
                     self.assertEqual(output.exists(), case == 'success')
-                    self.assertEqual(output.with_suffix('.notarization.json').exists(), case == 'success')
+                    receipt_path = output.with_suffix('.notarization.json')
+                    self.assertEqual(receipt_path.exists(), case == 'success')
+                    if case == 'success':
+                        receipt = json.loads(receipt_path.read_text())
+                        self.assertIn('Applications/KONTRA.app/Contents/MacOS/KONTRA', receipt['products'])
 
 
 if __name__ == '__main__':

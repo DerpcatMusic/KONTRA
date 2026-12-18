@@ -23,12 +23,22 @@ pub struct EffectRequest {
     pub epoch: u64,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct StagedFx {
+    pub at: ir::RackAt,
+    pub slot: u8,
+    pub effect: Option<ir::Effect>,
+    pub id: i32,
+    pub epoch: u64,
+}
+
 /// A request with its processor built.
 pub struct Prepared {
     request: EffectRequest,
     dsp: Dsp,
     aux_dsp: Option<Dsp>,
     response: Option<(String, ir::Impulse, Response)>,
+    group_racks: Option<racks::PreparedGroupRacks>,
 }
 
 impl Prepared {
@@ -38,12 +48,29 @@ impl Prepared {
             let (name, sample) = plan?.responses.get(usize::from(index))?;
             Some((name.clone(), law, crate::response(sample, &law, rate).ok()?))
         });
+        let group_racks = match (request.at, plan) {
+            (ir::RackAt::Group(g), Some(p)) => usize::try_from(g).ok().and_then(|gi| {
+                let mut groups = p.groups.clone();
+                let grp = groups.get_mut(gi)?;
+                let slot = grp.inserts.get_mut(usize::from(request.slot))?;
+                *slot = request.effect.clone();
+                let mutated = vec![(gi, grp.inserts.clone())];
+                Some(racks::PreparedGroupRacks::build_from(
+                    &groups, p, rate, mutated,
+                ))
+            }),
+            _ => None,
+        };
         let build_dsp = || match (&response, request.response) {
             (Some((_, _, r)), _) => racks::convolver(r),
             (None, Some(_)) => Dsp::None,
             (None, None) => racks::processor(request.effect.as_ref(), rate, &Responses(&[], &[])),
         };
-        let dsp = build_dsp();
+        let dsp = if matches!(request.at, ir::RackAt::Group(_)) {
+            Dsp::None
+        } else {
+            build_dsp()
+        };
         let aux_dsp = (request.at == ir::RackAt::Sends
             && usize::from(request.slot) < crate::AUX_CHANNELS)
             .then(build_dsp);
@@ -52,6 +79,7 @@ impl Prepared {
             dsp,
             aux_dsp,
             response,
+            group_racks,
         }
     }
 
@@ -59,7 +87,6 @@ impl Prepared {
     pub fn request(&self) -> &EffectRequest {
         &self.request
     }
-
     #[must_use]
     pub fn response_name(&self) -> Option<&str> {
         self.response.as_ref().map(|(name, ..)| name.as_str())
@@ -86,6 +113,21 @@ fn find_slot_entry<T: Copy>(
 impl Engine {
     fn in_init(&self) -> bool {
         self.building || self.running.is(Kind::Init)
+    }
+
+    fn stage_fx(&mut self, at: ir::RackAt, slot: u8, effect: Option<ir::Effect>, id: i32) {
+        self.staged_fx.retain(|s| (s.at, s.slot) != (at, slot));
+        let epoch = self.recall_epoch;
+        push_bounded(
+            &mut self.staged_fx,
+            StagedFx {
+                at,
+                slot,
+                effect,
+                id,
+                epoch,
+            },
+        );
     }
 
     pub(crate) fn load_type(
@@ -115,7 +157,7 @@ impl Engine {
             }
         });
         let init = self.in_init();
-        let _ = self.slot_mut(group, slot, generic)?;
+        let _ = self.raw_slot_at_mut(at, slot)?;
         let same = if subtype {
             self.subtype(group, slot, generic) == Some(id)
         } else {
@@ -132,11 +174,23 @@ impl Engine {
             if group < 0 {
                 self.wanted.retain(|p| (p.0, p.1) != (slot, generic));
             }
-            *self.slot_mut(group, slot, generic)? = effect;
+            self.staged_fx.retain(|s| (s.at, s.slot) != (at, n));
+            if let ir::RackAt::Group(g) = at {
+                self.group_written(g as usize);
+                if self.building
+                    && let Some(dst) = std::sync::Arc::make_mut(&mut self.plan).slot_mut(at, n)
+                {
+                    *dst = effect.clone();
+                }
+            }
+            *self.raw_slot_at_mut(at, slot)? = effect;
             self.mark_loaded(at, n, ty);
             return Some(-1);
         }
-        self.queue(at, n, Some(ty), effect, None)
+        let id = self.queue(at, n, Some(ty), effect.clone(), None)?;
+        self.mark_loaded(at, n, ty);
+        self.stage_fx(at, n, effect, id);
+        Some(id)
     }
 
     pub(crate) fn set_reverb_network_with(
@@ -168,10 +222,15 @@ impl Engine {
         if let ir::EffectKind::Reverb(r) = &mut effect.kind {
             r.network = Some(network);
         }
-        crate::knobs::rack_at(group, generic)
-            .zip(u8::try_from(slot).ok())
-            .and_then(|(at, n)| self.queue(at, n, None, Some(effect), None))
-            .is_some()
+        let Some((at, sn)) = crate::knobs::rack_at(group, generic).zip(u8::try_from(slot).ok())
+        else {
+            return false;
+        };
+        let Some(id) = self.queue(at, sn, None, Some(effect.clone()), None) else {
+            return false;
+        };
+        self.stage_fx(at, sn, Some(effect), id);
+        true
     }
 
     pub(crate) fn request_response(
@@ -193,7 +252,7 @@ impl Engine {
         effect: Option<ir::Effect>,
         response: Option<(u16, ir::Impulse)>,
     ) -> Option<i32> {
-        if matches!(at, ir::RackAt::Group(_)) || self.requests.len() >= REQUESTS {
+        if self.requests.len() >= REQUESTS {
             return None;
         }
         let (script, id) = (self.running.slot, self.next_async_id());
@@ -220,6 +279,7 @@ impl Engine {
             dsp,
             mut aux_dsp,
             mut response,
+            mut group_racks,
         } = prepared;
         if r.id != 0 && r.epoch != self.recall_epoch {
             return Prepared {
@@ -227,28 +287,111 @@ impl Engine {
                 dsp,
                 aux_dsp,
                 response,
+                group_racks,
+            };
+        }
+        let mut from_staged = false;
+        let mut newer_staged = false;
+        if let Some(pos) = self
+            .staged_fx
+            .iter()
+            .position(|s| (s.at, s.slot) == (r.at, r.slot))
+        {
+            if r.id == 0 {
+                self.staged_fx.swap_remove(pos);
+            } else if self.staged_fx.get(pos).is_some_and(|s| s.id == r.id) {
+                let s = self.staged_fx.swap_remove(pos);
+                if r.response.is_none() {
+                    r.effect = s.effect;
+                    from_staged = true;
+                }
+            } else {
+                newer_staged = true;
+            }
+        }
+        if newer_staged {
+            (r.id != 0).then(|| self.queue_async(r.script, r.id, Exit::Done));
+            return Prepared {
+                request: r,
+                dsp,
+                aux_dsp,
+                response,
+                group_racks,
             };
         }
         let effect = match r.response {
             None => Some(r.effect.take()),
             Some(_) => self.retarget(r.at, r.slot, &mut response).map(Some),
         };
-        let swapped = match (effect, self.rack_slot(r.at, r.slot)) {
-            (Some(effect), Some((rack, n))) => {
-                if let (Some(aux), Some(adsp)) = (rack.aux.as_deref_mut(), aux_dsp.take()) {
-                    aux_dsp = Some(
-                        aux.install(n, effect.clone(), adsp)
-                            .map_or_else(|e| e, |(_, o)| o),
-                    );
+        let swapped = if let ir::RackAt::Group(g) = r.at {
+            let gi = g as usize;
+            let si = usize::from(r.slot);
+            let old = self
+                .groups
+                .get_mut(gi)
+                .and_then(|grp| grp.inserts.get_mut(si))
+                .map(Option::take);
+            match (effect, old) {
+                (Some(eff), Some(prev)) if group_racks.is_some() => {
+                    if let Some(gr) = &mut group_racks {
+                        if let Some((_, ins)) = gr.mutated.iter_mut().find(|(idx, _)| *idx == gi) {
+                            if let Some(live) = self.groups.get(gi) {
+                                for (k, slot) in ins.iter_mut().enumerate() {
+                                    if k != si
+                                        && let Some(cur) = live.inserts.get(k)
+                                    {
+                                        slot.clone_from(cur);
+                                    }
+                                }
+                            }
+                            if let Some(dst) = ins.get_mut(si) {
+                                *dst = eff.clone();
+                            }
+                        }
+                        self.apply_group_racks(gr);
+                    }
+                    if let Some(dst) = self
+                        .groups
+                        .get_mut(gi)
+                        .and_then(|grp| grp.inserts.get_mut(si))
+                    {
+                        *dst = eff;
+                    }
+                    self.group_written(gi);
+                    self.refresh_all(None);
+                    Ok((prev, dsp))
                 }
-                rack.install(n, effect, dsp)
+                (eff, prev) => {
+                    if let (Some(prev), Some(dst)) = (
+                        prev,
+                        self.groups
+                            .get_mut(gi)
+                            .and_then(|grp| grp.inserts.get_mut(si)),
+                    ) {
+                        *dst = prev;
+                    }
+                    r.effect = eff.flatten();
+                    Err(dsp)
+                }
             }
-            (effect, _) => {
-                r.effect = effect.flatten();
-                Err(dsp)
+        } else {
+            match (effect, self.rack_slot(r.at, r.slot)) {
+                (Some(effect), Some((rack, n))) => {
+                    if let (Some(aux), Some(adsp)) = (rack.aux.as_deref_mut(), aux_dsp.take()) {
+                        aux_dsp = Some(
+                            aux.install(n, effect.clone(), adsp)
+                                .map_or_else(|e| e, |(_, o)| o),
+                        );
+                    }
+                    rack.install(n, effect, dsp)
+                }
+                (effect, _) => {
+                    r.effect = effect.flatten();
+                    Err(dsp)
+                }
             }
         };
-        if let (true, Some(ty)) = (swapped.is_ok(), r.ty) {
+        if let (true, Some(ty)) = (swapped.is_ok() && !from_staged && !newer_staged, r.ty) {
             self.mark_loaded(r.at, r.slot, ty);
         }
         let exit = Exit::from(swapped.is_ok());
@@ -259,6 +402,7 @@ impl Engine {
             dsp,
             aux_dsp,
             response,
+            group_racks,
         }
     }
 
@@ -374,7 +518,6 @@ impl Engine {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

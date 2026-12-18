@@ -80,9 +80,9 @@ fn b_skf(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> {
 }
 #[rustfmt::skip]
 fn b_svf(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> {
-    let pass = pass_from(p(v, 4, 0.0));
+    let (pass, k) = (pass_from(p(v, 4, 0.0)), q_damp(p(v, 2, 0.707)));
     let lad = (p(v, 3, 0.0) > 0.5 && pass == ir::Pass::Low).then_some(ir::Ladder::Daft);
-    Some(eff(ir::EffectKind::Filter(mk_filter(pass, p(v, 0, 1000.0), u8::from(lad.is_none()), lad, q_damp(p(v, 2, 0.707)), 1.0)), c, 1.0, 0.0))
+    Some(eff(ir::EffectKind::Filter(mk_filter(pass, p(v, 0, 1000.0), u8::from(lad.is_none()), lad, k, if pass == ir::Pass::Band { k } else { 1.0 })), c, 1.0, 0.0))
 }
 #[rustfmt::skip]
 fn b_steiner(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> {

@@ -1,13 +1,10 @@
 //! Summed EQ/filter chains and 4-voice SIMD filter batching.
 
-use crate::racks::Rack;
-use crate::{Engine, MAX_SPAN, group_racks};
-use kontra_effects::summed::{sounds, summed};
+use crate::{Engine, MAX_SPAN};
 use kontra_ir as ir;
+use kontra_racks::bus::build_chains_for;
 pub(crate) use kontra_racks::chain::{Chain, on_bus};
-use std::sync::Arc;
 
-const PRIVATE_CHAINS: usize = 4096;
 const MAX_BATCH_STAGES: usize = 4;
 const MAX_BATCH_BUCKETS: usize = 16;
 
@@ -69,131 +66,6 @@ impl BatchBucket {
         unit_idx: [[0; MAX_BATCH_STAGES]; 8],
         count: 0,
     };
-}
-
-pub(crate) struct BuiltChains {
-    pub(crate) group_split: Box<[Option<usize>]>,
-    pub(crate) chains: Vec<Chain>,
-    pub(crate) group_chain: Box<[Option<u16>]>,
-    pub(crate) group_private: Box<[Option<u16>]>,
-    pub(crate) group_moved: Box<[bool]>,
-}
-
-pub(crate) fn build_chains_for(
-    groups: &[crate::Group],
-    voice_units: &[Arc<[crate::voice_rack::Unit]>],
-    impulses: &[Option<crate::Response>],
-    bus_count: usize,
-    has_graph: bool,
-    rate: u32,
-) -> BuiltChains {
-    let group_split: Box<[Option<usize>]> = groups
-        .iter()
-        .zip(voice_units)
-        .map(|(g, u)| group_racks::split(g, u))
-        .collect();
-    let shared: Vec<Vec<(u8, ir::Effect)>> = groups
-        .iter()
-        .zip(voice_units)
-        .zip(&group_split)
-        .map(|((g, units), split)| {
-            g.inserts
-                .iter()
-                .enumerate()
-                .take(split.unwrap_or(usize::MAX))
-                .filter(|&(n, _)| !units.iter().any(|u| usize::from(u.insert) == n))
-                .filter_map(|(n, e)| Some((u8::try_from(n).ok()?, e.clone()?)))
-                .filter(|(_, e)| summed(e))
-                .collect()
-        })
-        .collect();
-    let make_group_rack = |g: usize| {
-        let from = group_split.get(g).copied().flatten()?;
-        Some((
-            g,
-            Rack::new(&group_racks::slots(groups.get(g)?, from), rate, impulses),
-        ))
-    };
-    let mut chains: Vec<Chain> = Vec::new();
-    let group_chain: Box<[Option<u16>]> = (0..groups.len())
-        .map(|g| {
-            let sections = shared.get(g)?.clone();
-            let split = group_split.get(g).copied().flatten();
-            if !sections.iter().any(|(_, e)| sounds(e)) && split.is_none() {
-                return None;
-            }
-            let direct_out = groups.get(g).and_then(|g| g.direct_out);
-            if let Some(direct) = direct_out {
-                let mut chain = Chain::new(usize::MAX, sections, make_group_rack(g), rate);
-                chain.graph_group = Some(g);
-                chain.direct_out = Some(direct);
-                chains.push(chain);
-                return u16::try_from(chains.len() - 1).ok();
-            }
-            if has_graph {
-                let mut chain = Chain::new(usize::MAX, sections, make_group_rack(g), rate);
-                (chain.graph_group, chain.to_graph_group) = (Some(g), true);
-                chains.push(chain);
-                return u16::try_from(chains.len() - 1).ok();
-            }
-            let (bus, own) = (groups.get(g).map_or(0, |g| g.bus), split.map(|_| g));
-            let at = chains
-                .iter()
-                .position(|c| c.bus == bus && c.sections == sections && c.owner() == own)
-                .unwrap_or_else(|| {
-                    chains.push(Chain::new(bus, sections, make_group_rack(g), rate));
-                    chains.len() - 1
-                });
-            u16::try_from(at).ok()
-        })
-        .collect();
-    for n in 0..chains.len() {
-        let Some((sections, own, graph_group, direct_out)) = chains
-            .get(n)
-            .map(|c| (c.sections.clone(), c.owner(), c.graph_group, c.direct_out))
-        else {
-            continue;
-        };
-        if direct_out.is_some() {
-            continue;
-        }
-        for bus in 0..bus_count {
-            if !chains.iter().any(|c| {
-                c.bus == bus && c.sections == sections && c.owner() == own && c.direct_out.is_none()
-            }) {
-                let mut twin =
-                    Chain::new(bus, sections.clone(), own.and_then(make_group_rack), rate);
-                twin.graph_group = graph_group;
-                chains.push(twin);
-            }
-        }
-    }
-    let mut left = PRIVATE_CHAINS;
-    let group_private: Box<[Option<u16>]> = (0..groups.len())
-        .map(|g| {
-            if has_graph || group_split.get(g).copied().flatten().is_some() {
-                return None;
-            }
-            let sections = shared.get(g).filter(|s| !s.is_empty())?;
-            left = left.checked_sub(1)?;
-            let mut chain = Chain::new(
-                groups.get(g).map_or(0, |g| g.bus),
-                sections.clone(),
-                None,
-                rate,
-            );
-            chain.private = true;
-            chains.push(chain);
-            u16::try_from(chains.len() - 1).ok()
-        })
-        .collect();
-    BuiltChains {
-        group_split,
-        chains,
-        group_chain,
-        group_private,
-        group_moved: vec![false; groups.len()].into(),
-    }
 }
 
 macro_rules! mix_buf {
@@ -1918,6 +1790,7 @@ mod tests {
     use crate::regression_common::{RATE, on, zone};
     use kontra_stream::{Store, StoreConfig};
     use std::borrow::Cow;
+    use std::sync::Arc;
 
     fn render_batched_vs_scalar(inserts: [Option<ir::Effect>; 8], name: &str) {
         let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
@@ -2040,6 +1913,7 @@ mod tests {
             gain: 1.0,
             octaves: 0.0,
             q_octaves: 0.0,
+            band_2v1: false,
         });
         let shaper = ir::EffectKind::Shaper(ir::Shaper {
             pre_lowpass_hz: None,
@@ -2076,6 +1950,7 @@ mod tests {
             gain: 1.0,
             octaves: 0.0,
             q_octaves: 0.0,
+            band_2v1: false,
         });
         render_batched_vs_scalar(
             [

@@ -112,6 +112,7 @@ fn lifecycle_stale_commands_after_preset_swap_are_discarded() {
             cell: 0,
             value: 99,
             keys: UiModifiers::default(),
+            continuous: false,
         })
         .is_ok()
     );
@@ -285,6 +286,7 @@ fn lifecycle_full_looks_and_captured_rings_do_not_block_control_or_panic() {
                 cell: 0,
                 value: 77,
                 keys: UiModifiers::default(),
+                continuous: false,
             })
             .is_ok()
     );

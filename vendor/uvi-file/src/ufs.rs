@@ -2,7 +2,7 @@
 //! Leaf-table links recover exact member paths; opaque record footers are retained.
 //! Some faithfully parsed record fields are retained but unused by this crate.
 #![allow(dead_code)]
-use super::crypto;
+use super::{AccessError, crypto, legacy_encryption_version};
 #[path = "ufs_cache.rs"]
 mod cache;
 use anyhow::{Context, Result, bail, ensure};
@@ -429,6 +429,12 @@ impl Ufs {
         })
     }
 
+    /// Physical filesystem path of this container.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Both snapshots pin the same unchanged bank file.
     pub fn same_bank(&self, other: &Ufs) -> bool {
         self.path == other.path
@@ -609,10 +615,7 @@ impl Ufs {
     ) -> Result<Directory> {
         if self.header.encoded_names {
             if self.header.version <= 2 {
-                bail!(
-                    "UFS2 v{} encrypted metadata names require legacy key material",
-                    self.header.version
-                );
+                return Err(AccessError::LegacyEncryptionUnsupported(self.header.version).into());
             }
             if namespace.is_empty() {
                 return Err(NeedsMetadataNamespace.into());
@@ -821,7 +824,10 @@ impl Ufs {
                 });
             }
         }
-        if namespace.is_empty() && members.iter().any(|m| m.mode == Protection::Metadata) {
+        if self.header.version >= 3
+            && namespace.is_empty()
+            && members.iter().any(|m| m.mode == Protection::Metadata)
+        {
             return Err(NeedsMetadataNamespace.into());
         }
         self.check_snapshot(&file)?;
@@ -891,10 +897,7 @@ impl Ufs {
         let io_before = audit.then(|| process_read_counters()).flatten();
         if self.header.encoded_names {
             if self.header.version <= 2 {
-                bail!(
-                    "UFS2 v{} encrypted metadata names require legacy key material",
-                    self.header.version
-                );
+                return Err(AccessError::LegacyEncryptionUnsupported(self.header.version).into());
             }
             if namespace.is_empty() {
                 return Err(NeedsMetadataNamespace.into());
@@ -931,8 +934,13 @@ impl Ufs {
                     "Truncated UFS metadata record at {}",
                     record.offset
                 );
+                let valid_len = if is_file {
+                    record.length == 289 || (self.header.version <= 2 && record.length == 277)
+                } else {
+                    record.length == 272 || (self.header.version <= 2 && record.length == 268)
+                };
                 ensure!(
-                    record.length == if is_file { 289 } else { 272 },
+                    valid_len,
                     "Unexpected UFS metadata record length at {}",
                     record.offset
                 );
@@ -1168,7 +1176,8 @@ impl Ufs {
                 "{unresolved} member paths could not be linked to the container root"
             ));
         }
-        if namespace.is_empty()
+        if self.header.version >= 3
+            && namespace.is_empty()
             && directory
                 .files
                 .iter()
@@ -1230,6 +1239,27 @@ impl Ufs {
         Ok(directory)
     }
 
+    fn member_key(
+        &self,
+        member: &Member,
+        metadata_key: u64,
+        content_key: Option<u64>,
+    ) -> Result<Option<u64>> {
+        match member.mode {
+            Protection::Clear => Ok(None),
+            Protection::Unknown(mode) => bail!(
+                "PACE/iLok hardware or cloud license required (UFS protection mode {mode} is iLok-bound)"
+            ),
+            Protection::Metadata | Protection::Content if self.header.version <= 2 => {
+                Err(AccessError::LegacyEncryptionUnsupported(self.header.version).into())
+            }
+            Protection::Metadata => Ok(Some(metadata_key)),
+            Protection::Content => Ok(Some(
+                content_key.context("UFS mode 2 member requires a caller-supplied content key")?,
+            )),
+        }
+    }
+
     /// Where a member's bytes are and the key they are stored under, for
     /// reading it in pieces. Same checks and access rules as [`Self::read_member`].
     pub fn locate(
@@ -1245,22 +1275,7 @@ impl Ufs {
                 .is_some_and(|end| end <= self.header.physical_size),
             "UFS member range exceeds physical container"
         );
-        if self.header.version <= 2 && member.mode != Protection::Clear {
-            bail!(
-                "UFS2 v{} encrypted members require legacy cipher support",
-                self.header.version
-            );
-        }
-        let key = match member.mode {
-            Protection::Clear => None,
-            Protection::Metadata => Some(metadata_key),
-            Protection::Content => Some(
-                content_key.context("UFS mode 2 member requires a caller-supplied content key")?,
-            ),
-            Protection::Unknown(mode) => bail!(
-                "PACE/iLok hardware or cloud license required (UFS protection mode {mode} is iLok-bound)"
-            ),
-        };
+        let key = self.member_key(member, metadata_key, content_key)?;
         Ok((member.offset, member.size, key))
     }
 
@@ -1282,22 +1297,7 @@ impl Ufs {
                 .is_some_and(|end| end <= self.header.physical_size),
             "UFS member range exceeds physical container"
         );
-        if self.header.version <= 2 && member.mode != Protection::Clear {
-            bail!(
-                "UFS2 v{} encrypted members require legacy cipher support",
-                self.header.version
-            );
-        }
-        let key = match member.mode {
-            Protection::Clear => None,
-            Protection::Metadata => Some(metadata_key),
-            Protection::Content => Some(
-                content_key.context("UFS mode 2 member requires a caller-supplied content key")?,
-            ),
-            Protection::Unknown(mode) => bail!(
-                "PACE/iLok hardware or cloud license required (UFS protection mode {mode} is iLok-bound)"
-            ),
-        };
+        let key = self.member_key(member, metadata_key, content_key)?;
         let size = usize::try_from(member.size).context("UFS member does not fit address space")?;
         let mut bytes = vec![0; size];
         self.read_exact_at(member.offset, &mut bytes)?;
@@ -1305,6 +1305,559 @@ impl Ufs {
             crypto::transform_blocks(&mut bytes, key, member.offset);
         }
         Ok(bytes)
+    }
+}
+
+pub type OverlayCacheStamp = (
+    PathBuf,
+    Option<std::time::SystemTime>,
+    u64,
+    Option<(Option<std::time::SystemTime>, u64)>,
+);
+
+/// Locates an optional companion `<Bank>.ufs.patch` file next to `<Bank>.ufs`.
+#[must_use]
+pub fn companion_patch_path(bank_path: &Path) -> Option<PathBuf> {
+    if !bank_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("ufs"))
+    {
+        return None;
+    }
+    let mut exact_os = bank_path.as_os_str().to_os_string();
+    exact_os.push(".patch");
+    let exact = PathBuf::from(exact_os);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let parent = bank_path.parent()?;
+    let want = format!("{}.patch", bank_path.file_name()?.to_str()?);
+    std::fs::read_dir(parent)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(&want))
+                && p.is_file()
+        })
+}
+
+/// Normalizes a virtual UFS member path (`\` / `|` -> `/`, collapses `.`/`..` without climbing above root).
+#[must_use]
+pub fn normalize_member_path(raw: &str) -> String {
+    let mut parts = Vec::new();
+    for seg in raw.split(['/', '\\', '|']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+fn split_virtual_ref(reference: &str) -> Option<(bool, String)> {
+    let mut normalized = String::with_capacity(reference.len());
+    let mut prev_slash = false;
+    for ch in reference.trim().chars() {
+        let ch = if ch == '\\' || ch == '|' { '/' } else { ch };
+        if ch == '/' {
+            if !prev_slash {
+                normalized.push('/');
+            }
+            prev_slash = true;
+        } else {
+            normalized.push(ch);
+            prev_slash = false;
+        }
+    }
+    let (rooted, cleaned) = match normalized
+        .strip_prefix("$/")
+        .or_else(|| normalized.strip_prefix('$'))
+    {
+        Some(rest) => (true, rest.trim_start_matches('/')),
+        None => (
+            normalized.starts_with('/'),
+            normalized.trim_start_matches('/'),
+        ),
+    };
+    (!cleaned.is_empty()).then(|| (rooted, cleaned.to_owned()))
+}
+
+fn suffix_matches(candidate: &Path, suffix_parts: &[&str]) -> bool {
+    use std::path::Component;
+    if suffix_parts.is_empty() {
+        return false;
+    }
+    let cand_parts: Vec<String> = candidate
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if cand_parts.len() < suffix_parts.len() {
+        return false;
+    }
+    cand_parts[cand_parts.len() - suffix_parts.len()..]
+        .iter()
+        .zip(suffix_parts)
+        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+pub const STILL: usize = 4;
+
+#[must_use]
+pub fn picture_rank(path: &str) -> Option<usize> {
+    let file = path.rsplit('/').next()?.to_ascii_lowercase();
+    let (stem, ext) = file.rsplit_once('.')?;
+    if !matches!(ext, "png" | "jpg" | "jpeg") {
+        return None;
+    }
+    let (stem, big) = match stem.strip_suffix("@2x") {
+        Some(stem) => (stem, 0),
+        None => (stem, 1),
+    };
+    let named = if stem.contains("cover") || stem.contains("splash") {
+        0
+    } else if stem.starts_with("back") || stem.contains("background") || stem == "bg" {
+        2
+    } else {
+        STILL
+    };
+    Some(named + big * usize::from(named < STILL))
+}
+
+fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let be = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    (bytes.get(..8) == Some(b"\x89PNG\r\n\x1a\n")).then_some(())?;
+    Some((be(16)?, be(20)?))
+}
+
+fn decode_single_lazy(ufs: &Ufs, namespace: &[u8], defer: fn(&str) -> bool) -> Result<Directory> {
+    let dir = match ufs.decode_directory_tree_lazy(namespace, defer) {
+        Ok(mut dir) => {
+            let has_protected = dir.files.iter().any(|m| {
+                matches!(m.mode, Protection::Content | Protection::Unknown(_))
+                    || (ufs.header.version <= 2 && m.mode != Protection::Clear)
+            });
+            if !has_protected
+                && let Some(first_deferred) = dir.files.iter_mut().find(|m| m.offset == 0)
+                && let Ok(resolved) = ufs.resolve_member(first_deferred)
+            {
+                *first_deferred = resolved;
+            }
+            dir
+        }
+        Err(err)
+            if err.chain().any(|c| c.is::<NeedsMetadataNamespace>())
+                || legacy_encryption_version(&err).is_some() =>
+        {
+            return Err(err);
+        }
+        Err(_) => ufs.decode_directory(namespace)?,
+    };
+    if ufs.header.version <= 2
+        && !dir
+            .files
+            .iter()
+            .any(|m| matches!(m.mode, Protection::Unknown(_)))
+        && dir.files.iter().any(|m| m.mode != Protection::Clear)
+    {
+        return Err(AccessError::LegacyEncryptionUnsupported(ufs.header.version).into());
+    }
+    Ok(dir)
+}
+
+/// A base `.ufs` soundbank paired with an optional `<Bank>.ufs.patch` hotfix overlay.
+#[derive(Debug)]
+pub struct OverlayUfs {
+    base: Ufs,
+    patch: Option<Ufs>,
+}
+
+/// Merged virtual directory view across a base `.ufs` and optional `.ufs.patch`.
+#[derive(Clone, Debug)]
+pub struct OverlayDirectory {
+    pub files: Vec<Member>,
+    from_patch: Vec<bool>,
+    by_path: HashMap<String, usize>,
+    by_name: HashMap<String, Vec<usize>>,
+    pub base_directory: Directory,
+    pub patch_directory: Option<Directory>,
+}
+
+impl OverlayDirectory {
+    fn build(
+        files: Vec<Member>,
+        from_patch: Vec<bool>,
+        base_directory: Directory,
+        patch_directory: Option<Directory>,
+    ) -> Self {
+        let mut by_path = HashMap::with_capacity(files.len());
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, member) in files.iter().enumerate() {
+            if let Some(p) = member
+                .path
+                .as_deref()
+                .or((!member.name.is_empty()).then_some(member.name.as_str()))
+            {
+                let key = normalize_member_path(p).to_ascii_lowercase();
+                if !key.is_empty() {
+                    by_path.entry(key).or_insert(index);
+                }
+            }
+            by_name
+                .entry(member.name.to_ascii_lowercase())
+                .or_default()
+                .push(index);
+        }
+        Self {
+            files,
+            from_patch,
+            by_path,
+            by_name,
+            base_directory,
+            patch_directory,
+        }
+    }
+
+    #[must_use]
+    pub fn unknown_mode(&self) -> Option<u8> {
+        self.files
+            .iter()
+            .chain(&self.base_directory.files)
+            .chain(self.patch_directory.iter().flat_map(|d| &d.files))
+            .find_map(|m| match m.mode {
+                Protection::Unknown(mode) => Some(mode),
+                _ => None,
+            })
+    }
+
+    #[must_use]
+    pub fn base_has_content_mode(&self) -> bool {
+        self.base_directory
+            .files
+            .iter()
+            .any(|m| m.mode == Protection::Content)
+            || self
+                .files
+                .iter()
+                .zip(&self.from_patch)
+                .any(|(m, &is_patch)| !is_patch && m.mode == Protection::Content)
+    }
+
+    #[must_use]
+    pub fn patch_has_content_mode(&self) -> bool {
+        self.patch_directory
+            .as_ref()
+            .is_some_and(|d| d.files.iter().any(|m| m.mode == Protection::Content))
+            || self
+                .files
+                .iter()
+                .zip(&self.from_patch)
+                .any(|(m, &is_patch)| is_patch && m.mode == Protection::Content)
+    }
+
+    #[must_use]
+    pub fn is_from_patch(&self, index: usize) -> bool {
+        self.from_patch.get(index).copied().unwrap_or(false)
+    }
+
+    #[must_use]
+    pub fn lookup(&self, path: &str) -> Option<usize> {
+        self.by_path
+            .get(&normalize_member_path(path).to_ascii_lowercase())
+            .copied()
+    }
+
+    #[must_use]
+    pub fn resolve_resource_index(&self, script_dir: Option<&str>, path: &str) -> Option<usize> {
+        let (rooted, cleaned) = split_virtual_ref(path)?;
+        let dir = script_dir
+            .map(str::trim)
+            .filter(|d| !d.is_empty() && *d != ".");
+        let joined = if !rooted && let Some(dir) = dir {
+            normalize_member_path(&format!("{dir}/{cleaned}"))
+        } else {
+            normalize_member_path(&cleaned)
+        };
+        let plain = normalize_member_path(&cleaned);
+        self.lookup(&joined)
+            .or_else(|| (plain != joined).then(|| self.lookup(&plain)).flatten())
+            .or_else(|| {
+                let base = joined.rsplit('/').next()?.to_ascii_lowercase();
+                self.resolve_by_name(&base, &joined).or_else(|| {
+                    match self.by_name.get(&base).map(Vec::as_slice) {
+                        Some([only]) => Some(*only),
+                        _ => None,
+                    }
+                })
+            })
+    }
+
+    #[must_use]
+    pub fn resolve_audio_index(
+        &self,
+        program_dir: &str,
+        reference: &str,
+        audio_exts: &[&str],
+    ) -> Option<usize> {
+        let (bank_rooted, cleaned) = split_virtual_ref(reference)?;
+        let roots = if bank_rooted || program_dir.is_empty() {
+            [
+                cleaned.clone(),
+                format!("Samples/{cleaned}"),
+                if program_dir.is_empty() {
+                    cleaned.clone()
+                } else {
+                    format!("{program_dir}/{cleaned}")
+                },
+            ]
+        } else {
+            [
+                format!("{program_dir}/{cleaned}"),
+                cleaned.clone(),
+                format!("Samples/{cleaned}"),
+            ]
+        };
+        if let Some(index) = roots.iter().find_map(|p| self.lookup(p)) {
+            return Some(index);
+        }
+        if let Some(index) = roots.iter().find_map(|candidate| {
+            let norm = normalize_member_path(candidate);
+            let (stem, _) = norm.rsplit_once('.')?;
+            audio_exts
+                .iter()
+                .find_map(|ext| self.lookup(&format!("{stem}.{ext}")))
+        }) {
+            return Some(index);
+        }
+        let name = normalize_member_path(&cleaned);
+        let base = name
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if let Some(index) = self.resolve_by_name(&base, &name) {
+            return Some(index);
+        }
+        let (stem, _) = base.rsplit_once('.')?;
+        audio_exts.iter().find_map(|ext| {
+            let alt = format!("{stem}.{ext}");
+            (alt != base)
+                .then(|| self.resolve_by_name(&alt, &name))
+                .flatten()
+        })
+    }
+
+    fn resolve_by_name(&self, base_lower: &str, full_ref: &str) -> Option<usize> {
+        let matches = self.by_name.get(base_lower)?;
+        if let [only] = matches.as_slice() {
+            return Some(*only);
+        }
+        let ref_parts: Vec<&str> = full_ref
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .collect();
+        if ref_parts.len() < 2 {
+            return None;
+        }
+        let mut suffix_owned: Vec<String> = ref_parts[..ref_parts.len() - 1]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        suffix_owned.push(base_lower.to_owned());
+        let suffix_refs: Vec<&str> = suffix_owned.iter().map(String::as_str).collect();
+        for n in (2..=suffix_refs.len()).rev() {
+            let tail = &suffix_refs[suffix_refs.len() - n..];
+            let mut hits = matches.iter().copied().filter(|&idx| {
+                self.files
+                    .get(idx)
+                    .and_then(|m| m.path.as_deref())
+                    .is_some_and(|p| suffix_matches(Path::new(p), tail))
+            });
+            if let (Some(only), None) = (hits.next(), hits.next()) {
+                return Some(only);
+            }
+        }
+        None
+    }
+}
+
+impl OverlayUfs {
+    #[must_use]
+    pub fn cache_stamp(path: &Path) -> Option<OverlayCacheStamp> {
+        let meta = std::fs::metadata(path).ok()?;
+        let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let patch_stamp = companion_patch_path(path).and_then(|p| {
+            let pm = std::fs::metadata(p).ok()?;
+            Some((pm.modified().ok(), pm.len()))
+        });
+        Some((canon, meta.modified().ok(), meta.len(), patch_stamp))
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        let base = Ufs::open(path)?;
+        let patch = match companion_patch_path(path) {
+            Some(p) => Some(Ufs::open(&p)?),
+            None => None,
+        };
+        Ok(Self { base, patch })
+    }
+
+    #[must_use]
+    pub fn base(&self) -> &Ufs {
+        &self.base
+    }
+
+    #[must_use]
+    pub fn patch(&self) -> Option<&Ufs> {
+        self.patch.as_ref()
+    }
+
+    pub fn open_directory(
+        &self,
+        namespace: &[u8],
+        defer: fn(&str) -> bool,
+    ) -> Result<OverlayDirectory> {
+        let base_directory = decode_single_lazy(&self.base, namespace, defer)?;
+        let mut files = base_directory.files.clone();
+        let mut from_patch = vec![false; files.len()];
+        let mut patch_directory = None;
+        if let Some(patch_ufs) = &self.patch {
+            let p_dir = decode_single_lazy(patch_ufs, namespace, defer)?;
+            let mut by_key: HashMap<String, usize> = HashMap::with_capacity(files.len());
+            for (idx, m) in files.iter().enumerate() {
+                if let Some(raw) = m
+                    .path
+                    .as_deref()
+                    .or((!m.name.is_empty()).then_some(m.name.as_str()))
+                {
+                    let key = normalize_member_path(raw).to_ascii_lowercase();
+                    if !key.is_empty() {
+                        by_key.entry(key).or_insert(idx);
+                    }
+                }
+            }
+            for mut pm in p_dir.files.iter().cloned() {
+                if pm.path.is_none() && !pm.name.is_empty() {
+                    pm.path = Some(pm.name.clone());
+                }
+                let Some(raw) = pm.path.as_deref() else {
+                    continue;
+                };
+                let key = normalize_member_path(raw).to_ascii_lowercase();
+                if key.is_empty() {
+                    continue;
+                }
+                if let Some(&idx) = by_key.get(&key) {
+                    files[idx] = pm;
+                    from_patch[idx] = true;
+                } else {
+                    let idx = files.len();
+                    by_key.insert(key, idx);
+                    files.push(pm);
+                    from_patch.push(true);
+                }
+            }
+            patch_directory = Some(p_dir);
+        }
+        Ok(OverlayDirectory::build(
+            files,
+            from_patch,
+            base_directory,
+            patch_directory,
+        ))
+    }
+
+    pub fn read_entry(
+        &self,
+        dir: &OverlayDirectory,
+        index: usize,
+        base_content_key: Option<u64>,
+        patch_content_key: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        let member = dir
+            .files
+            .get(index)
+            .context("UFS member index out of range")?;
+        if dir.is_from_patch(index)
+            && let (Some(p_ufs), Some(p_dir)) = (&self.patch, &dir.patch_directory)
+        {
+            let resolved = p_ufs.resolve_member(member)?;
+            p_ufs.read_member(&resolved, p_dir.metadata_key, patch_content_key)
+        } else {
+            let resolved = self.base.resolve_member(member)?;
+            self.base
+                .read_member(&resolved, dir.base_directory.metadata_key, base_content_key)
+        }
+    }
+
+    pub fn locate_entry<'a>(
+        &'a self,
+        dir: &OverlayDirectory,
+        index: usize,
+        base_content_key: Option<u64>,
+        patch_content_key: Option<u64>,
+    ) -> Result<(&'a Ufs, &'a Path, u64, u64, Option<u64>)> {
+        let member = dir
+            .files
+            .get(index)
+            .context("UFS member index out of range")?;
+        if dir.is_from_patch(index)
+            && let (Some(p_ufs), Some(p_dir)) = (&self.patch, &dir.patch_directory)
+        {
+            let resolved = p_ufs.resolve_member(member)?;
+            let (offset, size, key) =
+                p_ufs.locate(&resolved, p_dir.metadata_key, patch_content_key)?;
+            Ok((p_ufs, p_ufs.path(), offset, size, key))
+        } else {
+            let resolved = self.base.resolve_member(member)?;
+            let (offset, size, key) =
+                self.base
+                    .locate(&resolved, dir.base_directory.metadata_key, base_content_key)?;
+            Ok((&self.base, self.base.path(), offset, size, key))
+        }
+    }
+
+    #[must_use]
+    pub fn cover(
+        &self,
+        dir: &OverlayDirectory,
+        base_content_key: Option<u64>,
+        patch_content_key: Option<u64>,
+    ) -> Option<Vec<u8>> {
+        let mut pictures: Vec<(usize, usize, u64)> = dir
+            .files
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| Some((picture_rank(m.path.as_deref()?)?, i, m.size)))
+            .collect();
+        pictures.sort_by_key(|&(rank, _, size)| (rank, std::cmp::Reverse(size)));
+        let (named, rest): (Vec<_>, Vec<_>) =
+            pictures.into_iter().partition(|(r, _, _)| *r < STILL);
+        named
+            .into_iter()
+            .find_map(|(_, i, _)| {
+                self.read_entry(dir, i, base_content_key, patch_content_key)
+                    .ok()
+            })
+            .or_else(|| {
+                rest.into_iter()
+                    .take(8)
+                    .filter_map(|(_, i, _)| {
+                        self.read_entry(dir, i, base_content_key, patch_content_key)
+                            .ok()
+                    })
+                    .find(|b| {
+                        png_size(b).is_some_and(|(w, h)| w >= 300 && w * 3 >= h && h * 4 >= w)
+                    })
+            })
     }
 }
 
@@ -1987,6 +2540,183 @@ mod tests {
                 );
             }
         }
+        std::fs::remove_dir_all(&root_dir).unwrap();
+    }
+
+    #[test]
+    fn ufs2_v2_compact_records_typed_legacy_cipher_and_patch_overlay() {
+        use std::io::Write;
+        let root_dir =
+            std::env::temp_dir().join(format!("kontra-ufs-v2-overlay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root_dir);
+        std::fs::create_dir_all(&root_dir).unwrap();
+
+        let build_v2 = |path: &Path, encoded_names: bool, files: &[(&str, &[u8], u8)]| {
+            let mut bytes = vec![0u8; 320];
+            bytes[..4].copy_from_slice(b"UFS2");
+            bytes[4..8].copy_from_slice(&2u32.to_le_bytes());
+            bytes[8..24].fill(0x2a);
+            bytes[48..57].copy_from_slice(b"WoodBoxes");
+            bytes[304] = u8::from(encoded_names);
+            let push = |buf: &mut Vec<u8>, payload: &[u8]| -> u64 {
+                buf.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+                let off = buf.len() as u64;
+                buf.extend_from_slice(payload);
+                off
+            };
+            let mut recs = Vec::new();
+            for &(name, body, mode) in files {
+                let off = push(&mut bytes, body);
+                let mut f_rec = vec![0u8; 277];
+                f_rec[..4].copy_from_slice(&0x3253_4656u32.to_le_bytes());
+                f_rec[4..4 + name.len()].copy_from_slice(name.as_bytes());
+                f_rec[260..268].copy_from_slice(&(body.len() as u64).to_le_bytes());
+                f_rec[268..276].copy_from_slice(&off.to_le_bytes());
+                f_rec[276] = mode;
+                recs.push((name, push(&mut bytes, &f_rec)));
+            }
+            let mut tbl = vec![0u8; 24 + recs.len() * 264];
+            tbl[..4].copy_from_slice(&0x3253_465au32.to_le_bytes());
+            tbl[4..8].copy_from_slice(&(recs.len() as u32).to_le_bytes());
+            for (i, &(name, off)) in recs.iter().enumerate() {
+                let at = 8 + i * 264;
+                tbl[at..at + name.len()].copy_from_slice(name.as_bytes());
+                tbl[at + 256..at + 264].copy_from_slice(&off.to_le_bytes());
+            }
+            let link_at = 8 + recs.len() * 264;
+            tbl[link_at..link_at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            tbl[link_at + 8..link_at + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+            let tbl_off = push(&mut bytes, &tbl);
+
+            let mut desc = vec![0u8; 28];
+            desc[..4].copy_from_slice(&0x3253_4658u32.to_le_bytes());
+            desc[12..20].copy_from_slice(&tbl_off.to_le_bytes());
+            desc[20..28].copy_from_slice(&tbl_off.to_le_bytes());
+            let desc_off = push(&mut bytes, &desc);
+
+            let mut root_rec = vec![0u8; 268];
+            root_rec[..4].copy_from_slice(&0x3253_4657u32.to_le_bytes());
+            root_rec[260..268].copy_from_slice(&desc_off.to_le_bytes());
+            let root_off = push(&mut bytes, &root_rec);
+
+            let phys = bytes.len() as u64;
+            bytes[32..40].copy_from_slice(&phys.to_le_bytes());
+            bytes[40..48].copy_from_slice(&root_off.to_le_bytes());
+            File::create(path).unwrap().write_all(&bytes).unwrap();
+        };
+
+        // 1. Compact 277/268-byte unencrypted v2 records open in both tree & linear modes.
+        let base_path = root_dir.join("WoodBoxes.ufs");
+        build_v2(
+            &base_path,
+            false,
+            &[
+                ("WoodBoxes.uvip", b"base-uvip", 0),
+                ("Samples_C3.wav", b"base-wav", 0),
+            ],
+        );
+        let ufs = Ufs::open(&base_path).unwrap();
+        let linear = ufs.decode_directory(&[]).unwrap();
+        let tree = ufs.decode_directory_tree(&[]).unwrap();
+        assert_eq!(linear.files.len(), 2);
+        assert_eq!(tree.files.len(), 2);
+
+        // 2. Companion `.ufs.patch` overlays matching members and keeps untouched base members.
+        let patch_path = root_dir.join("WoodBoxes.ufs.patch");
+        build_v2(
+            &patch_path,
+            false,
+            &[
+                ("woodboxes.uvip", b"patched-uvip", 0),
+                ("Bonus.uvip", b"bonus-uvip", 0),
+            ],
+        );
+        assert_eq!(companion_patch_path(&base_path), Some(patch_path.clone()));
+        assert_eq!(companion_patch_path(&patch_path), None);
+        let overlay = OverlayUfs::open(&base_path).unwrap();
+        let odir = overlay.open_directory(&[], |_| false).unwrap();
+        assert_eq!(odir.files.len(), 3);
+        assert_eq!(
+            overlay.read_entry(&odir, 0, None, None).unwrap(),
+            b"patched-uvip"
+        );
+        assert_eq!(
+            overlay.read_entry(&odir, 1, None, None).unwrap(),
+            b"base-wav"
+        );
+        assert_eq!(
+            overlay.read_entry(&odir, 2, None, None).unwrap(),
+            b"bonus-uvip"
+        );
+        assert_eq!(
+            overlay.locate_entry(&odir, 0, None, None).unwrap().1,
+            patch_path.as_path()
+        );
+        assert_eq!(
+            overlay.locate_entry(&odir, 1, None, None).unwrap().1,
+            base_path.as_path()
+        );
+
+        // 3. Encrypted v2 (`encoded_names = true` and `mode = 2`) surfaces typed LegacyEncryptionUnsupported(2).
+        let enc_names = root_dir.join("EncNamesV2.ufs");
+        build_v2(&enc_names, true, &[("a.uvip", b"cipher", 0)]);
+        let err1 = Ufs::open(&enc_names)
+            .unwrap()
+            .decode_directory(&[])
+            .unwrap_err();
+        assert_eq!(legacy_encryption_version(&err1), Some(2));
+        let err2 = Ufs::open(&enc_names)
+            .unwrap()
+            .decode_directory_tree(&[])
+            .unwrap_err();
+        assert_eq!(legacy_encryption_version(&err2), Some(2));
+
+        let enc_mode2 = root_dir.join("EncMode2V2.ufs");
+        build_v2(&enc_mode2, false, &[("a.uvip", b"cipher", 2)]);
+        let err3 = OverlayUfs::open(&enc_mode2)
+            .unwrap()
+            .open_directory(&[], |_| false)
+            .unwrap_err();
+        assert_eq!(legacy_encryption_version(&err3), Some(2));
+
+        // 4. OverlayDirectory::build normalizes `./Foo/Bar` vs `Foo/Bar` in `by_path`,
+        //    and broken `.ufs.patch` headers surface honestly instead of `.ok()`-ignoring.
+        let norm_dir = Directory {
+            files: vec![
+                Member {
+                    record_offset: 320,
+                    name: "Lead.uvip".into(),
+                    parent: None,
+                    path: Some("./Presets/Lead.uvip".into()),
+                    size: 4,
+                    offset: 400,
+                    mode: Protection::Clear,
+                    footer: Vec::new(),
+                },
+                Member {
+                    record_offset: 420,
+                    name: "Lead.uvip".into(),
+                    parent: None,
+                    path: Some("Presets/Lead.uvip".into()),
+                    size: 4,
+                    offset: 500,
+                    mode: Protection::Clear,
+                    footer: Vec::new(),
+                },
+            ],
+            directories: Vec::new(),
+            records: Vec::new(),
+            warnings: Vec::new(),
+            metadata_key: 0,
+        };
+        let built =
+            OverlayDirectory::build(norm_dir.files.clone(), vec![false, true], norm_dir, None);
+        assert_eq!(built.lookup("Presets/Lead.uvip"), Some(0));
+        assert_eq!(built.lookup("./Presets/Lead.uvip"), Some(0));
+
+        std::fs::write(&patch_path, b"corrupt-patch-header").unwrap();
+        assert!(OverlayUfs::open(&base_path).is_err());
+
         std::fs::remove_dir_all(&root_dir).unwrap();
     }
 }

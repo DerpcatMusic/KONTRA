@@ -848,6 +848,7 @@ fn filter_at(kind: i32, cutoff: f32, resonance: f32, gain: f32) -> Option<ir::Fi
         ladder,
         damping: [2.0; 3],
         gain: 1.0,
+        band_2v1: matches!(kind, 53 | 56 | 60),
         octaves: 0.0,
         q_octaves: 0.0,
     };
@@ -858,7 +859,14 @@ fn filter_at(kind: i32, cutoff: f32, resonance: f32, gain: f32) -> Option<ir::Fi
         }
         // Legacy Ladder (kind 17) uses the note law `100u + 20` (filt-legacy.md:123),
         // not the legacy Butterworth warp.
-        ..=15 => legacy(&mut f, u, r),
+        ..=15 => {
+            legacy(&mut f, u, r);
+            if kind == 4 {
+                f.gain *= 1.45;
+            } else if kind == 10 {
+                f.gain *= 1.50;
+            }
+        }
         50..=65 => sv(&mut f, u, r),
         // The note each family's cutoff knob reaches (index `5n + 1381.88`
         // into the shared 2^(i/60 − 20) table): Ladder `115u + 20`

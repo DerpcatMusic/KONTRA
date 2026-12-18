@@ -39,7 +39,7 @@ pub(crate) struct MidiObject {
 
 impl MidiObject {
     pub(crate) fn new() -> Self {
-        let mut areas = Vec::with_capacity(AREAS);
+        let mut areas = Vec::with_capacity(AREAS + 1);
         areas.push((Area::WHOLE, Text::EMPTY));
         Self {
             events: Vec::new(),
@@ -205,13 +205,16 @@ impl MidiObject {
         self.buffer = 0;
         self.tracks = 0;
         self.division = 960;
+        self.areas.clear();
+        self.areas.push((Area::WHOLE, Text::EMPTY));
         self.filename = Text::EMPTY;
         self.spans.clear();
     }
 
-    /// Takes a read file in: `mode` 0 replaces every event, 1 only those
-    /// inside the span the file covers on a track, 2 merges.
+    /// Takes a read file in (normalized to 960 PPQ): `mode` 0 replaces every
+    /// event, 1 only those inside the span the file covers on a track, 2 merges.
     fn insert_file(&mut self, smf: Smf, [track_by, pos_by, mode]: [i32; 3], name: Text) -> bool {
+        let smf = smf.rescaled(midi_file::PPQ);
         let shift = |e: &Event| (e.track.checked_add(track_by), e.pos.checked_add(pos_by));
         if smf
             .events
@@ -273,18 +276,23 @@ impl MidiObject {
         true
     }
 
-    /// The object as an export: events, resolution and area 0, written into
-    /// `room`'s events when the control side sent room for them.
-    fn export(&self, room: Option<Smf>) -> Smf {
+    /// The object as an export: events, resolution and `area_idx` (`0` for
+    /// `save_midi_file`, or a copied export area index), written into `room`'s
+    /// events when the control side sent room for them.
+    fn export(&self, room: Option<Smf>, area_idx: i32) -> Option<Smf> {
+        let area = usize::try_from(area_idx)
+            .ok()
+            .and_then(|i| self.areas.get(i))?
+            .0;
         let mut events = room.map(|s| s.events).unwrap_or_default();
         events.clear();
         events.extend_from_slice(&self.events);
-        Smf {
+        Some(Smf {
             events,
             division: self.division,
             tracks: self.tracks,
-            area: self.areas.first().map_or(Area::WHOLE, |a| a.0),
-        }
+            area,
+        })
     }
 
     /// `mf_set_export_area`: area 0 becomes the given span; the answer is 0,
@@ -360,8 +368,8 @@ impl Engine {
                 m.set_area(name, area)
             },
             MfSetNumExportAreas => {
-                let n = usize::try_from(int(0)).unwrap_or(0).clamp(1, AREAS);
-                m.areas.resize(n, (Area::WHOLE, Text::EMPTY));
+                let n = usize::try_from(int(0)).unwrap_or(0).clamp(0, AREAS);
+                m.areas.resize(n + 1, (Area::WHOLE, Text::EMPTY));
             },
             MfCopyExportArea => {
                 let edit = m.areas.first().copied();
@@ -430,9 +438,10 @@ impl Engine {
     pub(crate) fn midi_file_done(&mut self, reply: &mut FileReply) -> bool {
         let r = reply.request;
         let Some(args) = r.midi else { return false };
+        let [_, _, area_idx] = args;
         let exit = match (r.save, reply.written, reply.midi.take()) {
             (true, None, room) => {
-                reply.midi = Some(self.midi.export(room));
+                reply.midi = self.midi.export(room, area_idx);
                 return true;
             }
             (true, Some(written), _) => Exit::from(written),

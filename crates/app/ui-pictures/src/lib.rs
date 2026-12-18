@@ -350,8 +350,11 @@ pub struct Pictures {
     scale: f32,
 }
 
+static LIVE_POOLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl Drop for Pictures {
     fn drop(&mut self) {
+        LIVE_POOLS.fetch_sub(1, Ordering::AcqRel);
         let (lock, cv) = &*self.queue;
         let mut q = lock.lock().unwrap_or_else(PoisonError::into_inner);
         q.closed = true;
@@ -389,11 +392,18 @@ impl Pictures {
         Self::spawn(read, look, Some(on_arrive))
     }
 
+    /// Active `Pictures` worker thread pools currently alive in this process.
+    #[must_use]
+    pub fn live_pool_count() -> usize {
+        LIVE_POOLS.load(Ordering::Acquire)
+    }
+
     fn spawn(
         read: Box<Read>,
         look: fn(&Image) -> Option<Image>,
         on_arrive: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
+        LIVE_POOLS.fetch_add(1, Ordering::AcqRel);
         let queue = Arc::new((Mutex::new(DecodeQueue::default()), Condvar::new()));
         let path_sheets = Arc::new(Mutex::new(PathSheetCache::default()));
         let reader = Arc::new(Mutex::new(read));
@@ -915,7 +925,19 @@ fn run_job(
                 .flatten();
             let (bytes, density) = match double {
                 Some(bytes) => (Some(bytes), 2_f32),
-                None => (read_path(&job.path), 1.),
+                None => (
+                    read_path(&job.path).or_else(|| {
+                        if !job.font {
+                            return None;
+                        }
+                        let at = job.path.len().checked_sub(4)?;
+                        let (stem, ext) = (job.path.get(..at)?, job.path.get(at..)?);
+                        ext.eq_ignore_ascii_case(".png")
+                            .then(|| read_path(&format!("{stem}.tga")))
+                            .flatten()
+                    }),
+                    1.,
+                ),
             };
             bytes.and_then(|bytes| {
                 let content_hash = shared::hash_bytes(&bytes);
@@ -973,6 +995,12 @@ impl std::fmt::Debug for Pictures {
     }
 }
 
+/// Whether `p` is a Kontakt sprite-font top-row red glyph delimiter pixel,
+/// tolerating minor exporter / colour-profile quantization around `#ff0000`.
+fn is_red_glyph_marker(p: &[u8; 4]) -> bool {
+    p[3] >= 128 && p[0] >= 248 && p[1] <= 8 && p[2] <= 8
+}
+
 /// Cuts a Kontakt 256-glyph picture font by top-row red markers.
 fn glyphs(image: &Image) -> Option<Glyphs> {
     let (w, h) = (image.width as usize, image.height as usize);
@@ -983,7 +1011,7 @@ fn glyphs(image: &Image) -> Option<Glyphs> {
     let starts: Vec<usize> = top
         .iter()
         .enumerate()
-        .filter(|(_, p)| matches!(p, [255, 0, 0, _]))
+        .filter(|(_, p)| is_red_glyph_marker(p))
         .map(|(x, _)| x)
         .collect();
     if starts.len() != 256 || starts.first() != Some(&0) {
@@ -2773,5 +2801,76 @@ mod tests {
         assert!(decode(&make_bitfields_bmp(0, 1, 70, [0; 4]), meta, 0, 1.0).is_none());
         assert!(decode(&make_bitfields_bmp(1, i32::MIN, 70, [0; 4]), meta, 0, 1.0).is_none());
         assert!(decode(&make_bitfields_bmp(1, 1, u32::MAX, [0; 4]), meta, 0, 1.0).is_none());
+    }
+
+    #[test]
+    fn picture_font_tolerates_quantized_red_delimiters_and_loads_tga_fallback() {
+        let w = 256usize * 2;
+        let h = 3usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        for g in 0..256usize {
+            let x = g * 2;
+            let marker = if g % 2 == 0 {
+                [254, 2, 1, 255]
+            } else {
+                [248, 8, 7, 200]
+            };
+            rgba[x * 4..x * 4 + 4].copy_from_slice(&marker);
+            // Non-marker body pixel at row 1.
+            let body = (w + x) * 4;
+            rgba[body..body + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+        // Build an uncompressed 32-bit top-down TGA (descriptor bit 5 = 0x20).
+        let mut tga = vec![0u8; 18 + rgba.len()];
+        tga[2] = 2; // uncompressed true-color
+        tga[12..14].copy_from_slice(&(w as u16).to_le_bytes());
+        tga[14..16].copy_from_slice(&(h as u16).to_le_bytes());
+        tga[16] = 32;
+        tga[17] = 0x28; // top-down, 8-bit alpha
+        for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+            let dst = 18 + i * 4;
+            tga[dst..dst + 4].copy_from_slice(&[px[2], px[1], px[0], px[3]]); // BGRA
+        }
+
+        let mut pictures = Pictures::new(Box::new(move |path| {
+            (path == "Resources/pictures/noire_font.tga").then(|| tga.clone())
+        }));
+        assert!(
+            pictures
+                .font(AssetRef(0), "Resources/pictures/noire_font.png")
+                .is_none()
+        );
+        for _ in 0..1000 {
+            pictures.poll();
+            if pictures.pending() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let cut = pictures
+            .font(AssetRef(0), "Resources/pictures/noire_font.png")
+            .expect(".png font request must fall back to .tga and cut quantized red markers");
+        assert_eq!(cut.len(), 256);
+        assert_eq!((cut[65].width, cut[65].height), (2, 2));
+
+        // Case-insensitive `.PNG` suffix must also fall back to `.tga`.
+        assert!(
+            pictures
+                .font(AssetRef(1), "Resources/pictures/noire_font.PNG")
+                .is_none()
+        );
+        for _ in 0..1000 {
+            pictures.poll();
+            if pictures.pending() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(
+            pictures
+                .font(AssetRef(1), "Resources/pictures/noire_font.PNG")
+                .is_some(),
+            "uppercase .PNG font request must also fall back to .tga"
+        );
     }
 }

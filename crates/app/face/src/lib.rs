@@ -320,10 +320,12 @@ impl Props<'_> {
     }
 }
 
+type StyleKey = (i32, i32, Option<String>);
+
 struct Builder<'p> {
     ui: ui::Interface,
     assets: HashMap<String, ui::AssetRef>,
-    styles: HashMap<(i32, i32), ui::StyleRef>,
+    styles: HashMap<StyleKey, ui::StyleRef>,
     picture: &'p dyn Fn(&str) -> Option<ui::ImageMeta>,
     nui: Vec<nui::Slot>,
 }
@@ -347,19 +349,17 @@ impl Builder<'_> {
         a
     }
 
-    fn asset(&mut self, name: &str) -> Option<ui::AssetRef> {
-        if name.is_empty() {
-            return None;
-        }
+    fn resolve_picture_path(&self, name: &str) -> String {
         let lower = name.to_ascii_lowercase();
         if lower.ends_with(".png")
             || lower.ends_with(".tga")
             || lower.ends_with(".jpg")
             || lower.ends_with(".jpeg")
+            || lower.ends_with(".webp")
         {
             let clean = name.replace('\\', "/");
             let clean = clean.trim_start_matches('/');
-            let path = if clean
+            return if clean
                 .get(.."resources/".len())
                 .is_some_and(|p| p.eq_ignore_ascii_case("resources/"))
             {
@@ -373,17 +373,24 @@ impl Builder<'_> {
             } else {
                 format!("Resources/pictures/{clean}")
             };
-            return Some(self.file_asset(path));
         }
         let png = picture_path(name);
         if self.assets.contains_key(&png) || (self.picture)(&png).is_some() {
-            return Some(self.file_asset(png));
+            return png;
         }
         let tga = format!("Resources/pictures/{name}.tga");
         if self.assets.contains_key(&tga) || (self.picture)(&tga).is_some() {
-            return Some(self.file_asset(tga));
+            return tga;
         }
-        Some(self.file_asset(png))
+        png
+    }
+
+    fn asset(&mut self, name: &str) -> Option<ui::AssetRef> {
+        if name.is_empty() {
+            return None;
+        }
+        let path = self.resolve_picture_path(name);
+        Some(self.file_asset(path))
     }
 
     fn file_asset(&mut self, path: String) -> ui::AssetRef {
@@ -393,16 +400,18 @@ impl Builder<'_> {
     }
 
     fn font_asset(&mut self, name: &str) -> ui::AssetRef {
-        self.register_asset(picture_path(name), |_, _| ui::AssetKind::BitmapFont)
+        let path = self.resolve_picture_path(name);
+        self.register_asset(path, |_, _| ui::AssetKind::BitmapFont)
     }
 
     fn style(&mut self, font: i32, align: i32, bitmap: Option<&str>) -> ui::StyleRef {
-        if let Some(&s) = self.styles.get(&(font, align)) {
+        let key: StyleKey = (font, align, bitmap.map(str::to_owned));
+        if let Some(&s) = self.styles.get(&key) {
             return s;
         }
         let bitmap = bitmap.map(|name| self.font_asset(name));
         let styles = &mut self.ui.styles;
-        *self.styles.entry((font, align)).or_insert_with(|| {
+        *self.styles.entry(key).or_insert_with(|| {
             let factory = usize::try_from(font)
                 .ok()
                 .and_then(|f| FACTORY_FONTS.get(f));
@@ -414,7 +423,7 @@ impl Builder<'_> {
                     .then(|| factory.and_then(|&(_, _, w)| w))
                     .flatten(),
                 inset: None,
-                color: factory.map_or(ui::Rgba::default(), |&(c, _, _)| ui::Rgba::rgb(c)),
+                color: factory.map_or(ui::Rgba::rgb(0xfe_fefe), |&(c, _, _)| ui::Rgba::rgb(c)),
                 align: match align {
                     0 => ui::Align::Left,
                     2 => ui::Align::Right,
@@ -578,7 +587,7 @@ pub struct Live {
     seen: Vec<Seen>,
     page: Option<Page>,
     assets: HashMap<String, ui::AssetRef>,
-    styles: HashMap<(i32, i32), ui::StyleRef>,
+    styles: HashMap<StyleKey, ui::StyleRef>,
     native: Option<nui::Shown>,
     by_id: HashMap<i32, usize>,
     own_layer: Vec<bool>,
@@ -1592,6 +1601,115 @@ end on
         assert!(
             pad_after.hide.unit,
             "post-init HIDE_PART_CURSOR must suppress XY cursor drawing"
+        );
+    }
+
+    #[test]
+    fn custom_and_nckp_string_fonts_use_opaque_fallback_ink_and_resolve_tga_sheets() {
+        let raw_nckp = br#"{"value":{"performanceView":{"size":{"width":633,"height":300},
+        "controls":[
+          {"index":6,"value":{"common":{"id":"lbl_a","size":{"width":120,"height":20}},
+            "text":{"string":"PARTICLES","font":{"type":"noire_sans","alignment":0}}}},
+          {"index":6,"value":{"common":{"id":"lbl_b","size":{"width":120,"height":20}},
+            "text":{"string":"COLOR","font":{"type":"noire_serif","alignment":0}}}},
+          {"index":6,"value":{"common":{"id":"lbl_num","size":{"width":120,"height":20}},
+            "text":{"string":"PLAIN","font":{"type":99,"alignment":1}}}}
+        ]}}}"#;
+        let script = kontra_ksp::compile("on init\nend on", &[]).expect("compile empty KSP");
+        let face = Face::of(&script, &[("view.nckp".to_owned(), raw_nckp.to_vec())]);
+        let view = face.view.as_ref().expect("parsed .nckp view");
+        assert!(
+            view.skipped.is_empty(),
+            "string .nckp fonts must map without skipped diagnostics: {:?}",
+            view.skipped
+        );
+        let engine = MockLooks::default();
+        let pic_probe = |path: &str| -> Option<ui::ImageMeta> {
+            (path == "Resources/pictures/noire_sans.tga").then(ui::ImageMeta::default)
+        };
+        let live = Live::new(&face, 0, &engine, &pic_probe).expect("Live::new");
+        assert!(
+            live.tree.unsupported.is_empty(),
+            "string .nckp fonts must not emit unsupported entries: {:?}",
+            live.tree.unsupported
+        );
+
+        let wa = live
+            .tree
+            .widgets
+            .iter()
+            .find(|w| w.name == "$lbl_a")
+            .expect("$lbl_a");
+        let wb = live
+            .tree
+            .widgets
+            .iter()
+            .find(|w| w.name == "$lbl_b")
+            .expect("$lbl_b");
+        let wn = live
+            .tree
+            .widgets
+            .iter()
+            .find(|w| w.name == "$lbl_num")
+            .expect("$lbl_num");
+        assert_ne!(
+            wa.style, wb.style,
+            "two distinct .nckp string bitmap fonts must not collide on (0, align)"
+        );
+        let sa = &live.tree.styles[wa.style.expect("style a").0];
+        let sb = &live.tree.styles[wb.style.expect("style b").0];
+        let sn = &live.tree.styles[wn.style.expect("style num").0];
+        assert_eq!(sa.color.a, 255, "custom font fallback ink must be opaque");
+        assert_eq!(sb.color.a, 255, "custom font fallback ink must be opaque");
+        assert_eq!(sn.color, ui::Rgba::rgb(0xfe_fefe));
+
+        let ui::Font::Bitmap(asset_a) = sa.font else {
+            panic!("expected Bitmap font for noire_sans, got {:?}", sa.font);
+        };
+        assert_eq!(
+            live.tree.assets[asset_a.0].path,
+            "Resources/pictures/noire_sans.tga"
+        );
+        let ui::Font::Bitmap(asset_b) = sb.font else {
+            panic!("expected Bitmap font for noire_serif, got {:?}", sb.font);
+        };
+        assert_eq!(
+            live.tree.assets[asset_b.0].path,
+            "Resources/pictures/noire_serif.png"
+        );
+    }
+
+    #[test]
+    fn ksp_integer_font_type_overrides_nckp_string_font_name() {
+        let raw_nckp = br#"{"value":{"performanceView":{"size":{"width":633,"height":300},
+        "controls":[
+          {"index":6,"value":{"common":{"id":"lbl_override","size":{"width":120,"height":20}},
+            "text":{"string":"OVERRIDE","font":{"type":"noire_sans","alignment":0}}}}
+        ]}}}"#;
+        let ksp_src = "on init
+            make_perfview
+            declare ui_label $lbl_override (1, 1)
+            set_control_par(get_ui_id($lbl_override), $CONTROL_PAR_FONT_TYPE, 14)
+        end on";
+        let script = kontra_ksp::compile(ksp_src, &[]).expect("compile KSP");
+        let face = Face::of(&script, &[("view.nckp".to_owned(), raw_nckp.to_vec())]);
+        let mut engine = MockLooks::default();
+        engine.page.performance = true;
+        let lbl_id = face.control_id("$lbl_override").expect("control id");
+        let font_par = par_id(&face, "$CONTROL_PAR_FONT_TYPE");
+        engine.set(lbl_id, font_par, 14);
+        let live = Live::new(&face, 0, &engine, &|_| None).expect("Live::new");
+        let w = live
+            .tree
+            .widgets
+            .iter()
+            .find(|w| w.name == "$lbl_override")
+            .expect("$lbl_override");
+        let style = &live.tree.styles[w.style.expect("style").0];
+        assert!(
+            matches!(style.font, ui::Font::Stock(_)),
+            "KSP integer $CONTROL_PAR_FONT_TYPE=14 must override .nckp string font_name, got {:?}",
+            style.font
         );
     }
 }

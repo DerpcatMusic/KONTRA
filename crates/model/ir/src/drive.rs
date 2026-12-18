@@ -665,7 +665,7 @@ impl EffectParam {
         })
     }
 
-    fn slot_field_mut(self, effect: &mut Effect) -> Option<&mut f32> {
+    pub fn slot_field_mut(self, effect: &mut Effect) -> Option<&mut f32> {
         match self {
             Self::Output => Some(&mut effect.output),
             Self::Dry => Some(&mut effect.dry),
@@ -961,7 +961,8 @@ impl SlotShape {
         let last = |f: &crate::Filter| usize::from(f.stages).checked_sub(1);
         let resonance = last(filter).and_then(|n| filter.damping.get(n).copied());
         let to = &self.filter;
-        (filter.pass, filter.stages, filter.ladder) = (to.pass, to.stages, to.ladder);
+        (filter.pass, filter.stages, filter.ladder, filter.band_2v1) =
+            (to.pass, to.stages, to.ladder, to.band_2v1);
         (filter.octaves, filter.q_octaves) = (to.octaves, to.q_octaves);
         filter.damping = [2.0; 3];
         if let Some((n, k)) = last(filter).zip(resonance)

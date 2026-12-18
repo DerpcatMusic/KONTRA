@@ -564,3 +564,131 @@ fn corpus_real_compoundpresetconf_mixpresetconf_and_combined_presets() {
         }
     }
 }
+
+fn build_flat_ttfs(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let table_len: usize = 4 + files.iter().map(|(n, _)| 8 + n.len() + 1).sum::<usize>();
+    let mut offset = 16 + table_len;
+    let mut out = b"ttfs".to_vec();
+    out.extend([0u8; 12]);
+    out.extend(u32::try_from(files.len()).unwrap().to_le_bytes());
+    for (name, body) in files {
+        out.extend(u32::try_from(offset).unwrap().to_le_bytes());
+        out.extend(u32::try_from(body.len()).unwrap().to_le_bytes());
+        out.extend(name.as_bytes());
+        out.push(0);
+        offset += body.len();
+    }
+    for (_, body) in files {
+        out.extend(*body);
+    }
+    out
+}
+
+#[test]
+fn presetless_sd3_configs_and_sounds_stackpack_synthesize_default_kit_and_dispatch_ui() {
+    let root = std::env::temp_dir().join(format!("kontra-sd3-configs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let lib_dir = root.join("SL-SD3_Elec");
+    std::fs::create_dir_all(lib_dir.join("Sounds")).unwrap();
+    std::fs::write(
+        lib_dir.join("Name"),
+        b"\"SD3 Electronic\" SL-SD3_ELECTRONIC\n",
+    )
+    .unwrap();
+
+    let uberconf = b"sticks {\n\"Drumsticks\" DS\n}\n\
+        kicktools {\n\"Felt\" FK\n}\n\
+        padconfigs {\nSDX GM-padconf\n}\n\
+        positions {\n\
+          Kick 01 {\n\
+            close Kick\n\
+            K808 KD01 \"808 Kick\"\n\
+            K909 KD02 \"909 Kick\"\n\
+            pads {\n\
+              kickR HIT \"Hit\"\n\
+            }\n\
+          }\n\
+        }\n";
+    let micconf = b"mic {\nname Kick\npan 0.5\nvolume 1\n}\n";
+    let padconf = b"pad kickR {\nusemic Kick\n}\nalias kickR 36\n";
+    let configs = build_flat_ttfs(&[
+        ("uberconf", uberconf),
+        ("micconf", micconf),
+        ("GM-padconf", padconf),
+        ("instrumentgroups", b"\n"),
+    ]);
+    std::fs::write(lib_dir.join("Configs"), configs).unwrap();
+
+    let take = pcm_wave(96);
+    let bank_kd01 = build_bank(&["Kick"], "KD01_01_DS_HIT", &take);
+    let stats = b"\"Kick\" \"_intensity\" \"_pack0\" \"_loop\"\n\"KD01_01_DS_HIT_A\"\n1 0.8 96 0 0 0 0 -1\n";
+    let stackpack = build_stackpack(&[("soundb0.obw", &bank_kd01), ("soundstats.dat", stats)]);
+    std::fs::write(lib_dir.join("Sounds/StackPack0"), stackpack).unwrap();
+
+    // 1. Scan discovers the synthesized virtual factory kit path `<lib_dir>/Configs/SD3 Electronic`.
+    let mut sink = CollectSink(Vec::new());
+    Toontrack.scan(&root, &mut sink).unwrap();
+    assert_eq!(sink.0.len(), 1);
+    let virt_path = &sink.0[0].path;
+    assert_eq!(virt_path, &lib_dir.join("Configs/SD3 Electronic"));
+    assert_eq!(sink.0[0].name, "SD3 Electronic");
+
+    // 2. `is_preset` and `Registry::sniff_file` recognize both virtual Configs and virtual compound paths.
+    assert!(format::is_preset(virt_path));
+    let mut reg = kontra_format::Registry::new();
+    reg.register(Toontrack);
+    let (sniff_fmt, sniff_conf) = reg
+        .sniff_file(virt_path)
+        .unwrap()
+        .expect("sniff Configs kit");
+    assert_eq!(sniff_fmt.id(), Toontrack::ID);
+    assert_eq!(sniff_conf, Confidence::Exact);
+
+    // 3. Load synthesized default kit end-to-end and inspect_kit UI model.
+    let mut notes = Notes::default();
+    let opts = LoadOptions::default();
+    let mut cx = LoadCx::new(&mut notes, &opts).with_library_roots(vec![root.clone()]);
+    let inst = Toontrack.load(&EntryRef::new(virt_path), &mut cx).unwrap();
+    assert_eq!(inst.name, "SD3 Electronic");
+    assert_eq!(inst.samples.len(), 1);
+    assert_eq!(inst.samples[0].frames, 96);
+    assert!(inst.samples[0].file.ends_with("StackPack0"));
+
+    let kit_view =
+        format::inspect_kit(virt_path, std::slice::from_ref(&root), &BTreeMap::new()).unwrap();
+    assert_eq!(kit_view.library_dir, lib_dir);
+    assert!(!kit_view.kit.pads.is_empty());
+
+    // 4. Virtual compound path also returns `is_preset(...) == true` and sniffs `Confidence::Exact`.
+    let comp_lib = root.join("SL-CompUI");
+    write_synthetic_library(
+        &comp_lib,
+        "SL-COMPUI",
+        "Snare",
+        "S1",
+        "SD01",
+        "snareR",
+        38,
+        &["SnareTop"],
+        false,
+        false,
+    );
+    let comp_file = comp_lib.join("compoundpresetconf");
+    std::fs::write(
+        &comp_file,
+        "#Version 1.4.0\n\"Warm Snare\" {\nversion 4\ndrums {\nsticks \"Drumsticks\"\n\"Snare\" \"S1\"\n}\n}\n",
+    )
+    .unwrap();
+    let virt_comp = comp_file.join("Warm Snare");
+    assert!(format::is_preset(&virt_comp));
+    let (_, c_conf) = reg
+        .sniff_file(&virt_comp)
+        .unwrap()
+        .expect("sniff compound kit");
+    assert_eq!(c_conf, Confidence::Exact);
+    let comp_view =
+        format::inspect_kit(&virt_comp, std::slice::from_ref(&root), &BTreeMap::new()).unwrap();
+    assert_eq!(comp_view.library_dir, comp_lib);
+
+    std::fs::remove_dir_all(&root).unwrap();
+}

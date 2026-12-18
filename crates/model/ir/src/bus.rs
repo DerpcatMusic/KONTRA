@@ -42,6 +42,10 @@ pub struct Bus {
 }
 
 impl Bus {
+    /// Output stem sentinel routing directly to host main stem `0`, bypassing
+    /// the instrument insert, send, main, and output fader stages.
+    pub const DIRECT_MAIN: u8 = 0xFD;
+
     /// Output stem sentinel routing directly past the instrument insert rack
     /// into the main mix (before main effects and instrument output fader).
     pub const BYPASS_INSERTS: u8 = 0xFE;

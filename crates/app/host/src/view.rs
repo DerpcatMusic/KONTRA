@@ -242,6 +242,17 @@ fn candidates(count: usize, rank: impl Fn(usize) -> u8) -> Vec<usize> {
     order
 }
 
+fn open_library(path: &Path) -> Library {
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("nksn"))
+        && let Some(preset) = crate::instrument::preset(path, &[])
+    {
+        return Library::open(&preset.base);
+    }
+    Library::open(path)
+}
+
 impl View {
     /// The script's page the editor shows, read from `engine` as its init left it.
     #[must_use]
@@ -251,7 +262,7 @@ impl View {
         engine: &Engine,
         path: Option<&Path>,
     ) -> Option<Self> {
-        let library = path.map(|p| RefCell::new(Library::open(p)));
+        let library = path.map(|p| RefCell::new(open_library(p)));
         let meta = |p: &str| library.as_ref()?.borrow_mut().meta(p);
         let count = faces.len().max(pages.len());
         if let Some(mut view) = candidates(count, |slot| rank(faces, pages, engine, slot))
@@ -599,7 +610,7 @@ impl View {
                     let path = path?;
                     library
                         .borrow_mut()
-                        .get_or_insert_with(|| Library::open(path))
+                        .get_or_insert_with(|| open_library(path))
                         .meta(p)
                 };
                 let patch = whole.then(|| {
@@ -859,7 +870,7 @@ impl View {
             let path = path?;
             library
                 .borrow_mut()
-                .get_or_insert_with(|| Library::open(path))
+                .get_or_insert_with(|| open_library(path))
                 .meta(p)
         };
         let (old_len, old_assets, old_styles, old_order_len) = (

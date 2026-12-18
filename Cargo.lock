@@ -1450,6 +1450,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kontra-format-hydrogen"
+version = "0.0.0"
+dependencies = [
+ "dirs",
+ "flate2",
+ "kontra-format",
+ "kontra-ir",
+ "roxmltree",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kontra-format-kontakt"
 version = "0.0.0"
 dependencies = [
@@ -1542,6 +1555,7 @@ dependencies = [
  "kontra-format",
  "kontra-format-ample",
  "kontra-format-decentsampler",
+ "kontra-format-hydrogen",
  "kontra-format-kontakt",
  "kontra-format-native",
  "kontra-format-sf2",
@@ -1701,6 +1715,7 @@ dependencies = [
  "moose-vst3",
  "morf",
  "morf-native-dialog",
+ "objc2",
  "png",
  "raw-window-handle",
  "rfd 0.17.2",

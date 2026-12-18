@@ -20,15 +20,15 @@ jobs:
       matrix:
         include:
           - layer: base-model
-            crates: "-p kontra-time -p kontra-law -p kontra-macros -p kontra-params -p kontra-events -p kontra-ir -p kontra-ui-model -p kontra-protocol"
+            crates: "-p kontra-time -p kontra-fastlz -p kontra-law -p kontra-macros -p kontra-params -p kontra-events -p kontra-ir -p kontra-ui-model -p kontra-protocol"
           - layer: dsp
             crates: "-p kontra-dsp-core -p kontra-dsp-filter -p kontra-dsp-dynamics -p kontra-dsp-delay -p kontra-dsp-reverb -p kontra-dsp-drive -p kontra-dsp-spatial -p kontra-dsp"
           - layer: engine-script
-            crates: "-p kontra-stream -p kontra-voice -p kontra-vm -p kontra-effects -p kontra-plan -p kontra-prepare -p kontra-trace -p kontra-script-ui -p kontra-engine -p kontra-ksp -p kontra-lua"
+            crates: "-p kontra-stream -p kontra-voice -p kontra-vm -p kontra-ledger -p kontra-behaviour -p kontra-effects -p kontra-racks -p kontra-plan -p kontra-prepare -p kontra-trace -p kontra-script-ui -p kontra-engine -p kontra-ksp -p kontra-lua"
           - layer: formats
-            crates: "-p kontra-format -p kontra-format-kontakt -p kontra-format-uvi -p kontra-format-sfz -p kontra-format-decentsampler -p kontra-format-sf2 -p kontra-format-native"
+            crates: "-p kontra-format -p kontra-kontakt-effects -p kontra-format-kontakt -p kontra-format-uvi -p kontra-format-toontrack -p kontra-format-ample -p kontra-format-hydrogen -p kontra-format-sfz -p kontra-format-decentsampler -p kontra-format-sf2 -p kontra-format-native -p ni-file -p ncw -p uvi-file"
           - layer: app
-            crates: "-p kontra-library -p kontra-align -p kontra-ui -p kontra-host -p kontra-plugin -p kontra-inspect"
+            crates: "-p kontra-design -p kontra-face -p kontra-ui-pictures -p kontra-ui-view -p kontra-library -p kontra-align -p kontra-ui -p kontra-host -p kontra-plugin -p kontra-inspect -p kontra-window -p ui-shots -p xtask"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,4 +47,16 @@ jobs:
         with:
           shared-key: v3-verify-${{ matrix.layer }}
       - name: Test ${{ matrix.layer }}
-        run: cargo test --locked ${{ matrix.crates }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          crates="${{ matrix.crates }}"
+          if [[ " $crates " == *" -p ni-file "* ]]; then
+            ws_crates="${crates/ -p ni-file/}"
+            # shellcheck disable=SC2086
+            cargo test --locked $ws_crates
+            CARGO_TARGET_DIR="$PWD/target" cargo test --manifest-path vendor/ni-file/Cargo.toml -p ni-file
+          else
+            # shellcheck disable=SC2086
+            cargo test --locked $crates
+          fi

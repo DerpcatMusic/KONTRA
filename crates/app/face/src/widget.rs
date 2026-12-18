@@ -451,7 +451,8 @@ pub(super) fn widget(
             .int("$CONTROL_PAR_AUTOMATION_ID")
             .and_then(|n| u32::try_from(n).ok()),
     };
-    let font = p.int("$CONTROL_PAR_FONT_TYPE");
+    let font = p.int("$CONTROL_PAR_FONT_TYPE").filter(|&f| f >= 0);
+    let font_name = p.text("$CONTROL_PAR_FONT_TYPE").filter(|s| !s.is_empty());
     // Kontakt sets a label's, a menu's, a button's and a switch's words from
     // the left unless TEXT_ALIGNMENT says otherwise (the reference 8.13,
     // tools/ksp-ui widgets and fields pages), and centres the rest.
@@ -468,14 +469,14 @@ pub(super) fn widget(
             | ControlKind::Switch
     );
     let align = align.unwrap_or(i32::from(!left));
-    if font.is_some() || set || kind == ControlKind::TextEdit {
-        let style = bld.style(
-            font.unwrap_or(0),
-            align,
-            engine.font(slot, font.unwrap_or(0)),
-        );
-        w.style = Some(match (kind, font) {
-            (ControlKind::TextEdit, None) => {
+    if font.is_some() || font_name.is_some() || set || kind == ControlKind::TextEdit {
+        let bitmap = font
+            .and_then(|f| engine.font(slot, f))
+            .or_else(|| font.is_none().then_some(font_name).flatten())
+            .or_else(|| font.is_none().then(|| engine.font(slot, 0)).flatten());
+        let style = bld.style(font.unwrap_or(0), align, bitmap);
+        w.style = Some(match (kind, font, font_name) {
+            (ControlKind::TextEdit, None, None) => {
                 let mut ink = bld.ui.styles.get(style.0).cloned();
                 if let Some(s) = ink.as_mut() {
                     s.color = ui::Rgba::rgb(0x18_1818);
@@ -493,10 +494,13 @@ pub(super) fn widget(
         });
     }
     for (style, par) in w.state_styles.iter_mut().zip(STATE_FONTS) {
-        *style = p
-            .int(par)
-            .filter(|&font| font >= 0)
-            .map(|font| bld.style(font, align, engine.font(slot, font)));
+        *style = if let Some(f) = p.int(par).filter(|&f| f >= 0) {
+            Some(bld.style(f, align, engine.font(slot, f)))
+        } else {
+            p.text(par)
+                .filter(|s| !s.is_empty())
+                .map(|name| bld.style(0, align, Some(name)))
+        };
     }
     if let Some(asset) = p.text("$CONTROL_PAR_PICTURE").and_then(|n| bld.asset(n)) {
         let role = match kind {

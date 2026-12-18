@@ -35,12 +35,40 @@ impl Toontrack {
 /// EZdrummer presets/projects.
 pub const EXTENSIONS: &[&str] = &["s20", "sd3p", "s3p", "s3m", "ezd", "ezp"];
 
-/// Whether `path` has a Toontrack preset extension.
+/// Whether `path` has a Toontrack preset file extension (`.s20`, `.sd3p`, `.s3p`,
+/// `.s3m`, `.ezd`, `.ezp`).
 #[must_use]
-pub fn is_preset(path: &Path) -> bool {
+pub fn has_preset_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// Whether `path` is a Toontrack library `Configs` (`ttfs`) or `uberconf` file
+/// sitting beside a `Name` file.
+#[must_use]
+pub fn is_library_config_container(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("Configs") || n.eq_ignore_ascii_case("uberconf"))
+        && path.parent().is_some_and(|dir| dir.join("Name").is_file())
+}
+
+/// Whether `path` is a virtual Toontrack preset path (`<compoundpresetconf>/<name>`,
+/// `CombinedPresets/<lib>/<file>/<name>`, or `<lib>/Configs/<name>`).
+#[must_use]
+pub fn is_virtual_preset(path: &Path) -> bool {
+    !path.is_file()
+        && path.parent().is_some_and(|parent| {
+            parent.is_file() && (is_compound_file(parent) || is_library_config_container(parent))
+        })
+}
+
+/// Whether `path` is a loadable Toontrack preset (either a loose preset file or
+/// a virtual compound / `Configs` factory kit path).
+#[must_use]
+pub fn is_preset(path: &Path) -> bool {
+    has_preset_extension(path) || is_virtual_preset(path)
 }
 
 /// Whether `path` is a multi-preset container (`compoundpresetconf` or a file
@@ -54,11 +82,13 @@ pub fn is_compound_file(path: &Path) -> bool {
     {
         return true;
     }
-    path.parent()
-        .and_then(Path::parent)
-        .and_then(Path::file_name)
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("CombinedPresets"))
+    path.extension().is_none()
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("CombinedPresets"))
 }
 
 /// Whether `path` is a `mixpresetconf` file.
@@ -170,6 +200,192 @@ fn infer_soundlib(file: &Path) -> Option<String> {
     None
 }
 
+/// Enumerates synthesized virtual factory kit paths (`(virtual_path, kit_name)`)
+/// for a Toontrack library folder `dir` whose kits live in `Configs` (`ttfs`) or
+/// `uberconf` without loose preset files.
+#[must_use]
+pub fn synthesized_library_kits(dir: &Path) -> Vec<(PathBuf, String)> {
+    let container = if dir.join("Configs").is_file() {
+        dir.join("Configs")
+    } else if dir.join("uberconf").is_file() {
+        dir.join("uberconf")
+    } else {
+        return Vec::new();
+    };
+    let Ok(lib) = Library::open(dir) else {
+        return Vec::new();
+    };
+    if let Some(comp_bytes) = lib.file("compoundpresetconf")
+        && let Ok(comp_nodes) = text::parse_bytes(comp_bytes)
+    {
+        let mut unk = Unknowns::default();
+        let entries = config::compound_presets(&comp_nodes, &mut unk);
+        if !entries.is_empty() {
+            return entries
+                .into_iter()
+                .map(|e| (container.join(&e.name), e.name))
+                .collect();
+        }
+    }
+    if let Ok(uber_nodes) = lib.parse("uberconf") {
+        let mut unk = Unknowns::default();
+        let uber = config::uber(&uber_nodes, &mut unk);
+        if !uber.kits.is_empty() {
+            return uber
+                .kits
+                .into_iter()
+                .map(|k| (container.join(&k.name), k.name))
+                .collect();
+        }
+    }
+    let fallback = if lib.name.title.is_empty() {
+        lib.name.id
+    } else {
+        lib.name.title
+    };
+    vec![(container.join(&fallback), fallback)]
+}
+
+fn read_library_config_preset(
+    request_path: &Path,
+    config_container: &Path,
+    member: Option<&str>,
+    unknown: &mut Unknowns,
+) -> Result<(config::Preset, String, PathBuf), FormatError> {
+    let dir = config_container.parent().ok_or_else(|| {
+        FormatError::malformed(
+            config_container,
+            "toontrack library config",
+            "missing library directory",
+        )
+    })?;
+    let lib = Library::open(dir).map_err(|e| io_error(dir, e))?;
+    if let Some(comp_bytes) = lib.file("compoundpresetconf")
+        && let Ok(comp_nodes) = text::parse_bytes(comp_bytes)
+    {
+        let entries = config::compound_presets(&comp_nodes, unknown);
+        if !entries.is_empty() {
+            if let Some(want) = member {
+                if let Some(chosen) = entries
+                    .into_iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(want))
+                {
+                    let mut p = chosen.preset;
+                    if p.soundlib.is_empty() {
+                        p.soundlib.clone_from(&lib.name.id);
+                    }
+                    return Ok((p, chosen.name, dir.to_path_buf()));
+                }
+            } else if let Some(chosen) = entries.into_iter().next() {
+                let mut p = chosen.preset;
+                if p.soundlib.is_empty() {
+                    p.soundlib.clone_from(&lib.name.id);
+                }
+                return Ok((p, chosen.name, dir.to_path_buf()));
+            }
+        }
+    }
+
+    let conf = LibraryConf::read(&lib)
+        .map_err(|e| FormatError::malformed(dir, "toontrack library config", e))?;
+    let default_title = if lib.name.title.is_empty() {
+        lib.name.id.clone()
+    } else {
+        lib.name.title.clone()
+    };
+    let is_default_alias = |w: &str| {
+        w.eq_ignore_ascii_case("Default")
+            || w.eq_ignore_ascii_case("Default Kit")
+            || w.eq_ignore_ascii_case(&default_title)
+            || w.eq_ignore_ascii_case(&lib.name.id)
+    };
+
+    let kit_def = if let Some(want) = member {
+        if let Some(k) = conf
+            .uber
+            .kits
+            .iter()
+            .find(|k| k.name.eq_ignore_ascii_case(want))
+        {
+            Some(k.clone())
+        } else if is_default_alias(want) {
+            conf.uber.kits.first().cloned()
+        } else {
+            return Err(FormatError::not_found(
+                request_path,
+                format!("kit '{want}' not found in {}", dir.display()),
+            ));
+        }
+    } else {
+        conf.uber.kits.first().cloned()
+    };
+
+    let (kit, display_name) = match kit_def {
+        Some(k) => {
+            let title = if k.name.is_empty() {
+                default_title
+            } else {
+                k.name.clone()
+            };
+            (k, title)
+        }
+        None => {
+            let stats_prefixes: Vec<String> = library::read_soundstats(dir)
+                .ok()
+                .and_then(|(_, b)| stats::parse(&String::from_utf8_lossy(&b)).ok())
+                .map(|st| {
+                    st.layers
+                        .into_iter()
+                        .filter_map(|l| l.hit.split('_').next().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut drums = Vec::new();
+            for pos in &conf.uber.positions {
+                let chosen = pos
+                    .drums
+                    .iter()
+                    .find(|d| {
+                        let base = d.id.split('_').next().unwrap_or(d.id.as_str());
+                        stats_prefixes.iter().any(|p| p.eq_ignore_ascii_case(base))
+                    })
+                    .or_else(|| pos.drums.first());
+                if let Some(drum) = chosen {
+                    drums.push((pos.name.clone(), drum.code.clone()));
+                }
+            }
+            let title = member
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| default_title.clone(), str::to_owned);
+            let synth = config::KitDef {
+                name: title.clone(),
+                sticks: conf.uber.sticks.first().map(|(n, _)| n.clone()),
+                kicktool: conf.uber.kicktools.first().map(|(n, _)| n.clone()),
+                drums,
+            };
+            (synth, title)
+        }
+    };
+
+    let has_hat_ctrl = conf
+        .padconf
+        .aliases
+        .iter()
+        .any(|(_, notes)| notes.contains(&132));
+    let midi = if has_hat_ctrl {
+        vec![(132, vec![config::NoteIn::Controller(4)])]
+    } else {
+        Vec::new()
+    };
+    let preset = config::Preset {
+        soundlib: lib.name.id,
+        kit,
+        midi,
+        ..config::Preset::default()
+    };
+    Ok((preset, display_name, dir.to_path_buf()))
+}
+
 /// Parsed preset + resolved library directory + display name.
 fn read_preset(
     path: &Path,
@@ -178,32 +394,39 @@ fn read_preset(
 ) -> Result<(config::Preset, Unknowns, PathBuf, String), FormatError> {
     let (file_path, virtual_member) = split_virtual_path(path);
     let member = virtual_member.or_else(|| overrides.get("preset").cloned());
-    let bytes = std::fs::read(&file_path).map_err(|e| io_error(&file_path, e))?;
-    let nodes = text::parse_bytes(&bytes)
-        .map_err(|e| FormatError::malformed(&file_path, "toontrack preset", e.to_string()))?;
     let mut unknown = Unknowns::default();
-    let (mut preset, display_name) = if member.is_some() || is_compound_file(&file_path) {
-        let entries = config::compound_presets(&nodes, &mut unknown);
-        let chosen = match &member {
-            Some(want) => entries
-                .into_iter()
-                .find(|e| e.name.eq_ignore_ascii_case(want))
-                .ok_or_else(|| {
-                    FormatError::not_found(
-                        path,
-                        format!("preset '{want}' not found in {}", file_path.display()),
-                    )
-                })?,
-            None => entries.into_iter().next().ok_or_else(|| {
-                FormatError::malformed(&file_path, "toontrack preset", "contains no presets")
-            })?,
-        };
-        (chosen.preset, chosen.name)
+    let (mut preset, display_name, resolved_dir) = if is_library_config_container(&file_path) {
+        let (p, title, dir) =
+            read_library_config_preset(path, &file_path, member.as_deref(), &mut unknown)?;
+        (p, title, Some(dir))
     } else {
-        let stem = file_path
-            .file_stem()
-            .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-        (config::preset(&nodes, &mut unknown), stem)
+        let bytes = std::fs::read(&file_path).map_err(|e| io_error(&file_path, e))?;
+        let nodes = text::parse_bytes(&bytes)
+            .map_err(|e| FormatError::malformed(&file_path, "toontrack preset", e.to_string()))?;
+        let (p, title) = if member.is_some() || is_compound_file(&file_path) {
+            let entries = config::compound_presets(&nodes, &mut unknown);
+            let chosen = match &member {
+                Some(want) => entries
+                    .into_iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(want))
+                    .ok_or_else(|| {
+                        FormatError::not_found(
+                            path,
+                            format!("preset '{want}' not found in {}", file_path.display()),
+                        )
+                    })?,
+                None => entries.into_iter().next().ok_or_else(|| {
+                    FormatError::malformed(&file_path, "toontrack preset", "contains no presets")
+                })?,
+            };
+            (chosen.preset, chosen.name)
+        } else {
+            let stem = file_path
+                .file_stem()
+                .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+            (config::preset(&nodes, &mut unknown), stem)
+        };
+        (p, title, None)
     };
     if preset.soundlib.is_empty()
         && let Some(inferred) = infer_soundlib(&file_path)
@@ -218,22 +441,31 @@ fn read_preset(
         ));
     }
     kit::apply_overrides(&mut preset, overrides);
-    let dir = find_library(&file_path, &preset.soundlib, roots).ok_or_else(|| {
-        FormatError::not_found(
-            path,
-            format!("Toontrack library {} is not installed", preset.soundlib),
-        )
-    })?;
-    if let Some(mix_name) = overrides.get("mix_preset")
-        && let Ok(mix_bytes) = std::fs::read(dir.join("mixpresetconf"))
-        && let Ok(mix_nodes) = text::parse_bytes(&mix_bytes)
-    {
-        let mut mix_unknown = Unknowns::default();
-        if let Some(mp) = config::mix_presets(&mix_nodes, &mut mix_unknown)
-            .into_iter()
-            .find(|m| m.name.eq_ignore_ascii_case(mix_name))
+    let dir = match resolved_dir {
+        Some(d) => d,
+        None => find_library(&file_path, &preset.soundlib, roots).ok_or_else(|| {
+            FormatError::not_found(
+                path,
+                format!("Toontrack library {} is not installed", preset.soundlib),
+            )
+        })?,
+    };
+    if let Some(mix_name) = overrides.get("mix_preset") {
+        let mix_bytes = std::fs::read(dir.join("mixpresetconf")).ok().or_else(|| {
+            Library::open(&dir)
+                .ok()
+                .and_then(|l| l.file("mixpresetconf").map(<[u8]>::to_vec))
+        });
+        if let Some(mix_bytes) = mix_bytes
+            && let Ok(mix_nodes) = text::parse_bytes(&mix_bytes)
         {
-            config::apply_mix_preset(&mut preset, &mp.mixer);
+            let mut mix_unknown = Unknowns::default();
+            if let Some(mp) = config::mix_presets(&mix_nodes, &mut mix_unknown)
+                .into_iter()
+                .find(|m| m.name.eq_ignore_ascii_case(mix_name))
+            {
+                config::apply_mix_preset(&mut preset, &mp.mixer);
+            }
         }
     }
     Ok((preset, unknown, dir, display_name))
@@ -709,13 +941,25 @@ fn looks_like_toontrack_text(head: &[u8]) -> bool {
         || text.contains("\nmixer {")
 }
 
+fn looks_like_library_config(head: &[u8]) -> bool {
+    if head.starts_with(b"ttfs") {
+        return true;
+    }
+    let text = kontra_format::head_text(head).trim_start();
+    text.starts_with("sticks {")
+        || text.starts_with("kicktools {")
+        || text.starts_with("padconfigs {")
+        || text.starts_with("positions {")
+}
+
 impl Format for Toontrack {
     fn id(&self) -> FormatId {
         Self::ID
     }
 
     fn sniff(&self, path: &Path, head: &[u8]) -> Confidence {
-        let looks = looks_like_toontrack_text(head);
+        let looks = looks_like_toontrack_text(head)
+            || (is_virtual_preset(path) && looks_like_library_config(head));
         if is_preset(path) {
             return if looks {
                 Confidence::Exact
@@ -730,8 +974,24 @@ impl Format for Toontrack {
     }
 
     fn scan(&self, root: &Path, out: &mut dyn ScanSink) -> Result<(), FormatError> {
+        let mut found_in_libs: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        let mut candidate_libs: Vec<PathBuf> = Vec::new();
         scan_dir(root, out, |path, sink| {
-            if is_preset(path) {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("Name"))
+                && let Some(dir) = path.parent()
+                && library::is_library(dir)
+            {
+                candidate_libs.push(dir.to_path_buf());
+            }
+            if has_preset_extension(path) {
+                for anc in path.ancestors().skip(1) {
+                    if anc.join("Name").is_file() {
+                        *found_in_libs.entry(anc.to_path_buf()).or_insert(0) += 1;
+                    }
+                }
                 sink.entry(ScanEntry {
                     format: Self::ID,
                     path: path.to_path_buf(),
@@ -745,7 +1005,15 @@ impl Format for Toontrack {
                 && let Ok(nodes) = text::parse_bytes(&bytes)
             {
                 let mut unknown = Unknowns::default();
-                for entry in config::compound_presets(&nodes, &mut unknown) {
+                let entries = config::compound_presets(&nodes, &mut unknown);
+                if !entries.is_empty() {
+                    for anc in path.ancestors().skip(1) {
+                        if anc.join("Name").is_file() {
+                            *found_in_libs.entry(anc.to_path_buf()).or_insert(0) += entries.len();
+                        }
+                    }
+                }
+                for entry in entries {
                     sink.entry(ScanEntry {
                         format: Self::ID,
                         path: path.join(&entry.name),
@@ -754,7 +1022,22 @@ impl Format for Toontrack {
                     });
                 }
             }
-        })
+        })?;
+        candidate_libs.sort();
+        candidate_libs.dedup();
+        for lib_dir in candidate_libs {
+            if found_in_libs.get(&lib_dir).copied().unwrap_or(0) == 0 {
+                for (virt_path, name) in synthesized_library_kits(&lib_dir) {
+                    out.entry(ScanEntry {
+                        format: Self::ID,
+                        path: virt_path,
+                        name,
+                        protection: ProtectionStatus::Open,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     fn load(&self, entry: &EntryRef, cx: &mut LoadCx<'_>) -> Result<ir::Instrument, FormatError> {
@@ -763,5 +1046,25 @@ impl Format for Toontrack {
         let inst = load_with_options(&entry.full_path(), &roots, &cx.options.overrides)?;
         cx.diag.record_diagnostics(&inst.diagnostics);
         Ok(inst)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combined_presets_requires_extensionless_file_and_ignores_sd3p_or_png() {
+        assert!(is_compound_file(Path::new(
+            "Toontrack/CombinedPresets/SL-Avatar/Bulb Pack"
+        )));
+        assert!(is_compound_file(Path::new("SL-Avatar/compoundpresetconf")));
+        assert!(!is_compound_file(Path::new(
+            "Toontrack/CombinedPresets/SL-Avatar/Single.sd3p"
+        )));
+        assert!(!is_compound_file(Path::new(
+            "Toontrack/CombinedPresets/SL-Avatar/Cover.png"
+        )));
     }
 }

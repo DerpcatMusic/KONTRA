@@ -88,7 +88,7 @@ impl Engine {
         self.slot_mut(group, slot, generic)?.as_mut()
     }
 
-    pub(crate) fn slot_at_mut(
+    pub(crate) fn raw_slot_at_mut(
         &mut self,
         at: ir::RackAt,
         slot: i32,
@@ -109,6 +109,22 @@ impl Engine {
             }
         };
         rack.get_mut(idx)
+    }
+
+    pub(crate) fn slot_at_mut(
+        &mut self,
+        at: ir::RackAt,
+        slot: i32,
+    ) -> Option<&mut Option<ir::Effect>> {
+        let epoch = self.recall_epoch;
+        if let Some(pos) = self
+            .staged_fx
+            .iter()
+            .position(|s| s.at == at && i32::from(s.slot) == slot && s.epoch == epoch)
+        {
+            return self.staged_fx.get_mut(pos).map(|s| &mut s.effect);
+        }
+        self.raw_slot_at_mut(at, slot)
     }
 
     /// The addressed slot, empty or not, resolved through [`RackScheme::DEFAULT`].
@@ -940,7 +956,22 @@ impl Engine {
 
     fn output_channel(&self, group: i32, generic: i32) -> Option<i32> {
         let Ok(g) = usize::try_from(group) else {
-            return self.plan.bus_output_par(generic);
+            let b = generic
+                .checked_sub(BUS_OFFSET - 1)
+                .filter(|&b| b > 0)
+                .and_then(|b| usize::try_from(b).ok())?;
+            let out = self
+                .bus_outputs
+                .get(b)
+                .copied()
+                .flatten()
+                .or_else(|| self.plan.buses.get(b).map(|pb| pb.output))?;
+            return Some(match out {
+                0 => -1,
+                ir::Bus::BYPASS_INSERTS => -2,
+                ir::Bus::DIRECT_MAIN => 0,
+                n => i32::from(n),
+            });
         };
         match self.groups.get(g)?.bus {
             0 => Some(-1),
@@ -949,16 +980,45 @@ impl Engine {
     }
 
     fn set_output_channel(&mut self, value: i32, group: i32, generic: i32) -> bool {
+        let Ok(g) = usize::try_from(group) else {
+            let stem = match value {
+                -2 => Some(ir::Bus::BYPASS_INSERTS),
+                -1 => Some(0),
+                0 => Some(ir::Bus::DIRECT_MAIN),
+                v => u8::try_from(v).ok().filter(|&s| s < crate::Plan::STEMS),
+            };
+            let b = generic
+                .checked_sub(BUS_OFFSET - 1)
+                .filter(|&b| b > 0)
+                .and_then(|b| usize::try_from(b).ok());
+            let (Some(stem), Some(b)) = (stem, b) else {
+                return false;
+            };
+            if b >= self.plan.buses.len() {
+                return false;
+            }
+            if self.building {
+                if let Some(pb) = std::sync::Arc::make_mut(&mut self.plan).buses.get_mut(b) {
+                    pb.output = stem;
+                    pb.to_main = !matches!(stem, ir::Bus::BYPASS_INSERTS | ir::Bus::DIRECT_MAIN);
+                }
+                if let Some(ov) = self.bus_outputs.get_mut(b) {
+                    *ov = None;
+                }
+                return true;
+            }
+            if let Some(ov) = self.bus_outputs.get_mut(b) {
+                *ov = Some(stem);
+                return true;
+            }
+            return false;
+        };
         let bus = match value {
             v if v >= BUS_OFFSET => usize::try_from(v - (BUS_OFFSET - 1))
                 .ok()
                 .filter(|&b| b < self.buses.len()),
             -1.. => Some(0),
             _ => None,
-        };
-        let Ok(g) = usize::try_from(group) else {
-            return self.building
-                && std::sync::Arc::make_mut(&mut self.plan).route_bus(value, generic);
         };
         match (bus, self.groups.get_mut(g)) {
             (Some(bus), Some(g)) => {
@@ -1376,7 +1436,6 @@ pub(crate) fn placed(at: i32, index: i32) -> (i32, i32) {
         _ => (-1, 1),
     }
 }
-
 #[cfg(test)]
 mod tests {
     use kontra_ir as ir;

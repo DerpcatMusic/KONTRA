@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::io;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::thread::JoinHandle;
@@ -21,7 +21,7 @@ use crate::sample::{
 };
 use crate::source::Source;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoreConfig {
     pub cache_bytes: usize,
     pub max_frame_bytes: usize,
@@ -50,7 +50,7 @@ pub(crate) struct Request {
     pub(crate) due: u64,
 }
 
-/// Counters since the store was created.
+/// Counters since the store handle was created.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StreamStats {
     pub pages_read: u64,
@@ -58,6 +58,14 @@ pub struct StreamStats {
     pub requests_refused: u64,
     pub bytes_read: u64,
     pub cache_bytes: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct InstanceStats {
+    pages_read: AtomicU64,
+    read_errors: AtomicU64,
+    requests_refused: AtomicU64,
+    bytes_read: AtomicU64,
 }
 
 struct Shared {
@@ -75,20 +83,24 @@ struct Shared {
 
 /// The audio side's handle: reads the cache and queues requests.
 #[derive(Clone)]
-pub struct StreamClient(Arc<Shared>);
+pub struct StreamClient {
+    shared: Arc<Shared>,
+    stats: Arc<InstanceStats>,
+}
 
 impl StreamClient {
     pub(crate) fn cache(&self) -> &Cache {
-        &self.0.cache
+        &self.shared.cache
     }
 
     pub(crate) fn push(&self, request: Request) -> bool {
-        let pushed = self.0.requests.push(request).is_ok();
+        let pushed = self.shared.requests.push(request).is_ok();
         if pushed {
-            self.0.outstanding.fetch_add(1, Ordering::AcqRel);
-            self.0.wake.wake();
+            self.shared.outstanding.fetch_add(1, Ordering::AcqRel);
+            self.shared.wake.wake();
         } else {
-            self.0.requests_refused.fetch_add(1, Ordering::Relaxed);
+            self.shared.requests_refused.fetch_add(1, Ordering::Relaxed);
+            self.stats.requests_refused.fetch_add(1, Ordering::Relaxed);
         }
         pushed
     }
@@ -96,7 +108,7 @@ impl StreamClient {
     /// Offline rendering only: waits until every page asked for so far is read.
     pub fn settle(&self, timeout: Duration) -> bool {
         let start = std::time::Instant::now();
-        while self.0.outstanding.load(Ordering::Acquire) > 0 {
+        while self.shared.outstanding.load(Ordering::Acquire) > 0 {
             if start.elapsed() > timeout {
                 return false;
             }
@@ -108,11 +120,11 @@ impl StreamClient {
     #[must_use]
     pub fn stats(&self) -> StreamStats {
         StreamStats {
-            pages_read: self.0.pages_read.load(Ordering::Relaxed),
-            read_errors: self.0.read_errors.load(Ordering::Relaxed),
-            requests_refused: self.0.requests_refused.load(Ordering::Relaxed),
-            bytes_read: self.0.bytes_read.load(Ordering::Relaxed),
-            cache_bytes: self.0.cache.size() as u64,
+            pages_read: self.stats.pages_read.load(Ordering::Relaxed),
+            read_errors: self.stats.read_errors.load(Ordering::Relaxed),
+            requests_refused: self.stats.requests_refused.load(Ordering::Relaxed),
+            bytes_read: self.stats.bytes_read.load(Ordering::Relaxed),
+            cache_bytes: self.shared.cache.size() as u64,
         }
     }
 }
@@ -120,6 +132,7 @@ impl StreamClient {
 type PinnedPages = HashMap<(BlobKey, usize), (Weak<[u8]>, bool)>;
 type SharedPages = Arc<Mutex<PinnedPages>>;
 type HeadJob = (Arc<Sample>, Arc<dyn Source>, Range<usize>, BlobKey);
+type Registration = (SampleId, Weak<Sample>, Arc<InstanceStats>);
 
 /// Hexagonal progress-reporting port for streaming sample loads.
 pub trait LoadObserver: Send + Sync {
@@ -129,20 +142,17 @@ pub trait LoadObserver: Send + Sync {
     fn samples(&self, bytes: u64);
 }
 
-pub struct Store {
+struct StoreCore {
     shared: Arc<Shared>,
-    pinned: SharedPages,
-    defer: bool,
-    deferred: Vec<HeadJob>,
-    registered: Sender<(SampleId, Weak<Sample>)>,
+    process_pinned: SharedPages,
+    registered: Sender<Registration>,
     next_id: Arc<AtomicU32>,
     max_frame_bytes: usize,
     io: Option<JoinHandle<()>>,
-    progress: Option<Arc<dyn LoadObserver>>,
 }
 
-impl Store {
-    pub fn new(config: StoreConfig) -> io::Result<Self> {
+impl StoreCore {
+    fn new(config: StoreConfig, track_default: bool) -> io::Result<Self> {
         let slot_bytes = crate::sample::PAGE_FRAMES as usize * config.max_frame_bytes;
         let slots = (config.cache_bytes / slot_bytes.max(1)).max(1);
         let shared = Arc::new(Shared {
@@ -161,37 +171,115 @@ impl Store {
             let shared = Arc::clone(&shared);
             std::thread::Builder::new()
                 .name("kontra-stream-io".into())
-                .spawn(move || serve(&shared, &registrations, slot_bytes))?
+                .spawn(move || serve(&shared, &registrations, slot_bytes, track_default))?
         };
         Ok(Self {
             shared,
-            pinned: Arc::default(),
-            defer: false,
-            deferred: Vec::new(),
+            process_pinned: Arc::default(),
             registered,
             next_id: Arc::default(),
             max_frame_bytes: config.max_frame_bytes,
             io: Some(io),
+        })
+    }
+}
+
+impl Drop for StoreCore {
+    fn drop(&mut self) {
+        if let Some(io) = self.io.take() {
+            self.shared.stop.store(true, Ordering::SeqCst);
+            io.thread().unpark();
+            let _ = io.join();
+        }
+    }
+}
+
+static DEFAULT_CORE: Mutex<Weak<StoreCore>> = Mutex::new(Weak::new());
+static DEFAULT_IO_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+struct DefaultThreadGuard(bool);
+impl DefaultThreadGuard {
+    fn new(track: bool) -> Self {
+        if track {
+            DEFAULT_IO_THREADS.fetch_add(1, Ordering::AcqRel);
+        }
+        Self(track)
+    }
+}
+impl Drop for DefaultThreadGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            DEFAULT_IO_THREADS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+pub struct Store {
+    core: Arc<StoreCore>,
+    pinned: SharedPages,
+    stats: Arc<InstanceStats>,
+    defer: bool,
+    deferred: Vec<HeadJob>,
+    progress: Option<Arc<dyn LoadObserver>>,
+}
+
+impl Store {
+    pub fn new(config: StoreConfig) -> io::Result<Self> {
+        let core = if config == StoreConfig::DEFAULT {
+            let mut slot = DEFAULT_CORE.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = slot.upgrade() {
+                existing
+            } else {
+                let fresh = Arc::new(StoreCore::new(config, true)?);
+                *slot = Arc::downgrade(&fresh);
+                fresh
+            }
+        } else {
+            Arc::new(StoreCore::new(config, false)?)
+        };
+        Ok(Self {
+            core,
+            pinned: Arc::default(),
+            stats: Arc::default(),
+            defer: false,
+            deferred: Vec::new(),
             progress: None,
         })
     }
 
+    /// Number of active [`Store`] handles sharing this store's worker pool and cache.
+    #[must_use]
+    pub fn shared_pool_strong_count(&self) -> usize {
+        Arc::strong_count(&self.core)
+    }
+
+    /// Number of active [`Store`] handles currently keeping the default process-wide pool alive.
+    #[must_use]
+    pub fn default_pool_strong_count() -> usize {
+        DEFAULT_CORE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .strong_count()
+    }
+
+    /// Number of live background I/O threads (coordinator + reader pool) owned by the default pool.
+    #[must_use]
+    pub fn default_pool_live_threads() -> usize {
+        DEFAULT_IO_THREADS.load(Ordering::Acquire)
+    }
+
     pub fn share_pages_in_process(&mut self) {
-        static PAGES: OnceLock<SharedPages> = OnceLock::new();
-        self.pinned = Arc::clone(PAGES.get_or_init(Arc::default));
+        self.pinned = Arc::clone(&self.core.process_pinned);
     }
 
     #[must_use]
     pub fn loader(&self) -> Self {
         Self {
-            shared: Arc::clone(&self.shared),
+            core: Arc::clone(&self.core),
             pinned: Arc::clone(&self.pinned),
+            stats: Arc::clone(&self.stats),
             defer: self.defer,
             deferred: Vec::new(),
-            registered: self.registered.clone(),
-            next_id: Arc::clone(&self.next_id),
-            max_frame_bytes: self.max_frame_bytes,
-            io: None,
             progress: self.progress.clone(),
         }
     }
@@ -206,7 +294,7 @@ impl Store {
     }
 
     fn shift(&self, fmt: &SampleFmt) -> u32 {
-        page_shift(fmt.bytes_per_frame(), self.max_frame_bytes)
+        page_shift(fmt.bytes_per_frame(), self.core.max_frame_bytes)
     }
 
     #[must_use]
@@ -225,7 +313,10 @@ impl Store {
 
     #[must_use]
     pub fn client(&self) -> StreamClient {
-        StreamClient(Arc::clone(&self.shared))
+        StreamClient {
+            shared: Arc::clone(&self.core.shared),
+            stats: Arc::clone(&self.stats),
+        }
     }
 
     pub fn load(
@@ -305,7 +396,7 @@ impl Store {
                 .collect();
         }
 
-        let max_frame_bytes = self.max_frame_bytes;
+        let max_frame_bytes = self.core.max_frame_bytes;
         let jobs: Vec<(usize, Range<usize>)> = plans
             .iter()
             .enumerate()
@@ -371,7 +462,7 @@ impl Store {
     }
 
     fn new_sample(&self, r: &LoadRequest, pages: Vec<Option<Page>>) -> Arc<Sample> {
-        let id = SampleId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let id = SampleId(self.core.next_id.fetch_add(1, Ordering::Relaxed));
         let all_pinned = !self.defer && pages.iter().all(Option::is_some);
         let packing = r.source.packing().cloned();
         let sample = Arc::new(Sample {
@@ -389,7 +480,10 @@ impl Store {
                 .map(|p| p.map_or_else(OnceLock::new, OnceLock::from))
                 .collect(),
         });
-        let _ = self.registered.send((id, Arc::downgrade(&sample)));
+        let _ = self
+            .core
+            .registered
+            .send((id, Arc::downgrade(&sample), Arc::clone(&self.stats)));
         sample
     }
 
@@ -408,7 +502,7 @@ impl Store {
         let jobs = std::mem::take(&mut self.deferred);
         (!jobs.is_empty()).then_some(Heads {
             jobs,
-            max_frame_bytes: self.max_frame_bytes,
+            max_frame_bytes: self.core.max_frame_bytes,
             shared: Arc::clone(&self.pinned),
         })
     }
@@ -642,22 +736,13 @@ pub struct LoadRequest {
     pub pin: Vec<Range<u64>>,
 }
 
-impl Drop for Store {
-    fn drop(&mut self) {
-        if let Some(io) = self.io.take() {
-            self.shared.stop.store(true, Ordering::SeqCst);
-            io.thread().unpark();
-            let _ = io.join();
-        }
-    }
-}
-
 const READERS: usize = 8;
 const RUN: usize = 16;
 
 struct Read {
     reader: usize,
     sample: Arc<Sample>,
+    stats: Arc<InstanceStats>,
     id: u32,
     page: usize,
     buf: Vec<u8>,
@@ -720,7 +805,13 @@ struct Lane {
     waker: Waker,
 }
 
-fn serve(shared: &Shared, registrations: &Receiver<(SampleId, Weak<Sample>)>, slot_bytes: usize) {
+fn serve(
+    shared: &Shared,
+    registrations: &Receiver<Registration>,
+    slot_bytes: usize,
+    track_default: bool,
+) {
+    let _coord_guard = DefaultThreadGuard::new(track_default);
     shared.wake.bind();
     // At most READERS reads are in flight, so neither queue ever refuses one.
     let done = ArrayQueue::<Read>::new(READERS);
@@ -735,6 +826,7 @@ fn serve(shared: &Shared, registrations: &Receiver<(SampleId, Weak<Sample>)>, sl
         for (reader, lane) in lanes.iter().enumerate() {
             let done = &done;
             scope.spawn(move || {
+                let _worker_guard = DefaultThreadGuard::new(track_default);
                 lane.waker.bind();
                 loop {
                     if let Some(mut read) = lane.job.pop() {
@@ -771,7 +863,7 @@ fn serve(shared: &Shared, registrations: &Receiver<(SampleId, Weak<Sample>)>, sl
 /// in total rather than O(N) per batch (a 28,000-sample load arrives in
 /// thousands of batches, each of which used to walk the whole table).
 pub(crate) struct Registry {
-    samples: HashMap<SampleId, Weak<Sample>>,
+    samples: HashMap<SampleId, (Weak<Sample>, Arc<InstanceStats>)>,
     prune_at: usize,
     /// Full passes over the table so far.
     pub(crate) prunes: usize,
@@ -788,21 +880,23 @@ impl Registry {
         }
     }
 
-    pub(crate) fn register(&mut self, fresh: impl IntoIterator<Item = (SampleId, Weak<Sample>)>) {
+    pub(crate) fn register(&mut self, fresh: impl IntoIterator<Item = Registration>) {
         let mut fresh = fresh.into_iter().peekable();
         if fresh.peek().is_none() {
             return;
         }
-        self.samples.extend(fresh);
+        self.samples
+            .extend(fresh.map(|(id, sample, stats)| (id, (sample, stats))));
         if self.samples.len() >= self.prune_at {
-            self.samples.retain(|_, s| s.strong_count() > 0);
+            self.samples.retain(|_, (s, _)| s.strong_count() > 0);
             self.prunes += 1;
             self.prune_at = (self.samples.len().saturating_mul(2)).max(PRUNE_MIN);
         }
     }
 
-    pub(crate) fn get(&self, id: SampleId) -> Option<Arc<Sample>> {
-        self.samples.get(&id).and_then(Weak::upgrade)
+    pub(crate) fn get(&self, id: SampleId) -> Option<(Arc<Sample>, Arc<InstanceStats>)> {
+        let (sample, stats) = self.samples.get(&id)?;
+        Some((sample.upgrade()?, Arc::clone(stats)))
     }
 
     #[cfg(test)]
@@ -836,7 +930,7 @@ impl<'a> Scheduler<'a> {
 
     fn run(
         mut self,
-        registrations: &Receiver<(SampleId, Weak<Sample>)>,
+        registrations: &Receiver<Registration>,
         lanes: &[Lane],
         done: &ArrayQueue<Read>,
     ) {
@@ -886,14 +980,14 @@ impl<'a> Scheduler<'a> {
                 *waiting += 1;
                 continue;
             }
-            let sample = self.samples.get(SampleId(id));
+            let entry = self.samples.get(SampleId(id));
             let requested = |p: usize| {
-                sample
+                entry
                     .as_ref()
-                    .and_then(|s| s.streamed.get(p))
+                    .and_then(|(s, _)| s.streamed.get(p))
                     .is_some_and(|e| e.load(Ordering::Relaxed) == REQUESTED)
             };
-            let Some(sample) = sample.as_ref().filter(|_| requested(page)) else {
+            let Some((sample, stats)) = entry.as_ref().filter(|_| requested(page)) else {
                 self.shared.outstanding.fetch_sub(1, Ordering::AcqRel);
                 continue;
             };
@@ -917,6 +1011,7 @@ impl<'a> Scheduler<'a> {
             return Ok(Read {
                 reader,
                 sample: Arc::clone(sample),
+                stats: Arc::clone(stats),
                 id,
                 page,
                 buf,
@@ -932,9 +1027,9 @@ impl<'a> Scheduler<'a> {
         let size = (sample.page_frames() as usize * sample.fmt.bytes_per_frame()).max(1);
         let data = read.buf.get(..read.len).unwrap_or_default();
         if read.ok {
-            self.shared
-                .bytes_read
-                .fetch_add(data.len() as u64, Ordering::Relaxed);
+            let bytes = data.len() as u64;
+            self.shared.bytes_read.fetch_add(bytes, Ordering::Relaxed);
+            read.stats.bytes_read.fetch_add(bytes, Ordering::Relaxed);
         }
         for (p, chunk) in (read.page..read.page + data.len().div_ceil(size)).zip(data.chunks(size))
         {
@@ -944,9 +1039,9 @@ impl<'a> Scheduler<'a> {
                 continue;
             };
             if !read.ok {
-                self.shared
-                    .read_errors
-                    .fetch_add(u64::from(p == read.page), Ordering::Relaxed);
+                let err = u64::from(p == read.page);
+                self.shared.read_errors.fetch_add(err, Ordering::Relaxed);
+                read.stats.read_errors.fetch_add(err, Ordering::Relaxed);
                 entry.store(ABSENT, Ordering::Relaxed);
                 continue;
             }
@@ -971,6 +1066,7 @@ impl<'a> Scheduler<'a> {
                 *owner = Some((Arc::downgrade(sample), p));
             }
             self.shared.pages_read.fetch_add(1, Ordering::Relaxed);
+            read.stats.pages_read.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -995,19 +1091,24 @@ fn lock(map: &Mutex<PinnedPages>) -> std::sync::MutexGuard<'_, PinnedPages> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use crate::fmt::Encoding;
+    use crate::sample::PAGE_FRAMES;
+    use crate::source::MemSource;
 
     /// Registering samples one batch at a time must not walk the whole table
     /// per batch, yet dead entries must still be reclaimed.
     #[test]
     fn registering_many_batches_prunes_rarely_but_reclaims_the_dead() {
         let mut registry = Registry::new();
+        let stats = Arc::new(InstanceStats::default());
         let batches = 28_000u32;
         let mut peak = 0;
         for id in 0..batches {
             // Each batch one sample, dropped at once (a dead weak).
-            registry.register([(SampleId(id), Weak::new())]);
+            registry.register([(SampleId(id), Weak::new(), Arc::clone(&stats))]);
             peak = peak.max(registry.len());
         }
         // Amortized: the number of full passes grows like log(N), not N.
@@ -1052,5 +1153,117 @@ mod tests {
             std::hint::spin_loop();
         }
         assert_eq!(sleeper.join().unwrap(), 0, "a wakeup was lost");
+    }
+
+    fn wait_default_threads(expected: usize) -> usize {
+        for _ in 0..100 {
+            let cur = Store::default_pool_live_threads();
+            if cur == expected {
+                return cur;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Store::default_pool_live_threads()
+    }
+
+    /// Multiple `Store::new(StoreConfig::DEFAULT)` instances share one `StoreCore`
+    /// worker pool and 128 MiB cache while keeping per-instance `defer`, `deferred`,
+    /// `progress`, and `stats` isolated; dropping the last instance joins all worker
+    /// threads (`strong_count == 0`), and a later `Store::new(StoreConfig::DEFAULT)`
+    /// cleanly spins up a fresh pool.
+    #[test]
+    fn default_stores_share_pool_join_on_last_drop_and_recreate_cleanly() {
+        let fmt = SampleFmt {
+            encoding: Encoding::I16,
+            channels: 1,
+        };
+        let make_sample = |tag_name: &str| {
+            let frames = 4 * PAGE_FRAMES;
+            let bytes: Vec<u8> = (0..frames)
+                .flat_map(|n| ((n % 16_384) as i16).to_le_bytes())
+                .collect();
+            let key = BlobKey {
+                file: tag_name.into(),
+                offset: 0,
+                fmt,
+            };
+            (key, Arc::new(MemSource::new(fmt, bytes)), frames)
+        };
+
+        assert_eq!(Store::default_pool_strong_count(), 0);
+        assert_eq!(Store::default_pool_live_threads(), 0);
+
+        {
+            let mut stores: Vec<Store> = (0..8)
+                .map(|_| Store::new(StoreConfig::DEFAULT).expect("default store"))
+                .collect();
+            assert_eq!(Store::default_pool_strong_count(), 8);
+            for s in &stores {
+                assert_eq!(s.shared_pool_strong_count(), 8);
+            }
+            assert_eq!(
+                wait_default_threads(1 + READERS),
+                1 + READERS,
+                "8 default Store instances must share a single StoreCore worker pool (1 + READERS)"
+            );
+
+            // Custom config gets its own isolated StoreCore without bumping DEFAULT_CORE.
+            let custom = Store::new(StoreConfig {
+                cache_bytes: 2 * PAGE_FRAMES as usize * 8,
+                ..StoreConfig::DEFAULT
+            })
+            .expect("custom store");
+            assert_eq!(custom.shared_pool_strong_count(), 1);
+            assert_eq!(Store::default_pool_strong_count(), 8);
+            drop(custom);
+
+            // Per-instance defer_heads & stats stay isolated across instances sharing StoreCore.
+            stores[0].defer_heads(true);
+            assert!(stores[1].take_heads().is_none());
+            let (k0, src0, frames0) = make_sample("inst0");
+            let s0 = stores[0]
+                .load(&k0, src0, frames0, std::slice::from_ref(&(0..PAGE_FRAMES)))
+                .expect("deferred load");
+            assert!(!s0.is_pinned(0));
+            assert!(stores[0].take_heads().is_some());
+
+            let (k1, src1, frames1) = make_sample("inst1");
+            let s1 = stores[1]
+                .load(&k1, src1, frames1, &[])
+                .expect("stream load");
+            let c1 = stores[1].client();
+            s1.prefetch(&c1, 2 * PAGE_FRAMES, 64, 0, 1.0, false);
+            assert!(c1.settle(Duration::from_secs(5)));
+            let mut out = vec![[0.0; 2]; 64];
+            assert_eq!(s1.read(&c1, 2 * PAGE_FRAMES, &mut out).missing, 0);
+            assert!(stores[1].stats().pages_read >= 1);
+            assert_eq!(
+                stores[2].stats().pages_read,
+                0,
+                "peer instance stats stay isolated"
+            );
+        }
+
+        // Dropping the last Store handle must drop StoreCore and join all 1 + READERS threads synchronously.
+        assert_eq!(Store::default_pool_strong_count(), 0);
+        assert_eq!(
+            Store::default_pool_live_threads(),
+            0,
+            "all StoreCore threads must join synchronously on last Store drop (DLL unload safe)"
+        );
+
+        // Re-creating after full teardown spins up a fresh StoreCore and streams cleanly.
+        let mut reopened = Store::new(StoreConfig::DEFAULT).expect("reopened store");
+        assert_eq!(reopened.shared_pool_strong_count(), 1);
+        assert_eq!(Store::default_pool_strong_count(), 1);
+        let (k2, src2, frames2) = make_sample("reopened");
+        let s2 = reopened.load(&k2, src2, frames2, &[]).expect("load");
+        let c2 = reopened.client();
+        s2.prefetch(&c2, PAGE_FRAMES, 32, 0, 1.0, false);
+        assert!(c2.settle(Duration::from_secs(5)));
+        let mut out = vec![[0.0; 2]; 32];
+        assert_eq!(s2.read(&c2, PAGE_FRAMES, &mut out).missing, 0);
+        drop(reopened);
+        assert_eq!(Store::default_pool_strong_count(), 0);
     }
 }

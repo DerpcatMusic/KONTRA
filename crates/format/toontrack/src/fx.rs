@@ -1880,7 +1880,8 @@ fn filter(val: &dyn Fn(u32) -> f32) -> ir::EffectKind {
         stages: if poles >= 2 { 2 } else { 1 },
         ladder: None,
         damping: [k; 3],
-        gain: 1.0,
+        gain: if pass == ir::Pass::Band { k } else { 1.0 },
+        band_2v1: false,
         octaves: 1000f32.log2(),
         q_octaves: 0.0,
     })

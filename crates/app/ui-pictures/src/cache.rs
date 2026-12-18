@@ -222,7 +222,7 @@ mod tests {
             super::load_at(&root, &unsupported, &[(1, 1); 8]),
             Some(super::Cached::Missing)
         ));
-        std::fs::write(&unsupported, b"new version").unwrap();
+        std::fs::write(&unsupported, b"newer version").unwrap();
         assert!(super::load_at(&root, &unsupported, &[(1, 1); 8]).is_none());
         std::fs::write(&exe, b"changed executable").unwrap();
         assert!(super::load_at(&root, &exe, &[(1, 1); 8]).is_none());

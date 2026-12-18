@@ -126,7 +126,12 @@ const DEFAULT_RATE: u32 = 48_000;
 const MAX_SPEED: f64 = 8.0;
 /// A stretching voice's grain, output frames (43 ms at 48 kHz).
 const GRAIN: u64 = 2048;
-const HALF_GRAIN: u64 = GRAIN / 2;
+
+#[inline]
+const fn stretch_grain_len(rate: u32) -> u64 {
+    let mult = (rate + DEFAULT_RATE / 2) / DEFAULT_RATE;
+    GRAIN * if mult > 1 { mult as u64 } else { 1 }
+}
 /// Silence tail threshold (-120 dBFS) and consecutive frames before culling a releasing voice.
 const TAIL_SILENCE: f32 = 1e-6;
 const TAIL_FRAMES: u32 = 512;
@@ -636,13 +641,11 @@ impl Voice {
     pub fn is_released(&self) -> bool {
         matches!(self.life, Life::Released(_))
     }
-
     /// Fading to its end: it no longer counts as playing.
     #[must_use]
     pub fn is_ending(&self) -> bool {
         matches!(self.life, Life::Ending(_))
     }
-
     /// The engine frame its envelope began releasing.
     #[must_use]
     pub fn released_at(&self) -> Option<u64> {
@@ -745,7 +748,6 @@ impl Voice {
     pub fn source_mode_phase(&self) -> f64 {
         self.source_engine.grain_phase()
     }
-
     /// Seeds normalized grain/window phase (`0.0..1.0`) for legato handoff.
     pub fn set_source_mode_phase(&mut self, phase: f64) {
         self.source_engine.set_grain_phase(phase);
@@ -756,7 +758,6 @@ impl Voice {
     pub fn is_source_mode_active(&self) -> bool {
         self.source_engine.is_active()
     }
-
     /// Mutable access to the active specialized source-mode engine, if any.
     pub fn source_mode_engine_mut(&mut self) -> Option<&mut SourceModeEngine> {
         self.source_engine
@@ -768,7 +769,6 @@ impl Voice {
     pub fn set_tempo_bpm(&mut self, bpm: f64) {
         self.source_engine.set_tempo_bpm(bpm);
     }
-
     #[must_use]
     pub fn base_step(&self) -> f64 {
         self.ramp.step_at(self.step, self.elapsed)
@@ -809,7 +809,6 @@ impl Voice {
     pub fn set_gain(&mut self, gain: Gain) {
         self.target = gain;
     }
-
     /// Changes the lagging gain, gliding at its own pace.
     pub fn set_lag(&mut self, lag: Lags) {
         self.lag = lag;
@@ -921,7 +920,6 @@ impl Voice {
     pub fn update_envelope(&mut self, settings: Ahdsr) {
         self.env.update_params(settings);
     }
-
     /// Current gain matrix including its envelope and lag, before sample and effects.
     #[must_use]
     pub fn current_gain(&self) -> Gain {
@@ -940,50 +938,42 @@ impl Voice {
     pub fn is_active(&self) -> bool {
         self.region.is_some()
     }
-
     /// Current amplitude envelope stage, for offline inspection.
     #[must_use]
     pub fn envelope_stage(&self) -> &'static str {
         self.env.stage_name()
     }
-
     /// Current amplitude envelope level, 0..=1.
     pub fn envelope_level(&self) -> f32 {
         self.env.level()
     }
-
     /// Peak of this voice's last render call before group effects, when tracing is enabled.
     #[cfg(feature = "trace")]
     #[must_use]
     pub fn last_peak(&self) -> f32 {
         self.last_peak
     }
-
     /// How the host renders: offline, a read waits for its pages; never
     /// offline in a live host.
     pub fn set_render_mode(&mut self, mode: RenderMode) {
         self.mode = mode;
     }
-
     /// How many offline page waits timed out, including previous notes in this slot.
     #[must_use]
     pub fn offline_wait_timeouts(&self) -> u64 {
         self.offline_wait_timeouts
     }
-
     /// Source frames this voice read while their data was not in memory.
     #[must_use]
     pub fn missing_frames(&self) -> u64 {
         self.missing
     }
-
     /// Whether this voice's last chunk was culled below [`CULL`].
     #[must_use]
     #[inline]
     pub fn is_culled(&self) -> bool {
         self.culled
     }
-
     /// Applies a ~3 ms half-cosine fade-in when recovering from unresident DFD
     /// frames (`missing_frames` zero-fill -> resident PCM) so deferred-head
     /// playback or disk misses never snap `0.0 -> ±full-scale` in 1 sample.
@@ -1023,7 +1013,6 @@ impl Voice {
     pub fn position(&self) -> f64 {
         self.at(0)
     }
-
     /// The sample frame playing now in `region` (this voice's), through its
     /// loops and reverse.
     #[must_use]
@@ -1306,7 +1295,8 @@ impl Voice {
             if stretched {
                 std::hint::cold_path();
                 // Heads restart only at a chunk's start.
-                n = n.min((HALF_GRAIN - self.grain % HALF_GRAIN) as usize);
+                let half_grain = stretch_grain_len(self.sample_rate as u32) / 2;
+                n = n.min((half_grain - self.grain % half_grain) as usize);
             }
             if let Some(boundary) = tune_boundary
                 && self.at(n as u64) >= boundary
@@ -1732,10 +1722,12 @@ impl Voice {
     ) -> usize {
         let at = self.at(0);
         let step = self.step();
-        if self.grain % GRAIN == HALF_GRAIN {
+        let grain_len = stretch_grain_len(self.sample_rate as u32);
+        let half_grain = grain_len / 2;
+        if self.grain % grain_len == half_grain {
             self.heads[0] = self.restart_at(scratch, client, region, (self.heads[1], at, step));
         }
-        if self.grain.is_multiple_of(GRAIN) {
+        if self.grain.is_multiple_of(grain_len) {
             self.heads[1] = self.restart_at(scratch, client, region, (self.heads[0], at, step));
         }
         let (h0, h1) = (self.heads[0], self.heads[1]);
@@ -1745,9 +1737,10 @@ impl Voice {
         }
         let filled = a.min(self.read_window(scratch, client, region, n, (h1, 0, step), Ramp::NONE));
         let grain = self.grain;
+        let inv_grain = 1.0 / grain_len as f32;
         let pairs = scratch.raw.iter_mut().zip(scratch.head.iter()).take(filled);
         for (i, (b, a)) in pairs.enumerate() {
-            let phase = ((grain + HALF_GRAIN + i as u64) % GRAIN) as f32 / GRAIN as f32;
+            let phase = ((grain + half_grain + i as u64) % grain_len) as f32 * inv_grain;
             let w = 1.0 - (2.0 * phase - 1.0).abs();
             *b = [w * a[0] + (1.0 - w) * b[0], w * a[1] + (1.0 - w) * b[1]];
         }
@@ -1770,21 +1763,25 @@ impl Voice {
         region: &Region,
         (other, at, step): (f64, f64, f64),
     ) -> f64 {
-        let radius = align::RADIUS.min(fit_frames(step).saturating_sub(align::SPAN + 4) / 2);
+        let min_span = (align::SPAN + 2 * align::MIN_RADIUS + 4) as f64;
+        let stride = (min_span * step / (SCRATCH - 4) as f64).ceil().max(1.0);
+        let a_step = step * stride;
+        let mono_fit = (((SCRATCH - 4) as f64 / a_step.max(1e-6)).floor() as usize).max(1);
+        let radius = align::RADIUS.min(mono_fit.saturating_sub(align::SPAN + 4) / 2);
         if radius < align::MIN_RADIUS {
             return at;
         }
         let missing = self.missing;
         let mut template = [0.0; align::SPAN];
         let mut candidates = [0.0; align::CANDIDATES];
-        let shift = if self.read_mono(scratch, client, region, (other, step), &mut template)
+        let shift = if self.read_mono(scratch, client, region, (other, a_step), &mut template)
             && let Some(template) = align::Template::new(&template)
             && let Some(candidates) = candidates.get_mut(..align::SPAN + 2 * radius)
             && self.read_mono(
                 scratch,
                 client,
                 region,
-                (at - radius as f64 * step, step),
+                (at - radius as f64 * a_step, a_step),
                 candidates,
             ) {
             align::best_shift(&template, candidates, radius)
@@ -1792,7 +1789,7 @@ impl Voice {
             0
         };
         self.missing = missing;
-        at + shift as f64 * step
+        at + shift as f64 * a_step
     }
 
     fn window_slice<'a>(
@@ -1967,7 +1964,6 @@ fn clamp_step(step: f64) -> f64 {
         1.0
     }
 }
-
 #[cfg(test)]
 mod bench_64_tests {
     use super::*;

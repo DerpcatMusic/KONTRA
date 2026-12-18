@@ -7,7 +7,7 @@ pub mod crypto;
 pub mod mapping;
 pub mod ufs;
 
-pub use access_error::AccessError;
+pub use access_error::{AccessError, legacy_encryption_version};
 
 /// Largest program XML accepted (Falcon programs exceed 200,000 nodes).
 pub const XML_LIMIT: u64 = 32 << 20;

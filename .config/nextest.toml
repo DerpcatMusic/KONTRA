@@ -6,6 +6,7 @@ failure-output = "immediate-final"
 
 [profile.ci]
 fail-fast = false
+junit = { path = "junit.xml", store-success-output = false, store-failure-output = true }
 
 # Start the longest tests first so they overlap the rest of the suite instead of
 # finishing alone at the end (the suite's wall was max(tail start + 71 s)).
@@ -26,8 +27,15 @@ test(=tests::auto_align_reports_the_latest_part_and_holds_the_other)
 """
 priority = 100
 
-# Wall-clock thread-wakeup latency test (<150 us median): run exclusively so
-# concurrent CPU-bound nextest workers do not starve the idle I/O thread wakeup.
+# Wall-clock sub-500us latency & Luau 500us time-slice tests: run exclusively so
+# 12 concurrent CPU-bound nextest workers do not preempt a 500us slice before Lua runs.
 [[profile.default.overrides]]
-filter = "test(=a_request_wakes_the_idle_io_thread_at_once)"
+filter = """
+test(=a_request_wakes_the_idle_io_thread_at_once)
+| test(=tests::a_long_editor_run_yields_in_slices_and_finishes)
+| test(=tests::editor_slices_share_one_budget_per_block)
+| test(=tests::an_endless_comparator_under_sort_ends_with_a_runaway_fault)
+| test(=tests::a_resume_from_wait_is_held_to_the_blocks_budget)
+| test(=tests::ui_run_child_timeslice_queues_yield_without_leaking_sliced_or_waiting)
+"""
 threads-required = "num-test-threads"

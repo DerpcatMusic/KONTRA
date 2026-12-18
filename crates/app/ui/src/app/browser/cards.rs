@@ -831,15 +831,25 @@ pub(super) fn pick(
     }
 }
 
-/// The first decoded cover picture of a library (requesting up to [`COVERS`]).
+/// The first decoded cover picture of a library (requesting up to [`COVERS`]),
+/// left-anchoring wide `>= 2:1` Kontakt wallpaper banners so browser cards
+/// frame the left-side logo/artwork instead of blank right-hand rack texture.
 pub(crate) fn cover(
     covers: &mut Pictures,
     lib: usize,
     art: &[String],
 ) -> Option<Arc<kontra_ui_pictures::Image>> {
     let meta = ImageMeta::default();
-    art.iter()
+    let img = art
+        .iter()
         .take(COVERS)
         .enumerate()
-        .find_map(|(k, path)| covers.frame(AssetRef(lib * COVERS + k), path, meta, 0, 1.))
+        .find_map(|(k, path)| covers.frame(AssetRef(lib * COVERS + k), path, meta, 0, 1.))?;
+    if img.width > img.height.saturating_mul(2) && img.height > 0 {
+        let target_w = img.height.saturating_mul(2);
+        if let Some(cropped) = covers.cropped(&img, (0, 0), (target_w, img.height)) {
+            return Some(cropped);
+        }
+    }
+    Some(img)
 }

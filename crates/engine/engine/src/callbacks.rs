@@ -347,6 +347,9 @@ impl Engine {
         };
         if script.foreign.is_some() {
             let val = f64::from_bits(value as u64);
+            if !val.is_finite() {
+                return;
+            }
             let running = Running::new(CallbackContext::UiControl { id });
             self.run_with(slot, running, |vm, context| vm.control(id, val, context));
             return;

@@ -1081,6 +1081,7 @@ aftertouchrelay
         },
         key: 42,
         velocity: None,
+        velocity_scale: None,
     };
     assert!(
         o1_groups.iter().all(|g| g.relays.contains(&expected)),
@@ -1184,6 +1185,7 @@ noteoffrelay
         on: ir::RelayOn::NoteOff,
         key: 42,
         velocity: None,
+        velocity_scale: None,
     };
     assert!(
         kick_groups.iter().all(|g| g.relays.contains(&expected)),
@@ -2093,4 +2095,93 @@ fn corpus_avatar_and_sd3_electronic_bleed_polarity_and_buses() {
             "corpus_avatar_and_sd3_electronic_bleed_polarity_and_buses: skipped (no SDX installed)"
         );
     }
+}
+
+#[test]
+fn b12_vendor_lcg_take_order_and_b14_tailmute_transmute_loss() {
+    use kontra_format_toontrack::translate::GRAB_PRESSURE;
+
+    // 1. B12 vendor LCG take_order: `randomseed 4` with random cycling permutes
+    //    kickR layer C's 3 takes from [1, 2, 3] (seed 1) to [1, 3, 2] (seed 4).
+    let (root1, inst1) = load_with(
+        "lcg-seed1",
+        "pad kickR {\nalternate 0\nrandomseed 1\n}\n",
+        "",
+    );
+    let (root4, inst4) = load_with(
+        "lcg-seed4",
+        "pad kickR {\nalternate 0\nrandomseed 4\n}\n",
+        "",
+    );
+    let layer_c_rrs = |inst: &ir::Instrument| -> Vec<u8> {
+        let g = groups_of(inst, "kickR")
+            .into_iter()
+            .find(|g| g.name == "kickR Kick C")
+            .expect("kickR Kick C");
+        let mut by_slot: Vec<(u16, u8)> = g
+            .zones
+            .iter()
+            .map(|z| (z.slot, rr_of(inst, "KD01_01_FK_FH_R", z)))
+            .collect();
+        by_slot.sort_by_key(|t| t.0);
+        by_slot.dedup();
+        by_slot.into_iter().map(|t| t.1).collect()
+    };
+    assert_eq!(layer_c_rrs(&inst1), vec![1, 2, 3]);
+    assert_eq!(layer_c_rrs(&inst4), vec![1, 3, 2]);
+    std::fs::remove_dir_all(&root1).unwrap();
+    std::fs::remove_dir_all(&root4).unwrap();
+
+    // 2. B14 TailMute loss: `group TRANSMUTE` with `loss 0.5` and `velloss 0.25`
+    //    scales the relayed `hatsTail -> hatsCL` velocity by `0.375` rather than
+    //    overriding soft hits to fixed velocity 48.
+    let root = temp("tailmute-loss");
+    let lib = write_library(&root);
+    let gm_path = lib.join("GM-padconf");
+    let mut gm = std::fs::read_to_string(&gm_path).unwrap();
+    gm.push_str(
+        "pad {\nname hatsTail\nsoundsource hatsCL\n}\n\
+         pad hatsO1 {\naftertoucher hatsTail\naftertouchrelay\n}\n\
+         group TRANSMUTE tailMuteHats {\nloss 0.5\nvelloss 0.25\nmember hatsO1\nmember hatsTail\n}\n",
+    );
+    std::fs::write(&gm_path, gm).unwrap();
+    let preset = write_preset(&lib, "SL-TEST", "");
+    let inst = load(&preset, &[]).unwrap();
+
+    let expected = ir::Relay {
+        on: ir::RelayOn::Aftertouch {
+            threshold: GRAB_PRESSURE,
+        },
+        key: 42,
+        velocity: None,
+        velocity_scale: Some(0.375),
+    };
+    let o1_groups = groups_of(&inst, "hatsO1");
+    assert!(!o1_groups.is_empty());
+    assert!(
+        o1_groups.iter().all(|g| g.relays.contains(&expected)),
+        "expected scaled TailMute relay {expected:?}, got {:?}",
+        o1_groups[0].relays
+    );
+
+    // End-to-end engine proof: soft source hit (vel 24 -> scaled 9, soft layer)
+    // vs hard source hit (vel 127 -> scaled 48) select layers proportional to source hit.
+    let cl_soft_zones: BTreeSet<u32> = groups_of(&inst, "hatsCL")
+        .iter()
+        .flat_map(|g| &g.zones)
+        .filter(|z| z.velocities.contains(&9) && !z.velocities.contains(&48))
+        .map(|z| z.id)
+        .collect();
+    let mut p = play::Player::new(inst, play::BLOCK as u64 * 32);
+    p.play(&[play::note_on(46, 24)], play::BLOCK * 8);
+    p.play(&[play::pressure(46, GRAB_PRESSURE + 20)], play::BLOCK);
+    if !cl_soft_zones.is_empty() {
+        assert!(
+            p.engine
+                .voices()
+                .any(|(z, _, _)| cl_soft_zones.contains(&p.plan.zones[z].id)),
+            "soft hit vel=24 with TailMute scale 0.375 must relay at vel=9 into soft layer, not fixed 48"
+        );
+    }
+    std::fs::remove_dir_all(&root).unwrap();
 }

@@ -131,6 +131,7 @@ pub fn voice_filter((pass, stages): (ir::Pass, u8), hz: f64, k: f64) -> ir::Filt
         gain: if pass == ir::Pass::Band { k } else { 1.0 },
         octaves: 0.0,
         q_octaves: 0.0,
+        band_2v1: false,
     }
 }
 

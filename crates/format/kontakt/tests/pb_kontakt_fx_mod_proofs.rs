@@ -741,6 +741,7 @@ fn ksp_sendlevel_smoothed_gain_bandwidth_dl_time_unit_and_start_criteria_prove_a
             gain: 1.0,
             octaves: 6.0,
             q_octaves: 0.0,
+            band_2v1: false,
         }))];
         let ksp = format!(
             "on init\n  set_engine_par($ENGINE_PAR_GAIN, {gain_val}, -1, 0, 1)\n  set_engine_par($ENGINE_PAR_BANDWIDTH, {bw_val}, -1, 0, 1)\nend on"
@@ -941,6 +942,7 @@ fn real_engine_modulation_targets_produce_verified_audio_deltas() {
             gain: 1.0,
             octaves: 6.0,
             q_octaves: 0.0,
+            band_2v1: false,
         }),
         bypass: false,
         output: 1.0,
