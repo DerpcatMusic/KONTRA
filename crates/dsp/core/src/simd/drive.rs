@@ -76,6 +76,14 @@ impl Halfband2x {
         }
     }
 
+    /// The oversampler's input-to-output delay in whole frames at `rate`
+    /// (its identity path: flat magnitude, nearly linear 2.3-2.7 sample
+    /// group delay). Used to align parallel processing chains.
+    #[must_use]
+    pub fn latency(rate: u32) -> u32 {
+        crate::halfband::impulse_delay(|io| Self::new(rate).process(io, |f| f))
+    }
+
     #[must_use]
     pub const fn pairs(&self) -> usize {
         self.pairs as usize

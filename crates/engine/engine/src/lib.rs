@@ -221,6 +221,7 @@ pub struct Engine {
     rate: u32,
     /// Host tempo, quarter notes per minute (tempo-synced LFOs).
     tempo: f32,
+    mouse_event_type: u8,
     transport: transport::Transport,
     /// Script modulation values sent to every event, read by notes not sent
     /// their own; while one ramps (until `ramping_until`) voices re-read routes.
@@ -919,12 +920,9 @@ impl Engine {
         let follower_scratch = vec![[0.0; 2]; MAX_SPAN as usize].into_boxed_slice();
         let has_direct_out = shared.iter().any(|g| g.direct_out.is_some());
         let direct_bypass_mix = vec![[0.0; 2]; MAX_SPAN as usize].into_boxed_slice();
-        let max_direct_stem = shared
-            .iter()
-            .filter_map(|g| g.direct_out)
-            .filter(|&s| s > 0 && s < Plan::STEMS)
-            .max()
-            .map_or(0, usize::from);
+        // Scripts may route a group to any output stem after init (`Out 2`…
+        // `Out 16`), so keep every direct-output lane preallocated.
+        let max_direct_stem = usize::from(Plan::STEMS) - 1;
         let direct_stem_mix: Box<[Box<[[f32; 2]]>]> = (0..max_direct_stem)
             .map(|_| vec![[0.0; 2]; MAX_SPAN as usize].into_boxed_slice())
             .collect();
@@ -947,6 +945,7 @@ impl Engine {
             now: SampleTime(0),
             rate: rate.max(1),
             tempo: 120.0,
+            mouse_event_type: 0,
             transport: transport::Transport::new(plan.scripts.len()),
             script_mods: ledger::script_ramps(&plan),
             ramping_until: 0,
@@ -1252,10 +1251,27 @@ impl Engine {
             .map(|s| usize::from(s) + 1)
             .max()
             .unwrap_or(1);
+        let graph = self.graph.output_count().max(1).max(live_bus);
+        if self.has_direct_out {
+            graph.max(1 + self.direct_stem_mix.len())
+        } else {
+            graph
+        }
+    }
+
+    /// Maximum stereo stems the engine may route into, including stems a script
+    /// can select during the next block via `$ENGINE_PAR_OUTPUT_CHANNEL`.
+    #[must_use]
+    pub fn selectable_outputs(&self) -> usize {
         self.graph
             .output_count()
             .max(1 + self.direct_stem_mix.len())
-            .max(live_bus)
+    }
+
+    /// Whether the engine runs any instrument script that could reroute outputs.
+    #[must_use]
+    pub fn has_scripts(&self) -> bool {
+        !self.plan.scripts.is_empty()
     }
 
     /// Renders multi-output stereo stems (up to 16 buses: `outputs[0]` is Main Out,

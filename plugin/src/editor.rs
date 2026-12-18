@@ -208,6 +208,12 @@ impl Mine {
                 ..
             } => (*widget, Set::Cell(*k, *value)),
             Action::Control { widget, value, .. } => (*widget, Set::Value(*value)),
+            Action::ControlMouse {
+                widget,
+                cell,
+                value,
+                ..
+            } => (*widget, Set::Cell(*cell, *value)),
             Action::ControlText { widget, text, .. } => (*widget, Set::Text(text.clone())),
             _ => return,
         };
@@ -1467,8 +1473,17 @@ pub fn apply(rack: &mut Rack, edit: Edit) {
             rack.clear_cc_bindings(Some(slot));
             return;
         }
-        Action::MidiExportDrag { area_idx, .. } => {
-            let _ = rack.request_midi_export(slot, area_idx);
+        Action::MidiExportDrag {
+            widget, area_idx, ..
+        } => {
+            let caption = rack
+                .parts()
+                .get(slot)
+                .and_then(Option::as_ref)
+                .and_then(|p| p.view.as_ref())
+                .and_then(|v| v.tree().widgets.get(widget))
+                .map(|w| w.text.clone());
+            let _ = rack.request_midi_export_named(slot, area_idx, caption.as_deref());
             return;
         }
         Action::BusVolume { bus, db, .. } => {
@@ -1527,6 +1542,16 @@ pub fn apply(rack: &mut Rack, edit: Edit) {
             keys,
             ..
         } => return rack.control_with_seq(slot, widget, cell, value, keys, seq),
+        Action::ControlMouse {
+            widget,
+            cell,
+            value,
+            keys,
+            event,
+            ..
+        } => {
+            return rack.control_mouse_with_seq(slot, widget, Some(cell), value, keys, seq, event);
+        }
         Action::ControlText { widget, text, .. } => {
             return rack.control_text_with_seq(slot, widget, &text, seq);
         }
@@ -1657,6 +1682,7 @@ fn part_of(action: &Action) -> Option<usize> {
         | Action::SlotSwap { part: n, .. }
         | Action::Remove(n)
         | Action::Control { part: n, .. }
+        | Action::ControlMouse { part: n, .. }
         | Action::ControlText { part: n, .. }
         | Action::ControlDrop { part: n, .. }
         | Action::ControlDrag { part: n, .. }
@@ -1744,6 +1770,9 @@ impl Drop for Kept {
 const SIZE: (u32, u32) = (1180, 780);
 /// The smallest window, in logical points: the chrome still fits at 100 %.
 const MIN: (u32, u32) = (940, 600);
+/// Single-kit mode hides the browser/rack chrome, so its window may shrink
+/// further while the instrument face scales down to fit.
+const SINGLE_MIN: (u32, u32) = (720, 460);
 
 /// The interface scale in percent: one of [`app::SCALES`], 0 or another
 /// value is 100.
@@ -1756,7 +1785,12 @@ fn percent(scale: u32) -> u32 {
 }
 
 fn host_bounds() -> morf::HostBounds {
-    morf::HostBounds::new(SIZE, MIN).with_policy(morf::ResizePolicy::Reflow)
+    let min = if crate::single::active().is_some() {
+        SINGLE_MIN
+    } else {
+        MIN
+    };
+    morf::HostBounds::new(SIZE, min).with_policy(morf::ResizePolicy::Reflow)
 }
 
 fn scaled_min(pct: u32) -> (u32, u32) {
@@ -1859,6 +1893,8 @@ pub(crate) struct KontraView {
     font_set: bool,
     /// Whether `self.look` should be recomputed and persisted after `build()`.
     look_dirty: bool,
+    /// The single-library window size last asked of the host.
+    single_resized: Option<(u32, u32)>,
 }
 
 impl KontraView {
@@ -1892,6 +1928,7 @@ impl KontraView {
             gestures: Gestures::default(),
             font_set: false,
             look_dirty: true,
+            single_resized: None,
         }
     }
 
@@ -1985,6 +2022,14 @@ impl morf::host::View for KontraView {
                 });
             }
         }
+        if crate::single::active().is_some()
+            && self.kept.app.single
+            && let Some(size) = kontra_ui::app::single_window_size(&self.kept.app)
+            && self.single_resized != Some(size)
+        {
+            self.single_resized = Some(size);
+            let _ = self.ctx.request_resize(size.0, size.1);
+        }
         let files = self.files(ui);
         let Kept {
             app, shown, mine, ..
@@ -2025,11 +2070,26 @@ impl morf::host::View for KontraView {
         }
         crate::look::parts(app, &slots, &mut self.waiting);
         app.master = f64::from(p.volume.value());
+        app.bpm_editable = p.shared.standalone.load(Ordering::Relaxed);
+        app.bpm = f64::from(if app.bpm_editable {
+            p.shared.manual_bpm()
+        } else {
+            p.shared.host_bpm()
+        });
         app.loading = p.shared.loading().then_some(self.target);
         app.load_progress = p.shared.progress.snapshot();
         crate::frames::note("fill", start.elapsed());
         app.view.files = files;
         app.view.pointer = ui.last_pointer();
+        if let Some(single) = crate::single::active() {
+            app.single = true;
+            app.title.clone_from(&single.name);
+            app.single_keyboard = single.keyboard;
+        } else {
+            app.single = false;
+            app.title.clear();
+            app.single_keyboard = false;
+        }
         let response = crate::frames::time("view", || kontra_ui::app::view(ui, app));
         app.view.files = None;
         app.view.pointer = None;
@@ -2091,6 +2151,13 @@ impl morf::host::View for KontraView {
             }
             if let Action::Master(db) = action {
                 self.gestures.drag(&self.ctx, P::Volume, db);
+                continue;
+            }
+            if let Action::Bpm(bpm) = action {
+                if p.shared.standalone.load(Ordering::Relaxed) {
+                    p.shared.set_manual_bpm(bpm as f32);
+                    crate::save_manual_bpm(bpm as f32);
+                }
                 continue;
             }
             if action == Action::AddFolder {
@@ -2571,7 +2638,12 @@ pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
     // The interface scale: text and controls at this percent of their size,
     // laid out into whatever window the host gives (not zoomed to fit it).
     let pct = saved_scale_percent(&params);
-    let bounds_handle = moose_morf::EditorBoundsHandle::with_min_size(MIN);
+    let min = if crate::single::active().is_some() {
+        SINGLE_MIN
+    } else {
+        MIN
+    };
+    let bounds_handle = moose_morf::EditorBoundsHandle::with_min_size(min);
     let zoom = Arc::new(AtomicU32::new(pct));
     let view_params = Arc::clone(&params);
     let view_bounds = bounds_handle.clone();

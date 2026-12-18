@@ -233,8 +233,16 @@ fn step_frame(
         ..Default::default()
     };
     morf_ui.begin_frame(input, morf::prelude::Size::new(240.0, 200.0), 1.0 / 60.0);
-    let (edits, popup) =
-        input::read_with_pictures(morf_ui, 0, tree, PageRef(0), 1.0, Some(pics), g);
+    let (edits, popup) = input::read_with_pictures(
+        morf_ui,
+        0,
+        tree,
+        PageRef(0),
+        1.0,
+        Some(pics),
+        g,
+        kontra_ui_view::GeometryMode::Snapped,
+    );
     input::apply(tree, &edits);
     let flashed = g.active_flash(0.0);
     let (page, _) = view::page_as_flashed(
@@ -645,8 +653,16 @@ fn host_frame(
         ..Default::default()
     };
     morf_ui.begin_frame(ev, morf::prelude::Size::new(240.0, 200.0), dt);
-    let (edits, popup) =
-        input::read_with_pictures(morf_ui, 0, tree, PageRef(0), 1.0, Some(pics), g);
+    let (edits, popup) = input::read_with_pictures(
+        morf_ui,
+        0,
+        tree,
+        PageRef(0),
+        1.0,
+        Some(pics),
+        g,
+        kontra_ui_view::GeometryMode::Snapped,
+    );
     input::apply(tree, &edits);
     let flashed = g.active_flash(0.0);
     let (page, _) = view::page_as_flashed(

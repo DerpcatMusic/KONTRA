@@ -581,6 +581,57 @@ fn a_file_dropped_on_a_mouse_area_reaches_its_callback() {
     assert_eq!(run(&mut engine, true, true), "1 /s/kick.wav");
 }
 
+/// A `ui_xy` pad receives both cursor cells and the pointer phase in
+/// `$NI_MOUSE_EVENT_TYPE` (KSP `ui_xy`, GGD mixer faders).
+#[test]
+fn a_xy_pad_reports_mouse_events_and_both_cells() {
+    let store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let script = kontra_ksp::compile(
+        "on init
+            make_perfview
+            declare ui_xy ?pad[2]
+            declare ui_label $out (1, 1)
+        end on
+        on ui_control(?pad)
+            set_text($out, $NI_MOUSE_EVENT_TYPE & \" \" & ?pad[0] & \" \" & ?pad[1])
+        end on",
+        &[],
+    )
+    .unwrap();
+    let mut plan = Plan::new(vec![], 16);
+    plan.scripts = vec![kontra_host::script::plan(&script, &[], &[])];
+    let mut engine = Engine::new(Arc::new(plan), store.client(), 48_000);
+    let face = Face::of(&script, &[]);
+    let mut live = Live::new(&face, 0, &engine, &|_| None).unwrap();
+    let pad = face
+        .control_ids()
+        .into_iter()
+        .find(|(name, _)| name == "?pad")
+        .map(|(_, id)| id)
+        .unwrap();
+    let mut block = vec![[0f32; 2]; 512];
+    let mut send = |engine: &mut Engine, live: &mut Live, cell, value: f64, mouse| {
+        engine.set_click(0, pad, [false; 3], cell);
+        engine.set_control_mouse(0, pad, value.to_bits() as i64, mouse);
+        engine.process(&mut block, &[]);
+        live.refresh(&face, 0, engine, &|_| None);
+        widget(&live.tree, "$out").text.clone()
+    };
+    let _ = send(&mut engine, &mut live, 0, 0.25, 1);
+    assert_eq!(
+        send(&mut engine, &mut live, 1, 0.75, 1),
+        "1 0.250000 0.750000"
+    );
+    assert_eq!(
+        send(&mut engine, &mut live, 1, 0.8, 3),
+        "3 0.250000 0.800000"
+    );
+    assert_eq!(
+        send(&mut engine, &mut live, 0, 0.25, 2),
+        "2 0.250000 0.800000"
+    );
+}
+
 /// A label's tab advances one space in the pixel font's family and about two
 /// in font 13 (the reference 8.13, tools/ksp-ui tables page).
 #[test]
@@ -960,6 +1011,39 @@ fn a_drag_moves_each_control_as_far_as_kontakt_did() {
             "{name} dragged {pixels}: {ours:.1}, Kontakt {kontakt}"
         );
     }
+}
+
+#[test]
+fn a_zero_mouse_behaviour_tall_slider_is_a_vertical_slider_with_default_drag() {
+    let ui = tree(
+        "on init
+            declare ui_slider $fader (0, 1000000)
+            set_control_par(get_ui_id($fader), $CONTROL_PAR_POS_X, 10)
+            set_control_par(get_ui_id($fader), $CONTROL_PAR_POS_Y, 10)
+            set_control_par(get_ui_id($fader), $CONTROL_PAR_WIDTH, 30)
+            set_control_par(get_ui_id($fader), $CONTROL_PAR_HEIGHT, 93)
+            set_control_par(get_ui_id($fader), $CONTROL_PAR_MOUSE_BEHAVIOUR, 0)
+        end on",
+    );
+    let w = widget(&ui, "$fader");
+    assert!(
+        matches!(
+            w.kind,
+            ui::Kind::Slider {
+                orientation: ui::Orientation::Vertical,
+                ..
+            }
+        ),
+        "tall fader with MOUSE_BEHAVIOUR 0 must drag vertically: {:?}",
+        w.kind
+    );
+    let drag = w.drag.expect("slider drag");
+    assert_eq!(drag.axis, ui::Orientation::Vertical);
+    assert!(
+        matches!(drag.sweep, ui::Sweep::Points(p) if (p - 172. / 1.5).abs() < 1e-6),
+        "MOUSE_BEHAVIOUR 0 keeps the stock slider sweep: {:?}",
+        drag.sweep
+    );
 }
 
 /// Who hears a click where two controls overlap, as Kontakt 8.13 answered

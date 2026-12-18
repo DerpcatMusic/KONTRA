@@ -126,7 +126,8 @@ fn monolith_preset<'a>(
 /// Either a binary Kontakt 4.2–8 chunk stream or a parsed Kontakt 1–4.1 XML preset.
 pub(crate) enum OpenedPreset {
     Chunks(KontaktChunks, Option<NIFileContainer>, Option<bool>),
-    Xml(XmlPreset, Option<NIFileContainer>),
+    /// With why only its zone map is read, when that is known.
+    Xml(XmlPreset, Option<String>, Option<NIFileContainer>),
 }
 
 /// Opens a Kontakt preset file, decoding either Kontakt 4.2–8 binary chunks or
@@ -141,13 +142,13 @@ pub(crate) fn opened_or_xml(path: &Path) -> Result<OpenedPreset, Error> {
                 .map_err(|e| Error::new(path, "Kontakt chunks", e))?;
             Ok(OpenedPreset::Chunks(chunks, monolith, encrypted))
         }
-        RawPayload::Xml(preset) => Ok(OpenedPreset::Xml(preset, monolith)),
+        RawPayload::Xml(preset, why) => Ok(OpenedPreset::Xml(preset, why, monolith)),
     }
 }
 
 enum RawPayload {
     Binary(Vec<u8>),
-    Xml(XmlPreset),
+    Xml(XmlPreset, Option<String>),
 }
 
 fn payload_or_xml<R: Read + Seek>(
@@ -179,7 +180,7 @@ fn payload_or_xml<R: Read + Seek>(
         let preset = XMLDocument::from_bytes(&raw)
             .parse_preset()
             .ok_or_else(|| Error::new(path, "XML preset", "unrecognized Kontakt XML document"))?;
-        return Ok(RawPayload::Xml(preset));
+        return Ok(RawPayload::Xml(preset, None));
     }
     let container = NIFile::read(&mut *reader).map_err(|e| Error::new(path, "container", e))?;
     match container {
@@ -194,6 +195,18 @@ fn payload_or_xml<R: Read + Seek>(
                 Ok(RawPayload::Binary(bytes))
             }
             BPatchHeader::BPatchHeaderV1(_) | BPatchHeader::BPatchHeaderV2(_) => {
+                // Kontakt 2 to 4.1: rewritten whole (scripts, envelopes, loops,
+                // modulation) where every part of it is known; the plain zone
+                // map below is for what is not.
+                let mut why = None;
+                if matches!(&nks.header, BPatchHeader::BPatchHeaderV2(_))
+                    && let Ok(xml) = XMLDocument::from_compressed_data(&nks.compressed_data)
+                {
+                    match crate::legacy_xml::chunk_stream(xml.as_str()) {
+                        Ok(bytes) => return Ok(RawPayload::Binary(bytes)),
+                        Err(e) => why = Some(e),
+                    }
+                }
                 let bytes = nks
                     .decompressed_preset()
                     .map_err(|e| Error::new(path, "NKS XML preset", e))?;
@@ -202,7 +215,7 @@ fn payload_or_xml<R: Read + Seek>(
                     .ok_or_else(|| {
                         Error::new(path, "NKS XML preset", "unrecognized Kontakt XML document")
                     })?;
-                Ok(RawPayload::Xml(preset))
+                Ok(RawPayload::Xml(preset, why))
             }
         },
         NIFile::NISoundContainer(nis) => {
@@ -294,10 +307,17 @@ fn payload<R: Read + Seek>(
                 kontra_fastlz::expand(&nks.compressed_data, expected)
                     .map_err(|e| Error::new(path, "NKS preset", e))
             }
+            // Kontakt 2 to 4.1.
+            BPatchHeader::BPatchHeaderV2(_) => {
+                XMLDocument::from_compressed_data(&nks.compressed_data)
+                    .map_err(|e| e.to_string())
+                    .and_then(|xml| crate::legacy_xml::chunk_stream(xml.as_str()))
+                    .map_err(|e| Error::new(path, "NKS preset", e))
+            }
             _ => Err(Error::new(
                 path,
                 "NKS preset",
-                "legacy XML instruments are not read",
+                "Kontakt 1 legacy XML instruments are not read",
             )),
         },
         NIFile::NISoundContainer(nis) => nis_payload(nis, path, 0, encrypted),

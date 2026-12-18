@@ -18,6 +18,10 @@ use kontra_plan::route_depth::{has_depth, signed};
 use crate::plan::{Group, Holder, addressed};
 use crate::{Engine, EnginePar, Kind, Level};
 
+/// `$START_CRITERIA_CYCLE_ROUND_ROBIN`, the start mode that switches a
+/// [`Group::cycling`] group on.
+const CYCLE_ROUND_ROBIN: i32 = 3;
+
 pub(crate) use kontra_plan::par_values::{BUS_OFFSET, LevelPar, RackScheme, effect_par, level_par};
 
 impl Engine {
@@ -786,6 +790,21 @@ impl Engine {
                 let Ok(gi) = usize::try_from(group) else {
                     return false;
                 };
+                // The group keeps its own start rules: this only switches them.
+                if sc == ir::StartCriteriaPar::Mode
+                    && slot == 0
+                    && let Some(g) = self.groups.get_mut(gi).filter(|g| g.cycling.is_some())
+                {
+                    g.cycling = Some(value == CYCLE_ROUND_ROBIN);
+                    let key = kontra_behaviour::start_criteria::start_criteria_key(sc);
+                    if let Some(h) = g.held.iter_mut().find(|h| group_held_at(h, key, slot)) {
+                        h.2 = value;
+                    }
+                    if let Some(([first, ..], _)) = self.extras.group_start_criteria.get_mut(gi) {
+                        first.set(sc, value);
+                    }
+                    return true;
+                }
                 let orig = self.groups.get(gi).map_or(&[][..], |g| g.held.as_slice());
                 return self.extras.set_start_criterion(gi, slot, sc, value, orig);
             }
@@ -973,7 +992,11 @@ impl Engine {
                 n => i32::from(n),
             });
         };
-        match self.groups.get(g)?.bus {
+        let group = self.groups.get(g)?;
+        if let Some(direct) = group.direct_out.filter(|&d| d > 0) {
+            return Some(i32::from(direct));
+        }
+        match group.bus {
             0 => Some(-1),
             bus => i32::try_from(bus).ok()?.checked_add(BUS_OFFSET - 1),
         }
@@ -1017,15 +1040,87 @@ impl Engine {
             v if v >= BUS_OFFSET => usize::try_from(v - (BUS_OFFSET - 1))
                 .ok()
                 .filter(|&b| b < self.buses.len()),
-            -1.. => Some(0),
+            -1 => Some(0),
             _ => None,
         };
-        match (bus, self.groups.get_mut(g)) {
-            (Some(bus), Some(g)) => {
-                g.bus = bus;
-                true
+        if let Some(bus) = bus {
+            return match self.groups.get_mut(g) {
+                Some(group) => {
+                    group.bus = bus;
+                    group.direct_out = None;
+                    self.retarget_group_chain(g, None, bus);
+                    true
+                }
+                None => false,
+            };
+        }
+        // Group output channel n (1..15) is output stem n (Kontakt "Out 2"…):
+        // route the group directly to that stereo stem. 0 is the main output.
+        if value == 0 {
+            if let Some(group) = self.groups.get_mut(g) {
+                group.bus = 0;
+                group.direct_out = None;
+                self.retarget_group_chain(g, None, 0);
+                return true;
             }
-            _ => false,
+            return false;
+        }
+        if value > 0
+            && value < i32::from(crate::Plan::STEMS)
+            && let Some(group) = self.groups.get_mut(g)
+        {
+            group.direct_out = u8::try_from(value).ok();
+            group.bus = 0;
+            self.has_direct_out = true;
+            let direct = group.direct_out;
+            self.retarget_group_chain(g, direct, 0);
+            return true;
+        }
+        false
+    }
+
+    /// Keeps a group's cached effect chain attached while changing its bus or
+    /// direct output. A chain shared with other groups is never repointed; the
+    /// group switches to its preallocated private twin instead (no allocation
+    /// on the audio thread).
+    fn retarget_group_chain(&mut self, group: usize, direct: Option<u8>, bus: usize) {
+        let Some(mut chain_idx) = self
+            .group_chain
+            .get(group)
+            .copied()
+            .flatten()
+            .map(usize::from)
+        else {
+            return;
+        };
+        let exclusive = self.chains.get(chain_idx).is_some_and(|chain| {
+            chain.owner() == Some(group)
+                || self
+                    .group_chain
+                    .iter()
+                    .flatten()
+                    .filter(|&&c| usize::from(c) == chain_idx)
+                    .count()
+                    == 1
+        });
+        if !exclusive
+            && let Some(private) = self
+                .group_private
+                .get(group)
+                .copied()
+                .flatten()
+                .map(usize::from)
+        {
+            chain_idx = private;
+            if let Some(slot) = self.group_chain.get_mut(group) {
+                *slot = Some(u16::try_from(private).unwrap_or(u16::MAX));
+            }
+        }
+        let graph_mode = self.graph_groups();
+        if let Some(chain) = self.chains.get_mut(chain_idx) {
+            chain.direct_out = direct;
+            chain.bus = bus;
+            chain.to_graph_group = direct.is_none() && graph_mode && chain.graph_group.is_some();
         }
     }
 

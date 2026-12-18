@@ -1478,6 +1478,7 @@ dependencies = [
  "kontra-params",
  "kontra-stream",
  "ni-file",
+ "roxmltree",
  "thiserror 2.0.21",
 ]
 
@@ -1706,6 +1707,7 @@ dependencies = [
  "kontra-stream",
  "kontra-ui",
  "kontra-ui-model",
+ "libc",
  "moose",
  "moose-au",
  "moose-clap",
@@ -1719,6 +1721,7 @@ dependencies = [
  "png",
  "raw-window-handle",
  "rfd 0.17.2",
+ "serde_json",
 ]
 
 [[package]]

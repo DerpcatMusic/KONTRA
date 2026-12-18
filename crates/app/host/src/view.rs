@@ -1404,9 +1404,17 @@ impl LookFrame {
             };
             l.value = c.value;
             if !l.present || l.generation != c.generation {
-                whole &= copy(&mut l.pars, c.pars)
+                let copied = copy(&mut l.pars, c.pars)
                     & copy(&mut l.texts, c.texts)
                     & copy(&mut l.menu, c.menu);
+                if !copied {
+                    // Do not record an incomplete look as current: the grown
+                    // frame must copy every control again from scratch.
+                    l.present = false;
+                    l.generation = 0;
+                    whole = false;
+                    continue;
+                }
             }
             l.present = true;
             l.generation = c.generation;
@@ -1569,7 +1577,11 @@ impl LookFrame {
             texts: self.texts.clone(),
             images: self.images.clone(),
             fonts: Arc::clone(&self.fonts),
-            keys: self.keys.clone(),
+            keys: {
+                let mut keys = Vec::with_capacity(self.keys.capacity().saturating_mul(2));
+                keys.extend_from_slice(&self.keys);
+                keys
+            },
             state: Filled::No,
             ..*self
         })
@@ -1696,6 +1708,31 @@ mod tests {
             Some(model::Value::Reals(vec![0.25, 0.75]))
         );
         assert!(frame.apply(&mut tree).0.is_empty());
+    }
+
+    #[test]
+    fn an_outgrown_ksp_frame_grows_buffers_and_forgets_partial_looks() {
+        let mut frame = LookFrame::empty(0);
+        frame.looks = vec![Look {
+            id: 1,
+            present: true,
+            value: Some(1),
+            generation: 3,
+            pars: Vec::with_capacity(2),
+            texts: Vec::with_capacity(2),
+            menu: Vec::with_capacity(2),
+        }]
+        .into_boxed_slice();
+        frame.keys = Vec::with_capacity(2);
+        frame.state = Filled::Overflowed;
+        let frame = Box::new(frame).kept();
+        assert!(frame.state == Filled::No);
+        assert_eq!(frame.keys.capacity(), 4);
+        assert!(!frame.looks[0].present);
+        assert_eq!(frame.looks[0].generation, 0);
+        assert_eq!(frame.looks[0].pars.capacity(), 4);
+        assert_eq!(frame.looks[0].texts.capacity(), 4);
+        assert_eq!(frame.looks[0].menu.capacity(), 4);
     }
 
     #[test]

@@ -20,13 +20,42 @@ use super::{Command, Rack};
 /// `.mid` file for `ui_label` outbound drag-and-drop without firing KSP `on async_complete`.
 pub(super) const MIDI_DND_EXPORT_TAG: &str = "__kontra_dnd_export__.mid";
 
+/// Safe basename for a drag-out MIDI file: keep the user-visible name, drop
+/// any path component and unsafe characters, and ensure a `.mid` extension.
+fn export_file_name(raw: &str) -> String {
+    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let mut name: String = leaf
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    while name.ends_with('.') || name.ends_with(' ') {
+        name.pop();
+    }
+    if name.is_empty() || name == "." || name == ".." {
+        name = "midi".into();
+    }
+    if !name.to_ascii_lowercase().ends_with(".mid") && !name.to_ascii_lowercase().ends_with(".midi")
+    {
+        name.push_str(".mid");
+    }
+    name
+}
+
 /// Reads the array files a script names: what it saved under `saves`,
 /// else the library's, relative to its resource container folder `rc`
-/// without case ([`read`]).
+/// without case ([`read`]), or in the library's `Data` folder (`load_array` /
+/// `save_array` mode 1: `Samples/Data` beside the resource container).
 #[derive(Debug, Default)]
 pub(crate) struct DiskFiles {
     pub(crate) saves: Option<PathBuf>,
     pub(crate) rc: Option<Text>,
+    pub(crate) data: Option<PathBuf>,
 }
 
 impl files::Files for DiskFiles {
@@ -34,9 +63,28 @@ impl files::Files for DiskFiles {
         read(
             self.saves.as_deref(),
             self.rc.as_ref().map(Text::as_str),
+            self.data.as_deref(),
             path,
         )
     }
+}
+
+/// The library's `Data` folder (KSP `load_array`/`save_array` mode 1): the
+/// `Samples/Data` beside the instrument or its resource container, or a
+/// `Data` folder beside the instrument.
+pub(crate) fn data_folder(source: Option<&Path>) -> Option<PathBuf> {
+    let parent = source?.parent()?;
+    for dir in parent.ancestors().take(4) {
+        let candidate = dir.join("Samples").join("Data");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+        let candidate = dir.join("Data");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// The user's own save folder for scripts' arrays, for the plugin's rack.
@@ -71,11 +119,23 @@ pub(super) fn saved(saves: Option<&Path>, path: &Path) -> Option<PathBuf> {
 /// Relative to the script's resource container folder `rc` (and its
 /// library, the folder above), names match without case: Kontakt's Chords
 /// tool asks for `../Library Data/Midi Files/` and ships `MIDI Files/`.
-fn read(saves: Option<&Path>, rc: Option<&str>, path: &str) -> Option<Vec<u8>> {
+fn read(
+    saves: Option<&Path>,
+    rc: Option<&str>,
+    data: Option<&Path>,
+    path: &str,
+) -> Option<Vec<u8>> {
     let path = nka(path)?;
     saved(saves, path)
         .and_then(|s| bounded(&s))
         .or_else(|| bounded(path))
+        .or_else(|| {
+            let data = data?;
+            let name = path.to_str()?;
+            let found =
+                kontra_format::paths::resolve_case_insensitive_bounded(data, data, name, None)?;
+            bounded(&found)
+        })
         .or_else(|| {
             let rc = Path::new(rc?);
             let rest = path.strip_prefix(rc).ok()?.to_str()?;
@@ -133,16 +193,21 @@ impl Rack {
                     if let Some(smf) = reply.midi.as_ref()
                         && let Some(bytes) = kontra_engine::midi_file::write(smf)
                     {
-                        let area = reply
-                            .request
-                            .midi
-                            .map_or(0, |[_, _, area]| area)
-                            .clamp(0, 512);
                         let dir = std::env::temp_dir().join("kontra-midi-export");
-                        let file = dir.join(format!(
-                            "kontra-pid{}-part{part}-area{area}.mid",
-                            std::process::id()
-                        ));
+                        let raw = reply.request.name.as_str();
+                        let file = if raw.trim().is_empty() {
+                            let area = reply
+                                .request
+                                .midi
+                                .map_or(0, |[_, _, area]| area)
+                                .clamp(0, 512);
+                            dir.join(format!(
+                                "kontra-pid{}-part{part}-area{area}.mid",
+                                std::process::id()
+                            ))
+                        } else {
+                            dir.join(export_file_name(raw))
+                        };
                         if std::fs::create_dir_all(&dir).is_ok()
                             && std::fs::write(&file, bytes).is_ok()
                         {
@@ -220,7 +285,8 @@ impl Rack {
                 .and_then(|plan| plan.scripts.get(usize::from(request.slot)))
                 .and_then(|s| s.rc_folder);
             let rc = rc.as_ref().map(Text::as_str);
-            let reply = Box::new(answer(self.saves.as_deref(), rc, request));
+            let data = data_folder(p.source.as_deref().or(p.path.as_deref()));
+            let reply = Box::new(answer(self.saves.as_deref(), rc, data.as_deref(), request));
             // Only a load that read its file names a preset.
             if reply.loaded.is_some() {
                 p.named.loaded(request.path.as_str());
@@ -235,7 +301,12 @@ impl Rack {
 }
 
 /// A load's values, filled from the file ([`read`]), or a save's reserved room.
-pub(super) fn answer(saves: Option<&Path>, rc: Option<&str>, request: FileRequest) -> FileReply {
+pub(super) fn answer(
+    saves: Option<&Path>,
+    rc: Option<&str>,
+    data: Option<&Path>,
+    request: FileRequest,
+) -> FileReply {
     let len = request.len as usize;
     let text = request.kind == ArrayKind::Text;
     let (save, midi) = (request.save, request.midi.is_some());
@@ -259,15 +330,15 @@ pub(super) fn answer(saves: Option<&Path>, rc: Option<&str>, request: FileReques
         return reply;
     }
     if request.midi.is_some() {
-        let smf =
-            read(saves, rc, request.path.as_str()).and_then(|b| kontra_engine::midi_file::read(&b));
+        let smf = read(saves, rc, data, request.path.as_str())
+            .and_then(|b| kontra_engine::midi_file::read(&b));
         reply.loaded = smf.as_ref().map(|_| (Vec::new(), Vec::new()));
         reply.midi = smf;
         return reply;
     }
     let mut ints = vec![0; if text { 0 } else { len }];
     let mut texts = vec![Text::EMPTY; if text { len } else { 0 }];
-    let bytes = read(saves, rc, request.path.as_str());
+    let bytes = read(saves, rc, data, request.path.as_str());
     let name = request.name.as_str();
     let filled =
         bytes.and_then(|b| files::fill(&b, name, (0, len), request.kind, &mut ints, &mut texts));
@@ -294,7 +365,7 @@ mod tests {
         std::fs::write(lib.join("Chords/MIDI Files/a.mid"), b"MThd").unwrap();
         std::fs::write(lib.join("B.mid"), b"MThd").unwrap();
         let rc = format!("{}/", samples.display());
-        let asked = |rest: &str| super::read(None, Some(&rc), &format!("{rc}{rest}"));
+        let asked = |rest: &str| super::read(None, Some(&rc), None, &format!("{rc}{rest}"));
         let found = asked("../Midi Files/a.mid");
         // The resolver itself, past the exact-path read a case-blind file
         // system (macOS, Windows) would answer.
@@ -304,12 +375,37 @@ mod tests {
             "../../b.mid",
             None,
         );
-        let without = super::read(None, None, &format!("{rc}../Midi Files/a.mid"));
+        let without = super::read(None, None, None, &format!("{rc}../Midi Files/a.mid"));
         let case_blind = lib.join("chords/midi files/a.mid").exists();
         let _ = std::fs::remove_dir_all(&lib);
         assert_eq!(found.as_deref(), Some(&b"MThd"[..]));
         assert_eq!(above, None);
         // Without a container folder only the exact path reads.
         assert!(case_blind || without.is_none());
+    }
+
+    /// `load_array(%x, 1)` reads the bundle's `Samples/Data/x.nka` (GGD kit
+    /// locks and MIDI maps), and a user save under `saves` overrides it.
+    #[test]
+    fn a_mode_one_array_reads_the_library_data_folder() {
+        let root = std::env::temp_dir().join(format!("kontra-data-read-{}", std::process::id()));
+        let lib = root.join("Kit");
+        std::fs::create_dir_all(lib.join("Samples/Data")).unwrap();
+        std::fs::create_dir_all(lib.join("Instruments")).unwrap();
+        std::fs::write(lib.join("Samples/Data/StoreKit.nka"), b"%StoreKit\n3\n4\n").unwrap();
+        let data = super::data_folder(Some(&lib.join("Instruments/Kit.nki")));
+        let saves = root.join("saves");
+        assert_eq!(data.as_deref(), Some(lib.join("Samples/Data").as_path()));
+        assert_eq!(
+            super::read(None, None, data.as_deref(), "storekit.nka").as_deref(),
+            Some(&b"%StoreKit\n3\n4\n"[..])
+        );
+        std::fs::create_dir_all(&saves).unwrap();
+        std::fs::write(saves.join("StoreKit.nka"), b"%StoreKit\n7\n").unwrap();
+        assert_eq!(
+            super::read(Some(&saves), None, data.as_deref(), "StoreKit.nka").as_deref(),
+            Some(&b"%StoreKit\n7\n"[..])
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

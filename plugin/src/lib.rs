@@ -13,12 +13,14 @@ mod editor;
 mod folder;
 mod follow;
 mod frames;
+mod host_notes;
 mod input;
 mod look;
 mod macros;
 #[cfg(test)]
 mod playtest;
 mod readout;
+mod single;
 #[cfg(test)]
 mod tests;
 
@@ -48,6 +50,49 @@ pub const OUTPUTS: usize = kontra_host::rack::OUTPUTS;
 /// Stereo (`st.1`, 2 channels) so standard stereo audio devices open cleanly
 /// without a 32-channel mismatch warning while all mixer channels fold into Master.
 pub const STANDALONE_BUS_LAYOUT: usize = 1;
+
+/// The standalone's CPAL/ALSA callback runs on an ordinary thread (TS, nice
+/// 19); desktop load can then miss the 11 ms deadline and print
+/// `Buffer underrun/overrun occurred`. Raise that audio thread to SCHED_FIFO
+/// once when `ulimit -r` permits it (DAW builds leave host scheduling alone).
+#[cfg(all(feature = "standalone", target_os = "linux"))]
+fn raise_standalone_audio_priority() {
+    use std::sync::OnceLock;
+    static PRIORITY: OnceLock<Option<i32>> = OnceLock::new();
+    // Read the environment once; later audio callbacks only read this cache.
+    let Some(prio) = *PRIORITY.get_or_init(|| {
+        let raw = std::env::var("KONTRA_STANDALONE_RT_PRIO").ok();
+        match raw.as_deref() {
+            Some("off" | "0") => None,
+            other => Some(
+                other
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .filter(|&p| (1..=98).contains(&p))
+                    .unwrap_or(80),
+            ),
+        }
+    }) else {
+        return;
+    };
+    std::thread_local! {
+        static RAISED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if RAISED.replace(true) {
+        return;
+    }
+    // SAFETY: pid 0 and sched_setscheduler only change the calling audio
+    // thread; failure is ignored and audio keeps running normally.
+    #[allow(unsafe_code)]
+    unsafe {
+        let param = libc::sched_param {
+            sched_priority: prio,
+        };
+        let _ = libc::sched_setscheduler(0, libc::SCHED_FIFO, &param);
+    }
+}
+
+#[cfg(not(all(feature = "standalone", target_os = "linux")))]
+fn raise_standalone_audio_priority() {}
 
 #[derive(Clone, Copy)]
 struct OutputGain {
@@ -243,6 +288,8 @@ pub struct Shared {
     /// Opened on the first tick, so a plugin made and dropped by a host
     /// scanning plug-ins never scans libraries.
     browser: Mutex<Option<kontra_host::browser::Browser>>,
+    /// The single-library startup load has been requested (or host state won).
+    single_seeded: AtomicBool,
     /// The editor's copy of the rack, refreshed by [`Tick`].
     view: Mutex<editor::Snapshot>,
     dirty: AtomicBool,
@@ -299,9 +346,88 @@ pub struct Shared {
     /// The audio thread caught a panic in the rack's render: the block went
     /// silent. The tick tells the player, once per fault.
     fault: AtomicBool,
+    /// Piano-roll note names of the loaded single kit, and the host's
+    /// notifier for when they change.
+    host_names: host_notes::Channel,
+    /// Whether the runner is moose-standalone (owns its playback tempo).
+    standalone: AtomicBool,
+    /// Standalone MIDI-groove BPM, as f32 bits (0 means default 120).
+    manual_bpm: AtomicU32,
+    /// Last host transport tempo, as f32 bits (0 means default 120).
+    host_bpm: AtomicU32,
     /// Tests only: the next render panics, as a bug in it would.
     #[cfg(test)]
     inject_panic: AtomicBool,
+}
+
+impl Shared {
+    pub(crate) fn manual_bpm(&self) -> f32 {
+        let raw = f32::from_bits(self.manual_bpm.load(Ordering::Relaxed));
+        if raw.is_finite() && raw > 0.0 {
+            raw
+        } else {
+            // No manual override yet: follow the runner's transport (`--bpm`).
+            self.host_bpm()
+        }
+    }
+
+    pub(crate) fn set_manual_bpm(&self, bpm: f32) {
+        if bpm.is_finite() && bpm > 0.0 {
+            self.manual_bpm.store(bpm.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn host_bpm(&self) -> f32 {
+        let raw = f32::from_bits(self.host_bpm.load(Ordering::Relaxed));
+        if raw.is_finite() && raw > 0.0 {
+            raw
+        } else {
+            120.0
+        }
+    }
+
+    fn effective_tempo(&self, host: f32) -> f32 {
+        if host.is_finite() && host > 0.0 {
+            self.host_bpm.store(host.to_bits(), Ordering::Relaxed);
+        }
+        if self.standalone.load(Ordering::Relaxed) {
+            self.manual_bpm()
+        } else if host.is_finite() && host > 0.0 {
+            host
+        } else {
+            self.host_bpm()
+        }
+    }
+}
+
+/// Standalone tempo remembered across launches.
+fn manual_bpm_file() -> Option<std::path::PathBuf> {
+    Some(dirs::config_dir()?.join("kontra-v3").join("tempo.txt"))
+}
+
+fn read_manual_bpm() -> Option<f32> {
+    let text = std::fs::read_to_string(manual_bpm_file()?).ok()?;
+    let bpm: f32 = text.trim().parse().ok()?;
+    (bpm.is_finite() && (30.0..=300.0).contains(&bpm)).then_some(bpm)
+}
+
+pub(crate) fn save_manual_bpm(bpm: f32) {
+    if cfg!(test) || !bpm.is_finite() {
+        return;
+    }
+    let bpm = bpm.clamp(30.0, 300.0);
+    let Some(path) = manual_bpm_file() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&temp, format!("{bpm:.0}\n")).is_ok()
+        && std::fs::rename(&temp, &path).is_err()
+    {
+        let _ = std::fs::remove_file(&temp);
+    }
 }
 
 /// Fingerprint of rack part script/view revisions for gating `macros::declare`.
@@ -628,9 +754,16 @@ fn browse(shared: &Shared) -> kontra_host::browser::Browser {
     let mut browser = kontra_host::browser::Browser::open(config.as_deref(), cache.as_deref());
     let tasks = Arc::clone(&shared.tasks);
     browser.set_on_ready(move || wake(&tasks));
-    // Library folders found on their own (not in tests): NI/UVI
-    // registrations, default folders, a brief walk of home and the drives.
-    if config.is_some() {
+    if let Some(single) = crate::single::active() {
+        // Single-library mode: list only the configured library's snapshots.
+        if let Some(library) = &single.library
+            && library.is_dir()
+        {
+            browser.add_root(library.clone());
+        }
+    } else if config.is_some() {
+        // Library folders found on their own (not in tests): NI/UVI
+        // registrations, default folders, a brief walk of home and the drives.
         browser.discover();
     }
     // The player's own presets, listed with their libraries' (not in tests).
@@ -891,6 +1024,9 @@ impl BackgroundTask for Tick {
         // concurrently after this point still triggers a follow-up tick.
         p.shared.pending_tick.store(false, Ordering::Release);
         let raw_requests = std::mem::take(&mut *lock(&p.shared.requests));
+        let restore_has_parts = raw_requests
+            .iter()
+            .any(|r| matches!(r, Request::Restore(saved) if !saved.parts.is_empty()));
         let changed = !raw_requests.is_empty();
         let requests = coalesce_requests(raw_requests, rack);
         let mut report = Vec::new();
@@ -992,6 +1128,24 @@ impl BackgroundTask for Tick {
                 .store(rack.in_flight(), Ordering::Release);
             if loads {
                 p.shared.done.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        // Single-library mode: a fresh instance loads its configured
+        // instrument by itself; host project state with parts wins instead.
+        if let Some(error) = crate::single::error() {
+            report.push(error.to_owned());
+        }
+        if restore_has_parts {
+            p.shared.single_seeded.store(true, Ordering::Release);
+        } else if let Some(single) = crate::single::active()
+            && !p.shared.single_seeded.load(Ordering::Acquire)
+            && rack.parts().iter().all(Option::is_none)
+            && rack.in_flight() == 0
+            && !p.shared.loading()
+        {
+            p.shared.single_seeded.store(true, Ordering::Release);
+            if let Err(e) = rack.load(0, &single.instrument) {
+                report.push(format!("{}: {e}", single.instrument.display()));
             }
         }
         // The loads that finished on the loader thread go in now.
@@ -1104,6 +1258,7 @@ impl BackgroundTask for Tick {
         if pumped && pump_parked() {
             frames::time("tick", || rack.tick());
         }
+        host_notes::refresh(&p.shared.host_names, rack);
         follow::follow(rack, browser);
         p.shared
             .scanning
@@ -1147,7 +1302,7 @@ pub struct Kontra;
 
 impl Plugin for Kontra {
     type Shared = KontraParams;
-    type MainThread = ();
+    type MainThread = host_notes::Hooks;
     type Processor = Dsp;
 
     fn bus_layouts() -> Vec<BusLayout> {
@@ -1173,7 +1328,9 @@ impl Plugin for Kontra {
         ]
     }
 
-    fn main_thread(_: &Arc<KontraParams>) {}
+    fn main_thread(shared: &Arc<KontraParams>) -> host_notes::Hooks {
+        host_notes::Hooks::new(shared.shared.host_names.clone())
+    }
 
     /// The audio side at the host's rate (allocates; main thread). The one
     /// the last deactivation parked is kept whenever its sample rate matches
@@ -1185,6 +1342,16 @@ impl Plugin for Kontra {
         c: &AudioConfig,
         cx: &InitContext,
     ) -> Result<Dsp, PreparationError> {
+        let standalone = cx
+            .host()
+            .is_some_and(|h| h.format == moose::core::info::HostFormat::Standalone);
+        p.shared.standalone.store(standalone, Ordering::Relaxed);
+        if standalone
+            && p.shared.manual_bpm.load(Ordering::Relaxed) == 0
+            && let Some(bpm) = read_manual_bpm()
+        {
+            p.shared.set_manual_bpm(bpm);
+        }
         // The tick runs without an editor or an audio block (a load landing).
         p.shared.set_tasks(cx.tasks::<Tick>());
         p.shared.activated.store(true, Ordering::Release);
@@ -1205,6 +1372,8 @@ impl Plugin for Kontra {
         if p.shared.shown.load(Ordering::Acquire)
             || p.shared.has_pending_work()
             || p.shared.pending_tick.load(Ordering::Acquire)
+            || (crate::single::active().is_some()
+                && !p.shared.single_seeded.load(Ordering::Acquire))
         {
             p.shared.wake_tick();
         }
@@ -1248,6 +1417,7 @@ impl Plugin for Kontra {
         events: &EventList,
         cx: &mut ProcessContext,
     ) -> ProcessStatus {
+        raise_standalone_audio_priority();
         let frames = b.num_samples();
         let Some(audio) = s.audio.as_mut() else {
             for ch in 0..b.num_output_channels() {
@@ -1268,7 +1438,8 @@ impl Plugin for Kontra {
             RenderMode::Live
         });
         // VST3 hosts give the tempo only here; CLAP may also send events.
-        audio.set_tempo(cx.transport.tempo as f32);
+        // Standalone owns its groove tempo (UI BPM field); DAW hosts stay in sync.
+        audio.set_tempo(p.shared.effective_tempo(cx.transport.tempo as f32));
         let t = cx.transport;
         audio.set_transport(
             t.playing,
@@ -1344,7 +1515,7 @@ impl Plugin for Kontra {
                         }
                     }
                     Change::Transport(t) => {
-                        audio.set_tempo(t.tempo as f32);
+                        audio.set_tempo(p.shared.effective_tempo(t.tempo as f32));
                         let signature = (t.time_sig_num, t.time_sig_den);
                         audio.set_transport(t.playing, t.position_beats, signature);
                     }
@@ -1499,6 +1670,77 @@ impl Plugin for Kontra {
     }
 }
 
+/// A dedicated single-library plugin identity: same engine/editor as
+/// [`Kontra`], but its own DAW metadata and profile-specific default config
+/// (`~/.config/kontra-v3/<CONFIG>`).
+pub trait SingleProfile: 'static {
+    const CONFIG: &'static str;
+}
+
+pub struct SinglePlugin<P>(std::marker::PhantomData<P>);
+
+impl<P: SingleProfile> Plugin for SinglePlugin<P> {
+    type Shared = KontraParams;
+    type MainThread = host_notes::Hooks;
+    type Processor = Dsp;
+
+    fn bus_layouts() -> Vec<BusLayout> {
+        Kontra::bus_layouts()
+    }
+
+    fn main_thread(shared: &Arc<KontraParams>) -> host_notes::Hooks {
+        single::set_profile(P::CONFIG);
+        Kontra::main_thread(shared)
+    }
+
+    fn activate(
+        p: &KontraParams,
+        c: &AudioConfig,
+        cx: &InitContext,
+    ) -> Result<Dsp, PreparationError> {
+        single::set_profile(P::CONFIG);
+        Kontra::activate(p, c, cx)
+    }
+
+    fn deactivate(s: Dsp) {
+        Kontra::deactivate(s);
+    }
+
+    fn reset(s: &mut Dsp, p: &KontraParams) {
+        Kontra::reset(s, p);
+    }
+
+    fn process(
+        s: &mut Dsp,
+        p: &KontraParams,
+        b: &mut AudioBuffer,
+        events: &EventList,
+        cx: &mut ProcessContext,
+    ) -> ProcessStatus {
+        Kontra::process(s, p, b, events, cx)
+    }
+
+    fn latency(s: &Dsp) -> u32 {
+        Kontra::latency(s)
+    }
+
+    fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
+        single::set_profile(P::CONFIG);
+        Kontra::editor(params)
+    }
+}
+
+// The format exports live in this crate's own plugin builds; when another
+// plugin crate reuses `Kontra` as a library (default-features = false) this
+// macro must not also emit global export symbols.
+#[cfg(any(
+    feature = "clap",
+    feature = "vst3",
+    feature = "au",
+    feature = "aax",
+    feature = "standalone",
+    test
+))]
 moose::plugin! { plugin: Kontra, params: KontraParams, tasks: [Tick] }
 
 /// Build a fresh rack and its audio side for `c` (allocates; main thread);

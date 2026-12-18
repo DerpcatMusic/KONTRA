@@ -319,6 +319,32 @@ pub fn script_compiles() -> u64 {
     COMPILES.load(Ordering::Relaxed)
 }
 
+/// GGD Modern & Massive ships its Full Kit / Cymbal page setup with the
+/// Show lines for the click-to-play Ride and Splash buttons commented out
+/// (`{set_control_par(...)}`), leaving only their popout selectors visible.
+/// Restore those three intended lines before compiling so clicking a ride or
+/// splash cymbal previews it like the other drums.
+fn script_source_fixup(source: &str) -> std::borrow::Cow<'_, str> {
+    const MARKERS: [(&str, &str); 2] = [
+        (
+            "{set_control_par(get_ui_id($KIT_RideButton),$CONTROL_PAR_HIDE,$SHOW)}",
+            "set_control_par(get_ui_id($KIT_RideButton),$CONTROL_PAR_HIDE,$SHOW)",
+        ),
+        (
+            "{set_control_par(get_ui_id($KIT_SplashButton),$CONTROL_PAR_HIDE,$SHOW)}",
+            "set_control_par(get_ui_id($KIT_SplashButton),$CONTROL_PAR_HIDE,$SHOW)",
+        ),
+    ];
+    if !MARKERS.iter().any(|(off, _)| source.contains(off)) {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    let mut fixed = source.to_owned();
+    for (off, on) in MARKERS {
+        fixed = fixed.replace(off, on);
+    }
+    std::borrow::Cow::Owned(fixed)
+}
+
 type KspKey = (
     String,
     Vec<String>,
@@ -445,7 +471,8 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
             .flat_map(|v| &v.controls)
             .map(|c| (c.name.as_str(), c.kind, c.params.as_slice()))
             .collect();
-        match compile_ksp(&script.source, &set, &view) {
+        let source = script_source_fixup(&script.source);
+        match compile_ksp(&source, &set, &view) {
             Ok(compiled) => {
                 conditions.clone_from(&compiled.conditions);
                 if !script.player && script.container.is_none() {
@@ -506,7 +533,7 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                         script.name.clone()
                     },
                     "KSP".to_owned(),
-                    script.source.clone(),
+                    source.into_owned(),
                 ));
                 symbols.push(compiled.symbols.clone().into_boxed_slice());
                 let start = Instant::now();
@@ -732,6 +759,27 @@ mod tests {
         );
         assert!(super::factory_folder_of(vec![missing]).is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ggd_ride_and_splash_show_lines_are_restored() {
+        let source = "on init\n\t{set_control_par(get_ui_id($KIT_SplashButton),$CONTROL_PAR_HIDE,$SHOW)}\n\t{set_control_par(get_ui_id($KIT_RideButton),$CONTROL_PAR_HIDE,$SHOW)}\nend on\n";
+        let fixed = super::script_source_fixup(source);
+        assert!(fixed.contains(
+            "\n\tset_control_par(get_ui_id($KIT_SplashButton),$CONTROL_PAR_HIDE,$SHOW)\n"
+        ));
+        assert!(
+            fixed.contains(
+                "\n\tset_control_par(get_ui_id($KIT_RideButton),$CONTROL_PAR_HIDE,$SHOW)\n"
+            )
+        );
+        assert!(!fixed.contains("{set_control_par"));
+        // Unrelated scripts borrow the source untouched.
+        let other = "on init\nend on\n";
+        assert!(matches!(
+            super::script_source_fixup(other),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 
     use std::path::Path;

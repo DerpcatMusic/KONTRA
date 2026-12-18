@@ -256,9 +256,13 @@ impl Engine {
     }
 
     pub fn set_widget(&mut self, slot: u8, n: u32, value: f64, cell: Option<u32>) {
-        self.run_widget(slot, n, |vm| vm.stage_widget(n, value, cell));
+        self.set_widget_mouse(slot, n, value, cell, 0);
     }
-
+    pub fn set_widget_mouse(&mut self, slot: u8, n: u32, value: f64, cell: Option<u32>, mouse: u8) {
+        let prev = std::mem::replace(&mut self.mouse_event_type, mouse);
+        self.run_widget(slot, n, |vm| vm.stage_widget(n, value, cell));
+        self.mouse_event_type = prev;
+    }
     pub fn set_widget_text(&mut self, slot: u8, n: u32, text: &str) -> bool {
         self.run_widget(slot, n, |vm| vm.stage_widget_text(n, text))
     }
@@ -342,6 +346,16 @@ impl Engine {
 
     /// The UI or the host moved control `id` of script `slot` to `value`.
     pub fn set_control(&mut self, slot: u8, id: i32, value: i64) {
+        self.set_control_mouse(slot, id, value, 0);
+    }
+    /// Like [`Self::set_control`], with the `ui_xy` mouse event type its
+    /// callback reads as `$NI_MOUSE_EVENT_TYPE` (1 down, 2 up, 3 drag).
+    pub fn set_control_mouse(&mut self, slot: u8, id: i32, value: i64, mouse: u8) {
+        let prev = std::mem::replace(&mut self.mouse_event_type, mouse);
+        self.set_control_at(slot, id, value);
+        self.mouse_event_type = prev;
+    }
+    fn set_control_at(&mut self, slot: u8, id: i32, value: i64) {
         let Some(script) = self.plan.scripts.get(usize::from(slot)) else {
             return;
         };

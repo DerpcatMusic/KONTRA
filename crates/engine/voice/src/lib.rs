@@ -350,9 +350,9 @@ impl Scratch {
 #[inline]
 fn step_margin(step: f64) -> usize {
     if step > 1.0 {
-        2 * (resample::sinc_half_for(step) + 1) + 5
+        2 * (resample::sinc_half_for(step) + 1) + 7
     } else {
-        4
+        6
     }
 }
 

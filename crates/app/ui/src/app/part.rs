@@ -118,6 +118,7 @@ pub(super) fn view(
     p: &mut Part,
     n: usize,
     room: (f64, f64),
+    single: bool,
     v: &mut View,
     out: &mut Vec<Action>,
 ) -> El {
@@ -138,11 +139,15 @@ pub(super) fn view(
             let swaps = tray_menus(&face.tree);
             let has_indicators = tray_has_indicators(&face.tree, &swaps);
             let tray_h = tray_height(swaps.len(), room.0, has_indicators);
-            let scale = fit(
-                FACE_SCALES.get(v.face_scale).copied().unwrap_or(0.),
-                (room.0, (room.1 - tray_h).max(0.)),
-                size,
-            );
+            let scale = if single {
+                fit_single((room.0, (room.1 - tray_h).max(0.)), size)
+            } else {
+                fit(
+                    FACE_SCALES.get(v.face_scale).copied().unwrap_or(0.),
+                    (room.0, (room.1 - tray_h).max(0.)),
+                    size,
+                )
+            };
             let look = p.look.unwrap_or(v.face_look);
             face.gesture.latest = v.pointer;
             let (mut edits, mut popup) = input::read_with_pictures(
@@ -153,6 +158,11 @@ pub(super) fn view(
                 scale,
                 Some(&face.pictures),
                 &mut face.gesture,
+                if single {
+                    kontra_ui_view::GeometryMode::Exact
+                } else {
+                    kontra_ui_view::GeometryMode::Snapped
+                },
             );
             // A drum's right-click opens the menu the tray shows, as the
             // tray's dropdown: its face menu is hidden, so it has no anchor of
@@ -193,7 +203,12 @@ pub(super) fn view(
                 &[]
             };
             let flashed = face.gesture.active_flash(now_s);
-            let (page, _) = view::page_as_flashed(
+            // Keep one affine source-to-view mapping for every script picture:
+            // snapping each widget independently shifts opaque overlay patches
+            // (One Kit Wonder's kick pedal, reflections and shadows) away from
+            // the kit background they update. This matters in the full rack too,
+            // where faces scale at fractional factors.
+            let (page, _) = view::page_as_flashed_exact(
                 ui,
                 n,
                 &face.tree,
@@ -249,6 +264,14 @@ pub(super) fn view(
                         cell: Some(k),
                         value,
                         keys,
+                    },
+                    input::Set::MouseCell(k, value, event) => Action::ControlMouse {
+                        part: n,
+                        widget,
+                        cell: k,
+                        value,
+                        keys,
+                        event,
                     },
                     input::Set::Text(text) => Action::ControlText {
                         part: n,
@@ -685,6 +708,17 @@ fn swap_tray(
     )
 }
 
+/// Single-kit mode fills the window continuously at any size (so edge-drag
+/// and maximize scale the instrument smoothly), keeping exact 1:1 near the
+/// native window to avoid an unnecessary fractional upsample.
+fn fit_single(room: (f64, f64), size: (f64, f64)) -> f64 {
+    if room.0 <= 0. || room.1 <= 0. || size.0 <= 0. || size.1 <= 0. {
+        return 1.;
+    }
+    let raw = (room.0 / size.0).min(room.1 / size.1).clamp(0.1, 3.0);
+    if (raw - 1.0).abs() < 0.02 { 1. } else { raw }
+}
+
 pub(crate) fn fit(chosen: f64, room: (f64, f64), size: (f64, f64)) -> f64 {
     if chosen > 0. {
         return chosen;
@@ -867,7 +901,7 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
 
 #[cfg(test)]
 mod tests {
-    use super::fit;
+    use super::{fit, fit_single};
 
     #[test]
     fn a_library_view_fits_the_rack_or_keeps_its_chosen_scale() {
@@ -879,6 +913,14 @@ mod tests {
         assert!((fit(0., (200., 500.), (730., 700.)) - 200. / 730.).abs() < 1e-9);
         assert_eq!(fit(0., (0., 0.), (730., 700.)), 1.);
         assert_eq!(fit(1.5, (900., 500.), (730., 700.)), 1.5);
+    }
+
+    #[test]
+    fn a_single_kit_view_scales_continuously_with_the_window() {
+        assert_eq!(fit_single((1016., 646.), (1000., 636.)), 1.);
+        assert!((fit_single((1300., 800.), (1000., 636.)) - 1.258).abs() < 1e-3);
+        assert!((fit_single((600., 400.), (1000., 636.)) - 0.6).abs() < 1e-9);
+        assert_eq!(fit_single((0., 0.), (1000., 636.)), 1.);
     }
 
     #[test]
@@ -944,6 +986,7 @@ mod tests {
             &mut p_no_meter,
             0,
             (600., 400.),
+            false,
             &mut view_state,
             &mut out,
         );
@@ -960,6 +1003,7 @@ mod tests {
             &mut p_with_meter,
             0,
             (600., 400.),
+            false,
             &mut view_state,
             &mut out,
         );

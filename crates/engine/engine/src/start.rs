@@ -94,7 +94,11 @@ impl Engine {
                     .buses
                     .get(plan::bus(&self.groups, zone))
                     .is_some_and(|b| b.enabled);
-            let starts_ok = if self.plan.group_start != GroupStart::System {
+            let every_step = self
+                .groups
+                .get(zone.group as usize)
+                .is_some_and(|g| g.cycling == Some(false));
+            let starts_ok = if every_step || self.plan.group_start != GroupStart::System {
                 true
             } else if let Some((criteria, true)) =
                 self.extras.group_start_criteria.get(zone.group as usize)

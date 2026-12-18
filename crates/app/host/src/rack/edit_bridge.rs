@@ -1325,6 +1325,7 @@ impl Rack {
                         value: (part + 1) as f64,
                         cell: None,
                         continuous: false,
+                        mouse: 0,
                     });
                 } else {
                     if let Some(rt) = self.lua_runtime.get_mut(part) {

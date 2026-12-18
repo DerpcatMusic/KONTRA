@@ -32,6 +32,9 @@ pub enum DragPhase {
 pub enum Set {
     Value(f64),
     Cell(u32, f64),
+    /// One `ui_xy` cell moved by a mouse event: 1 button down, 2 button up,
+    /// 3 drag (KSP `$NI_MOUSE_EVENT_TYPE`).
+    MouseCell(u32, f64, u8),
     Text(String),
     Browse(String, Vec<u32>),
     Drop {
@@ -351,6 +354,12 @@ const REPEAT_STEP: f64 = 0.15;
 const WHEEL_LINE_PX: f64 = 20.0;
 const WHEEL_SWEEP_PX: f64 = 200.0;
 const WHEEL_MAX_STEP: f64 = 0.10;
+/// One physical wheel notch (40 logical points in MORF) moves a slider by
+/// 0.25% of its range: about 0.1 dB on a library's 38 dB fader. Knobs keep
+/// the coarser 10% cap; sliders are often huge integer ranges whose 10% is
+/// unusable.
+const WHEEL_SLIDER_STEP: f64 = 0.0025;
+const WHEEL_NOTCH_PX: f64 = 40.0;
 const WHEEL_STEP_MIN_PX: f64 = 4.0;
 
 const MAPPERS: &[(&str, f64)] = &[
@@ -459,8 +468,13 @@ fn wheel_value(w: &model::Widget, range: model::Range, now: f64, wheel_y: f64, f
             moved
         };
     }
-    let max_by = WHEEL_MAX_STEP * scale;
-    let by = (-wheel_y / WHEEL_SWEEP_PX * scale).clamp(-max_by, max_by);
+    let by = if matches!(w.kind, Kind::Slider { .. }) {
+        let step = WHEEL_SLIDER_STEP * scale;
+        (-wheel_y / WHEEL_NOTCH_PX * step).clamp(-step, step)
+    } else {
+        let max_by = WHEEL_MAX_STEP * scale;
+        (-wheel_y / WHEEL_SWEEP_PX * scale).clamp(-max_by, max_by)
+    };
     let moved = snap(range, slide(w, range, now, by));
     if moved == now && wheel_y.abs() >= WHEEL_STEP_MIN_PX && range.step.is_some() {
         let min_step = range
@@ -621,10 +635,20 @@ pub fn read(
     scale: f64,
     g: &mut Gesture,
 ) -> (Vec<Edit>, Option<El>) {
-    read_with_pictures(ui, face, tree, page, scale, None, g)
+    read_with_pictures(
+        ui,
+        face,
+        tree,
+        page,
+        scale,
+        None,
+        g,
+        kontra_ui_view::GeometryMode::Snapped,
+    )
 }
 
 /// Like [`read`], using decoded `pictures` for alpha-threshold hit shapes (`HitShape::Alpha`).
+#[allow(clippy::too_many_arguments)]
 pub fn read_with_pictures(
     ui: &mut Ui,
     face: usize,
@@ -633,6 +657,7 @@ pub fn read_with_pictures(
     scale: f64,
     pictures: Option<&crate::Pictures>,
     g: &mut Gesture,
+    mode: kontra_ui_view::GeometryMode,
 ) -> (Vec<Edit>, Option<El>) {
     let mut edits = Vec::new();
     let order = tree.draw_order(page);
@@ -672,7 +697,7 @@ pub fn read_with_pictures(
         if (pr.pressed || secondary)
             && let Some(local) = ui.local_pos(&pid)
             && let Some((hit, (u, v))) =
-                kontra_ui_view::hit_test_alpha(tree, page, scale, pics, local)
+                kontra_ui_view::hit_test_alpha(tree, page, scale, pics, local, mode)
             && let Some(w) = tree.widgets.get(hit.0)
         {
             let keys = model::UiModifiers {
@@ -1312,7 +1337,7 @@ fn pad(
         if cursor.is_none() && w.reports_release {
             return w
                 .cell(2 * active)
-                .map(|v| edit(Set::Cell(2 * active, v)))
+                .map(|v| edit(Set::MouseCell(2 * active, v, 1)))
                 .into_iter()
                 .collect();
         }
@@ -1320,14 +1345,21 @@ fn pad(
     let Some((_, c, start)) = g.xy.filter(|(p, ..)| *p == n.0) else {
         return Vec::new();
     };
-    let stands = || w.cell(2 * c).map(|v| edit(Set::Cell(2 * c, v)));
-    let mut out: Vec<Edit> = stands()
+    let event = if r.pressed {
+        1
+    } else if r.released || !r.held {
+        2
+    } else {
+        3
+    };
+    let stands = |event| w.cell(2 * c).map(|v| edit(Set::MouseCell(2 * c, v, event)));
+    let mut out: Vec<Edit> = stands(1)
         .filter(|_| r.pressed && w.reports_release)
         .into_iter()
         .collect();
     if r.released || !r.held {
         g.xy = None;
-        out.extend(stands().filter(|_| r.released && w.reports_release));
+        out.extend(stands(2).filter(|_| r.released && w.reports_release));
         return out;
     }
     let [_, _, cw, ch] = rect(c).unwrap_or([0., 0., xy::CURSOR, xy::CURSOR]);
@@ -1352,7 +1384,7 @@ fn pad(
         [(2 * c, x), (2 * c + 1, y)]
             .into_iter()
             .filter(|&(cell, v)| w.cell(cell).is_some_and(|now| (now - v).abs() > 1e-9))
-            .map(|(cell, v)| edit(Set::Cell(cell, v))),
+            .map(|(cell, v)| edit(Set::MouseCell(cell, v, event))),
     );
     out
 }
@@ -1695,17 +1727,19 @@ pub fn apply(tree: &mut Interface, edits: &[Edit]) {
                     tops.clone_from(shown);
                 }
             }
-            (&Set::Cell(k, v), Some(model::Value::Integers(cells))) => {
+            (&Set::Cell(k, v), Some(model::Value::Integers(cells)))
+            | (&Set::MouseCell(k, v, _), Some(model::Value::Integers(cells))) => {
                 if let Some(c) = cells.get_mut(k as usize) {
                     *c = v.round() as i32;
                 }
             }
-            (&Set::Cell(k, v), Some(model::Value::Reals(cells))) => {
+            (&Set::Cell(k, v), Some(model::Value::Reals(cells)))
+            | (&Set::MouseCell(k, v, _), Some(model::Value::Reals(cells))) => {
                 if let Some(c) = cells.get_mut(k as usize) {
                     *c = v;
                 }
             }
-            (Set::Cell(..), _) => {}
+            (Set::Cell(..) | Set::MouseCell(..), _) => {}
             (&Set::Value(v), Some(model::Value::Real(_))) => w.value = Some(model::Value::Real(v)),
             (&Set::Value(v), None) if matches!(w.binding, model::Binding::Param(_)) => {
                 w.value = Some(model::Value::Real(v));
@@ -1848,6 +1882,38 @@ mod tests {
         // Zero and non-finite deltas are no-ops.
         assert_eq!(wheel_value(&knob, range, 50., 0., false), 50.);
         assert_eq!(wheel_value(&knob, range, 50., f64::NAN, false), 50.);
+        // A slider wheel notch moves 0.25% of its range, not 10%.
+        let slider_range = model::Range {
+            min: 0.,
+            max: 1000. * 100.,
+            default: 50_000.,
+            step: Some(1.),
+        };
+        let slider = model::Widget::new(
+            "$slider",
+            PageRef(0),
+            model::Rect::new(0, 0, 36, 198),
+            Kind::Slider {
+                range: slider_range,
+                orientation: model::Orientation::Vertical,
+            },
+        );
+        assert_eq!(
+            wheel_value(&slider, slider_range, 50_000., 40., false),
+            49_750.
+        );
+        assert_eq!(
+            wheel_value(&slider, slider_range, 50_000., 20., false),
+            49_875.
+        );
+        assert_eq!(
+            wheel_value(&slider, slider_range, 50_000., -200., false),
+            50_250.
+        );
+        assert_eq!(
+            wheel_value(&slider, slider_range, 50_000., 40., true),
+            49_975.
+        );
 
         // Coarse stepped knob (0..=4, step 1) never stalls on a wheel notch.
         let stepped = model::Range {

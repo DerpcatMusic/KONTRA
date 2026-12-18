@@ -832,7 +832,7 @@ impl Engine {
                 .and_then(|n| n.custom.get(usize::try_from(int(0)).ok()?).copied())
                 .unwrap_or(0),
             Action::NumZones => self.plan.zones.len() as i32,
-            Action::NumOutputChannels => 2 * self.graph.output_count() as i32,
+            Action::NumOutputChannels => i32::from(crate::Plan::STEMS),
             Action::EngineUptime => (self.now.0 * 1000 / u64::from(self.rate)) as i32,
             _ => return None,
         };
@@ -893,6 +893,37 @@ impl HostApi for EngineHost<'_, '_, '_> {
     }
 
     fn call(&mut self, call: HostCall<'_>) -> HostValue {
+        // Per-note group-mask updates are the hottest host calls in kit scripts
+        // (KSP `while` loops over `$NUM_GROUPS` clear the mask one group at a
+        // time). Dispatch them straight to the mask so each iteration skips the
+        // generic sub-handler chain and action match. Traced builds still take
+        // the generic path to keep their action log complete.
+        #[cfg(not(feature = "trace"))]
+        {
+            let int = |i: usize| call.ints.get(i).map_or(0, |&v| v as i32);
+            match call.action {
+                kontra_vm::Action::SetEventParArr if int(1) == kontra_vm::event::ALLOW_GROUP => {
+                    if let Some(n) = self.engine.called.get_mut(usize::from(call.action.id())) {
+                        *n += 1;
+                    }
+                    self.engine.set_group(int(0), int(3), int(2) != 0);
+                    return HostValue::Nothing;
+                }
+                kontra_vm::Action::AllowGroup | kontra_vm::Action::DisallowGroup => {
+                    if let Some(n) = self.engine.called.get_mut(usize::from(call.action.id())) {
+                        *n += 1;
+                    }
+                    let mask_slot = self.engine.active_mask_slot();
+                    self.engine.masks.set(
+                        mask_slot,
+                        int(0),
+                        call.action == kontra_vm::Action::AllowGroup,
+                    );
+                    return HostValue::Nothing;
+                }
+                _ => {}
+            }
+        }
         self.engine
             .call_with_bridge(call, self.bridge.as_deref_mut())
     }
@@ -1266,11 +1297,15 @@ impl Engine {
             Action::CallbackType => self.running.callback_type(),
             Action::UiIdVar => self.running.ui(),
             Action::ControlParIdx => self.ui.last_cell(self.running.slot),
-            // $NI_MOUSE_EVENT_TYPE_DROP 4, _DRAG 3 (Kontakt 8 oracle); 0 if no drag ran.
-            Action::MouseEventType => self
-                .ui
-                .dragged(self.running.slot)
-                .map_or(0, |(drop, _)| if drop { 4 } else { 3 }),
+            // During a `ui_xy` callback the pointer event type (1 down, 2 up,
+            // 3 drag); otherwise the file drag type (drop 4, drag 3, else 0).
+            Action::MouseEventType => if self.mouse_event_type != 0 {
+                self.mouse_event_type
+            } else {
+                self.ui
+                    .dragged(self.running.slot)
+                    .map_or(0, |(drop, _)| if drop { 4 } else { 3 })
+            },
             Action::MouseOverControl => self
                 .ui
                 .dragged(self.running.slot)
@@ -1336,7 +1371,7 @@ impl Engine {
                 HostValue::Wait(1000)
             },
             Action::WaitAsync | Action::DisableLogging => (),
-            Action::NumOutputChannels => 2 * self.graph.output_count() as i32,
+            Action::NumOutputChannels => i32::from(crate::Plan::STEMS),
             Action::StopWait => self.stop_wait(int(0), int(1) != 0),
             Action::GetPurgeState => self.groups.get(int(0) as usize).is_some_and(|g| !g.purged),
             Action::FindMod | Action::GetModIdx => {
@@ -1561,8 +1596,11 @@ impl Engine {
                             .map(|(_, _, n)| n.as_ref())
                     })
                     .map(|arr_name| {
+                        // The file is named without the variable's type sigil
+                        // (`%StoreKit` -> `StoreKit.nka`), its first line with it.
+                        let stem = arr_name.trim_start_matches(['%', '?', '!', '~', '@', '$']);
                         let mut t = Text::EMPTY;
-                        t.push_fmt(format_args!("{arr_name}.nka"));
+                        t.push_fmt(format_args!("{stem}.nka"));
                         t
                     })
                     .unwrap_or(Text::EMPTY);

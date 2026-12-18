@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   release-notes:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: python3 -m unittest discover -s tools/release -p 'test_*.py'
@@ -28,7 +28,7 @@ jobs:
   plan:
     name: v3 plan
     if: github.event_name == 'pull_request' && github.event.action != 'closed'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,7 +69,7 @@ jobs:
   merged:
     name: close task issue
     if: github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged && github.base_ref != 'main'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     permissions:
       contents: read
       issues: write

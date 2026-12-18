@@ -926,6 +926,34 @@ pub fn shaper(s: &ir::Shaper, rate: u32) -> Shaper {
     Shaper::new(curve(&s.curve), tone(s), rate)
 }
 
+/// A shaper zeroed at its output stage (a Supercharger GT at MIX 0) is silent: no delay.
+fn shaper_silent(s: &ir::Shaper) -> bool {
+    s.sections
+        .iter()
+        .any(|(stage, section)| stage == ir::Stage::Out && section.num == [0.0; 3])
+}
+
+/// Frames of delay a slot's oversampled stages add; aligns parallel buses so a
+/// saturated one (Pop Punk's Supercharger GT) does not comb-filter the dry ones.
+#[must_use]
+pub fn latency(kind: &ir::EffectKind, rate: u32) -> u32 {
+    use ir::EffectKind as K;
+    let halfband2 = kontra_dsp::core::simd::drive::Halfband2x::latency(rate);
+    let halfband = kontra_dsp::core::Halfband::latency(rate);
+    match kind {
+        K::Shaper(s) if shaper_silent(s) => 0,
+        K::Strip(s) if shaper_silent(&s.shaper) => 0,
+        K::ColorSat(c) if c.mix <= 0.0 => 0,
+        K::Shaper(_) | K::Strip(_) | K::ColorSat(_) => halfband2,
+        K::AmpStack(_) | K::Superfast100(_) | K::Chainsaw(_) => halfband,
+        K::EpPreamps(_) | K::Fuzz(_) | K::BigFuzz(_) => halfband,
+        // The converter's 8-frame dry ring: 4 host frames inside the 2x halfband up to 48 kHz.
+        K::Crush(c) if c.converter.is_some() && rate <= 48_000 => halfband + 4,
+        K::Crush(c) if c.converter.is_some() => 8,
+        _ => 0,
+    }
+}
+
 pub fn tone(s: &ir::Shaper) -> drive::Tone {
     map_fields!(s => drive::Tone { pre_lowpass_hz, lowpass_hz, highpass_hz, sections })
 }

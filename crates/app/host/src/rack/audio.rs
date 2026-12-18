@@ -1323,7 +1323,12 @@ impl RackAudio {
                     add_stage(&mut stage_ns, PerfStage::ModControl, ns_since_opt(t_mod));
                 }
                 let t_eng = profiling.then(std::time::Instant::now);
-                let stems = p.engine.output_count().min(OUTPUTS);
+                let stems = if p.engine.has_scripts() {
+                    p.engine.selectable_outputs()
+                } else {
+                    p.engine.output_count()
+                }
+                .min(OUTPUTS);
                 p.engine.set_stage_timing(profiling);
                 let multi_stem = stems > 1;
                 if multi_stem {
@@ -2350,7 +2355,7 @@ impl RackAudio {
                         frame.applied_seq = p.last_ui_seq;
                         frame.ui_epoch = p.ui_epoch;
                         frame.fill(&p.engine);
-                        overflowed = !frame.is_whole() || look_frame_overflowed(&frame, &p.engine);
+                        overflowed = !frame.is_whole();
                     }
                     _ => frame.unfilled(),
                 }
@@ -2391,11 +2396,12 @@ impl RackAudio {
                 cell,
                 value,
                 keys,
+                mouse,
                 ..
             } => self.run_ui_cmd(part, generation, Some(ui_seq), true, |p| {
                 let held = [keys.shift, keys.alt, keys.ctrl || keys.cmd];
                 p.engine.set_click(slot, id, held, cell);
-                p.engine.set_control(slot, id, value);
+                p.engine.set_control_mouse(slot, id, value, mouse);
             }),
             Command::ControlText {
                 part,
@@ -2459,9 +2465,10 @@ impl RackAudio {
                 n,
                 value,
                 cell,
+                mouse,
                 ..
             } => self.run_ui_cmd(part, generation, Some(ui_seq), true, |p| {
-                p.engine.set_widget(slot, n, value, cell);
+                p.engine.set_widget_mouse(slot, n, value, cell, mouse);
             }),
             Command::SetParam {
                 part,
@@ -2812,33 +2819,6 @@ fn ui_state_fingerprint(engine: &Engine) -> u64 {
     h
 }
 
-/// Allocation-free check whether [`LookFrame::fill`] overflowed any KSP control
-/// or key buffer capacity so [`RackAudio`] keeps `ui_epochs` ahead until the
-/// grown frame lands.
-fn look_frame_overflowed(frame: &crate::view::LookFrame, engine: &Engine) -> bool {
-    use crate::ui::Looks as _;
-    if frame.keys().len() != engine.keys().len() {
-        return true;
-    }
-    let plan = engine.plan();
-    for (s, script) in plan.scripts.iter().enumerate() {
-        let Ok(slot) = u8::try_from(s) else { break };
-        let controls = &script.controls;
-        for n in 0..controls.cells.len() {
-            let id = controls.first.wrapping_add(n as i32);
-            if let (Some(got), Some(want)) =
-                (frame.control_look(slot, id), engine.control_look(slot, id))
-                && (got.pars.len() != want.pars.len()
-                    || got.texts.len() != want.texts.len()
-                    || got.menu.len() != want.menu.len())
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 const fn wildcard(clap: bool) -> HostPattern {
     HostPattern {
         port: -1,
@@ -2872,7 +2852,11 @@ fn pan_gains(gain: f32, pan: f32) -> (f32, f32) {
 
 fn listens(channel: u8, e: &Event) -> bool {
     match (channel, e.channel()) {
-        (0, _) | (_, None) => true,
+        // An Omni part listens to every channel on port A. REAPER's CLAP
+        // host copies a track's MIDI to every advertised note port (A-D);
+        // treating Omni as all ports played one note four times there.
+        (0, _) => e.port().unwrap_or(0) == 0,
+        (_, None) => true,
         (_, Some(c)) if e.port().is_none() => (channel - 1) % 16 == c,
         _ => e.port_channel().is_some_and(|c| c + 1 == channel),
     }
@@ -2883,7 +2867,8 @@ fn listens_mapped(channel: u8, e: &Event, midi_ports: Option<&[u8; 64]>) -> bool
         return listens(channel, e);
     };
     match (channel, e.channel()) {
-        (0, _) | (_, None) => true,
+        (0, _) => e.port().unwrap_or(0) == 0,
+        (_, None) => true,
         (_, Some(c)) if e.port().is_none() => {
             let mapped = map.get(usize::from(c)).copied().unwrap_or(c);
             (channel - 1) % 16 == mapped % 16

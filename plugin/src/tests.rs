@@ -195,6 +195,9 @@ fn recall(path: PathBuf) -> Result<String, String> {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     }]);
     let t = std::time::Instant::now();
     let (live, mut live_dsp) = activate(&saved.write());
@@ -220,11 +223,13 @@ fn recall(path: PathBuf) -> Result<String, String> {
     let second = again.saved.read().unwrap().clone();
     let mut wrong = Vec::new();
     let mut read = Saved::read(&first);
-    // What the scripts did is theirs, not the mix: values, and the effect
-    // types and responses they loaded after init (the re-save checks those).
+    // What the scripts did is theirs, not the mix: values, the effect types
+    // and responses they loaded after init, and the group purges, levels and
+    // round robins they set (the re-save checks those).
     let scripts = read.parts.first_mut().map(|p| {
         p.slot_types.clear();
         p.slot_responses.clear();
+        (p.groups_purged, p.group_levels, p.group_cycles) = (None, None, None);
         std::mem::take(&mut p.scripts)
     });
     let values: Vec<String> = scripts.unwrap_or_default().into_iter().flatten().collect();
@@ -239,7 +244,34 @@ fn recall(path: PathBuf) -> Result<String, String> {
             .filter(|(x, y)| x != y)
             .take(5)
             .collect();
-        wrong.push(format!("re-save after reload differs: {diff:?}"));
+        // Past the script values, name the part fields that moved.
+        let part = |t: &str| {
+            serde_json::from_str::<serde_json::Value>(t).ok()?["parts"][0]
+                .as_object()
+                .cloned()
+        };
+        let (pa, pb) = (
+            part(&first).unwrap_or_default(),
+            part(&second).unwrap_or_default(),
+        );
+        let fields: Vec<_> = (pa.keys().chain(pb.keys()))
+            .filter(|k| *k != "scripts" && pa.get(*k) != pb.get(*k))
+            .collect();
+        let at = (first.bytes().zip(second.bytes()))
+            .take_while(|(x, y)| x == y)
+            .count();
+        let near = |t: &str| {
+            t.get(at.saturating_sub(80)..(at + 80).min(t.len()))
+                .unwrap_or("")
+                .to_owned()
+        };
+        wrong.push(format!(
+            "re-save after reload differs: {diff:?} fields {fields:?} at {at}/{}/{}: {:?} vs {:?}",
+            first.len(),
+            second.len(),
+            near(&first),
+            near(&second)
+        ));
     }
     if after_reset < before * 0.5 {
         wrong.push(format!(
@@ -349,6 +381,9 @@ fn auto_align_reports_the_latest_part_and_holds_the_other() {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     };
     let saved = Saved::new(vec![part(0, a), part(1, b)]);
     let (params, mut dsp) = activate(&saved.write());
@@ -440,6 +475,9 @@ fn a_library_control_moved_in_the_editor_reaches_its_script_and_shows() {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     settle(&params, &mut dsp);
@@ -1041,6 +1079,9 @@ fn shreddage_eq() -> Option<(KontraParams, Dsp, f32)> {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     settle(&params, &mut dsp);
@@ -1275,6 +1316,9 @@ fn the_same_state_restored_again_loads_nothing_twice() {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     settle(&params, &mut dsp);
@@ -1392,6 +1436,9 @@ fn uvi_knob_moves_the_sound_and_survives_reload(program: &str, knob: &str, to: f
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     };
     let (params, mut dsp) = activate(&Saved::new(vec![part(path)]).write());
     settle(&params, &mut dsp);
@@ -1550,6 +1597,9 @@ fn a_script_timer_runs_with_the_transport_stopped_and_no_block_stalls() {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     let panel = |params: &KontraParams| {
@@ -1664,6 +1714,9 @@ fn one_part(path: &Path) -> String {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     }])
     .write()
 }
@@ -1759,6 +1812,9 @@ fn a_snapshot_recalls_its_effects_without_holding_the_rack() {
             sound_edits: Vec::new(),
             editor_ops: Vec::new(),
             direct_controls: Vec::new(),
+            groups_purged: None,
+            group_levels: None,
+            group_cycles: None,
         }]);
         let (params, mut dsp) = activate(&saved.write());
         settle(&params, &mut dsp);
@@ -1909,6 +1965,9 @@ fn conflux_edit_tab_switches_the_page() {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     settle(&params, &mut dsp);
@@ -2018,6 +2077,9 @@ fn a_panic_in_the_render_is_one_silent_block_and_the_next_plays() {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     let peak = |audio: &[f32]| audio.iter().fold(0.0f32, |m, x| m.max(x.abs()));
@@ -2086,6 +2148,9 @@ fn a_host_macro_learns_a_touched_control_and_drives_it() {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     }]);
     let (params, mut dsp) = activate(&saved.write());
     settle(&params, &mut dsp);
@@ -2418,6 +2483,9 @@ fn a_project_with_a_kontakt_and_a_uvi_part_reopens_as_it_was_saved() {
         sound_edits: Vec::new(),
         editor_ops: Vec::new(),
         direct_controls: Vec::new(),
+        groups_purged: None,
+        group_levels: None,
+        group_cycles: None,
     };
     let saved = Saved::new(vec![part(0, kontakt, None), part(1, uvi, None)]);
     let (params, mut dsp) = activate(&saved.write());
@@ -4053,4 +4121,25 @@ fn export_report_creates_missing_parent_directories() {
     let body = std::fs::read_to_string(&report_path).unwrap();
     assert!(body.contains("KONTRA Diagnostics Report"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn standalone_tempo_override_drives_groove_time_without_changing_daw_tempo() {
+    let shared = crate::Shared::default();
+    // A DAW host's tempo wins while the runner is a host plug-in.
+    shared.standalone.store(false, Ordering::Relaxed);
+    shared.set_manual_bpm(150.0);
+    assert_eq!(shared.effective_tempo(128.0), 128.0);
+    assert_eq!(shared.host_bpm(), 128.0);
+    // In the standalone runner the UI BPM is what scripts' ticks_to_ms/wait see.
+    shared.standalone.store(true, Ordering::Relaxed);
+    assert_eq!(shared.effective_tempo(128.0), 150.0);
+    assert_eq!(shared.host_bpm(), 128.0);
+    shared.set_manual_bpm(96.0);
+    assert_eq!(shared.effective_tempo(128.0), 96.0);
+    // Without a manual override the standalone follows its transport (--bpm).
+    let fresh = crate::Shared::default();
+    fresh.standalone.store(true, Ordering::Relaxed);
+    assert_eq!(fresh.effective_tempo(140.0), 140.0);
+    assert_eq!(fresh.manual_bpm(), 140.0);
 }

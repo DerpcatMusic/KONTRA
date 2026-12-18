@@ -6,7 +6,7 @@ use crate::{
     Error,
 };
 
-use super::zone_list::ZoneList;
+use super::{bpar_script::BParScript, zone_list::ZoneList};
 
 const CHUNK_ID: u16 = 0x28;
 
@@ -374,6 +374,20 @@ impl ProgramSoundMetadata {
 impl Program {
     pub fn read<R: ReadBytesExt>(mut reader: R) -> Result<Self, Error> {
         Ok(Self(StructuredObject::read(&mut reader)?))
+    }
+
+    /// The script in each of the program's slots: its child chunks, or the
+    /// slots in its private data ([`BParScript::inline_slots`]).
+    pub fn scripts(&self) -> Vec<Result<BParScript, Error>> {
+        let chunks = self.0.children.iter().filter(|c| c.id == 0x06);
+        let scripts: Vec<_> = chunks.map(BParScript::try_from).collect();
+        if !scripts.is_empty() {
+            return scripts;
+        }
+        BParScript::inline_slots(&self.0.private_data)
+            .into_iter()
+            .map(Ok)
+            .collect()
     }
 
     pub fn version(&self) -> u16 {

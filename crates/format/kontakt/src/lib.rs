@@ -23,6 +23,7 @@ mod external;
 mod ignored;
 mod impulse;
 mod laws;
+mod legacy_xml;
 mod links;
 mod modulation;
 mod multi;
@@ -206,8 +207,8 @@ pub fn load_known(path: &Path, known: &[std::path::PathBuf]) -> Result<ir::Instr
         container::OpenedPreset::Chunks(chunks, monolith, encrypted) => {
             instrument_of(path, &chunks, monolith, encrypted)
         }
-        container::OpenedPreset::Xml(preset, monolith) => {
-            translate_xml_preset(path, preset, monolith)
+        container::OpenedPreset::Xml(preset, why, monolith) => {
+            translate_xml_preset(path, preset, why, monolith)
         }
     })
 }
@@ -217,6 +218,7 @@ pub fn load_known(path: &Path, known: &[std::path::PathBuf]) -> Result<ir::Instr
 fn translate_xml_preset(
     path: &Path,
     preset: ni_file::kontakt::schemas::XmlPreset,
+    why: Option<String>,
     monolith: Option<ni_file::file_container::NIFileContainer>,
 ) -> Result<ir::Instrument, Error> {
     let Some(program) = preset.programs.into_iter().next() else {
@@ -239,6 +241,13 @@ fn translate_xml_preset(
     let mut resolver =
         samples::Resolver::new(path, monolith).map_err(|e| Error::new(path, "XML samples", e))?;
     let mut diagnostics = Vec::new();
+    if let Some(why) = why {
+        diagnostics.push(ir::Diagnostic {
+            impact: ir::Impact::Audible,
+            feature: "xml_zone_map_only".into(),
+            detail: format!("Only the zone map and group levels are read: {why}"),
+        });
+    }
     let mut groups: Vec<ir::Group> = program
         .groups
         .into_iter()
@@ -534,6 +543,23 @@ fn emit_scan_file(path: &Path, out: &mut dyn ScanSink) {
 #[cfg(test)]
 mod xml_tests {
     use super::*;
+
+    #[test]
+    fn an_instrument_read_only_for_its_zones_says_what_stopped_it() {
+        let xml = br#"<?xml version="1.0"?>
+<K2_Program name="Old"><Groups><Group name="A"/></Groups></K2_Program>"#;
+        let load = |why: Option<&str>| {
+            let preset = ni_file::kontakt::schemas::XMLDocument::from_bytes(xml)
+                .parse_preset()
+                .unwrap();
+            let why = why.map(str::to_owned);
+            translate_xml_preset(Path::new("Old.nki"), preset, why, None).unwrap()
+        };
+        assert!(load(None).diagnostics.is_empty());
+        let told = load(Some("<Strange> is not read")).diagnostics;
+        assert_eq!(told.len(), 1);
+        assert!(told[0].detail.contains("<Strange> is not read"));
+    }
 
     #[test]
     fn legacy_xml_nki_parses_k2_program_groups_and_zones() {
