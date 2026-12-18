@@ -1467,8 +1467,17 @@ pub fn apply(rack: &mut Rack, edit: Edit) {
             rack.clear_cc_bindings(Some(slot));
             return;
         }
-        Action::MidiExportDrag { area_idx, .. } => {
-            let _ = rack.request_midi_export(slot, area_idx);
+        Action::MidiExportDrag {
+            widget, area_idx, ..
+        } => {
+            let caption = rack
+                .parts()
+                .get(slot)
+                .and_then(Option::as_ref)
+                .and_then(|p| p.view.as_ref())
+                .and_then(|v| v.tree().widgets.get(widget))
+                .map(|w| w.text.clone());
+            let _ = rack.request_midi_export_named(slot, area_idx, caption.as_deref());
             return;
         }
         Action::BusVolume { bus, db, .. } => {

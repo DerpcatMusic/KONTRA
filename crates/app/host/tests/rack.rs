@@ -3164,6 +3164,7 @@ on init
     set_control_par(get_ui_id($drag), $CONTROL_PAR_MIDI_EXPORT_AREA_IDX, 0)
     mf_insert_event(0, 0, $MIDI_COMMAND_NOTE_ON, 60, 100)
     mf_insert_event(0, 480, $MIDI_COMMAND_NOTE_OFF, 60, 0)
+    mf_set_export_area("My Groove", 0, 480, -1, -1)
 end on
 "#;
     let inst = ir::Instrument {
@@ -3199,6 +3200,11 @@ end on
     let exported = rack
         .take_exported_midi()
         .expect("MIDI drag-out export must produce a temp .mid file");
+    assert_eq!(
+        exported.file_name().and_then(|n| n.to_str()),
+        Some("My Groove.mid"),
+        "drag-out file keeps the export-area name"
+    );
     let bytes = std::fs::read(&exported).expect("read exported .mid");
     assert_eq!(bytes.get(..4), Some(&b"MThd"[..]));
     let _ = std::fs::remove_file(&exported);

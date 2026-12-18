@@ -1791,6 +1791,18 @@ impl Rack {
     /// [`Rack::tick`] writes the temp `.mid` file, retrieve its path with
     /// [`Self::take_exported_midi`].
     pub fn request_midi_export(&mut self, part: usize, area_idx: i32) -> bool {
+        self.request_midi_export_named(part, area_idx, None)
+    }
+
+    /// Like [`Self::request_midi_export`], with a fallback file name (for
+    /// example the dragged label's caption) when the MIDI object itself has
+    /// no export-area or loaded-file name.
+    pub fn request_midi_export_named(
+        &mut self,
+        part: usize,
+        area_idx: i32,
+        name: Option<&str>,
+    ) -> bool {
         let Some(p) = self.part(part) else {
             return false;
         };
@@ -1803,7 +1815,7 @@ impl Rack {
             len: 4096,
             kind: kontra_engine::files::ArrayKind::Int,
             path: kontra_engine::Text::from_str_cut(files::MIDI_DND_EXPORT_TAG).0,
-            name: kontra_engine::Text::EMPTY,
+            name: kontra_engine::Text::from_str_cut(name.unwrap_or("").trim()).0,
             save: true,
             midi: Some([0, -1, area]),
             detect: None,

@@ -20,6 +20,33 @@ use super::{Command, Rack};
 /// `.mid` file for `ui_label` outbound drag-and-drop without firing KSP `on async_complete`.
 pub(super) const MIDI_DND_EXPORT_TAG: &str = "__kontra_dnd_export__.mid";
 
+/// Safe basename for a drag-out MIDI file: keep the user-visible name, drop
+/// any path component and unsafe characters, and ensure a `.mid` extension.
+fn export_file_name(raw: &str) -> String {
+    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let mut name: String = leaf
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    while name.ends_with('.') || name.ends_with(' ') {
+        name.pop();
+    }
+    if name.is_empty() || name == "." || name == ".." {
+        name = "midi".into();
+    }
+    if !name.to_ascii_lowercase().ends_with(".mid") && !name.to_ascii_lowercase().ends_with(".midi")
+    {
+        name.push_str(".mid");
+    }
+    name
+}
+
 /// Reads the array files a script names: what it saved under `saves`,
 /// else the library's, relative to its resource container folder `rc`
 /// without case ([`read`]).
@@ -133,16 +160,21 @@ impl Rack {
                     if let Some(smf) = reply.midi.as_ref()
                         && let Some(bytes) = kontra_engine::midi_file::write(smf)
                     {
-                        let area = reply
-                            .request
-                            .midi
-                            .map_or(0, |[_, _, area]| area)
-                            .clamp(0, 512);
                         let dir = std::env::temp_dir().join("kontra-midi-export");
-                        let file = dir.join(format!(
-                            "kontra-pid{}-part{part}-area{area}.mid",
-                            std::process::id()
-                        ));
+                        let raw = reply.request.name.as_str();
+                        let file = if raw.trim().is_empty() {
+                            let area = reply
+                                .request
+                                .midi
+                                .map_or(0, |[_, _, area]| area)
+                                .clamp(0, 512);
+                            dir.join(format!(
+                                "kontra-pid{}-part{part}-area{area}.mid",
+                                std::process::id()
+                            ))
+                        } else {
+                            dir.join(export_file_name(raw))
+                        };
                         if std::fs::create_dir_all(&dir).is_ok()
                             && std::fs::write(&file, bytes).is_ok()
                         {
