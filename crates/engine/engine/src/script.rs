@@ -934,13 +934,11 @@ impl Engine {
     /// callback's per-coroutine mask row (falling back to `cb_mask_slot`).
     #[inline]
     pub(crate) fn active_mask_slot(&self) -> usize {
-        self.running.event().map_or_else(
-            || {
-                if self.running.mask_slot != usize::MAX {
-                    self.running.mask_slot
-                } else {
-                    self.cb_mask_slot
-                }
+        self.running.event().map_or(
+            if self.running.mask_slot != usize::MAX {
+                self.running.mask_slot
+            } else {
+                self.cb_mask_slot
             },
             NoteRef::slot,
         )
