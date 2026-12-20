@@ -441,12 +441,24 @@ pub(super) fn widget(
         },
         Into::into,
     );
+    let font_text = p.text("$CONTROL_PAR_FONT_TYPE").filter(|s| !s.is_empty());
+    // `set_control_par_str(..., $CONTROL_PAR_FONT_TYPE, 24)` carries the stock
+    // font id as text; only non-numeric names are bitmap-font pictures.
+    let font = p
+        .int("$CONTROL_PAR_FONT_TYPE")
+        .filter(|&f| f >= 0)
+        .or_else(|| {
+            font_text
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .filter(|&f| f >= 0)
+        });
+    let font_name = font_text.filter(|s| s.trim().parse::<i32>().is_err());
     // Kontakt's label tabs advance without drawing a missing-glyph box: one
     // space in the 9 px pixel font's family, about two in the others (the
     // reference 8.13, tools/ksp-ui tables page: 3 px in font 0, 5 px in 13).
     if kind == ControlKind::Label && w.text.contains('\t') {
         let pixel = matches!(
-            p.int("$CONTROL_PAR_FONT_TYPE"),
+            font,
             None | Some(0 | 2 | 3 | 4 | 6 | 8 | 9 | 10 | 11 | 15 | 26)
         );
         w.text = w.text.replace('\t', if pixel { " " } else { "  " });
@@ -472,18 +484,6 @@ pub(super) fn widget(
             .int("$CONTROL_PAR_AUTOMATION_ID")
             .and_then(|n| u32::try_from(n).ok()),
     };
-    let font_text = p.text("$CONTROL_PAR_FONT_TYPE").filter(|s| !s.is_empty());
-    // `set_control_par_str(..., $CONTROL_PAR_FONT_TYPE, 24)` carries the stock
-    // font id as text; only non-numeric names are bitmap-font pictures.
-    let font = p
-        .int("$CONTROL_PAR_FONT_TYPE")
-        .filter(|&f| f >= 0)
-        .or_else(|| {
-            font_text
-                .and_then(|s| s.trim().parse::<i32>().ok())
-                .filter(|&f| f >= 0)
-        });
-    let font_name = font_text.filter(|s| s.trim().parse::<i32>().is_err());
     // Kontakt sets a label's, a menu's, a button's and a switch's words from
     // the left unless TEXT_ALIGNMENT says otherwise (the reference 8.13,
     // tools/ksp-ui widgets and fields pages), and centres the rest.

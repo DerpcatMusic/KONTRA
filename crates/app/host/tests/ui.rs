@@ -644,10 +644,14 @@ fn ksp_label_tabs_advance_as_the_font_spaces_them() {
             declare ui_label $big (1, 1)
             set_control_par(get_ui_id($big), $CONTROL_PAR_FONT_TYPE, 13)
             set_text($big, \"\t\t\t   Marcato Short\")
+            declare ui_label $str (1, 1)
+            set_control_par_str(get_ui_id($str), $CONTROL_PAR_FONT_TYPE, \"13\")
+            set_text($str, \"\t\t\t   Marcato Short\")
         end on",
     );
     assert_eq!(widget(&ui, "$lbl").text, "      Marcato Short");
     assert_eq!(widget(&ui, "$big").text, "         Marcato Short");
+    assert_eq!(widget(&ui, "$str").text, "         Marcato Short");
 }
 
 /// A `Binding::Param` knob on a script-free interface updates engine audio

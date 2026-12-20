@@ -1131,11 +1131,8 @@ impl Interface {
                 .map(|(n, _)| WidgetRef(n))
                 .collect();
             let page_size = self.pages.get(page.0).map(|p| p.size);
-            let rank = |w: &Widget| -> i16 {
-                // A full-page label/image is page wallpaper: keep it behind a
-                // file selector without raising file selectors above ordinary
-                // labels and controls.
-                let covers_page = page_size.is_some_and(|size| {
+            let covers_page = |w: &Widget| {
+                page_size.is_some_and(|size| {
                     matches!(w.kind, Kind::Label | Kind::Image)
                         && w.rect.x <= 0.0
                         && w.rect.y <= 0.0
@@ -1143,8 +1140,13 @@ impl Interface {
                         && w.rect.height >= size.height
                         && size.width > 0.0
                         && size.height > 0.0
-                });
-                if covers_page {
+                })
+            };
+            let rank = |w: &Widget| -> i16 {
+                // A full-page label/image is page wallpaper: keep it behind a
+                // file selector without raising file selectors above ordinary
+                // labels and controls.
+                if covers_page(w) {
                     1
                 } else {
                     i16::from(global_paint_rank(&w.kind)) * 2
@@ -1155,21 +1157,27 @@ impl Interface {
             // (navigation and other root-level overlays) sort with the last
             // top-level panel, keeping them in front of page panels while
             // still following widget-type priority against that panel's own
-            // contents. Nested panels add no stacking level of their own:
-            // they belong to their outermost panel's group. A widget's global
-            // Z_LAYER still crosses these group boundaries.
+            // contents. Root wallpaper is its own background group, behind
+            // every panel even when group order precedes rank. Nested panels
+            // add no stacking level of their own: they belong to their
+            // outermost panel's group. A widget's global Z_LAYER still
+            // crosses these group boundaries.
             let root_group = self
                 .widgets
                 .iter()
-                .rposition(|w| w.parent.is_none() && matches!(w.kind, Kind::Panel))
+                .rposition(|w| {
+                    w.page == page && w.parent.is_none() && matches!(w.kind, Kind::Panel)
+                })
                 .unwrap_or(0);
-            let group = |n: usize, w: &Widget| -> usize {
+            let group = |n: usize, w: &Widget| -> isize {
                 if w.parent.is_none() {
-                    return if matches!(w.kind, Kind::Panel) {
-                        n
-                    } else {
-                        root_group
-                    };
+                    if matches!(w.kind, Kind::Panel) {
+                        return n as isize;
+                    }
+                    if covers_page(w) {
+                        return -1;
+                    }
+                    return root_group as isize;
                 }
                 let mut at = w.parent;
                 let mut outer = None;
@@ -1178,14 +1186,14 @@ impl Interface {
                     outer = Some(parent.0);
                     at = self.widgets.get(parent.0).and_then(|p| p.parent);
                 }
-                outer.unwrap_or(root_group)
+                outer.map_or(root_group as isize, |n| n as isize)
             };
             // Unparented script controls default to the front layer; panels
             // from a performance view may carry a higher explicit layer.
             let root_z = self
                 .widgets
                 .iter()
-                .filter(|w| w.parent.is_none() && matches!(w.kind, Kind::Panel))
+                .filter(|w| w.page == page && w.parent.is_none() && matches!(w.kind, Kind::Panel))
                 .map(|w| w.z)
                 .max()
                 .unwrap_or(0);
@@ -1947,6 +1955,63 @@ mod tests {
         assert_eq!(ui.needed_assets(Presentation::Kontra), [true, true, false]);
         ui.widgets[1].context_menu = Some(WidgetRef(99));
         assert_eq!(ui.validate(), Err(Error::MissingWidget(WidgetRef(99))));
+    }
+    #[test]
+    fn off_page_panels_do_not_reorder_root_controls() {
+        let mut ui = sample();
+        ui.z_order = ZOrder::Global;
+        let page = PageRef(0);
+        let a = Widget::new("$a", page, Rect::new(0, 0, 20, 20), Kind::Switch);
+        let mut b = Widget::new("$b", page, Rect::new(0, 0, 20, 20), Kind::Switch);
+        b.z = 1;
+        let mut off = Widget::new("$off", PageRef(1), Rect::new(0, 0, 20, 20), Kind::Panel);
+        off.z = 2;
+        ui.widgets = vec![a, b, off];
+        let order = ui.draw_order(page);
+        let a = order.iter().position(|w| w.0 == 0).unwrap();
+        let b = order.iter().position(|w| w.0 == 1).unwrap();
+        assert!(
+            a < b,
+            "page 1 panel must not raise page 0 a above b: {order:?}"
+        );
+    }
+
+    #[test]
+    fn root_wallpaper_stays_behind_selectors_across_multiple_panels() {
+        let mut ui = sample();
+        ui.z_order = ZOrder::Global;
+        let page_size = ui.pages[0].size;
+        ui.widgets[2].rect = Rect::new(
+            0,
+            0,
+            page_size.width.ceil() as u32,
+            page_size.height.ceil() as u32,
+        );
+        let second = Widget::new(
+            "$second",
+            PageRef(0),
+            Rect::new(10, 10, 50, 50),
+            Kind::Panel,
+        );
+        ui.widgets.push(second);
+        ui.widgets.push(Widget::new(
+            "browser",
+            PageRef(0),
+            Rect::new(0, 0, 20, 20),
+            Kind::FileSelector {
+                base_path: None,
+                files: Files::Midi,
+                column_width: None,
+                tops: Vec::new(),
+            },
+        ));
+        let order = ui.draw_order(PageRef(0));
+        let wallpaper = order.iter().position(|w| w.0 == 2).unwrap();
+        let browser = order.iter().position(|w| w.0 == 4).unwrap();
+        assert!(
+            wallpaper < browser,
+            "root wallpaper must stay behind the selector with multiple panels: {order:?}"
+        );
     }
 }
 

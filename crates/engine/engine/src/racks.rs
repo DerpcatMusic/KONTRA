@@ -250,8 +250,8 @@ impl Engine {
         };
         if parallel_mask != 0
             && !pool::is_in_rt_worker()
-            && pool::with_active_pool(|rt_pool| {
-                if rt_pool.workers() == 0 || pool::is_in_rt_worker() {
+            && pool::with_prepared_pool(|rt_pool| {
+                if rt_pool.workers() == 0 {
                     return false;
                 }
                 rt_pool.parallel_for_mask_mut(
@@ -267,15 +267,15 @@ impl Engine {
                     },
                 );
                 true
-            })
+            }) == Some(true)
         {
             // A deferred Sends slot taps the post-rack, pre-fader mix. The
             // parallel pass left that signal in `bus.mix`; fold its send
             // taps serially in bus order before the graph fader/balance runs.
-            for bi in 0..self.buses.len() {
-                if (parallel_mask & (1u64 << bi)) == 0 {
-                    continue;
-                }
+            let mut bits = parallel_mask;
+            while bits != 0 {
+                let bi = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
                 let Some(bus) = self.buses.get_mut(bi) else {
                     continue;
                 };
@@ -293,10 +293,11 @@ impl Engine {
         if let Some(active) = stems.get_mut(..count) {
             graph.process(len, self.tempo, Some(buses), active);
         }
-        for bi in 0..self.buses.len() {
-            if (parallel_mask & (1u64 << bi)) != 0
-                && let Some(bus) = self.buses.get_mut(bi)
-            {
+        let mut bits = parallel_mask;
+        while bits != 0 {
+            let bi = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if let Some(bus) = self.buses.get_mut(bi) {
                 bus.processed = false;
             }
         }
@@ -406,8 +407,8 @@ impl Engine {
                         && send_mask.count_ones() >= 2
                         && !pool::is_in_rt_worker()
                     {
-                        sends_parallel = pool::with_active_pool(|rt_pool| {
-                            if rt_pool.workers() == 0 || pool::is_in_rt_worker() {
+                        sends_parallel = pool::with_prepared_pool(|rt_pool| {
+                            if rt_pool.workers() == 0 {
                                 return false;
                             }
                             let tempo = self.tempo;
@@ -428,7 +429,8 @@ impl Engine {
                                 },
                             );
                             true
-                        });
+                        })
+                        .unwrap_or(false);
                         if sends_parallel {
                             for (send, tap) in self.sends.iter().zip(&self.taps) {
                                 if send.active()

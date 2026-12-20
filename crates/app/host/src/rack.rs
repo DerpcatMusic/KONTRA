@@ -1264,6 +1264,9 @@ impl Rack {
     pub fn load(&mut self, part: usize, path: &Path) -> Result<(), crate::Error> {
         check_part(part)?;
         let path = &crate::relink::resolve(&self.libraries, path, &[]);
+        if self.duplicate_plain_load(part, path) {
+            return Ok(());
+        }
         if let Some(progress) = self.store.progress() {
             progress.begin();
         }

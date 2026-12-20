@@ -1356,14 +1356,14 @@ impl Rack {
                     let still = deaf || (chunk_silent && key_silent);
                     if still && *quiet >= sleep_after {
                         processor.idle(wet_chunk);
+                        if dry_latency != 0
+                            && let Some(align) = self.dry_align.get_mut(n)
+                        {
+                            align.delay(io_chunk, dry_latency);
+                        }
                         if deaf {
                             // The input still passes at the dry level.
                             wet_chunk.fill([0.0; 2]);
-                            if e.dry != 0.0 && dry_latency != 0 {
-                                if let Some(align) = self.dry_align.get_mut(n) {
-                                    align.delay(io_chunk, dry_latency);
-                                }
-                            }
                             levels.mix(io_chunk, wet_chunk, e.dry, e.output);
                             if !chunk_silent {
                                 all_out_silent = false;
@@ -1389,12 +1389,12 @@ impl Rack {
                     } else {
                         0
                     };
+                    if dry_latency != 0
+                        && let Some(align) = self.dry_align.get_mut(n)
+                    {
+                        align.delay(io_chunk, dry_latency);
+                    }
                     if !(chunk_silent && wet_silent) {
-                        if e.dry != 0.0 && dry_latency != 0 {
-                            if let Some(align) = self.dry_align.get_mut(n) {
-                                align.delay(io_chunk, dry_latency);
-                            }
-                        }
                         levels.mix(io_chunk, wet_chunk, e.dry, e.output);
                         all_out_silent = false;
                     } else {
@@ -1432,19 +1432,34 @@ impl Rack {
             .any(|e| !e.bypass && matches!(e.kind, ir::EffectKind::Sends(_)))
     }
 
-    /// Whether a tap-writing `Sends` slot is the last active transform, so
-    /// its tap contribution can be applied after the rest of the rack runs.
+    /// Whether a tap-writing `Sends` slot is the last active transform and is
+    /// guaranteed to leave the audio unchanged (unity output, zero dry, no
+    /// output/dry modulation, settled identity matrix), so its tap
+    /// contribution can be applied from the post-rack mix.
     #[inline]
     pub fn can_defer_sends(&self) -> bool {
         let mut seen = false;
-        for slot in &self.slots {
+        for (n, slot) in self.slots.iter().enumerate() {
             let Some(e) = slot.as_ref().filter(|e| !e.bypass) else {
                 continue;
             };
             if matches!(e.kind, ir::EffectKind::Sends(_)) {
-                if seen {
-                    // Each tap sees the signal at its own slot position; more
-                    // than one trailing Sends cannot share one deferred pass.
+                if seen
+                    || e.output != 1.0
+                    || e.dry != 0.0
+                    || !self.levels.get(n).is_some_and(Levels::stable_identity)
+                    || self.mods.iter().any(|m| {
+                        matches!(
+                            m.target,
+                            ir::ParamAddr::EffectParam { insert, param }
+                                if usize::from(insert) == n
+                                    && matches!(
+                                        param,
+                                        ir::EffectParam::Output | ir::EffectParam::Dry
+                                    )
+                        )
+                    })
+                {
                     return false;
                 }
                 seen = true;
@@ -2169,9 +2184,15 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(t_inline, t_deferred);
 
-        let reordered = Rack::new(&[Some(sends.clone()), Some(gain)], RATE, &[]);
+        let reordered = Rack::new(&[Some(sends.clone()), Some(gain.clone())], RATE, &[]);
         assert!(!reordered.can_defer_sends());
-        let stacked = Rack::new(&[Some(sends.clone()), Some(sends)], RATE, &[]);
+        let stacked = Rack::new(&[Some(sends.clone()), Some(sends.clone())], RATE, &[]);
         assert!(!stacked.can_defer_sends());
+        let mut scaled = sends.clone();
+        scaled.output = 0.5;
+        assert!(!Rack::new(&[Some(gain.clone()), Some(scaled)], RATE, &[]).can_defer_sends());
+        let mut dry = sends;
+        dry.dry = 0.25;
+        assert!(!Rack::new(&[Some(gain), Some(dry)], RATE, &[]).can_defer_sends());
     }
 }

@@ -315,30 +315,8 @@ impl ModDelay {
         }
     }
     pub fn set(&mut self, s: Settings) {
-        // A plan can be updated live (snapshot recall, scripted parameters),
-        // so a delay time longer than the one it was built with must not be
-        // clipped to the old ring. Grow the history in place, keeping every
-        // sample the old ring still held.
-        let need_ms = (s.ms.max(0.0) + s.depth_ms.abs() + s.spread_ms.abs()).clamp(0.0, MAX_MS);
-        let need = (need_ms * 0.001 * self.rate) as usize + 8;
-        if need > self.ring.len() {
-            let old_len = self.ring.len();
-            let old_at = self.at;
-            let delta = need - old_len;
-            let mut ring = vec![[0.0f32; 2]; need].into_boxed_slice();
-            let split = old_at.min(old_len);
-            if let (Some(dst), Some(src)) = (ring.get_mut(..split), self.ring.get(..split)) {
-                dst.copy_from_slice(src);
-            }
-            if let (Some(dst), Some(src)) = (
-                ring.get_mut(split + delta..split + delta + (old_len - split)),
-                self.ring.get(split..old_len),
-            ) {
-                dst.copy_from_slice(src);
-            }
-            self.ring = ring;
-            self.at = old_at + delta;
-        }
+        // Capacity is reserved by `new` during preparation (up to MAX_MS), so
+        // live time changes never allocate or free the ring on the audio thread.
         self.damping = one_pole(s.damping_hz, self.rate).clamp(0.0, 1.0);
         let rate = self.rate as u32;
         let steep = s.steep_low_cut && s.low_cut_hz > 0.0;
@@ -407,7 +385,13 @@ impl ModDelay {
     }
     #[must_use]
     pub fn memory(&self) -> usize {
-        self.ring.len()
+        if let Some(replika) = &self.replika {
+            return self.ring.len().max(replika.ring_b.len());
+        }
+        let need_ms = (self.s.ms.max(0.0) + self.s.depth_ms.abs() + self.s.spread_ms.abs())
+            .clamp(0.0, MAX_MS);
+        let need = (need_ms * 0.001 * self.rate) as usize + 8;
+        need.min(self.ring.len())
     }
     pub fn idle(&mut self, frames: usize) {
         let longest = self.ring.len().saturating_sub(3) as f32;
@@ -1231,32 +1215,34 @@ mod tests {
     }
 
     #[test]
-    fn growing_a_delay_ring_on_set_keeps_longer_delay_times() {
+    fn live_delay_increase_within_reserved_capacity_keeps_sample_ages() {
         let mut s = static_stereo_delay();
         s.ms = 10.0;
         s.spread_ms = 0.0;
-        let mut d = ModDelay::new(s.clone(), 48_000, 10.0);
-        s.ms = 100.0;
-        d.set(s.clone());
-        let mut fresh = ModDelay::new(s, 48_000, 100.0);
-        let mut input = vec![[0.0f32; 2]; 12_000];
-        input[0] = [1.0, 1.0];
-        let mut a = input.clone();
-        let mut b = input;
-        for chunk in a.chunks_mut(64) {
+        // Prepare capacity for the longer live time off the audio thread.
+        let mut d = ModDelay::new(s.clone(), 48_000, 100.0);
+        let ring_ptr = d.ring.as_ptr();
+        let mut warm = vec![[0.0f32; 2]; 100];
+        warm[0] = [1.0, 1.0];
+        for chunk in warm.chunks_mut(64) {
             d.process(chunk);
         }
-        for chunk in b.chunks_mut(64) {
-            fresh.process(chunk);
+        s.ms = 100.0;
+        d.set(s);
+        assert_eq!(d.ring.as_ptr(), ring_ptr, "set must not replace the ring");
+        assert_eq!(d.ring.len(), 4808, "100 ms ring capacity was reserved");
+        let mut tail = vec![[0.0f32; 2]; 6000];
+        for chunk in tail.chunks_mut(64) {
+            d.process(chunk);
         }
-        assert_eq!(a, b);
-        // 100 ms at 48 kHz: the impulse belongs at frame 4800, not at the old ring tail.
-        let peak = a
+        // The impulse entered 100 frames ago; the live change glides toward the
+        // new 100 ms delay instead of clipping to the old 10 ms ring position.
+        let peak = tail
             .iter()
             .enumerate()
             .max_by(|x, y| x.1[0].abs().total_cmp(&y.1[0].abs()))
             .unwrap();
-        assert_eq!(peak.0, 4800);
+        assert!(peak.0 > 4000, "impulse arrives too early at {}", peak.0);
         assert!(peak.1[0].abs() > 0.5);
     }
 }

@@ -43,38 +43,77 @@ pub struct Column {
     pub picked: Option<usize>,
 }
 
+fn lexical_clean(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    let absolute = path.has_root();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !absolute {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Normalizes a path for lexical prefix comparison, following symlinks where
+/// the path exists or its parent exists.
+fn comparable(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon) = parent.canonicalize()
+    {
+        return canon.join(name);
+    }
+    lexical_clean(path)
+}
+
 /// Resolves a script's base path. Some patches build their MIDI file selector
 /// from the patch folder (`.../Instruments/MIDIFiles/`) while the library keeps
-/// `MIDIFiles/` at its root. When that base does not exist, try the same folder
-/// name beside each ancestor before giving up.
+/// `MIDIFiles/` at its root. When that base does not exist, look for the same
+/// folder name inside the owning library root only, matching case-insensitively.
 fn resolve_base(base: &str) -> PathBuf {
     let dir = PathBuf::from(base);
     if dir.is_dir() {
         return dir;
     }
-    let Some(name) = dir.file_name() else {
-        return dir;
-    };
-    if !name.to_string_lossy().eq_ignore_ascii_case("MIDIFiles") {
+    let clean = lexical_clean(&dir);
+    if !clean
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("MIDIFiles"))
+    {
         return dir;
     }
-    // Follow `..` and look beside each ancestor, matching the folder name
-    // without regard to case: Windows libraries often spell it `MIDIfiles`
-    // while scripts ask for `MIDIFiles` (or vice versa).
-    for ancestor in dir.ancestors().skip(1) {
-        let Ok(canon) = std::fs::canonicalize(ancestor) else {
-            continue;
-        };
-        if let Ok(entries) = std::fs::read_dir(&canon) {
-            for entry in entries.flatten() {
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case("MIDIFiles")
-                    && entry.path().is_dir()
-                {
-                    return entry.path();
-                }
+    let Some(parent) = clean.parent() else {
+        return dir;
+    };
+    // A missing `Instruments/MIDIFiles` belongs to the library root above
+    // `Instruments`; a parent-relative `Instruments/../MIDIFiles` already has
+    // the library root as its parent. Never climb above that root.
+    let library_root = if parent
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("Instruments"))
+    {
+        parent.parent().unwrap_or(parent)
+    } else {
+        parent
+    };
+    if let Ok(entries) = std::fs::read_dir(library_root) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("MIDIFiles")
+                && entry.path().is_dir()
+            {
+                return entry.path();
             }
         }
     }
@@ -86,10 +125,18 @@ fn resolve_base(base: &str) -> PathBuf {
 #[must_use]
 pub fn columns(base: &str, path: &str, files: model::Files) -> Vec<Column> {
     let mut dir = resolve_base(base);
-    let rest = Path::new(path)
-        .strip_prefix(&dir)
+    let relative_base = comparable(&dir);
+    let relative_path = comparable(Path::new(path));
+    let rest = relative_path
+        .strip_prefix(&relative_base)
         .ok()
-        .map(Path::to_path_buf);
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            Path::new(path)
+                .strip_prefix(&dir)
+                .ok()
+                .map(Path::to_path_buf)
+        });
     let mut parts = rest.iter().flat_map(|r| r.components()).peekable();
     let mut out = Vec::new();
     loop {
@@ -321,10 +368,11 @@ mod tests {
 
     #[test]
     fn missing_library_midi_folder_falls_back_to_its_ancestor() {
-        let root = std::env::temp_dir().join(format!("kontra-midifiles-{}", std::process::id()));
+        let raw = std::env::temp_dir().join(format!("kontra-midifiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raw);
+        std::fs::create_dir_all(raw.join("MIDIFiles")).unwrap();
+        let root = std::fs::canonicalize(&raw).unwrap();
         let midi = root.join("MIDIFiles");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&midi).unwrap();
         std::fs::write(midi.join("groove.mid"), b"").unwrap();
         let missing = root.join("Instruments").join("MIDIFiles");
         let base = format!("{}/", missing.display());
@@ -356,8 +404,49 @@ mod tests {
         let base = format!("{}/Instruments/../MIDIFiles/", root.display());
         let cols = columns(&base, &base, model::Files::Midi);
         assert_eq!(cols.len(), 1);
-        assert_eq!(cols[0].dir, std::fs::canonicalize(&midi).unwrap());
+        assert_eq!(
+            std::fs::canonicalize(&cols[0].dir).unwrap(),
+            std::fs::canonicalize(&midi).unwrap()
+        );
         assert!(cols[0].entries.iter().any(|e| e.name == "demo.mid"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn fallback_does_not_climb_above_the_library_root() {
+        let raw =
+            std::env::temp_dir().join(format!("kontra-midifiles-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raw);
+        let library = raw.join("Library");
+        std::fs::create_dir_all(library.join("Instruments")).unwrap();
+        std::fs::create_dir_all(raw.join("MIDIFiles")).unwrap();
+        std::fs::write(raw.join("MIDIFiles/outside.mid"), b"").unwrap();
+        let base = format!("{}/", library.join("Instruments/MIDIFiles").display());
+        let cols = columns(&base, &base, model::Files::Midi);
+        assert_eq!(cols.len(), 1);
+        assert_eq!(cols[0].dir, library.join("Instruments/MIDIFiles"));
+        assert!(!cols[0].entries.iter().any(|e| e.name == "outside.mid"));
+        let _ = std::fs::remove_dir_all(&raw);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_path_through_a_symlink_matches_the_resolved_base() {
+        let raw =
+            std::env::temp_dir().join(format!("kontra-midifiles-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raw);
+        let library = raw.join("Library");
+        let midi = library.join("MIDIFiles");
+        std::fs::create_dir_all(&midi).unwrap();
+        std::fs::write(midi.join("groove.mid"), b"").unwrap();
+        let alias = raw.join("alias");
+        std::os::unix::fs::symlink(&library, &alias).unwrap();
+        let base = format!("{}/Instruments/MIDIFiles/", alias.display());
+        let picked = alias.join("MIDIFiles/groove.mid");
+        let cols = columns(&base, &picked.to_string_lossy(), model::Files::Midi);
+        assert_eq!(
+            cols[0].picked,
+            cols[0].entries.iter().position(|e| e.name == "groove.mid")
+        );
+        let _ = std::fs::remove_dir_all(&raw);
     }
 }

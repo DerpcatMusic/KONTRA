@@ -381,7 +381,7 @@ impl Engine {
         let Some(span_voices) = self.voices.get_mut(first_active..live_end) else {
             return false;
         };
-        let active_chunks = pool::with_active_pool(|rt_pool| {
+        let Some(active_chunks) = pool::with_prepared_pool(|rt_pool| {
             const MIN_PER_WORKER: usize = 8;
             let num_chunks = pool::voice_chunk_count(
                 rt_pool,
@@ -445,7 +445,9 @@ impl Engine {
                 &bounds,
                 |_chunk, chunk_voices, ws| render_voice_chunk(chunk_voices, &ctx, ws),
             )
-        });
+        }) else {
+            return false;
+        };
         if active_chunks == 0 {
             return false;
         }
@@ -969,12 +971,8 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|(_, rack)| rack.touches_taps())
         });
-        if !taps_needed && !crate::racks::pool::is_in_rt_worker() {
-            // Group chains are independent until their finished sums are
-            // folded into the mixer buses/groups. Run the filters and group
-            // racks across the RT workers, then mix deterministically in
-            // chain order; no group rack writes a shared send tap here.
-            crate::racks::pool::with_active_pool(|rt_pool| {
+        if !taps_needed
+            && crate::racks::pool::with_prepared_pool(|rt_pool| {
                 rt_pool.parallel_for_mut(&mut self.chains, 4, |_i, chain| {
                     chain.ran = false;
                     if !chain.live && !chain.ringing {
@@ -997,7 +995,13 @@ impl Engine {
                     }
                     chain.ran = true;
                 });
-            });
+            })
+            .is_some()
+        {
+            // Group chains are independent until their finished sums are
+            // folded into the mixer buses/groups. Run the filters and group
+            // racks across the prepared RT pool, then mix deterministically in
+            // chain order; no group rack writes a shared send tap here.
             for chain in &mut self.chains {
                 if !chain.ran {
                     continue;

@@ -721,7 +721,27 @@ pub fn wake_unpurged(
         let rules = wake_rules(plan, d);
         let mut source = d.source.clone();
         source.purged = false;
-        let mut map = Vec::new();
+        let mut map = vec![usize::MAX; d.samples.len()];
+        let mut intern = |local_idx: usize, map: &mut Vec<usize>| -> usize {
+            if let Some(&idx) = map.get(local_idx)
+                && idx != usize::MAX
+            {
+                return idx;
+            }
+            let Some(local) = d.samples.get(local_idx) else {
+                return usize::MAX;
+            };
+            let key = (local.file.clone(), local.offset, local.len);
+            let idx = *seen.entry(key).or_insert_with(|| {
+                let index = combined_samples.len();
+                combined_samples.push(local.clone());
+                index
+            });
+            if let Some(slot) = map.get_mut(local_idx) {
+                *slot = idx;
+            }
+            idx
+        };
         // Oscillator and granular groups carry a sentinel sample rather than
         // samples of their own; they are woken after the batch load.
         let osc = {
@@ -731,20 +751,23 @@ pub fn wake_unpurged(
         };
         if !osc {
             let granular_info = granular_of(&source);
+            let generator_sample = source
+                .generator
+                .as_ref()
+                .and_then(ir::Generator::sample_index);
+            let override_idx = granular_info.and_then(|(s, _)| s).or(generator_sample);
+            let combined_override = override_idx.map(|local| intern(local, &mut map));
             for z in &mut source.zones {
-                let local_idx = granular_info.and_then(|(s, _)| s).unwrap_or(z.sample);
-                let Some(local) = d.samples.get(local_idx) else {
-                    map.push(usize::MAX);
-                    continue;
-                };
-                let key = (local.file.clone(), local.offset, local.len);
-                let idx = *seen.entry(key).or_insert_with(|| {
-                    let index = combined_samples.len();
-                    combined_samples.push(local.clone());
-                    index
-                });
-                map.push(idx);
-                z.sample = idx;
+                z.sample = combined_override.unwrap_or_else(|| intern(z.sample, &mut map));
+            }
+            if let (Some(idx), Some(generator_ref)) = (
+                combined_override,
+                source
+                    .generator
+                    .as_mut()
+                    .and_then(ir::Generator::sample_index_mut),
+            ) {
+                *generator_ref = idx;
             }
             combined_groups.push(source.clone());
         }
@@ -811,14 +834,25 @@ pub fn wake_unpurged(
             continue;
         }
         diagnostics.extend(probe);
+        let zones_before = out.zones.len();
+        let mut complete = true;
+        let generator_sample = source
+            .generator
+            .as_ref()
+            .and_then(ir::Generator::sample_index);
         for (member, z) in source.zones.iter().enumerate() {
-            let local = granular_info.and_then(|(s, _)| s).unwrap_or(z.sample);
+            let local = granular_info
+                .and_then(|(s, _)| s)
+                .or(generator_sample)
+                .unwrap_or(z.sample);
             let Some(from) = d.samples.get(local) else {
-                continue;
+                complete = false;
+                break;
             };
             let combined = slot.map.get(local).copied().unwrap_or(usize::MAX);
             let Some(Some(sample)) = loaded.get(combined) else {
-                continue;
+                complete = false;
+                break;
             };
             let mut z_eff = z.clone();
             if granular_info.is_some() && z_eff.end == 0 {
@@ -828,7 +862,11 @@ pub fn wake_unpurged(
             built.member = u16::try_from(member).unwrap_or(u16::MAX);
             out.zones.push(built);
         }
-        woke.push(group);
+        if complete {
+            woke.push(group);
+        } else {
+            out.zones.truncate(zones_before);
+        }
     }
     let count = loaded.iter().flatten().count();
     out.dormant = Arc::new(

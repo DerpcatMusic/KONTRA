@@ -668,6 +668,27 @@ pub fn with_pool<R>(pool: &RtPool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Runs `f` with the scoped or prepared active [`RtPool`], or returns `None`
+/// when no pool has been bound yet. Audio-thread callers use this instead of
+/// lazily initializing [`RtPool::global`] (which allocates and spawns threads).
+#[inline]
+pub fn with_prepared_pool<R>(f: impl FnOnce(&RtPool) -> R) -> Option<R> {
+    if is_in_rt_worker() {
+        return None;
+    }
+    let ptr = ACTIVE_POOL.with(Cell::get);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Strictly bounded by `with_pool`'s RAII `Restore` guard.
+    #[expect(
+        unsafe_code,
+        reason = "scoped thread-local RtPool pointer bounded by RAII guard"
+    )]
+    let pool = unsafe { &*ptr };
+    Some(f(pool))
+}
+
 /// Runs `f` with the active [`RtPool`] (inline singleton inside workers, scoped pool, or global).
 #[inline]
 pub fn with_active_pool<R>(f: impl FnOnce(&RtPool) -> R) -> R {

@@ -101,7 +101,9 @@ impl Builtin {
     pub fn from_name(name: &str) -> Option<Self> {
         // Newer Kontakt releases accept the longer spelling for the current
         // MIDI event's note length; it is the same field as `mf_get_length()`.
-        if name == "mf_get_note_length" {
+        // Match after the optional underscore like every other builtin name.
+        let bare = name.strip_prefix('_').unwrap_or(name);
+        if bare == "mf_get_note_length" {
             return Some(Self::MfGetLength);
         }
         Self::exact(name).or_else(|| Self::exact(name.strip_prefix('_')?))
@@ -531,6 +533,10 @@ mod tests {
         );
         assert_eq!(
             Builtin::from_name("mf_get_note_length"),
+            Some(Builtin::MfGetLength)
+        );
+        assert_eq!(
+            Builtin::from_name("_mf_get_note_length"),
             Some(Builtin::MfGetLength)
         );
         assert_eq!(

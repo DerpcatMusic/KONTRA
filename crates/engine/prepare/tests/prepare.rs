@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use kontra_engine::{Engine, Event, HostNote, SampleTime, Timed};
 use kontra_ir as ir;
-use kontra_prepare::prepare;
+use kontra_prepare::{prepare, wake_unpurged};
 use kontra_stream::{Encoding, MemSource, SampleFmt, Source, Store, StoreConfig};
 
 const RATE: u32 = 48_000;
@@ -103,6 +103,63 @@ fn struck(key: u8, velocity: f64) -> Timed<Event> {
             tune: 0.0,
         },
     }
+}
+
+#[test]
+fn batched_wake_maps_repeated_zones_and_generator_samples_to_the_right_audio() {
+    let mut a0 = zone(0);
+    a0.id = 10;
+    let mut a1 = zone(0);
+    a1.id = 11;
+    let mut b = zone(1);
+    b.id = 12;
+    let mut gran = zone(0);
+    gran.id = 13;
+    gran.end = 0;
+    let instrument = ir::Instrument {
+        samples: vec![sample("a", 100), sample("b", 200)],
+        groups: vec![
+            ir::Group {
+                purged: true,
+                zones: vec![a0, a1, b],
+                ..ir::Group::DEFAULT
+            },
+            ir::Group {
+                purged: true,
+                generator: Some(ir::Generator::Granular {
+                    sample: 0,
+                    grain_ms: 50.0,
+                    density: 1.0,
+                    position: 0.0,
+                    pitch_semitones: 0.0,
+                    spread: 0.0,
+                }),
+                zones: vec![gran],
+                ..ir::Group::DEFAULT
+            },
+        ],
+        ..ir::Instrument::DEFAULT
+    };
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let (mut plan, _) = prepare(&instrument, RATE, &mut store, &open);
+    assert_eq!(plan.dormant.len(), 2);
+    for group in &mut plan.groups {
+        group.purged = false;
+    }
+    let (woken, diagnostics, loaded) =
+        wake_unpurged(&plan, &mut store, &|sample| open(sample)).expect("wake dormant groups");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(loaded, 2);
+    assert!(woken.dormant.is_empty(), "{:?}", woken.dormant);
+    assert_eq!(woken.zones.len(), 4);
+    assert!(
+        !Arc::ptr_eq(&woken.zones[0].region.sample, &woken.zones[2].region.sample),
+        "second sample zone must use B, not repeated A"
+    );
+    assert!(
+        Arc::ptr_eq(&woken.zones[2].region.sample, &woken.zones[3].region.sample),
+        "granular generator sample must be remapped to B in the combined table"
+    );
 }
 
 #[test]

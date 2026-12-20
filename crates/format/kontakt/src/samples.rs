@@ -71,8 +71,11 @@ pub(crate) struct Resolver {
     extra_loose: Option<HashMap<String, Vec<PathBuf>>>,
     /// Streams by archive folder; moved archives can belong to another library.
     keys: HashMap<PathBuf, std::sync::Arc<[u8]>>,
-    /// Each name resolved once: a large table names the same file many times.
-    resolved: HashMap<String, Option<Location>>,
+    /// Each found location resolved once: a large table names the same file
+    /// many times. Misses are retried so a restored sample becomes available.
+    resolved: HashMap<String, Location>,
+    /// The moved-folder generation `resolved` was built against.
+    resolved_generation: u64,
     /// Files checked to be under the root (each canonicalizes it).
     #[cfg(test)]
     inside_checks: std::cell::Cell<usize>,
@@ -170,6 +173,7 @@ impl Resolver {
             extra_loose: None,
             keys: HashMap::new(),
             resolved: HashMap::new(),
+            resolved_generation: kontra_format::moved_generation(),
             #[cfg(test)]
             inside_checks: std::cell::Cell::new(0),
             #[cfg(test)]
@@ -194,13 +198,32 @@ impl Resolver {
         self.archives.contains_key(archive) || self.inside(archive)
     }
 
+    fn sync_moved_generation(&mut self) {
+        let generation = kontra_format::moved_generation();
+        if generation != self.resolved_generation {
+            self.resolved.clear();
+            self.resolved_generation = generation;
+        }
+    }
+
     /// The bytes of the sample the preset names `name`, if the library has it.
     pub(crate) fn resolve(&mut self, name: &str) -> Result<Option<Location>, String> {
+        self.sync_moved_generation();
         if let Some(found) = self.resolved.get(name) {
-            return Ok(found.clone());
+            return Ok(Some(found.clone()));
         }
         let found = self.find(name)?;
-        self.resolved.insert(name.to_owned(), found.clone());
+        if let Some(found) = &found {
+            self.resolved.insert(name.to_owned(), found.clone());
+        } else {
+            // Keep misses retryable: drop filesystem listings and empty
+            // archive slots that may predate a restored sample or folder.
+            self.loose = None;
+            self.extra_loose = None;
+            self.dir_cache = DirCache::new();
+            self.archives
+                .retain(|path, entry| entry.is_some() || !path.exists());
+        }
         Ok(found)
     }
 
@@ -603,6 +626,7 @@ impl Resolver {
     /// load), and resolves each name it found in an archive, so the lookups
     /// that follow are found already.
     fn warm<'a>(&mut self, names: impl Iterator<Item = &'a str>) {
+        self.sync_moved_generation();
         let phase = kontra_format::timing::span("warm: names");
         let mut named: Vec<(&str, PathBuf, String)> = Vec::new();
         // Each archive checked once (whether it may be opened): a library's
@@ -752,7 +776,7 @@ impl Resolver {
             if !self.resolved.contains_key(name)
                 && let Ok(Some(at)) = self.archive_entry(&archive, &member)
             {
-                self.resolved.insert(name.to_owned(), Some(at));
+                self.resolved.insert(name.to_owned(), at);
             }
         }
     }
@@ -985,6 +1009,24 @@ mod tests {
 
     /// The headers a warm checked stay checked and its names resolved:
     /// resolving every sample then reads no member header again.
+    #[test]
+    fn a_missing_sample_is_retried_after_it_appears() {
+        let dir = std::env::temp_dir().join(format!("kontra-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Samples")).unwrap();
+        let instrument = dir.join("x.nki");
+        std::fs::write(&instrument, b"").unwrap();
+        let mut resolver = Resolver::new(&instrument, None).unwrap();
+        assert!(resolver.resolve("Samples/restored.wav").unwrap().is_none());
+        std::fs::write(dir.join("Samples/restored.wav"), b"RIFF").unwrap();
+        let found = resolver
+            .resolve("Samples/restored.wav")
+            .unwrap()
+            .expect("restored sample is found on retry");
+        assert_eq!(found.size, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_warmed_archive_resolves_its_samples_without_reading_headers() {
         let _moved = MOVED

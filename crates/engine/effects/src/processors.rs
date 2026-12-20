@@ -852,14 +852,10 @@ pub fn processor(slot: Option<&ir::Effect>, rate: u32, impulses: &Responses<'_>)
                     } else if let Some(rep) = d.replika_ext() {
                         wet(DspUnit::ModDelay(Box::new(ModDelay::new_replika(delay(d, 120.0), replika_settings(rep), rate, MAX_MS))))
                     } else {
-                        // A fixed millisecond time needs only its own delay plus
-                        // depth/spread history; reserve MAX_MS only when a tempo
-                        // conversion can change the actual milliseconds live.
-                        let max_ms = match d.time {
-                            ir::DelayTime::Ms(ms) => ms,
-                            ir::DelayTime::Beats(_) => MAX_MS,
-                        };
-                        wet(DspUnit::ModDelay(Box::new(ModDelay::new(delay(d, 120.0), rate, max_ms))))
+                        // Reserve the full live delay capacity during preparation
+                        // so a script or snapshot changing the time on the audio
+                        // thread never reallocates the delay ring.
+                        wet(DspUnit::ModDelay(Box::new(ModDelay::new(delay(d, 120.0), rate, MAX_MS))))
                     }
                 }
                 Some(K::Ensemble(e)) => wet(DspUnit::Ensemble(Box::new(Ensemble::new(e, rate)))),

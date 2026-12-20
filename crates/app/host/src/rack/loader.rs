@@ -1,7 +1,7 @@
 //! Off-thread instrument loading: the latest load per part wins and [`Rack::finish_loads`] installs it.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
 use super::{Built, Rack};
@@ -37,7 +37,8 @@ type Done = (Job, Result<Built, crate::Error>);
 pub(crate) struct Loads {
     thread: Option<(mpsc::Sender<Job>, mpsc::Receiver<Done>)>,
     latest: Vec<u64>,
-    running: Vec<(usize, u64, SavedPart, bool)>,
+    /// `(part, generation, saved part, place_later, restoring)`.
+    running: Vec<(usize, u64, SavedPart, bool, bool)>,
 }
 
 fn snapshot(job: &mut Job) -> Option<Result<kontra_engine::ir::Instrument, crate::Error>> {
@@ -193,24 +194,29 @@ impl Rack {
         }
     }
 
+    /// Whether `part` already has an equivalent plain load of `path` in flight.
+    /// A restoration of the same path is not equivalent and may be superseded.
+    pub(super) fn duplicate_plain_load(&self, part: usize, path: &Path) -> bool {
+        self.loads
+            .running
+            .iter()
+            .any(|r| r.0 == part && !r.4 && r.2.path == path)
+    }
+
     pub(crate) fn post(&mut self, mut job: Job) -> Result<(), crate::Error> {
+        // Clicking a base instrument/snapshot again while the same file is
+        // still loading should not start a second full parse (and restart
+        // the wait or reset its progress); the running load already has the
+        // newest values.
+        if job.restore.is_none() && self.duplicate_plain_load(job.part, &job.path) {
+            return Ok(());
+        }
         // A full load replaces any snapshot recall still being built.
         self.cancel_native(job.part);
         if let Some(progress) = self.store.progress() {
             progress.begin();
         }
         let loads = &mut self.loads;
-        // Clicking a base instrument/snapshot again while the same file is
-        // still loading should not start a second full parse (and restart
-        // the wait); the running load already has the newest values.
-        if job.restore.is_none()
-            && loads
-                .running
-                .iter()
-                .any(|r| r.0 == job.part && r.2.path == job.path)
-        {
-            return Ok(());
-        }
         loads.latest.resize(loads.latest.len().max(job.part + 1), 0);
         if let Some(latest) = loads.latest.get_mut(job.part) {
             *latest += 1;
@@ -227,8 +233,11 @@ impl Rack {
             |(p, _)| p.clone(),
         );
         let loads = &mut self.loads;
+        let restoring = job.restore.is_some();
         loads.running.retain(|r| r.0 != job.part);
-        loads.running.push((job.part, job.generation, saved, false));
+        loads
+            .running
+            .push((job.part, job.generation, saved, false, restoring));
         let mut job = match &loads.thread {
             Some((jobs, _)) => match jobs.send(job) {
                 Ok(()) => return Ok(()),

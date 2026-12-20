@@ -2,6 +2,7 @@
 //! matching, compact cold playback metadata, and zero-duplication script zone
 //! queries (IR vNext Phase 2 / Lane L3).
 
+use std::collections::HashMap;
 use std::mem::size_of_val;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -156,6 +157,8 @@ pub struct ZoneTable {
     pub play: Vec<ZonePlay>,
     /// Saved zone IDs parallel to `matches` and `play` (4 B/zone).
     pub ids: Vec<u32>,
+    /// Saved zone ID -> first row, prepared off the audio thread.
+    id_rows: HashMap<u32, usize>,
     /// Deduplicated sample index per zone, or [`NO_SAMPLE`] (4 B/zone).
     pub sample_idx: Vec<u32>,
     /// Shared deduplicated sample descriptors for saved zones.
@@ -217,6 +220,9 @@ impl ZoneTable {
     /// allocations when backed by a sample.
     pub fn push_saved(&mut self, desc: SavedZoneDesc<'_>) {
         let row = u32::try_from(self.ids.len()).unwrap_or(u32::MAX);
+        self.id_rows
+            .entry(desc.id)
+            .or_insert_with(|| self.ids.len());
         self.ids.push(desc.id);
         self.sample_idx.push(desc.sample_idx.unwrap_or(NO_SAMPLE));
         if desc.sample_idx.is_none()
@@ -266,6 +272,7 @@ impl ZoneTable {
         for (idx, z) in zones.iter().enumerate() {
             let zone_idx = u32::try_from(idx).unwrap_or(u32::MAX);
             out.matches.push(ZoneMatch::from_zone(z));
+            out.id_rows.entry(z.id).or_insert(idx);
             out.ids.push(z.id);
             out.sample_idx.push(NO_SAMPLE);
 
@@ -318,7 +325,7 @@ impl ZoneTable {
     /// Row index for saved zone `id`, if present. Zero allocation.
     #[must_use]
     pub fn row_of(&self, id: u32) -> Option<usize> {
-        self.ids.iter().position(|&z| z == id)
+        self.id_rows.get(&id).copied()
     }
 
     /// Saved zone's stem name (derived on the fly from `samples` with zero allocation).

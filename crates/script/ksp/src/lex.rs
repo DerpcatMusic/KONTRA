@@ -358,9 +358,13 @@ mod tests {
         assert!(lex("\"open").is_err());
         assert!(lex("{ open").is_err());
         // Kontakt accumulates hex literals in 32 bits, wrapping long ones.
-        assert_eq!(toks("1FFFFFFFFh")[0], Tok::Int(0xFFFF_FFFF));
-        assert_eq!(toks("100000000h")[0], Tok::Int(0));
-        assert_eq!(toks("9000000000h")[0], Tok::Int(0));
+        for (input, expected) in [
+            ("1FFFFFFFFh", 0xFFFF_FFFF),
+            ("100000000h", 0),
+            ("9000000000h", 0),
+        ] {
+            assert_eq!(toks(input)[0], Tok::Int(expected), "input {input}");
+        }
         assert!(lex("1 != 2").is_err());
     }
 

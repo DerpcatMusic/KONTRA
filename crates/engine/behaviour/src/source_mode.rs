@@ -976,6 +976,12 @@ pub fn source_par_set(
     let Some(v) = set.apply(value) else {
         return true;
     };
+    if sp == kontra_ir::SourcePar::HqiMode && v == 0 {
+        // Quality 0 means the native interpolator; an explicit HQI entry 0
+        // would switch playback to the linear HQI path instead.
+        held.retain(|h| !(h.0 == -1 && h.1 == key));
+        return true;
+    }
     if let Some(h) = held.iter_mut().find(|h| h.0 == -1 && h.1 == key) {
         h.2 = v;
     } else if held.len() < held.capacity() {
@@ -1048,5 +1054,21 @@ pub fn fold_sidechain_mods(
             }
             None => *pgm_gain *= factor,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kontra_ir::SourcePar;
+
+    #[test]
+    fn writing_quality_zero_restores_native_interpolation() {
+        let mut held = vec![(-1, KEY_HQI_MODE, 2)];
+        assert!(source_par_set(&mut held, &[], SourcePar::HqiMode, 0));
+        assert_eq!(source_par_get(&held, SourcePar::HqiMode), 0);
+        assert!(!held.iter().any(|h| h.1 == KEY_HQI_MODE));
+        assert!(source_par_set(&mut held, &[], SourcePar::HqiMode, 2));
+        assert_eq!(source_par_get(&held, SourcePar::HqiMode), 2);
     }
 }
