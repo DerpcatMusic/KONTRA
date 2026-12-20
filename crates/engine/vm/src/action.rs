@@ -274,6 +274,7 @@ actions! {
         GetNumZones,
         GetZoneId,
         GetSampleLength,
+        IsZoneEmpty,
         GetZonePar,
         SetZonePar,
         PurgeGroup,

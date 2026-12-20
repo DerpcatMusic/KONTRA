@@ -404,7 +404,7 @@ pub(crate) fn instrument_of(
     if multi::is_multi_stream(chunks) {
         return multi::instrument(path, chunks, monolith, encrypted);
     }
-    translate::instrument(path, chunks, monolith, &[], encrypted, None)
+    translate::instrument(path, chunks, monolith, &[], encrypted, None, None)
 }
 
 fn is_kontakt_extension(path: &Path) -> bool {

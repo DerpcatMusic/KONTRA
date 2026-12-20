@@ -285,10 +285,6 @@ pub(crate) fn held(record: &BParSrcMode, params: &GroupParams) -> Vec<(i8, u32, 
             "$ENGINE_PAR_SOURCE_MODE",
             KSP_MODE.get(record.mode as usize).copied(),
         ),
-        (
-            "$ENGINE_PAR_HQI_MODE",
-            Some(params.interp_quality.clamp(0, 2)),
-        ),
         ("$ENGINE_PAR_TM_LEGATO", flag("common_flag_11")),
         // Saved by Time Machine Pro only; any other mode reads its fresh 1.
         (
@@ -341,6 +337,15 @@ pub(crate) fn held(record: &BParSrcMode, params: &GroupParams) -> Vec<(i8, u32, 
         6 => out.extend([("$ENGINE_PAR_S1200_FILTER_MODE", s1200_filter_mode(record))]),
         _ => {}
     }
+    // Saved quality 0 is the native player's interpolation (Hermite).
+    // Writing an explicit HQI_MODE 0 selects the 2-point linear path and
+    // audibly dulls the high end of some libraries.
+    if params.interp_quality > 0 {
+        out.push((
+            "$ENGINE_PAR_HQI_MODE",
+            Some(params.interp_quality.clamp(0, 2)),
+        ));
+    }
     out.into_iter()
         .filter_map(|(name, v)| Some((-1, ir::held_key(name), v?)))
         .collect()
@@ -387,6 +392,30 @@ mod tests {
             },
             unknown_tail: Vec::new(),
         }
+    }
+
+    #[test]
+    fn saved_quality_zero_keeps_the_native_interpolator() {
+        let rec = BParSrcMode {
+            version: 0x106,
+            mode: 0,
+            fields: Vec::new(),
+            bytes: 0,
+        };
+        let mut params = dummy_group_params();
+        params.interp_quality = 0;
+        let entries = held(&rec, &params);
+        assert!(
+            !entries
+                .iter()
+                .any(|(_, key, _)| *key == ir::held_key("$ENGINE_PAR_HQI_MODE")),
+            "quality 0 must not force the explicit linear HQI path"
+        );
+        params.interp_quality = 2;
+        let entries = held(&rec, &params);
+        assert!(entries.iter().any(|(_, key, value)| {
+            *key == ir::held_key("$ENGINE_PAR_HQI_MODE") && *value == 2
+        }));
     }
 
     #[test]

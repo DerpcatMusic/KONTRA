@@ -1,5 +1,6 @@
 //! Off-thread instrument loading: the latest load per part wins and [`Rack::finish_loads`] installs it.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
@@ -149,7 +150,36 @@ impl Rack {
         if std::thread::Builder::new()
             .name("kontra-loader".into())
             .spawn(move || {
-                for mut job in take {
+                let mut pending: VecDeque<Job> = VecDeque::new();
+                loop {
+                    // A fast run of preset clicks can queue many full loads
+                    // faster than they finish. Keep only the newest load per
+                    // part so stale snapshots/instruments are never read and
+                    // the rack does not crawl through a long backlog.
+                    let coalesce = |pending: &mut VecDeque<Job>, job: Job| {
+                        if let Some(existing) = pending.iter_mut().find(|p| p.part == job.part) {
+                            *existing = job;
+                        } else {
+                            pending.push_back(job);
+                        }
+                    };
+                    while let Ok(job) = take.try_recv() {
+                        coalesce(&mut pending, job);
+                    }
+                    while pending.is_empty() {
+                        match take.recv() {
+                            Ok(job) => coalesce(&mut pending, job),
+                            Err(_) => return,
+                        }
+                        while let Ok(job) = take.try_recv() {
+                            coalesce(&mut pending, job);
+                        }
+                    }
+                    let mut job = pending.pop_front().expect("pending not empty");
+                    if pending.iter().any(|p| p.part == job.part) {
+                        // A newer load for the same part is already queued.
+                        continue;
+                    }
                     let built = read(&mut job, rate, &mut store);
                     if give.send((job, built)).is_err() {
                         return;
@@ -164,10 +194,23 @@ impl Rack {
     }
 
     pub(crate) fn post(&mut self, mut job: Job) -> Result<(), crate::Error> {
+        // A full load replaces any snapshot recall still being built.
+        self.cancel_native(job.part);
         if let Some(progress) = self.store.progress() {
             progress.begin();
         }
         let loads = &mut self.loads;
+        // Clicking a base instrument/snapshot again while the same file is
+        // still loading should not start a second full parse (and restart
+        // the wait); the running load already has the newest values.
+        if job.restore.is_none()
+            && loads
+                .running
+                .iter()
+                .any(|r| r.0 == job.part && r.2.path == job.path)
+        {
+            return Ok(());
+        }
         loads.latest.resize(loads.latest.len().max(job.part + 1), 0);
         if let Some(latest) = loads.latest.get_mut(job.part) {
             *latest += 1;

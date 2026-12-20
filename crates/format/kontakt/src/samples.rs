@@ -614,6 +614,10 @@ impl Resolver {
         // first in an archive skip the search.
         let mut by_prefix: HashMap<String, Option<PathBuf>> = HashMap::new();
         for name in names {
+            // A resolver kept across recalls already answered this name.
+            if self.resolved.contains_key(name) {
+                continue;
+            }
             let normalized = normalize_separators(name);
             let rel = normalized.trim_start_matches('/');
             // Only a plain member (no `.`/`..`/empty part, no archive in it)

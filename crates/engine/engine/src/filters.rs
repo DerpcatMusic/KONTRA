@@ -134,7 +134,7 @@ impl Engine {
             b.group_private,
             b.group_moved,
         );
-        let sparse_cap = (self.chains.len() + self.group_mix.len()).min(128);
+        let sparse_cap = (self.chains.len() + self.group_mix.len()).min(512);
         self.voice_pool_scratch.ensure_targets(
             self.buses.len().max(1),
             sparse_cap,
@@ -398,6 +398,31 @@ impl Engine {
                     return 0;
                 }
             }
+            // Balance chunks by active voices rather than slot index: released
+            // voice slots leave holes, and an index-balanced split can put most
+            // of the sounding voices on one worker.
+            let mut bounds = [0usize; pool::MAX_SLOTS + 1];
+            let mut seen = 0usize;
+            let mut next_chunk = 1usize;
+            let mut target = (active_count * next_chunk).div_ceil(num_chunks);
+            for (i, slot) in span_voices.iter().enumerate() {
+                if slot.voice.is_active() {
+                    seen += 1;
+                }
+                while next_chunk < num_chunks && seen >= target {
+                    if let Some(b) = bounds.get_mut(next_chunk) {
+                        *b = i + 1;
+                    }
+                    next_chunk += 1;
+                    target = (active_count * next_chunk).div_ceil(num_chunks);
+                }
+            }
+            while next_chunk <= num_chunks {
+                if let Some(b) = bounds.get_mut(next_chunk) {
+                    *b = span_voices.len();
+                }
+                next_chunk += 1;
+            }
             let ctx = VoiceRenderCtx {
                 plan,
                 stream,
@@ -412,11 +437,12 @@ impl Engine {
                 has_graph,
                 can_batch,
             };
-            pool::parallel_voice_slices_with_scratch(
+            pool::parallel_voice_slices_bounds_with_scratch(
                 rt_pool,
                 &mut self.voice_pool_scratch,
                 span_voices,
-                MIN_PER_WORKER,
+                num_chunks,
+                &bounds,
                 |_chunk, chunk_voices, ws| render_voice_chunk(chunk_voices, &ctx, ws),
             )
         });
@@ -938,7 +964,106 @@ impl Engine {
             }
         }
         let (tempo, has_graph) = (self.tempo, self.graph_groups());
+        let taps_needed = self.chains.iter().any(|c| {
+            c.group
+                .as_ref()
+                .is_some_and(|(_, rack)| rack.touches_taps())
+        });
+        if !taps_needed && !crate::racks::pool::is_in_rt_worker() {
+            // Group chains are independent until their finished sums are
+            // folded into the mixer buses/groups. Run the filters and group
+            // racks across the RT workers, then mix deterministically in
+            // chain order; no group rack writes a shared send tap here.
+            crate::racks::pool::with_active_pool(|rt_pool| {
+                rt_pool.parallel_for_mut(&mut self.chains, 4, |_i, chain| {
+                    chain.ran = false;
+                    if !chain.live && !chain.ringing {
+                        match &mut chain.group {
+                            None => return,
+                            Some((_, rack)) if rack.is_asleep() => {
+                                rack.tick_asleep(len);
+                                return;
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    chain.live = false;
+                    chain.run(len);
+                    let Chain { mix, group, .. } = chain;
+                    if let Some((_, rack)) = group.as_mut()
+                        && let Some(io) = mix.get_mut(..len)
+                    {
+                        rack.process(io, &mut [], tempo);
+                    }
+                    chain.ran = true;
+                });
+            });
+            for chain in &mut self.chains {
+                if !chain.ran {
+                    continue;
+                }
+                chain.ran = false;
+                let (owner, to_graph_group, chain_bus, direct_out) = (
+                    chain.owner(),
+                    chain.to_graph_group,
+                    chain.bus,
+                    chain.direct_out,
+                );
+                let Some(mix) = chain.mix.get_mut(..len) else {
+                    continue;
+                };
+                if let Some(direct) = direct_out {
+                    if direct > 0
+                        && let Some(stem) = usize::from(direct - 1).checked_sub(0)
+                        && let Some(out) = self
+                            .direct_stem_mix
+                            .get_mut(stem)
+                            .and_then(|b| b.get_mut(..len))
+                    {
+                        if let Some(d) = self.direct_stem_dirty.get_mut(stem) {
+                            *d = (*d).max(len);
+                        }
+                        kontra_dsp::core::simd::mix_scaled_stereo(out, mix, 1.0, 1.0);
+                    } else if let Some(out) = self.direct_bypass_mix.get_mut(..len) {
+                        self.direct_bypass_dirty = self.direct_bypass_dirty.max(len);
+                        kontra_dsp::core::simd::mix_scaled_stereo(out, mix, 1.0, 1.0);
+                    }
+                } else if has_graph && to_graph_group {
+                    if let Some(g) = owner
+                        && let Some(out) = self.group_mix.get_mut(g).and_then(|m| m.get_mut(..len))
+                    {
+                        mark_dirty(
+                            &mut self.group_mix_dirty_len,
+                            &mut self.dirty_groups,
+                            g,
+                            len,
+                        );
+                        kontra_dsp::core::simd::mix_scaled_stereo(out, mix, 1.0, 1.0);
+                    }
+                } else if let Some(out) = self
+                    .buses
+                    .get_mut(chain_bus)
+                    .and_then(|b| b.mix.get_mut(..len))
+                {
+                    if has_graph {
+                        self.graph_redirected = true;
+                    }
+                    mark_dirty(
+                        &mut self.bus_dirty_len,
+                        &mut self.dirty_buses,
+                        chain_bus,
+                        len,
+                    );
+                    kontra_dsp::core::simd::mix_scaled_stereo(out, mix, 1.0, 1.0);
+                }
+                mix.fill([0.0; 2]);
+            }
+            return;
+        }
+        // A group rack carrying a send tap needs the shared tap slice; keep
+        // the serial path for that case.
         for chain in &mut self.chains {
+            chain.ran = false;
             if !chain.live && !chain.ringing {
                 match &mut chain.group {
                     None => continue,

@@ -99,6 +99,11 @@ impl Builtin {
     /// (`_read_persistent_var`) name the same builtins.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
+        // Newer Kontakt releases accept the longer spelling for the current
+        // MIDI event's note length; it is the same field as `mf_get_length()`.
+        if name == "mf_get_note_length" {
+            return Some(Self::MfGetLength);
+        }
         Self::exact(name).or_else(|| Self::exact(name.strip_prefix('_')?))
     }
 }
@@ -252,6 +257,7 @@ builtins! {
         GroupName "group_name" [I] 0 Text;
         GetNumZones "get_num_zones" [] 0 Int;
         GetZoneId "get_zone_id" [I] 0 Int;
+        IsZoneEmpty "is_zone_empty" [I] 0 Bool;
         GetSampleLength "get_sample_length" [I] 0 Int;
         NumSlicesZone "num_slices_zone" [I] 0 Int;
         ZoneSliceStart "zone_slice_start" [I I] 0 Int;
@@ -522,6 +528,14 @@ mod tests {
         assert_eq!(
             Builtin::from_name("_read_persistent_var"),
             Some(Builtin::ReadPersistentVar)
+        );
+        assert_eq!(
+            Builtin::from_name("mf_get_note_length"),
+            Some(Builtin::MfGetLength)
+        );
+        assert_eq!(
+            Builtin::from_name("is_zone_empty"),
+            Some(Builtin::IsZoneEmpty)
         );
         assert_eq!(Builtin::from_name("no_such_thing"), None);
     }

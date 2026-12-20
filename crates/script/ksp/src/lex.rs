@@ -168,10 +168,18 @@ pub fn lex(source: &str) -> Result<Vec<Token<'_>>, Error> {
                         _ => return Err(Error::new(Span::new(start, i), "invalid real")),
                     }
                 } else if let Some(hex) = digits.strip_suffix(['h', 'H']) {
-                    match u32::from_str_radix(hex, 16) {
-                        Ok(n) => Tok::Int(u64::from(n)),
-                        Err(_) => return Err(Error::new(Span::new(start, i), "invalid hex")),
+                    // Kontakt's integer lexer accumulates hex digits in 32-bit
+                    // arithmetic, so longer literals wrap modulo 2^32 rather
+                    // than failing to compile (some scripts write `9000000000h`
+                    // for a colour control).
+                    let mut n: u32 = 0;
+                    for ch in hex.chars() {
+                        let Some(d) = ch.to_digit(16) else {
+                            return Err(Error::new(Span::new(start, i), "invalid hex"));
+                        };
+                        n = n.wrapping_mul(16).wrapping_add(d);
                     }
+                    Tok::Int(u64::from(n))
                 } else {
                     // Kontakt clamps a decimal literal to 2147483647, so `-2147483648`
                     // reads -2147483647 (conformance `lit_int_overflow`, `lit_3e9`,
@@ -349,7 +357,10 @@ mod tests {
         assert_eq!(t[11], Tok::Int(7));
         assert!(lex("\"open").is_err());
         assert!(lex("{ open").is_err());
-        assert!(lex("1FFFFFFFFh").is_err());
+        // Kontakt accumulates hex literals in 32 bits, wrapping long ones.
+        assert_eq!(toks("1FFFFFFFFh")[0], Tok::Int(0xFFFF_FFFF));
+        assert_eq!(toks("100000000h")[0], Tok::Int(0));
+        assert_eq!(toks("9000000000h")[0], Tok::Int(0));
         assert!(lex("1 != 2").is_err());
     }
 

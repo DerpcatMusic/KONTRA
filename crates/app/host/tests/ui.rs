@@ -1218,3 +1218,92 @@ fn a_click_on_overlapping_controls_reaches_the_one_kontakt_picked() {
         assert_eq!(hears(x, 245.).as_deref(), Some(want), "{case}");
     }
 }
+
+/// Page panels start visible, and a later page panel's full-page artwork
+/// covers earlier panels' controls. Navigation callbacks then hide one page
+/// panel and show another; Live must refresh that visibility.
+#[test]
+fn later_panel_art_covers_earlier_panel_controls_and_navigation_hides_panels() {
+    let store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let script = kontra_ksp::compile(
+        "on init
+            make_perfview
+            set_ui_width_px(1000)
+            set_ui_height_px(725)
+            declare ui_panel $page_a
+            declare ui_panel $page_b
+            declare ui_slider $a_slider (0, 100)
+            set_control_par(get_ui_id($a_slider), $CONTROL_PAR_PARENT_PANEL, get_ui_id($page_a))
+            declare ui_label $b_photo (1, 1)
+            set_control_par(get_ui_id($b_photo), $CONTROL_PAR_WIDTH, 1000)
+            set_control_par(get_ui_id($b_photo), $CONTROL_PAR_HEIGHT, 725)
+            set_control_par(get_ui_id($b_photo), $CONTROL_PAR_PARENT_PANEL, get_ui_id($page_b))
+            declare ui_switch $to_a
+            declare ui_switch $to_b
+            hide_part($page_a, $HIDE_WHOLE_CONTROL)
+            hide_part($page_b, $HIDE_WHOLE_CONTROL)
+        end on
+        on ui_control ($to_a)
+            hide_part($page_a, $HIDE_PART_NOTHING)
+            hide_part($page_b, $HIDE_WHOLE_CONTROL)
+        end on
+        on ui_control ($to_b)
+            hide_part($page_b, $HIDE_PART_NOTHING)
+            hide_part($page_a, $HIDE_WHOLE_CONTROL)
+        end on",
+        &[],
+    )
+    .unwrap();
+    let mut plan = Plan::new(vec![], 16);
+    plan.scripts = vec![kontra_host::script::plan(&script, &[], &[])];
+    let mut engine = Engine::new(Arc::new(plan), store.client(), 48_000);
+    let face = Face::of(&script, &[]);
+    let mut live = Live::new(&face, 0, &engine, &|_| None).unwrap();
+    let at = |name: &str| {
+        live.tree
+            .widgets
+            .iter()
+            .position(|w| w.name == name)
+            .unwrap()
+    };
+    let slider = at("$a_slider");
+    let photo = at("$b_photo");
+    let to_a = at("$to_a");
+    let to_b = at("$to_b");
+    let visible = |live: &Live, n: usize| live.tree.visible(ui::WidgetRef(n));
+    let order = |live: &Live| live.tree.draw_order(ui::PageRef(0));
+
+    assert!(!visible(&live, slider), "page A starts hidden");
+    assert!(!visible(&live, photo), "page B starts hidden");
+    let initial = order(&live);
+    assert!(
+        initial.iter().position(|w| w.0 == slider) < initial.iter().position(|w| w.0 == photo),
+        "the later panel's art covers the earlier panel's slider"
+    );
+    assert!(
+        initial.iter().position(|w| w.0 == photo) < initial.iter().position(|w| w.0 == to_a)
+            && initial.iter().position(|w| w.0 == photo) < initial.iter().position(|w| w.0 == to_b),
+        "root navigation paints above the page panels"
+    );
+
+    let id_a = live.tree.widgets[to_a].source_id.unwrap();
+    let id_b = live.tree.widgets[to_b].source_id.unwrap();
+    let mut out = vec![[0f32; 2]; 512];
+    engine.set_control(0, id_a, 1);
+    engine.process(&mut out, &[]);
+    live.refresh(&face, 0, &engine, &|_| None);
+    assert!(visible(&live, slider), "DRUM VIEW-like switch shows page A");
+    assert!(!visible(&live, photo), "and hides page B");
+    assert!(visible(&live, to_a) && visible(&live, to_b));
+
+    engine.set_control(0, id_b, 1);
+    engine.process(&mut out, &[]);
+    live.refresh(&face, 0, &engine, &|_| None);
+    assert!(visible(&live, photo), "mixer-like switch shows page B");
+    assert!(!visible(&live, slider), "and hides page A");
+    let shown = order(&live);
+    assert!(
+        shown.iter().position(|w| w.0 == slider) < shown.iter().position(|w| w.0 == photo),
+        "page order stays stable when navigation changes visibility"
+    );
+}

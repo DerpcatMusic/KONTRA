@@ -131,6 +131,8 @@ pub struct BusState {
     pub enabled: bool,
     /// Its rack, on what it carries.
     pub rack: Rack,
+    /// Set for this span when the rack already ran on an RT worker.
+    pub processed: bool,
     /// -1..=1 balance after the rack.
     pub pan: f32,
     /// Pan and volume changes glide as measured natively: each channel's
@@ -343,6 +345,7 @@ impl BusState {
                 &b.blends,
             )
             .with_lfos(&b.lfos),
+            processed: false,
             pan: b.pan,
             balance: kontra_dsp::core::Fader::new(rate, 0.0, 50.0),
             fader: kontra_dsp::core::Fader::new(rate, 3.7, 0.0),
@@ -449,7 +452,7 @@ pub fn run(
     }
     bus.scales = scales;
     if let Some(mix) = bus.mix.get_mut(..len) {
-        if !has_pre_fx {
+        if !has_pre_fx && !bus.processed {
             bus.rack.follow(live);
         }
         if bus.latency_target > 0 {
@@ -466,8 +469,10 @@ pub fn run(
             bus.compensate
                 .set_delay(bus.latency_target.saturating_sub(active));
         }
-        bus.rack
-            .process_with_sidechain_buses(mix, earlier, taps, live.tempo);
+        if !bus.processed {
+            bus.rack
+                .process_with_sidechain_buses(mix, earlier, taps, live.tempo);
+        }
         bus.compensate.process(mix);
     }
     if bus.idle(len) {
@@ -594,20 +599,34 @@ pub fn build_chains_for(
                 .iter()
                 .position(|c| c.bus == bus && c.sections == sections && c.owner() == own)
                 .unwrap_or_else(|| {
-                    chains.push(Chain::new(bus, sections, make_group_rack(g), rate));
+                    let own_rack = make_group_rack(g);
+                    let mut chain = Chain::new(bus, sections.clone(), own_rack, rate);
+                    // A group with its own rack is private to that group. Its
+                    // bus is followed live, so preallocating one twin per bus
+                    // would duplicate the rack (and its idle processing) for
+                    // every routed group. Shared summed chains still need
+                    // their per-bus twins because several groups may route
+                    // the same chain to different buses at once.
+                    chain.private = own.is_some();
+                    chains.push(chain);
                     chains.len() - 1
                 });
             u16::try_from(at).ok()
         })
         .collect();
     for n in 0..chains.len() {
-        let Some((sections, own, graph_group, direct_out)) = chains
-            .get(n)
-            .map(|c| (c.sections.clone(), c.owner(), c.graph_group, c.direct_out))
-        else {
+        let Some((sections, own, graph_group, direct_out, private)) = chains.get(n).map(|c| {
+            (
+                c.sections.clone(),
+                c.owner(),
+                c.graph_group,
+                c.direct_out,
+                c.private,
+            )
+        }) else {
             continue;
         };
-        if direct_out.is_some() {
+        if direct_out.is_some() || private {
             continue;
         }
         for bus in 0..bus_count {
@@ -833,12 +852,17 @@ pub fn independent_active_bus_mask(buses: &[BusState], len: usize) -> u64 {
 }
 
 fn rack_is_parallel_safe(rack: &Rack) -> bool {
+    if !rack.can_defer_sends() {
+        return false;
+    }
     for slot in &rack.slots {
         let Some(effect) = slot.as_ref().filter(|e| !e.bypass) else {
             continue;
         };
         match &effect.kind {
-            ir::EffectKind::Sends(_) => return false,
+            // A sends slot is the last active slot (checked above); its tap
+            // writes run after the parallel rack pass from the same pre-fader mix.
+            ir::EffectKind::Sends(_) => {}
             ir::EffectKind::Compressor(c) if c.sidechain_bus.is_some() => return false,
             ir::EffectKind::Gate(g) if g.sidechain_bus.is_some() => return false,
             ir::EffectKind::MultibandComp(m) if m.sidechain_bus.is_some() => return false,
@@ -1111,5 +1135,71 @@ mod tests {
             dry: 1.0,
         };
         assert_eq!(rack_latency(&[Some(strip)], rate), 0);
+    }
+
+    #[test]
+    fn group_owned_racks_are_private_without_bus_twins() {
+        let rate = 48_000;
+        let mut group = plan::Group::standard();
+        group.inserts = vec![Some(ir::Effect {
+            kind: ir::EffectKind::Compressor(ir::Compressor {
+                threshold_db: -16.0,
+                ratio: 4.0,
+                knee_db: 0.0,
+                attack_ms: 5.0,
+                release_ms: 50.0,
+                makeup_db: 0.0,
+                makeup_slope: 0.0,
+                link: true,
+                link_mode: ir::CompLinkMode::StereoMax,
+                mix: 1.0,
+                detector: ir::Detector::Input,
+                sidechain_hz: None,
+                sidechain_bus: None,
+            }),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        })];
+        let units: Vec<Arc<[Unit]>> = vec![Arc::from([])];
+        let built = build_chains_for(&[group], &units, &[], 3, false, rate);
+        assert_eq!(
+            built.chains.len(),
+            1,
+            "own-rack chain must not be duplicated per bus"
+        );
+        assert!(built.chains[0].private);
+        assert!(built.chains[0].group.is_some());
+        assert_eq!(built.group_chain[0], Some(0));
+    }
+
+    #[test]
+    fn shared_summed_chains_keep_their_per_bus_twins() {
+        let rate = 48_000;
+        let mut group = plan::Group::standard();
+        group.inserts = vec![Some(ir::Effect {
+            kind: ir::EffectKind::Eq(std::array::from_fn(|n| ir::Bell {
+                shape: ir::Shape::Peak,
+                hz: if n == 0 { 1000.0 } else { 20.0 },
+                q: 1.0,
+                gain_db: if n == 0 { 3.0 } else { 0.0 },
+            })),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        })];
+        let units: Vec<Arc<[Unit]>> = vec![Arc::from([])];
+        let built = build_chains_for(&[group], &units, &[], 3, false, rate);
+        let twins = built
+            .chains
+            .iter()
+            .filter(|c| !c.private && c.owner().is_none())
+            .count();
+        assert_eq!(twins, 3, "shared chain needs one twin per bus");
+        assert_eq!(built.group_chain[0], Some(0));
+        assert!(built.group_private[0].is_some());
+        let other = crate::chain::on_bus(&built.chains, 0, 2).expect("twin on bus 2");
+        assert_ne!(other, 0);
+        assert!(!built.chains[other].private);
     }
 }

@@ -3,11 +3,13 @@
 //! way Kontakt's library browser pairs them: by name, near the snapshot.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use kontra_ir as ir;
 use ni_file::kontakt::Chunk;
 use ni_file::kontakt::objects::{BParamArrayBParFX8, Snapshot, snapshot_metadata_names};
 
+use crate::samples::Resolver;
 use crate::{Error, container, translate};
 
 const SNAPSHOT: u16 = 0x4f;
@@ -204,7 +206,9 @@ fn decode(path: &Path) -> Result<(Snapshot, (String, String)), Error> {
 pub struct Base {
     path: PathBuf,
     chunks: ni_file::kontakt::KontaktChunks,
-    monolith: Option<ni_file::file_container::NIFileContainer>,
+    /// Reused across recalls: archive indexes, checked headers and resolved
+    /// sample locations do not change between snapshots of one library.
+    resolver: Mutex<Resolver>,
     encrypted: Option<bool>,
 }
 
@@ -218,10 +222,11 @@ impl Base {
 /// Opens and decodes a base `.nki` once for repeated [`load_onto`] snapshot swaps.
 pub fn open_base(path: &Path) -> Result<Base, Error> {
     let (chunks, monolith, encrypted) = container::opened(path)?;
+    let resolver = Resolver::new(path, monolith).map_err(|e| Error::new(path, "samples", e))?;
     Ok(Base {
         path: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
         chunks,
-        monolith,
+        resolver: Mutex::new(resolver),
         encrypted,
     })
 }
@@ -239,9 +244,12 @@ fn finish_load(
     snap_path: &Path,
     state: Snapshot,
     name: String,
+    resolver: Option<&Mutex<Resolver>>,
 ) -> Result<ir::Instrument, Error> {
     let native = Native::of(state).map_err(|e| Error::new(snap_path, "snapshot groups", e))?;
-    let mut out = translate::instrument(base_path, chunks, monolith, saved, encrypted, native)?;
+    let mut out = translate::instrument(
+        base_path, chunks, monolith, saved, encrypted, native, resolver,
+    )?;
     if !name.is_empty() {
         out.name = name;
     }
@@ -260,12 +268,13 @@ pub fn load_onto(base: &Base, path: &Path, _known: &[PathBuf]) -> Result<ir::Ins
     finish_load(
         &base.path,
         &base.chunks,
-        base.monolith.clone(),
+        None,
         &saved,
         base.encrypted,
         path,
         state,
         name,
+        Some(&base.resolver),
     )
 }
 
@@ -281,6 +290,7 @@ pub(crate) fn load(path: &Path, known: &[PathBuf]) -> Result<ir::Instrument, Err
         path,
         state,
         preset.name,
+        None,
     )
 }
 

@@ -248,10 +248,8 @@ impl Engine {
         } else {
             0
         };
-        let mut saved_slots: [(usize, Box<[Option<ir::Effect>]>); 64] =
-            std::array::from_fn(|_| (0, Box::default()));
-        let mut saved_count = 0usize;
         if parallel_mask != 0
+            && !pool::is_in_rt_worker()
             && pool::with_active_pool(|rt_pool| {
                 if rt_pool.workers() == 0 || pool::is_in_rt_worker() {
                     return false;
@@ -265,20 +263,24 @@ impl Engine {
                         if let Some(mix) = bus.mix.get_mut(..len) {
                             bus.rack.process(mix, &mut [], live.tempo);
                         }
+                        bus.processed = true;
                     },
                 );
                 true
             })
         {
-            let mut bits = parallel_mask;
-            while bits != 0 {
-                let bi = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                if let (Some(bus), Some(entry)) =
-                    (self.buses.get_mut(bi), saved_slots.get_mut(saved_count))
-                {
-                    *entry = (bi, std::mem::take(&mut bus.rack.slots));
-                    saved_count += 1;
+            // A deferred Sends slot taps the post-rack, pre-fader mix. The
+            // parallel pass left that signal in `bus.mix`; fold its send
+            // taps serially in bus order before the graph fader/balance runs.
+            for bi in 0..self.buses.len() {
+                if (parallel_mask & (1u64 << bi)) == 0 {
+                    continue;
+                }
+                let Some(bus) = self.buses.get_mut(bi) else {
+                    continue;
+                };
+                if let Some(mix) = bus.mix.get(..len) {
+                    bus.rack.apply_deferred_sends(mix, &mut self.taps);
                 }
             }
         }
@@ -291,29 +293,17 @@ impl Engine {
         if let Some(active) = stems.get_mut(..count) {
             graph.process(len, self.tempo, Some(buses), active);
         }
-        for (bi, slots) in saved_slots.iter_mut().take(saved_count) {
-            if let Some(bus) = self.buses.get_mut(*bi) {
-                bus.rack.slots = std::mem::take(slots);
+        for bi in 0..self.buses.len() {
+            if (parallel_mask & (1u64 << bi)) != 0
+                && let Some(bus) = self.buses.get_mut(bi)
+            {
+                bus.processed = false;
             }
         }
-        let mut all_buses_asleep = true;
-        if !has_group_inputs {
+        let all_buses_asleep = {
             let (dl, db) = (&mut self.bus_dirty_len, &mut self.dirty_buses);
-            for (bi, bus) in self.buses.iter().enumerate() {
-                let asleep = bus.rack.is_asleep();
-                all_buses_asleep &= asleep;
-                if bus.rack.active() && !asleep {
-                    crate::filters::mark_dirty(dl, db, bi, len);
-                }
-                if !asleep || dl.get(bi).copied().unwrap_or(0) > 0 {
-                    for s in bus.sends.iter().filter(|s| s.bus > bi) {
-                        crate::filters::mark_dirty(dl, db, s.bus, len);
-                    }
-                }
-            }
-        } else {
-            all_buses_asleep = self.buses.iter().all(|b| b.rack.is_asleep());
-        }
+            mark_rendered_buses_dirty(&self.buses, len, has_group_inputs, dl, db)
+        };
         let is_silent = |buf: &[[f32; 2]]| buf.iter().all(|&f| f == [0.0; 2]);
         for (bi, pb) in self.plan.buses.iter().enumerate() {
             let Some(ov) = self.bus_outputs.get(bi).copied().flatten() else {
@@ -405,11 +395,62 @@ impl Engine {
             } else {
                 if self.rack.active() || self.sends.iter().any(Rack::active) {
                     run_rack(&mut self.rack, main_span, &mut self.taps, main_silent);
-                    for (send, tap) in self.sends.iter_mut().zip(&mut self.taps) {
-                        if let Some(tap) = tap.get_mut(..len).filter(|_| send.active()) {
-                            let s = is_silent(tap);
-                            if run_rack(send, tap, &mut [], s) {
-                                kontra_dsp::core::simd::mix_scaled_stereo(main_span, tap, 1.0, 1.0);
+                    let mut send_mask = 0u64;
+                    for (n, send) in self.sends.iter().enumerate().take(64) {
+                        if send.active() {
+                            send_mask |= 1u64 << n;
+                        }
+                    }
+                    let mut sends_parallel = false;
+                    if self.sends.len() <= 64
+                        && send_mask.count_ones() >= 2
+                        && !pool::is_in_rt_worker()
+                    {
+                        sends_parallel = pool::with_active_pool(|rt_pool| {
+                            if rt_pool.workers() == 0 || pool::is_in_rt_worker() {
+                                return false;
+                            }
+                            let tempo = self.tempo;
+                            rt_pool.parallel_for_mask_mut_zip(
+                                &mut self.sends,
+                                &mut self.taps,
+                                send_mask,
+                                2,
+                                |_n, send, tap| {
+                                    if let Some(tap) = tap.get_mut(..len) {
+                                        let s = is_silent(tap);
+                                        if s && send.is_asleep() {
+                                            send.tick_asleep(len);
+                                        } else {
+                                            send.process(tap, &mut [], tempo);
+                                        }
+                                    }
+                                },
+                            );
+                            true
+                        });
+                        if sends_parallel {
+                            for (send, tap) in self.sends.iter().zip(&self.taps) {
+                                if send.active()
+                                    && let Some(tap) = tap.get(..len)
+                                    && !is_silent(tap)
+                                {
+                                    kontra_dsp::core::simd::mix_scaled_stereo(
+                                        main_span, tap, 1.0, 1.0,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if !sends_parallel {
+                        for (send, tap) in self.sends.iter_mut().zip(&mut self.taps) {
+                            if let Some(tap) = tap.get_mut(..len).filter(|_| send.active()) {
+                                let s = is_silent(tap);
+                                if run_rack(send, tap, &mut [], s) {
+                                    kontra_dsp::core::simd::mix_scaled_stereo(
+                                        main_span, tap, 1.0, 1.0,
+                                    );
+                                }
                             }
                         }
                     }
@@ -658,5 +699,83 @@ impl Engine {
     #[inline]
     pub fn is_in_rt_worker() -> bool {
         pool::is_in_rt_worker()
+    }
+}
+
+/// Marks buses whose mix buffers must be cleared before the next span.
+///
+/// A bus's latency-compensation delay can leave its output non-silent even when
+/// its rack is bypassed or asleep. Its mix buffer must still be marked dirty,
+/// or the retained output would feed back through the delay span after span.
+fn mark_rendered_buses_dirty(
+    buses: &[kontra_racks::bus::BusState],
+    len: usize,
+    has_group_inputs: bool,
+    busy: &mut [usize],
+    dirty: &mut Vec<usize>,
+) -> bool {
+    let mut all_buses_asleep = true;
+    for (bi, bus) in buses.iter().enumerate() {
+        let asleep = bus.rack.is_asleep();
+        let mix_nonzero = bus
+            .mix
+            .get(..len)
+            .is_some_and(|m| m.iter().any(|&f| f != [0.0; 2]));
+        if !has_group_inputs {
+            all_buses_asleep &= asleep;
+            if (bus.rack.active() && !asleep) || mix_nonzero {
+                crate::filters::mark_dirty(busy, dirty, bi, len);
+            }
+            if !asleep || busy.get(bi).copied().unwrap_or(0) > 0 {
+                for s in bus.sends.iter().filter(|s| s.bus > bi) {
+                    crate::filters::mark_dirty(busy, dirty, s.bus, len);
+                }
+            }
+        } else if mix_nonzero {
+            crate::filters::mark_dirty(busy, dirty, bi, len);
+        }
+    }
+    if has_group_inputs {
+        return buses.iter().all(|b| b.rack.is_asleep());
+    }
+    all_buses_asleep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kontra_plan::Plan;
+    use kontra_racks::bus::BusState;
+
+    #[test]
+    fn bypassed_latency_bus_with_audio_mix_is_marked_dirty() {
+        let mut plan = Plan::new(Vec::new(), 1);
+        let mut aux = plan.buses[0].clone();
+        aux.inserts = vec![Some(ir::Effect {
+            kind: ir::EffectKind::Shaper(ir::Shaper {
+                pre_lowpass_hz: None,
+                curve: ir::DriveCurve::Soft(0.5),
+                lowpass_hz: None,
+                highpass_hz: None,
+                sections: ir::Sections::NONE,
+            }),
+            bypass: true,
+            output: 1.0,
+            dry: 0.0,
+        })];
+        plan.buses.push(aux);
+        let mut buses = BusState::all(&plan, 48_000);
+        assert!(buses[1].rack.is_asleep());
+        assert!(!buses[1].rack.active());
+        // Output left in the mix by the global compensation delay.
+        buses[1].mix[0] = [0.25, -0.25];
+        let mut busy = vec![0; buses.len()];
+        let mut dirty = Vec::with_capacity(buses.len());
+        mark_rendered_buses_dirty(&buses, 64, false, &mut busy, &mut dirty);
+        assert!(
+            dirty.contains(&1),
+            "latency-compensated bus mix must clear on the next span"
+        );
+        assert!(busy[1] >= 64);
     }
 }

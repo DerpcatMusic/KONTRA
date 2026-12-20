@@ -1150,9 +1150,55 @@ impl Interface {
                     i16::from(global_paint_rank(&w.kind)) * 2
                 }
             };
+            // Kontakt paints each top-level panel's subtree as one stacking
+            // group, in panel declaration order. Unparented controls
+            // (navigation and other root-level overlays) sort with the last
+            // top-level panel, keeping them in front of page panels while
+            // still following widget-type priority against that panel's own
+            // contents. Nested panels add no stacking level of their own:
+            // they belong to their outermost panel's group. A widget's global
+            // Z_LAYER still crosses these group boundaries.
+            let root_group = self
+                .widgets
+                .iter()
+                .rposition(|w| w.parent.is_none() && matches!(w.kind, Kind::Panel))
+                .unwrap_or(0);
+            let group = |n: usize, w: &Widget| -> usize {
+                if w.parent.is_none() {
+                    return if matches!(w.kind, Kind::Panel) {
+                        n
+                    } else {
+                        root_group
+                    };
+                }
+                let mut at = w.parent;
+                let mut outer = None;
+                for _ in 0..self.widgets.len() {
+                    let Some(parent) = at else { break };
+                    outer = Some(parent.0);
+                    at = self.widgets.get(parent.0).and_then(|p| p.parent);
+                }
+                outer.unwrap_or(root_group)
+            };
+            // Unparented script controls default to the front layer; panels
+            // from a performance view may carry a higher explicit layer.
+            let root_z = self
+                .widgets
+                .iter()
+                .filter(|w| w.parent.is_none() && matches!(w.kind, Kind::Panel))
+                .map(|w| w.z)
+                .max()
+                .unwrap_or(0);
             out.sort_by_key(|n| {
                 let w = self.widgets.get(n.0);
-                (w.map(|w| (w.z, rank(w))), n.0)
+                let z = w.map_or(0, |w| {
+                    if w.parent.is_none() && !matches!(w.kind, Kind::Panel) && w.z == 0 {
+                        w.z.max(root_z)
+                    } else {
+                        w.z
+                    }
+                });
+                (w.map(|w| (z, group(n.0, w), rank(w))), n.0)
             });
             return out;
         }
@@ -1579,6 +1625,45 @@ mod tests {
     }
 
     #[test]
+    fn ksp_panel_groups_stack_by_panel_declaration_and_root_controls_stay_in_front() {
+        let page = PageRef(0);
+        let mut panel_a = Widget::new("$page_a", page, Rect::new(0, 0, 0, 0), Kind::Panel);
+        panel_a.parent = None;
+        let mut slider = Widget::new(
+            "$page_a_slider",
+            page,
+            Rect::new(0, 0, 100, 20),
+            Kind::Slider {
+                range: Range::default(),
+                orientation: Orientation::Horizontal,
+            },
+        );
+        slider.parent = Some(WidgetRef(0));
+        let panel_b = Widget::new("$page_b", page, Rect::new(0, 0, 0, 0), Kind::Panel);
+        let mut photo = Widget::new(
+            "$page_b_photo",
+            page,
+            Rect::new(0, 0, 633, 400),
+            Kind::Label,
+        );
+        photo.parent = Some(WidgetRef(2));
+        let nav = Widget::new("$nav", page, Rect::new(0, 0, 100, 20), Kind::Switch);
+        let mut ui = sample();
+        ui.widgets = vec![panel_a, slider, panel_b, photo, nav];
+        assert_eq!(
+            ui.draw_order(page),
+            [
+                WidgetRef(0),
+                WidgetRef(1),
+                WidgetRef(2),
+                WidgetRef(3),
+                WidgetRef(4)
+            ],
+            "later panel's page art covers an earlier panel's slider; root navigation is above both"
+        );
+    }
+
+    #[test]
     fn kontakt_layers_use_native_type_priority_before_declaration_order() {
         let mut ui = sample();
         ui.widgets = vec![
@@ -1694,6 +1779,39 @@ mod tests {
         assert!(
             browser < small,
             "ordinary labels keep their native priority above file selectors: {order:?}"
+        );
+    }
+
+    #[test]
+    fn root_controls_stay_above_children_of_higher_z_panels() {
+        let mut ui = sample();
+        ui.z_order = ZOrder::Global;
+        let mut panel = Widget::new("$midi", PageRef(0), Rect::new(0, 0, 0, 0), Kind::Panel);
+        panel.z = 1;
+        let mut background =
+            Widget::new("$midi_bg", PageRef(0), Rect::new(0, 0, 20, 20), Kind::Label);
+        background.parent = Some(WidgetRef(0));
+        background.z = 1;
+        let mut front = Widget::new("$mixer", PageRef(0), Rect::new(0, 0, 0, 0), Kind::Panel);
+        front.z = 2;
+        let selector = Widget::new(
+            "$selector",
+            PageRef(0),
+            Rect::new(0, 0, 20, 20),
+            Kind::FileSelector {
+                base_path: None,
+                files: Files::Midi,
+                column_width: None,
+                tops: Vec::new(),
+            },
+        );
+        ui.widgets = vec![panel, background, front, selector];
+        let order = ui.draw_order(PageRef(0));
+        let background = order.iter().position(|w| w.0 == 1).unwrap();
+        let selector = order.iter().position(|w| w.0 == 3).unwrap();
+        assert!(
+            selector > background,
+            "unparented selector stays above a z=1 panel's background: {order:?}"
         );
     }
 

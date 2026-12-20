@@ -2504,6 +2504,7 @@ impl Rack {
     }
 
     pub fn remove(&mut self, part: usize) {
+        self.cancel_native(part);
         self.supersede(Some(part));
         if let Some(slot) = self.parts.get_mut(part) {
             let generation = slot.as_ref().map(|p| p.script.generation);

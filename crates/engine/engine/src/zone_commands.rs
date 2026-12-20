@@ -148,6 +148,10 @@ impl Engine {
                 .unwrap_or(-1),
             // Every zone the instrument saved, played or not.
             GetNumZones => self.plan.zone_count(),
+            // 1 when the zone has no sample (an empty user zone), else 0.
+            IsZoneEmpty => i32::from(
+                z0().is_none_or(|id| self.plan.zone_sample(id).is_none()),
+            ),
             // The whole sample, microseconds; -1 for a zone the instrument lacks.
             GetSampleLength => z0().and_then(|id| self.plan.zone_sample_length_us(id)).unwrap_or(-1),
             // Zone slice queries (microseconds and slice indices); unsliced/absent -> 0.
