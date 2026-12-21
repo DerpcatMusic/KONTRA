@@ -6,9 +6,7 @@
 
 **Current plan:** [docs/architecture-v3/13-IR-VNEXT.md](docs/architecture-v3/13-IR-VNEXT.md),
 which gives the IR vNext phases, their status on main, the next lanes
-and the rule for when a step is done. Work from a lane there, not from GitHub issues. The P0–P8 board in
-TASKS.md is finished: every task is `landed` or `retired` in tasks.toml
-(`tools/migrations/plan-landed.py` re-derives that from git and the old issues).
+and the rule for when a step is done. Work from a lane there, not from GitHub issues.
 
 Before designing or changing anything in v3, read
 [docs/architecture-v3/VISION.md](docs/architecture-v3/VISION.md):
@@ -21,8 +19,7 @@ Before designing or changing anything in v3, read
 
 How to build: in a multi-workspace checkout follow root `AGENTS.md` (`matari fast kontra`, `matari check --project kontra`, `matari build kontra --clap --vst3` under root `rust-toolchain.toml` + `build-slot`; standalone builds use `cargo` directly), [docs/architecture-v3/README.md](docs/architecture-v3/README.md)
 (the ten rules), and [docs/ENGINE.md](docs/ENGINE.md) (one engine, KISS and
-YAGNI). How to work on a task: [12-WORKFLOW.md](docs/architecture-v3/12-WORKFLOW.md)
-and the `v3-task` skill.
+YAGNI). How to work on a task: [12-WORKFLOW.md](docs/architecture-v3/12-WORKFLOW.md).
 
 ## Reading the reference binaries
 
