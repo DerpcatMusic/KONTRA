@@ -27,7 +27,7 @@ pub const PART_PARALLEL_THRESHOLD: usize = 2;
 /// Environment variable overriding total RT thread count (`1` = deterministic serial).
 pub const RT_THREADS_ENV: &str = "KONTRA_RT_THREADS";
 /// Post-job spin iterations (~50–150 µs, zero `Instant::now()` on RT path) before parking.
-const WORKER_SPIN_ITERS: u32 = 4_000;
+const WORKER_SPIN_ITERS: u32 = 256;
 
 /// RAII guard enabling hardware FTZ+DAZ (x86_64 MXCSR `0x8040` / aarch64 FPCR `1<<24`).
 pub struct DenormalGuard {
@@ -177,12 +177,15 @@ fn parse_worker_count(raw: Option<&str>) -> usize {
 }
 
 /// Computes the default worker count respecting [`RT_THREADS_ENV`] (capped at [`MAX_WORKERS`]).
-/// Defaults to `0` (inline serial execution) unless `KONTRA_RT_THREADS` explicitly opts in,
-/// avoiding `SCHED_OTHER` priority inversion and RT-thread futex/spin stalls.
+/// An explicit override wins (`1` disables workers for deterministic serial execution);
+/// otherwise use one worker per remaining hardware thread, up to the cap.
 #[must_use]
 pub fn default_worker_count() -> usize {
-    let raw = std::env::var(RT_THREADS_ENV).ok();
-    parse_worker_count(raw.as_deref())
+    match std::env::var(RT_THREADS_ENV) {
+        Ok(raw) => parse_worker_count(Some(&raw)),
+        Err(_) => std::thread::available_parallelism()
+            .map_or(0, |n| n.get().saturating_sub(1).min(MAX_WORKERS)),
+    }
 }
 
 /// Lock-free, zero-allocation real-time fork-join worker pool.
@@ -665,6 +668,27 @@ pub fn with_pool<R>(pool: &RtPool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Runs `f` with the scoped or prepared active [`RtPool`], or returns `None`
+/// when no pool has been bound yet. Audio-thread callers use this instead of
+/// lazily initializing [`RtPool::global`] (which allocates and spawns threads).
+#[inline]
+pub fn with_prepared_pool<R>(f: impl FnOnce(&RtPool) -> R) -> Option<R> {
+    if is_in_rt_worker() {
+        return None;
+    }
+    let ptr = ACTIVE_POOL.with(Cell::get);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Strictly bounded by `with_pool`'s RAII `Restore` guard.
+    #[expect(
+        unsafe_code,
+        reason = "scoped thread-local RtPool pointer bounded by RAII guard"
+    )]
+    let pool = unsafe { &*ptr };
+    Some(f(pool))
+}
+
 /// Runs `f` with the active [`RtPool`] (inline singleton inside workers, scoped pool, or global).
 #[inline]
 pub fn with_active_pool<R>(f: impl FnOnce(&RtPool) -> R) -> R {
@@ -976,6 +1000,58 @@ pub fn parallel_voice_slices_with_scratch<
         let (head, tail) = rem.split_at_mut(len);
         *slot = head;
         rem = tail;
+    }
+    let mask = (1u64 << num_chunks) - 1;
+    if let (Some(active_chunks), Some(active_scratch)) = (
+        chunks.get_mut(..num_chunks),
+        scratch.slots.get_mut(..num_chunks),
+    ) {
+        pool.parallel_for_mask_mut_zip(active_chunks, active_scratch, mask, 2, |c, slice, ws| {
+            f(c, slice, ws);
+        });
+    }
+    num_chunks
+}
+
+/// Like [`parallel_voice_slices_with_scratch`], with caller-chosen contiguous
+/// chunk boundaries (e.g. balanced by active voices rather than slot index).
+pub fn parallel_voice_slices_bounds_with_scratch<
+    T: Send,
+    const N: usize,
+    F: Fn(usize, &mut [T], &mut WorkerVoiceScratch) + Sync,
+>(
+    pool: &RtPool,
+    scratch: &mut VoicePoolScratch,
+    items: &mut [T],
+    num_chunks: usize,
+    bounds: &[usize; N],
+    f: F,
+) -> usize {
+    if num_chunks < 2
+        || num_chunks > MAX_SLOTS
+        || num_chunks >= N
+        || bounds[0] != 0
+        || bounds[num_chunks] != items.len()
+        || pool.workers() == 0
+        || is_in_rt_worker()
+    {
+        return 0;
+    }
+    let mut chunks: [&mut [T]; MAX_SLOTS] = std::array::from_fn(|_| &mut [][..]);
+    let mut rem = items;
+    for c in 0..num_chunks {
+        let len = bounds[c + 1]
+            .checked_sub(bounds[c])
+            .filter(|&l| l <= rem.len())
+            .unwrap_or(0);
+        let (head, tail) = rem.split_at_mut(len);
+        if let Some(slot) = chunks.get_mut(c) {
+            *slot = head;
+        }
+        rem = tail;
+    }
+    if !rem.is_empty() {
+        return 0;
     }
     let mask = (1u64 << num_chunks) - 1;
     if let (Some(active_chunks), Some(active_scratch)) = (

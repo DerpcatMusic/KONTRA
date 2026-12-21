@@ -394,7 +394,7 @@ fn slots_from_root(
         });
         let stream = KontaktChunks([Some(program), table].into_iter().flatten().collect());
         let mut instrument =
-            translate::instrument(at, &stream, monolith.clone(), &[], encrypted, None)?;
+            translate::instrument(at, &stream, monolith.clone(), &[], encrypted, None, None)?;
         let folder = tool.as_deref().and_then(Path::parent);
         for s in &mut instrument.scripts {
             s.container = folder.map(Path::to_path_buf);
@@ -708,11 +708,10 @@ fn multi_script_data(
         else {
             continue;
         };
-        let file = format!("{name}.nckp");
-        if name.is_empty()
-            || name.contains(['"', '/', '\\'])
-            || files.iter().any(|(s, _)| *s == file)
-        {
+        let Some(file) = translate::performance_view_file(name) else {
+            continue;
+        };
+        if files.iter().any(|(s, _)| *s == file) {
             continue;
         }
         if let Some(bytes) = resources
@@ -989,12 +988,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Resources/scripts")).unwrap();
         std::fs::create_dir_all(dir.join("Resources/data")).unwrap();
+        std::fs::create_dir_all(dir.join("Resources/performance_view")).unwrap();
         std::fs::write(
             dir.join("Resources/scripts/arp.txt"),
-            "on init\n  declare %tbl[2]\n  load_array(%tbl, 2)\nend on\n",
+            "on init\n  declare %tbl[2]\n  load_array(%tbl, 2)\n  load_performance_view(\"Prototype.nckp\")\nend on\n",
         )
         .unwrap();
         std::fs::write(dir.join("Resources/data/tbl.nka"), b"%tbl\n1\n2\n").unwrap();
+        std::fs::write(
+            dir.join("Resources/performance_view/Prototype.nckp"),
+            br#"{"value":{"performanceView":{}}}"#,
+        )
+        .unwrap();
 
         // Build a v0x60 BParScript chunk with absent inline text (-1) and linked textfile "arp".
         let mut pub_data = Vec::new();
@@ -1044,10 +1049,16 @@ mod tests {
 
         assert_eq!(scripts.len(), 1);
         assert_eq!(scripts[0].name, "MultiArp");
-        assert!(scripts[0].source.contains("load_array(%tbl, 2)"));
-        assert_eq!(scripts[0].data.len(), 1);
+        assert!(
+            scripts[0]
+                .source
+                .contains("load_performance_view(\"Prototype.nckp\")")
+        );
+        assert_eq!(scripts[0].data.len(), 2);
         assert_eq!(scripts[0].data[0].0, "tbl");
         assert_eq!(scripts[0].data[0].1, b"%tbl\n1\n2\n");
+        assert_eq!(scripts[0].data[1].0, "Prototype.nckp");
+        assert_eq!(scripts[0].data[1].1, br#"{"value":{"performanceView":{}}}"#);
         assert_eq!(scripts[0].links.len(), 1);
         assert_eq!(scripts[0].links[0].cc, 74);
         assert_eq!(scripts[0].links[0].control, ir::Linked::Slider(2));

@@ -1264,6 +1264,9 @@ impl Rack {
     pub fn load(&mut self, part: usize, path: &Path) -> Result<(), crate::Error> {
         check_part(part)?;
         let path = &crate::relink::resolve(&self.libraries, path, &[]);
+        if self.duplicate_plain_load(part, path) {
+            return Ok(());
+        }
         if let Some(progress) = self.store.progress() {
             progress.begin();
         }
@@ -2504,6 +2507,7 @@ impl Rack {
     }
 
     pub fn remove(&mut self, part: usize) {
+        self.cancel_native(part);
         self.supersede(Some(part));
         if let Some(slot) = self.parts.get_mut(part) {
             let generation = slot.as_ref().map(|p| p.script.generation);

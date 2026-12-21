@@ -852,8 +852,10 @@ pub fn processor(slot: Option<&ir::Effect>, rate: u32, impulses: &Responses<'_>)
                     } else if let Some(rep) = d.replika_ext() {
                         wet(DspUnit::ModDelay(Box::new(ModDelay::new_replika(delay(d, 120.0), replika_settings(rep), rate, MAX_MS))))
                     } else {
-                        let max_ms = match d.time { ir::DelayTime::Ms(ms) if d.depth_ms > 0.0 => ms, _ => MAX_MS };
-                        wet(DspUnit::ModDelay(Box::new(ModDelay::new(delay(d, 120.0), rate, max_ms))))
+                        // Reserve the full live delay capacity during preparation
+                        // so a script or snapshot changing the time on the audio
+                        // thread never reallocates the delay ring.
+                        wet(DspUnit::ModDelay(Box::new(ModDelay::new(delay(d, 120.0), rate, MAX_MS))))
                     }
                 }
                 Some(K::Ensemble(e)) => wet(DspUnit::Ensemble(Box::new(Ensemble::new(e, rate)))),
@@ -938,20 +940,44 @@ fn shaper_silent(s: &ir::Shaper) -> bool {
 #[must_use]
 pub fn latency(kind: &ir::EffectKind, rate: u32) -> u32 {
     use ir::EffectKind as K;
-    let halfband2 = kontra_dsp::core::simd::drive::Halfband2x::latency(rate);
-    let halfband = kontra_dsp::core::Halfband::latency(rate);
     match kind {
         K::Shaper(s) if shaper_silent(s) => 0,
         K::Strip(s) if shaper_silent(&s.shaper) => 0,
         K::ColorSat(c) if c.mix <= 0.0 => 0,
-        K::Shaper(_) | K::Strip(_) | K::ColorSat(_) => halfband2,
-        K::AmpStack(_) | K::Superfast100(_) | K::Chainsaw(_) => halfband,
-        K::EpPreamps(_) | K::Fuzz(_) | K::BigFuzz(_) => halfband,
+        K::Shaper(_) | K::Strip(_) | K::ColorSat(_) => halfband2_latency(rate),
+        K::AmpStack(_) | K::Superfast100(_) | K::Chainsaw(_) => halfband_latency(rate),
+        K::EpPreamps(_) | K::Fuzz(_) | K::BigFuzz(_) => halfband_latency(rate),
         // The converter's 8-frame dry ring: 4 host frames inside the 2x halfband up to 48 kHz.
-        K::Crush(c) if c.converter.is_some() && rate <= 48_000 => halfband + 4,
+        K::Crush(c) if c.converter.is_some() && rate <= 48_000 => halfband_latency(rate) + 4,
         K::Crush(c) if c.converter.is_some() => 8,
         _ => 0,
     }
+}
+
+/// Oversampler impulse delay is expensive to measure and constant per
+/// (rate, SIMD tier); cache the last measured value lock-free.
+fn halfband2_latency(rate: u32) -> u32 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CACHE: AtomicU64 = AtomicU64::new(u64::MAX);
+    let raw = CACHE.load(Ordering::Relaxed);
+    if raw >> 32 == u64::from(rate) {
+        return raw as u32;
+    }
+    let v = kontra_dsp::core::simd::drive::Halfband2x::latency(rate);
+    CACHE.store((u64::from(rate) << 32) | u64::from(v), Ordering::Relaxed);
+    v
+}
+
+fn halfband_latency(rate: u32) -> u32 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CACHE: AtomicU64 = AtomicU64::new(u64::MAX);
+    let raw = CACHE.load(Ordering::Relaxed);
+    if raw >> 32 == u64::from(rate) {
+        return raw as u32;
+    }
+    let v = kontra_dsp::core::Halfband::latency(rate);
+    CACHE.store((u64::from(rate) << 32) | u64::from(v), Ordering::Relaxed);
+    v
 }
 
 pub fn tone(s: &ir::Shaper) -> drive::Tone {

@@ -315,6 +315,8 @@ impl ModDelay {
         }
     }
     pub fn set(&mut self, s: Settings) {
+        // Capacity is reserved by `new` during preparation (up to MAX_MS), so
+        // live time changes never allocate or free the ring on the audio thread.
         self.damping = one_pole(s.damping_hz, self.rate).clamp(0.0, 1.0);
         let rate = self.rate as u32;
         let steep = s.steep_low_cut && s.low_cut_hz > 0.0;
@@ -383,7 +385,13 @@ impl ModDelay {
     }
     #[must_use]
     pub fn memory(&self) -> usize {
-        self.ring.len()
+        if let Some(replika) = &self.replika {
+            return self.ring.len().max(replika.ring_b.len());
+        }
+        let need_ms = (self.s.ms.max(0.0) + self.s.depth_ms.abs() + self.s.spread_ms.abs())
+            .clamp(0.0, MAX_MS);
+        let need = (need_ms * 0.001 * self.rate) as usize + 8;
+        need.min(self.ring.len())
     }
     pub fn idle(&mut self, frames: usize) {
         let longest = self.ring.len().saturating_sub(3) as f32;
@@ -436,11 +444,132 @@ impl ModDelay {
         }
         written
     }
+    /// Fast path for a shallow static stereo alignment delay: one
+    /// unmodulated wet head, unity input/output
+    /// matrices, no feedback, filters, shaping or noise. Builds a contiguous
+    /// window from the old ring tail plus this chunk's input, then evaluates
+    /// the same cubic as [`Self::read`] without per-frame ring lookups.
+    fn try_simple(&mut self, io: &mut [[f32; 2]], n: usize, mut written: f32) -> Option<f32> {
+        const ID: [[f32; 2]; 2] = [[1.0, 0.0], [0.0, 1.0]];
+        const ZERO2: [f32; 2] = [0.0; 2];
+        if self.replika.is_some()
+            || self.s.second_head
+            || self.s.direct != 0.0
+            || self.s.depth_ms != 0.0
+            || self.s.lfo_hz != 0.0
+            || self.s.input != ID
+            || self.s.output != ID
+            || self.s.feedback != [[0.0; 2]; 2]
+            || self.s.shape.len() > 1
+            || self.s.noise != ZERO2
+            || self.cut.is_some()
+            || self.shelf.is_some()
+            || self.body.iter().any(Option::is_some)
+            || self.damping != 1.0
+            || self.low_cut != 0.0
+            || self.hp != [[0.0; 2]; 2]
+            || n == 0
+        {
+            return None;
+        }
+        let len = self.ring.len();
+        let longest = len.saturating_sub(3) as f32;
+        let per_ms = 0.001 * self.rate;
+        let target = (self.s.ms * per_ms).max(0.0).min(longest);
+        if self.delay.is_some_and(|d| d != target) {
+            return None;
+        }
+        let spread = [-self.s.spread_ms * per_ms, self.s.spread_ms * per_ms];
+        let v0 = (target + spread[0]).max(2.0).min(longest);
+        let v1 = (target + spread[1]).max(2.0).min(longest);
+        let (w0, w1) = (v0 as usize, v1 as usize);
+        let (t0, t1) = (v0 - w0 as f32, v1 - w1 as f32);
+        let prefix = w0.max(w1) + 3;
+        if prefix + n > 512 || prefix > len {
+            return None;
+        }
+        let mut buf = [[0.0f32; 2]; 512];
+        if self.at >= prefix {
+            let old = self.ring.get(self.at - prefix..self.at)?;
+            buf.get_mut(..prefix)?.copy_from_slice(old);
+        } else {
+            for k in 0..prefix {
+                let idx = (self.at + len - prefix + k) % len;
+                if let (Some(dst), Some(src)) = (buf.get_mut(k), self.ring.get(idx)) {
+                    *dst = *src;
+                }
+            }
+        }
+        let mut new = [[0.0f32; 2]; SPAN];
+        for (f, frame) in io.iter().take(n).enumerate() {
+            let line = [flush(frame[0]), flush(frame[1])];
+            written = written.max(line[0].abs()).max(line[1].abs());
+            if let Some(slot) = new.get_mut(f) {
+                *slot = line;
+            }
+            if let Some(slot) = buf.get_mut(prefix + f) {
+                *slot = line;
+            }
+        }
+        let eval = |win: &[[f32; 2]], t: f32, c: usize| -> f32 {
+            let (ym1, y0, y1, y2) = (win[3][c], win[2][c], win[1][c], win[0][c]);
+            let a = -0.5 * ym1 + 1.5 * y0 - 1.5 * y1 + 0.5 * y2;
+            let b = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
+            let k = -0.5 * ym1 + 0.5 * y1;
+            ((a * t + b) * t + k) * t + y0
+        };
+        let base0 = prefix - w0 - 2;
+        let base1 = prefix - w1 - 2;
+        let mut lp = self.lp;
+        for (f, frame) in io.iter_mut().take(n).enumerate() {
+            let win0 = buf.get(base0 + f..base0 + f + 4)?;
+            let win1 = buf.get(base1 + f..base1 + f + 4)?;
+            let xl = eval(win0, t0, 0);
+            let xr = eval(win1, t1, 1);
+            let l0 = flush(lp[0][0] + (xl - lp[0][0]) * self.damping);
+            let l1 = flush(lp[0][1] + (xr - lp[0][1]) * self.damping);
+            lp[0] = [l0, l1];
+            *frame = [l0, l1];
+        }
+        self.lp = lp;
+        if self.at + n <= len {
+            if let (Some(dst), Some(src)) = (self.ring.get_mut(self.at..self.at + n), new.get(..n))
+            {
+                dst.copy_from_slice(src);
+            }
+        } else {
+            for (f, frame) in new.iter().take(n).enumerate() {
+                let idx = (self.at + f) % len;
+                if let Some(dst) = self.ring.get_mut(idx) {
+                    *dst = *frame;
+                }
+            }
+        }
+        self.at = (self.at + n) % len;
+        self.delay = Some(target);
+        self.written = written;
+        Some(written)
+    }
+
     #[allow(
         clippy::indexing_slicing,
         reason = "hot DSP loop over fixed-size per-channel/per-line arrays and span-sized buffers"
     )]
-    fn span<const H: usize>(&mut self, io: &mut [[f32; 2]], mut written: f32) -> f32 {
+    fn span<const H: usize>(&mut self, io: &mut [[f32; 2]], written: f32) -> f32 {
+        let n = io.len().min(SPAN);
+        if H == 1
+            && let Some(w) = self.try_simple(io, n, written)
+        {
+            return w;
+        }
+        self.span_generic::<H>(io, written)
+    }
+
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "hot DSP loop over fixed-size per-channel/per-line arrays and span-sized buffers"
+    )]
+    fn span_generic<const H: usize>(&mut self, io: &mut [[f32; 2]], mut written: f32) -> f32 {
         let n = io.len().min(SPAN);
         let per_ms = 0.001 * self.rate;
         let len = self.ring.len();
@@ -1011,6 +1140,110 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn static_stereo_delay() -> Settings {
+        Settings {
+            ms: 0.675,
+            depth_ms: 0.0,
+            second_head: false,
+            input: [[1.0, 0.0], [0.0, 1.0]],
+            feedback: [[0.0; 2]; 2],
+            output: [[1.0, 0.0], [0.0, 1.0]],
+            damping_hz: f32::INFINITY,
+            low_cut_hz: 0.0,
+            steep_low_cut: false,
+            body: std::borrow::Cow::Borrowed(&[]),
+            triangle_s: None,
+            shape: std::borrow::Cow::Borrowed(&[]),
+            noise: [0.0; 2],
+            high_shelf: None,
+            spread_ms: 0.625,
+            lfo_hz: 0.0,
+            phase: 0.0,
+            direct: 0.0,
+        }
+    }
+
+    #[test]
+    fn the_shallow_static_delay_path_matches_the_generic_span() {
+        let s = static_stereo_delay();
+        let mut fast = ModDelay::new(s.clone(), 48_000, 0.675);
+        let mut slow = ModDelay::new(s, 48_000, 0.675);
+        let mut input = vec![[0.0f32; 2]; 2048];
+        for (i, frame) in input.iter_mut().enumerate() {
+            let t = i as f32 / 48_000.0;
+            *frame = [0.6 * (t * 997.0).sin(), 0.4 * (t * 311.0).cos()];
+        }
+        let mut a = input.clone();
+        let mut b = input;
+        for chunk in a.chunks_mut(64) {
+            fast.process(chunk);
+        }
+        for chunk in b.chunks_mut(64) {
+            slow.span_generic::<1>(chunk, 0.0);
+        }
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn a_fixed_delay_matches_its_six_second_ring_generic_path() {
+        let s = static_stereo_delay();
+        let mut input = vec![[0.0f32; 2]; 4096];
+        for (i, frame) in input.iter_mut().enumerate() {
+            let t = i as f32 / 48_000.0;
+            *frame = [
+                0.5 * (t * 1931.0).sin() + 0.2 * (t * 47.0).cos(),
+                0.3 * (t * 733.0).cos(),
+            ];
+        }
+        let run = |max_ms: f32, fast: bool| {
+            let mut d = ModDelay::new(s.clone(), 48_000, max_ms);
+            let mut buf = input.clone();
+            for chunk in buf.chunks_mut(64) {
+                if fast {
+                    d.process(chunk);
+                } else {
+                    d.span_generic::<1>(chunk, 0.0);
+                }
+            }
+            buf
+        };
+        let small = run(0.675, true);
+        let reference = run(6000.0, false);
+        assert_eq!(small, reference);
+    }
+
+    #[test]
+    fn live_delay_increase_within_reserved_capacity_keeps_sample_ages() {
+        let mut s = static_stereo_delay();
+        s.ms = 10.0;
+        s.spread_ms = 0.0;
+        // Prepare capacity for the longer live time off the audio thread.
+        let mut d = ModDelay::new(s.clone(), 48_000, 100.0);
+        let ring_ptr = d.ring.as_ptr();
+        let mut warm = vec![[0.0f32; 2]; 100];
+        warm[0] = [1.0, 1.0];
+        for chunk in warm.chunks_mut(64) {
+            d.process(chunk);
+        }
+        s.ms = 100.0;
+        d.set(s);
+        assert_eq!(d.ring.as_ptr(), ring_ptr, "set must not replace the ring");
+        assert_eq!(d.ring.len(), 4808, "100 ms ring capacity was reserved");
+        let mut tail = vec![[0.0f32; 2]; 6000];
+        for chunk in tail.chunks_mut(64) {
+            d.process(chunk);
+        }
+        // The impulse entered 100 frames ago; the live change glides toward the
+        // new 100 ms delay instead of clipping to the old 10 ms ring position.
+        let peak = tail
+            .iter()
+            .enumerate()
+            .max_by(|x, y| x.1[0].abs().total_cmp(&y.1[0].abs()))
+            .unwrap();
+        assert!(peak.0 > 4000, "impulse arrives too early at {}", peak.0);
+        assert!(peak.1[0].abs() > 0.5);
     }
 }
 

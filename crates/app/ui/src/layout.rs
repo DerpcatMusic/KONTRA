@@ -98,18 +98,22 @@ pub fn resolve(tree: &mut Interface, changed: impl IntoIterator<Item = usize>) {
         // An XY pad keeps its own size over a smaller picture: its cursors
         // travel the whole pad (Kontakt 8 oracle, probe/xy2.ksp).
         if let Some((size, stretch)) = meta.filter(|_| !matches!(w.kind, Kind::Xy { .. })) {
+            // A text-bearing label keeps its authored bounds; an empty
+            // picture-holder label takes the picture's own size even when a
+            // performance view carried the default 87x18 label size.
+            let picture_holder = matches!(w.kind, Kind::Label) && !has_visible_label_text;
             // A resizable picture stretches only over a size the script set;
             // on a stock-sized axis the control takes the picture's frame, as
             // Kontakt sizes a pictured slider it never sized (Piano in Blue's
             // dials and faders are resizable 127-frame strips, drawn whole).
-            if (!stretch[0] || stock[0]) && !explicit_axes[0] {
+            if (!stretch[0] || stock[0]) && (!explicit_axes[0] || picture_holder) {
                 w.rect.width = if matches!(w.kind, Kind::Label) && has_visible_label_text {
                     w.rect.width.max(size.width)
                 } else {
                     size.width
                 };
             }
-            if (!stretch[1] || stock[1]) && !explicit_axes[1] {
+            if (!stretch[1] || stock[1]) && (!explicit_axes[1] || picture_holder) {
                 w.rect.height = if matches!(w.kind, Kind::Label) && has_visible_label_text {
                     w.rect.height.max(size.height)
                 } else {
@@ -288,5 +292,37 @@ mod tests {
         resolve(&mut tree, 0..2);
         assert_eq!(tree.widgets[0].rect, Rect::new(10, 20, 50, 50));
         assert_eq!(tree.widgets[1].rect, Rect::new(0, 0, 120, 30));
+    }
+
+    #[test]
+    fn empty_label_with_unstretched_panel_art_takes_the_picture_size() {
+        let mut tree = Interface {
+            pages: vec![Page::default()],
+            assets: vec![kontra_ui_model::Asset {
+                path: "Resources/pictures/panel_bg.png".into(),
+                kind: AssetKind::Image(kontra_ui_model::ImageMeta {
+                    size: Some(kontra_ui_model::Size {
+                        width: 366.,
+                        height: 212.,
+                    }),
+                    stretch: [false, false],
+                    ..Default::default()
+                }),
+            }],
+            ..Interface::default()
+        };
+        let mut bg = Widget::new(
+            "$panel_bg",
+            PageRef(0),
+            Rect::new(128, 112, 87, 18),
+            Kind::Label,
+        );
+        bg.images.push(kontra_ui_model::ImageUse::new(
+            kontra_ui_model::AssetRef(0),
+            Role::Background,
+        ));
+        tree.widgets.push(bg);
+        resolve(&mut tree, 0..1);
+        assert_eq!(tree.widgets[0].rect, Rect::new(128, 112, 366, 212));
     }
 }

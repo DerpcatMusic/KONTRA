@@ -54,6 +54,14 @@ impl Levels {
         }
     }
 
+    /// Whether the matrix is already the identity (or has never been aimed),
+    /// so a slot that only touches taps leaves its audio unchanged.
+    #[must_use]
+    pub fn stable_identity(&self) -> bool {
+        !self.glide.aimed
+            || (self.glide.resting() && self.glide.to == [1.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    }
+
     /// [`Self::mix`] for `frames` frames of silence in and out: the levels
     /// glide on, nothing is read.
     pub fn idle(&mut self, dry: f32, level: f32, frames: usize) {

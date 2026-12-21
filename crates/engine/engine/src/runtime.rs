@@ -42,6 +42,20 @@ pub(crate) fn rotate_scale_bits(bits: u16, key: u8) -> u16 {
     }
 }
 
+/// The performance-view name a script asks for, without its `.nckp` suffix.
+/// Scripts pass either the stem or the file name (`load_performance_view`).
+fn performance_view_stem(name: &str) -> &str {
+    let name = name.trim();
+    if name.len() >= 5
+        && name.is_char_boundary(name.len() - 5)
+        && name[name.len() - 5..].eq_ignore_ascii_case(".nckp")
+    {
+        &name[..name.len() - 5]
+    } else {
+        name
+    }
+}
+
 /// Returns the 12-bit scale bitmask for scale index `idx` (falling back to index 0).
 pub(crate) fn scale_bits(idx: usize) -> u16 {
     SCALES
@@ -162,7 +176,9 @@ impl Engine {
             Action::LoadPerformanceView => {
                 let asked = call.texts.first().map_or("", Text::as_str);
                 let prepared = self.script().and_then(|s| s.view.as_deref());
-                if !prepared.is_some_and(|v| v.eq_ignore_ascii_case(asked)) {
+                if !prepared.is_some_and(|v| {
+                    v.eq_ignore_ascii_case(performance_view_stem(asked))
+                }) {
                     self.count_unhandled(Action::LoadPerformanceView);
                 }
             },

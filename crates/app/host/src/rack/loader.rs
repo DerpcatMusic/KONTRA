@@ -1,6 +1,7 @@
 //! Off-thread instrument loading: the latest load per part wins and [`Rack::finish_loads`] installs it.
 
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
 use super::{Built, Rack};
@@ -36,7 +37,8 @@ type Done = (Job, Result<Built, crate::Error>);
 pub(crate) struct Loads {
     thread: Option<(mpsc::Sender<Job>, mpsc::Receiver<Done>)>,
     latest: Vec<u64>,
-    running: Vec<(usize, u64, SavedPart, bool)>,
+    /// `(part, generation, saved part, place_later, restoring)`.
+    running: Vec<(usize, u64, SavedPart, bool, bool)>,
 }
 
 fn snapshot(job: &mut Job) -> Option<Result<kontra_engine::ir::Instrument, crate::Error>> {
@@ -149,7 +151,36 @@ impl Rack {
         if std::thread::Builder::new()
             .name("kontra-loader".into())
             .spawn(move || {
-                for mut job in take {
+                let mut pending: VecDeque<Job> = VecDeque::new();
+                loop {
+                    // A fast run of preset clicks can queue many full loads
+                    // faster than they finish. Keep only the newest load per
+                    // part so stale snapshots/instruments are never read and
+                    // the rack does not crawl through a long backlog.
+                    let coalesce = |pending: &mut VecDeque<Job>, job: Job| {
+                        if let Some(existing) = pending.iter_mut().find(|p| p.part == job.part) {
+                            *existing = job;
+                        } else {
+                            pending.push_back(job);
+                        }
+                    };
+                    while let Ok(job) = take.try_recv() {
+                        coalesce(&mut pending, job);
+                    }
+                    while pending.is_empty() {
+                        match take.recv() {
+                            Ok(job) => coalesce(&mut pending, job),
+                            Err(_) => return,
+                        }
+                        while let Ok(job) = take.try_recv() {
+                            coalesce(&mut pending, job);
+                        }
+                    }
+                    let mut job = pending.pop_front().expect("pending not empty");
+                    if pending.iter().any(|p| p.part == job.part) {
+                        // A newer load for the same part is already queued.
+                        continue;
+                    }
                     let built = read(&mut job, rate, &mut store);
                     if give.send((job, built)).is_err() {
                         return;
@@ -163,7 +194,25 @@ impl Rack {
         }
     }
 
+    /// Whether `part` already has an equivalent plain load of `path` in flight.
+    /// A restoration of the same path is not equivalent and may be superseded.
+    pub(super) fn duplicate_plain_load(&self, part: usize, path: &Path) -> bool {
+        self.loads
+            .running
+            .iter()
+            .any(|r| r.0 == part && !r.4 && r.2.path == path)
+    }
+
     pub(crate) fn post(&mut self, mut job: Job) -> Result<(), crate::Error> {
+        // Clicking a base instrument/snapshot again while the same file is
+        // still loading should not start a second full parse (and restart
+        // the wait or reset its progress); the running load already has the
+        // newest values.
+        if job.restore.is_none() && self.duplicate_plain_load(job.part, &job.path) {
+            return Ok(());
+        }
+        // A full load replaces any snapshot recall still being built.
+        self.cancel_native(job.part);
         if let Some(progress) = self.store.progress() {
             progress.begin();
         }
@@ -184,8 +233,11 @@ impl Rack {
             |(p, _)| p.clone(),
         );
         let loads = &mut self.loads;
+        let restoring = job.restore.is_some();
         loads.running.retain(|r| r.0 != job.part);
-        loads.running.push((job.part, job.generation, saved, false));
+        loads
+            .running
+            .push((job.part, job.generation, saved, false, restoring));
         let mut job = match &loads.thread {
             Some((jobs, _)) => match jobs.send(job) {
                 Ok(()) => return Ok(()),

@@ -175,7 +175,14 @@ impl Engine {
         let Some(which) = effect_par(par) else {
             return false;
         };
-        let raw = f64::from(value.clamp(0, 1_000_000));
+        // A bypass write is a flag: any non-zero value (scripts commonly
+        // pass `abs(0) - 1 = -1` for "bypassed") means bypassed, so it must
+        // not be clamped to the normalized 0..=1_000_000 range.
+        let raw = f64::from(if par == EnginePar::EffectBypass {
+            value
+        } else {
+            value.clamp(0, 1_000_000)
+        });
         let set = self
             .effect_mut(group, slot, generic)
             .is_some_and(|e| which.set(e, raw));

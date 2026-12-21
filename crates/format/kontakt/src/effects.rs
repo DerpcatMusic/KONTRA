@@ -767,6 +767,10 @@ fn slot_effect(
         .mix
         .filter(|_| effect.id == 0x65)
         .map(crate::raum::mix_gains);
+    // Send Levels has no output or dry controls: its BParFX slot gains are
+    // unused padding (some libraries save 0.0, which would otherwise mute
+    // the whole bus). It taps the direct signal at unity.
+    let is_sends = matches!(kind, Some(ir::EffectKind::Sends(_)));
     let effect_out = ir::Effect {
         kind: kind.unwrap_or(if parallel {
             ir::EffectKind::OtherWet
@@ -774,7 +778,9 @@ fn slot_effect(
             ir::EffectKind::Other
         }),
         bypass: params.bypass,
-        output: if legacy_eq {
+        output: if is_sends {
+            1.0
+        } else if legacy_eq {
             1.0
         } else if let Some((_, wet)) = raum_mix {
             params.output_gain * wet
@@ -783,7 +789,9 @@ fn slot_effect(
         } else {
             params.output_gain * slot.output_scale
         },
-        dry: if let Some((dry, _)) = raum_mix {
+        dry: if is_sends {
+            0.0
+        } else if let Some((dry, _)) = raum_mix {
             params.output_gain * dry
         } else if parallel || effect.id == 0x13 {
             params.dry_level
@@ -2666,6 +2674,44 @@ mod tests {
             sp.map(|(e, ..)| e.kind),
             Some(ir::EffectKind::SurroundPanner { .. })
         ));
+    }
+
+    #[test]
+    fn send_levels_slot_passes_direct_signal_at_unity_regardless_of_saved_gains() {
+        let mut resolver =
+            crate::samples::Resolver::new(std::path::Path::new("."), None).expect("resolver");
+        let mut impulses = crate::impulse::Impulses::new(
+            std::collections::HashMap::new(),
+            &mut resolver,
+            std::path::Path::new("."),
+            None,
+            None,
+        );
+        let mut notes = Notes::default();
+        let mut knobs = Vec::new();
+        let mut model = None;
+        let mut held = Vec::new();
+
+        let levels = [0.0f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0];
+        let mut pub_data = 8u32.to_le_bytes().to_vec();
+        for level in levels {
+            pub_data.extend(level.to_le_bytes());
+        }
+        let fx = fx_slot(11, false, 0.0, 0.0, 0x17, 0x50, pub_data);
+        let (e, _, _, _) = slot_effect(
+            &fx,
+            &mut impulses,
+            "bus 1 slot 7",
+            &mut notes,
+            (&mut knobs, &mut model, &mut held),
+        )
+        .expect("send levels");
+        assert_eq!(e.kind, ir::EffectKind::Sends(levels));
+        assert_eq!(
+            (e.output, e.dry),
+            (1.0, 0.0),
+            "Send Levels has no output/dry controls; saved slot gains must not mute the bus"
+        );
     }
 
     #[test]

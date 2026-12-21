@@ -577,6 +577,59 @@ fn a_script_bypass_takes_a_playing_voices_filter_out() {
     assert!((open - 0.5).abs() < 1e-3, "bypassed: {open}");
 }
 
+/// A bypass write is a flag, not a normalized parameter: `abs(0) - 1 = -1`
+/// must bypass a playing voice's filter. Clamping to 0..1_000_000 turned -1
+/// into 0, which `EffectPar::Bypass` reads as active.
+#[test]
+fn a_script_bypass_flag_accepts_minus_one_from_abs_zero() {
+    use kontra_engine::ir;
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let mut plan = Plan::new(vec![zone(&mut store, 0.5, 0)], 16);
+    plan.groups[0].inserts = vec![Some(ir::Effect {
+        kind: ir::EffectKind::Filter(ir::Filter {
+            pass: ir::Pass::High,
+            hz: 1000.0,
+            stages: 1,
+            ladder: None,
+            damping: [1.4, 1.4, 1.4],
+            gain: 1.0,
+            octaves: 1.0,
+            q_octaves: 0.0,
+            band_2v1: false,
+        }),
+        bypass: false,
+        output: 1.0,
+        dry: 0.0,
+    })];
+    plan.groups[0].mods = vec![ir::Mod {
+        name: String::new(),
+        slot: 0,
+        target: 0,
+        bypass: false,
+        route: ir::ModRoute::new(
+            ir::Source::Controller(74),
+            ir::ParamAddr::FilterCutoff { insert: 0 },
+            0.0,
+        ),
+    }];
+    let script = kontra_ksp::compile(
+        "on controller
+            set_engine_par($ENGINE_PAR_EFFECT_BYPASS, abs(0) - 1, 0, 0, -1)
+        end on",
+        &[],
+    )
+    .unwrap();
+    plan.scripts = vec![kontra_host::script::plan(&script, &[], &[])];
+    let mut e = Engine::new(Arc::new(plan), store.client(), RATE);
+    assert!(level(&mut e, &[on(60)]).abs() < 1e-3, "filtered");
+    let cc = Timed {
+        at: SampleTime(0),
+        body: Event::midi1(0xB0, 1, 100),
+    };
+    let open = level(&mut e, &[cc]);
+    assert!((open - 0.5).abs() < 1e-3, "bypassed: {open}");
+}
+
 /// A group waveshaper bypassed at load clips each voice once a script
 /// switches it on.
 #[test]
@@ -4665,6 +4718,8 @@ fn a_script_loads_only_the_performance_view_it_has() {
         Engine::new(Arc::new(plan), store.client(), RATE).unhandled_actions()
     };
     assert_eq!(run("main"), vec![]);
+    assert_eq!(run("Main.nckp"), vec![]);
+    assert_eq!(run("MAIN.NCKP"), vec![]);
     assert_eq!(
         run("Other"),
         vec![(kontra_engine::Action::LoadPerformanceView, 1)]

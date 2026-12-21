@@ -50,7 +50,7 @@ impl Rack {
     pub fn recall(&mut self, part: usize, preset: &Preset, path: Option<&Path>) -> bool {
         // Every recall is newer than a snapshot's still being made: that
         // one never lands (a load moves the part's generation instead).
-        self.native.retain(|n| n.part != part);
+        self.cancel_native(part);
         let clean_base = self
             .base_plans
             .get(part)

@@ -713,11 +713,17 @@ impl Snapshot {
             && shown.parked_faces.is_empty()
             && app.parts.len() == self.parts.len()
         {
+            let mut arrived = false;
             for pictures in [&mut app.covers, &mut app.banners].into_iter().flatten() {
-                pictures.poll();
+                arrived |= pictures.poll();
             }
             for face in app.parts.iter_mut().filter_map(|p| p.face.as_mut()) {
-                face.pictures.poll();
+                arrived |= face.pictures.poll();
+            }
+            // Decoded pictures need one more frame drawn; they do not change
+            // the rack snapshot itself, so do not report a snapshot change.
+            if arrived {
+                wake.map(|w| w());
             }
             return false;
         }

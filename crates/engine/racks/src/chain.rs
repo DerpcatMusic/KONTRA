@@ -39,6 +39,8 @@ pub struct Chain {
     pub direct_out: Option<u8>,
     pub mix: Box<[[f32; 2]]>,
     pub live: bool,
+    /// Set by a parallel group-chain pass for the output-mix pass that follows.
+    pub ran: bool,
     /// Its filters still ring: they last ran and were not silent after.
     /// Only running changes them, so a silent chain is known without a look.
     pub ringing: bool,
@@ -76,6 +78,7 @@ impl Chain {
             direct_out: None,
             mix: vec![[0.0; 2]; MAX_SPAN as usize].into(),
             live: false,
+            ran: false,
             ringing: false,
         }
     }
