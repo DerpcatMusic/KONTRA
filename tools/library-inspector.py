@@ -24,7 +24,7 @@ import webbrowser
 
 ROOT = Path(__file__).resolve().parents[1]
 VIEWER = Path(__file__).with_suffix(".html")
-HEAVY = Path("/home/derpcat/.cache/kontakto-heavy")
+HEAVY = Path(os.environ["KONTRA_HEAVY_WRAPPER"]) if os.environ.get("KONTRA_HEAVY_WRAPPER") else None
 PROGRESS_PHASES = frozenset(("snapshot_or_container", "snapshot_base", "container",
     "program_metadata", "source_frontend", "translate_and_initialize", "ui_projection",
     "ui_render", "conversion_report_and_placeholder_plan", "bank_directory",
@@ -32,7 +32,7 @@ PROGRESS_PHASES = frozenset(("snapshot_or_container", "snapshot_base", "containe
 
 
 def default_binary() -> Path:
-    target = Path("/mnt/Windows11/DEV_WORKSPACE/Toolchains/User/cargo-target")
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
     optimized = [target / profile / "corpus-health" for profile in ("dsp-dev", "ci", "release")]
     optimized.append(target / f"kontakto-{ROOT.name}" / "ci" / "corpus-health")
     available = [path for path in optimized if path.is_file()]
@@ -76,7 +76,7 @@ def inspect_command(binary: Path, path: str, *, initialize: bool,
                 "--bind", str(ram), str(ram), "--", *args]
     elif initialize:
         raise RuntimeError("Initialization requires bubblewrap (bwrap) to keep library files read-only. Static inspection remains available.")
-    if HEAVY.is_file():
+    if HEAVY is not None and HEAVY.is_file():
         args.insert(0, str(HEAVY))
     return args
 

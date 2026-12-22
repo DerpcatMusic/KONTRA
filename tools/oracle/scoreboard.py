@@ -128,7 +128,7 @@ def inspect_binary(given):
                           text=True).stdout.strip()
     common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=HERE,
                             capture_output=True, text=True).stdout.strip()
-    target = (Path("/data/dev/workspace/Toolchains/User/cargo-target") / Path(common).parent.name
+    target = (Path(os.environ.get("CARGO_TARGET_DIR", Path(tree) / "target")) / Path(common).parent.name
               / f"{Path(tree).name}-{hashlib.sha1(tree.encode()).hexdigest()[:8]}")
     found = target / "release" / "kontra-inspect"
     if not tree or not found.exists():
@@ -488,7 +488,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     for cmd in ("capture", "score"):
         p = sub.add_parser(cmd)
-        p.add_argument("root", nargs="?", default="/data/dev/workspace/PluginArtifacts/KONTRA/parity-refs")
+        p.add_argument("root", nargs="?", default=os.environ.get("KONTRA_PARITY_REFS", "artifacts/parity-refs"))
         p.add_argument("--only", nargs="*", choices=sorted(LIBRARIES))
         p.add_argument("--inspect")
         p.add_argument("--tag", default="v3")

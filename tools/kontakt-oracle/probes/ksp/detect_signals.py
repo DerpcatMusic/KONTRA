@@ -1,11 +1,11 @@
 """Write the WAVs probes/ksp/detect_laws.kspp detects (44.1 kHz, 16-bit, mono) into
-/data/dev/workspace/BuildScratch/oracle-mf. The same signals are built by
+/tmp/oracle-mf. The same signals are built by
 kontra-host's tests (detections_follow_kontakts_laws)."""
 import math, struct, sys, wave
 from pathlib import Path
 
 RATE = 44100
-OUT = Path(sys.argv[1] if len(sys.argv) > 1 else "/data/dev/workspace/BuildScratch/oracle-mf")
+OUT = Path(sys.argv[1] if len(sys.argv) > 1 else "/tmp/oracle-mf")
 
 
 def chord(freqs, seconds, amp=0.8):

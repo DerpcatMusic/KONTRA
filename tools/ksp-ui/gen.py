@@ -20,7 +20,7 @@ HERE = Path(__file__).resolve().parent
 PROBES = HERE / "probes"
 PICTURES = HERE / "lib" / "Resources" / "pictures"
 # Where a probe saves its trace: Kontakt writes it there (Z: is /), KONTRA under its save folder.
-TRACE_DIR = "Z:/data/dev/workspace/scratch/ksp-ui-trace"
+TRACE_DIR = "Z:/tmp/ksp-ui-trace"
 
 
 def trace_path(page):

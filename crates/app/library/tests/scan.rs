@@ -229,8 +229,8 @@ fn names_lose_versions_brackets_and_packaging() {
         ("Areia".into(), "Audio Imperia".into())
     );
     assert_eq!(
-        clean_name("Shreddage 3.5 E-Upright 1.0.1 [Impact Soundworks] rutracker.org").0,
-        "Shreddage E-Upright rutracker.org"
+        clean_name("Shreddage 3.5 E-Upright 1.0.1 [Impact Soundworks] archive.example").0,
+        "Shreddage E-Upright archive.example"
     );
     assert_eq!(clean_name("Una_Corda_Library_v1.1").0, "Una Corda");
     assert_eq!(clean_name("[Only]").0, "[Only]");

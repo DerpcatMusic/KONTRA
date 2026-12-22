@@ -70,7 +70,7 @@ def generate(repo, v1, destination, census=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", type=Path, default=Path.cwd())
-    parser.add_argument("--v1", type=Path, default=Path("/home/derpcat/.t3/worktrees/KONTAKTO/decipher-readers-v1"))
+    parser.add_argument("--v1", type=Path, required=True)
     parser.add_argument("--out", type=Path, default=Path("docs/architecture-v2"))
     parser.add_argument("--census", type=Path, default=Path("docs/architecture-v2/kontakt-census/fields.tsv"))
     args = parser.parse_args()

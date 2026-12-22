@@ -178,5 +178,5 @@ on persistence_changed
 end on
 
 on pgs_changed
-  save_array_str(!log, "Z:/data/dev/workspace/scratch/ksp-ui-trace/hiding.nka")
+  save_array_str(!log, "Z:/tmp/ksp-ui-trace/hiding.nka")
 end on

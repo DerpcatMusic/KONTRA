@@ -16,14 +16,12 @@ use kontra_host::state::{Saved, SavedPart};
 use moose::core::{ExactAddress, ExactEvent, ExactEventBody, ExactNoteAddress, ExactNoteKind};
 use moose::prelude::*;
 
-use super::tests::{BLOCK, KONTAKT, RATE, activate};
+use super::tests::{BLOCK, RATE, activate, kontakt_dir, uvi_dir};
 use crate::{Dsp, Kontra, KontraParams, Tick};
 
 mod live;
 mod touch;
 mod window;
-
-const UVI: &str = "/data/main/Libraries/UVI";
 
 /// The longest a release tail may ring after a segment's last note-off.
 const TAIL_S: f64 = 20.0;
@@ -952,7 +950,7 @@ const PROGRAMS: [&str; 10] = [
     "ANALOG STRINGS/Instruments/ANALOG STRINGS.nki",
     "Conflux 1.1.0 [Native Instruments]/Instruments/Conflux.nki",
     "UVI:VWinds - Clarinets/VWinds-AClarinet.ufs/Presets/Clarinet A.uvip",
-    "UVI:UVI - Augmented Orchestra v1.1.2-R2R/Augmented Orchestra.ufs/Presets/00 Orchestra/01 Strings/W Strings Harmonic.uvip",
+    "UVI:Augmented Orchestra/Augmented Orchestra.ufs/Presets/00 Orchestra/01 Strings/W Strings Harmonic.uvip",
 ];
 
 #[test]
@@ -986,8 +984,20 @@ fn real_performances_sound_on_time_end_and_never_burst() {
         .map(|(_, p)| p);
     for program in programs {
         let path = match program.strip_prefix("UVI:") {
-            Some(p) => Path::new(UVI).join(p),
-            None => Path::new(KONTAKT).join(program),
+            Some(p) => {
+                let Some(dir) = uvi_dir() else {
+                    eprintln!("skipped: KONTRA_UVI_DIR unset for {program}");
+                    continue;
+                };
+                dir.join(p)
+            }
+            None => {
+                let Some(dir) = kontakt_dir() else {
+                    eprintln!("skipped: KONTRA_KONTAKT_DIR unset for {program}");
+                    continue;
+                };
+                dir.join(program)
+            }
         };
         // A .ufs is a file; the program is inside it.
         if !path.ancestors().any(Path::is_file) {

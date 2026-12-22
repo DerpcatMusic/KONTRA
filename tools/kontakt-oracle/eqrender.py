@@ -28,7 +28,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import wavutil  # noqa: E402
 
-PRESETS = Path("/home/derpcat/.wine/drive_c/Program Files/Common Files/VST3/Portapotty/Kontakt 8/Presets")
+PRESETS = Path(os.environ.get("KONTAKT_PRESETS_DIR", Path.home() / ".wine/drive_c/Program Files/Native Instruments/Kontakt 8/Presets"))
 PERIOD = 1.6      # seconds between steps
 PLAY_AT = 0.3    # note this long after the step's CC (settle time)
 PROBES = [30, 60, 100, 200, 500, 1000, 2000, 5000, 10000, 15000]

@@ -4,7 +4,7 @@ S declare $z
 S declare $r
 S set_num_user_zones(1)
 S $z := %NI_USER_ZONE_IDS[0]
-S $r := set_sample($z, "Z:/data/dev/workspace/BuildScratch/oracle-mf/tone.wav")
+S $r := set_sample($z, "Z:/tmp/oracle-mf/tone.wav")
 S set_zone_par($z, $ZONE_PAR_LOW_KEY, 60)
 S set_zone_par($z, $ZONE_PAR_HIGH_KEY, 71)
 S set_zone_par($z, $ZONE_PAR_LOW_VELO, 1)

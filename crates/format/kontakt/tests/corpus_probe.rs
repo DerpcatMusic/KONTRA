@@ -1,5 +1,5 @@
 //! Integration parity tests for Wave 2 FX modules, held/opaque engine pars,
-//! and optional real-corpus checks (`/data/main/Libraries/Kontakt`).
+//! and optional real-corpus checks (`KONTRA_KONTAKT_DIR`).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -69,9 +69,11 @@ fn collect_files(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
 }
 
 #[test]
-#[ignore = "reads /data/main/Libraries/Kontakt"]
+#[ignore = "reads KONTRA_KONTAKT_DIR"]
 fn corpus_vista_and_multis_load_with_new_wave2_fidelity() {
-    let root = Path::new("/data/main/Libraries/Kontakt");
+    let Some(root) = std::env::var_os("KONTRA_KONTAKT_DIR").map(PathBuf::from) else {
+        return;
+    };
     if !root.exists() {
         return;
     }
@@ -98,7 +100,7 @@ fn corpus_vista_and_multis_load_with_new_wave2_fidelity() {
     }
 
     let mut nkms = Vec::new();
-    collect_files(root, "nkm", &mut nkms);
+    collect_files(&root, "nkm", &mut nkms);
     let mut checked = 0usize;
     let mut with_outputs = 0usize;
     let mut with_session = 0usize;

@@ -67,8 +67,7 @@ def _candidate_plugins(fmt: str) -> list[Path]:
                 win_vst3 / "Kontakt 8.vst3" / "Contents" / "x86_64-win" / "Kontakt 8.vst3",
                 win_vst3 / "Kontakt 8.vst3",
                 win_vst3 / "Kontakt 8 Portable.vst3",
-                win_vst3 / "Portapotty" / "Kontakt 8" / "x64" / "VST3" / "Kontakt 8 Portable.vst3",
-                home / ".vst3" / "yabridge" / "Portapotty" / "Kontakt 8" / "x64" / "VST3" / "Kontakt 8 Portable.vst3",
+                home / ".vst3" / "yabridge" / "Kontakt 8 Portable.vst3",
             ]
         )
     elif fmt == "uvi":

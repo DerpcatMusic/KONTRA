@@ -119,7 +119,7 @@ on init
   set_control_par(get_ui_id($fsel), $CONTROL_PAR_POS_Y, 260)
   set_control_par(get_ui_id($fsel), $CONTROL_PAR_WIDTH, 300)
   set_control_par(get_ui_id($fsel), $CONTROL_PAR_HEIGHT, 110)
-  set_control_par_str(get_ui_id($fsel), $CONTROL_PAR_BASEPATH, "Z:/data/dev/workspace/scratch/ksp-ui-trace")
+  set_control_par_str(get_ui_id($fsel), $CONTROL_PAR_BASEPATH, "Z:/tmp/ksp-ui-trace")
   set_control_par(get_ui_id($fsel), $CONTROL_PAR_FILE_TYPE, 1)
   set_control_par(get_ui_id($area), $CONTROL_PAR_POS_X, 330)
   set_control_par(get_ui_id($area), $CONTROL_PAR_POS_Y, 260)
@@ -159,7 +159,7 @@ on persistence_changed
 end on
 
 on pgs_changed
-  save_array_str(!log, "Z:/data/dev/workspace/scratch/ksp-ui-trace/data.nka")
+  save_array_str(!log, "Z:/tmp/ksp-ui-trace/data.nka")
 end on
 
 on ui_control ($dmenu)

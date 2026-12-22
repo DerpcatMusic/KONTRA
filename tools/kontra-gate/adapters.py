@@ -74,7 +74,7 @@ def cpu(run, source):
         if witness['returncode']:
             result['reason'] = 'v2-cpu-adapter-build-failed'
         else:
-            target = Path('/mnt/Windows11/DEV_WORKSPACE/Toolchains/User/cargo-target') / ('kontakto-' + source.name) / 'ci/examples/cpu_audit'
+            target = Path(os.environ.get('CARGO_TARGET_DIR', source / 'target')) / 'ci/examples/cpu_audit'
             binary = run / 'bin/cpu-audit-v2'
             import shutil
             shutil.copy2(target, binary)

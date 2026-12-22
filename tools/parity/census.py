@@ -12,7 +12,8 @@
 # legato, repeats, pedal, velocities, keyswitch sweep 21-35, mod wheel, chord; rows then carry script faults).
 # KONTRA_CENSUS_ROOTS (':'-separated) overrides the roots.
 import json,os,subprocess,sys,concurrent.futures as cf,tempfile,time,collections,datetime
-ART='/data/dev/workspace/PluginArtifacts/kontra-parity'
+import os
+ART=os.environ.get('KONTRA_PARITY_OUT', '/tmp/kontra-parity')
 BIN=os.environ.get('KONTRA_INSPECT_BIN',os.path.join(ART,'kontra-inspect'))
 OUT=os.environ.get('KONTRA_CENSUS_OUT',os.path.join(ART,'play.jsonl'))
 SCENARIO=os.environ.get('KONTRA_CENSUS_SCENARIO',os.path.join(os.path.dirname(os.path.abspath(__file__)),'census.scenario.json'))

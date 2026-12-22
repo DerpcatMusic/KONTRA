@@ -5,8 +5,8 @@ Static HTML/CSS/JavaScript, published to GitHub Pages by `.github/workflows/page
 Build and preview from the checked-out revision (choose an output directory on the dev drive):
 
 ```sh
-python3 website/build_site.py /data/dev/workspace/RunScratch/kontra-site
-python3 -m http.server 4173 --directory /data/dev/workspace/RunScratch/kontra-site
+python3 website/build_site.py /tmp/kontra-site
+python3 -m http.server 4173 --directory /tmp/kontra-site
 # open http://localhost:4173, Ctrl+C to stop
 ```
 
@@ -20,7 +20,7 @@ Progress is the one roadmap and compatibility page, and every number on it is ge
 python3 website/check.py
 python3 website/test_build_site.py
 node website/test-releases.cjs
-python3 website/check.py /data/dev/workspace/RunScratch/kontra-site
+python3 website/check.py /tmp/kontra-site
 ```
 
 Only public HTML, CSS, JavaScript, generated data and assets are deployed. Design context, checks and build scripts stay out of the artifact. Font and icon provenance/license files remain alongside assets.

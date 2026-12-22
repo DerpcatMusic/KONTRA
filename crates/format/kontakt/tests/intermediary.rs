@@ -61,8 +61,12 @@ fn registry_loads_unencrypted_fixture_via_format_trait() {
 fn encrypted_kontakt_preset_without_nicnt_reports_native_access_protection() {
     // Copy an encrypted real .nki (when installed) into an isolated temp dir
     // without its .nicnt to prove ProtectionStatus::Protected is reported cleanly.
-    let encrypted_nki =
-        Path::new("/data/main/Libraries/Kontakt/ANALOG STRINGS/Instruments/ANALOG STRINGS.nki");
+    let Some(encrypted_nki) = std::env::var_os("KONTRA_KONTAKT_DIR")
+        .map(std::path::PathBuf::from)
+        .map(|d| d.join("ANALOG STRINGS/Instruments/ANALOG STRINGS.nki"))
+    else {
+        return;
+    };
     if !encrypted_nki.is_file() {
         return;
     }

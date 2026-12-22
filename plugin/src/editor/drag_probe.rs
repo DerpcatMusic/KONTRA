@@ -215,29 +215,31 @@ fn probe(name: &str, path: PathBuf, browser_hidden: bool) {
 #[ignore = "real libraries; prints a drag's per-frame cost"]
 fn a_drag_on_a_real_page_frame_by_frame() {
     for hidden in [false, true] {
-        probe(
-            "Analog Strings",
-            PathBuf::from(crate::tests::KONTAKT)
-                .join("ANALOG STRINGS/Instruments/ANALOG STRINGS.nki"),
-            hidden,
-        );
-        probe(
-            "Conflux",
-            PathBuf::from(crate::tests::KONTAKT)
-                .join("Conflux 1.1.0 [Native Instruments]/Instruments/Conflux.nki"),
-            hidden,
-        );
-        probe(
-            "VWinds",
-            PathBuf::from("/data/main/Libraries/UVI")
-                .join("VWinds - Clarinets/VWinds-BbClarinet.ufs/Presets/Bb Clarinet.uvip"),
-            hidden,
-        );
-        probe(
-            "Una Corda",
-            PathBuf::from(crate::tests::KONTAKT)
-                .join("Una Corda Library/Instruments/Una Corda Felt.nki"),
-            hidden,
-        );
+        if let Some(k) = crate::tests::kontakt_dir() {
+            probe(
+                "Analog Strings",
+                k.join("ANALOG STRINGS/Instruments/ANALOG STRINGS.nki"),
+                hidden,
+            );
+            probe(
+                "Conflux",
+                k.join("Conflux 1.1.0 [Native Instruments]/Instruments/Conflux.nki"),
+                hidden,
+            );
+        }
+        if let Some(u) = crate::tests::uvi_dir() {
+            probe(
+                "VWinds",
+                u.join("VWinds - Clarinets/VWinds-BbClarinet.ufs/Presets/Bb Clarinet.uvip"),
+                hidden,
+            );
+        }
+        if let Some(k) = crate::tests::kontakt_dir() {
+            probe(
+                "Una Corda",
+                k.join("Una Corda Library/Instruments/Una Corda Felt.nki"),
+                hidden,
+            );
+        }
     }
 }

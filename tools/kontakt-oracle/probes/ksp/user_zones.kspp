@@ -13,7 +13,7 @@
 #  UNMEASURED: the probe user_zones_empty.kspp (status/length/loop/rate/selected/bpm/mod_range of an EMPTY user zone) returned
 #       nothing, one of those reads stops the script; KONTRA answers 0 for each and status EMPTY (0, the manual's constant).
 # User zones in Kontakt 8.13 (run: ksp_probe.py <nki> this-file). Needs an instrument whose zone 0 holds a
-# sample (ANALOG STRINGS) and /data/dev/workspace/BuildScratch/oracle-mf/tone.wav (1 s, 44.1 kHz, mono,
+# sample (ANALOG STRINGS) and /tmp/oracle-mf/tone.wav (1 s, 44.1 kHz, mono,
 # 440 Hz; tools/kontakt-oracle/probes/ksp/user_zones.py in the PR makes it). set_* are synchronous in
 # on init and answer -1, so every law can be read in one go.
 S declare $z

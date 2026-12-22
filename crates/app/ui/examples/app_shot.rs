@@ -566,7 +566,7 @@ fn parts() -> Vec<Part> {
             keys: vec![(36, 84)],
             needs: vec!["A convolution impulse, Hall.wav, the library does not ship.".into()],
             info: vec![
-                ("File".into(), "/data/main/Libraries/Kontakt/Afflatus Chapter II Brass/Instruments/2 Horns KS.nki".into()),
+                ("File".into(), "/path/to/Libraries/Kontakt/Afflatus Chapter II Brass/Instruments/2 Horns KS.nki".into()),
                 ("Format".into(), "Kontakt 6 instrument".into()),
                 ("Contents".into(), "1,204 zones · 38 groups · 1,204 samples · 2 buses".into()),
                 ("Scripts".into(), "3 scripts · 212 controls · 9 articulations".into()),

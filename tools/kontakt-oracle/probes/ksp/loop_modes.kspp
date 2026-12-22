@@ -2,7 +2,7 @@
 S declare $z
 S set_num_user_zones(1)
 S $z := %NI_USER_ZONE_IDS[0]
-S set_sample($z, "Z:/data/dev/workspace/BuildScratch/oracle-mf/tone.wav")
+S set_sample($z, "Z:/tmp/oracle-mf/tone.wav")
 S set_loop_par($z, 1, $LOOP_PAR_MODE, 0)
 R mode_0 get_loop_par($z, 1, $LOOP_PAR_MODE)
 S set_loop_par($z, 1, $LOOP_PAR_MODE, 1)

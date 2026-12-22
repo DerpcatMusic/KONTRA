@@ -625,7 +625,9 @@ fn child(file: &Path, start: u64, count: u64) -> Result<(), Box<dyn std::error::
 }
 
 fn scratch(file: &Path) -> PathBuf {
-    PathBuf::from("/data/dev/workspace/BuildScratch/kontra-fuzz").join(format!(
+    let base = std::env::var_os("KONTRA_FUZZ_DIR")
+        .map_or_else(|| std::env::temp_dir().join("kontra-fuzz"), PathBuf::from);
+    base.join(format!(
         "{}-{:x}",
         std::process::id(),
         fnv(&file.to_string_lossy())

@@ -46,8 +46,13 @@ fn another_instrument_with_the_same_script_compiles_nothing() {
     assert_eq!(build(&mut store, "Other", "on init\nend on"), 1);
 }
 
-const K: &str = "/data/main/Libraries/Kontakt";
-const U: &str = "/data/main/Libraries/UVI";
+fn kontakt_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("KONTRA_KONTAKT_DIR").map(std::path::PathBuf::from)
+}
+
+fn uvi_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("KONTRA_UVI_DIR").map(std::path::PathBuf::from)
+}
 
 fn step(rack: &mut Rack, what: &str, path: &str) {
     let path = Path::new(path);
@@ -77,14 +82,20 @@ fn step(rack: &mut Rack, what: &str, path: &str) {
 #[test]
 #[ignore = "real libraries; a measurement"]
 fn what_each_swap_costs() {
-    if !Path::new(K).exists() {
+    let (Some(k_dir), Some(u_dir)) = (kontakt_dir(), uvi_dir()) else {
+        return;
+    };
+    if !k_dir.exists() {
         return;
     }
+    let k = k_dir.to_string_lossy();
+    let u = u_dir.to_string_lossy();
     let store = Store::new(StoreConfig::DEFAULT).unwrap();
     let (mut rack, _audio) = Rack::new(48_000, store, 512);
-    let as_ = format!("{K}/ANALOG STRINGS");
-    let dolce = format!("{K}/Audio Imperia Dolce/Instruments/01 7 1st Violins");
-    let ao = format!("{U}/UVI - Augmented Orchestra v1.1.2-R2R/Augmented Orchestra.ufs");
+    let as_ = format!("{k}/ANALOG STRINGS");
+    let dolce = format!("{k}/Audio Imperia Dolce/Instruments/01 7 1st Violins");
+    let ao = std::env::var("KONTRA_UVI_TEST_BANK")
+        .unwrap_or_else(|_| format!("{u}/Augmented Orchestra/Augmented Orchestra.ufs"));
     let ufs = Path::new(&ao);
     let programs = kontra_format_uvi::programs(ufs).unwrap_or_default();
     eprintln!(
@@ -129,20 +140,30 @@ fn what_each_swap_costs() {
     step(
         &mut rack,
         "uvi: other bank",
-        &format!("{U}/VWinds - Clarinets/VWinds-BbClarinet.ufs/Presets/Bb Clarinet.uvip"),
+        &format!("{u}/VWinds - Clarinets/VWinds-BbClarinet.ufs/Presets/Bb Clarinet.uvip"),
     );
 }
 
 #[test]
 #[ignore = "real libraries; a measurement"]
 fn where_a_swap_spends_its_time() {
-    if !Path::new(K).exists() {
+    let (Some(k_dir), Some(u_dir)) = (kontakt_dir(), uvi_dir()) else {
+        return;
+    };
+    if !k_dir.exists() {
         return;
     }
+    let k = k_dir.to_string_lossy();
+    let u = u_dir.to_string_lossy();
     let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
-    let dolce = format!("{K}/Audio Imperia Dolce/Instruments/01 7 1st Violins");
-    let ao = format!(
-        "{U}/UVI - Augmented Orchestra v1.1.2-R2R/Augmented Orchestra.ufs/Presets/00 Orchestra/01 Strings"
+    let dolce = format!("{k}/Audio Imperia Dolce/Instruments/01 7 1st Violins");
+    let ao = std::env::var("KONTRA_UVI_TEST_BANK").map_or_else(
+        |_| {
+            format!(
+                "{u}/Augmented Orchestra/Augmented Orchestra.ufs/Presets/00 Orchestra/01 Strings"
+            )
+        },
+        |b| format!("{b}/Presets/00 Orchestra/01 Strings"),
     );
     let mut held = Vec::new();
     for path in [
@@ -183,7 +204,13 @@ fn where_a_swap_spends_its_time() {
 #[test]
 fn a_snapshot_load_reads_on_the_loader_thread() {
     use std::time::Duration;
-    let factory = format!("{K}/ANALOG STRINGS/Snapshots/ANALOG STRINGS/Factory");
+    let Some(k_dir) = kontakt_dir() else {
+        return;
+    };
+    let factory = format!(
+        "{}/ANALOG STRINGS/Snapshots/ANALOG STRINGS/Factory",
+        k_dir.to_string_lossy()
+    );
     let (first, latest) = (
         format!("{factory}/9001 Punch.nksn"),
         format!("{factory}/A Bit Indie.nksn"),
@@ -221,13 +248,17 @@ fn a_snapshot_load_reads_on_the_loader_thread() {
 #[ignore = "real libraries; a measurement"]
 fn a_swap_back_reads_and_translates_nothing() {
     use kontra_host::instrument::reads_translated;
+    let Some(k_dir) = kontakt_dir() else {
+        return;
+    };
+    let k = k_dir.to_string_lossy();
     let areia = format!(
-        "{K}/Areia 1.2.0 [Audio Imperia]/Instruments/01 Core Technique Patches/07 Areia - Full Ens - Core Techniques.nki"
+        "{k}/Areia 1.2.0 [Audio Imperia]/Instruments/01 Core Technique Patches/07 Areia - Full Ens - Core Techniques.nki"
     );
     let analog =
-        format!("{K}/ANALOG STRINGS/Snapshots/ANALOG STRINGS/Factory/Spatial Recognition.nksn");
+        format!("{k}/ANALOG STRINGS/Snapshots/ANALOG STRINGS/Factory/Spatial Recognition.nksn");
     let afflatus = format!(
-        "{K}/Afflatus Chapter II Brass/Instruments/1. Ensembles/Multi Instruments/Bass Trombone Cimbasso Tuba KS.nki"
+        "{k}/Afflatus Chapter II Brass/Instruments/1. Ensembles/Multi Instruments/Bass Trombone Cimbasso Tuba KS.nki"
     );
     if !Path::new(&areia).exists() {
         return;

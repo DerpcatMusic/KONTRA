@@ -13,7 +13,13 @@ use crate::{Dsp, Kontra, KontraParams, Tick};
 
 pub(super) const RATE: f64 = 48_000.0;
 pub(super) const BLOCK: usize = 512;
-pub(super) const KONTAKT: &str = "/data/main/Libraries/Kontakt";
+pub(super) fn kontakt_dir() -> Option<PathBuf> {
+    std::env::var_os("KONTRA_KONTAKT_DIR").map(PathBuf::from)
+}
+
+pub(super) fn uvi_dir() -> Option<PathBuf> {
+    std::env::var_os("KONTRA_UVI_DIR").map(PathBuf::from)
+}
 
 #[test]
 fn plugin_contract() {
@@ -113,10 +119,10 @@ fn play(params: &KontraParams, dsp: &mut Dsp) -> f32 {
     (audio.iter().map(|x| x * x).sum::<f32>() / audio.len() as f32).sqrt()
 }
 
-/// A real library's instrument under [`KONTAKT`]; a test without it says
+/// A real library's instrument under `KONTRA_KONTAKT_DIR`; a test without it says
 /// so and passes, as CI has no libraries.
 fn library(path: &str) -> Option<PathBuf> {
-    let path = Path::new(KONTAKT).join(path);
+    let path = kontakt_dir()?.join(path);
     if !path.exists() {
         eprintln!("skipped: no {}", path.display());
         return None;
@@ -310,11 +316,16 @@ fn real_instruments_load_play_save_and_reload() {
     let instruments = [
         "ANALOG STRINGS/Instruments/ANALOG STRINGS.nki",
         "Una Corda Library/Instruments/Una Corda Felt.nki",
-        "Shreddage 3.5 E-Upright 1.0.1 [Impact Soundworks] rutracker.org/Instruments/Shreddage 3.5 E-Upright.nki",
         "Conflux 1.1.0 [Native Instruments]/Instruments/Conflux.nki",
     ];
+    let mut paths: Vec<PathBuf> = instruments.iter().filter_map(|p| library(p)).collect();
+    if let Some(extra) = std::env::var_os("KONTRA_EXTRA_NKI").map(PathBuf::from)
+        && extra.exists()
+    {
+        paths.push(extra);
+    }
     let mut failed = Vec::new();
-    for path in instruments.iter().filter_map(|p| library(p)) {
+    for path in paths {
         match recall(path) {
             Ok(line) => println!("{line}"),
             Err(e) => {
@@ -554,10 +565,11 @@ fn a_preset_picked_in_the_browser_loads_and_plays() {
     if library("Una Corda Library/Instruments/Una Corda Felt.nki").is_none() {
         return;
     }
+    let Some(kontakt) = kontakt_dir() else {
+        return;
+    };
     let (params, mut dsp) = activate(&Saved::new(Vec::new()).write());
-    params
-        .shared
-        .request(crate::Request::AddRoot(PathBuf::from(KONTAKT)));
+    params.shared.request(crate::Request::AddRoot(kontakt));
     let t = std::time::Instant::now();
     let found = loop {
         Tick.run(&params);
@@ -708,10 +720,11 @@ fn the_header_follows_an_instruments_own_preset_arrows_by_name() {
     let Some(analog) = library("ANALOG STRINGS/Instruments/ANALOG STRINGS.nki") else {
         return;
     };
+    let Some(kontakt) = kontakt_dir() else {
+        return;
+    };
     let (params, mut dsp) = activate(&Saved::new(Vec::new()).write());
-    params
-        .shared
-        .request(crate::Request::AddRoot(PathBuf::from(KONTAKT)));
+    params.shared.request(crate::Request::AddRoot(kontakt));
     let t = std::time::Instant::now();
     while crate::lock(&params.shared.browser)
         .as_ref()
@@ -788,17 +801,19 @@ impl Drop for Scratch {
 #[test]
 fn a_uvi_preset_saved_in_the_header_reopens_with_its_panel() {
     use kontra_ui::app::{Action, PresetEdit};
-    const ROOT: &str = "/data/main/Libraries/UVI/VWinds - Clarinets";
-    if !Path::new(ROOT).exists() {
+    let Some(root) = uvi_dir().map(|d| d.join("VWinds - Clarinets")) else {
+        // silent-skip-ok: optional local VWinds UVI library via env var, absent on CI
+        eprintln!("skipped: KONTRA_UVI_DIR unset");
+        return;
+    };
+    if !root.exists() {
         // silent-skip-ok: needs the local VWinds UVI library, absent on CI
-        eprintln!("skipped: no {ROOT}");
+        eprintln!("skipped: no {}", root.display());
         return;
     }
     let scratch = Scratch::new("uvi-presets");
     let (params, mut dsp) = activate(&Saved::new(Vec::new()).write());
-    params
-        .shared
-        .request(crate::Request::AddRoot(PathBuf::from(ROOT)));
+    params.shared.request(crate::Request::AddRoot(root));
     let t = std::time::Instant::now();
     let (library, preset) = loop {
         Tick.run(&params);
@@ -1031,8 +1046,6 @@ fn users_own_preset(params: &KontraParams, library: usize, preset: usize) {
     assert_eq!(rack.saved_scripts(0), kept, "with the project's values");
 }
 
-const SHREDDAGE: &str = "Shreddage 3.5 E-Upright 1.0.1 [Impact Soundworks] rutracker.org/Instruments/Shreddage 3.5 E-Upright.nki";
-
 /// Sets Shreddage's console control `name` to `value`, as its UI would,
 /// and lets the scripts and the effects they load settle.
 fn console(params: &KontraParams, dsp: &mut Dsp, name: &str, value: i64) {
@@ -1057,7 +1070,9 @@ fn console(params: &KontraParams, dsp: &mut Dsp, name: &str, value: i64) {
 /// channel (Neck) is saved at volume 0 (`%_channel_data` 1 1 0 …), so an
 /// EQ there is silent in Kontakt too.
 fn shreddage_eq() -> Option<(KontraParams, Dsp, f32)> {
-    let path = library(SHREDDAGE)?;
+    let path = std::env::var_os("KONTRA_SHREDDAGE_NKI")
+        .map(PathBuf::from)
+        .filter(|p| p.exists())?;
     let saved = Saved::new(vec![SavedPart {
         part: 0,
         path,
@@ -1234,10 +1249,13 @@ fn band(params: &KontraParams, dsp: &mut Dsp) -> f32 {
 #[test]
 #[ignore = "about 80 s in debug: run with --ignored before offering a build"]
 fn a_first_run_lists_v2s_libraries_and_their_presets_play_and_recall() {
-    const UVI: &str = "/data/main/Libraries/UVI";
+    let Some(uvi) = uvi_dir() else {
+        eprintln!("skipped: KONTRA_UVI_DIR unset");
+        return;
+    };
     let v2 = dirs::config_dir().map(|c| c.join("kontra").join("settings.json"));
-    let Some(v2) = v2.filter(|p| p.exists() && Path::new(UVI).exists()) else {
-        eprintln!("skipped: no v2 settings or no {UVI}");
+    let Some(v2) = v2.filter(|p| p.exists() && uvi.exists()) else {
+        eprintln!("skipped: no v2 settings or no {}", uvi.display());
         return;
     };
     let dir = std::env::temp_dir().join(format!("kontra-first-run-{}", std::process::id()));
@@ -1246,7 +1264,7 @@ fn a_first_run_lists_v2s_libraries_and_their_presets_play_and_recall() {
     std::fs::create_dir_all(dir.join("kontra")).unwrap();
     std::fs::copy(&v2, dir.join("kontra").join("settings.json")).unwrap();
     let mut browser = kontra_host::browser::Browser::open(Some(&dir), Some(&dir));
-    browser.add_root(UVI.into());
+    browser.add_root(uvi);
     let t = std::time::Instant::now();
     while browser.scanning() && t.elapsed().as_secs() < 300 {
         browser.poll();
@@ -1409,7 +1427,10 @@ fn an_idle_tick_draws_no_frame() {
 /// A UVI program's own page: a knob moved in the editor runs the script's
 /// `changed`, the note plays louder or softer, and a reload keeps it.
 fn uvi_knob_moves_the_sound_and_survives_reload(program: &str, knob: &str, to: f64) {
-    let path = Path::new("/data/main/Libraries/UVI").join(program);
+    let Some(path) = uvi_dir().map(|d| d.join(program)) else {
+        eprintln!("skipped: KONTRA_UVI_DIR unset");
+        return;
+    };
     // The program is a member of its bank, a file.
     if !path.ancestors().any(Path::is_file) {
         eprintln!("skipped: no {}", path.display());
@@ -1517,11 +1538,10 @@ fn a_vwinds_knob_moved_on_its_page_changes_the_sound_and_survives_reload() {
 #[test]
 #[ignore = "Augmented Orchestra takes about a minute to load in debug"]
 fn an_augmented_orchestra_knob_moved_on_its_page_changes_the_sound_and_survives_reload() {
-    uvi_knob_moves_the_sound_and_survives_reload(
-        "UVI - Augmented Orchestra v1.1.2-R2R/Augmented Orchestra.ufs/Presets/00 Orchestra/01 Strings/V Strings Bartok.uvip",
-        "PartVolume_0",
-        0.25,
-    );
+    let program = std::env::var("KONTRA_UVI_TEST_PROGRAM").unwrap_or_else(|_| {
+        "Augmented Orchestra/Augmented Orchestra.ufs/Presets/00 Orchestra/01 Strings/V Strings Bartok.uvip".to_owned()
+    });
+    uvi_knob_moves_the_sound_and_survives_reload(&program, "PartVolume_0", 0.25);
 }
 
 #[test]
@@ -1669,7 +1689,7 @@ fn live_block(params: &KontraParams, dsp: &mut Dsp) {
 }
 
 /// An instrument under this machine's Kontakt libraries, whether the test
-/// root [`KONTAKT`] is the real one or the user's own root
+/// root `KONTRA_KONTAKT_DIR` is set or the user's own root
 /// (`$KONTRA_LIBRARY_ROOT`, else `~/Armory/VSTs/Kontakt1`); a test without it
 /// says so and passes, as CI has no libraries.
 fn armory(path: &str) -> Option<PathBuf> {
@@ -1681,7 +1701,7 @@ fn armory(path: &str) -> Option<PathBuf> {
         },
         PathBuf::from,
     );
-    for root in [PathBuf::from(KONTAKT), own] {
+    for root in kontakt_dir().into_iter().chain([own]) {
         let path = root.join(path);
         if path.exists() {
             return Some(path);
@@ -2456,9 +2476,15 @@ fn a_project_with_a_kontakt_and_a_uvi_part_reopens_as_it_was_saved() {
     let Some(kontakt) = library("Una Corda Library/Instruments/Una Corda Felt.nki") else {
         return;
     };
-    let uvi = Path::new("/data/main/Libraries/UVI")
-        .join("VWinds - Clarinets/VWinds-BbClarinet.ufs/Presets/Bb Clarinet.uvip");
+    let Some(uvi) = uvi_dir()
+        .map(|d| d.join("VWinds - Clarinets/VWinds-BbClarinet.ufs/Presets/Bb Clarinet.uvip"))
+    else {
+        // silent-skip-ok: optional local VWinds UVI library via env var, absent on CI
+        eprintln!("skipped: KONTRA_UVI_DIR unset");
+        return;
+    };
     if !uvi.ancestors().any(Path::is_file) {
+        // silent-skip-ok: optional local VWinds UVI library, absent on CI
         eprintln!("skipped: no {}", uvi.display());
         return;
     }

@@ -30,7 +30,7 @@ scenarios = {
     'strings': ('Performance Samples Vista', 'Instruments/Vista - 5 Violins.nki'),
     'fx': ('ANALOG STRINGS', 'Instruments/ANALOG STRINGS.nki'),
 }
-heavy = '/home/derpcat/.cache/kontakto-heavy'
+heavy = os.environ.get('KONTRA_HEAVY_WRAPPER', '')
 if a.sustain:
     if a.engine != 'v2' or a.cold or a.only in scenarios or a.block == 32:
         p.error('--sustain needs v2, no --cold, and afflatus|conflux|conflux-multi')

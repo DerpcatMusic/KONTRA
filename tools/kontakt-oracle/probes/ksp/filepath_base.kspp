@@ -1,5 +1,5 @@
 # Kontakt 8.13: which FILEPATH a file selector keeps under a BASEPATH. The folder
-# /data/dev/workspace/scratch/ksp-probe-fs holds a.wav and sub/b.wav (empty files made first); the
+# /tmp/ksp-probe-fs holds a.wav and sub/b.wav (empty files made first); the
 # cases run in turn on one file selector (a script with six fails to compile in Kontakt, and two
 # timed out: probe bisect, 2026-11-25).
 # Not replayed: the kept path depends on the file existing, which KONTRA's engine cannot see.
@@ -13,23 +13,23 @@
 # So the base does not filter: a path to an existing file is kept, a missing one dropped.
 R one 1
 S declare ui_file_selector $fs
-S set_control_par_str(get_ui_id($fs), $CONTROL_PAR_BASEPATH, "Z:/data/dev/workspace/scratch/ksp-probe-fs/")
+S set_control_par_str(get_ui_id($fs), $CONTROL_PAR_BASEPATH, "Z:/tmp/ksp-probe-fs/")
 T under_base get_control_par_str(get_ui_id($fs), $CONTROL_PAR_BASEPATH)
-S set_control_par_str(get_ui_id($fs), $CONTROL_PAR_FILEPATH, "Z:/data/dev/workspace/scratch/ksp-probe-fs/a.wav")
+S set_control_par_str(get_ui_id($fs), $CONTROL_PAR_FILEPATH, "Z:/tmp/ksp-probe-fs/a.wav")
 T under get_control_par_str(get_ui_id($fs), $CONTROL_PAR_FILEPATH)
-S set_control_par_str(get_ui_id($fs), $CONTROL_PAR_FILEPATH, "Z:/data/dev/workspace/scratch/ksp-probe-fs/missing.wav")
+S set_control_par_str(get_ui_id($fs), $CONTROL_PAR_FILEPATH, "Z:/tmp/ksp-probe-fs/missing.wav")
 T under_missing get_control_par_str(get_ui_id($fs), $CONTROL_PAR_FILEPATH)
-S set_control_par_str(get_ui_id($fs), $CONTROL_PAR_FILEPATH, "Z:/data/dev/workspace/scratch/ksp-probe-fs/sub/b.wav")
+S set_control_par_str(get_ui_id($fs), $CONTROL_PAR_FILEPATH, "Z:/tmp/ksp-probe-fs/sub/b.wav")
 T under_sub get_control_par_str(get_ui_id($fs), $CONTROL_PAR_FILEPATH)
-S set_control_par_str(get_ui_id($fs), $CONTROL_PAR_BASEPATH, "Z:/data/dev/workspace/scratch/ksp-probe-fs/sub/")
+S set_control_par_str(get_ui_id($fs), $CONTROL_PAR_BASEPATH, "Z:/tmp/ksp-probe-fs/sub/")
 T outside_base get_control_par_str(get_ui_id($fs), $CONTROL_PAR_BASEPATH)
-S set_control_par_str(get_ui_id($fs), $CONTROL_PAR_FILEPATH, "Z:/data/dev/workspace/scratch/ksp-probe-fs/a.wav")
+S set_control_par_str(get_ui_id($fs), $CONTROL_PAR_FILEPATH, "Z:/tmp/ksp-probe-fs/a.wav")
 T outside get_control_par_str(get_ui_id($fs), $CONTROL_PAR_FILEPATH)
-S set_control_par_str(get_ui_id($fs), $CONTROL_PAR_BASEPATH, "Z:/data/dev/workspace/scratch/ksp-probe-fs")
+S set_control_par_str(get_ui_id($fs), $CONTROL_PAR_BASEPATH, "Z:/tmp/ksp-probe-fs")
 T base_no_slash_base get_control_par_str(get_ui_id($fs), $CONTROL_PAR_BASEPATH)
-S set_control_par_str(get_ui_id($fs), $CONTROL_PAR_FILEPATH, "Z:/data/dev/workspace/scratch/ksp-probe-fs/a.wav")
+S set_control_par_str(get_ui_id($fs), $CONTROL_PAR_FILEPATH, "Z:/tmp/ksp-probe-fs/a.wav")
 T base_no_slash get_control_par_str(get_ui_id($fs), $CONTROL_PAR_FILEPATH)
-S set_control_par_str(get_ui_id($fs), $CONTROL_PAR_BASEPATH, "Z:/data/dev/workspace/scratch/ksp-probe-fs/")
+S set_control_par_str(get_ui_id($fs), $CONTROL_PAR_BASEPATH, "Z:/tmp/ksp-probe-fs/")
 T other_case_base get_control_par_str(get_ui_id($fs), $CONTROL_PAR_BASEPATH)
-S set_control_par_str(get_ui_id($fs), $CONTROL_PAR_FILEPATH, "Z:/DATA/DEV/WORKSPACE/SCRATCH/KSP-PROBE-FS/A.WAV")
+S set_control_par_str(get_ui_id($fs), $CONTROL_PAR_FILEPATH, "Z:/TMP/KSP-PROBE-FS/A.WAV")
 T other_case get_control_par_str(get_ui_id($fs), $CONTROL_PAR_FILEPATH)

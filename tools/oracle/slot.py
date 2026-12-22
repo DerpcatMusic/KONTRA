@@ -19,7 +19,7 @@ from pathlib import Path
 
 MIDI_CHANNELS = 16
 KONTAKT_NAME = "Kontakt 8.exe"
-KONTAKT_REL = Path("drive_c/Program Files/Common Files/VST3/Portapotty/Kontakt 8/x64/Kontakt 8.exe")
+KONTAKT_REL = Path(os.environ.get("KONTAKT_EXE_REL", "drive_c/Program Files/Native Instruments/Kontakt 8/Kontakt 8.exe"))
 DEFAULT_PREFIX = Path.home() / ".wine"
 
 

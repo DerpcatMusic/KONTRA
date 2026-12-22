@@ -8,7 +8,7 @@ A probe gets the same ORACLE_INPUTS / ORACLE_OUT globals and must end its output
 with the line {"done":true}.
 
 Runs Kontakt 8 standalone under Wine on a private Xvfb with dump.lua (Kontakt Lua
-API; needs DeveloperFeatures=dw:1 in Portapotty/UserData/Settings.cfg). No audio,
+API; needs DeveloperFeatures=dw:1 in Kontakt UserData/Settings.cfg). No audio,
 no MIDI. Kontakt keeps running after a script, so we stop it once the done line
 appears. Output never contains script source or sample data.
 """

@@ -1,6 +1,6 @@
 # Universal DSP model and migration plan
 
-Design audit, 2026-10-23, baseline `42db76a3a` (includes doctrine PR #531).
+Design audit, 2026-10-23, baseline `42db76a3a`.
 Scope: existing Rust DSP ownership, family implementation and configuration; no new native
 reverse engineering, performance measurements or implementation in this PR. Follow
 [ENGINE.md](../ENGINE.md). Format registry/features belong to `wave68-modular-engine`;
@@ -129,7 +129,7 @@ the DSP identity of already prepared settings; coordinate registry/cache IDs wit
    the old under the **same host-call schedule**; legacy EQ has host-call-sensitive updates,
    so universal partition invariance would be a false requirement. Other paths retain their
    existing partition guarantees. Structural migrations require output and next-state identity.
-5. Use existing assets below and the parity lane's [`docs/re/engine/fx-measured/`](https://github.com/Matari-Audio/dsp-research/tree/main/plugins/kontra/docs/re/engine/fx-measured) **when it
+5. Use existing assets below and the parity lane's `docs/re/engine/fx-measured/` **when it
    lands** (absent on this baseline). Do not make up native vectors, redo its oracle rig or
    silently promote `Partial`/`Generic`/`NotModeled` to exact.
 6. Each implementation PR records base/head SHA, model/settings, channels, rate, frame count,
@@ -196,7 +196,7 @@ remains optional and needs no measurement.
 
 ### 3. Remove duplicated linear design/section code (high value, medium risk)
 
-**Status: done (PR #552).** The duplicate was the UVI DigitalFilter/DigitalEq routine, implemented
+**Status: done.** The duplicate was the UVI DigitalFilter/DigitalEq routine, implemented
 twice: `filter/cascade.rs::digital_design` and `eq_family/digital.rs::section` (both cite [ref]).
 The bank now uses `eq_family::digital`. Deleted: `digital_design`, `bilinear`, `bilinear2`,
 `band_roots`, `csqrt`, `re_mul`, the bank's f32 first-order stage. Net -147 LOC.

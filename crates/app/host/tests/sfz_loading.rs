@@ -47,9 +47,11 @@ fn sfz_loads_a_sample_and_reports_its_preloaded_bytes() {
 
 #[test]
 fn uvi_loads_use_the_same_progress_path() {
-    let path = std::path::Path::new(
-        "/data/main/Libraries/UVI/UVI - Augmented Orchestra v1.1.2-R2R/Augmented Orchestra.ufs/Presets/00 Orchestra/01 Strings/V Strings Bartok.uvip",
-    );
+    let Some(path) = std::env::var_os("KONTRA_UVI_TEST_PRESET").map(std::path::PathBuf::from)
+    else {
+        eprintln!("skipped: KONTRA_UVI_TEST_PRESET unset");
+        return;
+    };
     if !path.ancestors().any(std::path::Path::is_file) {
         eprintln!("skipped: UVI bank not installed");
         return;
@@ -60,7 +62,7 @@ fn uvi_loads_use_the_same_progress_path() {
         &progress,
     ))));
     let (mut rack, _audio) = Rack::new(48_000, store, 512);
-    rack.load(0, path).unwrap();
+    rack.load(0, &path).unwrap();
     let snapshot = progress.snapshot();
     assert_eq!(snapshot.stage, LoadStage::Interface);
     assert!(snapshot.bytes > 0, "the program preloads its samples");

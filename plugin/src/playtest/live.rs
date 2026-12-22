@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use moose::prelude::*;
 
 use super::{
-    BLOCK, In, KONTAKT, Played, RATE, UVI, activate, at, block_in, limited, off, on, state,
+    BLOCK, In, Played, RATE, activate, at, block_in, kontakt_dir, limited, off, on, state, uvi_dir,
 };
 use crate::{Dsp, Kontra, KontraParams, Tick};
 
@@ -317,8 +317,20 @@ fn a_loading_library_played_live_never_plays_late() {
     let programs = only.iter().map(String::as_str).chain(PROGRAMS);
     for program in programs.take(if only.is_some() { 1 } else { PROGRAMS.len() }) {
         let path = match program.strip_prefix("UVI:") {
-            Some(p) => Path::new(UVI).join(p),
-            None => Path::new(KONTAKT).join(program),
+            Some(p) => {
+                let Some(dir) = uvi_dir() else {
+                    eprintln!("skipped: KONTRA_UVI_DIR unset for {program}");
+                    continue;
+                };
+                dir.join(p)
+            }
+            None => {
+                let Some(dir) = kontakt_dir() else {
+                    eprintln!("skipped: KONTRA_KONTAKT_DIR unset for {program}");
+                    continue;
+                };
+                dir.join(program)
+            }
         };
         if !path.ancestors().any(Path::is_file) {
             eprintln!("skipped: no {}", path.display());

@@ -22,7 +22,7 @@ MEM_MAX=${ORACLE_MEMORY_MAX:-8G}
 # --self-update: replace the installed copies with origin/main's (no worktree needed). The installed
 # wrapper is a real file in ~/.local/bin (replaced by rename, so a running copy keeps its inode).
 if [ "${1:-}" = "--self-update" ]; then
-  REPO=${ORACLE_REPO:-/data/dev/projects/AudioPlugins/KONTRA}
+  REPO=${ORACLE_REPO:?set ORACLE_REPO}
   SHARE=$HOME/.local/share/kontra-oracle
   mkdir -p "$SHARE" "$HOME/.local/bin"
   git -C "$REPO" fetch -q origin main
@@ -87,7 +87,7 @@ fi
 # Kontakt's audio device is this slot's sink, set on every start: Kontakt saves the device it
 # opened on exit, so one session that fell back to a hardware output would keep it (2026-11-25:
 # all three slots had drifted to hardware devices, and slot 1's timer listener never fired).
-SETTINGS="$P/drive_c/Program Files/Common Files/VST3/Portapotty/UserData/Settings.cfg"
+SETTINGS="${KONTAKT_SETTINGS_CFG:-$P/drive_c/Program Files/Common Files/VST3/Kontakt 8/UserData/Settings.cfg}"
 [ ! -f "$SETTINGS" ] || sed -i "s/^AB2 AudioDevice=[^\r]*\(\r\?\)\$/AB2 AudioDevice=sz:WASAPI (Shared Mode) $SINK\1/" "$SETTINGS"
 mkdir -p "$WORK"
 

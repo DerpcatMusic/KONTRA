@@ -958,14 +958,17 @@ mod tests {
     #[test]
     fn listing_by_links_matches_the_whole_directory_on_installed_banks() {
         use uvi_file::{access::Namespaces, ufs::Ufs};
-        let banks = [
-            "/data/main/Libraries/UVI/VWinds - Flutes/VWinds-C_Flute.ufs",
-            "/data/main/Libraries/UVI/UVI - Augmented Orchestra v1.1.2-R2R/Augmented Orchestra.ufs",
-        ];
+        let mut paths = Vec::new();
+        if let Some(uvi_dir) = std::env::var_os("KONTRA_UVI_DIR").map(std::path::PathBuf::from) {
+            paths.push(uvi_dir.join("VWinds - Flutes/VWinds-C_Flute.ufs"));
+        }
+        if let Some(extra) = std::env::var_os("KONTRA_UVI_TEST_BANK").map(std::path::PathBuf::from)
+        {
+            paths.push(extra);
+        }
         let home = dirs::home_dir().unwrap_or_default();
-        let starter = home.join(".wine/drive_c/Program Files/UVISoundBanks/UVI Starter.ufs");
-        let paths = banks.iter().map(std::path::PathBuf::from).chain([starter]);
-        for bank in paths.filter(|p| p.is_file()) {
+        paths.push(home.join(".wine/drive_c/Program Files/UVISoundBanks/UVI Starter.ufs"));
+        for bank in paths.into_iter().filter(|p| p.is_file()) {
             let (listed, protection) = super::Bank::list_programs(&bank, true).unwrap();
             let ufs = Ufs::open(&bank).unwrap();
             let whole = ufs

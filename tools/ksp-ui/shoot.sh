@@ -9,10 +9,10 @@ set -u
 [ -n "${ORACLE_PREFIX:-}" ] || { echo "run under oracle-slot" >&2; exit 2; }
 out=$1; shift; here=$(cd "$(dirname "$0")" && pwd) probes=${PROBES:-$here/probes}
 export DISPLAY=$ORACLE_DISPLAY WINEDLLOVERRIDES="d3d11,d3d10core,dxgi,d3d9=b"
-K="$ORACLE_PREFIX/drive_c/Program Files/Common Files/VST3/Portapotty/Kontakt 8/x64/Kontakt 8.exe"
+K="${KONTAKT_EXE:-$ORACLE_PREFIX/drive_c/Program Files/Native Instruments/Kontakt 8/Kontakt 8.exe}"
 W=${ORACLE_WORK:?run under oracle-slot}/ksp-ui-$$; mkdir -p "$W"
 raw=$W/out.jsonl; lua=$W/probe.lua
-for page in "$@"; do rm -f /data/dev/workspace/scratch/ksp-ui-trace/$page.nka; done
+for page in "$@"; do rm -f /tmp/ksp-ui-trace/$page.nka; done
 { echo "ORACLE_PAGES = {"
   for page in "$@"; do
     # An existing instrument (a path ending .nki) is only loaded, not built.
@@ -63,5 +63,5 @@ if [ $# = 1 ] && [ -z "${NODRIVE:-}" ] && [ -f "$probes/$1.drive" ]; then
   ORIGIN=$origin python3 "$here/drive.py" "$probes/$1.drive" "$out" 2>>"$out.log"
   xdotool mousemove 1590 1190; sleep 4
   import -window root "${out%.png}-driven.png"
-  cp /data/dev/workspace/scratch/ksp-ui-trace/$1.nka "${out%.png}.nka" 2>/dev/null
+  cp /tmp/ksp-ui-trace/$1.nka "${out%.png}.nka" 2>/dev/null
 fi

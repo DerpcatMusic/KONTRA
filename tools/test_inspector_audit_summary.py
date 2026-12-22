@@ -8,9 +8,9 @@ import unittest
 from inspector_audit_summary import summarize
 
 
-KONTAKT = "/data/main/Libraries/Kontakt/Example/Instrument.nki"
-MULTI = "/data/main/Libraries/Kontakt/Example/Rack.nkm"
-BANK = "/data/main/Libraries/UVI/Example/Bank.ufs"
+KONTAKT = "/path/to/Libraries/Kontakt/Example/Instrument.nki"
+MULTI = "/path/to/Libraries/Kontakt/Example/Rack.nkm"
+BANK = "/path/to/Libraries/UVI/Example/Bank.ufs"
 MEMBER = "Presets/Part.uvip"
 
 

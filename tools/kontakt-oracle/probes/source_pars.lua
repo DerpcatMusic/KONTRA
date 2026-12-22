@@ -19,4 +19,4 @@ for _, s in ipairs(sets) do
   src = src .. string.format(" set_engine_par($ENGINE_PAR_%s, %d, %d, -1, -1)\n", s[2], s[3], s[1])
 end
 pcall(kt.set_instrument_script_source, i, 0, src .. "end on\n")
-kt.save_instrument(i, [[Z:/data/dev/workspace/BuildScratch/oracle-probe/sweeps/source-pars.nki]], {})
+kt.save_instrument(i, [[Z:/tmp/oracle-probe/sweeps/source-pars.nki]], {})

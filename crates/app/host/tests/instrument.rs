@@ -1,14 +1,14 @@
 //! Real instruments end to end: file → IR → plan → engine → sound.
 #![cfg(test)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kontra_engine::{Engine, Event, HostNote, HostPattern, SampleTime, Timed};
 use kontra_stream::{Store, StoreConfig};
 
 const RATE: u32 = 48_000;
-const AREIA: &str = "/data/main/Libraries/Kontakt/Areia 1.2.0 [Audio Imperia]/Instruments/01 Core Technique Patches/01 Areia - 16 Violins - Core Techniques.nki";
+const AREIA_REL: &str = "Areia 1.2.0 [Audio Imperia]/Instruments/01 Core Technique Patches/01 Areia - 16 Violins - Core Techniques.nki";
 
 fn note(key: u8, on: bool) -> Timed<Event> {
     let body = if on {
@@ -40,7 +40,18 @@ fn note(key: u8, on: bool) -> Timed<Event> {
 
 #[test]
 fn areia_violins_sound_on_the_fresh_engine() {
-    let path = Path::new(AREIA);
+    let Some(path) = std::env::var_os("KONTRA_AREIA_NKI")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("KONTRA_KONTAKT_DIR").map(|d| PathBuf::from(d).join(AREIA_REL))
+        })
+    else {
+        return;
+    };
+    if !path.exists() {
+        return;
+    }
+    let path = path.as_path();
     if !path.exists() {
         return;
     }

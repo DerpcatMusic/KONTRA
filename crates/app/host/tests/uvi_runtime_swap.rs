@@ -626,16 +626,20 @@ fn four_sound_independent_replacement_keeps_other_layers_and_saves_state() {
 
 #[test]
 fn augmented_orchestra_real_four_sound_replacement_when_installed() {
-    let path = Path::new(
-        "/data/main/Libraries/UVI/UVI - Augmented Orchestra v1.1.2-R2R/Augmented Orchestra.ufs/Presets/00 Orchestra/01 Strings/V Strings Bartok.uvip",
-    );
+    let Some(path) = std::env::var_os("KONTRA_UVI_TEST_PRESET").map(std::path::PathBuf::from)
+    else {
+        // silent-skip-ok: optional local commercial UVI bank via env var, absent on CI
+        eprintln!("skipped: KONTRA_UVI_TEST_PRESET unset");
+        return;
+    };
     if !path.ancestors().any(Path::is_file) {
+        // silent-skip-ok: optional local commercial UVI bank, absent on CI
         eprintln!("skipped: no {}", path.display());
         return;
     }
 
     let (mut rack, mut audio) = new_rack();
-    rack.load(0, path).expect("load Augmented Orchestra");
+    rack.load(0, &path).expect("load Augmented Orchestra");
     // Advance > 100ms of audio so startup onLoad wait(50) echo completes cleanly.
     pump(&mut rack, &mut audio, 40);
 

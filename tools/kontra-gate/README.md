@@ -3,7 +3,7 @@
 Install the entry point once (no dependencies):
 
 ```sh
-ln -s /home/derpcat/.t3/worktrees/KONTAKTO/fix-load/tools/kontra-gate/gate.py ~/.cache/kontra-gate
+ln -s "$PWD/tools/kontra-gate/gate.py" ~/.cache/kontra-gate
 ~/.cache/kontra-gate <integrate-sha>
 # Wait for other heavy units/processes before timed work:
 ~/.cache/kontra-gate <integrate-sha> --require-quiet

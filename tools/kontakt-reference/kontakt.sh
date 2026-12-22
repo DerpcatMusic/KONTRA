@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Kontakt 8 standalone under Wine on a private Xvfb, audio to a null sink,
 # MIDI from ALSA "Midi Through". Does not touch the Wine prefix or yabridge;
-# Kontakt's own prefs (Portapotty/UserData/Settings.cfg) hold the audio device.
+# Kontakt's own prefs (Kontakt UserData/Settings.cfg) hold the audio device.
 # Usage: kontakt.sh start INSTRUMENT.nki | setup | route | state | calibrate | stop
 # Reference protocol (docs/architecture-v2/REFERENCE_PROTOCOL.md): `calibrate` (needs scenarios/calibration.nki loaded) must pass once per
 # session; record.sh refuses to run without a valid stamp, a pinned `state` and a protocol-compliant MIDI file.
@@ -12,8 +12,8 @@ set -euo pipefail
 # lock after the job exits and stalls the whole queue. Hence the 3>&- ... 9>&- on every long-lived launch.
 RES="${KONTAKT_RES:-1600x1000}"  # GUI click coordinates in setup assume 1600x1000
 export DISPLAY=:77 WINEDLLOVERRIDES="d3d11,d3d10core,dxgi,d3d9=b"  # wined3d: DXVK crashes on Xvfb
-K="${KONTAKT_EXE:-/home/derpcat/.wine/drive_c/Program Files/Common Files/VST3/Portapotty/Kontakt 8/x64/Kontakt 8.exe}"
-W="${KONTRA_REFERENCE_DIR:-/home/derpcat/.cache/kontra-reference}"
+K="${KONTAKT_EXE:-$HOME/.wine/drive_c/Program Files/Native Instruments/Kontakt 8/Kontakt 8.exe}"
+W="${KONTRA_REFERENCE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/kontra-reference}"
 mkdir -p "$W/log" "$W/wav"
 click() { xdotool mousemove "$1" "$2"; sleep 0.4; xdotool click 1; sleep "${3:-1.2}"; }
 

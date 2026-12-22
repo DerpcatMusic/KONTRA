@@ -21,7 +21,7 @@ fn key(s: &str) -> String {
 }
 
 /// A library's name without a version or release tag at its end
-/// (`Augmented Orchestra v1.1.2-R2R` is `Augmented Orchestra`).
+/// (`Augmented Orchestra v1.1.2-rel` is `Augmented Orchestra`).
 pub(super) fn library(name: &str) -> &str {
     let version = |w: &str| {
         let w = w.strip_prefix(['v', 'V']).unwrap_or(w);
@@ -233,7 +233,7 @@ mod tests {
         ];
         assert_eq!(rows, want.map(|(a, b)| (a.to_owned(), b.to_owned())));
         let rows = shown(
-            "UVI - Augmented Orchestra v1.1.2-R2R",
+            "UVI - Augmented Orchestra v1.1.2-rel",
             &[
                 "Augmented Orchestra.ufs/Presets/01 Strings/V Strings Bartok",
                 "Augmented Orchestra.ufs/Presets/01 Strings/V Strings Col Legno",
@@ -294,7 +294,7 @@ mod tests {
             [(String::new(), "ANALOG STRINGS".to_owned())]
         );
         assert_eq!(
-            library("UVI - Augmented Orchestra v1.1.2-R2R"),
+            library("UVI - Augmented Orchestra v1.1.2-rel"),
             "UVI - Augmented Orchestra"
         );
         assert_eq!(library("Conflux"), "Conflux");

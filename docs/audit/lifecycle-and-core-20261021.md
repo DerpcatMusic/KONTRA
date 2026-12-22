@@ -8,7 +8,7 @@ and what a sturdier core would look like.
 
 Evidence level on every finding:
 
-- **TEST** — a test in this PR (or PR #131) reproduces or demonstrates it. Tests marked
+- **TEST** — a test in this change (or prior fix) reproduces or demonstrates it. Tests marked
   `#[ignore = "known bug …"]` fail today and run in 0.1 s; run them with
   `build-slot cargo test -p kontakto --lib -- plugin::lifecycle_audit_tests --include-ignored`.
 - **READ** — I read the full code path myself and the conclusion follows from the source.
@@ -112,7 +112,7 @@ are `fnv("ksp/<slot>/<variable>")` (`crates/sampler-ksp/src/lib.rs:937`), so two
 `$volume` share one id, and the loader feeds the saved values to the new preset's `on init`
 (`src/plugin.rs:2544-2548` → `src/sound/v2.rs:3691-3714` → `crates/sampler-kontakt/src/load.rs:939`).
 `select_snapshot` already cleared them (`src/plugin.rs:196-198`), which shows the intent.
-Fix and test: PR #131 (`ui::tests::replacing_a_part_drops_the_old_presets_saved_controls`).
+Fix and test: `ui::tests::replacing_a_part_drops_the_old_presets_saved_controls`.
 
 Sub-audits also flagged `script_state` and `uvi_state` surviving replacement. Both are guarded by a
 `*_source` identity at load (`:2521-2522`, `:2572`), so they do not leak across presets; they do
@@ -195,7 +195,7 @@ never on a switch. After A→B→A the reload restores A's last host-saved `scri
 `load.rs:1067-1121` then drops that slot's script and records one `unsupported` entry. The names in
 the audit brief (`load_ensemble`, `load_patch`, `load_snapshot`, `save_snapshot`) are not in
 `crates/sampler-ksp/src/builtins.rs` or the manual-derived `KSP_SURFACE.json`; whether Kontakt 8
-accepts them is unverified here. The real corpus hits this class: [`docs/audit-2026-10-08/ksp-sema-faults.md`](https://github.com/Matari-Audio/dsp-research/blob/main/plugins/kontra/docs/audit-2026-10-08/ksp-sema-faults.md)
+accepts them is unverified here. The real corpus hits this class: `docs/audit-2026-10-08/ksp-sema-faults.md`
 records 45 faulted script slots across 30 multi items from `subscribe_async` (30) and `mf_get_first`
 (15). `allow_group`/`disallow_group` are native only in note/release callbacks; elsewhere they warn
 and do nothing (`lower.rs:2179`, `:3042-3044`; asserted by `crates/sampler-ksp/tests/groups.rs:185-205`),
@@ -394,7 +394,7 @@ budget, concurrent loads) is a counter on the coordinator, not a reason to seria
 ### Control state: one source of truth
 
 Authoritative value lives in the audio-side runtime (it already is: `Runtime` control values with
-revisions, [`docs/architecture-v2/CONTROL_STATE.md`](https://github.com/Matari-Audio/dsp-research/blob/main/plugins/kontra/docs/architecture-v2/CONTROL_STATE.md)). Everything else is a mirror:
+revisions, `docs/architecture-v2/CONTROL_STATE.md`). Everything else is a mirror:
 
 - Writers (UI, host automation, script, recall) submit `ControlEdit { ticket, id: ControlId, value,
   origin }` through the existing `ControlClient` SPSC; stale tickets are rejected at the boundary.
@@ -484,7 +484,7 @@ measure); whether Kontakt 8 accepts the brief's `load_ensemble`/`load_patch` nam
 
 ```sh
 build-slot cargo test -p kontakto --lib -- plugin::lifecycle_audit_tests --include-ignored   # 3 expected failures
-build-slot cargo test -p kontakto --lib -- ui::tests::replacing_a_part   # PR #131
+build-slot cargo test -p kontakto --lib -- ui::tests::replacing_a_part
 ```
 
 Observed on this branch: `an_unchanged_source_is_not_reloaded` passes; the other three fail on the

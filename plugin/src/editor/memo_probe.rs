@@ -118,7 +118,10 @@ fn load(params: &KontraParams, dsp: &mut crate::Dsp, part: usize, path: PathBuf)
 #[test]
 #[ignore = "real libraries; prints what each editor change rebuilds"]
 fn what_the_editor_rebuilds_on_a_real_library() {
-    let root = PathBuf::from(crate::tests::KONTAKT);
+    let Some(root) = crate::tests::kontakt_dir() else {
+        eprintln!("skipped: KONTRA_KONTAKT_DIR unset");
+        return;
+    };
     let dolce = root.join("Audio Imperia Dolce/Instruments/01 7 1st Violins");
     let legato = dolce.join("Dolce - 01 7 1st Violins - Legato.nki");
     let sustained = dolce.join("Dolce - 02 7 1st Violins - Sustained.nki");

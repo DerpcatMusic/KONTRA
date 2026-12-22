@@ -89,7 +89,7 @@ callback measurement; callback admission, outcome and effects are reported separ
 strict effect/publication assertions. A later assertion still fails the test; the
 checkpoint's `stage` proves which evidence completed, not that the benchmark passed.
 No retained product assertions were weakened. Root's original RED log:
-`/mnt/Windows11/DEV_WORKSPACE/kontra-runs/conflux-ui-diagnostic-20261010T142240Z/profile.log`.
+`<run-dir>/conflux-ui-diagnostic-20261010T142240Z/profile.log`.
 
 Source-only checks to run at root: `phase_spans_are_opt_in_bounded_and_aggregate_count_total_max`,
 `ui_phase_export_preserves_output_on_rejection_and_copies_schema_order`,

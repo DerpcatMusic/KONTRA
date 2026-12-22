@@ -2,7 +2,7 @@
 # Volume AHD(SR) envelope sweep on the noise instrument (Group Editor, rack scrolled so the Modulation > Volume row is at y 818).
 # Usage: env_sweep.sh TAG FIELDX FIELDY VALUE...   fields: Curve 700, Attack 860, Hold 998, Decay 1135, Sustain 1265, Release 1410 (all y 818)
 set -euo pipefail
-here=$(cd "$(dirname "$0")" && pwd); W=${KONTRA_REFERENCE_DIR:-/home/derpcat/.cache/kontra-reference}; export DISPLAY=:77
+here=$(cd "$(dirname "$0")" && pwd); W=${KONTRA_REFERENCE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/kontra-reference}; export DISPLAY=:77
 python3 "$here/scenario.py" "$here/scenarios/${SCEN:-ahd_note}.txt" "$W/en.mid"
 tag=$1; fx=$2; fy=$3; shift 3
 for v in "$@"; do

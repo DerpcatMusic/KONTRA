@@ -17,9 +17,11 @@ fn tool_dir() -> Result<PathBuf> {
         choices.extend(cwd.ancestors().map(|p| p.join("tools/oracle")));
     }
     choices.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../oracle"));
-    choices.push(PathBuf::from(
-        "/data/dev/projects/AudioPlugins/KONTRA/tools/oracle",
-    ));
+    choices.push(
+        std::env::var_os("KONTRA_ORACLE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("tools/oracle")),
+    );
     choices
         .into_iter()
         .find(|p| p.join("capture.py").is_file() && p.join("compare.py").is_file())
@@ -29,7 +31,7 @@ fn tool_dir() -> Result<PathBuf> {
 fn directory() -> Result<PathBuf> {
     let root = std::env::var_os("KONTRA_INSPECT_ORACLE_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/data/dev/workspace/PluginArtifacts/inspect-oracle"));
+        .unwrap_or_else(|| std::env::temp_dir().join("inspect-oracle"));
     std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let path = root.join(format!("inspect-{}-{stamp}", std::process::id()));

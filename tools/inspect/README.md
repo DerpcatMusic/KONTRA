@@ -127,7 +127,7 @@ A native UVI capture path is not implemented. A failed or silent oracle writes
 an error/uncomparable status and exits nonzero after writing JSON.
 
 Artifacts (MIDI, v3 and native WAVs, logs) are written under
-`/data/dev/workspace/PluginArtifacts/inspect-oracle`; override the root with
+`$KONTRA_INSPECT_ORACLE_DIR` (or temp dir `inspect-oracle`); override the root with
 `KONTRA_INSPECT_ORACLE_DIR`. To locate the existing oracle scripts outside a
 checkout, set `KONTRA_ORACLE_DIR`.
 
@@ -154,7 +154,7 @@ incomplete. With the trace feature off these hooks and their state are absent.
 From any directory, `tools/inspect/oracle-diff.sh` builds the current checkout
 with `build-slot`, runs continuous and fresh-state user scenarios on the seven
 registered Kontakt programs with up to three isolated `oracle-slot` sessions,
-and regenerates `/data/dev/workspace/scratch/laneG/ORACLE-DIFF.md`. Each run
+and regenerates `ORACLE-DIFF.md`. Each run
 uses a timestamped artifact directory and records the source revision. RMS and
 band flags are separate; unavailable comparisons stay unknown and make the
 command fail after the report is written. `--jobs 1..3`, `--output PATH`, and

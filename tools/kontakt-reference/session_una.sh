@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One quiet session (run as ~/.cache/kontakto-quiet tools/kontakt-reference/session_una.sh): calibrate, Una recordings x2, calibrate again.
 set -uo pipefail
-here=$(cd "$(dirname "$0")" && pwd); . "$here/../kontra_libraries.sh"; W=/home/derpcat/.cache/kontra-reference; export KONTRA_MAX_LOAD=${KONTRA_MAX_LOAD:-8}
+here=$(cd "$(dirname "$0")" && pwd); . "$here/../kontra_libraries.sh"; W=${KONTRA_REFERENCE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/kontra-reference}; export KONTRA_MAX_LOAD=${KONTRA_MAX_LOAD:-8}
 OUT=$W/log/session_una.txt; : >"$OUT"; say() { echo "$@" | tee -a "$OUT"; }
 CAL=$KONTRA_REF_SRC/calibration.nki
 UNA="$KONTRA_LIBRARIES/Kontakt/Una Corda Library/Instruments/Una Corda Cotton.nki"

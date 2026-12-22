@@ -319,7 +319,7 @@ def prepare(sha, run, source=None):
     actual = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
     if actual != sha or subprocess.check_output(['git', '-C', str(source), 'status', '--porcelain'], text=True).strip():
         raise RuntimeError('gate checkout must be clean and exactly the requested SHA')
-    artifact = Path('/mnt/Windows11/DEV_WORKSPACE/Toolchains/User/cargo-target') / ('kontakto-' + source.name) / 'ci/examples/kontra_scan'
+    artifact = Path(os.environ.get('CARGO_TARGET_DIR', source / 'target')) / 'ci/examples/kontra_scan'
     if command(['cargo', 'build', '--profile', 'ci', '--example', 'kontra_scan', '--features', 'shots'], run / 'build.log', source):
         raise RuntimeError('v2 scanner build failed; see build.log')
     if command(['cargo', 'test', '--profile', 'ci', '--example', 'kontra_scan', '--features', 'shots', '--no-run'], run / 'build.log', source):

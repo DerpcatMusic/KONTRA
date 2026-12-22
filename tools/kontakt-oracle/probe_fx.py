@@ -26,10 +26,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-PRESETS = Path("/home/derpcat/.wine/drive_c/Program Files/Common Files/VST3/Portapotty/Kontakt 8/Presets")
+PRESETS = Path(os.environ.get("KONTAKT_PRESETS_DIR", Path.home() / ".wine/drive_c/Program Files/Native Instruments/Kontakt 8/Presets"))
 NAMES = ROOT / "crates/sampler-core/src/engine_parameter_names.rs"
-DECODER = Path(os.environ.get("NKP_DECODE", "/mnt/Windows11/DEV_WORKSPACE/Toolchains/User/cargo-target/"
-                              "kontakto-agent-a374c576a1f496725/debug/examples/nkp_decode"))
+DECODER = Path(os.environ.get("NKP_DECODE", str(ROOT / "target/debug/examples/nkp_decode")))
 STEPS = Path.home() / ".cache/kontra-oracle/steps"
 
 

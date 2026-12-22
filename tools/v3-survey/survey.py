@@ -15,7 +15,7 @@ and appends one line to <out>/ledger.tsv.
 
 Build first (once):
   build-slot cargo build --release -p kontra-host --example render --example uvi_programs
-A run copies both binaries to /data/dev/workspace/scratch/survey-bin/<UTC>-<sha>/
+A run copies both binaries to $KONTRA_SCRATCH_DIR/survey-bin/<UTC>-<sha>/
 and plays only that copy, removed when the run ends: build-reap deletes a target dir
 idle for 30 min, and another build in the same worktree replaces the binary, either
 of which would change or break a run that takes over an hour.
@@ -30,8 +30,9 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT = Path('/data/dev/workspace/PluginArtifacts/v3-survey')
-BIN = Path('/data/dev/workspace/scratch/survey-bin')
+import os
+OUT = Path(os.environ.get('KONTRA_SURVEY_OUT', 'artifacts/v3-survey'))
+BIN = Path(os.environ.get('KONTRA_SURVEY_BIN', '/tmp/kontra-survey-bin'))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from kontra_libraries import KONTAKT, UVI  # noqa: E402
 LIBRARIES = [KONTAKT, UVI]
@@ -72,7 +73,7 @@ def number(pattern, text, cast=float, default=None):
 
 
 def render(binary, path, velocity, timeout, key=60):
-    with tempfile.TemporaryDirectory(dir='/data/dev/workspace/scratch') as tmp:
+    with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ, KONTRA_VELOCITY=str(velocity), KONTRA_CC=CC)
         try:
             p = subprocess.run(['nice', '-n', '19', str(binary), path, str(key), f'{tmp}/out.wav'], env=env,

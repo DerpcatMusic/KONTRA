@@ -748,12 +748,17 @@ mod tests {
 
     #[test]
     fn real_uvi_bank_loads_via_consolidated_header_prober_when_installed() {
-        let bank = Path::new("/data/main/Libraries/UVI/VWinds - Flutes/VWinds-C_Flute.ufs");
+        let Some(bank) = std::env::var_os("KONTRA_UVI_DIR")
+            .map(PathBuf::from)
+            .map(|d| d.join("VWinds - Flutes/VWinds-C_Flute.ufs"))
+        else {
+            return;
+        };
         if !bank.is_file() {
             return;
         }
-        assert_eq!(inspect_protection(bank).unwrap(), ProtectionStatus::Open);
-        let inst = load(bank).unwrap();
+        assert_eq!(inspect_protection(&bank).unwrap(), ProtectionStatus::Open);
+        let inst = load(&bank).unwrap();
         assert!(!inst.samples.is_empty());
         assert!(!inst.groups.is_empty());
         assert!(
@@ -1101,7 +1106,12 @@ mod tests {
 
     #[test]
     fn bank_open_cached_deduplicates_opens_for_same_ufs() {
-        let bank_path = Path::new("/data/main/Libraries/UVI/VWinds - Flutes/VWinds-C_Flute.ufs");
+        let Some(bank_path) = std::env::var_os("KONTRA_UVI_DIR")
+            .map(PathBuf::from)
+            .map(|d| d.join("VWinds - Flutes/VWinds-C_Flute.ufs"))
+        else {
+            return;
+        };
         if !bank_path.is_file() {
             return;
         }

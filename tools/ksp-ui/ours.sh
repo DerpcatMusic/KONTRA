@@ -7,7 +7,7 @@ set -u
 bin=$1 out=$2; shift 2
 here=$(cd "$(dirname "$0")" && pwd)
 # A script's saves land under the user's array folder at the path it named (rack/files.rs).
-saves=${XDG_DATA_HOME:-$HOME/.local/share}/kontra/arrays/Z:/data/dev/workspace/scratch/ksp-ui-trace
+saves=${XDG_DATA_HOME:-$HOME/.local/share}/kontra/arrays/Z:/tmp/ksp-ui-trace
 d=${KSP_UI_DISPLAY:-:94}
 mkdir -p "$out"
 Xvfb "$d" -screen 0 1920x1280x24 -nolisten tcp >/dev/null 2>&1 & xv=$!

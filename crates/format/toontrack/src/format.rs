@@ -157,17 +157,15 @@ pub fn find_library(preset: &Path, id: &str, roots: &[PathBuf]) -> Option<PathBu
     None
 }
 
-/// The folder this project's own machines keep SDX libraries in, searched
-/// by [`installed_library`] after [`library_roots`].
-const LOCAL_LIBRARIES: &str = "/data/main/Libraries/Superior Drummer";
-
 /// The installed library `id` (`SL-Avatar`) that tests over real content
-/// use: [`find_library`] over [`library_roots`] and the local library
-/// folder. `None` when it is not installed (CI).
+/// use: [`find_library`] over [`library_roots`] and the optional
+/// `KONTRA_SUPERIOR_DRUMMER_DIR` folder. `None` when it is not installed (CI).
 #[must_use]
 pub fn installed_library(id: &str) -> Option<PathBuf> {
     let mut roots = library_roots();
-    roots.push(PathBuf::from(LOCAL_LIBRARIES));
+    if let Some(dir) = std::env::var_os("KONTRA_SUPERIOR_DRUMMER_DIR") {
+        roots.push(PathBuf::from(dir));
+    }
     find_library(Path::new(""), id, &roots)
 }
 

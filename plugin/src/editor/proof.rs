@@ -13,7 +13,7 @@
 //!   take whole falls back to the CPU and is recorded, not compared.
 //!
 //! Shots and reports go to `$MATARI_ARTIFACTS/kontra/morf2-shots`
-//! (default root `/data/dev/workspace/PluginArtifacts`).
+//! (defaults to the system temporary directory).
 
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};

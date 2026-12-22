@@ -5,7 +5,7 @@
 # Port A (see kontakt.sh), PipeWire, aplaymidi.
 set -euo pipefail
 mid=$1 out=$2 tail=${3:-3}
-here=$(cd "$(dirname "$0")" && pwd); W=${KONTRA_REFERENCE_DIR:-/home/derpcat/.cache/kontra-reference}
+here=$(cd "$(dirname "$0")" && pwd); W=${KONTRA_REFERENCE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/kontra-reference}
 # --- reference protocol gates (docs/architecture-v2/REFERENCE_PROTOCOL.md) ---
 if [ -z "${KONTRA_NO_STAMP_CHECK:-}" ]; then
   [ -f "$W/calibrated" ] || { echo "record: no calibration stamp, run kontakt.sh calibrate first" >&2; exit 1; }

@@ -33,7 +33,7 @@ import eqrender  # noqa: E402
 import numpy as np  # noqa: E402
 import slot  # noqa: E402
 
-TONE = Path("/data/dev/workspace/BuildScratch/oracle-mf/tone.wav")  # probes/ksp/user_zones_sample.kspp
+TONE = Path("/tmp/oracle-mf/tone.wav")  # probes/ksp/user_zones_sample.kspp
 TICK = 0.12
 # (label, [(cc, value)...]) sent 50 ms apart; each step gets time for its notes to play.
 STEPS = [

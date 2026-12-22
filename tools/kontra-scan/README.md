@@ -9,9 +9,9 @@ Optimized release builds; the installed README records the frozen source commits
 ## Usage
 
 ```
-/home/derpcat/.cache/kontakto-heavy /home/derpcat/.cache/kontra-scan/bin/kontra-scan-v2 \
-  --list /home/derpcat/.cache/kontra-scan/v2-items.tsv --start 0 --count 25 \
-  --out /home/derpcat/.cache/kontra-scan/results/v2
+"${KONTRA_SCAN_BIN:-kontra-scan-v2}" \
+  --list "${KONTRA_SCAN_LIST:-v2-items.tsv}" --start 0 --count 25 \
+  --out "${KONTRA_SCAN_OUT:-results/v2}"
 ```
 
 Use `kontakt-items.tsv` for v1 (834: 781 NKI + 53 NKM), `uvi-items.tsv` for v2 UVI (660), or `v2-items.tsv` for both. These frozen lists put the mandatory Conflux NKI first. The original shared corpus list also works. `--list '/path/**/*.nki'` accepts a quoted recursive glob. Start is ZERO-based; count is manifest rows, each multi is one row with every embedded program measured.
@@ -50,7 +50,7 @@ The current scanner-only extension branch is `tools/kontra-scan-native-9993-2026
 git fetch origin tools/kontra-scan-native-9993-20261008
 git worktree add /path/to/scan-build origin/tools/kontra-scan-native-9993-20261008
 cd /path/to/scan-build
-/home/derpcat/.cache/kontakto-heavy cargo build --release --example kontra_scan --features shots
+cargo build --release --example kontra_scan --features shots
 # Copy that worktree's release/examples/kontra_scan and tools/kontra-scan/kontra_scan.py beside one another.
 ```
 
@@ -89,7 +89,7 @@ native note callback. A single key 60 is intentionally silent; held 61 then 60
 produced peak 0.06027996 on base ce714f75 with native PCM held in RAM, 12 voices,
 and zero faults/nonfinite/refused starts/underruns. This establishes the required
 input, not a shipped-plugin or Kontakt capture comparison. Numeric receipts are
-under `/mnt/Windows11/DEV_WORKSPACE/kontra-runs/w12-fidelity/pacific-native-input.json`.
+under `<run-dir>/w12-fidelity/pacific-native-input.json`.
 
 ## V1 UVI sidecar
 
@@ -100,7 +100,7 @@ Pinned v1 Kontakt stays at 0cb7a8a0. It has no UVI implementation. `::` IDs rout
 ```sh
 python3 tools/kontra-scan/prepare-v1.py /path/to/scan-v1
 cd /path/to/scan-v1
-/home/derpcat/.cache/kontakto-heavy cargo build --release --example kontra_scan --features shots
+cargo build --release --example kontra_scan --features shots
 ```
 
 The patch contains only feature-gated v1 adapter hooks. The preparer copies the same driver/metrics from this source bundle and disables the v2-only host check; v1's actual VM-yield test remains enabled. UVI sidecar source/rebuild provenance is the separate auditor branch above.

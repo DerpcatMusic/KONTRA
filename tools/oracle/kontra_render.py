@@ -27,7 +27,7 @@ def binary():
     env = os.environ.get("SAMPLER_NATIVE")
     if env:
         return env
-    root = Path("/data/dev/workspace/Toolchains/User/cargo-target/KONTRA")
+    root = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
     found = sorted(root.glob("*/release/sampler-native"), key=lambda p: p.stat().st_mtime, reverse=True)
     if not found:
         sys.exit("sampler-native not built: build-slot cargo build --release -p sampler-native")

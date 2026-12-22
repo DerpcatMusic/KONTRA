@@ -9,7 +9,8 @@ from pathlib import Path
 import shutil
 import sys
 
-root = Path(sys.argv[1] if len(sys.argv) > 1 else '/home/derpcat/.cache/kontra-scan')
+import os
+root = Path(sys.argv[1] if len(sys.argv) > 1 else os.environ.get('KONTRA_SCAN_DIR', str(Path.home() / '.cache/kontra-scan')))
 spec=importlib.util.spec_from_file_location('scanner',Path(__file__).with_name('kontra_scan.py'));scanner=importlib.util.module_from_spec(spec);spec.loader.exec_module(scanner)
 versions = {}
 for version in ['v1', 'v2']:

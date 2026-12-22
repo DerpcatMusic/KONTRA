@@ -620,7 +620,9 @@ fn a_script_switches_on_a_waveshaper_bypassed_at_load() {
 /// Areia's script runs its init and note callbacks on the engine without faults.
 #[test]
 fn areia_runs_on_the_engine() {
-    let path = "/data/dev/workspace/PluginArtifacts/layer-onset-20261024/areia-scripts/778d5bb709976a72.ksp";
+    let Some(path) = std::env::var_os("KONTRA_AREIA_SCRIPT") else {
+        return;
+    };
     let Ok(source) = std::fs::read_to_string(path) else {
         return;
     };

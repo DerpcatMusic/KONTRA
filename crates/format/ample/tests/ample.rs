@@ -287,7 +287,9 @@ fn synthetic_library_and_preset_translate_and_validate() -> TestResult {
 
 #[test]
 fn installed_ample_corpus_loads_validates_and_streams_pcm() -> TestResult {
-    let corpus_root = Path::new("/data/main/Libraries/Ample");
+    let Some(corpus_root) = std::env::var_os("KONTRA_AMPLE_DIR").map(PathBuf::from) else {
+        return Ok(());
+    };
     if !corpus_root.exists() {
         return Ok(());
     }
@@ -301,7 +303,7 @@ fn installed_ample_corpus_loads_validates_and_streams_pcm() -> TestResult {
     assert_eq!(agm_conf, Confidence::Exact);
 
     let mut collector = ScanCollector::default();
-    Ample.scan(corpus_root, &mut collector)?;
+    Ample.scan(&corpus_root, &mut collector)?;
     assert_eq!(
         collector.entries.len(),
         7,

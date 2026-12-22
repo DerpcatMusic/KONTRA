@@ -1,17 +1,27 @@
 //! Real instruments, skipped where the library is not installed.
 #![cfg(test)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-const AREIA: &str = "/data/main/Libraries/Kontakt/Areia 1.2.0 [Audio Imperia]/Instruments/01 Core Technique Patches/01 Areia - 16 Violins - Core Techniques.nki";
+fn kontakt_dir() -> Option<PathBuf> {
+    std::env::var_os("KONTRA_KONTAKT_DIR").map(PathBuf::from)
+}
+
+fn kontakt_path(rel: &str) -> Option<PathBuf> {
+    Some(kontakt_dir()?.join(rel))
+}
 
 #[test]
 fn areia_violins_load_with_their_samples_and_script() {
-    let path = Path::new(AREIA);
+    let Some(path) = kontakt_path(
+        "Areia 1.2.0 [Audio Imperia]/Instruments/01 Core Technique Patches/01 Areia - 16 Violins - Core Techniques.nki",
+    ) else {
+        return;
+    };
     if !path.exists() {
         return;
     }
-    let i = kontra_format_kontakt::load(path).unwrap();
+    let i = kontra_format_kontakt::load(&path).unwrap();
     let zones: usize = i.groups.iter().map(|g| g.zones.len()).sum();
     eprintln!(
         "{}: {} groups, {} zones, {} samples, {} scripts, stream {:?}",
@@ -32,17 +42,20 @@ fn areia_violins_load_with_their_samples_and_script() {
     assert!(!i.diagnostics.iter().any(|d| d.feature == "missing sample"));
 }
 
-const ANALOG: &str =
-    "/data/main/Libraries/Kontakt/ANALOG STRINGS/Snapshots/ANALOG STRINGS/Factory/9001 Punch.nksn";
+const ANALOG_REL: &str = "ANALOG STRINGS/Snapshots/ANALOG STRINGS/Factory/9001 Punch.nksn";
 
 #[test]
 fn an_analog_strings_snapshot_is_its_instrument_with_its_saved_values() {
-    let path = Path::new(ANALOG);
+    let Some(path) = kontakt_path(ANALOG_REL) else {
+        return;
+    };
     if !path.exists() {
         return;
     }
-    let snap = kontra_format_kontakt::load(path).unwrap();
-    let base = Path::new("/data/main/Libraries/Kontakt/ANALOG STRINGS/Instruments");
+    let snap = kontra_format_kontakt::load(&path).unwrap();
+    let Some(base) = kontakt_path("ANALOG STRINGS/Instruments") else {
+        return;
+    };
     let nki = std::fs::read_dir(base).unwrap().flatten().map(|e| e.path());
     let nki = nki
         .into_iter()
@@ -74,14 +87,14 @@ fn an_analog_strings_snapshot_is_its_instrument_with_its_saved_values() {
     );
 }
 
-const MORPHOLOGY: &str = "/data/main/Libraries/Kontakt/Morphology Evolved [Zero-G] rutracker.org";
-
 /// A snapshot keeps its groups' volumes: Morphology's script picks one of
 /// 30 wavetable groups and leaves its level to the snapshot (Fizzy plays
 /// group 921, which the instrument itself keeps silent).
 #[test]
 fn a_snapshot_plays_its_groups_at_the_volumes_it_saved() {
-    let root = Path::new(MORPHOLOGY);
+    let Some(root) = std::env::var_os("KONTRA_MORPHOLOGY_DIR").map(PathBuf::from) else {
+        return;
+    };
     if !root.exists() {
         return;
     }
@@ -158,17 +171,20 @@ fn an_instrument_loads_the_same_twice() {
 /// the instruments the player has.
 #[test]
 fn a_user_snapshot_binds_to_its_instrument_by_name() {
-    let factory = Path::new(ANALOG);
-    let nki =
-        Path::new("/data/main/Libraries/Kontakt/ANALOG STRINGS/Instruments/ANALOG STRINGS.nki");
+    let Some(factory) = kontakt_path(ANALOG_REL) else {
+        return;
+    };
+    let Some(nki) = kontakt_path("ANALOG STRINGS/Instruments/ANALOG STRINGS.nki") else {
+        return;
+    };
     if !factory.exists() || !nki.exists() {
         return;
     }
     let root = std::env::temp_dir().join(format!("kontra-user-content-{}", std::process::id()));
     let user = root.join("User Content/ANALOG STRINGS/9001 Punch.nksn");
     std::fs::create_dir_all(user.parent().unwrap()).unwrap();
-    std::fs::copy(factory, &user).unwrap();
-    let known = [Path::new("/elsewhere/Piano.nki").to_owned(), nki.to_owned()];
+    std::fs::copy(&factory, &user).unwrap();
+    let known = [Path::new("/elsewhere/Piano.nki").to_owned(), nki.clone()];
     let alone = kontra_format_kontakt::load(&user);
     let found = kontra_format_kontakt::preset(&user, &known).map(|p| p.base);
     let loaded = kontra_format_kontakt::load_known(&user, &known);
@@ -193,7 +209,7 @@ fn a_user_snapshot_binds_to_its_instrument_by_name() {
             )
         )
     };
-    let original = kontra_format_kontakt::load(factory).unwrap();
+    let original = kontra_format_kontakt::load(&factory).unwrap();
     assert_eq!(set(&loaded.unwrap()), set(&original));
 }
 
@@ -485,15 +501,18 @@ fn a_snapshot_restores_as_kontakt_restores_it() {
 /// every ANALOG STRINGS and Una Corda snapshot failed `impulse-open`.
 #[test]
 fn snapshot_convolutions_name_responses_not_their_base_instrument() {
+    let Some(dir) = kontakt_dir() else {
+        return;
+    };
     for snapshot in [
-        "/data/main/Libraries/Kontakt/ANALOG STRINGS/Snapshots/ANALOG STRINGS/Factory/Looking Up.nksn",
-        "/data/main/Libraries/Kontakt/Una Corda Library/Snapshots/Una Corda Pure/Pure - In A Cave.nksn",
+        "ANALOG STRINGS/Snapshots/ANALOG STRINGS/Factory/Looking Up.nksn",
+        "Una Corda Library/Snapshots/Una Corda Pure/Pure - In A Cave.nksn",
     ] {
-        let path = Path::new(snapshot);
+        let path = dir.join(snapshot);
         if !path.exists() {
             continue;
         }
-        let i = kontra_format_kontakt::load(path).unwrap();
+        let i = kontra_format_kontakt::load(&path).unwrap();
         assert!(!i.impulses.is_empty(), "{snapshot}: no responses");
         for imp in &i.impulses {
             let name = &i.samples[imp.sample].name;
@@ -509,13 +528,15 @@ fn snapshot_convolutions_name_responses_not_their_base_instrument() {
 /// not reported as ignored.
 #[test]
 fn a_saved_default_keyswitch_is_carried() {
-    let path = Path::new(
-        "/data/main/Libraries/Kontakt/Pacific Ensemble Strings/Instruments/16 Violins/Pacific - Ens Strings - 16 Violins - Legato Sustains.nki",
-    );
+    let Some(path) = kontakt_path(
+        "Pacific Ensemble Strings/Instruments/16 Violins/Pacific - Ens Strings - 16 Violins - Legato Sustains.nki",
+    ) else {
+        return;
+    };
     if !path.exists() {
         return;
     }
-    let i = kontra_format_kontakt::load(path).unwrap();
+    let i = kontra_format_kontakt::load(&path).unwrap();
     assert_eq!(i.default_keyswitch, Some(24));
     assert!(
         !i.diagnostics
@@ -715,12 +736,20 @@ fn accounted_records_read_every_byte_of_real_files() {
     .map(|f| data.join(f));
     // Library files, where installed: a recovered multi with its session state, and
     // instruments with large version 2 and 3 file-name tables.
-    let library = [
-        "Pacific Ensemble Strings/KONTRA project recovery/7790ec24-2e11-44c8-bd01-45486dce2357.vstpreset.nkm",
-        "Morphology Evolved [Zero-G] rutracker.org/Morphology Evolved.nki",
-        "Performance Samples Vista/Instruments/Vista - 3 Basses.nki",
-    ]
-    .map(|f| Path::new("/data/main/Libraries/Kontakt").join(f));
+    let mut library: Vec<PathBuf> = kontakt_dir()
+        .map(|dir| {
+            [
+                "Pacific Ensemble Strings/KONTRA project recovery/7790ec24-2e11-44c8-bd01-45486dce2357.vstpreset.nkm",
+                "Performance Samples Vista/Instruments/Vista - 3 Basses.nki",
+            ]
+            .into_iter()
+            .map(|f| dir.join(f))
+            .collect()
+        })
+        .unwrap_or_default();
+    if let Some(morph) = std::env::var_os("KONTRA_MORPHOLOGY_DIR").map(PathBuf::from) {
+        library.push(morph.join("Morphology Evolved.nki"));
+    }
     let mut seen = BTreeSet::new();
     for path in fixtures.iter().chain(library.iter().filter(|p| p.exists())) {
         let (bytes, _) = kontra_format_kontakt::decode(path).unwrap();

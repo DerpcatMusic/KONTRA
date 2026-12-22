@@ -12,7 +12,7 @@ python3 tools/kontra-gate/load_host.py \
   ~/.cache/kontakto-w0/alpha-followup/frozen-artifacts.json \
   ~/.cache/kontakto-w0/alpha-followup/frozen-cli.json \
   ~/.cache/kontakto-fix-load/rss-owners/live-clap-load-326 \
-  /mnt/Windows11/DEV_WORKSPACE/kontra-runs/w8-load-030326-608a20a1
+  "${KONTRA_RUN_DIR:-/tmp/kontra-runs}/w8-load-030326-608a20a1"
 ```
 
 After W9's direct handoff, the launcher creates the W8 quiet request, waits for
@@ -59,7 +59,7 @@ verified by native-state readback. The unit was inactive with MainPID 0 when
 recovered. W8 wrote `FINAL.json` and `RELEASE.json`, removed its request and
 grant, and sent the direct completion handoff to W6 (then W13).
 
-Receipt: `/mnt/Windows11/DEV_WORKSPACE/kontra-runs/w8-load-attribution-326-20261009/`.
+Receipt: `<run-dir>/w8-load-attribution-326-20261009/`.
 These are diagnostic runs with `KONTRA_AUDIT_LOAD=1`, not replacement parity
 numbers. They use the same frozen 608a20a1 plugin/CLI and host digests above.
 
@@ -101,7 +101,7 @@ The repaired collector's normal-FIFO frozen326 diagnostic captured 33/21/33
 ordered records for Conflux/Pacific/Analog, with zero dropped records. All three
 were CONTENDED; these times cannot establish performance parity. Native state
 readback passed and nonfinite output was zero. Numeric receipt:
-`/mnt/Windows11/DEV_WORKSPACE/kontra-runs/w8-load-attribution-326-numeric-20261009/FINAL.json`.
+`<run-dir>/w8-load-attribution-326-numeric-20261009/FINAL.json`.
 
 Analog has 95,624 region templates. RSS rose from 255,080 KiB after sample
 resolution to 757,044 KiB at sample preload, then 833,044 KiB during runtime
@@ -132,7 +132,7 @@ These changes are on `v2/w8-load-attribution-resume`: collector/receipt
 `f9d69ce6`, numeric allocation evidence `6a1e031c`. No KSP service, UI
 publication, authored picture or callback-CPU implementation was changed.
 All new run artifacts live under
-`/mnt/Windows11/DEV_WORKSPACE/kontra-runs/w8-load-attribution-resume/`.
+`<run-dir>/w8-load-attribution-resume/`.
 
 The allocation-only comparison was parked after four cells: three frozen-v1
 cold cells (all CONTENDED) and current pre-port Conflux (QUIET). The current
@@ -227,7 +227,7 @@ NEXT: retained-editor allocation attribution and combined-build 14-preset parity
 
 All six cells are QUIET, audible, have verified native selection readback and zero
 process swap. Frozen v1 checksum verification and every 326 artifact digest
-passed. Receipt: `/mnt/Windows11/DEV_WORKSPACE/kontra-runs/w8-load-030326-608a20a1/`.
+passed. Receipt: `<run-dir>/w8-load-030326-608a20a1/`.
 No product build or install was performed.
 
 | Preset | v1 ready ms | 326 ready ms | v1 first audio ms | 326 first audio ms | v1/326 ready RSS MiB | v1/326 after-audio RSS MiB |
@@ -249,7 +249,7 @@ Each preset now uses a unique state filename. A provenance-checked `--resume`
 retained those two observations and ran only the four remaining cells. The
 original and resumed driver digests are recorded. A mock exporter enforcing
 create-new proves unique filenames and no repeated auditions during resume.
-An unrelated KURV build delayed the resumed pregrant; it ended before those
+An unrelated background build delayed the resumed pregrant; it ended before those
 four cells began. No measurement overlapped it; all six activity timelines are
 QUIET. Both owned quiet requests/grants were removed, and the final unit has
 MainPID 0. The next quiet owner is W5, then W6 and W13.

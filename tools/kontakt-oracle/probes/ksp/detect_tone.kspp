@@ -9,7 +9,7 @@ S declare ~v
 S declare $k
 S set_num_user_zones(1)
 S $z := %NI_USER_ZONE_IDS[0]
-S $r := set_sample($z, "Z:/data/dev/workspace/BuildScratch/oracle-mf/tone.wav")
+S $r := set_sample($z, "Z:/tmp/oracle-mf/tone.wav")
 S detect_rms($z, ~v)
 R rms real_to_int(~v * 1000.0)
 S detect_loudness($z, ~v)
