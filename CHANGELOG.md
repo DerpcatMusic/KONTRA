@@ -16,6 +16,15 @@ How a change gets from a pull request into the notes:
 [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-commits-and-releases).
 The hand-written notes of the 0.3 series (the previous engine) live in git history (`docs/history/CHANGELOG-0.3.md`).
 
+## 1.2.0 — 2026-12-22
+
+- **Reworked mixer console** — Rebuilt the docked mixer with per-strip dynamic level meters, stepped sub-channel expansion, mono/stereo routing toggles, batch rerouting across selected strips, and full right-click context menus.
+- **Crisp native vector SVG artwork & UVI caption parity** — Instrument faces with SVG artwork now render as sharp GPU vector graphics at any HiDPI scale, and imaged UVI buttons no longer double-draw duplicate white text captions over button graphics.
+- **Faster library panel loading & lower idle UI CPU** — Switched panel artwork sizing to fast header-prefix reads (avoiding full asset decompression during library layout) and added a persistent page index that dramatically cuts idle and hover UI overhead.
+- **Lock-free state snapshots & rock-solid capture/macOS dialogs** — Rebuilt undo/snapshot capture around lock-free state journals, guarded capture/close races, moved macOS library folder dialogs off the blocking UI thread, and added VST3 factory integrity checks.
+- **Calm tonal borders, unified color picker & studio icons** — Replaced harsh overlapping borders and redundant dividers with subtle tonal hairlines, added clean color swatches with a Hex/OKLCH popup color picker in Settings, and migrated toolbar and browser chrome onto crisp studio icons.
+- **Native floating Settings window, studio typography & console-free Windows standalone** — Settings now open in a native floating OS window (with automatic in-window fallback), adopted Google Sans Flex and Geist Mono across the chrome, and removed the background console window on Windows standalone launches.
+
 ## 1.1.0 — 2026-12-18
 
 <!-- Categories: feat: | fix: | improvement: | optimization: -->
