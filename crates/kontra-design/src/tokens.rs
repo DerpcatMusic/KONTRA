@@ -490,11 +490,11 @@ pub fn fade_color(c: Color, alpha: f32) -> Fill {
 pub fn fade(role: Role, alpha: f32) -> Fill {
     let p = palette(LookSet::Kontra);
     let base = match role {
-        Role::Background => p.ground,
-        Role::Surface => p.surface,
+        Role::Background | Role::OnAccent => p.ground,
+        Role::Surface | Role::Plane | Role::Wash(_) => p.surface,
         Role::Raised | Role::Field | Role::Level(_) | Role::Lift(_) => p.raised,
-        Role::Primary | Role::Accent => p.accent,
-        Role::Secondary | Role::Tertiary | Role::Dim => p.secondary,
+        Role::Primary | Role::Accent | Role::AccentWash(_) | Role::AccentText => p.accent,
+        Role::Secondary | Role::Tertiary | Role::Dim | Role::Edge => p.secondary,
         Role::Ink => p.ink,
         Role::Warning => p.warning,
         Role::Danger => p.danger,
@@ -648,8 +648,8 @@ pub fn resolve_fill(fill: &Fill) -> Color {
             Paint::Gradient(_) => p.ink,
         },
         Fill::Role(role) => match role {
-            Role::Background => p.ground,
-            Role::Surface => p.surface,
+            Role::Background | Role::OnAccent => p.ground,
+            Role::Surface | Role::Plane | Role::Wash(_) => p.surface,
             Role::Raised => p.raised,
             Role::Field => p.well,
             Role::Level(d) | Role::Lift(d) => {
@@ -660,8 +660,8 @@ pub fn resolve_fill(fill: &Fill) -> Color {
                     g.0.h,
                 )
             }
-            Role::Primary | Role::Accent => p.accent,
-            Role::Secondary | Role::Tertiary | Role::Dim => p.secondary,
+            Role::Primary | Role::Accent | Role::AccentWash(_) | Role::AccentText => p.accent,
+            Role::Secondary | Role::Tertiary | Role::Dim | Role::Edge => p.secondary,
             Role::Ink => p.ink,
             Role::Warning => p.warning,
             Role::Danger => p.danger,
