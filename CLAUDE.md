@@ -61,7 +61,26 @@ mirror job generates the board for the public site.
 
 ## UI (the editor's chrome, `crates/app/ui`)
 
-Spec: [docs/specs/ui-lift.md](docs/specs/ui-lift.md). Every UI PR keeps these:
+Spec: [docs/specs/ui-lift.md](docs/specs/ui-lift.md).
+
+### MORF 2 UI Language & Shared-Kit Contract
+
+In a multi-workspace checkout, read `.agents/skills/morf-ui/SKILL.md` before you
+change the chrome. The rules, which also hold for a standalone checkout:
+
+- Separate regions with tonal planes and space. No decorative 1 px borders and no
+  box in a box. Lines are for focus, outline selection and data.
+- Compose kit containers and controls. Do not write a local copy of a commodity
+  control, undo stack, curve editor, scope, preset browser or settings overlay.
+- No new `morf-kit-classic` imports, and no raw hex colours or pixel numbers
+  outside the design tokens.
+- The design-system check ratchets the `.stroke`, `.fill`, `.gap`, pixel and
+  classic counts. They only fall.
+
+This covers KONTRA's own chrome. An imported instrument's interface is content:
+it follows its format, not this language.
+
+### Every UI PR
 
 1. **Intrinsic UI.** No hardcoded sizes unless truly necessary; a container's
    minimum comes from its content. Lists of long names ellipsize and show the
