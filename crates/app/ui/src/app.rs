@@ -28,7 +28,7 @@ use crate::Pictures;
 use crate::keyboard::{self, Keys, note_name};
 use crate::kit::{
     self, Icon, Response, Role, Tone, button, dim, hstrip, htight, icon_button, mono_cap, on_plane,
-    rule, scrim_backdrop, section, strip, tab, tone_box, vrule,
+    rule, scrim_backdrop, section, strip, tab, tone_box,
 };
 use crate::theme::{CONTROL, HAIR, MARK, SIDEBAR, SPACE, TEXT, TIGHT, secondary};
 use kontra_design::{a11y_role, activated};
@@ -1228,9 +1228,9 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             .lines(1)
             .shrink(0),
         load,
-        vrule().h(CONTROL * 0.6),
+        spacer().w(SPACE).shrink(0),
         tempo(ui, app, "tempo", out),
-        vrule().h(CONTROL * 0.6),
+        spacer().w(SPACE).shrink(0),
         section("Master").shrink(0),
         gain.el,
         mono_cap(kit::wedge_text(app.master))
@@ -1238,7 +1238,7 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             .lines(1)
             .shrink(0),
         kontra_design::bar_meter(ui, "master-level", app.level as f32, TEXT * 4., MARK).shrink(0),
-        vrule().h(CONTROL * 0.6),
+        spacer().w(SPACE).shrink(0),
         mixer.el,
         keyboard.el,
         thru.el.tip("Pass MIDI through to the host"),

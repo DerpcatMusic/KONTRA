@@ -29,10 +29,11 @@ pub use menus::{
 };
 pub use morf_kit::{AccentScope, Emphasis, Plane, Role, Skin, Tone, Type, card, container};
 pub use morf_kit_controls::{
-    ControlFace, ControlSize, choice, choice_value, control_grid, knob_row, param_strip, stepper,
-    value,
+    ControlFace, ControlSize, choice, choice_value, close_btn, control_grid, knob_row, param_strip,
+    refresh_btn, s2_glyph, s2_icon_btn, s2_toggle_btn, settings_btn, stepper, value,
 };
-pub use morf_kit_entry::{Commit, text_field};
+pub use morf_kit_data::S2Icon;
+pub use morf_kit_entry::{Commit, color_picker_popup, color_swatch, color_swatch_row, text_field};
 pub use musical::{
     Keys, WaveMarkers, ZoneBox, envelope_curve, keyboard, mapping_grid, mapping_grid_ranged,
     note_name, sound_graph, wave_loop,

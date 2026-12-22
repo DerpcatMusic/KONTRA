@@ -1300,6 +1300,10 @@ fn settings_and_about_draw_no_empty_glyph_boxes() {
                 .is_some()
                 || ui
                     .surfaces()
+                    .and_then(|s| s.surface(&format!("{id}::popup")))
+                    .is_some()
+                || ui
+                    .surfaces()
                     .and_then(|s| s.surface(&format!("{id}/list")))
                     .is_some(),
             "{id} opened"

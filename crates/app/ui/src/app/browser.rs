@@ -517,7 +517,6 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     .shrink(0);
     col![
         head,
-        rule(),
         col(progress.into_iter().collect::<Vec<_>>()).align(Align::Stretch),
         list.grow(1).min_h(0),
     ]

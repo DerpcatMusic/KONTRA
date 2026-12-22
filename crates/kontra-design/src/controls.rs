@@ -147,7 +147,10 @@ pub fn accent_button(ui: &mut Ui, id: impl Into<Id>, label_text: &str) -> Respon
     }
 }
 
-/// Square `CONTROL × CONTROL` borderless icon button with crisp vector glyph.
+/// Square `CONTROL × CONTROL` borderless icon button: delegates standard UI
+/// chrome glyphs to `morf_kit_controls::{s2_icon_btn, s2_toggle_btn}` (paired
+/// filled/outline Spectrum 2 glyphs where available), keeping KONTRA-specific
+/// symbols and amber `Icon::Warning` on vector art.
 pub fn icon_button(
     ui: &mut Ui,
     id: impl Into<Id>,
@@ -156,6 +159,20 @@ pub fn icon_button(
     on: bool,
 ) -> Response<bool> {
     let id = id.into();
+    if ic != Icon::Warning
+        && let Some(s2) = ic.to_s2(on)
+    {
+        let t = kit();
+        let (el, changed) = if on {
+            morf_kit_controls::s2_toggle_btn(ui, &t, id, s2, name, true)
+        } else {
+            morf_kit_controls::s2_icon_btn(ui, &t, id, s2, name)
+        };
+        return Response {
+            changed,
+            el: el.shrink(0),
+        };
+    }
     let changed = activated(ui, id.as_str());
     let fg = if ic == Icon::Warning {
         Fill::from(warning())

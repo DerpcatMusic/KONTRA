@@ -15,11 +15,11 @@ use morf_kit_shell::{
 
 use super::{Action, App, Presentation, SCALES, Sheet};
 use crate::kit::{
-    self, Icon, button, color_box, dialog_frame, dim, hstrip, htight, icon_button, latch, mono_cap,
-    rule, txt, vgroup,
+    self, Icon, button, color_picker_popup, color_swatch, dialog_frame, dim, hstrip, htight,
+    icon_button, latch, mono_cap, txt, vgroup,
 };
-use crate::theme::{self, CONTROL, HAIR, INSET, Look, SPACE, TEXT, TIGHT, TOKENS};
-use kontra_design::{a11y_button, activated};
+use crate::theme::{self, CONTROL, HAIR, INSET, Look, SPACE, TEXT, TOKENS};
+use kontra_design::activated;
 
 const REPO_URL: &str = "https://github.com/DerpcatMusic/KONTRA";
 const CHANGELOG_URL: &str = "https://github.com/DerpcatMusic/KONTRA/blob/main/CHANGELOG.md";
@@ -84,25 +84,26 @@ fn settings_body(
     out: &mut Vec<Action>,
     floating: &mut Option<El>,
 ) -> El {
+    let gap = || block(0., SPACE).shrink(0);
     let left = vgroup([
         library(ui, t, app, out, floating),
-        rule(),
+        gap(),
         midi(ui, app, out),
-        rule(),
+        gap(),
         privacy(ui, t, app, out),
-        rule(),
+        gap(),
         about(ui, app),
     ])
     .flex(1)
     .min_w(0);
     let right = vgroup([
         interface(ui, app, out, floating),
-        rule(),
-        appearance(ui, app, out, floating),
+        gap(),
+        appearance(ui, t, app, out, floating),
     ])
     .flex(1)
     .min_w(0);
-    hstrip([left, kit::vrule(), right])
+    hstrip([left, block(INSET * 1.5, 0.).shrink(0), right])
         .align(Align::Stretch)
         .pad(kit::edges(0., SPACE * 1.5, 0., 0.))
 }
@@ -256,7 +257,13 @@ fn interface(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>, floating: &mut O
     )
 }
 
-fn appearance(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>, floating: &mut Option<El>) -> El {
+fn appearance(
+    ui: &mut Ui,
+    t: &morf_kit::Tokens,
+    app: &mut App,
+    out: &mut Vec<Action>,
+    floating: &mut Option<El>,
+) -> El {
     let before = theme::look();
     let mut look = before;
     let names: Vec<&str> = Look::PRESETS.iter().map(|(n, _)| *n).collect();
@@ -300,24 +307,18 @@ fn appearance(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>, floating: &mut 
         let Some(mut color) = look.get(key) else {
             continue;
         };
-        let hit = activated(ui, id.as_str());
-        let open = kit::toggle(ui, &mut app.view.menu, &id, hit);
-        let swatch = htight([
-            color_box(TEXT, TEXT, color),
-            mono_cap(theme::hex(color)).lines(1),
-        ])
-        .pad((TIGHT * 1.5, 0.0))
-        .h(CONTROL * 0.9)
-        .focusable()
-        .cursor(Cursor::Pointer)
-        .a11y(a11y_button(format!("{label_text} colour")))
-        .id(id.clone());
+        let was_open = app.view.menu.as_deref() == Some(id.as_str());
+        let (swatch, clicked) = color_swatch(ui, t, &id, color, was_open);
+        let mut open = if clicked { !was_open } else { was_open };
+        let (pop, changed) = color_picker_popup(ui, t, &id, &id, &mut open, &mut color);
+        if changed {
+            look.set(key, color);
+        }
         if open {
-            let picker = kontra_design::color_picker(ui, &id, &mut color);
-            if picker.changed {
-                look.set(key, color);
-            }
-            *floating = Some(kit::popup(ui, &id, picker.el));
+            app.view.menu = Some(id);
+            *floating = Some(pop.w(CONTROL * 10.));
+        } else if was_open {
+            app.view.menu = None;
         }
         rows.push(line(label_text, swatch));
     }

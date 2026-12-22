@@ -408,6 +408,14 @@ pub struct Palette {
     pub card_pill: Color,
 }
 
+/// Calibrates structural seams down to a gentle, calm OKLCH tonal step on both
+/// dark and light looks so dividers never read as harsh bright wireframes.
+fn calm_hairlines(mut d: ColorTokens) -> ColorTokens {
+    d.hairline = d.plane(Plane::Page).mix(d.ink, 0.08);
+    d.edge = d.plane(Plane::Panel).mix(d.ink, 0.09);
+    d
+}
+
 /// Resolves the canonical [`ColorTokens`] derived from `set`'s [`ThemeSpec`].
 #[must_use]
 pub fn derived_tokens(set: LookSet) -> ColorTokens {
@@ -423,7 +431,7 @@ pub fn derived_tokens(set: LookSet) -> ColorTokens {
             }) {
                 return hit;
             }
-            let tok = derive_theme(&look().spec());
+            let tok = calm_hairlines(derive_theme(&look().spec()));
             if LOOK_GEN.load(Ordering::Acquire) == gen_before {
                 DERIVED_CACHE.with(|cache| {
                     *cache.borrow_mut() = Some((gen_before, tok));
@@ -606,7 +614,7 @@ pub fn srgba(r: f32, g: f32, b: f32, a: f32) -> Color {
 static LOOK: RwLock<Look> = RwLock::new(Look::GRAPHITE);
 static LOOK_GEN: AtomicU64 = AtomicU64::new(0);
 static ORIGINAL_TOKENS: LazyLock<ColorTokens> =
-    LazyLock::new(|| derive_theme(&Look::ORIGINAL.spec()));
+    LazyLock::new(|| calm_hairlines(derive_theme(&Look::ORIGINAL.spec())));
 
 thread_local! {
     static DERIVED_CACHE: RefCell<Option<(u64, ColorTokens)>> = const { RefCell::new(None) };

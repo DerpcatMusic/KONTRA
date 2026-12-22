@@ -308,10 +308,8 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     };
     col![
         profiler_view(&app.perf, app.stats.voices),
-        kit::rule(),
         strip(tools),
         hstrip([search.el.w(TEXT * 24.).grow(0.), dim(summary_text)]).pad((SPACE, TIGHT)),
-        kit::rule(),
         list.min_h(0).grow(1),
     ]
     .w(Len::Pct(100.))
