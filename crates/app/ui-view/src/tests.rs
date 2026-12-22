@@ -1654,7 +1654,7 @@ fn kontra_draws_a_slider_with_a_rotary_strip_as_a_dial() {
     };
     let look = |tree: &Interface, bare| {
         let w = &tree.widgets[0];
-        stock::Look::of(tree, w, 0.5, String::new(), String::new(), bare, false)
+        stock::Look::of(tree, w, 0.5, bare, false)
     };
     assert!(stock::rotary(&tree, &tree.widgets[0]), "4 by 4 frames");
     assert!(matches!(

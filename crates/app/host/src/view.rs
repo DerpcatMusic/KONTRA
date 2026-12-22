@@ -17,7 +17,7 @@ use kontra_ui_model as model;
 use crate::ui::lua::Page as _;
 use crate::ui::{Changes, Face, Library, Live, Looks, Waves};
 
-const MAX_PATCHES: usize = 16;
+const MAX_PATCHES: usize = 64;
 const ROOM: usize = 2;
 const MIN_ROOM: usize = 4;
 

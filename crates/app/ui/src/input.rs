@@ -89,6 +89,34 @@ pub struct FileDrag {
     pub dropped: bool,
 }
 
+static NEXT_INDEX_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone, Debug)]
+struct IndexCache {
+    index: Option<std::sync::Arc<kontra_ui_view::PageIndex>>,
+    content_rev: u64,
+    dirty: bool,
+}
+
+impl Default for IndexCache {
+    fn default() -> Self {
+        // Seed each new Gesture/Face in a disjoint upper-32-bit epoch so
+        // snapshot swaps or fresh reloads that reset `Gesture::default()` never
+        // collide with the previous snapshot's outer page memo key.
+        Self {
+            index: None,
+            content_rev: NEXT_INDEX_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 32,
+            dirty: false,
+        }
+    }
+}
+
+impl PartialEq for IndexCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 /// A page's gesture in flight.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Gesture {
@@ -112,6 +140,53 @@ pub struct Gesture {
     midi_drag_sent: Option<usize>,
     hit_flash: Option<(WidgetRef, f64)>,
     pub latest: Option<Vec2>,
+    cache: IndexCache,
+}
+
+impl Gesture {
+    /// Records that the face's [`Interface`] mutated: value/text edits bump
+    /// `content_rev` only; structural edits (visibility, parenting, z-order,
+    /// geometry, viewport, or widget roles) also schedule a [`PageIndex`] rebuild.
+    pub fn note_tree_change(&mut self, structural: bool) {
+        self.cache.content_rev = self.cache.content_rev.wrapping_add(1);
+        if structural {
+            self.cache.dirty = true;
+        }
+    }
+
+    /// Current monotonic content revision of the face's [`Interface`].
+    #[must_use]
+    pub fn content_rev(&self) -> u64 {
+        self.cache.content_rev
+    }
+
+    /// Ensures the persistent [`kontra_ui_view::PageIndex`] is up to date for
+    /// `(face, tree, page)` and returns a cheap `Arc` handle to it.
+    pub fn sync_index(
+        &mut self,
+        face: usize,
+        tree: &Interface,
+        page: PageRef,
+    ) -> std::sync::Arc<kontra_ui_view::PageIndex> {
+        if !self.cache.dirty
+            && let Some(idx) = self.cache.index.as_ref()
+            && !idx.needs_sync(face, tree, page)
+        {
+            return std::sync::Arc::clone(idx);
+        }
+        let mut next = self
+            .cache
+            .index
+            .take()
+            .and_then(|arc| std::sync::Arc::try_unwrap(arc).ok())
+            .unwrap_or_default();
+        next.rebuild(face, tree, page);
+        self.cache.dirty = false;
+        self.cache.content_rev = self.cache.content_rev.wrapping_add(1);
+        let arc = std::sync::Arc::new(next);
+        self.cache.index = Some(std::sync::Arc::clone(&arc));
+        arc
+    }
 }
 
 type Span = (usize, usize);
@@ -710,6 +785,80 @@ fn nui_local_pos(ui: &Ui, id: &str, w: &model::Widget, scale: f64, ptr: Option<V
     }
 }
 
+/// Native gesture layers share a surface with coincident controls. Walk
+/// front to back so each layer sees only the candidates above it.
+fn gesture_surfaces(tree: &Interface, order: &[WidgetRef]) -> Vec<WidgetRef> {
+    let native = |w: &model::Widget| w.name.starts_with("native_ui ");
+    if !order
+        .iter()
+        .any(|n| tree.widgets.get(n.0).is_some_and(native))
+    {
+        return Vec::new();
+    }
+    #[derive(Default)]
+    struct Front {
+        native: Option<WidgetRef>,
+        either: Option<WidgetRef>,
+    }
+    let mut front = std::collections::HashMap::new();
+    let mut surfaces = order.to_vec();
+    for (surface, &n) in surfaces.iter_mut().zip(order).rev() {
+        let Some(w) = tree.widgets.get(n.0) else {
+            continue;
+        };
+        if !takes_input(w) || kontra_ui_view::has_alpha_hit(w) || !tree.visible(n) {
+            continue;
+        }
+        let r = w.rect;
+        let coords = [r.x, r.y, r.width, r.height];
+        if coords.iter().any(|x| x.is_nan()) {
+            continue;
+        }
+        let key = (
+            w.parent,
+            coords.map(|x| if x == 0. { 0 } else { x.to_bits() }),
+        );
+        let top = front.entry(key).or_insert_with(Front::default);
+        if native(w) {
+            *surface = top.either.unwrap_or(n);
+            top.native.get_or_insert(n);
+            top.either.get_or_insert(n);
+        } else {
+            *surface = top.native.unwrap_or(n);
+            if range(&w.kind).is_some() {
+                top.either.get_or_insert(n);
+            }
+        }
+    }
+    surfaces
+}
+
+/// Like [`read_with_pictures`], reusing a persistent [`kontra_ui_view::PageIndex`]
+/// so 10k-widget interfaces scan only visible controls and hover watchers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_with_index(
+    ui: &mut Ui,
+    face: usize,
+    tree: &Interface,
+    index: &kontra_ui_view::PageIndex,
+    scale: f64,
+    pictures: Option<&crate::Pictures>,
+    g: &mut Gesture,
+    mode: kontra_ui_view::GeometryMode,
+) -> (Vec<Edit>, Option<El>) {
+    read_impl(
+        ui,
+        face,
+        tree,
+        index.page,
+        Some(index),
+        scale,
+        pictures,
+        g,
+        mode,
+    )
+}
+
 /// Like [`read`], using decoded `pictures` for alpha-threshold hit shapes (`HitShape::Alpha`).
 #[allow(clippy::too_many_arguments)]
 pub fn read_with_pictures(
@@ -722,8 +871,36 @@ pub fn read_with_pictures(
     g: &mut Gesture,
     mode: kontra_ui_view::GeometryMode,
 ) -> (Vec<Edit>, Option<El>) {
+    read_impl(ui, face, tree, page, None, scale, pictures, g, mode)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_impl(
+    ui: &mut Ui,
+    face: usize,
+    tree: &Interface,
+    page: PageRef,
+    index: Option<&kontra_ui_view::PageIndex>,
+    scale: f64,
+    pictures: Option<&crate::Pictures>,
+    g: &mut Gesture,
+    mode: kontra_ui_view::GeometryMode,
+) -> (Vec<Edit>, Option<El>) {
     let mut edits = Vec::new();
-    let order = tree.draw_order(page);
+    let owned_order;
+    let owned_surfaces;
+    let (order, surfaces, any_alpha): (&[WidgetRef], &[WidgetRef], bool) = match index {
+        Some(idx) => (&idx.visible_order, &idx.gesture_surfaces, idx.any_alpha),
+        None => {
+            owned_order = tree.draw_order(page);
+            owned_surfaces = gesture_surfaces(tree, &owned_order);
+            let alpha = tree
+                .widgets
+                .iter()
+                .any(|w| w.page == page && kontra_ui_view::has_alpha_hit(w));
+            (&owned_order, &owned_surfaces, alpha)
+        }
+    };
     let pointer = ui.last_pointer();
     let latest = g.latest.take().or(pointer);
     if pointer.is_none()
@@ -749,18 +926,25 @@ pub fn read_with_pictures(
     }
     let mut opened_menu = false;
     if let Some(pics) = pictures
-        && tree
-            .widgets
-            .iter()
-            .any(|w| w.page == page && kontra_ui_view::has_alpha_hit(w))
+        && any_alpha
     {
         let pid = kontra_ui_view::page_surface(face);
         let pr = hit(ui, pid.clone());
         let secondary = ui.clicked_with(&pid, Button::Secondary);
-        if (pr.pressed || secondary)
-            && let Some(local) = ui.local_pos(&pid)
-            && let Some((hit_w, uv)) =
-                kontra_ui_view::hit_test_alpha(tree, page, scale, pics, local, mode)
+        let hit_res = if pr.pressed || secondary {
+            ui.local_pos(&pid).and_then(|local| {
+                let hit = match index {
+                    Some(idx) => {
+                        kontra_ui_view::hit_test_alpha_indexed(tree, idx, scale, pics, local, mode)
+                    }
+                    None => kontra_ui_view::hit_test_alpha(tree, page, scale, pics, local, mode),
+                };
+                hit.map(|h| (local, h))
+            })
+        } else {
+            None
+        };
+        if let Some((local, (hit_w, uv))) = hit_res
             && let Some(w) = tree.widgets.get(hit_w.0)
         {
             let keys = to_ui_mods(pr.press_mods);
@@ -794,8 +978,36 @@ pub fn read_with_pictures(
         }
     }
     let mut over = Vec::new();
+    // When backed by `PageIndex`, process all hover watchers (visible AND hidden)
+    // so newly hidden hover areas still emit `Set::Value(0.)`.
+    if let Some(idx) = index {
+        for &n in &idx.hover_watchers {
+            let Some(w) = tree.widgets.get(n.0) else {
+                continue;
+            };
+            let key = area(tree.page_rect(n));
+            let edit = if tree.visible(n) {
+                hover(
+                    ui,
+                    &surface(face, n.0),
+                    (n, w, key),
+                    scale,
+                    pointer,
+                    g,
+                    &mut over,
+                )
+            } else {
+                g.hovered
+                    .contains(&key)
+                    .then(|| plain_edit(n, Set::Value(0.)))
+            };
+            edits.extend(edit);
+        }
+    }
     for (i, &n) in order.iter().enumerate() {
-        if let Some(w) = tree.widgets.get(n.0).filter(|w| hovers(w)) {
+        if index.is_none()
+            && let Some(w) = tree.widgets.get(n.0).filter(|w| hovers(w))
+        {
             let key = area(tree.page_rect(n));
             let edit = if tree.visible(n) {
                 hover(
@@ -815,30 +1027,15 @@ pub fn read_with_pictures(
             edits.extend(edit);
             continue;
         }
-        let Some(w) = tree
-            .widgets
-            .get(n.0)
-            .filter(|w| takes_input(w) && tree.visible(n) && !kontra_ui_view::has_alpha_hit(w))
-        else {
+        let Some(w) = tree.widgets.get(n.0).filter(|w| {
+            !hovers(w)
+                && takes_input(w)
+                && (index.is_some() || tree.visible(n))
+                && !kontra_ui_view::has_alpha_hit(w)
+        }) else {
             continue;
         };
-        let is_nui = |u: &model::Widget| u.name.starts_with("native_ui ");
-        let grip = order
-            .get(i + 1..)
-            .into_iter()
-            .flatten()
-            .rfind(|&&m| {
-                tree.visible(m)
-                    && tree.widgets.get(m.0).is_some_and(|t| {
-                        takes_input(t)
-                            && !kontra_ui_view::has_alpha_hit(t)
-                            && t.parent == w.parent
-                            && t.rect == w.rect
-                            && (is_nui(w) || is_nui(t))
-                            && (is_nui(t) || range(&t.kind).is_some())
-                    })
-            })
-            .map_or(n.0, |m| m.0);
+        let grip = surfaces.get(i).unwrap_or(&n).0;
         let id = surface(face, grip);
         if ui.clicked_with(&id, Button::Secondary) {
             if w.context_menu.is_none() && cc_learnable(w) {

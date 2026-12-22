@@ -366,12 +366,32 @@ impl Resources {
         self.read_from(None, path)
     }
 
+    /// Reads at most `max_bytes` from the start of a resource (for image header probes).
+    #[must_use]
+    pub fn read_prefix(&self, path: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        self.read_prefix_from(None, path, max_bytes)
+    }
+
     /// Reads a resource relative to `script_dir` when `path` is not bank-rooted (`$/...`).
     #[must_use]
     pub fn read_from(&self, script_dir: Option<&str>, path: &str) -> Option<Vec<u8>> {
         match self.0.as_ref()? {
             ResourceBacking::Bank(b) => b.resource_from(script_dir, path),
             ResourceBacking::Disk(d) => d.resource_from(script_dir, path),
+        }
+    }
+
+    /// Reads at most `max_bytes` of a resource relative to `script_dir`.
+    #[must_use]
+    pub fn read_prefix_from(
+        &self,
+        script_dir: Option<&str>,
+        path: &str,
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        match self.0.as_ref()? {
+            ResourceBacking::Bank(b) => b.resource_prefix_from(script_dir, path, max_bytes),
+            ResourceBacking::Disk(d) => d.resource_prefix_from(script_dir, path, max_bytes),
         }
     }
 }

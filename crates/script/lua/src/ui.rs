@@ -104,7 +104,7 @@ pub struct Widget {
 }
 
 /// The fields [`Widget`] reads by name; the rest are its `props`.
-const HANDLED: [&str; 44] = [
+const HANDLED: [&str; 43] = [
     "kind",
     "name",
     "x",
@@ -147,7 +147,6 @@ const HANDLED: [&str; 44] = [
     "fontSize",
     "font",
     "align",
-    "displayName",
     "items",
 ];
 
@@ -283,7 +282,6 @@ pub(crate) fn read(lua: &Lua) -> Ui {
                     .unwrap_or_default(),
                 text: t2("__text", "text")
                     .filter(|t| !t.is_empty())
-                    .or_else(|| text(w, "displayName"))
                     .unwrap_or_default(),
                 tooltip: text(w, "tooltip").unwrap_or_default(),
                 unit: unit_symbol(text(w, "unit")),

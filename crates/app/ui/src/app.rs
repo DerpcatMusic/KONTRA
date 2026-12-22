@@ -231,6 +231,15 @@ pub struct Face {
     pub meters: crate::meter::Meters,
 }
 
+impl Face {
+    /// Records that `self.tree` was mutated so the persistent page index and
+    /// outer page memo invalidate with exact granularity (`structural = false`
+    /// keeps the cached [`kontra_ui_view::PageIndex`] intact across value/text drags).
+    pub fn note_tree_change(&mut self, structural: bool) {
+        self.gesture.note_tree_change(structural);
+    }
+}
+
 impl std::fmt::Debug for Face {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Face")

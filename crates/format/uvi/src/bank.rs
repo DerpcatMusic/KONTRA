@@ -334,6 +334,19 @@ impl Bank {
             .ok()
     }
 
+    pub(crate) fn resource_prefix_from(
+        &self,
+        script_dir: Option<&str>,
+        path: &str,
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        let index = self.directory.resolve_resource_index(script_dir, path)?;
+        let (bk, pk) = self.keys_for(index);
+        self.ufs
+            .read_entry_prefix(&self.directory, index, bk, pk, max_bytes)
+            .ok()
+    }
+
     pub(crate) fn cover(&self) -> Option<Vec<u8>> {
         self.ufs.cover(
             &self.directory,
@@ -613,6 +626,15 @@ impl DiskResources {
     }
 
     pub(crate) fn resource_from(&self, script_dir: Option<&str>, path: &str) -> Option<Vec<u8>> {
+        self.resource_prefix_from(script_dir, path, usize::MAX)
+    }
+
+    pub(crate) fn resource_prefix_from(
+        &self,
+        script_dir: Option<&str>,
+        path: &str,
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
         let (rooted, cleaned) = split_ref(path)?;
         let dir = script_dir
             .map(str::trim)
@@ -648,7 +670,11 @@ impl DiskResources {
             let canon = p.canonicalize().ok()?;
             (canon.starts_with(&root) && canon.is_file()).then_some(canon)
         })?;
-        std::fs::read(target).ok()
+        let file = std::fs::File::open(target).ok()?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(file, max_bytes as u64), &mut bytes)
+            .ok()?;
+        Some(bytes)
     }
 }
 

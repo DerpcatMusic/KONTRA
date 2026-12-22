@@ -239,14 +239,13 @@ pub fn tree(page: &Ui, picture: &dyn Fn(&str) -> Option<ui::ImageMeta>) -> ui::I
             }
             None => {}
         }
-        // A widget falls back to its name only when it has neither words nor a
-        // picture; an imaged button that explicitly carries `text`/`displayText`
-        // keeps its caption so text renders over the button skin.
-        if out.images.is_empty()
-            && out.text.is_empty()
-            && matches!(out.kind, ui::Kind::Label | ui::Kind::Button { .. })
-        {
-            out.text.clone_from(&w.name);
+        // A widget falls back to `displayName` / its name only when it has no
+        // picture (or explicitly requests `showLabel = true`); an imaged button
+        // carrying only `displayName` keeps its artwork clean (e.g. Augmented
+        // Orchestra's baked "Main"/"A"/"B"/"Arp"/"FX" tabs), while explicit
+        // `text` still renders over the button skin.
+        if let Some(caption) = resolved_caption(w, &out.kind, !out.images.is_empty()) {
+            out.text = caption;
         }
         if w.font.is_some() || w.font_size.is_some() || w.align.is_some() || w.colours[1].is_some()
         {
@@ -696,6 +695,45 @@ fn widget(
     out.hidden = !w.visible;
     out.enabled = w.enabled;
     out
+}
+
+/// Caption a UVI widget draws: explicit `text` always wins; otherwise an
+/// imageless Label/Button (or an imaged button with explicit `showLabel=true`)
+/// falls back to `displayName` and then widget `name`. Imaged buttons with only
+/// `displayName` keep an empty caption so `displayName` never stamps over baked
+/// button artwork (e.g. Augmented Orchestra's tabs).
+fn resolved_caption(w: &Widget, kind: &ui::Kind, has_images: bool) -> Option<String> {
+    if !matches!(
+        kind,
+        ui::Kind::Label
+            | ui::Kind::TextEdit
+            | ui::Kind::Button { .. }
+            | ui::Kind::FileSelector { .. }
+    ) && !matches!(w.kind.as_str(), "Group" | "Template")
+    {
+        return None;
+    }
+    if !w.text.is_empty() {
+        return Some(w.text.clone());
+    }
+    if let Some(sel) = prop(w, "selectedFile").filter(|s| !s.is_empty()) {
+        return Some(sel.to_owned());
+    }
+    if let Some(first) = w.items.first().filter(|s| !s.is_empty())
+        && matches!(kind, ui::Kind::FileSelector { .. })
+    {
+        return Some(first.clone());
+    }
+    let show_label = prop(w, "showLabel") == Some("true");
+    if (!has_images || show_label) && matches!(kind, ui::Kind::Label | ui::Kind::Button { .. }) {
+        if let Some(dn) = prop(w, "displayName").filter(|s| !s.is_empty()) {
+            return Some(dn.to_owned());
+        }
+        if !has_images {
+            return Some(w.name.clone());
+        }
+    }
+    Some(String::new())
 }
 
 /// A field the script set that the host keeps by name.
@@ -1171,12 +1209,10 @@ pub fn apply_widget(tree: &mut ui::Interface, n: usize, src: &Widget) -> bool {
         w.value_text = new_value_text;
         changed = true;
     }
-    if matches!(
-        w.kind,
-        ui::Kind::Label | ui::Kind::TextEdit | ui::Kind::Button { .. }
-    ) && w.text != src.text
+    if let Some(caption) = resolved_caption(src, &w.kind, !w.images.is_empty())
+        && w.text != caption
     {
-        w.text.clone_from(&src.text);
+        w.text = caption;
         changed = true;
     }
 
@@ -1777,6 +1813,10 @@ mod tests {
         let page = kontra_lua::compile(
             r#"local b = OnOffButton{"MainTab", false, displayName="Main", position={180, 16}}
                b.normalImage = "off.png"; b.pressedImage = "on.png"
+               local labeled = OnOffButton{"ShownTab", false, displayName="Shown", showLabel=true, position={10, 16}}
+               labeled.normalImage = "off.png"; labeled.pressedImage = "on.png"
+               local explicit = OnOffButton{"TextTab", false, text="Explicit", position={20, 16}}
+               explicit.normalImage = "off.png"; explicit.pressedImage = "on.png"
                Button{"Plain", displayName="Go", position={4, 5}, size={20, 10}}"#,
             &[],
             &[],
@@ -1784,13 +1824,25 @@ mod tests {
         .unwrap()
         .ui;
         let mut tree = tree(&page, &|_| None);
-        let (pictured, plain) = (&tree.widgets[0], &tree.widgets[1]);
+        let (pictured, labeled, explicit, plain) = (
+            &tree.widgets[0],
+            &tree.widgets[1],
+            &tree.widgets[2],
+            &tree.widgets[3],
+        );
         assert_eq!((pictured.rect.x, pictured.rect.y), (180., 16.));
-        assert_eq!(pictured.text, "Main");
+        assert_eq!(pictured.text, "");
+        assert_eq!(labeled.text, "Shown");
+        assert_eq!(explicit.text, "Explicit");
         assert_eq!(
             (plain.text.as_str(), plain.rect.x, plain.rect.y),
             ("Go", 4., 5.)
         );
+        // `apply_widget` must preserve the same caption resolution rules.
+        assert!(!apply_widget(&mut tree, 0, &page.widgets[0]));
+        assert_eq!(tree.widgets[0].text, "");
+        assert!(!apply_widget(&mut tree, 3, &page.widgets[3]));
+        assert_eq!(tree.widgets[3].text, "Go");
         let look = WidgetLook {
             value: 0.,
             visible: true,

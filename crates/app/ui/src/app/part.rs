@@ -118,8 +118,9 @@ pub(super) fn view(
                 .pages
                 .first()
                 .map_or((0., 0.), |p| (p.size.width, p.shown_height()));
-            let swaps = tray_menus(&face.tree);
-            let has_indicators = tray_has_indicators(&face.tree, &swaps);
+            let page_index = face.gesture.sync_index(n, &face.tree, PageRef(0));
+            let swaps = &page_index.tray_menus;
+            let has_indicators = page_index.tray_has_indicators;
             let tray_h = tray_height(swaps.len(), room.0, has_indicators);
             let scale = if single {
                 fit_single((room.0, (room.1 - tray_h).max(0.)), size)
@@ -132,19 +133,15 @@ pub(super) fn view(
             };
             let look = p.look.unwrap_or(v.face_look);
             face.gesture.latest = v.pointer;
-            let (mut edits, mut popup) = input::read_with_pictures(
+            let (mut edits, mut popup) = input::read_with_index(
                 ui,
                 n,
                 &face.tree,
-                PageRef(0),
+                &page_index,
                 scale,
                 Some(&face.pictures),
                 &mut face.gesture,
-                if single {
-                    kontra_ui_view::GeometryMode::Exact
-                } else {
-                    kontra_ui_view::GeometryMode::Snapped
-                },
+                kontra_ui_view::GeometryMode::Exact,
             );
             let mut opened = None;
             if let Some(m) = face.gesture.menu.filter(|m| swaps.contains(m)) {
@@ -162,16 +159,14 @@ pub(super) fn view(
                     &mut face.gesture,
                 ));
             }
-            input::apply(&mut face.tree, &edits);
+            if !edits.is_empty() {
+                input::apply(&mut face.tree, &edits);
+                face.gesture.note_tree_change(false);
+            }
             let now_s = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0.0, |d| d.as_secs_f64());
-            let has_meter = face
-                .tree
-                .widgets
-                .iter()
-                .any(|w| !w.hidden && matches!(w.kind, Kind::LevelMeter { .. }));
-            let shown = if has_meter {
+            let shown = if page_index.has_meter {
                 let (shown, moving) = face.meters.update(&p.level, now_s);
                 if moving {
                     ui.request_frame();
@@ -181,11 +176,13 @@ pub(super) fn view(
                 &[]
             };
             let flashed = face.gesture.active_flash(now_s);
-            let (page, _) = view::page_as_flashed_exact(
+            let content_rev = face.gesture.content_rev();
+            let (page, _) = view::page_as_flashed_exact_indexed(
                 ui,
                 n,
                 &face.tree,
-                PageRef(0),
+                &page_index,
+                content_rev,
                 &mut face.pictures,
                 (scale, shown),
                 look,
@@ -212,7 +209,7 @@ pub(super) fn view(
                 ui,
                 &face.tree,
                 &mut face.pictures,
-                &swaps,
+                swaps,
                 (n, room.0),
                 v,
                 out,
@@ -373,19 +370,6 @@ fn hash_memo_id(tag: &str, part: usize) -> u64 {
 
 const TRAY_CELL: f64 = TEXT as f64 * 15.;
 
-fn tray_menus(tree: &kontra_ui_model::Interface) -> Vec<usize> {
-    tree.widgets
-        .iter()
-        .enumerate()
-        .filter(|(_, w)| {
-            w.hidden
-                && matches!(w.kind, kontra_ui_model::Kind::Menu { .. })
-                && matches!(w.binding, kontra_ui_model::Binding::Rebuild { .. })
-        })
-        .map(|(i, _)| i)
-        .collect()
-}
-
 fn tray_columns(count: usize, width: f64) -> usize {
     if width <= 0. {
         return count.max(1);
@@ -393,26 +377,6 @@ fn tray_columns(count: usize, width: f64) -> usize {
     let space = f64::from(SPACE);
     let fits = ((width + space) / (TRAY_CELL + space)).floor().max(1.);
     (fits as usize).clamp(1, count.max(1))
-}
-
-fn tray_has_indicators(tree: &kontra_ui_model::Interface, swaps: &[usize]) -> bool {
-    swaps.iter().any(|&m| {
-        let Some(suffix) = tree
-            .widgets
-            .get(m)
-            .and_then(|w| w.name.strip_prefix("swap_"))
-        else {
-            return false;
-        };
-        let (mic, bleed, prev) = (
-            format!("mic_ind_{suffix}"),
-            format!("bleed_ind_{suffix}"),
-            format!("preview_{suffix}_"),
-        );
-        tree.widgets
-            .iter()
-            .any(|w| w.name == mic || w.name == bleed || w.name.starts_with(&prev))
-    })
 }
 
 fn tray_height(count: usize, width: f64, has_indicators: bool) -> f64 {
@@ -515,8 +479,16 @@ fn swap_tray(
         if let Some(thumb_el) = thumb {
             head_items.push(thumb_el);
         }
-        head_items.push(dim(w.text.clone()).lines(1).shrink(0).tip(w.text.clone()));
-        head_items.push(pick.el.grow(1).min_w(0));
+        head_items.push(
+            dim(w.text.clone())
+                .lines(1)
+                .min_w(0)
+                .max_w(TRAY_CELL * 0.4)
+                .tip(w.text.clone()),
+        );
+        // The selector normally fills a whole row. Here it shares that row
+        // with a thumbnail and title, so only claim the remaining width.
+        head_items.push(pick.el.grow(1).shrink(1).basis(0.).min_w(0));
         let head = htight(head_items).min_w(0).w(Len::Pct(100.));
 
         let mut badges = Vec::new();
@@ -633,7 +605,7 @@ fn fit_single(room: (f64, f64), size: (f64, f64)) -> f64 {
         return 1.;
     }
     let raw = (room.0 / size.0).min(room.1 / size.1).clamp(0.1, 3.0);
-    if (raw - 1.0).abs() < 0.02 { 1. } else { raw }
+    if (1.0..1.02).contains(&raw) { 1. } else { raw }
 }
 
 pub(crate) fn fit(chosen: f64, room: (f64, f64), size: (f64, f64)) -> f64 {
@@ -827,6 +799,7 @@ mod tests {
     #[test]
     fn a_single_kit_view_scales_continuously_with_the_window() {
         assert_eq!(fit_single((1016., 646.), (1000., 636.)), 1.);
+        assert_eq!(fit_single((990., 636.), (1000., 636.)), 0.99);
         assert!((fit_single((1300., 800.), (1000., 636.)) - 1.258).abs() < 1e-3);
         assert!((fit_single((600., 400.), (1000., 636.)) - 0.6).abs() < 1e-9);
         assert_eq!(fit_single((0., 0.), (1000., 636.)), 1.);

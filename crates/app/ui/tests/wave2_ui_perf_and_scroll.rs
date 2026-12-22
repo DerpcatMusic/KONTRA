@@ -379,6 +379,16 @@ fn sd3_swap_tray_surfaces_mic_bleed_and_preview_audition_controls() {
     };
     tree.widgets.push(prev);
 
+    for i in 1..5 {
+        let mut other = tree.widgets[0].clone();
+        other.name = format!("swap_cymbal_{i}");
+        other.text = format!("Cymbal {i}");
+        if let Kind::Menu { items } = &mut other.kind {
+            items[0].text = "Extra long cymbal description ".repeat(3);
+        }
+        tree.widgets.push(other);
+    }
+
     let mut app = App::default();
     app.view.browser_hidden = true;
     app.parts.push(Part {
@@ -396,6 +406,20 @@ fn sd3_swap_tray_surfaces_mic_bleed_and_preview_audition_controls() {
     settle(&mut ui, &mut app);
 
     assert!(ui.rect("part-0-swaps").is_some(), "swap tray rendered");
+    let tray = ui.rect("part-0-swaps").unwrap();
+    let mut right = tray.x;
+    for index in [0, 4, 5, 6, 7] {
+        let trigger = ui.rect(format!("kontra-w-0-{index}")).unwrap();
+        assert!(
+            trigger.w > 0. && trigger.x >= right - 0.5,
+            "{trigger:?} overlaps {right}"
+        );
+        right = trigger.x + trigger.w;
+        assert!(
+            right <= tray.x + tray.w + 0.5,
+            "{trigger:?} escapes {tray:?}"
+        );
+    }
     assert!(
         ui.rect("part-0-swap-mic-snare").is_some(),
         "mic indicator chip must be surfaced in swap_tray"
@@ -533,5 +557,90 @@ fn edit_tab_pro_removes_take_caps_and_scrolls_all_items() {
     assert!(
         ui.rect("ed-0-zone-row-23").is_some(),
         "zone 23 must not be truncated by .take(16)"
+    );
+}
+
+#[test]
+fn snapshot_swap_with_fresh_gesture_never_serves_stale_page_memo() {
+    let make_tree = |val: f64| {
+        let mut tree = Interface {
+            stock_skin: kontra_ui_model::StockSkin::Kontakt,
+            ..Default::default()
+        };
+        tree.pages.push(Page {
+            size: ModelSize {
+                width: 240.,
+                height: 120.,
+            },
+            ..Default::default()
+        });
+        let mut k = Widget::new(
+            "macro_1",
+            PageRef(0),
+            Rect::new(20, 20, 60, 60),
+            Kind::Knob {
+                range: kontra_ui_model::Range {
+                    min: 0.,
+                    max: 100.,
+                    default: val,
+                    ..Default::default()
+                },
+                display: Default::default(),
+            },
+        );
+        k.value = Some(Value::Real(val));
+        tree.widgets.push(k);
+        tree
+    };
+
+    let mut ui = Ui::new(morf::Look::StudioDark);
+    let mut app = App::default();
+    app.view.browser_hidden = true;
+    app.parts.push(Part {
+        name: "Snap".into(),
+        open: true,
+        face: Some(Face {
+            tree: make_tree(10.),
+            pictures: Pictures::new(Box::new(|_| None)),
+            gesture: kontra_ui::input::Gesture::default(),
+            meters: Default::default(),
+        }),
+        ..Part::default()
+    });
+    let before = kontra_ui::view::widgets_built();
+    settle(&mut ui, &mut app);
+    assert!(
+        kontra_ui::view::widgets_built() - before >= 1,
+        "initial render must build the face widget"
+    );
+
+    // Idle frame after layout settles hits the outer page memo (0 widget rebuilds).
+    let before_idle = kontra_ui::view::widgets_built();
+    frame(&mut ui, &mut app, Input::default());
+    assert_eq!(kontra_ui::view::widgets_built() - before_idle, 0);
+
+    // Swap in a new snapshot with identical widget count/page size and untouched
+    // `Pictures`, resetting `Gesture::default()` (as `Snapshot::fill` does).
+    let prev_rev = app.parts[0].face.as_ref().unwrap().gesture.content_rev();
+    if let Some(f) = app.parts[0].face.as_mut() {
+        f.tree = make_tree(90.);
+        f.gesture = kontra_ui::input::Gesture::default();
+    }
+    let next_rev = app.parts[0].face.as_ref().unwrap().gesture.content_rev();
+    assert_ne!(
+        prev_rev, next_rev,
+        "fresh Gesture must carry a distinct content_rev epoch"
+    );
+    let before_swap = kontra_ui::view::widgets_built();
+    frame(&mut ui, &mut app, Input::default());
+    let after_swap = kontra_ui::view::widgets_built();
+    let f = app.parts[0].face.as_ref().unwrap();
+    let after_rev = f.gesture.content_rev();
+    assert_eq!(
+        after_swap - before_swap,
+        1,
+        "snapshot swap must invalidate the outer page memo and rebuild the new face (prev_rev={prev_rev:#x}, next_rev={next_rev:#x}, after_rev={after_rev:#x}, pos={}, val={:?}, total_built={after_swap})",
+        f.tree.widgets[0].position(),
+        f.tree.widgets[0].value,
     );
 }

@@ -154,8 +154,17 @@ impl Archive {
     /// Read the raw (undecrypted) bytes and validated [`Entry`] metadata for `name`.
     pub fn read_raw_entry<R: Read + Seek>(
         &self,
+        reader: R,
+        name: &str,
+    ) -> Result<(Entry, Vec<u8>), Error> {
+        self.read_raw_entry_prefix(reader, name, usize::MAX)
+    }
+    /// Read up to `max_bytes` raw (undecrypted) bytes and validated [`Entry`] metadata for `name`.
+    pub fn read_raw_entry_prefix<R: Read + Seek>(
+        &self,
         mut reader: R,
         name: &str,
+        max_bytes: usize,
     ) -> Result<(Entry, Vec<u8>), Error> {
         let e = self
             .member(&mut reader, name)?
@@ -164,18 +173,30 @@ impl Archive {
             return Err(invalid(e.issue.unwrap_or("Invalid archive member")));
         }
         let size = usize::try_from(e.size)
-            .map_err(|_| invalid("Archive member exceeds addressable memory"))?;
+            .map_err(|_| invalid("Archive member exceeds addressable memory"))?
+            .min(max_bytes);
         reader.seek(SeekFrom::Start(e.offset))?;
         let bytes = reader.read_bytes(size)?;
         Ok((e, bytes))
     }
     pub fn read_entry_with_key<R: Read + Seek>(
         &self,
-        mut reader: R,
+        reader: R,
         name: &str,
         key: Option<&dyn crate::nis::LibraryKey>,
     ) -> Result<Vec<u8>, Error> {
-        let (e, mut bytes) = self.read_raw_entry(&mut reader, name)?;
+        self.read_entry_prefix_with_key(reader, name, usize::MAX, key)
+    }
+    /// Read and decrypt at most `max_bytes` from `name` (prefix-safe because the NKR cipher
+    /// is an offset-0 XOR stream).
+    pub fn read_entry_prefix_with_key<R: Read + Seek>(
+        &self,
+        mut reader: R,
+        name: &str,
+        max_bytes: usize,
+        key: Option<&dyn crate::nis::LibraryKey>,
+    ) -> Result<Vec<u8>, Error> {
+        let (e, mut bytes) = self.read_raw_entry_prefix(&mut reader, name, max_bytes)?;
         if e.encoded && e.key_index != 0xff {
             let key = key.ok_or_else(|| {
                 if e.key_index == 0x100 {

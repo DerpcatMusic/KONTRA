@@ -1286,6 +1286,18 @@ impl Ufs {
         metadata_key: u64,
         content_key: Option<u64>,
     ) -> Result<Vec<u8>> {
+        self.read_member_prefix(member, metadata_key, content_key, usize::MAX)
+    }
+
+    /// Reads and decrypts at most `max_bytes` from the start of `member`.
+    /// Safe because UFS encryption restarts every 512-byte physical block from `member.offset`.
+    pub fn read_member_prefix(
+        &self,
+        member: &Member,
+        metadata_key: u64,
+        content_key: Option<u64>,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
         ensure!(
             member.size <= MAX_MEMBER_SIZE,
             "UFS member exceeds 512 MiB resource limit"
@@ -1298,7 +1310,9 @@ impl Ufs {
             "UFS member range exceeds physical container"
         );
         let key = self.member_key(member, metadata_key, content_key)?;
-        let size = usize::try_from(member.size).context("UFS member does not fit address space")?;
+        let size = usize::try_from(member.size)
+            .context("UFS member does not fit address space")?
+            .min(max_bytes);
         let mut bytes = vec![0; size];
         self.read_exact_at(member.offset, &mut bytes)?;
         if let Some(key) = key {
@@ -1782,6 +1796,17 @@ impl OverlayUfs {
         base_content_key: Option<u64>,
         patch_content_key: Option<u64>,
     ) -> Result<Vec<u8>> {
+        self.read_entry_prefix(dir, index, base_content_key, patch_content_key, usize::MAX)
+    }
+
+    pub fn read_entry_prefix(
+        &self,
+        dir: &OverlayDirectory,
+        index: usize,
+        base_content_key: Option<u64>,
+        patch_content_key: Option<u64>,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
         let member = dir
             .files
             .get(index)
@@ -1790,11 +1815,15 @@ impl OverlayUfs {
             && let (Some(p_ufs), Some(p_dir)) = (&self.patch, &dir.patch_directory)
         {
             let resolved = p_ufs.resolve_member(member)?;
-            p_ufs.read_member(&resolved, p_dir.metadata_key, patch_content_key)
+            p_ufs.read_member_prefix(&resolved, p_dir.metadata_key, patch_content_key, max_bytes)
         } else {
             let resolved = self.base.resolve_member(member)?;
-            self.base
-                .read_member(&resolved, dir.base_directory.metadata_key, base_content_key)
+            self.base.read_member_prefix(
+                &resolved,
+                dir.base_directory.metadata_key,
+                base_content_key,
+                max_bytes,
+            )
         }
     }
 

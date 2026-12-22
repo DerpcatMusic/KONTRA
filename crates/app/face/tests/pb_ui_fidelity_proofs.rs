@@ -135,17 +135,21 @@ fn uvi_grid_placement_0_0_and_1_1_resolve_on_screen_non_negative() {
 }
 
 #[test]
-fn uvi_imaged_button_retains_caption_and_apply_clears_display_text() {
+fn uvi_imaged_button_hides_display_name_unless_explicit_and_apply_clears_display_text() {
     let script = r#"
         local b = OnOffButton{"Tab", false, displayName="Main", position={10, 10}, size={80, 24}}
         b.normalImage = "off.png"
         b.pressedImage = "on.png"
+        local c = OnOffButton{"TabText", false, text="Play", position={100, 10}, size={80, 24}}
+        c.normalImage = "off.png"
+        c.pressedImage = "on.png"
         local k = Knob{"Cutoff", 0.5, 0, 1, displayText="500 Hz"}
     "#;
     let compiled = kontra_lua::compile(script, &[], &[]).expect("compile");
     let mut tree = lua::tree(&compiled.ui, &|_| None);
-    assert_eq!(tree.widgets[0].text, "Main");
-    assert_eq!(tree.widgets[1].value_text.as_deref(), Some("500 Hz"));
+    assert_eq!(tree.widgets[0].text, "");
+    assert_eq!(tree.widgets[1].text, "Play");
+    assert_eq!(tree.widgets[2].value_text.as_deref(), Some("500 Hz"));
 
     let look = WidgetLook {
         value: 1.0,
@@ -158,8 +162,8 @@ fn uvi_imaged_button_retains_caption_and_apply_clears_display_text() {
     assert_eq!(tree.widgets[0].text, "FX");
 
     // Clearing displayText (None) must clear stale value_text.
-    assert!(lua::apply(&mut tree, 1, look, None));
-    assert_eq!(tree.widgets[1].value_text, None);
+    assert!(lua::apply(&mut tree, 2, look, None));
+    assert_eq!(tree.widgets[2].value_text, None);
 }
 
 #[test]

@@ -6,7 +6,6 @@ use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
-use std::time::{Duration, Instant};
 
 use kontra_ui_model::{AssetRef, ImageMeta, Orientation};
 
@@ -18,9 +17,22 @@ mod metrics;
 mod outline;
 mod squash;
 pub mod stock;
+mod vector;
 pub use media::{Font, Image};
 pub use metrics::em_per_height;
 pub use squash::{MIN_SQUASH, has_width_axis, line_width};
+pub use vector::VectorSvg;
+
+/// Async parse state of a native GPU vector `.svg` asset.
+#[derive(Clone, Debug)]
+pub enum VectorSvgState {
+    /// Worker parse is currently in flight.
+    Pending,
+    /// Pure GPU-renderable vector drawing is ready.
+    Ready(Arc<VectorSvg>),
+    /// SVG uses features requiring `resvg` rasterization (or failed to parse).
+    Fallback,
+}
 
 /// Reads a library-relative path; `None` when there is no such file.
 pub type Read = dyn Fn(&str) -> Option<Vec<u8>> + Send;
@@ -32,6 +44,9 @@ struct Job {
     meta: ImageMeta,
     scale: f32,
     target_size: Option<(u32, u32)>,
+    /// Exact `begin_page` device-scale bits for sized SVG jobs so smooth resize
+    /// changes can supersede stale queued rasterizations without touching tray work.
+    page_device_bits: Option<u64>,
     font: bool,
     whole: Option<Whole>,
 }
@@ -39,6 +54,7 @@ struct Job {
 #[derive(Clone, Copy)]
 enum Whole {
     Outline,
+    VectorSvg,
 }
 
 enum Done {
@@ -51,9 +67,7 @@ enum Done {
         Option<Arc<Image>>,
     ),
     Outline(AssetRef, Option<Font>),
-    /// A resize-superseded job that decoded nothing; remove its pending slot so
-    /// returning to that scale can enqueue a fresh decode.
-    Cancelled(AssetRef, u32, f32, Option<(u32, u32)>),
+    VectorSvg(AssetRef, Option<Arc<VectorSvg>>),
 }
 
 /// A picture font's 256 glyphs, in Windows-1252 order.
@@ -86,7 +100,7 @@ mod shared {
     use std::hash::{Hash, Hasher};
     use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-    use super::{DECODES, Font, Image, Ordering, Whole};
+    use super::{DECODES, Font, Image, Ordering, VectorSvg, Whole};
 
     const BUDGET: usize = 256 << 20;
     const SHEET_BUDGET: usize = 64 << 20;
@@ -94,6 +108,7 @@ mod shared {
     #[derive(Clone)]
     pub(super) enum Parsed {
         Outline(Option<Font>),
+        VectorSvg(Option<Arc<VectorSvg>>),
     }
 
     pub(super) struct RawSheet {
@@ -342,13 +357,6 @@ pub struct Pictures {
     /// Per-widget last decoded frame keyed by `(widget_key, asset, scale_bits)`, preventing
     /// cross-widget flashing when multiple controls share one strip `AssetRef`.
     widget_last: HashMap<(u64, AssetRef, u32), Arc<Image>>,
-    /// Scale bits of the latest frame request; workers skip queued jobs for
-    /// superseded resize scales instead of decoding every quarter step.
-    scale_now: Arc<std::sync::atomic::AtomicU32>,
-    /// When the last distinct scale was requested, used to debounce decodes
-    /// until an interactive resize settles.
-    scale_changed_at: Arc<Mutex<Instant>>,
-    last_scale: f32,
     /// Brightened copies keyed by `(source_image_id, boost)` (bounded LRU).
     boosted: ImageLru<(u64, u8)>,
     /// Cropped sub-rectangles keyed by `(source_image_id, x, y, w, h)` (bounded LRU).
@@ -357,8 +365,15 @@ pub struct Pictures {
     rotated: ImageLru<(u64, u16)>,
     fonts: HashMap<AssetRef, Option<Glyphs>>,
     outlines: HashMap<AssetRef, Option<Font>>,
+    /// Async native vector SVG parses: `None` = pending, `Some(Some(v))` = ready,
+    /// `Some(None)` = unsupported/fallback to `resvg`.
+    vectors: HashMap<AssetRef, Option<Option<Arc<VectorSvg>>>>,
     pending: usize,
     scale: f32,
+    /// Exact `begin_page` device-scale bits for superseding stale sized SVG jobs.
+    device_bits: u64,
+    /// Monotonic counter incremented whenever any decoded picture/font/vector arrives.
+    arrivals: u64,
 }
 
 static LIVE_POOLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -419,8 +434,6 @@ impl Pictures {
         let path_sheets = Arc::new(Mutex::new(PathSheetCache::default()));
         let reader = Arc::new(Mutex::new(read));
         let (outbox, done) = mpsc::channel::<(String, Done)>();
-        let scale_now = Arc::new(std::sync::atomic::AtomicU32::new(1f32.to_bits()));
-        let scale_changed_at = Arc::new(Mutex::new(Instant::now()));
         let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
         for worker_idx in 0..workers {
             let queue = Arc::clone(&queue);
@@ -428,8 +441,6 @@ impl Pictures {
             let reader = Arc::clone(&reader);
             let outbox = outbox.clone();
             let on_arrive = on_arrive.clone();
-            let scale_now = Arc::clone(&scale_now);
-            let scale_changed_at = Arc::clone(&scale_changed_at);
             let _ = std::thread::Builder::new()
                 .name(format!("kontra-pic-{worker_idx}"))
                 .spawn(move || {
@@ -449,41 +460,13 @@ impl Pictures {
                             job
                         };
                         let path = job.path.clone();
-                        let mut skip = job.whole.is_none()
-                            && !job.font
-                            && job.scale.to_bits() != scale_now.load(Ordering::Relaxed);
-                        if !skip && job.whole.is_none() && !job.font {
-                            // Wait briefly for a live drag to stop changing
-                            // scale; superseded jobs are skipped cheaply.
-                            let deadline = *scale_changed_at
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                + Duration::from_millis(30);
-                            loop {
-                                if job.scale.to_bits() != scale_now.load(Ordering::Relaxed) {
-                                    skip = true;
-                                    break;
-                                }
-                                let now = Instant::now();
-                                if now >= deadline {
-                                    break;
-                                }
-                                std::thread::sleep((deadline - now).min(Duration::from_millis(5)));
-                            }
-                        }
-                        let result = if skip {
-                            Done::Cancelled(job.asset, job.frame, job.scale, job.target_size)
-                        } else {
-                            run_job(job, &reader, &path_sheets, look)
-                        };
+                        let result = run_job(job, &reader, &path_sheets, look);
                         if outbox.send((path, result)).is_err() {
                             break;
                         }
-                        if !skip {
-                            ARRIVED.store(true, Ordering::Release);
-                            if let Some(wake) = &on_arrive {
-                                wake();
-                            }
+                        ARRIVED.store(true, Ordering::Release);
+                        if let Some(wake) = &on_arrive {
+                            wake();
                         }
                     }
                 });
@@ -497,16 +480,16 @@ impl Pictures {
             sized: HashMap::new(),
             last: HashMap::new(),
             widget_last: HashMap::new(),
-            scale_now,
-            scale_changed_at,
-            last_scale: 1.,
             boosted: ImageLru::new(BOOSTED_CAP),
             cropped: ImageLru::new(CROPPED_CAP),
             rotated: ImageLru::new(ROTATED_CAP),
             fonts: HashMap::new(),
             outlines: HashMap::new(),
+            vectors: HashMap::new(),
             pending: 0,
             scale: 1.,
+            device_bits: 1.0_f64.to_bits(),
+            arrivals: 0,
         }
     }
 
@@ -526,10 +509,49 @@ impl Pictures {
                     self.widget_last.retain(|(_, a, _), _| *a != asset);
                     self.fonts.remove(&asset);
                     self.outlines.remove(&asset);
+                    self.vectors.remove(&asset);
                 }
                 self.paths.insert(asset, path.to_owned());
             }
         }
+    }
+
+    /// Supersede queued artwork only when the page itself changes density.
+    /// Auxiliary requests (e.g. tray thumbnails) cannot change the page scale.
+    pub fn begin_page(&mut self, device: f64) {
+        let scale = quarter(device);
+        let next_bits = device.to_bits();
+        if self.scale == scale && self.device_bits == next_bits {
+            return;
+        }
+        let old_scale = std::mem::replace(&mut self.scale, scale);
+        let old_bits = std::mem::replace(&mut self.device_bits, next_bits);
+        let mut queue = self.queue.0.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.pending.retain(|job| {
+            if job.font || job.whole.is_some() {
+                return true;
+            }
+            let drop_unsized =
+                job.target_size.is_none() && old_scale != scale && job.scale == old_scale;
+            let drop_sized = job.target_size.is_some() && job.page_device_bits == Some(old_bits);
+            if !drop_unsized && !drop_sized {
+                return true;
+            }
+            let key = (job.asset, job.frame, job.scale.to_bits());
+            if let Some((w, h)) = job.target_size {
+                self.sized.remove(&(key.0, key.1, key.2, w, h));
+            } else {
+                self.ready.remove(&key);
+            }
+            self.pending = self.pending.saturating_sub(1);
+            false
+        });
+    }
+
+    /// Monotonic counter incremented each time `poll()` receives new decoded art.
+    #[must_use]
+    pub fn arrivals(&self) -> u64 {
+        self.arrivals
     }
 
     fn enqueue(&mut self, job: Job) {
@@ -612,15 +634,6 @@ impl Pictures {
         self.bind(asset, path);
         let scale = quarter(scale);
         let sb = scale.to_bits();
-        self.scale = scale;
-        if self.last_scale != scale {
-            self.last_scale = scale;
-            *self
-                .scale_changed_at
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Instant::now();
-        }
-        self.scale_now.store(sb, Ordering::Relaxed);
         let n = u32::try_from(n)
             .unwrap_or(u32::MAX)
             .min(meta.frames.saturating_sub(1));
@@ -648,6 +661,7 @@ impl Pictures {
                         meta,
                         scale,
                         target_size: Some((tw, th)),
+                        page_device_bits: Some(self.device_bits),
                         font: false,
                         whole: None,
                     });
@@ -680,6 +694,7 @@ impl Pictures {
                     meta,
                     scale,
                     target_size: None,
+                    page_device_bits: None,
                     font: false,
                     whole: None,
                 });
@@ -706,24 +721,6 @@ impl Pictures {
         }
     }
 
-    fn nearest_scaled(
-        &self,
-        asset: AssetRef,
-        frame: u32,
-        wanted: f32,
-    ) -> Option<(Arc<Image>, f32)> {
-        self.ready
-            .keys()
-            .filter(|(a, f, _)| *a == asset && *f == frame)
-            .filter_map(|key| {
-                let img = self.ready.get(key).and_then(Option::as_ref)?;
-                let density = f32::from_bits(key.2);
-                Some(((density - wanted).abs(), Arc::clone(img), density))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, img, density)| (img, density))
-    }
-
     fn pending_fallback(
         &self,
         widget_key: Option<u64>,
@@ -732,38 +729,27 @@ impl Pictures {
         sb: u32,
     ) -> Option<(Arc<Image>, f32)> {
         let wanted = f32::from_bits(sb);
-        // Prefer the same frame at any previously decoded scale, then the
-        // last image seen for this asset, then a widget's last image. This
-        // keeps a resize visually continuous while the new scale decodes.
-        if let Some(hit) = self.nearest_scaled(asset, frame, wanted) {
-            return Some(hit);
-        }
-        if widget_key.is_none()
-            && let Some((_, (img, density))) = self
-                .last
-                .iter()
-                .filter(|((a, _), _)| *a == asset)
-                .map(|(key, img)| (key, (img, f32::from_bits(key.1))))
-                .min_by(|((_, sa), _), ((_, sb), _)| {
-                    (f32::from_bits(*sa) - wanted)
-                        .abs()
-                        .total_cmp(&(f32::from_bits(*sb) - wanted).abs())
+        // Only eight quarter steps exist. Probe those keys, even for a cold
+        // miss on a page with thousands of cached strip frames.
+        let nearest = |same_frame: bool| {
+            (1..=MAX_QUARTERS)
+                .filter_map(|step| {
+                    let density = step as f32 * 0.25;
+                    let bits = density.to_bits();
+                    let img = if same_frame {
+                        self.ready.get(&(asset, frame, bits))?.as_ref()?
+                    } else if let Some(wk) = widget_key {
+                        self.widget_last.get(&(wk, asset, bits))?
+                    } else {
+                        self.last.get(&(asset, bits))?
+                    };
+                    Some((img, density))
                 })
-        {
-            return Some((Arc::clone(img), density));
-        }
-        widget_key.and_then(|wk| {
-            self.widget_last
-                .iter()
-                .filter(|((w, a, _), _)| *w == wk && *a == asset)
-                .map(|(key, img)| ((key.2), img))
-                .min_by(|(sa, _), (sb, _)| {
-                    (f32::from_bits(*sa) - wanted)
-                        .abs()
-                        .total_cmp(&(f32::from_bits(*sb) - wanted).abs())
-                })
-                .map(|(sb, img)| (Arc::clone(img), f32::from_bits(sb)))
-        })
+                .min_by(|(_, a), (_, b)| (a - wanted).abs().total_cmp(&(b - wanted).abs()))
+        };
+        nearest(true)
+            .or_else(|| nearest(false))
+            .map(|(img, density)| (Arc::clone(img), density))
     }
 
     /// Takes what the worker finished; `true` when something arrived to redraw.
@@ -772,7 +758,7 @@ impl Pictures {
         while let Ok((path, done)) = self.done.try_recv() {
             self.pending = self.pending.saturating_sub(1);
             let asset = match &done {
-                Done::Image(a, ..) | Done::Outline(a, _) | Done::Cancelled(a, ..) => *a,
+                Done::Image(a, ..) | Done::Outline(a, _) | Done::VectorSvg(a, _) => *a,
             };
             // A decode of the file the asset named before a swap.
             if self.paths.get(&asset).is_some_and(|p| *p != path) {
@@ -783,6 +769,12 @@ impl Pictures {
                     arrived |= font.is_some();
                     self.outlines.insert(asset, font);
                 }
+                Done::VectorSvg(asset, vector) => {
+                    // Always mark arrived (even on `None`) so widgets immediately
+                    // switch from Pending to the exact-pixel `resvg` fallback.
+                    arrived = true;
+                    self.vectors.insert(asset, Some(vector));
+                }
                 Done::Image(asset, _, _, _, true, image) => {
                     let g = image.as_deref().and_then(glyphs);
                     arrived |= g.is_some();
@@ -791,9 +783,7 @@ impl Pictures {
                 Done::Image(asset, n, scale, target_size, false, image) => {
                     let sb = scale.to_bits();
                     if let Some(image) = &image {
-                        if target_size.is_none() || !self.last.contains_key(&(asset, sb)) {
-                            self.last.insert((asset, sb), image.clone());
-                        }
+                        self.last.insert((asset, sb), image.clone());
                         arrived = true;
                     }
                     if let Some((tw, th)) = target_size {
@@ -802,15 +792,10 @@ impl Pictures {
                         self.ready.insert((asset, n, sb), image);
                     }
                 }
-                Done::Cancelled(asset, n, scale, target_size) => {
-                    let sb = scale.to_bits();
-                    if let Some((tw, th)) = target_size {
-                        self.sized.remove(&(asset, n, sb, tw, th));
-                    } else {
-                        self.ready.remove(&(asset, n, sb));
-                    }
-                }
             }
+        }
+        if arrived {
+            self.arrivals = self.arrivals.wrapping_add(1);
         }
         arrived
     }
@@ -835,6 +820,7 @@ impl Pictures {
             meta: ImageMeta::default(),
             scale: 1.,
             target_size: None,
+            page_device_bits: None,
             font,
             whole,
         };
@@ -876,6 +862,32 @@ impl Pictures {
         )
     }
 
+    /// Requests native GPU vector draws for an `.svg` asset, parsed off the UI
+    /// thread on the worker and cached process-wide by content hash.
+    pub fn vector_svg(&mut self, asset: AssetRef, path: &str) -> VectorSvgState {
+        self.bind(asset, path);
+        match self.vectors.get(&asset) {
+            Some(Some(Some(vec_svg))) => VectorSvgState::Ready(Arc::clone(vec_svg)),
+            Some(Some(None)) => VectorSvgState::Fallback,
+            Some(None) => VectorSvgState::Pending,
+            None => {
+                self.vectors.insert(asset, None);
+                self.enqueue(Job {
+                    asset,
+                    frame: 0,
+                    path: path.to_owned(),
+                    meta: ImageMeta::default(),
+                    scale: 1.,
+                    target_size: None,
+                    page_device_bits: None,
+                    font: false,
+                    whole: Some(Whole::VectorSvg),
+                });
+                VectorSvgState::Pending
+            }
+        }
+    }
+
     /// Samples the alpha channel (`0..=255`) of decoded `asset` frame `n` at
     /// normalized coordinates `(u, v)` in `0.0..=1.0`, or `None` if not decoded yet.
     #[must_use]
@@ -889,6 +901,12 @@ impl Pictures {
                 self.ready
                     .iter()
                     .find(|((a, f, _), img)| *a == asset && *f == frame && img.is_some())
+                    .and_then(|(_, img)| img.as_ref())
+            })
+            .or_else(|| {
+                self.sized
+                    .iter()
+                    .find(|((a, f, _, _, _), img)| *a == asset && *f == frame && img.is_some())
                     .and_then(|(_, img)| img.as_ref())
             })
             .or_else(|| self.last.get(&(asset, sb)))?;
@@ -1024,6 +1042,19 @@ fn run_job(
                         shared::Parsed::Outline(Font::new(b.clone()).ok())
                     }) {
                         shared::Parsed::Outline(f) => f,
+                        shared::Parsed::VectorSvg(_) => None,
+                    }
+                }),
+            ),
+            Whole::VectorSvg => Done::VectorSvg(
+                job.asset,
+                bytes.and_then(|b| {
+                    let hash = shared::hash_bytes(&b);
+                    match shared::parsed(&b, whole, || {
+                        shared::Parsed::VectorSvg(vector::parse_svg(&b, hash).map(Arc::new))
+                    }) {
+                        shared::Parsed::VectorSvg(v) => v,
+                        shared::Parsed::Outline(_) => None,
                     }
                 }),
             ),
@@ -1795,13 +1826,15 @@ pub fn quantized_scale(scale: f64) -> f32 {
     quarter(scale)
 }
 
+const MAX_QUARTERS: u8 = 8;
+
 fn quarter(scale: f64) -> f32 {
     let q = (scale * 4.).ceil() / 4.;
     if q.is_finite() {
         // Cap decoded picture density at 2x device pixels: bigger large-kit
         // artwork fills the GPU image atlas (and slows CPU resampling without
         // a visible gain over the GPU's own upscale).
-        q.clamp(0.25, 2.) as f32
+        q.clamp(0.25, f64::from(MAX_QUARTERS) * 0.25) as f32
     } else {
         1.
     }
@@ -2354,6 +2387,28 @@ mod tests {
         // The other frame is asked for; the one shown stands in meanwhile.
         assert!(pictures.frame(AssetRef(0), "a.png", meta, 1, 1.).is_some());
         assert_eq!(pictures.pending(), 1);
+    }
+
+    #[test]
+    fn mixed_density_page_and_tray_both_arrive_without_retries() {
+        let (tx, rx) = mpsc::channel();
+        let png = png(1, 1, &[255; 4]);
+        let mut pictures = Pictures::with_look_and_wake(
+            Box::new(move |_| Some(png.clone())),
+            |_| None,
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        );
+        for (asset, scale) in [(0, 2.), (1, 1.)] {
+            pictures.frame(AssetRef(asset), "mixed.png", ImageMeta::default(), 0, scale);
+        }
+        for _ in 0..2 {
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        }
+        pictures.poll();
+        assert_eq!(pictures.pending(), 0);
+        assert_eq!(pictures.ready.values().flatten().count(), 2);
     }
 
     #[test]
@@ -3021,5 +3076,68 @@ mod tests {
                 .is_some(),
             "uppercase .PNG font request must also fall back to .tga"
         );
+    }
+
+    #[test]
+    fn vector_svg_returns_ready_or_fallback_and_bumps_arrivals() {
+        let simple = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#00ff00"/></svg>"##.to_vec();
+        let filtered = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><defs><filter id="f"><feGaussianBlur stdDeviation="1"/></filter></defs><rect width="16" height="16" fill="#ff0000" filter="url(#f)"/></svg>"##.to_vec();
+        let mut pics = Pictures::new(Box::new(move |path| match path {
+            "simple.svg" => Some(simple.clone()),
+            "filtered.svg" => Some(filtered.clone()),
+            _ => None,
+        }));
+        let before_arrivals = pics.arrivals();
+        assert!(matches!(
+            pics.vector_svg(AssetRef(0), "simple.svg"),
+            VectorSvgState::Pending
+        ));
+        assert!(matches!(
+            pics.vector_svg(AssetRef(1), "filtered.svg"),
+            VectorSvgState::Pending
+        ));
+        for _ in 0..1000 {
+            pics.poll();
+            if pics.pending() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(pics.arrivals() > before_arrivals);
+        assert!(matches!(
+            pics.vector_svg(AssetRef(0), "simple.svg"),
+            VectorSvgState::Ready(v) if v.draws.len() == 1
+        ));
+        assert!(matches!(
+            pics.vector_svg(AssetRef(1), "filtered.svg"),
+            VectorSvgState::Fallback
+        ));
+    }
+
+    #[test]
+    fn alpha_at_samples_sized_svg_entries() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect x="0" y="0" width="5" height="10" fill="#ffffff"/></svg>"##.to_vec();
+        let mut pics = Pictures::new(Box::new(move |p| (p == "half.svg").then(|| svg.clone())));
+        pics.begin_page(2.5);
+        assert!(
+            pics.frame_at_size(
+                AssetRef(0),
+                "half.svg",
+                ImageMeta::default(),
+                0,
+                2.5,
+                Some((40, 40)),
+            )
+            .is_none()
+        );
+        for _ in 0..1000 {
+            pics.poll();
+            if pics.pending() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(pics.alpha_at(AssetRef(0), 0, 0.2, 0.5), Some(255));
+        assert_eq!(pics.alpha_at(AssetRef(0), 0, 0.8, 0.5), Some(0));
     }
 }

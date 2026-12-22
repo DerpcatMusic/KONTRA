@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use kontra_design::{a11y_button, place_at, srgb, srgba};
 use kontra_ui_model::{self as model, Interface, Kind, PageRef, Presentation, Role};
@@ -13,7 +13,9 @@ use kontra_ui_pictures::Pictures;
 use morf::prelude::*;
 
 pub mod files;
+mod index;
 mod plan;
+pub use index::PageIndex;
 pub use plan::GeometryMode;
 mod shape;
 mod stock;
@@ -34,23 +36,6 @@ const METER_LIGHT: f64 = 3.;
 const METER_STRIPE: u32 = 0x5E_5E5E;
 
 static BUILT: AtomicUsize = AtomicUsize::new(0);
-static DEVICE_SCALE_BITS: AtomicU64 = AtomicU64::new(1.0f64.to_bits());
-
-/// Sets the active host HiDPI device pixel ratio used by [`page`] / [`page_as`].
-pub fn set_device_scale(dpr: f64) {
-    let clamped = if dpr.is_finite() && dpr > 0.0 {
-        dpr.clamp(0.5, 4.0)
-    } else {
-        1.0
-    };
-    DEVICE_SCALE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
-}
-
-/// Returns the active host HiDPI device pixel ratio (defaults to `1.0`).
-#[must_use]
-pub fn device_scale() -> f64 {
-    f64::from_bits(DEVICE_SCALE_BITS.load(Ordering::Relaxed))
-}
 
 /// One channel of a meter as it shows (normal + inverted ballistics).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -95,10 +80,54 @@ pub fn hit_test_alpha(
         return None;
     }
     let above = f64::from(tree.pages.get(page.0)?.background.above);
-    for &idx in tree.draw_order(page).iter().rev() {
-        if !tree.visible(idx) {
-            continue;
-        }
+    let order = tree.draw_order(page);
+    hit_test_alpha_list(
+        tree,
+        order.iter().rev().copied().filter(|&idx| tree.visible(idx)),
+        above,
+        scale,
+        pictures,
+        local,
+        mode,
+    )
+}
+
+/// Like [`hit_test_alpha`], scanning only the pre-indexed visible alpha-hit
+/// widgets in [`PageIndex::alpha_widgets_rev`] without rebuilding `draw_order`.
+#[must_use]
+pub fn hit_test_alpha_indexed(
+    tree: &Interface,
+    index: &PageIndex,
+    scale: f64,
+    pictures: &Pictures,
+    local: Vec2,
+    mode: plan::GeometryMode,
+) -> Option<(model::WidgetRef, (f64, f64))> {
+    if !index.any_alpha || scale <= 0.0 || !scale.is_finite() {
+        return None;
+    }
+    let above = f64::from(tree.pages.get(index.page.0)?.background.above);
+    hit_test_alpha_list(
+        tree,
+        index.alpha_widgets_rev.iter().copied(),
+        above,
+        scale,
+        pictures,
+        local,
+        mode,
+    )
+}
+
+fn hit_test_alpha_list(
+    tree: &Interface,
+    candidates: impl Iterator<Item = model::WidgetRef>,
+    above: f64,
+    scale: f64,
+    pictures: &Pictures,
+    local: Vec2,
+    mode: plan::GeometryMode,
+) -> Option<(model::WidgetRef, (f64, f64))> {
+    for idx in candidates {
         let Some(w) = tree.widgets.get(idx.0) else {
             continue;
         };
@@ -212,6 +241,67 @@ fn justify_for(align: model::Align) -> Justify {
 
 fn clipped(layers: Vec<El>, w: f64, h: f64) -> El {
     stack(layers).w(w).h(h).radius(0.).clip()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pointer_states_indexed(
+    ui: &Ui,
+    face: usize,
+    tree: &Interface,
+    index: &PageIndex,
+    scale: f64,
+    pictures: &Pictures,
+    flashed: Option<model::WidgetRef>,
+    mode: plan::GeometryMode,
+) -> (
+    Vec<model::WidgetRef>,
+    Vec<model::WidgetRef>,
+    Option<model::WidgetRef>,
+) {
+    let hovered_id = ui.hovered_id();
+    let primary_down = ui.last_buttons().primary;
+    // O(1) idle fast path: nothing hovered, primary mouse button up, no alpha
+    // masks on the page -> zero loops across widgets.
+    if hovered_id.is_none() && !primary_down && !index.any_alpha {
+        let pressed = flashed.into_iter().collect();
+        return (pressed, Vec::new(), None);
+    }
+    let (mut pressed, mut hovered) = (Vec::new(), Vec::new());
+    if let Some(hid) = hovered_id
+        && let Some(&wref) = index.surface_to_widget.get(&hid)
+    {
+        hovered.push(wref);
+    }
+    if primary_down
+        && let Some(aid) = ui.active_id()
+        && let Some(&wref) = index.surface_to_widget.get(&aid)
+    {
+        pressed.push(wref);
+    }
+    let mut hovered_alpha = None;
+    if index.any_alpha {
+        let pid = page_surface(face);
+        let active = ui.active(&pid);
+        if (ui.hovered(&pid) || active)
+            && let Some(local) = ui.local_pos(&pid)
+            && let Some((hit, _)) =
+                hit_test_alpha_indexed(tree, index, scale, pictures, local, mode)
+        {
+            hovered_alpha = Some(hit);
+            hovered.push(hit);
+            if active && primary_down {
+                pressed.push(hit);
+            }
+        }
+    }
+    if let Some(f) = flashed {
+        pressed.push(f);
+    }
+    pressed.sort_unstable();
+    pressed.dedup();
+    hovered.sort_unstable();
+    hovered.dedup();
+    (pressed, hovered, hovered_alpha)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -441,7 +531,7 @@ pub fn page_as_flashed(
         page,
         pictures,
         at,
-        device_scale(),
+        ui.viewport().ui_scale(),
         look,
         flashed,
         plan::GeometryMode::Snapped,
@@ -468,11 +558,114 @@ pub fn page_as_flashed_exact(
         page,
         pictures,
         at,
-        device_scale(),
+        ui.viewport().ui_scale(),
         look,
         flashed,
         plan::GeometryMode::Exact,
     )
+}
+
+/// Like [`page_as_flashed_exact`], reusing a persistent [`PageIndex`] and a
+/// two-level MORF 2 memo so idle frames short-circuit the whole page in O(1)
+/// while 1-widget changes rebuild only that widget's slot.
+#[allow(clippy::too_many_arguments)]
+pub fn page_as_flashed_exact_indexed(
+    ui: &mut Ui,
+    face: usize,
+    tree: &Interface,
+    index: &PageIndex,
+    content_rev: u64,
+    pictures: &mut Pictures,
+    (scale, level): (f64, &[[Shown; 2]]),
+    look: Presentation,
+    flashed: Option<model::WidgetRef>,
+) -> (El, usize) {
+    let device_pixel_ratio = ui.viewport().ui_scale();
+    let dpr = if device_pixel_ratio.is_finite() && device_pixel_ratio > 0.0 {
+        device_pixel_ratio.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let device = scale * dpr;
+    pictures.begin_page(device);
+    let (pressed, hovered, hovered_alpha) = pointer_states_indexed(
+        ui,
+        face,
+        tree,
+        index,
+        scale,
+        pictures,
+        flashed,
+        plan::GeometryMode::Exact,
+    );
+    let hovered_value_edit = ui
+        .hovered_id()
+        .and_then(|id| index.value_edit_arrows.get(&id).copied());
+    let meters_hash = if index.has_meter && !level.is_empty() {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for pair in level {
+            for ch in pair {
+                (
+                    ch.level.to_bits(),
+                    ch.peak.to_bits(),
+                    ch.over,
+                    ch.low.to_bits(),
+                    ch.trough.to_bits(),
+                )
+                    .hash(&mut h);
+            }
+        }
+        h.finish()
+    } else {
+        0
+    };
+    let page_memo_id = hash_u64(("kontra-page-memo", face, index.page.0));
+    let page_deps = hash_u64((
+        (face, index.page.0, content_rev, pictures.arrivals()),
+        (
+            scale.to_bits(),
+            dpr.to_bits(),
+            look as u8,
+            index.visible_order.len(),
+        ),
+        (
+            flashed,
+            &pressed,
+            &hovered,
+            hovered_alpha,
+            hovered_value_edit,
+            meters_hash,
+        ),
+    ));
+    let mut built = 0;
+    let el = ui.memo(page_memo_id, page_deps, |ui| {
+        let bare = look == Presentation::Kontra;
+        let Some(plan) = plan::page_with_index(
+            tree,
+            index,
+            bare,
+            scale,
+            (&pressed, &hovered),
+            plan::GeometryMode::Exact,
+        ) else {
+            return block(0., 0.);
+        };
+        let (el, b) = render_planned_page(
+            ui,
+            face,
+            tree,
+            index.page,
+            plan,
+            pictures,
+            (scale, dpr, device, level),
+            index.any_alpha,
+            hovered_alpha,
+            plan::GeometryMode::Exact,
+        );
+        built = b;
+        el
+    });
+    (el, built)
 }
 
 /// Like [`page_as_flashed`], explicitly decoding pictures/waveforms at `scale * device_pixel_ratio`.
@@ -530,15 +723,43 @@ fn page_at_device_scale_impl(
     }) else {
         return (block(0., 0.), 0);
     };
-    let p = plan.source;
-    let mut built = 0;
-    let (w, h) = (plan.size.width, plan.size.height);
     let dpr = if device_pixel_ratio.is_finite() && device_pixel_ratio > 0.0 {
         device_pixel_ratio.clamp(0.5, 4.0)
     } else {
         1.0
     };
     let device = scale * dpr;
+    pictures.begin_page(device);
+    render_planned_page(
+        ui,
+        face,
+        tree,
+        page,
+        plan,
+        pictures,
+        (scale, dpr, device, level),
+        any_alpha,
+        hovered_alpha,
+        mode,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_planned_page(
+    ui: &mut Ui,
+    face: usize,
+    tree: &Interface,
+    page: PageRef,
+    plan: plan::Page<'_>,
+    pictures: &mut Pictures,
+    (scale, dpr, device, level): (f64, f64, f64, &[[Shown; 2]]),
+    any_alpha: bool,
+    hovered_alpha: Option<model::WidgetRef>,
+    mode: plan::GeometryMode,
+) -> (El, usize) {
+    let p = plan.source;
+    let mut built = 0;
+    let (w, h) = (plan.size.width, plan.size.height);
     let bg_fill = p
         .background
         .color
@@ -565,7 +786,44 @@ fn page_at_device_scale_impl(
         let skin = (b.frame, top, b.offset_y);
         let mut tiles: Vec<(Arc<kontra_ui_pictures::Image>, f64, f64, f32)> = Vec::new();
         for (n, y) in wallpaper(skin, tall, meta.frames) {
-            if let Some((img, density)) = pictures.frame_with_density(a, path, meta, n, device) {
+            let bg_target = meta.size.and_then(|intrinsic| {
+                let least = if tree.picture_sizing == model::PictureSizing::IntrinsicWhenUnstretched
+                {
+                    intrinsic
+                } else {
+                    model::Size::default()
+                };
+                let size = model::Size {
+                    width: if meta.stretch[0] && p.size.width > 0.0 {
+                        p.size.width.max(least.width)
+                    } else {
+                        intrinsic.width
+                    },
+                    height: if meta.stretch[1] && p.shown_height() > 0.0 {
+                        p.shown_height().max(least.height)
+                    } else {
+                        intrinsic.height
+                    },
+                };
+                svg_target_size(
+                    path,
+                    meta,
+                    model::Size {
+                        width: size.width * scale,
+                        height: size.height * scale,
+                    },
+                    dpr,
+                    device,
+                )
+            });
+            let fetched = if bg_target.is_some() {
+                pictures
+                    .frame_at_size(a, path, meta, n, device, bg_target)
+                    .map(|img| (img, device as f32))
+            } else {
+                pictures.frame_with_density(a, path, meta, n, device)
+            };
+            if let Some((img, density)) = fetched {
                 let decoded_scale = f64::from(density);
                 let intrinsic = meta.size.unwrap_or(model::Size {
                     width: f64::from(img.width) / decoded_scale,
@@ -705,24 +963,78 @@ fn page_at_device_scale_impl(
             _ => p.frame,
         };
         let memo_id = stable_memo_id(face, wd, &mut memo_seen);
-        let picture = item.picture.as_ref().and_then(|p| {
-            let target = svg_target_size(p.path, p.meta, p.size, dpr, device);
-            let img = pictures.frame_at_size_for(
-                Some(memo_id),
-                p.use_.asset,
-                p.path,
-                p.meta,
-                stepped(p),
-                device,
-                target,
-            )?;
-            let img = if item.boost > 0 {
-                pictures.boosted(&img, item.boost)
-            } else {
-                img
-            };
-            Some((img, p.meta))
-        });
+        let pic_inset = item
+            .picture
+            .as_ref()
+            .map_or([0.0f32, 0.0], |p| p.use_.inset);
+        let pic_fit = item
+            .picture
+            .as_ref()
+            .map_or(model::ImageFit::Fill, |p| tree.image_fit(wd, p.use_.asset));
+        let hl_fit = item
+            .highlight
+            .as_ref()
+            .map_or(model::ImageFit::Fill, |p| tree.image_fit(wd, p.use_.asset));
+        // Pure single-frame `.svg` artwork (not 9-sliced, not alpha-hit, not
+        // color-boosted) renders directly through MORF 2's GPU vector pipeline
+        // so knobs, needles, rings, and logos stay crisp at any zoom/DPI/angle.
+        let mut vector_picture: Option<(
+            Arc<kontra_ui_pictures::VectorSvg>,
+            f64,
+            f64,
+            f64,
+            f64,
+            model::Size,
+        )> = None;
+        let mut vector_pending = false;
+        if let Some(p) = item.picture.as_ref()
+            && is_svg_path(p.path)
+            && p.meta.frames <= 1
+            && p.meta.margins == model::Margins::default()
+            && !has_alpha_hit(wd)
+            && item.boost == 0
+        {
+            match pictures.vector_svg(p.use_.asset, p.path) {
+                kontra_ui_pictures::VectorSvgState::Ready(vsvg) => {
+                    let (sx, sy, ox, oy) = vector_fit_transform(
+                        (f64::from(vsvg.width), f64::from(vsvg.height)),
+                        p.size,
+                        pic_fit,
+                    );
+                    let uniform_safe = !vsvg.needs_uniform_scale
+                        || (sx - sy).abs() <= 1e-3 * sx.abs().max(sy.abs()).max(1.0);
+                    if uniform_safe && sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0 {
+                        vector_picture = Some((vsvg, ox, oy, sx, sy, p.size));
+                    }
+                }
+                kontra_ui_pictures::VectorSvgState::Pending => {
+                    vector_pending = true;
+                }
+                kontra_ui_pictures::VectorSvgState::Fallback => {}
+            }
+        }
+        let picture = if vector_picture.is_some() || vector_pending {
+            None
+        } else {
+            item.picture.as_ref().and_then(|p| {
+                let target = svg_target_size(p.path, p.meta, p.size, dpr, device);
+                let img = pictures.frame_at_size_for(
+                    Some(memo_id),
+                    p.use_.asset,
+                    p.path,
+                    p.meta,
+                    stepped(p),
+                    device,
+                    target,
+                )?;
+                let img = if item.boost > 0 {
+                    pictures.boosted(&img, item.boost)
+                } else {
+                    img
+                };
+                Some((img, p.meta))
+            })
+        };
         // Decode highlight overlays eagerly when they serve as alpha hit masks;
         // otherwise decode only when hovered/pressed.
         let highlight = item.highlight.as_ref().and_then(|p| {
@@ -730,7 +1042,9 @@ fn page_at_device_scale_impl(
             if item.highlight_alpha <= 0.0 && !need_alpha {
                 return None;
             }
-            let img = pictures.frame(p.use_.asset, p.path, p.meta, p.frame, device)?;
+            let target = svg_target_size(p.path, p.meta, p.size, dpr, device);
+            let img =
+                pictures.frame_at_size(p.use_.asset, p.path, p.meta, p.frame, device, target)?;
             (item.highlight_alpha > 0.0).then_some((
                 img,
                 p.meta,
@@ -740,12 +1054,13 @@ fn page_at_device_scale_impl(
             ))
         });
         let lit = lit.filter(|_| !item.picture.as_ref().is_some_and(|p| p.meta.frames > 1));
-        let art = picture
-            .as_ref()
-            .and_then(|_| item.picture.as_ref().map(|p| p.size));
+        let art = (picture.is_some() || vector_picture.is_some())
+            .then(|| item.picture.as_ref().map(|p| p.size))
+            .flatten();
         let handle = item.handle.as_ref().and_then(|p| {
+            let target = svg_target_size(p.path, p.meta, p.size, dpr, device);
             Some((
-                pictures.frame(p.use_.asset, p.path, p.meta, 0, device)?,
+                pictures.frame_at_size(p.use_.asset, p.path, p.meta, 0, device, target)?,
                 p.meta,
                 p.size,
             ))
@@ -759,9 +1074,25 @@ fn page_at_device_scale_impl(
                         .find(|u| u.role == Role::Handle && u.part == i)?;
                     let (path, meta) = image_asset(tree, u.asset)?;
                     let size = meta.size?;
-                    let off = pictures.frame(u.asset, path, meta, 0, device);
-                    let on =
-                        pictures.frame(u.asset, path, meta, usize::from(meta.frames > 1), device);
+                    let target = svg_target_size(
+                        path,
+                        meta,
+                        model::Size {
+                            width: size.width * scale,
+                            height: size.height * scale,
+                        },
+                        dpr,
+                        device,
+                    );
+                    let off = pictures.frame_at_size(u.asset, path, meta, 0, device, target);
+                    let on = pictures.frame_at_size(
+                        u.asset,
+                        path,
+                        meta,
+                        usize::from(meta.frames > 1),
+                        device,
+                        target,
+                    );
                     Some((off.zip(on), (size.width, size.height)))
                 })
                 .collect(),
@@ -838,18 +1169,6 @@ fn page_at_device_scale_impl(
             (&v.peaks, &v.density, &v.frames).hash(&mut h);
             (h.finish(), v.frame, v.xray, v.alpha, wave::Look::of(wd))
         });
-        let pic_inset = item
-            .picture
-            .as_ref()
-            .map_or([0.0f32, 0.0], |p| p.use_.inset);
-        let pic_fit = item
-            .picture
-            .as_ref()
-            .map_or(model::ImageFit::Fill, |p| tree.image_fit(wd, p.use_.asset));
-        let hl_fit = item
-            .highlight
-            .as_ref()
-            .map_or(model::ImageFit::Fill, |p| tree.image_fit(wd, p.use_.asset));
         let table_style = wd.table_style.unwrap_or(tree.table_style);
 
         let uvi_key = {
@@ -930,7 +1249,17 @@ fn page_at_device_scale_impl(
             min_y = min_y.min(*ry);
             max_x = max_x.max(*rx + *draw_w);
             max_y = max_y.max(*ry + *draw_h);
+        } else if let Some((_, _, _, _, _, a)) = &vector_picture
+            && wd.rotation.abs() > 1e-4
+        {
+            let [ix, iy] = pic_inset.map(|v| f64::from(v) * scale);
+            let (bx0, by0, bx1, by1) = shape::rotated_rect_bounds((a.width, a.height), wd.rotation);
+            min_x = min_x.min(ix + bx0);
+            min_y = min_y.min(iy + by0);
+            max_x = max_x.max(ix + bx1);
+            max_y = max_y.max(iy + by1);
         } else if picture.is_none()
+            && vector_picture.is_none()
             && stock
             && matches!(wd.kind, Kind::Shape(model::Shape::Rect { .. }))
             && wd.rotation.abs() > 1e-4
@@ -968,6 +1297,12 @@ fn page_at_device_scale_impl(
             art.map(|a| [a.width, a.height].map(f64::to_bits)),
             (
                 img_id(picture.as_ref().map(|(i, _)| i)),
+                vector_picture.as_ref().map(|(v, ox, oy, sx, sy, a)| {
+                    (
+                        v.content_hash,
+                        [*ox, *oy, *sx, *sy, a.width, a.height].map(f64::to_bits),
+                    )
+                }),
                 img_id(rotated_picture.as_ref().map(|(i, ..)| i)),
                 img_id(highlight.as_ref().map(|(i, ..)| i)),
                 highlight.as_ref().map(|(_, _, s, inset, alpha)| {
@@ -1090,7 +1425,53 @@ fn page_at_device_scale_impl(
             BUILT.fetch_add(1, Ordering::Relaxed);
             let (w, h) = (r.width, r.height);
             let mut parts = Vec::new();
-            if let Some((rot, rx, ry, draw_w, draw_h)) = &rotated_picture {
+            if let Some((vsvg, ox, oy, sx, sy, a)) = &vector_picture {
+                let [ix, iy] = pic_inset.map(|v| f64::from(v) * scale);
+                let rot_deg = wd.rotation;
+                let has_rot = rot_deg.abs() > 1e-4;
+                let (cw, ch) = if has_rot {
+                    (box_w, box_h)
+                } else {
+                    (a.width, a.height)
+                };
+                let tx = if has_rot { ix + *ox + shift_x } else { *ox };
+                let ty = if has_rot { iy + *oy + shift_y } else { *oy };
+                let cx = ix + a.width * 0.5 + shift_x;
+                let cy = iy + a.height * 0.5 + shift_y;
+                let key = CanvasKey::new(0x5653_5647_0001_u64)
+                    .u64(vsvg.content_hash)
+                    .of(&[*sx, *sy, tx, ty, cw, ch, rot_deg, cx, cy].map(f64::to_bits))
+                    .finish();
+                let vsvg_ref = Arc::clone(vsvg);
+                let (sxf, syf, txf, tyf) = (*sx as f32, *sy as f32, tx as f32, ty as f32);
+                let (cxf, cyf, rad) = (cx as f32, cy as f32, (rot_deg as f32).to_radians());
+                let vec_el = canvas_keyed(key, move |_| {
+                    vsvg_ref
+                        .draws
+                        .iter()
+                        .map(|d| {
+                            let d = d.transform(sxf, syf, txf, tyf);
+                            if has_rot {
+                                d.rotate_around(cxf, cyf, rad)
+                            } else {
+                                d
+                            }
+                        })
+                        .collect()
+                })
+                .w(cw)
+                .h(ch);
+                if has_rot {
+                    parts.push(vec_el);
+                } else {
+                    let pic = place_at(vec_el, ix as f32, iy as f32);
+                    parts.push(if ix > 0. || iy > 0. || pic_fit == model::ImageFit::Cover {
+                        clipped(vec![pic], w, h)
+                    } else {
+                        pic
+                    });
+                }
+            } else if let Some((rot, rx, ry, draw_w, draw_h)) = &rotated_picture {
                 parts.push(
                     canvas(vec![Draw::image(
                         (*rx + shift_x) as f32,
@@ -1141,7 +1522,7 @@ fn page_at_device_scale_impl(
                     wd,
                     (w, h),
                     bare,
-                    picture.is_some(),
+                    picture.is_some() || vector_picture.is_some(),
                     table_style,
                 ));
             }
@@ -1901,21 +2282,59 @@ pub(crate) fn kind_memo_key(kind: &Kind, page_width: f64) -> u64 {
     h.finish()
 }
 
-/// Returns a target device-pixel rasterization size `(w, h)` for scaled `.svg`
-/// assets whose drawn size differs from their intrinsic size at `device` scale.
+#[inline]
+fn is_svg_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
+
+/// Computes `(sx, sy, ox, oy)` mapping an SVG's intrinsic `(vw, vh)` box into
+/// `dst` under `fit` (`Fill`, `Contain`, `Cover`).
+fn vector_fit_transform(
+    (vw, vh): (f64, f64),
+    dst: model::Size,
+    fit: model::ImageFit,
+) -> (f64, f64, f64, f64) {
+    if vw <= 0.0 || vh <= 0.0 || dst.width <= 0.0 || dst.height <= 0.0 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let rx = dst.width / vw;
+    let ry = dst.height / vh;
+    match fit {
+        model::ImageFit::Fill | model::ImageFit::Intrinsic => (rx, ry, 0.0, 0.0),
+        model::ImageFit::Contain => {
+            let s = rx.min(ry);
+            (
+                s,
+                s,
+                (dst.width - vw * s) * 0.5,
+                (dst.height - vh * s) * 0.5,
+            )
+        }
+        model::ImageFit::Cover => {
+            let s = rx.max(ry);
+            (
+                s,
+                s,
+                (dst.width - vw * s) * 0.5,
+                (dst.height - vh * s) * 0.5,
+            )
+        }
+    }
+}
+
+/// Returns the exact physical-pixel rasterization size `(w, h)` for single-frame
+/// unmargined `.svg` assets so complex SVGs that fall back to `resvg` never
+/// clamp to the `2.0×` bitmap density ceiling.
 fn svg_target_size(
     path: &str,
     meta: model::ImageMeta,
     view_size: model::Size,
     dpr: f64,
-    device: f64,
+    _device: f64,
 ) -> Option<(u32, u32)> {
-    if !std::path::Path::new(path)
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
-        || meta.margins != model::Margins::default()
-        || meta.frames > 1
-    {
+    if !is_svg_path(path) || meta.margins != model::Margins::default() || meta.frames > 1 {
         return None;
     }
     let tw = (view_size.width * dpr).round();
@@ -1923,15 +2342,7 @@ fn svg_target_size(
     if !tw.is_finite() || !th.is_finite() || tw < 1.0 || th < 1.0 {
         return None;
     }
-    let (tw, th) = (tw as u32, th as u32);
-    if let Some(own) = meta.size {
-        let iw = (own.width * device).round();
-        let ih = (own.height * device).round();
-        if (f64::from(tw) - iw).abs() <= 1.0 && (f64::from(th) - ih).abs() <= 1.0 {
-            return None;
-        }
-    }
-    Some((tw, th))
+    Some((tw as u32, th as u32))
 }
 
 #[inline]
@@ -2034,6 +2445,271 @@ mod tests;
 #[cfg(test)]
 mod lifecycle_memo_tests {
     use super::*;
+
+    #[test]
+    fn vector_art_keeps_physical_resolution_beyond_bitmap_limit() {
+        let meta = model::ImageMeta {
+            size: Some(model::Size {
+                width: 80.,
+                height: 40.,
+            }),
+            ..Default::default()
+        };
+        let view = model::Size {
+            width: 120.,
+            height: 60.,
+        };
+        assert_eq!(
+            svg_target_size("dial.svg", meta, view, 2., 3.),
+            Some((240, 120))
+        );
+        assert_eq!(svg_target_size("dial.png", meta, view, 2., 3.), None);
+    }
+
+    #[test]
+    fn simple_and_rotated_svg_render_as_native_vectors_and_filtered_svg_falls_back() {
+        let simple = br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect x="8" y="0" width="4" height="20" fill="#00ff88"/></svg>"##.to_vec();
+        let filtered = br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><defs><filter id="b"><feGaussianBlur stdDeviation="1"/></filter></defs><rect width="20" height="20" fill="#ff3300" filter="url(#b)"/></svg>"##.to_vec();
+        let mut pics = Pictures::new(Box::new(move |p| match p {
+            "needle.svg" => Some(simple.clone()),
+            "glow.svg" => Some(filtered.clone()),
+            _ => None,
+        }));
+
+        let mut tree = Interface::default();
+        tree.pages.push(model::Page {
+            size: model::Size {
+                width: 100.,
+                height: 60.,
+            },
+            ..Default::default()
+        });
+        tree.assets.push(model::Asset {
+            path: "needle.svg".into(),
+            kind: model::AssetKind::Image(model::ImageMeta {
+                size: Some(model::Size {
+                    width: 20.,
+                    height: 20.,
+                }),
+                ..Default::default()
+            }),
+        });
+        tree.assets.push(model::Asset {
+            path: "glow.svg".into(),
+            kind: model::AssetKind::Image(model::ImageMeta {
+                size: Some(model::Size {
+                    width: 20.,
+                    height: 20.,
+                }),
+                ..Default::default()
+            }),
+        });
+        let mut needle = model::Widget::new(
+            "needle",
+            PageRef(0),
+            model::Rect::new(10, 10, 20, 20),
+            Kind::Label,
+        );
+        needle.rotation = 45.0;
+        needle
+            .images
+            .push(model::ImageUse::new(model::AssetRef(0), Role::Background));
+        tree.widgets.push(needle);
+
+        let mut glow = model::Widget::new(
+            "glow",
+            PageRef(0),
+            model::Rect::new(50, 10, 20, 20),
+            Kind::Label,
+        );
+        glow.images
+            .push(model::ImageUse::new(model::AssetRef(1), Role::Background));
+        tree.widgets.push(glow);
+
+        let mut ui = crate::ui();
+        let mut last_frame = None;
+        for _ in 0..200 {
+            pics.poll();
+            let (el, _) = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (2.0, &[]));
+            let frame = ui
+                .frame(
+                    el,
+                    Some(morf::prelude::Size::new(200., 120.)),
+                    Input::default(),
+                    1. / 60.,
+                )
+                .unwrap();
+            last_frame = Some(frame);
+            if pics.pending() == 0
+                && matches!(
+                    pics.vector_svg(model::AssetRef(0), "needle.svg"),
+                    kontra_ui_pictures::VectorSvgState::Ready(_)
+                )
+                && pics
+                    .frame_at_size(
+                        model::AssetRef(1),
+                        "glow.svg",
+                        model::ImageMeta::default(),
+                        0,
+                        2.0,
+                        Some((40, 40)),
+                    )
+                    .is_some()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(matches!(
+            pics.vector_svg(model::AssetRef(0), "needle.svg"),
+            kontra_ui_pictures::VectorSvgState::Ready(_)
+        ));
+        assert!(matches!(
+            pics.vector_svg(model::AssetRef(1), "glow.svg"),
+            kontra_ui_pictures::VectorSvgState::Fallback
+        ));
+        let frame = last_frame.expect("rendered frame");
+        let mut pixmap = morf::Pixmap::new(200, 120);
+        morf::SoftwareRenderer::new(200, 120).render_scene(frame.scene, &mut pixmap);
+        let px = pixmap.data();
+        // Rotated green needle at (10..30, 10..30) scaled 2x -> center (40, 40) in pixels.
+        let center_idx = (40 * 200 + 40) * 4;
+        assert!(
+            px[center_idx + 1] > 180,
+            "native vector SVG needle must paint green at center, got {:?}",
+            &px[center_idx..center_idx + 4]
+        );
+        // Filtered orange fallback at (50..70, 10..30) scaled 2x -> center (120, 40) in pixels.
+        let glow_idx = (40 * 200 + 120) * 4;
+        assert!(
+            px[glow_idx] > 180,
+            "filtered SVG fallback must rasterize orange via resvg, got {:?}",
+            &px[glow_idx..glow_idx + 4]
+        );
+    }
+
+    #[test]
+    fn indexed_page_two_level_memo_short_circuits_idle_and_rebuilds_single_dirty_widget() {
+        let mut tree = Interface::default();
+        tree.pages.push(model::Page {
+            size: model::Size {
+                width: 200.,
+                height: 200.,
+            },
+            ..Default::default()
+        });
+        for i in 0..8 {
+            let mut w = model::Widget::new(
+                format!("lbl{i}"),
+                PageRef(0),
+                model::Rect::new(0, i * 20, 80, 18),
+                Kind::Label,
+            );
+            w.text = format!("val-{i}");
+            tree.widgets.push(w);
+        }
+        // Hidden panel with 100 hidden children — must never be visited by PageIndex.
+        let mut hid_panel = model::Widget::new(
+            "hid_panel",
+            PageRef(0),
+            model::Rect::new(0, 0, 200, 200),
+            Kind::Panel,
+        );
+        hid_panel.hidden = true;
+        tree.widgets.push(hid_panel);
+        for i in 0..100 {
+            let mut c = model::Widget::new(
+                format!("hid_{i}"),
+                PageRef(0),
+                model::Rect::new(0, 0, 10, 10),
+                Kind::Label,
+            );
+            c.parent = Some(model::WidgetRef(8));
+            tree.widgets.push(c);
+        }
+
+        let index = PageIndex::build(0, &tree, PageRef(0));
+        assert_eq!(index.visible_order.len(), 8);
+
+        let mut ui = crate::ui();
+        let mut pics = Pictures::new(Box::new(|_| None));
+        let mut step = |tree: &Interface, rev: u64| {
+            let (el, built) = page_as_flashed_exact_indexed(
+                &mut ui,
+                0,
+                tree,
+                &index,
+                rev,
+                &mut pics,
+                (1.0, &[]),
+                Presentation::Original,
+                None,
+            );
+            ui.frame(
+                el,
+                Some(morf::prelude::Size::new(200., 200.)),
+                Input::default(),
+                1. / 60.,
+            )
+            .unwrap();
+            built
+        };
+
+        // Frame 1: builds all 8 visible widgets.
+        assert_eq!(step(&tree, 1), 8);
+        // Frames 2..=10 idle: outer page memo hits -> 0 builds AND inner memos stay alive.
+        for _ in 0..9 {
+            assert_eq!(step(&tree, 1), 0);
+        }
+        // Frame 11: single widget text edit -> outer memo misses, inner memo hits on 7/8 widgets -> only 1 built!
+        tree.widgets[3].text = "updated".into();
+        assert_eq!(step(&tree, 2), 1);
+        // Frame 12: idle again -> 0 builds.
+        assert_eq!(step(&tree, 2), 0);
+    }
+
+    #[test]
+    fn density_change_invalidates_once_per_editor() {
+        let mut tree = Interface::default();
+        tree.pages.push(model::Page {
+            size: model::Size {
+                width: 100.,
+                height: 100.,
+            },
+            ..Default::default()
+        });
+        for i in 0..4 {
+            tree.widgets.push(model::Widget::new(
+                format!("label{i}"),
+                PageRef(0),
+                model::Rect::new(0, i * 20, 80, 20),
+                Kind::Label,
+            ));
+        }
+        let mut ui = crate::ui();
+        let mut pics = Pictures::new(Box::new(|_| None));
+        for (dpi, text, expected) in [
+            (1., "", 4),
+            (2., "", 4),
+            (2., "", 0),
+            (2., "changed", 1),
+            (2., "changed", 0),
+        ] {
+            tree.widgets[1].text = text.to_owned();
+            let mut viewport = *ui.viewport();
+            viewport.os_dpi = dpi;
+            ui.set_viewport_state(viewport);
+            let (el, built) = page(&mut ui, 0, &tree, PageRef(0), &mut pics, (1., &[]));
+            assert_eq!(built, expected, "dpi {dpi}");
+            ui.frame(
+                el,
+                Some(morf::prelude::Size::new(100., 100.)),
+                Input::default(),
+                1. / 60.,
+            )
+            .unwrap();
+        }
+    }
 
     /// AC4: Splicing widgets in the middle of a page (Conflux `native_ui`)
     /// must not bust MORF memos for shifted tail widgets.

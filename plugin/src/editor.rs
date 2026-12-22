@@ -30,6 +30,17 @@ use crate::{KontraParams, P, Request, lock};
 const REPORT: usize = 200;
 /// The most scan issues the report carries.
 const SCAN_ISSUES: usize = 50;
+/// Maximum uncompacted incremental patches retained on a [`PartView`] before
+/// `apply_extract` folds older patches into `tree` outside the rack lock.
+const MAX_SNAPSHOT_PATCHES: usize = 64;
+/// Trailing patches kept after compaction so contiguous readers stay incremental.
+const KEEP_TRAILING_PATCHES: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TreeUpdate {
+    changed: bool,
+    structural: bool,
+}
 
 /// One rack part as the editor shows it.
 #[derive(Clone, Debug)]
@@ -41,9 +52,11 @@ pub(crate) struct PartView {
     /// The instrument file its pictures are found near: a user preset's
     /// base, not the preset in KONTRA's own folder.
     source: Option<PathBuf>,
-    /// Its library's interface at `revision`; copied only on load or
-    /// structural fallback, updated in-place from [`TreePatch`]es on drags.
+    /// Base interface snapshot at `tree_revision`; kept immutable during
+    /// incremental drags so `Snapshot::extract` never deep-clones under the
+    /// rack lock, and compacted outside the lock when `patches` grows past 64.
     tree: Option<Arc<Interface>>,
+    tree_revision: u64,
     patches: Vec<Arc<kontra_host::view::TreePatch>>,
     revision: u64,
     /// Highest UI command sequence acknowledged by the audio thread in a
@@ -97,18 +110,51 @@ impl PartView {
     /// face creation or when a reader fell behind the incremental patch window).
     fn full_resolved(&self) -> Option<Interface> {
         let mut tree = (**self.tree.as_ref()?).clone();
+        for patch in &self.patches {
+            if patch.to_revision > self.tree_revision {
+                let _ = patch.apply(&mut tree);
+            }
+        }
         RESOLVES.fetch_add(1, Ordering::Relaxed);
         let all = 0..tree.widgets.len();
         layout::resolve(&mut tree, all);
         Some(tree)
     }
 
+    /// Compacts older incremental patches into `self.tree` outside the rack
+    /// lock once the sliding window exceeds [`MAX_SNAPSHOT_PATCHES`], keeping
+    /// the trailing [`KEEP_TRAILING_PATCHES`] patches so active readers remain
+    /// contiguous.
+    fn compact_tree(&mut self) {
+        if self.patches.len() <= MAX_SNAPSHOT_PATCHES {
+            return;
+        }
+        let Some(t_arc) = self.tree.as_mut() else {
+            return;
+        };
+        let cut = self.patches.len().saturating_sub(KEEP_TRAILING_PATCHES);
+        let mut tree = (**t_arc).clone();
+        let mut new_tree_rev = self.tree_revision;
+        for patch in self.patches.iter().take(cut) {
+            if patch.to_revision > new_tree_rev {
+                let _ = patch.apply(&mut tree);
+                new_tree_rev = patch.to_revision;
+            }
+        }
+        *t_arc = Arc::new(tree);
+        self.tree_revision = new_tree_rev;
+        self.patches.drain(..cut);
+    }
+
     /// Applies incremental patches from `prev_rev` to `self.revision` directly
     /// onto `tree`, resolving layout only on changed widgets (0 full-tree
     /// clones and 0 full-tree resolves on single-slider drags).
-    fn update_tree(&self, tree: &mut Interface, prev_rev: u64) {
+    fn update_tree(&self, tree: &mut Interface, prev_rev: u64) -> TreeUpdate {
         if prev_rev == self.revision {
-            return;
+            return TreeUpdate {
+                changed: false,
+                structural: false,
+            };
         }
         let contiguous = self
             .patches
@@ -120,8 +166,10 @@ impl PartView {
                 .is_some_and(|p| p.to_revision == self.revision);
         if contiguous {
             let mut changed = Vec::new();
+            let mut structural = false;
             let mut expected = prev_rev;
             let mut full = false;
+            let mut before: Vec<(usize, kontra_ui_model::Widget)> = Vec::new();
             for patch in &self.patches {
                 if patch.to_revision <= prev_rev {
                     continue;
@@ -131,6 +179,23 @@ impl PartView {
                     break;
                 }
                 expected = patch.to_revision;
+                if patch.page.is_some() || patch.paint_order.is_some() {
+                    structural = true;
+                }
+                if let kontra_host::view::WidgetPatch::InPlace(updates) = &patch.widgets
+                    && !structural
+                {
+                    for (idx, _) in updates {
+                        if !before.iter().any(|(i, _)| i == idx) {
+                            if let Some(cur) = tree.widgets.get(*idx) {
+                                before.push((*idx, cur.clone()));
+                            } else {
+                                structural = true;
+                                break;
+                            }
+                        }
+                    }
+                }
                 match patch.apply(tree) {
                     Some(indices) => changed.extend(indices),
                     None => {
@@ -143,27 +208,110 @@ impl PartView {
                 changed.sort_unstable();
                 changed.dedup();
                 layout::resolve(tree, changed);
-                return;
+                if !structural {
+                    structural = before.iter().any(|(idx, prev_w)| {
+                        tree.widgets
+                            .get(*idx)
+                            .is_none_or(|after_w| !widgets_structurally_same(prev_w, after_w))
+                    });
+                }
+                return TreeUpdate {
+                    changed: true,
+                    structural,
+                };
             }
         }
         if let Some(fresh) = self.full_resolved() {
             *tree = fresh;
+            return TreeUpdate {
+                changed: true,
+                structural: true,
+            };
+        }
+        TreeUpdate {
+            changed: false,
+            structural: false,
         }
     }
 
     /// Clean authoritative widget at `index` (used to revert an optimistic
     /// hold when a script rejects/clamps a move without bumping `revision`).
     fn widget_at(&self, index: usize) -> Option<kontra_ui_model::Widget> {
+        for patch in self.patches.iter().rev() {
+            if patch.to_revision <= self.tree_revision {
+                break;
+            }
+            match &patch.widgets {
+                kontra_host::view::WidgetPatch::ReplaceAll(full) => {
+                    return full.widgets.get(index).cloned();
+                }
+                kontra_host::view::WidgetPatch::InPlace(updates) => {
+                    if let Some((_, w)) = updates.iter().rev().find(|(i, _)| *i == index) {
+                        return Some(w.clone());
+                    }
+                }
+            }
+        }
         self.tree.as_ref()?.widgets.get(index).cloned()
     }
 
     pub(crate) fn widget_name(&self, index: usize) -> Option<String> {
+        for patch in self.patches.iter().rev() {
+            if patch.to_revision <= self.tree_revision {
+                break;
+            }
+            match &patch.widgets {
+                kontra_host::view::WidgetPatch::ReplaceAll(full) => {
+                    return full.widgets.get(index).map(|w| w.name.clone());
+                }
+                kontra_host::view::WidgetPatch::InPlace(updates) => {
+                    if let Some((_, w)) = updates.iter().rev().find(|(i, _)| *i == index) {
+                        return Some(w.name.clone());
+                    }
+                }
+            }
+        }
         self.tree
             .as_ref()?
             .widgets
             .get(index)
             .map(|w| w.name.clone())
     }
+}
+
+fn widgets_structurally_same(a: &kontra_ui_model::Widget, b: &kontra_ui_model::Widget) -> bool {
+    a.hidden == b.hidden
+        && a.enabled == b.enabled
+        && a.intercepts_mouse == b.intercepts_mouse
+        && a.parent == b.parent
+        && a.page == b.page
+        && a.z == b.z
+        && a.rect == b.rect
+        && a.viewport == b.viewport
+        && a.shows == b.shows
+        && a.spells == b.spells
+        && a.active_index == b.active_index
+        && a.highlight_boost == b.highlight_boost
+        && a.text_shift_on_press == b.text_shift_on_press
+        && a.state_styles == b.state_styles
+        && a.name == b.name
+        && std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind)
+        && match (&a.kind, &b.kind) {
+            (
+                kontra_ui_model::Kind::ValueEdit { arrows: a0, .. },
+                kontra_ui_model::Kind::ValueEdit { arrows: b0, .. },
+            ) => a0 == b0,
+            (
+                kontra_ui_model::Kind::Button { momentary: a0 },
+                kontra_ui_model::Kind::Button { momentary: b0 },
+            ) => a0 == b0,
+            _ => true,
+        }
+        && std::mem::discriminant(&a.binding) == std::mem::discriminant(&b.binding)
+        && a.images.len() == b.images.len()
+        && a.images.iter().zip(&b.images).all(|(x, y)| {
+            x.role == y.role && x.hit_shape == y.hit_shape && x.strip_mode == y.strip_mode
+        })
 }
 
 /// How long a library control the player let go keeps the editor's value
@@ -486,8 +634,10 @@ impl Snapshot {
                 let same = old.get(&(slot, generation)).copied();
                 let revision = p.view.as_ref().map_or(0, |v| v.revision);
                 let applied_seq = p.view.as_ref().map_or(0, |v| v.applied_seq);
-                let (tree, patches) = match same {
-                    Some(v) if v.revision == revision => (v.tree.clone(), v.patches.clone()),
+                let (tree, tree_revision, patches) = match same {
+                    Some(v) if v.revision == revision => {
+                        (v.tree.clone(), v.tree_revision, v.patches.clone())
+                    }
                     Some(v) if v.tree.is_some() => {
                         match p
                             .view
@@ -502,29 +652,23 @@ impl Snapshot {
                                     )
                                 }) =>
                             {
-                                let mut tree = v.tree.clone();
-                                if let Some(t_arc) = tree.as_mut() {
-                                    let t = Arc::make_mut(t_arc);
-                                    for patch in &new_patches {
-                                        let _ = patch.apply(t);
-                                    }
-                                }
+                                // Keep `v.tree` uncloned under the rack lock;
+                                // `apply_extract` compacts outside the lock once
+                                // `patches` exceeds `MAX_SNAPSHOT_PATCHES`.
                                 let mut patches = v.patches.clone();
                                 patches.extend(new_patches);
-                                let excess = patches.len().saturating_sub(16);
-                                if excess > 0 {
-                                    patches.drain(..excess);
-                                }
-                                (tree, patches)
+                                (v.tree.clone(), v.tree_revision, patches)
                             }
                             _ => (
                                 p.view.as_ref().map(|v| Arc::new(v.tree().clone())),
+                                revision,
                                 Vec::new(),
                             ),
                         }
                     }
                     _ => (
                         p.view.as_ref().map(|v| Arc::new(v.tree().clone())),
+                        revision,
                         Vec::new(),
                     ),
                 };
@@ -577,6 +721,7 @@ impl Snapshot {
                         path: p.path.clone(),
                         source: p.source.clone().or_else(|| p.path.clone()),
                         tree,
+                        tree_revision,
                         patches,
                         revision,
                         applied_seq,
@@ -671,7 +816,14 @@ impl Snapshot {
             self.snapshot_folder = browser.snapshot_folder;
         }
         self.scan = browser.scan;
-        self.parts = extract.parts.into_iter().map(|(p, _)| p).collect();
+        self.parts = extract
+            .parts
+            .into_iter()
+            .map(|(mut p, _)| {
+                p.compact_tree();
+                p
+            })
+            .collect();
         self.pick = extract.pick.and_then(|(slot, save, names)| {
             let part = self.parts.iter().position(|v| v.slot == slot)?;
             Some(app::FilePick { part, save, names })
@@ -968,6 +1120,7 @@ impl Snapshot {
                         }
                         if !reverted.is_empty() {
                             layout::resolve(&mut f.tree, reverted);
+                            f.note_tree_change(true);
                         }
                     }
                     f
@@ -977,7 +1130,10 @@ impl Snapshot {
                 Some(old) if prev.is_some_and(|s| s.0 == p.generation) => {
                     let prev_rev = prev.map_or(0, |s| s.1);
                     old.face.take().map(|mut f| {
-                        p.update_tree(&mut f.tree, prev_rev);
+                        let update = p.update_tree(&mut f.tree, prev_rev);
+                        if update.changed {
+                            f.note_tree_change(update.structural);
+                        }
                         f
                     })
                 }
@@ -998,7 +1154,11 @@ impl Snapshot {
             // them until the script has had them.
             let mut face = face;
             if let Some(f) = face.as_mut() {
-                input::apply(&mut f.tree, &mine.held(p.slot, p.generation));
+                let held_edits = mine.held(p.slot, p.generation);
+                if !held_edits.is_empty() {
+                    input::apply(&mut f.tree, &held_edits);
+                    f.note_tree_change(false);
+                }
             }
             let own = |f: fn(&Part) -> f64, theirs: f64| match &old {
                 Some(old) if held => f(old),
@@ -3084,8 +3244,8 @@ fn idle_poll(params: Arc<KontraParams>) -> Option<(Arc<PollStop>, std::thread::J
 
 /// KONTRA's moose editor: a [`moose_morf::PluginEditor`] running
 fn face_needs_hover(tree: &kontra_ui_model::Interface) -> bool {
-    tree.widgets.iter().any(|w| {
-        !w.hidden
+    tree.widgets.iter().enumerate().any(|(n, w)| {
+        tree.visible(kontra_ui_model::WidgetRef(n))
             && (kontra_ui::view::hovers(w)
                 || kontra_ui::view::has_alpha_hit(w)
                 || matches!(
@@ -3526,6 +3686,7 @@ mod tests {
             path: None,
             source: None,
             tree: Some(Arc::new(tree)),
+            tree_revision: 3,
             patches: Vec::new(),
             applied_seq: 0,
             sounds: Default::default(),
@@ -3600,6 +3761,7 @@ mod tests {
             path: None,
             source: None,
             tree: Some(Arc::new(tree)),
+            tree_revision: 1,
             patches: Vec::new(),
             applied_seq: 0,
             sounds: Default::default(),
@@ -3700,6 +3862,7 @@ mod tests {
             path: None,
             source: None,
             tree: None,
+            tree_revision: 0,
             patches: Vec::new(),
             revision: 0,
             applied_seq: 0,
@@ -3766,6 +3929,7 @@ mod tests {
             path: None,
             source: None,
             tree: None,
+            tree_revision: 0,
             patches: Vec::new(),
             revision,
             applied_seq,
@@ -4044,6 +4208,7 @@ mod tests {
                 path: None,
                 source: None,
                 tree: Some(Arc::new(tree)),
+                tree_revision: 0,
                 patches: Vec::new(),
                 revision: 0,
                 applied_seq: 0,
@@ -4464,6 +4629,7 @@ mod tests {
                 path: None,
                 source: None,
                 tree: None,
+                tree_revision: 0,
                 patches: Vec::new(),
                 revision: 1,
                 applied_seq: 0,
@@ -5113,5 +5279,259 @@ mod tests {
         assert_eq!(v.kept.app.view.sheet, None);
         assert!(!wins.flush_into(&mut mgr, &owner));
         assert_eq!(mgr.count(), 0);
+    }
+
+    #[test]
+    fn part_view_incremental_patches_keep_tree_uncloned_and_classify_structural_vs_value() {
+        use kontra_host::view::{TreePatch, WidgetPatch};
+        use kontra_ui_model::{Kind, Page, PageRef, Rect, Size, Value, Widget, WidgetRef};
+
+        let mut base = Interface::default();
+        base.pages.push(Page {
+            size: Size {
+                width: 300.,
+                height: 200.,
+            },
+            ..Default::default()
+        });
+        let mut panel = Widget::new("panel", PageRef(0), Rect::new(0, 0, 200, 200), Kind::Panel);
+        panel.hidden = true;
+        base.widgets.push(panel);
+        let mut hover_child = Widget::new(
+            "child_hover",
+            PageRef(0),
+            Rect::new(10, 10, 40, 20),
+            Kind::Button { momentary: false },
+        );
+        hover_child.parent = Some(WidgetRef(0));
+        hover_child.highlight_boost = 24;
+        base.widgets.push(hover_child);
+        let mut knob = Widget::new(
+            "cutoff",
+            PageRef(0),
+            Rect::new(60, 10, 40, 40),
+            Kind::Knob {
+                range: kontra_ui_model::Range {
+                    min: 0.,
+                    max: 100.,
+                    default: 0.,
+                    step: Some(1.),
+                },
+                display: Default::default(),
+            },
+        );
+        knob.value = Some(Value::Real(10.));
+        base.widgets.push(knob);
+
+        // `face_needs_hover` must ignore hover-reactive children inside hidden parents.
+        assert!(
+            !face_needs_hover(&base),
+            "hidden parent panel's hover-reactive child must not force hover wakeups"
+        );
+
+        let base_arc = Arc::new(base.clone());
+        let mut pv = PartView {
+            slot: 0,
+            generation: 1,
+            path: None,
+            source: None,
+            tree: Some(Arc::clone(&base_arc)),
+            tree_revision: 1,
+            patches: Vec::new(),
+            revision: 1,
+            applied_seq: 0,
+            sounds: Default::default(),
+            mixer: Default::default(),
+            keys: Default::default(),
+            name: String::new(),
+            library: String::new(),
+            preset: None,
+            modified: false,
+            mix: kontra_host::rack::Mix::DEFAULT,
+            solo: false,
+            mute: false,
+            note_length: false,
+            level: Vec::new(),
+            diag_count: 0,
+            needs: Arc::default(),
+            diag_visible: Arc::default(),
+            diag_latent: Arc::default(),
+            editor: Default::default(),
+            bank_program: None,
+            bank_programs: Arc::default(),
+            cc_learn_armed: None,
+            cc_bindings: Arc::default(),
+        };
+
+        // Append 70 value-only incremental patches (exceeding MAX_SNAPSHOT_PATCHES = 64).
+        let mut live_tree = base.clone();
+        for step in 1u64..=70 {
+            let mut updated = base.widgets[2].clone();
+            updated.value = Some(Value::Real(10. + step as f64));
+            let patch = Arc::new(TreePatch {
+                from_revision: step,
+                to_revision: step + 1,
+                page: None,
+                paint_order: None,
+                keys: None,
+                assets: Vec::new(),
+                styles: Vec::new(),
+                widgets: WidgetPatch::InPlace(vec![(2, updated)]),
+            });
+            pv.patches.push(patch);
+            pv.revision = step + 1;
+            if step <= 64 {
+                assert!(
+                    Arc::ptr_eq(pv.tree.as_ref().unwrap(), &base_arc),
+                    "incremental patches up to window limit must not clone base Interface"
+                );
+            }
+            let upd = pv.update_tree(&mut live_tree, step);
+            assert_eq!(
+                upd,
+                TreeUpdate {
+                    changed: true,
+                    structural: false
+                }
+            );
+        }
+        assert_eq!(
+            pv.widget_at(2).and_then(|w| w.value),
+            Some(Value::Real(80.)),
+            "widget_at must read latest uncompacted patch"
+        );
+        assert_eq!(
+            pv.full_resolved().unwrap().widgets[2].value,
+            Some(Value::Real(80.)),
+            "full_resolved must replay uncompacted patches above tree_revision"
+        );
+
+        // Compaction folds older patches into `tree` outside the lock while keeping 16 trailing patches.
+        pv.compact_tree();
+        assert_eq!(pv.patches.len(), KEEP_TRAILING_PATCHES);
+        assert_eq!(pv.tree_revision, 71 - KEEP_TRAILING_PATCHES as u64);
+        assert_eq!(
+            pv.widget_at(2).and_then(|w| w.value),
+            Some(Value::Real(80.))
+        );
+
+        // A visibility flip must classify as structural so PageIndex rebuilds.
+        let mut shown_panel = base.widgets[0].clone();
+        shown_panel.hidden = false;
+        pv.patches.push(Arc::new(TreePatch {
+            from_revision: 71,
+            to_revision: 72,
+            page: None,
+            paint_order: None,
+            keys: None,
+            assets: Vec::new(),
+            styles: Vec::new(),
+            widgets: WidgetPatch::InPlace(vec![(0, shown_panel)]),
+        }));
+        pv.revision = 72;
+        let upd = pv.update_tree(&mut live_tree, 71);
+        assert_eq!(
+            upd,
+            TreeUpdate {
+                changed: true,
+                structural: true
+            }
+        );
+        assert!(face_needs_hover(&live_tree));
+
+        // Grid-placed / auto-sized widget receiving a raw (pre-resolve) value-only
+        // patch must compare post-resolve and stay `structural: false`.
+        let mut grid_widget = kontra_ui_model::Widget::new(
+            "grid_knob",
+            PageRef(0),
+            kontra_ui_model::Rect::default(),
+            kontra_ui_model::Kind::Knob {
+                range: kontra_ui_model::Range {
+                    min: 0.,
+                    max: 100.,
+                    default: 50.,
+                    ..Default::default()
+                },
+                display: Default::default(),
+            },
+        );
+        grid_widget.placement = kontra_ui_model::Placement::Grid { column: 2, row: 3 };
+        grid_widget.auto_size = true;
+        grid_widget.value = Some(Value::Real(25.));
+        let mut grid_base = base.clone();
+        grid_base.widgets.push(grid_widget.clone());
+        let mut grid_resolved = grid_base.clone();
+        let grid_len = grid_resolved.widgets.len();
+        layout::resolve(&mut grid_resolved, 0..grid_len);
+        let mut pv_grid = pv.clone();
+        pv_grid.tree = Some(Arc::new(grid_base));
+        pv_grid.tree_revision = 1;
+        pv_grid.revision = 1;
+        pv_grid.patches.clear();
+
+        let mut grid_value_patch = grid_widget.clone();
+        grid_value_patch.value = Some(Value::Real(75.));
+        pv_grid.patches.push(Arc::new(TreePatch {
+            from_revision: 1,
+            to_revision: 2,
+            page: None,
+            paint_order: None,
+            keys: None,
+            assets: Vec::new(),
+            styles: Vec::new(),
+            widgets: WidgetPatch::InPlace(vec![(3, grid_value_patch)]),
+        }));
+        pv_grid.revision = 2;
+        assert_eq!(
+            pv_grid.update_tree(&mut grid_resolved, 1),
+            TreeUpdate {
+                changed: true,
+                structural: false
+            },
+            "post-resolve comparison must not flag grid/auto-sized value edits as structural"
+        );
+
+        // Flipping `enabled` or `intercepts_mouse` must classify as structural.
+        let mut disabled = grid_widget.clone();
+        disabled.enabled = false;
+        pv_grid.patches.push(Arc::new(TreePatch {
+            from_revision: 2,
+            to_revision: 3,
+            page: None,
+            paint_order: None,
+            keys: None,
+            assets: Vec::new(),
+            styles: Vec::new(),
+            widgets: WidgetPatch::InPlace(vec![(3, disabled.clone())]),
+        }));
+        pv_grid.revision = 3;
+        assert_eq!(
+            pv_grid.update_tree(&mut grid_resolved, 2),
+            TreeUpdate {
+                changed: true,
+                structural: true
+            }
+        );
+
+        let mut pass_through = disabled;
+        pass_through.intercepts_mouse = false;
+        pv_grid.patches.push(Arc::new(TreePatch {
+            from_revision: 3,
+            to_revision: 4,
+            page: None,
+            paint_order: None,
+            keys: None,
+            assets: Vec::new(),
+            styles: Vec::new(),
+            widgets: WidgetPatch::InPlace(vec![(3, pass_through)]),
+        }));
+        pv_grid.revision = 4;
+        assert_eq!(
+            pv_grid.update_tree(&mut grid_resolved, 3),
+            TreeUpdate {
+                changed: true,
+                structural: true
+            }
+        );
     }
 }

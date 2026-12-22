@@ -77,8 +77,6 @@ impl Look {
         tree: &Interface,
         w: &Widget,
         t: f64,
-        shown: String,
-        name: String,
         bare: bool,
         shift: bool,
     ) -> Option<Self> {
@@ -106,15 +104,20 @@ impl Look {
                 } else {
                     format!("{}:", w.text.trim())
                 },
-                value: shown,
+                value: super::readout(w),
             },
             Kind::Knob { display, .. } => Self::Knob {
-                title: name,
-                value: match &w.value_text {
-                    Some(_) if !shown.is_empty() => format!("{} {}", shown.trim(), display.unit)
-                        .trim_end()
-                        .into(),
-                    _ => shown,
+                title: super::knob_name(w),
+                value: {
+                    let shown = super::readout(w);
+                    match &w.value_text {
+                        Some(_) if !shown.is_empty() => {
+                            format!("{} {}", shown.trim(), display.unit)
+                                .trim_end()
+                                .into()
+                        }
+                        _ => shown,
+                    }
                 },
                 turn: (t * 1000.) as u16,
                 frame: (t * 127.).round() as u8,
@@ -1097,8 +1100,8 @@ pub(super) fn face(
     }
 }
 
-/// Converts [`Kind::Canvas`] painter paths into a MORF 2 vector `canvas` (or
-/// an empty transparent `stack([])` when `paints` produces no draw ops).
+/// Converts [`Kind::Canvas`] painter paths into a MORF 2 retained-keyed vector
+/// canvas (or an empty transparent `stack([])` when `paints` produces no draw ops).
 pub(crate) fn canvas_el(
     paints: &[model::Paint],
     page_width: f64,
@@ -1108,7 +1111,26 @@ pub(crate) fn canvas_el(
     if draws.is_empty() {
         stack(Vec::<El>::new()).w(width).h(height)
     } else {
-        canvas(draws).w(width).h(height)
+        let mut key = CanvasKey::new(0x4341_4e56_4153_u64)
+            .of(&[page_width, width, height].map(f64::to_bits))
+            .of(&paints.len());
+        for p in paints {
+            key = key
+                .of(&p.fill)
+                .of(&p.stroke.map(|(c, sw)| (c, sw.to_bits())))
+                .of(&p.path.len());
+            for seg in &p.path {
+                key = match *seg {
+                    model::Seg::Move([x, y]) => key.of(&(0u8, x.to_bits(), y.to_bits())),
+                    model::Seg::Line([x, y]) => key.of(&(1u8, x.to_bits(), y.to_bits())),
+                    model::Seg::Cubic(arr) => key.of(&(2u8, arr.map(f64::to_bits))),
+                    model::Seg::Close => key.of(&3u8),
+                };
+            }
+        }
+        canvas_keyed(key.finish(), move |_| draws.clone())
+            .w(width)
+            .h(height)
     }
 }
 

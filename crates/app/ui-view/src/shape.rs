@@ -25,9 +25,30 @@ pub(super) fn draw(
         }
         _ => {
             let path = outline(shape, page_width, (w, h), rot, shift)?;
-            let paint = Paint::Solid(col.to_linear_rgba().to_array());
-            Some(canvas(vec![Draw::fill(path, paint)]).w(w).h(h))
+            let rgba = col.to_linear_rgba().to_array();
+            let key = CanvasKey::new(0x5348_4150_4501_u64)
+                .of(&rgba.map(f32::to_bits))
+                .of(&[page_width, w, h, rot, shift.0, shift.1].map(f64::to_bits))
+                .of(&shape_discriminant(shape))
+                .finish();
+            let paint = Paint::Solid(rgba);
+            Some(
+                canvas_keyed(key, move |_| vec![Draw::fill(path.clone(), paint.clone())])
+                    .w(w)
+                    .h(h),
+            )
         }
+    }
+}
+
+fn shape_discriminant(shape: model::Shape) -> (u8, u64, u64, u64) {
+    match shape {
+        model::Shape::Rect { radius } => (0, radius.to_bits(), 0, 0),
+        model::Shape::Ring {
+            thickness,
+            start,
+            sweep,
+        } => (1, thickness.to_bits(), start.to_bits(), sweep.to_bits()),
     }
 }
 

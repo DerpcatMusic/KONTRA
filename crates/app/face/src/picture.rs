@@ -2,14 +2,21 @@
 //! `.txt` beside it that says how the image animates and stretches. A UVI
 //! script's: a path from its folder inside the program's bank.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
 use kontra_format_kontakt::Resources;
 use kontra_ui_model as ui;
 
-/// A library's resource files, read by tree asset path.
-pub enum Library {
+/// A library's resource files, read by tree asset path, with a per-library
+/// metadata cache so repeated widgets sharing an image never re-read headers.
+pub struct Library {
+    backing: LibraryBacking,
+    meta_cache: HashMap<String, Option<ui::ImageMeta>>,
+}
+
+enum LibraryBacking {
     Kontakt(Resources),
     Uvi(Box<kontra_format_uvi::Resources>),
     Toontrack {
@@ -25,8 +32,8 @@ impl Library {
     /// The library the instrument at `path` belongs to.
     #[must_use]
     pub fn open(path: &Path) -> Self {
-        if kontra_format_uvi::is_uvi(path) {
-            Self::Uvi(Box::new(kontra_format_uvi::Resources::open(path)))
+        let backing = if kontra_format_uvi::is_uvi(path) {
+            LibraryBacking::Uvi(Box::new(kontra_format_uvi::Resources::open(path)))
         } else if kontra_format_toontrack::format::is_preset(path) {
             let (dir, extras) = kontra_format_toontrack::format::resolve_library_dirs(
                 path,
@@ -40,9 +47,9 @@ impl Library {
                     .to_path_buf();
                 (fallback, BTreeMap::new())
             });
-            Self::Toontrack { dir, extras }
+            LibraryBacking::Toontrack { dir, extras }
         } else if kontra_format_toontrack::library::is_library(path) {
-            Self::Toontrack {
+            LibraryBacking::Toontrack {
                 dir: path.to_path_buf(),
                 extras: BTreeMap::new(),
             }
@@ -51,20 +58,24 @@ impl Library {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("dspreset"))
         {
-            Self::DecentSampler {
+            LibraryBacking::DecentSampler {
                 dir: path.parent().unwrap_or(path).to_path_buf(),
             }
         } else {
-            Self::Kontakt(Resources::open(path))
+            LibraryBacking::Kontakt(Resources::open(path))
+        };
+        Self {
+            backing,
+            meta_cache: HashMap::new(),
         }
     }
 
     /// The bytes of the file at a tree asset path.
     pub fn read(&mut self, path: &str) -> Option<Vec<u8>> {
-        match self {
-            Self::Kontakt(r) => r.read(path.strip_prefix("Resources/").unwrap_or(path)),
-            Self::Uvi(r) => r.read(path),
-            Self::Toontrack { dir, extras } => {
+        match &mut self.backing {
+            LibraryBacking::Kontakt(r) => r.read(path.strip_prefix("Resources/").unwrap_or(path)),
+            LibraryBacking::Uvi(r) => r.read(path),
+            LibraryBacking::Toontrack { dir, extras } => {
                 let rel = Path::new(path);
                 if rel.is_absolute()
                     || rel.components().any(|c| {
@@ -84,58 +95,114 @@ impl Library {
                 }
                 kontra_format_toontrack::layout::read_asset_bytes(dir, path)
             }
-            Self::DecentSampler { dir } => {
-                let rel = Path::new(path);
-                if path.is_empty()
-                    || rel.is_absolute()
-                    || rel.components().any(|c| {
-                        matches!(
-                            c,
-                            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                        )
-                    })
-                {
-                    return None;
-                }
-                let root = std::fs::canonicalize(&*dir).ok()?;
-                let full = std::fs::canonicalize(dir.join(rel)).ok()?;
-                if !full.starts_with(&root) {
-                    return None;
-                }
-                if !std::fs::metadata(&full).ok()?.is_file() {
-                    return None;
-                }
+            LibraryBacking::DecentSampler { dir } => {
+                let full = resolve_decentsampler_file(dir, path)?;
                 std::fs::read(&full).ok()
+            }
+        }
+    }
+
+    /// Reads at most `max_bytes` from the start of `path` (for header probes
+    /// without decrypting or allocating multi-megabyte sprite strips).
+    pub fn read_prefix(&mut self, path: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        match &mut self.backing {
+            LibraryBacking::Kontakt(r) => {
+                r.read_prefix(path.strip_prefix("Resources/").unwrap_or(path), max_bytes)
+            }
+            LibraryBacking::Uvi(r) => r.read_prefix(path, max_bytes),
+            LibraryBacking::DecentSampler { dir } => {
+                let full = resolve_decentsampler_file(dir, path)?;
+                let file = std::fs::File::open(&full).ok()?;
+                let mut bytes = Vec::with_capacity(max_bytes.min(4096));
+                file.take(max_bytes as u64).read_to_end(&mut bytes).ok()?;
+                Some(bytes)
+            }
+            LibraryBacking::Toontrack { .. } => {
+                let mut bytes = self.read(path)?;
+                bytes.truncate(max_bytes);
+                Some(bytes)
             }
         }
     }
 
     /// The layout of the picture at `path`: its sidecar, and one frame's
     /// size from the image header; `None` when the library has neither.
-    // ponytail: reads the whole PNG for its 24-byte header; read a prefix
-    // if tree builds show up in the load time.
     pub fn meta(&mut self, path: &str) -> Option<ui::ImageMeta> {
+        if let Some(cached) = self.meta_cache.get(path) {
+            return *cached;
+        }
         let stem = strip_image_ext(path);
         let txt = self.read(&format!("{stem}.txt"));
-        let size = self.read(path).map(|png| size(&png));
-        if txt.is_none() && size.is_none() {
-            return None;
-        }
-        let mut meta = meta(&String::from_utf8_lossy(&txt.unwrap_or_default()));
-        meta.size = size.flatten().map(|(w, h)| {
-            let frames = f64::from(meta.frames);
-            match meta.axis {
-                ui::Orientation::Horizontal => ui::Size {
-                    width: (w / frames).floor(),
-                    height: h,
-                },
-                ui::Orientation::Vertical => ui::Size {
-                    width: w,
-                    height: (h / frames).floor(),
-                },
-            }
+        let prefix_limit = header_prefix_limit(path);
+        let size = self.read_prefix(path, prefix_limit).map(|prefix| {
+            size(&prefix).or_else(|| {
+                // JPEGs with large EXIF/ICC metadata blocks before SOF can
+                // exceed the 16 KiB header probe; fall back to a full read.
+                (prefix.len() >= prefix_limit)
+                    .then(|| self.read(path).and_then(|full| size(&full)))
+                    .flatten()
+            })
         });
-        Some(meta)
+        let result = if txt.is_none() && size.is_none() {
+            None
+        } else {
+            let mut meta = meta(&String::from_utf8_lossy(&txt.unwrap_or_default()));
+            meta.size = size.flatten().map(|(w, h)| {
+                let frames = f64::from(meta.frames);
+                match meta.axis {
+                    ui::Orientation::Horizontal => ui::Size {
+                        width: (w / frames).floor(),
+                        height: h,
+                    },
+                    ui::Orientation::Vertical => ui::Size {
+                        width: w,
+                        height: (h / frames).floor(),
+                    },
+                }
+            });
+            Some(meta)
+        };
+        self.meta_cache.insert(path.to_owned(), result);
+        result
+    }
+}
+
+fn resolve_decentsampler_file(dir: &Path, path: &str) -> Option<PathBuf> {
+    let rel = Path::new(path);
+    if path.is_empty()
+        || rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return None;
+    }
+    let root = std::fs::canonicalize(dir).ok()?;
+    let full = std::fs::canonicalize(dir.join(rel)).ok()?;
+    if !full.starts_with(&root) {
+        return None;
+    }
+    if !std::fs::metadata(&full).ok()?.is_file() {
+        return None;
+    }
+    Some(full)
+}
+
+fn header_prefix_limit(path: &str) -> usize {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    if ext.eq_ignore_ascii_case("png")
+        || ext.eq_ignore_ascii_case("tga")
+        || ext.eq_ignore_ascii_case("webp")
+    {
+        64
+    } else {
+        16_384
     }
 }
 
@@ -193,10 +260,8 @@ fn size(bytes: &[u8]) -> Option<(f64, f64)> {
     {
         return Some(jpeg);
     }
-    if let Some(svg) = std::str::from_utf8(bytes.get(..bytes.len().min(16_384))?)
-        .ok()
-        .and_then(svg_size)
-    {
+    let svg_head = String::from_utf8_lossy(bytes.get(..bytes.len().min(16_384))?);
+    if let Some(svg) = svg_size(&svg_head) {
         return Some(svg);
     }
     // Targa (.tga) 18-byte header: color_map_type <= 1, image_type in {1,2,3,9,10,11}, bpp in {8,16,24,32}.
@@ -560,9 +625,12 @@ mod tests {
         std::fs::write(main_lib.join("GraphicsV3"), main_ttfs).unwrap();
         std::fs::write(ext_lib.join("GraphicsV2"), ext_ttfs).unwrap();
 
-        let mut lib = super::Library::Toontrack {
-            dir: main_lib,
-            extras: std::collections::BTreeMap::from([("sl-ext".to_owned(), ext_lib)]),
+        let mut lib = super::Library {
+            backing: super::LibraryBacking::Toontrack {
+                dir: main_lib,
+                extras: std::collections::BTreeMap::from([("sl-ext".to_owned(), ext_lib)]),
+            },
+            meta_cache: std::collections::HashMap::new(),
         };
         assert_eq!(
             lib.read("GraphicsV3/Background.png").as_deref(),
@@ -574,6 +642,55 @@ mod tests {
         );
         // Path traversal is always rejected.
         assert_eq!(lib.read("../Name"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn size_parses_svg_even_when_16k_prefix_cuts_a_multibyte_utf8_char() {
+        let mut svg = b"<svg viewBox=\"0 0 64 32\"><!-- ".to_vec();
+        // Pad to 16_383 bytes, then append a 3-byte UTF-8 sequence ("—") straddling byte 16_384.
+        svg.resize(16_383, b'a');
+        svg.extend_from_slice("—".as_bytes());
+        svg.extend_from_slice(b" --></svg>");
+        assert_eq!(super::size(&svg), Some((64., 32.)));
+    }
+
+    #[test]
+    fn meta_falls_back_to_full_read_when_jpeg_exif_exceeds_16k_prefix() {
+        let dir = std::env::temp_dir().join(format!(
+            "kontra-picture-jpeg-fallback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Build a synthetic JPEG with a 20 KiB APP1 segment before SOF0.
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        let app1_len: u16 = 20_000;
+        jpg.extend_from_slice(&app1_len.to_be_bytes());
+        jpg.resize(jpg.len() + usize::from(app1_len) - 2, 0x42);
+        // SOF0 marker: len=11, precision=8, height=120, width=240.
+        jpg.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x78, 0x00, 0xF0, 0x01, 0, 0, 0,
+        ]);
+        let img_path = dir.join("big_exif.jpg");
+        std::fs::write(&img_path, &jpg).unwrap();
+        let preset_path = dir.join("test.dspreset");
+        std::fs::write(&preset_path, b"<DecentSampler/>").unwrap();
+
+        let mut lib = super::Library::open(&preset_path);
+        let m = lib.meta("big_exif.jpg").expect("JPEG meta must resolve");
+        assert_eq!(
+            m.size,
+            Some(super::ui::Size {
+                width: 240.,
+                height: 120.
+            })
+        );
+        // Second call must hit the in-memory cache even after deleting the file.
+        std::fs::remove_file(&img_path).unwrap();
+        let cached = lib.meta("big_exif.jpg").expect("cached meta");
+        assert_eq!(cached.size, m.size);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

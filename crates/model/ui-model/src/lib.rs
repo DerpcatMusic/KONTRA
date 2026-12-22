@@ -1115,11 +1115,26 @@ impl Interface {
 
     /// `page`'s widgets back to front. Requires a [validated](Self::validate) interface.
     pub fn draw_order(&self, page: PageRef) -> Vec<WidgetRef> {
+        self.draw_order_impl(page, false)
+    }
+
+    /// Visible widgets on `page` in exact paint order, pruning hidden subtrees
+    /// directly under hierarchical parent-tree z-ordering.
+    #[must_use]
+    pub fn draw_order_visible(&self, page: PageRef) -> Vec<WidgetRef> {
+        self.draw_order_impl(page, true)
+    }
+
+    fn draw_order_impl(&self, page: PageRef, visible_only: bool) -> Vec<WidgetRef> {
         if let Some(order) = &self.paint_order {
             return order
                 .iter()
                 .copied()
-                .filter(|w| self.widgets.get(w.0).is_some_and(|w| w.page == page))
+                .filter(|&w| {
+                    self.widgets
+                        .get(w.0)
+                        .is_some_and(|wd| wd.page == page && (!visible_only || self.visible(w)))
+                })
                 .collect();
         }
         if self.z_order == ZOrder::Global {
@@ -1127,7 +1142,7 @@ impl Interface {
                 .widgets
                 .iter()
                 .enumerate()
-                .filter(|(_, w)| w.page == page)
+                .filter(|&(n, w)| w.page == page && (!visible_only || self.visible(WidgetRef(n))))
                 .map(|(n, _)| WidgetRef(n))
                 .collect();
             let page_size = self.pages.get(page.0).map(|p| p.size);
@@ -1157,24 +1172,61 @@ impl Interface {
             return out;
         }
         let root = self.widgets.len();
-        let mut children: Vec<Vec<WidgetRef>> = vec![Vec::new(); root + 1];
-        for (n, w) in self.widgets.iter().enumerate() {
-            if w.page == page
-                && let Some(siblings) = children.get_mut(w.parent.map_or(root, |p| p.0))
-            {
-                siblings.push(WidgetRef(n));
+        let buckets = root + 1;
+        let mut counts = vec![0u32; buckets];
+        for w in &self.widgets {
+            if w.page != page || (visible_only && w.hidden) {
+                continue;
+            }
+            let parent = w.parent.map_or(root, |p| p.0);
+            if let Some(c) = counts.get_mut(parent) {
+                *c += 1;
             }
         }
-        for c in &mut children {
-            c.sort_by_key(|w| (self.widgets.get(w.0).map(|w| w.z), w.0));
+        let mut starts = Vec::with_capacity(buckets + 1);
+        let mut total = 0usize;
+        for &c in &counts {
+            starts.push(total);
+            total += c as usize;
         }
-        let mut out = Vec::with_capacity(root);
-        let mut stack: Vec<WidgetRef> = children
+        starts.push(total);
+        let mut flat = vec![WidgetRef(0); total];
+        let mut cursor: Vec<usize> = starts.iter().take(buckets).copied().collect();
+        for (n, w) in self.widgets.iter().enumerate() {
+            if w.page != page || (visible_only && w.hidden) {
+                continue;
+            }
+            let parent = w.parent.map_or(root, |p| p.0);
+            if let Some(pos) = cursor.get_mut(parent) {
+                if let Some(slot) = flat.get_mut(*pos) {
+                    *slot = WidgetRef(n);
+                }
+                *pos += 1;
+            }
+        }
+        for pair in starts.windows(2) {
+            if let [s, e] = *pair
+                && e > s + 1
+                && let Some(slice) = flat.get_mut(s..e)
+            {
+                slice.sort_by_key(|w| (self.widgets.get(w.0).map(|w| w.z), w.0));
+            }
+        }
+        let mut out = Vec::with_capacity(if visible_only { total.min(256) } else { total });
+        let mut stack: Vec<WidgetRef> = starts
             .get(root)
-            .map_or_else(Vec::new, |c| c.iter().rev().copied().collect());
+            .zip(starts.get(root + 1))
+            .and_then(|(&s, &e)| flat.get(s..e))
+            .map(|slice| slice.iter().rev().copied().collect())
+            .unwrap_or_default();
         while let Some(w) = stack.pop() {
             out.push(w);
-            stack.extend(children.get(w.0).into_iter().flatten().rev());
+            if let Some((&s, &e)) = starts.get(w.0).zip(starts.get(w.0 + 1))
+                && s < e
+                && let Some(slice) = flat.get(s..e)
+            {
+                stack.extend(slice.iter().rev().copied());
+            }
         }
         out
     }
@@ -1829,6 +1881,68 @@ mod tests {
         assert_eq!(ui.needed_assets(Presentation::Kontra), [true, true, false]);
         ui.widgets[1].context_menu = Some(WidgetRef(99));
         assert_eq!(ui.validate(), Err(Error::MissingWidget(WidgetRef(99))));
+    }
+
+    #[test]
+    fn draw_order_visible_matches_filtered_csr_order_and_prunes_hidden_subtrees() {
+        let mut ui = Interface::default();
+        ui.pages.push(Page {
+            size: Size {
+                width: 400.,
+                height: 300.,
+            },
+            ..Default::default()
+        });
+        // 0: visible root panel (z = 2)
+        let mut p_vis = Widget::new(
+            "vis_panel",
+            PageRef(0),
+            Rect::new(0, 0, 200, 200),
+            Kind::Panel,
+        );
+        p_vis.z = 2;
+        ui.widgets.push(p_vis);
+        // 1: hidden root panel (z = 1) with unhidden children that must be pruned
+        let mut p_hid = Widget::new(
+            "hid_panel",
+            PageRef(0),
+            Rect::new(0, 0, 200, 200),
+            Kind::Panel,
+        );
+        p_hid.z = 1;
+        p_hid.hidden = true;
+        ui.widgets.push(p_hid);
+        // 2: child of hidden panel (not itself hidden)
+        let mut c_hid = Widget::new(
+            "hid_child",
+            PageRef(0),
+            Rect::new(10, 10, 20, 20),
+            Kind::Label,
+        );
+        c_hid.parent = Some(WidgetRef(1));
+        ui.widgets.push(c_hid);
+        // 3: child of visible panel (z = 5)
+        let mut c_hi = Widget::new("vis_hi", PageRef(0), Rect::new(10, 10, 20, 20), Kind::Label);
+        c_hi.parent = Some(WidgetRef(0));
+        c_hi.z = 5;
+        ui.widgets.push(c_hi);
+        // 4: child of visible panel (z = 1)
+        let mut c_lo = Widget::new("vis_lo", PageRef(0), Rect::new(30, 10, 20, 20), Kind::Label);
+        c_lo.parent = Some(WidgetRef(0));
+        c_lo.z = 1;
+        ui.widgets.push(c_lo);
+
+        for z_order in [ZOrder::default(), ZOrder::Global] {
+            ui.z_order = z_order;
+            let expected: Vec<WidgetRef> = ui
+                .draw_order(PageRef(0))
+                .into_iter()
+                .filter(|&w| ui.visible(w))
+                .collect();
+            assert_eq!(ui.draw_order_visible(PageRef(0)), expected);
+            assert!(!expected.contains(&WidgetRef(1)));
+            assert!(!expected.contains(&WidgetRef(2)));
+        }
     }
 }
 

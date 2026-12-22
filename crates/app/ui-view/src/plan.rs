@@ -6,7 +6,7 @@ use kontra_ui_model::{
     self as model, ImageUse, Interface, Kind, PageRef, Role, WidgetRef, kontakt_picture_frame,
 };
 
-use super::{image_asset, knob_name, readout, stock};
+use super::{image_asset, readout, stock};
 
 /// Whether widget geometry is snapped to whole points or kept subpixel
 /// (single-kit resizable pages share one affine mapping).
@@ -95,6 +95,47 @@ pub(super) fn page_exact<'a>(
     )
 }
 
+/// Projects `page` using a persistent [`crate::PageIndex`] (skipping
+/// `draw_order`, visibility walks, and `page_rect` recomputation).
+pub(super) fn page_with_index<'a>(
+    tree: &'a Interface,
+    index: &crate::PageIndex,
+    bare: bool,
+    scale: f64,
+    (pressed, hovered): (&[WidgetRef], &[WidgetRef]),
+    mode: GeometryMode,
+) -> Option<Page<'a>> {
+    let source = tree.pages.get(index.page.0)?;
+    let above = f64::from(source.background.above);
+    let widgets = index
+        .visible_order
+        .iter()
+        .zip(&index.page_rects)
+        .filter_map(|(&widget_ref, &raw)| {
+            plan_widget(
+                tree,
+                source,
+                above,
+                widget_ref,
+                raw,
+                true,
+                bare,
+                scale,
+                (pressed, hovered),
+                mode,
+            )
+        })
+        .collect();
+    Some(Page {
+        source,
+        size: model::Size {
+            width: source.size.width * scale,
+            height: source.shown_height() * scale,
+        },
+        widgets,
+    })
+}
+
 fn page_impl<'a>(
     tree: &'a Interface,
     page: PageRef,
@@ -105,134 +146,23 @@ fn page_impl<'a>(
 ) -> Option<Page<'a>> {
     let source = tree.pages.get(page.0)?;
     let above = f64::from(source.background.above);
-    let on_page = |r: model::Rect| {
-        r.width > 0.
-            && r.height > 0.
-            && r.x < source.size.width
-            && r.y < source.size.height
-            && r.x + r.width > 0.
-            && r.y + r.height > -above
-    };
     let widgets = tree
         .draw_order(page)
         .into_iter()
         .filter_map(|index| {
             let raw = tree.page_rect(index);
-            let over = hovered.binary_search(&index).is_ok();
-            let w = tree.widgets.get(index.0)?;
-            // KONTRA's control shows the value this picture showed, while
-            // the control is shown.
-            let shown_elsewhere = bare && w.shows.is_some_and(|c| tree.visible(c));
-            // What it spelled stays, as words in its place.
-            let menu = (w.spells.filter(|_| shown_elsewhere)).and_then(|m| tree.widgets.get(m.0));
-            let spelled = menu.map(caption);
-            if (shown_elsewhere && spelled.is_none())
-                || !tree.visible(index)
-                || (!on_page(raw) && tree.scroller(index).is_none())
-            {
-                return None;
-            }
-            let held = pressed.binary_search(&index).is_ok();
-            // A wordless button's picture is its label: it keeps it
-            // (Interface::needed_assets).
-            let bare = bare && !w.label_in_image();
-            let picture = |use_: &ImageUse| {
-                let (path, meta) = image_asset(tree, use_.asset)?;
-                Some(Picture {
-                    use_: *use_,
-                    path,
-                    meta,
-                    frame: frame(w, use_, meta.frames as usize, held, over),
-                    size: picture_size(tree, w, raw, use_, meta, above, scale, mode),
-                })
-            };
-            let mut handles = Vec::new();
-            let mut highlights = Vec::new();
-            let mut faces = Vec::new();
-            for u in &w.images {
-                match u.role {
-                    Role::Handle => handles.push(u),
-                    Role::Highlight => highlights.push(u),
-                    _ => faces.push(u),
-                }
-            }
-            let handle = handles.first().filter(|_| !bare).and_then(|u| picture(u));
-            let highlight = highlights.first().and_then(|u| picture(u));
-            let highlight_alpha = if held {
-                1.0
-            } else if over {
-                0.65
-            } else {
-                0.0
-            };
-            let boost = if held {
-                w.highlight_boost
-            } else if over {
-                (u16::from(w.highlight_boost) * 2 / 3) as u8
-            } else {
-                0
-            };
-            // Under the pointer, the script's hover picture for its state.
-            let hover = if w.number() != 0. {
-                Role::HoverPressed
-            } else {
-                Role::Hover
-            };
-            let shown = (faces.iter())
-                .find(|u| over && u.role == hover)
-                .or(faces.first());
-            let picture = (shown.filter(|u| !bare || !u.role.replaced_by_vector()))
-                .filter(|_| spelled.is_none())
-                .and_then(|u| picture(u));
-            // Spelled in the menu's own font, as the instrument writes it there.
-            let style_ref = resolve_style(menu.unwrap_or(w), held, over);
-            let style = style_ref.and_then(|s| tree.styles.get(s.0));
-            let text_shift = held
-                && w.text_shift_on_press
-                && matches!(w.kind, Kind::Button { .. } | Kind::Switch);
-            let position = w.position();
-            let look = stock::Look::of(
+            plan_widget(
                 tree,
-                w,
-                position,
-                readout(w),
-                knob_name(w),
-                bare,
-                text_shift,
-            );
-            let stock = look.is_none() && stock::shows(tree, w, bare);
-            let words = match spelled {
-                Some(words) => words,
-                None if look.is_some() => String::new(),
-                None => caption(w),
-            };
-            Some(Widget {
+                source,
+                above,
                 index,
-                source: w,
-                rect: if mode == GeometryMode::Snapped {
-                    snapped(raw.x, raw.y + above, raw.width, raw.height, scale)
-                } else {
-                    model::Rect {
-                        x: raw.x * scale,
-                        y: (raw.y + above) * scale,
-                        width: raw.width * scale,
-                        height: raw.height * scale,
-                    }
-                },
-                picture,
-                highlight,
-                highlight_alpha,
-                boost,
-                handle,
-                style_ref,
-                style,
-                text_shift,
-                position,
-                look,
-                stock,
-                words,
+                raw,
+                false,
                 bare,
-            })
+                scale,
+                (pressed, hovered),
+                mode,
+            )
         })
         .collect();
     Some(Page {
@@ -242,6 +172,136 @@ fn page_impl<'a>(
             height: source.shown_height() * scale,
         },
         widgets,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_widget<'a>(
+    tree: &'a Interface,
+    source: &'a model::Page,
+    above: f64,
+    index: WidgetRef,
+    raw: model::Rect,
+    known_visible: bool,
+    bare: bool,
+    scale: f64,
+    (pressed, hovered): (&[WidgetRef], &[WidgetRef]),
+    mode: GeometryMode,
+) -> Option<Widget<'a>> {
+    let on_page = raw.width > 0.
+        && raw.height > 0.
+        && raw.x < source.size.width
+        && raw.y < source.size.height
+        && raw.x + raw.width > 0.
+        && raw.y + raw.height > -above;
+    let over = hovered.binary_search(&index).is_ok();
+    let w = tree.widgets.get(index.0)?;
+    // KONTRA's control shows the value this picture showed, while
+    // the control is shown.
+    let shown_elsewhere = bare && w.shows.is_some_and(|c| tree.visible(c));
+    // What it spelled stays, as words in its place.
+    let menu = (w.spells.filter(|_| shown_elsewhere)).and_then(|m| tree.widgets.get(m.0));
+    let spelled = menu.map(caption);
+    if (shown_elsewhere && spelled.is_none())
+        || (!known_visible && !tree.visible(index))
+        || (!on_page && tree.scroller(index).is_none())
+    {
+        return None;
+    }
+    let held = pressed.binary_search(&index).is_ok();
+    // A wordless button's picture is its label: it keeps it
+    // (Interface::needed_assets).
+    let bare = bare && !w.label_in_image();
+    let picture = |use_: &ImageUse| {
+        let (path, meta) = image_asset(tree, use_.asset)?;
+        Some(Picture {
+            use_: *use_,
+            path,
+            meta,
+            frame: frame(w, use_, meta.frames as usize, held, over),
+            size: picture_size(tree, w, raw, use_, meta, above, scale, mode),
+        })
+    };
+    let handle = w
+        .images
+        .iter()
+        .find(|u| !bare && u.role == Role::Handle)
+        .and_then(picture);
+    let highlight = w
+        .images
+        .iter()
+        .find(|u| u.role == Role::Highlight)
+        .and_then(picture);
+    let highlight_alpha = if held {
+        1.0
+    } else if over {
+        0.65
+    } else {
+        0.0
+    };
+    let boost = if held {
+        w.highlight_boost
+    } else if over {
+        (u16::from(w.highlight_boost) * 2 / 3) as u8
+    } else {
+        0
+    };
+    // Under the pointer, the script's hover picture for its state.
+    let hover = if w.number() != 0. {
+        Role::HoverPressed
+    } else {
+        Role::Hover
+    };
+    let shown = over
+        .then(|| w.images.iter().find(|u| u.role == hover))
+        .flatten()
+        .or_else(|| {
+            w.images
+                .iter()
+                .find(|u| !matches!(u.role, Role::Handle | Role::Highlight))
+        });
+    let picture = (shown.filter(|u| !bare || !u.role.replaced_by_vector()))
+        .filter(|_| spelled.is_none())
+        .and_then(picture);
+    // Spelled in the menu's own font, as the instrument writes it there.
+    let style_ref = resolve_style(menu.unwrap_or(w), held, over);
+    let style = style_ref.and_then(|s| tree.styles.get(s.0));
+    let text_shift =
+        held && w.text_shift_on_press && matches!(w.kind, Kind::Button { .. } | Kind::Switch);
+    let position = w.position();
+    let look = stock::Look::of(tree, w, position, bare, text_shift);
+    let stock = look.is_none() && stock::shows(tree, w, bare);
+    let words = match spelled {
+        Some(words) => words,
+        None if look.is_some() => String::new(),
+        None => caption(w),
+    };
+    Some(Widget {
+        index,
+        source: w,
+        rect: if mode == GeometryMode::Snapped {
+            snapped(raw.x, raw.y + above, raw.width, raw.height, scale)
+        } else {
+            model::Rect {
+                x: raw.x * scale,
+                y: (raw.y + above) * scale,
+                width: raw.width * scale,
+                height: raw.height * scale,
+            }
+        },
+        picture,
+        highlight,
+        highlight_alpha,
+        boost,
+        handle,
+        style_ref,
+        style,
+        text_shift,
+        position,
+        look,
+        stock,
+        words,
+        bare,
     })
 }
 

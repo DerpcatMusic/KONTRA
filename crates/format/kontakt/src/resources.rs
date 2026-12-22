@@ -37,9 +37,45 @@ const COVER_FALLBACK_NAMES: [&str; 12] = [
     "wallpaper.jpg",
 ];
 
+/// Pre-indexed suffix lookup over an `.nkr` archive's member names in archive
+/// order, avoiding repeated sorting and per-entry string allocations on lookups.
+struct NkrIndex {
+    /// Exact stored entry names in [`Archive::members`] order.
+    names: Vec<String>,
+    /// `"/a/b/c.png"` -> first matching index in `names` (first-wins matches `.find`).
+    by_suffix: HashMap<String, usize>,
+}
+
+impl NkrIndex {
+    fn build(archive: &Archive) -> Self {
+        let members: Vec<&ni_file::nkr::Entry> = archive.members().collect();
+        let mut names = Vec::with_capacity(members.len());
+        let mut by_suffix = HashMap::with_capacity(members.len().saturating_mul(3));
+        for entry in members {
+            let idx = names.len();
+            names.push(entry.name.clone());
+            let norm = format!(
+                "/{}",
+                entry.name.replace(['|', '\\'], "/").to_ascii_lowercase()
+            );
+            for (pos, _) in norm.match_indices('/') {
+                by_suffix.entry(norm[pos..].to_owned()).or_insert(idx);
+            }
+        }
+        Self { names, by_suffix }
+    }
+
+    fn find(&self, want: &str) -> Option<&str> {
+        self.by_suffix
+            .get(want)
+            .and_then(|&idx| self.names.get(idx))
+            .map(String::as_str)
+    }
+}
+
 enum Source {
     Loose(PathBuf),
-    Nkr(File, Archive, PathBuf),
+    Nkr(File, Archive, NkrIndex, PathBuf),
     Nicnt(File, NIFileContainer, PathBuf),
     RawNicnt(PathBuf),
 }
@@ -113,7 +149,10 @@ impl Resources {
                     read.map_err(|e| unreadable.push(format!("{}: {e}", p.display())))
                         .ok()
                 })
-                .map(|(f, index)| Source::Nkr(f, index, p.to_path_buf()))
+                .map(|(f, index)| {
+                    let lookup = NkrIndex::build(&index);
+                    Source::Nkr(f, index, lookup, p.to_path_buf())
+                })
         };
 
         // 1. Resolve the instrument's explicit `resource_container_filename`.
@@ -197,7 +236,7 @@ impl Resources {
         if let Some(want_name) = preferred_name
             && !want_name.is_empty()
             && let Some(pos) = archive_sources.iter().position(|s| match s {
-                Source::Nkr(_, _, p) => p
+                Source::Nkr(_, _, _, p) => p
                     .file_name()
                     .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&want_name)),
                 _ => false,
@@ -236,7 +275,7 @@ impl Resources {
     pub fn container_folder(&self) -> Option<PathBuf> {
         let path = match self.sources.first()? {
             Source::Loose(p)
-            | Source::Nkr(_, _, p)
+            | Source::Nkr(_, _, _, p)
             | Source::Nicnt(_, _, p)
             | Source::RawNicnt(p) => p,
         };
@@ -244,6 +283,16 @@ impl Resources {
     }
 
     fn read_direct(&mut self, name: &str) -> Option<Vec<u8>> {
+        self.read_direct_bounded(name, None)
+    }
+
+    /// Reads at most `max_bytes` from `Resources/<name>` without decrypting or
+    /// allocating the rest of large archive members (e.g. PNG/SVG headers).
+    pub fn read_prefix(&mut self, name: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        self.read_direct_bounded(name, Some(max_bytes))
+    }
+
+    fn read_direct_bounded(&mut self, name: &str, max_bytes: Option<usize>) -> Option<Vec<u8>> {
         let normalized = kontra_format::paths::normalize_separators(name);
         let want = format!(
             "/{}",
@@ -252,34 +301,50 @@ impl Resources {
         let matches = |stored: &str| {
             format!("/{}", stored.replace(['|', '\\'], "/").to_ascii_lowercase()).ends_with(&want)
         };
+        let cap_u64 = max_bytes.map_or(LIMIT, |m| (m as u64).min(LIMIT));
         for i in 0..self.sources.len() {
             let found = match self.sources.get_mut(i)? {
                 Source::Loose(dir) => loose_file_or_image_leaf(dir, &normalized)
                     .and_then(|path| File::open(path).ok())
                     .and_then(|f| {
                         let mut bytes = Vec::new();
-                        f.take(LIMIT).read_to_end(&mut bytes).ok()?;
+                        f.take(cap_u64).read_to_end(&mut bytes).ok()?;
                         Some(bytes)
                     }),
                 Source::Nicnt(file, table, _) => table
                     .items
                     .iter()
                     .find(|item| matches(&item.filename))
-                    .and_then(|item| table.read_item(&mut *file, item, LIMIT).ok()),
+                    .and_then(|item| {
+                        let mut bytes = table.read_item(&mut *file, item, LIMIT).ok()?;
+                        if let Some(max) = max_bytes {
+                            bytes.truncate(max);
+                        }
+                        Some(bytes)
+                    }),
                 Source::RawNicnt(_) => None,
-                Source::Nkr(file, archive, _) => {
-                    let Some(entry) = archive.members().find(|e| matches(&e.name)).cloned() else {
+                Source::Nkr(file, archive, index, _) => {
+                    let Some(entry_name) = index.find(&want).map(str::to_owned) else {
                         continue;
                     };
-                    if entry.size > LIMIT {
+                    let Ok(Some(entry)) = archive.member(&mut *file, &entry_name) else {
+                        continue;
+                    };
+                    if max_bytes.is_none() && entry.size > LIMIT {
                         continue;
                     }
                     if entry.encoded && !self.keyed {
                         self.keyed = true;
                         self.key = crate::access::library_key(&self.instrument).ok();
                     }
+                    let max_read = cap_u64 as usize;
                     let found = archive
-                        .read_entry_with_key(&mut *file, &entry.name, self.key.as_deref())
+                        .read_entry_prefix_with_key(
+                            &mut *file,
+                            &entry.name,
+                            max_read,
+                            self.key.as_deref(),
+                        )
                         .ok();
                     // An encrypted archive need not flag its members
                     // (Afflatus, Dolce): a failed read fetches the key once.
@@ -287,7 +352,12 @@ impl Resources {
                         self.keyed = true;
                         self.key = crate::access::library_key(&self.instrument).ok();
                         archive
-                            .read_entry_with_key(&mut *file, &entry.name, self.key.as_deref())
+                            .read_entry_prefix_with_key(
+                                &mut *file,
+                                &entry.name,
+                                max_read,
+                                self.key.as_deref(),
+                            )
                             .ok()
                     } else {
                         found
@@ -301,7 +371,7 @@ impl Resources {
         let wallpaper = self.wallpaper(normalized.strip_prefix("pictures/")?)?;
         let mut bytes = Vec::new();
         let file = File::open(wallpaper).ok()?;
-        file.take(LIMIT).read_to_end(&mut bytes).ok()?;
+        file.take(cap_u64).read_to_end(&mut bytes).ok()?;
         Some(bytes)
     }
 
@@ -425,12 +495,8 @@ impl Resources {
                         keystream: None,
                     })
                 }
-                Source::Nkr(file, archive, path) => {
-                    let Some(member_name) = archive
-                        .members()
-                        .find(|entry| matches(&entry.name))
-                        .map(|entry| entry.name.clone())
-                    else {
+                Source::Nkr(file, archive, index, path) => {
+                    let Some(member_name) = index.find(&want).map(str::to_owned) else {
                         continue;
                     };
                     let Ok(Some(entry)) = archive.member(&mut *file, &member_name) else {
@@ -497,7 +563,7 @@ impl Resources {
                     .iter()
                     .filter_map(|i| inside(&i.filename))
                     .collect(),
-                Source::Nkr(_, archive, _) => {
+                Source::Nkr(_, archive, _, _) => {
                     archive.members().filter_map(|e| inside(&e.name)).collect()
                 }
             };
@@ -520,7 +586,7 @@ impl Resources {
                 Source::Nicnt(_, table, _) => {
                     names.extend(table.items.iter().map(|i| i.filename.clone()))
                 }
-                Source::Nkr(_, archive, _) => {
+                Source::Nkr(_, archive, _, _) => {
                     names.extend(archive.members().map(|e| e.name.clone()))
                 }
             }
@@ -536,7 +602,7 @@ impl Resources {
     /// The `.nkr` archives open here, with their handles and indexes.
     pub(crate) fn opened(&self) -> impl Iterator<Item = (&Path, &File, &Archive)> {
         self.sources.iter().filter_map(|s| match s {
-            Source::Nkr(file, index, path) => Some((path.as_path(), file, index)),
+            Source::Nkr(file, index, _, path) => Some((path.as_path(), file, index)),
             _ => None,
         })
     }
