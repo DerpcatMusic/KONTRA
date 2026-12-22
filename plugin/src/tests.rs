@@ -648,7 +648,7 @@ fn a_preset_picked_in_the_browser_loads_and_plays() {
     assert_eq!(path(&params), Some(presets[next].clone()));
     // The header names the preset by its path, whatever its instrument's
     // own name (a snapshot recalled in place keeps the load).
-    let shown = format!("{:?}", *crate::lock(&params.shared.view));
+    let shown = format!("{:?}", *params.shared.view.load());
     let want = format!("preset: Some({next})");
     assert!(shown.contains(&want), "the header's preset: {shown:.300}");
     browse(kontra_ui::app::Action::Step { part: 0, by: -1 });
@@ -684,7 +684,7 @@ fn a_preset_picked_in_the_browser_loads_and_plays() {
         preset: snap,
     });
     assert_eq!(path(&params), Some(presets[snap].clone()));
-    let shown = format!("{:?}", *crate::lock(&params.shared.view));
+    let shown = format!("{:?}", *params.shared.view.load());
     assert!(
         shown.contains(&format!("preset: Some({snap})")),
         "{shown:.300}"
@@ -979,7 +979,7 @@ fn users_own_preset(params: &KontraParams, library: usize, preset: usize) {
     );
     assert!(!modified);
     let at = listed(&mine).expect("listed with its library");
-    let shown = format!("{:?}", *crate::lock(&params.shared.view));
+    let shown = format!("{:?}", *params.shared.view.load());
     assert!(
         shown.contains(&format!("preset: Some({at})")),
         "{shown:.300}"
@@ -1367,11 +1367,11 @@ fn reopened_editor_waits_for_a_fresh_snapshot_even_when_the_rack_is_unchanged() 
     {
         let _rack = crate::lock(&params.shared.rack);
         params.shared.open_editor();
-        assert!(!crate::lock(&params.shared.view).ready());
+        assert!(!params.shared.view.is_ready());
     }
 
     Tick.run(&params);
-    assert!(crate::lock(&params.shared.view).ready());
+    assert!(params.shared.view.is_ready());
     assert!(
         params.shared.dirty.load(Ordering::Acquire),
         "a fresh snapshot must draw even if the rack did not change"
@@ -2699,7 +2699,7 @@ fn folder_picker_error_surfaces_as_a_visible_notice() {
     assert!(!params.shared.has_pending_work());
     assert!(params.shared.dirty.load(Ordering::Acquire));
 
-    let view = crate::lock(&params.shared.view);
+    let view = params.shared.view.load();
     assert!(
         view.reports()
             .iter()
@@ -3004,7 +3004,7 @@ fn the_tick_returns_while_a_load_waits_on_the_disk() {
     assert!(
         part.is_some(),
         "the part is in: {:?}",
-        crate::lock(&params.shared.view).reports()
+        params.shared.view.load().reports()
     );
 }
 
@@ -3734,9 +3734,12 @@ fn capture_flushes_pending_envelope_and_edit_requests_before_saving() {
     let (params, _dsp) = activate("");
     {
         let mut reqs = crate::lock(&params.shared.requests);
-        reqs.push(crate::Request::Load {
-            part: Some(0),
-            path: ds_path.clone(),
+        reqs.push(crate::QueuedRequest {
+            rev: 0,
+            req: crate::Request::Load {
+                part: Some(0),
+                path: ds_path.clone(),
+            },
         });
     }
     Tick.run(&params);
@@ -3744,26 +3747,32 @@ fn capture_flushes_pending_envelope_and_edit_requests_before_saving() {
     // Queue envelope edits WITHOUT calling `Tick.run` first, then invoke `capture()`.
     {
         let mut reqs = crate::lock(&params.shared.requests);
-        reqs.push(crate::Request::Ui(crate::editor::Edit {
-            slot: Some(0),
-            seq: 1,
-            action: kontra_ui::app::Action::Sound {
-                part: 0,
-                group: None,
-                param: kontra_ui::app::Param::Attack,
-                value: 0.008,
-            },
-        }));
-        reqs.push(crate::Request::Ui(crate::editor::Edit {
-            slot: Some(0),
-            seq: 2,
-            action: kontra_ui::app::Action::Sound {
-                part: 0,
-                group: None,
-                param: kontra_ui::app::Param::Release,
-                value: 0.12,
-            },
-        }));
+        reqs.push(crate::QueuedRequest {
+            rev: 0,
+            req: crate::Request::Ui(crate::editor::Edit {
+                slot: Some(0),
+                seq: 1,
+                action: kontra_ui::app::Action::Sound {
+                    part: 0,
+                    group: None,
+                    param: kontra_ui::app::Param::Attack,
+                    value: 0.008,
+                },
+            }),
+        });
+        reqs.push(crate::QueuedRequest {
+            rev: 0,
+            req: crate::Request::Ui(crate::editor::Edit {
+                slot: Some(0),
+                seq: 2,
+                action: kontra_ui::app::Action::Sound {
+                    part: 0,
+                    group: None,
+                    param: kontra_ui::app::Param::Release,
+                    value: 0.12,
+                },
+            }),
+        });
     }
     params.capture();
 
@@ -3834,7 +3843,7 @@ fn pre_activate_editor_initializes_rack_loads_parts_and_adopts_or_migrates_on_ac
             "pre-activate Tick::run must lazily initialize Rack and parked RackAudio"
         );
         assert!(
-            crate::lock(&params.shared.view).ready(),
+            params.shared.view.is_ready(),
             "editor Snapshot must become ready before activate()"
         );
 
@@ -3850,7 +3859,7 @@ fn pre_activate_editor_initializes_rack_loads_parts_and_adopts_or_migrates_on_ac
         Tick.run(&params);
 
         {
-            let view = crate::lock(&params.shared.view);
+            let view = params.shared.view.load();
             assert!(view.ready());
             let rack_guard = crate::lock(&params.shared.rack);
             let rack = rack_guard.as_ref().unwrap();
@@ -3978,7 +3987,7 @@ fn suspended_process_retains_optimistic_mine_edits_past_300ms_and_coalesces_pend
     settle(&params, &mut dsp);
 
     let knob_idx = {
-        let view = crate::lock(&params.shared.view);
+        let view = params.shared.view.load();
         let rack = crate::lock(&params.shared.rack);
         drop(view);
         rack.as_ref().unwrap().parts()[0]
@@ -4037,7 +4046,7 @@ fn suspended_process_retains_optimistic_mine_edits_past_300ms_and_coalesces_pend
 
     // 450 ms (> 250 ms HOLD) passes with `audio_epoch` still stationary: must NOT snap back!
     {
-        let view = crate::lock(&params.shared.view);
+        let view = params.shared.view.load();
         let released = mine.prune(
             &view.parts,
             view.applied,
@@ -4055,7 +4064,7 @@ fn suspended_process_retains_optimistic_mine_edits_past_300ms_and_coalesces_pend
     let resumed_epoch = params.shared.audio_epoch.load(Ordering::Acquire);
     assert!(resumed_epoch >= frozen_epoch + 2);
     {
-        let view = crate::lock(&params.shared.view);
+        let view = params.shared.view.load();
         let released = mine.prune(
             &view.parts,
             view.applied,
@@ -4091,7 +4100,7 @@ fn suspended_process_retains_optimistic_mine_edits_past_300ms_and_coalesces_pend
         },
     );
     {
-        let view = crate::lock(&params.shared.view);
+        let view = params.shared.view.load();
         // Stationary for 400 ms: still held.
         assert!(
             mine.prune(
@@ -4168,4 +4177,694 @@ fn standalone_tempo_override_drives_groove_time_without_changing_daw_tempo() {
     fresh.standalone.store(true, Ordering::Relaxed);
     assert_eq!(fresh.effective_tempo(140.0), 140.0);
     assert_eq!(fresh.manual_bpm(), 140.0);
+}
+
+#[test]
+fn capture_during_inflight_load_is_bounded_and_preserves_recent_edits_roundtrip() {
+    use kontra_ui::app::{Action, Param};
+
+    let dir = std::env::temp_dir().join(format!(
+        "kontra_capture_journal_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sfz_a = dir.join("part_a.sfz");
+    let sfz_b = dir.join("part_b.sfz");
+    std::fs::write(&sfz_a, "<region> sample=*sine key=60\n").unwrap();
+    std::fs::write(&sfz_b, "<region> sample=*saw key=64\n").unwrap();
+
+    // Start with part 0 committed in the rack and StateJournal.
+    let initial = Saved::new(vec![SavedPart::new(
+        0,
+        sfz_a.clone(),
+        kontra_host::rack::Mix::DEFAULT,
+    )])
+    .write();
+    let (params, _dsp) = activate(&initial);
+    assert!(
+        crate::lock(&params.shared.rack).as_ref().unwrap().parts()[0].is_some(),
+        "part 0 loaded before slow load starts"
+    );
+
+    // Case 1: Slow load holds the rack with `gate.holding = true` while user makes
+    // mix, routing, note-length, sound, console, and queued Load edits.
+    {
+        let held = crate::lock(&params.shared.rack);
+        params.shared.gate.set_holding(true);
+
+        params.shared.request_ui(crate::editor::Edit {
+            slot: Some(0),
+            action: Action::Volume(0, -6.0),
+            seq: 0,
+        });
+        params.shared.request_ui(crate::editor::Edit {
+            slot: Some(0),
+            action: Action::Pan(0, 0.35),
+            seq: 0,
+        });
+        params.shared.request_ui(crate::editor::Edit {
+            slot: Some(0),
+            action: Action::Channel(0, 4),
+            seq: 0,
+        });
+        params.shared.request_ui(crate::editor::Edit {
+            slot: Some(0),
+            action: Action::Output(0, 3),
+            seq: 0,
+        });
+        params.shared.request_ui(crate::editor::Edit {
+            slot: Some(0),
+            action: Action::Mute(0, true),
+            seq: 0,
+        });
+        params.shared.request_ui(crate::editor::Edit {
+            slot: Some(0),
+            action: Action::NoteLength(0, true),
+            seq: 0,
+        });
+        params.shared.request_ui(crate::editor::Edit {
+            slot: Some(0),
+            action: Action::Sound {
+                part: 0,
+                group: Some(0),
+                param: Param::Attack,
+                value: 0.042,
+            },
+            seq: 0,
+        });
+        params.shared.request_ui(crate::editor::Edit {
+            slot: None,
+            action: Action::ConsoleVolume {
+                channel: 0,
+                db: -3.0,
+            },
+            seq: 0,
+        });
+        params.shared.request(crate::Request::Load {
+            part: Some(1),
+            path: sfz_b.clone(),
+        });
+        params.shared.request_ui(crate::editor::Edit {
+            slot: Some(1),
+            action: Action::Pan(1, -0.5),
+            seq: 0,
+        });
+
+        let t0 = std::time::Instant::now();
+        params.capture();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "capture() with holding slow load took {elapsed:?} (>= 50 ms)"
+        );
+        params.shared.gate.set_holding(false);
+        drop(held);
+    }
+
+    let json = params.saved.read().unwrap().clone();
+    let captured = Saved::parse(&json).expect("valid captured JSON");
+    assert_eq!(
+        captured.parts.len(),
+        2,
+        "must preserve part 0 and queued part 1 load"
+    );
+    let p0 = captured
+        .parts
+        .iter()
+        .find(|p| p.part == 0)
+        .expect("part 0 present");
+    assert!((p0.gain - moose::prelude::db_to_linear(-6.0)).abs() < 1e-4);
+    assert!((p0.pan - 0.35).abs() < 1e-4);
+    assert_eq!(p0.channel, 4);
+    assert_eq!(p0.output, 2);
+    assert!(p0.mute);
+    assert!(p0.note_length);
+    assert!(
+        p0.sound_edits.iter().any(|e| e.group == Some(0)
+            && e.param == kontra_host::sound::Param::Attack
+            && (e.value - 0.042).abs() < 1e-6),
+        "pending sound edit lost: {:?}",
+        p0.sound_edits
+    );
+    let p1 = captured
+        .parts
+        .iter()
+        .find(|p| p.part == 1)
+        .expect("part 1 present");
+    assert_eq!(p1.path, sfz_b);
+    assert!((p1.pan - (-0.5)).abs() < 1e-4);
+    assert!(
+        captured
+            .console_channels
+            .iter()
+            .any(|c| c.index == 0 && (c.volume_db - (-3.0)).abs() < 1e-4),
+        "pending console volume edit lost: {:?}",
+        captured.console_channels
+    );
+
+    // Round-trip into a fresh plugin instance and verify both parts & edits restore.
+    let (reloaded, _dsp2) = activate(&json);
+    let rack_guard = crate::lock(&reloaded.shared.rack);
+    let rack = rack_guard.as_ref().unwrap();
+    let rp0 = rack.parts()[0].as_ref().expect("restored part 0");
+    assert!((rp0.mix.gain - moose::prelude::db_to_linear(-6.0)).abs() < 1e-4);
+    assert!((rp0.mix.pan - 0.35).abs() < 1e-4);
+    assert_eq!(rp0.mix.channel, 4);
+    assert_eq!(rp0.mix.output, 2);
+    assert!(rp0.mute);
+    assert!(rp0.note_length);
+    let rp1 = rack.parts()[1].as_ref().expect("restored part 1");
+    assert!((rp1.mix.pan - (-0.5)).abs() < 1e-4);
+    drop(rack_guard);
+
+    // Case 2: Rack mutex held WITHOUT `gate.holding` (e.g. wedged thread):
+    // `capture()` waits at most `CAPTURE_LOCK_WAIT` (35 ms) rather than
+    // deadlocking on `held` (held by this thread), and still preserves edits.
+    // Allow generous OS scheduling headroom under loaded CI runners.
+    {
+        let held = crate::lock(&params.shared.rack);
+        params.shared.request_ui(crate::editor::Edit {
+            slot: Some(0),
+            action: Action::Solo(0, true),
+            seq: 0,
+        });
+        let t0 = std::time::Instant::now();
+        params.capture();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "capture() on non-holding contended rack took {elapsed:?} (>= 250 ms)"
+        );
+        drop(held);
+    }
+    let captured2 = Saved::parse(&params.saved.read().unwrap()).expect("valid JSON");
+    assert!(
+        captured2
+            .parts
+            .iter()
+            .find(|p| p.part == 0)
+            .expect("part 0")
+            .solo,
+        "solo edit made during contended rack must be preserved"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_with_pending_load_does_not_run_tick_and_preserves_causal_order() {
+    use kontra_ui::app::Action;
+
+    let dir = std::env::temp_dir().join(format!(
+        "kontra_capture_causal_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sfz_a = dir.join("old.sfz");
+    let sfz_b = dir.join("new.sfz");
+    std::fs::write(&sfz_a, "<region> sample=*sine key=60\n").unwrap();
+    std::fs::write(&sfz_b, "<region> sample=*saw key=64\n").unwrap();
+
+    let initial = Saved::new(vec![SavedPart::new(
+        0,
+        sfz_a.clone(),
+        kontra_host::rack::Mix::DEFAULT,
+    )])
+    .write();
+    let (params, _dsp) = activate(&initial);
+
+    // Queue a replacement load on part 0 followed by a pan edit targeting the NEW part.
+    params.shared.request(crate::Request::Load {
+        part: Some(0),
+        path: sfz_b.clone(),
+    });
+    params.shared.request_ui(crate::editor::Edit {
+        slot: Some(0),
+        action: Action::Pan(0, 0.75),
+        seq: 0,
+    });
+
+    params.capture();
+    // `capture()` must NOT have executed `Tick::run` synchronously, so the old
+    // instrument is still in the live rack while the captured JSON records the
+    // queued replacement AND the post-load pan edit in exact causal order.
+    {
+        let rack = crate::lock(&params.shared.rack);
+        let live_path = rack.as_ref().unwrap().parts()[0]
+            .as_ref()
+            .and_then(|p| p.path.as_ref())
+            .cloned();
+        assert_eq!(
+            live_path.as_deref(),
+            Some(sfz_a.as_path()),
+            "capture() must not run Tick synchronously to execute Request::Load"
+        );
+    }
+    let captured = Saved::parse(&params.saved.read().unwrap()).expect("valid JSON");
+    assert_eq!(captured.parts.len(), 1);
+    assert_eq!(captured.parts[0].path, sfz_b);
+    assert!((captured.parts[0].pan - 0.75).abs() < 1e-4);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn j2_contended_capture_with_empty_pending_still_persists_committed_base() {
+    let dir = std::env::temp_dir().join(format!(
+        "kontra_j2_capture_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sfz = dir.join("committed.sfz");
+    std::fs::write(&sfz, "<region> sample=*sine key=60\n").unwrap();
+
+    // Activate empty (so `params.saved` is initially empty), then load part 0
+    // via `Request::Load` + `Tick.run` WITHOUT calling `capture()` yet.
+    let (params, _dsp) = activate("");
+    params.shared.request(crate::Request::Load {
+        part: Some(0),
+        path: sfz.clone(),
+    });
+    Tick.run(&params);
+    assert!(
+        crate::lock(&params.shared.state_journal).pending.is_empty(),
+        "Tick.run must have consumed the Load into journal.base"
+    );
+
+    // Clear `params.saved` to simulate stale/empty host buffer before contention.
+    *params.saved.write().unwrap() = String::new();
+
+    // Hold `rack` with `gate.holding = true` and `pending` empty.
+    let held = crate::lock(&params.shared.rack);
+    params.shared.gate.set_holding(true);
+    let t0 = std::time::Instant::now();
+    params.capture();
+    let elapsed = t0.elapsed();
+    params.shared.gate.set_holding(false);
+    drop(held);
+
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "capture() stalled for {elapsed:?}"
+    );
+    let captured = Saved::parse(&params.saved.read().unwrap()).expect("valid JSON");
+    assert_eq!(captured.parts.len(), 1, "committed base must not be lost");
+    assert_eq!(captured.parts[0].path, sfz);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn j4_build_rack_retains_deferred_pending_edits_across_rate_change() {
+    use kontra_ui::app::Action;
+
+    let dir = std::env::temp_dir().join(format!(
+        "kontra_j4_build_rack_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sfz_a = dir.join("old.sfz");
+    let sfz_b = dir.join("new.sfz");
+    std::fs::write(&sfz_a, "<region> sample=*sine key=60\n").unwrap();
+    std::fs::write(&sfz_b, "<region> sample=*saw key=64\n").unwrap();
+
+    let initial = Saved::new(vec![SavedPart::new(
+        0,
+        sfz_a,
+        kontra_host::rack::Mix::DEFAULT,
+    )])
+    .write();
+    let (params, dsp) = activate(&initial);
+
+    // Queue a Load followed by a Pan edit BEFORE triggering a 48k -> 96k rebuild.
+    params.shared.request(crate::Request::Load {
+        part: Some(0),
+        path: sfz_b.clone(),
+    });
+    params.shared.request_ui(crate::editor::Edit {
+        slot: Some(0),
+        action: Action::Pan(0, 0.6),
+        seq: 0,
+    });
+
+    <Kontra as Plugin>::deactivate(dsp);
+    let init_cx = InitContext::new(None);
+    let _dsp2 = <Kontra as Plugin>::activate(&params, &AudioConfig::new(96_000.0, BLOCK), &init_cx)
+        .expect("reactivate at 96 kHz");
+
+    assert!(
+        !crate::lock(&params.shared.state_journal).pending.is_empty(),
+        "build_rack must retain journal.pending entries for deferred Load + Ui edits"
+    );
+    params.capture();
+    let captured = Saved::parse(&params.saved.read().unwrap()).expect("valid JSON");
+    assert_eq!(captured.parts.len(), 1);
+    assert_eq!(captured.parts[0].path, sfz_b);
+    assert!((captured.parts[0].pan - 0.6).abs() < 1e-4);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn j1_j5_coalesced_deferred_edits_do_not_leak_and_wake_tick_after_restore() {
+    use kontra_ui::app::Action;
+    use std::sync::mpsc;
+
+    let dir = std::env::temp_dir().join(format!(
+        "kontra_j1_j5_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fifo = dir.join("slow.nkm");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let (params, _dsp) = activate("");
+    let (wake_tx, wake_rx) = mpsc::channel();
+    if let Some(rack) = crate::lock(&params.shared.rack).as_mut() {
+        rack.load_in_background(move || {
+            let _ = wake_tx.send(());
+        });
+    }
+
+    // Queue an async restore whose `multi_scripts` open blocks on the FIFO so
+    // `rack.has_pending_restore()` stays true across the first `Tick.run()`.
+    let mut saved = Saved::new(Vec::new());
+    saved.multi = Some(fifo.clone());
+    *params.saved.write().unwrap() = saved.write();
+    params.restore();
+
+    // Drag ConsoleVolume 5× during the pending restore so `coalesce_queued_requests`
+    // collapses all 5 entries into one `revs = [r1, r2, r3, r4, r5]`.
+    for db in [-10.0, -8.0, -6.0, -4.0, -2.0] {
+        params.shared.request_ui(crate::editor::Edit {
+            slot: None,
+            action: Action::ConsoleVolume { channel: 0, db },
+            seq: 0,
+        });
+    }
+    Tick.run(&params);
+    assert!(
+        crate::lock(&params.shared.rack)
+            .as_ref()
+            .unwrap()
+            .has_pending_restore(),
+        "FIFO must hold restore on background loader thread"
+    );
+    // J1: only the final coalesced revision (`-2.0 dB`) remains in `journal.pending`.
+    assert_eq!(
+        crate::lock(&params.shared.state_journal).pending.len(),
+        1,
+        "superseded coalesced revisions must be pruned immediately when deferred"
+    );
+    params.capture();
+    let mid = Saved::parse(&params.saved.read().unwrap()).expect("valid JSON");
+    assert!(
+        mid.console_channels
+            .iter()
+            .any(|c| c.index == 0 && (c.volume_db - (-2.0)).abs() < 1e-4),
+        "mid-restore capture must keep final -2.0 dB value, got {:?}",
+        mid.console_channels
+    );
+
+    // Unblock the FIFO (empty bytes cause immediate multi_scripts parse error & finish).
+    while wake_rx.try_recv().is_ok() {}
+    let fifo_writer = std::thread::spawn(move || {
+        let _ = std::fs::write(&fifo, b"");
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if wake_rx.recv_timeout(Duration::from_millis(20)).is_ok() {
+            break;
+        }
+    }
+    let _ = fifo_writer.join();
+
+    // Wait until the restore job finishes and verify Tick wakes for deferred work (J5).
+    params
+        .shared
+        .pending_tick
+        .store(false, std::sync::atomic::Ordering::Release);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline
+        && crate::lock(&params.shared.rack)
+            .as_ref()
+            .unwrap()
+            .has_pending_restore()
+    {
+        Tick.run(&params);
+        std::thread::yield_now();
+    }
+    assert!(
+        !crate::lock(&params.shared.rack)
+            .as_ref()
+            .unwrap()
+            .has_pending_restore()
+    );
+    // J5: either the follow-up wake flag fired or the deferred edit already ran
+    // on the same tick after top-of-tick `finish_loads()` drained the restore.
+    assert!(
+        params
+            .shared
+            .pending_tick
+            .load(std::sync::atomic::Ordering::Acquire)
+            || crate::lock(&params.shared.requests).is_empty(),
+        "Tick must wake itself when deferred_after_restore becomes runnable (J5)"
+    );
+    Tick.run(&params);
+    assert!(
+        crate::lock(&params.shared.state_journal).pending.is_empty(),
+        "journal.pending must be empty once deferred coalesced edit runs (J1)"
+    );
+    params.capture();
+    let final_saved = Saved::parse(&params.saved.read().unwrap()).expect("valid JSON");
+    assert!(
+        final_saved
+            .console_channels
+            .iter()
+            .any(|c| c.index == 0 && (c.volume_db - (-2.0)).abs() < 1e-4),
+        "final captured console volume must be -2.0 dB, got {:?}",
+        final_saved.console_channels
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stale_capture_does_not_overwrite_newer_tick_base() {
+    use kontra_ui::app::Action;
+    use std::sync::{Arc, mpsc};
+
+    let dir = std::env::temp_dir().join(format!(
+        "kontra_base_gen_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sfz = dir.join("base.sfz");
+    std::fs::write(&sfz, "<region> sample=*sine key=60\n").unwrap();
+
+    let initial = Saved::new(vec![SavedPart::new(
+        0,
+        sfz,
+        kontra_host::rack::Mix::DEFAULT,
+    )])
+    .write();
+    let (params, _dsp) = activate(&initial);
+    let params = Arc::new(params);
+    // Ensure the initial restore has landed completely before testing the gap.
+    let restore_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < restore_deadline
+        && crate::lock(&params.shared.state_journal).restore_pending
+    {
+        Tick.run(&params);
+        std::thread::yield_now();
+    }
+    assert!(
+        !crate::lock(&params.shared.state_journal).restore_pending,
+        "initial restore must finish before capture gap test"
+    );
+
+    // Queue an edit that `capture()` itself will apply before dropping `rack`.
+    params.shared.request_ui(crate::editor::Edit {
+        slot: Some(0),
+        action: Action::Volume(0, -3.0),
+        seq: 0,
+    });
+
+    // Deterministic channel-synchronized interleaving: pause `capture()` right
+    // after it drops `rack_guard` and before it locks `requests -> state_journal`,
+    // while a worker thread runs `Tick::run()` to apply `Pan(0, 0.75)` and commit
+    // a newer `journal.base` (pruning `Pan` from `pending`).
+    let params_bg = Arc::clone(&params);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    *crate::lock(&params.shared.capture_gap_hook) = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker must finish Tick::run within 5s");
+    }));
+
+    let worker = std::thread::spawn(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("capture() must enter gap hook within 5s");
+        params_bg.shared.request_ui(crate::editor::Edit {
+            slot: Some(0),
+            action: Action::Pan(0, 0.75),
+            seq: 0,
+        });
+        Tick.run(&params_bg);
+        // `Tick::run()` pruned its own `Pan` revision and committed `pan = 0.75`;
+        // only `capture()`'s in-flight `Volume` revision remains until `capture()` resumes.
+        let (pending_len, base_pan) = {
+            let j = crate::lock(&params_bg.shared.state_journal);
+            (j.pending.len(), j.base.parts[0].pan)
+        };
+        let _ = done_tx.send(());
+        assert_eq!(
+            pending_len, 1,
+            "Tick::run must prune Pan while leaving capture()'s unpruned Volume rev"
+        );
+        assert!(
+            (base_pan - 0.75).abs() < 1e-4,
+            "Tick::run must have committed pan=0.75 before capture() resumed, got {base_pan}"
+        );
+    });
+
+    params.capture();
+    worker.join().expect("worker thread panicked");
+    assert!(
+        crate::lock(&params.shared.state_journal).pending.is_empty(),
+        "capture() must finish pruning its own applied Volume rev"
+    );
+
+    let saved = Saved::parse(&params.saved.read().unwrap()).expect("valid JSON");
+    assert_eq!(saved.parts.len(), 1);
+    let expected_gain = 10.0_f32.powf(-3.0 / 20.0);
+    assert!(
+        (saved.parts[0].gain - expected_gain).abs() < 1e-3,
+        "capture()'s own -3 dB edit must survive, got gain={}",
+        saved.parts[0].gain
+    );
+    assert!(
+        (saved.parts[0].pan - 0.75).abs() < 1e-4,
+        "newer Tick::run() pan=0.75 must NOT be overwritten by stale capture(), got pan={}",
+        saved.parts[0].pan
+    );
+
+    // Subsequent fallback capture must still see the newer base (not stale pre-Tick snapshot).
+    let journal_base_pan = crate::lock(&params.shared.state_journal).base.parts[0].pan;
+    assert!(
+        (journal_base_pan - 0.75).abs() < 1e-4,
+        "journal.base must retain pan=0.75, got {journal_base_pan}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn overlay_preserves_edit_undo_redo_and_toggle_ab_while_rack_locked() {
+    use kontra_protocol::edit::EditOp;
+
+    let dir = std::env::temp_dir().join(format!(
+        "kontra_overlay_edit_history_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sfz = dir.join("edited.sfz");
+    std::fs::write(&sfz, "<region> sample=*sine key=60\n").unwrap();
+
+    let initial = Saved::new(vec![SavedPart::new(
+        0,
+        sfz,
+        kontra_host::rack::Mix::DEFAULT,
+    )])
+    .write();
+    let (params, _dsp) = activate(&initial);
+
+    let op1 = EditOp::SetInstrumentMix {
+        volume_db: -4.0,
+        pan: 0.25,
+        tune_semitones: 0.0,
+    };
+    let op2 = EditOp::SetInstrumentMix {
+        volume_db: -1.5,
+        pan: -0.5,
+        tune_semitones: 2.0,
+    };
+
+    // Hold `rack` so every `capture()` takes the non-blocking journal fallback path.
+    let held = crate::lock(&params.shared.rack);
+    params.shared.gate.set_holding(true);
+
+    // Edit (tx_id=7 coalesced) -> Undo -> Redo -> ToggleAb -> ToggleAb.
+    params.shared.request(crate::Request::Edit {
+        part: 0,
+        tx_id: 7,
+        op: op1,
+    });
+    params.shared.request(crate::Request::Edit {
+        part: 0,
+        tx_id: 7,
+        op: op2.clone(),
+    });
+    params.shared.request(crate::Request::UndoEdit(0));
+    params.capture();
+    let after_undo = Saved::parse(&params.saved.read().unwrap()).expect("valid JSON");
+    assert!(
+        after_undo.parts[0].editor_ops.is_empty(),
+        "UndoEdit must pop the coalesced Edit tx, got {:?}",
+        after_undo.parts[0].editor_ops
+    );
+
+    params.shared.request(crate::Request::RedoEdit(0));
+    params.capture();
+    let after_redo = Saved::parse(&params.saved.read().unwrap()).expect("valid JSON");
+    assert_eq!(
+        after_redo.parts[0].editor_ops,
+        vec![op2.clone()],
+        "RedoEdit must restore the coalesced EditOp on fallback capture()"
+    );
+
+    params.shared.request(crate::Request::ToggleAb(0));
+    params.capture();
+    let after_ab_orig = Saved::parse(&params.saved.read().unwrap()).expect("valid JSON");
+    assert!(
+        after_ab_orig.parts[0].editor_ops.is_empty(),
+        "ToggleAb to Original must hide active editor_ops"
+    );
+
+    params.shared.request(crate::Request::ToggleAb(0));
+    params.capture();
+    let after_ab_edit = Saved::parse(&params.saved.read().unwrap()).expect("valid JSON");
+    assert_eq!(
+        after_ab_edit.parts[0].editor_ops,
+        vec![op2],
+        "second ToggleAb must restore active editor_ops"
+    );
+
+    params.shared.gate.set_holding(false);
+    drop(held);
+    let _ = std::fs::remove_dir_all(&dir);
 }

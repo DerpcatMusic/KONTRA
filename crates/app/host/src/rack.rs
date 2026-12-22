@@ -14,7 +14,7 @@ pub use kontra_engine::{Event, HostNote, HostPattern, NoteExpression, Plan, Rend
 pub use kontra_lua::nui::DragPhase as NuiDragPhase;
 pub use kontra_protocol::Meters;
 use kontra_protocol::{MAX_PARTS, MeterCells, Ring, StatCells, Stats};
-pub use kontra_stream::{Store, StoreConfig};
+pub use kontra_stream::{Store, StoreConfig, StreamStats};
 use kontra_ui_model::UiModifiers;
 
 use crate::persist::Capture;
@@ -524,6 +524,8 @@ pub(crate) struct Built {
     ample_face: Option<kontra_ui_model::Interface>,
     /// A saved project's group levels; empty for a fresh load.
     levels: Vec<kontra_engine::Level>,
+    /// Missing-sample relink offers precomputed off the rack lock by the loader thread.
+    offers: Option<loader::MissingOffers>,
 }
 
 fn is_ample_source(path: &Path) -> bool {
@@ -1281,10 +1283,25 @@ impl Rack {
     /// When the file is not readable or `part` is past the rack.
     pub fn load(&mut self, part: usize, path: &Path) -> Result<(), crate::Error> {
         check_part(part)?;
-        let path = &crate::relink::resolve(&self.libraries, path, &[]);
         if let Some(progress) = self.store.progress() {
             progress.begin();
         }
+        if self.background_loads() {
+            let own = self.snapshot_bases.get(part).cloned().flatten();
+            let bases = own
+                .into_iter()
+                .chain(self.snapshot_bases.iter().flatten().cloned())
+                .collect();
+            let preset_hint = self.preset_hint(part).map(Box::new);
+            let mut job = loader::Job::new(part, path.to_owned());
+            job.kind = loader::JobKind::Load {
+                restore: None,
+                bases,
+                preset_hint,
+            };
+            return self.post(job);
+        }
+        let path = &crate::relink::resolve(&self.libraries, path, &[]);
         if let Some(done) = self.load_preset(part, path) {
             return done;
         }
@@ -1293,10 +1310,15 @@ impl Rack {
         }
         let mut job = loader::Job::new(part, path.to_owned());
         let own = self.snapshot_bases.get(part).cloned().flatten();
-        job.bases = own
+        let bases = own
             .into_iter()
             .chain(self.snapshot_bases.iter().flatten().cloned())
             .collect();
+        job.kind = loader::JobKind::Load {
+            restore: None,
+            bases,
+            preset_hint: None,
+        };
         self.post(job)
     }
 
@@ -1874,9 +1896,62 @@ impl Rack {
         self.multi.as_deref()
     }
 
+    fn install_prepared_multi(
+        &mut self,
+        prepared: loader::PreparedMulti,
+    ) -> Result<(), crate::Error> {
+        self.install_built_multi_scripts(
+            Some(&prepared.path),
+            prepared.multi_engine,
+            prepared.multi_notices,
+        );
+        self.apply_multi_metadata(&prepared.outputs, prepared.midi_ports);
+        self.notices.extend(prepared.failed);
+        let first_at = prepared.slots.first().map(|s| s.at);
+        for slot in prepared.slots {
+            if Some(slot.at) != first_at {
+                self.supersede(Some(slot.at));
+            }
+            self.install_built(
+                slot.at,
+                slot.built,
+                Some(slot.own),
+                &crate::state::LiveSlots::default(),
+                BTreeMap::new(),
+            )?;
+            if let Some(slot_bank) = self.banks.get_mut(slot.at) {
+                *slot_bank = slot.bank;
+            }
+            if let Some(flag) = self.channels.has_bank.get(slot.at) {
+                flag.store(
+                    self.banks.get(slot.at).is_some_and(Option::is_some),
+                    Ordering::Release,
+                );
+            }
+            if let Some(mix) = self.part(slot.at).map(|p| p.mix) {
+                self.set_mix(
+                    slot.at,
+                    Mix {
+                        channel: slot.channel,
+                        output: slot.output,
+                        ..mix
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Sets the multi whose multi script runs in front of the rack's parts.
     pub fn set_multi(&mut self, path: Option<&Path>) {
         if self.multi.as_deref() == path {
+            return;
+        }
+        if let Some(p) = path
+            && self.background_loads()
+        {
+            self.multi = Some(p.to_owned());
+            let _ = self.post_multi_scripts(p.to_owned());
             return;
         }
         let scripts = match path.map(kontra_format_kontakt::multi_scripts) {
@@ -1887,6 +1962,7 @@ impl Rack {
             }
             None => Vec::new(),
         };
+        let _ = self.next_multi_gen();
         self.install_multi_scripts(path, scripts);
     }
 
@@ -1912,27 +1988,45 @@ impl Rack {
         self.install_multi_scripts(None, scripts);
     }
 
-    fn install_multi_scripts(&mut self, path: Option<&Path>, scripts: Vec<ir::Script>) {
+    pub(crate) fn build_multi_engine(
+        rate: u32,
+        store: &mut Store,
+        scripts: Vec<ir::Script>,
+    ) -> (Option<Box<Engine>>, Vec<String>) {
+        if scripts.is_empty() {
+            return (None, Vec::new());
+        }
+        let instrument = ir::Instrument {
+            name: "Multi script".into(),
+            scripts,
+            ..ir::Instrument::DEFAULT
+        };
+        let loaded = crate::instrument::build(instrument, rate, store);
+        let notices = loaded
+            .diagnostics
+            .iter()
+            .filter(|d| d.impact == ir::Impact::Broken)
+            .map(|d| format!("multi script: {}: {}", d.feature, d.detail))
+            .collect();
+        let mut engine = Engine::new(Arc::new(loaded.plan), store.client(), rate);
+        requests::init_tables(&mut engine, &store.client());
+        (Some(Box::new(engine)), notices)
+    }
+
+    pub(crate) fn install_built_multi_scripts(
+        &mut self,
+        path: Option<&Path>,
+        engine: Option<Box<Engine>>,
+        notices: Vec<String>,
+    ) {
         self.multi = path.map(Path::to_owned);
-        let engine = (!scripts.is_empty()).then(|| {
-            let instrument = ir::Instrument {
-                name: "Multi script".into(),
-                scripts,
-                ..ir::Instrument::DEFAULT
-            };
-            let loaded = crate::instrument::build(instrument, self.rate, &mut self.store);
-            self.notices.extend(
-                loaded
-                    .diagnostics
-                    .iter()
-                    .filter(|d| d.impact == ir::Impact::Broken)
-                    .map(|d| format!("multi script: {}: {}", d.feature, d.detail)),
-            );
-            let mut engine = Engine::new(Arc::new(loaded.plan), self.store.client(), self.rate);
-            requests::init_tables(&mut engine, &self.store.client());
-            Box::new(engine)
-        });
+        self.notices.extend(notices);
         self.send(Command::Multi(engine));
+    }
+
+    fn install_multi_scripts(&mut self, path: Option<&Path>, scripts: Vec<ir::Script>) {
+        let (engine, notices) = Self::build_multi_engine(self.rate, &mut self.store, scripts);
+        self.install_built_multi_scripts(path, engine, notices);
     }
 
     /// Updates known catalog instruments, libraries, and relink folders from `browser`.
@@ -1983,10 +2077,20 @@ impl Rack {
         slots: &crate::state::LiveSlots,
         overrides: BTreeMap<String, String>,
     ) -> Result<(), crate::Error> {
-        let path = &crate::relink::resolve(&self.libraries, path, &[]);
+        check_part(part)?;
         if let Some(progress) = self.store.progress() {
             progress.begin();
         }
+        if self.background_loads() {
+            let mut job = loader::Job::new(part, path.to_owned());
+            job.kind = loader::JobKind::LoadSaved {
+                scripts: scripts.to_vec(),
+                slots: slots.clone(),
+                overrides,
+            };
+            return self.post(job);
+        }
+        let path = &crate::relink::resolve(&self.libraries, path, &[]);
         let mut instrument = crate::instrument::read_saved_with_roots(
             path,
             scripts,
@@ -2251,6 +2355,7 @@ impl Rack {
             waves,
             ample_face,
             levels: Vec::new(),
+            offers: None,
         }
     }
 
@@ -2272,12 +2377,23 @@ impl Rack {
             waves,
             ample_face,
             levels,
+            offers,
         } = built;
         self.offers.retain(|o| o.part != part);
-        for (summary, first) in crate::relink::missing(&loaded.diagnostics) {
+        let missing_offers = match offers {
+            Some(precomputed) => precomputed,
+            None => crate::relink::missing(&loaded.diagnostics)
+                .into_iter()
+                .map(|(summary, first)| {
+                    let found = crate::relink::find(&self.roots, &first);
+                    (summary, found)
+                })
+                .collect(),
+        };
+        for (summary, found) in missing_offers {
             self.notices
                 .push(format!("part {} ({}): {summary}", part + 1, loaded.name));
-            if let Some((from, to)) = crate::relink::find(&self.roots, &first) {
+            if let Some((from, to)) = found {
                 let line = format!(
                     "part {} ({}): found at {}, use it?",
                     part + 1,
@@ -3777,6 +3893,15 @@ impl Rack {
         })
     }
 
+    /// Lightweight sum of landed persistent-capture epochs across all loaded parts.
+    #[must_use]
+    pub fn persist_fingerprint(&self) -> u64 {
+        self.parts
+            .iter()
+            .flatten()
+            .fold(0u64, |acc, p| acc.wrapping_add(p.script.persist_epoch_seen))
+    }
+
     /// Drains any script persistence captures already returned by the audio
     /// thread so [`Self::save`] always reads the latest captured script state.
     pub fn drain_captures(&mut self) {
@@ -4242,5 +4367,87 @@ mod tests {
             kept_offs, 4,
             "pending queue overflow must never evict host or MIDI 1.0/2.0 NoteOff commands"
         );
+    }
+
+    #[test]
+    fn background_loader_offloads_restore_and_preset_and_multi() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kontra_bg_loader_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sfz = dir.join("tone.sfz");
+        std::fs::write(&sfz, "<region> sample=*sine key=60\n").unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let mut rack = rack();
+        rack.load_in_background(move || {
+            let _ = tx.send(());
+        });
+
+        // 1. `state::restore` posts to `kontra-loader` and marks `has_pending_restore()`.
+        let saved = crate::state::Saved::new(vec![crate::state::SavedPart::new(
+            0,
+            sfz.clone(),
+            super::Mix::DEFAULT,
+        )]);
+        assert!(rack.restore(&saved).is_empty());
+        assert!(rack.has_pending_restore(), "restore must run off rack lock");
+        assert!(rack.in_flight() > 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && (rack.has_pending_restore() || rack.in_flight() > 0) {
+            let _ = rx.recv_timeout(Duration::from_millis(50));
+            let _ = rack.finish_loads();
+        }
+        assert!(!rack.has_pending_restore());
+        assert_eq!(rack.in_flight(), 0);
+        assert!(rack.parts()[0].is_some(), "restored part installed");
+
+        // 2. User preset load also dispatches through `kontra-loader` off the rack lock.
+        let preset_path = rack
+            .save_preset(
+                0,
+                &dir,
+                "TestLib",
+                "WarmTone",
+                crate::presets::Overwrite::Create,
+            )
+            .expect("save user preset");
+        rack.remove(0);
+        assert!(rack.load(0, &preset_path).is_ok());
+        assert!(rack.in_flight() > 0, "user preset must load off rack lock");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && rack.in_flight() > 0 {
+            let _ = rx.recv_timeout(Duration::from_millis(50));
+            let _ = rack.finish_loads();
+        }
+        assert!(rack.parts()[0].is_some(), "user preset installed");
+
+        // 3. `set_multi` also dispatches off the rack lock instead of reading synchronously.
+        let missing_multi = dir.join("missing.nkm");
+        rack.set_multi(Some(&missing_multi));
+        assert!(
+            rack.in_flight() > 0,
+            "set_multi must resolve/parse on background loader thread"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && rack.in_flight() > 0 {
+            let _ = rx.recv_timeout(Duration::from_millis(50));
+            let _ = rack.finish_loads();
+        }
+        assert_eq!(rack.in_flight(), 0);
+        assert!(
+            rack.take_notices()
+                .iter()
+                .any(|n| n.starts_with("multi script:")),
+            "multi_scripts error notice delivered after background job landed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

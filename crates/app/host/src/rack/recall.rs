@@ -41,7 +41,94 @@ fn same<T: PartialEq>(a: &[T], b: &[T]) -> bool {
     a.len() == b.len() && a.iter().all(|x| b.contains(x))
 }
 
+/// Lightweight snapshot of the currently loaded part used by the background
+/// loader thread to decide whether a preset can recall in place without
+/// holding the rack lock during filesystem reads.
+#[derive(Clone, Debug)]
+pub(crate) struct PresetHint {
+    pub(crate) generation: u64,
+    pub(crate) source: Option<std::path::PathBuf>,
+    pub(crate) has_plan: bool,
+    pub(crate) ksp_only: bool,
+    pub(crate) slots: Vec<usize>,
+    pub(crate) scripts_with_vars: Vec<usize>,
+    pub(crate) current_slots: crate::state::LiveSlots,
+    pub(crate) load_overrides: std::collections::BTreeMap<String, String>,
+}
+
+impl PresetHint {
+    pub(crate) fn can_recall(&self, preset: &Preset) -> bool {
+        let same_base = self.source.as_deref() == Some(preset.base.as_path());
+        let of = |n: usize| {
+            let slot = self.slots.get(n)?;
+            preset.saved.get(*slot).filter(|v| !v.is_empty())
+        };
+        let complete = self
+            .scripts_with_vars
+            .iter()
+            .all(|&script| of(script).is_some());
+        self.has_plan && same_base && self.ksp_only && complete
+    }
+
+    pub(crate) fn user_preset(
+        &self,
+        user: &crate::presets::UserPreset,
+        path: &Path,
+    ) -> Option<Preset> {
+        let slots = crate::state::live_slots(&user.slot_types, &user.slot_responses, &user.mixer);
+        let now = &self.current_slots;
+        if !(same(&slots.types, &now.types)
+            && same(&slots.responses, &now.responses)
+            && same(&slots.mixer, &now.mixer)
+            && user.load_overrides == self.load_overrides)
+        {
+            return None;
+        }
+        let mut saved = vec![Vec::new(); self.slots.iter().max().map_or(0, |m| m + 1)];
+        for (slot, values) in self.slots.iter().zip(&user.scripts) {
+            if let Some(s) = saved.get_mut(*slot) {
+                s.clone_from(values);
+            }
+        }
+        let name = path.file_stem().map(|s| s.to_string_lossy().into_owned());
+        Some(Preset {
+            name: name.unwrap_or_default(),
+            base: user.base.clone(),
+            saved,
+            effects: false,
+        })
+    }
+}
+
 impl Rack {
+    pub(super) fn preset_hint(&self, part: usize) -> Option<PresetHint> {
+        let p = self.parts.get(part)?.as_ref()?;
+        let has_plan =
+            self.base_plans.get(part).and_then(Option::as_ref).is_some() || p.plan.is_some();
+        let ksp_only = p
+            .script
+            .vars
+            .iter()
+            .all(|v| v.widgets.is_empty() && !v.state);
+        let scripts_with_vars = p
+            .script
+            .vars
+            .iter()
+            .filter(|v| !v.vars.is_empty())
+            .map(|v| v.script)
+            .collect();
+        Some(PresetHint {
+            generation: p.script.generation,
+            source: p.source.clone(),
+            has_plan,
+            ksp_only,
+            slots: p.script.slots.clone(),
+            scripts_with_vars,
+            current_slots: p.slots(),
+            load_overrides: p.load_overrides.clone(),
+        })
+    }
+
     /// Recalls `preset` into `part` when the part plays the preset's base
     /// file and only KSP scripts; false (nothing done) when it must load. A
     /// Lua script's saved state may pick other samples, so a part with one

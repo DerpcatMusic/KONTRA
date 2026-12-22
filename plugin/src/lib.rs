@@ -26,6 +26,7 @@ mod tests;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
+use std::time::Duration;
 
 use kontra_host::rack::{Event, Rack, RackAudio, RenderMode, Store, StoreConfig};
 use kontra_host::state::Saved;
@@ -204,9 +205,15 @@ pub struct KontraParams {
 
 use KontraParamsParamId as P;
 
+/// Maximum time `KontraParams::capture` waits for a short non-load tick before
+/// falling back to the revisioned committed snapshot + pending edit journal.
+/// Kept strictly under 50 ms so the DAW host thread never stalls while still
+/// allowing normal short ticks (~20 ms) to finish cleanly.
+const CAPTURE_LOCK_WAIT: Duration = Duration::from_millis(35);
+
 /// Coordinates `KontraParams::capture` with [`Tick`] without spinning or
-/// sleeping: `capture` blocks on `cv` only during short ticks and returns
-/// immediately (keeping pre-load `saved`) while a slow load holds the rack.
+/// unbounded blocking: `capture` waits briefly on `cv` only during short ticks
+/// and returns immediately while a slow load holds the rack.
 #[derive(Default)]
 struct RackGate {
     state: Mutex<GateState>,
@@ -250,14 +257,556 @@ impl RackGate {
         }
     }
 
-    /// Waits while a short tick is running; returns `false` if a slow load or
-    /// restore is holding the rack (caller should keep the pre-load state).
-    fn wait_for_rack(&self) -> bool {
-        let mut s = lock(&self.state);
-        while s.busy > 0 && !s.holding {
-            s = self.cv.wait(s).unwrap_or_else(PoisonError::into_inner);
+    /// Waits up to `timeout` while another holder owns `rack` (immediately
+    /// waking via `cv` when a `GateGuard` drops, or retrying `try_lock` briefly
+    /// if a caller locked `rack` without entering the gate); returns `None` if
+    /// a slow load/restore holds the rack or the deadline expires.
+    fn acquire_rack_timeout<'a>(
+        &self,
+        rack: &'a Mutex<Option<Rack>>,
+        timeout: Duration,
+    ) -> Option<MutexGuard<'a, Option<Rack>>> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match rack.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+            if remaining.is_zero() {
+                return None;
+            }
+            let s = lock(&self.state);
+            if s.holding {
+                return None;
+            }
+            let wait = if s.busy > 0 {
+                remaining
+            } else {
+                remaining.min(Duration::from_millis(2))
+            };
+            let _ = self
+                .cv
+                .wait_timeout(s, wait)
+                .unwrap_or_else(PoisonError::into_inner);
         }
-        !s.holding
+    }
+}
+
+/// Immutable [`editor::Snapshot`] publication slot. Readers (`KontraView::build`)
+/// clone the current `Arc` via `try_load` without ever blocking behind `Tick::run`,
+/// and `Tick::run` publishes outside the rack lock (dropping the old `Arc` outside
+/// this mutex too).
+pub(crate) struct SnapshotSlot {
+    current: Mutex<Arc<editor::Snapshot>>,
+    open_epoch: AtomicU64,
+    ready_epoch: AtomicU64,
+}
+
+impl Default for SnapshotSlot {
+    fn default() -> Self {
+        Self {
+            current: Mutex::new(Arc::new(editor::Snapshot::default())),
+            open_epoch: AtomicU64::new(0),
+            ready_epoch: AtomicU64::new(0),
+        }
+    }
+}
+
+impl SnapshotSlot {
+    pub(crate) fn open_epoch(&self) -> u64 {
+        self.open_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_open_epoch(&self) -> u64 {
+        self.open_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_ready(&self) -> bool {
+        self.ready_epoch.load(Ordering::Acquire) == self.open_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn load(&self) -> Arc<editor::Snapshot> {
+        Arc::clone(&lock(&self.current))
+    }
+
+    pub(crate) fn try_load(&self) -> Option<Arc<editor::Snapshot>> {
+        self.current.try_lock().ok().map(|g| Arc::clone(&*g))
+    }
+
+    /// Publishes `next` for `epoch`, advancing `ready_epoch` only if the editor
+    /// was not reopened while the snapshot was being prepared.
+    pub(crate) fn publish_for(&self, epoch: u64, next: Arc<editor::Snapshot>) {
+        let old = {
+            let mut slot = lock(&self.current);
+            std::mem::replace(&mut *slot, next)
+        };
+        drop(old);
+        if self.open_epoch.load(Ordering::Acquire) == epoch {
+            self.ready_epoch.store(epoch, Ordering::Release);
+        }
+    }
+
+    /// Publishes a report-only snapshot while the editor is closed without
+    /// marking any newer opening ready.
+    pub(crate) fn publish_report(&self, next: Arc<editor::Snapshot>) {
+        let old = {
+            let mut slot = lock(&self.current);
+            std::mem::replace(&mut *slot, next)
+        };
+        drop(old);
+    }
+}
+
+struct QueuedRequest {
+    rev: u64,
+    req: Request,
+}
+
+#[derive(Clone)]
+enum OverlayAction {
+    Load {
+        part: Option<usize>,
+        path: std::path::PathBuf,
+    },
+    Ui {
+        slot: Option<usize>,
+        action: kontra_ui::app::Action,
+        widget_name: String,
+    },
+    Edit {
+        part: usize,
+        tx_id: u64,
+        op: kontra_protocol::edit::EditOp,
+    },
+    UndoEdit(usize),
+    RedoEdit(usize),
+    ToggleAb(usize),
+}
+
+struct OverlayEditState {
+    undo: Vec<(u64, kontra_protocol::edit::EditOp)>,
+    redo: Vec<(u64, kontra_protocol::edit::EditOp)>,
+    ab_original: bool,
+}
+
+struct PendingOverlay {
+    rev: u64,
+    op: OverlayAction,
+}
+
+/// Revisioned state journal paired with `Shared::requests` so non-blocking
+/// `KontraParams::capture()` during an in-flight load or restore returns in
+/// bounded time AND preserves every pending edit/load in causal order.
+struct StateJournal {
+    rev: u64,
+    base: Saved,
+    /// True once `base` has been populated from `rack.save()`, `restore()`, or `build_rack()`.
+    committed: bool,
+    /// True when `base` diverged from `KontraParams::saved` (e.g. updated by `Tick::run()`).
+    base_dirty: bool,
+    restore_pending: bool,
+    pending: Vec<PendingOverlay>,
+}
+
+impl Default for StateJournal {
+    fn default() -> Self {
+        Self {
+            rev: 0,
+            base: Saved::new(Vec::new()),
+            committed: false,
+            base_dirty: false,
+            restore_pending: false,
+            pending: Vec::new(),
+        }
+    }
+}
+
+impl StateJournal {
+    fn next_rev(&mut self) -> u64 {
+        self.rev = self.rev.wrapping_add(1).max(1);
+        self.rev
+    }
+
+    fn record(&mut self, op: OverlayAction) -> u64 {
+        let rev = self.next_rev();
+        self.pending.push(PendingOverlay { rev, op });
+        rev
+    }
+
+    fn merged(&self) -> Saved {
+        let mut out = self.base.clone();
+        let mut edits = Vec::new();
+        for entry in &self.pending {
+            apply_overlay(&mut out, &entry.op, &mut edits);
+        }
+        out
+    }
+
+    fn prune_applied(&mut self, applied_revs: &[u64]) {
+        if !applied_revs.is_empty() {
+            self.pending.retain(|op| !applied_revs.contains(&op.rev));
+        }
+    }
+}
+
+fn ensure_saved_part(saved: &mut Saved, slot: usize) -> Option<&mut kontra_host::state::SavedPart> {
+    if slot >= kontra_protocol::MAX_PARTS {
+        return None;
+    }
+    saved.parts.iter_mut().find(|p| p.part == slot)
+}
+
+fn ensure_console_channel(
+    saved: &mut Saved,
+    ch: u8,
+) -> Option<&mut kontra_host::state::SavedConsoleChannel> {
+    if usize::from(ch) >= kontra_protocol::MIXER_CHANNELS {
+        return None;
+    }
+    if let Some(idx) = saved.console_channels.iter().position(|c| c.index == ch) {
+        return saved.console_channels.get_mut(idx);
+    }
+    saved
+        .console_channels
+        .push(kontra_host::state::SavedConsoleChannel {
+            index: ch,
+            name: format!("Ch {}", u16::from(ch) + 1),
+            visible: false,
+            volume_db: 0.0,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            route: kontra_protocol::mixer::ChannelRoute::default(),
+            mode: kontra_protocol::mixer::ChannelMode::default(),
+            slots: Vec::new(),
+        });
+    saved.console_channels.last_mut()
+}
+
+fn console_target_mut(
+    saved: &mut Saved,
+    target: kontra_protocol::mixer::ConsoleTarget,
+) -> Option<&mut kontra_host::state::SavedConsoleChannel> {
+    match target {
+        kontra_protocol::mixer::ConsoleTarget::Channel(ch) => ensure_console_channel(saved, ch),
+        kontra_protocol::mixer::ConsoleTarget::Master => {
+            Some(saved.master_channel.get_or_insert_with(|| {
+                kontra_host::state::SavedConsoleChannel {
+                    index: 0,
+                    name: "Master".into(),
+                    visible: true,
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    mute: false,
+                    solo: false,
+                    route: kontra_protocol::mixer::ChannelRoute::default(),
+                    mode: kontra_protocol::mixer::ChannelMode::default(),
+                    slots: Vec::new(),
+                }
+            }))
+        }
+    }
+}
+
+fn overlay_edit_state_mut<'a>(
+    saved: &Saved,
+    edits: &'a mut Vec<(usize, OverlayEditState)>,
+    part: usize,
+) -> Option<&'a mut OverlayEditState> {
+    if let Some(idx) = edits.iter().position(|(p, _)| *p == part) {
+        return edits.get_mut(idx).map(|(_, s)| s);
+    }
+    let saved_part = saved.parts.iter().find(|p| p.part == part)?;
+    let undo = saved_part
+        .editor_ops
+        .iter()
+        .cloned()
+        .map(|op| (0, op))
+        .collect();
+    edits.push((
+        part,
+        OverlayEditState {
+            undo,
+            redo: Vec::new(),
+            ab_original: false,
+        },
+    ));
+    edits.last_mut().map(|(_, s)| s)
+}
+
+fn sync_overlay_editor_ops(saved: &mut Saved, part: usize, state: &OverlayEditState) {
+    if let Some(p) = ensure_saved_part(saved, part) {
+        p.editor_ops = if state.ab_original {
+            Vec::new()
+        } else {
+            state.undo.iter().map(|(_, op)| op.clone()).collect()
+        };
+    }
+}
+
+fn apply_overlay(
+    saved: &mut Saved,
+    op: &OverlayAction,
+    edits: &mut Vec<(usize, OverlayEditState)>,
+) {
+    use kontra_ui::app::Action;
+    match op {
+        OverlayAction::Load { part, path } => {
+            let slot = match *part {
+                Some(s) if s < kontra_protocol::MAX_PARTS => s,
+                Some(_) => return,
+                None => {
+                    let Some(free) = (0..kontra_protocol::MAX_PARTS)
+                        .find(|s| !saved.parts.iter().any(|p| p.part == *s))
+                    else {
+                        return;
+                    };
+                    free
+                }
+            };
+            edits.retain(|(p, _)| *p != slot);
+            let mix = saved.parts.iter().find(|p| p.part == slot).map_or(
+                kontra_host::rack::Mix::DEFAULT,
+                |p| kontra_host::rack::Mix {
+                    channel: p.channel,
+                    output: p.output,
+                    gain: p.gain,
+                    pan: p.pan,
+                    silent: false,
+                },
+            );
+            saved.parts.retain(|p| p.part != slot);
+            saved
+                .parts
+                .push(kontra_host::state::SavedPart::new(slot, path.clone(), mix));
+        }
+        OverlayAction::Edit { part, tx_id, op } => {
+            if let Some(state) = overlay_edit_state_mut(saved, edits, *part) {
+                state.ab_original = false;
+                state.redo.clear();
+                if *tx_id != 0
+                    && let Some(top) = state.undo.last_mut()
+                    && top.0 == *tx_id
+                {
+                    top.1 = op.clone();
+                } else {
+                    state.undo.push((*tx_id, op.clone()));
+                }
+                sync_overlay_editor_ops(saved, *part, state);
+                if let Some(p) = ensure_saved_part(saved, *part) {
+                    p.modified = true;
+                }
+            }
+        }
+        OverlayAction::UndoEdit(part) => {
+            if let Some(state) = overlay_edit_state_mut(saved, edits, *part)
+                && let Some(tx) = state.undo.pop()
+            {
+                state.redo.push(tx);
+                state.ab_original = false;
+                sync_overlay_editor_ops(saved, *part, state);
+            }
+        }
+        OverlayAction::RedoEdit(part) => {
+            if let Some(state) = overlay_edit_state_mut(saved, edits, *part)
+                && let Some(tx) = state.redo.pop()
+            {
+                state.undo.push(tx);
+                state.ab_original = false;
+                sync_overlay_editor_ops(saved, *part, state);
+            }
+        }
+        OverlayAction::ToggleAb(part) => {
+            if let Some(state) = overlay_edit_state_mut(saved, edits, *part) {
+                state.ab_original = !state.ab_original;
+                sync_overlay_editor_ops(saved, *part, state);
+            }
+        }
+        OverlayAction::Ui {
+            slot,
+            action,
+            widget_name,
+        } => match action {
+            Action::ConsoleAddChannel => {
+                if let Some(idx) = (0..kontra_protocol::MIXER_CHANNELS as u8).find(|&i| {
+                    saved
+                        .console_channels
+                        .iter()
+                        .all(|c| c.index != i || !c.visible)
+                }) && let Some(ch) = ensure_console_channel(saved, idx)
+                {
+                    ch.visible = true;
+                }
+            }
+            Action::ConsoleRemoveChannel(idx) => {
+                if let Some(ch) = saved.console_channels.iter_mut().find(|c| c.index == *idx) {
+                    ch.visible = false;
+                }
+            }
+            Action::ConsoleVolume { channel, db } => {
+                if let Some(ch) = ensure_console_channel(saved, *channel) {
+                    ch.volume_db = (*db as f32).clamp(-60.0, 12.0);
+                }
+            }
+            Action::ConsolePan { channel, pan } => {
+                if let Some(ch) = ensure_console_channel(saved, *channel) {
+                    ch.pan = (*pan as f32).clamp(-1.0, 1.0);
+                }
+            }
+            Action::ConsoleMute { channel, mute } => {
+                if let Some(ch) = ensure_console_channel(saved, *channel) {
+                    ch.mute = *mute;
+                }
+            }
+            Action::ConsoleSolo { channel, solo } => {
+                if let Some(ch) = ensure_console_channel(saved, *channel) {
+                    ch.solo = *solo;
+                }
+            }
+            Action::ConsoleRoute { channel, route } => {
+                if let Some(ch) = ensure_console_channel(saved, *channel) {
+                    ch.route = *route;
+                }
+            }
+            Action::ConsoleMode { channel, mode } => {
+                if let Some(ch) = ensure_console_channel(saved, *channel) {
+                    ch.mode = *mode;
+                }
+            }
+            Action::ConsoleFxSwap { target, slot, ty } => {
+                if let Some(ch) = console_target_mut(saved, *target) {
+                    ch.slots.retain(|s| s.slot != *slot);
+                    if let Some(ty) = ty
+                        && let Some(kind) = kontra_host::kinds::all().get(usize::from(*ty))
+                    {
+                        ch.visible = true;
+                        ch.slots.push(kontra_host::state::SavedConsoleSlot {
+                            slot: *slot,
+                            kind: kind.name.to_owned(),
+                            bypassed: false,
+                            params: Vec::new(),
+                        });
+                    }
+                }
+            }
+            Action::ConsoleFxBypass {
+                target,
+                slot,
+                bypassed,
+            } => {
+                if let Some(ch) = console_target_mut(saved, *target)
+                    && let Some(fx) = ch.slots.iter_mut().find(|s| s.slot == *slot)
+                {
+                    fx.bypassed = *bypassed;
+                }
+            }
+            Action::ConsoleFxParam {
+                target,
+                slot,
+                param,
+                norm,
+            } => {
+                if let Some(ch) = console_target_mut(saved, *target)
+                    && let Some(fx) = ch.slots.iter_mut().find(|s| s.slot == *slot)
+                {
+                    if let Some(entry) = fx.params.iter_mut().find(|(id, _)| id == param) {
+                        entry.1 = norm.clamp(0.0, 1.0);
+                    } else {
+                        fx.params.push((*param, norm.clamp(0.0, 1.0)));
+                    }
+                }
+            }
+            _ => {
+                let Some(slot) = *slot else { return };
+                match action {
+                    Action::Remove(_) => {
+                        edits.retain(|(p, _)| *p != slot);
+                        saved.parts.retain(|p| p.part != slot);
+                    }
+                    Action::CcClearAll(_) => saved.cc_bindings.retain(|b| b.part != slot),
+                    Action::Volume(_, db) => {
+                        if let Some(p) = ensure_saved_part(saved, slot) {
+                            p.gain = db_to_linear(*db as f32).clamp(0.0, 16.0);
+                        }
+                    }
+                    Action::Pan(_, pan) => {
+                        if let Some(p) = ensure_saved_part(saved, slot) {
+                            p.pan = (*pan as f32).clamp(-1.0, 1.0);
+                        }
+                    }
+                    Action::Channel(_, c) => {
+                        if let Some(p) = ensure_saved_part(saved, slot) {
+                            p.channel = (*c).min(64);
+                        }
+                    }
+                    Action::Output(_, o) => {
+                        if let Some(p) = ensure_saved_part(saved, slot) {
+                            p.output = o.saturating_sub(1).min(OUTPUTS as u8 - 1);
+                        }
+                    }
+                    Action::Solo(_, on) => {
+                        if let Some(p) = ensure_saved_part(saved, slot) {
+                            p.solo = *on;
+                        }
+                    }
+                    Action::Mute(_, on) => {
+                        if let Some(p) = ensure_saved_part(saved, slot) {
+                            p.mute = *on;
+                        }
+                    }
+                    Action::NoteLength(_, on) => {
+                        if let Some(p) = ensure_saved_part(saved, slot) {
+                            p.note_length = *on;
+                        }
+                    }
+                    Action::Control {
+                        widget,
+                        cell: None,
+                        value,
+                        ..
+                    } if value.is_finite() => {
+                        if let Some(p) = ensure_saved_part(saved, slot) {
+                            p.direct_controls.retain(|c| {
+                                if !widget_name.is_empty() && !c.widget.is_empty() {
+                                    c.widget != *widget_name
+                                } else {
+                                    c.index != *widget
+                                }
+                            });
+                            p.direct_controls
+                                .push(kontra_host::state::SavedDirectControl {
+                                    widget: widget_name.clone(),
+                                    index: *widget,
+                                    value: *value,
+                                });
+                            p.modified = true;
+                        }
+                    }
+                    Action::Sound {
+                        group,
+                        param,
+                        value,
+                        ..
+                    } if value.is_finite() => {
+                        if let Some(p) = ensure_saved_part(saved, slot) {
+                            let param = editor::param_of(*param);
+                            p.sound_edits
+                                .retain(|e| !(e.group == *group && e.param == param));
+                            p.sound_edits.push(kontra_host::state::SavedSoundEdit {
+                                group: *group,
+                                param,
+                                value: *value,
+                            });
+                            p.modified = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        },
     }
 }
 
@@ -280,7 +829,11 @@ pub struct Shared {
     macro_targets: Mutex<macros::PerSlot<Option<kontra_host::rack::MacroTarget>>>,
     /// The editor's keyboard into the rack, without the rack's lock.
     player: Mutex<Option<kontra_host::rack::Player>>,
-    requests: Mutex<Vec<Request>>,
+    /// Bumped whenever `player` is replaced so `KontraView` refreshes its cached clone.
+    player_gen: AtomicU64,
+    requests: Mutex<Vec<QueuedRequest>>,
+    /// Always acquired *after* `requests` when taking both locks.
+    state_journal: Mutex<StateJournal>,
     /// The editor's edits asked for and carried out, in order: the
     /// editor's copy says how many it shows ([`editor::Snapshot::applied`]).
     ui_sent: AtomicU64,
@@ -290,8 +843,17 @@ pub struct Shared {
     browser: Mutex<Option<kontra_host::browser::Browser>>,
     /// The single-library startup load has been requested (or host state won).
     single_seeded: AtomicBool,
-    /// The editor's copy of the rack, refreshed by [`Tick`].
-    view: Mutex<editor::Snapshot>,
+    /// Last `Rack::persist_fingerprint()` committed into `state_journal.base`.
+    last_persist_fp: AtomicU64,
+    /// Monotonic generation bumped whenever `state_journal.base` is published
+    /// under `requests -> state_journal`, so a `capture()` that dropped `rack`
+    /// before locking `state_journal` never clobbers a newer `Tick::run()` base.
+    base_gen: AtomicU64,
+    /// The editor's immutable published snapshot of the rack, refreshed outside
+    /// the rack lock by [`Tick`].
+    view: SnapshotSlot,
+    /// Exported temp `.mid` path waiting for the open editor to hand to `ui.drag_files`.
+    exported_midi: Mutex<Option<std::path::PathBuf>>,
     dirty: AtomicBool,
     /// Coalesced wakeup slot for the currently open editor window.
     waker: moose_morf::WakeSlot,
@@ -326,6 +888,8 @@ pub struct Shared {
     /// Shared with the rack's loader thread, which wakes the tick when a
     /// load is ready.
     tasks: Arc<Mutex<Option<moose::prelude::TaskSpawner<Tick>>>>,
+    /// Lock-free mirror of `tasks.is_some()` for `idle_poll` and `KontraView::build`.
+    has_tasks: AtomicBool,
     /// A tick was requested before a task spawner was installed; consumed once
     /// `activate` or `process` has a spawner available.
     pending_tick: AtomicBool,
@@ -358,7 +922,14 @@ pub struct Shared {
     /// Tests only: the next render panics, as a bug in it would.
     #[cfg(test)]
     inject_panic: AtomicBool,
+    /// Tests only: runs inside `capture()` right after `rack_guard` drops and
+    /// before locking `requests -> state_journal`.
+    #[cfg(test)]
+    capture_gap_hook: Mutex<Option<CaptureGapHook>>,
 }
+
+#[cfg(test)]
+type CaptureGapHook = Box<dyn FnOnce() + Send>;
 
 impl Shared {
     pub(crate) fn manual_bpm(&self) -> f32 {
@@ -516,11 +1087,8 @@ pub enum Request {
 
 impl Shared {
     fn open_editor(&self) {
-        {
-            let mut view = lock(&self.view);
-            view.open_epoch = view.open_epoch.wrapping_add(1);
-            self.shown.store(true, Ordering::Release);
-        }
+        self.view.bump_open_epoch();
+        self.shown.store(true, Ordering::Release);
         self.wake_tick();
     }
 
@@ -532,17 +1100,38 @@ impl Shared {
     }
 
     pub fn set_tasks(&self, tasks: Option<moose::prelude::TaskSpawner<Tick>>) {
-        if let Some(tasks) = tasks {
-            *lock(&self.tasks) = Some(tasks);
+        let Some(tasks) = tasks else { return };
+        {
+            *lock(&self.tasks) = Some(tasks.clone());
+            self.has_tasks.store(true, Ordering::Release);
+        }
+        if self.pending_tick.swap(false, Ordering::AcqRel) {
+            tasks.spawn_coalescing(Tick);
         }
     }
 
+    /// Installs `tasks` without blocking if another thread holds `self.tasks`.
+    pub(crate) fn try_set_tasks(&self, tasks: moose::prelude::TaskSpawner<Tick>) -> bool {
+        let Ok(mut slot) = self.tasks.try_lock() else {
+            return false;
+        };
+        *slot = Some(tasks.clone());
+        self.has_tasks.store(true, Ordering::Release);
+        drop(slot);
+        if self.pending_tick.swap(false, Ordering::AcqRel) {
+            tasks.spawn_coalescing(Tick);
+        }
+        true
+    }
+
     pub fn wake_tick(&self) {
-        if let Some(tasks) = lock(&self.tasks).as_ref() {
+        self.pending_tick.store(true, Ordering::Release);
+        if let Ok(guard) = self.tasks.try_lock()
+            && let Some(tasks) = guard.as_ref().cloned()
+        {
+            drop(guard);
             self.pending_tick.store(false, Ordering::Release);
             tasks.spawn_coalescing(Tick);
-        } else {
-            self.pending_tick.store(true, Ordering::Release);
         }
     }
 
@@ -561,18 +1150,63 @@ impl Shared {
             }
             self.asked.fetch_add(1, Ordering::AcqRel);
         }
-        lock(&self.requests).push(r);
+        {
+            let mut requests = lock(&self.requests);
+            let mut journal = lock(&self.state_journal);
+            let rev = match &r {
+                Request::Load { part, path } => journal.record(OverlayAction::Load {
+                    part: *part,
+                    path: path.clone(),
+                }),
+                Request::Edit { part, tx_id, op } => journal.record(OverlayAction::Edit {
+                    part: *part,
+                    tx_id: *tx_id,
+                    op: op.clone(),
+                }),
+                Request::UndoEdit(part) => journal.record(OverlayAction::UndoEdit(*part)),
+                Request::RedoEdit(part) => journal.record(OverlayAction::RedoEdit(*part)),
+                Request::ToggleAb(part) => journal.record(OverlayAction::ToggleAb(*part)),
+                _ => journal.next_rev(),
+            };
+            requests.push(QueuedRequest { rev, req: r });
+        }
         self.wake_tick();
     }
 
     /// Asks for the editor's `edit`; its number in order, which the
     /// editor's copy of the rack shows once it is carried out.
-    pub fn request_ui(&self, mut edit: editor::Edit) -> u64 {
+    pub fn request_ui(&self, edit: editor::Edit) -> u64 {
+        let widget_name = match (&edit.slot, &edit.action) {
+            (Some(slot), kontra_ui::app::Action::Control { widget, .. }) => self
+                .view
+                .try_load()
+                .and_then(|snap| {
+                    snap.parts
+                        .iter()
+                        .find(|p| p.slot == *slot)
+                        .and_then(|p| p.widget_name(*widget))
+                })
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        self.request_ui_with_widget_name(edit, widget_name)
+    }
+
+    pub fn request_ui_with_widget_name(&self, mut edit: editor::Edit, widget_name: String) -> u64 {
         let seq = {
             let mut requests = lock(&self.requests);
+            let mut journal = lock(&self.state_journal);
             let seq = self.ui_sent.fetch_add(1, Ordering::AcqRel) + 1;
             edit.seq = seq;
-            requests.push(Request::Ui(edit));
+            let rev = journal.record(OverlayAction::Ui {
+                slot: edit.slot,
+                action: edit.action.clone(),
+                widget_name,
+            });
+            requests.push(QueuedRequest {
+                rev,
+                req: Request::Ui(edit),
+            });
             seq
         };
         self.wake_tick();
@@ -584,6 +1218,11 @@ impl Shared {
         self.asked.load(Ordering::Acquire) > self.done.load(Ordering::Acquire)
             || self.restoring.load(Ordering::Acquire)
             || self.in_flight.load(Ordering::Acquire) > 0
+    }
+
+    fn set_player(&self, player: kontra_host::rack::Player) {
+        *lock(&self.player) = Some(player);
+        self.player_gen.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -621,44 +1260,131 @@ impl Request {
 }
 
 impl KontraParams {
-    /// Before the host saves: the rack as it is now. A state still waiting
-    /// to load (the host saved before the first block) is kept as it came.
-    fn capture(&self) {
-        let waiting = lock(&self.shared.requests)
-            .iter()
-            .any(|r| matches!(r, Request::Restore(_)));
-        if waiting {
+    fn write_journal_if_dirty(&self) {
+        let requests = lock(&self.shared.requests);
+        let journal = lock(&self.shared.state_journal);
+        if journal.pending.is_empty() {
             return;
         }
-        // A drop not loaded yet is saved too — unless a slow load is already
-        // holding the rack (never stall the DAW host thread).
-        let loading = lock(&self.shared.requests)
-            .iter()
-            .any(|r| matches!(r, Request::Load { .. }));
-        if loading && !self.shared.gate.is_holding() {
-            Tick.run(self);
+        let merged = journal.merged();
+        *self.saved.write().unwrap_or_else(PoisonError::into_inner) = merged.write();
+        drop(journal);
+        drop(requests);
+    }
+
+    fn write_journal_for_fallback(&self) {
+        let requests = lock(&self.shared.requests);
+        let mut journal = lock(&self.shared.state_journal);
+        let restore_waiting = journal.restore_pending
+            || requests
+                .iter()
+                .any(|q| matches!(q.req, Request::Restore(_)));
+        if restore_waiting {
+            if !journal.pending.is_empty() {
+                let merged = journal.merged();
+                *self.saved.write().unwrap_or_else(PoisonError::into_inner) = merged.write();
+            }
+            return;
         }
-        // A load holds the rack for seconds: the host's thread does not
-        // wait for it, and keeps the state the tick saved just before it.
-        // Any other tick is over in milliseconds and notifies `gate.cv`.
-        let mut rack = loop {
-            match self.shared.rack.try_lock() {
-                Ok(rack) => break rack,
-                Err(TryLockError::Poisoned(e)) => break e.into_inner(),
-                Err(TryLockError::WouldBlock) => {
-                    if !self.shared.gate.wait_for_rack() {
-                        return;
-                    }
+        if !journal.committed || (journal.pending.is_empty() && !journal.base_dirty) {
+            if !journal.pending.is_empty() {
+                let merged = journal.merged();
+                *self.saved.write().unwrap_or_else(PoisonError::into_inner) = merged.write();
+            }
+            return;
+        }
+        let merged = journal.merged();
+        journal.base_dirty = false;
+        *self.saved.write().unwrap_or_else(PoisonError::into_inner) = merged.write();
+        drop(journal);
+        drop(requests);
+    }
+
+    /// Before the host saves: captures exact revisioned state in bounded time
+    /// (<50 ms). NEVER runs `Tick::run` synchronously on the DAW host thread and
+    /// NEVER waits unboundedly on the rack mutex; when a load/restore holds the
+    /// rack, merges pending edits and queued loads over the committed snapshot.
+    fn capture(&self) {
+        let restore_waiting = {
+            let requests = lock(&self.shared.requests);
+            let journal = lock(&self.shared.state_journal);
+            journal.restore_pending
+                || requests
+                    .iter()
+                    .any(|q| matches!(q.req, Request::Restore(_)))
+        };
+        if restore_waiting {
+            self.write_journal_if_dirty();
+            return;
+        }
+        let mut rack_guard = match self.shared.rack.try_lock() {
+            Ok(rack) => rack,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                if self.shared.gate.is_holding() {
+                    self.write_journal_for_fallback();
+                    return;
                 }
+                let Some(guard) = self
+                    .shared
+                    .gate
+                    .acquire_rack_timeout(&self.shared.rack, CAPTURE_LOCK_WAIT)
+                else {
+                    self.write_journal_for_fallback();
+                    return;
+                };
+                guard
             }
         };
-        if let Some(rack) = rack.as_mut() {
-            // Drain any pending non-blocking UI/Editor edits directly into `rack`
-            // under the lock without re-entering `Tick::run`, so DAW `getState`
-            // never captures stale pre-drag state and never stalls behind a load.
-            let mut deferred = Vec::new();
-            let pending = std::mem::take(&mut *lock(&self.shared.requests));
-            for req in pending {
+        if let Some(rack) = rack_guard.as_mut() {
+            let (to_apply, applied_revs, has_restore) = {
+                let mut requests = lock(&self.shared.requests);
+                let journal = lock(&self.shared.state_journal);
+                if journal.restore_pending
+                    || requests
+                        .iter()
+                        .any(|q| matches!(q.req, Request::Restore(_)))
+                {
+                    (Vec::new(), Vec::new(), true)
+                } else {
+                    let mut to_apply = Vec::new();
+                    let mut applied_revs = Vec::new();
+                    let mut deferred = Vec::new();
+                    let mut blocked = false;
+                    for q in std::mem::take(&mut *requests) {
+                        if blocked {
+                            deferred.push(q);
+                            continue;
+                        }
+                        match q.req {
+                            Request::Load { .. } | Request::Restore(_) | Request::Browse(_) => {
+                                blocked = true;
+                                deferred.push(q);
+                            }
+                            Request::Ui(_)
+                            | Request::Edit { .. }
+                            | Request::UndoEdit(_)
+                            | Request::RedoEdit(_)
+                            | Request::ToggleAb(_) => {
+                                applied_revs.push(q.rev);
+                                to_apply.push(q.req);
+                            }
+                            other => deferred.push(QueuedRequest {
+                                rev: q.rev,
+                                req: other,
+                            }),
+                        }
+                    }
+                    *requests = deferred;
+                    (to_apply, applied_revs, false)
+                }
+            };
+            if has_restore {
+                drop(rack_guard);
+                self.write_journal_if_dirty();
+                return;
+            }
+            for req in to_apply {
                 match req {
                     Request::Ui(edit) => {
                         let seq = edit.seq;
@@ -680,16 +1406,47 @@ impl KontraParams {
                     Request::ToggleAb(part) => {
                         let _ = rack.toggle_ab(part);
                     }
-                    other => deferred.push(other),
+                    _ => {}
                 }
             }
-            if !deferred.is_empty() {
-                let mut reqs = lock(&self.shared.requests);
-                deferred.append(&mut *reqs);
-                *reqs = deferred;
-            }
             rack.drain_captures();
-            *self.saved.write().unwrap_or_else(PoisonError::into_inner) = rack.save().write();
+            let base = rack.save();
+            let persist_fp = rack.persist_fingerprint();
+            let snap_gen = self.shared.base_gen.load(Ordering::Acquire);
+            drop(rack_guard);
+            #[cfg(test)]
+            {
+                let hook = lock(&self.shared.capture_gap_hook).take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            let requests = lock(&self.shared.requests);
+            let mut journal = lock(&self.shared.state_journal);
+            journal.prune_applied(&applied_revs);
+            let has_waiting_restore = requests
+                .iter()
+                .any(|q| matches!(q.req, Request::Restore(_)));
+            if journal.restore_pending || has_waiting_restore {
+                if !journal.pending.is_empty() {
+                    let merged = journal.merged();
+                    *self.saved.write().unwrap_or_else(PoisonError::into_inner) = merged.write();
+                }
+                return;
+            }
+            if self.shared.base_gen.load(Ordering::Acquire) == snap_gen {
+                journal.base = base;
+                journal.committed = true;
+                self.shared.base_gen.fetch_add(1, Ordering::AcqRel);
+                self.shared
+                    .last_persist_fp
+                    .store(persist_fp, Ordering::Release);
+            }
+            journal.base_dirty = false;
+            let merged = journal.merged();
+            *self.saved.write().unwrap_or_else(PoisonError::into_inner) = merged.write();
+            drop(journal);
+            drop(requests);
         }
     }
 
@@ -729,13 +1486,28 @@ impl KontraParams {
         macros::renamed(self);
         {
             let mut requests = lock(&self.shared.requests);
-            requests.retain(|r| !matches!(r, Request::Restore(_)));
+            let mut journal = lock(&self.shared.state_journal);
+            requests.retain(|q| !matches!(q.req, Request::Restore(_)));
             // A damaged or foreign state loads an empty rack, and says so.
             let saved = Saved::parse(&json).unwrap_or_else(|message| {
-                requests.push(Request::Notice(message));
+                let notice_rev = journal.next_rev();
+                requests.push(QueuedRequest {
+                    rev: notice_rev,
+                    req: Request::Notice(message),
+                });
                 Saved::new(Vec::new())
             });
-            requests.push(Request::Restore(saved));
+            journal.base = saved.clone();
+            journal.committed = true;
+            journal.base_dirty = false;
+            journal.restore_pending = true;
+            journal.pending.clear();
+            self.shared.base_gen.fetch_add(1, Ordering::AcqRel);
+            let rev = journal.next_rev();
+            requests.push(QueuedRequest {
+                rev,
+                req: Request::Restore(saved),
+            });
         }
         // Wake the control tick so a project load restores libraries even
         // when the editor window is never opened.
@@ -842,13 +1614,16 @@ fn is_continuous_control(rack: &Rack, slot: usize, widget: usize) -> bool {
 
 /// Coalesces consecutive continuous `Request::Ui(Action::Control)` moves for
 /// the exact same `(slot, widget, cell, keys)` to latest-wins (preserving the
-/// highest `seq`), while keeping press/release edges and inter-control
-/// ordering intact.
-pub(crate) fn coalesce_requests(requests: Vec<Request>, rack: &Rack) -> Vec<Request> {
+/// highest `seq` and tracking every coalesced `rev` so `StateJournal` prunes
+/// all consumed moves).
+pub(crate) fn coalesce_queued_requests(
+    requests: Vec<QueuedRequest>,
+    rack: &Rack,
+) -> Vec<(Vec<u64>, Request)> {
     use kontra_ui::app::Action;
-    let mut out: Vec<Request> = Vec::with_capacity(requests.len());
-    for req in requests {
-        let same_continuous = match (out.last(), &req) {
+    let mut out: Vec<(Vec<u64>, Request)> = Vec::with_capacity(requests.len());
+    for q in requests {
+        let same_continuous = match (out.last().map(|(_, r)| r), &q.req) {
             (
                 Some(Request::Ui(editor::Edit {
                     slot: Some(s1),
@@ -971,13 +1746,31 @@ pub(crate) fn coalesce_requests(requests: Vec<Request>, rack: &Rack) -> Vec<Requ
             ) => (s1, r1, sl1, p1) == (s2, r2, sl2, p2),
             _ => false,
         };
-        if same_continuous && let Some(last) = out.last_mut() {
-            *last = req;
+        if same_continuous && let Some((revs, last)) = out.last_mut() {
+            revs.push(q.rev);
+            *last = q.req;
         } else {
-            out.push(req);
+            out.push((vec![q.rev], q.req));
         }
     }
     out
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn coalesce_requests(requests: Vec<Request>, rack: &Rack) -> Vec<Request> {
+    let queued = requests
+        .into_iter()
+        .enumerate()
+        .map(|(i, req)| QueuedRequest {
+            rev: i as u64 + 1,
+            req,
+        })
+        .collect();
+    coalesce_queued_requests(queued, rack)
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect()
 }
 
 impl BackgroundTask for Tick {
@@ -986,6 +1779,7 @@ impl BackgroundTask for Tick {
 
     fn run(self, p: &KontraParams) {
         let _gate = p.shared.gate.enter();
+        let prev_snap = p.shared.view.load();
         let mut guard = lock(&p.shared.rack);
         if guard.is_none()
             && !p.shared.activated.load(Ordering::Acquire)
@@ -994,7 +1788,7 @@ impl BackgroundTask for Tick {
             && !p.shared.activated.load(Ordering::Acquire)
             && parked_slot.is_none()
         {
-            *lock(&p.shared.player) = Some(rack.player());
+            p.shared.set_player(rack.player());
             *parked_slot = Some((48_000.0, audio));
             *guard = Some(rack);
         }
@@ -1003,13 +1797,11 @@ impl BackgroundTask for Tick {
         };
         // Capture the opening before taking requests, so a tick that began
         // before reopening cannot mark its older snapshot ready.
-        let open_epoch = {
-            let view = lock(&p.shared.view);
-            p.shared
-                .shown
-                .load(Ordering::Acquire)
-                .then_some(view.open_epoch)
-        };
+        let open_epoch = p
+            .shared
+            .shown
+            .load(Ordering::Acquire)
+            .then(|| p.shared.view.open_epoch());
         let interfaces = if open_epoch.is_some() {
             Interfaces::Shown
         } else {
@@ -1026,9 +1818,11 @@ impl BackgroundTask for Tick {
         let raw_requests = std::mem::take(&mut *lock(&p.shared.requests));
         let restore_has_parts = raw_requests
             .iter()
-            .any(|r| matches!(r, Request::Restore(saved) if !saved.parts.is_empty()));
+            .any(|q| matches!(&q.req, Request::Restore(saved) if !saved.parts.is_empty()));
         let changed = !raw_requests.is_empty();
-        let requests = coalesce_requests(raw_requests, rack);
+        let had_in_flight = rack.in_flight() > 0;
+        let had_pending_restore = rack.has_pending_restore();
+        let requests = coalesce_queued_requests(raw_requests, rack);
         let mut report = Vec::new();
         if p.shared.fault.swap(false, Ordering::AcqRel) {
             report.push(
@@ -1036,23 +1830,68 @@ impl BackgroundTask for Tick {
                     .to_string(),
             );
         }
-        let mut browser = lock(&p.shared.browser);
-        let browser = browser.get_or_insert_with(|| browse(&p.shared));
+        let mut browser_guard = lock(&p.shared.browser);
+        let browser = browser_guard.get_or_insert_with(|| browse(&p.shared));
         browser.poll();
         rack.know(browser);
+        // Drain completed async restores before deciding whether to defer edits
+        // behind an in-flight restore.
+        let (mut placed_all, mut failed_all) = (Vec::new(), Vec::new());
+        if had_pending_restore {
+            let (placed, failed) = rack.finish_loads();
+            placed_all.extend(placed);
+            failed_all.extend(failed);
+        }
         // What the loads of this tick found missing comes after them.
         let mut notices = Vec::new();
+        let mut applied_revs = Vec::new();
+        let mut deferred_after_restore = Vec::new();
+        let mut defer_rest = rack.has_pending_restore();
         // A state the host restored in this batch is what `saved` holds: a
         // load beside it must not write the rack over it.
-        let restores = requests.iter().any(|r| matches!(r, Request::Restore(_)));
-        for r in requests {
+        let restores = requests
+            .iter()
+            .any(|(_, r)| matches!(r, Request::Restore(_)));
+        for (revs, r) in requests {
+            if defer_rest && !matches!(r, Request::Restore(_) | Request::Notice(_)) {
+                if let Some((&last_rev, earlier)) = revs.split_last() {
+                    // Earlier coalesced moves are strictly superseded by `last_rev`;
+                    // prune them so they never leak in `StateJournal::pending` or
+                    // overwrite `last_rev` on capture().
+                    applied_revs.extend_from_slice(earlier);
+                    deferred_after_restore.push(QueuedRequest {
+                        rev: last_rev,
+                        req: r,
+                    });
+                }
+                continue;
+            }
             let loads = r.loads();
             let holds = loads || matches!(r, Request::Restore(_));
             if holds {
-                // What a host save during the load writes (`capture`); a
-                // state waiting to load is already what `saved` holds.
-                if loads && !restores && !requests_restoring(p) {
-                    *p.saved.write().unwrap_or_else(PoisonError::into_inner) = rack.save().write();
+                if loads && !restores && !rack.has_pending_restore() {
+                    let saved = rack.save();
+                    let persist_fp = rack.persist_fingerprint();
+                    let requests_guard = lock(&p.shared.requests);
+                    let mut journal = lock(&p.shared.state_journal);
+                    journal.prune_applied(&applied_revs);
+                    applied_revs.clear();
+                    let has_waiting_restore = requests_guard
+                        .iter()
+                        .any(|q| matches!(q.req, Request::Restore(_)));
+                    if !has_waiting_restore && !journal.restore_pending {
+                        journal.base = saved;
+                        journal.committed = true;
+                        journal.base_dirty = false;
+                        p.shared.base_gen.fetch_add(1, Ordering::AcqRel);
+                        p.shared
+                            .last_persist_fp
+                            .store(persist_fp, Ordering::Release);
+                        let merged = journal.merged();
+                        *p.saved.write().unwrap_or_else(PoisonError::into_inner) = merged.write();
+                    }
+                    drop(journal);
+                    drop(requests_guard);
                 }
                 p.shared.gate.set_holding(true);
             }
@@ -1076,7 +1915,11 @@ impl BackgroundTask for Tick {
                     for (part, e) in rack.restore(&saved) {
                         report.push(format!("part {}: {e}", part + 1));
                     }
-                    p.shared.restoring.store(false, Ordering::Release);
+                    if rack.has_pending_restore() {
+                        defer_rest = true;
+                    } else {
+                        p.shared.restoring.store(false, Ordering::Release);
+                    }
                 }
                 Request::Notice(message) => report.push(message),
                 Request::Ui(edit) => {
@@ -1121,6 +1964,7 @@ impl BackgroundTask for Tick {
                     None => {}
                 },
             }
+            applied_revs.extend(revs);
             p.shared.gate.set_holding(false);
             // Counted before `done`, so the load never looks finished.
             p.shared
@@ -1129,6 +1973,12 @@ impl BackgroundTask for Tick {
             if loads {
                 p.shared.done.fetch_add(1, Ordering::AcqRel);
             }
+        }
+        let had_deferred = !deferred_after_restore.is_empty();
+        if had_deferred {
+            let mut reqs = lock(&p.shared.requests);
+            deferred_after_restore.append(&mut *reqs);
+            *reqs = deferred_after_restore;
         }
         // Single-library mode: a fresh instance loads its configured
         // instrument by itself; host project state with parts wins instead.
@@ -1150,10 +2000,15 @@ impl BackgroundTask for Tick {
         }
         // The loads that finished on the loader thread go in now.
         let (placed, failed) = rack.finish_loads();
-        for part in placed {
+        placed_all.extend(placed);
+        failed_all.extend(failed);
+        let loads_landed = !placed_all.is_empty() || !failed_all.is_empty();
+        for part in placed_all {
             editor::place(rack, browser, part);
         }
-        report.extend(failed);
+        report.extend(failed_all);
+        let pending_restore = rack.has_pending_restore();
+        p.shared.restoring.store(pending_restore, Ordering::Release);
         p.shared
             .in_flight
             .store(rack.in_flight(), Ordering::Release);
@@ -1162,24 +2017,28 @@ impl BackgroundTask for Tick {
         notices.extend(rack.take_notices());
         notices.append(&mut browser.notices);
         report.extend(notices);
-        match p.shared.folder.picked() {
-            Some(Ok((folder::Wanted::Libraries, path))) => browser.add_root(path),
-            Some(Ok((folder::Wanted::Snapshots, path))) => browser.set_kontakt(path),
-            Some(Ok((folder::Wanted::Locate(n), path))) => browser.locate(n, path),
-            Some(Ok((folder::Wanted::ExportReport(contents), path))) => {
-                match editor::write_diagnostics_report(&path, &contents) {
-                    Ok(()) => report.push(format!("Exported diagnostics report to {}", path.display())),
-                    Err(err) => report.push(format!(
-                        "Could not export diagnostics report to {}: {err}",
-                        path.display()
-                    )),
-                }
+        let export_to_write = match p.shared.folder.picked() {
+            Some(Ok((folder::Wanted::Libraries, path))) => {
+                browser.add_root(path);
+                None
             }
-            Some(Err(err)) => report.push(format!(
-                "Could not open folder picker ({err}). You can also drag and drop a library folder onto KONTRA."
-            )),
-            None => {}
-        }
+            Some(Ok((folder::Wanted::Snapshots, path))) => {
+                browser.set_kontakt(path);
+                None
+            }
+            Some(Ok((folder::Wanted::Locate(n), path))) => {
+                browser.locate(n, path);
+                None
+            }
+            Some(Ok((folder::Wanted::ExportReport(contents), path))) => Some((path, contents)),
+            Some(Err(err)) => {
+                report.push(format!(
+                    "Could not open folder picker ({err}). You can also drag and drop a library folder onto KONTRA."
+                ));
+                None
+            }
+            None => None,
+        };
         let latency = align::update(p.align.value(), rack);
         p.shared.latency.store(latency, Ordering::Relaxed);
         rack.show_interfaces(interfaces);
@@ -1263,39 +2122,105 @@ impl BackgroundTask for Tick {
         p.shared
             .scanning
             .store(browser.scanning(), Ordering::Release);
-        let mut view = lock(&p.shared.view);
-        view.applied = p.shared.ui_applied.load(Ordering::Acquire);
-        if let Some(exported) = rack.take_exported_midi() {
-            view.exported_midi = Some(exported);
+        // Commit the rack snapshot into the revisioned StateJournal atomically
+        // under `requests -> state_journal` so a concurrent `restore()` is never
+        // clobbered, and refresh whenever a script persistent capture drained.
+        // Drain any script persistence captures returned by the audio thread
+        // before fingerprinting so `journal.base` refreshes when they land.
+        rack.drain_captures();
+        let persist_fp = rack.persist_fingerprint();
+        let persist_changed = persist_fp != p.shared.last_persist_fp.load(Ordering::Acquire);
+        let should_commit = !pending_restore
+            && (changed || had_in_flight || had_pending_restore || loads_landed || persist_changed);
+        let committed = should_commit.then(|| rack.save());
+        let wake_for_deferred = {
+            let requests_guard = lock(&p.shared.requests);
+            let mut journal = lock(&p.shared.state_journal);
+            journal.prune_applied(&applied_revs);
+            let has_waiting_restore = requests_guard
+                .iter()
+                .any(|q| matches!(q.req, Request::Restore(_)));
+            if !pending_restore && !has_waiting_restore {
+                journal.restore_pending = false;
+                if let Some(base) = committed {
+                    if !journal.committed || journal.base != base {
+                        journal.base_dirty = true;
+                    }
+                    journal.base = base;
+                    journal.committed = true;
+                    p.shared.base_gen.fetch_add(1, Ordering::AcqRel);
+                    p.shared
+                        .last_persist_fp
+                        .store(persist_fp, Ordering::Release);
+                }
+            } else {
+                journal.restore_pending = true;
+            }
+            (had_pending_restore || had_deferred) && !pending_restore && !requests_guard.is_empty()
+        };
+        let exported_midi = rack.take_exported_midi();
+        let browser_gen = browser.generation;
+        let rack_extract = open_epoch.map(|epoch| {
+            let meters = rack.meters();
+            rack.update_nui_meters(&meters);
+            (
+                epoch,
+                editor::Snapshot::extract(&prev_snap, rack, meters, browser_gen),
+            )
+        });
+        // Release the rack lock BEFORE writing reports, reading browser metadata,
+        // computing snapshot hashes, or publishing the immutable Arc<Snapshot>.
+        drop(guard);
+        if let Some((path, contents)) = export_to_write {
+            match editor::write_diagnostics_report(&path, &contents) {
+                Ok(()) => report.push(format!("Exported diagnostics report to {}", path.display())),
+                Err(err) => report.push(format!(
+                    "Could not export diagnostics report to {}: {err}",
+                    path.display()
+                )),
+            }
         }
+        let prepared_snapshot = rack_extract.map(|(epoch, mut extract)| {
+            editor::Snapshot::resolve_part_libraries(&mut extract, browser);
+            let browser_extract = editor::BrowserExtract::from_browser(&prev_snap, browser);
+            (epoch, extract, browser_extract)
+        });
+        drop(browser_guard);
+        if let Some(midi) = exported_midi {
+            *lock(&p.shared.exported_midi) = Some(midi);
+        }
+        let mut next = (*prev_snap).clone();
+        next.applied = p.shared.ui_applied.load(Ordering::Acquire);
         // A closed editor's copy only keeps the report; it catches up on
         // the first tick after the editor opens.
-        let refreshed = match open_epoch {
-            Some(epoch) if epoch == view.open_epoch => {
-                let opened = !view.ready();
-                let meters = rack.meters();
-                rack.update_nui_meters(&meters);
+        let refreshed = match prepared_snapshot {
+            Some((epoch, extract, browser_extract)) => {
+                let opened = next.ready_epoch != epoch;
                 let changed = frames::time("copy", || {
-                    view.refresh_with_meters(rack, meters, browser, report)
+                    next.apply_extract(extract, browser_extract, report)
                 });
-                view.ready_epoch = epoch;
+                next.open_epoch = epoch;
+                next.ready_epoch = epoch;
+                p.shared.view.publish_for(epoch, Arc::new(next));
                 opened || changed
             }
-            _ => view.report(report),
+            None => {
+                let reported = next.report(report);
+                if reported {
+                    p.shared.view.publish_report(Arc::new(next));
+                }
+                reported
+            }
         };
+        if wake_for_deferred {
+            p.shared.wake_tick();
+        }
         // What the requests did shows immediately via the coalesced editor
         // waker instead of waiting on a poll timer.
         if refreshed | changed {
             p.shared.wake_editor();
         }
     }
-}
-
-/// A host state is waiting to load: what `saved` holds is that state.
-fn requests_restoring(p: &KontraParams) -> bool {
-    lock(&p.shared.requests)
-        .iter()
-        .any(|r| matches!(r, Request::Restore(_)))
 }
 
 pub struct Kontra;
@@ -1777,21 +2702,22 @@ fn build_rack(
     parked: Option<(f64, RackAudio)>,
 ) -> Option<RackAudio> {
     let (rack, audio) = new_rack_pair(p, c.sample_rate, c.max_block_size)?;
-    *lock(&p.shared.player) = Some(rack.player());
+    p.shared.set_player(rack.player());
     let previous = lock(&p.shared.rack).replace(rack).map(|mut r| {
         let _ = r.finish_loads();
         let mut deferred = Vec::new();
+        let mut applied_revs = Vec::new();
         let mut blocked_by_load = false;
         let pending = std::mem::take(&mut *lock(&p.shared.requests));
-        for req in pending {
+        for q in pending {
             if blocked_by_load {
-                deferred.push(req);
+                deferred.push(q);
                 continue;
             }
-            match req {
+            match q.req {
                 Request::Restore(_) | Request::Load { .. } => {
                     blocked_by_load = true;
-                    deferred.push(req);
+                    deferred.push(q);
                 }
                 Request::Ui(edit) => {
                     let seq = edit.seq;
@@ -1801,27 +2727,38 @@ fn build_rack(
                     } else {
                         p.shared.ui_applied.fetch_add(1, Ordering::AcqRel);
                     }
+                    applied_revs.push(q.rev);
                 }
                 Request::Edit { part, tx_id, op } => {
                     let inverse = op.clone();
                     let _ = r.apply_edit(part, tx_id, op, inverse);
+                    applied_revs.push(q.rev);
                 }
                 Request::UndoEdit(part) => {
                     let _ = r.undo_edit(part);
+                    applied_revs.push(q.rev);
                 }
                 Request::RedoEdit(part) => {
                     let _ = r.redo_edit(part);
+                    applied_revs.push(q.rev);
                 }
                 Request::ToggleAb(part) => {
                     let _ = r.toggle_ab(part);
+                    applied_revs.push(q.rev);
                 }
-                other => deferred.push(other),
+                other => deferred.push(QueuedRequest {
+                    rev: q.rev,
+                    req: other,
+                }),
             }
         }
         if !deferred.is_empty() {
             let mut reqs = lock(&p.shared.requests);
             deferred.append(&mut *reqs);
             *reqs = deferred;
+        }
+        if !applied_revs.is_empty() {
+            lock(&p.shared.state_journal).prune_applied(&applied_revs);
         }
         if let Some((_, mut old_audio)) = parked {
             for _ in 0..16 {
@@ -1844,8 +2781,27 @@ fn build_rack(
     };
     if let Some(saved) = previous.filter(has_state) {
         let mut requests = lock(&p.shared.requests);
-        if !requests.iter().any(|r| matches!(r, Request::Restore(_))) {
-            requests.insert(0, Request::Restore(saved));
+        let mut journal = lock(&p.shared.state_journal);
+        if !requests
+            .iter()
+            .any(|q| matches!(q.req, Request::Restore(_)))
+        {
+            journal.base = saved.clone();
+            journal.committed = true;
+            journal.base_dirty = true;
+            journal.restore_pending = true;
+            p.shared.base_gen.fetch_add(1, Ordering::AcqRel);
+            journal
+                .pending
+                .retain(|op| requests.iter().any(|q| q.rev == op.rev));
+            let rev = journal.next_rev();
+            requests.insert(
+                0,
+                QueuedRequest {
+                    rev,
+                    req: Request::Restore(saved),
+                },
+            );
         }
     }
     Some(audio)
@@ -2174,17 +3130,20 @@ mod headless_restore_tests {
         };
 
         // Queue a UI knob mutation right before `activate(96_000.0)` WITHOUT running `Tick` first.
-        crate::lock(&params.shared.requests).push(crate::Request::Ui(crate::editor::Edit {
-            slot: Some(0),
-            seq: 19,
-            action: kontra_ui::app::Action::Control {
-                part: 0,
-                widget: mode_widget,
-                cell: None,
-                value: 7.0,
-                keys: Default::default(),
-            },
-        }));
+        crate::lock(&params.shared.requests).push(crate::QueuedRequest {
+            rev: 0,
+            req: crate::Request::Ui(crate::editor::Edit {
+                slot: Some(0),
+                seq: 19,
+                action: kontra_ui::app::Action::Control {
+                    part: 0,
+                    widget: mode_widget,
+                    cell: None,
+                    value: 7.0,
+                    keys: Default::default(),
+                },
+            }),
+        });
 
         let init_cx = InitContext::new(None);
         let mut dsp =
@@ -2200,7 +3159,7 @@ mod headless_restore_tests {
             let reqs = crate::lock(&params.shared.requests);
             let restored = reqs
                 .iter()
-                .find_map(|r| match r {
+                .find_map(|q| match &q.req {
                     crate::Request::Restore(s) => Some(s),
                     _ => None,
                 })

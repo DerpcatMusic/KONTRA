@@ -6,6 +6,7 @@
 
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 use kontra_host::rack::Rack;
 use kontra_protocol::Stats;
 
@@ -13,7 +14,7 @@ const EVERY: Duration = Duration::from_millis(500);
 const MB: f64 = 1_048_576.0;
 
 /// What the header shows, and the counters it was taken from.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Readout {
     at: Option<Instant>,
     busy: (u64, u64),
@@ -41,7 +42,19 @@ impl Readout {
         self.slowest = self.slowest.max(fresh.slowest.share(f64::from(rate)));
     }
 
+    #[cfg(test)]
     pub fn sample(&mut self, stats: &Stats, rack: &Rack) {
+        let stream = rack.store().stats();
+        let pinned_bytes = rack.store().pinned_bytes();
+        self.sample_stats(stats, stream, pinned_bytes);
+    }
+
+    pub fn sample_stats(
+        &mut self,
+        stats: &Stats,
+        stream: kontra_host::rack::StreamStats,
+        pinned_bytes: u64,
+    ) {
         let now = Instant::now();
         let since = self.at.map(|t| now - t);
         if since.is_some_and(|s| s < EVERY) {
@@ -59,7 +72,6 @@ impl Readout {
         } else {
             0.0
         };
-        let stream = rack.store().stats();
         let read = stream.bytes_read.saturating_sub(self.read) as f64 / MB;
         self.read = stream.bytes_read;
         let rate = since.map_or(0.0, |s| read / s.as_secs_f64());
@@ -68,7 +80,7 @@ impl Readout {
         self.peak = std::mem::take(&mut self.slowest) * 100.0;
         self.disk_mbs = settle(self.disk_mbs * 0.5 + rate * 0.5, 0.05);
         self.cache_mb = mb(stream.cache_bytes);
-        self.samples_mb = mb(rack.store().pinned_bytes());
+        self.samples_mb = mb(pinned_bytes);
         self.process_mb = resident().map(mb);
     }
 

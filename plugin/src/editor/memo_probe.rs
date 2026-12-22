@@ -50,7 +50,7 @@ impl Editor {
             app, shown, mine, ..
         } = &mut self.kept;
         {
-            let view = lock(&params.shared.view);
+            let view = params.shared.view.load();
             view.fill(app, shown, mine);
         }
         let r = kontra_ui::app::view(&mut self.ui, app);
@@ -91,7 +91,10 @@ fn row(what: &str, before: &Counts, took: Duration) {
 }
 
 fn load(params: &KontraParams, dsp: &mut crate::Dsp, part: usize, path: PathBuf) {
-    let was = lock(&params.shared.view)
+    let was = params
+        .shared
+        .view
+        .load()
         .parts
         .get(part)
         .map(|p| p.generation);
@@ -103,7 +106,10 @@ fn load(params: &KontraParams, dsp: &mut crate::Dsp, part: usize, path: PathBuf)
     while Instant::now() < until {
         settle(params, dsp);
         block(params, dsp, &[]);
-        let now = lock(&params.shared.view)
+        let now = params
+            .shared
+            .view
+            .load()
             .parts
             .get(part)
             .map(|p| p.generation);

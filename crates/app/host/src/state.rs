@@ -462,11 +462,20 @@ impl Saved {
     }
 }
 
+struct PrebuiltMulti {
+    path: Option<PathBuf>,
+    engine: Option<Box<kontra_engine::Engine>>,
+    notices: Vec<String>,
+}
+
 impl Rack {
     /// The rack as a project saves it. Parts built in memory (no file) are
     /// left out: there is nothing to load them from.
     #[must_use]
     pub fn save(&self) -> Saved {
+        if let Some(pending) = self.pending_restore() {
+            return pending.clone();
+        }
         let parts = (self.parts().iter().enumerate())
             .filter_map(|(part, p)| {
                 let p = p.as_ref()?;
@@ -537,7 +546,15 @@ impl Rack {
 
     /// Loads the saved parts whose library was missing, once it is found.
     pub(crate) fn load_pending(&mut self) {
-        for (p, ids) in std::mem::take(&mut self.awaiting) {
+        let awaiting = std::mem::take(&mut self.awaiting);
+        if awaiting.is_empty() {
+            return;
+        }
+        let awaiting = match self.post_resolve_pending(awaiting) {
+            Ok(()) => return,
+            Err(awaiting) => awaiting,
+        };
+        for (p, ids) in awaiting {
             let saved = Saved {
                 ids,
                 ..Saved::new(vec![p])
@@ -561,7 +578,33 @@ impl Rack {
     /// creation, then again on activation) loads nothing twice. A part that
     /// fails to load is left empty; its error is returned.
     pub fn restore(&mut self, saved: &Saved) -> Vec<(usize, String)> {
-        let saved = &self.resolved(saved);
+        if self.background_loads() && self.post_restore(saved.clone()) {
+            return Vec::new();
+        }
+        let saved = self.resolved(saved);
+        self.apply_restore_common(&saved, None)
+    }
+
+    pub(crate) fn apply_restore_prepared(
+        &mut self,
+        prepared: crate::rack::loader::PreparedRestore,
+    ) {
+        let multi = prepared.multi_changed.then_some(PrebuiltMulti {
+            path: prepared.multi_path,
+            engine: prepared.multi_engine,
+            notices: prepared.multi_notices,
+        });
+        let failed = self.apply_restore_common(&prepared.saved, multi);
+        for (part, e) in failed {
+            self.notices.push(format!("part {}: {e}", part + 1));
+        }
+    }
+
+    fn apply_restore_common(
+        &mut self,
+        saved: &Saved,
+        prebuilt_multi: Option<PrebuiltMulti>,
+    ) -> Vec<(usize, String)> {
         self.awaiting.clear();
         let now = self.save().parts;
         // A state saved before auto-align measured a part still matches it.
@@ -594,7 +637,16 @@ impl Rack {
         for part in loaded {
             self.remove(part);
         }
-        self.set_multi(saved.multi.as_deref());
+        match prebuilt_multi {
+            Some(PrebuiltMulti {
+                path,
+                engine,
+                notices,
+            }) => {
+                self.install_built_multi_scripts(path.as_deref(), engine, notices);
+            }
+            None => self.set_multi(saved.multi.as_deref()),
+        }
         self.restore_cc_bindings(saved.cc_bindings.clone());
         self.restore_console(&saved.console_channels, saved.master_channel.as_ref());
         let mut failed = Vec::new();
@@ -618,9 +670,17 @@ impl Rack {
 
     /// Loads saved part `p` (now, or on the loader thread); how it sat in
     /// the rack comes back once it is in ([`Rack::restored`]).
-    fn restore_part(&mut self, p: &SavedPart, ids: &[SavedId]) -> Result<(), crate::Error> {
+    pub(crate) fn restore_part(
+        &mut self,
+        p: &SavedPart,
+        ids: &[SavedId],
+    ) -> Result<(), crate::Error> {
         let mut job = crate::rack::loader::Job::new(p.part, p.path.clone());
-        job.restore = Some((p.clone(), ids.to_vec()));
+        job.kind = crate::rack::loader::JobKind::Load {
+            restore: Some(Box::new((p.clone(), ids.to_vec()))),
+            bases: Vec::new(),
+            preset_hint: None,
+        };
         self.post(job)
     }
 

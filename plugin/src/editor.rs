@@ -5,8 +5,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use kontra_host::browser::Browser;
@@ -32,7 +32,7 @@ const SCAN_ISSUES: usize = 50;
 /// One rack part as the editor shows it.
 #[derive(Clone, Debug)]
 pub(crate) struct PartView {
-    slot: usize,
+    pub(crate) slot: usize,
     /// Which load of the part this is.
     generation: u64,
     path: Option<PathBuf>,
@@ -41,7 +41,7 @@ pub(crate) struct PartView {
     source: Option<PathBuf>,
     /// Its library's interface at `revision`; copied only on load or
     /// structural fallback, updated in-place from [`TreePatch`]es on drags.
-    tree: Option<Interface>,
+    tree: Option<Arc<Interface>>,
     patches: Vec<Arc<kontra_host::view::TreePatch>>,
     revision: u64,
     /// Highest UI command sequence acknowledged by the audio thread in a
@@ -94,7 +94,7 @@ impl PartView {
     /// Builds a resolved full [`Interface`] from this snapshot (used on initial
     /// face creation or when a reader fell behind the incremental patch window).
     fn full_resolved(&self) -> Option<Interface> {
-        let mut tree = self.tree.as_ref()?.clone();
+        let mut tree = (**self.tree.as_ref()?).clone();
         RESOLVES.fetch_add(1, Ordering::Relaxed);
         let all = 0..tree.widgets.len();
         layout::resolve(&mut tree, all);
@@ -153,6 +153,14 @@ impl PartView {
     /// hold when a script rejects/clamps a move without bumping `revision`).
     fn widget_at(&self, index: usize) -> Option<kontra_ui_model::Widget> {
         self.tree.as_ref()?.widgets.get(index).cloned()
+    }
+
+    pub(crate) fn widget_name(&self, index: usize) -> Option<String> {
+        self.tree
+            .as_ref()?
+            .widgets
+            .get(index)
+            .map(|w| w.name.clone())
     }
 }
 
@@ -310,11 +318,9 @@ impl Mine {
 }
 
 /// The rack as the editor last saw it.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub(crate) parts: Vec<PartView>,
-    /// Exported temp `.mid` path ready to hand to `ui.drag_files(...)`.
-    pub(crate) exported_midi: Option<PathBuf>,
     /// The opening that needs a new copy and the one this copy is ready for.
     pub(crate) open_epoch: u64,
     pub(crate) ready_epoch: u64,
@@ -335,7 +341,7 @@ pub struct Snapshot {
     console: (u64, Arc<kontra_protocol::mixer::ConsoleMixer>),
     stats: Stats,
     readout: Readout,
-    report: Vec<String>,
+    report: Arc<Vec<String>>,
     /// A file a part's script asks the player to pick, by the part's row.
     pick: Option<app::FilePick>,
     /// How many of the editor's edits ([`crate::Shared::request_ui`]) the
@@ -347,7 +353,99 @@ pub struct Snapshot {
     snapshot_seq: u64,
 }
 
+/// Raw per-part data pulled while holding the rack lock, before computing
+/// hashes, browser metadata, or publishing an immutable [`Snapshot`].
+pub(crate) struct RackExtract {
+    parts: Vec<(PartView, bool)>,
+    pick: Option<(usize, bool, Vec<String>)>,
+    level: f32,
+    master_level: [f32; 2],
+    channel_levels: [[f32; 2]; kontra_protocol::MIXER_CHANNELS],
+    console: Option<(u64, Arc<kontra_protocol::mixer::ConsoleMixer>)>,
+    stats: Option<Stats>,
+    rate: u32,
+    perf_profiling: bool,
+    stream_stats: kontra_host::rack::StreamStats,
+    pinned_bytes: u64,
+    editor_changed: bool,
+}
+
+/// Browser data pulled after releasing the rack lock.
+pub(crate) struct BrowserExtract {
+    generation: u64,
+    libraries: Option<Arc<Vec<app::Library>>>,
+    recent: Vec<(usize, usize)>,
+    folders: Vec<app::LibraryFolder>,
+    scan_issues: Vec<String>,
+    new_parts: (bool, bool),
+    snapshot_folder: (String, Option<bool>),
+    scan: Option<app::ScanProgress>,
+}
+
+impl BrowserExtract {
+    pub(crate) fn from_browser(prev: &Snapshot, browser: &Browser) -> Self {
+        let rescanned = prev.libraries.0 != browser.generation;
+        let (libraries, recent, folders, scan_issues, new_parts, snapshot_folder) = if rescanned {
+            (
+                Some(Arc::new(libraries(browser))),
+                browser.recent(),
+                browser
+                    .folders()
+                    .into_iter()
+                    .map(|f| app::LibraryFolder {
+                        path: f.path.display().to_string(),
+                        auto: f.auto,
+                        status: f.summary,
+                        hint: f.hint,
+                        problem: f.problem,
+                    })
+                    .collect(),
+                browser
+                    .catalog
+                    .issues
+                    .iter()
+                    .take(SCAN_ISSUES)
+                    .map(|i| format!("{}: {}", i.path.display(), i.reason))
+                    .collect(),
+                (browser.prefs.next_channel, browser.prefs.own_output),
+                match browser.kontakt() {
+                    Some(f) => (f.display().to_string(), Some(f.is_dir())),
+                    None => (String::new(), None),
+                },
+            )
+        } else {
+            (
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                (false, false),
+                (String::new(), None),
+            )
+        };
+        let scan = browser
+            .progress()
+            .map(|(folder, files, found, machine)| app::ScanProgress {
+                folder,
+                files,
+                found,
+                machine,
+            });
+        Self {
+            generation: browser.generation,
+            libraries,
+            recent,
+            folders,
+            scan_issues,
+            new_parts,
+            snapshot_folder,
+            scan,
+        }
+    }
+}
+
 impl Snapshot {
+    #[cfg(test)]
     pub(crate) fn ready(&self) -> bool {
         self.ready_epoch == self.open_epoch
     }
@@ -359,68 +457,35 @@ impl Snapshot {
         self.refresh_with_meters(rack, rack.meters(), browser, report)
     }
 
-    /// Like [`Self::refresh`], using a pre-sampled [`kontra_host::rack::Meters`] snapshot
-    /// (already fed into any active `native_ui` meters).
-    pub fn refresh_with_meters(
-        &mut self,
+    /// Extracts raw rack fields under the rack lock so hashing, browser lookup,
+    /// readout sampling, and snapshot publication all execute after unlocking.
+    pub(crate) fn extract(
+        prev: &Snapshot,
         rack: &Rack,
         meters: kontra_host::rack::Meters,
-        browser: &Browser,
-        report: Vec<String>,
-    ) -> bool {
-        let before = self.shown_hash();
-        let rescanned = self.libraries.0 != browser.generation;
-        if rescanned {
-            self.libraries = (browser.generation, Arc::new(libraries(browser)));
-            self.recent = browser.recent();
-            self.folders = (browser.folders().into_iter())
-                .map(|f| app::LibraryFolder {
-                    path: f.path.display().to_string(),
-                    auto: f.auto,
-                    status: f.summary,
-                    hint: f.hint,
-                    problem: f.problem,
-                })
-                .collect();
-            self.scan_issues = (browser.catalog.issues.iter())
-                .take(SCAN_ISSUES)
-                .map(|i| format!("{}: {}", i.path.display(), i.reason))
-                .collect();
-            self.new_parts = (browser.prefs.next_channel, browser.prefs.own_output);
-            self.snapshot_folder = match browser.kontakt() {
-                Some(f) => (f.display().to_string(), Some(f.is_dir())),
-                None => (String::new(), None),
-            };
-        }
-        self.scan = browser
-            .progress()
-            .map(|(folder, files, found, machine)| app::ScanProgress {
-                folder,
-                files,
-                found,
-                machine,
-            });
+        browser_generation: u64,
+    ) -> RackExtract {
+        let rescanned = prev.libraries.0 != browser_generation;
         let level = |slot: usize| {
             let out = meters.parts.get(slot).copied().unwrap_or_default();
             let buses = meters.buses.get(slot).into_iter().flatten().copied();
             std::iter::once(out).chain(buses).collect()
         };
-        let mut old: HashMap<(usize, u64), PartView> = std::mem::take(&mut self.parts)
-            .into_iter()
+        let old: HashMap<(usize, u64), &PartView> = prev
+            .parts
+            .iter()
             .map(|v| ((v.slot, v.generation), v))
             .collect();
         let mut editor_changed = false;
-        self.parts = (rack.parts().iter().enumerate())
+        let parts = (rack.parts().iter().enumerate())
             .filter_map(|(slot, p)| {
                 let p = p.as_ref()?;
                 let generation = p.script.generation();
-                let mut same = old.remove(&(slot, generation));
+                let same = old.get(&(slot, generation)).copied();
                 let revision = p.view.as_ref().map_or(0, |v| v.revision);
                 let applied_seq = p.view.as_ref().map_or(0, |v| v.applied_seq);
-                let (tree, patches) = match same.as_mut() {
-                    Some(v) if v.revision == revision => {
-                        (v.tree.take(), std::mem::take(&mut v.patches))
-                    }
+                let (tree, patches) = match same {
+                    Some(v) if v.revision == revision => (v.tree.clone(), v.patches.clone()),
                     Some(v) if v.tree.is_some() => {
                         match p
                             .view
@@ -435,13 +500,14 @@ impl Snapshot {
                                     )
                                 }) =>
                             {
-                                let mut tree = v.tree.take();
-                                if let Some(t) = tree.as_mut() {
+                                let mut tree = v.tree.clone();
+                                if let Some(t_arc) = tree.as_mut() {
+                                    let t = Arc::make_mut(t_arc);
                                     for patch in &new_patches {
                                         let _ = patch.apply(t);
                                     }
                                 }
-                                let mut patches = std::mem::take(&mut v.patches);
+                                let mut patches = v.patches.clone();
                                 patches.extend(new_patches);
                                 let excess = patches.len().saturating_sub(16);
                                 if excess > 0 {
@@ -449,38 +515,40 @@ impl Snapshot {
                                 }
                                 (tree, patches)
                             }
-                            _ => (p.view.as_ref().map(|v| v.tree().clone()), Vec::new()),
+                            _ => (
+                                p.view.as_ref().map(|v| Arc::new(v.tree().clone())),
+                                Vec::new(),
+                            ),
                         }
                     }
-                    _ => (p.view.as_ref().map(|v| v.tree().clone()), Vec::new()),
+                    _ => (
+                        p.view.as_ref().map(|v| Arc::new(v.tree().clone())),
+                        Vec::new(),
+                    ),
                 };
-                let sounds = match same.as_ref() {
+                let sounds = match same {
                     Some(v) if v.sounds.0 == p.sounds.revision => v.sounds.clone(),
                     _ => (p.sounds.revision, Arc::new(sounds(&p.sounds))),
                 };
-                let mixer = match same.as_ref() {
+                let mixer = match same {
                     Some(v) if v.mixer.0 == p.mixer.revision => v.mixer.clone(),
                     _ => (p.mixer.revision, Arc::new(p.mixer.model().clone())),
                 };
-                let keys = match same.as_ref() {
+                let keys = match same {
                     Some(v) if same_plan(v.keys.0.as_ref(), p.plan.as_ref()) => v.keys.clone(),
                     _ => (
                         p.plan.as_ref().map(Arc::downgrade),
                         Arc::new(p.played_keys()),
                     ),
                 };
-                // A recall changes the path, not the load.
-                let (library, preset) = match same.as_ref() {
-                    Some(v) if !rescanned && v.path == p.path => (v.library.clone(), v.preset),
-                    _ => {
-                        let found = p.path.as_deref().and_then(|path| browser.find(path));
-                        let library = found.and_then(|(l, _)| browser.catalog.libraries.get(l));
-                        let name = library.map(|l| l.name.clone()).unwrap_or_default();
-                        (name, found.map(|(_, n)| n))
+                let (library, preset, need_lookup) = match same {
+                    Some(v) if !rescanned && v.path == p.path => {
+                        (v.library.clone(), v.preset, false)
                     }
+                    _ => (String::new(), None, true),
                 };
                 let diag_count = p.diagnostics.len();
-                let (needs, diag_visible, diag_latent) = match same.as_ref() {
+                let (needs, diag_visible, diag_latent) = match same {
                     Some(v) if v.diag_count == diag_count => (
                         Arc::clone(&v.needs),
                         Arc::clone(&v.diag_visible),
@@ -493,94 +561,163 @@ impl Snapshot {
                     ),
                 };
                 let editor_key = rack.editor_revision(slot);
-                let (editor, ed_changed) = match same.as_ref() {
+                let (editor, ed_changed) = match same {
                     Some(v) if v.editor.0 == editor_key && v.name == p.name => {
                         (v.editor.clone(), false)
                     }
                     _ => ((editor_key, rack.editor_snapshot(slot).map(Arc::new)), true),
                 };
                 editor_changed |= ed_changed;
-                Some(PartView {
-                    slot,
-                    generation,
-                    path: p.path.clone(),
-                    source: p.source.clone().or_else(|| p.path.clone()),
-                    tree,
-                    patches,
-                    revision,
-                    applied_seq,
-                    sounds,
-                    mixer,
-                    keys,
-                    name: p.name.clone(),
-                    library,
-                    preset,
-                    modified: p.modified,
-                    mix: p.mix,
-                    solo: p.solo,
-                    mute: p.mute,
-                    note_length: p.note_length,
-                    level: level(slot),
-                    diag_count,
-                    needs,
-                    diag_visible,
-                    diag_latent,
-                    editor,
-                    bank_program: rack.bank(slot).map(|b| b.active),
-                    bank_programs: Arc::new(
-                        rack.bank(slot)
-                            .map(kontra_host::rack::Bank::entries)
-                            .unwrap_or_default(),
-                    ),
-                    cc_learn_armed: rack
-                        .cc_learn_armed()
-                        .filter(|(p, _, _)| *p == slot)
-                        .map(|(_, w, c)| (w.to_owned(), c)),
-                    cc_bindings: Arc::new(
-                        rack.cc_bindings()
-                            .iter()
-                            .filter(|b| b.part == slot)
-                            .map(|b| (b.widget.clone(), b.cell, b.cc))
-                            .collect(),
-                    ),
-                })
+                Some((
+                    PartView {
+                        slot,
+                        generation,
+                        path: p.path.clone(),
+                        source: p.source.clone().or_else(|| p.path.clone()),
+                        tree,
+                        patches,
+                        revision,
+                        applied_seq,
+                        sounds,
+                        mixer,
+                        keys,
+                        name: p.name.clone(),
+                        library,
+                        preset,
+                        modified: p.modified,
+                        mix: p.mix,
+                        solo: p.solo,
+                        mute: p.mute,
+                        note_length: p.note_length,
+                        level: level(slot),
+                        diag_count,
+                        needs,
+                        diag_visible,
+                        diag_latent,
+                        editor,
+                        bank_program: rack.bank(slot).map(|b| b.active),
+                        bank_programs: Arc::new(
+                            rack.bank(slot)
+                                .map(kontra_host::rack::Bank::entries)
+                                .unwrap_or_default(),
+                        ),
+                        cc_learn_armed: rack
+                            .cc_learn_armed()
+                            .filter(|(p, _, _)| *p == slot)
+                            .map(|(_, w, c)| (w.to_owned(), c)),
+                        cc_bindings: Arc::new(
+                            rack.cc_bindings()
+                                .iter()
+                                .filter(|b| b.part == slot)
+                                .map(|b| (b.widget.clone(), b.cell, b.cc))
+                                .collect(),
+                        ),
+                    },
+                    need_lookup,
+                ))
             })
             .collect();
-        self.pick = rack.pick().and_then(|pick| {
-            let part = self.parts.iter().position(|v| v.slot == pick.part)?;
-            Some(app::FilePick {
-                part,
-                save: pick.save,
-                names: pick.names,
-            })
-        });
-        self.level = meters.master[0].max(meters.master[1]);
-        self.master_level = meters.master;
-        self.channel_levels = meters.channels;
+        let pick = rack.pick().map(|pick| (pick.part, pick.save, pick.names));
         let console_rev = rack.console_revision();
-        if self.console.0 != console_rev {
-            self.console = (console_rev, Arc::new(rack.console_mixer()));
+        let console =
+            (prev.console.0 != console_rev).then(|| (console_rev, Arc::new(rack.console_mixer())));
+        RackExtract {
+            parts,
+            pick,
+            level: meters.master[0].max(meters.master[1]),
+            master_level: meters.master,
+            channel_levels: meters.channels,
+            console,
+            stats: rack.stats(),
+            rate: rack.rate(),
+            perf_profiling: rack.perf_profiling(),
+            stream_stats: rack.store().stats(),
+            pinned_bytes: rack.store().pinned_bytes(),
+            editor_changed,
         }
-        if let Some(s) = rack.stats() {
-            self.readout.peak(&s, rack.rate());
+    }
+
+    /// Resolves browser library names/indices for parts whose path changed or
+    /// after a rescan. Runs after releasing the rack lock.
+    pub(crate) fn resolve_part_libraries(extract: &mut RackExtract, browser: &Browser) {
+        for (part, need_lookup) in &mut extract.parts {
+            if *need_lookup {
+                let found = part.path.as_deref().and_then(|path| browser.find(path));
+                let library = found.and_then(|(l, _)| browser.catalog.libraries.get(l));
+                part.library = library.map(|l| l.name.clone()).unwrap_or_default();
+                part.preset = found.map(|(_, n)| n);
+                *need_lookup = false;
+            }
+        }
+    }
+
+    /// Applies extracted rack and browser data onto `self` without holding any
+    /// rack or browser lock.
+    pub(crate) fn apply_extract(
+        &mut self,
+        extract: RackExtract,
+        browser: BrowserExtract,
+        report: Vec<String>,
+    ) -> bool {
+        let before = self.shown_hash();
+        if let Some(libraries) = browser.libraries {
+            self.libraries = (browser.generation, libraries);
+            self.recent = browser.recent;
+            self.folders = browser.folders;
+            self.scan_issues = browser.scan_issues;
+            self.new_parts = browser.new_parts;
+            self.snapshot_folder = browser.snapshot_folder;
+        }
+        self.scan = browser.scan;
+        self.parts = extract.parts.into_iter().map(|(p, _)| p).collect();
+        self.pick = extract.pick.and_then(|(slot, save, names)| {
+            let part = self.parts.iter().position(|v| v.slot == slot)?;
+            Some(app::FilePick { part, save, names })
+        });
+        self.level = extract.level;
+        self.master_level = extract.master_level;
+        self.channel_levels = extract.channel_levels;
+        if let Some(console) = extract.console {
+            self.console = console;
+        }
+        if let Some(s) = extract.stats {
+            self.readout.peak(&s, extract.rate);
             self.stats = s;
         }
-        self.perf_profiling = rack.perf_profiling();
-        self.readout.sample(&self.stats, rack);
-        let changed = self.report(report) | editor_changed | (self.shown_hash() != before);
+        self.perf_profiling = extract.perf_profiling;
+        self.readout
+            .sample_stats(&self.stats, extract.stream_stats, extract.pinned_bytes);
+        let changed = self.report(report) | extract.editor_changed | (self.shown_hash() != before);
         if changed || self.snapshot_seq == 0 {
             self.snapshot_seq = self.snapshot_seq.wrapping_add(1).max(1);
         }
         changed
     }
 
+    /// Like [`Self::refresh`], using a pre-sampled [`kontra_host::rack::Meters`] snapshot
+    /// (already fed into any active `native_ui` meters).
+    #[cfg(test)]
+    pub fn refresh_with_meters(
+        &mut self,
+        rack: &Rack,
+        meters: kontra_host::rack::Meters,
+        browser: &Browser,
+        report: Vec<String>,
+    ) -> bool {
+        let mut extract = Self::extract(self, rack, meters, browser.generation);
+        Self::resolve_part_libraries(&mut extract, browser);
+        let browser_extract = BrowserExtract::from_browser(self, browser);
+        self.apply_extract(extract, browser_extract, report)
+    }
+
     /// Adds this tick's `report`; whether it held anything.
     pub fn report(&mut self, report: Vec<String>) -> bool {
         let reported = !report.is_empty();
-        self.report.extend(report);
-        let over = self.report.len().saturating_sub(REPORT);
-        self.report.drain(..over);
         if reported {
+            let list = Arc::make_mut(&mut self.report);
+            list.extend(report);
+            let over = list.len().saturating_sub(REPORT);
+            list.drain(..over);
             self.snapshot_seq = self.snapshot_seq.wrapping_add(1).max(1);
         }
         reported
@@ -1660,7 +1797,7 @@ fn sounds(s: &kontra_host::sound::Sounds) -> Vec<app::Sound> {
         .collect()
 }
 
-fn param_of(p: app::Param) -> kontra_host::sound::Param {
+pub(crate) fn param_of(p: app::Param) -> kontra_host::sound::Param {
     use kontra_host::sound::Param as H;
     match p {
         app::Param::Attack => H::Attack,
@@ -1921,6 +2058,13 @@ pub(crate) struct KontraView {
     look_dirty: bool,
     /// The single-library window size last asked of the host.
     single_resized: Option<(u32, u32)>,
+    /// Last immutable snapshot acquired without blocking on `Tick::run`.
+    snapshot: Arc<Snapshot>,
+    /// Cached rack player handle refreshed via `try_lock` when `player_gen` advances.
+    player: Option<kontra_host::rack::Player>,
+    player_gen: u64,
+    /// Whether this view has handed `ctx.tasks::<Tick>()` to `Shared` yet.
+    tasks_installed: bool,
 }
 
 impl KontraView {
@@ -1939,6 +2083,11 @@ impl KontraView {
         let mut kept = Kept::take(params);
         kept.app.settings_state.common.diagnostics_opt_in =
             moose_morf::kit::sync_diagnostics_setting(None);
+        let snapshot = params
+            .shared
+            .view
+            .try_load()
+            .unwrap_or_else(|| Arc::new(Snapshot::default()));
         Self {
             p: Arc::clone(params),
             ctx,
@@ -1958,6 +2107,10 @@ impl KontraView {
             font_set: false,
             look_dirty: true,
             single_resized: None,
+            snapshot,
+            player: None,
+            player_gen: 0,
+            tasks_installed: false,
         }
     }
 
@@ -2028,8 +2181,12 @@ impl morf::host::View for KontraView {
         }
         // Refresh the closed editor's stale snapshot on Moose's background
         // worker. Opening the window must return even if a load holds the rack.
-        if let Some(tasks) = self.ctx.tasks::<crate::Tick>() {
-            p.shared.set_tasks(Some(tasks));
+        // Install the task spawner once via try_lock so frames never block.
+        if (!self.tasks_installed || !p.shared.has_tasks.load(Ordering::Acquire))
+            && let Some(tasks) = self.ctx.tasks::<crate::Tick>()
+            && p.shared.try_set_tasks(tasks)
+        {
+            self.tasks_installed = true;
         }
         if !p.shared.shown.load(Ordering::Acquire) {
             self.kept.app.settings_state.common.diagnostics_opt_in =
@@ -2065,14 +2222,25 @@ impl morf::host::View for KontraView {
         let Kept {
             app, shown, mine, ..
         } = &mut self.kept;
-        let (slots, slot_gens, snapshot_changed, exported_midi) = {
-            let mut view = lock(&p.shared.view);
-            // An older tick may still publish while the editor reopens.
-            // Build no interactive rows until a tick for this opening finishes.
-            if !p.shared.shown.load(Ordering::Acquire) || !view.ready() {
-                return kontra_design::empty_state("Refreshing rack…", "");
-            }
-            let exported = view.exported_midi.take();
+        let current_open = p.shared.view.open_epoch();
+        if let Some(fresh) = p.shared.view.try_load() {
+            self.snapshot = fresh;
+        } else {
+            p.shared.wake_editor();
+        }
+        // An older tick may still publish while the editor reopens.
+        // Build no interactive rows until a tick for this opening finishes.
+        if !p.shared.shown.load(Ordering::Acquire) || self.snapshot.ready_epoch != current_open {
+            return kontra_design::empty_state("Refreshing rack…", "");
+        }
+        let exported_midi = p
+            .shared
+            .exported_midi
+            .try_lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let (slots, slot_gens, snapshot_changed) = {
+            let view = &self.snapshot;
             // A control pressed on a face keeps its move for as long as the
             // press lasts, keyed by each part's own rack slot (never Vec index).
             for (part, &slot) in app.parts.iter().zip(&shown.slots) {
@@ -2093,7 +2261,6 @@ impl morf::host::View for KontraView {
                     .map(|v| (v.slot, v.generation))
                     .collect::<Vec<_>>(),
                 changed,
-                exported,
             )
         };
         if let Some(midi_path) = exported_midi {
@@ -2149,7 +2316,9 @@ impl morf::host::View for KontraView {
             p.shared.wake_editor();
         }
         let ask_folder = |wanted: crate::folder::Wanted, from: Option<PathBuf>| {
-            p.shared.folder.ask(wanted, from);
+            let wake_params = Arc::clone(&p);
+            let wake = Arc::new(move || wake_params.shared.wake_tick());
+            p.shared.folder.ask_with_wake(wanted, from, Some(wake));
             if p.shared.folder.has_result() {
                 p.shared.wake_tick();
             }
@@ -2179,7 +2348,14 @@ impl morf::host::View for KontraView {
                 p.shared.wake_editor();
             }
             if let Some(event) = played(&action) {
-                if let Some(player) = lock(&p.shared.player).as_ref() {
+                let gen_now = p.shared.player_gen.load(Ordering::Acquire);
+                if (self.player.is_none() || self.player_gen != gen_now)
+                    && let Ok(guard) = p.shared.player.try_lock()
+                {
+                    self.player = guard.clone();
+                    self.player_gen = gen_now;
+                }
+                if let Some(player) = self.player.as_ref() {
                     player.play(event);
                 }
                 continue;
@@ -2213,7 +2389,11 @@ impl morf::host::View for KontraView {
                     if let Some(d) = &dir {
                         let _ = std::fs::create_dir_all(d);
                     }
-                    p.shared.folder.ask_save_report(contents, dir);
+                    let wake_params = Arc::clone(&p);
+                    let wake = Arc::new(move || wake_params.shared.wake_tick());
+                    p.shared
+                        .folder
+                        .ask_save_report_with_wake(contents, dir, Some(wake));
                     if p.shared.folder.has_result() {
                         p.shared.wake_tick();
                     }
@@ -2309,6 +2489,9 @@ impl morf::host::View for KontraView {
                 }
                 action => {
                     let slot = part_of(&action).and_then(row);
+                    // A panel control moved: its host macro records the move,
+                    // taking the next free one the first time.
+                    let mut widget_name = String::new();
                     if let (
                         Action::Control {
                             part,
@@ -2325,6 +2508,9 @@ impl morf::host::View for KontraView {
                         let w = shown
                             .and_then(|p| p.face.as_ref())
                             .and_then(|f| f.tree.widgets.get(*widget));
+                        if let Some(w) = w {
+                            widget_name.clone_from(&w.name);
+                        }
                         let allow_cell = cell.is_none()
                             || w.is_some_and(|w| {
                                 matches!(w.kind, kontra_ui_model::Kind::Xy { .. })
@@ -2360,11 +2546,14 @@ impl morf::host::View for KontraView {
                             | Action::ConsoleFxParam { .. }
                     );
                     let noted = slot.map(|s| (s, action.clone()));
-                    let seq = p.shared.request_ui(Edit {
-                        slot,
-                        action,
-                        seq: 0,
-                    });
+                    let seq = p.shared.request_ui_with_widget_name(
+                        Edit {
+                            slot,
+                            action,
+                            seq: 0,
+                        },
+                        widget_name,
+                    );
                     if is_console {
                         mine.console_sent = mine.console_sent.max(seq);
                     }
@@ -2470,30 +2659,81 @@ impl morf::host::View for KontraView {
 /// waiting, and the editor when a load's progress shows a new number.
 const IDLE_POLL: Duration = Duration::from_millis(250);
 
+/// Atomic + condvar stop handle for `kontra-editor-poll` so
+/// `KontraEditor::close()` cancels and joins immediately without blocking on
+/// a synchronous `Tick::run`.
+pub(crate) struct PollStop {
+    stopping: AtomicBool,
+    state: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl PollStop {
+    pub(crate) fn new() -> Self {
+        Self {
+            stopping: AtomicBool::new(false),
+            state: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+        *lock(&self.state) = true;
+        self.cv.notify_all();
+    }
+
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> bool {
+        if self.is_stopping() {
+            return true;
+        }
+        let guard = lock(&self.state);
+        if *guard || self.is_stopping() {
+            return true;
+        }
+        let (guard, _) = self
+            .cv
+            .wait_timeout_while(guard, timeout, |stopped| !*stopped)
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard || self.is_stopping()
+    }
+}
+
 /// `None` when the OS refuses a thread: the editor still opens, and only
-/// moves on with the host's ticks.
-fn idle_poll(
-    params: Arc<KontraParams>,
-) -> Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)> {
-    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+/// moves on with the host's ticks. Never invokes `Tick::run` directly — only
+/// wakes the serialized task pool (or leaves `pending_tick` latched until a
+/// spawner arrives).
+fn idle_poll(params: Arc<KontraParams>) -> Option<(Arc<PollStop>, std::thread::JoinHandle<()>)> {
+    let stop = Arc::new(PollStop::new());
+    let worker_stop = Arc::clone(&stop);
     let thread = std::thread::Builder::new()
         .name("kontra-editor-poll".into())
         .spawn(move || {
             let mut previous = u64::MAX;
             let mut wait = Duration::from_millis(20);
-            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(wait) {
+            while !worker_stop.wait_timeout(wait) {
                 wait = IDLE_POLL;
+                if worker_stop.is_stopping() {
+                    break;
+                }
                 let shared = &params.shared;
                 if shared.pending_tick.load(Ordering::Acquire)
                     || shared.has_pending_work()
                     || shared.scanning.load(Ordering::Acquire)
                     || shared.loading()
                 {
-                    if lock(&shared.tasks).is_some() {
+                    if shared.has_tasks.load(Ordering::Acquire) {
                         shared.wake_tick();
                     } else {
-                        crate::Tick.run(&params);
+                        shared.pending_tick.store(true, Ordering::Release);
                     }
+                }
+                if worker_stop.is_stopping() {
+                    break;
                 }
                 let progress = shared.progress.snapshot();
                 let visible = ((progress.stage as u64) << 56)
@@ -2536,7 +2776,7 @@ fn face_needs_hover(tree: &kontra_ui_model::Interface) -> bool {
 pub(crate) struct KontraEditor<E: Editor = moose_morf::PluginEditor> {
     inner: E,
     params: Arc<KontraParams>,
-    poll: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
+    poll: Option<(Arc<PollStop>, std::thread::JoinHandle<()>)>,
 }
 
 impl<E: Editor> KontraEditor<E> {
@@ -2639,8 +2879,9 @@ impl<E: Editor> Editor for KontraEditor<E> {
     }
 
     fn close(&mut self) {
+        self.params.shared.folder.cancel_for_editor_close();
         if let Some((stop, thread)) = self.poll.take() {
-            let _ = stop.send(());
+            stop.stop();
             drop(thread.join());
         }
         self.inner.close();
@@ -2682,6 +2923,7 @@ pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
             if shared.report_open.swap(false, Ordering::AcqRel) {
                 shared.wake_tick();
             }
+            shared.folder.cancel_for_editor_close();
             #[cfg(target_os = "linux")]
             shared.folder.cancel();
             shared.folder.set_x11_parent(None);
@@ -2946,7 +3188,7 @@ mod tests {
             revision: 3,
             path: None,
             source: None,
-            tree: Some(tree),
+            tree: Some(Arc::new(tree)),
             patches: Vec::new(),
             applied_seq: 0,
             sounds: Default::default(),
@@ -3020,7 +3262,7 @@ mod tests {
             revision: 1,
             path: None,
             source: None,
-            tree: Some(tree),
+            tree: Some(Arc::new(tree)),
             patches: Vec::new(),
             applied_seq: 0,
             sounds: Default::default(),
@@ -3464,7 +3706,7 @@ mod tests {
                 generation,
                 path: None,
                 source: None,
-                tree: Some(tree),
+                tree: Some(Arc::new(tree)),
                 patches: Vec::new(),
                 revision: 0,
                 applied_seq: 0,
@@ -3916,7 +4158,7 @@ mod tests {
                 cc_learn_armed: None,
                 cc_bindings: Arc::default(),
             }],
-            report: vec!["line 1".into()],
+            report: Arc::new(vec!["line 1".into()]),
             snapshot_seq: 1,
             ..Snapshot::default()
         };
@@ -4287,5 +4529,79 @@ mod tests {
         assert!(!moose_morf::kit::sync_diagnostics_setting(None));
         assert!(moose_morf::kit::sync_diagnostics_setting(Some(true)));
         assert!(moose_morf::kit::sync_diagnostics_setting(None));
+    }
+
+    #[test]
+    fn close_returns_promptly_while_rack_is_held_and_no_task_spawner_exists() {
+        #[derive(Default)]
+        struct MinimalEditor {
+            open: bool,
+        }
+        impl Editor for MinimalEditor {
+            fn has_ui(&self) -> bool {
+                false
+            }
+            fn size(&self) -> (u32, u32) {
+                (640, 480)
+            }
+            fn open(&mut self, _parent: RawWindowHandle, _context: PluginContext) {
+                self.open = true;
+            }
+            fn is_open(&self) -> bool {
+                self.open
+            }
+            fn close(&mut self) {
+                self.open = false;
+            }
+        }
+
+        let params = Arc::new(KontraParams::new());
+        // No task spawner installed (`has_tasks == false`), plus pending work that
+        // previously caused `kontra-editor-poll` to invoke `crate::Tick.run(&params)`
+        // synchronously and stall `KontraEditor::close()` on `thread.join()`.
+        let _rack_guard = lock(&params.shared.rack);
+        params.shared.request(Request::Notice("pending".into()));
+        assert!(!params.shared.has_tasks.load(Ordering::Acquire));
+
+        let store: Arc<dyn Params> = Arc::clone(&params) as _;
+        let ctx = PluginContext::from_closures(
+            moose::core::editor::ClosureBridge {
+                begin_edit: Box::new(|_| {}),
+                set_param: Box::new(|_, _| {}),
+                end_edit: Box::new(|_| {}),
+                request_resize: Box::new(|_, _| false),
+                get_param: Box::new(|_| 0.),
+                get_param_plain: Box::new(|_| 0.),
+                format_param: Box::new(|_| String::new()),
+                get_meter: Box::new(|_| 0.),
+                get_state: Box::new(Vec::new),
+                set_state: Box::new(|_| {}),
+                transport: Box::new(|| None),
+            },
+            store,
+        );
+        let mut editor = KontraEditor {
+            inner: MinimalEditor::default(),
+            params: Arc::clone(&params),
+            poll: None,
+        };
+        editor.open(RawWindowHandle::Win32(std::ptr::null_mut()), ctx);
+        assert!(editor.poll.is_some());
+        // Give `kontra-editor-poll` time to pass its initial 20 ms wait and hit
+        // the pending-work branch while `rack` is still locked.
+        std::thread::sleep(Duration::from_millis(45));
+
+        let t0 = Instant::now();
+        editor.close();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "KontraEditor::close stalled for {elapsed:?} while rack was held"
+        );
+        assert!(!editor.inner.open);
+        assert!(
+            params.shared.pending_tick.load(Ordering::Acquire),
+            "poll thread must latch pending_tick instead of running Tick synchronously"
+        );
     }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that native CLAP and VST3 bundles load and expose their entry points."""
+"""Check that native CLAP and VST3 bundles load and expose working entry points."""
 
 import argparse
 import ctypes
@@ -47,6 +47,48 @@ def check_windows_imports(report):
         raise ValueError(f"dynamic MSVC runtime imports: {', '.join(crt)}")
 
 
+def verify_vst3_factory(image, entry="GetPluginFactory", windows=None):
+    """Invoke `GetPluginFactory()`, validate its COM vtable, verify countClasses() > 0, and release()."""
+    get_factory = getattr(image, entry)
+    get_factory.argtypes = []
+    get_factory.restype = ctypes.c_void_p
+    factory_ptr = get_factory()
+    if not factory_ptr:
+        raise ValueError(f"{entry}() returned null")
+
+    ptr_size = ctypes.sizeof(ctypes.c_void_p)
+    vtbl_ptr = ctypes.c_void_p.from_address(factory_ptr).value
+    if not vtbl_ptr:
+        raise ValueError("IPluginFactory vtable pointer is null")
+
+    # IPluginFactory layout (Steinberg VST3 SDK):
+    #   slot 0: queryInterface
+    #   slot 1: addRef
+    #   slot 2: release(this) -> uint32
+    #   slot 3: getFactoryInfo(this, info) -> tresult
+    #   slot 4: countClasses(this) -> int32
+    release_addr = ctypes.c_void_p.from_address(vtbl_ptr + 2 * ptr_size).value
+    count_addr = ctypes.c_void_p.from_address(vtbl_ptr + 4 * ptr_size).value
+    if not release_addr:
+        raise ValueError("IPluginFactory::release vtable slot is null")
+    if not count_addr:
+        raise ValueError("IPluginFactory::countClasses vtable slot is null")
+
+    if windows is None:
+        windows = os.name == "nt"
+    fn_type = ctypes.WINFUNCTYPE if (windows and hasattr(ctypes, "WINFUNCTYPE")) else ctypes.CFUNCTYPE
+    count_classes = fn_type(ctypes.c_int32, ctypes.c_void_p)(count_addr)
+    release = fn_type(ctypes.c_uint32, ctypes.c_void_p)(release_addr)
+    try:
+        count = count_classes(factory_ptr)
+    finally:
+        release(factory_ptr)
+    if count <= 0:
+        raise ValueError(f"IPluginFactory::countClasses() returned {count} (expected > 0)")
+    print(f"VST3 factory OK: {count} classes", flush=True)
+    return count
+
+
 def check_binary(path, entry, dumpbin=None):
     if not path.is_file():
         raise ValueError(f"missing plugin binary: {path}")
@@ -59,7 +101,12 @@ def check_binary(path, entry, dumpbin=None):
         dynamic = subprocess.check_output(["readelf", "--wide", "--dynamic", path], text=True)
         print("\n".join(line.strip() for line in dynamic.splitlines() if "(NEEDED)" in line))
         image = ctypes.CDLL(str(path.resolve()))
-    getattr(image, entry)
+    if entry == "GetPluginFactory":
+        verify_vst3_factory(image, entry, windows=bool(dumpbin))
+    else:
+        symbol = getattr(image, entry)
+        if not ctypes.cast(symbol, ctypes.c_void_p).value:
+            raise ValueError(f"symbol {entry} resolved to null")
 
 
 def main():

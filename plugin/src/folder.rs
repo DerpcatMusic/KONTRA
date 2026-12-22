@@ -6,18 +6,20 @@
 //! Closing the editor cancels its request. The dialog service joins its
 //! workers at plugin teardown.
 //!
-//! On macOS `NSOpenPanel`/`NSSavePanel` (`rfd::FileDialog`) executes directly
-//! on the host's main thread (never on a spawned worker thread, which triggers
-//! an AppKit main-thread assertion). On Windows the dialog runs on a dedicated
-//! worker thread owned by the host's Win32 HWND.
+//! On macOS `NSOpenPanel`/`NSSavePanel` (`rfd::FileDialog`) is dispatched
+//! asynchronously onto the next turn of the main queue via `dispatch2` so it
+//! runs on AppKit's main thread without blocking `KontraView::build` / `ui_probe`.
+//! On Windows the dialog runs on a dedicated worker thread owned by the host's
+//! Win32 HWND.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::Mutex;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicBool;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicU32;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 
 use crate::lock;
 
@@ -72,16 +74,75 @@ fn is_macos_main_thread() -> bool {
     objc2::MainThreadMarker::new().is_some()
 }
 
+#[cfg(target_os = "macos")]
+fn open_macos(
+    title: &'static str,
+    save_name: Option<&'static str>,
+    from: Option<PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    if !is_macos_main_thread() {
+        return Err("File picker on macOS must run on the host's main thread".into());
+    }
+    let mut d = rfd::FileDialog::new().set_title(title);
+    if let Some(from) = from {
+        d = d.set_directory(from);
+    }
+    Ok(if let Some(file_name) = save_name {
+        d.set_file_name(file_name).save_file()
+    } else {
+        d.pick_folder()
+    })
+}
+
+#[cfg(target_os = "macos")]
+struct ResetInFlight(Arc<AtomicBool>);
+
+#[cfg(target_os = "macos")]
+impl Drop for ResetInFlight {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn run_generation_guarded_dialog(
+    picker: &Arc<Mutex<Option<Picker>>>,
+    generation: &AtomicU64,
+    request_gen: u64,
+    wanted: Wanted,
+    open: impl FnOnce() -> Result<Option<PathBuf>, String>,
+) -> bool {
+    if generation.load(Ordering::Acquire) != request_gen {
+        return false;
+    }
+    let outcome = open();
+    if generation.load(Ordering::Acquire) != request_gen {
+        return false;
+    }
+    let next = match outcome {
+        Ok(Some(path)) => Some(Picker::Ready(wanted, path)),
+        Ok(None) => None,
+        Err(err) => Some(Picker::Failed(err)),
+    };
+    if let Some(next) = next {
+        *lock(picker) = Some(next);
+    }
+    true
+}
+
 /// The "Add folder" picker while it is open.
 #[derive(Default)]
 pub struct Dialog {
     #[cfg(target_os = "linux")]
     service: morf_native_dialog::DialogService,
-    picker: Mutex<Option<Picker>>,
+    picker: Arc<Mutex<Option<Picker>>>,
+    /// Bumped when the editor closes so queued or in-flight async macOS
+    /// dialogs neither open a zombie panel nor publish stale results / wakes.
+    generation: Arc<AtomicU64>,
     /// Prevents re-entrant modal panel launches on macOS while leaving `picker`
     /// unlocked so background `Tick` polls never block behind `runModal`.
     #[cfg(target_os = "macos")]
-    in_flight: AtomicBool,
+    in_flight: Arc<AtomicBool>,
     /// The host's Win32 window the editor opened in; 0 when none.
     owner: AtomicIsize,
     /// The editor's X11 window on Linux; 0 when none or running native Wayland.
@@ -93,6 +154,13 @@ impl Dialog {
     /// The host's Win32 window the editor opened in, or `None` as it closes.
     pub fn set_owner(&self, hwnd: Option<isize>) {
         self.owner.store(hwnd.unwrap_or(0), Ordering::Release);
+    }
+
+    /// Invalidates queued or in-flight async dialog callbacks for a closed editor
+    /// session so closing the editor never opens a zombie macOS panel or writes
+    /// a stale result / wake.
+    pub fn cancel_for_editor_close(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
     /// The editor's X11 window on Linux, or `None` when closed / Wayland.
@@ -123,11 +191,35 @@ impl Dialog {
         );
     }
 
-    /// Opens the picker synchronously on the macOS main thread (required by
-    /// AppKit `NSOpenPanel`/`NSSavePanel`), storing the result without holding
-    /// the mutex across the modal Cocoa runloop.
-    #[cfg(target_os = "macos")]
+    /// Opens the picker at `from` for a folder or save target `wanted`, unless
+    /// one is already open, invoking `on_done` once an async platform dialog
+    /// completes.
+    #[cfg(not(target_os = "macos"))]
+    pub fn ask_with_wake(
+        &self,
+        wanted: Wanted,
+        from: Option<PathBuf>,
+        _on_done: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        self.ask(wanted, from);
+    }
+
+    /// Dispatches the macOS picker asynchronously onto the next turn of the
+    /// AppKit main queue so `KontraView::build` / `ui_probe` return immediately
+    /// even when the user keeps the panel open for >5 s. Off the main thread,
+    /// records a clean error instead of crashing AppKit or blocking.
+    #[cfg(all(target_os = "macos", test))]
     pub fn ask(&self, wanted: Wanted, from: Option<PathBuf>) {
+        self.ask_with_wake(wanted, from, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn ask_with_wake(
+        &self,
+        wanted: Wanted,
+        from: Option<PathBuf>,
+        on_done: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
         if self
             .in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -135,25 +227,55 @@ impl Dialog {
         {
             return;
         }
-        let outcome = self.open_macos(
-            wanted.title(),
-            wanted.save_file_name(),
-            from.or_else(dirs::home_dir),
-        );
-        let next = match outcome {
-            Ok(Some(path)) => Some(Picker::Ready(wanted, path)),
-            Ok(None) => None,
-            Err(err) => Some(Picker::Failed(err)),
-        };
-        if next.is_some() {
-            *lock(&self.picker) = next;
+        if !is_macos_main_thread() {
+            *lock(&self.picker) = Some(Picker::Failed(
+                "File picker on macOS must run on the host's main thread".into(),
+            ));
+            self.in_flight.store(false, Ordering::Release);
+            if let Some(wake) = on_done {
+                wake();
+            }
+            return;
         }
-        self.in_flight.store(false, Ordering::Release);
+        let picker = Arc::clone(&self.picker);
+        let in_flight = Arc::clone(&self.in_flight);
+        let generation = Arc::clone(&self.generation);
+        let request_gen = generation.load(Ordering::Acquire);
+        let title = wanted.title();
+        let save_name = wanted.save_file_name();
+        let dir = from.or_else(dirs::home_dir);
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            let reset = ResetInFlight(in_flight);
+            let should_wake = run_generation_guarded_dialog(
+                &picker,
+                &generation,
+                request_gen,
+                wanted,
+                move || open_macos(title, save_name, dir),
+            );
+            drop(reset);
+            if should_wake && let Some(wake) = on_done {
+                wake();
+            }
+        });
     }
 
     /// Opens a native Save dialog for exporting a diagnostics report.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn ask_save_report(&self, contents: String, from: Option<PathBuf>) {
         self.ask(Wanted::ExportReport(contents), from);
+    }
+
+    /// Opens a native Save dialog for exporting a diagnostics report and
+    /// invokes `on_done` when an async macOS panel closes.
+    pub fn ask_save_report_with_wake(
+        &self,
+        contents: String,
+        from: Option<PathBuf>,
+        on_done: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        self.ask_with_wake(Wanted::ExportReport(contents), from, on_done);
     }
 
     #[cfg(target_os = "linux")]
@@ -179,27 +301,6 @@ impl Dialog {
             filters: Vec::new(),
         };
         self.service.spawn(request)
-    }
-
-    #[cfg(target_os = "macos")]
-    fn open_macos(
-        &self,
-        title: &'static str,
-        save_name: Option<&'static str>,
-        from: Option<PathBuf>,
-    ) -> Result<Option<PathBuf>, String> {
-        if !is_macos_main_thread() {
-            return Err("File picker on macOS must run on the host's main thread".into());
-        }
-        let mut d = rfd::FileDialog::new().set_title(title);
-        if let Some(from) = from {
-            d = d.set_directory(from);
-        }
-        Ok(if let Some(file_name) = save_name {
-            d.set_file_name(file_name).save_file()
-        } else {
-            d.pick_folder()
-        })
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -325,6 +426,72 @@ mod tests {
         assert!(dialog.has_result());
         assert_eq!(dialog.picked(), Some(Err("dialog error".into())));
         assert!(!dialog.has_result());
+    }
+
+    #[test]
+    fn editor_close_cancels_queued_and_stale_in_flight_async_dialog() {
+        let dialog = Dialog::default();
+        let path = std::env::temp_dir().join("kontra-stale-picked");
+
+        // 1. Pre-open cancellation: closing before the async closure runs skips
+        // opening the panel completely and skips wake/publish.
+        let gen_before_close = dialog.generation.load(Ordering::Acquire);
+        dialog.cancel_for_editor_close();
+        let mut opened = false;
+        let should_wake = run_generation_guarded_dialog(
+            &dialog.picker,
+            &dialog.generation,
+            gen_before_close,
+            Wanted::Libraries,
+            || {
+                opened = true;
+                Ok(Some(path.clone()))
+            },
+        );
+        assert!(!opened, "closed editor must skip opening a zombie dialog");
+        assert!(!should_wake, "closed editor must not invoke wake()");
+        assert!(
+            !dialog.has_result(),
+            "closed editor must not store a result"
+        );
+
+        // 2. Post-open stale-generation rejection: closing while the modal
+        // picker is open discards the picked path and suppresses wake().
+        let gen_while_open = dialog.generation.load(Ordering::Acquire);
+        let mut opened = false;
+        let should_wake = run_generation_guarded_dialog(
+            &dialog.picker,
+            &dialog.generation,
+            gen_while_open,
+            Wanted::Libraries,
+            || {
+                opened = true;
+                dialog.cancel_for_editor_close();
+                Ok(Some(path.clone()))
+            },
+        );
+        assert!(opened);
+        assert!(
+            !should_wake,
+            "stale picker completion must not invoke wake()"
+        );
+        assert!(
+            !dialog.has_result(),
+            "stale picker completion must be discarded"
+        );
+
+        // 3. Current-generation completion publishes the result and wakes.
+        let gen_current = dialog.generation.load(Ordering::Acquire);
+        let should_wake = run_generation_guarded_dialog(
+            &dialog.picker,
+            &dialog.generation,
+            gen_current,
+            Wanted::Libraries,
+            || Ok(Some(path.clone())),
+        );
+        assert!(should_wake);
+        assert!(dialog.has_result());
+        assert_eq!(dialog.picked(), Some(Ok((Wanted::Libraries, path))));
     }
 
     #[cfg(target_os = "macos")]

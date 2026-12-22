@@ -1697,6 +1697,7 @@ version = "1.1.0"
 dependencies = [
  "clap-sys",
  "dirs",
+ "dispatch2",
  "kontra-align",
  "kontra-design",
  "kontra-engine",

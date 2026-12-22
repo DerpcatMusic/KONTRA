@@ -69,7 +69,7 @@ fn probe(name: &str, path: PathBuf, browser_hidden: bool) {
                  pointer: PointerInput| {
         let t0 = Instant::now();
         let load = {
-            let view = lock(&params.shared.view);
+            let view = params.shared.view.load();
             for (part, &slot) in app.parts.iter().zip(&shown.slots) {
                 if part.face.as_ref().is_some_and(|f| f.gesture.held())
                     && let Some(&(generation, ..)) = shown.parts.get(&slot)
@@ -201,7 +201,7 @@ fn probe(name: &str, path: PathBuf, browser_hidden: bool) {
         ms(sum_echo) / f64::from(moves),
         built_delta as f64 / f64::from(moves),
     );
-    if let Some(tree) = lock(&params.shared.view).parts[0].tree.clone() {
+    if let Some(tree) = params.shared.view.load().parts[0].tree.clone() {
         let t = Instant::now();
         let _ = resolved(&tree);
         println!(

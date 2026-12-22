@@ -1,58 +1,172 @@
-//! Off-thread instrument loading: the latest load per part wins and [`Rack::finish_loads`] installs it.
+//! Off-thread instrument, preset, multi, and state-restore loading: the latest
+//! load per part wins and [`Rack::finish_loads`] installs it without holding
+//! the rack mutex across filesystem I/O or format parsing.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
-use super::{Built, Rack};
-use crate::state::{SavedId, SavedPart};
+use super::recall::PresetHint;
+use super::{Bank, BankEntry, Built, Rack, ir};
+use crate::instrument::Preset;
+use crate::state::{LiveSlots, Saved, SavedId, SavedPart};
 
-#[derive(Default)]
+pub(crate) struct BuiltMultiSlot {
+    pub at: usize,
+    pub own: PathBuf,
+    pub built: Built,
+    pub bank: Option<Bank>,
+    pub channel: u8,
+    pub output: u8,
+}
+
+pub(crate) struct PreparedMulti {
+    pub path: PathBuf,
+    pub outputs: Vec<kontra_format_kontakt::OutputStrip>,
+    pub midi_ports: Option<[Vec<u32>; 4]>,
+    pub multi_engine: Option<Box<kontra_engine::Engine>>,
+    pub multi_notices: Vec<String>,
+    pub failed: Vec<String>,
+    pub slots: Vec<BuiltMultiSlot>,
+}
+
+pub(crate) struct PreparedRestore {
+    pub restore_gen: u64,
+    pub saved: Saved,
+    pub multi_changed: bool,
+    pub multi_path: Option<PathBuf>,
+    pub multi_engine: Option<Box<kontra_engine::Engine>>,
+    pub multi_notices: Vec<String>,
+}
+
+pub(crate) type MissingOffers = Vec<(String, Option<(PathBuf, PathBuf)>)>;
+
+pub(crate) enum JobKind {
+    Load {
+        restore: Option<Box<(SavedPart, Vec<SavedId>)>>,
+        bases: Vec<Arc<kontra_format_kontakt::SnapshotBase>>,
+        preset_hint: Option<Box<PresetHint>>,
+    },
+    LoadSaved {
+        scripts: Vec<Vec<String>>,
+        slots: LiveSlots,
+        overrides: BTreeMap<String, String>,
+    },
+    Restore {
+        restore_gen: u64,
+        saved: Saved,
+        current_multi: Option<PathBuf>,
+    },
+    MultiScripts {
+        multi_gen: u64,
+    },
+    ResolvePending {
+        awaiting: Vec<(SavedPart, Vec<SavedId>)>,
+    },
+}
+
 pub(crate) struct Job {
     pub part: usize,
     generation: u64,
     pub path: PathBuf,
-    pub restore: Option<(SavedPart, Vec<SavedId>)>,
+    pub kind: JobKind,
     known: Arc<Vec<PathBuf>>,
     roots: Arc<Vec<PathBuf>>,
     moved: Vec<(PathBuf, PathBuf)>,
     saves: Option<PathBuf>,
-    pub bases: Vec<Arc<kontra_format_kontakt::SnapshotBase>>,
+    libraries: Vec<(String, PathBuf, bool)>,
     snapshot: Option<Arc<kontra_format_kontakt::SnapshotBase>>,
+    /// Saved slots/overrides discovered on the loader thread (e.g. non-recall user preset).
+    resolved_slots: Option<LiveSlots>,
+    resolved_overrides: BTreeMap<String, String>,
 }
 
 impl Job {
     pub fn new(part: usize, path: PathBuf) -> Self {
         Self {
             part,
+            generation: 0,
             path,
-            ..Self::default()
+            kind: JobKind::Load {
+                restore: None,
+                bases: Vec::new(),
+                preset_hint: None,
+            },
+            known: Arc::default(),
+            roots: Arc::default(),
+            moved: Vec::new(),
+            saves: None,
+            libraries: Vec::new(),
+            snapshot: None,
+            resolved_slots: None,
+            resolved_overrides: BTreeMap::new(),
         }
     }
 }
 
-type Done = (Job, Result<Built, crate::Error>);
+pub(crate) enum Outcome {
+    Built(Box<Result<Built, crate::Error>>),
+    Recall {
+        path: PathBuf,
+        preset: Preset,
+        hint_generation: Option<u64>,
+    },
+    Multi(Result<PreparedMulti, crate::Error>),
+    Restore(PreparedRestore),
+    MultiScripts {
+        multi_gen: u64,
+        path: PathBuf,
+        engine: Option<Box<kontra_engine::Engine>>,
+        notices: Vec<String>,
+    },
+    ResolvePending {
+        ready: Vec<(SavedPart, Vec<SavedId>)>,
+        still_awaiting: Vec<(SavedPart, Vec<SavedId>)>,
+    },
+}
+
+type Done = (Job, Outcome);
 
 #[derive(Default)]
 pub(crate) struct Loads {
     thread: Option<(mpsc::Sender<Job>, mpsc::Receiver<Done>)>,
     latest: Vec<u64>,
     running: Vec<(usize, u64, SavedPart, bool)>,
+    restore_gen: u64,
+    restores_in_flight: usize,
+    pending_restore: Option<(u64, Saved)>,
+    multi_gen: u64,
+    pending_ops: usize,
 }
 
-fn snapshot(job: &mut Job) -> Option<Result<kontra_engine::ir::Instrument, crate::Error>> {
-    if !job
-        .path
+fn compute_offers(diagnostics: &[ir::Diagnostic], roots: &[PathBuf]) -> MissingOffers {
+    crate::relink::missing(diagnostics)
+        .into_iter()
+        .map(|(summary, first)| {
+            let found = crate::relink::find(roots, &first);
+            (summary, found)
+        })
+        .collect()
+}
+
+fn snapshot(
+    job: &mut Job,
+    resolved: &std::path::Path,
+    bases: &mut Vec<Arc<kontra_format_kontakt::SnapshotBase>>,
+    has_restore: bool,
+) -> Option<Result<kontra_engine::ir::Instrument, crate::Error>> {
+    if !resolved
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("nksn"))
-        || job.restore.is_some()
+        || has_restore
     {
         return None;
     }
-    let preset = crate::instrument::preset(&job.path, &job.known)?;
-    let held = std::mem::take(&mut job.bases)
+    let preset = crate::instrument::preset(resolved, &job.known)?;
+    let held = std::mem::take(bases)
         .into_iter()
         .find(|b| b.path() == preset.base);
-    let key = crate::instrument::read_key(&job.path, &[], &job.known);
+    let key = crate::instrument::read_key(resolved, &[], &job.known);
     if let Some(hit) = key.as_ref().and_then(crate::instrument::recalled) {
         job.snapshot = held;
         return Some(Ok(hit));
@@ -62,7 +176,7 @@ fn snapshot(job: &mut Job) -> Option<Result<kontra_engine::ir::Instrument, crate
             kontra_format_kontakt::open_snapshot_base(&preset.base).ok()?,
         ))
     })?;
-    let read = kontra_format_kontakt::load_snapshot_onto(&base, &job.path, &job.known);
+    let read = kontra_format_kontakt::load_snapshot_onto(&base, resolved, &job.known);
     job.snapshot = Some(base);
     if let (Some(key), Ok(read)) = (key, &read) {
         crate::instrument::remember(key, read);
@@ -70,26 +184,50 @@ fn snapshot(job: &mut Job) -> Option<Result<kontra_engine::ir::Instrument, crate
     Some(read.map_err(Into::into))
 }
 
-fn read(job: &mut Job, rate: u32, store: &mut super::Store) -> Result<Built, crate::Error> {
-    let snapshot = snapshot(job);
-    let scripts = job
-        .restore
-        .as_ref()
-        .map_or(&[][..], |(p, _)| &p.scripts[..]);
-    let overrides = job
-        .restore
-        .as_ref()
-        .map(|(p, _)| &p.load_overrides)
+struct ReadSpec<'a> {
+    resolved: &'a std::path::Path,
+    restore: Option<&'a (SavedPart, Vec<SavedId>)>,
+    scripts_override: Option<&'a [Vec<String>]>,
+    overrides_override: Option<&'a BTreeMap<String, String>>,
+}
+
+fn read_instrument(
+    job: &mut Job,
+    spec: ReadSpec<'_>,
+    bases: &mut Vec<Arc<kontra_format_kontakt::SnapshotBase>>,
+    rate: u32,
+    store: &mut super::Store,
+) -> Result<Built, crate::Error> {
+    let ReadSpec {
+        resolved,
+        restore,
+        scripts_override,
+        overrides_override,
+    } = spec;
+    let snap = if scripts_override.is_none() {
+        snapshot(job, resolved, bases, restore.is_some())
+    } else {
+        None
+    };
+    let scripts =
+        scripts_override.unwrap_or_else(|| restore.map_or(&[][..], |(p, _)| &p.scripts[..]));
+    let overrides = overrides_override
         .cloned()
+        .or_else(|| restore.map(|(p, _)| p.load_overrides.clone()))
         .unwrap_or_default();
-    let mut instrument = match snapshot {
+    let mut instrument = match snap {
         Some(read) => read?,
         None => crate::instrument::read_saved_with_roots(
-            &job.path, scripts, &job.known, &job.roots, &overrides,
+            resolved, scripts, &job.known, &job.roots, &overrides,
         )?,
     };
     let mut restored = Vec::new();
-    if let Some((p, _)) = &job.restore {
+    if scripts_override.is_some() {
+        for (script, saved) in instrument.scripts.iter_mut().zip(scripts) {
+            script.saved.clone_from(saved);
+        }
+        instrument.recalled = false;
+    } else if let Some((p, _)) = restore {
         for (script, saved) in instrument.scripts.iter_mut().zip(scripts) {
             script.saved.clone_from(saved);
         }
@@ -137,8 +275,351 @@ fn read(job: &mut Job, rate: u32, store: &mut super::Store) -> Result<Built, cra
         job.saves.as_deref(),
         &overrides,
     );
+    built.offers = Some(compute_offers(&built.loaded.diagnostics, &job.roots));
     built.levels = restored;
     Ok(built)
+}
+
+fn read_multi(
+    job: &Job,
+    resolved: PathBuf,
+    rate: u32,
+    store: &mut super::Store,
+) -> Result<PreparedMulti, crate::Error> {
+    let mut loaded =
+        kontra_format_kontakt::multi_load(&resolved, None, &kontra_library::kontakt::candidates())?;
+    if loaded.slots.is_empty() {
+        return Err(crate::Error::Multi(loaded.failed.join("; ")));
+    }
+    if loaded.slots.iter().any(|s| s.sounds) {
+        for s in loaded.slots.iter().filter(|s| !s.sounds) {
+            loaded.failed.push(format!(
+                "slot {} ({}): sounds nothing itself and no part is on its channel, so its notes reach nothing",
+                s.index + 1,
+                s.instrument.name
+            ));
+        }
+        loaded.slots.retain(|s| s.sounds);
+    }
+    if let ([slot], Some(name)) = (loaded.slots.as_mut_slice(), resolved.file_stem()) {
+        slot.instrument.name = name.to_string_lossy().into_owned();
+    }
+    let (multi_engine, multi_notices) = Rack::build_multi_engine(rate, store, loaded.scripts);
+    let main_strips: Vec<&kontra_format_kontakt::OutputStrip> =
+        loaded.outputs.iter().filter(|o| o.routing < 0).collect();
+    let aux_strips: Vec<&kontra_format_kontakt::OutputStrip> =
+        loaded.outputs.iter().filter(|o| o.routing >= 0).collect();
+    let failed: Vec<String> = loaded
+        .failed
+        .iter()
+        .map(|f| format!("{}: {f}", resolved.display()))
+        .collect();
+    let mut slots = Vec::new();
+    for (at, slot) in (job.part..super::MAX_PARTS).zip(loaded.slots) {
+        let own = resolved.join(slot.index.to_string());
+        let apply_strip_fx = |inst: &mut ir::Instrument, out_slot: u16| {
+            if let Some(strip) = main_strips
+                .iter()
+                .find(|s| s.index == usize::from(out_slot))
+                .or_else(|| main_strips.get(usize::from(out_slot)))
+            {
+                for fx in strip.fx.iter().flatten() {
+                    inst.main.push(Some(fx.clone()));
+                }
+            }
+            for aux in &aux_strips {
+                let Ok(aux_idx) = usize::try_from(aux.routing) else {
+                    continue;
+                };
+                if aux_idx >= 8 {
+                    continue;
+                }
+                if let Some(first_fx) = aux.fx.iter().flatten().next() {
+                    if inst.sends.len() <= aux_idx {
+                        inst.sends.resize(aux_idx + 1, None);
+                    }
+                    if let Some(slot_ref) = inst.sends.get_mut(aux_idx)
+                        && slot_ref.is_none()
+                    {
+                        *slot_ref = Some(first_fx.clone());
+                    }
+                }
+            }
+        };
+        let mut instrument = slot.instrument;
+        instrument.source_path = Some(own.clone());
+        apply_strip_fx(&mut instrument, slot.output);
+        let initial_prog = u8::try_from(slot.program).unwrap_or(0).min(127);
+        let bank = if !slot.bank.is_empty() {
+            let mut programs = BTreeMap::new();
+            programs.insert(
+                initial_prog,
+                BankEntry {
+                    program: initial_prog,
+                    name: instrument.name.clone(),
+                    instrument: Arc::new(instrument.clone()),
+                    source_path: Some(own.clone()),
+                },
+            );
+            for (prog_id, mut bank_inst) in slot.bank {
+                if let Ok(prog) = u8::try_from(prog_id)
+                    && prog <= 127
+                {
+                    let prog_path = own.join(format!("p{prog}"));
+                    bank_inst.source_path = Some(prog_path.clone());
+                    apply_strip_fx(&mut bank_inst, slot.output);
+                    programs.insert(
+                        prog,
+                        BankEntry {
+                            program: prog,
+                            name: bank_inst.name.clone(),
+                            instrument: Arc::new(bank_inst),
+                            source_path: Some(prog_path),
+                        },
+                    );
+                }
+            }
+            Some(Bank {
+                active: initial_prog,
+                programs,
+            })
+        } else {
+            None
+        };
+        let mut built = Rack::build_part(
+            instrument,
+            rate,
+            store,
+            &job.moved,
+            job.saves.as_deref(),
+            &BTreeMap::new(),
+        );
+        built.offers = Some(compute_offers(&built.loaded.diagnostics, &job.roots));
+        let channel = u8::try_from(slot.channel)
+            .ok()
+            .filter(|&c| c <= 64)
+            .unwrap_or(0);
+        let resolved_out = main_strips
+            .iter()
+            .position(|s| s.index == usize::from(slot.output))
+            .unwrap_or(usize::from(slot.output));
+        let output = u8::try_from(resolved_out.min(super::OUTPUTS - 1)).unwrap_or(0);
+        slots.push(BuiltMultiSlot {
+            at,
+            own,
+            built,
+            bank,
+            channel,
+            output,
+        });
+    }
+    Ok(PreparedMulti {
+        path: resolved,
+        outputs: loaded.outputs,
+        midi_ports: loaded.midi_ports,
+        multi_engine,
+        multi_notices,
+        failed,
+        slots,
+    })
+}
+
+fn resolve_saved(libraries: &[(String, PathBuf, bool)], saved: &Saved) -> Saved {
+    let at = |p: &PathBuf| crate::relink::resolve(libraries, p, &saved.ids);
+    let mut out = saved.clone();
+    for p in &mut out.parts {
+        p.path = at(&p.path);
+        p.preset = p.preset.as_ref().map(at);
+    }
+    out.multi = out.multi.as_ref().map(at);
+    out
+}
+
+fn run_job(job: &mut Job, rate: u32, store: &mut super::Store) -> Outcome {
+    let kind = std::mem::replace(
+        &mut job.kind,
+        JobKind::Load {
+            restore: None,
+            bases: Vec::new(),
+            preset_hint: None,
+        },
+    );
+    match kind {
+        JobKind::Load {
+            restore,
+            mut bases,
+            preset_hint,
+        } => {
+            let resolved = if let Some(ref pair) = restore {
+                crate::relink::resolve(&job.libraries, &job.path, &pair.1)
+            } else {
+                crate::relink::resolve(&job.libraries, &job.path, &[])
+            };
+            job.path.clone_from(&resolved);
+            if restore.is_none() {
+                // Check in-place preset recall (`.nksn` or `.kontra`) and user preset load off-lock.
+                if let Some(hint) = preset_hint.as_deref()
+                    && let Some(preset) = crate::instrument::preset(&resolved, &job.known)
+                    && hint.can_recall(&preset)
+                {
+                    return Outcome::Recall {
+                        path: resolved,
+                        preset,
+                        hint_generation: Some(hint.generation),
+                    };
+                }
+                if let Some(user) = crate::presets::read(&resolved) {
+                    if let Some(hint) = preset_hint.as_deref()
+                        && let Some(preset) = hint.user_preset(&user, &resolved)
+                        && hint.can_recall(&preset)
+                    {
+                        return Outcome::Recall {
+                            path: resolved,
+                            preset,
+                            hint_generation: Some(hint.generation),
+                        };
+                    }
+                    let slots = crate::state::live_slots(
+                        &user.slot_types,
+                        &user.slot_responses,
+                        &user.mixer,
+                    );
+                    let overrides = user.load_overrides;
+                    let built = read_instrument(
+                        job,
+                        ReadSpec {
+                            resolved: &resolved,
+                            restore: None,
+                            scripts_override: Some(&user.scripts),
+                            overrides_override: Some(&overrides),
+                        },
+                        &mut bases,
+                        rate,
+                        store,
+                    );
+                    job.resolved_slots = Some(slots);
+                    job.resolved_overrides = overrides;
+                    return Outcome::Built(Box::new(built));
+                }
+                if kontra_format_kontakt::is_multi(&resolved) {
+                    return Outcome::Multi(read_multi(job, resolved, rate, store));
+                }
+            }
+            let built = read_instrument(
+                job,
+                ReadSpec {
+                    resolved: &resolved,
+                    restore: restore.as_deref(),
+                    scripts_override: None,
+                    overrides_override: None,
+                },
+                &mut bases,
+                rate,
+                store,
+            );
+            job.kind = JobKind::Load {
+                restore,
+                bases: Vec::new(),
+                preset_hint: None,
+            };
+            Outcome::Built(Box::new(built))
+        }
+        JobKind::LoadSaved {
+            scripts,
+            slots,
+            overrides,
+        } => {
+            let resolved = crate::relink::resolve(&job.libraries, &job.path, &[]);
+            job.path.clone_from(&resolved);
+            let mut no_bases = Vec::new();
+            let built = read_instrument(
+                job,
+                ReadSpec {
+                    resolved: &resolved,
+                    restore: None,
+                    scripts_override: Some(&scripts),
+                    overrides_override: Some(&overrides),
+                },
+                &mut no_bases,
+                rate,
+                store,
+            );
+            job.resolved_slots = Some(slots);
+            job.resolved_overrides = overrides;
+            Outcome::Built(Box::new(built))
+        }
+        JobKind::Restore {
+            restore_gen,
+            saved,
+            current_multi,
+        } => {
+            let resolved = resolve_saved(&job.libraries, &saved);
+            let multi_changed = resolved.multi.as_deref() != current_multi.as_deref();
+            let (multi_engine, multi_notices) = if multi_changed {
+                if let Some(ref mp) = resolved.multi {
+                    let (scripts, mut notices) = match kontra_format_kontakt::multi_scripts(mp) {
+                        Ok(scripts) => (scripts, Vec::new()),
+                        Err(e) => (Vec::new(), vec![format!("multi script: {e}")]),
+                    };
+                    let (engine, mut build_notices) =
+                        Rack::build_multi_engine(rate, store, scripts);
+                    notices.append(&mut build_notices);
+                    (engine, notices)
+                } else {
+                    (None, Vec::new())
+                }
+            } else {
+                (None, Vec::new())
+            };
+            let multi_path = resolved.multi.clone();
+            Outcome::Restore(PreparedRestore {
+                restore_gen,
+                saved: resolved,
+                multi_changed,
+                multi_path,
+                multi_engine,
+                multi_notices,
+            })
+        }
+        JobKind::MultiScripts { multi_gen } => {
+            let resolved = crate::relink::resolve(&job.libraries, &job.path, &[]);
+            let (scripts, mut notices) = match kontra_format_kontakt::multi_scripts(&resolved) {
+                Ok(scripts) => (scripts, Vec::new()),
+                Err(e) => (Vec::new(), vec![format!("multi script: {e}")]),
+            };
+            let (engine, mut build_notices) = Rack::build_multi_engine(rate, store, scripts);
+            notices.append(&mut build_notices);
+            Outcome::MultiScripts {
+                multi_gen,
+                path: resolved,
+                engine,
+                notices,
+            }
+        }
+        JobKind::ResolvePending { awaiting } => {
+            let mut ready = Vec::new();
+            let mut still_awaiting = Vec::new();
+            for (p, ids) in awaiting {
+                let single = Saved {
+                    ids,
+                    ..Saved::new(vec![p])
+                };
+                let resolved = resolve_saved(&job.libraries, &single);
+                let Some(part) = resolved.parts.into_iter().next() else {
+                    continue;
+                };
+                if crate::relink::present(&part.path) {
+                    ready.push((part, resolved.ids));
+                } else {
+                    still_awaiting.push((part, resolved.ids));
+                }
+            }
+            Outcome::ResolvePending {
+                ready,
+                still_awaiting,
+            }
+        }
+    }
 }
 
 impl Rack {
@@ -150,8 +631,8 @@ impl Rack {
             .name("kontra-loader".into())
             .spawn(move || {
                 for mut job in take {
-                    let built = read(&mut job, rate, &mut store);
-                    if give.send((job, built)).is_err() {
+                    let outcome = run_job(&mut job, rate, &mut store);
+                    if give.send((job, outcome)).is_err() {
                         return;
                     }
                     ready();
@@ -160,6 +641,98 @@ impl Rack {
             .is_ok()
         {
             self.loads.thread = Some((jobs, done));
+        }
+    }
+
+    pub(crate) fn background_loads(&self) -> bool {
+        self.loads.thread.is_some()
+    }
+
+    #[must_use]
+    pub fn has_pending_restore(&self) -> bool {
+        self.loads.restores_in_flight > 0
+    }
+
+    pub(crate) fn pending_restore(&self) -> Option<&Saved> {
+        self.loads.pending_restore.as_ref().map(|(_, s)| s)
+    }
+
+    pub(crate) fn next_multi_gen(&mut self) -> u64 {
+        self.loads.multi_gen = self.loads.multi_gen.wrapping_add(1);
+        self.loads.multi_gen
+    }
+
+    fn fill_context(&self, job: &mut Job) {
+        job.known = Arc::clone(&self.known.1);
+        job.roots = Arc::clone(&self.roots);
+        job.moved.clone_from(&self.moved);
+        job.saves.clone_from(&self.saves);
+        job.libraries.clone_from(&self.libraries);
+    }
+
+    pub(crate) fn post_restore(&mut self, saved: Saved) -> bool {
+        let Some((jobs, _)) = &self.loads.thread else {
+            return false;
+        };
+        self.loads.restore_gen = self.loads.restore_gen.wrapping_add(1);
+        let restore_gen = self.loads.restore_gen;
+        // Supersede any older queued multi-script job immediately.
+        self.loads.multi_gen = self.loads.multi_gen.wrapping_add(1);
+        let mut job = Job::new(0, PathBuf::new());
+        job.kind = JobKind::Restore {
+            restore_gen,
+            saved: saved.clone(),
+            current_multi: self.multi.clone(),
+        };
+        self.fill_context(&mut job);
+        if jobs.send(job).is_ok() {
+            self.loads.restores_in_flight += 1;
+            self.loads.pending_ops += 1;
+            self.loads.pending_restore = Some((restore_gen, saved));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn post_multi_scripts(&mut self, path: PathBuf) -> bool {
+        if self.loads.thread.is_none() {
+            return false;
+        }
+        let multi_gen = self.next_multi_gen();
+        let mut job = Job::new(0, path);
+        job.kind = JobKind::MultiScripts { multi_gen };
+        self.fill_context(&mut job);
+        let Some((jobs, _)) = &self.loads.thread else {
+            return false;
+        };
+        if jobs.send(job).is_ok() {
+            self.loads.pending_ops += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn post_resolve_pending(
+        &mut self,
+        awaiting: Vec<(SavedPart, Vec<SavedId>)>,
+    ) -> Result<(), Vec<(SavedPart, Vec<SavedId>)>> {
+        let Some((jobs, _)) = &self.loads.thread else {
+            return Err(awaiting);
+        };
+        let mut job = Job::new(0, PathBuf::new());
+        job.kind = JobKind::ResolvePending { awaiting };
+        self.fill_context(&mut job);
+        match jobs.send(job) {
+            Ok(()) => {
+                self.loads.pending_ops += 1;
+                Ok(())
+            }
+            Err(mpsc::SendError(job)) => match job.kind {
+                JobKind::ResolvePending { awaiting } => Err(awaiting),
+                _ => Ok(()),
+            },
         }
     }
 
@@ -173,16 +746,14 @@ impl Rack {
             *latest += 1;
             job.generation = *latest;
         }
-        (job.known, job.roots, job.moved) = (
-            Arc::clone(&self.known.1),
-            Arc::clone(&self.roots),
-            self.moved.clone(),
-        );
-        job.saves.clone_from(&self.saves);
-        let saved = job.restore.as_ref().map_or_else(
-            || SavedPart::new(job.part, job.path.clone(), self.mix_of(job.part)),
-            |(p, _)| p.clone(),
-        );
+        self.fill_context(&mut job);
+        let saved = match &job.kind {
+            JobKind::Load {
+                restore: Some(pair),
+                ..
+            } => pair.0.clone(),
+            _ => SavedPart::new(job.part, job.path.clone(), self.mix_of(job.part)),
+        };
         let loads = &mut self.loads;
         loads.running.retain(|r| r.0 != job.part);
         loads.running.push((job.part, job.generation, saved, false));
@@ -193,28 +764,126 @@ impl Rack {
             },
             None => job,
         };
-        let built = read(&mut job, self.rate, &mut self.store);
-        self.land(job, built)
+        let outcome = run_job(&mut job, self.rate, &mut self.store);
+        self.land_outcome(job, outcome)
     }
 
-    fn land(&mut self, job: Job, built: Result<Built, crate::Error>) -> Result<(), crate::Error> {
+    fn land_outcome(&mut self, job: Job, outcome: Outcome) -> Result<(), crate::Error> {
+        match outcome {
+            Outcome::Restore(prepared) => {
+                self.loads.restores_in_flight = self.loads.restores_in_flight.saturating_sub(1);
+                self.loads.pending_ops = self.loads.pending_ops.saturating_sub(1);
+                if self
+                    .loads
+                    .pending_restore
+                    .as_ref()
+                    .is_some_and(|(gen_id, _)| *gen_id == prepared.restore_gen)
+                {
+                    self.loads.pending_restore = None;
+                }
+                if prepared.restore_gen == self.loads.restore_gen {
+                    self.apply_restore_prepared(prepared);
+                }
+                Ok(())
+            }
+            Outcome::MultiScripts {
+                multi_gen,
+                path,
+                engine,
+                notices,
+            } => {
+                self.loads.pending_ops = self.loads.pending_ops.saturating_sub(1);
+                if multi_gen == self.loads.multi_gen {
+                    self.install_built_multi_scripts(Some(&path), engine, notices);
+                }
+                Ok(())
+            }
+            Outcome::ResolvePending {
+                ready,
+                still_awaiting,
+            } => {
+                self.loads.pending_ops = self.loads.pending_ops.saturating_sub(1);
+                self.awaiting.extend(still_awaiting);
+                for (p, ids) in ready {
+                    if let Err(e) = self.restore_part(&p, &ids) {
+                        self.notices.push(format!("part {}: {e}", p.part + 1));
+                    }
+                }
+                Ok(())
+            }
+            Outcome::Recall {
+                path,
+                preset,
+                hint_generation,
+            } => {
+                self.loads
+                    .running
+                    .retain(|r| (r.0, r.1) != (job.part, job.generation));
+                if self.loads.latest.get(job.part) != Some(&job.generation) {
+                    return Ok(());
+                }
+                let same_gen = hint_generation.is_none_or(|expected_gen| {
+                    self.parts
+                        .get(job.part)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|p| p.script.generation() == expected_gen)
+                });
+                if !same_gen || !self.recall(job.part, &preset, Some(&path)) {
+                    // Concurrent part state change invalidated the recall hint; reload in full.
+                    let mut fallback = Job::new(job.part, path);
+                    fallback.kind = JobKind::Load {
+                        restore: None,
+                        bases: Vec::new(),
+                        preset_hint: None,
+                    };
+                    self.post(fallback)?;
+                }
+                Ok(())
+            }
+            Outcome::Multi(prepared) => {
+                self.loads
+                    .running
+                    .retain(|r| (r.0, r.1) != (job.part, job.generation));
+                if self.loads.latest.get(job.part) != Some(&job.generation) {
+                    return Ok(());
+                }
+                self.install_prepared_multi(prepared?)
+            }
+            Outcome::Built(built) => self.land_built(job, *built),
+        }
+    }
+
+    fn land_built(
+        &mut self,
+        job: Job,
+        built: Result<Built, crate::Error>,
+    ) -> Result<(), crate::Error> {
         self.loads
             .running
             .retain(|r| (r.0, r.1) != (job.part, job.generation));
         if self.loads.latest.get(job.part) != Some(&job.generation) {
             return Ok(());
         }
+        let restore = match &job.kind {
+            JobKind::Load { restore, .. } => restore.as_deref(),
+            _ => None,
+        };
         let slots = job
-            .restore
-            .as_ref()
-            .map_or_else(Default::default, |(p, _)| {
-                crate::state::live_slots(&p.slot_types, &p.slot_responses, &p.mixer)
-            });
-        let overrides = job
-            .restore
-            .as_ref()
-            .map(|(p, _)| p.load_overrides.clone())
+            .resolved_slots
+            .clone()
+            .or_else(|| {
+                restore.map(|(p, _)| {
+                    crate::state::live_slots(&p.slot_types, &p.slot_responses, &p.mixer)
+                })
+            })
             .unwrap_or_default();
+        let overrides = if !job.resolved_overrides.is_empty() {
+            job.resolved_overrides.clone()
+        } else {
+            restore
+                .map(|(p, _)| p.load_overrides.clone())
+                .unwrap_or_default()
+        };
         // Async `Rack::load` of a standalone instrument clears any previous `.nkb` bank on this part.
         if let Some(slot_bank) = self.banks.get_mut(job.part) {
             *slot_bank = None;
@@ -226,7 +895,7 @@ impl Rack {
         if let (Some(base), Some(slot)) = (job.snapshot, self.snapshot_bases.get_mut(job.part)) {
             *slot = Some(base);
         }
-        if let Some((p, _)) = &job.restore {
+        if let Some((p, _)) = restore {
             self.restored(p);
         }
         Ok(())
@@ -242,14 +911,18 @@ impl Rack {
         else {
             return (placed, failed);
         };
-        for (job, built) in done {
-            let (part, path, restore) = (job.part, job.path.clone(), job.restore.clone());
+        for (job, outcome) in done {
+            let (part, path) = (job.part, job.path.clone());
+            let restore = match &job.kind {
+                JobKind::Load { restore, .. } => restore.as_deref().cloned(),
+                _ => None,
+            };
             let place = self
                 .loads
                 .running
                 .iter()
                 .any(|r| (r.0, r.1, r.3) == (part, job.generation, true));
-            match (self.land(job, built), restore) {
+            match (self.land_outcome(job, outcome), restore) {
                 (Ok(()), _) if place && self.parts.get(part).is_some_and(Option::is_some) => {
                     placed.push(part)
                 }
@@ -279,7 +952,7 @@ impl Rack {
 
     #[must_use]
     pub fn in_flight(&self) -> usize {
-        self.loads.running.len()
+        self.loads.running.len() + self.loads.pending_ops
     }
 
     pub(crate) fn supersede(&mut self, part: Option<usize>) {
