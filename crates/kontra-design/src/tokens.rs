@@ -17,22 +17,12 @@ use morf::theme::{AccentScope, ColorTokens, Plane, ThemeSpec, derive as derive_t
 // Type tokens
 // ---------------------------------------------------------------------------
 
-/// Body text size in logical pixels. Every spacing and control token derives
-/// from this scale.
 pub const TEXT: f32 = 12.0;
-/// Captions, readouts, and section titles.
 pub const SMALL: f32 = TEXT - 1.0;
-/// Compact labels (e.g. keybed octave tags, dense slot badges).
 pub const MICRO: f32 = TEXT - 2.0;
-/// Panel and sheet headings.
 pub const HEADING: f32 = TEXT + 2.0;
-/// Primary titles.
-pub const TITLE: f32 = TEXT * 5.0 / 3.0;
-
-pub const WEIGHT_REGULAR: f32 = 400.0;
-pub const WEIGHT_MEDIUM: f32 = 500.0;
+const TITLE: f32 = TEXT * 5.0 / 3.0;
 pub const WEIGHT_SEMIBOLD: f32 = 600.0;
-pub const WEIGHT_BOLD: f32 = 700.0;
 
 /// The bundled typeface every KONTRA view draws text with.
 pub const NOTO_SANS: &[u8] = include_bytes!("../../../assets/NotoSans.ttf");
@@ -185,40 +175,13 @@ pub const fn edges(top: f32, right: f32, bottom: f32, left: f32) -> Padding {
     Padding::trbl(top, right, bottom, left)
 }
 
-// ---------------------------------------------------------------------------
-// Radii tokens
-// ---------------------------------------------------------------------------
-
-/// Crisp square chrome (KONTRA's graphite look).
 pub const RADIUS_NONE: f32 = 0.0;
-/// Subtle badge / indicator corner.
-pub const RADIUS_NOTCH: f32 = NOTCH;
-/// Soft container corner.
-pub const RADIUS_SMALL: f32 = TIGHT;
-/// Control corner (Original look / pill-like chips).
-pub const RADIUS_CONTROL: f32 = TIGHT;
-/// Fully rounded pill.
-pub const RADIUS_PILL: f32 = CONTROL;
-
-// ---------------------------------------------------------------------------
-// Motion tokens
-// ---------------------------------------------------------------------------
-
-/// Fast micro-interaction transition (120 ms).
-pub const MOTION_FAST: f32 = 0.12;
-/// Standard panel / sidebar reveal (180 ms).
-pub const MOTION_DEFAULT: f32 = 0.18;
-/// Modal / sheet entrance (280 ms).
-pub const MOTION_SLOW: f32 = 0.28;
-/// Standard deceleration curve.
-pub const EASE_STANDARD: Ease = Ease::OutCubic;
-/// Emphasized curve for panels.
-pub const EASE_EMPHASIZED: Ease = Ease::OutQuad;
+const RADIUS_NOTCH: f32 = NOTCH;
 
 /// Advances a named motion tween using KONTRA's standard easing.
 #[must_use]
 pub fn tween(ui: &mut Ui, id: impl Into<Id>, target: f32, duration_s: f32) -> f32 {
-    ui.tween_ease(id, target, duration_s, EASE_STANDARD)
+    ui.tween_ease(id, target, duration_s, Ease::OutCubic)
 }
 
 // ---------------------------------------------------------------------------
@@ -464,8 +427,8 @@ pub fn palette(set: LookSet) -> Palette {
         ok: d.accent(AccentScope::Positive).text,
         hairline: d.hairline,
         border: d.edge,
-        hover: d.ink.with_alpha(srgb_alpha_to_linear_light(0.06, 0.906)),
-        active: d.ink.with_alpha(srgb_alpha_to_linear_light(0.12, 0.906)),
+        hover: d.ink.with_alpha(srgb_alpha_to_linear(0.06, 0.906, true)),
+        active: d.ink.with_alpha(srgb_alpha_to_linear(0.12, 0.906, true)),
         scrim: Color::from_rgba8(0, 0, 0, 205),
         radius: match set {
             LookSet::Kontra => RADIUS_NONE,
@@ -532,44 +495,27 @@ fn lin_to_srgb(c: f32) -> f32 {
     }
 }
 
-/// Calibrates a MORF-1 sRGB-blended alpha for a light foreground over dark
-/// studio surfaces so linear-light compositing produces the exact same sRGB
-/// pixel brightness (`#2c2c2c` hairlines, `#3c3c3c`/`#2e2e2e` chips, etc.).
+/// Calibrates a sRGB-authored overlay alpha (`0..=1`) for linear-light compositing.
 #[inline]
-fn srgb_alpha_to_linear_light(a_srgb: f32, fg_srgb: f32) -> f32 {
+fn srgb_alpha_to_linear(a_srgb: f32, fg_srgb: f32, light: bool) -> f32 {
     let a = a_srgb.clamp(0.0, 1.0);
-    if a <= 0.0 {
-        return 0.0;
+    if a <= 0.0 || a >= 1.0 {
+        return a;
     }
-    if a >= 1.0 {
-        return 1.0;
-    }
-    const BG_SRGB: f32 = 0.115;
-    let bg_lin = srgb_to_lin(BG_SRGB);
-    let fg_lin = srgb_to_lin(fg_srgb.max(BG_SRGB + 0.05));
-    let target_srgb = a * fg_srgb + (1.0 - a) * BG_SRGB;
-    let target_lin = srgb_to_lin(target_srgb);
-    ((target_lin - bg_lin) / (fg_lin - bg_lin).max(1e-4)).clamp(0.0, 1.0)
-}
-
-/// Calibrates a MORF-1 sRGB-blended alpha for a dark foreground (scrim, meter
-/// cover, banner wash) over brighter content so linear-light compositing
-/// produces the exact same sRGB darkening.
-#[inline]
-fn srgb_alpha_to_linear_dark(a_srgb: f32, fg_srgb: f32) -> f32 {
-    let a = a_srgb.clamp(0.0, 1.0);
-    if a <= 0.0 {
-        return 0.0;
-    }
-    if a >= 1.0 {
-        return 1.0;
-    }
-    const BG_SRGB: f32 = 0.55;
-    let bg_lin = srgb_to_lin(BG_SRGB);
-    let fg_lin = srgb_to_lin(fg_srgb.min(BG_SRGB - 0.05));
-    let target_srgb = a * fg_srgb + (1.0 - a) * BG_SRGB;
-    let target_lin = srgb_to_lin(target_srgb);
-    ((bg_lin - target_lin) / (bg_lin - fg_lin).max(1e-4)).clamp(0.0, 1.0)
+    let bg_srgb = if light { 0.115 } else { 0.55 };
+    let bg_lin = srgb_to_lin(bg_srgb);
+    let fg_lin = srgb_to_lin(if light {
+        fg_srgb.max(bg_srgb + 0.05)
+    } else {
+        fg_srgb.min(bg_srgb - 0.05)
+    });
+    let target_lin = srgb_to_lin(a * fg_srgb + (1.0 - a) * bg_srgb);
+    let (num, den) = if light {
+        (target_lin - bg_lin, fg_lin - bg_lin)
+    } else {
+        (bg_lin - target_lin, bg_lin - fg_lin)
+    };
+    (num / den.max(1e-4)).clamp(0.0, 1.0)
 }
 
 /// Converts a sRGB-authored overlay alpha (`0..=1`) for colour `c` into the
@@ -578,12 +524,7 @@ fn srgb_alpha_to_linear_dark(a_srgb: f32, fg_srgb: f32) -> f32 {
 pub fn linear_alpha(c: Color, alpha_srgb: f32) -> f32 {
     let lin = c.to_linear_rgba();
     let lum = (0.2126 * lin.r + 0.7152 * lin.g + 0.0722 * lin.b).clamp(0.0, 1.0);
-    let fg_srgb = lin_to_srgb(lum);
-    if c.0.l >= 0.45 {
-        srgb_alpha_to_linear_light(alpha_srgb, fg_srgb)
-    } else {
-        srgb_alpha_to_linear_dark(alpha_srgb, fg_srgb)
-    }
+    srgb_alpha_to_linear(alpha_srgb, lin_to_srgb(lum), c.0.l >= 0.45)
 }
 
 /// `c` with its alpha scaled by sRGB-calibrated `alpha` (0..1), as a [`Fill`].
@@ -743,12 +684,7 @@ pub fn resolve_fill(fill: &Fill) -> Color {
     let p = palette(LookSet::Kontra);
     match fill {
         Fill::Color(c) => *c,
-        Fill::Paint(paint) => match paint.as_ref() {
-            Paint::Solid(rgba) => Color::from_linear_rgba(morf::theme::LinearRgba::new(
-                rgba[0], rgba[1], rgba[2], rgba[3],
-            )),
-            Paint::Gradient(_) => p.ink,
-        },
+        Fill::Paint(_) => p.ink,
         Fill::Role(role) => match role {
             Role::Background | Role::OnAccent => p.ground,
             Role::Surface | Role::Plane | Role::Wash(_) => p.surface,
@@ -935,6 +871,9 @@ pub fn kit() -> morf_kit::Tokens {
     t.chrome.button.border_width = 0.0;
     t.chrome.toggle.border = None;
     t.chrome.toggle.border_width = 0.0;
+    t.chrome.panel.border = None;
+    t.chrome.panel.border_width = 0.0;
+    t.chrome.panel.radius = RADIUS_NONE;
     t.chrome.focus_width = HAIR;
     if LOOK_GEN.load(Ordering::Acquire) == gen_before {
         KIT_CACHE.with(|cache| {
@@ -944,7 +883,7 @@ pub fn kit() -> morf_kit::Tokens {
     t
 }
 
-/// Kit tokens with `Tone::Ink` overridden to `ink_color` (for vector `art`).
+/// Kit tokens with `Tone::Ink` overridden to `ink_color` (for vector `art` and colour bars).
 #[must_use]
 pub fn kit_with_ink(ink_color: Color) -> morf_kit::Tokens {
     let mut t = kit();
@@ -952,21 +891,30 @@ pub fn kit_with_ink(ink_color: Color) -> morf_kit::Tokens {
     t
 }
 
-/// Active fill colour for sliders and wedges (`hover` lifts brightness).
+/// Kit tokens with tight `TIGHT` (4 px) peer spacing for compact kit containers.
 #[must_use]
-pub fn slider_lit_color(hover: bool) -> Color {
-    Color::oklch(if hover { 0.88 } else { 0.80 }, 0.0, 0.0)
+pub fn kit_tight() -> morf_kit::Tokens {
+    let mut t = kit();
+    t.space = morf_kit::Space::on(TIGHT);
+    t
 }
 
-/// Crisp tick thumb colour for flat sliders and wheels.
+/// Kit tokens with hairline `HAIR` (1 px) peer spacing for dense strips and rows.
 #[must_use]
-pub fn slider_thumb_color() -> Color {
-    Color::oklch(0.85, 0.0, 0.0)
+pub fn kit_hair() -> morf_kit::Tokens {
+    let mut t = kit();
+    t.space = morf_kit::Space::on(HAIR);
+    t
 }
 
-// ---------------------------------------------------------------------------
-// Gradient tokens (pure `Gradient::BoxLinear` data; rendered by `El::fill_gradient`)
-// ---------------------------------------------------------------------------
+/// Kit tokens with semi-transparent modal scrim canvas for overlay backdrops.
+#[must_use]
+pub fn kit_scrim() -> morf_kit::Tokens {
+    let mut t = kit();
+    let g = palette(LookSet::Kontra).ground;
+    t.color.canvas = g.with_alpha(linear_alpha(g, 0.6));
+    t
+}
 
 #[inline]
 fn color_stop(offset: f32, c: Color) -> ColorStop {
@@ -976,33 +924,38 @@ fn color_stop(offset: f32, c: Color) -> ColorStop {
     }
 }
 
-/// Smooth 135° dark moody fallback gradient token for a library card without artwork,
-/// matching pre-MORF-2 KONTRA (`0.14 + 0.16 * byte/255` -> `* 0.45`).
+/// Smooth 135° dark moody fallback gradient token for a library card without artwork.
 #[must_use]
 pub fn card_fallback_gradient(name: &str) -> Gradient {
     let hue = name
         .bytes()
         .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
     let [r, g, b] = [0u32, 8, 16].map(|s| 0.14 + 0.16 * ((hue >> s) & 0xff) as f32 / 255.0);
-    let c0 = srgb(r, g, b);
-    let c1 = srgb(r * 0.45, g * 0.45, b * 0.45);
-    Gradient::box_linear(135.0, [color_stop(0.0, c0), color_stop(1.0, c1)])
+    Gradient::box_linear(
+        135.0,
+        [
+            color_stop(0.0, srgb(r, g, b)),
+            color_stop(1.0, srgb(r * 0.45, g * 0.45, b * 0.45)),
+        ],
+    )
 }
 
 /// Smooth 180° vertical dark scrim gradient token rising from a library card's foot.
 #[must_use]
 pub fn card_scrim_gradient(foot: f32) -> Gradient {
-    let a_mid = srgb_alpha_to_linear_dark(foot * 0.35, 0.0);
-    let a_bot = srgb_alpha_to_linear_dark(foot, 0.0);
-    let c0 = Color::from_rgba8(0, 0, 0, 0);
-    let c1 = Color::from_rgba8(0, 0, 0, 255).with_alpha(a_mid);
-    let c2 = Color::from_rgba8(0, 0, 0, 255).with_alpha(a_bot);
+    let black = Color::from_rgba8(0, 0, 0, 255);
     Gradient::box_linear(
         180.0,
         [
-            color_stop(0.0, c0),
-            color_stop(0.45, c1),
-            color_stop(1.0, c2),
+            color_stop(0.0, Color::from_rgba8(0, 0, 0, 0)),
+            color_stop(
+                0.45,
+                black.with_alpha(srgb_alpha_to_linear(foot * 0.35, 0.0, false)),
+            ),
+            color_stop(
+                1.0,
+                black.with_alpha(srgb_alpha_to_linear(foot, 0.0, false)),
+            ),
         ],
     )
 }

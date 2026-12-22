@@ -1,14 +1,15 @@
-//! Layout chrome, rules, section headers, sheets, code views, and a11y
-//! helpers built purely from MORF 2 layout primitives and KONTRA tokens.
+//! Layout chrome, typography, tonal planes, containers, sheets, and a11y
+//! helpers built purely from MORF 2 kit primitives and KONTRA tokens.
 
 use morf::prelude::*;
-use morf_kit::container;
+use morf_kit::{Emphasis, Face, Role, Skin, Tone, Type, container, ink_text, label, panel};
 
-use crate::icons::{Icon, glyph};
+use crate::controls::icon_button;
+use crate::icons::Icon;
 use crate::tokens::{
     CONTROL, HAIR, HEADING, INSET, LookSet, NOTCH, RADIUS_NONE, SMALL, SPACE, TEXT, TIGHT,
-    WEIGHT_SEMIBOLD, banner_wash_gradient, card_fallback_gradient, card_scrim_gradient, hairline,
-    ink, kit, palette, raised, secondary, warning,
+    WEIGHT_SEMIBOLD, banner_wash_gradient, card_fallback_gradient, card_scrim_gradient, kit,
+    kit_hair, kit_scrim, kit_tight, kit_with_ink, palette, resolve_fill,
 };
 
 pub use morf_kit::activated;
@@ -26,27 +27,155 @@ impl<T> IntoEl for Response<T> {
     }
 }
 
+/// Body-sized primary-ink text (`TEXT`, `Tone::Ink`).
+#[must_use]
+pub fn txt(s: impl Into<String>) -> El {
+    label(&kit(), s).ty(Type::Label).tone(Tone::Ink).el()
+}
+
+/// Caption-sized primary-ink text (`SMALL`, `Tone::Ink`).
+#[must_use]
+pub fn ink_cap(s: impl Into<String>) -> El {
+    label(&kit(), s).ty(Type::Caption).tone(Tone::Ink).el()
+}
+
+/// Caption-sized secondary/dim text (`SMALL`, `Tone::Dim`).
+#[must_use]
+pub fn dim(s: impl Into<String>) -> El {
+    label(&kit(), s).ty(Type::Caption).tone(Tone::Dim).el()
+}
+
+/// Body-sized secondary/dim text (`TEXT`, `Tone::Dim`).
+#[must_use]
+pub fn dim_body(s: impl Into<String>) -> El {
+    label(&kit(), s).ty(Type::Label).tone(Tone::Dim).el()
+}
+
+/// Caption-sized warning text (`SMALL`, `Tone::Warning`).
+#[must_use]
+pub fn warn_cap(s: impl Into<String>) -> El {
+    label(&kit(), s).ty(Type::Caption).tone(Tone::Warning).el()
+}
+
+/// Caption-sized accent text (`SMALL`, `Tone::Accent`).
+#[must_use]
+pub fn accent_cap(s: impl Into<String>) -> El {
+    label(&kit(), s).ty(Type::Caption).tone(Tone::Accent).el()
+}
+
+/// Text in an explicit colour (data/status/search-hit ink) via `morf_kit::ink_text`.
+#[must_use]
+pub fn tinted(s: impl Into<String>, ty: Type, color: Color) -> El {
+    ink_text(&kit(), s, ty, Face::Body, color)
+}
+
+/// Applies KONTRA's emit-time tonal plane (`Role::Canvas` / `Group` / `Inset` / `Control`).
+#[must_use]
+pub fn on_plane(role: Role, el: El) -> El {
+    Skin::new(role).apply(&kit(), el)
+}
+
+/// Applies the raised tonal surface (`Emphasis::Tonal`).
+#[must_use]
+pub fn on_raised(el: El) -> El {
+    Skin::control(Emphasis::Tonal).apply(&kit(), el)
+}
+
+/// Flat borderless colour strip/block backed by `morf_kit::panel` (zero `.fill()`).
+#[must_use]
+pub fn color_box(w: impl Into<Len>, h: impl Into<Len>, color: Color) -> El {
+    panel(&kit_with_ink(color), Tone::Ink, [])
+        .pad(0.0)
+        .w(w)
+        .h(h)
+}
+
+/// Flat borderless tone strip/block backed by `morf_kit::panel`.
+#[must_use]
+pub fn tone_box(w: impl Into<Len>, h: impl Into<Len>, tone: Tone) -> El {
+    panel(&kit(), tone, []).pad(0.0).w(w).h(h)
+}
+
+/// Translucent modal scrim backdrop wrapping `content`.
+#[must_use]
+pub fn scrim_backdrop(content: El) -> El {
+    panel(
+        &kit_scrim(),
+        Tone::Canvas,
+        [row![content]
+            .center()
+            .pad(INSET)
+            .w(Len::Pct(100.))
+            .h(Len::Pct(100.))],
+    )
+    .pad(0.0)
+    .w(Len::Pct(100.))
+    .h(Len::Pct(100.))
+}
+
+/// Vertical group spaced by `SPACE` (`morf_kit::container::group`).
+#[must_use]
+pub fn vgroup(items: impl IntoIterator<Item = El>) -> El {
+    container::group(&kit(), items)
+}
+
+/// Vertical group spaced by `TIGHT`.
+#[must_use]
+pub fn vtight(items: impl IntoIterator<Item = El>) -> El {
+    container::group(&kit_tight(), items)
+}
+
+/// Vertical group spaced by `HAIR`.
+#[must_use]
+pub fn vhair(items: impl IntoIterator<Item = El>) -> El {
+    container::group(&kit_hair(), items)
+}
+
+/// Non-wrapping horizontal strip spaced by `SPACE`.
+#[must_use]
+pub fn hstrip(items: impl IntoIterator<Item = El>) -> El {
+    container::strip_nowrap(&kit(), items)
+}
+
+/// Non-wrapping horizontal strip spaced by `TIGHT`.
+#[must_use]
+pub fn htight(items: impl IntoIterator<Item = El>) -> El {
+    container::strip_nowrap(&kit_tight(), items)
+}
+
+/// Non-wrapping horizontal strip spaced by `HAIR`.
+#[must_use]
+pub fn hhair(items: impl IntoIterator<Item = El>) -> El {
+    container::strip_nowrap(&kit_hair(), items)
+}
+
+/// Wrapping horizontal strip spaced by `TIGHT`.
+#[must_use]
+pub fn htight_wrap(items: impl IntoIterator<Item = El>) -> El {
+    container::strip(&kit_tight(), items)
+}
+
 /// Horizontal hairline separator.
 #[must_use]
 pub fn rule() -> El {
     morf_kit::rule(&kit())
 }
 
-/// Vertical hairline separator: stretches cleanly across a row (including
-/// inside `.scroll()`) without inflating height, and vertically centers when
-/// given an explicit `.h(...)` inside an `Align::Center` strip.
+/// Vertical hairline separator.
 #[must_use]
 pub fn vrule() -> El {
-    col([]).w(HAIR).fill(hairline()).shrink(0)
+    panel(&kit(), Tone::Hairline, []).pad(0.0).w(HAIR).shrink(0)
 }
 
 /// Small uppercase section caption label.
 #[must_use]
-pub fn section(label: impl Into<String>) -> El {
-    caption(label.into().to_uppercase())
+pub fn section(label_text: impl Into<String>) -> El {
+    label(&kit(), label_text.into().to_uppercase())
+        .ty(Type::Caption)
+        .tone(Tone::Dim)
+        .weight(WEIGHT_SEMIBOLD)
+        .el()
         .text_size(SMALL - HAIR)
-        .axes(&[("wght", WEIGHT_SEMIBOLD)])
-        .fill(secondary())
         .lines(1)
         .min_w(0)
         .shrink(0)
@@ -55,34 +184,32 @@ pub fn section(label: impl Into<String>) -> El {
 /// A horizontal control strip (used in headers, toolbars, and rack rows).
 #[must_use]
 pub fn strip(items: Vec<El>) -> El {
-    row(items)
-        .gap(SPACE)
-        .align(Align::Center)
-        .pad((SPACE, TIGHT))
-        .shrink(0)
+    hstrip(items).pad((SPACE, TIGHT)).shrink(0)
 }
 
 /// Compact tokenised badge / chip (flat, borderless).
 #[must_use]
-pub fn badge(label: impl Into<String>, tone: Fill) -> El {
-    row([caption(label).text_size(SMALL).fill(tone).lines(1)])
-        .pad((TIGHT, NOTCH))
-        .fill(raised())
-        .radius(RADIUS_NONE)
-        .shrink(0)
+pub fn badge(text: impl Into<String>, tone: Fill) -> El {
+    on_raised(
+        row![tinted(text, Type::Caption, resolve_fill(&tone)).lines(1)]
+            .pad((TIGHT, NOTCH))
+            .radius(RADIUS_NONE),
+    )
+    .shrink(0)
 }
 
 /// Empty-state message block.
 #[must_use]
 pub fn empty_state(headline: impl Into<String>, detail: impl Into<String>) -> El {
-    col([
-        body(headline)
-            .text_size(HEADING)
-            .axes(&[("wght", WEIGHT_SEMIBOLD)])
-            .fill(ink()),
-        caption(detail).text_size(SMALL).fill(secondary()),
+    vtight([
+        label(&kit(), headline)
+            .ty(Type::Body)
+            .tone(Tone::Ink)
+            .weight(WEIGHT_SEMIBOLD)
+            .el()
+            .text_size(HEADING),
+        dim(detail),
     ])
-    .gap(TIGHT)
     .align(Align::Center)
     .justify(Justify::Center)
     .pad(INSET)
@@ -126,43 +253,21 @@ pub fn banner_wash() -> El {
     block(Len::Fill, Len::Fill).fill_gradient(banner_wash_gradient())
 }
 
-/// Modal sheet card with uppercase section title, close button, and body
-/// (the caller wraps it in the modal scrim). `changed` is true when the user
-/// clicks outside the sheet, clicks Close, or presses Escape.
+/// Modal sheet card with uppercase section title, close button, and body.
 pub fn sheet(ui: &mut Ui, id: &str, title_text: &str, content: El) -> Response<bool> {
-    let close_id = format!("{id}-close");
-    let close_hit = activated(ui, &close_id);
-    let close_hovered = ui.hovered(&close_id);
-    let dismissed = ui.dismissed(&[id]) || close_hit;
-
-    let t = kit();
-    let close_btn = stack([glyph(
-        Icon::Close,
-        TEXT + TIGHT,
-        if close_hovered { ink() } else { secondary() },
-    )
-    .centered()])
-    .size(CONTROL, CONTROL)
-    .when(close_hovered, |e| e.fill(raised()))
-    .cursor(Cursor::Pointer)
-    .focusable()
-    .a11y(a11y_button("Close"))
-    .tip("Close")
-    .id(close_id);
-
-    let header = row([section(title_text), spacer(), close_btn])
+    let close_btn = icon_button(ui, format!("{id}-close"), Icon::Close, "Close", false);
+    let dismissed = ui.dismissed(&[id]) || close_btn.changed;
+    let header = row![section(title_text), spacer(), close_btn.el]
         .align(Align::Center)
         .align_self(Align::Stretch)
         .shrink(0);
-
-    let card = container::popover(&t, [header, rule(), content.grow(1.0).min_h(0)])
+    let card = container::popover(&kit(), [header, rule(), content.grow(1.0).min_h(0)])
         .pad(INSET * 1.5)
         .w(TEXT * 36.0)
         .max_w(CONTROL * 26.0)
         .max_h(CONTROL * 24.0)
         .clip()
         .id(id);
-
     Response {
         changed: dismissed,
         el: card,
@@ -175,44 +280,26 @@ pub fn code_view(id: &str, source: &str, diagnostics: &[(u32, String)]) -> El {
     let pal = palette(LookSet::Kontra);
     let mut rows = Vec::new();
     if source.is_empty() {
-        rows.push(
-            body("No script source loaded for this slot.".to_owned())
-                .text_size(SMALL)
-                .fill(secondary())
-                .pad(SPACE),
-        );
+        rows.push(dim("No script source loaded for this slot.").pad(SPACE));
     } else {
         for (idx, line) in source.lines().enumerate() {
             let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
             let diag = diagnostics.iter().find(|(ln, _)| *ln == line_no);
             let mut cells = vec![
-                caption(format!("{line_no:>4}"))
-                    .text_size(SMALL)
-                    .fill(secondary())
-                    .w(TEXT * 3.0)
-                    .shrink(0),
-                body(line.to_owned())
-                    .text_size(SMALL)
-                    .fill(ink())
-                    .lines(1)
-                    .min_w(0)
-                    .grow(1.0),
+                dim(format!("{line_no:>4}")).w(TEXT * 3.0).shrink(0),
+                ink_cap(line.to_owned()).lines(1).min_w(0).grow(1.0),
             ];
             if let Some((_, msg)) = diag {
-                cells.push(
-                    caption(msg.clone())
-                        .text_size(SMALL)
-                        .fill(warning())
-                        .lines(1)
-                        .shrink(0),
-                );
+                cells.push(warn_cap(msg.clone()).lines(1).shrink(0));
             }
-            let r = row(cells)
-                .gap(SPACE)
-                .align(Align::Center)
-                .pad((TIGHT, HAIR))
-                .align_self(Align::Stretch)
-                .when(diag.is_some(), |e| e.fill(Fill::from(pal.code_error_bg)));
+            let r = hstrip(cells).pad((TIGHT, HAIR)).align_self(Align::Stretch);
+            let r = if diag.is_some() {
+                panel(&kit_with_ink(pal.code_error_bg), Tone::Ink, [r])
+                    .pad(0.0)
+                    .align_self(Align::Stretch)
+            } else {
+                r
+            };
             rows.push(r);
         }
     }
@@ -225,7 +312,7 @@ pub fn code_view(id: &str, source: &str, diagnostics: &[(u32, String)]) -> El {
 }
 
 /// Places `el` at `(x, y)` from its parent stack's top-left corner using
-/// MORF's native `nudge` transform (zero wrapper node; supports negative coordinates).
+/// MORF's native `nudge` transform.
 #[must_use]
 pub fn place_at(el: El, x: f32, y: f32) -> El {
     if x == 0.0 && y == 0.0 {
@@ -248,8 +335,7 @@ pub fn a11y_role(name: impl Into<String>, role: &str, value: Option<String>) -> 
     a
 }
 
-/// Pointer position relative to `id`'s top-left corner from the previous frame,
-/// if both the pointer and element rect are known.
+/// Pointer position relative to `id`'s top-left corner from the previous frame.
 #[must_use]
 pub fn pointer_local(ui: &Ui, id: &str) -> Option<(f32, f32)> {
     let p = ui.local_pos(id)?;

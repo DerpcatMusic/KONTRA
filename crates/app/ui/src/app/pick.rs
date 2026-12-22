@@ -1,30 +1,32 @@
-//! The file a part's script asks for (a library's own Save and Load), picked
-//! among those saved for its instrument: KONTRA shows this sheet, not the
-//! system's file dialog.
+//! Instrument script file save/load sheet (replaces native OS file dialog).
 
 use morf::prelude::*;
 
 use super::{Action, App, FilePick};
-use crate::kit::{self, button, list_row};
-use crate::theme::{CONTROL, HAIR, SPACE, secondary};
+use crate::kit::{self, button, dim, list_row, vgroup, vhair};
+use crate::theme::{CONTROL, HAIR};
 
-/// The rows the list shows at once; more scroll.
 const ROWS: f32 = 8.;
 
-/// The sheet for `pick`: the names saved so far, and, to save, a name to
-/// type (a saved one clicked fills it). Open takes a name clicked.
 pub(super) fn sheet(ui: &mut Ui, app: &mut App, pick: FilePick, out: &mut Vec<Action>) -> El {
-    // A new pick starts empty, its field focused.
     if app.view.picking.as_ref() != Some(&pick) {
         app.view.pick_name.clear();
         app.view.picking = Some(pick.clone());
         ui.focus("pick-name");
     }
     let mut answer = None;
-    let rows: Vec<El> = (pick.names.iter().enumerate())
+    let rows: Vec<El> = pick
+        .names
+        .iter()
+        .enumerate()
         .map(|(n, name)| {
-            let shown = app.view.pick_name == *name;
-            let r = list_row(ui, format!("pick-{n}"), (name, ""), None, shown);
+            let r = list_row(
+                ui,
+                format!("pick-{n}"),
+                (name, ""),
+                None,
+                app.view.pick_name == *name,
+            );
             if r.changed {
                 app.view.pick_name.clone_from(name);
                 if !pick.save {
@@ -34,14 +36,15 @@ pub(super) fn sheet(ui: &mut Ui, app: &mut App, pick: FilePick, out: &mut Vec<Ac
             r.el
         })
         .collect();
-    let list = match rows.is_empty() {
-        true => caption("Nothing saved for this instrument yet.").fill(secondary()),
-        false => (col(rows).gap(HAIR).w(Len::Pct(100.)))
+    let list = if rows.is_empty() {
+        dim("Nothing saved for this instrument yet.")
+    } else {
+        vhair(rows)
+            .w(Len::Pct(100.))
             .scroll()
             .id("pick-list")
             .h(ROWS * (CONTROL + HAIR))
-            .w(Len::Pct(100.))
-            .min_h(0),
+            .min_h(0)
     };
     let mut items = vec![list];
     let verb = if pick.save { "Save" } else { "Open" };
@@ -58,8 +61,7 @@ pub(super) fn sheet(ui: &mut Ui, app: &mut App, pick: FilePick, out: &mut Vec<Ac
     }
     items.push(go.el);
     let title = if pick.save { "Save file" } else { "Open file" };
-    let content = col(items).gap(SPACE).w(Len::Pct(100.));
-    let r = kit::sheet(ui, "pick", title, content);
+    let r = kit::sheet(ui, "pick", title, vgroup(items).w(Len::Pct(100.)));
     if r.changed {
         answer = Some(None);
     }

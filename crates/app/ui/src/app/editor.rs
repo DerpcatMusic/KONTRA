@@ -1,14 +1,4 @@
 //! Unified Kontakt Pro / UVI Falcon-grade Instrument Editor (`PartTab::Editor`).
-//!
-//! Persistent Falcon-style Structure Tree + five synchronized studio modes
-//! sharing one [`EditorSelection`]:
-//! - **Signal Flow** (default): Source/Group Mix, Group Insert FX, Amp AHDSR,
-//!   Modulation Matrix, Instrument/Bus/Send FX, and Live Script Link.
-//! - **Mapping & Wave**: Interactive Key×Velocity map, waveform/loop preview,
-//!   and complete Zone parameter inspector.
-//! - **FX & Buses**: Master & Bus mixer + expanded multi-chain DSP console.
-//! - **Modulation**: AHDSR, LFO bank, full Modulation Matrix, and MPE curve.
-//! - **Scripting**: Multi-slot live KSP / Luau / Native editor & compiler.
 
 mod components;
 mod fx_chain;
@@ -20,19 +10,70 @@ mod tree;
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 
+use kontra_design::kit;
 use kontra_protocol::edit::{
-    EditScope, EditorEffectSlot, EditorGroup, EditorModRoute, EditorPillar, EditorRack,
+    EditOp, EditScope, EditorEffectSlot, EditorGroup, EditorModRoute, EditorPillar, EditorRack,
     EditorScriptSlot, EditorSelection, EditorSnapshot, EditorZone,
 };
 use morf::prelude::*;
 
 use super::{Action, Part, View};
-use crate::kit::{button, container, edges, knob, latch, tab};
-use crate::theme::{NOTCH, SPACE, TIGHT, ink, secondary};
-use kontra_design::kit;
+use crate::kit::{
+    Tone, button, container, dim, edges, hstrip, htight, ink_cap, knob, latch, tab, tone_box,
+    vgroup, vhair,
+};
+use crate::theme::{MARK, NOTCH, TIGHT};
 
-/// Studio rotary knob with visible parameter label above and live formatted
-/// physical readout below (matching Kontakt Pro / UVI Falcon parameter cells).
+pub(super) fn hash_val<T: Hash>(v: &T) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}
+
+pub(super) fn emit_edit(out: &mut Vec<Action>, part: usize, tx_id: u64, op: EditOp) {
+    out.push(Action::Edit { part, tx_id, op });
+}
+
+pub(super) fn selected_group(sel: &EditorSelection) -> usize {
+    match sel.scope {
+        EditScope::Group { group, .. } | EditScope::Zone { group, .. } => group,
+        _ => 0,
+    }
+}
+
+pub(super) fn target_groups(snap: &EditorSnapshot, all: bool, fallback: usize) -> Vec<usize> {
+    if all {
+        snap.groups.iter().map(|g| g.index).collect()
+    } else {
+        vec![fallback]
+    }
+}
+
+pub(super) fn format_pan(pan: f64) -> String {
+    let pct = (pan * 100.0).round() as i32;
+    if pct.abs() <= 1 {
+        "C".to_owned()
+    } else if pct < 0 {
+        format!("L{}", -pct)
+    } else {
+        format!("R{pct}")
+    }
+}
+
+pub(super) fn script_dot(bypassed: bool, faults: u32) -> El {
+    let tone = if bypassed {
+        Tone::Dim
+    } else if faults > 0 {
+        Tone::Warning
+    } else {
+        Tone::Success
+    };
+    tone_box(MARK * 2.0, MARK * 2.0, tone)
+        .radius(MARK)
+        .shrink(0)
+}
+
+/// Studio rotary knob with parameter label above and live readout below.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn studio_knob(
     ui: &mut Ui,
@@ -44,22 +85,58 @@ pub(super) fn studio_knob(
     default: f64,
 ) -> crate::kit::Response {
     let r = knob(ui, id, (label, readout), value, range, default);
-    let cell = col![
-        caption(label.to_owned()).fill(secondary()).lines(1),
-        r.el,
-        caption(readout.to_owned()).fill(ink()).lines(1),
-    ]
-    .gap(NOTCH)
-    .align(Align::Center)
-    .min_w(kontra_design::EDITOR_KNOB_CELL_MIN_W)
-    .pad(edges(NOTCH, TIGHT, NOTCH, TIGHT));
+    let el = vhair([dim(label).lines(1), r.el, ink_cap(readout).lines(1)])
+        .align(Align::Center)
+        .min_w(kontra_design::EDITOR_KNOB_CELL_MIN_W)
+        .pad(edges(NOTCH, TIGHT, NOTCH, TIGHT));
     crate::kit::Response {
         changed: r.changed,
-        el: cell,
+        el,
     }
 }
 
-/// Deterministic drag-coalescing transaction id for continuous knob/slider drags.
+/// Shared Volume / Pan / Tune rotary knob triplet used by Instrument, Group, and Zone editors.
+pub(super) fn mix_knobs(
+    ui: &mut Ui,
+    prefix: &str,
+    labels: [&str; 3],
+    values: &mut [f64; 3],
+) -> (bool, [El; 3]) {
+    let readouts = [
+        format!("{:+.1} dB", values[0]),
+        format_pan(values[1]),
+        format!("{:+.1} st", values[2]),
+    ];
+    let v = studio_knob(
+        ui,
+        format!("{prefix}-vol"),
+        labels[0],
+        &readouts[0],
+        &mut values[0],
+        -60.0..=12.0,
+        0.0,
+    );
+    let p = studio_knob(
+        ui,
+        format!("{prefix}-pan"),
+        labels[1],
+        &readouts[1],
+        &mut values[1],
+        -1.0..=1.0,
+        0.0,
+    );
+    let t = studio_knob(
+        ui,
+        format!("{prefix}-tune"),
+        labels[2],
+        &readouts[2],
+        &mut values[2],
+        -24.0..=24.0,
+        0.0,
+    );
+    (v.changed || p.changed || t.changed, [v.el, p.el, t.el])
+}
+
 pub(super) fn drag_tx_id(part: usize, kind: u64, a: usize, b: usize) -> u64 {
     ((part as u64 + 1) << 48) | (kind << 32) | (((a as u64) & 0xFFFF) << 16) | ((b as u64) & 0xFFFF)
 }
@@ -68,14 +145,14 @@ fn project_snapshot(p: &Part, part_idx: usize) -> Cow<'_, EditorSnapshot> {
     if let Some(snap) = &p.editor {
         return Cow::Borrowed(snap);
     }
-    let groups: Vec<EditorGroup> = p
+    let groups = p
         .groups
         .iter()
         .enumerate()
-        .map(|(i, name)| EditorGroup {
-            index: i,
+        .map(|(index, name)| EditorGroup {
+            index,
             name: name.clone(),
-            zone_count: p.zones.iter().filter(|z| z.group == i).count(),
+            zone_count: p.zones.iter().filter(|z| z.group == index).count(),
             source_mode: "Sampler".to_owned(),
             keytrack: 1.0,
             speed: 1.0,
@@ -83,13 +160,13 @@ fn project_snapshot(p: &Part, part_idx: usize) -> Cow<'_, EditorSnapshot> {
             ..EditorGroup::default()
         })
         .collect();
-    let zones: Vec<EditorZone> = p
+    let zones = p
         .zones
         .iter()
         .enumerate()
-        .map(|(i, z)| EditorZone {
+        .map(|(index, z)| EditorZone {
             group: z.group,
-            index: i,
+            index,
             sample_name: z.sample.clone(),
             key_lo: z.keys.0,
             key_hi: z.keys.1,
@@ -102,8 +179,7 @@ fn project_snapshot(p: &Part, part_idx: usize) -> Cow<'_, EditorSnapshot> {
             ..EditorZone::default()
         })
         .collect();
-    let mut effects = Vec::new();
-    let mut mod_routes = Vec::new();
+    let (mut effects, mut mod_routes) = (Vec::new(), Vec::new());
     for (g_idx, s) in p.sounds.iter().enumerate() {
         for (slot, fx) in s.effects.iter().enumerate() {
             effects.push(EditorEffectSlot {
@@ -115,9 +191,9 @@ fn project_snapshot(p: &Part, part_idx: usize) -> Cow<'_, EditorSnapshot> {
                 params: Vec::new(),
             });
         }
-        for (r_idx, (src, tgt, _)) in s.mods.iter().enumerate() {
+        for (index, (src, tgt, _)) in s.mods.iter().enumerate() {
             mod_routes.push(EditorModRoute {
-                index: r_idx,
+                index,
                 group: g_idx,
                 source: src.clone(),
                 target: tgt.clone(),
@@ -128,7 +204,7 @@ fn project_snapshot(p: &Part, part_idx: usize) -> Cow<'_, EditorSnapshot> {
             });
         }
     }
-    let scripts: Vec<EditorScriptSlot> = p
+    let scripts = p
         .scripts
         .iter()
         .enumerate()
@@ -158,72 +234,46 @@ struct EditorInteractState {
     epoch: u64,
 }
 
-fn editor_memo_id(tag: &str, part: usize) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (0x4B4F_4E54_5241_ED01u64, tag, part).hash(&mut h);
-    h.finish()
-}
-
 fn selection_key(sel: &EditorSelection) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    sel.scope.hash(&mut h);
-    sel.pillar.hash(&mut h);
-    sel.active_rack.hash(&mut h);
-    sel.group_fx_slot.hash(&mut h);
-    sel.rack_fx_slot.hash(&mut h);
-    sel.edit_all_groups.hash(&mut h);
-    sel.script_slot.hash(&mut h);
-    h.finish()
+    hash_val(&(
+        &sel.scope,
+        sel.pillar,
+        sel.active_rack,
+        sel.group_fx_slot,
+        sel.rack_fx_slot,
+        sel.edit_all_groups,
+        sel.script_slot,
+    ))
 }
 
-fn snapshot_memo_key(p: &Part, snap: &EditorSnapshot) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (
-        p.editor.is_some(),
-        snap.part,
-        snap.revision,
-        snap.library_name.as_str(),
-        snap.format_tag.as_str(),
-        snap.delta_count,
-        snap.ab_original,
-    )
-        .hash(&mut h);
-    (
-        snap.buses.len(),
-        snap.groups.len(),
-        snap.zones.len(),
-        snap.effects.len(),
-        snap.mod_routes.len(),
-        snap.scripts.len(),
-    )
-        .hash(&mut h);
-    h.finish()
-}
-
-/// Renders the unified Pro Instrument Editor for part `n`.
 pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<Action>) -> El {
     let snap = project_snapshot(p, n);
-
     let part_u8 = u8::try_from(n).unwrap_or(0);
     if matches!(v.editor_selection.scope, EditScope::Part(id) if id != part_u8) {
         v.editor_selection.scope = EditScope::Part(part_u8);
     }
 
-    let mut pillars = Vec::new();
-    for (pillar, label) in [
+    let pillars: Vec<El> = [
         (EditorPillar::SignalFlow, "Signal Flow"),
         (EditorPillar::Components, "Mapping & Wave"),
         (EditorPillar::Processing, "FX & Buses"),
         (EditorPillar::Modulation, "Modulation"),
         (EditorPillar::Scripting, "Scripts"),
-    ] {
-        let active = v.editor_selection.pillar == pillar;
-        let r = tab(ui, format!("ed-{n}-pillar-{label}"), label, active);
+    ]
+    .into_iter()
+    .map(|(pillar, label)| {
+        let r = tab(
+            ui,
+            format!("ed-{n}-pillar-{label}"),
+            label,
+            v.editor_selection.pillar == pillar,
+        );
         if r.changed {
             v.editor_selection.pillar = pillar;
         }
-        pillars.push(r.el);
-    }
+        r.el
+    })
+    .collect();
 
     let all_grp_r = latch(
         ui,
@@ -236,48 +286,51 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
         v.editor_selection.edit_all_groups = !v.editor_selection.edit_all_groups;
     }
 
-    let undo_text = if snap.undo_label.is_empty() {
-        "Undo".to_owned()
-    } else {
-        format!("Undo: {}", snap.undo_label)
+    let lbl = |base: &str, detail: &str| {
+        if detail.is_empty() {
+            base.to_owned()
+        } else {
+            format!("{base}: {detail}")
+        }
     };
-    let undo_r = button(ui, format!("ed-{n}-undo"), &undo_text, false);
+    let undo_r = button(
+        ui,
+        format!("ed-{n}-undo"),
+        &lbl("Undo", &snap.undo_label),
+        false,
+    );
     if undo_r.changed && snap.can_undo {
         out.push(Action::Undo(n));
     }
-
-    let redo_text = if snap.redo_label.is_empty() {
-        "Redo".to_owned()
-    } else {
-        format!("Redo: {}", snap.redo_label)
-    };
-    let redo_r = button(ui, format!("ed-{n}-redo"), &redo_text, false);
+    let redo_r = button(
+        ui,
+        format!("ed-{n}-redo"),
+        &lbl("Redo", &snap.redo_label),
+        false,
+    );
     if redo_r.changed && snap.can_redo {
         out.push(Action::Redo(n));
     }
-
-    let ab_label = if snap.ab_original {
-        "A/B: Orig"
-    } else {
-        "A/B: Edit"
-    };
     let ab_r = latch(
         ui,
         format!("ed-{n}-ab"),
-        ab_label,
+        if snap.ab_original {
+            "A/B: Orig"
+        } else {
+            "A/B: Edit"
+        },
         "Toggle A/B compare",
         snap.ab_original,
     );
     if ab_r.changed {
         out.push(Action::ToggleAB(n));
     }
-
     let save_r = button(ui, format!("ed-{n}-save-delta"), "Save Delta", false);
     if save_r.changed {
         out.push(Action::SaveDelta(n));
     }
 
-    let status = caption(format!(
+    let status = dim(format!(
         "{} · {}v · {}g · {}z · {} edits",
         if snap.format_tag.is_empty() {
             "Instrument"
@@ -289,66 +342,78 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
         snap.zones.len(),
         snap.delta_count,
     ))
-    .fill(secondary())
     .lines(1)
     .shrink(0);
 
     let toolbar = container::bar(
         &kit(),
-        [row(pillars).gap(TIGHT).align(Align::Center), all_grp_r.el],
+        [htight(pillars), all_grp_r.el],
         [status, undo_r.el, redo_r.el, ab_r.el, save_r.el],
     );
 
-    // Memoize Structure Tree and active Pillar workspace keyed on snapshot
-    // revision + selection + menu + interaction transitions, isolating live
-    // voice badges in `toolbar` outside both memos so passive mouse moves and
-    // voice ticks hit `ui.memo` in O(1) while clicks/drags/keys always run.
     let buttons_now = !ui.last_buttons().is_empty();
     let wheel = ui.wheel();
-    let wheel_now = wheel.x.abs() > 1e-4 || wheel.y.abs() > 1e-4;
-    let other_input = !ui.keys().is_empty() || ui.focus_is_text() || v.menu.is_some() || wheel_now;
+    let other_input = !ui.keys().is_empty()
+        || ui.focus_is_text()
+        || v.menu.is_some()
+        || wheel.x.abs() > 1e-4
+        || wheel.y.abs() > 1e-4;
     let interact_gen = {
         let st = ui.local::<EditorInteractState>(format!("ed-{n}-interact"));
-        let active_input = buttons_now || st.prev_buttons || other_input;
+        let active = buttons_now || st.prev_buttons || other_input;
         st.prev_buttons = buttons_now;
-        if active_input {
+        if active {
             st.epoch = st.epoch.wrapping_add(1);
         }
         st.epoch
     };
-    let snap_key = snapshot_memo_key(p, &snap);
-    let tree_voices_key = {
+    let snap_key = hash_val(&(
+        (
+            p.editor.is_some(),
+            snap.part,
+            snap.revision,
+            snap.library_name.as_str(),
+            snap.format_tag.as_str(),
+            snap.delta_count,
+            snap.ab_original,
+        ),
+        (
+            snap.buses.len(),
+            snap.groups.len(),
+            snap.zones.len(),
+            snap.effects.len(),
+            snap.mod_routes.len(),
+            snap.scripts.len(),
+        ),
+    ));
+    let voices_key = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for g in &snap.groups {
             g.active_voices.hash(&mut h);
         }
         h.finish()
     };
-    let sel_key = selection_key(&v.editor_selection);
-    let menu_key = {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        v.menu.as_deref().hash(&mut h);
-        h.finish()
-    };
-    let tree_key = {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (snap_key, tree_voices_key, sel_key, interact_gen).hash(&mut h);
-        h.finish()
-    };
-    let tree_pane = ui.memo(editor_memo_id("tree", n), tree_key, |ui| {
-        tree::view(ui, &snap, n, &mut v.editor_selection, out)
-    });
-    // Re-hash selection after tree clicks so main pane tracks any scope change
-    // on the same frame. `mapping_grid_ranged` uses pure proportional flex
-    // geometry, so resize never needs a rect-memo hack.
-    let sel_key_after = selection_key(&v.editor_selection);
-    let main_key = {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (snap_key, sel_key_after, menu_key, interact_gen).hash(&mut h);
-        h.finish()
-    };
-    let main_pane = ui.memo(editor_memo_id("main", n), main_key, |ui| {
-        match v.editor_selection.pillar {
+    let tree_key = hash_val(&(
+        snap_key,
+        voices_key,
+        selection_key(&v.editor_selection),
+        interact_gen,
+    ));
+    let tree_pane = ui.memo(
+        hash_val(&(0x4B4F_4E54_5241_ED01u64, "tree", n)),
+        tree_key,
+        |ui| tree::view(ui, &snap, n, &mut v.editor_selection, out),
+    );
+    let main_key = hash_val(&(
+        snap_key,
+        selection_key(&v.editor_selection),
+        v.menu.as_deref(),
+        interact_gen,
+    ));
+    let main_pane = ui.memo(
+        hash_val(&(0x4B4F_4E54_5241_ED01u64, "main", n)),
+        main_key,
+        |ui| match v.editor_selection.pillar {
             EditorPillar::SignalFlow => {
                 signal_flow::view(ui, &mut v.menu, &snap, n, &mut v.editor_selection, out)
             }
@@ -362,10 +427,11 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
                 modulation::view(ui, &mut v.menu, &snap, n, &v.editor_selection, out)
             }
             EditorPillar::Scripting => scripting::view(ui, &snap, n, &mut v.editor_selection, out),
-        }
-    });
+        },
+    );
 
-    let workspace = row![tree_pane, main_pane.grow(1.).min_w(0)].gap(SPACE);
-
-    col![toolbar, workspace].gap(SPACE)
+    vgroup([
+        toolbar,
+        hstrip([tree_pane, main_pane.grow(1.).min_w(0)]).align(Align::Start),
+    ])
 }

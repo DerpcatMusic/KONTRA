@@ -1,17 +1,21 @@
-//! Kontakt Pro / Falcon Signal-Flow Workbench (default Edit Tab mode):
-//! Group/Source -> Group Insert FX -> Amp AHDSR + LFO + Mod Matrix ->
-//! Instrument/Bus/Send FX -> Live Script Connection Bar.
+//! Kontakt Pro / Falcon Signal-Flow Workbench (default Edit Tab mode).
 
+use kontra_design::kit;
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorPillar, EditorRack, EditorSelection, EditorSnapshot,
 };
 use morf::prelude::*;
 
 use super::super::Action;
-use super::{drag_tx_id, fx_chain, modulation, studio_knob};
-use crate::kit::{button, container, edges, latch, section, select};
-use crate::theme::{MARK, NOTCH, SPACE, TIGHT, accent, ok, secondary, warning};
-use kontra_design::kit;
+use super::{
+    drag_tx_id, emit_edit, fx_chain, mix_knobs, modulation, script_dot, selected_group,
+    studio_knob, target_groups,
+};
+use crate::kit::{
+    accent_cap, button, container, dim, edges, htight, htight_wrap, latch, section, select, vgroup,
+    vtight,
+};
+use crate::theme::{NOTCH, TIGHT};
 
 pub(super) fn view(
     ui: &mut Ui,
@@ -21,61 +25,26 @@ pub(super) fn view(
     selection: &mut EditorSelection,
     out: &mut Vec<Action>,
 ) -> El {
-    let selected_group = match selection.scope {
-        EditScope::Group { group, .. } | EditScope::Zone { group, .. } => group,
-        _ => 0,
-    };
-
+    let grp = selected_group(selection);
     let mut sections = Vec::new();
 
-    // 1. Source & Group Mix Module
-    if let Some(g) = snap
-        .groups
-        .get(selected_group)
-        .or_else(|| snap.groups.first())
-    {
-        let mut vol = f64::from(g.volume_db);
-        let mut pan = f64::from(g.pan);
-        let mut tune = f64::from(g.tune_semitones);
-        let mut kt = f64::from((g.keytrack * 100.0).clamp(0.0, 200.0));
-        let mut spd = f64::from((g.speed * 100.0).clamp(10.0, 400.0));
-
-        let v_txt = format!("{:+.1} dB", vol);
-        let p_txt = fx_chain::format_pan(pan);
-        let t_txt = format!("{:+.1} st", tune);
-        let k_txt = format!("{:.0}%", kt);
-        let s_txt = format!("{:.0}%", spd);
-
-        let v_r = studio_knob(
-            ui,
-            format!("ed-{part}-sf-g{}-vol", g.index),
-            "Volume",
-            &v_txt,
-            &mut vol,
-            -60.0..=12.0,
-            0.0,
+    if let Some(g) = snap.groups.get(grp).or_else(|| snap.groups.first()) {
+        let gprefix = format!("ed-{part}-sf-g{}", g.index);
+        let mut mix = [
+            f64::from(g.volume_db),
+            f64::from(g.pan),
+            f64::from(g.tune_semitones),
+        ];
+        let (mix_changed, [v_el, p_el, t_el]) =
+            mix_knobs(ui, &gprefix, ["Volume", "Pan", "Tune"], &mut mix);
+        let (mut kt, mut spd) = (
+            f64::from((g.keytrack * 100.0).clamp(0.0, 200.0)),
+            f64::from((g.speed * 100.0).clamp(10.0, 400.0)),
         );
-        let p_r = studio_knob(
-            ui,
-            format!("ed-{part}-sf-g{}-pan", g.index),
-            "Pan",
-            &p_txt,
-            &mut pan,
-            -1.0..=1.0,
-            0.0,
-        );
-        let t_r = studio_knob(
-            ui,
-            format!("ed-{part}-sf-g{}-tune", g.index),
-            "Tune",
-            &t_txt,
-            &mut tune,
-            -24.0..=24.0,
-            0.0,
-        );
+        let (k_txt, s_txt) = (format!("{kt:.0}%"), format!("{spd:.0}%"));
         let k_r = studio_knob(
             ui,
-            format!("ed-{part}-sf-g{}-kt", g.index),
+            format!("{gprefix}-kt"),
             "Keytrack",
             &k_txt,
             &mut kt,
@@ -84,7 +53,7 @@ pub(super) fn view(
         );
         let s_r = studio_knob(
             ui,
-            format!("ed-{part}-sf-g{}-spd", g.index),
+            format!("{gprefix}-spd"),
             "Speed",
             &s_txt,
             &mut spd,
@@ -92,112 +61,101 @@ pub(super) fn view(
             100.0,
         );
 
-        let targets: Vec<usize> = if selection.edit_all_groups {
-            snap.groups.iter().map(|x| x.index).collect()
-        } else {
-            vec![g.index]
-        };
-
-        if v_r.changed || p_r.changed || t_r.changed {
-            for gi in &targets {
-                out.push(Action::Edit {
+        let targets = target_groups(snap, selection.edit_all_groups, g.index);
+        if mix_changed {
+            for &gi in &targets {
+                emit_edit(
+                    out,
                     part,
-                    tx_id: drag_tx_id(part, 5, *gi, 0),
-                    op: EditOp::SetGroupGainPanTune {
-                        group: *gi,
-                        volume_db: vol as f32,
-                        pan: pan as f32,
-                        tune_semitones: tune as f32,
+                    drag_tx_id(part, 5, gi, 0),
+                    EditOp::SetGroupGainPanTune {
+                        group: gi,
+                        volume_db: mix[0] as f32,
+                        pan: mix[1] as f32,
+                        tune_semitones: mix[2] as f32,
                     },
-                });
+                );
             }
         }
 
-        // Bus routing dropdown
         let bus_names: Vec<&str> = if snap.buses.is_empty() {
             vec!["Main"]
         } else {
             snap.buses.iter().map(|b| b.name.as_str()).collect()
         };
         let cur_bus = g.bus.min(bus_names.len().saturating_sub(1));
-        let cur_bus_label = bus_names.get(cur_bus).copied().unwrap_or("Main");
         let bus_r = select(
             ui,
             menu,
-            &format!("ed-{part}-sf-g{}-bus", g.index),
-            (cur_bus_label, "Group output bus routing"),
+            &format!("{gprefix}-bus"),
+            (
+                bus_names.get(cur_bus).copied().unwrap_or("Main"),
+                "Group output bus routing",
+            ),
             &bus_names,
             Some(cur_bus),
         );
         if k_r.changed || s_r.changed || bus_r.changed.is_some() {
-            let new_bus = bus_r.changed.unwrap_or(g.bus);
-            for gi in &targets {
-                out.push(Action::Edit {
+            let bus = bus_r.changed.unwrap_or(g.bus);
+            for &gi in &targets {
+                emit_edit(
+                    out,
                     part,
-                    tx_id: drag_tx_id(part, 6, *gi, 0),
-                    op: EditOp::SetGroupSource {
-                        group: *gi,
+                    drag_tx_id(part, 6, gi, 0),
+                    EditOp::SetGroupSource {
+                        group: gi,
                         keytrack: (kt / 100.0) as f32,
                         speed: (spd / 100.0) as f32,
-                        bus: new_bus,
+                        bus,
                     },
-                });
+                );
             }
         }
 
-        let m_r = latch(
-            ui,
-            format!("ed-{part}-sf-g{}-m", g.index),
-            "M",
-            "Mute group",
-            g.muted,
-        );
+        let m_r = latch(ui, format!("{gprefix}-m"), "M", "Mute group", g.muted);
         if m_r.changed {
-            for gi in &targets {
-                out.push(Action::Edit {
+            for &gi in &targets {
+                emit_edit(
+                    out,
                     part,
-                    tx_id: 0,
-                    op: EditOp::SetGroupMute {
-                        group: *gi,
+                    0,
+                    EditOp::SetGroupMute {
+                        group: gi,
                         muted: !g.muted,
                     },
-                });
+                );
             }
         }
-        let solo_r = latch(
-            ui,
-            format!("ed-{part}-sf-g{}-s", g.index),
-            "S",
-            "Solo group",
-            g.solo,
-        );
+        let solo_r = latch(ui, format!("{gprefix}-s"), "S", "Solo group", g.solo);
         if solo_r.changed {
-            out.push(Action::Edit {
+            emit_edit(
+                out,
                 part,
-                tx_id: 0,
-                op: EditOp::SetGroupSolo {
+                0,
+                EditOp::SetGroupSolo {
                     group: g.index,
                     solo: !g.solo,
                 },
-            });
+            );
         }
         let prg_r = latch(
             ui,
-            format!("ed-{part}-sf-g{}-prg", g.index),
+            format!("{gprefix}-prg"),
             if g.purged { "Purged" } else { "Loaded" },
             "Purge or load group samples",
             !g.purged,
         );
         if prg_r.changed {
-            for gi in &targets {
-                out.push(Action::Edit {
+            for &gi in &targets {
+                emit_edit(
+                    out,
                     part,
-                    tx_id: 0,
-                    op: EditOp::SetGroupPurged {
-                        group: *gi,
+                    0,
+                    EditOp::SetGroupPurged {
+                        group: gi,
                         purged: !g.purged,
                     },
-                });
+                );
             }
         }
 
@@ -211,30 +169,24 @@ pub(super) fn view(
         } else {
             format!("Source · Group {}: {}", g.index + 1, g.name)
         };
-        let source_card = container::card(
-            &kit(),
+        let t = kit();
+        sections.push(container::card(
+            &t,
             [
-                row![
+                htight([
                     section(header_title),
-                    caption(format!("{mode_label} · {} zones", g.zone_count))
-                        .fill(secondary())
-                        .lines(1),
+                    dim(format!("{mode_label} · {} zones", g.zone_count)).lines(1),
                     spacer(),
-                    caption("Out").fill(secondary()),
+                    dim("Out"),
                     bus_r.el.w(kontra_design::EDITOR_BUS_PICKER_W).shrink(0),
                     m_r.el,
                     solo_r.el,
                     prg_r.el,
-                ]
-                .gap(TIGHT)
-                .align(Align::Center)
+                ])
                 .w(Len::Pct(100.)),
-                container::strip(&kit(), [v_r.el, p_r.el, t_r.el, k_r.el, s_r.el]),
+                container::strip(&t, [v_el, p_el, t_el, k_r.el, s_r.el]),
             ],
-        );
-        sections.push(source_card);
-
-        // 2. Group Insert FX Chain (Slots 1..8)
+        ));
         sections.push(fx_chain::rack_module(
             ui,
             menu,
@@ -246,8 +198,6 @@ pub(super) fn view(
             &format!("ed-{part}-sf-grpfx-{}", g.index),
             out,
         ));
-
-        // 3. Amplifier AHDSR + Modulation Matrix side-by-side
         let env_card = modulation::amp_env_module(
             ui,
             snap,
@@ -267,23 +217,20 @@ pub(super) fn view(
             &format!("ed-{part}-sf-mtx-{}", g.index),
             out,
         );
-        sections.push(col![env_card, mtx_card].gap(SPACE).w(Len::Pct(100.)));
+        sections.push(vgroup([env_card, mtx_card]).w(Len::Pct(100.)));
     } else {
         sections.push(container::card(
             &kit(),
             [
                 section("Instrument Workspace"),
-                caption("No sample groups loaded — insert effects or scripts below.")
-                    .fill(secondary()),
+                dim("No sample groups loaded — insert effects or scripts below."),
             ],
         ));
     }
 
-    // 4. Instrument / Bus / Send FX Rack
     let scope_bar = fx_chain::shared_scope_bar(
         ui,
         snap,
-        part,
         &mut selection.active_rack,
         &format!("ed-{part}-sf"),
     );
@@ -299,18 +246,10 @@ pub(super) fn view(
         &format!("ed-{part}-sf-rackfx"),
         out,
     );
-    sections.push(col![scope_bar, shared_fx].gap(TIGHT).w(Len::Pct(100.)));
+    sections.push(vtight([scope_bar, shared_fx]).w(Len::Pct(100.)));
 
-    // 5. Live Script Connection Strip
     let mut scr_chips = Vec::new();
     for s in &snap.scripts {
-        let dot_fill = if s.bypassed {
-            secondary()
-        } else if s.faults > 0 {
-            Fill::from(warning())
-        } else {
-            ok()
-        };
         let byp = latch(
             ui,
             format!("ed-{part}-sf-scr-{}-byp", s.slot),
@@ -319,14 +258,15 @@ pub(super) fn view(
             !s.bypassed,
         );
         if byp.changed {
-            out.push(Action::Edit {
+            emit_edit(
+                out,
                 part,
-                tx_id: 0,
-                op: EditOp::SetScriptBypass {
+                0,
+                EditOp::SetScriptBypass {
                     slot: s.slot,
                     bypassed: !s.bypassed,
                 },
-            });
+            );
         }
         let open_r = button(
             ui,
@@ -345,18 +285,11 @@ pub(super) fn view(
         scr_chips.push(
             container::card(
                 &kit(),
-                [row![
-                    El::empty()
-                        .w(MARK * 2.0)
-                        .h(MARK * 2.0)
-                        .radius(MARK)
-                        .fill(dot_fill)
-                        .shrink(0),
+                [htight([
+                    script_dot(s.bypassed, s.faults),
                     open_r.el,
                     byp.el,
-                ]
-                .gap(NOTCH)
-                .align(Align::Center)],
+                ])],
             )
             .pad(edges(NOTCH, TIGHT, NOTCH, TIGHT)),
         );
@@ -371,15 +304,12 @@ pub(super) fn view(
         if add_scr.changed {
             selection.pillar = EditorPillar::Scripting;
         }
-        scr_chips.push(caption("No scripts attached.").fill(secondary()));
-        scr_chips.push(add_scr.el);
+        scr_chips.extend([dim("No scripts attached."), add_scr.el]);
     }
-    let script_bar = container::bar(
+    sections.push(container::bar(
         &kit(),
-        [caption("SCRIPT LINK").fill(accent()).shrink(0)],
-        [row(scr_chips).gap(TIGHT).wrap().grow(1.).min_w(0)],
-    );
-    sections.push(script_bar);
-
-    col(sections).gap(SPACE * 1.5)
+        [accent_cap("SCRIPT LINK").shrink(0)],
+        [htight_wrap(scr_chips).grow(1.).min_w(0)],
+    ));
+    vgroup(sections)
 }

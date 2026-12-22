@@ -176,16 +176,23 @@ fn plain_edit(widget: WidgetRef, to: Set) -> Edit {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct Area {
-    width: f64,
-    height: f64,
+fn to_ui_mods(m: Mods) -> model::UiModifiers {
+    model::UiModifiers {
+        shift: m.shift,
+        ctrl: m.ctrl,
+        alt: m.alt,
+        cmd: m.meta,
+    }
 }
 
-#[derive(Default)]
-struct HoldMem {
-    held: bool,
-    press_mods: Mods,
+fn focused_keys<'a>(ui: &'a Ui, id: &str) -> &'a [KeyPress] {
+    if ui.focused(id) { ui.keys() } else { &[] }
+}
+
+fn now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -203,50 +210,47 @@ struct Hit {
 fn hit(ui: &mut Ui, id: impl Into<Id>) -> Hit {
     let id = id.into();
     let s = id.as_str();
-    let held = ui.active(s) && ui.last_buttons().primary;
-    let clicked = ui.clicked(s);
-    let key_activated = activated(ui, s) && !clicked;
-    let drag_delta = ui.drag_delta_px(s);
-    let drag_total = ui.drag_travel(s, 1.0);
-    let mods = ui.mods();
-    let edit = ui.edit(s);
-    let pressed = edit == Some(morf::Edit::Begin);
-    let released = edit == Some(morf::Edit::End);
-    let mem = ui.local::<HoldMem>(format!("kontra-hit-{s}"));
+    let (held, clicked, edit, mods) = (
+        ui.active(s) && ui.last_buttons().primary,
+        ui.clicked(s),
+        ui.edit(s),
+        ui.mods(),
+    );
+    let (pressed, released) = (
+        edit == Some(morf::Edit::Begin),
+        edit == Some(morf::Edit::End),
+    );
+    let mem = ui.local::<Mods>(format!("kontra-hit-{s}"));
     if pressed {
-        mem.press_mods = mods;
+        *mem = mods;
     }
-    let press_mods = if held || released {
-        mem.press_mods
-    } else {
-        mods
-    };
-    mem.held = held;
+    let press_mods = if held || released { *mem } else { mods };
     Hit {
         held,
         pressed,
         released,
         clicked,
-        key_activated,
-        drag_delta,
-        drag_total,
+        key_activated: activated(ui, s) && !clicked,
+        drag_delta: ui.drag_delta_px(s),
+        drag_total: ui.drag_travel(s, 1.0),
         press_mods,
     }
 }
 
-fn surface_frame(ui: &Ui, id: &str) -> Option<(Vec2, Area)> {
+fn surface_frame(ui: &Ui, id: &str) -> Option<(Vec2, (f64, f64))> {
     let r = ui.rect(id)?;
-    Some((
-        Vec2::new(r.x, r.y),
-        Area {
-            width: f64::from(r.w),
-            height: f64::from(r.h),
-        },
-    ))
+    Some((Vec2::new(r.x, r.y), (f64::from(r.w), f64::from(r.h))))
 }
 
-fn pointer_at(ui: &Ui, id: &str) -> Option<Vec2> {
-    ui.local_pos(id)
+fn surface_size(ui: &Ui, id: &str) -> Option<(f64, f64)> {
+    surface_frame(ui, id).map(|(_, s)| s)
+}
+
+fn rect_contains(p: Vec2, origin: Vec2, r: model::Rect, scale: f64) -> bool {
+    p.x >= origin.x
+        && p.y >= origin.y
+        && f64::from(p.x) < f64::from(origin.x) + r.width * scale
+        && f64::from(p.y) < f64::from(origin.y) + r.height * scale
 }
 
 fn wheel_at(ui: &Ui, id: &str) -> Option<Vec2> {
@@ -254,8 +258,55 @@ fn wheel_at(ui: &Ui, id: &str) -> Option<Vec2> {
     (w.x.abs() > 0.0 || w.y.abs() > 0.0).then_some(w)
 }
 
+fn local_uv(ui: &Ui, id: &str) -> (f64, f64) {
+    ui.local_pos(id)
+        .zip(surface_size(ui, id))
+        .filter(|(_, (w, h))| *w > 0. && *h > 0.)
+        .map_or((0.5, 0.5), |(p, (w, h))| {
+            (f64::from(p.x) / w, f64::from(p.y) / h)
+        })
+}
+
 fn ratio(d: &model::Display) -> f64 {
     if d.ratio == 0. { 1. } else { d.ratio }
+}
+
+fn menu_pick_set(w: &model::Widget, item: &model::MenuItem) -> Set {
+    if let model::Binding::Rebuild { option, .. } = &w.binding {
+        let value = usize::try_from(item.value)
+            .ok()
+            .and_then(|i| w.rebuild_values.get(i))
+            .cloned()
+            .unwrap_or_else(|| item.text.clone());
+        Set::Rebuild {
+            option: option.clone(),
+            value,
+        }
+    } else {
+        Set::Value(f64::from(item.value))
+    }
+}
+
+fn trigger_note(
+    ui: &mut Ui,
+    g: &mut Gesture,
+    edits: &mut Vec<Edit>,
+    (widget, key, velocity): (WidgetRef, u8, &model::VelocityFrom),
+    (u, v): (f64, f64),
+    keys: model::UiModifiers,
+) {
+    edits.push(Edit {
+        widget,
+        to: Set::Note {
+            key,
+            velocity: velocity.velocity(u, v),
+            on: true,
+        },
+        keys,
+    });
+    g.note_down = Some((widget.0, key));
+    g.hit_flash = Some((widget, now_secs() + HIT_FLASH_SECONDS));
+    ui.request_frame();
 }
 
 impl Gesture {
@@ -273,9 +324,7 @@ impl Gesture {
         self.dragged_over = None;
         self.note_down = None;
         self.midi_drag_sent = None;
-        self.learn_menu = None;
-        self.learn_menu_just_opened = false;
-        self.learn_menu_of = None;
+        self.close_learn_menu();
     }
 
     /// Closes the active MIDI CC Learn popover and clears its widget identity.
@@ -283,6 +332,18 @@ impl Gesture {
         self.learn_menu = None;
         self.learn_menu_just_opened = false;
         self.learn_menu_of = None;
+    }
+
+    fn open_learn_menu(
+        &mut self,
+        tree: &Interface,
+        n: WidgetRef,
+        w: &model::Widget,
+        pos: [f64; 2],
+    ) {
+        self.learn_menu = Some((n.0, pos));
+        self.learn_menu_just_opened = true;
+        self.learn_menu_of = Some(ident(tree, n, w));
     }
 
     /// Returns the widget currently flashing from a recent hit, clearing it once expired.
@@ -297,22 +358,22 @@ impl Gesture {
     }
 
     fn follow(&mut self, tree: &Interface) {
-        if let Some(p) = &mut self.press {
-            match find(tree, p.n, &p.of) {
-                Some(n) => p.n = n,
-                None => self.press = None,
-            }
-        }
+        self.press = self.press.take().and_then(|mut p| {
+            p.n = find(tree, p.n, &p.of)?;
+            Some(p)
+        });
         self.tap = self
             .tap
             .take()
             .and_then(|(n, of)| Some((find(tree, n, &of)?, of)));
-        if let Some(d) = &mut self.nui_drag {
-            match find(tree, d.n, &d.of) {
-                Some(n) => d.n = n,
-                None => self.nui_drag = None,
-            }
-        }
+        self.nui_drag = self.nui_drag.take().and_then(|mut d| {
+            d.n = find(tree, d.n, &d.of)?;
+            Some(d)
+        });
+        self.entry = self.entry.take().and_then(|mut e| {
+            e.n = find(tree, e.n, &e.of)?;
+            Some(e)
+        });
         if let Some(m) = self.menu {
             let of = self
                 .menu_of
@@ -332,20 +393,15 @@ impl Gesture {
                 .learn_menu_of
                 .take()
                 .or_else(|| tree.widgets.get(lm).map(|w| ident(tree, WidgetRef(lm), w)));
-            let next = of.as_ref().and_then(|of| {
-                let idx = find(tree, lm, of)?;
-                tree.widgets.get(idx).filter(|w| cc_learnable(w))?;
-                Some(idx)
-            });
-            self.learn_menu = next.map(|idx| (idx, pos));
+            self.learn_menu = of
+                .as_ref()
+                .and_then(|of| find(tree, lm, of))
+                .filter(|&idx| tree.widgets.get(idx).is_some_and(cc_learnable))
+                .map(|idx| (idx, pos));
             self.learn_menu_of = of.filter(|_| self.learn_menu.is_some());
         } else {
             self.learn_menu_of = None;
         }
-        self.entry = self.entry.take().and_then(|mut e| {
-            e.n = find(tree, e.n, &e.of)?;
-            Some(e)
-        });
     }
 }
 
@@ -354,13 +410,10 @@ const REPEAT_STEP: f64 = 0.15;
 const WHEEL_LINE_PX: f64 = 20.0;
 const WHEEL_SWEEP_PX: f64 = 200.0;
 const WHEEL_MAX_STEP: f64 = 0.10;
-/// One physical wheel notch (40 logical points in MORF) moves a slider by
-/// 0.25% of its range: about 0.1 dB on a library's 38 dB fader. Knobs keep
-/// the coarser 10% cap; sliders are often huge integer ranges whose 10% is
-/// unusable.
 const WHEEL_SLIDER_STEP: f64 = 0.0025;
 const WHEEL_NOTCH_PX: f64 = 40.0;
 const WHEEL_STEP_MIN_PX: f64 = 4.0;
+const HIT_FLASH_SECONDS: f64 = 0.14;
 
 const MAPPERS: &[(&str, f64)] = &[
     ("QuinticRoot", 0.2),
@@ -419,10 +472,12 @@ fn mapped(mapper: Option<&str>, range: model::Range, x: f64, inverse: bool) -> f
     let power = mapper
         .and_then(|m| MAPPERS.iter().find(|&&(k, _)| k == m).map(|&(_, p)| p))
         .unwrap_or(1.);
-    match (inverse, span == 0.) {
-        (_, true) => lo,
-        (false, _) => lo + span * x.clamp(0., 1.).powf(power),
-        (true, _) => ((x - lo) / span).clamp(0., 1.).powf(1. / power),
+    if span == 0. {
+        lo
+    } else if inverse {
+        ((x - lo) / span).clamp(0., 1.).powf(1. / power)
+    } else {
+        lo + span * x.clamp(0., 1.).powf(power)
     }
 }
 
@@ -507,10 +562,10 @@ fn arrow(ui: &Ui, id: &str, w: &model::Widget, scale: f64) -> Option<f64> {
     else {
         return None;
     };
-    let size = surface_frame(ui, id)?.1;
-    let at = pointer_at(ui, id)?;
+    let (width, height) = surface_size(ui, id)?;
+    let at = ui.local_pos(id)?;
     let unit = ratio(display);
-    (f64::from(at.x) >= size.width - 14. * scale).then_some(if f64::from(at.y) < size.height / 2. {
+    (f64::from(at.x) >= width - 14. * scale).then_some(if f64::from(at.y) < height / 2. {
         unit
     } else {
         -unit
@@ -547,21 +602,19 @@ fn read_range(
         set(snap(range, now + unit));
         g.arrow = Some((n.0, unit, REPEAT_DELAY));
         ui.request_frame();
-    } else {
-        match g.arrow {
-            Some((a, unit, rem)) if a == n.0 && r.held => {
-                let left = rem - 1.0 / 60.0;
-                let next = if left <= 1e-6 {
-                    set(snap(range, now + unit));
-                    REPEAT_STEP + left
-                } else {
-                    left
-                };
-                g.arrow = Some((a, unit, next));
-                ui.request_frame();
-            }
-            Some((a, ..)) if a == n.0 => g.arrow = None,
-            _ => {}
+    } else if let Some((a, unit, rem)) = g.arrow.filter(|&(a, ..)| a == n.0) {
+        if r.held {
+            let left = rem - 1.0 / 60.0;
+            let next = if left <= 1e-6 {
+                set(snap(range, now + unit));
+                REPEAT_STEP + left
+            } else {
+                left
+            };
+            g.arrow = Some((a, unit, next));
+            ui.request_frame();
+        } else {
+            g.arrow = None;
         }
     }
     if r.pressed && arrow.is_none() {
@@ -598,13 +651,11 @@ fn read_range(
         ));
         ui.request_frame();
     }
-    let step = if ui.focused(id) { ui.keys() } else { &[] }
-        .iter()
-        .fold(0., |at, k| match k.key {
-            Key::Up | Key::Right => at + 1.,
-            Key::Down | Key::Left => at - 1.,
-            _ => at,
-        });
+    let step = focused_keys(ui, id).iter().fold(0., |at, k| match k.key {
+        Key::Up | Key::Right => at + 1.,
+        Key::Down | Key::Left => at - 1.,
+        _ => at,
+    });
     if step != 0. {
         set(snap(range, now + step * notch(&w.kind, range)));
     }
@@ -623,8 +674,6 @@ fn read_range(
         }
     }
 }
-
-const HIT_FLASH_SECONDS: f64 = 0.14;
 
 /// This frame's edits to the controls of `page` drawn at `scale`, and any floating popup.
 pub fn read(
@@ -645,6 +694,20 @@ pub fn read(
         g,
         kontra_ui_view::GeometryMode::Snapped,
     )
+}
+
+fn nui_local_pos(ui: &Ui, id: &str, w: &model::Widget, scale: f64, ptr: Option<Vec2>) -> [f64; 2] {
+    let inv = 1.0 / scale.max(1e-6);
+    if let (Some(p), Some((origin, _))) = (ptr, surface_frame(ui, id)) {
+        [
+            f64::from(p.x - origin.x) * inv,
+            f64::from(p.y - origin.y) * inv,
+        ]
+    } else if let Some(p) = ui.local_pos(id) {
+        [f64::from(p.x) * inv, f64::from(p.y) * inv]
+    } else {
+        [w.rect.width * 0.5, w.rect.height * 0.5]
+    }
 }
 
 /// Like [`read`], using decoded `pictures` for alpha-threshold hit shapes (`HitShape::Alpha`).
@@ -673,16 +736,16 @@ pub fn read_with_pictures(
     g.follow(tree);
     if !down {
         g.midi_drag_sent = None;
-    }
-    if !down && let Some((n, key)) = g.note_down.take() {
-        edits.push(plain_edit(
-            WidgetRef(n),
-            Set::Note {
-                key,
-                velocity: 0,
-                on: false,
-            },
-        ));
+        if let Some((n, key)) = g.note_down.take() {
+            edits.push(plain_edit(
+                WidgetRef(n),
+                Set::Note {
+                    key,
+                    velocity: 0,
+                    on: false,
+                },
+            ));
+        }
     }
     let mut opened_menu = false;
     if let Some(pics) = pictures
@@ -696,64 +759,35 @@ pub fn read_with_pictures(
         let secondary = ui.clicked_with(&pid, Button::Secondary);
         if (pr.pressed || secondary)
             && let Some(local) = ui.local_pos(&pid)
-            && let Some((hit, (u, v))) =
+            && let Some((hit_w, uv)) =
                 kontra_ui_view::hit_test_alpha(tree, page, scale, pics, local, mode)
-            && let Some(w) = tree.widgets.get(hit.0)
+            && let Some(w) = tree.widgets.get(hit_w.0)
         {
-            let keys = model::UiModifiers {
-                shift: pr.press_mods.shift,
-                ctrl: pr.press_mods.ctrl,
-                alt: pr.press_mods.alt,
-                cmd: pr.press_mods.meta,
-            };
+            let keys = to_ui_mods(pr.press_mods);
             if secondary {
                 if let Some(m) = w.context_menu {
                     g.menu = Some(m.0);
                     g.menu_of = tree.widgets.get(m.0).map(|mw| ident(tree, m, mw));
                     g.branch.clear();
-                    g.learn_menu = None;
-                    g.learn_menu_of = None;
+                    g.close_learn_menu();
                     opened_menu = true;
                 } else if cc_learnable(w) {
-                    g.learn_menu = Some((hit.0, [f64::from(local.x), f64::from(local.y)]));
-                    g.learn_menu_just_opened = true;
-                    g.learn_menu_of = Some(ident(tree, hit, w));
+                    g.open_learn_menu(tree, hit_w, w, [f64::from(local.x), f64::from(local.y)]);
                 }
             } else if pr.pressed {
-                g.learn_menu = None;
-                g.learn_menu_of = None;
+                g.close_learn_menu();
                 match &w.binding {
                     model::Binding::Note { key, velocity } => {
-                        let vel = velocity.velocity(u, v);
-                        edits.push(Edit {
-                            widget: hit,
-                            to: Set::Note {
-                                key: *key,
-                                velocity: vel,
-                                on: true,
-                            },
-                            keys,
-                        });
-                        g.note_down = Some((hit.0, *key));
-                        g.hit_flash = Some((
-                            hit,
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map_or(0.0, |d| d.as_secs_f64())
-                                + HIT_FLASH_SECONDS,
-                        ));
-                        ui.request_frame();
+                        trigger_note(ui, g, &mut edits, (hit_w, *key, velocity), uv, keys);
                     }
-                    model::Binding::Rebuild { option, value } => {
-                        edits.push(Edit {
-                            widget: hit,
-                            to: Set::Rebuild {
-                                option: option.clone(),
-                                value: value.clone(),
-                            },
-                            keys,
-                        });
-                    }
+                    model::Binding::Rebuild { option, value } => edits.push(Edit {
+                        widget: hit_w,
+                        to: Set::Rebuild {
+                            option: option.clone(),
+                            value: value.clone(),
+                        },
+                        keys,
+                    }),
                     _ => {}
                 }
             }
@@ -766,7 +800,7 @@ pub fn read_with_pictures(
             let edit = if tree.visible(n) {
                 hover(
                     ui,
-                    surface(face, n.0),
+                    &surface(face, n.0),
                     (n, w, key),
                     scale,
                     pointer,
@@ -788,7 +822,7 @@ pub fn read_with_pictures(
         else {
             continue;
         };
-        let is_nui_gesture = |u: &kontra_ui_model::Widget| u.name.starts_with("native_ui ");
+        let is_nui = |u: &model::Widget| u.name.starts_with("native_ui ");
         let grip = order
             .get(i + 1..)
             .into_iter()
@@ -800,40 +834,32 @@ pub fn read_with_pictures(
                             && !kontra_ui_view::has_alpha_hit(t)
                             && t.parent == w.parent
                             && t.rect == w.rect
-                            && (is_nui_gesture(w) || is_nui_gesture(t))
-                            && (is_nui_gesture(t) || range(&t.kind).is_some())
+                            && (is_nui(w) || is_nui(t))
+                            && (is_nui(t) || range(&t.kind).is_some())
                     })
             })
             .map_or(n.0, |m| m.0);
         let id = surface(face, grip);
         if ui.clicked_with(&id, Button::Secondary) {
             if w.context_menu.is_none() && cc_learnable(w) {
-                let rect = tree.page_rect(n);
-                let at = [
-                    (rect.x + rect.width * 0.5) * scale,
-                    (rect.y + rect.height) * scale,
-                ];
-                g.learn_menu = Some((n.0, at));
-                g.learn_menu_just_opened = true;
-                g.learn_menu_of = Some(ident(tree, n, w));
+                let r = tree.page_rect(n);
+                g.open_learn_menu(
+                    tree,
+                    n,
+                    w,
+                    [(r.x + r.width * 0.5) * scale, (r.y + r.height) * scale],
+                );
                 continue;
             }
-            g.learn_menu = None;
-            g.learn_menu_of = None;
+            g.close_learn_menu();
         }
         let r = hit(ui, id.clone());
         if r.pressed && g.learn_menu.is_some() {
-            g.learn_menu = None;
-            g.learn_menu_of = None;
+            g.close_learn_menu();
         }
         let keys = match w.kind {
             Kind::Menu { .. } | Kind::ValueEdit { .. } => model::UiModifiers::default(),
-            _ => model::UiModifiers {
-                shift: r.press_mods.shift,
-                ctrl: r.press_mods.ctrl,
-                alt: r.press_mods.alt,
-                cmd: r.press_mods.meta,
-            },
+            _ => to_ui_mods(r.press_mods),
         };
         let edit = |to| Edit {
             widget: n,
@@ -876,22 +902,9 @@ pub fn read_with_pictures(
                 }
             }
             Kind::Button { momentary: true } => {
-                let nui_local = |ptr: Option<Vec2>| -> [f64; 2] {
-                    let inv = 1.0 / scale.max(1e-6);
-                    if let (Some(p), Some((origin, _))) = (ptr, surface_frame(ui, &id)) {
-                        [
-                            f64::from(p.x - origin.x) * inv,
-                            f64::from(p.y - origin.y) * inv,
-                        ]
-                    } else if let Some(p) = pointer_at(ui, id.as_str()) {
-                        [f64::from(p.x) * inv, f64::from(p.y) * inv]
-                    } else {
-                        [w.rect.width * 0.5, w.rect.height * 0.5]
-                    }
-                };
                 if w.name.starts_with("native_ui wheel") {
                     if let Some(wheel) = wheel_at(ui, &id) {
-                        let pos = nui_local(pointer.or(latest));
+                        let pos = nui_local_pos(ui, &id, w, scale, pointer.or(latest));
                         edits.push(edit(Set::Drag {
                             phase: DragPhase::Update,
                             position: pos,
@@ -901,7 +914,7 @@ pub fn read_with_pictures(
                     }
                 } else if w.name.starts_with("native_ui drag") {
                     if r.pressed {
-                        let pos = nui_local(pointer.or(latest));
+                        let pos = nui_local_pos(ui, &id, w, scale, pointer.or(latest));
                         g.nui_drag = Some(NuiDrag {
                             n: n.0,
                             of: ident(tree, n, w),
@@ -915,7 +928,7 @@ pub fn read_with_pictures(
                             delta: [0.0, 0.0],
                         }));
                     } else if let Some(d) = g.nui_drag.as_mut().filter(|d| d.n == n.0) {
-                        let pos = nui_local(latest);
+                        let pos = nui_local_pos(ui, &id, w, scale, latest);
                         let delta = [pos[0] - d.last[0], pos[1] - d.last[1]];
                         if down {
                             if delta[0].abs() > 1e-6 || delta[1].abs() > 1e-6 {
@@ -939,21 +952,19 @@ pub fn read_with_pictures(
                         }
                     }
                 } else if w.name.starts_with("native_ui tap") {
-                    let single_tap_active = {
-                        let mut nums = w
-                            .name
-                            .strip_prefix("native_ui tap")
-                            .unwrap_or("")
-                            .split_whitespace()
-                            .filter_map(|s| s.parse::<u32>().ok());
-                        let start = nums.next().unwrap_or(0);
-                        let complete = nums.next().unwrap_or(0);
-                        start > 0 || complete > 0
-                    };
-                    if ui.double_click(id.as_str()) {
-                        let pos = nui_local(pointer.or(latest));
+                    let single_tap_active = w
+                        .name
+                        .strip_prefix("native_ui tap")
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .take(2)
+                        .filter_map(|s| s.parse::<u32>().ok())
+                        .any(|v| v > 0);
+                    if ui.double_click(&id) {
                         g.tap = None;
-                        edits.push(edit(Set::DoubleTap { position: pos }));
+                        edits.push(edit(Set::DoubleTap {
+                            position: nui_local_pos(ui, &id, w, scale, pointer.or(latest)),
+                        }));
                     } else if r.pressed && single_tap_active {
                         if now != 1. {
                             edits.push(edit(Set::Value(1.)));
@@ -966,33 +977,14 @@ pub fn read_with_pictures(
                 } else if r.pressed {
                     match &w.binding {
                         model::Binding::Note { key, velocity } => {
-                            let (u, v) = ui
-                                .local_pos(id.as_str())
-                                .zip(surface_frame(ui, &id).map(|(_, s)| s))
-                                .filter(|(_, s)| s.width > 0. && s.height > 0.)
-                                .map_or((0.5, 0.5), |(p, s)| {
-                                    (f64::from(p.x) / s.width, f64::from(p.y) / s.height)
-                                });
-                            edits.push(edit(Set::Note {
-                                key: *key,
-                                velocity: velocity.velocity(u, v),
-                                on: true,
-                            }));
-                            g.note_down = Some((n.0, *key));
-                            g.hit_flash = Some((
-                                n,
-                                std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map_or(0.0, |d| d.as_secs_f64())
-                                    + HIT_FLASH_SECONDS,
-                            ));
-                            ui.request_frame();
+                            let uv = local_uv(ui, &id);
+                            trigger_note(ui, g, &mut edits, (n, *key, velocity), uv, keys);
                         }
                         model::Binding::Rebuild { option, value } => {
                             edits.push(edit(Set::Rebuild {
                                 option: option.clone(),
                                 value: value.clone(),
-                            }));
+                            }))
                         }
                         _ => {
                             if now != 1. {
@@ -1007,27 +999,21 @@ pub fn read_with_pictures(
                 }
             }
             Kind::Button { .. } | Kind::Switch => {
-                let hit = if w.activate_on_press {
+                if (if w.activate_on_press {
                     r.pressed
                 } else {
                     r.clicked
-                };
-                if hit || r.key_activated {
+                }) || r.key_activated
+                {
                     match &w.binding {
                         model::Binding::Rebuild { option, value } => {
                             edits.push(edit(Set::Rebuild {
                                 option: option.clone(),
                                 value: value.clone(),
-                            }));
+                            }))
                         }
                         model::Binding::Note { key, velocity } => {
-                            let (u, v) = ui
-                                .local_pos(id.as_str())
-                                .zip(surface_frame(ui, &id).map(|(_, s)| s))
-                                .filter(|(_, s)| s.width > 0. && s.height > 0.)
-                                .map_or((0.5, 0.5), |(p, s)| {
-                                    (f64::from(p.x) / s.width, f64::from(p.y) / s.height)
-                                });
+                            let (u, v) = local_uv(ui, &id);
                             edits.push(edit(Set::Note {
                                 key: *key,
                                 velocity: velocity.velocity(u, v),
@@ -1039,9 +1025,7 @@ pub fn read_with_pictures(
                                 on: false,
                             }));
                         }
-                        _ => {
-                            edits.push(edit(Set::Value(if now != 0. { 0. } else { 1. })));
-                        }
+                        _ => edits.push(edit(Set::Value(if now != 0. { 0. } else { 1. }))),
                     }
                 }
             }
@@ -1054,19 +1038,7 @@ pub fn read_with_pictures(
                             .position(|i| i.value == w.number().round() as i32);
                         let next = cur.map_or(0, |idx| (idx + 1) % shown.len());
                         if let Some(item) = shown.get(next) {
-                            if let model::Binding::Rebuild { option, .. } = &w.binding {
-                                let value = usize::try_from(item.value)
-                                    .ok()
-                                    .and_then(|i| w.rebuild_values.get(i))
-                                    .cloned()
-                                    .unwrap_or_else(|| item.text.clone());
-                                edits.push(edit(Set::Rebuild {
-                                    option: option.clone(),
-                                    value,
-                                }));
-                            } else {
-                                edits.push(edit(Set::Value(f64::from(item.value))));
-                            }
+                            edits.push(edit(menu_pick_set(w, item)));
                         }
                     }
                 } else {
@@ -1075,11 +1047,13 @@ pub fn read_with_pictures(
                     g.branch.clear();
                 }
             }
-            Kind::TextEdit if ui.double_click(id.as_str()) => {
-                let size = surface_frame(ui, &id).map(|(_, s)| s);
-                let at = pointer_at(ui, id.as_str()).zip(size).map_or(0, |(p, s)| {
-                    kontra_ui_view::char_at(ui, tree, w, (s.width, s.height, scale), f64::from(p.x))
-                });
+            Kind::TextEdit if ui.double_click(&id) => {
+                let at = ui
+                    .local_pos(&id)
+                    .zip(surface_size(ui, &id))
+                    .map_or(0, |(p, (sw, sh))| {
+                        kontra_ui_view::char_at(ui, tree, w, (sw, sh, scale), f64::from(p.x))
+                    });
                 type_into(
                     ui,
                     g,
@@ -1111,22 +1085,16 @@ pub fn read_with_pictures(
 
 fn hover(
     ui: &Ui,
-    id: String,
+    id: &str,
     (n, w, key): (WidgetRef, &model::Widget, [i64; 4]),
     scale: f64,
     pointer: Option<Vec2>,
     g: &Gesture,
     over: &mut Vec<[i64; 4]>,
 ) -> Option<Edit> {
-    let r = w.rect;
     let inside = pointer
-        .zip(surface_frame(ui, &id))
-        .is_some_and(|(p, (f, _))| {
-            p.x >= f.x
-                && p.y >= f.y
-                && f64::from(p.x) < f64::from(f.x) + r.width * scale
-                && f64::from(p.y) < f64::from(f.y) + r.height * scale
-        });
+        .zip(surface_frame(ui, id))
+        .is_some_and(|(p, (origin, _))| rect_contains(p, origin, w.rect, scale));
     if inside {
         over.push(key);
     }
@@ -1143,19 +1111,15 @@ pub fn files(
     drag: &FileDrag,
     g: &mut Gesture,
 ) -> Vec<Edit> {
-    let p = drag.at;
     let target = tree.draw_order(page).iter().rev().find_map(|&n| {
         let w = tree.widgets.get(n.0).filter(|_| tree.visible(n))?;
         let Kind::MouseArea { takes, drag: hears } = w.kind else {
             return None;
         };
-        let (f, _) = surface_frame(ui, &surface(face, n.0))?;
-        let inside = p.x >= f.x
-            && p.y >= f.y
-            && f64::from(p.x) < f64::from(f.x) + w.rect.width * scale
-            && f64::from(p.y) < f64::from(f.y) + w.rect.height * scale;
+        let (origin, _) = surface_frame(ui, &surface(face, n.0))?;
         let items = taken(&drag.paths, takes);
-        (inside && !items.is_empty()).then_some((n, hears, items))
+        (rect_contains(drag.at, origin, w.rect, scale) && !items.is_empty())
+            .then_some((n, hears, items))
     });
     let mut edits = Vec::new();
     let now = target.as_ref().map(|t| t.0);
@@ -1216,12 +1180,11 @@ fn taken(paths: &[String], takes: [u16; 3]) -> Vec<(u8, String)> {
         .iter()
         .filter_map(|p| Some((kind(p)?, p.clone())))
         .collect();
-    let count = |k: u8| kinds.iter().filter(|(j, _)| *j == k).count();
     kinds
         .iter()
         .filter(|(k, _)| match takes.get(usize::from(*k)) {
             Some(0) | None => false,
-            Some(1) => count(*k) == 1,
+            Some(1) => kinds.iter().filter(|(j, _)| *j == *k).count() == 1,
             Some(_) => true,
         })
         .cloned()
@@ -1248,23 +1211,18 @@ fn cells(
         .filter(|&s| s > 0)
         .unwrap_or(columns)
         .min(columns);
-    let (Some(pos), Some(size)) = (pointer_at(ui, id), surface_frame(ui, id).map(|(_, s)| s))
-    else {
+    let (Some(pos), Some((sw, sh))) = (ui.local_pos(id), surface_size(ui, id)) else {
         return Vec::new();
     };
-    if shown == 0 || size.width <= 0. || size.height <= 0. {
+    if shown == 0 || sw <= 0. || sh <= 0. {
         return Vec::new();
     }
-    let at = |x: f32| {
-        ((f64::from(x) / size.width * f64::from(shown))
-            .floor()
-            .max(0.) as u32)
-            .min(shown - 1)
-    };
+    let at =
+        |x: f32| ((f64::from(x) / sw * f64::from(shown)).floor().max(0.) as u32).min(shown - 1);
     let height = |y: f64| {
         snap(
             range,
-            range.max - (y / size.height).clamp(0., 1.) * (range.max - range.min),
+            range.max - (y / sh).clamp(0., 1.) * (range.max - range.min),
         )
     };
     let from = Vec2::new(pos.x - delta.x, pos.y - delta.y);
@@ -1308,15 +1266,14 @@ fn pad(
     else {
         return Vec::new();
     };
-    let (Some(pos), Some(size)) = (pointer_at(ui, id), surface_frame(ui, id).map(|(_, s)| s))
-    else {
+    let (Some(pos), Some((sw, _))) = (ui.local_pos(id), surface_size(ui, id)) else {
         return Vec::new();
     };
     let points = (w.rect.width, w.rect.height);
-    if points.0 <= 0. || size.width <= 0. {
+    if points.0 <= 0. || sw <= 0. {
         return Vec::new();
     }
-    let k = size.width / points.0;
+    let k = sw / points.0;
     let at = (f64::from(pos.x) / k, f64::from(pos.y) / k);
     let art = |i| xy::art_size(tree, w, i);
     let rect = |i| xy::rect(w, i, points, art(i));
@@ -1352,7 +1309,7 @@ fn pad(
     } else {
         3
     };
-    let stands = |event| w.cell(2 * c).map(|v| edit(Set::MouseCell(2 * c, v, event)));
+    let stands = |ev| w.cell(2 * c).map(|v| edit(Set::MouseCell(2 * c, v, ev)));
     let mut out: Vec<Edit> = stands(1)
         .filter(|_| r.pressed && w.reports_release)
         .into_iter()
@@ -1407,30 +1364,15 @@ fn menu(
         g.menu = None;
         return None;
     }
-    if let Some(tree) = &w.menu_hierarchy {
-        return sub_menu(ui, &id, (m, tree, items), g, edits);
+    if let Some(hierarchy) = &w.menu_hierarchy {
+        return sub_menu(ui, &id, (m, hierarchy, items), g, edits);
     }
     let shown: Vec<&model::MenuItem> = items.iter().filter(|i| i.visible).collect();
     let labels: Vec<&str> = shown.iter().map(|i| i.text.as_str()).collect();
     let current = shown.iter().position(|i| i.value == w.number() as i32);
     let menu = kit::menu(ui, &id, &labels, 1, current);
     if let Some(item) = menu.changed.and_then(|k| shown.get(k)) {
-        if let model::Binding::Rebuild { option, .. } = &w.binding {
-            let value = usize::try_from(item.value)
-                .ok()
-                .and_then(|i| w.rebuild_values.get(i))
-                .cloned()
-                .unwrap_or_else(|| item.text.clone());
-            edits.push(plain_edit(
-                WidgetRef(m),
-                Set::Rebuild {
-                    option: option.clone(),
-                    value,
-                },
-            ));
-        } else {
-            edits.push(plain_edit(WidgetRef(m), Set::Value(f64::from(item.value))));
-        }
+        edits.push(plain_edit(WidgetRef(m), menu_pick_set(w, item)));
         g.menu = None;
     }
     Some(menu.el)
@@ -1460,11 +1402,13 @@ fn browse(
         |(_, p, t)| (p.clone(), t.clone()),
     );
     let base = base_path.as_deref().unwrap_or("");
-    let Some(frame) = surface_frame(ui, id).map(|(_, s)| s).filter(|_| scale > 0.) else {
+    let Some((fw, fh)) = surface_size(ui, id).filter(|_| scale > 0.) else {
         return Vec::new();
     };
-    let size = (frame.width / scale, frame.height / scale);
-    let pos = pointer_at(ui, id).map(|p| (f64::from(p.x) / scale, f64::from(p.y) / scale));
+    let size = (fw / scale, fh / scale);
+    let pos = ui
+        .local_pos(id)
+        .map(|p| (f64::from(p.x) / scale, f64::from(p.y) / scale));
     let mut cols = files::columns(base, &path, *listed);
     let mut lay = files::Layout::of(&cols, *column_width, size);
     let full = |c: &files::Column, i: usize| {
@@ -1485,7 +1429,7 @@ fn browse(
         path = p;
     }
     let deepest = cols.iter().rposition(|c| c.picked.is_some());
-    for k in if ui.focused(id) { ui.keys() } else { &[] } {
+    for k in focused_keys(ui, id) {
         let col = deepest.and_then(|c| cols.get(c));
         let now = col.and_then(|c| c.picked);
         let to = match k.key {
@@ -1627,32 +1571,24 @@ fn entry(
         format!("{}-entry", entry.ui_id),
         format!("{}-popup", entry.ui_id),
     );
-    let words = matches!(w.kind, Kind::TextEdit);
     let away = ui.dismissed(&[&id, &popup]);
-    if (away && !words)
-        || if ui.focused(field.as_str()) {
-            ui.keys()
-        } else {
-            &[]
-        }
-        .iter()
-        .any(|k| k.key == Key::Escape)
+    if (away && !matches!(w.kind, Kind::TextEdit))
+        || focused_keys(ui, &field)
+            .iter()
+            .any(|k| k.key == Key::Escape)
     {
         return None;
     }
     if !away {
         let typed = kit::entry(ui, field.as_str(), "", &mut entry.text);
-        // A new field takes the focus once it is laid out, then selects what
-        // the press asked for (the whole number, the word, the end).
         if let Some((from, to)) = entry.pending {
-            if ui.focused(field.as_str()) {
+            if ui.focused(&field) {
                 let text = &entry.text;
                 let byte = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(b, _)| b);
-                let (anchor, caret) = (byte(from), byte(to));
-                kit::entry_select(ui, field.as_str(), anchor, caret);
+                kit::entry_select(ui, &field, byte(from), byte(to));
                 entry.pending = None;
             } else {
-                ui.focus(field.as_str());
+                ui.focus(&field);
             }
         }
         if !typed.submitted {
@@ -1663,18 +1599,18 @@ fn entry(
     ui.blur();
     match &w.kind {
         Kind::ValueEdit { range, display, .. } => {
-            let typed = entry
+            if let Some(v) = entry
                 .text
                 .trim()
                 .parse::<f64>()
                 .ok()
-                .filter(|v| v.is_finite());
-            edits.extend(typed.map(|v| {
-                plain_edit(
+                .filter(|v| v.is_finite())
+            {
+                edits.push(plain_edit(
                     WidgetRef(entry.n),
                     Set::Value(snap(*range, v * ratio(display))),
-                )
-            }));
+                ));
+            }
         }
         Kind::TextEdit => edits.push(plain_edit(WidgetRef(entry.n), Set::Text(entry.text))),
         _ => {}
@@ -1684,18 +1620,20 @@ fn entry(
 
 /// Shows `edits` in `tree` at once, before the host's next refresh.
 pub fn apply(tree: &mut Interface, edits: &[Edit]) {
+    let is_radio_note = |w: &model::Widget| {
+        matches!(w.kind, Kind::Button { momentary: false })
+            && matches!(w.binding, model::Binding::Note { .. })
+    };
     for e in edits {
         if let Set::Note { on: true, .. } = &e.to
-            && let Some(target) = tree.widgets.get(e.widget.0)
-            && matches!(target.kind, Kind::Button { momentary: false })
-            && matches!(target.binding, model::Binding::Note { .. })
+            && let Some(page) = tree
+                .widgets
+                .get(e.widget.0)
+                .filter(|w| is_radio_note(w))
+                .map(|w| w.page)
         {
-            let page = target.page;
             for (idx, other) in tree.widgets.iter_mut().enumerate() {
-                if other.page == page
-                    && matches!(other.kind, Kind::Button { momentary: false })
-                    && matches!(other.binding, model::Binding::Note { .. })
-                {
+                if other.page == page && is_radio_note(other) {
                     let active = idx == e.widget.0;
                     other.initial_value = if active { 1.0 } else { 0.0 };
                     other.value = Some(model::Value::Integer(i32::from(active)));
@@ -1727,14 +1665,12 @@ pub fn apply(tree: &mut Interface, edits: &[Edit]) {
                     tops.clone_from(shown);
                 }
             }
-            (&Set::Cell(k, v), Some(model::Value::Integers(cells)))
-            | (&Set::MouseCell(k, v, _), Some(model::Value::Integers(cells))) => {
+            (&Set::Cell(k, v) | &Set::MouseCell(k, v, _), Some(model::Value::Integers(cells))) => {
                 if let Some(c) = cells.get_mut(k as usize) {
                     *c = v.round() as i32;
                 }
             }
-            (&Set::Cell(k, v), Some(model::Value::Reals(cells)))
-            | (&Set::MouseCell(k, v, _), Some(model::Value::Reals(cells))) => {
+            (&Set::Cell(k, v) | &Set::MouseCell(k, v, _), Some(model::Value::Reals(cells))) => {
                 if let Some(c) = cells.get_mut(k as usize) {
                     *c = v;
                 }

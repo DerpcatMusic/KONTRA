@@ -1,23 +1,23 @@
-//! Falcon-style hierarchical Structure Tree for the unified Edit Tab:
-//! `Instrument -> Buses & Auxes -> Groups / Layers -> Scripts`.
+//! Falcon-style hierarchical Structure Tree for the unified Edit Tab.
 
+use kontra_design::{a11y_button, activated};
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorPillar, EditorRack, EditorSelection, EditorSnapshot,
 };
 use morf::prelude::*;
 
 use super::super::Action;
-use crate::kit::{edges, section};
-use crate::kit_editor::tree_row;
-use crate::theme::{
-    MARK, NOTCH, SIDEBAR, SPACE, TIGHT, accent, ok, part_color, raised, secondary, surface, warning,
+use super::{emit_edit, script_dot};
+use crate::kit::{
+    Role as SurfaceRole, accent_cap, dim, edges, htight, ink_cap, on_plane, on_raised, section,
+    vtight,
 };
-use kontra_design::{a11y_button, activated};
+use crate::kit_editor::tree_row;
+use crate::theme::{NOTCH, SIDEBAR, SPACE, TIGHT, accent, part_color};
 
 const TREE_WIDTH: f32 = SIDEBAR * 0.86;
 const TREE_MAX_H: f32 = 560.0;
 
-/// Renders the persistent left Structure Tree sidebar.
 pub(super) fn view(
     ui: &mut Ui,
     snap: &EditorSnapshot,
@@ -26,10 +26,8 @@ pub(super) fn view(
     out: &mut Vec<Action>,
 ) -> El {
     let part_u8 = u8::try_from(part).unwrap_or(0);
-    let mut items = Vec::new();
+    let mut items = vec![section("Structure")];
 
-    // 1. Instrument Root
-    let inst_sel = matches!(selection.scope, EditScope::Part(_));
     let inst_badge = if snap.active_voices > 0 {
         format!(
             "{:+.1} dB · {}v",
@@ -49,7 +47,7 @@ pub(super) fn view(
         },
         &inst_badge,
         accent(),
-        inst_sel,
+        matches!(selection.scope, EditScope::Part(_)),
         None,
         None,
     );
@@ -57,25 +55,18 @@ pub(super) fn view(
         selection.scope = EditScope::Part(part_u8);
         selection.active_rack = EditorRack::Inserts;
     }
-    items.push(section("Structure"));
     items.push(inst_row);
 
-    // 2. Buses & Auxes (all buses accessible inside scrollable structure tree)
     if !snap.buses.is_empty() {
-        items.push(
-            caption(format!("BUSES ({})", snap.buses.len()))
-                .fill(secondary())
-                .pad(edges(SPACE, 0., 0., NOTCH)),
-        );
+        items.push(dim(format!("BUSES ({})", snap.buses.len())).pad(edges(SPACE, 0., 0., NOTCH)));
         for b in &snap.buses {
             let is_sel = matches!(selection.scope, EditScope::Bus { bus, .. } if bus == b.index);
-            let badge = format!("{:+.1} dB", b.volume_db);
             let (row_el, clicked, mute_opt, solo_opt) = tree_row(
                 ui,
                 &format!("ed-{part}-tree-bus-{}", b.index),
                 1,
                 &b.name,
-                &badge,
+                &format!("{:+.1} dB", b.volume_db),
                 part_color(b.index + 8),
                 is_sel,
                 Some(b.muted),
@@ -89,43 +80,31 @@ pub(super) fn view(
                 selection.active_rack = EditorRack::Bus(b.index);
             }
             if let Some(muted) = mute_opt {
-                out.push(Action::Edit {
+                emit_edit(
+                    out,
                     part,
-                    tx_id: 0,
-                    op: EditOp::SetBusMute {
+                    0,
+                    EditOp::SetBusMute {
                         bus: b.index,
                         muted,
                     },
-                });
+                );
             }
             if let Some(solo) = solo_opt {
-                out.push(Action::Edit {
-                    part,
-                    tx_id: 0,
-                    op: EditOp::SetBusSolo { bus: b.index, solo },
-                });
+                emit_edit(out, part, 0, EditOp::SetBusSolo { bus: b.index, solo });
             }
             items.push(row_el);
         }
     }
 
-    // 3. Groups / Layers
     let group_header = if selection.edit_all_groups {
-        format!("GROUPS ({}) · ALL", snap.groups.len())
+        accent_cap(format!("GROUPS ({}) · ALL", snap.groups.len()))
     } else {
-        format!("GROUPS ({})", snap.groups.len())
+        dim(format!("GROUPS ({})", snap.groups.len()))
     };
-    items.push(
-        caption(group_header)
-            .fill(if selection.edit_all_groups {
-                Fill::from(accent())
-            } else {
-                secondary()
-            })
-            .pad(edges(SPACE, 0., 0., NOTCH)),
-    );
+    items.push(group_header.pad(edges(SPACE, 0., 0., NOTCH)));
     if snap.groups.is_empty() {
-        items.push(caption("No groups loaded.").fill(secondary()));
+        items.push(dim("No groups loaded."));
     } else {
         for g in &snap.groups {
             let is_sel = matches!(
@@ -157,43 +136,39 @@ pub(super) fn view(
                 };
             }
             if let Some(muted) = mute_opt {
-                out.push(Action::Edit {
+                emit_edit(
+                    out,
                     part,
-                    tx_id: 0,
-                    op: EditOp::SetGroupMute {
+                    0,
+                    EditOp::SetGroupMute {
                         group: g.index,
                         muted,
                     },
-                });
+                );
             }
             if let Some(solo) = solo_opt {
-                out.push(Action::Edit {
+                emit_edit(
+                    out,
                     part,
-                    tx_id: 0,
-                    op: EditOp::SetGroupSolo {
+                    0,
+                    EditOp::SetGroupSolo {
                         group: g.index,
                         solo,
                     },
-                });
+                );
             }
             items.push(row_el);
         }
     }
 
-    // 4. Connected Script Slots
-    items.push(
-        caption(format!("SCRIPTS ({})", snap.scripts.len()))
-            .fill(secondary())
-            .pad(edges(SPACE, 0., 0., NOTCH)),
-    );
+    items.push(dim(format!("SCRIPTS ({})", snap.scripts.len())).pad(edges(SPACE, 0., 0., NOTCH)));
     if snap.scripts.is_empty() {
         let add_id = format!("ed-{part}-tree-scr-empty");
         if activated(ui, &add_id) {
             selection.pillar = EditorPillar::Scripting;
         }
         items.push(
-            caption("None · Click to add")
-                .fill(secondary())
+            dim("None · Click to add")
                 .pad(edges(TIGHT, SPACE, TIGHT, SPACE))
                 .id(add_id)
                 .focusable()
@@ -211,47 +186,36 @@ pub(super) fn view(
                 selection.script_slot = s.slot;
                 selection.pillar = EditorPillar::Scripting;
             }
-            let dot_fill = if s.bypassed {
-                secondary()
-            } else if s.faults > 0 {
-                Fill::from(warning())
-            } else {
-                ok()
-            };
             let is_sel = matches!(selection.scope, EditScope::Script { slot, .. } if slot == s.slot)
                 && selection.pillar == EditorPillar::Scripting;
-            let row_el = row![
-                El::empty()
-                    .w(MARK * 2.0)
-                    .h(MARK * 2.0)
-                    .radius(MARK)
-                    .fill(dot_fill)
-                    .shrink(0),
-                caption(format!("{}. {}", s.slot + 1, s.name))
+            let row_body = htight([
+                script_dot(s.bypassed, s.faults),
+                ink_cap(format!("{}. {}", s.slot + 1, s.name))
                     .lines(1)
                     .min_w(0)
                     .grow(1.),
-                caption(s.language.clone()).fill(secondary()).shrink(0),
-            ]
-            .gap(TIGHT)
-            .align(Align::Center)
-            .pad(edges(TIGHT, SPACE, TIGHT, SPACE))
-            .fill(if is_sel { raised() } else { surface() })
-            .id(sid)
-            .focusable()
-            .cursor(Cursor::Pointer)
-            .a11y(a11y_button(format!("Script slot {}", s.slot + 1)));
-            items.push(row_el);
+                dim(s.language.clone()).shrink(0),
+            ])
+            .pad(edges(TIGHT, SPACE, TIGHT, SPACE));
+            items.push(
+                if is_sel {
+                    on_raised(row_body)
+                } else {
+                    on_plane(SurfaceRole::Group, row_body)
+                }
+                .id(sid)
+                .focusable()
+                .cursor(Cursor::Pointer)
+                .a11y(a11y_button(format!("Script slot {}", s.slot + 1))),
+            );
         }
     }
 
-    col(items)
-        .gap(TIGHT)
-        .pad(SPACE)
-        .w(TREE_WIDTH)
-        .max_h(TREE_MAX_H)
-        .shrink(0)
-        .fill(surface())
-        .scroll_y()
-        .id(format!("ed-{part}-tree-scroll"))
+    on_plane(
+        SurfaceRole::Group,
+        vtight(items).pad(SPACE).w(TREE_WIDTH).max_h(TREE_MAX_H),
+    )
+    .shrink(0)
+    .scroll_y()
+    .id(format!("ed-{part}-tree-scroll"))
 }

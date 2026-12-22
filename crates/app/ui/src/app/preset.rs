@@ -1,12 +1,9 @@
-//! The player's own presets in a part's More menu: Save, Save as, Rename
-//! and Delete, each a click the player makes; naming and
-//! deleting ask in a sheet first.
+//! The player's own presets in a part's More menu: Save, Save as, Rename and Delete.
 
 use morf::prelude::*;
 
 use super::{Action, App, Sheet};
-use crate::kit::{self, button};
-use crate::theme::{SPACE, TIGHT, secondary};
+use crate::kit::{self, button, dim, htight, vgroup};
 
 /// The folder the player's own presets are listed in, by each library's.
 pub const USER: &str = "User/";
@@ -14,20 +11,12 @@ pub const USER: &str = "User/";
 /// What to do with the player's own preset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PresetEdit {
-    /// Save what the part plays as a new user preset of this name; one
-    /// already there stays (the host refuses, and its list is read again).
     Save(String),
-    /// Save what the part plays over the user preset of this name (the
-    /// player clicked Save preset or Replace).
     Replace(String),
-    /// Rename the user preset the part plays.
     Rename(String),
-    /// Delete the user preset the part plays.
     Delete,
 }
 
-/// What a part's More menu offers first, for the preset it plays: Save
-/// only for a user preset (it replaces that file), Rename and Delete too.
 #[must_use]
 pub(super) fn edits(playing: Option<&str>) -> &'static [&'static str] {
     if playing.is_some_and(|p| p.starts_with(USER)) {
@@ -42,13 +31,13 @@ pub(super) fn edits(playing: Option<&str>) -> &'static [&'static str] {
     }
 }
 
-/// Edit `pick` of [`edits`] for part `n` playing `name`: Save at once, the
-/// rest open their sheet.
 pub(super) fn picked(app: &mut App, n: usize, name: &str, pick: &str, out: &mut Vec<Action>) {
     let sheet = match pick {
         "Save preset" => {
-            let edit = PresetEdit::Replace(name.to_owned());
-            out.push(Action::Preset { part: n, edit });
+            out.push(Action::Preset {
+                part: n,
+                edit: PresetEdit::Replace(name.to_owned()),
+            });
             return;
         }
         "Rename preset…" => Sheet::RenamePreset(n),
@@ -59,31 +48,25 @@ pub(super) fn picked(app: &mut App, n: usize, name: &str, pick: &str, out: &mut 
     app.view.preset_name = name.to_owned();
 }
 
-/// Whether `name` saves over one of a library's user `presets`: by the file
-/// name the host saves it as (`Soft?` is `Soft`), in any case, as a
-/// case-insensitive filesystem has it (`soft` is `Soft`).
 fn taken(presets: &[String], name: &str) -> bool {
     let Some(file) = kontra_ui_model::preset_file_name(name).map(|f| f.to_lowercase()) else {
         return false;
     };
-    (presets.iter()).any(|p| {
+    presets.iter().any(|p| {
         p.strip_prefix(USER)
             .is_some_and(|p| p.to_lowercase() == file)
     })
 }
 
-/// Each preset path as its name; a name another preset has too is followed
-/// by the nearest folder that tells them apart, without its extension
-/// (`Clarinet A (AClarinet_V2)`): the name first, as a narrow menu cuts the
-/// end.
 pub(super) fn names(presets: &[String]) -> Vec<String> {
     fn name(p: &str) -> &str {
         p.rsplit('/').next().unwrap_or(p)
     }
     let mut same: std::collections::HashMap<&str, Vec<Vec<&str>>> = Default::default();
     for p in presets {
-        let folders = p.rsplit('/').skip(1).map(stem).collect();
-        same.entry(name(p)).or_default().push(folders);
+        same.entry(name(p))
+            .or_default()
+            .push(p.rsplit('/').skip(1).map(stem).collect());
     }
     presets
         .iter()
@@ -107,8 +90,6 @@ fn stem(folder: &str) -> &str {
         .unwrap_or(folder)
 }
 
-/// The sheet `which` asks in: a name to save or rename to, or a delete to
-/// confirm. A name a user preset of the library has already reads Replace.
 pub(super) fn sheet(
     ui: &mut Ui,
     app: &mut App,
@@ -121,8 +102,10 @@ pub(super) fn sheet(
         Sheet::DeletePreset(_) => ("Delete preset", "Delete"),
         _ => ("Save preset", "Save"),
     };
-    let library =
-        (app.parts.get(part)).and_then(|p| app.libraries.iter().find(|l| l.name == p.library));
+    let library = app
+        .parts
+        .get(part)
+        .and_then(|p| app.libraries.iter().find(|l| l.name == p.library));
     let playing_user = if matches!(which, Sheet::SavePreset(_)) {
         app.parts
             .get(part)
@@ -135,11 +118,12 @@ pub(super) fn sheet(
     };
     let taken = library.is_some_and(|l| taken(&l.presets, &app.view.preset_name));
     let mut items = Vec::new();
-    // Enter in the name field does what the button does.
     let mut submitted = false;
     if matches!(which, Sheet::DeletePreset(_)) {
-        let text = format!("Delete \"{}\"? The file is removed.", app.view.preset_name);
-        items.push(caption(text).fill(secondary()));
+        items.push(dim(format!(
+            "Delete \"{}\"? The file is removed.",
+            app.view.preset_name
+        )));
     } else {
         let field = kit::field(ui, "preset-name", "Preset name", &mut app.view.preset_name);
         submitted = field.submitted;
@@ -172,7 +156,7 @@ pub(super) fn sheet(
         let delete = button(ui, "preset-delete", "Delete…", false);
         if rename.changed {
             app.view.sheet = Some(Sheet::RenamePreset(part));
-            app.view.preset_name = current.clone();
+            app.view.preset_name = current;
             app.view.select_name = true;
             ui.focus("preset-name");
         } else if delete.changed {
@@ -180,14 +164,9 @@ pub(super) fn sheet(
             app.view.preset_name = current;
             app.view.select_name = false;
         }
-        items.push(
-            row![rename.el, delete.el]
-                .gap(TIGHT)
-                .align(Align::Center)
-                .justify(Justify::End),
-        );
+        items.push(htight([rename.el, delete.el]).justify(Justify::End));
     }
-    (title, col(items).gap(SPACE).align(Align::Stretch))
+    (title, vgroup(items))
 }
 
 #[cfg(test)]
@@ -204,9 +183,11 @@ mod tests {
             "a/V1.ufs/P/Clarinet A",
             "a/V2.ufs/P/Clarinet A",
             "a/V2.ufs/P/Oboe",
-        ];
-        let presets = presets.map(str::to_owned);
-        let names = ["Clarinet A (V1)", "Clarinet A (V2)", "Oboe"];
-        assert_eq!(super::names(&presets), names);
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            super::names(&presets),
+            ["Clarinet A (V1)", "Clarinet A (V2)", "Oboe"]
+        );
     }
 }

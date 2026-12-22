@@ -1,13 +1,16 @@
 //! A part's sound: a group's amplitude envelope and filter/EQ response with
 //! draggable handles, plus its zones, modulation, and effects below.
 
+use kontra_design::{ZoneBox, a11y_role, mapping_grid, pointer_local, sound_graph};
 use morf::prelude::*;
 
 use super::{Action, Part, View};
 use crate::keyboard::note_name;
-use crate::kit::{self, Icon, icon_button, latch, section};
-use crate::theme::{CONTROL, HAIR, SPACE, TEXT, TIGHT, ink, part_color, secondary};
-use kontra_design::{ZoneBox, a11y_role, mapping_grid, pointer_local, sound_graph};
+use crate::kit::{
+    self, Icon, dim, dim_body, hhair, hstrip, htight, icon_button, latch, section, txt, vgroup,
+    vhair, vtight,
+};
+use crate::theme::{CONTROL, SPACE, TEXT, part_color};
 
 /// A group's sound as the engine plays it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -116,8 +119,6 @@ impl Param {
     }
 }
 
-// Envelope ---------------------------------------------------------------
-
 fn span(e: &Envelope) -> f64 {
     ((e.attack + e.hold + e.decay + e.release) * 1.25).max(0.01)
 }
@@ -175,8 +176,6 @@ fn envelope_line(e: &Envelope, span: f64) -> Vec<[f64; 2]> {
     line
 }
 
-// Response ---------------------------------------------------------------
-
 fn freq_x(hz: f64) -> f64 {
     (hz.max(1.) / 20.).log10() / 3.
 }
@@ -194,8 +193,7 @@ fn y_db(y: f64) -> f64 {
 }
 
 fn gain(f: &Filter, hz: f64) -> f64 {
-    let w = hz / f.hz.max(1.);
-    let q = f.q.max(0.1);
+    let (w, q) = (hz / f.hz.max(1.), f.q.max(0.1));
     let two = |a: f64, b: f64, c: f64| (c - a * w * w).hypot(b * w);
     let resonant = two(1., 1. / q, 1.);
     let gentle = if f.poles >= 4 {
@@ -259,15 +257,12 @@ fn response_edit(filters: &[Filter], i: usize, [x, y]: [f64; 2]) -> Vec<(Param, 
     vec![(Param::Hz(i), x_freq(x.clamp(0., 1.))), up]
 }
 
-// View -------------------------------------------------------------------
-
 pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Vec<Action>) -> El {
     if p.sounds.is_empty() {
-        return col![
+        return vgroup([
             section("Sound"),
-            body("This instrument has no groups to edit.").fill(secondary())
-        ]
-        .gap(SPACE)
+            dim_body("This instrument has no groups to edit."),
+        ])
         .align(Align::Start)
         .pad(SPACE);
     }
@@ -318,12 +313,10 @@ pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut 
         .cloned()
         .unwrap_or_else(|| format!("Group {}", g + 1));
     let toolbar = kit::strip(vec![
-        row![prev.el, body(name).lines(1).min_w(0).w(TEXT * 14.), next.el]
-            .gap(TIGHT)
-            .align(Align::Center),
-        row![all.el, one.el].gap(HAIR),
+        htight([prev.el, txt(name).lines(1).min_w(0).w(TEXT * 14.), next.el]),
+        hhair([all.el, one.el]),
         spacer(),
-        caption(format!("Group {} of {count}", g + 1)).fill(secondary()),
+        dim(format!("Group {} of {count}", g + 1)),
     ]);
 
     let mut edits = Vec::new();
@@ -345,14 +338,11 @@ pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut 
             value,
         });
     }
-    col![
+    vgroup([
         toolbar,
-        row![envelope.flex(1).min_w(0), response.flex(1).min_w(0)]
-            .gap(SPACE)
-            .align(Align::Start),
+        hstrip([envelope.flex(1).min_w(0), response.flex(1).min_w(0)]).align(Align::Start),
         lower(ui, p, n, g, v, tint),
-    ]
-    .gap(SPACE)
+    ])
     .w(Len::Pct(100.))
 }
 
@@ -377,9 +367,10 @@ fn drag(
             .iter()
             .enumerate()
             .map(|(i, h)| {
-                let hx = h[0] * f64::from(rect.w);
-                let hy = (1.0 - h[1]) * f64::from(rect.h);
-                (i, (hx - px).hypot(hy - py))
+                (
+                    i,
+                    (h[0] * f64::from(rect.w) - px).hypot((1.0 - h[1]) * f64::from(rect.h) - py),
+                )
             })
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((i, _)) = hit {
@@ -435,18 +426,9 @@ fn curve_graph(
 }
 
 fn readouts(cells: Vec<(Param, f64)>) -> El {
-    row(cells
-        .into_iter()
-        .map(|(p, v)| {
-            col![
-                section(p.label()),
-                body(p.text(v)).fill(ink()).reserve("00.00 kHz")
-            ]
-            .gap(HAIR)
-            .align(Align::Start)
-        })
-        .collect::<Vec<_>>())
-    .gap(SPACE)
+    hstrip(cells.into_iter().map(|(p, v)| {
+        vhair([section(p.label()), txt(p.text(v)).reserve("00.00 kHz")]).align(Align::Start)
+    }))
 }
 
 fn envelope_panel(
@@ -458,11 +440,10 @@ fn envelope_panel(
     edits: &mut Vec<(Param, f64)>,
 ) -> El {
     let Some(e) = s.envelope else {
-        return col![
+        return vgroup([
             section("Envelope"),
-            caption("No volume envelope: notes start and stop at once.").fill(secondary())
-        ]
-        .gap(SPACE)
+            dim("No volume envelope: notes start and stop at once."),
+        ])
         .align(Align::Start);
     };
     let id = format!("part-{n}-envelope");
@@ -476,7 +457,7 @@ fn envelope_panel(
     }
     let line = envelope_line(&e, span);
     let focus = v.sound_focus.get(ENVELOPE).copied().unwrap_or(0);
-    col![
+    vtight([
         row![section("Envelope"), spacer()],
         curve_graph(
             ui,
@@ -498,9 +479,7 @@ fn envelope_panel(
             (Param::Sustain, e.sustain),
             (Param::Release, e.release),
         ]),
-    ]
-    .gap(TIGHT)
-    .align(Align::Stretch)
+    ])
 }
 
 fn response_panel(
@@ -543,12 +522,8 @@ fn response_panel(
         db_y(0.) as f32,
         db_y(12.) as f32,
     ];
-    col![
-        row![
-            section("Filter · EQ"),
-            spacer(),
-            caption(what).fill(secondary())
-        ],
+    vtight([
+        row![section("Filter · EQ"), spacer(), dim(what)],
         curve_graph(
             ui,
             &id,
@@ -567,16 +542,14 @@ fn response_panel(
             true,
         ),
         row![
-            caption("20 Hz").fill(secondary()),
+            dim("20 Hz"),
             spacer(),
-            caption("1 kHz").fill(secondary()),
+            dim("1 kHz"),
             spacer(),
-            caption("20 kHz").fill(secondary())
+            dim("20 kHz")
         ],
         readouts(shown),
-    ]
-    .gap(TIGHT)
-    .align(Align::Stretch)
+    ])
 }
 
 fn kind(f: &Filter) -> String {
@@ -617,14 +590,9 @@ fn lower(ui: &mut Ui, p: &Part, n: usize, g: usize, v: &mut View, tint: Color) -
     let sound = p.sounds.get(g);
     let lines = |rows: Vec<String>, empty: &str| {
         if rows.is_empty() {
-            return caption(empty.to_owned()).fill(secondary());
+            return dim(empty);
         }
-        col(rows
-            .into_iter()
-            .map(|r| body(r).lines(1).min_w(0))
-            .collect::<Vec<_>>())
-        .gap(TIGHT)
-        .align(Align::Start)
+        vtight(rows.into_iter().map(|r| txt(r).lines(1).min_w(0))).align(Align::Start)
     };
     let body = match v.sound_lower {
         Lower::Zones => zones(ui, p, g, tint),
@@ -652,9 +620,7 @@ fn lower(ui: &mut Ui, p: &Part, n: usize, g: usize, v: &mut View, tint: Color) -
             "This group has no effects.",
         ),
     };
-    col![row(latches).gap(HAIR), body]
-        .gap(SPACE)
-        .align(Align::Stretch)
+    vgroup([hhair(latches), body])
 }
 
 fn zones(ui: &mut Ui, p: &Part, g: usize, tint: Color) -> El {
@@ -679,15 +645,7 @@ fn zones(ui: &mut Ui, p: &Part, g: usize, tint: Color) -> El {
         tint,
         CONTROL * 2.0,
     );
-    col![
-        map,
-        row![
-            caption(note_name(0)).fill(secondary()),
-            spacer(),
-            caption(note_name(127)).fill(secondary())
-        ]
-    ]
-    .gap(TIGHT)
+    vtight([map, row![dim(note_name(0)), spacer(), dim(note_name(127))]])
 }
 
 #[cfg(test)]
@@ -705,8 +663,6 @@ mod tests {
         };
         let span = span(&e);
         let hs = envelope_handles(&e, span);
-        // The decay handle sits at the sustain; dragging it to where it is
-        // sets what it shows.
         let decay = hs.get(2).copied().unwrap_or_default();
         assert_eq!(decay[1], 0.5);
         let back = envelope_edit(&e, span, 2, [decay[0] * span, decay[1]]);
@@ -721,8 +677,6 @@ mod tests {
                 .any(|&(p, v)| p == Param::Release && (v - 0.4).abs() < 1e-9)
         );
 
-        // A 4-pole low-pass: flat below, -3 dB-ish at Q 0.707 cutoff, 24 dB
-        // an octave down past it; a bell lifts its gain at its centre.
         let lp = Filter {
             pass: Pass::Low,
             hz: 1000.,

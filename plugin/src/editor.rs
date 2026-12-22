@@ -598,76 +598,65 @@ impl Snapshot {
         use std::hash::{Hash, Hasher};
 
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.libraries.0.hash(&mut h);
-        self.parts.len().hash(&mut h);
+        (self.libraries.0, self.parts.len()).hash(&mut h);
         for p in &self.parts {
-            p.slot.hash(&mut h);
-            p.generation.hash(&mut h);
-            p.revision.hash(&mut h);
-            p.applied_seq.hash(&mut h);
-            p.bank_program.hash(&mut h);
-            p.bank_programs.len().hash(&mut h);
-            p.cc_learn_armed.hash(&mut h);
-            p.cc_bindings.hash(&mut h);
-            p.sounds.0.hash(&mut h);
-            p.keys.0.as_ref().map(|w| w.as_ptr() as usize).hash(&mut h);
-            p.editor.0.hash(&mut h);
-            p.mixer.0.hash(&mut h);
-            p.diag_count.hash(&mut h);
-            p.name.hash(&mut h);
-            p.library.hash(&mut h);
-            p.preset.hash(&mut h);
-            p.modified.hash(&mut h);
-            p.mix.channel.hash(&mut h);
-            p.mix.output.hash(&mut h);
-            p.mix.gain.to_bits().hash(&mut h);
-            p.mix.pan.to_bits().hash(&mut h);
-            p.mix.silent.hash(&mut h);
-            p.solo.hash(&mut h);
-            p.mute.hash(&mut h);
-            p.note_length.hash(&mut h);
-            p.level.len().hash(&mut h);
+            (
+                p.slot,
+                p.generation,
+                p.revision,
+                p.applied_seq,
+                p.bank_program,
+                p.bank_programs.len(),
+                &p.cc_learn_armed,
+                &p.cc_bindings,
+                p.sounds.0,
+                p.keys.0.as_ref().map(|w| w.as_ptr() as usize),
+                p.editor.0,
+                p.mixer.0,
+            )
+                .hash(&mut h);
+            (
+                p.diag_count,
+                p.name.as_str(),
+                p.library.as_str(),
+                p.preset,
+                p.modified,
+                p.mix.channel,
+                p.mix.output,
+                p.mix.gain.to_bits(),
+                p.mix.pan.to_bits(),
+                p.mix.silent,
+                p.solo,
+                p.mute,
+            )
+                .hash(&mut h);
+            (p.note_length, p.level.len()).hash(&mut h);
             for l in &p.level {
-                meter_bin(l[0]).hash(&mut h);
-                meter_bin(l[1]).hash(&mut h);
+                (meter_bin(l[0]), meter_bin(l[1])).hash(&mut h);
             }
         }
-        meter_bin(self.level).hash(&mut h);
-        meter_bin(self.master_level[0]).hash(&mut h);
-        meter_bin(self.master_level[1]).hash(&mut h);
+        (
+            meter_bin(self.level),
+            meter_bin(self.master_level[0]),
+            meter_bin(self.master_level[1]),
+            self.console.0,
+            self.readout.shown(),
+            self.stats.voices,
+            self.perf_profiling,
+            self.perf_profiling.then_some(self.stats.perf.blocks),
+        )
+            .hash(&mut h);
         for l in &self.channel_levels {
-            meter_bin(l[0]).hash(&mut h);
-            meter_bin(l[1]).hash(&mut h);
+            (meter_bin(l[0]), meter_bin(l[1])).hash(&mut h);
         }
-        self.console.0.hash(&mut h);
-        self.readout.shown().hash(&mut h);
-        self.stats.voices.hash(&mut h);
-        self.perf_profiling.hash(&mut h);
-        if self.perf_profiling {
-            self.stats.perf.blocks.hash(&mut h);
-        }
-        match &self.pick {
-            Some(pick) => {
-                1u8.hash(&mut h);
-                pick.part.hash(&mut h);
-                pick.save.hash(&mut h);
-                pick.names.len().hash(&mut h);
-                for name in &pick.names {
-                    name.hash(&mut h);
-                }
-            }
-            None => 0u8.hash(&mut h),
-        }
-        match &self.scan {
-            Some(scan) => {
-                1u8.hash(&mut h);
-                scan.folder.hash(&mut h);
-                scan.files.hash(&mut h);
-                scan.found.hash(&mut h);
-                scan.machine.hash(&mut h);
-            }
-            None => 0u8.hash(&mut h),
-        }
+        self.pick
+            .as_ref()
+            .map(|p| (p.part, p.save, &p.names))
+            .hash(&mut h);
+        self.scan
+            .as_ref()
+            .map(|s| (&s.folder, s.files, s.found, s.machine))
+            .hash(&mut h);
         h.finish()
     }
 
@@ -1236,6 +1225,23 @@ pub fn place(rack: &mut Rack, browser: &Browser, part: usize) {
 /// The largest cover file read.
 const COVER_BYTES: u64 = 32 << 20;
 
+fn load_and_record(
+    rack: &mut Rack,
+    browser: &mut Browser,
+    part: usize,
+    path: &Path,
+    after: impl FnOnce(&mut Rack, &Browser, usize),
+    report: &mut Vec<String>,
+) {
+    match rack.load(part, path) {
+        Ok(()) => {
+            after(rack, browser, part);
+            browser.loaded(path);
+        }
+        Err(e) => report.push(format!("{}: {e}", path.display())),
+    }
+}
+
 /// Carries out a browser action: a preset loads into the first free part.
 pub fn browse(rack: &mut Rack, browser: &mut Browser, action: Action, report: &mut Vec<String>) {
     match action {
@@ -1247,30 +1253,29 @@ pub fn browse(rack: &mut Rack, browser: &mut Browser, action: Action, report: &m
             let Some(path) = browser.preset(library, preset) else {
                 return;
             };
-            // A preset recalls into the part named; anything else adds one.
             let into = into
                 .filter(|_| is_preset(&path))
                 .filter(|&p| rack.parts().get(p).is_some_and(Option::is_some));
-            let loaded = match (into, rack.free()) {
-                (Some(part), _) => rack.load(part, &path),
-                (None, Some(part)) => rack.load(part, &path).map(|()| place(rack, browser, part)),
-                (None, None) => Err(kontra_host::Error::NoFreePart),
-            };
-            match loaded {
-                Ok(()) => browser.loaded(&path),
-                Err(e) => report.push(format!("{}: {e}", path.display())),
+            match (into, rack.free()) {
+                (Some(part), _) => {
+                    load_and_record(rack, browser, part, &path, |_, _, _| {}, report)
+                }
+                (None, Some(part)) => load_and_record(rack, browser, part, &path, place, report),
+                (None, None) => report.push(format!(
+                    "{}: {}",
+                    path.display(),
+                    kontra_host::Error::NoFreePart
+                )),
             }
         }
-        // Replaces the part's instrument with another of its library's.
         Action::Switch { part, preset } => {
-            let library = (rack.parts().get(part).and_then(Option::as_ref))
+            let library = rack
+                .parts()
+                .get(part)
+                .and_then(Option::as_ref)
                 .and_then(|p| browser.find(p.path.as_deref()?));
-            let Some(path) = library.and_then(|(l, _)| browser.preset(l, preset)) else {
-                return;
-            };
-            match rack.load(part, &path) {
-                Ok(()) => browser.loaded(&path),
-                Err(e) => report.push(format!("{}: {e}", path.display())),
+            if let Some(path) = library.and_then(|(l, _)| browser.preset(l, preset)) {
+                load_and_record(rack, browser, part, &path, |_, _, _| {}, report);
             }
         }
         Action::Replace {
@@ -1278,40 +1283,40 @@ pub fn browse(rack: &mut Rack, browser: &mut Browser, action: Action, report: &m
             library,
             preset,
         } => {
-            let Some(path) = browser.preset(library, preset) else {
-                return;
-            };
-            match rack.load(part, &path) {
-                Ok(()) => browser.loaded(&path),
-                Err(e) => report.push(format!("{}: {e}", path.display())),
+            if let Some(path) = browser.preset(library, preset) {
+                load_and_record(rack, browser, part, &path, |_, _, _| {}, report);
             }
         }
         Action::Step { part, by } => {
-            let found = (rack.parts().get(part).and_then(Option::as_ref))
+            let found = rack
+                .parts()
+                .get(part)
+                .and_then(Option::as_ref)
                 .and_then(|p| browser.find(p.path.as_deref()?));
             let Some((library, preset)) = found else {
                 return;
             };
-            // Through what the header lists: the instrument and its
-            // snapshots, or the whole library.
-            let family = (browser.catalog.libraries.get(library))
+            let family = browser
+                .catalog
+                .libraries
+                .get(library)
                 .map(|l| kontra_ui_model::preset_family(&l.dir, &l.presets, Some(preset)))
                 .unwrap_or_default();
-            let (count, at) = (family.len(), family.iter().position(|&n| n == preset));
-            let Some(at) = at else {
+            let Some(at) = family.iter().position(|&n| n == preset) else {
                 return;
             };
-            let step = by.unsigned_abs() as usize % count;
-            // A full turn (or a one-preset library) stays: no reload.
+            let step = by.unsigned_abs() as usize % family.len();
             if step == 0 {
                 return;
             }
-            let at = if by < 0 { at + count - step } else { at + step } % count;
-            let Some(&preset) = family.get(at) else {
-                return;
-            };
-            let switch = Action::Switch { part, preset };
-            browse(rack, browser, switch, report);
+            let next = if by < 0 {
+                at + family.len() - step
+            } else {
+                at + step
+            } % family.len();
+            if let Some(&preset) = family.get(next) {
+                browse(rack, browser, Action::Switch { part, preset }, report);
+            }
         }
         Action::Preset { part, edit } => {
             if let Err(e) = edit_preset(rack, browser, part, edit) {
@@ -2143,110 +2148,35 @@ impl morf::host::View for KontraView {
         if buttons_changed || actions_non_empty {
             p.shared.wake_editor();
         }
+        let ask_folder = |wanted: crate::folder::Wanted, from: Option<PathBuf>| {
+            p.shared.folder.ask(wanted, from);
+            if p.shared.folder.has_result() {
+                p.shared.wake_tick();
+            }
+        };
+        let row = |n: usize| slots.get(n).copied();
         for action in response.changed {
-            let asked = match action {
+            let asked = match &action {
                 Action::Load {
                     library,
                     preset,
                     into: Some(n),
-                } if (app.libraries.get(library))
-                    .is_some_and(|l| l.recalls.binary_search(&preset).is_ok()) =>
+                } if app
+                    .libraries
+                    .get(*library)
+                    .is_some_and(|l| l.recalls.binary_search(preset).is_ok()) =>
                 {
-                    Some(app::Loading::Part(n))
+                    Some(app::Loading::Part(*n))
                 }
                 Action::Load { .. } => Some(app::Loading::New),
                 Action::Replace { part, .. }
                 | Action::Switch { part, .. }
-                | Action::Step { part, .. } => Some(app::Loading::Part(part)),
+                | Action::Step { part, .. } => Some(app::Loading::Part(*part)),
                 _ => None,
             };
             if let Some(t) = asked {
-                // One more frame, so the chip shows before the load ends.
                 self.target = t;
                 p.shared.wake_editor();
-            }
-            if let Action::Scale(scale) = action {
-                let pct = percent(scale);
-                self.bounds.set_user_scale_override(Some(pct as f32 / 100.));
-                let (hw, hh) = ui.viewport().host_logical;
-                let ctx = &self.ctx;
-                rescale(&self.zoom, pct, (f64::from(hw), f64::from(hh)), |w, h| {
-                    ctx.request_resize(w, h)
-                });
-                continue;
-            }
-            if let Action::Master(db) = action {
-                self.gestures.drag(&self.ctx, P::Volume, db);
-                continue;
-            }
-            if let Action::Bpm(bpm) = action {
-                if p.shared.standalone.load(Ordering::Relaxed) {
-                    p.shared.set_manual_bpm(bpm as f32);
-                    crate::save_manual_bpm(bpm as f32);
-                }
-                continue;
-            }
-            if action == Action::AddFolder {
-                // The browser's first folder, from the editor's own copy.
-                let from = app.folders.first().map(|f| PathBuf::from(&f.path));
-                p.shared.folder.ask(crate::folder::Wanted::Libraries, from);
-                if p.shared.folder.has_result() {
-                    p.shared.wake_tick();
-                }
-                continue;
-            }
-            if let Action::Locate(n) = action {
-                // ponytail: by catalog index; a rescan landing before the
-                // pick may shift it, and the wrong library is then refused
-                // by identity.
-                p.shared.folder.ask(crate::folder::Wanted::Locate(n), None);
-                if p.shared.folder.has_result() {
-                    p.shared.wake_tick();
-                }
-                continue;
-            }
-            if action == Action::ChooseSnapshotFolder {
-                p.shared.folder.ask(crate::folder::Wanted::Snapshots, None);
-                if p.shared.folder.has_result() {
-                    p.shared.wake_tick();
-                }
-                continue;
-            }
-            if action == Action::CopyDiagnostics {
-                ui.set_clipboard(format_diagnostics_report(app));
-                continue;
-            }
-            if action == Action::ExportReport {
-                let contents = format_diagnostics_report(app);
-                let dir = log_dir();
-                if let Some(d) = &dir {
-                    let _ = std::fs::create_dir_all(d);
-                }
-                p.shared.folder.ask_save_report(contents, dir);
-                if p.shared.folder.has_result() {
-                    p.shared.wake_tick();
-                }
-                continue;
-            }
-            if action == Action::LogFolder {
-                open_log_folder(&p);
-                continue;
-            }
-            if let Action::DiagnosticsEnabled(enabled) = action {
-                let effective = moose_morf::kit::sync_diagnostics_setting(Some(enabled));
-                app.settings_state.common.diagnostics_opt_in = effective;
-                continue;
-            }
-            if let Action::OpenUrl(url) = action {
-                moose_morf::kit::open_url(&url);
-                continue;
-            }
-            if let Action::RevealPath(path) = action {
-                if !moose_morf::kit::reveal_in_file_manager(path.as_ref()) {
-                    p.shared
-                        .request(Request::Notice(format!("Could not reveal folder {path}.")));
-                }
-                continue;
             }
             if let Some(event) = played(&action) {
                 if let Some(player) = lock(&p.shared.player).as_ref() {
@@ -2254,153 +2184,199 @@ impl morf::host::View for KontraView {
                 }
                 continue;
             }
-            // The browser names the focused part by its row: the rack's slot.
-            if let Action::Load {
-                library,
-                preset,
-                into,
-            } = action
-            {
-                let into = into.and_then(|n| slots.get(n).copied());
-                let load = Action::Load {
+            match action {
+                Action::Scale(scale) => {
+                    let pct = percent(scale);
+                    self.bounds.set_user_scale_override(Some(pct as f32 / 100.));
+                    let (hw, hh) = ui.viewport().host_logical;
+                    let ctx = &self.ctx;
+                    rescale(&self.zoom, pct, (f64::from(hw), f64::from(hh)), |w, h| {
+                        ctx.request_resize(w, h)
+                    });
+                }
+                Action::Master(db) => self.gestures.drag(&self.ctx, P::Volume, db),
+                Action::Bpm(bpm) if p.shared.standalone.load(Ordering::Relaxed) => {
+                    p.shared.set_manual_bpm(bpm as f32);
+                    crate::save_manual_bpm(bpm as f32);
+                }
+                Action::Bpm(_) => {}
+                Action::AddFolder => ask_folder(
+                    crate::folder::Wanted::Libraries,
+                    app.folders.first().map(|f| PathBuf::from(&f.path)),
+                ),
+                Action::Locate(n) => ask_folder(crate::folder::Wanted::Locate(n), None),
+                Action::ChooseSnapshotFolder => ask_folder(crate::folder::Wanted::Snapshots, None),
+                Action::CopyDiagnostics => ui.set_clipboard(format_diagnostics_report(app)),
+                Action::ExportReport => {
+                    let contents = format_diagnostics_report(app);
+                    let dir = log_dir();
+                    if let Some(d) = &dir {
+                        let _ = std::fs::create_dir_all(d);
+                    }
+                    p.shared.folder.ask_save_report(contents, dir);
+                    if p.shared.folder.has_result() {
+                        p.shared.wake_tick();
+                    }
+                }
+                Action::LogFolder => open_log_folder(&p),
+                Action::DiagnosticsEnabled(enabled) => {
+                    app.settings_state.common.diagnostics_opt_in =
+                        moose_morf::kit::sync_diagnostics_setting(Some(enabled));
+                }
+                Action::OpenUrl(url) => moose_morf::kit::open_url(&url),
+                Action::RevealPath(path) => {
+                    if !moose_morf::kit::reveal_in_file_manager(path.as_ref()) {
+                        p.shared
+                            .request(Request::Notice(format!("Could not reveal folder {path}.")));
+                    }
+                }
+                Action::Load {
                     library,
                     preset,
                     into,
-                };
-                p.shared.request(Request::Browse(load));
-                continue;
-            }
-            if matches!(
-                action,
-                Action::Star(..)
-                    | Action::StarPreset(..)
-                    | Action::Refresh
-                    | Action::ScanMachine
-                    | Action::CancelScan
-                    | Action::Relink(_)
-                    | Action::RemoveFolder(_)
-                    | Action::NewParts { .. }
-                    | Action::Theme(_)
-                    | Action::Picked(_)
-            ) {
-                p.shared.request(Request::Browse(action));
-                continue;
-            }
-            // The browser's part actions name the rack slot, not the row.
-            let row = |n: usize| slots.get(n).copied();
-            if matches!(
-                action,
-                Action::Edit { .. }
-                    | Action::Undo(_)
-                    | Action::Redo(_)
-                    | Action::ToggleAB(_)
-                    | Action::SaveDelta(_)
-            ) {
-                let req = match action {
-                    Action::Edit { part, tx_id, op } => {
-                        row(part).map(|part| Request::Edit { part, tx_id, op })
+                } => {
+                    let into = into.and_then(row);
+                    p.shared.request(Request::Browse(Action::Load {
+                        library,
+                        preset,
+                        into,
+                    }));
+                }
+                a @ (Action::Star(..)
+                | Action::StarPreset(..)
+                | Action::Refresh
+                | Action::ScanMachine
+                | Action::CancelScan
+                | Action::Relink(_)
+                | Action::RemoveFolder(_)
+                | Action::NewParts { .. }
+                | Action::Theme(_)
+                | Action::Picked(_)) => p.shared.request(Request::Browse(a)),
+                Action::Edit { part, tx_id, op } => {
+                    if let Some(part) = row(part) {
+                        p.shared.request(Request::Edit { part, tx_id, op });
                     }
-                    Action::Undo(part) => row(part).map(Request::UndoEdit),
-                    Action::Redo(part) => row(part).map(Request::RedoEdit),
-                    Action::ToggleAB(part) => row(part).map(Request::ToggleAb),
-                    Action::SaveDelta(part) => row(part).map(Request::SaveDelta),
-                    _ => None,
-                };
-                if let Some(req) = req {
-                    p.shared.request(req);
                 }
-                continue;
-            }
-            let slotted = match action {
+                Action::Undo(part) => {
+                    if let Some(part) = row(part) {
+                        p.shared.request(Request::UndoEdit(part));
+                    }
+                }
+                Action::Redo(part) => {
+                    if let Some(part) = row(part) {
+                        p.shared.request(Request::RedoEdit(part));
+                    }
+                }
+                Action::ToggleAB(part) => {
+                    if let Some(part) = row(part) {
+                        p.shared.request(Request::ToggleAb(part));
+                    }
+                }
+                Action::SaveDelta(part) => {
+                    if let Some(part) = row(part) {
+                        p.shared.request(Request::SaveDelta(part));
+                    }
+                }
                 Action::Switch { part, preset } => {
-                    row(part).map(|part| Action::Switch { part, preset })
+                    if let Some(part) = row(part) {
+                        p.shared
+                            .request(Request::Browse(Action::Switch { part, preset }));
+                    }
                 }
-                Action::Step { part, by } => row(part).map(|part| Action::Step { part, by }),
-                Action::Preset { part, ref edit } => row(part).map(|part| Action::Preset {
-                    part,
-                    edit: edit.clone(),
-                }),
+                Action::Step { part, by } => {
+                    if let Some(part) = row(part) {
+                        p.shared.request(Request::Browse(Action::Step { part, by }));
+                    }
+                }
+                Action::Preset { part, edit } => {
+                    if let Some(part) = row(part) {
+                        p.shared
+                            .request(Request::Browse(Action::Preset { part, edit }));
+                    }
+                }
                 Action::Replace {
                     part,
                     library,
                     preset,
-                } => row(part).map(|part| Action::Replace {
-                    part,
-                    library,
-                    preset,
-                }),
-                _ => None,
-            };
-            if let Some(action) = slotted {
-                p.shared.request(Request::Browse(action));
-                continue;
-            }
-            let slot = part_of(&action).and_then(|n| slots.get(n).copied());
-            // A panel control moved: its host macro records the move,
-            // taking the next free one the first time.
-            if let (
-                Action::Control {
-                    part,
-                    widget,
-                    value,
-                    cell,
-                    ..
-                },
-                Some(slot),
-            ) = (&action, slot)
-            {
-                let shown = app.parts.get(*part);
-                let title = shown.map_or("", |s| s.name.as_str());
-                let face = shown.and_then(|p| p.face.as_ref());
-                let w = face.and_then(|f| f.tree.widgets.get(*widget));
-                let allow_cell = cell.is_none()
-                    || w.is_some_and(|w| matches!(w.kind, kontra_ui_model::Kind::Xy { .. }));
-                if allow_cell
-                    && let Some((id, value)) = w.and_then(|w| {
-                        crate::macros::touch_cell(
-                            &p,
-                            slot,
-                            title,
-                            w,
-                            cell.map(|c| c as usize),
-                            *value,
-                        )
-                    })
-                {
-                    self.gestures.drag(&self.ctx, id, value);
-                    self.dragging = Some((id, value));
+                } => {
+                    if let Some(part) = row(part) {
+                        p.shared.request(Request::Browse(Action::Replace {
+                            part,
+                            library,
+                            preset,
+                        }));
+                    }
                 }
-            }
-            let is_console = matches!(
-                action,
-                Action::ConsoleAddChannel
-                    | Action::ConsoleRemoveChannel(_)
-                    | Action::ConsoleVolume { .. }
-                    | Action::ConsolePan { .. }
-                    | Action::ConsoleMute { .. }
-                    | Action::ConsoleSolo { .. }
-                    | Action::ConsoleRoute { .. }
-                    | Action::ConsoleMode { .. }
-                    | Action::ConsoleFxSwap { .. }
-                    | Action::ConsoleFxBypass { .. }
-                    | Action::ConsoleFxParam { .. }
-            );
-            let noted = slot.map(|s| (s, action.clone()));
-            let seq = p.shared.request_ui(Edit {
-                slot,
-                action,
-                seq: 0,
-            });
-            if is_console {
-                mine.console_sent = mine.console_sent.max(seq);
-            }
-            if let Some((slot, action)) = noted {
-                let generation = slot_gens
-                    .iter()
-                    .find(|&&(s, _)| s == slot)
-                    .map_or(0, |&(_, g)| g);
-                let audio_epoch = p.shared.audio_epoch.load(Ordering::Acquire);
-                mine.note(slot, generation, seq, audio_epoch, &action);
+                action => {
+                    let slot = part_of(&action).and_then(row);
+                    if let (
+                        Action::Control {
+                            part,
+                            widget,
+                            value,
+                            cell,
+                            ..
+                        },
+                        Some(slot),
+                    ) = (&action, slot)
+                    {
+                        let shown = app.parts.get(*part);
+                        let title = shown.map_or("", |s| s.name.as_str());
+                        let w = shown
+                            .and_then(|p| p.face.as_ref())
+                            .and_then(|f| f.tree.widgets.get(*widget));
+                        let allow_cell = cell.is_none()
+                            || w.is_some_and(|w| {
+                                matches!(w.kind, kontra_ui_model::Kind::Xy { .. })
+                            });
+                        if allow_cell
+                            && let Some((id, value)) = w.and_then(|w| {
+                                crate::macros::touch_cell(
+                                    &p,
+                                    slot,
+                                    title,
+                                    w,
+                                    cell.map(|c| c as usize),
+                                    *value,
+                                )
+                            })
+                        {
+                            self.gestures.drag(&self.ctx, id, value);
+                            self.dragging = Some((id, value));
+                        }
+                    }
+                    let is_console = matches!(
+                        action,
+                        Action::ConsoleAddChannel
+                            | Action::ConsoleRemoveChannel(_)
+                            | Action::ConsoleVolume { .. }
+                            | Action::ConsolePan { .. }
+                            | Action::ConsoleMute { .. }
+                            | Action::ConsoleSolo { .. }
+                            | Action::ConsoleRoute { .. }
+                            | Action::ConsoleMode { .. }
+                            | Action::ConsoleFxSwap { .. }
+                            | Action::ConsoleFxBypass { .. }
+                            | Action::ConsoleFxParam { .. }
+                    );
+                    let noted = slot.map(|s| (s, action.clone()));
+                    let seq = p.shared.request_ui(Edit {
+                        slot,
+                        action,
+                        seq: 0,
+                    });
+                    if is_console {
+                        mine.console_sent = mine.console_sent.max(seq);
+                    }
+                    if let Some((slot, action)) = noted {
+                        let generation = slot_gens
+                            .iter()
+                            .find(|&&(s, _)| s == slot)
+                            .map_or(0, |&(_, g)| g);
+                        let audio_epoch = p.shared.audio_epoch.load(Ordering::Acquire);
+                        mine.note(slot, generation, seq, audio_epoch, &action);
+                    }
+                }
             }
         }
         let pressed = (app.parts.iter()).any(|s| s.face.as_ref().is_some_and(|f| f.gesture.held()));
@@ -2847,49 +2823,35 @@ const EDITOR_PORT: u8 = 255;
 
 /// What the editor's keyboard and wheels play, on channel 1 of every part.
 pub(crate) fn played(action: &Action) -> Option<Event> {
-    Some(match *action {
-        Action::Note(key, true) => Event::NoteOn {
-            note: HostNote {
-                port: EDITOR_PORT,
-                channel: 0,
-                key,
-                id: -1,
-                clap: false,
-            },
-            velocity: 100.0 / 127.0,
-            tune: 0.0,
+    let note_on = |key: u8, vel: u8| Event::NoteOn {
+        note: HostNote {
+            port: EDITOR_PORT,
+            channel: 0,
+            key,
+            id: -1,
+            clap: false,
         },
-        Action::Note(key, false) => Event::NoteOff(HostPattern {
+        velocity: f64::from(vel.clamp(1, 127)) / 127.0,
+        tune: 0.0,
+    };
+    let note_off = |key: u8| {
+        Event::NoteOff(HostPattern {
             port: i32::from(EDITOR_PORT),
             channel: 0,
             key: i32::from(key),
             id: -1,
             clap: false,
-        }),
+        })
+    };
+    Some(match *action {
+        Action::Note(key, true) => note_on(key, 100),
+        Action::Note(key, false) | Action::PartNote { key, on: false, .. } => note_off(key),
         Action::PartNote {
             key,
             velocity,
             on: true,
             ..
-        } => Event::NoteOn {
-            note: HostNote {
-                port: EDITOR_PORT,
-                channel: 0,
-                key,
-                id: -1,
-                clap: false,
-            },
-            velocity: f64::from(velocity.clamp(1, 127)) / 127.0,
-            tune: 0.0,
-        },
-        Action::PartNote { key, on: false, .. } => Event::NoteOff(HostPattern {
-            port: i32::from(EDITOR_PORT),
-            channel: 0,
-            key: i32::from(key),
-            id: -1,
-            clap: false,
-        }),
-        // -1..1 onto MIDI 1.0's 14-bit bend, centred on 8192.
+        } => note_on(key, velocity),
         Action::Pitch(x) => {
             let x = x.clamp(-1.0, 1.0);
             let bend = (8192.0 + x * if x < 0.0 { 8192.0 } else { 8191.0 }).round() as u16;

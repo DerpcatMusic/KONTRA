@@ -1,137 +1,100 @@
-//! List rows, hierarchy tree rows, anchored popovers, and borderless dropdown menus
-//! built on MORF 2's native `Pin` anchoring and `Ui::dismissed`.
+//! List rows, hierarchy tree rows, anchored popovers, and borderless dropdown
+//! menus built on MORF 2's native `Pin` anchoring, `Ui::dismissed`, and `Skin`.
 
 use morf::prelude::*;
-use morf_kit::container;
+use morf_kit::{Role, Tone, Type, container, label};
 
-use crate::controls::latch;
+use crate::controls::{control_chrome, control_emph, control_tone, icon_button, latch};
 use crate::icons::{Icon, glyph};
-use crate::layout::{Response, a11y_button, activated, focus_ring};
+use crate::layout::{
+    Response, a11y_button, activated, color_box, dim, hstrip, htight, ink_cap, on_plane, on_raised,
+};
 use crate::tokens::{
-    CONTROL, HAIR, INSET, MARK, NOTCH, SMALL, SPACE, TEXT, TIGHT, WEIGHT_SEMIBOLD, edges, fade,
-    ink, kit, lift, raised, secondary, surface,
+    CONTROL, INSET, MARK, NOTCH, SMALL, SPACE, TEXT, TIGHT, WEIGHT_SEMIBOLD, edges, ink, kit,
+    secondary,
 };
 
-/// One item in a sectioned popup menu.
-#[derive(Clone, Debug)]
-pub struct MenuRow<'a> {
-    pub label: &'a str,
-    pub detail: Option<&'a str>,
-    pub checked: bool,
-    pub disabled: bool,
-}
-
-impl<'a> MenuRow<'a> {
-    #[must_use]
-    pub const fn new(label: &'a str) -> Self {
-        Self {
-            label,
-            detail: None,
-            checked: false,
-            disabled: false,
-        }
-    }
-}
-
-/// Clickable list row used in mapping group lists, browser lists, and preset selectors:
-/// 2px full-height left vertical colour mark, 12px regular label, optional detail,
-/// and `raised()` selected surface matching pre-MORF-2 KONTRA.
+/// Clickable list row with optional left colour mark, label, detail, and tonal selection.
 #[allow(clippy::too_many_arguments)]
 pub fn list_row(
     ui: &mut Ui,
     id: impl Into<Id>,
-    (label, detail): (&str, &str),
+    (label_text, detail): (&str, &str),
     dot: Option<Color>,
     selected: bool,
 ) -> Response<bool> {
     let id = id.into();
-    let hovered = ui.hovered(id.as_str());
-    let active = ui.active(id.as_str());
     let changed = activated(ui, id.as_str());
-    let fg = if selected || hovered {
-        ink()
-    } else {
-        secondary()
-    };
-    let edge = block(NOTCH, CONTROL)
-        .fill(dot.map_or_else(|| fade(Role::Ink, 0.0), Fill::from))
+    let tone = control_tone(ui, id.as_str(), selected);
+    let edge = dot
+        .map_or_else(|| block(NOTCH, CONTROL), |c| color_box(NOTCH, CONTROL, c))
         .shrink(0);
-    let mut items = Vec::with_capacity(3);
-    items.push(edge);
-    items.push(
-        body(label.to_owned())
-            .text_size(TEXT)
-            .fill(fg)
+    let mut items = vec![
+        edge,
+        label(&kit(), label_text)
+            .ty(Type::Label)
+            .tone(tone)
+            .el()
             .lines(1)
             .min_w(0)
             .grow(1.0),
-    );
+    ];
     if !detail.is_empty() {
-        items.push(
-            caption(detail.to_owned())
-                .text_size(SMALL)
-                .fill(secondary())
-                .lines(1)
-                .shrink(0),
-        );
+        items.push(dim(detail.to_owned()).lines(1).shrink(0));
     }
-    let el = row(items)
-        .gap(SPACE)
-        .align(Align::Center)
+    let body = hstrip(items)
         .pad(edges(0.0, SPACE, 0.0, 0.0))
         .h(CONTROL)
         .w(Len::Pct(100.0))
-        .when(selected, |e| e.fill(raised()))
-        .when(!selected && active, |e| e.fill(lift(2)))
-        .when(!selected && !active && hovered, |e| e.fill(lift(1)))
-        .focusable()
-        .cursor(Cursor::Pointer)
-        .a11y(a11y_button(label))
-        .tip(label.to_owned())
-        .id(id);
-    let el = focus_ring(el, ui.focus_visible(id.as_str()));
-    Response { changed, el }
+        .tip(label_text.to_owned());
+    Response {
+        changed,
+        el: control_chrome(
+            ui,
+            id,
+            body,
+            control_emph(selected),
+            a11y_button(label_text),
+        ),
+    }
 }
 
 fn menu_item(
     ui: &mut Ui,
     id: String,
-    label: &str,
+    label_text: &str,
     selected: bool,
     centered: bool,
 ) -> Response<bool> {
-    let hovered = ui.hovered(id.as_str());
-    let active = ui.active(id.as_str());
     let changed = activated(ui, id.as_str());
-    let fg = if selected || hovered {
-        ink()
-    } else {
-        secondary()
-    };
-    let face = row([body(label.to_owned())
-        .text_size(TEXT)
-        .fill(fg)
-        .lines(1)
-        .min_w(0)])
+    let tone = control_tone(ui, id.as_str(), selected);
+    let face = row![
+        label(&kit(), label_text)
+            .ty(Type::Label)
+            .tone(tone)
+            .el()
+            .lines(1)
+            .min_w(0)
+    ]
     .align(Align::Center)
     .h(CONTROL)
     .when(centered, |e| e.justify(Justify::Center))
     .when(!centered, |e| {
         e.pad(edges(0.0, SPACE, 0.0, SPACE)).w(Len::Pct(100.0))
-    })
-    .when(selected, |e| e.fill(raised()))
-    .when(!selected && active, |e| e.fill(lift(2)))
-    .when(!selected && !active && hovered, |e| e.fill(lift(1)))
-    .focusable()
-    .cursor(Cursor::Pointer)
-    .a11y(a11y_button(label))
-    .id(id.clone());
-    let face = focus_ring(face, ui.focus_visible(id.as_str()));
-    Response { changed, el: face }
+    });
+    Response {
+        changed,
+        el: control_chrome(
+            ui,
+            id.into(),
+            face,
+            control_emph(selected),
+            a11y_button(label_text),
+        ),
+    }
 }
 
-/// Indented hierarchy row (`Part -> Group -> Zone`) with optional mute/solo
-/// latches.
+/// Indented hierarchy row (`Part -> Group -> Zone`) with optional mute/solo latches.
 #[allow(clippy::too_many_arguments)]
 pub fn tree_row(
     ui: &mut Ui,
@@ -147,26 +110,17 @@ pub fn tree_row(
     let clicked = activated(ui, id);
     let mut mute_out = None;
     let mut solo_out = None;
-
     let indent = INSET * (depth as f32);
-    let pip = block(MARK, TEXT).fill(row_accent).shrink(0);
-    let label = body(title_text.to_owned())
-        .text_size(SMALL)
-        .fill(ink())
-        .lines(1)
-        .min_w(0)
-        .grow(1.0)
-        .tip(title_text.to_owned());
-
-    let mut items = vec![pip, label];
+    let mut items = vec![
+        color_box(MARK, TEXT, row_accent).shrink(0),
+        ink_cap(title_text.to_owned())
+            .lines(1)
+            .min_w(0)
+            .grow(1.0)
+            .tip(title_text.to_owned()),
+    ];
     if !badge_text.is_empty() {
-        items.push(
-            caption(badge_text.to_owned())
-                .text_size(SMALL)
-                .fill(secondary())
-                .lines(1)
-                .shrink(0),
-        );
+        items.push(dim(badge_text.to_owned()).lines(1).shrink(0));
     }
     if let Some(m) = muted {
         let r = latch(ui, format!("{id}-m"), "M", "Mute group", m);
@@ -182,33 +136,34 @@ pub fn tree_row(
         }
         items.push(r.el);
     }
-
-    let bg = if selected { raised() } else { surface() };
-    let el = row(items)
-        .gap(TIGHT)
-        .align(Align::Center)
+    let row_el = htight(items)
         .pad(edges(TIGHT, SPACE, TIGHT, SPACE + indent))
         .radius(NOTCH)
-        .fill(bg)
         .align_self(Align::Stretch)
-        .min_h(CONTROL)
-        .focusable()
-        .cursor(Cursor::Pointer)
-        .a11y(a11y_button(title_text))
-        .id(id);
-    let el = focus_ring(el, ui.focus_visible(id));
-    (el, clicked, mute_out, solo_out)
+        .min_h(CONTROL);
+    let surface = if selected {
+        on_raised(row_el)
+    } else {
+        on_plane(Role::Group, row_el)
+    };
+    (
+        control_chrome(
+            ui,
+            id.into(),
+            surface,
+            control_emph(selected),
+            a11y_button(title_text),
+        ),
+        clicked,
+        mute_out,
+        solo_out,
+    )
 }
 
-/// Manages single-open popup menu state, automatically dismissing on outside
-/// click or Escape via MORF 2's `Ui::dismissed`.
+/// Manages single-open popup menu state, dismissing on outside click or Escape.
 pub fn toggle_menu(ui: &Ui, open: &mut Option<String>, id: &str, hit: bool) -> bool {
     if hit {
-        if open.as_deref() == Some(id) {
-            *open = None;
-        } else {
-            *open = Some(id.to_owned());
-        }
+        *open = (open.as_deref() != Some(id)).then(|| id.to_owned());
     } else if open.as_deref() == Some(id) {
         let popup_id = format!("{id}-popup");
         let list_id = format!("{id}/list");
@@ -220,8 +175,6 @@ pub fn toggle_menu(ui: &Ui, open: &mut Option<String>, id: &str, hit: bool) -> b
     open.as_deref() == Some(id)
 }
 
-/// Anchors `content` as an overlay popover below `anchor` using MORF 2's
-/// native `Pin`, giving the popover container `popup_id`.
 #[must_use]
 fn popup_with_id(_ui: &Ui, anchor: &str, popup_id: String, content: El) -> El {
     container::popover(&kit(), [content])
@@ -230,25 +183,13 @@ fn popup_with_id(_ui: &Ui, anchor: &str, popup_id: String, content: El) -> El {
         .id(popup_id)
 }
 
-/// Anchors `content` as an overlay popover below `anchor` using MORF 2's
-/// native `Pin`.
+/// Anchors `content` as an overlay popover below `anchor` using MORF 2's `Pin`.
 #[must_use]
 pub fn popup(ui: &Ui, anchor: &str, content: El) -> El {
     popup_with_id(ui, anchor, format!("{anchor}-popup"), content)
 }
 
-/// Anchors `content` right-aligned below `anchor` (for right-edge controls
-/// inside sheets such as colour swatches).
-#[must_use]
-pub fn popup_end(_ui: &Ui, anchor: &str, content: El) -> El {
-    container::popover(&kit(), [content])
-        .pad(TIGHT)
-        .pin(Pin::to(anchor).below().align_end())
-        .id(format!("{anchor}-popup"))
-}
-
 /// Flat popup menu anchored to `anchor`. Returns the chosen item index.
-/// Item IDs are `{anchor}-popup/{idx}` and scroll container is `{anchor}-popup/rows`.
 pub fn menu(
     ui: &mut Ui,
     anchor: &str,
@@ -276,20 +217,23 @@ fn menu_with_prefix(
 ) -> Response<Option<usize>> {
     let mut picked = None;
     let centered = cols > 1;
-    let mut rows = Vec::with_capacity(items.len());
-    for (idx, &label) in items.iter().enumerate() {
-        let r = menu_item(
-            ui,
-            format!("{prefix}/{idx}"),
-            label,
-            selected == Some(idx),
-            centered,
-        );
-        if r.changed {
-            picked = Some(idx);
-        }
-        rows.push(r.el);
-    }
+    let rows: Vec<El> = items
+        .iter()
+        .enumerate()
+        .map(|(idx, &lbl)| {
+            let r = menu_item(
+                ui,
+                format!("{prefix}/{idx}"),
+                lbl,
+                selected == Some(idx),
+                centered,
+            );
+            if r.changed {
+                picked = Some(idx);
+            }
+            r.el
+        })
+        .collect();
     let longest = items.iter().map(|i| i.chars().count()).max().unwrap_or(0) as f32;
     let wide = if cols <= 1 {
         (longest * TEXT * 0.6 + SPACE * 2.0).clamp(TEXT * 16.0, TEXT * 32.0)
@@ -297,7 +241,7 @@ fn menu_with_prefix(
         (longest * TEXT * 0.75 + SPACE * 3.0).max(TEXT * 3.0) * (cols as f32)
     };
     let content = if cols > 1 {
-        grid(cols, rows).gap(HAIR)
+        grid(cols, rows)
     } else {
         col(rows).align(Align::Stretch)
     };
@@ -312,8 +256,7 @@ fn menu_with_prefix(
     }
 }
 
-/// Trigger button + anchored popup menu (borderless at rest; 4-column grid when many short items).
-/// Item IDs are `{id}/list/{idx}`.
+/// Trigger button + anchored popup menu. Item IDs are `{id}/list/{idx}`.
 pub fn dropdown(
     ui: &mut Ui,
     open: &mut Option<String>,
@@ -324,14 +267,13 @@ pub fn dropdown(
 ) -> Response<Option<usize>> {
     let (trigger, pop, changed) = trigger_menu_parts(ui, open, id, face, (items, selected), false);
     let el = match pop {
-        Some(m) => stack([trigger, m]).shrink(0),
+        Some(m) => stack![trigger, m].shrink(0),
         None => trigger,
     };
     Response { changed, el }
 }
 
-/// Like [`dropdown`], returning the trigger and any open popup separately so a
-/// modal sheet can hoist the popup above its clipped scroll viewport.
+/// Like [`dropdown`], returning trigger and open popup separately for modal hoisting.
 pub fn dropdown_floating(
     ui: &mut Ui,
     open: &mut Option<String>,
@@ -343,20 +285,25 @@ pub fn dropdown_floating(
     trigger_menu_parts(ui, open, id, face, (items, selected), false)
 }
 
-/// A [`dropdown`] that fills its cell: `label` ellipsizes when the cell is
-/// narrow and `tip` (the full text) shows on hover.
+/// A [`dropdown`] that fills its cell.
 pub fn select(
     ui: &mut Ui,
     open: &mut Option<String>,
     id: &str,
-    (label, tip): (&str, &str),
+    (label_text, tip): (&str, &str),
     items: &[&str],
     selected: Option<usize>,
 ) -> Response<Option<usize>> {
-    let (trigger, pop, changed) =
-        trigger_menu_parts(ui, open, id, (None, label, tip), (items, selected), true);
+    let (trigger, pop, changed) = trigger_menu_parts(
+        ui,
+        open,
+        id,
+        (None, label_text, tip),
+        (items, selected),
+        true,
+    );
     let el = match pop {
-        Some(m) => stack([trigger, m]).w(Len::Pct(100.0)).min_w(0),
+        Some(m) => stack![trigger, m].w(Len::Pct(100.0)).min_w(0),
         None => trigger,
     };
     Response { changed, el }
@@ -366,15 +313,13 @@ fn trigger_menu_parts(
     ui: &mut Ui,
     open: &mut Option<String>,
     id: &str,
-    (leading, label, tip): (Option<Icon>, &str, &str),
+    (leading, label_text, tip): (Option<Icon>, &str, &str),
     (items, selected): (&[&str], Option<usize>),
     fill: bool,
 ) -> (El, Option<El>, Option<usize>) {
     let hit = activated(ui, id);
-    let hovered = ui.hovered(id);
-    let active = ui.active(id);
     let is_open = toggle_menu(ui, open, id, hit);
-    let tint = if is_open || hovered {
+    let tint = if is_open || ui.hovered(id) {
         ink()
     } else {
         secondary()
@@ -384,16 +329,9 @@ fn trigger_menu_parts(
     if let Some(ic) = leading {
         cells.push(glyph(ic, TEXT, tint.clone()));
     }
-    if !label.is_empty() {
-        let mut lbl = caption(label.to_owned())
-            .text_size(SMALL)
-            .fill(ink())
-            .lines(1)
-            .min_w(0);
-        if fill {
-            lbl = lbl.grow(1.0);
-        }
-        cells.push(lbl);
+    if !label_text.is_empty() {
+        let lbl = ink_cap(label_text.to_owned()).lines(1).min_w(0);
+        cells.push(if fill { lbl.grow(1.0) } else { lbl });
     }
     cells.push(glyph(
         if is_open { Icon::Up } else { Icon::Down },
@@ -401,32 +339,19 @@ fn trigger_menu_parts(
         tint,
     ));
 
-    let trigger = row(cells)
-        .gap(TIGHT)
-        .align(Align::Center)
+    let face = htight(cells)
         .when(!fill, |e| e.justify(Justify::Center))
         .pad((TIGHT * 1.5, 0.0))
         .h(CONTROL * 0.9)
-        .when(active, |e| e.fill(lift(2)))
-        .when(!active && (is_open || hovered), |e| e.fill(lift(1)))
-        .focusable()
-        .cursor(Cursor::Pointer)
-        .a11y(a11y_button(tip))
         .when(!is_open, |e| e.tip(tip.to_owned()));
-    let trigger = if fill {
-        trigger.w(Len::Pct(100.0)).min_w(0)
-    } else {
-        trigger.shrink(0)
-    }
-    .id(id);
-    let trigger = focus_ring(trigger, ui.focus_visible(id));
+    let trigger = control_chrome(ui, id.into(), face, control_emph(is_open), a11y_button(tip))
+        .when(fill, |e| e.w(Len::Pct(100.0)).min_w(0));
 
     let cols = if items.len() > 8 && items.iter().all(|i| i.chars().count() <= 4) {
         4
     } else {
         1
     };
-
     let mut changed = None;
     let pop = if is_open {
         let m = menu_with_prefix(ui, id, &format!("{id}/list"), items, cols, selected);
@@ -442,7 +367,6 @@ fn trigger_menu_parts(
 }
 
 /// Trigger icon button + sectioned popup menu with headings and active indicator.
-/// Stays open across picks so the user can adjust both sort and filter in one visit.
 pub fn sectioned_menu(
     ui: &mut Ui,
     open: &mut Option<String>,
@@ -452,47 +376,36 @@ pub fn sectioned_menu(
     active: bool,
 ) -> Response<Option<(usize, usize)>> {
     let hit = activated(ui, id);
-    let hovered = ui.hovered(id);
-    let pressed = ui.active(id);
     let is_open = toggle_menu(ui, open, id, hit);
-    let fg = if active || is_open || hovered {
-        ink()
-    } else {
-        secondary()
-    };
-    let trigger = stack([glyph(ic, TEXT + TIGHT, fg).centered()])
-        .size(CONTROL, CONTROL)
-        .when(active || is_open, |e| e.fill(raised()))
-        .when(!(active || is_open) && pressed, |e| e.fill(lift(2)))
-        .when(!(active || is_open) && !pressed && hovered, |e| {
-            e.fill(lift(1))
-        })
-        .focusable()
-        .cursor(Cursor::Pointer)
-        .a11y(a11y_button(tip))
-        .when(!is_open, |e| e.tip(tip.to_owned()))
-        .shrink(0)
-        .id(id);
-    let trigger = focus_ring(trigger, ui.focus_visible(id));
+    let trigger = icon_button(
+        ui,
+        id,
+        ic,
+        if is_open { "" } else { tip },
+        active || is_open,
+    )
+    .el;
 
     let mut picked = None;
     let el = if is_open {
+        let t = kit();
         let mut rows = Vec::new();
         for (s_idx, &(heading, items, selected)) in sections.iter().enumerate() {
             if !heading.is_empty() {
                 rows.push(
-                    caption(heading.to_owned())
-                        .text_size(SMALL)
-                        .axes(&[("wght", WEIGHT_SEMIBOLD)])
-                        .fill(secondary())
+                    label(&t, heading)
+                        .ty(Type::Caption)
+                        .tone(Tone::Dim)
+                        .weight(WEIGHT_SEMIBOLD)
+                        .el()
                         .pad((SPACE, TIGHT)),
                 );
             }
-            for (i_idx, &label) in items.iter().enumerate() {
+            for (i_idx, &lbl) in items.iter().enumerate() {
                 let r = menu_item(
                     ui,
                     format!("{id}/{s_idx}/{i_idx}"),
-                    label,
+                    lbl,
                     selected == i_idx,
                     false,
                 );
@@ -515,7 +428,7 @@ pub fn sectioned_menu(
             .max_h(TEXT * 24.0)
             .scroll()
             .id(format!("{id}-smenu-scroll"));
-        stack([trigger, popup_with_id(ui, id, format!("{id}-menu"), body)]).shrink(0)
+        stack![trigger, popup_with_id(ui, id, format!("{id}-menu"), body)].shrink(0)
     } else {
         trigger
     };

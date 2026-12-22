@@ -3,17 +3,19 @@
 
 use std::hash::{Hash, Hasher};
 
+use kontra_design::{a11y_button, activated};
 use kontra_ui_model::{Kind, PageRef};
 use morf::prelude::*;
 
 use super::{Action, FACE_SCALES, Part, PartTab, View};
 use crate::keyboard::note_name;
-use crate::kit::{self, Icon, glyph, icon_button, latch, section};
-use crate::theme::{CONTROL, MARK, SMALL, SPACE, TEXT, TIGHT, ink, part_color, raised, secondary};
+use crate::kit::{
+    self, Icon, color_box, dim, dim_body, glyph, hstrip, htight, icon_button, ink_cap, latch,
+    on_raised, section, txt, vgroup, vtight,
+};
+use crate::theme::{CONTROL, MARK, SMALL, SPACE, TEXT, TIGHT, part_color, secondary};
 use crate::{input, view};
-use kontra_design::{a11y_button, activated};
 
-/// Builds the right-click MIDI CC Learn / Unlearn popover menu on an automatable face control.
 fn build_cc_learn_menu(
     ui: &mut Ui,
     part: usize,
@@ -32,63 +34,45 @@ fn build_cc_learn_menu(
         gesture.close_learn_menu();
         return None;
     };
-    let mut labels: Vec<String> = Vec::new();
-    let mut actions: Vec<Action> = Vec::new();
-    let is_xy = matches!(w.kind, Kind::Xy { .. });
-    if is_xy {
-        for (axis_idx, tag) in [(0usize, "X1"), (1usize, "Y1")] {
-            let is_armed = armed
-                .as_ref()
-                .is_some_and(|(name, c)| name == &w.name && *c == Some(axis_idx));
-            if is_armed {
-                labels.push(format!("Cancel MIDI Learn ({tag})"));
-                actions.push(Action::CcLearnCancel);
-            } else {
-                labels.push(format!("Learn MIDI CC ({tag})"));
-                actions.push(Action::CcLearnArm {
-                    part,
-                    widget: widget_idx,
-                    cell: Some(axis_idx),
-                });
-            }
-            if let Some(&(_, _, cc)) = bindings
-                .iter()
-                .find(|(name, c, _)| name == &w.name && *c == Some(axis_idx))
-            {
-                labels.push(format!("Unlearn {tag} (CC #{cc})"));
-                actions.push(Action::CcUnlearn {
-                    part,
-                    widget: widget_idx,
-                    cell: Some(axis_idx),
-                });
-            }
-        }
-    } else {
+    let mut labels = Vec::new();
+    let mut actions = Vec::new();
+    let mut add_slot = |cell: Option<usize>, suffix: &str| {
         let is_armed = armed
             .as_ref()
-            .is_some_and(|(name, c)| name == &w.name && c.is_none());
+            .is_some_and(|(name, c)| name == &w.name && *c == cell);
         if is_armed {
-            labels.push("Cancel MIDI Learn".into());
+            labels.push(format!("Cancel MIDI Learn{suffix}"));
             actions.push(Action::CcLearnCancel);
         } else {
-            labels.push("Learn MIDI CC".into());
+            labels.push(format!("Learn MIDI CC{suffix}"));
             actions.push(Action::CcLearnArm {
                 part,
                 widget: widget_idx,
-                cell: None,
+                cell,
             });
         }
         if let Some(&(_, _, cc)) = bindings
             .iter()
-            .find(|(name, c, _)| name == &w.name && c.is_none())
+            .find(|(name, c, _)| name == &w.name && *c == cell)
         {
-            labels.push(format!("Unlearn MIDI CC #{cc}"));
+            let lbl = if suffix.is_empty() {
+                format!("Unlearn MIDI CC #{cc}")
+            } else {
+                format!("Unlearn{} (CC #{cc})", suffix.trim_matches([' ', '(', ')']))
+            };
+            labels.push(lbl);
             actions.push(Action::CcUnlearn {
                 part,
                 widget: widget_idx,
-                cell: None,
+                cell,
             });
         }
+    };
+    if matches!(w.kind, Kind::Xy { .. }) {
+        add_slot(Some(0), " (X1)");
+        add_slot(Some(1), " (Y1)");
+    } else {
+        add_slot(None, "");
     }
     let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     let menu_id = format!("kontra-cc-learn-{part}-{widget_idx}");
@@ -134,8 +118,6 @@ pub(super) fn view(
                 .pages
                 .first()
                 .map_or((0., 0.), |p| (p.size.width, p.shown_height()));
-            // Menus the face keeps off its picture (drum swaps) sit in a tray
-            // under it, at the interface scale: the page fits the room left.
             let swaps = tray_menus(&face.tree);
             let has_indicators = tray_has_indicators(&face.tree, &swaps);
             let tray_h = tray_height(swaps.len(), room.0, has_indicators);
@@ -164,10 +146,6 @@ pub(super) fn view(
                     kontra_ui_view::GeometryMode::Snapped
                 },
             );
-            // A drum's right-click opens the menu the tray shows, as the
-            // tray's dropdown: its face menu is hidden, so it has no anchor of
-            // its own. It opens after the tray is built, since the right-click
-            // that asked for it would dismiss it in this frame.
             let mut opened = None;
             if let Some(m) = face.gesture.menu.filter(|m| swaps.contains(m)) {
                 opened = Some(crate::view::surface(n, m));
@@ -203,11 +181,6 @@ pub(super) fn view(
                 &[]
             };
             let flashed = face.gesture.active_flash(now_s);
-            // Keep one affine source-to-view mapping for every script picture:
-            // snapping each widget independently shifts opaque overlay patches
-            // (One Kit Wonder's kick pedal, reflections and shadows) away from
-            // the kit background they update. This matters in the full rack too,
-            // where faces scale at fractional factors.
             let (page, _) = view::page_as_flashed_exact(
                 ui,
                 n,
@@ -248,7 +221,7 @@ pub(super) fn view(
                 v.menu = Some(id);
                 ui.request_frame();
             }
-            out.extend(edits.into_iter().filter_map(|e| {
+            let edit_to_action = |e: input::Edit| {
                 let (widget, keys) = (e.widget.0, e.keys);
                 Some(match e.to {
                     input::Set::Value(value) => Action::Control {
@@ -323,7 +296,12 @@ pub(super) fn view(
                     },
                     input::Set::Browse(..) => return None,
                 })
-            }));
+            };
+            out.extend(edits.into_iter().filter_map(edit_to_action));
+            let with_tray = |base: El, tray: Option<El>| match tray {
+                Some(t) => vgroup([base, t]).w(Len::Pct(100.)),
+                None => base,
+            };
             match (overflow_x, overflow_y) {
                 (true, true) => {
                     let face_h = if tray.is_some() {
@@ -331,63 +309,51 @@ pub(super) fn view(
                     } else {
                         room.1
                     };
-                    let face_scroll = col![page.shrink(0)]
+                    let s = col![page.shrink(0)]
                         .w(Len::Pct(100.))
                         .h(face_h)
                         .scroll_both()
                         .id(format!("part-{n}-face-y"));
                     match tray {
-                        Some(tray) => col![face_scroll, tray].w(Len::Pct(100.)),
-                        None => face_scroll,
+                        Some(t) => col![s, t].w(Len::Pct(100.)),
+                        None => s,
                     }
                 }
-                (true, false) => {
-                    let face_scroll = row![page.shrink(0)]
+                (true, false) => with_tray(
+                    row![page.shrink(0)]
                         .w(Len::Pct(100.))
                         .scroll_x()
-                        .id(format!("part-{n}-face-x"));
-                    match tray {
-                        Some(tray) => col![face_scroll, tray].gap(SPACE).w(Len::Pct(100.)),
-                        None => face_scroll,
-                    }
-                }
+                        .id(format!("part-{n}-face-x")),
+                    tray,
+                ),
                 (false, true) => {
-                    let face_row = row![spacer(), page.shrink(0), spacer()]
+                    let r = row![spacer(), page.shrink(0), spacer()]
                         .w(Len::Pct(100.))
                         .id(format!("part-{n}-face-x"));
-                    let content = match tray {
-                        Some(tray) => col![face_row, tray].gap(SPACE).w(Len::Pct(100.)),
-                        None => face_row,
-                    };
-                    col![content]
+                    col![with_tray(r, tray)]
                         .w(Len::Pct(100.))
                         .h(room.1)
                         .scroll_y()
                         .id(format!("part-{n}-face-y"))
                 }
-                (false, false) => {
-                    let face_row = row![spacer(), page.shrink(0), spacer()]
+                (false, false) => with_tray(
+                    row![spacer(), page.shrink(0), spacer()]
                         .w(Len::Pct(100.))
-                        .id(format!("part-{n}-face-x"));
-                    match tray {
-                        Some(tray) => col![face_row, tray].gap(SPACE).w(Len::Pct(100.)),
-                        None => face_row,
-                    }
-                }
+                        .id(format!("part-{n}-face-x")),
+                    tray,
+                ),
             }
         }
         (PartTab::Articulations, _) => articulations(ui, p, n, v, out),
         (PartTab::Info | PartTab::Interface, _) => {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (&p.info, &p.groups, p.zones.len()).hash(&mut h);
-            let slot = hash_memo_id("part-info", n);
-            ui.memo(slot, h.finish(), |_| info(p))
+            ui.memo(hash_memo_id("part-info", n), h.finish(), |_| info(p))
         }
         (PartTab::Scripts, _) => {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             p.scripts.hash(&mut h);
-            let slot = hash_memo_id("part-scripts", n);
-            ui.memo(slot, h.finish(), |_| {
+            ui.memo(hash_memo_id("part-scripts", n), h.finish(), |_| {
                 listing("Scripts", &p.scripts, "This instrument runs no scripts.")
             })
         }
@@ -399,18 +365,14 @@ pub(super) fn view(
         .pad(kit::edges(TIGHT, SPACE, SPACE, SPACE))
 }
 
-/// Stable `u64` MORF 2 memo slot id for a part panel.
 fn hash_memo_id(tag: &str, part: usize) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (tag, part).hash(&mut h);
     h.finish()
 }
 
-/// A swap cell's narrowest width: a position's name and about a dozen
-/// characters of its drum's.
 const TRAY_CELL: f64 = TEXT as f64 * 15.;
 
-/// The face's hidden rebuild menus (a kit's drum swaps), in widget order.
 fn tray_menus(tree: &kontra_ui_model::Interface) -> Vec<usize> {
     tree.widgets
         .iter()
@@ -424,7 +386,6 @@ fn tray_menus(tree: &kontra_ui_model::Interface) -> Vec<usize> {
         .collect()
 }
 
-/// Cells per tray row for `count` swaps in `width` (0: unknown, one row).
 fn tray_columns(count: usize, width: f64) -> usize {
     if width <= 0. {
         return count.max(1);
@@ -443,17 +404,17 @@ fn tray_has_indicators(tree: &kontra_ui_model::Interface, swaps: &[usize]) -> bo
         else {
             return false;
         };
-        let mic_name = format!("mic_ind_{suffix}");
-        let bleed_name = format!("bleed_ind_{suffix}");
-        let prev_prefix = format!("preview_{suffix}_");
+        let (mic, bleed, prev) = (
+            format!("mic_ind_{suffix}"),
+            format!("bleed_ind_{suffix}"),
+            format!("preview_{suffix}_"),
+        );
         tree.widgets
             .iter()
-            .any(|w| w.name == mic_name || w.name == bleed_name || w.name.starts_with(&prev_prefix))
+            .any(|w| w.name == mic || w.name == bleed || w.name.starts_with(&prev))
     })
 }
 
-/// The tray's height: each row one control high (plus indicator strip when
-/// SD3 mic/bleed/preview widgets exist), rows `SPACE` apart.
 fn tray_height(count: usize, width: f64, has_indicators: bool) -> f64 {
     if count == 0 {
         return 0.;
@@ -468,11 +429,21 @@ fn tray_height(count: usize, width: f64, has_indicators: bool) -> f64 {
     space + rows * row_h + (rows - 1.) * space
 }
 
-/// The drum swap tray: one labelled dropdown per hidden rebuild menu, in a
-/// grid that reflows with the width. Each dropdown carries its menu's
-/// surface id, so a drum's right-click swap menu opens at its cell.
-/// When SD3 `mic_ind_*`, `bleed_ind_*`, `preview_*`, or preview thumbnails are
-/// present on the face tree, surfaces them compactly per kit-piece cell.
+fn swap_badge(text: String, lit: bool, tip: String, id: String) -> El {
+    let lbl = if lit { ink_cap(text) } else { dim(text) }
+        .text_size(SMALL * 0.85)
+        .lines(1);
+    on_raised(
+        row![lbl]
+            .align(Align::Center)
+            .pad((TIGHT * 0.35, TIGHT))
+            .radius(MARK),
+    )
+    .shrink(0)
+    .tip(tip)
+    .id(id)
+}
+
 fn swap_tray(
     ui: &mut Ui,
     tree: &kontra_ui_model::Interface,
@@ -518,21 +489,24 @@ fn swap_tray(
             });
         }
 
-        // Optional preview thumbnail attached to the hidden swap menu (`preview_asset`).
         let thumb = w.images.first().and_then(|img_use| {
             let asset = tree.assets.get(img_use.asset.0)?;
             let kontra_ui_model::AssetKind::Image(meta) = asset.kind else {
                 return None;
             };
-            let frame = img_use.frame.unwrap_or(0) as usize;
-            let img = pictures.frame(img_use.asset, &asset.path, meta, frame, 1.0)?;
+            let img = pictures.frame(
+                img_use.asset,
+                &asset.path,
+                meta,
+                img_use.frame.unwrap_or(0) as usize,
+                1.0,
+            )?;
             let sz = f64::from(CONTROL * 0.85);
             Some(
                 image(img.morf())
                     .fit(Fit::Contain)
                     .filter(ImageFilter::Linear)
-                    .w(sz)
-                    .h(sz)
+                    .size(sz, sz)
                     .shrink(0),
             )
         });
@@ -541,27 +515,17 @@ fn swap_tray(
         if let Some(thumb_el) = thumb {
             head_items.push(thumb_el);
         }
-        head_items.push(
-            caption(w.text.clone())
-                .text_size(SMALL)
-                .fill(secondary())
-                .lines(1)
-                .shrink(0)
-                .tip(w.text.clone()),
-        );
+        head_items.push(dim(w.text.clone()).lines(1).shrink(0).tip(w.text.clone()));
         head_items.push(pick.el.grow(1).min_w(0));
-        let head = row(head_items)
-            .gap(TIGHT)
-            .align(Align::Center)
-            .min_w(0)
-            .w(Len::Pct(100.));
+        let head = htight(head_items).min_w(0).w(Len::Pct(100.));
 
-        let mut badges: Vec<El> = Vec::new();
+        let mut badges = Vec::new();
         if let Some(suffix) = w.name.strip_prefix("swap_") {
-            let mic_name = format!("mic_ind_{suffix}");
-            let bleed_name = format!("bleed_ind_{suffix}");
-            let prev_prefix = format!("preview_{suffix}_");
-
+            let (mic_name, bleed_name, prev_prefix) = (
+                format!("mic_ind_{suffix}"),
+                format!("bleed_ind_{suffix}"),
+                format!("preview_{suffix}_"),
+            );
             if let Some(mic) = tree.widgets.iter().find(|x| x.name == mic_name) {
                 let text = mic
                     .value_text
@@ -573,23 +537,13 @@ fn swap_tray(
                 } else {
                     mic.tooltip.clone()
                 };
-                badges.push(
-                    row![
-                        caption(text.to_owned())
-                            .text_size(SMALL * 0.85)
-                            .fill(secondary())
-                            .lines(1)
-                    ]
-                    .align(Align::Center)
-                    .pad((TIGHT * 0.35, TIGHT))
-                    .radius(MARK)
-                    .fill(raised())
-                    .shrink(0)
-                    .tip(tip)
-                    .id(format!("part-{n}-swap-mic-{suffix}")),
-                );
+                badges.push(swap_badge(
+                    text.to_owned(),
+                    false,
+                    tip,
+                    format!("part-{n}-swap-mic-{suffix}"),
+                ));
             }
-
             if let Some(bleed) = tree.widgets.iter().find(|x| x.name == bleed_name) {
                 let active =
                     matches!(bleed.value, Some(kontra_ui_model::Value::Integer(v)) if v != 0);
@@ -599,23 +553,13 @@ fn swap_tray(
                 } else {
                     bleed.tooltip.clone()
                 };
-                badges.push(
-                    row![
-                        caption(label.to_owned())
-                            .text_size(SMALL * 0.85)
-                            .fill(if active { ink() } else { secondary() })
-                            .lines(1)
-                    ]
-                    .align(Align::Center)
-                    .pad((TIGHT * 0.35, TIGHT))
-                    .radius(MARK)
-                    .fill(raised())
-                    .shrink(0)
-                    .tip(tip)
-                    .id(format!("part-{n}-swap-bleed-{suffix}")),
-                );
+                badges.push(swap_badge(
+                    label.to_owned(),
+                    active,
+                    tip,
+                    format!("part-{n}-swap-bleed-{suffix}"),
+                ));
             }
-
             for (p_idx, prev) in tree
                 .widgets
                 .iter()
@@ -655,22 +599,10 @@ fn swap_tray(
                     prev.tooltip.clone()
                 };
                 badges.push(
-                    row![
-                        caption(label.clone())
-                            .text_size(SMALL * 0.85)
-                            .fill(ink())
-                            .lines(1)
-                    ]
-                    .align(Align::Center)
-                    .pad((TIGHT * 0.35, TIGHT))
-                    .radius(MARK)
-                    .fill(raised())
-                    .shrink(0)
-                    .focusable()
-                    .cursor(Cursor::Pointer)
-                    .a11y(a11y_button(format!("Audition {label}")))
-                    .tip(tip)
-                    .id(btn_id),
+                    swap_badge(label.clone(), true, tip, btn_id)
+                        .focusable()
+                        .cursor(Cursor::Pointer)
+                        .a11y(a11y_button(format!("Audition {label}"))),
                 );
             }
         }
@@ -678,17 +610,11 @@ fn swap_tray(
         let cell = if badges.is_empty() {
             head.grow(1).basis(0.)
         } else {
-            let strip = row(badges)
-                .gap(TIGHT * 0.5)
-                .align(Align::Center)
+            let strip = htight(badges)
                 .w(Len::Pct(100.))
                 .scroll_x()
                 .id(format!("part-{n}-swap-strip-{m}"));
-            col![head, strip]
-                .gap(TIGHT * 0.5)
-                .min_w(0)
-                .grow(1)
-                .basis(0.)
+            vtight([head, strip]).min_w(0).grow(1).basis(0.)
         };
         cells.push(cell);
     }
@@ -696,21 +622,12 @@ fn swap_tray(
     let mut cells = cells.into_iter().peekable();
     while cells.peek().is_some() {
         let mut line: Vec<El> = cells.by_ref().take(cols).collect();
-        // Short last rows keep the grid's columns.
         line.extend((line.len()..cols).map(|_| spacer().grow(1).basis(0.)));
-        rows.push(row(line).gap(SPACE).w(Len::Pct(100.)));
+        rows.push(hstrip(line).w(Len::Pct(100.)));
     }
-    Some(
-        col(rows)
-            .gap(SPACE)
-            .w(Len::Pct(100.))
-            .id(format!("part-{n}-swaps")),
-    )
+    Some(vgroup(rows).w(Len::Pct(100.)).id(format!("part-{n}-swaps")))
 }
 
-/// Single-kit mode fills the window continuously at any size (so edge-drag
-/// and maximize scale the instrument smoothly), keeping exact 1:1 near the
-/// native window to avoid an unnecessary fractional upsample.
 fn fit_single(room: (f64, f64), size: (f64, f64)) -> f64 {
     if room.0 <= 0. || room.1 <= 0. || size.0 <= 0. || size.1 <= 0. {
         return 1.;
@@ -735,22 +652,23 @@ pub(crate) fn fit(chosen: f64, room: (f64, f64), size: (f64, f64)) -> f64 {
     };
     let raw = width.min(height);
     if !raw.is_finite() || raw <= 0. {
-        return 1.;
+        1.
+    } else {
+        raw.clamp(0.25, 3.)
     }
-    raw.clamp(0.25, 3.)
 }
 
 fn listing(title: &str, lines: &[String], empty: &str) -> El {
     let mut items = vec![section(title)];
     if lines.is_empty() {
-        items.push(body(empty.to_owned()).fill(secondary()));
+        items.push(dim_body(empty));
     }
     items.extend(
         lines
             .iter()
-            .map(|l| body(l.clone()).lines(1).min_w(0).tip(l.clone())),
+            .map(|l| txt(l.clone()).lines(1).min_w(0).tip(l.clone())),
     );
-    col(items).gap(SPACE).align(Align::Start).pad(SPACE)
+    vgroup(items).align(Align::Start).pad(SPACE)
 }
 
 fn info(p: &Part) -> El {
@@ -761,18 +679,13 @@ fn info(p: &Part) -> El {
         .info
         .iter()
         .map(|(label, value)| {
-            row![
-                caption(label.clone())
-                    .fill(secondary())
-                    .w(TEXT * 8.)
-                    .shrink(0),
-                body(value.clone()).lines(1).min_w(0).tip(value.clone()),
-            ]
-            .gap(SPACE)
-            .align(Align::Center)
+            hstrip([
+                dim(label.clone()).w(TEXT * 8.).shrink(0),
+                txt(value.clone()).lines(1).min_w(0).tip(value.clone()),
+            ])
         })
         .collect();
-    col(rows).gap(TIGHT).align(Align::Start).pad(SPACE)
+    vtight(rows).align(Align::Start).pad(SPACE)
 }
 
 fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Vec<Action>) -> El {
@@ -787,13 +700,9 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
         v.keys_hidden = !v.keys_hidden;
     }
     let mut rows = vec![
-        row![
-            caption(p.articulations.len().to_string()).fill(secondary()),
-            spacer(),
-            keys.el
-        ]
-        .align(Align::Center)
-        .pad((TIGHT, 0.0)),
+        row![dim(p.articulations.len().to_string()), spacer(), keys.el]
+            .align(Align::Center)
+            .pad((TIGHT, 0.0)),
     ];
     let (mut picked, mut moved) = (None, None);
     for a in 0..p.articulations.len() {
@@ -830,27 +739,28 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
             false,
         );
         let mut cells = vec![
-            (stack![glyph(Icon::Grip, TEXT, secondary()).centered()])
+            stack![glyph(Icon::Grip, TEXT, secondary()).centered()]
                 .size(CONTROL, CONTROL)
                 .cursor(Cursor::Grab)
                 .tip("Drag to reorder")
                 .id(grip),
-            block(MARK, TEXT).fill(Fill::from(part_color(a))).shrink(0),
-            body(name.clone())
-                .text_size(TEXT)
-                .fill(if selected { ink() } else { secondary() })
-                .lines(1)
-                .min_w(0)
-                .grow(1)
-                .tip(name.clone()),
+            color_box(MARK, TEXT, part_color(a)).shrink(0),
+            if selected {
+                txt(name.clone())
+            } else {
+                dim_body(name.clone())
+            }
+            .lines(1)
+            .min_w(0)
+            .grow(1)
+            .tip(name.clone()),
         ];
         if a == p.default_articulation {
-            cells.push(caption("default").fill(secondary()));
+            cells.push(dim("default"));
         }
         if !v.keys_hidden {
             cells.push(
-                caption(key.map(note_name).unwrap_or_default())
-                    .fill(ink())
+                ink_cap(key.map(note_name).unwrap_or_default())
                     .reserve("C#-2")
                     .shrink(0),
             );
@@ -865,17 +775,17 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
             }
             cells.push(m.el);
         }
+        let row_body = htight(cells).h(CONTROL).w(Len::Pct(100.));
         rows.push(
-            row(cells)
-                .gap(TIGHT)
-                .align(Align::Center)
-                .h(CONTROL)
-                .w(Len::Pct(100.))
-                .when(selected, |e| e.fill(raised()))
-                .focusable()
-                .a11y(a11y_button(name.clone()))
-                .cursor(Cursor::Pointer)
-                .id(id),
+            if selected {
+                on_raised(row_body)
+            } else {
+                row_body
+            }
+            .focusable()
+            .a11y(a11y_button(name.clone()))
+            .cursor(Cursor::Pointer)
+            .id(id),
         );
     }
     if let Some(a) = picked {
@@ -906,7 +816,6 @@ mod tests {
     #[test]
     fn a_library_view_fits_the_rack_or_keeps_its_chosen_scale() {
         assert!((fit(0., (900., 500.), (730., 700.)) - 500. / 700.).abs() < 1e-9);
-        // Above 1:1 Fit scales continuously up to 3x without 0.5x jumps (#1309).
         assert!((fit(0., (900., 1000.), (730., 700.)) - 900. / 730.).abs() < 1e-9);
         assert!((fit(0., (1500., 1500.), (730., 700.)) - 1500. / 730.).abs() < 1e-9);
         assert_eq!(fit(0., (5000., 5000.), (730., 700.)), 3.);
@@ -1015,7 +924,6 @@ mod tests {
 
     #[test]
     fn smooth_fit_scales_continuously_without_half_step_snapping_or_overflow() {
-        // 633x400 Kontakt face in a 900x580 rack room scales smoothly to 900/633 (~1.4218) instead of snapping to 1.0.
         let s_mid = super::fit(0., (900., 580.), (633., 400.));
         assert!(
             (s_mid - 900. / 633.).abs() < 1e-9,
@@ -1023,7 +931,6 @@ mod tests {
         );
         assert!(633. * s_mid <= 900. + 1e-9 && 400. * s_mid <= 580. + 1e-9);
 
-        // Tall 970x600 Conflux NUI face in a 900x450 laptop room scales down cleanly to 0.75.
         let s_conflux = super::fit(0., (900., 450.), (970., 600.));
         assert!(
             (s_conflux - 0.75).abs() < 1e-9,
@@ -1031,7 +938,6 @@ mod tests {
         );
         assert!(970. * s_conflux <= 900. && 600. * s_conflux <= 450.);
 
-        // Explicit chosen preset overrides Fit verbatim, and FACE_SCALES preserves legacy indices 0..=3.
         assert_eq!(super::fit(1.25, (900., 580.), (633., 400.)), 1.25);
         assert_eq!(
             [

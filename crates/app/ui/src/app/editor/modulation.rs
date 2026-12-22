@@ -1,18 +1,19 @@
-//! Amplifier AHDSR Envelope, LFO Bank, Live Modulation Matrix (interactive
-//! bipolar depth sliders, source/target add/remove, bypass), and MPE curve.
+//! Amplifier AHDSR Envelope, LFO Bank, Live Modulation Matrix, and MPE curve.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use kontra_design::envelope_curve;
-use kontra_protocol::edit::{EditOp, EditScope, EditorGroup, EditorSelection, EditorSnapshot};
+use kontra_design::{envelope_curve, kit};
+use kontra_protocol::edit::{EditOp, EditorGroup, EditorSelection, EditorSnapshot};
 use morf::prelude::*;
 
 use super::super::Action;
-use super::{drag_tx_id, studio_knob};
-use crate::kit::{button, container, edges, latch, section, select, slider, tab};
-use crate::theme::{CONTROL, NOTCH, SPACE, TIGHT, raised, secondary};
-use kontra_design::kit;
+use super::{drag_tx_id, emit_edit, selected_group, studio_knob, target_groups};
+use crate::kit::{
+    button, container, dim, edges, htight, htight_wrap, ink_cap, latch, on_raised, section, select,
+    slider, tab, vgroup, vtight,
+};
+use crate::theme::{CONTROL, NOTCH, SPACE, TIGHT};
 
 const MOD_SOURCES: [&str; 9] = [
     "Velocity",
@@ -25,7 +26,6 @@ const MOD_SOURCES: [&str; 9] = [
     "Pitch Bend",
     "Slide (CC74)",
 ];
-
 const MOD_TARGETS: [&str; 8] = [
     "Volume",
     "Pitch",
@@ -36,11 +36,9 @@ const MOD_TARGETS: [&str; 8] = [
     "Amp Decay",
     "Amp Release",
 ];
-
 const LFO_WAVES: [&str; 6] = ["Sine", "Triangle", "Saw", "Ramp", "Square", "Random"];
 
 thread_local! {
-    /// Per-part UI draft for `+ Add Route` dropdown selections `(source_idx, target_idx, active_lfo)`.
     static MOD_PICK: RefCell<HashMap<usize, (usize, usize, usize)>> = RefCell::new(HashMap::new());
 }
 
@@ -55,8 +53,7 @@ fn mod_pick_set(part: usize, v: (usize, usize, usize)) {
 }
 
 fn ms_to_norm(ms: f32, hi: f32) -> f64 {
-    let x = (ms.max(0.0) / hi).clamp(0.0, 1.0);
-    f64::from(x.sqrt())
+    f64::from((ms.max(0.0) / hi).clamp(0.0, 1.0).sqrt())
 }
 
 fn norm_to_ms(n: f64, hi: f32) -> f32 {
@@ -74,7 +71,6 @@ fn format_ms(ms: f32) -> String {
     }
 }
 
-/// Interactive AHDSR Amplitude Envelope card (curve + A/H/D/S/R rotary knobs).
 pub(super) fn amp_env_module(
     ui: &mut Ui,
     snap: &EditorSnapshot,
@@ -101,103 +97,78 @@ pub(super) fn amp_env_module(
     ];
     let graph = envelope_curve(ui, &format!("{id_prefix}-curve"), &points, CONTROL * 3.0);
 
-    let mut a_n = ms_to_norm(env.attack_ms, 5000.0);
-    let mut h_n = ms_to_norm(env.hold_ms, 2000.0);
-    let mut d_n = ms_to_norm(env.decay_ms, 10_000.0);
-    let mut s_n = f64::from(sus);
-    let mut r_n = ms_to_norm(env.release_ms, 10_000.0);
-
-    let a_txt = format_ms(env.attack_ms);
-    let h_txt = format_ms(env.hold_ms);
-    let d_txt = format_ms(env.decay_ms);
-    let s_txt = format!("{:.0}%", sus * 100.0);
-    let r_txt = format_ms(env.release_ms);
-
-    let ar = studio_knob(
-        ui,
-        format!("{id_prefix}-a"),
-        "Attack",
-        &a_txt,
-        &mut a_n,
-        0.0..=1.0,
+    let mut vals = [
+        ms_to_norm(env.attack_ms, 5000.0),
+        ms_to_norm(env.hold_ms, 2000.0),
+        ms_to_norm(env.decay_ms, 10_000.0),
+        f64::from(sus),
+        ms_to_norm(env.release_ms, 10_000.0),
+    ];
+    let defs = [
         0.0,
-    );
-    let hr = studio_knob(
-        ui,
-        format!("{id_prefix}-h"),
-        "Hold",
-        &h_txt,
-        &mut h_n,
-        0.0..=1.0,
         0.0,
-    );
-    let dr = studio_knob(
-        ui,
-        format!("{id_prefix}-d"),
-        "Decay",
-        &d_txt,
-        &mut d_n,
-        0.0..=1.0,
         ms_to_norm(250.0, 10_000.0),
-    );
-    let sr = studio_knob(
-        ui,
-        format!("{id_prefix}-s"),
-        "Sustain",
-        &s_txt,
-        &mut s_n,
-        0.0..=1.0,
         1.0,
-    );
-    let rr = studio_knob(
-        ui,
-        format!("{id_prefix}-r"),
-        "Release",
-        &r_txt,
-        &mut r_n,
-        0.0..=1.0,
         ms_to_norm(150.0, 10_000.0),
-    );
+    ];
+    let specs = [
+        ("a", "Attack", format_ms(env.attack_ms)),
+        ("h", "Hold", format_ms(env.hold_ms)),
+        ("d", "Decay", format_ms(env.decay_ms)),
+        ("s", "Sustain", format!("{:.0}%", sus * 100.0)),
+        ("r", "Release", format_ms(env.release_ms)),
+    ];
+    let mut changed = false;
+    let knobs: Vec<El> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, (slug, lbl, text))| {
+            let Some(slot) = vals.get_mut(i) else {
+                return spacer();
+            };
+            let def = defs.get(i).copied().unwrap_or(0.0);
+            let r = studio_knob(
+                ui,
+                format!("{id_prefix}-{slug}"),
+                lbl,
+                text,
+                slot,
+                0.0..=1.0,
+                def,
+            );
+            changed |= r.changed;
+            r.el
+        })
+        .collect();
 
-    if ar.changed || hr.changed || dr.changed || sr.changed || rr.changed {
-        let attack_ms = norm_to_ms(a_n, 5000.0);
-        let hold_ms = norm_to_ms(h_n, 2000.0);
-        let decay_ms = norm_to_ms(d_n, 10_000.0);
-        let sustain = s_n.clamp(0.0, 1.0) as f32;
-        let release_ms = norm_to_ms(r_n, 10_000.0);
-        let targets: Vec<usize> = if edit_all_groups {
-            snap.groups.iter().map(|g| g.index).collect()
-        } else {
-            vec![group.index]
-        };
-        for g_idx in targets {
-            out.push(Action::Edit {
+    if changed {
+        for g_idx in target_groups(snap, edit_all_groups, group.index) {
+            emit_edit(
+                out,
                 part,
-                tx_id: drag_tx_id(part, 20, g_idx, 0),
-                op: EditOp::SetGroupEnvelope {
+                drag_tx_id(part, 20, g_idx, 0),
+                EditOp::SetGroupEnvelope {
                     group: g_idx,
-                    attack_ms,
-                    hold_ms,
-                    decay_ms,
-                    sustain,
-                    release_ms,
+                    attack_ms: norm_to_ms(vals[0], 5000.0),
+                    hold_ms: norm_to_ms(vals[1], 2000.0),
+                    decay_ms: norm_to_ms(vals[2], 10_000.0),
+                    sustain: vals[3].clamp(0.0, 1.0) as f32,
+                    release_ms: norm_to_ms(vals[4], 10_000.0),
                 },
-            });
+            );
         }
     }
-
     let t = kit();
     container::card(
         &t,
         [
             section("Amplifier AHDSR"),
             graph,
-            container::strip(&t, [ar.el, hr.el, dr.el, sr.el, rr.el]),
+            container::strip(&t, knobs),
         ],
     )
 }
 
-/// Interactive LFO bank editor for the selected group.
 pub(super) fn lfo_module(
     ui: &mut Ui,
     menu: &mut Option<String>,
@@ -212,55 +183,59 @@ pub(super) fn lfo_module(
             &kit(),
             [
                 section("LFO Modulators"),
-                caption("This group has no LFOs configured.").fill(secondary()),
+                dim("This group has no LFOs configured."),
             ],
         );
     }
     lfo_i = lfo_i.min(group.lfos.len().saturating_sub(1));
-
-    let mut lfo_tabs = Vec::new();
-    for l in &group.lfos {
-        let r = tab(
-            ui,
-            format!("{id_prefix}-tab-{}", l.index),
-            &format!("LFO {}", l.index + 1),
-            l.index == lfo_i,
-        );
-        if r.changed {
-            lfo_i = l.index;
-            mod_pick_set(part, (src_i, tgt_i, lfo_i));
-        }
-        lfo_tabs.push(r.el);
-    }
+    let lfo_tabs: Vec<El> = group
+        .lfos
+        .iter()
+        .map(|l| {
+            let r = tab(
+                ui,
+                format!("{id_prefix}-tab-{}", l.index),
+                &format!("LFO {}", l.index + 1),
+                l.index == lfo_i,
+            );
+            if r.changed {
+                lfo_i = l.index;
+                mod_pick_set(part, (src_i, tgt_i, lfo_i));
+            }
+            r.el
+        })
+        .collect();
 
     let Some(lfo) = group.lfos.get(lfo_i) else {
         return col![].w(Len::Pct(100.));
     };
     let wave_sel = usize::from(lfo.wave).min(LFO_WAVES.len() - 1);
-    let wave_label = LFO_WAVES.get(wave_sel).copied().unwrap_or("Sine");
     let wave_r = select(
         ui,
         menu,
         &format!("{id_prefix}-wave-{lfo_i}"),
-        (wave_label, "LFO waveform"),
+        (
+            LFO_WAVES.get(wave_sel).copied().unwrap_or("Sine"),
+            "LFO waveform",
+        ),
         &LFO_WAVES,
         Some(wave_sel),
     );
-    let new_wave = wave_r.changed.map_or(lfo.wave, |w| w as u8);
-
-    let mut rate_n = ((lfo.rate_hz.clamp(0.05, 25.0) / 0.05).ln() / (25.0_f32 / 0.05).ln()) as f64;
-    let mut fade_n = ms_to_norm(lfo.fade_ms, 5000.0);
-    let mut phase_n = f64::from(lfo.phase.clamp(0.0, 1.0));
-
-    let rate_txt = format!("{:.2} Hz", lfo.rate_hz);
-    let fade_txt = format_ms(lfo.fade_ms);
-    let phase_txt = format!("{:.0}°", lfo.phase * 360.0);
-
+    let (mut rate_n, mut fade_n, mut phase_n) = (
+        ((lfo.rate_hz.clamp(0.05, 25.0) / 0.05).ln() / (25.0_f32 / 0.05).ln()) as f64,
+        ms_to_norm(lfo.fade_ms, 5000.0),
+        f64::from(lfo.phase.clamp(0.0, 1.0)),
+    );
+    let (rt, ft, pt) = (
+        format!("{:.2} Hz", lfo.rate_hz),
+        format_ms(lfo.fade_ms),
+        format!("{:.0}°", lfo.phase * 360.0),
+    );
     let rate_r = studio_knob(
         ui,
         format!("{id_prefix}-rate-{lfo_i}"),
         "Rate",
-        &rate_txt,
+        &rt,
         &mut rate_n,
         0.0..=1.0,
         0.5,
@@ -269,7 +244,7 @@ pub(super) fn lfo_module(
         ui,
         format!("{id_prefix}-fade-{lfo_i}"),
         "Fade",
-        &fade_txt,
+        &ft,
         &mut fade_n,
         0.0..=1.0,
         0.0,
@@ -278,7 +253,7 @@ pub(super) fn lfo_module(
         ui,
         format!("{id_prefix}-phase-{lfo_i}"),
         "Phase",
-        &phase_txt,
+        &pt,
         &mut phase_n,
         0.0..=1.0,
         0.0,
@@ -297,49 +272,38 @@ pub(super) fn lfo_module(
         || phase_r.changed
         || clk_r.changed
     {
-        let rate_hz = 0.05 * (25.0_f32 / 0.05).powf(rate_n.clamp(0.0, 1.0) as f32);
-        let fade_ms = norm_to_ms(fade_n, 5000.0);
-        let phase = phase_n.clamp(0.0, 1.0) as f32;
-        let free_clock = if clk_r.changed {
-            !lfo.free_clock
-        } else {
-            lfo.free_clock
-        };
-        out.push(Action::Edit {
+        emit_edit(
+            out,
             part,
-            tx_id: drag_tx_id(part, 21, group.index, lfo.index),
-            op: EditOp::SetGroupLfo {
+            drag_tx_id(part, 21, group.index, lfo.index),
+            EditOp::SetGroupLfo {
                 group: group.index,
                 lfo: lfo.index,
-                wave: new_wave,
-                rate_hz,
-                fade_ms,
-                phase,
-                free_clock,
+                wave: wave_r.changed.map_or(lfo.wave, |w| w as u8),
+                rate_hz: 0.05 * (25.0_f32 / 0.05).powf(rate_n.clamp(0.0, 1.0) as f32),
+                fade_ms: norm_to_ms(fade_n, 5000.0),
+                phase: phase_n.clamp(0.0, 1.0) as f32,
+                free_clock: lfo.free_clock ^ clk_r.changed,
             },
-        });
+        );
     }
-
     let t = kit();
     container::card(
         &t,
         [
-            row![
+            htight([
                 section("LFO"),
-                row(lfo_tabs).gap(TIGHT),
+                htight(lfo_tabs),
                 spacer(),
                 wave_r.el.w(kontra_design::EDITOR_WAVE_PICKER_W).shrink(0),
                 clk_r.el,
-            ]
-            .gap(TIGHT)
-            .align(Align::Center)
+            ])
             .w(Len::Pct(100.)),
             container::strip(&t, [rate_r.el, fade_r.el, phase_r.el]),
         ],
     )
 }
 
-/// Interactive Modulation Matrix card with Add Route dropdowns and bipolar depth sliders.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn mod_matrix_module(
     ui: &mut Ui,
@@ -355,12 +319,14 @@ pub(super) fn mod_matrix_module(
     src_i = src_i.min(MOD_SOURCES.len() - 1);
     tgt_i = tgt_i.min(MOD_TARGETS.len() - 1);
 
-    let src_label = MOD_SOURCES.get(src_i).copied().unwrap_or("Velocity");
     let src_r = select(
         ui,
         menu,
         &format!("{id_prefix}-add-src"),
-        (src_label, "Modulation source"),
+        (
+            MOD_SOURCES.get(src_i).copied().unwrap_or("Velocity"),
+            "Modulation source",
+        ),
         &MOD_SOURCES,
         Some(src_i),
     );
@@ -368,12 +334,14 @@ pub(super) fn mod_matrix_module(
         src_i = i;
         mod_pick_set(part, (src_i, tgt_i, lfo_i));
     }
-    let tgt_label = MOD_TARGETS.get(tgt_i).copied().unwrap_or("Filter Cutoff");
     let tgt_r = select(
         ui,
         menu,
         &format!("{id_prefix}-add-tgt"),
-        (tgt_label, "Modulation destination"),
+        (
+            MOD_TARGETS.get(tgt_i).copied().unwrap_or("Filter Cutoff"),
+            "Modulation destination",
+        ),
         &MOD_TARGETS,
         Some(tgt_i),
     );
@@ -383,32 +351,36 @@ pub(super) fn mod_matrix_module(
     }
     let add_r = button(ui, format!("{id_prefix}-add-btn"), "+ Add", false);
     if add_r.changed {
-        let src_name = MOD_SOURCES.get(src_i).copied().unwrap_or("Velocity");
-        let tgt_name = MOD_TARGETS.get(tgt_i).copied().unwrap_or("Filter Cutoff");
-        out.push(Action::Edit {
+        emit_edit(
+            out,
             part,
-            tx_id: 0,
-            op: EditOp::AddModRoute {
+            0,
+            EditOp::AddModRoute {
                 group: selected_group,
-                source: src_name.to_owned(),
-                target: tgt_name.to_owned(),
+                source: MOD_SOURCES
+                    .get(src_i)
+                    .copied()
+                    .unwrap_or("Velocity")
+                    .to_owned(),
+                target: MOD_TARGETS
+                    .get(tgt_i)
+                    .copied()
+                    .unwrap_or("Filter Cutoff")
+                    .to_owned(),
                 depth: 0.5,
             },
-        });
+        );
     }
 
     let mut rows = vec![
-        row![
+        htight_wrap([
             section("Modulation Matrix"),
             spacer(),
             src_r.el.w(kontra_design::EDITOR_MOD_SOURCE_W).shrink(0),
-            caption("->").fill(secondary()).shrink(0),
+            dim("->").shrink(0),
             tgt_r.el.w(kontra_design::EDITOR_MOD_TARGET_W).shrink(0),
             add_r.el,
-        ]
-        .gap(TIGHT)
-        .align(Align::Center)
-        .wrap()
+        ])
         .w(Len::Pct(100.)),
     ];
 
@@ -417,117 +389,112 @@ pub(super) fn mod_matrix_module(
         .iter()
         .filter(|r| r.group == selected_group)
         .collect();
-
     if routes.is_empty() {
         rows.push(
-            caption("No modulation routes on this group — pick Source -> Target and click + Add.")
-                .fill(secondary())
+            dim("No modulation routes on this group — pick Source -> Target and click + Add.")
                 .pad(TIGHT),
         );
     } else {
-        let mut route_rows = Vec::with_capacity(routes.len());
-        for r in &routes {
-            let mut depth = f64::from(r.depth.clamp(-1.0, 1.0));
-            let sld = slider(
-                ui,
-                format!("{id_prefix}-r-{}-depth", r.index),
-                "Modulation depth",
-                &mut depth,
-                -1.0..=1.0,
-                0.0,
-                (110.0, CONTROL * 0.72),
-            );
-            if sld.changed {
-                out.push(Action::Edit {
-                    part,
-                    tx_id: drag_tx_id(part, 30, r.group, r.index),
-                    op: EditOp::SetModRouteDepth {
-                        group: r.group,
-                        route: r.index,
-                        depth: depth as f32,
-                    },
-                });
-            }
-            let inv_r = button(ui, format!("{id_prefix}-r-{}-inv", r.index), "±", false);
-            if inv_r.changed {
-                out.push(Action::Edit {
-                    part,
-                    tx_id: 0,
-                    op: EditOp::SetModRouteDepth {
-                        group: r.group,
-                        route: r.index,
-                        depth: -r.depth,
-                    },
-                });
-            }
-            let byp_r = latch(
-                ui,
-                format!("{id_prefix}-r-{}-byp", r.index),
-                if r.bypassed { "Off" } else { "On" },
-                "Bypass modulation route",
-                !r.bypassed,
-            );
-            if byp_r.changed {
-                out.push(Action::Edit {
-                    part,
-                    tx_id: 0,
-                    op: EditOp::SetModRouteBypass {
-                        group: r.group,
-                        route: r.index,
-                        bypassed: !r.bypassed,
-                    },
-                });
-            }
-            let rm_r = button(ui, format!("{id_prefix}-r-{}-rm", r.index), "×", false);
-            if rm_r.changed {
-                out.push(Action::Edit {
-                    part,
-                    tx_id: 0,
-                    op: EditOp::RemoveModRoute {
-                        group: r.group,
-                        route: r.index,
-                    },
-                });
-            }
-            let pct_txt = format!("{:+.0}%", r.depth * 100.0);
-            let origin = if r.script_driven { " · Script" } else { "" };
-            route_rows.push(
-                row![
-                    caption(format!("{} -> {}{origin}", r.source, r.target))
-                        .lines(1)
-                        .min_w(0)
-                        .grow(1.),
-                    sld.el,
-                    caption(pct_txt)
-                        .fill(secondary())
-                        .w(kontra_design::EDITOR_PCT_READOUT_W)
-                        .shrink(0),
-                    inv_r.el,
-                    byp_r.el,
-                    rm_r.el,
-                ]
-                .gap(TIGHT)
-                .align(Align::Center)
-                .pad(edges(NOTCH, SPACE, NOTCH, SPACE))
-                .fill(raised()),
-            );
-        }
-        let max_list_h = if max_rows <= 6 { 240.0 } else { 420.0 };
+        let route_rows: Vec<El> = routes
+            .iter()
+            .map(|r| {
+                let mut depth = f64::from(r.depth.clamp(-1.0, 1.0));
+                let sld = slider(
+                    ui,
+                    format!("{id_prefix}-r-{}-depth", r.index),
+                    "Modulation depth",
+                    &mut depth,
+                    -1.0..=1.0,
+                    0.0,
+                    (110.0, CONTROL * 0.72),
+                );
+                if sld.changed {
+                    emit_edit(
+                        out,
+                        part,
+                        drag_tx_id(part, 30, r.group, r.index),
+                        EditOp::SetModRouteDepth {
+                            group: r.group,
+                            route: r.index,
+                            depth: depth as f32,
+                        },
+                    );
+                }
+                let inv_r = button(ui, format!("{id_prefix}-r-{}-inv", r.index), "±", false);
+                if inv_r.changed {
+                    emit_edit(
+                        out,
+                        part,
+                        0,
+                        EditOp::SetModRouteDepth {
+                            group: r.group,
+                            route: r.index,
+                            depth: -r.depth,
+                        },
+                    );
+                }
+                let byp_r = latch(
+                    ui,
+                    format!("{id_prefix}-r-{}-byp", r.index),
+                    if r.bypassed { "Off" } else { "On" },
+                    "Bypass modulation route",
+                    !r.bypassed,
+                );
+                if byp_r.changed {
+                    emit_edit(
+                        out,
+                        part,
+                        0,
+                        EditOp::SetModRouteBypass {
+                            group: r.group,
+                            route: r.index,
+                            bypassed: !r.bypassed,
+                        },
+                    );
+                }
+                let rm_r = button(ui, format!("{id_prefix}-r-{}-rm", r.index), "×", false);
+                if rm_r.changed {
+                    emit_edit(
+                        out,
+                        part,
+                        0,
+                        EditOp::RemoveModRoute {
+                            group: r.group,
+                            route: r.index,
+                        },
+                    );
+                }
+                let origin = if r.script_driven { " · Script" } else { "" };
+                on_raised(
+                    htight([
+                        ink_cap(format!("{} -> {}{origin}", r.source, r.target))
+                            .lines(1)
+                            .min_w(0)
+                            .grow(1.),
+                        sld.el,
+                        dim(format!("{:+.0}%", r.depth * 100.0))
+                            .w(kontra_design::EDITOR_PCT_READOUT_W)
+                            .shrink(0),
+                        inv_r.el,
+                        byp_r.el,
+                        rm_r.el,
+                    ])
+                    .pad(edges(NOTCH, SPACE, NOTCH, SPACE)),
+                )
+            })
+            .collect();
         rows.push(
-            col(route_rows)
-                .gap(TIGHT)
+            vtight(route_rows)
                 .w(Len::Pct(100.))
-                .max_h(max_list_h)
+                .max_h(if max_rows <= 6 { 240.0 } else { 420.0 })
                 .scroll_y()
                 .scroll_key((part, selected_group))
                 .id(format!("{id_prefix}-routes-scroll")),
         );
     }
-
     container::card(&kit(), rows)
 }
 
-/// Full `Modulation` pillar: Amp AHDSR + LFO Bank + Full Modulation Matrix + MPE Curve.
 pub(super) fn view(
     ui: &mut Ui,
     menu: &mut Option<String>,
@@ -536,23 +503,12 @@ pub(super) fn view(
     selection: &EditorSelection,
     out: &mut Vec<Action>,
 ) -> El {
-    let selected_group = match selection.scope {
-        EditScope::Group { group, .. } | EditScope::Zone { group, .. } => group,
-        _ => 0,
-    };
-    let Some(group) = snap
-        .groups
-        .get(selected_group)
-        .or_else(|| snap.groups.first())
-    else {
-        return col![
+    let grp = selected_group(selection);
+    let Some(group) = snap.groups.get(grp).or_else(|| snap.groups.first()) else {
+        return vgroup([
             section("Modulation"),
-            caption(
-                "Load an instrument with groups to edit envelopes, LFOs, and modulation routes."
-            )
-            .fill(secondary()),
-        ]
-        .gap(SPACE)
+            dim("Load an instrument with groups to edit envelopes, LFOs, and modulation routes."),
+        ])
         .pad(SPACE)
         .w(Len::Pct(100.));
     };
@@ -585,57 +541,37 @@ pub(super) fn view(
         out,
     );
 
-    let lin_r = button(ui, format!("ed-{part}-mpe-lin"), "Linear", false);
-    if lin_r.changed {
-        out.push(Action::Edit {
-            part,
-            tx_id: 0,
-            op: EditOp::SetMpeCurve {
-                points: [0.0, 0.25, 0.5, 0.75, 1.0],
-            },
-        });
-    }
-    let exp_r = button(ui, format!("ed-{part}-mpe-exp"), "Expressive", false);
-    if exp_r.changed {
-        out.push(Action::Edit {
-            part,
-            tx_id: 0,
-            op: EditOp::SetMpeCurve {
-                points: [0.0, 0.08, 0.25, 0.62, 1.0],
-            },
-        });
-    }
-    let soft_r = button(ui, format!("ed-{part}-mpe-soft"), "Soft", false);
-    if soft_r.changed {
-        out.push(Action::Edit {
-            part,
-            tx_id: 0,
-            op: EditOp::SetMpeCurve {
-                points: [0.0, 0.42, 0.70, 0.88, 1.0],
-            },
-        });
-    }
-    let mpe_card = container::well(
-        &kit(),
-        [row![
-            section("MPE Expression Curve"),
-            caption(format!(
-                "[{:.2}, {:.2}, {:.2}, {:.2}, {:.2}]",
-                snap.mpe_curve[0],
-                snap.mpe_curve[1],
-                snap.mpe_curve[2],
-                snap.mpe_curve[3],
-                snap.mpe_curve[4],
-            ))
-            .fill(secondary()),
-            spacer(),
-            lin_r.el,
-            exp_r.el,
-            soft_r.el,
-        ]
-        .gap(TIGHT)
-        .align(Align::Center)],
-    );
-
-    col![env_card, lfo_card, matrix_card, mpe_card].gap(SPACE * 1.5)
+    let mpe_btns: Vec<El> = [
+        ("lin", "Linear", [0.0, 0.25, 0.5, 0.75, 1.0]),
+        ("exp", "Expressive", [0.0, 0.08, 0.25, 0.62, 1.0]),
+        ("soft", "Soft", [0.0, 0.42, 0.70, 0.88, 1.0]),
+    ]
+    .into_iter()
+    .map(|(slug, lbl, points)| {
+        let r = button(ui, format!("ed-{part}-mpe-{slug}"), lbl, false);
+        if r.changed {
+            emit_edit(out, part, 0, EditOp::SetMpeCurve { points });
+        }
+        r.el
+    })
+    .collect();
+    let mut mpe_row = vec![
+        section("MPE Expression Curve"),
+        dim(format!(
+            "[{:.2}, {:.2}, {:.2}, {:.2}, {:.2}]",
+            snap.mpe_curve[0],
+            snap.mpe_curve[1],
+            snap.mpe_curve[2],
+            snap.mpe_curve[3],
+            snap.mpe_curve[4],
+        )),
+        spacer(),
+    ];
+    mpe_row.extend(mpe_btns);
+    vgroup([
+        env_card,
+        lfo_card,
+        matrix_card,
+        container::well(&kit(), [htight(mpe_row)]),
+    ])
 }

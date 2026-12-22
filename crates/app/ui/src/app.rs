@@ -26,11 +26,12 @@ use morf::{col, dsl::*, fits, row, runtime::*, stack};
 
 use crate::Pictures;
 use crate::keyboard::{self, Keys, note_name};
-use crate::kit::{self, Icon, Response, button, icon_button, rule, section, strip, tab, vrule};
-use crate::theme::{
-    CONTROL, HAIR, INSET, MARK, SIDEBAR, SPACE, TEXT, TIGHT, ground, ink, secondary, surface,
+use crate::kit::{
+    self, Icon, Response, Role, Tone, button, dim, hstrip, htight, icon_button, ink_cap, on_plane,
+    rule, scrim_backdrop, section, strip, tab, tone_box, txt, vrule,
 };
-use kontra_design::{a11y_role, activated, fade};
+use crate::theme::{CONTROL, HAIR, MARK, SIDEBAR, SPACE, TEXT, TIGHT, secondary};
+use kontra_design::{a11y_role, activated};
 
 const DESIGN_WIDTH: f64 = 1180.;
 const BROWSER_SHARE: f64 = 0.25;
@@ -767,11 +768,11 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     let mut middle = Vec::new();
     if width > 0.5 {
         middle.push(
-            browser::view(ui, app, &mut out)
-                .w(width)
-                .shrink(0)
-                .fill(surface())
-                .clip(),
+            on_plane(
+                Role::Group,
+                browser::view(ui, app, &mut out).w(width).shrink(0),
+            )
+            .clip(),
         );
         middle.push(edge(ui));
     }
@@ -797,7 +798,7 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     if show_keyboard {
         let keyboard = keys(ui, app, rack_w, &mut out, app.single && app.single_keyboard);
         column.push(rule());
-        column.push(keyboard.shrink(0).fill(surface()).id("keyboard-bar"));
+        column.push(on_plane(Role::Group, keyboard.shrink(0)).id("keyboard-bar"));
     }
     middle.push(
         col(column)
@@ -807,35 +808,32 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
             .min_h(0)
             .id("work-column"),
     );
-    let base = if let Some(header) = header {
-        col![
-            header.shrink(0).fill(surface()),
-            loading_bar(app),
-            row(middle).grow(1).min_h(0).align(Align::Stretch),
-        ]
-    } else {
-        col![
-            loading_bar(app),
-            row(middle).grow(1).min_h(0).align(Align::Stretch),
-        ]
-    }
-    .align(Align::Stretch)
-    .w(Len::Pct(100.))
-    .h(Len::Pct(100.))
-    .fill(ground())
+    let base = on_plane(
+        Role::Canvas,
+        if let Some(header) = header {
+            col![
+                on_plane(Role::Group, header.shrink(0)),
+                loading_bar(app),
+                row(middle).grow(1).min_h(0).align(Align::Stretch),
+            ]
+        } else {
+            col![
+                loading_bar(app),
+                row(middle).grow(1).min_h(0).align(Align::Stretch),
+            ]
+        }
+        .align(Align::Stretch)
+        .w(Len::Pct(100.))
+        .h(Len::Pct(100.)),
+    )
     .when(modal, |e| e.disabled());
 
     let el = if let Some(pick) = app.pick.clone() {
         settings::close_shell(ui, app);
         let panel = pick::sheet(ui, app, pick, &mut out);
-        let backdrop = row![panel]
-            .center()
-            .pad(INSET)
+        stack![base, scrim_backdrop(panel).overlay()]
             .w(Len::Pct(100.))
             .h(Len::Pct(100.))
-            .fill(fade(Role::Background, 0.6))
-            .overlay();
-        stack![base, backdrop].w(Len::Pct(100.)).h(Len::Pct(100.))
     } else if matches!(
         app.view.sheet,
         Some(Sheet::Settings | Sheet::About | Sheet::Diagnostics)
@@ -847,15 +845,7 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     } else if let Some(s) = app.view.sheet {
         settings::close_shell(ui, app);
         let (panel, floating) = settings::sheet(ui, app, s, &mut out);
-        let backdrop = row![panel]
-            .center()
-            .pad(INSET)
-            .w(Len::Pct(100.))
-            .h(Len::Pct(100.))
-            .fill(fade(Role::Background, 0.6));
-        // An overlay: the wheel and pointer stop at it, not at the
-        // disabled editor under it; any hoisted sheet popup sits after
-        // `backdrop` so it paints outside `card.clip()` and above all rows.
+        let backdrop = scrim_backdrop(panel);
         let scrim = match floating {
             Some(pop) => stack![backdrop, pop]
                 .w(Len::Pct(100.))
@@ -944,12 +934,12 @@ fn browser_edge(ui: &mut Ui, app: &mut App) -> f64 {
 }
 
 fn edge(ui: &mut Ui) -> El {
-    let fill = if ui.hovered("browser-edge") || ui.active("browser-edge") {
-        Fill::from(crate::theme::accent())
+    let tone = if ui.hovered("browser-edge") || ui.active("browser-edge") {
+        Tone::Accent
     } else {
-        fade(Role::Ink, 0.08)
+        Tone::Hairline
     };
-    row![block(HAIR, Len::Pct(100.)).fill(fill)]
+    row![tone_box(HAIR, Len::Pct(100.), tone)]
         .justify(Justify::Center)
         .w(2. * TIGHT + HAIR)
         .h(Len::Pct(100.))
@@ -964,8 +954,7 @@ fn loading_bar(app: &App) -> El {
     if app.loading.is_none() {
         return rule();
     }
-    block(Len::Pct(100.), HAIR)
-        .fill(fade(Role::Ink, 0.7))
+    tone_box(Len::Pct(100.), HAIR, Tone::Ink)
         .shrink(0)
         .a11y(a11y_role("Loading", "progressbar", None))
 }
@@ -987,7 +976,7 @@ fn main(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         Tab::Report => report::view(ui, app, out),
     };
     col![
-        row(tabs).gap(TIGHT).shrink(0).fill(surface()),
+        on_plane(Role::Group, htight(tabs).shrink(0)),
         shown.grow(1).min_h(0).w(Len::Pct(100.))
     ]
     .w(Len::Pct(100.))
@@ -998,16 +987,13 @@ fn main(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
 /// read-only host tempo in a DAW.
 pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>) -> El {
     if !app.bpm_editable {
-        return row![
+        return htight([
             kit::glyph(Icon::Clock, TEXT, secondary()),
-            caption(format!("{:.0} BPM", app.bpm))
-                .fill(ink())
+            ink_cap(format!("{:.0} BPM", app.bpm))
                 .lines(1)
                 .reserve("000 BPM")
                 .shrink(0),
-        ]
-        .gap(TIGHT)
-        .align(Align::Center)
+        ])
         .shrink(0)
         .tip(format!("Host tempo: {:.0} BPM", app.bpm));
     }
@@ -1021,38 +1007,27 @@ pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>)
     }
     let mut response = kit::entry(ui, entry_id.as_str(), "120", &mut app.bpm_text);
     let submitted = response.submitted;
-    let step = if focused {
-        let key_step = ui
-            .keys()
+    let wheel = ui.wheel_over(entry_id.as_str()).y;
+    let wheel_step = if wheel < -0.5 {
+        1
+    } else if wheel > 0.5 {
+        -1
+    } else {
+        0
+    };
+    let key_step = if focused {
+        ui.keys()
             .iter()
             .map(|k| match k.key {
                 Key::Up => 1i64,
                 Key::Down => -1,
                 _ => 0,
             })
-            .sum::<i64>();
-        if key_step != 0 {
-            key_step
-        } else {
-            let wheel = ui.wheel_over(entry_id.as_str()).y;
-            if wheel < -0.5 {
-                1
-            } else if wheel > 0.5 {
-                -1
-            } else {
-                0
-            }
-        }
+            .sum::<i64>()
     } else {
-        let wheel = ui.wheel_over(entry_id.as_str()).y;
-        if wheel < -0.5 {
-            1
-        } else if wheel > 0.5 {
-            -1
-        } else {
-            0
-        }
+        0
     };
+    let step = if key_step != 0 { key_step } else { wheel_step };
     if submitted {
         let parsed = app
             .bpm_text
@@ -1079,13 +1054,11 @@ pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>)
         ui.request_frame();
     }
     response.el = response.el.w(TEXT * 4.5).h(CONTROL * 0.85).shrink(0);
-    row![
+    htight([
         kit::glyph(Icon::Clock, TEXT, secondary()),
         response.el,
-        caption("BPM").fill(secondary()).lines(1).shrink(0),
-    ]
-    .gap(TIGHT)
-    .align(Align::Center)
+        dim("BPM").lines(1).shrink(0),
+    ])
     .shrink(0)
     .tip("MIDI groove playback tempo — type a BPM and press Enter")
 }
@@ -1121,9 +1094,7 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     const HEADER_STATS_MEMO: u64 = 0x6b6f_6e74_7261_0001;
     let load = ui.memo(HEADER_STATS_MEMO, stats_key, |_| {
         let stat = |label: &str, value: String, widest: &str, tip: String| {
-            row![section(label), caption(value).fill(ink()).reserve(widest)]
-                .gap(TIGHT)
-                .align(Align::Center)
+            htight([section(label), ink_cap(value).reserve(widest)])
                 .shrink(0)
                 .tip(tip)
                 .id(format!("stat-{label}"))
@@ -1136,32 +1107,22 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
                 "The audio thread's time spent rendering".into(),
             )
         };
-        let voices = || {
-            stat(
-                "Voices",
-                s.voices.to_string(),
-                "000",
-                "Voices playing".into(),
-            )
-        };
+        let voices = || stat("Voices", s.voices.to_string(), "000", "Voices playing".into());
         let memory = || {
             stat(
                 "RAM",
                 format!("{ram} MB"),
                 "00000 MB",
-                format!(
-                    "{} MB of samples in memory, of {ram} MB in all",
-                    s.samples_mb
-                ),
+                format!("{} MB of samples in memory, of {ram} MB in all", s.samples_mb),
             )
         };
-        let full = row![
+        let full = hstrip([
             cpu(),
             stat(
                 "Peak",
                 format!("{:.0}%", s.peak),
                 "100%",
-                "The slowest block of the last half second, in percent of its real time: past 100% the host hears a dropout".into()
+                "The slowest block of the last half second, in percent of its real time: past 100% the host hears a dropout".into(),
             ),
             voices(),
             memory(),
@@ -1169,19 +1130,16 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
                 "Disk",
                 format!("{:.1} MB/s", s.disk_mbs),
                 "000.0 MB/s",
-                format!("Streamed from disk, through a {} MB cache", s.cache_mb)
+                format!("Streamed from disk, through a {} MB cache", s.cache_mb),
             ),
-        ];
+        ]);
         fits![
-            full.gap(SPACE * 1.5)
-                .justify(Justify::Center)
-                .w(Len::Pct(100.)),
-            row![
+            full.justify(Justify::Center).w(Len::Pct(100.)),
+            hstrip([
                 cpu().id("stat-CPU-short"),
                 voices().id("stat-Voices-short"),
                 memory().id("stat-RAM-short"),
-            ]
-            .gap(SPACE * 1.5)
+            ])
             .justify(Justify::Center)
             .w(Len::Pct(100.)),
             spacer(),
@@ -1237,9 +1195,8 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         } else {
             side.el
         },
-        body(brand.to_owned())
+        txt(brand)
             .text_size(TEXT + HAIR)
-            .fill(ink())
             .axes(&[("wght", kontra_design::WEIGHT_SEMIBOLD)])
             .lines(1)
             .shrink(0),
@@ -1249,8 +1206,7 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         vrule().h(CONTROL * 0.6),
         section("Master").shrink(0),
         gain.el,
-        caption(kit::wedge_text(app.master))
-            .fill(ink())
+        ink_cap(kit::wedge_text(app.master))
             .reserve("188% · -88.8 dB")
             .lines(1)
             .shrink(0),
@@ -1334,8 +1290,8 @@ fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>, pinned: b
     let focused = browser::focused(&app.parts).and_then(|n| app.parts.get(n));
     let face = focused.and_then(|p| p.face.as_ref());
     let note = match face.map(|f| &f.tree.message).filter(|m| !m.is_empty()) {
-        Some(m) => caption(m.clone()).tip(m.clone()),
-        None => caption(span.clone()).tip(format!(
+        Some(m) => dim(m.clone()).tip(m.clone()),
+        None => dim(span.clone()).tip(format!(
             "{span} · every part · the keys play channel 1 or Omni · click a part to focus it"
         )),
     };
@@ -1343,12 +1299,9 @@ fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>, pinned: b
         Some(fold) => row![down.el, up.el, fold.el],
         None => row![down.el, up.el],
     };
-    let side = col![
-        controls,
-        note.fill(secondary()).lines(1).min_w(0).id("keys-range"),
-    ]
-    .w(CONTROL * 3.)
-    .shrink(0);
+    let side = col![controls, note.lines(1).min_w(0).id("keys-range")]
+        .w(CONTROL * 3.)
+        .shrink(0);
 
     let keybed = face.map_or(&[][..], |f| &f.tree.keybed[..]);
     let (coloured, declared): (Vec<_>, Vec<_>) = keybed.iter().partition(|(_, c)| c.a > 0);
@@ -1425,10 +1378,7 @@ fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>, pinned: b
     }
     let bed = keyboard::keyboard(ui, "keybed", &shown, &mut app.view.playing, height);
     out.extend(bed.changed.into_iter().map(|(n, on)| Action::Note(n, on)));
-    row![bend.el, wheel.el, bed.el, side]
-        .gap(TIGHT)
-        .align(Align::Center)
-        .pad((SPACE, TIGHT))
+    htight([bend.el, wheel.el, bed.el, side]).pad((SPACE, TIGHT))
 }
 
 fn db(v: f64) -> String {

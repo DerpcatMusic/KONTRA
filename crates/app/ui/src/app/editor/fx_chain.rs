@@ -1,18 +1,16 @@
-//! Reusable Graphite DSP FX Chain rack (slots 1..8 with Add/Swap/Remove,
-//! Bypass, and full live physical knob grid) + dedicated `FX & Buses` console.
+//! Reusable Graphite DSP FX Chain rack + dedicated `FX & Buses` console.
 
+use kontra_design::kit;
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorEffectSlot, EditorRack, EditorSelection, EditorSnapshot,
 };
 use morf::prelude::*;
 
 use super::super::Action;
-use super::{drag_tx_id, studio_knob};
-use crate::kit::{button, container, edges, latch, section, select, tab};
-use crate::theme::{NOTCH, SPACE, TIGHT, secondary};
-use kontra_design::kit;
+use super::{drag_tx_id, emit_edit, format_pan, mix_knobs, selected_group, studio_knob};
+use crate::kit::{button, container, dim, edges, htight, latch, section, select, tab, vgroup};
+use crate::theme::{NOTCH, SPACE};
 
-/// Display title for a shared rack scope (`Inserts`, `Sends`, `Main`, `Bus`, `Group`).
 pub(super) fn rack_title(snap: &EditorSnapshot, rack: EditorRack) -> String {
     match rack {
         EditorRack::Inserts => "Instrument Insert FX".to_owned(),
@@ -27,7 +25,6 @@ pub(super) fn rack_title(snap: &EditorSnapshot, rack: EditorRack) -> String {
     }
 }
 
-/// Converts an [`EditorRack`] to its [`EditScope`] for `EditOp` emission.
 pub(super) fn rack_scope(part: u8, rack: EditorRack) -> EditScope {
     match rack {
         EditorRack::Group(group) => EditScope::Group { part, group },
@@ -36,8 +33,6 @@ pub(super) fn rack_scope(part: u8, rack: EditorRack) -> EditScope {
     }
 }
 
-/// Renders one interactive 8-slot DSP FX rack module with slot tabs,
-/// Add/Swap/Remove FX type dropdown, Bypass toggle, and live physical knobs.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rack_module(
     ui: &mut Ui,
@@ -50,90 +45,78 @@ pub(super) fn rack_module(
     id_prefix: &str,
     out: &mut Vec<Action>,
 ) -> El {
-    let part_u8 = u8::try_from(part).unwrap_or(0);
-    let scope = rack_scope(part_u8, rack);
-
+    let scope = rack_scope(u8::try_from(part).unwrap_or(0), rack);
     let rack_slots: Vec<&EditorEffectSlot> =
         snap.effects.iter().filter(|e| e.rack == rack).collect();
-
-    let highest_slot = rack_slots
+    let highest = rack_slots
         .iter()
         .map(|e| usize::from(e.slot) + 1)
         .max()
         .unwrap_or(1)
         .max(rack_slots.len());
-    let shown_slots = (highest_slot + 1).min(usize::from(u8::MAX));
+    let shown_slots = (highest + 1).min(usize::from(u8::MAX));
     if usize::from(*active_slot) >= shown_slots {
         *active_slot = 0;
     }
 
-    // Slot selector strip (1..8)
-    let mut slot_tabs = Vec::with_capacity(shown_slots);
-    for s in 0..shown_slots {
-        let s_u8 = s as u8;
-        let found = rack_slots.iter().find(|e| e.slot == s_u8).copied();
-        let label = match found {
-            Some(fx) if !fx.empty => {
-                if fx.bypassed {
-                    format!("{}: {} (Byp)", s + 1, fx.kind)
-                } else {
-                    format!("{}: {}", s + 1, fx.kind)
-                }
+    let slot_tabs: Vec<El> = (0..shown_slots)
+        .map(|s| {
+            let s_u8 = s as u8;
+            let label = match rack_slots.iter().find(|e| e.slot == s_u8).copied() {
+                Some(fx) if !fx.empty && fx.bypassed => format!("{}: {} (Byp)", s + 1, fx.kind),
+                Some(fx) if !fx.empty => format!("{}: {}", s + 1, fx.kind),
+                _ => format!("{}: +", s + 1),
+            };
+            let r = tab(
+                ui,
+                format!("{id_prefix}-slot-{s}"),
+                &label,
+                *active_slot == s_u8,
+            );
+            if r.changed {
+                *active_slot = s_u8;
             }
-            _ => format!("{}: +", s + 1),
-        };
-        let r = tab(
-            ui,
-            format!("{id_prefix}-slot-{s}"),
-            &label,
-            *active_slot == s_u8,
-        );
-        if r.changed {
-            *active_slot = s_u8;
-        }
-        slot_tabs.push(r.el);
-    }
+            r.el
+        })
+        .collect();
 
     let current = rack_slots.iter().find(|e| e.slot == *active_slot).copied();
     let current_kind = current
         .filter(|e| !e.empty)
         .map_or("(Empty)", |e| e.kind.as_str());
-
-    // Type selector dropdown: "(Empty)" + all available IR effect kinds
-    let mut choices: Vec<&str> = Vec::with_capacity(snap.available_effects.len() + 1);
-    choices.push("(Empty)");
-    for k in &snap.available_effects {
-        choices.push(k.as_str());
-    }
-    let selected_idx = choices.iter().position(|&c| c == current_kind);
+    let choices: Vec<&str> = std::iter::once("(Empty)")
+        .chain(snap.available_effects.iter().map(String::as_str))
+        .collect();
     let pick_r = select(
         ui,
         menu,
         &format!("{id_prefix}-kind-{}", *active_slot),
         (current_kind, "Select or swap DSP effect module"),
         &choices,
-        selected_idx,
+        choices.iter().position(|&c| c == current_kind),
     );
     if let Some(choice) = pick_r.changed {
         if choice == 0 {
-            out.push(Action::Edit {
+            emit_edit(
+                out,
                 part,
-                tx_id: 0,
-                op: EditOp::RemoveEffect {
+                0,
+                EditOp::RemoveEffect {
                     scope,
                     slot: *active_slot,
                 },
-            });
+            );
         } else if let Some(kind_name) = snap.available_effects.get(choice - 1) {
-            out.push(Action::Edit {
+            emit_edit(
+                out,
                 part,
-                tx_id: 0,
-                op: EditOp::InsertEffect {
+                0,
+                EditOp::InsertEffect {
                     scope,
                     slot: *active_slot,
                     effect_kind: kind_name.clone(),
                 },
-            });
+            );
         }
     }
 
@@ -142,7 +125,6 @@ pub(super) fn rack_module(
         spacer(),
         pick_r.el.w(kontra_design::EDITOR_FX_PICKER_W).shrink(0),
     ];
-
     if let Some(fx) = current.filter(|e| !e.empty) {
         let byp_r = latch(
             ui,
@@ -152,111 +134,106 @@ pub(super) fn rack_module(
             !fx.bypassed,
         );
         if byp_r.changed {
-            out.push(Action::Edit {
+            emit_edit(
+                out,
                 part,
-                tx_id: 0,
-                op: EditOp::SetEffectBypass {
+                0,
+                EditOp::SetEffectBypass {
                     scope,
                     slot: fx.slot,
                     bypassed: !fx.bypassed,
                 },
-            });
+            );
         }
         let rm_r = button(ui, format!("{id_prefix}-rm-{}", fx.slot), "Remove", false);
         if rm_r.changed {
-            out.push(Action::Edit {
+            emit_edit(
+                out,
                 part,
-                tx_id: 0,
-                op: EditOp::RemoveEffect {
+                0,
+                EditOp::RemoveEffect {
                     scope,
                     slot: fx.slot,
                 },
-            });
+            );
         }
-        controls.push(byp_r.el);
-        controls.push(rm_r.el);
+        controls.extend([byp_r.el, rm_r.el]);
     }
 
-    let header = row(controls)
-        .gap(TIGHT)
-        .align(Align::Center)
-        .w(Len::Pct(100.));
-
-    let strip = row(slot_tabs)
-        .gap(TIGHT)
+    let t = kit();
+    let strip = htight(slot_tabs)
         .pad(edges(NOTCH, 0., NOTCH, 0.))
         .w(Len::Pct(100.))
         .scroll_x()
         .id(format!("{id_prefix}-slots-scroll"));
-
-    // Live DSP parameter knobs for the selected slot
     let body_el = match current.filter(|e| !e.empty) {
         Some(fx) if !fx.params.is_empty() => {
-            let mut knobs = Vec::with_capacity(fx.params.len());
-            for p in &fx.params {
-                let mut v = f64::from(p.norm);
-                let r = studio_knob(
-                    ui,
-                    format!("{id_prefix}-s{}-p{}", fx.slot, p.id),
-                    &p.name,
-                    &p.display,
-                    &mut v,
-                    0.0..=1.0,
-                    f64::from(p.default_norm),
-                );
-                if r.changed {
-                    out.push(Action::Edit {
-                        part,
-                        tx_id: drag_tx_id(part, 10, usize::from(fx.slot), usize::from(p.id)),
-                        op: EditOp::SetEffectParam {
-                            scope,
-                            slot: fx.slot,
-                            param: p.id,
-                            value: v as f32,
-                        },
-                    });
-                }
-                knobs.push(r.el);
-            }
-            container::well(&kit(), [row(knobs).gap(SPACE).wrap()])
+            let knobs: Vec<El> = fx
+                .params
+                .iter()
+                .map(|p| {
+                    let mut v = f64::from(p.norm);
+                    let r = studio_knob(
+                        ui,
+                        format!("{id_prefix}-s{}-p{}", fx.slot, p.id),
+                        &p.name,
+                        &p.display,
+                        &mut v,
+                        0.0..=1.0,
+                        f64::from(p.default_norm),
+                    );
+                    if r.changed {
+                        emit_edit(
+                            out,
+                            part,
+                            drag_tx_id(part, 10, usize::from(fx.slot), usize::from(p.id)),
+                            EditOp::SetEffectParam {
+                                scope,
+                                slot: fx.slot,
+                                param: p.id,
+                                value: v as f32,
+                            },
+                        );
+                    }
+                    r.el
+                })
+                .collect();
+            container::well(&t, [container::strip(&t, knobs)])
         }
-        Some(_) => caption("Effect loaded (no editable parameters exposed).")
-            .fill(secondary())
-            .pad(SPACE),
-        None => caption("Empty slot — choose an effect from the dropdown above to insert DSP.")
-            .fill(secondary())
-            .pad(SPACE),
+        Some(_) => dim("Effect loaded (no editable parameters exposed).").pad(SPACE),
+        None => {
+            dim("Empty slot — choose an effect from the dropdown above to insert DSP.").pad(SPACE)
+        }
     };
-
-    let t = kit();
-    container::card(&t, [header, strip, body_el]).id(format!("{id_prefix}-card"))
+    container::card(&t, [htight(controls).w(Len::Pct(100.)), strip, body_el])
+        .id(format!("{id_prefix}-card"))
 }
 
-/// Renders the shared rack scope selector pills (`Inserts` | `Sends` | `Main` | `Bus 1..N`).
 pub(super) fn shared_scope_bar(
     ui: &mut Ui,
     snap: &EditorSnapshot,
-    _part: usize,
     active_rack: &mut EditorRack,
     id_prefix: &str,
 ) -> El {
-    let mut tabs = Vec::new();
-    for (rack, label) in [
-        (EditorRack::Inserts, "Inserts".to_owned()),
-        (EditorRack::Sends, "Sends".to_owned()),
-        (EditorRack::Main, "Master FX".to_owned()),
-    ] {
+    let mut tabs: Vec<El> = [
+        (EditorRack::Inserts, "Inserts"),
+        (EditorRack::Sends, "Sends"),
+        (EditorRack::Main, "Master FX"),
+    ]
+    .into_iter()
+    .map(|(rack, label)| {
         let r = tab(
             ui,
             format!("{id_prefix}-scope-{label}"),
-            &label,
+            label,
             *active_rack == rack,
         );
         if r.changed {
             *active_rack = rack;
         }
-        tabs.push(r.el);
-    }
+        r.el
+    })
+    .collect();
     for b in &snap.buses {
         let rack = EditorRack::Bus(b.index);
         let label = if b.index == 0 && b.name.eq_ignore_ascii_case("Main") {
@@ -275,15 +252,12 @@ pub(super) fn shared_scope_bar(
         }
         tabs.push(r.el);
     }
-    row(tabs)
-        .gap(TIGHT)
+    htight(tabs)
         .w(Len::Pct(100.))
         .scroll_x()
         .id(format!("{id_prefix}-buses-scroll"))
 }
 
-/// Full `FX & Buses` console pillar: Instrument Master + Bus Mix & Sends +
-/// Group Insert FX Rack + Shared Instrument/Bus/Send FX Rack.
 pub(super) fn console_view(
     ui: &mut Ui,
     menu: &mut Option<String>,
@@ -292,10 +266,7 @@ pub(super) fn console_view(
     selection: &mut EditorSelection,
     out: &mut Vec<Action>,
 ) -> El {
-    let selected_group = match selection.scope {
-        EditScope::Group { group, .. } | EditScope::Zone { group, .. } => group,
-        _ => 0,
-    };
+    let grp = selected_group(selection);
     let selected_bus = match selection.active_rack {
         EditorRack::Bus(b) => Some(b),
         _ => match selection.scope {
@@ -304,64 +275,39 @@ pub(super) fn console_view(
         },
     };
 
-    // Instrument Master strip
-    let mut inst_vol = f64::from(snap.instrument_volume_db);
-    let mut inst_pan = f64::from(snap.instrument_pan);
-    let mut inst_tune = f64::from(snap.instrument_tune_semitones);
-    let iv_text = format!("{:+.1} dB", inst_vol);
-    let ip_text = format_pan(inst_pan);
-    let it_text = format!("{:+.1} st", inst_tune);
-    let iv_r = studio_knob(
+    let mut inst_mix = [
+        f64::from(snap.instrument_volume_db),
+        f64::from(snap.instrument_pan),
+        f64::from(snap.instrument_tune_semitones),
+    ];
+    let (inst_changed, [iv_el, ip_el, it_el]) = mix_knobs(
         ui,
-        format!("ed-{part}-inst-vol"),
-        "Master Vol",
-        &iv_text,
-        &mut inst_vol,
-        -60.0..=12.0,
-        0.0,
+        &format!("ed-{part}-inst"),
+        ["Master Vol", "Master Pan", "Master Tune"],
+        &mut inst_mix,
     );
-    let ip_r = studio_knob(
-        ui,
-        format!("ed-{part}-inst-pan"),
-        "Master Pan",
-        &ip_text,
-        &mut inst_pan,
-        -1.0..=1.0,
-        0.0,
-    );
-    let it_r = studio_knob(
-        ui,
-        format!("ed-{part}-inst-tune"),
-        "Master Tune",
-        &it_text,
-        &mut inst_tune,
-        -24.0..=24.0,
-        0.0,
-    );
-    if iv_r.changed || ip_r.changed || it_r.changed {
-        out.push(Action::Edit {
+    if inst_changed {
+        emit_edit(
+            out,
             part,
-            tx_id: drag_tx_id(part, 1, 0, 0),
-            op: EditOp::SetInstrumentMix {
-                volume_db: inst_vol as f32,
-                pan: inst_pan as f32,
-                tune_semitones: inst_tune as f32,
+            drag_tx_id(part, 1, 0, 0),
+            EditOp::SetInstrumentMix {
+                volume_db: inst_mix[0] as f32,
+                pan: inst_mix[1] as f32,
+                tune_semitones: inst_mix[2] as f32,
             },
-        });
+        );
     }
 
-    let mut mix_children = vec![iv_r.el, ip_r.el, it_r.el];
-
+    let mut mix_children = vec![iv_el, ip_el, it_el];
     if let Some(bus) = selected_bus.and_then(|bi| snap.buses.iter().find(|b| b.index == bi)) {
-        let mut bvol = f64::from(bus.volume_db);
-        let mut bpan = f64::from(bus.pan);
-        let bv_text = format!("{:+.1} dB", bvol);
-        let bp_text = format_pan(bpan);
+        let (mut bvol, mut bpan) = (f64::from(bus.volume_db), f64::from(bus.pan));
+        let (bv_t, bp_t) = (format!("{bvol:+.1} dB"), format_pan(bpan));
         let bv_r = studio_knob(
             ui,
             format!("ed-{part}-bus-{}-vol", bus.index),
             &format!("{} Vol", bus.name),
-            &bv_text,
+            &bv_t,
             &mut bvol,
             -60.0..=12.0,
             0.0,
@@ -370,61 +316,61 @@ pub(super) fn console_view(
             ui,
             format!("ed-{part}-bus-{}-pan", bus.index),
             "Bus Pan",
-            &bp_text,
+            &bp_t,
             &mut bpan,
             -1.0..=1.0,
             0.0,
         );
         if bv_r.changed || bp_r.changed {
-            out.push(Action::Edit {
+            emit_edit(
+                out,
                 part,
-                tx_id: drag_tx_id(part, 2, bus.index, 0),
-                op: EditOp::SetBusMix {
+                drag_tx_id(part, 2, bus.index, 0),
+                EditOp::SetBusMix {
                     bus: bus.index,
                     volume_db: bvol as f32,
                     pan: bpan as f32,
                 },
-            });
+            );
         }
-        mix_children.push(bv_r.el);
-        mix_children.push(bp_r.el);
-
+        mix_children.extend([bv_r.el, bp_r.el]);
         for (send_idx, sname, sdb) in &bus.sends {
             let mut sv = f64::from(*sdb);
-            let sv_text = format!("{:+.1} dB", sv);
+            let sv_t = format!("{sv:+.1} dB");
             let sr = studio_knob(
                 ui,
                 format!("ed-{part}-bus-{}-send-{send_idx}", bus.index),
                 sname,
-                &sv_text,
+                &sv_t,
                 &mut sv,
                 -60.0..=12.0,
                 -60.0,
             );
             if sr.changed {
-                out.push(Action::Edit {
+                emit_edit(
+                    out,
                     part,
-                    tx_id: drag_tx_id(part, 3, bus.index, usize::from(*send_idx)),
-                    op: EditOp::SetBusSend {
+                    drag_tx_id(part, 3, bus.index, usize::from(*send_idx)),
+                    EditOp::SetBusSend {
                         bus: bus.index,
                         send: *send_idx,
                         level_db: sv as f32,
                     },
-                });
+                );
             }
             mix_children.push(sr.el);
         }
     }
 
+    let t = kit();
     let mix_card = container::card(
-        &kit(),
+        &t,
         [
             section("Master & Bus Mixer"),
-            container::strip(&kit(), mix_children),
+            container::strip(&t, mix_children),
         ],
     );
-
-    let group_label = snap.groups.get(selected_group).map_or_else(
+    let group_label = snap.groups.get(grp).map_or_else(
         || "Group Insert FX".to_owned(),
         |g| format!("Group {} Insert FX · {}", g.index + 1, g.name),
     );
@@ -433,17 +379,15 @@ pub(super) fn console_view(
         menu,
         snap,
         part,
-        EditorRack::Group(selected_group),
+        EditorRack::Group(grp),
         &group_label,
         &mut selection.group_fx_slot,
-        &format!("ed-{part}-fxc-grp-{selected_group}"),
+        &format!("ed-{part}-fxc-grp-{grp}"),
         out,
     );
-
     let scope_bar = shared_scope_bar(
         ui,
         snap,
-        part,
         &mut selection.active_rack,
         &format!("ed-{part}-fxc"),
     );
@@ -459,19 +403,5 @@ pub(super) fn console_view(
         &format!("ed-{part}-fxc-shared"),
         out,
     );
-
-    col![mix_card, group_fx, scope_bar, shared_fx]
-        .gap(SPACE)
-        .w(Len::Pct(100.))
-}
-
-pub(super) fn format_pan(pan: f64) -> String {
-    let pct = (pan * 100.0).round() as i32;
-    if pct.abs() <= 1 {
-        "C".to_owned()
-    } else if pct < 0 {
-        format!("L{}", -pct)
-    } else {
-        format!("R{pct}")
-    }
+    vgroup([mix_card, group_fx, scope_bar, shared_fx]).w(Len::Pct(100.))
 }

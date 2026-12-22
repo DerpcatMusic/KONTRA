@@ -1,16 +1,16 @@
 //! The report: live CPU profiler & diagnostics graphs, plus what did not load
-//! or play as the source meant. One line per entry, its summary; a click opens
-//! the whole of it.
+//! or play as the source meant.
 
+use kontra_design::{LookSet, a11y_button, activated, kit as theme_kit, palette};
 use kontra_protocol::{PERF_HISTORY_LEN, PerfSnapshot, PerfStage};
 use morf::prelude::*;
 
 use super::{Action, App};
-use crate::kit::{self, Icon, button, container, field, glyph, section, strip};
-use crate::theme::{
-    CONTROL, HAIR, MARK, SPACE, TEXT, TIGHT, accent, ink, raised, secondary, warning, well,
+use crate::kit::{
+    self, Icon, Tone, button, color_box, container, dim, field, glyph, hhair, hstrip, htight,
+    ink_cap, on_raised, section, strip, tone_box, txt, vhair, vtight, warn_cap,
 };
-use kontra_design::{LookSet, a11y_button, activated, fade, kit as theme_kit, palette};
+use crate::theme::{CONTROL, HAIR, MARK, SPACE, TEXT, TIGHT, accent, secondary, warning};
 
 fn stage_color(stage: PerfStage) -> Color {
     kontra_design::stage_color(match stage {
@@ -25,13 +25,12 @@ fn stage_color(stage: PerfStage) -> Color {
 }
 
 fn counter_pill(label: &str, value: String, alert: bool) -> El {
-    let val_fill = if alert { Fill::from(warning()) } else { ink() };
-    row![section(label), caption(value).fill(val_fill)]
-        .gap(TIGHT)
-        .align(Align::Center)
-        .pad((SPACE, TIGHT))
-        .fill(raised())
-        .shrink(0)
+    let val = if alert {
+        warn_cap(value)
+    } else {
+        ink_cap(value)
+    };
+    on_raised(htight([section(label), val]).pad((SPACE, TIGHT))).shrink(0)
 }
 
 fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
@@ -40,16 +39,16 @@ fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
     } else {
         fallback_voices
     };
-    let counters = row![
+    let counters = htight([
         counter_pill(
             "CPU",
             format!("{:.1}%", perf.total_cpu_pct),
-            perf.total_cpu_pct >= 80.
+            perf.total_cpu_pct >= 80.,
         ),
         counter_pill(
             "Peak",
             format!("{:.1}%", perf.peak_cpu_pct),
-            perf.peak_cpu_pct >= 100.
+            perf.peak_cpu_pct >= 100.,
         ),
         counter_pill("Budget", format!("{:.0} µs", perf.budget_us), false),
         counter_pill("Voices", voices.to_string(), false),
@@ -59,32 +58,28 @@ fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
             format!("{} (Δ {:.2})", perf.click_count, perf.max_delta),
             perf.click_count > 0,
         ),
-    ]
-    .gap(TIGHT)
-    .align(Align::Center);
+    ]);
 
-    // 1. Stacked horizontal bar showing each stage's share of block budget.
     let sum_pct: f32 = perf.stages.iter().map(|s| s.budget_pct.max(0.)).sum();
     let scale = sum_pct.max(100.);
-    let mut bar_segs = Vec::new();
-    for stage in PerfStage::ALL {
-        let sp = perf.stages.get(stage.index()).copied().unwrap_or_default();
-        let w_pct = f64::from((sp.budget_pct.max(0.) / scale * 100.).clamp(0., 100.));
-        if w_pct > 0. {
-            bar_segs.push(
-                block(Len::Pct(w_pct as f32), Len::Pct(100.))
-                    .fill(stage_color(stage))
-                    .tip(format!(
-                        "{}: avg {:.1} µs · peak {:.1} µs ({:.1}%)",
-                        stage.name(),
-                        sp.avg_us,
-                        sp.peak_us,
-                        sp.budget_pct
-                    )),
-            );
-        }
-    }
-    let stacked_bar = container::well(&theme_kit(), [row(bar_segs).w(Len::Pct(100.)).h(TEXT)])
+    let bar_segs: Vec<El> = PerfStage::ALL
+        .into_iter()
+        .filter_map(|stage| {
+            let sp = perf.stages.get(stage.index()).copied().unwrap_or_default();
+            let w_pct = (sp.budget_pct.max(0.) / scale * 100.).clamp(0., 100.);
+            (w_pct > 0.).then(|| {
+                color_box(Len::Pct(w_pct), Len::Pct(100.), stage_color(stage)).tip(format!(
+                    "{}: avg {:.1} µs · peak {:.1} µs ({:.1}%)",
+                    stage.name(),
+                    sp.avg_us,
+                    sp.peak_us,
+                    sp.budget_pct
+                ))
+            })
+        })
+        .collect();
+    let t = theme_kit();
+    let stacked_bar = container::well(&t, [row(bar_segs).w(Len::Pct(100.)).h(TEXT)])
         .pad(0.0)
         .w(Len::Pct(100.))
         .a11y(kontra_design::a11y_role(
@@ -93,102 +88,86 @@ fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
             None,
         ));
 
-    // 2. Color-coded stage legend with avg µs / peak µs / % readouts.
-    let mut legend_rows = Vec::new();
-    for stage in PerfStage::ALL {
-        let sp = perf.stages.get(stage.index()).copied().unwrap_or_default();
-        legend_rows.push(
-            row![
-                block(SPACE, SPACE).fill(stage_color(stage)).shrink(0),
-                caption(stage.name()).w(TEXT * 11.).shrink(0),
-                caption(format!("avg {:>6.1} µs", sp.avg_us))
-                    .fill(secondary())
+    let legend_rows: Vec<El> = PerfStage::ALL
+        .into_iter()
+        .map(|stage| {
+            let sp = perf.stages.get(stage.index()).copied().unwrap_or_default();
+            hstrip([
+                color_box(SPACE, SPACE, stage_color(stage)).shrink(0),
+                ink_cap(stage.name()).w(TEXT * 11.).shrink(0),
+                dim(format!("avg {:>6.1} µs", sp.avg_us))
                     .w(TEXT * 8.)
                     .shrink(0),
-                caption(format!("peak {:>6.1} µs", sp.peak_us))
-                    .fill(secondary())
+                dim(format!("peak {:>6.1} µs", sp.peak_us))
                     .w(TEXT * 8.)
                     .shrink(0),
-                caption(format!("{:>5.1}%", sp.budget_pct))
+                ink_cap(format!("{:>5.1}%", sp.budget_pct))
                     .w(TEXT * 5.)
                     .shrink(0),
-            ]
-            .gap(SPACE)
-            .align(Align::Center),
-        );
-    }
+            ])
+        })
+        .collect();
 
-    // 3. Rolling 64-block CPU history sparkline/bar graph (avg + peak).
     let len = usize::from(perf.history_len).min(PERF_HISTORY_LEN);
     let empty_slots = PERF_HISTORY_LEN.saturating_sub(len);
     let mut hist_bars = Vec::with_capacity(PERF_HISTORY_LEN);
     for _ in 0..empty_slots {
         hist_bars.push(
-            col![
-                spacer(),
-                block(Len::Pct(100.), HAIR).fill(fade(Role::Ink, 0.12))
-            ]
-            .grow(1)
-            .min_w(0)
-            .h(Len::Pct(100.)),
+            col![spacer(), tone_box(Len::Pct(100.), HAIR, Tone::Hairline)]
+                .grow(1)
+                .min_w(0)
+                .h(Len::Pct(100.)),
         );
     }
     let danger = palette(LookSet::Kontra).danger;
     for i in 0..len {
         let pct = perf.history_cpu_at(i).max(0.);
-        let h_pct = f64::from(pct.clamp(2., 100.));
+        let h_pct = pct.clamp(2., 100.);
         let color = if pct >= 100. {
-            Fill::from(danger)
+            danger
         } else if pct >= 75. {
-            Fill::from(warning())
+            warning()
         } else {
-            Fill::from(accent())
+            accent()
         };
         hist_bars.push(
             col![
                 spacer(),
-                block(Len::Pct(100.), Len::Pct(h_pct as f32))
-                    .fill(color)
-                    .tip(format!("Block -{}: {:.1}% CPU", len - i, pct))
+                color_box(Len::Pct(100.), Len::Pct(h_pct), color).tip(format!(
+                    "Block -{}: {:.1}% CPU",
+                    len - i,
+                    pct
+                ))
             ]
             .grow(1)
             .min_w(0)
             .h(Len::Pct(100.)),
         );
     }
-    let history_graph = col![
+    let history_graph = vtight([
         row![
             section("64-Block CPU History"),
             spacer(),
-            caption(format!(
+            dim(format!(
                 "avg {:.1} µs ({:.1}%) · peak {:.1} µs ({:.1}%)",
                 perf.total_avg_us, perf.total_cpu_pct, perf.total_peak_us, perf.peak_cpu_pct
-            ))
-            .fill(secondary()),
+            )),
         ]
         .align(Align::Center)
         .w(Len::Pct(100.)),
-        row(hist_bars)
-            .gap(HAIR)
+        container::well(&t, [hhair(hist_bars).w(Len::Pct(100.)).h(CONTROL * 2.)])
             .pad(MARK)
             .w(Len::Pct(100.))
-            .h(CONTROL * 2.)
-            .fill(well())
             .a11y(kontra_design::a11y_role("CPU History Graph", "group", None)),
-    ]
-    .gap(TIGHT)
+    ])
     .w(Len::Pct(100.));
 
-    let t = theme_kit();
     container::card(
         &t,
         [
-            row![section("CPU Profiler & Diagnostics"), spacer(), counters]
-                .gap(SPACE)
-                .align(Align::Center)
-                .w(Len::Pct(100.)),
+            hstrip([section("CPU Profiler & Diagnostics"), spacer(), counters]).w(Len::Pct(100.)),
             stacked_bar,
-            col(legend_rows).gap(TIGHT * 0.5).w(Len::Pct(100.)),
+            vhair(legend_rows).w(Len::Pct(100.)),
             history_graph,
         ],
     )
@@ -268,7 +247,6 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     } else {
         format!("{} matching · {} retained", shown.len(), entries.len())
     };
-    let summary = caption(summary_text).fill(secondary());
     let mut rows = Vec::new();
     let mut toggled = None;
     for &(n, entry) in &shown {
@@ -279,21 +257,19 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         let open = v.report_open == Some(n);
         let first = entry.lines().next().unwrap_or_default().to_owned();
         let mut lines = vec![
-            row![
+            hstrip([
                 glyph(
                     if open { Icon::Down } else { Icon::Right },
                     TEXT,
-                    secondary()
+                    secondary(),
                 ),
                 glyph(Icon::Warning, TEXT, secondary()),
-                body(first.clone())
+                txt(first.clone())
                     .lines(1)
                     .min_w(0)
                     .grow(1)
                     .tip(entry.clone()),
-            ]
-            .gap(SPACE)
-            .align(Align::Center)
+            ])
             .h(CONTROL),
         ];
         let rest: Vec<&str> = entry.lines().skip(1).collect();
@@ -301,7 +277,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             lines.push(
                 row![
                     block(TEXT * 3., HAIR).shrink(0),
-                    caption(rest.join("\n")).fill(secondary()).grow(1).min_w(0)
+                    dim(rest.join("\n")).grow(1).min_w(0)
                 ]
                 .w(Len::Pct(100.))
                 .pad(kit::edges(0., SPACE, SPACE, 0.)),
@@ -326,22 +302,15 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         } else {
             "Everything loaded as written. Enable Developer to inspect latent details."
         };
-        caption(empty).fill(secondary()).pad(SPACE * 2.)
+        dim(empty).pad(SPACE * 2.)
     } else {
-        col(rows)
-            .gap(HAIR)
-            .w(Len::Pct(100.))
-            .scroll()
-            .id("report-list")
+        vhair(rows).w(Len::Pct(100.)).scroll().id("report-list")
     };
     col![
         profiler_view(&app.perf, app.stats.voices),
         kit::rule(),
         strip(tools),
-        row![search.el.w(TEXT * 24.).grow(0.), summary]
-            .gap(SPACE)
-            .align(Align::Center)
-            .pad((SPACE, TIGHT)),
+        hstrip([search.el.w(TEXT * 24.).grow(0.), dim(summary_text)]).pad((SPACE, TIGHT)),
         kit::rule(),
         list.min_h(0).grow(1),
     ]

@@ -1,22 +1,26 @@
 //! A part's mapping: filterable groups, key × velocity zone grid, stacked
 //! zones under the clicked cell, and picked-zone detail with audition.
 
+use std::hash::{Hash, Hasher};
+
 use kontra_design::{ZoneBox, mapping_grid_ranged};
 use morf::prelude::*;
 
 use super::rack::pan_text;
 use super::{Action, Part, View, Zone};
 use crate::keyboard::note_name;
-use crate::kit::{self, button, field, list_row, section};
-use crate::theme::{HAIR, SPACE, TEXT, TIGHT, part_color, secondary};
+use crate::kit::{
+    self, button, dim, dim_body, field, hstrip, htight, list_row, section, txt, vgroup, vhair,
+    vtight,
+};
+use crate::theme::{SPACE, TEXT, part_color};
 
 pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<Action>) -> El {
     if p.zones.is_empty() {
-        return col![
+        return vgroup([
             section("Mapping"),
-            body("This instrument maps no zones.").fill(secondary())
-        ]
-        .gap(SPACE)
+            dim_body("This instrument maps no zones."),
+        ])
         .align(Align::Start)
         .pad(SPACE);
     }
@@ -30,13 +34,10 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
     let grid = grid(ui, p, n, &shown, v, out);
     let under = under(ui, p, n, v);
     let detail = detail(ui, p, n, v, out);
-    col![
-        row![groups, col![grid, under].gap(SPACE).grow(1).min_w(0)]
-            .gap(SPACE)
-            .align(Align::Start),
-        detail
-    ]
-    .gap(SPACE)
+    vgroup([
+        hstrip([groups, vgroup([grid, under]).grow(1).min_w(0)]).align(Align::Start),
+        detail,
+    ])
     .w(Len::Pct(100.))
 }
 
@@ -76,8 +77,7 @@ fn groups(ui: &mut Ui, p: &Part, n: usize, v: &mut View) -> El {
         }
         rows.push(r.el);
     }
-    col(rows)
-        .gap(HAIR)
+    vhair(rows)
         .w(TEXT * 13.)
         .h(TEXT * 22.)
         .shrink(0)
@@ -118,8 +118,6 @@ fn grid(
     v: &mut View,
     out: &mut Vec<Action>,
 ) -> El {
-    use std::hash::{Hash, Hasher};
-
     let id = format!("part-{n}-map");
     let height = TEXT * 16.0;
     let buttons_now = !ui.last_buttons().is_empty();
@@ -183,30 +181,23 @@ fn grid(
             }
             out.push(Action::Audition { part: n, zone });
         }
-        col![
+        vtight([
             row![
-                caption(format!(
+                dim(format!(
                     "{} zones · {} groups",
                     p.zones.len(),
                     p.groups.len()
-                ))
-                .fill(secondary()),
+                )),
                 spacer(),
-                caption(format!("{}–{}", note_name(lo), note_name(hi))).fill(secondary()),
+                dim(format!("{}–{}", note_name(lo), note_name(hi))),
             ],
-            row![
-                col![
-                    caption("127").fill(secondary()),
-                    spacer(),
-                    caption("1").fill(secondary())
-                ]
-                .h(height)
-                .align(Align::End),
+            htight([
+                col![dim("127"), spacer(), dim("1")]
+                    .h(height)
+                    .align(Align::End),
                 map.tip("Click a zone to select and audition"),
-            ]
-            .gap(TIGHT),
-        ]
-        .gap(TIGHT)
+            ]),
+        ])
         .w(Len::Pct(100.))
     })
 }
@@ -222,7 +213,9 @@ fn under(ui: &mut Ui, p: &Part, n: usize, v: &mut View) -> El {
         cell.1
     ))];
     for z in holding(p, &all, cell) {
-        let Some(zone) = p.zones.get(z) else { continue };
+        let Some(zone) = p.zones.get(z) else {
+            continue;
+        };
         let at = format!(
             "{}–{} / {}–{}",
             note_name(zone.keys.0),
@@ -242,12 +235,12 @@ fn under(ui: &mut Ui, p: &Part, n: usize, v: &mut View) -> El {
         }
         rows.push(r.el);
     }
-    col(rows).gap(HAIR).w(Len::Pct(100.))
+    vhair(rows).w(Len::Pct(100.))
 }
 
 fn detail(ui: &mut Ui, p: &Part, n: usize, v: &View, out: &mut Vec<Action>) -> El {
     let Some((z, zone)) = v.mapping_zone.and_then(|z| Some((z, p.zones.get(z)?))) else {
-        return caption("Pick a zone on the grid to see it here.").fill(secondary());
+        return dim("Pick a zone on the grid to see it here.");
     };
     let play = button(ui, format!("part-{n}-audition"), "Audition", false);
     if play.changed {
@@ -261,15 +254,14 @@ fn detail(ui: &mut Ui, p: &Part, n: usize, v: &View, out: &mut Vec<Action>) -> E
         pan_text(zone.pan)
     );
     kit::strip(vec![
-        col![
-            body(zone.sample.clone())
+        vhair([
+            txt(zone.sample.clone())
                 .axes(&[("wght", kontra_design::WEIGHT_SEMIBOLD)])
                 .lines(1)
                 .min_w(0)
                 .tip(zone.sample.clone()),
-            caption(line).fill(secondary()),
-        ]
-        .gap(HAIR)
+            dim(line),
+        ])
         .align(Align::Start)
         .grow(1)
         .min_w(0),
