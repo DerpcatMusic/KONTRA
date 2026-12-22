@@ -2,6 +2,8 @@
 //! audio and MIDI from the system (moose-standalone). `--help` lists the
 //! device and buffer options.
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 fn has_flag(args: &[String], flag: &str) -> bool {
     let prefix = format!("{flag}=");
     args.iter()
