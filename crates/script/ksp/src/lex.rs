@@ -360,8 +360,14 @@ mod tests {
     fn a_real_may_end_in_its_point() {
         assert_eq!(toks("~t := 0.")[2], Tok::Real(0.0));
         assert_eq!(toks("(2.)")[1], Tok::Real(2.0));
-        assert_eq!(toks("1.and.2")[..2], [Tok::Int(1), Tok::P(P::BitAnd)]);
-        assert_eq!(toks("1...\n+ 2")[..2], [Tok::Int(1), Tok::P(P::Plus)]);
+        assert_eq!(
+            toks("1.and.2"),
+            [Tok::Int(1), Tok::P(P::BitAnd), Tok::Int(2), Tok::Eof]
+        );
+        assert_eq!(
+            toks("1...\n+ 2"),
+            [Tok::Int(1), Tok::P(P::Plus), Tok::Int(2), Tok::Eof]
+        );
     }
 
     #[test]
