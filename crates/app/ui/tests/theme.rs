@@ -17,6 +17,8 @@ fn a_theme_preset_applies_at_once_and_is_saved() {
     let mut app = about_app();
     app.view.sheet = Some(app::Sheet::Settings);
     settle(&mut ui, &mut app);
+    click(&mut ui, &mut app, "settings.tab.interface");
+    settle(&mut ui, &mut app);
     click(&mut ui, &mut app, "theme-preset");
     settle(&mut ui, &mut app);
     let mut actions = click(&mut ui, &mut app, "theme-preset/list/1");

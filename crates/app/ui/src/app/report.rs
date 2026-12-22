@@ -8,7 +8,8 @@ use morf::prelude::*;
 use super::{Action, App};
 use crate::kit::{
     self, Icon, Tone, button, color_box, container, dim, field, glyph, hhair, hstrip, htight,
-    ink_cap, on_raised, section, strip, tone_box, txt, vhair, vtight, warn_cap,
+    ink_cap, mono_cap, mono_dim, mono_warn_cap, on_raised, section, strip, tone_box, txt, vhair,
+    vtight,
 };
 use crate::theme::{CONTROL, HAIR, MARK, SPACE, TEXT, TIGHT, accent, secondary, warning};
 
@@ -26,9 +27,9 @@ fn stage_color(stage: PerfStage) -> Color {
 
 fn counter_pill(label: &str, value: String, alert: bool) -> El {
     let val = if alert {
-        warn_cap(value)
+        mono_warn_cap(value)
     } else {
-        ink_cap(value)
+        mono_cap(value)
     };
     on_raised(htight([section(label), val]).pad((SPACE, TIGHT))).shrink(0)
 }
@@ -55,7 +56,7 @@ fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
         counter_pill("XRUNs", perf.xrun_count.to_string(), perf.xrun_count > 0),
         counter_pill(
             "Clicks",
-            format!("{} (Δ {:.2})", perf.click_count, perf.max_delta),
+            format!("{} (d={:.2})", perf.click_count, perf.max_delta),
             perf.click_count > 0,
         ),
     ]);
@@ -95,13 +96,13 @@ fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
             hstrip([
                 color_box(SPACE, SPACE, stage_color(stage)).shrink(0),
                 ink_cap(stage.name()).w(TEXT * 11.).shrink(0),
-                dim(format!("avg {:>6.1} µs", sp.avg_us))
+                mono_dim(format!("avg {:>6.1} µs", sp.avg_us))
                     .w(TEXT * 8.)
                     .shrink(0),
-                dim(format!("peak {:>6.1} µs", sp.peak_us))
+                mono_dim(format!("peak {:>6.1} µs", sp.peak_us))
                     .w(TEXT * 8.)
                     .shrink(0),
-                ink_cap(format!("{:>5.1}%", sp.budget_pct))
+                mono_cap(format!("{:>5.1}%", sp.budget_pct))
                     .w(TEXT * 5.)
                     .shrink(0),
             ])
@@ -146,9 +147,9 @@ fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
     }
     let history_graph = vtight([
         row![
-            section("64-Block CPU History"),
+            section("64-block CPU history"),
             spacer(),
-            dim(format!(
+            mono_dim(format!(
                 "avg {:.1} µs ({:.1}%) · peak {:.1} µs ({:.1}%)",
                 perf.total_avg_us, perf.total_cpu_pct, perf.total_peak_us, perf.peak_cpu_pct
             )),
@@ -158,14 +159,14 @@ fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
         container::well(&t, [hhair(hist_bars).w(Len::Pct(100.)).h(CONTROL * 2.)])
             .pad(MARK)
             .w(Len::Pct(100.))
-            .a11y(kontra_design::a11y_role("CPU History Graph", "group", None)),
+            .a11y(kontra_design::a11y_role("CPU history graph", "group", None)),
     ])
     .w(Len::Pct(100.));
 
     container::card(
         &t,
         [
-            hstrip([section("CPU Profiler & Diagnostics"), spacer(), counters]).w(Len::Pct(100.)),
+            hstrip([section("CPU profiler & diagnostics"), spacer(), counters]).w(Len::Pct(100.)),
             stacked_bar,
             vhair(legend_rows).w(Len::Pct(100.)),
             history_graph,
@@ -262,8 +263,9 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
                     if open { Icon::Down } else { Icon::Right },
                     TEXT,
                     secondary(),
+                    false,
                 ),
-                glyph(Icon::Warning, TEXT, secondary()),
+                glyph(Icon::Warning, TEXT, secondary(), false),
                 txt(first.clone())
                     .lines(1)
                     .min_w(0)
@@ -313,4 +315,64 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         list.min_h(0).grow(1),
     ]
     .w(Len::Pct(100.))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_texts<'a>(el: &'a El, out: &mut Vec<(&'a str, Option<&'a str>)>) {
+        if let ElKind::Text(t) = &el.kind {
+            let face = el
+                .rare
+                .as_ref()
+                .and_then(|r| r.font.as_ref())
+                .map(|f| f.family.as_ref());
+            out.push((t.as_str(), face));
+        }
+        for c in &el.children {
+            collect_texts(c, out);
+        }
+    }
+
+    #[test]
+    fn profiler_readouts_use_mono_font_and_safe_delta_label() {
+        let mut perf = PerfSnapshot {
+            budget_us: 2667.0,
+            total_avg_us: 123.4,
+            total_peak_us: 456.7,
+            click_count: 2,
+            max_delta: 0.42,
+            blocks: 1,
+            ..PerfSnapshot::default()
+        };
+        perf.stages[0].avg_us = 12.5;
+        perf.stages[0].peak_us = 25.0;
+        let tree = profiler_view(&perf, 0);
+        let mut texts = Vec::new();
+        collect_texts(&tree, &mut texts);
+
+        for (t, _) in &texts {
+            assert!(
+                !t.contains('Δ'),
+                "profiler readout must not use missing glyph 'Δ': {t:?}"
+            );
+        }
+        let has_delta = texts
+            .iter()
+            .any(|(t, face)| t.contains("d=0.42") && face.is_some_and(|f| f.contains("Mono")));
+        assert!(
+            has_delta,
+            "click delta must render as Mono 'd=0.42': {texts:?}"
+        );
+
+        let us_labels: Vec<_> = texts.iter().filter(|(t, _)| t.contains("µs")).collect();
+        assert!(!us_labels.is_empty(), "expected µs readouts in profiler");
+        for (t, face) in us_labels {
+            assert!(
+                face.is_some_and(|f| f.contains("Mono")),
+                "µs readout {t:?} must use Geist Mono face, got {face:?}"
+            );
+        }
+    }
 }

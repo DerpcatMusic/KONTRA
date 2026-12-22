@@ -120,17 +120,17 @@ pub const MIXER_FX_KNOB_SIZE: f32 = TEXT * 2.25;
 
 // Ultra-thin stepped mixer console tokens (all derived from TEXT/CONTROL/spacing).
 /// Parent instrument strip width (narrow).
-pub const MIXER_PARENT_W: f32 = TEXT * 4.5 + TIGHT;
+pub const MIXER_PARENT_W: f32 = 60.0;
 /// Child sub-mixer strip width (narrow, stepped slimmer than parent).
-pub const MIXER_CHILD_W: f32 = TEXT * 4.5;
+pub const MIXER_CHILD_W: f32 = 52.0;
 /// Rack console channel (`Ch 1`..`Ch 16`) width (narrow).
-pub const MIXER_CONSOLE_W: f32 = TEXT * 4.5 + TIGHT;
+pub const MIXER_CONSOLE_W: f32 = 60.0;
 /// Master strip width (narrow; vertical name + dB tick rail + meter).
-pub const MIXER_MASTER_W: f32 = TEXT * 6.0 + TIGHT;
+pub const MIXER_MASTER_W: f32 = 76.0;
 /// Extra width added to every strip in Wide mode.
 pub const MIXER_WIDE_EXTRA: f32 = TEXT * 1.5;
 /// Compact top strip cap (parent chevron + count, console remove, master tag).
-pub const MIXER_HEADER_H: f32 = TEXT + NOTCH;
+pub const MIXER_HEADER_H: f32 = 16.0;
 /// Physical height step-down for child strips beneath their parent's top edge.
 pub const MIXER_CHILD_STEP: f32 = MIXER_HEADER_H;
 /// Maximum visible FX/send slot rows before collapsing into `+N` overflow.
@@ -160,13 +160,13 @@ pub const MIXER_ROUTE_H: f32 = TEXT + TIGHT;
 /// Width of the inline send label beside a compact horizontal send bar.
 pub const MIXER_SEND_LABEL_W: f32 = TEXT * 2.0;
 /// Width of the inline square Mono/Stereo mode toggle button.
-pub const MIXER_MODE_BTN_W: f32 = TEXT - HAIR;
+pub const MIXER_MODE_BTN_W: f32 = 12.0;
 /// Width of the inline square FX overflow `+` / `+N` trigger button.
 pub const MIXER_OVERFLOW_BTN_W: f32 = TEXT * 1.5;
 /// Width of the hoisted FX/send overflow popover.
 pub const MIXER_OVERFLOW_POPUP_W: f32 = TEXT * 15.0;
 /// Square LED pip side inside an insert slot.
-pub const MIXER_LED_SIZE: f32 = TIGHT + HAIR;
+pub const MIXER_LED_SIZE: f32 = 4.0;
 /// Square LED slot container width inside an insert slot.
 pub const MIXER_LED_BOX_W: f32 = MIXER_LED_SIZE + NOTCH;
 /// Square menu chevron button width inside an insert slot.
@@ -906,6 +906,7 @@ pub fn kit() -> morf_kit::Tokens {
         title: TITLE,
     };
     t.size.control = CONTROL;
+    t.size.line = CONTROL;
     t.size.knob = CONTROL / 1.25;
     t.fonts.body = default_font();
     t.fonts.head = head_font();

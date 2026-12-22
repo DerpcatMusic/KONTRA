@@ -248,7 +248,7 @@ fn shelf_chip(
     let tint = if active { ink() } else { secondary() };
     let mut parts = Vec::new();
     if let Some(ic) = icon {
-        parts.push(glyph(ic, SMALL, tint));
+        parts.push(glyph(ic, SMALL, tint, active));
     }
     if !label_text.is_empty() {
         parts.push(
@@ -570,7 +570,7 @@ pub(super) fn scan_folder(f: &super::LibraryFolder, control: Option<El>) -> El {
     if !f.status.is_empty() {
         lines.push(if f.problem {
             htight([
-                glyph(Icon::Warning, TEXT, Fill::from(warning())).shrink(0),
+                glyph(Icon::Warning, TEXT, Fill::from(warning()), false).shrink(0),
                 warn_cap(f.status.clone()).wrap_text().min_w(0).grow(1),
             ])
         } else {

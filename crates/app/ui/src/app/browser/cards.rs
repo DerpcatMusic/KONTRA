@@ -121,7 +121,7 @@ pub(super) fn card(
     if protection.is_protected() {
         let icon_size = if small { SMALL * 0.95 } else { TEXT * 0.95 };
         top_badges.push(card_pill(
-            glyph(Icon::Lock, icon_size, Fill::from(amber())),
+            glyph(Icon::Lock, icon_size, Fill::from(amber()), false),
             MARK,
         ));
     }
@@ -598,7 +598,7 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         head_items.push(
             card_pill(
                 htight([
-                    glyph(Icon::Lock, SMALL * 0.85, Fill::from(amber())),
+                    glyph(Icon::Lock, SMALL * 0.85, Fill::from(amber()), false),
                     tinted(system.clone(), Type::Caption, amber())
                         .text_size(SMALL * 0.85)
                         .lines(1)
@@ -634,7 +634,7 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         (true, super::super::Protection::Protected { system, detail }) if l.presets.is_empty() => {
             vtight([
                 htight([
-                    glyph(Icon::Lock, TEXT, Fill::from(amber())),
+                    glyph(Icon::Lock, TEXT, Fill::from(amber()), false),
                     tinted(
                         format!("Protected library ({system})"),
                         Type::Label,
@@ -672,7 +672,7 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
 
 fn folder_row(id: &str, name: &str, path: &[String], count: usize) -> El {
     hstrip([
-        glyph(Icon::Folder, TEXT, secondary()),
+        glyph(Icon::Folder, TEXT, secondary(), false),
         txt(name)
             .text_size(TEXT + HAIR)
             .axes(&[("wght", kontra_design::WEIGHT_SEMIBOLD)])
@@ -696,7 +696,7 @@ fn back_row(id: &str, library: &str, path: &[String]) -> El {
         return spacer();
     };
     let parent = parents.last().map_or(library, String::as_str);
-    let mut parts = vec![glyph(Icon::Left, TEXT, secondary())];
+    let mut parts = vec![glyph(Icon::Left, TEXT, secondary(), false)];
     if parents.len() > 1 {
         parts.push(dim("\u{2026} \u{203a}").shrink(0));
     }

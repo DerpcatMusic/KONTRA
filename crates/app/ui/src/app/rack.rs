@@ -545,10 +545,12 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
             fold.el
         },
         name,
-        preset.el.w(TEXT * 16.).min_w(CONTROL * 4.).shrink(1),
-        prev.el,
-        next.el,
     ];
+    let preset_box = preset.el.w(TEXT * 12.).min_w(CONTROL * 4.).shrink(1);
+    let preset_nav = hhair([prev.el, preset_box, next.el])
+        .shrink(1)
+        .min_w(CONTROL * 4.);
+    items.push(preset_nav);
     if let Some(save) = &save {
         items.push(save.el.clone());
     }
@@ -572,9 +574,14 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
     if let Some(tempo_el) = tempo_el {
         items.extend([tempo_el, output, vol_pair]);
     } else {
-        items.extend([
-            ch.el, output, pan.el, vol_pair, tune.el, solo_mute, dot, more.el, close.el,
-        ]);
+        let secondary_wide =
+            htight([ch.el.clone(), output.clone(), pan.el.clone(), tune.el]).shrink(0);
+        let secondary_med = htight([ch.el.clone(), output.clone(), pan.el]).shrink(0);
+        let secondary_compact = htight([ch.el, output]).shrink(0);
+        let secondary = fits![secondary_wide, secondary_med, secondary_compact, spacer()]
+            .shrink(1)
+            .min_w(0);
+        items.extend([secondary, vol_pair, solo_mute, dot, more.el, close.el]);
     }
     if !app.single && kit::toggle(ui, menu, &id("more"), more.changed) {
         let mut more_items: Vec<&str> = edits.to_vec();
@@ -658,15 +665,17 @@ fn tabs(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         .get(p.articulation)
         .map(|a| a.0.clone())
         .unwrap_or_default();
-    items.push(
-        dim(art.clone())
-            .lines(1)
-            .min_w(0)
-            .shrink(1)
-            .grow(1)
-            .pad((SPACE, 0.))
-            .tip(art),
-    );
+    items.push(spacer());
+    if !art.is_empty() {
+        items.push(
+            dim(art.clone())
+                .lines(1)
+                .min_w(0)
+                .shrink(1)
+                .pad((SPACE, 0.))
+                .tip(art),
+        );
+    }
     if !p.needs.is_empty() {
         let id = format!("part-{n}-needs");
         let r = icon_button(
@@ -753,6 +762,7 @@ fn foot(ui: &mut Ui, app: &mut App) -> El {
             } else {
                 crate::theme::secondary()
             },
+            false,
         ),
         text,
     ])

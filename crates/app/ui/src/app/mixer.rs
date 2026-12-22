@@ -7,7 +7,7 @@
 
 use kontra_design::{
     a11y_button, a11y_role, activated, edges, fade, mixer_floor, patch_aux_bg, patch_child_bg,
-    patch_ctrl_bg, patch_edge, patch_parent_bg, patch_slot_active_bg, patch_slot_bg, place_at,
+    patch_ctrl_bg, patch_parent_bg, patch_slot_active_bg, patch_slot_bg, place_at,
 };
 use kontra_protocol::mixer::{
     ChannelMode, ChannelRoute, ConsoleChannel, ConsoleTarget, FxParam, InsertSlot, MixerRack,
@@ -28,7 +28,7 @@ use crate::theme::{
     MIXER_METER_W_STRIP, MIXER_MODE_BTN_W, MIXER_OVERFLOW_BTN_W, MIXER_OVERFLOW_POPUP_W,
     MIXER_PAN_H, MIXER_PARENT_W, MIXER_ROUTE_H, MIXER_SEND_LABEL_W, MIXER_SM_H,
     MIXER_TOOLBAR_RULE_H, MIXER_VLABEL_W, MIXER_WIDE_EXTRA, MIXER_WORK_MIN, NOTCH, RADIUS_NONE,
-    SMALL, SPACE, TEXT, TIGHT, accent, hairline, ink, lift, raised, secondary, surface, well,
+    SMALL, SPACE, TEXT, TIGHT, accent, ink, lift, raised, secondary, surface, well,
 };
 
 /// Unified mixer meter range across every strip including Master.
@@ -43,6 +43,7 @@ const SEND_FLOOR_DB: f64 = -60.0;
 #[derive(Clone, Copy)]
 struct Layout {
     content_h: f32,
+    max_fx_h: f32,
     parent_w: f32,
     child_w: f32,
     console_w: f32,
@@ -52,10 +53,11 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(wide: bool, content_h: f32) -> Self {
+    fn new(wide: bool, content_h: f32, max_fx_h: f32) -> Self {
         let extra = if wide { MIXER_WIDE_EXTRA } else { 0.0 };
         Self {
             content_h,
+            max_fx_h,
             parent_w: MIXER_PARENT_W + extra,
             child_w: MIXER_CHILD_W + extra,
             console_w: MIXER_CONSOLE_W + extra,
@@ -65,8 +67,8 @@ impl Layout {
         }
     }
 
-    fn fx_and_fader(self, rows: usize) -> (f32, f32) {
-        let fx_h = fx_height(rows.clamp(1, MIXER_FX_MAX_ROWS));
+    fn fx_and_fader(self) -> (f32, f32) {
+        let fx_h = self.max_fx_h;
         let fader_h = (self.content_h - fx_h).max(MIXER_METER_MIN_H);
         (fx_h, fader_h)
     }
@@ -133,13 +135,6 @@ impl StripStyle {
             Self::PatchParent(p) | Self::PatchChild(p, _) => patch_ctrl_bg(p),
         }
     }
-
-    fn edge(self) -> Fill {
-        match self {
-            Self::Neutral => hairline(),
-            Self::PatchParent(p) | Self::PatchChild(p, _) => patch_edge(p),
-        }
-    }
 }
 
 /// The docked mixer's resize edge, panel, and hoisted overlays (context menus,
@@ -178,7 +173,7 @@ pub(super) fn dock(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Option<
         (app.view.mixer_height > 0.).then(|| (app.view.mixer_height as f32).clamp(min_h, max_h));
     let content_h =
         (target.unwrap_or(default_h) - MIXER_CHROME_BASE).max(max_fx_h + MIXER_METER_MIN_H);
-    let lay = Layout::new(app.view.mixer_wide, content_h);
+    let lay = Layout::new(app.view.mixer_wide, content_h, max_fx_h);
     let mut overlays = Vec::new();
     let panel = view(ui, app, lay, &mut overlays, out)
         .w(Len::Pct(100.))
@@ -418,8 +413,7 @@ fn master_channel(
     out: &mut Vec<Action>,
 ) -> El {
     let style = StripStyle::neutral();
-    let (fx_h, fader_h) =
-        lay.fx_and_fader(console_fx_rows(&app.console.master, &app.console.kinds));
+    let (fx_h, fader_h) = lay.fx_and_fader();
     let master_fx = console_effects(
         ui,
         &mut app.view.menu,
@@ -715,7 +709,7 @@ fn channel(
             secondary()
         };
         row![
-            kit::glyph(icon, MICRO, fg.clone()),
+            kit::glyph(icon, MICRO, fg.clone(), false),
             caption(strip_count.to_string())
                 .text_size(MICRO)
                 .fill(fg)
@@ -741,9 +735,10 @@ fn channel(
         None => block(Len::Pct(100.), MIXER_HEADER_H).shrink(0),
     };
 
-    // Parent strips carry no FX bay, so the meter reclaims `content_h` plus
-    // the omitted FX gap (`NOTCH`), locking bottom edges pixel-for-pixel.
-    let fader_h = (lay.content_h + NOTCH).max(MIXER_METER_MIN_H);
+    // Use the dock-wide `max_fx_h` spacer so pan bars, faders, and 0 dB
+    // baselines align uniformly across every Part, Bus, Ch, and Master strip.
+    let (fx_h, fader_h) = lay.fx_and_fader();
+    let fx_spacer = block(Len::Pct(100.), fx_h).shrink(0);
 
     let mut pan_val = p.pan;
     let pan_w = (lay.parent_w - NOTCH * 2.0).max(MIXER_VLABEL_W);
@@ -871,7 +866,7 @@ fn channel(
         overlays.push(m.el.overlay());
     }
 
-    col![header, pan_resp.el, meter_row, sm_row, route_row]
+    col![header, fx_spacer, pan_resp.el, meter_row, sm_row, route_row]
         .gap(NOTCH)
         .align(Align::Stretch)
         .pad(NOTCH)
@@ -972,7 +967,7 @@ fn bus_channel(
     let editable = bus_id.is_some() && strip.read_only_reason.is_none();
     let is_mono = strip.mode == ChannelMode::Mono;
 
-    let (fx_h, fader_h) = lay.fx_and_fader(fx_rows(strip, kinds));
+    let (fx_h, fader_h) = lay.fx_and_fader();
     let fx_bay = patch_effects(
         ui,
         menu,
@@ -1442,7 +1437,7 @@ fn console_channel(
         .shrink(0),
     };
 
-    let (fx_h, fader_h) = lay.fx_and_fader(console_fx_rows(ch, &app.console.kinds));
+    let (fx_h, fader_h) = lay.fx_and_fader();
     let fx_bay = console_effects(
         ui,
         &mut app.view.menu,
@@ -1803,13 +1798,14 @@ fn secondary_hit(ui: &Ui, ids: &[&str]) -> bool {
 
 /// Crisp square live dB readout badge anchored directly above the active fader.
 fn live_db_badge(anchor_id: &str, text: &str) -> El {
-    row![
-        caption(text.to_owned())
+    kit::container::popover(
+        &kontra_design::kit(),
+        [caption(text.to_owned())
             .text_size(MICRO)
             .fill(ink())
             .axes(&[("wght", kontra_design::WEIGHT_SEMIBOLD)])
-            .lines(1),
-    ]
+            .lines(1)],
+    )
     .align(Align::Center)
     .justify(Justify::Center)
     .pad(edges(
@@ -1819,8 +1815,6 @@ fn live_db_badge(anchor_id: &str, text: &str) -> El {
         MIXER_LIVE_DB_PAD_X,
     ))
     .radius(RADIUS_NONE)
-    .fill(lift(3))
-    .stroke(hairline(), HAIR)
     .pin(Pin::to(anchor_id).above().align_center().gap(NOTCH))
     .overlay()
     .pass_through()
@@ -1990,13 +1984,11 @@ fn console_effects(
                 ));
             }
             overlays.push(
-                col(pop_rows)
+                kit::container::popover(&kontra_design::kit(), pop_rows)
                     .gap(MIXER_FX_GAP)
                     .pad(TIGHT)
                     .w(MIXER_OVERFLOW_POPUP_W)
                     .radius(RADIUS_NONE)
-                    .fill(lift(2))
-                    .stroke(hairline(), HAIR)
                     .pin(Pin::to(&more_id).above().align_center().gap(NOTCH))
                     .overlay()
                     .id(format!("{more_id}-popup")),
@@ -2314,13 +2306,11 @@ fn patch_effects(
                 ));
             }
             overlays.push(
-                col(pop_rows)
+                kit::container::popover(&kontra_design::kit(), pop_rows)
                     .gap(MIXER_FX_GAP)
                     .pad(TIGHT)
                     .w(MIXER_OVERFLOW_POPUP_W)
                     .radius(RADIUS_NONE)
-                    .fill(lift(2))
-                    .stroke(hairline(), HAIR)
                     .pin(Pin::to(&more_id).above().align_center().gap(NOTCH))
                     .overlay()
                     .id(format!("{more_id}-popup")),
@@ -2969,18 +2959,20 @@ pub(super) fn fx_popup(
             .id("fx-micro-knobs-scroll")
     };
 
-    let card = col![
-        header,
-        tools,
-        rule(),
-        body.fill(well()).stroke(hairline(), HAIR)
-    ]
+    let t = kontra_design::kit();
+    let card = kit::container::popover(
+        &t,
+        [
+            header,
+            tools,
+            rule(),
+            kit::container::well(&t, [body]).pad(0.0),
+        ],
+    )
     .gap(TIGHT)
     .pad(TIGHT)
     .w(MIXER_FX_PANEL_W)
     .radius(RADIUS_NONE)
-    .fill(raised())
-    .stroke(hairline(), HAIR)
     .pin(Pin::to(pin_anchor).above().align_center().gap(TIGHT))
     .overlay()
     .id("fx-micro-panel");
@@ -3096,6 +3088,7 @@ fn insert_pill(
                 Icon::Down,
                 MICRO,
                 if menu_hovered { ink() } else { secondary() },
+                false,
             )
             .centered()
         } else {
@@ -3127,7 +3120,6 @@ fn insert_pill(
         .w(Len::Pct(100.))
         .radius(RADIUS_NONE)
         .fill(bg)
-        .when(open, |e| e.stroke(style.edge(), HAIR))
         .shrink(0)
 }
 

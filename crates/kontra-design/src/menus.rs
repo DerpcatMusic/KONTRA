@@ -327,7 +327,7 @@ fn trigger_menu_parts(
 
     let mut cells = Vec::with_capacity(3);
     if let Some(ic) = leading {
-        cells.push(glyph(ic, TEXT, tint.clone()));
+        cells.push(glyph(ic, TEXT, tint.clone(), false));
     }
     if !label_text.is_empty() {
         let lbl = ink_cap(label_text.to_owned()).lines(1).min_w(0);
@@ -337,6 +337,7 @@ fn trigger_menu_parts(
         if is_open { Icon::Up } else { Icon::Down },
         SMALL * 0.9,
         tint,
+        false,
     ));
 
     let face = htight(cells)

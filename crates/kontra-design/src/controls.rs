@@ -11,7 +11,7 @@ use morf_kit_entry::{EntryOpts, EntryState};
 use crate::icons::{Icon, glyph};
 use crate::layout::{
     Response, a11y_button, a11y_role, activated, color_box, dim, focus_ring, hhair, hstrip, htight,
-    on_plane, vgroup, warn_cap,
+    mono_dim, mono_warn_cap, on_plane, vgroup,
 };
 use crate::tokens::{
     CONTROL, HAIR, LookSet, MIXER_FX_KNOB_SIZE, SPACE, TEXT, TIGHT, WEIGHT_SEMIBOLD, edges, hex,
@@ -132,7 +132,7 @@ pub fn accent_button(ui: &mut Ui, id: impl Into<Id>, label_text: &str) -> Respon
     let changed = activated(ui, id.as_str());
     let el = row![
         label(&kit(), label_text)
-            .ty(Type::Caption)
+            .ty(Type::Label)
             .tone(Tone::OnAccent)
             .el()
             .lines(1)
@@ -181,7 +181,7 @@ pub fn icon_button(
     } else {
         secondary()
     };
-    let el = stack![glyph(ic, TEXT + TIGHT, fg).centered()]
+    let el = stack![glyph(ic, TEXT + TIGHT, fg, on).centered()]
         .size(CONTROL, CONTROL)
         .when(!name.is_empty(), |e| e.tip(name.to_owned()));
     Response {
@@ -244,8 +244,8 @@ pub fn latch(
     .align(Align::Center)
     .justify(Justify::Center)
     .pad((TIGHT * 1.5, 0.0))
-    .min_w(CONTROL * 0.8)
-    .h(CONTROL * 0.8)
+    .min_w(CONTROL)
+    .h(CONTROL)
     .tip(name.to_owned());
     let el = if on {
         inner
@@ -256,6 +256,71 @@ pub fn latch(
     Response {
         changed,
         el: control_chrome(ui, id, el, control_emph(on), a11y),
+    }
+}
+
+struct BoolVal<'a> {
+    id: String,
+    name: &'a str,
+    value: &'a mut bool,
+    changed: bool,
+}
+
+impl Value for BoolVal<'_> {
+    fn id(&self) -> String {
+        self.id.clone()
+    }
+    fn name(&self) -> String {
+        self.name.to_owned()
+    }
+    fn norm(&self) -> f64 {
+        if *self.value { 1.0 } else { 0.0 }
+    }
+    fn default_norm(&self) -> f64 {
+        0.0
+    }
+    fn text(&self) -> String {
+        if *self.value { "On" } else { "Off" }.to_owned()
+    }
+    fn begin(&mut self) {}
+    fn set(&mut self, norm: f64) {
+        let next = norm >= 0.5;
+        if next != *self.value {
+            *self.value = next;
+            self.changed = true;
+        }
+    }
+    fn end(&mut self) {}
+}
+
+/// Neutral Studio/Spectrum 2 boolean switch toggle (`CONTROL` = 24 px height)
+/// backed directly by `morf_kit_controls::toggle`.
+pub fn switch_toggle(
+    ui: &mut Ui,
+    id: impl Into<Id>,
+    label_text: &str,
+    name: &str,
+    on: bool,
+) -> Response<bool> {
+    let id = id.into();
+    let t = kit();
+    let mut state = on;
+    let mut v = BoolVal {
+        id: id.as_str().to_owned(),
+        name,
+        value: &mut state,
+        changed: false,
+    };
+    let el = morf_kit_controls::toggle(ui, &t, &mut v)
+        .label(label_text)
+        .style(morf_kit_controls::ToggleStyle::neutral())
+        .w(CONTROL * 2.0)
+        .el()
+        .tip(name.to_owned())
+        .shrink(0);
+    Response {
+        changed: v.changed,
+        el,
     }
 }
 
@@ -641,7 +706,7 @@ pub fn nudge(
         .tip(label_text.to_owned());
     Response {
         changed: v.changed,
-        el: hhair([glyph(ic, TEXT, secondary()), ctrl]).shrink(0),
+        el: hhair([glyph(ic, TEXT, secondary(), false), ctrl]).shrink(0),
     }
 }
 
@@ -676,7 +741,12 @@ pub fn field(ui: &mut Ui, id: impl Into<Id>, hint: &str, value: &mut String) -> 
                 .pass_through(),
         );
     }
-    let search_icon = glyph(Icon::Search, TEXT, if empty { secondary() } else { ink() });
+    let search_icon = glyph(
+        Icon::Search,
+        TEXT,
+        if empty { secondary() } else { ink() },
+        false,
+    );
     let mut parts = vec![search_icon, stack(body_layers).grow(1.0).min_w(0)];
     if !empty && let Some(btn) = clear_btn {
         parts.push(btn);
@@ -741,9 +811,9 @@ pub fn cpu_bar(_ui: &mut Ui, id: impl Into<Id>, cpu_us: f32) -> El {
         .shrink(0)
         .id(id);
     let readout = if hot {
-        warn_cap(format!("{cpu_us:.1} µs"))
+        mono_warn_cap(format!("{cpu_us:.1} µs"))
     } else {
-        dim(format!("{cpu_us:.1} µs"))
+        mono_dim(format!("{cpu_us:.1} µs"))
     };
     htight([bar, readout.lines(1).shrink(0)]).tip(format!(
         "Script slot CPU: {cpu_us:.1} µs/block (500 µs budget)"

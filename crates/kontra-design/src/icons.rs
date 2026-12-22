@@ -185,11 +185,12 @@ impl Icon {
 }
 
 /// Renders `icon` at `size` logical pixels in `ink` (Spectrum 2 font glyph when
-/// available, otherwise KONTRA vector `art`).
+/// available, otherwise KONTRA vector `art`). When `active` is true, stateful
+/// Spectrum 2 glyphs (such as [`Icon::Star`]) switch to their filled pair.
 #[must_use]
-pub fn glyph(ic: Icon, size: f32, ink: Fill) -> El {
+pub fn glyph(ic: Icon, size: f32, ink: Fill, active: bool) -> El {
     let color = resolve_fill(&ink);
-    if let Some(s2) = ic.to_s2(false) {
+    if let Some(s2) = ic.to_s2(active) {
         return s2_glyph(&kit(), s2, color, size).shrink(0);
     }
     let t = kit_with_ink(color);
@@ -208,5 +209,7 @@ mod tests {
                 "{ic:?} must have either a Spectrum 2 icon or vector shapes"
             );
         }
+        assert_eq!(Icon::Star.to_s2(false), Some(S2Icon::Star));
+        assert_eq!(Icon::Star.to_s2(true), Some(S2Icon::StarFilled));
     }
 }

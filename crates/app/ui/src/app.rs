@@ -987,8 +987,11 @@ fn main(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         return rack::view(ui, app, out).w(Len::Pct(100.)).h(Len::Pct(100.));
     }
     let mut tabs = vec![block(SPACE, HAIR).shrink(0)];
-    for (which, label) in [(Tab::Rack, "Rack"), (Tab::Report, "Report")] {
-        let t = tab(ui, format!("tab-{label}"), label, app.view.tab == which);
+    for (which, label, id) in [
+        (Tab::Rack, "Rack", "tab-Rack"),
+        (Tab::Report, "Load Report", "tab-Report"),
+    ] {
+        let t = tab(ui, id, label, app.view.tab == which);
         if t.changed {
             app.view.tab = which;
         }
@@ -1011,7 +1014,7 @@ fn main(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
 pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>) -> El {
     if !app.bpm_editable {
         return htight([
-            kit::glyph(Icon::Clock, TEXT, secondary()),
+            kit::glyph(Icon::Clock, TEXT, secondary(), false),
             mono_cap(format!("{:.0} BPM", app.bpm))
                 .lines(1)
                 .reserve("000 BPM")
@@ -1078,7 +1081,7 @@ pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>)
     }
     response.el = response.el.w(TEXT * 4.5).h(CONTROL * 0.85).shrink(0);
     htight([
-        kit::glyph(Icon::Clock, TEXT, secondary()),
+        kit::glyph(Icon::Clock, TEXT, secondary(), false),
         response.el,
         dim("BPM").lines(1).shrink(0),
     ])

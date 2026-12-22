@@ -16,7 +16,7 @@ use morf_kit_shell::{
 use super::{Action, App, Presentation, SCALES, Sheet};
 use crate::kit::{
     self, Icon, button, color_picker_popup, color_swatch, dialog_frame, dim, hstrip, htight,
-    icon_button, latch, mono_cap, txt, vgroup,
+    icon_button, mono_cap, switch_toggle, txt, vgroup,
 };
 use crate::theme::{self, CONTROL, HAIR, INSET, Look, SPACE, TEXT, TOKENS};
 use kontra_design::activated;
@@ -77,35 +77,38 @@ const fn modal_for_sheet(sheet: Sheet) -> Option<ShellModal> {
     }
 }
 
-fn settings_body(
+fn settings_tabs(
     ui: &mut Ui,
     t: &morf_kit::Tokens,
     app: &mut App,
     out: &mut Vec<Action>,
     floating: &mut Option<El>,
-) -> El {
-    let gap = || block(0., SPACE).shrink(0);
-    let left = vgroup([
-        library(ui, t, app, out, floating),
-        gap(),
-        midi(ui, app, out),
-        gap(),
-        privacy(ui, t, app, out),
-        gap(),
-        about(ui, app),
-    ])
-    .flex(1)
-    .min_w(0);
-    let right = vgroup([
+) -> Vec<SettingsTab> {
+    let lib_el = library(ui, t, app, out, floating);
+    let iface_el = vgroup([
         interface(ui, app, out, floating),
-        gap(),
+        block(0., SPACE).shrink(0),
         appearance(ui, t, app, out, floating),
     ])
-    .flex(1)
+    .align(Align::Stretch)
     .min_w(0);
-    hstrip([left, block(INSET * 1.5, 0.).shrink(0), right])
-        .align(Align::Stretch)
-        .pad(kit::edges(0., SPACE * 1.5, 0., 0.))
+    let midi_el = midi(ui, app, out);
+    let privacy_el = privacy(ui, t, app, out);
+    vec![
+        SettingsTab::new("library", "Library", lib_el),
+        SettingsTab::new("interface", "Interface & Theme", iface_el),
+        SettingsTab::new("midi", "MIDI & Output", midi_el),
+        SettingsTab::new("privacy", "Privacy", privacy_el),
+    ]
+}
+
+fn settings_spec(tabs: Vec<SettingsTab>) -> SettingsSpec<'static> {
+    let mut spec = SettingsSpec::new("settings");
+    spec.layout = SettingsLayout::Sidebar;
+    spec.welded_sidebar = true;
+    spec.show_common_tab = false;
+    spec.custom_tabs = tabs;
+    spec
 }
 
 fn library(
@@ -121,7 +124,7 @@ fn library(
     out.extend(rescan.changed.then_some(Action::Refresh));
     let choose = button(ui, "snapshot-folder", "Choose…", false);
     out.extend(choose.changed.then_some(Action::ChooseSnapshotFolder));
-    let mut rows = Vec::new();
+    let mut folder_rows = Vec::new();
     for (n, f) in app.folders.iter().enumerate() {
         let menu_id = format!("folder-actions-{n}");
         let was_open = app.view.menu.as_deref() == Some(menu_id.as_str());
@@ -157,11 +160,18 @@ fn library(
         );
         out.extend(remove.changed.then_some(Action::RemoveFolder(n)));
         let controls = htight([actions_btn.el, remove.el]).shrink(0);
-        rows.push(super::browser::scan_folder(f, Some(controls)).id(format!("folder-{n}")));
+        folder_rows.push(super::browser::scan_folder(f, Some(controls)).id(format!("folder-{n}")));
     }
     if app.folders.is_empty() {
-        rows.push(dim("No folders yet"));
+        folder_rows.push(dim("No folders yet"));
     }
+    let folder_list = kit::container::well(t, [kit::vhair(folder_rows).align(Align::Stretch)])
+        .pad(SPACE * 0.5)
+        .max_h(CONTROL * 9.0)
+        .scroll_y()
+        .align(Align::Stretch)
+        .id("settings-folder-list");
+    let mut rows = vec![folder_list];
     rows.push(hstrip([spacer(), rescan.el, add.el]).w(Len::Pct(100.)));
     let (path, found) = &app.snapshot_folder;
     let (said, tip) = match found {
@@ -282,25 +292,31 @@ fn appearance(
         look = l;
     }
     let mut tint = f64::from(look.tint());
-    let slider = kit::slider(
+    let tint_pct = format!("{:.0}%", (tint * 100.0).round());
+    let slider_ctrl = kit::slider(
         ui,
         "theme-tint",
         "How far the greys lean toward the accent",
         &mut tint,
         0.0..=1.0,
         0.,
-        (TEXT * 10., CONTROL * 0.8),
+        (TEXT * 10., CONTROL),
     );
-    if slider.changed {
+    if slider_ctrl.changed {
         look = look.with_tint(tint as f32);
     }
+    let tint_well = kit::container::well(t, [slider_ctrl.el])
+        .pad(0.0)
+        .h(CONTROL)
+        .shrink(0);
+    let tint_readout = mono_cap(tint_pct).reserve("100%").lines(1).shrink(0);
     let reset = button(ui, "theme-reset", "Reset", false);
     if reset.changed {
         look = Look::GRAPHITE;
     }
     let mut rows = vec![
         line("Theme", hstrip([preset_el, reset.el])),
-        line("Tint", slider.el),
+        line("Tint", htight([tint_well, tint_readout])),
     ];
     for (key, label_text) in TOKENS {
         let id = format!("theme-{key}");
@@ -332,7 +348,7 @@ fn appearance(
 
 fn midi(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let on = |b: bool| if b { "On" } else { "Off" };
-    let thru = latch(
+    let thru = switch_toggle(
         ui,
         "settings-thru",
         on(app.midi_thru),
@@ -343,14 +359,14 @@ fn midi(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         app.midi_thru = !app.midi_thru;
         out.push(Action::MidiThru(app.midi_thru));
     }
-    let next = latch(
+    let next = switch_toggle(
         ui,
         "settings-next-channel",
         on(app.next_channel),
         "A new part listens on the lowest MIDI channel no other part has",
         app.next_channel,
     );
-    let own = latch(
+    let own = switch_toggle(
         ui,
         "settings-own-output",
         on(app.own_output),
@@ -386,33 +402,6 @@ fn privacy(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Actio
         out.push(Action::DiagnosticsEnabled(enabled));
     }
     group("Privacy", vec![diag_row])
-}
-
-fn about(ui: &mut Ui, app: &mut App) -> El {
-    let open = button(ui, "settings-about", "About KONTRA…", false);
-    if open.changed {
-        app.view.sheet = Some(Sheet::About);
-    }
-    let diag = button(ui, "settings-diagnostics", "Diagnostics…", false);
-    if diag.changed {
-        app.view.sheet = Some(Sheet::Diagnostics);
-    }
-    group(
-        "About & diagnostics",
-        vec![
-            hstrip([
-                mono_cap(format!(
-                    "KONTRA {} · {}",
-                    app.build.version, app.build.revision
-                ))
-                .lines(1)
-                .min_w(0)
-                .grow(1),
-                htight([diag.el, open.el]),
-            ])
-            .min_h(CONTROL),
-        ],
-    )
 }
 
 /// One release in the changelog: its heading and its lines.
@@ -517,14 +506,15 @@ pub fn popup_view(ui: &mut Ui, app: &mut App, part_count: usize, sheet: Sheet) -
 
     let body = match sheet {
         Sheet::Settings => {
-            let inner = settings_body(ui, &t, app, &mut actions, &mut floating);
-            col![inner]
-                .align(Align::Stretch)
-                .scroll()
-                .grow(1.0)
-                .min_w(0.0)
-                .min_h(0.0)
-                .id("settings.native.body")
+            let tabs = settings_tabs(ui, &t, app, &mut actions, &mut floating);
+            let res = settings_panel(ui, &t, &mut app.settings_state, settings_spec(tabs));
+            if res.floating.is_some() {
+                floating = res.floating;
+            }
+            if !res.open {
+                close_requested = true;
+            }
+            res.el.w(Len::Pct(100.0)).grow(1.0).min_w(0.0).min_h(0.0)
         }
         Sheet::About => {
             let opt = |s: &str| (!s.is_empty()).then(|| s.into());
@@ -658,21 +648,11 @@ pub(super) fn close_shell(ui: &mut Ui, app: &mut App) {
 pub(super) fn shell_overlay(
     ui: &mut Ui,
     app: &mut App,
-    mut had_menu: bool,
+    had_menu: bool,
     out: &mut Vec<Action>,
 ) -> Option<El> {
-    let mut active_sheet = app.view.sheet?;
-    let mut active_modal = modal_for_sheet(active_sheet)?;
-
-    if active_modal == ShellModal::Settings {
-        if activated(ui, "settings-about") {
-            (active_sheet, active_modal) = (Sheet::About, ShellModal::About);
-            (app.view.sheet, app.view.menu, had_menu) = (Some(active_sheet), None, false);
-        } else if activated(ui, "settings-diagnostics") {
-            (active_sheet, active_modal) = (Sheet::Diagnostics, ShellModal::Diagnostics);
-            (app.view.sheet, app.view.menu, had_menu) = (Some(active_sheet), None, false);
-        }
-    }
+    let active_sheet = app.view.sheet?;
+    let active_modal = modal_for_sheet(active_sheet)?;
 
     if app.view.shell.active() != active_modal {
         app.view.shell.open(active_modal);
@@ -684,17 +664,10 @@ pub(super) fn shell_overlay(
         let mut floating = None;
         let (card, open, close_id) = match modal {
             ShellModal::Settings => {
-                let body = settings_body(ui, &t, app, out, &mut floating);
-                let mut spec = SettingsSpec::new("settings");
-                spec.layout = SettingsLayout::ModalCard;
-                spec.show_common_tab = false;
-                spec.custom_tabs.push(SettingsTab::new("kontra", "Settings", body));
-                let res = settings_panel(ui, &t, &mut app.settings_state, spec);
+                let tabs = settings_tabs(ui, &t, app, out, &mut floating);
+                let res = settings_panel(ui, &t, &mut app.settings_state, settings_spec(tabs));
                 if res.floating.is_some() {
                     floating = res.floating;
-                }
-                if let Some(enabled) = res.diagnostics_toggled {
-                    out.push(Action::DiagnosticsEnabled(enabled));
                 }
                 let (cw, ch) = modal_bounds(ui, (TEXT * 62., TEXT * 46.), (TEXT * 30., TEXT * 20.));
                 (res.el.max_w(cw).max_h(ch), res.open, "settings.close")
@@ -794,7 +767,7 @@ pub(super) fn sheet(
         Sheet::Settings | Sheet::About | Sheet::Diagnostics => return (El::empty(), None),
     };
     let r = kit::sheet(ui, "sheet", title, content);
-    if r.changed && (!had_menu || activated(ui, "sheet-close")) {
+    if r.changed && (!had_menu || kontra_design::activated(ui, "sheet-close")) {
         app.view.sheet = None;
     }
     (r.el, None)

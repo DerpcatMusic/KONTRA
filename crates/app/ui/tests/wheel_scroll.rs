@@ -333,7 +333,7 @@ fn rack_and_instrument_face_scroll_vertically_and_horizontally() {
 
 #[test]
 fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
-    // Settings sheet (captures_wheel on outer overlay, settings.body.kontra inside)
+    // Settings sheet (captures_wheel on outer overlay, settings-folder-list scrolls inside Library tab)
     let mut ui = kontra_ui::ui();
     let mut app = App {
         folders: (0..18)
@@ -347,12 +347,12 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
     };
     app.view.sheet = Some(Sheet::Settings);
     settle(&mut ui, &mut app);
-    let pos = center(&ui, "settings.body.kontra");
+    let pos = center(&ui, "settings-folder-list");
     wheel_at(&mut ui, &mut app, pos, Vec2::new(0., 80.), Mods::default());
     assert!(
-        ui.scroll_y("settings.body.kontra") > 0.,
-        "settings.body.kontra must scroll inside sheet: {}",
-        surface_info(&ui, "settings.body.kontra")
+        ui.scroll_y("settings-folder-list") > 0.,
+        "settings-folder-list must scroll inside Library tab: {}",
+        surface_info(&ui, "settings-folder-list")
     );
 
     // About changelog sheet (memoized log inside captures_wheel sheet)

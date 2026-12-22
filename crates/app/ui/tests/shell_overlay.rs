@@ -78,7 +78,9 @@ fn settings_diagnostics_opt_out_toggles_cleanly_via_plugin_shell_overlay() {
     assert_eq!(app.view.shell.active(), ShellModal::Settings);
     assert!(ui.rect(OVERLAY_SCRIM_ID).is_some());
 
-    // Toggle anonymous diagnostics OFF -> emits Action::DiagnosticsEnabled(false).
+    // Switch to Privacy tab and toggle anonymous diagnostics OFF -> emits Action::DiagnosticsEnabled(false).
+    click(&mut ui, &mut app, "settings.tab.privacy");
+    assert!(ui.rect("settings.body.privacy").is_some());
     let actions = click(&mut ui, &mut app, "settings-diagnostics-opt-out");
     assert!(!app.settings_state.common.diagnostics_opt_in);
     assert!(
@@ -116,7 +118,9 @@ fn settings_escape_closes_floating_dropdown_before_closing_overlay() {
     app.view.sheet = Some(Sheet::Settings);
     settle(&mut ui, &mut app);
 
-    // Open floating dropdown inside Settings.
+    // Switch to Interface & Theme tab and open floating dropdown inside Settings.
+    click(&mut ui, &mut app, "settings.tab.interface");
+    assert!(ui.rect("settings.body.interface").is_some());
     click(&mut ui, &mut app, "theme-preset");
     assert_eq!(app.view.menu.as_deref(), Some("theme-preset"));
     assert_eq!(app.view.shell.active(), ShellModal::Settings);
@@ -141,12 +145,14 @@ fn shell_switches_between_settings_about_and_diagnostics_and_emits_actions() {
     app.perf.total_cpu_pct = 14.5;
     app.perf.voices = 8;
     app.perf.blocks = 4;
-    app.view.sheet = Some(Sheet::Settings);
+    app.view.sheet = None;
     settle(&mut ui, &mut app);
-    assert_eq!(app.view.shell.active(), ShellModal::Settings);
+    assert_eq!(app.view.shell.active(), ShellModal::None);
 
-    // Settings -> About.
-    click(&mut ui, &mut app, "settings-about");
+    // App menu -> About.
+    click(&mut ui, &mut app, "app-menu");
+    assert!(ui.rect("app-menu-popup/1").is_some());
+    click(&mut ui, &mut app, "app-menu-popup/1");
     assert_eq!(app.view.sheet, Some(Sheet::About));
     assert_eq!(app.view.shell.active(), ShellModal::About);
     assert!(ui.rect("about").is_some());
@@ -161,10 +167,10 @@ fn shell_switches_between_settings_about_and_diagnostics_and_emits_actions() {
     assert_eq!(app.view.sheet, None);
     assert_eq!(app.view.shell.active(), ShellModal::None);
 
-    // Settings -> Diagnostics.
-    app.view.sheet = Some(Sheet::Settings);
-    settle(&mut ui, &mut app);
-    click(&mut ui, &mut app, "settings-diagnostics");
+    // App menu -> Diagnostics.
+    click(&mut ui, &mut app, "app-menu");
+    assert!(ui.rect("app-menu-popup/2").is_some());
+    click(&mut ui, &mut app, "app-menu-popup/2");
     assert_eq!(app.view.sheet, Some(Sheet::Diagnostics));
     assert_eq!(app.view.shell.active(), ShellModal::Diagnostics);
     assert!(ui.rect("diagnostics").is_some());
@@ -286,11 +292,11 @@ fn click_without_settle(ui: &mut Ui, app: &mut App, id: &str) -> bool {
 }
 
 #[test]
-fn settings_switches_to_about_and_diagnostics_on_same_frame_with_motion_off() {
-    for (trigger, want_sheet, want_modal, want_rect) in [
-        ("settings-about", Sheet::About, ShellModal::About, "about"),
+fn app_menu_switches_to_about_and_diagnostics_on_same_frame_with_motion_off() {
+    for (menu_item, want_sheet, want_modal, want_rect) in [
+        ("app-menu-popup/1", Sheet::About, ShellModal::About, "about"),
         (
-            "settings-diagnostics",
+            "app-menu-popup/2",
             Sheet::Diagnostics,
             ShellModal::Diagnostics,
             "diagnostics",
@@ -299,15 +305,14 @@ fn settings_switches_to_about_and_diagnostics_on_same_frame_with_motion_off() {
         let mut ui = kontra_ui::ui();
         ui.set_motion_policy(MotionPolicy::Off);
         let mut app = about_app();
-        app.view.sheet = Some(Sheet::Settings);
         // Prime layout once (no animation settle loop needed under MotionPolicy::Off).
         let _ = frame(&mut ui, &mut app, Input::default());
-        assert!(ui.rect("settings").is_some());
+        assert!(click_without_settle(&mut ui, &mut app, "app-menu"));
 
         // Exact click-release frame must render the target modal immediately without settle().
         assert!(
-            click_without_settle(&mut ui, &mut app, trigger),
-            "{trigger} must be laid out before click"
+            click_without_settle(&mut ui, &mut app, menu_item),
+            "{menu_item} must be laid out before click"
         );
         assert_eq!(app.view.sheet, Some(want_sheet));
         assert_eq!(app.view.shell.active(), want_modal);
@@ -324,7 +329,8 @@ fn file_pick_interrupting_settings_resets_shell_overlay_memory() {
     let mut app = about_app();
     app.view.sheet = Some(Sheet::Settings);
     settle(&mut ui, &mut app);
-    // Open a floating dropdown inside Settings so overlay memory records had_floating = true.
+    // Switch to Interface & Theme and open a floating dropdown so overlay memory records had_floating = true.
+    click(&mut ui, &mut app, "settings.tab.interface");
     click(&mut ui, &mut app, "theme-preset");
     assert_eq!(app.view.menu.as_deref(), Some("theme-preset"));
 

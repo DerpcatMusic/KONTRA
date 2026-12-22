@@ -711,7 +711,7 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
             false,
         );
         let mut cells = vec![
-            stack![glyph(Icon::Grip, TEXT, secondary()).centered()]
+            stack![glyph(Icon::Grip, TEXT, secondary(), false).centered()]
                 .size(CONTROL, CONTROL)
                 .cursor(Cursor::Grab)
                 .tip("Drag to reorder")

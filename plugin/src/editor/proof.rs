@@ -57,7 +57,7 @@ const DEPARTURES: &[(&str, &[&str], &str)] = &[
             "theme-secondary",
             "theme-warning",
         ],
-        "migrated onto morf_kit_shell::PluginShellOverlay + settings_panel (id `settings`, close `settings.close`) with Privacy / anonymous diagnostics opt-out row and Diagnostics trigger",
+        "migrated onto morf_kit_shell::PluginShellOverlay + welded sidebar settings_panel (id `settings`, close `settings.close`) with Library, Interface & Theme, MIDI & Output, and Privacy tabs",
     ),
     (
         "sheet-about",
@@ -100,12 +100,17 @@ const DEPARTURES: &[(&str, &[&str], &str)] = &[
         ],
         "Edit Tab Pro rebuilt part-editor into a 5-pillar studio console with persistent Structure Tree and redesigned toolbar, scrolling subsequent rack strips below the initial 800pt viewport",
     ),
+    (
+        "*",
+        &["part-0-prev", "part-0-tune", "part-1-prev", "part-1-tune"],
+        "rack header tightly groups [prev, preset, next] and places secondary controls (ch/output/pan/tune) inside responsive fits![] tiers left of vol_pair so remove never clips at 940px",
+    ),
 ];
 
 fn departed(view: &str, id: &str) -> bool {
     DEPARTURES
         .iter()
-        .any(|(v, ids, _)| *v == view && ids.contains(&id))
+        .any(|(v, ids, _)| (*v == "*" || *v == view) && ids.contains(&id))
 }
 
 fn has_departure(view: &str) -> bool {
@@ -476,7 +481,16 @@ fn every_view_renders_at_1x_and_2x_and_keeps_origin_mains_controls() {
             }
         }
         if case.name == "sheet-settings" {
-            for id in ["settings", "settings.close", "settings.body.kontra"] {
+            for id in [
+                "settings",
+                "settings.close",
+                "settings.body.library",
+                "settings.tab.library",
+                "settings.tab.interface",
+                "settings.tab.midi",
+                "settings.tab.privacy",
+                "settings-folder-list",
+            ] {
                 match ui.rect(id) {
                     Some(r) if inside(r, window) => {}
                     Some(r) => failures.push(format!(
@@ -484,16 +498,6 @@ fn every_view_renders_at_1x_and_2x_and_keeps_origin_mains_controls() {
                         r.x, r.y, r.w, r.h
                     )),
                     None => failures.push(format!("sheet-settings: missing {id}")),
-                }
-            }
-            for id in [
-                "settings-diagnostics-opt-out",
-                "settings-about",
-                "settings-diagnostics",
-                "settings-thru",
-            ] {
-                if ui.rect(id).is_none_or(|r| r.w <= 0. || r.h <= 0.) {
-                    failures.push(format!("sheet-settings: missing {id}"));
                 }
             }
         }

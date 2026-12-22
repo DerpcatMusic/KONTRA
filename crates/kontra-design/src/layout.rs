@@ -59,6 +59,16 @@ pub fn mono_dim(s: impl Into<String>) -> El {
         .el()
 }
 
+/// Caption-sized warning tabular monospace readout (`SMALL`, `Face::Mono`, `Tone::Warning`).
+#[must_use]
+pub fn mono_warn_cap(s: impl Into<String>) -> El {
+    label(&kit(), s)
+        .ty(Type::Caption)
+        .face(Face::Mono)
+        .tone(Tone::Warning)
+        .el()
+}
+
 /// Root surface for a native OS floating popup dialog (overlay plane, no scrim or outer box).
 #[must_use]
 pub fn dialog_frame(body: El) -> El {
@@ -202,10 +212,10 @@ pub fn vrule() -> El {
     panel(&kit(), Tone::Hairline, []).pad(0.0).w(HAIR).shrink(0)
 }
 
-/// Small uppercase section caption label.
+/// Small sentence-case section caption label.
 #[must_use]
 pub fn section(label_text: impl Into<String>) -> El {
-    label(&kit(), label_text.into().to_uppercase())
+    label(&kit(), label_text)
         .ty(Type::Caption)
         .tone(Tone::Dim)
         .weight(WEIGHT_SEMIBOLD)
@@ -288,7 +298,7 @@ pub fn banner_wash() -> El {
     block(Len::Fill, Len::Fill).fill_gradient(banner_wash_gradient())
 }
 
-/// Modal sheet card with uppercase section title, close button, and body.
+/// Modal sheet card with section title, close button, and body.
 pub fn sheet(ui: &mut Ui, id: &str, title_text: &str, content: El) -> Response<bool> {
     let close_btn = icon_button(ui, format!("{id}-close"), Icon::Close, "Close", false);
     let dismissed = ui.dismissed(&[id]) || close_btn.changed;

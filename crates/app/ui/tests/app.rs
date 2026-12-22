@@ -1343,7 +1343,7 @@ fn settings_folders_stay_in_the_sheet_one_block_each() {
     settle(&mut ui, &mut app);
     let rect = |id: &str| ui.rect(id).expect(id);
     let sheet = rect("settings");
-    let view = rect("settings.body.kontra");
+    let view = rect("settings.body.library");
     assert!(
         view.y + view.h <= sheet.y + sheet.h + 0.5 && view.x + view.w <= sheet.x + sheet.w + 0.5,
         "settings {view:?} spills out of the sheet {sheet:?}"
@@ -1651,8 +1651,8 @@ fn the_rack_mixer_docks_above_the_keyboard_and_resizes() {
         "master fader bottom {master_vol:?} aligns with part fader bottom {part1_vol:?}"
     );
     assert!(
-        part1_vol.3 > master_vol.3,
-        "0-FX part fader {part1_vol:?} grows taller than master with +FX row {master_vol:?}"
+        (part1_vol.3 - master_vol.3).abs() < 0.5,
+        "all strips share dock-wide FX bay height so part fader {part1_vol:?} matches master {master_vol:?}"
     );
     app.master = -6.0;
     settle(&mut ui, &mut app);
@@ -1944,8 +1944,8 @@ fn patch_strip_inserts_and_sends_emit_slot_actions() {
     let parent_h = surface(&ui, "mix-0-volume").unwrap().3;
     let bus1_h = surface(&ui, "mix-0-bus-1-volume").unwrap().3;
     assert!(
-        parent_h > bus1_h,
-        "0-FX parent meter reclaims space above bus strip with FX: parent={parent_h} bus1={bus1_h}"
+        (parent_h - bus1_h).abs() < 0.5,
+        "all strips share one dock-wide FX bay height so meters align: parent={parent_h} bus1={bus1_h}"
     );
     let fx = "mix-0-bus-1-fx-0";
     let mut pick = |row: &str, item: usize| {
@@ -2594,8 +2594,8 @@ fn mixer_stepped_layout_mono_toggle_overflow_context_menu_and_live_db() {
     let ch0_meter_h = surface(&ui, "mix-ch-0-volume").unwrap().3;
     let master_meter_h = surface(&ui, "mix-master-volume").unwrap().3;
     assert!(
-        parent_meter_h > master_meter_h && master_meter_h > ch0_meter_h,
-        "fewer-FX strips get taller meters: parent={parent_meter_h} master={master_meter_h} ch0={ch0_meter_h}"
+        (parent_meter_h - master_meter_h).abs() < 0.5 && (master_meter_h - ch0_meter_h).abs() < 0.5,
+        "all strips share one dock-wide fader height and 0 dB baseline: parent={parent_meter_h} master={master_meter_h} ch0={ch0_meter_h}"
     );
 
     // 2. Inline Mono/Stereo toggles emit BusMode and ConsoleMode.
@@ -2768,14 +2768,48 @@ fn mixer_stepped_layout_mono_toggle_overflow_context_menu_and_live_db() {
         .h;
     assert!(
         ch0_1 > ch0_2 && ch0_2 > ch0_4,
-        "Ch 1 meter must shrink dynamically as its FX rows grow: 1={ch0_1} 2={ch0_2} 4={ch0_4}"
+        "all meters resize together with dock-wide max FX rows: 1={ch0_1} 2={ch0_2} 4={ch0_4}"
     );
     assert!(
-        (master_1 - master_4).abs() <= 0.5,
-        "Master meter must stay tall regardless of Ch 1 FX: 1={master_1} 4={master_4}"
+        (master_1 - ch0_1).abs() <= 0.5 && (master_4 - ch0_4).abs() <= 0.5,
+        "Master meter must match Ch 1 meter at every FX count: 1=({master_1},{ch0_1}) 4=({master_4},{ch0_4})"
     );
     assert!(
         (dock_1 - dock_2).abs() <= 0.5 && (dock_2 - dock_4).abs() <= 0.5,
         "default dock height must stay constant as FX rows grow: 1={dock_1} 2={dock_2} 4={dock_4}"
     );
+}
+
+#[test]
+fn rack_header_never_clips_remove_button_at_940px() {
+    let mut ui = kontra_ui::ui();
+    let mut app = one_part();
+    for browser_hidden in [false, true] {
+        app.view.browser_hidden = browser_hidden;
+        for _ in 0..6 {
+            common::frame_at(
+                &mut ui,
+                &mut app,
+                morf::prelude::Size::new(940., 600.),
+                morf::prelude::Input::default(),
+                1. / 60.,
+            );
+        }
+        for id in [
+            "part-0-fold",
+            "part-0-preset",
+            "part-0-sm-solo",
+            "part-0-sm-mute",
+            "part-0-more",
+            "part-0-remove",
+        ] {
+            let r = ui.rect(id).unwrap_or_else(|| {
+                panic!("{id} missing at 940px (browser_hidden={browser_hidden})")
+            });
+            assert!(
+                r.x >= -0.5 && r.x + r.w <= 940.0 + 0.5 && r.w > 0.0 && r.h > 0.0,
+                "{id} {r:?} clips outside 940px (browser_hidden={browser_hidden})"
+            );
+        }
+    }
 }

@@ -5240,7 +5240,18 @@ mod tests {
         let popup_out = app::popup_view(&mut popup_ui, &mut popup_app, 0, app::Sheet::Settings);
         let _ = popup_ui.end_frame(popup_out.el);
         assert!(popup_ui.rect("shell.dialog").is_some());
-        assert!(popup_ui.rect("settings.native.body").is_some());
+        assert!(popup_ui.rect("settings.body.library").is_some());
+        for tab_id in [
+            "settings.tab.library",
+            "settings.tab.interface",
+            "settings.tab.midi",
+            "settings.tab.privacy",
+        ] {
+            assert!(
+                popup_ui.rect(tab_id).is_some(),
+                "native Settings popup missing sidebar tab {tab_id}"
+            );
+        }
         assert!(
             popup_ui.rect("settings.title").is_none(),
             "native Settings popup must not render a duplicate inner title header"
