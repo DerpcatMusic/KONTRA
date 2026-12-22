@@ -142,7 +142,7 @@ pub(super) fn sheet(
         items.push(caption(text).fill(secondary()));
     } else {
         let field = kit::field(ui, "preset-name", "Preset name", &mut app.view.preset_name);
-        submitted = kit::text_submitted(ui, "preset-name");
+        submitted = field.submitted;
         if app.view.select_name {
             ui.focus("preset-name");
             app.view.select_name = false;

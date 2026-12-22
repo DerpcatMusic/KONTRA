@@ -970,8 +970,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         s.app.view.sheet = Some(app::Sheet::About);
         s.settle()?;
         s.save("about")?;
-        s.scroll("about-changelog")?;
-        s.click("sheet-close")?;
+        s.scroll("about.changelog")?;
+        s.click("about.close")?;
         s.click("browser")?;
         s.save("browser-hidden")?;
         s.click("browser")?;

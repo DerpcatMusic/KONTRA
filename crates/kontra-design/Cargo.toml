@@ -18,4 +18,30 @@ morf-kit-entry = { workspace = true }
 
 # The editor composes kit widgets and this crate only (`tools/check-design-system.py`).
 [package.metadata.morf-kit]
-editors = ["../app/ui/src", "../../plugin/src/editor.rs"]
+editors = [
+    "../app/ui/src",
+    "../app/ui-pictures/src/cache.rs",
+    "../app/ui-pictures/src/discovery.rs",
+    "../app/ui-pictures/src/lib.rs",
+    "../app/ui-pictures/src/media.rs",
+    "../app/ui-pictures/src/metrics.rs",
+    "../app/ui-pictures/src/outline.rs",
+    "../app/ui-pictures/src/squash.rs",
+    "../app/ui-pictures/src/stock.rs",
+    "../../plugin/src/align.rs",
+    "../../plugin/src/editor.rs",
+    "../../plugin/src/editor/memo_probe.rs",
+    "../../plugin/src/editor/proof.rs",
+    "../../plugin/src/editor/views.rs",
+    "../../plugin/src/folder.rs",
+    "../../plugin/src/follow.rs",
+    "../../plugin/src/frames.rs",
+    "../../plugin/src/host_notes.rs",
+    "../../plugin/src/input.rs",
+    "../../plugin/src/lib.rs",
+    "../../plugin/src/look.rs",
+    "../../plugin/src/macros.rs",
+    "../../plugin/src/playtest/touch.rs",
+    "../../plugin/src/playtest/window.rs",
+    "../../plugin/src/readout.rs",
+]

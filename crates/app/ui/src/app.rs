@@ -113,6 +113,13 @@ pub struct App {
     pub bpm_text: String,
     /// Whether this instance owns its tempo (standalone runner).
     pub bpm_editable: bool,
+    /// Persistent UI state for `morf_kit_shell::settings_panel` (includes
+    /// the opt-out anonymous diagnostics preference, enabled by default).
+    pub settings_state: morf_kit_shell::SettingsState,
+    /// Persistent UI state for `morf_kit_shell::about_modal` (clipboard latch).
+    pub about_state: morf_kit_shell::AboutState,
+    /// Persistent UI state for `morf_kit_shell::diagnostics_panel` (clipboard latch).
+    pub diagnostics_state: morf_kit_shell::DiagnosticsState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -388,12 +395,19 @@ pub struct View {
     pub face_scale: usize,
     pub face_look: Presentation,
     pub editor_selection: kontra_protocol::edit::EditorSelection,
+    /// Unified active-modal coordinator for Settings, About, and Diagnostics.
+    pub shell: morf_kit_shell::PluginShellOverlay,
 }
 
 impl View {
     /// Escape: closes the open menu, else the open sheet, else the open small FX UI.
     pub fn dismiss(&mut self) -> bool {
-        if self.menu.take().is_some() || self.sheet.take().is_some() {
+        if self.menu.take().is_some() {
+            self.esc_consumed = true;
+            return true;
+        }
+        if self.sheet.take().is_some() {
+            self.shell.close();
             self.esc_consumed = true;
             return true;
         }
@@ -419,6 +433,7 @@ pub enum OpenFx {
 pub enum Sheet {
     Settings,
     About,
+    Diagnostics,
     SavePreset(usize),
     RenamePreset(usize),
     DeletePreset(usize),
@@ -695,6 +710,12 @@ pub enum Action {
         widget: usize,
         area_idx: i32,
     },
+    /// Updates whether anonymous diagnostics auto-upload is enabled (opt-out toggle).
+    DiagnosticsEnabled(bool),
+    /// Opens an external `http(s)://` URL in the user's browser off the UI thread.
+    OpenUrl(String),
+    /// Reveals a file or directory in the platform's file manager off the UI thread.
+    RevealPath(String),
 }
 
 /// The editor for `app`, and what the user did.
@@ -783,40 +804,54 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     .fill(ground())
     .when(modal, |e| e.disabled());
 
-    let panel = if let Some(pick) = app.pick.clone() {
-        Some((pick::sheet(ui, app, pick, &mut out), None))
-    } else {
-        app.view
-            .sheet
-            .map(|s| settings::sheet(ui, app, s, &mut out))
-    };
-    let el = match panel {
-        Some((panel, floating)) => {
-            let backdrop = row![panel]
-                .center()
-                .pad(INSET)
+    let el = if let Some(pick) = app.pick.clone() {
+        settings::close_shell(ui, app);
+        let panel = pick::sheet(ui, app, pick, &mut out);
+        let backdrop = row![panel]
+            .center()
+            .pad(INSET)
+            .w(Len::Pct(100.))
+            .h(Len::Pct(100.))
+            .fill(fade(Role::Background, 0.6))
+            .overlay();
+        stack![base, backdrop].w(Len::Pct(100.)).h(Len::Pct(100.))
+    } else if matches!(
+        app.view.sheet,
+        Some(Sheet::Settings | Sheet::About | Sheet::Diagnostics)
+    ) {
+        match settings::shell_overlay(ui, app, had_menu, &mut out) {
+            Some(scrim) => stack![base, scrim].w(Len::Pct(100.)).h(Len::Pct(100.)),
+            None => base,
+        }
+    } else if let Some(s) = app.view.sheet {
+        settings::close_shell(ui, app);
+        let (panel, floating) = settings::sheet(ui, app, s, &mut out);
+        let backdrop = row![panel]
+            .center()
+            .pad(INSET)
+            .w(Len::Pct(100.))
+            .h(Len::Pct(100.))
+            .fill(fade(Role::Background, 0.6));
+        // An overlay: the wheel and pointer stop at it, not at the
+        // disabled editor under it; any hoisted sheet popup sits after
+        // `backdrop` so it paints outside `card.clip()` and above all rows.
+        let scrim = match floating {
+            Some(pop) => stack![backdrop, pop]
                 .w(Len::Pct(100.))
                 .h(Len::Pct(100.))
-                .fill(fade(Role::Background, 0.6));
-            // An overlay: the wheel and pointer stop at it, not at the
-            // disabled editor under it; any hoisted sheet popup sits after
-            // `backdrop` so it paints outside `card.clip()` and above all rows.
-            let scrim = match floating {
-                Some(pop) => stack![backdrop, pop]
-                    .w(Len::Pct(100.))
-                    .h(Len::Pct(100.))
-                    .overlay(),
-                None => backdrop.overlay(),
-            };
-            stack![base, scrim].w(Len::Pct(100.)).h(Len::Pct(100.))
-        }
-        None => match fx_floating {
+                .overlay(),
+            None => backdrop.overlay(),
+        };
+        stack![base, scrim].w(Len::Pct(100.)).h(Len::Pct(100.))
+    } else {
+        settings::close_shell(ui, app);
+        match fx_floating {
             Some((fx_card, Some(swap_pop))) => stack![base, fx_card, swap_pop]
                 .w(Len::Pct(100.))
                 .h(Len::Pct(100.)),
             Some((fx_card, None)) => stack![base, fx_card].w(Len::Pct(100.)).h(Len::Pct(100.)),
             None => base,
-        },
+        }
     };
     Response {
         el: stack![el]
@@ -958,7 +993,7 @@ pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>)
         }
     }
     let mut response = kit::entry(ui, entry_id.as_str(), "120", &mut app.bpm_text);
-    let submitted = kit::text_submitted(ui, entry_id.as_str());
+    let submitted = response.submitted;
     let step = if focused {
         let key_step = ui
             .keys()
@@ -1226,9 +1261,17 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     );
     let mut header = vec![strip(items).grow(1).shrink(1).min_w(0), more.el];
     if open {
-        let picked = kit::menu(ui, "app-menu", &["Settings", "About"], 1, None);
+        let picked = kit::menu(
+            ui,
+            "app-menu",
+            &["Settings", "About", "Diagnostics"],
+            1,
+            None,
+        );
         if let Some(n) = picked.changed {
-            app.view.sheet = [Sheet::Settings, Sheet::About].get(n).copied();
+            app.view.sheet = [Sheet::Settings, Sheet::About, Sheet::Diagnostics]
+                .get(n)
+                .copied();
             app.view.menu = None;
         }
         header.push(picked.el);

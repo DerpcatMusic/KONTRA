@@ -1012,7 +1012,7 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
                     0.5,
                     fade_color(palette(LookSet::Kontra).scrim, 0.55),
                 )
-                .stroke(fade(Role::Ink, rim), HAIR);
+                .inset_shadow(0., 0., 0., HAIR, fade(Role::Ink, rim));
         }
         grid_cells.push(el);
     }

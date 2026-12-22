@@ -27,8 +27,9 @@ use kontra_protocol::edit::{
 use morf::prelude::*;
 
 use super::{Action, Part, View};
-use crate::kit::{button, edges, knob, latch, tab};
-use crate::theme::{HAIR, NOTCH, SPACE, TIGHT, hairline, ink, raised, secondary};
+use crate::kit::{button, container, edges, knob, latch, tab};
+use crate::theme::{NOTCH, SPACE, TIGHT, ink, secondary};
+use kontra_design::kit;
 
 /// Studio rotary knob with visible parameter label above and live formatted
 /// physical readout below (matching Kontakt Pro / UVI Falcon parameter cells).
@@ -292,23 +293,11 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
     .lines(1)
     .shrink(0);
 
-    let toolbar = row![
-        row(pillars).gap(TIGHT).align(Align::Center),
-        all_grp_r.el,
-        spacer(),
-        status,
-        undo_r.el,
-        redo_r.el,
-        ab_r.el,
-        save_r.el,
-    ]
-    .gap(SPACE)
-    .wrap()
-    .align(Align::Center)
-    .pad(edges(TIGHT, SPACE, TIGHT, SPACE))
-    .fill(raised())
-    .stroke(hairline(), HAIR)
-    .w(Len::Pct(100.));
+    let toolbar = container::bar(
+        &kit(),
+        [row(pillars).gap(TIGHT).align(Align::Center), all_grp_r.el],
+        [status, undo_r.el, redo_r.el, ab_r.el, save_r.el],
+    );
 
     // Memoize Structure Tree and active Pillar workspace keyed on snapshot
     // revision + selection + menu + interaction transitions, isolating live
@@ -350,27 +339,12 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
         tree::view(ui, &snap, n, &mut v.editor_selection, out)
     });
     // Re-hash selection after tree clicks so main pane tracks any scope change
-    // on the same frame, and include the active mapping canvas rect so open/resize
-    // never freezes `mapping_canvas` at its fallback width.
+    // on the same frame. `mapping_grid_ranged` uses pure proportional flex
+    // geometry, so resize never needs a rect-memo hack.
     let sel_key_after = selection_key(&v.editor_selection);
-    let map_rect_key = (v.editor_selection.pillar == EditorPillar::Components).then(|| {
-        let g_idx = match v.editor_selection.scope {
-            EditScope::Group { group, .. } | EditScope::Zone { group, .. } => group,
-            _ => 0,
-        };
-        ui.rect(format!("ed-{n}-map-{g_idx}"))
-            .map(|r| (r.w.to_bits(), r.h.to_bits()))
-    });
     let main_key = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (
-            snap_key,
-            sel_key_after,
-            menu_key,
-            interact_gen,
-            map_rect_key,
-        )
-            .hash(&mut h);
+        (snap_key, sel_key_after, menu_key, interact_gen).hash(&mut h);
         h.finish()
     };
     let main_pane = ui.memo(editor_memo_id("main", n), main_key, |ui| {
@@ -391,9 +365,7 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
         }
     });
 
-    let workspace = row![tree_pane, main_pane.grow(1.).min_w(0)]
-        .gap(SPACE)
-        .w(Len::Pct(100.));
+    let workspace = row![tree_pane, main_pane.grow(1.).min_w(0)].gap(SPACE);
 
-    col![toolbar, workspace].gap(SPACE).w(Len::Pct(100.))
+    col![toolbar, workspace].gap(SPACE)
 }

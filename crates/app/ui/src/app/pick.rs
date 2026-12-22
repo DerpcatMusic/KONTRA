@@ -48,7 +48,7 @@ pub(super) fn sheet(ui: &mut Ui, app: &mut App, pick: FilePick, out: &mut Vec<Ac
     let mut submitted = false;
     if pick.save {
         let field = kit::field(ui, "pick-name", "Name", &mut app.view.pick_name);
-        submitted = kit::text_submitted(ui, "pick-name");
+        submitted = field.submitted;
         items.push(field.el);
     }
     let go = button(ui, "pick-go", verb, false);

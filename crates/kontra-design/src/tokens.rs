@@ -11,6 +11,7 @@ use std::sync::{LazyLock, PoisonError, RwLock};
 
 use morf::motion::Ease;
 use morf::prelude::*;
+use morf::theme::{AccentScope, ColorTokens, Plane, ThemeSpec, derive as derive_theme};
 
 // ---------------------------------------------------------------------------
 // Type tokens
@@ -265,6 +266,13 @@ impl Look {
         }
     }
 
+    /// Converts this look into a declarative [`ThemeSpec`] for the unified
+    /// `ThemeSpec -> derive -> ColorTokens` pipeline.
+    #[must_use]
+    pub const fn spec(&self) -> ThemeSpec {
+        ThemeSpec::new(self.ground, self.accent)
+    }
+
     /// The tokens as `#rrggbb`, for the host to save.
     #[must_use]
     pub fn tokens(&self) -> BTreeMap<String, String> {
@@ -322,44 +330,68 @@ pub struct Palette {
     pub card_pill: Color,
 }
 
-/// Resolves the semantic palette for `set` (incorporating the active user
-/// [`look`] for [`LookSet::Kontra`]).
+/// Resolves the canonical [`ColorTokens`] derived from `set`'s [`ThemeSpec`].
+#[must_use]
+pub fn derived_tokens(set: LookSet) -> ColorTokens {
+    match set {
+        LookSet::Original => *ORIGINAL_TOKENS,
+        LookSet::Kontra => {
+            let gen_before = LOOK_GEN.load(Ordering::Acquire);
+            if let Some(hit) = DERIVED_CACHE.with(|cache| {
+                cache
+                    .borrow()
+                    .filter(|(g, _)| *g == gen_before)
+                    .map(|(_, tok)| tok)
+            }) {
+                return hit;
+            }
+            let tok = derive_theme(&look().spec());
+            if LOOK_GEN.load(Ordering::Acquire) == gen_before {
+                DERIVED_CACHE.with(|cache| {
+                    *cache.borrow_mut() = Some((gen_before, tok));
+                });
+            }
+            tok
+        }
+    }
+}
+
+/// Resolves the semantic palette for `set` via the unified
+/// `ThemeSpec -> derive -> ColorTokens` pipeline (preserving user overrides on
+/// `secondary` and `warning`).
 #[must_use]
 pub fn palette(set: LookSet) -> Palette {
     let base = match set {
         LookSet::Kontra => look(),
         LookSet::Original => Look::ORIGINAL,
     };
-    let l = base.ground.0.l;
-    let c = base.ground.0.c;
-    let h = base.ground.0.h;
-    const STEP: f32 = 0.035;
+    let d = derived_tokens(set);
     Palette {
         look: set,
-        ground: base.ground,
-        surface: Color::oklch((l + STEP).min(0.95), c, h),
-        raised: Color::oklch((l + STEP * 2.0).min(0.98), c, h),
-        well: Color::oklch((l - STEP).max(0.05), c, h),
-        ink: Color::oklch(0.93, 0.0, 0.0),
+        ground: d.plane(Plane::Page),
+        surface: d.plane(Plane::Panel),
+        raised: d.plane(Plane::Raised),
+        well: d.plane(Plane::Well),
+        ink: d.ink,
         secondary: base.secondary,
-        muted: Color::oklch(0.55, c, h),
+        muted: d.dim,
         accent: base.accent,
         warning: base.warning,
-        danger: Color::oklch(0.62, 0.2, 25.0),
-        ok: Color::oklch(0.72, 0.14, 145.0),
-        hairline: Color::oklch(0.93, 0.0, 0.0).with_alpha(srgb_alpha_to_linear_light(0.08, 0.906)),
-        border: Color::oklch(0.93, 0.0, 0.0).with_alpha(srgb_alpha_to_linear_light(0.14, 0.906)),
-        hover: Color::oklch(0.93, 0.0, 0.0).with_alpha(srgb_alpha_to_linear_light(0.06, 0.906)),
-        active: Color::oklch(0.93, 0.0, 0.0).with_alpha(srgb_alpha_to_linear_light(0.12, 0.906)),
+        danger: d.accent(AccentScope::Danger).text,
+        ok: d.accent(AccentScope::Positive).text,
+        hairline: d.hairline,
+        border: d.edge,
+        hover: d.ink.with_alpha(srgb_alpha_to_linear_light(0.06, 0.906)),
+        active: d.ink.with_alpha(srgb_alpha_to_linear_light(0.12, 0.906)),
         scrim: Color::from_rgba8(0, 0, 0, 205),
         radius: match set {
             LookSet::Kontra => RADIUS_NONE,
             LookSet::Original => RADIUS_NOTCH,
         },
         meter_ramp: [
-            (0.0, Color::oklch(0.62, 0.22, 25.0)),
-            (0.14, Color::oklch(0.78, 0.16, 95.0)),
-            (0.45, Color::oklch(0.74, 0.15, 145.0)),
+            (0.0, d.accent(AccentScope::Danger).fill),
+            (0.14, d.accent(AccentScope::Warn).fill),
+            (0.45, d.accent(AccentScope::Positive).fill),
             (1.0, Color::oklch(0.54, 0.12, 145.0)),
         ],
         key_white: Color::oklch(0.64, 0.0, 0.0),
@@ -393,13 +425,6 @@ pub fn stage_color(stage: usize) -> Color {
         .copied()
         .unwrap_or((0.72, 0.12, 235.0));
     Color::oklch(l, c, h)
-}
-
-/// Muted cover placeholder fill derived from a library's name hash.
-#[must_use]
-pub fn card_tint(seed: u64) -> Color {
-    let hue = (seed % 360) as f32;
-    Color::oklch(0.32, 0.06, hue)
 }
 
 /// Converts a single sRGB channel (`0..=1`) to linear light.
@@ -488,19 +513,7 @@ pub fn fade_color(c: Color, alpha: f32) -> Fill {
 /// Fades a semantic ink/surface tone using KONTRA's active palette.
 #[must_use]
 pub fn fade(role: Role, alpha: f32) -> Fill {
-    let p = palette(LookSet::Kontra);
-    let base = match role {
-        Role::Background | Role::OnAccent => p.ground,
-        Role::Surface | Role::Plane | Role::Wash(_) => p.surface,
-        Role::Raised | Role::Field | Role::Level(_) | Role::Lift(_) => p.raised,
-        Role::Primary | Role::Accent | Role::AccentWash(_) | Role::AccentText => p.accent,
-        Role::Secondary | Role::Tertiary | Role::Dim | Role::Edge => p.secondary,
-        Role::Ink => p.ink,
-        Role::Warning => p.warning,
-        Role::Danger => p.danger,
-        Role::Success => p.ok,
-    };
-    fade_color(base, alpha)
+    fade_color(resolve_fill(&Fill::Role(role)), alpha)
 }
 
 /// `c` as `#rrggbb`.
@@ -536,8 +549,11 @@ pub fn srgba(r: f32, g: f32, b: f32, a: f32) -> Color {
 
 static LOOK: RwLock<Look> = RwLock::new(Look::GRAPHITE);
 static LOOK_GEN: AtomicU64 = AtomicU64::new(0);
+static ORIGINAL_TOKENS: LazyLock<ColorTokens> =
+    LazyLock::new(|| derive_theme(&Look::ORIGINAL.spec()));
 
 thread_local! {
+    static DERIVED_CACHE: RefCell<Option<(u64, ColorTokens)>> = const { RefCell::new(None) };
     static KIT_CACHE: RefCell<Option<(u64, morf_kit::Tokens)>> = const { RefCell::new(None) };
 }
 
@@ -553,18 +569,21 @@ pub fn set_look(look: Look) {
     LOOK_GEN.fetch_add(1, Ordering::Release);
 }
 
-/// Puts the current [`look`] on `ui` when it changed.
-// MORF2-GAP(kit): dynamic Ui theme re-theming (Ui::set_theme not yet exposed).
-pub fn sync(_ui: &mut Ui) {}
+/// Pushes the active [`ThemeSpec`]-derived [`ColorTokens`] into `ui`'s
+/// emit-time 5-plane resolver.
+pub fn sync(ui: &mut Ui) {
+    ui.set_color_tokens(&derived_tokens(LookSet::Kontra));
+}
 
-/// Creates a MORF 2 [`Ui`] configured with KONTRA's neutral high-contrast
-/// surface look and bundled Noto Sans default font.
+/// Creates a MORF 2 [`Ui`] configured with KONTRA's derived 5-plane
+/// [`ColorTokens`] and bundled Noto Sans default font.
 #[must_use]
 pub fn ui() -> Ui {
     let mut ui = Ui::new(morf::Look::HighContrast);
     if let Some(font) = default_font() {
         ui.set_default_font(font);
     }
+    sync(&mut ui);
     ui
 }
 
@@ -748,23 +767,14 @@ pub fn kit() -> morf_kit::Tokens {
     }) {
         return hit;
     }
+    let d = derived_tokens(LookSet::Kontra);
     let p = palette(LookSet::Kontra);
-    let mut t = morf_kit::Tokens::graphite();
-    t.color = morf_kit::Palette {
-        canvas: p.ground,
-        surface: p.surface,
-        raised: p.raised,
-        field: p.well,
-        well: p.well,
-        ink: p.ink,
-        dim: p.secondary,
-        accent: p.accent,
-        on_accent: on_color(p.accent),
-        success: p.ok,
-        warning: p.warning,
-        danger: p.danger,
-        hairline: p.hairline,
-    };
+    let mut t = morf_kit::Tokens::for_family(morf_kit::Family::Graphite);
+    t.color = morf_kit::Palette::from_color_tokens(&d, AccentScope::Primary);
+    t.color.dim = p.secondary;
+    t.color.accent = p.accent;
+    t.color.on_accent = on_color(p.accent);
+    t.color.warning = p.warning;
     t.text = morf_kit::TypeScale {
         micro: MICRO,
         caption: SMALL,
@@ -799,51 +809,6 @@ pub fn kit_with_ink(ink_color: Color) -> morf_kit::Tokens {
     t
 }
 
-/// Kit tokens with an explicit `Tone::Raised` colour (e.g. `lift(3)` for track fills).
-#[must_use]
-pub fn kit_for_track() -> morf_kit::Tokens {
-    let mut t = kit();
-    let g = t.color.canvas;
-    t.color.raised = Color::oklch((g.0.l + 0.105).clamp(0.05, 0.98), g.0.c, g.0.h);
-    t
-}
-
-/// Kit tokens with `Tone::Accent`, `Tone::Ink`, and `Tone::Raised` explicitly set (for multi-tone `art`).
-#[must_use]
-pub fn kit_for_art(accent_c: Color, ink_c: Color, raised_c: Color) -> morf_kit::Tokens {
-    let mut t = kit();
-    t.color.accent = accent_c;
-    t.color.ink = ink_c;
-    t.color.raised = raised_c;
-    t
-}
-
-/// 6-stop studio dB meter gradient colour at `t` (`0.0` = +12 dB top, `1.0` = -60 dB bottom).
-#[must_use]
-pub fn meter_band_color(t: f32) -> Color {
-    const STOPS: [(f32, [f32; 3]); 6] = [
-        (0.0, [0.60, 0.22, 24.0]),
-        (0.1467, [0.64, 0.21, 28.0]),
-        (0.1667, [0.78, 0.17, 78.0]),
-        (0.3067, [0.76, 0.16, 120.0]),
-        (0.62, [0.68, 0.16, 146.0]),
-        (1.0, [0.54, 0.13, 154.0]),
-    ];
-    let t = t.clamp(0.0, 1.0);
-    for [(t0, a), (t1, b)] in STOPS.array_windows() {
-        if t <= *t1 {
-            let u = ((t - t0) / (t1 - t0).max(1e-5)).clamp(0.0, 1.0);
-            return Color::oklch(
-                a[0] + (b[0] - a[0]) * u,
-                a[1] + (b[1] - a[1]) * u,
-                a[2] + (b[2] - a[2]) * u,
-            );
-        }
-    }
-    let last = STOPS.last().map_or([0.54, 0.13, 154.0], |s| s.1);
-    Color::oklch(last[0], last[1], last[2])
-}
-
 /// Active fill colour for sliders and wedges (`hover` lifts brightness).
 #[must_use]
 pub fn slider_lit_color(hover: bool) -> Color {
@@ -856,453 +821,64 @@ pub fn slider_thumb_color() -> Color {
     Color::oklch(0.85, 0.0, 0.0)
 }
 
-/// Crisp white pan tick colour for `pan_wedges` (`centered` uses slightly softer neutral).
-#[must_use]
-pub fn pan_tick_color() -> Color {
-    Color::oklch(0.92, 0.0, 0.0)
-}
-
-/// Neutral centre tick colour for `pan_wedges` when at `C`.
-#[must_use]
-pub fn pan_center_tick_color() -> Color {
-    Color::oklch(0.86, 0.0, 0.0)
-}
-
 // ---------------------------------------------------------------------------
-// Cached vector/gradient primitives (`canvas_keyed`, zero per-frame allocs)
+// Gradient tokens (pure `Gradient::BoxLinear` data; rendered by `El::fill_gradient`)
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn stop(offset: f32, c: Color) -> ColorStop {
+fn color_stop(offset: f32, c: Color) -> ColorStop {
     ColorStop {
         offset,
         rgba: c.to_linear_rgba().to_array(),
     }
 }
 
-#[inline]
-fn g_rect(x: f32, y: f32, w: f32, h: f32) -> morf::geometry::Rect {
-    morf::geometry::Rect { x, y, w, h }
-}
-
-#[inline]
-fn g_pt(x: f32, y: f32) -> morf::geometry::Point {
-    morf::geometry::Point { x, y }
-}
-
-/// Smooth 135° dark moody fallback gradient for a library card without artwork,
+/// Smooth 135° dark moody fallback gradient token for a library card without artwork,
 /// matching pre-MORF-2 KONTRA (`0.14 + 0.16 * byte/255` -> `* 0.45`).
 #[must_use]
-pub fn card_fallback(name: &str) -> El {
+pub fn card_fallback_gradient(name: &str) -> Gradient {
     let hue = name
         .bytes()
         .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
     let [r, g, b] = [0u32, 8, 16].map(|s| 0.14 + 0.16 * ((hue >> s) & 0xff) as f32 / 255.0);
     let c0 = srgb(r, g, b);
     let c1 = srgb(r * 0.45, g * 0.45, b * 0.45);
-    let key = CanvasKey::new(0x4b43_4642).color(c0).color(c1).finish();
-    canvas_keyed(key, move |rect| {
-        let mut p = Path::new();
-        p.rect(g_rect(0.0, 0.0, rect.w, rect.h));
-        let grad = Gradient::linear(
-            g_pt(0.0, 0.0),
-            g_pt(rect.w, rect.h),
-            [stop(0.0, c0), stop(1.0, c1)],
-        );
-        vec![Draw::Fill {
-            path: p,
-            paint: Paint::Gradient(grad),
-            rule: FillRule::NonZero,
-        }]
-    })
+    Gradient::box_linear(135.0, [color_stop(0.0, c0), color_stop(1.0, c1)])
 }
 
-/// Smooth 180° vertical dark scrim gradient rising from a library card's foot.
+/// Smooth 180° vertical dark scrim gradient token rising from a library card's foot.
 #[must_use]
-pub fn card_scrim(foot: f32) -> El {
+pub fn card_scrim_gradient(foot: f32) -> Gradient {
     let a_mid = srgb_alpha_to_linear_dark(foot * 0.35, 0.0);
     let a_bot = srgb_alpha_to_linear_dark(foot, 0.0);
     let c0 = Color::from_rgba8(0, 0, 0, 0);
     let c1 = Color::from_rgba8(0, 0, 0, 255).with_alpha(a_mid);
     let c2 = Color::from_rgba8(0, 0, 0, 255).with_alpha(a_bot);
-    let key = CanvasKey::new(0x4b43_5343).f32(a_mid).f32(a_bot).finish();
-    canvas_keyed(key, move |rect| {
-        let mut p = Path::new();
-        p.rect(g_rect(0.0, 0.0, rect.w, rect.h));
-        let grad = Gradient::linear(
-            g_pt(0.0, 0.0),
-            g_pt(0.0, rect.h),
-            [stop(0.0, c0), stop(0.45, c1), stop(1.0, c2)],
-        );
-        vec![Draw::Fill {
-            path: p,
-            paint: Paint::Gradient(grad),
-            rule: FillRule::NonZero,
-        }]
-    })
+    Gradient::box_linear(
+        180.0,
+        [
+            color_stop(0.0, c0),
+            color_stop(0.45, c1),
+            color_stop(1.0, c2),
+        ],
+    )
 }
 
-/// Smooth 90° horizontal fade-out wash over a part header's library banner artwork.
+/// Smooth 90° horizontal fade-out wash gradient token over a part header banner.
 #[must_use]
-pub fn banner_wash() -> El {
+pub fn banner_wash_gradient() -> Gradient {
     let surf = palette(LookSet::Kontra).surface;
     let c0 = surf.with_alpha(linear_alpha(surf, 0.55));
     let c1 = surf.with_alpha(linear_alpha(surf, 0.20));
     let c2 = surf.with_alpha(0.0);
-    let key = CanvasKey::new(0x4b42_5753).color(c0).color(c1).finish();
-    canvas_keyed(key, move |rect| {
-        let mut p = Path::new();
-        p.rect(g_rect(0.0, 0.0, rect.w, rect.h));
-        let grad = Gradient::linear(
-            g_pt(0.0, 0.0),
-            g_pt(rect.w, 0.0),
-            [stop(0.0, c0), stop(0.5, c1), stop(1.0, c2)],
-        );
-        vec![Draw::Fill {
-            path: p,
-            paint: Paint::Gradient(grad),
-            rule: FillRule::NonZero,
-        }]
-    })
-}
-
-/// Smooth continuous 6-stop vertical studio dB gradient bar (`+12 dB red -> 0 dB
-/// amber -> -12 dB lime -> -24..-60 dB studio green`), matching pre-MORF-2 KONTRA.
-#[must_use]
-pub fn meter_gradient_bar(clip_stop: f32) -> El {
-    let clip_stop = clip_stop.clamp(0.05, 0.45);
-    let s1 = (clip_stop - 0.02).max(0.02);
-    let s3 = (clip_stop + 0.14).min(0.65);
-    let key = CanvasKey::new(0x4b4d_4752).f32(clip_stop).finish();
-    canvas_keyed(key, move |rect| {
-        let mut p = Path::new();
-        p.rect(g_rect(0.0, 0.0, rect.w, rect.h));
-        let stops = [
-            stop(0.0, Color::oklch(0.60, 0.22, 24.0)),
-            stop(s1, Color::oklch(0.64, 0.21, 28.0)),
-            stop(clip_stop, Color::oklch(0.78, 0.17, 78.0)),
-            stop(s3, Color::oklch(0.76, 0.16, 120.0)),
-            stop(0.62, Color::oklch(0.68, 0.16, 146.0)),
-            stop(1.0, Color::oklch(0.54, 0.13, 154.0)),
-        ];
-        let grad = Gradient::linear(g_pt(0.0, 0.0), g_pt(0.0, rect.h), stops);
-        vec![Draw::Fill {
-            path: p,
-            paint: Paint::Gradient(grad),
-            rule: FillRule::NonZero,
-        }]
-    })
-}
-
-/// Closed circular KONTRA K-knob face (dark domed disc, full 360° subtle hairline
-/// rim + subtle 270° value arc, and crisp radial white pointer line), matching
-/// pre-MORF-2 `Knob::k()`.
-#[must_use]
-pub fn k_knob_face(norm: f32, hovered: bool) -> El {
-    let pal = palette(LookSet::Kontra);
-    let g = pal.ground;
-    let body_top = Color::oklch((g.0.l + 0.115).clamp(0.08, 0.96), g.0.c, g.0.h);
-    let body_bot = Color::oklch((g.0.l + 0.085).clamp(0.06, 0.94), g.0.c, g.0.h);
-    let rim_col = Color::oklch(if hovered { 0.56 } else { 0.44 }, g.0.c, g.0.h);
-    let arc_col = pal.accent.with_alpha(if hovered { 0.92 } else { 0.72 });
-    let ptr_col = pal.ink;
-    let t = norm.clamp(0.0, 1.0);
-    let key = CanvasKey::new(0x4b4b_4e42)
-        .f32(t)
-        .bool(hovered)
-        .color(body_top)
-        .color(arc_col)
-        .finish();
-    canvas_keyed(key, move |rect| {
-        let side = rect.w.min(rect.h);
-        let r = side * 0.5;
-        let cx = rect.w * 0.5;
-        let cy = rect.h * 0.5;
-        let rim_r = (r - 1.0).max(1.0);
-        let face_r = (rim_r - 1.2).max(1.0);
-
-        let mut draws = Vec::with_capacity(4);
-
-        // Full 360° closed circular dark disc (subtle top-down dome).
-        let mut disc = Path::new();
-        disc.circle(g_pt(cx, cy), face_r);
-        let dome = Gradient::linear(
-            g_pt(cx, cy - face_r),
-            g_pt(cx, cy + face_r),
-            [stop(0.0, body_top), stop(1.0, body_bot)],
-        );
-        draws.push(Draw::Fill {
-            path: disc,
-            paint: Paint::Gradient(dome),
-            rule: FillRule::NonZero,
-        });
-
-        // Full 360° subtle hairline rim (no broken C-shaped gap!).
-        let mut rim = Path::new();
-        rim.circle(g_pt(cx, cy), rim_r);
-        draws.push(Draw::Stroke {
-            path: rim,
-            paint: Paint::Solid(rim_col.to_linear_rgba().to_array()),
-            style: StrokeStyle {
-                width: 1.0,
-                cap: Cap::Round,
-                join: Join::Round,
-                miter_limit: 4.0,
-                dash: Vec::new(),
-                dash_offset: 0.0,
-            },
-        });
-
-        // Subtle 270° active sweep along the rim from 135° to current value.
-        if t > 0.005 {
-            let steps = ((t * 36.0).ceil() as usize).max(2);
-            let mut arc = Path::new();
-            let a0 = std::f32::consts::PI * 0.75;
-            let sweep = std::f32::consts::PI * 1.5 * t;
-            for i in 0..=steps {
-                let ang = a0 + sweep * (i as f32 / steps as f32);
-                let p = g_pt(cx + ang.cos() * rim_r, cy + ang.sin() * rim_r);
-                if i == 0 {
-                    arc.move_to(p);
-                } else {
-                    arc.line_to(p);
-                }
-            }
-            draws.push(Draw::Stroke {
-                path: arc,
-                paint: Paint::Solid(arc_col.to_linear_rgba().to_array()),
-                style: StrokeStyle {
-                    width: 1.1,
-                    cap: Cap::Round,
-                    join: Join::Round,
-                    miter_limit: 4.0,
-                    dash: Vec::new(),
-                    dash_offset: 0.0,
-                },
-            });
-        }
-
-        // Crisp radial white pointer line from inner centre to near rim.
-        let angle = std::f32::consts::PI * (0.75 + 1.5 * t);
-        let mut ptr = Path::new();
-        ptr.move_to(g_pt(
-            cx + angle.cos() * (r * 0.20),
-            cy + angle.sin() * (r * 0.20),
-        ));
-        ptr.line_to(g_pt(
-            cx + angle.cos() * (r * 0.78),
-            cy + angle.sin() * (r * 0.78),
-        ));
-        draws.push(Draw::Stroke {
-            path: ptr,
-            paint: Paint::Solid(ptr_col.to_linear_rgba().to_array()),
-            style: StrokeStyle {
-                width: (r * 0.13).clamp(1.1, 1.8),
-                cap: Cap::Round,
-                join: Join::Round,
-                miter_limit: 4.0,
-                dash: Vec::new(),
-                dash_offset: 0.0,
-            },
-        });
-
-        draws
-    })
-}
-
-/// Converts HSV (`h: 0..360`, `s: 0..1`, `v: 0..1`) to sRGB `[r, g, b]` in `0..1`.
-#[must_use]
-pub fn hsv_to_srgb(hsv: [f32; 3]) -> [f32; 3] {
-    let h = hsv[0].rem_euclid(360.0) / 60.0;
-    let s = hsv[1].clamp(0.0, 1.0);
-    let v = hsv[2].clamp(0.0, 1.0);
-    let c = v * s;
-    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
-    let m = v - c;
-    let (r, g, b) = match h as u32 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    [r + m, g + m, b + m]
-}
-
-/// Converts a `Color` to HSV `[h: 0..360, s: 0..1, v: 0..1]`.
-#[must_use]
-pub fn color_to_hsv(c: Color) -> [f32; 3] {
-    let [r8, g8, b8, _] = c.to_srgb_rgba8();
-    let (r, g, b) = (
-        f32::from(r8) / 255.0,
-        f32::from(g8) / 255.0,
-        f32::from(b8) / 255.0,
-    );
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let d = max - min;
-    let h = if d <= 1e-6 {
-        180.0
-    } else if (max - r).abs() <= 1e-6 {
-        60.0 * (((g - b) / d).rem_euclid(6.0))
-    } else if (max - g).abs() <= 1e-6 {
-        60.0 * ((b - r) / d + 2.0)
-    } else {
-        60.0 * ((r - g) / d + 4.0)
-    };
-    let s = if max <= 1e-6 { 0.0 } else { d / max };
-    [h, s, max]
-}
-
-/// 2D HSV Saturation–Value square with white-to-hue horizontal ramp, transparent-to-black
-/// vertical ramp, and crisp circular handle ring.
-#[must_use]
-pub fn hsv_sv_square(hue_deg: f32, sat: f32, val: f32) -> El {
-    let [r, g, b] = hsv_to_srgb([hue_deg, 1.0, 1.0]);
-    let pure = srgb(r, g, b);
-    let white = Color::from_rgba8(255, 255, 255, 255);
-    let black = Color::from_rgba8(0, 0, 0, 255);
-    let trans_black = Color::from_rgba8(0, 0, 0, 0);
-    let ring_dark = Color::from_rgba8(0, 0, 0, 180);
-    let s = sat.clamp(0.0, 1.0);
-    let v = val.clamp(0.0, 1.0);
-    let key = CanvasKey::new(0x4b48_5356)
-        .f32(hue_deg)
-        .f32(s)
-        .f32(v)
-        .finish();
-    canvas_keyed(key, move |rect| {
-        let mut p_bg = Path::new();
-        p_bg.rounded_rect(g_rect(0.0, 0.0, rect.w, rect.h), 4.0);
-        let mut p_val = Path::new();
-        p_val.rounded_rect(g_rect(0.0, 0.0, rect.w, rect.h), 4.0);
-        let grad_sat = Gradient::linear(
-            g_pt(0.0, 0.0),
-            g_pt(rect.w, 0.0),
-            [stop(0.0, white), stop(1.0, pure)],
-        );
-        // Sampled mid-stop keeps linear-light black ramp visually faithful to sRGB SV square.
-        let mid_black = black.with_alpha(srgb_alpha_to_linear_dark(0.5, 0.0));
-        let grad_val = Gradient::linear(
-            g_pt(0.0, 0.0),
-            g_pt(0.0, rect.h),
-            [
-                stop(0.0, trans_black),
-                stop(0.5, mid_black),
-                stop(1.0, black),
-            ],
-        );
-        let cx = s * rect.w;
-        let cy = (1.0 - v) * rect.h;
-        let mut outer = Path::new();
-        outer.circle(g_pt(cx, cy), 6.0);
-        let mut inner = Path::new();
-        inner.circle(g_pt(cx, cy), 5.0);
-        vec![
-            Draw::Fill {
-                path: p_bg,
-                paint: Paint::Gradient(grad_sat),
-                rule: FillRule::NonZero,
-            },
-            Draw::Fill {
-                path: p_val,
-                paint: Paint::Gradient(grad_val),
-                rule: FillRule::NonZero,
-            },
-            Draw::Stroke {
-                path: outer,
-                paint: Paint::Solid(ring_dark.to_linear_rgba().to_array()),
-                style: StrokeStyle {
-                    width: 2.0,
-                    cap: Cap::Round,
-                    join: Join::Round,
-                    miter_limit: 4.0,
-                    dash: Vec::new(),
-                    dash_offset: 0.0,
-                },
-            },
-            Draw::Stroke {
-                path: inner,
-                paint: Paint::Solid(white.to_linear_rgba().to_array()),
-                style: StrokeStyle {
-                    width: 2.0,
-                    cap: Cap::Round,
-                    join: Join::Round,
-                    miter_limit: 4.0,
-                    dash: Vec::new(),
-                    dash_offset: 0.0,
-                },
-            },
-        ]
-    })
-}
-
-/// Full-spectrum rainbow Hue pill bar (`0..360°`) with circular indicator ring.
-#[must_use]
-pub fn hsv_hue_bar(hue_deg: f32) -> El {
-    let t = (hue_deg.rem_euclid(360.0) / 360.0).clamp(0.0, 1.0);
-    let white = Color::from_rgba8(255, 255, 255, 255);
-    let ring_dark = Color::from_rgba8(0, 0, 0, 180);
-    let key = CanvasKey::new(0x4b48_5545).f32(t).finish();
-    canvas_keyed(key, move |rect| {
-        let bar_h = (rect.h - 4.0).max(6.0);
-        let y0 = (rect.h - bar_h) * 0.5;
-        let rad = bar_h * 0.5;
-        let mut pill = Path::new();
-        pill.rounded_rect(g_rect(0.0, y0, rect.w, bar_h), rad);
-        let stops: Vec<ColorStop> = (0..=6)
-            .map(|k| {
-                let [r, g, b] = hsv_to_srgb([k as f32 * 60.0, 1.0, 1.0]);
-                stop(k as f32 / 6.0, srgb(r, g, b))
-            })
-            .collect();
-        let grad = Gradient::linear(g_pt(0.0, y0), g_pt(rect.w, y0), stops);
-        let ring_r = (bar_h * 0.5 + 1.0).max(5.0);
-        let cx = ring_r + t * (rect.w - ring_r * 2.0).max(0.0);
-        let cy = rect.h * 0.5;
-        let mut outer = Path::new();
-        outer.circle(g_pt(cx, cy), ring_r + 1.0);
-        let mut inner = Path::new();
-        inner.circle(g_pt(cx, cy), ring_r);
-        vec![
-            Draw::Fill {
-                path: pill,
-                paint: Paint::Gradient(grad),
-                rule: FillRule::NonZero,
-            },
-            Draw::Stroke {
-                path: outer,
-                paint: Paint::Solid(ring_dark.to_linear_rgba().to_array()),
-                style: StrokeStyle {
-                    width: 2.0,
-                    cap: Cap::Round,
-                    join: Join::Round,
-                    miter_limit: 4.0,
-                    dash: Vec::new(),
-                    dash_offset: 0.0,
-                },
-            },
-            Draw::Stroke {
-                path: inner,
-                paint: Paint::Solid(white.to_linear_rgba().to_array()),
-                style: StrokeStyle {
-                    width: 2.0,
-                    cap: Cap::Round,
-                    join: Join::Round,
-                    miter_limit: 4.0,
-                    dash: Vec::new(),
-                    dash_offset: 0.0,
-                },
-            },
-        ]
-    })
-}
-
-/// Horizontal fader cap body colour inside `fader_meter`.
-#[must_use]
-pub fn fader_cap_color(hover: bool) -> Color {
-    Color::oklch(if hover { 0.45 } else { 0.36 }, 0.0, 0.0)
+    Gradient::box_linear(
+        90.0,
+        [
+            color_stop(0.0, c0),
+            color_stop(0.5, c1),
+            color_stop(1.0, c2),
+        ],
+    )
 }
 
 /// Kit tokens for transparent/surface-matched inline drag-values (`nudge`).

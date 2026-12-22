@@ -8,8 +8,24 @@ use morf::prelude::*;
 
 use super::super::Action;
 use super::{drag_tx_id, studio_knob};
-use crate::kit::{button, edges, latch, section, select, tab};
-use crate::theme::{HAIR, NOTCH, SPACE, TIGHT, hairline, raised, secondary, surface, well};
+use crate::kit::{button, container, edges, latch, section, select, tab};
+use crate::theme::{NOTCH, SPACE, TIGHT, secondary};
+use kontra_design::kit;
+
+/// Display title for a shared rack scope (`Inserts`, `Sends`, `Main`, `Bus`, `Group`).
+pub(super) fn rack_title(snap: &EditorSnapshot, rack: EditorRack) -> String {
+    match rack {
+        EditorRack::Inserts => "Instrument Insert FX".to_owned(),
+        EditorRack::Sends => "Aux Send FX".to_owned(),
+        EditorRack::Main => "Main Output FX".to_owned(),
+        EditorRack::Bus(b) => snap
+            .buses
+            .iter()
+            .find(|x| x.index == b)
+            .map_or_else(|| format!("Bus {} FX", b + 1), |x| format!("{} FX", x.name)),
+        EditorRack::Group(g) => format!("Group {} FX", g + 1),
+    }
+}
 
 /// Converts an [`EditorRack`] to its [`EditScope`] for `EditOp` emission.
 pub(super) fn rack_scope(part: u8, rack: EditorRack) -> EditScope {
@@ -202,13 +218,7 @@ pub(super) fn rack_module(
                 }
                 knobs.push(r.el);
             }
-            row(knobs)
-                .gap(SPACE)
-                .wrap()
-                .pad(edges(TIGHT, SPACE, TIGHT, SPACE))
-                .fill(well())
-                .stroke(hairline(), HAIR)
-                .w(Len::Pct(100.))
+            container::well(&kit(), [row(knobs).gap(SPACE).wrap()])
         }
         Some(_) => caption("Effect loaded (no editable parameters exposed).")
             .fill(secondary())
@@ -218,12 +228,8 @@ pub(super) fn rack_module(
             .pad(SPACE),
     };
 
-    col![header, strip, body_el]
-        .gap(TIGHT)
-        .pad(SPACE)
-        .fill(surface())
-        .stroke(hairline(), HAIR)
-        .w(Len::Pct(100.))
+    let t = kit();
+    container::card(&t, [header, strip, body_el]).id(format!("{id_prefix}-card"))
 }
 
 /// Renders the shared rack scope selector pills (`Inserts` | `Sends` | `Main` | `Bus 1..N`).
@@ -410,15 +416,13 @@ pub(super) fn console_view(
         }
     }
 
-    let mix_card = col![
-        section("Master & Bus Mixer"),
-        row(mix_children).gap(SPACE).wrap().w(Len::Pct(100.)),
-    ]
-    .gap(TIGHT)
-    .pad(SPACE)
-    .fill(raised())
-    .stroke(hairline(), HAIR)
-    .w(Len::Pct(100.));
+    let mix_card = container::card(
+        &kit(),
+        [
+            section("Master & Bus Mixer"),
+            container::strip(&kit(), mix_children),
+        ],
+    );
 
     let group_label = snap.groups.get(selected_group).map_or_else(
         || "Group Insert FX".to_owned(),
@@ -443,17 +447,7 @@ pub(super) fn console_view(
         &mut selection.active_rack,
         &format!("ed-{part}-fxc"),
     );
-    let shared_title = match selection.active_rack {
-        EditorRack::Inserts => "Instrument Insert FX".to_owned(),
-        EditorRack::Sends => "Aux Send FX".to_owned(),
-        EditorRack::Main => "Main Output FX".to_owned(),
-        EditorRack::Bus(b) => snap
-            .buses
-            .iter()
-            .find(|x| x.index == b)
-            .map_or_else(|| format!("Bus {} FX", b + 1), |x| format!("{} FX", x.name)),
-        EditorRack::Group(g) => format!("Group {} FX", g + 1),
-    };
+    let shared_title = rack_title(snap, selection.active_rack);
     let shared_fx = rack_module(
         ui,
         menu,

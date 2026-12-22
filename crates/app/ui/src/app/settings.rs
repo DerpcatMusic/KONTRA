@@ -1,12 +1,24 @@
-//! The sheets: Settings (library folders, interface, appearance, MIDI) and
-//! About (the build and the changelog).
+//! The sheets: Settings (library folders, interface, appearance, MIDI, privacy),
+//! About (the build and the changelog), and Diagnostics — coordinated via
+//! [`morf_kit_shell::PluginShellOverlay`] and [`morf_kit_shell`].
 
 use morf::prelude::*;
+use morf_kit_overlay::{FilePathAction, FilePathMenuActions, clamped_modal_bounds, file_path_menu};
+use morf_kit_shell::{
+    AboutBrand, AboutLink, AboutSpec, ActivityItem, ActivitySeverity, BuildInfo, DiagnosticsAction,
+    DiagnosticsMetrics, DiagnosticsSpec, ReportTarget, SettingsLayout, SettingsSpec, SettingsTab,
+    ShellModal, about_modal, diagnostics_opt_out_row, diagnostics_panel, modal_card,
+    settings_panel,
+};
 
-use super::{Action, App, Build, Presentation, SCALES, Sheet};
-use crate::kit::{self, Icon, button, icon_button, latch, rule, section};
+use super::{Action, App, Presentation, SCALES, Sheet};
+use crate::kit::{self, Icon, button, icon_button, latch, rule};
 use crate::theme::{self, CONTROL, HAIR, INSET, Look, SPACE, TEXT, TIGHT, TOKENS, ink, secondary};
-use kontra_design::{a11y_button, activated, fade};
+use kontra_design::{a11y_button, activated};
+
+const REPO_URL: &str = "https://github.com/DerpcatMusic/KONTRA";
+const CHANGELOG_URL: &str = "https://github.com/DerpcatMusic/KONTRA/blob/main/CHANGELOG.md";
+const BRAND_URL: &str = "https://github.com/Matari-Audio";
 
 /// A labelled row: the label takes the room left, the control sits at the end.
 fn line(label: &str, control: El) -> El {
@@ -24,27 +36,66 @@ fn line(label: &str, control: El) -> El {
     .min_h(CONTROL)
 }
 
-/// A titled block of rows, left aligned, rows stretched to its width.
+/// A titled block of rows backed by the kit's emit-time 5-plane `container::group`
+/// and `container::item_heading` (compact vertical rhythm so every section fits
+/// inside the Settings card without scrolling off-fold).
 fn group(title: &str, rows: Vec<El>) -> El {
-    // Wrap the section title in a row so `Align::Stretch` does not centre it.
-    let mut all = vec![row![section(title)].align(Align::Center)];
-    all.extend(rows);
-    col(all).gap(SPACE).align(Align::Stretch)
+    let t = kontra_design::kit();
+    let heading = kit::container::item_heading(&t, title.to_uppercase(), "");
+    kit::container::group(&t, std::iter::once(heading).chain(rows))
+}
+
+/// Shared floating dropdown row helper for Settings panels.
+#[allow(clippy::too_many_arguments)]
+fn setting_dropdown(
+    ui: &mut Ui,
+    menu: &mut Option<String>,
+    floating: &mut Option<El>,
+    id: &str,
+    current: &str,
+    tip: &str,
+    items: &[&str],
+    at: Option<usize>,
+) -> (El, Option<usize>) {
+    let (el, pop, changed) =
+        kontra_design::dropdown_floating(ui, menu, id, (None, current, tip), items, at);
+    if pop.is_some() {
+        *floating = pop;
+    }
+    (el, changed)
+}
+
+fn viewport_size(ui: &Ui, fallback: (f32, f32)) -> (f32, f32) {
+    let (w, h) = ui.viewport().host_logical;
+    if w > 0.0 && h > 0.0 { (w, h) } else { fallback }
+}
+
+const fn modal_for_sheet(sheet: Sheet) -> Option<ShellModal> {
+    match sheet {
+        Sheet::Settings => Some(ShellModal::Settings),
+        Sheet::About => Some(ShellModal::About),
+        Sheet::Diagnostics => Some(ShellModal::Diagnostics),
+        Sheet::SavePreset(_) | Sheet::RenamePreset(_) | Sheet::DeletePreset(_) => None,
+    }
 }
 
 /// The settings sheet's body: two balanced columns (Library, MIDI & Output,
-/// About on the left; Interface and Appearance on the right) so every section
-/// is separated clearly and fits on screen without hiding controls off-fold.
-pub(super) fn view(
+/// Privacy, About & diagnostics on the left; Interface and Appearance on the
+/// right) so every section is separated clearly and fits on screen without
+/// hiding controls off-fold. Scrolling is provided once by [`settings_panel`].
+fn settings_body(
     ui: &mut Ui,
+    t: &morf_kit::Tokens,
     app: &mut App,
     out: &mut Vec<Action>,
     floating: &mut Option<El>,
 ) -> El {
     let left = col![
-        library(ui, app, out),
+        library(ui, t, app, out, floating),
         rule(),
         midi(ui, app, out),
+        rule(),
+        privacy(ui, t, app, out),
         rule(),
         about(ui, app),
     ]
@@ -62,22 +113,19 @@ pub(super) fn view(
     .align(Align::Stretch)
     .flex(1)
     .min_w(0);
-    // A column scrolls down; a scrolling row would scroll sideways and keep
-    // its full height, spilling a long folder list out of the sheet.
-    col![
-        row![left, kit::vrule(), right]
-            .gap(INSET * 2.)
-            .align(Align::Stretch)
-            .pad(kit::edges(0., SPACE * 1.5, 0., 0.))
-    ]
-    .align(Align::Stretch)
-    .scroll()
-    .id("settings-scroll")
-    .min_h(0)
-    .grow(1)
+    row![left, kit::vrule(), right]
+        .gap(INSET * 2.)
+        .align(Align::Stretch)
+        .pad(kit::edges(0., SPACE * 1.5, 0., 0.))
 }
 
-fn library(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
+fn library(
+    ui: &mut Ui,
+    t: &morf_kit::Tokens,
+    app: &mut App,
+    out: &mut Vec<Action>,
+    floating: &mut Option<El>,
+) -> El {
     let add = button(ui, "add-folder", "Add folder…", false);
     out.extend(add.changed.then_some(Action::AddFolder));
     let rescan = button(ui, "rescan", "Rescan", false);
@@ -86,6 +134,31 @@ fn library(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     out.extend(choose.changed.then_some(Action::ChooseSnapshotFolder));
     let mut rows = Vec::new();
     for (n, f) in app.folders.iter().enumerate() {
+        let menu_id = format!("folder-actions-{n}");
+        let was_open = app.view.menu.as_deref() == Some(menu_id.as_str());
+        let actions_btn = icon_button(ui, &menu_id, Icon::Menu, "Folder actions", was_open);
+        let mut open = if actions_btn.changed {
+            !was_open
+        } else {
+            was_open
+        };
+        let (pop, picked) = file_path_menu(ui, t, &menu_id, &mut open, FilePathMenuActions::all());
+        if let Some(action) = picked {
+            match action {
+                FilePathAction::RevealInFileManager => {
+                    out.push(Action::RevealPath(f.path.clone()));
+                }
+                FilePathAction::CopyPath => {
+                    ui.set_clipboard(f.path.clone());
+                }
+            }
+        }
+        if open {
+            app.view.menu = Some(menu_id);
+            *floating = Some(pop);
+        } else if app.view.menu.as_deref() == Some(menu_id.as_str()) {
+            app.view.menu = None;
+        }
         let remove = icon_button(
             ui,
             format!("folder-remove-{n}"),
@@ -98,7 +171,11 @@ fn library(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             false,
         );
         out.extend(remove.changed.then_some(Action::RemoveFolder(n)));
-        rows.push(super::browser::scan_folder(f, Some(remove.el)).id(format!("folder-{n}")));
+        let controls = row![actions_btn.el, remove.el]
+            .gap(TIGHT)
+            .align(Align::Center)
+            .shrink(0);
+        rows.push(super::browser::scan_folder(f, Some(controls)).id(format!("folder-{n}")));
     }
     if app.folders.is_empty() {
         rows.push(caption("No folders yet").fill(secondary()));
@@ -142,17 +219,16 @@ fn interface(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>, floating: &mut O
     };
     let at = SCALES.iter().position(|&s| s == percent);
     let current = at.and_then(|n| refs.get(n)).copied().unwrap_or("100%");
-    let (size_el, size_pop, size_changed) = kontra_design::dropdown_floating(
+    let (size_el, size_changed) = setting_dropdown(
         ui,
         &mut app.view.menu,
+        floating,
         "scale",
-        (None, current, "Interface scale"),
+        current,
+        "Interface scale",
         &refs,
         at,
     );
-    if size_pop.is_some() {
-        *floating = size_pop;
-    }
     if let Some(&s) = size_changed.and_then(|n| SCALES.get(n)) {
         app.view.scale = s;
         out.push(Action::Scale(s));
@@ -164,44 +240,34 @@ fn interface(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>, floating: &mut O
     let face_current = face_at
         .and_then(|pos| face_labels.get(pos).copied())
         .unwrap_or("Fit");
-    let (face_el, face_pop, face_changed) = kontra_design::dropdown_floating(
+    let (face_el, face_changed) = setting_dropdown(
         ui,
         &mut app.view.menu,
+        floating,
         "face-scale",
-        (
-            None,
-            face_current,
-            "How large a library's own view is drawn",
-        ),
+        face_current,
+        "How large a library's own view is drawn",
         &face_labels,
         face_at,
     );
-    if face_pop.is_some() {
-        *floating = face_pop;
-    }
     if let Some(&(idx, _)) = face_changed.and_then(|n| super::FACE_SCALE_MENU.get(n)) {
         app.view.face_scale = idx;
     }
     let at = Presentation::ALL
         .iter()
         .position(|l| *l == app.view.face_look);
-    let (look_el, look_pop, look_changed) = kontra_design::dropdown_floating(
+    let (look_el, look_changed) = setting_dropdown(
         ui,
         &mut app.view.menu,
+        floating,
         "face-look",
-        (
-            None,
-            at.and_then(|a| Presentation::LABELS.get(a))
-                .copied()
-                .unwrap_or("Original"),
-            "How a library's view is drawn, unless its part chose",
-        ),
+        at.and_then(|a| Presentation::LABELS.get(a))
+            .copied()
+            .unwrap_or("Original"),
+        "How a library's view is drawn, unless its part chose",
         &Presentation::LABELS,
         at,
     );
-    if look_pop.is_some() {
-        *floating = look_pop;
-    }
     if let Some(&l) = look_changed.and_then(|a| Presentation::ALL.get(a)) {
         app.view.face_look = l;
     }
@@ -222,21 +288,16 @@ fn appearance(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>, floating: &mut 
     let mut look = before;
     let names: Vec<&str> = Look::PRESETS.iter().map(|(n, _)| *n).collect();
     let at = Look::PRESETS.iter().position(|(_, l)| *l == look);
-    let (preset_el, preset_pop, preset_changed) = kontra_design::dropdown_floating(
+    let (preset_el, preset_changed) = setting_dropdown(
         ui,
         &mut app.view.menu,
+        floating,
         "theme-preset",
-        (
-            None,
-            at.and_then(|a| names.get(a)).copied().unwrap_or("Custom"),
-            "A ready-made set of colours",
-        ),
+        at.and_then(|a| names.get(a)).copied().unwrap_or("Custom"),
+        "A ready-made set of colours",
         &names,
         at,
     );
-    if preset_pop.is_some() {
-        *floating = preset_pop;
-    }
     if let Some(&(_, l)) = preset_changed.and_then(|n| Look::PRESETS.get(n)) {
         look = l;
     }
@@ -272,9 +333,7 @@ fn appearance(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>, floating: &mut 
         let hit = activated(ui, id.as_str());
         let open = kit::toggle(ui, &mut app.view.menu, &id, hit);
         let swatch = row![
-            block(TEXT, TEXT)
-                .fill(color)
-                .stroke(fade(Role::Ink, 0.3), HAIR),
+            block(TEXT, TEXT).fill(color),
             caption(theme::hex(color)).fill(ink()).lines(1),
         ]
         .gap(TIGHT)
@@ -347,16 +406,33 @@ fn midi(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     )
 }
 
+fn privacy(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action>) -> El {
+    let (diag_row, diag_toggled) = diagnostics_opt_out_row(
+        ui,
+        t,
+        "settings-diagnostics-opt-out",
+        &mut app.settings_state.common.diagnostics_opt_in,
+    );
+    if let Some(enabled) = diag_toggled {
+        out.push(Action::DiagnosticsEnabled(enabled));
+    }
+    group("Privacy", vec![diag_row])
+}
+
 fn about(ui: &mut Ui, app: &mut App) -> El {
     let open = button(ui, "settings-about", "About KONTRA…", false);
     if open.changed {
         app.view.sheet = Some(Sheet::About);
     }
+    let diag = button(ui, "settings-diagnostics", "Diagnostics…", false);
+    if diag.changed {
+        app.view.sheet = Some(Sheet::Diagnostics);
+    }
     group(
         "About & diagnostics",
         vec![line(
             &format!("KONTRA {} · {}", app.build.version, app.build.revision),
-            open.el,
+            row![diag.el, open.el].gap(TIGHT).align(Align::Center),
         )],
     )
 }
@@ -368,158 +444,235 @@ pub struct Release {
     pub lines: Vec<String>,
 }
 
-/// CHANGELOG.md's releases in file order (newest first): each `## ` heading
-/// and the `- ` lines under it, Markdown links and emphasis reduced to
-/// their text. The preamble before the first release is left out.
+/// CHANGELOG.md's releases in file order (newest first), delegating parsing to
+/// [`morf_kit_shell::parse_changelog`].
 #[must_use]
 pub fn changelog(text: &str) -> Vec<Release> {
-    let mut releases: Vec<Release> = Vec::new();
-    for raw in text.lines() {
-        if let Some(h) = raw.strip_prefix("## ") {
-            releases.push(Release {
-                heading: plain(h),
-                lines: Vec::new(),
-            });
-            continue;
-        }
-        let Some(r) = releases.last_mut() else {
-            continue;
-        };
-        if let Some(item) = raw.strip_prefix("- ").or_else(|| raw.strip_prefix("* ")) {
-            r.lines.push(plain(item));
-        } else if raw.starts_with("  ") && !raw.trim().is_empty() {
-            // A wrapped item continues the one before it.
-            if let Some(last) = r.lines.last_mut() {
-                last.push(' ');
-                last.push_str(&plain(raw.trim()));
-            }
-        }
-    }
-    releases
+    morf_kit_shell::parse_changelog(text)
+        .into_iter()
+        .map(|r| Release {
+            heading: r.heading,
+            lines: r.lines,
+        })
+        .collect()
 }
 
-/// `s` without Markdown: `[text](url)` → text; `**`, `` ` `` dropped.
-fn plain(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(open) = rest.find('[') {
-        let (before, after) = rest.split_at(open);
-        out.push_str(before);
-        let close = after
-            .find("](")
-            .and_then(|c| Some((c, c + after[c..].find(')')?)));
-        match close {
-            Some((c, end)) => {
-                out.push_str(after.get(1..c).unwrap_or_default());
-                rest = after.get(end + 1..).unwrap_or_default();
-            }
-            None => {
-                out.push('[');
-                rest = after.get(1..).unwrap_or_default();
-            }
-        }
-    }
-    out.push_str(rest);
-    // Noto Sans has no arrows: `→` would draw an empty box.
-    out.replace("**", "")
-        .replace('`', "")
-        .replace('→', "->")
-        .trim()
-        .to_owned()
-}
-
-/// About: the build on the left, the changelog scrolling on the right.
-fn about_view(_ui: &mut Ui, build: &Build) -> El {
-    let fact = |k: &str, v: &str, id: &str| {
-        row![
-            caption(k.to_owned())
-                .fill(secondary())
-                .w(TEXT * 5.)
-                .shrink(0),
-            caption(v.to_owned())
-                .fill(ink())
-                .lines(2)
-                .min_w(0)
-                .grow(1)
-                .id(id.to_owned()),
-        ]
-        .gap(SPACE)
-        .align(Align::Start)
+fn activity_items(app: &App) -> Vec<ActivityItem> {
+    let source: Box<dyn Iterator<Item = &String>> = if app.view.report_developer {
+        Box::new(app.report.iter().chain(app.report_latent.iter()))
+    } else {
+        Box::new(app.report.iter())
     };
-    let left = col![
-        row![title("KONTRA")].align(Align::Center),
-        caption("One engine that plays Kontakt, UVI and SFZ libraries as they were written.")
-            .fill(secondary())
-            .wrap_text()
-            .w(Len::Pct(100.))
-            .min_w(0),
-        rule(),
-        fact("Version", build.version, "about-version"),
-        fact("Commit", build.revision, "about-revision"),
-        fact("Built", build.built, "about-built"),
-        fact("Target", build.target, "about-target"),
-        fact("Formats", build.formats, "about-formats"),
-    ]
-    .gap(SPACE)
-    .align(Align::Stretch)
-    .w(TEXT * 20.)
-    .shrink(0);
-    // Hundreds of wrapped lines: parsed, shaped and laid out once, then kept
-    // while the list scrolls under them (`changelog` is a `&'static str`,
-    // so where it lives is what it is).
-    let text = build.changelog;
-    let log = changelog_list(text);
-    let right = col![
-        row![section("Changelog")].align(Align::Center),
-        col![log].scroll().id("about-changelog").min_h(0).grow(1),
-    ]
-    .gap(SPACE)
-    .align(Align::Stretch)
-    .grow(1)
-    .min_w(0)
-    .min_h(0);
-    row![left, kit::vrule(), right]
-        .gap(SPACE * 2.)
-        .align(Align::Stretch)
-        .min_h(0)
-        .grow(1)
+    source
+        .enumerate()
+        .map(|(idx, line)| {
+            let severity = if line.starts_with("[Broken]") || line.contains("Error") {
+                ActivitySeverity::Error
+            } else if line.starts_with("[Audible]") || line.starts_with("[Cosmetic]") {
+                ActivitySeverity::Warning
+            } else {
+                ActivitySeverity::Info
+            };
+            let message = line.lines().next().unwrap_or_default().to_owned();
+            ActivityItem {
+                timestamp: format!("#{:>2}", idx + 1),
+                severity,
+                message,
+            }
+        })
+        .collect()
 }
 
-/// The changelog's releases, a heading over its bulleted lines each.
-fn changelog_list(text: &str) -> El {
-    let mut log = Vec::new();
-    for (idx, r) in changelog(text).into_iter().enumerate() {
-        log.push(
-            row![
-                body(r.heading)
-                    .fill(ink())
-                    .axes(&[("wght", kontra_design::WEIGHT_SEMIBOLD)])
-                    .lines(1)
-                    .min_w(0)
-            ]
-            .pad(kit::edges(if idx == 0 { 0. } else { SPACE }, 0., 0., 0.)),
-        );
-        // One text node for all its lines: a scroll moves every node under
-        // the scroller each frame, so the cost follows the count of nodes.
-        let lines: Vec<String> = r.lines.iter().map(|l| format!("•  {l}")).collect();
-        if !lines.is_empty() {
-            log.push(
-                caption(lines.join("\n"))
-                    .fill(ink())
-                    .wrap_text()
-                    .w(Len::Pct(100.))
-                    .min_w(0),
-            );
+/// Closes any active [`morf_kit_shell::PluginShellOverlay`] modal and resets
+/// `morf-kit-shell`'s internal overlay memory (e.g. when `app.pick` or a preset
+/// sheet interrupts an open shell modal).
+pub(super) fn close_shell(ui: &mut Ui, app: &mut App) {
+    if app.view.shell.is_open() {
+        app.view.shell.close();
+        let t = kontra_design::kit();
+        let mut shell = app.view.shell;
+        let _ = shell.render_with(ui, &t, true, |_, _| (El::empty(), None, false));
+        app.view.shell = shell;
+    }
+}
+
+/// Renders the active `Settings`, `About`, or `Diagnostics` modal through
+/// [`morf_kit_shell::PluginShellOverlay`] with viewport-safe bounds from
+/// [`morf_kit_overlay::clamped_modal_bounds`].
+pub(super) fn shell_overlay(
+    ui: &mut Ui,
+    app: &mut App,
+    mut had_menu: bool,
+    out: &mut Vec<Action>,
+) -> Option<El> {
+    let mut active_sheet = app.view.sheet?;
+    let mut active_modal = modal_for_sheet(active_sheet)?;
+
+    // Resolve Settings -> About / Diagnostics transitions before rendering so
+    // the target modal appears on the exact click-release frame even on 0-Hz
+    // or `MotionPolicy::Off` hosts without waiting on `ui.request_frame()`.
+    if active_modal == ShellModal::Settings {
+        if activated(ui, "settings-about") {
+            active_sheet = Sheet::About;
+            active_modal = ShellModal::About;
+            app.view.sheet = Some(active_sheet);
+            app.view.menu = None;
+            had_menu = false;
+        } else if activated(ui, "settings-diagnostics") {
+            active_sheet = Sheet::Diagnostics;
+            active_modal = ShellModal::Diagnostics;
+            app.view.sheet = Some(active_sheet);
+            app.view.menu = None;
+            had_menu = false;
         }
     }
-    col(log)
-        .gap(TIGHT)
-        .align(Align::Stretch)
-        .pad(kit::edges(0., SPACE, 0., 0.))
+
+    if app.view.shell.active() != active_modal {
+        app.view.shell.open(active_modal);
+    }
+
+    let mut shell = app.view.shell;
+    let t = kontra_design::kit();
+    let scrim = shell.render_with(ui, &t, true, |ui, modal| {
+        let mut floating = None;
+        let (card, open, close_id) = match modal {
+            ShellModal::Settings => {
+                let body = settings_body(ui, &t, app, out, &mut floating);
+                let mut spec = SettingsSpec::new("settings");
+                spec.layout = SettingsLayout::ModalCard;
+                spec.show_common_tab = false;
+                spec.custom_tabs
+                    .push(SettingsTab::new("kontra", "Settings", body));
+                let res = settings_panel(ui, &t, &mut app.settings_state, spec);
+                if res.floating.is_some() {
+                    floating = res.floating;
+                }
+                if let Some(enabled) = res.diagnostics_toggled {
+                    out.push(Action::DiagnosticsEnabled(enabled));
+                }
+                let preferred = (TEXT * 62., TEXT * 46.);
+                let viewport = viewport_size(ui, preferred);
+                let (cw, ch) =
+                    clamped_modal_bounds(viewport, preferred, (TEXT * 30., TEXT * 20.), INSET);
+                (res.el.max_w(cw).max_h(ch), res.open, "settings.close")
+            }
+            ShellModal::About => {
+                let build = BuildInfo {
+                    app_name: "KONTRA".into(),
+                    version: app.build.version.into(),
+                    revision: (!app.build.revision.is_empty()).then(|| app.build.revision.into()),
+                    built_at: (!app.build.built.is_empty()).then(|| app.build.built.into()),
+                    target: (!app.build.target.is_empty()).then(|| app.build.target.into()),
+                    formats: (!app.build.formats.is_empty()).then(|| app.build.formats.into()),
+                    edition: None,
+                };
+                let brand = AboutBrand {
+                    name: "Matari Audio".into(),
+                    tagline: None,
+                    url: Some(BRAND_URL.into()),
+                };
+                let links = [AboutLink {
+                    label: "GitHub".into(),
+                    url: REPO_URL.into(),
+                }];
+                let res = about_modal(
+                    ui,
+                    &t,
+                    &mut app.about_state,
+                    AboutSpec {
+                        id: "about",
+                        build: &build,
+                        summary: Some(
+                            "One engine that plays Kontakt, UVI and SFZ libraries as they were written.",
+                        ),
+                        changelog_md: Some(app.build.changelog),
+                        full_changelog_url: Some(CHANGELOG_URL),
+                        brand: Some(&brand),
+                        links: &links,
+                        logo: None,
+                    },
+                );
+                if let Some(url) = res.open_url {
+                    out.push(Action::OpenUrl(url));
+                }
+                let preferred = (TEXT * 64., TEXT * 46.);
+                let viewport = viewport_size(ui, preferred);
+                let (cw, ch) =
+                    clamped_modal_bounds(viewport, preferred, (TEXT * 30., TEXT * 20.), INSET);
+                (res.el.max_w(cw).max_h(ch), res.open, "about.close")
+            }
+            ShellModal::Diagnostics => {
+                let close = button(ui, "diagnostics.close", "Close", false);
+                let sys_info = format!(
+                    "KONTRA {} ({}) | {} | {} | Parts: {} | RAM: {} MB",
+                    app.build.version,
+                    app.build.revision,
+                    app.build.target,
+                    app.build.formats,
+                    app.parts.len(),
+                    app.stats.ram_mb,
+                );
+                let metrics = DiagnosticsMetrics {
+                    cpu_pct: Some(app.perf.total_cpu_pct),
+                    peak_pct: Some(app.perf.peak_cpu_pct),
+                    voices: Some(if app.perf.blocks > 0 {
+                        app.perf.voices
+                    } else {
+                        app.stats.voices
+                    }),
+                    xruns: Some(app.perf.xrun_count),
+                    ..DiagnosticsMetrics::default()
+                };
+                let activity = activity_items(app);
+                let target = ReportTarget::GitHubIssue {
+                    repo_url: REPO_URL.into(),
+                    label: Some("Open Issue".into()),
+                };
+                let spec = DiagnosticsSpec {
+                    id: "diagnostics.panel",
+                    sys_info: &sys_info,
+                    metrics: &metrics,
+                    activity: &activity,
+                    report_target: &target,
+                };
+                let res = diagnostics_panel(ui, &t, &mut app.diagnostics_state, &spec);
+                match res.action {
+                    Some(DiagnosticsAction::CopySysInfo(_)) => out.push(Action::CopyDiagnostics),
+                    Some(DiagnosticsAction::OpenIssue { url, .. }) => out.push(Action::OpenUrl(url)),
+                    Some(DiagnosticsAction::SubmitReport { .. }) | None => {}
+                }
+                let preferred = (TEXT * 58., TEXT * 42.);
+                let viewport = viewport_size(ui, preferred);
+                let (cw, ch) =
+                    clamped_modal_bounds(viewport, preferred, (TEXT * 28., TEXT * 18.), INSET);
+                let card = modal_card(
+                    &t,
+                    "diagnostics",
+                    "Diagnostics",
+                    Some(close.el),
+                    res.el,
+                    cw,
+                    ch,
+                );
+                (card, !close.changed, "diagnostics.close")
+            }
+            ShellModal::None | ShellModal::License => (El::empty(), false, ""),
+        };
+
+        let keep_open = open || (had_menu && !activated(ui, close_id));
+        (card, floating, keep_open)
+    });
+    app.view.shell = shell;
+
+    if !app.view.shell.is_open() {
+        app.view.sheet = None;
+        app.view.menu = None;
+    }
+    scrim
 }
 
-/// The open sheet: Settings, a preset dialog or About, plus any hoisted
-/// floating popup so menus and colour pickers paint above the clipped sheet.
+/// The open preset dialog sheet (Save, Rename, Delete), plus any hoisted
+/// floating popup so menus paint above the clipped sheet.
 pub(super) fn sheet(
     ui: &mut Ui,
     app: &mut App,
@@ -527,39 +680,17 @@ pub(super) fn sheet(
     out: &mut Vec<Action>,
 ) -> (El, Option<El>) {
     let had_menu = app.view.menu.is_some();
-    let mut floating = None;
     let (title, content) = match which {
-        Sheet::Settings => ("Settings", view(ui, app, out, &mut floating)),
         Sheet::SavePreset(n) | Sheet::RenamePreset(n) | Sheet::DeletePreset(n) => {
             super::preset::sheet(ui, app, n, which, out)
         }
-        Sheet::About => ("About", about_view(ui, &app.build)),
+        Sheet::Settings | Sheet::About | Sheet::Diagnostics => return (El::empty(), None),
     };
     let r = kit::sheet(ui, "sheet", title, content);
     if r.changed && (!had_menu || activated(ui, "sheet-close")) {
         app.view.sheet = None;
     }
-    let card = match which {
-        Sheet::About => {
-            r.el.w(Len::Pct(100.))
-                .h(Len::Pct(100.))
-                .max_w(TEXT * 64.)
-                .max_h(TEXT * 46.)
-                .shrink(1)
-                .min_w(0)
-                .min_h(0)
-        }
-        Sheet::Settings => {
-            r.el.w(Len::Pct(100.))
-                .max_w(TEXT * 60.)
-                .max_h(TEXT * 42.)
-                .shrink(1)
-                .min_w(0)
-                .min_h(0)
-        }
-        _ => r.el,
-    };
-    (card, floating)
+    (r.el, None)
 }
 
 #[cfg(test)]
@@ -578,6 +709,5 @@ mod tests {
         );
         assert_eq!(r[1].heading, "0.6.23 — 2026-11-24");
         assert_eq!(r[1].lines, ["kontra: fix (#144)"]);
-        assert_eq!(plain("a [b (c)"), "a [b (c)");
     }
 }

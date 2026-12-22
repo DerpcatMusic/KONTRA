@@ -2,13 +2,14 @@
 //! built on MORF 2's native `Pin` anchoring and `Ui::dismissed`.
 
 use morf::prelude::*;
+use morf_kit::container;
 
 use crate::controls::latch;
 use crate::icons::{Icon, glyph};
-use crate::layout::{Response, a11y_button, activated};
+use crate::layout::{Response, a11y_button, activated, focus_ring};
 use crate::tokens::{
     CONTROL, HAIR, INSET, MARK, NOTCH, SMALL, SPACE, TEXT, TIGHT, WEIGHT_SEMIBOLD, edges, fade,
-    hairline, ink, lift, raised, secondary, surface,
+    ink, kit, lift, raised, secondary, surface,
 };
 
 /// One item in a sectioned popup menu.
@@ -83,14 +84,12 @@ pub fn list_row(
         .when(selected, |e| e.fill(raised()))
         .when(!selected && active, |e| e.fill(lift(2)))
         .when(!selected && !active && hovered, |e| e.fill(lift(1)))
-        .when(ui.focus_visible(id.as_str()), |e| {
-            e.stroke(fade(Role::Primary, 0.9), HAIR)
-        })
         .focusable()
         .cursor(Cursor::Pointer)
         .a11y(a11y_button(label))
         .tip(label.to_owned())
         .id(id);
+    let el = focus_ring(el, ui.focus_visible(id.as_str()));
     Response { changed, el }
 }
 
@@ -123,13 +122,11 @@ fn menu_item(
     .when(selected, |e| e.fill(raised()))
     .when(!selected && active, |e| e.fill(lift(2)))
     .when(!selected && !active && hovered, |e| e.fill(lift(1)))
-    .when(ui.focus_visible(id.as_str()), |e| {
-        e.stroke(fade(Role::Primary, 0.9), HAIR)
-    })
     .focusable()
     .cursor(Cursor::Pointer)
     .a11y(a11y_button(label))
-    .id(id);
+    .id(id.clone());
+    let face = focus_ring(face, ui.focus_visible(id.as_str()));
     Response { changed, el: face }
 }
 
@@ -199,6 +196,7 @@ pub fn tree_row(
         .cursor(Cursor::Pointer)
         .a11y(a11y_button(title_text))
         .id(id);
+    let el = focus_ring(el, ui.focus_visible(id));
     (el, clicked, mute_out, solo_out)
 }
 
@@ -226,11 +224,8 @@ pub fn toggle_menu(ui: &Ui, open: &mut Option<String>, id: &str, hit: bool) -> b
 /// native `Pin`, giving the popover container `popup_id`.
 #[must_use]
 fn popup_with_id(_ui: &Ui, anchor: &str, popup_id: String, content: El) -> El {
-    col([content])
-        .align(Align::Stretch)
+    container::popover(&kit(), [content])
         .pad(TIGHT)
-        .fill(lift(2))
-        .stroke(hairline(), HAIR)
         .pin(Pin::to(anchor).below())
         .id(popup_id)
 }
@@ -246,11 +241,8 @@ pub fn popup(ui: &Ui, anchor: &str, content: El) -> El {
 /// inside sheets such as colour swatches).
 #[must_use]
 pub fn popup_end(_ui: &Ui, anchor: &str, content: El) -> El {
-    col([content])
-        .align(Align::Stretch)
+    container::popover(&kit(), [content])
         .pad(TIGHT)
-        .fill(lift(2))
-        .stroke(hairline(), HAIR)
         .pin(Pin::to(anchor).below().align_end())
         .id(format!("{anchor}-popup"))
 }
@@ -417,10 +409,6 @@ fn trigger_menu_parts(
         .h(CONTROL * 0.9)
         .when(active, |e| e.fill(lift(2)))
         .when(!active && (is_open || hovered), |e| e.fill(lift(1)))
-        .when(is_open, |e| e.stroke(hairline(), HAIR))
-        .when(!is_open && ui.focus_visible(id), |e| {
-            e.stroke(fade(Role::Primary, 0.9), HAIR)
-        })
         .focusable()
         .cursor(Cursor::Pointer)
         .a11y(a11y_button(tip))
@@ -431,6 +419,7 @@ fn trigger_menu_parts(
         trigger.shrink(0)
     }
     .id(id);
+    let trigger = focus_ring(trigger, ui.focus_visible(id));
 
     let cols = if items.len() > 8 && items.iter().all(|i| i.chars().count() <= 4) {
         4
@@ -478,15 +467,13 @@ pub fn sectioned_menu(
         .when(!(active || is_open) && !pressed && hovered, |e| {
             e.fill(lift(1))
         })
-        .when(ui.focus_visible(id), |e| {
-            e.stroke(fade(Role::Primary, 0.9), HAIR)
-        })
         .focusable()
         .cursor(Cursor::Pointer)
         .a11y(a11y_button(tip))
         .when(!is_open, |e| e.tip(tip.to_owned()))
         .shrink(0)
         .id(id);
+    let trigger = focus_ring(trigger, ui.focus_visible(id));
 
     let mut picked = None;
     let el = if is_open {

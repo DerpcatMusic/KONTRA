@@ -140,7 +140,6 @@ fn grid(
     };
     let grid_key = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        let rect_bits = ui.rect(id.as_str()).map(|r| (r.w.to_bits(), r.h.to_bits()));
         (
             n,
             p.zones.len(),
@@ -151,7 +150,6 @@ fn grid(
             shown.last().copied(),
             v.mapping_zone,
             v.mapping_group,
-            rect_bits,
             interact_gen,
         )
             .hash(&mut h);

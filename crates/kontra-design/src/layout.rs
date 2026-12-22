@@ -2,12 +2,16 @@
 //! helpers built purely from MORF 2 layout primitives and KONTRA tokens.
 
 use morf::prelude::*;
+use morf_kit::container;
 
 use crate::icons::{Icon, glyph};
 use crate::tokens::{
     CONTROL, HAIR, HEADING, INSET, LookSet, NOTCH, RADIUS_NONE, SMALL, SPACE, TEXT, TIGHT,
-    WEIGHT_SEMIBOLD, hairline, ink, lift, palette, raised, secondary, warning, well,
+    WEIGHT_SEMIBOLD, banner_wash_gradient, card_fallback_gradient, card_scrim_gradient, hairline,
+    ink, kit, palette, raised, secondary, warning,
 };
+
+pub use morf_kit::activated;
 
 /// A composite's element and what the user did with it this frame.
 #[derive(Debug)]
@@ -25,11 +29,7 @@ impl<T> IntoEl for Response<T> {
 /// Horizontal hairline separator.
 #[must_use]
 pub fn rule() -> El {
-    row([])
-        .h(HAIR)
-        .fill(hairline())
-        .align_self(Align::Stretch)
-        .shrink(0)
+    morf_kit::rule(&kit())
 }
 
 /// Vertical hairline separator: stretches cleanly across a row (including
@@ -90,15 +90,40 @@ pub fn empty_state(headline: impl Into<String>, detail: impl Into<String>) -> El
     .align_self(Align::Stretch)
 }
 
-/// Returns whether `id` was clicked or activated via Enter/Space while focused.
+/// Applies KONTRA's keyboard focus ring using a zero-blur inset spread shadow
+/// so it never overwrites `.stroke()`, shifts layout, or clips inside scroll
+/// viewports and zero-gap sibling rows.
 #[must_use]
-pub fn activated(ui: &Ui, id: &str) -> bool {
-    ui.clicked(id)
-        || (ui.focused(id)
-            && ui
-                .keys()
-                .iter()
-                .any(|k| matches!(k.key, Key::Enter | Key::Space)))
+pub fn focus_ring(el: El, visible: bool) -> El {
+    if !visible {
+        return el;
+    }
+    let t = kit();
+    el.inset_shadow(
+        0.0,
+        0.0,
+        0.0,
+        t.chrome.focus_width,
+        t.tone(t.chrome.focus_ring),
+    )
+}
+
+/// Smooth 135° dark moody fallback gradient for a library card without artwork.
+#[must_use]
+pub fn card_fallback(name: &str) -> El {
+    block(Len::Fill, Len::Fill).fill_gradient(card_fallback_gradient(name))
+}
+
+/// Smooth 180° vertical dark scrim gradient rising from a library card's foot.
+#[must_use]
+pub fn card_scrim(foot: f32) -> El {
+    block(Len::Fill, Len::Fill).fill_gradient(card_scrim_gradient(foot))
+}
+
+/// Smooth 90° horizontal fade-out wash over a part header's library banner artwork.
+#[must_use]
+pub fn banner_wash() -> El {
+    block(Len::Fill, Len::Fill).fill_gradient(banner_wash_gradient())
 }
 
 /// Modal sheet card with uppercase section title, close button, and body
@@ -110,6 +135,7 @@ pub fn sheet(ui: &mut Ui, id: &str, title_text: &str, content: El) -> Response<b
     let close_hovered = ui.hovered(&close_id);
     let dismissed = ui.dismissed(&[id]) || close_hit;
 
+    let t = kit();
     let close_btn = stack([glyph(
         Icon::Close,
         TEXT + TIGHT,
@@ -117,7 +143,7 @@ pub fn sheet(ui: &mut Ui, id: &str, title_text: &str, content: El) -> Response<b
     )
     .centered()])
     .size(CONTROL, CONTROL)
-    .when(close_hovered, |e| e.fill(lift(2)))
+    .when(close_hovered, |e| e.fill(raised()))
     .cursor(Cursor::Pointer)
     .focusable()
     .a11y(a11y_button("Close"))
@@ -129,12 +155,8 @@ pub fn sheet(ui: &mut Ui, id: &str, title_text: &str, content: El) -> Response<b
         .align_self(Align::Stretch)
         .shrink(0);
 
-    let card = col([header, rule(), content.grow(1.0).min_h(0)])
-        .gap(INSET)
+    let card = container::popover(&t, [header, rule(), content.grow(1.0).min_h(0)])
         .pad(INSET * 1.5)
-        .align(Align::Stretch)
-        .fill(lift(1))
-        .stroke(hairline(), HAIR)
         .w(TEXT * 36.0)
         .max_w(CONTROL * 26.0)
         .max_h(CONTROL * 24.0)
@@ -194,13 +216,10 @@ pub fn code_view(id: &str, source: &str, diagnostics: &[(u32, String)]) -> El {
             rows.push(r);
         }
     }
-    col(rows)
-        .align(Align::Stretch)
+    container::well(&kit(), rows)
         .align_self(Align::Stretch)
         .grow(1.0)
         .min_h(CONTROL * 4.0)
-        .fill(well())
-        .stroke(hairline(), HAIR)
         .scroll()
         .id(id)
 }
@@ -266,5 +285,44 @@ mod tests {
         let pos = ui.rect("pos").expect("pos rect");
         assert!((pos.x - 14.0).abs() < 1e-3, "pos.x={}", pos.x);
         assert!((pos.y - 7.0).abs() < 1e-3, "pos.y={}", pos.y);
+    }
+
+    #[test]
+    fn activated_guards_mods_and_focus_ring_preserves_stroke() {
+        let mut ui = crate::ui();
+        let make = || {
+            let b = super::focus_ring(
+                block(24.0, 24.0)
+                    .stroke(crate::tokens::hairline(), crate::tokens::HAIR)
+                    .focusable()
+                    .id("btn"),
+                true,
+            );
+            assert!(b.style.extra.as_ref().is_some_and(|e| e.stroke.is_some()));
+            assert!(b.style.extra.as_ref().is_some_and(|e| e.shadows.is_some()));
+            b
+        };
+        ui.frame(
+            make(),
+            Some(Size::new(40.0, 40.0)),
+            Input::default(),
+            1.0 / 60.0,
+        )
+        .unwrap();
+        ui.focus("btn");
+        let mut ctrl_enter = Input::default();
+        ctrl_enter.keys.push(KeyPress {
+            key: Key::Enter,
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        });
+        ui.frame(make(), Some(Size::new(40.0, 40.0)), ctrl_enter, 1.0 / 60.0)
+            .unwrap();
+        assert!(
+            !super::activated(&ui, "btn"),
+            "Ctrl+Enter must not activate a button"
+        );
     }
 }

@@ -10,12 +10,13 @@ use morf_kit_controls::KnobStyle;
 use morf_kit_entry::{EntryOpts, EntryState};
 
 use crate::icons::{Icon, glyph};
-use crate::layout::{Response, a11y_button, a11y_role, activated, place_at, pointer_local};
+use crate::layout::{
+    Response, a11y_button, a11y_role, activated, focus_ring, place_at, pointer_local,
+};
 use crate::tokens::{
     CONTROL, HAIR, LookSet, MIXER_FX_KNOB_SIZE, NOTCH, RADIUS_NONE, RADIUS_SMALL, SMALL, SPACE,
-    TEXT, TIGHT, WEIGHT_SEMIBOLD, accent, color_to_hsv, edges, fade, hairline, hex, hsv_hue_bar,
-    hsv_sv_square, hsv_to_srgb, ink, kit, kit_for_nudge, lift, on_color, palette, parse_hex,
-    raised, secondary, slider_lit_color, slider_thumb_color, srgb, warning, well,
+    TEXT, TIGHT, WEIGHT_SEMIBOLD, accent, edges, fade, hex, ink, kit, kit_for_nudge, lift,
+    on_color, palette, parse_hex, secondary, slider_lit_color, slider_thumb_color, warning, well,
 };
 
 /// Top of KONTRA's wedge fader scale (+6 dB).
@@ -71,34 +72,58 @@ pub fn peak_norm(linear: f32) -> f32 {
     ((db - WEDGE_FLOOR_DB as f32) / (-WEDGE_FLOOR_DB as f32)).clamp(0.0, 1.0)
 }
 
+/// Applies shared KONTRA interactive control chrome via `morf_kit::Skin::control`
+/// (emit-time 5-plane hover/press wash, focusable, pointer cursor, a11y, focus ring).
+fn control_chrome(ui: &mut Ui, id: Id, el: El, emphasis: morf_kit::Emphasis, a11y: A11y) -> El {
+    let t = kit();
+    let h = morf_kit::hover(ui, &t, id);
+    let p = morf_kit::press(ui, &t, id);
+    let state = if ui.focus_visible(id.as_str()) {
+        morf_kit::plane::State::FOCUS_VISIBLE
+    } else {
+        morf_kit::plane::State::NONE
+    };
+    let el = morf_kit::Skin::control(emphasis)
+        .state(state)
+        .hover(h)
+        .press(p)
+        .apply(&t, el)
+        .focusable()
+        .a11y(a11y)
+        .cursor(Cursor::Pointer)
+        .shrink(0)
+        .id(id);
+    focus_ring(el, ui.focus_visible(id.as_str()))
+}
+
 /// Standard KONTRA flat borderless action button: a caption as wide as its label,
-/// raised when `on`, hover/press lifts, 1 px focus ring only on `focus_visible`.
+/// raised when `on`, emit-time hover/press wash, focus ring on `focus_visible`.
 pub fn button(ui: &mut Ui, id: impl Into<Id>, label: &str, on: bool) -> Response<bool> {
     let id = id.into();
     let changed = activated(ui, id.as_str());
-    let hovered = ui.hovered(id.as_str());
-    let pressed = ui.active(id.as_str());
+    let fg = if on || ui.hovered(id.as_str()) {
+        ink()
+    } else {
+        secondary()
+    };
     let el = row([body(label.to_owned())
         .text_size(TEXT)
-        .fill(if on || hovered { ink() } else { secondary() })
+        .fill(fg)
         .lines(1)
         .min_w(0)])
     .align(Align::Center)
     .justify(Justify::Center)
     .pad((SPACE, 0.0))
-    .h(CONTROL)
-    .when(on, |e| e.fill(raised()))
-    .when(!on && pressed, |e| e.fill(lift(2)))
-    .when(!on && !pressed && hovered, |e| e.fill(lift(1)))
-    .when(ui.focus_visible(id.as_str()), |e| {
-        e.stroke(fade(Role::Primary, 0.9), HAIR)
-    })
-    .focusable()
-    .a11y(a11y_button(label))
-    .cursor(Cursor::Pointer)
-    .shrink(0)
-    .id(id);
-    Response { changed, el }
+    .h(CONTROL);
+    let emphasis = if on {
+        morf_kit::Emphasis::Tonal
+    } else {
+        morf_kit::Emphasis::Quiet
+    };
+    Response {
+        changed,
+        el: control_chrome(ui, id, el, emphasis, a11y_button(label)),
+    }
 }
 
 /// Primary accent-filled button variant (for primary confirmation actions).
@@ -111,17 +136,11 @@ pub fn accent_button(ui: &mut Ui, id: impl Into<Id>, label: &str) -> Response<bo
     .align(Align::Center)
     .justify(Justify::Center)
     .pad((SPACE, 0.0))
-    .h(CONTROL)
-    .fill(Fill::from(accent()))
-    .when(ui.focus_visible(id.as_str()), |e| {
-        e.stroke(fade(Role::Primary, 0.9), HAIR)
-    })
-    .focusable()
-    .a11y(a11y_button(label))
-    .cursor(Cursor::Pointer)
-    .shrink(0)
-    .id(id);
-    Response { changed, el }
+    .h(CONTROL);
+    Response {
+        changed,
+        el: control_chrome(ui, id, el, morf_kit::Emphasis::Ink, a11y_button(label)),
+    }
 }
 
 /// Square `CONTROL × CONTROL` borderless icon button with crisp vector glyph.
@@ -134,33 +153,25 @@ pub fn icon_button(
 ) -> Response<bool> {
     let id = id.into();
     let changed = activated(ui, id.as_str());
-    let hovered = ui.hovered(id.as_str());
-    let pressed = ui.active(id.as_str());
     let fg = if ic == Icon::Warning {
         Fill::from(warning())
-    } else if on || hovered {
+    } else if on || ui.hovered(id.as_str()) {
         ink()
     } else {
         secondary()
     };
-    let mut el = stack([glyph(ic, TEXT + TIGHT, fg).centered()])
-        .size(CONTROL, CONTROL)
-        .when(on, |e| e.fill(raised()))
-        .when(!on && pressed, |e| e.fill(lift(2)))
-        .when(!on && !pressed && hovered, |e| e.fill(lift(1)))
-        .when(ui.focus_visible(id.as_str()), |e| {
-            e.stroke(fade(Role::Primary, 0.9), HAIR)
-        })
-        .focusable()
-        .a11y(a11y_button(name))
-        .cursor(Cursor::Pointer)
-        .shrink(0);
+    let mut el = stack([glyph(ic, TEXT + TIGHT, fg).centered()]).size(CONTROL, CONTROL);
     if !name.is_empty() {
         el = el.tip(name.to_owned());
     }
+    let emphasis = if on {
+        morf_kit::Emphasis::Tonal
+    } else {
+        morf_kit::Emphasis::Quiet
+    };
     Response {
         changed,
-        el: el.id(id),
+        el: control_chrome(ui, id, el, emphasis, a11y_button(name)),
     }
 }
 
@@ -168,9 +179,7 @@ pub fn icon_button(
 pub fn tab(ui: &mut Ui, id: impl Into<Id>, label: &str, current: bool) -> Response<bool> {
     let id = id.into();
     let changed = activated(ui, id.as_str());
-    let hovered = ui.hovered(id.as_str());
-    let pressed = ui.active(id.as_str());
-    let fg = if current || hovered {
+    let fg = if current || ui.hovered(id.as_str()) {
         ink()
     } else {
         secondary()
@@ -192,59 +201,44 @@ pub fn tab(ui: &mut Ui, id: impl Into<Id>, label: &str, current: bool) -> Respon
     ])
     .align(Align::Center)
     .h(CONTROL + TIGHT)
-    .pad((SPACE, 0.0))
-    .when(pressed, |e| e.fill(lift(2)))
-    .when(!pressed && hovered && !current, |e| e.fill(lift(1)))
-    .when(ui.focus_visible(id.as_str()), |e| {
-        e.stroke(fade(Role::Primary, 0.9), HAIR)
-    })
-    .focusable()
-    .a11y(a11y_button(label))
-    .cursor(Cursor::Pointer)
-    .shrink(0)
-    .id(id);
-    Response { changed, el }
+    .pad((SPACE, 0.0));
+    Response {
+        changed,
+        el: control_chrome(ui, id, el, morf_kit::Emphasis::Quiet, a11y_button(label)),
+    }
 }
 
 /// Compact borderless labelled latch (Solo/Mute/Bypass, page segments):
-/// raised while on, recessed well while off.
+/// tonal when on, recessed well when off.
 pub fn latch(ui: &mut Ui, id: impl Into<Id>, label: &str, name: &str, on: bool) -> Response<bool> {
     let id = id.into();
     let changed = activated(ui, id.as_str());
-    let hovered = ui.hovered(id.as_str());
-    let pressed = ui.active(id.as_str());
+    let fg = if on || ui.hovered(id.as_str()) {
+        ink()
+    } else {
+        secondary()
+    };
     let el = row([caption(label.to_owned())
         .axes(&[("wght", WEIGHT_SEMIBOLD)])
-        .fill(if on || hovered { ink() } else { secondary() })
+        .fill(fg)
         .lines(1)])
     .align(Align::Center)
     .justify(Justify::Center)
     .pad((TIGHT * 1.5, 0.0))
     .min_w(CONTROL * 0.8)
     .h(CONTROL * 0.8)
-    .fill(if on {
-        raised()
-    } else if pressed {
-        lift(2)
-    } else if hovered {
-        lift(1)
+    .when(!on, |e| e.fill(well()))
+    .tip(name.to_owned());
+    let a11y = a11y_role(name, "switch", Some(if on { "on" } else { "off" }.into()));
+    let emphasis = if on {
+        morf_kit::Emphasis::Tonal
     } else {
-        well()
-    })
-    .when(ui.focus_visible(id.as_str()), |e| {
-        e.stroke(fade(Role::Primary, 0.9), HAIR)
-    })
-    .focusable()
-    .a11y(a11y_role(
-        name,
-        "switch",
-        Some(if on { "on" } else { "off" }.into()),
-    ))
-    .tip(name.to_owned())
-    .cursor(Cursor::Pointer)
-    .shrink(0)
-    .id(id);
-    Response { changed, el }
+        morf_kit::Emphasis::Quiet
+    };
+    Response {
+        changed,
+        el: control_chrome(ui, id, el, emphasis, a11y),
+    }
 }
 
 /// A plain `f64` over `range` as a kit [`Value`], read out as `text`.
@@ -320,9 +314,9 @@ fn span(lo: f32, hi: f32, fill_color: Color) -> El {
     let (lo, hi) = (lo.clamp(0.0, 1.0), hi.clamp(0.0, 1.0));
     let (lo, hi) = (lo.min(hi), lo.max(hi));
     row([
-        spacer().basis(0.0).grow(lo),
-        spacer().basis(0.0).grow(hi - lo).fill(fill_color),
-        spacer().basis(0.0).grow(1.0 - hi),
+        spacer().flex(lo),
+        spacer().flex(hi - lo).fill(fill_color),
+        spacer().flex(1.0 - hi),
     ])
     .align(Align::Stretch)
     .fill(well())
@@ -330,20 +324,17 @@ fn span(lo: f32, hi: f32, fill_color: Color) -> El {
     .pass_through()
 }
 
-/// Rotary parameter knob matching pre-MORF-2 `Knob::k()`: closed dark
-/// circular disc with subtle 360° hairline rim, active sweep, and crisp radial
-/// pointer line.
-pub fn knob(
+fn make_knob(
     ui: &mut Ui,
+    t: &morf_kit::Tokens,
     id: impl Into<Id>,
     (label, readout): (&str, &str),
     value: &mut f64,
     range: RangeInclusive<f64>,
     default: f64,
 ) -> Response {
-    let t = kit();
     let mut v = Num::new(id, label, value, range, (default, readout));
-    let el = morf_kit_controls::knob(ui, &t, &mut v)
+    let el = morf_kit_controls::knob(ui, t, &mut v)
         .style(KnobStyle {
             arc: Tone::Accent,
             captions: false,
@@ -357,6 +348,20 @@ pub fn knob(
         changed: v.changed,
         el,
     }
+}
+
+/// Rotary parameter knob matching pre-MORF-2 `Knob::k()`: closed dark
+/// circular disc with subtle 360° hairline rim, active sweep, and crisp radial
+/// pointer line.
+pub fn knob(
+    ui: &mut Ui,
+    id: impl Into<Id>,
+    (label, readout): (&str, &str),
+    value: &mut f64,
+    range: RangeInclusive<f64>,
+    default: f64,
+) -> Response {
+    make_knob(ui, &kit(), id, (label, readout), value, range, default)
 }
 
 /// Compact Studio One-style rotary FX knob with custom category accent sweep,
@@ -373,21 +378,7 @@ pub fn fx_knob(
     let mut t = kit();
     t.size.knob = MIXER_FX_KNOB_SIZE;
     t.color.accent = accent_color;
-    let mut v = Num::new(id, label, value, range, (default, readout));
-    let el = morf_kit_controls::knob(ui, &t, &mut v)
-        .style(KnobStyle {
-            arc: Tone::Accent,
-            captions: false,
-            ..KnobStyle::graphite()
-        })
-        .el()
-        .cursor(Cursor::NsResize)
-        .tip(format!("{label}: {readout}"))
-        .shrink(0);
-    Response {
-        changed: v.changed,
-        el,
-    }
+    make_knob(ui, &t, id, (label, readout), value, range, default)
 }
 
 /// Drives a linear normalized value (`0..=1`) via pointer press/drag, double-click, and arrow keys.
@@ -532,9 +523,6 @@ pub fn slider(
     let el = stack(layers)
         .w(w)
         .h(h)
-        .when(ui.focus_visible(key), |e| {
-            e.stroke(fade(Role::Primary, 0.9), HAIR)
-        })
         .focusable()
         .cursor(if vertical {
             Cursor::NsResize
@@ -545,6 +533,7 @@ pub fn slider(
         .tip(name.to_owned())
         .shrink(0)
         .id(id);
+    let el = focus_ring(el, ui.focus_visible(key));
     Response { changed, el }
 }
 
@@ -714,7 +703,7 @@ pub fn nudge(
 
 /// Single-line borderless recessed search field with leading `Icon::Search`,
 /// muted `SMALL` placeholder overlay when empty, and inline `{id}-clear` button.
-pub fn field(ui: &mut Ui, id: impl Into<Id>, hint: &str, value: &mut String) -> Response {
+pub fn field(ui: &mut Ui, id: impl Into<Id>, hint: &str, value: &mut String) -> morf_kit::Response {
     let id = id.into();
     let clear_id = format!("{}-clear", id.as_str());
     let mut cleared = false;
@@ -778,39 +767,30 @@ pub fn field(ui: &mut Ui, id: impl Into<Id>, hint: &str, value: &mut String) -> 
         ))
         .h(CONTROL)
         .fill(well())
-        .when(focused, |e| e.stroke(fade(Role::Primary, 0.9), HAIR))
         .grow(1.0)
         .min_w(CONTROL * 3.0);
-    Response {
+    let el = focus_ring(el, focused);
+    morf_kit::Response {
         changed: r.changed || cleared,
+        submitted: r.submitted,
         el,
     }
 }
 
 /// A bare single-line text entry (the kit `entry`): [`field`] without its clear button.
-pub fn entry(ui: &mut Ui, id: impl Into<Id>, hint: &str, value: &mut String) -> Response {
+pub fn entry(ui: &mut Ui, id: impl Into<Id>, hint: &str, value: &mut String) -> morf_kit::Response {
     let id = id.into();
     let opts = EntryOpts {
         placeholder: hint.to_owned(),
         ..EntryOpts::default()
     };
-    let r = morf_kit_entry::entry(ui, &kit(), id.as_str(), value, &opts);
-    Response {
-        changed: r.changed,
-        el: r.el,
-    }
+    morf_kit_entry::entry(ui, &kit(), id.as_str(), value, &opts)
 }
 
 /// Selects `anchor..caret` (byte offsets) in the entry `id`.
 pub fn entry_select(ui: &mut Ui, id: &str, anchor: usize, caret: usize) {
     let st = ui.local::<EntryState>(id);
     (st.anchor, st.caret) = (anchor, caret);
-}
-
-/// Whether the [`field`] (or kit `entry`) `id` was submitted (Enter pressed) on this frame.
-#[must_use]
-pub fn text_submitted(ui: &mut Ui, id: &str) -> bool {
-    ui.local::<EntryState>(id).submitted
 }
 
 /// Compact horizontal level bar meter in neutral accent on recessed well
@@ -882,135 +862,116 @@ pub fn bipolar_bar(_ui: &mut Ui, id: impl Into<Id>, depth: f32, live_offset: f32
     .gap(TIGHT)
     .align(Align::Center)
     .pad(edges(NOTCH, TIGHT, NOTCH, TIGHT))
-    .stroke(hairline(), HAIR)
+    .fill(well())
     .shrink(0)
 }
 
-#[derive(Clone, Default)]
-struct PickerState {
-    hsv: Option<([f32; 3], [u8; 4])>,
-    hex_buf: Option<String>,
-}
-
-/// Full 2D HSV colour picker (saturation/value square, rainbow hue bar,
-/// preview swatch, and `#rrggbb` hex field), matching pre-MORF-2 `color_picker`.
+/// Full 2D HSV colour picker backed by `morf_kit_entry::color_picker`, paired
+/// with a preview swatch and `#rrggbb` hex field.
 pub fn color_picker(ui: &mut Ui, id: &str, color: &mut Color) -> Response<bool> {
-    let sv_id = format!("{id}-sv");
-    let hue_id = format!("{id}-hue");
+    let hsv_id = format!("{id}-hsv");
     let hex_id = format!("{id}-hex");
-
-    let cur_rgba = color.to_srgb_rgba8();
-    let mut hsv = {
-        let st = ui.local::<PickerState>(id);
-        match st.hsv {
-            Some((saved, was)) if was == cur_rgba => saved,
-            _ => color_to_hsv(*color),
-        }
-    };
-    let before = hsv;
-
-    // 2D SV square drag
-    if ui.active(sv_id.as_str())
-        && let (Some(local), Some(r)) = (pointer_local(ui, &sv_id), ui.rect(sv_id.as_str()))
-        && r.w > 0.0
-        && r.h > 0.0
-    {
-        hsv[1] = (local.0 / r.w).clamp(0.0, 1.0);
-        hsv[2] = (1.0 - local.1 / r.h).clamp(0.0, 1.0);
-    }
-
-    // Hue bar drag + arrow key step
-    if ui.active(hue_id.as_str())
-        && let (Some(local), Some(r)) = (pointer_local(ui, &hue_id), ui.rect(hue_id.as_str()))
-        && r.w > 0.0
-    {
-        hsv[0] = ((local.0 / r.w).clamp(0.0, 1.0)) * 360.0;
-    }
-    if ui.focused(hue_id.as_str()) {
-        let dir = ui.keys().iter().fold(0i32, |acc, k| match k.key {
-            Key::Right | Key::Up => acc + 1,
-            Key::Left | Key::Down => acc - 1,
-            _ => acc,
-        });
-        if dir != 0 {
-            hsv[0] = (hsv[0] + dir as f32 * 5.0).clamp(0.0, 360.0);
-        }
-    }
-
-    let mut changed = (hsv[0] - before[0]).abs() > 1e-4
-        || (hsv[1] - before[1]).abs() > 1e-4
-        || (hsv[2] - before[2]).abs() > 1e-4;
-    if changed {
-        let [r, g, b] = hsv_to_srgb(hsv);
-        *color = srgb(r, g, b);
-    }
-
     let hex_focused = ui.focused(hex_id.as_str());
-    let mut hex_text = {
-        let st = ui.local::<PickerState>(id);
-        match &st.hex_buf {
-            Some(buf) if hex_focused => buf.clone(),
-            _ => hex(*color),
-        }
-    };
-    let hex_resp = entry(ui, &hex_id, "#rrggbb", &mut hex_text);
-    if hex_resp.changed
-        && let Some(parsed) = parse_hex(&hex_text)
-    {
-        *color = parsed;
-        hsv = color_to_hsv(parsed);
-        changed = true;
-    }
+    let cached_hex = ui.local::<Option<String>>(id).clone();
 
-    let still_focused = ui.focused(hex_id.as_str());
-    {
-        let st = ui.local::<PickerState>(id);
-        st.hsv = Some((hsv, color.to_srgb_rgba8()));
-        st.hex_buf = still_focused.then_some(hex_text);
-    }
+    let run_hex = |ui: &mut Ui, color: &mut Color, initial: String| {
+        let mut hex_text = initial;
+        let resp = entry(ui, &hex_id, "#rrggbb", &mut hex_text);
+        let mut edited = false;
+        if resp.changed
+            && let Some(parsed) = parse_hex(&hex_text)
+        {
+            *color = parsed;
+            edited = true;
+        }
+        *ui.local::<Option<String>>(id) = ui.focused(hex_id.as_str()).then_some(hex_text);
+        (resp, edited)
+    };
+    let (picker_el, hex_resp, changed) = if hex_focused {
+        // Hex-first when editing text so SV/Hue reflect parsed colour on the same frame.
+        let (hex_resp, hex_changed) = run_hex(ui, color, cached_hex.unwrap_or_else(|| hex(*color)));
+        let (picker_el, hsv_changed) = morf_kit_entry::color_picker(ui, &kit(), &hsv_id, color);
+        (picker_el, hex_resp, hex_changed || hsv_changed)
+    } else {
+        // HSV-first otherwise so hex readout reflects drags/keys on the same frame.
+        let (picker_el, hsv_changed) = morf_kit_entry::color_picker(ui, &kit(), &hsv_id, color);
+        let (hex_resp, hex_changed) = run_hex(ui, color, hex(*color));
+        (picker_el, hex_resp, hsv_changed || hex_changed)
+    };
 
     let w = CONTROL * 8.0;
-    let sh = w * 0.7;
-    let bar_h = CONTROL * 0.75;
-    let swatch_side = CONTROL;
-
-    let sv_el = stack([hsv_sv_square(hsv[0], hsv[1], hsv[2])
-        .size(w, sh)
-        .pass_through()])
-    .size(w, sh)
-    .cursor(Cursor::Crosshair)
-    .focusable()
-    .a11y(a11y_role("Saturation and brightness", "slider", None))
-    .id(sv_id);
-
-    let hue_el = stack([hsv_hue_bar(hsv[0]).size(w, bar_h).pass_through()])
-        .size(w, bar_h)
-        .cursor(Cursor::EwResize)
-        .focusable()
-        .a11y(a11y_role("Hue", "slider", Some(format!("{:.0}°", hsv[0]))))
-        .id(hue_id);
-
-    let swatch = block(swatch_side, swatch_side)
+    let swatch = block(CONTROL, CONTROL)
         .radius(RADIUS_SMALL)
         .fill(*color)
-        .stroke(fade(Role::Ink, 0.3), HAIR)
         .shrink(0);
 
-    let foot = row([swatch, hex_resp.el.h(swatch_side).grow(1.0).min_w(0)])
+    let foot = row([swatch, hex_resp.el.h(CONTROL).grow(1.0).min_w(0)])
         .gap(SPACE)
         .align(Align::Center)
         .w(w);
 
     Response {
         changed,
-        el: col([sv_el, hue_el, foot])
+        el: col([picker_el, foot])
             .gap(SPACE)
             .w(w)
             .id(format!("{id}-picker")),
     }
 }
 
-/// OKLCH lightness/chroma/hue sliders for editing a theme colour token.
-pub fn oklch_sliders(ui: &mut Ui, id: &str, color: &mut Color) -> Response<bool> {
-    color_picker(ui, id, color)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has_id(el: &El, target: &str) -> bool {
+        el.id.is_some_and(|id| id.as_str() == target)
+            || el.children.iter().any(|c| has_id(c, target))
+    }
+
+    #[test]
+    fn color_picker_avoids_anchor_collision_and_syncs_hex_same_frame() {
+        let mut ui = crate::ui();
+        let mut color = Color::from_rgba8(0, 128, 255, 255);
+        let r1 = color_picker(&mut ui, "theme-accent", &mut color);
+        assert!(
+            !has_id(&r1.el, "theme-accent"),
+            "color_picker must not stamp bare anchor id inside popover"
+        );
+        assert!(
+            has_id(&r1.el, "theme-accent-hsv"),
+            "color_picker must namespace kit picker under {{id}}-hsv"
+        );
+        ui.frame(
+            r1.el,
+            Some(Size::new(260.0, 220.0)),
+            Input::default(),
+            1.0 / 60.0,
+        )
+        .unwrap();
+
+        // Focus the hex entry, select all, and type "#00ff00": `*color` must update
+        // immediately on that build pass and HSV picker sees it in the same frame.
+        ui.focus("theme-accent-hex");
+        let tree = color_picker(&mut ui, "theme-accent", &mut color).el;
+        let mut type_hex = Input::default();
+        type_hex.keys.push(KeyPress {
+            key: Key::Char('a'),
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        });
+        type_hex.text = "#00ff00".to_owned();
+        ui.frame(tree, Some(Size::new(260.0, 220.0)), type_hex, 1.0 / 60.0)
+            .unwrap();
+
+        let r2 = color_picker(&mut ui, "theme-accent", &mut color);
+        assert!(r2.changed, "hex edit must report changed on the same frame");
+        assert_eq!(color.to_srgb_rgba8(), [0, 255, 0, 255]);
+        ui.blur();
+        let mut check = color;
+        let r3 = color_picker(&mut ui, "theme-accent", &mut check);
+        assert!(!r3.changed);
+        assert_eq!(check.to_srgb_rgba8(), [0, 255, 0, 255]);
+    }
 }

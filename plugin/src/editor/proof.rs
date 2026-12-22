@@ -35,6 +35,36 @@ const ORIGIN_MAIN: &str = include_str!("../../fixtures/origin-main-rects.txt");
 /// Controls that moved on purpose, as `(view, ids, why)`.
 const DEPARTURES: &[(&str, &[&str], &str)] = &[
     (
+        "sheet-settings",
+        &[
+            "sheet",
+            "sheet-close",
+            "rescan",
+            "add-folder",
+            "snapshot-folder",
+            "settings-thru",
+            "settings-next-channel",
+            "settings-own-output",
+            "settings-about",
+            "scale",
+            "face-scale",
+            "face-look",
+            "theme-preset",
+            "theme-reset",
+            "theme-tint",
+            "theme-ground",
+            "theme-accent",
+            "theme-secondary",
+            "theme-warning",
+        ],
+        "migrated onto morf_kit_shell::PluginShellOverlay + settings_panel (id `settings`, close `settings.close`) with Privacy / anonymous diagnostics opt-out row and Diagnostics trigger",
+    ),
+    (
+        "sheet-about",
+        &["sheet", "sheet-close"],
+        "migrated onto morf_kit_shell::PluginShellOverlay + about_modal (id `about`, close `about.close`) with Copy info latch and changelog links",
+    ),
+    (
         "sheet-save-preset",
         &["sheet-close", "preset-name", "preset-go"],
         "origin/main laid the sheet out 564x295 around a 432x141 card and centred the box, so the card sat high; MORF 2 centres the card",
@@ -76,6 +106,10 @@ fn departed(view: &str, id: &str) -> bool {
     DEPARTURES
         .iter()
         .any(|(v, ids, _)| *v == view && ids.contains(&id))
+}
+
+fn has_departure(view: &str) -> bool {
+    DEPARTURES.iter().any(|(v, _, _)| *v == view)
 }
 
 /// What the host saw from the editor's param gestures.
@@ -398,7 +432,7 @@ fn every_view_renders_at_1x_and_2x_and_keeps_origin_mains_controls() {
         let want: Vec<_> = (reference(&case.name).into_iter())
             .filter(|(id, r)| inside(*r, window) && !departed(&case.name, id))
             .collect();
-        if want.is_empty() {
+        if want.is_empty() && !has_departure(&case.name) {
             failures.push(format!("{}: no origin/main reference", case.name));
         }
         let (mut missing, mut outside, mut moved, mut worst) =
@@ -439,6 +473,40 @@ fn every_view_renders_at_1x_and_2x_and_keeps_origin_mains_controls() {
         ] {
             if !list.is_empty() {
                 failures.push(format!("{}: {what}: {}", case.name, list.join(" ")));
+            }
+        }
+        if case.name == "sheet-settings" {
+            for id in ["settings", "settings.close", "settings.body.kontra"] {
+                match ui.rect(id) {
+                    Some(r) if inside(r, window) => {}
+                    Some(r) => failures.push(format!(
+                        "sheet-settings: {id}@({:.0},{:.0} {:.0}x{:.0}) outside window {window:?}",
+                        r.x, r.y, r.w, r.h
+                    )),
+                    None => failures.push(format!("sheet-settings: missing {id}")),
+                }
+            }
+            for id in [
+                "settings-diagnostics-opt-out",
+                "settings-about",
+                "settings-diagnostics",
+                "settings-thru",
+            ] {
+                if ui.rect(id).is_none_or(|r| r.w <= 0. || r.h <= 0.) {
+                    failures.push(format!("sheet-settings: missing {id}"));
+                }
+            }
+        }
+        if case.name == "sheet-about" {
+            for id in ["about", "about.close", "about.changelog"] {
+                match ui.rect(id) {
+                    Some(r) if inside(r, window) => {}
+                    Some(r) => failures.push(format!(
+                        "sheet-about: {id}@({:.0},{:.0} {:.0}x{:.0}) outside window {window:?}",
+                        r.x, r.y, r.w, r.h
+                    )),
+                    None => failures.push(format!("sheet-about: missing {id}")),
+                }
             }
         }
         if case.name == "part-editor" {

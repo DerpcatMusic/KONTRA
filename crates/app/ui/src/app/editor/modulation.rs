@@ -10,10 +10,9 @@ use morf::prelude::*;
 
 use super::super::Action;
 use super::{drag_tx_id, studio_knob};
-use crate::kit::{button, edges, latch, section, select, slider, tab};
-use crate::theme::{
-    CONTROL, HAIR, NOTCH, SPACE, TIGHT, hairline, raised, secondary, surface, well,
-};
+use crate::kit::{button, container, edges, latch, section, select, slider, tab};
+use crate::theme::{CONTROL, NOTCH, SPACE, TIGHT, raised, secondary};
+use kontra_design::kit;
 
 const MOD_SOURCES: [&str; 9] = [
     "Velocity",
@@ -187,19 +186,15 @@ pub(super) fn amp_env_module(
         }
     }
 
-    col![
-        section("Amplifier AHDSR"),
-        graph,
-        row![ar.el, hr.el, dr.el, sr.el, rr.el]
-            .gap(SPACE)
-            .wrap()
-            .w(Len::Pct(100.)),
-    ]
-    .gap(TIGHT)
-    .pad(SPACE)
-    .fill(surface())
-    .stroke(hairline(), HAIR)
-    .w(Len::Pct(100.))
+    let t = kit();
+    container::card(
+        &t,
+        [
+            section("Amplifier AHDSR"),
+            graph,
+            container::strip(&t, [ar.el, hr.el, dr.el, sr.el, rr.el]),
+        ],
+    )
 }
 
 /// Interactive LFO bank editor for the selected group.
@@ -213,15 +208,13 @@ pub(super) fn lfo_module(
 ) -> El {
     let (src_i, tgt_i, mut lfo_i) = mod_pick_get(part);
     if group.lfos.is_empty() {
-        return col![
-            section("LFO Modulators"),
-            caption("This group has no LFOs configured.").fill(secondary()),
-        ]
-        .gap(TIGHT)
-        .pad(SPACE)
-        .fill(surface())
-        .stroke(hairline(), HAIR)
-        .w(Len::Pct(100.));
+        return container::card(
+            &kit(),
+            [
+                section("LFO Modulators"),
+                caption("This group has no LFOs configured.").fill(secondary()),
+            ],
+        );
     }
     lfo_i = lfo_i.min(group.lfos.len().saturating_sub(1));
 
@@ -327,27 +320,23 @@ pub(super) fn lfo_module(
         });
     }
 
-    col![
-        row![
-            section("LFO"),
-            row(lfo_tabs).gap(TIGHT),
-            spacer(),
-            wave_r.el.w(kontra_design::EDITOR_WAVE_PICKER_W).shrink(0),
-            clk_r.el,
-        ]
-        .gap(TIGHT)
-        .align(Align::Center)
-        .w(Len::Pct(100.)),
-        row![rate_r.el, fade_r.el, phase_r.el]
-            .gap(SPACE)
-            .wrap()
+    let t = kit();
+    container::card(
+        &t,
+        [
+            row![
+                section("LFO"),
+                row(lfo_tabs).gap(TIGHT),
+                spacer(),
+                wave_r.el.w(kontra_design::EDITOR_WAVE_PICKER_W).shrink(0),
+                clk_r.el,
+            ]
+            .gap(TIGHT)
+            .align(Align::Center)
             .w(Len::Pct(100.)),
-    ]
-    .gap(TIGHT)
-    .pad(SPACE)
-    .fill(surface())
-    .stroke(hairline(), HAIR)
-    .w(Len::Pct(100.))
+            container::strip(&t, [rate_r.el, fade_r.el, phase_r.el]),
+        ],
+    )
 }
 
 /// Interactive Modulation Matrix card with Add Route dropdowns and bipolar depth sliders.
@@ -520,9 +509,7 @@ pub(super) fn mod_matrix_module(
                 .gap(TIGHT)
                 .align(Align::Center)
                 .pad(edges(NOTCH, SPACE, NOTCH, SPACE))
-                .fill(raised())
-                .stroke(hairline(), HAIR)
-                .w(Len::Pct(100.)),
+                .fill(raised()),
             );
         }
         let max_list_h = if max_rows <= 6 { 240.0 } else { 420.0 };
@@ -537,12 +524,7 @@ pub(super) fn mod_matrix_module(
         );
     }
 
-    col(rows)
-        .gap(TIGHT)
-        .pad(SPACE)
-        .fill(surface())
-        .stroke(hairline(), HAIR)
-        .w(Len::Pct(100.))
+    container::card(&kit(), rows)
 }
 
 /// Full `Modulation` pillar: Amp AHDSR + LFO Bank + Full Modulation Matrix + MPE Curve.
@@ -633,30 +615,27 @@ pub(super) fn view(
             },
         });
     }
-    let mpe_card = row![
-        section("MPE Expression Curve"),
-        caption(format!(
-            "[{:.2}, {:.2}, {:.2}, {:.2}, {:.2}]",
-            snap.mpe_curve[0],
-            snap.mpe_curve[1],
-            snap.mpe_curve[2],
-            snap.mpe_curve[3],
-            snap.mpe_curve[4],
-        ))
-        .fill(secondary()),
-        spacer(),
-        lin_r.el,
-        exp_r.el,
-        soft_r.el,
-    ]
-    .gap(TIGHT)
-    .align(Align::Center)
-    .pad(SPACE)
-    .fill(well())
-    .stroke(hairline(), HAIR)
-    .w(Len::Pct(100.));
+    let mpe_card = container::well(
+        &kit(),
+        [row![
+            section("MPE Expression Curve"),
+            caption(format!(
+                "[{:.2}, {:.2}, {:.2}, {:.2}, {:.2}]",
+                snap.mpe_curve[0],
+                snap.mpe_curve[1],
+                snap.mpe_curve[2],
+                snap.mpe_curve[3],
+                snap.mpe_curve[4],
+            ))
+            .fill(secondary()),
+            spacer(),
+            lin_r.el,
+            exp_r.el,
+            soft_r.el,
+        ]
+        .gap(TIGHT)
+        .align(Align::Center)],
+    );
 
-    col![env_card, lfo_card, matrix_card, mpe_card]
-        .gap(SPACE)
-        .w(Len::Pct(100.))
+    col![env_card, lfo_card, matrix_card, mpe_card].gap(SPACE * 1.5)
 }

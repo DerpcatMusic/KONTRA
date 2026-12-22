@@ -6,11 +6,11 @@ use kontra_protocol::{PERF_HISTORY_LEN, PerfSnapshot, PerfStage};
 use morf::prelude::*;
 
 use super::{Action, App};
-use crate::kit::{self, Icon, button, field, glyph, section, strip};
+use crate::kit::{self, Icon, button, container, field, glyph, section, strip};
 use crate::theme::{
-    CONTROL, HAIR, MARK, SPACE, TEXT, TIGHT, accent, ink, raised, secondary, surface, warning, well,
+    CONTROL, HAIR, MARK, SPACE, TEXT, TIGHT, accent, ink, raised, secondary, warning, well,
 };
-use kontra_design::{LookSet, a11y_button, activated, fade, palette};
+use kontra_design::{LookSet, a11y_button, activated, fade, kit as theme_kit, palette};
 
 fn stage_color(stage: PerfStage) -> Color {
     kontra_design::stage_color(match stage {
@@ -84,16 +84,14 @@ fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
             );
         }
     }
-    let stacked_bar =
-        row(bar_segs)
-            .w(Len::Pct(100.))
-            .h(TEXT)
-            .fill(well())
-            .a11y(kontra_design::a11y_role(
-                "CPU Stage Breakdown",
-                "group",
-                None,
-            ));
+    let stacked_bar = container::well(&theme_kit(), [row(bar_segs).w(Len::Pct(100.)).h(TEXT)])
+        .pad(0.0)
+        .w(Len::Pct(100.))
+        .a11y(kontra_design::a11y_role(
+            "CPU Stage Breakdown",
+            "group",
+            None,
+        ));
 
     // 2. Color-coded stage legend with avg µs / peak µs / % readouts.
     let mut legend_rows = Vec::new();
@@ -181,18 +179,19 @@ fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
     .gap(TIGHT)
     .w(Len::Pct(100.));
 
-    col![
-        row![section("CPU Profiler & Diagnostics"), spacer(), counters]
-            .gap(SPACE)
-            .align(Align::Center)
-            .w(Len::Pct(100.)),
-        stacked_bar,
-        col(legend_rows).gap(TIGHT * 0.5).w(Len::Pct(100.)),
-        history_graph,
-    ]
-    .gap(SPACE)
-    .pad((SPACE, SPACE))
-    .fill(surface())
+    let t = theme_kit();
+    container::card(
+        &t,
+        [
+            row![section("CPU Profiler & Diagnostics"), spacer(), counters]
+                .gap(SPACE)
+                .align(Align::Center)
+                .w(Len::Pct(100.)),
+            stacked_bar,
+            col(legend_rows).gap(TIGHT * 0.5).w(Len::Pct(100.)),
+            history_graph,
+        ],
+    )
     .w(Len::Pct(100.))
 }
 

@@ -15,6 +15,9 @@ kontra-ui-model = { path = "../../model/ui-model" }
 kontra-ui-pictures = { path = "../ui-pictures" }
 kontra-ui-view = { path = "../ui-view" }
 morf = { workspace = true }
+morf-kit = { workspace = true }
+morf-kit-overlay = { workspace = true }
+morf-kit-shell = { workspace = true }
 
 [dev-dependencies]
 kontra-face = { path = "../face" }

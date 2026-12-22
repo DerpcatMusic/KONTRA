@@ -9,10 +9,9 @@ use morf::prelude::*;
 
 use super::super::Action;
 use super::{drag_tx_id, fx_chain, modulation, studio_knob};
-use crate::kit::{button, edges, latch, section, select};
-use crate::theme::{
-    HAIR, MARK, NOTCH, SPACE, TIGHT, accent, hairline, ok, raised, secondary, surface, warning,
-};
+use crate::kit::{button, container, edges, latch, section, select};
+use crate::theme::{MARK, NOTCH, SPACE, TIGHT, accent, ok, secondary, warning};
+use kontra_design::kit;
 
 pub(super) fn view(
     ui: &mut Ui,
@@ -212,32 +211,27 @@ pub(super) fn view(
         } else {
             format!("Source · Group {}: {}", g.index + 1, g.name)
         };
-        let source_card = col![
-            row![
-                section(header_title),
-                caption(format!("{mode_label} · {} zones", g.zone_count))
-                    .fill(secondary())
-                    .lines(1),
-                spacer(),
-                caption("Out").fill(secondary()),
-                bus_r.el.w(kontra_design::EDITOR_BUS_PICKER_W).shrink(0),
-                m_r.el,
-                solo_r.el,
-                prg_r.el,
-            ]
-            .gap(TIGHT)
-            .align(Align::Center)
-            .w(Len::Pct(100.)),
-            row![v_r.el, p_r.el, t_r.el, k_r.el, s_r.el]
-                .gap(SPACE)
-                .wrap()
+        let source_card = container::card(
+            &kit(),
+            [
+                row![
+                    section(header_title),
+                    caption(format!("{mode_label} · {} zones", g.zone_count))
+                        .fill(secondary())
+                        .lines(1),
+                    spacer(),
+                    caption("Out").fill(secondary()),
+                    bus_r.el.w(kontra_design::EDITOR_BUS_PICKER_W).shrink(0),
+                    m_r.el,
+                    solo_r.el,
+                    prg_r.el,
+                ]
+                .gap(TIGHT)
+                .align(Align::Center)
                 .w(Len::Pct(100.)),
-        ]
-        .gap(TIGHT)
-        .pad(SPACE)
-        .fill(raised())
-        .stroke(hairline(), HAIR)
-        .w(Len::Pct(100.));
+                container::strip(&kit(), [v_r.el, p_r.el, t_r.el, k_r.el, s_r.el]),
+            ],
+        );
         sections.push(source_card);
 
         // 2. Group Insert FX Chain (Slots 1..8)
@@ -275,18 +269,14 @@ pub(super) fn view(
         );
         sections.push(col![env_card, mtx_card].gap(SPACE).w(Len::Pct(100.)));
     } else {
-        sections.push(
-            col![
+        sections.push(container::card(
+            &kit(),
+            [
                 section("Instrument Workspace"),
                 caption("No sample groups loaded — insert effects or scripts below.")
                     .fill(secondary()),
-            ]
-            .gap(TIGHT)
-            .pad(SPACE)
-            .fill(surface())
-            .stroke(hairline(), HAIR)
-            .w(Len::Pct(100.)),
-        );
+            ],
+        ));
     }
 
     // 4. Instrument / Bus / Send FX Rack
@@ -297,17 +287,7 @@ pub(super) fn view(
         &mut selection.active_rack,
         &format!("ed-{part}-sf"),
     );
-    let shared_title = match selection.active_rack {
-        EditorRack::Inserts => "Instrument Insert FX".to_owned(),
-        EditorRack::Sends => "Aux Send FX".to_owned(),
-        EditorRack::Main => "Main Output FX".to_owned(),
-        EditorRack::Bus(b) => snap
-            .buses
-            .iter()
-            .find(|x| x.index == b)
-            .map_or_else(|| format!("Bus {} FX", b + 1), |x| format!("{} FX", x.name)),
-        EditorRack::Group(g) => format!("Group {} FX", g + 1),
-    };
+    let shared_title = fx_chain::rack_title(snap, selection.active_rack);
     let shared_fx = fx_chain::rack_module(
         ui,
         menu,
@@ -363,21 +343,22 @@ pub(super) fn view(
             selection.pillar = EditorPillar::Scripting;
         }
         scr_chips.push(
-            row![
-                El::empty()
-                    .w(MARK * 2.0)
-                    .h(MARK * 2.0)
-                    .radius(MARK)
-                    .fill(dot_fill)
-                    .shrink(0),
-                open_r.el,
-                byp.el,
-            ]
-            .gap(NOTCH)
-            .align(Align::Center)
-            .pad(edges(NOTCH, TIGHT, NOTCH, TIGHT))
-            .fill(surface())
-            .stroke(hairline(), HAIR),
+            container::card(
+                &kit(),
+                [row![
+                    El::empty()
+                        .w(MARK * 2.0)
+                        .h(MARK * 2.0)
+                        .radius(MARK)
+                        .fill(dot_fill)
+                        .shrink(0),
+                    open_r.el,
+                    byp.el,
+                ]
+                .gap(NOTCH)
+                .align(Align::Center)],
+            )
+            .pad(edges(NOTCH, TIGHT, NOTCH, TIGHT)),
         );
     }
     if scr_chips.is_empty() {
@@ -393,17 +374,12 @@ pub(super) fn view(
         scr_chips.push(caption("No scripts attached.").fill(secondary()));
         scr_chips.push(add_scr.el);
     }
-    let script_bar = row![
-        caption("SCRIPT LINK").fill(accent()).shrink(0),
-        row(scr_chips).gap(TIGHT).wrap().grow(1.).min_w(0),
-    ]
-    .gap(SPACE)
-    .align(Align::Center)
-    .pad(edges(TIGHT, SPACE, TIGHT, SPACE))
-    .fill(raised())
-    .stroke(hairline(), HAIR)
-    .w(Len::Pct(100.));
+    let script_bar = container::bar(
+        &kit(),
+        [caption("SCRIPT LINK").fill(accent()).shrink(0)],
+        [row(scr_chips).gap(TIGHT).wrap().grow(1.).min_w(0)],
+    );
     sections.push(script_bar);
 
-    col(sections).gap(SPACE).w(Len::Pct(100.))
+    col(sections).gap(SPACE * 1.5)
 }

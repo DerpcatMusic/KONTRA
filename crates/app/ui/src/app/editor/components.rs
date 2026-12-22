@@ -8,12 +8,10 @@ use morf::prelude::*;
 use super::super::Action;
 use super::{drag_tx_id, fx_chain, studio_knob};
 use crate::keyboard::note_name;
-use crate::kit::{button, edges, latch, section, slider};
+use crate::kit::{button, container, edges, latch, section, slider};
 use crate::kit_editor::{mapping_canvas, wave_loop_canvas};
-use crate::theme::{
-    CONTROL, HAIR, NOTCH, SPACE, TIGHT, hairline, part_color, raised, secondary, surface,
-};
-use kontra_design::{a11y_button, activated};
+use crate::theme::{CONTROL, NOTCH, SPACE, TIGHT, part_color, raised, secondary, surface};
+use kontra_design::{a11y_button, activated, kit};
 
 pub(super) fn view(
     ui: &mut Ui,
@@ -81,12 +79,7 @@ pub(super) fn view(
             )
             .fill(secondary()),
         );
-        return col(detail_items)
-            .gap(SPACE)
-            .pad(SPACE)
-            .fill(surface())
-            .stroke(hairline(), HAIR)
-            .w(Len::Pct(100.));
+        return container::card(&kit(), detail_items);
     }
 
     let (map_el, picked_zone, map_edit) = mapping_canvas(
@@ -362,9 +355,7 @@ pub(super) fn view(
         ]
         .gap(TIGHT)
         .pad(SPACE)
-        .fill(raised())
-        .stroke(hairline(), HAIR)
-        .w(Len::Pct(100.));
+        .fill(raised());
         detail_items.push(inspector);
     }
 
@@ -398,8 +389,6 @@ pub(super) fn view(
             .align(Align::Center)
             .pad(edges(NOTCH, SPACE, NOTCH, SPACE))
             .fill(if z_sel { raised() } else { surface() })
-            .stroke(hairline(), HAIR)
-            .w(Len::Pct(100.))
             .id(row_id)
             .focusable()
             .cursor(Cursor::Pointer)
@@ -418,10 +407,5 @@ pub(super) fn view(
             .id(format!("ed-{part}-zone-list-scroll")),
     );
 
-    col(detail_items)
-        .gap(SPACE)
-        .pad(SPACE)
-        .fill(surface())
-        .stroke(hairline(), HAIR)
-        .w(Len::Pct(100.))
+    container::card(&kit(), detail_items)
 }

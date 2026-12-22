@@ -9,12 +9,10 @@ use kontra_protocol::edit::{EditOp, EditScope, EditorSelection, EditorSnapshot};
 use morf::prelude::*;
 
 use super::super::Action;
-use crate::kit::{accent_button, button, edges, entry, latch, section, tab};
+use crate::kit::{accent_button, button, container, edges, entry, latch, section, tab};
 use crate::kit_editor::{code_view, cpu_bar};
-use crate::theme::{
-    CONTROL, HAIR, MARK, NOTCH, SPACE, TEXT, TIGHT, hairline, ok, raised, secondary, surface,
-    warning, well,
-};
+use crate::theme::{CONTROL, MARK, NOTCH, SPACE, TEXT, TIGHT, ok, secondary, warning, well};
+use kontra_design::kit;
 
 const STARTER_KSP: &str = "on init\n  make_perfview\n  message(\"KONTRA Script Active\")\nend on\n\non ui_update\n  message(\"Synced with Edit Tab\")\nend on\n";
 
@@ -92,17 +90,15 @@ pub(super) fn view(
                 op: EditOp::RecompileScript { slot: 0 },
             });
         }
-        return col![
-            section("Script Processor Slots (0 / 5)"),
-            body("This instrument has no scripts loaded. Attach a live script to modulate notes, DSP parameters, and UI controls.")
-                .fill(secondary()),
-            row![add_r.el],
-        ]
-        .gap(SPACE)
-        .pad(SPACE)
-        .fill(surface())
-        .stroke(hairline(), HAIR)
-        .w(Len::Pct(100.));
+        return container::card(
+            &kit(),
+            [
+                section("Script Processor Slots (0 / 5)"),
+                body("This instrument has no scripts loaded. Attach a live script to modulate notes, DSP parameters, and UI controls.")
+                    .fill(secondary()),
+                row![add_r.el],
+            ],
+        );
     }
 
     let mut slot_tabs = Vec::new();
@@ -207,48 +203,41 @@ pub(super) fn view(
         script.language, script.runs, script.faults
     );
 
-    let header = row![
-        row(slot_tabs).gap(TIGHT).wrap(),
-        spacer(),
-        El::empty()
-            .w(MARK * 2.0)
-            .h(MARK * 2.0)
-            .radius(MARK)
-            .fill(sync_dot)
-            .shrink(0),
-        caption(telemetry).fill(secondary()).lines(1).shrink(0),
-        cpu_bar(
-            ui,
-            format!("ed-{part}-scr-{}-cpu", script.slot),
-            script.cpu_us
-        ),
-        edit_toggle.el,
-        byp_r.el,
-        compile_r.el,
-    ]
-    .gap(SPACE)
-    .align(Align::Center)
-    .pad(edges(TIGHT, SPACE, TIGHT, SPACE))
-    .fill(raised())
-    .stroke(hairline(), HAIR)
-    .w(Len::Pct(100.));
+    let header = container::bar(
+        &kit(),
+        [row(slot_tabs).gap(TIGHT).wrap()],
+        [
+            El::empty()
+                .w(MARK * 2.0)
+                .h(MARK * 2.0)
+                .radius(MARK)
+                .fill(sync_dot)
+                .shrink(0),
+            caption(telemetry).fill(secondary()).lines(1).shrink(0),
+            cpu_bar(
+                ui,
+                format!("ed-{part}-scr-{}-cpu", script.slot),
+                script.cpu_us,
+            ),
+            edit_toggle.el,
+            byp_r.el,
+            compile_r.el,
+        ],
+    );
 
     let mut rows = vec![header];
     if !script.last_message.is_empty() {
-        rows.push(
-            row![
+        rows.push(container::well(
+            &kit(),
+            [row![
                 caption("MSG").fill(secondary()).shrink(0),
                 caption(script.last_message.clone())
                     .lines(1)
                     .grow(1.)
                     .min_w(0),
             ]
-            .gap(TIGHT)
-            .pad(edges(NOTCH, SPACE, NOTCH, SPACE))
-            .fill(well())
-            .stroke(hairline(), HAIR)
-            .w(Len::Pct(100.)),
-        );
+            .gap(TIGHT)],
+        ));
     }
 
     if editing_open {
@@ -277,8 +266,7 @@ pub(super) fn view(
             .h(CONTROL * 5.0)
             .pad(SPACE)
             .radius(TIGHT)
-            .fill(well())
-            .stroke(hairline(), HAIR);
+            .fill(well());
         rows.push(editable);
     }
 
@@ -317,12 +305,7 @@ pub(super) fn view(
             );
         }
     }
-    let diag_panel = col(diag_rows)
-        .gap(NOTCH)
-        .pad(SPACE)
-        .fill(surface())
-        .stroke(hairline(), HAIR)
-        .w(Len::Pct(100.));
+    let diag_panel = container::card(&kit(), diag_rows);
 
     rows.push(preview);
     rows.push(diag_panel);

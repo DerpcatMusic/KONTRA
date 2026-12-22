@@ -1309,14 +1309,7 @@ fn settings_and_about_draw_no_empty_glyph_boxes() {
     }
     app.view.sheet = Some(app::Sheet::About);
     settle(&mut ui, &mut app);
-    for id in [
-        "about-version",
-        "about-revision",
-        "about-built",
-        "about-target",
-        "about-formats",
-        "about-changelog",
-    ] {
+    for id in ["about", "about.changelog"] {
         assert!(
             ui.surfaces().and_then(|s| s.surface(id)).is_some(),
             "About shows {id}"
@@ -1345,8 +1338,8 @@ fn settings_folders_stay_in_the_sheet_one_block_each() {
     let mut ui = kontra_ui::ui();
     settle(&mut ui, &mut app);
     let rect = |id: &str| ui.rect(id).expect(id);
-    let sheet = rect("sheet");
-    let view = rect("settings-scroll");
+    let sheet = rect("settings");
+    let view = rect("settings.body.kontra");
     assert!(
         view.y + view.h <= sheet.y + sheet.h + 0.5 && view.x + view.w <= sheet.x + sheet.w + 0.5,
         "settings {view:?} spills out of the sheet {sheet:?}"

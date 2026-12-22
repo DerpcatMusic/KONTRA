@@ -1785,12 +1785,18 @@ fn percent(scale: u32) -> u32 {
 }
 
 fn host_bounds() -> morf::HostBounds {
+    host_bounds_for_scale(100)
+}
+
+fn host_bounds_for_scale(pct: u32) -> morf::HostBounds {
     let min = if crate::single::active().is_some() {
         SINGLE_MIN
     } else {
         MIN
     };
-    morf::HostBounds::new(SIZE, min).with_policy(morf::ResizePolicy::Reflow)
+    let pct = percent(pct);
+    let default = (SIZE.0 * pct / 100, SIZE.1 * pct / 100);
+    morf::HostBounds::new(default, min).with_policy(morf::ResizePolicy::Reflow)
 }
 
 fn scaled_min(pct: u32) -> (u32, u32) {
@@ -1910,10 +1916,13 @@ impl KontraView {
         let pct = percent(zoom.load(Ordering::Acquire));
         let bounds = moose_morf::EditorBoundsHandle::with_min_size(MIN);
         bounds.set_user_scale_override(Some(pct as f32 / 100.));
+        let mut kept = Kept::take(params);
+        kept.app.settings_state.common.diagnostics_opt_in =
+            moose_morf::kit::sync_diagnostics_setting(None);
         Self {
             p: Arc::clone(params),
             ctx,
-            kept: Kept::take(params),
+            kept,
             look: SavedView::default(),
             waiting: Vec::new(),
             dragging: None,
@@ -2003,6 +2012,8 @@ impl morf::host::View for KontraView {
             p.shared.set_tasks(Some(tasks));
         }
         if !p.shared.shown.load(Ordering::Acquire) {
+            self.kept.app.settings_state.common.diagnostics_opt_in =
+                moose_morf::kit::sync_diagnostics_setting(None);
             p.shared.open_editor();
         }
         // On opening, and whenever the host loads a state: its view.
@@ -2204,6 +2215,22 @@ impl morf::host::View for KontraView {
             }
             if action == Action::LogFolder {
                 open_log_folder(&p);
+                continue;
+            }
+            if let Action::DiagnosticsEnabled(enabled) = action {
+                let effective = moose_morf::kit::sync_diagnostics_setting(Some(enabled));
+                app.settings_state.common.diagnostics_opt_in = effective;
+                continue;
+            }
+            if let Action::OpenUrl(url) = action {
+                moose_morf::kit::open_url(&url);
+                continue;
+            }
+            if let Action::RevealPath(path) = action {
+                if !moose_morf::kit::reveal_in_file_manager(path.as_ref()) {
+                    p.shared
+                        .request(Request::Notice(format!("Could not reveal folder {path}.")));
+                }
                 continue;
             }
             if let Some(event) = played(&action) {
@@ -2649,25 +2676,30 @@ pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
     let view_bounds = bounds_handle.clone();
     let scale_params = Arc::clone(&params);
     let close_params = Arc::clone(&params);
-    let inner = moose_morf::PluginEditor::from_bounds("KONTRA", host_bounds(), move |ctx| {
-        KontraView::new(&view_params, ctx, Arc::clone(&zoom))
-            .with_bounds_handle(view_bounds.clone())
-    })
-    .with_bounds_handle(bounds_handle)
-    .with_scale_sync(move || Some(saved_scale_percent(&scale_params) as f32 / 100.))
-    .with_initial_size(SIZE.0 * pct / 100, SIZE.1 * pct / 100)
-    .with_wake_slot(params.shared.waker.clone())
-    .on_close(move || {
-        let shared = &close_params.shared;
-        shared.shown.store(false, Ordering::Release);
-        if shared.report_open.swap(false, Ordering::AcqRel) {
-            shared.wake_tick();
-        }
-        #[cfg(target_os = "linux")]
-        shared.folder.cancel();
-        shared.folder.set_x11_parent(None);
-        shared.folder.set_owner(None);
-    });
+    let inner =
+        moose_morf::PluginEditor::from_bounds("KONTRA", host_bounds_for_scale(pct), move |ctx| {
+            KontraView::new(&view_params, ctx, Arc::clone(&zoom))
+                .with_bounds_handle(view_bounds.clone())
+        })
+        .with_bounds_handle(bounds_handle)
+        .with_scale_sync(move || Some(saved_scale_percent(&scale_params) as f32 / 100.))
+        .with_wake_slot(params.shared.waker.clone())
+        .on_close(move || {
+            let shared = &close_params.shared;
+            shared.shown.store(false, Ordering::Release);
+            if shared.report_open.swap(false, Ordering::AcqRel) {
+                shared.wake_tick();
+            }
+            #[cfg(target_os = "linux")]
+            shared.folder.cancel();
+            shared.folder.set_x11_parent(None);
+            shared.folder.set_owner(None);
+        });
+    let inner = if crate::single::active().is_none() {
+        inner.with_persisted_size("Matari Audio", "KONTRA")
+    } else {
+        inner
+    };
     Box::new(KontraEditor {
         inner,
         params,
@@ -2784,15 +2816,9 @@ fn open_log_folder(params: &Arc<KontraParams>) {
                 )));
                 return;
             }
-            #[cfg(target_os = "macos")]
-            let mut cmd = std::process::Command::new("open");
-            #[cfg(target_os = "windows")]
-            let mut cmd = std::process::Command::new("explorer");
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let mut cmd = std::process::Command::new("xdg-open");
-            if let Err(err) = cmd.arg(&dir).spawn() {
+            if !moose_morf::kit::open_folder(&dir) {
                 params.shared.request(Request::Notice(format!(
-                    "Could not open log folder {} ({err}).",
+                    "Could not open log folder {}.",
                     dir.display()
                 )));
             }
@@ -4252,5 +4278,36 @@ mod tests {
         assert_eq!(editor.inner.uses_system_scale, Some(true));
         assert_eq!(editor.inner.screenshots, 1);
         assert!(!editor.inner.open);
+    }
+
+    #[test]
+    fn host_bounds_for_scale_preserves_min_and_scales_default() {
+        let b100 = host_bounds_for_scale(100);
+        assert_eq!(b100.default, SIZE);
+        assert_eq!(b100.min, MIN);
+
+        let b150 = host_bounds_for_scale(150);
+        assert_eq!(b150.default, (SIZE.0 * 150 / 100, SIZE.1 * 150 / 100));
+        assert_eq!(b150.min, MIN);
+
+        // Invalid scale falls back to 100 %.
+        assert_eq!(host_bounds_for_scale(0).default, SIZE);
+    }
+
+    #[test]
+    fn diagnostics_setting_syncs_through_moose_morf_kit() {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = moose_morf::kit::sync_diagnostics_setting(Some(self.0));
+            }
+        }
+        let original = moose_morf::kit::sync_diagnostics_setting(None);
+        let _restore = Restore(original);
+
+        assert!(!moose_morf::kit::sync_diagnostics_setting(Some(false)));
+        assert!(!moose_morf::kit::sync_diagnostics_setting(None));
+        assert!(moose_morf::kit::sync_diagnostics_setting(Some(true)));
+        assert!(moose_morf::kit::sync_diagnostics_setting(None));
     }
 }

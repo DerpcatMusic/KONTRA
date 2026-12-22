@@ -10,8 +10,7 @@ use super::super::Action;
 use crate::kit::{edges, section};
 use crate::kit_editor::tree_row;
 use crate::theme::{
-    HAIR, MARK, NOTCH, SIDEBAR, SPACE, TIGHT, accent, hairline, ok, part_color, raised, secondary,
-    surface, warning,
+    MARK, NOTCH, SIDEBAR, SPACE, TIGHT, accent, ok, part_color, raised, secondary, surface, warning,
 };
 use kontra_design::{a11y_button, activated};
 
@@ -238,8 +237,6 @@ pub(super) fn view(
             .align(Align::Center)
             .pad(edges(TIGHT, SPACE, TIGHT, SPACE))
             .fill(if is_sel { raised() } else { surface() })
-            .stroke(hairline(), HAIR)
-            .w(Len::Pct(100.))
             .id(sid)
             .focusable()
             .cursor(Cursor::Pointer)
@@ -255,7 +252,6 @@ pub(super) fn view(
         .max_h(TREE_MAX_H)
         .shrink(0)
         .fill(surface())
-        .stroke(hairline(), HAIR)
         .scroll_y()
         .id(format!("ed-{part}-tree-scroll"))
 }

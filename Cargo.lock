@@ -1804,6 +1804,9 @@ dependencies = [
  "kontra-ui-pictures",
  "kontra-ui-view",
  "morf",
+ "morf-kit",
+ "morf-kit-overlay",
+ "morf-kit-shell",
  "png",
 ]
 
@@ -2469,6 +2472,27 @@ source = "git+https://github.com/Matari-Audio/MORF?branch=v2#09b405844e4cbe549a8
 dependencies = [
  "morf",
  "morf-kit",
+]
+
+[[package]]
+name = "morf-kit-overlay"
+version = "2.0.0"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#09b405844e4cbe549a8f25dc534414c83786f80c"
+dependencies = [
+ "morf",
+ "morf-kit",
+]
+
+[[package]]
+name = "morf-kit-shell"
+version = "2.0.0"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#09b405844e4cbe549a8f25dc534414c83786f80c"
+dependencies = [
+ "morf",
+ "morf-kit",
+ "morf-kit-controls",
+ "morf-kit-entry",
+ "morf-kit-overlay",
 ]
 
 [[package]]

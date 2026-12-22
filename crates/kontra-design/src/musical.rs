@@ -528,25 +528,26 @@ pub fn mapping_grid_ranged(
         None
     };
 
-    let w = rect.map_or(CONTROL * 16.0, |r| r.w.max(1.0));
-    let h = rect.map_or(height, |r| r.h.max(1.0));
-    let mut layers = Vec::with_capacity(zones.len() + 16);
-    layers.push(
-        block(Len::Pct(100.0), Len::Pct(100.0))
-            .fill(surface())
-            .pass_through(),
-    );
+    let mut layers = Vec::with_capacity(zones.len() + 2);
+    layers.push(block(Len::Fill, Len::Fill).fill(surface()).pass_through());
 
     let octaves = usize::from((hi - lo + 1) / 12);
-    for o in 1..octaves {
-        let x = w * (o as f32) / (octaves as f32);
+    if octaves > 1 {
+        let oct_cols: Vec<El> = (0..octaves)
+            .flat_map(|o| {
+                let mut cell = vec![spacer().flex(1.0)];
+                if o + 1 < octaves {
+                    cell.push(block(HAIR, Len::Fill).fill(hairline()).pass_through());
+                }
+                cell
+            })
+            .collect();
         layers.push(
-            place_at(
-                block(HAIR, Len::Pct(100.0)).fill(hairline()).pass_through(),
-                x,
-                0.0,
-            )
-            .pass_through(),
+            row(oct_cols)
+                .w(Len::Fill)
+                .h(Len::Fill)
+                .align(Align::Stretch)
+                .pass_through(),
         );
     }
 
@@ -555,23 +556,46 @@ pub fn mapping_grid_ranged(
         .filter(|(z, _)| selected != Some(z.index))
         .chain(zones.iter().filter(|(z, _)| selected == Some(z.index)));
     for &(z, tint) in ordered {
-        let x0 = (f32::from(z.key_lo.saturating_sub(lo)) / keys) * w;
-        let x1 = (f32::from(z.key_hi.min(hi).saturating_sub(lo) + 1) / keys) * w;
-        let y0 = (1.0 - f32::from(z.vel_hi) / 127.0) * h;
-        let y1 = (1.0 - f32::from(z.vel_lo.saturating_sub(1)) / 127.0) * h;
+        if z.key_hi < lo || z.key_lo > hi || z.vel_hi < z.vel_lo {
+            continue;
+        }
+        let x0 = (f32::from(z.key_lo.saturating_sub(lo)) / keys).clamp(0.0, 1.0);
+        let x1 = (f32::from(z.key_hi.min(hi).saturating_sub(lo) + 1) / keys).clamp(x0, 1.0);
+        let y0 = (1.0 - f32::from(z.vel_hi) / 127.0).clamp(0.0, 1.0);
+        let y1 = (1.0 - f32::from(z.vel_lo.saturating_sub(1)) / 127.0).clamp(y0, 1.0);
         let is_sel = selected == Some(z.index);
-        let box_el = block((x1 - x0).max(MARK), (y1 - y0).max(MARK))
+        let box_el = block(Len::Fill, Len::Fill)
+            .min_w(MARK)
+            .min_h(MARK)
             .fill(fade_color(tint, 0.35))
             .stroke(
                 if is_sel { ink() } else { Fill::from(tint) },
                 if is_sel { NOTCH } else { HAIR },
             )
             .pass_through();
-        layers.push(place_at(box_el, x0.max(0.0), y0.max(0.0)).pass_through());
+        layers.push(
+            col([
+                spacer().flex(y0),
+                row([
+                    spacer().flex(x0),
+                    box_el.flex((x1 - x0).max(1e-4)).h(Len::Fill),
+                    spacer().flex(1.0 - x1),
+                ])
+                .flex((y1 - y0).max(1e-4))
+                .w(Len::Fill)
+                .align(Align::Stretch)
+                .pass_through(),
+                spacer().flex(1.0 - y1),
+            ])
+            .w(Len::Fill)
+            .h(Len::Fill)
+            .align(Align::Stretch)
+            .pass_through(),
+        );
     }
 
     let grid = stack(layers)
-        .w(Len::Pct(100.0))
+        .w(Len::Fill)
         .h(height)
         .clip()
         .cursor(Cursor::Pointer)
@@ -975,5 +999,47 @@ mod tests {
         assert_eq!(note_at(range, 70.0, key_h, top, 10.0, top + 5.0), Some(61));
         // Lower portion at x = 11.0 hits white key D3 (62).
         assert_eq!(note_at(range, 70.0, key_h, top, 11.0, top + 30.0), Some(62));
+    }
+
+    #[test]
+    fn mapping_grid_ranged_skips_out_of_range_and_inverted_zones() {
+        let mut ui = crate::ui();
+        let tint = Color::from_rgba8(0x4E, 0x9A, 0xF1, 255);
+        let zones = vec![
+            (
+                ZoneBox {
+                    index: 0,
+                    key_lo: 12,
+                    key_hi: 24,
+                    vel_lo: 1,
+                    vel_hi: 127,
+                },
+                tint,
+            ),
+            (
+                ZoneBox {
+                    index: 1,
+                    key_lo: 96,
+                    key_hi: 108,
+                    vel_lo: 1,
+                    vel_hi: 127,
+                },
+                tint,
+            ),
+            (
+                ZoneBox {
+                    index: 2,
+                    key_lo: 60,
+                    key_hi: 72,
+                    vel_lo: 100,
+                    vel_hi: 50,
+                },
+                tint,
+            ),
+        ];
+        let (el, picked) = mapping_grid_ranged(&mut ui, "map", &zones, (48, 72), None, 120.0);
+        assert_eq!(picked, None);
+        // Only background surface + octave divider row; zero phantom zone layers.
+        assert_eq!(el.children.len(), 2, "unexpected phantom zone layer");
     }
 }

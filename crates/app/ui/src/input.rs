@@ -1655,7 +1655,7 @@ fn entry(
                 ui.focus(field.as_str());
             }
         }
-        if !kit::text_submitted(ui, field.as_str()) {
+        if !typed.submitted {
             g.entry = Some(entry);
             return Some(kit::popup(ui, &id, row![typed.el.w(TEXT * 6.0)]).id(popup));
         }

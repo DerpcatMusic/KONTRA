@@ -109,7 +109,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         let rows = if shows_tabs { 2 } else { 1 };
         strips.push(
             band(row![edge, head.grow(1).min_w(0)].gap(TIGHT), art, rows)
-                .when(over, |e| e.stroke(ink(), HAIR))
+                .when(over, |e| e.inset_shadow(0., 0., 0., HAIR, ink()))
                 .id(id),
         );
         if open && let Some(p) = app.parts.get_mut(n) {
@@ -830,7 +830,7 @@ fn foot(ui: &mut Ui, app: &mut App) -> El {
     .pad(SPACE)
     .h(FOOT)
     .w(Len::Pct(100.))
-    .when(over, |e| e.stroke(ink(), HAIR))
+    .when(over, |e| e.inset_shadow(0., 0., 0., HAIR, ink()))
     .focusable()
     .a11y(a11y_button("Add to rack"))
     .cursor(Cursor::Pointer)
