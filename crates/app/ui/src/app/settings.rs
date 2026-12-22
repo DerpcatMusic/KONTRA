@@ -4,6 +4,8 @@
 
 use morf::prelude::*;
 use morf_kit_overlay::{FilePathAction, FilePathMenuActions, clamped_modal_bounds, file_path_menu};
+pub use morf_kit_shell::OVERLAY_SCRIM_ID;
+
 use morf_kit_shell::{
     AboutBrand, AboutLink, AboutSpec, ActivityItem, ActivitySeverity, BuildInfo, DiagnosticsAction,
     DiagnosticsMetrics, DiagnosticsSpec, ReportTarget, SettingsLayout, SettingsSpec, SettingsTab,
@@ -13,8 +15,8 @@ use morf_kit_shell::{
 
 use super::{Action, App, Presentation, SCALES, Sheet};
 use crate::kit::{
-    self, Icon, button, color_box, dim, hstrip, htight, icon_button, ink_cap, latch, rule, txt,
-    vgroup,
+    self, Icon, button, color_box, dialog_frame, dim, hstrip, htight, icon_button, latch, mono_cap,
+    rule, txt, vgroup,
 };
 use crate::theme::{self, CONTROL, HAIR, INSET, Look, SPACE, TEXT, TIGHT, TOKENS};
 use kontra_design::{a11y_button, activated};
@@ -37,7 +39,7 @@ fn line(label_text: &str, control: El) -> El {
 
 fn group(title: &str, rows: Vec<El>) -> El {
     let t = kontra_design::kit();
-    let heading = kit::container::item_heading(&t, title.to_uppercase(), "");
+    let heading = kit::container::item_heading(&t, title, "");
     kit::container::group(&t, std::iter::once(heading).chain(rows))
 }
 
@@ -302,7 +304,7 @@ fn appearance(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>, floating: &mut 
         let open = kit::toggle(ui, &mut app.view.menu, &id, hit);
         let swatch = htight([
             color_box(TEXT, TEXT, color),
-            ink_cap(theme::hex(color)).lines(1),
+            mono_cap(theme::hex(color)).lines(1),
         ])
         .pad((TIGHT * 1.5, 0.0))
         .h(CONTROL * 0.9)
@@ -396,10 +398,19 @@ fn about(ui: &mut Ui, app: &mut App) -> El {
     }
     group(
         "About & diagnostics",
-        vec![line(
-            &format!("KONTRA {} · {}", app.build.version, app.build.revision),
-            htight([diag.el, open.el]),
-        )],
+        vec![
+            hstrip([
+                mono_cap(format!(
+                    "KONTRA {} · {}",
+                    app.build.version, app.build.revision
+                ))
+                .lines(1)
+                .min_w(0)
+                .grow(1),
+                htight([diag.el, open.el]),
+            ])
+            .min_h(CONTROL),
+        ],
     )
 }
 
@@ -445,6 +456,188 @@ fn activity_items(app: &App) -> Vec<ActivityItem> {
             }
         })
         .collect()
+}
+
+/// Output produced by [`popup_view`] for a native OS floating popup window.
+#[derive(Debug)]
+pub struct PopupOutput {
+    pub el: El,
+    pub actions: Vec<Action>,
+    pub close_requested: bool,
+    pub next_sheet: Option<Sheet>,
+}
+
+/// Copies only the host-owned state read by `Settings`, `About`, and `Diagnostics`
+/// into a lightweight popup `App` mirror without cloning parts, libraries, or artwork
+/// and without clobbering popup-owned menu/scroll/copy-latch state.
+pub fn sync_popup_app(dst: &mut App, src: &App) {
+    if dst.folders != src.folders {
+        dst.folders.clone_from(&src.folders);
+    }
+    if dst.snapshot_folder != src.snapshot_folder {
+        dst.snapshot_folder.clone_from(&src.snapshot_folder);
+    }
+    dst.midi_thru = src.midi_thru;
+    dst.next_channel = src.next_channel;
+    dst.own_output = src.own_output;
+    dst.view.scale = src.view.scale;
+    dst.view.face_scale = src.view.face_scale;
+    dst.view.face_look = src.view.face_look;
+    dst.view.report_developer = src.view.report_developer;
+    dst.build = src.build;
+    dst.stats = src.stats;
+    dst.perf = src.perf;
+    if dst.report != src.report {
+        dst.report.clone_from(&src.report);
+    }
+    if dst.report_latent != src.report_latent {
+        dst.report_latent.clone_from(&src.report_latent);
+    }
+    dst.settings_state.common.diagnostics_opt_in = src.settings_state.common.diagnostics_opt_in;
+}
+
+/// Renders `Settings`, `About`, or `Diagnostics` for a native OS floating popup window
+/// (no scrim, no duplicate Settings title bar since the OS window title bar names it).
+pub fn popup_view(ui: &mut Ui, app: &mut App, part_count: usize, sheet: Sheet) -> PopupOutput {
+    let mut actions = Vec::new();
+    let mut floating = None;
+    let mut close_requested = false;
+    let t = kontra_design::kit();
+    app.view.sheet = Some(sheet);
+
+    let esc = ui.shortcuts().iter().any(|k| k.key == Key::Escape);
+    if esc {
+        if app.view.menu.take().is_some() {
+            app.view.esc_consumed = true;
+        } else {
+            close_requested = true;
+        }
+    }
+
+    let body = match sheet {
+        Sheet::Settings => {
+            let inner = settings_body(ui, &t, app, &mut actions, &mut floating);
+            col![inner]
+                .align(Align::Stretch)
+                .scroll()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .id("settings.native.body")
+        }
+        Sheet::About => {
+            let opt = |s: &str| (!s.is_empty()).then(|| s.into());
+            let build = BuildInfo {
+                app_name: "KONTRA".into(),
+                version: app.build.version.into(),
+                revision: opt(app.build.revision),
+                built_at: opt(app.build.built),
+                target: opt(app.build.target),
+                formats: opt(app.build.formats),
+                edition: None,
+            };
+            let brand = AboutBrand {
+                name: "Matari Audio".into(),
+                tagline: None,
+                url: Some(BRAND_URL.into()),
+            };
+            let links = [AboutLink {
+                label: "GitHub".into(),
+                url: REPO_URL.into(),
+            }];
+            let res = about_modal(
+                ui,
+                &t,
+                &mut app.about_state,
+                AboutSpec {
+                    id: "about",
+                    build: &build,
+                    summary: Some(
+                        "One engine that plays Kontakt, UVI and SFZ libraries as they were written.",
+                    ),
+                    changelog_md: Some(app.build.changelog),
+                    full_changelog_url: Some(CHANGELOG_URL),
+                    brand: Some(&brand),
+                    links: &links,
+                    logo: None,
+                },
+            );
+            if let Some(url) = res.open_url {
+                actions.push(Action::OpenUrl(url));
+            }
+            if !res.open {
+                close_requested = true;
+            }
+            res.el.w(Len::Pct(100.0)).grow(1.0).min_w(0.0).min_h(0.0)
+        }
+        Sheet::Diagnostics => {
+            let sys_info = format!(
+                "KONTRA {} ({}) | {} | {} | Parts: {} | RAM: {} MB",
+                app.build.version,
+                app.build.revision,
+                app.build.target,
+                app.build.formats,
+                part_count,
+                app.stats.ram_mb,
+            );
+            let metrics = DiagnosticsMetrics {
+                cpu_pct: Some(app.perf.total_cpu_pct),
+                peak_pct: Some(app.perf.peak_cpu_pct),
+                voices: Some(if app.perf.blocks > 0 {
+                    app.perf.voices
+                } else {
+                    app.stats.voices
+                }),
+                xruns: Some(app.perf.xrun_count),
+                ..DiagnosticsMetrics::default()
+            };
+            let activity = activity_items(app);
+            let target = ReportTarget::GitHubIssue {
+                repo_url: REPO_URL.into(),
+                label: Some("Open Issue".into()),
+            };
+            let spec = DiagnosticsSpec {
+                id: "diagnostics.panel",
+                sys_info: &sys_info,
+                metrics: &metrics,
+                activity: &activity,
+                report_target: &target,
+            };
+            let res = diagnostics_panel(ui, &t, &mut app.diagnostics_state, &spec);
+            match res.action {
+                Some(DiagnosticsAction::CopySysInfo(_)) => actions.push(Action::CopyDiagnostics),
+                Some(DiagnosticsAction::OpenIssue { url, .. }) => {
+                    actions.push(Action::OpenUrl(url))
+                }
+                Some(DiagnosticsAction::SubmitReport { .. }) | None => {}
+            }
+            res.el.w(Len::Pct(100.0)).grow(1.0).min_w(0.0).min_h(0.0)
+        }
+        Sheet::SavePreset(_) | Sheet::RenamePreset(_) | Sheet::DeletePreset(_) => El::empty(),
+    };
+
+    let next_sheet = app
+        .view
+        .sheet
+        .filter(|&s| s != sheet && modal_for_sheet(s).is_some());
+    if next_sheet.is_some() {
+        app.view.menu = None;
+        floating = None;
+        close_requested = false;
+    }
+
+    let frame = dialog_frame(body);
+    let el = match floating {
+        Some(pop) => stack![frame, pop].w(Len::Pct(100.0)).h(Len::Pct(100.0)),
+        None => frame,
+    };
+
+    PopupOutput {
+        el,
+        actions,
+        close_requested,
+        next_sheet,
+    }
 }
 
 /// Closes any active [`morf_kit_shell::PluginShellOverlay`] modal and resets

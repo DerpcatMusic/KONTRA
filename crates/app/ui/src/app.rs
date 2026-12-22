@@ -18,7 +18,7 @@ mod tidy;
 
 pub use kontra_ui_model::Presentation;
 pub use preset::{PresetEdit, USER};
-pub use settings::{Release, changelog};
+pub use settings::{OVERLAY_SCRIM_ID, PopupOutput, Release, changelog, popup_view, sync_popup_app};
 pub use sound::{Envelope, Filter, Lower, Param, Pass, Sound};
 
 use kontra_ui_model::Interface;
@@ -27,8 +27,8 @@ use morf::{col, dsl::*, fits, row, runtime::*, stack};
 use crate::Pictures;
 use crate::keyboard::{self, Keys, note_name};
 use crate::kit::{
-    self, Icon, Response, Role, Tone, button, dim, hstrip, htight, icon_button, ink_cap, on_plane,
-    rule, scrim_backdrop, section, strip, tab, tone_box, txt, vrule,
+    self, Icon, Response, Role, Tone, button, dim, hstrip, htight, icon_button, mono_cap, on_plane,
+    rule, scrim_backdrop, section, strip, tab, tone_box, vrule,
 };
 use crate::theme::{CONTROL, HAIR, MARK, SIDEBAR, SPACE, TEXT, TIGHT, secondary};
 use kontra_design::{a11y_role, activated};
@@ -398,6 +398,10 @@ pub struct View {
     pub editor_selection: kontra_protocol::edit::EditorSelection,
     /// Unified active-modal coordinator for Settings, About, and Diagnostics.
     pub shell: morf_kit_shell::PluginShellOverlay,
+    /// When `true`, `Settings`, `About`, and `Diagnostics` are hosted in native OS
+    /// floating popup windows by the plugin shell rather than embedded inside the
+    /// main window's [`morf_kit_shell::PluginShellOverlay`].
+    pub native_popups: bool,
 }
 
 impl View {
@@ -776,7 +780,12 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
         );
         middle.push(edge(ui));
     }
-    let modal = app.pick.is_some() || app.view.sheet.is_some();
+    let native_sheet = app.view.native_popups
+        && matches!(
+            app.view.sheet,
+            Some(Sheet::Settings | Sheet::About | Sheet::Diagnostics)
+        );
+    let modal = app.pick.is_some() || (app.view.sheet.is_some() && !native_sheet);
     let prev_open_fx = app.view.open_fx;
     let had_menu = app.view.menu.is_some() || std::mem::take(&mut app.view.esc_consumed);
     let rack_w = app.width - width;
@@ -838,9 +847,14 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
         app.view.sheet,
         Some(Sheet::Settings | Sheet::About | Sheet::Diagnostics)
     ) {
-        match settings::shell_overlay(ui, app, had_menu, &mut out) {
-            Some(scrim) => stack![base, scrim].w(Len::Pct(100.)).h(Len::Pct(100.)),
-            None => base,
+        if app.view.native_popups {
+            settings::close_shell(ui, app);
+            base
+        } else {
+            match settings::shell_overlay(ui, app, had_menu, &mut out) {
+                Some(scrim) => stack![base, scrim].w(Len::Pct(100.)).h(Len::Pct(100.)),
+                None => base,
+            }
         }
     } else if let Some(s) = app.view.sheet {
         settings::close_shell(ui, app);
@@ -989,7 +1003,7 @@ pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>)
     if !app.bpm_editable {
         return htight([
             kit::glyph(Icon::Clock, TEXT, secondary()),
-            ink_cap(format!("{:.0} BPM", app.bpm))
+            mono_cap(format!("{:.0} BPM", app.bpm))
                 .lines(1)
                 .reserve("000 BPM")
                 .shrink(0),
@@ -1094,7 +1108,7 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     const HEADER_STATS_MEMO: u64 = 0x6b6f_6e74_7261_0001;
     let load = ui.memo(HEADER_STATS_MEMO, stats_key, |_| {
         let stat = |label: &str, value: String, widest: &str, tip: String| {
-            htight([section(label), ink_cap(value).reserve(widest)])
+            htight([section(label), mono_cap(value).reserve(widest)])
                 .shrink(0)
                 .tip(tip)
                 .id(format!("stat-{label}"))
@@ -1195,9 +1209,13 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         } else {
             side.el
         },
-        txt(brand)
+        morf_kit::label(&kontra_design::kit(), brand)
+            .ty(morf_kit::Type::Label)
+            .face(morf_kit::Face::Brand)
+            .tone(Tone::Ink)
+            .weight(kontra_design::WEIGHT_SEMIBOLD)
+            .el()
             .text_size(TEXT + HAIR)
-            .axes(&[("wght", kontra_design::WEIGHT_SEMIBOLD)])
             .lines(1)
             .shrink(0),
         load,
@@ -1206,7 +1224,7 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         vrule().h(CONTROL * 0.6),
         section("Master").shrink(0),
         gain.el,
-        ink_cap(kit::wedge_text(app.master))
+        mono_cap(kit::wedge_text(app.master))
             .reserve("188% · -88.8 dB")
             .lines(1)
             .shrink(0),

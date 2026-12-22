@@ -39,6 +39,41 @@ pub fn ink_cap(s: impl Into<String>) -> El {
     label(&kit(), s).ty(Type::Caption).tone(Tone::Ink).el()
 }
 
+/// Caption-sized primary-ink tabular monospace readout (`SMALL`, `Face::Mono`, `Tone::Ink`).
+#[must_use]
+pub fn mono_cap(s: impl Into<String>) -> El {
+    label(&kit(), s)
+        .ty(Type::Caption)
+        .face(Face::Mono)
+        .tone(Tone::Ink)
+        .el()
+}
+
+/// Caption-sized secondary/dim tabular monospace readout (`SMALL`, `Face::Mono`, `Tone::Dim`).
+#[must_use]
+pub fn mono_dim(s: impl Into<String>) -> El {
+    label(&kit(), s)
+        .ty(Type::Caption)
+        .face(Face::Mono)
+        .tone(Tone::Dim)
+        .el()
+}
+
+/// Root surface for a native OS floating popup dialog (overlay plane, no scrim or outer box).
+#[must_use]
+pub fn dialog_frame(body: El) -> El {
+    let t = kit();
+    let inner = container::group(&t, [body])
+        .pad(t.space.l)
+        .w(Len::Pct(100.0))
+        .h(Len::Pct(100.0))
+        .min_w(0.0)
+        .min_h(0.0)
+        .align(Align::Stretch)
+        .id("shell.dialog");
+    Skin::new(Role::Modal).apply(&t, inner)
+}
+
 /// Caption-sized secondary/dim text (`SMALL`, `Tone::Dim`).
 #[must_use]
 pub fn dim(s: impl Into<String>) -> El {
@@ -286,8 +321,8 @@ pub fn code_view(id: &str, source: &str, diagnostics: &[(u32, String)]) -> El {
             let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
             let diag = diagnostics.iter().find(|(ln, _)| *ln == line_no);
             let mut cells = vec![
-                dim(format!("{line_no:>4}")).w(TEXT * 3.0).shrink(0),
-                ink_cap(line.to_owned()).lines(1).min_w(0).grow(1.0),
+                mono_dim(format!("{line_no:>4}")).w(TEXT * 3.0).shrink(0),
+                mono_cap(line.to_owned()).lines(1).min_w(0).grow(1.0),
             ];
             if let Some((_, msg)) = diag {
                 cells.push(warn_cap(msg.clone()).lines(1).shrink(0));

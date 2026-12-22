@@ -3,8 +3,10 @@
 //! waits on a load, and it hands what the user does back as [`Edit`]s for
 //! the tick to carry out.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -2025,6 +2027,141 @@ impl Gestures {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PopupKey {
+    Shell,
+}
+
+const fn popup_sheet_title(sheet: app::Sheet) -> Option<&'static str> {
+    match sheet {
+        app::Sheet::Settings => Some("KONTRA — Settings"),
+        app::Sheet::About => Some("KONTRA — About"),
+        app::Sheet::Diagnostics => Some("KONTRA — Diagnostics"),
+        app::Sheet::SavePreset(_) | app::Sheet::RenamePreset(_) | app::Sheet::DeletePreset(_) => {
+            None
+        }
+    }
+}
+
+fn popup_window_spec(sheet: app::Sheet) -> Option<moose_morf::PopupWindowSpec> {
+    let title = popup_sheet_title(sheet)?;
+    let (size, min) = match sheet {
+        app::Sheet::Settings => ((744, 552), (460, 340)),
+        app::Sheet::About => ((768, 552), (460, 340)),
+        app::Sheet::Diagnostics => ((696, 504), (420, 320)),
+        app::Sheet::SavePreset(_) | app::Sheet::RenamePreset(_) | app::Sheet::DeletePreset(_) => {
+            return None;
+        }
+    };
+    Some(
+        moose_morf::PopupWindowSpec::new(title, size)
+            .min_size(min)
+            .resizable(true)
+            .placement(moose_morf::Placement::Centered)
+            .backdrop(moose_morf::Backdrop::Opaque),
+    )
+}
+
+#[derive(Default)]
+struct PopupBridge {
+    active: Option<app::Sheet>,
+    app: App,
+    part_count: usize,
+    pending_actions: Vec<Action>,
+    close_requested: bool,
+    state_dirty: bool,
+    snapshot_gen: u64,
+}
+
+struct KontraPopupView {
+    params: Arc<KontraParams>,
+    bridge: Rc<RefCell<PopupBridge>>,
+    zoom: Arc<AtomicU32>,
+    font_set: bool,
+    seen_gen: u64,
+    last_active: Option<app::Sheet>,
+}
+
+impl morf::host::View for KontraPopupView {
+    fn build(&mut self, ui: &mut morf::Ui) -> morf::El {
+        if !std::mem::replace(&mut self.font_set, true) {
+            if let Some(font) = kontra_design::default_font() {
+                ui.set_default_font(font);
+            }
+            if let Some(fb) = kontra_design::fallback_font() {
+                ui.fallback_font(fb);
+            }
+        }
+        kontra_design::sync(ui);
+        let mut b = self.bridge.borrow_mut();
+        let Some(sheet) = b.active else {
+            self.seen_gen = b.snapshot_gen;
+            self.last_active = None;
+            return kontra_design::dialog_frame(morf::prelude::spacer());
+        };
+        let prev_face_scale = b.app.view.face_scale;
+        let prev_face_look = b.app.view.face_look;
+        let prev_midi_thru = b.app.midi_thru;
+        let prev_next_channel = b.app.next_channel;
+        let prev_own_output = b.app.own_output;
+        let prev_diag_opt_in = b.app.settings_state.common.diagnostics_opt_in;
+        let part_count = b.part_count;
+        let out = app::popup_view(ui, &mut b.app, part_count, sheet);
+        let mut wake = false;
+        if !out.actions.is_empty() {
+            b.pending_actions.extend(out.actions);
+            wake = true;
+        }
+        if b.app.view.face_scale != prev_face_scale
+            || b.app.view.face_look != prev_face_look
+            || b.app.midi_thru != prev_midi_thru
+            || b.app.next_channel != prev_next_channel
+            || b.app.own_output != prev_own_output
+            || b.app.settings_state.common.diagnostics_opt_in != prev_diag_opt_in
+        {
+            b.state_dirty = true;
+            wake = true;
+        }
+        if let Some(next) = out.next_sheet {
+            b.active = Some(next);
+            b.state_dirty = true;
+            wake = true;
+        } else if out.close_requested {
+            b.close_requested = true;
+            wake = true;
+        }
+        self.seen_gen = b.snapshot_gen;
+        self.last_active = b.active;
+        drop(b);
+        if wake {
+            self.params.shared.wake_editor();
+        }
+        out.el
+    }
+
+    fn changed(&mut self) -> bool {
+        let b = self.bridge.borrow();
+        b.snapshot_gen != self.seen_gen || b.active != self.last_active
+    }
+
+    fn wants_frame(&self) -> bool {
+        let b = self.bridge.borrow();
+        b.app.about_state.is_copied() || b.app.diagnostics_state.is_copied()
+    }
+
+    fn claims_key(&self, key: &morf::Key, _mods: morf::Mods) -> bool {
+        matches!(key, morf::Key::Escape)
+    }
+
+    fn user_scale_override(&self) -> Option<f32> {
+        Some(percent(self.zoom.load(Ordering::Acquire)) as f32 / 100.)
+    }
+
+    fn min_size(&self) -> morf::Size {
+        morf::Size::new(420.0, 320.0)
+    }
+}
+
 /// The editor's state on its own thread: [`kontra_ui::app::view`] fed from
 /// the rack's [`Snapshot`], its actions handed back as requests.
 pub(crate) struct KontraView {
@@ -2065,13 +2202,33 @@ pub(crate) struct KontraView {
     player_gen: u64,
     /// Whether this view has handed `ctx.tasks::<Tick>()` to `Shared` yet.
     tasks_installed: bool,
+    /// Native OS child window host for floating Settings/About/Diagnostics dialogs.
+    wins: moose_morf::EditorWindows,
+    popups: moose_morf::PopupWindowHost<PopupKey>,
+    popup_bridge: Rc<RefCell<PopupBridge>>,
+    last_popup_sheet: Option<app::Sheet>,
 }
 
 impl KontraView {
+    #[cfg(test)]
     pub(crate) fn new(
         params: &Arc<KontraParams>,
         ctx: PluginContext,
         zoom: Arc<AtomicU32>,
+    ) -> Self {
+        Self::new_with_windows(
+            params,
+            ctx,
+            zoom,
+            moose_morf::EditorWindows::headless(moose_morf::WindowCaps::default()),
+        )
+    }
+
+    pub(crate) fn new_with_windows(
+        params: &Arc<KontraParams>,
+        ctx: PluginContext,
+        zoom: Arc<AtomicU32>,
+        wins: moose_morf::EditorWindows,
     ) -> Self {
         let picture_wake: Arc<dyn Fn() + Send + Sync> = {
             let p = Arc::clone(params);
@@ -2083,6 +2240,9 @@ impl KontraView {
         let mut kept = Kept::take(params);
         kept.app.settings_state.common.diagnostics_opt_in =
             moose_morf::kit::sync_diagnostics_setting(None);
+        let native = moose_morf::supports_native_popups(&wins);
+        kept.app.view.native_popups = native;
+        let popups = moose_morf::PopupWindowHost::new(native);
         let snapshot = params
             .shared
             .view
@@ -2111,7 +2271,155 @@ impl KontraView {
             player: None,
             player_gen: 0,
             tasks_installed: false,
+            wins,
+            popups,
+            popup_bridge: Rc::new(RefCell::new(PopupBridge::default())),
+            last_popup_sheet: None,
         }
+    }
+
+    fn native_popups_active(&self) -> bool {
+        moose_morf::supports_native_popups(&self.wins) && self.popups.is_native_active()
+    }
+
+    fn drain_popup_closes(&mut self) -> bool {
+        if self.popups.take_closed().contains(&PopupKey::Shell) {
+            self.popup_bridge.borrow_mut().active = None;
+            self.popup_bridge.borrow_mut().close_requested = false;
+            self.popup_bridge.borrow_mut().app.view.menu = None;
+            if matches!(
+                self.kept.app.view.sheet,
+                Some(app::Sheet::Settings | app::Sheet::About | app::Sheet::Diagnostics)
+            ) {
+                self.kept.app.view.sheet = None;
+                self.kept.app.view.shell.close();
+            }
+            return true;
+        }
+        false
+    }
+
+    fn absorb_popup_feedback(&mut self) -> Vec<Action> {
+        let mut b = self.popup_bridge.borrow_mut();
+        let actions = std::mem::take(&mut b.pending_actions);
+        if b.close_requested {
+            b.close_requested = false;
+            b.active = None;
+            b.app.view.menu = None;
+            if matches!(
+                self.kept.app.view.sheet,
+                Some(app::Sheet::Settings | app::Sheet::About | app::Sheet::Diagnostics)
+            ) {
+                self.kept.app.view.sheet = None;
+                self.kept.app.view.shell.close();
+            }
+            self.look_dirty = true;
+        }
+        if b.state_dirty {
+            b.state_dirty = false;
+            self.kept.app.view.face_scale = b.app.view.face_scale;
+            self.kept.app.view.face_look = b.app.view.face_look;
+            self.kept.app.midi_thru = b.app.midi_thru;
+            self.kept.app.next_channel = b.app.next_channel;
+            self.kept.app.own_output = b.app.own_output;
+            self.kept.app.settings_state.common.diagnostics_opt_in =
+                b.app.settings_state.common.diagnostics_opt_in;
+            if let Some(next) = b.active
+                && popup_sheet_title(next).is_some()
+            {
+                self.kept.app.view.sheet = Some(next);
+            }
+            self.look_dirty = true;
+        }
+        actions
+    }
+
+    fn sync_popups(&mut self) {
+        let native_active = self.native_popups_active();
+        let desired_sheet = self
+            .kept
+            .app
+            .view
+            .sheet
+            .filter(|&s| popup_sheet_title(s).is_some());
+        if native_active && let Some(sheet) = desired_sheet {
+            let Some(spec) = popup_window_spec(sheet) else {
+                return;
+            };
+            {
+                let mut b = self.popup_bridge.borrow_mut();
+                let before_active = b.active;
+                let before_parts = b.part_count;
+                let before_folders = b.app.folders.len();
+                let before_snap = b.app.snapshot_folder.clone();
+                let before_midi = (b.app.midi_thru, b.app.next_channel, b.app.own_output);
+                let before_scale = (
+                    b.app.view.scale,
+                    b.app.view.face_scale,
+                    b.app.view.face_look,
+                );
+                let before_diag = b.app.settings_state.common.diagnostics_opt_in;
+                let before_report_len = b.app.report.len() + b.app.report_latent.len();
+                let before_stats = (b.app.stats.ram_mb, b.app.stats.voices, b.app.perf.blocks);
+                app::sync_popup_app(&mut b.app, &self.kept.app);
+                b.part_count = self.kept.app.parts.len();
+                b.active = Some(sheet);
+                let changed = before_active != b.active
+                    || before_parts != b.part_count
+                    || before_folders != b.app.folders.len()
+                    || before_snap != b.app.snapshot_folder
+                    || before_midi != (b.app.midi_thru, b.app.next_channel, b.app.own_output)
+                    || before_scale
+                        != (
+                            b.app.view.scale,
+                            b.app.view.face_scale,
+                            b.app.view.face_look,
+                        )
+                    || before_diag != b.app.settings_state.common.diagnostics_opt_in
+                    || before_report_len != b.app.report.len() + b.app.report_latent.len()
+                    || before_stats != (b.app.stats.ram_mb, b.app.stats.voices, b.app.perf.blocks);
+                if changed {
+                    b.snapshot_gen = b.snapshot_gen.wrapping_add(1);
+                }
+            }
+            let bridge = Rc::clone(&self.popup_bridge);
+            let params = Arc::clone(&self.p);
+            let zoom = Arc::clone(&self.zoom);
+            let active = self
+                .popups
+                .sync(&self.wins, &[(PopupKey::Shell, spec)], move |_| {
+                    Box::new(KontraPopupView {
+                        params: Arc::clone(&params),
+                        bridge: Rc::clone(&bridge),
+                        zoom: Arc::clone(&zoom),
+                        font_set: false,
+                        seen_gen: 0,
+                        last_active: None,
+                    })
+                });
+            if !active {
+                self.kept.app.view.native_popups = false;
+                self.popup_bridge.borrow_mut().active = None;
+                self.p.shared.wake_editor();
+            } else {
+                self.kept.app.view.native_popups = true;
+            }
+            self.last_popup_sheet = self.popup_bridge.borrow().active;
+            return;
+        }
+        self.kept.app.view.native_popups = native_active;
+        self.popup_bridge.borrow_mut().active = None;
+        let _ = self.popups.sync(&self.wins, &[], |_| {
+            Box::new(KontraPopupView {
+                params: Arc::clone(&self.p),
+                bridge: Rc::clone(&self.popup_bridge),
+                zoom: Arc::clone(&self.zoom),
+                font_set: false,
+                seen_gen: 0,
+                last_active: None,
+            })
+        });
+        self.last_popup_sheet = None;
     }
 
     fn with_bounds_handle(mut self, bounds: moose_morf::EditorBoundsHandle) -> Self {
@@ -2158,12 +2466,19 @@ impl morf::host::View for KontraView {
     fn build(&mut self, ui: &mut morf::Ui) -> morf::El {
         let p = Arc::clone(&self.p);
         let start = Instant::now();
-        // The host's Ui starts on MORF's face: draw with KONTRA's own.
-        if !std::mem::replace(&mut self.font_set, true)
-            && let Some(font) = kontra_design::default_font()
-        {
-            ui.set_default_font(font);
+        // The host's Ui starts on MORF's face: draw with KONTRA's studio fonts + Noto fallback.
+        if !std::mem::replace(&mut self.font_set, true) {
+            if let Some(font) = kontra_design::default_font() {
+                ui.set_default_font(font);
+            }
+            if let Some(fb) = kontra_design::fallback_font() {
+                ui.fallback_font(fb);
+            }
         }
+        let _ = self.popups.poll(&self.wins);
+        let _ = self.drain_popup_closes();
+        let popup_actions = self.absorb_popup_feedback();
+        self.kept.app.view.native_popups = self.native_popups_active();
         // Escape closes the open menu or sheet when no field holds it.
         if ui.shortcuts().iter().any(|k| k.key == morf::Key::Escape) {
             self.kept.app.view.dismiss();
@@ -2311,7 +2626,9 @@ impl morf::host::View for KontraView {
         // the frame after it: ask for that one, or it waits for more input.
         let held = ui.last_buttons();
         let buttons_changed = self.buttons.replace(held) != Some(held);
-        let actions_non_empty = !response.changed.is_empty();
+        let mut all_actions = response.changed;
+        all_actions.extend(popup_actions);
+        let actions_non_empty = !all_actions.is_empty();
         if buttons_changed || actions_non_empty {
             p.shared.wake_editor();
         }
@@ -2324,7 +2641,7 @@ impl morf::host::View for KontraView {
             }
         };
         let row = |n: usize| slots.get(n).copied();
-        for action in response.changed {
+        for action in all_actions {
             let asked = match &action {
                 Action::Load {
                     library,
@@ -2592,13 +2909,30 @@ impl morf::host::View for KontraView {
                 self.look = now;
             }
         }
+        self.sync_popups();
         response.el
     }
 
     // Only events draw: a change the tick or the view marked, or a picture
     // that arrived. Nothing polled asks for frames, so nothing stuck spins them.
     fn changed(&mut self) -> bool {
-        self.p.shared.dirty.swap(false, Ordering::AcqRel) | kontra_ui::pictures::arrived()
+        let popup_poll = self.popups.poll(&self.wins);
+        let popup_closed = self.drain_popup_closes();
+        let (popup_dirty, popup_active) = {
+            let b = self.popup_bridge.borrow();
+            (
+                !b.pending_actions.is_empty() || b.state_dirty || b.close_requested,
+                b.active,
+            )
+        };
+        let sheet_changed = popup_active != self.last_popup_sheet;
+        self.last_popup_sheet = popup_active;
+        self.p.shared.dirty.swap(false, Ordering::AcqRel)
+            | kontra_ui::pictures::arrived()
+            | popup_poll
+            | popup_closed
+            | popup_dirty
+            | sheet_changed
     }
 
     // When hidden, skip all pure pointer hover completely.
@@ -2909,26 +3243,29 @@ pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
     let view_bounds = bounds_handle.clone();
     let scale_params = Arc::clone(&params);
     let close_params = Arc::clone(&params);
-    let inner =
-        moose_morf::PluginEditor::from_bounds("KONTRA", host_bounds_for_scale(pct), move |ctx| {
-            KontraView::new(&view_params, ctx, Arc::clone(&zoom))
+    let inner = moose_morf::PluginEditor::from_bounds_with_windows(
+        "KONTRA",
+        host_bounds_for_scale(pct),
+        move |ctx, wins| {
+            KontraView::new_with_windows(&view_params, ctx, Arc::clone(&zoom), wins)
                 .with_bounds_handle(view_bounds.clone())
-        })
-        .with_bounds_handle(bounds_handle)
-        .with_scale_sync(move || Some(saved_scale_percent(&scale_params) as f32 / 100.))
-        .with_wake_slot(params.shared.waker.clone())
-        .on_close(move || {
-            let shared = &close_params.shared;
-            shared.shown.store(false, Ordering::Release);
-            if shared.report_open.swap(false, Ordering::AcqRel) {
-                shared.wake_tick();
-            }
-            shared.folder.cancel_for_editor_close();
-            #[cfg(target_os = "linux")]
-            shared.folder.cancel();
-            shared.folder.set_x11_parent(None);
-            shared.folder.set_owner(None);
-        });
+        },
+    )
+    .with_bounds_handle(bounds_handle)
+    .with_scale_sync(move || Some(saved_scale_percent(&scale_params) as f32 / 100.))
+    .with_wake_slot(params.shared.waker.clone())
+    .on_close(move || {
+        let shared = &close_params.shared;
+        shared.shown.store(false, Ordering::Release);
+        if shared.report_open.swap(false, Ordering::AcqRel) {
+            shared.wake_tick();
+        }
+        shared.folder.cancel_for_editor_close();
+        #[cfg(target_os = "linux")]
+        shared.folder.cancel();
+        shared.folder.set_x11_parent(None);
+        shared.folder.set_owner(None);
+    });
     let inner = if crate::single::active().is_none() {
         inner.with_persisted_size("Matari Audio", "KONTRA")
     } else {
@@ -4603,5 +4940,178 @@ mod tests {
             params.shared.pending_tick.load(Ordering::Acquire),
             "poll thread must latch pending_tick instead of running Tick synchronously"
         );
+    }
+
+    #[test]
+    fn native_popup_host_opens_switches_closes_and_falls_back_cleanly() {
+        use moose_morf::{
+            Backdrop, EditorWindows, NativeEvent, NativeWindow, ParentWindow, PluginWindowManager,
+            WindowCaps, WindowId,
+        };
+        use morf::host::View as _;
+
+        let first_open_id = |mgr: &PluginWindowManager| {
+            (1..=64u32)
+                .filter_map(WindowId::new)
+                .find(|&id| mgr.is_open(id))
+        };
+        let make_ctx = |params: &Arc<KontraParams>| {
+            let store: Arc<dyn Params> = Arc::clone(params) as _;
+            PluginContext::from_closures(
+                moose::core::editor::ClosureBridge {
+                    begin_edit: Box::new(|_| {}),
+                    set_param: Box::new(|_, _| {}),
+                    end_edit: Box::new(|_| {}),
+                    request_resize: Box::new(|_, _| false),
+                    get_param: Box::new(|_| 0.),
+                    get_param_plain: Box::new(|_| 0.),
+                    format_param: Box::new(|_| String::new()),
+                    get_meter: Box::new(|_| 0.),
+                    get_state: Box::new(Vec::new),
+                    set_state: Box::new(|_| {}),
+                    transport: Box::new(|| None),
+                },
+                store,
+            )
+        };
+        let build_frame = |view: &mut KontraView, ui: &mut morf::Ui| {
+            ui.begin_frame(
+                morf::Input::default(),
+                morf::Size::new(1180.0, 780.0),
+                1.0 / 60.0,
+            );
+            let el = view.build(ui);
+            let _ = ui.end_frame(el);
+        };
+
+        // 1. Unsupported caps (windows: false) falls back to embedded PluginShellOverlay.
+        let p_fb = Arc::new(KontraParams::new());
+        p_fb.shared.shown.store(true, Ordering::Release);
+        let ep_fb = p_fb.shared.view.open_epoch();
+        p_fb.shared.view.publish_for(
+            ep_fb,
+            Arc::new(Snapshot {
+                ready_epoch: ep_fb,
+                open_epoch: ep_fb,
+                ..Snapshot::default()
+            }),
+        );
+        let zoom_fb = Arc::new(AtomicU32::new(100));
+        let mut v_fb = KontraView::new_with_windows(
+            &p_fb,
+            make_ctx(&p_fb),
+            zoom_fb,
+            EditorWindows::headless(WindowCaps::default()),
+        );
+        let mut ui_fb = kontra_design::ui();
+        assert!(!v_fb.native_popups_active());
+        build_frame(&mut v_fb, &mut ui_fb);
+        v_fb.kept.app.view.sheet = Some(app::Sheet::Settings);
+        build_frame(&mut v_fb, &mut ui_fb);
+        assert!(!v_fb.kept.app.view.native_popups);
+        assert!(
+            ui_fb.rect("settings").is_some(),
+            "embedded settings card must render"
+        );
+        assert!(
+            ui_fb.rect(app::OVERLAY_SCRIM_ID).is_some(),
+            "embedded scrim must render when windows: false"
+        );
+
+        // 2. Supported caps (windows: true) opens native OS floating popup window.
+        let caps = WindowCaps {
+            windows: true,
+            transient: true,
+            positioning: true,
+            backdrop: Backdrop::Opaque,
+        };
+        let mut owner = NativeWindow::open(ParentWindow::Headless, 1180, 780, "KONTRA")
+            .expect("open headless owner");
+        owner.set_work_area(Some((0, 0, 1920, 1080)));
+        owner.set_window_caps(caps);
+        let mut mgr = PluginWindowManager::new(caps);
+        let wins = EditorWindows::headless(caps);
+
+        let p = Arc::new(KontraParams::new());
+        p.shared.shown.store(true, Ordering::Release);
+        let ep = p.shared.view.open_epoch();
+        p.shared.view.publish_for(
+            ep,
+            Arc::new(Snapshot {
+                ready_epoch: ep,
+                open_epoch: ep,
+                ..Snapshot::default()
+            }),
+        );
+        let zoom = Arc::new(AtomicU32::new(100));
+        let mut v = KontraView::new_with_windows(&p, make_ctx(&p), zoom, wins.clone());
+        let mut ui = kontra_design::ui();
+        assert!(v.native_popups_active());
+        build_frame(&mut v, &mut ui);
+
+        v.kept.app.view.sheet = Some(app::Sheet::Settings);
+        build_frame(&mut v, &mut ui);
+        assert!(wins.flush_into(&mut mgr, &owner));
+        assert_eq!(mgr.count(), 1);
+        assert!(
+            ui.rect(app::OVERLAY_SCRIM_ID).is_none(),
+            "native popup mode must not render embedded modal scrim"
+        );
+        let id = first_open_id(&mgr).expect("settings popup window open");
+        assert_eq!(
+            mgr.window(id).and_then(NativeWindow::headless_title),
+            Some("KONTRA — Settings")
+        );
+
+        // Verify the native Settings popup body renders with no duplicate modal title header.
+        let mut popup_ui = kontra_design::ui();
+        let mut popup_app = App::default();
+        popup_ui.begin_frame(
+            morf::Input::default(),
+            morf::Size::new(744.0, 552.0),
+            1.0 / 60.0,
+        );
+        let popup_out = app::popup_view(&mut popup_ui, &mut popup_app, 0, app::Sheet::Settings);
+        let _ = popup_ui.end_frame(popup_out.el);
+        assert!(popup_ui.rect("shell.dialog").is_some());
+        assert!(popup_ui.rect("settings.native.body").is_some());
+        assert!(
+            popup_ui.rect("settings.title").is_none(),
+            "native Settings popup must not render a duplicate inner title header"
+        );
+
+        // Switch to About -> title updates live on the same native window id.
+        build_frame(&mut v, &mut ui);
+        v.kept.app.view.sheet = Some(app::Sheet::About);
+        build_frame(&mut v, &mut ui);
+        assert!(wins.flush_into(&mut mgr, &owner));
+        assert_eq!(mgr.count(), 1);
+        assert_eq!(first_open_id(&mgr), Some(id));
+        assert_eq!(
+            mgr.window(id).and_then(NativeWindow::headless_title),
+            Some("KONTRA — About")
+        );
+
+        // Switch to Diagnostics -> title updates live again.
+        v.kept.app.view.sheet = Some(app::Sheet::Diagnostics);
+        build_frame(&mut v, &mut ui);
+        assert!(wins.flush_into(&mut mgr, &owner));
+        assert_eq!(
+            mgr.window(id).and_then(NativeWindow::headless_title),
+            Some("KONTRA — Diagnostics")
+        );
+
+        // OS close button clears sheet and does not reopen.
+        mgr.window_mut(id)
+            .expect("open child window")
+            .push_event(NativeEvent::CloseRequested);
+        let _ = mgr.tick_all(1.0 / 60.0);
+        assert!(!mgr.is_open(id));
+        assert!(wins.sync_from(&mut mgr));
+        assert!(v.changed());
+        build_frame(&mut v, &mut ui);
+        assert_eq!(v.kept.app.view.sheet, None);
+        assert!(!wins.flush_into(&mut mgr, &owner));
+        assert_eq!(mgr.count(), 0);
     }
 }

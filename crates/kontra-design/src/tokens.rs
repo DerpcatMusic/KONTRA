@@ -24,19 +24,51 @@ pub const HEADING: f32 = TEXT + 2.0;
 const TITLE: f32 = TEXT * 5.0 / 3.0;
 pub const WEIGHT_SEMIBOLD: f32 = 600.0;
 
-/// The bundled typeface every KONTRA view draws text with.
+/// Fallback typeface preserving broad Unicode coverage for library and sample names.
 pub const NOTO_SANS: &[u8] = include_bytes!("../../../assets/NotoSans.ttf");
 
-static DEFAULT_FONT: LazyLock<Option<Font>> = LazyLock::new(|| {
+static DEFAULT_FONT: LazyLock<Option<Font>> =
+    LazyLock::new(|| Some(morf_kit_data::studio_fonts::sans_body().with_size(TEXT)));
+static HEAD_FONT: LazyLock<Option<Font>> =
+    LazyLock::new(|| Some(morf_kit_data::studio_fonts::sans_head().with_size(HEADING)));
+static BRAND_FONT: LazyLock<Option<Font>> =
+    LazyLock::new(|| Some(morf_kit_data::studio_fonts::sans_brand().with_size(TEXT)));
+static MONO_FONT: LazyLock<Option<Font>> =
+    LazyLock::new(|| Some(morf_kit_data::studio_fonts::mono_regular().with_size(TEXT)));
+static FALLBACK_FONT: LazyLock<Option<Font>> = LazyLock::new(|| {
     Font::from_bytes("Noto Sans", NOTO_SANS)
         .ok()
         .map(|f| f.with_size(TEXT))
 });
 
-/// Loads the bundled default `morf::Font`, at the body size [`TEXT`].
+/// Loads the bundled studio UI body face (Google Sans Flex Body) at [`TEXT`].
 #[must_use]
 pub fn default_font() -> Option<Font> {
     DEFAULT_FONT.clone()
+}
+
+/// Loads the bundled studio heading face (Google Sans Flex Head) at [`HEADING`].
+#[must_use]
+pub fn head_font() -> Option<Font> {
+    HEAD_FONT.clone()
+}
+
+/// Loads the bundled studio brand face (Google Sans Flex Brand) at [`TEXT`].
+#[must_use]
+pub fn brand_font() -> Option<Font> {
+    BRAND_FONT.clone()
+}
+
+/// Loads the bundled studio tabular monospace face (Geist Mono) at [`TEXT`].
+#[must_use]
+pub fn mono_font() -> Option<Font> {
+    MONO_FONT.clone()
+}
+
+/// Loads the bundled Noto Sans fallback face for non-Latin sample and library filenames.
+#[must_use]
+pub fn fallback_font() -> Option<Font> {
+    FALLBACK_FONT.clone()
 }
 
 // ---------------------------------------------------------------------------
@@ -600,12 +632,16 @@ pub fn sync(ui: &mut Ui) {
 }
 
 /// Creates a MORF 2 [`Ui`] configured with KONTRA's derived 5-plane
-/// [`ColorTokens`] and bundled Noto Sans default font.
+/// [`ColorTokens`], studio UI font (Google Sans Flex Body), and Noto Sans
+/// fallback for non-Latin library and sample names.
 #[must_use]
 pub fn ui() -> Ui {
     let mut ui = Ui::new(morf::Look::HighContrast);
     if let Some(font) = default_font() {
         ui.set_default_font(font);
+    }
+    if let Some(fb) = fallback_font() {
+        ui.fallback_font(fb);
     }
     sync(&mut ui);
     ui
@@ -864,7 +900,9 @@ pub fn kit() -> morf_kit::Tokens {
     t.size.control = CONTROL;
     t.size.knob = CONTROL / 1.25;
     t.fonts.body = default_font();
-    t.fonts.mono = default_font();
+    t.fonts.head = head_font();
+    t.fonts.brand = brand_font();
+    t.fonts.mono = mono_font();
     t.chrome.field.border = None;
     t.chrome.field.border_width = 0.0;
     t.chrome.button.border = None;
@@ -1104,8 +1142,12 @@ mod tests {
 
     #[test]
     fn default_font_is_cached_with_stable_face_and_fast() {
-        let first = default_font().expect("bundled Noto Sans must parse");
+        let first = default_font().expect("bundled Google Sans Flex Body must parse");
         let first_face = first.face.as_ref().expect("default_font must carry a face");
+        let head = head_font().expect("bundled Google Sans Flex Head must parse");
+        let brand = brand_font().expect("bundled Google Sans Flex Brand must parse");
+        let mono = mono_font().expect("bundled Geist Mono must parse");
+        let fb = fallback_font().expect("bundled Noto Sans fallback must parse");
         let start = std::time::Instant::now();
         for _ in 0..1_000 {
             let next = default_font().expect("cached font");
@@ -1121,7 +1163,7 @@ mod tests {
             "1,000 cached default_font() calls took {elapsed:?} (must be < 5 ms)"
         );
 
-        // kit() must also reuse the exact same cached FontFace.
+        // kit() must reuse the cached studio font faces and keep body/mono distinct.
         let k1 = kit();
         let k2 = kit();
         assert!(std::sync::Arc::ptr_eq(
@@ -1129,8 +1171,21 @@ mod tests {
             first_face,
         ));
         assert!(std::sync::Arc::ptr_eq(
-            k2.fonts.mono.as_ref().unwrap().face.as_ref().unwrap(),
-            first_face,
+            k1.fonts.head.as_ref().unwrap().face.as_ref().unwrap(),
+            head.face.as_ref().unwrap(),
         ));
+        assert!(std::sync::Arc::ptr_eq(
+            k1.fonts.brand.as_ref().unwrap().face.as_ref().unwrap(),
+            brand.face.as_ref().unwrap(),
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            k2.fonts.mono.as_ref().unwrap().face.as_ref().unwrap(),
+            mono.face.as_ref().unwrap(),
+        ));
+        assert!(
+            !std::sync::Arc::ptr_eq(first_face, mono.face.as_ref().unwrap()),
+            "UI sans and mono faces must be distinct (Google Sans Flex vs Geist Mono)"
+        );
+        assert!(fb.face.is_some());
     }
 }
